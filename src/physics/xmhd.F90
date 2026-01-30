@@ -1095,10 +1095,11 @@ end subroutine xmhd_run
 !! @note This method assumes that [B0, V0, Ne0, Ti0, Te0] constitute an
 !! equilibrium.
 !------------------------------------------------------------------------------
-subroutine xmhd_lin_run(equil_fields,pert_fields,escale)
+subroutine xmhd_lin_run(equil_fields,pert_fields,escale,escale_type)
 TYPE(xmhd_sub_fields), INTENT(inout) :: equil_fields !< Equilibrium fields
 TYPE(xmhd_sub_fields), INTENT(inout) :: pert_fields !< Perurbed fields
 REAL(r8), OPTIONAL, INTENT(in) :: escale !< Desired total energy to be used for rescaling (optional)
+INTEGER(i4), OPTIONAL, INTENT(in) :: escale_type !< Energy type for rescaling (1: mag+kin, 2: mag, 3: kin) (optional)
 !---H(Curl) + Grad(H^1) divout solver
 TYPE(oft_hcurl_grad_divout) :: divout
 !---Jacobian solver
@@ -1127,7 +1128,7 @@ real(r8), allocatable, dimension(:) :: extrapt
 type(oft_vector_ptr), allocatable, dimension(:) :: extrap_fields
 !---History file fields
 TYPE(oft_bin_file) :: hist_file
-integer(i4) :: hist_i4(3)
+integer(i4) :: hist_i4(3),escale_ind
 real(4) :: hist_r4(11)
 logical :: rst
 !---Input variables
@@ -1188,11 +1189,24 @@ IF(TRIM(bbc)=="ic")divout%keep_boundary=.TRUE.
 !------------------------------------------------------------------------------
 ! Setup history file
 !------------------------------------------------------------------------------
+escale_ind=1
+IF(PRESENT(escale_type))escale_ind=escale_type
 IF(oft_env%head_proc)THEN
   CALL hist_file%setup('xmhd.hist', desc="History file for linear xMHD run")
 104 FORMAT('E0 = ',ES11.3)
   IF(PRESENT(escale))THEN
     WRITE(comm_line,104)escale
+    CALL hist_file%add_comm(comm_line)
+    SELECT CASE(escale_ind)
+    CASE(1)
+      comm_line='E0 type: mag+kin'
+    CASE(2)
+      comm_line='E0 type: mag'
+    CASE(3)
+      comm_line='E0 type: kin'
+    CASE DEFAULT
+      CALL oft_abort('Invalid escale_type specified.','xmhd_lin_run',__FILE__)
+    END SELECT
     CALL hist_file%add_comm(comm_line)
   END IF
   CALL hist_file%add_field('ts',   'i4', desc="Time step index")
@@ -1428,7 +1442,16 @@ DO i=1,nsteps
 ! Scale fields
 !------------------------------------------------------------------------------
     IF(PRESENT(escale))THEN
-      de_scale=SQRT(escale/(ver+mer/mu0))
+      SELECT CASE(escale_ind)
+      CASE(1)
+        de_scale=SQRT(escale/(ver+mer/mu0))
+      CASE(2)
+        de_scale=SQRT(escale/(mer/mu0))
+      CASE(3)
+        de_scale=SQRT(escale/(ver))
+      CASE DEFAULT
+        CALL oft_abort('Invalid escale_type specified.','xmhd_lin_run',__FILE__)
+      END SELECT
       CALL v%scale(de_scale)
       CALL un1%scale(de_scale)
     END IF

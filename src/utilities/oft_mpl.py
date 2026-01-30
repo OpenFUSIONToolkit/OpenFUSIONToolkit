@@ -21,10 +21,10 @@ def close_handler(event):
 class plot:
     def __init__(self, figure=1, subplots=None):
         if subplots is None:
-            self.fig, ax_tmp = plt.subplots(num=figure)
+            self.fig, ax_tmp = plt.subplots(num=figure, tight_layout=True)
             self.ax = [ax_tmp]
         else:
-            self.fig, self.ax = plt.subplots(subplots, 1, num=figure, sharex=True)
+            self.fig, self.ax = plt.subplots(subplots, 1, num=figure, sharex=True, tight_layout=True)
         self.cid = self.fig.canvas.mpl_connect('key_press_event', close_handler)
         # self.pid = self.fig.canvas.mpl_connect('pick_event', pick_handler)
 
