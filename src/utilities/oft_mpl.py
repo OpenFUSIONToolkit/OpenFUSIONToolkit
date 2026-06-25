@@ -29,18 +29,20 @@ class plot:
         # self.pid = self.fig.canvas.mpl_connect('pick_event', pick_handler)
 
     def add_plot(self, xdata=None, ydata=None, type='line', xlabel=None, ylabel=None,
-                 label=None, subplot=1, grid=True, include_xzero=True, include_yzero=False):
+                 label=None, subplot=1, grid=True, include_xzero=True, include_yzero=False, ybounds_data=None):
         # Create axes for current plot
         curr_plot = self.ax[subplot-1]
         curr_plot.grid(grid)
         # Plot desired type
         if (xdata is not None) and (ydata is not None):
             if type == 'line':
-                curr_plot.plot(xdata, ydata, picker=4, label=label)
+                line, = curr_plot.plot(xdata, ydata, picker=4, label=label)
             elif type == 'semix':
-                curr_plot.semilogx(xdata, ydata, picker=4, label=label)
+                line, = curr_plot.semilogx(xdata, ydata, picker=4, label=label)
             elif type == 'semiy':
-                curr_plot.semilogy(xdata, ydata, picker=4, label=label)
+                line, = curr_plot.semilogy(xdata, ydata, picker=4, label=label)
+            if ybounds_data is not None:
+                curr_plot.fill_between(xdata, ybounds_data[0], ybounds_data[1], color=line.get_color(), alpha=0.25)
         # Force X=0 and Y=0 on plot
         if include_xzero or include_yzero:
             curr_plot.autoscale()

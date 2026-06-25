@@ -51,6 +51,7 @@ def get_gr(time, kin_energy, mag_energy, hist_file, use_scale=True):
 parser = argparse.ArgumentParser()
 parser.description = "Plot MUG history files"
 parser.add_argument("--lin_nskip", default=5, type=int, help='Number of starting timesteps to skip for linear growth rate calculation')
+parser.add_argument("--growth_fit_window", default=None, help='Window size for growth rate fitting')
 parser.add_argument("hist_files", nargs='*', help='MUG history files to plot')
 
 options = parser.parse_args()
@@ -97,7 +98,6 @@ for (i, file) in enumerate(files):
     tcurr = numpy.r_[dump['tcurr']]/mu0
     div_err = numpy.r_[dump['derr']]
     gr_data = get_gr(time/1.E3, kin_energy, mag_energy, dump)
-    print()
     # Detect legacy field names
     if 'npart' in dump:
         ti_name = 'temp'
@@ -174,10 +174,29 @@ for (i, file) in enumerate(files):
         # Plot electron temperature
         derr_plot.add_plot(time, div_err, xlabel='Time [ms]', ylabel='Divergence error', type='semiy')
     if gr_data is not None:
-        if gr_plot is None:
-            plot_id += 1
-            gr_plot = oft_mpl.plot(plot_id)
-        # Plot growth rate
-        gr_plot.add_plot(gr_data[0][options.lin_nskip:]*1.E3, gr_data[1][options.lin_nskip:], xlabel='Time [ms]', ylabel='Growth rate [1/s]')
+        if options.growth_fit_window is None:
+            if gr_plot is None:
+                plot_id += 1
+                gr_plot = oft_mpl.plot(plot_id)
+            # Plot growth rate
+            gr_plot.add_plot(gr_data[0][options.lin_nskip:]*1.E3, gr_data[1][options.lin_nskip:], xlabel='Time [ms]', ylabel='Growth rate [1/s]')
+        else:
+            if gr_plot is None:
+                plot_id += 1
+                gr_plot = oft_mpl.plot(plot_id,subplots=2)
+            # Plot growth rate
+            gr_plot.add_plot(gr_data[0][options.lin_nskip:]*1.E3, gr_data[1][options.lin_nskip:], xlabel='Time [ms]', ylabel='Growth rate [1/s]', subplot=1)
+            # Fit growth rate
+            fit_window = int(options.growth_fit_window)
+            gr_fit = numpy.zeros(gr_data[1].shape)
+            gr_err = numpy.zeros(gr_data[1].shape)
+            for j in range(fit_window, len(gr_data[1])):
+                coefficients, cov_matrix =numpy.polyfit(gr_data[0][j-fit_window:j], gr_data[1][j-fit_window:j], 0, cov=True)
+                gr_fit[j] = coefficients[0]
+                gr_err[j] = numpy.sqrt(numpy.diag(cov_matrix))[0]
+            # Plot fitted growth rate
+            gr_plot.add_plot(gr_data[0][fit_window:]*1.E3, gr_fit[fit_window:], xlabel='Time [ms]', ylabel='Fit growth rate [1/s]', subplot=2, ybounds_data=[gr_fit[fit_window:]-gr_err[fit_window:], gr_fit[fit_window:]+gr_err[fit_window:]])
+            print("  Final growth rate fit: {0:.2E} +/- {1:.2E} [1/s]".format(gr_fit[-1], gr_err[-1]))
+    print()
 # Display plots
 plt.show()
