@@ -2757,11 +2757,13 @@ DO i=1,self%maxits
   CALL self%gs_solvers(1)%step(self, equil, i, converged, step_err)
   WRITE(*,'(A,I4,6ES12.4)')oft_indent,i,equil%ffp_scale,equil%p_scale, &
       SQRT(self%gs_solvers(1)%nl_res),equil%o_point(1),equil%o_point(2),equil%vcontrol_val/mu0
-  IF(step_err /= 0)THEN
-    ierr = step_err
-    err_reason=gs_err_reason(step_err)
-    WRITE(*,'(3A)')oft_indent,'Equilibrium solve Failed: ',TRIM(err_reason)
-    EXIT
+  IF(PRESENT(ierr))THEN
+    IF(step_err /= 0)THEN
+      ierr = step_err
+      err_reason=gs_err_reason(step_err)
+      WRITE(*,'(3A)')oft_indent,'Equilibrium solve Failed: ',TRIM(err_reason)
+      EXIT
+    END IF
   END IF
   IF(converged)THEN
     !---Output
@@ -3073,7 +3075,7 @@ DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
 DEALLOCATE(vals_tmp)
 !---
 IF(self%compute_chi)CALL equil%get_chi
-ierr=error_flag
+! ierr=error_flag
 self%timing(1)=self%timing(1)+(omp_get_wtime()-t0)
 IF(PRESENT(ierr))THEN
   ierr=error_flag
