@@ -316,7 +316,6 @@ class TokaMaker():
         @param reg Mesh region list [nc] (base one)
         @param mesh_file Filename containing mesh to load (native format only)
         '''
-        print('Running setup_mesh...', flush=True)
 
         if self.nregs != -1:
             raise ValueError('Mesh already setup, must call "reset" before loading new mesh')
