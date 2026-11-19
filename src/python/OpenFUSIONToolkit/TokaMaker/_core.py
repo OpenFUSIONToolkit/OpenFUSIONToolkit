@@ -139,18 +139,21 @@ _BOOT_OPS_DEFAULTS = {
     'ln_lambda_model': 1,
     'imp_pressure': False,
     'bs_model': 1,
+    'ion_charge_model': 1,
 }
 
 
-def _check_boot_models(ln_lambda_model, imp_pressure, bs_model):
+def _check_boot_models(ln_lambda_model, imp_pressure, bs_model, ion_charge_model):
     '''! Check the bootstrap model options (not converted: 2.7 or the string "False" are rejected)
 
     @param ln_lambda_model Coulomb logarithms, the integer 1 or 2
     @param imp_pressure Count the impurity in the ion pressure, a bool
     @param bs_model Bootstrap coefficients, the integer 1 or 2
+    @param ion_charge_model Ion charge in the ion collisionality and Coulomb logarithm, the integer 1 or 2
     '''
     for name, val, models in (('ln_lambda_model', ln_lambda_model, '1 (NRL) or 2 (Sauter 1999)'),
-                              ('bs_model', bs_model, '1 (Redl 2021) or 2 (Sauter 1999)')):
+                              ('bs_model', bs_model, '1 (Redl 2021) or 2 (Sauter 1999)'),
+                              ('ion_charge_model', ion_charge_model, '1 (Koh form) or 2 (main-ion charge)')):
         if isinstance(val, (bool, numpy.bool_)) or not isinstance(val, (int, numpy.integer)) or val not in (1, 2):
             raise ValueError(f"{name} must be the integer {models}")
     if not isinstance(imp_pressure, (bool, numpy.bool_)):
@@ -1118,7 +1121,7 @@ class TokaMaker():
     def set_boot_ops(self, isolate_edge_jbs=None, scale_jbs=None, djbs_tol=None,
                      diagnose_bs=None, taper_edge_jphi=None, taper_edge_psi0=None, taper_edge_shape=None,
                      saw_q_s=None, saw_dq=None, saw_tol=None, saw_relax=None, saw_ramp=None, saw_rule=None,
-                     ln_lambda_model=None, imp_pressure=None, bs_model=None):
+                     ln_lambda_model=None, imp_pressure=None, bs_model=None, ion_charge_model=None):
         r'''! Set bootstrap current options for the jphi-split-bootstrap current profile update
 
         See @ref TokaMaker.TokaMaker_equilibrium.set_boot_ops "set_boot_ops"
@@ -1129,7 +1132,7 @@ class TokaMaker():
                                                diagnose_bs,
                                                taper_edge_jphi, taper_edge_psi0, taper_edge_shape,
                                                saw_q_s, saw_dq, saw_tol, saw_relax, saw_ramp, saw_rule,
-                                               ln_lambda_model, imp_pressure, bs_model)
+                                               ln_lambda_model, imp_pressure, bs_model, ion_charge_model)
 
     def get_boot_profs(self):
         r'''! Get the current profiles of the last G-S solve with a `jphi-split-bootstrap` current profile
@@ -2646,6 +2649,8 @@ class TokaMaker():
         @param ln_lambda_model, imp_pressure Coulomb logarithms and impurity ion pressure of the bootstrap
           current, see ``set_boot_ops()`` (defaults: 1 = NRL, False)
         @param bs_model Bootstrap coefficients, see ``set_boot_ops()`` (default: 1 = Redl 2021)
+        @param ion_charge_model Ion charge in \f$\nu_{i*}\f$ and \f$\ln\Lambda_{ii}\f$, see ``set_boot_ops()``
+          (default: 1)
 
         @result Dictionary with 1-D numpy array values (A/m^2 unless noted). All current densities, inputs
           included, are TokaMaker \f$j_\phi = \langle j_\phi \rangle = \langle R \rangle P' + \langle 1/R \rangle FF'/\mu_0\f$
@@ -2810,7 +2815,7 @@ class TokaMaker():
         return self.get_boot_profs()
 
     def eval_bootstrap(self, psi, te, ti, ne, ni, Zeff, nimp=None, ln_lambda_model=None, imp_pressure=None,
-                       bs_model=None):
+                       bs_model=None, ion_charge_model=None):
         r'''! Evaluate the bootstrap current of @ref solve_bootstrap on the current equilibrium, without solving
 
         See @ref TokaMaker.TokaMaker_equilibrium.eval_bootstrap "eval_bootstrap"
@@ -2818,7 +2823,7 @@ class TokaMaker():
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.eval_bootstrap(psi, te, ti, ne, ni, Zeff, nimp, ln_lambda_model, imp_pressure,
-                                                 bs_model)
+                                                 bs_model, ion_charge_model)
 
 class TokaMaker_equilibrium():
     '''! TokaMaker G-S equilibrium class'''
@@ -3297,7 +3302,7 @@ class TokaMaker_equilibrium():
     def set_boot_ops(self, isolate_edge_jbs=None, scale_jbs=None, djbs_tol=None,
                      diagnose_bs=None, taper_edge_jphi=None, taper_edge_psi0=None, taper_edge_shape=None,
                      saw_q_s=None, saw_dq=None, saw_tol=None, saw_relax=None, saw_ramp=None, saw_rule=None,
-                     ln_lambda_model=None, imp_pressure=None, bs_model=None):
+                     ln_lambda_model=None, imp_pressure=None, bs_model=None, ion_charge_model=None):
         r'''! Set bootstrap current options for the jphi-split-bootstrap current profile update.
 
         Call after setting a `jphi-split-bootstrap`-type ffp_prof profile, and before mygs.solve().
@@ -3318,8 +3323,9 @@ class TokaMaker_equilibrium():
         @param saw_rule Reset rule: 1 = fuse (FUSE's saw_crash!: q reset from the axis out to the sawtooth radius);
           2 = local (each dip below saw_q_s raised about its q minimum, current moved only inside it). (Internal default: 2)
         @param ln_lambda_model Coulomb logarithms in the collisionalities: 1 = NRL formulary electron form and
-          the ion form of Sauter 1999 eq. 18e with \f$Z = \max(n_e/n_i, 1)\f$, both floored at 10; 2 = Sauter 1999
-          eqs. 18d and 18e (the same Z), no floor (see @ref eval_bootstrap). (Internal default: 1)
+          the ion form of Sauter 1999 eq. 18e with the \f$Z\f$ of `ion_charge_model` (default \f$\max(n_e/n_i, 1)\f$),
+          both floored at 10; 2 = Sauter 1999 eqs. 18d and 18e (the same Z), no floor (see @ref eval_bootstrap).
+          (Internal default: 1)
         @param imp_pressure Count the impurity in the ion pressure and its gradient, \f$(n_i + n_{imp}) T_i\f$, with
           \f$n_{imp} = (n_e - n_i)^2/(Z_{eff} n_e - n_i)\f$, the one impurity species that with main ions of charge 1
           gives quasineutrality and \f$Z_{eff}\f$ (zero where \f$n_i \geq n_e\f$ or \f$Z_{eff} n_e \leq n_i\f$).
@@ -3327,11 +3333,16 @@ class TokaMaker_equilibrium():
         @param bs_model Bootstrap coefficients \f$L_{31}, L_{32}, L_{34}, \alpha\f$ in the same `jboot1` form: 1 = Redl
           et al. 2021 (\f$L_{34} = L_{31}\f$); 2 = Sauter et al. 1999 with the sign of the 2002 erratum (see
           `bootstrap.redl_bootstrap`, `coefficient_model`). (Internal default: 1)
+        @param ion_charge_model Ion charge \f$Z\f$ in \f$\nu_{i*}\f$ (as \f$Z^4\f$) and in \f$\ln\Lambda_{ii}\f$: 1 = the
+          Koh multi-species form, \f$Z^4 = (n_e/n_i) Z_{eff}\f$ and \f$Z = \max(n_e/n_i, 1)\f$; 2 = the main-ion charge in
+          both, as the 2002 erratum of Sauter 1999 prescribes for eqs. 18c and 18e (the main ions have charge 1).
+          `bs_model=2, ln_lambda_model=2, ion_charge_model=2` is the published Sauter 1999 model. (Internal default: 1)
         '''
         ops = _BOOT_OPS_DEFAULTS if self._boot_ops is None else self._boot_ops
         _check_boot_models(ops['ln_lambda_model'] if ln_lambda_model is None else ln_lambda_model,
                            ops['imp_pressure'] if imp_pressure is None else imp_pressure,
-                           ops['bs_model'] if bs_model is None else bs_model)
+                           ops['bs_model'] if bs_model is None else bs_model,
+                           ops['ion_charge_model'] if ion_charge_model is None else ion_charge_model)
         if self._boot_ops is None:
             self._boot_ops = dict(_BOOT_OPS_DEFAULTS)
         for key, val in (('isolate_edge_jbs', isolate_edge_jbs), ('scale_jbs', scale_jbs), ('djbs_tol', djbs_tol),
@@ -3340,7 +3351,7 @@ class TokaMaker_equilibrium():
                          ('saw_q_s', saw_q_s), ('saw_dq', saw_dq), ('saw_tol', saw_tol), ('saw_relax', saw_relax),
                          ('saw_ramp', saw_ramp), ('saw_rule', saw_rule),
                          ('ln_lambda_model', ln_lambda_model), ('imp_pressure', imp_pressure),
-                         ('bs_model', bs_model)):
+                         ('bs_model', bs_model), ('ion_charge_model', ion_charge_model)):
             if val is not None:
                 self._boot_ops[key] = type(_BOOT_OPS_DEFAULTS[key])(val)
         if self._boot_ops['saw_q_s'] < 0.0 or self._boot_ops['saw_dq'] <= 0.0 or not (0.0 < self._boot_ops['saw_relax'] <= 1.0) \
@@ -3394,7 +3405,7 @@ class TokaMaker_equilibrium():
         return result if result else None
 
     def eval_bootstrap(self, psi, te, ti, ne, ni, Zeff, nimp=None, ln_lambda_model=None, imp_pressure=None,
-                       bs_model=None):
+                       bs_model=None, ion_charge_model=None):
         r'''! Evaluate the bootstrap current of the internal solver on the current equilibrium, without solving
 
         This is the evaluation that @ref TokaMaker.TokaMaker.solve_bootstrap "solve_bootstrap" makes at each
@@ -3426,6 +3437,8 @@ class TokaMaker_equilibrium():
           set for the solve, else False)
         @param bs_model Bootstrap coefficients, 1 (Redl 2021) or 2 (Sauter 1999) (see @ref set_boot_ops; default:
           the value set for the solve, else 1)
+        @param ion_charge_model Ion charge in \f$\nu_{i*}\f$ and \f$\ln\Lambda_{ii}\f$, 1 (Koh form) or 2 (main-ion
+          charge) (see @ref set_boot_ops; default: the value set for the solve, else 1)
         @result Dictionary of 1-D numpy arrays on `psi`: `'psi_n'`; `'jdotB_bs_raw'`, `'jphi_bs_raw'` and
           `'jphi_pd_raw'` as in @ref get_boot_profs; `'f_t'` (trapped fraction), `'nu_e_star'` and `'nu_i_star'`
           (collisionalities), which are NaN on the LCFS (not evaluated) and, on an axis node, their limits
@@ -3442,7 +3455,8 @@ class TokaMaker_equilibrium():
         ln_lambda_model = ops['ln_lambda_model'] if ln_lambda_model is None else ln_lambda_model
         imp_pressure = ops['imp_pressure'] if imp_pressure is None else imp_pressure
         bs_model = ops['bs_model'] if bs_model is None else bs_model
-        _check_boot_models(ln_lambda_model, imp_pressure, bs_model)
+        ion_charge_model = ops['ion_charge_model'] if ion_charge_model is None else ion_charge_model
+        _check_boot_models(ln_lambda_model, imp_pressure, bs_model, ion_charge_model)
         imp_mode = 2 if nimp is not None else (1 if imp_pressure else 0)
         # Fortran nodes: OFT convention (0 = LCFS), increasing
         flip = slice(None, None, -1) if self.psi_convention == 0 else slice(None)
@@ -3471,8 +3485,8 @@ class TokaMaker_equilibrium():
         profs = [profs[name] for name in ('te', 'ti', 'ne', 'ni', 'Zeff', 'nimp')]
         out = numpy.zeros((6, n), dtype=numpy.float64)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_eval_bootstrap(self.c_ptr, n, psi_c, *profs, int(ln_lambda_model), imp_mode, int(bs_model), out,
-                                 error_string)
+        tokamaker_eval_bootstrap(self.c_ptr, n, psi_c, *profs, int(ln_lambda_model), imp_mode, int(bs_model),
+                                 int(ion_charge_model), out, error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
         if psi_c[0] == 0.0:
