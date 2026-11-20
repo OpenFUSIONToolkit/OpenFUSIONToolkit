@@ -27,6 +27,7 @@ configure_file( test_TokaMaker_namelist.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY 
 configure_file( test_TokaMaker_kinetic_coordinates.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_zeff_sources.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_kinetics.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_ti_coverage.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_edge.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_edge_detector.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_pressure.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
