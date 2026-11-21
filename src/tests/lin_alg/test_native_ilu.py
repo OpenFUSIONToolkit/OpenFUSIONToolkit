@@ -18,7 +18,7 @@ oft_in_template = """
  meshname='cube'
  cad_type=92
  nlevels={0}
- nbase=3
+ nbase={3}
  grid_order=1
 /
 
@@ -39,12 +39,22 @@ def write_input(nprocs, case_id, order=2):
         nlevels = 4
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
-        fid.write(oft_in_template.format(nlevels, case_id, order))
+        fid.write(oft_in_template.format(nlevels, case_id, order, 3))
 
-def run_ilu(nprocs, case_id):
+def run_ilu(nprocs, case_id, nthreads=None):
     write_input(nprocs, case_id)
-    if not run_OFT("./test_native_ilu", nprocs, 60):
-        return None
+    # Thread count for this run only (other tests use the caller's OMP_NUM_THREADS)
+    omp_save = os.environ.get('OMP_NUM_THREADS')
+    if nthreads is not None:
+        os.environ['OMP_NUM_THREADS'] = str(nthreads)
+    try:
+        if not run_OFT("./test_native_ilu", nprocs, 60):
+            return None
+    finally:
+        if omp_save is None:
+            os.environ.pop('OMP_NUM_THREADS', None)
+        else:
+            os.environ['OMP_NUM_THREADS'] = omp_save
     with open('ilu.results', 'r') as fid:
         nfail = int(fid.readline())
         its = [int(val) for val in fid.readline().split()]
@@ -120,10 +130,37 @@ def test_ilu_direct_mpi2_abort():
     assert result.returncode != 0
     assert std_err.find('distributed across processes') > -1
 
+@pytest.mark.coverage
+@pytest.mark.parametrize("nthreads", (1, 2, 4))
+def test_ilu_threaded(nthreads):
+    '''Level-scheduled (OpenMP threaded) ILU(0) solve on a non-symmetric variant of the quadratic
+    Lagrange Laplacian, run with 1, 2 and 4 threads: the schedules group rows by dependency level
+    (checked against the matrix structure), the scheduled solve is used exactly when more than one
+    thread is available, and its solutions are bitwise identical to the serial solve for real and
+    complex values, with and without replaced pivots and a diagonal shift, and 2 to 4 threads.
+    Inside a parallel region the solve runs serially, patterns without a diagonal entry in every
+    row are never threaded, and the threaded ILU(0) solver matches the serial one bitwise.'''
+    its = run_ilu(1, 5, nthreads)
+    assert its is not None
+
+@pytest.mark.mpi
+def test_ilu_schwarz_mpi2():
+    '''GMRES on the Poisson equation preconditioned by Schwarz (one subdomain per process, overlap 1)
+    with ILU(0) on 2 processes and 2 threads, with and without the threaded solve: iteration
+    counts and solutions must be identical. Also reports wall times (end-to-end timing harness;
+    larger cases are run by hand by raising nlevels and order in oft.in).'''
+    its = run_ilu(2, 6, 2)
+    assert its is not None
+    print("Iterations: ", its)
+    assert its[0] > 0 and its[0] == its[1]
+
 def test_ilu_timing():
     '''Timing harness for the ILU(0) factorization and solve (Laplacian, quadratic Lagrange
-    elements, one process) on a small mesh; checks that it runs and reports the timings.
-    Larger cases are run by hand by raising nlevels/nbase and order in oft.in.'''
+    elements, one process) on a small mesh; checks that it runs and reports the timings, including
+    the factorization and the serial and level-scheduled solves for 1, 2, 4, ... threads (up to
+    OMP_NUM_THREADS).
+    Larger cases are run by hand by raising nlevels and nbase (equal, for one process) and order
+    in oft.in.'''
     write_input(1, 4)
     assert run_OFT("./test_native_ilu", 1, 60)
     with open('ilu_timing.results', 'r') as fid:

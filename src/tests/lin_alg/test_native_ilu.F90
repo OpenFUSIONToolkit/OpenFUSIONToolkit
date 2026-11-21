@@ -21,7 +21,19 @@
 !! - 3: ILU(0) applied directly to a distributed operator (aborts on more than one
 !!   process, solves on one).
 !! - 4: Timing of the ILU(0) factorization and solve for the Lagrange Laplacian of
-!!   order `order` on a single process (written to `ilu_timing.results`).
+!!   order `order` on a single process (written to `ilu_timing.results`), and of the
+!!   factorization and the serial and level-scheduled (threaded) solves for 1, 2, 4,
+!!   ... threads.
+!! - 5: Level-scheduled (threaded) ILU(0) solve and solver on a non-symmetric variant
+!!   of the Lagrange Laplacian: schedule structure, bitwise identity with the serial
+!!   solve (real and complex, with pivot replacement and diagonal shift, for several
+!!   thread counts), the serial path inside parallel regions, and the threaded solver
+!!   against the serial one.
+!! - 6: GMRES on the Laplacian of order `order` preconditioned by Schwarz (one
+!!   subdomain per process, overlap 1) with ILU(0), with and without threading:
+!!   iteration counts and solutions must be identical; wall times of the first
+!!   solve (including setup and factorization) and of a repeated solve are written
+!!   to `ilu_timing.results`.
 !!
 !! @ingroup testing
 !------------------------------------------------------------------------------
@@ -33,11 +45,14 @@ USE multigrid_build, ONLY: multigrid_construct
 USE oft_stitching, ONLY: oft_seam
 USE oft_la_base, ONLY: oft_vector, oft_matrix
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_vector, oft_native_pattern, &
-  native_pattern_create, native_matrix_set_pattern, native_matrix_cast
-USE oft_native_solvers, ONLY: oft_bjprecond, oft_native_gmres_solver
+  native_pattern_create, native_matrix_set_pattern, native_matrix_cast, native_pattern_diag, &
+  native_pattern_ilu_sched
+USE oft_native_solvers, ONLY: oft_bjprecond, oft_schwarz_precond, oft_native_gmres_solver
 USE oft_solver_base, ONLY: oft_solver
 USE oft_lu, ONLY: oft_ilusolver
-USE oft_native_kernels, ONLY: nk_ilu0_factor, nk_ilu0_solve
+USE oft_native_kernels, ONLY: nk_ilu0_factor, nk_ilu0_solve, nk_ilu0_sched_values, &
+  native_ilu_sched, native_level_sched, native_ilu_sched_build, native_ilu_sched_free, &
+  native_ilu_sched_stats, native_ilu_sched_active, native_ilu_level_rows
 USE fem_base, ONLY: oft_ml_fem_type
 USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: oft_lag_zerob, oft_lag_getlop, oft_lag_getmop
@@ -83,6 +98,16 @@ SELECT CASE(case_id)
     CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,minlev=-1)
     lag_zerob%ML_lag_rep=>ML_oft_lagrange
     CALL test_timing()
+  CASE(5)
+    CALL multigrid_construct(mg_mesh)
+    CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,minlev=-1)
+    lag_zerob%ML_lag_rep=>ML_oft_lagrange
+    CALL test_threaded()
+  CASE(6)
+    CALL multigrid_construct(mg_mesh)
+    CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,minlev=-1)
+    lag_zerob%ML_lag_rep=>ML_oft_lagrange
+    CALL test_schwarz_timing()
   CASE DEFAULT
     CALL oft_abort('Unknown test case','main',__FILE__)
 END SELECT
@@ -699,10 +724,415 @@ IF(oft_env%head_proc)THEN
   WRITE(io_unit,*)tsetup,tfactor,tsolve
   CLOSE(io_unit)
 END IF
+CALL timing_kernels(A_native,MAX(2,nfactor/2),nsolve)
 CALL ilu%delete
 CALL u%delete; CALL g%delete
 DEALLOCATE(u,g)
 CALL lop%delete
 DEALLOCATE(lop)
 END SUBROUTINE test_timing
+! Time the ILU(0) kernels for 1, 2, 4, ... threads (up to the OpenMP maximum): the
+! (serial) factorization, and the serial and level-scheduled solves with the profitability
+! heuristic overridden (min over batches, per call). Also prints the level structure of
+! the matrix.
+SUBROUTINE timing_kernels(A,nfactor,nsolve)
+CLASS(oft_native_matrix), INTENT(in) :: A
+INTEGER(i4), INTENT(in) :: nfactor,nsolve
+INTEGER(i4), PARAMETER :: nbatch=5
+TYPE(native_ilu_sched) :: sched
+TYPE(oft_timer) :: timer
+INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: dloc
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: fac,sfac,x,b
+INTEGER(i4) :: i,k,nt,nthreads_max,nrep,ierr
+REAL(r8) :: tf,ts(2)
+LOGICAL :: use_solve
+dloc=>native_pattern_diag(A%pattern)
+sched=native_pattern_ilu_sched(A%pattern)
+use_solve=sched%use_solve
+sched%use_solve=.TRUE.
+ALLOCATE(fac(A%nnz),sfac(A%nnz),x(A%nr),b(A%nr))
+b=1.d0
+nthreads_max=omp_get_max_threads()
+IF(oft_env%head_proc)THEN
+  CALL native_ilu_sched_stats(sched,'ILU schedule: ')
+  WRITE(*,'(A,L2)')'ILU schedule: heuristic would use threaded solve: ',use_solve
+  WRITE(*,'(A)')'ILU kernels:  threads          factor (s)    solve serial (s)    solve sched (s)'
+END IF
+nt=1
+DO WHILE(nt<=nthreads_max)
+  CALL omp_set_num_threads(nt)
+  tf=HUGE(1.d0); ts=HUGE(1.d0)
+  DO k=1,nbatch
+    CALL timer%tick
+    DO i=1,nfactor
+      CALL nk_ilu0_factor(A%nr,A%kr,A%lc,dloc,A%M,1.d-12,0.d0,fac,nrep,ierr)
+    END DO
+    tf=MIN(tf,timer%tock()/REAL(nfactor,r8))
+    CALL timer%tick
+    DO i=1,nsolve
+      x=b
+      CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x)
+    END DO
+    ts(1)=MIN(ts(1),timer%tock()/REAL(nsolve,r8))
+    CALL nk_ilu0_sched_values(A%nr,A%kr,dloc,fac,sched,sfac)
+    CALL timer%tick
+    DO i=1,nsolve
+      x=b
+      CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x,sched,sfac)
+    END DO
+    ts(2)=MIN(ts(2),timer%tock()/REAL(nsolve,r8))
+  END DO
+  IF(oft_env%head_proc)WRITE(*,'(A,I8,3ES20.4)')'ILU kernels: ',nt,tf,ts
+  nt=2*nt
+END DO
+CALL omp_set_num_threads(nthreads_max)
+CALL native_ilu_sched_free(sched)
+DEALLOCATE(fac,sfac,x,b)
+END SUBROUTINE timing_kernels
+! Bitwise equality of real and complex arrays
+FUNCTION same_r(x,y) RESULT(same)
+REAL(r8), INTENT(in) :: x(:),y(:)
+LOGICAL :: same
+same=(SIZE(x)==SIZE(y))
+IF(same)same=ALL(TRANSFER(x,0_i8,SIZE(x))==TRANSFER(y,0_i8,SIZE(y)))
+END FUNCTION same_r
+FUNCTION same_c(x,y) RESULT(same)
+COMPLEX(c8), INTENT(in) :: x(:),y(:)
+LOGICAL :: same
+same=(SIZE(x)==SIZE(y))
+IF(same)same=ALL(TRANSFER(x,0_i8,2*SIZE(x))==TRANSFER(y,0_i8,2*SIZE(y)))
+END FUNCTION same_c
+! Level of each row in one sweep of a schedule
+SUBROUTINE row_levels(nr,ls,level)
+INTEGER(i4), INTENT(in) :: nr
+TYPE(native_level_sched), INTENT(in) :: ls
+INTEGER(i4), INTENT(out) :: level(nr)
+INTEGER(i4) :: lev,k
+DO lev=1,ls%nlevels
+  DO k=ls%lptr(lev),ls%lptr(lev+1)-1
+    level(ls%perm(k))=lev
+  END DO
+END DO
+END SUBROUTINE row_levels
+! Structure of level schedules: each sweep is a permutation grouped by level with every
+! dependency in an earlier level, segments cover the levels in order with single-level
+! parallel segments of at least min_rows rows, and the reordered layout matches the rows
+FUNCTION sched_valid(A,sched,min_rows) RESULT(valid)
+CLASS(oft_native_matrix), INTENT(in) :: A
+TYPE(native_ilu_sched), INTENT(in) :: sched
+INTEGER(i4), INTENT(in) :: min_rows
+LOGICAL :: valid
+INTEGER(i4) :: i,j,k,nl,nu
+INTEGER(i4), ALLOCATABLE :: lvl(:),lvu(:),cnt(:)
+valid=(sched%nr==A%nr).AND.(sched%nnz==A%nnz)
+IF(.NOT.valid)RETURN
+ALLOCATE(lvl(A%nr),lvu(A%nr),cnt(A%nr))
+lvl=0; lvu=0
+CALL row_levels(A%nr,sched%lower,lvl)
+CALL row_levels(A%nr,sched%upper,lvu)
+valid=ALL(lvl>0).AND.ALL(lvu>0)
+!---Permutations with inverse
+cnt=0
+DO k=1,A%nr
+  cnt(sched%lower%perm(k))=cnt(sched%lower%perm(k))+1
+  valid=valid.AND.(sched%lower%ipos(sched%lower%perm(k))==k).AND.(sched%upper%ipos(sched%upper%perm(k))==k)
+END DO
+valid=valid.AND.ALL(cnt==1)
+!---Dependencies in earlier levels, and level 1 rows have none
+nl=0; nu=0
+DO i=1,A%nr
+  DO j=A%kr(i),A%kr(i+1)-1
+    IF(A%lc(j)<i)THEN
+      valid=valid.AND.(lvl(A%lc(j))<lvl(i))
+      nl=nl+1
+    ELSE IF(A%lc(j)>i)THEN
+      valid=valid.AND.(lvu(A%lc(j))<lvu(i))
+      nu=nu+1
+    END IF
+  END DO
+END DO
+valid=valid.AND.(sched%nnzl==nl).AND.(sched%lower%kp(A%nr+1)-1==nl).AND.(sched%upper%kp(A%nr+1)-1==A%nnz)
+DO k=1,A%nr
+  i=sched%lower%perm(k)
+  valid=valid.AND.(sched%lower%kp(k+1)-sched%lower%kp(k)==COUNT(A%lc(A%kr(i):A%kr(i+1)-1)<i))
+  i=sched%upper%perm(k)
+  valid=valid.AND.(sched%col(sched%upper%kp(k))==sched%lower%ipos(i))
+END DO
+!---Segments
+valid=valid.AND.seg_valid(A%nr,sched%lower,min_rows).AND.seg_valid(A%nr,sched%upper,min_rows)
+DEALLOCATE(lvl,lvu,cnt)
+END FUNCTION sched_valid
+! Segments of one sweep cover its levels in order, with single-level parallel segments
+! of at least min_rows rows
+FUNCTION seg_valid(nr,ls,min_rows) RESULT(ok)
+INTEGER(i4), INTENT(in) :: nr
+TYPE(native_level_sched), INTENT(in) :: ls
+INTEGER(i4), INTENT(in) :: min_rows
+LOGICAL :: ok
+INTEGER(i4) :: lev,npar,s
+ok=(ls%sptr(1)==1).AND.(ls%sptr(ls%nseg+1)==nr+1).AND.(ls%lptr(ls%nlevels+1)==nr+1)
+npar=0
+DO s=1,ls%nseg
+  ok=ok.AND.(ls%sptr(s+1)>ls%sptr(s)).AND.ANY(ls%lptr==ls%sptr(s))
+  IF(ls%spar(s))THEN
+    npar=npar+ls%sptr(s+1)-ls%sptr(s)
+    ok=ok.AND.(ls%sptr(s+1)-ls%sptr(s)>=min_rows)
+    DO lev=1,ls%nlevels
+      IF(ls%lptr(lev)==ls%sptr(s))ok=ok.AND.(ls%lptr(lev+1)==ls%sptr(s+1))
+    END DO
+  END IF
+END DO
+ok=ok.AND.(npar==ls%npar)
+END FUNCTION seg_valid
+! Factor with the (serial) real kernel, then solve with the serial and the scheduled
+! kernels and compare bitwise; returns the number of replaced pivots and the error flag
+SUBROUTINE compare_real(A,dloc,vals,b,sched,ptol,shift,name,nrep,ierr)
+CLASS(oft_native_matrix), INTENT(in) :: A
+INTEGER(i4), INTENT(in) :: dloc(:)
+REAL(r8), INTENT(in) :: vals(:),b(:)
+TYPE(native_ilu_sched), INTENT(in) :: sched
+REAL(r8), INTENT(in) :: ptol,shift
+CHARACTER(LEN=*), INTENT(in) :: name
+INTEGER(i4), INTENT(out) :: nrep,ierr
+REAL(r8), ALLOCATABLE :: fac(:),sfac(:),x0(:),x1(:)
+ALLOCATE(fac(A%nnz),sfac(A%nnz),x0(A%nr),x1(A%nr))
+CALL nk_ilu0_factor(A%nr,A%kr,A%lc,dloc,vals,ptol,shift,fac,nrep,ierr)
+CALL check(name//': factorization succeeded',ierr==0)
+IF(ierr==0)THEN
+  x0=b
+  CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x0)
+  CALL nk_ilu0_sched_values(A%nr,A%kr,dloc,fac,sched,sfac)
+  x1=b
+  CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x1,sched,sfac)
+  CALL check(name//': identical solution',same_r(x0,x1))
+END IF
+DEALLOCATE(fac,sfac,x0,x1)
+END SUBROUTINE compare_real
+! Complex version of compare_real
+SUBROUTINE compare_cplx(A,dloc,vals,b,sched,ptol,shift,name,nrep,ierr)
+CLASS(oft_native_matrix), INTENT(in) :: A
+INTEGER(i4), INTENT(in) :: dloc(:)
+COMPLEX(c8), INTENT(in) :: vals(:),b(:)
+TYPE(native_ilu_sched), INTENT(in) :: sched
+REAL(r8), INTENT(in) :: ptol,shift
+CHARACTER(LEN=*), INTENT(in) :: name
+INTEGER(i4), INTENT(out) :: nrep,ierr
+COMPLEX(c8), ALLOCATABLE :: fac(:),sfac(:),x0(:),x1(:)
+ALLOCATE(fac(A%nnz),sfac(A%nnz),x0(A%nr),x1(A%nr))
+CALL nk_ilu0_factor(A%nr,A%kr,A%lc,dloc,vals,ptol,shift,fac,nrep,ierr)
+CALL check(name//': factorization succeeded',ierr==0)
+IF(ierr==0)THEN
+  x0=b
+  CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x0)
+  CALL nk_ilu0_sched_values(A%nr,A%kr,dloc,fac,sched,sfac)
+  x1=b
+  CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x1,sched,sfac)
+  CALL check(name//': identical solution',same_c(x0,x1))
+END IF
+DEALLOCATE(fac,sfac,x0,x1)
+END SUBROUTINE compare_cplx
+! Level-scheduled ILU(0) solve and solver against the serial ones (bitwise)
+SUBROUTINE test_threaded()
+CLASS(oft_matrix), POINTER :: lop => NULL()
+CLASS(oft_native_matrix), POINTER :: A
+CLASS(oft_vector), POINTER :: u1,u2,g
+TYPE(native_ilu_sched) :: sched
+TYPE(native_ilu_sched), POINTER :: psched
+TYPE(oft_ilusolver) :: ilu1,ilu2
+INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: dloc
+REAL(r8), ALLOCATABLE :: av(:),b(:),fac0(:),sfac0(:),xt(:),x0(:)
+REAL(r8), POINTER, DIMENSION(:) :: v1,v2
+COMPLEX(c8), ALLOCATABLE :: cav(:),cb(:)
+INTEGER(i4) :: i,j,k,nt,nthreads,nrep,ierr
+INTEGER(i4) :: minr(3)
+LOGICAL :: ok,in_par
+CHARACTER(LEN=40) :: tag
+CALL oft_lag_getlop(ML_oft_lagrange%current_level,lop,'zerob')
+IF(.NOT.native_matrix_cast(A,lop))CALL oft_abort('Native matrix required','test_threaded',__FILE__)
+dloc=>native_pattern_diag(A%pattern)
+nthreads=omp_get_max_threads()
+!---Non-symmetric real and complex values with the pattern of the operator
+ALLOCATE(av(A%nnz),cav(A%nnz),b(A%nr),cb(A%nr))
+DO i=1,A%nr
+  DO j=A%kr(i),A%kr(i+1)-1
+    av(j)=A%M(j)*(1.d0+0.2d0*SIN(REAL(i+3*A%lc(j),r8)))
+    cav(j)=av(j)*CMPLX(1.d0,0.3d0*COS(REAL(j,r8)),c8)
+  END DO
+  b(i)=1.d0+SIN(0.7d0*REAL(i,r8))
+  cb(i)=CMPLX(b(i),COS(0.3d0*REAL(i,r8)),c8)
+END DO
+!---Schedules with all levels parallel, mixed parallel and serial segments, and the default
+minr=[1,8,native_ilu_level_rows]
+DO k=1,3
+  WRITE(tag,'(A,I0)')'min_rows=',minr(k)
+  CALL native_ilu_sched_build(A%nr,A%kr,A%lc,sched,min_rows=minr(k))
+  CALL check('Schedule structure, '//TRIM(tag),sched_valid(A,sched,minr(k)))
+  !---Force the scheduled solve (the heuristic would not use it on small matrices)
+  sched%use_solve=.TRUE.
+  CALL check('Scheduled solve used iff threads>1, '//TRIM(tag), &
+    native_ilu_sched_active(sched,A%nr).EQV.(nthreads>1))
+  CALL check('Schedule rejected for other sizes',.NOT.native_ilu_sched_active(sched,A%nr+1))
+  CALL compare_real(A,dloc,av,b,sched,1.d-12,0.d0,'Real '//TRIM(tag),nrep,ierr)
+  CALL check('Real: no error or replaced pivots',(ierr==0).AND.(nrep==0))
+  !---Large pivot threshold (many replaced pivots) and diagonal shift
+  CALL compare_real(A,dloc,av,b,sched,0.9d0,0.1d0,'Real pivots '//TRIM(tag),nrep,ierr)
+  CALL check('Real: pivots replaced',(ierr==0).AND.(nrep>0).AND.(nrep<A%nr))
+  IF(oft_env%head_proc)WRITE(*,'(3A,I0,A,I0)')'Replaced pivots (',TRIM(tag),'): ',nrep,' of ',A%nr
+  CALL compare_cplx(A,dloc,cav,cb,sched,1.d-12,0.d0,'Complex '//TRIM(tag),nrep,ierr)
+  CALL compare_cplx(A,dloc,cav,cb,sched,0.9d0,0.1d0,'Complex pivots '//TRIM(tag),nrep,ierr)
+  CALL check('Complex: pivots replaced',(ierr==0).AND.(nrep>0).AND.(nrep<A%nr))
+END DO
+!---Other thread counts in the same run (oversubscribed if there are fewer cores)
+DO nt=2,4
+  CALL omp_set_num_threads(nt)
+  WRITE(tag,'(A,I0)')'threads=',nt
+  CALL compare_real(A,dloc,av,b,sched,0.9d0,0.1d0,'Real '//TRIM(tag),nrep,ierr)
+  CALL compare_cplx(A,dloc,cav,cb,sched,0.9d0,0.1d0,'Complex '//TRIM(tag),nrep,ierr)
+END DO
+CALL omp_set_num_threads(nthreads)
+!---Inside a parallel region (eg. block-Jacobi with several blocks) the solve runs serially
+ALLOCATE(fac0(A%nnz),sfac0(A%nnz),x0(A%nr))
+CALL nk_ilu0_factor(A%nr,A%kr,A%lc,dloc,av,0.9d0,0.1d0,fac0,nrep,ierr)
+CALL nk_ilu0_sched_values(A%nr,A%kr,dloc,fac0,sched,sfac0)
+x0=b
+CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac0,x0)
+ok=.TRUE.
+!$omp parallel num_threads(2) private(xt,in_par) reduction(.AND.:ok)
+in_par=omp_in_parallel()
+ALLOCATE(xt(A%nr))
+ok=.NOT.(in_par.AND.native_ilu_sched_active(sched,A%nr))
+xt=b
+CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac0,xt,sched,sfac0)
+ok=ok.AND.same_r(xt,x0)
+DEALLOCATE(xt)
+!$omp end parallel
+CALL check('Serial path inside parallel region',ok)
+DEALLOCATE(fac0,sfac0,x0)
+!---No threading for patterns without a diagonal entry in every row (3x3, none in row 2)
+CALL native_ilu_sched_build(3,[1,3,4,6],[1,3,1,2,3],sched,min_rows=1)
+sched%use_solve=.TRUE.
+CALL check('Schedule unused without diagonal',.NOT.native_ilu_sched_active(sched,3))
+CALL native_ilu_sched_free(sched)
+!---Pattern schedules are built once and shared
+psched=>native_pattern_ilu_sched(A%pattern)
+CALL check('Pattern schedule shared',ASSOCIATED(psched,native_pattern_ilu_sched(A%pattern)))
+CALL check('Pattern schedule structure',sched_valid(A,psched,native_ilu_level_rows))
+!---Threaded solver against the serial one (scheduled solve forced on the pattern schedule)
+psched%use_solve=.TRUE.
+CALL ML_oft_lagrange%vec_create(u1)
+CALL ML_oft_lagrange%vec_create(u2)
+CALL ML_oft_lagrange%vec_create(g)
+NULLIFY(v1)
+CALL g%get_local(v1)
+v1=b
+CALL g%restore_local(v1)
+ilu1%A=>lop
+ilu2%A=>lop
+ilu2%threaded=.FALSE.
+ilu1%pivot_tol=0.9d0
+ilu2%pivot_tol=0.9d0
+CALL ilu1%apply(u1,g)
+CALL ilu2%apply(u2,g)
+CALL check('Threaded solver: same replaced pivots',(ilu1%npivot_replaced==ilu2%npivot_replaced) &
+  .AND.(ilu1%npivot_replaced>0))
+CALL check('Threaded solver: schedule used iff threads>1', &
+  ALLOCATED(ilu1%native_struct%sfac).EQV.(nthreads>1))
+CALL check('Serial solver: no schedule',.NOT.ALLOCATED(ilu2%native_struct%sfac))
+!---Second application (reused factors) and a refactorization
+CALL ilu1%apply(u1,g)
+CALL ilu1%update
+CALL ilu1%apply(u1,g)
+NULLIFY(v1,v2)
+CALL u1%get_local(v1)
+CALL u2%get_local(v2)
+CALL check('Threaded solver: identical solution',same_r(v1,v2))
+DEALLOCATE(v1,v2)
+psched%use_solve=.FALSE.
+CALL ilu1%delete; CALL ilu2%delete
+CALL u1%delete; CALL u2%delete; CALL g%delete
+DEALLOCATE(u1,u2,g)
+DEALLOCATE(av,cav,b,cb)
+CALL lop%delete
+DEALLOCATE(lop)
+END SUBROUTINE test_threaded
+! GMRES with Schwarz (one subdomain per process, overlap 1) and ILU(0), with threading
+! enabled and disabled: identical iterations and solutions, and wall times of a first
+! solve (setup, factorization and iterations) and of a repeated solve
+SUBROUTINE test_schwarz_timing()
+CLASS(oft_vector), POINTER :: u,v,b
+CLASS(oft_matrix), POINTER :: lop => NULL()
+CLASS(oft_matrix), POINTER :: mop => NULL()
+REAL(r8), POINTER, DIMENSION(:) :: vals
+REAL(r8), ALLOCATABLE :: u1(:)
+REAL(r8) :: times(2,2)
+INTEGER(i4) :: k
+CALL ML_oft_lagrange%vec_create(u)
+CALL ML_oft_lagrange%vec_create(v)
+CALL ML_oft_lagrange%vec_create(b)
+CALL oft_lag_getlop(ML_oft_lagrange%current_level,lop,'zerob')
+CALL oft_lag_getmop(ML_oft_lagrange%current_level,mop,'none')
+CALL u%set(1.d0)
+CALL mop%apply(u,b)
+CALL lag_zerob%apply(b)
+DO k=1,2
+  CALL schwarz_solve(lop,u,v,b,k==1,times(:,k),its(k))
+  NULLIFY(vals)
+  CALL u%get_local(vals)
+  IF(k==1)THEN
+    ALLOCATE(u1(SIZE(vals)))
+    u1=vals
+  ELSE
+    CALL check('Schwarz: identical solution with and without threading',same_r(u1,vals))
+  END IF
+  DEALLOCATE(vals)
+END DO
+CALL check('Schwarz: same iterations with and without threading',its(1)==its(2))
+IF(oft_env%head_proc)THEN
+  WRITE(*,'(A,I0,A,I0,A,I0)')'Schwarz timing: procs = ',oft_env%nprocs,', threads = ', &
+    omp_get_max_threads(),', iterations = ',its(1)
+  WRITE(*,'(A,2ES12.4)')'Schwarz timing (s), threaded: first solve, repeated solve = ',times(:,1)
+  WRITE(*,'(A,2ES12.4)')'Schwarz timing (s), serial:   first solve, repeated solve = ',times(:,2)
+  OPEN(NEWUNIT=io_unit,FILE='ilu_timing.results')
+  WRITE(io_unit,*)oft_env%nprocs,omp_get_max_threads(),its(1)
+  WRITE(io_unit,*)times(:,1)
+  WRITE(io_unit,*)times(:,2)
+  CLOSE(io_unit)
+END IF
+DEALLOCATE(u1)
+CALL u%delete; CALL v%delete; CALL b%delete
+DEALLOCATE(u,v,b)
+CALL lop%delete; CALL mop%delete
+DEALLOCATE(lop,mop)
+END SUBROUTINE test_schwarz_timing
+! Two solves of lop u = b with GMRES and one Schwarz/ILU(0) preconditioner (threaded or
+! not); wall times and iterations
+SUBROUTINE schwarz_solve(lop,u,v,b,threaded,times,nits)
+CLASS(oft_matrix), POINTER, INTENT(in) :: lop
+CLASS(oft_vector), INTENT(inout) :: u,v,b
+LOGICAL, INTENT(in) :: threaded
+REAL(r8), INTENT(out) :: times(2)
+INTEGER(i4), INTENT(out) :: nits
+TYPE(oft_native_gmres_solver) :: linv
+TYPE(oft_schwarz_precond), TARGET :: sw
+TYPE(oft_ilusolver), TARGET :: sub
+TYPE(oft_timer) :: timer
+INTEGER(i4) :: i
+sub%threaded=threaded
+sw%overlap=1
+sw%pre=>sub
+linv%A=>lop
+linv%its=-3
+linv%nrits=20
+linv%pre=>sw
+DO i=1,2
+  CALL u%set(0.d0)
+  CALL v%add(0.d0,1.d0,b)
+  CALL timer%tick
+  CALL linv%apply(u,v)
+  times(i)=timer%tock()
+  IF(i==1)nits=linv%cits
+END DO
+CALL check('Schwarz: same iterations on repeated solve',linv%cits==nits)
+CALL sw%delete
+END SUBROUTINE schwarz_solve
 END PROGRAM test_native_ilu
