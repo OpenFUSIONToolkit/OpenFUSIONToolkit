@@ -11,5 +11,6 @@
 '''
 from ._core import TokaMaker
 from .mug_tok import MUGToksim
+from .pulse_opt import optimize_trajectories
 
-__all__ = ["TokaMaker", "MUGToksim"]
+__all__ = ["TokaMaker", "MUGToksim", "optimize_trajectories"]
