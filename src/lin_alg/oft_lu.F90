@@ -552,7 +552,7 @@ INTEGER(i4), POINTER :: csr_map(:),kr_tmp(:)
 LOGICAL :: graph_changed
 REAL(r8), POINTER, DIMENSION(:) :: csc_vals,vtmp
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: mat_vals !< Matrix values (`M` or `Mfull`, contiguous: passed to explicit-shape arguments without copies)
-REAL(r8), POINTER, DIMENSION(:,:) :: vals,b
+REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: vals,b !< RHS/solution work arrays (contiguous: passed to explicit-shape and implicit-interface arguments without copies)
 CLASS(oft_native_matrix), POINTER :: A_native
 CLASS(oft_matrix), POINTER :: A_tmp
 TYPE(oft_timer) :: mytimer
@@ -691,7 +691,9 @@ END IF
 IF(self%nrhs>1)THEN
   nrhs=self%nrhs
   DO i=2,self%nrhs
-    vals(:,i) = self%sec_rhs(:,i-1)
+    DO j=1,A_native%nr
+      vals(j,i) = self%sec_rhs(j,i-1)
+    END DO
   END DO
 END IF
 ldb=A_native%nr
@@ -825,7 +827,14 @@ CASE("superd")
   CASE("mkl")
 #ifdef HAVE_MKL
     ALLOCATE(b(A_native%nr,self%nrhs))
-    b=vals
+    !---Explicit loops: the pointer-to-pointer assignment `b=vals` is evaluated in a stack
+    !   temporary of the size of the RHS (possible aliasing), which can overflow the stack of
+    !   OpenMP threads (block sub-solvers are factored in parallel), eg. with Intel compilers
+    DO j=1,self%nrhs
+      DO i=1,A_native%nr
+        b(i,j)=vals(i,j)
+      END DO
+    END DO
     IF(self%refactor)THEN
       !---Update matrix
       mode=22
@@ -905,7 +914,9 @@ ELSE
 END IF
 IF(self%nrhs>1)THEN
   DO i=2,self%nrhs
-    self%sec_rhs(:,i-1) = vals(:,i)
+    DO j=1,A_native%nr
+      self%sec_rhs(j,i-1) = vals(j,i)
+    END DO
   END DO
 END IF
 DEALLOCATE(vals)
@@ -1997,7 +2008,7 @@ INTEGER(i4) :: mode,nrhs,ldb,ierr,i,j,k,info
 INTEGER(i4), POINTER :: csr_map(:),kr_tmp(:)
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: mat_vals
 REAL(r8), POINTER, DIMENSION(:) :: csc_vals,vtmp
-REAL(r8), POINTER, DIMENSION(:,:) :: vals,b
+REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: vals,b !< RHS/solution work arrays (contiguous: passed to explicit-shape and implicit-interface arguments without copies)
 CLASS(oft_native_matrix), POINTER :: A_native
 CLASS(oft_matrix), POINTER :: A_tmp
 TYPE(oft_timer) :: mytimer
@@ -2070,7 +2081,9 @@ END IF
 IF(self%nrhs>1)THEN
   nrhs=self%nrhs
   DO i=2,self%nrhs
-    vals(:,i) = self%sec_rhs(:,i-1)
+    DO j=1,A_native%nr
+      vals(j,i) = self%sec_rhs(j,i-1)
+    END DO
   END DO
 END IF
 ldb=A_native%nr
@@ -2155,7 +2168,9 @@ ELSE
 END IF
 IF(self%nrhs>1)THEN
   DO i=2,self%nrhs
-    self%sec_rhs(:,i-1) = vals(:,i)
+    DO j=1,A_native%nr
+      self%sec_rhs(j,i-1) = vals(j,i)
+    END DO
   END DO
 END IF
 DEALLOCATE(vals)
