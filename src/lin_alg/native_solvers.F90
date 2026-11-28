@@ -2231,7 +2231,7 @@ IF(.NOT.self%initialized)THEN
         !---Use slice partitioning
         self%nlocal=ABS(self%nlocal)
         IF(color_avail)THEN
-          ngroups=MAXVAL(self%slice_group(1:self%A%ni))
+          ngroups=self%nlocal/ncolors
           j=0
           DO i=1,self%A%ni
             DO k=1,self%A%i_map(i)%n
@@ -2285,7 +2285,7 @@ IF(.NOT.self%initialized)THEN
         !---Use slice partitioning
         self%nlocal=ABS(self%nlocal)
         IF(color_avail)THEN
-          ngroups=MAXVAL(self%slice_group(1:self%A%ni))
+          ngroups=self%nlocal/ncolors
           DO i=1,self%A%ni
             DO k=1,self%A%i_map(i)%nslice
               j=self%A%i_map(i)%offset+self%A%i_map(i)%slice(k)
@@ -2351,6 +2351,7 @@ IF(.NOT.self%initialized)THEN
       allowed=(part>=0)
       !$omp parallel do private(bset)
       DO i=1,self%nlocal
+        IF(self%parts(i)%n==0)CYCLE
         CALL index_set_create(bset,self%parts(i)%n,self%parts(i)%v)
         CALL index_set_grow(bset,A_native%nr,A_native%kr,A_native%lc,nlev,allowed=allowed,same=sflag)
         DEALLOCATE(self%parts(i)%v)
@@ -2368,7 +2369,7 @@ IF(.NOT.self%initialized)THEN
     !---Create local sub-matrices
     !$omp parallel do
     DO i=1,self%nlocal
-      CALL self%alocals(i)%setup(A_native,uloc,part=self%parts(i)%v)
+      IF(self%parts(i)%n>0)CALL self%alocals(i)%setup(A_native,uloc,part=self%parts(i)%v)
       ALLOCATE(self%solvers(i)%s, source=pretmp)
       IF(ASSOCIATED(pretmp%pre))ALLOCATE(self%solvers(i)%s%pre, source=pretmp%pre)
     END DO
@@ -2377,6 +2378,7 @@ IF(.NOT.self%initialized)THEN
     IF(nlev>0.AND.self%nlocal>1.AND.(.NOT.self%additive))THEN
       !$omp parallel do private(j,wt)
       DO i=1,self%nlocal
+        IF(self%parts(i)%n==0)CYCLE
         ALLOCATE(wt(self%parts(i)%n))
         DO j=1,self%parts(i)%n
           wt(j)=MERGE(1.d0,0.d0,part(self%parts(i)%v(j))==i)
@@ -2395,6 +2397,7 @@ IF(.NOT.self%initialized)THEN
       END DO
       !$omp parallel do private(j,wt)
       DO i=1,self%nlocal
+        IF(self%parts(i)%n==0)CYCLE
         ALLOCATE(wt(self%parts(i)%n))
         DO j=1,self%parts(i)%n
           wt(j)=1.d0/REAL(nblk(self%parts(i)%v(j)),r8)
@@ -2405,6 +2408,7 @@ IF(.NOT.self%initialized)THEN
       DEALLOCATE(nblk)
     ELSE
       DO i=1,self%nlocal
+        IF(self%parts(i)%n==0)CYCLE
         CALL scatter_plan_setup_local(self%bplans(i),self%parts(i)%n,self%parts(i)%v)
       END DO
     END IF
@@ -2445,7 +2449,7 @@ IF(self%nlocal>1)THEN
     CALL A_native%update_slice
     !$omp parallel do
     DO i=1,self%nlocal
-      CALL self%alocals(i)%update_slice
+      IF(self%parts(i)%n>0)CALL self%alocals(i)%update_slice
     END DO
   END IF
   !---Borrow local values (no copy for native vectors)
@@ -2485,6 +2489,7 @@ IF(self%nlocal>1)THEN
       uvals(self%lunion(j))=0.d0
     END DO
     DO i=1,self%nlocal
+      IF(self%parts(i)%n==0)CYCLE
       CALL scatter_local(self%bplans(i),self%ulocs(i)%v,uvals,OFT_SCATTER_ADD,reverse=.TRUE.)
     END DO
   END IF
@@ -2540,6 +2545,7 @@ CONTAINS
 !------------------------------------------------------------------------------
 RECURSIVE SUBROUTINE apply_block(ii)
 INTEGER(i4), INTENT(in) :: ii !< Index of block to solve
+IF(self%parts(ii)%n==0)RETURN
 !---Get local slice for solve
 CALL scatter_local(self%bplans(ii),gvals,self%glocs(ii)%v,OFT_SCATTER_INSERT)
 CALL scatter_local(self%bplans(ii),uinit,self%ulocs(ii)%v,OFT_SCATTER_INSERT)
@@ -2615,9 +2621,10 @@ IF(ierr==0)THEN
   END IF
 END IF
 IF(self%nlocal<-1)THEN
-  !---Read-in desired number of subdomains
+  !---Read-in desired field groupings
   CALL xml_get_element(solver_node,"groups",current_node,ierr)
   IF(ierr==0)THEN
+    NULLIFY(read_tmp)
     CALL xml_read_content(current_node,read_tmp,iostat=ierr)
     IF(ierr/=0)CALL oft_xml_abort("Error reading `groups` node","bjprecond_setup_xml",__FILE__)
     IF(ASSOCIATED(read_tmp))THEN
