@@ -614,10 +614,7 @@ IF(.NOT.self%initialized)THEN
       ! Do nothing
     CASE("super")
 #ifdef HAVE_SUPERLU
-      ALLOCATE(self%superlu_struct%kr(A_native%nr+1))
-      ALLOCATE(self%superlu_struct%lc(A_native%nnz))
-      self%superlu_struct%kr=A_native%kr-1
-      self%superlu_struct%lc=A_native%lc-1
+      CALL lu_csr_graph0(A_native,self%superlu_struct)
 #else
       CALL oft_abort('OFT not compiled with SUPERLU','lusolver_apply',__FILE__)
 #endif
@@ -633,10 +630,7 @@ IF(.NOT.self%initialized)THEN
 #endif
     CASE("umfpack")
 #ifdef HAVE_UMFPACK
-      ALLOCATE(self%superlu_struct%kr(A_native%nr+1))
-      ALLOCATE(self%superlu_struct%lc(A_native%nnz))
-      self%superlu_struct%kr=A_native%kr-1
-      self%superlu_struct%lc=A_native%lc-1
+      CALL lu_csr_graph0(A_native,self%superlu_struct)
 #else
       CALL oft_abort('OFT not compiled with UMFPACK','lusolver_apply',__FILE__)
 #endif
@@ -916,6 +910,25 @@ END IF
 DEALLOCATE(vals)
 DEBUG_STACK_POP
 END SUBROUTINE lusolver_apply
+!------------------------------------------------------------------------------
+!> Store the 0-based CSR graph of a native matrix for SuperLU and UMFPACK
+!!
+!! Filled with explicit loops: array expressions such as `A%kr-1` may be evaluated
+!! in stack temporaries of the size of the matrix, which can overflow the stack of
+!! OpenMP threads (block sub-solvers are factored in parallel), eg. with Intel compilers.
+!------------------------------------------------------------------------------
+SUBROUTINE lu_csr_graph0(A,lu)
+CLASS(oft_native_matrix), INTENT(in) :: A !< Matrix to factor
+TYPE(superlu_struc), INTENT(inout) :: lu !< SuperLU/UMFPACK information (`kr` and `lc` allocated)
+INTEGER(i4) :: i
+ALLOCATE(lu%kr(A%nr+1),lu%lc(A%nnz))
+DO i=1,A%nr+1
+  lu%kr(i)=A%kr(i)-1
+END DO
+DO i=1,A%nnz
+  lu%lc(i)=A%lc(i)-1
+END DO
+END SUBROUTINE lu_csr_graph0
 !------------------------------------------------------------------------------
 !> Set the private copy of the matrix graph passed to MKL PARDISO
 !!
