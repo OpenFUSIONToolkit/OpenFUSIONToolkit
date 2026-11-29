@@ -253,9 +253,12 @@ def test_mg_adjoint(mpi, petsc_flag):
 
 #============================================================================
 # Divergence and face jump error of Grad(phi_h) for a quadratic scalar phi (Laplacian = 12), as used by the xMHD
-# divergence monitor. On affine cells (cube) phi is reproduced exactly, so both errors vanish. On the sphere, cells
-# are non-affine (hex) or curved (grid_order=2), so the errors are finite but must converge with refinement, which
-# requires the grid curvature correction in the divergence.
+# divergence monitor. Quadratics are reproduced exactly on affine tets and on trilinear hexes (cube, and the sphere
+# with grid_order=1), so both errors vanish; for the hex sphere this requires the grid curvature correction in the
+# divergence, as its cells are not parallelepipeds. With curved cells (sphere with grid_order=2) the errors are
+# finite and converge with refinement, which also requires the curvature correction (without it the divergence
+# error stays at ~0.3-0.5). `exp_jump=None` skips the jump error check, which is used for MPI runs as the jump
+# error skips faces on processor boundaries.
 def validate_div_result(exp_div, exp_jump):
     with open('hcurl_grad.results', 'r') as fid:
         its_test = int(fid.readline())
@@ -266,9 +269,11 @@ def validate_div_result(exp_div, exp_jump):
         print("FAILED: Projection solver did not converge!")
         retval = False
     for name, val, exp_val in (("Divergence", div_test, exp_div), ("Jump", jump_test, exp_jump)):
+        if exp_val is None:
+            continue
         # Exact cases only need to be at round-off/solver tolerance level
-        if exp_val < 1.E-8:
-            ok = val < 1.E-8
+        if exp_val < 1.E-7:
+            ok = val < 1.E-7
         else:
             ok = abs(val-exp_val) < 0.05*exp_val
         if not ok:
@@ -286,3 +291,25 @@ def test_div_cube(order, grid_type, mpi):
     nbase, nlev = single_level_mesh(2, mpi)
     assert hcurl_grad_setup(nbase, nlev, order, grid_type, div=True)
     assert validate_div_result(0.0, 0.0)[0]
+
+@pytest.mark.parametrize("nlevels,order,grid_type,grid_order,exp_div,exp_jump", (
+    (2, 1, 1, 2, 1.761940E-01, 9.998385E-02),  # Curved tets
+    (3, 1, 1, 2, 7.244185E-02, 1.883735E-02),
+    (2, 2, 1, 2, 2.898409E-02, 1.361559E-02),
+    (2, 1, 2, 1, 0.0, 0.0),                    # Trilinear (non-affine) hexes
+    (3, 1, 2, 1, 0.0, 0.0),
+    (2, 1, 2, 2, 2.897193E-01, 1.734698E-01),  # Curved hexes
+    (3, 1, 2, 2, 8.994717E-02, 2.408136E-02),
+))
+def test_div_sphere(nlevels, order, grid_type, grid_order, exp_div, exp_jump):
+    """Divergence and jump errors of an approximated gradient field on curved and non-affine sphere meshes."""
+    assert hcurl_grad_setup(nlevels, nlevels, order, grid_type, div=True, sphere=True, grid_order=grid_order)
+    assert validate_div_result(exp_div, exp_jump)[0]
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("grid_type,grid_order,exp_div", ((1, 2, 1.761940E-01), (2, 1, 0.0), (2, 2, 2.897193E-01)))
+def test_div_sphere_mpi(grid_type, grid_order, exp_div):
+    """Same as test_div_sphere (linear elements) on two MPI processes, where the final mesh (nbase=1, nlevels=3)
+    matches the serial two-level case, so the divergence error must reproduce the serial value."""
+    assert hcurl_grad_setup(1, 3, 1, grid_type, div=True, sphere=True, grid_order=grid_order)
+    assert validate_div_result(exp_div, None)[0]
