@@ -17,6 +17,11 @@ from OpenFUSIONToolkit._interface import oftpy_dump_cov
 # with orders 2 and 3 (6E-5 and 1.6E-4 at order 2), where uniform angles give 8E-3 at the outermost surface
 QGEOM_CORE_TOL = 2.E-4
 QGEOM_EDGE_TOL = 5.E-4
+# Adaptive sampling (theta_sampling='adaptive', default weight), same file size and checks: the outermost-surface error
+# was 5.6E-5 (order 2) and 1.5E-5 (order 3), bound about 2.7x the larger; the max/min polar-angle spacing of the shared
+# angles was 14.4 (both orders), bound 10 (the core bound QGEOM_CORE_TOL also applies: 5.5E-5 and 1.4E-6 found)
+ADAPT_QGEOM_EDGE_TOL = 1.5E-4
+ADAPT_DTHETA_RATIO_MIN = 10.0
 
 
 def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
@@ -155,6 +160,23 @@ def ITER_ifile_theta(mygs):
     info['qgeom_err_xpt_core'] = np.max(qrel_x[xn <= 0.9])
     info['qgeom_err_uniform_edge'] = qrel_u[-1]
     info['qgeom_err_xpt_edge'] = qrel_x[-1]
+    # Adaptive sampling: polar angles set on the outermost surface (no X-point information), the same on every surface
+    mygs.save_ifile('ifile_adapt.ifile',npsi=64,ntheta=129,lcfs_pad=0.001,psi_bounds=True,profile_derivs=True,theta_sampling='adaptive')
+    ifile_a = read_ifile('ifile_adapt.ifile')
+    info['adapt_psi_err'] = ifile_errors(mygs,'ifile_adapt.ifile')['ifile_psi_err']
+    theta_a = np.mod(np.arctan2(ifile_a['Z'][1:,:-1]-Z0,ifile_a['R'][1:,:-1]-R0),2.0*np.pi)
+    info['adapt_theta0'] = np.max(np.abs(np.arctan2(ifile_a['Z'][1:,0]-Z0,ifile_a['R'][1:,0]-R0)))
+    theta_a[:,0] = 0.0
+    info['adapt_theta_shared'] = np.max(np.abs(theta_a-theta_a[-1:,:]))
+    info['adapt_theta_monotone'] = bool(np.all(np.diff(theta_a,axis=1) > 0.0))
+    info['adapt_periodic'] = bool(np.array_equal(ifile_a['R'][:,0],ifile_a['R'][:,-1]) and np.array_equal(ifile_a['Z'][:,0],ifile_a['Z'][:,-1]))
+    info['adapt_same_profiles'] = bool(all(np.array_equal(ifile_u[key],ifile_a[key]) for key in ('psi','f','p','ffp','pp','psi_bounds')))
+    info['adapt_q_diff'] = np.max(np.abs(ifile_a['q']-ifile_u['q'])/np.abs(ifile_u['q']))
+    dtheta = np.diff(np.r_[theta_a[-1],2.0*np.pi])
+    info['adapt_dtheta_ratio'] = np.max(dtheta)/np.min(dtheta)
+    qrel_a = np.abs(ifile_q_geom(mygs,ifile_a)/ifile_a['q'][1:]-1.0)
+    info['qgeom_err_adapt_core'] = np.max(qrel_a[xn <= 0.9])
+    info['qgeom_err_adapt_edge'] = qrel_a[-1]
     # Explicit radial nodes are honored (and override npsi, lcfs_pad, pack_lcfs, axis_pack)
     nodes = np.r_[0.0, np.logspace(-4,-1,7), np.linspace(0.2,0.9,8), 1.0-np.logspace(-1.5,-3,6)]
     mygs.save_ifile('ifile_nodes.ifile',npsi=17,lcfs_pad=0.05,pack_lcfs=False,axis_pack=1.E-3,ntheta=65,psi_bounds=True,profile_derivs=True,
@@ -175,7 +197,8 @@ def ITER_ifile_theta(mygs):
             ({'psi_nodes': [0.0, 0.5, 0.5, 0.9]}, ValueError, 'strictly increasing'),
             ({'psi_nodes': [0.0, 0.5, 1.0]}, ValueError, 'inside the LCFS'),
             ({'theta_sampling': 'xpoint', 'xpoint_width': 0.0}, Exception, 'xpt_width'),
-            ({'theta_sampling': 'xpoint', 'xpoint_amp': -1.0}, Exception, 'xpt_amp')):
+            ({'theta_sampling': 'xpoint', 'xpoint_amp': -1.0}, Exception, 'xpt_amp'),
+            ({'theta_sampling': 'adaptive', 'adaptive_weight': -1.0}, Exception, 'adapt_wt')):
         if os.path.exists('ifile_bad.ifile'):
             os.remove('ifile_bad.ifile')
         try:
@@ -295,10 +318,47 @@ def test_ITER_ifile_theta(order):
     assert info['qgeom_err_xpt_core'] < QGEOM_CORE_TOL
     assert info['qgeom_err_xpt_edge'] < QGEOM_EDGE_TOL
     assert info['qgeom_err_xpt_edge'] < 0.1*info['qgeom_err_uniform_edge']
+    assert info['adapt_psi_err'] < 1.E-10
+    assert info['adapt_theta0'] < 1.E-12
+    assert info['adapt_theta_shared'] < 1.E-9
+    assert info['adapt_theta_monotone'] and info['adapt_periodic']
+    assert info['adapt_same_profiles']
+    assert info['adapt_q_diff'] < 1.E-12
+    assert info['adapt_dtheta_ratio'] > ADAPT_DTHETA_RATIO_MIN
+    assert info['qgeom_err_adapt_core'] < QGEOM_CORE_TOL
+    assert info['qgeom_err_adapt_edge'] < ADAPT_QGEOM_EDGE_TOL
+    assert info['qgeom_err_adapt_edge'] < 0.1*info['qgeom_err_uniform_edge']
     assert info['nodes_npsi'] == 22
     assert info['nodes_err'] < 1.E-12
     assert info['nodes_psi_err'] < 1.E-10
     assert all(case.endswith('-> ok') for case in info['bad_input']), info['bad_input']
+
+
+def test_ifile_psi_nodes_geometric():
+    '''Radial node helper for save_ifile(psi_nodes=...): node count, endpoints, strictly increasing, linear core ending
+    at psi_break, constant ratio of 1-psi in the geometric part, continuous spacing at the break by default, explicit
+    ncore honored, invalid input rejected'''
+    from OpenFUSIONToolkit.TokaMaker.util import ifile_psi_nodes_geometric
+    for npsi, psi_break, pad in ((513,0.9,1.E-4), (129,0.9,1.E-4), (65,0.8,1.E-3)):
+        x = ifile_psi_nodes_geometric(npsi,psi_break=psi_break,pad=pad)
+        assert len(x) == npsi
+        assert x[0] == 0.0
+        assert abs((1.0-x[-1])/pad-1.0) < 1.E-10
+        assert np.all(np.diff(x) > 0.0)
+        ncore = np.flatnonzero(np.abs(x-psi_break) < 1.E-14)
+        assert len(ncore) == 1
+        ncore = ncore[0]+1
+        assert np.max(np.abs(np.diff(np.diff(x[:ncore])))) < 1.E-12
+        lgeo = np.diff(np.log(1.0-x[ncore-1:]))
+        assert np.max(np.abs(lgeo/lgeo[0]-1.0)) < 1.E-8
+        dx = np.diff(x)
+        assert abs(dx[ncore-1]/dx[ncore-2]-1.0) < 0.05
+    x = ifile_psi_nodes_geometric(33,ncore=10)
+    assert len(x) == 33 and x[9] == 0.9
+    assert len(ifile_psi_nodes_geometric(4)) == 4
+    for kwargs in ({'npsi': 3}, {'npsi': 33, 'psi_break': 1.0}, {'npsi': 33, 'pad': 0.2}, {'npsi': 33, 'ncore': 32}):
+        with pytest.raises(ValueError):
+            ifile_psi_nodes_geometric(**kwargs)
 
 
 @pytest.mark.coverage

@@ -2387,7 +2387,7 @@ class TokaMaker():
         self._tMaker_equil.save_eqdsk(filename,nr,nz,rbounds,zbounds,run_info,lcfs_pad,rcentr,truncate_eq,limiter_file,lcfs_pressure,cocos)
 
     def save_ifile(self,filename,npsi=129,ntheta=257,lcfs_pad=0.01,lcfs_pressure=0.0,pack_lcfs=True,single_precision=False,profile_derivs=False,psi_bounds=False,axis_pack=0.0,
-                   theta_sampling='auto',xpoint_amp=7.0,xpoint_width=0.10,psi_nodes=None):
+                   theta_sampling='auto',xpoint_amp=7.0,xpoint_width=0.10,psi_nodes=None,adaptive_weight=0.5):
         r'''! Save current equilibrium to iFile format
 
         @param filename Filename to save equilibrium to
@@ -2403,9 +2403,18 @@ class TokaMaker():
         the axis (\f$\le 0\f$: off); this uses about \f$\log_{1.5}(f_1/\mathrm{axis\_pack})\f$ of the `npsi` surfaces, with
         \f$f_1 = 2/(n_\psi-1)\f$ if `pack_lcfs` and \f$1/(n_\psi-1)\f$ otherwise
         @param theta_sampling Poloidal sampling of each surface: `'auto'` (default: `'xpoint'` for a diverted equilibrium,
-        `'uniform'` for a limited one), `'uniform'` (uniform polar angle about the magnetic axis) or `'xpoint'` (polar angle with
+        `'uniform'` for a limited one), `'uniform'` (uniform polar angle about the magnetic axis), `'xpoint'` (polar angle with
         point density \f$\propto 1 + A \sum_x \exp[-\Delta\theta_x^2/(2\sigma^2)]\f$, \f$\Delta\theta_x\f$ the angle from the
-        direction of an X-point on the LCFS). Points lie on their flux surfaces either way and the first point stays at
+        direction of an X-point on the LCFS) or `'adaptive'` (point density per unit arc length of the outermost surface
+        \f$\propto 1/L + c\,(|\kappa| + |d\ln|\nabla\psi|/dl|)/(\Theta + \Lambda)\f$, i.e. arc length equidistributed together
+        with the turning angle of the surface, \f$\Theta = \oint|\kappa|dl\f$, and the variation of \f$\ln|\nabla\psi|\f$,
+        \f$\Lambda = \oint|d\ln|\nabla\psi||\f$, the two quantities the integrand of \f$q\f$ varies with; near an X-point this
+        grades the points like \f$\delta\sinh u\f$ about the point closest to it, \f$\delta\f$ the distance of the surface from
+        the X-point; the polar angles found on the outermost surface, the one closest to any X-point, are used on every
+        surface, so lines of constant poloidal index stay rays from the axis and vary smoothly from surface to surface, which
+        codes that fit a spline in (\f$\psi\f$, label) across surfaces need (e.g. GPEC's bicubic spline; angles chosen
+        surface by surface spoil it and are not offered). It needs no X-point or shape information, so it applies unchanged
+        to diverted, double-null and limited plasmas). Points lie on their flux surfaces in every mode and the first point stays at
         \f$\theta=0\f$ (outboard midplane). `'xpoint'` needs a diverted equilibrium (an error is raised for a limited one); in a
         double null the second X-point gets a bump when its normalized flux is within 0.01 of the LCFS. For codes that integrate
         along the file's poloidal label (e.g. GPEC), `ntheta` \f$\approx\f$ 513 with `'xpoint'` resolves \f$q\f$ near the separatrix
@@ -2419,12 +2428,17 @@ class TokaMaker():
         @param xpoint_width X-point packing only: Gaussian width \f$\sigma\f$ in polar angle [rad], \f$0 < \sigma \le \pi\f$
         (default 0.10)
         @param psi_nodes Explicit radial nodes in normalized flux (0 at the axis, first node 0, strictly increasing, last node
-        \f$< 1\f$; keep a small pad below 1, as for `lcfs_pad`). Overrides `npsi`, `lcfs_pad`, `pack_lcfs` and `axis_pack`
+        \f$< 1\f$; keep a small pad below 1, as for `lcfs_pad`). Overrides `npsi`, `lcfs_pad`, `pack_lcfs` and `axis_pack`;
+        see @ref OpenFUSIONToolkit.TokaMaker.util.ifile_psi_nodes_geometric "ifile_psi_nodes_geometric" for nodes geometric in
+        \f$1-\hat\psi\f$ toward the LCFS
+        @param adaptive_weight Adaptive sampling only: weight \f$c \ge 0\f$ of the shape terms (default 0.5). A share
+        \f$c/(1+c)\f$ of the points follows the turning angle and \f$\ln|\nabla\psi|\f$, so the spacing along smooth parts of a
+        surface is at most \f$1+c\f$ times that of uniform arc length (1.5 for the default)
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         self._tMaker_equil.save_ifile(filename,npsi,ntheta,lcfs_pad,lcfs_pressure,pack_lcfs,single_precision,profile_derivs,psi_bounds,axis_pack,
-                                      theta_sampling,xpoint_amp,xpoint_width,psi_nodes)
+                                      theta_sampling,xpoint_amp,xpoint_width,psi_nodes,adaptive_weight)
 
     def save_mug(self,filename):
         r'''! Save current equilibrium to MUG transfer format
@@ -4154,7 +4168,7 @@ class TokaMaker_equilibrium():
             raise Exception(error_string.value)
 
     def save_ifile(self,filename,npsi=129,ntheta=257,lcfs_pad=0.01,lcfs_pressure=0.0,pack_lcfs=True,single_precision=False,profile_derivs=False,psi_bounds=False,axis_pack=0.0,
-                   theta_sampling='auto',xpoint_amp=7.0,xpoint_width=0.10,psi_nodes=None):
+                   theta_sampling='auto',xpoint_amp=7.0,xpoint_width=0.10,psi_nodes=None,adaptive_weight=0.5):
         r'''! Save current equilibrium to iFile format
 
         @param filename Filename to save equilibrium to
@@ -4170,9 +4184,18 @@ class TokaMaker_equilibrium():
         the axis (\f$\le 0\f$: off); this uses about \f$\log_{1.5}(f_1/\mathrm{axis\_pack})\f$ of the `npsi` surfaces, with
         \f$f_1 = 2/(n_\psi-1)\f$ if `pack_lcfs` and \f$1/(n_\psi-1)\f$ otherwise
         @param theta_sampling Poloidal sampling of each surface: `'auto'` (default: `'xpoint'` for a diverted equilibrium,
-        `'uniform'` for a limited one), `'uniform'` (uniform polar angle about the magnetic axis) or `'xpoint'` (polar angle with
+        `'uniform'` for a limited one), `'uniform'` (uniform polar angle about the magnetic axis), `'xpoint'` (polar angle with
         point density \f$\propto 1 + A \sum_x \exp[-\Delta\theta_x^2/(2\sigma^2)]\f$, \f$\Delta\theta_x\f$ the angle from the
-        direction of an X-point on the LCFS). Points lie on their flux surfaces either way and the first point stays at
+        direction of an X-point on the LCFS) or `'adaptive'` (point density per unit arc length of the outermost surface
+        \f$\propto 1/L + c\,(|\kappa| + |d\ln|\nabla\psi|/dl|)/(\Theta + \Lambda)\f$, i.e. arc length equidistributed together
+        with the turning angle of the surface, \f$\Theta = \oint|\kappa|dl\f$, and the variation of \f$\ln|\nabla\psi|\f$,
+        \f$\Lambda = \oint|d\ln|\nabla\psi||\f$, the two quantities the integrand of \f$q\f$ varies with; near an X-point this
+        grades the points like \f$\delta\sinh u\f$ about the point closest to it, \f$\delta\f$ the distance of the surface from
+        the X-point; the polar angles found on the outermost surface, the one closest to any X-point, are used on every
+        surface, so lines of constant poloidal index stay rays from the axis and vary smoothly from surface to surface, which
+        codes that fit a spline in (\f$\psi\f$, label) across surfaces need (e.g. GPEC's bicubic spline; angles chosen
+        surface by surface spoil it and are not offered). It needs no X-point or shape information, so it applies unchanged
+        to diverted, double-null and limited plasmas). Points lie on their flux surfaces in every mode and the first point stays at
         \f$\theta=0\f$ (outboard midplane). `'xpoint'` needs a diverted equilibrium (an error is raised for a limited one); in a
         double null the second X-point gets a bump when its normalized flux is within 0.01 of the LCFS. For codes that integrate
         along the file's poloidal label (e.g. GPEC), `ntheta` \f$\approx\f$ 513 with `'xpoint'` resolves \f$q\f$ near the separatrix
@@ -4186,11 +4209,16 @@ class TokaMaker_equilibrium():
         @param xpoint_width X-point packing only: Gaussian width \f$\sigma\f$ in polar angle [rad], \f$0 < \sigma \le \pi\f$
         (default 0.10)
         @param psi_nodes Explicit radial nodes in normalized flux (0 at the axis, first node 0, strictly increasing, last node
-        \f$< 1\f$; keep a small pad below 1, as for `lcfs_pad`). Overrides `npsi`, `lcfs_pad`, `pack_lcfs` and `axis_pack`
+        \f$< 1\f$; keep a small pad below 1, as for `lcfs_pad`). Overrides `npsi`, `lcfs_pad`, `pack_lcfs` and `axis_pack`;
+        see @ref OpenFUSIONToolkit.TokaMaker.util.ifile_psi_nodes_geometric "ifile_psi_nodes_geometric" for nodes geometric in
+        \f$1-\hat\psi\f$ toward the LCFS
+        @param adaptive_weight Adaptive sampling only: weight \f$c \ge 0\f$ of the shape terms (default 0.5). A share
+        \f$c/(1+c)\f$ of the points follows the turning angle and \f$\ln|\nabla\psi|\f$, so the spacing along smooth parts of a
+        surface is at most \f$1+c\f$ times that of uniform arc length (1.5 for the default)
         '''
-        theta_modes = {'uniform': 0, 'xpoint': 1, 'auto': 2}
+        theta_modes = {'uniform': 0, 'xpoint': 1, 'auto': 2, 'adaptive': 3}
         if theta_sampling not in theta_modes:
-            raise ValueError("theta_sampling must be 'auto', 'uniform' or 'xpoint'")
+            raise ValueError("theta_sampling must be 'auto', 'uniform', 'xpoint' or 'adaptive'")
         if psi_nodes is None:
             nodes = numpy.zeros((1,), dtype=numpy.float64)
             npsi_nodes = 0
@@ -4208,7 +4236,7 @@ class TokaMaker_equilibrium():
         cfilename = self._oft_env.path2c(filename)
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_save_ifile(self._equil_ptr,cfilename,npsi,ntheta,lcfs_pad,lcfs_pressure,pack_lcfs,single_precision,profile_derivs,psi_bounds,axis_pack,
-                             theta_modes[theta_sampling],xpoint_amp,xpoint_width,npsi_nodes,nodes,error_string)
+                             theta_modes[theta_sampling],xpoint_amp,xpoint_width,adaptive_weight,npsi_nodes,nodes,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
 
