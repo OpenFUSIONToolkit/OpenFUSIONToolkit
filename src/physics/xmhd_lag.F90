@@ -1424,7 +1424,7 @@ DO i=1,nsteps
     verp=ver
     IF(oft_env%head_proc)CALL mytimer%tick
     !---Update extrapolation fields
-    IF(maxextrap>1)THEN
+    IF((maxextrap>1).AND.((i>1).OR.(.NOT.PRESENT(escale))))THEN
       DO j=maxextrap,2,-1
        CALL extrap_fields(j)%f%add(0.d0,1.d0,extrap_fields(j-1)%f)
        extrapt(j)=extrapt(j-1)
@@ -1462,7 +1462,7 @@ DO i=1,nsteps
     temp_avg=mop%diag_vals(6)/mesh_vol
     tempe_avg=mop%diag_vals(7)/mesh_vol
     derror=mop%diag_vals(8)
-    IF(maxextrap>1)CALL vector_extrapolate(extrapt,extrap_fields,nextrap,t+dt,du)
+    IF((maxextrap>1).AND.(nextrap>0))CALL vector_extrapolate(extrapt,extrap_fields,nextrap,t+dt,du)
 !------------------------------------------------------------------------------
 ! Scale fields
 !------------------------------------------------------------------------------

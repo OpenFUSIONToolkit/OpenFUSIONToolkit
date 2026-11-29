@@ -7,10 +7,12 @@
 # elements), advanced half a wave period and compared with the analytic (inverted) wave; also checks the
 # time steps and fields in the plot file
 import functools
+import math
 import pytest
 from mug_testing import (
     alfven_setup as _alfven_setup,
     convert_rst_to_v2,
+    read_xmhd_hist,
     validate_alfven,
     validate_alfven_auto_vel_scale,
 )
@@ -387,3 +389,28 @@ def test_nl_r1_p2_v2_restart():
     convert_rst_to_v2('xMHD_00025.rst')
     assert alfven_setup(1,1,2,2,vel_scale=-1,temp_scale=-1,rst_ind=25,nsteps=100,rst_freq=25,plot_t0='2.9e-5')
     assert validate_alfven(berr_exp,verr_exp,steps_exp=9)
+
+
+@pytest.mark.linear
+def test_lin_r1_p2_escale_extrap():
+    '''Linearized damped Alfven wave (Lagrange B) with energy rescaling (`escale`) and `maxextrap=2`.
+    Verifies that skipping the pre-rescaled initial state in extrapolation history avoids the step-2
+    amplitude mismatch and that `maxextrap=2` improves over `maxextrap=1` with steady iteration counts.'''
+    escale = 1.e-4
+    mu0 = 4.e-7 * math.pi
+    assert alfven_setup(1, 1, 2, 2, linear=True, escale=escale, eta='5.e4', nu_visc='5.e4',
+                        nclean=2, maxextrap=1, nsteps=12, rst_freq=12, lin_tol='1.E-11', xml='')
+    lits_me1, _, _ = read_xmhd_hist()
+    assert alfven_setup(1, 1, 2, 2, linear=True, escale=escale, eta='5.e4', nu_visc='5.e4',
+                        nclean=2, maxextrap=2, nsteps=12, rst_freq=12, lin_tol='1.E-11', xml='')
+    lits_me2, men, ven = read_xmhd_hist()
+    assert len(lits_me2) == 12
+    assert all(it > 0 for it in lits_me2)
+    # Energy after each step remains regulated near escale
+    energies = [v + m / mu0 for m, v in zip(men, ven)]
+    assert all(0.25 * escale < e < 1.5 * escale for e in energies[1:])
+    # Step 2 avoids mixing pre-rescaled du_0 with post-step du_1
+    assert lits_me2[1] <= lits_me1[1]
+    # Manifold-consistent extrapolation beats maxextrap=1 with steady step-to-step counts
+    assert sum(lits_me2[2:]) < sum(lits_me1[2:])
+    assert max(abs(lits_me2[k] - lits_me2[k - 1]) for k in range(4, len(lits_me2))) <= 2
