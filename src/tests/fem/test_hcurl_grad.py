@@ -187,6 +187,7 @@ def test_hex_r2_p1(petsc_flag=False):
 def test_hex_r3_p1(mpi, petsc_flag):
     single_level(3, 1, 7, 1.0, grid_type=2, mpi=mpi, petsc=petsc_flag)
 def test_hex_r3_p1_mg(petsc_flag=False):
+    '''Order-1 elements on a refined hex cube with geometric MG levels on two MPI ranks; checked against the single-level solution.'''
     multi_level(3, 1, 6, 1.0, grid_type=2, petsc=petsc_flag, hmg=True)
 
 #============================================================================
@@ -257,11 +258,14 @@ def test_mg_adjoint(grid_type, mpi, petsc_flag):
 #============================================================================
 # Geometric MG on hexahedral meshes
 def test_hex_r3_p2_hmg(petsc_flag=False):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
     multi_level(3, 2, 47, 1.0, grid_type=2, petsc=petsc_flag, hmg=True)
 def test_hex_r3_p3_hmg(petsc_flag=False):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
     multi_level(3, 3, 118, 1.0, grid_type=2, petsc=petsc_flag, hmg=True)
 @pytest.mark.parametrize("petsc_flag", (True, False))
 def test_hex_r3_p4_hmg(petsc_flag):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
     multi_level(3, 4, 245, 1.0, grid_type=2, petsc=petsc_flag, hmg=True)
 def test_hex_r4_p2_hmg_serial(petsc_flag=False):
     '''Serial geometric MG over three refinements (levels 2-4) followed by a polynomial level'''
@@ -274,6 +278,7 @@ def test_hex_r4_p2_hmg_serial(petsc_flag=False):
 @pytest.mark.parametrize("mpi", (False, True))
 @pytest.mark.parametrize("grid_type", (1, 2))
 def test_mg_interp(grid_type, mpi):
+    '''Interpolate a coarse field to the next geometric level and check the fine field matches it pointwise in every child cell (tet and hex, serial and MPI).'''
     if mpi:
         assert hcurl_grad_setup(1, 3, 1, grid_type, mg_minlev=2, interp=True)
     else:

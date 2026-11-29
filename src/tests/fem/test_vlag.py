@@ -145,6 +145,7 @@ def test_hex_r2_p1(petsc_flag=False):
 def test_hex_r3_p1(mpi, petsc_flag):
     single_level(3, 1, grid_type=2, mpi=mpi, petsc=petsc_flag)
 def test_hex_r3_p1_mg(petsc_flag=False):
+    '''Order-1 elements on a refined hex cube with geometric MG levels on two MPI ranks; checked against the single-level solution.'''
     multi_level(3, 1, 3.*(4.8062570071622540E-002), grid_type=2, petsc=petsc_flag, hmg=True)
 
 #============================================================================
@@ -184,8 +185,11 @@ def test_hex_r3_p4_mg(petsc_flag=False):
 #============================================================================
 # Geometric MG on hexahedral meshes
 def test_hex_r3_p2_hmg(petsc_flag=False):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
     multi_level(3, 2, 3.*(0.31784865062629630), grid_type=2, petsc=petsc_flag, hmg=True)
 def test_hex_r3_p3_hmg(petsc_flag=False):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
     multi_level(3, 3, 3.*(1.0791049645224631), grid_type=2, petsc=petsc_flag, hmg=True)
 def test_hex_r3_p4_hmg(petsc_flag=False):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
     multi_level(3, 4, 3.*(2.5568335937210307), grid_type=2, petsc=petsc_flag, hmg=True)

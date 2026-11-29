@@ -79,7 +79,9 @@ def single_level(nlevels,order,exp_its,exp_error,grid_type=1,mpi=False, petsc=Fa
     assert hcurl_setup(nbase, nlev, order, grid_type, petsc=petsc)
     assert validate_result(exp_its, exp_error)
 # Multi-level test function
-def multi_level(nlevels,order,exp_its,exp_error,grid_type=1, petsc=False):
+def multi_level(nlevels,order,exp_its,exp_error,grid_type=1,petsc=False,hmg=False):
+    '''Multigrid solve on two MPI ranks; `hmg` adds geometric levels on hexahedral meshes (default is p-MG only)'''
+    mg_minlev = -1
     if grid_type==1:
         df_string='0.0, 0.0, 0.65, 0.65, 0.37, 0.32, 0.29'
         nu_string='0, 0, 64, 8, 4, 2, 1'
@@ -148,6 +150,7 @@ def test_hex_r2_p1(petsc_flag=False):
 def test_hex_r3_p1(mpi, petsc_flag):
     single_level(3, 1, 1, 3.9439369402228879E-036, grid_type=2, mpi=mpi, petsc=petsc_flag)
 def test_hex_r3_p1_mg(petsc_flag=False):
+    '''Order-1 elements on a refined hex cube with geometric MG levels on two MPI ranks; checked against the single-level solution.'''
     multi_level(3, 1, 1, 0.0, grid_type=2, petsc=petsc_flag, hmg=True)
 
 #============================================================================
@@ -199,11 +202,14 @@ def validate_interp(resfile, nvals=1, tol=1.E-12):
 #============================================================================
 # Geometric MG on hexahedral meshes
 def test_hex_r3_p2_hmg(petsc_flag=False):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
     multi_level(3, 2, 14, 2.4107779811264456E-005, grid_type=2, petsc=petsc_flag, hmg=True)
 def test_hex_r3_p3_hmg(petsc_flag=False):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
     multi_level(3, 3, 30, -1.1574898861854135E-004, grid_type=2, petsc=petsc_flag, hmg=True)
 @pytest.mark.parametrize("petsc_flag", (True, False))
 def test_hex_r3_p4_hmg(petsc_flag):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
     multi_level(3, 4, 64, -1.6139281906695047E-004, grid_type=2, petsc=petsc_flag, hmg=True)
 def test_hex_r4_p2_hmg_serial(petsc_flag=False):
     '''Serial geometric MG over three refinements (levels 2-4) followed by a polynomial level'''
@@ -216,6 +222,7 @@ def test_hex_r4_p2_hmg_serial(petsc_flag=False):
 @pytest.mark.parametrize("mpi", (False, True))
 @pytest.mark.parametrize("grid_type", (1, 2))
 def test_mg_interp(grid_type, mpi):
+    '''Interpolate a coarse field to the next geometric level and check the fine field matches it pointwise in every child cell (tet and hex, serial and MPI).'''
     if mpi:
         assert hcurl_setup(1, 3, 1, grid_type, mg_minlev=2, interp=True)
     else:
