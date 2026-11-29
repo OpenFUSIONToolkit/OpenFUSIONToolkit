@@ -64,7 +64,7 @@ USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: oft_lag_zerob, oft_lag_getlop, oft_lag_getmop
 USE fem_cell_overlap, ONLY: oft_fem_cell_overlap, fem_cell_overlap_create
 IMPLICIT NONE
-INTEGER(i4), PARAMETER :: nres=21,nf=3
+INTEGER(i4), PARAMETER :: nres=17,nf=3
 INTEGER(i4) :: io_unit,ierr,nfail,ip,order=2
 INTEGER(i4) :: its(nres,2)
 INTEGER(i4), PARAMETER :: nparts_list(2)=[1,3]
@@ -166,14 +166,13 @@ DO f=1,nf
 END DO
 DEALLOCATE(vals)
 END SUBROUTINE set_rhs
-! All cases for one number of blocks per process. Results (`res`):
-! 1: layers covering the mesh, 2: restricted with one group per field and covering
-! layers, 3: same with groups 1,1,2, 4: weighted additive with one group per field and
-! covering layers, 5-7: no field groups, layers 0-2, 8-10: one group per field, layers
-! 0-2, 11-13: groups 1,1,2, layers 0-2, 14: groups 1,1,1 of 2, one layer, 15: before
-! update, 16: after update, 17: after delete and re-setup, 18: after update with new
-! pattern (one group per field, one layer), 19: weighted additive and 20: additive with
-! one group per field and one layer, 21: number of blocks with one group per field
+! All cases for one number of blocks per process. Results (`res`, checked by the driver):
+! 1: restricted with one group per field and covering layers, 2: same with groups 1,1,2,
+! 3: weighted additive with one group per field and covering layers, 4-6: no field groups,
+! layers 0-2, 7-9: one group per field, layers 0-2, 10-12: groups 1,1,2, layers 0-2,
+! 13: groups 1,1,1 of 2, one layer, 14: first solve, 15: after delete and re-setup,
+! 16: after update with new pattern (one group per field, one layer), 17: number of blocks
+! with one group per field
 SUBROUTINE run_cases(nparts,res)
 INTEGER(i4), INTENT(in) :: nparts
 INTEGER(i4), INTENT(out) :: res(nres)
@@ -197,29 +196,28 @@ DO k=0,64
 END DO
 CALL overlap_dofs_delete(dofs)
 IF(kfull<0)CALL oft_abort('Blocks do not cover the mesh','run_cases',__FILE__)
-res(1)=kfull
 !---Reference solution (graph overlap, converged tightly)
 k=solve(1,1,.FALSE.,.FALSE.,x,rnorm,rtol=1.d-12)
 !---Covering blocks: field (group) block-Jacobi, at most 3 iterations
-res(2)=solve(-1,kfull,.TRUE.,.FALSE.,v,rnorm)
-CALL check_tol('Covering blocks, one group per field: <=3 iterations'//tag,REAL(res(2),r8),3.d0)
+res(1)=solve(-1,kfull,.TRUE.,.FALSE.,v,rnorm)
+CALL check_tol('Covering blocks, one group per field: <=3 iterations'//tag,REAL(res(1),r8),3.d0)
 CALL check_tol('Covering blocks, one group per field: solution'//tag,maxdiff(v,x)/maxabs(x),1.d-8)
-res(3)=solve(-2,kfull,.TRUE.,.FALSE.,v,rnorm,groups=[1,1,2])
-CALL check_tol('Covering blocks, groups 1,1,2: <=3 iterations'//tag,REAL(res(3),r8),3.d0)
+res(2)=solve(-2,kfull,.TRUE.,.FALSE.,v,rnorm,groups=[1,1,2])
+CALL check_tol('Covering blocks, groups 1,1,2: <=3 iterations'//tag,REAL(res(2),r8),3.d0)
 CALL check_tol('Covering blocks, groups 1,1,2: solution'//tag,maxdiff(v,x)/maxabs(x),1.d-8)
-res(4)=solve(-1,kfull,.TRUE.,.TRUE.,v,rnorm,weighted=.TRUE.)
-CALL check_tol('Covering blocks, weighted: <=3 iterations'//tag,REAL(res(4),r8),3.d0)
+res(3)=solve(-1,kfull,.TRUE.,.TRUE.,v,rnorm,weighted=.TRUE.)
+CALL check_tol('Covering blocks, weighted: <=3 iterations'//tag,REAL(res(3),r8),3.d0)
 CALL check_tol('Covering blocks, weighted: solution'//tag,maxdiff(v,x)/maxabs(x),1.d-8)
 !---Iteration counts: no groups, one group per field, groups 1,1,2 x layers 0-2
 DO k=0,2
-  res(5+k)=solve(1,k,.TRUE.,.FALSE.,v,rnorm)
+  res(4+k)=solve(1,k,.TRUE.,.FALSE.,v,rnorm)
   CALL check_conv('No field groups'//tag,rnorm,v)
-  res(8+k)=solve(-1,k,.TRUE.,.FALSE.,v,rnorm,nblocks=res(21))
+  res(7+k)=solve(-1,k,.TRUE.,.FALSE.,v,rnorm,nblocks=res(17))
   CALL check_conv('One group per field'//tag,rnorm,v)
-  res(11+k)=solve(-2,k,.TRUE.,.FALSE.,v,rnorm,groups=[1,1,2])
+  res(10+k)=solve(-2,k,.TRUE.,.FALSE.,v,rnorm,groups=[1,1,2])
   CALL check_conv('Groups 1,1,2'//tag,rnorm,v)
 END DO
-CALL check_exact('Blocks: builder blocks x fields'//tag,REAL(res(21),r8),REAL(nf*nb,r8))
+CALL check_exact('Blocks: builder blocks x fields'//tag,REAL(res(17),r8),REAL(nf*nb,r8))
 !---Graph mode field based blocks (groups read per field) converge
 k=solve(-1,1,.FALSE.,.FALSE.,v,rnorm)
 CALL check_conv('Graph mode, one group per field'//tag,rnorm,v)
@@ -227,8 +225,8 @@ k=solve(-2,1,.FALSE.,.FALSE.,v,rnorm,groups=[1,1,2])
 CALL check_conv('Graph mode, groups 1,1,2'//tag,rnorm,v)
 !---Groups 1,1,1 of 2 (empty group 2): same blocks as without field groups
 k=solve(1,1,.TRUE.,.FALSE.,w,rnorm)
-res(14)=solve(-2,1,.TRUE.,.FALSE.,v,rnorm,groups=[1,1,1])
-CALL check_exact('Empty group: iterations'//tag,REAL(res(14),r8),REAL(k,r8))
+res(13)=solve(-2,1,.TRUE.,.FALSE.,v,rnorm,groups=[1,1,1])
+CALL check_exact('Empty group: iterations'//tag,REAL(res(13),r8),REAL(k,r8))
 CALL check_tol('Empty group: solution'//tag,maxdiff(v,w)/maxabs(w),1.d-12)
 !---No groups given: the builder's default groups (1,1,2)
 k=solve(-2,1,.TRUE.,.FALSE.,w,rnorm,groups=[1,1,2])
@@ -236,12 +234,12 @@ kd=solve(-2,1,.TRUE.,.FALSE.,v,rnorm)
 CALL check_exact('Default groups: iterations'//tag,REAL(kd,r8),REAL(k,r8))
 CALL check_tol('Default groups: solution'//tag,maxdiff(v,w)/maxabs(w),1.d-12)
 !---Additive combinations with one group per field
-res(19)=solve(-1,1,.TRUE.,.TRUE.,v,rnorm,weighted=.TRUE.)
+k=solve(-1,1,.TRUE.,.TRUE.,v,rnorm,weighted=.TRUE.)
 CALL check_conv('One group per field, weighted'//tag,rnorm,v)
-res(20)=solve(-1,1,.TRUE.,.TRUE.,v,rnorm)
+k=solve(-1,1,.TRUE.,.TRUE.,v,rnorm)
 CALL check_conv('One group per field, additive'//tag,rnorm,v)
 !---Numeric update and delete/re-setup
-CALL check_update(nparts,res(15:18))
+CALL check_update(nparts,res(14:16))
 NULLIFY(aop%cell_ovl)
 CALL cbld%delete
 END SUBROUTINE run_cases
@@ -309,8 +307,8 @@ END SUBROUTINE gmres_init
 ! per field, one layer)
 SUBROUTINE check_update(nparts,res)
 INTEGER(i4), INTENT(in) :: nparts
-INTEGER(i4), INTENT(out) :: res(4)
-INTEGER(i4) :: nfresh
+INTEGER(i4), INTENT(out) :: res(3)
+INTEGER(i4) :: nfresh,nupd
 REAL(r8) :: rnorm
 TYPE(oft_native_gmres_solver) :: linv
 TYPE(oft_schwarz_precond), TARGET :: sw
@@ -329,9 +327,9 @@ CALL linv%update(.FALSE.)
 CALL w%set(0.d0)
 CALL g%copy(g0)
 CALL linv%apply(w,g)
-res(2)=linv%cits
+nupd=linv%cits
 nfresh=solve(-1,1,.TRUE.,.FALSE.,x,rnorm)
-CALL check_exact('Updated = fresh setup (iterations)'//tag,REAL(res(2),r8),REAL(nfresh,r8))
+CALL check_exact('Updated = fresh setup (iterations)'//tag,REAL(nupd,r8),REAL(nfresh,r8))
 CALL check_tol('Updated = fresh setup (solution)'//tag,maxdiff(w,x)/maxabs(x),1.d-12)
 CALL w%scale(2.d0)
 CALL check_tol('Updated solution scales with operator'//tag,maxdiff(v,w)/maxabs(v),1.d-8)
@@ -343,8 +341,8 @@ CALL linv%update(.FALSE.)
 CALL w%set(0.d0)
 CALL g%copy(g0)
 CALL linv%apply(w,g)
-res(3)=linv%cits
-CALL check_exact('Re-setup iterations'//tag,REAL(res(3),r8),REAL(res(1),r8))
+res(2)=linv%cits
+CALL check_exact('Re-setup iterations'//tag,REAL(res(2),r8),REAL(res(1),r8))
 CALL check_tol('Re-setup solution'//tag,maxdiff(v,w)/maxabs(v),1.d-12)
 !---Update with a new pattern (rebuild with the requested field groups)
 CALL linv%update(.TRUE.)
@@ -352,8 +350,8 @@ CALL check_exact('New pattern: requested nlocal restored'//tag,REAL(sw%nlocal,r8
 CALL w%set(0.d0)
 CALL g%copy(g0)
 CALL linv%apply(w,g)
-res(4)=linv%cits
-CALL check_exact('New pattern iterations'//tag,REAL(res(4),r8),REAL(res(1),r8))
+res(3)=linv%cits
+CALL check_exact('New pattern iterations'//tag,REAL(res(3),r8),REAL(res(1),r8))
 CALL check_tol('New pattern solution'//tag,maxdiff(v,w)/maxabs(v),1.d-12)
 CALL sw%delete
 CALL linv%delete

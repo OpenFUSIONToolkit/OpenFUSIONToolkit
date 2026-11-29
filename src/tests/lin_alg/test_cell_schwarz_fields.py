@@ -40,13 +40,12 @@ oft_in_template = """
 """
 
 # Result layout (one row per number of blocks per process, 1 then 3):
-#  0: layers for every block to cover the mesh, 1-2: restricted iterations with them (one group
-#  per field, groups 1,1,2), 3: weighted additive with them (one group per field),
-#  4-6: no field groups, layers 0-2, 7-9: one group per field, layers 0-2, 10-12: groups 1,1,2,
-#  layers 0-2, 13: groups 1,1,1 of 2 (empty group), one layer, 14: before update, 15: after
-#  update, 16: after delete and re-setup, 17: after update with a new pattern (one group per
-#  field, one layer), 18: weighted additive and 19: additive with one group per field and one
-#  layer, 20: number of blocks with one group per field
+#  0-1: restricted iterations with blocks covering the mesh (one group per field, groups 1,1,2),
+#  2: weighted additive with them (one group per field), 3-5: no field groups, layers 0-2,
+#  6-8: one group per field, layers 0-2, 9-11: groups 1,1,2, layers 0-2, 12: groups 1,1,1 of 2
+#  (empty group), one layer, 13: first solve, 14: after delete and re-setup, 15: after update
+#  with a new pattern (one group per field, one layer), 16: number of blocks with one group per
+#  field
 def run_cell_schwarz_fields(nprocs, nlevels, order, timeout=600):
     os.chdir(test_dir)
     if os.path.isfile('cell_schwarz_fields.results'):
@@ -74,20 +73,20 @@ def check_counts(its):
         nparts = [1, 3][ip]
         print("nparts={0}: {1}".format(nparts, row))
         # Covering blocks: block-Jacobi by field group, at most 3 iterations (also checked in the test)
-        assert max(row[1:4]) <= 3
+        assert max(row[0:3]) <= 3
         # Trends: no groups <~ groups 1,1,2 <~ one group per field on the same cells, and no
         # increase with layers, each within the slack
         for k in range(3):
-            assert row[4+k] <= row[10+k] + SLACK and row[10+k] <= row[7+k] + SLACK
-        for base in (4, 7, 10):
+            assert row[3+k] <= row[9+k] + SLACK and row[9+k] <= row[6+k] + SLACK
+        for base in (3, 6, 9):
             assert row[base+1] <= row[base] + SLACK and row[base+2] <= row[base+1] + SLACK
         # Empty field group: same as no field groups (also checked in the test)
-        assert row[13] == row[5]
+        assert row[12] == row[4]
         # Update matches a fresh setup (checked in the test), re-setup and rebuild reproduce,
         # with the same blocks as the iteration count runs
-        assert row[16] == row[14] and row[17] == row[14] and row[14] == row[8]
+        assert row[14] == row[13] and row[15] == row[13] and row[13] == row[7]
         # One block per field and builder block
-        assert row[20] == 3*nparts
+        assert row[16] == 3*nparts
 
 @pytest.mark.coverage
 def test_serial():
