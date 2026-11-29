@@ -25,6 +25,9 @@ USE multigrid_build, ONLY: multigrid_construct
 USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr
 USE oft_solver_base, ONLY: oft_solver
 USE oft_solver_utils, ONLY: create_solver_xml, create_petsc_solver
+#ifdef HAVE_PETSC
+USE oft_petsc_solvers, ONLY: oft_petsc_direct_solver
+#endif
 !
 USE fem_base, ONLY: oft_ml_fem_type
 USE oft_lag_basis, ONLY: oft_lag_setup
@@ -90,6 +93,13 @@ END IF
 !---Setup matrix solver
 IF(direct_ilu)THEN
   CALL create_petsc_solver(linv,"ilu")
+#ifdef HAVE_PETSC
+  SELECT TYPE(linv)
+    TYPE IS(oft_petsc_direct_solver)
+      IF(TRIM(linv%pre_factor%package)/='petsc') &
+        CALL oft_abort('Expected PETSc ILU default package to be petsc.','test_lap',__FILE__)
+  END SELECT
+#endif
 ELSE
   CALL xml_get_element(oft_env%xml,"solver",solver_node,ierr)
   IF(ierr==0)THEN

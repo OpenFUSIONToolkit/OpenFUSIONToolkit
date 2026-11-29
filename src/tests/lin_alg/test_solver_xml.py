@@ -34,7 +34,7 @@ xml_template = """
 """
 
 # Common setup function and process handling
-def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, direct_ilu=False):
+def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, direct_ilu=False, expect_abort=None):
     os.chdir(test_dir)
     petsc_flag=('T' if petsc else 'F')
     nbase = 3
@@ -46,10 +46,10 @@ def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, direct_ilu=F
             direct_ilu_flag = 'T' if direct_ilu else 'F'
             fid.write("\n&test_solver_xml_options\n cell_parts={0}\n direct_ilu={1}\n/\n".format(cell_parts, direct_ilu_flag))
     if direct_ilu:
-        return run_OFT("./test_solver_xml oft.in", nprocs, 60)
+        return run_OFT("./test_solver_xml oft.in", nprocs, 60, expect_abort=expect_abort)
     with open('oft_in.xml','w+') as fid:
         fid.write(xml_template.format(xml_file))
-    return run_OFT("./test_solver_xml oft.in oft_in.xml", nprocs, 60)
+    return run_OFT("./test_solver_xml oft.in oft_in.xml", nprocs, 60, expect_abort=expect_abort)
 
 def validate_result(iteration_count,converged_error):
     #
@@ -240,10 +240,22 @@ def test_petsc_direct_ilu_default_package():
     '''Programmatic `create_petsc_solver(solver, "ilu")` without XML must default its
     factorization package to PETSc ILU(0) rather than `DEF_LU_PACK`.'''
     assert xml_setup("", petsc=True, direct_ilu=True)
-    with open('xml.results', 'r') as fid:
-        _ = int(fid.readline())
-        uu = float(fid.readline())
-    assert uu > 0.0
+    assert validate_result(0, 2.6896212610371992E-02)
+
+def test_petsc_lu_xml_type_aborts():
+    '''PETSc `<solver type="lu">` rejects the removed `<type>` child element, requiring
+    callers to select `lu` or `ilu` on the `<solver>` element itself.'''
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="block_jacobi">
+            <nlocal>1</nlocal>
+            <solver type="lu"><type>ilu</type></solver>
+        </pre>
+    </solver>
+    """
+    assert xml_setup(xml_file, petsc=True, expect_abort="`type` element is no longer supported")
 
 #============================================================================
 # Native overlapping Schwarz selected from XML: blocks within the process grown by one layer

@@ -8,7 +8,6 @@
 import os
 import sys
 import math
-import struct
 import h5py
 test_dir = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(os.path.abspath(os.path.join(test_dir, '..', '..')))
@@ -375,29 +374,3 @@ def validate_alfven_auto_vel_scale(n0=1.e19, t0=None, mu_ion=2.0, rtol=1.e-6, rs
             print("  Actual =   {0}".format(actual_temp))
             return False
     return True
-
-
-def read_xmhd_hist(hist_file='xmhd.hist'):
-    '''Read step iteration counts and magnetic/kinetic energies from an `xmhd_lin_run` history file'''
-    with open(hist_file, 'rb') as fid:
-        content = fid.read()
-    marker = b'--- BEGIN DATA ---'
-    offset = content.index(marker) + len(marker) + 1
-    if content[offset:offset + 1] == b'\n':
-        offset += 1
-    # 3 int32 (ts, lits, nlits) + 11 float32 (time..stime) = 56 bytes + 8 bytes framing
-    lits = []
-    men = []
-    ven = []
-    while offset + 64 <= len(content):
-        if content[offset:offset + 1] == b'\n':
-            offset += 1
-        rec_len = struct.unpack_from('i', content, offset)[0]
-        if rec_len != 56:
-            raise IOError('Unexpected xmhd.hist record length: {0}'.format(rec_len))
-        row = struct.unpack_from('=3i11f', content, offset + 4)
-        lits.append(row[1])
-        men.append(row[6])
-        ven.append(row[9])
-        offset += 64
-    return lits, men, ven

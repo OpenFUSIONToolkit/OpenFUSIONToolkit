@@ -420,7 +420,7 @@ SELECT CASE(TRIM(solver_type))
     ALLOCATE(oft_petsc_direct_solver::solver)
   CASE("ilu")
     ALLOCATE(oft_petsc_direct_solver::solver)
-    !---Default to an incomplete factorization (can be overridden by `type`/`package` in XML)
+    !---Default to PETSc ILU(0) factorization (package can be overridden in XML)
     SELECT TYPE(solver)
       TYPE IS(oft_petsc_direct_solver)
         solver%pre_factor%type='ilu'
