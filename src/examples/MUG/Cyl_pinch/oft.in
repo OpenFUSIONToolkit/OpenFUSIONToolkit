@@ -34,7 +34,7 @@
 /
 
 &xmhd_options
- xmhd_adv_den=T            ! Advance density
+ xmhd_adv_den=F            ! Do not advance density
  xmhd_adv_temp=T           ! Advance temperature
  bbc='bc'                  ! Perfectly-conducting BC for B-field
  vbc='all'                 ! Zero-flow BC for velocity
@@ -44,12 +44,12 @@
  eta=5.0                   ! Resistivity [m^2/s]
  visc_type='iso'           ! Isotropic viscosity
  nu_visc=5.0               ! Fluid viscosity [m^2/s]
- d_dens=1.0                ! Density diffusion [m^2/s]
  kappa_par=1.0             ! Parallel thermal conduction [m^2/s]
  kappa_perp=1.0            ! Perpendicular thermal conduction [m^2/s]
  nsteps=120                ! Number of time steps to take
  rst_freq=10               ! Restart file frequency
  lin_tol=1.E-9             ! Linear solver tolerance
+ maxextrap=1               ! Disable extrapolation of the initial guess
  mu_ion=2.                 ! Ion mass (atomic units)
  xmhd_prefreq=1000         ! Preconditioner update frequency (> nsteps: factor once)
 /

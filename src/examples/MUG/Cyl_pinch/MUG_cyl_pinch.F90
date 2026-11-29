@@ -499,9 +499,12 @@ END PROGRAM MUG_cyl_pinch
 !! Below is an input file which can be used with this example in a parallel environment.
 !! Some annotation of the options is provided inline below, for more information on the
 !! available options in the \c xmhd_options group see \ref xmhd::xmhd_lin_run "xmhd_lin_run".
-!! As the density and temperature are advanced (`xmhd_adv_den=T` and `xmhd_adv_temp=T`) the perturbed pressure
-!! is computed self-consistently, which is required to correctly linearize the equilibrium force balance
-!! \f$ \nabla p = \textbf{J} \times \textbf{B} \f$, which is not small compared to the drive for this instability.
+!! The temperature is advanced (`xmhd_adv_temp=T`) so that the perturbed pressure includes the response to the
+!! equilibrium pressure gradient, which is required to correctly linearize the equilibrium force balance
+!! \f$ \nabla p = \textbf{J} \times \textbf{B} \f$ as it is not small compared to the drive for this instability. As
+!! the density is uniform inside the plasma, the equilibrium pressure gradient is carried by the temperature and the
+!! density is not advanced (`xmhd_adv_den=F`). Extrapolation of the initial guess for each time step is also disabled
+!! (`maxextrap=1`).
 !!
 ! OFT_DOC_INCLUDE: oft.in
 !!
@@ -515,11 +518,11 @@ END PROGRAM MUG_cyl_pinch
 !! cylinder within each time step. For this case, block-Jacobi based preconditioners (with or without polynomial multigrid)
 !! converge poorly, so a distributed direct solve using [SuperLU-DIST](https://github.com/xiaoyeli/superlu_dist) is used
 !! as the preconditioner instead. As the case is linear and the time step is fixed, the factorization is only computed once
-!! (`xmhd_prefreq` is larger than `nsteps`) and each time step requires only one or two GMRES iterations.
+!! (`xmhd_prefreq` is larger than `nsteps`) and each time step requires a single GMRES iteration.
 !!
 !! @note This example requires OFT to be built with SuperLU-DIST (eg. `--build_superlu_dist=1` with `build_libs.py`).
-!! Using 2 MPI processes (with `OMP_NUM_THREADS=1`), the factorization requires approximately 30 GB of memory and the
-!! simulation takes approximately 25 minutes, including approximately 8 minutes for the factorization.
+!! Using 2 MPI processes (with `OMP_NUM_THREADS=1`), the simulation requires approximately 15 GB of memory and takes
+!! approximately 10 minutes, including approximately 2 minutes for the factorization.
 !!
 !! The simulation can be run by specifying both the FORTRAN input and XML input files to the executable as below.
 !!
@@ -558,7 +561,7 @@ END PROGRAM MUG_cyl_pinch
 !!\endverbatim
 !!
 !! After a short initial transient the perturbation grows exponentially with
-!! \f$ \gamma = 9.28 \times 10^5 \f$ s\f$ ^{-1} \f$ (\f$ \gamma \tau_A = 0.376 \f$), which is 11% below the flat-current model.
+!! \f$ \gamma = 9.26 \times 10^5 \f$ s\f$ ^{-1} \f$ (\f$ \gamma \tau_A = 0.375 \f$), which is 11% below the flat-current model.
 !! The remaining difference is expected, as the MUG model includes physics and numerical choices that are not part of the
 !! flat-current model, most notably a resistive, finite-density vacuum region in place of a true vacuum (increasing the vacuum density
 !! from 1% to 5% of the plasma density reduces the growth rate by approximately 8%), a smoothed current edge and finite aspect ratio.
