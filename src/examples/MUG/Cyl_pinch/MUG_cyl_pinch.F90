@@ -21,9 +21,9 @@
 !!
 !! [Shafranov](https://ui.adsabs.harvard.edu/abs/1970SPTP...15..175S/abstract) showed that, for large aspect ratio
 !! (\f$ a/R_0 \ll 1 \f$) and low \f$ \beta \f$, external kink modes with poloidal mode number \f$ m \ge 2 \f$
-!! are unstable for \f$ m - 1 + (a/b)^(2m) < n q_a < m \f$ with growth rate
+!! are unstable for \f$ m - 1 + (a/b)^{2m} < n q_a < m \f$ with growth rate
 !!
-!! \f[ (\gamma \tau_A)^2 = \frac{2}{q_a^2} (m - n q_a) \left[ 1 - \frac{m - n q_a}{1 - (a/b)^(2m)} \right] \f]
+!! \f[ (\gamma \tau_A)^2 = \frac{2}{q_a^2} (m - n q_a) \left[ 1 - \frac{m - n q_a}{1 - (a/b)^{2m}} \right] \f]
 !!
 !! where \f$ \tau_A = R_0 / V_A \f$ and \f$ V_A = B_z / \sqrt{\mu_0 \rho} \f$. This result is also derived in
 !! J. P. Freidberg, *Ideal MHD* (Cambridge University Press, 2014) and is used as a verification test for
@@ -50,6 +50,7 @@
 ! START SOURCE
 MODULE cyl_pinch
 USE oft_base
+USE oft_io, ONLY: oft_file_exist
 USE oft_mesh_type, ONLY: oft_mesh
 USE fem_base, ONLY: oft_fem_type
 USE fem_utils, ONLY: fem_interp
@@ -62,7 +63,8 @@ IMPLICIT NONE
 !------------------------------------------------------------------------------
 ! Equilibrium and perturbation fields for the cylindrical pinch
 !
-! The equilibrium is read from a file with the number of points on the first line,
+! The equilibrium is read from a file with the number of points on the first line (any following values,
+! such as the reference growth rate written by create_eq.py, are ignored),
 ! followed by one line per radial point containing r [m], B_theta [T],
 ! B_z [T], n [m^-3] and T [eV]. The perturbation is the curl-free field of a
 ! helical (m,n) current sheet at the plasma edge with zero normal field at the wall.
@@ -116,7 +118,9 @@ zmax=oft_mpi_max(MAXVAL(mesh%r(3,:)))
 r_wall=oft_mpi_max(MAXVAL(SQRT(mesh%r(1,:)**2+mesh%r(2,:)**2)))
 self%L=zmax-zmin
 !---Load equilibrium profile
-OPEN(NEWUNIT=io_unit,FILE=TRIM(self%filename))
+IF(.NOT.oft_file_exist(TRIM(self%filename)))CALL oft_abort('Equilibrium file "'//TRIM(self%filename)//'" not found', &
+  'cyl_pinch_setup',__FILE__)
+OPEN(NEWUNIT=io_unit,FILE=TRIM(self%filename),STATUS='OLD')
 READ(io_unit,*)self%npts
 ALLOCATE(self%vals(5,self%npts))
 DO i=1,self%npts
@@ -522,7 +526,7 @@ END PROGRAM MUG_cyl_pinch
 !! as the preconditioner instead. As the case is linear and the time step is fixed, the factorization is only computed once
 !! (`xmhd_prefreq` is larger than `nsteps`) and each time step requires a single GMRES iteration.
 !!
-!! @note This example requires OFT to be built with SuperLU-DIST (eg. `--build_superlu_dist=1` with `build_libs.py`).
+!! \note This example requires OFT to be built with SuperLU-DIST (eg. `--build_superlu_dist=1` with `build_libs.py`).
 !! Using 2 MPI processes (with `OMP_NUM_THREADS=1`), the simulation requires approximately 15 GB of memory and takes
 !! approximately 10 minutes, including approximately 2 minutes for the factorization.
 !!
@@ -544,6 +548,10 @@ END PROGRAM MUG_cyl_pinch
 !! (\f$ T_e = T_i \f$) is set to satisfy radial force balance, giving a central temperature of 250 eV and \f$ \beta \approx 3\% \f$,
 !! with a temperature of 5 eV outside the plasma.
 !! Equilibria for other parameters can be generated using the command line options of the script (see `--help`).
+!! Only `--qa`, `--Bz`, `--n0`, `--nvac`, `--Tvac` and `--w` can be changed with the provided mesh, as the plasma radius
+!! (\f$ a \f$), wall radius (\f$ b \f$) and periodic length (\f$ L = 2 \pi R_0 \f$) are set by the mesh and `a` in `oft.in`.
+!! The script also writes the flat-current growth rate and \f$ \tau_A \f$ to the first line of the profile file, after the
+!! number of points, where they are read by `plot_growth.py`.
 !!
 !!\verbatim
 !!~$ python create_eq.py --qa=1.6
@@ -591,7 +599,7 @@ END PROGRAM MUG_cyl_pinch
 !!~$ python plot_mode.py
 !!\endverbatim
 !!
-!! \image html MUG_cyl_kink_ex-Mode.png "Perturbed radial magnetic field (color) and velocity inside the plasma (arrows) in the z=0 plane (left) and perturbed radial field around the plasma edge (right) at the end of the simulation."
+!! \image html MUG_cyl_kink_ex-Mode.png "Perturbed radial magnetic field (color) and velocity inside the plasma (arrows) in the z=0 plane (left) and perturbed radial field around the plasma edge (right) at the last plot time, t = 11 microseconds (the simulation ends at 12 microseconds)."
 !!
 !!\section doc_mug_cyl_kink_mesh Mesh Creation
 !! A mesh file `MUG-cyl_pinch.h5` is provided with this example. It was created using the following
@@ -607,7 +615,7 @@ END PROGRAM MUG_cyl_pinch
 !!~$ python OFT_convert_cubit.py --in_file=MUG-cyl_pinch.g --periodic_nodeset=1
 !!\endverbatim
 !!
-!! @note The option `--periodic_nodeset=1` indicates that the surface corresponding to the first, and only, nodeset
+!! \note The option `--periodic_nodeset=1` indicates that the surface corresponding to the first, and only, nodeset
 !! should be treated as periodic following reflection. The full periodic mesh is created when the mesh is loaded
 !! by reflecting this mesh across the \f$ z = 0 \f$ plane (`reflect=T` and `ref_periodic=T` in the
 !! `native_mesh_options` group).

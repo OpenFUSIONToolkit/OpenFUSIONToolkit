@@ -55,7 +55,7 @@
 /
 
 &xmhd_plot_options
- t0=1.E-8                  ! Time of first plot
+ t0=1.E-8                  ! Time of first plot (offset from 0 so roundoff does not skip samples)
  dt=1.E-6                  ! Time between plots
  rst_end=120               ! Index of last restart file
 /

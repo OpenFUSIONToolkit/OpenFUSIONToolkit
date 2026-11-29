@@ -14,8 +14,15 @@
 # temperature profile provides radial force balance, dp/dr = -J_z*B_theta, with
 # p = 2*n*T (Te = Ti) and a uniform temperature "Tvac" outside the plasma.
 #
+# The plasma radius "a", wall radius "b" and equivalent major radius "R0" must
+# match the mesh (and "a" in oft.in). The provided mesh uses a=0.1, b=0.2 and
+# R0=0.5 (L=pi), so only "qa", "Bz", "n0", "nvac", "Tvac" and "w" can be changed
+# without also creating a new mesh.
+#
 # Output file format (MUG_cyl_pinch "eq_file"): the first line holds the number
-# of points, followed by one line per point with
+# of points, followed by the flat-current growth rate [1/s] and Alfven time [s]
+# (used by plot_growth.py and ignored by MUG_cyl_pinch), and then one line per
+# point with
 #   r [m], B_theta [T], B_z [T], n [m^-3], T [eV]
 #------------------------------------------------------------------------------
 import argparse
@@ -30,9 +37,9 @@ parser = argparse.ArgumentParser(description="Create MUG cylindrical kink equili
 parser.add_argument("--qa", type=float, default=1.6, help="Edge safety factor")
 parser.add_argument("--m", type=int, default=2, help="Poloidal mode number")
 parser.add_argument("--n", type=int, default=1, help="Axial mode number (k = n/R0)")
-parser.add_argument("--a", type=float, default=0.1, help="Plasma radius [m]")
-parser.add_argument("--b", type=float, default=0.2, help="Conducting wall radius [m]")
-parser.add_argument("--R0", type=float, default=0.5, help="Equivalent major radius, L/(2*pi) [m]")
+parser.add_argument("--a", type=float, default=0.1, help="Plasma radius [m] (must match mesh)")
+parser.add_argument("--b", type=float, default=0.2, help="Conducting wall radius [m] (must match mesh)")
+parser.add_argument("--R0", type=float, default=0.5, help="Equivalent major radius, L/(2*pi) [m] (must match mesh)")
 parser.add_argument("--Bz", type=float, default=0.8, help="Axial magnetic field [T]")
 parser.add_argument("--n0", type=float, default=1.E20, help="Plasma density [m^-3]")
 parser.add_argument("--nvac", type=float, default=0.01, help="Vacuum density fraction")
@@ -92,15 +99,16 @@ print("  V_A       = {0:.4E} [m/s]".format(V_A))
 print("  tau_A     = {0:.4E} [s]".format(tau_A))
 print("Flat-current model (m={0}, n={1}, b/a={2:.3f})".format(args.m, args.n, args.b/args.a))
 print("  Unstable for {0:.4f} < q_a < {1:.4f}".format((args.m-1+alpha)/args.n, args.m/args.n))
+gam_ref = 0.0
 if gam_norm2 > 0.0:
-    gam_norm = np.sqrt(gam_norm2)
-    print("  gamma*tau_A = {0:.4E}".format(gam_norm))
-    print("  gamma       = {0:.4E} [1/s]".format(gam_norm/tau_A))
+    gam_ref = np.sqrt(gam_norm2)/tau_A
+    print("  gamma*tau_A = {0:.4E}".format(gam_ref*tau_A))
+    print("  gamma       = {0:.4E} [1/s]".format(gam_ref))
 else:
     print("  Mode is stable")
 
 with open(args.out_file, 'w+') as fid:
-    fid.write('{0}\n'.format(args.npts))
+    fid.write('{0} {1:.6E} {2:.6E}\n'.format(args.npts, gam_ref, tau_A))
     for i in range(args.npts):
         fid.write('{0:.12E} {1:.12E} {2:.12E} {3:.12E} {4:.12E}\n'.format(r[i], Btheta[i], Bz[i], dens[i], temp[i]))
 
