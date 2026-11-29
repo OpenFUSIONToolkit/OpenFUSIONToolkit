@@ -76,17 +76,19 @@ def single_level(nlevels,order,exp_error=1.,grid_type=1,mpi=False,petsc=False):
 # Multi-level test function
 def multi_level(nlevels,order,exp_error,grid_type=1,petsc=False,hmg=False):
     '''Multigrid solve; `hmg` adds geometric levels on hexahedral meshes (default is p-MG only)'''
+    # Smoother values (from `lag_lop_eigs`) are set for the serial 3-level mesh, where the coarsest level is 2
+    # on tetrahedral meshes, and 3 (p-MG) or 2 (`hmg`) on hexahedral meshes
     mg_minlev = -1
     if grid_type==1:
-        df_string='0.0, 0.0, 1.0, 1.0, 0.82, 0.64, 0.49'
-        nu_string='0, 0, 64, 8, 4, 2, 1'
+        df_string='0.0, 1.0, 1.05, 0.83, 0.65, 0.49'
+        nu_string='0, 64, 8, 4, 2, 1'
     elif hmg:
         df_string='0.0, 1.48, 1.48, 1.40, 0.79, 0.40'
         nu_string='0, 64, 8, 4, 2, 1'
         mg_minlev = 2
     else:
-        df_string='0.0, 0.0, 0.0, 1.48, 1.40, 0.78, 0.40'
-        nu_string='0, 0, 0, 32, 4, 2, 1'
+        df_string='0.0, 0.0, 1.48, 1.40, 0.79, 0.40'
+        nu_string='0, 0, 32, 4, 2, 1'
     assert vec_lagrange_setup(nlevels, nlevels, order, grid_type, mg=True, df=df_string, nu=nu_string, petsc=petsc, mg_minlev=mg_minlev)
     assert validate_result(exp_error)
 
