@@ -116,7 +116,8 @@ a table.
 `'crash_times'`, the `'sharp'` q-floor form and the other non-default floor options, the edge pressure-gradient taper
 (a workaround for solver builds without the cut-cell boundary quadrature), the experimental under-relaxation of the
 consistency loop (`pass_relaxation`), lagged Jacobian columns, the noise retry and stall diagnostics of the fit, the
-solver's under-relaxation factor (`ForwardSettings.solver_urf`), and any driven current from a built-in source model. Each is off by default and recorded when on.
+solver's under-relaxation factor (`ForwardSettings.solver_urf`), a finite-element order of 3 or 4
+(`ForwardSettings.fe_order`, default 2), and any driven current from a built-in source model. Each is off by default and recorded when on.
 
 **Provisional defaults.** The anchor weight factor 3 (a lower factor fits the magnetics better and converges less
 often), the q-floor level 1, the prior width of the pressure factor and its flag range are proposals still under

@@ -57,6 +57,7 @@ configure_file( test_TokaMaker_kinetic_speed_second_pass.py ${CMAKE_CURRENT_BINA
 configure_file( test_TokaMaker_kinetic_speed_settings.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_speed_handoff.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_start_retry_urf.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_fe_order.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_steady_state_check.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_synthetic_adapter.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_reconstruction_class.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
