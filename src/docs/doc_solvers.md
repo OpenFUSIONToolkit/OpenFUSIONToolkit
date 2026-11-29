@@ -54,9 +54,10 @@ with `build_libs.py`), in which case the STRUMPACK options below also apply.
 
 Native only options
 
-| Group      | Description | Type      | List |
-|------------|-------------|-----------|------|
+| Group         | Description | Type      | List |
+|---------------|-------------|-----------|------|
 | `distributed` | Factor full distributed system across all MPI tasks (`superd`, `mumps`, and `strumpack` only) | bool | No |
+| `single_prec` | Factor and solve in single precision (FP32) with FP64 conversion (`lapack`, `super`, and `superd` when built with single precision; also supported for native `<solver type="ilu">` / `<pre type="ilu">` with `package="native"`) | bool | No |
 
 Native STRUMPACK options, in a `<strumpack>` group (values of `-1` or omitted use the STRUMPACK defaults)
 

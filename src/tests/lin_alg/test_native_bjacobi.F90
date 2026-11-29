@@ -52,8 +52,9 @@ INTEGER(i4) :: sol_type = 1
 LOGICAL :: use_ilu = .FALSE.
 LOGICAL :: dist_lu = .FALSE.
 LOGICAL :: direct_pre = .FALSE. ! Use LU/ILU solver directly as preconditioner (implied by `dist_lu`)
+LOGICAL :: single_prec = .FALSE. ! Factor and solve in single precision (FP32)
 INTEGER(i4) :: grnd_dir = 0 ! Direction of grounding reference point (0 -> mesh default)
-NAMELIST/test_bj_options/nlocal,sol_type,use_ilu,dist_lu,direct_pre,grnd_dir
+NAMELIST/test_bj_options/nlocal,sol_type,use_ilu,dist_lu,direct_pre,single_prec,grnd_dir
 IF(use_petsc)THEN
   WRITE(*,*)'SKIP TEST'
   STOP
@@ -72,10 +73,20 @@ IF(sol_type==1)THEN
   WRITE(*,*)'SKIP TEST: 1'
   CALL oft_finalize
 END IF
+#elif !defined( HAVE_SUPERLU_SINGLE )
+IF((sol_type==1).AND.single_prec)THEN
+  WRITE(*,*)'SKIP TEST: 1 (single_prec)'
+  CALL oft_finalize
+END IF
 #endif
 #if !defined( HAVE_SUPERLU_DIST )
 IF(sol_type==2)THEN
   WRITE(*,*)'SKIP TEST: 2'
+  CALL oft_finalize
+END IF
+#elif !defined( HAVE_SUPERLU_DIST_SINGLE )
+IF((sol_type==2).AND.single_prec)THEN
+  WRITE(*,*)'SKIP TEST: 2 (single_prec)'
   CALL oft_finalize
 END IF
 #endif
@@ -188,6 +199,7 @@ ELSE
 END IF
 IF(use_ilu)THEN
   linv_pre%pre=>linv_pre_ilu
+  linv_pre_ilu%single_prec=single_prec
   SELECT CASE(sol_type)
     CASE(0)
       linv_pre_ilu%package='native'
@@ -201,6 +213,7 @@ IF(use_ilu)THEN
 ELSE
   linv_pre%pre=>linv_pre_lu
   linv_pre_lu%distributed=dist_lu
+  linv_pre_lu%single_prec=single_prec
   !---Distributed factorization must perform full setup even if not requested
   IF(dist_lu.AND.(oft_env%nprocs>1))CALL linv_pre_lu%update(.FALSE.)
   SELECT CASE(sol_type)
@@ -216,6 +229,8 @@ ELSE
       linv_pre_lu%package='mkl'
     CASE(6)
       linv_pre_lu%package='strumpack'
+    CASE(7)
+      linv_pre_lu%package='lapack'
     CASE DEFAULT
       CALL oft_abort("Unknown LU solver package","test_lap",__FILE__)
   END SELECT
@@ -360,8 +375,10 @@ CLASS(oft_lusolver), INTENT(inout) :: lu
 CLASS(oft_matrix), POINTER, INTENT(in) :: A
 CLASS(oft_vector), INTENT(inout) :: b
 TYPE(oft_lusolver) :: lu_ref
-CLASS(oft_vector), POINTER :: x,x_ref
+CLASS(oft_vector), POINTER :: x,x_ref,r,dx,b_tiny
+INTEGER(i4) :: iter
 REAL(r8) :: err,xnorm
+REAL(r8), PARAMETER :: tiny_scale = 1.d-50
 CALL b%new(x)
 CALL b%new(x_ref)
 CALL lu%apply(x,b)
@@ -370,6 +387,32 @@ lu_ref%package=lu%package
 lu_ref%distributed=lu%distributed
 CALL lu_ref%apply(x_ref,b)
 xnorm=SQRT(x_ref%dot(x_ref))
+IF(lu%single_prec)THEN
+  !---Verify RHS normalization prevents FP32 underflow for very small RHS norms
+  CALL b%new(b_tiny)
+  CALL b_tiny%copy(b)
+  CALL b_tiny%scale(tiny_scale)
+  CALL b%new(r)
+  CALL lu%apply(r,b_tiny)
+  CALL r%add(1.d0/tiny_scale,-1.d0,x)
+  err=SQRT(r%dot(r))
+  IF(oft_env%head_proc)WRITE(*,'(A,ES11.3)')'Tiny-RHS FP32 relative diff    = ',err/xnorm
+  IF(err>1.d-12*xnorm)CALL oft_abort("Tiny-RHS FP32 solve did not match scaled solve","check_lu",__FILE__)
+  CALL b_tiny%delete
+  DEALLOCATE(b_tiny)
+  !---Verify FP32 factorization recovers FP64 accuracy via FP64 iterative refinement
+  CALL b%new(dx)
+  DO iter=1,5
+    CALL A%apply(x,r)
+    CALL r%add(-1.d0,1.d0,b)
+    CALL lu%apply(dx,r)
+    CALL x%add(1.d0,1.d0,dx)
+  END DO
+  CALL r%delete
+  CALL dx%delete
+  DEALLOCATE(r,dx)
+END IF
+!---Compare refactored solve against fresh FP64 factorization
 CALL x%add(1.d0,-1.d0,x_ref)
 err=SQRT(x%dot(x))
 IF(oft_env%head_proc)WRITE(*,'(A,ES11.3)')'Refactorization relative error = ',err/xnorm

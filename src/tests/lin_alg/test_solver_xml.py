@@ -338,7 +338,10 @@ def test_gmres_schwarz_cell_fields(schwarz_type, nlocal, groups):
 #============================================================================
 # Test native block-Jacobi and graph-mode Schwarz custom field groupings
 def _bjacobi_xml(nlocal, groups=None, pre_type="block_jacobi", extra=""):
-    groups_line = "\n            <groups>{0}</groups>".format(groups) if groups is not None else ""
+    if groups is not None:
+        groups_line = "\n            <groups>{0}</groups>".format(groups)
+    else:
+        groups_line = ""
     return """
     <solver type="gmres">
         <its>-3</its>
@@ -418,3 +421,68 @@ def test_gmres_bjacobi_groups_mpi():
 def test_gmres_bjacobi_groups_invalid(nlocal, groups, expected_err):
     '''Verify that invalid or incomplete <groups> specifications abort with clear errors.'''
     assert xml_setup(_bjacobi_xml(nlocal, groups), petsc=False, test_type=2, expect_abort=expected_err)
+
+
+#============================================================================
+# Native LU and ILU single-precision (FP32) XML configuration tests
+@pytest.mark.parametrize("pre_type,overlap_line,iteration_count", (
+    ("block_jacobi", "", 95),
+    ("add_schwarz", "\n            <overlap>1</overlap>", 58),
+))
+def test_gmres_native_ilu_single_prec(pre_type, overlap_line, iteration_count):
+    '''Verify native ILU(0) with <single_prec>T</single_prec> inside block-Jacobi and Schwarz.'''
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="{0}">
+            <nlocal>4</nlocal>{1}
+            <pre type="ilu">
+                <package>native</package>
+                <single_prec>T</single_prec>
+            </pre>
+        </pre>
+    </solver>
+    """.format(pre_type, overlap_line)
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file, petsc=False)
+    assert validate_result(iteration_count, converged_error)
+
+
+def test_gmres_native_lu_single_prec():
+    '''Verify native LAPACK LU with <single_prec>T</single_prec> inside block-Jacobi.'''
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="block_jacobi">
+            <nlocal>4</nlocal>
+            <solver type="lu">
+                <package>lapack</package>
+                <single_prec>T</single_prec>
+            </solver>
+        </pre>
+    </solver>
+    """
+    iteration_count = 72
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file, petsc=False)
+    assert validate_result(iteration_count, converged_error)
+
+
+def test_gmres_native_lu_single_prec_unsupported():
+    '''Verify requesting FP32 on an unsupported package (UMFPACK) aborts cleanly.'''
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="block_jacobi">
+            <nlocal>1</nlocal>
+            <solver type="lu">
+                <package>umfpack</package>
+                <single_prec>T</single_prec>
+            </solver>
+        </pre>
+    </solver>
+    """
+    assert xml_setup(xml_file, petsc=False, expect_abort='UMFPACK')
