@@ -1465,7 +1465,7 @@ IF(cmesh%type==3)THEN
   CALL hex_mg_fit_interp(ML_grad,h1_eval_wrapper,mat)
   RETURN
 END IF
-if(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
+IF(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
   "hgrad_ginterpmatrix", __FILE__)
 !---
 hgrad_cors=>ML_grad%levels(ML_grad%level-1)%fe

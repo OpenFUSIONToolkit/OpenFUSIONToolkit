@@ -1596,7 +1596,7 @@ IF(cmesh%type==3)THEN
   CALL hex_mg_q1_interp(ML_lag_rep,mat,store_vals=.TRUE.)
   RETURN
 END IF
-if(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
+IF(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
   "lag_ginterpmatrix", __FILE__)
 lag_cors=>ML_lag_rep%levels(ML_lag_rep%level-1)%fe
 ALLOCATE(ML_lag_rep%interp_graphs(ML_lag_rep%level)%g)

@@ -1182,7 +1182,7 @@ IF(cmesh%type==3)THEN
   CALL hex_mg_hcurl1_interp(ML_hcurl_rep,mat)
   RETURN
 END IF
-if(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
+IF(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
   "hcurl_ginterpmatrix", __FILE__)
 ! ops=>oft_hcurl_ops
 SELECT TYPE(this=>ML_hcurl_rep%levels(ML_hcurl_rep%level)%fe)

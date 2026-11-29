@@ -616,7 +616,7 @@ IF(cmesh%type==3)THEN
   CALL hex_mg_q1_interp(ML_h1_rep,mat)
   RETURN
 END IF
-if(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
+IF(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
   "h1_setup_interp::build_ginterpmatrix", __FILE__)
 h1_cors=>ML_h1_rep%levels(ML_h1_rep%level-1)%fe
 lede=>ML_h1_rep%ml_mesh%inter(ML_h1_rep%ml_mesh%level-1)%lede

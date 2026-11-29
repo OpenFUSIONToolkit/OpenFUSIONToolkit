@@ -193,7 +193,7 @@ def validate_interp(resfile, nvals=1, tol=1.E-12):
     with open(resfile,'r') as fid:
         for _ in range(nvals):
             err = float(fid.readline())
-            if err > tol:
+            if not (err <= tol): # Also catches NaN
                 print("FAILED: Interpolated field does not match coarse field!")
                 print("  Max difference = {0}".format(err))
                 return False

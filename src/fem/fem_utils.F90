@@ -657,9 +657,11 @@ end subroutine fem_dirichlet_vec
 !! @note The cached cell orientation used for basis evaluation on tetrahedral meshes
 !! (`oriented_cell`) is reset before each evaluation, as it is shared by all meshes.
 !!
-!! @returns Maximum absolute difference over all points, components and processors
+!! @returns Maximum absolute difference over all points, components and processors (`HUGE` if
+!! either field is NaN at any point)
 !------------------------------------------------------------------------------
 FUNCTION fem_mg_interp_error(fine_field,cors_field,fmesh,cmesh,nvals,order) RESULT(err)
+USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_NAN
 CLASS(fem_interp), INTENT(inout) :: fine_field !< Field on fine mesh
 CLASS(fem_interp), INTENT(inout) :: cors_field !< Field on coarse mesh
 CLASS(oft_mesh), INTENT(inout) :: fmesh !< Fine mesh
@@ -700,7 +702,11 @@ DO i=1,fmesh%nc
     CALL fine_field%interp(i,f,gop,vf)
     oriented_cell=-1
     CALL cors_field%interp(pcell,fc,gopc,vc)
-    err=MAX(err,MAXVAL(ABS(vf-vc)))
+    IF(ANY(IEEE_IS_NAN(vf)).OR.ANY(IEEE_IS_NAN(vc)))THEN
+      err=HUGE(err)
+    ELSE
+      err=MAX(err,MAXVAL(ABS(vf-vc)))
+    END IF
   END DO
 END DO
 DEALLOCATE(vf,vc)
