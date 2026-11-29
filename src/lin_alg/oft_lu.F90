@@ -83,11 +83,11 @@ TYPE :: superlu_struc
 #endif
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< SuperLU factors pointer
   TYPE(C_PTR) :: grid_handle = C_NULL_PTR !< SuperLU-DIST processor grid pointer
-  INTEGER(i4), POINTER, DIMENSION(:) :: kr => NULL() !< Row pointer (0-based indices)
-  INTEGER(i4), POINTER, DIMENSION(:) :: lc => NULL() !< Col pointer (0-based indices)
-  INTEGER(i4), POINTER, DIMENSION(:) :: csc_map => NULL() !< Col pointer (0-based indices)
-  REAL(r8), POINTER, DIMENSION(:) :: csc_vals => NULL() !< Col pointer (0-based indices)
-  INTEGER(i4), POINTER, DIMENSION(:) :: lc_orig => NULL() !< Unpermuted copy of `lc` (SuperLU-DIST only)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr => NULL() !< Row pointer (0-based indices)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lc => NULL() !< Col pointer (0-based indices)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: csc_map => NULL() !< Col pointer (0-based indices)
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: csc_vals => NULL() !< Col pointer (0-based indices)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lc_orig => NULL() !< Unpermuted copy of `lc` (SuperLU-DIST only)
 END TYPE superlu_struc
 !------------------------------------------------------------------------------
 !> STRUMPACK solver information
@@ -128,9 +128,9 @@ TYPE :: pardiso_struc
   INTEGER(i4) :: msglvl = 0 !< Controls message output (0 -> no output, 1 -> print some stats)
   INTEGER(i8) :: pt(64) = 0 !< Handle to internal data structure
   INTEGER(i4) :: iparm(64) = 0 !< This array is used to pass various parameters to Intel MKL PARDISO
-  INTEGER(i4), POINTER, DIMENSION(:) :: perm => NULL() !< Permutation vector
-  INTEGER(i4), POINTER, DIMENSION(:) :: kr => NULL() !< Private copy of the row pointer (1-based), see @ref pardiso_set_graph
-  INTEGER(i4), POINTER, DIMENSION(:) :: lc => NULL() !< Private copy of the column indices (1-based), see @ref pardiso_set_graph
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: perm => NULL() !< Permutation vector
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr => NULL() !< Private copy of the row pointer (1-based), see @ref pardiso_set_graph
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lc => NULL() !< Private copy of the column indices (1-based), see @ref pardiso_set_graph
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< ILU0 factors pointer
 END TYPE pardiso_struc
 !------------------------------------------------------------------------------
@@ -550,8 +550,9 @@ CLASS(oft_vector), INTENT(inout) :: g !< RHS/Residual field
 INTEGER(i4) :: mode,nrhs,ldb,ierr,i,j,k,info
 INTEGER(i4), POINTER :: csr_map(:),kr_tmp(:)
 LOGICAL :: graph_changed
-REAL(r8), POINTER, DIMENSION(:) :: mat_vals,csc_vals,vtmp
-REAL(r8), POINTER, DIMENSION(:,:) :: vals,b
+REAL(r8), POINTER, DIMENSION(:) :: csc_vals,vtmp
+REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: mat_vals !< Matrix values (`M` or `Mfull`, contiguous: passed to explicit-shape arguments without copies)
+REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: vals,b !< RHS/solution work arrays (contiguous: passed to explicit-shape and implicit-interface arguments without copies)
 CLASS(oft_native_matrix), POINTER :: A_native
 CLASS(oft_matrix), POINTER :: A_tmp
 TYPE(oft_timer) :: mytimer
@@ -614,10 +615,7 @@ IF(.NOT.self%initialized)THEN
       ! Do nothing
     CASE("super")
 #ifdef HAVE_SUPERLU
-      ALLOCATE(self%superlu_struct%kr(A_native%nr+1))
-      ALLOCATE(self%superlu_struct%lc(A_native%nnz))
-      self%superlu_struct%kr=A_native%kr-1
-      self%superlu_struct%lc=A_native%lc-1
+      CALL lu_csr_graph0(A_native,self%superlu_struct)
 #else
       CALL oft_abort('OFT not compiled with SUPERLU','lusolver_apply',__FILE__)
 #endif
@@ -633,10 +631,7 @@ IF(.NOT.self%initialized)THEN
 #endif
     CASE("umfpack")
 #ifdef HAVE_UMFPACK
-      ALLOCATE(self%superlu_struct%kr(A_native%nr+1))
-      ALLOCATE(self%superlu_struct%lc(A_native%nnz))
-      self%superlu_struct%kr=A_native%kr-1
-      self%superlu_struct%lc=A_native%lc-1
+      CALL lu_csr_graph0(A_native,self%superlu_struct)
 #else
       CALL oft_abort('OFT not compiled with UMFPACK','lusolver_apply',__FILE__)
 #endif
@@ -696,7 +691,9 @@ END IF
 IF(self%nrhs>1)THEN
   nrhs=self%nrhs
   DO i=2,self%nrhs
-    vals(:,i) = self%sec_rhs(:,i-1)
+    DO j=1,A_native%nr
+      vals(j,i) = self%sec_rhs(j,i-1)
+    END DO
   END DO
 END IF
 ldb=A_native%nr
@@ -830,7 +827,14 @@ CASE("superd")
   CASE("mkl")
 #ifdef HAVE_MKL
     ALLOCATE(b(A_native%nr,self%nrhs))
-    b=vals
+    !---Explicit loops: the pointer-to-pointer assignment `b=vals` is evaluated in a stack
+    !   temporary of the size of the RHS (possible aliasing), which can overflow the stack of
+    !   OpenMP threads (block sub-solvers are factored in parallel), eg. with Intel compilers
+    DO j=1,self%nrhs
+      DO i=1,A_native%nr
+        b(i,j)=vals(i,j)
+      END DO
+    END DO
     IF(self%refactor)THEN
       !---Update matrix
       mode=22
@@ -910,12 +914,33 @@ ELSE
 END IF
 IF(self%nrhs>1)THEN
   DO i=2,self%nrhs
-    self%sec_rhs(:,i-1) = vals(:,i)
+    DO j=1,A_native%nr
+      self%sec_rhs(j,i-1) = vals(j,i)
+    END DO
   END DO
 END IF
 DEALLOCATE(vals)
 DEBUG_STACK_POP
 END SUBROUTINE lusolver_apply
+!------------------------------------------------------------------------------
+!> Store the 0-based CSR graph of a native matrix for SuperLU and UMFPACK
+!!
+!! Filled with explicit loops: array expressions such as `A%kr-1` may be evaluated
+!! in stack temporaries of the size of the matrix, which can overflow the stack of
+!! OpenMP threads (block sub-solvers are factored in parallel), eg. with Intel compilers.
+!------------------------------------------------------------------------------
+SUBROUTINE lu_csr_graph0(A,lu)
+CLASS(oft_native_matrix), INTENT(in) :: A !< Matrix to factor
+TYPE(superlu_struc), INTENT(inout) :: lu !< SuperLU/UMFPACK information (`kr` and `lc` allocated)
+INTEGER(i4) :: i
+ALLOCATE(lu%kr(A%nr+1),lu%lc(A%nnz))
+DO i=1,A%nr+1
+  lu%kr(i)=A%kr(i)-1
+END DO
+DO i=1,A%nnz
+  lu%lc(i)=A%lc(i)-1
+END DO
+END SUBROUTINE lu_csr_graph0
 !------------------------------------------------------------------------------
 !> Set the private copy of the matrix graph passed to MKL PARDISO
 !!
@@ -931,10 +956,18 @@ END SUBROUTINE lusolver_apply
 SUBROUTINE pardiso_set_graph(pstruct,A_native)
 TYPE(pardiso_struc), INTENT(inout) :: pstruct !< PARDISO solver information
 CLASS(oft_native_matrix), INTENT(in) :: A_native !< Matrix to factor
+INTEGER(i4) :: i
 IF(ASSOCIATED(pstruct%kr))DEALLOCATE(pstruct%kr,pstruct%lc)
 ALLOCATE(pstruct%kr(A_native%nr+1),pstruct%lc(A_native%nnz))
-pstruct%kr=A_native%kr(1:A_native%nr+1)
-pstruct%lc=A_native%lc(1:A_native%nnz)
+!---Explicit loops: a pointer-to-pointer array assignment may be evaluated in a stack
+!   temporary of the size of the matrix (possible aliasing), which can overflow the stack of
+!   OpenMP threads (block sub-solvers are factored in parallel), eg. with Intel compilers
+DO i=1,A_native%nr+1
+  pstruct%kr(i)=A_native%kr(i)
+END DO
+DO i=1,A_native%nnz
+  pstruct%lc(i)=A_native%lc(i)
+END DO
 END SUBROUTINE pardiso_set_graph
 !------------------------------------------------------------------------------
 !> Update solver after changing settings/operators
@@ -1975,7 +2008,7 @@ INTEGER(i4) :: mode,nrhs,ldb,ierr,i,j,k,info
 INTEGER(i4), POINTER :: csr_map(:),kr_tmp(:)
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: mat_vals
 REAL(r8), POINTER, DIMENSION(:) :: csc_vals,vtmp
-REAL(r8), POINTER, DIMENSION(:,:) :: vals,b
+REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: vals,b !< RHS/solution work arrays (contiguous: passed to explicit-shape and implicit-interface arguments without copies)
 CLASS(oft_native_matrix), POINTER :: A_native
 CLASS(oft_matrix), POINTER :: A_tmp
 TYPE(oft_timer) :: mytimer
@@ -2048,7 +2081,9 @@ END IF
 IF(self%nrhs>1)THEN
   nrhs=self%nrhs
   DO i=2,self%nrhs
-    vals(:,i) = self%sec_rhs(:,i-1)
+    DO j=1,A_native%nr
+      vals(j,i) = self%sec_rhs(j,i-1)
+    END DO
   END DO
 END IF
 ldb=A_native%nr
@@ -2133,7 +2168,9 @@ ELSE
 END IF
 IF(self%nrhs>1)THEN
   DO i=2,self%nrhs
-    self%sec_rhs(:,i-1) = vals(:,i)
+    DO j=1,A_native%nr
+      self%sec_rhs(j,i-1) = vals(j,i)
+    END DO
   END DO
 END IF
 DEALLOCATE(vals)

@@ -194,7 +194,11 @@ IF(nloc>0)plan%lsrc=lsrc(1:nloc)
 IF(PRESENT(ldst))THEN
   IF(nloc>0)plan%ldst=ldst(1:nloc)
 ELSE
-  plan%ldst=[(i,i=1,nloc)]
+  !---Explicit loop: an implied-do constructor makes a stack temporary of nloc entries, which
+  !   can overflow the stack of OpenMP threads for large plans (eg. Intel compilers)
+  DO i=1,nloc
+    plan%ldst(i)=i
+  END DO
 END IF
 IF(PRESENT(wt))THEN
   ALLOCATE(plan%wt(nloc))
