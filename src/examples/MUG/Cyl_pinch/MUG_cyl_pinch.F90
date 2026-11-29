@@ -21,9 +21,9 @@
 !!
 !! [Shafranov](https://ui.adsabs.harvard.edu/abs/1970SPTP...15..175S/abstract) showed that, for large aspect ratio
 !! (\f$ a/R_0 \ll 1 \f$) and low \f$ \beta \f$, external kink modes with poloidal mode number \f$ m \ge 2 \f$
-!! are unstable for \f$ m - 1 + (a/b)^{2m} < n q_a < m \f$ with growth rate
+!! are unstable for \f$ m - 1 + (a/b)^(2m) < n q_a < m \f$ with growth rate
 !!
-!! \f[ (\gamma \tau_A)^2 = \frac{2}{q_a^2} (m - n q_a) \left[ 1 - \frac{m - n q_a}{1 - (a/b)^{2m}} \right] \f]
+!! \f[ (\gamma \tau_A)^2 = \frac{2}{q_a^2} (m - n q_a) \left[ 1 - \frac{m - n q_a}{1 - (a/b)^(2m)} \right] \f]
 !!
 !! where \f$ \tau_A = R_0 / V_A \f$ and \f$ V_A = B_z / \sqrt{\mu_0 \rho} \f$. This result is also derived in
 !! J. P. Freidberg, *Ideal MHD* (Cambridge University Press, 2014) and is used as a verification test for
@@ -60,53 +60,53 @@ USE mhd_utils, ONLY: mu0
 USE xmhd, ONLY: xmhd_sub_fields, oft_xmhd_probe, xmhd_ML_lagrange, xmhd_ML_hcurl_grad
 IMPLICIT NONE
 !------------------------------------------------------------------------------
-!> Equilibrium and perturbation fields for the cylindrical pinch
-!!
-!! The equilibrium is read from a file with the number of points on the first line,
-!! followed by one line per radial point containing \f$ r \f$ [m], \f$ B_{\theta} \f$ [T],
-!! \f$ B_z \f$ [T], \f$ n \f$ [m^-3] and \f$ T \f$ [eV]. The perturbation is the curl-free field of a
-!! helical \f$ (m,n) \f$ current sheet at the plasma edge with zero normal field at the wall.
+! Equilibrium and perturbation fields for the cylindrical pinch
+!
+! The equilibrium is read from a file with the number of points on the first line,
+! followed by one line per radial point containing r [m], B_theta [T],
+! B_z [T], n [m^-3] and T [eV]. The perturbation is the curl-free field of a
+! helical (m,n) current sheet at the plasma edge with zero normal field at the wall.
 !------------------------------------------------------------------------------
 TYPE, EXTENDS(fem_interp) :: cyl_pinch_init
-  CHARACTER(LEN=80) :: filename = 'none' !< Equilibrium profile file
-  CHARACTER(LEN=1) :: field = 'n' !< Field component to evaluate ('n', 't', 'b' or 'd')
-  INTEGER(i4) :: npts = 0 !< Number of points in profile
-  INTEGER(i4) :: m = 2 !< Poloidal mode number of perturbation
-  INTEGER(i4) :: n = 1 !< Axial mode number of perturbation
-  REAL(r8) :: L = 1.d0 !< Periodic length of cylinder [m]
-  REAL(r8), POINTER, DIMENSION(:,:) :: vals => NULL() !< Profile values [5,npts]
+  CHARACTER(LEN=80) :: filename = 'none' ! Equilibrium profile file
+  CHARACTER(LEN=1) :: field = 'n' ! Field component to evaluate ('n', 't', 'b' or 'd')
+  INTEGER(i4) :: npts = 0 ! Number of points in profile
+  INTEGER(i4) :: m = 2 ! Poloidal mode number of perturbation
+  INTEGER(i4) :: n = 1 ! Axial mode number of perturbation
+  REAL(r8) :: L = 1.d0 ! Periodic length of cylinder [m]
+  REAL(r8), POINTER, DIMENSION(:,:) :: vals => NULL() ! Profile values [5,npts]
 CONTAINS
-  !> Load equilibrium profile
+  ! Load equilibrium profile
   PROCEDURE :: setup => cyl_pinch_setup
-  !> Evaluate field
+  ! Evaluate field
   PROCEDURE :: interp => cyl_pinch_apply
 END TYPE cyl_pinch_init
 !------------------------------------------------------------------------------
-!> Synthetic probes at the plasma edge for post-processing
+! Synthetic probes at the plasma edge for post-processing
 !------------------------------------------------------------------------------
 TYPE, EXTENDS(oft_xmhd_probe) :: cyl_probe
-  LOGICAL :: initialized = .FALSE. !< Flag to indicate setup has been called
-  INTEGER(i4) :: npts = 180 !< Number of probes (evenly spaced in \f$ \theta \f$ at \f$ r = a \f$, \f$ z = 0 \f$)
-  TYPE(oft_hcurl_grad_rinterp), POINTER :: Bfield => NULL() !< Magnetic field interpolation object
-  TYPE(oft_lag_vrinterp), POINTER :: Vfield => NULL() !< Velocity field interpolation object
-  TYPE(field_probe) :: b_probes !< Magnetic field probes
-  TYPE(field_probe) :: v_probes !< Velocity probes
+  LOGICAL :: initialized = .FALSE. ! Flag to indicate setup has been called
+  INTEGER(i4) :: npts = 180 ! Number of probes (evenly spaced in theta at r = a, z = 0)
+  TYPE(oft_hcurl_grad_rinterp), POINTER :: Bfield => NULL() ! Magnetic field interpolation object
+  TYPE(oft_lag_vrinterp), POINTER :: Vfield => NULL() ! Velocity field interpolation object
+  TYPE(field_probe) :: b_probes ! Magnetic field probes
+  TYPE(field_probe) :: v_probes ! Velocity probes
 CONTAINS
-  !> Sample probe signals
+  ! Sample probe signals
   PROCEDURE :: apply => cyl_probe_apply
 END TYPE cyl_probe
-REAL(r8) :: r_plasma = 0.1d0 !< Plasma radius [m]
-REAL(r8) :: r_wall = 0.2d0 !< Wall radius [m] (set from mesh)
-REAL(r8) :: eta_vac = 1.d4 !< Resistivity enhancement factor in vacuum region
-REAL(r8) :: vac_start = 0.005d0 !< Distance outside the plasma radius where resistivity ramp starts [m]
-REAL(r8) :: vac_width = 0.01d0 !< Width of resistivity ramp [m]
+REAL(r8) :: r_plasma = 0.1d0 ! Plasma radius [m]
+REAL(r8) :: r_wall = 0.2d0 ! Wall radius [m] (set from mesh)
+REAL(r8) :: eta_vac = 1.d4 ! Resistivity enhancement factor in vacuum region
+REAL(r8) :: vac_start = 0.005d0 ! Distance outside the plasma radius where resistivity ramp starts [m]
+REAL(r8) :: vac_width = 0.01d0 ! Width of resistivity ramp [m]
 CONTAINS
 !------------------------------------------------------------------------------
-!> Load equilibrium profile and set geometric parameters from the mesh
+! Load equilibrium profile and set geometric parameters from the mesh
 !------------------------------------------------------------------------------
 SUBROUTINE cyl_pinch_setup(self,mesh)
 CLASS(cyl_pinch_init), INTENT(inout) :: self
-CLASS(oft_mesh), TARGET, INTENT(in) :: mesh !< Mesh
+CLASS(oft_mesh), TARGET, INTENT(in) :: mesh ! Mesh
 INTEGER(i4) :: i,io_unit
 REAL(r8) :: zmin,zmax
 self%mesh=>mesh
@@ -134,20 +134,20 @@ IF(oft_env%head_proc)THEN
 END IF
 END SUBROUTINE cyl_pinch_setup
 !------------------------------------------------------------------------------
-!> Evaluate the requested field at a given point
-!!
-!! For the perturbation ('d') the radial and poloidal components of
-!! \f$ \nabla \times (\hat{z} \psi) \f$ are used, where
-!! \f$ \psi \propto \hat{r}^m \f$ for \f$ \hat{r} = r/a < 1 \f$ and
-!! \f$ \psi \propto (\hat{r}_w^{2m} \hat{r}^{-m} - \hat{r}^m)/(\hat{r}_w^{2m} - 1) \f$ outside,
-!! with \f$ \hat{r}_w = b/a \f$.
+! Evaluate the requested field at a given point
+!
+! For the perturbation ('d') the radial and poloidal components of
+! curl (z_hat psi) are used, where
+! psi ~ r_hat^m for r_hat = r/a < 1 and
+! psi ~ (r_hat_w^(2m) r_hat^(-m) - r_hat^m)/(r_hat_w^(2m) - 1) outside,
+! with r_hat_w = b/a.
 !------------------------------------------------------------------------------
 SUBROUTINE cyl_pinch_apply(self,cell,f,gop,val)
 CLASS(cyl_pinch_init), INTENT(inout) :: self
-INTEGER(i4), INTENT(in) :: cell !< Cell for interpolation
-REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical coord [4]
-REAL(r8), INTENT(in) :: gop(3,4) !< Logical gradient vectors at f [3,4]
-REAL(r8), INTENT(out) :: val(:) !< Field value at point
+INTEGER(i4), INTENT(in) :: cell ! Cell for interpolation
+REAL(r8), INTENT(in) :: f(:) ! Position in cell in logical coord [4]
+REAL(r8), INTENT(in) :: gop(3,4) ! Logical gradient vectors at f [3,4]
+REAL(r8), INTENT(out) :: val(:) ! Field value at point
 REAL(r8) :: pt(3),rad,theta,Bp,Bz,rhat(3),that(3),phase,rw,fr,ft
 pt=self%mesh%log2phys(cell,f)
 rad=SQRT(pt(1)**2+pt(2)**2)
@@ -180,14 +180,14 @@ SELECT CASE(self%field)
 END SELECT
 END SUBROUTINE cyl_pinch_apply
 !------------------------------------------------------------------------------
-!> Sample magnetic field and velocity at the plasma edge
-!!
-!! Signals are saved to `b_probes.hist` and `v_probes.hist`
+! Sample magnetic field and velocity at the plasma edge
+!
+! Signals are saved to `b_probes.hist` and `v_probes.hist`
 !------------------------------------------------------------------------------
 SUBROUTINE cyl_probe_apply(self,sub_fields,t)
 CLASS(cyl_probe), INTENT(inout) :: self
-TYPE(xmhd_sub_fields), INTENT(inout) :: sub_fields !< MHD fields at current time
-REAL(r8), INTENT(in) :: t !< Current time [s]
+TYPE(xmhd_sub_fields), INTENT(inout) :: sub_fields ! MHD fields at current time
+REAL(r8), INTENT(in) :: t ! Current time [s]
 INTEGER(i4) :: i
 REAL(r8) :: theta
 REAL(r8), ALLOCATABLE :: pts(:,:)
@@ -228,16 +228,16 @@ CALL self%b_probes%save(t)
 CALL self%v_probes%save(t)
 END SUBROUTINE cyl_probe_apply
 !------------------------------------------------------------------------------
-!> Resistivity shaping function for the vacuum region
-!!
-!! The resistivity is increased by a factor of `eta_vac` outside the plasma,
-!! using a linear ramp that starts `vac_start` outside the plasma radius and
-!! has a width of `vac_width`.
-!!
-!! @result Resistivity scale factor at point
+! Resistivity shaping function for the vacuum region
+!
+! The resistivity is increased by a factor of `eta_vac` outside the plasma,
+! using a linear ramp that starts `vac_start` outside the plasma radius and
+! has a width of `vac_width`.
+!
+! Returns: Resistivity scale factor at point
 !------------------------------------------------------------------------------
 FUNCTION vac_diff_shape(pt) RESULT(val)
-REAL(r8), INTENT(in) :: pt(3) !< Location of evaluation
+REAL(r8), INTENT(in) :: pt(3) ! Location of evaluation
 REAL(r8) :: val,rad
 rad=SQRT(pt(1)**2+pt(2)**2)
 val=1.d0+(eta_vac-1.d0)*MAX(MIN((rad-r_plasma-vac_start)/vac_width,1.d0),0.d0)
@@ -316,6 +316,8 @@ r_plasma=a
 ! Setup grid
 !------------------------------------------------------------------------------
 CALL multigrid_construct(mg_mesh,[0.d0,1.d0,0.d0])
+IF((minlev/=-1).AND.(oft_env%nprocs>1).AND.(minlev<=mg_mesh%nbase))CALL oft_abort( &
+  "Base transfer not supported for xMHD (minlev must be > nbase with MPI)","main",__FILE__)
 !------------------------------------------------------------------------------
 ! Build FE structures
 !------------------------------------------------------------------------------
