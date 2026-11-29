@@ -13,6 +13,7 @@ from mug_testing import (
     convert_rst_to_v2,
     validate_alfven,
     validate_alfven_auto_vel_scale,
+    validate_div_monitor,
 )
 
 alfven_setup = functools.partial(_alfven_setup, 'hcurl')
@@ -231,6 +232,37 @@ def test_hex_nl_r1_p2_mpi(mf,petsc_flag):
     berr_exp = 1.818669E-02
     verr_exp = 1.818676E-02
     assert alfven_setup(1,2,2,3,mf=mf,petsc=petsc_flag,hex_mesh=True)
+    assert validate_alfven(berr_exp,verr_exp)
+
+
+#============================================================================
+# Divergence error monitor (xmhd_monitor_div), which must not change the solution
+def test_nl_r1_p2_monitor_div():
+    '''Nonlinear Alfven wave, quadratic elements on a tetrahedral mesh, serial, with the divergence monitor.'''
+    berr_exp = 4.2660712289547556E-002
+    verr_exp = 2.124825E-02
+    result, std_out = alfven_setup(1,1,2,2,monitor_div=True,return_stdout=True)
+    assert result
+    assert validate_div_monitor(std_out)
+    assert validate_alfven(berr_exp,verr_exp)
+def test_hex_nl_r1_p2_monitor_div():
+    '''Nonlinear Alfven wave, quadratic elements on a hexahedral mesh, serial, with the divergence monitor
+    (previously aborted on hexahedral meshes).'''
+    berr_exp = 1.818669E-02
+    verr_exp = 1.818676E-02
+    result, std_out = alfven_setup(1,1,2,2,hex_mesh=True,monitor_div=True,return_stdout=True)
+    assert result
+    assert validate_div_monitor(std_out)
+    assert validate_alfven(berr_exp,verr_exp)
+@pytest.mark.mpi
+def test_hex_nl_r1_p2_monitor_div_mpi():
+    '''Nonlinear Alfven wave, quadratic elements on a hexahedral mesh, on two MPI processes, with the divergence
+    monitor.'''
+    berr_exp = 1.818669E-02
+    verr_exp = 1.818676E-02
+    result, std_out = alfven_setup(1,2,2,3,hex_mesh=True,monitor_div=True,return_stdout=True)
+    assert result
+    assert validate_div_monitor(std_out)
     assert validate_alfven(berr_exp,verr_exp)
 
 #============================================================================
