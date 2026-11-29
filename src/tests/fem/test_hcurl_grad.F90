@@ -59,9 +59,10 @@ USE oft_solver_utils, ONLY: create_native_mlpre, create_cg_solver, create_diag_p
 !---
 USE fem_base, ONLY: oft_ml_fem_type
 USE fem_composite, ONLY: oft_ml_fem_comp_type
+USE fem_utils, ONLY: fem_mg_interp_error
 !---Grad(H^1) FE space
 USE oft_h1_basis, ONLY: oft_h1_setup
-USE oft_h1_operators, ONLY: h1_setup_interp
+USE oft_h1_operators, ONLY: h1_setup_interp, oft_h1_rinterp
 !---H(Curl) FE space
 USE oft_hcurl_basis, ONLY: oft_hcurl_setup, oft_hcurl_grad_setup, oft_hcurl_fem
 USE oft_hcurl_operators, ONLY: hcurl_setup_interp
@@ -70,6 +71,7 @@ USE oft_hcurl_grad_operators, ONLY: hcurl_grad_getmop, hcurl_grad_setup_interp, 
 USE test_hcurl_grad_helpers, ONLY: tang_zero_field
 IMPLICIT NONE
 INTEGER(i4) :: order,ierr,io_unit,minlev
+INTEGER(i4) :: mg_minlev = -1
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_h1,ML_h1grad
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_hcurl
@@ -77,7 +79,8 @@ TYPE(oft_ml_fem_comp_type), TARGET :: ML_hcurl_grad
 TYPE(oft_hcurl_grad_gzerop), TARGET :: hcurl_grad_gzerop
 TYPE(oft_hcurl_grad_zerob), TARGET :: hcurl_grad_zerob
 LOGICAL :: mg_test,zerob_test,adjoint_test
-NAMELIST/test_hcurl_grad_options/order,mg_test,zerob_test,adjoint_test
+LOGICAL :: interp_test = .FALSE.
+NAMELIST/test_hcurl_grad_options/order,mg_test,zerob_test,adjoint_test,mg_minlev,interp_test
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
@@ -96,23 +99,26 @@ IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for
 minlev=2
 IF(oft_env%nprocs>1)minlev=mg_mesh%nbase+1
 IF(mg_mesh%mesh%type==3)minlev=mg_mesh%mgdim
+IF(mg_minlev>0)minlev=mg_minlev
 !--- Grad(H^1) subspace
 CALL oft_h1_setup(mg_mesh,order+1,ML_oft_h1,minlev=minlev)
-IF(mg_test.OR.adjoint_test)CALL h1_setup_interp(ML_oft_h1)
+IF(mg_test.OR.adjoint_test.OR.interp_test)CALL h1_setup_interp(ML_oft_h1)
 !--- H(Curl) subspace
 CALL oft_hcurl_setup(mg_mesh,order,ML_oft_hcurl,minlev=minlev)
-IF(mg_test.OR.adjoint_test)CALL hcurl_setup_interp(ML_oft_hcurl)
+IF(mg_test.OR.adjoint_test.OR.interp_test)CALL hcurl_setup_interp(ML_oft_hcurl)
 !--- Full H(Curl) space
 CALL oft_hcurl_grad_setup(ML_oft_hcurl,ML_oft_h1,ML_hcurl_grad,ML_h1grad,minlev=minlev)
 hcurl_grad_gzerop%ML_hcurl_grad_rep=>ML_hcurl_grad
 hcurl_grad_zerob%ML_hcurl_grad_rep=>ML_hcurl_grad
-IF(mg_test.OR.adjoint_test)THEN
+IF(mg_test.OR.adjoint_test.OR.interp_test)THEN
   CALL hcurl_grad_setup_interp(ML_hcurl_grad,ML_oft_h1,create_full=.TRUE.)
 END IF
 IF(mg_test)CALL hcurl_grad_mloptions
 !---Run tests
 oft_env%pm=.FALSE.
-IF(adjoint_test)THEN
+IF(interp_test)THEN
+  CALL test_interp
+ELSE IF(adjoint_test)THEN
   CALL test_mg_adjoint
 ELSE IF(zerob_test)THEN
   CALL test_mop_zerob
@@ -351,4 +357,75 @@ CALL yf%delete
 CALL yf_ref%delete
 DEALLOCATE(xc,yc,xf,yf,yf_ref)
 END SUBROUTINE test_mg_adjoint
+!---------------------------------------------------------------------------------
+!> Interpolate coarse fields to the finest geometric level and verify the fine
+!! fields match the coarse fields throughout each cell
+!!
+!! Checks both the Grad(H^1) scalar potential and the full H(Curl) + Grad(H^1)
+!! vector field (including the gradient subspace correction)
+!---------------------------------------------------------------------------------
+SUBROUTINE test_interp
+TYPE(oft_ml_hcurl_grad_vecspace) :: ml_vs
+INTEGER(i4) :: i,j,lev
+REAL(r8) :: err,verr
+REAL(r8), POINTER :: vals(:) => NULL()
+CLASS(oft_vector), POINTER :: uc,uf
+TYPE(oft_h1_rinterp) :: fine_scalar,cors_scalar
+TYPE(oft_hcurl_grad_rinterp) :: fine_field,cors_field
+lev=mg_mesh%mgdim
+!---Grad(H^1) potential
+CALL ML_h1grad%set_level(lev-1)
+CALL ML_h1grad%vec_create(uc)
+CALL uc%get_local(vals)
+DO i=1,SIZE(vals)
+  vals(i)=SIN(REAL(ML_h1grad%current_level%global%le(i),8)*0.37d0+0.1d0)
+END DO
+CALL uc%restore_local(vals)
+DEALLOCATE(vals)
+CALL ML_h1grad%set_level(lev)
+CALL ML_h1grad%vec_create(uf)
+CALL ML_h1grad%interp_matrices(lev)%m%apply(uc,uf)
+cors_scalar%u=>uc
+CALL cors_scalar%setup(ML_h1grad%levels(lev-1)%fe)
+fine_scalar%u=>uf
+CALL fine_scalar%setup(ML_h1grad%levels(lev)%fe)
+err=fem_mg_interp_error(fine_scalar,cors_scalar,mg_mesh%meshes(lev),mg_mesh%meshes(lev-1),1)
+CALL cors_scalar%delete
+CALL fine_scalar%delete
+CALL uc%delete
+CALL uf%delete
+DEALLOCATE(uc,uf)
+!---Full H(Curl) + Grad(H^1) field
+ml_vs%ML_FE_rep=>ML_hcurl_grad
+CALL ML_hcurl_grad%set_level(lev-1,propogate=.TRUE.)
+CALL ML_hcurl_grad%vec_create(uc)
+DO j=1,2
+  CALL uc%get_local(vals,j)
+  DO i=1,SIZE(vals)
+    vals(i)=SIN(REAL(ML_hcurl_grad%ml_fields(j)%ml%current_level%global%le(i),8)*0.37d0+0.1d0*j)
+  END DO
+  CALL uc%restore_local(vals,j)
+  DEALLOCATE(vals)
+END DO
+CALL ML_hcurl_grad%set_level(lev,propogate=.TRUE.)
+CALL ML_hcurl_grad%vec_create(uf)
+CALL ML_hcurl_grad%set_level(lev-1,propogate=.TRUE.)
+CALL ml_vs%interp(uc,uf)
+cors_field%u=>uc
+CALL cors_field%setup(ML_oft_hcurl%levels(lev-1)%fe,ML_h1grad%levels(lev-1)%fe)
+fine_field%u=>uf
+CALL fine_field%setup(ML_oft_hcurl%levels(lev)%fe,ML_h1grad%levels(lev)%fe)
+verr=fem_mg_interp_error(fine_field,cors_field,mg_mesh%meshes(lev),mg_mesh%meshes(lev-1),3)
+IF(oft_env%head_proc)THEN
+  OPEN(NEWUNIT=io_unit,FILE='hcurl_grad.results')
+  WRITE(io_unit,*)err
+  WRITE(io_unit,*)verr
+  CLOSE(io_unit)
+END IF
+CALL cors_field%delete
+CALL fine_field%delete
+CALL uc%delete
+CALL uf%delete
+DEALLOCATE(uc,uf)
+END SUBROUTINE test_interp
 end program test_hcurl_grad

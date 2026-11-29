@@ -45,10 +45,11 @@ USE oft_solver_utils, ONLY: create_mlpre, create_cg_solver, create_diag_pre, &
   create_native_pre
 USE fem_base, ONLY: oft_afem_type, oft_fem_type, fem_max_levels, oft_ml_fem_type
 USE fem_utils, ONLY: fem_interp
+USE oft_fem_hex_mg, ONLY: hex_mg_fit_interp
 USE fem_composite, ONLY: oft_ml_fem_comp_type, oft_fem_comp_type, oft_ml_fe_comp_vecspace
 USE oft_lag_basis, ONLY: oft_lag_geval_all
 USE oft_h1_basis, ONLY: oft_h1_geval_all, oft_h1_d2eval, oft_h1_fem, &
-  oft_3D_h1_cast
+  oft_3D_h1_cast, oft_h1_eval
 USE oft_h1_operators, ONLY: oft_h1_zerob, oft_h1_zerogrnd, oft_h1_getlop, oft_h1_gop
 USE oft_hcurl_basis, ONLY: oft_hcurl_eval_all, &
   oft_hcurl_ceval_all, oft_hcurl_get_cgops, oft_hcurl_fem, oft_3D_hcurl_cast
@@ -1455,12 +1456,17 @@ type(oft_graph), pointer :: interp_graph
 if(ML_grad%ml_mesh%level<1)call oft_abort('Invalid mesh level','hgrad_ginterpmatrix',__FILE__)
 mesh=>ML_grad%ml_mesh%mesh
 cmesh=>ML_grad%ml_mesh%meshes(ML_grad%ml_mesh%level-1)
-if(cmesh%type/=1)CALL oft_abort("Only supported with tet meshes", &
-  "hgrad_ginterpmatrix", __FILE__)
 hgrad_fine=>ML_grad%levels(ML_grad%level)%fe
 if(hgrad_fine%order/=2)then
   call oft_abort('Attempted geometric interpolation for pd /= 2','hgrad_ginterpmatrix',__FILE__)
 end if
+!---Hexahedral meshes
+IF(cmesh%type==3)THEN
+  CALL hex_mg_fit_interp(ML_grad,h1_eval_wrapper,mat)
+  RETURN
+END IF
+if(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
+  "hgrad_ginterpmatrix", __FILE__)
 !---
 hgrad_cors=>ML_grad%levels(ML_grad%level-1)%fe
 lede=>ML_grad%ml_mesh%inter(ML_grad%ml_mesh%level-1)%lede
@@ -1636,6 +1642,22 @@ DO i=1,cmesh%nc ! loop over coarse cells
 END DO
 END SUBROUTINE hgrad_ginterpmatrix
 END SUBROUTINE hcurl_grad_setup_interp
+!------------------------------------------------------------------------------
+!> Evaluate a H^1 basis function for local fitting on hexahedral meshes
+!------------------------------------------------------------------------------
+SUBROUTINE h1_eval_wrapper(fe,cell,dof,f,val)
+CLASS(oft_afem_type), INTENT(in) :: fe !< H^1 FE representation
+INTEGER(i4), INTENT(in) :: cell !< Cell for evaluation
+INTEGER(i4), INTENT(in) :: dof !< Local (cell) DOF to evaluate
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical coordinates [4]
+REAL(r8), INTENT(out) :: val !< Value of basis function at `f`
+SELECT TYPE(fe)
+  CLASS IS(oft_h1_fem)
+    CALL oft_h1_eval(fe,cell,dof,f,val)
+  CLASS DEFAULT
+    CALL oft_abort("Incorrect FE type","h1_eval_wrapper",__FILE__)
+END SELECT
+END SUBROUTINE h1_eval_wrapper
 !------------------------------------------------------------------------------
 !> Interpolate a coarse level Lagrange scalar field to the next finest level
 !!

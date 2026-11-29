@@ -41,6 +41,7 @@ USE oft_arpack, ONLY: oft_irlm_eigsolver
 USE fem_base, ONLY: oft_afem_type, oft_fem_type, oft_bfem_type, fem_max_levels, oft_ml_fem_type, &
   oft_ml_fe_vecspace
 USE fem_utils, ONLY: fem_interp
+USE oft_fem_hex_mg, ONLY: hex_mg_q1_interp
 USE fem_composite, ONLY: oft_fem_comp_type, oft_ml_fem_comp_type
 USE oft_lag_basis, ONLY: oft_lag_eval_all, oft_lag_geval_all, oft_lag_eval, &
   oft_lag_nodes, oft_blag_eval, &
@@ -1586,12 +1587,17 @@ type(oft_graph), POINTER :: interp_graph
 !---
 if(ML_lag_rep%ml_mesh%level<1)call oft_abort('Invalid mesh level','lag_ginterpmatrix',__FILE__)
 cmesh=>ML_lag_rep%ml_mesh%meshes(ML_lag_rep%ml_mesh%level-1)
-if(cmesh%type/=1)CALL oft_abort("Only supported with tet meshes", &
-  "lag_ginterpmatrix", __FILE__)
 IF(.NOT.oft_3D_lagrange_cast(lag_fine,ML_lag_rep%current_level))CALL oft_abort("Incorrect FE type","lag_ginterpmatrix",__FILE__)
 if(lag_fine%order/=1)then
   call oft_abort('Attempted geometric interpolation for pd > 1','lag_ginterpmatrix',__FILE__)
 end if
+!---Hexahedral meshes
+IF(cmesh%type==3)THEN
+  CALL hex_mg_q1_interp(ML_lag_rep,mat,store_vals=.TRUE.)
+  RETURN
+END IF
+if(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
+  "lag_ginterpmatrix", __FILE__)
 lag_cors=>ML_lag_rep%levels(ML_lag_rep%level-1)%fe
 ALLOCATE(ML_lag_rep%interp_graphs(ML_lag_rep%level)%g)
 interp_graph=>ML_lag_rep%interp_graphs(ML_lag_rep%level)%g

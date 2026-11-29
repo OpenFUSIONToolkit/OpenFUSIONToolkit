@@ -46,6 +46,7 @@ USE oft_solver_utils, ONLY: create_mlpre, create_cg_solver, create_diag_pre, &
 USE fem_base, ONLY: oft_afem_type, oft_fem_type, fem_max_levels, oft_ml_fem_type, &
   oft_ml_fe_vecspace
 USE fem_utils, ONLY: fem_interp
+USE oft_fem_hex_mg, ONLY: hex_mg_hcurl1_interp
 USE oft_lag_basis, ONLY: oft_lag_geval_all, oft_scalar_fem, &
   oft_3D_lagrange_cast
 USE oft_lag_operators, ONLY: oft_lag_getlop, oft_lag_zerob, oft_lag_zerogrnd
@@ -1173,7 +1174,15 @@ if(ML_hcurl_rep%ml_mesh%level<1)then
 end if
 mesh=>ML_hcurl_rep%ml_mesh%mesh
 cmesh=>ML_hcurl_rep%ml_mesh%meshes(ML_hcurl_rep%ml_mesh%level-1)
-if(cmesh%type/=1)CALL oft_abort("Only supported with tet meshes", &
+IF(cmesh%type==3)THEN
+  IF(ML_hcurl_rep%levels(ML_hcurl_rep%level)%fe%order/=1)THEN
+    CALL oft_abort('Attempted geometric interpolation for pd > 1', &
+      'hcurl_ginterpmatrix',__FILE__)
+  END IF
+  CALL hex_mg_hcurl1_interp(ML_hcurl_rep,mat)
+  RETURN
+END IF
+if(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
   "hcurl_ginterpmatrix", __FILE__)
 ! ops=>oft_hcurl_ops
 SELECT TYPE(this=>ML_hcurl_rep%levels(ML_hcurl_rep%level)%fe)

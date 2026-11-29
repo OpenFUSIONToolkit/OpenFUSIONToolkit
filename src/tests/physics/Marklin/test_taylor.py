@@ -49,15 +49,17 @@ oft_in_template = """
  order={2}
  nm={4}
  mg_test={5}
+ mg_minlev={12}
 /
 """
 
 def taylor_setup(nbase,nlevels,order,grid_type=1,mg='F',nm=1,
-                 df_wop='',nu_wop='',df_lop='',nu_lop='',rst=False,petsc=False):
+                 df_wop='',nu_wop='',df_lop='',nu_lop='',rst=False,petsc=False,mg_minlev=-1):
     '''Write `oft.in` and run `test_taylor`, on two MPI ranks when the mesh has distributed levels
 
     `grid_type` selects tetrahedral (1) or hexahedral (2) cells; the sphere geometry is quadratic for
-    order >= 2. Cached restart files are removed unless `rst` is set.
+    order >= 2. Cached restart files are removed unless `rst` is set. `mg_minlev` overrides the lowest
+    multigrid level (eg. to include geometric levels on hexahedral meshes).
     '''
     petsc_flag=('T' if petsc else 'F')
     nproc = 1
@@ -68,7 +70,7 @@ def taylor_setup(nbase,nlevels,order,grid_type=1,mg='F',nm=1,
     with open('oft.in','w+') as fid:
         fid.write(oft_in_template.format(nbase, nlevels, order, grid_type,
                                        nm, mg, df_wop, nu_wop, df_lop,
-                                       nu_lop, min(order,2), petsc_flag))
+                                       nu_lop, min(order,2), petsc_flag, mg_minlev))
     #
     if not rst:
         run_command("rm -f *.rst")
@@ -434,3 +436,35 @@ def test_hex_r3_p4_mg_2mode(petsc_flag):
     assert taylor_setup(2,4,4,grid_type=2,mg='T',df_wop='0.0,99.,.68,.64,.35,.3,.25',nu_wop='0,10,64,8,4,2,1',
                         df_lop='0.0,1.,1.,.9,.78,.578,.431',nu_lop='0,10,64,8,4,2,1',nm=2,petsc=petsc_flag)
     assert validate_result(lam,tflux)
+
+#============================================================================
+# Hexahedral mesh with geometric multigrid levels (smoother values from `oft_mesh_check`)
+HEX_HMG_OPTS = {'df_wop': '0.0,0.0,.59,.52,.39,.39,.38', 'nu_wop': '0,0,64,8,4,2,1',
+                'df_lop': '0.0,0.0,.93,.77,.80,.53,.30', 'nu_lop': '0,0,64,8,4,2,1'}
+def test_hex_r3_p1_hmg(petsc_flag=False):
+    '''Linear elements on the hexahedral mesh at refinement level 3, with geometric and polynomial multigrid
+    on two MPI ranks.'''
+    assert taylor_setup(2,4,1,grid_type=2,mg='T',mg_minlev=3,petsc=petsc_flag,**HEX_HMG_OPTS)
+    assert validate_result(4.952188637006833,None)
+def test_hex_r3_p2_hmg(petsc_flag=False):
+    '''Quadratic elements on the hexahedral mesh at refinement level 3, with geometric and polynomial
+    multigrid on two MPI ranks.'''
+    assert taylor_setup(2,4,2,grid_type=2,mg='T',mg_minlev=3,petsc=petsc_flag,**HEX_HMG_OPTS)
+    assert validate_result(4.503430041172023,None)
+def test_hex_r3_p3_hmg(petsc_flag=False):
+    '''Cubic elements on the hexahedral mesh at refinement level 3, with geometric and polynomial multigrid
+    on two MPI ranks.'''
+    assert taylor_setup(2,4,3,grid_type=2,mg='T',mg_minlev=3,petsc=petsc_flag,**HEX_HMG_OPTS)
+    assert validate_result(4.493760065748465,None)
+@pytest.mark.parametrize("petsc_flag", (True, False))
+def test_hex_r3_p4_hmg(petsc_flag):
+    '''Quartic elements on the hexahedral mesh at refinement level 3, with geometric and polynomial
+    multigrid on two MPI ranks (native or PETSc solvers).'''
+    assert taylor_setup(2,4,4,grid_type=2,mg='T',mg_minlev=3,petsc=petsc_flag,**HEX_HMG_OPTS)
+    assert validate_result(4.493588233334749,None)
+@pytest.mark.parametrize("petsc_flag", (True, False))
+def test_hex_r3_p2_hmg_2mode(petsc_flag):
+    '''Quadratic elements on the hexahedral mesh at refinement level 3, solving for the two lowest eigenmodes
+    with geometric and polynomial multigrid on two MPI ranks (native or PETSc solvers).'''
+    assert taylor_setup(2,4,2,grid_type=2,mg='T',mg_minlev=3,nm=2,petsc=petsc_flag,**HEX_HMG_OPTS)
+    assert validate_result([4.5034300411720345, 4.5034300411720345],None)
