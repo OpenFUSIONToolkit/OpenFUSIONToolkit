@@ -43,7 +43,7 @@ oft_in_template = """
 """
 
 # Common setup function and process handling
-def native_bjacobi_setup(nprocs=1, nlocal=1, sol_type=1, use_ilu='F', dist_lu='F', ref_per='F,F,F', direct_pre='F', single_prec='F'):
+def native_bjacobi_setup(nprocs=1, nlocal=1, sol_type=1, use_ilu='F', dist_lu='F', ref_per='F,F,F', direct_pre='F', single_prec='F', expect_abort=None):
     nbase = 3
     # For periodic grids center the cube and place the grounding point on a (non-periodic) z-face,
     # using a coarser grid to limit the cost of the repeated factorizations
@@ -61,7 +61,7 @@ def native_bjacobi_setup(nprocs=1, nlocal=1, sol_type=1, use_ilu='F', dist_lu='F
     os.chdir(test_dir)
     with open('oft.in','w+') as fid:
         fid.write(oft_in_template.format(nlevels, nlocal, sol_type, use_ilu, dist_lu, per_lines, grnd_dir, nbase, direct_pre, single_prec))
-    return run_OFT("./test_native_bjacobi", nprocs, 60)
+    return run_OFT("./test_native_bjacobi", nprocs, 60, expect_abort=expect_abort)
 
 def validate_result(iteration_count,converged_error):
     #
@@ -259,6 +259,7 @@ def test_LU_base_nlocal2_fp32(solver_type):
     converged_error = 1.4688646289584524
     check_solver(1, 2, solver_type, iteration_count, converged_error, single_prec='T')
 
+@pytest.mark.coverage
 @pytest.mark.parametrize("nprocs", (1, 2))
 def test_LU_dist_fp32(nprocs):
     iteration_count = 3
@@ -287,3 +288,14 @@ def test_ILU_periodic_fp32():
     iteration_count = 60
     converged_error = 3.7946416900090698
     check_solver(1, 1, 0, iteration_count, converged_error, use_ilu='T', direct_pre='T', ref_per='T,T,F', single_prec='T')
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("solver_type,use_ilu,expected_msg", (
+    (3, 'F', 'Single-precision (FP32) not yet supported for MUMPS'),
+    (4, 'F', 'Single-precision (FP32) not supported by UMFPACK'),
+    (5, 'F', 'Single-precision (FP32) not yet supported for MKL-PARDISO'),
+    (5, 'T', 'Single-precision (FP32) not supported for MKL ILU0'),
+    (6, 'F', 'Single-precision (FP32) not yet supported for STRUMPACK'),
+))
+def test_fp32_unsupported(solver_type, use_ilu, expected_msg):
+    assert native_bjacobi_setup(1, 1, solver_type, use_ilu=use_ilu, single_prec='T', expect_abort=expected_msg)

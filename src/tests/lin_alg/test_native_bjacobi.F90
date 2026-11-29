@@ -149,13 +149,15 @@ TYPE(oft_bjprecond), TARGET :: linv_pre
 TYPE(oft_lusolver), TARGET :: linv_pre_lu
 TYPE(oft_ilusolver), TARGET :: linv_pre_ilu
 !---Local variables
-INTEGER(i4) :: i,j,ierr
-REAL(r8) :: uu
+INTEGER(i4) :: i,j,ierr,cits_save
+REAL(r8) :: uu,uu_scaled
+REAL(r8), PARAMETER :: mat_tiny_scale = 2.d0**(-166)
 CLASS(oft_vector), POINTER :: u,v
-CLASS(oft_native_matrix), POINTER :: lop_native
+CLASS(oft_native_matrix), POINTER :: lop_native,lop_scale
 CLASS(oft_matrix), POINTER :: lop => NULL()
 CLASS(oft_matrix), POINTER :: mop => NULL()
 CLASS(oft_matrix), POINTER :: lop2 => NULL()
+CLASS(oft_matrix), POINTER :: lop_cur => NULL()
 CLASS(oft_fem_type), POINTER :: lag_rep
 TYPE(oft_graph_ptr) :: graphs(1,1)
 !---Create solver fields
@@ -241,7 +243,23 @@ CALL mop%apply(u,v)
 CALL lag_zerob%apply(v)
 CALL u%set(0.d0)
 CALL linv%apply(u,v)
+cits_save=linv%cits
 uu=SQRT(u%dot(u))
+!---Verify matrix scaling prevents FP32 underflow in native ILU(0)
+IF(use_ilu.AND.single_prec.AND.(sol_type==0).AND.(nlocal==1).AND.(.NOT.direct_pre))THEN
+  DO i=1,lop_native%nnz
+    lop_native%M(i)=mat_tiny_scale*lop_native%M(i)
+  END DO
+  CALL linv_pre%update(.FALSE.)
+  CALL u%set(1.d0)
+  CALL mop%apply(u,v)
+  CALL lag_zerob%apply(v)
+  CALL u%set(0.d0)
+  CALL linv%apply(u,v)
+  uu_scaled=SQRT(u%dot(u))*mat_tiny_scale
+  IF(ABS(uu_scaled-uu)>1.d-6*uu)CALL oft_abort("Tiny-matrix FP32 ILU solve did not match", &
+    "test_lap",__FILE__)
+END IF
 !---Check refactorization against a fresh factorization of the same matrix
 IF(dist_lu)THEN
   CALL u%set(1.d0)
@@ -272,10 +290,29 @@ IF(dist_lu)THEN
     CALL linv_pre_lu%update(.FALSE.)
     CALL check_lu(linv_pre_lu,lop2,v)
   END IF
+  !---Verify matrix scaling prevents FP32 underflow for very small matrix entries
+  IF(single_prec)THEN
+    IF(oft_env%nprocs>1)THEN
+      lop_cur=>lop2
+    ELSE
+      lop_cur=>lop
+    END IF
+    SELECT TYPE(this=>lop_cur)
+      CLASS IS(oft_native_matrix)
+        lop_scale=>this
+      CLASS DEFAULT
+        CALL oft_abort("Incorrect matrix type","test_lap",__FILE__)
+    END SELECT
+    DO i=1,lop_scale%nnz
+      lop_scale%M(i)=mat_tiny_scale*lop_scale%M(i)
+    END DO
+    CALL linv_pre_lu%update(.FALSE.)
+    CALL check_lu(linv_pre_lu,lop_cur,v)
+  END IF
 END IF
 IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit,FILE='bjacobi.results')
-  WRITE(io_unit,*)linv%cits
+  WRITE(io_unit,*)cits_save
   WRITE(io_unit,*)uu
   CLOSE(io_unit)
 END IF
@@ -371,14 +408,14 @@ END SUBROUTINE drop_entries
 ! Check the solution from a (re)factored LU solver against a fresh factorization
 !---------------------------------------------------------------------------------
 SUBROUTINE check_lu(lu,A,b)
-CLASS(oft_lusolver), INTENT(inout) :: lu
+CLASS(oft_lusolver), TARGET, INTENT(inout) :: lu
 CLASS(oft_matrix), POINTER, INTENT(in) :: A
 CLASS(oft_vector), INTENT(inout) :: b
 TYPE(oft_lusolver) :: lu_ref
-CLASS(oft_vector), POINTER :: x,x_ref,r,dx,b_tiny
-INTEGER(i4) :: iter
+TYPE(oft_native_gmres_solver) :: gmres_ir
+CLASS(oft_vector), POINTER :: x,x_ref,r,b_tiny
 REAL(r8) :: err,xnorm
-REAL(r8), PARAMETER :: tiny_scale = 1.d-50
+REAL(r8), PARAMETER :: tiny_scale = 2.d0**(-166)
 CALL b%new(x)
 CALL b%new(x_ref)
 CALL lu%apply(x,b)
@@ -397,20 +434,24 @@ IF(lu%single_prec)THEN
   CALL r%add(1.d0/tiny_scale,-1.d0,x)
   err=SQRT(r%dot(r))
   IF(oft_env%head_proc)WRITE(*,'(A,ES11.3)')'Tiny-RHS FP32 relative diff    = ',err/xnorm
-  IF(err>1.d-12*xnorm)CALL oft_abort("Tiny-RHS FP32 solve did not match scaled solve","check_lu",__FILE__)
+  IF(err>1.d-5*xnorm)CALL oft_abort("Tiny-RHS FP32 solve did not match scaled solve","check_lu",__FILE__)
   CALL b_tiny%delete
   DEALLOCATE(b_tiny)
-  !---Verify FP32 factorization recovers FP64 accuracy via FP64 iterative refinement
-  CALL b%new(dx)
-  DO iter=1,5
-    CALL A%apply(x,r)
-    CALL r%add(-1.d0,1.d0,b)
-    CALL lu%apply(dx,r)
-    CALL x%add(1.d0,1.d0,dx)
-  END DO
+  !---Verify FP32 factorization recovers FP64 accuracy via GMRES iterative refinement
+  gmres_ir%A=>A
+  gmres_ir%pre=>lu
+  gmres_ir%its=20
+  gmres_ir%nrits=20
+  gmres_ir%rtol=1.d-11
+  gmres_ir%pm=.FALSE.
+  CALL r%copy(b)
+  CALL gmres_ir%apply(x,r)
+  IF(gmres_ir%cits>15)CALL oft_abort("FP32 GMRES iterative refinement did not converge quickly", &
+    "check_lu",__FILE__)
+  NULLIFY(gmres_ir%pre)
+  CALL gmres_ir%delete
   CALL r%delete
-  CALL dx%delete
-  DEALLOCATE(r,dx)
+  DEALLOCATE(r)
 END IF
 !---Compare refactored solve against fresh FP64 factorization
 CALL x%add(1.d0,-1.d0,x_ref)

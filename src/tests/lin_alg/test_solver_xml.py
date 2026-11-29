@@ -468,21 +468,3 @@ def test_gmres_native_lu_single_prec():
     converged_error = 5.1147216970434615
     assert xml_setup(xml_file, petsc=False)
     assert validate_result(iteration_count, converged_error)
-
-
-def test_gmres_native_lu_single_prec_unsupported():
-    '''Verify requesting FP32 on an unsupported package (UMFPACK) aborts cleanly.'''
-    xml_file = """
-    <solver type="gmres">
-        <its>-3</its>
-        <nrits>20</nrits>
-        <pre type="block_jacobi">
-            <nlocal>1</nlocal>
-            <solver type="lu">
-                <package>umfpack</package>
-                <single_prec>T</single_prec>
-            </solver>
-        </pre>
-    </solver>
-    """
-    assert xml_setup(xml_file, petsc=False, expect_abort='UMFPACK')

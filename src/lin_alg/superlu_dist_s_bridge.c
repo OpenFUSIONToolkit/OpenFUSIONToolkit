@@ -168,13 +168,13 @@ static void oft_superlu_dist_loc_s_free(factors_dist_loc_s_t *LUfactors, gridinf
 
 void
 oft_superlu_dist_psgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t fst_row,
-                           int nrhs, double *values, int_t *colind, int_t *rowptr,
+                           int nrhs, double *values, double a_scale, int_t *colind, int_t *rowptr,
                            float *b, int ldb, gridinfo_t *grid,
                            factors_dist_loc_s_t **f_factors, bool iter_refine, int *info)
 /*
  * Fortran wrapper to use psgssvx() in single precision (FP32) with a row-distributed matrix.
- * Input matrix values are passed in double precision and converted to float while copying
- * into SuperLU-DIST's internal SLU_NR_loc storage.
+ * Input matrix values are passed in double precision, scaled by 1/a_scale, and converted to
+ * float while copying into SuperLU-DIST's internal SLU_NR_loc storage.
  */
 {
     factors_dist_loc_s_t *LUfactors;
@@ -183,6 +183,7 @@ oft_superlu_dist_psgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t 
     float *a_vals;
     int_t *a_colind, *a_rowptr;
     int_t i;
+    double scale;
 
     *info = 0;
     if ( iopt == 1 || iopt == 3 ) { /* LU decomposition */
@@ -222,8 +223,9 @@ oft_superlu_dist_psgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t 
         a_vals = floatMalloc_dist(nnz_loc);
         a_colind = intMalloc_dist(nnz_loc);
         a_rowptr = intMalloc_dist(m_loc + 1);
+        scale = (a_scale > 0.0) ? a_scale : 1.0;
         for ( i = 0; i < nnz_loc; i++ ) {
-            a_vals[i] = (float) values[i];
+            a_vals[i] = (float) (values[i] / scale);
             a_colind[i] = colind[i] - 1;
         }
         for ( i = 0; i <= m_loc; i++ ) a_rowptr[i] = rowptr[i] - 1;

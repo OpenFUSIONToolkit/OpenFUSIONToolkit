@@ -142,6 +142,10 @@ oft_superlu_sgssv_c(int iopt, int n, int nnz, int nrhs,
         StatFree(&stat);
 
     } else if ( iopt == 2 ) { /* Triangular solve */
+        if ( !*f_factors ) {
+            *info = -2;
+            return;
+        }
         StatInit(&stat);
         LUfactors = *f_factors;
         L = LUfactors->L;
