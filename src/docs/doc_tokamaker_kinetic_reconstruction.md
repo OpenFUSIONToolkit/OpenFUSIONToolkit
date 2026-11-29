@@ -91,6 +91,18 @@ the fit that is returned (`anchor_follow_defer_final_jacobian`, a run-time optio
 without it except when an earlier kept fit's final Jacobian would fail while a later one succeeds, which the record
 states.
 
+**Starting-solve retry (on by default).** When the first consistent solve of a fit fails, it is retried once from
+the anchor equilibrium's pressure profile and then once from a converged neighboring slice, when the caller supplies
+those inputs (`reconstruct(..., start_retry_inputs=...)`); a rung without its input is skipped and recorded. The
+convergence criterion, the pass budget and the solver settings are the same for every rung; every rung is in the
+record (`start_retry`). `FitSettings(start_retry=False)` turns it off.
+
+**Flagged psi_N placement (on by default).** Kinetic inputs on \f$ \psi_N \f$ with a supplied
+\f$ \psi_N \to \rho_{tor,norm} \f$ table whose \f$ \rho \f$ does not increase strictly are placed by the
+reconstruction's own \f$ \psi_N \f$ instead of being refused (`assemble_kinetic_inputs(rho_map_fallback='psi_n')`);
+the profile values are not changed and the record says so (`mapping_fallback`). `rho_map_fallback=None` refuses such
+a table.
+
 **Stated assumptions.**
 - Steady state: the ohmic current is the relaxed (steady-state) response; the slice carries no current history.
   A record (`steady_state_check`, on by default) shows the unfitted steady state next to the fit on the MSE chords
@@ -103,8 +115,8 @@ states.
 **Opt-in items, not validated.** The sawtooth core treatments `core_relaxation='periodic_orbit'` and
 `'crash_times'`, the `'sharp'` q-floor form and the other non-default floor options, the edge pressure-gradient taper
 (a workaround for solver builds without the cut-cell boundary quadrature), the experimental under-relaxation of the
-consistency loop (`pass_relaxation`), lagged Jacobian columns, the noise retry and stall diagnostics of the fit, and
-any driven current from a built-in source model. Each is off by default and recorded when on.
+consistency loop (`pass_relaxation`), lagged Jacobian columns, the noise retry and stall diagnostics of the fit, the
+solver's under-relaxation factor (`ForwardSettings.solver_urf`), and any driven current from a built-in source model. Each is off by default and recorded when on.
 
 **Provisional defaults.** The anchor weight factor 3 (a lower factor fits the magnetics better and converges less
 often), the q-floor level 1, the prior width of the pressure factor and its flag range are proposals still under
