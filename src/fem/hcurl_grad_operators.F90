@@ -468,10 +468,10 @@ val=0.d0
 ! Zero first so unused entries are well defined (hexahedral meshes only set g2op(:,1:6) and Kmat(1:6,:))
 g2op=0.d0; Kmat=0.d0
 CALL self%hcurl_rep%mesh%hessian(cell,f,g2op,Kmat)
-!---Gradient for curvature correction on hexahedral cells (nonzero for any
-! non-parallelepiped cell, including trilinear ones)
+!---Gradient for grid curvature correction, Kmat is nonzero for curved (high-order)
+! tetrahedra and for any non-parallelepiped hexahedron (including trilinear ones)
 grad=0.d0
-IF((self%hcurl_rep%mesh%type==3).AND.ANY(Kmat/=0.d0))THEN
+IF(ANY(Kmat/=0.d0))THEN
   ALLOCATE(hgrad_rop(3,self%hgrad_rep%nce))
   CALL oft_h1_geval_all(self%hgrad_rep,cell,f,hgrad_rop,gop)
   do jc=1,self%hgrad_rep%nce
@@ -484,7 +484,7 @@ do jc=1,self%hgrad_rep%nce
   val=val+self%cache_grad(jc,oft_tid)*(dop(1)+dop(4)+dop(6))
 end do
 !---Apply curvature correction to the Laplacian
-IF((self%hcurl_rep%mesh%type==3).AND.ANY(Kmat/=0.d0))THEN
+IF(ANY(Kmat/=0.d0))THEN
   dop=MATMUL(g2op,MATMUL(Kmat,grad))
   val=val-(dop(1)+dop(4)+dop(6))
 END IF

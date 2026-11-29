@@ -1277,7 +1277,8 @@ end subroutine oft_h1_d2eval
 !! space using the grid Hessian `g2op`.
 !!
 !! @note As in the tetrahedral case, the gradient correction for curved cells
-!! (`K` from `mesh%hessian`) is not included and must be applied by the caller.
+!! (`K` from `mesh%hessian`) is not included and must be applied by the caller,
+!! eg. `val - MATMUL(g2op,MATMUL(K,grad))`.
 !------------------------------------------------------------------------------
 subroutine oft_h1_d2eval_hex(self,cell,dof,f,val,g2op)
 class(oft_fem_type), intent(in) :: self !< H^1 type for evaluation

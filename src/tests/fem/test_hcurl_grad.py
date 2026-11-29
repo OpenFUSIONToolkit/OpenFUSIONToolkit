@@ -15,14 +15,18 @@ oft_in_template = """
 /
 
 &mesh_options
- meshname='cube'
- cad_type=92
+ meshname='{9}'
+ cad_type={10}
  nlevels={1}
  nbase={0}
- grid_order=1
+ grid_order={11}
 /
 
 &cube_options
+ mesh_type={3}
+/
+
+&sphere_options
  mesh_type={3}
 /
 
@@ -34,15 +38,19 @@ oft_in_template = """
  mg_test={4}
  zerob_test={6}
  adjoint_test={7}
+ div_test={12}
 /
 """
 
 # Common setup function and process handling
-def hcurl_grad_setup(nbase, nlevels, order, grid_type, mg=False, df='', nu='', petsc=False, zerob=False, adjoint=False):
+def hcurl_grad_setup(nbase, nlevels, order, grid_type, mg=False, df='', nu='', petsc=False, zerob=False, adjoint=False,
+                     div=False, sphere=False, grid_order=1):
     petsc_flag=('T' if petsc else 'F')
     mg_flag=('T' if mg else 'F')
     zerob_flag=('T' if zerob else 'F')
     adjoint_flag=('T' if adjoint else 'F')
+    div_flag=('T' if div else 'F')
+    meshname, cad_type = (('sphere', 91) if sphere else ('cube', 92))
     op_opts = ''
     if df:
         op_opts += ' df_mop={0}\n'.format(df)
@@ -54,7 +62,8 @@ def hcurl_grad_setup(nbase, nlevels, order, grid_type, mg=False, df='', nu='', p
     #
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
-        fid.write(oft_in_template.format(nbase, nlevels, order, grid_type, mg_flag, op_opts, zerob_flag, adjoint_flag, petsc_flag))
+        fid.write(oft_in_template.format(nbase, nlevels, order, grid_type, mg_flag, op_opts, zerob_flag, adjoint_flag, petsc_flag,
+                                         meshname, cad_type, grid_order, div_flag))
     return run_OFT("./test_hcurl_grad", nproc, 120)
 
 def validate_result(iteration_count,converged_error):
@@ -241,3 +250,39 @@ def test_mg_adjoint(mpi, petsc_flag):
     with open('hcurl_grad.results', 'r') as fid:
         rel_err = float(fid.readline())
     assert rel_err < 1.E-12
+
+#============================================================================
+# Divergence and face jump error of Grad(phi_h) for a quadratic scalar phi (Laplacian = 12), as used by the xMHD
+# divergence monitor. On affine cells (cube) phi is reproduced exactly, so both errors vanish. On the sphere, cells
+# are non-affine (hex) or curved (grid_order=2), so the errors are finite but must converge with refinement, which
+# requires the grid curvature correction in the divergence.
+def validate_div_result(exp_div, exp_jump):
+    with open('hcurl_grad.results', 'r') as fid:
+        its_test = int(fid.readline())
+        div_test = float(fid.readline())
+        jump_test = float(fid.readline())
+    retval = True
+    if its_test <= 0:
+        print("FAILED: Projection solver did not converge!")
+        retval = False
+    for name, val, exp_val in (("Divergence", div_test, exp_div), ("Jump", jump_test, exp_jump)):
+        # Exact cases only need to be at round-off/solver tolerance level
+        if exp_val < 1.E-8:
+            ok = val < 1.E-8
+        else:
+            ok = abs(val-exp_val) < 0.05*exp_val
+        if not ok:
+            print("FAILED: {0} error incorrect!".format(name))
+            print("  Expected = {0}".format(exp_val))
+            print("  Actual =   {0}".format(val))
+            retval = False
+    return retval, div_test, jump_test
+
+@pytest.mark.parametrize("mpi", (False, True))
+@pytest.mark.parametrize("grid_type", (1, 2))
+@pytest.mark.parametrize("order", (1, 2))
+def test_div_cube(order, grid_type, mpi):
+    """Divergence and jump errors are zero for an exactly represented gradient field on affine tet and hex cells."""
+    nbase, nlev = single_level_mesh(2, mpi)
+    assert hcurl_grad_setup(nbase, nlev, order, grid_type, div=True)
+    assert validate_div_result(0.0, 0.0)[0]
