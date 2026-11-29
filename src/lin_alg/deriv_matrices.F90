@@ -887,7 +887,7 @@ ELSE
     eps=self%b0*MAX(ABS(bb),a1)*SIGN(1.d0,bb)/aa
   ELSE
     bb=SQRT(clamp_nonneg(self%u0%dot(self%u0)))
-    eps=self%b0*SQRT(1.d0+bb)/aa
+    eps=self%b0*SQRT(1.d0+bb)/SQRT(aa)
   END IF
 END IF
 !---
@@ -935,8 +935,11 @@ IF(ASSOCIATED(self%u0))THEN
   CALL self%u0%delete
   CALL self%f0%delete
   CALL self%tmp%delete
+  DEALLOCATE(self%u0,self%f0,self%tmp)
+END IF
+IF(ASSOCIATED(self%utyp))THEN
   CALL self%utyp%delete
-  DEALLOCATE(self%u0,self%f0,self%tmp,self%utyp)
+  DEALLOCATE(self%utyp)
 END IF
 NULLIFY(self%f)
 end subroutine mf_mat_delete
