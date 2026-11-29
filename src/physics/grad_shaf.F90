@@ -2890,9 +2890,10 @@ CALL psi_vcont%delete
 CALL psi_eddy%delete
 CALL psi_ffp%delete
 CALL psi_press%delete
+CALL tmp_vec%delete
 DEALLOCATE(rhs,psip,psiin)
 DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
-DEALLOCATE(vals_tmp,psi_eddy)
+DEALLOCATE(vals_tmp,psi_eddy,tmp_vec)
 IF(self%dt>0.d0)THEN
   CALL psi_dt%delete
   IF(self%ncoils>0)THEN
