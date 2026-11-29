@@ -26,9 +26,9 @@ USE, INTRINSIC :: iso_c_binding, ONLY: c_bool, c_int, c_double, c_ptr, c_null_pt
   c_associated
 USE oft_local
 USE oft_base
-USE oft_la_base, ONLY: oft_vector, oft_graph
+USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_graph
 USE oft_solver_base, ONLY: oft_solver
-USE oft_native_la, ONLY: oft_native_matrix, native_matrix_cast
+USE oft_native_la, ONLY: oft_native_matrix, oft_native_submatrix, native_matrix_cast
 IMPLICIT NONE
 #include "local.h"
 #ifdef HAVE_MUMPS
@@ -83,11 +83,11 @@ TYPE :: superlu_struc
 #endif
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< SuperLU factors pointer
   TYPE(C_PTR) :: grid_handle = C_NULL_PTR !< SuperLU-DIST processor grid pointer
-  INTEGER(i4), POINTER, DIMENSION(:) :: kr => NULL() !< Row pointer (0-based indices)
-  INTEGER(i4), POINTER, DIMENSION(:) :: lc => NULL() !< Col pointer (0-based indices)
-  INTEGER(i4), POINTER, DIMENSION(:) :: csc_map => NULL() !< Col pointer (0-based indices)
-  REAL(r8), POINTER, DIMENSION(:) :: csc_vals => NULL() !< Col pointer (0-based indices)
-  INTEGER(i4), POINTER, DIMENSION(:) :: lc_orig => NULL() !< Unpermuted copy of `lc` (SuperLU-DIST only)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr => NULL() !< Row pointer (0-based indices)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lc => NULL() !< Col pointer (0-based indices)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: csc_map => NULL() !< Col pointer (0-based indices)
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: csc_vals => NULL() !< Col pointer (0-based indices)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lc_orig => NULL() !< Unpermuted copy of `lc` (SuperLU-DIST only)
 END TYPE superlu_struc
 !------------------------------------------------------------------------------
 !> STRUMPACK solver information
@@ -128,7 +128,9 @@ TYPE :: pardiso_struc
   INTEGER(i4) :: msglvl = 0 !< Controls message output (0 -> no output, 1 -> print some stats)
   INTEGER(i8) :: pt(64) = 0 !< Handle to internal data structure
   INTEGER(i4) :: iparm(64) = 0 !< This array is used to pass various parameters to Intel MKL PARDISO
-  INTEGER(i4), POINTER, DIMENSION(:) :: perm => NULL() !< Permutation vector
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: perm => NULL() !< Permutation vector
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr => NULL() !< Private copy of the row pointer (1-based), see @ref pardiso_set_graph
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lc => NULL() !< Private copy of the column indices (1-based), see @ref pardiso_set_graph
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< ILU0 factors pointer
 END TYPE pardiso_struc
 !------------------------------------------------------------------------------
@@ -204,6 +206,9 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_lusolver
   TYPE(DMUMPS_STRUC) :: mumps_struct !< MUMPS solver information
 #endif
   TYPE(lu_dist_struc) :: dist !< Distributed matrix information
+  !> Submatrix of locally-owned rows/columns, factored in place of the full local matrix
+  !! when it contains redundant rows from periodicity (see @ref lu_use_slice)
+  TYPE(oft_native_submatrix), POINTER :: A_slice => NULL()
 CONTAINS
   !> Solve linear system
   PROCEDURE :: apply => lusolver_apply
@@ -232,6 +237,9 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_ilusolver
 #ifdef HAVE_MKL
   TYPE(pardiso_struc) :: pardiso_struct !< MKL/PARDISO solver information
 #endif
+  !> Submatrix of locally-owned rows/columns, factored in place of the full local matrix
+  !! when it contains redundant rows from periodicity (see @ref lu_use_slice)
+  TYPE(oft_native_submatrix), POINTER :: A_slice => NULL()
 CONTAINS
   !> Solve linear system
   PROCEDURE :: apply => ilusolver_apply
@@ -542,9 +550,11 @@ CLASS(oft_vector), INTENT(inout) :: g !< RHS/Residual field
 INTEGER(i4) :: mode,nrhs,ldb,ierr,i,j,k,info
 INTEGER(i4), POINTER :: csr_map(:),kr_tmp(:)
 LOGICAL :: graph_changed
-REAL(r8), POINTER, DIMENSION(:) :: mat_vals,csc_vals,vtmp
-REAL(r8), POINTER, DIMENSION(:,:) :: vals,b
+REAL(r8), POINTER, DIMENSION(:) :: csc_vals,vtmp
+REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: mat_vals !< Matrix values (`M` or `Mfull`, contiguous: passed to explicit-shape arguments without copies)
+REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: vals,b !< RHS/solution work arrays (contiguous: passed to explicit-shape and implicit-interface arguments without copies)
 CLASS(oft_native_matrix), POINTER :: A_native
+CLASS(oft_matrix), POINTER :: A_tmp
 TYPE(oft_timer) :: mytimer
 TYPE(oft_graph) :: csr_graph
 TYPE(oft_graph) :: csc_graph
@@ -570,6 +580,26 @@ IF(self%dist%active)THEN
   DEBUG_STACK_POP
   RETURN
 END IF
+!---Factor only locally-owned rows/columns if the matrix contains redundant rows (periodicity).
+!---The solver package state refers to the submatrix's arrays, so a new non-zero pattern (or a
+!---replaced matrix) requires the solver to be reinitialized with a rebuilt submatrix.
+IF(self%initialized.AND.ASSOCIATED(self%A_slice))THEN
+  IF((self%refactor.AND.self%update_graph).OR.(.NOT.ASSOCIATED(self%A_slice%parent,A_native)))THEN
+    A_tmp=>self%A
+    CALL self%delete
+    self%A=>A_tmp
+  END IF
+END IF
+IF(.NOT.self%initialized)THEN
+  IF(lu_use_slice(A_native,g))CALL lu_slice_setup(self%A_slice,A_native,u)
+ELSE IF(ASSOCIATED(self%A_slice).AND.self%refactor)THEN
+  CALL lu_slice_update(self%A_slice)
+END IF
+IF(ASSOCIATED(self%A_slice))THEN
+  IF(self%nrhs>1)CALL oft_abort('Multiple RHS not supported with redundant (periodic) rows', &
+    'lusolver_apply',__FILE__)
+  A_native=>self%A_slice
+END IF
 IF(ASSOCIATED(A_native%Mfull))THEN
   mat_vals=>A_native%Mfull
 ELSE
@@ -585,10 +615,7 @@ IF(.NOT.self%initialized)THEN
       ! Do nothing
     CASE("super")
 #ifdef HAVE_SUPERLU
-      ALLOCATE(self%superlu_struct%kr(A_native%nr+1))
-      ALLOCATE(self%superlu_struct%lc(A_native%nnz))
-      self%superlu_struct%kr=A_native%kr-1
-      self%superlu_struct%lc=A_native%lc-1
+      CALL lu_csr_graph0(A_native,self%superlu_struct)
 #else
       CALL oft_abort('OFT not compiled with SUPERLU','lusolver_apply',__FILE__)
 #endif
@@ -604,10 +631,7 @@ IF(.NOT.self%initialized)THEN
 #endif
     CASE("umfpack")
 #ifdef HAVE_UMFPACK
-      ALLOCATE(self%superlu_struct%kr(A_native%nr+1))
-      ALLOCATE(self%superlu_struct%lc(A_native%nnz))
-      self%superlu_struct%kr=A_native%kr-1
-      self%superlu_struct%lc=A_native%lc-1
+      CALL lu_csr_graph0(A_native,self%superlu_struct)
 #else
       CALL oft_abort('OFT not compiled with UMFPACK','lusolver_apply',__FILE__)
 #endif
@@ -623,6 +647,7 @@ IF(.NOT.self%initialized)THEN
       ALLOCATE(self%pardiso_struct%perm(A_native%nr))
       self%pardiso_struct%iparm(1)=1
       self%pardiso_struct%iparm(27)=1
+      CALL pardiso_set_graph(self%pardiso_struct,A_native)
 #else
       CALL oft_abort('OFT not compiled with MKL-PARDISO','lusolver_apply',__FILE__)
 #endif
@@ -655,14 +680,20 @@ IF(.NOT.self%initialized)THEN
   self%initialized=.TRUE.
 END IF
 !---Call factorization
-ALLOCATE(vals(u%n,self%nrhs))
+ALLOCATE(vals(A_native%nr,self%nrhs))
 nrhs=1
 vtmp=>vals(:,1)
-CALL g%get_local(vtmp)
+IF(ASSOCIATED(self%A_slice))THEN
+  CALL g%get_slice(vtmp)
+ELSE
+  CALL g%get_local(vtmp)
+END IF
 IF(self%nrhs>1)THEN
   nrhs=self%nrhs
   DO i=2,self%nrhs
-    vals(:,i) = self%sec_rhs(:,i-1)
+    DO j=1,A_native%nr
+      vals(j,i) = self%sec_rhs(j,i-1)
+    END DO
   END DO
 END IF
 ldb=A_native%nr
@@ -796,13 +827,23 @@ CASE("superd")
   CASE("mkl")
 #ifdef HAVE_MKL
     ALLOCATE(b(A_native%nr,self%nrhs))
-    b=vals
+    !---Explicit loops: the pointer-to-pointer assignment `b=vals` is evaluated in a stack
+    !   temporary of the size of the RHS (possible aliasing), which can overflow the stack of
+    !   OpenMP threads (block sub-solvers are factored in parallel), eg. with Intel compilers
+    DO j=1,self%nrhs
+      DO i=1,A_native%nr
+        b(i,j)=vals(i,j)
+      END DO
+    END DO
     IF(self%refactor)THEN
       !---Update matrix
       mode=22
-      IF(self%update_graph)mode=12
+      IF(self%update_graph)THEN
+        mode=12
+        CALL pardiso_set_graph(self%pardiso_struct,A_native)
+      END IF
       CALL pardiso(self%pardiso_struct%pt,1,1,self%pardiso_struct%mtype,mode,A_native%nr, &
-        mat_vals,A_native%kr,A_native%lc,self%pardiso_struct%perm, &
+        mat_vals,self%pardiso_struct%kr,self%pardiso_struct%lc,self%pardiso_struct%perm, &
         nrhs,self%pardiso_struct%iparm,self%pardiso_struct%msglvl,b,vals,ierr)
       IF(ierr/=0)CALL oft_abort('Factorization failed (MKL-PARDISO)','lusolver_apply',__FILE__)
       self%pardiso_struct%iparm(1)=0
@@ -817,7 +858,7 @@ CASE("superd")
       self%pardiso_struct%iparm(8)=1
     END IF
     CALL pardiso(self%pardiso_struct%pt,1,1,self%pardiso_struct%mtype,mode,A_native%nr, &
-      mat_vals,A_native%kr,A_native%lc,self%pardiso_struct%perm, &
+      mat_vals,self%pardiso_struct%kr,self%pardiso_struct%lc,self%pardiso_struct%perm, &
       nrhs,self%pardiso_struct%iparm,self%pardiso_struct%msglvl,b,vals,ierr)
     IF(ierr/=0)CALL oft_abort('Solve failed (MKL-PARDISO)','lusolver_apply',__FILE__)
     DEALLOCATE(b)
@@ -834,9 +875,9 @@ CASE("superd")
       self%refactor=.FALSE.
       self%update_graph=.FALSE.
     END IF
-    CALL c_f_pointer(C_LOC(vals),self%mumps_struct%rhs,[nrhs*g%n])
-    ! self%mumps_struct%rhs => vals(1:g%n,1:nrhs)
-    self%mumps_struct%lrhs = g%n
+    CALL c_f_pointer(C_LOC(vals),self%mumps_struct%rhs,[nrhs*A_native%nr])
+    ! self%mumps_struct%rhs => vals(1:A_native%nr,1:nrhs)
+    self%mumps_struct%lrhs = A_native%nr
     self%mumps_struct%nrhs = nrhs
     !---
     self%mumps_struct%job = 3 ! Solve phase
@@ -866,15 +907,68 @@ CASE("superd")
   CASE DEFAULT
     CALL oft_abort('Unknown factorization package','lusolver_apply',__FILE__)
 END SELECT
-CALL u%restore_local(vals(:,1))
+IF(ASSOCIATED(self%A_slice))THEN
+  CALL u%restore_slice(vals(:,1))
+ELSE
+  CALL u%restore_local(vals(:,1))
+END IF
 IF(self%nrhs>1)THEN
   DO i=2,self%nrhs
-    self%sec_rhs(:,i-1) = vals(:,i)
+    DO j=1,A_native%nr
+      self%sec_rhs(j,i-1) = vals(j,i)
+    END DO
   END DO
 END IF
 DEALLOCATE(vals)
 DEBUG_STACK_POP
 END SUBROUTINE lusolver_apply
+!------------------------------------------------------------------------------
+!> Store the 0-based CSR graph of a native matrix for SuperLU and UMFPACK
+!!
+!! Filled with explicit loops: array expressions such as `A%kr-1` may be evaluated
+!! in stack temporaries of the size of the matrix, which can overflow the stack of
+!! OpenMP threads (block sub-solvers are factored in parallel), eg. with Intel compilers.
+!------------------------------------------------------------------------------
+SUBROUTINE lu_csr_graph0(A,lu)
+CLASS(oft_native_matrix), INTENT(in) :: A !< Matrix to factor
+TYPE(superlu_struc), INTENT(inout) :: lu !< SuperLU/UMFPACK information (`kr` and `lc` allocated)
+INTEGER(i4) :: i
+ALLOCATE(lu%kr(A%nr+1),lu%lc(A%nnz))
+DO i=1,A%nr+1
+  lu%kr(i)=A%kr(i)-1
+END DO
+DO i=1,A%nnz
+  lu%lc(i)=A%lc(i)-1
+END DO
+END SUBROUTINE lu_csr_graph0
+!------------------------------------------------------------------------------
+!> Set the private copy of the matrix graph passed to MKL PARDISO
+!!
+!! PARDISO overwrites its `ia` and `ja` arguments while it runs (converting them to
+!! 0-based indices in place and restoring them on return), so they must not be read
+!! by anything else during a call. Matrix graphs are shared (between matrices with
+!! the same pattern, and between submatrices extracted with the same rows and
+!! columns, see @ref native_extraction_get), so solvers working
+!! concurrently on matrices with a shared graph (eg. the blocks of a block-Jacobi or
+!! Schwarz preconditioner) would corrupt each other's indices. Each solver passes
+!! its own copy instead.
+!------------------------------------------------------------------------------
+SUBROUTINE pardiso_set_graph(pstruct,A_native)
+TYPE(pardiso_struc), INTENT(inout) :: pstruct !< PARDISO solver information
+CLASS(oft_native_matrix), INTENT(in) :: A_native !< Matrix to factor
+INTEGER(i4) :: i
+IF(ASSOCIATED(pstruct%kr))DEALLOCATE(pstruct%kr,pstruct%lc)
+ALLOCATE(pstruct%kr(A_native%nr+1),pstruct%lc(A_native%nnz))
+!---Explicit loops: a pointer-to-pointer array assignment may be evaluated in a stack
+!   temporary of the size of the matrix (possible aliasing), which can overflow the stack of
+!   OpenMP threads (block sub-solvers are factored in parallel), eg. with Intel compilers
+DO i=1,A_native%nr+1
+  pstruct%kr(i)=A_native%kr(i)
+END DO
+DO i=1,A_native%nnz
+  pstruct%lc(i)=A_native%lc(i)
+END DO
+END SUBROUTINE pardiso_set_graph
 !------------------------------------------------------------------------------
 !> Update solver after changing settings/operators
 !------------------------------------------------------------------------------
@@ -1085,6 +1179,13 @@ IF(self%dist%active)THEN
 END IF
 nrhs=0
 ldb=0
+!---Size of factored matrix (locally-owned submatrix if used)
+nr=0
+IF(ASSOCIATED(self%A_slice))THEN
+  nr=self%A_slice%nr
+ELSE IF(ASSOCIATED(self%A))THEN
+  nr=self%A%nr
+END IF
 ALLOCATE(ivals(1),rvals(1))
 SELECT CASE(TRIM(self%package))
 #ifdef HAVE_SUPERLU
@@ -1098,7 +1199,10 @@ SELECT CASE(TRIM(self%package))
 #ifdef HAVE_SUPERLU_DIST
   CASE("superd")
     mode=4
-    CALL oft_superlu_dist_dgssv(mode,self%A%nr,nrhs,nrhs,rvals,ivals,ivals, &
+    !---Size of the factored system from the solver's own graph: the matrix (self%A) may
+    !   already have been deleted, and SuperLU-DIST needs the size to free its factors
+    IF(ASSOCIATED(self%superlu_struct%kr))nr=SIZE(self%superlu_struct%kr)-1
+    CALL oft_superlu_dist_dgssv(mode,nr,nrhs,nrhs,rvals,ivals,ivals, &
       rvals,ldb,self%superlu_struct%grid_handle,self%superlu_struct%f_factors,nrhs,self%iter_refine,ierr)
     self%superlu_struct%f_factors=C_NULL_PTR
     mode=2
@@ -1131,22 +1235,79 @@ SELECT CASE(TRIM(self%package))
   CASE("mumps")
     self%mumps_struct%job = -2
     CALL dmumps(self%mumps_struct)
+    !---User-supplied arrays are not freed by MUMPS
+    IF(ASSOCIATED(self%mumps_struct%irn))DEALLOCATE(self%mumps_struct%irn)
+    NULLIFY(self%mumps_struct%jcn,self%mumps_struct%A,self%mumps_struct%rhs)
 #endif
 #ifdef HAVE_MKL
   CASE("mkl")
     mode=-1
+    IF(ASSOCIATED(self%pardiso_struct%kr))nr=SIZE(self%pardiso_struct%kr)-1
     CALL pardiso(self%pardiso_struct%pt,1,1,self%pardiso_struct%mtype,mode,nr, &
       rvals,ivals,ivals,self%pardiso_struct%perm, &
       1,self%pardiso_struct%iparm,self%pardiso_struct%msglvl,rvals,rvals,ierr)
+    IF(ASSOCIATED(self%pardiso_struct%kr))DEALLOCATE(self%pardiso_struct%kr,self%pardiso_struct%lc)
+    IF(ASSOCIATED(self%pardiso_struct%perm))DEALLOCATE(self%pardiso_struct%perm)
 #endif
   CASE("lapack")
     DEALLOCATE(self%ipiv,self%atmp)
 END SELECT
 DEALLOCATE(ivals,rvals)
 IF(ASSOCIATED(self%sec_rhs))DEALLOCATE(self%sec_rhs)
+IF(ASSOCIATED(self%A_slice))THEN
+  CALL self%A_slice%delete
+  DEALLOCATE(self%A_slice)
+END IF
 NULLIFY(self%A)
 self%initialized=.FALSE.
 end subroutine lusolver_delete
+!------------------------------------------------------------------------------
+!> Check if a local (non-distributed) factorization should use only the locally-owned
+!! rows/columns of the matrix
+!!
+!! On periodic grids the local matrix contains redundant rows/columns for periodic
+!! images of owned entries, which make the full local matrix singular. In this case the
+!! locally-owned submatrix of the stitched matrix is factored instead, matching
+!! @ref oft_native_solvers::oft_bjprecond with `nlocal=1`.
+!------------------------------------------------------------------------------
+FUNCTION lu_use_slice(A,g) RESULT(use_slice)
+CLASS(oft_native_matrix), INTENT(in) :: A !< Native matrix to factor
+CLASS(oft_vector), INTENT(in) :: g !< Vector in the row space of `A`
+LOGICAL :: use_slice
+INTEGER(i4) :: i
+use_slice=.FALSE.
+IF(.NOT.ASSOCIATED(g%stitch_info))RETURN
+IF(g%stitch_info%skip)RETURN
+IF(.NOT.ASSOCIATED(A%i_map))RETURN
+DO i=1,A%ni
+  IF(A%i_map(i)%per)use_slice=.TRUE.
+END DO
+END FUNCTION lu_use_slice
+!------------------------------------------------------------------------------
+!> Create the locally-owned submatrix of a matrix with redundant (periodic) rows
+!!
+!! Matrix values may have been modified directly (without resetting `full_current`), so
+!! the stitched matrix is always recomputed.
+!------------------------------------------------------------------------------
+SUBROUTINE lu_slice_setup(A_slice,A,u)
+TYPE(oft_native_submatrix), POINTER, INTENT(inout) :: A_slice !< Submatrix (allocated here)
+CLASS(oft_native_matrix), INTENT(inout) :: A !< Parent matrix
+CLASS(oft_vector), INTENT(inout) :: u !< Vector in the row space of `A`
+ALLOCATE(A_slice)
+A%full_current=.FALSE.
+CALL A_slice%setup(A,u)
+END SUBROUTINE lu_slice_setup
+!------------------------------------------------------------------------------
+!> Update the values of a locally-owned submatrix from its parent matrix
+!!
+!! Matrix values may have been modified directly (without resetting `full_current`), so
+!! the stitched matrix is always recomputed.
+!------------------------------------------------------------------------------
+SUBROUTINE lu_slice_update(A_slice)
+TYPE(oft_native_submatrix), INTENT(inout) :: A_slice !< Submatrix to update
+A_slice%parent%full_current=.FALSE.
+CALL A_slice%update_slice
+END SUBROUTINE lu_slice_update
 !------------------------------------------------------------------------------
 !> Solve the full distributed linear system using a parallel direct solver
 !!
@@ -1847,8 +2008,9 @@ INTEGER(i4) :: mode,nrhs,ldb,ierr,i,j,k,info
 INTEGER(i4), POINTER :: csr_map(:),kr_tmp(:)
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: mat_vals
 REAL(r8), POINTER, DIMENSION(:) :: csc_vals,vtmp
-REAL(r8), POINTER, DIMENSION(:,:) :: vals,b
+REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: vals,b !< RHS/solution work arrays (contiguous: passed to explicit-shape and implicit-interface arguments without copies)
 CLASS(oft_native_matrix), POINTER :: A_native
+CLASS(oft_matrix), POINTER :: A_tmp
 TYPE(oft_timer) :: mytimer
 TYPE(oft_graph) :: csr_graph
 TYPE(oft_graph) :: csc_graph
@@ -1857,6 +2019,25 @@ IF(TRIM(self%package)=='pardiso')self%package='mkl'
 IF((oft_env%pm.AND.oft_env%head_proc))WRITE(*,*)'Starting ILU solver: ',self%package,self%refactor
 IF(.NOT.native_matrix_cast(A_native,self%A))CALL oft_abort('Native matrix required', &
   'ilusolver_apply',__FILE__)
+!---Factor only locally-owned rows/columns if the matrix contains redundant rows (periodicity),
+!---reinitializing for a new non-zero pattern or a replaced matrix (see @ref lusolver_apply)
+IF(self%initialized.AND.ASSOCIATED(self%A_slice))THEN
+  IF((self%refactor.AND.self%update_graph).OR.(.NOT.ASSOCIATED(self%A_slice%parent,A_native)))THEN
+    A_tmp=>self%A
+    CALL self%delete
+    self%A=>A_tmp
+  END IF
+END IF
+IF(.NOT.self%initialized)THEN
+  IF(lu_use_slice(A_native,g))CALL lu_slice_setup(self%A_slice,A_native,u)
+ELSE IF(ASSOCIATED(self%A_slice).AND.self%refactor)THEN
+  CALL lu_slice_update(self%A_slice)
+END IF
+IF(ASSOCIATED(self%A_slice))THEN
+  IF(self%nrhs>1)CALL oft_abort('Multiple RHS not supported with redundant (periodic) rows', &
+    'ilusolver_apply',__FILE__)
+  A_native=>self%A_slice
+END IF
 IF(ASSOCIATED(A_native%Mfull))THEN
   mat_vals=>A_native%Mfull
 ELSE
@@ -1889,14 +2070,20 @@ IF(.NOT.self%initialized)THEN
   self%initialized=.TRUE.
 END IF
 !---Call factorization
-ALLOCATE(vals(u%n,self%nrhs))
+ALLOCATE(vals(A_native%nr,self%nrhs))
 nrhs=1
 vtmp=>vals(:,1)
-CALL g%get_local(vtmp)
+IF(ASSOCIATED(self%A_slice))THEN
+  CALL g%get_slice(vtmp)
+ELSE
+  CALL g%get_local(vtmp)
+END IF
 IF(self%nrhs>1)THEN
   nrhs=self%nrhs
   DO i=2,self%nrhs
-    vals(:,i) = self%sec_rhs(:,i-1)
+    DO j=1,A_native%nr
+      vals(j,i) = self%sec_rhs(j,i-1)
+    END DO
   END DO
 END IF
 ldb=A_native%nr
@@ -1974,10 +2161,16 @@ SELECT CASE(TRIM(self%package))
   CASE DEFAULT
     CALL oft_abort('Unknown factorization package','ilusolver_apply',__FILE__)
 END SELECT
-CALL u%restore_local(vals(:,1))
+IF(ASSOCIATED(self%A_slice))THEN
+  CALL u%restore_slice(vals(:,1))
+ELSE
+  CALL u%restore_local(vals(:,1))
+END IF
 IF(self%nrhs>1)THEN
   DO i=2,self%nrhs
-    self%sec_rhs(:,i-1) = vals(:,i)
+    DO j=1,A_native%nr
+      self%sec_rhs(j,i-1) = vals(j,i)
+    END DO
   END DO
 END IF
 DEALLOCATE(vals)
@@ -2066,6 +2259,10 @@ SELECT CASE(TRIM(self%package))
     END IF
 END SELECT
 DEALLOCATE(ivals,rvals)
+IF(ASSOCIATED(self%A_slice))THEN
+  CALL self%A_slice%delete
+  DEALLOCATE(self%A_slice)
+END IF
 NULLIFY(self%A)
 self%initialized=.FALSE.
 end subroutine ilusolver_delete

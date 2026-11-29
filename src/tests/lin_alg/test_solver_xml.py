@@ -34,7 +34,7 @@ xml_template = """
 """
 
 # Common setup function and process handling
-def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1):
+def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, direct_ilu=False, expect_abort=None):
     os.chdir(test_dir)
     petsc_flag=('T' if petsc else 'F')
     nbase = 3
@@ -42,9 +42,14 @@ def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1):
         nbase = 2 # Distribute finest level for MPI runs
     with open('oft.in','w+') as fid:
         fid.write(oft_in_template.format(petsc_flag,nbase,ppn))
+        if cell_parts > 0 or direct_ilu:
+            direct_ilu_flag = 'T' if direct_ilu else 'F'
+            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n direct_ilu={1}\n/\n".format(cell_parts, direct_ilu_flag))
+    if direct_ilu:
+        return run_OFT("./test_solver_xml oft.in", nprocs, 60, expect_abort=expect_abort)
     with open('oft_in.xml','w+') as fid:
         fid.write(xml_template.format(xml_file))
-    return run_OFT("./test_solver_xml oft.in oft_in.xml", nprocs, 60)
+    return run_OFT("./test_solver_xml oft.in oft_in.xml", nprocs, 60, expect_abort=expect_abort)
 
 def validate_result(iteration_count,converged_error):
     #
@@ -203,4 +208,152 @@ def test_gmres_petsc_gasm_node_mpi(nlocal, overlap, iteration_count):
     """.format(nlocal, overlap)
     converged_error = 0.6394036978170452
     assert xml_setup(xml_file,petsc=True,nprocs=2,ppn=2)
+    assert validate_result(iteration_count,converged_error)
+
+#============================================================================
+# PETSc ASM/BJ with <solver type="ilu"> omitting or leaving <package> empty
+# must default to PETSc ILU(0)
+@pytest.mark.parametrize("package_xml", (
+    pytest.param("", id="omitted"),
+    pytest.param("<package></package>", id="empty"),
+    pytest.param("<package>   </package>", id="whitespace"),
+))
+def test_gmres_petsc_ilu_default_package(package_xml):
+    '''PETSc GMRES with block-Jacobi ILU preconditioning when the <package> element is
+    omitted or empty, verifying that ILU defaults to PETSc ILU(0).'''
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="block_jacobi">
+            <nlocal>1</nlocal>
+            <solver type="ilu">{0}</solver>
+        </pre>
+    </solver>
+    """.format(package_xml)
+    iteration_count = 58
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file,petsc=True)
+    assert validate_result(iteration_count,converged_error)
+
+def test_petsc_direct_ilu_default_package():
+    '''Programmatic `create_petsc_solver(solver, "ilu")` without XML must default its
+    factorization package to PETSc ILU(0) rather than `DEF_LU_PACK`.'''
+    assert xml_setup("", petsc=True, direct_ilu=True)
+    assert validate_result(0, 2.6896212610371992E-02)
+
+def test_petsc_lu_xml_type_aborts():
+    '''PETSc `<solver type="lu">` rejects the removed `<type>` child element, requiring
+    callers to select `lu` or `ilu` on the `<solver>` element itself.'''
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="block_jacobi">
+            <nlocal>1</nlocal>
+            <solver type="lu"><type>ilu</type></solver>
+        </pre>
+    </solver>
+    """
+    assert xml_setup(xml_file, petsc=True, expect_abort="`type` element is no longer supported")
+
+#============================================================================
+# Native overlapping Schwarz selected from XML: blocks within the process grown by one layer
+# (plain additive combination counts overlap rows twice, hence more iterations; partition of
+# unity weights avoid this)
+@pytest.mark.parametrize("schwarz_type", ("restricted", "additive", "weighted"))
+def test_gmres_schwarz(schwarz_type):
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="add_schwarz">
+            <nlocal>4</nlocal>
+            <overlap>1</overlap>
+            <type>{0}</type>
+            <pre type="ilu"></pre>
+        </pre>
+    </solver>
+    """.format(schwarz_type)
+    iteration_count = {"restricted": 58, "additive": 102, "weighted": 59}[schwarz_type]
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file,petsc=False)
+    assert validate_result(iteration_count,converged_error)
+
+#============================================================================
+# Native overlapping Schwarz selected from XML: one subdomain per process grown by one layer
+# across processes
+@pytest.mark.mpi
+@pytest.mark.parametrize("schwarz_type", ("restricted", "additive", "weighted"))
+def test_gmres_schwarz_mpi2(schwarz_type):
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="add_schwarz">
+            <nlocal>1</nlocal>
+            <overlap>1</overlap>
+            <type>{0}</type>
+            <pre type="ilu"></pre>
+        </pre>
+    </solver>
+    """.format(schwarz_type)
+    iteration_count = {"restricted": 30, "additive": 42, "weighted": 31}[schwarz_type]
+    converged_error = 0.6394036978170452
+    assert xml_setup(xml_file,petsc=False,nprocs=2)
+    assert validate_result(iteration_count,converged_error)
+
+#============================================================================
+# Native Schwarz in cell mode selected from XML: 4 blocks (from the cell overlap builder
+# attached to the matrix) grown by one layer of face-adjacent cells (with ILU sub-solves the
+# counts are close to graph mode; the overlap trends are checked in test_cell_schwarz)
+@pytest.mark.parametrize("schwarz_type", ("restricted", "additive", "weighted"))
+def test_gmres_schwarz_cell(schwarz_type):
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="add_schwarz">
+            <overlap>1</overlap>
+            <overlap_mode>cell</overlap_mode>
+            <adjacency>face</adjacency>
+            <base_layers>2</base_layers>
+            <type>{0}</type>
+            <pre type="ilu"></pre>
+        </pre>
+    </solver>
+    """.format(schwarz_type)
+    iteration_count = {"restricted": 58, "additive": 100, "weighted": 60}[schwarz_type]
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file,petsc=False,cell_parts=4)
+    assert validate_result(iteration_count,converged_error)
+
+#============================================================================
+# Native Schwarz in cell mode with field based blocks selected from XML: on this single field
+# system one group per field (`nlocal=-1`), or the field in group 2 of 2 (`nlocal=-2`, group 1
+# empty), gives the blocks of the cell overlap builder, and so the counts of test_gmres_schwarz_cell
+# (field based blocks of coupled fields are checked in test_cell_schwarz_fields)
+@pytest.mark.parametrize("nlocal,groups", ((-1, None), (-2, 2)))
+@pytest.mark.parametrize("schwarz_type", ("restricted", "weighted"))
+def test_gmres_schwarz_cell_fields(schwarz_type, nlocal, groups):
+    groups_node = "" if groups is None else "<groups>{0}</groups>".format(groups)
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="add_schwarz">
+            <nlocal>{1}</nlocal>
+            {2}
+            <overlap>1</overlap>
+            <overlap_mode>cell</overlap_mode>
+            <adjacency>face</adjacency>
+            <base_layers>2</base_layers>
+            <type>{0}</type>
+            <pre type="ilu"></pre>
+        </pre>
+    </solver>
+    """.format(schwarz_type, nlocal, groups_node)
+    iteration_count = {"restricted": 58, "weighted": 60}[schwarz_type]
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file,petsc=False,cell_parts=4)
     assert validate_result(iteration_count,converged_error)

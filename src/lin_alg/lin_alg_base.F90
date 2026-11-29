@@ -613,6 +613,46 @@ type, public :: oft_graph_ptr
   type(oft_graph), pointer :: g => NULL() !< Graph
 end type oft_graph_ptr
 !---------------------------------------------------------------------------------
+!> @name Cell adjacency types for growing overlapping subdomains
+!! Cells are considered adjacent if they share at least a point, edge or face
+!---------------------------------------------------------------------------------
+!@{
+INTEGER(i4), PARAMETER, PUBLIC :: OFT_CELL_ADJ_POINT = 1 !< Cells adjacent through shared points (vertices)
+INTEGER(i4), PARAMETER, PUBLIC :: OFT_CELL_ADJ_EDGE = 2 !< Cells adjacent through shared edges
+INTEGER(i4), PARAMETER, PUBLIC :: OFT_CELL_ADJ_FACE = 3 !< Cells adjacent through shared faces
+!@}
+!---------------------------------------------------------------------------------
+!> DoF sets of cell-grown overlapping blocks (output of a cell overlap builder)
+!!
+!! All positions refer to the sorted list of union DoFs `gdof`.
+!---------------------------------------------------------------------------------
+TYPE, PUBLIC :: oft_overlap_dofs
+  INTEGER(i4) :: n = 0 !< Union size
+  INTEGER(i4) :: nblocks = 0 !< Number of blocks on this process
+  INTEGER(i8), ALLOCATABLE, DIMENSION(:) :: gdof !< Union global row ids, sorted unique [n]
+  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: odof !< Owner process of each union DoF [n]
+  TYPE(oft_1d_int), ALLOCATABLE, DIMENSION(:) :: blk !< Positions in `gdof` of each block's DoFs (sorted) [nblocks]
+  TYPE(oft_1d_int), ALLOCATABLE, DIMENSION(:) :: asg !< Positions in `gdof` assigned to each block for restricted write-back (sorted, subset of `blk`) [nblocks]
+END TYPE oft_overlap_dofs
+!---------------------------------------------------------------------------------
+!> Abstract builder of cell-grown overlapping DoF sets for a matrix (implemented in `fem`)
+!!
+!! A matrix refers to its builder through `oft_matrix::cell_ovl`, without owning it.
+!! The owner of the builder may also give default field groups for field based blocks
+!! (`field_groups`, used by the Schwarz preconditioner when `nlocal<-1` and no groups
+!! are given).
+!---------------------------------------------------------------------------------
+TYPE, ABSTRACT, PUBLIC :: oft_cell_overlap_builder
+  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: field_groups !< Default group of each matrix field (1..ngroups; unallocated if none)
+CONTAINS
+  !> Build the overlapping DoF sets (collective)
+  PROCEDURE(cell_ovl_build), DEFERRED :: build
+  !> Number of blocks on this process
+  PROCEDURE(cell_ovl_nblocks), DEFERRED :: nblocks
+  !> Release builder resources (default: nothing to do)
+  PROCEDURE :: delete => cell_ovl_delete
+END TYPE oft_cell_overlap_builder
+!---------------------------------------------------------------------------------
 !> Abstract matrix class
 !!
 !! Basic class for OFT matices (ex. fem operators)
@@ -628,6 +668,7 @@ type, abstract, public :: oft_matrix
   integer(i4) :: nrslice = 0 !< Number of owned rows
   integer(i4) :: ncslice = 0 !< Number of owned columns
   integer(i4), pointer, contiguous, dimension(:) :: color => NULL() !< Element coloring
+  CLASS(oft_cell_overlap_builder), POINTER :: cell_ovl => NULL() !< Cell overlap builder (not owned by the matrix)
   type(oft_map), pointer, dimension(:) :: i_map => NULL() !< Row block mapping
   type(oft_map), pointer, dimension(:) :: j_map => NULL() !< Column block mapping
   class(oft_vector), pointer :: D => NULL() !< Diagonal entries for scaling
@@ -711,6 +752,36 @@ end type oft_cmatrix
 type, public :: oft_cmatrix_ptr
   class(oft_cmatrix), pointer :: m => NULL() !< Matrix
 end type oft_cmatrix_ptr
+!--- Cell overlap builder interfaces
+ABSTRACT INTERFACE
+  !---------------------------------------------------------------------------------
+  !> Build cell-grown overlapping DoF sets for the rows of a matrix (collective)
+  !!
+  !! Must be called by all processes. Global row ids in `dofs` are
+  !! `i_map(f)%offsetg+i_map(f)%lge(j)` for row block `f` and local row `j` of `mat`.
+  !! Each block is grown by `layers` layers of cells (adjacent as defined by `adj`)
+  !! from its base cells, which are themselves grown by `base_layers` layers
+  !! (`base_layers<0` selects the default `base_layers=layers`).
+  !---------------------------------------------------------------------------------
+  SUBROUTINE cell_ovl_build(self,mat,u,layers,adj,base_layers,dofs)
+    IMPORT oft_cell_overlap_builder, oft_matrix, oft_vector, oft_overlap_dofs, i4
+    CLASS(oft_cell_overlap_builder), INTENT(inout) :: self !< Builder object
+    CLASS(oft_matrix), INTENT(inout) :: mat !< Matrix defining the row maps
+    CLASS(oft_vector), INTENT(inout) :: u !< Row-space vector (seam information)
+    INTEGER(i4), INTENT(in) :: layers !< Number of layers of cells to grow by
+    INTEGER(i4), INTENT(in) :: adj !< Cell adjacency (`OFT_CELL_ADJ_*`)
+    INTEGER(i4), INTENT(in) :: base_layers !< Number of layers used to grow the base cells (<0 for default)
+    TYPE(oft_overlap_dofs), INTENT(inout) :: dofs !< Resulting DoF sets
+  END SUBROUTINE cell_ovl_build
+  !---------------------------------------------------------------------------------
+  !> Number of blocks on this process
+  !---------------------------------------------------------------------------------
+  FUNCTION cell_ovl_nblocks(self) RESULT(nb)
+    IMPORT oft_cell_overlap_builder, i4
+    CLASS(oft_cell_overlap_builder), INTENT(inout) :: self !< Builder object
+    INTEGER(i4) :: nb !< Number of blocks
+  END FUNCTION cell_ovl_nblocks
+END INTERFACE
 !--- Real interfaces
 ABSTRACT INTERFACE
   !---------------------------------------------------------------------------------
@@ -916,8 +987,115 @@ ABSTRACT INTERFACE
   END SUBROUTINE oft_veccreate_proto
 END INTERFACE
 !---Declare public entities
-public vector_extrapolate
+PUBLIC vector_extrapolate, overlap_dofs_delete, overlap_dofs_split_fields
 contains
+!---------------------------------------------------------------------------------
+!> Release resources of a cell overlap builder (default: nothing to do)
+!---------------------------------------------------------------------------------
+SUBROUTINE cell_ovl_delete(self)
+CLASS(oft_cell_overlap_builder), INTENT(inout) :: self !< Builder object
+END SUBROUTINE cell_ovl_delete
+!---------------------------------------------------------------------------------
+!> Delete a set of overlapping DoFs and reset its counts
+!---------------------------------------------------------------------------------
+SUBROUTINE overlap_dofs_delete(self)
+TYPE(oft_overlap_dofs), INTENT(inout) :: self !< DoF sets to delete
+INTEGER(i4) :: i
+IF(ALLOCATED(self%blk))THEN
+  DO i=1,SIZE(self%blk)
+    IF(ASSOCIATED(self%blk(i)%v))DEALLOCATE(self%blk(i)%v)
+    self%blk(i)%n=0
+  END DO
+  DEALLOCATE(self%blk)
+END IF
+IF(ALLOCATED(self%asg))THEN
+  DO i=1,SIZE(self%asg)
+    IF(ASSOCIATED(self%asg(i)%v))DEALLOCATE(self%asg(i)%v)
+    self%asg(i)%n=0
+  END DO
+  DEALLOCATE(self%asg)
+END IF
+IF(ALLOCATED(self%gdof))DEALLOCATE(self%gdof)
+IF(ALLOCATED(self%odof))DEALLOCATE(self%odof)
+self%n=0
+self%nblocks=0
+END SUBROUTINE overlap_dofs_delete
+!---------------------------------------------------------------------------------
+!> Split each block of a set of overlapping DoFs by field group
+!!
+!! Block `b` of `self` is replaced by `ngroups` blocks, where block `(b-1)*ngroups+g`
+!! holds the DoFs of block `b` (and of its assigned DoFs) that belong to a field `f`
+!! with `fgroup(f)==g`. The field of each union DoF is found from its global row id,
+!! as global rows are numbered field by field (`i_map(f)%offsetg`). The union, its
+!! owners and the order of the DoFs within each block are unchanged, and as every DoF
+!! is in exactly one field each assigned DoF stays assigned to exactly one block.
+!! Blocks with no DoF of a group are empty.
+!---------------------------------------------------------------------------------
+SUBROUTINE overlap_dofs_split_fields(self,i_map,ngroups,fgroup)
+TYPE(oft_overlap_dofs), INTENT(inout) :: self !< DoF sets to split
+TYPE(oft_map), INTENT(in) :: i_map(:) !< Row maps of the matrix, one per field [nfields]
+INTEGER(i4), INTENT(in) :: ngroups !< Number of field groups
+INTEGER(i4), INTENT(in) :: fgroup(:) !< Group of each field, in 1..ngroups [nfields]
+INTEGER(i4) :: i,f,nf,nb
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: dgroup
+TYPE(oft_1d_int), ALLOCATABLE, DIMENSION(:) :: blk,asg
+nf=SIZE(i_map)
+IF(ngroups<1)CALL oft_abort('Invalid number of field groups','overlap_dofs_split_fields',__FILE__)
+IF(nf<1)CALL oft_abort('No row maps','overlap_dofs_split_fields',__FILE__)
+IF(SIZE(fgroup)<nf)CALL oft_abort('Missing field groups','overlap_dofs_split_fields',__FILE__)
+IF(ANY(fgroup(1:nf)<1).OR.ANY(fgroup(1:nf)>ngroups))CALL oft_abort('Invalid field group', &
+  'overlap_dofs_split_fields',__FILE__)
+!---Group of each union DoF (union sorted by global id, fields numbered in order)
+ALLOCATE(dgroup(MAX(1,self%n)))
+f=1
+DO i=1,self%n
+  DO WHILE(self%gdof(i)>i_map(f)%offsetg+i_map(f)%ng)
+    f=f+1
+    IF(f>nf)CALL oft_abort('Union DoF outside the row maps','overlap_dofs_split_fields',__FILE__)
+  END DO
+  IF(self%gdof(i)<=i_map(f)%offsetg)CALL oft_abort('Union DoF outside the row maps', &
+    'overlap_dofs_split_fields',__FILE__)
+  dgroup(i)=fgroup(f)
+END DO
+!---Split block and assigned DoF lists
+nb=self%nblocks
+ALLOCATE(blk(nb*ngroups),asg(nb*ngroups))
+DO i=1,nb
+  CALL split_list(self%blk(i),blk((i-1)*ngroups+1:i*ngroups))
+  CALL split_list(self%asg(i),asg((i-1)*ngroups+1:i*ngroups))
+  IF(ASSOCIATED(self%blk(i)%v))DEALLOCATE(self%blk(i)%v)
+  IF(ASSOCIATED(self%asg(i)%v))DEALLOCATE(self%asg(i)%v)
+END DO
+DEALLOCATE(dgroup)
+CALL MOVE_ALLOC(blk,self%blk)
+CALL MOVE_ALLOC(asg,self%asg)
+self%nblocks=nb*ngroups
+CONTAINS
+!---------------------------------------------------------------------------------
+!> Split one list of union positions by group (order kept)
+!---------------------------------------------------------------------------------
+SUBROUTINE split_list(full,parts)
+TYPE(oft_1d_int), INTENT(in) :: full !< List of union positions
+TYPE(oft_1d_int), INTENT(inout) :: parts(:) !< Lists of each group [ngroups]
+INTEGER(i4) :: j,g
+DO g=1,ngroups
+  parts(g)%n=0
+END DO
+DO j=1,full%n
+  g=dgroup(full%v(j))
+  parts(g)%n=parts(g)%n+1
+END DO
+DO g=1,ngroups
+  ALLOCATE(parts(g)%v(parts(g)%n))
+  parts(g)%n=0
+END DO
+DO j=1,full%n
+  g=dgroup(full%v(j))
+  parts(g)%n=parts(g)%n+1
+  parts(g)%v(parts(g)%n)=full%v(j)
+END DO
+END SUBROUTINE split_list
+END SUBROUTINE overlap_dofs_split_fields
 !---------------------------------------------------------------------------------
 !> Borrow the local values (or a block of them) of a vector
 !!
@@ -1261,6 +1439,7 @@ end subroutine matrix_applyt_cvec
 subroutine matrix_delete(self)
 class(oft_matrix), intent(inout) :: self
 call oft_warn('Finalizing general real matrix, this may indicate an error.')
+NULLIFY(self%cell_ovl)
 end subroutine matrix_delete
 !---------------------------------------------------------------------------------
 !> Save matrix

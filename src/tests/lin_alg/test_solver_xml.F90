@@ -24,20 +24,32 @@ USE multigrid_build, ONLY: multigrid_construct
 !
 USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr
 USE oft_solver_base, ONLY: oft_solver
-USE oft_solver_utils, ONLY: create_solver_xml
+USE oft_solver_utils, ONLY: create_solver_xml, create_petsc_solver
+#ifdef HAVE_PETSC
+USE oft_petsc_solvers, ONLY: oft_petsc_direct_solver
+#endif
 !
 USE fem_base, ONLY: oft_ml_fem_type
 USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: lag_setup_interp, lag_mloptions, &
   oft_lag_zerob, df_lop, nu_lop, oft_lag_getlop, oft_lag_getmop, lag_getlop_pre
+USE fem_cell_overlap, ONLY: oft_fem_cell_overlap, fem_cell_overlap_create
 IMPLICIT NONE
 INTEGER(i4), PARAMETER :: order=4
 INTEGER(i4) :: io_unit,ierr
-TYPE(multigrid_mesh) :: mg_mesh
+INTEGER(i4) :: cell_parts=0
+LOGICAL :: direct_ilu=.FALSE.
+TYPE(oft_fem_cell_overlap), TARGET :: cbld
+NAMELIST/test_solver_xml_options/cell_parts,direct_ilu
+TYPE(multigrid_mesh), TARGET :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
 TYPE(oft_lag_zerob), TARGET :: lag_zerob
 !---Initialize enviroment
 CALL oft_init
+!---Number of cell overlap blocks (0: no cell overlap builder)
+OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
+READ(io_unit,test_solver_xml_options,IOSTAT=ierr)
+CLOSE(io_unit)
 !---Setup grid
 CALL multigrid_construct(mg_mesh)
 IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for CUBE only.','main',__FILE__)
@@ -73,12 +85,28 @@ CALL ML_oft_lagrange%vec_create(v)
 !---Get FE operators
 CALL oft_lag_getlop(ML_oft_lagrange%current_level,lop,'zerob')
 CALL oft_lag_getmop(ML_oft_lagrange%current_level,mop,'none')
+!---Cell overlap builder for cell mode Schwarz
+IF(cell_parts>0)THEN
+  CALL fem_cell_overlap_create(cbld,mg_mesh,ML_oft_lagrange%current_level,cell_parts)
+  lop%cell_ovl=>cbld
+END IF
 !---Setup matrix solver
-CALL xml_get_element(oft_env%xml,"solver",solver_node,ierr)
-IF(ierr==0)THEN
-  CALL create_solver_xml(linv,solver_node)
+IF(direct_ilu)THEN
+  CALL create_petsc_solver(linv,"ilu")
+#ifdef HAVE_PETSC
+  SELECT TYPE(linv)
+    TYPE IS(oft_petsc_direct_solver)
+      IF(TRIM(linv%pre_factor%package)/='petsc') &
+        CALL oft_abort('Expected PETSc ILU default package to be petsc.','test_lap',__FILE__)
+  END SELECT
+#endif
 ELSE
-  CALL oft_abort('Could not find XML node.','test_lap',__FILE__)
+  CALL xml_get_element(oft_env%xml,"solver",solver_node,ierr)
+  IF(ierr==0)THEN
+    CALL create_solver_xml(linv,solver_node)
+  ELSE
+    CALL oft_abort('Could not find XML node.','test_lap',__FILE__)
+  END IF
 END IF
 linv%A=>lop
 !---Solve

@@ -7,6 +7,44 @@ This page collects notes on building and running the Open FUSION Toolkit with sp
 platforms, and library configurations. General build instructions are maintained on the
 [GitHub wiki](https://github.com/openfusiontoolkit/OpenFUSIONToolkit/wiki).
 
+\section doc_platform_notes_omp_stack OpenMP thread stack size
+
+With OpenMP each thread has its own stack. The main thread uses the process stack, whose size is
+set by `ulimit -s`, but the other (worker) threads of a parallel region get stacks of a size set by
+the OpenMP runtime, which `ulimit -s` does not raise:
+ - Intel compilers (`libiomp5`): 4 MB by default on 64-bit systems.
+ - GCC (`libgomp`): the default thread stack size of the C library. On Linux this follows a finite
+   `ulimit -s` (eg. 8 MB), but is only 2 MB when the limit is `unlimited`, so removing the limit
+   for the main thread (as recommended for `ifx` below) shrinks the stacks of the worker threads.
+
+Code running in a parallel region can need much more than this when the compiler places array
+temporaries on the stack: `ifx` does this by default (see \ref doc_platform_notes_intel_stack), and
+`gfortran` does with `-fstack-arrays` (also enabled by `-Ofast`). OFT sets up and factors the blocks
+of the native block-Jacobi and Schwarz preconditioners in parallel regions, so temporaries of the
+size of a block can be placed on a worker stack, and large blocks (eg. few blocks per process on a
+fine mesh) can overflow it. An overflow is a segmentation fault, which with `ifx` is reported as
+`forrtl: severe (174): SIGSEGV` with `__kmp_invoke_microtask` in the traceback, and happens even
+with `ulimit -s unlimited`.
+
+The stack size of the worker threads is set with `OMP_STACKSIZE` (a size with a `K`, `M` or `G`
+suffix; a plain number is in kilobytes), which all OpenMP runtimes read. The Intel runtime also
+accepts `KMP_STACKSIZE`:
+
+~~~{.sh}
+ulimit -s unlimited
+export OMP_STACKSIZE=512M
+mpiexec -n 4 ./MUG_sph_heat oft.in oft_in.xml
+~~~
+
+Notes:
+ - The size is reserved for every worker thread of every process, but memory is only used as the
+   stack grows, so a generous value costs little.
+ - Like the stack limit, `OMP_STACKSIZE` must be set in the environment of every MPI process. Some
+   launchers do not forward environment variables to processes on other nodes by default (eg. use
+   `-x OMP_STACKSIZE` with Open MPI's `mpiexec`).
+ - Runs with a single OpenMP thread (`OMP_NUM_THREADS=1`) only use the main thread, and so only need
+   `ulimit -s`.
+
 \section doc_platform_notes_intel Intel oneAPI compilers (icx/icpx/ifx)
 
 \subsection doc_platform_notes_intel_stack Stack size limits
@@ -27,7 +65,7 @@ Notes:
    propagates it.
  - `ulimit -s` only applies to the main thread of each process. When running with multiple OpenMP
    threads, the stack size of the other threads is set separately with `OMP_STACKSIZE`
-   (eg. `export OMP_STACKSIZE=512M`).
+   (eg. `export OMP_STACKSIZE=512M`), see \ref doc_platform_notes_omp_stack.
  - Alternatively, OFT can be compiled with `-heap-arrays` added to the Fortran flags, which moves
    temporaries to the heap at some performance cost.
 
