@@ -103,7 +103,7 @@ REAL(r8), PRIVATE :: active_pt(3) = 0.d0 !< Active point for high order find_cel
 !$omp threadprivate(active_mesh,active_cell,active_pt)
 !
 PUBLIC hex_3d_grid, hex_grid_forient, hex_get_bary, hex_get_bary_gop, hex_get_bary_cgop
-PUBLIC hex_bary_pfcoords, hex_bary_efcoords, hex_bary_ecoords, hex_bary_fcoords, hex_face_dist
+PUBLIC hex_bary_pfcoords, hex_bary_efcoords, hex_bary_ecoords, hex_bary_fcoords, hex_face_dist, hex_bary_map
 CONTAINS
 !------------------------------------------------------------------------------
 !> Get the signed distance (in logical space) of a point inside each face of a hexahedron

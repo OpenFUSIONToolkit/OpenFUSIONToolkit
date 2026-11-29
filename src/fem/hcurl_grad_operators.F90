@@ -32,6 +32,7 @@ USE oft_stitching, ONLY: oft_global_stitch, seam_build_own
 USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, cell_is_curved
 USE oft_trimesh_type, ONLY: oft_trimesh
+USE oft_quadmesh_type, ONLY: oft_quadmesh
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_matrix, oft_matrix_ptr, &
   oft_graph_ptr, oft_graph, &
   OFT_ACCESS_READ, OFT_ACCESS_WRITE, OFT_ACCESS_READWRITE, OFT_ACCESS_ACCUMULATE
@@ -440,7 +441,8 @@ real(r8), intent(in) :: gop(3,4) !< Logical gradient vectors at f [3,4]
 real(r8), intent(out) :: val(:) !< Reconstructed field at f [1]
 integer(i4), allocatable :: j(:)
 integer(i4) :: jc
-real(r8) :: dop(6),g2op(6,10),Kmat(10,3)
+real(r8) :: dop(6),g2op(6,10),Kmat(10,3),grad(3)
+real(r8), allocatable :: hgrad_rop(:,:)
 DEBUG_STACK_PUSH
 !---
 IF(.NOT.ASSOCIATED(self%grad_vals))CALL oft_abort('Setup has not been called!','dinterp_apply',__FILE__)
@@ -463,11 +465,29 @@ IF(self%cache_cell(oft_tid)/=cell)THEN
 END IF
 !---Reconstruct field
 val=0.d0
+! Zero first so unused entries are well defined (hexahedral meshes only set g2op(:,1:6) and Kmat(1:6,:))
+g2op=0.d0; Kmat=0.d0
 CALL self%hcurl_rep%mesh%hessian(cell,f,g2op,Kmat)
+!---Gradient for grid curvature correction, Kmat is nonzero for curved (high-order)
+! tetrahedra and for any non-parallelepiped hexahedron (including trilinear ones)
+grad=0.d0
+IF(ANY(Kmat/=0.d0))THEN
+  ALLOCATE(hgrad_rop(3,self%hgrad_rep%nce))
+  CALL oft_h1_geval_all(self%hgrad_rep,cell,f,hgrad_rop,gop)
+  do jc=1,self%hgrad_rep%nce
+    grad=grad+self%cache_grad(jc,oft_tid)*hgrad_rop(:,jc)
+  end do
+  DEALLOCATE(hgrad_rop)
+END IF
 do jc=1,self%hgrad_rep%nce
   call oft_h1_d2eval(self%hgrad_rep,cell,jc,f,dop,g2op)
   val=val+self%cache_grad(jc,oft_tid)*(dop(1)+dop(4)+dop(6))
 end do
+!---Apply curvature correction to the Laplacian
+IF(ANY(Kmat/=0.d0))THEN
+  dop=MATMUL(g2op,MATMUL(Kmat,grad))
+  val=val-(dop(1)+dop(4)+dop(6))
+END IF
 DEBUG_STACK_POP
 end subroutine dinterp_apply
 !------------------------------------------------------------------------------
@@ -2076,6 +2096,12 @@ END SUBROUTINE hcurl_grad_getmop_pre
 !------------------------------------------------------------------------------
 !> Evaluate the jump error in a field over internal faces
 !!
+!! Supports both tetrahedral and hexahedral meshes. Quadrature points on each
+!! face are defined using the face's global vertex ordering and mapped into the
+!! logical coordinates of each neighboring cell by matching face corners. The
+!! face normal and surface area element are computed from the volume Jacobian of
+!! the first cell, so curved (high-order) cells are handled consistently.
+!!
 !! @note Currently faces on domain boundaries are skipped, this is due to the
 !! fact that evaluting the error would require communication that may be costly.
 !!
@@ -2085,12 +2111,12 @@ FUNCTION hcurl_grad_jump_error(hcurl_grad_fe,u,quad_order) RESULT(error)
 CLASS(oft_fem_comp_type), INTENT(inout) :: hcurl_grad_fe
 CLASS(oft_vector), INTENT(inout) :: u !< H(Curl) + Grad(H^1) vector field to evaluate
 INTEGER(i4), INTENT(in) :: quad_order !< Desired quadrature order for integration
-REAL(r8) :: error,reg_jump,reg_energy,goptmp(3,3)
-REAL(r8) :: gop(3,4),vol,area,val(3),f(4),norm(3)
-REAL(r8), ALLOCATABLE :: Bn(:,:),rop_curl(:,:),rop_grad(:,:)
+REAL(r8) :: error,reg_jump,reg_energy,area_fac
+REAL(r8) :: gop(3,4),vol,val(3),f(4),norm(3),s,t,wcorner(4)
+REAL(r8), ALLOCATABLE :: Bn(:,:),dA(:),fcorner(:,:,:),norms(:,:),rop_curl(:,:),rop_grad(:,:)
 REAL(r8), POINTER :: curl_vals(:),grad_vals(:)
-INTEGER(i4) :: i,j,m,cf,jc,ptmap(3)
-INTEGER(i4) :: cell(2),face(2)
+INTEGER(i4) :: i,j,k,l,m,jc,fnp,nlog,inorm
+INTEGER(i4) :: cell(2)
 INTEGER(i4), ALLOCATABLE :: j_hcurl(:),j_hgrad(:)
 TYPE(oft_quad_type) :: quad
 CLASS(oft_bmesh), POINTER :: mesh_tmp
@@ -2100,55 +2126,84 @@ CLASS(oft_h1_fem), POINTER :: grad_rep
 DEBUG_STACK_PUSH
 IF(.NOT.oft_3D_hcurl_cast(curl_rep,hcurl_grad_fe%fields(1)%fe))CALL oft_abort("Incorrect Curl FE type","hcurl_grad_jump_error",__FILE__)
 IF(.NOT.oft_3D_h1_cast(grad_rep,hcurl_grad_fe%fields(2)%fe))CALL oft_abort("Incorrect Grad FE type","hcurl_grad_jump_error",__FILE__)
-!---Set quadrature order
-ALLOCATE(oft_trimesh::mesh_tmp)
+mesh=>curl_rep%mesh
+fnp=mesh%face_np
+!---Set face quadrature rule and geometry factors
+! area_fac relates the surface area element to |grad(xi)|*J, where xi is the
+! logical coordinate that is constant on the face and J is the volume Jacobian
+! returned by mesh%jacobian (normalized such that quadrature weights sum to 1)
+SELECT CASE(mesh%type)
+  CASE(1) ! Tetrahedra (J = det/6, reference face area = 1/2)
+    ALLOCATE(oft_trimesh::mesh_tmp)
+    nlog=4
+    area_fac=3.d0
+  CASE(3) ! Hexahedra (J = det, reference face area = 1)
+    ALLOCATE(oft_quadmesh::mesh_tmp)
+    nlog=3
+    area_fac=1.d0
+  CASE DEFAULT
+    CALL oft_abort("Unsupported mesh type","hcurl_grad_jump_error",__FILE__)
+END SELECT
 CALL mesh_tmp%quad_rule(quad_order, quad)
+DEALLOCATE(mesh_tmp)
 !---
 NULLIFY(curl_vals,grad_vals)
 CALL u%get_local(curl_vals,1)
 CALL u%get_local(grad_vals,2)
 !---Evalute integral
 reg_jump=0.d0; reg_energy=0.d0
-!!$omp parallel do private(curved,goptmp,v,pt,det,bcc) reduction(+:reg_jump) reduction(+:reg_energy)
-ALLOCATE(Bn(2,quad%np))
+ALLOCATE(Bn(2,quad%np),dA(quad%np),norms(3,quad%np))
+ALLOCATE(fcorner(4,fnp,2))
 ALLOCATE(j_hcurl(curl_rep%nce),j_hgrad(grad_rep%nce))
 ALLOCATE(rop_curl(3,curl_rep%nce),rop_grad(3,grad_rep%nce))
-!---
-mesh=>curl_rep%mesh
-mesh_tmp%np=3
-mesh_tmp%nc=1
-ALLOCATE(mesh_tmp%lc(3,1),mesh_tmp%r(3,3))
-mesh_tmp%lc(:,1)=(/1,2,3/)
 DO i=1,mesh%nf
   IF(mesh%lfc(2,i)==0)CYCLE
   !---Get border cells
   cell=mesh%lfc(:,i)
+  !---Get logical coordinates of face corners (in global face ordering) in each cell
+  fcorner=0.d0
   DO j=1,2
-    !---
-    IF(j==1)THEN
-      DO jc=1,3
-        mesh_tmp%r(:,jc)=mesh%r(:,mesh%lf(jc,i))
+    DO k=1,fnp
+      DO l=1,mesh%cell_np
+        IF(mesh%lc(l,cell(j))==mesh%lf(k,i))EXIT
       END DO
-      CALL mesh_tmp%jacobian(1,quad%pts(:,1),goptmp,area)
-      CALL mesh_tmp%norm(1,quad%pts(:,1),norm)
-    ELSE
-      norm=-norm
-    END IF
-    !---
-    DO cf=1,4
-      IF(ABS(mesh%lcf(cf,cell(j)))==i)EXIT
+      IF(l>mesh%cell_np)CALL oft_abort("Face vertex not found in cell","hcurl_grad_jump_error",__FILE__)
+      CALL mesh%vlog(l,fcorner(1:nlog,k,j))
     END DO
-    ptmap=(/1,2,3/)
-    CALL orient_listn_inv(mesh%lcfo(cf,cell(j)),ptmap,3_i4)
-    !---Get curl dofs
-    call curl_rep%ncdofs(cell(j),j_hcurl) ! get curl DOFs
-    call grad_rep%ncdofs(cell(j),j_hgrad) ! get grad DOFs
-    !---Get local reconstructed operators
+  END DO
+  !---Logical coordinate that is constant on the face (normal direction) in first cell
+  inorm=0
+  DO l=1,nlog
+    IF(ALL(ABS(fcorner(l,2:fnp,1)-fcorner(l,1,1))<1.d-8))THEN
+      inorm=l
+      EXIT
+    END IF
+  END DO
+  IF(inorm==0)CALL oft_abort("Could not identify face normal","hcurl_grad_jump_error",__FILE__)
+  DO j=1,2
+    !---Get curl and grad DOFs
+    call curl_rep%ncdofs(cell(j),j_hcurl)
+    call grad_rep%ncdofs(cell(j),j_hgrad)
     DO m=1,quad%np ! Loop over quadrature points
-      !---
-      f=0.d0; f(mesh%cell_fc(:,cf))=quad%pts(ptmap,m)
+      !---Map face quadrature point to cell logical coordinates
+      IF(fnp==3)THEN
+        wcorner(1:3)=quad%pts(1:3,m)
+      ELSE
+        s=quad%pts(1,m); t=quad%pts(2,m)
+        wcorner=(/(1.d0-s)*(1.d0-t), s*(1.d0-t), s*t, (1.d0-s)*t/)
+      END IF
+      f=0.d0
+      DO k=1,fnp
+        f(1:nlog)=f(1:nlog)+wcorner(k)*fcorner(1:nlog,k,j)
+      END DO
       CALL mesh%jacobian(cell(j),f,gop,vol)
-      !---
+      !---Compute face normal and area element from first cell
+      IF(j==1)THEN
+        norm=gop(:,inorm)
+        dA(m)=area_fac*ABS(vol)*SQRT(SUM(norm**2))*quad%wts(m)
+        norms(:,m)=norm/SQRT(SUM(norm**2))
+      END IF
+      !---Reconstruct field
       val=0.d0
       CALL oft_hcurl_eval_all(curl_rep,cell(j),f,rop_curl,gop)
       CALL oft_h1_geval_all(grad_rep,cell(j),f,rop_grad,gop)
@@ -2158,18 +2213,19 @@ DO i=1,mesh%nf
       DO jc=1,grad_rep%nce
         val=val+grad_vals(j_hgrad(jc))*rop_grad(:,jc)
       END DO
-      !---
-      Bn(j,m)=DOT_PRODUCT(val,norm)
-      IF(j==2)THEN
-        reg_jump = reg_jump + (SUM(Bn(:,m))**2)*area*quad%wts(m)
-        reg_energy = reg_energy + SUM(val**2)*area*quad%wts(m)
+      !---Normal component (opposite sign on second cell gives the jump)
+      IF(j==1)THEN
+        Bn(j,m)=DOT_PRODUCT(val,norms(:,m))
+      ELSE
+        Bn(j,m)=-DOT_PRODUCT(val,norms(:,m))
+        reg_jump = reg_jump + (SUM(Bn(:,m))**2)*dA(m)
+        reg_energy = reg_energy + SUM(val**2)*dA(m)
       END IF
     END DO
   END DO
 END DO
-DEALLOCATE(Bn,j_hcurl,j_hgrad)
+DEALLOCATE(Bn,dA,norms,fcorner,j_hcurl,j_hgrad)
 DEALLOCATE(rop_curl,rop_grad)
-DEALLOCATE(mesh_tmp%lc,mesh_tmp%r)
 DEALLOCATE(curl_vals,grad_vals)
 !---Reduction over processors
 reg_jump=oft_mpi_sum(reg_jump)
@@ -2177,9 +2233,6 @@ reg_energy=oft_mpi_sum(reg_energy)
 error=SQRT(reg_jump/reg_energy)
 !---Delete quadrature object
 CALL quad%delete
-!---Delete temporary mesh
-CALL mesh_tmp%delete
-DEALLOCATE(mesh_tmp)
 DEBUG_STACK_POP
 END FUNCTION hcurl_grad_jump_error
 end module oft_hcurl_grad_operators
