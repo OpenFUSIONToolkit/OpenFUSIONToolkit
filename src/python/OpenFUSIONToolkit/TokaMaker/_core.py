@@ -4198,8 +4198,12 @@ class TokaMaker_equilibrium():
             nodes = numpy.ascontiguousarray(psi_nodes, dtype=numpy.float64)
             if nodes.ndim != 1 or nodes.shape[0] < 3:
                 raise ValueError("psi_nodes must be a 1D array of at least 3 values")
-            if (nodes[0] != 0.0) or (not numpy.all(numpy.diff(nodes) > 0.0)) or (not nodes[-1] < 1.0):
-                raise ValueError("psi_nodes must start at 0 (axis), increase strictly and end below 1 (LCFS)")
+            if nodes[0] != 0.0:
+                raise ValueError("psi_nodes[0] must be 0 (the magnetic axis)")
+            if not numpy.all(numpy.diff(nodes) > 0.0):
+                raise ValueError("psi_nodes must be strictly increasing")
+            if not nodes[-1] < 1.0:
+                raise ValueError("psi_nodes must end inside the LCFS (last node < 1)")
             npsi_nodes = nodes.shape[0]
         cfilename = self._oft_env.path2c(filename)
         error_string = self._oft_env.get_c_errorbuff()

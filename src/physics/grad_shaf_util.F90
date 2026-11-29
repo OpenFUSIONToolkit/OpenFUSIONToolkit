@@ -1017,8 +1017,10 @@ pad=psi_pad
 err_msg=""
 IF((tmode<0).OR.(tmode>2))THEN
   err_msg="theta_mode must be 0 (uniform), 1 (X-point packed) or 2 (auto)"
-ELSE IF((tmode>=1).AND.(.NOT.((amp>=0.d0).AND.(wid>0.d0).AND.(wid<=pi))))THEN
-  err_msg="X-point packing needs xpt_amp >= 0 and 0 < xpt_width <= pi"
+ELSE IF((tmode>=1).AND.(.NOT.(amp>=0.d0)))THEN
+  err_msg="X-point packing needs xpt_amp >= 0"
+ELSE IF((tmode>=1).AND.(.NOT.((wid>0.d0).AND.(wid<=pi))))THEN
+  err_msg="X-point packing needs 0 < xpt_width <= pi"
 ELSE IF((tmode==1).AND.(ntheta<3))THEN
   err_msg="X-point packing needs ntheta >= 3"
 ELSE IF(PRESENT(psi_nodes))THEN

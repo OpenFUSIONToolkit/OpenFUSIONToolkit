@@ -141,7 +141,9 @@ def ITER_ifile_theta(mygs):
     info['xpt_theta_err'] = np.max(np.abs(theta-theta_ref[None,:]))
     info['xpt_theta_monotone'] = bool(np.all(np.diff(theta,axis=1) > 0.0))
     info['xpt_periodic'] = bool(np.array_equal(ifile_x['R'][:,0],ifile_x['R'][:,-1]) and np.array_equal(ifile_x['Z'][:,0],ifile_x['Z'][:,-1]))
-    info['xpt_dtheta_ratio'] = np.max(np.diff(theta_ref))/np.min(np.diff(theta_ref))
+    # Largest to smallest angular spacing of the points written to the file (periodic interval included), smallest over surfaces
+    dtheta = np.diff(np.concatenate((theta,np.full((theta.shape[0],1),2.0*np.pi)),axis=1),axis=1)
+    info['xpt_dtheta_ratio'] = np.min(np.max(dtheta,axis=1)/np.min(dtheta,axis=1))
     # Flux grid, profiles and q do not depend on the poloidal sampling
     info['xpt_same_profiles'] = bool(all(np.array_equal(ifile_u[key],ifile_x[key]) for key in ('psi','f','p','ffp','pp','psi_bounds')))
     info['xpt_q_diff'] = np.max(np.abs(ifile_x['q']-ifile_u['q'])/np.abs(ifile_u['q']))
@@ -162,16 +164,28 @@ def ITER_ifile_theta(mygs):
     info['nodes_npsi'] = int(ifile_n['npsi'])
     info['nodes_err'] = np.max(np.abs(xn-nodes))
     info['nodes_psi_err'] = ifile_errors(mygs,'ifile_nodes.ifile')['ifile_psi_err']
-    # Invalid input is rejected
-    info['bad_input_rejected'] = []
-    for kwargs in ({'theta_sampling': 'polar'}, {'psi_nodes': [0.1, 0.5, 0.9]}, {'psi_nodes': [0.0, 0.5, 0.5, 0.9]},
-                   {'psi_nodes': [0.0, 0.5, 1.0]}, {'theta_sampling': 'xpoint', 'xpoint_width': 0.0},
-                   {'theta_sampling': 'xpoint', 'xpoint_amp': -1.0}):
+    # Invalid input is rejected with the error of the check it fails, and no file is written. Arguments checked in Python
+    # raise ValueError; the packing parameters are checked by the Fortran writer, whose message comes back as Exception.
+    # Each case is a separate check (own message), so a crash, a tracing failure or a ctypes error does not pass.
+    info['bad_input'] = []
+    for kwargs, err_type, err_text in (
+            ({'theta_sampling': 'polar'}, ValueError, 'theta_sampling must be'),
+            ({'psi_nodes': [0.0, 0.5]}, ValueError, 'at least 3 values'),
+            ({'psi_nodes': [0.1, 0.5, 0.9]}, ValueError, 'psi_nodes[0] must be 0'),
+            ({'psi_nodes': [0.0, 0.5, 0.5, 0.9]}, ValueError, 'strictly increasing'),
+            ({'psi_nodes': [0.0, 0.5, 1.0]}, ValueError, 'inside the LCFS'),
+            ({'theta_sampling': 'xpoint', 'xpoint_width': 0.0}, Exception, 'xpt_width'),
+            ({'theta_sampling': 'xpoint', 'xpoint_amp': -1.0}, Exception, 'xpt_amp')):
+        if os.path.exists('ifile_bad.ifile'):
+            os.remove('ifile_bad.ifile')
         try:
             mygs.save_ifile('ifile_bad.ifile',npsi=16,ntheta=33,**kwargs)
-            info['bad_input_rejected'].append(False)
-        except (ValueError, Exception):
-            info['bad_input_rejected'].append(True)
+            result = 'no error'
+        except Exception as e:
+            result = '{0}: {1}'.format(type(e).__name__,e)
+            if (type(e) is err_type) and (err_text in str(e)) and (not os.path.exists('ifile_bad.ifile')):
+                result = 'ok'
+        info['bad_input'].append('{0} -> {1}'.format(kwargs,result))
     return info
 
 
@@ -284,7 +298,7 @@ def test_ITER_ifile_theta(order):
     assert info['nodes_npsi'] == 22
     assert info['nodes_err'] < 1.E-12
     assert info['nodes_psi_err'] < 1.E-10
-    assert all(info['bad_input_rejected'])
+    assert all(case.endswith('-> ok') for case in info['bad_input']), info['bad_input']
 
 
 @pytest.mark.coverage
