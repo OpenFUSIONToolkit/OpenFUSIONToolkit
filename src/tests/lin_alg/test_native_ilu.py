@@ -136,10 +136,11 @@ def test_ilu_threaded(nthreads):
     '''Level-scheduled (OpenMP threaded) ILU(0) solve on a non-symmetric variant of the quadratic
     Lagrange Laplacian, run with 1, 2 and 4 threads: the schedules group rows by dependency level
     (checked against the matrix structure), the scheduled solve is used exactly when more than one
-    thread is available, and its solutions are bitwise identical to the serial solve for real and
-    complex values, with and without replaced pivots and a diagonal shift, and 2 to 4 threads.
-    Inside a parallel region the solve runs serially, patterns without a diagonal entry in every
-    row are never threaded, and the threaded ILU(0) solver matches the serial one bitwise.'''
+    thread is available, and its solutions are bitwise identical to the serial solve for real,
+    complex and single-precision (FP32) factors, with and without replaced pivots and a diagonal
+    shift, and 2 to 4 threads. Inside a parallel region the solve runs serially, patterns without a
+    diagonal entry in every row are never threaded, and the threaded ILU(0) solver matches the
+    serial one bitwise, also with single_prec.'''
     its = run_ilu(1, 5, nthreads)
     assert its is not None
 

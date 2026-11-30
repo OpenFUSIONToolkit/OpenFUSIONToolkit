@@ -26,9 +26,9 @@
 !!   ... threads.
 !! - 5: Level-scheduled (threaded) ILU(0) solve and solver on a non-symmetric variant
 !!   of the Lagrange Laplacian: schedule structure, bitwise identity with the serial
-!!   solve (real and complex, with pivot replacement and diagonal shift, for several
-!!   thread counts), the serial path inside parallel regions, and the threaded solver
-!!   against the serial one.
+!!   solve (real, complex and single precision, with pivot replacement and diagonal
+!!   shift, for several thread counts), the serial path inside parallel regions, and
+!!   the threaded solver against the serial one (double and single precision).
 !! - 6: GMRES on the Laplacian of order `order` preconditioned by Schwarz (one
 !!   subdomain per process, overlap 1) with ILU(0), with and without threading:
 !!   iteration counts and solutions must be identical; wall times of the first
@@ -908,6 +908,29 @@ IF(ierr==0)THEN
 END IF
 DEALLOCATE(fac,sfac,x0,x1)
 END SUBROUTINE compare_real
+! Single-precision version of compare_real (factors of vals/a_scale)
+SUBROUTINE compare_r4(A,dloc,vals,b,sched,ptol,shift,name,nrep,ierr)
+CLASS(oft_native_matrix), INTENT(in) :: A
+INTEGER(i4), INTENT(in) :: dloc(:)
+REAL(r8), INTENT(in) :: vals(:),b(:)
+TYPE(native_ilu_sched), INTENT(in) :: sched
+REAL(r8), INTENT(in) :: ptol,shift
+CHARACTER(LEN=*), INTENT(in) :: name
+INTEGER(i4), INTENT(out) :: nrep,ierr
+REAL(r4), ALLOCATABLE :: fac(:),sfac(:),x0(:),x1(:)
+ALLOCATE(fac(A%nnz),sfac(A%nnz),x0(A%nr),x1(A%nr))
+CALL nk_ilu0_factor(A%nr,A%kr,A%lc,dloc,vals,ptol,shift,fac,nrep,ierr,MAXVAL(ABS(vals)))
+CALL check(name//': factorization succeeded',ierr==0)
+IF(ierr==0)THEN
+  x0=REAL(b/MAXVAL(ABS(b)),r4)
+  CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x0)
+  CALL nk_ilu0_sched_values(A%nr,A%kr,dloc,fac,sched,sfac)
+  x1=REAL(b/MAXVAL(ABS(b)),r4)
+  CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x1,sched,sfac)
+  CALL check(name//': identical solution',ALL(TRANSFER(x0,0_i4,SIZE(x0))==TRANSFER(x1,0_i4,SIZE(x1))))
+END IF
+DEALLOCATE(fac,sfac,x0,x1)
+END SUBROUTINE compare_r4
 ! Complex version of compare_real
 SUBROUTINE compare_cplx(A,dloc,vals,b,sched,ptol,shift,name,nrep,ierr)
 CLASS(oft_native_matrix), INTENT(in) :: A
@@ -981,6 +1004,9 @@ DO k=1,3
   CALL compare_cplx(A,dloc,cav,cb,sched,1.d-12,0.d0,'Complex '//TRIM(tag),nrep,ierr)
   CALL compare_cplx(A,dloc,cav,cb,sched,0.9d0,0.1d0,'Complex pivots '//TRIM(tag),nrep,ierr)
   CALL check('Complex: pivots replaced',(ierr==0).AND.(nrep>0).AND.(nrep<A%nr))
+  CALL compare_r4(A,dloc,av,b,sched,1.d-12,0.d0,'FP32 '//TRIM(tag),nrep,ierr)
+  CALL compare_r4(A,dloc,av,b,sched,0.9d0,0.1d0,'FP32 pivots '//TRIM(tag),nrep,ierr)
+  CALL check('FP32: pivots replaced',(ierr==0).AND.(nrep>0).AND.(nrep<A%nr))
 END DO
 !---Other thread counts in the same run (oversubscribed if there are fewer cores)
 DO nt=2,4
@@ -988,6 +1014,7 @@ DO nt=2,4
   WRITE(tag,'(A,I0)')'threads=',nt
   CALL compare_real(A,dloc,av,b,sched,0.9d0,0.1d0,'Real '//TRIM(tag),nrep,ierr)
   CALL compare_cplx(A,dloc,cav,cb,sched,0.9d0,0.1d0,'Complex '//TRIM(tag),nrep,ierr)
+  CALL compare_r4(A,dloc,av,b,sched,0.9d0,0.1d0,'FP32 '//TRIM(tag),nrep,ierr)
 END DO
 CALL omp_set_num_threads(nthreads)
 !---Inside a parallel region (eg. block-Jacobi with several blocks) the solve runs serially
@@ -1046,6 +1073,24 @@ NULLIFY(v1,v2)
 CALL u1%get_local(v1)
 CALL u2%get_local(v2)
 CALL check('Threaded solver: identical solution',same_r(v1,v2))
+DEALLOCATE(v1,v2)
+!---Same with single-precision factors
+CALL ilu1%delete; CALL ilu2%delete
+ilu1%A=>lop
+ilu2%A=>lop
+ilu1%single_prec=.TRUE.
+ilu2%single_prec=.TRUE.
+CALL ilu1%apply(u1,g)
+CALL ilu2%apply(u2,g)
+CALL check('Threaded FP32 solver: schedule used iff threads>1', &
+  ALLOCATED(ilu1%native_struct%sfac_r4).EQV.(nthreads>1))
+CALL check('Serial FP32 solver: no schedule',.NOT.ALLOCATED(ilu2%native_struct%sfac_r4))
+CALL ilu1%update
+CALL ilu1%apply(u1,g)
+NULLIFY(v1,v2)
+CALL u1%get_local(v1)
+CALL u2%get_local(v2)
+CALL check('Threaded FP32 solver: identical solution',same_r(v1,v2))
 DEALLOCATE(v1,v2)
 psched%use_solve=.FALSE.
 CALL ilu1%delete; CALL ilu2%delete
