@@ -26,6 +26,7 @@
  mm=2                      ! Poloidal mode number of perturbation
  nn=1                      ! Axial mode number of perturbation
  db=1.E-5                  ! Perturbation amplitude [T]
+ escale=4.E-6              ! Perturbation energy maintained by rescaling each step [J] (<= 0 to disable)
  eta_vac=1.E4              ! Vacuum resistivity enhancement factor
  vac_start=0.005           ! Start of vacuum resistivity ramp outside plasma [m]
  vac_width=0.01            ! Width of vacuum resistivity ramp [m]

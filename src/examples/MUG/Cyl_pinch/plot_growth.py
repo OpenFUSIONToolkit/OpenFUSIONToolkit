@@ -7,7 +7,9 @@
 # MUG_cyl_pinch run and compare it to the flat-current model.
 #
 # The growth rate is fit to the kinetic energy, which grows as exp(2*gamma*t),
-# over the last part of the run (after the initial transient has decayed). The
+# over the last part of the run (after the initial transient has decayed). If the
+# run used energy rescaling (escale), the unscaled energies are first
+# reconstructed from the ratio of the recorded total energy to escale. The
 # reference growth rate and Alfven time are read from the first line of the
 # equilibrium file written by create_eq.py, unless given on the command line.
 #
@@ -15,6 +17,7 @@
 #------------------------------------------------------------------------------
 import argparse
 import numpy as np
+from scipy.constants import mu_0
 import matplotlib.pyplot as plt
 from OpenFUSIONToolkit.io import histfile
 
@@ -42,6 +45,17 @@ hist = histfile(args.hist_file)
 time = np.asarray(hist['time'])
 ven = np.asarray(hist['ven'])
 men = np.asarray(hist['men'])
+# Undo energy rescaling: each step starts from total energy E0, so the growth over
+# a step is the ratio of the total energy recorded at the next step to E0
+E0 = None
+for line in hist.header:
+    if line.strip('# ').startswith('E0 ='):
+        E0 = float(line.split('=')[1])
+if E0 is not None:
+    etot = ven + men/mu_0
+    unscaled = etot[0]*np.cumprod(np.concatenate(([1.0], etot[1:]/E0)))
+    ven = ven*unscaled/etot
+    men = men*unscaled/etot
 # Drop samples before the first solve (zero kinetic energy)
 valid = ven > 0.0
 time, ven, men = time[valid], ven[valid], men[valid]

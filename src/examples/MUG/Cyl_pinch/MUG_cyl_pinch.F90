@@ -302,10 +302,11 @@ INTEGER(i4) :: mm = 2
 INTEGER(i4) :: nn = 1
 REAL(r8) :: a = 0.1d0
 REAL(r8) :: db = 1.d-5
+REAL(r8) :: escale = -1.d0
 LOGICAL :: pm = .FALSE.
 LOGICAL :: plot_run = .FALSE.
 CHARACTER(LEN=80) :: eq_file = 'none'
-NAMELIST/cyl_pinch_options/order,minlev,mm,nn,a,db,eq_file,eta_vac,vac_start,vac_width,plot_run,pm
+NAMELIST/cyl_pinch_options/order,minlev,mm,nn,a,db,escale,eq_file,eta_vac,vac_start,vac_width,plot_run,pm
 !!\subsection doc_mug_cyl_kink_code_setup OFT Initialization
 !! See \ref doc_api_ex1 for a detailed description of calls in this section.
 CALL oft_init
@@ -486,6 +487,12 @@ DEALLOCATE(minv)
 !! and the vacuum field to diffuse rapidly compared to the growth time of the mode. Outside this layer, mesh
 !! region 2 is treated as a solid region (see \ref doc_mug_cyl_kink_input_solver), where no flow is allowed and
 !! the same enhanced resistivity is applied.
+!!
+!! If `escale` is positive, it is passed to \ref xmhd::xmhd_lin_run "xmhd_lin_run", which rescales the perturbation
+!! at the start of each time step so its total (kinetic plus magnetic) energy is equal to `escale`. This keeps the
+!! magnitude of the solution fixed as the mode grows, so the linear systems solved at each step stay similar
+!! in scale over long runs, which is important when using iterative solvers. The value used here (\f$ 4 \times 10^{-6} \f$ J) is close to
+!! the energy of the initial perturbation, so the field magnitude remains similar to `db`.
 CALL xmhd_ML_vlagrange%vec_create(ic_fields%V)
 CALL xmhd_ML_vlagrange%vec_create(pert_fields%V)
 CALL xmhd_ML_lagrange%vec_create(pert_fields%Ne)
@@ -494,7 +501,11 @@ xmhd_minlev=minlev
 xmhd_taxis=3
 res_shaping=>vac_diff_shape
 oft_env%pm=pm
-CALL xmhd_lin_run(ic_fields,pert_fields)
+IF(escale>0.d0)THEN
+  CALL xmhd_lin_run(ic_fields,pert_fields,escale=escale)
+ELSE
+  CALL xmhd_lin_run(ic_fields,pert_fields)
+END IF
 !---Finalize enviroment
 CALL oft_finalize
 END PROGRAM MUG_cyl_pinch
@@ -562,7 +573,9 @@ END PROGRAM MUG_cyl_pinch
 !!\subsection doc_mug_cyl_kink_post_growth Growth rate
 !!
 !! During the simulation the evolution of some global quantities, including the kinetic and perturbed magnetic energies,
-!! is written to the history file `xmhd.hist`. The python script `plot_growth.py` reads this file, fits the growth rate
+!! is written to the history file `xmhd.hist`. With energy rescaling (`escale`), the recorded energies remain close to
+!! `escale` and the growth over each step is given by the ratio of the recorded total energy to `escale`. The python
+!! script `plot_growth.py` reads this file, reconstructs the unscaled energies from these ratios, fits the growth rate
 !! of the kinetic energy (\f$ E_K \propto e^{2 \gamma t} \f$) over the second half of the simulation and compares it to the
 !! growth rate from the flat-current model.
 !!
@@ -576,7 +589,7 @@ END PROGRAM MUG_cyl_pinch
 !! flat-current model, most notably a resistive, finite-density vacuum region in place of a true vacuum (increasing the vacuum density
 !! from 1% to 5% of the plasma density reduces the growth rate by approximately 8%), a smoothed current edge and finite aspect ratio.
 !!
-!! \image html MUG_cyl_kink_ex-Growth.png "Time evolution of kinetic and perturbed magnetic energy (top) and instantaneous growth rate (bottom), compared to the flat-current model."
+!! \image html MUG_cyl_kink_ex-Growth.png "Time evolution of kinetic and perturbed magnetic energy, reconstructed from the rescaled history (top), and instantaneous growth rate (bottom), compared to the flat-current model."
 !!
 !!\subsection doc_mug_cyl_kink_post_plot Creating plot files
 !!
