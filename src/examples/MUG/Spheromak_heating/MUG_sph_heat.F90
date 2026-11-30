@@ -80,7 +80,7 @@ REAL(r8) :: n0 = 1.d19
 REAL(r8) :: t0 = 6.d0
 LOGICAL :: plot_run=.FALSE.
 LOGICAL :: pm=.FALSE.
-NAMELIST/sph_heat_options/order,b0_scale,n0,t0,plot_run,pm
+NAMELIST/sph_heat_options/order,minlev,b0_scale,n0,t0,plot_run,pm
 !!\subsection doc_mug_sph_ex2_code_setup OFT Initialization
 !! See \ref doc_api_ex1 for a detailed description of calls in this section.
 CALL oft_init
@@ -92,7 +92,8 @@ CLOSE(io_unit)
 ! Setup grid
 !------------------------------------------------------------------------------
 CALL multigrid_construct(mg_mesh,[2.d0,0.d0,0.d0])
-IF((minlev<mg_mesh%mgdim).AND.(minlev/=-1))CALL oft_abort("Only polynomial MG currently supported for xMHD","main",__FILE__)
+IF((minlev/=-1).AND.(oft_env%nprocs>1).AND.(minlev<=mg_mesh%nbase))CALL oft_abort( &
+  "Base transfer not supported for xMHD (minlev must be > nbase with MPI)","main",__FILE__)
 !------------------------------------------------------------------------------
 ! Build FE structures
 !------------------------------------------------------------------------------
@@ -147,8 +148,10 @@ linv%A=>lop
 linv%its=-2
 !---Setup Preconditioner
 CALL create_bjacobi_pre(linv%pre,-1)
-DEALLOCATE(linv%pre%pre)
-CALL create_ilu_pre(linv%pre%pre)
+IF(ASSOCIATED(linv%pre%pre))THEN ! Native only (PETSc block-Jacobi uses its own sub-solver)
+  DEALLOCATE(linv%pre%pre)
+  CALL create_ilu_pre(linv%pre%pre)
+END IF
 CALL divout%setup(xmhd_ML_hcurl_grad,'grnd',solver=linv)
 divout%keep_boundary=.TRUE.
 !------------------------------------------------------------------------------
@@ -160,8 +163,10 @@ CALL ic_fields%B%restore_local(tmp,1)
 CALL divout%apply(ic_fields%B)
 NULLIFY(divout%solver)
 CALL divout%delete()
-CALL linv%pre%pre%delete()
-DEALLOCATE(linv%pre%pre)
+IF(ASSOCIATED(linv%pre%pre))THEN
+  CALL linv%pre%pre%delete()
+  DEALLOCATE(linv%pre%pre)
+END IF
 CALL linv%pre%delete()
 DEALLOCATE(linv%pre)
 CALL linv%delete()

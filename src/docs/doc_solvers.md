@@ -46,17 +46,18 @@ as a sub-solver to Block Jacobi). This option has no effect in serial runs or fo
 Distributed factorization with `strumpack` requires STRUMPACK built with MPI support (`--strumpack_mpi=1`
 with `build_libs.py`), in which case the STRUMPACK options below also apply.
 
-**XML Spec:** `<solver type="lu">`
+**XML Spec:** `<solver type="lu">` (or `<solver type="ilu">` for ILU(0))
 
 | Group      | Description | Type      | List |
 |------------|-------------|-----------|------|
-| `package`  | Solver package to use: native {super, superd, umfpack, mumps, mkl, lapack, strumpack}, PETSc {petsc, super, superd, umfpack, mumps} | str | No |
+| `package`  | Solver package to use: native {super, superd, umfpack, mumps, mkl, lapack, strumpack}, PETSc {petsc, super, superd, umfpack, mumps}. Native default: first available of mkl, strumpack, umfpack, mumps, super, superd; PETSc default: first available of mumps, super, superd, umfpack, petsc for `lu`, and `petsc` for `ilu` | str | No |
 
 Native only options
 
-| Group      | Description | Type      | List |
-|------------|-------------|-----------|------|
+| Group         | Description | Type      | List |
+|---------------|-------------|-----------|------|
 | `distributed` | Factor full distributed system across all MPI tasks (`superd`, `mumps`, and `strumpack` only) | bool | No |
+| `single_prec` | Factor and solve in single precision (FP32) with FP64 conversion (`lapack`, `super`, and `superd` when built with single precision; also supported for native `<solver type="ilu">` / `<pre type="ilu">` with `<package>native</package>`) | bool | No |
 
 Native STRUMPACK options, in a `<strumpack>` group (values of `-1` or omitted use the STRUMPACK defaults)
 
@@ -77,12 +78,6 @@ last full factorization (local and distributed solves). STRUMPACK only pivots wi
 changes in matrix values the solution can be inaccurate unless a full factorization is requested
 (`update(.TRUE.)`, as for a change in the non-zero pattern), even though the pattern has not changed.
 
-PETSc only options
-
-| Group      | Description | Type      | List |
-|------------|-------------|-----------|------|
-| `type`     | Inverse type {lu, ilu} | str | No |
-
 \subsection doc_solvers_basic_bjacobi Block Jacobi
 
 This method is supported through both the native and PETSc backends through
@@ -93,21 +88,81 @@ This method is supported through both the native and PETSc backends through
 
 | Group      | Description | Type      | List |
 |------------|-------------|-----------|------|
-| `nlocal`   | Number of local blocks (-1 for field based) | int | Yes |
-| `groups`   | Group index for each field in multi-field vector [n] | int | Yes |
+| `nlocal`   | Number of local blocks (-1 for field based, `-n` for `n` field groups; empty groups are skipped) | int | Yes |
+| `groups`   | Group index for each field in multi-field vector [n], in `1..-nlocal` and required for every field with `nlocal<-1` (native) | int | Yes |
 | `boverlap` | Overlap boundary rows (native only) | bool | false |
 
 \subsection doc_solvers_basic_schwarz Additive Schwarz
 
-This method is currently only supported with the PETSc backend through
-\ref oft_petsc_solvers::oft_petsc_asprecond "oft_petsc_asprecond" as a preconditioner.
+This method is provided as a preconditioner through both the native and PETSc backends through
+\ref oft_native_solvers::oft_schwarz_precond "oft_schwarz_precond" and
+\ref oft_petsc_solvers::oft_petsc_asprecond "oft_petsc_asprecond". Subdomains are grown from a
+non-overlapping partition by `overlap` layers and solved with the sub-solver given by the nested
+`solver` (or `pre`) element, as for \ref doc_solvers_basic_bjacobi "Block Jacobi".
+
+In the native backend subdomains are grown in one of two modes (`overlap_mode`):
+- **Graph mode** (default): layers of the matrix graph. With `nlocal=1` each process has one
+  subdomain made of its owned rows, grown across processes (rows held only by other processes are
+  transferred). With several local blocks (`nlocal>1`, or negative for field based blocks) the
+  blocks are grown within the owned rows of each process. With `boverlap` the blocks are those of
+  block-Jacobi with `boverlap`, grown within each process. `overlap=0` is block-Jacobi with the
+  same `nlocal`, bit for bit, and restricted `overlap=1` with `nlocal>1` is block-Jacobi with
+  `loverlap`.
+- **Cell mode** (`<overlap_mode>cell</overlap_mode>`): blocks are grown by `overlap` layers of mesh
+  cells instead. Cells are adjacent if they share at least a point, an edge or a face (`adjacency`),
+  and a block contains every DoF of its cells. The cells and the number of blocks per process are
+  defined by a cell overlap builder (\ref fem_cell_overlap::oft_fem_cell_overlap
+  "oft_fem_cell_overlap") that the physics module or application attaches to the matrix
+  (`cell_ovl`; MUG attaches one to its native Jacobians on every level, with `xmhd_nparts` setting
+  the blocks); cell mode aborts if none is attached, and the builder's block count replaces a
+  positive `nlocal` (`boverlap` is not supported, and aborts). Blocks may cross process
+  boundaries for any number of blocks per process: the union of the blocks of each process is
+  assembled as one subdomain across processes, so the setup needs a fixed number of exchanges
+  whatever the overlap. With `overlap=0` the blocks are the DoFs of the core cells, which already
+  overlap at process and block interfaces.
+  Field based blocks are supported in cell mode as in graph mode: with `nlocal=-1` each block of
+  the builder is split into one block per field of the matrix, and with `nlocal=-n` (`n>1`) into
+  `n` blocks by field group, field `i` going to group `groups(i)` (every field must be given a
+  group in `1..n`; a group with no fields gives empty blocks, which are skipped). Without
+  `groups`, the default groups set on the cell overlap builder by the application are used, and
+  `n` must be their number: MUG defines three, B, V, and the density and temperatures (n, T, and
+  with their options Te and the hyper-diffusion field n2), with the hyper-resistivity current j2 in
+  the B group, so `<nlocal>-3</nlocal>` selects them. The cells, and so
+  the cross-process subdomain, are computed once and shared by all groups: block `(b,g)` holds the
+  DoFs of the cells of block `b` that belong to a field of group `g`, giving the builder's block
+  count times `n` blocks. Each DoF keeps its assigned block for the restricted combination, and the
+  partition of unity of `weighted` counts the blocks of its own group. Coupling between fields of
+  different groups inside a block is dropped, so field based blocks are cheaper to factor but
+  generally need more iterations, and even blocks covering the whole mesh are not exact (they are
+  then block-Jacobi by field group).
+
+Subdomain solutions are combined (`type`, native only):
+- `restricted` (default): each row is taken from the one subdomain (or block) it is assigned to;
+- `additive`: sum of the subdomain solutions (rows in several subdomains are counted once per
+  subdomain);
+- `weighted`: additive with partition of unity weights, where each subdomain's solution is scaled
+  on every row by one over the number of subdomains containing that row. Unlike `additive`, rows in
+  the overlap are not over-weighted.
+
+Periodic meshes are supported in both modes: the periodic images of a DoF held by one process form
+a single subdomain DoF, and blocks grow across periodic seams. Revolved periodic domains have not
+been tested with this preconditioner.
 
 **XML Spec:** `<pre type="add_schwarz">`
 
 | Group      | Description | Type      | List |
 |------------|-------------|-----------|------|
-| `nlocal`   | Number of local blocks (-1 for field based) | int | Yes |
-| `overlap`  | Overlap size | int | Yes |
+| `nlocal`   | Number of local blocks (-1 for field based, `-n` for `n` field groups; in cell mode a positive value is replaced by the builder's block count, and field based blocks split each builder block) | int | Yes |
+| `groups`   | Group index for each field in multi-field vector [n], in `1..-nlocal` and required for every field with `nlocal<-1` (except for the default groups in cell mode; native only) | int | Yes |
+| `boverlap` | Overlap boundary rows, as for block-Jacobi (native graph mode only) | bool | No |
+| `overlap`  | Number of overlap layers (native default: 1; layers of cells in cell mode) | int | Yes |
+| `type`     | Combination of subdomain solutions: `restricted` (default), `additive` or `weighted` (native only) | str | No |
+| `overlap_mode` | How subdomains are grown: `graph` (default, matrix graph) or `cell` (layers of mesh cells; native only) | str | No |
+| `adjacency` | Cell contact defining a layer in cell mode: `point` (default), `edge` or `face` (native only) | str | No |
+| `base_layers` | Layers of base mesh cells bounding the cells exchanged between processes in cell mode (default -1: equal to `overlap`, always sufficient; smaller values can truncate blocks at process boundaries and print a warning; native only) | int | Yes |
+
+The block-Jacobi option `loverlap` is not accepted for the native Schwarz preconditioner (use
+`overlap`). Values given as a list are taken per multigrid level.
 
 \section doc_solvers_krylov Krylov Solvers
 
