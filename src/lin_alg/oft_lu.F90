@@ -29,6 +29,7 @@ USE oft_base
 USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_graph, OFT_ACCESS_READ, OFT_ACCESS_WRITE
 USE oft_solver_base, ONLY: oft_solver
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_submatrix, native_matrix_cast, native_pattern_diag
+USE oft_native_kernels, ONLY: nk_ilu0_factor, nk_ilu0_solve
 IMPLICIT NONE
 #include "local.h"
 #ifdef HAVE_MUMPS
@@ -66,14 +67,25 @@ PUBLIC lapack_matinv, lapack_cholesky
 !------------------------------------------------------------------------------
 !> Native ILU(0) preconditioner information object
 !!
-!! Storage is allocatable so that copies of a solver (eg. `ALLOCATE(..., source=)` in
-!! block-Jacobi) are independent deep copies.
+!! The factorization and solve are the `nk_ilu0_factor` and `nk_ilu0_solve` kernels
+!! of @ref oft_native_kernels (derived from SPARSKIT, Y. Saad). The factors are
+!! stored in the CSR layout of the matrix (`kr`/`lc`), with the unit-diagonal L to the
+!! left of each diagonal entry, U to its right and the inverted pivot in the diagonal
+!! entry itself, in double precision (`fac`) or, with `single_prec`, in single
+!! precision (`fac_r4`, factors of the matrix divided by the solver's scale factor).
+!! The diagonal locations come from the matrix's pattern
+!! (@ref oft_native_la::native_pattern_diag "native_pattern_diag", shared by all
+!! matrices and solvers using the pattern), or from a private index for matrices
+!! without one. Owned storage is allocatable so that copies of a solver (eg.
+!! `ALLOCATE(..., source=)` in block-Jacobi) are independent deep copies.
 !------------------------------------------------------------------------------
 TYPE :: native_ilu_struc
-  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: ju !< Start of the U part of each row in `alu`/`jlu` [nr]
-  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: jlu !< Row pointer (1:nr+1) and column indices (nr+2:) of the factors [nnz+1]
-  REAL(r8), ALLOCATABLE, DIMENSION(:) :: alu !< Inverted diagonal (1:nr) and off-diagonal (nr+2:) factor values [nnz+1]
-  REAL(r4), ALLOCATABLE, DIMENSION(:) :: alu_r4 !< Single-precision factor values (`single_prec`), laid out as `alu` [nnz+1]
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: fac !< Factor values in the CSR layout of the matrix [nnz]
+  REAL(r4), ALLOCATABLE, DIMENSION(:) :: fac_r4 !< Single-precision factor values (`single_prec`), laid out as `fac` [nnz]
+  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: dloc !< Diagonal locations, for matrices without a pattern only [nr]
+  !> Diagonal locations of the matrix pattern [nr] (reference only, owned by the pattern;
+  !! valid while the solver's symbolic key matches the matrix)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: pdloc => NULL()
 END TYPE native_ilu_struc
 !------------------------------------------------------------------------------
 !> Matrix structure a factorization was set up for (symbolic setup is redone when it changes)
@@ -2507,7 +2519,7 @@ CLASS(oft_ilusolver), INTENT(inout) :: self
 CLASS(oft_vector), INTENT(inout) :: u !< Guess/Solution field
 CLASS(oft_vector), INTENT(inout) :: g !< RHS/Residual field
 !---
-INTEGER(i4) :: i,ierr,nrhs
+INTEGER(i4) :: i,j,ierr,nrhs
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: mat_vals,uvals,gvals
 REAL(r8), POINTER, DIMENSION(:) :: vtmp
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: vals
@@ -2568,12 +2580,20 @@ IF(self%update_graph.OR.(.NOT.lu_key_matches(self%sym_key,A_native)))THEN
   SELECT CASE(TRIM(self%package))
     CASE("native")
       CALL ilu_native_free(self%native_struct)
-      ALLOCATE(self%native_struct%ju(A_native%nr))
-      ALLOCATE(self%native_struct%jlu(A_native%nnz+1))
       IF(self%factor_single)THEN
-        ALLOCATE(self%native_struct%alu_r4(A_native%nnz+1))
+        ALLOCATE(self%native_struct%fac_r4(A_native%nnz))
       ELSE
-        ALLOCATE(self%native_struct%alu(A_native%nnz+1))
+        ALLOCATE(self%native_struct%fac(A_native%nnz))
+      END IF
+      IF(ASSOCIATED(A_native%pattern))THEN
+        self%native_struct%pdloc=>native_pattern_diag(A_native%pattern)
+      ELSE
+        ALLOCATE(self%native_struct%dloc(A_native%nr))
+        DO i=1,A_native%nr
+          DO j=A_native%kr(i),A_native%kr(i+1)-1
+            IF(A_native%lc(j)==i)self%native_struct%dloc(i)=j
+          END DO
+        END DO
       END IF
     CASE("mkl")
 #ifdef HAVE_MKL
@@ -2598,13 +2618,21 @@ IF(self%refactor)THEN
           self%a_scale=MAX(self%a_scale,ABS(mat_vals(i)))
         END DO
         IF(self%a_scale==0.d0)self%a_scale=1.d0
-        CALL ilu0_r4(A_native%nr,mat_vals,A_native%lc,A_native%kr,self%native_struct%alu_r4, &
-          self%native_struct%jlu,self%native_struct%ju,self%a_scale,self%pivot_tol,self%diag_shift, &
-          self%npivot_replaced,ierr)
+        IF(ASSOCIATED(self%native_struct%pdloc))THEN
+          CALL nk_ilu0_factor(A_native%nr,A_native%kr,A_native%lc,self%native_struct%pdloc,mat_vals, &
+            self%pivot_tol,self%diag_shift,self%native_struct%fac_r4,self%npivot_replaced,ierr,self%a_scale)
+        ELSE
+          CALL nk_ilu0_factor(A_native%nr,A_native%kr,A_native%lc,self%native_struct%dloc,mat_vals, &
+            self%pivot_tol,self%diag_shift,self%native_struct%fac_r4,self%npivot_replaced,ierr,self%a_scale)
+        END IF
       ELSE
-        CALL ilu0(A_native%nr,mat_vals,A_native%lc,A_native%kr,self%native_struct%alu, &
-          self%native_struct%jlu,self%native_struct%ju,self%pivot_tol,self%diag_shift, &
-          self%npivot_replaced,ierr)
+        IF(ASSOCIATED(self%native_struct%pdloc))THEN
+          CALL nk_ilu0_factor(A_native%nr,A_native%kr,A_native%lc,self%native_struct%pdloc, &
+            mat_vals,self%pivot_tol,self%diag_shift,self%native_struct%fac,self%npivot_replaced,ierr)
+        ELSE
+          CALL nk_ilu0_factor(A_native%nr,A_native%kr,A_native%lc,self%native_struct%dloc, &
+            mat_vals,self%pivot_tol,self%diag_shift,self%native_struct%fac,self%npivot_replaced,ierr)
+        END IF
       END IF
       IF(ierr/=0)THEN
         IF(ierr>0)THEN
@@ -2670,6 +2698,9 @@ END SUBROUTINE ilusolver_apply
 !------------------------------------------------------------------------------
 !> Approximate solve with existing ILU(0) factors (in place)
 !!
+!! The factors must be current for `A_native` (checked by the caller with the
+!! symbolic key). Multiple right hand sides are solved one at a time.
+!!
 !! With single-precision factors (`single_prec`) each right hand side is scaled to
 !! unit maximum magnitude and converted to FP32 for the solve, and the solution is
 !! scaled back with the matrix scale factor of the factorization.
@@ -2695,8 +2726,13 @@ SELECT CASE(TRIM(self%package))
           DO j=1,A_native%nr
             x_r4(j)=REAL(x(j,i)/b_scale,r4)
           END DO
-          CALL lusol_r4(A_native%nr,1,x_r4,self%native_struct%alu_r4,self%native_struct%jlu, &
-            self%native_struct%ju)
+          IF(ASSOCIATED(self%native_struct%pdloc))THEN
+            CALL nk_ilu0_solve(A_native%nr,A_native%kr,A_native%lc,self%native_struct%pdloc, &
+              self%native_struct%fac_r4,x_r4)
+          ELSE
+            CALL nk_ilu0_solve(A_native%nr,A_native%kr,A_native%lc,self%native_struct%dloc, &
+              self%native_struct%fac_r4,x_r4)
+          END IF
           sol_scale=b_scale/self%a_scale
           DO j=1,A_native%nr
             x(j,i)=REAL(x_r4(j),r8)*sol_scale
@@ -2709,7 +2745,15 @@ SELECT CASE(TRIM(self%package))
       END DO
       DEALLOCATE(x_r4)
     ELSE
-      CALL lusol(A_native%nr,nrhs,x,self%native_struct%alu,self%native_struct%jlu,self%native_struct%ju)
+      DO i=1,nrhs
+        IF(ASSOCIATED(self%native_struct%pdloc))THEN
+          CALL nk_ilu0_solve(A_native%nr,A_native%kr,A_native%lc,self%native_struct%pdloc, &
+            self%native_struct%fac,x(:,i))
+        ELSE
+          CALL nk_ilu0_solve(A_native%nr,A_native%kr,A_native%lc,self%native_struct%dloc, &
+            self%native_struct%fac,x(:,i))
+        END IF
+      END DO
     END IF
   CASE("mkl")
 #ifdef HAVE_MKL
@@ -2728,10 +2772,10 @@ END SUBROUTINE ilusolver_solve
 !------------------------------------------------------------------------------
 SUBROUTINE ilu_native_free(nstruct)
 TYPE(native_ilu_struc), INTENT(inout) :: nstruct !< Native ILU(0) storage
-IF(ALLOCATED(nstruct%alu))DEALLOCATE(nstruct%alu)
-IF(ALLOCATED(nstruct%alu_r4))DEALLOCATE(nstruct%alu_r4)
-IF(ALLOCATED(nstruct%jlu))DEALLOCATE(nstruct%jlu)
-IF(ALLOCATED(nstruct%ju))DEALLOCATE(nstruct%ju)
+IF(ALLOCATED(nstruct%fac))DEALLOCATE(nstruct%fac)
+IF(ALLOCATED(nstruct%fac_r4))DEALLOCATE(nstruct%fac_r4)
+IF(ALLOCATED(nstruct%dloc))DEALLOCATE(nstruct%dloc)
+NULLIFY(nstruct%pdloc)
 END SUBROUTINE ilu_native_free
 #ifdef HAVE_MKL
 !------------------------------------------------------------------------------
@@ -3094,241 +3138,4 @@ IF(oft_env%pm)THEN
   WRITE(*,*)'  Time = ',elapsed_time
 END IF
 END SUBROUTINE lapack_cholesky_real4
-!---------------------------------------------------------------------------------
-!> Native incomplete LU factorization with no fill (ILU(0))
-!!
-!! Derived from the `ilu0` routine of SPARSKIT (Y. Saad). The factors are stored in
-!! modified sparse row format: the inverted diagonal of U in `alu(1:n)`, the row
-!! pointer in `jlu(1:n+1)` and the off-diagonal entries of L (unit diagonal) and U,
-!! with their columns, from `alu(n+2)`/`jlu(n+2)`; `ju(i)` is the start of the U part
-!! of row `i`.
-!!
-!! Pivot protection: a pivot whose magnitude is below `pivot_tol` times the largest
-!! magnitude in its row of the matrix is replaced by that value, keeping its sign
-!! (positive for an exact zero). With `diag_shift` the factorization is of
-!! \f$ A + \alpha \mathrm{diag}(A) \f$.
-!!
-!! @note Requires a CSR graph with sorted column indices and a diagonal entry in every
-!! row (see @ref ilu_check_structure); `alu` and `jlu` must have `nnz+1` entries.
-!---------------------------------------------------------------------------------
-subroutine ilu0(n,a,lc,kr,alu,jlu,ju,pivot_tol,diag_shift,nreplaced,ierr)
-integer(i4), intent(in) :: n !< Size of matrix
-real(r8), contiguous, dimension(:), intent(in) :: a !< Matrix entries
-integer(i4), contiguous, dimension(:), intent(in) :: lc !< Column indices
-integer(i4), contiguous, dimension(:), intent(in) :: kr !< Row pointer
-real(r8), contiguous, dimension(:), intent(inout) :: alu !< Entries for L/U factors
-integer(i4), contiguous, dimension(:), intent(inout) :: jlu !< Column indices for alu
-integer(i4), contiguous, dimension(:), intent(inout) :: ju !< Diagonal indices for alu
-real(r8), intent(in) :: pivot_tol !< Relative small-pivot threshold (0 to only catch exact zeros)
-real(r8), intent(in) :: diag_shift !< Relative diagonal shift
-integer(i4), intent(out) :: nreplaced !< Number of pivots replaced
-integer(i4), intent(out) :: ierr !< Error flag (0: success, i>0: zero pivot in row i, i<0: non-finite pivot in row -i)
-integer(i4), allocatable, dimension(:) :: iw
-integer(i4) :: i,ii,j,jj,jcol,jf,jm,jrow,js,ju0,jw
-real(r8) :: tl,rowmax,pthresh
-!
-ju0 = n+2
-jlu(1) = ju0
-! initialize work vector to zero's
-ALLOCATE(iw(n))
-do i=1, n
-    iw(i) = 0
-end do
-!---
-ierr = 0
-nreplaced = 0
-do ii=1,n
-  js=ju0
-  rowmax=0.d0
-  !---Generating row ii of L and U
-  do j=kr(ii),kr(ii+1)-1
-    ! copy row ii of a, ja, ia into row ii of alu, jlu (L/U) matrix.
-    jcol=lc(j)
-    rowmax=MAX(rowmax,ABS(a(j)))
-    if(jcol==ii)then
-      alu(ii)=a(j)*(1.d0+diag_shift)
-      iw(jcol)=ii
-      ju(ii)=ju0
-    else
-      alu(ju0)=a(j)
-      jlu(ju0)=lc(j)
-      iw(jcol)=ju0
-      ju0=ju0+1
-    endif
-  end do
-  jlu(ii+1)=ju0
-  jf=ju0-1
-  jm=ju(ii)-1
-  !---Move up to diagonal
-  do j=js,jm
-    jrow=jlu(j)
-    tl=alu(j)*alu(jrow)
-    alu(j)=tl
-    do jj=ju(jrow),jlu(jrow+1)-1
-      jw=iw(jlu(jj))
-      if(jw/=0)alu(jw)=alu(jw)-tl*alu(jj)
-    end do
-  end do
-  !---Check pivot
-  if(.NOT.(ABS(alu(ii))<=HUGE(alu(ii))))then
-    ierr = -ii
-    exit
-  end if
-  pthresh=pivot_tol*rowmax
-  if(ABS(alu(ii))<pthresh)then
-    alu(ii)=SIGN(pthresh,alu(ii))
-    nreplaced=nreplaced+1
-  else if(alu(ii)==0.d0)then
-    ierr = ii
-    exit
-  endif
-  alu(ii)=1.d0/alu(ii)
-  !---Reset iw pointer
-  iw(ii)=0
-  do i=js,jf
-    iw(jlu(i))=0
-  end do
-end do
-DEALLOCATE(iw)
-END SUBROUTINE ilu0
-!---------------------------------------------------------------------------------
-!> Approximate solve using ILU(0) factorization produced by ilu0
-!---------------------------------------------------------------------------------
-subroutine lusol(n, nrhs, x, alu, jlu, ju)
-integer(4), intent(in) :: n !< Size of matrix
-integer(4), intent(in) :: nrhs !< Number of RHS to solve
-real(8), intent(inout) :: x(n,nrhs) !< Input: RHS, Output: Solution
-real(8), contiguous, dimension(:), intent(in) :: alu !< Entries for L/U factors
-integer(4), contiguous, dimension(:), intent(in) :: jlu !< Column indices for alu
-integer(4), contiguous, dimension(:), intent(in) :: ju !< Diagonal indices for alu
-integer(4) :: i,k
-! forward solve
-do i = 1, n
-  do k=jlu(i),ju(i)-1
-    x(i,:)=x(i,:)-alu(k)*x(jlu(k),:)
-  end do
-end do
-! backward solve
-do i=n,1,-1
-  do k=ju(i),jlu(i+1)-1
-      x(i,:)=x(i,:)-alu(k)*x(jlu(k),:)
-  end do
-  x(i,:) = alu(i)*x(i,:)
-end do
-end subroutine
-!---------------------------------------------------------------------------------
-!> Native incomplete LU factorization with no fill (ILU(0)) in single precision (FP32)
-!!
-!! Single-precision version of @ref ilu0: the matrix entries are divided by `a_scale`
-!! and converted to FP32, and the elimination is performed in FP32 in the same order.
-!! Pivot protection and the diagonal shift are as in @ref ilu0, with the row
-!! magnitudes taken from the scaled FP32 entries (the relative test does not depend
-!! on `a_scale`).
-!!
-!! @note Requires a CSR graph with sorted column indices and a diagonal entry in every
-!! row (see @ref ilu_check_structure); `alu` and `jlu` must have `nnz+1` entries.
-!---------------------------------------------------------------------------------
-SUBROUTINE ilu0_r4(n,a,lc,kr,alu,jlu,ju,a_scale,pivot_tol,diag_shift,nreplaced,ierr)
-INTEGER(i4), INTENT(in) :: n !< Size of matrix
-REAL(r8), CONTIGUOUS, DIMENSION(:), INTENT(in) :: a !< Matrix entries (FP64, scaled and cast to FP32)
-INTEGER(i4), CONTIGUOUS, DIMENSION(:), INTENT(in) :: lc !< Column indices
-INTEGER(i4), CONTIGUOUS, DIMENSION(:), INTENT(in) :: kr !< Row pointer
-REAL(r4), CONTIGUOUS, DIMENSION(:), INTENT(inout) :: alu !< Single-precision entries for L/U factors
-INTEGER(i4), CONTIGUOUS, DIMENSION(:), INTENT(inout) :: jlu !< Column indices for alu
-INTEGER(i4), CONTIGUOUS, DIMENSION(:), INTENT(inout) :: ju !< Diagonal indices for alu
-REAL(r8), INTENT(in) :: a_scale !< Positive matrix scale factor for FP32 conversion
-REAL(r8), INTENT(in) :: pivot_tol !< Relative small-pivot threshold (0 to only catch exact zeros)
-REAL(r8), INTENT(in) :: diag_shift !< Relative diagonal shift
-INTEGER(i4), INTENT(out) :: nreplaced !< Number of pivots replaced
-INTEGER(i4), INTENT(out) :: ierr !< Error flag (0: success, i>0: zero pivot in row i, i<0: non-finite pivot in row -i)
-INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: iw
-INTEGER(i4) :: i,ii,j,jj,jcol,jf,jm,jrow,js,ju0,jw
-REAL(r4) :: tl,aval
-REAL(r8) :: rowmax,pthresh
-ju0=n+2
-jlu(1)=ju0
-ALLOCATE(iw(n))
-DO i=1,n
-  iw(i)=0
-END DO
-ierr=0
-nreplaced=0
-DO ii=1,n
-  js=ju0
-  rowmax=0.d0
-  DO j=kr(ii),kr(ii+1)-1
-    jcol=lc(j)
-    aval=REAL(a(j)/a_scale,r4)
-    rowmax=MAX(rowmax,REAL(ABS(aval),r8))
-    IF(jcol==ii)THEN
-      alu(ii)=REAL(a(j)*(1.d0+diag_shift)/a_scale,r4)
-      iw(jcol)=ii
-      ju(ii)=ju0
-    ELSE
-      alu(ju0)=aval
-      jlu(ju0)=lc(j)
-      iw(jcol)=ju0
-      ju0=ju0+1
-    END IF
-  END DO
-  jlu(ii+1)=ju0
-  jf=ju0-1
-  jm=ju(ii)-1
-  DO j=js,jm
-    jrow=jlu(j)
-    tl=alu(j)*alu(jrow)
-    alu(j)=tl
-    DO jj=ju(jrow),jlu(jrow+1)-1
-      jw=iw(jlu(jj))
-      IF(jw/=0)alu(jw)=alu(jw)-tl*alu(jj)
-    END DO
-  END DO
-  !---Check pivot
-  IF(.NOT.(ABS(alu(ii))<=HUGE(alu(ii))))THEN
-    ierr=-ii
-    EXIT
-  END IF
-  pthresh=pivot_tol*rowmax
-  IF(ABS(alu(ii))<pthresh)THEN
-    alu(ii)=REAL(SIGN(pthresh,REAL(alu(ii),r8)),r4)
-    nreplaced=nreplaced+1
-  ELSE IF(alu(ii)==0.0_r4)THEN
-    ierr=ii
-    EXIT
-  END IF
-  alu(ii)=1.0_r4/alu(ii)
-  iw(ii)=0
-  DO i=js,jf
-    iw(jlu(i))=0
-  END DO
-END DO
-DEALLOCATE(iw)
-END SUBROUTINE ilu0_r4
-!---------------------------------------------------------------------------------
-!> Approximate solve using single-precision ILU(0) factorization produced by @ref ilu0_r4
-!---------------------------------------------------------------------------------
-SUBROUTINE lusol_r4(n,nrhs,x,alu,jlu,ju)
-INTEGER(i4), INTENT(in) :: n !< Size of matrix
-INTEGER(i4), INTENT(in) :: nrhs !< Number of RHS to solve
-REAL(r4), INTENT(inout) :: x(n,nrhs) !< Input: RHS, Output: Solution (FP32)
-REAL(r4), CONTIGUOUS, DIMENSION(:), INTENT(in) :: alu !< Single-precision entries for L/U factors
-INTEGER(i4), CONTIGUOUS, DIMENSION(:), INTENT(in) :: jlu !< Column indices for alu
-INTEGER(i4), CONTIGUOUS, DIMENSION(:), INTENT(in) :: ju !< Diagonal indices for alu
-INTEGER(i4) :: i,j,k
-DO j=1,nrhs
-  !---Forward solve
-  DO i=1,n
-    DO k=jlu(i),ju(i)-1
-      x(i,j)=x(i,j)-alu(k)*x(jlu(k),j)
-    END DO
-  END DO
-  !---Backward solve
-  DO i=n,1,-1
-    DO k=ju(i),jlu(i+1)-1
-      x(i,j)=x(i,j)-alu(k)*x(jlu(k),j)
-    END DO
-    x(i,j)=alu(i)*x(i,j)
-  END DO
-END DO
-END SUBROUTINE lusol_r4
 END MODULE oft_lu
