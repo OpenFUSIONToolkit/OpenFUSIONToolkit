@@ -97,12 +97,6 @@ those inputs (`reconstruct(..., start_retry_inputs=...)`); a rung without its in
 convergence criterion, the pass budget and the solver settings are the same for every rung; every rung is in the
 record (`start_retry`). `FitSettings(start_retry=False)` turns it off.
 
-**Flagged psi_N placement (on by default).** Kinetic inputs on \f$ \psi_N \f$ with a supplied
-\f$ \psi_N \to \rho_{tor,norm} \f$ table whose \f$ \rho \f$ does not increase strictly are placed by the
-reconstruction's own \f$ \psi_N \f$ instead of being refused (`assemble_kinetic_inputs(rho_map_fallback='psi_n')`);
-the profile values are not changed and the record says so (`mapping_fallback`). `rho_map_fallback=None` refuses such
-a table.
-
 **Stated assumptions.**
 - Steady state: the ohmic current is the relaxed (steady-state) response; the slice carries no current history.
   A record (`steady_state_check`, on by default) shows the unfitted steady state next to the fit on the MSE chords
@@ -142,11 +136,13 @@ Two definitions are used and always named:
   (`meta['field_orientation']`, `meta['er_corrected']`); the fit's own solve accepts only `field_orientation`
   (1, 1).
 - **Radial coordinate.** Model profiles live on \f$ \rho_{tor,norm} \f$ of the current equilibrium; kinetic inputs
-  are placed by the coordinate they carry (`kinetic.kinetics.KineticInputs` on \f$ \rho_{tor,norm} \f$,
-  `kinetic.current_model.KineticProfiles` on \f$ \hat{\psi} \f$). When the kinetic inputs carry the outboard-midplane
-  major radius of the equilibrium that produced them, the record `radial_coordinate` states how far the fitted flux
-  surfaces sit from those surfaces in real space (the largest \f$ |\Delta R| \f$ and the value at the edge); it
-  steers nothing.
+  are placed by the coordinate they carry, which the caller states (`assemble_kinetic_inputs(coordinate=...)`,
+  required, no default; `kinetic.current_model.KineticProfiles` on \f$ \hat{\psi} \f$). Profiles on \f$ \psi_N \f$
+  are used on the fit's own \f$ \psi_N \f$; profiles on \f$ \rho_{tor,norm} \f$ are placed by the fit's own
+  \f$ \rho_{tor,norm} \f$. A geometric (minor-radius) placement option is planned. When the kinetic inputs carry
+  the outboard-midplane major radius of the equilibrium that produced them, the record `radial_coordinate` states
+  how far the fitted flux surfaces sit from those surfaces in real space (the largest \f$ |\Delta R| \f$ and the
+  value at the edge); it steers nothing.
 - **Pressure frame.** TokaMaker solves with zero pressure at the boundary; the separatrix pressure is carried
   separately, and the g-file written by
   \ref OpenFUSIONToolkit.TokaMaker.reconstruction.kinetic_slice_result.save_geqdsk "save_geqdsk()" holds the full
@@ -172,7 +168,8 @@ result.record                      # every setting, default and diagnostic in ef
 
 - `measurements`: `kinetic.interfaces.MeasurementSet` (built by hand, by `kinetic.adapters.measurements_from_imas`
   from IMAS JSON, or by a machine module).
-- `kinetics`: `kinetic.kinetics.assemble_kinetic_inputs(...)` (on \f$ \rho_{tor,norm} \f$, with the checked
+- `kinetics`: `kinetic.kinetics.assemble_kinetic_inputs(...)` (on \f$ \psi_N \f$ or \f$ \rho_{tor,norm} \f$, stated
+  by the required `coordinate`; profiles on \f$ \psi_N \f$ are used on the fit's own \f$ \psi_N \f$; with the checked
   \f$ Z_{eff} \f$ source rule and the required ion-temperature coverage check `ti_coverage`: a slice whose
   \f$ T_i \f$ is not measured inside the boundary is refused unless an assumption is named) or
   `kinetic.current_model.KineticProfiles` (on \f$ \hat{\psi} \f$).

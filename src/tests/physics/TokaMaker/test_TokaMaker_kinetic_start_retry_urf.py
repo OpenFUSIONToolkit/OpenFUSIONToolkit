@@ -11,8 +11,7 @@ The fit tests use a mocked forward model (the consistent solve replaced by a sta
 solve's label), so they test the ladder's logic, not a solver.
 
 Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this
-package).  The tests of the flagged psi_N placement from the same original file are in
-test_TokaMaker_kinetic_rho_map_fallback.py.
+package).
 """
 from types import SimpleNamespace
 
