@@ -26,7 +26,10 @@ USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr
 USE oft_native_la, ONLY: oft_native_matrix, native_matrix_cast
 USE oft_la_utils, ONLY: combine_matrices
 USE oft_solver_base, ONLY: oft_solver
-USE oft_solver_utils, ONLY: create_solver_xml
+USE oft_solver_utils, ONLY: create_solver_xml, create_petsc_solver
+#ifdef HAVE_PETSC
+USE oft_petsc_solvers, ONLY: oft_petsc_direct_solver
+#endif
 !
 USE fem_base, ONLY: oft_ml_fem_type
 USE fem_composite, ONLY: oft_fem_comp_type
@@ -39,8 +42,9 @@ INTEGER(i4), PARAMETER :: order=4
 INTEGER(i4) :: io_unit,ierr
 INTEGER(i4) :: cell_parts=0
 INTEGER(i4) :: test_type=1
+LOGICAL :: direct_ilu=.FALSE.
 TYPE(oft_fem_cell_overlap), TARGET :: cbld
-NAMELIST/test_solver_xml_options/cell_parts,test_type
+NAMELIST/test_solver_xml_options/cell_parts,test_type,direct_ilu
 TYPE(multigrid_mesh), TARGET :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
 TYPE(oft_lag_zerob), TARGET :: lag_zerob
@@ -97,11 +101,22 @@ IF(cell_parts>0)THEN
   lop%cell_ovl=>cbld
 END IF
 !---Setup matrix solver
-CALL xml_get_element(oft_env%xml,"solver",solver_node,ierr)
-IF(ierr==0)THEN
-  CALL create_solver_xml(linv,solver_node)
+IF(direct_ilu)THEN
+  CALL create_petsc_solver(linv,"ilu")
+#ifdef HAVE_PETSC
+  SELECT TYPE(linv)
+    TYPE IS(oft_petsc_direct_solver)
+      IF(TRIM(linv%pre_factor%package)/='petsc') &
+        CALL oft_abort('Expected PETSc ILU default package to be petsc.','test_lap',__FILE__)
+  END SELECT
+#endif
 ELSE
-  CALL oft_abort('Could not find XML node.','test_lap',__FILE__)
+  CALL xml_get_element(oft_env%xml,"solver",solver_node,ierr)
+  IF(ierr==0)THEN
+    CALL create_solver_xml(linv,solver_node)
+  ELSE
+    CALL oft_abort('Could not find XML node.','test_lap',__FILE__)
+  END IF
 END IF
 linv%A=>lop
 !---Solve

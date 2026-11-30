@@ -46,11 +46,11 @@ as a sub-solver to Block Jacobi). This option has no effect in serial runs or fo
 Distributed factorization with `strumpack` requires STRUMPACK built with MPI support (`--strumpack_mpi=1`
 with `build_libs.py`), in which case the STRUMPACK options below also apply.
 
-**XML Spec:** `<solver type="lu">`
+**XML Spec:** `<solver type="lu">` (or `<solver type="ilu">` for ILU(0))
 
 | Group      | Description | Type      | List |
 |------------|-------------|-----------|------|
-| `package`  | Solver package to use: native {super, superd, umfpack, mumps, mkl, lapack, strumpack}, PETSc {petsc, super, superd, umfpack, mumps}. Native default: first available of mkl, strumpack, umfpack, mumps, super, superd | str | No |
+| `package`  | Solver package to use: native {super, superd, umfpack, mumps, mkl, lapack, strumpack}, PETSc {petsc, super, superd, umfpack, mumps}. Native default: first available of mkl, strumpack, umfpack, mumps, super, superd; PETSc default: first available of mumps, super, superd, umfpack, petsc for `lu`, and `petsc` for `ilu` | str | No |
 
 Native only options
 
@@ -77,12 +77,6 @@ refactorization with an unchanged non-zero pattern reuses the reordering and MC6
 last full factorization (local and distributed solves). STRUMPACK only pivots within each front, so after large
 changes in matrix values the solution can be inaccurate unless a full factorization is requested
 (`update(.TRUE.)`, as for a change in the non-zero pattern), even though the pattern has not changed.
-
-PETSc only options
-
-| Group      | Description | Type      | List |
-|------------|-------------|-----------|------|
-| `type`     | Inverse type {lu, ilu} | str | No |
 
 \subsection doc_solvers_basic_bjacobi Block Jacobi
 

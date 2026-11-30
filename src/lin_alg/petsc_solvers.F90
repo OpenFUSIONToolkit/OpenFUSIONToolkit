@@ -1811,37 +1811,32 @@ end subroutine set_solver_package
 subroutine create_lu_pc(self,pc)
 CLASS(oft_petsc_factordef), INTENT(inout) :: self !< Solver object
 TYPE(tpc), INTENT(inout) :: pc !< PETSc PC object
-INTEGER(i4) :: i,ierr
-LOGICAL :: factor_req
+INTEGER(i4) :: ierr
 DEBUG_STACK_PUSH
 !---
 SELECT CASE(TRIM(self%type))
   CASE('lu')
     CALL PCSetType(pc,PCLU,ierr)
-    factor_req=.TRUE.
   CASE('ilu')
     CALL PCSetType(pc,PCILU,ierr)
-    factor_req=.TRUE.
   CASE DEFAULT
     CALL oft_abort("Unknown sub solver.","create_lu_pc",__FILE__)
 END SELECT
 !---
-IF(factor_req)THEN
-  SELECT CASE(TRIM(self%package))
-    CASE('petsc')
-      CALL set_solver_package(pc,MATSOLVERPETSC,ierr)
-    CASE('super')
-      CALL set_solver_package(pc,MATSOLVERSUPERLU,ierr)
-    CASE('superd')
-      CALL set_solver_package(pc,MATSOLVERSUPERLU_DIST,ierr)
-    CASE('mumps')
-      CALL set_solver_package(pc,MATSOLVERMUMPS,ierr)
-    CASE('umfpack')
-      CALL set_solver_package(pc,MATSOLVERUMFPACK,ierr)
-    CASE DEFAULT
-      CALL oft_abort("Unknown solver package: "//TRIM(self%package),"create_lu_pc",__FILE__)
-  END SELECT
-END IF
+SELECT CASE(TRIM(self%package))
+  CASE('petsc')
+    CALL set_solver_package(pc,MATSOLVERPETSC,ierr)
+  CASE('super')
+    CALL set_solver_package(pc,MATSOLVERSUPERLU,ierr)
+  CASE('superd')
+    CALL set_solver_package(pc,MATSOLVERSUPERLU_DIST,ierr)
+  CASE('mumps')
+    CALL set_solver_package(pc,MATSOLVERMUMPS,ierr)
+  CASE('umfpack')
+    CALL set_solver_package(pc,MATSOLVERUMFPACK,ierr)
+  CASE DEFAULT
+    CALL oft_abort("Unknown solver package: "//TRIM(self%package),"create_lu_pc",__FILE__)
+END SELECT
 DEBUG_STACK_POP
 end subroutine create_lu_pc
 !---------------------------------------------------------------------------------
@@ -1852,41 +1847,27 @@ CLASS(oft_petsc_factordef), INTENT(inout) :: self !< Solver object
 TYPE(xml_node), INTENT(in) :: solver_node !< XML element containing solver definition
 INTEGER(i4), OPTIONAL, INTENT(in) :: level !< Level in MG hierarchy (optional)
 !---
-INTEGER(i4) :: i,ierr,nnodes,nread
-LOGICAL :: package_set
+INTEGER(i4) :: ierr
 TYPE(xml_node) :: current_node
-CHARACTER(LEN=:), ALLOCATABLE :: factor_type,factor_package
+CHARACTER(LEN=:), ALLOCATABLE :: factor_package
 DEBUG_STACK_PUSH
 !---
 CALL xml_get_element(solver_node,"type",current_node,ierr)
-IF(ierr==0)THEN
-  CALL xml_read_content(current_node,factor_type,iostat=ierr)
-  IF(ierr/=0)CALL oft_xml_abort("Error reading `type` node","lu_pc_load_xml",__FILE__)
-  IF(ALLOCATED(factor_type))THEN
-    IF(LEN_TRIM(factor_type)>0)THEN
-      IF(LEN(factor_type)>6)CALL oft_abort('Factorization type name too long','lu_pc_load_xml',__FILE__)
-      self%type=factor_type
-    END IF
-    DEALLOCATE(factor_type)
-  END IF
-END IF
+IF(ierr==0)CALL oft_xml_abort( &
+  "`type` element is no longer supported; select 'lu' or 'ilu' on the <solver> element", &
+  "lu_pc_load_xml",__FILE__)
 !---
-package_set=.FALSE.
 CALL xml_get_element(solver_node,"package",current_node,ierr)
 IF(ierr==0)THEN
   CALL xml_read_content(current_node,factor_package,iostat=ierr)
   IF(ierr/=0)CALL oft_xml_abort("Error reading `package` node","lu_pc_load_xml",__FILE__)
   IF(ALLOCATED(factor_package))THEN
     IF(LEN_TRIM(factor_package)>0)THEN
-      IF(LEN(factor_package)>6)CALL oft_abort('Factorization package name too long','lu_pc_load_xml',__FILE__)
-      self%package=factor_package
-      package_set=.TRUE.
+      IF(LEN_TRIM(factor_package)>LEN(self%package))CALL oft_abort('Factorization package name too long','lu_pc_load_xml',__FILE__)
+      self%package=TRIM(factor_package)
     END IF
     DEALLOCATE(factor_package)
   END IF
-END IF
-IF((.NOT.package_set).AND.(TRIM(self%type)=='ilu'))THEN
-  self%package='petsc'
 END IF
 DEBUG_STACK_POP
 end subroutine lu_pc_load_xml

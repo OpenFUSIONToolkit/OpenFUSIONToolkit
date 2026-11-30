@@ -1513,10 +1513,16 @@ DO i=1,nsteps
         CALL oft_xmhd_pop(un1,sub_fields)
         CALL divout%apply(sub_fields%B)
         CALL oft_xmhd_push(sub_fields,un1)
-        IF(maxextrap>1)CALL extrap_fields(1)%f%add(0.d0,1.d0,un1)
+        IF((maxextrap>1).AND.(nextrap>0))THEN
+          IF(PRESENT(escale))THEN
+            CALL extrap_fields(1)%f%add(0.d0,1.d0/de_scale,un1)
+          ELSE
+            CALL extrap_fields(1)%f%add(0.d0,1.d0,un1)
+          END IF
+        END IF
       END IF
-      IF(maxextrap>1)THEN ! Clean extrapolation history vectors that survive the shift below
-        DO j=1,maxextrap-1
+      IF((maxextrap>1).AND.(nextrap>0))THEN ! Clean extrapolation history vectors that survive the shift below
+        DO j=1,MIN(nextrap,maxextrap-1)
           IF(use_bdf2.AND.(j==1))CYCLE ! Already replaced by the cleaned un1
           CALL oft_xmhd_pop(extrap_fields(j)%f,sub_fields)
           CALL divout%apply(sub_fields%B)
@@ -1526,7 +1532,7 @@ DO i=1,nsteps
     END IF
     IF(oft_env%head_proc)CALL mytimer%tick
     !---Update extrapolation fields
-    IF(maxextrap>1)THEN
+    IF((maxextrap>1).AND.((i>1).OR.(.NOT.PRESENT(escale))))THEN
       DO j=maxextrap,2,-1
        CALL extrap_fields(j)%f%add(0.d0,1.d0,extrap_fields(j-1)%f)
        extrapt(j)=extrapt(j-1)
@@ -1564,7 +1570,7 @@ DO i=1,nsteps
     npart=mop%diag_vals(5)/mesh_vol
     temp_avg=mop%diag_vals(6)/mesh_vol
     tempe_avg=mop%diag_vals(7)/mesh_vol
-    IF(maxextrap>1)CALL vector_extrapolate(extrapt,extrap_fields,nextrap,t+dt,du)
+    IF((maxextrap>1).AND.(nextrap>0))CALL vector_extrapolate(extrapt,extrap_fields,nextrap,t+dt,du)
 !------------------------------------------------------------------------------
 ! Scale fields
 !------------------------------------------------------------------------------
