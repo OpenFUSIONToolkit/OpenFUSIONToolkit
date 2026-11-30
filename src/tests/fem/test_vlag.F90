@@ -32,12 +32,13 @@ USE oft_la_utils, ONLY: create_matrix, combine_matrices
 USE oft_solver_utils, ONLY: create_mlpre, create_cg_solver, create_diag_pre
 IMPLICIT NONE
 INTEGER(i4) :: order,ierr,io_unit,minlev
+INTEGER(i4) :: mg_minlev = -1
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange,ML_oft_blagrange
 TYPE(oft_ml_fem_comp_type), TARGET :: ML_oft_vlagrange
 TYPE(oft_vlag_zerob), TARGET :: vlag_zerob
 LOGICAL :: mg_test=.FALSE.
-NAMELIST/test_lag_options/order,mg_test
+NAMELIST/test_lag_options/order,mg_test,mg_minlev
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
@@ -51,6 +52,7 @@ IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for
 minlev=2
 IF(oft_env%nprocs>1)minlev=mg_mesh%nbase+1
 IF(mg_mesh%mesh%type==3)minlev=mg_mesh%mgmax
+IF(mg_minlev>0)minlev=mg_minlev
 CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,ML_vlag_obj=ML_oft_vlagrange,minlev=minlev)
 vlag_zerob%ML_vlag_rep=>ML_oft_vlagrange
 IF(mg_test)THEN
