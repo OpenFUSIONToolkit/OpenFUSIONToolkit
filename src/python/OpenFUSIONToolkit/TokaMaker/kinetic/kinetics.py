@@ -61,23 +61,18 @@ the ratio comes from (``assumption_detail``, recorded as given)).  An applied as
 rule, the radial range, the stated uncertainty), named in the provenance and warned about; it is never applied
 silently, and a named assumption on a covered slice is recorded and not applied.
 
-Coordinate (the working coordinate is rho_tor,norm):
+Coordinate (``coordinate``, required, no default: the coordinate the producer gave the profiles on):
 
-* profiles that carry rho_tor,norm are placed by it (``coordinate="rho_tor_norm"``);
-* profiles that carry only psi_N of ANOTHER equilibrium are mapped through that equilibrium's own
-  ``psi_N -> rho_tor,norm`` table when the caller supplies it (``psi_n_to_rho=(psi_n, rho)``,
-  recorded), and kept on psi_N otherwise (``coordinate="psi_n"``: then they are evaluated at the
-  CURRENT equilibrium's psi_N in every pass, which is recorded as "mapped through ours");
-* a flagged fallback, ON by default, for a supplied table whose rho_tor,norm does not increase strictly
-  (``rho_map_fallback="psi_n"``; None refuses such a table as before): the inputs are then
-  kept on psi_N and placed by the reconstruction's own psi_N, the second route above, for EVERY
-  point (one coordinate per input set: a mixed placement would put a jump in the placement where the
-  two routes meet).  The profile values are not changed.  ``record["mapping_fallback"]`` states the
-  setting, why it acted, the table points where rho_tor,norm does not increase (their psi_N and
-  rho), and how the input points were placed (all by the reconstruction's psi_N; the count of those
-  that the table would have placed by rho, i.e. inside the table's strictly increasing part, and of
-  those in or beyond its first non-increasing interval).  A table whose psi_N does not increase is
-  refused with or without the option.
+* ``coordinate="psi_n"``: profiles on psi_N are used on the fit's own psi_N.  They are evaluated at the
+  CURRENT equilibrium's psi_N in every pass (recorded as "psi_N kept ... (mapped through ours)").
+* ``coordinate="rho_tor_norm"``: profiles on rho_tor,norm are placed by the CURRENT equilibrium's
+  rho_tor,norm in every pass.
+* Planned: a geometric option that places the profiles by normalized outboard-midplane minor radius,
+  from the producer's midplane table (``midplane_radius``).  It is not available yet.
+
+On the checked Z_eff route the rule places its measurement points by the positions they carry
+(:class:`.zeff_sources.MeasurementPoints` ``rho`` and ``psi_N``; for inputs on rho_tor,norm also through
+``zeff_rule["psi_n"]``).  A test that needs a position the points do not carry is recorded as not evaluated.
 
 The result evaluates on any equilibrium through :meth:`KineticInputs.profiles_at` with that
 equilibrium's ``(psi_N, rho)`` pair; the current model calls it on every pass.
@@ -105,10 +100,6 @@ __all__ = ["KineticInputs", "assemble_kinetic_inputs", "zeff_from_impurity_densi
            "TI_NOT_COVERED"]
 
 #: Coordinates a kinetic table can carry.
-#: :func:`assemble_kinetic_inputs` ``rho_map_fallback``: "psi_n" (default; flagged: where a supplied table's rho does
-#: not increase strictly, the inputs are placed by the reconstruction's own psi_N; module docstring) or None (such a
-#: table is refused).  It acts only on inputs on psi_N with a ``psi_n_to_rho`` table; otherwise it has no effect.
-RHO_MAP_FALLBACKS = (None, "psi_n")
 COORDINATES = ("rho_tor_norm", "psi_n")
 #: The ``zeff_source`` value that applies the checked-source rule (module docstring).
 CHECKED = "checked"
@@ -418,11 +409,9 @@ def shift_electrons_to_separatrix_te(x, ne, te, te_sep_eV=80.0, x_sep=1.0, searc
     return ne_s, te_s, rec
 
 
-def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_imp, coordinate="rho_tor_norm",
-                            n_fast=None, n_fast_source=None, psi_n_to_rho=None,
-                            mapping_source=None, provenance=None, ni_reference=None, source="",
-                            disagreement_range=(0.0, 0.9), zeff_rule=None, midplane_radius=None, ti_coverage=None,
-                            rho_map_fallback="psi_n"):
+def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_imp, coordinate,
+                            n_fast=None, n_fast_source=None, provenance=None, ni_reference=None, source="",
+                            disagreement_range=(0.0, 0.9), zeff_rule=None, midplane_radius=None, ti_coverage=None):
     """Build :class:`KineticInputs` (module docstring).
 
     Parameters
@@ -430,6 +419,11 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
     x : array
         Radial coordinate of every input array: rho_tor,norm or psi_N (``coordinate``), strictly
         increasing, covering [0, 1] (no extrapolation is done).
+    coordinate : ``"psi_n"`` or ``"rho_tor_norm"``
+        Required, no default: the coordinate of ``x`` as the producer gave it.  ``"psi_n"``: the profiles are
+        used on the fit's own psi_N in every pass.  ``"rho_tor_norm"``: they are placed by the fit's own
+        rho_tor,norm in every pass.  There is no default because a psi_N array read as rho_tor,norm would be
+        misplaced at every radius.
     ne, te, ti : arrays on x
         [m^-3], [eV], [eV].
     zeff_candidates : dict
@@ -452,22 +446,15 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
         refused (a missing fast-ion density is never taken as zero silently).
     n_fast_source : str, optional
         Name of the fast-ion source, recorded (default: what was declared).
-    psi_n_to_rho : (psi_n, rho), optional
-        With ``coordinate="psi_n"``: the producing equilibrium's own psi_N -> rho_tor,norm table; the
-        inputs are then placed by rho (``mapping_source`` names that equilibrium).
     ni_reference : array on x, optional
         A main-ion density from the producer (e.g. a transport code's), compared, never used.
     midplane_radius : (psi_n, r_m), (psi_n, r_m, source) or (psi_n, r_m, source, rho_tor_norm), optional
         The producing equilibrium's outboard-midplane major radius [m] against its psi_N (both strictly
-        increasing, finite).  Kept on the result for the fit's radial-coordinate record (how far the fitted
-        surfaces sit from the producer's in real space); it does not enter the model.  The record says
+        increasing, finite).  Kept on the result for the fit's records: the radial-coordinate record (how far
+        the fitted surfaces sit from the producer's in real space) and the separatrix T_e record, which reads
+        the table's ``rho_tor_norm`` (the fourth element) for inputs on rho_tor,norm and its psi_N otherwise.
+        It does not enter the model.  The source defaults to "the producing equilibrium".  The records say
         "not supplied" without it.
-    rho_map_fallback : ``"psi_n"`` or None
-        Flagged fallback, ON by default (module docstring): with ``"psi_n"``, a ``psi_n_to_rho`` table whose rho does
-        not increase strictly is not refused; the inputs are placed by the reconstruction's own psi_N instead,
-        recorded in ``record["mapping_fallback"]``.  None: such a table is refused.  It acts only on inputs on psi_N
-        with a ``psi_n_to_rho`` table; otherwise it has no effect.  The Z_eff rule's point
-        positions still read the supplied table (a record of the rule's tests, not the placement).
     ti_coverage : dict
         Required (``None`` is refused): the ion-temperature coverage check of the slice (module docstring;
         :data:`TI_COVERAGE_KEYS`, :func:`ti_coverage_check`).  ``points``: the ion-temperature measurement points;
@@ -478,9 +465,8 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
         ``record["ti_coverage"]``.
     """
     if coordinate not in COORDINATES:
-        raise ValueError(f"coordinate must be one of {COORDINATES}")
-    if rho_map_fallback not in RHO_MAP_FALLBACKS:
-        raise ValueError(f"rho_map_fallback must be one of {RHO_MAP_FALLBACKS}")
+        raise ValueError(f"coordinate is required and must be one of {COORDINATES} (got {coordinate!r}): the "
+                         "coordinate of x as the producer gave it; there is no default")
     if not zeff_candidates:
         raise ValueError("give at least one Z_eff candidate")
     if CHECKED in zeff_candidates:
@@ -566,7 +552,7 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
                                         range=list(disagreement_range), coordinate=coordinate)
     rec["pairwise_disagreement"] = pairs
     if checked:
-        zeff_source = _checked_source(x, coordinate, out["ne"], nf, declared_none, z, specs, cand, psi_n_to_rho,
+        zeff_source = _checked_source(x, coordinate, out["ne"], nf, declared_none, z, specs, cand,
                                       dict(zeff_rule or {}), rec)
         rec["zeff_source"] = zeff_source
     zeff = cand[zeff_source]
@@ -611,41 +597,13 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
     prov["ni"] = "(K4) quasineutrality with fast ions"
     prov["n_fast"] = n_fast_source
     prov["pressure"] = "(K5) e (n_e T_e + (n_i + n_imp) T_i), impurity at T_i"
-    xs, coord = x, coordinate
     if coordinate == "psi_n":
-        use_table = psi_n_to_rho is not None
-        if use_table:
-            tp, tr = (np.asarray(v, dtype=float) for v in psi_n_to_rho)
-            if np.any(np.diff(tp) <= 0) or (np.any(np.diff(tr) <= 0) and rho_map_fallback is None):
-                raise ValueError("psi_n_to_rho must increase strictly in both coordinates")
-            if np.any(np.diff(tr) <= 0):
-                rec["mapping_fallback"] = _rho_map_fallback_record(x, tp, tr, rho_map_fallback, mapping_source)
-                use_table = False
-        if use_table:
-            if x[0] < tp[0] - 1e-12 or min(x[-1], 1.0) > tp[-1] + 1e-12:
-                raise ValueError("psi_n_to_rho does not cover the inputs' psi_N range inside the plasma")
-            keep = x <= min(1.0, tp[-1])
-            xs = PchipInterpolator(tp, tr, extrapolate=False)(x[keep])
-            xs[0] = max(xs[0], 0.0)
-            for k in list(out):
-                out[k] = out[k][keep]
-            zeff, nimp, ni, nf = zeff[keep], nimp[keep], ni[keep], nf[keep]
-            if np.any(np.diff(xs) <= 0):
-                raise ValueError("mapped rho is not strictly increasing")
-            coord = "rho_tor_norm"
-            rec["mapping"] = f"psi_N of {mapping_source or 'the producing equilibrium'} -> rho_tor,norm through " \
-                             "that equilibrium's own table"
-        elif psi_n_to_rho is not None:
-            rec["mapping"] = ("psi_N kept: evaluated at the reconstruction's own psi_N in every pass (mapped through "
-                              "ours) -- FLAGGED FALLBACK (rho_map_fallback='psi_n'): the supplied table's rho_tor,norm "
-                              "does not increase strictly (record['mapping_fallback'])")
-        else:
-            rec["mapping"] = "psi_N kept: evaluated at the reconstruction's own psi_N in every pass (mapped through ours)"
+        rec["mapping"] = "psi_N kept: evaluated at the reconstruction's own psi_N in every pass (mapped through ours)"
     else:
         rec["mapping"] = "native rho_tor,norm (placed by rho)"
-    if xs[0] > 1e-9 or xs[-1] < 1.0 - 1e-9:
-        raise ValueError(f"kinetic inputs must cover [0, 1] in {coord} after mapping (got [{xs[0]:.4g}, {xs[-1]:.4g}]); "
-                         "no extrapolation is done")
+    if x[0] > 1e-9 or x[-1] < 1.0 - 1e-9:
+        raise ValueError(f"kinetic inputs must cover [0, 1] in {coordinate} (got [{x[0]:.4g}, {x[-1]:.4g}]); no "
+                         "extrapolation is done")
     mid = None
     if midplane_radius is not None:
         mp, mr = (np.asarray(v, dtype=float) for v in midplane_radius[:2])
@@ -655,53 +613,22 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
         if np.any(np.diff(mp) <= 0) or np.any(np.diff(mr) <= 0) or mr[0] <= 0:
             raise ValueError("midplane_radius: psi_n and r_m must increase strictly (outboard midplane, r_m > 0)")
         mid = dict(psi_n=mp, r_m=mr, source=str(midplane_radius[2]) if len(midplane_radius) > 2 else
-                   (mapping_source or "the producing equilibrium"))
-        # the table's own rho_tor,norm (a fourth element, or from psi_n_to_rho): read only by the fit's record of
-        # T_e at the reconstruction's separatrix in real space (fit.separatrix_te_record), never by the model
-        mrho = None
+                   "the producing equilibrium")
+        # the table's own rho_tor,norm (a fourth element): read only by the fit's record of T_e at the
+        # reconstruction's separatrix in real space (fit.separatrix_te_record), never by the model
         if len(midplane_radius) > 3 and midplane_radius[3] is not None:
             mrho = np.asarray(midplane_radius[3], dtype=float)
             if mrho.shape != mp.shape or not np.all(np.isfinite(mrho)) or np.any(np.diff(mrho) <= 0):
                 raise ValueError("midplane_radius: rho_tor_norm must be finite, strictly increasing and as long as psi_n")
-        elif psi_n_to_rho is not None:
-            tp_, tr_ = (np.asarray(v, dtype=float) for v in psi_n_to_rho)
-            if mp[0] >= tp_[0] - 1e-12 and mp[-1] <= tp_[-1] + 1e-12:
-                mrho = np.interp(mp, tp_, tr_)
-        if mrho is not None:
             mid["rho_tor_norm"] = mrho
     rec["midplane_radius"] = ("not supplied" if mid is None else
                               f"supplied: {mid['source']}, {mp.size} points, psi_N {mp[0]:.4g} to {mp[-1]:.4g}")
-    return KineticInputs(coordinate=coord, x=xs, ne=out["ne"], te=out["te"], ti=out["ti"], zeff=zeff, ni=ni,
+    return KineticInputs(coordinate=coordinate, x=x, ne=out["ne"], te=out["te"], ti=out["ti"], zeff=zeff, ni=ni,
                          nimp=nimp, n_fast=nf, z_imp=z, provenance=prov, record=rec, source=source,
                          midplane_radius=mid)
 
 
-def _rho_map_fallback_record(x, tp, tr, setting, mapping_source):
-    """``record["mapping_fallback"]`` of :func:`assemble_kinetic_inputs` (``rho_map_fallback``): where the table's
-    rho_tor,norm does not increase and how the input points ``x`` (psi_N) were placed."""
-    bad = np.flatnonzero(np.diff(tr) <= 0)          # interval i: table points i -> i+1
-    first = int(bad[0])
-    psi_first = float(tp[first])                    # the table is strictly increasing in rho below this psi_N
-    inside = np.asarray(x, dtype=float) <= 1.0
-    by_rho_would = int(np.sum(inside & (np.asarray(x, dtype=float) < psi_first)))
-    return dict(
-        setting=setting, applied=True, flagged=True,
-        reason=f"the psi_N -> rho_tor,norm table of {mapping_source or 'the producing equilibrium'} does not "
-               f"increase strictly in rho ({bad.size} of {tr.size - 1} intervals)",
-        non_increasing_intervals=dict(index=[int(i) for i in bad], psi_n_lo=[float(tp[i]) for i in bad],
-                                      psi_n_hi=[float(tp[i + 1]) for i in bad],
-                                      rho_lo=[float(tr[i]) for i in bad], rho_hi=[float(tr[i + 1]) for i in bad]),
-        first_non_increasing_psi_n=psi_first,
-        placement=dict(n_points=int(inside.sum()), by_reconstruction_psi_n=int(inside.sum()), by_table_rho=0,
-                       n_would_be_by_table_rho=by_rho_would,
-                       n_in_or_beyond_non_increasing=int(inside.sum()) - by_rho_would,
-                       rule="every input point inside psi_N <= 1 is placed by the reconstruction's own psi_N (one "
-                            "coordinate per input set); 'would_be_by_table_rho' counts the points below the table's "
-                            "first non-increasing interval"),
-        data="the profile values are not changed; only their radial placement")
-
-
-def _checked_source(x, coordinate, ne, n_fast, n_fast_none, z, specs, cand, psi_n_to_rho, opts, rec):
+def _checked_source(x, coordinate, ne, n_fast, n_fast_none, z, specs, cand, opts, rec):
     """The checked-source rule on the candidates (module docstring); returns the chosen candidate's
     name and stores the rule record in ``rec["zeff_rule"]``.  Refusals raise
     :class:`.zeff_sources.ZeffSourceRefused` with the record attached."""
@@ -720,12 +647,12 @@ def _checked_source(x, coordinate, ne, n_fast, n_fast_none, z, specs, cand, psi_
             raise ValueError(f"the checked route takes at most one candidate of each kind; {kind!r}: {names}")
     imp_name = (by_kind.get("impurity_density") or [None])[0]
     line_name = (by_kind.get("zeff") or [None])[0]
-    # the rule's regions are in psi_N; its point positions in rho_tor,norm
+    # the rule's regions are in psi_N; its point positions in rho_tor,norm (on psi_N inputs: as the points carry them)
     if coordinate == "psi_n":
         psi = np.asarray(x, dtype=float)
         if opts.get("psi_n") is not None:
             raise ValueError("zeff_rule 'psi_n' is for a rho_tor_norm table; this table is on psi_N already")
-        rho_map = None if psi_n_to_rho is None else tuple(np.asarray(v, dtype=float) for v in psi_n_to_rho)
+        rho_map = None
     else:
         if opts.get("psi_n") is None:
             raise ValueError("the checked route on a rho_tor_norm table needs zeff_rule['psi_n'] (psi_N of every x, "

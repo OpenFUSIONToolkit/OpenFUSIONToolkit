@@ -6,7 +6,7 @@
 """TokaMaker tests: kinetic helper package, kinetic inputs (kinetic/kinetics.py).
 
 Quasineutrality with fast ions and the Z_eff identity, the required Z_eff source and fast-ion density,
-refusals without clipping, the psi_N -> rho_tor,norm placement and the producer's midplane table; and
+refusals without clipping, inputs on psi_N kept on psi_N and the producer's midplane table; and
 ``assemble_kinetic_inputs(..., zeff_source="checked")``: the checked-source Z_eff rule attached to
 the kinetic inputs (the rule itself is tested in ``test_TokaMaker_kinetic_zeff_sources.py``), at the
 rule's calibration thresholds (test data; the rule has no default thresholds).
@@ -42,6 +42,7 @@ PSI = np.round(np.linspace(0.0, 1.2, 121), 10)
 NE = 5e19 * (1 - 0.6 * (PSI / 1.2) ** 2) + 1e18
 TE = 3e3 * (1 - 0.9 * np.minimum(PSI, 1.0) ** 2) + 50.0
 TI = 0.9 * TE
+#: The points' rho <-> psi_N positions (each point carries both: the inputs are on psi_N, no table).
 RHO_MAP = (PSI[PSI <= 1.0], np.sqrt(PSI[PSI <= 1.0]))
 RAW_RHO = np.linspace(0.05, 0.85, 17)
 #: Ion-temperature points inside the boundary: the required coverage check passes (it is tested in
@@ -61,7 +62,7 @@ def _points_at(rho, scale=1.0, n_imp=None, t=None, kind=Z.OTHER, label="points")
     n_imp = _nimp() if n_imp is None else n_imp
     psi = np.interp(rho, RHO_MAP[1], RHO_MAP[0])
     v = scale * np.interp(psi, PSI, n_imp)
-    return Z.MeasurementPoints(value=v, sigma=0.1 * v, rho=np.asarray(rho, float),
+    return Z.MeasurementPoints(value=v, sigma=0.1 * v, rho=np.asarray(rho, float), psi_N=psi,
                                time=None if t is None else np.full(np.size(v), t), kind=kind, label=label)
 
 
@@ -87,7 +88,7 @@ def _line_spec(level=1.9, ptp=0.5, rel_sigma=0.08, sigma=True):
 
 def _build(cands, rule=None, n_fast="none", source=CHECKED, **kw):
     return assemble_kinetic_inputs(PSI, NE, TE, TI, zeff_candidates=cands, zeff_source=source, z_imp=6.0,
-                                   coordinate="psi_n", psi_n_to_rho=RHO_MAP, n_fast=n_fast,
+                                   coordinate="psi_n", n_fast=n_fast,
                                    zeff_rule=(dict(dict(slice_time=1.0, thresholds=TH), **(rule or {}))
                                               if source == CHECKED else None),
                                    **dict(dict(ti_coverage=TI_COV), **kw))
@@ -106,7 +107,7 @@ def test_a_qualified_impurity_density_is_taken():
     assert r["decision"]["source"] == Z.IMPURITY and r["decision"]["source_state"] == Z.QUALIFIED
     assert r["candidates"][Z.LINE]["state"] == Z.QUALIFIED
     assert r["candidate_names"] == {Z.IMPURITY: "cer", Z.LINE: "vb"}
-    np.testing.assert_allclose(k.zeff, 1 + 30 * _nimp()[PSI <= 1.0] / NE[PSI <= 1.0], rtol=1e-12)
+    np.testing.assert_allclose(k.zeff, 1 + 30 * _nimp() / NE, rtol=1e-12)        # on psi_N: every input point
     assert "checked-source rule" in k.provenance["zeff"] and "qualified" in k.provenance["zeff"]
     assert k.record["candidates"]["cer"]["provenance"] == "synthetic CER density"
     json.dumps(r)                       # archivable
@@ -125,7 +126,7 @@ def test_an_unverified_impurity_density_yields_to_a_qualified_line_value():
     r = k.record["zeff_rule"]
     assert r["candidates"][Z.IMPURITY]["state"] == Z.UNVERIFIED
     assert r["decision"]["rank"] == 2
-    np.testing.assert_allclose(k.zeff, _zline()[PSI <= 1.0])
+    np.testing.assert_allclose(k.zeff, _zline())
 
 
 def test_an_unverified_impurity_density_alone_is_used_labeled_and_warned():
@@ -207,11 +208,13 @@ def test_a_rho_table_needs_the_psi_n_of_its_points():
                          fit_points=Z.MeasurementPoints(value=np.interp(np.linspace(0.05, 0.95, 10), rho, nimp),
                                                         sigma=None, rho=np.linspace(0.05, 0.95, 10)))}
     with pytest.raises(ValueError, match="psi_n"):
-        assemble_kinetic_inputs(rho, ne, te, ti, zeff_candidates=cands, zeff_source=CHECKED, z_imp=6.0, n_fast="none",
+        assemble_kinetic_inputs(rho, ne, te, ti, zeff_candidates=cands, zeff_source=CHECKED, z_imp=6.0,
+                                coordinate="rho_tor_norm", n_fast="none",
                                 zeff_rule=dict(thresholds=TH), ti_coverage=TI_COV)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", Z.ZeffSourceWarning)
         k = assemble_kinetic_inputs(rho, ne, te, ti, zeff_candidates=cands, zeff_source=CHECKED, z_imp=6.0,
+                                    coordinate="rho_tor_norm",
                                     zeff_rule=dict(psi_n=psi, thresholds=TH), n_fast="none", ti_coverage=TI_COV)
     assert k.record["zeff_source"] == "cer"
     assert k.record["zeff_rule"]["candidates"][Z.IMPURITY]["tests"]["I-1"]["verdict"] == Z.PASS
@@ -219,11 +222,9 @@ def test_a_rho_table_needs_the_psi_n_of_its_points():
 
 def test_the_named_route_is_unchanged_and_refuses_rule_options():
     old = assemble_kinetic_inputs(PSI, NE, TE, TI, zeff_candidates={"vb": ("zeff", _zline())}, zeff_source="vb",
-                                  z_imp=6.0, coordinate="psi_n", psi_n_to_rho=RHO_MAP, n_fast="none",
-                                  ti_coverage=TI_COV)
+                                  z_imp=6.0, coordinate="psi_n", n_fast="none", ti_coverage=TI_COV)
     new = assemble_kinetic_inputs(PSI, NE, TE, TI, zeff_candidates={"vb": dict(kind="zeff", value=_zline())},
-                                  zeff_source="vb", z_imp=6.0, coordinate="psi_n", psi_n_to_rho=RHO_MAP, n_fast="none",
-                                  ti_coverage=TI_COV)
+                                  zeff_source="vb", z_imp=6.0, coordinate="psi_n", n_fast="none", ti_coverage=TI_COV)
     np.testing.assert_array_equal(old.zeff, new.zeff)
     np.testing.assert_array_equal(old.ni, new.ni)
     assert "zeff_rule" not in old.record
@@ -276,20 +277,24 @@ def test_quasineutrality_with_fast_ions_and_zeff_identity():
     x, ne, te, ti, nf = _kin_arrays()
     zvb = 1.8 + 0.4 * x
     k = KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates={"vb": ("zeff", zvb)}, zeff_source="vb", z_imp=6.0,
+                                   coordinate="rho_tor_norm",
                                    n_fast=nf, n_fast_source="provider", ti_coverage=TI_COV)
     np.testing.assert_allclose(k.ni + 6.0 * k.nimp + k.n_fast, ne, rtol=1e-14)                       # (K1)
     np.testing.assert_allclose((k.ni + 36.0 * k.nimp + k.n_fast) / ne, zvb, rtol=1e-13)               # (K2)
     # the fast ions are removed from the thermal ions, not from the impurity
     k0 = KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates={"vb": ("zeff", zvb)}, zeff_source="vb", z_imp=6.0,
+                                    coordinate="rho_tor_norm",
                                     n_fast="none", ti_coverage=TI_COV)
     np.testing.assert_allclose(k0.ni - k.ni, nf, rtol=1e-12)
     np.testing.assert_allclose(k0.nimp, k.nimp, rtol=1e-14)
     assert k0.provenance["n_fast"] == "declared by the caller: no fast ions"
     # a missing fast-ion density is refused, never taken as zero silently
     with pytest.raises(ValueError, match="n_fast is required"):
-        KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates={"vb": ("zeff", zvb)}, zeff_source="vb", z_imp=6.0)
+        KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates={"vb": ("zeff", zvb)}, zeff_source="vb", z_imp=6.0,
+                                   coordinate="rho_tor_norm")
     with pytest.raises(ValueError, match="declared: no fast ions"):
         KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates={"vb": ("zeff", zvb)}, zeff_source="vb", z_imp=6.0,
+                                   coordinate="rho_tor_norm",
                                    n_fast="zero")
     p = k.thermal_pressure_at(rho=x)
     np.testing.assert_allclose(p, KI.EC * (ne * te + (k.ni + k.nimp) * ti), rtol=1e-12)
@@ -302,8 +307,10 @@ def test_zeff_source_is_required_and_disagreement_recorded():
     nc = ne * 0.6 / 30.0                                   # CER-like carbon density -> Z_eff = 1.6
     cands = {"vb": ("zeff", zvb), "cer": ("impurity_density", nc)}
     with pytest.raises(ValueError, match="no\\s+default"):
-        KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates=cands, zeff_source=None, z_imp=6.0)
-    k = KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates=cands, zeff_source="cer", z_imp=6.0, n_fast="none",
+        KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates=cands, zeff_source=None, z_imp=6.0,
+                                   coordinate="rho_tor_norm")
+    k = KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates=cands, zeff_source="cer", z_imp=6.0,
+                                   coordinate="rho_tor_norm", n_fast="none",
                                    ti_coverage=TI_COV)
     np.testing.assert_allclose(k.zeff, 1.6, rtol=1e-13)
     d = k.record["pairwise_disagreement"]["cer vs vb"]
@@ -314,28 +321,39 @@ def test_kinetic_refusals_without_clipping():
     x, ne, te, ti, nf = _kin_arrays()
     with pytest.raises(ValueError, match="< 1"):
         KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates={"z": ("zeff", np.full_like(x, 0.9))},
-                                   zeff_source="z", z_imp=6.0, n_fast="none", ti_coverage=TI_COV)
+                                   zeff_source="z", z_imp=6.0,
+                                   coordinate="rho_tor_norm", n_fast="none", ti_coverage=TI_COV)
     with pytest.raises(ValueError, match="<= 0"):
         KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates={"z": ("zeff", np.full_like(x, 1.5))},
-                                   zeff_source="z", z_imp=6.0, n_fast=0.99 * ne, ti_coverage=TI_COV)
+                                   zeff_source="z", z_imp=6.0,
+                                   coordinate="rho_tor_norm", n_fast=0.99 * ne, ti_coverage=TI_COV)
     with pytest.raises(ValueError, match="cover"):
         KI.assemble_kinetic_inputs(x[:40], ne[:40], te[:40], ti[:40],
                                    zeff_candidates={"z": ("zeff", np.full(40, 1.5))}, zeff_source="z", z_imp=6.0,
+                                   coordinate="rho_tor_norm",
                                    n_fast="none", ti_coverage=TI_COV)
 
 
-def test_psi_n_inputs_mapped_through_the_producers_table_or_kept():
+def test_psi_n_inputs_are_kept_on_psi_n():
     x, ne, te, ti, nf = _kin_arrays()                      # read as psi_N of a foreign equilibrium
-    tab = (np.linspace(0, 1, 101), np.sqrt(np.linspace(0, 1, 101)) ** 1.0)       # rho = sqrt(psi_N)
     z = {"z": ("zeff", np.full_like(x, 1.5))}
     k = KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates=z, zeff_source="z", z_imp=6.0, coordinate="psi_n",
-                                   psi_n_to_rho=tab, mapping_source="the profile fit's equilibrium", n_fast="none",
-                                   ti_coverage=TI_COV)
-    assert k.coordinate == "rho_tor_norm" and "own table" in k.record["mapping"]
-    np.testing.assert_allclose(k.profiles_at(rho=np.sqrt(0.36))["ne"], np.interp(0.36, x, ne), rtol=2e-3)
-    k2 = KI.assemble_kinetic_inputs(x, ne, te, ti, zeff_candidates=z, zeff_source="z", z_imp=6.0, coordinate="psi_n",
-                                    n_fast="none", ti_coverage=TI_COV)
-    assert k2.coordinate == "psi_n" and "ours" in k2.record["mapping"]
+                                   n_fast="none", ti_coverage=TI_COV)
+    assert k.coordinate == "psi_n" and "ours" in k.record["mapping"]
+    np.testing.assert_array_equal(k.x, x)
+    np.testing.assert_array_equal(k.ne, ne)
+
+
+def test_coordinate_is_required():
+    """There is no default coordinate: a psi_N array read as rho_tor,norm would be misplaced at every radius."""
+    x, ne, te, ti, nf = _kin_arrays()
+    kw = dict(zeff_candidates={"z": ("zeff", np.full_like(x, 1.5))}, zeff_source="z", z_imp=6.0, n_fast="none",
+              ti_coverage=TI_COV)
+    with pytest.raises(TypeError, match="coordinate"):
+        KI.assemble_kinetic_inputs(x, ne, te, ti, **kw)
+    for bad in (None, "rho", "psi_N"):
+        with pytest.raises(ValueError, match="coordinate is required"):
+            KI.assemble_kinetic_inputs(x, ne, te, ti, coordinate=bad, **kw)
 
 
 # ============================================================== the producer's midplane table (a record only)
@@ -344,7 +362,7 @@ def _inputs():
     ne = 4e19 * (1.0 - 0.8 * x ** 2)
     te = 2e3 * (1.0 - 0.9 * x ** 2)
     return x, ne, te, 0.8 * te, dict(zeff_candidates={"vb": ("zeff", np.full_like(x, 1.8))}, zeff_source="vb",
-                                     z_imp=6.0, n_fast="none",
+                                     z_imp=6.0, coordinate="rho_tor_norm", n_fast="none",
                                      ti_coverage=dict(points=dict(value=[1.5e3], psi_N=[0.2]), core_psi_n_max=None))
 
 
@@ -361,8 +379,8 @@ def test_midplane_table_is_kept_and_stated_and_changes_no_profile():
     for k in ("x", "ne", "te", "ti", "zeff", "ni", "nimp", "n_fast"):
         assert np.array_equal(getattr(a, k), getattr(b, k)), k
     assert np.array_equal(a.thermal_pressure_at(rho=x), b.thermal_pressure_at(rho=x))
-    c = KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr), mapping_source="eq", **kw)
-    assert c.midplane_radius["source"] == "eq"
+    c = KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr), **kw)
+    assert c.midplane_radius["source"] == "the producing equilibrium"
 
 
 @pytest.mark.parametrize("bad", ["psi_flat", "r_down", "nan", "length"])

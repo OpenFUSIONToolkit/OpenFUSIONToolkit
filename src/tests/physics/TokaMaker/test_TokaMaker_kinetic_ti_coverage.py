@@ -167,7 +167,8 @@ def test_the_check_applies_to_a_rho_table_too():
     rho = np.linspace(0.0, 1.0, 41)
     k = KI.assemble_kinetic_inputs(rho, np.interp(rho, X, NE), np.interp(rho, X, TE), np.interp(rho, X, TI),
                                    zeff_candidates={"vb": ("zeff", np.full_like(rho, 1.8))}, zeff_source="vb",
-                                   z_imp=6.0, n_fast="none", ti_coverage=dict(points=_pts(EDGE), core_psi_n_max=None))
+                                   z_imp=6.0, coordinate="rho_tor_norm", n_fast="none",
+                                   ti_coverage=dict(points=_pts(EDGE), core_psi_n_max=None))
     assert k.coordinate == "rho_tor_norm" and k.record["ti_coverage"]["verdict"] == KI.TI_COVERED
 
 
