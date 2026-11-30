@@ -34,7 +34,7 @@ xml_template = """
 """
 
 # Common setup function and process handling
-def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, direct_ilu=False, expect_abort=None):
+def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1, direct_ilu=False, expect_abort=None):
     os.chdir(test_dir)
     petsc_flag=('T' if petsc else 'F')
     nbase = 3
@@ -42,9 +42,10 @@ def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, direct_ilu=F
         nbase = 2 # Distribute finest level for MPI runs
     with open('oft.in','w+') as fid:
         fid.write(oft_in_template.format(petsc_flag,nbase,ppn))
-        if cell_parts > 0 or direct_ilu:
+        if cell_parts > 0 or test_type != 1 or direct_ilu:
             direct_ilu_flag = 'T' if direct_ilu else 'F'
-            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n direct_ilu={1}\n/\n".format(cell_parts, direct_ilu_flag))
+            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n test_type={1}\n direct_ilu={2}\n/\n".format(
+                cell_parts, test_type, direct_ilu_flag))
     if direct_ilu:
         return run_OFT("./test_solver_xml oft.in", nprocs, 60, expect_abort=expect_abort)
     with open('oft_in.xml','w+') as fid:
@@ -357,3 +358,138 @@ def test_gmres_schwarz_cell_fields(schwarz_type, nlocal, groups):
     converged_error = 5.1147216970434615
     assert xml_setup(xml_file,petsc=False,cell_parts=4)
     assert validate_result(iteration_count,converged_error)
+
+
+#============================================================================
+# Test native block-Jacobi and graph-mode Schwarz custom field groupings
+def _bjacobi_xml(nlocal, groups=None, pre_type="block_jacobi", extra=""):
+    if groups is not None:
+        groups_line = "\n            <groups>{0}</groups>".format(groups)
+    else:
+        groups_line = ""
+    return """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="{2}">
+            <nlocal>{0}</nlocal>{1}{3}
+            <solver type="lu"></solver>
+        </pre>
+    </solver>
+    """.format(nlocal, groups_line, pre_type, extra)
+
+
+def test_gmres_bjacobi_groups():
+    '''Verify custom block-Jacobi field groupings on a 3-field coupled system in serial.
+
+    Compares per-field splitting (nlocal=-1 and nlocal=-3 with groups 1 2 3), partial grouping
+    coupling the strongly-linked fields (nlocal=-2 with groups 1 1 2), empty-group skipping
+    (nlocal=-2 with groups 1 1 1 and 2 2 2, plus graph-mode Schwarz with overlap=1), and coupled
+    nlocal=1 against solution energy and expected iteration ordering.
+    '''
+    def run_case(xml_str):
+        assert xml_setup(xml_str, petsc=False, test_type=2)
+        with open('xml.results', 'r') as fid:
+            return int(fid.readline()), float(fid.readline())
+
+    its_split, uu_split = run_case(_bjacobi_xml(-1))
+    its_explicit_split, uu_explicit_split = run_case(_bjacobi_xml(-3, "1 2 3"))
+    its_grouped, uu_grouped = run_case(_bjacobi_xml(-2, "1 1 2"))
+    its_empty2, uu_empty2 = run_case(_bjacobi_xml(-2, "1 1 1"))
+    its_empty1, uu_empty1 = run_case(_bjacobi_xml(-2, "2 2 2"))
+    its_sw_empty, uu_sw_empty = run_case(_bjacobi_xml(-2, "1 1 1", pre_type="add_schwarz",
+                                                      extra="\n            <overlap>1</overlap>\n            <type>additive</type>"))
+    its_coupled, uu_coupled = run_case(_bjacobi_xml(1))
+
+    for uu in (uu_split, uu_explicit_split, uu_grouped, uu_empty2, uu_empty1, uu_sw_empty):
+        assert abs(uu - uu_coupled) < 1.E-6
+    assert its_coupled == 1
+    assert its_empty2 == 1
+    assert its_empty1 == 1
+    assert its_sw_empty == 1
+    assert its_explicit_split == its_split
+    assert 1 < its_grouped < its_split
+
+
+@pytest.mark.mpi
+def test_gmres_bjacobi_groups_mpi():
+    '''Verify custom block-Jacobi field groupings on a 3-field coupled system under MPI.
+
+    Checks that empty-group skipping (nlocal=-2, groups 1 1 1) matches nlocal=1, explicit per-field
+    groups (nlocal=-3, groups 1 2 3) match nlocal=-1, and partial grouping (nlocal=-2, groups 1 1 2)
+    reduces iterations relative to full per-field splitting while converging to the same energy.
+    '''
+    def run_case(xml_str):
+        assert xml_setup(xml_str, petsc=False, nprocs=2, test_type=2)
+        with open('xml.results', 'r') as fid:
+            return int(fid.readline()), float(fid.readline())
+
+    its_split, uu_split = run_case(_bjacobi_xml(-1))
+    its_explicit_split, uu_explicit_split = run_case(_bjacobi_xml(-3, "1 2 3"))
+    its_grouped, uu_grouped = run_case(_bjacobi_xml(-2, "1 1 2"))
+    its_empty, uu_empty = run_case(_bjacobi_xml(-2, "1 1 1"))
+    its_coupled, uu_coupled = run_case(_bjacobi_xml(1))
+
+    for uu in (uu_split, uu_explicit_split, uu_grouped, uu_empty):
+        assert abs(uu - uu_coupled) < 1.E-6
+    assert its_empty == its_coupled
+    assert its_explicit_split == its_split
+    assert its_coupled < its_grouped < its_split
+
+
+@pytest.mark.parametrize("nlocal,groups,expected_err", (
+    (-2, None, 'Field groups ("groups") required for nlocal<-1'),
+    (-2, "1 2", 'A field group ("groups") must be given for every field'),
+    (-2, "0 1 2", 'Field groups ("groups") must lie in 1..-nlocal'),
+    (-2, "1 2 3", 'Field groups ("groups") must lie in 1..-nlocal'),
+))
+def test_gmres_bjacobi_groups_invalid(nlocal, groups, expected_err):
+    '''Verify that invalid or incomplete <groups> specifications abort with clear errors.'''
+    assert xml_setup(_bjacobi_xml(nlocal, groups), petsc=False, test_type=2, expect_abort=expected_err)
+
+
+#============================================================================
+# Native LU and ILU single-precision (FP32) XML configuration tests
+@pytest.mark.parametrize("pre_type,overlap_line,iteration_count", (
+    ("block_jacobi", "", 95),
+    ("add_schwarz", "\n            <overlap>1</overlap>", 58),
+))
+def test_gmres_native_ilu_single_prec(pre_type, overlap_line, iteration_count):
+    '''Verify native ILU(0) with <single_prec>T</single_prec> inside block-Jacobi and Schwarz.'''
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="{0}">
+            <nlocal>4</nlocal>{1}
+            <pre type="ilu">
+                <package>native</package>
+                <single_prec>T</single_prec>
+            </pre>
+        </pre>
+    </solver>
+    """.format(pre_type, overlap_line)
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file, petsc=False)
+    assert validate_result(iteration_count, converged_error)
+
+
+def test_gmres_native_lu_single_prec():
+    '''Verify native LAPACK LU with <single_prec>T</single_prec> inside block-Jacobi.'''
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="block_jacobi">
+            <nlocal>4</nlocal>
+            <solver type="lu">
+                <package>lapack</package>
+                <single_prec>T</single_prec>
+            </solver>
+        </pre>
+    </solver>
+    """
+    iteration_count = 72
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file, petsc=False)
+    assert validate_result(iteration_count, converged_error)

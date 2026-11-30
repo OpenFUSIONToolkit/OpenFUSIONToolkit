@@ -54,9 +54,10 @@ with `build_libs.py`), in which case the STRUMPACK options below also apply.
 
 Native only options
 
-| Group      | Description | Type      | List |
-|------------|-------------|-----------|------|
+| Group         | Description | Type      | List |
+|---------------|-------------|-----------|------|
 | `distributed` | Factor full distributed system across all MPI tasks (`superd`, `mumps`, and `strumpack` only) | bool | No |
+| `single_prec` | Factor and solve in single precision (FP32) with FP64 conversion (`lapack`, `super`, and `superd` when built with single precision; also supported for native `<solver type="ilu">` / `<pre type="ilu">` with `<package>native</package>`) | bool | No |
 
 Native STRUMPACK options, in a `<strumpack>` group (values of `-1` or omitted use the STRUMPACK defaults)
 
@@ -87,7 +88,7 @@ This method is supported through both the native and PETSc backends through
 
 | Group      | Description | Type      | List |
 |------------|-------------|-----------|------|
-| `nlocal`   | Number of local blocks (-1 for field based) | int | Yes |
+| `nlocal`   | Number of local blocks (-1 for field based, `-n` for `n` field groups; empty groups are skipped) | int | Yes |
 | `groups`   | Group index for each field in multi-field vector [n], in `1..-nlocal` and required for every field with `nlocal<-1` (native) | int | Yes |
 | `boverlap` | Overlap boundary rows (native only) | bool | false |
 
