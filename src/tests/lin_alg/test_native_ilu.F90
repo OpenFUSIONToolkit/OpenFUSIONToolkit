@@ -13,7 +13,8 @@
 !!   value changes and after switching to matrices with a different pattern or
 !!   size (with and without `update(new_pattern=.TRUE.)`), matrices without a
 !!   pattern, small-pivot replacement (sign preserving), diagonal shift, deep copies
-!!   of a factored solver, and the real and complex ILU(0) kernels called directly.
+!!   of a factored solver, the real and complex ILU(0) kernels called directly, and
+!!   single-precision (FP32) factors (kernel and solver).
 !! - 2: Poisson equation on a unit cube with GMRES: ILU(0) applied directly to the
 !!   operator (single process only) and inside block-Jacobi with `boundary_overlap`
 !!   (full local matrix of the distributed operator).
@@ -70,6 +71,7 @@ SELECT CASE(case_id)
     CALL test_copy()
     CALL test_no_pattern()
     CALL test_kernels()
+    CALL test_fp32()
   CASE(2,3)
     CALL multigrid_construct(mg_mesh)
     IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for CUBE only.','main',__FILE__)
@@ -520,6 +522,79 @@ CALL nk_ilu0_factor(2,kr,lc,dloc,c2,0.d0,0.d0,cfac,nrep,ierr)
 CALL check('Complex kernel: non-finite pivot error',ierr==-2)
 DEALLOCATE(kr,lc,dloc)
 END SUBROUTINE test_kernels
+! Single-precision (FP32) ILU(0): the scaled kernel is invariant under scaling of the
+! matrix and scale factor by a power of 2 (bitwise), matches the double-precision
+! factors to single-precision round-off, and the solver with single_prec solves
+! banded systems with no dropped fill to single-precision accuracy, also for badly
+! scaled matrices, and after refactoring with a new pattern
+SUBROUTINE test_fp32()
+INTEGER(i4), PARAMETER :: n=30
+INTEGER(i4) :: bw,i,j,nrep,ierr
+INTEGER(i4), ALLOCATABLE :: kr(:),lc(:),dloc(:)
+REAL(r8), ALLOCATABLE :: a(:),fac(:),x(:)
+REAL(r4), ALLOCATABLE :: fac4(:),fac4s(:),x4(:)
+REAL(r8) :: a_scale,b_scale,scale
+TYPE(oft_native_matrix), POINTER :: A1,A2
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_ilusolver) :: ilu
+DO bw=1,2
+  CALL banded_pattern(n,bw,kr,lc,dloc)
+  ALLOCATE(a(kr(n+1)-1),fac(kr(n+1)-1),fac4(kr(n+1)-1),fac4s(kr(n+1)-1),x(n),x4(n))
+  DO i=1,n
+    DO j=kr(i),kr(i+1)-1
+      IF(lc(j)==i)THEN
+        a(j)=1.d3*(2.d0*bw+1.5d0+0.1d0*SIN(REAL(i,r8)))
+      ELSE
+        a(j)=1.d3*(-1.d0+0.3d0*COS(REAL(i+2*lc(j),r8)))
+      END IF
+    END DO
+  END DO
+  a_scale=MAXVAL(ABS(a))
+  CALL nk_ilu0_factor(n,kr,lc,dloc,a,1.d-12,0.d0,fac,nrep,ierr)
+  CALL nk_ilu0_factor(n,kr,lc,dloc,a,1.d-12,0.d0,fac4,nrep,ierr,a_scale)
+  CALL check('FP32 kernel: factorization',(ierr==0).AND.(nrep==0))
+  !---Factors of a/a_scale: inverted pivots scale by a_scale, L and U entries as the matrix
+  DO i=1,n
+    fac(dloc(i))=fac(dloc(i))*a_scale
+    DO j=dloc(i)+1,kr(i+1)-1
+      fac(j)=fac(j)/a_scale
+    END DO
+  END DO
+  CALL check('FP32 kernel: matches FP64 factors',MAXVAL(ABS(REAL(fac4,r8)-fac)/ABS(fac))<1.d-5)
+  !---Scaling the matrix and scale factor by a power of 2 gives identical factors
+  scale=2.d0**30
+  CALL nk_ilu0_factor(n,kr,lc,dloc,a*scale,1.d-12,0.d0,fac4s,nrep,ierr,a_scale*scale)
+  CALL check('FP32 kernel: scale invariant',ALL(fac4s==fac4))
+  !---Solve of the scaled system
+  DO i=1,n
+    x(i)=1.d0+SIN(0.7d0*REAL(i,r8))
+  END DO
+  b_scale=MAXVAL(ABS(x))
+  x4=REAL(x/b_scale,r4)
+  CALL nk_ilu0_solve(n,kr,lc,dloc,fac4,x4)
+  CALL check('FP32 kernel: exact for banded matrix to FP32 round-off', &
+    cresid(n,kr,lc,CMPLX(a,0.d0,c8),CMPLX(REAL(x4,r8)*b_scale/a_scale,0.d0,c8),CMPLX(x,0.d0,c8))<1.d-5)
+  DEALLOCATE(kr,lc,dloc,a,fac,fac4,fac4s,x,x4)
+END DO
+!---Solver with single_prec on badly scaled matrices, then a matrix with another pattern and size
+A1=>make_banded(40,1,1.d-20)
+A2=>make_banded(60,2,1.d20)
+u=>make_vec(40); g=>make_vec(40)
+CALL fill_rhs(g)
+ilu%single_prec=.TRUE.
+ilu%A=>A1
+CALL ilu%apply(u,g)
+CALL check('FP32 solver: banded matrix (scale 1e-20)',rel_resid(A1,u%v,g%v)<1.d-5)
+CALL free_vec(u); CALL free_vec(g)
+u=>make_vec(60); g=>make_vec(60)
+CALL fill_rhs(g)
+ilu%A=>A2
+CALL ilu%update(.FALSE.)
+CALL ilu%apply(u,g)
+CALL check('FP32 solver: new pattern and size (scale 1e20)',rel_resid(A2,u%v,g%v)<1.d-5)
+CALL ilu%delete
+CALL free_mat(A1); CALL free_mat(A2); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_fp32
 ! Poisson equation with GMRES, preconditioned by ILU(0) directly (case 2 on one process,
 ! case 3) and by block-Jacobi with boundary overlap and ILU(0) (case 2)
 SUBROUTINE test_lap(case_id)

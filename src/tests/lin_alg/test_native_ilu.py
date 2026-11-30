@@ -59,8 +59,11 @@ def test_ilu_local():
     to round-off (ILU(0) is then the exact LU factorization), refactoring after value changes and after
     switching to matrices with a different pattern or size (detected automatically, or requested with
     update(new_pattern=.TRUE.)), sign-preserving replacement of small and zero pivots (checked against
-    the solution with the replaced pivot), the diagonal shift (exact solve of the shifted matrix) and
-    deep copies of a factored solver.'''
+    the solution with the replaced pivot), the diagonal shift (exact solve of the shifted matrix),
+    deep copies of a factored solver, and single-precision (FP32) factors: the kernel factors match
+    the double-precision ones to FP32 round-off and do not change when the matrix and scale factor are
+    scaled by a power of 2, and the solver with single_prec solves badly scaled banded systems to FP32
+    accuracy.'''
     assert run_ilu(1, 1) is not None
 
 @pytest.mark.mpi
