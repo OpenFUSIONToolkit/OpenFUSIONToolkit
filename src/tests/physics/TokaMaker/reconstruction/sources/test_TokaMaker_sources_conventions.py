@@ -132,6 +132,22 @@ def test_from_arrays_frames_units_signs():
     np.testing.assert_allclose(s5.p_fast["D"], (2 / 3) * 1e19 * 1.602176634e-16)
 
 
+@pytest.mark.parametrize("ip,bt", [(1, 1), (1, -1), (-1, 1), (-1, -1)])
+def test_from_arrays_absolute_signs_for_every_sign_of_ip_and_b0(ip, bt):
+    # a co-Ip current of |<J.B>| = jb written in the producer's own signs: <J.B> = ip bt jb, IMAS j_parallel =
+    # <J.B> / (bt B0) = ip jb / B0, toroidal frame j_R0 with the sign of Ip
+    g = _geo_torus(0.02)
+    jb = 1e5 * (1 - RHO ** 2)
+    jr0 = R0 * cv.jphi_over_r_from_jdotb(jb, RHO, g)
+    for frame, units, arr, kw in (("jdotb", "A.T/m^2", ip * bt * jb, {}),
+                                  ("jpar_b0", "A/m^2", ip * jb / B0, {}),
+                                  ("j_r0", "A/m^2", ip * jr0, dict(geometry=g))):
+        s = from_arrays(RHO, **_base(current={"co": arr, "ctr": -arr}, current_frame=frame, current_units=units,
+                                     current_sign="absolute", ip_sign=ip, bt_sign=bt, **kw))
+        np.testing.assert_allclose(s.jdotb["co"], jb, rtol=1e-12, atol=1e-9)
+        np.testing.assert_allclose(s.jdotb["ctr"], -jb, rtol=1e-12, atol=1e-9)
+
+
 def test_from_arrays_negative_policy():
     p = np.linspace(-0.01, 1.0, 51)
     with pytest.raises(ValueError):
