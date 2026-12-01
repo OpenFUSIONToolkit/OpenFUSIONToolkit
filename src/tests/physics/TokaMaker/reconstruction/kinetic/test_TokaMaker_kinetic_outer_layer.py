@@ -175,8 +175,8 @@ def test_lumped_layer_steady_state_matches_exact_relaxed_state(steady, c):
 
 @pytest.mark.parametrize("c", CUTOFFS)
 def test_lumped_layer_error_is_below_half_the_effect_of_a_halved_layer(steady, c):
-    """Discrimination bounds derived on this fixture (added after an independent review showed that dropping
-    the layer entirely at c = 0.999 passed every bound above).  For each quantity the lumped layer's error
+    """Discrimination bounds derived on this fixture (dropping the layer entirely at c = 0.999 passes every bound
+    above).  For each quantity the lumped layer's error
     against the exact relaxed state must be at most HALF the error produced by a layer whose current is halved
     (conductance and source x 0.5): a 25 % error in the layer current would then be detected.  The layer
     current itself is compared with the exact quadrature (IP - I_exact(c)), not with the code's own formula,

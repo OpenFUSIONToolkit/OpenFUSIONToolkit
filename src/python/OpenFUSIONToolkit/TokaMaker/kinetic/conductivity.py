@@ -53,8 +53,8 @@ tokamaks", Phys. Plasmas 28, 022502 (2021), refit to NEO:
 
 Verification status: the Sauter-1999 formulas (13a-b, 18a-e) were checked
 term by term against the paper.  The Redl-2021 ``F33``/``f_t,eff^33``
-formulas (eqs. 17-18) were checked against the primary text by an
-independent review; the coefficients are also checked numerically against
+formulas (eqs. 17-18) were checked against the primary text; the
+coefficients are also checked numerically against
 the authors' own published fit values
 (``sigma_new/sigma_Spitzer`` columns of the Zenodo dataset
 doi:10.5281/zenodo.4110606, Z_eff = 1.8, three trapped fractions, 18 points;

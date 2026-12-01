@@ -3,8 +3,8 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""TokaMaker tests: kinetic helper package, Spitzer conductivity against an independent number (added after an independent review: the earlier
-"hand values" re-typed the code's own constants, so a wrong shared constant would have passed).
+"""TokaMaker tests: kinetic helper package, Spitzer conductivity against an independent number (not against values
+re-typed from the code's own constants, with which a wrong shared constant would pass).
 
 NRL Plasma Formulary (2019), "Transport coefficients": eta_perp = 1.03e-4 Z lnL T^-3/2 Ohm m (T in eV) and, for
 Z = 1, eta_par = eta_perp / 1.96 (recalled).  At Z = 1 the module's Sauter 18a form gives
