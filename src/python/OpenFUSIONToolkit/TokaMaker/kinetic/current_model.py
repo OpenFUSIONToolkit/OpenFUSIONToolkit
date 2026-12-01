@@ -521,7 +521,8 @@ def evaluate_geometry(gs, kin, cfg):
     # diagnostic (unreliable near the axis); the q check uses extrapolated axis values (coordinates.axis_q)
     try:
         phys["q_axis"] = float(abs(np.asarray(gs.get_q(psi=np.array([Q_AXIS_PSIN]))[1], float)[0]))
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 -- the solver wrapper reports a trace failure as a plain Exception
+        phys["q_axis_error"] = f"{type(exc).__name__}: {exc}"[:200]
         phys["q_axis"] = float("nan")
     sig, sparts = neoclassical_conductivity(k["ne"], k["te"], k["zeff"], phys["ft"], phys["q"], phys["r_geo"],
                                             phys["eps"], ln_lambda_model=cfg.ln_lambda_model)
@@ -748,10 +749,7 @@ def assemble(lag, kin, src, params, cfg, ip):
                correction_form="source of the steady state / periodic orbit" if corr_shapes else None,
                p_sep=float(pk[-1]), pax=float(pk[0] - pk[-1]), wall_s=round(time.perf_counter() - t0, 4),
                p_kinetic=pk / float(p["s_press"]), pressure_factor=pressure_factor_record(p["s_press"]))
-    try:                         # the floor's branch, to the open branch log: a record only
-        _log_assembly(core)
-    except Exception:  # noqa: BLE001 -- a record must never end a fit
-        pass
+    _log_assembly(core)          # the floor's branch, to the open branch log: a record only
     return out
 
 
@@ -925,17 +923,14 @@ def current_branch_log():
 
 
 def _log_assembly(core):
-    """Append the floor branch of one assembly to the open branch log; never raises (a record must never end a
-    fit).  Entry: the branch (:data:`.sawtooth.FLOOR_BRANCHES`, None for another core treatment), the floor and the
-    plain model state's axis q."""
-    try:
-        log = _ASSEMBLY_LOG.get()
-        if log is None:
-            return
-        c = core or {}
-        log.append(dict(branch=c.get("floor_branch"), q_floor=c.get("q_floor"), q_axis_plain=c.get("q_axis_before")))
-    except Exception:  # noqa: BLE001 -- a record must never end a fit
-        pass
+    """Append the floor branch of one assembly to the open branch log (a record only).  Entry: the branch
+    (:data:`.sawtooth.FLOOR_BRANCHES`, None for another core treatment), the floor and the plain model state's axis
+    q."""
+    log = _ASSEMBLY_LOG.get()
+    if log is None:
+        return
+    c = core or {}
+    log.append(dict(branch=c.get("floor_branch"), q_floor=c.get("q_floor"), q_axis_plain=c.get("q_axis_before")))
 
 
 def branch_flip_record(log, jacobians=None, final_core=None):

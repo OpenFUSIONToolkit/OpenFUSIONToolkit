@@ -414,3 +414,19 @@ def test_branch_flip_record_states_the_total_and_the_truncation_of_mixed_jacobia
     assert len(r["jacobians_mixed_branches"]) == 20 and r["jacobians_mixed_branches_truncated"] is True
     few = CM.branch_flip_record(log, many[:2])
     assert few["jacobians_mixed_branches_total"] == 2 and few["jacobians_mixed_branches_truncated"] is False
+
+
+def test_floor_effect_record_keeps_numerical_failures_and_raises_defects(monkeypatch):
+    """The floor-effect record (``sawtooth._floor_effect_record``): a numerical failure of its reference solve is
+    recorded (NaN values, ``floor_effect_computed=False``, the error text); any other error is a defect and raises."""
+    for exc in (ValueError("v"), FloatingPointError("f"), RuntimeError("r"), np.linalg.LinAlgError("l")):
+        def fail(*a, **k):
+            raise exc
+        monkeypatch.setattr(SAW, "_floor_effect", fail)
+        out = SAW._floor_effect_record(None, None, None, None, 0.3)
+        assert out["floor_effect_computed"] is False and np.isnan(out["d_v_loop_rel"])
+        assert out["floor_effect_reason"].startswith(type(exc).__name__)
+    for bad in (lambda *a, **k: 7, lambda *a, **k: dict(acted=False)):
+        monkeypatch.setattr(SAW, "_floor_effect", bad)
+        with pytest.raises((TypeError, KeyError)):
+            SAW._floor_effect_record(None, None, None, None, 0.3)

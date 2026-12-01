@@ -300,6 +300,11 @@ FLOOR_EFFECT_KEYS = ("v_loop_plain", "v_loop_floor", "d_v_loop_rel", "li3_plain"
                      "d_enclosed_current_max_over_ip")
 
 
+#: The errors of a failed floor-effect evaluation (:func:`_floor_effect_record`): numerical failures of its steady-state
+#: solves.  Any other error is a defect and raises.
+FLOOR_EFFECT_ERRORS = (ValueError, ArithmeticError, RuntimeError, np.linalg.LinAlgError)
+
+
 def _floor_effect_record(solver, st0, sol_f, st_f, r_out):
     """:func:`_floor_effect` as a RECORD that cannot end or alter a result: its own keys only
     (:data:`FLOOR_EFFECT_KEYS`) with ``floor_effect_computed=True``; if it raises or returns anything else, those keys
@@ -308,7 +313,7 @@ def _floor_effect_record(solver, st0, sol_f, st_f, r_out):
         eff = _floor_effect(solver, st0, sol_f, st_f, r_out)
         out = {k: eff[k] for k in FLOOR_EFFECT_KEYS}
         out["floor_effect_computed"] = True
-    except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
+    except FLOOR_EFFECT_ERRORS as exc:     # a numerical failure of the reference solve; other errors raise
         out = dict.fromkeys(FLOOR_EFFECT_KEYS, float("nan"))
         out.update(floor_effect_computed=False, floor_effect_reason=f"{type(exc).__name__}: {exc}"[:300])
     return out
@@ -429,13 +434,8 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
                rho_floor_inner=float(r_in), eta_ratio_inv_to_axis=float(sig[0] / sig[1]), q_min_after=float(q[j1]),
                rho_q_min_after=float(rf[j1]), q_axis_after=float(q[0]), q_floor_met=bool(np.all(q >= qf)),
                d_psi_axis_cell=float(st.psi[0] - st0.psi[0]))
-    try:
-        eff = _floor_effect_record(solver, st0, sol, st, r_use)
-        rec.update({k: eff[k] for k in FLOOR_EFFECT_KEYS + ("floor_effect_computed", "floor_effect_reason")
-                    if k in eff})
-    except Exception as exc:  # noqa: BLE001 -- a record must never end a fit (the guard is also inside)
-        rec.update(dict.fromkeys(FLOOR_EFFECT_KEYS, float("nan")), floor_effect_computed=False,
-                   floor_effect_reason=f"{type(exc).__name__}: {exc}"[:300])
+    eff = _floor_effect_record(solver, st0, sol, st, r_use)
+    rec.update({k: eff[k] for k in FLOOR_EFFECT_KEYS + ("floor_effect_computed", "floor_effect_reason") if k in eff})
     st.meta = dict(st.meta or {}, q_floor=dict(q_floor=qf, form="resistive", rule=rule, branch=branch, acted=True,
                                                rho_floor=float(r_use), rho_floor_inner=float(r_in),
                                                q_floor_met=rec["q_floor_met"]))
