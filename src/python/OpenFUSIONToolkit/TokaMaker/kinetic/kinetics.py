@@ -259,6 +259,11 @@ def _ti_coverage(x, coordinate, out, opts):
     rec["assumption_named"] = rule
     if rec["verdict"] == TI_COVERED:
         rec["ti"] = "measured"
+        if rec["core_psi_n_max"] is None:
+            # no core criterion: "measured" may rest on points near the edge only; the record states how far in
+            rec["ti_extent"] = (f"measured points from psi_N {rec['psi_n_inner']:.3f} to {rec['psi_n_outer']:.3f}; no "
+                                "core criterion applied (core_psi_n_max=None): inside the innermost point T_i is the "
+                                "profile's own shape, not a measurement")
         if rule is not None:
             rec["note"] = f"assumption {rule!r} named but not applied: the ion temperature is measured"
         return rec

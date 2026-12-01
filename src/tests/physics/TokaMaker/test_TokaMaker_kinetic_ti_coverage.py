@@ -98,10 +98,13 @@ def test_points_with_times_count_only_inside_the_slice_window():
 def test_edge_only_coverage_passes_without_and_fails_with_a_core_criterion():
     k = _build(dict(points=_pts(EDGE), core_psi_n_max=None))
     assert k.record["ti_coverage"]["verdict"] == KI.TI_COVERED
+    # without a core criterion the record states how far in the measurement reaches
+    assert k.record["ti_coverage"]["ti_extent"].startswith("measured points from psi_N 0.900 to 0.980; no core")
     with pytest.raises(KI.TiCoverageRefused, match="innermost valid point at psi_N 0.900") as e:
         _build(dict(points=_pts(EDGE), core_psi_n_max=0.5))
     assert e.value.record["core_criterion"] == "applied" and e.value.record["core_psi_n_max"] == 0.5
-    assert _build(dict(points=_pts(CORE), core_psi_n_max=0.5)).record["ti_coverage"]["verdict"] == KI.TI_COVERED
+    k = _build(dict(points=_pts(CORE), core_psi_n_max=0.5))
+    assert k.record["ti_coverage"]["verdict"] == KI.TI_COVERED and "ti_extent" not in k.record["ti_coverage"]
 
 
 def test_the_core_threshold_has_no_default():
