@@ -5,80 +5,48 @@
 #------------------------------------------------------------------------------
 r'''! Built-in zeroth-order neutral-beam model: deposition, classical fast ions, beam-driven current
 
-The "FUSE-equivalent, bugs fixed" tier.  It follows the structure of FUSE's ``ActorSimpleNB``
-plus IMAS.jl's classical fast-ion profiles (Meneghini et al., arXiv:2409.05894 (2024); FUSE
-and IMAS.jl are Apache-2.0, General Atomics) but is RE-DERIVED here from the physics
-literature (:mod:`.slowing_down`, :mod:`.nbcd`) and differs from FUSE where FUSE is known to
-be wrong:
-
-==========================================  =======================================  ===================================
-item                                        FUSE (v1.1.2 / IMAS.jl 7.1.6)            here
-==========================================  =======================================  ===================================
-birth energy of the E/2, E/3 components     all slow down from the full E (open PR   each from its own E/k (S6-S12)
-                                            #1201)
-attenuation of the E/2, E/3 components      ion-impact and CX cross sections at the  each at its own E/k
-                                            full E (PR #1201)
-energy fractions                            ``beam_current_fraction`` used as the    power and current (particle)
-                                            power fraction (PR #1202)                fractions distinguished (B1-B2)
-NBCD normalization                          ``0.1 e (S m v R xi) tau / (A m_p)``:    SI fast-ion current
-                                            an uncommented factor 0.1 times the      ``Z_b e S tau_s v0 xi0 I_1`` (S11),
-                                            major radius R (the momentum source is   no numerical factor
-                                            an angular momentum)
-deposition smoothing at the axis            Gaussian cut at rho = 0 and              volume diffusion (B10): conserves
-                                            renormalized (nonzero on-axis slope)     births, keeps uniform uniform
-pitch-angle scattering exponent             main-ion mass for all ions               exact species sums (S5)
-beam-ion Coulomb logarithm                  = electron one                           NRL beam-ion form (default)
-ion-impact ionization                       on n_i = n_e with Z = 1, no impurities   main ions + each impurity (Z)
-trapped-electron correction                 large-aspect-ratio fit                   G = L31 (Redl; general geometry)
-inward orbit (banana) shift of births       ``banana_width (1 - xi) x                NOT included: births stay on the
-                                            banana_shift_fraction`` (default 0.5)    flux surface of the ionization point
-NBCD output                                 returned                                 opt-in only, flagged NOT validated
-==========================================  =======================================  ===================================
+The model structure (pencil-beam deposition with the FREYA cross-section fits, classical
+slowing down, a shielded fast-ion current) follows FUSE's ``ActorSimpleNB`` and IMAS.jl's
+classical fast-ion profiles (Meneghini et al., arXiv:2409.05894 (2024); FUSE and IMAS.jl are
+Apache-2.0, General Atomics); the equations are derived here from the physics literature
+(:mod:`.slowing_down`, :mod:`.nbcd`).  Each energy component E/k is attenuated and slows down
+from its own energy, and births stay on the flux surface of their ionization point (no inward
+orbit shift).
 
 **Beam-driven current is not validated and is off by default.**  The fast-ion current here is
 the cylindrical Gaffey result (S11).  With the birth-point pitch alone, fast ions born in the
 trapped region of pitch space are counted as passing and passing ions carry their birth pitch
-rather than the transit average; against a transport code this overestimated the driven current
-by 1.5-2.4x per MW for tangential injection.  Since the second development pass the DEFAULT of
-the current (``trapping="zero_orbit_width"``, below) removes the current of births on trapped
-orbits and gives passing births their transit-averaged pitch, which brought the co-injection
-development sample to 0.95 of the transport code (median); it needs the caller's
+rather than the transit average, which overestimates the driven current.  The default
+``trapping="zero_orbit_width"`` (below) removes the current of births on trapped orbits and
+gives passing births their transit-averaged pitch; it needs the caller's
 :class:`.trapping.FluxSurfaceField`, and without one (or for a beam given as a deposition, which
-has no birth positions) the birth pitch is used and the record says so (a missing-input rule).
-Pitch scattering across the trapped-passing boundary, finite orbit width and first-orbit loss are
-still missing; a bounce-averaged fast-ion model (Cordey, Nucl. Fusion 16, 499 (1976), recalled)
-is not implemented.  :class:`SimpleBeamModel` therefore
-returns NO driven current unless ``compute_nbcd=True``, and then marks every beam's ``jdotb``
-as not validated in the output (``not_validated``), in its provenance and in its limitations;
-reading it raises until the caller acknowledges it
+has no birth positions) the birth pitch is used and the record says so.  Pitch scattering across
+the trapped-passing boundary, finite orbit width and first-orbit loss are still missing, and no
+bounce-averaged fast-ion model is implemented, so no accuracy figure is claimed for the current.
+:class:`SimpleBeamModel` therefore returns NO driven current unless ``compute_nbcd=True``, and
+then marks every beam's ``jdotb`` as not validated in the output (``not_validated``), in its
+provenance and in its limitations; reading it raises until the caller acknowledges it
 (:meth:`.provider.NonInductiveSources.acknowledge_not_validated`).  No calibration factor is
 applied.  The fast-ion pressure, density and heating are unaffected by this flag.
 
-**The stored-energy validation depends on the beam-ion Coulomb logarithm.**  The fast-ion
-stored energy agrees with a transport code to about 2 % (ratio 1.02) with the default separate
-NRL beam-ion Coulomb logarithm (``ln_lambda_i="nrl_beam_ion"``, chosen before the comparison);
-with the beam-ion logarithm set equal to the electron one the same comparison gives about 1.17
-(ion heating 0.97 against 0.87).  The validation is therefore a statement about the model WITH
-that default, not about the slowing-down model alone.
+The fast-ion stored energy depends on the beam-ion Coulomb logarithm through the critical
+energy: the default is the separate NRL beam-ion form (``ln_lambda_i="nrl_beam_ion"``);
+``"equal_to_electron"`` lowers E_c and raises the stored energy (:mod:`.slowing_down`).
 
-**Dropped FUSE feature (declared difference).**  FUSE ``ActorSimpleNB`` shifts each birth
-inward by ``banana_width (1 - xi) banana_shift_fraction`` (default fraction 0.5), a crude
-finite-orbit correction of the deposition.  It is not reproduced here (births are mapped to
-the flux surface of their ionization point); this may contribute to an outward bias of the
-fast-ion pressure near the edge.  Listed in :data:`FUSE_DIFFERENCES` and in every provenance
-record.
-
-Fractions of a beam's NEUTRAL flux by energy component k = 1, 2, 3 (energies E/k):
+Energy fractions.  A beam's neutral flux is split over the energy components k = 1, 2, 3
+(energies E/k).  The IMAS data dictionary carries two separate fields per unit,
+``nbi.unit[:].beam_current_fraction`` and ``nbi.unit[:].beam_power_fraction`` ("fractions of
+beam current / power distributed among the different energies"); this module takes the current
+fraction as the fraction of the neutral particle current e Gamma_k, so the two are related by
 
 .. code-block:: text
 
-    current (= particle) fraction  c_k = Gamma_k / sum Gamma_j
+    current (particle) fraction    c_k = Gamma_k / sum_j Gamma_j
     power fraction                 p_k = (c_k / k) / sum_j (c_j / j)                        (B1)
     inverse                        c_k = k p_k / sum_j (j p_j)                              (B2)
 
-(the neutral "current" of a component is e Gamma_k; its power is Gamma_k E/k; definitions of
-IMAS ``nbi.unit[:].beam_current_fraction`` / ``beam_power_fraction``).  The particle rate of
-component k is ``Gamma_k = p_k P / (e E/k)``.
+(the power of component k is Gamma_k E/k).  A beam is given with exactly one of the two; the
+particle rate of component k is ``Gamma_k = p_k P / (e E/k)``.
 
 Pencil-beam deposition (straight line from the source, attenuated by the local inverse mean
 free path; Fowler, Holmes and Rome, NFREYA, ORNL/TM-6845 (1979), recalled):
@@ -168,12 +136,12 @@ the smoothing width; see the ``deposition`` option), straight-line orbits of the
 fast ions (births are mapped to the flux surface of the ionization point), no prompt or
 orbit loss, no fast-ion CX loss, no anomalous fast-ion transport (Alfven eigenmodes,
 sawteeth, tearing modes), no beam-beam collisions, steady state per slice (no time history),
-a 1-D current model (the fast-ion parallel current is equated with <J.B>/B0, using the
-birth-point pitch: an order-one error near the trapped-passing boundary, not O(eps^2)),
-collisionless trapped-electron correction, fast-ion trapping only in the zero-orbit-width limit
-and only where a field is given (see above; the provenance entry "no fast-ion trapping" is
-replaced when the trapping acts and kept otherwise), no inward orbit
-shift of the births (see above).  Cross-section fit clamps (path points with T_e outside
+a 1-D current model (the fast-ion parallel current is equated with <J.B>/B0),
+collisionless trapped-electron correction, no fast-ion trapping where the trapping option does
+not act (the birth-point pitch then counts trapped fast ions as passing: an order-one error near
+the trapped-passing boundary, not O(eps^2); the provenance entry "no fast-ion trapping" is
+replaced by the zero-orbit-width trapping entry when the trapping acts), no inward orbit shift
+of the births.  Cross-section fit clamps (path points with T_e outside
 [1, 1e5] eV, each point once; energy components with the proton impact zeroed below 0.1 keV/u)
 are counted and recorded in provenance (``inputs["cross_section_clamps"]``).
 
@@ -198,9 +166,9 @@ from .provider import SOURCES_VERSION, NonInductiveSources, Provenance
 from .slowing_down import IonSpecies, classical_moments
 from .trapping import FluxSurfaceField, classify_births
 
-__all__ = ["NeutralBeam", "volume_weights", "volume_integral", "smoothing_operator", "power_fractions_from_current", "current_fractions_from_power", "FreyaCrossSections",
-           "pencil_beam_deposition", "beamlet_deposition", "BeamDeposition", "SimpleBeamModel", "BEAM_LIMITATIONS",
-           "FUSE_DIFFERENCES", "DEPOSITION_MODES", "TRAPPING_MODES"]
+__all__ = ["NeutralBeam", "volume_weights", "volume_integral", "smoothing_operator", "power_fractions_from_current",
+           "current_fractions_from_power", "FreyaCrossSections", "pencil_beam_deposition", "beamlet_deposition",
+           "BeamDeposition", "SimpleBeamModel", "BEAM_LIMITATIONS", "DEPOSITION_MODES", "TRAPPING_MODES"]
 
 DEPOSITION_MODES = ("pencil", "beamlets")
 TRAPPING_MODES = ("none", "zero_orbit_width")
@@ -214,23 +182,11 @@ BEAM_LIMITATIONS = [
     "steady state per slice (no time history of the beam power)",
     "ground-state stopping cross sections (no multi-step enhancement): shine-through overestimated",
     "collisionless trapped-electron correction G = L31(f_t)",
-    "1-D current model: fast-ion parallel current equated with <J.B>/B0 with the birth-point pitch (order-one "
-    "error near the trapped-passing boundary)",
-    "no fast-ion trapping: the cylindrical (Gaffey) fast-ion current counts trapped fast ions as passing, "
-    "which overestimates NBCD (1.5-2.4x a transport code per MW for tangential injection); the driven current is "
-    "therefore opt-in and flagged NOT validated",
-    "no inward orbit (banana) shift of the births (FUSE ActorSimpleNB applies one; dropped here)",
-]
-FUSE_DIFFERENCES = [
-    "each energy component born at its own energy E/k, with its own cross sections (FUSE PR #1201 behavior)",
-    "power fractions and current (particle) fractions distinguished, eqs. B1-B2 (FUSE PR #1202 behavior)",
-    "NBCD normalization is the SI fast-ion current, no 0.1 R factor",
-    "deposition smoothing as a volume diffusion: conserves the births and keeps a uniform deposition uniform",
-    "exact species sums in critical energy and pitch-angle scattering; beam-ion Coulomb logarithm separate",
-    "ion-impact ionization on main ions and impurities with their own densities and charges",
-    "DROPPED: FUSE's inward banana shift of births (banana_width (1 - xi) banana_shift_fraction, default 0.5) is not "
-    "applied; births stay on the flux surface of the ionization point",
-    "NBCD is opt-in (compute_nbcd=True) and flagged NOT validated (no fast-ion trapping); FUSE returns it",
+    "1-D current model: fast-ion parallel current equated with <J.B>/B0",
+    "no fast-ion trapping: the cylindrical (Gaffey) fast-ion current with the birth-point pitch counts trapped "
+    "fast ions as passing (an order-one error near the trapped-passing boundary), which overestimates the driven "
+    "current; the driven current is therefore opt-in and flagged NOT validated",
+    "no inward orbit (banana) shift of the births",
 ]
 #: Replaces the first entry of BEAM_LIMITATIONS with ``deposition="beamlets"``.
 BEAMLET_LIMITATION = ("finite beams from beamlets (source size, focus, divergence, apertures as described; missing "
@@ -326,14 +282,14 @@ class NeutralBeam:
 
     @property
     def p_frac(self):
-        """Power fractions (full, half, third)."""
+        """Power fractions (full, half, third), eq. B1 from current fractions."""
         if self.power_fractions is not None:
             return np.asarray(self.power_fractions, float)
         return power_fractions_from_current(self.current_fractions)
 
     @property
     def c_frac(self):
-        """Current (particle) fractions (full, half, third)."""
+        """Current (particle) fractions (full, half, third), eq. B2 from power fractions."""
         if self.current_fractions is not None:
             return np.asarray(self.current_fractions, float)
         return current_fractions_from_power(self.power_fractions)
@@ -692,7 +648,7 @@ def _beam_record(b):
 class SimpleBeamModel:
     r"""Provider: neutral beams -> :class:`.provider.NonInductiveSources` (module docstring).
 
-    Settings (all recorded in provenance; the defaults are the bug-fixed model):
+    Settings (all recorded in provenance):
     ``smoothing_width`` (rho units; 0 = cloud-in-cell binning only, eqs. B9-B10),
     ``shielding`` (``"redl_l31"``), ``ln_lambda_e`` (``"nrl_ei"``),
     ``ln_lambda_i`` (``"nrl_beam_ion"``), ``cross_sections`` (FREYA fits), ``n_steps`` (4000),
@@ -715,7 +671,7 @@ class SimpleBeamModel:
 
     #: Reason attached to every built-in driven current (module docstring).
     NBCD_NOT_VALIDATED = ("built-in NBCD: cylindrical fast-ion current with birth-point pitch, no fast-ion "
-                          "trapping; 1.5-2.4x a transport code per MW in tests; no calibration applied")
+                          "trapping (overestimates the current); no calibration applied")
     #: Reason attached with ``trapping="zero_orbit_width"`` (module docstring of :mod:`.trapping`).
     NBCD_NOT_VALIDATED_TRAPPING = (
         "built-in NBCD with zero-orbit-width fast-ion trapping: trapped births carry no current, passing births "
@@ -771,7 +727,7 @@ class SimpleBeamModel:
                "cross_sections": getattr(self.cross_sections, "name", type(self.cross_sections).__name__),
                "n_steps": self.n_steps,
                "compute_nbcd": self.compute_nbcd if not self.compute_nbcd else "True (output flagged NOT validated)",
-               "zeff_check_rtol": self.zeff_check_rtol, "banana_shift": "not applied (declared difference from FUSE)",
+               "zeff_check_rtol": self.zeff_check_rtol, "banana_shift": "not applied",
                "fast_ion_density_lower_limit": "v = 0 (no thermalization cutoff; slowing_down module docstring)"}
         if self.deposition != "pencil":            # option keys only when on (default records unchanged)
             out.update(deposition=self.deposition, n_beamlets=self.n_beamlets,
@@ -933,9 +889,8 @@ class SimpleBeamModel:
             assumptions=["classical slowing down, steady state", "beam fractions as given (neutral-beam fractions)",
                          "thermal ions Maxwellian with v_thi << v; electrons with v << v_the"],
             limitations=list(BEAM_LIMITATIONS),
-            notes="Re-derived zeroth-order model; differences from FUSE ActorSimpleNB: " + "; ".join(FUSE_DIFFERENCES)
-                  + ".  Credits: FUSE / IMAS.jl (Apache-2.0, General Atomics) for the model structure and the FREYA "
-                    "cross-section fits.")
+            notes="Zeroth-order model.  Credits: FUSE / IMAS.jl (Apache-2.0, General Atomics) for the model "
+                  "structure and the FREYA cross-section fits.")
         if self.deposition == "beamlets":
             prov.limitations[0] = BEAMLET_LIMITATION
         if applied:

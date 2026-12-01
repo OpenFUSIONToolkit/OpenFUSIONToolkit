@@ -39,10 +39,8 @@ one third of the true pressures (OMAS, IMAS.jl, FUSE and every OMFIT export) or 
 pressures (the TRANSP plasma-state export), so ``fast_pressure_components`` must be stated:
 ``"imas_one_third"`` or ``"true_pressures"`` (:mod:`.conventions`, eq. C8).
 
-Caveat for FUSE ``dd_sim`` input (record in ``assumptions``): FUSE's NB current and p_fast were
-computed on FUSE's own fitted profiles and equilibrium and carry the known biases of its
-simple beam model (all energy components born at full energy; current fractions used as
-power fractions; an unexplained 0.1 R factor in the NBCD normalization).
+A producer's driven current and fast-ion profiles were computed on the producer's own profiles
+and equilibrium with the producer's own source model; state that in ``assumptions``.
 
 @authors Daniel Burgess
 @date November 2026

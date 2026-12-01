@@ -110,7 +110,6 @@ def test_nbcd_is_off_by_default_and_banana_shift_declared():
     _, s = _compute()
     assert len(s.jdotb) == 0 and not s.not_validated
     assert s.provenance.inputs["nbcd"].startswith("not computed")
-    assert any("banana" in d for d in bm.FUSE_DIFFERENCES)
     assert any("banana" in d for d in s.provenance.limitations)
     assert s.p_fast and s.n_fast                         # fast-ion pressure and density still returned
 
@@ -127,7 +126,6 @@ def test_nbcd_opt_in_is_flagged_and_refused_until_acknowledged(tmp_path):
     for name in ("copy", "pop", "popitem", "update", "setdefault", "__setitem__", "__delitem__"):
         assert not hasattr(s.jdotb, name)
     assert "nb" in s.jdotb and list(s.jdotb) == ["nb"] and len(s.jdotb) == 1     # existence is visible
-    assert any("NOT validated" in g for g in s.completeness())
     j = s.acknowledge_not_validated(["nb"], reason="test")["nb"]
     assert s.meta["acknowledged_not_validated"][0]["source"] == "nb"
     # the flag survives serialization

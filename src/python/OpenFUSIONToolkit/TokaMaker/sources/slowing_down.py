@@ -84,10 +84,12 @@ Coulomb logarithms (``ln_lambda_e`` / ``ln_lambda_i`` settings)
   conductivity module);
 * ``"nrl_beam_ion"`` (default for ions): counter-streaming ions in warm electrons,
   ``lnL_j = 43 - ln[ Z_b Z_j (A_b + A_j) / (A_b A_j beta^2) sqrt(n_e[cm^-3]/T_e[eV]) ]``,
-  ``beta = v0/c`` at the birth speed (NRL Plasma Formulary; recalled);
+  ``beta = v0/c`` at the birth speed for the whole slowing down (NRL Plasma Formulary;
+  recalled).  Where ion drag matters (v ~ v_c) beta^2 is smaller by E_c/E0, which lowers lnL_j
+  there by a few percent; this is not followed;
 * ``"equal_to_electron"``: ``lnL_j = lnL_e`` (the convention behind the 14.8 coefficient of
-  S4 and FUSE's default; FUSE's own comment estimates the resulting E_c too low by a factor
-  ``(lnL_i/lnL_e)^(2/3) ~ 1.2``).
+  S4).  Since lnL_i > lnL_e for a fast beam ion, it gives a lower E_c than the beam-ion form, by
+  about ``(lnL_i/lnL_e)^(2/3)``.
 
 LIMITATIONS (also recorded in provenance by the models that call this module): no finite
 orbit width (deposition-to-flux-surface mapping is the caller's), no prompt/first-orbit loss,
@@ -101,7 +103,7 @@ Fast-ion density lower limit: ``n_fast`` (S7) counts the slowing-down distributi
 v = 0; no thermalization cutoff is applied, so ions that have already joined the thermal
 population are counted as fast.  The share below 1.5 T_i is small for the full-energy
 component (about 2 % for an 80 keV deuterium beam at T_i = 3-5 keV) but not for the E/3
-component (8-17 % in the same conditions; independent review).  Stored energy and pressure are
+component (of order 10 % in the same conditions).  Stored energy and pressure are
 much less affected (weighted by energy).  The linear electron drag (S1) assumes v << v_te;
 at the edge (T_e of 100-300 eV) v_b/v_te reaches 0.3-0.5 for 80 keV deuterium and the drag is
 overstated by roughly 10-20 % there (not corrected).
