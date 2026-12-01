@@ -73,7 +73,9 @@ Grad-Shafranov equation with
   alone.  l_i(1) is still computed and recorded (``l_i``), and the consistency loop's own state test
   still uses it;
 * the nonlinear-residual history of every solve is captured from the solver's own output
-  (file descriptor 1) and recorded in summary (:func:`summarize_history`).
+  (file descriptor 1) and recorded in summary (:func:`summarize_history`); the solver prints it only with its print
+  setting on (TokaMaker ``settings.pm``, on by default), so a TokaMaker object with it off is refused up front
+  (:class:`SolverOutputDisabled`).
 
 Returns a :class:`SolveResult` with the status, the stats, the history and a complete settings
 record; :meth:`ForwardModel.settings_record` holds the case-level settings (rows, weights, roles).
@@ -108,19 +110,21 @@ import numpy as np
 from . import diagnostics as _diag
 from . import pressure as _pressure
 
-# gfortran buffers unit 6 unless this is set before the OFT library loads; the residual history is
-# read from that output (see FortranStdout).  setdefault: an explicit user value is respected.  Inside
-# OpenFUSIONToolkit the library is loaded when the package is imported, i.e. always before this module, so
-# the variable must be set in the environment before OpenFUSIONToolkit is imported; without it the
-# capture is unreliable (outputs of several
-# solves arrive together): recorded in every settings record, and each solve's history is checked
-# against its iteration count.
+# gfortran buffers unit 6 unless GFORTRAN_UNBUFFERED_PRECONNECTED=y is set before the Fortran runtime loads; the
+# residual history and the VSC current are read from that output (see FortranStdout).  The library is loaded when
+# OpenFUSIONToolkit is imported, i.e. always before this module, so the variable must be set in the environment
+# before Python starts (this module does not set it: a change here would reach child processes only); without it
+# the capture is unreliable (outputs of several solves arrive together): recorded in every settings record, and each
+# solve's history is checked against its iteration count.
 HISTORY_CAPTURE_NOTE = ("OK: GFORTRAN_UNBUFFERED_PRECONNECTED set before OFT loaded"
-                        if ("OpenFUSIONToolkit" not in sys.modules
-                            or os.environ.get("GFORTRAN_UNBUFFERED_PRECONNECTED"))
+                        if os.environ.get("GFORTRAN_UNBUFFERED_PRECONNECTED")
                         else "UNRELIABLE: OpenFUSIONToolkit was imported without "
                              "GFORTRAN_UNBUFFERED_PRECONNECTED; solver output is buffered")
-os.environ.setdefault("GFORTRAN_UNBUFFERED_PRECONNECTED", "y")
+
+
+class SolverOutputDisabled(RuntimeError):
+    """The TokaMaker object's print setting (``settings.pm``) is off: the solver then prints no iteration lines, and
+    every solve's residual history and VSC current would be unknown (every solve a failure)."""
 
 MU0 = 4.0e-7 * np.pi
 #: Coil roles understood by :class:`ForwardModel` (k-file adapter ``meta['coil_roles']``).
@@ -388,7 +392,21 @@ class FortranStdout:
 NO_SOLVER_HISTORY = ("no solver output captured ('Starting non-linear GS solver' not found): the residual history "
                      "and the vertical-stability coil current (vsc_A) of this solve are unknown, so the solve is not "
                      "accepted; the Fortran output is buffered when GFORTRAN_UNBUFFERED_PRECONNECTED=y was not set "
-                     "before the Fortran runtime was loaded (before numpy or the solver library was imported)")
+                     "before the Fortran runtime was loaded (before numpy or the solver library was imported), and "
+                     "the solver prints nothing when the process-wide print setting is off (settings.pm=False sent by "
+                     "update_settings of any TokaMaker object in the process)")
+
+PM_OFF = ("the TokaMaker print setting settings.pm is False: the solver then prints no iteration lines, and the "
+          "forward model reads each solve's residual history and vertical-stability coil current from them; set "
+          "settings.pm = True and call update_settings() (the setting is process-wide in the solver)")
+
+
+def check_solver_output(gs):
+    """Refuse (:class:`SolverOutputDisabled`) a TokaMaker object whose print setting ``settings.pm`` is off.  The
+    setting is process-wide in the solver: another TokaMaker object's ``update_settings`` can turn it off unseen
+    here, which then shows as :data:`NO_SOLVER_HISTORY` on the solves."""
+    if getattr(getattr(gs, "settings", None), "pm", None) is False:
+        raise SolverOutputDisabled(PM_OFF)
 
 _NUM = r"[-+]?\d\.\d{4}E[-+]\d{2}"
 _ITER = re.compile(rf"^\s*(\d+)\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s*$")
@@ -716,6 +734,7 @@ class ForwardModel:
         pts, lc, reg, coil_dict, cond_dict = mesh
         self.gs.setup_model(pts, lc, reg, cond_dict=cond_dict, coil_dict=coil_dict, order=fe_order, F0=float(F0))
         self.gs.set_coil_vsc(dict(s.vsc))
+        check_solver_output(self.gs)
         self.cut_cells = configure_cut_cells(self.gs, s.lcfs_cut_cells, self.solver_build)
         self.F0 = float(F0)
         self.defaults = self._read_settings()
@@ -1055,6 +1074,7 @@ class ForwardModel:
         """
         t_all = time.perf_counter()
         s, gs = self.settings, self.gs
+        check_solver_output(gs)
         xj, yj = (np.asarray(v, float) for v in jphi)
         xp, pp = (np.asarray(v, float) for v in pressure)
         for xx in (xj, xp):

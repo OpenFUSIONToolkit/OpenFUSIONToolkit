@@ -199,3 +199,18 @@ def test_verification_history_is_checked_against_its_iteration_count():
         v = res.record["policy"]["verification"]
         assert v["history_consistent"] is ok and v["warm_its"] == 2
         assert v["vsc_A"] == (-12.33 if ok else None) and res.record["vsc_A"] == v["vsc_A"]
+
+
+def test_a_solver_with_its_print_setting_off_is_refused_by_name():
+    """The solver prints its iteration lines only with ``settings.pm`` on; with it off the forward model refuses up
+    front with a named error instead of failing every solve."""
+    text = "\n".join(["Starting non-linear GS solver", _line(1, -10.0), _line(2, -11.0), _line(3, -12.34), ""])
+    fm = _stub_forward_model(text)
+    fm.gs.settings.pm = False
+    with pytest.raises(FW.SolverOutputDisabled, match="settings.pm"):
+        _solve(fm)
+    assert fm.n_solves == 0
+    fm.gs.settings.pm = True
+    assert _solve(fm).status == "converged"
+    assert "settings.pm" in FW.NO_SOLVER_HISTORY
+
