@@ -1779,7 +1779,8 @@ END SUBROUTINE imp_density
 !! ln Lambda_ii (`ion_charge_model`): 1 = the Koh multi-species form with main ions of charge 1,
 !! Z^4 = (n_e/n_i) Z_eff, and Z = max(n_e/n_i,1) in ln Lambda_ii; 2 = the main-ion charge, 1, in both, as
 !! the 2002 erratum prescribes for Sauter 1999 eqs. 18c and 18e (with `bs_model` 2 and `ln_lambda_model` 2
-!! this is the published model).
+!! this is the published model). Main ions are taken to be hydrogen isotopes (charge 1) in every option and in
+!! @ref imp_density; other main-ion species (for example helium) are not supported.
 !! The main-ion density enters the collisionality and the Coulomb logarithms; the ion pressure and
 !! its gradient also count `nimp` (at T_i) if present. Gradients are taken on the nodes; the LCFS is
 !! not a node, and the values there (and on the axis, if it is a node) are extrapolated.
@@ -1802,7 +1803,8 @@ INTEGER(i4), INTENT(in) :: ion_charge_model !< Ion charge in nu_i*, ln Lambda_ii
 REAL(r8), INTENT(out) :: jdotB(0:n_psi) !< <j_BS.B> [T A/m^2], jdotB(0) the LCFS value (extrapolated)
 REAL(r8), INTENT(out) :: jphi_bs(0:n_psi) !< Bootstrap current as TokaMaker jphi = <j_phi> [A/m^2], with jphi_pd
 REAL(r8), INTENT(out) :: jphi_pd(0:n_psi) !< Pressure-driven part of jphi_bs [A/m^2]
-INTEGER(i4), INTENT(out) :: ierr !< 0 on success, -1 if a gradient or the boundary extrapolation failed (warned)
+INTEGER(i4), INTENT(out) :: ierr !< 0 on success, -1 if a gradient or the boundary extrapolation failed, or the
+!! current is not finite at a node other than the axis (warned)
 REAL(r8), OPTIONAL, INTENT(in) :: nimp(n_psi) !< Impurity density counted in the ion pressure [m^-3]
 REAL(r8), OPTIONAL, INTENT(out) :: ravgs(n_psi,3) !< <R>, <1/R>, <1/R^2> on psi_N from the Sauter pass
 REAL(r8), OPTIONAL, INTENT(out) :: qa(n_psi,2) !< q and dA/dpsi_N on psi_N from the Sauter contour pass (see @ref sauter_fc)
@@ -1866,7 +1868,7 @@ dT_e_dpsi = -dT_e_dpsi
 dT_i_dpsi = -dT_i_dpsi
 dn_e_dpsi = -dn_e_dpsi
 dn_i_dpsi = -dn_i_dpsi
-Zdom = 1.0_r8    ! main (dominant) ion charge (deuterium)
+Zdom = 1.0_r8    ! main-ion charge: hydrogen isotopes only (see above)
 ! Ion charge in ln Lambda_ii: max(n_e/n_i,1), or the main-ion charge (Sauter 1999 eq. 18e with the 2002 erratum)
 Z_lnLam = MAX(ne/ni, 1.0_r8)
 IF(ion_charge_model == 2)Z_lnLam = Zdom
@@ -1935,10 +1937,19 @@ IF(diagnose)THEN
   WRITE(*,'(A,3ES12.4)') '    jphi_bs  : ', jphi_bs(1), jphi_bs(n_psi/2), jphi_bs(n_psi)
 END IF
 CONTAINS
-!> Zero non-finite values (where F -> 0) and extrapolate to the LCFS/axis, where q is undefined
+!> Extrapolate to the LCFS and the axis node (if present), where q is undefined and nu* infinite; a value
+!! that is not finite at any other node is an error
 SUBROUTINE finish(a)
 REAL(r8), INTENT(inout) :: a(0:n_psi)
-WHERE(.NOT.(ABS(a) < 1.0e99_r8)) a = 0.0_r8
+INTEGER(i4) :: n_in
+n_in = MERGE(n_psi-1, n_psi, psi_N(n_psi) == 1.0_r8)
+IF(.NOT.ALL(ABS(a(1:n_in)) < 1.0e99_r8))THEN
+  CALL oft_warn('bootstrap_eval: bootstrap current not finite inside the plasma')
+  ierr = -1
+  RETURN
+END IF
+a(0) = 0.0_r8
+a(n_in+1:n_psi) = 0.0_r8
 CALL extrap_jbs_boundaries(n_psi, psi_N, a, ierr)
 END SUBROUTINE finish
 END SUBROUTINE bootstrap_eval
@@ -2313,8 +2324,8 @@ END SUBROUTINE redl_bootstrap
 !------------------------------------------------------------------------------
 !> Bootstrap coefficients of Sauter, Angioni and Lin-Liu, Phys. Plasmas 6, 2834 (1999), eqs. 14-17,
 !! with the + sign of the 0.315 term of alpha (eq. 17b) of the Erratum, Phys. Plasmas 9, 5140 (2002).
-!! The erratum's (1-R_pe)/R_pe factor of the ion-temperature term is in the assembly of @ref redl_bootstrap;
-!! its main-ion charge in the ion terms (eqs. 18c, 18e) is not used (see @ref bootstrap_eval).
+!! The (1-R_pe)/R_pe factor of the ion-temperature term is in the assembly of @ref redl_bootstrap; the main-ion
+!! charge of the ion collisionality and logarithm (eqs. 18c, 18e) is `ion_charge_model` = 2 of @ref bootstrap_eval.
 !! Z = Z_eff in every coefficient (as the Redl 2021 fits of @ref redl_bootstrap).
 !------------------------------------------------------------------------------
 SUBROUTINE sauter_coefs(n, Zeff, fT, nu_e_star, nu_i_star, L31, L32, L34, alpha)

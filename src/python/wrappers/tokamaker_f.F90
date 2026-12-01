@@ -104,7 +104,7 @@ TYPE, BIND(C) :: tokamaker_boot_ops_type
   INTEGER(c_int)  :: ln_lambda_model = 1          !< Coulomb logarithms: 1 NRL, 2 Sauter 1999
   LOGICAL(c_bool) :: imp_pressure = .FALSE.       !< Count the impurity in the ion pressure
   INTEGER(c_int)  :: bs_model = 1                 !< Bootstrap coefficients: 1 Redl 2021, 2 Sauter 1999
-  INTEGER(c_int)  :: ion_charge_model = 1         !< Ion charge in nu_i*, ln Lambda_ii: 1 Koh form, 2 main-ion charge
+  INTEGER(c_int)  :: ion_charge_model = 1         !< Ion charge in nu_i*, ln Lambda_ii: 1 Koh form, 2 main-ion charge 1
 END TYPE tokamaker_boot_ops_type
 !---------------------------------------------------------------------------------
 !> TokaMaker wrapper object for Python API
@@ -647,6 +647,10 @@ IF((bops%bs_model<1).OR.(bops%bs_model>2))THEN
   CALL copy_string('Invalid bs_model (1 Redl 2021, 2 Sauter 1999)',error_str)
   RETURN
 END IF
+IF((bops%ln_lambda_model<1).OR.(bops%ln_lambda_model>2))THEN
+  CALL copy_string('Invalid ln_lambda_model (1 NRL, 2 Sauter 1999)',error_str)
+  RETURN
+END IF
 IF((bops%ion_charge_model<1).OR.(bops%ion_charge_model>2))THEN
   CALL copy_string('Invalid ion_charge_model (1 Koh form, 2 main-ion charge)',error_str)
   RETURN
@@ -814,7 +818,7 @@ REAL(c_double), INTENT(in) :: nimp(npsi) !< Impurity density [m^-3] (used if imp
 INTEGER(c_int), VALUE, INTENT(in) :: ln_lambda_model !< Coulomb logarithms: 1 NRL, 2 Sauter 1999
 INTEGER(c_int), VALUE, INTENT(in) :: imp_mode !< Impurity in the ion pressure: 0 none, 1 @ref grad_shaf_bootstrap::imp_density, 2 nimp
 INTEGER(c_int), VALUE, INTENT(in) :: bs_model !< Bootstrap coefficients: 1 Redl 2021, 2 Sauter 1999
-INTEGER(c_int), VALUE, INTENT(in) :: ion_charge_model !< Ion charge in nu_i*, ln Lambda_ii: 1 Koh form, 2 main-ion charge
+INTEGER(c_int), VALUE, INTENT(in) :: ion_charge_model !< Ion charge in nu_i*, ln Lambda_ii: 1 Koh form, 2 main-ion charge 1
 REAL(c_double), INTENT(out) :: profs(npsi,6) !< <j_BS.B> [T A/m^2], field-aligned and pressure-driven jphi [A/m^2], f_t, nu_e*, nu_i*
 REAL(c_double), INTENT(out) :: geom(npsi,8) !< Geometry of the evaluation's flux-surface pass: eps, (R_max+R_min)/2 [m], q,
 !! <R> [m], <1/R> [1/m], <1/R^2> [1/m^2], <|B|> [T], <|B|^2> [T^2]
