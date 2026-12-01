@@ -314,3 +314,34 @@ def test_one_mse_formula():
     np.testing.assert_array_equal(
         M.tan_gamma_imas(c, B[:, 0], B[:, 2], B[:, 1], 1e4, -2e3),
         diag.mse_from_field(B, c, 1e4, -2e3, quantity="tan_polarisation_angle"))
+
+
+def test_mse_zero_denominator_is_no_angle():
+    # a chord whose denominator vanishes has no angle: NaN in both forms (never +-pi/2), excluded with the reason
+    B = np.array([[0.05, -1.9, -0.32], [0.05, -1.9, -0.32]])
+    c = np.array([[-0.8, 0, 0, 0, 0.03, -0.6, 0.7, 0, 0], [-0.8, 0, 0, 0, 0, 0, 0, 0, 0]])
+    for q in diag.MSE_QUANTITIES:
+        v = diag.mse_from_field(B, c, quantity=q)
+        assert np.isfinite(v[0]) and np.isnan(v[1])
+    eq = FakeEq()
+    geo = {"r": [1.8, 1.9], "z": [0.0, 0.0], "coefficients": c}
+    syn = diag.mse(eq, geo)
+    assert np.isfinite(syn.value[0]) and np.isnan(syn.value[1])
+    assert syn.reason.tolist() == ["", diag.REASON_MSE_ZERO_DENOMINATOR]
+    ms = MeasurementSet("synthetic", 1.0, 0.01, {"mse": _group("mse", [syn.value[0], 0.3], [2e-3, 2e-3], **geo)})
+    tab = score(eq, ms, groups=["mse"])
+    assert tab.excluded["mse"] == [("mse1", diag.REASON_MSE_ZERO_DENOMINATOR)] and tab.n_valid("mse") == 1
+
+
+def test_coil_currents_named_by_labels_when_no_coil_names():
+    # one rule everywhere: geometry['coil_names'] when given, else the channel labels
+    from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import coil_names
+    eq = FakeEq()
+    g = ConstraintGroup(name="pf_current", labels=["C2", "C1"], measured=[-2.0e4, 1.5e4], sigma=[100.0, 100.0],
+                        valid=[True, True], meta={"sigma_model": "test"})
+    assert coil_names(g) == ["C2", "C1"]
+    tab = score(eq, MeasurementSet("synthetic", 1.0, 0.01, {"pf_current": g}), groups=["pf_current"])
+    np.testing.assert_array_equal(tab.model["pf_current"], [-2.0e4, 1.5e4])
+    assert tab.chi2("pf_current") == 0.0
+    g.geometry["coil_names"] = ["C1", "C2"]
+    assert coil_names(g) == ["C1", "C2"]

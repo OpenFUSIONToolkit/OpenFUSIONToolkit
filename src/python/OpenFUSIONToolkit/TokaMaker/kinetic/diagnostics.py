@@ -98,6 +98,8 @@ REASON_OUTSIDE_LCFS = ("outside the last closed flux surface: a profile given "
 REASON_NONFINITE = "the model evaluated to a non-finite value"
 #: Reason recorded for a channel with non-finite or non-physical geometry.
 REASON_BAD_GEOMETRY = "non-finite or non-physical (R <= 0) channel geometry"
+#: Reason recorded for an MSE chord whose denominator is exactly zero (no angle is defined).
+REASON_MSE_ZERO_DENOMINATOR = "MSE: the denominator of tan(gamma) is zero at this chord: no angle is defined"
 
 TWO_PI = 2.0 * np.pi
 
@@ -537,11 +539,10 @@ def probe_reproduction(model, reference, sigma, tolerance_rms):
     """Per-signal agreement of modeled probe signals with a reference (e.g. EFIT's calculated signals).
 
     ``z = (model - reference) / sigma`` over channels with finite values and ``sigma > 0``; returns ``{"z",
-    "rms", "max_abs", "argmax", "n", "tolerance_rms", "passed", "passed_rms", "passed_per_signal_max"}`` with
-    ``passed = passed_rms = rms <= tolerance_rms`` and, reported beside it, ``passed_per_signal_max =
+    "rms", "max_abs", "argmax", "n", "tolerance_rms", "passed", "passed_per_signal_max"}`` with
+    ``passed = rms <= tolerance_rms`` and, reported beside it, ``passed_per_signal_max =
     max_abs <= tolerance_rms`` (the same tolerance applied to every signal; ``argmax`` the channel index of
-    ``max_abs``).  Both readings are reported; ``passed`` keeps the rms reading.  The tolerance is the
-    caller's stated criterion; it is recorded, not chosen here.
+    ``max_abs``).  The tolerance is the caller's stated criterion; it is recorded, not chosen here.
     """
     model, reference, sigma = (np.asarray(x, dtype=float).ravel() for x in (model, reference, sigma))
     use = np.isfinite(model) & np.isfinite(reference) & np.isfinite(sigma) & (sigma > 0.0)
@@ -553,7 +554,7 @@ def probe_reproduction(model, reference, sigma, tolerance_rms):
     zmax = float(np.max(np.abs(z[use])))
     return {"z": z, "rms": rms, "max_abs": zmax, "argmax": int(np.nanargmax(np.abs(z))), "n": int(use.sum()),
             "tolerance_rms": float(tolerance_rms), "passed": bool(rms <= tolerance_rms),
-            "passed_rms": bool(rms <= tolerance_rms), "passed_per_signal_max": bool(zmax <= tolerance_rms)}
+            "passed_per_signal_max": bool(zmax <= tolerance_rms)}
 
 
 def bpol_probe(eq, geometry, model="finite_length", n_avg=PROBE_N_AVG_DEFAULT):
@@ -695,10 +696,20 @@ def mse_from_field(B, coefficients, e_r=0.0, e_z=0.0, sign_pol=1.0,
     ``B_R`` and ``B_Z``, ``sign_tor`` multiplies ``B_phi``: a STATED map from
     the equilibrium's current/field orientation to the discharge's, never a
     fit.  ``quantity`` selects ``gamma = arctan(tan gamma)`` [rad], in
-    (-pi/2, pi/2), or ``tan gamma``.
+    (-pi/2, pi/2), or ``tan gamma``.  Where the denominator is exactly zero
+    both forms are NaN (:func:`mse` records :data:`REASON_MSE_ZERO_DENOMINATOR`).
     """
     if quantity not in MSE_QUANTITIES:
         raise ValueError(f"mse: quantity must be one of {MSE_QUANTITIES}")
+    num, den = _mse_num_den(B, coefficients, e_r, e_z, sign_pol, sign_tor)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        tg = num / den
+    tg = np.where(den == 0.0, np.nan, tg)       # no angle at a zero denominator (never +-pi/2)
+    return np.arctan(tg) if quantity == "polarisation_angle" else tg
+
+
+def _mse_num_den(B, coefficients, e_r, e_z, sign_pol, sign_tor):
+    """Numerator and denominator of :func:`mse_from_field`."""
     B = np.asarray(B, dtype=float).reshape(-1, 3)
     c = np.asarray(coefficients, dtype=float).reshape(-1, 9)
     if c.shape[0] != B.shape[0]:
@@ -708,9 +719,7 @@ def mse_from_field(B, coefficients, e_r=0.0, e_z=0.0, sign_pol=1.0,
     ez = np.broadcast_to(np.asarray(e_z, dtype=float), (B.shape[0],))
     num = c[:, 0] * bz + c[:, 1] * br + c[:, 2] * bphi + c[:, 3] * er
     den = c[:, 4] * bz + c[:, 5] * br + c[:, 6] * bphi + c[:, 7] * er + c[:, 8] * ez
-    with np.errstate(divide="ignore", invalid="ignore"):
-        tg = num / den
-    return np.arctan(tg) if quantity == "polarisation_angle" else tg
+    return num, den
 
 
 def mse(eq, geometry, e_r=None, e_z=None, sign_pol=1.0, sign_tor=1.0,
@@ -739,6 +748,9 @@ def mse(eq, geometry, e_r=None, e_z=None, sign_pol=1.0, sign_tor=1.0,
     bad = (reason == "") & ~(np.isfinite(val) & np.isfinite(er) & np.isfinite(ez))
     val = np.where(bad, np.nan, val)
     reason[bad] = REASON_NONFINITE
+    with np.errstate(invalid="ignore"):
+        zero = bad & (_mse_num_den(B, geometry["coefficients"], er, ez, sign_pol, sign_tor)[1] == 0.0)
+    reason[zero] = REASON_MSE_ZERO_DENOMINATOR
     return Synthetic(val, reason)
 
 

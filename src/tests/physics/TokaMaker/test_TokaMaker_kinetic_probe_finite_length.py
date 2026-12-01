@@ -184,4 +184,4 @@ def test_probe_reproduction_reports_rms_and_per_signal_maximum():
     out = diag.probe_reproduction([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.15], [0.1] * 4, 0.8)
     assert out["rms"] == pytest.approx(0.75, rel=1e-12) and out["max_abs"] == pytest.approx(1.5, rel=1e-12)
     assert out["argmax"] == 3
-    assert out["passed"] and out["passed_rms"] and not out["passed_per_signal_max"]
+    assert out["passed"] and "passed_rms" not in out and not out["passed_per_signal_max"]
