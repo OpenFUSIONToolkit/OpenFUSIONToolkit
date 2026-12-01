@@ -283,8 +283,8 @@ def read_fortran_namelist(file0, silent=True, b_arr=False):
     dictionary. Names are case-insensitive, as in Fortran: a name is keyed by its spelling at its first
     assignment, and an assignment to an element or section of an array read earlier (`NAME(i) = ...`,
     `NAME(i:j) = ...`) sets those elements; one that cannot be applied is kept under its own key, as written. A
-    name assigned again in the same group takes the later value, as in Fortran; a name already read from an
-    earlier group keeps the earlier group's value. Several assignments may share a line; comments (`!` outside
+    name assigned again, in the same group or in a later one, takes the later value, as a Fortran program reading
+    the groups in order would. Several assignments may share a line; comments (`!` outside
     quoted strings) and text outside the groups are ignored, but an assignment after the end of a group and
     before the next one raises `ValueError` (it would not be read). After the first group, `comment:` outside
     strings and comments ends the input. A file without group headers is read as one group. The last
@@ -380,12 +380,9 @@ def read_fortran_namelist(file0, silent=True, b_arr=False):
 
     data_dict = OrderedDict()
     spelling = {}
-    key_group = {}
     for i, (igroup, key, value_text) in enumerate(assignments):
         element = _NML_ELEMENT.fullmatch(key)
         name = key.split('(')[0].strip().upper()
-        if key_group.setdefault(name, igroup) != igroup:
-            continue
         if element is not None:
             value = _namelist_value(value_text, True)
             if _namelist_set_elements(data_dict, spelling.get(name), element, value):
