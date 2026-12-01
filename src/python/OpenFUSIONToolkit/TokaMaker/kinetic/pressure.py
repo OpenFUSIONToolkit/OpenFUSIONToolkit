@@ -43,12 +43,6 @@ from the solved fields; Thomson compares n_e and T_e (not pressure) mapped throu
 no pressure or beta constraint.  Any pressure-like constraint must compare in the full frame
 (:func:`pressure_frames`, :func:`full_pressure`).
 
-Edge taper: the taper (:mod:`.edge`) acts on P' only and holds p(psi_N = 1) fixed, so
-``p_sep`` is unchanged by it.  With the ``edge_pinned`` / ``last_node`` variants the
-full-frame interior pressure drops by one constant and the solver target becomes
-``(p_axis - p_sep) * pax_ratio``; with ``pressure_conserving`` it does not
-(:func:`solver_inputs_with_taper`).
-
 Delivery: :func:`save_full_pressure_eqdsk` writes a g-file whose ``PRES`` is the full
 pressure (TokaMaker's ``lcfs_pressure``; ``PPRIME`` unchanged, so ``PRES`` still
 differentiates to it).
@@ -154,28 +148,6 @@ def solver_inputs(psi_n, pressure, *, pprime=None, psi_scale=None,
         if integ != 0.0:
             out["implied_solver_rescale"] = pax / (-integ)
     return out
-
-
-def solver_inputs_with_taper(psi_n, pressure, pprime, psi_scale, spec,
-                             separatrix_pressure=SEPARATRIX_PRESSURE_DEFAULT, **taper_kw):
-    """:func:`solver_inputs` combined with an edge taper (:class:`.edge.EdgeTaperSpec`).
-
-    The taper acts on P' and holds p(1) = p_sep fixed.  The solver target is
-    ``pax_offset * pax_ratio`` so that the interior P' handed to the solver is the input's:
-    for ``edge_pinned`` / ``last_node`` that lowers the full-frame interior pressure by the
-    record's ``dp_inside``; for ``pressure_conserving`` ``pax_ratio`` is 1 to round-off.
-    Returns (x, pprime, pax, record); the record carries ``p_sep``, the taper record (its
-    pressures in the full frame) and the frame of every pressure-like number."""
-    from .edge import apply_edge_taper
-    base = solver_inputs(psi_n, pressure, pprime=pprime, separatrix_pressure=separatrix_pressure)
-    t = apply_edge_taper(psi_n, pprime, pressure, psi_scale=psi_scale, **spec.kwargs(), **taper_kw)
-    pax = base["pax"] * t.record["pax_ratio"]
-    rec = dict(separatrix_pressure=separatrix_pressure, p_sep=base["p_sep"], p_sep_applied=base["p_sep_applied"],
-               p_axis_full=base["p_axis"], pax_untapered=base["pax"], pax=pax, taper_variant=spec.variant,
-               taper=t.record, p_sep_after_taper=(float(t.pressure[-1]) if t.pressure is not None else None),
-               frames=dict(pax="solver", pax_untapered="solver", p_axis_full="full", p_sep="full",
-                           taper_pressures="full (the input pressure's frame; p(1) = p_sep held fixed)"))
-    return t.psi_n, t.pprime, pax, rec
 
 
 def full_pressure(solver_pressure, p_sep):

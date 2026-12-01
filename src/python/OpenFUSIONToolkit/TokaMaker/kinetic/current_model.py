@@ -67,8 +67,7 @@ receives psi_N knots from :func:`.coordinates.solver_knots` (default: uniform in
 current pass's equilibrium, plus the domain-edge rule's outer-layer knots).  Default: the outer
 layer (psi_N > 0.995) is resolved for the solver by the domain-edge knot and two interior knots in
 it; four layer knots gave the same reliability and cost on the public fixture, and the flat
-solver stall seen on some real cases is not lifted by them (the stall gate of :mod:`.edge` is
-unchanged).
+solver stall seen on some real cases is not lifted by them.
 
 Pass-consistency loop (:func:`consistent_solve`): evaluate (1)-(4) on the current equilibrium,
 solve (:class:`.forward.ForwardModel`), repeat, until
@@ -1172,7 +1171,7 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
     used = None
     if initial_profiles is not None:
         x0, j0, p0 = (np.asarray(v, float) for v in initial_profiles)
-        r0 = fm.solve((x0, j0), (x0, p0), ipv, init="keep", label=f"{label}:initial", lock_case=False)
+        r0 = fm.solve((x0, j0), (x0, p0), ipv, init="keep", label=f"{label}:initial")
         passes.append(dict(k=-1, initial_profiles=True, solve_status=r0.status,
                            its=r0.record["attempts"][-1].get("its"), solve_wall_s=r0.wall_s))
         if not r0.converged:
@@ -1292,10 +1291,7 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
             rec["relaxed_plain_step"] = True
         passes.append(rec)
         if not res.converged:
-            st = ("limit_cycle_untapered_lock" if res.status == "failed_limit_cycle_untapered_lock"
-                  or rec.get("anderson_fallback") == "failed_limit_cycle_untapered_lock"
-                  or rec.get("relaxation_fallback") == "failed_limit_cycle_untapered_lock" else "solve_failed")
-            return ConsistentResult(False, st, k, asm_k, lag_k, res,
+            return ConsistentResult(False, "solve_failed", k, asm_k, lag_k, res,
                                     dict(passes=passes, reason=res.status, q_check=qrec, **_opts()),
                                     round(time.perf_counter() - t0, 3))
         try:
