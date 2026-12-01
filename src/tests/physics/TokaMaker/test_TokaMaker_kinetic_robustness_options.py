@@ -5,7 +5,7 @@
 #------------------------------------------------------------------------------
 """The NON-DEFAULT robustness options of the pass loop and of the fit, on mocked models (no OFT).
 
-Pass loop (``current_model.consistent_solve``; the mock of ``test_pass_loop_safeguard.py``: the solve stores its
+Pass loop (``current_model.consistent_solve``; the mock of ``test_TokaMaker_kinetic_current_model_pass_loop.py``: the solve stores its
 input, the next assembly returns ``G`` of it, so the loop is a fixed-point iteration with a known map):
 
 * defaults: the option is off, the loop record carries no ``robustness`` entry and no pass is relaxed, and

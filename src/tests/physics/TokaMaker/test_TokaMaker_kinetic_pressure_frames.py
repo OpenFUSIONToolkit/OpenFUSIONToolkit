@@ -3,77 +3,23 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""``OpenFUSIONToolkit.TokaMaker.kinetic.pressure``: separatrix pressure, the two pressure frames, delivery.
+"""The two pressure frames in the fit's record (``fit.pressure_frames_record``) and the scored groups (none is
+pressure-like).
 
-Synthetic only.  The solver-side g-file round trip is in ``test_pressure_frames_solver.py``.
+Synthetic only.  The formulas of ``OpenFUSIONToolkit.TokaMaker.kinetic.pressure`` are tested in
+``test_TokaMaker_kinetic_pressure.py``, the solver-side g-file round trip in
+``test_TokaMaker_kinetic_pressure_frames_solver.py``.
 """
 import os
 import sys
 
 import numpy as np
-import pytest
 
 _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
-from OpenFUSIONToolkit.TokaMaker.kinetic import pressure as P  # noqa: E402
 from OpenFUSIONToolkit.TokaMaker.kinetic.score import SCORED_GROUPS  # noqa: E402
-
-
-def _profile(n=101, p_sep=5.0e3, s=0.5):
-    # full-frame p = 1e5 (1 - x^2) + p_sep; dp/dpsi_N = -2e5 x; P' = dp/dpsi = -2e5 x / s
-    x = np.linspace(0.0, 1.0, n)
-    p = 1.0e5 * (1.0 - x ** 2) + p_sep
-    return x, p, -2.0e5 * x / s, s
-
-
-def test_offset_keeps_pprime_and_has_no_inflation():
-    x, p, pp, s = _profile()                      # p_sep = 5e3 = 4.8 % of p_axis
-    r = P.solver_inputs(x, p, pprime=pp, psi_scale=s)
-    assert r["pprime"].tobytes() == pp.tobytes() and r["pprime_source"] == "given (unchanged)"
-    assert r["p_sep"] == 5.0e3 and r["p_sep_applied"] == 5.0e3 and r["pax"] == 1.0e5
-    assert r["p_sep_over_p_axis"] == pytest.approx(5.0e3 / 1.05e5)
-    # the solver's uniform rescale pax / (-s int P') is 1: linear P' integrates exactly
-    assert r["implied_solver_rescale"] == pytest.approx(1.0, abs=1e-12)
-    assert r["legacy_pprime_inflation"] == pytest.approx(1.05e5 / 1.0e5)
-    leg = P.solver_inputs(x, p, pprime=pp, psi_scale=s, separatrix_pressure="legacy")
-    assert leg["pax"] == 1.05e5 and leg["p_sep_applied"] == 0.0
-    assert leg["implied_solver_rescale"] == pytest.approx(1.05, rel=1e-12)     # the inflation
-    built = P.solver_inputs(x, p, psi_scale=s)                                 # PCHIP-built P'
-    # PCHIP's one-sided end slopes differ from the analytic derivative near the axis by up
-    # to 1e3 here (0.25 % of max |P'|); interior agreement is tighter
-    np.testing.assert_allclose(built["pprime"], pp, rtol=0, atol=3e-3 * abs(pp).max())
-    np.testing.assert_allclose(built["pprime"][5:], pp[5:], rtol=1e-2)
-
-
-def test_refusals():
-    x, p, pp, s = _profile()
-    with pytest.raises(P.NegativeSeparatrixPressure):
-        P.solver_inputs(x, p - 1.0e4, pprime=pp)
-    with pytest.raises(ValueError):
-        P.solver_inputs(x, np.full_like(x, 3.0), pprime=pp)           # pax = 0
-    with pytest.raises(ValueError):
-        P.solver_inputs(x, p, pprime=pp, separatrix_pressure="bogus")
-    with pytest.raises(ValueError):
-        P.solver_inputs(x, p)                                           # neither pprime nor psi_scale
-    assert P.solver_pax(np.array([10.0, -1.0]), "legacy") == 10.0      # legacy never reads the edge
-
-
-def test_pressure_frames_formulas():
-    st = dict(vol=20.0, W_MHD=3.0e5, beta_pol=1.2, beta_tor=2.0, beta_n=1.8, P_ax=1.0e5)
-    f = P.pressure_frames(st, 5.0e3)
-    pvol = 2.0e5
-    fac = 1.0 + 5.0e3 * 20.0 / pvol
-    assert f["factor"] == pytest.approx(fac)
-    assert f["full"]["W_MHD"] == pytest.approx(3.0e5 + 1.5 * 5.0e3 * 20.0)
-    for k in ("beta_pol", "beta_tor", "beta_n"):
-        assert f["full"][k] == pytest.approx(st[k] * fac)
-    assert f["full"]["P_ax"] == 1.05e5 and f["solver"]["W_MHD"] == 3.0e5
-    z = P.pressure_frames(st, 0.0)
-    assert z["factor"] == 1.0 and z["full"] == z["solver"]
-    with pytest.raises(ValueError):
-        P.pressure_frames(dict(vol=1.0, W_MHD=0.0), 1.0)
 
 
 def test_nothing_scored_is_pressure_like():
@@ -102,4 +48,3 @@ def test_pressure_frames_record_of_a_solve():
     assert leg["computed"] and leg["p_sep"] == 0.0 and leg["full"] == leg["solver"] and leg["p_sep_kinetic"] == 1.0e3
     assert FIT.pressure_frames_record(None, None)["computed"] is False
     assert FIT.pressure_frames_record(NS(stats=dict(vol=1.0), record=dict(p_sep=1.0)), None)["computed"] is False
-

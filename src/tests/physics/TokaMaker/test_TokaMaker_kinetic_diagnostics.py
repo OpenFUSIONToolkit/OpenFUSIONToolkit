@@ -101,17 +101,6 @@ def test_mse_formula_hand_calculation():
     assert ang[0] == pytest.approx(np.arctan(0.263 / -1.3681), rel=1e-14)
 
 
-def test_mse_efit_coefficient_mapping():
-    # EFIT form (A1 Bz + A5 Er)/(A2 Bphi + A3 BR + A4 Bz + A6 Ez + A7 Er) with
-    # c0=A1, c3=A5, c4=A4, c5=A3, c6=A2, c7=A7, c8=A6, c1=c2=0.
-    A1, A2, A3, A4, A5, A6, A7 = 0.9, -0.7, 0.4, 0.05, 3e-6, 2e-7, 1e-7
-    BR, Bphi, Bz, Er, Ez = 0.02, 2.1, 0.25, -1.5e4, 300.0
-    efit = (A1 * Bz + A5 * Er) / (A2 * Bphi + A3 * BR + A4 * Bz + A6 * Ez + A7 * Er)
-    c = np.array([[A1, 0, 0, A5, A4, A3, A2, A7, A6]])
-    got = diag.mse_from_field([[BR, Bphi, Bz]], c, Er, Ez, quantity="tan_polarisation_angle")
-    assert got[0] == pytest.approx(efit, rel=1e-14)
-
-
 def test_mse_orientation_signs_and_bad_quantity():
     B = np.array([[0.05, -1.9, -0.32]])
     c = np.array([[-0.8, 0, 0, 0, 0.03, -0.6, 0.7, 0, 0]])

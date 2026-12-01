@@ -4,14 +4,14 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 """Live-solver test of the DEFAULT core treatment (``pytest -m solver``): the resistive q floor of
-``current_model.CurrentModelSettings()`` and the default fit ``fit.FitSettings()`` on the public synthetic fixture.
+``current_model.CurrentModelSettings()`` on the public synthetic fixture.
 
 Fixture of ``kinetic_fit_testing`` (its truth: the default model's consistent state at the default parameters, and
-its noisy synthetic measurements).  Nothing is asserted about the parameters: (a) the relaxed consistent solve under
-the default settings (q floor 1, the default pass budget and acceleration) reaches ``"consistent"``, the floor acts
-on this case (q0 below 1 in the plain steady state), its q check passes, and Ip is the target; (b) one default fit
-stops by a stopping test.  No setting, tolerance or pass
-budget is changed for this test.
+its noisy synthetic measurements): the relaxed consistent solve under the default settings (q floor 1, the default
+pass budget and acceleration) reaches ``"consistent"``, the floor acts on this case (q0 below 1 in the plain steady
+state), its q check passes, and Ip is the target.  No setting, tolerance or pass budget is changed for this test.
+The default fit is tested live in ``test_TokaMaker_kinetic_closure_default.py`` and
+``test_TokaMaker_kinetic_zero_noise_default.py``.
 
 ``OFT_env`` is a per-process singleton, so the live work runs in one child interpreter that writes JSON.
 
@@ -37,7 +37,6 @@ pytestmark = pytest.mark.slow
 
 def child(out):
     from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
-    from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
     rec = {}
     fm, kin, src, cfg_truth, init, ip = B._setup()
     tr = CM.consistent_solve(fm, kin, src, {}, cfg_truth, label="truth", initial_profiles=init)
@@ -58,11 +57,6 @@ def child(out):
                           core=(r0.assembly or {}).get("core"), q_check=r0.record.get("q_check"),
                           ip=r0.solve.stats.get("Ip") if r0.converged else None, ip_target=float(fm.ip_measured),
                           dj=[p.get("dj") for p in r0.record.get("passes", [])])
-    fm.restore(snap)
-    fr = FIT.reconstruct(fm, kin, src, cfg, FIT.FitSettings(), start=snap, label="default_fit")
-    rec["fit"] = dict(status=fr.status, stopping_summary=fr.record.get("stopping_summary"),
-                      core=fr.record.get("core"), core_vs_floor=fr.record.get("core_vs_floor"),
-                      params=fr.params, n_solves=fr.record.get("n_solves"))
     with open(out, "w") as fh:
         json.dump(B._jsonable(rec), fh, indent=1)
 
@@ -91,13 +85,6 @@ def test_default_relaxed_solve_is_consistent(result):
     assert core["acted"] and core["q_min_before"] < 1.0 and core["n_cells_flattened"] >= 1
     assert r["q_check"]["passed"] is True
     assert r["ip"] == pytest.approx(r["ip_target"], rel=1e-3)
-
-
-def test_default_fit_stops_by_a_stopping_test(result):
-    f = result["fit"]
-    assert f["status"] in ("converged", "converged_within_noise"), f["status"]
-    assert f["core"]["core_relaxation"] == "q_floor" and "q_axis_model_minus_floor" in f["core_vs_floor"]
-    assert "f" not in f["params"] and "log_strength" not in f["params"]
 
 
 if __name__ == "__main__":

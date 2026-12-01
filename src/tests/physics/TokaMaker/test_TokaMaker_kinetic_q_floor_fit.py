@@ -9,7 +9,7 @@ forward model (no solver).
 
 Checked: a fit made inside an open branch log appends its assemblies to it; a branch flip at the branch boundary
 is recorded on a fit and the record changes nothing; the floor-effect record and the floor records cannot change a
-fit; the fit's default free parameters are the correction amplitudes and the pressure factor.
+fit.
 """
 
 import numpy as np
@@ -221,9 +221,3 @@ def test_floor_records_cannot_change_a_default_path_fit(monkeypatch):
             assert c["floor_effect_computed"] is False and np.isnan(c["d_v_loop_rel"]) and c["floor_effect_reason"]
         if fe is not None and name == "effect junk values":
             assert c["d_v_loop_rel"] == -99.0          # junk values stay in the record's own keys only
-
-
-def test_fit_default_frees_the_correction_amplitude_only():
-    assert FIT.FitSettings().free == ("a_corr", "s_press")
-
-

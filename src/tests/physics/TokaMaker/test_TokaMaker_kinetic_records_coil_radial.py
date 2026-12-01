@@ -3,11 +3,9 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""Fast tests (no solver) of two records that steer nothing:
+"""Fast tests (no solver) of records that steer nothing (the producing equilibrium's midplane table on the kinetic
+inputs is tested in ``test_TokaMaker_kinetic_kinetics.py``):
 
-* the producing equilibrium's midplane table on the kinetic inputs (``assemble_kinetic_inputs(...,
-  midplane_radius=...)``): kept on the result, stated in its record ("not supplied" without it), refused when it is
-  not two strictly increasing finite arrays, and without any effect on the profiles (compared bit for bit);
 * the vertical-stability coil current read from the solver's iteration lines (``forward.parse_history``: column 7
   of the last line of the last solver block), checked on constructed solver output;
 * a forward solve (on a stub solver) whose solver output is not captured (buffered Fortran output): a recorded
@@ -22,50 +20,6 @@ import pytest
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
 from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
-from OpenFUSIONToolkit.TokaMaker.kinetic import kinetics as KI
-
-
-def _inputs():
-    x = np.linspace(0.0, 1.0, 51)
-    ne = 4e19 * (1.0 - 0.8 * x ** 2)
-    te = 2e3 * (1.0 - 0.9 * x ** 2)
-    return x, ne, te, 0.8 * te, dict(zeff_candidates={"vb": ("zeff", np.full_like(x, 1.8))}, zeff_source="vb",
-                                     z_imp=6.0, coordinate="rho_tor_norm", n_fast="none",
-                                     ti_coverage=dict(points=dict(value=[1.5e3], psi_N=[0.2]), core_psi_n_max=None))
-
-
-def test_midplane_table_is_kept_and_stated_and_changes_no_profile():
-    x, ne, te, ti, kw = _inputs()
-    mp = np.linspace(0.0, 1.02, 30)
-    mr = 1.7 + 0.6 * np.sqrt(mp)
-    a = KI.assemble_kinetic_inputs(x, ne, te, ti, **kw)
-    b = KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr, "producer"), **kw)
-    assert a.midplane_radius is None and a.record["midplane_radius"] == "not supplied"
-    assert b.midplane_radius["source"] == "producer"
-    assert np.array_equal(b.midplane_radius["psi_n"], mp) and np.array_equal(b.midplane_radius["r_m"], mr)
-    assert b.record["midplane_radius"].startswith("supplied: producer, 30 points")
-    for k in ("x", "ne", "te", "ti", "zeff", "ni", "nimp", "n_fast"):
-        assert np.array_equal(getattr(a, k), getattr(b, k)), k
-    assert np.array_equal(a.thermal_pressure_at(rho=x), b.thermal_pressure_at(rho=x))
-    c = KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr), **kw)
-    assert c.midplane_radius["source"] == "the producing equilibrium"
-
-
-@pytest.mark.parametrize("bad", ["psi_flat", "r_down", "nan", "length"])
-def test_midplane_table_refused_unless_strictly_increasing_and_finite(bad):
-    x, ne, te, ti, kw = _inputs()
-    mp = np.linspace(0.0, 1.0, 10)
-    mr = 1.7 + 0.5 * mp
-    if bad == "psi_flat":
-        mp[3] = mp[2]
-    elif bad == "r_down":
-        mr[-1] = mr[-3]
-    elif bad == "nan":
-        mr[4] = np.nan
-    else:
-        mr = mr[:-1]
-    with pytest.raises(ValueError, match="midplane_radius"):
-        KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr), **kw)
 
 
 def _line(i, vsc):
@@ -213,4 +167,3 @@ def test_a_solver_with_its_print_setting_off_is_refused_by_name():
     fm.gs.settings.pm = True
     assert _solve(fm).status == "converged"
     assert "settings.pm" in FW.NO_SOLVER_HISTORY
-
