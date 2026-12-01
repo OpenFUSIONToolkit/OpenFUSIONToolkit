@@ -193,3 +193,18 @@ def test_q_check_tests_the_extrapolated_axis_at_the_same_criterion():
     assert same["passed"] and same["axis"]["rel"] < 1e-12
     dflt = CO.q_consistency(re, qe, rm, qm)                   # default: axis values recorded, not tested
     assert dflt["passed"] is True and dflt["axis"]["tested"] is False and dflt["axis"]["rel"] > 0.01
+
+
+def test_q_check_names_the_values_at_the_first_point_of_the_range_apart_from_the_axis_values():
+    """The q check's values at the first point of its comparison range are q at rho_min (here 0.05), named so; the
+    axis values are the extrapolations under ``axis``; no top-level field carries an axis name."""
+    r = np.linspace(0.0244, 0.95, 186)
+    qe = 0.87 + 0.9 * r ** 2
+    qm = 0.90 + 0.9 * r ** 2
+    out = CO.q_consistency(r, qe, r, qm)
+    assert out["rho_min"] == 0.05
+    assert out["q_eq_at_rho_min"] == pytest.approx(0.87 + 0.9 * 0.05 ** 2, rel=1e-6)
+    assert out["q_model_at_rho_min"] == pytest.approx(0.90 + 0.9 * 0.05 ** 2, rel=1e-6)
+    assert out["axis"]["q0_eq"] == pytest.approx(0.87, rel=1e-12)
+    assert out["axis"]["q0_model"] == pytest.approx(0.90, rel=1e-12)
+    assert not any(k.startswith("q0") for k in out)

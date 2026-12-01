@@ -1110,14 +1110,16 @@ def q_check(lag, asm, stats, cfg):
     model q of the assembly that produced it (:func:`.coordinates.q_consistency`).  The two sides'
     extrapolated axis values are always computed and recorded (``axis``), but they enter the pass/fail
     verdict only with ``QCheckSettings(test_axis=True)``; the default (``test_axis=False``) tests the
-    interior only, and ``axis["tested"]`` says which.  ``q0_eq_axis`` (the traced q at psi_N =
-    :data:`Q_AXIS_PSIN`) and ``q0_model_axis`` (the model's innermost face value) are the raw near-axis
-    values, kept as diagnostics only: neither is an axis estimate the test uses."""
+    interior only, and ``axis["tested"]`` says which.  ``q_eq_traced_innermost`` (the equilibrium's traced q at
+    psi_N = :data:`Q_AXIS_PSIN`), ``q_model_innermost_face`` (the model's q on its innermost face) and their relative
+    difference ``innermost_rel`` are raw near-axis values, kept as diagnostics only: neither is an axis estimate the
+    test uses (those are ``axis["q0_eq"]`` and ``axis["q0_model"]``)."""
     ph = lag["phys"]
     out = q_consistency(ph["rho"], ph["q"], asm["q_model"]["rho"], asm["q_model"]["q"], cfg.q_check)
-    out["q0_eq_axis"] = ph.get("q_axis", np.nan)
-    out["q0_model_axis"] = float(np.asarray(asm["q_model"]["q"])[0])
-    out["q0_axis_rel"] = abs(out["q0_eq_axis"] - out["q0_model_axis"]) / out["q0_model_axis"]
+    out["q_eq_traced_innermost"] = ph.get("q_axis", np.nan)
+    out["q_model_innermost_face"] = float(np.asarray(asm["q_model"]["q"])[0])
+    out["innermost_rel"] = abs(out["q_eq_traced_innermost"] - out["q_model_innermost_face"]) / \
+        out["q_model_innermost_face"]
     return out
 
 

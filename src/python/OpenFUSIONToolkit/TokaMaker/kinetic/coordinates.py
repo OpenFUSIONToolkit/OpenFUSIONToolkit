@@ -299,8 +299,10 @@ def q_consistency(rho_eq, q_eq, rho_model, q_model, settings=None):
     model's q on rho_tor,norm.  Both are interpolated (PCHIP) onto ``n_rho`` points uniform in
     ``[rho_min, rho_max]`` (inside both tables; ``rho_min=None``: the larger of the two tables' first
     radii).  Returns a dict with
-    ``passed``, ``max_rel``, where it occurs, the axis values and their test (``axis``,
-    :func:`axis_q`), and the criterion.
+    ``passed``, ``max_rel``, where it occurs, q of both sides at the first point of the comparison range
+    (``q_eq_at_rho_min``, ``q_model_at_rho_min``, at ``rho_min``; not axis values), the axis values and their test
+    (``axis``, :func:`axis_q`: ``axis["q0_eq"]`` and ``axis["q0_model"]`` are the extrapolated axis values), and the
+    criterion.
     """
     s = settings or Q_CHECK_DEFAULT
     re, qe = np.asarray(rho_eq, float), np.abs(np.asarray(q_eq, float))
@@ -337,7 +339,8 @@ def q_consistency(rho_eq, q_eq, rho_model, q_model, settings=None):
         ax.update(passed=False, reason=str(exc))
     passed = interior_ok and (ax["passed"] or not s.test_axis)
     return dict(passed=passed, interior_passed=interior_ok, max_rel=float(rel[i]), rho_at_max=float(r[i]),
-                q_eq_at_max=float(a[i]), q_model_at_max=float(b[i]), q0_eq=float(a[0]), q0_model=float(b[0]),
+                q_eq_at_max=float(a[i]), q_model_at_max=float(b[i]), q_eq_at_rho_min=float(a[0]),
+                q_model_at_rho_min=float(b[0]), rho_min=float(r[0]),
                 axis=ax, criterion=s.as_dict(), rel_profile=dict(rho=r.tolist(), rel=rel.tolist()))
 
 
