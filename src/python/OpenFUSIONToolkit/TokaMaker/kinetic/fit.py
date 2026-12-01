@@ -778,7 +778,7 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
     target0 = fm.anchor_target() if defer else None
     fr = _reconstruct_checked(fm, kin, src, cfg, settings=base, params0=params0, start=start,
                               initial_profiles=initial_profiles, label=label, speed=speed, start_box_out=box,
-                              defer_box=dbox)
+                              defer_box=dbox, record_settings=st)
 
     def data_chi2(r):
         try:
@@ -812,7 +812,8 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         ndbox = {} if defer else None
         ntarget = fm.anchor_target() if defer else None
         new = _reconstruct_checked(fm, kin, src, cfg, settings=base, params0=dict(fr.params), start=keep_state,
-                                   label=f"{label}:anchor{k}", speed=speed, start_box_out=nbox, defer_box=ndbox)
+                                   label=f"{label}:anchor{k}", speed=speed, start_box_out=nbox, defer_box=ndbox,
+                                   record_settings=st)
         c_old, c_new = data_chi2(fr), data_chi2(new)
         kept = bool(new.status in CONVERGED_STATUSES and c_new < c_old)
         steps.append(dict(step=k, status=new.status, chi2_data=c_new, kept=kept, move=move))
@@ -881,7 +882,7 @@ def _complete_deferred(fm, chain, steps, stop):
 
 
 def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None,
-                         label="fit", speed=None, start_box_out=None, defer_box=None):
+                         label="fit", speed=None, start_box_out=None, defer_box=None, record_settings=None):
     """One fit of :func:`reconstruct` with its branch log (``start_box_out`` receives the starting parameters; ``defer_box``: :func:`_follow_anchor` with ``anchor_follow_defer_final_jacobian``, receives
     ``complete`` when the fit was returned without its final Jacobian)."""
     token = blog = parent = None
@@ -898,7 +899,7 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
         with _speed.speed_scope(eff):                 # each in-process option set as in eff, also when off
             out = _reconstruct(fm, kin, src, cfg, settings=settings, params0=params0, start=start,
                                initial_profiles=initial_profiles, label=label, speed=speed,
-                               start_box=start_box, **dkw)
+                               start_box=start_box, record_settings=record_settings, **dkw)
     finally:
         if token is not None:
             try:
@@ -953,9 +954,10 @@ def _note_jacobian(jacobians, log, i0, c, lab):
 
 
 def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None, label="fit",
-                 speed=None, start_box=None, defer_box=None):
+                 speed=None, start_box=None, defer_box=None, record_settings=None):
     """:func:`reconstruct` with its branch log open (``start_box`` receives the starting parameters; ``defer_box``:
-    see :func:`_reconstruct_checked`)."""
+    see :func:`_reconstruct_checked`; ``record_settings``: the caller's settings, recorded as ``settings`` when this
+    fit runs under internal ones -- the fits of the moving anchor target, :func:`_follow_anchor`)."""
     t_all = time.perf_counter()
     speed_given = speed
     speed = _speed.check_speed(speed, fm)
@@ -992,7 +994,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     n0 = fm.n_solves
     i0 = len(getattr(fm, "iteration_log", None) or [])
     log = []
-    rec = dict(label=label, free=names, specs={n: _spec(n, settings) for n in names}, settings=settings.as_dict(),
+    rec = dict(label=label, free=names, specs={n: _spec(n, settings) for n in names},
+               settings=(record_settings or settings).as_dict(),
                model_settings=cfg.as_dict(), fit_groups=groups, excluded_groups=excluded, iterations=log,
                forward=None, kinetics_source=getattr(kin, "source", ""), sources_source=src.source,
                sources_convention=dict(src.convention),

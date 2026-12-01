@@ -603,6 +603,12 @@ def test_default_fit_moves_the_anchor_target(monkeypatch):
     assert rec["applied"] and rec["max_steps"] == 8 and rec["fraction"] == 0.5
     assert rec["n_moves_kept"] == 1 and fm.moves == 2 and fm.target == 1
     assert [s["kept"] for s in rec["steps"]] == [True, True, False] and "did not fall" in rec["stop"]
+    # the record states the settings the caller gave (the moving target and the deferral on), not the internal
+    # settings of the fits made between the moves
+    assert out.record["settings"]["anchor_follow"] is True
+    assert out.record["settings"]["anchor_follow_defer_final_jacobian"] is True
+    assert out.record["settings"] == FIT.FitSettings(free=SAW_FREE).as_dict() | dict(
+        max_step=out.record["settings"]["max_step"])
 
 
 def test_anchor_follow_keeps_moves_while_the_fitted_chi2_falls(monkeypatch):
