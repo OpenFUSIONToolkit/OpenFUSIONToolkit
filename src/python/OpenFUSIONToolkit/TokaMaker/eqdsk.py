@@ -48,9 +48,23 @@ def _cocos_params(cocos_index):
     exp_Bp = 0 if cocos_index < 10 else 1
     base = cocos_index if cocos_index < 10 else cocos_index - 10
 
+    # O. Sauter and S. Yu. Medvedev, Comput. Phys. Commun. 184 (2013) 293, Table I:
+    #   base  sigma_Bp  sigma_RphiZ  sigma_rhothetaphi
+    #    1       +1         +1             +1
+    #    2       +1         -1             +1
+    #    3       -1         +1             -1
+    #    4       -1         -1             -1
+    #    5       +1         +1             -1
+    #    6       +1         -1             -1
+    #    7       -1         +1             +1
+    #    8       -1         -1             +1
+    # sigma_Bp: +1 if psi increases outward for Ip > 0 (in the COCOS's own phi)
     sigma_Bp = +1 if base in (1, 2, 5, 6) else -1
-    sigma_RpZ = +1 if base in (1, 2, 7, 8) else -1
-    sigma_rhotp = +1 if base in (1, 3, 5, 7) else -1
+    # sigma_RpZ: +1 if (R, phi, Z) is right-handed (odd COCOS), -1 if (R, Z, phi) is (even COCOS)
+    sigma_RpZ = +1 if base in (1, 3, 5, 7) else -1
+    # sigma_rhotp: +1 if (rho, theta, phi) is right-handed, -1 if (rho, phi, theta) is;
+    # sign(q) = sigma_rhotp * sign(Ip * B0)
+    sigma_rhotp = +1 if base in (1, 2, 7, 8) else -1
 
     return {
         "sigma_Bp": sigma_Bp,

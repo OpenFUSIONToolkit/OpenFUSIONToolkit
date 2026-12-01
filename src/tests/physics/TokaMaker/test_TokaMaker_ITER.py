@@ -91,6 +91,7 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
     if mygs_last is not None:
         del mygs_last
     mygs.save_eqdsk('tokamaker.eqdsk',nr=64,nz=64,lcfs_pad=0.001)
+    mygs.save_eqdsk('tokamaker_cocos2.eqdsk',nr=64,nz=64,lcfs_pad=0.001,cocos=2)
     mygs.save_ifile('tokamaker.ifile',npsi=64,ntheta=64,lcfs_pad=0.001)
     mygs.save_ifile('tokamaker_ext.ifile',npsi=64,ntheta=64,lcfs_pad=0.001,profile_derivs=True,psi_bounds=True)
     eq_info.update(ifile_errors(mygs,'tokamaker_ext.ifile'))
@@ -158,6 +159,18 @@ def test_ITER_eq(order,helicity):
     results = mp_run(run_ITER_case,(1.0,(order,),'',helicity))
     assert validate_dict(results,eq_dict)
     assert validate_eqdsk('tokamaker.eqdsk','ITER_test.eqdsk',helicity)
+    # The COCOS 2 file of the same equilibrium (psi, P' and FF' negated; F, B0, Ip and q kept) is, by Table I of
+    # Sauter and Medvedev (2013), the COCOS 7 file converted to COCOS 2 with Ip and B0 reversed; read in its own
+    # COCOS, each file gives a traced q with the sign of its q column and an enclosed current with the sign of Ip
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import read_geqdsk
+    eq7 = read_geqdsk(os.path.join(test_dir,'tokamaker.eqdsk'),cocos=7)
+    eq2 = read_geqdsk(os.path.join(test_dir,'tokamaker_cocos2.eqdsk'),cocos=2)
+    eq7to2 = eq7.cocosify(2,copy=True).flip_Bt_Ip(copy=True)
+    for key in ('SIMAG','SIBRY','PSIRZ','PPRIME','FFPRIM','FPOL','BCENTR','CURRENT','QPSI'):
+        assert np.array_equal(eq2._raw[key],eq7to2._raw[key]), key
+    for eq in (eq7,eq2):
+        assert np.all(np.sign(eq.q_profile[1:-1]) == np.sign(eq._raw['QPSI'][0]))
+        assert np.sign(eq.averages['ip'][-1]) == np.sign(eq._raw['CURRENT'])
     assert validate_ifile('tokamaker.ifile','ITER_test.ifile',helicity)
     # Optional records are written only on request and leave the others unchanged
     ifile = read_ifile(os.path.join(test_dir,'tokamaker.ifile'))
