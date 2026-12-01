@@ -248,7 +248,8 @@ def optimize_trajectories(mygs, lcfs, psi_lcfs, dt=0.1,
             mygs.set_resistivity({'type': 'linterp', 'x': psi_prof, 'y': eta_prof}, eq_idx=j)
             Vp[j] = mygs.calc_loopvoltage(eq_idx=j) / (2.0 * np.pi)
             # Flux consumed through slice j (including slice j). TODO (from original): check sign and 0.0321
-            psi_target[j] = psi_lcfs + np.trapezoid(Vp[:j+1], dx=dt)
+            cflux = np.trapezoid(Vp[:j+1], dx=dt)
+            psi_target[j] = psi_lcfs - cflux
             # Plasma linkage with each circuit, and the plasma's own flux at the points, in absolute units
             Phi[j], psi_pl, _ = plasma_terms(j)
             d[j] = psi_target[j] - psi_pl
