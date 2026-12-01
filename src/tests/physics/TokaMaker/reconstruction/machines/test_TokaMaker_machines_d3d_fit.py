@@ -99,7 +99,7 @@ json.dump(_jsonable(dict(
     flux_target_max_rel=float(np.max(np.abs(target - model_abs)) / np.max(np.abs(model_abs))),
     n_loops=int(kl.sum()), n_probes=int(kp.sum()), n_mse=int(nm), form=st.tables["flux_loop"].meta["coils_form"],
     rows_fl=rows["flux_loops"]["n_rows"], rows_pr=rows["probes"]["n_rows"], coils=rows["coils"],
-    ip_sign=rows["orientation"]["ip_sign"], ms_groups=sorted(ms.groups))), open(out, "w"))
+    ip_sign=rows["orientation"]["discharge"]["ip_sign"], ms_groups=sorted(ms.groups))), open(out, "w"))
 '''
 
 

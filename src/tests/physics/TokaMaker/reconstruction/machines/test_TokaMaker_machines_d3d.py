@@ -355,8 +355,8 @@ def test_measurement_set_passes_the_fit_checks(tmp_path, device):
     # the IMAS probe angle of the fit's convention is -AMP2
     assert M.probe_direction(-np.deg2rad(30.0)) == pytest.approx((0.8660254037844387, 0.5))
     # the fit's own checks: frame record (Ip > 0, MSE orientation), fit groups (MSE declared corrected), file round trip
-    rec = orientation_record(ms, 1.7 * 2.0)
-    assert rec["ip_sign"] == 1.0
+    _o, rec = orientation_record(ms, 1.7 * 2.0)
+    assert rec["discharge"]["ip_sign"] == 1.0 and rec["identity"]
     use, _ = fit_groups(ms, FitSettings())
     assert "mse" in use and "flux_loop" in use
     back = M.from_dict(json.loads(json.dumps(M.to_dict(ms))))
