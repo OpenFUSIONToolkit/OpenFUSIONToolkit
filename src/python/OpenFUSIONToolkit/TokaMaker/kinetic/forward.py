@@ -165,10 +165,11 @@ Q_90_PSIN = 0.9
 CUT_CELL_SETTINGS = {"lcfs_rule": (1, 0), "lcfs_cut_cells": (True, False)}
 #: The setting names as written in messages.
 CUT_CELL_SETTING = " or ".join(f"'{n}'" for n in CUT_CELL_SETTINGS)
-#: Exported library symbol of the cut-cell rule (gfortran name of the module procedure).  Its presence in the
-#: loaded library is checked against the Python package's settings: the Python settings structure and the library
-#: must come from ONE build, or the settings passed to the solver are misaligned.
-CUT_CELL_LIBRARY_SYMBOL = "__oft_gs_MOD_gs_cut_cell_rule"
+#: Exported library symbol of the cut-cell rule, the module procedure ``gs_cut_cell_rule`` of module ``oft_gs`` as
+#: each supported Fortran compiler names it (GNU, then Intel ifx/ifort).  Its presence in the loaded library is
+#: checked against the Python package's settings: the Python settings structure and the library must come from ONE
+#: build, or the settings passed to the solver are misaligned.
+CUT_CELL_LIBRARY_SYMBOLS = ("__oft_gs_MOD_gs_cut_cell_rule", "oft_gs_mp_gs_cut_cell_rule_")
 #: Values of :attr:`ForwardSettings.lcfs_cut_cells`: ``"if_available"`` (default) on when the build provides the
 #: setting, otherwise the build's own point test; ``"on"`` required (a build without it is refused); ``"off"``
 #: the point test also on a build that provides the setting.
@@ -254,9 +255,9 @@ def solver_build():
 
     * ``provides_lcfs_cut_cells``: the Python package's TokaMaker settings have a cut-cell setting
       (:data:`CUT_CELL_SETTINGS`) AND its settings structure has the same field AND the loaded library exports the
-      cut-cell rule (:data:`CUT_CELL_LIBRARY_SYMBOL`).  The three must agree; any disagreement (a Python package of
-      one build with the library of another) raises ``RuntimeError``, because the settings structure would be
-      misaligned;
+      cut-cell rule (one of :data:`CUT_CELL_LIBRARY_SYMBOLS`, recorded as ``library_symbol``).  The three must
+      agree; any disagreement (a Python package of one build with the library of another) raises ``RuntimeError``,
+      because the settings structure would be misaligned;
     * ``cut_cell_setting``: the name of that setting (``lcfs_rule`` or ``lcfs_cut_cells``), None without one;
     * ``liboftpy_path``, ``liboftpy_sha256``: the library file that was loaded and its hash.  The hash is the
       reliable build identifier: the package version and the revision in the solver's banner are the same for a
@@ -276,7 +277,8 @@ def solver_build():
     struct_name = cut_cell_setting(f[0] for f in tm_interface.tokamaker_settings_cstruct._fields_)
     in_python = name is not None
     in_struct = struct_name is not None and struct_name == name
-    in_library = hasattr(lib, CUT_CELL_LIBRARY_SYMBOL)
+    symbol = next((s for s in CUT_CELL_LIBRARY_SYMBOLS if hasattr(lib, s)), None)
+    in_library = symbol is not None
     if not (in_python == in_struct == in_library and struct_name == name):
         raise RuntimeError(f"inconsistent OpenFUSIONToolkit build: cut-cell setting {name!r} in the Python settings, "
                            f"{struct_name!r} in the settings structure, cut-cell rule in the loaded library "
@@ -284,7 +286,7 @@ def solver_build():
     py_files = {n: os.path.abspath(m.__file__) for n, m in (("TokaMaker/_core.py", tm_core),
                                                              ("TokaMaker/_interface.py", tm_interface))}
     build = dict(provides_lcfs_cut_cells=bool(in_python), cut_cell_setting=name,
-                 library_symbol=CUT_CELL_LIBRARY_SYMBOL,
+                 library_symbol=symbol,
                  oft_python=os.path.dirname(os.path.abspath(OpenFUSIONToolkit.__file__)),
                  oft_version=getattr(OpenFUSIONToolkit, "__version__", None),
                  liboftpy_path=lib_path,

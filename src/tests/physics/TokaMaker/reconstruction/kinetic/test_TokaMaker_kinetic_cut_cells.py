@@ -171,7 +171,7 @@ def test_solver_build_refuses_a_python_package_and_library_of_different_builds(m
     has = bool(set(FW.CUT_CELL_SETTINGS) & set(vars(_core.tokamaker_settings())))
     monkeypatch.setattr(FW, "_BUILD_CACHE", {})
     # pretend the library does (unpatched Python package) or does not (patched package) carry the rule
-    monkeypatch.setattr(FW, "CUT_CELL_LIBRARY_SYMBOL", "oftpy_init" if not has else "no_such_symbol_in_liboftpy")
+    monkeypatch.setattr(FW, "CUT_CELL_LIBRARY_SYMBOLS", ("oftpy_init",) if not has else ("no_such_symbol_in_liboftpy",))
     with pytest.raises(RuntimeError, match="must come from one build"):
         FW.solver_build()
     monkeypatch.setattr(FW, "_BUILD_CACHE", {})
