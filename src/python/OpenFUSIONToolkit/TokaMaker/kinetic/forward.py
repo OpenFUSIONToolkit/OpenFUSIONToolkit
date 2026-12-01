@@ -83,8 +83,8 @@ record; :meth:`ForwardModel.settings_record` holds the case-level settings (rows
 Units and frames: TokaMaker psi per radian; flux-loop targets for ``set_flux_constraints`` are
 ``2 pi psi_TM = -psi_IMAS`` (OFT ``fit_flux_eval`` evaluates ``+2 pi psi_TM``, :mod:`.diagnostics`
 ``-2 pi psi_TM``); coil rows ``weight * mu0 * (I - target)`` with ``I`` in A (OFT
-``tokamaker_set_coil_regmat`` multiplies targets by mu0; checked in the Fortran).  Plasma current must be positive (TokaMaker refuses a negative Ip target): a
-reversed-Ip discharge is solved in the positive frame and the caller states the map.
+``tokamaker_set_coil_regmat`` multiplies targets by mu0; checked in the Fortran).  The measured plasma current
+must be positive: a set with measured Ip <= 0 is refused (:func:`orientation_record`).
 
 Device data (mesh, coil names, VSC gains, the reference boundary, F0) are all supplied by the
 caller; nothing device-specific is defined here.
@@ -109,6 +109,7 @@ import numpy as np
 
 from . import diagnostics as _diag
 from . import pressure as _pressure
+from .interfaces import COIL_ROLES, coil_names
 
 # gfortran buffers unit 6 unless GFORTRAN_UNBUFFERED_PRECONNECTED=y is set before the Fortran runtime loads; the
 # residual history and the VSC current are read from that output (see FortranStdout).  The library is loaded when
@@ -127,8 +128,6 @@ class SolverOutputDisabled(RuntimeError):
     every solve's residual history and VSC current would be unknown (every solve a failure)."""
 
 MU0 = 4.0e-7 * np.pi
-#: Coil roles understood by :class:`ForwardModel` (k-file adapter ``meta['coil_roles']``).
-COIL_ROLES = ("held", "fitted", "free")
 #: Verified-convergence criterion (decided, fixed): warm re-solve reproduces these.
 VERIFY_AXIS_M = 5.0e-4
 VERIFY_REL = 1.0e-3
@@ -685,8 +684,9 @@ class ForwardModel:
     reference_boundary : array (n, 2)
         The anchor: (R, Z) points of a prior equilibrium's last closed surface.
     coil_roles : dict, optional
-        Coil name -> role (:data:`COIL_ROLES`); default ``measurements.groups['pf_current']
-        .meta['coil_roles']``.  Coils of the mesh without a role or a measurement are free.
+        Coil name -> role (:data:`.interfaces.COIL_ROLES`); default ``measurements.groups['pf_current']
+        .meta['coil_roles']``.  A coil with a measurement needs a stated role (refused otherwise); coils of the
+        mesh without a measurement and without a role are free.
     settings : ForwardSettings
     oft_env : OFT_env, optional
         An existing OFT environment (one per process); created with ``settings.nthreads`` if None.
@@ -863,8 +863,8 @@ class ForwardModel:
         off_abs = fl.meta.get("absolute_offset")
         if off_abs is None or form == "undetermined":
             raise ValueError("flux-loop group has no absolute gauge (meta 'absolute_offset' / 'coils_form'); "
-                             "an absolute flux reference (k-file SIREF) is required: the loops enter the solve in the "
-                             "absolute gauge")
+                             "an absolute flux reference (k-file SIREF, or the absolute gauge the IMAS adapter sets) "
+                             "is required: the loops enter the solve in the absolute gauge")
         tgt_imas = np.asarray(fl.measured, float) + float(off_abs)
         self._fl = dict(mask=vfl, loc=loc_fl[vfl], target=-tgt_imas[vfl],
                         weight=1.0 / np.asarray(fl.sigma, float)[vfl])
@@ -906,10 +906,14 @@ class ForwardModel:
         # ---- coils
         pf = ms.groups.get("pf_current")
         roles = dict(coil_roles if coil_roles is not None else (pf.meta.get("coil_roles", {}) if pf else {}))
-        names = [str(n) for n in (pf.geometry.get("coil_names", pf.labels) if pf else [])]
+        names = coil_names(pf) if pf else []
         meas = {n: float(pf.measured[i]) for i, n in enumerate(names)} if pf else {}
         sig = {n: float(pf.sigma[i]) for i, n in enumerate(names)} if pf else {}
         regs, bounds, crec = [], {}, {}
+        unstated = [n for n in gs.coil_sets if n in meas and n not in roles]
+        if unstated:
+            raise ValueError(f"coils {unstated} have a measurement but no stated role: give each one of "
+                             f"{COIL_ROLES} (coil_roles, or the pf_current group's meta['coil_roles'])")
         for n in gs.coil_sets:
             role = roles.get(n, "free")
             if role not in COIL_ROLES:

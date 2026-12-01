@@ -190,6 +190,7 @@ from . import pressure as _pressure
 from . import solver_rows as _rows
 from . import speed as _speed
 from .score import chi2_summary, flux_offset_record, score
+from .interfaces import coil_names
 from ..sources.priors import DRIVEN_CURRENT_SCALE_SIGMA, FAST_ION_PRESSURE_SCALE_SIGMA
 
 #: The errors a record that evaluates the model (the correction effect, the placement map) records instead of raising:
@@ -382,7 +383,7 @@ def residual_vector(fm, ms, groups, settings, coil_roles):
         if g == "pf_current":
             grp = ms.groups[g]
             used = tab.used(g)
-            names = [str(n) for n in grp.geometry.get("coil_names", grp.labels)]
+            names = coil_names(grp)
             lab = [names[i] for i in np.nonzero(used)[0]]
             keep = np.array([coil_roles.get(n) == "fitted" for n in lab], dtype=bool)
             r = r[keep]
@@ -1085,7 +1086,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             return None, res
         rp, lp = _prior_rows(theta, names, settings)
         full = np.concatenate((r, rp))
-        all_groups = [g for g in ms.groups if g in ("flux_loop", "bpol_probe", "ip", "pf_current", "mse")]
+        all_groups = [g for g in ms.groups if g in settings.fit_groups]      # the scored set, in the set's order
         all_tab = score(fm.gs, ms, groups=all_groups)
         summ = headline_summary(all_tab, ms, coil_roles)
         summ_offset = flux_offset_record(all_tab)
@@ -1641,7 +1642,7 @@ def headline_summary(tab, ms, coil_roles):
         return out
     grp = ms.groups["pf_current"]
     used = tab.used("pf_current")
-    names = [str(n) for n in grp.geometry.get("coil_names", grp.labels)]
+    names = coil_names(grp)
     lab = [names[i] for i in np.nonzero(used)[0]]
     r = np.asarray(tab.residual("pf_current"), float)
     free = np.array([coil_roles.get(n, "free") == "free" for n in lab], dtype=bool)
@@ -1680,7 +1681,7 @@ def coil_residual_record(tab, ms, coil_roles):
         return dict(available=False, note="no scored pf_current group")
     grp = ms.groups["pf_current"]
     used = tab.used("pf_current")
-    names = [str(n) for n in grp.geometry.get("coil_names", grp.labels)]
+    names = coil_names(grp)
     lab = [names[i] for i in np.nonzero(used)[0]]
     r = np.asarray(tab.residual("pf_current"), float)
     keep = np.array([coil_roles.get(n, "free") != "free" for n in lab], dtype=bool)
