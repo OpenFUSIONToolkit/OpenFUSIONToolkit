@@ -46,8 +46,8 @@ data dictionary lacks or cannot hold exactly:
                     (readable summary of the ``mse`` group's ``meta``)
 ``meta``            :attr:`MeasurementSet.meta`
 
-**Format choice: JSON.**  It is standard-library only (this subpackage must
-not depend on h5py, see ``interfaces``), the files are KB-sized, diffable and
+**Format choice: JSON.**  It is standard-library only (the package does not
+depend on h5py, see ``interfaces``), the files are KB-sized, diffable and
 hashable, and Python writes floats with ``repr`` so the round trip is exact to
 the bit.  Non-finite values are written, by default, as the ``NaN`` /
 ``Infinity`` tokens Python's ``json`` reads back (not strict JSON; other
@@ -76,8 +76,8 @@ Groups not in :data:`~.interfaces.GROUP_IDS_PATHS` are written whole into
 
 **Machine bundle.**  :class:`MachineBundle` is the static, per-device (or
 per-era) sensor description the adapters need and the measurement file does
-not repeat: flux-loop positions, probe positions and directions, coil names
-(and optionally turns), other sensor geometry, and a reference to the
+not repeat: flux-loop positions, probe positions and directions, coil names,
+other sensor geometry, and a reference to the
 TokaMaker mesh file.  It is written as a separate JSON file
 (:func:`write_machine` / :func:`read_machine`).
 
@@ -226,15 +226,14 @@ def probe_angle(direction_r, direction_z):
                              np.asarray(direction_r, float)), 2.0 * np.pi)
 
 
-def efit_to_imas_coefficients(a1, a2, a3, a4, a5=None, a6=None, a7=None, a8=None):
+def efit_to_imas_coefficients(a1, a2, a3, a4, a5=None, a6=None, a7=None):
     """Map EFIT's MSE coefficients onto the 9 IMAS geometric coefficients.
 
-    EFIT k-file namelist INS, ``AA1GAM`` .. ``AA7GAM`` (``A8``, the B_R
-    numerator, is not a k-file variable and is zero for standard chords):
+    EFIT k-file namelist INS, ``AA1GAM`` .. ``AA7GAM``:
 
     .. code-block:: text
 
-        tan(gamma) = (A1 B_Z + A8 B_R + A5 E_R)
+        tan(gamma) = (A1 B_Z + A5 E_R)
                    / (A2 B_phi + A3 B_R + A4 B_Z + A6 E_Z + A7 E_R)
 
     (the A1..A7 coefficient form; cf. B. W. Rice et al., Phys.
@@ -245,9 +244,10 @@ def efit_to_imas_coefficients(a1, a2, a3, a4, a5=None, a6=None, a7=None, a8=None
 
     .. code-block:: text
 
-        c = [A1, A8, 0, A5,  A4, A3, A2, A7, A6]
+        c = [A1, 0, 0, A5,  A4, A3, A2, A7, A6]
 
-    Absent coefficients are zero.  Returns an (n, 9) array.
+    (the EFIT form has no B_R or B_phi numerator term).  Absent coefficients
+    are zero.  Returns an (n, 9) array.
     """
     a1 = np.atleast_1d(np.asarray(a1, dtype=float))
     z = np.zeros_like(a1)
@@ -255,22 +255,22 @@ def efit_to_imas_coefficients(a1, a2, a3, a4, a5=None, a6=None, a7=None, a8=None
     def _c(a):
         return z if a is None else np.broadcast_to(np.asarray(a, float), a1.shape)
 
-    return np.stack([a1, _c(a8), z, _c(a5), _c(a4), _c(a3), _c(a2), _c(a7), _c(a6)],
+    return np.stack([a1, z, z, _c(a5), _c(a4), _c(a3), _c(a2), _c(a7), _c(a6)],
                     axis=-1)
 
 
 def imas_to_efit_coefficients(c):
-    """Inverse of :func:`efit_to_imas_coefficients`: dict ``A1`` .. ``A8``.
+    """Inverse of :func:`efit_to_imas_coefficients`: dict ``A1`` .. ``A7``.
 
-    Refuses a non-zero B_phi numerator coefficient (``c[:, 2]``), which the
-    EFIT form has no slot for.
+    Refuses a non-zero B_R or B_phi numerator coefficient (``c[:, 1]``,
+    ``c[:, 2]``), which the EFIT form has no slot for.
     """
     c = np.atleast_2d(np.asarray(c, dtype=float))
     if c.shape[-1] != 9:
         raise ValueError(f"expected 9 coefficients per channel, got {c.shape[-1]}")
-    if np.any(c[:, 2] != 0.0):
-        raise ValueError("non-zero B_phi numerator coefficient has no EFIT equivalent")
-    return {"A1": c[:, 0], "A8": c[:, 1], "A5": c[:, 3], "A4": c[:, 4],
+    if np.any(c[:, 1] != 0.0) or np.any(c[:, 2] != 0.0):
+        raise ValueError("non-zero B_R or B_phi numerator coefficient has no EFIT equivalent")
+    return {"A1": c[:, 0], "A5": c[:, 3], "A4": c[:, 4],
             "A3": c[:, 5], "A2": c[:, 6], "A7": c[:, 7], "A6": c[:, 8]}
 
 
@@ -549,7 +549,7 @@ class MachineBundle:
     convention text :data:`.diagnostics.PROBE_LENGTH_CONVENTION`, to be
     recorded in ``meta['probe_length_convention']``; probes are then scored
     length-averaged by default, see :func:`.diagnostics.bpol_probe`);
-    ``coefficients`` (n, 9) for MSE; ``turns`` (optional) for coils.
+    ``coefficients`` (n, 9) for MSE; ``coil_names`` for coils.
     Adapters copy every per-channel key into the group geometry, so a
     ``length`` in the bundle reaches the scorer unchanged.
     Channels are listed in the order the device's own files use, so that
