@@ -28,7 +28,8 @@ def _python_bootstrap(mygs, x, Te, Ti, ne, ni, Zeff, nimp=None, ln_lambda='NRL',
     geometry of the current equilibrium sampled as solve_with_bootstrap(use_python_solve=True) samples it.
     Gradients are taken as the solver takes them (on psi in its node order, 0 at the LCFS, without the LCFS
     node) or as solve_with_bootstrap does (on all of x, divided by the flux range). ion_charge_model 2 (main-ion
-    charge 1 in nu_i* and ln Lambda_ii) is ion_collisionality_model 'unity' with the 'unity' ion logarithm.'''
+    charge 1 in nu_i* and ln Lambda_ii) is ion_collisionality_model 'unity' with the 'unity' ion logarithm. The
+    Sauter 1999 logarithms (ln_lambda_model 2) have no floor.'''
     ion_ln, ion_nu = ('unity', 'unity') if ion_charge_model == 2 else ('Zavg', 'Zavg_Zeff')
     from OpenFUSIONToolkit.TokaMaker.bootstrap import redl_bootstrap, calculate_ln_lambda
     xi = x[1:-1]
@@ -50,7 +51,7 @@ def _python_bootstrap(mygs, x, Te, Ti, ne, ni, Zeff, nimp=None, ln_lambda='NRL',
     dTe, dTi, dne, dnit = grad(Te), grad(Ti), grad(ne), grad(nit)
     Te, Ti, ne, ni, nit, Zeff = Te[1:-1], Ti[1:-1], ne[1:-1], ni[1:-1], nit[1:-1], Zeff[1:-1]
     ln_le, ln_lii = calculate_ln_lambda(Te, Ti, ne, ni, Zeff, electron_lnLambda_model=ln_lambda,
-                                        ion_lnLambda_model=ion_ln)
+                                        ion_lnLambda_model=ion_ln, floor=None if ln_lambda == 'sauter' else 10.0)
     jdotB, coeffs = redl_bootstrap(psi_N=xi, Te=Te, Ti=Ti, ne=ne, ni=ni, pe=EC*ne*Te, pi=EC*nit*Ti, Zeff=Zeff,
                                    R=R_geo, q=np.abs(q), eps=eps, fT=1.0 - fc, I_psi=f,
                                    dT_e_dpsi=dTe, dT_i_dpsi=dTi, dn_e_dpsi=dne, dn_i_dpsi=dnit,
@@ -78,6 +79,45 @@ def _rejects(fn, **kwargs):
     except Exception:
         return False
     return False
+
+
+def _collisionality_pin(F, Te_eV, ne):
+    '''Largest relative difference of eval_bootstrap's nu_e* and nu_i* (n_i = n_e, Z_eff = 1, ln_lambda_model and
+    ion_charge_model 2, T_i = T_e) at the interior nodes from a form that shares no constant with the code:
+    nu* = q R / (eps^1.5 v_t tau), v_t = sqrt(T/m) and the Braginskii collision times tau_e and tau_i, which give
+    nu* = C n q R ln(Lambda) / (T^2 eps^1.5) with C_i = e^2/(12 pi^1.5 eps_0^2) and C_e = sqrt(2) C_i (T in eV); and
+    the Coulomb logarithms ln Lambda_e = 15.2 - 0.5 ln(n/1E20) + ln(T/1 keV), ln Lambda_i = 17.3 - 0.5 ln(n/1E20)
+    + 1.5 ln(T/1 keV) (J. Wesson, Tokamaks, 3rd ed., Oxford, 2004). Sauter 1999 (eqs. 18b-18e) rounds these to
+    6.921E-18, 4.90E-18, 31.3 and 30.'''
+    from scipy.constants import e, epsilon_0
+    C_i = e**2/(12.0*np.pi**1.5*epsilon_0**2)
+    C_e = np.sqrt(2.0)*C_i
+    sl = slice(1, -1)
+    n, T = ne[sl], Te_eV[sl]
+    qR_eps = np.abs(F['q'][sl])*F['R_geo'][sl]/F['eps'][sl]**1.5
+    ln_e = 15.2 - 0.5*np.log(n/1.E20) + np.log(T/1.E3)
+    ln_i = 17.3 - 0.5*np.log(n/1.E20) + 1.5*np.log(T/1.E3)
+    nu_e = C_e*n*qR_eps*ln_e/T**2
+    nu_i = C_i*n*qR_eps*ln_i/T**2
+    return [float(np.max(np.abs(F['nu_e_star'][sl]/nu_e - 1.0))), float(np.max(np.abs(F['nu_i_star'][sl]/nu_i - 1.0)))]
+
+
+def _conversion_pin(mygs, x, F):
+    '''Largest difference, relative to the peak, between the solver's conversion of the Grad-Shafranov
+    <j.B> = F P' + F' <B^2>/mu_0 to <j_phi> (its field-aligned factor jphi_bs_raw/jdotB_bs_raw plus its
+    pressure-driven part jphi_pd_raw) and the Grad-Shafranov <j_phi> = <R> P' + <1/R> F F'/mu_0, with P', F, F'
+    of the equilibrium and the flux-surface averages of the same evaluation: an identity that holds for any
+    equilibrium. Only nodes where |<j.B>| exceeds 1 % of its peak are used for the factor.'''
+    from OpenFUSIONToolkit.util import mu0
+    sl = slice(1, -1)
+    _, f, fp, _, pp = mygs.get_profiles(psi=x[sl])
+    jdotB_gs = f*pp + fp*F['<|B|^2>'][sl]/mu0
+    jphi_gs = F['<R>'][sl]*pp + F['<1/R>'][sl]*f*fp/mu0
+    jdotB = F['jdotB_bs_raw'][sl]
+    use = np.abs(jdotB) > 1.E-2*np.max(np.abs(jdotB))
+    factor = F['jphi_bs_raw'][sl][use]/jdotB[use]
+    jphi_conv = factor*jdotB_gs[use] + F['jphi_pd_raw'][sl][use]
+    return float(np.max(np.abs(jphi_conv - jphi_gs[use]))/np.max(np.abs(jphi_gs)))
 
 
 def run_eval_parity(mesh_resolution, fe_order, mp_q):
@@ -115,6 +155,27 @@ def run_eval_parity(mesh_resolution, fe_order, mp_q):
         # Impurity density of imp_pressure (one impurity with quasineutrality and Z_eff) = the carbon density
         F = mygs.eval_bootstrap(x, Te_k, Te_k, ne, ni_c, setup['Zeff_val'], imp_pressure=True)
         results['imp_derived'] = _rel(F['jdotB_bs_raw'], evals['imp']['jdotB_bs_raw'])
+        # Cold edge (T divided by 1000): the Sauter 1999 logarithms fall below 10 and are not floored
+        F = mygs.eval_bootstrap(x, Te_k/1E3, Te_k/1E3, ne, ni_c, setup['Zeff_val'], ln_lambda_model=2)
+        P = _python_bootstrap(mygs, x, Te_eV/1E3, Te_eV/1E3, ne, ni_c, Zeff, ln_lambda='sauter')
+        results['cold/ln_lambda_min'] = P['ln_lambda_min']
+        for key in EVAL_KEYS:
+            results[f'cold/{key}'] = _rel(F[key][1:-1], P[key])
+        # Boundary values: linear extrapolation from the interior nodes with the second-order gradient there
+        for name, F_case in evals.items():
+            xi = x[1:-1]
+            for key in EVAL_KEYS[:3]:
+                y = F_case[key]
+                g = np.gradient(y[1:-1], xi, edge_order=2)
+                ref = (y[1] + g[0]*(x[0] - xi[0]), y[-2] + g[-1]*(x[-1] - xi[-1]))
+                scale = np.max(np.abs(y))
+                results[f'extrap/{name}/{key}'] = max(abs(y[0] - ref[0]), abs(y[-1] - ref[1]))/scale
+                results[f'extrap_finite/{name}/{key}'] = bool(np.isfinite(y[0]) and np.isfinite(y[-1]))
+        # Collisionalities against physical constants and the Coulomb logarithms of the Wesson formulary
+        F = mygs.eval_bootstrap(x, Te_k, Te_k, ne, ne, 1.0, ln_lambda_model=2, ion_charge_model=2)
+        results['collisionality'] = _collisionality_pin(F, Te_eV, ne)
+        # <j.B> -> <j_phi>: the solver's conversion maps the Grad-Shafranov <j.B> to the Grad-Shafranov <j_phi>
+        results['conversion'] = _conversion_pin(mygs, x, F)
         # Size of each option's effect on <j.B>
         F = mygs.eval_bootstrap(x, Te_k, Te_k, ne, ni_c, setup['Zeff_val'])
         results['imp_effect'] = _rel(evals['imp']['jdotB_bs_raw'], F['jdotB_bs_raw'])
@@ -199,6 +260,15 @@ def test_ITER_bootstrap_eval_parity(order):
     from the differently rounded abscissae, and the outermost interior node differs by the gradient stencil
     (one-sided in the solver; 1.0E-3 of its value), which is checked to exceed round-off. The derived impurity
     density equals the carbon density to round-off, which the gradient raises to 1.5E-14 in <j.B>.
+    With temperatures divided by 1000 the Sauter 1999 logarithms fall below 10 at the edge and the two still agree
+    (no floor in either). The axis and LCFS values of <j.B> and both currents are the linear extrapolations of the
+    interior (second-order gradient at the nearest interior node), to 1E-10 of the peak (the abscissae are rounded
+    differently in the solver's flux convention).
+    Independent pins: nu_e* and nu_i* (n_i = n_e, Z_eff = 1, ln_lambda_model and ion_charge_model 2) agree with
+    nu* = q R/(eps^1.5 v_t tau) from physical constants (Braginskii collision times, v_t = sqrt(T/m)) and Wesson's
+    Coulomb logarithms to 5E-3, the rounding of the published constants (measured 1.2E-3 and 1.9E-3); and the
+    conversion maps the Grad-Shafranov <j.B> = F P' + F'<B^2>/mu_0 to the Grad-Shafranov <j_phi> = <R> P' +
+    <1/R> F F'/mu_0 to round-off (bound 1E-12 of the peak).
     Invalid input (non-finite, non-physical on the nodes used, too few nodes, scalars other than Z_eff,
     conflicting or unconverted options, duplicate points) raises ValueError, T_e = 0 on the unused LCFS point
     changes nothing, psi_convention = 1 gives the mirror of psi_convention = 0 bitwise, and without an
@@ -213,7 +283,7 @@ def test_ITER_bootstrap_eval_parity(order):
               'nu_e_star': 1.0E-14, 'nu_i_star': 1.0E-14}
     for name in ('nrl', 'sauter', 'imp'):
         assert res[f'{name}/lcfs_nan']
-        assert res[f'{name}/ln_lambda_min'] > 10.0  # The floor of calculate_ln_lambda('sauter') is inactive
+        assert res[f'{name}/ln_lambda_min'] > 10.0  # Above the NRL floor of model 1
         for key, bound in bounds.items():
             assert res[f'{name}/{key}'] < bound, f'{name}/{key}'
             bound_swb = 4.0E-13 if key in ('jdotB_bs_raw', 'jphi_bs_raw') else bound
@@ -221,6 +291,18 @@ def test_ITER_bootstrap_eval_parity(order):
         for key in ('jdotB_bs_raw', 'jphi_bs_raw'):
             assert res[f'{name}/outermost/{key}'] > 1.0E-4, f'{name}/outermost/{key}'
     assert res['imp_derived'] < 1.5E-13
+    # Cold edge: the unfloored Sauter logarithms (below 10 there) agree as well
+    assert res['cold/ln_lambda_min'] < 10.0
+    for key, bound in bounds.items():
+        assert res[f'cold/{key}'] < bound, f'cold/{key}'
+    # Boundary values are the linear extrapolations of the interior
+    for key in [key for key in res if key.startswith('extrap/')]:
+        assert res[key] < 1.0E-10, key
+        assert res[key.replace('extrap/', 'extrap_finite/')], key
+    # Collisionalities from physical constants and Wesson's logarithms (constants rounded to 3-4 digits)
+    assert res['collisionality'][0] < 5.0E-3 and res['collisionality'][1] < 5.0E-3
+    # Conversion of <j.B> to <j_phi>
+    assert res['conversion'] < 1.0E-12
     # Each option changes <j.B> (measured: 8.0E-3 and 1.7E-3 of the peak)
     assert res['imp_effect'] > 4.0E-3
     assert res['sauter_effect'] > 9.0E-4
@@ -704,12 +786,20 @@ def run_sauter_insolve(mesh_resolution, fe_order, mp_q):
                     bootstrap_mod.solve_with_bootstrap(**py_args, ln_lambda_model=ln_model, ion_charge_model=ion_model)
                 except _Stop:
                     pass
+            # Cold edge: the logarithms of ln_lambda_model 2 fall below 10 and are not floored
+            try:
+                bootstrap_mod.solve_with_bootstrap(**dict(py_args, Te=Te/1E3, Ti=Te/1E3), ln_lambda_model=2,
+                                                   ion_charge_model=2)
+            except _Stop:
+                pass
         finally:
             bootstrap_mod.redl_bootstrap = redl_orig
         results['python_solve_models'] = [kw.get('coefficient_model', 'redl') for kw in seen[:3]] == \
             ['redl', 'redl', 'sauter']
         results['python_solve_ops'] = {'{0:d}{1:d}'.format(*ops): _python_solve_ops(kw, ops[1])
                                        for ops, kw in zip(py_ops, seen[3:])}
+        results['python_solve_cold'] = _python_solve_ops(seen[3+len(py_ops)], 2)[1:] + \
+            [float(min(np.min(seen[3+len(py_ops)]['ln_lambda_e']), np.min(seen[3+len(py_ops)]['ln_lambda_ii'])))]
         results['python_solve_rejects'] = (_rejects(bootstrap_mod.solve_with_bootstrap, **py_args, bs_model=3)
                                            and _rejects(bootstrap_mod.solve_with_bootstrap, **py_args, bs_model=2.0)
                                            and _rejects(bootstrap_mod.solve_with_bootstrap, **py_args, bs_model=2,
@@ -722,6 +812,21 @@ def run_sauter_insolve(mesh_resolution, fe_order, mp_q):
                                                         ln_lambda_model=2, use_OMFIT_sauter=True)
                                            and _rejects(bootstrap_mod.solve_with_bootstrap, **py_args,
                                                         ion_charge_model=2, use_OMFIT_sauter=True))
+        try:
+            bootstrap_mod.solve_with_bootstrap(**py_args, imp_pressure=True)
+            results['python_solve_imp_pressure'] = False
+        except NotImplementedError:
+            results['python_solve_imp_pressure'] = True
+        # A temperature of zero inside the plasma makes the current there not finite: the internal solve fails
+        # instead of setting it to zero
+        te_bad = np.array(Te/1e3)
+        te_bad[len(x)//2] = 0.0
+        try:
+            mygs.solve_bootstrap(**dict(kwargs, te_prof={'type': 'linterp', 'x': x, 'y': te_bad}), bs_model=2)
+            results['interior_nonfinite_fails'] = False
+        except Exception as e:
+            results['interior_nonfinite_fails'] = True
+            results['interior_nonfinite_msg'] = str(e)
     except Exception:
         import traceback
         traceback.print_exc()
@@ -744,7 +849,10 @@ def test_ITER_bootstrap_sauter_insolve(order):
     ion_charge_model (to round-off, bound 1E-12), its electron logarithm is Sauter's eq. 18d exactly with
     ln_lambda_model = 2 and not with 1, and its ion logarithm is the main-ion eq. 18e exactly with
     ion_charge_model = 2 and not with 1 (differences required to exceed 1E-4; measured 2.4E-2 for the electron and
-    1.7E-2 for the ion logarithm, and 5.6E-16 for the collisionality identity).
+    1.7E-2 for the ion logarithm, and 5.6E-16 for the collisionality identity). With temperatures divided by 1000
+    the logarithms of ln_lambda_model = 2 fall below 10 and are still eqs. 18d and 18e exactly (no floor, as in the
+    internal solve); imp_pressure, which the Python solve does not support, raises NotImplementedError. A zero
+    electron temperature at one interior node makes the internal solve fail (the current there is not finite).
     '''
     results = mp_run(run_sauter_insolve, (1.0, order), timeout=300)
     assert results is not None
@@ -761,6 +869,11 @@ def test_ITER_bootstrap_sauter_insolve(order):
         assert nu_i < 1.0E-12, ops
         assert (ln_e < 1.0E-14) if ops[0] == '2' else (ln_e > 1.0E-4), ops
         assert (ln_ii < 1.0E-14) if ops[1] == '2' else (ln_ii > 1.0E-4), ops
+    ln_e, ln_ii, ln_min = res['python_solve_cold']
+    assert ln_min < 10.0 and ln_e < 1.0E-14 and ln_ii < 1.0E-14
+    assert res['python_solve_imp_pressure']
+    print('interior_nonfinite_msg', res.get('interior_nonfinite_msg'))
+    assert res['interior_nonfinite_fails']
 
 
 def _sauter_1999_literal(mygs, x, Te, Ti, ne, ni, Zeff, nimp=None):
