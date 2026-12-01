@@ -267,7 +267,8 @@ result.record                      # every setting, default and diagnostic in ef
 ```
 
 - `measurements`: `kinetic.interfaces.MeasurementSet` (built by hand, by
-  `kinetic.adapters.imas_json.measurements_from_imas` from IMAS JSON, or by a machine module). The IMAS reader
+  `kinetic.adapters.imas_json.measurements_from_imas` from IMAS JSON, or by a machine module such as
+  `machines.d3d.to_measurement_set`). The IMAS reader
   follows the data dictionary of major version 3 (COCOS 11): it reads and records each IDS's data-dictionary version
   and refuses another major version, a COCOS other than 11 or an IDS without a stated version (the caller may state
   it, `data_dictionary=`); it takes the IDS time base of `homogeneous_time = 1`; it leaves saddle and other
@@ -364,10 +365,13 @@ iteration lines and is refused by name (`kinetic.forward.SolverOutputDisabled`).
 Everything device-specific is an argument: the mesh, the vertical stability coil pairing and the reference radius
 (`machine`), sensor geometry and uncertainties (inside the `MeasurementSet`), coil roles, the anchor outline, the
 kinetic profiles and the sources. A machine module (a later pull request, `OpenFUSIONToolkit.machines`, starting
-with DIII-D) supplies them from a device's own files: the device description (coil names, vertical stability pair,
-flux-loop reference), EFIT k-file and stored-array readers with the device's uncertainty rules, the transport-code
-source arrays, and a data fetch that only reuses a connection the user opened. Its outputs are the containers above;
-the class does not import it.
+with DIII-D) builds the measurement set and the sources from a device's own files: the coil names and the sensor
+tables of the user's EFIT machine description, EFIT k-file and stored-array readers with EFIT's uncertainty rules,
+their conversion to the `MeasurementSet` above (`machines.d3d.to_measurement_set`: flux-loop storage form and
+offset, coil roles, MSE stated as E_r-corrected or not), the transport-code source arrays as `SourceProfiles`, and a
+data fetch that runs on a login host the user names with the user's own ssh configuration (it may open a connection
+unless `require_existing_connection=True`). The vertical stability coil pairing, the reference radius, the anchor
+outline and the kinetic profiles stay the caller's; the class does not import the module.
 
 ## Known limits
 - **Single slice only.** `run(..., mode='slice')` is the only mode.
