@@ -67,8 +67,23 @@ Coordinate (``coordinate``, required, no default: the coordinate the producer ga
   CURRENT equilibrium's psi_N in every pass (recorded as "psi_N kept ... (mapped through ours)").
 * ``coordinate="rho_tor_norm"``: profiles on rho_tor,norm are placed by the CURRENT equilibrium's
   rho_tor,norm in every pass.
-* Planned: a geometric option that places the profiles by normalized outboard-midplane minor radius,
-  from the producer's midplane table (``midplane_radius``).  It is not available yet.
+Placement (``placement``, for ``coordinate="psi_n"`` only):
+
+* ``placement="psi_n"`` (default): psi_N kept, as above.
+* ``placement="minor_radius"`` (opt-in): every pass places the profiles by normalized outboard-midplane minor
+  radius x = (R - R_axis) / (R_sep - R_axis).  The producer's map x_prod(c) comes from its midplane table
+  (``midplane_radius``, built once here by :func:`.placement.producer_map`); the fit's map x_fit(psi_N) comes
+  from the horizontal ray through the magnetic axis of the equilibrium the pass is evaluated on
+  (:func:`.current_model.evaluate_geometry`).  A profile is evaluated at the producer label
+  c(psi_N) = x_prod^-1(x_fit(psi_N)), through its own interpolant in the producer coordinate.  Every array given on
+  ``x`` rides the same map: n_e, T_e, T_i, the chosen Z_eff and with it n_imp and n_i, and n_fast.  The fast-ion
+  pressure and the driven current (:class:`.current_model.SourceProfiles`) do not.  When the producer map cannot
+  be built (no table, or a guard of :func:`.placement.producer_map` fails) the inputs keep psi_N; that fallback is
+  recorded (``record["placement"]``) and warned about (:class:`PlacementFallbackWarning`).  With
+  ``coordinate="rho_tor_norm"`` the option is refused.  A fit whose first center does not start under the option is
+  made once more with psi_N kept, recorded and warned about (:func:`.fit.reconstruct`).  The fit's reported
+  uncertainties do not include the placement's dependence on the fit parameters: the Jacobian columns hold the map of
+  the center's pass fixed, so the covariance omits d(placement)/d(parameters) (stated in the fit's placement record).
 
 On the checked Z_eff route the rule places its measurement points by the positions they carry
 (:class:`.zeff_sources.MeasurementPoints` ``rho`` and ``psi_N``; for inputs on rho_tor,norm also through
@@ -90,6 +105,7 @@ from typing import Any, Dict, Optional
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
+from . import placement as _pl
 from . import zeff_sources as _zr
 
 EC = 1.602176634e-19
@@ -97,10 +113,26 @@ EC = 1.602176634e-19
 __all__ = ["KineticInputs", "assemble_kinetic_inputs", "zeff_from_impurity_density", "COORDINATES",
            "CHECKED", "ZEFF_RULE_OPTIONS", "FAST_IONS_NONE", "ti_coverage_check", "TiCoverageRefused",
            "TiCoverageWarning", "TI_COVERAGE_KEYS", "TI_ASSUMPTIONS", "TI_EQUAL_TO_ELECTRON", "TI_RATIO_TO_ELECTRON", "TI_COVERED",
-           "TI_NOT_COVERED"]
+           "TI_NOT_COVERED", "PLACEMENTS", "PSI_N_KEPT", "PLACEMENT_NEAR_AXIS", "PlacementFallbackWarning"]
 
 #: Coordinates a kinetic table can carry.
 COORDINATES = ("rho_tor_norm", "psi_n")
+#: Placements of profiles on psi_N (module docstring): psi_N kept (default) and normalized minor radius (opt-in).
+PLACEMENTS = ("psi_n", "minor_radius")
+#: ``x_map`` value of :meth:`KineticInputs.profiles_at` that evaluates minor-radius inputs with psi_N kept, stated by
+#: the caller (a starting state, which has no solved equilibrium to build the map on).
+PSI_N_KEPT = "psi_n_kept"
+#: Near-axis sampling rule of the fit's ray (:data:`.placement.NEAR_AXIS_RULES`).
+PLACEMENT_NEAR_AXIS = "axis_offset_1mm"
+#: What the minor-radius placement moves and what it leaves (recorded with the placement).
+_PLACEMENT_CARRIED = ["n_e", "T_e", "T_i", "Z_eff (the chosen candidate)", "n_imp (K3)", "n_i (K4)", "n_fast"]
+_PLACEMENT_NOT_CARRIED = ["fast-ion pressure and driven current (SourceProfiles: on their own coordinate)",
+                          "Z_eff rule and T_i coverage tests (made at assembly, in the producer coordinate)"]
+
+
+class PlacementFallbackWarning(UserWarning):
+    """The minor-radius placement was requested but psi_N is kept (no producer map at assembly, or a fit whose first
+    center does not start under it); the reason is in the record."""
 #: The ``zeff_source`` value that applies the checked-source rule (module docstring).
 CHECKED = "checked"
 #: ``n_fast`` value that declares the absence of fast ions (:func:`assemble_kinetic_inputs`; the zero density is
@@ -316,6 +348,49 @@ class KineticInputs:
     #: ``source``), when the caller supplied it (:func:`assemble_kinetic_inputs`); read only by the fit's
     #: radial-coordinate record, never by the model.
     midplane_radius: Optional[Dict[str, Any]] = None
+    #: The placement state with ``placement="minor_radius"`` (:func:`assemble_kinetic_inputs`): ``requested``,
+    #: ``used`` (``"minor_radius"`` or ``"psi_n"``), ``producer`` (:class:`.placement.ProducerMap` or None),
+    #: ``near_axis`` and ``fallback`` (None or a dict with ``stage`` and ``reason``).  None: psi_N kept, not requested.
+    placement: Optional[Dict[str, Any]] = None
+
+    def placed_by_minor_radius(self):
+        """True when these inputs are placed by normalized minor radius (evaluation needs ``x_map``)."""
+        return self.placement is not None and self.placement.get("used") == "minor_radius"
+
+    def _placed_coord(self, psi_n, rho, x_map):
+        """The producer coordinate at which to evaluate, with ``x_map`` given or the minor-radius placement in use."""
+        if not self.placed_by_minor_radius():
+            if x_map is None or (isinstance(x_map, str) and x_map == PSI_N_KEPT):
+                return self._coord(psi_n, rho)
+            raise ValueError("x_map applies only to kinetic inputs placed by minor radius")
+        if x_map is None:
+            raise ValueError("these kinetic inputs are placed by normalized minor radius: pass x_map (the placement "
+                             "of the equilibrium they are evaluated on, current_model.evaluate_geometry) or "
+                             f"x_map={PSI_N_KEPT!r} (psi_N kept, stated by the caller)")
+        if isinstance(x_map, str):
+            if x_map != PSI_N_KEPT:
+                raise ValueError(f"x_map must be a placement.Placement or {PSI_N_KEPT!r}")
+            return self._coord(psi_n, None)
+        prod = self.placement["producer"]
+        if not isinstance(x_map, _pl.Placement) or x_map.producer.record.get("sha256") != prod.record.get("sha256"):
+            raise ValueError("x_map is not a placement of these inputs' producer table")
+        if psi_n is None:
+            raise ValueError("kinetic inputs placed by minor radius: pass psi_n")
+        p = np.asarray(psi_n, dtype=float)
+        if np.any(p < -1e-12) or np.any(p > 1.0 + 1e-12) or not np.all(np.isfinite(p)):
+            raise ValueError("the minor-radius placement is defined for psi_N in [0, 1] (no extrapolation)")
+        return x_map.c_of_psi(np.clip(p, 0.0, 1.0))
+
+    def psi_n_kept(self, *, stage, reason, **detail):
+        """A copy of minor-radius inputs with psi_N kept (the explicit fallback, ``stage`` and ``reason`` recorded,
+        with ``detail``); everything else unchanged."""
+        if not self.placed_by_minor_radius():
+            raise ValueError("these inputs are not placed by minor radius")
+        fb = dict(stage=str(stage), reason=str(reason), **detail)
+        rec = dict(self.record)
+        rec["placement"] = dict(rec.get("placement") or {}, used="psi_n", fallback=json.loads(json.dumps(fb)))
+        rec["mapping"] = (_MAPPING_PSI_N + f"; FALLBACK from the minor-radius placement ({stage}): {reason}")
+        return replace(self, placement=dict(self.placement, used="psi_n", fallback=fb), record=rec)
 
     def _f(self, name):
         cache = self.__dict__.setdefault("_interp", {})
@@ -333,10 +408,13 @@ class KineticInputs:
                              f"[{q.min():g}, {q.max():g}] (no extrapolation)")
         return np.clip(q, self.x[0], self.x[-1])
 
-    def profiles_at(self, psi_n=None, rho=None):
+    def profiles_at(self, psi_n=None, rho=None, x_map=None):
         """Every profile at the given surfaces of an equilibrium (``psi_N`` and/or ``rho_tor,norm``; the
-        one matching ``coordinate`` is used).  Returns ``ne, te, ni, ti, zeff, nimp, n_fast``."""
-        q = self._coord(psi_n, rho)
+        one matching ``coordinate`` is used).  Returns ``ne, te, ni, ti, zeff, nimp, n_fast``.  ``x_map``: with the
+        minor-radius placement in use, required: the :class:`.placement.Placement` of that equilibrium (the profiles
+        are evaluated at its producer label c(psi_N)), or :data:`PSI_N_KEPT`."""
+        q = self._coord(psi_n, rho) if x_map is None and self.placement is None else \
+            self._placed_coord(psi_n, rho, x_map)
         return {k: self._f(k)(q) for k in ("ne", "te", "ni", "ti", "zeff", "nimp", "n_fast")}
 
     def with_temperature_factor(self, s):
@@ -360,9 +438,9 @@ class KineticInputs:
                                record=dict(self.record, temperature_factor=s))
         return cache[s]
 
-    def thermal_pressure_at(self, psi_n=None, rho=None):
-        """(K5): ``e (n_e T_e + (n_i + n_imp) T_i)`` [Pa], full frame."""
-        d = self.profiles_at(psi_n, rho)
+    def thermal_pressure_at(self, psi_n=None, rho=None, x_map=None):
+        """(K5): ``e (n_e T_e + (n_i + n_imp) T_i)`` [Pa], full frame (``x_map`` as :meth:`profiles_at`)."""
+        d = self.profiles_at(psi_n, rho, x_map)
         return EC * (d["ne"] * d["te"] + (d["ni"] + d["nimp"]) * d["ti"])
 
 
@@ -411,7 +489,8 @@ def shift_electrons_to_separatrix_te(x, ne, te, te_sep_eV=80.0, x_sep=1.0, searc
 
 def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_imp, coordinate,
                             n_fast=None, n_fast_source=None, provenance=None, ni_reference=None, source="",
-                            disagreement_range=(0.0, 0.9), zeff_rule=None, midplane_radius=None, ti_coverage=None):
+                            disagreement_range=(0.0, 0.9), zeff_rule=None, midplane_radius=None, ti_coverage=None,
+                            placement="psi_n"):
     """Build :class:`KineticInputs` (module docstring).
 
     Parameters
@@ -453,8 +532,13 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
         increasing, finite).  Kept on the result for the fit's records: the radial-coordinate record (how far
         the fitted surfaces sit from the producer's in real space) and the separatrix T_e record, which reads
         the table's ``rho_tor_norm`` (the fourth element) for inputs on rho_tor,norm and its psi_N otherwise.
-        It does not enter the model.  The source defaults to "the producing equilibrium".  The records say
+        With ``placement="psi_n"`` it does not enter the model; with ``placement="minor_radius"`` it is the
+        producer's map (module docstring).  The source defaults to "the producing equilibrium".  The records say
         "not supplied" without it.
+    placement : ``"psi_n"`` (default) or ``"minor_radius"``
+        How profiles on psi_N are placed on the fit's equilibrium (module docstring, "Placement").
+        ``"minor_radius"`` needs ``coordinate="psi_n"`` (refused otherwise) and the producer's ``midplane_radius``;
+        without a usable producer map psi_N is kept, recorded in ``record["placement"]`` and warned about.
     ti_coverage : dict
         Required (``None`` is refused): the ion-temperature coverage check of the slice (module docstring;
         :data:`TI_COVERAGE_KEYS`, :func:`ti_coverage_check`).  ``points``: the ion-temperature measurement points;
@@ -467,6 +551,11 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
     if coordinate not in COORDINATES:
         raise ValueError(f"coordinate is required and must be one of {COORDINATES} (got {coordinate!r}): the "
                          "coordinate of x as the producer gave it; there is no default")
+    if placement not in PLACEMENTS:
+        raise ValueError(f"placement must be one of {PLACEMENTS} (got {placement!r})")
+    if placement == "minor_radius" and coordinate != "psi_n":
+        raise ValueError("placement='minor_radius' is for profiles on psi_N (coordinate='psi_n'); profiles on "
+                         "rho_tor,norm are placed by the fit's own rho_tor,norm")
     if not zeff_candidates:
         raise ValueError("give at least one Z_eff candidate")
     if CHECKED in zeff_candidates:
@@ -598,7 +687,7 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
     prov["n_fast"] = n_fast_source
     prov["pressure"] = "(K5) e (n_e T_e + (n_i + n_imp) T_i), impurity at T_i"
     if coordinate == "psi_n":
-        rec["mapping"] = "psi_N kept: evaluated at the reconstruction's own psi_N in every pass (mapped through ours)"
+        rec["mapping"] = _MAPPING_PSI_N
     else:
         rec["mapping"] = "native rho_tor,norm (placed by rho)"
     if x[0] > 1e-9 or x[-1] < 1.0 - 1e-9:
@@ -623,9 +712,43 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
             mid["rho_tor_norm"] = mrho
     rec["midplane_radius"] = ("not supplied" if mid is None else
                               f"supplied: {mid['source']}, {mp.size} points, psi_N {mp[0]:.4g} to {mp[-1]:.4g}")
+    pstate = None
+    if placement == "minor_radius":
+        pstate = _assembly_placement(mid, rec)
     return KineticInputs(coordinate=coordinate, x=x, ne=out["ne"], te=out["te"], ti=out["ti"], zeff=zeff, ni=ni,
                          nimp=nimp, n_fast=nf, z_imp=z, provenance=prov, record=rec, source=source,
-                         midplane_radius=mid)
+                         midplane_radius=mid, placement=pstate)
+
+
+#: Record text of the psi_N-kept route.
+_MAPPING_PSI_N = "psi_N kept: evaluated at the reconstruction's own psi_N in every pass (mapped through ours)"
+
+
+def _assembly_placement(mid, rec):
+    """The producer map of ``placement="minor_radius"`` from the midplane table ``mid`` (or the explicit fallback to
+    psi_N kept when it cannot be built); sets ``rec["placement"]`` and ``rec["mapping"]``; returns the state."""
+    if mid is None:
+        pm, reason = None, "no producer midplane table supplied (midplane_radius)"
+    else:
+        pm = _pl.producer_map(mid["psi_n"], mid["r_m"], source=mid["source"], coordinate="psi_n")
+        reason = pm.reason
+    used = "minor_radius" if pm is not None and pm.ok else "psi_n"
+    fb = None if used == "minor_radius" else dict(stage="assembly", reason=reason)
+    rec["placement"] = dict(
+        requested="minor_radius", used=used, fallback=None if fb is None else dict(fb),
+        near_axis_rule=dict(name=PLACEMENT_NEAR_AXIS, **_pl.NEAR_AXIS_RULES[PLACEMENT_NEAR_AXIS]),
+        producer=None if pm is None else json.loads(json.dumps(pm.record)),
+        rule="profiles evaluated at the producer label c(psi_N) = x_prod^-1(x_fit(psi_N)) of equal normalized "
+             "outboard-midplane minor radius; x_fit rebuilt on the equilibrium of every pass",
+        carried=list(_PLACEMENT_CARRIED), not_carried=list(_PLACEMENT_NOT_CARRIED))
+    if used == "minor_radius":
+        rec["mapping"] = ("minor radius: evaluated at the producer psi_N of equal normalized outboard-midplane minor "
+                          "radius on the reconstruction's own equilibrium, map rebuilt in every pass")
+    else:
+        rec["mapping"] = _MAPPING_PSI_N + f"; FALLBACK from the minor-radius placement (assembly): {reason}"
+        warnings.warn(f"minor-radius placement requested but psi_N is kept (assembly): {reason}",
+                      PlacementFallbackWarning, stacklevel=3)
+    return dict(requested="minor_radius", used=used, producer=pm, near_axis=PLACEMENT_NEAR_AXIS, fallback=fb)
 
 
 def _checked_source(x, coordinate, ne, n_fast, n_fast_none, z, specs, cand, opts, rec):
