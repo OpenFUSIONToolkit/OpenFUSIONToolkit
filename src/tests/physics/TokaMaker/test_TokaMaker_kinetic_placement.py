@@ -16,7 +16,7 @@ Tolerances (each derived, none tuned):
 
 * round-off: ``EPS`` = 2.22e-16 (double precision).  A cubic Hermite evaluation of R ~ 2 m takes about 16 rounded
   operations, so its error is at most ``16 EPS R``; turned into x by dividing by the minor radius.
-* the fit's separatrix radius comes from 30 bisections of a 1 mm bracket (as the engine's LCFS search): its error is
+* the fit's separatrix radius comes from 30 bisections of a 1 mm bracket (the LCFS search of the map): its error is
   at most ``1e-3 / 2**30`` m; a perturbed end node moves the PCHIP interpolant by at most the node error plus the
   effect of the slope change on the two adjacent cubics, together less than 3 times the node error.
 * PCHIP interpolation error on a segment of width h (in s): exact-slope cubic Hermite error <= h^4/384 max|f''''|,

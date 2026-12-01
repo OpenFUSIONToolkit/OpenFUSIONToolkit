@@ -10,7 +10,7 @@ producer side is built once at assembly, the fit side on the equilibrium of ever
 (:func:`.current_model.fit_placement`); the fit's record and first-center fallback are in :mod:`.fit`.  The default
 placement (psi_N kept) does not use this module.
 
-Placement rule ("minor radius", L3)
+Placement rule ("minor radius")
     A profile point carries its producer's flux label ``c`` (the producer's psi_N, or another normalized radial
     coordinate in which the producer tabulated its outboard-midplane radius).  On the producer's own equilibrium that
     label sits at the normalized outboard-midplane minor radius
@@ -29,11 +29,10 @@ Placement rule ("minor radius", L3)
 Interpolation
     Both sides interpolate R in sqrt(coordinate) with the monotone piecewise-cubic Hermite (PCHIP) rule of Fritsch and
     Carlson as implemented by scipy's ``PchipInterpolator`` (re-implemented here in numpy: :func:`pchip_slopes`,
-    :func:`pchip_eval`).  The producer side is the rule of the validation route.  The engine's existing midplane
-    RECORD (``ForwardModel.midplane_radius_record``) interpolates its ray samples linearly in sqrt(psi_N); here the
-    fit side uses the same PCHIP rule as the producer side so that the identity case is exact.  At the ray's 0.1-0.25 mm
-    sample spacing the two differ by far less than 1 micrometer (not a decision; stated so the record and the map are
-    not assumed to be bit-identical).
+    :func:`pchip_eval`).  The forward model's radial-coordinate RECORD (``ForwardModel.midplane_radius_record``)
+    interpolates its ray samples linearly in sqrt(psi_N); here the fit side uses the same PCHIP rule as the producer
+    side so that the identity case is exact.  At the ray's 0.1-0.25 mm sample spacing the two differ by far less
+    than 1 micrometer (stated so the record and the map are not assumed to be bit-identical).
 
 Guards (never repaired)
     The producer table is never smoothed, clipped, re-sorted or thinned.  A table that fails a guard yields a
@@ -50,15 +49,15 @@ Guards (never repaired)
       and 1 at the separatrix.
 
     The fit side never falls back per pass: a ray without an outboard LCFS crossing, with non-finite or non-increasing
-    psi_N, raises :class:`RayFailure` (the engine maps it to its model-failure path).
+    psi_N, raises :class:`RayFailure` (the fit treats it as a model failure).
 
-Near-axis sampling of the fit's ray (UNDECIDED default)
-    :data:`NEAR_AXIS_RULES` names two rules; which one the fit uses by default is the owner's decision and NOT made
-    here.  :data:`NEAR_AXIS_DEFAULT` is only the default of this module's functions until that decision:
+Near-axis sampling of the fit's ray
+    :data:`NEAR_AXIS_RULES` names two rules.  :data:`NEAR_AXIS_DEFAULT` is the default of this module's functions;
+    the kinetic inputs state the rule they use (``kinetics.PLACEMENT_NEAR_AXIS``):
 
-    * ``"axis_offset_1mm"``: the engine's existing midplane-record convention: samples every 0.25 mm starting 1 mm off the
-      axis, the axis itself pinned at psi_N = 0; a non-positive or non-finite sample raises.
-    * ``"fine_0p1mm"``: the rule of the validation route: samples every 0.1 mm starting 0.1 mm off the axis; samples
+    * ``"axis_offset_1mm"``: the convention of the forward model's midplane record: samples every 0.25 mm starting 1 mm
+      off the axis, the axis itself pinned at psi_N = 0; a non-positive or non-finite sample raises.
+    * ``"fine_0p1mm"``: a finer rule: samples every 0.1 mm starting 0.1 mm off the axis; samples
       with psi_N <= 0 are dropped when they form a leading block that ends within 0.5 mm of the axis (counted in the
       record); any other non-positive sample raises.
 
@@ -91,7 +90,7 @@ __all__ = [
     "placement_displacement", "placement_family", "placement_record",
 ]
 
-#: |x_prod(0)| allowed before the axis is pinned (existing value of the validation route; NOT to be relaxed).
+#: |x_prod(0)| allowed before the axis is pinned (NOT to be relaxed).
 AXIS_ENDPOINT_CHECK = 1e-3
 #: |x_prod(1) - 1| allowed before the separatrix is pinned (exactly 1 up to round-off unless R_sep is supplied).
 SEPARATRIX_ENDPOINT_CHECK = 1e-12
@@ -103,13 +102,14 @@ NEAR_AXIS_RULES: Dict[str, Dict[str, Optional[float]]] = {
     "axis_offset_1mm": dict(first_m=1.0e-3, step_m=2.5e-4, drop_nonpositive_within_m=None),
     "fine_0p1mm": dict(first_m=1.0e-4, step_m=1.0e-4, drop_nonpositive_within_m=5.0e-4),
 }
-#: Default of this module's functions only.  UNDECIDED for the fit (owner's decision, plan question Q6).
+#: Default of this module's functions only (the kinetic inputs use ``kinetics.PLACEMENT_NEAR_AXIS``).
 NEAR_AXIS_DEFAULT = "axis_offset_1mm"
 #: Edge region of the residual records: psi_N >= this value.
 EDGE_PSI_N = 0.95
-#: Outboard LCFS search on the ray (as the engine): scan from 2 mm off the axis in 1 mm steps, then bisection.
+#: Outboard LCFS search on the ray (as the forward model's midplane record): scan from 2 mm off the axis in 1 mm
+#: steps, then bisection.
 LCFS_SCAN_START_M, LCFS_SCAN_STEP_M, LCFS_BISECTIONS = 2.0e-3, 1.0e-3, 30
-#: The producer-side check grid of the validation route: 20001 uniform points in c on [0, 1] plus 400 points
+#: The producer-side check grid: 20001 uniform points in c on [0, 1] plus 400 points
 #: logarithmically spaced in 1 - c on [1e-6, 1e-2].
 CHECK_GRID = np.unique(np.round(np.concatenate((np.linspace(0.0, 1.0, 20001), 1.0 - np.logspace(-6, -2, 400))), 12))
 #: Label-offset record points (psi_N).
@@ -202,7 +202,7 @@ class ProducerMap:
 
     def x_of_c(self, c: np.ndarray) -> np.ndarray:
         """x_prod(c) on [0, 1], pinned: 0 at c = 0, 1 at c = 1; between 0 and the first check-grid point the pin is
-        linear in c (the validation route's rule) when x_prod(0) was not 0 before pinning."""
+        linear in c when x_prod(0) was not 0 before pinning."""
         self._require()
         c = np.asarray(c, float)
         if np.any((c < 0.0) | (c > 1.0)) or not np.all(np.isfinite(c)):
@@ -339,7 +339,8 @@ class FitSideMap:
 
 def _lcfs_crossing(psi_n_on_ray: Callable[[np.ndarray], np.ndarray], r_axis: float,
                    r_max: float) -> Tuple[float, float]:
-    """(R_sep, a): the crossing (midpoint of the final bisection bracket, as the engine) and the bracket's inner end,
+    """(R_sep, a): the crossing (midpoint of the final bisection bracket, as the forward model's midplane record) and
+    the bracket's inner end,
     where psi_N < 1 was established."""
     r = r_axis + np.arange(LCFS_SCAN_START_M, r_max - r_axis, LCFS_SCAN_STEP_M)
     pn = np.asarray(psi_n_on_ray(r), float)
@@ -361,8 +362,8 @@ def fit_side_map(psi_n_on_ray: Callable[[np.ndarray], np.ndarray], r_axis: float
                  near_axis: str = NEAR_AXIS_DEFAULT) -> FitSideMap:
     """The fit's outboard-midplane map from ``psi_n_on_ray(R)``: psi_N of the fit equilibrium at (R, ``z_axis``) for an
     array of R [m] (NaN where undefined).  ``r_axis``, ``z_axis``: the fit's magnetic axis.  ``r_max``: outer end of
-    the LCFS search [m].  ``near_axis``: a key of :data:`NEAR_AXIS_RULES` (the fit's default is UNDECIDED, see the
-    module docstring).  Raises :class:`RayFailure`; never falls back."""
+    the LCFS search [m].  ``near_axis``: a key of :data:`NEAR_AXIS_RULES` (see the module docstring).  Raises
+    :class:`RayFailure`; never falls back."""
     if near_axis not in NEAR_AXIS_RULES:
         raise ValueError(f"near_axis must be one of {sorted(NEAR_AXIS_RULES)}, got {near_axis!r}")
     rule = NEAR_AXIS_RULES[near_axis]
@@ -486,7 +487,7 @@ def placement_record(producer: ProducerMap, fit: Optional[FitSideMap] = None, *,
                      residual: Optional[dict] = None, ray_failure: Optional[str] = None) -> dict:
     """JSON-serializable record of one map.  ``used`` is ``"minor_radius"`` when a placement could be built, else
     ``"psi_n"`` with ``fallback = {"stage": "assembly", "reason": ...}`` (producer guard).  A fit-side ray failure is
-    passed as ``ray_failure`` and recorded as such (it is not a fallback: the engine treats it as a model failure).
+    passed as ``ray_failure`` and recorded as such (it is not a fallback: the fit treats it as a model failure).
     ``residual``: the dict of :func:`label_residual`, when the caller has one."""
     rec = dict(requested=requested, used="psi_n", fallback=None, near_axis_rule=None, producer=dict(producer.record),
                fit=None, ray_failure=ray_failure, label_residual=residual, dpsi_at=None, displacement=None)

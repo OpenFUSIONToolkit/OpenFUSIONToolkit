@@ -17,10 +17,7 @@
 * ``q_floor_branch_freeze="first_assembly"`` (diagnostic): outside a fit the plain branch; the frozen branch is
   carried by the freeze, not read from a record.
 
-Synthetic geometry as in ``test_TokaMaker_kinetic_q_floor.py`` (no solver).  Ported from the reconstruction's own
-tests with every bound unchanged.  Not ported here: the tests that run the reconstruction's fit or time-dependent
-series (the default path never entering the new code across a fit and a series, the options in a time-dependent
-step, the frozen branch over a whole fit, the series' option and Jacobian records): they need those modules.
+Synthetic geometry as in ``test_TokaMaker_kinetic_q_floor.py`` (no solver).
 """
 from types import SimpleNamespace
 
@@ -35,7 +32,7 @@ from OpenFUSIONToolkit.TokaMaker.kinetic.geometry import MU0, FluxSurfaceGeometr
 
 
 # ---------------------------------------------------------------- the analytic separatrix-like geometry
-# (verbatim from the original coordinates/kinetics/series test file; GEO stands for that file)
+# (shared helpers, collected in the namespace GEO)
 R0, B0, F0, DPSI, IP, C = 1.7, 2.0, 3.4, 0.18, 1.2e6, 0.995
 
 
@@ -80,7 +77,7 @@ def _lag(q0=1.1, sigma_scale=1.0):
 GEO = SimpleNamespace(IP=IP, R0=R0, DPSI=DPSI, _lag=_lag)
 
 
-# (verbatim from the original correction-return test file; LR stands for that file)
+# (shared helpers, collected in the namespace LR)
 def _fixture_inputs():
     lag = GEO._lag()
     ph = lag["phys"]
@@ -97,7 +94,7 @@ def _fixture_inputs():
 LR = SimpleNamespace(_fixture_inputs=_fixture_inputs)
 
 
-# (verbatim from the original series-driver test file; SD stands for that file)
+# (shared helpers, collected in the namespace SD)
 def _lag_ni(sigma_scale=1.0, q0=1.1):
     """The analytic geometry WITH its non-inductive (edge bootstrap-like) current kept."""
     return GEO._lag(q0=q0, sigma_scale=sigma_scale)
@@ -106,9 +103,9 @@ def _lag_ni(sigma_scale=1.0, q0=1.1):
 SD = SimpleNamespace(_lag_ni=_lag_ni)
 
 
-# (verbatim from the original continuous q-floor test file; QC stands for that file)
+# (shared helpers, collected in the namespace QC)
 IP_MET = 1.86 * GEO.IP            # the floor 1 acts and is met on the fixture (q0 of the plain state ~0.8)
-IP_LOW_Q = 2.2 * GEO.IP           # q < 1 out to rho ~0.56 (as in test_q_floor.py)
+IP_LOW_Q = 2.2 * GEO.IP           # q < 1 out to rho ~0.56 (as in test_TokaMaker_kinetic_q_floor.py)
 Q_LAND = 1e-9                     # q_min above the floor where met: the radius is bisected to 1e-14 in rho
 
 

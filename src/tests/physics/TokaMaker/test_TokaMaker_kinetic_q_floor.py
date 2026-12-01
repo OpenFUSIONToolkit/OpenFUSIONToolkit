@@ -23,11 +23,6 @@ at the domain edge, the inner and outer crossings of a reversed-shear profile; i
 flattening radius from the state at the start of each step.  The default treatment of a single slice (the floor on
 the MODEL state, the corrections added after it, bit-identical to the plain steady state where the floor does not
 act); the opt-in sawtooth treatments stay reachable and are refused where they are not selected.
-
-Ported from the reconstruction's own tests with every bound unchanged.  Not ported here: the tests of the
-time-dependent series and of the fit (they need the reconstruction's series and fit modules), and the two
-assertions about the fit's settings and its refusal of the sawtooth parameters on the default treatment (same
-reason).
 """
 from types import SimpleNamespace
 
@@ -42,7 +37,7 @@ from OpenFUSIONToolkit.TokaMaker.kinetic.geometry import MU0, FluxSurfaceGeometr
 
 
 # ---------------------------------------------------------------- the analytic separatrix-like geometry
-# (verbatim from the original coordinates/kinetics/series test file; GEO stands for that file)
+# (shared helpers, collected in the namespace GEO)
 R0, B0, F0, DPSI, IP, C = 1.7, 2.0, 3.4, 0.18, 1.2e6, 0.995
 
 
@@ -87,7 +82,7 @@ def _lag(q0=1.1, sigma_scale=1.0):
 GEO = SimpleNamespace(IP=IP, R0=R0, DPSI=DPSI, _lag=_lag)
 
 
-# (verbatim from the original correction-return test file; LR stands for that file)
+# (shared helpers, collected in the namespace LR)
 def _fixture_inputs():
     lag = GEO._lag()
     ph = lag["phys"]

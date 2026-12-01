@@ -17,9 +17,7 @@
 (d) a lumped-layer steady state on the 0.995 and 0.99 geometries: total Ip conserved, layer current small and
     positive, interior q independent of the cutoff.
 
-Ported from the reconstruction's live-solver test, whose equilibrium (a synthetic case on a mesh and g-file that are
-not part of this repository) is replaced here by the ITER case; every bound is the original one.  The original test
-states bounds only, no reference values.
+The equilibrium is the ITER test case.  The test states bounds only, no reference values.
 """
 import numpy as np
 import pytest

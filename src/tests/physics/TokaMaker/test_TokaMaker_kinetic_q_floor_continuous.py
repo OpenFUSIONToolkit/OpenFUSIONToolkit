@@ -24,10 +24,6 @@ Synthetic geometry as in ``test_TokaMaker_kinetic_q_floor.py`` (no solver).  Che
 * the extrapolated axis q of the equilibrium is recorded under its own name (not as an achieved axis q), the other
   axis values named cross-checks with their spread; the model's axis q is read back, valid only where the q check
   passed.
-
-Ported from the reconstruction's own tests with every bound unchanged.  Not ported here: the tests that run the
-reconstruction's fit or time-dependent series (that the records cannot change a fit or a series, the series' branch
-and l_i records, the cached interval geometry, the nested branch logs): they need those modules.
 """
 from types import SimpleNamespace
 
@@ -42,7 +38,7 @@ from OpenFUSIONToolkit.TokaMaker.kinetic.geometry import MU0, FluxSurfaceGeometr
 
 
 # ---------------------------------------------------------------- the analytic separatrix-like geometry
-# (verbatim from the original coordinates/kinetics/series test file; GEO stands for that file)
+# (shared helpers, collected in the namespace GEO)
 R0, B0, F0, DPSI, IP, C = 1.7, 2.0, 3.4, 0.18, 1.2e6, 0.995
 
 
@@ -87,7 +83,7 @@ def _lag(q0=1.1, sigma_scale=1.0):
 GEO = SimpleNamespace(IP=IP, R0=R0, DPSI=DPSI, _lag=_lag)
 
 
-# (verbatim from the original correction-return test file; LR stands for that file)
+# (shared helpers, collected in the namespace LR)
 def _fixture_inputs():
     lag = GEO._lag()
     ph = lag["phys"]
@@ -105,7 +101,7 @@ LR = SimpleNamespace(_fixture_inputs=_fixture_inputs)
 
 
 IP_MET = 1.86 * GEO.IP            # the floor 1 acts and is met on the fixture (q0 of the plain state ~0.8)
-IP_LOW_Q = 2.2 * GEO.IP           # q < 1 out to rho ~0.56 (as in test_q_floor.py)
+IP_LOW_Q = 2.2 * GEO.IP           # q < 1 out to rho ~0.56 (as in test_TokaMaker_kinetic_q_floor.py)
 ULP2 = 4.5e-16                    # two ulps: the diffusion's 1/(1/sigma) round trip through its resistivity hook
 CUT_RTOL = 1e-14                  # the cut cell's weighted conductivity through the same round trip (a few ulps)
 Q_LAND = 1e-9                     # q_min above the floor where met: the radius is bisected to 1e-14 in rho

@@ -285,7 +285,7 @@ def test_axis_flag_from_mid_and_outer_corrections_only_with_the_conductivity_ret
 
 
 def test_bootstrap_multiplier_scales_the_bootstrap_source():
-    """New in this package (not in the original tests; a deliberate bug that ignored ``s_bs`` passed them all): with
+    """Catches a bug that ignores ``s_bs``: with
     the core treatment off, the state and <J_phi> assembled with ``s_bs = s`` are, bit for bit, those assembled from
     the fixture with its bootstrap current multiplied by ``s`` beforehand, and differ from the ``s_bs = 1`` ones."""
     lag, kin, src = _fixture_inputs()
