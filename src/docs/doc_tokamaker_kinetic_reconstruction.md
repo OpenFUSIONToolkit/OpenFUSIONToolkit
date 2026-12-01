@@ -137,12 +137,34 @@ Two definitions are used and always named:
   (1, 1).
 - **Radial coordinate.** Model profiles live on \f$ \rho_{tor,norm} \f$ of the current equilibrium; kinetic inputs
   are placed by the coordinate they carry, which the caller states (`assemble_kinetic_inputs(coordinate=...)`,
-  required, no default; `kinetic.current_model.KineticProfiles` on \f$ \hat{\psi} \f$). Profiles on \f$ \psi_N \f$
-  are used on the fit's own \f$ \psi_N \f$; profiles on \f$ \rho_{tor,norm} \f$ are placed by the fit's own
-  \f$ \rho_{tor,norm} \f$. A geometric (minor-radius) placement option is planned. When the kinetic inputs carry
-  the outboard-midplane major radius of the equilibrium that produced them, the record `radial_coordinate` states
-  how far the fitted flux surfaces sit from those surfaces in real space (the largest \f$ |\Delta R| \f$ and the
-  value at the edge); it steers nothing.
+  required, no default; `kinetic.current_model.KineticProfiles` on \f$ \hat{\psi} \f$). Profiles on
+  \f$ \rho_{tor,norm} \f$ are placed by the fit's own \f$ \rho_{tor,norm} \f$. Profiles on \f$ \psi_N \f$ are
+  placed by one of two rules (`assemble_kinetic_inputs(placement=...)`):
+  - `placement="psi_n"`, **the default**: \f$ \psi_N \f$ kept. Every profile point is used at the same
+    \f$ \psi_N \f$ on the fit's equilibrium, in every pass.
+  - `placement="minor_radius"`, **opt-in**: every pass places the profiles by normalized outboard-midplane minor
+    radius \f$ x = (R - R_{axis}) / (R_{sep} - R_{axis}) \f$, along the horizontal ray through the magnetic axis.
+    A point is used where the fit's current equilibrium has the same \f$ x \f$ that the producer's equilibrium had
+    at that point. \f$ n_e \f$, \f$ T_e \f$, \f$ T_i \f$, \f$ Z_{eff} \f$ (and with it the impurity and ion
+    densities) and the fast-ion density follow this map. The fast-ion pressure and the driven current
+    (`SourceProfiles`) do not.
+
+  Limits of the opt-in:
+  - It needs the outboard-midplane table of the producer's equilibrium (`midplane_radius`), and it is refused for
+    profiles on \f$ \rho_{tor,norm} \f$.
+  - It falls back to \f$ \psi_N \f$ kept in two cases: when no map can be built from that table (no table, or a
+    check of the table fails), and when the fit does not start under the placement, in which case the whole fit is
+    made once more with \f$ \psi_N \f$ kept. A fallback is never silent: it is warned about and recorded with its
+    reason (`placement`, entry `fallback`).
+  - The reported uncertainties (covariance and sigmas) do not include the placement's dependence on the fit
+    parameters. Each Jacobian column holds the map of its pass fixed, so this derivative is left out (stated in the
+    record, `placement`, entry `covariance_note`).
+
+  The record `placement` also states the producer's table, the map on the converged equilibrium, the label residual
+  at convergence and the label change in every pass. None of these steers the fit. When the kinetic inputs carry the
+  outboard-midplane major radius of the equilibrium that produced them, the record `radial_coordinate` states how far
+  the fitted flux surfaces sit from those surfaces in real space (the largest \f$ |\Delta R| \f$ and the value at the
+  edge); it steers nothing.
 - **Pressure frame.** TokaMaker solves with zero pressure at the boundary; the separatrix pressure is carried
   separately, and the g-file written by
   \ref OpenFUSIONToolkit.TokaMaker.reconstruction.kinetic_slice_result.save_geqdsk "save_geqdsk()" holds the full
@@ -169,7 +191,8 @@ result.record                      # every setting, default and diagnostic in ef
 - `measurements`: `kinetic.interfaces.MeasurementSet` (built by hand, by `kinetic.adapters.measurements_from_imas`
   from IMAS JSON, or by a machine module).
 - `kinetics`: `kinetic.kinetics.assemble_kinetic_inputs(...)` (on \f$ \psi_N \f$ or \f$ \rho_{tor,norm} \f$, stated
-  by the required `coordinate`; profiles on \f$ \psi_N \f$ are used on the fit's own \f$ \psi_N \f$; with the checked
+  by the required `coordinate`; profiles on \f$ \psi_N \f$ are used on the fit's own \f$ \psi_N \f$ unless
+  `placement="minor_radius"` is chosen, see Conventions; with the checked
   \f$ Z_{eff} \f$ source rule and the required ion-temperature coverage check `ti_coverage`: a slice whose
   \f$ T_i \f$ is not measured inside the boundary is refused unless an assumption is named) or
   `kinetic.current_model.KineticProfiles` (on \f$ \hat{\psi} \f$).
