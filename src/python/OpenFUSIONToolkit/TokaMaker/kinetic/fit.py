@@ -192,6 +192,9 @@ from . import speed as _speed
 from .score import chi2_summary, flux_offset_record, score
 from ..sources.priors import DRIVEN_CURRENT_SCALE_SIGMA, FAST_ION_PRESSURE_SCALE_SIGMA
 
+#: The errors a record that evaluates the model (the correction effect, the placement map) records instead of raising:
+#: numerical failures (a model failure is a RuntimeError).  Any other error in record code is a defect and raises.
+RECORD_ERRORS = (ValueError, ArithmeticError, RuntimeError, np.linalg.LinAlgError)
 #: Column kinds the optimizer's steps may use (:attr:`FitSettings.jacobian_steps`).
 JACOBIAN_STEP_KINDS = ("consistent", "lagged")
 #: Prior width of the temperature factor ``s_temp`` (relative; a stated value, of the size of the systematic
@@ -692,10 +695,7 @@ def _rewind_forward_tally(fm, t0):
         i0 = lens["iteration_log"]
         rec = None
         if callable(getattr(fm, "iteration_record", None)):
-            try:
-                rec = fm.iteration_record(start=i0)
-            except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
-                rec = dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
+            rec = fm.iteration_record(start=i0)
         out["iteration_log"] = dict(n_entries=len(fm.iteration_log) - i0, record=rec)
         del fm.iteration_log[i0:]
     if "history" in lens:
@@ -715,7 +715,8 @@ def placement_fit_record(kin, fr):
     change of the center's consistent solve and the displacement between psi_N-kept and minor-radius placement (the
     uncertainty hook, :func:`.placement.placement_displacement`).  With the placement in use, ``covariance_note`` is
     :data:`PLACEMENT_COVARIANCE_NOTE` (the covariance omits d(placement)/d(parameters)); otherwise None.  A record
-    only (no stop rule, no criterion); never raises."""
+    only (no stop rule, no criterion); a numerical failure of the map is recorded (:data:`RECORD_ERRORS`), any other
+    error raises."""
     st = getattr(kin, "placement", None) or {}
     base = dict((getattr(kin, "record", {}) or {}).get("placement") or {})
     out = dict(requested=st.get("requested"), used=st.get("used"), fallback=base.get("fallback"),
@@ -745,7 +746,7 @@ def placement_fit_record(kin, fr):
                 if isinstance(p, dict) and "placement_label_change" in p]
         out["label_change_history"] = dict(of="the returned center's consistent solve (pass k against pass k-1)",
                                            passes=hist)
-    except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
+    except RECORD_ERRORS as exc:          # a numerical failure of the map on the converged state; others raise
         out["final_map"] = dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
     return out
 
@@ -782,10 +783,7 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
                               defer_box=dbox, record_settings=st)
 
     def data_chi2(r):
-        try:
-            return float(r.chi2["data"])
-        except Exception:  # noqa: BLE001
-            return float("nan")
+        return float((r.chi2 or {}).get("data", float("nan")))
 
     steps = [dict(step=0, status=fr.status, chi2_data=data_chi2(fr), kept=True)]
     rec = dict(applied=True, fraction=float(st.anchor_follow_fraction), max_steps=int(st.anchor_follow_max_steps),
@@ -888,11 +886,8 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
     ``complete`` when the fit was returned without its final Jacobian)."""
     token = blog = parent = None
     start_box = {} if start_box_out is None else start_box_out
-    try:                          # the branch log: a record only, never raises
-        parent = _cm.current_branch_log()
-        blog, token = _cm.open_branch_log()
-    except Exception:  # noqa: BLE001 -- a record must never end a fit
-        pass
+    parent = _cm.current_branch_log()             # the branch log: a record only
+    blog, token = _cm.open_branch_log()
     try:
         eff = _speed.effective(speed)                 # the default SpeedSettings() when none is given
         _speed.check_speed(eff, fm)
@@ -902,38 +897,25 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
                                initial_profiles=initial_profiles, label=label, speed=speed,
                                start_box=start_box, record_settings=record_settings, **dkw)
     finally:
-        if token is not None:
-            try:
-                _cm.close_branch_log(token)
-                if parent is not None and blog is not None:
-                    # a fit inside another log (opened by a caller): its assemblies belong to that log too
-                    parent.extend(dict(e, nested_fit=str(label)) for e in blog if isinstance(e, dict))
-            except Exception:  # noqa: BLE001 -- a record must never end a fit
-                pass
+        _cm.close_branch_log(token)
+        if parent is not None:
+            # a fit inside another log (opened by a caller): its assemblies belong to that log too
+            parent.extend(dict(e, nested_fit=str(label)) for e in blog if isinstance(e, dict))
     if defer_box is not None and "complete" in defer_box:
         # the fit was returned without its final Jacobian (:func:`_follow_anchor`): completing it later runs in this
         # fit's speed options and branch log, as the fit itself did
         inner = defer_box["complete"]
 
         def complete():
-            tok = None
-            n_log = len(blog) if blog is not None else 0
-            try:
-                if blog is not None:
-                    tok = _cm.reopen_branch_log(blog)
-            except Exception:  # noqa: BLE001 -- a record must never end a fit
-                tok = None
+            n_log = len(blog)
+            tok = _cm.reopen_branch_log(blog)
             try:
                 with _speed.speed_scope(eff):
                     done = inner()
             finally:
-                if tok is not None:
-                    try:
-                        _cm.close_branch_log(tok)
-                        if parent is not None:
-                            parent.extend(dict(e, nested_fit=str(label)) for e in blog[n_log:] if isinstance(e, dict))
-                    except Exception:  # noqa: BLE001 -- a record must never end a fit
-                        pass
+                _cm.close_branch_log(tok)
+                if parent is not None:
+                    parent.extend(dict(e, nested_fit=str(label)) for e in blog[n_log:] if isinstance(e, dict))
             return done
 
         defer_box["complete"] = complete
@@ -941,17 +923,14 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
 
 
 def _note_jacobian(jacobians, log, i0, c, lab):
-    """Record (never raises) the floor branches of one Jacobian's assemblies (``log[i0:]``) and of its center ``c``."""
-    try:
-        if log is None or i0 is None:
-            return
-        center_branch = (((c.get("res").assembly or {}).get("core") or {}).get("floor_branch")
-                         if c.get("res") is not None else None)
-        br = sorted({str(e.get("branch")) for e in log[i0:]} | {str(center_branch)})
-        jacobians.append(dict(label=lab, center_branch=center_branch, branches=br, n_assemblies=len(log) - i0,
-                              mixed=len(br) > 1))
-    except Exception:  # noqa: BLE001 -- a record must never end a fit
-        pass
+    """Record the floor branches of one Jacobian's assemblies (``log[i0:]``) and of its center ``c``."""
+    if log is None or i0 is None:
+        return
+    center_branch = (((c.get("res").assembly or {}).get("core") or {}).get("floor_branch")
+                     if c.get("res") is not None else None)
+    br = sorted({str(e.get("branch")) for e in log[i0:]} | {str(center_branch)})
+    jacobians.append(dict(label=lab, center_branch=center_branch, branches=br, n_assemblies=len(log) - i0,
+                          mixed=len(br) > 1))
 
 
 def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None, label="fit",
@@ -1029,12 +1008,9 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             per_iteration=[sum(1 for t in e.get("trials", []) if t.get("status") != "consistent") for e in log])
         rec["forward"] = fm.settings_record()
         get_its = getattr(fm, "iteration_record", None)
-        if get_its is not None:
-            try:      # every solve's iteration count and the limit in effect: a record only, nothing reads it
-                rec["solver_iterations"] = (get_its(start=i0) if segments is None else
-                                            get_its(segments=((i0, segments[0][1]), (segments[1][1], None))))
-            except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
-                rec["solver_iterations"] = dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
+        if get_its is not None:   # every solve's iteration count and the limit in effect: a record only
+            rec["solver_iterations"] = (get_its(start=i0) if segments is None else
+                                        get_its(segments=((i0, segments[0][1]), (segments[1][1], None))))
         if extra:
             rec.update(extra)
         p_rlx = getattr(cfg, "pass_relaxation", None)
@@ -1059,31 +1035,19 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         rec["core"] = ((center["res"].assembly or {}).get("core") if center is not None and center["res"].assembly
                        else dict(core_relaxation=cfg.core_relaxation, q_floor=float(cfg.q_floor),
                                  note="no consistent center"))
-        try:      # whether the data pull the core below the floor: a record only, nothing reads it
-            rec["core_vs_floor"] = _cm.core_vs_floor_record(rec["core"], rec["correction_core_effect"])
-        except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
-            rec["core_vs_floor"] = dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
+        # whether the data pull the core below the floor: a record only, nothing reads it
+        rec["core_vs_floor"] = _cm.core_vs_floor_record(rec["core"], rec["correction_core_effect"])
         # what the q floor did (achieved q0 / q_min, region, loop voltage, l_i(1), current moved): a record only
-        q_chk = q_eq = q_tr = q_s0 = None
-        try:
-            res_c = center["res"] if center is not None else None
-            q_chk = (getattr(res_c, "record", None) or {}).get("q_check")
-            lag_c = getattr(res_c, "lag", None)
-            q_eq = None if lag_c is None else lag_c["phys"].get("q")
-            q_tr = None if lag_c is None else lag_c["phys"].get("q_axis")
-            q_s0 = (getattr(getattr(res_c, "solve", None), "stats", None) or {}).get("q_0")
-        except Exception:  # noqa: BLE001 -- the achieved q is then not recorded
-            pass
-        try:
-            rec["floor_effect"] = _cm.floor_effect_record(rec["core"], q_chk, q_eq, q_tr, q_s0)
-        except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
-            rec["floor_effect"] = dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
+        res_c = center["res"] if center is not None else None
+        q_chk = (getattr(res_c, "record", None) or {}).get("q_check")
+        lag_c = getattr(res_c, "lag", None)
+        phys_c = lag_c.get("phys") if isinstance(lag_c, dict) else None
+        q_eq = None if phys_c is None else phys_c.get("q")
+        q_tr = None if phys_c is None else phys_c.get("q_axis")
+        q_s0 = (getattr(getattr(res_c, "solve", None), "stats", None) or {}).get("q_0")
+        rec["floor_effect"] = _cm.floor_effect_record(rec["core"], q_chk, q_eq, q_tr, q_s0)
         # whether the floor's branch changed between the assemblies of this fit: a record only, nothing reads it
-        try:
-            rec["floor_branch_record"] = _cm.branch_flip_record(_cm.current_branch_log(), branch_jacobians,
-                                                                rec["core"])
-        except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
-            rec["floor_branch_record"] = dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
+        rec["floor_branch_record"] = _cm.branch_flip_record(_cm.current_branch_log(), branch_jacobians, rec["core"])
         cov = np.full((len(names), len(names)), np.nan)
         sig = np.full(len(names), np.nan)
         chi = {}
@@ -1261,17 +1225,10 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         return m
 
     def jacobian(c, lab, lagged=False):
-        log = i0 = None
-        try:                      # the floor branches of this Jacobian's assemblies: a record only, never raises
-            log = _cm.current_branch_log()
-            i0 = len(log) if log is not None else None
-        except Exception:  # noqa: BLE001 -- a record must never end a fit
-            pass
+        log = _cm.current_branch_log()            # the floor branches of this Jacobian's assemblies: a record only
+        i0 = len(log) if log is not None else None
         out = _jacobian(c, lab, lagged)
-        try:
-            _note_jacobian(branch_jacobians, log, i0, c, lab)
-        except Exception:  # noqa: BLE001 -- a record must never end a fit
-            pass
+        _note_jacobian(branch_jacobians, log, i0, c, lab)
         return out
 
     def one_column(c, j, n, lab, lagged, solve_col, r_ref, J, cols):
@@ -1652,10 +1609,12 @@ def _correction_effect_record(center, kin, src, cfg, settings):
     steady re-evaluation at the final center."""
     if center is None or center["res"].assembly is None:
         return dict(computed=False, reason="no consistent center")
+    if not {"params", "ip"} <= set(center["res"].assembly):
+        return dict(computed=False, reason="the center's assembly carries no parameters or Ip target")
     try:
         return _cm.steady_correction_effect(center["res"].lag, center["res"].assembly, kin, src, cfg,
                                             correction_prior_sigmas(cfg, settings))
-    except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
+    except RECORD_ERRORS as exc:          # a numerical failure of the steady re-evaluation; other errors raise
         return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
 
 

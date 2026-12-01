@@ -568,12 +568,12 @@ _LABEL_CHANGE_GRID = np.unique(np.concatenate((np.linspace(0.0, 1.0, 201), np.li
 
 def placement_label_change(prev, now, psi_n=None):
     """Record only: how far (mm, on ``now``'s outboard midplane) the labels placed by the map ``prev`` sit from where
-    ``now`` places them (:func:`.placement.label_residual`); never raises."""
+    ``now`` places them (:func:`.placement.label_residual`); a map that cannot be compared is recorded."""
     try:
         r = _pl.label_residual(prev.c_of_psi, now, _LABEL_CHANGE_GRID if psi_n is None else psi_n)
         return dict(max_abs_mm=r["all"]["max_abs_mm"], psi_n=r["all"]["psi_n"],
                     edge_max_abs_mm=r["edge"]["max_abs_mm"], edge_psi_n=r["edge"]["psi_n"])
-    except Exception as exc:  # noqa: BLE001 -- a record must never end a solve
+    except (ValueError, ArithmeticError) as exc:   # a map that cannot be compared is recorded; other errors raise
         return dict(error=f"{type(exc).__name__}: {exc}"[:300])
 
 

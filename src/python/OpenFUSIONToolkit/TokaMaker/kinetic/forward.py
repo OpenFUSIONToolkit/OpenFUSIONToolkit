@@ -520,23 +520,23 @@ def _stats_inner(gs):
         for k in ("Ip", "l_i", "q_0", "q_95", "beta_n", "beta_pol", "beta_tor", "W_MHD", "vol", "P_ax"):
             if k in st:
                 out[k] = float(st[k])
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 -- solver calls: the wrapper raises a plain Exception
         out["stats_error"] = f"{type(exc).__name__}: {exc}"[:200]
     try:
         # q on the psi_N = 0.9 surface: the same trace (TokaMaker get_q) and sign as get_stats' q_95
         out["q_90"] = float(np.asarray(gs.get_q(psi=np.array([Q_90_PSIN]))[1], float)[0])
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 -- solver calls: the wrapper raises a plain Exception
         out["q_90_error"] = f"{type(exc).__name__}: {exc}"[:200]
     try:
         out["R_axis"], out["Z_axis"] = (float(v) for v in gs.o_point)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 -- solver calls: the wrapper raises a plain Exception
         pass
     try:
         # l_i on the solver's 'iter' normalization (the formula of TokaMaker get_stats(li_normalization='iter')):
         # 2 Bp_vol / ((mu0 Ip)^2 R_axis) -- no traced surface length; the quantity the verification compares
         ip_g, _c, _v, _pv, _df, _tf, bp_vol = gs.get_globals()
         out[VERIFY_LI] = float(2.0 * bp_vol / ((MU0 * ip_g) ** 2 * float(gs.o_point[0])))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 -- solver calls: the wrapper raises a plain Exception
         out[VERIFY_LI + "_error"] = f"{type(exc).__name__}: {exc}"[:200]
     return out
 
@@ -998,7 +998,7 @@ class ForwardModel:
                         vsc_source=("solver output: last iteration line of the solve that left this state (5 "
                                     "significant digits)" if vsc is not None else "not stated (no solve record)"),
                         rule="total = own + gain x VSC current (get_coil_currents returns the totals)")
-        except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
+        except Exception as exc:  # noqa: BLE001 -- solver calls: the wrapper raises a plain Exception
             return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
 
     def set_F0(self, F0):
@@ -1109,7 +1109,7 @@ class ForwardModel:
             try:
                 res = gs.solve(return_its=True)
                 its = int(res[1]) if isinstance(res, tuple) else None
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 -- solver calls: the wrapper raises a plain Exception
                 err = f"{type(exc).__name__}: {exc}"
         self.n_solves += 1
         h = parse_history(cap.text)
@@ -1183,7 +1183,7 @@ class ForwardModel:
         try:
             if converged:
                 rec["ffp_scale_solver"] = float(gs.ffp_scale)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 -- solver calls: the wrapper raises a plain Exception
             pass
         # the VSC current of the state this solve leaves (the warm re-solve when it ran, else the latest attempt)
         rec["vsc_A"] = ((pol.get("verification") or {}).get("vsc_A") if ver is not None
@@ -1405,7 +1405,7 @@ class ForwardModel:
                    sign="positive: the solved boundary lies outside the anchor boundary")
         try:
             out["displacement_mm"] = self.boundary_displacement(out)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 -- solver calls: the wrapper raises a plain Exception
             out["displacement_mm"] = dict(error=f"{type(exc).__name__}: {exc}"[:300])
         return out
 
@@ -1604,5 +1604,5 @@ class ForwardModel:
                         edge_r_ours_m=float(r_edge), edge_r_table_m=edge_t, psi_n=tp[m].tolist(),
                         d_mm=(1e3 * d).tolist(),
                         sign="positive: our surface lies further out than the table's")
-        except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
+        except Exception as exc:  # noqa: BLE001 -- solver calls: the wrapper raises a plain Exception
             return dict(supplied=True, computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])

@@ -13,6 +13,7 @@ fit; the fit's default free parameters are the correction amplitudes and the pre
 """
 
 import numpy as np
+import pytest
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
 from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
@@ -105,7 +106,8 @@ def test_a_fit_inside_an_open_branch_log_appends_its_assemblies_to_it(monkeypatc
 def test_branch_flip_is_recorded_on_a_fit_at_the_branch_boundary_and_the_record_is_record_only(monkeypatch):
     """A default-path fit (as above, the bootstrap scale free) whose floor level lies between the plain axis q at
     the center and at its s_bs column: the record shows the flip (a Jacobian with columns on different branches, the
-    smallest distance of the plain axis q from the level); the record raising leaves the fit bitwise unchanged."""
+    smallest distance of the plain axis q from the level); a record returning anything leaves the fit bitwise
+    unchanged, and an error in the record code raises (a defect is not hidden)."""
     level, dq = _boundary_level()
     assert dq > 0.0
     ref = _default_fit(monkeypatch, q_floor=level, free=("s_bs", "a_corr"))
@@ -118,15 +120,16 @@ def test_branch_flip_is_recorded_on_a_fit_at_the_branch_boundary_and_the_record_
     def raising(*a, **k):
         raise RuntimeError("injected")
 
-    for patches in ([(CM, "_log_assembly", raising)], [(CM, "branch_flip_record", raising)],
-                    [(FIT, "_note_jacobian", raising)], [(CM, "branch_flip_record", lambda *a, **k: dict(x=1))],
-                    [(CM, "_log_assembly", raising), (CM, "branch_flip_record", raising),
-                     (FIT, "_note_jacobian", raising), (CM, "open_branch_log", raising)]):
+    with monkeypatch.context() as mp:
+        mp.setattr(CM, "branch_flip_record", lambda *a, **k: dict(x=1))
+        o = _default_fit(mp, q_floor=level, free=("s_bs", "a_corr"))
+    _assert_same_fit(o, ref)
+    for mod, attr in ((CM, "_log_assembly"), (CM, "branch_flip_record"), (FIT, "_note_jacobian"),
+                      (CM, "open_branch_log")):
         with monkeypatch.context() as mp:
-            for mod, attr, fn in patches:
-                mp.setattr(mod, attr, fn)
-            o = _default_fit(mp, q_floor=level, free=("s_bs", "a_corr"))
-        _assert_same_fit(o, ref)
+            mp.setattr(mod, attr, raising)
+            with pytest.raises(RuntimeError, match="injected"):
+                _default_fit(mp, q_floor=level, free=("s_bs", "a_corr"))
     # away from the boundary nothing flips
     far = _default_fit(monkeypatch)
     assert far.record["floor_branch_record"]["branch_changed"] is False
@@ -151,7 +154,7 @@ def test_floor_effect_is_a_record_that_cannot_change_a_fit(monkeypatch):
         calls.append(1)
         return dict(q_axis_achieved=-99.0, verdict="below")
 
-    for name, fn in (("real", counting), ("raising", raising), ("garbage", garbage)):
+    for name, fn in (("real", counting), ("garbage", garbage)):
         fm = FU.FakeFM()
         FU._install(monkeypatch, fm)
         monkeypatch.setattr(CM, "floor_effect_record", fn)
@@ -161,8 +164,12 @@ def test_floor_effect_is_a_record_that_cannot_change_a_fit(monkeypatch):
         assert len(calls) == n0 + 1                       # made once, at the end
     ref = outs["real"]
     assert ref.record["floor_effect"]["note"].startswith("record only")
-    assert outs["raising"].record["floor_effect"]["computed"] is False
-    for name in ("raising", "garbage"):
+    fm = FU.FakeFM()
+    FU._install(monkeypatch, fm)
+    monkeypatch.setattr(CM, "floor_effect_record", raising)
+    with pytest.raises(RuntimeError, match="injected"):       # an error in the record code is not hidden
+        FIT.reconstruct(fm, kin, src, cfg, FU._fs(free=FU.SAW_FREE), params0=dict(s_bs=0.5))
+    for name in ("garbage",):
         o = outs[name]
         assert o.status == ref.status and o.record["n_solves"] == ref.record["n_solves"]
         np.testing.assert_array_equal(o.theta, ref.theta)
@@ -172,9 +179,10 @@ def test_floor_effect_is_a_record_that_cannot_change_a_fit(monkeypatch):
 
 
 def test_floor_records_cannot_change_a_default_path_fit(monkeypatch):
-    """The default q-floor path: the floor's effect record made inside every assembly (``_floor_effect``) and the
-    end-of-fit record (``floor_effect_record``) raising, or returning anything, leave the fit's status, parameters,
-    covariance, chi^2 and solve count bitwise unchanged; a failed record says so."""
+    """The default q-floor path: a numerical failure of the floor's effect record made inside every assembly
+    (``_floor_effect``) and the end-of-fit record (``floor_effect_record``) returning anything leave the fit's status,
+    parameters, covariance, chi^2 and solve count bitwise unchanged, and a failed record says so; any other error in
+    that record code raises (a defect is not hidden)."""
     ref = _default_fit(monkeypatch)
     assert ref.record["core"]["floor_branch"] == "axis" and ref.record["core"]["acted"]
     assert ref.record["core"]["floor_effect_computed"] is True
@@ -186,13 +194,20 @@ def test_floor_records_cannot_change_a_default_path_fit(monkeypatch):
         raise RuntimeError("injected")
 
     junk = dict.fromkeys(SAW.FLOOR_EFFECT_KEYS, -99.0)
+    for name, fe, fer, err in (
+            ("effect garbage", lambda *a, **k: dict(acted=False, rho_floor=None, q_floor_met=False), None, KeyError),
+            ("effect not a dict", lambda *a, **k: 7, None, TypeError),
+            ("end record raising", None, raising, RuntimeError)):
+        with monkeypatch.context() as mp:
+            if fe is not None:
+                mp.setattr(SAW, "_floor_effect", fe)
+            if fer is not None:
+                mp.setattr(CM, "floor_effect_record", fer)
+            with pytest.raises(err):
+                _default_fit(mp)
     for name, fe, fer in (("effect raising", raising, None),
-                          ("effect garbage", lambda *a, **k: dict(acted=False, rho_floor=None, q_floor_met=False), None),
                           ("effect junk values", lambda *a, **k: dict(junk, acted=False, rho_floor=0.9), None),
-                          ("effect not a dict", lambda *a, **k: 7, None),
-                          ("end record raising", None, raising),
-                          ("end record garbage", None, lambda *a, **k: dict(q_axis_achieved=-99.0)),
-                          ("both raising", raising, raising)):
+                          ("end record garbage", None, lambda *a, **k: dict(q_axis_achieved=-99.0))):
         with monkeypatch.context() as mp:
             if fe is not None:
                 mp.setattr(SAW, "_floor_effect", fe)
@@ -202,12 +217,10 @@ def test_floor_records_cannot_change_a_default_path_fit(monkeypatch):
         _assert_same_fit(o, ref)
         c = o.record["core"]
         assert c["acted"] and c["rho_floor"] == ref.record["core"]["rho_floor"], name
-        if fe is raising or name in ("effect garbage", "effect not a dict"):
+        if fe is raising:
             assert c["floor_effect_computed"] is False and np.isnan(c["d_v_loop_rel"]) and c["floor_effect_reason"]
         if fe is not None and name == "effect junk values":
             assert c["d_v_loop_rel"] == -99.0          # junk values stay in the record's own keys only
-        if fer is raising:
-            assert o.record["floor_effect"]["computed"] is False
 
 
 def test_fit_default_frees_the_correction_amplitude_only():

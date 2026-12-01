@@ -500,8 +500,8 @@ def test_noise_is_the_same_measurement_with_lagged_columns(monkeypatch):
 
 def test_core_vs_floor_is_a_record_that_cannot_change_a_result(monkeypatch):
     """``record["core_vs_floor"]`` (whether the data pull the core below the q floor) is made once, after the result,
-    and nothing reads it: a recorder that raises or returns anything leaves the fit's status, parameters,
-    covariance, chi^2 and solve count unchanged."""
+    and nothing reads it: a recorder that returns anything leaves the fit's status, parameters, covariance, chi^2 and
+    solve count unchanged; an error in it raises (a defect in record code is not hidden)."""
     kin, src = _kin()
     cfg = CM.CurrentModelSettings(r0=1.0)
     outs, calls = {}, []
@@ -519,7 +519,7 @@ def test_core_vs_floor_is_a_record_that_cannot_change_a_result(monkeypatch):
         calls.append(1)
         return dict(q_axis_model_minus_floor=-99.0, d_current_inside_core_over_ip=99.0, verdict="below")
 
-    for name, fn in (("real", counting), ("raising", raising), ("garbage", garbage)):
+    for name, fn in (("real", counting), ("garbage", garbage)):
         fm = FakeFM()
         _install(monkeypatch, fm)
         monkeypatch.setattr(CM, "core_vs_floor_record", fn)
@@ -529,9 +529,13 @@ def test_core_vs_floor_is_a_record_that_cannot_change_a_result(monkeypatch):
         assert len(calls) == n0 + 1                       # made once, at the end
     ref = outs["real"]
     assert ref.record["core_vs_floor"]["note"].startswith("record only")
-    assert outs["raising"].record["core_vs_floor"]["computed"] is False
     assert outs["garbage"].record["core_vs_floor"]["verdict"] == "below"
-    for name in ("raising", "garbage"):
+    fm = FakeFM()
+    _install(monkeypatch, fm)
+    monkeypatch.setattr(CM, "core_vs_floor_record", raising)
+    with pytest.raises(RuntimeError, match="injected"):
+        FIT.reconstruct(fm, kin, src, cfg, _fs(free=SAW_FREE), params0=dict(s_bs=0.5))
+    for name in ("garbage",):
         o = outs[name]
         assert o.status == ref.status and o.record["n_solves"] == ref.record["n_solves"]
         np.testing.assert_array_equal(o.theta, ref.theta)
