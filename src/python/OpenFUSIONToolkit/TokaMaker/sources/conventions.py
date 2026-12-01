@@ -62,14 +62,11 @@ is the isotropic-equivalent pressure
 
 (``W_fast`` = kinetic-energy density; (C8) is one third of the trace of the pressure
 tensor).  This is the convention of kinetic EFIT (``beam pressure = (2/3) W_beam``) and of the
-beam-pressure arrays that transport codes write for it (their beam pressure equals (2/3) of
-their beam energy density; measured to 1e-5 on one code's output).
+beam-pressure arrays that transport codes write for it.
 
 The scalar passed to the equilibrium is (C8), ``(P_par + 2 P_perp) / 3``, NOT the other common
 isotropic stand-in ``(P_par + P_perp) / 2``.  The two differ by ``(P_perp - P_par) / 6``: for a
-perpendicular-heavy beam population about 10 % of ``p_fast``, which was about 4 % of the total
-pressure on the validation case with the largest fast-ion fraction and less on the others
-(recorded as a convention, kept by decision; nothing on the Grad-Shafranov side was measured).
+perpendicular-heavy beam population about 10 % of ``p_fast``.
 
 How each stored form maps onto (C8):
 
