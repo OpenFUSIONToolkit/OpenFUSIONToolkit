@@ -219,3 +219,55 @@ def test_geometry_settings_are_checked_and_always_recorded():
                 dict(anchor_move_geometry="normal", anchor_move_cap_mm=-1.0)):
         with pytest.raises(ValueError):
             FIT.FitSettings(**bad)
+
+
+def _follow_record(move, kept=True, x_points=None, outboard=None):
+    disp = dict(x_points=[dict(distance=d) for d in (x_points or [])], outboard_midplane=outboard)
+    return dict(boundary=dict(displacement_mm=disp),
+                anchor_follow=dict(steps=[dict(step=0, kept=True), dict(step=1, kept=kept, move=move)]))
+
+
+def test_the_ray_move_records_the_point_crossing_beyond_the_x_point_and_the_fit_flags_name_it(synth):
+    """The jump of the first test, as the record shows it: the X-point vertex is the one point whose crossing lies
+    beyond the X-point, and its move (~180 mm against a median of a few mm) is an outlier of the step.  A kept move
+    sets both flags, a move that was not kept is listed without setting them; the normal move of the same target
+    moves no point beyond the X-point and moves no outlier.  The flags read the record and do not change it."""
+    import copy
+    ref = separatrix(scale=0.99)
+    iv = int(np.argmin(np.hypot(*(ref - XPT).T)))
+    rec = model(ref, ref_x=[ref[iv]]).move_anchor_target(0.5)
+    assert rec["crossing_beyond_x_point"] == [iv] and rec["n_crossing_beyond_x_point"] == 1
+    assert rec["moves_mm"][iv] == pytest.approx(rec["move_max_mm"], abs=1e-3)
+    st = FIT.FitSettings()
+    r = _follow_record(rec)
+    r0 = copy.deepcopy(r)
+    f = FIT.fit_flags(r, st)
+    assert r == r0
+    assert f["anchor_move_outliers"]["flag"] is True and f["anchor_move_outliers"]["steps"][0]["points"] == [iv]
+    med = float(np.median(rec["moves_mm"]))
+    assert f["anchor_move_outliers"]["steps"][0]["cap_mm"] == pytest.approx(min(3 * med, 20.0))
+    assert f["anchor_move_beyond_x_point"]["flag"] is True
+    assert f["anchor_move_beyond_x_point"]["steps"][0]["points"] == [iv]
+    f = FIT.fit_flags(_follow_record(rec, kept=False), st)
+    assert f["anchor_move_outliers"]["flag"] is False and f["anchor_move_outliers"]["steps"][0]["points"] == [iv]
+    assert f["anchor_move_beyond_x_point"]["flag"] is False
+    # no X-point in the solver: no crossing is beyond one (the outlier remains)
+    rec0 = model(ref, xpoints=()).move_anchor_target(0.5)
+    assert rec0["n_crossing_beyond_x_point"] == 0
+    rn = model(ref, ref_x=[ref[iv]]).move_anchor_target_normal(0.5)
+    f = FIT.fit_flags(_follow_record(rn), st)
+    assert f["anchor_move_outliers"]["flag"] is False and f["anchor_move_beyond_x_point"]["flag"] is False
+
+
+def test_fit_flags_thresholds_and_missing_quantities():
+    """X-point distance flagged above 15 mm, the outboard-midplane displacement above 5 mm of either sign; a flag
+    is None when the record does not hold its quantity (no reference X-point, no midplane value, no anchor moves)"""
+    f = FIT.fit_flags(_follow_record(dict(moves_mm=[1.0, 1.0, 1.0]), x_points=[15.0, None], outboard=5.0))
+    assert f["x_point_from_reference"]["flag"] is False and f["outboard_midplane"]["flag"] is False
+    assert f["anchor_move_outliers"]["flag"] is False and f["anchor_move_beyond_x_point"]["flag"] is False
+    f = FIT.fit_flags(_follow_record(dict(moves_mm=[1.0]), x_points=[3.0, 15.5], outboard=-5.5))
+    assert f["x_point_from_reference"]["flag"] is True and f["outboard_midplane"]["flag"] is True
+    f = FIT.fit_flags(dict(boundary=dict(displacement_mm=dict(x_points=[]))))
+    assert f["x_point_from_reference"]["flag"] is None and f["outboard_midplane"]["flag"] is None
+    assert f["anchor_move_outliers"]["flag"] is None and f["anchor_move_beyond_x_point"]["flag"] is None
+    assert FIT.fit_flags({})["outboard_midplane"]["flag"] is None

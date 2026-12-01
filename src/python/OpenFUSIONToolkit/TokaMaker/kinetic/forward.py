@@ -1423,11 +1423,32 @@ class ForwardModel:
         ax = np.array([float(v) for v in self.gs.o_point])
         ref = self.reference_boundary
         off = np.hypot(*(new - ref).T) * np.sign(np.hypot(*(new - ax).T) - np.hypot(*(ref - ax).T))
-        return dict(fraction=fraction, move_rms_mm=1e3 * float(np.sqrt(np.mean(m ** 2))), move_max_mm=1e3 * float(m.max()),
-                    n_points=int(len(b)), n_not_moved=int((~found).sum()),
-                    target_from_reference_rms_mm=1e3 * float(np.sqrt(np.mean(off ** 2))),
-                    target_from_reference_mean_mm=1e3 * float(np.mean(off)),
-                    sign="positive: the target lies outside the reference boundary, along the ray from the magnetic axis")
+        out = dict(fraction=fraction, move_rms_mm=1e3 * float(np.sqrt(np.mean(m ** 2))), move_max_mm=1e3 * float(m.max()),
+                   n_points=int(len(b)), n_not_moved=int((~found).sum()),
+                   target_from_reference_rms_mm=1e3 * float(np.sqrt(np.mean(off ** 2))),
+                   target_from_reference_mean_mm=1e3 * float(np.mean(off)),
+                   sign="positive: the target lies outside the reference boundary, along the ray from the magnetic axis")
+        out.update(self._ray_move_points(c, found, m, ax))
+        return out
+
+    def _ray_move_points(self, crossings, found, moves, o):
+        """Per-point record of a ray move (record only; nothing here acts on the target): each point's move (mm,
+        ``None`` where the ray has no crossing) and the points whose crossing lies beyond a solved X-point, on the
+        private-flux side of its half-plane, ``(c - x).(o - x) <= 0`` (the admissibility test of
+        :meth:`normal_crossings`, with the X-points the solver holds)."""
+        out = dict(moves_mm=[round(1e3 * float(v), 3) if f else None for v, f in zip(moves, found)])
+        try:
+            xs, _div = self.gs.get_xpoints()
+            xs = np.zeros((0, 2)) if xs is None else np.asarray(xs, float).reshape(-1, 2)
+            beyond = np.zeros(len(found), bool)
+            with np.errstate(invalid="ignore"):
+                for x in xs:
+                    beyond |= found & ((crossings - x) @ (o - x) <= 0.0)
+            out.update(n_crossing_beyond_x_point=int(beyond.sum()),
+                       crossing_beyond_x_point=np.where(beyond)[0].tolist())
+        except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
+            out["crossing_beyond_x_point_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        return out
 
     # ---------------------------------------------------------------- the "normal" move of the anchor target
     # (FitSettings.anchor_move_geometry = "normal"; the default is the ray move above)

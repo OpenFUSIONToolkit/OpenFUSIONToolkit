@@ -838,7 +838,75 @@ def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_prof
             fr = _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed)
     if drop is not None and isinstance(getattr(fr, "record", None), dict):
         fr.record["anchor_xpoint_drop"] = drop
+    if isinstance(getattr(fr, "record", None), dict):
+        fr.record["flags"] = fit_flags(fr.record, st)
     return fr
+
+
+#: Thresholds of the per-fit flags (:func:`fit_flags`), mm.
+FLAG_X_POINT_MM = 15.0
+FLAG_OUTBOARD_MIDPLANE_MM = 5.0
+
+
+def fit_flags(record, settings=None):
+    """Flags of one fit for its reader, from what the fit already recorded: a record only, nothing is steered by them.
+    Each entry holds ``flag`` (``True``, ``False``, or ``None`` when the record does not hold the quantity), the
+    threshold or rule and the values behind it.
+
+    * ``x_point_from_reference``: a solved X-point more than :data:`FLAG_X_POINT_MM` from its reference X-point
+      (``record["boundary"]["displacement_mm"]["x_points"]``; ``None`` without reference X-points);
+    * ``outboard_midplane``: the solved boundary more than :data:`FLAG_OUTBOARD_MIDPLANE_MM` from the reference
+      boundary at the outboard midplane (either sign);
+    * ``anchor_move_outliers``: a move of the anchor target (``record["anchor_follow"]``) with a point whose move
+      exceeds ``min(anchor_move_cap_factor x median point move of that step, anchor_move_cap_mm)``, the cap of the
+      "normal" geometry at the fit's settings; the flag is set by a kept move only, every move is listed (under the
+      "normal" geometry the capped points do not move: they are listed and the flag stays ``False``);
+    * ``anchor_move_beyond_x_point``: a kept move with a point whose boundary crossing lies beyond a solved X-point
+      (the private-flux side of its half-plane); under the "normal" geometry such points do not move, so the flag
+      stays ``False`` and their count is listed.
+    """
+    st = settings or FitSettings()
+    rec = record if isinstance(record, dict) else {}
+    b = rec.get("boundary")
+    dm = b.get("displacement_mm") if isinstance(b, dict) else None
+    dm = dm if isinstance(dm, dict) else {}
+    xd = [x.get("distance") for x in (dm.get("x_points") or []) if isinstance(x, dict)]
+    xv = [float(v) for v in xd if v is not None]
+    out = dict(x_point_from_reference=dict(flag=(any(v > FLAG_X_POINT_MM for v in xv) if xv else None),
+                                           threshold_mm=FLAG_X_POINT_MM, distances_mm=xd))
+    om = dm.get("outboard_midplane")
+    out["outboard_midplane"] = dict(flag=(abs(float(om)) > FLAG_OUTBOARD_MIDPLANE_MM if om is not None else None),
+                                    threshold_mm=FLAG_OUTBOARD_MIDPLANE_MM, displacement_mm=om)
+    af = rec.get("anchor_follow")
+    steps = [x for x in ((af or {}).get("steps") or [])[1:] if isinstance(x, dict) and isinstance(x.get("move"), dict)]
+    cap_rule = (f"min({float(st.anchor_move_cap_factor):g} x median point move of the step, "
+                f"{float(st.anchor_move_cap_mm):g} mm)")
+    outl, beyond = [], []
+    for x in steps:
+        mv = x["move"]
+        if mv.get("geometry") == "normal":
+            idx = [int(i) for i, _ in (mv.get("capped") or [])]
+            nb = int(mv.get("n_crossing_beyond_x_point") or 0)
+            outl.append(dict(step=x.get("step"), kept=bool(x.get("kept")), moved=False, points=idx))
+            beyond.append(dict(step=x.get("step"), kept=bool(x.get("kept")), moved=False, n_points=nb))
+            continue
+        m = np.array([np.nan if v is None else float(v) for v in (mv.get("moves_mm") or [])], float)
+        ok = np.isfinite(m)
+        med = float(np.median(m[ok])) if np.any(ok) else 0.0
+        cap = min(float(st.anchor_move_cap_factor) * med, float(st.anchor_move_cap_mm))
+        idx = np.where(ok & (m > cap))[0].tolist()
+        outl.append(dict(step=x.get("step"), kept=bool(x.get("kept")), moved=True, cap_mm=cap, points=idx,
+                         moves_mm=[float(m[i]) for i in idx]))
+        nb = mv.get("n_crossing_beyond_x_point")
+        beyond.append(dict(step=x.get("step"), kept=bool(x.get("kept")), moved=True, n_points=nb,
+                           points=mv.get("crossing_beyond_x_point")))
+    out["anchor_move_outliers"] = dict(
+        flag=(any(r["kept"] and r["moved"] and r["points"] for r in outl) if af else None), rule=cap_rule, steps=outl)
+    out["anchor_move_beyond_x_point"] = dict(
+        flag=(any(r["kept"] and r["moved"] and (r["n_points"] or 0) > 0 for r in beyond) if af else None),
+        rule="the boundary crossing of a moved point lies beyond a solved X-point, (c - x).(o - x) <= 0", steps=beyond)
+    out["note"] = "record only: no flag changes the fit, its status or its uncertainties"
+    return out
 
 
 def _apply_anchor_drop(fm, st):
