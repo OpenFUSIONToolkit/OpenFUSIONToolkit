@@ -3425,6 +3425,9 @@ class TokaMaker_equilibrium():
         from the given kinetic profiles: with profiles inconsistent with the equilibrium the result mixes the two.
         A `ValueError` is raised before the evaluation if an input is not finite, or if on the nodes that are used
         (all but a point on the LCFS) `te`, `ti`, `ne` or `ni` is not positive, `ni > ne`, `Zeff < 1` or `nimp < 0`.
+        `ni > ne` is refused with a relative allowance of 1E-12: with main ions of charge 1 quasineutrality needs
+        \f$n_i \leq n_e\f$, and densities derived from \f$n_e\f$ and \f$Z_{eff}\f$ can land a few rounding
+        steps above \f$n_e\f$ where \f$Z_{eff} = 1\f$.
         Main ions are hydrogen isotopes (charge 1); other main-ion species are not supported.
 
         @param psi Normalized poloidal flux \f$\hat{\psi}\f$ of the flux surfaces (finite, strictly increasing, in
