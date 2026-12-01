@@ -19,7 +19,14 @@ and a pressure whose gradient is finite at the boundary: ``p = p_gfile + c p_gfi
 (d) ``q_90`` is q on the psi_N = 0.9 surface: on the converged control state it equals the package's q routine
     (TokaMaker ``get_q``) at psi_N 0.9 to round-off, differs from q at psi_N 0.1 and 0.95, lies between ``q_0``
     and ``q_95``, and ``get_q`` at psi_N 0.95 reproduces ``q_95`` to 1e-3 (relative; same trace, sign and
-    convention).
+    convention);
+(e) the setting reaches the solver: the control case solved from the same state with the setting on (default) and
+    off both converge with a passed verification, and on a build with the setting the two converged states differ
+    measurably: for at least one of the verified quantities (``forward.VERIFY_KEYS``) the difference between the
+    two states is more than ``_SEPARATION`` = 10 times the largest change a warm re-solve made to it in either state
+    (the verification's own measurement of how far a converged state of each setting moves); on a build without
+    the setting both runs use the point test and give the same state.  The solver offers no getter for the
+    setting, so this behavior is the check that the value sent arrived.
 
 Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
 solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
@@ -39,6 +46,9 @@ if _HERE not in sys.path:
 import kinetic_fit_testing as _base  # noqa: E402
 
 EDGE_C = 0.2
+#: Least ratio of the on/off difference to the re-solve change (check (e)).  Measured on this fixture: l_i_iter 39,
+#: Ip 30, q_0 2.2 (relative differences 2.9e-5, 8.3e-6, 1.3e-6; the re-solve changes are 1e-11 to 7e-7).
+_SEPARATION = 10.0
 
 pytestmark = pytest.mark.slow
 
@@ -47,7 +57,9 @@ def _solve(fm, init, ip, c, label):
     xj, jj, pg = init
     r = fm.solve((xj, jj), (xj, pg + c * pg[0] * (1.0 - xj)), ip=ip, init=fm._snap0, label=label)
     att = r.record["policy"]["attempts"]
-    return dict(status=r.status, converged=r.converged,
+    ver = r.record["policy"].get("verification") or {}
+    return dict(status=r.status, converged=r.converged, stats=r.stats, verdict=ver.get("verdict"),
+                resolve_rel=ver.get("rel"),
                 solver=r.record["solver"], cut_at_solve=[a["info"].get("lcfs_cut_cells_at_solve") for a in att],
                 cut_check=[a["info"].get("lcfs_cut_cells_check") for a in att],
                 q_90=r.stats.get("q_90"), q_95=r.stats.get("q_95"), q_0=r.stats.get("q_0"))
@@ -73,6 +85,8 @@ def child(out, kind):
                                    q_0=rec["control"].get("q_0"))
     else:
         rec["edge"] = _solve(fm, init, ip, EDGE_C, "edge")
+        rec["control"] = _solve(fm, init, ip, 0.0, "control")
+    rec["verify"] = dict(axis_m=FW.VERIFY_AXIS_M, rel=FW.VERIFY_REL, keys=list(FW.VERIFY_KEYS))
     with open(out, "w") as fh:
         json.dump(_base._jsonable(rec), fh, indent=1)
 
@@ -138,6 +152,19 @@ def test_q_90_is_q_at_psin_0p9(off):
     lo, hi = sorted((abs(k["q_0"]), abs(k["q_95"])))
     assert lo < abs(k["q_90"]) < hi
     assert q["q_at_0p95"] == pytest.approx(k["q_95"], rel=1e-3)
+
+
+def test_the_setting_changes_the_converged_state(default, off):
+    on_c, off_c, v = default["control"], off["control"], default["verify"]
+    for k in (on_c, off_c):
+        assert k["status"] == "converged" and k["verdict"] == "PASS", k
+    a, b = on_c["stats"], off_c["stats"]
+    diff = {k: abs(a[k] - b[k]) / abs(b[k]) for k in v["keys"]}
+    scatter = {k: max(on_c["resolve_rel"][k], off_c["resolve_rel"][k]) for k in v["keys"]}
+    if default["build"]["provides_lcfs_cut_cells"]:
+        assert any(diff[k] > _SEPARATION * scatter[k] for k in v["keys"]), (diff, scatter)
+    else:
+        assert all(diff[k] == 0.0 for k in v["keys"]), diff
 
 
 if __name__ == "__main__":

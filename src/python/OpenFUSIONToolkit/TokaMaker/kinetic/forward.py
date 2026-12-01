@@ -611,8 +611,8 @@ def read_cut_cells(gs):
     """Whether a TokaMaker instance's cut-cell setting (:data:`CUT_CELL_SETTINGS`) is on: True when the Python-side
     value that ``update_settings`` sends to the solver is the setting's on value, False otherwise; None when its build
     has no such setting.  The solver offers no way to read the value back from its own (Fortran) settings, so this is
-    what can be recorded; whether the value reached the solver is shown by behavior (the live tests: a case that
-    converges only with cut cells stalls under ``"off"``)."""
+    what can be recorded; whether the value reached the solver is shown by behavior (the live test: one case solved
+    with the setting on and off converges to two states that differ by more than the verification criterion)."""
     v = vars(gs.settings)
     name = cut_cell_setting(v)
     if name is None:
