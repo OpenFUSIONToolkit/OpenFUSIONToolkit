@@ -1304,13 +1304,8 @@ class reconstruction():
 #------------------------------------------------------------------------------
 # Kinetic equilibrium reconstruction of one time slice
 #------------------------------------------------------------------------------
-## Mode of @ref kinetic_reconstruction.run "kinetic_reconstruction.run()" implemented here
+## Modes of @ref kinetic_reconstruction.run "kinetic_reconstruction.run()"
 KINETIC_MODES = ('slice',)
-## Modes of the later pull requests and what each will do
-KINETIC_MODES_LATER = {
-    'slices': 'many independent slices, each fitted as a single slice (a later pull request)',
-    'series': 'a time-dependent series with current diffusion between the slices (a later pull request)',
-}
 ## Keys of the device description `machine` of @ref kinetic_reconstruction (`vsc` required)
 KINETIC_MACHINE_KEYS = ('name', 'vsc', 'r0')
 
@@ -1578,26 +1573,21 @@ class kinetic_reconstruction():
                              reference_points=data.reference_points)
         return self._fm
 
-    def run(self, data, time, *, mode, label='fit', steady_state_check=True):
+    def run(self, data, time, *, mode, label='fit'):
         '''! Reconstruct
 
         @param data Inputs (@ref kinetic_slice_data "kinetic_slice_data", or a dict of them keyed by time)
         @param time Time of the slice [s]; must equal the measurement time of the inputs
-        @param mode `'slice'` (one slice, the only mode implemented); `'slices'` and `'series'` come with later pull
-        requests. Required: the mode is never inferred from `time`
+        @param mode `'slice'` (one slice, the only mode). Required: the mode is never inferred from `time`
         @param label Label of the fit and of the forward model's case in the record
-        @param steady_state_check Record the slice's unfitted model steady state next to the fit (a record only;
-        `kinetic.fit.reconstruct`)
         @result @ref kinetic_slice_result "kinetic_slice_result"
         '''
         from .kinetic import fit as kinetic_fit
-        if mode in KINETIC_MODES_LATER:
-            raise NotImplementedError("mode {0!r} ({1}) is not implemented; only mode='slice' is".format(mode, KINETIC_MODES_LATER[mode]))
         if mode not in KINETIC_MODES:
-            raise ValueError('mode must be one of {0}; {1} come with later pull requests'.format(list(KINETIC_MODES), list(KINETIC_MODES_LATER)))
+            raise ValueError('mode must be one of {0}'.format(list(KINETIC_MODES)))
         d = self._select(data, time)
         fm = self._forward_model_for(d, label)
         fr = kinetic_fit.reconstruct(fm, d.kinetics, d.sources, self.model_settings, settings=self.fit_settings,
                                      params0=d.params0, start=d.start, initial_profiles=d.initial_profiles, label=label,
-                                     speed=self.speed, steady_state_check=steady_state_check)
+                                     speed=self.speed)
         return kinetic_slice_result(time, fr)

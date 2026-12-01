@@ -91,25 +91,15 @@ the fit that is returned (`anchor_follow_defer_final_jacobian`, a run-time optio
 without it except when an earlier kept fit's final Jacobian would fail while a later one succeeds, which the record
 states.
 
-**Starting-solve retry (on by default).** When the first consistent solve of a fit fails, it is retried once from
-the anchor equilibrium's pressure profile and then once from a converged neighboring slice, when the caller supplies
-those inputs (`reconstruct(..., start_retry_inputs=...)`); a rung without its input is skipped and recorded. The
-convergence criterion, the pass budget and the solver settings are the same for every rung; every rung is in the
-record (`start_retry`). `FitSettings(start_retry=False)` turns it off.
-
 **Stated assumptions.**
 - Steady state: the ohmic current is the relaxed (steady-state) response; the slice carries no current history.
-  A record (`steady_state_check`, on by default) shows the unfitted steady state next to the fit on the MSE chords
-  by radius; it steers nothing.
 - The kinetic profiles, \f$ Z_{eff} \f$ and the supplied sources are inputs, not fitted (only their multipliers).
 - Fixed axisymmetric equilibrium, isotropic pressure (the fast-ion pressure enters as \f$ (p_\parallel + 2 p_\perp)/3 \f$).
 - The plasma current must be positive in the discharge's frame (a reversed-current discharge is refused; the
   toroidal field may have either sign).
 
-**Opt-in items, not validated.** The edge pressure-gradient taper
-(a workaround for solver builds without the cut-cell boundary quadrature), the experimental under-relaxation of the
-consistency loop (`pass_relaxation`), lagged Jacobian columns, the noise retry and stall diagnostics of the fit, the
-solver's under-relaxation factor (`ForwardSettings.solver_urf`), a finite-element order of 3 or 4
+**Opt-in items, not validated.** The experimental under-relaxation of the consistency loop (`pass_relaxation`),
+lagged Jacobian columns, the noise retry and stall diagnostics of the fit, a finite-element order of 3 or 4
 (`ForwardSettings.fe_order`, default 2), and any driven current from a built-in source model. Each is off by default and recorded when on.
 
 **Provisional defaults.** The anchor weight factor 3 (a lower factor fits the magnetics better and converges less
@@ -222,8 +212,7 @@ source arrays, and a data fetch that only reuses a connection the user opened. I
 the class does not import it.
 
 ## Known limits
-- **Single slice only.** `run(..., mode='slices')` and `mode='series'` (independent slices; a time-dependent series
-  with current diffusion between slices) raise `NotImplementedError`; they come with later pull requests.
+- **Single slice only.** `run(..., mode='slice')` is the only mode.
 - **The anchor's strength depends on the outline's point count.** Every fourth point of the supplied boundary
   becomes an isoflux row with the same weight, so an outline with more points anchors the boundary more strongly.
   The displacement of the fitted boundary from the anchor is recorded (`boundary`).
@@ -233,7 +222,7 @@ the class does not import it.
   registered DIII-D-like test mesh (one thread) and about 1 minute on a mesh with a 5 cm plasma resolution (two
   threads); more free parameters cost proportionally more, and the moving anchor target (default) repeats the fit
   once per move (at most 8 moves; each refit starts from the previous result).
-- **The forked workers are not included.** Parallel Jacobian columns in worker processes
-  (`SpeedSettings(column_workers > 1)`) are refused; the in-process speed options (on by default) change no value.
+- **One process per fit.** The Jacobian columns are solved one after the other; the speed options (on by default)
+  change no value.
 - The solver offers no getter for the vertical stability coil current and the residual history; both are parsed
   from its printed output (see above).

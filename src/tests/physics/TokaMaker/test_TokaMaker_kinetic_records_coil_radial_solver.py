@@ -98,7 +98,7 @@ def child(out):
     # (c)
     kin.midplane_radius = dict(psi_n=tp, r_m=tr_ + _shift(tp), source="constructed")
     fr = FIT.reconstruct(fm, kin, src, cfg, FIT.FitSettings(free=(), ip_target="measured"), params0=truth_p,
-                         start=snap, label="rec", steady_state_check=False)
+                         start=snap, label="rec")
     R = fr.record
     rec["c"] = dict(status=fr.status, coil=R.get("coil_currents"), radial=R.get("radial_coordinate"),
                     center_vsc=((R.get("final_center") or {}).get("verification") or {}).get("vsc_A"))

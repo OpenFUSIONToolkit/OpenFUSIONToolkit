@@ -27,7 +27,6 @@ import pytest
 from scipy.interpolate import PchipInterpolator
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
-from OpenFUSIONToolkit.TokaMaker.kinetic import edge as EDGE
 from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
 from OpenFUSIONToolkit.TokaMaker.kinetic import kinetics as KI
 from OpenFUSIONToolkit.TokaMaker.kinetic import placement as PL
@@ -301,7 +300,7 @@ class FakeFM:
 
 class BookFM(FakeFM):
     """A stub forward model with the cumulative bookkeeping of :class:`.forward.ForwardModel` (solve counter,
-    iteration log, solve history, taper restarts, edge-taper case), already holding the entries of earlier fits."""
+    iteration log, solve history), already holding the entries of earlier fits."""
 
     def __init__(self):
         super().__init__()
@@ -309,21 +308,12 @@ class BookFM(FakeFM):
         self.iteration_log = [dict(label="earlier:a", its=7, kind="solve", stopped_at_limit=False),
                               dict(label="earlier:a:verify", its=1, kind="verify", stopped_at_limit=False)]
         self.history = [dict(label="earlier:a", residuals=[1.0, 1e-9])]
-        self.taper_restarts = []
-        self.case = EDGE.EdgeTaperCase(case_id="toy", setting=EDGE.EdgeTaperSetting(mode=EDGE.EdgeTaperMode.AUTO))
-        self.case.locked, self.case.decided_by = False, "toy:earlier:a"
-        self.case.history.append(dict(label="toy:earlier:a", status="converged", taper_applied=False))
 
     def book(self, label, placed):
         tag = ("placed:" if placed else "kept:") + label
         for i in range(3):
             self.iteration_log.append(dict(label=f"{tag}:{i}", its=10 + i, kind="solve", stopped_at_limit=False))
             self.history.append(dict(label=f"{tag}:{i}", residuals=[1.0]))
-            self.case.history.append(dict(label=f"toy:{tag}:{i}", status="failed" if placed else "converged",
-                                          taper_applied=placed))
-        if placed and self.case.locked is not True:
-            self.case.locked, self.case.spec, self.case.decided_by = True, self.case.setting.spec, f"toy:{tag}"
-            self.taper_restarts.append(f"limit cycle at {tag}")
 
     def iteration_record(self, start=0):
         log = self.iteration_log[int(start):]
@@ -331,15 +321,13 @@ class BookFM(FakeFM):
 
     def state(self):
         return dict(n_solves=self.n_solves, log=[e["label"] for e in self.iteration_log],
-                    history=[e["label"] for e in self.history], restarts=list(self.taper_restarts),
-                    case=json.dumps(self.case.as_dict(), sort_keys=True, default=str))
+                    history=[e["label"] for e in self.history])
 
 
-def _fit(monkeypatch, kin, fail=lambda kin, label: False, start_retry=False, lag_of=None, fm=None):
+def _fit(monkeypatch, kin, fail=lambda kin, label: False, lag_of=None, fm=None):
     """The consistent solve replaced by a stand-in: it fails when ``fail(kin, label)``; ``lag_of(kin)`` gives the
     (lag, final_geometry) pair of a converged solve.  On a forward model with bookkeeping (:class:`BookFM`) every
-    stand-in call also logs its three solves, and a call under the minor-radius placement locks the edge-taper case
-    tapered."""
+    stand-in call also logs its three solves."""
     seen = []
 
     def consistent(fm_, kin_, src, params, cfg, start, label, initial_profiles=None, **kw):
@@ -380,9 +368,8 @@ def _fit(monkeypatch, kin, fail=lambda kin, label: False, start_retry=False, lag
     fm = FakeFM() if fm is None else fm
     src = SimpleNamespace(source="toy", convention={})
     cfg = CM.CurrentModelSettings(r0=1.0)
-    fs = FIT.FitSettings(anchor_follow=False, free=("s_bs", "a_corr"), start_retry=start_retry)
-    out = FIT.reconstruct(fm, kin, src, cfg, fs, params0=dict(s_bs=0.5), initial_profiles=INIT,
-                          steady_state_check=False)
+    fs = FIT.FitSettings(anchor_follow=False, free=("s_bs", "a_corr"))
+    out = FIT.reconstruct(fm, kin, src, cfg, fs, params0=dict(s_bs=0.5), initial_profiles=INIT)
     return out, seen, fm
 
 
@@ -423,7 +410,7 @@ def test_fit_record_without_a_consistent_center(monkeypatch):
 def test_first_center_fallback_reruns_the_whole_fit_with_psi_n_kept(monkeypatch):
     k = _kin(placement="minor_radius")
     with pytest.warns(KI.PlacementFallbackWarning, match="first center"):
-        out, seen, fm = _fit(monkeypatch, k, fail=lambda kin, label: kin.placed_by_minor_radius(), start_retry=True)
+        out, seen, fm = _fit(monkeypatch, k, fail=lambda kin, label: kin.placed_by_minor_radius())
     assert out.status == "converged"
     assert [s["label"] for s in seen][:1] == ["fit:center0"] and seen[0]["placed"]
     assert not any(s["placed"] for s in seen[1:]) and seen[1]["label"] == "fit:center0"
@@ -479,29 +466,23 @@ def test_separatrix_te_record_names_the_applied_label():
 
 
 def test_first_center_fallback_rerun_starts_from_the_counts_before_the_first_attempt(monkeypatch):
-    """O271-2: the failed first attempt's solves leave the forward model's cumulative counters, iteration log, solve
-    history, taper restarts and edge-taper case (lock and solve list); they are kept in the fallback record.  The
-    bookkeeping after the fallback equals that of a fit made directly with the same psi_N-kept inputs."""
+    """The failed first attempt's solves leave the forward model's cumulative counters, iteration log and solve
+    history; they are kept in the fallback record.  The bookkeeping after the fallback equals that of a fit made
+    directly with the same psi_N-kept inputs."""
     k = _kin(placement="minor_radius")
     before = BookFM().state()
     with pytest.warns(KI.PlacementFallbackWarning, match="first center"):
-        out, seen, fm = _fit(monkeypatch, k, fail=lambda kin, label: kin.placed_by_minor_radius(), start_retry=True,
-                             fm=BookFM())
+        out, seen, fm = _fit(monkeypatch, k, fail=lambda kin, label: kin.placed_by_minor_radius(), fm=BookFM())
     assert out.status == "converged" and seen[0]["placed"] and not seen[-1]["placed"]
     n_placed = sum(1 for s in seen if s["placed"])
     fa = out.record["placement"]["fallback"]["first_attempt"]["forward"]
     assert fa["n_solves"] == 3 * n_placed and fa["iteration_log"]["n_entries"] == 3 * n_placed
     assert fa["iteration_log"]["record"]["n_solves"] == 3 * n_placed
     assert fa["history"]["n_entries"] == 3 * n_placed and all(x.startswith("placed:") for x in fa["history"]["labels"])
-    ec = fa["edge_taper_case"]
-    assert ec["locked_before"] is False and ec["locked_after"] is True and ec["same_case_object"] is True
-    assert len(ec["solves"]) == 3 * n_placed and all(x["taper_applied"] for x in ec["solves"])
-    assert fa["taper_restarts"] == ["limit cycle at placed:fit:center0"]
     json.dumps(out.record["placement"])
     # nothing of the first attempt is left in the forward model's bookkeeping
     st = fm.state()
-    assert not any("placed:" in x for x in st["log"] + st["history"] + st["restarts"]) and "placed:" not in st["case"]
-    assert fm.case.locked is False and fm.case.decided_by == "toy:earlier:a" and fm.case.spec is None
+    assert not any("placed:" in x for x in st["log"] + st["history"])
     assert st["log"][:2] == before["log"] and st["history"][:1] == before["history"]
     assert fm.n_solves == before["n_solves"] + out.record["n_solves"]
     # the same as a fit made directly with the psi_N-kept inputs on a forward model in the state before the attempt

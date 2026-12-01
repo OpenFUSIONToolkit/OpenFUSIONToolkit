@@ -5,8 +5,7 @@
 #------------------------------------------------------------------------------
 """TokaMaker tests: the user class of the kinetic reconstruction (``reconstruction.kinetic_reconstruction``).
 
-Interface checks (no solver): the mode is required and only ``'slice'`` is implemented (the later modes raise
-``NotImplementedError``), the device description is checked, the settings objects are the helper package's own with
+Interface checks (no solver): the mode is required and only ``'slice'`` is accepted, the device description is checked, the settings objects are the helper package's own with
 their defaults, and the inputs of a slice are selected by time without any tolerance.
 
 One small end-to-end fit (NOT marked slow), in one child interpreter at 2 threads:
@@ -277,15 +276,13 @@ def test_machine_description_checked():
     assert _recon(forward_settings=same).forward_settings is same
 
 
-def test_mode_required_and_later_modes_refused():
+def test_mode_required_and_other_modes_refused():
     r = _recon()
     with pytest.raises(TypeError):
         r.run({}, 1.0)
-    for mode in ("slices", "series"):
-        with pytest.raises(NotImplementedError, match="later pull request"):
+    for mode in ("slices", "series", "auto"):
+        with pytest.raises(ValueError, match="mode must be one of"):
             r.run({}, 1.0, mode=mode)
-    with pytest.raises(ValueError, match="mode must be one of"):
-        r.run({}, 1.0, mode="auto")
 
 
 def test_slice_selected_by_time_without_tolerance():

@@ -192,11 +192,11 @@ def test_settings_record_is_complete(monkeypatch):
                 "chi2_detail", "kinetics_source", "sources_source", "sources_convention"):
         assert key in rec, key
     for key in ("max_iter", "lm_lambda0", "chi2_rel_tol", "grad_tol_chi2", "step_tol_sigma", "step_noise_factor",
-                "noise_factor", "lm_lambda_max", "taper_restart", "fit_groups", "free", "priors", "bounds"):
+                "noise_factor", "lm_lambda_max", "fit_groups", "free", "priors", "bounds"):
         assert key in rec["settings"], key
     spec = rec["specs"]["s_bs"]
     assert spec["prior"] == FIT.PARAMETERS["s_bs"]["prior"] and len(spec["bounds"]) == 2
-    for key in ("pass_tol", "max_passes", "conductivity_model", "core_relaxation", "q_floor", "pass_acceleration",
+    for key in ("pass_tol", "max_passes", "core_relaxation", "q_floor", "pass_acceleration",
                 "knots"):
         assert key in rec["model_settings"], key
     # MSE that is not declared E_r-corrected never enters the fit
@@ -684,14 +684,6 @@ def test_anchor_offset_is_carried_onto_another_polygon_by_angle():
 
 
 # ------------------------------------------------------------------ final Jacobian of the returned fit only (option)
-class FakeFMAnchorCase(FakeFMAnchor):
-    """:class:`FakeFMAnchor` with an edge-taper case (``locked``: as the forward model's case after its first solve)."""
-
-    def __init__(self, scale, locked=False):
-        super().__init__(scale)
-        self.case = SimpleNamespace(locked=locked)
-
-
 def _install_final_fail(monkeypatch, fm, final_fail_targets=()):
     """:func:`_install_anchor` with every column solve of a final Jacobian failing at the given targets."""
     calls = _install_anchor(monkeypatch, fm)
@@ -708,11 +700,11 @@ def _install_final_fail(monkeypatch, fm, final_fail_targets=()):
     return calls
 
 
-def _pair(monkeypatch, scale, locked=False, final_fail_targets=(), **kw):
+def _pair(monkeypatch, scale, final_fail_targets=(), **kw):
     """The same moving-target fit with the option off and on: (result, model) for each."""
     out = []
     for on in (False, True):
-        fm = FakeFMAnchorCase(scale, locked=locked)
+        fm = FakeFMAnchor(scale)
         _install_final_fail(monkeypatch, fm, final_fail_targets)
         out.append((_anchor_fit(fm, anchor_follow=True, anchor_follow_defer_final_jacobian=on, **kw), fm))
     return out
@@ -783,15 +775,6 @@ def test_deferred_final_jacobian_states_where_it_can_differ(monkeypatch, fail_at
     off, on = _pair(monkeypatch, [1.0, 0.5, 0.25, 0.6], final_fail_targets=(fail_at,))
     assert off[1].target == max(fail_at - 1, 0) and on[1].target == 2
     assert "earlier kept fit" in on[0].record["anchor_follow"]["final_jacobian_deferred"]["rule"]
-
-
-def test_deferred_final_jacobian_waits_for_the_edge_taper_case_lock(monkeypatch):
-    """An undecided edge-taper case (``locked`` None): no fit is deferred, so a skipped Jacobian can never decide the
-    case; the solves are those of the default."""
-    off, on = _pair(monkeypatch, [1.0, 0.5, 0.25, 0.6], locked=None)
-    _same_returned_fit(off, on)
-    assert on[1].n_solves == off[1].n_solves
-    assert all("note" in c for c in on[0].record["anchor_follow"]["final_jacobian_deferred"]["completed"])
 
 
 def test_boundary_crossings_all_points_at_once_equal_one_ray_at_a_time(monkeypatch):
