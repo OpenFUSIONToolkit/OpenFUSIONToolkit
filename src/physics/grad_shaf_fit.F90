@@ -179,6 +179,8 @@ CONTAINS
   PROCEDURE :: eval => fit_saddle_eval
   !> Setup 3D error field compensation information
   PROCEDURE :: setup_comp => fit_saddle_setup_comp
+  !> Locate the legs in the mesh
+  PROCEDURE :: locate => fit_saddle_locate
 END TYPE saddle_constraint
 !---------------------------------------------------------------------------------
 !> Toroidal current constraint
@@ -1843,14 +1845,7 @@ TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
 REAL(8) :: val !< Needs docs
 REAL(8) :: goptmp(3,3),psi(1,2)
 INTEGER(4) :: i
-IF(self%cells(1)==0)THEN
-  DO i=1,2
-    call bmesh_findcell(gs%device%mesh,self%cells(i),self%r(:,i),self%f(:,i))
-    IF((MINVAL(self%f(:,i))<-1.d-6).OR.(MAXVAL(self%f(:,i))>1.d0+1.d-6))THEN
-      CALL oft_abort("Saddle coil off mesh","fit_saddle_error",__FILE__)
-    END IF
-  END DO
-END IF
+IF(ANY(self%cells==0))CALL self%locate(gs)
 !---
 CALL fit_interp_check(gs,'fit_saddle_eval')
 DO i=1,2
@@ -1859,6 +1854,23 @@ END DO
 !---
 val = -(psi(1,1)-psi(1,2))*self%width
 END FUNCTION fit_saddle_eval
+!---------------------------------------------------------------------------------
+!> Locate both legs of a saddle loop in the mesh; a leg off the mesh is moved to the nearest boundary node, as
+!! for other constraints (\ref fit_locate_point)
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_saddle_locate(self,gs)
+CLASS(saddle_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+INTEGER(4) :: i
+REAL(8) :: r(3),f(3)
+DO i=1,2
+  IF(self%cells(i)/=0)CYCLE
+  r=self%r(:,i)
+  CALL fit_locate_point(gs%device%mesh,r,self%cells(i),f,self%nproj,self%proj_dist)
+  self%r(:,i)=r
+  self%f(:,i)=f
+END DO
+END SUBROUTINE fit_saddle_locate
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
