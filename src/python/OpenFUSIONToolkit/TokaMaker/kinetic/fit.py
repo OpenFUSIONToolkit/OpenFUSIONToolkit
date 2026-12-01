@@ -189,7 +189,7 @@ from . import placement as _pl
 from . import pressure as _pressure
 from . import solver_rows as _rows
 from . import speed as _speed
-from .score import chi2_summary, flux_offset_record, score
+from .score import chi2_under_sigma_convention, flux_offset_record, score
 from .interfaces import coil_names
 from ..sources.priors import DRIVEN_CURRENT_SCALE_SIGMA, FAST_ION_PRESSURE_SCALE_SIGMA
 
@@ -1636,7 +1636,7 @@ def headline_summary(tab, ms, coil_roles):
     free (role ``"free"``: no measurement constraint in the solve) taken OUT of ``pf_current`` and of the total
     and reported apart as ``pf_current_free`` (with the coil names): their residuals are a cross-check, not part
     of the headline all-channels score."""
-    out = {k: dict(chi2=v[0], n=v[1], chi2_per_n=v[2]) for k, v in chi2_summary(tab).items()}
+    out = {k: dict(chi2=v[0], n=v[1], chi2_per_n=v[2]) for k, v in chi2_under_sigma_convention(tab).items()}
     if "pf_current" not in tab.model or "pf_current" not in ms.groups:
         return out
     grp = ms.groups["pf_current"]

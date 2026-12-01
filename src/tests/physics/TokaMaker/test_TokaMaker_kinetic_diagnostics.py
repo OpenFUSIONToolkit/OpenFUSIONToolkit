@@ -23,7 +23,7 @@ if _REPO not in sys.path:
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import diagnostics as diag  # noqa: E402
 from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import ConstraintGroup, MeasurementSet  # noqa: E402
-from OpenFUSIONToolkit.TokaMaker.kinetic.score import chi2_summary, chi2_under_sigma_convention, score  # noqa: E402
+from OpenFUSIONToolkit.TokaMaker.kinetic.score import chi2_under_sigma_convention, score  # noqa: E402
 
 R0, Z0, A = 1.7, 0.0, 0.5      # analytic axis and LCFS minor radius [m]
 PSI_AX, PSI_B = -1.0, -0.2     # psi on axis and at the LCFS [Wb/rad]
@@ -258,7 +258,7 @@ def test_score_noise_closure_fake():
     assert abs(c / n - 1.0) < 4.0 * np.sqrt(2.0 / n)
 
 
-def test_chi2_summary_names_its_sigma_conventions():
+def test_chi2_under_sigma_convention_names_its_sigma_conventions():
     eq = FakeEq()
     ms, prof = _measurement_set(eq)
     for g in ms.groups.values():
@@ -267,7 +267,6 @@ def test_chi2_summary_names_its_sigma_conventions():
     ms.groups[first].meta["sigma_model_id"] = "model_a:reading"
     tab = score(eq, ms, kinetics={"n_e": prof})
     summ = chi2_under_sigma_convention(tab)
-    assert chi2_summary is chi2_under_sigma_convention                 # deprecated name, same function
     assert set(summ.sigma_conventions) == set(summ)                     # every row named, total included
     assert summ.sigma_conventions[first] == "model_a:reading"
     others = {k: v for k, v in summ.sigma_conventions.items() if k not in (first, "total")}

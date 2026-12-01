@@ -584,7 +584,3 @@ def chi2_under_sigma_convention(table):
     conv["total"] = sorted(set(conv.values()))
     out.sigma_conventions = conv
     return out
-
-
-#: Deprecated name of :func:`chi2_under_sigma_convention` (same return value), kept for existing callers.
-chi2_summary = chi2_under_sigma_convention

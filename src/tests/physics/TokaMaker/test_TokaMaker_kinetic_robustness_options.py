@@ -262,7 +262,7 @@ def _install_fit(monkeypatch, fm, resid, fail=None, reject_trials=False):
     monkeypatch.setattr(FIT, "_consistent", consistent)
     monkeypatch.setattr(FIT, "residual_vector", residual_vector)
     monkeypatch.setattr(FIT, "score", lambda *a, **k: SimpleNamespace(model={}, excluded={}, notes=[]))
-    monkeypatch.setattr(FIT, "chi2_summary", lambda tab: {"total": (0.0, 0, 0.0)})
+    monkeypatch.setattr(FIT, "chi2_under_sigma_convention", lambda tab: {"total": (0.0, 0, 0.0)})
     monkeypatch.setattr(FIT, "constraints_table", lambda *a, **k: {})
     _CALLS[:] = [calls]           # every consistent solve of the last installed mock: label, parameter, start state
     return labels

@@ -155,7 +155,7 @@ def _solver_holds_no_set(gs):
 
 def child(out):
     from OpenFUSIONToolkit.TokaMaker.kinetic import diagnostics as diag
-    from OpenFUSIONToolkit.TokaMaker.kinetic.score import chi2_summary, score
+    from OpenFUSIONToolkit.TokaMaker.kinetic.score import chi2_under_sigma_convention, score
     import OpenFUSIONToolkit
     rec = {"oft": os.path.abspath(OpenFUSIONToolkit.__file__)}
     gs, g = _build_equilibrium()
@@ -176,7 +176,7 @@ def child(out):
                                   for k in t0.model)
 
     # (a) closure
-    summ = chi2_summary(t0)
+    summ = chi2_under_sigma_convention(t0)
     rec["closure"] = {k: list(v) for k, v in summ.items()}
     rec["excluded"] = {k: len(v) for k, v in t0.excluded.items()}
     rec["n_thomson_inside"] = int(np.count_nonzero(clean.groups["thomson_ne"].valid))
@@ -319,7 +319,7 @@ def child(out):
     finally:
         kc.__exit__(None, None, None)
     tp = score(gs, noisy, kinetics=kin)
-    rec["perturbed"] = {k: list(v) for k, v in chi2_summary(tp).items()}
+    rec["perturbed"] = {k: list(v) for k, v in chi2_under_sigma_convention(tp).items()}
     rec["kept_resolve_equal_per_call"] = all(np.array_equal(tpk.model[k], tp.model[k], equal_nan=True)
                                              for k in tp.model)
     rec["kept_resolve_moved"] = bool(not np.array_equal(tpk.model["flux_loop"], tk0.model["flux_loop"]))

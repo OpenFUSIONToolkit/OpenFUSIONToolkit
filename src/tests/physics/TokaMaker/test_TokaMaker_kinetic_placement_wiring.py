@@ -363,7 +363,7 @@ def _fit(monkeypatch, kin, fail=lambda kin, label: False, lag_of=None, fm=None):
     monkeypatch.setattr(FIT._cm, "lagged_solve", lagged)
     monkeypatch.setattr(FIT, "residual_vector", residual_vector)
     monkeypatch.setattr(FIT, "score", lambda *a, **k: SimpleNamespace(model={}, excluded={}, notes=[]))
-    monkeypatch.setattr(FIT, "chi2_summary", lambda tab: {"total": (0.0, 0, 0.0)})
+    monkeypatch.setattr(FIT, "chi2_under_sigma_convention", lambda tab: {"total": (0.0, 0, 0.0)})
     monkeypatch.setattr(FIT, "constraints_table", lambda *a, **k: {})
     fm = FakeFM() if fm is None else fm
     src = SimpleNamespace(source="toy", convention={})

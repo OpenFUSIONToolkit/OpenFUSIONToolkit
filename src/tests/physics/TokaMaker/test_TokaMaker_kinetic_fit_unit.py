@@ -109,7 +109,7 @@ def _install(monkeypatch, fm, fail_calls=(), fail_trials=()):
     monkeypatch.setattr(FIT._cm, "lagged_solve", lagged)
     monkeypatch.setattr(FIT, "residual_vector", residual_vector)
     monkeypatch.setattr(FIT, "score", lambda *a, **k: SimpleNamespace(model={}, excluded={}, notes=[]))
-    monkeypatch.setattr(FIT, "chi2_summary", lambda tab: {"total": (0.0, 0, 0.0)})
+    monkeypatch.setattr(FIT, "chi2_under_sigma_convention", lambda tab: {"total": (0.0, 0, 0.0)})
     monkeypatch.setattr(FIT, "constraints_table", lambda *a, **k: {})
     return calls
 
