@@ -892,3 +892,21 @@ def test_a_failed_grown_step_keeps_the_smaller_column(monkeypatch):
     assert col["kept_smaller_step"]["h"] == pytest.approx(0.08) and col["final_h"] == pytest.approx(0.08)
     assert col["noise_limited"] is True and "failed" not in col
     assert min(seen) >= 0.5 and max(seen) <= 2.0
+
+
+def test_prior_and_bound_overrides_use_the_family_names_and_unknown_names_are_refused():
+    """``priors`` and ``bounds`` are keyed like ``max_step``: ``a_corr`` sets every correction amplitude; a name that
+    is not a parameter (a typo, or a per-amplitude name) is refused instead of being ignored."""
+    st = FIT.FitSettings(priors={"a_corr": (0.0, 0.05), "s_press": (1.0, 0.2)}, bounds={"a_corr": (-0.1, 0.1)})
+    for k in range(3):
+        sp = FIT._spec(f"a_corr_{k}", st)
+        assert sp["prior"] == (0.0, 0.05) and sp["bounds"] == (-0.1, 0.1)
+    assert FIT._spec("s_press", st)["prior"] == (1.0, 0.2)
+    assert FIT._spec("s_press", FIT.FitSettings())["prior"] == FIT.PARAMETERS["s_press"]["prior"]
+    assert FIT.correction_prior_sigmas(CM.CurrentModelSettings(r0=1.0), st) == [0.05, 0.05, 0.05]
+    for kw in (dict(priors={"a_corr_0": (0.0, 0.05)}), dict(bounds={"s_pres": (0.5, 2.0)}),
+               dict(max_step={"a_corr_1": 0.01})):
+        with pytest.raises(ValueError, match="unknown parameter name"):
+            FIT.FitSettings(**kw)
+    with pytest.raises(ValueError, match="lo < hi"):
+        FIT.FitSettings(bounds={"s_bs": (2.0, 0.5)})

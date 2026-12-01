@@ -239,8 +239,8 @@ class FitSettings:
     """Free parameters, priors and the algorithm's settings (all recorded; all decisions)."""
     # default: the current corrections and the pressure factor
     free: Sequence[str] = ("a_corr", "s_press")
-    priors: Dict[str, Any] = field(default_factory=dict)        # overrides: name -> (mean, sigma)
-    bounds: Dict[str, Any] = field(default_factory=dict)        # overrides: name -> (lo, hi)
+    priors: Dict[str, Any] = field(default_factory=dict)        # overrides: name -> (mean, sigma); names as max_step
+    bounds: Dict[str, Any] = field(default_factory=dict)        # overrides: name -> (lo, hi); names as max_step
     max_iter: int = 12
     lm_lambda0: float = 1.0e-2
     lm_up: float = 10.0
@@ -278,6 +278,14 @@ class FitSettings:
     anchor_follow_defer_final_jacobian: bool = True
 
     def __post_init__(self):
+        for what, given in (("priors", self.priors), ("bounds", self.bounds), ("max_step", self.max_step)):
+            unknown = sorted(str(k) for k in set(given) - set(PARAMETERS))
+            if unknown:
+                raise ValueError(f"FitSettings.{what}: unknown parameter name(s) {unknown}; the keys are the parameter "
+                                 f"names {sorted(PARAMETERS)} ('a_corr' sets every correction amplitude)")
+        for name, b in self.bounds.items():
+            if len(tuple(b)) != 2 or not float(b[0]) < float(b[1]):
+                raise ValueError(f"FitSettings.bounds[{name!r}] must be (lo, hi) with lo < hi, got {b!r}")
         if self.jacobian_steps not in JACOBIAN_STEP_KINDS:
             raise ValueError(f"jacobian_steps must be one of {JACOBIAN_STEP_KINDS}")
         if isinstance(self.noise_retries, bool) or int(self.noise_retries) != self.noise_retries \
@@ -317,9 +325,12 @@ def _expand(free, cfg):
 
 
 def _spec(name, settings):
-    base = PARAMETERS["a_corr" if name.startswith("a_corr_") else name]
-    prior = settings.priors.get(name, base["prior"])
-    bounds = settings.bounds.get(name, base["bounds"])
+    """The specification of parameter ``name`` (``a_corr_<k>``: the ``a_corr`` family's) with the overrides of
+    ``settings.priors`` and ``settings.bounds``, keyed by the family name as ``max_step`` is."""
+    family = "a_corr" if name.startswith("a_corr_") else name
+    base = PARAMETERS[family]
+    prior = settings.priors.get(family, base["prior"])
+    bounds = settings.bounds.get(family, base["bounds"])
     return dict(prior=tuple(prior), bounds=tuple(bounds), step0=base["step0"], unit=base["unit"], note=base["note"])
 
 
