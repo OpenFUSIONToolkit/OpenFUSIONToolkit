@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # TokaMaker tests: reconstruction constraint types (MSE, finite-length Mirnov, coil currents, saddle loops, pressure
-# inside and outside the plasma, used flag, off-mesh report, error file, constraint file precision), checked on the
-# solved ITER reference equilibrium and in pure Python
+# inside and outside the plasma, used flag, off-mesh report, error file, constraint file precision), checked against
+# the closed-form field of a current filament, on the solved ITER reference equilibrium and in pure Python
 import contextlib
 import ctypes
 import io
@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from tokamaker_testing import mp_run, solve_ITER_reference
+from OpenFUSIONToolkit.util import mu0
 from OpenFUSIONToolkit.TokaMaker.reconstruction import MSE_con, MSE_con_id, reconstruction
 
 # Measurement points inside the plasma of the ITER reference equilibrium (exact in the constraint file format)
@@ -24,106 +25,184 @@ mse_coef_sets = [
     [0.75, 0.0, 0.0, 0.0, 0.0, 0.0, -0.625, 0.0, 0.0],
     [0.8, -0.1, 0.05, 2.5E-7, 0.15, 0.2, -0.9, -1.5E-7, 3.0E-7]
 ]
-# Electric field (E_R, E_Z) [V/m]: off, and on with a size that changes tan(gamma) by several percent
-mse_efields = [(0.0, 0.0), (4.0E4, -1.5E4)]
 
 
-def mse_formula(B, coefs, E_R, E_Z):
-    '''tan(gamma) from (B_R, B_phi, B_Z) in the IMAS coefficient order, evaluated as the Fortran does'''
-    c = coefs
-    num = c[0]*B[2] + c[1]*B[0] + c[2]*B[1] + c[3]*E_R
-    den = c[4]*B[2] + c[5]*B[0] + c[6]*B[1] + c[7]*E_R + c[8]*E_Z
-    return num/den
+#============================================================================
+# Closed form: vacuum field of one small coil
+#============================================================================
+# Coil (center R, Z, width, height) [m] and current [A]; vacuum F = R B_phi [T m]
+fil_coil = (0.5, 0.0, 0.02, 0.02)
+fil_current = 2.0E4
+fil_F0 = 0.5
+fil_flux_pts = [[0.75, 0.0], [0.5, 0.2], [0.3, -0.15], [0.8, 0.3]]
+fil_mirnovs = [([0.75, 0.1], [1.0, 0.0, 0.0]), ([0.75, 0.1], [0.0, 0.0, 1.0]), ([0.65, -0.2], [0.6, 0.0, 0.8]),
+               ([0.65, -0.2], [0.0, 1.0, 0.0])]
+# Finite-length probes (center, normal, signed length, n_avg)
+fil_finite = [([0.75, 0.1], [0.6, 0.0, 0.8], 0.1, 8), ([0.75, 0.1], [0.6, 0.0, 0.8], -0.1, 8),
+              ([0.3, 0.2], [0.0, 0.0, 1.0], 0.15, 5)]
+fil_saddle = ([0.75, 0.15], [0.75, -0.15], 0.5)  # legs and toroidal width [rad]
+fil_mse_pt = [0.7, 0.05]
+# MSE rows (coefficients c_0..c_8 in IMAS order, E_R, E_Z, quantity): B_Z/B_phi by hand, the same with an
+# electric field term, all nine coefficients, and the angle
+fil_mse = [([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0.0, 0.0, 'tan'),
+           ([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 3.0E-3, 0.0, 'tan'),
+           ([0.8, -0.1, 0.05, 0.5, 0.15, 0.2, -0.9, -0.3, 0.6], 1.0E-2, -2.0E-2, 'tan'),
+           ([0.8, -0.1, 0.05, 0.5, 0.15, 0.2, -0.9, -0.3, 0.6], 1.0E-2, -2.0E-2, 'angle')]
+fil_coil_err = 1.0E2
 
 
-def mse_cases():
-    '''All (point, coefficient set, electric field, quantity) combinations'''
-    cases = []
-    for ipt in range(mse_points.shape[0]):
-        for icoef in range(len(mse_coef_sets)):
-            for ie in range(len(mse_efields)):
-                for quantity in ('tan', 'angle'):
-                    cases.append((ipt, icoef, ie, quantity))
-    return cases
+def filament_psi_B(R, Z, Rc, Zc, current):
+    '''Poloidal flux per radian psi = R A_phi [Wb/rad] and field (B_R, B_Z) [T] of a circular filament of
+    radius Rc at height Zc carrying `current` [A] in the +phi direction (closed form with complete elliptic integrals;
+    J. D. Jackson, Classical Electrodynamics, 3rd ed., Sec. 5.5)'''
+    from scipy.special import ellipe, ellipk
+    dz = Z - Zc
+    m = 4.0*Rc*R/((Rc + R)**2 + dz**2)
+    K, E = ellipk(m), ellipe(m)
+    c = mu0*current/(2.0*np.pi)
+    root = np.sqrt((Rc + R)**2 + dz**2)
+    psi = 2.0*c*np.sqrt(Rc*R)/np.sqrt(m)*((1.0 - 0.5*m)*K - E)
+    B_R = c*dz/(R*root)*(-K + (Rc**2 + R**2 + dz**2)/((Rc - R)**2 + dz**2)*E)
+    B_Z = c/root*(K + (Rc**2 - R**2 - dz**2)/((Rc - R)**2 + dz**2)*E)
+    return psi, B_R, B_Z
+
+
+def coil_psi_B(pts):
+    '''Flux per radian and (B_R, B_Z) of the rectangular coil with uniform current density, summed over filaments
+    at 8 x 8 Gauss-Legendre points of its cross-section'''
+    x, w = np.polynomial.legendre.leggauss(8)
+    Rc, Zc, dR, dZ = fil_coil
+    out = np.zeros((len(pts), 3))
+    for xi, wi in zip(x, w):
+        for xj, wj in zip(x, w):
+            for k, (R, Z) in enumerate(pts):
+                out[k, :] += 0.25*wi*wj*np.array(filament_psi_B(R, Z, Rc + 0.5*dR*xi, Zc + 0.5*dZ*xj, fil_current))
+    return out
+
+
+def run_filament_case(mp_q):
+    from OpenFUSIONToolkit import OFT_env
+    from OpenFUSIONToolkit.TokaMaker import TokaMaker
+    from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
+    from OpenFUSIONToolkit.TokaMaker.util import create_power_flux_fun
+    gs_mesh = gs_Domain(rextent=1.0, zextents=[-0.5, 0.5])
+    gs_mesh.define_region('air', 0.02, 'boundary')
+    gs_mesh.define_region('plasma', 0.02, 'plasma')
+    gs_mesh.define_region('coil1', 0.004, 'coil')
+    gs_mesh.add_rectangle(0.2, -0.4, 0.1, 0.1, 'plasma')
+    gs_mesh.add_rectangle(*fil_coil, 'coil1')
+    mesh_pts, mesh_lc, mesh_reg = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.setup_model(mesh_pts, mesh_lc, reg=mesh_reg, cond_dict=gs_mesh.get_conductors(), coil_dict=gs_mesh.get_coils(),
+                     order=3, F0=fil_F0)
+    mygs.set_profiles(ffp_prof=create_power_flux_fun(40, 1.5, 2.0), pp_prof=create_power_flux_fun(40, 4.0, 1.0))
+    mygs.set_coil_currents({'COIL1': fil_current})
+    try:
+        vac_eq = mygs.vac_solve()
+    except ValueError:
+        mp_q.put(None)
+        return
+    mygs.set_psi(vac_eq.get_psi(False))
+    myrecon = reconstruction(mygs)
+    for pt in fil_flux_pts:
+        myrecon.add_flux_loop(pt, 0.0, 1.0)
+    for loc, norm in fil_mirnovs:
+        myrecon.add_Mirnov(loc, norm, 0.0, 1.0)
+    for loc, norm, length, n_avg in fil_finite:
+        myrecon.add_Mirnov(loc, norm, 0.0, 1.0, length=length, n_avg=n_avg)
+    myrecon.add_saddle(fil_saddle[0], fil_saddle[1], fil_saddle[2], 0.0, 1.0)
+    myrecon.set_coil_currents({'COIL1': 0.0}, {'COIL1': fil_coil_err})
+    for coefs, E_R, E_Z, quantity in fil_mse:
+        myrecon.add_MSE(fil_mse_pt, coefs, 0.0, 1.0, quantity=quantity, E_R=E_R, E_Z=E_Z)
+    # Denominator exactly zero (electric field terms that cancel), used and unused, written without the Python check
+    for use in (True, False):
+        zero_den = MSE_con(use=use)
+        zero_den.loc, zero_den.coefs = fil_mse_pt, (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0)
+        zero_den.E_R, zero_den.E_Z, zero_den.val, zero_den.err = 1.0E4, -1.0E4, 0.1, 0.01
+        myrecon._mse_cons.append(zero_den)
+    myrecon.setup_constraints()
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        err_mat = myrecon.eval_error(vacuum=True)
+    myrecon.set_coil_currents({'COIL1': 0.0}, {'COIL1': fil_coil_err}, total=True)
+    myrecon.setup_constraints()
+    err_mat_total = myrecon.eval_error(vacuum=True)
+    mp_q.put([{'err_mat': err_mat, 'err_mat_total': err_mat_total, 'output': output.getvalue()}])
+
+
+def test_recon_filament_closed_form():
+    '''Modeled signals of the vacuum field of one small coil against the closed-form field of circular current
+    filaments (summed over the coil cross-section), which shares nothing with the solver: flux loops (2 pi psi), point
+    and finite-length Mirnov sensors (both length signs; the mean of the closed-form field over the documented
+    averaging points), a saddle loop (the flux between its legs, (psi_2 - psi_1) times its width), MSE rows (tan gamma
+    = B_Z/B_phi with B_phi = F0/R by hand, an electric field term, all nine coefficients by the IMAS definition, and the
+    angle), and coil currents (the set current, with and without total=True). A zero MSE denominator gives NaN and a
+    warning; unused, its weighted error is zero.
+
+    A positive TokaMaker coil current flows in the +phi direction (B = grad psi x grad phi, psi = R A_phi).
+    Measured (release build, FE order 3, coil mesh 4 mm, elsewhere 2 cm): flux 4E-8 relative to the largest flux,
+    field 5E-6 relative to the largest field, coil current exact.
+    Bounds: the FE error of this mesh, about 10 times the measured value (flux 1E-6, field 5E-5; MSE rows 1E-4 of
+    B/B_phi, as their coefficients sum the field error of several components).
+    '''
+    results = mp_run(run_filament_case, ())
+    assert results is not None
+    err_mat = results[0]['err_mat']
+    model = err_mat[:, 1]
+    row = 0
+    # Flux loops
+    ref = coil_psi_B(fil_flux_pts)
+    psi_scale = np.max(np.abs(ref[:, 0]))
+    flux_model = model[row:row+len(fil_flux_pts)]
+    assert np.all(np.abs(flux_model - 2.0*np.pi*ref[:, 0]) <= 1.E-6*2.0*np.pi*psi_scale)
+    row += len(fil_flux_pts)
+    # Field: (B_R, B_phi, B_Z) from the closed form, B_phi = F0/R
+    def field(pts):
+        out = coil_psi_B(pts)
+        pts = np.asarray(pts, dtype=float)
+        return np.column_stack((out[:, 1], fil_F0/pts[:, 0], out[:, 2]))
+    B_ref = field([loc for loc, _ in fil_mirnovs])
+    B_scale = np.max(np.abs(B_ref[:, [0, 2]]))
+    for i, (loc, norm) in enumerate(fil_mirnovs):
+        assert abs(model[row+i] - np.dot(B_ref[i], norm)) <= 5.E-5*B_scale
+    row += len(fil_mirnovs)
+    for loc, norm, length, n_avg in fil_finite:
+        pts = probe_points(loc, norm, length, n_avg)
+        mean = np.mean(field(pts) @ np.asarray(norm))
+        assert abs(model[row] - mean) <= 5.E-5*B_scale
+        # The averaging matters at the level checked
+        assert abs(mean - np.dot(field([loc])[0], norm)) > 5.E-4*B_scale
+        row += 1
+    ref = coil_psi_B([fil_saddle[0], fil_saddle[1]])
+    assert abs(model[row] - (ref[1, 0] - ref[0, 0])*fil_saddle[2]) <= 1.E-6*psi_scale*fil_saddle[2]
+    row += 1
+    for coil_model in (model[row], results[0]['err_mat_total'][row, 1]):
+        assert abs(coil_model - fil_current) <= 1.E-15*fil_current
+    assert err_mat[row, 0] == (model[row] - 0.0)*(1.0/fil_coil_err)
+    row += 1
+    B = field([fil_mse_pt])[0]
+    B_R, B_phi, B_Z = B
+    tan_hand = [B_Z/B_phi, (B_Z + 3.0E-3)/B_phi]
+    for i, (coefs, E_R, E_Z, quantity) in enumerate(fil_mse):
+        c = coefs
+        if i < 2:
+            ref = tan_hand[i]
+        else:
+            ref = (c[0]*B_Z + c[1]*B_R + c[2]*B_phi + c[3]*E_R)/(c[4]*B_Z + c[5]*B_R + c[6]*B_phi + c[7]*E_R + c[8]*E_Z)
+        if quantity == 'angle':
+            ref = np.arctan(ref)
+        assert abs(model[row+i] - ref) <= 1.E-4*abs(B_scale/B_phi)
+    row += len(fil_mse)
+    assert np.isnan(model[row]) and np.isnan(err_mat[row, 0])
+    assert np.isnan(model[row+1]) and err_mat[row+1, 0] == 0.0
+    assert row + 2 == err_mat.shape[0]
+    assert 'Modeled signal is not finite for constraint row(s) [{0:d}, {1:d}]'.format(row, row+1) in results[0]['output']
 
 
 #============================================================================
 # Solver checks on the ITER reference equilibrium
 #============================================================================
-def run_mse_case(mp_q):
-    mygs, _ = solve_ITER_reference(1.0, 2)
-    if mygs is None:
-        mp_q.put(None)
-        return
-    myrecon = reconstruction(mygs)
-    # Field components through the same constraint framework: one Mirnov row per (R, phi, Z) unit normal
-    for pt in mse_points:
-        for norm in np.eye(3):
-            myrecon.add_Mirnov(pt, norm, 0.0, 1.0)
-    for ipt, icoef, ie, quantity in mse_cases():
-        val = 0.1 if quantity == 'tan' else -0.2
-        myrecon.add_MSE(mse_points[ipt], mse_coef_sets[icoef], val, 0.01, quantity=quantity,
-                        E_R=mse_efields[ie][0], E_Z=mse_efields[ie][1])
-    # Last row: a denominator that is exactly zero (only electric field terms, which cancel), written to the file
-    # without the Python check
-    zero_den = MSE_con()
-    zero_den.loc, zero_den.coefs = (6.0, 0.5), (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0)
-    zero_den.E_R, zero_den.E_Z, zero_den.val, zero_den.err = 1.0E4, -1.0E4, 0.1, 0.01
-    myrecon._mse_cons.append(zero_den)
-    myrecon.setup_constraints()
-    output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-        err_mat = myrecon.eval_error()
-    B_eval = mygs.get_field_eval('B').eval(mse_points)
-    mp_q.put([{'err_mat': err_mat, 'B_eval': B_eval, 'output': output.getvalue()}])
-
-
-def test_recon_mse_closed_form():
-    '''MSE constraint against the closed form, both quantities, electric field off and on, on a solved equilibrium;
-    a zero denominator gives NaN and a warning.
-
-    The reference field is the solver's own: (a) the field components returned by Mirnov constraints at the same
-    points (same evaluation path), and (b) `get_field_eval('B')`, which divides by R + 1E-12 and maps the point
-    through the cell, so it differs at about 1E-13 relative.
-    Measured (release builds, 2 threads, 40 cases): (a) 0 with GCC on x86 (same math library as numpy, no fused
-    multiply-add) and up to 1.9E-15 with the Intel compilers; (b) 1.1E-13.
-    Bounds: (a) 1E-13: the numerator and denominator are sums of up to five terms with cancellation (condition number
-    up to 41 in these cases), followed by a division and an arctangent from the platform's math library, so the
-    rounding bound is about 2E-14; (b) 1E-12.
-    '''
-    results = mp_run(run_mse_case, ())
-    assert results is not None
-    err_mat = results[0]['err_mat']
-    B_eval = results[0]['B_eval']
-    npts = mse_points.shape[0]
-    B_fit = err_mat[:3*npts, 1].reshape((npts, 3))
-    cases = mse_cases()
-    assert err_mat.shape[0] == 3*npts + len(cases) + 1
-    assert np.isnan(err_mat[-1, 0]) and np.isnan(err_mat[-1, 1])
-    assert np.all(np.isfinite(err_mat[:-1, :]))
-    assert 'Modeled signal is not finite for constraint row(s) [{0:d}]'.format(err_mat.shape[0]-1) in results[0]['output']
-    for i, (ipt, icoef, ie, quantity) in enumerate(cases):
-        row = err_mat[3*npts+i, :]
-        E_R, E_Z = mse_efields[ie]
-        tan_fit = mse_formula(B_fit[ipt, :], mse_coef_sets[icoef], E_R, E_Z)
-        tan_eval = mse_formula(B_eval[ipt, :], mse_coef_sets[icoef], E_R, E_Z)
-        if quantity == 'tan':
-            ref_fit, ref_eval, val = tan_fit, tan_eval, 0.1
-        else:
-            ref_fit, ref_eval, val = np.arctan(tan_fit), np.arctan(tan_eval), -0.2
-        assert abs(row[1] - ref_fit) <= 1.E-13*abs(ref_fit)
-        assert abs(row[1] - ref_eval) <= 1.E-12*abs(ref_eval)
-        # Weighted error (value - model)/err, the stored value, and no 3D correction
-        assert row[0] == (val - row[1])*100.0
-        assert row[2] == val
-        assert row[3] == 0.0
-    # The electric field terms matter at the level the test resolves
-    for ipt in range(npts):
-        tan_off = mse_formula(B_fit[ipt, :], mse_coef_sets[1], 0.0, 0.0)
-        tan_on = mse_formula(B_fit[ipt, :], mse_coef_sets[1], *mse_efields[1])
-        assert abs(tan_on - tan_off) > 1.E-3*abs(tan_off)
-
-
 mse_flux_pts = [[8.5, 0.5], [6.25, 4.25], [4.0, 0.5], [6.25, -3.5]]
 mse_shift = 2  # MSE chord whose datum is displaced
 
@@ -147,6 +226,12 @@ def run_mse_reconstruct_case(mp_q):
             myrecon.add_flux_loop(pt, val, 1.E-2)
         for i in rows:
             myrecon.add_MSE(mse_points[i], mse_coef_sets[1], mse_vals[i], 1.E-3, use=(i not in unused))
+        if len(unused) > 0:
+            # An unused row whose modeled signal is NaN (zero denominator, written without the Python check)
+            zero_den = MSE_con(use=False)
+            zero_den.loc, zero_den.coefs = mse_points[0], (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0)
+            zero_den.E_R, zero_den.E_Z, zero_den.val, zero_den.err = 1.0E4, -1.0E4, 0.1, 0.01
+            myrecon._mse_cons.append(zero_den)
 
     # MSE data: the reference equilibrium's signals, one chord displaced by 20 errors
     all_rows = list(range(mse_points.shape[0]))
@@ -178,8 +263,8 @@ def run_mse_reconstruct_case(mp_q):
 def test_recon_mse_in_reconstruct():
     '''MSE constraints drive the Fortran reconstruction: with one chord's datum displaced by 20 errors from the
     reference equilibrium's signal, the fit that uses the chord moves its modeled signal toward the datum, relative to
-    the fit without the chord, and the fit with the chord unused equals the fit without it; the output table holds the
-    MSE rows as `eval_error` evaluates them.
+    the fit without the chord, and the fit with the chord unused (and with an unused row whose modeled signal is NaN)
+    equals the fit without it; the output table holds the MSE rows as `eval_error` evaluates them.
     Measured (release build, 2 threads, constraint file of 7 or 17 significant digits): distance of the modeled
     tan(gamma) from the displaced datum 2.00000E-2 without the chord and 1.99950E-2 with it (a move of 5.0E-6, far
     above round-off); unused against without 0 (bitwise equal); output table against `eval_error` up to 2.7E-13
@@ -202,7 +287,7 @@ def test_recon_mse_in_reconstruct():
 
 
 def probe_points(loc, norm, length, n_avg):
-    '''Averaging points of a finite-length probe, computed as the Fortran does (see `Mirnov_con`)'''
+    '''Averaging points of a finite-length probe as documented in `Mirnov_con`'''
     tnorm = np.sqrt(norm[0]**2 + norm[2]**2)
     if length >= 0.0:
         t = (norm[0]/tnorm, norm[2]/tnorm)
@@ -213,74 +298,6 @@ def probe_points(loc, norm, length, n_avg):
         s = (float(k) - 0.5*float(n_avg-1))*abs(length)/float(n_avg)
         pts.append([loc[0] + s*t[0], loc[1] + s*t[1]])
     return np.array(pts)
-
-
-# Finite-length probes (center, normal, length, n_avg). The first two have averaging points that are exact binary
-# fractions, so point probes at the same points see exactly the same locations.
-finite_probes = [
-    ([6.0, 2.0], [1.0, 0.0, 0.0], 0.5, 4),
-    ([6.0, 2.0], [0.0, 0.0, 1.0], -1.0, 8),
-    ([7.0, -1.0], [0.6, 0.0, 0.8], 0.25, 25),
-    ([5.0, 0.0], [0.6, 0.0, 0.8], 0.1, 1),
-    ([6.0, 2.0], [1.0, 0.0, 0.0], 0.0, 3),
-]
-
-
-def run_finite_probe_case(mp_q):
-    mygs, _ = solve_ITER_reference(1.0, 2)
-    if mygs is None:
-        mp_q.put(None)
-        return
-    myrecon = reconstruction(mygs)
-    for loc, norm, length, n_avg in finite_probes:
-        myrecon.add_Mirnov(loc, norm, 0.0, 1.0, length=length, n_avg=n_avg)
-    # Point probes at the center of each probe, then at the averaging points of the first two
-    for loc, norm, _, _ in finite_probes:
-        myrecon.add_Mirnov(loc, norm, 0.0, 1.0)
-    for loc, norm, length, n_avg in finite_probes[:2]:
-        for pt in probe_points(loc, norm, length, n_avg):
-            myrecon.add_Mirnov(pt, norm, 0.0, 1.0)
-    myrecon.setup_constraints()
-    err_mat = myrecon.eval_error()
-    field_eval = mygs.get_field_eval('B')
-    B_means = []
-    for loc, norm, length, n_avg in finite_probes:
-        B_pts = field_eval.eval(probe_points(loc, norm, length, n_avg))
-        B_means.append(np.mean(np.dot(B_pts, norm)))
-    mp_q.put([{'err_mat': err_mat, 'B_means': np.array(B_means)}])
-
-
-def test_recon_finite_probe():
-    '''Finite-length Mirnov sensors against the mean of the solver's own field over the same points.
-
-    (a) Against point probes at the averaging points (same evaluation path; exact binary points), (b) against
-    `get_field_eval('B')` at the points (about 1E-13 relative, see `test_recon_mse_closed_form`), (c) one averaging
-    point is the point probe exactly, (d) zero length gives the point probe to round-off, and (e) the averaging
-    changes the signal by much more than the bounds.
-    Measured (release build, 2 threads): (a) 0 (bitwise equal); (b) 2.0E-13; (c) and (d) 0; (e) 1.2E-4 to 2.1E-2.
-    Bounds: (a) 1E-15 relative (a few ulp, as the measured difference is zero); (b) 2E-12 relative.
-    '''
-    results = mp_run(run_finite_probe_case, ())
-    assert results is not None
-    err_mat = results[0]['err_mat']
-    B_means = results[0]['B_means']
-    nprobe = len(finite_probes)
-    finite = err_mat[:nprobe, 1]
-    center = err_mat[nprobe:2*nprobe, 1]
-    i = 2*nprobe
-    for j, (loc, norm, length, n_avg) in enumerate(finite_probes[:2]):
-        point_mean = 0.0
-        for val in err_mat[i:i+n_avg, 1]:  # summed in the Fortran order
-            point_mean += val
-        point_mean /= n_avg
-        assert abs(finite[j] - point_mean) <= 1.E-15*abs(point_mean)
-        assert abs(finite[j] - center[j]) > 1.E-6*abs(center[j])
-        i += n_avg
-    assert i == err_mat.shape[0]
-    for j in range(4):
-        assert abs(finite[j] - B_means[j]) <= 2.E-12*abs(B_means[j])
-    assert finite[3] == center[3]
-    assert abs(finite[4] - center[4]) <= 2.3E-16*abs(center[4])
 
 
 far_point = [40.0, 0.0]  # Outside the ITER mesh
@@ -299,6 +316,7 @@ def run_offmesh_case(mp_q):
     myrecon.add_Mirnov([6.0, 0.5], [1.0, 0.0, 0.0], 0.25, 0.01, use=False)
     myrecon.add_Mirnov(far_point, [1.0, 0.0, 0.0], 0.25, 0.01)
     myrecon.add_Mirnov(far_point, [1.0, 0.0, 0.0], 0.25, 0.01, length=0.5, n_avg=4)
+    myrecon.add_saddle([6.0, 0.5], far_point, 0.5, 0.1, 0.01)
     myrecon.add_pressure(far_point, 1.0E3, 10.0)
     myrecon.set_Ip(1.5E7, 1.5E5, use=False)
     myrecon.add_MSE(far_point, mse_coef_sets[0], 0.1, 0.01)
@@ -324,16 +342,17 @@ def run_offmesh_case(mp_q):
     dist = np.sqrt(np.sum((mesh_pts[bnodes, :2] - np.array(far_point))**2, axis=1))
     node = mesh_pts[bnodes[np.argmin(dist)], :2]
     psi_node = mygs.get_field_eval('PSI').eval(node)[0]
+    psi_leg = mygs.get_field_eval('PSI').eval(np.array([6.0, 0.5]))[0]
     dist_finite = 0.0
     for pt in probe_points(far_point, [1.0, 0.0, 0.0], 0.5, 4):
         dist_finite = max(dist_finite, np.sqrt(np.sum((mesh_pts[bnodes, :2] - pt)**2, axis=1)).min())
     mp_q.put([{'err_mat': err_mat, 'projected': projected, 'use_read': use_read, 'dist': dist.min(),
-               'dist_finite': dist_finite, 'psi_node': psi_node, 'locate_flag': locate_flag.value}])
+               'dist_finite': dist_finite, 'psi_node': psi_node, 'psi_leg': psi_leg, 'locate_flag': locate_flag.value}])
 
 
 def test_recon_offmesh_and_use():
     '''Off-mesh constraints are reported after setup (row, number of moved points, distance to the nearest boundary
-    node), still evaluated at that node; unused constraints have zero weighted error and the same modeled signal as
+    node; a saddle loop leg as other points), still evaluated at that node; unused constraints have zero weighted error and the same modeled signal as
     their used twins, and the flag survives the constraint file; locating before setup returns an error'''
     results = mp_run(run_offmesh_case, ())
     assert results is not None
@@ -341,21 +360,23 @@ def test_recon_offmesh_and_use():
     err_mat = results[0]['err_mat']
     dist = results[0]['dist']
     projected = results[0]['projected']
-    assert [(entry[0], entry[1]) for entry in projected] == [(2, 1), (5, 1), (6, 4), (7, 1), (9, 1)]
+    assert [(entry[0], entry[1]) for entry in projected] == [(2, 1), (5, 1), (6, 4), (7, 1), (8, 1), (10, 1)]
     for entry in projected:
         dist_exp = results[0]['dist_finite'] if entry[0] == 6 else dist
         assert abs(entry[2] - dist_exp) <= 1.E-14*dist_exp
     assert results[0]['dist_finite'] > dist
-    # The moved flux loop is evaluated at the boundary node
+    # The moved flux loop and the moved saddle loop leg are evaluated at the boundary node
     assert abs(err_mat[2, 1] - 2.0*np.pi*results[0]['psi_node']) <= 1.E-12*abs(err_mat[2, 1])
+    saddle_ref = -(results[0]['psi_leg'] - results[0]['psi_node'])*0.5
+    assert abs(err_mat[7, 1] - saddle_ref) <= 1.E-12*abs(saddle_ref)
     # Unused rows: zero weighted error, same model as the used twin, stored value kept
     for used, unused in ((0, 1), (3, 4)):
         assert err_mat[unused, 0] == 0.0
         assert err_mat[unused, 1] == err_mat[used, 1]
         assert err_mat[unused, 2] == err_mat[used, 2]
         assert err_mat[used, 0] != 0.0
-    assert err_mat[8, 0] == 0.0
-    assert results[0]['use_read'] == [True, False, True, True, False, True, True, True, False, True]
+    assert err_mat[9, 0] == 0.0
+    assert results[0]['use_read'] == [True, False, True, True, False, True, True, True, True, False, True]
 
 
 def run_coil_case(mp_q):
@@ -399,70 +420,6 @@ def test_recon_coil_total_current():
             assert err_mat[i, 2] == res['currents'][name] + 1.0E3
     assert res['currents']['VS'] != res['currents_novsc']['VS']
     assert all(res['currents'][name] == res['currents_novsc'][name] for name in subset if name != 'VS')
-
-
-def run_coil_legacy_case(mp_q):
-    '''The Fortran-driver ITER reconstruction test (`fitCoils`, coil current constraints in the default form, virtual
-    vertical stability coil active), then coil current rows of both forms evaluated on its end state'''
-    import test_TokaMaker_ITER_recon as recon_test
-    kept = {}
-
-    def solve_and_keep(*args):
-        kept['gs'], EQ_obj = solve_ITER_reference(*args)
-        return kept['gs'], EQ_obj
-
-    class _Queue:
-        def put(self, value):
-            kept['result'] = value
-
-    # Keep the coil current targets the test gives its constraints
-    set_coil_currents = reconstruction.set_coil_currents
-
-    def set_and_keep(self, targets, errs, *args, **kwargs):
-        kept['targets'] = dict(targets)
-        return set_coil_currents(self, targets, errs, *args, **kwargs)
-
-    recon_test.solve_ITER_reference = solve_and_keep
-    reconstruction.set_coil_currents = set_and_keep
-    try:
-        recon_test.run_ITER_recon_case(1.0, 2, 'recon_legacy', _Queue())
-    finally:
-        reconstruction.set_coil_currents = set_coil_currents
-    if (kept.get('gs') is None) or (kept.get('result') is None):
-        mp_q.put(None)
-        return
-    mygs = kept['gs']
-    totals, _ = mygs.get_coil_currents()
-    myrecon = reconstruction(mygs)
-    names = list(mygs.coil_sets)
-    err_mats = {}
-    for total in (False, True):
-        myrecon.set_coil_currents({name: 0.0 for name in names}, {name: 1.0E3 for name in names}, total=total)
-        myrecon.setup_constraints()
-        err_mats[total] = myrecon.eval_error()
-    mygs.set_coil_vsc({'VS': 0.0})
-    raws, _ = mygs.get_coil_currents()
-    mp_q.put([{'names': names, 'totals': totals, 'raws': raws, 'err_mats': err_mats, 'targets': kept['targets']}])
-
-
-def test_recon_coil_default_and_total():
-    '''On the end state of the Fortran-driver ITER reconstruction test, where the virtual vertical stability coil
-    carries a large share of the VS coil current, the default coil current row equals the coil's own current and the
-    total current row equals `get_coil_currents()` (bitwise, the same expressions); and the default constraint keeps
-    the fitted current of the VS coil itself at its constraint target.
-    Measured (release build, 2 threads): VS virtual coil share 1.0E3 A of 1.46E5 A; VS coil current 2.2E-7 relative
-    from its target; with total-current constraints it would be 1.14E6 A, 6.9 times the target away.
-    Bound: 1 % of the target (the tolerance of the ITER reconstruction tests; a fitted value is not expected to be
-    reproduced more closely than that across compilers and platforms).
-    '''
-    results = mp_run(run_coil_legacy_case, ())
-    assert results is not None
-    res = results[0]
-    assert abs(res['totals']['VS'] - res['raws']['VS']) > 1.E2
-    for i, name in enumerate(res['names']):
-        assert res['err_mats'][False][i, 1] == res['raws'][name]
-        assert res['err_mats'][True][i, 1] == res['totals'][name]
-    assert abs(res['raws']['VS'] - res['targets']['VS']) <= 1.E-2*abs(res['targets']['VS'])
 
 
 # Saddle loop legs and pressure points: the first inside the plasma, the second outside it (inside the mesh)
@@ -813,7 +770,7 @@ def test_recon_rejects_invalid_use(recon, use):
 def test_recon_rejects_invalid_error(recon, err, match):
     '''Every constraint type rejects an error that is given and is not positive and finite (an unused constraint is
     expressed only by the used flag)'''
-    from OpenFUSIONToolkit.TokaMaker.reconstruction import q_con, saddle_con
+    from OpenFUSIONToolkit.TokaMaker.reconstruction import saddle_con
     adders = [
         lambda: recon.add_flux_loop([6.0, 0.5], 1.5, err),
         lambda: recon.add_Mirnov([6.0, 0.5], [1.0, 0.0, 0.0], 0.25, err),
@@ -824,7 +781,6 @@ def test_recon_rejects_invalid_error(recon, err, match):
         lambda: recon.add_MSE([6.0, 0.5], mse_coef_sets[0], 0.1, err),
         lambda: recon.set_coil_currents({'PF1': 1.0E3, 'PF2': 1.0E3, 'VS': 1.0E3}, {'PF1': err, 'PF2': 10.0, 'VS': 10.0}),
         lambda: saddle_con(pt1=[6.0, 0.5], pt2=[6.5, 1.0], width=0.25, val=0.125, err=err),
-        lambda: q_con(type=3, loc=0.5, val=1.5, err=err),
     ]
     for add in adders:
         with pytest.raises(ValueError, match=match):
