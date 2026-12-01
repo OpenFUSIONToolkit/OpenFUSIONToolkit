@@ -497,14 +497,14 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
         Name of the fast-ion source, recorded (default: what was declared).
     ni_reference : array on x, optional
         A main-ion density from the producer (e.g. a transport code's), compared, never used.
-    midplane_radius : (psi_n, r_m), (psi_n, r_m, source) or (psi_n, r_m, source, rho_tor_norm), optional
+    midplane_radius : (psi_n, r_m) or (psi_n, r_m, source), optional
         The producing equilibrium's outboard-midplane major radius [m] against its psi_N (both strictly
-        increasing, finite).  Kept on the result for the fit's records: the radial-coordinate record (how far
-        the fitted surfaces sit from the producer's in real space) and the separatrix T_e record, which reads
-        the table's ``rho_tor_norm`` (the fourth element) for inputs on rho_tor,norm and its psi_N otherwise.
-        With ``placement="psi_n"`` it does not enter the model; with ``placement="minor_radius"`` it is the
-        producer's map (module docstring).  The source defaults to "the producing equilibrium".  The records say
-        "not supplied" without it.
+        increasing, finite).  Kept on the result for the fit's radial-coordinate record (how far the fitted
+        surfaces sit from the producer's in real space).  With ``placement="psi_n"`` it does not enter the model;
+        with ``placement="minor_radius"`` it is the producer's map (module docstring).  The source defaults to
+        "the producing equilibrium".  The records say "not supplied" without it.  A table that is not usable (not
+        two finite 1-D arrays of equal length, or not strictly increasing) is not kept: the record names the
+        reason, and the minor-radius placement then keeps psi_N (its documented fallback).
     placement : ``"psi_n"`` (default) or ``"minor_radius"``
         How profiles on psi_N are placed on the fit's equilibrium (module docstring, "Placement").
         ``"minor_radius"`` needs ``coordinate="psi_n"`` (refused otherwise) and the producer's ``midplane_radius``;
@@ -674,27 +674,27 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
     if x[0] > 1e-9 or x[-1] < 1.0 - 1e-9:
         raise ValueError(f"kinetic inputs must cover [0, 1] in {coordinate} (got [{x[0]:.4g}, {x[-1]:.4g}]); no "
                          "extrapolation is done")
-    mid = None
+    mid, unusable = None, None
     if midplane_radius is not None:
+        if len(midplane_radius) not in (2, 3):
+            raise ValueError("midplane_radius must be (psi_n, r_m) or (psi_n, r_m, source)")
         mp, mr = (np.asarray(v, dtype=float) for v in midplane_radius[:2])
         if mp.ndim != 1 or mp.shape != mr.shape or mp.size < 2 or not (np.all(np.isfinite(mp))
                                                                        and np.all(np.isfinite(mr))):
-            raise ValueError("midplane_radius must be two finite 1-D arrays of the same length (psi_n, r_m)")
-        if np.any(np.diff(mp) <= 0) or np.any(np.diff(mr) <= 0) or mr[0] <= 0:
-            raise ValueError("midplane_radius: psi_n and r_m must increase strictly (outboard midplane, r_m > 0)")
-        mid = dict(psi_n=mp, r_m=mr, source=str(midplane_radius[2]) if len(midplane_radius) > 2 else
-                   "the producing equilibrium")
-        # the table's own rho_tor,norm (a fourth element): stored with the table; nothing in the package reads it
-        if len(midplane_radius) > 3 and midplane_radius[3] is not None:
-            mrho = np.asarray(midplane_radius[3], dtype=float)
-            if mrho.shape != mp.shape or not np.all(np.isfinite(mrho)) or np.any(np.diff(mrho) <= 0):
-                raise ValueError("midplane_radius: rho_tor_norm must be finite, strictly increasing and as long as psi_n")
-            mid["rho_tor_norm"] = mrho
-    rec["midplane_radius"] = ("not supplied" if mid is None else
-                              f"supplied: {mid['source']}, {mp.size} points, psi_N {mp[0]:.4g} to {mp[-1]:.4g}")
+            unusable = "not two finite 1-D arrays of the same length (psi_n, r_m)"
+        elif np.any(np.diff(mp) <= 0) or np.any(np.diff(mr) <= 0) or mr[0] <= 0:
+            unusable = "psi_n and r_m do not increase strictly (outboard midplane, r_m > 0)"
+        else:
+            mid = dict(psi_n=mp, r_m=mr, source=str(midplane_radius[2]) if len(midplane_radius) > 2 else
+                       "the producing equilibrium")
+    if unusable is not None:
+        rec["midplane_radius"] = f"supplied but not usable: {unusable}"
+    else:
+        rec["midplane_radius"] = ("not supplied" if mid is None else
+                                  f"supplied: {mid['source']}, {mp.size} points, psi_N {mp[0]:.4g} to {mp[-1]:.4g}")
     pstate = None
     if placement == "minor_radius":
-        pstate = _assembly_placement(mid, rec)
+        pstate = _assembly_placement(mid, rec, unusable)
     return KineticInputs(coordinate=coordinate, x=x, ne=out["ne"], te=out["te"], ti=out["ti"], zeff=zeff, ni=ni,
                          nimp=nimp, n_fast=nf, z_imp=z, provenance=prov, record=rec, source=source,
                          midplane_radius=mid, placement=pstate)
@@ -723,11 +723,12 @@ def _unplaced_points(spec):
     return out
 
 
-def _assembly_placement(mid, rec):
+def _assembly_placement(mid, rec, unusable=None):
     """The producer map of ``placement="minor_radius"`` from the midplane table ``mid`` (or the explicit fallback to
     psi_N kept when it cannot be built); sets ``rec["placement"]`` and ``rec["mapping"]``; returns the state."""
     if mid is None:
-        pm, reason = None, "no producer midplane table supplied (midplane_radius)"
+        pm, reason = None, ("no producer midplane table supplied (midplane_radius)" if unusable is None else
+                            f"the producer midplane table is not usable: {unusable}")
     else:
         pm = _pl.producer_map(mid["psi_n"], mid["r_m"], source=mid["source"], coordinate="psi_n")
         reason = pm.reason

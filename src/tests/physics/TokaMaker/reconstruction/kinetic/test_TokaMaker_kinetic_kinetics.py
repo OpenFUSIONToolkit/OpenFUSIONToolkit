@@ -462,7 +462,9 @@ def test_midplane_table_is_kept_and_stated_and_changes_no_profile():
 
 
 @pytest.mark.parametrize("bad", ["psi_flat", "r_down", "nan", "length"])
-def test_midplane_table_refused_unless_strictly_increasing_and_finite(bad):
+def test_unusable_midplane_table_is_recorded_and_placement_keeps_psi_n(bad):
+    """A midplane table that is not usable does not refuse the inputs: it is not kept, the record names why, and the
+    minor-radius placement falls back to psi_N kept (warned), as without a table."""
     x, ne, te, ti, kw = _inputs()
     mp = np.linspace(0.0, 1.0, 10)
     mr = 1.7 + 0.5 * mp
@@ -474,8 +476,15 @@ def test_midplane_table_refused_unless_strictly_increasing_and_finite(bad):
         mr[4] = np.nan
     else:
         mr = mr[:-1]
-    with pytest.raises(ValueError, match="midplane_radius"):
-        KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr), **kw)
+    a = KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr), **kw)
+    assert a.midplane_radius is None and a.record["midplane_radius"].startswith("supplied but not usable: ")
+    kp = dict(kw, coordinate="psi_n")
+    with pytest.warns(KI.PlacementFallbackWarning, match="not usable"):
+        b = KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr), placement="minor_radius", **kp)
+    assert not b.placed_by_minor_radius() and b.record["placement"]["used"] == "psi_n"
+    assert "not usable" in b.record["placement"]["fallback"]["reason"]
+    with pytest.raises(ValueError, match="midplane_radius must be"):
+        KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr, "s", mp), **kw)
 
 
 def test_absolute_thermal_pressure():
