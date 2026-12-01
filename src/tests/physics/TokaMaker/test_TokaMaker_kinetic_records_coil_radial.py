@@ -169,3 +169,33 @@ def test_fit_record_helpers_without_the_methods_or_the_table():
         def midplane_radius_record(self, table):
             return dict(table=table)
     assert FIT._radial_coordinate(WithMethod(), Bare()) == dict(table=None)
+
+
+class _TwoCallGS(_StubGS):
+    """The stub whose warm re-solve (the second call) prints ``text2`` and reports ``its2`` iterations."""
+
+    def __init__(self, text, text2, its2):
+        super().__init__(text)
+        self.text2, self.its2, self.calls = text2, its2, 0
+
+    def solve(self, return_its=False):
+        self.calls += 1
+        text, its = (self.text, 3) if self.calls == 1 else (self.text2, self.its2)
+        if text:
+            os.write(1, text.encode())
+        return (0, its) if return_its else 0
+
+
+def test_verification_history_is_checked_against_its_iteration_count():
+    """The warm re-solve's printed history is checked against the re-solve's own iteration count, as the solve's is:
+    a block whose count disagrees (for example output of an earlier solve) gives no VSC current."""
+    first = "\n".join(["Starting non-linear GS solver", _line(1, -10.0), _line(2, -11.0), _line(3, -12.34), ""])
+    warm = "\n".join(["Starting non-linear GS solver", _line(1, -12.30), _line(2, -12.33), ""])
+    for its2, ok in ((2, True), (5, False)):
+        fm = _stub_forward_model(first)
+        fm.settings = FW.ForwardSettings(verify=True)
+        fm.gs = _TwoCallGS(first, warm, its2)
+        res = _solve(fm)
+        v = res.record["policy"]["verification"]
+        assert v["history_consistent"] is ok and v["warm_its"] == 2
+        assert v["vsc_A"] == (-12.33 if ok else None) and res.record["vsc_A"] == v["vsc_A"]

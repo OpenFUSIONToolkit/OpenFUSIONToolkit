@@ -1129,21 +1129,27 @@ class ForwardModel:
         if flag and s.verify:
             a = dict(stats)
             t0 = time.perf_counter()
+            its_v = None
             with FortranStdout() as cap:
                 try:
-                    gs.solve()
+                    res_v = gs.solve(return_its=True)
+                    its_v = int(res_v[1]) if isinstance(res_v, tuple) else None
                     err = None
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001 -- the solver wrapper raises a plain Exception
                     err = f"{type(exc).__name__}: {exc}"
             self.n_solves += 1
             b = _stats(gs)
             v = verify_states(a, b) if err is None else dict(verdict="FAIL", reason=err)
             v["wall_s"] = round(time.perf_counter() - t0, 4)
             hv = parse_history(cap.text)
+            # the re-solve's printed history is checked against its own iteration count, as the solve's is: a block
+            # that does not belong to this re-solve gives no VSC current
+            at_limit_v = err is not None and ("maxits" in err.lower() or "iteration" in err.lower())
+            expect_v = its_v if err is None else (now["maxits"] if at_limit_v else None)
+            v["history_consistent"] = bool(hv["ok"] and (expect_v is None or hv["n"] == expect_v))
             v["warm_its"] = hv.get("n")
-            v["vsc_A"] = hv.get("vsc_A")
-            self._log_iterations(label + ":verify", v["warm_its"], "verify",
-                                 err is not None and ("maxits" in err.lower() or "iteration" in err.lower()))
+            v["vsc_A"] = hv.get("vsc_A") if v["history_consistent"] else None
+            self._log_iterations(label + ":verify", v["warm_its"], "verify", at_limit_v)
             ver = v["verdict"] == "PASS"
             stats = b
             pol["verification"] = v
