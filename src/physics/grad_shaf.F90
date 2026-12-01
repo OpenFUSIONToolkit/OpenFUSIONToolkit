@@ -3710,6 +3710,7 @@ call dels_grnd%delete
 DEALLOCATE(rhs,psihat,dels_grnd)
 CALL solver%delete(.TRUE.)
 DEALLOCATE(solver)
+CALL psi_interp%delete
 end subroutine gs_get_chi
 !------------------------------------------------------------------------------
 !> Compute toroidal current for Grad-Shafranov equilibrium
@@ -4376,6 +4377,7 @@ DO i=1,npts
   WRITE(io_unit,'(7E18.10)')pts(:,i),B
 END DO
 CLOSE(io_unit)
+CALL psi_eval%delete
 end subroutine gs_save_fields
 !---------------------------------------------------------------------------------
 !> Needs docs
@@ -4589,6 +4591,9 @@ do i=1,device%fe_rep%mesh%nc
     ener = ener + DOT_PRODUCT(B,B)*v*device%fe_rep%quad%wts(m)*pt(1)
   end do
 end do
+CALL psi_eval%delete
+CALL gpsi_eval%delete
+CALL gchi_eval%delete
 end subroutine gs_helicity
 !---------------------------------------------------------------------------------
 !> Needs docs
