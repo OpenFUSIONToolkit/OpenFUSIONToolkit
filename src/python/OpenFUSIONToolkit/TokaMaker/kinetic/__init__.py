@@ -5,8 +5,9 @@
 #------------------------------------------------------------------------------
 '''! Helper modules for kinetic equilibrium reconstruction with TokaMaker
 
-The modules take arrays and device data from the caller and import only numpy, scipy and the
-standard library; none of them imports or drives the solver.
+The modules take arrays and device data from the caller; nothing device-specific is defined here.
+They import only numpy, scipy and the standard library, except ``bootstrap``, which calls the solver's own
+bootstrap evaluation (``TokaMaker.eval_bootstrap``) on a ``TokaMaker`` object passed in by the caller.
 
 @authors Daniel Burgess
 @date November 2026
