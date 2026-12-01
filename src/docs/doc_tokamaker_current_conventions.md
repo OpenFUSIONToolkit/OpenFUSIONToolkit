@@ -127,8 +127,8 @@ what `calc_sauter_fc` returns on the same surfaces, so a caller that needs both 
 - `bs_model`: the fits of the four coefficients \f$ L_{31} \f$, \f$ L_{32} \f$, \f$ L_{34} \f$ and \f$ \alpha \f$; everything
   else (collisionalities, Coulomb logarithms, geometry, the `jboot1` assembly, the conversion to \f$ j_\phi \f$) is
   shared. 1 (default): Redl et al. (2021) eqs. 10-21 with \f$ L_{34} = L_{31} \f$. 2: Sauter et al. (1999) eqs.
-  14-17 with the corrections of the 2002 erratum: the \f$ 0.315\,\nu_{i*}^2 f_t^6 \f$ term of \f$ \alpha \f$ (eq. 17b) is
-  positive, and the ion-temperature term of the bootstrap formula is
+  14-17 with the correction of the 2002 erratum: the \f$ 0.315\,\nu_{i*}^2 f_t^6 \f$ term of \f$ \alpha \f$ (eq. 17b) is
+  positive. The ion-temperature term of the bootstrap formula is
   \f$ L_{34}\,\alpha\,(1-R_{pe})/R_{pe}\; d\ln T_i/d\psi \f$, as in the shared assembly. Redl et al. fitted the same
   forms to NEO drift-kinetic calculations and present them as the more accurate set, mainly at the finite
   collisionality of the edge; Sauter et al. (1999) is the earlier set that many codes and published results use,
@@ -147,6 +147,7 @@ what `calc_sauter_fc` returns on the same surfaces, so a caller that needs both 
   (eq. 18e). 1 (default): the Koh multi-species form, \f$ Z^4 = (n_e/n_i) Z_{eff} \f$ and \f$ Z = \max(n_e/n_i, 1) \f$.
   2: the main-ion charge \f$ Z_i \f$ in both, as the 2002 erratum prescribes (\f$ Z_{eff} \f$ stays in \f$ \nu_{e*} \f$ and
   in the coefficients). The solver's main ions have charge 1 (as `imp_pressure` assumes), so 2 sets \f$ Z = 1 \f$;
+  other main-ion species (for example helium) are not supported by any option;
   with \f$ Z_{eff} = 1 \f$ and \f$ n_i = n_e \f$ the two are the same. On the ITER test case with carbon,
   2 changes \f$ \langle j\cdot B \rangle \f$ by 0.9 % (\f$ Z_{eff} = 1.5 \f$) to 1.8 % (\f$ Z_{eff} = 4 \f$) of its peak
   with the Sauter coefficients and by 2.4 % to 12 % with the Redl coefficients, and by up to 11 % (Sauter) and
@@ -181,8 +182,7 @@ is a variant of the Redl fits and is rejected with `'sauter'`. `ion_charge_model
   Phys. Plasmas **28**, 022502 (2021): bootstrap current as \f$ \langle j_\parallel B \rangle \f$; collisionalities and
   Coulomb logarithms (S99 eqs. 18b-18e); coefficient fits (`bs_model` 2: S99 eqs. 14-17; 1: Redl eqs. 10-21).
 - O. Sauter, C. Angioni and Y. R. Lin-Liu, Phys. Plasmas **9**, 5140 (2002): erratum to S99 (+ sign of the
-  \f$ 0.315\,\nu_{i*}^2 f_t^6 \f$ term of \f$ \alpha \f$ in eq. 17b; main-ion charge in eqs. 18c and 18e; the
-  \f$ (1-R_{pe})/R_{pe} \f$ factor of the ion-temperature term of the bootstrap formula in the conclusion).
+  \f$ 0.315\,\nu_{i*}^2 f_t^6 \f$ term of \f$ \alpha \f$ in eq. 17b; main-ion charge in eqs. 18c and 18e).
 - OMFIT `omfit_classes.utils_fusion.sauter_bootstrap` (`version='jboot1'`): public implementation used as the
   reference values of `test_TokaMaker_bootstrap_eval.py`.
 - J. D. Huba, *NRL Plasma Formulary* (Naval Research Laboratory): electron Coulomb logarithm (`ln_lambda_model` 1).
