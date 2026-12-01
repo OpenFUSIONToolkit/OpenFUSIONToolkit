@@ -107,11 +107,11 @@ def test_explicit_defaults_are_bitwise_identical_and_add_no_record_keys():
     for key in ("deposition", "n_beamlets", "trapping"):
         assert key not in d0.provenance.settings
     # with the driven current: the default trapping without a field = trapping="none" in every array, and says so
-    s1, _ = _default_numbers(SimpleBeamModel(_two_beams(), compute_nbcd=True, trapping="none", **kw))
-    s0, _ = _default_numbers(SimpleBeamModel(_two_beams(), compute_nbcd=True, **kw))
+    s1, j1 = _default_numbers(SimpleBeamModel(_two_beams(), compute_nbcd=True, trapping="none", **kw))
+    s0, j0 = _default_numbers(SimpleBeamModel(_two_beams(), compute_nbcd=True, **kw))
     _same_arrays(s1, s0)
-    for k in s1.jdotb.raw():
-        assert np.array_equal(s1.jdotb.raw()[k], s0.jdotb.raw()[k])
+    for k in j1:
+        assert np.array_equal(j1[k], j0[k])
     assert "trapping" not in s1.provenance.settings and "trapping" in s0.provenance.settings
     assert sorted(s0.meta["trapping"]["not_applied"]) == ["b1", "b2"] and s0.meta["trapping"]["applied_to"] == []
     assert all("NOT applied" in v and "no field" in v for v in s0.not_validated.values())
@@ -121,7 +121,7 @@ def test_explicit_defaults_are_bitwise_identical_and_add_no_record_keys():
     s2 = _compute(SimpleBeamModel(_two_beams(), compute_nbcd=True, **kw), field=_field())
     j2 = s2.acknowledge_not_validated("*", reason="unit test")
     _same_arrays(s1, s2)
-    assert not np.array_equal(j2["b1"], s1.jdotb.raw()["b1"])
+    assert not np.array_equal(j2["b1"], j1["b1"])
     assert s2.not_validated["jdotb:b1"] == SimpleBeamModel.NBCD_NOT_VALIDATED_TRAPPING
     with pytest.raises(ValueError):
         SimpleBeamModel(_two_beams(), smoothing_width=0.06, n_beamlets=8)            # option args without the option

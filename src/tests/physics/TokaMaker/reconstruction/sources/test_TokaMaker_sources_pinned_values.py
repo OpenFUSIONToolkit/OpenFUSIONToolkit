@@ -20,6 +20,8 @@
 #   1.76e-16; x 2.7 would give 4.7e-16).
 # Agreement bound for the quadrature comparisons: 1e-6 relative (the package's composite Gauss-Legendre is
 # accurate to ~1e-7 at w >= 1e-3; quad to 1e-10).
+import copy
+
 import numpy as np
 import pytest
 from scipy.integrate import quad
@@ -117,10 +119,14 @@ def test_nbcd_opt_in_is_flagged_and_refused_until_acknowledged(tmp_path):
     model, s = _compute(compute_nbcd=True)
     assert "jdotb:nb" in s.not_validated and s.provenance.limitations[0].startswith("NOT VALIDATED")
     for read in (lambda: s.jdotb["nb"], lambda: s.jdotb_total, lambda: s.j_parallel(), lambda: list(s.jdotb.items()),
-                 lambda: s.jdotb.get("nb")):
+                 lambda: list(s.jdotb.values()), lambda: s.jdotb.get("nb"), lambda: dict(s.jdotb),
+                 lambda: {**s.jdotb}, lambda: copy.copy(s.jdotb)["nb"], lambda: copy.deepcopy(s.jdotb)["nb"],
+                 lambda: s.on_psi_n(RHO ** 2, RHO ** 2, RHO, which="jdotb_total")):
         with pytest.raises(NotValidatedError):
             read()
-    assert "nb" in s.jdotb                               # existence is visible
+    for name in ("copy", "pop", "popitem", "update", "setdefault", "__setitem__", "__delitem__"):
+        assert not hasattr(s.jdotb, name)
+    assert "nb" in s.jdotb and list(s.jdotb) == ["nb"] and len(s.jdotb) == 1     # existence is visible
     assert any("NOT validated" in g for g in s.completeness())
     j = s.acknowledge_not_validated(["nb"], reason="test")["nb"]
     assert s.meta["acknowledged_not_validated"][0]["source"] == "nb"

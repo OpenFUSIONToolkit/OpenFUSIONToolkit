@@ -31,8 +31,9 @@ field                  meaning                                                  
 
 **Not-validated outputs.**  A producer may return a quantity that is known not to be
 trustworthy (the built-in beam model's driven current, :mod:`.beam`) only with an entry in
-``not_validated``.  Reading such a current -- ``jdotb[name]``, iterating ``jdotb``,
-:attr:`jdotb_total`, :meth:`j_parallel`, :meth:`toroidal`, :meth:`on_psi_n` -- raises
+``not_validated``.  Reading such a current -- ``jdotb[name]``, ``get``, ``values``, ``items``,
+``dict(jdotb)``, ``{**jdotb}``, :attr:`jdotb_total`, :meth:`j_parallel`, :meth:`toroidal`,
+:meth:`on_psi_n` -- raises
 :class:`NotValidatedError` until the caller acknowledges it explicitly with
 :meth:`acknowledge_not_validated`, which returns the arrays and records the
 acknowledgement in ``meta["acknowledged_not_validated"]``.  The flag is serialized.
@@ -54,6 +55,7 @@ user decision, so nothing is filled in on the caller's behalf.
 
 import datetime
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -75,45 +77,35 @@ class NotValidatedError(RuntimeError):
     """A not-validated output was read without an explicit acknowledgement (module docstring)."""
 
 
-class GuardedArrays(dict):
-    """A dict of arrays whose flagged keys raise :class:`NotValidatedError` when read.
+class GuardedArrays(Mapping):
+    """A read-only mapping of arrays whose flagged keys raise :class:`NotValidatedError` when read.
 
-    ``keys()``, ``in`` and ``len`` work normally (a caller can see what exists); reading a flagged value
-    (``[]``, ``get``, ``values``, ``items``, iteration over items) raises.  :meth:`raw` returns a plain dict
-    (for serialization and for :meth:`NonInductiveSources.acknowledge_not_validated`).
+    ``keys()``, ``in`` and ``len`` work normally (a caller can see what exists).  Every read of a flagged
+    value raises: ``[]``, ``get``, ``values``, ``items``, and the copies that go through them (``dict(...)``,
+    ``{**...}``).  There is no ``copy``, ``pop`` or item assignment.  The arrays are held in a private
+    attribute, which Python cannot hide: the guarantee covers this public interface, not code that reaches
+    into private attributes.
     """
 
     def __init__(self, data, flagged, what):
-        super().__init__(data)
+        self._data = dict(data)
         self._flagged = dict(flagged)
         self._what = what
 
-    def _check(self, key):
+    def __getitem__(self, key):
         if key in self._flagged:
             raise NotValidatedError(f"{self._what}[{key!r}] is NOT validated ({self._flagged[key]}); call "
                                     "acknowledge_not_validated(...) to use it explicitly")
+        return self._data[key]
 
-    def __getitem__(self, key):
-        self._check(key)
-        return super().__getitem__(key)
+    def __contains__(self, key):
+        return key in self._data
 
-    def get(self, key, default=None):
-        if key in self:
-            self._check(key)
-        return super().get(key, default)
+    def __iter__(self):
+        return iter(self._data)
 
-    def values(self):
-        for k in self.keys():
-            self._check(k)
-        return super().values()
-
-    def items(self):
-        for k in self.keys():
-            self._check(k)
-        return super().items()
-
-    def raw(self):
-        return dict(super().items())
+    def __len__(self):
+        return len(self._data)
 
 
 @dataclass(frozen=True)
@@ -268,7 +260,7 @@ class NonInductiveSources:
             raise ValueError("time_window must be >= 0")
         if not isinstance(self.provenance, Provenance):
             raise TypeError("provenance must be a Provenance record")
-        raw = self.jdotb.raw() if isinstance(self.jdotb, GuardedArrays) else dict(self.jdotb)
+        raw = dict(self.jdotb._data) if isinstance(self.jdotb, GuardedArrays) else dict(self.jdotb)
         self.not_validated = {str(k): str(v) for k, v in dict(self.not_validated).items()}
         for key in self.not_validated:
             if not key.startswith("jdotb:"):
@@ -315,7 +307,7 @@ class NonInductiveSources:
         names = list(flagged) if names == "*" else list(names)
         if not reason:
             raise ValueError("acknowledge_not_validated needs a reason")
-        raw = self.jdotb.raw()
+        raw = self.jdotb._data
         out = {}
         for nme in names:
             if nme not in flagged:
@@ -363,7 +355,7 @@ class NonInductiveSources:
             gaps.append("no uncertainty descriptors (prior widths are a user decision)")
         else:
             covered = {(u.quantity, u.target) for u in self.uncertainty if isinstance(u, ScalePrior)}
-            for q, d in (("jdotb", self.jdotb.raw()), ("p_fast", self.p_fast), ("n_fast", self.n_fast)):
+            for q, d in (("jdotb", self.jdotb._data), ("p_fast", self.p_fast), ("n_fast", self.n_fast)):
                 for k in d:
                     if (q, k) not in covered and (q, "*") not in covered:
                         gaps.append(f"no scale prior for {q}[{k!r}]")
@@ -394,7 +386,7 @@ class NonInductiveSources:
             "pressure_convention": PRESSURE_CONVENTION,
             "rho": self.rho.tolist(), "time": self.time, "time_window": self.time_window,
             "B0": self.B0, "R0": self.R0,
-            "jdotb": {k: v.tolist() for k, v in self.jdotb.raw().items()},
+            "jdotb": {k: v.tolist() for k, v in self.jdotb._data.items()},
             "p_fast": {k: v.tolist() for k, v in self.p_fast.items()},
             "n_fast": {k: v.tolist() for k, v in self.n_fast.items()},
             "p_par": {k: v.tolist() for k, v in self.p_par.items()},
