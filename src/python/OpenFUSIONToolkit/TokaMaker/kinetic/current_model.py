@@ -1039,8 +1039,8 @@ def steady_correction_effect(lag, asm, kin, src, cfg, prior_sigmas):
     """:func:`correction_core_effect` of a single-slice result (corrections in the steady state): the current model
     re-evaluated on the result's geometry with the amplitudes set to zero (the core treatment the result used: the
     q-floor state or the steady state).  A re-evaluation that fails is recorded with its reason."""
-    how = ("steady re-evaluation: the current model (the core treatment the fit used: the q-floor state or the plain "
-           "steady state) re-evaluated on the fitted equilibrium's geometry with the "
+    how = ("steady re-evaluation: the current model (the core treatment the fit used: the q-floor state, the plain "
+           "steady state or an opt-in sawtooth state) re-evaluated on the fitted equilibrium's geometry with the "
            "correction amplitudes set to zero; no new equilibrium solve")
     p = full_params(asm["params"])
     if not any(a != 0.0 for a in p["a_corr"]):
