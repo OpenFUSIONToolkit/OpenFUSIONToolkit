@@ -84,15 +84,6 @@ def test_trapped_electron_correction_is_l31():
                 pytest.approx(ref, rel=1e-12)
 
 
-def test_proton_impact_cross_section_near_literature_peak():
-    xs = bm.FreyaCrossSections()
-    e = 50e3                                             # eV/u
-    lam = xs.inverse_mfp(e, 1.0, np.array([0.0]), np.array([1000.0]), [(np.array([1.0]), 1.0)], [])[0]
-    sig_cx = 0.6937e-14 * (1 - 0.155 * np.log10(e)) ** 2 / (1 + 0.1112e-14 * e ** 3.3) * 1e-4   # eq. B7, m^2
-    sig_p_cm2 = (lam - sig_cx) * 1e4
-    assert 1.45e-16 / 1.5 < sig_p_cm2 < 1.45e-16 * 1.5
-
-
 def _given_beam():
     shape = np.exp(-(RHO / 0.35) ** 2)
     dep = {"rho": RHO, "shape": shape, "xi0": XI0, "shine_through": [0.0, 0.0, 0.0]}

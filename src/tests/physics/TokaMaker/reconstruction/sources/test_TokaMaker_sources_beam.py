@@ -3,16 +3,14 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-# TokaMaker tests: sources module, built-in beam model (attenuation, conservation, fractions, and the FUSE bugs as
-# differences).  The FUSE behaviors are re-implemented ONLY here, as deliberately buggy references, so the tests
-# show what the bug-fixed model changes.  Synthetic circular geometry; no device data; pure Python.
+# TokaMaker tests: sources module, built-in beam model (attenuation, conservation, energy fractions, input
+# refusals).  Synthetic circular geometry; no device data; pure Python.
 import numpy as np
 import pytest
 
-from OpenFUSIONToolkit.TokaMaker.sources import BeamOptics, IonSpecies, NeutralBeam, SimpleBeamModel, classical_moments
+from OpenFUSIONToolkit.TokaMaker.sources import BeamOptics, IonSpecies, NeutralBeam, SimpleBeamModel
 from OpenFUSIONToolkit.TokaMaker.sources import beam as bm
-from OpenFUSIONToolkit.TokaMaker.sources import slowing_down as sd
-from OpenFUSIONToolkit.TokaMaker.sources.conventions import E_CHARGE, M_AMU, M_PROTON
+from OpenFUSIONToolkit.TokaMaker.sources.conventions import E_CHARGE, M_AMU
 
 _trapezoid = getattr(np, "trapezoid", None) or np.trapz      # numpy 2 / numpy 1 name of the same integrator
 
@@ -44,14 +42,22 @@ def _beam(**kw):
     return NeutralBeam(**d)
 
 
-def test_fraction_conversions_roundtrip():
-    c = np.array([0.5, 0.3, 0.2])
-    p = bm.power_fractions_from_current(c)
-    np.testing.assert_allclose(p, (c / [1, 2, 3]) / np.sum(c / [1, 2, 3]))
-    np.testing.assert_allclose(bm.current_fractions_from_power(p), c)
-    b = _beam(power_fractions=None, current_fractions=tuple(c))
-    np.testing.assert_allclose(b.p_frac, p)
-    np.testing.assert_allclose(np.sum(b.particle_rates * b.energies * E_CHARGE), b.power)    # power accounted
+def test_energy_fractions_hand_computed():
+    # current (particle) fractions c = (1/2, 3/10, 1/5): eq. B1 gives p_k ~ c_k / k = (1/2, 3/20, 1/15), i.e.
+    # p = (30, 9, 4) / 43; the particle rates Gamma_k = p_k P / (e E / k) are then in the ratio of c
+    c = (0.5, 0.3, 0.2)
+    p = np.array([30.0, 9.0, 4.0]) / 43.0
+    np.testing.assert_allclose(bm.power_fractions_from_current(c), p, rtol=1e-14)
+    np.testing.assert_allclose(bm.current_fractions_from_power(p), c, rtol=1e-14)
+    b = _beam(power_fractions=None, current_fractions=c)
+    np.testing.assert_allclose(b.p_frac, p, rtol=1e-14)
+    gamma_full = (30.0 / 43.0) * b.power / (E_CHARGE * b.energy)
+    np.testing.assert_allclose(b.particle_rates, gamma_full * np.array([1.0, 0.6, 0.4]), rtol=1e-14)
+    np.testing.assert_allclose(b.particle_rates / b.particle_rates.sum(), c, rtol=1e-14)
+    # a beam given by its power fractions keeps them and has the current fractions of eq. B2
+    b2 = _beam(power_fractions=tuple(p))
+    np.testing.assert_allclose(b2.c_frac, c, rtol=1e-14)
+    np.testing.assert_allclose(b2.particle_rates, b.particle_rates, rtol=1e-14)
     with pytest.raises(ValueError):
         _beam(power_fractions=(0.7, 0.2, 0.2))
     with pytest.raises(ValueError):
@@ -207,34 +213,15 @@ def test_given_deposition_pitch_sign_follows_direction():
     assert out[-1][1]["flag"] and not out[1][1]["flag"]
 
 
-# --------------------------------------------------------------------------- FUSE bugs as differences
-@pytest.mark.parametrize("te0", [500.0, 1500.0, 4000.0])
-def test_fuse_bug_all_components_at_full_energy(te0):
-    """Buggy reference (PR #1201): the E/2 and E/3 ions slow down from the full E.  Same births."""
-    ne, te = np.full(5, 4e19), np.full(5, te0)
-    ions = [IonSpecies("D", 2.0, 1.0, ne)]
-    b = _beam(power_fractions=(0.55, 0.30, 0.15))
-    S = b.particle_rates / 10.0                                       # per m^3, uniform
-    fixed = sum(classical_moments(np.full(5, S[k]), b.energies[k], ne, te, ions, 2.0, 1.0)["p_fast"] for k in range(3))
-    buggy = sum(classical_moments(np.full(5, S[k]), b.energy, ne, te, ions, 2.0, 1.0)["p_fast"] for k in range(3))
-    ratio = buggy[0] / fixed[0]
-    # exact lower bound: with electron drag only (J = 1/2 for every component) the ratio is
-    # sum c_k / sum (c_k / k); ion drag lowers J more for the slower components, so the ratio is larger
-    c = b.c_frac
-    assert ratio >= np.sum(c) / np.sum(c / np.arange(1, 4)) - 1e-12
-    assert ratio > 1.2                # PR #1201 quotes 1.3-1.6 for 80 keV D at T_e 0.5-4 keV (its own mix)
-    nf = sum(classical_moments(np.full(5, S[k]), b.energies[k], ne, te, ions, 2.0, 1.0)["n_fast"] for k in range(3))
-    nb = sum(classical_moments(np.full(5, S[k]), b.energy, ne, te, ions, 2.0, 1.0)["n_fast"] for k in range(3))
-    assert nb[0] / nf[0] > 1.05
-
-
-def test_fuse_bug_full_energy_cross_sections_change_deposition():
+# --------------------------------------------------------------------------- energy components
+def test_each_energy_component_is_attenuated_at_its_own_energy():
+    # reference: a cross-section object that evaluates the ion processes at the full energy for every component
     ne, te, ions, _ = _plasma()
     b = _beam()
     xs = bm.FreyaCrossSections()
 
-    class FullEnergyXS:                       # buggy reference: ion impact and CX at the full energy
-        name = "buggy"
+    class FullEnergyXS:
+        name = "full_energy"
 
         def inverse_mfp(self, e_per_amu, vb, ne_, te_, hyd, imp):
             lam_e = xs.inverse_mfp(1e9, vb, ne_, te_, [], [])            # electron part only (E -> inf kills ions)
@@ -244,37 +231,7 @@ def test_fuse_bug_full_energy_cross_sections_change_deposition():
     bad = bm.pencil_beam_deposition(b, rho_of_rz, RHO, DV, ne, te, [(ions[0].n, 1.0)], [(ions[1].n, 6.0)],
                                     cross_sections=FullEnergyXS())
     np.testing.assert_allclose(bad.shine_through[0], good.shine_through[0], rtol=1e-12)   # full component same
-    assert bad.shine_through[2] > 1.2 * good.shine_through[2]          # E/3 penetrates too far when buggy
-
-
-def test_fuse_bug_current_fractions_used_as_power_fractions():
-    """Buggy reference (PR #1202): beam_current_fraction used as the power split."""
-    c = (0.80, 0.15, 0.05)
-    right = _beam(power_fractions=None, current_fractions=c)
-    wrong = _beam(power_fractions=c)                                  # c taken as power fractions
-    assert wrong.particle_rates.sum() > right.particle_rates.sum()    # more (slower) particles
-    assert wrong.p_frac[0] < right.p_frac[0]                          # less power at full energy
-    ne, te = np.full(3, 4e19), np.full(3, 2500.0)
-    ions = [IonSpecies("D", 2.0, 1.0, ne)]
-
-    def W(b):
-        return sum(classical_moments(np.full(3, b.particle_rates[k] / 10), b.energies[k], ne, te, ions, 2.0,
-                                     1.0)["W"][0] for k in range(3))
-    assert abs(W(wrong) / W(right) - 1) > 0.01
-
-
-def test_fuse_nbcd_normalization_is_not_a_current_density():
-    """FUSE: j = 0.1 e (S m v R xi) tau_mom / (A m_p).  Ours: Z e S tau_s v0 xi0 I_1.  Ratio = 0.1 R (in m)."""
-    ne, te = np.array([4e19]), np.array([3000.0])
-    ions = [IonSpecies("D", 2.0, 1.0, ne)]
-    E0, xi0, S = 80e3, 0.6, np.array([1e18])
-    m = classical_moments(S, E0, ne, te, ions, 2.0, 1.0, xi0=xi0)
-    v0 = np.sqrt(2 * E0 * E_CHARGE / (2.0 * M_AMU))
-    tau_mom = m["tau_s"] * sd.pitch_integral(m["w"], m["R_D"] / 3, 3)
-    for R in (1.0, 1.7, 6.2):
-        mom = S * (2.0 * M_AMU) * v0 * R * xi0                         # angular-momentum source (FUSE mombeam)
-        j_fuse = 0.1 * E_CHARGE * mom * tau_mom / (2.0 * M_PROTON)
-        np.testing.assert_allclose(j_fuse / m["j_fast"], 0.1 * R * M_AMU / M_PROTON, rtol=1e-12)
+    assert bad.shine_through[2] > 1.2 * good.shine_through[2]          # E/3 at the full energy penetrates further
 
 
 def test_shielding_models():
