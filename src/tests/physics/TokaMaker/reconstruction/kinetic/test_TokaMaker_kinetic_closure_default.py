@@ -40,15 +40,18 @@ Checked:
 (e) the fitted boundary is closer to the truth's (rms distance) than the anchor is;
 (f) q0 and l_i of the fitted equilibrium against the truth's, within ``_Q0_REL`` = 8 % and ``_LI_REL`` = 3 %.  The
     fit gives no posterior sigma for q0 or l_i, so these two are regression bounds, not statistical ones; on this
-    case the errors are about 4.7 % (q0, fitted q0 below the truth's) and 1.2 % (l_i).
+    case the errors are about 5.8 % (q0, fitted q0 below the truth's) and 1.3 % (l_i).
 
-On this case the moving anchor target makes all of its 8 moves with the data chi^2 still falling, and the fitted
-boundary stays about 2.5 mm rms from the truth's: the anchor error is reduced, not removed.  The data chi^2 is
-then about 1.3 per degree of freedom (an upper-tail probability of about 2 %), inside the band but above the noise
-alone, and the outer correction amplitude (rho 0.8) sits about 2 sigmas from its true value; the other parameters
-are within about 1 sigma.  With another noise seed the chi^2 excess and the q0 error (about 5 %, low) are the same
-while the parameter offsets change (all within 1.6 sigmas): the chi^2 excess and the q0 error are a bias of this
-setup (mesh difference and remaining anchor error), the parameter offsets mostly noise.  What the test shows: with a truth on another discretization and an anchor wrong by
+On this case the default keep rule of the moving anchor target keeps no move: the first move lowers the data
+chi^2 by about 7.4, below its threshold of about 8.0, so the returned fit is that of the supplied anchor, and the
+fitted boundary is about 3.1 mm rms from the truth's (the anchor 5.2 mm): the anchor error is reduced, not removed.
+The data chi^2 is then about 1.5 per degree of freedom (an upper-tail probability of about 2e-4), inside the band
+near its upper edge, and the outer correction amplitude (rho 0.8) sits about 2 sigmas from its true value, the
+pressure factor about 1.6 sigmas; the q0 error is about 6 % (low).  With the keep rule "any_decrease" the fit makes
+all 8 moves (boundary 2.5 mm rms from the truth's, chi^2 about 1.3 per degree of freedom, q0 error about 5 %), and
+with another noise seed its chi^2 excess and q0 error are the same while the parameter offsets change (all within
+1.6 sigmas): the chi^2 excess and the q0 error are a bias of this setup (mesh difference and remaining anchor
+error), the parameter offsets mostly noise.  What the test shows: with a truth on another discretization and an anchor wrong by
 several mm, the default fit returns the default model's parameters within 3 of its stated sigmas, with a chi^2
 compatible with noise at the 1e-4 level.  What it does not show: that the sigmas are calibrated (one noise draw),
 recovery when the truth is not a state of the current model (model error), the opt-in parameters, measured data,
