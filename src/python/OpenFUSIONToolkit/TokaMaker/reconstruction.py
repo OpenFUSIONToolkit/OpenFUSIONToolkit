@@ -136,8 +136,8 @@ class Mirnov_con:
     straight segment of length \f$ |L| \f$ centered on the sensor, at offsets
     \f$ (k - (n_{avg}-1)/2) |L| / n_{avg} \f$, \f$ k = 0 \ldots n_{avg}-1 \f$, along the unit vector
     \f$ (n_R, n_Z)/|(n_R, n_Z)| \f$ for \f$ L > 0 \f$ and along \f$ (-n_Z, n_R)/|(n_R, n_Z)| \f$ (that vector
-    rotated by +90 degrees in the R-Z plane) for \f$ L < 0 \f$. This is the convention of the EFIT probe length
-    `SMP2` (\f$ L < 0 \f$ for probes whose segment is perpendicular to the measured direction).
+    rotated by +90 degrees in the R-Z plane) for \f$ L < 0 \f$ (a segment perpendicular to the measured
+    direction).
     '''
     def __init__(self, loc=None, phi=0., norm=None, val=None, err=None, length=None, n_avg=None, use=True):
         r'''! Create Mirnov sensor constraint
@@ -372,20 +372,17 @@ class Press_con:
 
 class q_con:
     '''! TokaMaker equilibrium reconstruction local safety factor constraint'''
-    def __init__(self, type=None, loc=0., val=None, err=None, use=True):
+    def __init__(self, type=None, loc=0., val=None, err=None):
         r'''! Create local safety factor constraint
 
         @param type Type of constraint
         @param loc Location of constraint in \f$ \hat{\psi} \f$
         @param val Value of constraint
         @param err Error in constraint
-        @param use Use the constraint in the fit? (if False it is evaluated but has zero weight)
         '''
         self.type = type
         self.val = val
-        self.err = None if err is None else _check_error(err)
-        ## Use the constraint in the fit? (an unused constraint is evaluated, with zero weight)
-        self.use = _check_use(use)
+        self.err = err
         self.loc = loc
 
     def read(self, file):
@@ -398,7 +395,7 @@ class q_con:
         self.loc = float(values[1])
         values = file.readline().split()
         self.val = float(values[0])
-        self.err, self.use = _read_weight(values[1])
+        self.err = 1./float(values[1])
 
     def write(self, file):
         '''! Write local safety factor constraint to file
@@ -406,8 +403,8 @@ class q_con:
         @param file Open file object for saving constraints
         '''
         file.write('{0}\n'.format(q_con_id))
-        file.write(' {0:E} {1:{f}}\n'.format(self.type, self.loc, f=CON_FILE_REAL_FORMAT))
-        file.write(' {0:{f}} {1:{f}}\n\n'.format(self.val, _file_weight(self.err, self.use), f=CON_FILE_REAL_FORMAT))
+        file.write(' {0:E} {1:E}\n'.format(self.type, self.loc))
+        file.write(' {0:E} {1:E}\n\n'.format(self.val, 1./self.err))
 
 
 class saddle_con:
@@ -725,7 +722,9 @@ class reconstruction():
         self._ncons = 0
         ## Constraints with evaluation points off the mesh, moved to the nearest mesh boundary node, found by the last
         ## `setup_constraints()`: one dictionary per constraint with keys `index` (row in `eval_error` and in
-        ## `get_constraints()`), `constraint`, `points` (number of moved points) and `distance` (largest move [m])
+        ## `get_constraints()` as they were at that call; adding or removing constraints afterwards changes the rows
+        ## until `setup_constraints()` is called again), `constraint`, `points` (number of moved points) and
+        ## `distance` (largest move [m])
         self.projected = []
         # Update settings
         self.settings.infile = self.con_file

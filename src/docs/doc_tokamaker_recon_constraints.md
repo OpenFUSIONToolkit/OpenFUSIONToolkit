@@ -62,7 +62,7 @@ For a signed length \f$ L \f$ and \f$ n_{avg} \f$ points, the averaging points l
 \f$ s_k = (k - (n_{avg}-1)/2)\, |L| / n_{avg} \f$, \f$ k = 0 \ldots n_{avg}-1 \f$ (the midpoints of \f$ n_{avg} \f$ equal parts of a
 segment of length \f$ |L| \f$ centered on the sensor) along the unit vector \f$ \mathbf{t} = (n_R, n_Z)/|(n_R, n_Z)| \f$ for
 \f$ L > 0 \f$, or \f$ \mathbf{t} = (-n_Z, n_R)/|(n_R, n_Z)| \f$ (rotated by +90 degrees in the R-Z plane) for \f$ L < 0 \f$.
-This is the convention of the EFIT probe length `SMP2`. With `length=None` (the default) the sensor is a point probe,
+With `length=None` (the default) the sensor is a point probe,
 written as a type 1 record exactly as before.
 
 ## MSE
@@ -71,8 +71,9 @@ With coefficients \f$ c_0 \ldots c_8 \f$ in the IMAS order and the electric fiel
 \f[ \tan \gamma = \frac{c_0 B_Z + c_1 B_R + c_2 B_\phi + c_3 E_R}{c_4 B_Z + c_5 B_R + c_6 B_\phi + c_7 E_R + c_8 E_Z} \f]
 
 and \f$ \gamma = \arctan(\tan \gamma) \in (-\pi/2, \pi/2) \f$ [rad] for `quantity='angle'`, which jumps by \f$ \pi \f$
-where the denominator changes sign. A denominator that is exactly zero gives NaN: `eval_error()` warns, and in
-`reconstruct()` the evaluation counts as failed (the same treatment as any NaN constraint value). Coefficients and
+where the denominator changes sign. A denominator that is exactly zero gives NaN, and `eval_error()` warns. In
+`reconstruct()` a NaN modeled signal of a used constraint (of any type) makes a function evaluation count as failed,
+and stops the process in a gradient evaluation; an unused constraint never enters the fit. Coefficients and
 electric fields for which the denominator vanishes identically are rejected in Python. The coefficients are defined in
 the frame above; any map from a device's orientation (directions of the plasma current and toroidal field, sign
 convention of the measured angle) is the caller's statement and belongs in the signs of the coefficients. The EFIT
@@ -82,11 +83,11 @@ form \f$ \tan\gamma = (A_1 B_Z + A_5 E_R)/(A_2 B_\phi + A_3 B_R + A_4 B_Z + A_6 
 
 ## Used flag
 Every constraint takes `use` (default `True`). An unused constraint is written with weight \f$ -1/\sigma \f$; the solver
-clips weights at zero, so the row is still evaluated (columns 2 and 3) with zero weighted error and does not enter the
-fit, and the file reads back with the flag and the error. A weight of zero reads back as unused without an error.
+clips weights at zero, so the row is still evaluated (columns 2 and 3) with zero weighted error, also where its
+modeled signal is not finite, and does not enter the fit; the file reads back with the flag and the error. A weight of zero reads back as unused without an error.
 An error, if given, must be positive and finite for every type; a constraint is made unused only with `use=False`.
-Unused rows still count in the statistics `reconstruct()` prints (number of constraints, RMS weighted error and the
-optional confidence estimate).
+Unused rows are left out of the maximum errors `reconstruct()` prints, but still count in its other statistics
+(number of constraints, RMS weighted error and the optional confidence estimate).
 
 ## Off-mesh sensors
 An evaluation point outside the mesh is moved to the nearest mesh boundary node, not to the nearest point of the
@@ -94,7 +95,7 @@ boundary, so the move can be much larger than the distance to the mesh: on the I
 boundary moves 0.13 m (the behavior of `reconstruct()` and `eval_error()` is unchanged). `setup_constraints()` reports
 such constraints in
 \ref OpenFUSIONToolkit.TokaMaker.reconstruction.reconstruction.projected "projected" (row, number of moved points and
-the largest distance moved) and prints a warning. Saddle loop legs off the mesh stop the evaluation with an error.
+the largest distance moved) and prints a warning. Saddle loop legs are treated the same way.
 
 ## Constraint file records
 Each record is a blank line, the type id, and the lines below (values separated by spaces; the last line holds the
@@ -107,7 +108,6 @@ earlier with 7 significant digits are read as before.
 | 1 | `R Z phi` / `n_R n_phi n_Z` / `value weight` |
 | 2, 8 | `value weight` |
 | 7, 9 | `R Z` / `value weight` (pressure at the magnetic axis for `R < 0`) |
-| 10 | `type psi_N` / `value weight` |
 | 11 | `R1 Z1` / `R2 Z2` / `width` / `value weight` |
 | 12, 15 | `coil index (1-based)` / `value weight` |
 | 13 | `R Z phi` / `c_0 ... c_8` / `E_R E_Z` / `quantity (1: tan gamma, 2: gamma)` / `value weight` |
