@@ -185,6 +185,7 @@ from typing import Any, Dict, Sequence
 import numpy as np
 
 from . import current_model as _cm
+from . import orientation as _ori
 from . import placement as _pl
 from . import pressure as _pressure
 from . import solver_rows as _rows
@@ -374,9 +375,26 @@ def fit_groups(ms, settings):
     return use, why
 
 
+def _score_map(fm):
+    """The orientation map of the forward model's solved frame for :func:`.score.score`
+    (:meth:`.forward.ForwardModel.score_map`; None, the identity, for Ip > 0 or a forward model without one)."""
+    get = getattr(fm, "score_map", None)
+    return None if get is None else get()
+
+
+def q_record(stats, orientation):
+    """``|q|`` on axis (q_0), at psi_N 0.95 and 0.9 of a solved state's statistics, with the helicity signs of the
+    discharge (:meth:`.orientation.Orientation.helicity`): the solver's q carries the sign of F0 in its own frame,
+    the record states magnitudes and the signs apart.  A record only."""
+    out = {k: (None if (stats or {}).get(k) is None else _ori.q_magnitude(stats[k])) for k in ("q_0", "q_95", "q_90")}
+    out["helicity"] = None if orientation is None else orientation.helicity()
+    out["note"] = "|q|; the direction of the field-line winding is in helicity"
+    return out
+
+
 def residual_vector(fm, ms, groups, settings, coil_roles):
     """Normalized residuals of the fit groups on the solver's current state, plus the score table."""
-    tab = score(fm.gs, ms, groups=groups)
+    tab = score(fm.gs, ms, groups=groups, orientation=_score_map(fm))
     parts, index = [], []
     for g in groups:
         r = np.asarray(tab.residual(g), dtype=float)
@@ -1030,6 +1048,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         rec["ip_fit"] = ip_record(center["all_tab"] if center is not None else None, ms,
                                   center["params"] if center is not None else _to_params(th, names, base),
                                   "ip_rel" in names)
+        rec["q"] = q_record(getattr(getattr(center["res"], "solve", None), "stats", None) if center is not None
+                            else None, getattr(fm, "orientation", None))
         rec["coil_residuals"] = coil_residual_record(center["all_tab"] if center is not None else None, ms, coil_roles)
         rec["correction_core_effect"] = _correction_effect_record(center, kin, src, cfg, settings)
         # the core treatment of the final center: core_relaxation, q_floor, whether the floor acted, the floor radius
@@ -1087,7 +1107,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         rp, lp = _prior_rows(theta, names, settings)
         full = np.concatenate((r, rp))
         all_groups = [g for g in ms.groups if g in settings.fit_groups]      # the scored set, in the set's order
-        all_tab = score(fm.gs, ms, groups=all_groups)
+        all_tab = score(fm.gs, ms, groups=all_groups, orientation=_score_map(fm))
         summ = headline_summary(all_tab, ms, coil_roles)
         summ_offset = flux_offset_record(all_tab)
         fit_chi = {g: float(np.sum(r[[i for i, (gg, _) in enumerate(idx) if gg == g]] ** 2)) for g in groups}
