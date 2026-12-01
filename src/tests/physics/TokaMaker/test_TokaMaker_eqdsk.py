@@ -244,7 +244,8 @@ def test_eqdsk_save_load_roundtrip(tmp_path):
 
 def test_eqdsk_write_exponent_range(tmp_path):
     '''write_geqdsk writes values below 1E-99 in magnitude as zero (as the Fortran writer does), so every field
-    keeps 16 characters and the file reads back; a value too large for the field raises ValueError'''
+    keeps 16 characters and the file reads back; a value too large for the field raises ValueError and leaves
+    the file system unchanged'''
     from OpenFUSIONToolkit.TokaMaker.eqdsk import read_geqdsk, write_geqdsk
     raw = dict(read_geqdsk(os.path.join(test_dir, 'ITER_test.eqdsk'))._raw)
     raw['PRES'] = np.array(raw['PRES'])
@@ -257,10 +258,19 @@ def test_eqdsk_write_exponent_range(tmp_path):
     # The other values are reproduced to the 10 significant digits of the field
     for key in ('FPOL', 'PRES', 'PSIRZ', 'QPSI'):
         assert np.allclose(raw[key], raw_rt[key], rtol=1e-9, atol=1e-99), key
+    # A value too large for the field raises before the file is opened: an existing file is left as it was and
+    # no new file is created
+    existing = tmp_path / 'existing.geqdsk'
+    write_geqdsk(raw, str(existing))
+    before = existing.read_bytes()
     raw['QPSI'] = np.array(raw['QPSI'])
-    raw['QPSI'][0] = 1.0E120
+    raw['QPSI'][-1] = 1.0E120
+    with pytest.raises(ValueError):
+        write_geqdsk(raw, str(existing))
+    assert existing.read_bytes() == before
     with pytest.raises(ValueError):
         write_geqdsk(raw, str(tmp_path / 'huge.geqdsk'))
+    assert not (tmp_path / 'huge.geqdsk').exists()
 
 
 def test_eqdsk_cocos_bytes_roundtrip():
