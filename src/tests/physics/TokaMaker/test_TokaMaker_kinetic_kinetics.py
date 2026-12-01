@@ -464,6 +464,17 @@ def test_shift_electrons_to_separatrix_te():
         KIN.shift_electrons_to_separatrix_te(x[::-1], ne, te)
 
 
+def test_absolute_thermal_pressure():
+    """One absolute value, independent of the code's constants: n_e = n_i = 1e20 m^-3, T_e = T_i = 1 keV, Z_eff = 1
+    (no impurity) gives p_e = p_i = 16.02 kPa, so p = 32.04 kPa."""
+    x = np.linspace(0.0, 1.0, 11)
+    one = np.ones_like(x)
+    k = KI.assemble_kinetic_inputs(x, 1.0e20 * one, 1.0e3 * one, 1.0e3 * one, zeff_candidates={"z": ("zeff", one)},
+                                   zeff_source="z", z_imp=6.0, coordinate="psi_n", n_fast="none", ti_coverage=TI_COV)
+    assert np.all(k.nimp == 0.0) and np.all(k.ni == 1.0e20)
+    np.testing.assert_allclose(k.thermal_pressure_at(psi_n=x), 32.04e3, rtol=3e-4)
+
+
 def test_zero_density_outside_the_plasma_with_an_impurity_density_is_refused():
     """A table padded with n_e = 0 beyond psi_N = 1 and an impurity-density candidate would give an infinite Z_eff and
     NaN densities there: refused at assembly with the place named, never stored."""
