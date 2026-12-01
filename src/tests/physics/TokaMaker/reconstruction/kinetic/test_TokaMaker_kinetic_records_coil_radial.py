@@ -167,3 +167,15 @@ def test_a_solver_with_its_print_setting_off_is_refused_by_name():
     fm.gs.settings.pm = True
     assert _solve(fm).status == "converged"
     assert "settings.pm" in FW.NO_SOLVER_HISTORY
+
+
+def test_a_new_anchor_target_clears_the_cached_inner_degrees_of_freedom():
+    """The inner degrees of freedom (the trace of the coil solve's hat matrix) include the isoflux rows of the anchor
+    target: setting a new target clears the cached value, so it is computed for the rows in use."""
+    fm = object.__new__(FW.ForwardModel)
+    fm.settings = FW.ForwardSettings()
+    fm.reference_boundary = np.column_stack((np.linspace(1.0, 2.0, 16), np.zeros(16)))
+    fm._iso = dict(points=fm.reference_boundary[::4].copy(), weight=1.0)
+    fm._inner_dof = dict(by_kind={}, cached=True)
+    fm.set_anchor_target(fm.reference_boundary + 0.01)
+    assert fm._inner_dof is None and np.allclose(fm._iso["points"], fm.reference_boundary[::4] + 0.01)

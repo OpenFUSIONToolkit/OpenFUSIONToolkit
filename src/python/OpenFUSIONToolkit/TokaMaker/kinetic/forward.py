@@ -1210,7 +1210,8 @@ class ForwardModel:
         fixed profiles), the full response is about 1 % below this vacuum trace.  The trace of ``H`` splits by row
         kind: ``flux_loop``, ``bpol_probe``, ``fitted_coil`` (data rows), ``isoflux`` and ``vsc_gauge`` (not
         data).  Returns ``{"by_kind", "n_rows", "rank", "n_unknowns", "condition", "method"}``, cached until the
-        rows are rebuilt (:meth:`reconfigure`); the solver's equilibrium is restored afterwards.  None in
+        rows change (:meth:`reconfigure`, or a new anchor target, :meth:`set_anchor_target`); the solver's
+        equilibrium is restored afterwards.  None in
         generation mode (no data rows)."""
         if self.ms is None:
             return None
@@ -1291,6 +1292,7 @@ class ForwardModel:
             raise ValueError(f"anchor target shape {b.shape}: expected {self.reference_boundary.shape}")
         self._anchor_polygon = b.copy()
         self._iso["points"] = b[::int(self.settings.isoflux_stride)].copy()
+        self._inner_dof = None          # the hat-matrix trace includes the isoflux rows: computed again on demand
 
     def boundary_crossings(self, points, span=(0.6, 1.4), n_scan=161, n_bisect=40):
         """Where the solved boundary (psi_N = 1) crosses the ray from the solved magnetic axis through each point:
