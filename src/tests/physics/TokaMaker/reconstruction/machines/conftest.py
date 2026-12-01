@@ -3,18 +3,18 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-# Shared paths of the machine-module tests: this folder (its helper module) and the TokaMaker test folder two levels
-# up (the kinetic test helpers and the DIII-D-like test mesh).
+# Shared paths of the machine-module tests: this folder (its helper module) and the kinetic test folder next to it
+# (the kinetic test helpers and the DIII-D-like test mesh).
 import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOKAMAKER_TESTS = os.path.dirname(os.path.dirname(HERE))
-for _p in (HERE, TOKAMAKER_TESTS):
+KINETIC_TESTS = os.path.join(os.path.dirname(HERE), "kinetic")
+for _p in (HERE, KINETIC_TESTS):
     if _p not in sys.path:
         sys.path.insert(0, _p)
-if not os.path.isfile(os.path.join(TOKAMAKER_TESTS, "kinetic_fit_testing.py")):
-    raise RuntimeError(f"machine-module tests: kinetic_fit_testing.py not found in {TOKAMAKER_TESTS}")
+if not os.path.isfile(os.path.join(KINETIC_TESTS, "kinetic_fit_testing.py")):
+    raise RuntimeError(f"machine-module tests: kinetic_fit_testing.py not found in {KINETIC_TESTS}")
 
 
 def pytest_configure(config):
