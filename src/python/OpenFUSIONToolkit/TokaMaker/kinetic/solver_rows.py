@@ -292,7 +292,7 @@ class _Rows:
 
 
 def _remove_dir(path, pid):
-    """Remove a constraint-file directory, in the process that made it only (not in a forked worker)."""
+    """Remove a constraint-file directory, in the process that made it only (not in a forked child process)."""
     if os.getpid() == pid:
         shutil.rmtree(path, True)
 

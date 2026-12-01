@@ -20,7 +20,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from OpenFUSIONToolkit.TokaMaker.kinetic import edge as EDGE
 from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
 from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
 from OpenFUSIONToolkit.TokaMaker.kinetic import kinetics as KI
@@ -124,7 +123,6 @@ def _stub_forward_model(text):
     fm.cut_cells = dict(in_effect=None, provided=False)
     fm.n_solves, fm.iteration_log, fm.history = 0, [], []
     fm.case_id = "stub"
-    fm.case = EDGE.EdgeTaperCase(case_id="stub")
     fm.ip_measured, fm.F0 = 1.0e6, 1.0
     fm.solver_build = dict(liboftpy_sha256="stub")
     return fm
@@ -144,8 +142,8 @@ def test_solve_without_solver_output_is_a_recorded_failure_not_a_key_error():
     assert len(att) == 1 and att[0]["error"] == FW.NO_SOLVER_HISTORY and att[0]["vsc_A"] is None
     assert att[0]["history_consistent"] is False and res.record["vsc_A"] is None
     pol = res.record["policy"]
-    assert pol["status"] == EDGE.STATUS_FAILED and pol["attempts"][0]["info"]["error"] == FW.NO_SOLVER_HISTORY
-    assert pol["attempts"][0]["detector"]["verdict"] == "insufficient_history" and pol["taper_applied"] is False
+    assert pol["status"] == "failed" and pol["attempts"][0]["info"]["error"] == FW.NO_SOLVER_HISTORY
+    assert pol["attempts"][0]["converged"] is False and pol["attempts"][0]["history"] == dict(n=0)
     assert "vsc_A" in FW.NO_SOLVER_HISTORY and "GFORTRAN_UNBUFFERED_PRECONNECTED" in FW.NO_SOLVER_HISTORY
     h = FW.parse_history("")
     assert h["n_blocks"] == 0 and h["vsc_A"] is None and h["o_point_tail"] == []
@@ -155,7 +153,7 @@ def test_solve_with_its_solver_output_is_accepted_with_the_vsc_current():
     """The same stub with the output captured (the control of the test above): accepted, the VSC current read."""
     text = "\n".join(["Starting non-linear GS solver", _line(1, -10.0), _line(2, -11.0), _line(3, -12.34), ""])
     res = _solve(_stub_forward_model(text))
-    assert res.status == EDGE.STATUS_CONVERGED and res.converged is True
+    assert res.status == "converged" and res.converged is True
     att = res.record["attempts"]
     assert att[0]["error"] is None and att[0]["history_consistent"] is True
     assert res.record["vsc_A"] == -12.34

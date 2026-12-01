@@ -23,13 +23,11 @@ Grad-Shafranov equation with
     every case tested), each with weight ``1/sigma`` of the measurement set;
   - flux loops in the ABSOLUTE gauge: ``target = measured + meta['absolute_offset']`` (the k-file
     ``SIREF`` route, :func:`.adapters.efit_kfile.flux_gauge`), from a MEASURED reference flux (a gauge
-    built from another fit's fitted reference is refused unless ``fitted_reference_gauge=True``); the
-    relative form as outer passes is ill-posed (the offset is almost unobservable in the coil fit;
+    built from another fit's fitted reference is refused); the relative form as outer passes is ill-posed (the offset is almost unobservable in the coil fit;
     measured).  Scoring stays in the measurement's own form; when the set asks for a fitted additive
     offset (``meta['flux_offset'] = 'fitted'``) it is fitted in the score (:func:`.score.score`), one
     per table, with the reference prior row;
-  - probes at their center points; with ``probe_in_solve="corrected_point"`` (default) the target
-    of each probe is shifted by ``b_point - b_length_averaged`` evaluated on the previous state, so
+  - probes at their center points; the target of each probe is shifted by ``b_point - b_length_averaged`` evaluated on the previous state, so
     that the in-solve objective equals the finite-length one used in scoring to first order (the
     correction is a lagged input and is iterated to consistency by the caller,
     :mod:`.current_model`);
@@ -51,10 +49,6 @@ Grad-Shafranov equation with
   only its part inside, so the discrete equations stay continuous when ``P'`` or the current is
   finite at the boundary.  A build without the setting solves as before (point test of each
   quadrature point), and every result records which of the two was in effect and the build;
-* the edge-P' taper (:func:`.edge.solve_with_edge_taper`) only when the caller asks for it
-  (:attr:`ForwardSettings.edge_taper`, default ``off``), with one :class:`.edge.EdgeTaperCase` per
-  forward model, so the taper is uniform within a case.  The taper changes the INPUT pressure
-  gradient in the outermost layer; it is a workaround for builds without the cut-cell setting;
 * OFT's default solver settings, never set: ``nl_tol``, ``urf``, ``maxits`` are read from the
   TokaMaker wrapper's Python-side settings (the values ``update_settings`` sends; the solver itself
   offers no getter) and recorded and compared with the defaults at every solve (record key ``G7``).
@@ -63,14 +57,8 @@ Grad-Shafranov equation with
   limit ``maxits``, and only as an explicit, recorded, non-default setting
   (:attr:`ForwardSettings.solver_maxits`, default None = OFT's own limit untouched): when given, it
   is set once in the wrapper's settings and sent to the solver, and ``G7`` compares with OFT's
-  defaults with that one value replaced; ``nl_tol`` is never set.  A second, independent exception is
-  the solver's under-relaxation factor ``urf`` (:attr:`ForwardSettings.solver_urf`, default None =
-  OFT's own value untouched), again only as an explicit, recorded, non-default setting: ``urf`` is
-  the weight of the PREVIOUS iterate in the solver's Picard update (``psi <- (1 - urf) psi_new +
-  urf psi_old``), so a larger value damps more.  The solver's convergence test is on the
-  Grad-Shafranov residual of the iterate, not on the change between iterates, and the warm
-  verification re-solve is unchanged, so the factor changes the path to a converged state, never
-  what "converged" means.  Every solve's iteration count is logged
+  defaults with that one value replaced; ``nl_tol`` and ``urf`` are never set.  Every solve's iteration count
+  is logged
   (:meth:`ForwardModel.iteration_record`);
 * continuation: a solve starts from the current state of the solver (``init="keep"``), from a
   saved state (:meth:`ForwardModel.snapshot`), or -- first solve of a case only -- from a supplied
@@ -85,7 +73,7 @@ Grad-Shafranov equation with
   alone.  l_i(1) is still computed and recorded (``l_i``), and the consistency loop's own state test
   still uses it;
 * the nonlinear-residual history of every solve is captured from the solver's own output
-  (file descriptor 1) and classified with :func:`.edge.classify_residual_history`.
+  (file descriptor 1) and recorded in summary (:func:`summarize_history`).
 
 Returns a :class:`SolveResult` with the status, the stats, the history and a complete settings
 record; :meth:`ForwardModel.settings_record` holds the case-level settings (rows, weights, roles).
@@ -118,7 +106,6 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from . import diagnostics as _diag
-from . import edge as _edge
 from . import pressure as _pressure
 
 # gfortran buffers unit 6 unless this is set before the OFT library loads; the residual history is
@@ -127,7 +114,7 @@ from . import pressure as _pressure
 # the variable must be set in the environment before OpenFUSIONToolkit is imported; without it the
 # capture is unreliable (outputs of several
 # solves arrive together): recorded in every settings record, and each solve's history is checked
-# against its iteration count (an inconsistent history is never passed to the cycle detector).
+# against its iteration count.
 HISTORY_CAPTURE_NOTE = ("OK: GFORTRAN_UNBUFFERED_PRECONNECTED set before OFT loaded"
                         if ("OpenFUSIONToolkit" not in sys.modules
                             or os.environ.get("GFORTRAN_UNBUFFERED_PRECONNECTED"))
@@ -184,23 +171,6 @@ SETTINGS_SOURCE_NOTE = ("the TokaMaker wrapper's Python-side settings (the value
                         "solver; the solver has no getter): in_effect / now = the wrapper's value, oft_default = "
                         "this instance's value at construction")
 _NOTICES = set()
-
-
-def check_solver_urf(value):
-    """:attr:`ForwardSettings.solver_urf` checked: None (OFT's own under-relaxation factor, never set) or a number
-    with 0 <= urf < 1 (the weight of the previous iterate in the solver's Picard update; a bool or a string is
-    refused).  Returns None or the float."""
-    if value is None:
-        return None
-    if isinstance(value, (bool, np.bool_, str, bytes)):
-        raise ValueError(f"solver_urf must be None or a number with 0 <= urf < 1, got {value!r}")
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"solver_urf must be None or a number with 0 <= urf < 1, got {value!r}") from None
-    if not np.isfinite(v) or not 0.0 <= v < 1.0:
-        raise ValueError(f"solver_urf must be None or a number with 0 <= urf < 1, got {value!r}")
-    return v
 
 
 #: Finite-element orders accepted by :attr:`ForwardSettings.fe_order` and the default.
@@ -335,29 +305,16 @@ class ForwardSettings:
     held_halfwidth_A: float = 1.0e-3            # hard bounds of "held" coils
     anchor_factor: float = ISOFLUX_WEIGHT_FACTOR   # isoflux weight = factor * 2 pi median(1/sigma_loop); interim
     isoflux_stride: int = 4
-    flux_gauge: str = "absolute"                # loops in the solve: "absolute" (SIREF route)
-    probe_in_solve: str = "corrected_point"     # or "point"
     probe_n_avg: int = _diag.PROBE_N_AVG_DEFAULT
     ip_target: str = "measured"                 # Ip target: the measured Ip of the set
     separatrix_pressure: str = _pressure.SEPARATRIX_PRESSURE_DEFAULT
     verify: bool = True
     nthreads: int = 1
     lcfs_cut_cells: str = LCFS_CUT_CELLS_DEFAULT   # LCFS_CUT_CELL_OPTIONS; "off" is a recorded opt-out
-    edge_taper: Any = field(default_factory=_edge.EdgeTaperSetting)   # default mode "off": an opt-in workaround
-    detector_version: str = _edge.DETECTOR_VERSION_DEFAULT   # "v2": corrected classification (non-default)
-    stall_policy: str = "report"                # "taper": treat a flat stall as taper-eligible (non-default)
-    fitted_reference_gauge: bool = False        # True: accept a gauge built from ANOTHER fit's fitted reference
-    #                                             (non-default; the default takes it from a measured reference)
     solver_maxits: Optional[int] = None         # None: OFT's own nonlinear iteration limit, never set (default);
     #                                             a whole number >= 1: that limit, sent once to the solver and used by
     #                                             every solve of this forward model -- an explicit, recorded,
     #                                             non-default setting; nl_tol, urf and every criterion are untouched
-    solver_urf: Optional[float] = None          # None: OFT's own under-relaxation factor, never set (default); a
-    #                                             number 0 <= urf < 1: that factor (the weight of the previous
-    #                                             iterate; larger damps more), sent once to the solver and used by
-    #                                             every solve of this forward model -- an explicit, recorded,
-    #                                             non-default setting; nl_tol and every criterion are untouched (left
-    #                                             out of as_dict when None, so the default record is unchanged)
     fe_order: int = FE_ORDER_DEFAULT            # Lagrange order of TokaMaker's finite elements (FE_ORDERS); 2 is the
     #                                             default; 3 or 4 is an opt-in: a finer representation of psi on the
     #                                             same mesh (about 1.8x / 2.8x the time of a consistent solve), see
@@ -365,11 +322,8 @@ class ForwardSettings:
 
     def as_dict(self):
         d = asdict(self)
-        if d.get("solver_urf") is None:
-            d.pop("solver_urf", None)
         if check_fe_order(d.get("fe_order")) == FE_ORDER_DEFAULT:
             d.pop("fe_order", None)          # the default leaves records as they were before the setting existed
-        d["edge_taper"] = self.edge_taper.as_dict()
         d["verify_criterion"] = dict(axis_m=VERIFY_AXIS_M, q0_li_ip_rel=VERIFY_REL, li=VERIFY_LI,
                                      rule="warm re-solve reproduces axis, q0, l_i ('iter' normalization, "
                                           "2 Bp_vol/((mu0 Ip)^2 R_axis)) and Ip")
@@ -466,6 +420,30 @@ def parse_history(text):
     return dict(ok=ok, reason=None if ok else "iteration counter not 1..n (lines lost or merged)",
                 residuals=res, n=len(res), o_point_tail=oz[-6:], n_blocks=len(blocks) - 1,
                 vsc_A=(vsc[-1] if ok else None))
+
+
+def summarize_history(residuals, n_tail=10):
+    """Small summary of a residual history (one norm per iteration) for the solve record."""
+    r = np.asarray(residuals, dtype=float).ravel()
+    if not r.size:
+        return dict(n=0)
+    t = r[-n_tail:]
+    return dict(n=int(r.size), first=float(r[0]), min=float(np.min(r)), last=float(r[-1]),
+                tail_min=float(np.min(t)), tail_max=float(np.max(t)),
+                n_increases=int(np.sum(np.diff(r) > 0)), tail=[float(v) for v in t])
+
+
+def _jsonable(o):
+    """``o`` with numpy scalars as Python numbers and non-finite floats as strings (record form)."""
+    if isinstance(o, dict):
+        return {str(k): _jsonable(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_jsonable(v) for v in o]
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    if isinstance(o, float) and not np.isfinite(o):
+        return str(o)
+    return o
 
 
 # ============================================================== forward model
@@ -658,8 +636,7 @@ def configure_cut_cells(gs, option, build):
         _notice_once("not_provided", f"TokaMaker.kinetic: this OpenFUSIONToolkit build ({build.get('liboftpy_path')}) "
                      f"has no {CUT_CELL_SETTING} setting; the forward solves run without the cut-cell quadrature at "
                      "the last closed flux surface (as before). Solves with a pressure gradient or current that is "
-                     "finite at the boundary may then cycle or stall; the edge taper (ForwardSettings.edge_taper) is "
-                     "the opt-in workaround for such a build.")
+                     "finite at the boundary may then cycle or stall.")
     elif not want:
         reason = "turned off by the option lcfs_cut_cells='off'"
         _notice_once("off", "TokaMaker.kinetic: lcfs_cut_cells='off': the forward solves run without the cut-cell "
@@ -686,7 +663,7 @@ class ForwardModel:
     measurements : MeasurementSet
         Needs ``flux_loop``, ``bpol_probe``, ``ip`` and ``pf_current`` groups for the magnetics
         rows; the flux-loop group must carry ``absolute_offset`` (and ``coils_form`` not
-        ``"undetermined"``) when ``settings.flux_gauge == "absolute"``.
+        ``"undetermined"``): the loops enter the solve in the absolute gauge.
     reference_boundary : array (n, 2)
         The anchor: (R, Z) points of a prior equilibrium's last closed surface.
     coil_roles : dict, optional
@@ -696,7 +673,7 @@ class ForwardModel:
     oft_env : OFT_env, optional
         An existing OFT environment (one per process); created with ``settings.nthreads`` if None.
     case_id : str
-        Label of the case (edge-taper case lock, records).
+        Label of the case (records).
     ip, generation_coil_reg : float, optional
         GENERATION MODE (``measurements=None``; synthetic truth states for closure tests): no
         magnetics or coil-measurement rows; the Ip target ``ip`` [A]; every coil regularized toward
@@ -724,17 +701,11 @@ class ForwardModel:
         import OpenFUSIONToolkit
         self.settings = settings or ForwardSettings()
         s = self.settings
-        if s.flux_gauge != "absolute":
-            raise ValueError("only flux_gauge='absolute' is implemented (the relative form as outer passes is "
-                             "ill-posed: the offset is almost unobservable in the coil fit)")
-        if s.probe_in_solve not in ("corrected_point", "point"):
-            raise ValueError("probe_in_solve must be 'corrected_point' or 'point'")
         if not s.vsc:
             raise ValueError("settings.vsc (coil -> VSC gain) must be given: it is device data")
         if s.lcfs_cut_cells not in LCFS_CUT_CELL_OPTIONS:
             raise ValueError(f"lcfs_cut_cells must be one of {LCFS_CUT_CELL_OPTIONS}")
         maxits = check_solver_maxits(s.solver_maxits)
-        urf = check_solver_urf(s.solver_urf)
         fe_order = check_fe_order(s.fe_order)
         self.solver_build = solver_build()
         if s.lcfs_cut_cells == "on" and not self.solver_build["provides_lcfs_cut_cells"]:
@@ -749,12 +720,10 @@ class ForwardModel:
         self.F0 = float(F0)
         self.defaults = self._read_settings()
         self.iteration_limit = self._configure_iteration_limit(maxits)
-        self.relaxation = self._configure_relaxation(urf)
         self.oft_path = os.path.dirname(os.path.abspath(OpenFUSIONToolkit.__file__))
         self.n_solves = 0
         self.iteration_log = []
         self.history = []
-        self.taper_restarts = []
         # the row set-up runs under the in-process speed options (``speed``; not given: the default SpeedSettings(),
         # as the fit entry point): the same rows bit for bit, the indexed point location instead of the
         # plain scan (:mod:`.speed`)
@@ -765,9 +734,8 @@ class ForwardModel:
 
     def reconfigure(self, measurements, reference_boundary, coil_roles=None, case_id="case", ip=None,
                     generation_coil_reg=None, reference_points=None):
-        """(Re)build the constraint rows and start a new edge-taper case on the same solver."""
+        """(Re)build the constraint rows on the same solver."""
         self.ms = measurements
-        self.case = _edge.EdgeTaperCase(case_id=case_id, setting=self.settings.edge_taper)
         self.case_id = case_id
         self.reference_points = dict(reference_points or {})
         self._inner_dof = None
@@ -827,29 +795,6 @@ class ForwardModel:
                     rule="explicit non-default setting ForwardSettings.solver_maxits: the nonlinear iteration limit "
                          "sent to the solver for every solve of this forward model; nl_tol and urf are OFT's")
 
-    def _configure_relaxation(self, urf):
-        """Apply :attr:`ForwardSettings.solver_urf` (already checked) once, after the iteration limit.  None: nothing
-        is set.  A number: ``urf`` only is set in the TokaMaker wrapper's Python-side settings and sent to the solver
-        (``update_settings``), the wrapper's value is re-read, and ``G7`` compares with OFT's defaults with that value
-        (and the iteration limit, when set) replaced; ``nl_tol`` stays OFT's.  Returns the record: ``setting``,
-        ``in_effect``, ``oft_default`` (:data:`SETTINGS_SOURCE_NOTE`)."""
-        oft = float(self.defaults["urf"])
-        if urf is None:
-            return dict(setting=None, in_effect=oft, oft_default=oft, values_source=SETTINGS_SOURCE_NOTE,
-                        rule="OFT's own under-relaxation factor (never set)")
-        self.gs.settings.urf = float(urf)
-        self.gs.update_settings()
-        self.expected_settings = dict(self.expected_settings, urf=float(urf))
-        now = self._read_settings()
-        if now != self.expected_settings:
-            raise RuntimeError(f"solver settings after setting urf = {urf}: {now}; expected {self.expected_settings}")
-        return dict(setting=float(urf), in_effect=float(now["urf"]), oft_default=oft,
-                    values_source=SETTINGS_SOURCE_NOTE,
-                    rule="explicit non-default setting ForwardSettings.solver_urf: the weight of the previous iterate "
-                         "in the solver's Picard update (larger damps more), sent to the solver for every solve of "
-                         "this forward model; nl_tol and the convergence test (on the Grad-Shafranov residual) are "
-                         "OFT's; the warm verification re-solve is unchanged")
-
     def _log_iterations(self, label, its, kind, at_limit):
         """One entry of :attr:`iteration_log` per solver call counted in :attr:`n_solves`."""
         self.iteration_log.append(dict(label=str(label), its=None if its is None else int(its), kind=kind,
@@ -886,11 +831,10 @@ class ForwardModel:
         # ---- flux loops
         fl = ms.groups["flux_loop"]
         conv = fl.meta.get("reference_convention")
-        if conv == "fitted" and not s.fitted_reference_gauge:
+        if conv == "fitted":
             raise ValueError("the flux-loop gauge was built from a FITTED reference (another fit's solution); the "
                              "forward solve takes its gauge from the measured reference -- pass the measured "
-                             "reference flux (reference_convention='measured'), or set "
-                             "ForwardSettings(fitted_reference_gauge=True) (recorded)")
+                             "reference flux (reference_convention='measured')")
         vfl = np.asarray(fl.valid, bool) & np.isfinite(fl.measured) & np.isfinite(fl.sigma) & (fl.sigma > 0)
         loc_fl = np.column_stack((fl.geometry["r"], fl.geometry["z"]))
         on = _diag.on_mesh(gs, loc_fl)
@@ -900,7 +844,8 @@ class ForwardModel:
         off_abs = fl.meta.get("absolute_offset")
         if off_abs is None or form == "undetermined":
             raise ValueError("flux-loop group has no absolute gauge (meta 'absolute_offset' / 'coils_form'); "
-                             "an absolute flux reference (k-file SIREF) is required by flux_gauge='absolute'")
+                             "an absolute flux reference (k-file SIREF) is required: the loops enter the solve in the "
+                             "absolute gauge")
         tgt_imas = np.asarray(fl.measured, float) + float(off_abs)
         self._fl = dict(mask=vfl, loc=loc_fl[vfl], target=-tgt_imas[vfl],
                         weight=1.0 / np.asarray(fl.sigma, float)[vfl])
@@ -937,7 +882,7 @@ class ForwardModel:
                            geometry={k: np.asarray(v)[vpr] for k, v in pr.geometry.items()})
         rec["probes"] = dict(n_rows=int(vpr.sum()), n_off_mesh_excluded=int(excl.sum()),
                              n_segment_off_mesh_excluded=int(seg_bad.sum()),
-                             in_solve=(s.probe_in_solve if has_len else "point (no lengths in the geometry)"),
+                             in_solve=("corrected_point" if has_len else "point (no lengths in the geometry)"),
                              weight="1/sigma of the measurement set", sigma_model=pr.meta.get("sigma_model"))
         # ---- coils
         pf = ms.groups.get("pf_current")
@@ -997,30 +942,19 @@ class ForwardModel:
 
     def settings_record(self):
         """Case-level settings: OFT build and defaults, the cut-cell setting, every row and weight, coil roles,
-        anchor, edge taper."""
+        anchor."""
         return dict(settings=self.settings.as_dict(), oft_python=self.oft_path, oft_defaults=self.defaults,
                     oft_settings_now=self._read_settings(), oft_settings_expected=dict(self.expected_settings),
                     F0=self.F0, rows=self.rows_record,
-                    solver=self.solver_record(),
-                    edge_taper_case=self.case.as_dict(), n_solves=self.n_solves,
-                    history_capture=HISTORY_CAPTURE_NOTE, taper_restarts=list(self.taper_restarts))
+                    solver=self.solver_record(), n_solves=self.n_solves,
+                    history_capture=HISTORY_CAPTURE_NOTE)
 
     def solver_record(self):
         """The solver build (:func:`solver_build`), the cut-cell setting (option, provided, value in effect, read
-        back now) and the edge-taper setting (mode and parameters): recorded with every solve, fit and series."""
+        back now) and the iteration limit: recorded with every solve and fit."""
         return dict(build=_copy_build(self.solver_build),
                     lcfs_cut_cells=dict(self.cut_cells, now=read_cut_cells(self.gs)),
-                    edge_taper=self.settings.edge_taper.as_dict(),
-                    iteration_limit=dict(self.iteration_limit, now=int(self.gs.settings.maxits)),
-                    **self._relaxation_record())
-
-    def _relaxation_record(self):
-        """``relaxation`` of :meth:`solver_record` only when :attr:`ForwardSettings.solver_urf` is set (the default
-        record is unchanged)."""
-        rel = getattr(self, "relaxation", None)
-        if not rel or rel.get("setting") is None:
-            return {}
-        return dict(relaxation=dict(rel, now=float(self.gs.settings.urf)))
+                    iteration_limit=dict(self.iteration_limit, now=int(self.gs.settings.maxits)))
 
     def coil_current_record(self, solve=None):
         """RECORD that steers nothing: the coil currents of the solver's present state and the vertical-stability
@@ -1049,16 +983,6 @@ class ForwardModel:
                         rule="total = own + gain x VSC current (get_coil_currents returns the totals)")
         except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
             return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
-
-    def lock_tapered(self, reason):
-        """Lock this case's edge taper ON (the ``auto`` policy after a detected limit cycle, applied to
-        the WHOLE reconstruction so that the case stays uniform): every later solve is tapered."""
-        if self.case.setting.mode is not _edge.EdgeTaperMode.AUTO:
-            raise RuntimeError("lock_tapered applies only to the 'auto' edge-taper mode")
-        self.case.locked = True
-        self.case.spec = self.case.setting.spec
-        self.case.decided_by = str(reason)
-        self.taper_restarts.append(str(reason))
 
     def set_F0(self, F0):
         """Vacuum ``R0 B_phi`` [T m] for the following solves (a time series: each slice's own
@@ -1092,8 +1016,7 @@ class ForwardModel:
             gs.set_psi_constraints(None, None)
         p = self._probe
         if p["n"]:
-            tgt = p["measured"] + (self.probe_correction if self.settings.probe_in_solve == "corrected_point"
-                                   and p["has_length"] else 0.0)
+            tgt = p["measured"] + (self.probe_correction if p["has_length"] else 0.0)
             gs.set_mirnov_constraints(np.ascontiguousarray(p["loc"]), np.ascontiguousarray(p["norm"]),
                                       np.ascontiguousarray(tgt), weights=np.ascontiguousarray(p["weight"]))
         else:
@@ -1107,7 +1030,7 @@ class ForwardModel:
         """``b_point - b_length_averaged`` on the current state (lagged input of the next solve).
         Returns the change relative to the probe sigma (max over probes)."""
         p = self._probe
-        if not (p["n"] and p["has_length"] and self.settings.probe_in_solve == "corrected_point"):
+        if not (p["n"] and p["has_length"]):
             return 0.0
         point = _diag.bpol_probe(self.gs, p["geometry"], model="point").value
         avg = _diag.bpol_probe(self.gs, p["geometry"], model="finite_length", n_avg=self.settings.probe_n_avg).value
@@ -1119,17 +1042,18 @@ class ForwardModel:
         return change
 
     # ---------------------------------------------------------------- one solve
-    def solve(self, jphi, pressure, ip=None, init="keep", label="solve", lock_case=True):
-        """One anchored solve under the edge-taper policy, then the verified-convergence check.
+    def solve(self, jphi, pressure, ip=None, init="keep", label="solve"):
+        """One anchored solve, then the verified-convergence check.
 
         ``jphi`` = ``(x, <j_phi>)`` [A/m^2] and ``pressure`` = ``(x, p_full)`` [Pa] on knots from
         psi_N = 0 to 1 (the same or different knots); ``ip`` [A] defaults to the measured Ip.
         ``init``: ``"keep"`` (continue from the solver's state), a snapshot, or an array of psi
-        on the mesh nodes.  ``lock_case=False`` runs the edge-taper policy WITHOUT the case lock
-        (only for a starting-state solve with other profiles, which must not decide the case's
-        taper).  Returns a :class:`SolveResult`; a failed solve leaves the solver in its
-        failed state (the caller restores a snapshot).  An attempt whose captured output holds no
+        on the mesh nodes.  Returns a :class:`SolveResult`; a failed solve leaves the solver in its
+        failed state (the caller restores a snapshot).  A solve whose captured output holds no
         solver block (buffered Fortran output) is not converged, with the error :data:`NO_SOLVER_HISTORY`.
+        The record holds the solver call (``attempts``, one entry) and, under ``policy``, its outcome
+        (``status`` ``"converged"`` or ``"failed"``, the call with its residual-history summary) and the
+        verification.
         """
         t_all = time.perf_counter()
         s, gs = self.settings, self.gs
@@ -1154,72 +1078,53 @@ class ForwardModel:
             self.restore(init)
             start = self.snapshot()
         attempts = []
-        last_stats = [None]      # the stats of the latest attempt's state (the state the policy leaves)
-
-        def one(taper):
-            self.restore(start)
-            if taper is None:
-                x_, y_, pax, trec = xp, base["pprime"], base["pax"], None
-            else:
-                x_, y_, pax, trec = _pressure.solver_inputs_with_taper(
-                    xp, pp, base["pprime"], 1.0, taper, separatrix_pressure=s.separatrix_pressure)
-            gs.set_targets(Ip=ipv, pax=float(pax))
-            gs.set_profiles(ffp_prof={"type": "jphi-linterp", "x": xj, "y": yj}, foffset=self.F0,
-                            pp_prof={"type": "linterp", "x": np.asarray(x_, float), "y": np.asarray(y_, float)})
-            self._apply_rows()
-            now = self._read_settings()
-            cut_now = read_cut_cells(gs)
-            t0 = time.perf_counter()
-            err, its = None, None
-            with FortranStdout() as cap:
-                try:
-                    res = gs.solve(return_its=True)
-                    its = int(res[1]) if isinstance(res, tuple) else None
-                except Exception as exc:  # noqa: BLE001
-                    err = f"{type(exc).__name__}: {exc}"
-            self.n_solves += 1
-            h = parse_history(cap.text)
-            at_limit = err is not None and ("maxits" in err.lower() or "iteration" in err.lower())
-            expect = its if err is None else (now["maxits"] if at_limit else None)
-            consistent = bool(h["ok"] and (expect is None or h["n"] == expect))
-            if err is None and not h["n_blocks"]:
-                # the solver returned but its printed output carries no solver block (buffered unit 6): no residual
-                # history and no VSC current, so a recorded failure of this solve, never a guessed value
-                err = NO_SOLVER_HISTORY
-            self._log_iterations(label + ("" if taper is None else ":tapered"),
-                                 its if its is not None else (h["n"] if consistent else None), "solve", at_limit)
-            info = dict(error=err, its=its, wall_s=round(time.perf_counter() - t0, 4), settings_at_solve=now,
-                        G7=("PASS" if now == self.expected_settings else "FAIL"),
-                        lcfs_cut_cells_at_solve=cut_now,
-                        lcfs_cut_cells_check=("PASS" if cut_now == self.cut_cells["in_effect"] else "FAIL"),
-                        history=_edge.summarize_history(h["residuals"]), history_consistent=consistent,
-                        vsc_A=h["vsc_A"],
-                        taper=None if trec is None else dict(pax_ratio=trec["taper"].get("pax_ratio"),
-                                                             variant=trec["taper_variant"]))
-            st_now = _stats(gs)
-            last_stats[0] = st_now
-            info.update(st_now)
-            if err is not None or not consistent:
-                # solver output kept for diagnosis (warnings, the iteration lines)
-                info["output_tail"] = cap.text[-3000:]
-                info["n_surface_warnings"] = cap.text.count("flux-surface evaluation failed")
-            attempts.append(info)
-            self.history.append(dict(label=label + ("" if taper is None else ":tapered"),
-                                     residuals=list(h["residuals"])))
-            return _edge.SolveAttempt(converged=err is None, residuals=(h["residuals"] if consistent else []),
-                                      payload=None, info=info)
-
-        out = _edge.solve_with_edge_taper(one, setting=None if lock_case else s.edge_taper,
-                                          case=self.case if lock_case else None,
-                                          label=f"{self.case_id}:{label}", tol=self.defaults["nl_tol"],
-                                          detector_kw=dict(version=s.detector_version),
-                                          stall_policy=s.stall_policy)
-        pol = out.record
-        flag = pol["status"] != _edge.STATUS_FAILED
-        if flag and SPEED_OPTIONS["reuse_stats"] and last_stats[0] is not None:
-            # opt-in: the solver still holds the state of the latest attempt, whose stats were just evaluated; they are
+        self.restore(start)
+        gs.set_targets(Ip=ipv, pax=float(base["pax"]))
+        gs.set_profiles(ffp_prof={"type": "jphi-linterp", "x": xj, "y": yj}, foffset=self.F0,
+                        pp_prof={"type": "linterp", "x": np.asarray(xp, float), "y": np.asarray(base["pprime"], float)})
+        self._apply_rows()
+        now = self._read_settings()
+        cut_now = read_cut_cells(gs)
+        t0 = time.perf_counter()
+        err, its = None, None
+        with FortranStdout() as cap:
+            try:
+                res = gs.solve(return_its=True)
+                its = int(res[1]) if isinstance(res, tuple) else None
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+        self.n_solves += 1
+        h = parse_history(cap.text)
+        at_limit = err is not None and ("maxits" in err.lower() or "iteration" in err.lower())
+        expect = its if err is None else (now["maxits"] if at_limit else None)
+        consistent = bool(h["ok"] and (expect is None or h["n"] == expect))
+        if err is None and not h["n_blocks"]:
+            # the solver returned but its printed output carries no solver block (buffered unit 6): no residual
+            # history and no VSC current, so a recorded failure of this solve, never a guessed value
+            err = NO_SOLVER_HISTORY
+        self._log_iterations(label, its if its is not None else (h["n"] if consistent else None), "solve", at_limit)
+        info = dict(error=err, its=its, wall_s=round(time.perf_counter() - t0, 4), settings_at_solve=now,
+                    G7=("PASS" if now == self.expected_settings else "FAIL"),
+                    lcfs_cut_cells_at_solve=cut_now,
+                    lcfs_cut_cells_check=("PASS" if cut_now == self.cut_cells["in_effect"] else "FAIL"),
+                    history=summarize_history(h["residuals"]), history_consistent=consistent,
+                    vsc_A=h["vsc_A"])
+        st_now = _stats(gs)
+        info.update(st_now)
+        if err is not None or not consistent:
+            # solver output kept for diagnosis (warnings, the iteration lines)
+            info["output_tail"] = cap.text[-3000:]
+            info["n_surface_warnings"] = cap.text.count("flux-surface evaluation failed")
+        attempts.append(info)
+        self.history.append(dict(label=label, residuals=list(h["residuals"])))
+        flag = err is None
+        pol = _jsonable(dict(status="converged" if flag else "failed",
+                             attempts=[dict(converged=flag, info=_jsonable(info),
+                                            history=summarize_history(h["residuals"] if consistent else []))]))
+        if flag and SPEED_OPTIONS["reuse_stats"]:
+            # reuse_stats: the solver still holds the state of this call, whose stats were just evaluated; they are
             # reused (the same evaluation of the same state) instead of evaluated a second time
-            stats = dict(last_stats[0])
+            stats = dict(st_now)
         else:
             stats = _stats(gs) if flag else {}
         ver = None
@@ -1246,17 +1151,11 @@ class ForwardModel:
             pol["verification"] = v
         converged = bool(flag and (ver is not False))
         status = pol["status"] if converged else ("failed_verification" if flag else "failed")
-        cycle_locked = bool(not flag and (pol.get("case_lock") or {}).get("locked") is False and any(
-            (a.get("detector") or {}).get("verdict") == "limit_cycle" for a in pol["attempts"]))
-        if cycle_locked:
-            status = "failed_limit_cycle_untapered_lock"
         rec = dict(label=label, status=status, policy=pol, attempts=attempts,
                    ffp_scale_solver=None, pax=base["pax"], p_sep=base["p_sep"], ip_target=ipv,
                    solver=dict(lcfs_cut_cells=read_cut_cells(gs), provides_lcfs_cut_cells=self.cut_cells["provided"],
                                lcfs_cut_cells_option=s.lcfs_cut_cells,
-                               liboftpy_sha256=self.solver_build["liboftpy_sha256"],
-                               edge_taper_mode=s.edge_taper.mode.value,
-                               edge_taper_case_locked=self.case.locked if lock_case else None))
+                               liboftpy_sha256=self.solver_build["liboftpy_sha256"]))
         try:
             if converged:
                 rec["ffp_scale_solver"] = float(gs.ffp_scale)

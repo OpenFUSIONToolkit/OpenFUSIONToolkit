@@ -86,18 +86,6 @@ def lmode_boundary(n=128):
     return sp(np.linspace(th[0], th[0] + 2 * np.pi, n, endpoint=False))
 
 
-def edge_remedy_for_this_build():
-    """``ForwardSettings`` keywords for a solve whose pressure gradient is finite at the boundary, chosen for the
-    solver build that is loaded: none on a build with the cut-cell setting (the forward model turns it on by
-    default, no taper), else the explicit edge taper ``on`` (the workaround for a build without it).  The one place
-    where a test selects between the two.  Returns ``(label, keywords)``."""
-    from OpenFUSIONToolkit.TokaMaker.kinetic import edge as E
-    from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
-    if FW.solver_build()["provides_lcfs_cut_cells"]:
-        return "cut_cells", {}
-    return "taper_on", dict(edge_taper=E.EdgeTaperSetting("on"))
-
-
 def _setup(**forward_kw):
     """The in-code synthetic case in generation mode; ``forward_kw`` are extra ``ForwardSettings`` keywords (none
     by default).  Returns ``(fm, kin, src, cfg, init, ip)``."""

@@ -45,7 +45,7 @@ class FakeFM:
         self.gs = None
         self.n_solves = 0
 
-    def solve(self, j, p, ip, init="keep", label="", lock_case=True):
+    def solve(self, j, p, ip, init="keep", label=""):
         self.state = np.asarray(j[1], float).copy()
         self.inputs.append(self.state.copy())
         self.n_solves += 1

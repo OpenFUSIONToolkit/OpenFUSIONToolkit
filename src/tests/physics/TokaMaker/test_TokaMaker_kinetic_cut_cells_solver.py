@@ -3,8 +3,8 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""Live-solver checks of the cut-cell setting and the opt-in taper (``pytest -m solver``), on whichever solver
-build is loaded (with or without the setting).
+"""Live-solver checks of the cut-cell setting (``pytest -m solver``), on whichever solver build is loaded (with or
+without the setting).
 
 Public synthetic fixture only (``kinetic_fit_testing``), generation-mode forward solves with the g-file current
 and a pressure whose gradient is finite at the boundary: ``p = p_gfile + c p_gfile(0) (1 - psi_N)`` with
@@ -12,14 +12,11 @@ and a pressure whose gradient is finite at the boundary: ``p = p_gfile + c p_gfi
 
 (a) the setting is detected and recorded: on a build that provides it the forward model turns it on by default
     (value in effect True, read back before every solve); without it the value is None and nothing is set;
-(b) the edge gradient case converges with the remedy :func:`kinetic_fit_testing.edge_remedy_for_this_build` selects:
-    on a build with the setting WITHOUT any taper (status ``converged``, no taper applied); on a build without it
-    with the explicit taper (status ``converged_with_edge_taper``).  The untapered outcome on a build without the
-    setting is recorded, not asserted;
+(b) with the default forward settings, the edge gradient case converges on a build with the setting (status
+    ``converged``); on a build without it the outcome is recorded, not asserted;
 (c) the off-switch ``lcfs_cut_cells="off"``: the value in effect is False on a build with the setting (None
     without), recorded in the settings record and in each solve record, and the control case still converges;
-(d) the taper is off unless requested: the default forward settings never taper;
-(e) ``q_90`` is q on the psi_N = 0.9 surface: on the converged control state it equals the package's q routine
+(d) ``q_90`` is q on the psi_N = 0.9 surface: on the converged control state it equals the package's q routine
     (TokaMaker ``get_q``) at psi_N 0.9 to round-off, differs from q at psi_N 0.1 and 0.95, lies between ``q_0``
     and ``q_95``, and ``get_q`` at psi_N 0.95 reproduces ``q_95`` to 1e-3 (relative; same trace, sign and
     convention).
@@ -50,20 +47,16 @@ def _solve(fm, init, ip, c, label):
     xj, jj, pg = init
     r = fm.solve((xj, jj), (xj, pg + c * pg[0] * (1.0 - xj)), ip=ip, init=fm._snap0, label=label)
     att = r.record["policy"]["attempts"]
-    return dict(status=r.status, converged=r.converged, taper_applied=r.record["policy"]["taper_applied"],
+    return dict(status=r.status, converged=r.converged,
                 solver=r.record["solver"], cut_at_solve=[a["info"].get("lcfs_cut_cells_at_solve") for a in att],
                 cut_check=[a["info"].get("lcfs_cut_cells_check") for a in att],
-                verdicts=[(a.get("detector") or {}).get("verdict") for a in att],
                 q_90=r.stats.get("q_90"), q_95=r.stats.get("q_95"), q_0=r.stats.get("q_0"))
 
 
 def child(out, kind):
     from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
     rec = dict(kind=kind, build=FW.solver_build())
-    if kind == "remedy":
-        label, kw = _base.edge_remedy_for_this_build()
-        rec["remedy"] = label
-    elif kind == "default":
+    if kind == "default":
         kw = {}
     else:
         kw = dict(lcfs_cut_cells="off")
@@ -97,11 +90,6 @@ def _run(tmp_path_factory, kind):
 
 
 @pytest.fixture(scope="module")
-def remedy(tmp_path_factory):
-    return _run(tmp_path_factory, "remedy")
-
-
-@pytest.fixture(scope="module")
 def default(tmp_path_factory):
     return _run(tmp_path_factory, "default")
 
@@ -123,25 +111,11 @@ def test_setting_detected_and_recorded(default):
     assert np.isfinite(e["q_90"]) if e["converged"] else True
 
 
-def test_edge_gradient_case_converges_with_this_builds_remedy(remedy):
-    e = remedy["edge"]
-    if remedy["build"]["provides_lcfs_cut_cells"]:
-        assert remedy["remedy"] == "cut_cells"
-        assert e["status"] == "converged" and not e["taper_applied"], e
-        assert e["solver"]["lcfs_cut_cells"] is True and e["solver"]["edge_taper_mode"] == "off"
-    else:
-        assert remedy["remedy"] == "taper_on"
-        assert e["status"] == "converged_with_edge_taper" and e["taper_applied"], e
-        assert e["solver"]["lcfs_cut_cells"] is None and e["solver"]["edge_taper_mode"] == "on"
-    assert np.isfinite(e["q_90"]) and np.isfinite(e["q_95"])
-
-
-def test_taper_off_unless_requested(default):
-    assert default["forward_settings"]["edge_taper"]["mode"] == "off"
-    assert not default["edge"]["taper_applied"] and default["edge"]["solver"]["edge_taper_mode"] == "off"
+def test_edge_gradient_case_with_the_default_settings(default):
     if default["build"]["provides_lcfs_cut_cells"]:
-        # a build with the setting needs no taper for this case
+        # a build with the setting solves this case with the default forward settings
         assert default["edge"]["status"] == "converged", default["edge"]
+        assert np.isfinite(default["edge"]["q_90"]) and np.isfinite(default["edge"]["q_95"])
 
 
 def test_off_switch(off):

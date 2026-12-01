@@ -37,7 +37,7 @@ class FakeFM:
         self.gs = SimpleNamespace(fm=self)
         self.n_solves = 0
 
-    def solve(self, j, p, ip, init="keep", label="", lock_case=True):
+    def solve(self, j, p, ip, init="keep", label=""):
         self.state = 0.5 * (self.state + np.asarray(j[1], float))
         self.n_solves += 1
         return SimpleNamespace(converged=True, status="converged", record={"attempts": [{"its": 1}]}, wall_s=0.0,

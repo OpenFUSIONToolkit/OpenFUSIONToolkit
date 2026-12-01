@@ -3,29 +3,26 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""The solver's cut-cell setting and the opt-in edge taper, without a solve.
+"""The solver's cut-cell setting, without a solve.
 
 * :func:`OpenFUSIONToolkit.TokaMaker.kinetic.forward.configure_cut_cells` on stand-ins of TokaMaker's settings object (which, like
   TokaMaker's, refuses a new attribute after construction): detection without assigning on a build that lacks the
   setting, the default (on when provided), the recorded off-switch, ``on`` refused on a build without it, the
   one-time message, and the record;
 * :func:`OpenFUSIONToolkit.TokaMaker.kinetic.forward.solver_build` on the OpenFUSIONToolkit build that is installed (patched or not):
-  the record and its refusal of a Python package and a library from different builds;
-* the edge taper: off by default everywhere, applied only on request, and the request recorded with its parameters.
+  the record and its refusal of a Python package and a library from different builds.
 """
 import hashlib
 import os
 import sys
 import warnings
 
-import numpy as np
 import pytest
 
 _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
-from OpenFUSIONToolkit.TokaMaker.kinetic import edge as E  # noqa: E402
 from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW  # noqa: E402
 
 
@@ -182,49 +179,3 @@ def test_solver_build_refuses_a_python_package_and_library_of_different_builds(m
     with pytest.raises(RuntimeError, match="must come from one build"):
         FW.solver_build()
     monkeypatch.setattr(FW, "_BUILD_CACHE", {})
-
-
-# ------------------------------------------------------------------ edge taper: off by default, opt-in recorded
-CYCLE = list(np.tile([1.15e-5, 3.84e-5, 3.39e-5], 14)[:40])
-CONV = list(np.geomspace(1e-2, 5e-7, 12))
-
-
-class _Solve:
-    def __init__(self, untapered, tapered):
-        self.out = {False: untapered, True: tapered}
-        self.calls = []
-
-    def __call__(self, taper):
-        self.calls.append(taper)
-        conv, hist = self.out[taper is not None]
-        return E.SolveAttempt(converged=conv, residuals=hist)
-
-
-def test_edge_taper_is_off_by_default_everywhere():
-    assert E.EdgeTaperSetting().mode is E.EdgeTaperMode.OFF
-    assert FW.ForwardSettings().edge_taper.mode is E.EdgeTaperMode.OFF
-    assert FW.ForwardSettings().as_dict()["edge_taper"]["mode"] == "off"
-    assert E.EdgeTaperCase("c").setting.mode is E.EdgeTaperMode.OFF
-    # a solve in a limit cycle is reported failed, NOT tapered, unless the caller asked for the taper
-    f = _Solve((False, CYCLE), (True, CONV))
-    o = E.solve_with_edge_taper(f)
-    assert f.calls == [None] and o.record["mode"] == "off" and not o.record["taper_applied"]
-    assert o.record["status"] == E.STATUS_FAILED and "mode off" in o.record["reason"]
-    case = E.EdgeTaperCase("c")
-    o = E.solve_with_edge_taper(_Solve((False, CYCLE), (True, CONV)), case=case, label="reference")
-    assert not o.record["taper_applied"] and case.locked is None
-
-
-@pytest.mark.parametrize("mode", ["on", "auto"])
-def test_explicit_taper_request_is_applied_and_recorded_with_its_parameters(mode):
-    spec = E.EdgeTaperSpec(variant="pressure_conserving", start=0.996, band_width=0.015)
-    setting = E.EdgeTaperSetting(mode, spec)
-    fs = FW.ForwardSettings(vsc={"A": 1.0}, edge_taper=setting)
-    d = fs.as_dict()["edge_taper"]
-    assert d["mode"] == mode and d["variant"] == "pressure_conserving" and d["start"] == 0.996
-    assert d["band_width"] == 0.015
-    f = _Solve((False, CYCLE), (True, CONV))
-    o = E.solve_with_edge_taper(f, setting)
-    assert o.record["taper_applied"] and o.record["status"] == E.STATUS_CONVERGED_TAPER
-    assert o.record["setting"] == setting.as_dict() and o.record["mode"] == mode
-    assert f.calls[-1] == spec and (len(f.calls) == 1 if mode == "on" else f.calls[0] is None)

@@ -54,7 +54,7 @@ class LoopFM:
         self.fail_moved = fail_moved
         self.last_assembled = None
 
-    def solve(self, j, p, ip, init="keep", label="", lock_case=True):
+    def solve(self, j, p, ip, init="keep", label=""):
         x = np.asarray(j[1], float).copy()
         self.n_solves += 1
         if self.fail_moved and self.last_assembled is not None and not np.array_equal(x, self.last_assembled):

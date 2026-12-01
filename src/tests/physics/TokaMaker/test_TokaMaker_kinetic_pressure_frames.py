@@ -17,7 +17,6 @@ _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
-from OpenFUSIONToolkit.TokaMaker.kinetic import edge as E  # noqa: E402
 from OpenFUSIONToolkit.TokaMaker.kinetic import pressure as P  # noqa: E402
 from OpenFUSIONToolkit.TokaMaker.kinetic.score import SCORED_GROUPS  # noqa: E402
 
@@ -75,25 +74,6 @@ def test_pressure_frames_formulas():
     assert z["factor"] == 1.0 and z["full"] == z["solver"]
     with pytest.raises(ValueError):
         P.pressure_frames(dict(vol=1.0, W_MHD=0.0), 1.0)
-
-
-@pytest.mark.parametrize("variant,kw", [("edge_pinned", {}), ("last_node", {}),
-                                        ("pressure_conserving", {"band_width": 0.02})])
-def test_taper_with_nonzero_p_sep(variant, kw):
-    x, p, pp, s = _profile(n=257)
-    p_sep = p[-1]
-    spec = E.EdgeTaperSpec(variant=variant, **kw)
-    xt, ppt, pax, rec = P.solver_inputs_with_taper(x, p, pp, s, spec)
-    assert rec["p_sep"] == p_sep and rec["p_sep_after_taper"] == p_sep and rec["taper_variant"] == variant
-    t = rec["taper"]
-    assert pax == pytest.approx(rec["pax_untapered"] * t["pax_ratio"], rel=1e-15)
-    if variant == "pressure_conserving":
-        assert abs(t["dp_inside"]) < 1e-6 * p[0] and pax == pytest.approx(1.0e5, rel=1e-12)
-    else:
-        # full-frame interior drops by one constant; p_sep unchanged
-        assert t["dp_inside"] < 0 and pax < 1.0e5
-        assert t["dp_inside"] == pytest.approx(-(1.0e5 - pax), rel=1e-9)
-    assert rec["frames"]["pax"] == "solver" and rec["frames"]["p_sep"] == "full"
 
 
 def test_nothing_scored_is_pressure_like():
