@@ -758,8 +758,12 @@ def _same_returned_fit(a, b):
     assert repr(ka["steps"]) == repr(kb["steps"]) and ka["stop"] == kb["stop"] and ka["n_moves_kept"] == kb["n_moves_kept"]
     assert repr(ra.record["final_jacobian"]) == repr(rb.record["final_jacobian"])
     assert ra.record["n_solves"] == rb.record["n_solves"]          # the returned fit's own solves
-    for key in ("stopping_summary", "final_stopping_tests", "iterations", "settings", "covariance_column_flags"):
+    for key in ("stopping_summary", "final_stopping_tests", "iterations", "covariance_column_flags"):
         assert repr(ra.record.get(key)) == repr(rb.record.get(key)), key
+    # the recorded settings are the caller's: equal except the deferral option itself
+    sa, sb = dict(ra.record["settings"]), dict(rb.record["settings"])
+    assert sa.pop("anchor_follow_defer_final_jacobian") != sb.pop("anchor_follow_defer_final_jacobian")
+    assert repr(sa) == repr(sb)
 
 
 def test_deferred_final_jacobian_is_on_by_default_checked_and_recorded():
