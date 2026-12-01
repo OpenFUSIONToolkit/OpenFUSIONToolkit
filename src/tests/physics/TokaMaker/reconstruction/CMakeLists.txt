@@ -2,3 +2,4 @@
 # (tokamaker_testing) through conftest.py; cases run by tokamaker_testing.mp_run run in the parent directory, which
 # holds the shared data files.
 configure_file( conftest.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+add_subdirectory( bootstrap )
