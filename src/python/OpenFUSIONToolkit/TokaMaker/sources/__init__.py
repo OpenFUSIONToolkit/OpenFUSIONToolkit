@@ -33,6 +33,11 @@ Providers:
 :class:`.ec.SimpleECModel`             built-in ECCD estimate from a stated efficiency
 =====================================  ==========================================================
 
+Connection to the kinetic reconstruction (:mod:`.fit_inputs`): :func:`.fit_inputs.to_source_profiles`
+returns the :class:`..kinetic.current_model.SourceProfiles` (driven current, fast-ion pressure) the fit
+takes, and :func:`.fit_inputs.fast_ion_density` the ``n_fast`` of its kinetic inputs; the conventions
+of each quantity are tabulated there.
+
 Physics modules: :mod:`.slowing_down` (tau_s, E_c, distribution moments), :mod:`.nbcd`
 (electron shielding).  Conventions and every frame
 conversion live in :mod:`.conventions`.  Bootstrap and ohmic current are NOT provided here
@@ -58,12 +63,14 @@ from .beam import NeutralBeam, SimpleBeamModel, current_fractions_from_power, po
 from .beam_optics import Aperture, BeamOptics, DivergenceComponent, optics_from_ids
 from .trapping import FluxSurfaceField
 from .ec import ECLauncher, SimpleECModel
+from .fit_inputs import fast_ion_density, to_source_profiles
 
 __all__ = [
     "AmbiguousConventionError", "NonInductiveSources", "Provenance", "SOURCES_VERSION",
     "from_arrays", "from_imas", "IonSpecies", "classical_moments", "NeutralBeam", "SimpleBeamModel",
     "Aperture", "BeamOptics", "DivergenceComponent", "optics_from_ids", "FluxSurfaceField",
     "power_fractions_from_current", "current_fractions_from_power", "ECLauncher", "SimpleECModel",
+    "to_source_profiles", "fast_ion_density",
     "enclosed_current", "jdotb_from_jpar", "jpar_from_jdotb", "p_fast_from_energy_density",
     "p_fast_from_imas_components", "p_fast_from_true", "psi_n_to_rho", "rho_to_psi_n", "toroidal_frames",
 ]
