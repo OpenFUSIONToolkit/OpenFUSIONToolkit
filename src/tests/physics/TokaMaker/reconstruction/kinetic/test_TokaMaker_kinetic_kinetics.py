@@ -6,7 +6,7 @@
 """TokaMaker tests: kinetic helper package, kinetic inputs (kinetic/kinetics.py).
 
 Quasineutrality with fast ions and the Z_eff identity, the required Z_eff source and fast-ion density,
-refusals without clipping, inputs on psi_N kept on psi_N; and
+refusals without clipping, inputs on psi_N kept on psi_N and the producer's midplane table; and
 ``assemble_kinetic_inputs(..., zeff_source="checked")``: the checked-source Z_eff rule attached to
 the kinetic inputs (the rule itself is tested in ``test_TokaMaker_kinetic_zeff_sources.py``), at the
 rule's calibration thresholds (test data; the rule has no default thresholds).
@@ -432,6 +432,50 @@ def test_coordinate_is_required():
     for bad in (None, "rho", "psi_N"):
         with pytest.raises(ValueError, match="coordinate is required"):
             KI.assemble_kinetic_inputs(x, ne, te, ti, coordinate=bad, **kw)
+
+
+# ============================================================== the producer's midplane table (a record only)
+def _inputs():
+    x = np.linspace(0.0, 1.0, 51)
+    ne = 4e19 * (1.0 - 0.8 * x ** 2)
+    te = 2e3 * (1.0 - 0.9 * x ** 2)
+    return x, ne, te, 0.8 * te, dict(zeff_candidates={"vb": ("zeff", np.full_like(x, 1.8))}, zeff_source="vb",
+                                     z_imp=6.0, coordinate="rho_tor_norm", n_fast="none",
+                                     ti_coverage=dict(points=dict(value=[1.5e3], psi_N=[0.2]), core_psi_n_max=None))
+
+
+def test_midplane_table_is_kept_and_stated_and_changes_no_profile():
+    x, ne, te, ti, kw = _inputs()
+    mp = np.linspace(0.0, 1.02, 30)
+    mr = 1.7 + 0.6 * np.sqrt(mp)
+    a = KI.assemble_kinetic_inputs(x, ne, te, ti, **kw)
+    b = KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr, "producer"), **kw)
+    assert a.midplane_radius is None and a.record["midplane_radius"] == "not supplied"
+    assert b.midplane_radius["source"] == "producer"
+    assert np.array_equal(b.midplane_radius["psi_n"], mp) and np.array_equal(b.midplane_radius["r_m"], mr)
+    assert b.record["midplane_radius"].startswith("supplied: producer, 30 points")
+    for k in ("x", "ne", "te", "ti", "zeff", "ni", "nimp", "n_fast"):
+        assert np.array_equal(getattr(a, k), getattr(b, k)), k
+    assert np.array_equal(a.thermal_pressure_at(rho=x), b.thermal_pressure_at(rho=x))
+    c = KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr), **kw)
+    assert c.midplane_radius["source"] == "the producing equilibrium"
+
+
+@pytest.mark.parametrize("bad", ["psi_flat", "r_down", "nan", "length"])
+def test_midplane_table_refused_unless_strictly_increasing_and_finite(bad):
+    x, ne, te, ti, kw = _inputs()
+    mp = np.linspace(0.0, 1.0, 10)
+    mr = 1.7 + 0.5 * mp
+    if bad == "psi_flat":
+        mp[3] = mp[2]
+    elif bad == "r_down":
+        mr[-1] = mr[-3]
+    elif bad == "nan":
+        mr[4] = np.nan
+    else:
+        mr = mr[:-1]
+    with pytest.raises(ValueError, match="midplane_radius"):
+        KI.assemble_kinetic_inputs(x, ne, te, ti, midplane_radius=(mp, mr), **kw)
 
 
 def test_absolute_thermal_pressure():

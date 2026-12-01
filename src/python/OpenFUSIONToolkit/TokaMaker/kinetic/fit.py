@@ -83,7 +83,10 @@ current and each of its coils' own current and total (``record["coil_currents"]`
 :meth:`.forward.ForwardModel.coil_current_record`), and how far the fitted surfaces sit from those of the equilibrium
 that produced the kinetic profiles in outboard-midplane major radius (``record["radial_coordinate"]``,
 :meth:`.forward.ForwardModel.midplane_radius_record`; "not supplied" unless the kinetic inputs carry that
-equilibrium's table).
+equilibrium's table).  With the opt-in minor-radius placement (:mod:`.kinetics`, ``placement="minor_radius"``) that
+table also places the profiles; the fit then records ``record["placement"]`` (:func:`placement_fit_record`) and, when
+the first center does not start under the placement (after the start-retry ladder), makes the whole fit once more
+with psi_N kept, recorded as the fallback.
 
 A single-slice fit (no supplied state) also records the steady-state input check (``record["steady_state_check"]``,
 :func:`steady_state_check`; ON by default, ``reconstruct(..., steady_state_check=False)`` switches it off): after the
@@ -220,12 +223,14 @@ both rungs as skipped and fails as without the option.
 
 import math
 import time
+import warnings
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Dict, Sequence
 
 import numpy as np
 
 from . import current_model as _cm
+from . import placement as _pl
 from . import pressure as _pressure
 from . import solver_rows as _rows
 from . import speed as _speed
@@ -699,7 +704,183 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     decided by a skipped Jacobian: a fit is only deferred once the case is locked.  Counters and records that sum over
     the forward model (its total solve count, the anchor-follow totals, the edge-taper case history) differ; the
     returned fit's own ``n_solves`` and ``solver_iterations`` count its solves and its final Jacobian's.
+
+    Kinetic inputs that requested the minor-radius placement (:mod:`.kinetics`): when the fit ends
+    ``failed_initial_consistency`` under it, the solver's starting state, probe correction and anchor target are put
+    back and the whole fit is made once more with psi_N kept (:meth:`.kinetics.KineticInputs.psi_n_kept`, stage
+    ``"first_center"``); no other failure falls back.  The forward model's cumulative bookkeeping (solve counter,
+    iteration log, solve history, edge-taper case lock and solve list, taper restarts) is put back to where it stood
+    before the first attempt, so the re-run starts clean; the first attempt's share is kept in the fallback record
+    (``first_attempt["forward"]``).  ``record["placement"]``: :func:`placement_fit_record`.  The fit's covariance
+    and sigmas do not include the placement's dependence on the parameters: the Jacobian columns hold the map of the
+    center's pass fixed, so d(placement)/d(parameters) is omitted (``record["placement"]["covariance_note"]``).
     """
+    req = getattr(kin, "placement", None)
+    if req is None:
+        return _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, state_fn,
+                                  speed, steady_state_check, start_retry_inputs)
+    # the minor-radius placement (opt-in, kinetics module docstring): the first-center fallback and the record
+    placed = kin.placed_by_minor_radius()
+    if placed:
+        snap0, pc0 = fm.snapshot(), np.array(getattr(fm, "probe_correction", np.zeros(0)), float)
+        get_t = getattr(fm, "anchor_target", None)
+        tgt0 = get_t() if get_t is not None else None
+        tally0 = _forward_tally(fm)
+    fr = _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, state_fn, speed,
+                            steady_state_check, start_retry_inputs)
+    if placed and fr.status == "failed_initial_consistency":
+        # the fit does not start under the minor-radius placement (after the start-retry ladder): the whole fit is
+        # made once more with psi_N kept, from the same starting state; explicit, recorded and warned about.  The
+        # forward model's cumulative bookkeeping (solve counter, iteration log, solve history, edge-taper case lock
+        # and its solve list, taper restarts) is put back to where it stood before the first attempt, so the re-run
+        # starts clean; the first attempt's share of it is kept in the fallback record (``first_attempt["forward"]``).
+        r = fr.record if isinstance(getattr(fr, "record", None), dict) else {}
+        c0 = r.get("center0") or {}
+        first = dict(status=fr.status, center0_status=c0.get("status"), center0_passes=c0.get("passes"),
+                     center0_reason=c0.get("reason"),
+                     start_retry_recovered_by=(r.get("start_retry") or {}).get("recovered_by"),
+                     start_retry_tried=[x.get("rung") for x in (r.get("start_retry") or {}).get("rungs", [])
+                                        if x.get("tried")],
+                     n_solves=r.get("n_solves"), wall_s=r.get("wall_s"),
+                     forward=_rewind_forward_tally(fm, tally0))
+        fm.restore(snap0)
+        if hasattr(fm, "probe_correction"):
+            fm.probe_correction = pc0.copy()
+        if tgt0 is not None:
+            fm.set_anchor_target(tgt0)
+        reason = (f"the fit did not start under the minor-radius placement ({fr.status}; first center "
+                  f"{c0.get('status')}: {c0.get('reason')})")
+        kin = kin.psi_n_kept(stage="first_center", reason=reason, first_attempt=first)
+        warnings.warn("minor-radius placement requested but psi_N is kept (first center): " + reason,
+                      _kin_fallback_warning(), stacklevel=2)
+        fr = _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, state_fn,
+                                speed, steady_state_check, start_retry_inputs)
+    if isinstance(getattr(fr, "record", None), dict):
+        fr.record["placement"] = placement_fit_record(kin, fr)
+    return fr
+
+
+#: Fixed note of the fit's placement record when the minor-radius placement is in use: what the covariance leaves out.
+PLACEMENT_COVARIANCE_NOTE = ("the covariance and sigmas do not include the placement's dependence on the fit "
+                             "parameters: every Jacobian column uses the map of the center's pass (held fixed, as the "
+                             "bootstrap and conductivity are), so d(placement)/d(parameters) is omitted")
+
+
+def _kin_fallback_warning():
+    from .kinetics import PlacementFallbackWarning
+    return PlacementFallbackWarning
+
+
+def _forward_tally(fm):
+    """Where the forward model's cumulative bookkeeping stands (before a first attempt under the minor-radius
+    placement): the solve counter, the lengths of the iteration log, the solve history and the taper-restart list,
+    and the edge-taper case (the object, its lock, taper, decision and the length of its solve list).  Attributes a
+    forward model does not have are skipped."""
+    case = getattr(fm, "case", None)
+    lens = {n: len(getattr(fm, n)) for n in ("iteration_log", "history", "taper_restarts")
+            if isinstance(getattr(fm, n, None), list)}
+    cs = None
+    if case is not None:
+        cs = dict(obj=case, locked=getattr(case, "locked", None), spec=getattr(case, "spec", None),
+                  decided_by=getattr(case, "decided_by", None), n_history=len(getattr(case, "history", None) or []))
+    return dict(n_solves=getattr(fm, "n_solves", None), lens=lens, case=cs)
+
+
+def _rewind_forward_tally(fm, t0):
+    """Put the forward model's cumulative bookkeeping back to ``t0`` (:func:`_forward_tally`) and return the share
+    the attempt since ``t0`` added to it, for the fallback record: forward solves counted, the iteration record of
+    its solver calls (:meth:`.forward.ForwardModel.iteration_record`), the number and labels of its solve-history
+    entries, its taper restarts, and the edge-taper case's solves with the lock before and after the attempt.  The
+    solver's equilibrium is not touched here (the caller restores its snapshot)."""
+    out = dict(note="the first attempt's share of the forward model's cumulative counters; removed from them so "
+                    "that the psi_N-kept re-run starts from the counts before the first attempt")
+    if t0.get("n_solves") is not None and getattr(fm, "n_solves", None) is not None:
+        out["n_solves"] = int(fm.n_solves) - int(t0["n_solves"])
+        fm.n_solves = t0["n_solves"]
+    lens = t0.get("lens") or {}
+    if "iteration_log" in lens:
+        i0 = lens["iteration_log"]
+        rec = None
+        if callable(getattr(fm, "iteration_record", None)):
+            try:
+                rec = fm.iteration_record(start=i0)
+            except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
+                rec = dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
+        out["iteration_log"] = dict(n_entries=len(fm.iteration_log) - i0, record=rec)
+        del fm.iteration_log[i0:]
+    if "history" in lens:
+        h0 = lens["history"]
+        out["history"] = dict(n_entries=len(fm.history) - h0,
+                              labels=[e.get("label") if isinstance(e, dict) else None for e in fm.history[h0:]])
+        del fm.history[h0:]
+    if "taper_restarts" in lens:
+        r0 = lens["taper_restarts"]
+        out["taper_restarts"] = list(fm.taper_restarts[r0:])
+        del fm.taper_restarts[r0:]
+    cs = t0.get("case")
+    if cs is not None:
+        case = cs["obj"]
+        now = getattr(fm, "case", None)
+        hist = getattr(case, "history", None)
+        out["edge_taper_case"] = dict(solves=list(hist[cs["n_history"]:]) if isinstance(hist, list) else [],
+                                      locked_before=cs["locked"], locked_after=getattr(now, "locked", None),
+                                      decided_by_after=getattr(now, "decided_by", None),
+                                      same_case_object=now is case)
+        if isinstance(hist, list):
+            del hist[cs["n_history"]:]
+        case.locked, case.spec, case.decided_by = cs["locked"], cs["spec"], cs["decided_by"]
+        if now is not case:
+            fm.case = case
+    return out
+
+
+def placement_fit_record(kin, fr):
+    """``record["placement"]`` of a fit whose kinetic inputs requested the minor-radius placement (kinetics module
+    docstring): requested and used placement, the fallback (None, or its stage, reason and the first attempt), the
+    producer table's provenance, the near-axis rule; with the placement in use and a consistent returned center, the
+    fit's map on that center, the label residual at convergence (the map of the lag used by the center's last solve
+    against the map re-evaluated on the converged state, :func:`.placement.label_residual`, mm), the per-pass label
+    change of the center's consistent solve and the displacement between psi_N-kept and minor-radius placement (the
+    uncertainty hook, :func:`.placement.placement_displacement`).  With the placement in use, ``covariance_note`` is
+    :data:`PLACEMENT_COVARIANCE_NOTE` (the covariance omits d(placement)/d(parameters)); otherwise None.  A record
+    only (no stop rule, no criterion); never raises."""
+    st = getattr(kin, "placement", None) or {}
+    base = dict((getattr(kin, "record", {}) or {}).get("placement") or {})
+    out = dict(requested=st.get("requested"), used=st.get("used"), fallback=base.get("fallback"),
+               near_axis_rule=base.get("near_axis_rule"), producer=base.get("producer"), rule=base.get("rule"),
+               carried=base.get("carried"), not_carried=base.get("not_carried"),
+               where="in the pass-consistency loop (current_model.evaluate_geometry, every pass)", stages=1,
+               final_map=None, label_residual=None, label_change_history=None, displacement=None,
+               note="the residual and the label changes are recorded only: no stop rule or pass criterion reads them",
+               covariance_note=None)
+    if st.get("used") != "minor_radius":
+        return out
+    out["covariance_note"] = PLACEMENT_COVARIANCE_NOTE
+    try:
+        c = fr.record.get("center") if isinstance(getattr(fr, "record", None), dict) else None
+        res = c.get("res") if isinstance(c, dict) else None
+        fin = getattr(res, "final_geometry", None)
+        if res is None or fin is None or "placement" not in (res.lag or {}) or "placement" not in fin["lag"]:
+            out["final_map"] = dict(computed=False, reason=f"no consistent returned center (fit status {fr.status!r})")
+            return out
+        used, now = res.lag["placement"], fin["lag"]["placement"]
+        resid = _pl.label_residual(used.c_of_psi, now)
+        m = _pl.placement_record(st["producer"], now.fit, requested="minor_radius", residual=resid)
+        out.update(final_map=dict(computed=True, of="the converged state of the returned center", fit=m["fit"],
+                                  dpsi_at=m["dpsi_at"], map_slope_min_max=m.get("map_slope_min_max")),
+                   label_residual=resid, displacement=m["displacement"])
+        hist = [dict(k=p.get("k"), **p["placement_label_change"]) for p in (res.record.get("passes") or [])
+                if isinstance(p, dict) and "placement_label_change" in p]
+        out["label_change_history"] = dict(of="the returned center's consistent solve (pass k against pass k-1)",
+                                           passes=hist)
+    except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
+        out["final_map"] = dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
+    return out
+
+
+def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, state_fn, speed,
+                       steady_state_check, start_retry_inputs):
+    """The body of :func:`reconstruct` for one set of kinetic inputs."""
     st = settings or FitSettings()
     if st.anchor_follow_defer_final_jacobian and state_fn is not None:
         # single-slice fits only: a fit with a supplied state uses the form without the option (stated in its
@@ -1991,6 +2172,12 @@ def separatrix_te_record(radial, kin):
                    coordinate=coord, te_table_edge_eV=te_e, ne_table_edge_m3=ne_e, source=tab.get("source"),
                    note="record only: T_e of the kinetic inputs where OUR separatrix sits on the producing "
                         "equilibrium's outboard midplane; nothing reads it")
+        if getattr(kin, "placed_by_minor_radius", lambda: False)():
+            # the minor-radius placement puts the producer label 1 at our separatrix: the values the model applies
+            # there are the table edge values (the real-space values above are those of psi_N-kept reading)
+            te1, ne1 = at(1.0)
+            out.update(placement="minor_radius", producer_coordinate_applied_at_our_separatrix=1.0,
+                       te_applied_at_our_separatrix_eV=te1, ne_applied_at_our_separatrix_m3=ne1)
         out["separatrix_minus_table_edge_mm"] = 1e3 * (r_sep - out["r_table_edge_m"])
         if r_sep > tr[-1]:
             out.update(inside_table=False, te_eV=None, ne_m3=None,

@@ -1330,8 +1330,9 @@ class kinetic_slice_data():
         @param measurements Measurements of the slice (`kinetic.interfaces.MeasurementSet`); its `time` [s] names the slice
         @param kinetics Thermal kinetic profiles: `kinetic.kinetics.KineticInputs` (built by
         `kinetic.kinetics.assemble_kinetic_inputs` on the coordinate its required `coordinate` states, psi_N or
-        rho_tor_norm; profiles on psi_N are used on the fit's own psi_N) or `kinetic.current_model.KineticProfiles`
-        (on psi_N)
+        rho_tor_norm; profiles on psi_N are used on the fit's own psi_N by default, `placement="psi_n"`; the opt-in
+        `placement="minor_radius"` places them by normalized outboard-midplane minor radius from the producer's
+        midplane table, see `kinetic.kinetics`) or `kinetic.current_model.KineticProfiles` (on psi_N)
         @param sources Driven current and fast-ion pressure (`kinetic.current_model.SourceProfiles`; no sources:
         `SourceProfiles(psi_n)`)
         @param boundary Anchor of the forward solve: (R, Z) points [m] of a prior equilibrium's last closed flux surface,

@@ -158,6 +158,7 @@ from .conductivity import neoclassical_conductivity
 from .diffusion import CurrentDiffusion, CurrentState, IpBoundary, OuterLayer
 from .geometry import from_tokamaker
 from .coordinates import KnotSettings, QCheckSettings, q_consistency, rho_map_from_geometry, solver_knots
+from . import placement as _pl
 from .pressure import pressure_gradient
 
 # numpy's trapezoid-rule integrator: numpy.trapezoid (numpy 2) or numpy.trapz (numpy 1), the same function
@@ -498,7 +499,9 @@ def evaluate_geometry(gs, kin, cfg):
     ge = ge[np.concatenate(([True], np.diff(ge) > 1e-9))]
     rho_ge = rmap.rho_of_psin(ge)
     fsa = gs.get_fsa(psi=ge)
-    k = kin.profiles_at(psi_n=ge, rho=rho_ge)
+    # the minor-radius placement (kinetics module docstring, opt-in): this pass's map, built on this equilibrium
+    pl = fit_placement(gs, kin) if _placed(kin) else None
+    k = kin.profiles_at(psi_n=ge, rho=rho_ge) if pl is None else kin.profiles_at(psi_n=ge, rho=rho_ge, x_map=pl)
     # the bootstrap evaluation traces the Sauter surfaces on ge anyway and returns f_t and eps of that pass, bit for
     # bit those of a separate gs.sauter_fc(psi=ge, return_eps=True); that call is made only for a solver build
     # whose eval_bootstrap does not return them
@@ -526,11 +529,52 @@ def evaluate_geometry(gs, kin, cfg):
         phys["q_axis"] = float("nan")
     sig, sparts = neoclassical_conductivity(k["ne"], k["te"], k["zeff"], phys["ft"], phys["q"], phys["r_geo"],
                                             phys["eps"], ln_lambda_model=cfg.ln_lambda_model)
-    return dict(geom=geom, layer=layer, psi_n_edge=c, to_rho=to_rho, to_psin=to_psin, rho_map=rmap, phys=phys,
-                dpsi=dpsi, sigma=np.asarray(sig, float), jbs=np.asarray(jbs, float), kin=k,
-                kinetics_coordinate=getattr(kin, "coordinate", "psi_n"),
-                bootstrap_settings=bsettings, wall_s=round(time.perf_counter() - t0, 4),
-                fsa_psi_axis=float(fsa["psi_axis"]), fsa_psi_boundary=float(fsa["psi_boundary"]))
+    out = dict(geom=geom, layer=layer, psi_n_edge=c, to_rho=to_rho, to_psin=to_psin, rho_map=rmap, phys=phys,
+               dpsi=dpsi, sigma=np.asarray(sig, float), jbs=np.asarray(jbs, float), kin=k,
+               kinetics_coordinate=getattr(kin, "coordinate", "psi_n"),
+               bootstrap_settings=bsettings, wall_s=round(time.perf_counter() - t0, 4),
+               fsa_psi_axis=float(fsa["psi_axis"]), fsa_psi_boundary=float(fsa["psi_boundary"]))
+    if pl is not None:
+        out["placement"] = pl
+    return out
+
+
+def _placed(kin):
+    """Whether ``kin`` is placed by normalized minor radius (:meth:`.kinetics.KineticInputs.placed_by_minor_radius`)."""
+    f = getattr(kin, "placed_by_minor_radius", None)
+    return bool(f()) if f is not None else False
+
+
+def fit_placement(gs, kin):
+    """The minor-radius placement of ``kin`` on the equilibrium in ``gs`` (:func:`.placement.build_placement`): the
+    fit's outboard-midplane ray at the axis height (:func:`.placement.fit_side_map`, near-axis rule of the inputs;
+    LCFS search to the same outer end as the radial-coordinate record of :mod:`.forward`) composed with the
+    producer's map.  A ray that gives no map raises :class:`ModelFailure` (never a switch to psi_N in a pass)."""
+    st = kin.placement
+    psi_fn, ra, za, release = _pl.ray_from_solver(gs)
+    try:
+        r_ref = max(float(np.asarray(kin.midplane_radius["r_m"], float)[-1]), ra + 0.01)
+        fit = _pl.fit_side_map(psi_fn, ra, za, r_max=ra + 1.5 * abs(r_ref - ra) + 0.1, near_axis=st["near_axis"])
+        return _pl.build_placement(st["producer"], fit)
+    except _pl.RayFailure as exc:
+        raise ModelFailure(f"minor-radius placement on this pass's equilibrium: {exc} (no fallback in a pass)") from exc
+    finally:
+        release()
+
+
+#: psi_N points of the per-pass label-change record (:func:`consistent_solve`; the edge resolved).
+_LABEL_CHANGE_GRID = np.unique(np.concatenate((np.linspace(0.0, 1.0, 201), np.linspace(0.95, 1.0, 51))))
+
+
+def placement_label_change(prev, now, psi_n=None):
+    """Record only: how far (mm, on ``now``'s outboard midplane) the labels placed by the map ``prev`` sit from where
+    ``now`` places them (:func:`.placement.label_residual`); never raises."""
+    try:
+        r = _pl.label_residual(prev.c_of_psi, now, _LABEL_CHANGE_GRID if psi_n is None else psi_n)
+        return dict(max_abs_mm=r["all"]["max_abs_mm"], psi_n=r["all"]["psi_n"],
+                    edge_max_abs_mm=r["edge"]["max_abs_mm"], edge_psi_n=r["edge"]["psi_n"])
+    except Exception as exc:  # noqa: BLE001 -- a record must never end a solve
+        return dict(error=f"{type(exc).__name__}: {exc}"[:300])
 
 
 def _interp(x, y, xq, log=False):
@@ -708,7 +752,10 @@ def assemble(lag, kin, src, params, cfg, ip):
         # factor ``s_press`` (1 by default).  The kinetic profiles, and with them the bootstrap current and the
         # conductivity, are NOT scaled: at s_press != 1 the equilibrium pressure and the pressure of the kinetic
         # profiles differ by exactly this factor (record ``pressure_factor``).
-        pq = p["s_press"] * (kin.thermal_pressure_at(psi_n=xq, rho=rq) + p["s_pfast"] * src.p_fast_at(xq, rho=rq))
+        pl = lag.get("placement")
+        pth = (kin.thermal_pressure_at(psi_n=xq, rho=rq) if pl is None else
+               kin.thermal_pressure_at(psi_n=xq, rho=rq, x_map=pl))
+        pq = p["s_press"] * (pth + p["s_pfast"] * src.p_fast_at(xq, rho=rq))
         return jb, jb_ni, kap, F_k, pq, xqc, None
 
     jb, jb_ni, kap, F_k, pk, xkc, _ = jphi_at(xk)
@@ -1222,6 +1269,9 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
         rec = dict(k=k, geometry_wall_s=lag_k["wall_s"], assembly_wall_s=asm_k["wall_s"],
                    fractions=asm_k["fractions"], sawtooth_active=asm_k["sawtooth"].get("active"),
                    n_knots=asm_k["knots"].get("n"))
+        if "placement" in lag_k and lag is not None and "placement" in lag:
+            # minor-radius placement (opt-in): the label change from the previous pass's map; a record only
+            rec["placement_label_change"] = placement_label_change(lag["placement"], lag_k["placement"])
         if asm is not None and res is not None:
             qrec = q_check(lag_k, asm, res.stats, cfg)
             rec.update(q_max_rel=qrec.get("max_rel"), q_passed=qrec.get("passed"))
