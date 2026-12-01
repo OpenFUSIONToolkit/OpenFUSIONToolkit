@@ -67,9 +67,15 @@ Coordinate (``coordinate``, required, no default: the coordinate the producer ga
   CURRENT equilibrium's psi_N in every pass (recorded as "psi_N kept ... (mapped through ours)").
 * ``coordinate="rho_tor_norm"``: profiles on rho_tor,norm are placed by the CURRENT equilibrium's
   rho_tor,norm in every pass.
-On the checked Z_eff route the rule places its measurement points by the positions they carry
-(:class:`.zeff_sources.MeasurementPoints` ``rho`` and ``psi_N``; for inputs on rho_tor,norm also through
-``zeff_rule["psi_n"]``).  A test that needs a position the points do not carry is recorded as not evaluated.
+On the checked Z_eff route the rule's test regions are in psi_N and its point regions in rho_tor,norm, so the
+rule needs the producing equilibrium's map between the two: for inputs on rho_tor,norm the psi_N of every ``x``
+(``zeff_rule["psi_n"]``, required); for inputs on psi_N the safety factor of every ``x`` (``zeff_rule["q"]``),
+from which the map follows as rho_tor,norm = sqrt(Phi_N) with Phi_N(psi_N) = int_0^psi_N q / int_0^1 q
+(:func:`.zeff_sources.rho_map_from_q`).  Measurement points (:class:`.zeff_sources.MeasurementPoints`) carry
+``rho``, ``psi_N`` or both; a coordinate a point does not carry is taken from the map.  On a psi_N table without
+``zeff_rule["q"]`` the points must carry every coordinate a test needs (``rho`` for the fit points; ``rho`` and
+``psi_N`` for raw analyses), or the checked route is refused: the chosen source never depends on which coordinate
+the points happen to carry.  The map used is named in ``record["zeff_rule"]["radial_map"]``.
 
 The result evaluates on any equilibrium through :meth:`KineticInputs.profiles_at` with that
 equilibrium's ``(psi_N, rho)`` pair; the current model calls it on every pass.
@@ -104,12 +110,14 @@ CHECKED = "checked"
 #: then a stated input, recorded, never a silent default).
 FAST_IONS_NONE = "none"
 #: Keys of the ``zeff_rule`` options: ``thresholds`` (REQUIRED: a :class:`.zeff_sources.ZeffRuleThresholds`
-#: or a dict of its fields), and, optional, ``psi_n`` (psi_N of every ``x``, needed for a
-#: ``rho_tor_norm`` table: the rule's regions are in psi_N), ``slice_time`` [s], ``slice_window``
-#: ``(t0, t1)`` [s], ``override`` (a candidate name), ``accept_failed`` (bool), ``fast_ions``
-#: (``"none"``: the caller declares there are no fast ions, as ``n_fast="none"`` does; otherwise the ``n_fast``
-#: given is used).
-ZEFF_RULE_OPTIONS = ("psi_n", "slice_time", "slice_window", "override", "accept_failed", "fast_ions",
+#: or a dict of its fields), and, optional, ``psi_n`` (psi_N of every ``x`` from the producing equilibrium,
+#: required for a ``rho_tor_norm`` table: the rule's regions are in psi_N), ``q`` (the safety factor of every ``x``
+#: from the producing equilibrium, for a ``psi_n`` table only: it gives the rule its rho_tor,norm map; required
+#: when a measurement point lacks a coordinate a test needs; values outside the boundary are not used),
+#: ``slice_time`` [s], ``slice_window`` ``(t0, t1)`` [s], ``override`` (a candidate name), ``accept_failed``
+#: (bool), ``fast_ions`` (``"none"``: the caller declares there are no fast ions, as ``n_fast="none"`` does;
+#: otherwise the ``n_fast`` given is used).
+ZEFF_RULE_OPTIONS = ("psi_n", "q", "slice_time", "slice_window", "override", "accept_failed", "fast_ions",
                      "thresholds")
 #: Keys a candidate may carry when given as a dict (``value`` and ``kind`` required).
 _CANDIDATE_KEYS = ("kind", "value", "sigma", "fit_points", "raw_points", "provenance", "core_median_series")
@@ -598,6 +606,25 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
 _MAPPING_PSI_N = "psi_N kept: evaluated at the reconstruction's own psi_N in every pass (mapped through ours)"
 
 
+def _unplaced_points(spec):
+    """The impurity candidate's point sets that lack a coordinate a test needs when there is no rho_tor,norm map:
+    ``rho`` for the fit points (I-1), ``rho`` and ``psi_N`` for every raw analysis (I-1, I-4).  One phrase each."""
+    out = []
+    fit = _zr.MeasurementPoints.coerce(spec.get("fit_points"), "fit points")
+    if fit is not None and fit.rho is None:
+        out.append("the fit points carry no rho (I-1)")
+    raw = spec.get("raw_points")
+    raw = raw.items() if isinstance(raw, dict) else enumerate(raw or ())
+    for k, p in raw:
+        p = _zr.MeasurementPoints.coerce(p, label=k)
+        if p is None:
+            continue
+        lacks = [c for c, v in (("rho", p.rho), ("psi_N", p.psi_N)) if v is None]
+        if lacks:
+            out.append(f"raw analysis {p.label!r} carries no {' or '.join(lacks)} (I-1, I-4)")
+    return out
+
+
 def _checked_source(x, coordinate, ne, n_fast, n_fast_none, z, specs, cand, opts, rec):
     """The checked-source rule on the candidates (module docstring); returns the chosen candidate's
     name and stores the rule record in ``rec["zeff_rule"]``.  Refusals raise
@@ -617,13 +644,33 @@ def _checked_source(x, coordinate, ne, n_fast, n_fast_none, z, specs, cand, opts
             raise ValueError(f"the checked route takes at most one candidate of each kind; {kind!r}: {names}")
     imp_name = (by_kind.get("impurity_density") or [None])[0]
     line_name = (by_kind.get("zeff") or [None])[0]
-    # the rule's regions are in psi_N; its point positions in rho_tor,norm (on psi_N inputs: as the points carry them)
+    # the rule's regions are in psi_N; its point regions in rho_tor,norm, through the producer's map (module docstring)
     if coordinate == "psi_n":
         psi = np.asarray(x, dtype=float)
         if opts.get("psi_n") is not None:
             raise ValueError("zeff_rule 'psi_n' is for a rho_tor_norm table; this table is on psi_N already")
-        rho_map = None
+        if opts.get("q") is not None:
+            q = np.asarray(opts["q"], dtype=float)
+            if q.shape != psi.shape:
+                raise ValueError("zeff_rule['q'] must be on x (the safety factor of the producing equilibrium)")
+            try:
+                rho_map = _zr.rho_map_from_q(psi, q)
+            except ValueError as e:
+                raise ValueError(f"zeff_rule['q']: no rho_tor_norm map: {e}") from None
+            map_source = "rho_tor_norm from the producing equilibrium's q (zeff_rule['q'])"
+        else:
+            rho_map = None
+            map_source = "none: every point carries the coordinates the tests need"
+            missing = _unplaced_points(specs[imp_name]) if imp_name is not None else []
+            if missing:
+                raise ValueError(
+                    "the checked route on a psi_N table places the measurement points in rho_tor_norm through the "
+                    "producing equilibrium's q: pass zeff_rule['q'] (q on x), or give every point the coordinates "
+                    "the tests need; " + "; ".join(missing))
     else:
+        if opts.get("q") is not None:
+            raise ValueError("zeff_rule 'q' is for a psi_N table; a rho_tor_norm table gives the map through "
+                             "zeff_rule['psi_n']")
         if opts.get("psi_n") is None:
             raise ValueError("the checked route on a rho_tor_norm table needs zeff_rule['psi_n'] (psi_N of every x, "
                              "from the producing equilibrium): the rule's test regions are in psi_N")
@@ -632,6 +679,7 @@ def _checked_source(x, coordinate, ne, n_fast, n_fast_none, z, specs, cand, opts
             raise ValueError("zeff_rule['psi_n'] must be on x and increase strictly")
         inside = psi <= 1.0
         rho_map = (psi[inside], np.asarray(x, dtype=float)[inside])
+        map_source = "psi_N of the rho_tor_norm table (zeff_rule['psi_n'])"
     fast = opts.get("fast_ions")
     if fast not in (None, "none"):
         raise ValueError("zeff_rule['fast_ions'] must be 'none' (declared absent) or omitted")
@@ -670,6 +718,7 @@ def _checked_source(x, coordinate, ne, n_fast, n_fast_none, z, specs, cand, opts
                                     sigma_zeff_line=None if line_name is None else specs[line_name].get("sigma"),
                                     override=ov_kind, time=st)
     record["candidate_names"] = dict(names)
+    record["radial_map"] = map_source
     record["accept_failed"] = bool(opts.get("accept_failed", False))
     rec["zeff_rule"] = record
     dec = record["decision"]

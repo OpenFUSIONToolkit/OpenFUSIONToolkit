@@ -16,7 +16,9 @@ taken; an unverified one yields to a qualified line-integrated value; an unverif
 density with no alternative is used, labeled and warned; neither usable is refused; an explicit
 override is honored and recorded, refused for a candidate that fails unless explicitly accepted,
 and refused outright for an impurity density that fails I-3; the fast-ion density reaches I-3; the
-full record is stored and JSON-serializable; the named route is unchanged.
+full record is stored and JSON-serializable; the named route is unchanged; on a psi_N table the
+rule's radial map comes from the producing equilibrium's q, and the chosen source does not depend on
+which coordinate the measurement points carry.
 """
 import json
 import warnings
@@ -218,6 +220,82 @@ def test_a_rho_table_needs_the_psi_n_of_its_points():
                                     zeff_rule=dict(psi_n=psi, thresholds=TH), n_fast="none", ti_coverage=TI_COV)
     assert k.record["zeff_source"] == "cer"
     assert k.record["zeff_rule"]["candidates"][Z.IMPURITY]["tests"]["I-1"]["verdict"] == Z.PASS
+
+
+#: The safety factor of the producing equilibrium on PSI (defined inside the boundary only).
+Q_PRODUCER = np.where(PSI <= 1.0, 1.05 + 2.4 * PSI ** 2, np.nan)
+
+
+def _points_carrying(coords, rho, n_imp, t=None, kind=Z.OTHER, label="points"):
+    """The same physical points, given with the coordinates named in ``coords`` only; their rho <-> psi_N pairs
+    come from the producing equilibrium's q."""
+    mp, mr = Z.rho_map_from_q(PSI, Q_PRODUCER)
+    rho = np.asarray(rho, float)
+    psi = np.interp(rho, mr, mp)
+    v = np.interp(psi, PSI, n_imp)
+    pos = {c: a for c, a in (("rho", rho), ("psi_N", psi)) if c in coords}
+    return Z.MeasurementPoints(value=v, sigma=0.1 * v, time=None if t is None else np.full(v.size, t), kind=kind,
+                               label=label, **pos)
+
+
+def _cands_carrying(coords):
+    n_imp = _nimp()
+    imp = dict(kind="impurity_density", value=n_imp, sigma=0.1 * n_imp,
+               fit_points=_points_carrying(coords, np.linspace(0.05, 0.95, 10), n_imp, label="fit points"),
+               raw_points=[_points_carrying(coords, np.linspace(0.06, 0.86, 17), n_imp, t=1.0, kind=Z.AUTOMATIC,
+                                            label="auto")])
+    return {"cer": imp, "vb": _line_spec(level=1.0 + 30 * 0.0125)}
+
+
+def test_a_psi_n_table_takes_the_radial_map_from_the_producers_q():
+    """The chosen source and the rule's evaluated tests do not depend on which coordinate the points carry: the
+    same physical points given with rho only, psi_N only or both give the same choice and the same record when the
+    producer's q is supplied; without it the points must carry both, or the checked route is refused."""
+    carried = (("rho",), ("psi_N",), ("rho", "psi_N"))
+    recs = [_quiet(cands=_cands_carrying(c), rule=dict(q=Q_PRODUCER)).record for c in carried]
+    ref = recs[0]["zeff_rule"]
+    for rec in recs:
+        r = rec["zeff_rule"]
+        assert rec["zeff_source"] == "cer"
+        assert r["decision"] == ref["decision"]
+        assert r["decision"]["source"] == Z.IMPURITY and r["decision"]["source_state"] == Z.QUALIFIED
+        assert r["not_evaluated"] == ref["not_evaluated"] == []
+        for name in (Z.IMPURITY, Z.LINE):
+            assert r["candidates"][name]["state"] == ref["candidates"][name]["state"]
+            for k, t in r["candidates"][name]["tests"].items():
+                assert t["verdict"] == ref["candidates"][name]["tests"][k]["verdict"], (name, k)
+                assert t["not_evaluated_parts"] == [], (name, k)
+        tests = r["candidates"][Z.IMPURITY]["tests"]
+        assert tests["I-1"]["value"] == pytest.approx(ref["candidates"][Z.IMPURITY]["tests"]["I-1"]["value"],
+                                                      rel=1e-12)
+        for region in ("all", "core"):
+            assert tests["I-4"]["value"][region] == pytest.approx(
+                ref["candidates"][Z.IMPURITY]["tests"]["I-4"]["value"][region], rel=1e-9, abs=1e-12)
+        assert "producing equilibrium's q" in r["radial_map"]
+        json.dumps(r)
+    # without the map: points that carry both are placed as they are, with the same choice
+    k = _quiet(cands=_cands_carrying(("rho", "psi_N")))
+    assert k.record["zeff_rule"]["decision"] == ref["decision"]
+    assert k.record["zeff_rule"]["radial_map"].startswith("none")
+    # points that lack a coordinate a test needs: refused, never a different source
+    for c in (("rho",), ("psi_N",)):
+        with pytest.raises(ValueError, match=r"zeff_rule\['q'\]"):
+            _quiet(cands=_cands_carrying(c))
+    with pytest.raises(ValueError, match="must be on x"):
+        _quiet(cands=_cands_carrying(("psi_N",)), rule=dict(q=Q_PRODUCER[:-1]))
+    with pytest.raises(ValueError, match="no rho_tor_norm map"):
+        _quiet(cands=_cands_carrying(("psi_N",)), rule=dict(q=np.full(PSI.shape, np.nan)))
+
+
+def test_q_is_for_a_psi_n_table_only():
+    rho = np.linspace(0.0, 1.0, 101)
+    psi = rho ** 2
+    ne, te, ti = (np.interp(psi, PSI, a) for a in (NE, TE, TI))
+    nimp = np.interp(psi, PSI, _nimp())
+    with pytest.raises(ValueError, match="'q' is for a psi_N table"):
+        assemble_kinetic_inputs(rho, ne, te, ti, zeff_candidates={"cer": dict(kind="impurity_density", value=nimp)},
+                                zeff_source=CHECKED, z_imp=6.0, coordinate="rho_tor_norm", n_fast="none",
+                                zeff_rule=dict(psi_n=psi, q=np.ones_like(rho), thresholds=TH), ti_coverage=TI_COV)
 
 
 def test_the_named_route_is_unchanged_and_refuses_rule_options():
