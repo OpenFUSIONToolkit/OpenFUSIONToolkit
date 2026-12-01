@@ -6,13 +6,13 @@
 """Live-solver checks of the cut-cell setting and the opt-in taper (``pytest -m solver``), on whichever solver
 build is loaded (with or without the setting).
 
-Public synthetic fixture only (as ``test_fit_solver.py``), generation-mode forward solves with the g-file current
+Public synthetic fixture only (``kinetic_fit_testing``), generation-mode forward solves with the g-file current
 and a pressure whose gradient is finite at the boundary: ``p = p_gfile + c p_gfile(0) (1 - psi_N)`` with
 ``c = 0.2``, the g-file's own pressure (``c = 0``) as a control.  Checked:
 
 (a) the setting is detected and recorded: on a build that provides it the forward model turns it on by default
     (value in effect True, read back before every solve); without it the value is None and nothing is set;
-(b) the edge gradient case converges with the remedy :func:`test_fit_solver.edge_remedy_for_this_build` selects:
+(b) the edge gradient case converges with the remedy :func:`kinetic_fit_testing.edge_remedy_for_this_build` selects:
     on a build with the setting WITHOUT any taper (status ``converged``, no taper applied); on a build without it
     with the explicit taper (status ``converged_with_edge_taper``).  The untapered outcome on a build without the
     setting is recorded, not asserted;

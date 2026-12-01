@@ -21,13 +21,13 @@ One small end-to-end fit (NOT marked slow), in one child interpreter at 2 thread
   the fit's default ``ip_target='fitted'`` makes it), every other setting the helper package's default.
 
 Checked: the fit's status is a convergence, each fitted parameter returns to its true value within 3 of its own Laplace
-sigmas (the noisy-closure bound of ``test_TokaMaker_kinetic_fit_solver``), the g-file of the fitted equilibrium is
+sigmas (the noisy-closure bound of ``test_TokaMaker_kinetic_closure_default``), the g-file of the fitted equilibrium is
 written by TokaMaker's writer and reads back, and the class gives EXACTLY the result of calling
 ``kinetic.fit.reconstruct`` directly with the same inputs (every numeric leaf of the fit result and record, and the
 solver's final flux, equal; timings excluded).
 
-Not covered here: the fine-mesh fit and its sensitivity tests (``test_TokaMaker_kinetic_fit_solver``, slow), the
-correction amplitudes and other free parameters, MSE without E_r correction, the opt-in core treatments, a second run
+Not covered here: the correction amplitudes and other free parameters (``test_TokaMaker_kinetic_closure_default``),
+MSE without E_r correction, a second run
 on the same object, and wall time on the registered mesh.
 """
 import json

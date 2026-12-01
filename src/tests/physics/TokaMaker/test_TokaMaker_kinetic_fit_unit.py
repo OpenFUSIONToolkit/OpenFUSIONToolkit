@@ -7,8 +7,8 @@
 
 The forward model is replaced by a linear one, ``r(theta) = A (theta - theta_true) + b``, so the
 MAP point and the Laplace covariance are known in closed form; failure injection checks that a
-failed trial is a rejected step, never an accepted state.  The live-solver closure tests are in
-``test_fit_solver.py``.
+failed trial is a rejected step, never an accepted state.  The live-solver closure test is
+``test_TokaMaker_kinetic_closure_default.py``.
 """
 from types import SimpleNamespace
 
@@ -19,9 +19,8 @@ from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
 from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
 from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import ConstraintGroup, MeasurementSet
 
-#: The mocked model is linear in ``log_strength``: the fits free it as under the opt-in periodic-orbit core treatment
-#: (``core_relaxation="periodic_orbit"``, whose free set was the package default before the q floor).
-SAW_FREE = ("log_strength", "a_corr")
+#: The mocked model is linear in one scalar parameter, ``s_bs``; the fits free it with the corrections.
+SAW_FREE = ("s_bs", "a_corr")
 A = np.array([[2.0], [-1.0], [0.5], [3.0]])
 B = np.array([0.3, -0.2, 0.1, 0.05])
 TRUE = 2.0
@@ -61,7 +60,7 @@ def _install(monkeypatch, fm, fail_calls=(), fail_trials=()):
     (1-based, counting only solves labeled as trials) that fail."""
     calls = {"consistent": 0, "trial": 0}
 
-    def consistent(fm_, kin, src, params, cfg, start, z0, label, initial_profiles=None, state_fn=None):
+    def consistent(fm_, kin, src, params, cfg, start, label, initial_profiles=None):
         calls["consistent"] += 1
         fm_.n_solves += 3
         ok = calls["consistent"] not in fail_calls
@@ -69,16 +68,16 @@ def _install(monkeypatch, fm, fail_calls=(), fail_trials=()):
             calls["trial"] += 1
             ok = ok and calls["trial"] not in fail_trials
         if ok:
-            fm_.theta_state = params["log_strength"]
+            fm_.theta_state = params["s_bs"]
         solve = SimpleNamespace(stats={"q_0": 1.0}, status="converged" if ok else "failed",
                                 record={"policy": {"verification": {"verdict": "PASS"}}})
         return CM.ConsistentResult(ok, "consistent" if ok else "solve_failed", 3,
-                                   {"orbit_z": None, "fractions": {}} if ok else None, {"lag": True}, solve,
+                                   {"fractions": {}} if ok else None, {"lag": True}, solve,
                                    {"passes": [], "reason": None if ok else "injected"}, 0.01)
 
-    def lagged(fm_, lag, kin, src, params, cfg, ip=None, start=None, z0=None, label=""):
+    def lagged(fm_, lag, kin, src, params, cfg, ip=None, start=None, label=""):
         fm_.n_solves += 1
-        fm_.theta_state = params["log_strength"]
+        fm_.theta_state = params["s_bs"]
         return SimpleNamespace(converged=True, status="converged"), {}, "converged"
 
     def residual_vector(fm_, ms, groups, settings, roles):
@@ -95,7 +94,7 @@ def _install(monkeypatch, fm, fail_calls=(), fail_trials=()):
 
 
 def _expected(prior_sigma):
-    mu = FIT.PARAMETERS["log_strength"]["prior"][0]
+    mu = FIT.PARAMETERS["s_bs"]["prior"][0]
     Ja = np.vstack((A, [[1.0 / prior_sigma]]))
     ra0 = np.concatenate((B - A[:, 0] * TRUE, [-mu / prior_sigma]))       # r = Ja theta + ra0
     th = -np.linalg.lstsq(Ja, ra0, rcond=None)[0]
@@ -111,9 +110,9 @@ def test_lm_reaches_the_linear_map_point_and_laplace_covariance(monkeypatch):
     fm = FakeFM()
     _install(monkeypatch, fm)
     kin, src = _kin()
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
-    out = FIT.reconstruct(fm, kin, src, cfg, _fs(free=SAW_FREE), params0=dict(log_strength=0.5, f=0.37))
-    th, cov = _expected(FIT.PARAMETERS["log_strength"]["prior"][1])
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    out = FIT.reconstruct(fm, kin, src, cfg, _fs(free=SAW_FREE), params0=dict(s_bs=0.5))
+    th, cov = _expected(FIT.PARAMETERS["s_bs"]["prior"][1])
     assert out.status == "converged", out.status
     # forward differences of a linear model are exact, and the stopping tests are made on the
     # UNDAMPED Gauss-Newton step at a fresh center: the MAP point is reached to round-off
@@ -127,9 +126,9 @@ def test_failed_trial_is_a_rejected_step(monkeypatch):
     fm = FakeFM()
     calls = _install(monkeypatch, fm, fail_trials=(1,))      # the first LM trial fails
     kin, src = _kin()
-    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit"),
+    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0),
                           _fs(free=SAW_FREE),
-                          params0=dict(log_strength=0.5, f=0.37))
+                          params0=dict(s_bs=0.5))
     trials = out.record["iterations"][0]["trials"]
     assert trials[0]["status"] == "solve_failed" and trials[0]["chi2"] is None
     assert trials[1]["status"] == "consistent"
@@ -137,7 +136,7 @@ def test_failed_trial_is_a_rejected_step(monkeypatch):
     # the capped step did not change with lambda (deterministic on this problem: exactly x1000)
     assert trials[0]["capped"]
     assert trials[1]["lam"] == pytest.approx(1000.0 * trials[0]["lam"], rel=1e-12)
-    th, cov = _expected(FIT.PARAMETERS["log_strength"]["prior"][1])
+    th, cov = _expected(FIT.PARAMETERS["s_bs"]["prior"][1])
     assert abs(out.theta[0] - th[0]) < 1e-6
     assert calls["consistent"] >= 3
 
@@ -146,15 +145,15 @@ def test_failed_center_and_too_many_failures(monkeypatch):
     fm = FakeFM()
     _install(monkeypatch, fm, fail_calls=(1,))
     kin, src = _kin()
-    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit"),
+    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0),
                           _fs(free=SAW_FREE),
-                          params0=dict(log_strength=0.5))
+                          params0=dict(s_bs=0.5))
     assert out.status == "failed_initial_consistency" and np.all(np.isnan(out.sigma))
     fm = FakeFM()
     _install(monkeypatch, fm, fail_trials=(1, 2, 3, 4))
-    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit"),
+    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0),
                           _fs(free=SAW_FREE),
-                          params0=dict(log_strength=0.5))
+                          params0=dict(s_bs=0.5))
     assert out.status == "failed_trials"
     assert out.theta[0] == 0.5            # never moved: no failed trial was accepted
 
@@ -163,9 +162,9 @@ def test_settings_record_is_complete(monkeypatch):
     fm = FakeFM()
     _install(monkeypatch, fm)
     kin, src = _kin()
-    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit"),
+    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0),
                           _fs(free=SAW_FREE),
-                          params0=dict(log_strength=0.5))
+                          params0=dict(s_bs=0.5))
     rec = out.record
     for key in ("free", "specs", "settings", "model_settings", "fit_groups", "excluded_groups", "iterations",
                 "forward", "n_solves", "wall_s", "status", "final_jacobian", "center0", "constraints",
@@ -174,8 +173,8 @@ def test_settings_record_is_complete(monkeypatch):
     for key in ("max_iter", "lm_lambda0", "chi2_rel_tol", "grad_tol_chi2", "step_tol_sigma", "step_noise_factor",
                 "noise_factor", "lm_lambda_max", "taper_restart", "fit_groups", "free", "priors", "bounds"):
         assert key in rec["settings"], key
-    spec = rec["specs"]["log_strength"]
-    assert spec["prior"] == FIT.PARAMETERS["log_strength"]["prior"] and len(spec["bounds"]) == 2
+    spec = rec["specs"]["s_bs"]
+    assert spec["prior"] == FIT.PARAMETERS["s_bs"]["prior"] and len(spec["bounds"]) == 2
     for key in ("pass_tol", "max_passes", "conductivity_model", "core_relaxation", "q_floor", "pass_acceleration",
                 "knots"):
         assert key in rec["model_settings"], key
@@ -190,9 +189,9 @@ def test_stopping_summary_records_which_test_fired(monkeypatch):
     fm = FakeFM()
     _install(monkeypatch, fm)
     kin, src = _kin()
-    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit"),
+    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0),
                           _fs(free=SAW_FREE),
-                          params0=dict(log_strength=0.5, f=0.37))
+                          params0=dict(s_bs=0.5))
     sm = out.record["stopping_summary"]
     assert out.status == "converged" and sm["test"] == "a"
     assert sm["grad_floor"] == FIT.FitSettings().grad_tol_chi2 and sm["grad_floor_noise_scaled"] is False
@@ -214,12 +213,12 @@ def test_stopping_summary_records_which_test_fired(monkeypatch):
 
 
 def test_parameter_expansion_and_unknown():
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
-    assert FIT._expand(("log_strength", "a_corr"), cfg) == ["log_strength", "a_corr_0", "a_corr_1", "a_corr_2"]
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    assert FIT._expand(("s_bs", "a_corr"), cfg) == ["s_bs", "a_corr_0", "a_corr_1", "a_corr_2"]
     with pytest.raises(ValueError):
         FIT._expand(("nope",), cfg)
-    p = FIT._to_params([1.0, 0.01], ["log_strength", "a_corr_1"], {})
-    assert p["log_strength"] == 1.0 and p["a_corr"] == (0.0, 0.01, 0.0)
+    p = FIT._to_params([1.0, 0.01], ["s_bs", "a_corr_1"], {})
+    assert p["s_bs"] == 1.0 and p["a_corr"] == (0.0, 0.01, 0.0)
 
 
 def test_default_step_cap_of_the_correction_amplitudes():
@@ -227,8 +226,8 @@ def test_default_step_cap_of_the_correction_amplitudes():
     and a step larger than the cap is shrunk as a whole to it."""
     st = FIT.FitSettings()
     assert st.max_step["a_corr"] == 0.04
-    assert st.max_step == dict(log_strength=0.5, f=0.1, s_pfast=0.1, s_cd=0.1, s_bs=0.2, a_corr=0.04, ip_rel=0.02,
-                               s_temp=0.05, s_press=0.05)
+    assert st.max_step == dict(s_pfast=0.1, s_cd=0.1, s_bs=0.2, a_corr=0.04, ip_rel=0.02, s_temp=0.05,
+                               s_press=0.05)
     assert st.as_dict()["max_step"]["a_corr"] == 0.04
     cap = np.array([0.04, 0.04])
     delta, capped = FIT.lm_step(np.eye(2), np.array([-0.1, 0.02]), 0.0, cap)
@@ -268,9 +267,9 @@ def _install_lagged_bias(monkeypatch, fm, scale):
     calls = _install(monkeypatch, fm)
     lagged_mode = {"on": False}
 
-    def lagged(fm_, lag, kin, src, params, cfg, ip=None, start=None, z0=None, label="", state=None):
+    def lagged(fm_, lag, kin, src, params, cfg, ip=None, start=None, label=""):
         fm_.n_solves += 1
-        fm_.theta_state = params["log_strength"]
+        fm_.theta_state = params["s_bs"]
         lagged_mode["on"] = True
         return SimpleNamespace(converged=True, status="converged"), {}, "converged"
 
@@ -294,15 +293,15 @@ def test_lagged_step_columns_keep_the_convergence_definition(monkeypatch, scale)
     the fit ends at the same MAP point with the same covariance as the consistent route even when the
     lagged columns are off by 40 %."""
     kin, src = _kin()
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
+    cfg = CM.CurrentModelSettings(r0=1.0)
     fm0 = FakeFM()
     _install(monkeypatch, fm0)
-    ref = FIT.reconstruct(fm0, kin, src, cfg, _fs(free=SAW_FREE), params0=dict(log_strength=0.5, f=0.37))
+    ref = FIT.reconstruct(fm0, kin, src, cfg, _fs(free=SAW_FREE), params0=dict(s_bs=0.5))
     fm = FakeFM()
     _install_lagged_bias(monkeypatch, fm, scale)
     out = FIT.reconstruct(fm, kin, src, cfg, _fs(free=SAW_FREE, jacobian_steps="lagged"),
-                          params0=dict(log_strength=0.5, f=0.37))
-    th, cov = _expected(FIT.PARAMETERS["log_strength"]["prior"][1])
+                          params0=dict(s_bs=0.5))
+    th, cov = _expected(FIT.PARAMETERS["s_bs"]["prior"][1])
     assert out.status == ref.status == "converged"
     assert abs(out.theta[0] - th[0]) < 1e-6
     assert out.covariance[0, 0] == pytest.approx(cov[0, 0], rel=1e-9)
@@ -331,13 +330,13 @@ class FakeFMIp(FakeFM):
 def _install_ip(monkeypatch, fm):
     _install(monkeypatch, fm)
 
-    def consistent(fm_, kin, src, params, cfg, start, z0, label, initial_profiles=None, state_fn=None):
+    def consistent(fm_, kin, src, params, cfg, start, label, initial_profiles=None):
         fm_.n_solves += 3
-        fm_.theta_state = params["log_strength"]
+        fm_.theta_state = params["s_bs"]
         fm_.ip_state = CM.full_params(params)["ip_rel"]
         solve = SimpleNamespace(stats={"q_0": 1.0}, status="converged",
                                 record={"policy": {"verification": {"verdict": "PASS"}}})
-        return CM.ConsistentResult(True, "consistent", 3, {"orbit_z": None, "fractions": {}}, {"lag": True}, solve,
+        return CM.ConsistentResult(True, "consistent", 3, {"fractions": {}}, {"lag": True}, solve,
                                    {"passes": [], "reason": None}, 0.01)
 
     def residual_vector(fm_, ms, groups, settings, roles):
@@ -357,13 +356,13 @@ def test_ip_target_is_a_fit_parameter_with_its_measurement_row(monkeypatch):
     """The Ip row is the datum of ``ip_rel`` (no prior row); the fit reaches the linear MAP point of the joint
     problem, and ``ip_target='measured'`` keeps the earlier pinned target."""
     kin, src = _kin()
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
+    cfg = CM.CurrentModelSettings(r0=1.0)
     fm = FakeFMIp()
     _install_ip(monkeypatch, fm)
-    out = FIT.reconstruct(fm, kin, src, cfg, _fs(free=("log_strength",)), params0=dict(log_strength=0.5))
-    assert out.free == ["log_strength", "ip_rel"] and out.record["ip_target"]["mode"] == "fitted"
+    out = FIT.reconstruct(fm, kin, src, cfg, _fs(free=("s_bs",)), params0=dict(s_bs=0.5))
+    assert out.free == ["s_bs", "ip_rel"] and out.record["ip_target"]["mode"] == "fitted"
     assert out.status == "converged" and out.record["specs"]["ip_rel"]["prior"] == (None, None)
-    mu, sp = FIT.PARAMETERS["log_strength"]["prior"]
+    mu, sp = FIT.PARAMETERS["s_bs"]["prior"]
     # linear model in (theta, x = ip_rel/SIG_IP): rows A theta + C x + (B - A TRUE), x - Z_IP, (theta - mu)/sp
     J = np.vstack((np.column_stack((A[:, 0], C_IP)), [[0.0, 1.0]], [[1.0 / sp, 0.0]]))
     r0 = np.concatenate((B - A[:, 0] * TRUE, [-Z_IP], [-mu / sp]))
@@ -373,9 +372,9 @@ def test_ip_target_is_a_fit_parameter_with_its_measurement_row(monkeypatch):
     assert out.chi2["n_params"] == 2
     fm2 = FakeFMIp()
     _install_ip(monkeypatch, fm2)
-    pinned = FIT.reconstruct(fm2, kin, src, cfg, _fs(free=("log_strength",), ip_target="measured"),
-                             params0=dict(log_strength=0.5))
-    assert pinned.free == ["log_strength"] and pinned.record["ip_target"]["mode"] == "measured"
+    pinned = FIT.reconstruct(fm2, kin, src, cfg, _fs(free=("s_bs",), ip_target="measured"),
+                             params0=dict(s_bs=0.5))
+    assert pinned.free == ["s_bs"] and pinned.record["ip_target"]["mode"] == "measured"
     with pytest.raises(ValueError, match="ip_target"):
         FIT.FitSettings(free=("ip_rel",), ip_target="measured")
     with pytest.raises(ValueError, match="ip_target"):
@@ -418,25 +417,25 @@ def test_noise_is_the_same_measurement_with_lagged_columns(monkeypatch):
     re-solve from a lagged column's state would carry an offset (the mocked lagged state is not a
     consistent one), so the lagged mode would otherwise measure a larger noise."""
     kin, src = _kin()
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
+    cfg = CM.CurrentModelSettings(r0=1.0)
     out = {}
     for mode in ("consistent", "lagged"):
         fm = FakeFM()
         _install(monkeypatch, fm)
 
-        def consistent(fm_, kin_, src_, params, cfg_, start, z0, label, initial_profiles=None, state_fn=None):
+        def consistent(fm_, kin_, src_, params, cfg_, start, label, initial_profiles=None):
             fm_.n_solves += 3
             lagged_start = isinstance(start, dict) and start.get("kind") == "lagged"
-            fm_.theta_state = params["log_strength"] + (0.05 if lagged_start else 0.0)
+            fm_.theta_state = params["s_bs"] + (0.05 if lagged_start else 0.0)
             fm_.kind = "consistent"
             solve = SimpleNamespace(stats={"q_0": 1.0}, status="converged",
                                     record={"policy": {"verification": {"verdict": "PASS"}}})
-            return CM.ConsistentResult(True, "consistent", 3, {"orbit_z": None, "fractions": {}}, {"lag": True},
+            return CM.ConsistentResult(True, "consistent", 3, {"fractions": {}}, {"lag": True},
                                        solve, {"passes": [], "reason": None}, 0.01)
 
-        def lagged(fm_, lag, kin_, src_, params, cfg_, ip=None, start=None, z0=None, label="", state=None):
+        def lagged(fm_, lag, kin_, src_, params, cfg_, ip=None, start=None, label=""):
             fm_.n_solves += 1
-            fm_.theta_state = params["log_strength"]
+            fm_.theta_state = params["s_bs"]
             fm_.kind = "lagged"
             return SimpleNamespace(converged=True, status="converged"), {}, "converged"
 
@@ -445,7 +444,7 @@ def test_noise_is_the_same_measurement_with_lagged_columns(monkeypatch):
         monkeypatch.setattr(FIT, "_consistent", consistent)
         monkeypatch.setattr(FIT._cm, "lagged_solve", lagged)
         res = FIT.reconstruct(fm, kin, src, cfg, _fs(free=SAW_FREE, jacobian_steps=mode),
-                              params0=dict(log_strength=0.5))
+                              params0=dict(s_bs=0.5))
         out[mode] = res.record["noise"]
     assert out["consistent"]["status"] == out["lagged"]["status"] == "ok"
     assert out["lagged"]["chi2"] == out["consistent"]["chi2"] == 0.0
@@ -458,7 +457,7 @@ def test_core_vs_floor_is_a_record_that_cannot_change_a_result(monkeypatch):
     and nothing reads it: a recorder that raises or returns anything leaves the fit's status, parameters,
     covariance, chi^2 and solve count unchanged."""
     kin, src = _kin()
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
+    cfg = CM.CurrentModelSettings(r0=1.0)
     outs, calls = {}, []
     real = CM.core_vs_floor_record
 
@@ -480,7 +479,7 @@ def test_core_vs_floor_is_a_record_that_cannot_change_a_result(monkeypatch):
         monkeypatch.setattr(CM, "core_vs_floor_record", fn)
         n0 = len(calls)
         outs[name] = FIT.reconstruct(fm, kin, src, cfg, _fs(free=SAW_FREE),
-                                     params0=dict(log_strength=0.5, f=0.37))
+                                     params0=dict(s_bs=0.5))
         assert len(calls) == n0 + 1                       # made once, at the end
     ref = outs["real"]
     assert ref.record["core_vs_floor"]["note"].startswith("record only")
@@ -502,35 +501,6 @@ def test_core_vs_floor_is_a_record_that_cannot_change_a_result(monkeypatch):
     assert r["d_q_axis_model"] == -0.05 and not any(isinstance(v, bool) and k not in ("floor_acted", "q_floor_met",
                                                                                          "correction_effect_computed")
                                                     for k, v in r.items())
-
-
-def test_default_fit_records_the_sawtooth_parameters_as_not_used(monkeypatch):
-    """On a path that does not read them (the default core treatment), the sawtooth parameters are recorded as not
-    used rather than as their opt-in defaults; under the opt-in orbit they are kept."""
-    kin, src = _kin()
-    fm = FakeFM()
-    _install(monkeypatch, fm)
-    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit"),
-                          _fs(free=SAW_FREE), params0=dict(log_strength=0.5, f=0.37))
-    assert out.params["f"] == 0.37 and "params_not_used" not in out.record
-    # the default treatment (q floor; the sawtooth parameters cannot be freed there): recorded as None
-    with pytest.raises(ValueError, match="opt-in sawtooth"):
-        FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0), _fs(free=SAW_FREE))
-    fm = FakeFM()
-    _install(monkeypatch, fm)
-
-    def consistent(fm_, kin_, src_, params, cfg, start, z0, label, initial_profiles=None, state_fn=None):
-        fm_.n_solves += 1
-        fm_.theta_state = TRUE + params["a_corr"][0]          # the mocked model reads the first correction instead
-        solve = SimpleNamespace(stats={"q_0": 1.0}, status="converged",
-                                record={"policy": {"verification": {"verdict": "PASS"}}})
-        return CM.ConsistentResult(True, "consistent", 3, {"orbit_z": None, "fractions": {}}, {"lag": True}, solve,
-                                   {"passes": [], "reason": None}, 0.01)
-
-    monkeypatch.setattr(FIT, "_consistent", consistent)
-    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0), _fs())
-    assert out.params["f"] is None and out.params["log_strength"] is None
-    assert out.record["params_not_used"] == ["log_strength", "f"]
 
 
 class FakeFMAnchor(FakeFM):
@@ -561,9 +531,8 @@ def _install_anchor(monkeypatch, fm, fail_at_target=None):
     calls = _install(monkeypatch, fm)
     consistent = FIT._consistent
 
-    def consistent_t(fm_, kin, src, params, cfg, start, z0, label, initial_profiles=None, state_fn=None):
-        out = consistent(fm_, kin, src, params, cfg, start, z0, label, initial_profiles=initial_profiles,
-                         state_fn=state_fn)
+    def consistent_t(fm_, kin, src, params, cfg, start, label, initial_profiles=None):
+        out = consistent(fm_, kin, src, params, cfg, start, label, initial_profiles=initial_profiles)
         if fail_at_target is not None and fm_.target == fail_at_target:
             return CM.ConsistentResult(False, "solve_failed", 3, None, {"lag": True}, out.solve,
                                        {"passes": [], "reason": "injected"}, 0.01)
@@ -580,9 +549,9 @@ def _install_anchor(monkeypatch, fm, fail_at_target=None):
 
 def _anchor_fit(fm, **kw):
     kin, src = _kin()
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
+    cfg = CM.CurrentModelSettings(r0=1.0)
     return FIT.reconstruct(fm, kin, src, cfg, FIT.FitSettings(free=SAW_FREE, **kw),
-                           params0=dict(log_strength=0.5, f=0.37))
+                           params0=dict(s_bs=0.5))
 
 
 def test_anchor_follow_is_on_by_default_and_checked():
@@ -654,19 +623,6 @@ def test_anchor_follow_stops_at_the_cap_and_is_not_applied_in_a_series(monkeypat
     assert fm.target == 2
 
 
-def test_anchor_follow_also_follows_with_a_supplied_state(monkeypatch):
-    """A filter fit of a series slice (``state_fn`` given) follows by the same rule; no steady-state record is made."""
-    fm = FakeFMAnchor([1.0, 0.5, 0.7])
-    _install_anchor(monkeypatch, fm)
-    kin, src = _kin()
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
-    out = FIT.reconstruct(fm, kin, src, cfg, FIT.FitSettings(free=SAW_FREE, anchor_follow=True),
-                          params0=dict(log_strength=0.5, f=0.37), state_fn=lambda lag, params=None: None)
-    rec = out.record["anchor_follow"]
-    assert rec["applied"] and rec["n_moves_kept"] == 1 and fm.target == 1
-    assert "steady_state_check" not in out.record
-
-
 def test_anchor_offset_is_carried_onto_another_polygon_by_angle():
     """``ForwardModel.anchor_offset`` / ``apply_anchor_offset`` (no solver): the displacement of a moved target is
     carried onto another slice's reference polygon along the rays from the magnetic axis."""
@@ -720,9 +676,8 @@ def _install_final_fail(monkeypatch, fm, final_fail_targets=()):
     calls = _install_anchor(monkeypatch, fm)
     consistent = FIT._consistent
 
-    def consistent_f(fm_, kin, src, params, cfg, start, z0, label, initial_profiles=None, state_fn=None):
-        out = consistent(fm_, kin, src, params, cfg, start, z0, label, initial_profiles=initial_profiles,
-                         state_fn=state_fn)
+    def consistent_f(fm_, kin, src, params, cfg, start, label, initial_profiles=None):
+        out = consistent(fm_, kin, src, params, cfg, start, label, initial_profiles=initial_profiles)
         if ":final:col" in label and fm_.target in final_fail_targets:
             return CM.ConsistentResult(False, "solve_failed", 3, None, {"lag": True}, out.solve,
                                        {"passes": [], "reason": "injected"}, 0.01)
@@ -818,29 +773,6 @@ def test_deferred_final_jacobian_waits_for_the_edge_taper_case_lock(monkeypatch)
     assert all("note" in c for c in on[0].record["anchor_follow"]["final_jacobian_deferred"]["completed"])
 
 
-def test_deferred_final_jacobian_does_not_apply_with_a_supplied_state(monkeypatch):
-    # single-slice fits only: with a supplied state (a series filter fit) the fit is made as with the option off
-    out = []
-    for on in (True, False):
-        fm = FakeFMAnchorCase([1.0, 0.5, 0.25, 0.6, 0.1])
-        _install_anchor(monkeypatch, fm)
-        kin, src = _kin()
-        cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
-        try:
-            r = FIT.reconstruct(fm, kin, src, cfg, FIT.FitSettings(free=SAW_FREE, anchor_follow=True,
-                                                                   anchor_follow_defer_final_jacobian=on),
-                                params0=dict(log_strength=0.5, f=0.37), state_fn=lambda lag, params=None: None)
-        except ValueError as exc:
-            assert "anchor_follow_defer_final_jacobian" not in str(exc)
-            r = exc
-        out.append(r)
-    assert not isinstance(out[0], Exception) and not isinstance(out[1], Exception), out
-    assert type(out[0]) is type(out[1])
-    if not isinstance(out[0], Exception):
-        assert out[0].record["settings"]["anchor_follow_defer_final_jacobian"] is False
-        assert out[0].status == out[1].status
-
-
 def test_boundary_crossings_all_points_at_once_equal_one_ray_at_a_time(monkeypatch):
     """``ForwardModel.boundary_crossings`` (no solver; an analytic psi_N): bit for bit the per-ray scan and bisection."""
     from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
@@ -890,8 +822,8 @@ def _fit_with_failed_trials(monkeypatch, fail_trials, **kw):
     fm = FakeFM()
     _install(monkeypatch, fm, fail_trials=fail_trials)
     kin, src = _kin()
-    return FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit"),
-                           FIT.FitSettings(free=SAW_FREE, anchor_follow=False, **kw), params0=dict(log_strength=0.5))
+    return FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0),
+                           FIT.FitSettings(free=SAW_FREE, anchor_follow=False, **kw), params0=dict(s_bs=0.5))
 
 
 def test_failed_trials_counted_over_the_fit_by_default(monkeypatch):

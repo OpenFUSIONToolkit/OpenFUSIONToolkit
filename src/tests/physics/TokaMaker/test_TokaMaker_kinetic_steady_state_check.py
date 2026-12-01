@@ -5,19 +5,16 @@
 #------------------------------------------------------------------------------
 """The steady-state input check (``steady_state_check``) on a mocked forward model (no OFT).
 
-It is ON by default in single-slice fits (:func:`OpenFUSIONToolkit.TokaMaker.kinetic.fit.reconstruct`) and in series, and it is a record
-that steers nothing.  Checked here:
-(a) the defaults (series setting and the fit's keyword) are on;
+It is ON by default in single-slice fits (:func:`OpenFUSIONToolkit.TokaMaker.kinetic.fit.reconstruct`), and it is a
+record that steers nothing.  Checked here:
+(a) the default (the fit's keyword) is on;
 (b) the check zeroes the corrections, uses the given core treatment, scores the present state BEFORE its solve and
     the steady state after it, and restores the solver state and the probe correction afterwards, also when its solve
     fails or raises;
 (c) a single-slice fit records it after the fit is complete: the fit's own ``n_solves`` is unchanged, the forward
     model's counter is not reset (it grows by exactly the check's solves, which the record states), and the solver
     is left in the state the fit left;
-(d) switched off, without a consistent center, under a sawtooth core treatment, without an MSE group, or on the
-    time-dependent path (a supplied state) it makes no solve;
-(e) the series wrapper uses the series' first-slice core treatment and refuses the sawtooth modes it is not built
-    for.
+(d) switched off, without a consistent center, or without an MSE group it makes no solve.
 The bitwise on-versus-off identity of every fitted number on the live solver is in
 ``test_steady_state_check_solver.py``.
 """
@@ -84,7 +81,7 @@ def test_check_zeroes_corrections_scores_both_states_and_restores(monkeypatch):
     assert rec["own"] == dict(state="fit-final") and rec["steady_state"] == dict(state="x:steady_check")
     assert rec["l_i"] == 0.8 and rec["q_0"] == 1.1 and rec["n_solves"] == 4 and fm.n_solves == 4
     assert seen[0]["params"]["a_corr"] == (0.0, 0.0, 0.0) and seen[0]["params"]["s_bs"] == 1.3
-    assert seen[0]["params"]["log_strength"] is None and seen[0]["core"] == "q_floor"
+    assert seen[0]["core"] == "q_floor"
     assert seen[0]["state_before"] == "fit-final" and "start" not in seen[0]["kw"]
     assert fm.state == "fit-final" and np.array_equal(fm.probe_correction, [1.0, 2.0])
     assert "nothing reads it" in rec["note"]
@@ -113,7 +110,7 @@ def _fake_fit(monkeypatch, center=True, n_fit=7):
     """``fit._reconstruct`` replaced: it makes ``n_fit`` solves, fills the starting parameters and leaves the solver in
     the state ``"fit-final"``."""
     def body(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None, label="fit",
-             state_fn=None, speed=None, start_box=None):
+             speed=None, start_box=None):
         fm.n_solves += n_fit
         fm.state = "fit-final"
         if start_box is not None:
@@ -139,21 +136,15 @@ def test_single_slice_fit_records_the_check_after_the_fit(monkeypatch):
     assert seen[0]["label"] == "fx:steady_check" and seen[0]["params"]["a_corr"] == (0.0, 0.0, 0.0)
 
 
-@pytest.mark.parametrize("case", ["off", "no_center", "sawtooth_core", "state_fn"])
+@pytest.mark.parametrize("case", ["off", "no_center"])
 def test_single_slice_cases_without_a_solve(monkeypatch, case):
     seen = _install(monkeypatch)
     _fake_fit(monkeypatch, center=(case != "no_center"))
     fm = FakeFM()
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit" if case == "sawtooth_core" else "q_floor")
+    cfg = CM.CurrentModelSettings(r0=1.0)
     kw = dict(steady_state_check=False) if case == "off" else {}
-    if case == "state_fn":
-        kw["state_fn"] = lambda lag: None
     out = FIT.reconstruct(fm, None, None, cfg, NO_FOLLOW, **kw)
     assert not seen and fm.n_solves == 7
-    if case == "state_fn":
-        assert "steady_state_check" not in out.record           # the series records it per slice
-        return
     chk = out.record["steady_state_check"]
     assert chk["computed"] is False
-    assert {"off": "switched off", "no_center": "no consistent final center",
-            "sawtooth_core": "not built for core_relaxation"}[case] in chk["reason"]
+    assert {"off": "switched off", "no_center": "no consistent final center"}[case] in chk["reason"]

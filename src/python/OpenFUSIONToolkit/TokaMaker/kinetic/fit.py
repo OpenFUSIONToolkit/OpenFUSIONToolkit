@@ -27,15 +27,11 @@ the score, so the objective is the full chi^2 minimized over it, the same footin
 likelihood + Gaussian priors); the MAP point is found by Levenberg-Marquardt with a forward-difference Jacobian.
 
 Parameters (:data:`PARAMETERS`; default free set: the ``a_corr`` current corrections and the pressure factor
-``s_press``; ``log_strength`` and ``f`` are parameters of the opt-in sawtooth core treatments only, ``CurrentModelSettings.core_relaxation`` =
-``"periodic_orbit"`` or ``"crash_times"``):
+``s_press``):
 
 =================  ==========================================  ======================================
 name               meaning                                     default prior / bounds
 =================  ==========================================  ======================================
-``log_strength``   ln of the sawtooth strength                 N(ln Lambda_0, 1.0); Lambda_0 at f = 0.37
-                   ``Lambda = -ln(1 - 0.999 f) nu`` [1/s]      and a 60 ms period; bounds ln(1e-2)..ln(1e4)
-``f``              reconnection fraction at fixed strength     no Gaussian prior (uniform 0.1-1)
 ``s_pfast``        fast-ion pressure scale                     N(1, 0.20); bounds 0.2..3
 ``s_cd``           driven-current scale                        N(1, 0.25); bounds 0..3
 ``s_temp``         temperature factor: T_e and T_i both        N(1, 0.10); bounds 0.5..2.  Not free by
@@ -56,8 +52,7 @@ The plasma current is fitted, not pinned (``FitSettings.ip_target = "fitted"``, 
 Ip measurement row is one of the fit groups, ``ip_rel`` joins the parameters (also when it is not named
 in ``free``), so the forward solve's Ip target is a fit parameter whose datum is the Ip row with its own
 sigma -- one datum, one parameter, no prior row.  This is the least invasive form for the solver, which
-takes Ip as a target and renormalizes the current profile to it; on the time-dependent path the supplied
-state's current density is scaled by the same factor.  ``ip_target = "measured"`` holds the target at
+takes Ip as a target and renormalizes the current profile to it.  ``ip_target = "measured"`` holds the target at
 the measured value (the earlier behavior: the Ip noise then enters as an unmodeled input error).  Every
 result records the measured Ip, the fitted Ip (the solved equilibrium's) and ``(measured -
 fitted)/sigma`` (``record["ip_fit"]``).
@@ -98,16 +93,6 @@ iterations) are complete before it runs; its solves are counted on the forward m
 Every prior, bound, step rule and stopping criterion is an explicit setting recorded in the
 result (they are decisions for the user; the defaults are this package's proposals).
 
-The strength (opt-in sawtooth treatments only; no default path uses it) is defined with the cap of
-:mod:`.sawtooth`: ``Lambda = -ln(1 - 0.999 f) nu``.  Its prior center, used only when the strength is a
-free parameter of an opt-in treatment, is the strength of f = 0.37 and a 60 ms period, so at fixed f it implies
-that period.  A prior that implies no period is available as an option,
-:data:`LOG_STRENGTH_PRIOR_BOUNDS_BROAD` (``FitSettings(priors={"log_strength":
-LOG_STRENGTH_PRIOR_BOUNDS_BROAD})``): a Gaussian in ``ln Lambda`` derived from the parameter's
-bounds alone -- centered on the middle of ``[ln 1e-2, ln 1e4]`` with the bounds at +-2 sigma -- which
-keeps the normal equations regular when the strength has no effect (q >= 1 everywhere) while
-carrying no information beyond the bounds.  It is not the default.
-
 Algorithm (Levenberg-Marquardt, H. B. Nielsen's damping update with the diagonal scaling of
 D. W. Marquardt, J. SIAM 11, 431 (1963)):
 
@@ -143,7 +128,7 @@ D. W. Marquardt, J. SIAM 11, 431 (1963)):
 
 Lagged step columns (``jacobian_steps="lagged"``, an option; default ``"consistent"``).  The
 optimizer's STEPS may use lagged columns: each a single forward solve with the geometry-dependent
-inputs (geometry, conductivity, bootstrap, the supplied state of the time-dependent path) held at
+inputs (geometry, conductivity, bootstrap) held at
 the center's own values (:func:`.current_model.lagged_solve` on the geometry the center's assembly
 used), differenced against a lagged solve at the center's parameters; the step-size rule and the
 opposite-step retry are those of the consistent columns.  The definition of convergence is
@@ -221,7 +206,6 @@ both rungs as skipped and fails as without the option.
 @ingroup doxy_oft_python
 '''
 
-import math
 import time
 import warnings
 from dataclasses import asdict, dataclass, field, replace
@@ -234,26 +218,8 @@ from . import placement as _pl
 from . import pressure as _pressure
 from . import solver_rows as _rows
 from . import speed as _speed
-from . import sawtooth as _saw
 from .score import chi2_summary, flux_offset_record, score
 from ..sources.priors import DRIVEN_CURRENT_SCALE_SIGMA, FAST_ION_PRESSURE_SCALE_SIGMA
-
-#: Reference crash period of the strength prior of the OPT-IN sawtooth treatments (proposal: median 60 ms) [s].
-PRIOR_PERIOD_S = 0.060
-#: Reference reconnection fraction (Bateman et al. 2006 hint) used by that prior center (opt-in treatments only).
-PRIOR_F = 0.37
-
-
-def _lam0():
-    return float(math.log(_saw.crash_strength(PRIOR_F, 1.0 / PRIOR_PERIOD_S)))
-
-
-#: Bounds of ``ln Lambda`` (the strength in 1/s).
-LOG_STRENGTH_BOUNDS = (math.log(1e-2), math.log(1e4))
-#: Option: strength prior derived from the bounds alone (module docstring): center at the middle of the
-#: bounds in ln Lambda, sigma = a quarter of their width (bounds at +-2 sigma).
-LOG_STRENGTH_PRIOR_BOUNDS_BROAD = (0.5 * (LOG_STRENGTH_BOUNDS[0] + LOG_STRENGTH_BOUNDS[1]),
-                                   0.25 * (LOG_STRENGTH_BOUNDS[1] - LOG_STRENGTH_BOUNDS[0]))
 
 #: Column kinds the optimizer's steps may use (:attr:`FitSettings.jacobian_steps`).
 JACOBIAN_STEP_KINDS = ("consistent", "lagged")
@@ -268,10 +234,6 @@ PRESSURE_FACTOR_SIGMA = 0.10
 
 #: Parameter specifications: prior (mean, sigma; sigma None = no prior row), bounds, initial step.
 PARAMETERS = {
-    "log_strength": dict(prior=(_lam0(), 1.0), bounds=LOG_STRENGTH_BOUNDS, step0=0.1,
-                         unit="ln(1/s)", note="sawtooth strength along -ln(1-0.999f) nu (MSE-constrained)"),
-    "f": dict(prior=(None, None), bounds=(0.1, 1.0), step0=0.05, unit="1",
-              note="reconnection fraction at fixed strength (uniform prior 0.1-1: bounds only)"),
     "s_pfast": dict(prior=(1.0, FAST_ION_PRESSURE_SCALE_SIGMA), bounds=(0.2, 3.0), step0=0.05, unit="1",
                     note="fast-ion pressure scale (prior width: sources.priors)"),
     "s_temp": dict(prior=(1.0, TEMPERATURE_FACTOR_SIGMA), bounds=(0.5, 2.0), step0=0.02, unit="1",
@@ -341,9 +303,8 @@ class FitSettings:
     max_failed_trials: int = 4
     fit_groups: Sequence[str] = ("flux_loop", "bpol_probe", "pf_current", "ip", "mse")
     # trust caps of one LM step (step 4 of the algorithm); a_corr: fraction of Ip per correction amplitude per step
-    max_step: Dict[str, float] = field(default_factory=lambda: dict(log_strength=0.5, f=0.1, s_pfast=0.1, s_cd=0.1,
-                                                                    s_bs=0.2, a_corr=0.04, ip_rel=0.02,
-                                                                    s_temp=0.05, s_press=0.05))
+    max_step: Dict[str, float] = field(default_factory=lambda: dict(s_pfast=0.1, s_cd=0.1, s_bs=0.2, a_corr=0.04,
+                                                                    ip_rel=0.02, s_temp=0.05, s_press=0.05))
     fitted_coil_role: str = "fitted"
     column_retry_opposite: bool = True   # a failed column solve is retried once with the opposite step
     final_gn_step: bool = True           # take the undamped GN step of the converged test (accepted within noise)
@@ -361,7 +322,7 @@ class FitSettings:
     anchor_follow_fraction: float = 0.5  # fraction of the way to the solved boundary per move
     anchor_follow_max_steps: int = 8     # cost bound: at most this many moves
     # run-time option of the moving anchor target, ON by default (:func:`reconstruct`, "Final Jacobian of the returned
-    # fit only"); single-slice fits only: a fit with a supplied state (state_fn) uses the form without it
+    # fit only")
     anchor_follow_defer_final_jacobian: bool = True
     # starting-solve retry ladder, ON by default (module docstring, "Starting-solve retry ladder"); its rungs act only
     # with the caller's start_retry_inputs (a rung without its input is skipped and recorded)
@@ -538,11 +499,10 @@ class FitResult:
     record: Dict[str, Any]
 
 
-def _consistent(fm, kin, src, params, cfg, start, z0, label, initial_profiles=None, state_fn=None,
-                start_geometry=None):
+def _consistent(fm, kin, src, params, cfg, start, label, initial_profiles=None, start_geometry=None):
     kw = {} if start_geometry is None else dict(start_geometry=start_geometry)
-    return _cm.consistent_solve(fm, kin, src, params, cfg, start=start, z0=z0, label=label,
-                                initial_profiles=initial_profiles, state_fn=state_fn, **kw)
+    return _cm.consistent_solve(fm, kin, src, params, cfg, start=start, label=label,
+                                initial_profiles=initial_profiles, **kw)
 
 
 def _same_index(a, b):
@@ -648,7 +608,7 @@ def convergence_label(stop, final_gn=None):
 
 @_rows.keep_constraints()        # the solver's constraint set kept between score calls (solver_rows; no value changes)
 def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None, label="fit",
-                state_fn=None, speed=None, steady_state_check=True, start_retry_inputs=None):
+                speed=None, steady_state_check=True, start_retry_inputs=None):
     """MAP reconstruction (module docstring).
 
     ``fm``: :class:`.forward.ForwardModel` in reconstruction mode (with the measurement set);
@@ -657,8 +617,7 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     ``cfg``: :class:`.current_model.CurrentModelSettings`; ``params0``: starting parameters
     (default: the prior means of the free parameters and :data:`current_model.DEFAULT_PARAMS`
     otherwise); ``start``: starting state (snapshot or psi on nodes); ``initial_profiles``:
-    ``(x, jphi, p)`` for the first solve when ``start`` is only a guess; ``state_fn``: a supplied
-    current state per pass (time-dependent path; the corrections then act on it); ``speed``:
+    ``(x, jphi, p)`` for the first solve when ``start`` is only a guess; ``speed``:
     :class:`.speed.SpeedSettings` (changes no result; not given: ``SpeedSettings()``, the in-process options on and
     one process; parallel Jacobian columns are refused; ``SpeedSettings.all_off()`` turns every option off; set for
     the duration of the fit; recorded as ``speed`` when given without workers -- with workers, every Jacobian's
@@ -670,10 +629,9 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     A branch log (:func:`.current_model.open_branch_log`) is open while the fit runs: the q floor's branch at every
     assembly is recorded (``record["floor_branch_record"]``, :func:`.current_model.branch_flip_record`), a record
     only; where a log was already open (opened by a caller), this fit's entries are appended to it as
-    well, marked ``nested_fit``.  With ``cfg.q_floor_branch_freeze="first_assembly"`` (a diagnostic option, off by
-    default) the q floor's branch of the fit's first assembly is used for every later assembly of the fit.
+    well, marked ``nested_fit``.
 
-    ``steady_state_check`` (default True; single-slice fits only, i.e. without ``state_fn``): the record
+    ``steady_state_check`` (default True): the record
     ``record["steady_state_check"]`` (module docstring, :func:`steady_state_check`), made after the fit and its branch
     log are complete; it steers nothing.
 
@@ -684,14 +642,11 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     the converged state and parameters.  A move is KEPT only if the refit converges and the chi^2 of the fitted groups
     (``chi2["data"]``) is lower than before; at the first move that is not kept the target and the state are put back
     and the last kept fit is the result.  The reference boundary then acts as a starting guess and an implicit prior
-    whose strength is the number of moves; every step is in ``record["anchor_follow"]``.  With ``state_fn`` (a supplied
-    current state) the same rule applies.  Many-slice and time-series reconstruction are not part of this package
-    yet (``kinetic_reconstruction.run`` raises ``NotImplementedError`` for those modes).  The moves run under the
+    whose strength is the number of moves; every step is in ``record["anchor_follow"]``.  The moves run under the
     fit's speed options, as the fits do.
 
     Final Jacobian of the returned fit only (``settings.anchor_follow_defer_final_jacobian``, a run-time option ON by
-    default; single-slice fits only: with ``state_fn``, a supplied state, it does not apply and every fit of the
-    moving target ends with its own covariance Jacobian, as with the option off).  By default every fit of the moving target ends with its covariance Jacobian
+    default).  By default every fit of the moving target ends with its covariance Jacobian
     (a fresh one where the final Gauss-Newton step moved the center), also the fits that are not returned.  With the
     option, a converged fit whose covariance needs a fresh Jacobian is first returned without it; that Jacobian is
     computed only for the fit that is returned, at its own center, anchor target and branch log, with the same
@@ -717,7 +672,7 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     """
     req = getattr(kin, "placement", None)
     if req is None:
-        return _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, state_fn,
+        return _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label,
                                   speed, steady_state_check, start_retry_inputs)
     # the minor-radius placement (opt-in, kinetics module docstring): the first-center fallback and the record
     placed = kin.placed_by_minor_radius()
@@ -726,7 +681,7 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
         get_t = getattr(fm, "anchor_target", None)
         tgt0 = get_t() if get_t is not None else None
         tally0 = _forward_tally(fm)
-    fr = _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, state_fn, speed,
+    fr = _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed,
                             steady_state_check, start_retry_inputs)
     if placed and fr.status == "failed_initial_consistency":
         # the fit does not start under the minor-radius placement (after the start-retry ladder): the whole fit is
@@ -753,7 +708,7 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
         kin = kin.psi_n_kept(stage="first_center", reason=reason, first_attempt=first)
         warnings.warn("minor-radius placement requested but psi_N is kept (first center): " + reason,
                       _kin_fallback_warning(), stacklevel=2)
-        fr = _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, state_fn,
+        fr = _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label,
                                 speed, steady_state_check, start_retry_inputs)
     if isinstance(getattr(fr, "record", None), dict):
         fr.record["placement"] = placement_fit_record(kin, fr)
@@ -878,17 +833,12 @@ def placement_fit_record(kin, fr):
     return out
 
 
-def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, state_fn, speed,
+def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed,
                        steady_state_check, start_retry_inputs):
     """The body of :func:`reconstruct` for one set of kinetic inputs."""
     st = settings or FitSettings()
-    if st.anchor_follow_defer_final_jacobian and state_fn is not None:
-        # single-slice fits only: a fit with a supplied state uses the form without the option (stated in its
-        # settings record)
-        st = replace(st, anchor_follow_defer_final_jacobian=False)
-        settings = st
     sri = _check_start_retry_inputs(start_retry_inputs)
-    kw = dict(label=label, state_fn=state_fn, speed=speed)
+    kw = dict(label=label, speed=speed)
     if not st.anchor_follow:
         return _reconstruct_checked(fm, kin, src, cfg, settings=settings, params0=params0, start=start,
                                     initial_profiles=initial_profiles, steady_state_check=steady_state_check,
@@ -899,7 +849,7 @@ def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_prof
     # point location instead of the plain scan in the boundary crossings
     with _speed.speed_scope(_speed.effective(speed)):
         return _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed,
-                              steady_state_check, state_fn, start_retry_inputs=sri)
+                              steady_state_check, start_retry_inputs=sri)
 
 
 #: Fit statuses that count as converged for the moving anchor target.
@@ -907,7 +857,7 @@ CONVERGED_STATUSES = ("converged", "converged_within_noise")
 
 
 def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed, check,
-                   state_fn=None, start_retry_inputs=None):
+                   start_retry_inputs=None):
     """The moving anchor target of :func:`reconstruct` (``FitSettings.anchor_follow``; with
     ``anchor_follow_defer_final_jacobian``, the final Jacobian of the returned fit only)."""
     t0, n0 = time.perf_counter(), fm.n_solves
@@ -917,8 +867,7 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
     target0 = fm.anchor_target() if defer else None
     fr = _reconstruct_checked(fm, kin, src, cfg, settings=base, params0=params0, start=start,
                               initial_profiles=initial_profiles, label=label, speed=speed, steady_state_check=False,
-                              start_box_out=box, state_fn=state_fn, defer_box=dbox,
-                              start_retry_inputs=start_retry_inputs)
+                              start_box_out=box, defer_box=dbox, start_retry_inputs=start_retry_inputs)
 
     def data_chi2(r):
         try:
@@ -956,7 +905,7 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         ntarget = fm.anchor_target() if defer else None
         new = _reconstruct_checked(fm, kin, src, cfg, settings=base, params0=dict(fr.params), start=keep_state,
                                    label=f"{label}:anchor{k}", speed=speed, steady_state_check=False,
-                                   start_box_out=nbox, state_fn=state_fn, defer_box=ndbox)
+                                   start_box_out=nbox, defer_box=ndbox)
         c_old, c_new = data_chi2(fr), data_chi2(new)
         kept = bool(new.status in CONVERGED_STATUSES and c_new < c_old)
         steps.append(dict(step=k, status=new.status, chi2_data=c_new, kept=kept, move=move))
@@ -981,9 +930,8 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         fr.record["anchor_follow"] = rec
         if sr0 is not None:
             fr.record["start_retry"] = dict(sr0, carried_from="the first fit of the moving anchor target (step 0)")
-        if state_fn is None:
-            with _speed.speed_scope(_speed.effective(speed)):
-                fr.record["steady_state_check"] = _fit_steady_state_check(fm, kin, src, cfg, fr, box, check, label)
+        with _speed.speed_scope(_speed.effective(speed)):
+            fr.record["steady_state_check"] = _fit_steady_state_check(fm, kin, src, cfg, fr, box, check, label)
     return fr
 
 
@@ -1030,7 +978,7 @@ def _complete_deferred(fm, chain, steps, stop):
 
 
 def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None,
-                         label="fit", state_fn=None, speed=None, steady_state_check=True, start_box_out=None,
+                         label="fit", speed=None, steady_state_check=True, start_box_out=None,
                          defer_box=None, start_retry_inputs=None):
     """One fit of :func:`reconstruct` with its branch log and steady-state record (``start_box_out`` receives the
     starting parameters; ``defer_box``: :func:`_follow_anchor` with ``anchor_follow_defer_final_jacobian``, receives
@@ -1042,10 +990,6 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
         blog, token = _cm.open_branch_log()
     except Exception:  # noqa: BLE001 -- a record must never end a fit
         pass
-    # the frozen-branch diagnostic (option, off by default): the first assembly's branch for the whole fit
-    ftok = _cm.open_branch_freeze()[1] if getattr(cfg, "q_floor_branch_freeze", "off") != "off" else None
-    if ftok is not None:
-        defer_box = None             # the frozen branch lives only as long as this call: the fit is completed here
     try:
         eff = _speed.effective(speed)                 # the default SpeedSettings() when none is given
         _speed.validate(eff, fm)
@@ -1054,20 +998,18 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
             dkw["start_retry_inputs"] = start_retry_inputs
         with _speed.speed_scope(eff):                 # each in-process option set as in eff, also when off
             out = _reconstruct(fm, kin, src, cfg, settings=settings, params0=params0, start=start,
-                               initial_profiles=initial_profiles, label=label, state_fn=state_fn, speed=speed,
+                               initial_profiles=initial_profiles, label=label, speed=speed,
                                start_box=start_box, **dkw)
     finally:
-        if ftok is not None:
-            _cm.close_branch_freeze(ftok)
         if token is not None:
             try:
                 _cm.close_branch_log(token)
                 if parent is not None and blog is not None:
-                    # a fit inside another log (a series slice's filter fit): its assemblies belong to that log too
+                    # a fit inside another log (opened by a caller): its assemblies belong to that log too
                     parent.extend(dict(e, nested_fit=str(label)) for e in blog if isinstance(e, dict))
             except Exception:  # noqa: BLE001 -- a record must never end a fit
                 pass
-    if state_fn is None and isinstance(getattr(out, "record", None), dict):
+    if isinstance(getattr(out, "record", None), dict):
         # the steady-state input check: a record made after the fit is complete (module docstring)
         with _speed.speed_scope(eff):
             out.record["steady_state_check"] = _fit_steady_state_check(fm, kin, src, cfg, out, start_box,
@@ -1096,7 +1038,7 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
                             parent.extend(dict(e, nested_fit=str(label)) for e in blog[n_log:] if isinstance(e, dict))
                     except Exception:  # noqa: BLE001 -- a record must never end a fit
                         pass
-            if state_fn is None and isinstance(getattr(done, "record", None), dict):
+            if isinstance(getattr(done, "record", None), dict):
                 with _speed.speed_scope(eff):
                     done.record["steady_state_check"] = _fit_steady_state_check(fm, kin, src, cfg, done, start_box,
                                                                                 steady_state_check, label)
@@ -1151,8 +1093,8 @@ def _fit_steady_state_check(fm, kin, src, cfg, fr, start_box, on, label):
         return dict(computed=False, reason="switched off (steady_state_check=False)")
     if fr.record.get("center") is None:
         return dict(computed=False, reason=f"no consistent final center (fit status {fr.status!r})")
-    if cfg.core_relaxation in _cm.SAWTOOTH_RELAXATIONS or "params" not in start_box:
-        return dict(computed=False, reason=f"not built for core_relaxation={cfg.core_relaxation!r}")
+    if "params" not in start_box:
+        return dict(computed=False, reason="no starting parameters")
     return steady_state_check(fm, kin, src, cfg, start_box["params"], fm.ms, f"{label}:steady_check")
 
 
@@ -1171,7 +1113,7 @@ def _note_jacobian(jacobians, log, i0, c, lab):
 
 
 def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None, label="fit",
-                 state_fn=None, speed=None, start_box=None, defer_box=None, start_retry_inputs=None):
+                 speed=None, start_box=None, defer_box=None, start_retry_inputs=None):
     """:func:`reconstruct` with its branch log open (``start_box`` receives the starting parameters; ``defer_box``:
     see :func:`_reconstruct_checked`)."""
     t_all = time.perf_counter()
@@ -1179,10 +1121,6 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     speed = _speed.check_speed(speed, fm)
     branch_jacobians = []
     settings = settings or FitSettings()
-    saw_free = [n for n in settings.free if n in ("log_strength", "f")]
-    if saw_free and state_fn is None and cfg.core_relaxation not in _cm.SAWTOOTH_RELAXATIONS:
-        raise ValueError(f"{saw_free} are parameters of the opt-in sawtooth core treatments "
-                         f"{_cm.SAWTOOTH_RELAXATIONS}; core_relaxation is {cfg.core_relaxation!r}")
     names = _expand(settings.free, cfg)
     ms = fm.ms
     coil_roles = {n: v["role"] for n, v in fm.rows_record["coils"]["per_coil"].items()}
@@ -1273,7 +1211,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                   center["params"] if center is not None else _to_params(th, names, base),
                                   "ip_rel" in names)
         rec["coil_residuals"] = coil_residual_record(center["all_tab"] if center is not None else None, ms, coil_roles)
-        rec["correction_core_effect"] = _correction_effect_record(center, kin, src, cfg, settings, state_fn)
+        rec["correction_core_effect"] = _correction_effect_record(center, kin, src, cfg, settings)
         # the core treatment of the final center: core_relaxation, q_floor, whether the floor acted, the floor radius
         rec["core"] = ((center["res"].assembly or {}).get("core") if center is not None and center["res"].assembly
                        else dict(core_relaxation=cfg.core_relaxation, q_floor=float(cfg.q_floor),
@@ -1321,26 +1259,15 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                         if col.get("noise_limited"):
                             info_flags[col["name"]] = "no information: column at the noise floor after the step growths"
                     rec["covariance_column_flags"] = info_flags
-        par = result_params(center)
-        if state_fn is not None or cfg.core_relaxation not in _cm.SAWTOOTH_RELAXATIONS:
-            rec["params_not_used"] = ["log_strength", "f"]
+        par = _to_params(center["theta"] if center is not None else th, names, base)
         return FitResult(status=status, params=par,
                          free=names, theta=(center["theta"] if center is not None else th).copy(), sigma=sig,
                          covariance=cov, chi2=chi, record=rec)
 
-    def result_params(center):
-        par = _to_params(center["theta"] if center is not None else th, names, base)
-        if state_fn is not None or cfg.core_relaxation not in _cm.SAWTOOTH_RELAXATIONS:
-            # the sawtooth parameters are not read on this path (the default core treatment or a supplied state):
-            # recorded as not used rather than as their opt-in defaults
-            par.update(log_strength=None, f=None)
-        return par
-
-    def evaluate(theta, start_state, z0, lab, init_prof=None, ref_index=None, start_geometry=None):
+    def evaluate(theta, start_state, lab, init_prof=None, ref_index=None, start_geometry=None):
         p = _to_params(theta, names, base)
         kw = {} if start_geometry is None else dict(start_geometry=start_geometry)
-        res = _consistent(fm, kin, src, p, cfg, start_state, z0, lab, init_prof,
-                          _scaled_state_fn(state_fn, p, getattr(fm, "ip_measured", None)), **kw)
+        res = _consistent(fm, kin, src, p, cfg, start_state, lab, init_prof, **kw)
         if speed is not None and speed.parallel:
             _speed.note_solve_wall(getattr(res, "wall_s", None))       # the time bound's scale (no value read)
         if not res.converged:
@@ -1384,8 +1311,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                                     "groups, a subset of these channels; free coils are "
                                                     "reported apart (pf_current_free) and not in the total"),
                            flux_offset=summ_offset),
-                 tab=tab, all_tab=all_tab, snap=fm.snapshot(), probe_correction=fm.probe_correction.copy(),
-                 z0=res.assembly["orbit_z"] if res.assembly else None)
+                 tab=tab, all_tab=all_tab, snap=fm.snapshot(), probe_correction=fm.probe_correction.copy())
         # the geometry hand-off of a solve that starts from this snapshot (current_model.consistent_solve; used only
         # with the memo on and only when such a solve starts from exactly c["snap"]; not part of any record)
         c["geometry"] = _cm.final_geometry_of(res, c["snap"])
@@ -1398,7 +1324,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         fm.restore(start)
     snap_init = fm.snapshot()
     pc_init = fm.probe_correction.copy()
-    center, res0 = evaluate(th, None, None, f"{label}:center0", initial_profiles)
+    center, res0 = evaluate(th, None, f"{label}:center0", initial_profiles)
     rec["center0"] = dict(status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
                           passes_record=res0.record.get("passes"), reason=res0.record.get("reason"),
                           q_check=res0.record.get("q_check"))
@@ -1410,7 +1336,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                         "(untapered); reconstruction restarted with the edge taper (taper_restart=True)")
         fm.restore(snap_init)
         fm.probe_correction = pc_init.copy()
-        center, res0 = evaluate(th, None, None, f"{label}:center0:tapered", initial_profiles)
+        center, res0 = evaluate(th, None, f"{label}:center0:tapered", initial_profiles)
         rec["center0_restart_tapered"] = dict(status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
                                               passes_record=res0.record.get("passes"),
                                               reason=res0.record.get("reason"))
@@ -1438,7 +1364,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             else:
                 fm.restore(snap_init)
                 fm.probe_correction = pc_init.copy()
-                center, res0 = evaluate(th, None, None, row["label"], (x0, j0, pr))
+                center, res0 = evaluate(th, None, row["label"], (x0, j0, pr))
                 row.update(tried=True, status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
                            reason=res0.record.get("reason"), p_axis_first=float(p0[0]), p_axis_retry=float(pr[0]),
                            p_edge_first=float(p0[-1]), p_edge_retry=float(pr[-1]))
@@ -1468,7 +1394,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                     prof = initial_profiles
                 fm.restore(snap_init)
                 fm.probe_correction = pc_init.copy()
-                center, res0 = evaluate(th_n, None, None, row["label"], prof)
+                center, res0 = evaluate(th_n, None, row["label"], prof)
                 row.update(tried=True, status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
                            reason=res0.record.get("reason"), neighbor=str(nb.get("label", "not labeled")),
                            params_taken=taken, start_theta=[float(v) for v in th_n],
@@ -1498,7 +1424,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     def column_solve(c, theta, lab):
         """Consistent solve at theta warm from the center; returns the data residuals or None."""
         restore_center(c)
-        trial, tres = evaluate(theta, c["snap"], c["z0"], lab, ref_index=ref_index, start_geometry=c.get("geometry"))
+        trial, tres = evaluate(theta, c["snap"], lab, ref_index=ref_index, start_geometry=c.get("geometry"))
         state_after = fm.snapshot()
         restore_center(c)
         if trial is None:
@@ -1506,15 +1432,11 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         return trial["r_data"], "ok", (state_after, trial)
 
     def lagged_column_solve(c, theta, lab):
-        """ONE forward solve at theta with the center's geometry-dependent inputs (and, on the
-        time-dependent path, the state supplied on the center's geometry); data residuals or None."""
+        """ONE forward solve at theta with the center's geometry-dependent inputs; data residuals or None."""
         restore_center(c)
         p = _to_params(theta, names, base)
         lag = c["res"].lag
-        kw = {}
-        if state_fn is not None:
-            kw["state"] = _scaled_state_fn(state_fn, p, getattr(fm, "ip_measured", None))(lag)
-        sres, _, why = _cm.lagged_solve(fm, lag, kin, src, p, cfg, z0=c["z0"], label=lab, **kw)
+        sres, _, why = _cm.lagged_solve(fm, lag, kin, src, p, cfg, label=lab)
         if sres is None or not sres.converged:
             restore_center(c)
             return None, (why if sres is None else sres.status), None
@@ -1528,7 +1450,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     def measure_noise(c, from_state, lab=None):
         """chi^2 and residual noise of a consistent re-solve: the center's parameters re-solved from a
         different (nearby) starting state."""
-        trial, tres = evaluate(c["theta"], from_state, c["z0"], lab or f"{label}:noise", ref_index=ref_index)
+        trial, tres = evaluate(c["theta"], from_state, lab or f"{label}:noise", ref_index=ref_index)
         restore_center(c)
         if trial is None:
             return dict(status=tres.status)
@@ -1792,7 +1714,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                     continue
                 last_delta = step
                 pred = float(-(g @ step) * 2.0 - step @ A @ step)       # predicted chi^2 decrease (quadratic model)
-                trial, tres = evaluate(tt, center["snap"], center["z0"], f"{label}:it{it}:trial",
+                trial, tres = evaluate(tt, center["snap"], f"{label}:it{it}:trial",
                                        ref_index=ref_index, start_geometry=center.get("geometry"))
                 tr = dict(lam=lam, delta=step.tolist(), capped=bool(capped), predicted_dchi2=pred,
                           status=(tres.status if trial is None else "consistent"), passes=tres.passes,
@@ -1852,7 +1774,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 dgn = np.zeros_like(g)
             tt = np.clip(center["theta"] + dgn, lo, hi)
             if settings.final_gn_step and np.any(tt != center["theta"]):
-                trial, tres = evaluate(tt, center["snap"], center["z0"], f"{label}:it{it}:final_gn",
+                trial, tres = evaluate(tt, center["snap"], f"{label}:it{it}:final_gn",
                                        ref_index=ref_index, start_geometry=center.get("geometry"))
                 fin = dict(delta=(tt - center["theta"]).tolist(), status=(tres.status if trial is None else "consistent"),
                            chi2=None if trial is None else trial["chi2"]["objective"],
@@ -1907,7 +1829,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
 
         defer_box["complete"] = complete
         nan_cov = np.full((len(names), len(names)), np.nan)
-        return FitResult(status=status, params=result_params(center), free=names, theta=center["theta"].copy(),
+        return FitResult(status=status, params=_to_params(center["theta"], names, base), free=names, theta=center["theta"].copy(),
                          sigma=np.full(len(names), np.nan), covariance=nan_cov, chi2=center["chi2"],
                          record=dict(center=center, label=label, status=status,
                                      final_jacobian=dict(deferred=True, note="computed only if this fit is returned "
@@ -1952,41 +1874,16 @@ def correction_prior_sigmas(cfg, settings):
     return [_spec(f"a_corr_{k}", settings)["prior"][1] for k in range(len(cfg.corr_centers_rho))]
 
 
-def _correction_effect_record(center, kin, src, cfg, settings, state_fn):
-    """``record["correction_core_effect"]`` (:func:`.current_model.correction_core_effect`; a record only): for a
-    single-slice fit, the steady re-evaluation at the final center; on the time-dependent path (``state_fn``) it is
-    not computed here (time-series reconstruction is not part of this package yet)."""
+def _correction_effect_record(center, kin, src, cfg, settings):
+    """``record["correction_core_effect"]`` (:func:`.current_model.correction_core_effect`; a record only): the
+    steady re-evaluation at the final center."""
     if center is None or center["res"].assembly is None:
         return dict(computed=False, reason="no consistent center")
-    if state_fn is not None:
-        return dict(computed=False, reason="time-dependent path: recorded by the series in the slice record "
-                                           "(filter.correction_core_effect)")
     try:
         return _cm.steady_correction_effect(center["res"].lag, center["res"].assembly, kin, src, cfg,
-                                            correction_prior_sigmas(cfg, settings), z0=center["z0"])
+                                            correction_prior_sigmas(cfg, settings))
     except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
         return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
-
-
-def _scaled_state_fn(state_fn, params, base_ip=None):
-    """``state_fn`` with the supplied state scaled to the forward solve's Ip target ``|base_ip| (1 + ip_rel)``.
-    The state's own current is its ``meta["ip_A"]`` (the Ip boundary value it was advanced to; set by the caller's
-    state), so a state that already carries the target is NOT rescaled; a state without that record is taken to
-    carry ``base_ip``.  A state function that applies the current corrections over its interval (attribute
-    ``corrections_in_window``, :func:`.current_model.call_state_fn`) receives ``params``.  Unchanged when there is no
-    state function."""
-    if state_fn is None:
-        return None
-    k = 1.0 + float(_cm.full_params(params).get("ip_rel", 0.0))
-
-    def fn(lag, _params=None):
-        st = _cm.call_state_fn(state_fn, lag, params)
-        ip_s = (st.meta or {}).get("ip_A")
-        f = (abs(float(base_ip)) * k / abs(float(ip_s))) if (ip_s and base_ip is not None) else k
-        return st if f == 1.0 else _cm.scale_state(st, f, ip_A=None if ip_s is None or base_ip is None
-                                                    else abs(float(base_ip)) * k)
-    fn.corrections_in_window = bool(getattr(state_fn, "corrections_in_window", False))
-    return fn
 
 
 def _inner_dof_record(fm, groups):
@@ -2087,7 +1984,7 @@ def _final_extra(center, fm, ms, kin=None):
                                   stats=center["res"].solve.stats, solve_status=center["res"].solve.status,
                                   verification=center["res"].solve.record["policy"].get("verification"),
                                   q_check=center["res"].record.get("q_check")),
-                assembly=dict({k: v for k, v in asm.items() if k not in ("orbit_z", "state")}),
+                assembly=dict({k: v for k, v in asm.items() if k != "state"}),
                 constraints=constraints_table(center["all_tab"], ms, list(center["all_tab"].model)),
                 chi2_detail=center["chi2"], boundary=fm.boundary_distance(),
                 coil_currents=_coil_currents(fm, center["res"].solve),
@@ -2210,7 +2107,7 @@ def mse_by_radius(fm, ms):
 
 
 def steady_state_check(fm, kin, src, cfg, params, ms, label):
-    """RECORD that steers nothing (``steady_state_check``; on by default in single-slice fits and series): the
+    """RECORD that steers nothing (``steady_state_check``; on by default): the
     slice's unfitted model steady state -- the consistent solve of ``params`` with the corrections zero, the core
     treatment of ``cfg``, the slice's own inputs and Ip target -- scored on the MSE chords by radius
     (:func:`mse_by_radius`), next to the score of the solver's present state (the slice's own result).  The solver's
@@ -2223,7 +2120,7 @@ def steady_state_check(fm, kin, src, cfg, params, ms, label):
         own = mse_by_radius(fm, ms)
         snap, pc = fm.snapshot(), fm.probe_correction.copy()
         n0, t0 = fm.n_solves, time.perf_counter()
-        p = dict(params, a_corr=(0.0,) * len(cfg.corr_centers_rho), log_strength=None)
+        p = dict(params, a_corr=(0.0,) * len(cfg.corr_centers_rho))
         try:
             r = _cm.consistent_solve(fm, kin, src, p, cfg, label=label)
             ss = mse_by_radius(fm, ms) if r.converged else None
@@ -2234,5 +2131,5 @@ def steady_state_check(fm, kin, src, cfg, params, ms, label):
             fm.probe_correction = pc
         return dict(computed=True, own=own, **st, n_solves=fm.n_solves - n0, wall_s=round(time.perf_counter() - t0, 2),
                     note=STEADY_STATE_CHECK_NOTE)
-    except Exception as exc:  # noqa: BLE001 -- a record must never end a fit or a series
+    except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
         return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])

@@ -6,7 +6,7 @@
 """Live-solver checks of the iteration-limit setting :attr:`OpenFUSIONToolkit.TokaMaker.kinetic.forward.ForwardSettings.solver_maxits`
 (``pytest -m solver``).
 
-Public synthetic fixture only (as ``test_fit_solver.py``): one generation-mode forward solve of the g-file's own
+Public synthetic fixture only (``kinetic_fit_testing``): one generation-mode forward solve of the g-file's own
 current and pressure from the g-file's psi, in three child interpreters (one OFT environment and one TokaMaker
 object per process): the default settings, ``solver_maxits=80`` and ``solver_maxits=3``.  Checked:
 

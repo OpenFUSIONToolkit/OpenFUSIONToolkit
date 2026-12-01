@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 """Live-solver tests (``pytest -m solver``) of two records that steer nothing, on the public synthetic fixture (as
-``test_fit_solver.py``; one child process; package defaults otherwise).
+``kinetic_fit_testing``; one child process; package defaults otherwise).
 
 (a) The vertical-stability coil (VSC) record (``ForwardModel.coil_current_record``): after a consistent solve in
     reconstruction mode (fitted coils with VSC-aware rows), the recorded VSC current equals the value the solver
@@ -62,9 +62,8 @@ def child(out):
     from OpenFUSIONToolkit.TokaMaker.kinetic import diagnostics as D
     from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
     from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
-    from OpenFUSIONToolkit.TokaMaker.kinetic import sawtooth as SAW
     fm, kin, src, cfg, init, ip = _base._setup()
-    truth_p = dict(log_strength=float(np.log(SAW.crash_strength(_base._F_TRUE, _base._RATE_TRUE))), f=_base._F_TRUE)
+    truth_p = {}
     tr = CM.consistent_solve(fm, kin, src, truth_p, cfg, label="truth", initial_profiles=init)
     rec = dict(truth=tr.status)
     gs = fm.gs

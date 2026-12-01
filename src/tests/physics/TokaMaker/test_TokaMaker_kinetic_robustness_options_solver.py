@@ -5,7 +5,7 @@
 #------------------------------------------------------------------------------
 """Live-solver test of the NON-DEFAULT robustness options (``pytest -m solver``) on the public synthetic fixture.
 
-Fixture as ``test_default_core_live.py`` (the truth of ``test_fit_solver.py`` and its noisy synthetic measurements).
+Fixture as ``test_default_core_live.py`` (the truth of ``kinetic_fit_testing`` and its noisy synthetic measurements).
 From the same starting state, the default consistent solve (q floor, default budget and acceleration) and the same
 solve with the EXPERIMENTAL ``pass_relaxation=0.5`` both reach ``"consistent"`` by the unchanged criterion, and
 they reach the same state to within the loop's own state tests (axis within ``state_axis_m``, l_i, q0 and Ip within
@@ -39,14 +39,11 @@ ARMS = (("default", {}), ("relaxation", dict(pass_relaxation=0.5)))
 
 def child(out):
     import dataclasses
-    import math
     from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
     from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
-    from OpenFUSIONToolkit.TokaMaker.kinetic import sawtooth as SAW
     rec = {}
-    fm, kin, src, cfg_orb, init, ip = B._setup()
-    tr = CM.consistent_solve(fm, kin, src, dict(log_strength=float(math.log(SAW.crash_strength(B._F_TRUE, B._RATE_TRUE))),
-                                                f=B._F_TRUE), cfg_orb, label="truth", initial_profiles=init)
+    fm, kin, src, cfg_truth, init, ip = B._setup()
+    tr = CM.consistent_solve(fm, kin, src, {}, cfg_truth, label="truth", initial_profiles=init)
     rec["truth"] = dict(status=tr.status)
     if not tr.converged:
         json.dump(B._jsonable(rec), open(out, "w"))
@@ -56,7 +53,7 @@ def child(out):
     roles = {n: ("held" if n.startswith("E") else ("free" if n in ("F8A", "F8B") else "fitted")) for n in gs.coil_sets}
     noisy = B._measurements(gs, B._sensors(gs), roles, ip, np.random.default_rng(B._SEED))
     fm.reconfigure(noisy, np.asarray(gs.trace_surf(0.999), float), roles, case_id="noisy")
-    base = CM.CurrentModelSettings(r0=cfg_orb.r0)
+    base = CM.CurrentModelSettings(r0=cfg_truth.r0)
     rec["criteria"] = dict(state_axis_m=base.state_axis_m, state_rel=base.state_rel, pass_tol=base.pass_tol,
                            max_passes=base.max_passes)
     pc0 = fm.probe_correction.copy()

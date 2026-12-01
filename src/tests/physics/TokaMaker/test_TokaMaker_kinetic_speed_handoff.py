@@ -70,11 +70,11 @@ class Recorder:
             self.evals.append(lag)
             return lag
 
-        def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
+        def assemble(lag, kin, src, params, cfg, ip):
             self.seen.append(lag)
             out = np.full(N, float(kin.target)) + 0.25 * (lag["state"] - float(kin.target))
             lag["nested"]["v"].append(2.0)          # an assembly that changes what it was given must not leak
-            return dict(orbit_z=None, wall_s=0.0, fractions={}, sawtooth={}, knots={"n": N}, jphi_cmp=out, jphi=out,
+            return dict(wall_s=0.0, fractions={}, sawtooth={}, knots={"n": N}, jphi_cmp=out, jphi=out,
                         x=RHO, p=np.zeros(N))
 
         monkeypatch.setattr(CM, "evaluate_geometry", evaluate_geometry)

@@ -240,9 +240,9 @@ def test_pass_loop_records_the_label_change_per_pass(monkeypatch):
         made.append(pl)
         return dict(wall_s=0.0, placement=pl)
 
-    def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
+    def assemble(lag, kin, src, params, cfg, ip):
         out = xstar + 0.5 * (fm.state - xstar)
-        return dict(orbit_z=None, wall_s=0.0, fractions={}, sawtooth={}, knots={"n": n}, jphi_cmp=out, jphi=out,
+        return dict(wall_s=0.0, fractions={}, sawtooth={}, knots={"n": n}, jphi_cmp=out, jphi=out,
                     x=rho, rho_knots=rho, rho_cmp=rho, p=np.zeros(n))
 
     monkeypatch.setattr(CM, "evaluate_geometry", geom)
@@ -342,7 +342,7 @@ def _fit(monkeypatch, kin, fail=lambda kin, label: False, start_retry=False, lag
     tapered."""
     seen = []
 
-    def consistent(fm_, kin_, src, params, cfg, start, z0, label, initial_profiles=None, state_fn=None, **kw):
+    def consistent(fm_, kin_, src, params, cfg, start, label, initial_profiles=None, **kw):
         fm_.n_solves += 3
         placed_now = bool(getattr(kin_, "placed_by_minor_radius", lambda: False)())
         if isinstance(fm_, BookFM):
@@ -351,20 +351,20 @@ def _fit(monkeypatch, kin, fail=lambda kin, label: False, start_retry=False, lag
         seen.append(dict(label=label, placed=bool(getattr(kin_, "placed_by_minor_radius", lambda: False)()),
                          kin=kin_))
         if ok:
-            fm_.theta_state = params["log_strength"]
+            fm_.theta_state = params["s_bs"]
         solve = SimpleNamespace(stats={"q_0": 1.0}, status="converged" if ok else "failed",
                                 record={"policy": {"verification": {"verdict": "PASS"}}})
         lag, fin, passes = ({"lag": True}, None, [])
         if ok and lag_of is not None:
             lag, fin, passes = lag_of(kin_)
         return CM.ConsistentResult(ok, "consistent" if ok else "solve_failed", 3,
-                                   {"orbit_z": None, "fractions": {}} if ok else None, lag, solve,
+                                   {"fractions": {}} if ok else None, lag, solve,
                                    {"passes": passes, "reason": None if ok else "injected"}, 0.01,
                                    final_geometry=fin)
 
-    def lagged(fm_, lag, kin_, src, params, cfg, ip=None, start=None, z0=None, label=""):
+    def lagged(fm_, lag, kin_, src, params, cfg, ip=None, start=None, label=""):
         fm_.n_solves += 1
-        fm_.theta_state = params["log_strength"]
+        fm_.theta_state = params["s_bs"]
         return SimpleNamespace(converged=True, status="converged"), {}, "converged"
 
     def residual_vector(fm_, ms, groups, settings, roles):
@@ -379,9 +379,9 @@ def _fit(monkeypatch, kin, fail=lambda kin, label: False, start_retry=False, lag
     monkeypatch.setattr(FIT, "constraints_table", lambda *a, **k: {})
     fm = FakeFM() if fm is None else fm
     src = SimpleNamespace(source="toy", convention={})
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
-    fs = FIT.FitSettings(anchor_follow=False, free=("log_strength", "a_corr"), start_retry=start_retry)
-    out = FIT.reconstruct(fm, kin, src, cfg, fs, params0=dict(log_strength=0.5, f=0.37), initial_profiles=INIT,
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    fs = FIT.FitSettings(anchor_follow=False, free=("s_bs", "a_corr"), start_retry=start_retry)
+    out = FIT.reconstruct(fm, kin, src, cfg, fs, params0=dict(s_bs=0.5), initial_profiles=INIT,
                           steady_state_check=False)
     return out, seen, fm
 

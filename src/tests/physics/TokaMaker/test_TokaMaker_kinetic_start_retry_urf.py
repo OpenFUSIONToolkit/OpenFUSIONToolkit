@@ -20,7 +20,7 @@ from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
 from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
 from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import ConstraintGroup, MeasurementSet
 
-SAW_FREE = ("log_strength", "a_corr")
+SAW_FREE = ("s_bs", "a_corr")
 A = np.array([[2.0], [-1.0], [0.5], [3.0]])
 B = np.array([0.3, -0.2, 0.1, 0.05])
 TRUE = 2.0
@@ -59,22 +59,22 @@ def _install(monkeypatch, fail_labels=()):
     """The consistent solve fails when its label ends with one of ``fail_labels``; every first-solve input is kept."""
     seen = []
 
-    def consistent(fm_, kin, src, params, cfg, start, z0, label, initial_profiles=None, state_fn=None):
+    def consistent(fm_, kin, src, params, cfg, start, label, initial_profiles=None):
         fm_.n_solves += 3
         ok = not any(label.endswith(s) for s in fail_labels)
         if ":center0" in label:
             seen.append(dict(label=label, initial_profiles=initial_profiles, params=dict(params)))
         if ok:
-            fm_.theta_state = params["log_strength"]
+            fm_.theta_state = params["s_bs"]
         solve = SimpleNamespace(stats={"q_0": 1.0}, status="converged" if ok else "failed",
                                 record={"policy": {"verification": {"verdict": "PASS"}}})
         return CM.ConsistentResult(ok, "consistent" if ok else "solve_failed", 3,
-                                   {"orbit_z": None, "fractions": {}} if ok else None, {"lag": True}, solve,
+                                   {"fractions": {}} if ok else None, {"lag": True}, solve,
                                    {"passes": [], "reason": None if ok else "injected"}, 0.01)
 
-    def lagged(fm_, lag, kin, src, params, cfg, ip=None, start=None, z0=None, label=""):
+    def lagged(fm_, lag, kin, src, params, cfg, ip=None, start=None, label=""):
         fm_.n_solves += 1
-        fm_.theta_state = params["log_strength"]
+        fm_.theta_state = params["s_bs"]
         return SimpleNamespace(converged=True, status="converged"), {}, "converged"
 
     def residual_vector(fm_, ms, groups, settings, roles):
@@ -94,9 +94,9 @@ def _fit(monkeypatch, fail_labels=(), start_retry=False, inputs=None, initial=(X
     fm = FakeFM()
     seen = _install(monkeypatch, fail_labels)
     kin, src = SimpleNamespace(source="toy"), SimpleNamespace(source="toy", convention={})
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
+    cfg = CM.CurrentModelSettings(r0=1.0)
     fs = FIT.FitSettings(anchor_follow=False, free=SAW_FREE, start_retry=start_retry)
-    out = FIT.reconstruct(fm, kin, src, cfg, fs, params0=dict(log_strength=0.5, f=0.37), initial_profiles=initial,
+    out = FIT.reconstruct(fm, kin, src, cfg, fs, params0=dict(s_bs=0.5), initial_profiles=initial,
                           start_retry_inputs=inputs, steady_state_check=False)
     return out, seen, fm
 
@@ -129,7 +129,7 @@ def test_start_retry_inputs_are_checked():
 # ------------------------------------------------------------------ the retry ladder: behavior
 def test_off_a_failed_start_fails_as_before_with_no_retry(monkeypatch):
     out, seen, _ = _fit(monkeypatch, fail_labels=(":center0",),
-                        inputs=dict(anchor_pressure=(X0, P_ANCHOR), neighbor=dict(params=dict(log_strength=1.0))))
+                        inputs=dict(anchor_pressure=(X0, P_ANCHOR), neighbor=dict(params=dict(s_bs=1.0))))
     assert out.status == "failed_initial_consistency"
     assert "start_retry" not in out.record
     assert [s["label"] for s in seen] == ["fit:center0"]
@@ -146,13 +146,13 @@ def test_on_with_a_good_start_is_the_default_fit(monkeypatch):
 def test_anchor_pressure_rung_keeps_the_current_and_replaces_only_the_pressure(monkeypatch):
     out, seen, fm = _fit(monkeypatch, fail_labels=(":center0",), start_retry=True,
                          inputs=dict(anchor_pressure=(np.linspace(0, 1, 51), 2.5e4 * (1 - np.linspace(0, 1, 51) ** 2)),
-                                     neighbor=dict(params=dict(log_strength=1.0))))
+                                     neighbor=dict(params=dict(s_bs=1.0))))
     assert out.status == "converged"
     assert [s["label"] for s in seen] == ["fit:center0", "fit:center0:retry_anchor_pressure"]
     x, j, p = seen[1]["initial_profiles"]
     assert np.array_equal(x, X0) and np.array_equal(j, J0)
     np.testing.assert_allclose(p, P_ANCHOR, rtol=1e-12)
-    assert seen[1]["params"]["log_strength"] == seen[0]["params"]["log_strength"]
+    assert seen[1]["params"]["s_bs"] == seen[0]["params"]["s_bs"]
     sr = out.record["start_retry"]
     assert sr["recovered_by"] == "anchor_pressure" and sr["first_attempt"]["status"] == "solve_failed"
     assert [r["rung"] for r in sr["rungs"]] == ["anchor_pressure"] and sr["rungs"][0]["tried"] is True
@@ -165,16 +165,16 @@ def test_neighbor_rung_takes_the_neighbor_parameters_and_profiles(monkeypatch):
     jn, pn = 0.9 * J0, 0.8 * P_KIN
     out, seen, _ = _fit(monkeypatch, fail_labels=(":center0", ":retry_anchor_pressure"), start_retry=True,
                         inputs=dict(anchor_pressure=(X0, P_ANCHOR),
-                                    neighbor=dict(params=dict(log_strength=1.7, s_bs=2.0), label="slice t-1",
+                                    neighbor=dict(params=dict(s_bs=1.7, s_cd=2.0), label="slice t-1",
                                                   initial_profiles=(X0, jn, pn))))
     assert out.status == "converged"
     assert [s["label"] for s in seen][-1] == "fit:center0:retry_neighbor"
-    assert seen[-1]["params"]["log_strength"] == pytest.approx(1.7)
+    assert seen[-1]["params"]["s_bs"] == pytest.approx(1.7)
     assert np.array_equal(seen[-1]["initial_profiles"][1], jn) and np.array_equal(seen[-1]["initial_profiles"][2], pn)
     sr = out.record["start_retry"]
     assert sr["recovered_by"] == "neighbor"
     nb = sr["rungs"][1]
-    assert nb["tried"] and nb["neighbor"] == "slice t-1" and nb["params_taken"] == {"log_strength": 1.7}
+    assert nb["tried"] and nb["neighbor"] == "slice t-1" and nb["params_taken"] == {"s_bs": 1.7}
     assert sr["rungs"][0]["tried"] and sr["rungs"][0]["status"] == "solve_failed"
 
 
@@ -191,11 +191,11 @@ def test_rungs_are_skipped_with_reasons_and_the_fit_still_fails(monkeypatch):
     out2, _, _ = _fit(monkeypatch, fail_labels=(":center0",), start_retry=True)
     assert "no anchor pressure" in out2.record["start_retry"]["rungs"][0]["reason"]
     # neighbor rung clips its parameters to the bounds and fails when its solve fails
-    hi = FIT.PARAMETERS["log_strength"]["bounds"][1]
+    hi = FIT.PARAMETERS["s_bs"]["bounds"][1]
     out3, seen3, _ = _fit(monkeypatch, fail_labels=(":center0", ":retry_neighbor"), start_retry=True,
-                          inputs=dict(neighbor=dict(params=dict(log_strength=hi + 10.0))))
+                          inputs=dict(neighbor=dict(params=dict(s_bs=hi + 10.0))))
     assert out3.status == "failed_initial_consistency"
-    assert seen3[-1]["params"]["log_strength"] == pytest.approx(hi)
+    assert seen3[-1]["params"]["s_bs"] == pytest.approx(hi)
     assert out3.record["start_retry"]["rungs"][1]["status"] == "solve_failed"
 
 

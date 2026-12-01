@@ -6,11 +6,11 @@
 """Live-solver test of the DEFAULT core treatment (``pytest -m solver``): the resistive q floor of
 ``current_model.CurrentModelSettings()`` and the default fit ``fit.FitSettings()`` on the public synthetic fixture.
 
-Fixture as ``test_fit_solver.py`` (its truth: the sawtoothing L-mode slice made with the opt-in periodic orbit, and
-its noisy synthetic measurements).  The default model is NOT the truth model, so nothing is asserted about the
-parameters: (a) the relaxed consistent solve under the default settings (q floor 1, resistive form, the default pass
-budget and acceleration) reaches ``"consistent"``, the floor acts on this case (q0 below 1 in the plain steady state),
-its q check passes, and Ip is the target; (b) one default fit stops by a stopping test.  No setting, tolerance or pass
+Fixture of ``kinetic_fit_testing`` (its truth: the default model's consistent state at the default parameters, and
+its noisy synthetic measurements).  Nothing is asserted about the parameters: (a) the relaxed consistent solve under
+the default settings (q floor 1, the default pass budget and acceleration) reaches ``"consistent"``, the floor acts
+on this case (q0 below 1 in the plain steady state), its q check passes, and Ip is the target; (b) one default fit
+stops by a stopping test.  No setting, tolerance or pass
 budget is changed for this test.
 
 ``OFT_env`` is a per-process singleton, so the live work runs in one child interpreter that writes JSON.
@@ -36,14 +36,11 @@ pytestmark = pytest.mark.slow
 
 
 def child(out):
-    import math
     from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
     from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
-    from OpenFUSIONToolkit.TokaMaker.kinetic import sawtooth as SAW
     rec = {}
-    fm, kin, src, cfg_orb, init, ip = B._setup()
-    tr = CM.consistent_solve(fm, kin, src, dict(log_strength=float(math.log(SAW.crash_strength(B._F_TRUE, B._RATE_TRUE))),
-                                                f=B._F_TRUE), cfg_orb, label="truth", initial_profiles=init)
+    fm, kin, src, cfg_truth, init, ip = B._setup()
+    tr = CM.consistent_solve(fm, kin, src, {}, cfg_truth, label="truth", initial_profiles=init)
     rec["truth"] = dict(status=tr.status)
     if not tr.converged:
         json.dump(B._jsonable(rec), open(out, "w"))
@@ -53,8 +50,8 @@ def child(out):
     roles = {n: ("held" if n.startswith("E") else ("free" if n in ("F8A", "F8B") else "fitted")) for n in gs.coil_sets}
     noisy = B._measurements(gs, B._sensors(gs), roles, ip, np.random.default_rng(B._SEED))
     fm.reconfigure(noisy, np.asarray(gs.trace_surf(0.999), float), roles, case_id="noisy")
-    cfg = CM.CurrentModelSettings(r0=cfg_orb.r0)
-    rec["cfg"] = dict(core_relaxation=cfg.core_relaxation, q_floor=cfg.q_floor, q_floor_form=cfg.q_floor_form,
+    cfg = CM.CurrentModelSettings(r0=cfg_truth.r0)
+    rec["cfg"] = dict(core_relaxation=cfg.core_relaxation, q_floor=cfg.q_floor,
                       max_passes=cfg.max_passes, pass_tol=cfg.pass_tol, pass_acceleration=cfg.pass_acceleration)
     r0 = CM.consistent_solve(fm, kin, src, {}, cfg, start=snap, label="default")
     rec["relaxed"] = dict(status=r0.status, passes=r0.passes, reason=r0.record.get("reason"),
@@ -85,12 +82,12 @@ def result(tmp_path_factory):
 
 def test_default_relaxed_solve_is_consistent(result):
     assert result["truth"]["status"] == "consistent", result["truth"]
-    assert result["cfg"] == dict(core_relaxation="q_floor", q_floor=1.0, q_floor_form="resistive", max_passes=15,
+    assert result["cfg"] == dict(core_relaxation="q_floor", q_floor=1.0, max_passes=15,
                                  pass_tol=1e-5, pass_acceleration="anderson")
     r = result["relaxed"]
     assert r["status"] == "consistent", r
     core = r["core"]
-    assert core["core_relaxation"] == "q_floor" and core["q_floor_form"] == "resistive"
+    assert core["core_relaxation"] == "q_floor"
     assert core["acted"] and core["q_min_before"] < 1.0 and core["n_cells_flattened"] >= 1
     assert r["q_check"]["passed"] is True
     assert r["ip"] == pytest.approx(r["ip_target"], rel=1e-3)
@@ -100,7 +97,7 @@ def test_default_fit_stops_by_a_stopping_test(result):
     f = result["fit"]
     assert f["status"] in ("converged", "converged_within_noise"), f["status"]
     assert f["core"]["core_relaxation"] == "q_floor" and "q_axis_model_minus_floor" in f["core_vs_floor"]
-    assert f["params"]["f"] is None and f["params"]["log_strength"] is None
+    assert "f" not in f["params"] and "log_strength" not in f["params"]
 
 
 if __name__ == "__main__":

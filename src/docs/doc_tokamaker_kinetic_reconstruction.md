@@ -106,8 +106,7 @@ record (`start_retry`). `FitSettings(start_retry=False)` turns it off.
 - The plasma current must be positive in the discharge's frame (a reversed-current discharge is refused; the
   toroidal field may have either sign).
 
-**Opt-in items, not validated.** The sawtooth core treatments `core_relaxation='periodic_orbit'` and
-`'crash_times'`, the `'sharp'` q-floor form and the other non-default floor options, the edge pressure-gradient taper
+**Opt-in items, not validated.** The edge pressure-gradient taper
 (a workaround for solver builds without the cut-cell boundary quadrature), the experimental under-relaxation of the
 consistency loop (`pass_relaxation`), lagged Jacobian columns, the noise retry and stall diagnostics of the fit, the
 solver's under-relaxation factor (`ForwardSettings.solver_urf`), a finite-element order of 3 or 4

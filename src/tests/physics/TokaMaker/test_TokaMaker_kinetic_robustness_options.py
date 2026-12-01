@@ -78,10 +78,10 @@ class LoopFM:
 def _install_loop(monkeypatch, fm, G):
     monkeypatch.setattr(CM, "evaluate_geometry", lambda gs, kin, cfg: dict(wall_s=0.0))
 
-    def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
+    def assemble(lag, kin, src, params, cfg, ip):
         out = G(fm.state)
         fm.last_assembled = out.copy()
-        return dict(orbit_z=None, wall_s=0.0, fractions={}, sawtooth={}, knots={"n": N}, jphi_cmp=out, jphi=out,
+        return dict(wall_s=0.0, fractions={}, sawtooth={}, knots={"n": N}, jphi_cmp=out, jphi=out,
                     x=RHO, rho_knots=RHO, rho_cmp=RHO, p=np.zeros(N))
 
     monkeypatch.setattr(CM, "assemble", assemble)
@@ -240,18 +240,18 @@ def _install_fit(monkeypatch, fm, resid, fail=None, reject_trials=False):
     labels = []
     calls = []
 
-    def consistent(fm_, kin, src, params, cfg, start, z0, label, initial_profiles=None, state_fn=None):
+    def consistent(fm_, kin, src, params, cfg, start, label, initial_profiles=None):
         labels.append(label)
-        calls.append(dict(label=label, theta=params["log_strength"],
+        calls.append(dict(label=label, theta=params["s_bs"],
                           start=(None if start is None else (start.get("theta") or (None,))[0])))
         fm_.n_solves += 3
         ok = not (fail is not None and fail(label))
         if ok:
-            fm_.theta_state = (params["log_strength"], ":trial" in label and reject_trials)
+            fm_.theta_state = (params["s_bs"], ":trial" in label and reject_trials)
         solve = SimpleNamespace(stats={"q_0": 1.0}, status="converged" if ok else "failed_verification",
                                 record={"policy": {"verification": {"verdict": "PASS" if ok else "FAIL"}}})
         return CM.ConsistentResult(ok, "consistent" if ok else "solve_failed", 3,
-                                   {"orbit_z": None, "fractions": {}} if ok else None, {"lag": True}, solve,
+                                   {"fractions": {}} if ok else None, {"lag": True}, solve,
                                    {"passes": [], "reason": None if ok else "injected"}, 0.01)
 
     def residual_vector(fm_, ms, groups, settings, roles):
@@ -283,8 +283,8 @@ def _fs(**kw):
 
 def _fit(fm, fs, theta0):
     kin, src = SimpleNamespace(source="toy"), SimpleNamespace(source="toy", convention={})
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
-    return FIT.reconstruct(fm, kin, src, cfg, fs, params0=dict(log_strength=theta0, f=0.37))
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    return FIT.reconstruct(fm, kin, src, cfg, fs, params0=dict(s_bs=theta0))
 
 
 def test_noise_retry_from_the_stated_state(monkeypatch):
@@ -292,19 +292,19 @@ def test_noise_retry_from_the_stated_state(monkeypatch):
     first = lambda lab: lab.endswith(":noise")  # noqa: E731 -- only the first noise re-solve fails
     fm = FitFM()
     _install_fit(monkeypatch, fm, lin, fail=first)
-    out = _fit(fm, _fs(free=("log_strength", "a_corr")), 0.5)
+    out = _fit(fm, _fs(free=("s_bs", "a_corr")), 0.5)
     assert out.status == "jacobian_failed"
     assert out.record["noise"]["status"] == "solve_failed" and "retries" not in out.record["noise"]
     assert "robustness" not in out.record
     fm = FitFM()
     labels = _install_fit(monkeypatch, fm, lin, fail=first)
-    out = _fit(fm, _fs(free=("log_strength", "a_corr"), noise_retries=1), 0.5)
+    out = _fit(fm, _fs(free=("s_bs", "a_corr"), noise_retries=1), 0.5)
     assert out.status in ("converged", "converged_within_noise"), out.status
     rt = out.record["noise"]["retries"]
     assert rt["first_status"] == "solve_failed" and rt["setting"] == 1
     a0 = rt["attempts"][0]
-    assert a0["status"] == "ok" and a0["step_multiple"] == -1.0 and a0["parameter"] == "log_strength"
-    h = FIT.PARAMETERS["log_strength"]["step0"]
+    assert a0["status"] == "ok" and a0["step_multiple"] == -1.0 and a0["parameter"] == "s_bs"
+    h = FIT.PARAMETERS["s_bs"]["step0"]
     assert a0["step"] == pytest.approx(-h)
     assert out.record["noise"]["status"] == "ok"
     assert any(lab.endswith(":noise_state_retry1") for lab in labels)
@@ -330,7 +330,7 @@ def test_no_retry_when_the_first_measurement_succeeds(monkeypatch):
     for n in (0, 1):
         fm = FitFM()
         labels = _install_fit(monkeypatch, fm, lin)
-        out[n] = (_fit(fm, _fs(free=("log_strength", "a_corr"), noise_retries=n), 0.5), labels)
+        out[n] = (_fit(fm, _fs(free=("s_bs", "a_corr"), noise_retries=n), 0.5), labels)
     (o0, l0), (o1, l1) = out[0], out[1]
     assert not any("retry" in lab for lab in l1) and l1 == l0
     assert "retries" not in o1.record["noise"] and o1.record["noise"] == o0.record["noise"]
@@ -340,11 +340,11 @@ def test_no_retry_when_the_first_measurement_succeeds(monkeypatch):
 def test_retry_outside_the_bounds_is_skipped(monkeypatch):
     lin = lambda th: A * (th - TRUE) + B  # noqa: E731
     first = lambda lab: lab.endswith(":noise")  # noqa: E731
-    lo = FIT.PARAMETERS["log_strength"]["bounds"][0]
-    h = FIT.PARAMETERS["log_strength"]["step0"]
+    lo = FIT.PARAMETERS["s_bs"]["bounds"][0]
+    h = FIT.PARAMETERS["s_bs"]["step0"]
     fm = FitFM()
     labels = _install_fit(monkeypatch, fm, lin, fail=first)
-    out = _fit(fm, _fs(free=("log_strength", "a_corr"), noise_retries=1), lo + 0.5 * h)
+    out = _fit(fm, _fs(free=("s_bs", "a_corr"), noise_retries=1), lo + 0.5 * h)
     assert out.status == "jacobian_failed"
     att = out.record["noise"]["retries"]["attempts"]
     assert len(att) == 1 and att[0]["status"].startswith("starting state outside the parameter bounds")
@@ -377,13 +377,13 @@ def _map_point(prior_mu, prior_sigma):
 def test_stall_diagnostics_record_and_never_steer(monkeypatch):
     """At a stall on biased forward columns, the diagnostic records that the central-column test (a) would hold, and
     the fit is still the default's stall: same status, same parameters, same chi^2."""
-    mu, sig = FIT.PARAMETERS["log_strength"]["prior"]
+    mu, sig = FIT.PARAMETERS["s_bs"]["prior"]
     th0 = _map_point(mu, sig)
     out, labels = {}, {}
     for opt in (False, True):
         fm = FitFM()
         labels[opt] = _install_fit(monkeypatch, fm, _quadratic, reject_trials=True)
-        out[opt] = _fit(fm, _fs(free=("log_strength",), stall_diagnostics=opt), th0)
+        out[opt] = _fit(fm, _fs(free=("s_bs",), stall_diagnostics=opt), th0)
     d, c = out[False], out[True]
     assert d.status == c.status == "stalled_no_significant_descent"
     assert np.array_equal(d.theta, c.theta) and d.chi2["objective"] == c.chi2["objective"]
@@ -407,7 +407,7 @@ def test_stall_diagnostics_on_a_linear_model(monkeypatch):
     lin = lambda th: A * (th - TRUE) + B  # noqa: E731
     fm = FitFM()
     _install_fit(monkeypatch, fm, lin, reject_trials=True)
-    c = _fit(fm, _fs(free=("log_strength",), stall_diagnostics=True), 0.5)
+    c = _fit(fm, _fs(free=("s_bs",), stall_diagnostics=True), 0.5)
     assert c.status == "stalled_no_significant_descent"
     sd = c.record["iterations"][0]["stall_diagnostics"]
     # forward differences of a linear model are exact: the central columns equal them

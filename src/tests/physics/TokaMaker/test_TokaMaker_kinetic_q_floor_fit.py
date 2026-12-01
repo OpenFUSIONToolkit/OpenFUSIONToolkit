@@ -9,14 +9,10 @@ forward model (no solver).
 
 Checked: a fit made inside an open branch log appends its assemblies to it; a branch flip at the branch boundary
 is recorded on a fit and the record changes nothing; the floor-effect record and the floor records cannot change a
-fit (default path and sawtooth path); the opt-in frozen branch keeps the first assembly's branch for the whole fit;
-the fit's default free parameter is the correction amplitude, and the fit refuses the sawtooth parameters on the
-default core treatment (the two assertions removed from the q-floor files of the kinetic helper package).
+fit; the fit's default free parameters are the correction amplitudes and the pressure factor.
 """
-from types import SimpleNamespace
 
 import numpy as np
-import pytest
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
 from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
@@ -24,7 +20,6 @@ from OpenFUSIONToolkit.TokaMaker.kinetic import sawtooth as SAW
 from OpenFUSIONToolkit.TokaMaker.kinetic.diffusion import CurrentState
 import test_TokaMaker_kinetic_fit_unit as FU
 from test_TokaMaker_kinetic_q_floor_continuous import GEO, IP_MET, LR, Q_LAND, _fq
-import test_TokaMaker_kinetic_q_floor_continuous as _QCC
 
 CENTERS = np.array([0.15, 0.3, 0.45, 0.6])
 
@@ -48,14 +43,14 @@ def _default_fit(monkeypatch, ip=IP_MET, q_floor=1.0, free=("a_corr",), target_s
         fm_.r = (np.interp(CENTERS, asm["q_model"]["rho"], asm["q_model"]["q"]) - target) / 0.02
         return asm
 
-    def consistent(fm_, kin_, src_, params, cfg_, start, z0, label, initial_profiles=None, state_fn=None):
+    def consistent(fm_, kin_, src_, params, cfg_, start, label, initial_profiles=None):
         fm_.n_solves += 1
         asm = _eval(fm_, params)
         solve = FU.SimpleNamespace(stats={"q_0": 1.0}, status="converged", converged=True,
                                    record={"policy": {"verification": {"verdict": "PASS"}}})
         return CM.ConsistentResult(True, "consistent", 1, asm, lag, solve, {"passes": [], "reason": None}, 0.01)
 
-    def lagged(fm_, lag_, kin_, src_, params, cfg_, ip=None, start=None, z0=None, label="", state=None):
+    def lagged(fm_, lag_, kin_, src_, params, cfg_, ip=None, start=None, label=""):
         fm_.n_solves += 1
         asm = _eval(fm_, params)
         return FU.SimpleNamespace(converged=True, status="converged"), asm, "converged"
@@ -140,7 +135,7 @@ def test_branch_flip_is_recorded_on_a_fit_at_the_branch_boundary_and_the_record_
 
 def test_floor_effect_is_a_record_that_cannot_change_a_fit(monkeypatch):
     kin, src = FU._kin()
-    cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="periodic_orbit")
+    cfg = CM.CurrentModelSettings(r0=1.0)
     outs, calls = {}, []
     real = CM.floor_effect_record
 
@@ -162,7 +157,7 @@ def test_floor_effect_is_a_record_that_cannot_change_a_fit(monkeypatch):
         monkeypatch.setattr(CM, "floor_effect_record", fn)
         n0 = len(calls)
         outs[name] = FIT.reconstruct(fm, kin, src, cfg, FU._fs(free=FU.SAW_FREE),
-                                     params0=dict(log_strength=0.5, f=0.37))
+                                     params0=dict(s_bs=0.5))
         assert len(calls) == n0 + 1                       # made once, at the end
     ref = outs["real"]
     assert ref.record["floor_effect"]["note"].startswith("record only")
@@ -215,44 +210,7 @@ def test_floor_records_cannot_change_a_default_path_fit(monkeypatch):
             assert o.record["floor_effect"]["computed"] is False
 
 
-# the options file's ``QC`` is the continuous-floor test module (helpers by name; the fit helpers are defined above)
-QC = SimpleNamespace(**{k: getattr(_QCC, k) for k in dir(_QCC) if not k.startswith("__")},
-                     CENTERS=CENTERS, _default_fit=_default_fit, _assert_same_fit=_assert_same_fit,
-                     _boundary_level=_boundary_level)
-
-
-def _fit_with(monkeypatch, level, free=("s_bs", "a_corr"), **cfg_kw):
-    """:func:`test_q_floor_continuous._default_fit` with extra model settings."""
-    real = CM.CurrentModelSettings
-
-    def settings(*a, **k):
-        return real(*a, **dict(k, **cfg_kw))
-    with monkeypatch.context() as mp:
-        mp.setattr(QC.CM, "CurrentModelSettings", settings)
-        return QC._default_fit(mp, q_floor=level, free=free)
-
-
-def test_frozen_branch_keeps_the_first_assemblys_branch_for_the_whole_fit(monkeypatch):
-    """At the branch boundary the default fit's record shows a flip; with the frozen branch every assembly of the fit
-    is on the first assembly's branch (no change, no mixed Jacobian), recorded as frozen."""
-    level, dq = QC._boundary_level()
-    ref = QC._default_fit(monkeypatch, q_floor=level, free=("s_bs", "a_corr"))
-    assert ref.record["floor_branch_record"]["branch_changed"] is True
-    fz = _fit_with(monkeypatch, level, q_floor_branch_freeze="first_assembly")
-    r = fz.record["floor_branch_record"]
-    assert r["branch_changed"] is False and r["n_jacobians_mixed_branches"] == 0 and r["n_assemblies"] > 0
-    c = fz.record["core"]
-    assert c["branch_frozen"] is True and c["branch_freeze"].startswith("branch frozen")
-    assert fz.record["model_settings"]["q_floor_branch_freeze"] == "first_assembly"
-    assert CM._BRANCH_FREEZE.get() is None
-
-
 def test_fit_default_frees_the_correction_amplitude_only():
     assert FIT.FitSettings().free == ("a_corr", "s_press")
 
 
-def test_fit_refuses_the_sawtooth_parameters_on_the_default_core_treatment():
-    lag, kin, src = LR._fixture_inputs()
-    with pytest.raises(ValueError, match="opt-in sawtooth core treatments"):
-        FIT.reconstruct(SimpleNamespace(ms=None), kin, src, CM.CurrentModelSettings(r0=GEO.R0),
-                        FIT.FitSettings(free=("log_strength", "a_corr"), anchor_follow=False))

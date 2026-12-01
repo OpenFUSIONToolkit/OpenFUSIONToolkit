@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 """Shared fixture of the live-solver tests of the kinetic reconstruction (``TokaMaker.kinetic``): a synthetic
-sawtoothing L-mode slice built IN CODE on the DIII-D-like mesh of the TokaMaker tests (``DIIID_mesh.h5``), so that
+L-mode slice built IN CODE on the DIII-D-like mesh of the TokaMaker tests (``DIIID_mesh.h5``), so that
 no equilibrium or profile file is needed.
 
 The case is built from its generating recipe: the kinetic profiles are the recipe's analytic
@@ -43,9 +43,8 @@ TI = (0.17, 0.55, 4.0, 1.0, 1.7, 0.16, 1.0)        # keV
 ZEFF = (1.4, 1.5, 1.6, 3.6, 3.2, 0.1, 1.0)
 JPHI = (0.0, 0.11, 2.4, 1.1, 1.7, 0.011, 0.98)     # <j_phi> shape [MA/m^2] (amplitude set by Ip)
 SOL_DECAY = 0.05
-# the fit tests' truth (a 50 ms period at f = 0.37 of the opt-in periodic orbit) and noise seed
+# noise seed of the synthetic measurements
 _SEED = 20261110
-_F_TRUE, _RATE_TRUE = 0.37, 20.0
 _XS = np.linspace(0.0, 1.0, 4001)
 
 
@@ -119,8 +118,8 @@ def _setup(**forward_kw):
     nk = np.interp(xj, pn, ne)
     pk = EC * (nk * np.interp(xj, pn, te) + np.interp(xj, pn, ni) * np.interp(xj, pn, ti))
     init = (xj, 1e6 * prof(xj, JPHI), pk)
-    # the truth is a sawtoothing slice made with the opt-in periodic orbit (the fits free its strength)
-    cfg = CM.CurrentModelSettings(r0=R0, core_relaxation="periodic_orbit")
+    # the truth is the default current model (resistive q floor) at its default parameters
+    cfg = CM.CurrentModelSettings(r0=R0)
     return fm, kin, src, cfg, init, IP
 
 

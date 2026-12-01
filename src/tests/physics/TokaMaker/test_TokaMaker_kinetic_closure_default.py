@@ -36,8 +36,7 @@ Checked:
     least 3 mm rms and 5 mm at most from the truth's boundary;
 (b) the fit stops by a stopping test (``converged`` or ``converged_within_noise``) on the default free set;
 (c) every free parameter is within ``_K_SIGMA`` = 3 of its own Laplace sigmas of its true value;
-(d) the data chi^2 lies in the two-sided 1e-4 band of chi^2(N - n_params - inner_dof), as in the closure of
-    ``test_TokaMaker_kinetic_fit_solver``;
+(d) the data chi^2 lies in the two-sided 1e-4 band of chi^2(N - n_params - inner_dof);
 (e) the fitted boundary is closer to the truth's (rms distance) than the anchor is;
 (f) q0 and l_i of the fitted equilibrium against the truth's, within ``_Q0_REL`` = 8 % and ``_LI_REL`` = 3 %.  The
     fit gives no posterior sigma for q0 or l_i, so these two are regression bounds, not statistical ones; on this

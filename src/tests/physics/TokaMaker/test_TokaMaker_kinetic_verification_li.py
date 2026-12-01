@@ -9,7 +9,7 @@ Unit (no solver): :func:`.forward.verify_states` compares the axis, q0, the ``'i
 tolerances; a change of the solver's default l_i alone (the traced-length artifact) no longer fails it; a change of
 the ``'iter'`` l_i, q0, Ip or the axis beyond the tolerances still does; a missing ``'iter'`` l_i is a FAIL.
 
-Live (``pytest -m solver``, public synthetic fixture of ``test_fit_solver.py``): on the state of a default-model
+Live (``pytest -m solver``, public synthetic fixture of ``kinetic_fit_testing``): on the state of a default-model
 consistent solve, (a) the stats' ``l_i_iter`` equals the solver's own ``get_stats(li_normalization='iter')``;
 (b) the solver's default l_i, recomputed on the traced surfaces ``psi_N = 1 - pad`` for pads 1e-4 apart, jumps by
 more than the verification tolerance between adjacent pads on this unchanged state -- under the old comparison a
@@ -69,17 +69,14 @@ def test_missing_iter_li_fails():
 
 # ---------------------------------------------------------------------------------------------------------- live
 def child(out):
-    import math
     from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
-    from OpenFUSIONToolkit.TokaMaker.kinetic import sawtooth as SAW
     rec = {}
-    fm, kin, src, cfg_orb, init, ip = B._setup()
+    fm, kin, src, cfg_truth, init, ip = B._setup()
     gs = fm.gs
-    tr = CM.consistent_solve(fm, kin, src, dict(log_strength=float(math.log(SAW.crash_strength(B._F_TRUE, B._RATE_TRUE))),
-                                                f=B._F_TRUE), cfg_orb, label="truth", initial_profiles=init)
+    tr = CM.consistent_solve(fm, kin, src, {}, cfg_truth, label="truth", initial_profiles=init)
     rec["truth"] = tr.status
     snap = fm.snapshot()
-    r2 = CM.consistent_solve(fm, kin, src, {}, CM.CurrentModelSettings(r0=cfg_orb.r0), start=snap, label="default")
+    r2 = CM.consistent_solve(fm, kin, src, {}, CM.CurrentModelSettings(r0=cfg_truth.r0), start=snap, label="default")
     rec["default"] = r2.status
     if not r2.converged:
         json.dump(B._jsonable(rec), open(out, "w"))

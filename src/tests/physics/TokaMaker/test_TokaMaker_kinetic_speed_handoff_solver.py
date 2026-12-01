@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 """Live-solver tests of the two in-process speed changes of ``test_TokaMaker_kinetic_speed_handoff.py``, on the
-public synthetic fixture of ``test_TokaMaker_kinetic_fit_solver.py`` (one child process).
+public synthetic fixture of ``kinetic_fit_testing`` (one child process).
 
 Checked:
 (a) the geometry hand-off rests on this: the geometry evaluated on a state restored from a snapshot equals, bit for
@@ -83,11 +83,9 @@ def _child():
     from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
     from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
     from OpenFUSIONToolkit.TokaMaker.kinetic import speed as SP
-    from OpenFUSIONToolkit.TokaMaker.kinetic import sawtooth as SAW
     fm, kin, src, cfg, init, ip = _base._setup()
-    ls_true = float(np.log(SAW.crash_strength(_base._F_TRUE, _base._RATE_TRUE)))
-    p1 = dict(log_strength=ls_true, f=_base._F_TRUE)
-    p2 = dict(log_strength=ls_true, f=_base._F_TRUE * 1.05)
+    p1 = dict(s_bs=1.0)
+    p2 = dict(s_bs=1.05)
     out = {}
     with SP.speed_scope(SP.SpeedSettings()):
         tr = CM.consistent_solve(fm, kin, src, p1, cfg, label="truth", initial_profiles=init)
@@ -123,7 +121,7 @@ def _child():
         try:
             with SP.speed_scope(SP.SpeedSettings()):
                 fm.restore(snap)
-                r = CM.consistent_solve(fm, kin, src, dict(p2, f=_base._F_TRUE * 1.02), cfg, label=name, start=snap,
+                r = CM.consistent_solve(fm, kin, src, dict(s_bs=1.02), cfg, label=name, start=snap,
                                         start_geometry=g)
         finally:
             CM.evaluate_geometry = real
