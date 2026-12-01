@@ -52,7 +52,7 @@ class _RuleAtCalibration:
     """The module with the calibration passed to every function that takes thresholds (and impurity_Z = 6,
     carbon, to impurity_tests unless given); each threshold also under its former constant name."""
     _WITH_THRESHOLDS = ("impurity_tests", "line_tests", "tension", "decide", "zeff_source_record",
-                        "core_median", "is_placeholder_slice", "advisory_core_series")
+                        "core_median")
 
     def __getattr__(self, name):
         if name == "THRESHOLDS":
@@ -253,8 +253,6 @@ class TestPlaceholder:
         n = 0.01 * NE
         t = _imp(n, sigma=3.0 * n)["tests"]["I-2"]
         assert t["verdict"] == FAIL
-        assert Z.is_placeholder_slice(PSI, NE, n)
-        assert not Z.is_placeholder_slice(PSI, NE, _nimp())
 
     def test_no_sigma_is_a_part_not_evaluated(self):
         c = Z.impurity_tests(PSI, NE, _nimp(), None, rho_map=RHO_MAP)
@@ -685,14 +683,6 @@ class TestLine:
         assert single["tests"]["advisory"]["verdict"] == NOT_EVALUATED
         assert single["state"] == QUALIFIED     # not a qualification test
 
-    def test_advisory_series_leaves_out_placeholder_slices(self):
-        z = [_zline(), _zline() + 1.0, _zline() + 2.0]
-        nc = [_nimp(), 0.01 * NE, _nimp()]
-        ser = Z.advisory_core_series(PSI, z, [NE] * 3, nc)
-        assert len(ser) == 2
-        assert ser == [Z.core_median(PSI, z[0]), Z.core_median(PSI, z[2])]
-        assert len(Z.advisory_core_series(PSI, z, [NE] * 3, None)) == 3
-
 
 # ---------------------------------------------------------------------------
 #  states, ranking, tension, override, record
@@ -849,14 +839,6 @@ class TestDecision:
         with pytest.raises(ZeffSourceRefused, match="cannot make"):
             Z.decide(_imp(n), _failed_line(), override=IMPURITY)
 
-    def test_an_unusable_impurity_density_says_why(self):
-        u = Z.unusable_impurity("impurity_Z=5, but the density is carbon")
-        d = Z.decide(u, _failed_line())
-        assert d["source"] is None and "impurity_Z=5" in d["reason"]
-        assert "no impurity density" not in d["reason"]
-        with pytest.raises(ZeffSourceRefused, match="not usable"):
-            Z.decide(u, _failed_line(), override=IMPURITY)
-
     def test_the_record(self):
         z = _zline()
         r = Z.zeff_source_record(_qualified_imp(), _qualified_line(),
@@ -885,9 +867,9 @@ class TestDecision:
 
 
 # ---------------------------------------------------------------------------
-#  the reader-independent glue
+#  the radial map from q
 # ---------------------------------------------------------------------------
-class TestGlue:
+class TestRhoMapFromQ:
     def test_rho_map_failures_name_the_reason(self):
         q = 1.0 + PSI ** 2
         q[10] = np.nan
@@ -895,22 +877,35 @@ class TestGlue:
             Z.rho_map_from_q(PSI, q)
         with pytest.raises(ValueError, match="rise from 0"):
             Z.rho_map_from_q(PSI + 0.1, 1.0 + PSI ** 2)
+        x = np.linspace(0.0, 1.2, 50)                   # psi_N = 1 is not a node
+        q = np.where(x <= 1.0, 1.0 + x ** 2, np.nan)
+        with pytest.raises(ValueError, match="at psi_N = 1"):
+            Z.rho_map_from_q(x, q)
 
-    def test_slice_window_unit(self):
-        a, b = np.array([990.0, 1090.0]), np.array([1010.0, 1110.0])
-        assert Z.slice_window(a, b, 0, 1.0) == pytest.approx((0.99, 1.01))
-        assert Z.slice_window(a / 1e3, b / 1e3, 1, 1.1) == \
-            pytest.approx((1.09, 1.11))
-        assert Z.slice_window(a, b, 0, 2.0) is None
-        assert Z.slice_window(None, b, 0, 1.0) is None
+    def test_a_constant_q_gives_the_square_root_and_q_outside_is_not_used(self):
+        q = np.where(PSI <= 1.0, 3.0, np.nan)           # Phi_N = psi_N
+        mp, mr = Z.rho_map_from_q(PSI, q)
+        np.testing.assert_array_equal(mp, RHO_MAP[0])
+        np.testing.assert_allclose(mr, RHO_MAP[1], rtol=1e-14, atol=1e-15)
+        mp2, mr2 = Z.rho_map_from_q(PSI, -np.where(PSI <= 1.0, 3.0, 7.0))   # sign convention
+        np.testing.assert_array_equal(mr2, mr)
 
-    def test_fit_points_from_padded_arrays(self):
-        p = Z.fit_points_from_arrays([1e17, np.nan, 9.97e36, 2e17],
-                                     [1e16, 1e16, 1e16, np.nan],
-                                     [0.1, 0.2, 0.3, 0.4])
-        assert p.value.tolist() == [1e17, 2e17]
-        assert p.psi_N.tolist() == [0.1, 0.4]
-        assert np.isnan(p.sigma[1])
+    def test_points_on_either_coordinate_are_placed_alike_through_the_map(self):
+        rho_map = Z.rho_map_from_q(PSI, 1.0 + 2.0 * PSI ** 2)
+        rho = np.linspace(0.06, 0.86, 17)
+        psi = np.interp(rho, rho_map[1], rho_map[0])
+        v = np.interp(psi, PSI, _nimp())
+        out = []
+        for kw in (dict(rho=rho), dict(psi_N=psi), dict(rho=rho, psi_N=psi)):
+            raw = MeasurementPoints(value=v, sigma=0.1 * v, time=np.full(v.size, 1.0), kind=AUTOMATIC,
+                                    label="auto", **kw)
+            fit = MeasurementPoints(value=v, **kw)
+            out.append(_imp(fit_points=fit, raw_points=[raw], slice_time=1.0, rho_map=rho_map))
+        for c in out:
+            assert c["state"] == QUALIFIED and c["not_evaluated"] == []
+            for k in ("I-1", "I-4"):
+                assert c["tests"][k]["verdict"] == out[0]["tests"][k]["verdict"] == PASS
+            assert c["tests"]["I-1"]["value"] == pytest.approx(out[0]["tests"]["I-1"]["value"], rel=1e-12)
 
 
 def test_the_rule_module_is_self_contained(tmp_path):

@@ -37,8 +37,7 @@ Three states per candidate
   the impurity-derived Z_eff = 1 + Z (Z - 1) n_imp / n_e does not depend on
   the fast-ion density -- fast ions change the thermal main-ion density and
   pressure (they matter for n_i), not the choice of Z_eff source;
-* ``"failed"``: at least one evaluated test failed (or the candidate is not
-  usable at all, e.g. an impurity charge the file's density is not for).
+* ``"failed"``: at least one evaluated test failed.
 
 Ranking (:func:`decide`): a qualified impurity source, else a qualified
 line-integrated value, else an unverified impurity source (used, labeled
@@ -55,15 +54,20 @@ arguments, not defaults.  Only the definitional ones have defaults: the
 boundary at psi_N = 1 and n_i/n_e > 0.  Every record carries the values it
 used.
 
-Self-contained: this module imports only numpy and the standard library.  The
-reader glue that does not depend on a file format lives here too: the
-slice's time-window unit inference (:func:`slice_window`), the rho_tor map
-from q (:func:`rho_map_from_q`), the advisory's slice series
-(:func:`advisory_core_series`), the validity screen restricted to the plasma
-(:func:`validity_inside_boundary`) and the warning / refusal text.  A
-profile-file reader gathers the inputs and attaches the record to the
-profiles it returns; :mod:`.kinetics` applies the rule to kinetic inputs
-(``zeff_source="checked"``).
+Radial positions: the test regions of I-2, I-3, L-2 ... L-4 and the tension
+are in psi_N; the point regions of I-1 and I-4 are in rho_tor,norm.  A point
+that carries only one of the two coordinates is placed in the other through
+``rho_map`` (:func:`impurity_tests`), the map of the equilibrium that
+produced the profiles; :func:`rho_map_from_q` builds it from that
+equilibrium's q on psi_N.  Without a map, a test that needs a coordinate the
+points do not carry is recorded as not evaluated; :mod:`.kinetics` (the
+caller, ``zeff_source="checked"``) refuses that case instead, so its choice
+of source never depends on which coordinate the points carry.
+
+Self-contained: this module imports only numpy and the standard library.
+Besides the rule it holds the radial map from q (:func:`rho_map_from_q`),
+the validity screen restricted to the plasma
+(:func:`validity_inside_boundary`) and the warning / refusal text.
 
 @authors Daniel Burgess
 @date November 2026
@@ -72,7 +76,7 @@ profiles it returns; :mod:`.kinetics` applies the rule to kinetic inputs
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Optional, Sequence
+from typing import Optional
 
 import numpy as np
 
@@ -83,11 +87,9 @@ __all__ = [
     "FAST_IONS_DECLARED_NONE", "FAST_IONS_NOT_AVAILABLE",
     "NI_FRACTION_MIN", "PSI_N_PLASMA_MAX", "FILL_ABS_MIN", "THRESHOLD_KEYS",
     "ZeffRuleThresholds", "MeasurementPoints", "ZeffSourceRefused", "ZeffSourceWarning",
-    "impurity_tests", "unusable_impurity", "line_tests", "tension", "decide",
-    "zeff_source_record", "series_source", "is_placeholder_slice",
-    "core_median", "validity_inside_boundary", "slice_window",
-    "rho_map_from_q", "advisory_core_series", "fit_points_from_arrays",
-    "checked_warning", "refusal_message", "forced_route_failures",
+    "impurity_tests", "line_tests", "tension", "decide",
+    "zeff_source_record", "core_median", "validity_inside_boundary",
+    "rho_map_from_q", "checked_warning", "refusal_message",
 ]
 
 #: Candidate names used in the record.
@@ -248,8 +250,8 @@ class ZeffSourceRefused(ValueError):
 
 class ZeffSourceWarning(UserWarning):
     """A Z_eff source-rule finding: an unverified source in use, a tension
-    above the threshold, an override, a strongly diluted plasma, an advisory, or a
-    forced route whose source fails a test."""
+    above the threshold, an override, a strongly diluted plasma or an
+    advisory."""
 
 
 @dataclass
@@ -351,16 +353,8 @@ def _rel_spread(psi_N, ne, n_imp, th):
     return float(np.ptp(fc) / abs(med))
 
 
-def is_placeholder_slice(psi_N, ne, n_imp, *, thresholds) -> bool:
-    """Test I-2(a) alone: is the slice's n_imp/n_e radially flat (a
-    placeholder)?  Used to exclude placeholder slices from the advisory."""
-    th = ZeffRuleThresholds.coerce(thresholds)
-    s = _rel_spread(_arr(psi_N), _arr(ne), _arr(n_imp), th)
-    return s is not None and s < th.placeholder_rel_spread_min
-
-
 # ---------------------------------------------------------------------------
-#  reader-independent glue (numpy only; used by profile-file readers)
+#  the validity screen and the radial map
 # ---------------------------------------------------------------------------
 def validity_inside_boundary(psi_N, ne, n_imp, sigma_n_imp=None,
                              sigma_ne=None, *,
@@ -397,33 +391,17 @@ def validity_inside_boundary(psi_N, ne, n_imp, sigma_n_imp=None,
                 n_checked_outside=int(bad_out.size))
 
 
-def slice_window(win_start, win_end, index, slice_time):
-    """The slice's own time window [s] from per-slice window start / end
-    arrays (as a profile file may carry them), or ``None``.  The arrays carry no unit; the unit (s or ms) is the one whose
-    window contains ``slice_time`` [s]; a window that contains it in
-    neither unit is not used."""
-    if win_start is None or win_end is None:
-        return None
-    a = np.asarray(win_start, dtype=float).ravel()
-    b = np.asarray(win_end, dtype=float).ravel()
-    if a.size <= index or b.size <= index:
-        return None
-    for scale in (1.0, 1e-3):
-        lo, hi = a[index] * scale, b[index] * scale
-        if np.isfinite(lo) and np.isfinite(hi) and lo <= slice_time <= hi:
-            return (float(lo), float(hi))
-    return None
-
-
 def rho_map_from_q(psi_N, q):
-    """``(psi_N_inside, rho_tor_norm)`` on the nodes with psi_N <= 1, from
-    the profile file's own q: Phi_N(psi_N) = int_0^psi_N q dpsi_N /
-    int_0^1 q dpsi_N (trapezoid; q interpolated to psi_N = 1 when the grid
-    does not hit it) and rho = sqrt(Phi_N).
+    """``(psi_N_inside, rho_tor_norm)`` on the nodes with psi_N <= 1, the
+    ``rho_map`` of :func:`impurity_tests`, from the safety factor ``q`` on
+    ``psi_N`` of the equilibrium that produced the profiles: Phi_N(psi_N) =
+    int_0^psi_N q dpsi_N / int_0^1 q dpsi_N (trapezoid; q interpolated to
+    psi_N = 1 when the grid does not hit it) and rho = sqrt(Phi_N).  Values
+    of ``q`` outside the boundary are not used.
 
     Raises ``ValueError`` naming the reason when the map cannot be built (a
     psi_N grid that does not rise from 0, a non-finite q inside the
-    boundary)."""
+    boundary or at psi_N = 1)."""
     psi_N = np.asarray(psi_N, dtype=float)
     q = np.abs(np.asarray(q, dtype=float))
     if q.shape != psi_N.shape:
@@ -436,43 +414,13 @@ def rho_map_from_q(psi_N, q):
         raise ValueError("q is not finite inside the boundary")
     xe = x if x[-1] == 1.0 else np.append(x, 1.0)
     y = np.interp(xe, psi_N, q)
+    if not np.isfinite(y[-1]):
+        raise ValueError("q is not finite at psi_N = 1")
     # the cumulative trapezoid, term for term as scipy's cumulative_trapezoid
     phi = np.concatenate(([0.0], np.cumsum(np.diff(xe) * (y[1:] + y[:-1])
                                            / 2.0)))
     phi_n = phi[:x.size] / phi[-1]
     return x, np.sqrt(np.clip(phi_n, 0.0, None))
-
-
-def advisory_core_series(psi_N, zeff_slices, ne_slices, n_imp_slices=None, *,
-                         thresholds):
-    """The advisory's input: the core median (psi_N <=
-    ``thresholds.psi_n_core_median_max``) of the line-integrated Z_eff on
-    every slice of a file, leaving out the slices whose impurity density is a
-    placeholder (test I-2(a)).  Each argument is a sequence of per-slice
-    profiles on ``psi_N`` (``n_imp_slices`` None: no impurity density, every
-    slice counts)."""
-    th = ZeffRuleThresholds.coerce(thresholds)
-    out = []
-    for k, z_k in enumerate(zeff_slices):
-        if n_imp_slices is not None and is_placeholder_slice(
-                psi_N, ne_slices[k], n_imp_slices[k], thresholds=th):
-            continue
-        out.append(core_median(psi_N, z_k, thresholds=th))
-    return out
-
-
-def fit_points_from_arrays(value, sigma, psi_N, label="file fit points"):
-    """The points a profile was fitted to at one slice, from padded arrays
-    (fill values and non-finite entries are padding and are dropped; an
-    all-padding slice gives an empty set, which fails I-1)."""
-    v, e, x = (np.asarray(a, dtype=float).ravel() for a in (value, sigma,
-                                                            psi_N))
-    with np.errstate(invalid="ignore"):
-        ok = (np.isfinite(v) & np.isfinite(x) & (np.abs(v) < FILL_ABS_MIN)
-              & (np.abs(x) < FILL_ABS_MIN))
-        e = np.where(np.isfinite(e) & (np.abs(e) < FILL_ABS_MIN), e, np.nan)
-    return MeasurementPoints(value=v[ok], sigma=e[ok], psi_N=x[ok],
-                             label=label)
 
 
 # ---------------------------------------------------------------------------
@@ -939,15 +887,6 @@ def impurity_tests(psi_N, ne, n_imp, sigma_n_imp=None, *, impurity_Z,
     return _finish(cand, IMPURITY_TESTS)
 
 
-def unusable_impurity(reason):
-    """The candidate record of an impurity density the file carries but the
-    rule cannot use (e.g. ``impurity_Z`` is not the charge the density is
-    for): present, not usable, failed, with the reason."""
-    return dict(present=True, usable=False, kind=IMPURITY, tests={},
-                summary={}, findings=[], failed=[], not_evaluated=[],
-                state=FAILED, qualifies=False, reason=str(reason))
-
-
 def line_tests(psi_N, zeff, sigma_zeff=None, *, thresholds, zeff_impurity=None,
                core_median_series=None):
     """Tests L-1 ... L-4 and the advisory of a line-integrated Z_eff at one
@@ -959,9 +898,9 @@ def line_tests(psi_N, zeff, sigma_zeff=None, *, thresholds, zeff_impurity=None,
     the file carries an impurity density (L-3; ``"not_applicable"`` without
     it: there is nothing to be a copy of).  ``core_median_series`` is the
     slice core median (psi_N <= the threshold ``psi_n_core_median_max``) over
-    the file's non-placeholder slices (the advisory,
-    :func:`advisory_core_series`; not evaluated with fewer than two; it never
-    disqualifies).  ``thresholds``: the rule's thresholds (required; module
+    the file's slices whose impurity density is not a placeholder (the
+    advisory, formed by the caller, e.g. with :func:`core_median`; not
+    evaluated with fewer than two; it never disqualifies).  ``thresholds``: the rule's thresholds (required; module
     docstring).
     """
     th = ZeffRuleThresholds.coerce(thresholds)
@@ -1099,8 +1038,6 @@ def _state(c):
 
 def _failure_text(c):
     """``"I-3 (detail); L-4 (detail)"`` for a failed candidate."""
-    if c.get("reason") and not c.get("usable", True):
-        return f"not usable ({c['reason']})"
     return "; ".join(f"{k} ({c['tests'][k]['detail']})" for k in c["failed"])
 
 
@@ -1121,15 +1058,14 @@ def _describe(name, c):
 def decide(impurity, line, *, thresholds, tension_rec=None, override=None):
     """Apply the ranking.
 
-    ``impurity`` / ``line``: the dicts of :func:`impurity_tests` (or
-    :func:`unusable_impurity`) / :func:`line_tests`, or ``None`` (absent).
+    ``impurity`` / ``line``: the dicts of :func:`impurity_tests` /
+    :func:`line_tests`, or ``None`` (absent).
     Ranking: a qualified impurity source; else a qualified line-integrated
     value; else an unverified impurity source (labeled, warned); else
     refuse.  An unverified line-integrated value is used only by an
     explicit override.  ``override``: ``IMPURITY`` or ``LINE`` -- an
     explicit, recorded choice honored whatever the tests say, except that
-    it is refused for a candidate the file does not carry or cannot use,
-    and for an impurity density that fails I-3 (an override cannot make an
+    it is refused for a candidate the file does not carry, and for an impurity density that fails I-3 (an override cannot make an
     invalid density or n_i <= 0 usable).  Returns the decision dict; the
     caller refuses when ``decision["source"]`` is None.  ``thresholds``: the
     rule's thresholds (required; module docstring).
@@ -1182,10 +1118,6 @@ def decide(impurity, line, *, thresholds, tension_rec=None, override=None):
             raise ZeffSourceRefused(
                 f"the override names the {override} source, but the file "
                 "does not carry it")
-        if not cand.get("usable", True):
-            raise ZeffSourceRefused(
-                f"the override names the {override} source, but it is not "
-                f"usable: {cand.get('reason')}")
         if override == IMPURITY and "I-3" in cand["failed"]:
             raise ZeffSourceRefused(
                 "the override names the impurity source, but it fails I-3 ("
@@ -1285,65 +1217,3 @@ def refusal_message(record):
     """Why a ``"checked"`` read is refused (the decision's reason)."""
     return record["decision"]["reason"]
 
-
-def forced_route_failures(record, used):
-    """On a forced route: one phrase per candidate in ``used`` (the
-    candidate names the route actually takes) that FAILS a recorded test.
-    An unverified candidate is not reported (recorded only)."""
-    out = []
-    for name in used:
-        c = record["candidates"].get(name) or {}
-        if c.get("present") and c.get("state") == FAILED:
-            out.append(f"the {_SHORT[name]} it takes fails "
-                       f"{_failure_text(c)}")
-    return out
-
-
-# ---------------------------------------------------------------------------
-#  time series
-# ---------------------------------------------------------------------------
-def series_source(records: Sequence[dict], source: Optional[str] = None):
-    """One source for a whole time series, named by the user; failing and
-    unverified slices flagged.
-
-    ``records``: one rule record per slice (:func:`zeff_source_record`).  ``source`` (``IMPURITY`` or ``LINE``) is
-    the user's name for the series' source; it is used on every slice, and
-    the slices on which it fails its tests, or is unverified, are flagged
-    (never switched).  Without a name the series is refused, with the
-    per-slice outcomes listed so the user can name one: the rule never picks
-    a series source itself, even when every slice agrees.
-
-    Returns ``{"source", "named", "times", "per_slice", "failing_slices",
-    "unverified_slices"}``.
-    """
-    per = []
-    for r in records:
-        c = r["candidates"]
-        d = r["decision"]
-        per.append(dict(time=r.get("time"), rule_source=d["rule_source"],
-                        impurity_state=c[IMPURITY].get("state"),
-                        line_state=c[LINE].get("state"),
-                        impurity_failed=c[IMPURITY].get("failed"),
-                        line_failed=c[LINE].get("failed")))
-    if source is None:
-        desc = "; ".join(
-            f"{p['time']}: rule -> {p['rule_source']} (impurity "
-            f"{p['impurity_state']}, line-integrated {p['line_state']})"
-            for p in per)
-        raise ZeffSourceRefused(
-            "a time series needs one Z_eff source named by the user; name it "
-            f"({IMPURITY!r} or {LINE!r}).  Per-slice outcomes of the rule: "
-            f"{desc}.  The series is never switched between sources, and "
-            "independent per-slice reads do not enforce this")
-    if source not in (IMPURITY, LINE):
-        raise ValueError(f"source must be {IMPURITY!r} or {LINE!r}")
-    key = "impurity" if source == IMPURITY else "line"
-    for p in per:
-        if p[f"{key}_state"] in (None, ABSENT):
-            raise ZeffSourceRefused(
-                f"the {source} source is absent at slice {p['time']}")
-    failing = [p["time"] for p in per if p[f"{key}_state"] == FAILED]
-    unver = [p["time"] for p in per if p[f"{key}_state"] == UNVERIFIED]
-    return dict(source=source, named=True,
-                times=[p["time"] for p in per], per_slice=per,
-                failing_slices=failing, unverified_slices=unver)
