@@ -5,8 +5,7 @@
 #------------------------------------------------------------------------------
 # TokaMaker tests: sources module, built-in beam model options (finite beams from beamlets and fast-ion trapping).
 # Synthetic circular geometry and synthetic beam optics only (round numbers, no device description).  The defaults
-# (pencil deposition, no trapping) are checked against values pinned before the options existed, and against an
-# explicit-default construction bit for bit.  Pure Python.
+# (pencil deposition, no trapping) are checked against an explicit-default construction bit for bit.  Pure Python.
 import math
 
 import numpy as np
@@ -79,32 +78,13 @@ def _compute(model, **kw):
 
 
 # --------------------------------------------------------------------------- defaults unchanged
-# Values of the default model (pencil, no trapping) at the commit before the options existed: the second beam
-# set of test_sources_beam.test_model_energy_conservation_and_outputs (smoothing 0.06, NBCD on).
-PINNED_DEFAULT = {"p_fast_axis_Pa": 42522.52015408095, "W_fast_J": 100029.13059761471,
-                  "I_cd_b1_A": 119850.57319413946, "I_cd_b2_A": -39954.60756356674}
-
-
 def _default_numbers(model):
     s = _compute(model)
-    j = s.acknowledge_not_validated("*", reason="pinned default values in a unit test")
-    pf = s.p_fast["beam_A2_Z1"]
-    return s, {"p_fast_axis_Pa": float(pf[0]), "W_fast_J": float(1.5 * bm.volume_integral(RHO, DV, pf)),
-               "I_cd_b1_A": float(bm.volume_integral(RHO, DV, j["b1"] / B0) / (2 * np.pi * R0)),
-               "I_cd_b2_A": float(bm.volume_integral(RHO, DV, j["b2"] / B0) / (2 * np.pi * R0))}
+    return s, s.acknowledge_not_validated("*", reason="unit test")
 
 
 def _two_beams():
     return [_beam(), _beam(name="b2", direction=-1, tangency_radius=0.8, power=1e6)]
-
-
-def test_defaults_match_the_values_before_the_options():
-    # trapping="none" reproduces the model before the options; so does the default trapping when no field is given
-    # (it cannot act, the birth pitch is used and recorded)
-    for kw in (dict(trapping="none"), {}):
-        _, got = _default_numbers(SimpleBeamModel(_two_beams(), smoothing_width=0.06, compute_nbcd=True, **kw))
-        for k, v in PINNED_DEFAULT.items():
-            assert got[k] == pytest.approx(v, rel=1e-12, abs=0.0), k
 
 
 def _same_arrays(s0, s):

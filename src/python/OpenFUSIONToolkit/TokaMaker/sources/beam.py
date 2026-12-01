@@ -24,8 +24,8 @@ NBCD normalization                          ``0.1 e (S m v R xi) tau / (A m_p)``
                                             an uncommented factor 0.1 times the      ``Z_b e S tau_s v0 xi0 I_1`` (S11),
                                             major radius R (the momentum source is   no numerical factor
                                             an angular momentum)
-deposition smoothing at the axis            Gaussian cut at rho = 0 and              axis-mirrored Gaussian (PR #1200
-                                            renormalized (nonzero on-axis slope)     behavior); volume-normalized
+deposition smoothing at the axis            Gaussian cut at rho = 0 and              volume diffusion (B10): conserves
+                                            renormalized (nonzero on-axis slope)     births, keeps uniform uniform
 pitch-angle scattering exponent             main-ion mass for all ions               exact species sums (S5)
 beam-ion Coulomb logarithm                  = electron one                           NRL beam-ion form (default)
 ion-impact ionization                       on n_i = n_e with Z = 1, no impurities   main ions + each impurity (Z)
@@ -90,10 +90,27 @@ free path; Fowler, Holmes and Rome, NFREYA, ORNL/TM-6845 (1979), recalled):
 
 (B4: angular momentum about the symmetry axis is conserved along a straight line,
 ``R v_phi = R_tan v cos(theta_v)``; the poloidal-field contribution to v.b is neglected).
-Births are binned on the rho grid (cloud-in-cell) and optionally spread with a Gaussian in
-rho of width ``smoothing_width``, mirrored at the axis and normalized over volume, which
-conserves the number of births.  The width stands in for the finite beam cross-section and
-orbit width that a pencil beam lacks; it is a declared setting, not a fitted one.
+Births are binned on the rho grid by cloud-in-cell (each birth shared between the two nodes of
+its cell with the hat functions phi_j) and divided by the volume weights of the nodes:
+
+.. code-block:: text
+
+    n_j = sum_births w phi_j(rho_b) / V_j,     V_j = int phi_j V' drho  (V' linear per cell)     (B9)
+
+so a deposition that is uniform per volume stays uniform, at the axis node included, and
+``sum_j n_j V_j`` is the number of births.  With ``smoothing_width = sigma > 0`` the binned profile
+is then smoothed by a diffusion in the volume coordinate,
+
+.. code-block:: text
+
+    dn/dt = (1/V') d/drho (V' dn/drho),  no flux at either end,  for a time tau = sigma^2 / 2      (B10)
+
+(linear finite elements on the same grid, solved exactly through the eigenvectors of the symmetric
+form).  B10 conserves the volume integral and keeps a uniform profile uniform; away from the axis
+and the edge it is a Gaussian of standard deviation sigma in rho, and with V' proportional to rho
+(circular cross-section) it is the two-dimensional Gaussian blur of width sigma in the poloidal
+plane, regular at the axis.  The width stands in for the finite beam cross-section and orbit
+width that a pencil beam lacks; it is a declared setting, not a fitted one.
 
 Cross sections (``FreyaCrossSections``): the FREYA fits as transcribed in IMAS.jl
 ``src/physics/fast.jl`` (Apache-2.0; "pulled from freya_fsgxn.f90"; the electron-impact
@@ -172,6 +189,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
+from scipy.linalg import eigh
 
 from .beam_optics import BeamOptics, HALTON_BASES, beamlet_sample
 from .conventions import E_CHARGE, M_AMU, array_sha256
@@ -180,7 +198,7 @@ from .provider import SOURCES_VERSION, NonInductiveSources, Provenance
 from .slowing_down import IonSpecies, classical_moments
 from .trapping import FluxSurfaceField, classify_births
 
-__all__ = ["NeutralBeam", "volume_weights", "volume_integral", "power_fractions_from_current", "current_fractions_from_power", "FreyaCrossSections",
+__all__ = ["NeutralBeam", "volume_weights", "volume_integral", "smoothing_operator", "power_fractions_from_current", "current_fractions_from_power", "FreyaCrossSections",
            "pencil_beam_deposition", "beamlet_deposition", "BeamDeposition", "SimpleBeamModel", "BEAM_LIMITATIONS",
            "FUSE_DIFFERENCES", "DEPOSITION_MODES", "TRAPPING_MODES"]
 
@@ -207,7 +225,7 @@ FUSE_DIFFERENCES = [
     "each energy component born at its own energy E/k, with its own cross sections (FUSE PR #1201 behavior)",
     "power fractions and current (particle) fractions distinguished, eqs. B1-B2 (FUSE PR #1202 behavior)",
     "NBCD normalization is the SI fast-ion current, no 0.1 R factor",
-    "axis-mirrored, volume-normalized deposition smoothing (FUSE PR #1200 behavior)",
+    "deposition smoothing as a volume diffusion: conserves the births and keeps a uniform deposition uniform",
     "exact species sums in critical energy and pitch-angle scattering; beam-ion Coulomb logarithm separate",
     "ion-impact ionization on main ions and impurities with their own densities and charges",
     "DROPPED: FUSE's inward banana shift of births (banana_width (1 - xi) banana_shift_fraction, default 0.5) is not "
@@ -374,17 +392,20 @@ class BeamDeposition:
 
 
 def volume_weights(rho, dvol_drho):
-    """Trapezoid weights in the volume coordinate: sum_j f_j w_j = int f dV (V = cumulative trapezoid of V').
+    """Volume weights of the nodes: ``w_j = int phi_j V' drho`` (eq. B9).
 
-    Unlike trapezoid weights in rho, the axis node has a non-zero weight (half the first cell volume),
-    so births binned onto the axis node are not lost.
+    ``phi_j`` is the piecewise-linear hat function of node j and V' is taken linear on each cell, so
+    ``sum_j f_j w_j`` is the exact volume integral of the piecewise-linear interpolants of f and V'.  Births
+    binned by cloud-in-cell (each birth shared between the two nodes of its cell with the hat functions)
+    and divided by these weights give back a density that is uniform when the births are uniform per
+    volume, at the axis node included.
     """
     rho = np.asarray(rho, float)
     fv = np.asarray(dvol_drho, float)
-    dV = 0.5 * (fv[1:] + fv[:-1]) * np.diff(rho)
+    h = np.diff(rho)
     w = np.zeros(rho.size)
-    w[:-1] += 0.5 * dV
-    w[1:] += 0.5 * dV
+    w[:-1] += h * (fv[:-1] / 3.0 + fv[1:] / 6.0)
+    w[1:] += h * (fv[:-1] / 6.0 + fv[1:] / 3.0)
     return w
 
 
@@ -393,34 +414,52 @@ def volume_integral(rho, dvol_drho, f):
     return np.asarray(f, float) @ volume_weights(rho, dvol_drho)
 
 
-def _bin(rho_grid, dvol_drho, rho_pts, weights, width, mirror_axis):
-    """Births per volume on ``rho_grid`` from point births (cloud-in-cell, optional Gaussian spread).
+def smoothing_operator(rho, dvol_drho, width):
+    """Matrix of the volume diffusion that smooths a profile on ``rho`` (eq. B10).
 
-    Conserves ``sum(weights)`` exactly in :func:`volume_integral`.
+    Linear finite elements with the weights of :func:`volume_weights` as the (lumped) mass and the stiffness
+    ``K_ij = int V' phi_i' phi_j' drho`` (no flux through either end of the grid).  The operator is
+    ``exp(-tau M^-1 K)`` with ``tau = width^2 / 2``, evaluated from the eigenvectors of the symmetric
+    ``M^-1/2 K M^-1/2``.  It conserves the volume integral and maps a uniform profile onto itself.
     """
+    rho = np.asarray(rho, float)
+    fv = np.asarray(dvol_drho, float)
+    w = volume_weights(rho, fv)
+    if np.any(w <= 0):
+        raise ValueError("smoothing needs dV/drho > 0 on every cell")
+    kc = 0.5 * (fv[1:] + fv[:-1]) / np.diff(rho)
+    n = rho.size
+    i = np.arange(n - 1)
+    K = np.zeros((n, n))
+    K[i, i] += kc
+    K[i + 1, i + 1] += kc
+    K[i, i + 1] -= kc
+    K[i + 1, i] -= kc
+    s = 1.0 / np.sqrt(w)
+    lam, Q = eigh(s[:, None] * K * s[None, :])
+    return (s[:, None] * Q) @ (np.exp(-0.5 * width ** 2 * lam)[:, None] * (Q.T / s[None, :]))
+
+
+def _bin(rho_grid, dvol_drho, rho_pts, weights, width):
+    """Births per volume on ``rho_grid`` from point births: cloud-in-cell, then the smoothing of eq. B10 when
+    ``width > 0``.  Conserves ``sum(weights)`` exactly in :func:`volume_integral`."""
     n = rho_grid.size
     dv = volume_weights(rho_grid, dvol_drho)
     out = np.zeros((weights.shape[0], n))
-    if width and width > 0:
-        # each birth spread as a Gaussian in rho (mirrored at 0), normalized to unit volume integral
-        z = rho_grid[None, :]
-        kern = np.exp(-0.5 * ((z - rho_pts[:, None]) / width) ** 2)
-        if mirror_axis:
-            kern = kern + np.exp(-0.5 * ((z + rho_pts[:, None]) / width) ** 2)
-        norm = kern @ dv
-        kern = kern / np.where(norm > 0, norm, 1.0)[:, None]
-        return weights @ kern, dv
     h = np.diff(rho_grid)
     idx = np.clip(np.searchsorted(rho_grid, rho_pts) - 1, 0, n - 2)
     t = np.clip((rho_pts - rho_grid[idx]) / h[idx], 0.0, 1.0)
     for k in range(weights.shape[0]):
         np.add.at(out[k], idx, weights[k] * (1 - t))
         np.add.at(out[k], idx + 1, weights[k] * t)
-    return out / dv[None, :], dv
+    out = out / dv[None, :]
+    if width and width > 0:
+        out = out @ smoothing_operator(rho_grid, dvol_drho, width).T
+    return out, dv
 
 
 def pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hydrogenic, impurities,
-                           cross_sections=None, n_steps=4000, smoothing_width=0.0, mirror_axis=True, clamp_log=None,
+                           cross_sections=None, n_steps=4000, smoothing_width=0.0, clamp_log=None,
                            classifier=None):
     r"""Attenuate a pencil beam (eq. B3) and return births per component on ``rho``.
 
@@ -474,10 +513,10 @@ def pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hydrogeni
         W[k] = np.where(seg_in, I[:-1] - I[1:], 0.0)
         shine[k] = np.exp(-tau[-1])
     pts = seg_in & (W.sum(0) > 0)
-    births, dv = _bin(rho, np.asarray(dvol_drho, float), rmid[pts], W[:, pts], smoothing_width, mirror_axis)
-    xw, _ = _bin(rho, np.asarray(dvol_drho, float), rmid[pts], W[:, pts] * xmid[pts], smoothing_width, mirror_axis)
-    p2w, _ = _bin(rho, np.asarray(dvol_drho, float), rmid[pts], W[:, pts] * 0.5 * (3 * xmid[pts] ** 2 - 1),
-                  smoothing_width, mirror_axis)
+    Wp, xp = W[:, pts], xmid[pts]
+    binned, _ = _bin(rho, np.asarray(dvol_drho, float), rmid[pts],
+                     np.concatenate([Wp, Wp * xp, Wp * 0.5 * (3 * xp ** 2 - 1)]), smoothing_width)
+    births, xw, p2w = binned[0:3], binned[3:6], binned[6:9]
     with np.errstate(invalid="ignore", divide="ignore"):
         xi0 = np.where(births > 0, xw / births, 0.0)
         p2 = np.where(births > 0, p2w / births, 0.0)
@@ -486,15 +525,15 @@ def pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hydrogeni
     if classifier is not None:
         Rm, Zm = 0.5 * (R[1:] + R[:-1]), 0.5 * (Z[1:] + Z[:-1])
         out.xi_cd, out.trapped_births = _current_pitch(rho, np.asarray(dvol_drho, float), rmid[pts], Rm[pts], Zm[pts],
-                                                       xmid[pts], W[:, pts], births, smoothing_width, mirror_axis,
+                                                       xmid[pts], W[:, pts], births, smoothing_width,
                                                        classifier)
     return out
 
 
-def _current_pitch(rho, dvol_drho, rp, Rp, Zp, xp, Wp, births, width, mirror_axis, classifier):
+def _current_pitch(rho, dvol_drho, rp, Rp, Zp, xp, Wp, births, width, classifier):
     """Birth-weighted current pitch xi_cd (T4 of :mod:`.trapping`) on ``rho`` and the trapped fraction of births."""
     trapped, xcd = classifier(rp, Rp, Zp, xp)
-    cw, _ = _bin(rho, dvol_drho, rp, Wp * xcd[None, :], width, mirror_axis)
+    cw, _ = _bin(rho, dvol_drho, rp, Wp * xcd[None, :], width)
     tot = Wp.sum(1)
     tf = np.where(tot > 0, (Wp * trapped[None, :]).sum(1) / np.where(tot > 0, tot, 1.0), 0.0)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -514,7 +553,7 @@ def _beam_frame(beam):
 
 
 def beamlet_deposition(beam, optics, rho_of_rz, rho, dvol_drho, ne, te_ev, hydrogenic, impurities, *, n_beamlets,
-                       cross_sections=None, n_steps=4000, smoothing_width=0.0, mirror_axis=True, clamp_log=None,
+                       cross_sections=None, n_steps=4000, smoothing_width=0.0, clamp_log=None,
                        classifier=None, batch=64, chunk=20000):
     r"""Attenuate a finite beam as beamlets (eqs. O1-O3 of :mod:`.beam_optics`, B3 per beamlet); births on ``rho``.
 
@@ -606,15 +645,19 @@ def beamlet_deposition(beam, optics, rho_of_rz, rho, dvol_drho, ne, te_ev, hydro
             born_w += Wp.sum(1)
         for c0 in range(0, rp.size, chunk):
             c = slice(c0, c0 + chunk)
-            bb, _ = _bin(rho, dv_arr, rp[c], Wp[:, c], smoothing_width, mirror_axis)
+            bb, _ = _bin(rho, dv_arr, rp[c], Wp[:, c], 0.0)
             births += bb
-            bb, _ = _bin(rho, dv_arr, rp[c], Wp[:, c] * xp[c], smoothing_width, mirror_axis)
+            bb, _ = _bin(rho, dv_arr, rp[c], Wp[:, c] * xp[c], 0.0)
             xw += bb
-            bb, _ = _bin(rho, dv_arr, rp[c], Wp[:, c] * 0.5 * (3 * xp[c] ** 2 - 1), smoothing_width, mirror_axis)
+            bb, _ = _bin(rho, dv_arr, rp[c], Wp[:, c] * 0.5 * (3 * xp[c] ** 2 - 1), 0.0)
             p2w += bb
             if classifier is not None:
-                bb, _ = _bin(rho, dv_arr, rp[c], Wp[:, c] * xcd[c], smoothing_width, mirror_axis)
+                bb, _ = _bin(rho, dv_arr, rp[c], Wp[:, c] * xcd[c], 0.0)
                 cw += bb
+    if smoothing_width and smoothing_width > 0:      # eq. B10, once on the sum (the smoothing is linear)
+        S_op = smoothing_operator(rho, dv_arr, smoothing_width).T
+        births, xw, p2w = births @ S_op, xw @ S_op, p2w @ S_op
+        cw = None if cw is None else cw @ S_op
     with np.errstate(invalid="ignore", divide="ignore"):
         xi0 = np.where(births > 0, xw / births, 0.0)
         p2 = np.where(births > 0, p2w / births, 0.0)
@@ -638,8 +681,8 @@ class SimpleBeamModel:
     r"""Provider: neutral beams -> :class:`.provider.NonInductiveSources` (module docstring).
 
     Settings (all recorded in provenance; the defaults are the bug-fixed model):
-    ``smoothing_width`` (rho units, pencil beams only; 0 = cloud-in-cell binning),
-    ``mirror_axis`` (True), ``shielding`` (``"redl_l31"``), ``ln_lambda_e`` (``"nrl_ei"``),
+    ``smoothing_width`` (rho units; 0 = cloud-in-cell binning only, eqs. B9-B10),
+    ``shielding`` (``"redl_l31"``), ``ln_lambda_e`` (``"nrl_ei"``),
     ``ln_lambda_i`` (``"nrl_beam_ion"``), ``cross_sections`` (FREYA fits), ``n_steps`` (4000),
     ``compute_nbcd`` (False: no driven current is returned; True: returned and flagged NOT
     validated, module docstring), ``zeff_check_rtol`` (None: the Z_eff given and the one
@@ -670,7 +713,7 @@ class SimpleBeamModel:
     #: Appended to NBCD_NOT_VALIDATED when the (default) trapping was requested but could not act on a beam.
     TRAPPING_NOT_APPLIED = "; trapping requested (the default) but NOT applied to this beam: {why}"
 
-    def __init__(self, beams, *, smoothing_width, mirror_axis=True, shielding="redl_l31", ln_lambda_e="nrl_ei",
+    def __init__(self, beams, *, smoothing_width, shielding="redl_l31", ln_lambda_e="nrl_ei",
                  ln_lambda_i="nrl_beam_ion", cross_sections=None, n_steps=4000, compute_nbcd=False,
                  zeff_check_rtol=None, deposition="pencil", optics=None, n_beamlets=None,
                  trapping="zero_orbit_width"):
@@ -681,7 +724,6 @@ class SimpleBeamModel:
             raise ValueError("beam names must be unique")
         self.beams = list(beams)
         self.smoothing_width = float(smoothing_width)
-        self.mirror_axis = bool(mirror_axis)
         self.shielding = shielding
         self.ln_lambda_e = ln_lambda_e
         self.ln_lambda_i = ln_lambda_i
@@ -712,7 +754,7 @@ class SimpleBeamModel:
                     raise ValueError(f"optics[{k!r}] must be a BeamOptics")
 
     def settings(self):
-        out = {"smoothing_width": self.smoothing_width, "mirror_axis": self.mirror_axis, "shielding": self.shielding,
+        out = {"smoothing_width": self.smoothing_width, "shielding": self.shielding,
                "ln_lambda_e": self.ln_lambda_e, "ln_lambda_i": self.ln_lambda_i,
                "cross_sections": getattr(self.cross_sections, "name", type(self.cross_sections).__name__),
                "n_steps": self.n_steps,
@@ -774,13 +816,13 @@ class SimpleBeamModel:
             return beamlet_deposition(beam, self.optics[beam.name], rho_of_rz, rho, dvol_drho, ne, te_ev, hyd, imp,
                                       n_beamlets=self.n_beamlets, cross_sections=self.cross_sections,
                                       n_steps=self.n_steps, smoothing_width=self.smoothing_width,
-                                      mirror_axis=self.mirror_axis, clamp_log=self._clamp_log, classifier=classifier)
+                                      clamp_log=self._clamp_log, classifier=classifier)
         if classifier is not None:
             return pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hyd, imp, self.cross_sections,
-                                          self.n_steps, self.smoothing_width, self.mirror_axis,
+                                          self.n_steps, self.smoothing_width,
                                           clamp_log=self._clamp_log, classifier=classifier)
         return pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hyd, imp, self.cross_sections,
-                                      self.n_steps, self.smoothing_width, self.mirror_axis,
+                                      self.n_steps, self.smoothing_width,
                                       clamp_log=self._clamp_log)
 
     def compute(self, rho, *, time, ne, te_ev, ions, zeff, ft, B0, R0, dvol_drho, rho_of_rz=None, uncertainty=None,

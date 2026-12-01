@@ -228,19 +228,6 @@ def test_fuse_nbcd_normalization_is_not_a_current_density():
         np.testing.assert_allclose(j_fuse / m["j_fast"], 0.1 * R * M_AMU / M_PROTON, rtol=1e-12)
 
 
-def test_fuse_axis_cut_vs_mirrored_smoothing():
-    """Buggy reference (PR #1200): a Gaussian cut at rho = 0 has a non-zero slope on axis; mirrored has none."""
-    rho = np.linspace(0, 1, 1001)
-    dv = 4 * np.pi ** 2 * R0 * A ** 2 * rho
-    pts, w = np.array([0.05]), np.array([[1.0]])
-    good, _ = bm._bin(rho, dv, pts, w, 0.12, True)
-    bad, _ = bm._bin(rho, dv, pts, w, 0.12, False)
-    slope = lambda y: (y[0, 1] - y[0, 0]) / (rho[1] - rho[0])
-    assert abs(slope(good)) < 0.05 * abs(slope(bad))
-    np.testing.assert_allclose(bm.volume_integral(rho, dv, good[0]), 1.0, rtol=1e-12)
-    np.testing.assert_allclose(bm.volume_integral(rho, dv, bad[0]), 1.0, rtol=1e-12)
-
-
 def test_shielding_models():
     from OpenFUSIONToolkit.TokaMaker.sources import nbcd
     eps = np.array([1e-4])
