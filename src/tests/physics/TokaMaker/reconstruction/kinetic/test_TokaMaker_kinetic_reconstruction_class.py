@@ -252,7 +252,7 @@ def _result_with_center(s_press, p_sep=125.0):
 @pytest.mark.parametrize("s_press", [1.0, 1.04])
 def test_save_geqdsk_states_the_fitted_pressure_factor(s_press):
     r, calls = _result_with_center(s_press)
-    rec = r.save_geqdsk("g_fit", nr=33)
+    rec = r.save_geqdsk("g_fit", convention="native", nr=33)
     assert rec["pressure_factor"] == s_press and rec["p_sep"] == 125.0 and rec["pressure_frame"] == "full"
     assert calls == [("g_fit", dict(nr=33, lcfs_pressure=125.0))]
     with pytest.raises(ValueError, match="pressure factor"):

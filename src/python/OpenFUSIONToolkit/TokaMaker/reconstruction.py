@@ -1434,8 +1434,8 @@ class kinetic_slice_result():
         center = self.fit.record.get('center')
         return None if center is None else center['snap']
 
-    def save_geqdsk(self, filename, **kwargs):
-        '''! Write the fitted equilibrium as a g-file with TokaMaker's own writer
+    def save_geqdsk(self, filename, convention='facility', **kwargs):
+        '''! Write the fitted equilibrium as a g-file
 
         The file carries the full pressure: `PRES` is the solver's pressure plus the separatrix pressure of the fit's
         final center (TokaMaker's `lcfs_pressure`), `PPRIME` is unchanged (`kinetic.pressure.save_full_pressure_eqdsk`).
@@ -1443,20 +1443,46 @@ class kinetic_slice_result():
         returned record (at a value other than 1 the written pressure is that factor times the pressure of the kinetic
         profiles).
 
+        Sign convention (`kinetic.orientation`): `'facility'` (default) writes the convention of a facility's own
+        reconstruction files for every direction of the plasma current and the toroidal field: `CURRENT`, `BCENTR` and
+        `FPOL` signed as in the lab, psi increasing outward (`SIMAG < SIBRY`) with `PPRIME` and `FFPRIM` the derivatives
+        with respect to that psi, and `QPSI > 0`.  It is TokaMaker's own file with the signed values negated in their
+        own text (`kinetic.orientation.gfile_text_to_facility`, checked on read-back); the record lists the fields
+        whose signs changed and the sign checks.  `'native'` writes TokaMaker's own file of the solved
+        (positive-current) equilibrium unchanged.
+
         @param filename Name of the g-file
-        @param kwargs Passed unchanged to `TokaMaker_equilibrium.save_eqdsk` (grid, `lcfs_pad`, `cocos`, ...; its
-        defaults apply); `lcfs_pressure` and `pressure_factor` are refused (both are the fit's own)
-        @result Record of the written file (file name, separatrix pressure, pressure frame, pressure factor)
+        @param convention `'facility'` (default) or `'native'`
+        @param kwargs Passed unchanged to `TokaMaker_equilibrium.save_eqdsk` (grid, `lcfs_pad`, ...; its defaults
+        apply); `lcfs_pressure` and `pressure_factor` are refused (both are the fit's own), and `cocos` with the
+        facility convention (it is written from TokaMaker's default file)
+        @result Record of the written file (file name, separatrix pressure, pressure frame, pressure factor, sign
+        convention)
         '''
+        from .kinetic import orientation as kinetic_orientation
         from .kinetic import pressure as kinetic_pressure
+        if convention not in kinetic_orientation.GFILE_CONVENTIONS:
+            raise ValueError('convention must be one of {0}'.format(list(kinetic_orientation.GFILE_CONVENTIONS)))
         center = self.fit.record.get('center')
         if center is None:
             raise ValueError('the fit has no consistent final center (status {0!r}): no equilibrium to write'.format(self.status))
         if 'pressure_factor' in kwargs:
             raise ValueError('the pressure factor is the fit\'s own (its final center); it cannot be passed')
+        if convention == 'facility' and 'cocos' in kwargs:
+            raise ValueError("cocos cannot be passed with the facility convention (written from TokaMaker's default "
+                             "file); use convention='native' for TokaMaker's own COCOS options")
         asm = center['res'].assembly or {}
-        return kinetic_pressure.save_full_pressure_eqdsk(center['snap'], filename, center['res'].solve.record['p_sep'],
-                                                         pressure_factor=asm.get('pressure_factor'), **kwargs)
+        rec = kinetic_pressure.save_full_pressure_eqdsk(center['snap'], filename, center['res'].solve.record['p_sep'],
+                                                        pressure_factor=asm.get('pressure_factor'), **kwargs)
+        if convention == 'native':
+            return dict(rec, convention='native')
+        orient = kinetic_orientation.Orientation.from_record(self.fit.record['forward']['rows']['orientation'])
+        with open(filename, 'r', newline='') as fh:
+            native = fh.read()
+        text, frec = kinetic_orientation.gfile_text_to_facility(native, orient)
+        with open(filename, 'w', newline='') as fh:
+            fh.write(text)
+        return dict(rec, convention='facility', facility=frec)
 
 
 class kinetic_reconstruction():
