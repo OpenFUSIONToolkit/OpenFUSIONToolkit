@@ -111,8 +111,8 @@ states.
 - Steady state: the ohmic current is the relaxed (steady-state) response; the slice carries no current history.
 - The kinetic profiles, \f$ Z_{eff} \f$ and the supplied sources are inputs, not fitted (only their multipliers).
 - Fixed axisymmetric equilibrium, isotropic pressure (the fast-ion pressure enters as \f$ (p_\parallel + 2 p_\perp)/3 \f$).
-- The plasma current must be positive in the discharge's frame (a reversed-current discharge is refused; the
-  toroidal field may have either sign).
+- Either direction of the plasma current and of the toroidal field (see "Current and field directions" under
+  Conventions).
 
 **Opt-in items, not validated.** The experimental under-relaxation of the consistency loop (`pass_relaxation`),
 lagged Jacobian columns, the noise retry and stall diagnostics of the fit, a finite-element order of 3 or 4
@@ -138,8 +138,42 @@ Two definitions are used and always named:
   targets are converted to TokaMaker's \f$ 2\pi\psi \f$; field components, currents and the diamagnetic flux need no
   conversion.
 - **MSE.** Coefficients in the IMAS order, frame and \f$ E_r \f$ status stated by the caller
-  (`meta['field_orientation']`, `meta['er_corrected']`); the fit's own solve accepts only `field_orientation`
-  (1, 1).
+  (`meta['field_orientation']`, `meta['er_corrected']`); the fit models the chords on its positive-current solve
+  with `field_orientation` \f$ (\mathrm{sign}(I_p), 1) \f$ and refuses a set that states another one.
+- **Current and field directions.** A `MeasurementSet` and `F0` are given as measured, in the lab frame (toroidal
+  angle counter-clockwise seen from above). TokaMaker solves with a positive plasma current, so every slice is
+  solved in the positive-current frame: at \f$ |I_p| \f$, with `F0` of its own sign. Reversing the plasma current
+  is an exact symmetry of the Grad-Shafranov problem (\f$ \psi \to -\psi \f$, every toroidal current reversed,
+  \f$ F \f$ unchanged), so a slice with \f$ I_p < 0 \f$ is solved as its mirror image
+  (`kinetic.orientation`):
+
+  | quantity | sign used |
+  |---|---|
+  | inputs to the solve: flux loops and their absolute offset, probe fields, coil currents | times \f$ \mathrm{sign}(I_p) \f$; held-coil bounds built around the mapped measurement |
+  | plasma-current target | \f$ \lvert I_p \rvert \f$ |
+  | `F0`, diamagnetic flux, MSE angles, \f$ E_r \f$ | as given |
+  | modeled signals in the score and the records | lab frame: poloidal-field quantities times \f$ \mathrm{sign}(I_p) \f$; MSE with field orientation \f$ (\mathrm{sign}(I_p), 1) \f$ |
+  | coil and vertical stability coil currents in the records | lab frame (`coil_currents`; the solver's values under `solved_frame`) |
+  | q in the records | \f$ \lvert q \rvert \f$, with the signs beside it (`q`, entry `helicity`: \f$ \mathrm{sign}(I_p)\,\mathrm{sign}(B_T) \f$ is the sign of q in TokaMaker's own convention in the lab) |
+  | driven current and beam or EC directions (`sources`) | relative to \f$ I_p \f$ (co-current positive), so the same for either direction |
+
+  The fit with \f$ I_p < 0 \f$ is then the fit with \f$ I_p > 0 \f$ of the mirror-image data, bit for bit, and
+  with \f$ B_T \f$ reversed the solve and the fit are the same except for the toroidal-field signs. The direction
+  is read from the first valid Ip sample and from `F0`; a set that states `meta['discharge_orientation']`
+  (`ip_sign`, `bt_sign`) or `meta['orientation_map']` that disagrees with them, or an Ip sample of the other
+  direction, is refused. A starting flux from a g-file enters the solver's convention (flux maximum on the axis)
+  with the sign \f$ -\mathrm{sign}(\mathrm{SIBRY} - \mathrm{SIMAG}) \f$ of that file (`kinetic.forward.psi_on_nodes`),
+  not with the sign of \f$ I_p \f$.
+
+  g-file: \ref OpenFUSIONToolkit.TokaMaker.reconstruction.kinetic_slice_result.save_geqdsk "save_geqdsk()" writes
+  by default the convention of a facility's own reconstruction files (`convention='facility'`): `CURRENT` signed as
+  \f$ I_p \f$, `BCENTR` and `FPOL` as \f$ B_T \f$, \f$ \psi \f$ increasing outward (`SIMAG < SIBRY`) with
+  `PPRIME` and `FFPRIM` the derivatives with respect to that \f$ \psi \f$, and `QPSI > 0`. It is TokaMaker's own
+  file with only the signs of the signed values changed, checked on read-back; the record lists the fields changed
+  and the sign checks. `convention='native'` writes TokaMaker's own file of the positive-current solve unchanged
+  (`CURRENT > 0`, `SIMAG > SIBRY`, `QPSI` and `FPOL` of the sign of \f$ B_T \f$; its `cocos` option applies). The
+  rule `QPSI > 0` is that of facility files with \f$ (I_p, B_T) \f$ = (+, -), (-, -) and (+, +); no file with
+  \f$ I_p < 0 \f$ and \f$ B_T > 0 \f$ was available to check it.
 - **Radial coordinate.** Model profiles live on \f$ \rho_{tor,norm} \f$ of the current equilibrium; kinetic inputs
   are placed by the coordinate they carry, which the caller states (`assemble_kinetic_inputs(coordinate=...)`,
   required, no default; `kinetic.current_model.KineticProfiles` on \f$ \hat{\psi} \f$). Profiles on
@@ -189,7 +223,7 @@ data = kinetic_slice_data(measurements, kinetics, sources, boundary, F0, start=p
                           initial_profiles=(x, jphi, p))   # first solve of a new solver
 result = recon.run(data, measurements.time, mode='slice')   # mode is required
 print(result.status, result.free, result.theta, result.sigma)
-result.save_geqdsk('g_fit')        # TokaMaker's writer, full pressure
+result.save_geqdsk('g_fit')        # full pressure, facility sign convention (see Conventions)
 result.record                      # every setting, default and diagnostic in effect
 ```
 
