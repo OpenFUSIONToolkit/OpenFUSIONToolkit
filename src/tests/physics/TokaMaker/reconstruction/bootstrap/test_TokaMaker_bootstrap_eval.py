@@ -257,7 +257,9 @@ def test_ITER_bootstrap_eval_parity(order):
 
     Differences are relative to the largest magnitude; the bounds are about ten times the largest difference
     measured. With the gradients taken as the solver takes them, all interior nodes agree to round-off (1E-15
-    for the collisionalities; f_t and the pressure-driven part are identical). The two currents agree to 4E-16
+    for the collisionalities; f_t is identical and the pressure-driven part agrees to about 1E-14, identical with
+    GCC on x86: it is P' (<R> - F^2 <1/R>/<B^2>), a difference of two near-equal terms that amplifies the
+    rounding of its operands). The two currents agree to 4E-16
     (GCC, x86) up to 3.7E-14 (Intel compilers) and 6.7E-14 (GCC, Apple silicon): Fortran and numpy use different
     math libraries, and some compilers fuse multiply and add, which rounds once instead of twice. Their bound,
     1E-12, covers that spread. With the
@@ -286,7 +288,9 @@ def test_ITER_bootstrap_eval_parity(order):
     results = mp_run(run_eval_parity, (1.0, order), timeout=300)
     assert results is not None
     res = results[0]
-    bounds = {'jdotB_bs_raw': 1.0E-12, 'jphi_bs_raw': 1.0E-12, 'jphi_pd_raw': 1.0E-14, 'f_t': 1.0E-14,
+    # jphi_pd_raw measured: 0.0 (GCC, x86), 3.7E-15 (Intel 2026.1), 1.04E-14 (GCC 15, Apple arm64),
+    # 1.08E-14 and 1.12E-14 (Intel 2026.2)
+    bounds = {'jdotB_bs_raw': 1.0E-12, 'jphi_bs_raw': 1.0E-12, 'jphi_pd_raw': 1.0E-13, 'f_t': 1.0E-14,
               'nu_e_star': 1.0E-14, 'nu_i_star': 1.0E-14}
     for name in ('nrl', 'sauter', 'imp'):
         assert res[f'{name}/lcfs_nan']
