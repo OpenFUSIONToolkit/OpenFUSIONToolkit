@@ -45,12 +45,14 @@ def test_namelist_several_assignments_per_line(tmp_path):
 
 
 def test_namelist_repeated_names(tmp_path):
-    '''A name that appears again in a later group keeps the value of its first group, and the names read after
-    it keep their own values; a name assigned twice within one group takes the later value (Fortran)'''
-    path = write_text(tmp_path, "&IN1\n WT = 1.0, 0.0, 1.0\n NX = 5\n/\n&EXTRA\n WT = 3*1.0\n NY = 7\n"
-                                " NZ = 8\n NV = 1\n NV = 2\n LAST = 0\n/\n")
+    '''A name assigned again takes the later value, within one group and from a later group, as a Fortran program
+    reading the groups in order would; the later group's spelling does not rename it, an element assignment in a
+    later group sets that element of the earlier array, and the other names keep their own values'''
+    path = write_text(tmp_path, "&IN1\n WT = 1.0, 0.0, 1.0\n NX = 5\n AR = 1.0, 2.0, 3.0\n/\n&EXTRA\n"
+                                " wt = 3*2.0\n NY = 7\n NZ = 8\n AR(2) = 9.0\n NV = 1\n NV = 2\n LAST = 0\n/\n")
     nml = read_fortran_namelist(path)
-    assert np.array_equal(nml['WT'], [1.0, 0.0, 1.0])
+    assert np.array_equal(nml['WT'], [2.0, 2.0, 2.0]) and ('wt' not in nml)
+    assert np.array_equal(nml['AR'], [1.0, 9.0, 3.0])
     assert nml['NX'] == 5 and nml['NY'] == 7 and nml['NZ'] == 8
     assert nml['NV'] == 2
 
@@ -104,14 +106,14 @@ KFILE_TWO_GROUPS = """&IN1
 
 
 def test_read_kfile_trailing_group(tmp_path):
-    '''read_kfile on a k-file whose trailing group repeats measurement weights (several assignments per line)
-    returns the values and weights of the first group'''
+    '''read_kfile on a k-file whose trailing group assigns measurements and weights again (several assignments per
+    line) returns the trailing group's values where it gives them and the first group's elsewhere'''
     from OpenFUSIONToolkit.TokaMaker.util import read_kfile
     machine = {'MPNAM2': ['PRB1', 'PRB2'], 'LPNAME': ['LOOP1', 'LOOP2'],
                'ECOIL': {'ECOIL001': [], 'ECOIL002': []}, 'FCOIL': {'FCOIL001': [], 'FCOIL002': []}}
     probes, loops, ecoils, fcoils, _ = read_kfile(write_text(tmp_path, KFILE_TWO_GROUPS, 'k.in'), machine)
-    assert [list(v) for v in probes.values()] == [[0.1, 1.0], [0.2, 0.0]]
-    assert [list(v) for v in loops.values()] == [[1.0, 1.0], [2.0, 0.0]]
+    assert [list(v) for v in probes.values()] == [[0.1, 1.0], [0.2, 1.0]]
+    assert [list(v) for v in loops.values()] == [[9.0, 1.0], [9.0, 1.0]]
     assert [list(v) for v in fcoils.values()] == [[10.0, 0.0], [20.0, 1.0]]
     assert [list(v) for v in ecoils.values()] == [[5.0, 1.0], [6.0, 1.0]]
 
@@ -235,7 +237,7 @@ def test_read_kfile_nulls_and_case(tmp_path):
     probes, loops, _, _, _ = read_kfile(write_text(tmp_path, text, 'k.in'), machine)
     assert [list(v) for v in probes.values()] == [[0.1, 1.0], [0.2, 0.0]]
     assert [list(v) for v in loops.values()] == [[1.0, 1.0], [2.0, 0.5]]
-    text = KFILE_TWO_GROUPS.replace('FWTMP2 = 1.0, 0.0', 'FWTMP2 = 1.0, ,')
+    text = KFILE_TWO_GROUPS.replace('FWTMP2 = 1.0, 0.0', 'FWTMP2 = 1.0, ,').replace(' FWTMP2 = 2*1.0\n', '')
     with pytest.raises(ValueError, match='FWTMP2'):
         read_kfile(write_text(tmp_path, text, 'knull.in'), machine)
 
