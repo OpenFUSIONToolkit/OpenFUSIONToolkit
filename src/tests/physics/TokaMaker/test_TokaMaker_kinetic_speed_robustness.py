@@ -3,77 +3,17 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""Robustness of the opt-in speed settings (``OpenFUSIONToolkit.TokaMaker.kinetic.speed``) without the solver: the time bound of a worker
-column, the thread check on the solver's own environment, the refusal off Linux, a worker that cannot be made, the
-workers' temporary directories, the mesh caches keyed on the mesh itself, C-stdio text across a fork, and the memo's
-cached values (a mutated hit, a time-dependent Ip boundary on a static geometry, a solver copy with other inputs).
-
-The worker tests fork small processes that do no computation; they need ``os.fork``.
+"""Robustness of the speed settings (``OpenFUSIONToolkit.TokaMaker.kinetic.speed``) without the solver: the mesh caches
+keyed on the mesh itself and the memo's cached values (a mutated hit, a time-dependent Ip boundary on a static
+geometry, a solver copy with other inputs).
 """
 import copy
-import os
-import subprocess
-import sys
-import textwrap
-import time
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import diagnostics as D
 from OpenFUSIONToolkit.TokaMaker.kinetic import speed as SP
-
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_REPO = os.path.dirname(os.path.dirname(_HERE))
-_FORK = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-
-
-def _fm(nthreads=1, env=None):
-    fm = SimpleNamespace(settings=SimpleNamespace(nthreads=nthreads))
-    if env is not None:
-        fm.env = env
-    return fm
-
-
-# ---------------------------------------------------------------------------------------------------- settings
-def test_time_bound_settings_and_rule(monkeypatch):
-    s = SP.SpeedSettings()
-    assert (s.column_time_factor, s.column_time_floor_s) == (3.0, 60.0)
-    assert s.as_dict()["column_time_factor"] == 3.0 and s.as_dict()["column_time_floor_s"] == 60.0
-    for bad in (dict(column_time_factor=0.0), dict(column_time_factor=-1.0), dict(column_time_factor=float("nan")),
-                dict(column_time_factor=True), dict(column_time_floor_s=-1.0), dict(column_time_floor_s=float("inf")),
-                dict(column_time_floor_s="60")):
-        with pytest.raises(ValueError):
-            SP.SpeedSettings(**bad)
-    monkeypatch.setitem(SP._SOLVE_WALL, "longest", 0.0)
-    sp = SP.SpeedSettings(column_workers=2, column_time_factor=3.0, column_time_floor_s=60.0)
-    assert SP.column_time_bound(sp, 8) == 60.0                     # nothing measured yet: the floor
-    for w in (2.0, None, float("nan"), "x", 13.0, 5.0):
-        SP.note_solve_wall(w)
-    assert SP.longest_solve() == 13.0
-    assert SP.column_time_bound(sp, 8) == 3.0 * 8 * 13.0
-    assert SP.column_time_bound(SP.SpeedSettings(column_time_factor=0.01, column_time_floor_s=0.0), 8) == \
-        pytest.approx(0.01 * 8 * 13.0)
-
-
-def test_openmp_query_loads_nothing():
-    n = SP._openmp_max_threads()
-    assert n is None or (isinstance(n, int) and n >= 1)
-
-
-def _open_fds():
-    for d in ("/proc/self/fd", "/dev/fd"):
-        if os.path.isdir(d):
-            return len(os.listdir(d))
-    return None
-
-
-# ---------------------------------------------------------------------------------------------------- temp dirs
-def _dead_pid():
-    p = subprocess.Popen([sys.executable, "-c", "pass"])
-    p.wait()
-    return p.pid
 
 
 # ---------------------------------------------------------------------------------------------------- mesh caches

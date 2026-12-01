@@ -3,13 +3,9 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""The opt-in speed settings (``OpenFUSIONToolkit.TokaMaker.kinetic.speed``): validation, the default path never entering them, and the
-worker-process mechanics (results, errors and a dead worker) without the solver.
-
-The worker tests fork small processes that do no computation; they need ``os.fork``.
+"""The speed settings (``OpenFUSIONToolkit.TokaMaker.kinetic.speed``): validation and the process switches of a scope,
+without the solver.
 """
-import os
-import signal
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,29 +13,20 @@ import pytest
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import speed as SP
 
-_FORK = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-
-
-@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "2"])
-def test_invalid_worker_counts_are_refused(bad):
-    with pytest.raises(ValueError):
-        SP.SpeedSettings(column_workers=bad)
-
 
 def test_wrong_type_is_refused():
     with pytest.raises(TypeError):
-        SP.check_speed(dict(column_workers=2), SimpleNamespace(settings=SimpleNamespace(nthreads=1)))
+        SP.check_speed(dict(memo=True), SimpleNamespace(settings=SimpleNamespace(nthreads=1)))
 
 
-def test_options_validation_and_threads():
+def test_options_validation():
     fm = SimpleNamespace(settings=SimpleNamespace(nthreads=2))
     sp = SP.SpeedSettings(memo=True)
-    assert sp.active and not sp.parallel
-    assert SP.check_speed(sp, fm) is sp                  # threads matter only for forked workers
+    assert sp.active
+    assert SP.check_speed(sp, fm) is sp
+    assert SP.check_speed(SP.SpeedSettings.all_off(), fm) is None
     with pytest.raises(ValueError):
         SP.SpeedSettings(memo=1)
-    a = SP.SpeedSettings.all_on(4)
-    assert (a.column_workers, a.memo, a.mesh_index, a.reuse_stats) == (4, True, True, True)
 
 
 def test_scope_sets_and_restores_the_process_options():
@@ -48,7 +35,7 @@ def test_scope_sets_and_restores_the_process_options():
     from OpenFUSIONToolkit.TokaMaker.kinetic import diffusion as DF
     before = (DF._SPEED_MEMO["on"], D.MESH_INDEX["on"], FW.SPEED_OPTIONS["reuse_stats"])
     assert before == (False, False, False)
-    with SP.speed_scope(SP.SpeedSettings.all_on(1)):
+    with SP.speed_scope(SP.SpeedSettings()):
         assert (DF._SPEED_MEMO["on"], D.MESH_INDEX["on"], FW.SPEED_OPTIONS["reuse_stats"]) == (True, True, True)
         with SP.speed_scope(SP.SpeedSettings(memo=True, mesh_index=False)):
             assert (DF._SPEED_MEMO["on"], D.MESH_INDEX["on"]) == (True, False)

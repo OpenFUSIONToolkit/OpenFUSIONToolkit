@@ -122,11 +122,6 @@ def test_coefficient_memo_stores_table_inputs_and_changes_no_value():
 
 
 # ---------------------------------------------------------------------------------------------------- 3. the record
-def _effect(memo, mesh_index, reuse_stats, workers=1, factor=3.0, floor=60.0):
-    return dict(memo=memo, mesh_index=mesh_index, reuse_stats=reuse_stats,
-                workers=dict(column_workers=workers, column_time_factor=factor, column_time_floor_s=floor))
-
-
 # ---------------------------------------------------------------------------------------------------- 4. the default
 def _switches():
     from OpenFUSIONToolkit.TokaMaker.kinetic import diagnostics as D
@@ -135,12 +130,12 @@ def _switches():
     return (DF._SPEED_MEMO["on"], D.MESH_INDEX["on"], FW.SPEED_OPTIONS["reuse_stats"])
 
 
-def test_default_settings_are_the_in_process_options_without_workers():
+def test_default_settings_are_the_three_options_on():
     d = SP.SpeedSettings()
-    assert (d.column_workers, d.memo, d.mesh_index, d.reuse_stats) == (1, True, True, True)
-    assert d.active and not d.parallel
+    assert (d.memo, d.mesh_index, d.reuse_stats) == (True, True, True)
+    assert d.active
     o = SP.SpeedSettings.all_off()
-    assert (o.column_workers, o.memo, o.mesh_index, o.reuse_stats) == (1, False, False, False)
+    assert (o.memo, o.mesh_index, o.reuse_stats) == (False, False, False)
     assert not o.active
     assert SP.effective(None) == d and SP.effective(o) is o
     with pytest.raises(TypeError):

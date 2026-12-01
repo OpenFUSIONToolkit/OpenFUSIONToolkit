@@ -4,25 +4,12 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 """Second robustness pass of the speed settings, without the solver: the mesh key computed once per mesh and never
-stale, a stale-directory cleanup that cannot raise, worker pipes numbered 1024 and above, a time bound over a whole
-message, the speed settings in a series record without workers, and the boot in the host tag.
-
-The worker tests fork small processes that do no computation; they need ``os.fork``.
+stale.
 """
-import os
-import resource
-import struct
-import sys
-import time
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import diagnostics as D
-from OpenFUSIONToolkit.TokaMaker.kinetic import speed as SP
-
-_FORK = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 
 
 class _Mesh:
