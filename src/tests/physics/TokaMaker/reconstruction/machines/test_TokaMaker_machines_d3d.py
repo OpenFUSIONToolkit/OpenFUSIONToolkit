@@ -1,0 +1,566 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
+# TokaMaker tests: machines.d3d (device layer of kinetic reconstruction).  No network and no experimental data:
+# synthetic machine descriptions and k-files written by the tests; fetch commands composed and run only with a fake
+# executor (no host is contacted).  Expected values are computed by hand in the comments.
+import inspect
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from d3d_testing import kfile_text, mhdin_text
+from OpenFUSIONToolkit.machines import d3d
+
+TWO_PI = 2.0 * np.pi
+LOOPS = (["PSF1A", "LOOPB", "LOOPC"], [1.0, 1.5, 2.0], [0.5, 1.0, -0.5])
+PROBES = (["PRB1", "PRB2"], [1.1, 2.2], [0.1, -0.2], [90.0, 30.0], [0.1, -0.05])
+TURNS = [58.0] * 9 + [55.0] * 9
+ECID = [1, 1, 2, 3, 4, 5, 6]
+
+
+@pytest.fixture
+def device(tmp_path):
+    p = tmp_path / "mhdin.dat"
+    p.write_text(mhdin_text(LOOPS, PROBES, TURNS, ECID))
+    return d3d.device_from_mhdin(str(p))
+
+
+def _in1(**over):
+    d = dict(ISHOT=[12345.0], ITIME=[2500.0], IAVEM=[10.0], SERROR=[0.03], VBIT=[10.0], PLASMA=[1.0e6], FWTCUR=[1.0],
+             BITIP=[100.0], COILS=[0.0, 0.5, -0.25], FWTSI=[1.0, 1.0, 1.0], PSIBIT=[1e-4, 1e-4, 1e-4], SIREF=[0.2],
+             FITSIREF=[False], KERSIL=[3.0], NSLREF=[1.0], IECURR=[1.0], EXPMP2=[0.1, -0.2], FWTMP2=[1.0, 0.0],
+             BITMPI=[1e-4, 1e-3], BRSP=[58000.0] * 18 + [0.0, 0.0], FWTFC=[1.0] * 17 + [0.0], BITFC=[10.0] * 18,
+             ECURRT=[2.0e3] * 6, FWTEC=[0.0] * 6, BITEC=[10.0] * 6, DFLUX=[1.5], FWTDLC=[1.0], SIGDLC=[0.1])
+    d.update(over)
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def _ins(**over):
+    d = dict(TGAMMA=[0.1, 0.05, -0.05], SGAMMA=[0.01, 0.02, 0.01], FWTGAM=[1.0, 1.0, 0.0], RRRGAM=[1.8, 1.9, 2.0],
+             ZZZGAM=[0.0, 0.01, 0.02], AA1GAM=[0.7, 0.71, 0.72], AA2GAM=[0.6, 0.61, 0.62], AA3GAM=[0.1, 0.11, 0.12],
+             AA4GAM=[0.02, 0.03, 0.04], AA5GAM=[0.5, 0.5, 0.5], AA6GAM=[0.0, 0.0, 0.0], AA7GAM=[0.3, 0.3, 0.3])
+    d.update(over)
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def _kfile(tmp_path, in1=None, ins=None, name="kfile_test"):
+    p = tmp_path / name
+    p.write_text(kfile_text(in1 or _in1(), ins if ins is not None else _ins()))
+    return str(p)
+
+
+KW = dict(efit_constants=d3d.EFIT_DEFAULTS)
+
+
+# ------------------------------------------------------------------------------------------------ naming rule
+def test_module_source_carries_no_private_names():
+    src = inspect.getsource(d3d)
+    assert not re.search(r"(^|[^0-9.])(1[4-9][0-9]{4}|20[0-9]{4})([^0-9]|$)", src)   # no discharge-like numbers
+    assert not re.search(r"[A-Za-z0-9-]+\.(com|edu|gov|org|net)\b", src)              # no host names
+    assert not re.search(r"\w@\w", src)                                              # no user@host
+    assert not re.search(r"/(Users|home|mnt|fusion|cscratch)/", src)                 # no private paths
+    assert not re.search(r"(EFIT|ZIPFIT)0[0-9]", src)                                # tree names are arguments
+    assert src.isascii()
+
+
+def test_node_spec_trees_are_arguments():
+    with pytest.raises(ValueError, match="no node set"):
+        d3d.node_spec()
+    spec = d3d.node_spec(efit_tree="MYEFIT", profile_tree="MYPROF", transport_tree="MYTC", beam_tree="MYNB")
+    assert {t for t, _ in spec} == {"MYEFIT", "MYPROF", "MYTC", "MYNB"}
+    assert ("MYEFIT", "\\MYEFIT::TOP.MEASUREMENTS.SILOPT") in spec
+    assert ("MYEFIT", "\\MYEFIT::TOP.MEASUREMENTS.PSIREF") in spec
+    assert ("MYPROF", "\\TOP.PROFILES.EDENSFIT") in spec and ("MYTC", "\\MYTC::TOP.HCD:J_CD") in spec
+    assert ("MYNB", "\\MYNB::TOP.NB30L.PINJ_30L") in spec and ("MYNB", "\\MYNB::TOP.NB33R.GAS") in spec
+    assert len(spec) == len(d3d.EFIT_MEASUREMENT_NODES) + 5 + 4 + 4 * 8
+    with pytest.raises(ValueError, match="control character"):
+        d3d.node_spec(extra=[("A\t", "x")])
+
+
+def test_efit_defaults_are_efit_source_values():
+    # EFIT: errsil = 0.03, nslref = 1 (set_defaults); sicont = tmu drslop / aaslop = 2e-7 * 0.003 / 0.6; ersil8 = 1e-3
+    assert d3d.EFIT_DEFAULTS["ERRSIL"] == 0.03 and d3d.EFIT_DEFAULTS["NSLREF"] == 1
+    assert d3d.EFIT_DEFAULTS["SICONT"] == pytest.approx(1.0e-9, rel=1e-15) and d3d.EFIT_DEFAULTS["ERSIL8"] == 1.0e-3
+
+
+# ------------------------------------------------------------------------------------------------ namelists, device
+def test_device_from_mhdin(tmp_path, device):
+    assert device.labels("flux_loop") == LOOPS[0] and device.labels("bpol_probe") == PROBES[0]
+    assert device.flux_loops["r"] == [1.0, 1.5, 2.0] and device.probes["length"] == [0.1, -0.05]
+    assert device.probes["angle_deg"] == [90.0, 30.0] and device.f_coils["turns"] == TURNS
+    assert device.labels("pf_current") == list(d3d.F_COILS) + list(d3d.E_COILS) and device.probe_n_avg == 25
+    # the description written one key per line reads the same
+    p = tmp_path / "mhdin_one.dat"
+    p.write_text(mhdin_text(LOOPS, PROBES, TURNS, ECID, per_line=1))
+    assert d3d.device_from_mhdin(str(p)).flux_loops == device.flux_loops
+    # E-coil groups must be 1..n: ECURRT is indexed by group number
+    p.write_text(mhdin_text(LOOPS, PROBES, TURNS, [1, 1, 3]))
+    with pytest.raises(ValueError, match="ECID"):
+        d3d.device_from_mhdin(str(p))
+    p.write_text(mhdin_text(LOOPS, PROBES, TURNS, [1, 2], n_avg=None))
+    dev = d3d.device_from_mhdin(str(p))
+    assert dev.probe_n_avg is None and dev.labels("pf_current")[-2:] == ["ECOILA", "ECOILB"]
+
+
+def test_namelist_reading_refusals(tmp_path, device):
+    # a subscripted assignment is not read
+    p = tmp_path / "k_sub"
+    p.write_text(kfile_text(_in1()).replace("&IN1\n", "&IN1\n  COILS(2) = 0.5\n"))
+    with pytest.raises(ValueError, match="subscripted"):
+        d3d.kfile_tables(str(p), device, groups=["flux_loop"], **KW)
+    # short digitizer-bit arrays are refused, not padded (3 loops, 2 entries; 2 probes, 1 entry)
+    with pytest.raises(ValueError, match="PSIBIT has 2 entries for 3"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(PSIBIT=[1e-4, 1e-4])), device, groups=["flux_loop"], **KW)
+    with pytest.raises(ValueError, match="BITMPI has 1 entries for 2"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(BITMPI=[1e-4])), device, groups=["bpol_probe"], **KW)
+    # a null inside a bit array is refused
+    p.write_text(kfile_text(_in1()).replace("PSIBIT = 0.0001, 0.0001, 0.0001", "PSIBIT = 0.0001, , 0.0001"))
+    with pytest.raises(ValueError, match="PSIBIT has null"):
+        d3d.kfile_tables(str(p), device, groups=["flux_loop"], **KW)
+    # MSE arrays shorter than TGAMMA are refused (not truncated to the shortest)
+    with pytest.raises(ValueError, match="ZZZGAM has 2 entries for 3"):
+        d3d.kfile_tables(_kfile(tmp_path, ins=_ins(ZZZGAM=[0.0, 0.01])), device, groups=["mse"], er_corrected=True)
+    # padding beyond the description with zeros is accepted; nonzero values there are refused
+    st = d3d.kfile_tables(_kfile(tmp_path, _in1(COILS=[0.0, 0.5, -0.25, 0.0], FWTSI=[1.0] * 3 + [0.0],
+                                               PSIBIT=[1e-4] * 3 + [0.0])), device, groups=["flux_loop"], **KW)
+    assert st.tables["flux_loop"].measured.size == 3
+    with pytest.raises(ValueError, match="beyond"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(COILS=[0.0, 0.5, -0.25, 0.3], FWTSI=[1.0] * 4)), device,
+                         groups=["flux_loop"], **KW)
+
+
+# ------------------------------------------------------------------------------------------------ flux loops
+def test_flux_storage_absolute_and_relative(tmp_path, device):
+    # relative (reference entry exactly 0, SIREF = 0.2, NSLREF = 1): absolute flux 2 pi (COILS + SIREF) [Wb]
+    # = 2 pi [0.2, 0.7, -0.05] = [1.2566, 4.3982, -0.3142]
+    rel = d3d.kfile_tables(_kfile(tmp_path), device, groups=["flux_loop"], **KW)
+    t = rel.tables["flux_loop"]
+    assert t.meta["coils_form"] == "relative" and t.meta["coils_form_rule"] == "reference_entry_zero"
+    assert t.meta["flux_reference"] == "PSF1A" and t.meta["absolute_offset"] == pytest.approx(-TWO_PI * 0.2)
+    c = d3d.to_constraints(rel)["constraints"]["flux_loop"]
+    assert [x.val for x in c] == pytest.approx([1.2566370614359172, 4.398229715025710, -0.3141592653589793])
+    g = d3d.to_measurement_set(rel).groups["flux_loop"]
+    assert g.meta["flux_reference"] == "PSF1A" and g.meta["coils_form"] == "relative"
+    assert g.measured == pytest.approx([0.0, -3.141592653589793, 1.5707963267948966])    # -2 pi COILS
+    assert g.meta["absolute_offset"] == pytest.approx(-1.2566370614359172)               # -2 pi SIREF
+    # absolute, stated by the caller, with SIREF = 0.30 != 0: no offset; 2 pi COILS = [1.885, 3.142, -1.571]
+    kf = _kfile(tmp_path, _in1(COILS=[0.30, 0.50, -0.25], SIREF=[0.30]))
+    und = d3d.kfile_tables(kf, device, groups=["flux_loop"], **KW)
+    assert und.tables["flux_loop"].meta["coils_form"] == "undetermined"
+    with pytest.raises(ValueError, match="storage form"):
+        d3d.to_constraints(und)
+    with pytest.raises(ValueError, match="storage form"):
+        d3d.to_measurement_set(und)
+    ab = d3d.kfile_tables(kf, device, groups=["flux_loop"], flux_storage="absolute", **KW)
+    assert ab.tables["flux_loop"].meta["absolute_offset"] == 0.0
+    c = d3d.to_constraints(ab)["constraints"]["flux_loop"]
+    assert [x.val for x in c] == pytest.approx([1.8849555921538759, 3.141592653589793, -1.5707963267948966])
+    g = d3d.to_measurement_set(ab).groups["flux_loop"]
+    assert g.meta["absolute_offset"] == 0.0 and "flux_reference" not in g.meta
+    # SIREF = 0 with a reference entry exactly 0: both forms agree, absolute, labeled as such
+    z = d3d.kfile_tables(_kfile(tmp_path, _in1(SIREF=[0.0])), device, groups=["flux_loop"], **KW)
+    assert z.tables["flux_loop"].meta["coils_form"] == "absolute"
+    assert z.tables["flux_loop"].meta["coils_form_evidence"].startswith("SIREF = 0")
+    # FITSIREF: the reference is EFIT's fitted value; refused as measured unless asked
+    fs = d3d.kfile_tables(_kfile(tmp_path, _in1(FITSIREF=[True])), device, groups=["flux_loop"], **KW)
+    assert fs.tables["flux_loop"].meta["reference_convention"] == "fitted"
+    with pytest.raises(ValueError, match="fitted_reference"):
+        d3d.to_constraints(fs)
+    assert d3d.to_measurement_set(fs).groups["flux_loop"].meta["flux_offset"] == "fitted"
+
+
+def test_reference_loop_settings_must_agree(tmp_path, device):
+    with pytest.raises(ValueError, match="disagrees with NSLREF"):
+        d3d.kfile_tables(_kfile(tmp_path), device, groups=["flux_loop"], flux_reference="LOOPB", **KW)
+    with pytest.raises(ValueError, match="outside"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(NSLREF=[4.0])), device, groups=["flux_loop"], **KW)
+    st = d3d.kfile_tables(_kfile(tmp_path, _in1(NSLREF=None)), device, groups=["flux_loop"],
+                          flux_reference="PSF1A", **KW)
+    assert st.tables["flux_loop"].meta["NSLREF_source"] == "caller (efit_constants)"
+
+
+def test_kersil_rule_by_hand(tmp_path, device):
+    # COILS = [0, 0.5, -0.25] relative to SIREF = 0.2; R = [1, 1.5, 2]; Ip = 1e6; VBIT PSIBIT = 1e-3
+    # sigma_m = max(0.03 |COILS_m|, 1e-9 R_m Ip, 1e-3): loop 2 max(0.015, 1.5e-3, 1e-3) = 0.015,
+    # loop 3 max(0.0075, 2e-3, 1e-3) = 0.0075; reference max(0.03 * 0.2, 1e-3, 1e-3) = 0.006  (all x 2 pi)
+    t = d3d.kfile_tables(_kfile(tmp_path), device, groups=["flux_loop"], **KW).tables["flux_loop"]
+    assert t.sigma == pytest.approx(TWO_PI * np.array([0.006, 0.015, 0.0075]), rel=1e-14)
+    # EFIT's own reading ('source'): IECURR = 1, FITSIREF false -> SIREF added to every loop, same numbers
+    src = d3d.kfile_tables(_kfile(tmp_path), device, groups=["flux_loop"], sigma_model="efit_kersil",
+                           kersil_reference="source", **KW).tables["flux_loop"]
+    assert src.sigma == pytest.approx(TWO_PI * np.array([0.006, 0.015, 0.0075]), rel=1e-14)
+    # IECURR = 0: EFIT does not add SIREF; psi_ref = COILS_ref = 0 -> reference sigma max(0, 1e-3, 1e-3) = 1e-3
+    src0 = d3d.kfile_tables(_kfile(tmp_path, _in1(IECURR=[0.0])), device, groups=["flux_loop"],
+                            sigma_model="efit_kersil", kersil_reference="source", **KW).tables["flux_loop"]
+    assert src0.sigma[0] == pytest.approx(TWO_PI * 1e-3, rel=1e-14)
+    # KERSIL = 2: the reference loop gets ERSIL8 = 1e-3
+    k2 = d3d.kfile_tables(_kfile(tmp_path, _in1(KERSIL=[2.0])), device, groups=["flux_loop"], **KW)
+    assert k2.tables["flux_loop"].sigma[0] == pytest.approx(TWO_PI * 1e-3, rel=1e-14)
+    # absolute storage, COILS = [0.3, 0.5, -0.25], SIREF = 0.3: psi_m - psi_ref = [0, 0.2, -0.55];
+    # loop 2 max(0.006, 1.5e-3, 1e-3) = 0.006, loop 3 max(0.0165, 2e-3, 1e-3) = 0.0165, reference 0.03 * 0.3 = 0.009
+    ab = d3d.kfile_tables(_kfile(tmp_path, _in1(COILS=[0.3, 0.5, -0.25], SIREF=[0.3])), device, groups=["flux_loop"],
+                          flux_storage="absolute", **KW).tables["flux_loop"]
+    assert ab.sigma == pytest.approx(TWO_PI * np.array([0.009, 0.006, 0.0165]), rel=1e-14)
+    assert ab.meta["kersil"]["assumption"] is None
+
+
+# ------------------------------------------------------------------------------------------------ coils
+def test_coil_currents_per_turn_and_unfitted_coils(tmp_path, device):
+    st = d3d.kfile_tables(_kfile(tmp_path), device, groups=["pf_current"])
+    pf = st.tables["pf_current"]
+    # BRSP 58000 ampere-turns on 58-turn coils = 1000 A; on 55-turn coils 1054.545... A; ECURRT 2000 A as written
+    assert pf.measured[0] == pytest.approx(1000.0, rel=1e-15) and pf.measured[9] == pytest.approx(58000.0 / 55.0)
+    assert pf.measured[18] == 2000.0
+    # sigma = max(SERROR |I|, VBIT BITFC / turns) = max(30, 10 * 10 / 58) = 30 A
+    assert pf.sigma[0] == pytest.approx(30.0, rel=1e-14)
+    # F9B (EFIT weight 0) and the E-coils (IECURR = 1, held) stay valid with weight 1 (scored)
+    roles = pf.meta["coil_roles"]
+    assert roles["F1A"] == "fitted" and roles["F9B"] == "free" and roles["ECOILA"] == "held"
+    assert pf.valid.all() and pf.weight[17] == 1.0
+    idx = {c: i for i, c in enumerate(d3d.F_COILS + d3d.E_COILS)}
+    out = d3d.to_constraints(st, idx)
+    use = {lab: c.use for lab, c in zip(out["labels"]["pf_current"], out["constraints"]["pf_current"])}
+    assert use["F1A"] is True and use["F9B"] is False and use["ECOILA"] is False
+    out = d3d.to_constraints(st, idx, fit_unfitted_coils=True)
+    assert all(c.use for c in out["constraints"]["pf_current"])
+    dropped = d3d.kfile_tables(_kfile(tmp_path), device, groups=["pf_current"], unfitted_coils="drop")
+    assert not dropped.tables["pf_current"].valid[17]
+    g = d3d.to_measurement_set(st).groups["pf_current"]
+    assert g.geometry["coil_names"][17] == "F9B" and g.valid[17] and g.weight[17] == 1.0
+    assert g.meta["coil_roles"]["F9B"] == "free"
+
+
+# ------------------------------------------------------------------------------------------------ MSE
+def test_mse_er_rule(tmp_path, device):
+    kf = _kfile(tmp_path)
+    cor = d3d.kfile_tables(kf, device, groups=["mse"], er_corrected=True)
+    with pytest.raises(ValueError, match="counted twice"):
+        d3d.to_constraints(cor, mse_E_R=[1e3, 2e3, 0.0])
+    m = d3d.to_constraints(cor)["constraints"]["mse"]
+    assert [c.E_R for c in m] == [0.0, 0.0] and m[0].coefs[6] == 0.6      # A2 in IMAS slot 6
+    unc = d3d.kfile_tables(kf, device, groups=["mse"], er_corrected=False)
+    with pytest.raises(ValueError, match="supply mse_E_R"):
+        d3d.to_constraints(unc)
+    m = d3d.to_constraints(unc, mse_E_R=[1e3, 2e3, 0.0])["constraints"]["mse"]
+    assert [c.E_R for c in m] == [1e3, 2e3]
+    # a TGAMMA that differs from TGAMMAUNCOR on every active chord is corrected: stating otherwise is refused
+    with pytest.raises(ValueError, match="er_corrected=False was stated"):
+        d3d.kfile_tables(_kfile(tmp_path, ins=_ins(TGAMMAUNCOR=[0.11, 0.06, -0.05])), device, groups=["mse"],
+                         er_corrected=False)
+    g = d3d.to_measurement_set(cor).groups["mse"]
+    assert g.meta["quantity"] == "tan_polarisation_angle" and g.meta["er_corrected"] is True
+    assert g.geometry["coefficients"][0] == pytest.approx([0.7, 0, 0, 0.5, 0.02, 0.1, 0.6, 0.3, 0.0])
+    assert list(g.valid) == [True, True, False]
+
+
+# ------------------------------------------------------------------------------------------------ k-file models
+def test_kfile_stored_sigma_and_vbit(tmp_path, device):
+    kf = _kfile(tmp_path)
+    stored = {"flux_loop": [1e-3, 0.0, 2e-3], "bpol_probe": [1e-3, 1e-3], "ip": [5e3], "pf_current": [580.0] * 24,
+              "diamagnetic_flux": [2e-5], "mse": [0.02, 0.02, 0.02]}
+    st = d3d.kfile_tables(kf, device, er_corrected=False, stored_sigma=stored)
+    fl = st.tables["flux_loop"]
+    assert st.meta["sigma_model"] == "efit_stored" and np.isnan(fl.sigma[1]) and not fl.valid[1]
+    assert fl.sigma[0] == pytest.approx(TWO_PI * 1e-3) and st.tables["mse"].sigma[0] == 0.02
+    assert st.tables["pf_current"].sigma[0] == pytest.approx(10.0)          # 580 ampere-turns / 58 turns
+    vb = d3d.kfile_tables(kf, device, sigma_model="efit_vbit", groups=["flux_loop", "ip"])
+    assert vb.tables["flux_loop"].sigma[0] == pytest.approx(TWO_PI * 10.0 * 1e-4)    # reference loop: VBIT bit
+    assert vb.tables["ip"].sigma[0] == pytest.approx(0.03e6)                          # SERROR |PLASMA|
+
+
+def test_kfile_refusals(tmp_path, device):
+    kw = dict(KW, er_corrected=True)
+    with pytest.raises(ValueError, match="SERROR"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(SERROR=None)), device, groups=["bpol_probe"], **kw)
+    with pytest.raises(ValueError, match="VBIT"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(VBIT=None)), device, groups=["bpol_probe"], **kw)
+    assert d3d.kfile_tables(_kfile(tmp_path, _in1(VBIT=None)), device, groups=["bpol_probe"], vbit=10.0,
+                            **kw).meta["VBIT_source"] == "caller"
+    with pytest.raises(ValueError, match="calibration-error"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(IMAGSIGMA=[1.0])), device, **kw)
+    with pytest.raises(ValueError, match="KERSIL = 1"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(KERSIL=[1.0])), device, groups=["flux_loop"], **kw)
+    with pytest.raises(ValueError, match="ERRSIL"):
+        d3d.kfile_tables(_kfile(tmp_path), device, groups=["flux_loop"])
+    with pytest.raises(ValueError, match="er_corrected"):
+        d3d.kfile_tables(_kfile(tmp_path), device, groups=["mse"])
+    with pytest.raises(ValueError, match="only some chords"):
+        d3d.kfile_tables(_kfile(tmp_path, ins=_ins(TGAMMAUNCOR=[0.1, 0.06, -0.05])), device, groups=["mse"], **kw)
+    with pytest.raises(ValueError, match="counted twice"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(KEECUR=[1.0])), device, groups=["mse"], **kw)
+    with pytest.raises(ValueError, match="requested but absent"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(DFLUX=None)), device, groups=["diamagnetic_flux"], **kw)
+    with pytest.raises(ValueError, match="digitizer-bit array BITMPI absent"):
+        d3d.kfile_tables(_kfile(tmp_path, _in1(BITMPI=None)), device, groups=["bpol_probe"], **kw)
+
+
+# ------------------------------------------------------------------------------------------------ EFIT arrays
+def _arrays():
+    return {"MTIME": [2500.0], "PSIREF": [0.2], "SILOPT": [0.0, 0.2, 0.3], "SIGSIL": [1e-3, 0.0, 1e-3],
+            "FWTSI": [1, 1, 0], "CSILOP": [0.1, 0.2, 0.3], "SAISIL": [0, 0, 0], "EXPMPI": [0.1, 0.2],
+            "SIGMPI": [1e-3, 1e-3], "FWTMP2": [1, 1], "CMPR2": [0.1, 0.2], "SAIMPI": [0, 0], "FCCURT": [5.8e4] * 18,
+            "SIGFCC": [580.0] * 18, "FWTFC": [1.0] * 17 + [0.0], "CCBRSP": [5.8e4] * 18, "CHIFCC": [0.0] * 18,
+            "ECCURT": [1.0] * 6, "SIGECC": [1.0] * 6, "FWTEC": [0.0] * 6, "CECURR": [1.0] * 6, "CHIECC": [0.0] * 6,
+            "plasma": [1e6], "SIGPASMA": [3e3], "FWTPASMA": [1.0], "CPASMA": [1e6], "CHIPASMA": [0.0],
+            "TANGAM": [0.1, 0.0], "SIGGAM": [0.01, 0.01], "FWTGAM": [1, 1], "CMGAM": [0.1, 0.0], "CHIGAM": [0, 0],
+            "RRGAM": [1.8, 1.9], "ZZGAM": [0, 0], "A1GAM": [0.7, 0.7], "A2GAM": [0.6, 0.6], "A3GAM": [0.1, 0.1],
+            "A4GAM": [0.0, 0.0]}
+
+
+def test_efit_array_tables(device):
+    st = d3d.efit_array_tables(_arrays(), device, time_window=0.02, flux_storage="relative", flux_reference="PSF1A",
+                               er_corrected=True)
+    assert st.time == 2.5 and set(st.tables) == {"flux_loop", "bpol_probe", "pf_current", "ip", "mse"}
+    fl = st.tables["flux_loop"]
+    assert list(fl.valid) == [True, False, False] and fl.meta["absolute_offset"] == pytest.approx(-TWO_PI * 0.2)
+    c = d3d.to_constraints(st, missing_coils="skip")["constraints"]["flux_loop"]
+    assert c[0].val == pytest.approx(TWO_PI * 0.2)                   # 2 pi (SILOPT + PSIREF) of the reference loop
+    pf = st.tables["pf_current"]
+    assert pf.measured[0] == pytest.approx(1000.0) and pf.sigma[0] == pytest.approx(10.0)   # / 58 turns
+    assert pf.valid.all() and pf.weight[17] == 1.0 and pf.meta["coil_roles"]["F9B"] == "free"
+    assert list(st.tables["mse"].valid) == [True, False]
+    ab = d3d.efit_array_tables(_arrays(), device, time_window=0.02, flux_storage="absolute", groups=["flux_loop"])
+    assert ab.tables["flux_loop"].meta["absolute_offset"] == 0.0
+    with pytest.raises(ValueError, match="flux_storage"):
+        d3d.efit_array_tables(_arrays(), device, time_window=0.02, flux_storage=None)
+    with pytest.raises(ValueError, match="MTIME"):
+        d3d.efit_array_tables({"SILOPT": [0.1]}, device, time_window=0.02, flux_storage="absolute")
+
+
+# ------------------------------------------------------------------------------------------------ measurement set
+def test_measurement_set_passes_the_fit_checks(tmp_path, device):
+    from OpenFUSIONToolkit.TokaMaker.kinetic import measurements as M
+    from OpenFUSIONToolkit.TokaMaker.kinetic.fit import FitSettings, fit_groups
+    from OpenFUSIONToolkit.TokaMaker.kinetic.forward import orientation_record
+    from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import MeasurementSet
+    st = d3d.kfile_tables(_kfile(tmp_path), device, er_corrected=True, **KW)
+    ms = d3d.to_measurement_set(st)
+    assert isinstance(ms, MeasurementSet) and ms.time == 2.5 and ms.time_window == pytest.approx(0.02)
+    assert set(ms.groups) == {"flux_loop", "bpol_probe", "ip", "diamagnetic_flux", "pf_current", "mse"}
+    # probe directions (cos AMP2, sin AMP2): 90 deg -> (0, 1); 30 deg -> (0.8660..., 0.5); lengths SMP2; NSMP2 25
+    pr = ms.groups["bpol_probe"]
+    assert pr.geometry["direction_r"] == pytest.approx([0.0, 0.8660254037844387], abs=1e-15)
+    assert pr.geometry["direction_z"] == pytest.approx([1.0, 0.5])
+    assert list(pr.geometry["length"]) == [0.1, -0.05] and pr.meta["probe_n_avg"] == 25
+    assert list(pr.valid) == [True, False] and list(pr.weight) == [1.0, 0.0]
+    # the IMAS probe angle of the fit's convention is -AMP2
+    assert M.probe_direction(-np.deg2rad(30.0)) == pytest.approx((0.8660254037844387, 0.5))
+    # the fit's own checks: frame record (Ip > 0, MSE orientation), fit groups (MSE declared corrected), file round trip
+    rec = orientation_record(ms, 1.7 * 2.0)
+    assert rec["ip_sign"] == 1.0
+    use, _ = fit_groups(ms, FitSettings())
+    assert "mse" in use and "flux_loop" in use
+    back = M.from_dict(json.loads(json.dumps(M.to_dict(ms))))
+    for g in ms.groups:
+        assert np.array_equal(back.groups[g].measured, ms.groups[g].measured, equal_nan=True)
+        assert np.array_equal(back.groups[g].sigma, ms.groups[g].sigma, equal_nan=True)
+        assert back.groups[g].labels == ms.groups[g].labels
+    assert back.groups["flux_loop"].meta["absolute_offset"] == ms.groups["flux_loop"].meta["absolute_offset"]
+    # weights folded into sigma: a loop with FWTSI = 0.5 has sigma / 0.5 and weight 1
+    st2 = d3d.kfile_tables(_kfile(tmp_path, _in1(FWTSI=[1.0, 0.5, 1.0])), device, groups=["flux_loop"], **KW)
+    g = d3d.to_measurement_set(st2).groups["flux_loop"]
+    assert g.sigma[1] == pytest.approx(TWO_PI * 0.015 / 0.5) and g.weight[1] == 1.0
+    # finite-length probes need a stated averaging count
+    p = tmp_path / "mhdin_no_navg.dat"
+    p.write_text(mhdin_text(LOOPS, PROBES, TURNS, ECID, n_avg=None))
+    st3 = d3d.kfile_tables(_kfile(tmp_path), d3d.device_from_mhdin(str(p)), groups=["bpol_probe"])
+    with pytest.raises(ValueError, match="probe_n_avg"):
+        d3d.to_measurement_set(st3)
+    assert d3d.to_measurement_set(st3, point_probes=True).groups["bpol_probe"].meta["probe_model"] == "point"
+
+
+# ------------------------------------------------------------------------------------------------ fetch and cache
+FETCH = dict(host="userhost", scratch_dir="/scratch/me/pull", server="dataserver", setup=[["module", "load", "x"]])
+
+
+def _no_process(monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("a test tried to start a process")
+    monkeypatch.setattr(subprocess, "run", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+
+
+def test_compose_fetch_argument_vectors(tmp_path, monkeypatch):
+    _no_process(monkeypatch)
+    spec = d3d.node_spec(efit_tree="MYEFIT")
+    plan = d3d.compose_fetch(12345, spec, local_dir=str(tmp_path), **FETCH)
+    key = d3d.FetchCache.key(12345, spec)
+    remote = f"/scratch/me/pull/d3d_12345_{key}.npz"
+    assert plan.remote_file == remote and plan.result == os.path.join(str(tmp_path), f"d3d_12345_{key}.npz")
+    assert [s[0] for s in plan.steps] == ["pull", "fetch_result", "cleanup"]
+    pull = plan.steps[0][1]
+    assert pull[:5] == ["ssh", "-o", "BatchMode=yes", "--", "userhost"] and len(pull) == 6
+    outer = shlex.split(pull[5])
+    assert outer[:3] == ["bash", "-l", "-c"] and len(outer) == 4
+    words = shlex.split(outer[3])
+    assert words[:4] == ["mkdir", "-p", "--", "/scratch/me/pull"] and words[4:8] == ["&&", "module", "load", "x"]
+    assert words[8:11] == ["&&", "python3", "-c"] and words[12:] == ["dataserver", json.dumps(spec), remote, "12345"]
+    assert plan.steps[1] == ("fetch_result", ["ssh", "-o", "BatchMode=yes", "--", "userhost", f"cat -- {remote}"],
+                             900, plan.result)
+    assert plan.steps[2][1] == ["ssh", "-o", "BatchMode=yes", "--", "userhost", f"rm -f -- {remote}"]
+    compile(words[11], "<remote pull>", "exec")                     # the remote script compiles (never run here)
+
+
+def test_compose_fetch_existing_connection_only(tmp_path, monkeypatch):
+    _no_process(monkeypatch)
+    spec = d3d.node_spec(efit_tree="T")
+    plan = d3d.compose_fetch(7, spec, local_dir=str(tmp_path), require_existing_connection=True,
+                             control_path="/my sock/cm", **FETCH)
+    assert [s[0] for s in plan.steps] == ["check_master", "pull", "check_master", "fetch_result", "check_master",
+                                          "cleanup"]
+    check = ["ssh", "-S", "/my sock/cm", "-O", "check", "--", "userhost"]
+    opts = ["ssh", "-S", "/my sock/cm", "-o", "ControlMaster=no", "-o", "ProxyCommand=false", "-o",
+            "CanonicalizeHostname=no", "-o", "BatchMode=yes", "--", "userhost"]
+    for i, (name, argv, _, _) in enumerate(plan.steps):
+        assert (argv == check) if i % 2 == 0 else (argv[:-1] == opts), name
+    with pytest.raises(ValueError, match="control_path is required"):
+        d3d.compose_fetch(7, spec, local_dir=str(tmp_path), require_existing_connection=True, **FETCH)
+    with pytest.raises(ValueError, match="only with require_existing_connection"):
+        d3d.compose_fetch(7, spec, local_dir=str(tmp_path), control_path="/s", **FETCH)
+
+
+def test_compose_fetch_hostile_inputs(tmp_path, monkeypatch):
+    _no_process(monkeypatch)
+    spec = d3d.node_spec(extra=[("T'; rm -rf ~ ;'", "\\T::TOP.A \"quoted\" ; x")])
+    hostile = dict(scratch_dir="/scr atch/it's; here/-dir", server="srv; touch x", setup=[["-n", "a b", "'c'"]])
+    plan = d3d.compose_fetch(1, spec, host="h", local_dir=str(tmp_path), **hostile)
+    words = shlex.split(shlex.split(plan.steps[0][1][-1])[3])
+    # every user string comes back as exactly one word
+    assert words[3] == "/scr atch/it's; here/-dir" and words[5:8] == ["-n", "a b", "'c'"]
+    assert words[12] == "srv; touch x" and json.loads(words[13]) == [list(s) for s in spec]
+    assert shlex.split(plan.steps[1][1][-1]) == ["cat", "--", plan.remote_file]
+    assert plan.remote_file.startswith("/scr atch/it's; here/-dir/")
+    for bad, match in ((dict(host="-oProxyCommand=x"), "host"), (dict(host="a b"), "host"),
+                       (dict(scratch_dir="scratch"), "absolute"), (dict(scratch_dir="/a/../b"), "absolute"),
+                       (dict(server="a\nb"), "control character"), (dict(setup="module load x"), "setup"),
+                       (dict(server=""), "server is required")):
+        with pytest.raises(ValueError, match=match):
+            d3d.compose_fetch(1, spec, local_dir=str(tmp_path), **dict(dict(FETCH, host="h"), **bad))
+
+
+def _pulled_file(path):
+    np.savez(path, nodes=np.array(["T\tx", "T\ty"]), errors='{"1": "TreeNNF: no node"}', n0_data=np.arange(3.0),
+             n0_dim0=np.arange(3.0), n0_units=np.array("V"), n0_dim0_units=np.array("s"))
+
+
+def test_run_fetch_stops_at_first_failure(tmp_path, monkeypatch):
+    _no_process(monkeypatch)
+    spec = d3d.node_spec(efit_tree="T")
+    mux = d3d.compose_fetch(7, spec, local_dir=str(tmp_path), require_existing_connection=True, control_path="/s",
+                            **FETCH)
+    calls = []
+
+    def fake(fail_at):
+        def run(argv, timeout, stdout=None):
+            calls.append(argv)
+            if len(calls) == fail_at:
+                return 255
+            if stdout is not None:
+                with open(stdout, "wb") as fh:
+                    _pulled_file(fh)
+            return 0
+        return run
+
+    with pytest.raises(d3d.FetchError, match="master connection is not open"):
+        d3d.run_fetch(mux, fake(1))
+    assert len(calls) == 1
+    calls.clear()
+    with pytest.raises(d3d.FetchError, match="step 'pull' failed.*nothing retried"):
+        d3d.run_fetch(mux, fake(2))
+    assert len(calls) == 2
+    calls.clear()
+    with pytest.raises(d3d.FetchError, match="may remain: remove it yourself"):
+        d3d.run_fetch(mux, fake(4))
+    assert len(calls) == 4 and calls[-1][-1].startswith("cat ")
+    with pytest.raises(ValueError, match="execute="):
+        d3d.run_fetch(mux, None)
+    calls.clear()
+    path = d3d.run_fetch(mux, fake(0))
+    assert len(calls) == 6 and calls[-1][-1].startswith("rm -f ")
+    pulled = d3d.load_pull(path)
+    assert pulled[("T", "x")]["units"] == "V" and pulled[("T", "x")]["dim0_units"] == "s"
+    assert "error" in pulled[("T", "y")]
+
+
+def test_run_command_takes_argument_vectors(tmp_path):
+    out = tmp_path / "out.txt"
+    res = d3d.run_command([sys.executable, "-c", "import sys; print(sys.argv[1])", "a b; c"], timeout=60,
+                          stdout=str(out))
+    assert res.returncode == 0 and out.read_text() == "a b; c\n"
+
+
+def test_fetch_cache(tmp_path):
+    spec = d3d.node_spec(efit_tree="T")
+    src = tmp_path / "pulled.npz"
+    np.savez(src, nodes=np.array(["T\tx"]), errors="{}", n0_data=np.ones(2))
+    cache = d3d.FetchCache(str(tmp_path / "cache"))
+    assert not cache.has(5, spec)
+    with pytest.raises(FileNotFoundError):
+        cache.load(5, spec)
+    p = cache.store(5, spec, str(src))
+    assert cache.has(5, spec) and not cache.has(6, spec) and not cache.has(5, spec[:-1])
+    assert np.array_equal(cache.load(5, spec)[("T", "x")]["data"], np.ones(2))
+    with open(p, "ab") as fh:
+        fh.write(b"0")
+    with pytest.raises(ValueError, match="manifest"):
+        cache.load(5, spec)
+
+
+# ------------------------------------------------------------------------------------------------ transport code
+def _tc_pulled(times, time_units="ms", units=None, tree="TC"):
+    rho = np.linspace(0.0, 1.0, 11)
+    nt = len(times)
+    prof = np.outer(1.0 - rho ** 2, 1.0 + 0.1 * np.arange(nt))          # (rho, time): time on the last axis
+    u = dict({"EQU:PRESS_BEAM": "Pa", "HCD:J_CD": "A/m^2", "NBI:J_NBCD": "A/m^2", "EQU:RMAJ0": "m"}, **(units or {}))
+    data = {"EQU:PRESS_BEAM": 1e4 * prof, "HCD:J_CD": 1e5 * prof, "NBI:J_NBCD": 5e4 * prof,
+            "EQU:RMAJ0": 1.7 * np.ones(nt)}
+    return {(tree, f"\\{tree}::TOP.{p}"): {"data": d, "dim0": np.asarray(times, float), "units": u[p],
+                                           "dim0_units": time_units} for p, d in data.items()}, rho
+
+
+def test_transport_code_route():
+    cov = d3d.transport_code_coverage([2.48, 2.50, 2.52, 2.60], 2.51, 0.040)
+    assert cov["covered"] and cov["bracket"] == [1, 2] and cov["weight"] == pytest.approx(0.5)
+    assert d3d.transport_code_coverage([2.48, 2.50, 2.52, 2.60], 2.50, 0.040)["rule"] == "stored time"
+    assert not d3d.transport_code_coverage([2.48, 2.50, 2.52, 2.60], 2.55, 0.040)["covered"]
+    pulled, rho = _tc_pulled([2480.0, 2500.0, 2520.0])
+    # halfway between the stored times 2500 and 2520 ms: profile factor (1.1 + 1.2) / 2 = 1.15
+    sp, cov = d3d.transport_code_sources(pulled, "TC", 2.51, rho, 0.040)
+    assert sp.coordinate == "rho_tor_norm" and sp.r0_cd == pytest.approx(1.7)
+    assert np.allclose(sp.jtor_r0_cd, 1e5 * (1 - rho ** 2) * 1.15)
+    sp2, _ = d3d.transport_code_sources(pulled, "TC", 2.51, rho, 0.040, ec_supplied_separately=True)
+    assert np.allclose(sp2.jtor_r0_cd, 5e4 * (1 - rho ** 2) * 1.15)
+    # stored units are used: times in s, pressure in kPa (x 1e3), current density in A/cm^2 (x 1e4)
+    p_s, _ = _tc_pulled([2.48, 2.50, 2.52], time_units="s", units={"EQU:PRESS_BEAM": "kPa", "HCD:J_CD": "A/cm^2"})
+    v, _ = d3d.transport_code_values(p_s, "TC", 2.51, 0.040)
+    assert np.allclose(v["EQU:PRESS_BEAM"], 1e7 * (1 - rho ** 2) * 1.15)
+    assert np.allclose(v["HCD:J_CD"], 1e9 * (1 - rho ** 2) * 1.15)
+    for bad, match in (({"EQU:PRESS_BEAM": "keV"}, "units 'keV'"), ({"HCD:J_CD": ""}, "units ''")):
+        p_b, _ = _tc_pulled([2480.0, 2500.0, 2520.0], units=bad)
+        with pytest.raises(ValueError, match=match):
+            d3d.transport_code_values(p_b, "TC", 2.51, 0.040)
+    p_t, _ = _tc_pulled([2480.0, 2500.0, 2520.0], time_units="")
+    with pytest.raises(ValueError, match="time units"):
+        d3d.transport_code_values(p_t, "TC", 2.51, 0.040)
+    with pytest.raises(ValueError, match="does not cover"):
+        d3d.transport_code_values(pulled, "TC", 3.0, 0.040)
+    missing = dict(pulled)
+    missing[("TC", "\\TC::TOP.NBI:J_NBCD")] = {"error": "TreeNNF"}
+    with pytest.raises(ValueError, match="NBI:J_NBCD not in the pulled data"):
+        d3d.transport_code_sources(missing, "TC", 2.51, rho, 0.040, ec_supplied_separately=True)
+    with pytest.raises(ValueError, match="rho has 10 points"):
+        d3d.transport_code_sources(pulled, "TC", 2.51, rho[:-1], 0.040)
+    neg = dict(pulled)
+    neg[("TC", "\\TC::TOP.EQU:PRESS_BEAM")] = dict(pulled[("TC", "\\TC::TOP.EQU:PRESS_BEAM")],
+                                                  data=-np.ones((11, 3)))
+    with pytest.raises(ValueError, match="refused"):
+        d3d.transport_code_sources(neg, "TC", 2.51, rho, 0.040)
