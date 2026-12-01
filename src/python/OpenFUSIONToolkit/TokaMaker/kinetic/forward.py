@@ -83,8 +83,14 @@ record; :meth:`ForwardModel.settings_record` holds the case-level settings (rows
 Units and frames: TokaMaker psi per radian; flux-loop targets for ``set_flux_constraints`` are
 ``2 pi psi_TM = -psi_IMAS`` (OFT ``fit_flux_eval`` evaluates ``+2 pi psi_TM``, :mod:`.diagnostics`
 ``-2 pi psi_TM``); coil rows ``weight * mu0 * (I - target)`` with ``I`` in A (OFT
-``tokamaker_set_coil_regmat`` multiplies targets by mu0; checked in the Fortran).  The measured plasma current
-must be positive: a set with measured Ip <= 0 is refused (:func:`orientation_record`).
+``tokamaker_set_coil_regmat`` multiplies targets by mu0; checked in the Fortran).
+
+Directions of the plasma current and the toroidal field (:mod:`.orientation`): the solve is made in the
+positive-current frame, at ``|Ip|`` with ``F0`` of the discharge's own sign, for every combination of the two
+directions.  The measurement set stays in the lab frame; the rows built from it are mapped into the solved frame
+(flux-loop fluxes and the absolute offset, probe fields and coil currents times ``sign(Ip)``, the bounds of a held
+coil built around its mapped measurement), and the coil and vertical-stability-coil currents of the records are
+returned to the lab.  The score compares in the lab frame through :meth:`ForwardModel.score_map`.
 
 Device data (mesh, coil names, VSC gains, the reference boundary, F0) are all supplied by the
 caller; nothing device-specific is defined here.
@@ -108,6 +114,7 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from . import diagnostics as _diag
+from . import orientation as _ori
 from . import pressure as _pressure
 from .interfaces import COIL_ROLES, coil_names
 
@@ -555,39 +562,27 @@ def verify_states(a, b):
 
 
 def orientation_record(measurements, F0):
-    """Frames of every scored quantity for a forward solve, and the refusals.
-
-    TokaMaker solves with a POSITIVE plasma-current target, and the forward solve uses the measured
-    values directly as constraint rows in the discharge's frame.  :mod:`.score` can compare an
-    equilibrium solved in another frame through a stated orientation map (``score(...,
-    orientation=...)``), but the rows of THIS forward solve carry no such map.  Hence:
-
-    * measured Ip < 0 is REFUSED here: the solved state would carry the opposite poloidal field, and
-      every loop, probe and the Ip itself would flip sign against the rows;
-    * B_t of either sign is allowed: ``F0`` is passed with the discharge's sign, so ``B_phi`` (MSE
-      denominator, diamagnetic flux) is physical, and the MSE group's ``field_orientation`` must be
-      ``(1, 1)`` (no map needed) -- anything else is refused as inconsistent.
-    """
-    rec = dict(frames=dict(ip="signed, discharge frame (must be > 0)", flux_loop="signed, IMAS -2 pi psi_TM",
-                           bpol_probe="signed, B.n in the right-handed (R, phi, Z) frame",
-                           diamagnetic_flux="signed with F0 (B_t direction) -- physical because F0 is signed",
-                           mse="stated field_orientation (must be (1, 1) here)"),
-               F0_sign=float(np.sign(F0)))
-    ipg = measurements.groups.get("ip")
-    if ipg is not None:
-        ip = float(np.asarray(ipg.measured, float)[0])
-        rec["ip_sign"] = float(np.sign(ip))
-        if ip <= 0:
-            raise ValueError("measured Ip <= 0: a reversed-Ip discharge cannot be reconstructed here (TokaMaker "
-                             "solves to a positive Ip and loops/probes/Ip have no orientation map in score)")
+    """The orientation of a measurement set's discharge (:class:`.orientation.Orientation`, from the first valid Ip
+    sample and ``F0``) and its record, with the refusals of inputs that contradict it: a declared
+    ``meta["discharge_orientation"]`` that disagrees with the measured Ip or with ``F0``; a stated
+    ``meta["orientation_map"]`` other than the map of the positive-current solve (:meth:`.orientation.Orientation.
+    score_map`); an MSE ``field_orientation`` other than ``(sign(Ip), 1)``.  Returns ``(orientation, record)``."""
+    o = _ori.Orientation.from_measurements(measurements, F0)
+    rec = o.record()
+    stated = measurements.meta.get("orientation_map")
+    if stated is not None:
+        st = {k: float(v) for k, v in dict(stated).items()}
+        if st != o.score_map():
+            raise ValueError(f"the set states orientation_map {dict(stated)}; the forward solve is made in the "
+                             f"positive-current frame, whose map for this discharge is {o.score_map()}")
     mse = measurements.groups.get("mse")
-    if mse is not None:
-        fo = tuple(float(v) for v in mse.meta.get("field_orientation", (1.0, 1.0)))
-        rec["mse_field_orientation"] = fo
-        if fo != (1.0, 1.0):
-            raise ValueError(f"MSE field_orientation {fo} with a solve in the discharge's own frame (Ip > 0, "
-                             "signed F0): only (1, 1) is consistent")
-    return rec
+    if mse is not None and "field_orientation" in mse.meta:
+        fo = tuple(float(v) for v in mse.meta["field_orientation"])
+        rec["mse_field_orientation_stated"] = list(fo)
+        if fo != o.mse_field_orientation():
+            raise ValueError(f"MSE field_orientation {fo}: the positive-current solve of this discharge needs "
+                             f"{o.mse_field_orientation()} (sign(Ip), 1)")
+    return o, rec
 
 
 def psi_on_nodes(nodes_rz, r_grid, z_grid, psi_grid, map_sign):
@@ -595,9 +590,11 @@ def psi_on_nodes(nodes_rz, r_grid, z_grid, psi_grid, map_sign):
 
     ``psi_grid`` has shape ``(len(z_grid), len(r_grid))`` (g-file ``PSIRZ`` layout); bicubic
     interpolation (``scipy.interpolate.RectBivariateSpline``, clamped to the grid box), times
-    ``map_sign`` (the caller's stated map from the reference's flux convention to TokaMaker's,
-    e.g. ``-sign(Ip)`` for a COCOS-1 g-file solved in the positive frame).  Used only to start the
-    first solve of a case; it is an initial state, not a setting.
+    ``map_sign`` (the caller's stated map from the reference's flux convention to the solver's, whose flux has its
+    maximum on the axis: ``-sign(SIBRY - SIMAG)`` of the reference file, read from the file's own ordering and not
+    from the sign of Ip -- ``-1`` for a facility-convention file of either current direction, and for a strict
+    COCOS-1 file ``-1`` when Ip > 0 and ``+1`` when Ip < 0).  Used only to start the first solve of a case; it is an
+    initial state, not a setting.
     """
     from scipy.interpolate import RectBivariateSpline
     r = np.clip(np.asarray(nodes_rz)[:, 0], r_grid[0], r_grid[-1])
@@ -780,6 +777,7 @@ class ForwardModel:
         self._iso = dict(points=bi, weight=1.0)
         self.reference_boundary = b
         self.ip_measured = ip
+        self.orientation = _ori.Orientation.from_values(ip, self.F0, source="generation mode: ip and F0")
         self.rows_record = dict(mode="generation (no measurements; synthetic truth only)",
                                 coils=dict(rule=f"all coils and the VSC regularized toward 0, raw weight {weight:g}"),
                                 anchor=dict(n_points=int(len(bi)), weight=1.0), ip_target=dict(value=ip))
@@ -846,7 +844,9 @@ class ForwardModel:
 
     def _setup_rows(self, reference_boundary, coil_roles):
         ms, s, gs = self.ms, self.settings, self.gs
-        rec = dict(notes=[], orientation=orientation_record(ms, self.F0))
+        self.orientation, o_rec = orientation_record(ms, self.F0)
+        o = self.orientation
+        rec = dict(notes=[], orientation=o_rec)
         # ---- flux loops
         fl = ms.groups["flux_loop"]
         conv = fl.meta.get("reference_convention")
@@ -865,11 +865,13 @@ class ForwardModel:
             raise ValueError("flux-loop group has no absolute gauge (meta 'absolute_offset' / 'coils_form'); "
                              "an absolute flux reference (k-file SIREF, or the absolute gauge the IMAS adapter sets) "
                              "is required: the loops enter the solve in the absolute gauge")
-        tgt_imas = np.asarray(fl.measured, float) + float(off_abs)
+        # absolute IMAS flux in the solved frame: measured and offset times sign(Ip) (an exact copy for Ip > 0)
+        tgt_imas = _ori.to_solve_frame(np.asarray(fl.measured, float), o) + _ori.to_solve_frame(float(off_abs), o)
         self._fl = dict(mask=vfl, loc=loc_fl[vfl], target=-tgt_imas[vfl],
                         weight=1.0 / np.asarray(fl.sigma, float)[vfl])
         rec["flux_loops"] = dict(n_rows=int(vfl.sum()), n_off_mesh_excluded=int(off.sum()),
                                  gauge="absolute: target = measured + absolute_offset (SIREF route)",
+                                 frame="solved: measured and absolute_offset times sign(Ip)",
                                  reference_convention=conv or "measured (k-file SIREF)",
                                  scoring_offset=("fitted in the score (one additive offset per table, with the "
                                                  "reference prior row when present)"
@@ -895,19 +897,23 @@ class ForwardModel:
                 if not np.all(_diag.on_mesh(gs, pts_i)):
                     seg_bad[i] = True
         vpr = vpr & on & ~seg_bad
-        self._probe = dict(mask=vpr, loc=loc_pr[vpr], norm=nrm[vpr], measured=np.asarray(pr.measured, float)[vpr],
+        self._probe = dict(mask=vpr, loc=loc_pr[vpr], norm=nrm[vpr],
+                           measured=_ori.to_solve_frame(np.asarray(pr.measured, float)[vpr], o),
                            weight=1.0 / np.asarray(pr.sigma, float)[vpr], sigma=np.asarray(pr.sigma, float)[vpr],
                            n=int(vpr.sum()), has_length=has_len,
                            geometry={k: np.asarray(v)[vpr] for k, v in pr.geometry.items()})
         rec["probes"] = dict(n_rows=int(vpr.sum()), n_off_mesh_excluded=int(excl.sum()),
                              n_segment_off_mesh_excluded=int(seg_bad.sum()),
                              in_solve=("corrected_point" if has_len else "point (no lengths in the geometry)"),
-                             weight="1/sigma of the measurement set", sigma_model=pr.meta.get("sigma_model"))
+                             weight="1/sigma of the measurement set", sigma_model=pr.meta.get("sigma_model"),
+                             frame="solved: measured times sign(Ip)")
         # ---- coils
         pf = ms.groups.get("pf_current")
         roles = dict(coil_roles if coil_roles is not None else (pf.meta.get("coil_roles", {}) if pf else {}))
         names = coil_names(pf) if pf else []
-        meas = {n: float(pf.measured[i]) for i, n in enumerate(names)} if pf else {}
+        # coil currents in the solved frame (times sign(Ip)); a held coil's bounds are built around the mapped
+        # measurement, which equals the lab bounds mapped with their ends traded for Ip < 0, bit for bit
+        meas = {n: _ori.to_solve_frame(float(pf.measured[i]), o) for i, n in enumerate(names)} if pf else {}
         sig = {n: float(pf.sigma[i]) for i, n in enumerate(names)} if pf else {}
         regs, bounds, crec = [], {}, {}
         unstated = [n for n in gs.coil_sets if n in meas and n not in roles]
@@ -937,6 +943,7 @@ class ForwardModel:
         self._coils = dict(regs=regs, bounds=bounds)
         rec["coils"] = dict(per_coil=crec, vsc=dict(s.vsc), vsc_gauge_weight=s.vsc_gauge_weight,
                             coil_lambda=s.coil_lambda, row_rule="weight = lambda/(mu0 sigma), target = measured",
+                            frame="solved: measured times sign(Ip); held bounds around the mapped measurement",
                             n_held=sum(1 for v in crec.values() if v["role"] == "held"),
                             n_fitted=sum(1 for v in crec.values() if v["role"] == "fitted"),
                             n_free=sum(1 for v in crec.values() if v["role"] == "free"))
@@ -957,8 +964,14 @@ class ForwardModel:
                              rule="weight = factor * 2 pi median(1/sigma_loop) over the loop rows")
         # ---- Ip
         ipg = ms.groups["ip"]
-        self.ip_measured = float(np.asarray(ipg.measured, float)[0])      # > 0: orientation_record refuses Ip <= 0
-        rec["ip_target"] = dict(source="measured Ip of the set", value_sign=float(np.sign(self.ip_measured)))
+        # the first valid, finite sample (the one the orientation is read from), lab-signed; the solve's target is
+        # its magnitude (every Ip-group sample must have the discharge's direction)
+        ipm = np.asarray(ipg.measured, float).reshape(-1)
+        ipv = np.asarray(ipg.valid, bool).reshape(-1) & np.isfinite(ipm)
+        _ori.ip_to_solve_frame(ipm[ipv], o)
+        self.ip_measured = float(ipm[np.nonzero(ipv)[0][0]])
+        rec["ip_target"] = dict(source="measured Ip of the set", value_sign=float(np.sign(self.ip_measured)),
+                                solved="|Ip| (positive-current frame)")
         self.rows_record = rec
 
     def settings_record(self):
@@ -984,11 +997,16 @@ class ForwardModel:
         state that ``solve`` (the :class:`SolveResult` that produced the present state) left (``record["vsc_A"]``,
         :func:`parse_history`; 5 significant digits).  Per coil with a nonzero gain: the gain, the total, the VSC
         share (gain x VSC current), the coil's own current (total - share) and share / total.  Without ``solve``
-        the VSC current and the split are not stated.  Never raises."""
+        the VSC current and the split are not stated.  Every current is in the lab frame (the solver's times
+        ``sign(Ip)``, :func:`.orientation.to_lab`; an exact copy for Ip > 0); ``solved_frame`` keeps the solver's
+        totals and VSC current.  Never raises."""
         try:
+            o = self.orientation
             cur, _reg = self.gs.get_coil_currents()
-            tot = {str(k): float(v) for k, v in dict(cur).items()}
-            vsc = None if solve is None else solve.record.get("vsc_A")
+            tot_s = {str(k): float(v) for k, v in dict(cur).items()}
+            vsc_s = None if solve is None else solve.record.get("vsc_A")
+            tot = {k: _ori.to_lab(v, o) for k, v in tot_s.items()}
+            vsc = None if vsc_s is None else _ori.to_lab(float(vsc_s), o)
             per = {}
             for n, g in self.settings.vsc.items():
                 if float(g) == 0.0 or str(n) not in tot:
@@ -998,7 +1016,8 @@ class ForwardModel:
                 per[str(n)] = dict(gain=float(g), total_A=t, vsc_share_A=share,
                                    own_A=(None if share is None else t - share),
                                    share_of_total=(None if share is None or t == 0.0 else share / t))
-            return dict(computed=True, vsc_A=vsc, vsc_coils=per, totals_A=tot,
+            return dict(computed=True, vsc_A=vsc, vsc_coils=per, totals_A=tot, frame=o.frame(),
+                        solved_frame=dict(totals_A=tot_s, vsc_A=vsc_s),
                         vsc_source=("solver output: last iteration line of the solve that left this state (5 "
                                     "significant digits)" if vsc is not None else "not stated (no solve record)"),
                         rule="total = own + gain x VSC current (get_coil_currents returns the totals)")
@@ -1009,11 +1028,17 @@ class ForwardModel:
         """Vacuum ``R0 B_phi`` [T m] for the following solves (a time series: each slice's own
         measured value).  It is passed to TokaMaker with the profiles of every solve, so it also
         replaces the value carried by a restored snapshot.  A change of sign (B_t reversal) is
-        refused: the orientation record is made once per case."""
+        refused: the orientation of the rows (:meth:`reconfigure`) is read with the case's F0."""
         F0 = float(F0)
         if not np.isfinite(F0) or F0 == 0.0 or np.sign(F0) != np.sign(self.F0):
             raise ValueError(f"F0 = {F0!r}: must be finite, nonzero and of the case's sign ({np.sign(self.F0):+.0f})")
         self.F0 = F0
+
+    def score_map(self):
+        """The orientation map from the solved (positive-current) frame to the discharge's for :func:`.score.score`:
+        None for Ip > 0 (the identity; the score's default), else :meth:`.orientation.Orientation.score_map`."""
+        o = self.orientation
+        return None if o.is_identity else o.score_map()
 
     # ---------------------------------------------------------------- state
     def snapshot(self):

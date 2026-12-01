@@ -9,8 +9,9 @@ score() compares every signed quantity in the discharge's frame through a STATED
 (``orientation={"sign_ip", "sign_bt"}``) and refuses when the equilibrium's signs, after the map, disagree
 with the discharge's (measured Ip sign, declared ``discharge_orientation``).  These tests pin that on an
 analytic stand-in equilibrium whose every output is mirrored exactly by the parity symmetry
-(psi -> -psi, coil currents -> -, B_phi -> -), so a correct map gives chi^2 = 0 exactly; plus the refusals of
-:func:`OpenFUSIONToolkit.TokaMaker.kinetic.forward.orientation_record` for the forward-solve frame.
+(psi -> -psi, coil currents -> -, B_phi -> -), so a correct map gives chi^2 = 0 exactly; plus what
+:func:`OpenFUSIONToolkit.TokaMaker.kinetic.forward.orientation_record` reads and refuses for the forward solve, which
+is made in the positive-current frame.
 """
 import numpy as np
 import pytest
@@ -87,8 +88,10 @@ def test_reversed_ip_scored_through_the_stated_map(F0):
     # the same map from the set's meta
     data.meta["orientation_map"] = {"sign_ip": -1, "sign_bt": 1}
     assert score(eq, data).chi2() == pytest.approx(0.0, abs=1e-20)
-    with pytest.raises(ValueError, match="Ip <= 0"):
-        orientation_record(data, F0=F0)               # the forward solve itself stays in the positive frame
+    # the forward solve is made in the positive-current frame and states this same map for the score
+    o, rec = orientation_record(data, F0=F0)
+    assert (o.sign_ip, o.sign_bt) == (-1.0, float(np.sign(F0))) and rec["identity"] is False
+    assert o.score_map() == {"sign_ip": -1.0, "sign_bt": 1.0} and rec["mse_field_orientation"] == [-1.0, 1.0]
 
 
 def test_reversed_bt_every_group():
@@ -103,8 +106,8 @@ def test_reversed_bt_every_group():
     for F0 in (-3.4, 3.4):
         d = _ms(Eq(F0=F0), declare={"bt_sign": np.sign(F0)})
         assert score(Eq(F0=F0), d).chi2() == 0.0
-        rec = orientation_record(d, F0)
-        assert rec["F0_sign"] == np.sign(F0) and rec["ip_sign"] == 1.0
+        _o, rec = orientation_record(d, F0)
+        assert rec["discharge"]["bt_sign"] == np.sign(F0) and rec["discharge"]["ip_sign"] == 1.0
     # without a declared B_t sign the B_t error cannot be detected, and shows as chi2 in MSE and the
     # diamagnetic flux only (documented limitation: declare discharge_orientation)
     tab = score(Eq(F0=3.4), _ms(Eq(F0=-3.4)))
