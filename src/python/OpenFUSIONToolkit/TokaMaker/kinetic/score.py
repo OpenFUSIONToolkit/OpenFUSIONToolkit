@@ -107,7 +107,7 @@ import numpy as np
 
 from . import diagnostics as _diag
 from . import solver_rows as _rows
-from .interfaces import MeasurementSet, ResidualTable
+from .interfaces import MeasurementSet, ResidualTable, coil_names
 
 #: Process switch: the magnetic groups of :data:`.solver_rows.SOLVER_GROUPS` are modeled by the solver's
 #: reconstruction constraints (on, the default); off: by this package's own diagnostics (the reference path of the
@@ -217,7 +217,7 @@ def _model_group(eq, name, group, kinetics, notes, frame=None, solved=None):
     if name == "diamagnetic_flux":
         return _diag.diamagnetic_flux(eq, geo)
     if name == "pf_current":
-        return _diag.pf_current(eq, geo)
+        return _diag.pf_current(eq, dict(geo, coil_names=coil_names(group)))
     if name == "mse":
         sp, st, e_r, e_z = _mse_orientation(group, kinetics, notes, frame)
         if solved is not None and name in solved:

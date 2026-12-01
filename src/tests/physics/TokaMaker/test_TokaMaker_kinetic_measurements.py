@@ -17,10 +17,12 @@ from OpenFUSIONToolkit.TokaMaker.kinetic import measurements as M
 
 
 def _group(name, n, rng, **geometry):
+    measured, sigma, valid = rng.normal(size=n), rng.uniform(0.1, 1.0, n), rng.uniform(size=n) > 0.3
+    # weight 1 on valid channels; invalid ones carry 1 or 0
+    weight = np.where(valid, 1.0, (rng.uniform(size=n) > 0.5).astype(float))
     return ConstraintGroup(
         name=name, labels=[f"{name}_{i}" for i in range(n)],
-        measured=rng.normal(size=n), sigma=rng.uniform(0.1, 1.0, n),
-        valid=rng.uniform(size=n) > 0.3, weight=rng.uniform(0.5, 2.0, n),
+        measured=measured, sigma=sigma, valid=valid, weight=weight,
         geometry=geometry, meta={"sigma_model": "relative_floor", "sigma_params":
                                  {"relative": 0.03, "floor": np.full(n, 1e-3)}})
 
@@ -250,3 +252,20 @@ def test_machine_provenance_record_and_check(tmp_path):
         M.verify_machine_provenance(M.MachineBundle(machine="toy"), {})
     with pytest.raises(ValueError, match="unique names"):
         M.machine_provenance([a, tmp_path / "x" / ".." / "table_a.json"])
+
+
+def test_constraint_group_channel_rules():
+    def grp(**kw):
+        args = dict(name="g", labels=["a", "b"], measured=[1.0, 2.0], sigma=[0.1, 0.2], valid=[True, True])
+        args.update(kw)
+        return ConstraintGroup(**args)
+
+    grp()
+    grp(valid=[True, False], sigma=[0.1, np.nan], measured=[1.0, np.nan], weight=[1.0, 0.0])   # invalid: anything
+    for bad, match in ((dict(sigma=[0.1, 0.0]), "sigma <= 0"), (dict(sigma=[0.1, -1.0]), "sigma <= 0"),
+                       (dict(sigma=[np.nan, 0.2]), "sigma <= 0"), (dict(measured=[1.0, np.inf]), "non-finite value"),
+                       (dict(weight=[1.0, 0.5]), "weight must be 1 or 0"),
+                       (dict(weight=[1.0, np.nan]), "weight must be 1 or 0"),
+                       (dict(weight=[1.0, 0.0]), "valid with weight 0")):
+        with pytest.raises(ValueError, match=match):
+            grp(**bad)

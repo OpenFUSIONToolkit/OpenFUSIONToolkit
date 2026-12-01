@@ -62,6 +62,7 @@ import weakref
 import numpy as np
 
 from . import diagnostics as _diag
+from .interfaces import coil_names
 
 #: Groups whose modeled signal comes from the solver's reconstruction constraints.
 SOLVER_GROUPS = ("flux_loop", "bpol_probe", "ip", "diamagnetic_flux", "pf_current", "mse")
@@ -173,7 +174,7 @@ def build_specs(eq, measurements, names, kinetics, frame, flux_reference):
         elif name in ("ip", "diamagnetic_flux"):
             specs[name], reasons[name] = dict(), np.full(1, "", dtype=object)
         elif name == "pf_current":
-            names_c = list(geo["coil_names"])
+            names_c = coil_names(group)
             missing = [c for c in names_c if c not in _diag._tokamaker(eq).coil_sets]
             if missing:
                 raise KeyError(f"pf_current: coil sets not in the equilibrium: {missing}")

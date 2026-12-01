@@ -99,12 +99,15 @@ def test_prior_row_counts_and_report(monkeypatch):
     assert rep["flux_offset"]["prior_chi2"] == pytest.approx(pc)
 
 
-@pytest.mark.parametrize("off", ["invalid", "weight0"])
-def test_no_prior_row_when_the_reference_loop_is_switched_off(monkeypatch, off):
+@pytest.mark.parametrize("weight", [None, [0.0, 1.0, 1.0, 1.0, 1.0]])
+def test_no_prior_row_when_the_reference_loop_is_switched_off(monkeypatch, weight):
     model = MEAS - 3.0 + np.array([0.2, -0.4, 0.3, 0.1, -0.2])
     _install(monkeypatch, {0: model})
-    valid = [False, True, True, True, True] if off == "invalid" else None
-    weight = [0.0, 1.0, 1.0, 1.0, 1.0] if off == "weight0" else None
+    valid = [False, True, True, True, True]
+    # a channel is switched off by valid=False (its weight then 1 or 0); weight 0 on a valid channel is refused
+    if weight is not None:
+        with pytest.raises(ValueError, match="valid with weight 0"):
+            _set(prior=(2.5, 0.8), ref="L0", weight=weight)
     tab = SC.score(0, _set(prior=(2.5, 0.8), ref="L0", valid=valid, weight=weight), groups=["flux_loop"])
     use = np.array([False, True, True, True, True])
     assert tab.frame["flux_offset"] == pytest.approx(_closed_form(model, use), rel=1e-12)

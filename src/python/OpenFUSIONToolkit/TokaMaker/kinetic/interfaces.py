@@ -5,8 +5,8 @@
 #------------------------------------------------------------------------------
 '''! Shared data containers of the kinetic reconstruction
 
-The package imports only the standard library, numpy, scipy, h5py and the
-TokaMaker Python interface.
+The package imports only the standard library, numpy, scipy and the TokaMaker
+Python interface.
 
 Three containers define the boundaries between the pieces:
 
@@ -39,6 +39,9 @@ GROUP_IDS_PATHS = {
     "q": "equilibrium.time_slice[:].constraints.q[:]",
 }
 
+#: Coil roles understood by the forward model (``meta['coil_roles']`` of a ``pf_current`` group).
+COIL_ROLES = ("held", "fitted", "free")
+
 
 @dataclass
 class ConstraintGroup:
@@ -46,18 +49,29 @@ class ConstraintGroup:
 
     ``geometry`` holds per-channel arrays whose keys depend on the group:
     ``r``, ``z`` for every local measurement; ``direction_r``, ``direction_z``
-    for poloidal-field probes; ``coefficients`` (n, 9), in IMAS
+    (and optionally the signed ``length``) for poloidal-field probes;
+    ``coefficients`` (n, 9), in IMAS
     ``mse.channel[:].active_spatial_resolution[:].geometric_coefficients``
-    order, for MSE; ``coil_names`` for coil currents.
+    order, for MSE; ``coil_names`` for coil currents (the coil sets of the
+    TokaMaker mesh; when absent the labels are the coil names, see
+    :func:`coil_names`).
+
+    Channel rules, checked here: ``measured``, ``sigma``, ``valid`` and
+    ``weight`` have one entry per channel; a valid channel has a finite
+    ``measured`` and a finite ``sigma > 0``; ``weight`` is 1 (the default) or
+    0, and 0 only on a channel that is not valid (a channel is left out of a
+    fit and a score by ``valid = False``; the forward solve uses every valid
+    channel, so a valid channel with weight 0 would be fitted but not scored).
+    An invalid channel may hold NaN value and sigma.
 
     ``meta`` records how the numbers were made:
 
     * ``sigma_model`` -- name of the uncertainty convention (adapters'
       ``SIGMA_MODELS`` registry or an adapter-specific name), with
-      ``sigma_params`` and, for the EFIT k-file route, ``VBIT``;
+      ``sigma_params``;
     * ``quantity`` -- when a group can hold more than one form of the same
-      measurement (MSE: ``"polarisation_angle"`` [rad, default] or
-      ``"tan_polarisation_angle"``);
+      measurement (MSE: ``"polarisation_angle"`` [rad, the default when
+      absent] or ``"tan_polarisation_angle"``);
     * MSE ``er_corrected`` (bool: the data already have the E_r term removed,
       so the forward model must use E_R = 0), always stated by the caller (no
       adapter classifies it), with the source's evidence in ``er_evidence``
@@ -69,7 +83,15 @@ class ConstraintGroup:
       (:func:`.diagnostics.mse_from_field`).  It is a convention to be
       declared from the discharge's Ip and B_t directions, never fit;
     * flux loops ``flux_reference`` -- label of the loop the fluxes are taken
-      relative to (absent or None for absolute fluxes).
+      relative to (absent or None for absolute fluxes);
+    * flux loops ``absolute_offset`` [Wb] and ``coils_form`` -- the absolute
+      gauge the forward solve needs (it refuses a flux-loop group without
+      them): the loop targets are ``measured + absolute_offset``;
+      ``coils_form = "absolute"`` with ``absolute_offset = 0`` for fluxes
+      stored absolutely (the IMAS adapter sets these), ``"undetermined"`` is
+      refused;
+    * coil currents ``coil_roles`` -- coil name -> role (:data:`COIL_ROLES`),
+      read by the forward solve when the caller gives no roles.
 
     ``time`` and ``time_window`` of the enclosing :class:`MeasurementSet` are
     in seconds.
@@ -97,6 +119,30 @@ class ConstraintGroup:
                 raise ValueError(f"group '{self.name}': arrays must all have shape ({n},)")
         if len(self.labels) != n:
             raise ValueError(f"group '{self.name}': {len(self.labels)} labels for {n} channels")
+        if not np.all((self.weight == 0.0) | (self.weight == 1.0)):
+            raise ValueError(f"group '{self.name}': weight must be 1 or 0 per channel (got "
+                             f"{sorted(set(self.weight[(self.weight != 0.0) & (self.weight != 1.0)].tolist()))[:5]})")
+        bad = self.valid & (self.weight == 0.0)
+        if np.any(bad):
+            raise ValueError(f"group '{self.name}': channel(s) {self._names(bad)} are valid with weight 0; leave a "
+                             "channel out with valid=False (the forward solve uses every valid channel)")
+        bad = self.valid & ~(np.isfinite(self.sigma) & (self.sigma > 0.0))
+        if np.any(bad):
+            raise ValueError(f"group '{self.name}': valid channel(s) {self._names(bad)} have sigma <= 0 or "
+                             "non-finite")
+        bad = self.valid & ~np.isfinite(self.measured)
+        if np.any(bad):
+            raise ValueError(f"group '{self.name}': valid channel(s) {self._names(bad)} have a non-finite value")
+
+    def _names(self, mask):
+        return [self.labels[i] for i in np.nonzero(mask)[0][:5]]
+
+
+def coil_names(group):
+    """Coil-set names of a ``pf_current`` group, one per channel: ``geometry['coil_names']`` when given, else the
+    channel labels (the one rule of the package)."""
+    names = group.geometry.get("coil_names")
+    return [str(n) for n in (group.labels if names is None else names)]
 
 
 @dataclass
