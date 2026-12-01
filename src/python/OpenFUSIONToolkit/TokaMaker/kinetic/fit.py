@@ -53,7 +53,7 @@ Ip measurement row is one of the fit groups, ``ip_rel`` joins the parameters (al
 in ``free``), so the forward solve's Ip target is a fit parameter whose datum is the Ip row with its own
 sigma -- one datum, one parameter, no prior row.  This is the least invasive form for the solver, which
 takes Ip as a target and renormalizes the current profile to it.  ``ip_target = "measured"`` holds the target at
-the measured value (the earlier behavior: the Ip noise then enters as an unmodeled input error).  Every
+the measured value (the Ip noise then enters as an unmodeled input error).  Every
 result records the measured Ip, the fitted Ip (the solved equilibrium's) and ``(measured -
 fitted)/sigma`` (``record["ip_fit"]``).
 
@@ -86,8 +86,9 @@ fallback.
 Every prior, bound, step rule and stopping criterion is an explicit setting recorded in the
 result (they are decisions for the user; the defaults are this package's proposals).
 
-Algorithm (Levenberg-Marquardt, H. B. Nielsen's damping update with the diagonal scaling of
-D. W. Marquardt, J. SIAM 11, 431 (1963)):
+Algorithm (Levenberg-Marquardt with the diagonal scaling of D. W. Marquardt, J. SIAM 11, 431 (1963); the damping
+lambda is multiplied by the fixed factors ``lm_down`` after an accepted step (not below ``lm_lambda_min``) and
+``lm_up`` after a rejected one; the gain ratio of every trial is recorded and does not set lambda):
 
 1. center = consistent solve at the initial parameters (from the supplied starting state); the
    channel set of the fit is fixed there (a later state that cannot model one of these channels is
@@ -264,7 +265,7 @@ class FitSettings:
     jacobian_steps: str = "consistent"   # "consistent" or "lagged": the columns used for the optimizer's STEPS
     #                                      (stopping tests and covariance always use consistent columns)
     ip_target: str = "fitted"            # "fitted": ip_rel joins the parameters (Ip row its datum); "measured":
-    #                                      the Ip target is held at the measured value (the earlier behavior)
+    #                                      the Ip target is held at the measured value
     # NON-DEFAULT robustness options (module docstring, "Robustness options"):
     noise_retries: int = 0               # 1: a failed noise re-solve is repeated once from a stated other state
     stall_diagnostics: bool = False      # True: at a stall, RECORD central-column tests and the noise at the center

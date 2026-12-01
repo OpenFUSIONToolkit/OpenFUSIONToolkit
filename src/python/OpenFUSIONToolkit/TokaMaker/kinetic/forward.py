@@ -934,9 +934,7 @@ class ForwardModel:
                              rule="weight = factor * 2 pi median(1/sigma_loop) over the loop rows")
         # ---- Ip
         ipg = ms.groups["ip"]
-        self.ip_measured = float(np.asarray(ipg.measured, float)[0])
-        if self.ip_measured <= 0:
-            rec["notes"].append("measured Ip < 0: solved to |Ip| in the positive frame (caller states the map)")
+        self.ip_measured = float(np.asarray(ipg.measured, float)[0])      # > 0: orientation_record refuses Ip <= 0
         rec["ip_target"] = dict(source="measured Ip of the set", value_sign=float(np.sign(self.ip_measured)))
         self.rows_record = rec
 
