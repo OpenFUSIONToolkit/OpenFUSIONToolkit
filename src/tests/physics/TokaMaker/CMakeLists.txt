@@ -37,6 +37,7 @@ configure_file( test_TokaMaker_kinetic_forward_checks.py ${CMAKE_CURRENT_BINARY_
 configure_file( test_TokaMaker_kinetic_fit_unit.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_flux_offset_and_hygiene.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_imas_adapter.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_imas_adapter_solver.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_measurements.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_mse_coefficients.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_on_mesh_index.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )

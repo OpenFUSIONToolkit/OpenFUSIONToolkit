@@ -24,7 +24,8 @@ T = list(np.linspace(0, 1, 11))
 
 
 def _ids(blk):
-    return {"magnetics": {"flux_loop": [{"name": "L0", "position": [{"r": 1, "z": 0}], "flux": blk}]}}
+    return {"magnetics": {"ids_properties": {"version_put": {"data_dictionary": "3.41.0"}, "homogeneous_time": 0},
+                          "flux_loop": [{"name": "L0", "position": [{"r": 1, "z": 0}], "flux": blk}]}}
 
 
 def _loops(blk):
