@@ -25,6 +25,15 @@ Both notebooks use the same machine model, circuit model, breakdown checks and f
 - **startup_plots.py**
   - Figures: machine, traces, breakdown maps, snapshots, the whole pulse and the start-up animation.
   - `STYLE` and `COLORS`, the shared figure style.
+- **startup_plasma.py**
+  A simplified 0D plasma initiation (burn-through) model after the published equations of the DYON model (Kim, PhD thesis 2013; Kim et al., Nucl. Fusion 60 (2020) 126049, 62 (2022) 126012, 66 (2026) 036043). The notebooks do not use it yet.
+  - `AtomicSpecies`: ADAS ionization, recombination, charge-exchange and radiation rates per charge state.
+  - `PlasmaModel`: energy and particle balance of electrons, ions and every impurity charge state, with neutral screening, transport, the plasma resistance and inductance.
+  - `PlasmaCircuit`: the plasma current and the passive-structure currents driven by given coil currents.
+  - `FieldLineMap`: field-line analysis of the vacuum and plasma fields: open-line lengths, the Townsend criterion, the plasma region and its shape.
+  - `run_with_field_lines`: the electromagnetic initiation, with the plasma geometry updated from the field-line map at a fixed interval.
+
+  The module docstring lists the defaults, every departure from the published model and the limitations of the 0D approach. The atomic data are OPEN-ADAS adf11 files, downloaded on first use into `$OFT_ADAS_DIR` (default `~/.cache/oft_breakdown_startup/adas`). They are not redistributed with OFT.
 
 ### optimization/
 - **ARC_breakdown_startup_ex.ipynb**
@@ -47,7 +56,7 @@ Both notebooks use the same machine model, circuit model, breakdown checks and f
   3. the early-channel force balance and stray field, using the measured plasma current;
   4. the plasma current predicted with a prescribed electron temperature, with the published measurement.
 
-  The model has **no plasma (burn-through) model**: the plasma current is replayed from the measurement where the loop voltage needs it, and the predicted plasma current depends on the assumed temperature.
+  The notebook uses **no plasma (burn-through) model**: the plasma current is replayed from the measurement where the loop voltage needs it, and the predicted plasma current depends on the assumed temperature. A separate 0D burn-through model is in `startup_plasma.py`, with the scope and limitations given in its docstring; it is not yet used here.
 - **g200480.00100**
   The EFIT01 gEQDSK of shot 200480 at 100 ms. The notebook uses its limiter and toroidal field.
   The coils and the vacuum vessel are read from `../../../DIIID/DIIID_geom.json`, whose E coil has one entry per turn (the graded solenoid winding sets the E coil's stray field at breakdown).
