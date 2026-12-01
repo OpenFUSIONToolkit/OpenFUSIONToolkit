@@ -146,3 +146,15 @@ def test_probe_change_has_its_own_threshold(monkeypatch):
     assert res.status == "consistent" and res.record["passes"][-1]["dj"] < loose.pass_tol == 1.0e-5
     assert res.record["criterion"]["probe_tol_sigma"] == 1.0e-4
 
+
+def test_reference_radius_is_checked():
+    """``r0``: None until the device value is filled in (a consistent solve then refuses before any solve), otherwise
+    a finite number > 0."""
+    for bad in (0.0, -1.7, float("nan"), float("inf"), True, "1.7"):
+        with pytest.raises(ValueError, match="r0"):
+            CM.CurrentModelSettings(r0=bad)
+    assert CM.CurrentModelSettings().r0 is None and CM.CurrentModelSettings(r0=1.7).r0 == 1.7
+    fm = FakeFM()
+    with pytest.raises(ValueError, match="r0"):
+        CM.consistent_solve(fm, None, None, {}, CM.CurrentModelSettings(), ip=1.0)
+    assert fm.n_solves == 0

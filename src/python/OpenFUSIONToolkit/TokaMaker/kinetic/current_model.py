@@ -341,7 +341,8 @@ class SourceProfiles:
 @dataclass
 class CurrentModelSettings:
     """Settings of the current model and of the pass-consistency loop.  ``r0`` (reference major
-    radius for the geometry, e.g. the g-file RCENTR) is device data supplied by the caller."""
+    radius for the geometry, e.g. the g-file RCENTR) is device data supplied by the caller: None until it is filled
+    in, otherwise a finite number > 0; :func:`consistent_solve` refuses None."""
     r0: float = None
     pass_tol: float = 1.0e-5                 # proposed (a tightening of the earlier 1e-3)
     probe_tol_sigma: float = 1.0e-5          # consistency: probe-correction change between passes [probe sigmas]
@@ -376,6 +377,11 @@ class CurrentModelSettings:
     corr_return_width_ratio: float = 2.0  # "local": width of the compensating Gaussian / corr_width_rho
 
     def __post_init__(self):
+        if self.r0 is not None:
+            r0 = None if isinstance(self.r0, (bool, np.bool_, str, bytes)) else float(self.r0)
+            if r0 is None or not (np.isfinite(r0) and r0 > 0.0):
+                raise ValueError(f"r0 must be a finite number > 0 [m] (None until the device value is filled in), "
+                                 f"got {self.r0!r}")
         if self.core_relaxation not in CORE_RELAXATIONS:
             raise ValueError(f"core_relaxation must be one of {CORE_RELAXATIONS}")
         qf = float(self.q_floor)
@@ -1157,7 +1163,11 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
     Failures (a model failure, a solve that does not converge or verify, no consistency within
     ``max_passes``, or a q-consistency failure once the profiles have converged) are returned with
     ``converged=False`` and the reason; the solver is then left in its last state (the caller
-    restores a snapshot)."""
+    restores a snapshot).  A setting the model cannot run without (``cfg.r0`` not given) raises ``ValueError`` before
+    any solve."""
+    if cfg.r0 is None:
+        raise ValueError("CurrentModelSettings.r0 (the reference major radius, device data) must be given before a "
+                         "consistent solve")
     kin = kinetics_at(kin, params)
     t0 = time.perf_counter()
     ipv = ip_target(fm.ip_measured if ip is None else ip, params)
