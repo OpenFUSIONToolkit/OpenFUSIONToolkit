@@ -1555,22 +1555,26 @@ class kinetic_reconstruction():
         '''! Set up the forward model on the first run; rebuild its rows on the same solver afterwards'''
         import copy
         from .kinetic import forward as kinetic_forward
+        from .kinetic import speed as kinetic_speed
+        if isinstance(data.start, numpy.ndarray) and data.initial_profiles is None:
+            # on every run: psi on the mesh nodes is not a solved equilibrium to evaluate the current model on
+            raise ValueError('a run that starts from psi on the mesh nodes has no solved equilibrium to evaluate the '
+                             'current model on: give initial_profiles (x, <j_phi>, p)')
         if self._fm is None:
-            if isinstance(data.start, numpy.ndarray) and data.initial_profiles is None:
-                raise ValueError('the first run starts a new solver from psi on the mesh nodes, which has no solved '
-                                 'equilibrium to evaluate the current model on: give initial_profiles (x, <j_phi>, p)')
             self._fm = kinetic_forward.ForwardModel(self._mesh, data.F0, data.measurements, data.boundary,
                                                     coil_roles=data.coil_roles, settings=self.forward_settings,
                                                     oft_env=self._oft_env, case_id=label,
-                                                    reference_points=data.reference_points)
+                                                    reference_points=data.reference_points, speed=self.speed)
             self._forward_settings_used = copy.deepcopy(self.forward_settings.as_dict())
             return self._fm
         if self.forward_settings is not self._fm.settings or self.forward_settings.as_dict() != self._forward_settings_used:
             raise RuntimeError('forward_settings changed after the solver was set up by the first run; they are read once '
                                'per solver: use a new process for other forward settings')
         self._fm.set_F0(data.F0)
-        self._fm.reconfigure(data.measurements, data.boundary, data.coil_roles, case_id=label,
-                             reference_points=data.reference_points)
+        # the rows are rebuilt under the run's speed options, as at the set-up (no value changes)
+        with kinetic_speed.speed_scope(kinetic_speed.effective(self.speed)):
+            self._fm.reconfigure(data.measurements, data.boundary, data.coil_roles, case_id=label,
+                                 reference_points=data.reference_points)
         return self._fm
 
     def run(self, data, time, *, mode, label='fit'):

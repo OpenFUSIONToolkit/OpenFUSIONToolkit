@@ -305,6 +305,12 @@ def test_psi_start_of_a_new_solver_needs_initial_profiles():
     with pytest.raises(ValueError, match="initial_profiles"):
         r.run(d, 1.0, mode="slice")
     assert r.forward_model is None
+    # also on a later run: a solver set up by an earlier run is not reset to an unsolved psi without profiles
+    sentinel = object()
+    r._fm = sentinel
+    with pytest.raises(ValueError, match="initial_profiles"):
+        r.run(d, 1.0, mode="slice")
+    assert r.forward_model is sentinel
 
 
 if __name__ == "__main__":
