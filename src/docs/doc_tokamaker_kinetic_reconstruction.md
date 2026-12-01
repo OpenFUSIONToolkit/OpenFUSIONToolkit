@@ -368,7 +368,8 @@ kinetic profiles and the sources. A machine module (a later pull request, `OpenF
 with DIII-D) builds the measurement set and the sources from a device's own files: the coil names and the sensor
 tables of the user's EFIT machine description, EFIT k-file and stored-array readers with EFIT's uncertainty rules,
 their conversion to the `MeasurementSet` above (`machines.d3d.to_measurement_set`: flux-loop storage form and
-offset, coil roles, MSE stated as E_r-corrected or not), the transport-code source arrays as `SourceProfiles`, and a
+offset, coil roles, MSE stated as E_r-corrected or not, the discharge's current and field directions with the signed
+`F0` to pass to the fit), the transport-code source arrays as `SourceProfiles`, and a
 data fetch that runs on a login host the user names with the user's own ssh configuration (it may open a connection
 unless `require_existing_connection=True`). The vertical stability coil pairing, the reference radius, the anchor
 outline and the kinetic profiles stay the caller's; the class does not import the module.
