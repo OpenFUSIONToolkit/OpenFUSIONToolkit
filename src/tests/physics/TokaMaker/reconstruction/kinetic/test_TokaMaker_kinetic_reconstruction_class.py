@@ -8,7 +8,8 @@
 Interface checks (no solver): the mode is required and only ``'slice'`` is accepted, the device description is checked, the settings objects are the helper package's own with
 their defaults, and the inputs of a slice are selected by time without any tolerance.
 
-One small end-to-end fit (NOT marked slow), in one child interpreter at 2 threads:
+One small end-to-end fit (NOT marked slow), in one child interpreter at 1 thread (the identity below is exact, and
+the solver's multithreaded sums need not be bitwise repeatable):
 
 * mesh: a coarse DIII-D-like mesh built in code (``kinetic_fit_testing.coarse_mesh``, plasma resolution 5 cm);
 * truth: the in-code synthetic L-mode slice of ``kinetic_fit_testing`` (recipe profiles and boundary, Ip 1.3 MA),
@@ -47,7 +48,7 @@ _VSC = {"F9A": 1.0, "F9B": -1.0}
 _FREE = ("s_bs",)
 _TRUTH = {"s_bs": 1.0}
 _P0 = {"s_bs": 1.2}
-_THREADS = 2
+_THREADS = 1
 _SKIP = re.compile(r"(^|_)wall|_s$|perf")
 
 
