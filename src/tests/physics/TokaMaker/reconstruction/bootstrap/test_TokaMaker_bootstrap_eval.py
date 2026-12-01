@@ -293,6 +293,8 @@ def test_ITER_bootstrap_eval_parity(order):
     assert res['imp_derived'] < 1.5E-13
     # Cold edge: the unfloored Sauter logarithms (below 10 there) agree as well
     assert res['cold/ln_lambda_min'] < 10.0
+    print('cold', {key: res[f'cold/{key}'] for key in bounds}, 'collisionality', res['collisionality'],
+          'conversion', res['conversion'], 'extrap', max(res[key] for key in res if key.startswith('extrap/')))
     for key, bound in bounds.items():
         assert res[f'cold/{key}'] < bound, f'cold/{key}'
     # Boundary values are the linear extrapolations of the interior

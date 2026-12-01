@@ -3492,8 +3492,8 @@ class TokaMaker_equilibrium():
             if numpy.any((vals <= low) if strict else (vals < low)):
                 raise ValueError(f"{name} must be {'>' if strict else '>='} {low:g} on the nodes used (all but a point"
                                  f" on the LCFS); its minimum there is {vals.min():.6g}")
-        # Main ions of charge 1: quasineutrality needs n_i <= n_e
-        if numpy.any(profs['ni'][used] > profs['ne'][used]):
+        # Main ions of charge 1: quasineutrality needs n_i <= n_e (to round-off)
+        if numpy.any(profs['ni'][used] > profs['ne'][used]*(1.0 + 1.E-12)):
             raise ValueError("ni must not exceed ne on the nodes used (main ions of charge 1)")
         profs = [profs[name] for name in ('te', 'ti', 'ne', 'ni', 'Zeff', 'nimp')]
         out = numpy.zeros((6, n), dtype=numpy.float64)
