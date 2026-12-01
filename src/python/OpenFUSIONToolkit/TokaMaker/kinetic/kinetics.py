@@ -88,7 +88,7 @@ equilibrium's ``(psi_N, rho)`` pair; the current model calls it on every pass.
 import json
 import warnings
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
