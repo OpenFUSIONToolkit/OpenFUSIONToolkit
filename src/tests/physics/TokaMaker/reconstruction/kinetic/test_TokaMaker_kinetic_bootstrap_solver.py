@@ -23,10 +23,7 @@ import sys
 import numpy as np
 import pytest
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-import test_TokaMaker_kinetic_score_solver as _tss  # noqa: E402  (equilibrium builder, OFT path and markers)
+import test_TokaMaker_kinetic_score_solver as _tss  # equilibrium builder, OFT path and markers
 
 pytestmark = _tss.pytestmark
 BOUND = 1.0e-10

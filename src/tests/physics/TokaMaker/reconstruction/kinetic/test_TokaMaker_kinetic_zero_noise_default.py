@@ -32,18 +32,13 @@ Checked:
 the suite's public test mesh; the values are regression checks of a synthetic case, not physics results.
 """
 import json
-import os
 import sys
 import time
 
 import numpy as np
 import pytest
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-import kinetic_fit_testing as B  # noqa: E402
+import kinetic_fit_testing as B
 
 pytestmark = pytest.mark.slow
 

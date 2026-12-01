@@ -19,11 +19,7 @@ import warnings
 
 import pytest
 
-_REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if _REPO not in sys.path:
-    sys.path.insert(0, _REPO)
-
-from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW  # noqa: E402
+from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
 
 
 # ------------------------------------------------------------------ stand-ins

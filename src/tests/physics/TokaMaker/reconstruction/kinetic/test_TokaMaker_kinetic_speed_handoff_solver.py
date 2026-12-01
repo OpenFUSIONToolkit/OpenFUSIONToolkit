@@ -15,7 +15,7 @@ Checked:
 (c) ``forward._stats`` with one ``get_globals`` equals ``_stats`` with two on the same state.
 
 Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
-solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
+live tests carry the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import json
 import os
@@ -26,11 +26,7 @@ import types
 import numpy as np
 import pytest
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-import kinetic_fit_testing as _base  # noqa: E402
+import kinetic_fit_testing as _base
 
 pytestmark = pytest.mark.slow
 

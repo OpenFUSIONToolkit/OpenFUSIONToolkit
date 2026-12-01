@@ -314,5 +314,4 @@ def test_psi_start_of_a_new_solver_needs_initial_profiles():
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     child(sys.argv[1])

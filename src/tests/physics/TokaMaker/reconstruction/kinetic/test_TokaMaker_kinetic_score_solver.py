@@ -445,5 +445,4 @@ def test_coil_currents_differ_from_oft_only_by_vsc(result):
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     child(sys.argv[1])

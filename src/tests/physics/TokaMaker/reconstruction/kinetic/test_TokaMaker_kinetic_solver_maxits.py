@@ -14,22 +14,14 @@ per-solve iteration record, without OFT (the live checks are in ``test_solver_ma
   iteration record of their own solves, one entry per solve counted in ``n_solves``; a forward model without the
   log leaves both records without the key.
 """
-import os
-import sys
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_REPO = os.path.dirname(os.path.dirname(_HERE))
-for _p in (_REPO, _HERE):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM  # noqa: E402
-from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT  # noqa: E402
-from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW  # noqa: E402
+from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
+from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
+from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
 
 OFT_LIMIT = 40          # OFT's own default (read back from the solver in the live test; stated here for the stub)
 

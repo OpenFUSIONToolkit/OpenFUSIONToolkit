@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""Live-solver round trip of ``OpenFUSIONToolkit.TokaMaker.kinetic.pressure`` delivery (``pytest -m solver``).
+"""Live-solver round trip of ``OpenFUSIONToolkit.TokaMaker.kinetic.pressure`` delivery (``pytest -m slow``).
 
 The public synthetic equilibrium of ``test_score_solver.py`` is solved (OFT defaults) in a
 child interpreter; a separatrix pressure of 5 % of the axis target is then attached at
@@ -21,7 +21,6 @@ import numpy as np
 import pytest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, _HERE)
 import test_TokaMaker_kinetic_score_solver as TS  # noqa: E402
 
 pytestmark = TS.pytestmark

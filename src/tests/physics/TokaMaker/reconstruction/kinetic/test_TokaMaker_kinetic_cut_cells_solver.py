@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""Live-solver checks of the cut-cell setting (``pytest -m solver``), on whichever solver build is loaded (with or
+"""Live-solver checks of the cut-cell setting (``pytest -m slow``), on whichever solver build is loaded (with or
 without the setting).
 
 Public synthetic fixture only (``kinetic_fit_testing``), generation-mode forward solves with the g-file current
@@ -29,7 +29,7 @@ and a pressure whose gradient is finite at the boundary: ``p = p_gfile + c p_gfi
     setting, so this behavior is the check that the value sent arrived.
 
 Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
-solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
+live tests carry the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import json
 import os
@@ -39,11 +39,7 @@ import sys
 import numpy as np
 import pytest
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-import kinetic_fit_testing as _base  # noqa: E402
+import kinetic_fit_testing as _base
 
 EDGE_C = 0.2
 #: Least ratio of the on/off difference to the re-solve change (check (e)).  Measured on this fixture: l_i_iter 39,

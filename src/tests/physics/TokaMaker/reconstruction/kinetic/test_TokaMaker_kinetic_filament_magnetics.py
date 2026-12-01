@@ -40,17 +40,12 @@ The tolerances are stated at the bounds below with the measured errors.
 ``OFT_env`` is a per-process singleton, so the solve runs in one child interpreter that writes JSON.
 """
 import json
-import os
 import sys
 
 import numpy as np
 import pytest
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-import kinetic_fit_testing as B  # noqa: E402
+import kinetic_fit_testing as B
 
 MU0 = 4.0e-7 * np.pi
 #: Coil: center (R, Z) [m], side [m], current [A].

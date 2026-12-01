@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""Live-solver tests (``pytest -m solver``) of two records that steer nothing, on the public synthetic fixture (as
+"""Live-solver tests (``pytest -m slow``) of two records that steer nothing, on the public synthetic fixture (as
 ``kinetic_fit_testing``; one child process; package defaults otherwise).
 
 (a) The vertical-stability coil (VSC) record (``ForwardModel.coil_current_record``): after a consistent solve in
@@ -25,7 +25,7 @@
     table on its kinetic inputs.
 
 Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
-solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
+live tests carry the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import json
 import os
@@ -36,11 +36,7 @@ import sys
 import numpy as np
 import pytest
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-import kinetic_fit_testing as _base  # noqa: E402
+import kinetic_fit_testing as _base
 
 pytestmark = pytest.mark.slow
 BOUND_MM = 5e-3

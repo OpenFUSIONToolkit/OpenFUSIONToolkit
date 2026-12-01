@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 """Live-solver checks of the iteration-limit setting :attr:`OpenFUSIONToolkit.TokaMaker.kinetic.forward.ForwardSettings.solver_maxits`
-(``pytest -m solver``).
+(``pytest -m slow``).
 
 Public synthetic fixture only (``kinetic_fit_testing``): one generation-mode forward solve of the g-file's own
 current and pressure from the g-file's psi, in three child interpreters (one OFT environment and one TokaMaker
@@ -24,7 +24,7 @@ The settings values compared here are the TokaMaker wrapper's Python-side settin
 the value reaches the solver is shown by behavior, (c).
 
 Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
-solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
+live tests carry the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import hashlib
 import json
@@ -35,11 +35,7 @@ import sys
 import numpy as np
 import pytest
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-import kinetic_fit_testing as _base  # noqa: E402
+import kinetic_fit_testing as _base
 
 KINDS = dict(default=None, raised=80, low=3)
 

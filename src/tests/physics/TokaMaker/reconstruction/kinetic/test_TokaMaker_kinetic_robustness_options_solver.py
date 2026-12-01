@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""Live-solver test of the NON-DEFAULT robustness options (``pytest -m solver``) on the public synthetic fixture.
+"""Live-solver test of the NON-DEFAULT robustness options (``pytest -m slow``) on the public synthetic fixture.
 
 Fixture as ``test_default_core_live.py`` (the truth of ``kinetic_fit_testing`` and its noisy synthetic measurements).
 From the same starting state, the default consistent solve (q floor, default budget and acceleration) and the same
@@ -16,7 +16,7 @@ test and records the options.  No setting, tolerance or budget of the package is
 ``OFT_env`` is a per-process singleton, so the live work runs in one child interpreter that writes JSON.
 
 Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
-solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
+live tests carry the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import json
 import os
@@ -26,11 +26,7 @@ import sys
 import numpy as np
 import pytest
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-import kinetic_fit_testing as B  # noqa: E402
+import kinetic_fit_testing as B
 
 pytestmark = pytest.mark.slow
 

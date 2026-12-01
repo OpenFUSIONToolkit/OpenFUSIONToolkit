@@ -9,7 +9,7 @@ Unit (no solver): :func:`.forward.verify_states` compares the axis, q0, the ``'i
 tolerances; a change of the solver's default l_i alone (the traced-length artifact) no longer fails it; a change of
 the ``'iter'`` l_i, q0, Ip or the axis beyond the tolerances still does; a missing ``'iter'`` l_i is a FAIL.
 
-Live (``pytest -m solver``, public synthetic fixture of ``kinetic_fit_testing``): on the state of a default-model
+Live (``pytest -m slow``, public synthetic fixture of ``kinetic_fit_testing``): on the state of a default-model
 consistent solve, (a) the stats' ``l_i_iter`` equals the solver's own ``get_stats(li_normalization='iter')``;
 (b) the solver's default l_i, recomputed on the traced surfaces ``psi_N = 1 - pad`` for pads 1e-4 apart, jumps by
 more than the verification tolerance between adjacent pads on this unchanged state -- under the old comparison a
@@ -18,7 +18,7 @@ solve and its re-solve that land on the two sides of such a jump fail the verifi
 still fail it.  ``OFT_env`` is a per-process singleton, so the live work runs in one child interpreter.
 
 Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
-solver marker is the slow marker (live tests only) and the child runs with ``kinetic_fit_testing.child_env(1)``.
+live tests carry the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import json
 import os
@@ -30,11 +30,7 @@ import pytest
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-import kinetic_fit_testing as B  # noqa: E402
+import kinetic_fit_testing as B
 
 BASE = dict(R_axis=1.70, Z_axis=0.01, q_0=1.05, l_i=0.95, l_i_iter=0.80, Ip=1.0e6)
 

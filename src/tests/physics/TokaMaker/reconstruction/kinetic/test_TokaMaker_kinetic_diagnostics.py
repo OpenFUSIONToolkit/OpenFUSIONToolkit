@@ -11,19 +11,13 @@ channels, the MSE formula against an independent hand calculation, E_r
 double-count refusal, input immutability, and a noise-closure check.  The
 live-solver tests are in ``test_score_solver.py``.  Synthetic numbers only.
 """
-import os
-import sys
 
 import numpy as np
 import pytest
 
-_REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if _REPO not in sys.path:
-    sys.path.insert(0, _REPO)
-
-from OpenFUSIONToolkit.TokaMaker.kinetic import diagnostics as diag  # noqa: E402
-from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import ConstraintGroup, MeasurementSet  # noqa: E402
-from OpenFUSIONToolkit.TokaMaker.kinetic.score import chi2_under_sigma_convention, score  # noqa: E402
+from OpenFUSIONToolkit.TokaMaker.kinetic import diagnostics as diag
+from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import ConstraintGroup, MeasurementSet
+from OpenFUSIONToolkit.TokaMaker.kinetic.score import chi2_under_sigma_convention, score
 
 R0, Z0, A = 1.7, 0.0, 0.5      # analytic axis and LCFS minor radius [m]
 PSI_AX, PSI_B = -1.0, -0.2     # psi on axis and at the LCFS [Wb/rad]

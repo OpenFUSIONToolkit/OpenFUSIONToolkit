@@ -10,16 +10,10 @@ Synthetic only.  The formulas of ``OpenFUSIONToolkit.TokaMaker.kinetic.pressure`
 ``test_TokaMaker_kinetic_pressure.py``, the solver-side g-file round trip in
 ``test_TokaMaker_kinetic_pressure_frames_solver.py``.
 """
-import os
-import sys
 
 import numpy as np
 
-_REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if _REPO not in sys.path:
-    sys.path.insert(0, _REPO)
-
-from OpenFUSIONToolkit.TokaMaker.kinetic.score import SCORED_GROUPS  # noqa: E402
+from OpenFUSIONToolkit.TokaMaker.kinetic.score import SCORED_GROUPS
 
 
 def test_nothing_scored_is_pressure_like():

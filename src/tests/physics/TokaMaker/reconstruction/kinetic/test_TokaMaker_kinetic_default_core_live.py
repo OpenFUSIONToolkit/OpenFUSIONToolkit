@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""Live-solver test of the DEFAULT core treatment (``pytest -m solver``): the resistive q floor of
+"""Live-solver test of the DEFAULT core treatment (``pytest -m slow``): the resistive q floor of
 ``current_model.CurrentModelSettings()`` on the public synthetic fixture.
 
 Fixture of ``kinetic_fit_testing`` (its truth: the default model's consistent state at the default parameters, and
@@ -16,7 +16,7 @@ The default fit is tested live in ``test_TokaMaker_kinetic_closure_default.py`` 
 ``OFT_env`` is a per-process singleton, so the live work runs in one child interpreter that writes JSON.
 
 Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
-solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
+live tests carry the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import json
 import os
@@ -26,11 +26,7 @@ import sys
 import numpy as np
 import pytest
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-import kinetic_fit_testing as B  # noqa: E402
+import kinetic_fit_testing as B
 
 pytestmark = pytest.mark.slow
 
