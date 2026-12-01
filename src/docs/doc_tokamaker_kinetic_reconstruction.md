@@ -19,10 +19,12 @@ The unknowns are a few physical parameters of the current model (table below), n
 \f$ F F' \f$ and \f$ P' \f$. For each trial value the current model and the free-boundary solve are iterated to
 consistency ("consistent solve"), and the parameters are found as the maximum a posteriori (MAP) point of
 
-\f[ \chi^2 = \sum_i \left( \frac{w_i (m_i - v_i)}{\sigma_i} \right)^2 + \sum_j \left( \frac{\theta_j - \mu_j}{s_j} \right)^2 \f]
+\f[ \chi^2 = \sum_i \left( \frac{m_i - v_i}{\sigma_i} \right)^2 + \sum_j \left( \frac{\theta_j - \mu_j}{s_j} \right)^2 \f]
 
-with the modeled signal \f$ m_i \f$, the measured value \f$ v_i \f$, its uncertainty \f$ \sigma_i \f$ and weight
-\f$ w_i \f$, and a Gaussian prior \f$ (\mu_j, s_j) \f$ per free parameter. The minimum is found by Levenberg-Marquardt
+over the valid channels, with the modeled signal \f$ m_i \f$, the measured value \f$ v_i \f$ and its uncertainty
+\f$ \sigma_i \f$, and a Gaussian prior \f$ (\mu_j, s_j) \f$ per free parameter. A channel is left out by marking it
+invalid (`valid=False`); `kinetic.interfaces.ConstraintGroup` refuses a valid channel without a finite value and a
+finite \f$ \sigma > 0 \f$, and any weight other than 1 on a valid channel. The minimum is found by Levenberg-Marquardt
 with forward-difference Jacobian columns, each a full consistent solve. The fit stops only through stated tests on a
 fresh Jacobian (the undamped Gauss-Newton step below 0.1 posterior standard deviations, or the predicted decrease
 below a floor set by the measured solver noise, or small relative decreases); the uncertainties are the Laplace
@@ -33,13 +35,15 @@ The rows of \f$ \chi^2 \f$ (groups of `kinetic.interfaces.MeasurementSet`, named
 
 | Group | Rows used in the fit |
 |---|---|
-| `flux_loop` | every valid flux loop, in the measurement's own gauge (absolute, or relative to a reference loop) |
+| `flux_loop` | every valid flux loop on the mesh; the solve takes them in the absolute gauge, so the group must state it (`meta['absolute_offset']` and `meta['coils_form']`; the IMAS adapter sets `'absolute'` and 0); the score compares them in the stored form (absolute, or relative to `meta['flux_reference']`) |
 | `bpol_probe` | every valid poloidal-field probe, length-averaged when the probe has a length |
-| `pf_current` | coils with the role `'fitted'` (their total current, including the vertical stability coil share); `'held'` coils are fixed at their measurement, `'free'` coils are unconstrained |
+| `pf_current` | coils with the role `'fitted'` (their total current, including the vertical stability coil share); `'held'` coils are fixed at their measurement, `'free'` coils are unconstrained. Roles come from `coil_roles` or the group's `meta['coil_roles']`; a coil of the mesh without a role is free (the adapters require a role for every coil channel). Coil names are `geometry['coil_names']`, else the channel labels |
 | `ip` | the plasma current |
 | `mse` | MSE chords, only when the group is declared E_r-corrected (`meta['er_corrected']`) |
 
-Other groups (Thomson scattering, diamagnetic flux) are scored and recorded but never weighted in the fit.
+These are the fit's groups (`FitSettings.fit_groups`); the fit scores and records only them. Other groups of the
+set (Thomson scattering, diamagnetic flux) are neither fitted nor scored by the fit; `kinetic.score.score` scores
+them on any solved equilibrium.
 
 The free-boundary solve of each pass ("anchored forward solve", `kinetic.forward.ForwardModel`) takes the model's
 \f$ \langle j_\phi \rangle \f$ and pressure as TokaMaker `jphi-linterp` and `linterp` profiles and fits the coil
@@ -177,8 +181,13 @@ result.save_geqdsk('g_fit')        # TokaMaker's writer, full pressure
 result.record                      # every setting, default and diagnostic in effect
 ```
 
-- `measurements`: `kinetic.interfaces.MeasurementSet` (built by hand, by `kinetic.adapters.measurements_from_imas`
-  from IMAS JSON, or by a machine module).
+- `measurements`: `kinetic.interfaces.MeasurementSet` (built by hand, by
+  `kinetic.adapters.imas_json.measurements_from_imas` from IMAS JSON, or by a machine module). The IMAS reader
+  follows the data dictionary of major version 3 (COCOS 11): it reads and records each IDS's data-dictionary version
+  and refuses another major version, a COCOS other than 11 or an IDS without a stated version (the caller may state
+  it, `data_dictionary=`); it takes the IDS time base of `homogeneous_time = 1`; it leaves saddle and other
+  non-toroidal flux loops invalid with the reason recorded; it reads probe lengths; and it needs `coil_roles` for
+  the coil currents and `mse_er_corrected` for MSE.
 - `kinetics`: `kinetic.kinetics.assemble_kinetic_inputs(...)` (on \f$ \psi_N \f$ or \f$ \rho_{tor,norm} \f$, stated
   by the required `coordinate`; profiles on \f$ \psi_N \f$ are used on the fit's own \f$ \psi_N \f$ unless
   `placement="minor_radius"` is chosen, see Conventions; with the checked
@@ -195,12 +204,11 @@ result.record                      # every setting, default and diagnostic in ef
   `model_settings` (`kinetic.current_model.CurrentModelSettings`) and `speed` (`kinetic.speed.SpeedSettings`) are
   the helper package's own objects with their own defaults; nothing is renamed.
 
-Set the environment variable `GFORTRAN_UNBUFFERED_PRECONNECTED=y` before Python starts (or at the very top of a
-script, before numpy is imported: numpy's linear algebra library can load the Fortran runtime before
-OpenFUSIONToolkit does): the forward model reads the solver's per-iteration output (residual history, vertical
-stability coil current), and without it that output may arrive buffered. The record says whether the variable was
-set when OpenFUSIONToolkit was imported (`history_capture`). With buffered output a solve can fail to find its own
-iteration lines and stop with an error.
+Set the environment variable `GFORTRAN_UNBUFFERED_PRECONNECTED=y` in the shell before Python starts (setting it
+from inside Python has no effect once the Fortran runtime is loaded): the forward model reads the solver's
+per-iteration output (residual history, vertical stability coil current), and without it that output may arrive
+buffered. The record says whether the variable was set when OpenFUSIONToolkit was imported (`history_capture`).
+With buffered output a solve can fail to find its own iteration lines and stop with an error.
 
 ## What is device-specific: the machine module
 Everything device-specific is an argument: the mesh, the vertical stability coil pairing and the reference radius
@@ -218,11 +226,12 @@ the class does not import it.
   The displacement of the fitted boundary from the anchor is recorded (`boundary`).
 - **Ramp-up phases are not validated.** The model assumes a relaxed (steady-state) ohmic current.
 - **Wall time is minutes per slice, not seconds**: each Jacobian column is a full consistent solve of several
-  free-boundary solves. A fit of one or two parameters takes about 100 to 130 solves: about 4 minutes on the
-  registered DIII-D-like test mesh (one thread) and about 1 minute on a mesh with a 5 cm plasma resolution (two
-  threads); more free parameters cost proportionally more, and the moving anchor target (default) repeats the fit
-  once per move (at most 8 moves; each refit starts from the previous result).
+  free-boundary solves, and the moving anchor target (default) repeats the fit once per move (at most 8 moves; each
+  refit starts from the previous result). On the registered DIII-D-like test mesh with one thread, the example's
+  fit (free `s_bs`, with `ip_rel`) made 46 solves in the returned fit and 344 in all (8 moves), about 9 minutes;
+  the default free set (`a_corr`, `s_press`, with `ip_rel`) made 124 and 836, about 18 minutes. The record's
+  `n_solves` counts the returned fit's solves, `anchor_follow` the total.
 - **One process per fit.** The Jacobian columns are solved one after the other; the speed options (on by default)
   change no value.
 - The solver offers no getter for the vertical stability coil current and the residual history; both are parsed
-  from its printed output (see above).
+  from its printed output (see `GFORTRAN_UNBUFFERED_PRECONNECTED` above).
