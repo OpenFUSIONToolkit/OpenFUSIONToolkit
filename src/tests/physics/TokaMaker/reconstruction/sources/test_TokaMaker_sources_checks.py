@@ -3,10 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-# TokaMaker tests: sources module, checks added after an independent review (synthetic inputs only; pure Python):
-# * warm-target beam-target kernel (eq. D5): against a direct quadrature of D5 over v_r >= 0 at beam speeds
-#   below 6 target thermal speeds (where an earlier full-line form double-counted, up to x2);
-#   bound 1e-3 relative (241-point trapezoid on a smooth Gaussian-weighted integrand; measured 1e-5);
+# TokaMaker tests: sources module, input checks (synthetic inputs only; pure Python):
 # * IMAS window means: a slice of the window without the quantity is refused, not averaged in as zero;
 # * the Ip sign is read at the requested time (or refused), never from an arbitrary time slice;
 # * frame conversions refuse rho outside the geometry's grid (no silent extrapolation);
@@ -22,29 +19,10 @@ from OpenFUSIONToolkit.TokaMaker.kinetic.geometry import FluxSurfaceGeometry
 from OpenFUSIONToolkit.TokaMaker.sources import (AmbiguousConventionError, NonInductiveSources, Provenance,
                                                  from_imas, to_imas)
 from OpenFUSIONToolkit.TokaMaker.sources import conventions as cv
-from OpenFUSIONToolkit.TokaMaker.sources import neutrons as nt
-from OpenFUSIONToolkit.TokaMaker.sources.conventions import E_CHARGE, M_AMU
 
 _trapezoid = getattr(np, "trapezoid", None) or np.trapz      # numpy 2 / numpy 1 name of the same integrator
 
 RHO = np.linspace(0.0, 1.0, 41)
-
-
-def test_warm_kernel_against_direct_d5():
-    m_d = nt._A_D * M_AMU
-    m_r = m_d / 2
-    for ti_kev in (3.0, 6.0):
-        u = np.sqrt(2 * ti_kev * 1e3 * E_CHARGE / m_d)
-        for eb in (5e3, 10e3, 20e3, 80e3):
-            vb = np.sqrt(2 * eb * E_CHARGE / m_d)
-            vr = np.linspace(0.0, vb + 8 * u, 400001)
-            sig = nt.dd_n_cross_section(0.5 * m_r * vr ** 2 / E_CHARGE / 1e3)
-            k = np.exp(-((vr - vb) / u) ** 2) - np.exp(-((vr + vb) / u) ** 2)
-            ref = _trapezoid(sig * vr ** 2 * k, vr) / (np.sqrt(np.pi) * vb * u)
-            got = nt._warm_kernel(np.array([vb]), np.array([u]), m_r)[0, 0]
-            assert got / ref == pytest.approx(1.0, abs=1e-3), (ti_kev, eb, got / ref)
-    flags = nt.validity_flags(e_cm_kev=[0.1, 10.0, 6000.0], t_kev=[0.1, 5.0])
-    assert flags["cross_section_below_0.5keV_zeroed"] == 1 and flags["reactivity_below_0.2keV_zeroed"] == 1
 
 
 def _sources():

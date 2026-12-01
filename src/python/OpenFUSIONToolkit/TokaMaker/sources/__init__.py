@@ -34,7 +34,7 @@ Providers:
 =====================================  ==========================================================
 
 Physics modules: :mod:`.slowing_down` (tau_s, E_c, distribution moments), :mod:`.nbcd`
-(electron shielding), :mod:`.neutrons` (D-D rate estimates).  Conventions and every frame
+(electron shielding).  Conventions and every frame
 conversion live in :mod:`.conventions`.  Bootstrap and ohmic current are NOT provided here
 (the reconstruction computes its own); a provider's bootstrap is never used.
 
