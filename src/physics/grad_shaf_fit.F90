@@ -313,7 +313,7 @@ gs_active=>gs
 CALL fit_interp_setup(gs)
 IF(PRESENT(error_mat))THEN
   DO i=1,SIZE(constraints)
-    error_mat(1,i)=constraints(i)%con%error(gs,model)
+    error_mat(1,i)=fit_con_error(constraints(i)%con,gs,model)
     error_mat(2,i)=model
     error_mat(3,i)=constraints(i)%con%val
     error_mat(4,i)=constraints(i)%con%get_nax(gs)
@@ -321,7 +321,7 @@ IF(PRESENT(error_mat))THEN
 ELSE
   OPEN(NEWUNIT=io_unit,FILE=TRIM(outpath))
   DO i=1,SIZE(constraints)
-    err=constraints(i)%con%error(gs,model)
+    err=fit_con_error(constraints(i)%con,gs,model)
     WRITE(io_unit,'(I8,4ES20.12)')i,err,model,constraints(i)%con%val,constraints(i)%con%get_nax(gs)
   END DO
   CLOSE(io_unit)
@@ -853,6 +853,13 @@ IF(iflag==1)THEN
       IF(ABS(conlist(i)%con%val)>1.d-10)rel_err(i)=abs_err(i)/conlist(i)%con%val
     END IF
   END DO
+  !---Unused constraints (weight zero) do not count in the printed maximum errors
+  DO i=1,m
+    IF(conlist(i)%con%wt<=0.d0)THEN
+      abs_err(i)=0.d0
+      rel_err(i)=0.d0
+    END IF
+  END DO
   CALL fit_interp_delete
   IF(ierr==0)THEN
     IF(SQRT(SUM(err**2))<chi_best)THEN
@@ -1164,11 +1171,11 @@ ELSE
   !$omp parallel do schedule(dynamic,1)
   DO i=1,m
     IF(conlist(i)%con%is_parallel())CYCLE
-    err(i)=conlist(i)%con%error(gs_active)
+    err(i)=fit_con_error(conlist(i)%con,gs_active)
   END DO
   DO i=1,m
     IF(conlist(i)%con%is_parallel())THEN
-      err(i)=conlist(i)%con%error(gs_active)
+      err(i)=fit_con_error(conlist(i)%con,gs_active)
     END IF
   END DO
   CALL fit_interp_delete
@@ -1348,6 +1355,18 @@ RETURN
 300 CALL oft_abort('EOF reached while reading constraints', &
                    'fit_load',__FILE__)
 END SUBROUTINE fit_load
+!---------------------------------------------------------------------------------
+!> Weighted error of a constraint, zero for an unused constraint (weight zero) even where its modeled signal is
+!! not finite, so an unused row never enters the fit
+!---------------------------------------------------------------------------------
+FUNCTION fit_con_error(con,gs,model) RESULT(err)
+CLASS(fit_constraint), INTENT(inout) :: con !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
+REAL(8) :: err !< Weighted error
+err=con%error(gs,model)
+IF(con%wt<=0.d0)err=0.d0
+END FUNCTION fit_con_error
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
