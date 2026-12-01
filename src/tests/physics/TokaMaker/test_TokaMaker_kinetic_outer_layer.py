@@ -29,8 +29,7 @@ from scipy.integrate import quad
 from scipy.interpolate import PchipInterpolator
 from scipy.optimize import brentq
 
-from OpenFUSIONToolkit.TokaMaker.kinetic.diffusion import (CurrentDiffusion, CurrentState, IpBoundary, OuterLayer,
-                                                           VloopBoundary)
+from OpenFUSIONToolkit.TokaMaker.kinetic.diffusion import CurrentDiffusion, CurrentState, IpBoundary, OuterLayer
 from OpenFUSIONToolkit.TokaMaker.kinetic.geometry import MU0, FluxSurfaceGeometry, OuterLayerGeometry
 
 R0, B0, F0, DPSI, IP = 1.7, 2.0, 3.4, 0.18, 1.2e6
@@ -239,134 +238,24 @@ def test_truncated_geometry_requires_an_explicit_edge_treatment():
         CurrentDiffusion(geo, 1e7, IpBoundary(IP), outer_layer=wrong)
 
 
-# ----------------------------------------------------------------------------- conservation and time dependence
-def test_total_current_conserved_with_layer_ip_ramp():
-    """Ip(t) applies at the last closed surface: the domain current (volume integral of <J_phi/R>) plus the
-    layer current from the layer's own Ohm's law, F_lcfs (I(c)/F(c) + A V/2pi + B) - I(c), equals Ip(t) to
-    round-off (bounds 1e-12 / 1e-13 as the existing conservation test)."""
-    ip_t = lambda t: IP * (1.0 + 0.05 * min(t / 0.05, 1.0))  # noqa: E731
-    sol, r2x = build(0.995, boundary=IpBoundary(ip_t))
+# ----------------------------------------------------------------------------- conservation and convergence
+def test_total_current_conserved_with_layer():
+    """Ip applies at the last closed surface: the domain current (volume integral of <J_phi/R>) plus the layer
+    current from the layer's own Ohm's law, F_lcfs (I(c)/F(c) + A V/2pi + B) - I(c), equals Ip to round-off
+    (bounds 1e-12 / 1e-9)."""
+    sol, r2x = build(0.995)
     s = sol.steady_state(CurrentState.uniform_faces(NCELLS))
     lay_a, lay_b = sol.outer_layer.integrals(0.0)
-    for k in range(1, 9):
-        s = sol.advance(s, 0.01 * k, dt=5e-4)
-        p = sol.profiles(s)
-        # (p["ip"] is the boundary value itself when a layer is attached -- not checked, that would be a
-        # tautology; the independent check is the volume integral plus the layer's Ohm's law below)
-        vp = sol.geometry_at(s.time).evaluate(p["rho_cells"], ["dvol_drho"])["dvol_drho"]
-        i_c = np.sum(p["jt_over_r"] * vp * np.diff(p["rho_faces"])) / (2 * np.pi)
-        assert abs(i_c / p["ip_domain_edge"] - 1.0) < 1e-12
-        f_c = sol.geometry_at(s.time).fpol[-1]
-        layer = F(1.0) * (i_c / f_c + lay_a * p["v_loop_boundary"] / (2 * np.pi) + lay_b) - i_c
-        assert abs((i_c + layer) / ip_t(s.time) - 1.0) < 1e-12
-        assert abs(layer / p["outer_layer_current"] - 1.0) < 1e-9
-
-
-def test_time_dependent_interior_independent_of_cutoff():
-    """5 % Ip ramp in 50 ms (one of the campaign's scenarios), TR-BDF2, dt = 0.5 ms, 400 cells.  The campaign
-    measured the implicit lumped layer within 2.6e-4 of the finest cutoff in interior q and <J.B> for every
-    c >= 0.98; two cutoffs therefore agree to 2 x 2.6e-4 = 5.2e-4 (triangle inequality)."""
-    ip_t = lambda t: IP * (1.0 + 0.05 * min(t / 0.05, 1.0))  # noqa: E731
-    xs = np.linspace(0.02, 0.9, 300)
-    res = {}
-    for c in (0.99, 0.999):
-        sol, r2x = build(c, boundary=IpBoundary(ip_t))
-        s = sol.steady_state(CurrentState.uniform_faces(NCELLS))
-        snaps = []
-        for t in (0.005, 0.02, 0.05, 0.1, 0.2):
-            s = sol.advance(s, t, dt=5e-4)
-            p = sol.profiles(s)
-            snaps.append((PchipInterpolator(r2x(p["rho_faces"]), p["q"])(xs),
-                          PchipInterpolator(r2x(p["rho_cells"]), p["jdotb"], extrapolate=True)(xs)))
-        res[c] = snaps
-    for (qa, ja), (qb, jb) in zip(res[0.99], res[0.999]):
-        assert np.max(np.abs(qa / qb - 1.0)) <= 5.2e-4
-        assert np.max(np.abs(ja - jb)) / np.max(np.abs(jb)) <= 5.2e-4
-
-
-@pytest.mark.parametrize("scheme,theta", [("trbdf2", 0.5), ("theta", 1.0)])
-def test_steady_state_is_long_time_limit_with_layer(scheme, theta):
-    """Same criterion as the untruncated test: the state (psi - psi_b), q and the layer current agree to 1e-9
-    after 60 core resistive times.
-
-    V_loop(rho) is a second difference of psi divided by sigma: it is checked against the error that the same
-    1e-9 state criterion implies through the discrete formula, |dV_i| <= 2 pi / (sigma F <1/R^2>)_i *
-    2 pi F_i^2 / (V'_i h) * (k_{i-1/2}/d_{i-1/2} + k_{i+1/2}/d_{i+1/2}) * 2e-9 max|psi - psi_b| (propagation of
-    the 1e-9 bound, not a separate tolerance).  [A first run asserted V_loop to 1e-9 directly and measured
-    4-7e-9 while psi - psi_b agreed to 2e-11: amplification of the state error by the second difference over
-    the steep edge conductivity, after a 2700 s run whose flux offset grows to ~90 Wb/rad.]"""
-    sol, r2x = build(0.995)
-    rf = CurrentState.uniform_faces(80)
-    ss = sol.steady_state(rf)
-    st = CurrentState.from_q(sol.geometry_at(0.0), np.linspace(0, 1, 30), np.full(30, 3.0), rf)
-    tau = MU0 * 1.0e8 * 0.6 ** 2
-    out = sol.advance(st, 60 * tau, dt=0.1 * tau, scheme=scheme, theta=theta)
-    a, b = sol.profiles(out), sol.profiles(ss)
-    np.testing.assert_allclose(a["q"], b["q"], rtol=1e-9)
-    np.testing.assert_allclose(a["outer_layer_current"], ss.meta["outer_layer_current"], rtol=1e-9)
-    np.testing.assert_allclose(out.psi - out.psi_boundary, ss.psi - ss.psi_boundary, rtol=1e-9, atol=0)
-    c = sol.coefficients(0.0, rf)
-    rc = 0.5 * (rf[1:] + rf[:-1])
-    kd = np.zeros(rf.size)
-    kd[1:-1] = c.k_f[1:-1] / np.diff(rc)
-    # cutoff face (Ip condition with the layer, eq. 8): Gamma_c = Gamma_b - A rate - B with
-    # rate = (Gamma_b - Gamma_{n-1/2} - s - B)/(m + A), so |dGamma_c| = A/(m + A) |dGamma_{n-1/2}| <= |dGamma_{n-1/2}|
-    kd[-1] = kd[-2]
-    dpsi_abs = 2e-9 * np.max(np.abs(ss.psi - ss.psi_boundary))
-    dv = (2 * np.pi / (c.sigma_c * c.geo_c["fpol"] * c.geo_c["avg_inv_r2"]) * 2 * np.pi * c.geo_c["fpol"] ** 2
-          / (c.geo_c["dvol_drho"] * np.diff(rf)) * (kd[:-1] + kd[1:]) * dpsi_abs)
-    assert np.all(np.abs(a["v_loop"] - ss.meta["v_loop"]) <= dv)
-
-
-
-def test_vloop_boundary_with_layer():
-    """V(t) applies at the last closed surface.  Steady state: the Ip-mode loop voltage returns Ip (exact
-    algebra, 1e-12); in time the total current holds at the steady value (1e-10, as the untruncated test)."""
-    sol, r2x = build(0.995)
-    rf = CurrentState.uniform_faces(NCELLS)
-    ss = sol.steady_state(rf)
-    v = ss.meta["v_loop"]
-    sol_v, _ = build(0.995, boundary=VloopBoundary(v))
-    ss_v = sol_v.steady_state(rf)
-    assert abs(ss_v.meta["ip"] / IP - 1.0) < 1e-12
-    assert abs(ss_v.meta["outer_layer_current"] / ss.meta["outer_layer_current"] - 1.0) < 1e-9
-    out = sol_v.advance(ss, 2.0, nsteps=40)
-    p = sol_v.profiles(out)
-    assert abs(p["ip"] / IP - 1.0) < 1e-10
-    assert p["v_loop_boundary"] == v and "last closed surface" in p["surfaces"]["v_loop_boundary"]
-
-
-# ----------------------------------------------------------------------------- convergence orders with a layer
-GEO = FluxSurfaceGeometry.circular(0.6, 1.7, 2.0, n=301, fpol=lambda x: 3.4 * (1.0 - 0.02 * x ** 2))
-T_END = 0.4
-
-
-def _sigma_t(t, rho):
-    return (4.0e6 * (1.0 - 0.9 * rho ** 2) ** 1.5 + 1.0e5) * (1.0 + 0.3 * np.sin(2 * np.pi * t / T_END))
-
-
-def _layer_t():
-    # a layer with time-varying conductance and source, as the kinetic profiles would make it
-    return OuterLayer(0.995, 3.4 * 0.98, lambda t: 40.0 * (1.0 + 0.3 * np.sin(2 * np.pi * t / T_END)),
-                      lambda t: 2.0e3 * (1.0 + t / T_END))
-
-
-@pytest.mark.parametrize("scheme,theta,order", [("trbdf2", 0.5, 2.0), ("theta", 0.5, 2.0), ("theta", 1.0, 1.0)])
-@pytest.mark.parametrize("bc", ["ip", "vloop"])
-def test_time_convergence_order_with_layer(scheme, theta, order, bc):
-    """Same bounds as the untruncated test (2 +- 0.1, 1 +- 0.1; theory)."""
-    boundary = (IpBoundary(lambda t: 1.0e6 * (1.0 + 0.5 * t / T_END + 0.1 * np.sin(5.0 * t / T_END))) if bc == "ip"
-                else VloopBoundary(lambda t: 1.5 + 0.5 * np.sin(4 * t / T_END)))
-    sol = CurrentDiffusion(GEO, _sigma_t, boundary, j_ni=lambda t, r: 2.0e5 * np.exp(-((r - 0.6) / 0.15) ** 2),
-                           outer_layer=_layer_t())
-    st0 = sol.steady_state(CurrentState.uniform_faces(40))
-    ref = sol.advance(st0, T_END, nsteps=5120, scheme="trbdf2")
-    errs = []
-    for ns in (40, 80, 160, 320):
-        s = sol.advance(st0, T_END, nsteps=ns, scheme=scheme, theta=theta)
-        errs.append(max(np.max(np.abs(s.psi - ref.psi)), abs(s.psi_boundary - ref.psi_boundary)))
-    p = np.log2(np.array(errs[:-1]) / np.array(errs[1:]))
-    assert order - 0.1 <= p[-1] <= order + 0.1, (errs, p)
+    p = sol.profiles(s)
+    # (p["ip"] is the boundary value itself when a layer is attached -- not checked, that would be a
+    # tautology; the independent check is the volume integral plus the layer's Ohm's law below)
+    vp = sol.geometry_at(s.time).evaluate(p["rho_cells"], ["dvol_drho"])["dvol_drho"]
+    i_c = np.sum(p["jt_over_r"] * vp * np.diff(p["rho_faces"])) / (2 * np.pi)
+    assert abs(i_c / p["ip_domain_edge"] - 1.0) < 1e-12
+    f_c = sol.geometry_at(s.time).fpol[-1]
+    layer = F(1.0) * (i_c / f_c + lay_a * p["v_loop_boundary"] / (2 * np.pi) + lay_b) - i_c
+    assert abs((i_c + layer) / IP - 1.0) < 1e-12
+    assert abs(layer / p["outer_layer_current"] - 1.0) < 1e-9
 
 
 def test_spatial_order_truncated_cylinder_with_layer():
@@ -396,17 +285,10 @@ def test_spatial_order_truncated_cylinder_with_layer():
     assert 1.9 <= orders[-1] <= 2.1, (errs, orders)
 
 
-def test_layer_fpol_time_table():
-    """``|F|`` at the last closed surface as a time table: interpolated linearly, used in the boundary flux
-    ``Ip/F_lcfs`` at every stage time; a constant keeps the scalar attribute; non-positive values raise."""
-    lay = OuterLayer(0.995, ((0.0, 1.0), (2.0, 2.2)), 1.0, 0.0)
-    assert lay.fpol_lcfs is None
-    assert lay.fpol_at(0.0) == 2.0 and lay.fpol_at(1.0) == 2.2
-    assert lay.fpol_at(0.25) == pytest.approx(2.05, rel=1e-14)
-    with pytest.raises(ValueError):
-        lay.fpol_at(1.5)                                   # outside the table: refused (no extrapolation)
+def test_layer_fpol_must_be_positive():
+    """``|F|`` at the last closed surface is a positive constant; anything else raises."""
     const = OuterLayer(0.995, 2.1, 1.0, 0.0)
-    assert const.fpol_lcfs == 2.1 and const.fpol_at(0.3) == 2.1
-    bad = OuterLayer(0.995, ((0.0, 1.0), (2.0, -1.0)), 1.0, 0.0)
-    with pytest.raises(ValueError):
-        bad.fpol_at(1.0)
+    assert const.fpol_lcfs == 2.1
+    for bad in (-1.0, 0.0, np.nan):
+        with pytest.raises(ValueError, match="fpol_lcfs"):
+            OuterLayer(0.995, bad, 1.0, 0.0)

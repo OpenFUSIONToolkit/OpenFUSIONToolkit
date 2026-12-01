@@ -139,16 +139,12 @@ def _axis(lag, jni, rf):
 def test_default_shapes_are_the_earlier_gaussians(explicit):
     lag = GEO._lag()
     cfg = CM.CurrentModelSettings(r0=GEO.R0, **(dict(corr_return="conductivity") if explicit else {}))
-    for form in ("steady", "in_window"):
-        for a, b in zip(CM.correction_shapes(lag, cfg, IP0, form=form), _frozen_default_shapes(lag, cfg, IP0)):
-            assert np.array_equal(a, b)
-
-
-def test_local_in_window_shapes_stay_gaussian_and_settings_are_checked():
-    lag = GEO._lag()
-    cfg = CM.CurrentModelSettings(r0=GEO.R0, corr_return="local")
-    for a, b in zip(CM.correction_shapes(lag, cfg, IP0, form="in_window"), _frozen_default_shapes(lag, cfg, IP0)):
+    for a, b in zip(CM.correction_shapes(lag, cfg, IP0), _frozen_default_shapes(lag, cfg, IP0)):
         assert np.array_equal(a, b)
+
+
+def test_correction_settings_are_checked():
+    lag = GEO._lag()
     with pytest.raises(ValueError):
         CM.correction_shapes(lag, CM.CurrentModelSettings(r0=GEO.R0, corr_return="axis"), IP0)
     with pytest.raises(ValueError):

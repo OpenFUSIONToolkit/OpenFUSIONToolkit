@@ -66,7 +66,7 @@ class FakeFM:
 def _install(monkeypatch, fm):
     monkeypatch.setattr(CM, "evaluate_geometry", lambda gs, kin, cfg: dict(wall_s=0.0))
 
-    def assemble(lag, kin, src, params, cfg, ip, state=None):
+    def assemble(lag, kin, src, params, cfg, ip):
         out = G(fm.state)
         return dict(wall_s=0.0, fractions={}, sawtooth={}, knots={"n": N}, jphi_cmp=out, jphi=out,
                     x=RHO, rho_knots=RHO, rho_cmp=RHO, p=np.zeros(N))

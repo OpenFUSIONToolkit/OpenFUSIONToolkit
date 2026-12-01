@@ -115,18 +115,7 @@ same pass residual, now of the damped input that was solved, so closure is not l
 (axis, l_i(1), q0, Ip between successive solves), however, then compare successive DAMPED solves, whose changes are
 about ``beta`` times those of undamped passes.
 
-A supplied current state (``state_fn``; the time-dependent path of a time-series reconstruction, which is not
-part of this package yet) replaces the steady state / periodic orbit: the profiles are then those of that state
-on the current geometry.
-The corrections then act as a non-inductive SOURCE over the interval that ends at the slice: a state
-function marked ``corrections_in_window`` (:func:`call_state_fn`) receives the parameters and advances
-the flux-diffusion equation with ``sum_k a_k g_k`` among its sources, so the scored state already holds
-their response over that interval (the state records the source amplitudes, ``meta["correction_source"]``).
-A state function without that mark gets the earlier treatment, the zero-net-current STEADY response
-``sum_k a_k psi_k`` (:func:`correction_response`, the response after infinitely many resistive times)
-added to its state; a time-series reconstruction keeps that form only as a comparison option.
-
-Where a steady-form correction's current returns (:attr:`CurrentModelSettings.corr_return`,
+Where a correction's current returns (:attr:`CurrentModelSettings.corr_return`,
 :data:`CORRECTION_RETURNS`).  Default ``"conductivity"``: each correction ``a_k g_k`` is a Gaussian
 non-inductive source carrying ``a_k Ip``; at fixed Ip the steady ohmic current gives that current back with a
 uniform loop voltage, i.e. distributed like ``sigma_neo F <1/R^2>`` -- mostly on the axis.  On a relaxed state the
@@ -137,14 +126,8 @@ the equations).  A zero-net source leaves the steady loop voltage, hence the ohm
 change of ``<J.B>`` is the shape itself: a correction centered at rho 0.2 still changes the core (it is a core
 basis function by position), while one at rho 0.5 or 0.8 changes the axis ``<J.B>`` by at most
 ``exp(-c^2/(2 (r w)^2))`` of its own peak (4.4 % at 0.5, 0.03 % at 0.8 with the default widths) -- its negative
-flank does reach inside rho 0.3 for a center at 0.5.  The in-window source of the
-time-dependent path always uses the plain Gaussians.  Every fit records what its corrections did
+flank does reach inside rho 0.3 for a center at 0.5.  Every fit records what its corrections did
 to the core (:func:`correction_core_effect`).
-
-The non-default time-series form ``filter_correction="carried_outside_core"`` splits each plain
-Gaussian at a core radius ``r_c`` with a continuous taper ``w`` (:func:`carry_taper`): the core part ``(1 - w) g_k``
-is an in-window source, and the outer part becomes a zero-net change of the carried state that is zero inside
-``r_c`` (:func:`carried_outside_core_parts`, :func:`carried_update`).
 
 :func:`lagged_solve` (geometry-dependent inputs lagged from a center) is kept for callers that
 want it; the fit (:mod:`.fit`) now takes its Jacobian columns from consistent solves.
@@ -173,7 +156,6 @@ from . import sawtooth as _saw
 from .bootstrap import EC, solver_jdotb
 from .conductivity import neoclassical_conductivity
 from .diffusion import CurrentDiffusion, CurrentState, IpBoundary, OuterLayer
-from .diffusion import _boundary_gradient_weights as _diff_bgw
 from .geometry import from_tokamaker
 from .coordinates import KnotSettings, QCheckSettings, q_consistency, rho_map_from_geometry, solver_knots
 from .pressure import pressure_gradient
@@ -187,8 +169,8 @@ _trapezoid = getattr(np, "trapezoid", None) or np.trapz
 DEFAULT_KNOTS = np.linspace(0.0, 1.0, 129)
 #: psi_N at which the solved equilibrium's axis q is taken for the q-consistency check (traced q limit).
 Q_AXIS_PSIN = 1.0e-6
-#: Where the net current of a current correction returns in its STEADY form (single-slice fits, the first slice of
-#: a series, the series' steady comparison option; :attr:`CurrentModelSettings.corr_return`, module docstring):
+#: Where the net current of a current correction returns (:attr:`CurrentModelSettings.corr_return`, module
+#: docstring):
 #: ``"conductivity"`` (default) -- each correction is a Gaussian non-inductive source and the ohmic current of the
 #: steady state returns its net current with a uniform loop voltage, i.e. distributed like the conductivity (mostly
 #: on the axis); ``"local"`` -- each correction is the Gaussian minus a wider co-centered Gaussian scaled to zero net
@@ -295,8 +277,7 @@ class SourceProfiles:
     CURRENT geometry for a parallel driven current ``J = (<J.B>/<B^2>) B``:
     ``<J.B> = J <B^2> / (F R0 <1/R^2>)``.  ``p_fast`` [Pa]: fast-ion pressure as an isotropic-equivalent
     scalar ``(p_par + 2 p_perp)/3`` (what enters the Grad-Shafranov P' in the isotropic model),
-    full frame.  Either may be None (zero).  Use :meth:`from_j_parallel` for a
-    ``j_parallel = <j.B>/B0`` input (IMAS ``core_profiles...j_parallel`` convention).
+    full frame.  Either may be None (zero).
     ``convention`` records units/frames as received; ``source`` names the provider.
     """
     psi_n: np.ndarray
@@ -329,14 +310,6 @@ class SourceProfiles:
                 setattr(self, k, v)
         if self.p_fast is not None and np.any(self.p_fast < 0):
             raise ValueError("p_fast must be >= 0")
-
-    @classmethod
-    def from_j_parallel(cls, psi_n, j_parallel, B0, p_fast=None, source="", convention=None):
-        """``<j.B>_CD = j_parallel B0`` (IMAS ``j_parallel = <j.B>/B0``)."""
-        c = dict(convention or {})
-        c["jdotb_cd"] = f"j_parallel [A/m^2] x B0 = {float(B0):g} T (IMAS j_parallel = <j.B>/B0)"
-        return cls(psi_n, None if j_parallel is None else np.asarray(j_parallel, float) * float(B0), p_fast,
-                   c, source)
 
     def _at(self, name, x, rho=None):
         v = getattr(self, name)
@@ -486,30 +459,6 @@ def ip_target(base_ip, params):
     return abs(float(base_ip)) * (1.0 + full_params(params)["ip_rel"])
 
 
-def scale_state(state, factor, ip_A=None):
-    """A :class:`.diffusion.CurrentState` with its current density scaled uniformly by ``factor``: psi
-    differences scaled about the boundary value, which is kept (only differences of psi are physical).  The
-    state's recorded current ``meta["ip_A"]`` is scaled too (or set to ``ip_A`` when given)."""
-    f = float(factor)
-    pb = float(state.psi_boundary)
-    meta = dict(state.meta or {}, current_scale=f)
-    if ip_A is not None:
-        meta["ip_A"] = float(ip_A)
-    elif meta.get("ip_A") is not None:
-        meta["ip_A"] = float(meta["ip_A"]) * f
-    return CurrentState(state.rho_faces, pb + f * (np.asarray(state.psi, float) - pb), pb, state.time, meta)
-
-
-def call_state_fn(state_fn, lag, params):
-    """The supplied state of a time-dependent pass: ``state_fn(lag, params)`` for a state function that applies the
-    current corrections over its interval itself (attribute ``corrections_in_window = True``: the corrections are a
-    non-inductive source of the flux diffusion over the interval, so the state depends on the parameters), else
-    ``state_fn(lag)``."""
-    if getattr(state_fn, "corrections_in_window", False):
-        return state_fn(lag, params)
-    return state_fn(lag)
-
-
 # ============================================================== geometry / physics on the current state
 def _psin_to_rho(xs, rs):
     """psi_N -> rho map from the geometry's samples (axis (0, 0) prepended), and its inverse."""
@@ -584,15 +533,14 @@ def _interp(x, y, xq, log=False):
     return np.exp(v) if log else v
 
 
-def correction_shapes(lag, cfg, ip, form="steady"):
+def correction_shapes(lag, cfg, ip):
     """Unit current-correction shapes ``g_k`` on the physics grid (``<J.B>`` [A T/m^2] per unit
     amplitude): Gaussians in rho_tor,norm, centers ``corr_centers_rho``, width ``corr_width_rho``,
     each normalized so that it carries ``I = Ip`` (``I = F_lcfs int <J.B>/(2 pi F^2) dV`` over the
     domain and the outer layer).  An amplitude ``a_k`` is therefore a fraction of Ip.
 
-    ``form``: ``"steady"`` (the corrections are sources of a steady state / periodic orbit) or ``"in_window"``
-    (a source over one interval of the time-dependent path).  With ``cfg.corr_return = "local"`` the STEADY
-    shapes are zero-net (:data:`CORRECTION_RETURNS`, :func:`local_return_shape`):
+    With ``cfg.corr_return = "local"`` the shapes are zero-net (:data:`CORRECTION_RETURNS`,
+    :func:`local_return_shape`):
 
     .. code-block:: text
 
@@ -601,19 +549,16 @@ def correction_shapes(lag, cfg, ip, form="steady"):
 
     with ``w = corr_width_rho`` and ``r = corr_return_width_ratio``: the first term is the default shape (the
     amplitude stays the fraction of Ip it carries) and the second returns that current in the correction's own
-    flanks.  The in-window shapes are always the plain Gaussians (over a short interval the flux diffusion
-    already returns their current near their location)."""
+    flanks."""
     if cfg.corr_return not in CORRECTION_RETURNS:
         raise ValueError(f"corr_return must be one of {CORRECTION_RETURNS}")
-    if form not in ("steady", "in_window"):
-        raise ValueError("form must be 'steady' or 'in_window'")
     geom, layer = lag["geom"], lag["layer"]
     rmap = lag["rho_map"]
     ge, rho_ge = lag["phys"]["psi_n"], lag["phys"]["rho"]  # noqa: F841
     gc = geom.evaluate(geom.rho, ["dvol_drho", "fpol"])
     rho_std_g = geom.rho * rmap.rho_edge
     rho_l = rmap.rho_of_psin(layer.psi_n)
-    local = cfg.corr_return == "local" and form == "steady"
+    local = cfg.corr_return == "local"
     if local and not float(cfg.corr_return_width_ratio) > 1.0:
         raise ValueError("corr_return_width_ratio must be > 1")
     out = []
@@ -643,138 +588,6 @@ def local_return_shape(rho, center, width, return_width, lam):
     return np.exp(-0.5 * ((rho - center) / width) ** 2) - lam * np.exp(-0.5 * ((rho - center) / return_width) ** 2)
 
 
-def carry_taper(rho, r_core, width):
-    """Weight of the carried part of a correction in the series form ``filter_correction="carried_outside_core"``:
-
-    .. code-block:: text
-
-        w(rho) = 0                                    rho <= r_c
-        w(rho) = sin^2(pi (rho - r_c) / (2 Delta))    r_c < rho < r_c + Delta
-        w(rho) = 1                                    rho >= r_c + Delta
-
-    on rho_tor,norm, ``r_c = r_core``, ``Delta = width`` (> 0).  ``w`` and its slope are continuous, so neither the
-    carried part ``w g`` nor the in-window part ``(1 - w) g`` of a correction jumps anywhere."""
-    if not float(width) > 0.0:
-        raise ValueError("the taper width must be > 0")
-    x = np.clip((np.asarray(rho, float) - float(r_core)) / float(width), 0.0, 1.0)
-    return np.sin(0.5 * np.pi * x) ** 2
-
-
-def _gauss_current_measure(geom, layer, rmap, center, width, r_core=None, taper_width=None):
-    """``int G(rho; center, width) [w(rho)] dV / (2 pi F^2)`` over the domain (trapezoid on the geometry's grid) and
-    the outer layer: the integral :func:`correction_shapes` normalizes a Gaussian with (``w`` the taper of
-    :func:`carry_taper` when ``r_core`` is given)."""
-    gc = geom.evaluate(geom.rho, ["dvol_drho", "fpol"])
-    rg = geom.rho * rmap.rho_edge
-    rl = rmap.rho_of_psin(layer.psi_n)
-    fg = np.exp(-0.5 * ((rg - center) / width) ** 2)
-    fl = np.exp(-0.5 * ((rl - center) / width) ** 2)
-    if r_core is not None:
-        fg, fl = fg * carry_taper(rg, r_core, taper_width), fl * carry_taper(rl, r_core, taper_width)
-    dom = _trapezoid(gc["dvol_drho"] * fg / (2 * np.pi * gc["fpol"] ** 2), geom.rho)
-    return float(dom + layer.integral(layer.source_density(fl)))
-
-
-def carried_outside_core_parts(lag, cfg, ip, r_core, taper_width, rho_faces):
-    r"""The two parts of each current correction in the series form ``filter_correction="carried_outside_core"``
-    (time series only), for the core radius ``r_c = r_core`` and the taper width ``Delta = taper_width`` (rho_tor,norm;
-    :func:`carry_taper`, ``w``):
-
-    .. code-block:: text
-
-        g_k      = N_k G(rho; c_k, s)                         the plain Gaussian (form "in_window"), carrying a_k Ip
-        core_k   = (1 - w) g_k                                an in-window source over the slice's interval
-        h_k      = N_k w [G(rho; c_k, s) - lam_k G(rho; c_k, r s)]     the CARRIED part
-        lam_k    = M[w G(c_k, s)] / M[w G(c_k, r s)]
-
-    with ``s = corr_width_rho``, ``r = corr_return_width_ratio`` (the existing settings of the local return) and
-    ``M[f] = sum_cells V' f / (2 pi F^2) h + (outer-layer source integral of f)``, the measure in which the diffusion
-    state counts current (its cell sources and the lumped layer).  So ``h_k`` carries zero net current in the state's
-    own measure (to round-off), its return sits in the correction's own flank OUTSIDE ``r_c``, and ``h_k = 0`` for
-    ``rho <= r_c``.  ``N_k`` is the plain Gaussian's normalization (:func:`correction_shapes`), so ``a_k`` keeps its
-    meaning (the fraction of Ip the plain Gaussian carries) and the prior on it is unchanged.  Where ``w G(c_k, r s)``
-    has no current (``r_c`` beyond the domain) ``h_k = 0``.
-
-    Returns a dict: ``core`` and ``outer`` (lists of arrays on the physics grid ``lag["phys"]["rho"]``), ``outer_cells``
-    (the carried parts' cell sources ``V' h_k / (2 pi F^2) h`` on ``rho_faces``, the diffusion's ``s_c``),
-    ``outer_layer_B`` (their outer-layer source integrals), ``lam``, the solver coefficients used for the state
-    (``k_f``, ``rc``) and the settings."""
-    geom, layer, rmap = lag["geom"], lag["layer"], lag["rho_map"]
-    rho_ge = np.asarray(lag["phys"]["rho"], float)
-    w_ge = carry_taper(rho_ge, r_core, taper_width)
-    plain = correction_shapes(lag, cfg, ip, form="in_window")
-    rf = np.asarray(rho_faces, float)
-    rc = 0.5 * (rf[1:] + rf[:-1])
-    h = np.diff(rf)
-    c = build_solver(lag, np.zeros_like(np.asarray(lag["phys"]["psi_n"], float)), 0.0).coefficients(0.0, rf)
-    vfac = c.geo_c["dvol_drho"] / (2.0 * np.pi * c.geo_c["fpol"] ** 2) * h
-    rc_std = rc * rmap.rho_edge
-    rl = rmap.rho_of_psin(layer.psi_n)
-    w_c, w_l = carry_taper(rc_std, r_core, taper_width), carry_taper(rl, r_core, taper_width)
-    s, r = float(cfg.corr_width_rho), float(cfg.corr_return_width_ratio)
-    if not r > 1.0:
-        raise ValueError("corr_return_width_ratio must be > 1")
-    core, outer, cells, lay_b, lams = [], [], [], [], []
-    for c0, g in zip(cfg.corr_centers_rho, plain):
-        c0 = float(c0)
-        norm = abs(float(ip)) / (layer.fpol_lcfs * _gauss_current_measure(geom, layer, rmap, c0, s))
-        core.append((1.0 - w_ge) * g)
-
-        def gauss(x, wid):
-            return np.exp(-0.5 * ((np.asarray(x, float) - c0) / wid) ** 2)  # noqa: B023 (used in this iteration)
-
-        m1 = float(np.sum(vfac * w_c * gauss(rc_std, s)) + layer.integral(layer.source_density(w_l * gauss(rl, s))))
-        m2 = float(np.sum(vfac * w_c * gauss(rc_std, r * s))
-                   + layer.integral(layer.source_density(w_l * gauss(rl, r * s))))
-        if not (m1 > 0.0 and m2 > 0.0):
-            lams.append(None)
-            outer.append(np.zeros_like(rho_ge))
-            cells.append(np.zeros_like(rc))
-            lay_b.append(0.0)
-            continue
-        lam = m1 / m2
-        lams.append(lam)
-        outer.append(norm * w_ge * (gauss(rho_ge, s) - lam * gauss(rho_ge, r * s)))
-        cells.append(norm * vfac * w_c * (gauss(rc_std, s) - lam * gauss(rc_std, r * s)))
-        lay_b.append(float(norm * layer.integral(layer.source_density(w_l * (gauss(rl, s) - lam * gauss(rl, r * s))))))
-    return dict(core=core, outer=outer, outer_cells=cells, outer_layer_B=lay_b, lam=lams, k_f=np.asarray(c.k_f),
-                F_f=np.asarray(c.F_f), rc=rc, rho_faces=rf, rho_edge=float(rmap.rho_edge), r_core=float(r_core),
-                taper_width=float(taper_width), ip_A=abs(float(ip)), fpol_lcfs=float(layer.fpol_lcfs))
-
-
-def carried_update(parts, amplitudes):
-    """The change of the carried diffusion state made by an absorbed fit in the series form
-    ``filter_correction="carried_outside_core"``: the state whose current density is ``sum_k a_k h_k`` (the carried
-    parts of :func:`carried_outside_core_parts`) on the cells, with no ohmic part (zero net current, so the steady
-    loop voltage is zero).  Built as :func:`state_from_jdotb` builds a state (``I/F`` at the faces is the cumulative
-    cell source, ``psi' = (I/F) / k``), so the enclosed current at every face inside ``r_c`` is exactly zero.
-    Returns ``(dpsi, dpsi_boundary, record)``: the change to add to a state on the same faces (the boundary value is
-    kept: 0) and a record of the update's net current over the domain and the layer, its current at the domain edge,
-    and the largest enclosed current it makes at a face inside ``r_c`` (fractions of Ip; the first and the last are
-    zero by construction, to round-off)."""
-    from .diffusion import _psi_boundary_from_flux
-    a = [float(v) for v in amplitudes]
-    rc, k_f, rf = parts["rc"], parts["k_f"], parts["rho_faces"]
-    n = rc.size
-    s_c = np.zeros(n)
-    lay_b = 0.0
-    for ak, sk, bk in zip(a, parts["outer_cells"], parts["outer_layer_B"]):
-        if ak != 0.0:
-            s_c = s_c + ak * sk
-            lay_b += ak * bk
-    gam = np.cumsum(s_c)                                   # I/F at faces 1..n (the ohmic rate is zero)
-    dpsi = gam[:n - 1] * np.diff(rc) / k_f[1:n]
-    psi = np.concatenate(([0.0], np.cumsum(dpsi)))
-    psi = psi - _psi_boundary_from_flux(psi, rc, gam[-1] / k_f[-1])
-    ipv, fl, ff = parts["ip_A"], parts["fpol_lcfs"], parts["F_f"][1:]
-    inside = rf[1:] <= parts["r_core"] / parts["rho_edge"]          # faces inside r_c (domain rho)
-    rec = dict(net_current_over_ip=float(fl * (gam[-1] + lay_b) / ipv) if ipv else float("nan"),
-               domain_edge_current_over_ip=float(ff[-1] * gam[-1] / ipv) if ipv else float("nan"),
-               current_inside_r_core_over_ip=(float(np.max(np.abs(ff[inside] * gam[inside]))) / ipv
-                                              if (ipv and np.any(inside)) else 0.0))
-    return psi, 0.0, rec
-
-
 def _domain_arrays(lag, values_ge, log=False):
     """Values given on the physics grid -> (domain rho grid values, layer sample values)."""
     ge = lag["phys"]["psi_n"]
@@ -799,54 +612,13 @@ def build_solver(lag, jni_ge, ip, sigma=None):
                             outer_layer=OuterLayer.from_profiles(lag["layer"], (lx, sig_l), (lx, jni_l)))
 
 
-def correction_response(lag, shapes, amplitudes, rho_faces):
-    """Zero-net-current steady response of the corrections: ``sum_k a_k psi_k`` where ``psi_k`` is the
-    steady state with ``<J_NI.B> = g_k`` and Ip = 0 (the ohmic current compensates with a uniform
-    E_par).  Returns cell values and the boundary value to add to a state's psi.  This is the response
-    of a source that has acted for infinitely many resistive times (the limit of the in-window
-    response of a time-series step); on the time-dependent path it is used only by the comparison option."""
-    dpsi = np.zeros(len(rho_faces) - 1)
-    dpb = 0.0
-    for a, g in zip(amplitudes, shapes):
-        if a == 0.0:
-            continue
-        st = build_solver(lag, g, 0.0).steady_state(rho_faces)
-        dpsi = dpsi + a * st.psi
-        dpb += a * st.psi_boundary
-    return dpsi, dpb
-
-
-def state_from_jdotb(lag, jdotb_ge, ip, n_cells):
-    """Diffusion state whose flux-surface-averaged current is ``jdotb_ge`` (on the physics grid of
-    ``lag``): ``I/F = int V' <J.B> / (2 pi F^2) drho``, ``psi' = (I/F) / k`` on the domain cells
-    (diffusion module, eqs. 3-4); psi = 0 on the first cell."""
-    sol = build_solver(lag, jdotb_ge, ip)
-    rf = CurrentState.uniform_faces(n_cells)
-    rc = 0.5 * (rf[1:] + rf[:-1])
-    n = rf.size - 1
-    c = sol.coefficients(0.0, rf)
-    gam = np.cumsum(c.s_c)
-    dpsi = gam[:n - 1] * np.diff(rc) / c.k_f[1:n]
-    psi = np.concatenate(([0.0], np.cumsum(dpsi)))
-    wb, w1, w2 = _diff_bgw(rc)
-    psi_b = float((gam[-1] / c.k_f[-1] - w1 * psi[-1] - w2 * psi[-2]) / wb)
-    return CurrentState(rf, psi, psi_b, 0.0, dict(from_jdotb=True, enclosed_current_domain_edge=float(gam[-1] * c.F_f[-1])))
-
-
-def assemble(lag, kin, src, params, cfg, ip, state=None):
+def assemble(lag, kin, src, params, cfg, ip):
     """Profiles for one forward solve from the lagged geometry inputs ``lag``
     (:func:`evaluate_geometry`) and the parameters.
 
-    The corrections are non-inductive sources ``sum_k a_k g_k`` of the diffusion solver.  Without
-    ``state`` they enter the core treatment of ``cfg.core_relaxation`` (the ohmic part keeps Ip): with the
-    default ``"q_floor"`` their steady response is added to the floored model state (module docstring), otherwise
-    they are sources of the steady state.  With ``state``
-    (a :class:`.diffusion.CurrentState` on ``n_cells`` cells of the domain rho, the
-    time-dependent path) that state replaces the steady state.  A state that carries
-    ``meta["correction_source"]`` was advanced with the corrections as an in-window source
-    (module docstring): nothing is added, and the non-inductive profile uses those source amplitudes.
-    Otherwise (earlier treatment, comparison option) the corrections are added as their
-    zero-net-current steady response (:func:`correction_response`).
+    The corrections are non-inductive sources ``sum_k a_k g_k`` of the diffusion solver.  They enter the core
+    treatment of ``cfg.core_relaxation`` (the ohmic part keeps Ip): with the default ``"q_floor"`` their steady
+    response is added to the floored model state (module docstring), otherwise they are sources of the steady state.
 
     Returns a dict with the knots ``x`` (psi_N) and their ``rho_knots``, ``jphi`` [A/m^2] and the
     full-frame pressure ``p`` [Pa] on them, ``jphi_cmp`` on the fixed comparison grid ``rho_cmp``, the
@@ -864,76 +636,39 @@ def assemble(lag, kin, src, params, cfg, ip, state=None):
     jbs = p["s_bs"] * lag["jbs"]
     jcorr = np.zeros_like(ge)
     corr_shapes = []
-    shapes = None
-    # the corrections' source amplitudes at this slice: the parameters, or -- for a supplied state that already
-    # carries them as an in-window source (time-dependent path, ``meta["correction_source"]``) -- the source
-    # amplitudes that state was advanced with (the parameters' amplitudes over the interval ending at this slice)
-    src_amp = None if state is None else (state.meta or {}).get("correction_source")
-    amps = tuple(float(v) for v in (p["a_corr"] if src_amp is None else src_amp))
-    if len(p["a_corr"]) != len(cfg.corr_centers_rho) and any(a != 0.0 for a in p["a_corr"]):
-        raise ValueError("a_corr needs one amplitude per correction center")
-    if any(a != 0.0 for a in amps) or any(a != 0.0 for a in p["a_corr"]):
-        if len(amps) != len(cfg.corr_centers_rho):
+    if any(a != 0.0 for a in p["a_corr"]):
+        if len(p["a_corr"]) != len(cfg.corr_centers_rho):
             raise ValueError("a_corr needs one amplitude per correction center")
-        shapes = correction_shapes(lag, cfg, ipv, form="steady" if src_amp is None else "in_window")
-        coc = None if (state is None or src_amp is None) else (state.meta or {}).get("carried_outside_core")
-        if coc is not None:
-            # series form "carried_outside_core": the slice's corrections are the in-window core parts plus the
-            # carried outer parts (carried_outside_core_parts); both are already in the supplied state
-            prt = carried_outside_core_parts(lag, cfg, ipv, coc["r_core"], coc["taper_width"], state.rho_faces)
-            shapes = [cp + op for cp, op in zip(prt["core"], prt["outer"])]
-        for a, sa, g, rc0 in zip(p["a_corr"], amps, shapes, cfg.corr_centers_rho):
-            jcorr = jcorr + sa * g
-            corr_shapes.append(dict(center_rho_tor=rc0, width_rho_tor=cfg.corr_width_rho, amplitude_fraction_of_ip=a,
-                                    source_amplitude_fraction_of_ip=sa))
+        shapes = correction_shapes(lag, cfg, ipv)
+        for a, g, rc0 in zip(p["a_corr"], shapes, cfg.corr_centers_rho):
+            jcorr = jcorr + a * g
+            corr_shapes.append(dict(center_rho_tor=rc0, width_rho_tor=cfg.corr_width_rho, amplitude_fraction_of_ip=a))
     jni_ge = jbs + jcd + jcorr
     sol = build_solver(lag, jni_ge, ipv)
     lx = layer.psi_n
     sig_l = _interp(ge, lag["sigma"], lx, log=True)
     rf = CurrentState.uniform_faces(cfg.n_cells)
     saw = dict(active=False)
-    corr_form = None
-    if state is not None:
-        if state.psi.size != cfg.n_cells:
-            raise ValueError("the supplied state must be on n_cells cells")
-        rf = state.rho_faces
-        st_use = state
-        if src_amp is not None:
-            # in-window form: the corrections acted as a non-inductive source over the interval that ends at this
-            # slice; the flux diffusion of that interval already put their response into the state
-            corr_form = "in-window source over the interval ending at this slice (in the supplied state)"
-            if (state.meta or {}).get("carried_outside_core") is not None:
-                corr_form = ("carried outside the core: in-window source inside r_c, zero-net carried change of the "
-                             "state outside it (in the supplied state)")
-        elif any(a != 0.0 for a in p["a_corr"]):
-            # steady form (the earlier treatment, kept for comparison): the zero-net-current steady response
-            dpsi, dpb = correction_response(lag, shapes, p["a_corr"], rf)
-            st_use = CurrentState(rf, state.psi + dpsi, state.psi_boundary + dpb, state.time, dict(state.meta))
-            corr_form = "zero-net-current steady response added to the supplied state"
-        state = st_use
-        saw.update(mode="supplied state (time-dependent path)")
-        floor_rec = dict((state.meta or {}).get("core") or dict(core_relaxation="supplied state (no core record)"))
+    if cfg.core_relaxation == "q_floor":
+        # the time-averaged state: the MODEL's steady state (bootstrap + driven current) with the q floor FIRST,
+        # then the corrections' steady response -- the steady state with them among the sources minus the one
+        # without, plain resistivity -- added, so the floor never cancels a correction; where the floor does not
+        # act this is the steady state with the corrections among the sources, to the bit
+        sol_m = build_solver(lag, jbs + jcd, ipv)
+        st_m = sol_m.steady_state(rf)
+        st_f, floor_rec, _ = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor)
+        state = st_f
+        if any(a != 0.0 for a in p["a_corr"]):
+            st_c = sol.steady_state(rf)
+            state = CurrentState(rf, st_c.psi + (st_f.psi - st_m.psi),
+                                 st_c.psi_boundary + (st_f.psi_boundary - st_m.psi_boundary), st_c.time,
+                                 dict(st_c.meta, **({"q_floor": st_f.meta["q_floor"]} if "q_floor" in st_f.meta
+                                                    else {})))
+        saw.update(mode="q floor, resistive (time-averaged state; the corrections added after the floor)")
     else:
-        if cfg.core_relaxation == "q_floor":
-            # the time-averaged state: the MODEL's steady state (bootstrap + driven current) with the q floor FIRST,
-            # then the corrections' steady response -- the steady state with them among the sources minus the one
-            # without, plain resistivity -- added, so the floor never cancels a correction; where the floor does not
-            # act this is the steady state with the corrections among the sources, to the bit
-            sol_m = build_solver(lag, jbs + jcd, ipv)
-            st_m = sol_m.steady_state(rf)
-            st_f, floor_rec, _ = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor)
-            state = st_f
-            if any(a != 0.0 for a in p["a_corr"]):
-                st_c = sol.steady_state(rf)
-                state = CurrentState(rf, st_c.psi + (st_f.psi - st_m.psi),
-                                     st_c.psi_boundary + (st_f.psi_boundary - st_m.psi_boundary), st_c.time,
-                                     dict(st_c.meta, **({"q_floor": st_f.meta["q_floor"]} if "q_floor" in st_f.meta
-                                                        else {})))
-            saw.update(mode="q floor, resistive (time-averaged state; the corrections added after the floor)")
-        else:
-            state = sol.steady_state(rf)
-            floor_rec = dict(core_relaxation="none")
-            saw.update(mode="none (steady state, q unconstrained)")
+        state = sol.steady_state(rf)
+        floor_rec = dict(core_relaxation="none")
+        saw.update(mode="none (steady state, q unconstrained)")
     prof = sol.profiles(state)
     rate_layer = prof["v_loop_boundary"] / (2.0 * np.pi)
     # knots of this pass (from this pass's equilibrium) and the fixed comparison grid
@@ -1005,13 +740,12 @@ def assemble(lag, kin, src, params, cfg, ip, state=None):
                                  **{f"jdotb_{kk}": v for kk, v in parts_c.items()}),
                li3_diffusion=float(prof["li3"]), outer_layer_current_A=float(prof["outer_layer_current"]),
                sawtooth=saw, core=core, corrections=corr_shapes, state=state, params=p,
-               correction_form=(corr_form if state is not None and corr_form is not None else
-                                ("source of the steady state / periodic orbit" if corr_shapes else None)),
+               correction_form="source of the steady state / periodic orbit" if corr_shapes else None,
                p_sep=float(pk[-1]), pax=float(pk[0] - pk[-1]), wall_s=round(time.perf_counter() - t0, 4),
                p_kinetic=pk / float(p["s_press"]), pressure_factor=pressure_factor_record(p["s_press"]))
     try:                         # the floor's branch, to the open branch log: a record only
         _log_assembly(core)
-    except Exception:  # noqa: BLE001 -- a record must never end a fit or a series
+    except Exception:  # noqa: BLE001 -- a record must never end a fit
         pass
     return out
 
@@ -1070,16 +804,12 @@ Q_AXIS_MODEL_READBACK_DEFINITION = (
 def floor_effect_record(core, q_check=None, q_equilibrium=None, q_traced_innermost=None, q_solver_q0=None):
     """What the q floor did in one result -- a RECORD for the reader (nothing reads it; it cannot change a result).
 
-    From the core record (:func:`core_record`; for a series slice the interval's record of
-    its q floor step): the form, the branch (:data:`.sawtooth.FLOOR_BRANCHES`), whether it acted
-    and met the floor, the outer and inner edges of the flattening region (rho_tor,norm), the change of the loop
-    voltage (relative) and of l_i(3) (``li3``, the full plasma, NaN in a series; ``li3_domain``, the diffusion domain)
-    against the same model without the floor and the fraction of Ip the floor
-    moved from inside its outer edge to outside it, with whether that record was computed (``effect_computed``; NaN
-    values and ``effect_reason`` where it failed).  The reference: for a single slice the steady state of the same
-    model sources (before the corrections) with the plain resistivity; for a series slice the same interval advanced
-    from the same carried state without the floor (the floor's effect over this interval, not its history); a
-    reference that is absent or None reads as the single-slice text.
+    From the core record (:func:`core_record`): the rule, the branch (:data:`.sawtooth.FLOOR_BRANCHES`), whether it
+    acted and met the floor, the outer and inner edges of the flattening region (rho_tor,norm), the change of the loop
+    voltage (relative) and of l_i(3) (``li3``, the full plasma; ``li3_domain``, the diffusion domain) against the same
+    model without the floor and the fraction of Ip the floor moved from inside its outer edge to outside it, with
+    whether that record was computed (``effect_computed``; NaN values and ``effect_reason`` where it failed).  The
+    reference: the steady state of the same model sources (before the corrections) with the plain resistivity.
 
     The READ-BACK of the core level: ``q_axis_model_readback``, the model's own axis q of the consistent state
     (:data:`Q_AXIS_MODEL_READBACK_DEFINITION`), with ``q_axis_model_readback_valid`` True only where the q consistency
@@ -1190,21 +920,16 @@ def current_branch_log():
 
 
 def _log_assembly(core):
-    """Append the floor branch of one assembly to the open branch log; never raises (a record must never end a fit
-    or a series).  Entry: the branch (:data:`.sawtooth.FLOOR_BRANCHES`, None for another core treatment), the
-    floor and the plain model state's axis q (single slice); for a series interval also the branch of every diffusion
-    step and the smallest distance of the plain axis q from the floor over the steps."""
+    """Append the floor branch of one assembly to the open branch log; never raises (a record must never end a
+    fit).  Entry: the branch (:data:`.sawtooth.FLOOR_BRANCHES`, None for another core treatment), the floor and the
+    plain model state's axis q."""
     try:
         log = _ASSEMBLY_LOG.get()
         if log is None:
             return
         c = core or {}
-        e = dict(branch=c.get("floor_branch"), q_floor=c.get("q_floor"), q_axis_plain=c.get("q_axis_before"))
-        if c.get("branch_steps") is not None:
-            e.update(branch_steps=dict(c["branch_steps"]),
-                     q_axis_plain_min_abs_dev=c.get("q_axis_model_steady_min_abs_dev_floor"))
-        log.append(e)
-    except Exception:  # noqa: BLE001 -- a record must never end a fit or a series
+        log.append(dict(branch=c.get("floor_branch"), q_floor=c.get("q_floor"), q_axis_plain=c.get("q_axis_before")))
+    except Exception:  # noqa: BLE001 -- a record must never end a fit
         pass
 
 
@@ -1216,38 +941,27 @@ def branch_flip_record(log, jacobians=None, final_core=None):
     column and trial, every lagged solve); ``jacobians``: per Jacobian the branches of its assemblies and of its center
     (``dict(label, branches, mixed)``); ``final_core``: the result's core record.  Returned: the number of assemblies,
     the count per branch, the number of branch changes in call order, whether any Jacobian had assemblies on different
-    branches (and which: at most the first 20 listed, with the total count and whether the list is truncated), the smallest distance of the plain axis q from the floor seen, the final branch; for a series
-    slice also the count of diffusion steps per branch over every pass (``diffusion_steps_per_branch``).  A fit run
-    inside an open log (a series slice's filter fit) appends its assemblies to that log (:func:`.fit.reconstruct`,
-    ``nested_fit``), so in a series slice ``n_assemblies``, ``assemblies_per_branch`` and
-    ``diffusion_steps_per_branch`` count the filter fit's assemblies and interval advances as well as the slice's own
-    consistent solve.  ``jacobians`` is not given for a slice log (its Jacobians are the filter fit's own
-    and are counted in the filter fit's record)."""
+    branches (and which: at most the first 20 listed, with the total count and whether the list is truncated), the
+    smallest distance of the plain axis q from the floor seen, the final branch."""
     ents = [e for e in (log or []) if isinstance(e, dict)]
     br = [e.get("branch") for e in ents]
-    counts, steps, devs = {}, {}, []
+    counts, devs = {}, []
     for b in br:
         counts[str(b)] = counts.get(str(b), 0) + 1
     for e in ents:
-        for k, v in (e.get("branch_steps") or {}).items():
-            steps[str(k)] = steps.get(str(k), 0) + int(v)
         qf, qa = e.get("q_floor"), e.get("q_axis_plain")
         if qf is not None and qa is not None and np.isfinite(qa):
             devs.append(abs(float(qa) - float(qf)))
-        if e.get("q_axis_plain_min_abs_dev") is not None:
-            devs.append(float(e["q_axis_plain_min_abs_dev"]))
     jac = [j for j in (jacobians or []) if isinstance(j, dict)]
     mixed = [j for j in jac if j.get("mixed")]
     out = dict(n_assemblies=len(ents), assemblies_per_branch=counts,
                n_branch_changes_in_call_order=sum(1 for a, b in zip(br[:-1], br[1:]) if a != b),
-               branch_changed=bool(len(counts) > 1 or len(steps) > 1),
+               branch_changed=bool(len(counts) > 1),
                n_jacobians=len(jac), n_jacobians_mixed_branches=len(mixed), jacobians_mixed_branches=mixed[:20],
                jacobians_mixed_branches_total=len(mixed), jacobians_mixed_branches_truncated=len(mixed) > 20,
                min_abs_plain_q_axis_minus_floor=min(devs) if devs else None,
                final_branch=(final_core or {}).get("floor_branch"),
                note="record only: nothing reads it")
-    if steps:
-        out["diffusion_steps_per_branch"] = steps
     return out
 
 
@@ -1420,7 +1134,7 @@ def _knot_input(asm, x_in_cmp):
 
 
 def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="consistent",
-                     initial_profiles=None, state_fn=None, start_geometry=None):
+                     initial_profiles=None, start_geometry=None):
     """Iterate model evaluation and forward solve to full consistency (module docstring).
 
     ``fm`` is a :class:`.forward.ForwardModel`; ``start`` an optional snapshot (or psi array) to
@@ -1430,8 +1144,6 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
     only an initial guess (no solved equilibrium to evaluate the model on yet), one forward solve
     with these profiles (e.g. the reference equilibrium's <j_phi> and the kinetic pressure) is made
     before the loop ("pass -1"; recorded); it is a starting state, not part of the answer.
-    ``state_fn(lag) -> CurrentState`` supplies the current state on each pass's geometry (the
-    time-dependent path); without it the steady state / periodic orbit is used.
 
     Geometry hand-off (no value changes; with the memo of pure evaluations on, :mod:`.speed`): a converged result
     holds the geometry its final pass evaluated on the converged state (``final_geometry``), which the loop otherwise
@@ -1496,8 +1208,7 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
                 lag_k = handed
             else:
                 lag_k = evaluate_geometry(fm.gs, kin, cfg)
-            st_k = call_state_fn(state_fn, lag_k, params) if state_fn is not None else None
-            asm_k = assemble(lag_k, kin, src, params, cfg, ipv, state=st_k)
+            asm_k = assemble(lag_k, kin, src, params, cfg, ipv)
         except (ModelFailure, ValueError, RuntimeError) as exc:
             return ConsistentResult(False, "model_failure", k, asm, lag, res,
                                     dict(passes=passes, reason=f"{type(exc).__name__}: {exc}", q_check=qrec, **_opts()),
@@ -1603,7 +1314,7 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
                             round(time.perf_counter() - t0, 3))
 
 
-def lagged_solve(fm, lag, kin, src, params, cfg, ip=None, start=None, label="column", state=None):
+def lagged_solve(fm, lag, kin, src, params, cfg, ip=None, start=None, label="column"):
     """One forward solve with the geometry-dependent inputs lagged from ``lag``.  Returns
     ``(SolveResult or None, assembly or None, reason)``.  The kinetic inputs are taken at the temperature factor of
     ``params`` (:func:`kinetics_at`): the pressure follows it, the lagged conductivity and bootstrap do not."""
@@ -1612,7 +1323,7 @@ def lagged_solve(fm, lag, kin, src, params, cfg, ip=None, start=None, label="col
     if start is not None:
         fm.restore(start)
     try:
-        asm = assemble(lag, kin, src, params, cfg, ipv, state=state)
+        asm = assemble(lag, kin, src, params, cfg, ipv)
     except (ModelFailure, ValueError, RuntimeError) as exc:
         return None, None, f"{type(exc).__name__}: {exc}"
     res = fm.solve((asm["x"], asm["jphi"]), (asm["x"], asm["p"]), ipv, init="keep", label=label)

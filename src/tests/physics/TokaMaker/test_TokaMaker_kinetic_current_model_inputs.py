@@ -45,9 +45,8 @@ def test_kinetic_profiles_refuse_bad_input():
 
 def test_source_forms_and_conversions():
     x = np.linspace(0.0, 1.0, 11)
-    s = SourceProfiles.from_j_parallel(x, np.full(11, 2.0e5), B0=-2.0, p_fast=np.full(11, 1e3))
+    s = SourceProfiles(x, jdotb_cd=np.full(11, -4.0e5), p_fast=np.full(11, 1e3))
     np.testing.assert_allclose(s.jdotb_at([0.3]), [-4.0e5])
-    assert "j_parallel" in s.convention["jdotb_cd"]
     # ONETWO form <J_phi R0/R> -> <J.B> = J <B^2> / (F R0 <1/R^2>) for a parallel current
     t = SourceProfiles(x, jtor_r0_cd=np.full(11, 1.0e5), r0_cd=1.7)
     b2, F, g1 = np.array([4.1]), np.array([3.4]), np.array([0.36])

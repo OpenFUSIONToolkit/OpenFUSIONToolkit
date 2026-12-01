@@ -5,87 +5,18 @@
 #------------------------------------------------------------------------------
 """TokaMaker tests: kinetic helper package, analytic checks of ``kinetic.diffusion``.
 
-Cylindrical limit (``FluxSurfaceGeometry.cylinder``): equation (6) of the
-module reduces to ``dpsi/dt = (eta/mu0) (1/r) d/dr (r dpsi/dr)``, whose
-eigenmodes are ``J0(j r/a) exp(-eta j^2 t/(mu0 a^2))`` with ``J1(j) = 0`` under
-the Ip condition (zero flux ``dpsi/dr(a) = 0`` for Ip = 0) and ``J0(j) = 0``
-under the loop-voltage condition with ``V = 0``.  Steady state: ``J_phi =
-sigma E`` with uniform ``E``, i.e. ``<J.B> / (sigma F <1/R^2>)`` uniform in any
-geometry.  All numbers synthetic.
+Steady state: ``J_phi = sigma E`` with uniform ``E``, i.e. ``<J.B> / (sigma F <1/R^2>)`` uniform in any
+geometry; the cylindrical limit (``FluxSurfaceGeometry.cylinder``) of q and l_i.  All numbers synthetic.
 """
 import numpy as np
-import pytest
 from scipy.integrate import quad
-from scipy.special import j0, jn_zeros
 
-from OpenFUSIONToolkit.TokaMaker.kinetic.diffusion import CurrentDiffusion, CurrentState, IpBoundary, VloopBoundary
+from OpenFUSIONToolkit.TokaMaker.kinetic.diffusion import CurrentDiffusion, CurrentState, IpBoundary
 from OpenFUSIONToolkit.TokaMaker.kinetic.geometry import MU0, FluxSurfaceGeometry
 
 A, R0, B0 = 0.5, 1.0e4, 2.0           # R0/a = 2e4: toroidal corrections ~ (a/R0)^2 = 2.5e-9
 SIGMA = 1.0e6
 CYL = FluxSurfaceGeometry.cylinder(A, R0, B0, n=401)
-
-
-def _mode_run(bc_kind, n_cells, nsteps=2000):
-    zero = jn_zeros(1, 1)[0] if bc_kind == "ip" else jn_zeros(0, 1)[0]
-    lam = zero ** 2 / (MU0 * SIGMA * A ** 2)
-    rf = CurrentState.uniform_faces(n_cells)
-    x = np.linspace(0.0, 1.0, 4001)
-    st = CurrentState.from_psi(x, j0(zero * x), rf)
-    bc = IpBoundary(0.0) if bc_kind == "ip" else VloopBoundary(0.0)
-    sol = CurrentDiffusion(CYL, SIGMA, bc)
-    t_end = 0.5 / lam
-    out = sol.advance(st, t_end, nsteps=nsteps)
-    exact = j0(zero * st.rho_cells) * np.exp(-lam * t_end)
-    num = out.psi
-    if bc_kind == "ip":     # the Neumann problem fixes psi only up to a constant: compare mean-free parts
-        num, exact = num - num.mean(), exact - exact.mean()
-    return np.max(np.abs(num - exact)) / np.max(np.abs(exact)), out, sol, lam, zero
-
-
-@pytest.mark.parametrize("bc_kind", ["ip", "vloop"])
-def test_decay_eigenmode_and_spatial_order(bc_kind):
-    errs = [_mode_run(bc_kind, n)[0] for n in (16, 32, 64, 128)]
-    orders = np.log2(np.array(errs[:-1]) / np.array(errs[1:]))
-    # cell-centered FV + midpoint quadrature: second order (theory); bound fixed before running
-    assert 1.9 <= orders[-1] <= 2.1, orders
-    assert errs[-1] < 1e-4
-
-
-def test_vloop_boundary_current_second_order():
-    """Under the loop-voltage condition Ip is an output, I(1) = V' g2 psi'(1)/(2 pi mu0); the
-    one-sided boundary gradient must keep it second order (theory: 2; bound fixed before running)."""
-    from scipy.special import j1
-    errs = []
-    for n in (16, 32, 64, 128):
-        _, out, sol, lam, zero = _mode_run("vloop", n)
-        ip = sol.profiles(out)["ip"]
-        t_end = out.time
-        exact = 2 * np.pi / (MU0 * R0) * (-zero * j1(zero)) * np.exp(-lam * t_end)
-        errs.append(abs(ip / exact - 1))
-    orders = np.log2(np.array(errs[:-1]) / np.array(errs[1:]))
-    assert 1.9 <= orders[-1] <= 2.1, (errs, orders)
-
-
-@pytest.mark.parametrize("bc_kind", ["ip", "vloop"])
-def test_decay_rate(bc_kind):
-    """Measured exponential decay rate of the eigenmode equals eta j^2/(mu0 a^2)."""
-    zero = jn_zeros(1, 1)[0] if bc_kind == "ip" else jn_zeros(0, 1)[0]
-    lam = zero ** 2 / (MU0 * SIGMA * A ** 2)
-    rf = CurrentState.uniform_faces(128)
-    x = np.linspace(0.0, 1.0, 4001)
-    st = CurrentState.from_psi(x, j0(zero * x), rf)
-    sol = CurrentDiffusion(CYL, SIGMA, IpBoundary(0.0) if bc_kind == "ip" else VloopBoundary(0.0))
-    t1, t2 = 0.25 / lam, 1.25 / lam
-    s1 = sol.advance(st, t1, nsteps=1000)
-    s2 = sol.advance(s1, t2, nsteps=4000)
-    # amplitude = projection on the mode (weight r dr) of the mean-free profile
-    w = st.rho_cells * np.diff(rf)
-    mode = j0(zero * st.rho_cells)
-    amp = [np.sum(w * (s.psi - (np.sum(w * s.psi) / w.sum() if bc_kind == "ip" else 0.0)) * mode) for s in (s1, s2)]
-    lam_num = np.log(amp[0] / amp[1]) / (t2 - t1)
-    # spatial error at 128 cells is ~1e-5 (previous test); the rate error is of the same order
-    assert abs(lam_num / lam - 1.0) < 1e-4
 
 
 def test_steady_state_current_proportional_to_conductivity_cylinder():

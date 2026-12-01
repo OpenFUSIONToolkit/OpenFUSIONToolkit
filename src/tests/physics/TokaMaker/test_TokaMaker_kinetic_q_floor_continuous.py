@@ -333,11 +333,9 @@ def test_branch_flip_record_counts_branches_jacobians_and_the_distance_from_the_
     assert r["note"].startswith("record only")
     one = CM.branch_flip_record(log[:2], [], dict(floor_branch="axis"))
     assert one["branch_changed"] is False and one["n_branch_changes_in_call_order"] == 0
-    # a series interval entry: the diffusion steps per branch
-    s = CM.branch_flip_record([dict(branch="axis", q_floor=1.0, q_axis_plain=None,
-                                    branch_steps={"axis": 12, "off_axis": 8}, q_axis_plain_min_abs_dev=2e-3)])
-    assert s["branch_changed"] is True and s["diffusion_steps_per_branch"] == {"axis": 12, "off_axis": 8}
-    assert s["min_abs_plain_q_axis_minus_floor"] == 2e-3
+    # an entry without an axis q adds no distance
+    s = CM.branch_flip_record([dict(branch="axis", q_floor=1.0, q_axis_plain=None)])
+    assert s["branch_changed"] is False and s["min_abs_plain_q_axis_minus_floor"] is None
 
 
 def _synthetic_axis_values():
