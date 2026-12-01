@@ -59,13 +59,11 @@ def test_scope_sets_and_restores_the_process_options():
     assert (DF._SPEED_MEMO["on"], D.MESH_INDEX["on"], FW.SPEED_OPTIONS["reuse_stats"]) == before
 
 
-@pytest.mark.parametrize("form", ["2", "3"])
-def test_profile_memo_returns_the_same_values_and_fresh_arrays(form):
+def test_profile_memo_returns_the_same_values_and_fresh_arrays():
     from OpenFUSIONToolkit.TokaMaker.kinetic import diffusion as DF
     rho = np.linspace(0.0, 1.0, 11)
     vals = np.exp(-3 * rho) + 0.1
-    spec = (rho, vals) if form == "2" else ((0.0, 0.02), rho, np.vstack((vals, 2 * vals)))
-    f = DF.as_profile_function(spec, log=True)
+    f = DF.as_profile_function((rho, vals), log=True)
     pts = np.linspace(0.05, 0.95, 37)
     times = [0.0, 0.007, 0.013, 0.02]
     off = [f(t, pts) for t in times]

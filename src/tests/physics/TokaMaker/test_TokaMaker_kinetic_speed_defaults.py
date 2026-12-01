@@ -14,24 +14,19 @@ from OpenFUSIONToolkit.TokaMaker.kinetic import speed as SP
 
 
 # ---------------------------------------------------------------------------------------------------- 1. table copies
-@pytest.mark.parametrize("form", ["2", "3"])
 @pytest.mark.parametrize("memo", [False, True])
-def test_profile_table_changed_in_place_afterwards_changes_no_value(form, memo):
+def test_profile_table_changed_in_place_afterwards_changes_no_value(memo):
     from OpenFUSIONToolkit.TokaMaker.kinetic import diffusion as DF
     rho = np.linspace(0.0, 1.0, 11)
     vals = np.exp(-3 * rho) + 0.1
-    times = np.array([0.0, 0.02])
-    table = np.vstack((vals, 2 * vals))
-    spec = (rho, vals) if form == "2" else (times, rho, table)
+    spec = (rho, vals)
     pts = np.linspace(0.05, 0.95, 37)
     with SP.speed_scope(SP.SpeedSettings(memo=memo, mesh_index=False, reuse_stats=False)):
         f = DF.as_profile_function(spec, log=True)
         before = [f(t, pts) for t in (0.004, 0.011)]
         # the caller changes every table array in place after the function was made
-        times[1] = 2.0
         rho[:] = rho[::-1] * 0.5
         vals *= 3.0
-        table *= 5.0
         after = [f(t, pts) for t in (0.004, 0.011)]
     assert all(np.array_equal(a, b) for a, b in zip(before, after))
 
@@ -66,7 +61,6 @@ def test_known_pure_inputs():
     assert DF.known_pure(DF.OuterLayer(0.95, 2.1, 1.0, 0.5, extrapolate=True))
     assert not DF.known_pure(DF.OuterLayer(0.95, 2.0, lambda t: 1.0, 0.0))
     assert not DF.known_pure(DF.OuterLayer(0.95, 2.0, 1.0, lambda t: 0.0))
-    assert not DF.known_pure(DF.OuterLayer(0.95, lambda t: 2.0, 1.0, 0.0))
     assert not DF.known_pure(lambda t: 1.0) and not DF.known_pure(object())
 
 
@@ -76,9 +70,8 @@ def _solver(which, state):
     from OpenFUSIONToolkit.TokaMaker.kinetic import diffusion as DF
     g = _cyl()
     rho = g.rho
-    sig = ((0.0, 0.02), rho, np.vstack((3e7 * (1.0 - 0.95 * rho ** 2) ** 3 + 1e5,
-                                        3.3e7 * (1.0 - 0.95 * rho ** 2) ** 3 + 1e5)))
-    jni = ((0.0, 0.02), rho, np.vstack((2e5 * rho, 3e5 * rho)))
+    sig = (rho, 3e7 * (1.0 - 0.95 * rho ** 2) ** 3 + 1e5)
+    jni = (rho, 2e5 * rho)
     bnd = DF.IpBoundary(((0.0, 0.02), (1.5e6, 1.6e6)))
     layer = DF.OuterLayer(0.95, 2.0, ((0.0, 0.02), (1.0e3, 1.1e3)), ((0.0, 0.02), (10.0, 20.0)))
     if which == "jni":

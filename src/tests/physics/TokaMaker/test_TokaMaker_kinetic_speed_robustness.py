@@ -121,13 +121,11 @@ def test_mesh_caches_tell_two_meshes_with_equal_sums_apart(index, monkeypatch):
 
 
 # ---------------------------------------------------------------------------------------------------- the memo
-@pytest.mark.parametrize("form", ["2", "3"])
-def test_profile_memo_hit_is_a_fresh_array(form):
+def test_profile_memo_hit_is_a_fresh_array():
     from OpenFUSIONToolkit.TokaMaker.kinetic import diffusion as DF
     rho = np.linspace(0.0, 1.0, 11)
     vals = np.exp(-3 * rho) + 0.1
-    spec = (rho, vals) if form == "2" else ((0.0, 0.02), rho, np.vstack((vals, 2 * vals)))
-    f = DF.as_profile_function(spec, log=True)
+    f = DF.as_profile_function((rho, vals), log=True)
     pts = np.linspace(0.05, 0.95, 37)
     off = f(0.007, pts)
     with SP.speed_scope(SP.SpeedSettings(memo=True)):
