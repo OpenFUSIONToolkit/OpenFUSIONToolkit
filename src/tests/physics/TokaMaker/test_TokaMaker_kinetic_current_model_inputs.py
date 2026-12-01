@@ -66,7 +66,7 @@ def test_source_forms_and_conversions():
 
 def test_parameter_defaults():
     p = full_params({"s_bs": 1.2})
-    assert p["s_bs"] == 1.2 and p["log_strength"] is None and p["f"] == 0.37 and p["a_corr"] == (0.0, 0.0, 0.0)
+    assert p["s_bs"] == 1.2 and p["s_press"] == 1.0 and p["a_corr"] == (0.0, 0.0, 0.0)
 
 
 def test_ip_target_is_the_magnitude_times_one_plus_ip_rel():

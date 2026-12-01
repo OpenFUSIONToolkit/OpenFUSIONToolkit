@@ -14,11 +14,10 @@ Synthetic geometry as in ``test_TokaMaker_kinetic_q_floor.py`` (no solver).  Che
   cells outside their own; the state is continuous when the edge crosses a face;
 * the radius and q0 converge with the grid; the radius and q0 move continuously and monotonically with the level;
 * the three branches: (a) q below the floor on axis -- the region from the axis; (b) below it off axis only -- no
-  change, recorded; (c) nowhere -- no change; the time-dependent rule takes on every step the single-slice region of
-  the step's sources (the same branches), not a region read from the evolving state;
+  change, recorded; (c) nowhere -- no change;
 * the records (loop voltage, l_i, current moved outside the radius, achieved q) are what they say;
-* the default rule's own properties (axis current lowered, face q = profiles q, meta = record, Ip after a
-  time-dependent step, the not-met fallback, q_min ON the floor where met in an assembled state);
+* the default rule's own properties (axis current lowered, face q = profiles q, meta = record, the not-met
+  fallback, q_min ON the floor where met in an assembled state);
 * the record of the floor's branch at every assembly (count per branch, Jacobians with columns on different
   branches, the smallest distance of the plain axis q from the floor);
 * the extrapolated axis q of the equilibrium is recorded under its own name (not as an achieved axis q), the other
@@ -221,14 +220,6 @@ def test_branch_a_axis_below_the_floor_flattens_from_the_axis():
     sig = s2.profiles(st)["conductivity"]
     s_r = float(sol.sigma_fn(0.0, np.array([rec["rho_floor"]]))[0])
     np.testing.assert_allclose(sig[rf[1:] <= rec["rho_floor"]], s_r, rtol=ULP2, atol=0)
-    # the time-dependent rule takes the single-slice region of the sources; on this fixture the floor is not met, so
-    # that region ends at the plain state's outermost upward crossing (the steady rule's fallback)
-    mod = SAW.ResistiveFloor(sol, 1.0)
-    info = mod.region_info(st0)
-    up = [c["rho"] for c in SAW.floor_crossings(rf, _fq(sol, st0), 1.0) if c["direction"] == "up"][-1]
-    assert info["branch"] == "axis" and info["rho_inner"] == 0.0 and info["rho_inv"] == up
-    assert rec["q_floor_met"] is False and info["q_floor_met_steady"] is False    # why rho_inv == up holds here
-    assert mod.region(st0) == (info["k"], up) and info["k"] == int(np.count_nonzero(rf[:-1] < up))
 
 
 def test_branch_b_off_axis_minimum_only_leaves_the_state_unchanged_and_records_it():
@@ -247,43 +238,6 @@ def test_branch_b_off_axis_minimum_only_leaves_the_state_unchanged_and_records_i
     # avoids
     _, rec_g, _ = SAW.resistive_floor_steady(sol, rf, 1.0, rule="grid")
     assert rec_g["acted"] and rec_g["q_axis_after"] > rec_g["q_axis_before"]
-    # time-dependent: no change on a step from this state
-    mod = SAW.ResistiveFloor(sol, 1.0)
-    info = mod.region_info(st0)
-    assert info["branch"] == "off_axis" and info["k"] == 0 and info["rho_inv"] is None
-    ref = sol.step(st0, 1e-3).psi
-    np.testing.assert_allclose(mod.with_solver().step(st0, 1e-3).psi, ref, rtol=0, atol=1e-12 * np.ptp(ref))
-
-
-def test_time_dependent_region_is_the_single_slice_region_of_the_sources():
-    """On a diffusion step the region is the single-slice region of the solver's sources at the step's time, whatever
-    the state: here a floored state whose own q0 is just above the floor and whose minimum is just below it, off axis
-    (its own q would say branch (b), no change, and switch the whole region off for that step), and the plain state
-    (its own q would put the edge at its outermost crossing) both get the single-slice region; a step with it is a
-    step with that region fixed.  Where the sources' steady state is in branch (b) or (c) nothing changes, whatever
-    the state (the reversed-shear and q-above-floor cases are in the branch tests)."""
-    sol = _solver(IP_MET)
-    rf = CurrentState.uniform_faces(100)
-    st_ss, rec, _ = SAW.resistive_floor_steady(sol, rf, 1.0)
-    assert rec["floor_branch"] == "axis" and rec["acted"]
-    r = rec["rho_floor"] - 0.5 * (rf[1] - rf[0])        # half a cell short of the radius that meets the floor
-    st = SAW.ResistiveFloor(sol, 1.0, rho_inv=r, rho_faces=rf).with_solver().steady_state(rf)
-    q = _fq(sol, st)
-    assert q[0] >= 1.0 > q.min() and int(np.argmin(q)) > 0
-    st0 = sol.steady_state(rf)
-    for s_ in (st, st0, st_ss):
-        mod = SAW.ResistiveFloor(sol, 1.0)
-        info = mod.region_info(s_)
-        assert info["branch"] == "axis" and info["rho_inner"] == 0.0 and info["rho_inv"] == rec["rho_floor"]
-        assert info["k"] == rec["n_cells_flattened"] and info["q_axis_model_steady"] == rec["q_axis_before"]
-        fixed = SAW.ResistiveFloor(sol, 1.0, rho_inv=rec["rho_floor"], rho_faces=rf).with_solver().step(s_, 1e-3)
-        np.testing.assert_array_equal(mod.with_solver().step(s_, 1e-3).psi, fixed.psi)
-    assert SAW.ResistiveFloor(sol, 1.0).region_info(st)["state_branch"] == "off_axis"
-    assert SAW.ResistiveFloor(sol, 1.0).region_info(st0)["state_branch"] == "axis"
-    # the floored steady state is a fixed point of the time-dependent rule: a step from it leaves it in place
-    st1 = SAW.ResistiveFloor(sol, 1.0).with_solver().step(st_ss, 1e-3)
-    np.testing.assert_allclose(st1.psi - st1.psi_boundary, st_ss.psi - st_ss.psi_boundary, rtol=0,
-                               atol=1e-9 * np.ptp(st_ss.psi))
 
 
 def test_branch_c_q_above_the_floor_everywhere_changes_nothing():
@@ -294,8 +248,6 @@ def test_branch_c_q_above_the_floor_everywhere_changes_nothing():
     assert s2 is sol and rec["floor_branch"] == "none" and rec["acted"] is False and rec["q_floor_met"]
     np.testing.assert_array_equal(st.psi, st0.psi)
     assert rec["d_v_loop_rel"] == 0.0 and rec["d_li3"] == 0.0 and rec["current_moved_outside_over_ip"] == 0.0
-    info = SAW.ResistiveFloor(sol, 1.0).region_info(st0)
-    assert info["branch"] == "none" and info["k"] == 0 and info["rho_inv"] is None
 
 
 def test_the_floor_records_its_effect_against_the_same_model_without_it():
@@ -341,18 +293,6 @@ def test_default_rule_lowers_the_axis_current_and_its_face_q_and_meta_are_consis
     assert m["form"] == "resistive" and m["rule"] == "continuous" and m["branch"] == "axis" and m["acted"] is True
     assert m["q_floor"] == 1.0 and m["q_floor_met"] is rec["q_floor_met"] is (ip == IP_MET)
     assert rec["floor_effect_computed"] is True
-
-
-@pytest.mark.parametrize("ip", [IP_MET, IP_LOW_Q])
-def test_default_time_dependent_step_conserves_ip(ip):
-    sol = _solver(ip)
-    rf = CurrentState.uniform_faces(100)
-    st0 = sol.steady_state(rf)
-    mod = SAW.ResistiveFloor(sol, 1.0)
-    s2 = mod.with_solver()
-    assert mod.rule == "continuous" and mod.region_info(st0)["k"] > 0
-    st1 = s2.step(st0, 1e-3)
-    assert s2.profiles(st1)["ip"] == pytest.approx(ip, rel=1e-12)
 
 
 def test_default_rule_not_met_keeps_the_outermost_crossing_with_q_min_below_the_floor():

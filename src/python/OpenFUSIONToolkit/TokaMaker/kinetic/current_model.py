@@ -11,7 +11,7 @@ Physics (all in Python, iterated with the geometry):
 
     <J.B>      = <J.B>_ohm + s_bs <J.B>_BS + s_cd <J.B>_CD (+ sum_k a_k g_k)                      (1)
     <J.B>_ohm  = sigma_neo <E.B>,   <E.B> from the steady state of the flux-diffusion equation with
-                 I(LCFS) = Ip, held at the q floor (or an opt-in sawtooth state)                   (2)
+                 I(LCFS) = Ip, held at the q floor                                                 (2)
     <J_phi>    = kappa <J.B> - (dp/dpsi) (<R> - F^2 <1/R> / <B^2>),  kappa = F <1/R> / <B^2>        (3)
     p          = p_thermal(n_e, T_e, n_i, T_i, n_imp) + s_pf p_fast                                (4)
 
@@ -39,19 +39,10 @@ Physics (all in Python, iterated with the geometry):
     among the sources minus the one without), so the floor never cancels them and the fit may pull q
     below the floor where the data demand it; where the floor does not act the state is the steady
     state with the corrections among the sources, to the bit.  No sawtooth parameter, crash time or
-    amplitude is used.  What the floor did is recorded (``core``; :func:`floor_effect_record`).
-    ``q_floor_form="sharp"`` (opt-in, comparison) is the earlier clamp ``q -> max(q, q_floor)``
-    (:func:`.sawtooth.floor_q`), which makes ``<J.B>`` jump at the floor radius;
-  - ``"periodic_orbit"`` (opt-in): the periodic orbit of "diffuse for one period, reconnect with
-    fraction f" (:func:`.sawtooth.solve_periodic_orbit`) replaces the steady state and its
-    cycle average is used (the window average over an unknown phase, averaged over phases, equals
-    the cycle average); its parameters are the strength ``Lambda = -ln(1 - 0.999 f) nu`` (nu the mean
-    crash rate) and ``f``, which must then be given;
-  - ``"crash_times"`` (opt-in): with measured crash times the time-dependent slice run
-    (:func:`.sawtooth.simulate_slice`) averaged over the measurement window;
+    amplitude is used.  What the floor did is recorded (``core``; :func:`floor_effect_record`);
   - ``"none"``: the plain steady state, q unconstrained.
 
-  Every assembly records the treatment, ``q_floor``, its form, whether the floor acted, the
+  Every assembly records the treatment, ``q_floor``, whether the floor acted, the
   flattening (floor) radius and every crossing of the floor by the model q, inner and outer
   (``assembly["core"]``, :func:`core_record`).
 * ``<J.B>_BS``: Redl 2021, the solver's own evaluation ``TokaMaker.eval_bootstrap`` on the physics grid
@@ -146,8 +137,7 @@ the equations).  A zero-net source leaves the steady loop voltage, hence the ohm
 change of ``<J.B>`` is the shape itself: a correction centered at rho 0.2 still changes the core (it is a core
 basis function by position), while one at rho 0.5 or 0.8 changes the axis ``<J.B>`` by at most
 ``exp(-c^2/(2 (r w)^2))`` of its own peak (4.4 % at 0.5, 0.03 % at 0.8 with the default widths) -- its negative
-flank does reach inside rho 0.3 for a center at 0.5.  With the sawtooth periodic state the reconnection can still
-move current in the q < 1 region when a correction moves the q = 1 surface.  The in-window source of the
+flank does reach inside rho 0.3 for a center at 0.5.  The in-window source of the
 time-dependent path always uses the plain Gaussians.  Every fit records what its corrections did
 to the core (:func:`correction_core_effect`).
 
@@ -213,19 +203,16 @@ CORRECTION_Q_RHO = 0.2
 #: change the axis <J.B> by more than this fraction of its uncorrected value carries a plain flag.
 CORRECTION_AXIS_REPORT_LEVEL = 0.05
 #: Core treatments of the current model (:attr:`CurrentModelSettings.core_relaxation`, module docstring):
-#: ``"q_floor"`` (default; time-averaged, q held at ``q_floor``), the opt-ins ``"periodic_orbit"`` and
-#: ``"crash_times"`` (they need the sawtooth parameters ``log_strength`` and ``f``), and ``"none"``.
-CORE_RELAXATIONS = ("q_floor", "periodic_orbit", "crash_times", "none")
+#: ``"q_floor"`` (default; time-averaged, q held at ``q_floor``) and ``"none"``.
+CORE_RELAXATIONS = ("q_floor", "none")
 
 #: What the record says about the EXPERIMENTAL ``pass_relaxation`` option (module docstring).
 PASS_RELAXATION_NOTE = ("EXPERIMENTAL: does NOT pass the package's factor-of-two test -- at 0.25 it lost fits that "
                         "converge by default (slow modes exhaust the pass budget); 0.5 and 0.75 did not")
-#: Core treatments that use the sawtooth parameters ``log_strength`` and ``f``.
-SAWTOOTH_RELAXATIONS = ("periodic_orbit", "crash_times")
 
 
 class ModelFailure(RuntimeError):
-    """A model evaluation that cannot produce a profile (e.g. a periodic orbit that does not converge)."""
+    """A model evaluation that cannot produce a profile."""
 
 
 # ============================================================== inputs
@@ -410,18 +397,6 @@ class CurrentModelSettings:
     #                                                 does NOT pass the factor-of-two test (PASS_RELAXATION_NOTE)
     core_relaxation: str = "q_floor"         # CORE_RELAXATIONS: the core treatment (module docstring)
     q_floor: float = _saw.DEFAULT_Q_FLOOR    # floor of the "q_floor" treatment (FUSE ActorQED qmin_desired default)
-    q_floor_form: str = "resistive"          # Q_FLOOR_FORMS: "resistive" (default) or "sharp" (opt-in, comparison)
-    # non-default options of the resistive floor (sawtooth module docstring, "Non-default options"):
-    q_floor_total_current: str = "off"       # TOTAL_CURRENT_FORMS: "off" (default), "flat_at_level",
-    #                                          or "flat_at_level_own_region" (its region from its own states)
-    q_floor_transition: str = "step"         # FLOOR_TRANSITIONS: "step" (default) or "blend_margin"
-    q_floor_branch_freeze: str = "off"       # BRANCH_FREEZES: "off" (default) or "first_assembly" (diagnostic)
-    sawtooth_nsteps: int = 40
-    sawtooth_sheet_width: float = _saw.DEFAULT_SHEET_WIDTH
-    crash_times: Optional[Sequence[float]] = None   # measured crash times [s] ("crash_times" treatment)
-    window: Optional[Sequence[float]] = None        # measurement window [t0, t1] [s] (with crash times)
-    crash_record_start: Optional[float] = None      # [s] start of the crash detection (default: first crash)
-    history: float = _saw.DEFAULT_HISTORY
     corr_centers_rho: Sequence[float] = (0.2, 0.5, 0.8)   # current-correction Gaussians, centers in rho_tor,norm
     corr_width_rho: float = 0.1                           # their width (standard deviation) in rho_tor,norm
     corr_return: str = "conductivity"     # CORRECTION_RETURNS: how a steady-form correction's net current returns
@@ -433,22 +408,9 @@ class CurrentModelSettings:
         qf = float(self.q_floor)
         if not (np.isfinite(qf) and qf > 0.0):
             raise ValueError("q_floor must be finite and > 0")
-        if self.q_floor_form not in _saw.Q_FLOOR_FORMS:
-            raise ValueError(f"q_floor_form must be one of {_saw.Q_FLOOR_FORMS}")
-        if self.q_floor_branch_freeze not in _saw.BRANCH_FREEZES:
-            raise ValueError(f"q_floor_branch_freeze must be one of {_saw.BRANCH_FREEZES}")
-        if self.q_floor_total_current != "off" or self.q_floor_transition != "step" or \
-                self.q_floor_branch_freeze != "off":
-            if self.q_floor_form != "resistive":
-                raise ValueError("the non-default options of the q floor need q_floor_form='resistive'")
-            _saw._check_options("continuous", self.q_floor_total_current, self.q_floor_transition,
-                                "axis" if self.q_floor_branch_freeze != "off" else None)
         v = self.pass_relaxation
         if v is not None and (isinstance(v, bool) or not (np.isfinite(float(v)) and 0.0 < float(v) < 1.0)):
             raise ValueError("pass_relaxation must be None (off) or a number strictly between 0 and 1")
-        if self.crash_times is not None and self.core_relaxation != "crash_times":
-            raise ValueError(f"crash_times are given but core_relaxation is {self.core_relaxation!r}: measured crash "
-                             "times are an opt-in treatment (core_relaxation='crash_times')")
 
     def as_dict(self):
         d = asdict(self)
@@ -461,7 +423,7 @@ class CurrentModelSettings:
 
 
 #: Model parameters and their defaults (the fit decides which are free).
-DEFAULT_PARAMS = dict(log_strength=None, f=0.37, s_bs=1.0, s_cd=1.0, s_pfast=1.0, s_temp=1.0, s_press=1.0,
+DEFAULT_PARAMS = dict(s_bs=1.0, s_cd=1.0, s_pfast=1.0, s_temp=1.0, s_press=1.0,
                       a_corr=(0.0, 0.0, 0.0), ip_rel=0.0)
 
 
@@ -871,16 +833,16 @@ def state_from_jdotb(lag, jdotb_ge, ip, n_cells):
     return CurrentState(rf, psi, psi_b, 0.0, dict(from_jdotb=True, enclosed_current_domain_edge=float(gam[-1] * c.F_f[-1])))
 
 
-def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
+def assemble(lag, kin, src, params, cfg, ip, state=None):
     """Profiles for one forward solve from the lagged geometry inputs ``lag``
     (:func:`evaluate_geometry`) and the parameters.
 
     The corrections are non-inductive sources ``sum_k a_k g_k`` of the diffusion solver.  Without
     ``state`` they enter the core treatment of ``cfg.core_relaxation`` (the ohmic part keeps Ip): with the
     default ``"q_floor"`` their steady response is added to the floored model state (module docstring), otherwise
-    they are sources of the steady state / periodic orbit.  With ``state``
+    they are sources of the steady state.  With ``state``
     (a :class:`.diffusion.CurrentState` on ``n_cells`` cells of the domain rho, the
-    time-dependent path) that state replaces the steady state / orbit.  A state that carries
+    time-dependent path) that state replaces the steady state.  A state that carries
     ``meta["correction_source"]`` was advanced with the corrections as an in-window source
     (module docstring): nothing is added, and the non-inductive profile uses those source amplitudes.
     Otherwise (earlier treatment, comparison option) the corrections are added as their
@@ -889,8 +851,7 @@ def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
     Returns a dict with the knots ``x`` (psi_N) and their ``rho_knots``, ``jphi`` [A/m^2] and the
     full-frame pressure ``p`` [Pa] on them, ``jphi_cmp`` on the fixed comparison grid ``rho_cmp``, the
     parts of <J.B> and the current fractions, the model q on rho (``q_model``), the sawtooth record,
-    the core-treatment record (``core``, :func:`core_record`), the diffusion ``state`` used, and ``orbit_z``
-    (continuation for the next orbit)."""
+    the core-treatment record (``core``, :func:`core_record`) and the diffusion ``state`` used."""
     t0 = time.perf_counter()
     p = full_params(params)
     geom, layer, c = lag["geom"], lag["layer"], lag["psi_n_edge"]
@@ -931,7 +892,6 @@ def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
     sig_l = _interp(ge, lag["sigma"], lx, log=True)
     rf = CurrentState.uniform_faces(cfg.n_cells)
     saw = dict(active=False)
-    orbit_z = None
     corr_form = None
     if state is not None:
         if state.psi.size != cfg.n_cells:
@@ -953,54 +913,7 @@ def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
         state = st_use
         saw.update(mode="supplied state (time-dependent path)")
         floor_rec = dict((state.meta or {}).get("core") or dict(core_relaxation="supplied state (no core record)"))
-    elif cfg.core_relaxation in SAWTOOTH_RELAXATIONS:
-        if p["log_strength"] is None:
-            raise ValueError(f"core_relaxation={cfg.core_relaxation!r} needs the sawtooth parameter log_strength")
-        lam = float(np.exp(p["log_strength"]))
-        rate = float(_saw.rate_from_strength(lam, p["f"]))
-        period = 1.0 / rate
-        if cfg.core_relaxation == "crash_times":
-            if cfg.crash_times is None:
-                raise ValueError("core_relaxation='crash_times' needs crash_times")
-            if cfg.window is None:
-                raise ValueError("crash_times need the measurement window")
-            sched = _saw.schedule_for_slice(cfg.crash_times, cfg.window, history=cfg.history,
-                                            record_start=cfg.crash_record_start)
-            sim = _saw.simulate_slice(sol, rf, sched, p["f"], dt=min(sched.mean_interval, period) / cfg.sawtooth_nsteps,
-                                      nsteps_orbit=cfg.sawtooth_nsteps, sheet_width=cfg.sawtooth_sheet_width,
-                                      orbit_z0=z0)
-            orb = sim["orbit"]
-            if not orb.converged:
-                raise ModelFailure(f"starting periodic orbit not converged (residual {orb.residual:.2e})")
-            tr = sim["trajectory"]
-            mpsi = tr.window_average(lambda s: s.psi, *cfg.window)
-            mpb = float(tr.window_average(lambda s: np.array([s.psi_boundary]), *cfg.window)[0])
-            state = CurrentState(rf, mpsi, mpb, cfg.window[1], dict(window_average=True))
-            saw.update(mode="measured crash times", n_crashes_window=sched.n_crashes_window,
-                       n_crashes_history=sched.n_crashes_history, mean_interval_s=sched.mean_interval)
-            orbit_z = orb.z
-        else:
-            orb = _saw.solve_periodic_orbit(sol, rf, p["f"], period, nsteps=cfg.sawtooth_nsteps,
-                                            sheet_width=cfg.sawtooth_sheet_width, z0=z0)
-            if not orb.converged:
-                raise ModelFailure(f"periodic orbit not converged (residual {orb.residual:.2e}, stepping "
-                                   f"{orb.residual_stepping:.2e}) at f = {p['f']}, period = {period:.4g} s")
-            state = orb.mean_state()
-            orbit_z = orb.z
-            saw.update(mode="periodic orbit, cycle average (phase unknown)")
-        cr = orb.crash
-        saw.update(active=bool(cr.active), strength_per_s=lam, log_strength=float(p["log_strength"]), f=float(p["f"]),
-                   rate_per_s=rate, period_s=period, q0_pre=float(cr.q0_pre) if cr.active else None,
-                   q0_post=float(cr.q0_post) if cr.active else None,
-                   rho_mix=float(cr.rho_mix) if cr.active else None, topology=cr.topology,
-                   orbit_residual=float(orb.residual), orbit_residual_stepping=float(orb.residual_stepping),
-                   n_newton=int(orb.n_newton), n_plain_cycles=int(orb.n_plain_cycles),
-                   orbit_wall_s=round(orb.wall_time, 4))
-        floor_rec = dict(core_relaxation=cfg.core_relaxation)
     else:
-        if p["log_strength"] is not None:
-            raise ValueError(f"log_strength is a parameter of the opt-in sawtooth treatments {SAWTOOTH_RELAXATIONS}; "
-                             f"core_relaxation is {cfg.core_relaxation!r}")
         if cfg.core_relaxation == "q_floor":
             # the time-averaged state: the MODEL's steady state (bootstrap + driven current) with the q floor FIRST,
             # then the corrections' steady response -- the steady state with them among the sources minus the one
@@ -1008,13 +921,7 @@ def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
             # act this is the steady state with the corrections among the sources, to the bit
             sol_m = build_solver(lag, jbs + jcd, ipv)
             st_m = sol_m.steady_state(rf)
-            if cfg.q_floor_form == "sharp":
-                st_f, floor_rec = _saw.floor_q(st_m, sol_m, cfg.q_floor)
-            elif (cfg.q_floor_total_current == "off" and cfg.q_floor_transition == "step" and
-                  cfg.q_floor_branch_freeze == "off"):
-                st_f, floor_rec, _ = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor)
-            else:
-                st_f, floor_rec = _floor_with_options(sol_m, rf, cfg)
+            st_f, floor_rec, _ = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor)
             state = st_f
             if any(a != 0.0 for a in p["a_corr"]):
                 st_c = sol.steady_state(rf)
@@ -1022,12 +929,11 @@ def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
                                      st_c.psi_boundary + (st_f.psi_boundary - st_m.psi_boundary), st_c.time,
                                      dict(st_c.meta, **({"q_floor": st_f.meta["q_floor"]} if "q_floor" in st_f.meta
                                                         else {})))
-            saw.update(mode=f"q floor, {cfg.q_floor_form} (time-averaged state; the corrections added after the floor)")
+            saw.update(mode="q floor, resistive (time-averaged state; the corrections added after the floor)")
         else:
             state = sol.steady_state(rf)
             floor_rec = dict(core_relaxation="none")
             saw.update(mode="none (steady state, q unconstrained)")
-    saw_params_used = str(saw.get("mode", "")).startswith(("periodic orbit", "measured crash times"))
     prof = sol.profiles(state)
     rate_layer = prof["v_loop_boundary"] / (2.0 * np.pi)
     # knots of this pass (from this pass's equilibrium) and the fixed comparison grid
@@ -1098,11 +1004,7 @@ def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
                profiles_rho=dict(rho=prof["rho_cells"] * rmap.rho_edge, jdotb=prof["jdotb"],
                                  **{f"jdotb_{kk}": v for kk, v in parts_c.items()}),
                li3_diffusion=float(prof["li3"]), outer_layer_current_A=float(prof["outer_layer_current"]),
-               sawtooth=saw, core=core, orbit_z=orbit_z, corrections=corr_shapes, state=state,
-               # the sawtooth parameters are read only by the opt-in treatments without a supplied state; elsewhere
-               # they are recorded as not used rather than as their opt-in defaults
-               params=(p if saw_params_used else dict(p, log_strength=None, f=None)),
-               params_not_used=None if saw_params_used else ["log_strength", "f"],
+               sawtooth=saw, core=core, corrections=corr_shapes, state=state, params=p,
                correction_form=(corr_form if state is not None and corr_form is not None else
                                 ("source of the steady state / periodic orbit" if corr_shapes else None)),
                p_sep=float(pk[-1]), pax=float(pk[0] - pk[-1]), wall_s=round(time.perf_counter() - t0, 4),
@@ -1114,59 +1016,17 @@ def assemble(lag, kin, src, params, cfg, ip, z0=None, state=None):
     return out
 
 
-def _floor_with_options(sol_m, rf, cfg):
-    """The resistive floor with its non-default options (:class:`CurrentModelSettings` ``q_floor_total_current``,
-    ``q_floor_transition``, ``q_floor_branch_freeze``).  The frozen branch: inside a fit (an open freeze,
-    :func:`open_branch_freeze`), the first assembly's branch is taken for every later assembly of that fit; outside a
-    fit nothing is frozen (recorded).  The frozen branch is the state of the open freeze (the holder), filled by the
-    floor itself (``branch_holder``), never read from a record.  Limits (module docstring of :mod:`.sawtooth`,
-    "Non-default options"): a frozen "no action" branch (``"off_axis"``, ``"none"``) switches the floor off for the
-    rest of the fit, even where the plain axis q falls below the floor; only the branch is frozen, not the radius."""
-    kw = dict(total_current=cfg.q_floor_total_current, transition=cfg.q_floor_transition)
-    hold = _BRANCH_FREEZE.get() if cfg.q_floor_branch_freeze != "off" else None
-    used = {}
-    if hold is not None and hold.get("branch") is not None:
-        kw["branch"] = hold["branch"]
-    st_f, rec, _ = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor, branch_holder=used, **kw)
-    if cfg.q_floor_branch_freeze != "off":
-        if hold is None:
-            rec["branch_freeze"] = "no open freeze (not inside a fit): the plain state's branch"
-        elif hold.get("branch") is None:
-            hold["branch"] = used.get("branch")
-            rec["branch_freeze"] = "first assembly of the fit: its branch is frozen for the rest of the fit"
-        else:
-            rec["branch_freeze"] = "branch frozen at the fit's first assembly"
-    return st_f, rec
-
-
-#: The frozen branch of the q floor within one fit (diagnostic option ``q_floor_branch_freeze="first_assembly"``):
-#: a dict holding the first assembly's branch, opened by :func:`.fit.reconstruct` per fit, or None.
-_BRANCH_FREEZE = contextvars.ContextVar("kinetic_floor_branch_freeze", default=None)
-
-
-def open_branch_freeze():
-    """Open a branch freeze for one fit; returns ``(holder, token)``; close it with :func:`close_branch_freeze`."""
-    hold = dict(branch=None)
-    return hold, _BRANCH_FREEZE.set(hold)
-
-
-def close_branch_freeze(token):
-    _BRANCH_FREEZE.reset(token)
-
-
 def core_record(floor_rec, cfg, q_model, rho_tor, rho_edge):
     """The core-treatment record of an assembly (``assembly["core"]``; a record only): the treatment, ``q_floor``,
-    its form, whether the floor acted, the floor (flattening) radius in rho_tor,norm (``rho_floor``;
+    whether the floor acted, the floor (flattening) radius in rho_tor,norm (``rho_floor``;
     ``rho_floor_domain`` on the diffusion domain's rho), every crossing of the floor by the model q before the floor
     (``rho_floor_crossings``, inner and outer), q_min before the floor (from
-    :func:`.sawtooth.resistive_floor_steady` or :func:`.sawtooth.floor_q`), and the minimum and the
+    :func:`.sawtooth.resistive_floor_steady`), and the minimum and the
     axis value of the scored model q (after the corrections) with their differences from the floor (negative where the
     corrections pull q below it)."""
     rec = dict(floor_rec or {})
     rec.setdefault("core_relaxation", cfg.core_relaxation)
     rec.setdefault("q_floor", float(cfg.q_floor) if rec["core_relaxation"] == "q_floor" else None)
-    if rec["core_relaxation"] == "q_floor":
-        rec.setdefault("q_floor_form", cfg.q_floor_form)
     if "rho_floor" in rec and "rho_floor_domain" not in rec:
         # the floor works on the diffusion domain's rho (0..1 at the domain edge): rho_tor,norm = rho * rho_edge
         rec["rho_floor_domain"] = rec["rho_floor"]
@@ -1258,8 +1118,7 @@ def floor_effect_record(core, q_check=None, q_equilibrium=None, q_traced_innermo
     rb_reason = (None if rb_valid else ("no q check" if q_check is None else
                                         "no model axis q" if q_ma is None else
                                         f"q check not passed ({(q_check or {}).get('max_rel', (q_check or {}).get('reason'))})"))
-    out = dict(q_floor=core.get("q_floor"), q_floor_form=core.get("q_floor_form"),
-               floor_rule=core.get("floor_rule"), floor_branch=core.get("floor_branch"),
+    out = dict(q_floor=core.get("q_floor"), floor_rule=core.get("floor_rule"), floor_branch=core.get("floor_branch"),
                acted=core.get("acted"), q_floor_met=core.get("q_floor_met"),
                rho_floor=core.get("rho_floor"), rho_floor_inner=core.get("rho_floor_inner"),
                q_axis_model_readback=q_ma, q_axis_model_readback_valid=bool(rb_valid),
@@ -1462,20 +1321,18 @@ def correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how):
                 note="recording only: the reporting level is not an acceptance criterion")
 
 
-def steady_correction_effect(lag, asm, kin, src, cfg, prior_sigmas, z0=None):
-    """:func:`correction_core_effect` of a single-slice result (corrections in the steady state / periodic orbit):
-    the current model re-evaluated on the result's geometry with the amplitudes set to zero (the core treatment the
-    result used: the q-floor state, the steady state, or the opt-in periodic orbit or measured-crash run from the
-    orbit continuation ``z0``).  A
-    re-evaluation that fails is recorded with its reason."""
-    how = ("steady re-evaluation: the current model (the core treatment the fit used: the q-floor state, the plain "
-           "steady state or an opt-in sawtooth state) re-evaluated on the fitted equilibrium's geometry with the "
+def steady_correction_effect(lag, asm, kin, src, cfg, prior_sigmas):
+    """:func:`correction_core_effect` of a single-slice result (corrections in the steady state): the current model
+    re-evaluated on the result's geometry with the amplitudes set to zero (the core treatment the result used: the
+    q-floor state or the steady state).  A re-evaluation that fails is recorded with its reason."""
+    how = ("steady re-evaluation: the current model (the core treatment the fit used: the q-floor state or the plain "
+           "steady state) re-evaluated on the fitted equilibrium's geometry with the "
            "correction amplitudes set to zero; no new equilibrium solve")
     p = full_params(asm["params"])
     if not any(a != 0.0 for a in p["a_corr"]):
         return correction_core_effect(lag, asm, asm, cfg, prior_sigmas, how + " (all amplitudes are zero)")
     try:
-        asm0 = assemble(lag, kin, src, zero_corrections(p), cfg, asm["ip"], z0=z0)
+        asm0 = assemble(lag, kin, src, zero_corrections(p), cfg, asm["ip"])
     except (ModelFailure, ValueError, RuntimeError) as exc:
         return dict(computed=False, how=how, reason=f"{type(exc).__name__}: {exc}"[:300],
                     amplitudes=list(p["a_corr"]), prior_sigmas=list(prior_sigmas))
@@ -1562,12 +1419,12 @@ def _knot_input(asm, x_in_cmp):
     return asm["jphi"] + PchipInterpolator(asm["rho_cmp"], d)(np.clip(asm["rho_knots"], 0.0, 1.0))
 
 
-def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, z0=None, label="consistent",
+def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="consistent",
                      initial_profiles=None, state_fn=None, start_geometry=None):
     """Iterate model evaluation and forward solve to full consistency (module docstring).
 
     ``fm`` is a :class:`.forward.ForwardModel`; ``start`` an optional snapshot (or psi array) to
-    start from (default: the solver's current state); ``z0`` an orbit continuation vector.
+    start from (default: the solver's current state).
     The kinetic inputs are taken at the temperature factor of ``params`` (:func:`kinetics_at`).
     ``initial_profiles`` = ``(x, jphi, p)``: for the FIRST solve of a case, whose starting psi is
     only an initial guess (no solved equilibrium to evaluate the model on yet), one forward solve
@@ -1640,12 +1497,11 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, z0=None, la
             else:
                 lag_k = evaluate_geometry(fm.gs, kin, cfg)
             st_k = call_state_fn(state_fn, lag_k, params) if state_fn is not None else None
-            asm_k = assemble(lag_k, kin, src, params, cfg, ipv, z0=z0, state=st_k)
+            asm_k = assemble(lag_k, kin, src, params, cfg, ipv, state=st_k)
         except (ModelFailure, ValueError, RuntimeError) as exc:
             return ConsistentResult(False, "model_failure", k, asm, lag, res,
                                     dict(passes=passes, reason=f"{type(exc).__name__}: {exc}", q_check=qrec, **_opts()),
                                     round(time.perf_counter() - t0, 3))
-        z0 = asm_k["orbit_z"]
         rec = dict(k=k, geometry_wall_s=lag_k["wall_s"], assembly_wall_s=asm_k["wall_s"],
                    fractions=asm_k["fractions"], sawtooth_active=asm_k["sawtooth"].get("active"),
                    n_knots=asm_k["knots"].get("n"))
@@ -1747,7 +1603,7 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, z0=None, la
                             round(time.perf_counter() - t0, 3))
 
 
-def lagged_solve(fm, lag, kin, src, params, cfg, ip=None, start=None, z0=None, label="column", state=None):
+def lagged_solve(fm, lag, kin, src, params, cfg, ip=None, start=None, label="column", state=None):
     """One forward solve with the geometry-dependent inputs lagged from ``lag``.  Returns
     ``(SolveResult or None, assembly or None, reason)``.  The kinetic inputs are taken at the temperature factor of
     ``params`` (:func:`kinetics_at`): the pressure follows it, the lagged conductivity and bootstrap do not."""
@@ -1756,7 +1612,7 @@ def lagged_solve(fm, lag, kin, src, params, cfg, ip=None, start=None, z0=None, l
     if start is not None:
         fm.restore(start)
     try:
-        asm = assemble(lag, kin, src, params, cfg, ipv, z0=z0, state=state)
+        asm = assemble(lag, kin, src, params, cfg, ipv, state=state)
     except (ModelFailure, ValueError, RuntimeError) as exc:
         return None, None, f"{type(exc).__name__}: {exc}"
     res = fm.solve((asm["x"], asm["jphi"]), (asm["x"], asm["p"]), ipv, init="keep", label=label)
