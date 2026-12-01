@@ -121,11 +121,11 @@ def create_prof_file(self, filename, profile_dict, name):
         fid.write("\n".join(file_lines))
 
 
-## Bootstrap options and their defaults (as in the Fortran `boot_ops` type); value types set the conversions
 ## Geometry keys of @ref TokaMaker.TokaMaker_equilibrium.eval_bootstrap "eval_bootstrap", in the order of the
 ## wrapper's `geom` rows
 _EVAL_BOOT_GEOM_KEYS = ('eps', 'R_geo', 'q', '<R>', '<1/R>', '<1/R^2>', '<|B|>', '<|B|^2>')
 
+## Bootstrap options and their defaults (as in the Fortran `boot_ops` type); value types set the conversions
 _BOOT_OPS_DEFAULTS = {
     'isolate_edge_jbs': False,
     'scale_jbs': 1.0,
@@ -3424,7 +3424,8 @@ class TokaMaker_equilibrium():
         the two are equal after a bootstrap solve. It comes from the equilibrium's pressure, while `<j.B>` comes
         from the given kinetic profiles: with profiles inconsistent with the equilibrium the result mixes the two.
         A `ValueError` is raised before the evaluation if an input is not finite, or if on the nodes that are used
-        (all but a point on the LCFS) `te`, `ti`, `ne` or `ni` is not positive, `Zeff < 1` or `nimp < 0`.
+        (all but a point on the LCFS) `te`, `ti`, `ne` or `ni` is not positive, `ni > ne`, `Zeff < 1` or `nimp < 0`.
+        Main ions are hydrogen isotopes (charge 1); other main-ion species are not supported.
 
         @param psi Normalized poloidal flux \f$\hat{\psi}\f$ of the flux surfaces (finite, strictly increasing, in
           [0,1], at least 3 points strictly between the axis and the LCFS)
@@ -3491,6 +3492,9 @@ class TokaMaker_equilibrium():
             if numpy.any((vals <= low) if strict else (vals < low)):
                 raise ValueError(f"{name} must be {'>' if strict else '>='} {low:g} on the nodes used (all but a point"
                                  f" on the LCFS); its minimum there is {vals.min():.6g}")
+        # Main ions of charge 1: quasineutrality needs n_i <= n_e
+        if numpy.any(profs['ni'][used] > profs['ne'][used]):
+            raise ValueError("ni must not exceed ne on the nodes used (main ions of charge 1)")
         profs = [profs[name] for name in ('te', 'ti', 'ne', 'ni', 'Zeff', 'nimp')]
         out = numpy.zeros((6, n), dtype=numpy.float64)
         geom = numpy.zeros((8, n), dtype=numpy.float64)

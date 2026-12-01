@@ -574,7 +574,7 @@ def find_optimal_scale(mygs, psi_N, pressure, ffp_prof, pp_prof, jphi_ind,
 
 def calculate_ln_lambda(Te, Ti, ne, ni, Zeff=1.0,
                         electron_lnLambda_model='sauter',
-                        ion_lnLambda_model='unity'):
+                        ion_lnLambda_model='unity', floor=10.0):
     r'''! Calculate Coulomb logarithm for electrons and ions
 
     @param Te Electron temperature profile \f$T_e\f$ [eV]
@@ -584,6 +584,8 @@ def calculate_ln_lambda(Te, Ti, ne, ni, Zeff=1.0,
     @param Zeff Effective charge \f$Z_{eff}\f$
     @param electron_lnLambda_model Model for electron Coulomb log ('sauter', 'NRL')
     @param ion_lnLambda_model Model for ion Coulomb log ('unity', 'Zavg')
+    @param floor Lower bound of both logarithms (`None` for none: Sauter 1999 eqs. 18d-18e as published, the
+    solvers' `ln_lambda_model` = 2)
     @result Tuple (\f$\ln\Lambda_e\f$, \f$\ln\Lambda_{ii}\f$)
     '''
     if electron_lnLambda_model == 'NRL':
@@ -599,8 +601,9 @@ def calculate_ln_lambda(Te, Ti, ne, ni, Zeff=1.0,
         Z_lnLam = 1.0
     ln_lambda_ii = 30.0 - numpy.log(Z_lnLam**3 * numpy.sqrt(ni) / Ti**1.5)
 
-    ln_lambda_e = numpy.maximum(ln_lambda_e, 10.0)
-    ln_lambda_ii = numpy.maximum(ln_lambda_ii, 10.0)
+    if floor is not None:
+        ln_lambda_e = numpy.maximum(ln_lambda_e, floor)
+        ln_lambda_ii = numpy.maximum(ln_lambda_ii, floor)
     return ln_lambda_e, ln_lambda_ii
 
 
@@ -608,8 +611,8 @@ def sauter_coefficients(fT, nu_e_star, nu_i_star, Zeff):
     r'''! Bootstrap coefficients of Sauter et al., Phys. Plasmas 6, 2834 (1999), eqs. 14-17, with the + sign of
     the \f$0.315\,\nu_{i*}^2 f_t^6\f$ term of \f$\alpha\f$ (eq. 17b) of the Erratum, Phys. Plasmas 9, 5140 (2002)
 
-    \f$Z = Z_{eff}\f$ in every coefficient, as the erratum states for these fits. Used by @ref redl_bootstrap with
-    `coefficient_model='sauter'`, whose `'jboot1'` assembly has the erratum's \f$(1-R_{pe})/R_{pe}\f$ factor in the
+    \f$Z = Z_{eff}\f$ in every coefficient (the charge of these fits; Sauter 1999, eqs. 14-17). Used by @ref redl_bootstrap with
+    `coefficient_model='sauter'`, whose `'jboot1'` assembly has the \f$(1-R_{pe})/R_{pe}\f$ factor in the
     ion-temperature term; the erratum's main-ion charge in \f$\nu_{i*}\f$ and \f$\ln\Lambda_{ii}\f$ (eqs. 18c, 18e)
     is up to the caller (in @ref redl_bootstrap `ion_collisionality_model='unity'`; in the solver
     `ion_charge_model` = 2).
@@ -1046,7 +1049,7 @@ def solve_with_bootstrap(mygs,
       with `saw_q_s` > 0 the sawtooth reset current is added to it (internal Fortran solver only)
     @param kwargs Further TokaMaker.solve_bootstrap options (internal Fortran solver only, except `bs_model`,
       `ln_lambda_model` and `ion_charge_model`, which act on the Python solve as on the internal one; not with
-      `use_OMFIT_sauter`; with `ln_lambda_model` = 2 the Python solve keeps the floor of 10 of @ref calculate_ln_lambda)
+      `use_OMFIT_sauter`; `imp_pressure` is not supported by the Python solve)
     @result Dictionary of TokaMaker \f$j_\phi = \langle j_\phi \rangle\f$ profiles [A/m$^2$] (see
       doc_tokamaker_current_conventions) on `'psi_n'`: `'jphi_total'`, `'jphi_bs_raw'` (field-aligned, before
       isolation/scaling), `'jphi_pd_raw'` (p'G), `'jphi_bs'`, `'jphi_pd'` (= `'jphi_pd_raw'`) and `'jphi_ind'` (the last
@@ -1125,6 +1128,8 @@ def solve_with_bootstrap(mygs,
             raise NotImplementedError("p_fixed is only supported by the internal Fortran solver (use_python_solve=False)")
         if jphi_saw is not None or kwargs.get('saw_q_s'):
             raise NotImplementedError("jphi_saw / saw_q_s are only supported by the internal Fortran solver (use_python_solve=False)")
+        if kwargs.get('imp_pressure'):
+            raise NotImplementedError("imp_pressure is only supported by the internal Fortran solver (use_python_solve=False)")
         # The three model options act on this solve too: bs_model (coefficients), ln_lambda_model (Coulomb
         # logarithms) and ion_charge_model (ion charge in nu_i* and ln Lambda_ii)
         def _model_option(name, meanings):
@@ -1261,10 +1266,11 @@ def solve_with_bootstrap(mygs,
                     Te, Ti, ne, ni, Zeff,
                     electron_lnLambda_model='sauter' if ln_lambda_model == 2 else 'NRL',
                     ion_lnLambda_model='unity' if ion_charge_model == 2 else 'Zavg',
+                    floor=None if ln_lambda_model == 2 else 10.0,
                 )
 
                 # Ion collisionality: Koh multi-species formula (ion_charge_model = 1) or main-ion charge (2)
-                Zdom = 1.0  # deuterium
+                Zdom = 1.0  # main-ion charge: hydrogen isotopes only
                 Zavg = ne / ni
                 Zion = (Zdom**2 * Zavg * Zeff)**0.25
                 if ion_charge_model == 2:
