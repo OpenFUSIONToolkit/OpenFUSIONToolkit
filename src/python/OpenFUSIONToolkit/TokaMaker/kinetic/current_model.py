@@ -18,7 +18,7 @@ Physics (all in Python, iterated with the geometry):
 * (2): :class:`.diffusion.CurrentDiffusion` in steady-state mode on the geometry of the
   CURRENT equilibrium (:func:`.geometry.from_tokamaker`), domain to psi_N = 0.995 with the
   lumped outer layer; ``sigma_neo`` from :func:`.conductivity.neoclassical_conductivity`
-  (Redl 2021 by default) on the kinetic profiles.  The core treatment is
+  (Redl 2021) on the kinetic profiles.  The core treatment is
   :attr:`CurrentModelSettings.core_relaxation` (:data:`CORE_RELAXATIONS`):
 
   - ``"q_floor"`` (default): the time-averaged state.  The steady state of the MODEL sources
@@ -358,7 +358,6 @@ class CurrentModelSettings:
     n_cmp: int = 129                         # pass-consistency comparison grid: points uniform in rho
     fsa_pad_axis: float = 1.0e-3
     fsa_pad_edge: float = 5.0e-5
-    conductivity_model: str = "redl2021"
     ln_lambda_model: str = "sauter"          # for sigma_neo (conductivity module default)
     ion_collisionality: str = "spike"        # for the bootstrap (.bootstrap; the solver's ion_charge_model 1)
     bootstrap_ln_lambda_model: str = "sauter"   # bootstrap Coulomb logarithms: "sauter" (S99 18d-e) or "nrl" (earlier)
@@ -517,8 +516,7 @@ def evaluate_geometry(gs, kin, cfg):
     except Exception:  # noqa: BLE001
         phys["q_axis"] = float("nan")
     sig, sparts = neoclassical_conductivity(k["ne"], k["te"], k["zeff"], phys["ft"], phys["q"], phys["r_geo"],
-                                            phys["eps"], model=cfg.conductivity_model,
-                                            ln_lambda_model=cfg.ln_lambda_model)
+                                            phys["eps"], ln_lambda_model=cfg.ln_lambda_model)
     return dict(geom=geom, layer=layer, psi_n_edge=c, to_rho=to_rho, to_psin=to_psin, rho_map=rmap, phys=phys,
                 dpsi=dpsi, sigma=np.asarray(sig, float), jbs=np.asarray(jbs, float), kin=k,
                 kinetics_coordinate=getattr(kin, "coordinate", "psi_n"),
