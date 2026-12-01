@@ -872,6 +872,79 @@ def test_significance_rule_keeps_nothing_without_the_hat_matrix_trace(monkeypatc
     assert out.chi2["dof_anchor_boundary"] == 0.0
 
 
+# ------------------------------------------------------------------ geometry of a move (ray by default, or normal)
+class FakeFMNormal(FakeFMSig):
+    """The significance mock with the "normal" move: its rms move is half the ray mock's (points capped), its
+    tension is the ray mock's; the X-point zone and the drop are recorded."""
+
+    def __init__(self, scale, **kw):
+        super().__init__(scale, **kw)
+        self.calls = []
+        self.drops = []
+
+    def move_anchor_target_normal(self, fraction, **kw):
+        self.calls.append(kw)
+        t = self.tension(self.target)
+        self.target += 1
+        self.moves += 1
+        return dict(fraction=fraction, geometry="normal", move_rms_mm=0.5e3 * fraction * t, move_max_mm=1e3 * t,
+                    tension_rms_mm=1e3 * t)
+
+    def anchor_tension_normal(self, window_m, xpoint_points="move", radius_m=0.05):
+        return self.tension(self.target), self.tension(self.target)
+
+    def anchor_xpoint_zone(self, radius_m, xs=None, pn=None):
+        return np.zeros(len(self.reference_boundary), bool), None, dict(radius_mm=1e3 * radius_m)
+
+    def set_anchor_drop(self, mask):
+        self.drops.append(mask)
+        return dict(dropped=mask is not None)
+
+
+def test_the_fit_moves_by_the_chosen_geometry_and_the_keep_rule_is_unchanged(monkeypatch):
+    """Under "normal" the loop calls the normal move with the settings, and the significance rule reads the tension
+    the move states (not its rms over the fraction): the same moves are kept as with the ray mock of the same
+    tension, with the same k and dof; the first move not kept still ends the sequence."""
+    scale = [1.0, 0.5, 0.45, 0.44, 0.435]
+    fr = FakeFMSig(scale)
+    _install_sig(monkeypatch, fr)
+    ray = _sig_fit(fr, anchor_follow_max_steps=4)
+    fm = FakeFMNormal(scale)
+    _install_sig(monkeypatch, fm)
+    out = _sig_fit(fm, anchor_follow_max_steps=4, anchor_move_geometry="normal", anchor_normal_window_mm=40.0,
+                   anchor_move_cap_mm=15.0)
+    assert fm.calls[0] == dict(window_m=0.04, cap_factor=3.0, cap_m=0.015, xpoint_points="move", radius_m=0.05)
+    a, b = ray.record["anchor_follow"], out.record["anchor_follow"]
+    assert [x["kept"] for x in b["steps"]] == [x["kept"] for x in a["steps"]] == [True, True, False]
+    for x, y in zip(a["steps"][1:], b["steps"][1:]):
+        assert y["tension_before_mm"] == pytest.approx(x["tension_before_mm"], rel=1e-12)
+        assert y["k_eff"] == pytest.approx(x["k_eff"], rel=1e-12)
+    assert out.chi2["dof"] == pytest.approx(ray.chi2["dof"], rel=1e-12)
+    assert b["geometry"]["name"] == "normal" and "geometry" not in a
+    assert out.record["settings"]["anchor_move_geometry"] == "normal"
+    assert ray.record["settings"]["anchor_move_geometry"] == "ray"
+    assert "anchor_xpoint_drop" not in out.record and fm.drops == []
+
+
+def test_drop_removes_the_rows_before_the_first_fit_and_a_later_fit_gets_them_back(monkeypatch):
+    fm = FakeFMNormal([1.0, 0.5, 0.45])
+    _install_sig(monkeypatch, fm)
+    out = _sig_fit(fm, anchor_follow_max_steps=2, anchor_move_geometry="normal", anchor_xpoint_points="drop")
+    assert len(fm.drops) == 1 and fm.drops[0] is not None and out.record["anchor_xpoint_drop"]["dropped"]
+    assert "the whole fit" in out.record["anchor_xpoint_drop"]["rule"]
+    assert fm.calls[0]["xpoint_points"] == "drop"
+    fm._anchor_drop = np.zeros(3, bool)                              # left by the fit above (the real model's flag)
+    _sig_fit(fm, anchor_follow_max_steps=1, anchor_move_geometry="normal")
+    assert fm.drops[-1] is None
+
+
+def test_the_default_fit_never_calls_the_normal_move(monkeypatch):
+    fm = FakeFMNormal([1.0, 0.5, 0.7])
+    _install_sig(monkeypatch, fm)
+    out = _sig_fit(fm, anchor_follow_max_steps=2)
+    assert fm.calls == [] and fm.drops == [] and out.record["anchor_follow"]["n_moves_kept"] >= 1
+
+
 # ------------------------------------------------------------------ final Jacobian of the returned fit only (option)
 def _install_final_fail(monkeypatch, fm, final_fail_targets=()):
     """:func:`_install_anchor` with every column solve of a final Jacobian failing at the given targets."""

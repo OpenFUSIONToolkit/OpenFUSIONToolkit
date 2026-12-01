@@ -106,9 +106,13 @@ and the fall of the fitted groups' \f$ \chi^2 \f$ exceeds both the measured \f$ 
 move releases to the data (`anchor_keep_rule='significance'`, level `anchor_keep_alpha` = 0.05); the kept moves'
 \f$ k \f$ is subtracted from the reported degrees of freedom (`chi2['dof_anchor_boundary']`), and the covariance does
 not include the target's dependence on the parameters (stated in the record). `anchor_keep_rule='any_decrease'`
-keeps a move on any fall of that \f$ \chi^2 \f$. The anchor weight never changes, the supplied outline stays the
-reference of every boundary record, and every step is in the record (`anchor_follow`). `FitSettings(anchor_follow=
-False)` gives the fit of the supplied outline alone. By default the final covariance Jacobian is computed only for
+keeps a move on any fall of that \f$ \chi^2 \f$. By default each point moves along the ray from the solved magnetic
+axis (`anchor_move_geometry='ray'`); `'normal'` moves it along the target's local outward normal to a crossing on the
+plasma side of the X-points within a window, caps each point's move, and treats the points near an active X-point
+as set by `anchor_xpoint_points` (`'move'`, `'hold'` at the outline, or `'drop'` their isoflux rows, with the
+remaining rows' weight raised so that the anchor's total weight is unchanged). The anchor's total weight never
+changes, the supplied outline stays the reference of every boundary record, and every step is in the record
+(`anchor_follow`). `FitSettings(anchor_follow=False)` gives the fit of the supplied outline alone. By default the final covariance Jacobian is computed only for
 the fit that is returned (`anchor_follow_defer_final_jacobian`, a run-time option); the returned fit is the same as
 without it except when an earlier kept fit's final Jacobian would fail while a later one succeeds, which the record
 states.

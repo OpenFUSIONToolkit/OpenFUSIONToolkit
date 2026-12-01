@@ -287,6 +287,18 @@ class FitSettings:
     # level anchor_keep_alpha; the boundary's freedom counted in dof) or "any_decrease" (any fall of chi2['data'])
     anchor_keep_rule: str = "significance"
     anchor_keep_alpha: float = 0.05
+    # geometry of a move of the anchor target (:func:`reconstruct`, "Geometry of a move"): "ray" (default: the fraction
+    # of the way to the first psi_N = 1 along the ray from the solved axis) or "normal" (along the target polygon's
+    # local outward normal within +-anchor_normal_window_mm, plasma side of the X-point half-planes only, each point's
+    # move capped at min(anchor_move_cap_factor x the step's median move, anchor_move_cap_mm); a point without an
+    # admissible crossing or over the cap stays this step, recorded); points within anchor_xpoint_radius_mm of an
+    # active X-point: anchor_xpoint_points = "move" | "hold" | "drop" ("hold" and "drop" with "normal" only)
+    anchor_move_geometry: str = "ray"
+    anchor_normal_window_mm: float = 50.0
+    anchor_move_cap_factor: float = 3.0
+    anchor_move_cap_mm: float = 20.0
+    anchor_xpoint_points: str = "move"
+    anchor_xpoint_radius_mm: float = 50.0
 
     def __post_init__(self):
         for what, given in (("priors", self.priors), ("bounds", self.bounds), ("max_step", self.max_step)):
@@ -321,6 +333,16 @@ class FitSettings:
             raise ValueError(f"anchor_keep_rule must be one of {ANCHOR_KEEP_RULES}")
         if not 0.0 < float(self.anchor_keep_alpha) < 1.0:
             raise ValueError("anchor_keep_alpha must be in (0, 1)")
+        if self.anchor_move_geometry not in ANCHOR_MOVE_GEOMETRIES:
+            raise ValueError(f"anchor_move_geometry must be one of {ANCHOR_MOVE_GEOMETRIES}")
+        if self.anchor_xpoint_points not in ANCHOR_XPOINT_MODES:
+            raise ValueError(f"anchor_xpoint_points must be one of {ANCHOR_XPOINT_MODES}")
+        if self.anchor_xpoint_points != "move" and self.anchor_move_geometry != "normal":
+            raise ValueError("anchor_xpoint_points 'hold' / 'drop' act under anchor_move_geometry='normal' only")
+        for n in ("anchor_normal_window_mm", "anchor_move_cap_factor", "anchor_move_cap_mm", "anchor_xpoint_radius_mm"):
+            v = getattr(self, n)
+            if isinstance(v, bool) or not np.isfinite(float(v)) or float(v) <= 0.0:
+                raise ValueError(f"{n} must be a positive number")
 
     def as_dict(self):
         return asdict(self)
@@ -640,6 +662,14 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     ``"any_decrease"`` keeps a move on any fall of ``chi2["data"]``; the boundary's freedom is then not counted in
     dof.
 
+    Geometry of a move (``settings.anchor_move_geometry``): ``"ray"`` (default) is the move above, along the ray from
+    the solved axis to the first psi_N = 1 (near an X-point that ray can pass through the private-flux region, where
+    psi_N < 1 too, and find psi_N = 1 far beyond the divertor).  ``"normal"`` (:data:`ANCHOR_NORMAL_GEOMETRY`,
+    :meth:`.forward.ForwardModel.move_anchor_target_normal`) moves each point along the target's local outward normal
+    to the admissible crossing within a window, caps each point's move and records every point that does not move;
+    ``settings.anchor_xpoint_points`` treats the points near an active X-point (``"move"``, ``"hold"``, ``"drop"``).
+    The keep rules and "the first move not kept ends the sequence" are the same under both geometries.
+
     Final Jacobian of the returned fit only (``settings.anchor_follow_defer_final_jacobian``, a run-time option ON by
     default).  By default every fit of the moving target ends with its covariance Jacobian
     (a fresh one where the final Gauss-Newton step moved the center), also the fits that are not returned.  With the
@@ -795,15 +825,38 @@ def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_prof
     """The body of :func:`reconstruct` for one set of kinetic inputs."""
     st = settings or FitSettings()
     kw = dict(label=label, speed=speed)
+    drop = _apply_anchor_drop(fm, st)
     if not st.anchor_follow:
-        return _reconstruct_checked(fm, kin, src, cfg, settings=settings, params0=params0, start=start,
-                                    initial_profiles=initial_profiles, **kw)
-    base = replace(st, anchor_follow=False, anchor_follow_defer_final_jacobian=False)
-    # the moves of the anchor target and everything else between the fits run under the fit's own speed options (the
-    # default SpeedSettings() when none is given), as the fits do: the same values bit for bit, the indexed
-    # point location instead of the plain scan in the boundary crossings
-    with _speed.speed_scope(_speed.effective(speed)):
-        return _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed)
+        fr = _reconstruct_checked(fm, kin, src, cfg, settings=settings, params0=params0, start=start,
+                                  initial_profiles=initial_profiles, **kw)
+    else:
+        base = replace(st, anchor_follow=False, anchor_follow_defer_final_jacobian=False)
+        # the moves of the anchor target and everything else between the fits run under the fit's own speed options
+        # (the default SpeedSettings() when none is given), as the fits do: the same values bit for bit, the indexed
+        # point location instead of the plain scan in the boundary crossings
+        with _speed.speed_scope(_speed.effective(speed)):
+            fr = _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed)
+    if drop is not None and isinstance(getattr(fr, "record", None), dict):
+        fr.record["anchor_xpoint_drop"] = drop
+    return fr
+
+
+def _apply_anchor_drop(fm, st):
+    """``FitSettings.anchor_xpoint_points = "drop"``: the isoflux rows of the anchor-target points within
+    ``anchor_xpoint_radius_mm`` of a reference X-point are removed for the whole fit
+    (:meth:`.forward.ForwardModel.set_anchor_drop`, which states the weight normalization); the solved X-points are
+    not known before the fit, so the dropped set is that of the reference X-points.  A forward model left with dropped
+    rows by an earlier fit gets them back otherwise.  Returns the record, or None when nothing is dropped."""
+    if st.anchor_xpoint_points == "drop":
+        zone, _vert, zrec = fm.anchor_xpoint_zone(1e-3 * float(st.anchor_xpoint_radius_mm), xs=np.zeros((0, 2)),
+                                                  pn=np.zeros(0))
+        r = fm.set_anchor_drop(zone)
+        r.update(zone=zrec, rule="the isoflux rows of the anchor-target points within the radius of a reference X-point "
+                                 "are removed for the whole fit (FitSettings.anchor_xpoint_points='drop')")
+        return r
+    if getattr(fm, "_anchor_drop", None) is not None:
+        fm.set_anchor_drop(None)
+    return None
 
 
 #: Fit statuses that count as converged for the moving anchor target.
@@ -811,6 +864,23 @@ CONVERGED_STATUSES = ("converged", "converged_within_noise")
 
 #: Keep rules of a move of the anchor target (``FitSettings.anchor_keep_rule``).
 ANCHOR_KEEP_RULES = ("any_decrease", "significance")
+
+#: Geometries of a move of the anchor target (``FitSettings.anchor_move_geometry``).
+ANCHOR_MOVE_GEOMETRIES = ("ray", "normal")
+#: Treatments of the anchor-target points near an X-point (``FitSettings.anchor_xpoint_points``).
+ANCHOR_XPOINT_MODES = ("move", "hold", "drop")      # = forward.ANCHOR_XPOINT_MODES (tested)
+
+#: Statement of the "normal" move geometry (recorded in ``record["anchor_follow"]["geometry"]``).
+ANCHOR_NORMAL_GEOMETRY = (
+    "each anchor-target point moves the fraction of the way to the solved boundary along the target polygon's local "
+    "outward normal: the admissible psi_N = 1 crossing nearest the point within +-window (plasma side of every solved "
+    "X-point's half-plane, (p - x).(o - x) > 0); a point without an admissible crossing, an X-point vertex (normal "
+    "undefined) or a point whose move exceeds min(cap_factor x the step's median attempted move, cap) does not move "
+    "this step and is recorded; points within the radius of an active X-point (solved, abs(psi_N - 1) <= "
+    "forward.ANCHOR_ACTIVE_XPOINT_PSIN, or reference) move ('move'), stay at the reference ('hold') or carry no isoflux "
+    "row for the whole fit ('drop', the reference X-points' zone; per-row weight x sqrt(n_rows_all / n_rows_kept), "
+    "the sum of squared row weights unchanged); the anchor tension of the significance rule is measured along the "
+    "same normals (0 at points without an admissible crossing, X-point vertices and dropped points)")
 
 #: Statement of the "significance" keep rule (recorded in ``record["anchor_follow"]["rule"]``).
 ANCHOR_SIGNIFICANCE_RULE = (
@@ -839,16 +909,21 @@ def _chi2_quantile(p, k):
     return float(_chi2.ppf(p, k))
 
 
-def _anchor_tension(fm, fr):
+def _anchor_tension(fm, fr, st=None):
     """rms distance [m] from the anchor target now to the solved boundary of ``fr``'s accepted center, along the rays
     from its magnetic axis (:meth:`.forward.ForwardModel.boundary_crossings`; points without a crossing count 0, as in
-    :meth:`.forward.ForwardModel.move_anchor_target`), and the largest one; the solver's state is put back."""
+    :meth:`.forward.ForwardModel.move_anchor_target`), and the largest one; the solver's state is put back.  Under
+    ``st.anchor_move_geometry = "normal"`` the distance is measured along the target's local outward normals
+    (:meth:`.forward.ForwardModel.anchor_tension_normal`), the geometry of that move."""
     c = fr.record.get("center") if isinstance(getattr(fr, "record", None), dict) else None
     if not isinstance(c, dict) or c.get("snap") is None:
         return None, None
     s0 = fm.snapshot()
     try:
         fm.restore(c["snap"])
+        if st is not None and st.anchor_move_geometry == "normal":
+            return fm.anchor_tension_normal(1e-3 * float(st.anchor_normal_window_mm), st.anchor_xpoint_points,
+                                            1e-3 * float(st.anchor_xpoint_radius_mm))
         b = fm.anchor_target()
         x = fm.boundary_crossings(b)
         d = np.where(np.isfinite(x[:, 0]), np.hypot(*(x - b).T), 0.0)
@@ -907,6 +982,12 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
                rule="a move is kept only if the refit converges and the fitted groups' chi^2 (chi2['data']) is lower "
                     "than before; the anchor weight never changes; the reference boundary is the first target",
                steps=steps)
+    if st.anchor_move_geometry == "normal":
+        rec["geometry"] = dict(name="normal", rule=ANCHOR_NORMAL_GEOMETRY,
+                               window_mm=float(st.anchor_normal_window_mm),
+                               cap_factor=float(st.anchor_move_cap_factor), cap_mm=float(st.anchor_move_cap_mm),
+                               xpoint_points=st.anchor_xpoint_points,
+                               xpoint_radius_mm=float(st.anchor_xpoint_radius_mm))
     sig = st.anchor_keep_rule == "significance"
     if sig:
         # the significance keep rule (FitSettings.anchor_keep_rule): t_iso of the first fit, the tension history
@@ -935,7 +1016,15 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
                 fm.probe_correction = np.array(c_prev["probe_correction"], float)
         keep_target, keep_state = fm.anchor_target(), fm.snapshot()
         keep_pc = np.array(getattr(fm, "probe_correction", np.zeros(0)), float)
-        move = fm.move_anchor_target(st.anchor_follow_fraction)
+        if st.anchor_move_geometry == "normal":
+            move = fm.move_anchor_target_normal(st.anchor_follow_fraction,
+                                                window_m=1e-3 * float(st.anchor_normal_window_mm),
+                                                cap_factor=float(st.anchor_move_cap_factor),
+                                                cap_m=1e-3 * float(st.anchor_move_cap_mm),
+                                                xpoint_points=st.anchor_xpoint_points,
+                                                radius_m=1e-3 * float(st.anchor_xpoint_radius_mm))
+        else:
+            move = fm.move_anchor_target(st.anchor_follow_fraction)
         nbox = {}
         ndbox = {} if defer else None
         ntarget = fm.anchor_target() if defer else None
@@ -989,10 +1078,15 @@ def _significance_keep(fm, fr, new, move, sigrec, st, c_old, c_new):
     except (KeyError, TypeError, ValueError):
         dof_prev, s2 = float("nan"), float("nan")
     f = float(move.get("fraction", st.anchor_follow_fraction))
-    tension_before = 1e-3 * float(move.get("move_rms_mm", float("nan"))) / f
+    if "tension_rms_mm" in move:
+        # the "normal" geometry: the tension before the move, measured as the move measures it (points that do not
+        # move this step keep their tension, so the move's rms over the fraction is not the tension)
+        tension_before = 1e-3 * float(move["tension_rms_mm"])
+    else:
+        tension_before = 1e-3 * float(move.get("move_rms_mm", float("nan"))) / f
     tension_after = tension_after_max = None
     if new.status in CONVERGED_STATUSES:
-        tension_after, tension_after_max = _anchor_tension(fm, new)
+        tension_after, tension_after_max = _anchor_tension(fm, new, st)
     rho = (min(1.0, max(0.0, tension_after / tension_before))
            if tension_after is not None and tension_before > 0 else float("nan"))
     t_iso = sigrec.get("t_iso")

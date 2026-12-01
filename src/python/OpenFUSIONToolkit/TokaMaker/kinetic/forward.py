@@ -158,6 +158,13 @@ ISOFLUX_WEIGHT_FACTOR = 3.0
 STRIKE_SEARCH_POINTS_PER_M = 500
 #: psi_N of the recorded ``q_90`` (q on the psi_N = 0.9 surface, beside TokaMaker's ``q_95``).
 Q_90_PSIN = 0.9
+#: A solved X-point is ACTIVE for the "normal" move of the anchor target (:meth:`ForwardModel.anchor_xpoint_zone`)
+#: when ``abs(psi_N - 1)`` at it is at most this: the X-point that sets the last closed flux surface (psi_N = 1 there
+#: up to interpolation); a second X-point counts only when its flux is within 0.5 % of the boundary's.
+ANCHOR_ACTIVE_XPOINT_PSIN = 0.005
+#: Treatments of the anchor-target points near an X-point under the "normal" move
+#: (``FitSettings.anchor_xpoint_points``).
+ANCHOR_XPOINT_MODES = ("move", "hold", "drop")
 
 #: TokaMaker settings of the cut-cell quadrature of the plasma integrals at the last closed flux surface, each with
 #: its (on, off) values, in the order they are looked for: the integer ``lcfs_rule`` (1 cut cells, 0 point test; the
@@ -1237,8 +1244,8 @@ class ForwardModel:
         fixed profiles), the full response is about 1 % below this vacuum trace.  The trace of ``H`` splits by row
         kind: ``flux_loop``, ``bpol_probe``, ``fitted_coil`` (data rows), ``isoflux`` and ``vsc_gauge`` (not
         data).  Returns ``{"by_kind", "n_rows", "rank", "n_unknowns", "condition", "method"}``, cached until the
-        rows change (:meth:`reconfigure`, or a new anchor target, :meth:`set_anchor_target`); the solver's
-        equilibrium is restored afterwards.  None in
+        rows change (:meth:`reconfigure`, or a new anchor target, :meth:`set_anchor_target`, or removed rows,
+        :meth:`set_anchor_drop`); the solver's equilibrium is restored afterwards.  None in
         generation mode (no data rows)."""
         if self.ms is None:
             return None
@@ -1318,8 +1325,48 @@ class ForwardModel:
         if b.shape != self.reference_boundary.shape:
             raise ValueError(f"anchor target shape {b.shape}: expected {self.reference_boundary.shape}")
         self._anchor_polygon = b.copy()
-        self._iso["points"] = b[::int(self.settings.isoflux_stride)].copy()
+        drop = getattr(self, "_anchor_drop", None)
+        if drop is None:
+            self._iso["points"] = b[::int(self.settings.isoflux_stride)].copy()
+        else:
+            # rows removed near the X-points (set_anchor_drop): only the strided points outside the dropped set
+            st = int(self.settings.isoflux_stride)
+            self._iso["points"] = b[::st][~drop[::st]].copy()
         self._inner_dof = None          # the hat-matrix trace includes the isoflux rows: computed again on demand
+
+    def set_anchor_drop(self, mask):
+        """Remove the isoflux rows of the anchor-target points where ``mask`` is True (``FitSettings.
+        anchor_xpoint_points = "drop"``), for every later solve until called again; ``None`` restores every row.
+        Weight normalization: the per-row weight is scaled by ``sqrt(n_rows_all / n_rows_kept)`` so that the sum of
+        the squared row weights, the anchor's total weight in the coil least squares, is that of all rows (the
+        defined total, ``n_rows_all x weight^2``, unchanged).  The rows are differences from the first kept point
+        (``psi_j - psi_0``), so the counts are points minus one.  The cached inner degrees of freedom are cleared
+        through :meth:`set_anchor_target` (the isoflux rows changed).  Returns the record."""
+        if not hasattr(self, "_iso_weight_all"):
+            self._iso_weight_all = float(self._iso["weight"])
+        st = int(self.settings.isoflux_stride)
+        n_all = int(len(self.reference_boundary[::st]))
+        if mask is None:
+            self._anchor_drop = None
+            self._iso["weight"] = self._iso_weight_all
+            self.set_anchor_target(self.anchor_target())
+            return dict(dropped=False, n_rows=n_all - 1, weight_per_row=self._iso_weight_all)
+        m = np.asarray(mask, bool).reshape(-1)
+        if m.shape[0] != self.reference_boundary.shape[0]:
+            raise ValueError(f"drop mask of {m.shape[0]} points: expected {self.reference_boundary.shape[0]}")
+        n_kept = int(np.count_nonzero(~m[::st]))
+        if n_kept < 3:
+            raise ValueError(f"dropping the rows near the X-points leaves {n_kept} isoflux points (at least 3)")
+        self._anchor_drop = m.copy()
+        w = self._iso_weight_all * float(np.sqrt((n_all - 1) / (n_kept - 1)))
+        self._iso["weight"] = w
+        self.set_anchor_target(self.anchor_target())
+        return dict(dropped=True, n_points_dropped=int(m.sum()), row_points_dropped=np.where(m[::st])[0].tolist(),
+                    n_rows_all=n_all - 1, n_rows_kept=n_kept - 1, weight_per_row_all=self._iso_weight_all,
+                    weight_per_row_kept=w, sum_sq_weight_all=(n_all - 1) * self._iso_weight_all ** 2,
+                    sum_sq_weight_kept=(n_kept - 1) * w ** 2,
+                    normalization="per-row weight x sqrt(n_rows_all / n_rows_kept): the sum of the squared row "
+                                  "weights (the anchor's total weight) equals that of all rows")
 
     def boundary_crossings(self, points, span=(0.6, 1.4), n_scan=161, n_bisect=40):
         """Where the solved boundary (psi_N = 1) crosses the ray from the solved magnetic axis through each point:
@@ -1381,6 +1428,211 @@ class ForwardModel:
                     target_from_reference_rms_mm=1e3 * float(np.sqrt(np.mean(off ** 2))),
                     target_from_reference_mean_mm=1e3 * float(np.mean(off)),
                     sign="positive: the target lies outside the reference boundary, along the ray from the magnetic axis")
+
+    # ---------------------------------------------------------------- the "normal" move of the anchor target
+    # (FitSettings.anchor_move_geometry = "normal"; the default is the ray move above)
+    @staticmethod
+    def outward_normals(polygon):
+        """Unit outward normals of a closed polygon (no repeated end point) at its points: the central-difference
+        tangent rotated by -90 degrees for a counter-clockwise polygon in (R, Z) (+90 for a clockwise one)."""
+        b = np.asarray(polygon, float)
+        t = np.roll(b, -1, axis=0) - np.roll(b, 1, axis=0)
+        area2 = float(np.sum(b[:, 0] * np.roll(b[:, 1], -1) - np.roll(b[:, 0], -1) * b[:, 1]))
+        n = np.c_[t[:, 1], -t[:, 0]] * (1.0 if area2 > 0 else -1.0)
+        return n / np.maximum(np.hypot(n[:, 0], n[:, 1]), 1e-300)[:, None]
+
+    def _xpoints_now(self):
+        """``(all solved X-points (n, 2), their psi_N, O-point)`` of the solver's state."""
+        gs = self.gs
+        xs, _div = gs.get_xpoints()
+        xs = np.zeros((0, 2)) if xs is None else np.asarray(xs, float).reshape(-1, 2)
+        pn = (np.asarray(_diag.psi_n_at(gs, xs)[0], float) if len(xs) else np.zeros(0))
+        return xs, pn, np.array([float(v) for v in gs.o_point])
+
+    def anchor_xpoint_zone(self, radius_m, xs=None, pn=None):
+        """Anchor-target points within ``radius_m`` of an active X-point of the solver's state (an X-point with
+        ``abs(psi_N - 1) <= ANCHOR_ACTIVE_XPOINT_PSIN``) or of a reference X-point (``reference_points["x_points"]``),
+        and the X-point vertices (per X-point, the reference-polygon point nearest a reference X-point and the
+        target point nearest a solved active X-point; the polygon's normal is undefined there).  Returns
+        ``(zone mask, vertex mask, record)``."""
+        ref, tgt = np.asarray(self.reference_boundary, float), self.anchor_target()
+        if xs is None:
+            xs, pn, _o = self._xpoints_now()
+        act = xs[np.abs(pn - 1.0) <= ANCHOR_ACTIVE_XPOINT_PSIN] if len(xs) else xs
+        rx = [np.asarray(x, float) for x in ((getattr(self, "reference_points", None) or {}).get("x_points") or [])]
+        zone = np.zeros(len(tgt), bool)
+        vert = np.zeros(len(tgt), bool)
+        for x in rx:
+            zone |= (np.hypot(*(tgt - x).T) <= radius_m) | (np.hypot(*(ref - x).T) <= radius_m)
+            vert[int(np.argmin(np.hypot(*(ref - x).T)))] = True
+        for x in act:
+            zone |= np.hypot(*(tgt - x).T) <= radius_m
+            vert[int(np.argmin(np.hypot(*(tgt - x).T)))] = True
+        return zone, vert & zone, dict(reference_x_points=[x.tolist() for x in rx],
+                                       solved_active_x_points=np.asarray(act).tolist(),
+                                       solved_x_points=np.asarray(xs).tolist(), solved_x_psi_n=np.asarray(pn).tolist(),
+                                       radius_mm=1e3 * float(radius_m), n_zone=int(zone.sum()),
+                                       vertex_indices=np.where(vert & zone)[0].tolist())
+
+    def normal_crossings(self, polygon, window_m, n_scan=None, n_bisect=40, xs=None, o=None):
+        """Where the solved boundary (psi_N = 1) crosses the local outward normal of ``polygon`` at each of its
+        points within ``+-window_m``: the signed distance ``s`` along the outward normal (m) of the ADMISSIBLE crossing
+        nearest the point, NaN where there is none.  A crossing is admissible when it lies on the plasma side of every
+        solved X-point's half-plane, ``(p - x).(o - x) > 0`` (the test of :func:`.diagnostics.inside_plasma`, which
+        excludes the private-flux region below an X-point, where psi_N < 1 too).  Scan of the window at about 1 mm
+        steps (``n_scan``) and bisection of each sign change of psi_N - 1.  Returns ``(s, reason, normals)`` with
+        ``reason`` per point: ``"ok"``, ``"no_crossing_in_window"`` or ``"crossing_beyond_x_point"`` (the window
+        holds crossings, none admissible)."""
+        b = np.asarray(polygon, float)
+        nrm = self.outward_normals(b)
+        gs = self.gs
+        if xs is None or o is None:
+            xs, _pn, o = self._xpoints_now()
+        w = float(window_m)
+        ns = int(n_scan) if n_scan is not None else int(2 * round(1e3 * w) + 1)
+        sg = np.linspace(-w, w, ns)
+        P = (b[:, None, :] + sg[None, :, None] * nrm[:, None, :]).reshape(-1, 2)
+        g = np.asarray(_diag.psi_n_at(gs, P)[0], float).reshape(len(b), ns) - 1.0
+        s_out = np.full(len(b), np.nan)
+        reason = np.array(["no_crossing_in_window"] * len(b), dtype=object)
+
+        def admissible(p):
+            ok = np.ones(len(p), bool)
+            for x in xs:
+                ok &= (p - x) @ (o - x) > 0.0
+            return ok
+
+        # every bracket (point, sample j, j + 1) with a sign change of psi_N - 1, bisected together
+        with np.errstate(invalid="ignore"):
+            ch = (np.sign(g[:, :-1]) * np.sign(g[:, 1:]) <= 0) & np.isfinite(g[:, :-1]) & np.isfinite(g[:, 1:]) \
+                & ~((g[:, :-1] == 0) & (g[:, 1:] == 0))
+        ip, jp = np.where(ch)
+        if len(ip):
+            lo, hi = sg[jp].copy(), sg[jp + 1].copy()
+            glo = g[ip, jp].copy()
+            for _ in range(int(n_bisect)):
+                mid = 0.5 * (lo + hi)
+                gm = np.asarray(_diag.psi_n_at(gs, b[ip] + mid[:, None] * nrm[ip])[0], float) - 1.0
+                same = np.sign(gm) == np.sign(glo)
+                lo = np.where(same, mid, lo)
+                glo = np.where(same, gm, glo)
+                hi = np.where(same, hi, mid)
+            sc = 0.5 * (lo + hi)
+            adm = admissible(b[ip] + sc[:, None] * nrm[ip])
+            for i in np.unique(ip):
+                k = ip == i
+                ok = adm[k]
+                if np.any(ok):
+                    cand = sc[k][ok]
+                    s_out[i] = cand[int(np.argmin(np.abs(cand)))]
+                    reason[i] = "ok"
+                else:
+                    reason[i] = "crossing_beyond_x_point"
+        return s_out, reason, nrm
+
+    def _normal_plan(self, fraction, window_m, cap_factor, cap_m, xpoint_points, radius_m):
+        """The "normal" move of the anchor target without applying it: per point the admissible normal crossing
+        (:meth:`normal_crossings`), the X-point zone and vertices (:meth:`anchor_xpoint_zone`), the cap and the new
+        target.  Shared by :meth:`move_anchor_target_normal` and :meth:`anchor_tension_normal`."""
+        b = self.anchor_target()
+        ref = np.asarray(self.reference_boundary, float)
+        xs, pn, o = self._xpoints_now()
+        s, reason, nrm = self.normal_crossings(b, window_m, xs=xs, o=o)
+        zone, vert, zrec = self.anchor_xpoint_zone(radius_m, xs=xs, pn=pn)
+        drop = getattr(self, "_anchor_drop", None)
+        dropped = np.zeros(len(b), bool) if drop is None else np.asarray(drop, bool)
+        held = zone & (xpoint_points == "hold")
+        if xpoint_points == "drop":
+            held = held | dropped                   # rows removed: the points stay where they are
+        cand = np.isfinite(s) & ~vert & ~held
+        att = float(fraction) * np.where(np.isfinite(s), s, 0.0)        # attempted move along the normal (m)
+        med = float(np.median(np.abs(att[cand]))) if np.any(cand) else 0.0
+        cap = min(float(cap_factor) * med, float(cap_m))
+        capped = cand & (np.abs(att) > cap)
+        moving = cand & ~capped
+        new = b.copy()
+        new[moving] = b[moving] + att[moving][:, None] * nrm[moving]
+        if xpoint_points == "hold":
+            new[zone] = ref[zone]
+        why = np.array(["moved"] * len(b), dtype=object)
+        why[~np.isfinite(s)] = reason[~np.isfinite(s)]
+        why[capped] = "capped"
+        why[vert] = "x_point_vertex"
+        why[held & (xpoint_points == "hold")] = "held_at_reference"
+        why[dropped & (xpoint_points == "drop")] = "dropped"
+        # tension: distance to the admissible crossing at every point that carries the anchor and has one; 0 at
+        # the X-point vertices (normal undefined), dropped points (no rows) and points without a crossing
+        tens = np.where(np.isfinite(s) & ~vert & ~(dropped & (xpoint_points == "drop")), np.abs(s), 0.0)
+        return dict(b=b, ref=ref, new=new, s=s, att=att, why=why, median=med, cap=cap, tension=tens, zone=zone,
+                    vert=vert, zrec=zrec, nrm=nrm)
+
+    def anchor_tension_normal(self, window_m, xpoint_points="move", radius_m=0.05):
+        """rms and maximum distance [m] from the anchor target to the solved boundary along the local outward
+        normals (:meth:`_normal_plan`'s tension), the "normal" geometry's form of the ray tension."""
+        p = self._normal_plan(1.0, window_m, 1.0, 0.0, xpoint_points, radius_m)
+        t = p["tension"]
+        return float(np.sqrt(np.mean(t ** 2))), float(t.max())
+
+    def move_anchor_target_normal(self, fraction, window_m=0.05, cap_factor=3.0, cap_m=0.02, xpoint_points="move",
+                                  radius_m=0.05):
+        """Move the anchor target ``fraction`` of the way to the solved boundary along the LOCAL OUTWARD NORMAL of the
+        target polygon (``FitSettings.anchor_move_geometry = "normal"``): the admissible crossing nearest each point
+        within ``+-window_m`` (:meth:`normal_crossings`; plasma side of the X-point half-planes only).  A point does
+        not move this step, and is recorded with its reason and attempted distance, when it has no admissible
+        crossing, when its move exceeds the cap ``min(cap_factor x median move of the step, cap_m)`` (median over the
+        points with a crossing that may move), or when it is an X-point vertex (normal undefined).  Points within
+        ``radius_m`` of an active X-point (:meth:`anchor_xpoint_zone`) follow ``xpoint_points``: ``"move"`` (like all
+        others), ``"hold"`` (put at the reference boundary) or ``"drop"`` (rows removed by :meth:`set_anchor_drop`;
+        those points stay).  The anchor weight is unchanged.  Returns the record (mm): the keys of
+        :meth:`move_anchor_target` plus the per-point record, the tension before the move and, per point, what the
+        ray rule would have moved (``ray_shadow_mm``, no extra solve; a comparison record)."""
+        fraction = float(fraction)
+        if not 0.0 < fraction <= 1.0:
+            raise ValueError(f"fraction = {fraction!r}: must be in (0, 1]")
+        if xpoint_points not in ANCHOR_XPOINT_MODES:
+            raise ValueError(f"xpoint_points must be one of {ANCHOR_XPOINT_MODES}")
+        p = self._normal_plan(fraction, window_m, cap_factor, cap_m, xpoint_points, radius_m)
+        b, new, ref, why, att = p["b"], p["new"], p["ref"], p["why"], p["att"]
+        try:
+            c = self.boundary_crossings(b)
+            ray = np.where(np.isfinite(c[:, 0]), fraction * np.hypot(*(c - b).T), np.nan)
+        except Exception:  # noqa: BLE001 -- a comparison record must never end a fit
+            ray = np.full(len(b), np.nan)
+        self.set_anchor_target(new)
+        mv = new - b
+        m = np.hypot(mv[:, 0], mv[:, 1])
+        ax = np.array([float(v) for v in self.gs.o_point])
+        off = np.hypot(*(new - ref).T) * np.sign(np.hypot(*(new - ax).T) - np.hypot(*(ref - ax).T))
+        moved = why == "moved"
+
+        def idx(tag):
+            return [[int(i), round(1e3 * float(att[i]), 3)] for i in np.where(why == tag)[0]]
+        t = p["tension"]
+        return dict(fraction=fraction, geometry="normal", move_rms_mm=1e3 * float(np.sqrt(np.mean(m ** 2))),
+                    move_max_mm=1e3 * float(m.max()), n_points=int(len(b)), n_not_moved=int((m == 0).sum()),
+                    n_moved=int(moved.sum()),
+                    move_median_mm=1e3 * float(np.median(m[moved])) if np.any(moved) else 0.0,
+                    attempted_median_mm=1e3 * p["median"], cap_mm=1e3 * p["cap"],
+                    cap_rule=(f"min({float(cap_factor):g} x median attempted move of the step, "
+                              f"{1e3 * float(cap_m):g} mm)"),
+                    window_mm=1e3 * float(window_m), xpoint_points=xpoint_points,
+                    n_capped=int((why == "capped").sum()),
+                    n_no_crossing=int(np.isin(why, ("no_crossing_in_window", "crossing_beyond_x_point")).sum()),
+                    n_crossing_beyond_x_point=int((why == "crossing_beyond_x_point").sum()),
+                    n_x_point_vertex=int((why == "x_point_vertex").sum()),
+                    n_held=int((why == "held_at_reference").sum()), n_dropped=int((why == "dropped").sum()),
+                    capped=idx("capped"), no_crossing_in_window=idx("no_crossing_in_window"),
+                    crossing_beyond_x_point=idx("crossing_beyond_x_point"), x_point_vertex=idx("x_point_vertex"),
+                    held_at_reference=idx("held_at_reference"),
+                    moves_mm=np.round(1e3 * np.where(moved, att, 0.0), 3).tolist(),
+                    attempted_mm=np.round(1e3 * att, 3).tolist(),
+                    ray_shadow_mm=[None if not np.isfinite(v) else round(1e3 * float(v), 3) for v in ray],
+                    tension_rms_mm=1e3 * float(np.sqrt(np.mean(t ** 2))), tension_max_mm=1e3 * float(t.max()),
+                    x_points=p["zrec"],
+                    target_from_reference_rms_mm=1e3 * float(np.sqrt(np.mean(off ** 2))),
+                    target_from_reference_mean_mm=1e3 * float(np.mean(off)),
+                    sign="moves_mm / attempted_mm: signed along the target's local outward normal (positive "
+                         "outward); off from the reference: positive outside, along the ray from the magnetic axis")
 
     def anchor_offset(self):
         """The anchor target's displacement from the reference boundary as a function of the poloidal angle about the
