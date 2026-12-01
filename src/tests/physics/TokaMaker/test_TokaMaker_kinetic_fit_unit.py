@@ -10,6 +10,8 @@ MAP point and the Laplace covariance are known in closed form; failure injection
 failed trial is a rejected step, never an accepted state.  The live-solver closure test is
 ``test_TokaMaker_kinetic_closure_default.py``.
 """
+import dataclasses
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -21,6 +23,25 @@ from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import ConstraintGroup, Meas
 
 #: The mocked model is linear in one scalar parameter, ``s_bs``; the fits free it with the corrections.
 SAW_FREE = ("s_bs", "a_corr")
+#: The specification the mocked fits give that parameter (:func:`_scalar_spec`): a prior N(ln 7.68, 1), bounds
+#: ln(1e-2)..ln(1e4), a first step of 0.1 and a step cap of 0.5 -- the mocked linear model is built around them.
+SCALAR_SPEC = dict(prior=(math.log(-math.log1p(-0.999 * 0.37) / 0.060), 1.0), bounds=(math.log(1e-2), math.log(1e4)),
+                   step0=0.1, unit="1", note="the mocked model's scalar parameter")
+SCALAR_MAX_STEP = 0.5
+
+
+@pytest.fixture(autouse=True)
+def _scalar_spec(monkeypatch):
+    """Every fit in this module sees ``s_bs`` with :data:`SCALAR_SPEC` and the step cap :data:`SCALAR_MAX_STEP`."""
+    monkeypatch.setitem(FIT.PARAMETERS, "s_bs", dict(SCALAR_SPEC))
+    real = FIT.reconstruct
+
+    def reconstruct(fm, kin, src, cfg, settings=None, *a, **k):
+        st = settings or FIT.FitSettings()
+        st = dataclasses.replace(st, max_step=dict(st.max_step, s_bs=SCALAR_MAX_STEP))
+        return real(fm, kin, src, cfg, st, *a, **k)
+
+    monkeypatch.setattr(FIT, "reconstruct", reconstruct)
 A = np.array([[2.0], [-1.0], [0.5], [3.0]])
 B = np.array([0.3, -0.2, 0.1, 0.05])
 TRUE = 2.0
