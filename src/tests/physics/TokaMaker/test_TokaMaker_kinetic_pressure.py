@@ -50,6 +50,8 @@ def test_refusals():
         P.solver_inputs(x, p, pprime=pp, separatrix_pressure="bogus")
     with pytest.raises(ValueError):
         P.solver_inputs(x, p)                                           # neither pprime nor psi_scale
+    with pytest.raises(ValueError, match="last psi_n knot"):
+        P.solver_inputs(0.995 * x, p, pprime=pp)                        # knots ending inside: p[-1] is not p_sep
     assert P.solver_pax(np.array([10.0, -1.0]), "legacy") == 10.0      # legacy never reads the edge
 
 

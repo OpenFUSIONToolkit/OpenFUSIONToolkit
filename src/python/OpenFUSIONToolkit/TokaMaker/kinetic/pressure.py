@@ -76,7 +76,8 @@ def _mode(separatrix_pressure):
 
 
 def separatrix_pressure_of(pressure):
-    """``p_sep``: the TOTAL pressure array's value at its last node (psi_N = 1)."""
+    """``p_sep``: the TOTAL pressure array's value at its last node, which must be psi_N = 1 (this function sees the
+    values only; :func:`solver_inputs` checks the knots)."""
     return float(np.asarray(pressure, dtype=float)[-1])
 
 
@@ -126,6 +127,8 @@ def solver_inputs(psi_n, pressure, *, pprime=None, psi_scale=None,
     p = np.asarray(pressure, dtype=float)
     if p.shape != x.shape:
         raise ValueError("pressure must be on the psi_n knots")
+    if x.ndim != 1 or x.size < 2 or x[-1] != 1.0:
+        raise ValueError("the last psi_n knot must be exactly 1: the separatrix pressure is read there")
     if pprime is None:
         if psi_scale is None:
             raise ValueError("give pprime, or psi_scale to build it from the pressure")
