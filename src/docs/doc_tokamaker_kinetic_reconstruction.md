@@ -202,13 +202,19 @@ result.record                      # every setting, default and diagnostic in ef
   kinetic pressure); it is a starting state, not part of the answer.
 - Settings: `forward_settings` (`kinetic.forward.ForwardSettings`), `fit_settings` (`kinetic.fit.FitSettings`),
   `model_settings` (`kinetic.current_model.CurrentModelSettings`) and `speed` (`kinetic.speed.SpeedSettings`) are
-  the helper package's own objects with their own defaults; nothing is renamed.
+  the helper package's own objects with their own defaults; nothing is renamed. `FitSettings.priors`, `bounds` and
+  `max_step` are keyed by the parameter family names of the table above (for example `priors={'a_corr': (0.0,
+  0.02)}` sets the prior of every correction amplitude); an unknown name is refused. The consistency loop's test on
+  the probe correction has its own threshold, `CurrentModelSettings.probe_tol_sigma` (in probe sigmas; the same
+  default value as `pass_tol`). `result.record['settings']` holds the fit settings as the caller passed them.
 
 Set the environment variable `GFORTRAN_UNBUFFERED_PRECONNECTED=y` in the shell before Python starts (setting it
 from inside Python has no effect once the Fortran runtime is loaded): the forward model reads the solver's
 per-iteration output (residual history, vertical stability coil current), and without it that output may arrive
 buffered. The record says whether the variable was set when OpenFUSIONToolkit was imported (`history_capture`).
-With buffered output a solve can fail to find its own iteration lines and stop with an error.
+With buffered output a solve can fail to find its own iteration lines and stop with an error. For the same reason
+the TokaMaker object's print setting (`settings.pm`, on by default) must stay on: a solver with it off prints no
+iteration lines and is refused by name (`kinetic.forward.SolverOutputDisabled`).
 
 ## What is device-specific: the machine module
 Everything device-specific is an argument: the mesh, the vertical stability coil pairing and the reference radius
