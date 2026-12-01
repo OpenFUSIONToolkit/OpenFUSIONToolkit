@@ -7,8 +7,6 @@
 worker-process mechanics (results, errors and a dead worker) without the solver.
 
 The worker tests fork small processes that do no computation; they need ``os.fork``.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package). Not ported here (they need the reconstruction's time-dependent series driver, its EFIT k-file adapter or its forked Jacobian-column workers and their checks, none of which is part of this package, or they import the package without OpenFUSIONToolkit): test_default_is_serial_and_check_returns_none, test_threaded_solver_is_refused, test_worker_sends_results_in_order_and_receives_messages, test_worker_exception_is_reported_not_raised_here, test_dead_worker_gives_none_and_close_reaps_a_running_one, test_effects_round_trip_on_a_stand_in_model, _interval_solver, _run_interval, test_memo_leaves_an_interval_advance_with_the_floor_unchanged.
 """
 import os
 import signal

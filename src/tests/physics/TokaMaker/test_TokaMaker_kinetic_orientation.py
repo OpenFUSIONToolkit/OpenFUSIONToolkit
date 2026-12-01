@@ -11,8 +11,6 @@ with the discharge's (measured Ip sign, declared ``discharge_orientation``).  Th
 analytic stand-in equilibrium whose every output is mirrored exactly by the parity symmetry
 (psi -> -psi, coil currents -> -, B_phi -> -), so a correct map gives chi^2 = 0 exactly; plus the refusals of
 :func:`OpenFUSIONToolkit.TokaMaker.kinetic.forward.orientation_record` for the forward-solve frame.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import numpy as np
 import pytest

@@ -10,8 +10,6 @@ child interpreter; a separatrix pressure of 5 % of the axis target is then attac
 delivery: the g-file written by ``save_full_pressure_eqdsk`` must carry PRES = the bare
 write's PRES + p_sep (PPRIME unchanged), and the IMAS profiles_1d block built from
 ``get_profiles`` must be in the full frame and round-trip through its JSON writer.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import json
 import os

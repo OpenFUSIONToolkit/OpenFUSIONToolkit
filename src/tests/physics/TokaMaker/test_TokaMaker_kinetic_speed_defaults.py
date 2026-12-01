@@ -6,8 +6,6 @@
 """The in-process speed options as the default, without the solver: table inputs copied when their functions are
 made, the coefficient memo only on inputs known to be pure, the options in effect in every fit and series record,
 and the default itself (``OpenFUSIONToolkit.TokaMaker.kinetic.speed``).
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package). Not ported here (they need the reconstruction's time-dependent series driver, its EFIT k-file adapter or its forked Jacobian-column workers and their checks, none of which is part of this package, or they import the package without OpenFUSIONToolkit): test_series_record_holds_the_options_in_effect, test_entry_points_run_with_the_default_and_a_given_setting_replaces_it.
 """
 import numpy as np
 import pytest

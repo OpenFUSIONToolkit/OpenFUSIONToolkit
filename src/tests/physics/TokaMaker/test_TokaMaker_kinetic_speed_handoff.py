@@ -15,9 +15,6 @@
 (2) One ``get_globals`` per ``forward._stats`` (``reuse_stats``): the second call inside one ``_stats`` returns the
     first call's values; the memo never outlives the call (a changed state is evaluated again), is never shared
     between solver objects, is removed also when ``get_stats`` raises, and is off with ``reuse_stats`` off.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this
-package).
 """
 from types import SimpleNamespace
 

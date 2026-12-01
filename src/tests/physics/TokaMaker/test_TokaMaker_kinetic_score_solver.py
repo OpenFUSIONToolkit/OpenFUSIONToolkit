@@ -26,10 +26,8 @@ reconstruction constraint evaluation (``reconstruction.eval_error``).
 ``OFT_env`` is a per-process singleton, so all live work runs in ONE child
 interpreter (one thread) and writes JSON; the tests assert on it.
 
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this
-package).  The original solves its equilibrium from a g-file that is not part of this repository; the equilibrium
-is built in code instead.  The tests assert bounds and engine-versus-solver agreement only, so no reference value
-had to be replaced.
+The equilibrium is built in code.  The tests assert bounds and the agreement of this package's own diagnostics with
+the solver's rows only.
 """
 import json
 import os
@@ -247,7 +245,7 @@ def child(out):
     rec["state_after_oft_eval_identical"] = {k: bool(np.array_equal(before[k], v))
                                              for k, v in _state(gs).items()}
 
-    # the solver's reconstruction rows (score's default) against the engine's own diagnostics, row by row, on
+    # the solver's reconstruction rows (score's default) against this package's own diagnostics, row by row, on
     # this equilibrium: modeled values in units of each channel's sigma, and the exclusion masks
     import importlib
     import time
@@ -334,7 +332,7 @@ def child(out):
 # ---------------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def result(tmp_path_factory):
-    d = tmp_path_factory.mktemp("kinrecon_score")
+    d = tmp_path_factory.mktemp("kinetic_score")
     out = str(d / "result.json")
     env = child_env()
     proc = subprocess.run([sys.executable, os.path.abspath(__file__), out], cwd=str(d), env=env,
@@ -388,7 +386,7 @@ def test_score_has_no_side_effects(result):
     assert result["repeat_identical"]
 
 
-#: Agreement of the solver's reconstruction rows with the engine's diagnostics, in units of each channel's sigma:
+#: Agreement of the solver's reconstruction rows with this package's diagnostics, in units of each channel's sigma:
 #: round-off (the two evaluate the same field at the same points by different call paths).
 SOLVER_ROWS_BOUND_SIGMA = 1.0e-9
 

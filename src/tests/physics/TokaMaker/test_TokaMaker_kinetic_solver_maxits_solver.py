@@ -23,8 +23,7 @@ object per process): the default settings, ``solver_maxits=80`` and ``solver_max
 The settings values compared here are the TokaMaker wrapper's Python-side settings (the solver has no getter); that
 the value reaches the solver is shown by behavior, (c).
 
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
-Its fixture (a synthetic g-file and profile file on a coarser mesh) is rebuilt in code (``kinetic_fit_testing``); the
+Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
 solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import hashlib
@@ -88,7 +87,7 @@ def child(out, kind):
 
 
 def _run(tmp_path_factory, kind):
-    d = tmp_path_factory.mktemp(f"kinrecon_maxits_{kind}")
+    d = tmp_path_factory.mktemp(f"kinetic_maxits_{kind}")
     out = str(d / "result.json")
     env = _base.child_env(1)
     proc = subprocess.run([sys.executable, os.path.abspath(__file__), out, kind], cwd=str(d), env=env,

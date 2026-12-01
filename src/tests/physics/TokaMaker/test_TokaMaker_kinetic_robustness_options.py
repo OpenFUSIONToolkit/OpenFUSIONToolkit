@@ -29,8 +29,6 @@ Fit (``fit.reconstruct`` on the linear mock of ``test_fit_unit.py``):
   whose trials are all rejected (a stall), the fit is the default's stall in every value; the record says that the
   stopping tests on central-difference columns would hold there (test a) and carries the noise re-measured at the
   center; on a LINEAR model the central columns equal the forward ones.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 from types import SimpleNamespace
 

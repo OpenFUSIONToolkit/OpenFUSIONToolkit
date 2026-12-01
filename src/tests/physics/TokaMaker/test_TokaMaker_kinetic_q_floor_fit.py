@@ -12,11 +12,6 @@ is recorded on a fit and the record changes nothing; the floor-effect record and
 fit (default path and sawtooth path); the opt-in frozen branch keeps the first assembly's branch for the whole fit;
 the fit's default free parameter is the correction amplitude, and the fit refuses the sawtooth parameters on the
 default core treatment (the two assertions removed from the q-floor files of the kinetic helper package).
-
-Ported from the reconstruction's own tests with every bound unchanged (bodies verbatim, imports re-pointed; the
-helpers of the q-floor files imported from them by name).  Not ported (they need the reconstruction's time-dependent
-series driver, which is not part of this package): 2 tests of the q-floor file, 7 of the continuous-floor file and
-5 of the options file (14 in all).
 """
 from types import SimpleNamespace
 

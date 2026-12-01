@@ -20,8 +20,6 @@ that steers nothing.  Checked here:
     for.
 The bitwise on-versus-off identity of every fitted number on the live solver is in
 ``test_steady_state_check_solver.py``.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package). Not ported here (they need the reconstruction's time-dependent series driver, its EFIT k-file adapter or its forked Jacobian-column workers and their checks, none of which is part of this package, or they import the package without OpenFUSIONToolkit): test_defaults_are_on, test_series_wrapper_uses_the_first_slice_core_and_refuses_sawtooth_modes.
 """
 from types import SimpleNamespace
 

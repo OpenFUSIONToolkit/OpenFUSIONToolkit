@@ -17,8 +17,7 @@ solve and its re-solve that land on the two sides of such a jump fail the verifi
 (c) genuinely different equilibria (a changed current-profile shape at the same Ip target, and a changed Ip target)
 still fail it.  ``OFT_env`` is a per-process singleton, so the live work runs in one child interpreter.
 
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
-Its fixture (a synthetic g-file and profile file on a coarser mesh) is rebuilt in code (``kinetic_fit_testing``); the
+Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
 solver marker is the slow marker (live tests only) and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import json
@@ -116,7 +115,7 @@ def child(out):
 
 @pytest.fixture(scope="module")
 def live(tmp_path_factory):
-    d = tmp_path_factory.mktemp("kinrecon_verification_li")
+    d = tmp_path_factory.mktemp("kinetic_verification_li")
     out = str(d / "result.json")
     env = B.child_env(1)
     proc = subprocess.run([sys.executable, os.path.abspath(__file__), out], cwd=str(d), env=env,

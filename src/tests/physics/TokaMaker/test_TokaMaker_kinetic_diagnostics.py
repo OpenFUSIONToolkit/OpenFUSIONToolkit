@@ -10,8 +10,6 @@ two-triangle mesh) exercises the bookkeeping: off-mesh and outside-LCFS
 channels, the MSE formula against an independent hand calculation, E_r
 double-count refusal, input immutability, and a noise-closure check.  The
 live-solver tests are in ``test_score_solver.py``.  Synthetic numbers only.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package). Not ported here (they need the reconstruction's time-dependent series driver, its EFIT k-file adapter or its forked Jacobian-column workers and their checks, none of which is part of this package, or they import the package without OpenFUSIONToolkit): test_package_reexports_score_without_oft.
 """
 import os
 import sys

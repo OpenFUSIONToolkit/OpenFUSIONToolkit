@@ -8,8 +8,6 @@
 Hand calculations on an analytic stand-in field: the averaging points are written out
 explicitly here (independently of ``probe_segment_points``) and the field is evaluated term by
 term.  Synthetic numbers only; no OFT needed.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import numpy as np
 import pytest

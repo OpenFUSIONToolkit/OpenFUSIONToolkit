@@ -4,8 +4,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 """EFIT AA1GAM..AA7GAM -> IMAS 9-coefficient mapping (synthetic values).
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import numpy as np
 import pytest

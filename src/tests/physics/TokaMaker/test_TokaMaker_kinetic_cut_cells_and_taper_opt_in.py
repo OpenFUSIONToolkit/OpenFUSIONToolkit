@@ -12,8 +12,6 @@
 * :func:`OpenFUSIONToolkit.TokaMaker.kinetic.forward.solver_build` on the OpenFUSIONToolkit build that is installed (patched or not):
   the record and its refusal of a Python package and a library from different builds;
 * the edge taper: off by default everywhere, applied only on request, and the request recorded with its parameters.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import hashlib
 import os

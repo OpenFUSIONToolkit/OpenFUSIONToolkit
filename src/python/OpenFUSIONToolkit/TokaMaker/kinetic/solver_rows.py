@@ -15,8 +15,8 @@ modeled signal).  :func:`.score.score` keeps everything the solver does not have
 * the IMAS flux sign: the solver's flux-loop row is ``+2 pi psi_TM``, the IMAS quantity ``-2 pi psi_TM``
   (:func:`.diagnostics.flux_loop`), so the row is negated; a loop stored relative to a reference loop is the
   difference of two rows (the solver has no relative form); the fitted flux offset stays in :mod:`.score`;
-* the off-mesh rule: the solver moves an off-mesh point to the nearest boundary node, the engine excludes the
-  channel with a recorded reason, so the engine's own mesh test (:func:`.diagnostics.on_mesh`, and for finite-length
+* the off-mesh rule: the solver moves an off-mesh point to the nearest boundary node, this package excludes the
+  channel with a recorded reason, so this package's own mesh test (:func:`.diagnostics.on_mesh`, and for finite-length
   probes the segment rule of :func:`.diagnostics.bpol_probe`) decides which channels are built at all;
 * the orientation map: the modeled values are multiplied by the stated frame signs in :mod:`.score`, and the MSE
   orientation ``(sign_pol, sign_tor)`` enters the coefficients (``c0, c1, c4, c5`` times ``sign_pol``, ``c2, c6``
@@ -27,17 +27,17 @@ modeled signal).  :func:`.score.score` keeps everything the solver does not have
 * Thomson groups (not Grad-Shafranov constraints) and the stub groups.
 
 Coil rows are the solver's total coil current (record type 15, ``total=True``): the coil's own current plus its
-share of the virtual vertical-stability coil, the engine's definition (``get_coil_currents``).  Finite-length probes
-use the solver's EFIT-convention average (``length``, ``n_avg``), the engine's rule.
+share of the virtual vertical-stability coil, this package's definition (``get_coil_currents``).  Finite-length
+probes use the solver's EFIT-convention average (``length``, ``n_avg``), this package's rule.
 
 The solver evaluates the ACTIVE equilibrium of a ``TokaMaker`` object.  A ``TokaMaker_equilibrium`` (a copy) is
-therefore scored by the engine's own diagnostics (:mod:`.diagnostics`), which stay as that path and as the reference
+therefore scored by this package's own diagnostics (:mod:`.diagnostics`), which stay as that path and as the reference
 of the equivalence tests.
 
 Lifetime of the solver's constraint set.  The solver holds ONE constraint set per ``TokaMaker`` object, which any
 reconstruction object replaces when it sets up its own.  Outside :func:`keep_constraints`, every evaluation sets the
 set up, evaluates it and destroys it again, so nothing is left behind and nothing else can have replaced it.  Inside
-:func:`keep_constraints` (the scope :func:`.fit.reconstruct` runs in, where the engine
+:func:`keep_constraints` (the scope :func:`.fit.reconstruct` runs in, where this package
 is the only user of the solver's reconstruction constraints), the set of the specification last evaluated stays set
 up between evaluations and is replaced only when another specification is evaluated (or the solver object's
 pointer changed); it is destroyed when the outermost scope ends, also on an exception.  The values are the same bit
@@ -93,7 +93,7 @@ def _point_reasons(eq, pts):
 
 
 def _probe_spec(eq, geo, model, n_avg):
-    """Per-probe ``(reason, (loc, norm, length, n_avg) or None)`` under the engine's rules (diagnostics.bpol_probe)."""
+    """Per-probe ``(reason, (loc, norm, length, n_avg) or None)`` under the package's rules (diagnostics.bpol_probe)."""
     pts = _diag._points(geo)
     n = pts.shape[0]
     nr = np.atleast_1d(np.asarray(geo["direction_r"], dtype=float)).ravel()
@@ -145,7 +145,7 @@ def _field_values(e, pts):
 
 
 def build_specs(eq, measurements, names, kinetics, frame, flux_reference):
-    """Channel specifications and the engine's per-channel reasons for the solver groups in *names*."""
+    """Channel specifications and this package's per-channel reasons for the solver groups in *names*."""
     specs, reasons = {}, {}
     for name in names:
         group = measurements.groups[name]

@@ -8,11 +8,6 @@
 The pressure of the force balance is ``s_press`` times the kinetic pressure (thermal + scaled fast-ion); the kinetic
 profiles, the bootstrap current and the conductivity do not follow it; the factor is recorded with the assembly, the
 fit and every written pressure.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this
-package; the fixture of the correction-return test file imported from its port).  Not ported: the original's
-check that the time-dependent series' fits leave ``s_press`` out of their free sets (the series driver is not part of
-this package; three lines of its first test).
 """
 import numpy as np
 import pytest

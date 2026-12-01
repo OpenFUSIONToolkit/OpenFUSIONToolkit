@@ -7,8 +7,6 @@
 every triangle (``diagnostics._on_mesh_compute_scan``): on a random Delaunay mesh and, when OpenFUSIONToolkit is
 available, on the DIII-D-like mesh of the TokaMaker tests, for random points, every vertex, edge midpoints, points a hair inside and
 outside edges, far-away and non-finite points.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import os
 import sys

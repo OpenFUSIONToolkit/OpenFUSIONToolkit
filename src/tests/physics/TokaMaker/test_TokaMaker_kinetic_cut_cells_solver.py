@@ -24,10 +24,7 @@ and a pressure whose gradient is finite at the boundary: ``p = p_gfile + c p_gfi
     and ``q_95``, and ``get_q`` at psi_N 0.95 reproduces ``q_95`` to 1e-3 (relative; same trace, sign and
     convention).
 
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
-Not ported: the reconstruction's check that the edge gradient case does not converge under ``"off"``; it documents a
-property of the case the reconstruction was developed on, not of the code.
-Its fixture (a synthetic g-file and profile file on a coarser mesh) is rebuilt in code (``kinetic_fit_testing``); the
+Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
 solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import json
@@ -88,7 +85,7 @@ def child(out, kind):
 
 
 def _run(tmp_path_factory, kind):
-    d = tmp_path_factory.mktemp(f"kinrecon_cut_{kind}")
+    d = tmp_path_factory.mktemp(f"kinetic_cut_{kind}")
     out = str(d / "result.json")
     env = _base.child_env(1)
     proc = subprocess.run([sys.executable, os.path.abspath(__file__), out, kind], cwd=str(d), env=env,

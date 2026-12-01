@@ -13,8 +13,6 @@
 * a forward solve (on a stub solver) whose solver output is not captured (buffered Fortran output): a recorded
   failure of that solve with the reason stated, and the same solve with its output captured accepted;
 * the fit's two record helpers when the forward model or the kinetic inputs do not provide what they read.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import os
 from types import SimpleNamespace

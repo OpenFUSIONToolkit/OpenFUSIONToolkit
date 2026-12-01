@@ -3,9 +3,8 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""TokaMaker tests: kinetic reconstruction, two pure functions of the forward model without the solver (new tests,
-not from the reconstruction's own suite; they close gaps found by deliberate one-line bugs that the tests without
-the solver did not catch):
+"""TokaMaker tests: kinetic reconstruction, two pure functions of the forward model without the solver (they
+catch one-line bugs that the other tests without the solver do not catch):
 
 (a) ``verify_states``: the verified-convergence check needs BOTH the axis position and every compared scalar within
     their criteria (an axis-only or scalars-only agreement is a FAIL);

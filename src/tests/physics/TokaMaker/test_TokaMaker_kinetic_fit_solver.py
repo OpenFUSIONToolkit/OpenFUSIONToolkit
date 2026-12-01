@@ -33,9 +33,8 @@ Checked:
     bit-identical before and after), between 0 and the number of coil unknowns, and the boundary displacement
     from the anchor recorded in mm.
 
-Ported from the reconstruction's own test with every bound unchanged.  Its fixture (a synthetic g-file and profile
-file on a coarser mesh) is not part of this repository and is rebuilt in code (``kinetic_fit_testing``); the test
-asserts bounds only, so no reference value had to be replaced.
+Its fixture (a synthetic g-file and profile file on a coarse mesh) is built in code (``kinetic_fit_testing``); the
+test asserts bounds only.
 """
 import dataclasses
 import json

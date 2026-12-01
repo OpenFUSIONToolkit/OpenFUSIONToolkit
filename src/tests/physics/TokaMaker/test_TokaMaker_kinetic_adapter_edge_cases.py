@@ -10,8 +10,6 @@
 * a scalar data_error_upper is broadcast to every sample (it crashed);
 * a channel without data_error_upper is invalid with the reason recorded (only n_samples = 0 was a trace);
 * strict JSON: non-finite floats tagged, the file has no NaN/Infinity token and round-trips exactly.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import json
 

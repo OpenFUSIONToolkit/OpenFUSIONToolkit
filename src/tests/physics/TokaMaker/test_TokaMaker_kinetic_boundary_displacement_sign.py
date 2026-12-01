@@ -9,8 +9,6 @@ radius ``a - d`` lies INSIDE the solved boundary, so the solved boundary is OUTS
 displacement (normal mean, outboard and inboard midplane) is ``+d`` (first order in ``d``); with ``a + d`` it is
 ``-d``.  Bounds (fixed before the first run): midplane crossings to 0.01 mm (bisection on a 1 mm scan), the
 first-order normal mean to 2 % of ``d`` (its second-order error is d/(2a) = 1 %).
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import numpy as np
 import pytest

@@ -9,8 +9,6 @@ workers' temporary directories, the mesh caches keyed on the mesh itself, C-stdi
 cached values (a mutated hit, a time-dependent input on a static geometry, a solver copy with other inputs).
 
 The worker tests fork small processes that do no computation; they need ``os.fork``.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package). Not ported here (they need the reconstruction's time-dependent series driver, its EFIT k-file adapter or its forked Jacobian-column workers and their checks, none of which is part of this package, or they import the package without OpenFUSIONToolkit): test_threads_are_read_from_the_solver_environment_not_the_settings, test_parallel_columns_are_refused_off_linux, test_a_silent_worker_times_out_and_close_kills_it, test_a_result_within_the_bound_is_read, test_a_refused_fork_raises_oserror_and_leaves_nothing, test_stale_worker_directories_of_dead_processes_are_removed_and_nothing_else, test_worker_directory_is_named_after_this_process_and_removed, test_c_stdio_text_is_flushed_before_the_fork_and_written_once.
 """
 import copy
 import os

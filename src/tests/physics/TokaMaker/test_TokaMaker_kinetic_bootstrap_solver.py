@@ -3,19 +3,17 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""The engine's bootstrap through the solver's ``eval_bootstrap`` equals its earlier Python transcription.
+"""The kinetic package's bootstrap through the solver's ``eval_bootstrap`` equals a Python transcription.
 
-On the in-code DIII-D-like equilibrium (the one of ``test_TokaMaker_kinetic_score_solver.py``), on a physics grid of the engine's form
-(points uniform in sqrt(psi_N), clipped to [1e-3, 1 - 5e-5], plus a fine layer at the edge) and with the engine's
+On the in-code DIII-D-like equilibrium (the one of ``test_TokaMaker_kinetic_score_solver.py``), on a physics grid of the package's form
+(points uniform in sqrt(psi_N), clipped to [1e-3, 1 - 5e-5], plus a fine layer at the edge) and with the package's
 geometry route (``get_fsa`` / ``sauter_fc``), :func:`OpenFUSIONToolkit.TokaMaker.kinetic.bootstrap.solver_jdotb` is compared
-with the transcription the engine carried before (Redl 2021 jboot1, kept below as the reference): with an
-impurity in the ion pressure (the engine's call), without one, and with the NRL logarithms.  Bound: 1e-10 of
+with a Python transcription of the formula (Redl 2021 jboot1, kept below as the reference): with an
+impurity in the ion pressure (the package's call), without one, and with the NRL logarithms.  Bound: 1e-10 of
 the peak (double-precision round-off through the gradient stencils on psi_N spacings down to 1e-5; the two
 routes differ in the order of operations only: temperatures sent in keV, gradients on the absolute flux).
 
 ``OFT_env`` is a per-process singleton, so the live work runs in ONE child interpreter.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import json
 import os
@@ -35,7 +33,7 @@ BOUND = 1.0e-10
 EC = 1.602176634e-19
 
 
-# ---------------------------------------------------------------- reference: the earlier engine transcription
+# ---------------------------------------------------------------- reference: Python transcription of the formula
 def _ref_jdotb(x, te, ti, ne, ni, zeff, q, R, eps, ft, F, dpsi, nimp=None, ln_lambda_model="sauter"):
     from OpenFUSIONToolkit.TokaMaker.kinetic.conductivity import coulomb_log_e, coulomb_log_ii
     z = np.clip(ne / ni, 1.0, None)

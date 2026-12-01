@@ -9,8 +9,6 @@ The forward model is replaced by a linear one, ``r(theta) = A (theta - theta_tru
 MAP point and the Laplace covariance are known in closed form; failure injection checks that a
 failed trial is a rejected step, never an accepted state.  The live-solver closure tests are in
 ``test_fit_solver.py``.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 from types import SimpleNamespace
 

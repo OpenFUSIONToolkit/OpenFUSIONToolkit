@@ -9,9 +9,6 @@ default) and the solver's under-relaxation factor (``ForwardSettings.solver_urf`
 For each: the setting is checked and what it did is recorded; the opt-in factor is absent from the default records.
 The fit tests use a mocked forward model (the consistent solve replaced by a stand-in that fails or succeeds by the
 solve's label), so they test the ladder's logic, not a solver.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this
-package).
 """
 from types import SimpleNamespace
 

@@ -6,8 +6,6 @@
 """OpenFUSIONToolkit.TokaMaker.kinetic.measurements: per-slice file and machine bundle round trips.
 
 All values are synthetic (made up in the test).
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import json
 

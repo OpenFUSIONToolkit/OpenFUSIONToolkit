@@ -8,8 +8,6 @@
 * Default 2, left out of ``ForwardSettings.as_dict()`` (records made with the default are unchanged).
 * 3 or 4 recorded in ``as_dict()``; only 2, 3, 4 accepted (``forward.check_fe_order``).
 * The forward model passes the checked order to the solver's ``setup_model`` (source check of the one call).
-
-Ported from the reconstruction's own tests (bodies unchanged; imports re-pointed to this package).
 """
 import inspect
 

@@ -6,8 +6,6 @@
 """``OpenFUSIONToolkit.TokaMaker.kinetic.pressure``: separatrix pressure, the two pressure frames, delivery.
 
 Synthetic only.  The solver-side g-file round trip is in ``test_pressure_frames_solver.py``.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import os
 import sys

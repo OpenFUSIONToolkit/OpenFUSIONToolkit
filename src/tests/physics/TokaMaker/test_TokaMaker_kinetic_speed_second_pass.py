@@ -8,8 +8,6 @@ stale, a stale-directory cleanup that cannot raise, worker pipes numbered 1024 a
 message, the speed settings in a series record without workers, and the boot in the host tag.
 
 The worker tests fork small processes that do no computation; they need ``os.fork``.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package). Not ported here (they need the reconstruction's time-dependent series driver, its EFIT k-file adapter or its forked Jacobian-column workers and their checks, none of which is part of this package, or they import the package without OpenFUSIONToolkit): test_stale_cleanup_cannot_raise_on_planted_names, test_a_worker_is_made_beside_a_planted_name, test_worker_pipes_numbered_1024_and_above, test_time_bound_covers_a_message_that_stopped_half_way, test_a_whole_message_sent_in_pieces_within_the_bound_is_read, test_series_records_the_settings_only_when_given_without_workers, test_host_tag_includes_the_boot_and_falls_back_to_the_host_name, test_boot_id_is_read_or_empty.
 """
 import os
 import resource

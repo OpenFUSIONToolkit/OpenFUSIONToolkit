@@ -110,8 +110,8 @@ from . import solver_rows as _rows
 from .interfaces import MeasurementSet, ResidualTable
 
 #: Process switch: the magnetic groups of :data:`.solver_rows.SOLVER_GROUPS` are modeled by the solver's
-#: reconstruction constraints (on, the default); off: by the engine's own diagnostics (the reference path of the
-#: equivalence tests).  A ``TokaMaker_equilibrium`` copy is always scored by the engine's diagnostics.
+#: reconstruction constraints (on, the default); off: by this package's own diagnostics (the reference path of the
+#: equivalence tests).  A ``TokaMaker_equilibrium`` copy is always scored by this package's diagnostics.
 SOLVER_ROWS = dict(on=True)
 
 #: Groups :func:`score` can model, in evaluation order.

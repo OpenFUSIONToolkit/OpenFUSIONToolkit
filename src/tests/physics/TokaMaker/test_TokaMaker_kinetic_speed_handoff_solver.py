@@ -14,11 +14,8 @@ Checked:
     statistics, final psi), with one geometry evaluation fewer;
 (c) ``forward._stats`` with one ``get_globals`` equals ``_stats`` with two on the same state.
 
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
-Its fixture (a synthetic g-file and profile file on a coarser mesh) is rebuilt in code (``kinetic_fit_testing``); the
-solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.  Not ported here: the
-fit-level identity of the reconstruction's own tests (the default fit equal to the fit with every option off), which is
-not part of this package's tests.
+Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
+solver marker is the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
 """
 import json
 import os

@@ -13,8 +13,6 @@ per-solve iteration record, without OFT (the live checks are in ``test_solver_ma
 * The fit record (``record["solver_iterations"]``) and the series record (``out["solver_iterations"]``) carry the
   iteration record of their own solves, one entry per solve counted in ``n_solves``; a forward model without the
   log leaves both records without the key.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package). Not ported here (they need the reconstruction's time-dependent series driver, its EFIT k-file adapter or its forked Jacobian-column workers and their checks, none of which is part of this package, or they import the package without OpenFUSIONToolkit): test_series_record_carries_the_series_solves, test_series_early_returns_carry_the_iteration_record.
 """
 import os
 import sys

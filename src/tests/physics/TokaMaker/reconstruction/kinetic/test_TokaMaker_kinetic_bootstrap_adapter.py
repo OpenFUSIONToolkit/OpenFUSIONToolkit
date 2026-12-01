@@ -5,13 +5,11 @@
 #------------------------------------------------------------------------------
 """``OpenFUSIONToolkit.TokaMaker.kinetic.bootstrap``: the adapter to the solver's ``eval_bootstrap`` (no solver needed).
 
-A stand-in solver object records what the adapter sends: the option integers that reproduce the engine's
-definitions, temperatures in keV, the impurity density in the ion pressure, and the frame signs.  The numerical
-equivalence with the engine's earlier Python transcription is the solver test ``test_bootstrap_solver.py``.
+A stand-in solver object records what the adapter sends: the option integers of the package's named options,
+temperatures in keV, the impurity density in the ion pressure, and the frame signs.  The numerical equivalence
+with a Python transcription of the formula is the solver test ``test_TokaMaker_kinetic_bootstrap_solver.py``.
 ``evaluate_geometry`` is checked to trace the Sauter surfaces only once when the evaluation returns their geometry
 (its ``sauter_fc`` calls counted on a stand-in), and to store that geometry's f_t and eps each in its own place.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 import inspect
 from types import SimpleNamespace

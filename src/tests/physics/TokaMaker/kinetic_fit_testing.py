@@ -7,14 +7,12 @@
 sawtoothing L-mode slice built IN CODE on the DIII-D-like mesh of the TokaMaker tests (``DIIID_mesh.h5``), so that
 no equilibrium or profile file is needed.
 
-The reconstruction's own tests read a synthetic g-file and a profile-fit file on a coarser copy of this
-mesh.  Here the same case is rebuilt from its generating recipe: the kinetic profiles are the recipe's analytic
+The case is built from its generating recipe: the kinetic profiles are the recipe's analytic
 L-mode profiles (``Hmode_profiles`` families, parameters below; carbon impurity, main-ion density from Z_eff), the
 plasma boundary is the recipe's 16 boundary points (upper single null in the recipe; here isoflux points only, no
 X-point constraint), interpolated to 128 points, with Ip = 1.3 MA and B0 = -2 T at R0 = 1.7 m.  The starting state
 is a uniform-current flux initialization followed by one solve with the recipe's <j_phi> shape and the kinetic
-pressure.  The equilibria therefore differ from the original fixture's (mesh, boundary and starting state differ):
-reference values measured on this fixture are NEW, while bounds and tolerances are the original tests' bounds.
+pressure.  Reference values in the tests are measured on this fixture.
 
 Live work runs in ONE child interpreter per test module (``OFT_env`` is a per-process singleton); the child
 environment sets ``GFORTRAN_UNBUFFERED_PRECONNECTED=y`` before the solver library is loaded, which the forward
@@ -103,7 +101,7 @@ def edge_remedy_for_this_build():
 
 def _setup(**forward_kw):
     """The in-code synthetic case in generation mode; ``forward_kw`` are extra ``ForwardSettings`` keywords (none
-    by default).  Returns ``(fm, kin, src, cfg, init, ip)`` as the original fixture's ``_setup``."""
+    by default).  Returns ``(fm, kin, src, cfg, init, ip)``."""
     from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
     from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
     from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh

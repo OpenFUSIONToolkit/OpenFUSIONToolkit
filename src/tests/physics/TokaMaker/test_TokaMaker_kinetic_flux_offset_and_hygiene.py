@@ -8,8 +8,6 @@ reading of a fitted reference, the solve gauge, and the uncertainty-model / vess
 
 The scorer's diagnostics are replaced by stated model values (no OFT), so the tests check exactly the
 offset logic of ``OpenFUSIONToolkit.TokaMaker.kinetic.score``.  Synthetic numbers only.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package). Not ported here (they need the reconstruction's time-dependent series driver, its EFIT k-file adapter or its forked Jacobian-column workers and their checks, none of which is part of this package, or they import the package without OpenFUSIONToolkit): _kms, test_fitsiref_file_is_scored_with_the_fitted_offset_and_prior, test_fitsiref_reference_loop_switched_off_has_no_prior_and_old_reading_is_an_option, test_calibration_sigma_option_is_refused_for_rule_models_and_recorded, test_vessel_switches_recorded.
 """
 import importlib
 from types import SimpleNamespace

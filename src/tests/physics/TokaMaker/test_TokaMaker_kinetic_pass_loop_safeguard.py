@@ -13,8 +13,6 @@ not restart: on a map whose plain passes diverge the mixing is what converges); 
 criterion
 (``max |j_k - j_{k-1}| / max |j_k| < pass_tol`` with the other consistency tests) at the map's fixed point; plain
 passes never restart.
-
-Ported from the reconstruction's own tests (bodies, bounds and references unchanged; imports re-pointed to this package).
 """
 from types import SimpleNamespace
 

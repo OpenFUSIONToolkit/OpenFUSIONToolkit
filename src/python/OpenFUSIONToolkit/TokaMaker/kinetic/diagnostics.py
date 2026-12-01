@@ -807,7 +807,7 @@ def q(eq, geometry):
 
     Planned: ``get_q`` at the constraint's psi_N (OFT ``q_con`` semantics).
     """
-    raise NotImplementedError("kinrecon.diagnostics.q is a stub (not implemented)")
+    raise NotImplementedError("kinetic.diagnostics.q is a stub (not implemented)")
 
 
 def vloop(eq, geometry):
@@ -816,4 +816,4 @@ def vloop(eq, geometry):
     Needs the current-diffusion model; a static equilibrium has no loop voltage of
     its own.
     """
-    raise NotImplementedError("kinrecon.diagnostics.vloop is a stub (needs the current-diffusion model)")
+    raise NotImplementedError("kinetic.diagnostics.vloop is a stub (needs the current-diffusion model)")
