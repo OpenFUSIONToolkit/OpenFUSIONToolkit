@@ -158,6 +158,38 @@ def test_rows_of_a_current_reversed_set_equal_the_original(F0, monkeypatch):
     assert b.rows_record["orientation"]["discharge"]["ip_sign"] == -1.0
 
 
+def _imas(s_ip):
+    """A made-up IMAS dict (data dictionary 3, COCOS 11) of a discharge with current direction ``s_ip``: the flux
+    loops, probe fields, coil currents and Ip times s_ip, geometry unchanged."""
+    t = [0.0, 0.01, 0.02]
+
+    def sig(v, e):
+        return {"time": t, "data": [s_ip * v] * 3, "data_error_upper": [e] * 3}
+    props = {"ids_properties": {"version_put": {"data_dictionary": "3.41.0"}, "homogeneous_time": 0}}
+    loops = [{"name": "L0", "position": [{"r": 2.0, "z": 0.0}], "flux": sig(0.31, 1.0)},
+             {"name": "L1", "position": [{"r": 1.2, "z": 0.4}], "flux": sig(-0.07, 1.0)}]
+    probes = [{"name": "P0", "position": {"r": 2.0, "z": 0.0}, "poloidal_angle": -np.pi / 2, "field": sig(0.12, 1.0)},
+              {"name": "P1", "position": {"r": 1.1, "z": 0.5}, "poloidal_angle": -0.9, "field": sig(-0.33, 1.0)}]
+    coils = [{"name": "C0", "current": sig(1.0e3, 10.0)}, {"name": "C1", "current": sig(-2.5e3, 10.0)}]
+    return {"magnetics": dict(props, flux_loop=loops, b_field_pol_probe=probes, ip=[sig(1.0e6, 1.0e4)]),
+            "pf_active": dict(props, coil=coils)}
+
+
+@pytest.mark.parametrize("F0", [3.4, -3.4])
+def test_imas_input_of_a_current_reversed_discharge(F0, monkeypatch):
+    """The IMAS reader keeps the lab signs (no magnitude is taken anywhere), and the forward rows of the reversed
+    discharge read through it equal the original's bit for bit."""
+    from OpenFUSIONToolkit.TokaMaker.kinetic.adapters.imas_json import measurements_from_imas
+    roles = {"C0": "fitted", "C1": "held"}
+    ms = {s: measurements_from_imas(_imas(s), 0.01, 0.02, groups=["flux_loop", "bpol_probe", "pf_current", "ip"],
+                                    coil_roles=roles) for s in (1.0, -1.0)}
+    for g in ("flux_loop", "bpol_probe", "pf_current", "ip"):
+        assert _same(ms[-1.0].groups[g].measured, -ms[1.0].groups[g].measured), g
+    a, b = _rows(ms[1.0], F0, monkeypatch), _rows(ms[-1.0], F0, monkeypatch)
+    assert _same(a._fl["target"], b._fl["target"]) and _same(a._probe["measured"], b._probe["measured"])
+    assert a._coils == b._coils and (a.orientation.sign_ip, b.orientation.sign_ip) == (1.0, -1.0)
+
+
 def test_coil_record_in_the_lab_frame(monkeypatch):
     """The solver's coil currents are those of the positive-current frame; the record returns them to the lab.  A
     missing sign would report every coil and the VSC current with the wrong direction for Ip < 0."""
