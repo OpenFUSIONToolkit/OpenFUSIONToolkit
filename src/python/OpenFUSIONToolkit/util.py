@@ -60,19 +60,40 @@ def run_shell_command(command, timeout=10, env_vars=None):
 
 ## @cond
 _NML_INT = re.compile(r"[+-]?\d+")
-_NML_REAL = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eEdD][+-]?\d+)?")
+# Real numbers: an exponent with a letter (E or D), or a signed exponent without one (1.0-100), as Fortran reads
+_NML_REAL = re.compile(r"([+-]?(?:\d+\.?\d*|\.\d+))(?:[eEdD]([+-]?\d+)|([+-]\d+))?")
+# IEEE values accepted by Fortran 2003 input
+_NML_IEEE = re.compile(r"[+-]?(?:inf|infinity|nan)", re.IGNORECASE)
 # Quoted strings (a doubled quote stands for one quote; no line breaks), and the same or a comment
 _NML_STRING = r"'(?:[^'\n]|'')*'|\"(?:[^\"\n]|\"\")*\""
 _NML_STRING_OR_COMMENT = re.compile(_NML_STRING + r"|!.*")
-_NML_STRING_OR_COMMA = re.compile("(" + _NML_STRING + ")|,")
-# Value tokens: a quoted string, a separator, or a bare token
-_NML_TOKEN = re.compile(_NML_STRING + r"|,|[^\s,]+")
+# Value tokens: a quoted string with an optional repeat count, a separator, or a bare token
+_NML_TOKEN = re.compile(r"(?:\d+\*)?(?:" + _NML_STRING + r")|,|[^\s,]+")
 # Assignment target NAME or NAME(subscripts), not preceded by part of a value
 _NML_KEY = re.compile(r"(?<![\w.'\"])([A-Za-z_]\w*(?:\s*\([^()=]*\))?)\s*=")
+# Element or section of a one-dimensional array: NAME(i) or NAME(i:j), 1-based
+_NML_ELEMENT = re.compile(r"([A-Za-z_]\w*)\s*\(\s*(\d+)\s*(?::\s*(\d+)\s*)?\)")
 # Group start (&NAME, $NAME) and group end (/, &END, $END, or a bare & or $)
 _NML_START = re.compile(r"[&$](?!END\b)([A-Za-z_]\w*)", re.IGNORECASE)
 _NML_END = re.compile(r"/|[&$]END\b|[&$](?![A-Za-z_])", re.IGNORECASE)
 ## @endcond
+
+
+def _namelist_float(token):
+    r'''! Real value of a token written as a Fortran real or integer, or `None` when it is not one
+
+    @param token Token text
+    @result `float` or `None`
+    '''
+    m = _NML_REAL.fullmatch(token)
+    if m is not None:
+        exponent = m.group(2) if m.group(2) is not None else m.group(3)
+        if exponent is None:
+            return float(m.group(1))
+        return float(m.group(1) + 'e' + exponent)
+    if _NML_IEEE.fullmatch(token):
+        return float(token)
+    return None
 
 
 def _namelist_scalar(token):
@@ -86,37 +107,23 @@ def _namelist_scalar(token):
         return token[1:-1].replace(2*token[0], token[0])
     if _NML_INT.fullmatch(token):
         return int(token)
-    if _NML_REAL.fullmatch(token):
-        # Fortran double precision exponents (1.0D-3)
-        return float(token.replace('d', 'e').replace('D', 'E'))
-    raise ValueError("Not a namelist literal: {0}".format(token))
-
-
-def _namelist_number(token):
-    r'''! Real value of one entry of a namelist array, or `None` when it is not a number
-
-    @param token Token text
-    @result `float` or `None`
-    '''
-    if _NML_REAL.fullmatch(token):
-        return float(token.replace('d', 'e').replace('D', 'E'))
-    if token[0] in "'\"":
-        return None
-    try:
-        return float(token)
-    except ValueError:
-        return None
+    value = _namelist_float(token)
+    if value is None:
+        raise ValueError("Not a namelist literal: {0}".format(token))
+    return value
 
 
 def _namelist_value(text, as_array=False):
     r'''! Value of one namelist assignment
 
     Numbers give an `int` or `float` for one value and a `float` array for several values or an `r*v` repeat;
-    a null value (`a, , b`, `r*`), which Fortran leaves unchanged, is NaN in its position. Any other content
-    gives the value text with separators turned into spaces (a single token is unquoted).
+    a null value (`a, , b`, `r*`), which Fortran leaves unchanged, is NaN in its position. A single string
+    gives the string without its quotes, and a single other token (a logical, a name) gives its text. Several
+    entries that are not all numbers give their text joined by blanks, with single-quoted strings kept in
+    quotes and double quotes removed, and nulls left out.
 
     @param text Text after the `=` up to the next assignment or the end of the group, without comments
-    @param as_array Return numbers as an array even for a single value
+    @param as_array Return numbers as an array even for a single value, and text as written
     @result Value
     '''
     entries = []
@@ -130,44 +137,52 @@ def _namelist_value(text, as_array=False):
             continue
         after_separator = False
         count, star, value = token.partition('*')
-        if star and _NML_INT.fullmatch(count):
+        if star and count.isdigit():
             entries.extend(int(count)*[value if value else None])
             repeated = True
         else:
             entries.append(token)
-    # A separator before the next name ends the value; it is not a null
-    if entries and (entries[-1] is None) and text.rstrip().endswith(','):
-        entries.pop()
-    numbers = [numpy.nan if entry is None else _namelist_number(entry) for entry in entries]
-    if entries and all(number is not None for number in numbers):
+    if not entries:
+        return numpy.zeros((0,)) if as_array else ''
+    numbers = [numpy.nan if entry is None else _namelist_float(entry) for entry in entries]
+    if all(number is not None for number in numbers):
         if as_array or repeated or len(entries) > 1 or (entries[0] is None):
             return numpy.array(numbers, dtype=float)
+        return _namelist_scalar(entries[0])
+    if len(entries) == 1 and not as_array:
         try:
             return _namelist_scalar(entries[0])
         except ValueError:
-            pass
-    elif not entries and as_array:
-        return numpy.zeros((0,))
-    # Not numbers: the text, with commas outside quoted strings and double quotes removed
-    lines = [line.strip() for line in text.splitlines()]
-    text = ' '.join([line for line in lines if line != ''])
-    text = _NML_STRING_OR_COMMA.sub(lambda m: m.group(1) if m.group(1) else ' ', text)
-    text = text.replace('"', '').strip()
-    if '*' in text:
-        parts = text.split()
-        for i, part in enumerate(parts):
-            if '*' in part:
-                count = part.split('*')
-                if _NML_INT.fullmatch(count[0]):
-                    parts[i] = ' '.join(int(count[0])*[count[1]])
-        return ' '.join(parts)
-    parts = text.split()
-    if len(parts) == 1 and not as_array:
-        try:
-            return _namelist_scalar(parts[0])
-        except ValueError:
-            pass
-    return text
+            return entries[0]
+    return ' '.join(entry[1:-1] if entry[0] == '"' else entry for entry in entries if entry is not None)
+
+
+def _namelist_set_elements(data_dict, name, subscript, value):
+    r'''! Apply an assignment to an element or section of an array read earlier, as Fortran does
+
+    Values fill the elements from the first subscript on; a null leaves its element unchanged.
+
+    @param data_dict Values read so far
+    @param name Key of the array in `data_dict`, or `None` if it has not been read
+    @param subscript Match of `_NML_ELEMENT` for the target
+    @param value Value read for the target (`_namelist_value` with `as_array=True`)
+    @result `True` if applied; `False` if the array is not known, the value is not numeric, or the elements
+    lie outside the array
+    '''
+    if (name is None) or (not isinstance(data_dict[name], numpy.ndarray)) or (not isinstance(value, numpy.ndarray)):
+        return False
+    array = numpy.array(data_dict[name], dtype=float)
+    first = int(subscript.group(2)) - 1
+    last = first + value.size - 1
+    if subscript.group(3) is not None and first + value.size > int(subscript.group(3)):
+        return False
+    if (first < 0) or (last >= array.size):
+        return False
+    for i, entry in enumerate(value):
+        if not numpy.isnan(entry):
+            array[first+i] = entry
+    data_dict[name] = array
+    return True
 
 
 def _namelist_bottom_array(rows, data_dict, nml_keys):
@@ -192,8 +207,9 @@ def _namelist_bottom_array(rows, data_dict, nml_keys):
 
             b_line_space_len = (lambda x:[len(k) for k in x])(b_line[b_line_space_idx])
 
+            # A gap of 10 or more blanks stands for an empty (zero) column
             for k in range(len(b_line_space_idx)):
-                if b_line_space_len[k] < 10: #== min(b_line_space_len):
+                if b_line_space_len[k] < 10:
                     b_line_rmv_idx.append(b_line_space_idx[k])
                 else:
                     b_line[b_line_space_idx[k]] = 0.0
@@ -202,25 +218,26 @@ def _namelist_bottom_array(rows, data_dict, nml_keys):
 
             data_dict['b_arr'][j][0:len(b_line)] = b_line
 
-        except:
+        except ValueError:
             data_dict['b_arr'][j][:] = numpy.nan
 
     if 'RF' not in nml_keys:
         try:
-            data_dict['RF'] = data_dict['b_arr'][0:len(data_dict['TURNFC']),0]
-            data_dict['ZF'] = data_dict['b_arr'][0:len(data_dict['TURNFC']),1]
-            data_dict['WF'] = data_dict['b_arr'][0:len(data_dict['TURNFC']),2]
-            data_dict['HF'] = data_dict['b_arr'][0:len(data_dict['TURNFC']),3]
-            data_dict['AF'] = data_dict['b_arr'][0:len(data_dict['TURNFC']),4]
-            data_dict['AF2'] = data_dict['b_arr'][0:len(data_dict['TURNFC']),5]
+            n_f = len(data_dict['TURNFC'])
+            data_dict['RF'] = data_dict['b_arr'][0:n_f,0]
+            data_dict['ZF'] = data_dict['b_arr'][0:n_f,1]
+            data_dict['WF'] = data_dict['b_arr'][0:n_f,2]
+            data_dict['HF'] = data_dict['b_arr'][0:n_f,3]
+            data_dict['AF'] = data_dict['b_arr'][0:n_f,4]
+            data_dict['AF2'] = data_dict['b_arr'][0:n_f,5]
+        except (KeyError, TypeError):
+            oft_warning('F-coil geometry not set from the table (TURNFC missing or not an array)')
 
-        except:
-            print('Error in determining F-coil data')
-
+    RVS_in_barr = False
     if 'RVS' not in nml_keys:
         try:
-            VS_idx_start = len(data_dict['b_arr'])-len(data_dict['RSISVS']) #len(data_dict['TURNFC'])
-            VS_idx_end = len(data_dict['b_arr'])#len(data_dict['RSISVS'])+VS_idx_start
+            VS_idx_start = len(data_dict['b_arr'])-len(data_dict['RSISVS'])
+            VS_idx_end = len(data_dict['b_arr'])
 
             data_dict['RVS'] = data_dict['b_arr'][VS_idx_start:VS_idx_end,0]
             data_dict['ZVS'] = data_dict['b_arr'][VS_idx_start:VS_idx_end,1]
@@ -230,66 +247,59 @@ def _namelist_bottom_array(rows, data_dict, nml_keys):
             data_dict['AVS2'] = data_dict['b_arr'][VS_idx_start:VS_idx_end,5]
 
             RVS_in_barr = True
+        except (KeyError, TypeError):
+            oft_warning('Vessel geometry not set from the table (RSISVS missing or not an array)')
 
-        except:
-            RVS_in_barr = False
-            print('Error in determining vacuum vessel data')
+    if ('RE' not in nml_keys) and numpy.all(data_dict.get('IECOIL', 0) == 1):
+        try:
+            if 'RF' in data_dict.keys():
+                EC_idx_start = len(data_dict['TURNFC'])
+            else:
+                EC_idx_start = 0
 
-    if 'RE' not in nml_keys:
-        if data_dict['IECOIL'] == 1:
-            try:
-                if 'RF' in data_dict.keys():
-                    EC_idx_start = len(data_dict['TURNFC'])
-                else:
-                    EC_idx_start = 0
+            if RVS_in_barr:
+                EC_idx_end = VS_idx_start
+            else:
+                EC_idx_end = len(data_dict['b_arr'])
 
-                if RVS_in_barr:
-                    EC_idx_end = VS_idx_start
-                else:
-                    EC_idx_end = len(data_dict['b_arr'])
+            data_dict['RE'] = data_dict['b_arr'][EC_idx_start:EC_idx_end,0]
+            data_dict['ZE'] = data_dict['b_arr'][EC_idx_start:EC_idx_end,1]
+            data_dict['WE'] = data_dict['b_arr'][EC_idx_start:EC_idx_end,2]
+            data_dict['HE'] = data_dict['b_arr'][EC_idx_start:EC_idx_end,3]
+            data_dict['ECID'] = data_dict['b_arr'][EC_idx_start:EC_idx_end,4]
+        except (KeyError, TypeError):
+            oft_warning('E-coil geometry not set from the table (TURNFC missing or not an array)')
 
-                data_dict['RE'] = data_dict['b_arr'][EC_idx_start:EC_idx_end,0]
-                data_dict['ZE'] = data_dict['b_arr'][EC_idx_start:EC_idx_end,1]
-                data_dict['WE'] = data_dict['b_arr'][EC_idx_start:EC_idx_end,2]
-                data_dict['HE'] = data_dict['b_arr'][EC_idx_start:EC_idx_end,3]
-                data_dict['ECID'] = data_dict['b_arr'][EC_idx_start:EC_idx_end,4]
 
-            except:
-                print('Error in determining E-coil data')
+def _namelist_line(text, pos):
+    r'''! Line number (1-based) of a position in a text'''
+    return text.count('\n', 0, pos) + 1
 
 
 def read_fortran_namelist(file0, silent=True, b_arr=False):
     r'''Return a dictionary with the parameters in the namelist file (file0)
 
-    All groups (`&NAME ... /`, also ended by `&END` or `$END`) are merged into one dictionary, keyed by the
-    names as written (case is kept). A name assigned again in the same group takes the later value, as in
-    Fortran; a name already read from an earlier group keeps the earlier group's value. Several assignments
-    may share a line; text outside the groups and comments (`!` outside quoted strings) are ignored, and a
-    line containing `comment:` ends the input. A file without group headers is read as one group.
+    All groups (`&NAME ... /`, also ended by `&END`, `$END`, or a bare `&` or `$`) are merged into one
+    dictionary. Names are case-insensitive, as in Fortran: a name is keyed by its spelling at its first
+    assignment, and an assignment to an element or section of an array read earlier (`NAME(i) = ...`,
+    `NAME(i:j) = ...`) sets those elements; one that cannot be applied is kept under its own key, as written. A
+    name assigned again in the same group takes the later value, as in Fortran; a name already read from an
+    earlier group keeps the earlier group's value. Several assignments may share a line; comments (`!` outside
+    quoted strings) and text outside the groups are ignored, but an assignment after the end of a group and
+    before the next one raises `ValueError` (it would not be read). After the first group, `comment:` outside
+    strings and comments ends the input. A file without group headers is read as one group. The last
+    assignment of the file is returned as an array (or, for text, as written).
 
     @param file0 File to read from
     @param silent If false, print dictionary entries after reading
-    @param b_arr Refers to an array at the bottom of the file, if one exists
+    @param b_arr Read the coil and vessel table that follows the namelist terminator of the last assignment
+    (older machine files)
     @result Dictionary containing data from file0.
     '''
     with open(str(file0), 'r') as f:
-        f_lines = f.readlines()
-
-    # The coil and vessel table, when requested, follows the namelist terminator closest to the last assignment
-    table_start = len(f_lines)
-    if b_arr:
-        brk_idx = [i for i, line in enumerate(f_lines) if line.find('/') >= 0]
-        equal_idx = [i for i, line in enumerate(f_lines) if line.find('=') >= 0]
-        table_start = brk_idx[numpy.argmin(abs(numpy.array(brk_idx)-numpy.max(equal_idx)))]
-
-    # Input ends at the last line containing "comment:"
-    end_idx = len(f_lines)
-    for i, line in enumerate(f_lines):
-        if line.find('comment:') >= 0:
-            end_idx = i
+        text = f.read()
 
     # Blank out comments; `masked` also blanks quoted strings, leaving only namelist syntax
-    text = ''.join(f_lines[:min(table_start, end_idx)])
     clean = []
     masked = []
     pos = 0
@@ -306,25 +316,57 @@ def read_fortran_namelist(file0, silent=True, b_arr=False):
     clean = ''.join(clean) + text[pos:]
     masked = ''.join(masked) + text[pos:]
 
-    # Group bodies as (start, end) offsets
+    # The namelist part ends at "comment:" (outside groups) and, with a table, at the terminator after the
+    # last assignment
+    end_input = len(masked)
+    if _NML_START.search(masked) is None:
+        comment = masked.find('comment:')
+        if comment >= 0:
+            end_input = comment
+    table_start = None
+    if b_arr:
+        keys = list(_NML_KEY.finditer(masked, 0, end_input))
+        stop = _NML_END.search(masked, keys[-1].end() if keys else 0, end_input)
+        if stop is None:
+            raise ValueError("No namelist terminator before the table in {0}".format(file0))
+        table_start = stop.end()
+        end_input = stop.end()
+
+    # Group bodies as (start, end) offsets; text after a group's end up to the next group must not assign
     groups = []
-    m = _NML_START.search(masked)
+    outside = []
+    m = _NML_START.search(masked, 0, end_input)
     while m is not None:
-        end = len(masked)
-        stop = _NML_END.search(masked, m.end())
+        end = end_input
+        after = end_input
+        stop = _NML_END.search(masked, m.end(), end_input)
         if stop is not None:
             end = stop.start()
-        m_next = _NML_START.search(masked, m.end())
+            after = stop.end()
+        m_next = _NML_START.search(masked, m.end(), end_input)
         if m_next is not None and m_next.start() < end:
             end = m_next.start()
+            after = end
         groups.append((m.end(), end))
-        m = _NML_START.search(masked, end)
+        m = _NML_START.search(masked, after, end_input)
+        outside_end = m.start() if m is not None else end_input
+        comment = masked.find('comment:', after, outside_end)
+        if comment >= 0:
+            end_input = comment
+            outside_end = comment
+            m = None
+        outside.append((after, outside_end))
     if len(groups) == 0:
         start = 0
-        for stop in _NML_END.finditer(masked):
+        for stop in _NML_END.finditer(masked, 0, end_input):
             groups.append((start, stop.start()))
             start = stop.end()
-        groups.append((start, len(masked)))
+        groups.append((start, end_input))
+    for start, end in outside:
+        stray = _NML_KEY.search(masked, start, end)
+        if stray is not None:
+            raise ValueError("Assignment to {0} on line {1} of {2} follows the end of a namelist group".format(
+                stray.group(1).strip(), _namelist_line(masked, stray.start()), file0))
 
     # Assignments in file order: (group, name, value text)
     assignments = []
@@ -337,21 +379,33 @@ def read_fortran_namelist(file0, silent=True, b_arr=False):
             assignments.append((igroup, key.group(1).strip(), clean[key.end():value_end]))
 
     data_dict = OrderedDict()
+    spelling = {}
     key_group = {}
     for i, (igroup, key, value_text) in enumerate(assignments):
-        if key in key_group and key_group[key] != igroup:
+        element = _NML_ELEMENT.fullmatch(key)
+        name = key.split('(')[0].strip().upper()
+        if key_group.setdefault(name, igroup) != igroup:
             continue
+        if element is not None:
+            value = _namelist_value(value_text, True)
+            if _namelist_set_elements(data_dict, spelling.get(name), element, value):
+                continue
         # The last assignment of the file is always returned as an array (former behavior)
         as_array = (i == len(assignments)-1) and (not b_arr)
-        data_dict[key] = _namelist_value(value_text, as_array)
-        key_group[key] = igroup
+        value = _namelist_value(value_text, as_array)
+        if '(' in key:
+            data_dict[key] = value
+        else:
+            data_dict[spelling.setdefault(name, key)] = value
 
     if b_arr:
         rows = []
-        for line in f_lines[table_start+1:end_idx]:
-            line = line.replace('\n', '').replace(',', ' ').replace('"', '')
+        for line in text[table_start:].splitlines()[1:]:
+            line = line.replace(',', ' ').replace('"', '')
             if (line.find('&') >= 0) or (line.find('/') >= 0):
                 continue
+            if line.find('comment:') >= 0:
+                break
             line = line.split('!')[0].strip()
             if line != '':
                 rows.append(line)

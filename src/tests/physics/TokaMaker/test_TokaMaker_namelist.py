@@ -8,6 +8,7 @@ import os
 import sys
 
 import numpy as np
+import pytest
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', 'python')))
 from OpenFUSIONToolkit.util import read_fortran_namelist
@@ -133,19 +134,70 @@ def test_namelist_null_values(tmp_path):
     assert np.array_equal(nml['XT'], [1.0, 2.0])
 
 
-def test_namelist_unchanged_conventions(tmp_path):
-    '''Conventions the reader keeps: names keep their case, repeat counts and continued lines give arrays,
-    a trailing comma adds nothing, an empty value is an empty string, logicals stay text, string arrays are
-    returned as their text, and the last assignment of the file is returned as an array'''
+def test_namelist_conventions(tmp_path):
+    '''Conventions of the reader: names are case-insensitive as in Fortran (keyed by their first spelling, the
+    later assignment wins), repeat counts and continued lines give arrays, a trailing comma adds nothing, an
+    empty value is an empty string, logicals stay text, string arrays are returned as their text, and the last
+    assignment of the file is returned as an array'''
     path = write_text(tmp_path, "&IN1\n abc = 1\n ABC = 2\n REP = 3*0.5 ! comment\n CONT = 1.0,\n   2.0,\n"
                                 " EMPTY =\n LOGS = .T., F\n NAMES = 'A1', 'B2'\n LAST = 7\n/\n")
     nml = read_fortran_namelist(path)
-    assert nml['abc'] == 1 and nml['ABC'] == 2
+    assert nml['abc'] == 2 and 'ABC' not in nml
     assert np.array_equal(nml['REP'], [0.5, 0.5, 0.5]) and np.array_equal(nml['CONT'], [1.0, 2.0])
     assert nml['EMPTY'] == ''
     assert nml['LOGS'].split() == ['.T.', 'F']
     assert nml['NAMES'].replace("'", ' ').split() == ['A1', 'B2']
     assert isinstance(nml['LAST'], np.ndarray) and np.array_equal(nml['LAST'], [7.0])
+
+
+def test_namelist_element_assignments(tmp_path):
+    '''An assignment to an element or section of an array read earlier sets those elements (a null leaves its
+    element unchanged); one that cannot be applied is kept under its own key'''
+    path = write_text(tmp_path, "&IN1\n FWTSI = 4*1.0\n fwtsi(2) = 0.0\n FWTSI(3:4) = , 5.0\n"
+                                " OTHER(2) = 3.0\n FWTSI(9) = 1.0\n LAST = 0\n/\n")
+    nml = read_fortran_namelist(path)
+    assert np.array_equal(nml['FWTSI'], [1.0, 0.0, 1.0, 5.0])
+    assert nml['OTHER(2)'] == 3.0 and nml['FWTSI(9)'] == 1.0
+
+
+def test_namelist_comment_marker(tmp_path):
+    '''"comment:" inside a "!" comment or a quoted string is ignored; after the first group it ends the input,
+    so the text that follows (which may contain "&", "/" or "=") is not read'''
+    path = write_text(tmp_path, "! comment: written by a tool\n&IN1\n NAME = 'comment: x'\n XA = 1.0\n/\n"
+                                "comment: free text, A = 1 / & B = 2\n")
+    nml = read_fortran_namelist(path)
+    assert nml['NAME'] == 'comment: x' and nml['XA'] == 1.0
+    assert list(nml.keys()) == ['NAME', 'XA']
+
+
+def test_namelist_assignment_after_group_end(tmp_path):
+    '''A bare "$" or "&" ends a group (older files); an assignment that follows it outside any group, which a
+    Fortran program would not read, raises instead of being dropped'''
+    path = write_text(tmp_path, "&IN1\n A = 1\n B = 2 $\n C = 3\n/\n")
+    with pytest.raises(ValueError, match='C on line 4'):
+        read_fortran_namelist(path)
+    path = write_text(tmp_path, "$IN1 A = 1, B = 2 $\n$IN2 C = 3 $END\n", 'old.nml')
+    nml = read_fortran_namelist(path)
+    assert nml['A'] == 1 and nml['B'] == 2 and np.array_equal(nml['C'], [3.0])
+
+
+def test_namelist_repeated_strings(tmp_path):
+    '''Repeat counts apply to quoted strings as a whole, including strings with blanks'''
+    path = write_text(tmp_path, "&IN1\n S = 2*'A B', 'C'\n T = 'x y'\n LAST = 0\n/\n")
+    nml = read_fortran_namelist(path)
+    assert nml['S'] == "'A B' 'A B' 'C'"
+    assert nml['T'] == 'x y'
+
+
+def test_namelist_number_forms(tmp_path):
+    '''Fortran input forms: a signed exponent without a letter (as written for three digit exponents) is a
+    number, a trailing null before the next name is kept, and a token Fortran would not read as a number (Python
+    digit grouping) stays text'''
+    path = write_text(tmp_path, "&IN1\n XE = 1.0-100\n XN = 1.0, ,\n XG = 1_0\n LAST = 0\n/\n")
+    nml = read_fortran_namelist(path)
+    assert nml['XE'] == 1.0E-100
+    assert np.array_equal(nml['XN'], [1.0, np.nan], equal_nan=True)
+    assert nml['XG'] == '1_0'
 
 
 def test_namelist_bottom_table(tmp_path):
@@ -156,3 +208,42 @@ def test_namelist_bottom_table(tmp_path):
     assert nml['b_arr'].shape == (3, 6)
     assert np.array_equal(nml['RF'], [1.0, 1.1]) and np.array_equal(nml['ZF'], [0.5, -0.5])
     assert np.array_equal(nml['RVS'], [2.0]) and np.array_equal(nml['HVS'], [0.05])
+
+
+def test_namelist_bottom_table_terminator_on_last_line(tmp_path):
+    '''With b_arr=True the table starts after the terminator that follows the last assignment, also when the
+    terminator shares that assignment's line or a comment there holds a "/"; without a terminator it raises'''
+    table = " 1.0 0.5 0.1 0.2 0.0 0.0\n 1.1 -0.5 0.1 0.2 0.0 0.0\n 2.0 0.0 0.05 0.05 0.0 0.0\n"
+    for tail in (" IECOIL = 0 /\n", " IECOIL = 0 ! A/m\n/\n"):
+        path = write_text(tmp_path, "&IN3\n TURNFC = 1., 1.\n RSISVS = 1*0.\n" + tail + table)
+        nml = read_fortran_namelist(path, b_arr=True)
+        assert nml['IECOIL'] == 0 and nml['b_arr'].shape == (3, 6)
+        assert np.array_equal(nml['RF'], [1.0, 1.1]) and np.array_equal(nml['RVS'], [2.0])
+    path = write_text(tmp_path, " TURNFC = 1., 1.\n RSISVS = 1*0.\n IECOIL = 0\n" + table, 'noterm.nml')
+    with pytest.raises(ValueError, match='terminator'):
+        read_fortran_namelist(path, b_arr=True)
+
+
+def test_read_kfile_nulls_and_case(tmp_path):
+    '''read_kfile reads names in any case and applies element assignments; a null measurement or weight (which
+    Fortran would leave at the program default) raises'''
+    from OpenFUSIONToolkit.TokaMaker.util import read_kfile
+    machine = {'MPNAM2': ['PRB1', 'PRB2'], 'LPNAME': ['LOOP1', 'LOOP2'],
+               'ECOIL': {'ECOIL001': [], 'ECOIL002': []}, 'FCOIL': {'FCOIL001': [], 'FCOIL002': []}}
+    text = ("&in1\n coils = 1.0, 2.0\n fwtsi = 1.0, 0.0\n expmp2 = 0.1, 0.2  fwtmp2 = 1.0, 0.0\n"
+            " brsp = 10., 20.\n fwtfc = 0., 1.\n ecurrt = 5., 6.\n fwtec = 1., 1.\n fwtsi(2) = 0.5\n/\n")
+    probes, loops, _, _, _ = read_kfile(write_text(tmp_path, text, 'k.in'), machine)
+    assert [list(v) for v in probes.values()] == [[0.1, 1.0], [0.2, 0.0]]
+    assert [list(v) for v in loops.values()] == [[1.0, 1.0], [2.0, 0.5]]
+    text = KFILE_TWO_GROUPS.replace('FWTMP2 = 1.0, 0.0', 'FWTMP2 = 1.0, ,')
+    with pytest.raises(ValueError, match='FWTMP2'):
+        read_kfile(write_text(tmp_path, text, 'knull.in'), machine)
+
+
+def test_read_mhdin_names_with_blanks(tmp_path):
+    '''Quoted probe and loop names may contain blanks'''
+    from OpenFUSIONToolkit.TokaMaker.util import read_mhdin
+    text = MHDIN_SEVERAL_PER_LINE.replace("'PRB1', 'PRB2'", "'PRB 1', 'PRB 2'")
+    machine, _ = read_mhdin(write_text(tmp_path, text, 'mhdin.dat'))
+    assert machine['MPNAM2'] == ['PRB 1', 'PRB 2']
+    assert list(machine['AMP2'].keys()) == ['PRB 1', 'PRB 2']
