@@ -1709,9 +1709,13 @@ def coil_residual_record(tab, ms, coil_roles):
 
     The coil currents are not parameters of the fit: the forward solve's least squares chooses them against the
     magnetics, the measured currents and the boundary anchor rows together (:mod:`.forward`), so a coil that
-    ends well away from its measurement says those rows disagree.  Per coil with a role other than ``"free"``:
-    the normalized residual ``w (model - measured) / sigma``; over them the rms, the largest magnitude with its
-    coil, and the coils at or above :data:`COIL_RESIDUAL_REPORT_LEVEL`.  A record only: nothing reads it."""
+    ends well away from its measurement says those rows disagree.  Per coil with a role other than ``"free"``
+    (held and fitted, ``coils_counted``): the normalized residual ``w (model - measured) / sigma``; over them the rms,
+    the largest magnitude with its coil, and the coils at or above :data:`COIL_RESIDUAL_REPORT_LEVEL`.  Held coils are
+    pinned to their measurement (within the held half-width), so their residual is near zero by construction and
+    lowers that rms; ``fitted`` gives ``n``, ``rms_sigma`` and the largest magnitude over the fitted coils alone (the
+    coils whose measurement rows enter the solve's least squares and the fit's residual).  A record only: nothing
+    reads it."""
     if tab is None or ms is None or "pf_current" not in getattr(tab, "model", {}) or "pf_current" not in ms.groups:
         return dict(available=False, note="no scored pf_current group")
     grp = ms.groups["pf_current"]
@@ -1726,7 +1730,13 @@ def coil_residual_record(tab, ms, coil_roles):
     i = int(np.argmax(np.abs(r)))
     lvl = COIL_RESIDUAL_REPORT_LEVEL
     flags = [dict(coil=n, residual_sigma=float(v)) for n, v in zip(lab, r) if abs(v) >= lvl]
-    return dict(available=True, n=int(r.size), rms_sigma=float(np.sqrt(np.mean(r ** 2))),
+    fit_m = np.array([coil_roles.get(n) == "fitted" for n in lab], dtype=bool)
+    rf, lf = r[fit_m], [n for n, k in zip(lab, fit_m) if k]
+    jf = int(np.argmax(np.abs(rf))) if rf.size else None
+    fitted = dict(n=int(rf.size), rms_sigma=(float(np.sqrt(np.mean(rf ** 2))) if rf.size else None),
+                  max_abs_sigma=(float(abs(rf[jf])) if rf.size else None), max_coil=(lf[jf] if rf.size else None))
+    return dict(available=True, coils_counted="held and fitted", fitted=fitted,
+                n=int(r.size), rms_sigma=float(np.sqrt(np.mean(r ** 2))),
                 max_abs_sigma=float(abs(r[i])), max_coil=lab[i], max_residual_sigma=float(r[i]),
                 residual_sigma={n: float(v) for n, v in zip(lab, r)},
                 report_level_sigma=lvl, flags=flags, flagged=bool(flags),

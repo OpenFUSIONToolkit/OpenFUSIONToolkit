@@ -425,6 +425,10 @@ def test_coil_residual_record_is_a_record_of_the_constrained_coils():
     assert rec["residual_sigma"]["A"] == pytest.approx(-3.5) and rec["residual_sigma"]["B"] == pytest.approx(1.0)
     assert rec["max_coil"] == "A" and rec["max_abs_sigma"] == pytest.approx(3.5)
     assert rec["rms_sigma"] == pytest.approx(np.sqrt((3.5 ** 2 + 1.0 + 0.0) / 3.0))
+    # the held coil (residual 0 by construction) is counted above and named; the fitted coils alone apart
+    assert rec["coils_counted"] == "held and fitted"
+    assert rec["fitted"]["n"] == 2 and rec["fitted"]["rms_sigma"] == pytest.approx(np.sqrt((3.5 ** 2 + 1.0) / 2.0))
+    assert rec["fitted"]["max_coil"] == "A" and rec["fitted"]["max_abs_sigma"] == pytest.approx(3.5)
     assert rec["flagged"] and [f["coil"] for f in rec["flags"]] == ["A"]
     assert rec["report_level_sigma"] == FIT.COIL_RESIDUAL_REPORT_LEVEL == 3.0
     quiet = FIT.coil_residual_record(ResidualTable(ms, model={"pf_current": np.asarray(g.measured, float)}), ms, roles)
