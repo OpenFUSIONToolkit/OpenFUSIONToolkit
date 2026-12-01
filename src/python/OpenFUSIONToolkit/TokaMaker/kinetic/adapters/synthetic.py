@@ -24,7 +24,16 @@ own generator, seeded by ``numpy.random.SeedSequence([seed, crc32(name)])``:
 adding, removing or reordering one group never changes another group's noise
 or dropout.
 
-Dropout marks channels invalid (``valid = False``); their values are kept.
+Dropout marks channels invalid (``valid = False``); their values are kept.  A
+channel whose model value is not finite, or whose sigma is not finite and > 0,
+is invalid as well, listed in the group's ``meta["invalid_value"]`` /
+``meta["invalid_sigma"]``.
+
+Stated, never guessed: an MSE group needs its ``quantity`` in ``group_meta``
+(``"polarisation_angle"`` or ``"tan_polarisation_angle"``: the form the model
+values are in); a ``pf_current`` group needs ``coil_roles`` (recorded in its
+``meta["coil_roles"]``) and carries ``coil_names`` (from the sensor set, else
+the labels).
 
 @authors Daniel Burgess
 @date November 2026
@@ -35,7 +44,8 @@ import zlib
 
 import numpy as np
 
-from ..interfaces import ConstraintGroup, MeasurementSet
+from ..diagnostics import MSE_QUANTITIES
+from ..interfaces import COIL_ROLES, ConstraintGroup, MeasurementSet
 from . import sigma_from_model
 
 
@@ -74,7 +84,7 @@ def _dropout_mask(spec, labels, rng):
 
 def synthetic_measurements(machine, model, noise, seed=0, dropout=None, time=0.0,
                            time_window=0.0, add_noise=True, group_meta=None,
-                           meta=None):
+                           meta=None, coil_roles=None):
     """Build a :class:`MeasurementSet` from model values.
 
     Parameters
@@ -99,7 +109,11 @@ def synthetic_measurements(machine, model, noise, seed=0, dropout=None, time=0.0
         noiseless closure test.
     group_meta : dict, optional
         Group name -> extra ``meta`` entries (e.g. ``{"mse": {"er_corrected":
-        True}}``).
+        True, "quantity": "tan_polarisation_angle"}}``); the MSE ``quantity``
+        is required.
+    coil_roles : dict, optional
+        Coil name -> role (:data:`..interfaces.COIL_ROLES`) for every coil
+        channel; required when ``model`` has ``pf_current``.
     """
     meta = dict(meta or {})
     meta.setdefault("source", "synthetic")
@@ -137,9 +151,23 @@ def synthetic_measurements(machine, model, noise, seed=0, dropout=None, time=0.0
             # a channel with sigma <= 0 (e.g. a relative model on a zero model value) cannot be scored
             gmeta["invalid_sigma"] = [labels[i] for i in np.flatnonzero(bad_sigma)]
             keep = keep & ~bad_sigma
-        if name == "mse":
-            gmeta["quantity"] = "tan_polarisation_angle"
+        bad_value = ~np.isfinite(measured)
+        if np.any(bad_value):
+            gmeta["invalid_value"] = [labels[i] for i in np.flatnonzero(bad_value)]
+            keep = keep & ~bad_value
         gmeta.update(group_meta.get(name, {}))
+        if name == "mse" and gmeta.get("quantity") not in MSE_QUANTITIES:
+            raise ValueError(f"mse: state the quantity of the model values in group_meta['mse']['quantity'], one of "
+                             f"{MSE_QUANTITIES}")
+        if name == "pf_current":
+            geometry.setdefault("coil_names", list(labels))
+            if coil_roles is None:
+                raise ValueError(f"pf_current: state coil_roles (coil name -> one of {COIL_ROLES}) for every coil")
+            roles = {str(k): str(v) for k, v in dict(coil_roles).items()}
+            names = [str(n) for n in geometry["coil_names"]]
+            if any(n not in roles for n in names) or any(v not in COIL_ROLES for v in roles.values()):
+                raise ValueError(f"pf_current: coil_roles must give one of {COIL_ROLES} for every coil {names}")
+            gmeta["coil_roles"] = roles
         ms.groups[name] = ConstraintGroup(name=name, labels=labels, measured=measured,
                                           sigma=sigma, valid=keep, geometry=geometry,
                                           meta=gmeta)

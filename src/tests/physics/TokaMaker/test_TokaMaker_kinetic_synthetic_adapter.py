@@ -131,3 +131,38 @@ def test_errors_and_file_round_trip(tmp_path):
         np.testing.assert_array_equal(ms.groups[g].measured, back.groups[g].measured)
         np.testing.assert_array_equal(ms.groups[g].valid, back.groups[g].valid)
         assert back.groups[g].meta["sigma_model"] == ms.groups[g].meta["sigma_model"]
+
+
+def test_mse_quantity_must_be_stated():
+    m = _machine()
+    model = {"mse": [0.1, 0.2]}
+    noise = {"mse": {"sigma_model": "absolute", "sigma": 1e-3}}
+    with pytest.raises(ValueError, match="quantity"):
+        synthetic_measurements(m, model, noise)
+    with pytest.raises(ValueError, match="quantity"):
+        synthetic_measurements(m, model, noise, group_meta={"mse": {"quantity": "gamma_deg"}})
+    for q in ("polarisation_angle", "tan_polarisation_angle"):
+        g = synthetic_measurements(m, model, noise, group_meta={"mse": {"quantity": q}}).groups["mse"]
+        assert g.meta["quantity"] == q
+
+
+def test_non_finite_model_value_is_invalid_and_recorded():
+    m = _machine()
+    model = _model(m)
+    model["flux_loop"][3] = np.nan
+    g = synthetic_measurements(m, model, {**NOISE, "flux_loop": {"sigma_model": "absolute", "sigma": 1e-3}},
+                               seed=1).groups["flux_loop"]
+    assert not g.valid[3] and g.valid.sum() == g.valid.size - 1
+    assert g.meta["invalid_value"] == ["L3"]
+
+
+def test_coil_currents_need_roles_and_carry_coil_names():
+    m = MachineBundle(machine="toy", sensors={"pf_current": {"labels": ["C1", "C2"]}})
+    model = {"pf_current": [1.0e3, -2.0e3]}
+    noise = {"pf_current": {"sigma_model": "absolute", "sigma": 10.0}}
+    with pytest.raises(ValueError, match="coil_roles"):
+        synthetic_measurements(m, model, noise)
+    with pytest.raises(ValueError, match="coil_roles"):
+        synthetic_measurements(m, model, noise, coil_roles={"C1": "held"})
+    g = synthetic_measurements(m, model, noise, coil_roles={"C1": "held", "C2": "fitted"}).groups["pf_current"]
+    assert list(g.geometry["coil_names"]) == ["C1", "C2"] and g.meta["coil_roles"] == {"C1": "held", "C2": "fitted"}
