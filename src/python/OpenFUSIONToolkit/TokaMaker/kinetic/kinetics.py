@@ -527,7 +527,13 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
         elif kind == "impurity_density":
             if np.any(arr[inside] < 0):
                 raise ValueError(f"impurity density {name!r} is negative inside the plasma")
-            zc = zeff_from_impurity_density(out["ne"], arr, z)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                zc = zeff_from_impurity_density(out["ne"], arr, z)
+            if not np.all(np.isfinite(zc)):
+                i = int(np.argmin(np.isfinite(zc)))
+                raise ValueError(f"Z_eff from the impurity density {name!r} is not finite at {coordinate} = "
+                                 f"{x[i]:.4g} (n_e = {out['ne'][i]:.3e}): an impurity density needs n_e > 0 at every "
+                                 "point of the table, also outside the plasma")
         else:
             raise ValueError(f"candidate {name!r}: kind must be 'zeff' or 'impurity_density'")
         cand[name] = zc
@@ -564,6 +570,11 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
         i = int(np.argmin(np.where(inside, ni, np.inf)))
         raise ValueError(f"main-ion density from quasineutrality is <= 0 at {coordinate} = {x[i]:.4g} "
                          f"(n_e {out['ne'][i]:.3e}, n_fast {nf[i]:.3e}, Z n_imp {z * nimp[i]:.3e}): inputs inconsistent")
+    for k, v in (("zeff", zeff), ("nimp", nimp), ("ni", ni)):
+        if not np.all(np.isfinite(v)):
+            i = int(np.argmin(np.isfinite(v)))
+            raise ValueError(f"derived {k!r} is not finite at {coordinate} = {x[i]:.4g} (n_e {out['ne'][i]:.3e}, "
+                             f"n_fast {nf[i]:.3e}): every stored array must be finite on the whole table")
     rec["fast_ion_fraction_of_ne"] = dict(axis=float(nf[0] / out["ne"][0]), max=float(np.max(nf[inside] / out["ne"][inside])))
     if ni_reference is not None:
         nr = np.asarray(ni_reference, dtype=float)

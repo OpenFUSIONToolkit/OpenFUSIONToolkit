@@ -462,3 +462,18 @@ def test_shift_electrons_to_separatrix_te():
     assert rec["applied"] is False and np.array_equal(t3, flat) and np.array_equal(n3, ne) and "does not fall" in rec["reason"]
     with pytest.raises(ValueError):
         KIN.shift_electrons_to_separatrix_te(x[::-1], ne, te)
+
+
+def test_zero_density_outside_the_plasma_with_an_impurity_density_is_refused():
+    """A table padded with n_e = 0 beyond psi_N = 1 and an impurity-density candidate would give an infinite Z_eff and
+    NaN densities there: refused at assembly with the place named, never stored."""
+    ne = np.where(PSI > 1.0, 0.0, NE)
+    nimp = np.where(PSI > 1.0, 0.0, _nimp())
+    with pytest.raises(ValueError, match="not finite at psi_n = 1.01"):
+        KI.assemble_kinetic_inputs(PSI, ne, TE, TI, zeff_candidates={"cer": ("impurity_density", nimp)},
+                                   zeff_source="cer", z_imp=6.0, coordinate="psi_n", n_fast="none",
+                                   ti_coverage=TI_COV)
+    # with a Z_eff candidate the same padding stores finite arrays
+    k = KI.assemble_kinetic_inputs(PSI, ne, TE, TI, zeff_candidates={"z": ("zeff", np.full_like(PSI, 1.5))},
+                                   zeff_source="z", z_imp=6.0, coordinate="psi_n", n_fast="none", ti_coverage=TI_COV)
+    assert all(np.all(np.isfinite(v)) for v in (k.zeff, k.nimp, k.ni))
