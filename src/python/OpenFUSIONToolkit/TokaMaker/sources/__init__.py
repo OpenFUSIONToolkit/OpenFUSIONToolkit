@@ -52,7 +52,7 @@ from .conventions import (AmbiguousConventionError, enclosed_current, jdotb_from
                           rho_to_psi_n, toroidal_frames)
 from .provider import SOURCES_VERSION, NonInductiveSources, Provenance
 from .arrays import from_arrays
-from .imas import from_imas, to_imas
+from .imas import from_imas
 from .slowing_down import IonSpecies, classical_moments
 from .beam import NeutralBeam, SimpleBeamModel, current_fractions_from_power, power_fractions_from_current
 from .beam_optics import Aperture, BeamOptics, DivergenceComponent, optics_from_ids
@@ -61,7 +61,7 @@ from .ec import ECLauncher, SimpleECModel
 
 __all__ = [
     "AmbiguousConventionError", "NonInductiveSources", "Provenance", "SOURCES_VERSION",
-    "from_arrays", "from_imas", "to_imas", "IonSpecies", "classical_moments", "NeutralBeam", "SimpleBeamModel",
+    "from_arrays", "from_imas", "IonSpecies", "classical_moments", "NeutralBeam", "SimpleBeamModel",
     "Aperture", "BeamOptics", "DivergenceComponent", "optics_from_ids", "FluxSurfaceField",
     "power_fractions_from_current", "current_fractions_from_power", "ECLauncher", "SimpleECModel",
     "enclosed_current", "jdotb_from_jpar", "jpar_from_jdotb", "p_fast_from_energy_density",

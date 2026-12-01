@@ -31,8 +31,12 @@ sawtooth (701) entries are excluded (the reconstruction computes its own bootstr
 current).  Any other source with a non-zero ``j_parallel`` is REFUSED unless
 the caller classifies it in ``classify``.
 
-Sign: the DD defines ``j_parallel = <J.B>/B0`` with the producer's signed B0, so the co-Ip
-part of ``<J.B>`` is ``j_parallel |B0| sign(Ip)``; the result is stored relative to Ip.
+Sign: the DD defines ``j_parallel = <J.B>/B0`` with the producer's signed B0.  A co-Ip current
+has ``J_phi`` with the sign of Ip and ``B_phi`` has the sign of B0, so its ``<J.B>`` has the sign
+``sign(Ip) sign(B0)`` and its ``j_parallel`` the sign of Ip, whatever the sign of B0.  The result
+is stored relative to Ip, ``<J.B>_rel = j_parallel |B0| sign(Ip)`` (co-Ip positive), for either
+sign of Ip and of B0.  The sign of Ip is read from the IDS at the nearest time within the
+slice tolerance (``max_time_offset``, or half the window), or given as ``ip_sign``.
 
 Fast-ion pressure: the DD cannot say whether ``pressure_fast_parallel/perpendicular`` hold
 one third of the true pressures (OMAS, IMAS.jl, FUSE and every OMFIT export) or the true
@@ -52,7 +56,7 @@ import numpy as np
 from .conventions import AmbiguousConventionError, array_sha256, p_fast_from_imas_components, p_fast_from_true
 from .provider import NonInductiveSources, Provenance
 
-__all__ = ["from_imas", "to_imas", "DRIVEN_SOURCE_INDICES", "EXCLUDED_SOURCE_INDICES"]
+__all__ = ["from_imas", "DRIVEN_SOURCE_INDICES", "EXCLUDED_SOURCE_INDICES"]
 
 DRIVEN_SOURCE_INDICES = {2: "nbi", 3: "ec", 4: "lh", 5: "ic", 6: "fusion", 100: "auxiliary", 101: "ic_nbi",
                          102: "ic_fusion", 103: "ic_nbi_fusion", 104: "ec_lh", 105: "ec_ic", 106: "lh_ic",
@@ -94,7 +98,8 @@ def _arr(block, key):
     return a if a.size else None
 
 
-def _ip_sign(dd, time, ip_sign):
+def _ip_sign(dd, time, ip_sign, tol):
+    """Sign of Ip at ``time`` from the IDS, read at the nearest time within ``tol`` [s] (refused otherwise)."""
     if ip_sign is not None:
         if ip_sign not in (1, -1):
             raise AmbiguousConventionError("ip_sign must be +1 or -1")
@@ -105,7 +110,7 @@ def _ip_sign(dd, time, ip_sign):
     if ip is not None and np.size(ip):
         ip = np.asarray(ip, float)
         if t is not None and len(t) == ip.size:
-            i = int(np.argmin(np.abs(np.asarray(t, float) - time)))
+            i = _nearest(np.asarray(t, float), time, tol, "core_profiles.global_quantities.ip")
             val, where = ip[i], f"core_profiles.global_quantities.ip[{i}] (time nearest to {time:g} s)"
         elif ip.size == 1:
             val, where = ip.flat[0], "core_profiles.global_quantities.ip (single value)"
@@ -117,7 +122,7 @@ def _ip_sign(dd, time, ip_sign):
     slices = dd.get("equilibrium", {}).get("time_slice", [])
     if slices:
         if eq_t is not None and len(eq_t) == len(slices):
-            i = int(np.argmin(np.abs(np.asarray(eq_t, float) - time)))
+            i = _nearest(np.asarray(eq_t, float), time, tol, "equilibrium.time_slice")
         elif len(slices) == 1:
             i = 0
         else:
@@ -127,6 +132,14 @@ def _ip_sign(dd, time, ip_sign):
         if isinstance(v, (int, float)) and v != 0:
             return float(np.sign(v)), f"equilibrium.time_slice[{i}].global_quantities.ip"
     raise AmbiguousConventionError("the sign of Ip is not in the IDS at this time; pass ip_sign")
+
+
+def _nearest(times, time, tol, what):
+    i = int(np.argmin(np.abs(times - time)))
+    if abs(times[i] - time) > tol + 1e-12:
+        raise AmbiguousConventionError(f"{what}: nearest time {times[i]:g} s is more than {tol:g} s from {time:g} s; "
+                                       "pass ip_sign")
+    return i
 
 
 def _b0(dd, time, B0, R0):
@@ -188,7 +201,9 @@ def from_imas(dd, time, rho, *, fast_pressure_components, time_window=0.0, max_t
     if rho.ndim != 1 or np.any(np.diff(rho) <= 0):
         raise ValueError("rho must be strictly increasing")
     classify = dict(classify or {})
-    sip, ip_origin = _ip_sign(dd, time, ip_sign)
+    if time_window <= 0 and max_time_offset is None and ip_sign is None:
+        raise AmbiguousConventionError("time_window = 0 needs max_time_offset (nearest-slice tolerance) [s]")
+    sip, ip_origin = _ip_sign(dd, time, ip_sign, 0.5 * time_window if time_window > 0 else max_time_offset)
     b0_signed, r0, b0_origin = _b0(dd, time, B0, R0)
     B0abs = abs(b0_signed)
 
@@ -249,14 +264,20 @@ def from_imas(dd, time, rho, *, fast_pressure_components, time_window=0.0, max_t
         times = _slice_times(blocks, cp.get("time"))
         sel, off = _select(times, time, time_window, max_time_offset)
         offsets.append(off)
-        species = []
+        species, labels_of_slice = [], []
         for b in (blocks[i] for i in sel):
+            labels = []
             for j, ion in enumerate(b.get("ion", [])):
                 el = (ion.get("element") or [{}])[0]
                 label = ion.get("label") or f"ion{j}_A{el.get('a')}_Z{el.get('z_n')}"
+                labels.append(label)
                 species.append((label, ("ion", j)))
+            labels_of_slice.append(labels)
             if include_fast_electrons:
                 species.append(("electrons", ("electrons", None)))
+        if any(lab != labels_of_slice[0] for lab in labels_of_slice):
+            raise ValueError("the ion species (labels, in order) differ between the slices of the window: "
+                             f"{labels_of_slice}; average over a window with one species list")
         seen = []
         for label, (kind, j) in species:
             if (label, kind, j) in seen:
@@ -269,7 +290,7 @@ def from_imas(dd, time, rho, *, fast_pressure_components, time_window=0.0, max_t
                 pars.append(onto(blk, "pressure_fast_parallel"))
                 perps.append(onto(blk, "pressure_fast_perpendicular"))
                 dens.append(onto(blk, "density_fast"))
-            def mean(lst, what=""):
+            def mean(lst, what, label=label):
                 if all(x is None for x in lst):
                     return None
                 if any(x is None for x in lst):
@@ -315,46 +336,3 @@ def from_imas(dd, time, rho, *, fast_pressure_components, time_window=0.0, max_t
     return NonInductiveSources(rho=rho, time=time, time_window=time_window, B0=B0abs, R0=r0, jdotb=jdotb,
                                p_fast=p_fast, n_fast=n_fast, p_par=p_par, p_perp=p_perp,
                                provenance=prov)
-
-
-def to_imas(sources, *, ip_sign, bt_sign, source_index=None, species_labels=None):
-    r"""Minimal ``core_sources`` + ``core_profiles`` IDS dict holding ``sources`` (one slice).
-
-    Inverse of :func:`from_imas` with ``fast_pressure_components="imas_one_third"``:
-    ``j_parallel = <J.B>_rel sign(Ip) / |B0|`` and B0 is written signed (``bt_sign``); fast
-    pressures are written as one-third components of the true pressures (or of the isotropic
-    p_fast when no anisotropy is stored).  ``source_index`` maps source names to DD indices
-    (default: names starting with ``nbi``/``ec`` get 2/3, anything else 100 = auxiliary).
-    """
-    if ip_sign not in (1, -1) or bt_sign not in (1, -1):
-        raise AmbiguousConventionError("ip_sign and bt_sign must be +1 or -1")
-    src_index = dict(source_index or {})
-    rho = sources.rho.tolist()
-    out_src = []
-    for name, jb in sources.jdotb.items():
-        idx = src_index.get(name, 2 if name.lower().startswith("nbi") else 3 if name.lower().startswith("ec") else 100)
-        out_src.append({"identifier": {"index": idx, "name": name},
-                        "profiles_1d": [{"time": sources.time, "grid": {"rho_tor_norm": rho},
-                                         "j_parallel": (np.asarray(jb) * ip_sign / sources.B0).tolist()}]})
-    ions = []
-    for sp in sorted(set(sources.p_fast) | set(sources.n_fast)):
-        if sp == "electrons":
-            continue
-        ion = {"label": sp}
-        if sp in sources.p_fast:
-            if sp in sources.p_par:
-                par, perp = sources.p_par[sp] / 3.0, sources.p_perp[sp] / 3.0
-            else:
-                par = perp = sources.p_fast[sp] / 3.0
-            ion["pressure_fast_parallel"] = np.asarray(par).tolist()
-            ion["pressure_fast_perpendicular"] = np.asarray(perp).tolist()
-        if sp in sources.n_fast:
-            ion["density_fast"] = sources.n_fast[sp].tolist()
-        ions.append(ion)
-    return {
-        "core_sources": {"time": [sources.time],
-                         "vacuum_toroidal_field": {"b0": [bt_sign * sources.B0], "r0": sources.R0},
-                         "source": out_src},
-        "core_profiles": {"time": [sources.time], "global_quantities": {"ip": [float(ip_sign)]},
-                          "profiles_1d": [{"time": sources.time, "grid": {"rho_tor_norm": rho}, "ion": ions}]},
-    }
