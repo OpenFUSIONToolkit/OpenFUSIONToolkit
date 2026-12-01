@@ -67,6 +67,7 @@ configure_file( test_TokaMaker_kinetic_robustness_options_solver.py ${CMAKE_CURR
 configure_file( test_TokaMaker_kinetic_solver_maxits_solver.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_verification_li.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_speed_handoff_solver.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_filament_magnetics.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( ITER_geom.json ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( ITER_test.eqdsk ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( ITER_test.ifile ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
