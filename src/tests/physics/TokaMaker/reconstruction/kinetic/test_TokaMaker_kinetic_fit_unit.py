@@ -197,7 +197,8 @@ def test_failed_trials_with_a_failed_covariance_jacobian_say_so(monkeypatch):
     kin, src = _kin()
     out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0), _fs(free=SAW_FREE, jacobian_steps="lagged"),
                           params0=dict(s_bs=0.5))
-    assert out.status == "failed_trials_no_final_jacobian" and np.all(np.isnan(out.sigma))
+    assert out.status == "failed_trials" and np.all(np.isnan(out.sigma))
+    assert out.record["covariance_jacobian_failed"] is True
 
 
 def test_settings_record_is_complete(monkeypatch):

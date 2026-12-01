@@ -1462,8 +1462,9 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                         log.append(entry)
                         if not J_consistent:        # the covariance is always from consistent columns
                             J, jinfo = jacobian(center, f"{label}:it{it}:cov")
-                        return finish("failed_trials" if J is not None else "failed_trials_no_final_jacobian",
-                                      center, J, jinfo=jinfo)
+                        # the status stays "failed_trials"; the record says whether the covariance Jacobian failed
+                        rec["covariance_jacobian_failed"] = J is None
+                        return finish("failed_trials", center, J, jinfo=jinfo)
                     continue
                 dchi = center["chi2"]["objective"] - trial["chi2"]["objective"]
                 tr["realized_dchi2"] = dchi
