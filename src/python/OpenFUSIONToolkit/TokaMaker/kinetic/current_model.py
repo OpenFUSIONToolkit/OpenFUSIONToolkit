@@ -75,7 +75,8 @@ solve (:class:`.forward.ForwardModel`), repeat, until
 * ``max |j_k - j_{k-1}| / max |j_k| < pass_tol`` on a FIXED comparison grid of ``n_cmp`` points
   uniform in rho (the knots move between passes, so they are not the comparison grid),
 * the axis moves < 0.5 mm and l_i(1), q0, Ip change < 1e-3 (relative) between successive solves,
-* the lagged probe correction of the forward solve changes by < ``pass_tol`` probe sigmas,
+* the lagged probe correction of the forward solve changes by < ``probe_tol_sigma`` probe sigmas (its own setting;
+  the same default value as ``pass_tol``),
 * the q-consistency check passes (:func:`.coordinates.q_consistency`: the solved equilibrium's q
   against the diffusion model's q on rho; ``q_check.required``),
 * every solve converged AND verified.
@@ -343,6 +344,7 @@ class CurrentModelSettings:
     radius for the geometry, e.g. the g-file RCENTR) is device data supplied by the caller."""
     r0: float = None
     pass_tol: float = 1.0e-5                 # proposed (a tightening of the earlier 1e-3)
+    probe_tol_sigma: float = 1.0e-5          # consistency: probe-correction change between passes [probe sigmas]
     max_passes: int = 15
     state_axis_m: float = 5.0e-4             # consistency: axis change between successive solves
     state_rel: float = 1.0e-3                # consistency: l_i(1), q0, Ip change between successive solves
@@ -1223,10 +1225,11 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
             ax, rel = _state_change(res.stats, prev_stats) if prev_stats is not None else (np.inf, {})
             rec.update(dj=dj, d_axis_m=ax, d_rel=rel, d_probe_sigma=last_probe_change)
             ok_state = prev_stats is not None and ax < cfg.state_axis_m and all(v < cfg.state_rel for v in rel.values())
-            ok_probe = last_probe_change is None or last_probe_change < cfg.pass_tol
+            ok_probe = last_probe_change is None or last_probe_change < cfg.probe_tol_sigma
             if dj < cfg.pass_tol and ok_state and ok_probe:
                 passes.append(rec)
-                crit = dict(pass_tol=cfg.pass_tol, axis_m=cfg.state_axis_m, rel=cfg.state_rel,
+                crit = dict(pass_tol=cfg.pass_tol, probe_tol_sigma=cfg.probe_tol_sigma, axis_m=cfg.state_axis_m,
+                            rel=cfg.state_rel,
                             q_check=cfg.q_check.as_dict(), comparison_grid=f"{cfg.n_cmp} points uniform in rho_tor")
                 q_ok = bool(qrec and qrec.get("passed"))
                 if cfg.q_check.required and not q_ok:

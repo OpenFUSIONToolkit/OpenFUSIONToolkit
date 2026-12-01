@@ -126,3 +126,23 @@ def test_growth_after_a_plain_input_does_not_restart(monkeypatch):
         assert not any(r_.get("anderson_restart") for r_ in recs[:first_mixed + 1])
     finally:
         G = saved
+
+
+def test_probe_change_has_its_own_threshold(monkeypatch):
+    """The probe-correction change between passes is tested against ``probe_tol_sigma`` (probe sigmas), not against
+    the current criterion ``pass_tol``: a constant change of 5e-5 sigma keeps the loop from stopping at the default
+    threshold (1e-5, the default of ``pass_tol`` too) and lets it stop at 1e-4 with ``pass_tol`` unchanged."""
+    def run(cfg):
+        fm = FakeFM()
+        fm.update_probe_correction = lambda: 5.0e-5
+        _install(monkeypatch, fm)
+        return CM.consistent_solve(fm, None, None, {}, cfg, ip=1.0)
+
+    dflt = CM.CurrentModelSettings(r0=1.0, max_passes=200)
+    assert dflt.probe_tol_sigma == dflt.pass_tol == 1.0e-5
+    assert run(dflt).status == "max_passes"
+    loose = CM.CurrentModelSettings(r0=1.0, max_passes=200, probe_tol_sigma=1.0e-4)
+    res = run(loose)
+    assert res.status == "consistent" and res.record["passes"][-1]["dj"] < loose.pass_tol == 1.0e-5
+    assert res.record["criterion"]["probe_tol_sigma"] == 1.0e-4
+
