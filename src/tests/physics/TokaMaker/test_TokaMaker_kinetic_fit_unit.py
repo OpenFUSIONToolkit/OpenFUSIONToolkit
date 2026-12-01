@@ -179,6 +179,27 @@ def test_failed_center_and_too_many_failures(monkeypatch):
     assert out.theta[0] == 0.5            # never moved: no failed trial was accepted
 
 
+def test_failed_trials_with_a_failed_covariance_jacobian_say_so(monkeypatch):
+    """Lagged step columns, every trial failing, and the consistent columns of the covariance Jacobian failing too:
+    the status says the final Jacobian is missing, as on every other path."""
+    fm = FakeFM()
+    _install(monkeypatch, fm, fail_trials=(1, 2, 3, 4))
+    real = FIT._consistent
+
+    def consistent(fm_, kin, src, params, cfg, start, label, initial_profiles=None, **kw):
+        if ":cov:col" in label:
+            fm_.n_solves += 1
+            return CM.ConsistentResult(False, "solve_failed", 1, None, None, SimpleNamespace(stats={}),
+                                       {"passes": [], "reason": "injected"}, 0.01)
+        return real(fm_, kin, src, params, cfg, start, label, initial_profiles)
+
+    monkeypatch.setattr(FIT, "_consistent", consistent)
+    kin, src = _kin()
+    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0), _fs(free=SAW_FREE, jacobian_steps="lagged"),
+                          params0=dict(s_bs=0.5))
+    assert out.status == "failed_trials_no_final_jacobian" and np.all(np.isnan(out.sigma))
+
+
 def test_settings_record_is_complete(monkeypatch):
     fm = FakeFM()
     _install(monkeypatch, fm)
