@@ -22,7 +22,7 @@ Grad-Shafranov equation with
     k-file route: EFIT-weighted channels only -- channels EFIT gave zero weight broke the fit on
     every case tested), each with weight ``1/sigma`` of the measurement set;
   - flux loops in the ABSOLUTE gauge: ``target = measured + meta['absolute_offset']`` (the k-file
-    ``SIREF`` route, :func:`.adapters.efit_kfile.flux_gauge`), from a MEASURED reference flux (a gauge
+    ``SIREF`` route: the k-file reader of a machine module sets ``meta['absolute_offset']``), from a MEASURED reference flux (a gauge
     built from another fit's fitted reference is refused); the relative form as outer passes is ill-posed (the offset is almost unobservable in the coil fit;
     measured).  Scoring stays in the measurement's own form; when the set asks for a fitted additive
     offset (``meta['flux_offset'] = 'fitted'``) it is fitted in the score (:func:`.score.score`), one

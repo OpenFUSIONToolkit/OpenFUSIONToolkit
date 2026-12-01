@@ -70,15 +70,14 @@ def _efit_serror_bit(values, serror, bit):
     # SERROR and the digitizer bit (BITMPI, PSIBIT, BITFC, BITEC, BITIP) from
     # k-file namelist IN1.  The 10 is the OMAS machine-mapping constant; it
     # equals EFIT's own floor only where the k-file's VBIT is 10 (see
-    # ``efit_vbit`` and adapters.efit_kfile).
+    # ``efit_vbit``).
     return np.maximum(serror * np.abs(values), 10.0 * np.asarray(bit, dtype=float))
 
 
 def _efit_vbit(values, serror, bit, vbit):
     # EFIT-aligned form: sigma = max(SERROR |value|, VBIT * bit), VBIT read
     # from the k-file's &IN1 (EFIT's shot-number default when absent).  EFIT's
-    # sigma for probes and coils; not for flux loops in general (see
-    # adapters.efit_kfile).
+    # sigma for probes and coils; not for flux loops in general.
     return np.maximum(serror * np.abs(values), float(vbit) * np.asarray(bit, dtype=float))
 
 
@@ -103,8 +102,7 @@ def sigma_from_model(name, values, **params):
     ``efit_serror_bit``: sigma = max(``serror`` |v|, 10 ``bit``) (fixed
     10-bit floor, the OMAS mapping constant);
     ``efit_vbit``: sigma = max(``serror`` |v|, ``vbit`` ``bit``) (EFIT k-file
-    convention for magnetics with the file's own ``VBIT``, see
-    :mod:`.efit_kfile`; a named k-file model, no longer its default).
+    convention for magnetics with the file's own ``VBIT``; used only when named).
     """
     if name not in SIGMA_MODELS:
         raise ValueError(f"unknown sigma model {name!r}; known: {sorted(SIGMA_MODELS)}")
