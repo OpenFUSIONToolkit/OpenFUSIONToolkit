@@ -177,22 +177,63 @@ def test_axis_q_is_the_regular_extrapolation_and_ignores_near_axis_artifacts():
 
 def test_q_check_tests_the_extrapolated_axis_at_the_same_criterion():
     """A model q that agrees with the equilibrium's to < 1 % on the interior range but bends away inside
-    it (axis values differing by > 1 %) fails through the axis test when it is on; by default
-    the axis values are recorded, not tested (the interior criterion is unchanged)."""
+    it (axis values differing by > 1 %) fails through the axis test when it is on (the default, common grid; and
+    per side); with ``test_axis=False`` the axis values are recorded, not tested (the interior criterion is
+    unchanged)."""
     re = np.linspace(0.0244, 0.95, 186)
     qe = 1.0 + 0.8 * re ** 2
     rm = np.linspace(0.0, 1.0, 101)
     qm = 1.0 + 0.8 * rm ** 2 - 0.025 * np.exp(-(rm / 0.05) ** 2)
-    on = CO.QCheckSettings(test_axis=True)
+    on = CO.QCheckSettings(test_axis=True, axis_method="per_side")
     out = CO.q_consistency(re, qe, rm, qm, on)
     assert out["interior_passed"] is True and out["max_rel"] < 0.01
     assert out["axis"]["rel"] > 0.01 and out["axis"]["passed"] is False and out["passed"] is False
-    off = CO.q_consistency(re, qe, rm, qm, CO.QCheckSettings(test_axis=False))
+    off = CO.q_consistency(re, qe, rm, qm, CO.QCheckSettings(test_axis=False, axis_method="per_side"))
     assert off["passed"] is True and off["axis"]["tested"] is False
     same = CO.q_consistency(re, qe, rm, 1.0 + 0.8 * rm ** 2, on)
     assert same["passed"] and same["axis"]["rel"] < 1e-12
-    dflt = CO.q_consistency(re, qe, rm, qm)                   # default: axis values recorded, not tested
-    assert dflt["passed"] is True and dflt["axis"]["tested"] is False and dflt["axis"]["rel"] > 0.01
+    dflt = CO.q_consistency(re, qe, rm, qm)                   # default: axis tested, common grid
+    assert dflt["interior_passed"] is True and dflt["axis"]["tested"] is True
+    assert dflt["axis"]["method"] == "common_grid" and dflt["axis"]["rel"] > 0.01 and dflt["passed"] is False
+    # identical profiles on the default common grid: PCHIP of the two tables, not exact
+    same_d = CO.q_consistency(re, qe, rm, 1.0 + 0.8 * rm ** 2)
+    assert same_d["passed"] and same_d["axis"]["rel"] < 1e-7
+
+
+def test_axis_common_grid_removes_the_sampling_difference_and_keeps_real_ones():
+    """The SAME q profile sampled on the equilibrium's traced points and on the model's faces: the per-side
+    extrapolations differ by > 1 % only because each side is fitted on its own points (a profile with a narrow
+    central peak that q0 + q2 rho^2 + q4 rho^4 does not represent on the window); on a common grid the two agree to
+    round-off and the axis test passes.  A real difference confined inside the window is still caught."""
+    q = lambda r: 1.0 + 0.6 * r ** 2 + 0.25 * np.exp(-(r / 0.05) ** 2)       # noqa: E731
+    re, rm = np.linspace(0.0244, 0.96, 188), np.linspace(0.0, 1.0, 101)
+    per = CO.q_consistency(re, q(re), rm, q(rm), CO.QCheckSettings(test_axis=True, axis_method="per_side"))
+    assert per["interior_passed"] and per["axis"]["rel"] > 0.01 and per["passed"] is False
+    com = CO.q_consistency(re, q(re), rm, q(rm), CO.QCheckSettings(test_axis=True, axis_method="common_grid"))
+    assert com["axis"]["rel"] < 1e-4 and com["passed"] is True and com["axis"]["method"] == "common_grid"
+    assert com["axis"]["per_side"]["rel"] == pytest.approx(per["axis"]["rel"], rel=1e-12)
+    assert com["max_rel"] == per["max_rel"]                      # the interior test is untouched
+    dflt = CO.q_consistency(re, q(re), rm, q(rm))                 # the default is the common grid, tested
+    assert dflt["axis"] == com["axis"] and dflt["passed"] is True
+    qe = 1.0 + 0.8 * re ** 2
+    qm = 1.0 + 0.8 * rm ** 2 - 0.025 * np.exp(-(rm / 0.05) ** 2)   # bends away inside the window
+    real = CO.q_consistency(re, qe, rm, qm, CO.QCheckSettings(test_axis=True, axis_method="common_grid"))
+    assert real["axis"]["rel"] > 0.01 and real["passed"] is False
+
+
+def test_axis_test_defaults_and_method_are_checked_and_always_recorded():
+    """Defaults: the axis tested, on the common grid; both methods recorded with their settings."""
+    s = CO.QCheckSettings()
+    assert s.test_axis is True and s.axis_method == "common_grid"
+    d = s.as_dict()
+    assert d["test_axis"] is True and d["axis_method"] == "common_grid" and d["axis_n"] == 21
+    old = CO.QCheckSettings(test_axis=False, axis_method="per_side").as_dict()
+    assert old["test_axis"] is False and old["axis_method"] == "per_side" and old["axis_n"] == 21
+    for bad in (dict(axis_method="x"), dict(axis_n=3), dict(axis_n=10.5)):
+        with pytest.raises(ValueError):
+            CO.QCheckSettings(**bad)
+    qc = CM.CurrentModelSettings(r0=1.0).as_dict()["q_check"]
+    assert qc["test_axis"] is True and qc["axis_method"] == "common_grid"
 
 
 def test_q_check_names_the_values_at_the_first_point_of_the_range_apart_from_the_axis_values():
@@ -201,10 +242,16 @@ def test_q_check_names_the_values_at_the_first_point_of_the_range_apart_from_the
     r = np.linspace(0.0244, 0.95, 186)
     qe = 0.87 + 0.9 * r ** 2
     qm = 0.90 + 0.9 * r ** 2
-    out = CO.q_consistency(r, qe, r, qm)
+    out = CO.q_consistency(r, qe, r, qm, CO.QCheckSettings(axis_method="per_side"))
     assert out["rho_min"] == 0.05
     assert out["q_eq_at_rho_min"] == pytest.approx(0.87 + 0.9 * 0.05 ** 2, rel=1e-6)
     assert out["q_model_at_rho_min"] == pytest.approx(0.90 + 0.9 * 0.05 ** 2, rel=1e-6)
     assert out["axis"]["q0_eq"] == pytest.approx(0.87, rel=1e-12)
     assert out["axis"]["q0_model"] == pytest.approx(0.90, rel=1e-12)
     assert not any(k.startswith("q0") for k in out)
+    # default (common grid): the same names; the axis values through PCHIP of the tables (not exact)
+    dflt = CO.q_consistency(r, qe, r, qm)
+    assert not any(k.startswith("q0") for k in dflt) and dflt["rho_min"] == 0.05
+    assert dflt["axis"]["q0_eq"] == pytest.approx(0.87, rel=1e-6)
+    assert dflt["axis"]["q0_model"] == pytest.approx(0.90, rel=1e-6)
+    assert dflt["axis"]["per_side"]["q0_eq"] == pytest.approx(0.87, rel=1e-12)

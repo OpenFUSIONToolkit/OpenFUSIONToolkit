@@ -1112,7 +1112,7 @@ def q_check(lag, asm, stats, cfg):
     """q consistency of the solved equilibrium (``lag``: its traced q on the physics grid) against the
     model q of the assembly that produced it (:func:`.coordinates.q_consistency`).  The two sides'
     extrapolated axis values are always computed and recorded (``axis``), but they enter the pass/fail
-    verdict only with ``QCheckSettings(test_axis=True)``; the default (``test_axis=False``) tests the
+    verdict only with ``QCheckSettings(test_axis=True)`` (the default); ``test_axis=False`` tests the
     interior only, and ``axis["tested"]`` says which.  ``q_eq_traced_innermost`` (the equilibrium's traced q at
     psi_N = :data:`Q_AXIS_PSIN`), ``q_model_innermost_face`` (the model's q on its innermost face) and their relative
     difference ``innermost_rel`` are raw near-axis values, kept as diagnostics only: neither is an axis estimate the

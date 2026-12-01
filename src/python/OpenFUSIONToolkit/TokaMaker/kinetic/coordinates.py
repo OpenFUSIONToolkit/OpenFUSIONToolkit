@@ -77,16 +77,21 @@ from surfaces where it is smooth: q is an even, regular function of rho at the m
 is fitted by least squares (``axis_degree`` terms in rho^2 after q0) on ``rho in axis_window``
 (default [0.05, 0.15], where both sides deviate from a smooth fit by ~1e-3, measured) and ``q0`` is
 the axis value; the same construction is applied to the equilibrium and to the model.  The axis
-test (``test_axis=True``) applies the SAME criterion as the interior, ``|q0_eq - q0_model| /
-q0_model <= tol_rel``, and is then part of ``passed``.  By default the axis values and their
-difference are computed and recorded on every check but NOT tested: on a peaked public test
-equilibrium (q0 ~ 0.47, no sawteeth) the equilibrium's trace is rough inside the window (rms 0.4 %
-of q0 about the fit) and the extrapolated axis values differ by 1.08 %, so whether the test measures
-the profiles or the trace there is not settled; whether to test the axis is a decision for the
-user.  Because the window starts where the interior range
-starts, the axis test checks that the two profiles extrapolate to the same axis value; a
+test (``test_axis=True``, the default) applies the SAME criterion as the interior, ``|q0_eq - q0_model| /
+q0_model <= tol_rel``, and is then part of ``passed``.  With ``test_axis=False`` the axis values and their
+difference are computed and recorded on every check but NOT tested.  Because the window starts where the interior
+range starts, the axis test checks that the two profiles extrapolate to the same axis value; a
 disagreement confined to rho < 0.05 is outside what either side resolves.  The fit's rms deviation
 (relative to q0) is recorded for both sides (``axis``).
+
+Where the profile has structure on the window that the even polynomial does not represent (a narrow central peak or
+dip), least-squares fits of the two sides on their own points (the traced q on ~21 surfaces of the window, the
+model's q on its ~10 faces) weigh it differently, and their axis values differ although the profiles agree point by
+point: a sampling difference, not a profile difference.  The default ``axis_method="common_grid"`` therefore
+interpolates both sides (PCHIP) onto the same ``axis_n`` points uniform in the window and fits both with the same
+basis, so the two axis values differ only where the profiles do (the values of each side on its own points are kept
+in ``axis["per_side"]``).  ``axis_method="per_side"`` fits each side on its own points.  The tolerance is the same in
+both methods.
 
 @authors Daniel Burgess
 @date November 2026
@@ -100,7 +105,7 @@ import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 __all__ = ["RhoMap", "rho_map_from_geometry", "solver_knots", "KNOT_RULES", "KnotSettings", "QCheckSettings",
-           "Q_CHECK_DEFAULT", "q_consistency", "axis_q"]
+           "Q_CHECK_DEFAULT", "AXIS_METHODS", "q_consistency", "axis_q"]
 
 #: Knot rules understood by :func:`solver_knots`.
 KNOT_RULES = ("rho_tor_uniform", "sqrt_psin_uniform", "psin_uniform")
@@ -281,13 +286,28 @@ class QCheckSettings:
     rho_max: float = 0.95
     n_rho: int = 39
     required: bool = True
-    test_axis: bool = False                   # True: the extrapolated axis values (module docstring) at tol_rel
+    test_axis: bool = True                    # True (default): the extrapolated axis values (module docstring) at
+    #                                           tol_rel; False: computed and recorded, not tested
     axis_window: Sequence[float] = (0.05, 0.15)
     axis_degree: int = 2                      # terms in rho^2 after q0
+    # how the two axis values are extrapolated (module docstring, "Axis"): "common_grid" (default: both sides
+    # interpolated onto the same axis_n points of the window, then the same fit) or "per_side" (each side's own
+    # points in the window)
+    axis_method: str = "common_grid"
+    axis_n: int = 21
+
+    def __post_init__(self):
+        if self.axis_method not in AXIS_METHODS:
+            raise ValueError(f"axis_method must be one of {AXIS_METHODS}")
+        if isinstance(self.axis_n, bool) or int(self.axis_n) != self.axis_n or self.axis_n < int(self.axis_degree) + 3:
+            raise ValueError("axis_n must be a whole number >= axis_degree + 3")
 
     def as_dict(self):
         return asdict(self)
 
+
+#: Axis extrapolation methods of the q check (:class:`QCheckSettings`).
+AXIS_METHODS = ("per_side", "common_grid")
 
 Q_CHECK_DEFAULT = QCheckSettings()
 
@@ -335,6 +355,23 @@ def q_consistency(rho_eq, q_eq, rho_model, q_model, settings=None):
         ax.update(q0_eq=ae["q0"], q0_model=am["q0"], rel=float(arel), passed=bool(arel <= s.tol_rel),
                   fit_rms_rel_eq=ae["rms_rel"], fit_rms_rel_model=am["rms_rel"], n_eq=ae["n"], n_model=am["n"],
                   window=list(s.axis_window), degree=int(s.axis_degree))
+        if s.axis_method == "common_grid":
+            # both sides on the same points of the window (PCHIP), then the same least-squares fit: the two
+            # extrapolations differ only through the profiles, not through where each side happens to be sampled
+            rc = np.linspace(float(s.axis_window[0]), float(s.axis_window[1]), int(s.axis_n))
+            if rc[0] < max(re[0], rm[0]) - 1e-9 or rc[-1] > min(re[-1], rm[-1]) + 1e-9:
+                raise ValueError(f"axis q: the tables do not cover the window {list(s.axis_window)}")
+            ce = axis_q(rc, PchipInterpolator(re, qe)(rc), s.axis_window, s.axis_degree)
+            cm = axis_q(rc, PchipInterpolator(rm, qm)(rc), s.axis_window, s.axis_degree)
+            crel = abs(ce["q0"] - cm["q0"]) / abs(cm["q0"])
+            ax.update(per_side=dict(q0_eq=ae["q0"], q0_model=am["q0"], rel=float(arel), n_eq=ae["n"],
+                                    n_model=am["n"]),
+                      method="common_grid", n_common=int(s.axis_n),
+                      definition="q0_eq, q0_model: axis values (rho = 0) extrapolated from both sides' q interpolated "
+                                 "(PCHIP) onto the same n_common points uniform in window, with the same fit "
+                                 "(axis_q, degree terms in rho^2 after q0); per_side: each side on its own points",
+                      q0_eq=ce["q0"], q0_model=cm["q0"], rel=float(crel), passed=bool(crel <= s.tol_rel),
+                      fit_rms_rel_eq=ce["rms_rel"], fit_rms_rel_model=cm["rms_rel"])
     except ValueError as exc:
         ax.update(passed=False, reason=str(exc))
     passed = interior_ok and (ax["passed"] or not s.test_axis)
