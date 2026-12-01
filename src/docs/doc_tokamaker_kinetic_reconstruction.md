@@ -14,6 +14,18 @@ gives exactly the result of calling `kinetic.fit.reconstruct` with the same inpu
 
 An example on a synthetic DIII-D-like case is \ref doc_tMaker_DIIID_ex5.
 
+**What the example does and does not demonstrate.** The example makes its own slice: the "measurements" are
+evaluated, with Gaussian noise of their stated uncertainties, on an equilibrium computed by the same current model
+the fit uses (default model, \f$ s_{bs} = 1 \f$, analytic L-mode profiles, no driven current or fast ions), with
+made-up sensor and MSE geometry, on the public DIII-D-like mesh of the examples and tests (`DIIID_mesh.h5`, 34,660
+cells, element order 2; a coarse mesh that does not resolve an H-mode pedestal). It shows the inputs the class
+needs, one run, the fit record and a comparison with the known truth, and it serves as a regression case. It is
+not a physics validation: the model cannot be wrong for its own synthetic data, so the example says nothing about
+model error on a real discharge, about a finer mesh, or about real diagnostics. It frees the bootstrap multiplier
+\f$ s_{bs} \f$ (with `ip_rel`), started deliberately wrong, so that one recovered parameter is easy to see; the
+default free set, used when `FitSettings()` is passed, is the correction amplitudes `a_corr` and the pressure factor
+`s_press` (with `ip_rel`).
+
 ## What is solved for, and from which data
 The unknowns are a few physical parameters of the current model (table below), not free coefficients of
 \f$ F F' \f$ and \f$ P' \f$. For each trial value the current model and the free-boundary solve are iterated to
@@ -37,7 +49,7 @@ The rows of \f$ \chi^2 \f$ (groups of `kinetic.interfaces.MeasurementSet`, named
 |---|---|
 | `flux_loop` | every valid flux loop on the mesh; the solve takes them in the absolute gauge, so the group must state it (`meta['absolute_offset']` and `meta['coils_form']`; the IMAS adapter sets `'absolute'` and 0); the score compares them in the stored form (absolute, or relative to `meta['flux_reference']`) |
 | `bpol_probe` | every valid poloidal-field probe, length-averaged when the probe has a length |
-| `pf_current` | coils with the role `'fitted'` (their total current, including the vertical stability coil share); `'held'` coils are fixed at their measurement, `'free'` coils are unconstrained. Roles come from `coil_roles` or the group's `meta['coil_roles']`; a coil of the mesh without a role is free (the adapters require a role for every coil channel). Coil names are `geometry['coil_names']`, else the channel labels |
+| `pf_current` | coils with the role `'fitted'` (their total current, including the vertical stability coil share); `'held'` coils are fixed at their measurement, `'free'` coils are unconstrained. Roles come from `coil_roles` or the group's `meta['coil_roles']`; a coil with a measurement but no role is refused, a coil of the mesh with neither is free (the adapters require a role for every coil channel). Coil names are `geometry['coil_names']`, else the channel labels |
 | `ip` | the plasma current |
 | `mse` | MSE chords, only when the group is declared E_r-corrected (`meta['er_corrected']`) |
 
@@ -241,3 +253,10 @@ the class does not import it.
   change no value.
 - The solver offers no getter for the vertical stability coil current and the residual history; both are parsed
   from its printed output (see `GFORTRAN_UNBUFFERED_PRECONNECTED` above).
+- **Solver warnings that change no result.** A fit started from a flux array on a new TokaMaker object prints
+  `gs_get_qprof: Trace did not complete` on every profile node and then `jphi_update: flux-surface evaluation
+  failed on a profile node`, once: setting the first current profile evaluates it on a state whose magnetic axis
+  and boundary have not been located yet. The solve that follows locates them, clears the failure and evaluates the
+  profile again before its first iteration. A solve from a rough starting flux (for example `init_psi`) can
+  likewise warn about surfaces near the boundary that cannot be traced at its first evaluation; for that evaluation
+  only they take the averages of the nearest traced surface.
