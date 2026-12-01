@@ -51,7 +51,12 @@ Sign conventions assumed here (each is stated where it is used):
   set of coefficients already absorbs a field direction is the provider's convention and is not checked here;
 * beams: only beam names (fetch node lists); no beam geometry or direction is assumed here.
 
-The mapping from a discharge's current and field directions to the solver's frame is not made here.
+Current and field directions: the tables keep the file's signs.  :func:`discharge_orientation` reads the
+discharge's directions from the sign of the plasma current and of ``F0 = BTOR x RCENTR`` (the k-file's vacuum field
+at its reference radius, or a caller's value) with the kinetic fit's own ``kinetic.orientation`` module;
+:func:`to_measurement_set` declares them (``meta["discharge_orientation"]``, signed ``meta["F0"]``) so the fit
+checks its ``F0`` against them, and :func:`to_constraints` maps the constraints into the solver's positive-current
+frame with the same module.
 '''
 import hashlib
 import json
@@ -69,7 +74,7 @@ import numpy as np
 __all__ = [
     "F_COILS", "E_COILS", "Device", "device_from_mhdin", "EFIT_DEFAULTS", "ChannelTable", "SliceTables",
     "flux_gauge", "kersil_loop_sigma", "kfile_tables", "efit_array_tables", "to_measurement_set",
-    "to_constraints", "EFIT_MEASUREMENT_NODES", "PROFILE_FIT_NODES", "BEAM_NAMES", "TRANSPORT_CODE_POINTS",
+    "to_constraints", "discharge_orientation", "EFIT_MEASUREMENT_NODES", "PROFILE_FIT_NODES", "BEAM_NAMES", "TRANSPORT_CODE_POINTS",
     "node_spec", "FetchPlan", "FetchError", "compose_fetch", "run_fetch", "run_command", "load_pull", "FetchCache",
     "transport_code_coverage", "transport_code_values", "transport_code_sources",
 ]
@@ -511,6 +516,9 @@ def kfile_tables(kfile, device, groups=None, *, er_corrected=None, flux_scale=-T
                             "VBIT_source": vbit_src, "sigma_model": sigma_model, "sigma_model_id": model_id,
                             "sigma_model_requested": requested_model, "sigma_model_selection": selection,
                             "IMAGSIGMA": imag, "device_source": dict(device.source)})
+    btor, rcentr = _scalar(nl, "BTOR"), _scalar(nl, "RCENTR")
+    out.meta.update(BTOR=btor, RCENTR=rcentr,
+                    F0=(float(btor) * float(rcentr) if btor is not None and rcentr is not None else None))
     if isinstance(kfile, (str, os.PathLike)):
         out.meta["file"] = os.path.basename(str(kfile))
     requested = groups is not None
@@ -889,7 +897,29 @@ def _weighted(t, ok):
     return sig, np.where(ok, 1.0, 0.0)
 
 
-def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, point_probes=False, groups=None):
+def discharge_orientation(slice_tables, f0=None):
+    '''Directions of the slice's plasma current and toroidal field, and its signed ``F0`` [T m].
+
+    ``F0`` is ``f0`` when given, else the slice's ``meta["F0"]`` (``BTOR x RCENTR`` of a k-file), else ``None``.  The
+    current direction is the sign of the first valid, finite sample of the ``ip`` table.  Both signs are read by the
+    kinetic fit's ``kinetic.orientation.Orientation.from_values`` (zero and non-finite values are refused there).
+    @result ``(orientation, F0)``; ``orientation`` is ``None`` when the slice has no valid Ip sample or no ``F0``
+    '''
+    from OpenFUSIONToolkit.TokaMaker.kinetic.orientation import Orientation
+    f0 = slice_tables.meta.get("F0") if f0 is None else f0
+    f0 = None if f0 is None else float(f0)
+    t = slice_tables.tables.get("ip")
+    if t is None or f0 is None:
+        return None, f0
+    meas = np.asarray(t.measured, float).reshape(-1)
+    ok = np.nonzero(np.asarray(t.valid, bool).reshape(-1) & np.isfinite(meas))[0]
+    if ok.size == 0:
+        return None, f0
+    return Orientation.from_values(meas[ok[0]], f0, source="measured Ip (first valid sample) and F0"), f0
+
+
+def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, point_probes=False, groups=None,
+                       f0=None):
     '''The kinetic fit's ``kinetic.interfaces.MeasurementSet`` from :class:`SliceTables`.
 
     Per group (units and signs of the fit's ``kinetic.diagnostics``):
@@ -910,6 +940,11 @@ def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, poin
     * ``mse``: ``quantity = "tan_polarisation_angle"``, IMAS coefficients, ``er_corrected`` as stated.  The fit uses
       MSE as a fit constraint only when it is declared E_r-corrected; the score refuses an E_r supplied with
       E_r-corrected data.  No ``field_orientation`` is set (the fit's default).
+
+    With a known ``F0`` (``f0``, or ``BTOR x RCENTR`` of the k-file; :func:`discharge_orientation`) the set's ``meta``
+    carries ``discharge_orientation`` (``ip_sign``, ``bt_sign``) and the signed ``F0``: pass that ``F0`` to the fit,
+    which refuses one whose sign disagrees with the declared field direction.  Values keep the file's signs (the fit
+    maps a negative current itself).
 
     Every group's fit weight is folded into sigma (``sigma / FWT``) on its valid, weighted channels, because the
     forward model's in-solve rows use ``1/sigma`` only; channels that are not both get weight 0 and stay invalid.
@@ -974,6 +1009,9 @@ def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, poin
                                  geometry=geo, meta=meta)
     meta = {k: v for k, v in st.meta.items() if k in ("source", "file", "SERROR", "VBIT", "sigma_model_id",
                                                         "sigma_model_selection", "device_source")}
+    o, F0 = discharge_orientation(st, f0)
+    if o is not None:
+        meta.update(discharge_orientation={"ip_sign": o.sign_ip, "bt_sign": o.sign_bt}, F0=F0)
     return MeasurementSet(machine=str(machine), time=float(st.time), time_window=float(st.time_window), groups=out,
                           meta=meta)
 
@@ -982,7 +1020,7 @@ def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, poin
 # Channel tables -> the solver's reconstruction constraints
 # =====================================================================================================
 def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_probes=False, mse_E_R=None,
-                   unused="skip", missing_coils="refuse", fit_unfitted_coils=False, fitted_reference=False):
+                   unused="skip", missing_coils="refuse", fit_unfitted_coils=False, fitted_reference=False, f0=None):
     '''Constraint objects of ``TokaMaker.reconstruction`` from :class:`SliceTables`.
 
     The fit weight is folded into the error (``err = sigma / weight``).  Flux loops become ``fluxLoop_con`` on the
@@ -997,6 +1035,15 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
     take ``E_R = 0`` and refuse a supplied ``mse_E_R``; uncorrected data need ``mse_E_R`` (one value per chord
     [V/m], zeros allowed and recorded).
 
+    The solver reconstructs with a positive plasma current.  A discharge with ``Ip < 0`` (the sign of the first valid
+    Ip sample) is given as its mirror image, with the kinetic fit's maps (``kinetic.orientation``): the plasma current
+    as ``|Ip|`` (a sample of the other direction is refused), flux-loop fluxes, probe fields and coil currents times
+    ``sign(Ip)``; the diamagnetic flux is signed with the toroidal field and is not changed.  For ``Ip > 0`` every
+    value is copied exactly.  MSE constraints of a discharge with ``Ip < 0`` are refused: the solver's MSE constraint
+    has no orientation setting, and the mirror of a chord whose coefficients mix poloidal and toroidal field is not a
+    sign change of the angle.  The record holds the orientation and the signed ``F0`` (``f0``, or ``BTOR x RCENTR``
+    of the k-file) to set the toroidal field of the solve with.
+
     @param unused ``"skip"`` (default) drops invalid channels; ``"keep"`` adds those with a finite value and
     uncertainty as ``use=False`` constraints
     @result ``{"constraints": {group: [objects]}, "labels": {group: [labels]}, "skipped": {group: [labels]},
@@ -1008,9 +1055,28 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
         raise ValueError("unused must be 'skip' or 'keep'")
     if missing_coils not in ("refuse", "skip"):
         raise ValueError("missing_coils must be 'refuse' or 'skip'")
+    from OpenFUSIONToolkit.TokaMaker.kinetic import orientation as ori
     cons, labs, skipped = {}, {}, {}
     rec = {"error": "sigma / EFIT fit weight", "probe_model": None, "probe_n_avg": None, "mse_E_R": None,
            "coils_active": "fitted" + (", held and free (fit_unfitted_coils)" if fit_unfitted_coils else " only")}
+    o, F0 = discharge_orientation(slice_tables, f0)
+    if o is None and "ip" in slice_tables.tables:
+        # no F0: the current direction alone sets every map here (the toroidal field's sign is not used)
+        t = slice_tables.tables["ip"]
+        meas = np.asarray(t.measured, float).reshape(-1)
+        ok = np.nonzero(np.asarray(t.valid, bool).reshape(-1) & np.isfinite(meas))[0]
+        if ok.size:
+            o = ori.Orientation.from_values(meas[ok[0]], 1.0, source="measured Ip (first valid sample); F0 not "
+                                                                        "stated: the field direction is not recorded")
+    if o is None:
+        o = ori.Orientation(1.0, 1.0, source="no valid Ip sample: values as in the file")
+    rec["orientation"] = dict(o.record(), F0=F0)
+    if F0 is None:
+        rec["orientation"]["discharge"]["bt_sign"] = None
+        rec["orientation"]["helicity"] = None
+    if not o.is_identity and "mse" in slice_tables.tables:
+        raise ValueError("MSE constraints of a discharge with Ip < 0: the solver's MSE constraint has no orientation "
+                         "setting (build the tables without the 'mse' group, or use the kinetic fit)")
     er = None
     if "mse" in slice_tables.tables:
         t = slice_tables.tables["mse"]
@@ -1040,7 +1106,7 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
                 raise ValueError("flux loops: the reference flux is EFIT's fitted value (FITSIREF); pass "
                                  "fitted_reference=True to use it as measured")
             f = TWO_PI / float(t.meta["flux_scale"])
-            val = f * (t.measured + float(t.meta["absolute_offset"]))
+            val = ori.to_solve_frame(f * (t.measured + float(t.meta["absolute_offset"])), o)
         if g == "bpol_probe":
             if point_probes:
                 n_avg = None
@@ -1067,9 +1133,9 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
                 a = np.deg2rad(t.geometry["angle_deg"][i])
                 kw = {} if n_avg is None else {"length": float(t.geometry["length"][i]), "n_avg": int(n_avg)}
                 c = Mirnov_con(loc=[t.geometry["r"][i], t.geometry["z"][i]], norm=[np.cos(a), 0.0, np.sin(a)],
-                               val=float(t.measured[i]), err=err, use=ok, **kw)
+                               val=ori.to_solve_frame(float(t.measured[i]), o), err=err, use=ok, **kw)
             elif g == "ip":
-                c = Ip_con(val=float(t.measured[i]), err=err, use=ok)
+                c = Ip_con(val=ori.ip_to_solve_frame(float(t.measured[i]), o), err=err, use=ok)
             elif g == "diamagnetic_flux":
                 c = dFlux_con(val=float(t.measured[i]), err=err, use=ok)
             elif g == "pf_current":
@@ -1078,7 +1144,8 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
                         skipped[g].append(lab)
                         continue
                     raise ValueError(f"coil {lab!r} has no index in coil_index (pass missing_coils='skip' to drop it)")
-                c = coil_current_con(ind=int(coil_index[lab]), val=float(t.measured[i]), err=err, use=ok)
+                c = coil_current_con(ind=int(coil_index[lab]), val=ori.to_solve_frame(float(t.measured[i]), o), err=err,
+                                     use=ok)
             elif g == "mse":
                 c = MSE_con(loc=[float(t.geometry["r"][i]), float(t.geometry["z"][i])],
                             coefs=t.geometry["coefficients"][i], val=float(t.measured[i]), err=err, quantity="tan",

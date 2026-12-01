@@ -303,6 +303,72 @@ def test_kfile_refusals(tmp_path, device):
         d3d.kfile_tables(_kfile(tmp_path, _in1(BITMPI=None)), device, groups=["bpol_probe"], **kw)
 
 
+# ------------------------------------------------------------------------------------------------ directions
+_MIRROR = ("PLASMA", "COILS", "SIREF", "EXPMP2", "BRSP", "ECURRT")
+_NO_MSE = ["flux_loop", "bpol_probe", "ip", "diamagnetic_flux", "pf_current"]
+
+
+def _mirrored_in1(**over):
+    d = _in1(**over)
+    return dict(d, **{k: [-float(v) for v in d[k]] for k in _MIRROR})
+
+
+def test_reversed_current_constraints_are_the_mirror_image(tmp_path, device):
+    '''A k-file with Ip < 0 and the file of the same discharge with Ip > 0 (every poloidal-field quantity negated,
+    the toroidal field and the diamagnetic flux unchanged) give the same constraints bit for bit: |Ip|, and loops,
+    probes and coils times sign(Ip).  The record holds the directions and the signed F0 = BTOR x RCENTR; without
+    BTOR the current direction alone sets the maps.  MSE constraints of the reversed discharge are refused.'''
+    idx = {c: i for i, c in enumerate(d3d.F_COILS + d3d.E_COILS)}
+    bt = dict(BTOR=[-2.0], RCENTR=[1.6955])
+    pos = d3d.kfile_tables(_kfile(tmp_path, _in1(**bt), {}, "kpos"), device, groups=_NO_MSE, **KW)
+    neg = d3d.kfile_tables(_kfile(tmp_path, _mirrored_in1(**bt), {}, "kneg"), device, groups=_NO_MSE, **KW)
+    assert pos.meta["F0"] == neg.meta["F0"] == -2.0 * 1.6955
+    cp, cn = d3d.to_constraints(pos, idx), d3d.to_constraints(neg, idx)
+    for g in _NO_MSE:
+        assert len(cp["constraints"][g]) == len(cn["constraints"][g]) > 0, g
+        for a, b in zip(cp["constraints"][g], cn["constraints"][g]):
+            assert (a.val, a.err, a.use) == (b.val, b.err, b.use), g
+    assert cn["constraints"]["ip"][0].val == 1.0e6
+    for g in ("flux_loop", "bpol_probe", "pf_current", "ip"):
+        assert np.array_equal(neg.tables[g].measured, -pos.tables[g].measured) and np.any(pos.tables[g].measured)
+    assert np.array_equal(neg.tables["diamagnetic_flux"].measured, pos.tables["diamagnetic_flux"].measured)
+    rp, rn = cp["record"]["orientation"], cn["record"]["orientation"]
+    assert rp["identity"] and rp["discharge"] == {"ip_sign": 1.0, "bt_sign": -1.0, "source": rp["discharge"]["source"]}
+    assert (not rn["identity"]) and rn["discharge"]["ip_sign"] == -1.0 and rn["discharge"]["bt_sign"] == -1.0
+    assert rn["F0"] == -2.0 * 1.6955
+    # without BTOR: the same mirror from the current's sign, no field direction recorded
+    nob = d3d.kfile_tables(_kfile(tmp_path, _mirrored_in1(), {}, "knob"), device, groups=_NO_MSE, **KW)
+    cb = d3d.to_constraints(nob, idx)
+    assert [c.val for c in cb["constraints"]["flux_loop"]] == [c.val for c in cn["constraints"]["flux_loop"]]
+    assert cb["record"]["orientation"]["discharge"]["bt_sign"] is None and cb["record"]["orientation"]["F0"] is None
+    # with the MSE group
+    two = d3d.kfile_tables(_kfile(tmp_path, _mirrored_in1(**bt), None, "kmse"), device, er_corrected=True, **KW)
+    with pytest.raises(ValueError, match="MSE"):
+        d3d.to_constraints(two, idx)
+
+
+def test_measurement_set_declares_the_discharge_directions_and_signed_f0(tmp_path, device):
+    '''The set of a reversed-current, reversed-field file declares ip_sign = bt_sign = -1 and F0 = BTOR x RCENTR
+    (signed); the fit reads the same directions and refuses an F0 of the other sign.  Values keep the file's
+    signs.  A caller's f0 takes the place of the file's; without either, nothing is declared.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic.forward import orientation_record
+    st = d3d.kfile_tables(_kfile(tmp_path, _mirrored_in1(BTOR=[-2.0], RCENTR=[1.6955])), device, er_corrected=True,
+                          **KW)
+    ms = d3d.to_measurement_set(st)
+    assert ms.meta["discharge_orientation"] == {"ip_sign": -1.0, "bt_sign": -1.0}
+    assert ms.meta["F0"] == -2.0 * 1.6955 and ms.groups["ip"].measured[0] == -1.0e6
+    o, rec = orientation_record(ms, ms.meta["F0"])
+    assert (o.sign_ip, o.sign_bt) == (-1.0, -1.0)
+    with pytest.raises(ValueError, match="B_T sign"):
+        orientation_record(ms, -ms.meta["F0"])
+    assert d3d.to_measurement_set(st, f0=3.0).meta["discharge_orientation"]["bt_sign"] == 1.0
+    plain = d3d.kfile_tables(_kfile(tmp_path, _in1(), None, "kplain"), device, er_corrected=True, **KW)
+    assert d3d.discharge_orientation(plain) == (None, None)
+    assert "discharge_orientation" not in d3d.to_measurement_set(plain).meta
+    o, f0 = d3d.discharge_orientation(plain, f0=-3.4)
+    assert (o.sign_ip, o.sign_bt, f0) == (1.0, -1.0, -3.4)
+
+
 # ------------------------------------------------------------------------------------------------ EFIT arrays
 def _arrays():
     return {"MTIME": [2500.0], "PSIREF": [0.2], "SILOPT": [0.0, 0.2, 0.3], "SIGSIL": [1e-3, 0.0, 1e-3],
