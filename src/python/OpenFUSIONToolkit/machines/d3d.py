@@ -291,7 +291,9 @@ ALL_GROUPS = ("flux_loop", "bpol_probe", "ip", "diamagnetic_flux", "pf_current",
 KFILE_SIGMA_MODELS = ("default", "efit_stored", "efit_kersil", "efit_vbit")
 #: Readings of the reference flux in the ``efit_kersil`` flux-loop rule.
 KERSIL_REFERENCE_READINGS = ("source", "siref")
-#: EFIT zeroes the weight of a channel whose uncertainty does not exceed this (file units).
+#: A stored uncertainty that does not exceed this (file units) is taken as no uncertainty: the channel is invalid.
+#: A convention of this module, not a value taken from EFIT: it only separates a zero (or round-off) uncertainty
+#: in stored EFIT outputs from a real one.
 EFIT_SIGMA_FLOOR = 1.0e-10
 #: Names of the EFIT constants of the KERSIL flux-loop rule.
 KERSIL_CONSTANTS = ("ERRSIL", "SICONT", "ERSIL8")
@@ -447,7 +449,7 @@ def kfile_tables(kfile, device, groups=None, *, er_corrected=None, flux_scale=-T
     @param time_window Full averaging window [s] (default ``2 IAVEM`` [ms] x 1e-3)
     @param allow_missing_bits Take a wholly absent digitizer-bit array as 0 (recorded) instead of refusing
     @param efit_constants ``ERRSIL``, ``SICONT``, ``ERSIL8`` (and ``NSLREF``) for files without them, e.g.
-    :data:`EFIT_DEFAULTS`
+    :data:`EFIT_DEFAULTS` (opt-in: EFIT's defaults are used only when passed here)
     @param kersil_reference ``"siref"`` or ``"source"`` (:func:`kersil_loop_sigma`)
     @param nslref Reference-loop number (1-based) when the file has no ``NSLREF`` (else ``efit_constants``)
     @param stored_sigma EFIT's own sigma per group in EFIT units (``efit_stored``)
@@ -787,7 +789,8 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
     @param er_corrected Whether ``TANGAM`` is E_r-corrected (stated; required for the MSE group)
     @param unfitted_coils As in :func:`kfile_tables`; every coil's role is ``"fitted"`` (weight > 0) or ``"free"``
     (the arrays carry no ``IECURR``, so no coil is ``"held"``)
-    A channel is valid when its weight is positive and its sigma finite and above EFIT's floor.  Coil currents are
+    A channel is valid when its weight is positive and its sigma finite and above :data:`EFIT_SIGMA_FLOOR` (a
+    convention of this module).  Coil currents are
     ``FCCURT / TURNFC`` (ampere-turns to per turn, as ``BRSP``) and ``ECCURT`` as stored.
     '''
     A = {str(k).upper(): np.asarray(v, dtype=float) for k, v in arrays.items()}
