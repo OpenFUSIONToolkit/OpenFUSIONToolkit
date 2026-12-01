@@ -51,16 +51,12 @@ full-frame interior pressure drops by one constant and the solver target becomes
 
 Delivery: :func:`save_full_pressure_eqdsk` writes a g-file whose ``PRES`` is the full
 pressure (TokaMaker's ``lcfs_pressure``; ``PPRIME`` unchanged, so ``PRES`` still
-differentiates to it); :func:`equilibrium_profiles_1d` gives the IMAS
-``equilibrium.time_slice[:].profiles_1d`` pressure block in the full frame with ``p_sep``
-recorded, and :func:`write_profiles_1d_json` / :func:`read_profiles_1d_json` round-trip it.
+differentiates to it).
 
 @authors Daniel Burgess
 @date November 2026
 @ingroup doxy_oft_python
 '''
-
-import json
 
 import numpy as np
 
@@ -245,60 +241,3 @@ def _pressure_factor_value(pressure_factor):
     if isinstance(pressure_factor, dict):
         pressure_factor = pressure_factor["value"]
     return float(pressure_factor)
-
-
-def equilibrium_profiles_1d(psi_n, solver_pressure, dpressure_dpsi, p_sep, psi_axis, psi_boundary,
-                            dpsi_to_ids=None, pressure_factor=None):
-    """IMAS ``equilibrium.time_slice[:].profiles_1d`` pressure block in the FULL frame.
-
-    ``solver_pressure`` [Pa] and ``dpressure_dpsi`` (dp/dpsi in the caller's flux units,
-    psi_axis/psi_boundary in the same units) on ``psi_n``.  ``dpsi_to_ids`` converts the
-    caller's flux to the IDS flux, psi_IDS = dpsi_to_ids * psi_caller; it is REQUIRED
-    to be stated (no COCOS convention is assumed here; the caller states the factor for its
-    flux and its IDS).  Returns
-    ``psi`` (IDS flux), ``pressure`` (full frame), ``dpressure_dpsi`` (per IDS flux), and
-    the record (``p_sep``, frame, conversion)."""
-    if dpsi_to_ids is None:
-        raise ValueError("state dpsi_to_ids (psi_IDS = dpsi_to_ids * psi_caller); no COCOS is assumed")
-    x = np.asarray(psi_n, dtype=float)
-    c = float(dpsi_to_ids)
-    psi = c * (psi_axis + x * (psi_boundary - psi_axis))
-    return dict(psi=psi, pressure=full_pressure(solver_pressure, p_sep),
-                dpressure_dpsi=np.asarray(dpressure_dpsi, dtype=float) / c,
-                meta=dict(p_sep=float(p_sep), pressure_frame="full", dpsi_to_ids=c,
-                          pressure_factor=_pressure_factor_value(pressure_factor),
-                          note="pressure = solver pressure + p_sep; dpressure_dpsi unchanged except for the flux "
-                               "unit; pressure(psi_N = 1) = p_sep"))
-
-
-def check_consistency(psi, pressure, dpressure_dpsi):
-    """max |p - (p(1) - int_psi^psi_b p' dpsi)| / max|p|, trapezoid on the given knots: how
-    well a written pressure and its derivative agree (0 for an exact piecewise-linear p')."""
-    psi = np.asarray(psi, dtype=float)
-    p = np.asarray(pressure, dtype=float)
-    d = np.asarray(dpressure_dpsi, dtype=float)
-    seg = 0.5 * (d[1:] + d[:-1]) * np.diff(psi)
-    cum = np.zeros_like(p)
-    cum[:-1] = np.cumsum(seg[::-1])[::-1]
-    return float(np.max(np.abs(p - (p[-1] - cum))) / (np.max(np.abs(p)) or 1.0))
-
-
-def write_profiles_1d_json(path, block):
-    """Write the block of :func:`equilibrium_profiles_1d` as IDS-named JSON
-    (``equilibrium.time_slice[0].profiles_1d.{psi,pressure,dpressure_dpsi}`` + ``meta``)."""
-    d = {"equilibrium": {"time_slice": [{"profiles_1d": {k: [float(v) for v in block[k]]
-                                                          for k in ("psi", "pressure", "dpressure_dpsi")}}]},
-         "kinetic_pressure_meta": block["meta"]}
-    with open(path, "w") as f:
-        json.dump(d, f)
-        f.write("\n")
-
-
-def read_profiles_1d_json(path):
-    """Read :func:`write_profiles_1d_json` output back (arrays + ``meta``)."""
-    with open(path) as f:
-        d = json.load(f)
-    pr = d["equilibrium"]["time_slice"][0]["profiles_1d"]
-    out = {k: np.asarray(pr[k], dtype=float) for k in ("psi", "pressure", "dpressure_dpsi")}
-    out["meta"] = d["kinetic_pressure_meta"]
-    return out

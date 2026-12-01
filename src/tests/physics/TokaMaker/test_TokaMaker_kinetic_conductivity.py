@@ -17,7 +17,6 @@ Synthetic / public numbers only.
 """
 import numpy as np
 import pytest
-from scipy.integrate import quad
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import conductivity as cnd
 
@@ -96,35 +95,3 @@ def test_neoclassical_conductivity_composition():
     x = cnd.f33_effective_trapped_fraction(ft, nus, z)
     np.testing.assert_allclose(sig, cnd.spitzer_conductivity(ne, te, z) * cnd.f33(x, z), rtol=1e-15)
     np.testing.assert_allclose(parts["nu_e_star"], nus, rtol=1e-15)
-
-
-def _ft_reference(eps):
-    """Sauter 1999 eq. 12 by adaptive quadrature for the surface R = R0(1 + eps cos t), B ~ 1/R,
-    flux-surface weight dl/B_p ~ R dt (circular surface, B_p ~ 1/R)."""
-    def avg(fn):
-        num = quad(lambda t: fn(t) * (1 + eps * np.cos(t)), 0, np.pi, epsabs=0, epsrel=1e-12, limit=400)[0]
-        den = quad(lambda t: (1 + eps * np.cos(t)), 0, np.pi, epsabs=0, epsrel=1e-12)[0]
-        return num / den
-    b = lambda t: 1.0 / (1 + eps * np.cos(t))  # noqa: E731
-    bmax = 1.0 / (1 - eps)
-    b2 = avg(lambda t: b(t) ** 2)
-    inner = quad(lambda lam: lam / avg(lambda t: np.sqrt(max(1 - lam * b(t), 0.0))), 0, 1 / bmax,
-                 epsabs=0, epsrel=1e-9, limit=200)[0]
-    return 1 - 0.75 * b2 * inner
-
-
-def test_trapped_fraction_quadrature():
-    eps = 0.3
-    t = np.linspace(0, 2 * np.pi, 4001)[:-1]
-    b = 1.0 / (1 + eps * np.cos(t))
-    w = 1 + eps * np.cos(t)
-    ft = cnd.trapped_fraction(b, w)
-    ref = _ft_reference(eps)
-    assert abs(ft / ref - 1) < 1e-4          # documented accuracy at the default nlambda
-
-
-def test_trapped_fraction_small_eps_limit():
-    """Leading-order large-aspect-ratio limit f_t -> 1.46 sqrt(eps) (Hirshman-Sigmar; recalled)."""
-    eps = 1e-4
-    ref = _ft_reference(eps)
-    assert abs(ref / (1.46 * np.sqrt(eps)) - 1) < 0.01

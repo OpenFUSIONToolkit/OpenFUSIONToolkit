@@ -27,8 +27,8 @@ trapped-particle correction ``F33``:
 
 with ``Te`` in eV, ``n_e`` in m^-3, ``Z = Z_eff``, ``q`` the safety factor,
 ``R`` the flux-surface major radius [m], ``eps`` the local inverse aspect
-ratio and ``f_t`` the trapped-particle fraction (S99 eq. 12; see
-:func:`trapped_fraction`).
+ratio and ``f_t`` the trapped-particle fraction (S99 eq. 12; the solver's
+``sauter_fc`` gives it).
 
 Two fits of ``F33`` and of the effective trapped fraction are offered:
 
@@ -89,9 +89,6 @@ logarithms leave their range of validity) -- this affects ``sigma_neo`` only in 
 
 import numpy as np
 
-# numpy's trapezoid-rule integrator: numpy.trapezoid (numpy 2) or numpy.trapz (numpy 1), the same function
-_trapezoid = getattr(np, "trapezoid", None) or np.trapz
-
 __all__ = [
     "coulomb_log_e",
     "coulomb_log_ii",
@@ -100,7 +97,6 @@ __all__ = [
     "f33_effective_trapped_fraction",
     "f33",
     "neoclassical_conductivity",
-    "trapped_fraction",
 ]
 
 _MODELS = ("redl2021", "sauter1999")
@@ -239,7 +235,7 @@ def neoclassical_conductivity(ne, te_ev, zeff, ft, q, R, eps, model="redl2021", 
         Electron density [m^-3], electron temperature [eV], Z_eff.
     ft
         Trapped-particle fraction (Sauter 1999 eq. 12), e.g. ``1 - f_c`` from
-        TokaMaker ``sauter_fc`` or :func:`trapped_fraction`.
+        TokaMaker ``sauter_fc``.
     q, R, eps
         Safety factor, surface major radius [m], local inverse aspect ratio;
         used only for ``nu_e*`` (see :func:`nu_e_star`).  Ignored when
@@ -265,34 +261,3 @@ def neoclassical_conductivity(ne, te_ev, zeff, ft, q, R, eps, model="redl2021", 
     fac = f33(x, zeff, model=model)
     return sig_sp * fac, dict(sigma_spitzer=sig_sp, F33=fac, ft_eff=x, nu_e_star=np.asarray(nu_e, dtype=float),
                               ln_lambda_e=ln_l)
-
-
-def trapped_fraction(b_mod, weight, nlambda=2001):
-    r"""Trapped-particle fraction of one flux surface (Sauter 1999 eq. 12).
-
-    ``f_t = 1 - (3/4) <B^2> int_0^{1/B_max} lambda dlambda / <sqrt(1 - lambda B)>``
-
-    Parameters
-    ----------
-    b_mod : array, shape (n,)
-        |B| at points along the surface [T].
-    weight : array, shape (n,)
-        Flux-surface-average weights at those points, proportional to
-        ``dl / B_p`` (normalized internally).
-    nlambda : int
-        Number of trapezoidal nodes in ``lambda B_max`` on [0, 1].
-
-    The integrand of the lambda integral has an integrable square-root edge at
-    ``lambda = 1/B_max``; the trapezoid on a uniform grid converges at
-    O(nlambda^-1.5) there, adequate at the default resolution (relative error
-    below 1e-4 for the tested circular cases).
-    """
-    b = np.asarray(b_mod, dtype=float)
-    w = np.asarray(weight, dtype=float)
-    w = w / w.sum()
-    bmax = b.max()
-    h = b / bmax
-    lam = np.linspace(0.0, 1.0, nlambda)
-    den = np.array([np.sum(w * np.sqrt(np.clip(1.0 - lv * h, 0.0, None))) for lv in lam])
-    integ = _trapezoid(lam / den, lam)
-    return 1.0 - 0.75 * np.sum(w * h ** 2) * integ
