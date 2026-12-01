@@ -214,14 +214,31 @@ def _read_geqdsk(filename):
 # GEQDSK writer
 # ---------------------------------------------------------------------------
 
+def _geqdsk_field(v):
+    r'''! One 16 character gEQDSK field
+
+    Values whose magnitude is below 1E-99 are written as zero, as in the Fortran writer, since a three
+    digit exponent would widen the field; values of 1E100 or more raise `ValueError`.
+
+    @param v Value
+    @result Field text
+    '''
+    if (v != 0.0) and (abs(v) < 1.E-99):
+        v = 0.0
+    field = f"{v:16.9E}"
+    if np.isfinite(v) and len(field) - field.rfind("E") > 4:
+        raise ValueError("Value {0} does not fit a gEQDSK field".format(v))
+    return field
+
+
 def _write_fortran_block(stream, values):
-    r'''! Write *values* in standard GEQDSK format (5 per line, 16 chars each)
+    r'''! Write *values* in standard GEQDSK format (5 per line, 16 chars each, see `_geqdsk_field`)
 
     @param stream Open text stream to write to
     @param values 1-D sequence of floats to serialise
     '''
     for i, v in enumerate(values):
-        stream.write(f"{v:16.9E}")
+        stream.write(_geqdsk_field(v))
         if (i + 1) % 5 == 0:
             stream.write("\n")
     if len(values) % 5 != 0:
@@ -280,7 +297,7 @@ def _write_geqdsk_to_stream(g, stream):
         kvtor = int(g["KVTOR"])
         rvtor = float(g["RVTOR"])
         nmass = int(g["NMASS"])
-        stream.write(f" {kvtor:5d} {rvtor:16.9E} {nmass:5d}\n")
+        stream.write(f" {kvtor:5d} {_geqdsk_field(rvtor)} {nmass:5d}\n")
 
         if kvtor > 0 and "PRESSW" in g and "PWPRIM" in g:
             _write_fortran_block(stream, g["PRESSW"])
@@ -296,11 +313,16 @@ def _write_geqdsk_to_stream(g, stream):
 def write_geqdsk(g, filename):
     r'''! Write a raw g-file dict to *filename*
 
+    The whole file is formatted before *filename* is opened, so a value that cannot be written raises
+    without creating or changing the file.
+
     @param g Raw g-file dict (as produced by `_read_geqdsk`)
     @param filename Output path for the g-file
     '''
+    buf = io.StringIO()
+    _write_geqdsk_to_stream(g, buf)
     with open(filename, "w") as f:
-        _write_geqdsk_to_stream(g, f)
+        f.write(buf.getvalue())
 
 
 # ---------------------------------------------------------------------------
