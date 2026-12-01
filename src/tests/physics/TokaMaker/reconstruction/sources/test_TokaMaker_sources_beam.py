@@ -64,6 +64,22 @@ def test_energy_fractions_hand_computed():
         _beam(current_fractions=(0.5, 0.3, 0.2))           # both given
 
 
+def test_volume_integral_is_the_correctly_rounded_sum():
+    '''The volume integral is the correctly rounded sum of the products f_j w_j (computed here exactly with
+    fractions), so it does not depend on the order of the terms or the memory layout; a profile on another grid
+    is refused'''
+    from fractions import Fraction
+    w = bm.volume_weights(RHO, DV)
+    rng = np.random.default_rng(7)
+    for _ in range(200):
+        f = rng.uniform(0.0, 1.0e19, RHO.size)
+        exact = sum(Fraction(float(p)) for p in f * w)
+        assert bm.volume_integral(RHO, DV, f) == float(exact)
+        assert bm.volume_integral(RHO, DV, np.repeat(f, 2)[1::2]) == float(exact)
+    with pytest.raises(ValueError):
+        bm.volume_integral(RHO, DV, np.ones(RHO.size + 1))
+
+
 def test_non_hydrogenic_beams_are_refused():
     for A, Z in ((4.0, 2.0), (4.0, 1.0), (2.0, 2.0), (7.0, 3.0)):
         with pytest.raises(ValueError, match="hydrogenic beams only"):

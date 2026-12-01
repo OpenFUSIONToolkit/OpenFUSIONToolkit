@@ -158,6 +158,7 @@ angle), finite-beam optics and apertures are arguments supplied by the caller.
 @ingroup doxy_oft_python
 '''
 
+import math
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Sequence
 
@@ -383,8 +384,16 @@ def volume_weights(rho, dvol_drho):
 
 
 def volume_integral(rho, dvol_drho, f):
-    """int f dV with the weights of :func:`volume_weights` (the integral births are conserved in)."""
-    return np.asarray(f, float) @ volume_weights(rho, dvol_drho)
+    """int f dV with the weights of :func:`volume_weights` (the integral births are conserved in).
+
+    The sum is ``math.fsum`` of the products ``f_j w_j``: correctly rounded and independent of the order of
+    the terms, so the same profile gives the same bits on every platform and for every memory layout.
+    """
+    f = np.asarray(f, float)
+    w = volume_weights(rho, dvol_drho)
+    if f.shape != w.shape:
+        raise ValueError(f"profile shape {f.shape} does not match the grid {w.shape}")
+    return math.fsum((f * w).tolist())
 
 
 def smoothing_operator(rho, dvol_drho, width):
