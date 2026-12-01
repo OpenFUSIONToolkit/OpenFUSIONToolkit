@@ -3,7 +3,8 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""TokaMaker tests: kinetic helper package, minor-radius placement map (kinetic/placement.py); wiring tested in
+"""TokaMaker tests: kinetic helper package, minor-radius placement map (kinetic/placement.py); the kinetic-input side
+is tested in ``test_TokaMaker_kinetic_placement_inputs.py``, the wiring into the fit in
 ``test_TokaMaker_kinetic_placement_wiring.py``.
 
 Synthetic, analytic equilibria only.  On the outboard midplane, with s = sqrt(psi_N) and Y = (R - R0)/a:
