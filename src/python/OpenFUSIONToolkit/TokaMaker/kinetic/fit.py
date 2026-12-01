@@ -1760,8 +1760,7 @@ def _final_extra(center, fm, ms, kin=None):
                 constraints=constraints_table(center["all_tab"], ms, list(center["all_tab"].model)),
                 chi2_detail=center["chi2"], boundary=fm.boundary_distance(),
                 coil_currents=_coil_currents(fm, center["res"].solve),
-                radial_coordinate=(_rc := _radial_coordinate(fm, kin)),
-                separatrix_te=separatrix_te_record(_rc, kin),
+                radial_coordinate=_radial_coordinate(fm, kin),
                 pressure_frames=pressure_frames_record(center["res"].solve, fm),
                 pressure_factor=asm.get("pressure_factor"),
                 excluded_channels={k: v for k, v in center["all_tab"].excluded.items()},
@@ -1807,56 +1806,3 @@ def pressure_frames_record(solve, fm):
         return dict(computed=False, reason=str(exc)[:200])
     return dict(out, computed=True, separatrix_pressure=mode, p_sep_kinetic=float(p_sep))
 
-
-def separatrix_te_record(radial, kin):
-    """RECORD that steers nothing: the electron temperature of the kinetic profiles at the reconstruction's own
-    separatrix IN REAL SPACE, on the outboard midplane.
-
-    The kinetic profiles are applied on the reconstruction's flux coordinate as the producing equilibrium mapped them;
-    where the two equilibria differ at the edge, the measured edge sits elsewhere in real space than the
-    reconstruction places it.  From the radial-coordinate record (``radial``, :func:`_radial_coordinate`: the
-    outboard-midplane major radius of our separatrix) and the producing equilibrium's midplane table carried by the
-    kinetic inputs (major radius against its psi_N, with its rho_tor,norm when supplied): the table's coordinate at
-    our separatrix radius, and T_e and n_e of the kinetic inputs there, beside their values at the table's own edge.
-    Where our separatrix lies outside the table's last point the profile is not extrapolated and the record says so.
-    Never raises."""
-    try:
-        tab = getattr(kin, "midplane_radius", None)
-        if tab is None or not isinstance(radial, dict) or not radial.get("computed"):
-            return dict(computed=False, reason="no midplane table or no radial-coordinate record")
-        coord = getattr(kin, "coordinate", None)
-        xt = tab.get("rho_tor_norm") if coord == "rho_tor_norm" else tab.get("psi_n")
-        if xt is None:
-            return dict(computed=False, reason=f"the midplane table carries no {coord} (kinetic inputs are on {coord})")
-        tp, tr, xt = (np.asarray(v, float) for v in (tab["psi_n"], tab["r_m"], xt))
-        r_sep = float(radial["edge_r_ours_m"])
-        x_hi = float(np.asarray(kin.x, float)[-1])
-
-        def at(x):
-            x = float(min(max(x, float(kin.x[0])), x_hi))
-            return float(kin._f("te")(x)), float(kin._f("ne")(x))
-
-        te_e, ne_e = at(float(np.interp(min(1.0, tp[-1]), tp, xt)))
-        out = dict(computed=True, r_separatrix_ours_m=r_sep, r_table_edge_m=float(np.interp(min(1.0, tp[-1]), tp, tr)),
-                   coordinate=coord, te_table_edge_eV=te_e, ne_table_edge_m3=ne_e, source=tab.get("source"),
-                   note="record only: T_e of the kinetic inputs where OUR separatrix sits on the producing "
-                        "equilibrium's outboard midplane; nothing reads it")
-        if getattr(kin, "placed_by_minor_radius", lambda: False)():
-            # the minor-radius placement puts the producer label 1 at our separatrix: the values the model applies
-            # there are the table edge values (the real-space values above are those of psi_N-kept reading)
-            te1, ne1 = at(1.0)
-            out.update(placement="minor_radius", producer_coordinate_applied_at_our_separatrix=1.0,
-                       te_applied_at_our_separatrix_eV=te1, ne_applied_at_our_separatrix_m3=ne1)
-        out["separatrix_minus_table_edge_mm"] = 1e3 * (r_sep - out["r_table_edge_m"])
-        if r_sep > tr[-1]:
-            out.update(inside_table=False, te_eV=None, ne_m3=None,
-                       reason="our separatrix lies outside the table's last point: no extrapolation")
-            return out
-        x_at = float(np.interp(r_sep, tr, xt))
-        te, ne = at(x_at)
-        out.update(inside_table=True, psi_n_table_at_our_separatrix=float(np.interp(r_sep, tr, tp)),
-                   coordinate_at_our_separatrix=x_at, te_eV=te, ne_m3=ne,
-                   te_over_table_edge=(te / te_e if te_e > 0 else None))
-        return out
-    except Exception as exc:  # noqa: BLE001 -- a record must never end a fit
-        return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])

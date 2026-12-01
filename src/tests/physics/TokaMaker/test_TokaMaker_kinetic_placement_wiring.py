@@ -455,16 +455,6 @@ def test_assembly_fallback_reaches_the_fit_record_without_a_rerun(monkeypatch):
     assert r["used"] == "psi_n" and r["fallback"]["stage"] == "assembly"
 
 
-def test_separatrix_te_record_names_the_applied_label():
-    k = _kin(placement="minor_radius")
-    radial = dict(computed=True, edge_r_ours_m=R0P + AP * 1.0 - 0.002)
-    rec = FIT.separatrix_te_record(radial, k)
-    assert rec["placement"] == "minor_radius" and rec["producer_coordinate_applied_at_our_separatrix"] == 1.0
-    assert rec["te_applied_at_our_separatrix_eV"] == pytest.approx(float(k.te[-1]), rel=0, abs=1e-9)
-    d = FIT.separatrix_te_record(radial, _kin())
-    assert "placement" not in d and d["te_eV"] == rec["te_eV"]
-
-
 def test_first_center_fallback_rerun_starts_from_the_counts_before_the_first_attempt(monkeypatch):
     """The failed first attempt's solves leave the forward model's cumulative counters, iteration log and solve
     history; they are kept in the fallback record.  The bookkeeping after the fallback equals that of a fit made

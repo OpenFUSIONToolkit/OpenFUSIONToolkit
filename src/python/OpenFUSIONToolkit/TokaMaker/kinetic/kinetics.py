@@ -684,8 +684,7 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
             raise ValueError("midplane_radius: psi_n and r_m must increase strictly (outboard midplane, r_m > 0)")
         mid = dict(psi_n=mp, r_m=mr, source=str(midplane_radius[2]) if len(midplane_radius) > 2 else
                    "the producing equilibrium")
-        # the table's own rho_tor,norm (a fourth element): read only by the fit's record of T_e at the
-        # reconstruction's separatrix in real space (fit.separatrix_te_record), never by the model
+        # the table's own rho_tor,norm (a fourth element): stored with the table; nothing in the package reads it
         if len(midplane_radius) > 3 and midplane_radius[3] is not None:
             mrho = np.asarray(midplane_radius[3], dtype=float)
             if mrho.shape != mp.shape or not np.all(np.isfinite(mrho)) or np.any(np.diff(mrho) <= 0):
