@@ -746,7 +746,7 @@ def assemble(lag, kin, src, params, cfg, ip):
                                  **{f"jdotb_{kk}": v for kk, v in parts_c.items()}),
                li3_diffusion=float(prof["li3"]), outer_layer_current_A=float(prof["outer_layer_current"]),
                sawtooth=saw, core=core, corrections=corr_shapes, state=state, params=p,
-               correction_form="source of the steady state / periodic orbit" if corr_shapes else None,
+               correction_form="source of the steady state" if corr_shapes else None,
                p_sep=float(pk[-1]), pax=float(pk[0] - pk[-1]), wall_s=round(time.perf_counter() - t0, 4),
                p_kinetic=pk / float(p["s_press"]), pressure_factor=pressure_factor_record(p["s_press"]))
     _log_assembly(core)          # the floor's branch, to the open branch log: a record only
@@ -1039,8 +1039,8 @@ def steady_correction_effect(lag, asm, kin, src, cfg, prior_sigmas):
     """:func:`correction_core_effect` of a single-slice result (corrections in the steady state): the current model
     re-evaluated on the result's geometry with the amplitudes set to zero (the core treatment the result used: the
     q-floor state or the steady state).  A re-evaluation that fails is recorded with its reason."""
-    how = ("steady re-evaluation: the current model (the core treatment the fit used: the q-floor state, the plain "
-           "steady state or an opt-in sawtooth state) re-evaluated on the fitted equilibrium's geometry with the "
+    how = ("steady re-evaluation: the current model (the core treatment the fit used: the q-floor state or the "
+           "plain steady state) re-evaluated on the fitted equilibrium's geometry with the "
            "correction amplitudes set to zero; no new equilibrium solve")
     p = full_params(asm["params"])
     if not any(a != 0.0 for a in p["a_corr"]):
