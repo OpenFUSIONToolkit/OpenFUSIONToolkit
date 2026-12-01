@@ -2250,6 +2250,7 @@ END IF
 DEALLOCATE(err_mat,err_inv,rhs,currs,cells)
 CALL psi_eval%delete
 CALL psi_geval%delete
+CALL psi_geval2%delete
 end subroutine gs_fit_isoflux
 !------------------------------------------------------------------------------
 !> Compute Grad-Shafranov solution for current flux function definitions and targets
@@ -2894,6 +2895,7 @@ CALL tmp_vec%delete
 DEALLOCATE(rhs,psip,psiin)
 DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
 DEALLOCATE(vals_tmp,psi_eddy,tmp_vec)
+CALL psi_geval%delete
 IF(self%dt>0.d0)THEN
   CALL psi_dt%delete
   IF(self%ncoils>0)THEN
@@ -3202,6 +3204,7 @@ CALL psi_press%delete
 DEALLOCATE(rhs,psip,psiin)
 DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
 DEALLOCATE(vals_tmp)
+CALL psi_geval%delete
 !---
 IF(self%compute_chi)CALL equil%get_chi
 self%ierr=error_flag
@@ -4501,6 +4504,7 @@ do i=1,device%fe_rep%mesh%nc
   end do
 end do
 dflux=dflux*self%psiscale
+CALL psi_eval%delete
 end function gs_dflux
 !------------------------------------------------------------------------------
 !> Poloidal current function \f$ F = R B_\phi \f$ at (unnormalized) \f$ \psi \f$
