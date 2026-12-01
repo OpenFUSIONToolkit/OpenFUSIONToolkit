@@ -282,6 +282,11 @@ class FitSettings:
     # run-time option of the moving anchor target, ON by default (:func:`reconstruct`, "Final Jacobian of the returned
     # fit only")
     anchor_follow_defer_final_jacobian: bool = True
+    # keep rule of a move of the anchor target (:func:`reconstruct`, "Keep rule of a move"): "significance" (default:
+    # a fall of chi2['data'] beyond the fit's chi^2 noise and beyond what the move's effective parameters explain at
+    # level anchor_keep_alpha; the boundary's freedom counted in dof) or "any_decrease" (any fall of chi2['data'])
+    anchor_keep_rule: str = "significance"
+    anchor_keep_alpha: float = 0.05
 
     def __post_init__(self):
         for what, given in (("priors", self.priors), ("bounds", self.bounds), ("max_step", self.max_step)):
@@ -312,6 +317,10 @@ class FitSettings:
             raise ValueError("ip_rel is free but ip_target='measured' holds the Ip target: choose one")
         if not isinstance(self.anchor_follow_defer_final_jacobian, bool):
             raise ValueError("anchor_follow_defer_final_jacobian must be True or False")
+        if self.anchor_keep_rule not in ANCHOR_KEEP_RULES:
+            raise ValueError(f"anchor_keep_rule must be one of {ANCHOR_KEEP_RULES}")
+        if not 0.0 < float(self.anchor_keep_alpha) < 1.0:
+            raise ValueError("anchor_keep_alpha must be in (0, 1)")
 
     def as_dict(self):
         return asdict(self)
@@ -613,11 +622,23 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     with the reference boundary as the anchor target.  Then, at most ``anchor_follow_max_steps`` times: every point of
     the anchor target moves ``anchor_follow_fraction`` of the way to the solved boundary
     (:meth:`.forward.ForwardModel.move_anchor_target`; the anchor weight never changes) and the fit is run again from
-    the converged state and parameters.  A move is KEPT only if the refit converges and the chi^2 of the fitted groups
-    (``chi2["data"]``) is lower than before; at the first move that is not kept the target and the state are put back
-    and the last kept fit is the result.  The reference boundary then acts as a starting guess and an implicit prior
-    whose strength is the number of moves; every step is in ``record["anchor_follow"]``.  The moves run under the
-    fit's speed options, as the fits do.
+    the converged state and parameters.  A move is KEPT only if the refit converges and passes the keep rule below; at
+    the first move that is not kept the target and the state are put back and the last kept fit is the result.  The
+    reference boundary then acts as a starting guess and an implicit prior whose strength is the number of moves; every
+    step is in ``record["anchor_follow"]``.  The moves run under the fit's speed options, as the fits do.
+
+    Keep rule of a move (``settings.anchor_keep_rule``): ``"significance"`` (default,
+    :data:`ANCHOR_SIGNIFICANCE_RULE`) keeps a move only if the fall of ``chi2["data"]`` exceeds the fit's measured
+    chi^2 noise (x ``noise_factor``) and ``s2 Q(1 - alpha; k)``: under the hypothesis that the move only fits noise,
+    releasing ``k`` effective parameters lowers chi^2 by ``s2 chi^2_k`` (``s2`` = the fit's chi^2 per dof).  ``k`` is
+    the coil freedom the anchor holds (``t_iso``, the isoflux rows' share of the trace of the in-solve coil fit's hat
+    matrix, all of which the data take over at the fixed point target = solved boundary) times the fraction of the
+    anchor tension the move removes (measured: the rms distance from the target to the solved boundary before and
+    after the refit).  Each move's test, threshold, alternative (AIC / Mallows Cp: ``2 k s2``), tension and target
+    displacement (rms, maximum, at the reference X-points) are recorded; the kept moves' ``k`` is subtracted from the
+    returned fit's dof (``chi2["dof_anchor_boundary"]``) and the covariance carries :data:`ANCHOR_COVARIANCE_NOTE`.
+    ``"any_decrease"`` keeps a move on any fall of ``chi2["data"]``; the boundary's freedom is then not counted in
+    dof.
 
     Final Jacobian of the returned fit only (``settings.anchor_follow_defer_final_jacobian``, a run-time option ON by
     default).  By default every fit of the moving target ends with its covariance Jacobian
@@ -788,6 +809,83 @@ def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_prof
 #: Fit statuses that count as converged for the moving anchor target.
 CONVERGED_STATUSES = ("converged", "converged_within_noise")
 
+#: Keep rules of a move of the anchor target (``FitSettings.anchor_keep_rule``).
+ANCHOR_KEEP_RULES = ("any_decrease", "significance")
+
+#: Statement of the "significance" keep rule (recorded in ``record["anchor_follow"]["rule"]``).
+ANCHOR_SIGNIFICANCE_RULE = (
+    "a move is kept only if the refit converges and the fall of chi2['data'] exceeds BOTH noise_factor x the fit's "
+    "measured chi^2 noise AND s2 x Q(1 - alpha; k), the (1 - alpha) quantile of chi^2 with k degrees of freedom, "
+    "where s2 = chi2['data'] / dof of the fit before the move (the fit's own noise scale; dof with the boundary "
+    "freedom already charged) and k the effective parameters the move gives the data: k = t_iso (r_before - "
+    "r_after), t_iso = trace of the in-solve coil fit's hat matrix over the isoflux rows (the coil freedom the "
+    "anchor holds, released in full only at the fixed point target = solved boundary), r = the anchor tension "
+    "(rms distance from the target to the solved boundary along the rays from the axis) relative to that of the "
+    "first fit; the kept moves' k is subtracted from the reported dof; alternative recorded, not acting: the "
+    "information-criterion (AIC / Mallows Cp) threshold 2 k s2")
+
+#: Covariance note of a fit whose anchor target was moved under the "significance" rule.
+ANCHOR_COVARIANCE_NOTE = (
+    "the covariance and sigmas are those of the returned fit at its final anchor target, held fixed: they do not "
+    "include the target's dependence on the parameters (the moves), whose effective parameters are counted in dof "
+    "(chi2['dof_anchor_boundary']) but not in the covariance")
+
+
+def _chi2_quantile(p, k):
+    """The ``p`` quantile of chi^2 with ``k`` (real, >= 0) degrees of freedom; 0 for k = 0."""
+    if not k > 0:
+        return 0.0
+    from scipy.stats import chi2 as _chi2
+    return float(_chi2.ppf(p, k))
+
+
+def _anchor_tension(fm, fr):
+    """rms distance [m] from the anchor target now to the solved boundary of ``fr``'s accepted center, along the rays
+    from its magnetic axis (:meth:`.forward.ForwardModel.boundary_crossings`; points without a crossing count 0, as in
+    :meth:`.forward.ForwardModel.move_anchor_target`), and the largest one; the solver's state is put back."""
+    c = fr.record.get("center") if isinstance(getattr(fr, "record", None), dict) else None
+    if not isinstance(c, dict) or c.get("snap") is None:
+        return None, None
+    s0 = fm.snapshot()
+    try:
+        fm.restore(c["snap"])
+        b = fm.anchor_target()
+        x = fm.boundary_crossings(b)
+        d = np.where(np.isfinite(x[:, 0]), np.hypot(*(x - b).T), 0.0)
+        return float(np.sqrt(np.mean(d ** 2))), float(d.max())
+    finally:
+        fm.restore(s0)
+
+
+def _target_record(fm):
+    """Where the anchor target stands against the reference boundary (mm): rms and maximum point distance, and per
+    reference X-point (``fm.reference_points["x_points"]`` when given) the target point nearest to it and its
+    distance from the reference point nearest to it."""
+    ref, tgt = np.asarray(fm.reference_boundary, float), fm.anchor_target()
+    d = np.hypot(*(tgt - ref).T)
+    out = dict(target_from_reference_rms_mm=1e3 * float(np.sqrt(np.mean(d ** 2))),
+               target_from_reference_max_mm=1e3 * float(d.max()))
+    xs = (getattr(fm, "reference_points", None) or {}).get("x_points") or []
+    xr = []
+    for x in xs:
+        x = np.asarray(x, float)
+        i = int(np.argmin(np.hypot(*(ref - x).T)))
+        xr.append(dict(reference_x_point=x.tolist(), nearest_reference_point_mm=1e3 * float(np.hypot(*(ref[i] - x))),
+                       target_moved_there_mm=1e3 * float(d[i])))
+    if xr:
+        out["at_reference_x_points"] = xr
+    return out
+
+
+def _boundary_brief(fr):
+    """Outboard-midplane and X-point displacement of a fit's solved boundary from the reference (mm), when recorded."""
+    b = ((fr.record.get("boundary") or {}) if isinstance(getattr(fr, "record", None), dict) else {})
+    dm = b.get("displacement_mm") if isinstance(b, dict) else None
+    if not isinstance(dm, dict):
+        return None
+    return dict(rms=dm.get("rms"), outboard_midplane=dm.get("outboard_midplane"),
+                x_points=[x.get("distance") for x in (dm.get("x_points") or [])])
+
 
 def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed):
     """The moving anchor target of :func:`reconstruct` (``FitSettings.anchor_follow``; with
@@ -809,6 +907,18 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
                rule="a move is kept only if the refit converges and the fitted groups' chi^2 (chi2['data']) is lower "
                     "than before; the anchor weight never changes; the reference boundary is the first target",
                steps=steps)
+    sig = st.anchor_keep_rule == "significance"
+    if sig:
+        # the significance keep rule (FitSettings.anchor_keep_rule): t_iso of the first fit, the tension history
+        t_iso = None
+        try:
+            t_iso = float(fr.chi2["inner_dof_record"]["by_kind"]["isoflux"])
+        except (KeyError, TypeError, ValueError):     # no hat-matrix trace: no move can be charged, none is kept
+            pass
+        sigrec = dict(rule_name="significance", alpha=float(st.anchor_keep_alpha), t_iso=t_iso,
+                      noise_factor=float(st.noise_factor), r=1.0, dof_charged=0.0)
+        rec.update(rule=ANCHOR_SIGNIFICANCE_RULE, significance=sigrec)
+        steps[0].update(boundary=_boundary_brief(fr), **_target_record(fm))
     # the kept fits in order (deferred final Jacobians only): (step, result, deferral box, anchor target, start box)
     chain = [(0, fr, dbox, target0, box)] if defer else None
     stop = None
@@ -833,15 +943,25 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
                                    label=f"{label}:anchor{k}", speed=speed, start_box_out=nbox, defer_box=ndbox,
                                    record_settings=st)
         c_old, c_new = data_chi2(fr), data_chi2(new)
-        kept = bool(new.status in CONVERGED_STATUSES and c_new < c_old)
-        steps.append(dict(step=k, status=new.status, chi2_data=c_new, kept=kept, move=move))
+        if not sig:
+            kept = bool(new.status in CONVERGED_STATUSES and c_new < c_old)
+            steps.append(dict(step=k, status=new.status, chi2_data=c_new, kept=kept, move=move))
+        else:
+            kept, srow = _significance_keep(fm, fr, new, move, sigrec, st, c_old, c_new)
+            steps.append(dict(step=k, status=new.status, chi2_data=c_new, kept=kept, move=move, **srow))
         if not kept:
             fm.set_anchor_target(keep_target)
             fm.restore(keep_state)
             fm.probe_correction = keep_pc
             stop = (f"move {k} not kept: refit {new.status}" if new.status not in CONVERGED_STATUSES else
-                    f"move {k} not kept: chi^2 of the fitted groups did not fall ({c_old:.6g} -> {c_new:.6g})")
+                    (f"move {k} not kept: chi^2 of the fitted groups did not fall ({c_old:.6g} -> {c_new:.6g})"
+                     if not sig else
+                     f"move {k} not kept: chi^2 fall {c_old - c_new:.6g} not above the threshold "
+                     f"{steps[-1].get('threshold', float('nan')):.6g}"))
             break
+        if sig:
+            sigrec["r"] = steps[-1]["r_after"]
+            sigrec["dof_charged"] += steps[-1]["k_eff"]
         fr, box = new, nbox
         if defer:
             chain.append((k, new, ndbox, ntarget, nbox))
@@ -852,9 +972,68 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         rec["final_jacobian_deferred"] = drec
     rec.update(stop=stop, n_moves_kept=sum(1 for x in steps[1:] if x["kept"]), n_solves_total=fm.n_solves - n0,
                wall_s_total=round(time.perf_counter() - t0, 2))
+    if sig:
+        _anchor_dof_and_note(fr, steps, sigrec)
     if isinstance(getattr(fr, "record", None), dict):
         fr.record["anchor_follow"] = rec
     return fr
+
+
+def _significance_keep(fm, fr, new, move, sigrec, st, c_old, c_new):
+    """The "significance" keep rule of one move (:data:`ANCHOR_SIGNIFICANCE_RULE`).  Returns ``(kept, record row)``."""
+    row = dict(dchi2=float(c_old - c_new))
+    noise = (fr.record.get("noise") or {}).get("chi2") if isinstance(getattr(fr, "record", None), dict) else None
+    try:
+        dof_prev = float(fr.chi2["dof"]) - float(sigrec["dof_charged"])
+        s2 = float(c_old) / dof_prev if dof_prev > 0 else float("nan")
+    except (KeyError, TypeError, ValueError):
+        dof_prev, s2 = float("nan"), float("nan")
+    f = float(move.get("fraction", st.anchor_follow_fraction))
+    tension_before = 1e-3 * float(move.get("move_rms_mm", float("nan"))) / f
+    tension_after = tension_after_max = None
+    if new.status in CONVERGED_STATUSES:
+        tension_after, tension_after_max = _anchor_tension(fm, new)
+    rho = (min(1.0, max(0.0, tension_after / tension_before))
+           if tension_after is not None and tension_before > 0 else float("nan"))
+    t_iso = sigrec.get("t_iso")
+    r_before = float(sigrec["r"])
+    k_eff = (t_iso * r_before * (1.0 - rho)) if (t_iso is not None and np.isfinite(rho)) else float("nan")
+    q = _chi2_quantile(1.0 - float(sigrec["alpha"]), k_eff) if np.isfinite(k_eff) else float("nan")
+    noise_thr = float(sigrec["noise_factor"]) * float(noise) if noise is not None else float("nan")
+    stat_thr = s2 * q
+    thr = max(noise_thr, stat_thr) if np.isfinite(noise_thr) and np.isfinite(stat_thr) else float("nan")
+    conv = new.status in CONVERGED_STATUSES
+    kept = bool(conv and np.isfinite(thr) and row["dchi2"] > thr)
+    aic = 2.0 * k_eff * s2
+    row.update(noise_chi2=noise, noise_threshold=noise_thr, s2=s2, dof_before=dof_prev, t_iso=t_iso,
+               tension_before_mm=1e3 * tension_before,
+               tension_after_mm=None if tension_after is None else 1e3 * tension_after,
+               tension_after_max_mm=None if tension_after_max is None else 1e3 * tension_after_max,
+               rho=rho, r_before=r_before, r_after=r_before * rho if np.isfinite(rho) else float("nan"),
+               k_eff=k_eff, chi2_quantile=q, stat_threshold=stat_thr, threshold=thr,
+               alternatives=dict(any_decrease=bool(conv and c_new < c_old),
+                                 aic_threshold=max(noise_thr, aic) if np.isfinite(noise_thr) else aic,
+                                 aic=bool(conv and row["dchi2"] > max(noise_thr, aic))),
+               boundary=_boundary_brief(new) if conv else None)
+    if conv:
+        row.update(_target_record(fm))
+    return kept, row
+
+
+def _anchor_dof_and_note(fr, steps, sigrec):
+    """The boundary's freedom of the kept moves in the returned fit's dof, and the covariance note."""
+    kd = float(sum(float(x.get("k_eff") or 0.0) for x in steps[1:] if x.get("kept")))
+    sigrec["dof_charged"] = kd
+    ch = getattr(fr, "chi2", None)
+    if isinstance(ch, dict) and "dof" in ch:
+        ch["dof_anchor_boundary"] = kd
+        ch["dof_before_anchor_boundary"] = ch["dof"]
+        ch["dof"] = float(ch["dof"]) - kd
+        ch["chi2_per_dof"] = (float(ch["data"]) / ch["dof"] if ch["dof"] > 0 else float("nan"))
+        ch["dof_rule"] = str(ch.get("dof_rule", "")) + ("; minus dof_anchor_boundary, the effective parameters of the "
+                                                        "kept anchor moves (FitSettings.anchor_keep_rule)")
+    if isinstance(getattr(fr, "record", None), dict):
+        fr.record["covariance_note_anchor"] = ANCHOR_COVARIANCE_NOTE
 
 
 def _complete_deferred(fm, chain, steps, stop):
@@ -1587,7 +1766,10 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                          sigma=np.full(len(names), np.nan), covariance=nan_cov, chi2=center["chi2"],
                          record=dict(center=center, label=label, status=status,
                                      final_jacobian=dict(deferred=True, note="computed only if this fit is returned "
-                                                                             "(anchor_follow_defer_final_jacobian)")))
+                                                                             "(anchor_follow_defer_final_jacobian)"),
+                                     # the measured noise, read by the significance keep rule of the moving target
+                                     **({"noise": rec["noise"]} if settings.anchor_keep_rule == "significance"
+                                        and "noise" in rec else {})))
     else:
         Jf, jf_info = jacobian(center, f"{label}:final")
     restore_center(center)

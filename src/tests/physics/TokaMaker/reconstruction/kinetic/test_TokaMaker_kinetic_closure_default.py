@@ -36,7 +36,7 @@ Checked:
     least 3 mm rms and 5 mm at most from the truth's boundary;
 (b) the fit stops by a stopping test (``converged`` or ``converged_within_noise``) on the default free set;
 (c) every free parameter is within ``_K_SIGMA`` = 3 of its own Laplace sigmas of its true value;
-(d) the data chi^2 lies in the two-sided 1e-4 band of chi^2(N - n_params - inner_dof);
+(d) the data chi^2 lies in the two-sided 1e-4 band of chi^2(N - n_params - inner_dof - dof_anchor_boundary);
 (e) the fitted boundary is closer to the truth's (rms distance) than the anchor is;
 (f) q0 and l_i of the fitted equilibrium against the truth's, within ``_Q0_REL`` = 8 % and ``_LI_REL`` = 3 %.  The
     fit gives no posterior sigma for q0 or l_i, so these two are regression bounds, not statistical ones; on this
@@ -234,7 +234,8 @@ def test_parameters_within_laplace_sigmas(result):
 def test_data_chi2_in_noise_band(result):
     from scipy.stats import chi2
     c = result["fit"]["chi2"]
-    dof = c["n_data"] - c["n_params"] - c["inner_dof"]
+    # the default keep rule of the moving anchor target counts the boundary freedom of its kept moves in dof
+    dof = c["n_data"] - c["n_params"] - c["inner_dof"] - c["dof_anchor_boundary"]
     assert c["dof"] == pytest.approx(dof, rel=1e-12) and c["inner_dof"] > 0
     lo, hi = chi2.ppf(1e-4, dof), chi2.ppf(1 - 1e-4, dof)
     assert lo <= c["data"] <= hi, (c["data"], lo, hi)

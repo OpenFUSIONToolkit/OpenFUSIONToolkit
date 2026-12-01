@@ -598,9 +598,16 @@ def _install_anchor(monkeypatch, fm, fail_at_target=None):
     return calls
 
 
+#: The keep rule "any_decrease": the mechanics tests of the moving target (moves kept while chi2['data'] falls, put
+#: back, capped, deferred) run under it; these fakes carry no hat-matrix trace, under which the default
+#: "significance" rule keeps no move (test_default_fit_moves_the_anchor_target).
+ANY_DECREASE = dict(anchor_keep_rule="any_decrease")
+
+
 def _anchor_fit(fm, **kw):
     kin, src = _kin()
     cfg = CM.CurrentModelSettings(r0=1.0)
+    kw = {**ANY_DECREASE, **kw}
     return FIT.reconstruct(fm, kin, src, cfg, FIT.FitSettings(free=SAW_FREE, **kw),
                            params0=dict(s_bs=0.5))
 
@@ -624,20 +631,31 @@ def test_fit_with_anchor_follow_off_never_moves_the_anchor_target(monkeypatch):
 
 
 def test_default_fit_moves_the_anchor_target(monkeypatch):
-    """With the default settings the fit follows: the first move lowers the fitted chi^2 and is kept, the second
-    raises it and is not kept."""
-    fm = FakeFMAnchor([1.0, 0.5, 0.7])
-    _install_anchor(monkeypatch, fm)
-    out = _anchor_fit(fm)
+    """With the default settings the fit follows under the "significance" keep rule (the model of
+    test_significance_rule_keeps_only_moves_above_noise_and_their_freedom): move 1 (fall ~13) is kept, move 2 (fall
+    < 1) is not, although it lowers chi^2.  Under "any_decrease" (the second model) the first move lowers the fitted
+    chi^2 and is kept, the second raises it and is not."""
+    assert FIT.FitSettings().anchor_keep_rule == "significance"
+    fm = FakeFMSig([1.0, 0.5, 0.45, 0.44, 0.435])
+    _install_sig(monkeypatch, fm)
+    out = _sig_fit(fm)
     rec = out.record["anchor_follow"]
     assert rec["applied"] and rec["max_steps"] == 8 and rec["fraction"] == 0.5
+    assert rec["significance"]["rule_name"] == "significance" and rec["significance"]["t_iso"] == 4.0
+    assert [s["kept"] for s in rec["steps"]] == [True, True, False] and fm.target == 1
+    assert rec["steps"][2]["alternatives"]["any_decrease"] is True
+    assert out.record["settings"]["anchor_keep_rule"] == "significance"
+    fm = FakeFMAnchor([1.0, 0.5, 0.7])
+    _install_anchor(monkeypatch, fm)
+    out = _anchor_fit(fm, anchor_keep_rule="any_decrease")
+    rec = out.record["anchor_follow"]
     assert rec["n_moves_kept"] == 1 and fm.moves == 2 and fm.target == 1
     assert [s["kept"] for s in rec["steps"]] == [True, True, False] and "did not fall" in rec["stop"]
     # the record states the settings the caller gave (the moving target and the deferral on), not the internal
     # settings of the fits made between the moves
     assert out.record["settings"]["anchor_follow"] is True
     assert out.record["settings"]["anchor_follow_defer_final_jacobian"] is True
-    assert out.record["settings"] == FIT.FitSettings(free=SAW_FREE).as_dict() | dict(
+    assert out.record["settings"] == FIT.FitSettings(free=SAW_FREE, **ANY_DECREASE).as_dict() | dict(
         max_step=out.record["settings"]["max_step"])
 
 
@@ -717,6 +735,141 @@ def test_anchor_offset_is_carried_onto_another_polygon_by_angle():
     assert rec["carried"] and rec["mean_mm"] == pytest.approx(-20.0, abs=0.5)
     with pytest.raises(ValueError):
         fm2.set_anchor_target(ref)                          # another polygon's shape is refused
+
+
+# ------------------------------------------------------------------ keep rule of a move (significance, the default)
+class FakeFMSig(FakeFMAnchor):
+    """The anchor-target mock with geometry: the target is the reference polygon shifted by 1 mm per move (the move
+    count is read back from the polygon), the solved boundary lies ``tension0 * rho_t**m`` outside the target after
+    m moves, and the coil solve's hat matrix gives the isoflux rows the trace ``t_iso``."""
+
+    def __init__(self, scale, tension0=0.004, rho_t=0.6, t_iso=4.0):
+        super().__init__(scale)
+        th = np.linspace(0.0, 2 * np.pi, 40, endpoint=False)
+        self.reference_boundary = np.c_[1.7 + 0.6 * np.cos(th), 1.0 * np.sin(th)]
+        self.reference_points = {}
+        self.tension0, self.rho_t, self.t_iso = tension0, rho_t, t_iso
+
+    def _poly(self, m):
+        return self.reference_boundary + 1e-3 * m
+
+    def anchor_target(self):
+        return self._poly(self.target)
+
+    def set_anchor_target(self, target):
+        self.target = int(round((np.asarray(target)[0, 0] - self.reference_boundary[0, 0]) / 1e-3))
+
+    def tension(self, m):
+        return self.tension0 * self.rho_t ** m
+
+    def boundary_crossings(self, pts):
+        m = int(round((np.asarray(pts)[0, 0] - self.reference_boundary[0, 0]) / 1e-3))
+        return np.asarray(pts) + np.array([self.tension(m), 0.0])
+
+    def move_anchor_target(self, fraction):
+        rms = fraction * self.tension(self.target)
+        self.target += 1
+        self.moves += 1
+        return dict(fraction=fraction, move_rms_mm=1e3 * rms, move_max_mm=1e3 * rms)
+
+    def inner_dof(self):
+        return dict(by_kind=dict(flux_loop=0.0, bpol_probe=0.0, fitted_coil=0.0, isoflux=self.t_iso, vsc_gauge=1.0),
+                    n_rows={}, n_unknowns=5, rank=5, condition=1.0, method="mock")
+
+    def inner_dof_data(self, groups):
+        return 0.0
+
+
+def _install_sig(monkeypatch, fm):
+    """The anchor mock with 40 data rows: unit noise (a fixed draw, so s2 ~ 1) and a misfit in two rows that the
+    moves of the target reduce by ``scale[m]``."""
+    calls = _install_anchor(monkeypatch, fm)
+    rng = np.random.default_rng(7)
+    a, e = rng.normal(size=40), rng.normal(size=40)
+    d = np.zeros(40)
+    d[:2] = 3.0
+
+    def residual_vector(fm_, ms, groups, settings, roles):
+        r = a * (fm_.theta_state - TRUE) + e + d * fm_.scale[fm_.target]
+        return r, [("flux_loop", f"c{i}") for i in range(40)], SimpleNamespace(model={}, excluded={}, notes=[])
+
+    monkeypatch.setattr(FIT, "residual_vector", residual_vector)
+    return calls
+
+
+def _sig_fit(fm, **kw):
+    kin, src = _kin()
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    return FIT.reconstruct(fm, kin, src, cfg, FIT.FitSettings(free=("s_bs",), **kw), params0=dict(s_bs=0.5))
+
+
+def test_anchor_keep_rule_default_is_checked_and_always_recorded():
+    assert FIT.FitSettings().anchor_keep_rule == "significance"
+    d = FIT.FitSettings().as_dict()
+    assert d["anchor_keep_rule"] == "significance" and d["anchor_keep_alpha"] == 0.05
+    old = FIT.FitSettings(anchor_keep_rule="any_decrease").as_dict()
+    assert old["anchor_keep_rule"] == "any_decrease" and old["anchor_keep_alpha"] == 0.05
+    for bad in (dict(anchor_keep_rule="x"), dict(anchor_keep_alpha=0.0), dict(anchor_keep_alpha=1.0)):
+        with pytest.raises(ValueError):
+            FIT.FitSettings(**bad)
+
+
+def test_significance_rule_keeps_only_moves_above_noise_and_their_freedom(monkeypatch):
+    """Each move lowers chi2['data'] (any decrease keeps all of them); under the significance rule a move is kept
+    only while its fall exceeds s2 x Q(0.95; k) with k = t_iso r (1 - rho): the first move (fall ~13) is kept, the
+    second (fall < 1) is not; the kept move's k leaves dof.  The fits of the moving target are returned without their
+    final Jacobian (on by default): the noise threshold is still the measured noise (a missing noise would make every
+    threshold NaN and keep no move); with that option off the same moves are kept."""
+    scale = [1.0, 0.5, 0.45, 0.44, 0.435]
+    fm0 = FakeFMSig(scale)
+    _install_sig(monkeypatch, fm0)
+    any_dec = _sig_fit(fm0, anchor_follow_max_steps=4, anchor_keep_rule="any_decrease")
+    assert any_dec.record["anchor_follow"]["n_moves_kept"] == 4
+    fm = FakeFMSig(scale)
+    _install_sig(monkeypatch, fm)
+    out = _sig_fit(fm, anchor_follow_max_steps=4, anchor_keep_rule="significance")
+    rec = out.record["anchor_follow"]
+    st = rec["steps"]
+    fmd = FakeFMSig(scale)                                   # the default is the significance rule: the same fit
+    _install_sig(monkeypatch, fmd)
+    dflt = _sig_fit(fmd, anchor_follow_max_steps=4)
+    assert repr(dflt.record["anchor_follow"]["steps"]) == repr(st) and repr(dflt.chi2) == repr(out.chi2)
+    assert rec["final_jacobian_deferred"]["on"] is True
+    assert all(np.isfinite(x["noise_threshold"]) and np.isfinite(x["threshold"]) for x in st[1:])
+    assert rec["significance"]["t_iso"] == 4.0 and "Q(1 - alpha; k)" in rec["rule"]
+    # move 1: rho = 0.6 exactly, r 1 -> 0.6, k = 4 x 1 x 0.4 = 1.6
+    assert st[1]["rho"] == pytest.approx(0.6, rel=1e-12) and st[1]["k_eff"] == pytest.approx(1.6, rel=1e-12)
+    assert st[1]["tension_before_mm"] == pytest.approx(4.0, rel=1e-12)
+    # move 2 is charged from r = 0.6: k = 4 x 0.6 x 0.4
+    assert st[2]["r_before"] == pytest.approx(0.6, rel=1e-12) and st[2]["k_eff"] == pytest.approx(0.96, rel=1e-12)
+    for x in st[1:]:
+        assert x["kept"] == (x["dchi2"] > x["threshold"])
+        assert x["threshold"] == pytest.approx(max(x["noise_threshold"], x["s2"] * x["chi2_quantile"]), rel=1e-12)
+        assert "aic" in x["alternatives"] and x["alternatives"]["any_decrease"] is True
+    assert [x["kept"] for x in st] == [True, True, False] and fm.target == 1
+    assert st[1]["dchi2"] > 10.0 and st[2]["dchi2"] < 1.0
+    kd = st[1]["k_eff"]
+    assert out.chi2["dof_anchor_boundary"] == pytest.approx(kd, rel=1e-12)
+    assert out.chi2["dof"] == pytest.approx(out.chi2["dof_before_anchor_boundary"] - kd, rel=1e-12)
+    assert out.chi2["chi2_per_dof"] == pytest.approx(out.chi2["data"] / out.chi2["dof"], rel=1e-12)
+    assert "do not include the target's dependence" in out.record["covariance_note_anchor"]
+    assert st[1]["target_from_reference_max_mm"] == pytest.approx(1e3 * np.hypot(1e-3, 1e-3), rel=1e-9)
+    fmo = FakeFMSig(scale)
+    _install_sig(monkeypatch, fmo)
+    off = _sig_fit(fmo, anchor_follow_max_steps=4, anchor_follow_defer_final_jacobian=False)
+    assert [x["kept"] for x in off.record["anchor_follow"]["steps"]] == [True, True, False] and fmo.target == 1
+
+
+def test_significance_rule_keeps_nothing_without_the_hat_matrix_trace(monkeypatch):
+    """No trace of the isoflux rows (a forward model without the coil-solve hat matrix): no move can be charged,
+    so none is kept (recorded); the reported dof is unchanged."""
+    fm = FakeFMSig([1.0, 0.5, 0.25])
+    fm.inner_dof = None
+    _install_sig(monkeypatch, fm)
+    out = _sig_fit(fm, anchor_follow_max_steps=2, anchor_keep_rule="significance")
+    rec = out.record["anchor_follow"]
+    assert rec["significance"]["t_iso"] is None and rec["n_moves_kept"] == 0 and fm.target == 0
+    assert out.chi2["dof_anchor_boundary"] == 0.0
 
 
 # ------------------------------------------------------------------ final Jacobian of the returned fit only (option)

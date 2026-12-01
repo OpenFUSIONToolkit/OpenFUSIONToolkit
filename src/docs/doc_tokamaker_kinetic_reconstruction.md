@@ -99,8 +99,14 @@ The default free set is `FitSettings.free = ('a_corr', 's_press')`, with `ip_rel
 
 **Moving anchor target (on by default).** After the fit with the supplied outline as the anchor target, every
 point of the target moves half of the way to the solved boundary (`anchor_follow_fraction`) and the fit is repeated
-from the previous result; a move is kept only if the refit converges and the fitted groups' \f$ \chi^2 \f$ is lower,
-at most `anchor_follow_max_steps` = 8 moves. The anchor weight never changes, the supplied outline stays the
+from the previous result, at most `anchor_follow_max_steps` = 8 moves. A move is kept only if the refit converges
+and the fall of the fitted groups' \f$ \chi^2 \f$ exceeds both the measured \f$ \chi^2 \f$ noise and
+\f$ s^2 Q_{0.95}(k) \f$, the 95 % quantile of \f$ \chi^2 \f$ with \f$ k \f$ degrees of freedom scaled by the fit's
+\f$ \chi^2 \f$ per degree of freedom, where \f$ k \f$ is the share of the coil freedom held by the anchor that the
+move releases to the data (`anchor_keep_rule='significance'`, level `anchor_keep_alpha` = 0.05); the kept moves'
+\f$ k \f$ is subtracted from the reported degrees of freedom (`chi2['dof_anchor_boundary']`), and the covariance does
+not include the target's dependence on the parameters (stated in the record). `anchor_keep_rule='any_decrease'`
+keeps a move on any fall of that \f$ \chi^2 \f$. The anchor weight never changes, the supplied outline stays the
 reference of every boundary record, and every step is in the record (`anchor_follow`). `FitSettings(anchor_follow=
 False)` gives the fit of the supplied outline alone. By default the final covariance Jacobian is computed only for
 the fit that is returned (`anchor_follow_defer_final_jacobian`, a run-time option); the returned fit is the same as
