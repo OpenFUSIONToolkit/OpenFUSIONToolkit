@@ -97,8 +97,12 @@ D. W. Marquardt, J. SIAM 11, 431 (1963)):
    (up to ``max_step_growths`` times) until ``|dr| >= step_noise_factor * |noise|``, where ``noise``
    is the residual change of a consistent re-solve of the first center's parameters from another
    state (measured once, with its chi^2 noise ``noise_chi2``); a column still below that is flagged
-   "no information"; a column whose solve fails is retried once with the opposite step, otherwise the fit
-   stops as ``jacobian_failed``;
+   "no information".  A step is taken forward when it fits inside the parameter's bounds, else backward; when it
+   fits in neither direction it is cut to the larger room inside the bounds and not grown further (no parameter is
+   ever evaluated outside its bounds).  A column whose solve fails is retried once with the opposite step; when a
+   grown step fails after a smaller step gave a column, that smaller column is kept (flagged "no information",
+   ``kept_smaller_step`` in the column record); a column with no successful solve stops the fit as
+   ``jacobian_failed``;
 3. stopping tests at the center, with that fresh Jacobian (:func:`stopping_tests`): converged when
    (a) the UNDAMPED Gauss-Newton step is below ``step_tol_sigma`` posterior sigmas in every
    parameter, or (b) the Newton decrement ``g^T A^-1 g`` (the predicted chi^2 decrease of that step)
@@ -1261,9 +1265,22 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         measurement failed."""
         h = _spec(n, settings)["step0"]
         info = dict(name=n, attempts=[])
+        kept = None             # the signed step of the column in J[:, j] (None: no column yet)
         for gi in range(settings.max_step_growths + 1):
             tj = c["theta"].copy()
-            direction = 1.0 if tj[j] + h <= hi[j] else -1.0
+            at_bound = False
+            if tj[j] + h <= hi[j]:
+                direction = 1.0
+            elif tj[j] - h >= lo[j]:
+                direction = -1.0
+            else:
+                # the step fits inside the bounds in neither direction: it is cut to the larger room and not grown
+                # further (a parameter is never evaluated outside its bounds)
+                up, down = hi[j] - tj[j], tj[j] - lo[j]
+                direction, h, at_bound = (1.0, up, True) if up >= down else (-1.0, down, True)
+                if not h > 0.0:
+                    info["attempts"].append(dict(h=0.0, status="no room for a step inside the parameter bounds"))
+                    break
             tj[j] += direction * h
             rj, why, extra_state = solve_col(c, tj, f"{lab}:col{j}")
             if rj is None and tj[j] - 2 * direction * h >= lo[j] \
@@ -1301,12 +1318,24 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             dr = rj - r_ref
             ok = np.linalg.norm(dr) >= settings.step_noise_factor * noise["norm"]
             info["attempts"].append(dict(h=direction * h, norm_dr=float(np.linalg.norm(dr)), ok=bool(ok)))
+            if at_bound:
+                info["attempts"][-1]["cut_to_bound"] = True
             J[:, j] = dr / (direction * h)
-            if ok:
+            kept = direction * h
+            if ok or at_bound:
                 break
             h *= settings.step_growth
-        info["final_h"] = info["attempts"][-1].get("h")
-        info["noise_limited"] = not info["attempts"][-1].get("ok", False)
+        last = info["attempts"][-1]
+        if last.get("status") and kept is not None:
+            # a grown step failed after a smaller step gave a column (below the noise): that column is kept
+            info["kept_smaller_step"] = dict(h=kept, failed_h=last.get("h"), failed_status=last["status"])
+            info["final_h"] = kept
+            info["noise_limited"] = True
+            return info, None
+        if last.get("status"):
+            info["failed"] = last["status"]
+        info["final_h"] = last.get("h")
+        info["noise_limited"] = not last.get("ok", False)
         return info, None
 
     def _jacobian(c, lab, lagged=False):
@@ -1324,8 +1353,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             if early is not None:
                 return early
             cols.append(info)
-            if info["attempts"][-1].get("status"):
-                return None, dict(reason=f"column {n} failed: {info['attempts'][-1]['status']}", columns=cols,
+            if info.get("failed"):
+                return None, dict(reason=f"column {n} failed: {info['failed']}", columns=cols,
                                   column_kind="lagged" if lagged else "consistent")
         out = dict(noise_norm=noise["norm"], noise_chi2=noise["chi2"],
                    noise_source="consistent re-solve (measured once)", columns=cols,

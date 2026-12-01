@@ -837,3 +837,58 @@ def test_failed_trials_counted_over_the_fit_by_default(monkeypatch):
     ft = out.record["failed_trials"]
     assert ft["counting"] == "over_fit" and ft["max_failed_trials"] == 4
     assert ft["per_iteration"][:2] == [3, 1] and sum(ft["per_iteration"]) == 4
+
+
+def _weak_parameter_fit(monkeypatch, fail_col_beyond=None):
+    """A fit of one parameter the data barely see (bounds 0.5..2, start 1, first step 0.02): its column stays below the
+    noise of the re-solves, so the step grows 0.02, 0.08, 0.32 and then 1.28, which fits inside the bounds in neither
+    direction.  Every evaluated value is recorded; ``fail_col_beyond``: column solves further than this from the start
+    fail."""
+    monkeypatch.setitem(FIT.PARAMETERS, "s_bs", dict(prior=(1.0, 0.5), bounds=(0.5, 2.0), step0=0.02, unit="1",
+                                                     note="a weakly constrained parameter"))
+    fm = FakeFM()
+    _install(monkeypatch, fm)
+    seen, real = [], FIT._consistent
+    rng = np.random.default_rng(7)          # solve noise: every evaluation differs from a re-solve
+
+    def consistent(fm_, kin, src, params, cfg, start, label, initial_profiles=None, **kw):
+        seen.append(params["s_bs"])
+        if fail_col_beyond is not None and ":col" in label and abs(params["s_bs"] - 1.0) > fail_col_beyond:
+            fm_.n_solves += 1
+            return CM.ConsistentResult(False, "solve_failed", 1, None, None, SimpleNamespace(stats={}),
+                                       {"passes": [], "reason": "injected"}, 0.01)
+        return real(fm_, kin, src, params, cfg, start, label, initial_profiles)
+
+    def residual_vector(fm_, ms, groups, settings, roles):
+        r = 1.0e-6 * A[:, 0] * (fm_.theta_state - TRUE) + B + 1.0e-3 * rng.standard_normal(4)
+        return r, [("flux_loop", s) for s in "abcd"], SimpleNamespace(model={}, excluded={}, notes=[])
+
+    monkeypatch.setattr(FIT, "_consistent", consistent)
+    monkeypatch.setattr(FIT, "residual_vector", residual_vector)
+    kin, src = _kin()
+    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0), _fs(free=("s_bs",), max_iter=1),
+                          params0=dict(s_bs=1.0))
+    return out, seen
+
+
+def test_jacobian_steps_stay_inside_the_parameter_bounds(monkeypatch):
+    """The grown step that fits inside the bounds in neither direction is cut to the larger room (here up to the upper
+    bound) and not grown further; the parameter is never evaluated outside its bounds (a negative pressure factor
+    would end the fit)."""
+    out, seen = _weak_parameter_fit(monkeypatch)
+    assert out.status != "jacobian_failed"
+    assert min(seen) >= 0.5 and max(seen) <= 2.0 and 2.0 in seen
+    col = out.record["iterations"][0]["jacobian"]["columns"][0]
+    assert [a["h"] for a in col["attempts"]] == pytest.approx([0.02, 0.08, 0.32, 1.0])
+    assert col["attempts"][-1]["cut_to_bound"] is True and col["noise_limited"] is True
+
+
+def test_a_failed_grown_step_keeps_the_smaller_column(monkeypatch):
+    """A grown step whose solve fails (both directions) after a smaller step gave a column: the smaller column is kept,
+    flagged as noise-limited, and the fit goes on instead of ending as ``jacobian_failed``."""
+    out, seen = _weak_parameter_fit(monkeypatch, fail_col_beyond=0.1)
+    assert out.status != "jacobian_failed"
+    col = out.record["iterations"][0]["jacobian"]["columns"][0]
+    assert col["kept_smaller_step"]["h"] == pytest.approx(0.08) and col["final_h"] == pytest.approx(0.08)
+    assert col["noise_limited"] is True and "failed" not in col
+    assert min(seen) >= 0.5 and max(seen) <= 2.0
