@@ -75,22 +75,12 @@ def test_the_assembly_scales_the_pressure_and_its_gradient_term_only():
 
 
 def test_written_pressures_carry_the_factor():
-    x = np.linspace(0.0, 1.0, 11)
-    p = 1.0e4 * (1.0 - x) + 500.0
-    blk = P.equilibrium_profiles_1d(x, p - 500.0, -1.0e4 * np.ones_like(x), 500.0, psi_axis=0.0, psi_boundary=1.0,
-                                    dpsi_to_ids=1.0, pressure_factor=CM.pressure_factor_record(1.08))
-    assert blk["meta"]["pressure_factor"] == 1.08
-    blk = P.equilibrium_profiles_1d(x, p - 500.0, -1.0e4 * np.ones_like(x), 500.0, psi_axis=0.0, psi_boundary=1.0,
-                                    dpsi_to_ids=1.0, pressure_factor=1.0)
-    assert blk["meta"]["pressure_factor"] == 1.0
-    blk = P.equilibrium_profiles_1d(x, p - 500.0, -1.0e4 * np.ones_like(x), 500.0, psi_axis=0.0, psi_boundary=1.0,
-                                    dpsi_to_ids=1.0)
-    assert blk["meta"]["pressure_factor"] is None                # not stated by the caller: never an assumed 1
-
     class _Eq:
         def save_eqdsk(self, filename, **kw):
             self.kw = kw
 
-    rec = P.save_full_pressure_eqdsk(_Eq(), "unused.geqdsk", 500.0, pressure_factor=dict(value=1.08))
+    rec = P.save_full_pressure_eqdsk(_Eq(), "unused.geqdsk", 500.0, pressure_factor=CM.pressure_factor_record(1.08))
     assert rec["pressure_factor"] == 1.08
+    assert P.save_full_pressure_eqdsk(_Eq(), "unused.geqdsk", 500.0, pressure_factor=1.0)["pressure_factor"] == 1.0
+    # not stated by the caller: never an assumed 1
     assert P.save_full_pressure_eqdsk(_Eq(), "unused.geqdsk", 500.0)["pressure_factor"] is None

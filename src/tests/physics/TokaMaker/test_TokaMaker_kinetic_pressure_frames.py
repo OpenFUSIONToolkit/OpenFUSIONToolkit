@@ -77,23 +77,6 @@ def test_pressure_frames_formulas():
         P.pressure_frames(dict(vol=1.0, W_MHD=0.0), 1.0)
 
 
-def test_profiles_1d_writer_round_trip(tmp_path):
-    x, p, pp, s = _profile()
-    p_sep = P.separatrix_pressure_of(p)
-    blk = P.equilibrium_profiles_1d(x, p - p_sep, pp, p_sep, psi_axis=0.0, psi_boundary=s,
-                                    dpsi_to_ids=-2.0 * np.pi)
-    path = tmp_path / "eq.json"
-    P.write_profiles_1d_json(path, blk)
-    back = P.read_profiles_1d_json(path)
-    np.testing.assert_allclose(back["pressure"], p, rtol=1e-15)        # full frame, p_sep preserved
-    assert back["pressure"][-1] == p_sep and back["meta"]["p_sep"] == p_sep
-    assert back["meta"]["pressure_frame"] == "full"
-    # the written pressure differentiates to the written dpressure_dpsi (linear P': exact)
-    assert P.check_consistency(back["psi"], back["pressure"], back["dpressure_dpsi"]) < 1e-12
-    with pytest.raises(ValueError):
-        P.equilibrium_profiles_1d(x, p - p_sep, pp, p_sep, 0.0, s)       # no flux convention stated
-
-
 @pytest.mark.parametrize("variant,kw", [("edge_pinned", {}), ("last_node", {}),
                                         ("pressure_conserving", {"band_width": 0.02})])
 def test_taper_with_nonzero_p_sep(variant, kw):

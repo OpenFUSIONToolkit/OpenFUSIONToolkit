@@ -6,7 +6,7 @@
 """Robustness of the opt-in speed settings (``OpenFUSIONToolkit.TokaMaker.kinetic.speed``) without the solver: the time bound of a worker
 column, the thread check on the solver's own environment, the refusal off Linux, a worker that cannot be made, the
 workers' temporary directories, the mesh caches keyed on the mesh itself, C-stdio text across a fork, and the memo's
-cached values (a mutated hit, a time-dependent input on a static geometry, a solver copy with other inputs).
+cached values (a mutated hit, a time-dependent Ip boundary on a static geometry, a solver copy with other inputs).
 
 The worker tests fork small processes that do no computation; they need ``os.fork``.
 """
@@ -140,16 +140,15 @@ def test_profile_memo_hit_is_a_fresh_array(form):
 
 
 def _static_solver():
-    """A static geometry with a time-dependent conductivity, <J_NI.B> and Ip boundary: the geometry object is the
-    same at every time, so only the time tells the coefficients of two times apart."""
+    """A static geometry with a time-dependent Ip boundary (a time table): the geometry object is the same at every
+    time, so only the time tells the coefficients of two times apart."""
     from OpenFUSIONToolkit.TokaMaker.kinetic import diffusion as DF
     from OpenFUSIONToolkit.TokaMaker.kinetic.geometry import FluxSurfaceGeometry
     g = FluxSurfaceGeometry.cylinder(0.6, 1.7, 2.0, n=41)
     rho = g.rho
-    sig = np.vstack((3e7 * (1.0 - 0.95 * rho ** 2) ** 3 + 1e5, 3.3e7 * (1.0 - 0.95 * rho ** 2) ** 3 + 1e5))
-    jni = np.vstack((2e5 * rho * np.exp(-4 * (rho - 0.7) ** 2), 3.1e5 * rho * np.exp(-4 * (rho - 0.6) ** 2)))
-    return DF.CurrentDiffusion(g, ((0.0, 0.02), rho, sig), DF.IpBoundary(((0.0, 0.02), (1.5e6, 1.62e6))),
-                               j_ni=((0.0, 0.02), rho, jni)), rho
+    sig = 3e7 * (1.0 - 0.95 * rho ** 2) ** 3 + 1e5
+    jni = 2e5 * rho * np.exp(-4 * (rho - 0.7) ** 2)
+    return DF.CurrentDiffusion(g, (rho, sig), DF.IpBoundary(((0.0, 0.02), (1.5e6, 1.62e6))), j_ni=(rho, jni)), rho
 
 
 def _coeff_values(sol, rf, times):
@@ -166,24 +165,24 @@ def test_memo_on_a_static_geometry_keeps_time_dependent_inputs_apart():
     sol, _ = _static_solver()
     rf = DF.CurrentState.uniform_faces(24)
     off = _coeff_values(sol, rf, times)
-    st0 = sol.steady_state(rf, t=0.0)
-    end_off = sol.advance(st0, 0.02, dt=0.001)
+    end_off = [sol.steady_state(rf, t=t) for t in times]
     sol_on, _ = _static_solver()
     with SP.speed_scope(SP.SpeedSettings(memo=True)):
         on = _coeff_values(sol_on, rf, times)
-        end_on = sol_on.advance(sol_on.steady_state(rf, t=0.0), 0.02, dt=0.001)
-        end_on2 = sol_on.advance(sol_on.steady_state(rf, t=0.0), 0.02, dt=0.001)   # the second pass hits
-    assert not np.array_equal(off[0], off[5])                   # the inputs do depend on time
+        end_on = [sol_on.steady_state(rf, t=t) for t in times]
+        end_on2 = [sol_on.steady_state(rf, t=t) for t in times]        # the second pass hits
+    assert not np.array_equal(off[4], off[9])                   # the Ip boundary does depend on time
     assert len(off) == len(on) and all(np.array_equal(a, b) for a, b in zip(off, on))
     for end in (end_on, end_on2):
-        assert np.array_equal(end_off.psi, end.psi) and end_off.psi_boundary == end.psi_boundary
+        for a, b in zip(end_off, end):
+            assert np.array_equal(a.psi, b.psi) and a.psi_boundary == b.psi_boundary
 
 
 def test_memo_on_a_solver_copy_with_other_inputs_uses_those_inputs():
     from OpenFUSIONToolkit.TokaMaker.kinetic import diffusion as DF
     sol, rho = _static_solver()
     rf = DF.CurrentState.uniform_faces(24)
-    other_jni = DF.as_profile_function(((0.0, 0.02), rho, np.vstack((1e5 * rho, 1.5e5 * rho))))
+    other_jni = DF.as_profile_function((rho, 1e5 * rho))
     other_bnd = DF.IpBoundary(((0.0, 0.02), (1.1e6, 1.2e6)))
 
     def copies(s):

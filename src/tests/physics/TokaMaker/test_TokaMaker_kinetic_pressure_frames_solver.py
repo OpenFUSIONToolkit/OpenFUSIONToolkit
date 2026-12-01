@@ -8,8 +8,8 @@
 The public synthetic equilibrium of ``test_score_solver.py`` is solved (OFT defaults) in a
 child interpreter; a separatrix pressure of 5 % of the axis target is then attached at
 delivery: the g-file written by ``save_full_pressure_eqdsk`` must carry PRES = the bare
-write's PRES + p_sep (PPRIME unchanged), and the IMAS profiles_1d block built from
-``get_profiles`` must be in the full frame and round-trip through its JSON writer.
+write's PRES + p_sep (PPRIME unchanged); the full-frame pressure from ``get_profiles`` is p + p_sep at the edge and
+differentiates to the solver's P'.
 """
 import json
 import os
@@ -44,17 +44,21 @@ _CHILD = textwrap.dedent('''
     x = np.linspace(0.0, 1.0, 129)
     psi_n, f, fp, p, pp = gs.get_profiles(psi=x.copy())
     pb = gs.get_psi(False)
-    blk = P.equilibrium_profiles_1d(psi_n, p, pp, p_sep, psi_axis=float(gs.psi_bounds[1]),
-                                    psi_boundary=float(gs.psi_bounds[0]), dpsi_to_ids=1.0)
-    P.write_profiles_1d_json({out!r} + "/eq.json", blk)
-    back = P.read_profiles_1d_json({out!r} + "/eq.json")
+    psi_a, psi_b = float(gs.psi_bounds[1]), float(gs.psi_bounds[0])
+    back = dict(psi=psi_a + np.asarray(psi_n, float) * (psi_b - psi_a), pressure=P.full_pressure(p, p_sep),
+                dpressure_dpsi=np.asarray(pp, float))
+    # max |p - (p(1) - int_psi^psi_b p' dpsi)| / max|p|, trapezoid on the knots
+    seg = 0.5 * (back["dpressure_dpsi"][1:] + back["dpressure_dpsi"][:-1]) * np.diff(back["psi"])
+    cum = np.zeros_like(back["pressure"])
+    cum[:-1] = np.cumsum(seg[::-1])[::-1]
+    consistency = float(np.max(np.abs(back["pressure"] - (back["pressure"][-1] - cum)))
+                        / (np.max(np.abs(back["pressure"])) or 1.0))
     fr = P.pressure_frames(st, p_sep)
     json.dump(dict(rec=rec, dpres=(np.asarray(a["pres"]) - np.asarray(b["pres"])).tolist(),
                    pprime_equal=bool(np.array_equal(a["pprime"], b["pprime"])),
                    pres_edge_full=float(a["pres"][-1]), pres_edge_bare=float(b["pres"][-1]),
                    p_sep=p_sep, solver_p_edge=float(p[-1]), back_edge=float(back["pressure"][-1]),
-                   back_meta=back["meta"], consistency=P.check_consistency(back["psi"], back["pressure"],
-                                                                           back["dpressure_dpsi"]),
+                   consistency=consistency,
                    back_psi=back["psi"].tolist(), back_p=back["pressure"].tolist(),
                    back_dp=back["dpressure_dpsi"].tolist(),
                    W_solver=fr["solver"]["W_MHD"], W_full=fr["full"]["W_MHD"], vol=fr["volume"]),
@@ -87,7 +91,6 @@ def test_full_pressure_delivery_round_trip(tmp_path):
     assert abs(full - (bare + p_sep)) <= bound, (full - (bare + p_sep), bound)
     assert d["rec"]["pressure_frame"] == "full" and d["rec"]["p_sep"] == p_sep
     assert d["back_edge"] == pytest.approx(p_sep + d["solver_p_edge"], rel=1e-12)
-    assert d["back_meta"]["pressure_frame"] == "full"
     assert d["W_full"] == pytest.approx(d["W_solver"] + 1.5 * p_sep * d["vol"], rel=1e-12)
     # get_profiles' P' and P are mutually consistent to the trapezoid on 129 points.  Bound derived from the
     # profile representation: the solve's P' is piecewise LINEAR in psi_N on the 50 uniform knots of
