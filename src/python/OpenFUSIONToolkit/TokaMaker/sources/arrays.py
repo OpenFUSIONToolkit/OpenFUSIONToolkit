@@ -157,7 +157,7 @@ def from_arrays(rho, *, radial_coordinate, time, time_window, B0, R0, source_cod
         if current_frame == "jdotb" and current_units not in ("A.T/m^2",):
             raise AmbiguousConventionError("current_frame='jdotb' takes current_units='A.T/m^2'")
         if current_frame != "jdotb" and current_units == "A.T/m^2":
-            raise AmbiguousConventionError(f"current_units='A.T/m^2' is only valid for frame 'jdotb'")
+            raise AmbiguousConventionError("current_units='A.T/m^2' is only valid for frame 'jdotb'")
         fac = CURRENT_UNITS[current_units]
         if current_sign == "absolute":
             sip, sbt = _sign(ip_sign), _sign(bt_sign)

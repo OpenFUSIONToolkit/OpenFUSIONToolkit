@@ -6,18 +6,14 @@
 # TokaMaker tests: sources module, built-in source models pinned against independently computed values, and the
 # not-validated flag of the built-in beam-driven current (synthetic; pure Python).
 #
-# Each test below fails under one of the mutations an independent review found surviving an earlier suite:
-# the returned NBCD x 2, the l = 2 anisotropy exponent / 3, P_par - P_perp halved, the trapped-electron
-# correction G halved, the proton-impact ionization fit x 2.7.  Independent references:
+# Each test below fails if the returned NBCD is doubled, the l = 2 anisotropy exponent divided by 3, P_par - P_perp
+# halved or the trapped-electron correction G halved.  Independent references:
 # * fast-ion current and anisotropy: the Legendre moments of the Gaffey/Cordey steady state, integrated here with
 #   scipy.integrate.quad from the distribution itself (P_par - P_perp = m int v^2 P_2(xi) f d^3v ->
 #   2 E0 P_2(xi0) S tau_s int x^4/(x^3+w^3) g^R_D dx; J = Z e S tau_s v0 xi0 int x^3/(x^3+w^3) g^(R_D/3) dx),
 #   using only tau_s, w = v_c/v0 and R_D from the package (those have their own tests);
 # * G: the Redl L31 of TokaMaker's own bootstrap module (redl_bootstrap, a separate transcription) at zero
-#   collisionality;
-# * proton-impact ionization of H(1s): peak ~1.45e-16 cm^2 near 50-60 keV/u (Shah and Gilbody, J. Phys. B 14,
-#   2361 (1981); recalled value) -- the FREYA fit must lie within a factor 1.5 of it at 50 keV/u (the fit gives
-#   1.76e-16; x 2.7 would give 4.7e-16).
+#   collisionality.
 # Agreement bound for the quadrature comparisons: 1e-6 relative (the package's composite Gauss-Legendre is
 # accurate to ~1e-7 at w >= 1e-3; quad to 1e-10).
 import copy

@@ -84,7 +84,12 @@ Cross sections (``FreyaCrossSections``): the FREYA fits as transcribed in IMAS.j
 ``src/physics/fast.jl`` (Apache-2.0; "pulled from freya_fsgxn.f90"; the electron-impact
 rate and proton-impact fits are attributed there to Freeman and Jones, Culham CLM-R137
 (1974); the charge-exchange form is Riviere's, Nucl. Fusion 11, 363 (1971); the impurity
-form is the FREYA one; original papers recalled, not checked):
+form is the FREYA one; original papers recalled, not checked).  Against recommended values
+(Voronov, At. Data Nucl. Data Tables 65, 1 (1997); Janev and Smith, Atomic and Plasma-Material
+Interaction Data for Fusion vol. 4, IAEA (1993)), the fits give 0.99-1.10 of the electron-impact
+rate at T_e = 10 eV-1 keV, 1.13-1.27 of the charge exchange at 1-50 keV/u, 1.23-1.28 of the
+proton-impact ionization at 50-100 keV/u (1.66 at 25 keV/u) and 0.93-1.05 of the carbon (C6+)
+electron loss at 50-100 keV/u (tests):
 
 .. code-block:: text
 
@@ -95,8 +100,8 @@ form is the FREYA one; original papers recalled, not checked):
     charge exchange:  sigma_cx[cm^2] = 0.6937e-14 (1 - 0.155 log10 E[eV/u])^2 / (1 + 0.1112e-14 E^3.3)  (B7)
     impurity impact:  sigma_Z[cm^2] = 1e-17 46 Z (32 Z / E[keV/u]) (1 - exp(-E/(32 Z)))                (B8)
 
-Validity: hydrogenic beams (Z_b = 1, A_b of H, D or T; any other beam is refused), ground-state atoms only -- beam-stopping enhancement
-by excited states (multi-step ionization, typically +10-30 % on the stopping rate at
+Validity: hydrogenic beams (Z_b = 1, A_b of H, D or T; any other beam is refused), ground-state
+atoms only -- beam-stopping enhancement by excited states (multi-step ionization, typically +10-30 % on the stopping rate at
 fusion-relevant densities; Janev, Boley and Post, Nucl. Fusion 29, 2125 (1989), recalled)
 is NOT included, so shine-through is overestimated and the deposition is slightly too
 deep.  A caller can pass its own ``cross_sections`` object with the same
@@ -154,7 +159,7 @@ angle), finite-beam optics and apertures are arguments supplied by the caller.
 '''
 
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Optional, Sequence
+from typing import Dict, Optional, Sequence
 
 import numpy as np
 from scipy.linalg import eigh
@@ -163,7 +168,7 @@ from .beam_optics import BeamOptics, HALTON_BASES, beamlet_sample
 from .conventions import E_CHARGE, M_AMU, array_sha256
 from .nbcd import shielding_factor
 from .provider import SOURCES_VERSION, NonInductiveSources, Provenance
-from .slowing_down import IonSpecies, classical_moments
+from .slowing_down import classical_moments
 from .trapping import FluxSurfaceField, classify_births
 
 __all__ = ["NeutralBeam", "volume_weights", "volume_integral", "smoothing_operator", "power_fractions_from_current",

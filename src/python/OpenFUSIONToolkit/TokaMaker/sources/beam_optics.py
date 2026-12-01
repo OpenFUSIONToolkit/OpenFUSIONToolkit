@@ -97,8 +97,8 @@ __all__ = ["Aperture", "DivergenceComponent", "BeamOptics", "optics_from_ids", "
 
 HALTON_BASES = (2, 3, 5, 7)
 _IMAS_EMPTY = -9.0e39
-#: Leaf name of an aperture's center in the IMAS data dictionary, which uses the British spelling.
-IMAS_APERTURE_CENTER = "cent" + "re"
+#: Leaf name of an aperture's center in the IMAS data dictionary.
+IMAS_APERTURE_CENTER = "centre"
 
 
 def _val(x):
