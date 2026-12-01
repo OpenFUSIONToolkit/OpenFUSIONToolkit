@@ -208,12 +208,12 @@ def test_aperture_clipping_partial_and_full():
     wide = _axis_value(256, width=0.05)
     assert dep.births.sum(0)[0] > wide.births.sum(0)[0]      # clipping the halo narrows the beam: more on axis
     blocked = _optics(apertures=(Aperture(distance=2.0, shape="circle", radius=0.01, offset_v=1.0),))
-    dep = bm.beamlet_deposition(b, blocked, rho_of_rz, RHO, DV, ne, te, hyd, imp, n_beamlets=64)
-    assert dep.info["transmission"] == 0.0 and dep.info["n_transmitted"] == 0
-    assert not dep.births.any() and not dep.shine_through.any()
+    # fully clipped: the power is the launched power after the apertures, so the description contradicts itself
+    with pytest.raises(ValueError, match="clipped by the apertures"):
+        bm.beamlet_deposition(b, blocked, rho_of_rz, RHO, DV, ne, te, hyd, imp, n_beamlets=64)
     model = SimpleBeamModel([b], smoothing_width=0.0, deposition="beamlets", optics={"b1": blocked}, n_beamlets=64)
-    s = _compute(model)
-    assert not s.p_fast["beam_A2_Z1"].any() and s.meta["beams"]["b1"]["births_per_s"] == [0.0, 0.0, 0.0]
+    with pytest.raises(ValueError, match="clipped by the apertures"):
+        _compute(model)
 
 
 @pytest.mark.parametrize("axis", ["horizontal", "vertical"])

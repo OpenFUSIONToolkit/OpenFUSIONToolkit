@@ -127,7 +127,7 @@ form is the FREYA one; original papers recalled, not checked):
     charge exchange:  sigma_cx[cm^2] = 0.6937e-14 (1 - 0.155 log10 E[eV/u])^2 / (1 + 0.1112e-14 E^3.3)  (B7)
     impurity impact:  sigma_Z[cm^2] = 1e-17 46 Z (32 Z / E[keV/u]) (1 - exp(-E/(32 Z)))                (B8)
 
-Validity: hydrogenic beams (A_b <= 3), ground-state atoms only -- beam-stopping enhancement
+Validity: hydrogenic beams (Z_b = 1, A_b of H, D or T; any other beam is refused), ground-state atoms only -- beam-stopping enhancement
 by excited states (multi-step ionization, typically +10-30 % on the stopping rate at
 fusion-relevant densities; Janev, Boley and Post, Nucl. Fusion 29, 2125 (1989), recalled)
 is NOT included, so shine-through is overestimated and the deposition is slightly too
@@ -173,9 +173,9 @@ birth-point pitch: an order-one error near the trapped-passing boundary, not O(e
 collisionless trapped-electron correction, fast-ion trapping only in the zero-orbit-width limit
 and only where a field is given (see above; the provenance entry "no fast-ion trapping" is
 replaced when the trapping acts and kept otherwise), no inward orbit
-shift of the births (see above).  Cross-section fit clamps (T_e outside [1, 1e5] eV; proton
-impact zeroed below 0.1 keV/u) are counted per call and recorded in provenance
-(``inputs["cross_section_clamps"]``).
+shift of the births (see above).  Cross-section fit clamps (path points with T_e outside
+[1, 1e5] eV, each point once; energy components with the proton impact zeroed below 0.1 keV/u)
+are counted and recorded in provenance (``inputs["cross_section_clamps"]``).
 
 No device description is held here: beam geometry (tangency radius, source position, vertical
 angle), finite-beam optics and apertures are arguments supplied by the caller.
@@ -300,8 +300,12 @@ class NeutralBeam:
             raise ValueError(f"{self.name}: three non-negative energy fractions summing to 1 are required")
         if self.direction not in (1, -1):
             raise ValueError(f"{self.name}: direction must be +1 (co-Ip) or -1 (counter-Ip)")
-        if not (self.power >= 0 and self.energy > 0 and self.A > 0 and self.Z > 0):
-            raise ValueError(f"{self.name}: power >= 0, energy, A, Z > 0 required")
+        if not (self.power >= 0 and self.energy > 0):
+            raise ValueError(f"{self.name}: power >= 0 and energy > 0 required")
+        if self.Z != 1 or not 0.9 < self.A < 3.1:
+            raise ValueError(f"{self.name}: hydrogenic beams only (Z = 1, A of H, D or T; got A = {self.A:g}, "
+                             f"Z = {self.Z:g}): the stopping cross sections and the fast-ion density bookkeeping "
+                             "assume a singly charged hydrogen isotope")
         pencil = self.tangency_radius is not None
         if pencil == (self.deposition is not None):
             raise ValueError(f"{self.name}: give either pencil geometry (tangency_radius, source_r, source_z, "
@@ -359,23 +363,22 @@ class FreyaCrossSections:
             out = out * x + a
         return out
 
-    def inverse_mfp(self, e_per_amu_ev, v_beam, ne, te_ev, hydrogenic, impurities, log=None):
-        """Total lambda^-1 [1/m] (arrays on the path).  ``hydrogenic`` / ``impurities``: lists of (n, Z).
+    @staticmethod
+    def clamp_counts(te_ev, e_per_amu_ev):
+        """How often the fits' clamps act: ``te_clamped_points`` (path points with T_e outside [1, 1e5] eV, each
+        point once) and ``proton_impact_zeroed_components`` (energies per nucleon below 0.1 keV/u, each once)."""
+        te = np.asarray(te_ev, float)
+        return {"te_clamped_points": int(np.count_nonzero((te < 1.0) | (te > 1.0e5))),
+                "proton_impact_zeroed_components": int(np.count_nonzero(np.asarray(e_per_amu_ev, float) <= 100.0))}
 
-        ``log`` (a dict, optional) accumulates how often the fits' clamps acted: ``te_clamped`` (points with
-        T_e outside [1, 1e5] eV) and ``proton_impact_zeroed`` (calls below 0.1 keV/u).
-        """
-        te_in = np.asarray(te_ev, float)
-        te = np.clip(te_in, 1.0, 1.0e5)
-        if log is not None:
-            log["te_clamped"] = log.get("te_clamped", 0) + int(np.count_nonzero((te_in < 1.0) | (te_in > 1.0e5)))
+    def inverse_mfp(self, e_per_amu_ev, v_beam, ne, te_ev, hydrogenic, impurities):
+        """Total lambda^-1 [1/m] (arrays on the path).  ``hydrogenic`` / ``impurities``: lists of (n, Z)."""
+        te = np.clip(np.asarray(te_ev, float), 1.0, 1.0e5)
         sv_e = np.exp(self._poly(self._CFIONE, np.log(te))) * 1e-6              # m^3/s
         lam = np.asarray(ne, float) * sv_e / v_beam
         e = float(e_per_amu_ev)
         lnek = np.log(e / 1000.0)
         sig_p = 0.0 if lnek <= -2.30258 else float(np.exp(self._poly(self._CFIONP, np.array(lnek)))) * 1e-4
-        if log is not None and lnek <= -2.30258:
-            log["proton_impact_zeroed"] = log.get("proton_impact_zeroed", 0) + 1
         sig_cx = 0.6937e-14 * (1.0 - 0.155 * np.log10(e)) ** 2 / (1.0 + 0.1112e-14 * e ** 3.3) * 1e-4
         for n, _z in hydrogenic:
             lam = lam + np.asarray(n, float) * (sig_p + sig_cx)
@@ -467,6 +470,14 @@ def _bin(rho_grid, dvol_drho, rho_pts, weights, width):
     return out, dv
 
 
+def _count_clamps(xs, log, te_path, e_per_amu):
+    """Add the clamp counts of a cross-section object that reports them (``clamp_counts``) to ``log``."""
+    if log is None or not hasattr(xs, "clamp_counts"):
+        return
+    for key, v in xs.clamp_counts(te_path, e_per_amu).items():
+        log[key] = log.get(key, 0) + v
+
+
 def pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hydrogenic, impurities,
                            cross_sections=None, n_steps=4000, smoothing_width=0.0, clamp_log=None,
                            classifier=None):
@@ -476,7 +487,7 @@ def pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hydrogeni
     equilibrium; ``ne``, ``te_ev`` are arrays on ``rho``; ``hydrogenic`` / ``impurities`` are
     lists of ``(n_array_on_rho, Z)``.  The beam travels from ``(source_r, 0, source_z)`` toward
     the co-Ip toroidal direction for ``direction = +1`` (internal positive frame).  ``clamp_log``
-    (a dict) accumulates the cross-section fits' clamp counts.  ``classifier(rho, R, Z, xi0)``
+    (a dict) accumulates the cross-section fits' clamp counts (``clamp_counts``; each path point once).  ``classifier(rho, R, Z, xi0)``
     (trapping option only; default None, which changes nothing) returns ``(trapped, xi_cd)`` per
     birth segment; the result then also carries ``xi_cd`` and ``trapped_births``.
     """
@@ -507,14 +518,11 @@ def pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hydrogeni
     xmid = 0.5 * (xi_pt[1:] + xi_pt[:-1])
     W = np.zeros((3, s.size - 1))
     shine = np.zeros(3)
+    _count_clamps(xs, clamp_log, te_s[inside], beam.energies / beam.A)
     for k, Ek in enumerate(beam.energies):
         vb = np.sqrt(2.0 * Ek * E_CHARGE / (beam.A * M_AMU))
-        try:
-            lam_all = xs.inverse_mfp(Ek / beam.A, vb, ne_s[inside], te_s[inside], [(n[inside], z) for n, z in hyd_s],
-                                     [(n[inside], z) for n, z in imp_s], log=clamp_log)
-        except TypeError:                      # a caller's cross-section object without the log argument
-            lam_all = xs.inverse_mfp(Ek / beam.A, vb, ne_s[inside], te_s[inside], [(n[inside], z) for n, z in hyd_s],
-                                     [(n[inside], z) for n, z in imp_s])
+        lam_all = xs.inverse_mfp(Ek / beam.A, vb, ne_s[inside], te_s[inside], [(n[inside], z) for n, z in hyd_s],
+                                 [(n[inside], z) for n, z in imp_s])
         lam = np.zeros_like(s)
         lam[inside] = lam_all
         tau = np.concatenate([[0.0], np.cumsum(0.5 * (lam[1:] + lam[:-1]) * np.diff(s))])
@@ -593,10 +601,8 @@ def beamlet_deposition(beam, optics, rho_of_rz, rho, dvol_drho, ne, te_ev, hydro
     n = rho.size
     zeros3 = np.zeros((3, n))
     if not keep.any():
-        info["note"] = "fully clipped by the apertures: nothing deposited"
-        return BeamDeposition(births=zeros3.copy(), xi0=zeros3.copy(), p2_xi0=zeros3.copy(), shine_through=np.zeros(3),
-                              xi_cd=None if classifier is None else zeros3.copy(),
-                              trapped_births=None if classifier is None else np.zeros(3), info=info)
+        raise ValueError(f"{beam.name}: every beamlet is clipped by the apertures, but the beam power is the power "
+                         "launched after them: the beam description contradicts itself")
     wt = w_all[keep] / w_all[keep].sum()
     P0, dj = P0[keep], dj[keep]
     L = 2.0 * beam.source_r * cos_a + 2.0 * abs(beam.source_z) + 1.0
@@ -631,14 +637,11 @@ def beamlet_deposition(beam, optics, rho_of_rz, rho, dvol_drho, ne, te_ev, hydro
         rmid = np.where(both, 0.5 * (rq[:, 1:] + rq[:, :-1]), np.where(inside[:, :-1], rq[:, :-1], rq[:, 1:]))
         xmid = 0.5 * (xi_pt[:, 1:] + xi_pt[:, :-1])
         W = np.zeros((3,) + seg_in.shape)
+        _count_clamps(xs, clamp_log, te_s[inside], beam.energies / beam.A if b0 == 0 else [])
         for k, Ek in enumerate(beam.energies):
             vb = np.sqrt(2.0 * Ek * E_CHARGE / (beam.A * M_AMU))
-            args = (Ek / beam.A, vb, ne_s[inside], te_s[inside], [(nn[inside], z) for nn, z in hyd_s],
-                    [(nn[inside], z) for nn, z in imp_s])
-            try:
-                lam_all = xs.inverse_mfp(*args, log=clamp_log)
-            except TypeError:                  # a caller's cross-section object without the log argument
-                lam_all = xs.inverse_mfp(*args)
+            lam_all = xs.inverse_mfp(Ek / beam.A, vb, ne_s[inside], te_s[inside], [(nn[inside], z) for nn, z in hyd_s],
+                                     [(nn[inside], z) for nn, z in imp_s])
             lam = np.zeros(R.shape)
             lam[inside] = lam_all
             tau = np.concatenate([np.zeros((R.shape[0], 1)),
@@ -826,13 +829,9 @@ class SimpleBeamModel:
                                       n_beamlets=self.n_beamlets, cross_sections=self.cross_sections,
                                       n_steps=self.n_steps, smoothing_width=self.smoothing_width,
                                       clamp_log=self._clamp_log, classifier=classifier)
-        if classifier is not None:
-            return pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hyd, imp, self.cross_sections,
-                                          self.n_steps, self.smoothing_width,
-                                          clamp_log=self._clamp_log, classifier=classifier)
         return pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hyd, imp, self.cross_sections,
-                                      self.n_steps, self.smoothing_width,
-                                      clamp_log=self._clamp_log)
+                                      self.n_steps, self.smoothing_width, clamp_log=self._clamp_log,
+                                      classifier=classifier)
 
     def compute(self, rho, *, time, ne, te_ev, ions, zeff, ft, B0, R0, dvol_drho, rho_of_rz=None, uncertainty=None,
                 time_window=0.0, inputs=None, eps=None, field=None):

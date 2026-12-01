@@ -58,6 +58,32 @@ def test_fraction_conversions_roundtrip():
         _beam(current_fractions=(0.5, 0.3, 0.2))           # both given
 
 
+def test_non_hydrogenic_beams_are_refused():
+    for A, Z in ((4.0, 2.0), (4.0, 1.0), (2.0, 2.0), (7.0, 3.0)):
+        with pytest.raises(ValueError, match="hydrogenic beams only"):
+            _beam(A=A, Z=Z)
+    for A in (1.0, 1.008, 2.0, 2.014, 3.016):
+        assert _beam(A=A).A == A
+
+
+def test_cross_section_clamps_are_counted_once_per_path_point():
+    # a plasma whose T_e is below the fit's 1 eV floor everywhere: every path point inside is counted once, not once
+    # per energy component; the E/3 component of a 270 eV hydrogen beam is below 0.1 keV/u (counted once)
+    ne = np.full(RHO.size, 1e19)
+    te = np.full(RHO.size, 0.5)
+    ions = [IonSpecies("H", 1.0, 1.0, ne)]
+    b = _beam(energy=270.0, A=1.0)
+    log = {}
+    dep = bm.pencil_beam_deposition(b, rho_of_rz, RHO, DV, ne, te, [(ne, 1.0)], [], clamp_log=log)
+    inside = np.isfinite(rho_of_rz(dep.path["R"], dep.path["Z"]))
+    assert log == {"te_clamped_points": int(inside.sum()), "proton_impact_zeroed_components": 1}
+    s = SimpleBeamModel([b], smoothing_width=0.0).compute(RHO, time=0, ne=ne, te_ev=np.full(RHO.size, 2.0),
+                                                          ions=ions, zeff=1.0, ft=0.2 * RHO, B0=2, R0=R0,
+                                                          dvol_drho=DV, rho_of_rz=rho_of_rz)
+    assert s.provenance.inputs["cross_section_clamps"] == {"te_clamped_points": 0,
+                                                           "proton_impact_zeroed_components": 1}
+
+
 def test_straight_beam_attenuation_matches_exp_minus_n_sigma_L():
     ne, te, ions, _ = _plasma(uniform=True)
     b = _beam(tangency_radius=1.5)
