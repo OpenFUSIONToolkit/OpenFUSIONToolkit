@@ -99,8 +99,7 @@ class SimpleECModel:
         zeta = self.zeta0 * (6.0 / (5.0 + zeff0) if self.zeta_model == "fisch_boozer" else 1.0)
         return launcher.direction * zeta * EPS0 ** 2 * launcher.power * te0_ev * E_CHARGE / (E_CHARGE ** 3 * ne0 * R0)
 
-    def compute(self, rho, *, time, ne, te_ev, zeff, B0, R0, dvol_drho, geometry=None, uncertainty=None,
-                time_window=0.0, inputs=None):
+    def compute(self, rho, *, time, ne, te_ev, zeff, B0, R0, dvol_drho, geometry=None, time_window=0.0, inputs=None):
         rho = np.asarray(rho, float)
         dv = np.asarray(dvol_drho, float)
         jdotb, diag = {}, {}
@@ -129,5 +128,5 @@ class SimpleECModel:
                                                              else "basis to be stated by the caller") + ")"],
             limitations=list(EC_LIMITATIONS))
         return NonInductiveSources(rho=rho, time=time, time_window=time_window, B0=B0, R0=R0, jdotb=jdotb,
-                                   p_fast={}, n_fast={}, uncertainty=list(uncertainty or []), provenance=prov,
+                                   p_fast={}, n_fast={}, provenance=prov,
                                    meta={"launchers": diag})

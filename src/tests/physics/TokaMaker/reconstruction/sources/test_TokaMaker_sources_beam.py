@@ -165,7 +165,6 @@ def test_model_energy_conservation_and_outputs():
                                rtol=1e-10)
     assert s.provenance.limitations and "no anomalous fast-ion transport" in " ".join(s.provenance.limitations)
     assert s.provenance.settings["smoothing_width"] == 0.06
-    assert s.completeness()                               # no priors given: reported, not filled in
 
 
 def test_given_deposition_route_requires_shine_through():

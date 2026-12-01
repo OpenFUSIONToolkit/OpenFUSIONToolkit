@@ -158,7 +158,7 @@ def _b0(dd, time, B0, R0):
 
 def from_imas(dd, time, rho, *, fast_pressure_components, time_window=0.0, max_time_offset=None,
               ip_sign=None, B0=None, R0=None, classify=None, include_fast_electrons=True,
-              uncertainty=None, source_code=None, source_version=None, assumptions=None, limitations=None,
+              source_code=None, source_version=None, assumptions=None, limitations=None,
               inputs=None, negative_policy="refuse"):
     r"""Non-inductive sources at ``time`` on the rho_tor_norm grid ``rho`` from an IMAS JSON dict.
 
@@ -314,7 +314,7 @@ def from_imas(dd, time, rho, *, fast_pressure_components, time_window=0.0, max_t
         limitations=list(limitations or []))
     return NonInductiveSources(rho=rho, time=time, time_window=time_window, B0=B0abs, R0=r0, jdotb=jdotb,
                                p_fast=p_fast, n_fast=n_fast, p_par=p_par, p_perp=p_perp,
-                               uncertainty=list(uncertainty or []), provenance=prov)
+                               provenance=prov)
 
 
 def to_imas(sources, *, ip_sign, bt_sign, source_index=None, species_labels=None):

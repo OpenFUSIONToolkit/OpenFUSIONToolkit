@@ -11,8 +11,7 @@ import numpy as np
 import pytest
 
 from OpenFUSIONToolkit.TokaMaker.kinetic.geometry import FluxSurfaceGeometry
-from OpenFUSIONToolkit.TokaMaker.sources import (AmbiguousConventionError, NonInductiveSources, Provenance,
-                                                 ScalePrior, ShapePrior, from_arrays)
+from OpenFUSIONToolkit.TokaMaker.sources import AmbiguousConventionError, NonInductiveSources, Provenance, from_arrays
 from OpenFUSIONToolkit.TokaMaker.sources import conventions as cv
 
 RHO = np.linspace(0.0, 1.0, 51)
@@ -142,31 +141,21 @@ def test_from_arrays_negative_policy():
     assert s.p_fast["D"].min() == 0 and s.provenance.settings["clipped"]
 
 
-def test_container_validation_and_completeness():
+def test_container_validation_and_serialization():
     p_par, p_perp = np.full(51, 3.0), np.full(51, 1.5)
     s = NonInductiveSources(rho=RHO, time=1.0, time_window=0.0, B0=B0, R0=R0, jdotb={"nbi": np.ones(51)},
                             p_fast={"D": np.full(51, 2.0)}, n_fast={"D": np.ones(51)}, p_par={"D": p_par},
                             p_perp={"D": p_perp}, provenance=_prov())
-    assert any("no uncertainty" in g for g in s.completeness())
-    with pytest.raises(ValueError):
-        s.require_complete()
-    s.uncertainty = [ScalePrior("jdotb", "*", 1.0, 0.2, "test", "proposed"),
-                     ScalePrior("p_fast", "D", 1.0, 0.15, "test", "proposed")]
-    assert s.completeness() == ["no scale prior for n_fast['D']"]
-    s.uncertainty.append(ScalePrior("n_fast", "*", 1.0, 0.15, "test", "proposed"))
-    s.uncertainty.append(ShapePrior("jdotb", "nbi", "shift", 0.05, "test", "proposed"))
-    s.require_complete()
     s2 = NonInductiveSources.from_dict(s.to_dict())
     np.testing.assert_allclose(s2.p_par["D"], p_par)
-    assert len(s2.uncertainty) == 4 and s2.provenance.source_code == "synthetic"
+    np.testing.assert_allclose(s2.jdotb["nbi"], 1.0)
+    assert s2.provenance.source_code == "synthetic"
     with pytest.raises(ValueError):          # true components inconsistent with p_fast
         NonInductiveSources(rho=RHO, time=1.0, time_window=0.0, B0=B0, R0=R0, jdotb={}, p_fast={"D": np.ones(51)},
                             n_fast={}, p_par={"D": p_par}, p_perp={"D": p_perp}, provenance=_prov())
     with pytest.raises(ValueError):
         NonInductiveSources(rho=RHO, time=1.0, time_window=0.0, B0=-B0, R0=R0, jdotb={}, p_fast={}, n_fast={},
                             provenance=_prov())
-    with pytest.raises(ValueError):
-        ScalePrior("p_fast", "*", 1.0, 0.2, "", "proposed")            # basis required
     with pytest.raises(ValueError):
         Provenance(provider="", source_code="x", source_version="0", inputs={}, conventions={}, settings={},
                    assumptions=[], limitations=[])
@@ -179,26 +168,3 @@ def test_on_psi_n_resampling():
     rho_tab = np.sqrt(psi_tab)
     out = s.on_psi_n(np.array([0.0, 0.25, 0.81]), psi_tab, rho_tab)
     np.testing.assert_allclose(out, [1.0, 0.75, 0.19], atol=2e-3)
-
-
-def test_proposed_priors_are_explicit_and_complete():
-    from OpenFUSIONToolkit.TokaMaker.sources import PRIOR_KINDS, proposed_priors
-    from OpenFUSIONToolkit.TokaMaker.sources.priors import DRIVEN_CURRENT_SCALE_SIGMA, FAST_ION_PRESSURE_SCALE_SIGMA
-    for kind in PRIOR_KINDS:
-        pri = proposed_priors(kind)
-        assert pri and all(p.status in ("proposed", "decided") and p.basis for p in pri)
-        decided = [(p.quantity, p.sigma_log) for p in pri if p.status == "decided"]
-        if kind == "transport_code":
-            assert sorted(decided) == [("jdotb", DRIVEN_CURRENT_SCALE_SIGMA), ("p_fast", FAST_ION_PRESSURE_SCALE_SIGMA)]
-        else:
-            assert decided == []
-    assert (FAST_ION_PRESSURE_SCALE_SIGMA, DRIVEN_CURRENT_SCALE_SIGMA) == (0.20, 0.25)
-    s = NonInductiveSources(rho=RHO, time=1.0, time_window=0.0, B0=B0, R0=R0, jdotb={"nbi": np.ones(51)},
-                            p_fast={"D": np.ones(51)}, n_fast={"D": np.ones(51)}, provenance=_prov(),
-                            uncertainty=proposed_priors("simple_beam"))
-    # no scale prior is proposed for the built-in beam's driven current (a known bias, not a width): the gap is named
-    assert s.completeness() == ["no scale prior for jdotb['nbi']"]
-    assert not any(p.quantity == "jdotb" and p.center != 1.0 for p in proposed_priors("simple_beam")
-                   if hasattr(p, "center"))
-    with pytest.raises(ValueError):
-        proposed_priors("default")

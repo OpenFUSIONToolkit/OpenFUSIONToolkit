@@ -19,9 +19,7 @@ rho_tor_norm grid:
   ``(P_par + 2 P_perp)/3 = (2/3) W_fast`` [Pa], the scalar that enters P' (true components in
   ``p_par``/``p_perp`` when known);
 * ``n_fast[species]`` [m^-3] (dilution, bootstrap), ``heating`` (optional);
-* ``uncertainty`` -- scale-factor and shape priors (never filled in silently;
-  :func:`.priors.proposed_priors` holds the PROPOSED defaults with their evidence), and
-  ``provenance`` -- producing code, settings, assumptions, limitations.
+* ``provenance`` -- producing code, settings, assumptions, limitations.
 
 Providers:
 
@@ -52,7 +50,7 @@ and reading it raises until the caller acknowledges the flag.
 from .conventions import (AmbiguousConventionError, enclosed_current, jdotb_from_jpar, jpar_from_jdotb,
                           p_fast_from_energy_density, p_fast_from_imas_components, p_fast_from_true, psi_n_to_rho,
                           rho_to_psi_n, toroidal_frames)
-from .provider import SOURCES_VERSION, NonInductiveSources, Provenance, ScalePrior, ShapePrior
+from .provider import SOURCES_VERSION, NonInductiveSources, Provenance
 from .arrays import from_arrays
 from .imas import from_imas, to_imas
 from .slowing_down import IonSpecies, classical_moments
@@ -60,14 +58,12 @@ from .beam import NeutralBeam, SimpleBeamModel, current_fractions_from_power, po
 from .beam_optics import Aperture, BeamOptics, DivergenceComponent, optics_from_ids
 from .trapping import FluxSurfaceField
 from .ec import ECLauncher, SimpleECModel
-from .priors import PRIOR_KINDS, proposed_priors
 
 __all__ = [
-    "AmbiguousConventionError", "NonInductiveSources", "Provenance", "ScalePrior", "ShapePrior", "SOURCES_VERSION",
+    "AmbiguousConventionError", "NonInductiveSources", "Provenance", "SOURCES_VERSION",
     "from_arrays", "from_imas", "to_imas", "IonSpecies", "classical_moments", "NeutralBeam", "SimpleBeamModel",
     "Aperture", "BeamOptics", "DivergenceComponent", "optics_from_ids", "FluxSurfaceField",
     "power_fractions_from_current", "current_fractions_from_power", "ECLauncher", "SimpleECModel",
-    "proposed_priors", "PRIOR_KINDS",
     "enclosed_current", "jdotb_from_jpar", "jpar_from_jdotb", "p_fast_from_energy_density",
     "p_fast_from_imas_components", "p_fast_from_true", "psi_n_to_rho", "rho_to_psi_n", "toroidal_frames",
 ]

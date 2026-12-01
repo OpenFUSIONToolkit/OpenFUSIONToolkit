@@ -98,7 +98,7 @@ def from_arrays(rho, *, radial_coordinate, time, time_window, B0, R0, source_cod
                 pressure=None, pressure_form=None, pressure_units=None,
                 density=None, density_units=None,
                 psi_n_table=None, rho_table=None, negative_policy="refuse",
-                uncertainty=None, assumptions=None, limitations=None, inputs=None, notes=""):
+                assumptions=None, limitations=None, inputs=None, notes=""):
     r"""Build :class:`.provider.NonInductiveSources` from declared arrays.
 
     Parameters
@@ -128,9 +128,6 @@ def from_arrays(rho, *, radial_coordinate, time, time_window, B0, R0, source_cod
         ``{species: array}`` fast-ion densities and their unit.
     negative_policy
         ``"refuse"`` (default) or ``"clip"`` for negative pressure/density samples.
-    uncertainty
-        List of :class:`.provider.ScalePrior` / :class:`.provider.ShapePrior` (may be empty;
-        then :meth:`~.provider.NonInductiveSources.completeness` reports it).
     assumptions, limitations, inputs, notes
         Provenance text supplied by the caller (what the producing run assumed, its known
         limits, file paths/hashes).
@@ -243,4 +240,4 @@ def from_arrays(rho, *, radial_coordinate, time, time_window, B0, R0, source_cod
         limitations=list(limitations or []), notes=notes)
     return NonInductiveSources(rho=rho_out, time=time, time_window=time_window, B0=B0, R0=R0, jdotb=jdotb,
                                p_fast=p_fast, n_fast=n_fast, p_par=p_par, p_perp=p_perp,
-                               uncertainty=list(uncertainty or []), provenance=prov)
+                               provenance=prov)

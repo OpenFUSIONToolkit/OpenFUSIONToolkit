@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-r'''! The provider output container :class:`NonInductiveSources`, its uncertainty and provenance records
+r'''! The provider output container :class:`NonInductiveSources` and its provenance record
 
 A *provider* is anything that returns a :class:`NonInductiveSources` for one time slice (or
 window): :func:`.arrays.from_arrays` (any transport code's arrays with declared
@@ -23,7 +23,6 @@ field                  meaning                                                  
 ``p_perp[species]``    producer computed or stored the anisotropy)
 ``n_fast[species]``    fast-ion density                                          m^-3
 ``heating[name]``      (q_e, q_i) power densities (optional)                     W/m^3
-``uncertainty``        list of :class:`ScalePrior` / :class:`ShapePrior`         --
 ``provenance``         :class:`Provenance`                                       --
 ``not_validated``      ``{"jdotb:<name>": reason}``: outputs the producer marks  --
                        as NOT validated (hard flag; see below)
@@ -43,10 +42,7 @@ computed on request, never stored twice.
 
 No silent defaults: the constructor refuses a missing grid, mismatched lengths, non-finite
 values, a non-positive B0, or a pressure entry whose true components disagree with its
-isotropic-equivalent value.  ``uncertainty`` may be left empty, but then
-:meth:`NonInductiveSources.completeness` reports it and
-:meth:`NonInductiveSources.require_complete` raises -- the default prior widths are a
-user decision, so nothing is filled in on the caller's behalf.
+isotropic-equivalent value.
 
 @authors Daniel Burgess
 @date November 2026
@@ -57,21 +53,17 @@ import datetime
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 
 from .conventions import (CURRENT_FRAME, PRESSURE_CONVENTION, RADIAL_COORDINATE, jpar_from_jdotb, p_fast_from_true,
                           psi_n_to_rho, toroidal_frames)
 
-__all__ = ["ScalePrior", "ShapePrior", "Provenance", "NonInductiveSources", "SOURCES_VERSION", "NotValidatedError",
-           "GuardedArrays"]
+__all__ = ["Provenance", "NonInductiveSources", "SOURCES_VERSION", "NotValidatedError", "GuardedArrays"]
 
 #: Version of the sources module recorded in every provenance record.
 SOURCES_VERSION = "0.1.0"
-
-_QUANTITIES = ("jdotb", "p_fast", "n_fast", "heating")
-
 
 class NotValidatedError(RuntimeError):
     """A not-validated output was read without an explicit acknowledgement (module docstring)."""
@@ -106,63 +98,6 @@ class GuardedArrays(Mapping):
 
     def __len__(self):
         return len(self._data)
-
-
-@dataclass(frozen=True)
-class ScalePrior:
-    """Multiplicative scale-factor prior on one quantity (log-normal unless stated).
-
-    ``quantity`` is ``"jdotb"``, ``"p_fast"``, ``"n_fast"`` or ``"heating"``; ``target`` names
-    the source or species it multiplies (``"*"`` = all).  The draw is
-    ``s = center * exp(sigma_log * z)``, ``z ~ N(0, 1)``, truncated to ``s <= upper`` when
-    ``upper`` is given (one-sided priors, e.g. anomalous fast-ion loss).  ``region`` optionally
-    restricts it to ``(rho_min, rho_max)``.  ``basis`` must say what the width rests on and
-    ``status`` whether it is ``"decided"`` (user) or ``"proposed"``.
-    """
-
-    quantity: str
-    target: str
-    center: float
-    sigma_log: float
-    basis: str
-    status: str
-    upper: Optional[float] = None
-    region: Optional[Tuple[float, float]] = None
-
-    def __post_init__(self):
-        if self.quantity not in _QUANTITIES:
-            raise ValueError(f"ScalePrior.quantity must be one of {_QUANTITIES}")
-        if not (self.center > 0 and self.sigma_log >= 0):
-            raise ValueError("ScalePrior needs center > 0 and sigma_log >= 0")
-        if self.status not in ("decided", "proposed"):
-            raise ValueError("ScalePrior.status must be 'decided' or 'proposed'")
-        if not self.basis:
-            raise ValueError("ScalePrior.basis must state what the width rests on")
-
-
-@dataclass(frozen=True)
-class ShapePrior:
-    """Prior on a location or shape parameter of a profile.
-
-    ``kind`` is ``"shift"`` (rigid radial shift delta-rho of the profile, sigma in rho units),
-    ``"width"`` (log-normal scale of the profile width about its centroid, sigma_log) or
-    ``"flatten"`` (anomalous-diffusion flattening that conserves the volume integral).
-    """
-
-    quantity: str
-    target: str
-    kind: str
-    sigma: float
-    basis: str
-    status: str
-
-    def __post_init__(self):
-        if self.quantity not in _QUANTITIES:
-            raise ValueError(f"ShapePrior.quantity must be one of {_QUANTITIES}")
-        if self.kind not in ("shift", "width", "flatten"):
-            raise ValueError("ShapePrior.kind must be 'shift', 'width' or 'flatten'")
-        if self.sigma < 0 or self.status not in ("decided", "proposed") or not self.basis:
-            raise ValueError("ShapePrior needs sigma >= 0, a status and a basis")
 
 
 @dataclass
@@ -217,7 +152,7 @@ def _arr(x, n, name):
 
 @dataclass
 class NonInductiveSources:
-    """Driven current, fast-ion pressure/density and their uncertainty on one rho_tor_norm grid.
+    """Driven current, fast-ion pressure/density and heating on one rho_tor_norm grid.
 
     See the module docstring for fields and units.  ``time`` is the slice time [s] and
     ``time_window`` the averaging window [s] (0 for a single slice).
@@ -235,7 +170,6 @@ class NonInductiveSources:
     p_par: Dict[str, np.ndarray] = field(default_factory=dict)
     p_perp: Dict[str, np.ndarray] = field(default_factory=dict)
     heating: Dict[str, Tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
-    uncertainty: List[object] = field(default_factory=list)
     meta: Dict[str, object] = field(default_factory=dict)
     not_validated: Dict[str, str] = field(default_factory=dict)
 
@@ -347,40 +281,9 @@ class NonInductiveSources:
         out[~np.isfinite(rho_q)] = np.nan
         return out
 
-    # ------------------------------------------------------------------ completeness
-    def completeness(self):
-        """List of plain-language gaps (empty when every quantity has a prior and provenance is full)."""
-        gaps = []
-        if not self.uncertainty:
-            gaps.append("no uncertainty descriptors (prior widths are a user decision)")
-        else:
-            covered = {(u.quantity, u.target) for u in self.uncertainty if isinstance(u, ScalePrior)}
-            for q, d in (("jdotb", self.jdotb._data), ("p_fast", self.p_fast), ("n_fast", self.n_fast)):
-                for k in d:
-                    if (q, k) not in covered and (q, "*") not in covered:
-                        gaps.append(f"no scale prior for {q}[{k!r}]")
-        if not self.provenance.assumptions:
-            gaps.append("provenance lists no assumptions")
-        if not self.provenance.limitations:
-            gaps.append("provenance lists no limitations")
-        for k, v in self.not_validated.items():
-            gaps.append(f"{k} is NOT validated ({v})")
-        return gaps
-
-    def require_complete(self):
-        """Raise ``ValueError`` listing every gap of :meth:`completeness`."""
-        gaps = self.completeness()
-        if gaps:
-            raise ValueError("incomplete NonInductiveSources: " + "; ".join(gaps))
-        return self
-
     # ------------------------------------------------------------------ serialization
     def to_dict(self):
         """JSON-ready dict (arrays as lists); :meth:`from_dict` inverts it."""
-        def pri(u):
-            d = dict(u.__dict__)
-            d["type"] = type(u).__name__
-            return d
         return {
             "radial_coordinate": RADIAL_COORDINATE, "current_frame": CURRENT_FRAME,
             "pressure_convention": PRESSURE_CONVENTION,
@@ -392,7 +295,6 @@ class NonInductiveSources:
             "p_par": {k: v.tolist() for k, v in self.p_par.items()},
             "p_perp": {k: v.tolist() for k, v in self.p_perp.items()},
             "heating": {k: [qe.tolist(), qi.tolist()] for k, (qe, qi) in self.heating.items()},
-            "uncertainty": [pri(u) for u in self.uncertainty],
             "provenance": self.provenance.to_dict(), "meta": self.meta,
             "not_validated": dict(self.not_validated),
         }
@@ -403,18 +305,11 @@ class NonInductiveSources:
                           ("pressure_convention", PRESSURE_CONVENTION)):
             if d.get(key) != want:
                 raise ValueError(f"serialized sources declare {key}={d.get(key)!r}; this version reads {want!r}")
-        unc = []
-        for u in d.get("uncertainty", []):
-            u = dict(u)
-            typ = u.pop("type")
-            if u.get("region") is not None:
-                u["region"] = tuple(u["region"])
-            unc.append({"ScalePrior": ScalePrior, "ShapePrior": ShapePrior}[typ](**u))
         prov = dict(d["provenance"])
         return cls(rho=d["rho"], time=d["time"], time_window=d["time_window"], B0=d["B0"], R0=d["R0"],
                    jdotb=d["jdotb"], p_fast=d["p_fast"], n_fast=d["n_fast"], p_par=d.get("p_par", {}),
                    p_perp=d.get("p_perp", {}), heating={k: tuple(v) for k, v in d.get("heating", {}).items()},
-                   uncertainty=unc, provenance=Provenance(**prov), meta=d.get("meta", {}),
+                   provenance=Provenance(**prov), meta=d.get("meta", {}),
                    not_validated=d.get("not_validated", {}))
 
     def to_json(self, path):

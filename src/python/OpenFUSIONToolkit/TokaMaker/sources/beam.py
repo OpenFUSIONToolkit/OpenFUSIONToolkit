@@ -789,8 +789,7 @@ class SimpleBeamModel:
                                       self.n_steps, self.smoothing_width, clamp_log=self._clamp_log,
                                       classifier=classifier)
 
-    def compute(self, rho, *, time, ne, te_ev, ions, zeff, ft, B0, R0, dvol_drho, rho_of_rz=None, uncertainty=None,
-                time_window=0.0, inputs=None, eps=None, field=None):
+    def compute(self, rho, *, time, ne, te_ev, ions, zeff, ft, B0, R0, dvol_drho, rho_of_rz=None, time_window=0.0, inputs=None, eps=None, field=None):
         r"""Driven current, fast-ion pressure/density and heating of all beams at one slice.
 
         ``rho`` -- rho_tor_norm grid; ``ne`` [m^-3], ``te_ev`` [eV], ``zeff``, ``ft`` (trapped
@@ -913,6 +912,6 @@ class SimpleBeamModel:
             prov.limitations.insert(0, "NOT VALIDATED: the returned beam-driven current (" + reason + ")")
         return NonInductiveSources(rho=rho, time=time, time_window=time_window, B0=B0, R0=R0, jdotb=jdotb,
                                    p_fast=p_fast, n_fast=n_fast, p_par=p_par, p_perp=p_perp, heating=heating,
-                                   uncertainty=list(uncertainty or []), provenance=prov,
+                                   provenance=prov,
                                    meta=dict({"beams": diag}, **extra_meta),
                                    not_validated={f"jdotb:{k}": reason_of(k) for k in jdotb})
