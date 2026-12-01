@@ -158,6 +158,30 @@ def test_given_deposition_route_requires_shine_through():
     np.testing.assert_allclose(born, b.particle_rates * (1 - np.array([0.05, 0.02, 0.01])), rtol=1e-12)
 
 
+def test_given_deposition_pitch_sign_follows_direction():
+    # xi0 is signed relative to Ip: a co beam (direction +1) has xi0 >= 0, a counter beam xi0 <= 0; a contradiction
+    # is refused.  The counter beam's current is the co beam's with the sign reversed, and it is flagged.
+    ne, te, ions, zeff = _plasma()
+    geo = dict(tangency_radius=None, source_r=None, source_z=None, vertical_angle=None)
+    shape = np.exp(-(RHO / 0.4) ** 2)
+    for direction, xi0 in ((1, -0.6), (-1, 0.6), (-1, np.full(RHO.size, 0.6))):
+        with pytest.raises(ValueError, match="sign opposite to direction"):
+            _beam(direction=direction, deposition={"rho": RHO, "shape": shape, "xi0": xi0, "shine_through": 0.0},
+                  **geo)
+    with pytest.raises(ValueError, match="needs xi0"):
+        _beam(deposition={"rho": RHO, "shape": shape, "shine_through": 0.0}, **geo)
+    out = {}
+    for direction in (1, -1):
+        b = _beam(direction=direction, deposition={"rho": RHO, "shape": shape, "xi0": 0.6 * direction,
+                                                   "shine_through": 0.0}, **geo)
+        s = SimpleBeamModel([b], smoothing_width=0.0, compute_nbcd=True).compute(
+            RHO, time=0, ne=ne, te_ev=te, ions=ions, zeff=zeff, ft=0.2 * RHO, B0=2, R0=R0, dvol_drho=DV)
+        out[direction] = (s.acknowledge_not_validated("*", reason="unit test")["b1"], s.meta["counter_injection"])
+    np.testing.assert_allclose(out[-1][0], -out[1][0], rtol=1e-12)
+    assert np.all(out[1][0] >= 0) and np.any(out[1][0] > 0)
+    assert out[-1][1]["flag"] and not out[1][1]["flag"]
+
+
 # --------------------------------------------------------------------------- FUSE bugs as differences
 @pytest.mark.parametrize("te0", [500.0, 1500.0, 4000.0])
 def test_fuse_bug_all_components_at_full_energy(te0):

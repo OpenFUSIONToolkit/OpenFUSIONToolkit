@@ -271,8 +271,10 @@ class NeutralBeam:
     Geometry: either ``tangency_radius`` [m] with ``source_r``, ``source_z`` [m] and
     ``vertical_angle`` [rad, positive upward] (pencil beam), or ``deposition`` = dict with
     ``rho`` (grid), ``shape`` (births per volume, any normalization; one array, or a list of
-    three for the components), ``xi0`` (array or scalar, signed relative to Ip) and optionally
-    ``p2_xi0`` and ``shine_through`` (fraction per component, default stated as 0).
+    three for the components), ``xi0`` (birth pitch, array or scalar, signed relative to Ip: its
+    nonzero values must have the sign of ``direction``, otherwise the beam is refused),
+    ``shine_through`` (transmitted fraction, scalar or per component; required) and optionally
+    ``p2_xi0``.
     """
 
     name: str
@@ -304,6 +306,13 @@ class NeutralBeam:
         if pencil == (self.deposition is not None):
             raise ValueError(f"{self.name}: give either pencil geometry (tangency_radius, source_r, source_z, "
                              "vertical_angle) or a deposition dict")
+        if not pencil:
+            if "xi0" not in self.deposition:
+                raise ValueError(f"{self.name}: a deposition dict needs xi0 (birth pitch, signed relative to Ip)")
+            xi = np.asarray(self.deposition["xi0"], float)
+            if np.any(xi * self.direction < 0):
+                raise ValueError(f"{self.name}: deposition xi0 has the sign opposite to direction={self.direction:+d} "
+                                 "(xi0 is signed relative to Ip: positive for co-Ip, negative for counter-Ip)")
         if pencil and None in (self.source_r, self.source_z, self.vertical_angle):
             raise ValueError(f"{self.name}: pencil geometry needs source_r, source_z and vertical_angle")
         if pencil and not (0 <= self.tangency_radius < self.source_r):
