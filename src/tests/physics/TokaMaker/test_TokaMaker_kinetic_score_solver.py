@@ -369,8 +369,8 @@ def test_mse_er_term_matters(result):
     assert result["mse_chi2_without_er"] > 1.0
 
 
-#: Least factor by which the total chi-squared of the perturbed-Ip equilibrium must exceed the closure's
-#: (measured 9.6 on the in-code fixture).
+#: Least factor by which the total chi-squared of the perturbed-Ip equilibrium must exceed the closure's.  Measured
+#: 9.62 on the in-code fixture (a bound of 10 fails on it).
 PERTURBED_SCORE_RATIO = 5.0
 
 
