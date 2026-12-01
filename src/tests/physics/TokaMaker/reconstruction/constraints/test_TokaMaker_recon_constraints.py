@@ -40,7 +40,7 @@ fil_mirnovs = [([0.75, 0.1], [1.0, 0.0, 0.0]), ([0.75, 0.1], [0.0, 0.0, 1.0]), (
 # Finite-length probes (center, normal, signed length, n_avg)
 fil_finite = [([0.75, 0.1], [0.6, 0.0, 0.8], 0.1, 8), ([0.75, 0.1], [0.6, 0.0, 0.8], -0.1, 8),
               ([0.3, 0.2], [0.0, 0.0, 1.0], 0.15, 5)]
-fil_saddle = ([0.75, 0.15], [0.75, -0.15], 0.5)  # legs and toroidal width [rad]
+fil_saddle = ([0.75, 0.15], [0.6, -0.25], 0.5)  # legs and toroidal width [rad]
 fil_mse_pt = [0.7, 0.05]
 # MSE rows (coefficients c_0..c_8 in IMAS order, E_R, E_Z, quantity): B_Z/B_phi by hand, the same with an
 # electric field term, all nine coefficients, and the angle
@@ -141,10 +141,10 @@ def test_recon_filament_closed_form():
     warning; unused, its weighted error is zero.
 
     A positive TokaMaker coil current flows in the +phi direction (B = grad psi x grad phi, psi = R A_phi).
-    Measured (release build, FE order 3, coil mesh 4 mm, elsewhere 2 cm): flux 4E-8 relative to the largest flux,
-    field 5E-6 relative to the largest field, coil current exact.
-    Bounds: the FE error of this mesh, about 10 times the measured value (flux 1E-6, field 5E-5; MSE rows 1E-4 of
-    B/B_phi, as their coefficients sum the field error of several components).
+    Measured (release build, GCC, FE order 3, coil mesh 4 mm, elsewhere 2 cm): flux 1.7E-7 of the largest flux,
+    poloidal field 1.0E-5 of the largest field (B_phi = F0/R to 3E-8), MSE rows 1E-6 of B_pol/B_phi, coil current
+    exact. Bounds: about 6 to 10 times the measured FE error of this mesh (flux 1E-6, field 1E-4), and for the MSE
+    rows the field bound relative to B_pol/B_phi (1E-4), as their coefficients sum the error of several components.
     '''
     results = mp_run(run_filament_case, ())
     assert results is not None
@@ -163,19 +163,21 @@ def test_recon_filament_closed_form():
         pts = np.asarray(pts, dtype=float)
         return np.column_stack((out[:, 1], fil_F0/pts[:, 0], out[:, 2]))
     B_ref = field([loc for loc, _ in fil_mirnovs])
-    B_scale = np.max(np.abs(B_ref[:, [0, 2]]))
+    finite_ref = [np.mean(field(probe_points(loc, norm, length, n_avg)) @ np.asarray(norm))
+                  for loc, norm, length, n_avg in fil_finite]
+    B_scale = max(np.max(np.abs(B_ref[:, [0, 2]])), np.max(np.abs(finite_ref)))
     for i, (loc, norm) in enumerate(fil_mirnovs):
-        assert abs(model[row+i] - np.dot(B_ref[i], norm)) <= 5.E-5*B_scale
+        assert abs(model[row+i] - np.dot(B_ref[i], norm)) <= 1.E-4*B_scale
     row += len(fil_mirnovs)
-    for loc, norm, length, n_avg in fil_finite:
-        pts = probe_points(loc, norm, length, n_avg)
-        mean = np.mean(field(pts) @ np.asarray(norm))
-        assert abs(model[row] - mean) <= 5.E-5*B_scale
+    for (loc, norm, length, n_avg), mean in zip(fil_finite, finite_ref):
+        assert abs(model[row] - mean) <= 1.E-4*B_scale
         # The averaging matters at the level checked
         assert abs(mean - np.dot(field([loc])[0], norm)) > 5.E-4*B_scale
         row += 1
     ref = coil_psi_B([fil_saddle[0], fil_saddle[1]])
-    assert abs(model[row] - (ref[1, 0] - ref[0, 0])*fil_saddle[2]) <= 1.E-6*psi_scale*fil_saddle[2]
+    saddle_ref = (ref[1, 0] - ref[0, 0])*fil_saddle[2]
+    assert abs(saddle_ref) > 0.1*psi_scale*fil_saddle[2]
+    assert abs(model[row] - saddle_ref) <= 1.E-6*psi_scale*fil_saddle[2]
     row += 1
     for coil_model in (model[row], results[0]['err_mat_total'][row, 1]):
         assert abs(coil_model - fil_current) <= 1.E-15*fil_current
