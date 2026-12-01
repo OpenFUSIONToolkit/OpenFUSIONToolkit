@@ -37,8 +37,8 @@ equilibrium and on the kinetic reconstruction's physics grid, with these options
   uncertainty inside the bootstrap multiplier's prior (``s_bs``, N(1, 0.5), :mod:`.fit`), not chosen from the
   data.  The forms ``"zeff"`` and ``"unity"`` have no solver counterpart and are refused;
 * geometry from the solver's flux-surface contour pass (``sauter_fc``): f_t, |q|, ``R = (R_max + R_min)/2``,
-  ``eps = (R_max - R_min)/(R_max + R_min)`` and ``F``; gradients by the second-order three-point stencil on the
-  given samples (one-sided second order at the ends), as ``numpy.gradient(edge_order=2)``.  ``eval_bootstrap``
+  ``eps = (R_max - R_min)/(R_max + R_min)`` and ``F``; gradients as the solver takes them (:data:`SOLVER_GRADIENT`;
+  the solver offers no option for it).  ``eval_bootstrap``
   returns f_t and eps of that pass (``return_geometry``), so no second ``sauter_fc`` call is made for the
   conductivity on the same points.
 
@@ -67,6 +67,11 @@ ION_COLLISIONALITY = {"spike": 1}
 LN_LAMBDA_MODELS = {"sauter": 2, "nrl": 1}
 #: Solver coefficient set: Redl 2021 (L34 = L31).
 BS_MODEL = 1
+#: How the solver's bootstrap evaluation takes the gradients of the kinetic profiles (``bootstrap_eval`` with its
+#: ``gradient_`` routine in ``grad_shaf_bootstrap.F90``; fixed in the solver, no option selects another rule).
+SOLVER_GRADIENT = ("solver (grad_shaf_bootstrap.F90 gradient_): three-point stencil in psi on the evaluation nodes, "
+                   "one-sided second order at the ends (numpy.gradient edge_order=2); a sample on the LCFS is not a "
+                   "node, its value is extrapolated")
 
 
 def solver_options(ion_collisionality="spike", ln_lambda_model="sauter"):
@@ -129,7 +134,7 @@ def solver_jdotb(gs, psi_n, te, ti, ne, ni, zeff, f_signed, nimp=None,
                     ln_lambda_e=("Sauter 1999 eq. 18d, no floor" if ln_lambda_model == "sauter" else "NRL, floor 10"),
                     ln_lambda_ii=("Sauter 1999 eq. 18e with Z = max(n_e/n_i, 1), no floor"
                                   if ln_lambda_model == "sauter" else "Zavg, floor 10"),
-                    ion_collisionality=ion_collisionality, gradient="second-order three-point stencil on the samples",
+                    ion_collisionality=ion_collisionality, gradient=SOLVER_GRADIENT,
                     ion_pressure=("(n_i + n_imp) T_i (main ions and impurity)" if nimp is not None
                                   else "n_i T_i (main ions only; no impurity density given)"),
                     frame="positive (|F|, psi increasing outward)")
