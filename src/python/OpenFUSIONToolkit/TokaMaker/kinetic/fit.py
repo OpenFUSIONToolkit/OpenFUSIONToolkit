@@ -1595,8 +1595,7 @@ def _ip_parameter(names, groups, ms, settings):
     g = ms.groups["ip"]
     return dict(mode="fitted", parameter="ip_rel",
                 rule="Ip target = measured Ip x (1 + ip_rel); ip_rel has no prior row, its datum is the Ip "
-                     "measurement row with its own sigma; on the time-dependent path the supplied state's current "
-                     "density is scaled by the same factor (the solver renormalizes to its Ip target alike)",
+                     "measurement row with its own sigma",
                 sigma_model=g.meta.get("sigma_model_id", g.meta.get("sigma_model")))
 
 
