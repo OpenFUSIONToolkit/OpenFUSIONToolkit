@@ -3,3 +3,4 @@
 # holds the shared data files.
 configure_file( conftest.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 add_subdirectory( constraints )
+add_subdirectory( bootstrap )
