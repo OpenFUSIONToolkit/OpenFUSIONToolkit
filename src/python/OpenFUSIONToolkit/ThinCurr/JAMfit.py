@@ -191,7 +191,7 @@ class JAMfit():
         all_currs = numpy.hstack((coil_currs_with_time, fil_currs))                     # [time | coils | filaments]
         return all_currs
 
-    def gen_synthetic_data(self, coil_currs, dt, nsteps, verbose=False, s_freq=10, p_freq=10):
+    def gen_synthetic_data(self, coil_currs, dt, nsteps, save_xdmf=False, s_freq=10, p_freq=10):
         '''! Run a synthetic time-dependent simulation with the full ThinCurr model and record sensor signals.
         Uses the L and R matrices from @ref setup_JAMfit. The sensor history is written to
         `<io_basepath>/floops.hist` and plot files are written every `p_freq` steps.
@@ -200,7 +200,7 @@ class JAMfit():
             (ntimes, 1 + num_non_fil_coils + n_fil), e.g. from @ref setup_fil_timeseries
         @param dt float, time step size `[s]`
         @param nsteps int, number of time steps
-        @param verbose bool, if True, also builds the XDMF plot files (for viewing in VisIt/ParaView) (default: False)
+        @param save_xdmf bool, if True, also builds the XDMF plot files (for viewing in VisIt/ParaView) (default: False)
         @param s_freq int, print run status every s_freq steps (default: 10)
         @param p_freq int, save plot output every p_freq steps (default: 10)
         @result histfile, sensor signal history read from `<io_basepath>/floops.hist`
@@ -208,7 +208,7 @@ class JAMfit():
 
         self.torus.run_td(dt, nsteps, coil_currs=coil_currs, sensor_obj=self.sensor_obj, status_freq= s_freq, plot_freq=p_freq)
         self.torus.plot_td(nsteps, plot_freq = p_freq, sensor_obj=self.sensor_obj)
-        if verbose:
+        if save_xdmf:
             self.torus.build_XDMF()
         hist_file = histfile(os.path.join(self.torus._io_basepath, 'floops.hist'))
         return hist_file
@@ -630,7 +630,7 @@ class JAMfit():
         prep = self.prepare_lstsq(sigma, num_non_fil_coils, reg_factor_fil, reg_factor_wall, num_sensors)
         return self.solve_lstsq(prep, psi_at_time, ip_at_time, coil_curr_at_time, ip_weight, ip_norm_floor)
 
-    def prepare_tsvd_laplace(self, sigma, num_non_fil_coils, num_sensors, rgrid, zgrid, num_modes, lap_lam=1e-8, reg_wall=1e-5, verbose=False):
+    def prepare_tsvd_laplace(self, sigma, num_non_fil_coils, num_sensors, rgrid, zgrid, num_modes, lap_lam=1e-8, reg_wall=1e-5, verbose=False, plot=False):
         '''! Build everything for @ref solve_tsvd_laplace that does not change between time slices.
         Call once for a fixed `sigma` and fixed regularization; call again if any of them changes (or use
         @ref run_reconstruction_tsvd_laplace, which does both steps in one call).
@@ -649,7 +649,8 @@ class JAMfit():
         @param num_modes int, number of SVD modes to truncate to
         @param lap_lam float, Laplacian regularization weight (default: 1e-8)
         @param reg_wall float, Tikhonov regularization weight on the wall amplitudes (default: 1e-5)
-        @param verbose bool, if True, plots singular values (default: False)
+        @param verbose bool, if True, prints grid information while building the Laplacian (default: False)
+        @param plot bool, if True, plots the normalized singular values (default: False)
         @result dict, prepared matrices to pass to @ref solve_tsvd_laplace (includes `U_trun`, shape (n_fil, num_modes))
 
         Example
@@ -677,7 +678,7 @@ class JAMfit():
         # --- Ip row: sum(I_fil) = sum(U_trun @ w) = (column sums of U_trun) . w ---
         ip_row = numpy.concatenate([numpy.zeros(num_Ms), U_trun.sum(axis=0)])
 
-        if verbose:
+        if plot:
             plt.figure(figsize=(8, 5))
             plt.semilogy(S/S[0], marker='o')
             plt.title('Normalized Singular Values of plasma filament contribution to sensor signals')
@@ -904,14 +905,14 @@ class JAMfit():
     # Flux probe placement (positions on the TokaMaker mesh of self.mygs)
     # ==========================================================
 
-    def get_bbox_grid_pts(self, n_r=10, n_z=10, verbose=False):
+    def get_bbox_grid_pts(self, n_r=10, n_z=10, plot=False):
         '''! Uniform rectangular grid over the bounding box of the TokaMaker mesh nodes (`self.mygs`).
         Used to place the flux probes whose wall psi is later interpolated onto every TokaMaker node
         (see @ref get_wall_psi_tidx).
 
         @param n_r int, number of points along R (default: 10)
         @param n_z int, number of points along Z (default: 10)
-        @param verbose bool, if True, plots the grid, the TokaMaker nodes and the limiter contour (default: False)
+        @param plot bool, if True, plots the grid, the TokaMaker nodes and the limiter contour (default: False)
         @result numpy.ndarray, bounding-box grid points `[m]`, shape (n_r*n_z, 2) with columns [R, Z]
         @result numpy.ndarray, R meshgrid `[m]`, shape (n_z, n_r)
         @result numpy.ndarray, Z meshgrid `[m]`, shape (n_z, n_r)
@@ -930,7 +931,7 @@ class JAMfit():
         R, Z = numpy.meshgrid(r_vals, z_vals, indexing='xy')
         bbox_pts = numpy.column_stack([R.ravel(), Z.ravel()])   # row-major: R varies fastest
 
-        if verbose:
+        if plot:
             fig, ax = plt.subplots()
             ax.scatter(r_pts_grid, z_pts_grid, c='lightgray', s=5, alpha=0.5, label='TokaMaker grid')
             ax.scatter(bbox_pts[:, 0], bbox_pts[:, 1], c='tab:blue', s=15, label='Bbox grid pts')
@@ -945,12 +946,12 @@ class JAMfit():
 
         return bbox_pts, R, Z
 
-    def get_inside_limiter_pts(self, stride=1, verbose=False):
+    def get_inside_limiter_pts(self, stride=1, plot=False):
         '''! TokaMaker mesh nodes (`self.mygs`) inside the limiter contour, to place flux probes for the wall psi.
         Every stride-th inside node gets a probe; see @ref get_wall_psi_tidx.
 
         @param stride int, subsampling stride for the nodes inside the limiter (default: 1)
-        @param verbose bool, if True, plots the nodes with and without a probe and the limiter contour (default: False)
+        @param plot bool, if True, plots the nodes with and without a probe and the limiter contour (default: False)
         @result numpy.ndarray, probe points `[m]`, shape (n_probes, 2) with columns [R, Z]
         @result numpy.ndarray, bool mask over all nodes, True where a probe is placed, shape (n_nodes,)
         @result numpy.ndarray, bool mask over all nodes, True inside the limiter, shape (n_nodes,)
@@ -972,7 +973,7 @@ class JAMfit():
 
         inside_lim_pts = node_pts[sparse_idx, :].copy()   # copy: mygs.r is a view on TokaMaker memory
 
-        if verbose:
+        if plot:
             fig, ax = plt.subplots()
             ax.scatter(node_pts[:, 0], node_pts[:, 1], c=sparse_mask, cmap='RdYlGn', s=10, alpha=0.7)
             ax.plot(self.mygs.lim_contour[:, 0], self.mygs.lim_contour[:, 1], 'k-', label='Limiter Contour')
@@ -1032,7 +1033,7 @@ class JAMfit():
             psi_basis.append(self.mygs.get_psi(False))
         return numpy.array(psi_basis).T
 
-    def post_process_tidx(self, filaments_at_time, wall_psi, coil_curr_dict, rgrid, zgrid, verbose=False, include_negative_encl=True,
+    def post_process_tidx(self, filaments_at_time, wall_psi, coil_curr_dict, rgrid, zgrid, plot=False, include_negative_encl=True,
                           disk_radius=0.1, psi_basis=None, touch_tol=0.0005):
         '''! Post-process the results at a given time index to compute plasma parameters and visualize.
 
@@ -1059,7 +1060,7 @@ class JAMfit():
         @param coil_curr_dict dict, TokaMaker coil name -> coil current `[A]` at the given time index
         @param rgrid numpy.ndarray, R coordinates of the filament mesh `[m]`, shape (n_fil,)
         @param zgrid numpy.ndarray, Z coordinates of the filament mesh `[m]`, shape (n_fil,)
-        @param verbose bool, if True, plots the equilibrium and LCFS (default: False)
+        @param plot bool, if True, plots the equilibrium and LCFS (default: False)
         @param include_negative_encl bool, if True, negative filaments inside the LCFS count towards the enclosed Ip
             used for li; if False only positive filaments are summed, consistent with the psi used here (negative
             filaments are left out of psi) (default: True)
@@ -1169,7 +1170,7 @@ class JAMfit():
             psiatlcfs = None
 
         # --- Plot ---
-        if verbose:
+        if plot:
             fig, ax = plt.subplots(1,1)
             self.mygs.plot_machine(fig,ax, cond_color='blue')
             self.mygs.plot_psi(fig,ax ,plasma_nlevels = 75, normalized=False)
@@ -1330,7 +1331,7 @@ def setup_synthetic_current(timepoints, ip_list, sigma_r, sigma_z, r0, z0, rgrid
     fil_currs = numpy.hstack((time_column, fil_currs))       # (ntimes, 1 + n_fil)
     return fil_currs
 
-def interpolate_total_current(coil_currs, nsteps, verbose=False):
+def interpolate_total_current(coil_currs, nsteps, plot=False):
     '''! Interpolate total plasma current to a higher-resolution time grid.
     Linearly interpolates each current column onto a finer time grid, then sums the columns
     at each time to get the total current.
@@ -1338,7 +1339,7 @@ def interpolate_total_current(coil_currs, nsteps, verbose=False):
     @param coil_currs numpy.ndarray, shape (ntimes, 1 + ncols), first column is time `[s]`, the rest are
         currents `[A]` (e.g. filament currents) to be summed
     @param nsteps int, number of high-resolution steps between first and last time
-    @param verbose bool, if True, plots the original and interpolated total current (default: False)
+    @param plot bool, if True, plots the original and interpolated total current (default: False)
     @result numpy.ndarray, high-resolution time grid `[s]`, shape (nsteps + 1,)
     @result numpy.ndarray, total current on that grid `[A]`, shape (nsteps + 1,)
     '''
@@ -1354,7 +1355,7 @@ def interpolate_total_current(coil_currs, nsteps, verbose=False):
 
     total_current_high_res = numpy.sum(interpolated_currents, axis=1)
 
-    if verbose:
+    if plot:
         plt.figure(figsize=(8, 5))
         plt.scatter(times, numpy.sum(currents, axis=1), color='red', label='Original Data')
         plt.plot(high_res_time, total_current_high_res, color='blue', label='Interpolated Total Current')
