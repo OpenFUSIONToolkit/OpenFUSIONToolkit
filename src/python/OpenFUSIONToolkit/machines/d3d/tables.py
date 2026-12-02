@@ -563,8 +563,8 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
                       flux_scale=-TWO_PI, er_corrected=None, unfitted_coils="score"):
     '''Channel tables from the stored measurement arrays of one EFIT time (EFIT's own sigma).
 
-    @param arrays ``{node name: array at this time}`` (names of :data:`EFIT_GROUP_NODES` and :data:`MSE_GEOMETRY_NODES`, case-blind;
-    ``MTIME`` [ms] gives the time)
+    @param arrays ``{node name: array at this time}`` (names of :data:`EFIT_GROUP_NODES` and
+    :data:`MSE_GEOMETRY_NODES`, case-blind; ``MTIME`` [ms] gives the time)
     @param device :class:`Device` in the arrays' channel order
     @param time_window Full averaging window [s] of the EFIT run (the arrays do not state it)
     @param flux_storage Storage form of ``SILOPT``, stated by the caller: ``"absolute"`` (offset 0) or

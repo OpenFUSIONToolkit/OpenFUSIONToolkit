@@ -54,8 +54,8 @@ Sign conventions assumed here (each is stated where it is used):
 * beams: only beam names (fetch node lists); no beam geometry or direction is assumed here.
 
 Current and field directions: the tables keep the file's signs.  :func:`discharge_orientation` reads the
-discharge's directions from the sign of the plasma current and of ``F0 = BTOR x RCENTR`` (the k-file's vacuum field
-at its reference radius, or a caller's value) with the kinetic fit's own ``kinetic.orientation`` module;
+discharge's directions from the sign of the plasma current and of ``F0`` (``BTOR x RCENTR`` of a k-file,
+``BCENTR x RZERO`` of the EFIT run in a discharge file, or a caller's value) with the kinetic fit's own ``kinetic.orientation`` module;
 :func:`to_measurement_set` declares them (``meta["discharge_orientation"]``, signed ``meta["F0"]``) so the fit
 checks its ``F0`` against them, and :func:`to_constraints` maps the constraints into the solver's positive-current
 frame with the same module.

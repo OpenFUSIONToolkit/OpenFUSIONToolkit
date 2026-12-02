@@ -364,15 +364,134 @@ iteration lines and is refused by name (`kinetic.forward.SolverOutputDisabled`).
 ## What is device-specific: the machine module
 Everything device-specific is an argument: the mesh, the vertical stability coil pairing and the reference radius
 (`machine`), sensor geometry and uncertainties (inside the `MeasurementSet`), coil roles, the anchor outline, the
-kinetic profiles and the sources. A machine module (a later pull request, `OpenFUSIONToolkit.machines`, starting
-with DIII-D) builds the measurement set and the sources from a device's own files: the coil names and the sensor
-tables of the user's EFIT machine description, EFIT k-file and stored-array readers with EFIT's uncertainty rules,
-their conversion to the `MeasurementSet` above (`machines.d3d.to_measurement_set`: flux-loop storage form and
-offset, coil roles, MSE stated as E_r-corrected or not, the discharge's current and field directions with the signed
-`F0` to pass to the fit), the transport-code source arrays as `SourceProfiles`, and a
-data fetch that runs on a login host the user names with the user's own ssh configuration (it may open a connection
-unless `require_existing_connection=True`). The vertical stability coil pairing, the reference radius, the anchor
-outline and the kinetic profiles stay the caller's; the class does not import the module.
+kinetic profiles and the sources. A machine module (`OpenFUSIONToolkit.machines`, starting with DIII-D) builds the
+measurement set and the sources from a device's own data: the coil names and the sensor tables of the user's EFIT
+machine description, EFIT k-file and stored-array readers with EFIT's uncertainty rules, their conversion to the
+`MeasurementSet` above (`machines.d3d.to_measurement_set`: flux-loop storage form and offset, coil roles, MSE stated
+as E_r-corrected or not, the discharge's current and field directions with the signed `F0` to pass to the fit), the
+transport-code source arrays as `SourceProfiles`, and a data fetch that writes everything fetched for a discharge
+into one file. The vertical stability coil pairing, the reference radius, the anchor outline and the kinetic
+profiles stay the caller's; the class does not import the module.
+
+## DIII-D data: fetch, discharge file and fit inputs
+The DIII-D module (`from OpenFUSIONToolkit.machines import d3d`) is used in this order: fetch a discharge into its
+discharge file, look at what the file holds, take the tables of one time with the measurement groups of the kind of
+fit wanted, and pass them to the fit.
+
+### What you need
+- An ssh login (`user@login-host`, or an alias of your own ssh configuration) on a host that reaches the data
+  server, with a Python that has `numpy` and `MDSplus` there (the commands that load them are `setup`).
+- An absolute scratch directory on that host (the pull writes one file there and removes it).
+- The name of the EFIT tree whose measurement block is your reconstruction input, and your EFIT machine description
+  `mhdin.dat` (sensor and coil tables, in the order of that EFIT's arrays).
+- Locally: OpenFUSIONToolkit with `h5py` (already a dependency).
+
+The module never asks for a password, never retries and never chooses a host, tree or path for you. By default each
+command is an ordinary `ssh` call with your own ssh configuration (it may open a connection with your keys or agent);
+with `require_existing_connection=True` and `control_path` it only uses a master connection you opened yourself and
+fails at once when that connection is closed.
+
+### The one call
+```python
+from OpenFUSIONToolkit.machines import d3d
+
+conn = d3d.Connection(host='user@login-host', server='<data server>', scratch_dir='/scratch/<user>/oft',
+                      setup=[['module', 'load', '<module with MDSplus>']])
+report = d3d.fetch_discharge(147131, 'd147131.h5', conn, efit_tree='<EFIT tree>', device='mhdin.dat')
+print(d3d.describe_shot_file('d147131.h5'))
+```
+Only the EFIT run's magnetic measurements are fetched by default. Add what you need with the options below; calling
+again on the same file fetches only what it does not hold yet (for example `mse=True` later adds MSE and refetches
+nothing else). `dry_run=True` returns every command that would run and runs none. `times=[...]` reports whether each
+fetched item covers those slice times.
+
+| Option | Item | Default | What is fetched |
+|--------|------|---------|-----------------|
+| `efit_tree` | `magnetics` | required | flux loops, probes, coil currents, Ip, diamagnetic flux, `MTIME`, and the run's `BCENTR`, `RZERO` |
+| `mse=True` | `mse` | off | the EFIT run's MSE angles, uncertainties, weights and chord geometry |
+| `kfiles=[...]` | `kfiles` | none | k-files copied from absolute paths on the login host (`d3d.add_kfile` stores local ones) |
+| `thomson_tree` | `thomson` | off | Thomson density and temperature with errors, time, R, Z (`thomson_systems`, `thomson_revision`) |
+| `profile_tree` | `profiles` | off | fitted n_e, T_e, T_i, n_imp and rotation profiles |
+| `beam_tree` | `beams` | off | power, time, voltage and gas of each neutral beam |
+| `transport_tree` | `transport_code` | off | stored fast-ion pressure and driven current |
+| `extra=[(tree, expression)]` | `extra` | none | any further node |
+
+An optional item the server cannot deliver is recorded as `not available` with the server's reason, and the fetch
+goes on. A missing node of the required `magnetics` item raises `d3d.FetchError` naming the node, after storing what
+was fetched.
+
+### What the discharge file contains
+One HDF5 file per discharge. Every fetched node is a group with `data` (and `dim0`, `dim1` when the server gives
+them) and the attributes `tree`, `expression` (the exact node), `item`, `status`, `reason`, `units` (as the server
+states them), `reader_units` (what the module's readers take the values to be) and `request`. Values are stored as
+the server returned them: no unit, sign or time conversion happens when the file is written.
+
+| Path | Holds |
+|------|-------|
+| `/meta` | discharge, creation time, code version, conventions; per item and source the status (`fetched`, `not available`, `failed`, `not fetched`; an item never asked for is absent) with the reason and the missing nodes |
+| `/meta/requests/NNN` | the exact request of each call: options, node lists, commands, outcome |
+| `/device` | the machine description used (sensor and coil tables, file name and SHA-256) |
+| `/efit/<tree>/measurements/<NODE>` | the EFIT run's measurement block (`SILOPT`, `EXPMPI`, `FCCURT`, `ECCURT`, `PLASMA`, ...) |
+| `/efit/<tree>/geqdsk/<NODE>` | `BCENTR`, `RZERO`, `GTIME` |
+| `/efit/<tree>/mse/<NODE>` | MSE arrays and geometry |
+| `/efit/<source>/kfiles/<name>` | k-file text, origin, SHA-256, slice time |
+| `/thomson/<tree>/<SYSTEM>/<QUANTITY>` | Thomson scattering |
+| `/profiles/<tree>/<NODE>` | fitted profiles |
+| `/beams/<tree>/<BEAM>/<FIELD>` | neutral beams |
+| `/transport_code/<tree>/<POINT>` | transport-code points |
+| `/extra/<tree>/<nNNN>` | further nodes |
+
+`d3d.read_shot_file(path)` returns the file as a plain nested dictionary, `d3d.describe_shot_file(path)` lists it.
+
+### From the file to the fit
+`d3d.slice_tables(file, t, fit=...)` takes one stored EFIT time `t` [s] and builds the measurement groups of the kind
+of fit; a time that is not stored is refused with the nearest stored times. The EFIT run's stored arrays do not state
+the averaging window or the storage form of the loop fluxes, so both are stated (`time_window`, `flux_storage`, and
+`flux_reference` for relative storage); with `kfile=True` the stored k-file at `t` is read instead and states them
+itself. MSE is never included unless the kind of fit asks for it.
+
+Magnetics only (flux loops, probes, coil currents, Ip, and the diamagnetic flux when fetched):
+```python
+st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics', time_window=0.02, flux_storage='absolute')
+coil_index = {k: v['id'] for k, v in mygs.coil_sets.items()}     # mygs: the TokaMaker object
+cons = d3d.to_constraints(st, coil_index)        # the solver's reconstruction constraints
+```
+Magnetics and MSE (fetched with `mse=True`; whether the angles are E_r-corrected is stated):
+```python
+st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics_mse', er_corrected=True, time_window=0.02,
+                      flux_storage='absolute')
+ms = d3d.to_measurement_set(st)
+```
+Kinetic (the magnetic groups, plus MSE with `mse=True`; the fit's `FitSettings.fit_groups` decides what it fits):
+```python
+st = d3d.slice_tables('d147131.h5', 2.5, fit='kinetic', time_window=0.02, flux_storage='absolute')
+ms = d3d.to_measurement_set(st)                  # meta carries the directions and the signed F0
+extra = d3d.kinetic_inputs('d147131.h5', 2.5, max_gap_s=0.04, time_window=0.02)   # profiles, beam powers
+sources, _ = d3d.transport_code_sources(d3d.node_records('d147131.h5'), '<transport tree>', 2.5, rho, 0.04)
+```
+`F0` comes from the run's `BCENTR x RZERO` at `t` (or `BTOR x RCENTR` of a k-file); the measurement set declares the
+discharge's current and field directions with it. The profiles keep the server's units and coordinate; assembling
+them for the fit (`kinetic.kinetics.assemble_kinetic_inputs`) and the transport-code grid `rho` are the caller's.
+
+### Optional checks
+Checks return a report and steer nothing; no fetch or fit needs them. `d3d.time_coverage(file, t)` says whether each
+fetched item covers `t`. `d3d.thomson_check(file, t, window_s=..., coordinate_of=f, max_gap_s=...)` counts the
+Thomson points near `t` and, with a map `f(R, Z)` onto the profile fit's coordinate, gives the normalized differences
+between the Thomson points and the fitted profiles.
+
+### Common failures
+| Message | Meaning and what to do |
+|---------|------------------------|
+| `fetch step 'check_master' failed ... master connection is not open` | `require_existing_connection=True` and your master connection is closed: open it yourself, then call again |
+| `fetch step 'pull' failed (return code 255)` | ssh could not connect, or the connection dropped: check `ssh <host>` yourself; what was stored is kept, call again |
+| `fetch step 'pull' failed (return code 1) -- ...` | the pull itself failed on the login host (Python or MDSplus not found, data server unreachable): check `setup`, `python`, `server` |
+| `... timed out after N s` | a command ran longer than its timeout (`Connection.timeout_s` for the pull) |
+| `required item 'magnetics' ... is not available from tree ...` | the EFIT tree has no run for this discharge, or the name is wrong; the message names a missing node and the server's error |
+| `holds discharge A, not B` | the file belongs to another discharge: one file per discharge |
+| `t = ... is not a stored EFIT (MTIME) time` | choose one of the stored times listed |
+| `MSE is not in the discharge file` | fetch it with `mse=True` (only that is fetched) |
+| `the EFIT run's stored arrays do not state ...` | pass `time_window` and `flux_storage` (or use `kfile=True`) |
+| `... the time axis cannot be decided` | an array whose two axes both have the length of the time base: refused rather than guessed |
 
 ## Known limits
 - **Single slice only.** `run(..., mode='slice')` is the only mode.
