@@ -100,7 +100,7 @@ class FakeMDSplus:
 class FakeLoginHost:
     '''An ``execute`` for ``run_fetch`` that plays the login host on the local file system: the pull runs the real
     remote script with :class:`FakeMDSplus`; ``cat`` copies a local file (``files`` maps remote paths to text for
-    k-files); ``rm -f`` removes it.  ``fail`` = ``{(step number, ...): return code}``; ``timeout_at``: step numbers
+    k-files) and, when followed by ``&& rm -f``, removes it; the control-socket check succeeds.  ``fail`` = ``{(step number, ...): return code}``; ``timeout_at``: step numbers
     that time out.  ``calls`` records ``(step kind, argv)``.'''
 
     def __init__(self, mds, files=None, fail=None, timeout_at=()):
@@ -138,7 +138,8 @@ class FakeLoginHost:
                     sys.modules["MDSplus"] = saved_mod
             return 0
         if kind == "cat":
-            src = shlex.split(cmd)[2]
+            words = shlex.split(cmd)
+            src = words[2]
             if src in self.files:
                 with open(stdout, "w") as fh:
                     fh.write(self.files[src])
@@ -147,10 +148,7 @@ class FakeLoginHost:
                 return 1
             with open(src, "rb") as fi, open(stdout, "wb") as fo:
                 fo.write(fi.read())
-            return 0
-        if kind == "rm":
-            p = shlex.split(cmd)[3]
-            if os.path.isfile(p):
-                os.remove(p)
+            if words[3:5] == ["&&", "rm"]:              # the copy back also removes the remote file
+                os.remove(words[7])
             return 0
         return 0

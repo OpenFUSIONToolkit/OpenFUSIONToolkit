@@ -11,7 +11,7 @@ Layout (every group and dataset name below is fixed; ``<tree>`` is the tree name
 |------|-------|
 | ``/meta`` | attributes ``format``, ``format_version``, ``discharge``, ``created_utc``, ``oft_version``, ``conventions``, ``units_policy``; ``status_json``: per item and source, the status (:data:`STATUSES`) with the reason, the missing nodes and the request that set it |
 | ``/meta/requests/<NNN>`` | ``request_json``: the exact request of one fetch call (options, node lists, commands, outcome) |
-| ``/device`` | the machine description used (:func:`store_device`): sensor and coil tables, source file name and SHA-256 |
+| ``/device`` | the machine description used: sensor and coil tables (:func:`store_device`), or the user's ``mhdin.dat`` as stored bytes (:func:`store_device_file`); source file name and SHA-256 |
 | ``/efit/<tree>/measurements/<NODE>`` | the EFIT run's measurement block: magnetics, coil currents, Ip, diamagnetic flux, ``MTIME`` |
 | ``/efit/<tree>/geqdsk/<NODE>`` | ``BCENTR``, ``RZERO``, ``GTIME`` of the same run (the signed vacuum field for ``F0``) |
 | ``/efit/<tree>/mse/<NODE>`` | the EFIT run's MSE arrays and chord geometry (opt-in) |
@@ -26,23 +26,28 @@ A node is a group with datasets ``data`` and, when the server gave them, ``dim0`
 ``tree``, ``expression`` (the exact node expression), ``item``, ``status`` (``fetched`` or ``not available``),
 ``reason`` (the server's error when not available), ``units``, ``dim0_units``, ``dim1_units`` (as the server
 states them; empty when it states none), ``reader_units`` (what this module's readers take the values to be, for
-the nodes they read), ``request`` and ``fetched_utc``.  Values are stored exactly as the server returned them: no
-unit conversion, sign change or time selection happens when a file is written.
+the nodes they read), ``request``, ``fetched_utc`` and ``data_sha256`` (a checksum of the node's arrays, checked
+on every read: a node changed after it was written is refused).  Values are stored exactly as the server returned
+them: no unit conversion, sign change or time selection happens when a file is written.  Every change to a file is
+made on a copy that replaces it only when complete (:func:`writing`), so a fetch that stops part-way never leaves a
+damaged file.
 
 :func:`read_shot_file` returns the file as a plain nested dictionary (a node becomes ``{"data": ..., "dim0": ...,
 "units": ..., ...}``; JSON attributes are decoded); :func:`describe_shot_file` lists what a file holds.
 '''
+import contextlib
 import datetime
 import hashlib
 import json
 import os
 import re
+import shutil
 
 import numpy as np
 
 #: Format name and version written to ``/meta``.
 FILE_FORMAT = "OpenFUSIONToolkit DIII-D discharge file"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 #: What can be fetched; ``magnetics`` is required, the others are opt-in.
 ITEMS = ("magnetics", "mse", "kfiles", "thomson", "profiles", "beams", "transport_code", "extra")
 #: Status of an item: ``fetched`` (every node the item needs is stored), ``not available`` (fetched, but the
@@ -84,16 +89,14 @@ def _jdump(obj):
     return json.dumps(obj, sort_keys=True, default=lambda o: o.tolist() if isinstance(o, np.ndarray) else str(o))
 
 
-def open_shot_file(path, discharge, conventions=None):
-    '''Open (create when absent) the discharge file ``path`` for writing; refuse a file of another discharge or
-    format.  Returns an open ``h5py.File`` (the caller closes it).'''
+def _open(target, discharge, conventions, shown):
     h5py = _h5py()
     discharge = int(discharge)
-    exists = os.path.isfile(path)
-    h5 = h5py.File(path, "a")
+    exists = os.path.isfile(target)
+    h5 = h5py.File(target, "a")
     try:
         if exists:
-            check_meta(h5, path, discharge)
+            check_meta(h5, shown, discharge)
         else:
             meta = h5.create_group("meta")
             meta.attrs.update(format=FILE_FORMAT, format_version=FORMAT_VERSION, discharge=discharge,
@@ -104,6 +107,36 @@ def open_shot_file(path, discharge, conventions=None):
         h5.close()
         raise
     return h5
+
+
+@contextlib.contextmanager
+def writing(path, discharge, conventions=None):
+    '''Open the discharge file ``path`` for changes (create it when absent); refuse a file of another discharge or
+    format.  Crash-safe: the changes are made on a copy beside the file (``<path>.writing-<process id>``), which
+    replaces the file (``os.replace``) only after it was written, flushed and closed; when anything fails or the
+    process stops before that, the file stays as it was (a copy left by a stopped process can be deleted).'''
+    path = str(path)
+    tmp = f"{path}.writing-{os.getpid()}"
+    if os.path.isfile(path):
+        shutil.copyfile(path, tmp)
+    elif os.path.exists(tmp):
+        os.remove(tmp)
+    try:
+        h5 = _open(tmp, discharge, conventions, path)
+    except Exception:
+        os.remove(tmp)
+        raise
+    try:
+        yield h5
+        h5.flush()
+    except BaseException:
+        h5.close()
+        os.remove(tmp)
+        raise
+    h5.close()
+    with open(tmp, "rb") as fh:
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
 
 
 def check_meta(h5, path, discharge):
@@ -174,11 +207,11 @@ def write_node(h5, path, rec, *, tree, expression, item, request, reader_units=N
                        dim1_units="")
         return g
     g.attrs.update(status="fetched", reason="")
-    for k in ("data", "dim0", "dim1"):
-        if k in rec:
-            v = np.asarray(rec[k])
-            g.create_dataset(k, data=v.astype(object) if v.dtype.kind == "U" else v,
-                             dtype=_h5py().string_dtype() if v.dtype.kind == "U" else None)
+    values = {k: np.asarray(rec[k]) for k in ("data", "dim0", "dim1") if k in rec}
+    for k, v in values.items():
+        g.create_dataset(k, data=v.astype(object) if v.dtype.kind == "U" else v,
+                         dtype=_h5py().string_dtype() if v.dtype.kind == "U" else None)
+    g.attrs["data_sha256"] = _digest(values)
     for k in ("units", "dim0_units", "dim1_units"):
         g.attrs[k] = str(rec.get(k, "")).strip()
     return g
@@ -187,8 +220,7 @@ def write_node(h5, path, rec, *, tree, expression, item, request, reader_units=N
 def store_device(path, device, discharge):
     '''Write the machine description ``device`` (:class:`.device.Device`) to ``/device`` of the discharge file
     (replacing one stored before).'''
-    h5 = open_shot_file(path, discharge)
-    try:
+    with writing(path, discharge) as h5:
         if "device" in h5:
             del h5["device"]
         g = h5.create_group("device")
@@ -201,18 +233,44 @@ def store_device(path, device, discharge):
                     sub.create_dataset(k, data=np.asarray(v, dtype=object), dtype=_h5py().string_dtype())
                 else:
                     sub.create_dataset(k, data=np.asarray(v, dtype=float))
-    finally:
-        h5.close()
+
+
+def store_device_file(path, mhdin, discharge):
+    '''Write the user's EFIT machine description file ``mhdin`` to ``/device`` of the discharge file as it is (its
+    bytes, name and SHA-256), replacing one stored before.  It is read when the tables are built
+    (:func:`load_device`, with :func:`.device.device_from_mhdin` and its default coil names), so storing it needs
+    nothing but ``h5py``.'''
+    with open(mhdin, "rb") as fh:
+        raw = fh.read()
+    with writing(path, discharge) as h5:
+        if "device" in h5:
+            del h5["device"]
+        g = h5.create_group("device")
+        g.create_dataset("mhdin", data=np.frombuffer(raw, dtype=np.uint8))
+        g.attrs.update(source_json=_jdump({"file": os.path.basename(str(mhdin)),
+                                           "sha256": hashlib.sha256(raw).hexdigest()}))
 
 
 def load_device(data):
-    '''The :class:`.device.Device` stored in a discharge file (path or :func:`read_shot_file` dictionary)'''
-    from .device import Device
+    '''The :class:`.device.Device` stored in a discharge file (path or :func:`read_shot_file` dictionary): its
+    tables, or its stored machine description file read with :func:`.device.device_from_mhdin`'''
+    from .device import Device, device_from_mhdin
     data = read_shot_file(data) if isinstance(data, (str, os.PathLike)) else data
     if "device" not in data:
         raise ValueError("the discharge file holds no machine description: pass device=... (device_from_mhdin) or "
                          "store one with store_device")
     d = data["device"]
+    if "mhdin" in d:
+        import tempfile
+        raw = np.asarray(d["mhdin"], dtype=np.uint8).tobytes()
+        if hashlib.sha256(raw).hexdigest() != d["source"]["sha256"]:
+            raise ValueError("the stored machine description does not match its SHA-256: the file was changed after "
+                             "it was written; store the description again (store_device_file)")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, _name(d["source"]["file"], "machine description file name"))
+            with open(p, "wb") as fh:
+                fh.write(raw)
+            return device_from_mhdin(p)
     parts = {}
     for part in ("flux_loops", "probes", "f_coils", "e_coils"):
         parts[part] = {k: ([str(x) for x in v] if k == "labels" else [float(x) for x in v])
@@ -235,8 +293,7 @@ def add_kfile(path, discharge, kfile, *, source, name=None, origin=None, request
     text = raw.decode("ascii", errors="strict")
     name = _name(name or os.path.basename(str(kfile)), "k-file name")
     time_s, reason = _kfile_time(kfile)
-    h5 = open_shot_file(path, discharge)
-    try:
+    with writing(path, discharge) as h5:
         p = f"efit/{_name(source, 'k-file source')}/kfiles/{name}"
         if p in h5:
             del h5[p]
@@ -246,8 +303,6 @@ def add_kfile(path, discharge, kfile, *, source, name=None, origin=None, request
                        expression=str(origin or os.path.abspath(str(kfile))), units="", dim0_units="", dim1_units="",
                        reader_units="k-file namelist text", sha256=hashlib.sha256(raw).hexdigest(),
                        time_s=np.nan if time_s is None else float(time_s), request=str(request), fetched_utc=_now())
-    finally:
-        h5.close()
     return p
 
 
@@ -288,11 +343,43 @@ def _value(ds):
     return v
 
 
+def _digest(values):
+    '''SHA-256 of a node's arrays (``data``, ``dim0``, ``dim1``): names, shapes and values (numbers as
+    little-endian float64, text as JSON)'''
+    h = hashlib.sha256()
+    for k in sorted(values):
+        v = np.asarray(values[k])
+        h.update(f"{k}{v.shape}".encode())
+        if v.dtype.kind in "OUS":
+            h.update(json.dumps([x.decode() if isinstance(x, bytes) else str(x) for x in v.ravel()]).encode())
+        else:
+            h.update(np.ascontiguousarray(v, dtype="<f8").tobytes())
+    return h.hexdigest()
+
+
+def _verify(node, where):
+    '''Refuse a fetched node whose values do not match the checksum stored when it was written'''
+    if node.get("status") != "fetched":
+        return
+    if node.get("item") == "kfiles":
+        ok = hashlib.sha256(str(node.get("data", "")).encode("ascii", errors="replace")).hexdigest() == node.get(
+            "sha256")
+    else:
+        ok = "data_sha256" in node and _digest({k: node[k] for k in ("data", "dim0", "dim1") if k in node}) == \
+            node["data_sha256"]
+    if not ok:
+        raise ValueError(f"{where}: the stored values do not match the checksum written with them: the file was "
+                         "changed after it was written; refused (fetch the node again with refetch=True, or restore "
+                         "the file)")
+
+
 def _group(g):
     h5py = _h5py()
     out = _attrs(g)
     for k, v in g.items():
         out[k] = _group(v) if isinstance(v, h5py.Group) else _value(v)
+    if out.get("kind") == "node":
+        _verify(out, f"{g.file.filename}: node {g.name}")
     return out
 
 
@@ -305,6 +392,9 @@ def read_shot_file(path):
         meta = h5.get("meta")
         if meta is None or meta.attrs.get("format") != FILE_FORMAT:
             raise ValueError(f"{path} is not a {FILE_FORMAT}")
+        if int(meta.attrs["format_version"]) != FORMAT_VERSION:
+            raise ValueError(f"{path} has format version {int(meta.attrs['format_version'])}; this module reads "
+                             f"version {FORMAT_VERSION}: fetch it again into a new file")
         out = _group(h5)
     out["path"] = os.path.abspath(str(path))
     return out

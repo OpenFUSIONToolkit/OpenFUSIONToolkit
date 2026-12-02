@@ -538,7 +538,14 @@ EFIT_GROUP_NODES = {
     "diamagnetic_flux": ("DIAMAG", "SIGDIA", "FWTDIA", "CDFLUX", "CHIDFLUX"),
     "mse": ("TANGAM", "SIGGAM", "FWTGAM", "CMGAM", "CHIGAM"),
 }
-#: MSE geometry nodes of an EFIT run.
+#: The nodes of each group that a fit needs from an EFIT run's stored arrays: the measured values and their fit
+#: weights (``ip``: the measured current only; an EFIT run need not store its weight ``FWTPASMA``).  The stored
+#: uncertainties, chi-squared values and computed signals are optional: a group whose stored uncertainty is absent
+#: needs another uncertainty source (:func:`.fit_inputs.slice_tables`).
+EFIT_REQUIRED_NODES = {"flux_loop": ("SILOPT", "FWTSI"), "bpol_probe": ("EXPMPI", "FWTMP2"),
+                       "f_coil": ("FCCURT", "FWTFC"), "e_coil": ("ECCURT", "FWTEC"), "ip": ("PLASMA",),
+                       "diamagnetic_flux": ("DIAMAG", "FWTDIA"), "mse": ("TANGAM", "FWTGAM")}
+#: MSE geometry nodes of an EFIT run (``A5GAM`` .. ``A7GAM`` may be absent: taken as 0, and recorded).
 MSE_GEOMETRY_NODES = ("RRGAM", "ZZGAM", "A1GAM", "A2GAM", "A3GAM", "A4GAM", "A5GAM", "A6GAM", "A7GAM")
 #: The units :func:`efit_array_tables` takes each EFIT node to be in (written to the discharge file as
 #: ``reader_units``).  ``MTIME`` [ms]: OMAS ``_common.py``; ``PSIREF`` the reference flux of relative storage;
@@ -575,7 +582,9 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
     (the arrays carry no ``IECURR``, so no coil is ``"held"``)
     A channel is valid when its weight is positive and its sigma finite and above :data:`EFIT_SIGMA_FLOOR` (EFIT's
     zero-weight threshold).  Coil currents are
-    ``FCCURT / TURNFC`` (ampere-turns to per turn, as ``BRSP``) and ``ECCURT`` as stored.
+    ``FCCURT / TURNFC`` (ampere-turns to per turn, as ``BRSP``) and ``ECCURT`` as stored.  The computed signals and
+    chi-squared values (``CSILOP``, ``SAISIL``, ...) are only recorded (``meta["efit_fitted"]``, ``meta["efit_chi2"]``):
+    when absent they are recorded as NaN and named in ``meta["not_stored"]``.
     '''
     A = {str(k).upper(): np.asarray(v, dtype=float) for k, v in arrays.items()}
     if "MTIME" not in A:
@@ -598,7 +607,10 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
         return a[:n]
 
     def build(name, keys_list, labels, geometry, scale=1.0, coil_rule=None):
-        val, sig, wt, fit, chi = (np.concatenate([get(k[i], m) for k, m in keys_list]) for i in range(5))
+        val, sig, wt = (np.concatenate([get(k[i], m) for k, m in keys_list]) for i in range(3))
+        absent = [k[i] for k, _ in keys_list for i in (3, 4) if k[i] not in A]
+        fit, chi = (np.concatenate([get(k[i], m) if k[i] in A else np.full(m, np.nan) for k, m in keys_list])
+                    for i in (3, 4))
         val, sig, fit = val * scale, sig * np.abs(scale), fit * scale
         good = np.isfinite(val) & np.isfinite(sig) & (sig > EFIT_SIGMA_FLOOR * np.abs(scale))
         sig = np.where(good, sig, np.nan)
@@ -608,7 +620,7 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
             valid, weight = good & (wt > 0), wt
         return ChannelTable(group=name, labels=list(labels), measured=val, sigma=sig, weight=weight, valid=valid,
                             geometry=geometry, meta={"sigma_rule": "EFIT's stored sigma", "efit_fit_weight": wt,
-                                                     "efit_fitted": fit, "efit_chi2": chi,
+                                                     "efit_fitted": fit, "efit_chi2": chi, "not_stored": absent,
                                                      "sigma_model_id": "efit_stored"})
 
     out = SliceTables(time=float(np.atleast_1d(A["MTIME"])[0]) * 1e-3, time_window=float(time_window), tables={},
@@ -660,7 +672,8 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
                       {"r": get("RRGAM", n), "z": get("ZZGAM", n),
                        "coefficients": efit_to_imas_coefficients(*[co[i] for i in range(1, 8)])})
             t.valid &= np.abs(t.measured) > 1e-8
-            t.meta.update(quantity="tan", er_corrected=bool(er_corrected))
+            t.meta.update(quantity="tan", er_corrected=bool(er_corrected),
+                          coefficients_absent_taken_as_0=[f"A{i}GAM" for i in (5, 6, 7) if co[i] is None])
             out.tables[g] = t
         else:
             raise ValueError(f"unknown group {g!r}")

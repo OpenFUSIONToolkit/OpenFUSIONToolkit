@@ -406,6 +406,14 @@ def test_efit_array_tables(device):
     assert list(st.tables["mse"].valid) == [True, False]
     ab = d3d.efit_array_tables(_arrays(), device, time_window=0.02, flux_storage="absolute", groups=["flux_loop"])
     assert ab.tables["flux_loop"].meta["absolute_offset"] == 0.0
+    # computed signals and chi-squared values are records only: when absent they are NaN and named, nothing else changes
+    part = {k: v for k, v in _arrays().items() if k not in ("CSILOP", "SAISIL")}
+    fl2 = d3d.efit_array_tables(part, device, time_window=0.02, flux_storage="absolute",
+                                groups=["flux_loop"]).tables["flux_loop"]
+    assert fl2.meta["not_stored"] == ["CSILOP", "SAISIL"] and np.isnan(fl2.meta["efit_chi2"]).all()
+    for f in ("measured", "sigma", "weight", "valid"):
+        assert np.array_equal(getattr(fl2, f), getattr(ab.tables["flux_loop"], f), equal_nan=True)
+    assert ab.tables["flux_loop"].meta["not_stored"] == []
     with pytest.raises(ValueError, match="flux_storage"):
         d3d.efit_array_tables(_arrays(), device, time_window=0.02, flux_storage=None)
     with pytest.raises(ValueError, match="MTIME"):
@@ -455,7 +463,11 @@ def test_measurement_set_passes_the_fit_checks(tmp_path, device):
 
 
 # ------------------------------------------------------------------------------------------------ fetch and cache
-FETCH = dict(host="userhost", scratch_dir="/scratch/me/pull", server="dataserver", setup=[["module", "load", "x"]])
+FETCH = dict(host="userhost", scratch_dir="/scratch/me/pull", server="dataserver", setup=[["module", "load", "x"]],
+             control_path="/my sock/cm")
+CHECK = ["ssh", "-S", "/my sock/cm", "-O", "check", "--", "userhost"]
+OPTS = ["ssh", "-S", "/my sock/cm", "-o", "ControlMaster=no", "-o", "ProxyCommand=false", "-o",
+        "CanonicalizeHostname=no", "-o", "BatchMode=yes", "--", "userhost"]
 
 
 def _no_process(monkeypatch):
@@ -473,53 +485,57 @@ def test_compose_fetch_argument_vectors(tmp_path, monkeypatch):
     assert re.fullmatch(r"/scratch/me/pull/d3d_12345_[0-9a-f]{16}\.npz", remote)
     assert plan.result == os.path.join(str(tmp_path), os.path.basename(remote))
     assert d3d.compose_fetch(12345, spec[:-1], local_dir=str(tmp_path), **FETCH).remote_file != remote
-    assert [s[0] for s in plan.steps] == ["pull", "fetch_result", "cleanup"]
-    pull = plan.steps[0][1]
-    assert pull[:5] == ["ssh", "-o", "BatchMode=yes", "--", "userhost"] and len(pull) == 6
-    outer = shlex.split(pull[5])
+    assert [s[0] for s in plan.steps] == ["check_master", "pull", "check_master", "fetch_result"]
+    pull = plan.steps[1][1]
+    assert pull[:-1] == OPTS and len(pull) == len(OPTS) + 1
+    outer = shlex.split(pull[-1])
     assert outer[:3] == ["bash", "-l", "-c"] and len(outer) == 4
     words = shlex.split(outer[3])
     assert words[:4] == ["mkdir", "-p", "--", "/scratch/me/pull"] and words[4:8] == ["&&", "module", "load", "x"]
     assert words[8:11] == ["&&", "python3", "-c"] and words[12:] == ["dataserver", json.dumps(spec), remote, "12345"]
-    assert plan.steps[1] == ("fetch_result", ["ssh", "-o", "BatchMode=yes", "--", "userhost", f"cat -- {remote}"],
-                             900, plan.result)
-    assert plan.steps[2][1] == ["ssh", "-o", "BatchMode=yes", "--", "userhost", f"rm -f -- {remote}"]
+    # one copy back that also removes the remote file
+    assert plan.steps[3] == ("fetch_result", OPTS + [f"cat -- {remote} && rm -f -- {remote}"], 900, plan.result)
     compile(words[11], "<remote pull>", "exec")                     # the remote script compiles (never run here)
 
 
 def test_compose_fetch_existing_connection_only(tmp_path, monkeypatch):
     _no_process(monkeypatch)
     spec = [("T", "\\T::TOP.MEASUREMENTS.SILOPT")]
-    plan = d3d.compose_fetch(7, spec, local_dir=str(tmp_path), require_existing_connection=True,
-                             control_path="/my sock/cm", **FETCH)
-    assert [s[0] for s in plan.steps] == ["check_master", "pull", "check_master", "fetch_result", "check_master",
-                                          "cleanup"]
-    check = ["ssh", "-S", "/my sock/cm", "-O", "check", "--", "userhost"]
-    opts = ["ssh", "-S", "/my sock/cm", "-o", "ControlMaster=no", "-o", "ProxyCommand=false", "-o",
-            "CanonicalizeHostname=no", "-o", "BatchMode=yes", "--", "userhost"]
+    plan = d3d.compose_fetch(7, spec, local_dir=str(tmp_path), **FETCH)
+    assert plan.mode == "existing connection only"
+    # the control socket is checked before every remote command; no remote command can open a connection
     for i, (name, argv, _, _) in enumerate(plan.steps):
-        assert (argv == check) if i % 2 == 0 else (argv[:-1] == opts), name
-    with pytest.raises(ValueError, match="control_path is required"):
-        d3d.compose_fetch(7, spec, local_dir=str(tmp_path), require_existing_connection=True, **FETCH)
-    with pytest.raises(ValueError, match="only with require_existing_connection"):
-        d3d.compose_fetch(7, spec, local_dir=str(tmp_path), control_path="/s", **FETCH)
+        assert (argv == CHECK) if i % 2 == 0 else (argv[:-1] == OPTS), name
+    plain = dict(FETCH, control_path=None)
+    with pytest.raises(ValueError, match="no control_path: the fetch uses only an ssh connection you opened"):
+        d3d.compose_fetch(7, spec, local_dir=str(tmp_path), **plain)
+    # the opt-out is explicit and named; it takes no control socket
+    new = d3d.compose_fetch(7, spec, local_dir=str(tmp_path), allow_new_login=True, **plain)
+    assert [s[0] for s in new.steps] == ["pull", "fetch_result"] and new.mode.startswith("may open new connections")
+    assert all(s[1][:5] == ["ssh", "-o", "BatchMode=yes", "--", "userhost"] for s in new.steps)
+    with pytest.raises(ValueError, match="not used with allow_new_login"):
+        d3d.compose_fetch(7, spec, local_dir=str(tmp_path), allow_new_login=True, **FETCH)
+    with pytest.raises(ValueError, match="no control_path"):
+        d3d.Connection(host="h", server="s", scratch_dir="/x")
 
 
 def test_compose_fetch_hostile_inputs(tmp_path, monkeypatch):
     _no_process(monkeypatch)
     spec = [("T'; rm -rf ~ ;'", "\\T::TOP.A \"quoted\" ; x")]
-    hostile = dict(scratch_dir="/scr atch/it's; here/-dir", server="srv; touch x", setup=[["-n", "a b", "'c'"]])
+    hostile = dict(scratch_dir="/scr atch/it's; here/-dir", server="srv; touch x", setup=[["-n", "a b", "'c'"]],
+                   control_path="/s")
     plan = d3d.compose_fetch(1, spec, host="h", local_dir=str(tmp_path), **hostile)
-    words = shlex.split(shlex.split(plan.steps[0][1][-1])[3])
+    words = shlex.split(shlex.split(plan.steps[1][1][-1])[3])
     # every user string comes back as exactly one word
     assert words[3] == "/scr atch/it's; here/-dir" and words[5:8] == ["-n", "a b", "'c'"]
     assert words[12] == "srv; touch x" and json.loads(words[13]) == [list(s) for s in spec]
-    assert shlex.split(plan.steps[1][1][-1]) == ["cat", "--", plan.remote_file]
+    assert shlex.split(plan.steps[3][1][-1]) == ["cat", "--", plan.remote_file, "&&", "rm", "-f", "--",
+                                                 plan.remote_file]
     assert plan.remote_file.startswith("/scr atch/it's; here/-dir/")
     for bad, match in ((dict(host="-oProxyCommand=x"), "host"), (dict(host="a b"), "host"),
                        (dict(scratch_dir="scratch"), "absolute"), (dict(scratch_dir="/a/../b"), "absolute"),
                        (dict(server="a\nb"), "control character"), (dict(setup="module load x"), "setup"),
-                       (dict(server=""), "server is required")):
+                       (dict(server=""), "server is required"), (dict(control_path="a\nb"), "control character")):
         with pytest.raises(ValueError, match=match):
             d3d.compose_fetch(1, spec, local_dir=str(tmp_path), **dict(dict(FETCH, host="h"), **bad))
 
@@ -532,8 +548,7 @@ def _pulled_file(path):
 def test_run_fetch_stops_at_first_failure(tmp_path, monkeypatch):
     _no_process(monkeypatch)
     spec = [("T", "\\T::TOP.MEASUREMENTS.SILOPT")]
-    mux = d3d.compose_fetch(7, spec, local_dir=str(tmp_path), require_existing_connection=True, control_path="/s",
-                            **FETCH)
+    mux = d3d.compose_fetch(7, spec, local_dir=str(tmp_path), **FETCH)
     calls = []
 
     def fake(fail_at):
@@ -547,7 +562,7 @@ def test_run_fetch_stops_at_first_failure(tmp_path, monkeypatch):
             return 0
         return run
 
-    with pytest.raises(d3d.FetchError, match="master connection is not open"):
+    with pytest.raises(d3d.FetchError, match="connection you opened is not open.*open it first.*no new connection"):
         d3d.run_fetch(mux, fake(1))
     assert len(calls) == 1
     calls.clear()
@@ -562,7 +577,7 @@ def test_run_fetch_stops_at_first_failure(tmp_path, monkeypatch):
         d3d.run_fetch(mux, None)
     calls.clear()
     path = d3d.run_fetch(mux, fake(0))
-    assert len(calls) == 6 and calls[-1][-1].startswith("rm -f ")
+    assert len(calls) == 4 and calls[-1][-1].startswith("cat ") and " && rm -f -- " in calls[-1][-1]
     pulled = d3d.load_pull(path)
     assert pulled[("T", "x")]["units"] == "V" and pulled[("T", "x")]["dim0_units"] == "s"
     assert "error" in pulled[("T", "y")]

@@ -21,23 +21,30 @@ and the choice of what to fetch, and writes everything fetched into one HDF5 fil
 | ``transport_code`` | ``transport_tree=`` | off | :data:`TRANSPORT_CODE_POINTS` |
 | ``extra`` | ``extra=[(tree, expression)]`` | none | as given |
 
-A node is either required by its item or optional.  The ``magnetics`` item is required: when one of its required
-nodes is not available, the fetch stores what it got and then raises :class:`FetchError` naming the nodes.  Any other
-item that the server cannot deliver is recorded as ``not available`` with the server's reason, and the fetch goes on.
+A node is either required by its item or optional; what is required is decided by what a fit needs (the measured
+values, their fit weights, the time base, the coil currents and the plasma current), not by what a complete tree would
+hold.  An optional node the server cannot deliver (a stored uncertainty, a chi-squared value, a computed signal, ...)
+is recorded as ``not available`` with the server's reason.  The ``magnetics`` item is required: when one of its
+required nodes is not available, the fetch stores what it got and then raises :class:`FetchError` naming the nodes.
+Any other item that the server cannot deliver is recorded as ``not available``, and the fetch goes on.
 
-Each item is pulled by its own commands (:func:`compose_fetch`: a pull on the login host, a copy back, a cleanup),
-so a fetch that stops part-way keeps what was stored; calling again fetches only what the file does not hold yet
-(``refetch=True`` fetches again).  A fetch stops at the first failed command and never retries; a command that runs
-longer than its timeout fails.  ``dry_run=True`` returns every command that would run and runs none.
+Everything a call still needs is pulled by one remote pull and one copy back (:func:`compose_fetch`), each k-file
+by one copy; the pulled nodes are written to the file item by item, so a fetch that stops part-way keeps what was
+stored, and calling again fetches only what the file does not hold yet (``refetch=True`` fetches again).  A call
+that finds everything in the file runs no remote command at all.  A fetch stops at the first failed command and
+never retries; a command that runs longer than its timeout fails.  ``dry_run=True`` returns the connection mode and
+every command that would run, and runs none.
 
-What the commands do to the network: by default every remote command is an ordinary ``ssh`` call with the user's
-ssh configuration (``BatchMode=yes``: no password prompt), so it MAY open a new connection and authenticate with the
-user's keys or agent.  With ``require_existing_connection=True`` every remote command is preceded by ``ssh -O
-check`` on the user's control socket and carries ``ControlMaster=no`` with ``ProxyCommand=false``: when the socket
-is gone, ssh runs ``false`` instead of connecting and the step fails locally (OpenSSH ``ssh_config(5)``).  Commands
-are argument vectors; the one remote command string is built from ``shlex.quote``-d words and needs a POSIX shell on
-the login host.  The only remote file written is the pulled file, inside the user-named scratch directory, removed
-after it is copied back.  Host names, user names, paths, discharge numbers and tree names are always arguments.
+What the commands do to the network: by default the fetch uses ONLY an ssh connection the user opened
+(:class:`Connection` ``control_path``).  Every remote command is preceded by ``ssh -O check`` on that control socket
+and carries ``ControlMaster=no``, ``ProxyCommand=false`` and ``BatchMode=yes``: when the socket is gone, the check
+fails and the fetch stops with one error saying how to open the connection; even without the check, ssh would run
+``false`` instead of connecting (OpenSSH ``ssh_config(5)``).  No command can open a connection, try to authenticate
+or prompt.  The opt-out ``allow_new_login=True`` (never selected implicitly) runs plain ``ssh`` calls with the
+user's ssh configuration, which may log in on their own (see :class:`Connection` for the risk).  Commands are argument
+vectors; the remote command strings are built from ``shlex.quote``-d words and need a POSIX shell on the login host.
+The only remote file written is the pulled file, inside the user-named scratch directory, removed when it is copied
+back.  Host names, user names, paths, discharge numbers and tree names are always arguments.
 '''
 import hashlib
 import json
@@ -52,21 +59,26 @@ from typing import Optional
 import numpy as np
 
 from . import shot_file as sf
-from .tables import EFIT_GROUP_NODES, EFIT_NODE_UNITS, MSE_GEOMETRY_NODES
+from .tables import EFIT_GROUP_NODES, EFIT_NODE_UNITS, EFIT_REQUIRED_NODES, MSE_GEOMETRY_NODES
 
 # =====================================================================================================
 # What can be fetched
 # =====================================================================================================
-#: EFIT measurement nodes of the ``magnetics`` item: required (the groups :func:`.tables.efit_array_tables` builds
-#: for a magnetics fit) and optional (``PSIREF``, needed only for relative loop storage; the diamagnetic flux).
-MAGNETICS_NODES = ("MTIME",) + tuple(n for g in ("flux_loop", "bpol_probe", "f_coil", "e_coil", "ip")
-                                     for n in EFIT_GROUP_NODES[g])
-MAGNETICS_OPTIONAL_NODES = ("PSIREF",) + EFIT_GROUP_NODES["diamagnetic_flux"]
+#: EFIT measurement nodes of the ``magnetics`` item.  Required: what a magnetics fit needs, the time base ``MTIME``
+#: and per group the measured values and their fit weights (:data:`.tables.EFIT_REQUIRED_NODES`; coil currents and
+#: Ip included).  Optional: the stored uncertainties, chi-squared values and computed signals, the Ip fit weight,
+#: ``PSIREF`` (needed only for relative loop storage) and the diamagnetic flux.
+_MAG_GROUPS = ("flux_loop", "bpol_probe", "f_coil", "e_coil", "ip")
+MAGNETICS_NODES = ("MTIME",) + tuple(n for g in _MAG_GROUPS for n in EFIT_REQUIRED_NODES[g])
+MAGNETICS_OPTIONAL_NODES = tuple(n for g in _MAG_GROUPS for n in EFIT_GROUP_NODES[g] if n not in
+                                 EFIT_REQUIRED_NODES[g]) + ("PSIREF",) + EFIT_GROUP_NODES["diamagnetic_flux"]
 #: The run's vacuum field and its radius, for the signed ``F0`` (optional; OMAS ``_efit.json`` g-file block).
 GEQDSK_NODES = ("BCENTR", "RZERO", "GTIME")
-#: EFIT MSE nodes of the ``mse`` item (``A5GAM`` .. ``A7GAM`` optional: the reader takes absent ones as 0).
-MSE_NODES = EFIT_GROUP_NODES["mse"] + MSE_GEOMETRY_NODES[:6]
-MSE_OPTIONAL_NODES = MSE_GEOMETRY_NODES[6:]
+#: EFIT MSE nodes of the ``mse`` item.  Required: the angles, their weights, the chord positions and ``A1GAM`` ..
+#: ``A4GAM``.  Optional: the stored uncertainty, chi-squared and computed angles, and ``A5GAM`` .. ``A7GAM`` (the
+#: reader takes absent ones as 0 and records it).
+MSE_NODES = EFIT_REQUIRED_NODES["mse"] + MSE_GEOMETRY_NODES[:6]
+MSE_OPTIONAL_NODES = tuple(n for n in EFIT_GROUP_NODES["mse"] if n not in MSE_NODES) + MSE_GEOMETRY_NODES[6:]
 #: Thomson quantities per system; OMAS ``d3d.py``, ``thomson_scattering_hardware`` (``.TS.<revision>.<system>``).
 THOMSON_QUANTITIES = ("DENSITY", "DENSITY_E", "TEMP", "TEMP_E", "TIME", "R", "Z")
 #: Profile-fit nodes of a profile-fit tree (tree name an argument); OMAS ``d3d.py`` core-profiles mapping.
@@ -213,35 +225,59 @@ class FetchPlan:
     mode: str
 
 
+#: What to do when no ssh connection of the user's is open (the text of the refusal).
+OPEN_A_CONNECTION = (
+    "the fetch uses only an ssh connection you opened yourself: open it first (for example ControlMaster auto, "
+    "ControlPath and ControlPersist in your ssh configuration, then 'ssh <host>' and log in yourself), and pass its "
+    "control socket as control_path='<socket path>'; nothing was retried and no new connection was attempted")
+_MODE = {False: "existing connection only", True: "may open new connections (allow_new_login=True)"}
+
+
 @dataclass
 class Connection:
-    '''How to reach the data: the user's login host and the data server as seen from it.  Nothing here has a
-    default host, user or path.
+    '''How to reach the data: the user's login host, the data server as seen from it, and the user's own open ssh
+    connection.  Nothing here has a default host, user or path.
 
     @param host The ssh destination: a host or an alias of the user's ssh configuration (no leading ``-``)
     @param server Data server as seen from the login host
     @param scratch_dir Absolute directory on the login host for the pulled file (created when absent; the only
     remote write)
+    @param control_path The control socket of the ssh connection the user opened (required unless
+    ``allow_new_login``).  Every remote command is preceded by ``ssh -O check`` on it and runs with
+    ``ControlMaster=no``, ``ProxyCommand=false`` and ``BatchMode=yes``: when the connection is closed the fetch stops
+    at once (:data:`OPEN_A_CONNECTION`), and no command can open a connection or try to authenticate
     @param setup Commands that prepare the user's Python with MDSplus on the login host, each an argument vector
     (e.g. ``[["module", "load", "<module>"]]``), run in a login bash before the pull
     @param python The Python on the login host
     @param timeout_s Timeout of one pull [s]
-    @param require_existing_connection Use only the user's open master connection (needs ``control_path``)
-    @param control_path The user's ssh control socket
+    @param allow_new_login Opt-out, never selected implicitly: plain ``ssh`` calls with the user's ssh configuration
+    (``BatchMode=yes``), which MAY open new connections and authenticate with the user's keys or agent.  Risk: a
+    login attempt that fails (an expired key, an agent without the key, a host that wants a second factor) counts
+    as a failed login, and facilities that count failed logins can block the user's address.
     '''
     host: str
     server: str
     scratch_dir: str
+    control_path: Optional[str] = None
     setup: list = field(default_factory=list)
     python: str = "python3"
     timeout_s: int = 3600
-    require_existing_connection: bool = False
-    control_path: Optional[str] = None
+    allow_new_login: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.allow_new_login, bool):
+            raise ValueError("allow_new_login must be True or False")
+        if not self.allow_new_login and not self.control_path:
+            raise ValueError("Connection: no control_path: " + OPEN_A_CONNECTION)
+
+    @property
+    def mode(self):
+        return _MODE[self.allow_new_login]
 
     def compose_kwargs(self):
         return dict(host=self.host, server=self.server, scratch_dir=self.scratch_dir, setup=self.setup,
-                    python=self.python, timeout_s=self.timeout_s,
-                    require_existing_connection=self.require_existing_connection, control_path=self.control_path)
+                    python=self.python, timeout_s=self.timeout_s, control_path=self.control_path,
+                    allow_new_login=self.allow_new_login)
 
 
 def _plain(name, s):
@@ -257,19 +293,21 @@ def _pull_key(discharge, spec):
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
-def _ssh(host, require_existing_connection, control_path):
+def _ssh(host, control_path, allow_new_login):
     '''``(remote(cmd) -> argv, check step or None)`` for one login host'''
     host = _plain("host", host)
     if host.startswith("-") or re.search(r"\s", host):
         raise ValueError("compose_fetch: host must not start with '-' or contain white space")
-    if require_existing_connection:
+    if not allow_new_login:
+        if not control_path:
+            raise ValueError("compose_fetch: no control_path: " + OPEN_A_CONNECTION)
         control_path = _plain("control_path", control_path)
         opts = ["-S", control_path, "-o", "ControlMaster=no", "-o", "ProxyCommand=false",
                 "-o", "CanonicalizeHostname=no", "-o", "BatchMode=yes"]
         check = ("check_master", ["ssh", "-S", control_path, "-O", "check", "--", host], 15, None)
     else:
         if control_path is not None:
-            raise ValueError("compose_fetch: control_path is used only with require_existing_connection=True")
+            raise ValueError("compose_fetch: control_path is not used with allow_new_login=True")
         opts, check = ["-o", "BatchMode=yes"], None
 
     def remote(cmd):
@@ -277,27 +315,28 @@ def _ssh(host, require_existing_connection, control_path):
     return remote, check
 
 
-def compose_fetch(discharge, spec, *, host, scratch_dir, server, local_dir, setup=(), python="python3",
-                  timeout_s=3600, require_existing_connection=False, control_path=None):
+def compose_fetch(discharge, spec, *, host, scratch_dir, server, local_dir, control_path=None, setup=(),
+                  python="python3", timeout_s=3600, allow_new_login=False):
     '''Commands that pull ``spec`` for one discharge on the user's login host (the arguments of
     :class:`Connection`, plus the node list and a local directory).
 
     @param discharge Discharge number (the caller's)
     @param spec Node list ``[(tree, expression)]``
     @param local_dir Local directory for the pulled file
-    @param require_existing_connection Use only the user's open master connection: ``ssh -O check`` on
-    ``control_path`` before EVERY remote command, and every remote command with ``ControlMaster=no`` and
-    ``ProxyCommand=false`` (when the socket is gone ssh fails locally instead of connecting); requires
-    ``control_path``.  False (default): plain ``ssh`` with the user's configuration, which may open a connection
-    and authenticate.
+    @param control_path The control socket of the user's open ssh connection: ``ssh -O check`` on it before EVERY
+    remote command, and every remote command with ``ControlMaster=no``, ``ProxyCommand=false`` and ``BatchMode=yes``
+    (when the socket is gone ssh fails locally instead of connecting; OpenSSH ``ssh_config(5)``).  Required unless
+    ``allow_new_login``.
+    @param allow_new_login Opt-out (default False): plain ``ssh`` with the user's configuration, which may open a
+    connection and authenticate (see :class:`Connection` for the risk)
 
-    Steps: ``pull`` (create the scratch directory, run the setup and the pull), ``fetch_result`` (``cat`` of the
-    remote file into the local one), ``cleanup`` (``rm -f`` of the remote file); with
-    ``require_existing_connection`` each is preceded by ``check_master``.  Every user-supplied string reaches the
-    remote shell as one ``shlex.quote``-d word.
+    Two remote commands: ``pull`` (create the scratch directory, run the setup and the pull) and ``fetch_result``
+    (``cat`` of the remote file into the local one, then ``rm -f`` of the remote file), each preceded by
+    ``check_master`` unless ``allow_new_login``.  Every user-supplied string reaches the remote shell as one
+    ``shlex.quote``-d word.
     '''
     discharge = int(discharge)
-    remote, check = _ssh(host, require_existing_connection, control_path)
+    remote, check = _ssh(host, control_path, allow_new_login)
     server, local_dir = _plain("server", server), _plain("local_dir", local_dir)
     scratch_dir, python = _plain("scratch_dir", scratch_dir), _plain("python", python)
     if not scratch_dir.startswith("/") or ".." in scratch_dir.split("/"):
@@ -311,21 +350,20 @@ def compose_fetch(discharge, spec, *, host, scratch_dir, server, local_dir, setu
         [[python, "-c", _REMOTE_PULL, server, json.dumps(spec), remote_file, str(discharge)]]
     pull_cmd = shlex.join(["bash", "-l", "-c", " && ".join(shlex.join(c) for c in pull)])
     result = os.path.join(local_dir, os.path.basename(remote_file))
-    steps = [("pull", remote(pull_cmd), int(timeout_s), None),
-             ("fetch_result", remote(shlex.join(["cat", "--", remote_file])), 900, result),
-             ("cleanup", remote(shlex.join(["rm", "-f", "--", remote_file])), 60, None)]
+    back = shlex.join(["cat", "--", remote_file]) + " && " + shlex.join(["rm", "-f", "--", remote_file])
+    steps = [("pull", remote(pull_cmd), int(timeout_s), None), ("fetch_result", remote(back), 900, result)]
     if check is not None:
         steps = [s for step in steps for s in (check, step)]
     return FetchPlan(discharge=discharge, spec=spec, steps=steps, result=result, remote_file=remote_file,
-                     mode="existing connection only" if require_existing_connection else "user's ssh configuration")
+                     mode=_MODE[bool(allow_new_login)])
 
 
-def compose_copy(discharge, remote_path, *, host, local_dir, require_existing_connection=False, control_path=None,
+def compose_copy(discharge, remote_path, *, host, local_dir, control_path=None, allow_new_login=False,
                  timeout_s=900):
     '''Commands that copy one file (a k-file) from the user's login host: ``cat`` of ``remote_path`` (absolute, no
-    ``..``) into ``local_dir`` (with ``check_master`` first under ``require_existing_connection``).  Nothing remote
-    is written.'''
-    remote, check = _ssh(host, require_existing_connection, control_path)
+    ``..``) into ``local_dir``, with ``check_master`` first unless ``allow_new_login``.  Nothing remote is
+    written.'''
+    remote, check = _ssh(host, control_path, allow_new_login)
     remote_path, local_dir = _plain("remote_path", remote_path), _plain("local_dir", local_dir)
     if not remote_path.startswith("/") or ".." in remote_path.split("/") or remote_path.endswith("/"):
         raise ValueError("compose_copy: remote_path must be an absolute file path without '..'")
@@ -334,8 +372,7 @@ def compose_copy(discharge, remote_path, *, host, local_dir, require_existing_co
     if check is not None:
         steps = [check] + steps
     return FetchPlan(discharge=int(discharge), spec=[("", remote_path)], steps=steps, result=result,
-                     remote_file=None,
-                     mode="existing connection only" if require_existing_connection else "user's ssh configuration")
+                     remote_file=None, mode=_MODE[bool(allow_new_login)])
 
 
 def run_command(argv, timeout, stdout=None):
@@ -373,14 +410,12 @@ def run_fetch(plan, execute):
         if rc != 0:
             hint = ""
             if name == "check_master":
-                hint = " -- the ssh master connection is not open: open it yourself, then call again"
+                hint = " -- the ssh connection you opened is not open (or not yours): " + OPEN_A_CONNECTION
             err = getattr(res, "stderr", None) if rc is not None else None
             if err:
                 hint += " -- " + (err.decode(errors="replace") if isinstance(err, bytes) else str(err)).strip()[-400:]
-            if pulled and name != "cleanup":
+            if pulled:
                 hint += f"; the remote file {plan.remote_file} may remain: remove it yourself"
-            elif pulled:
-                hint += f"; the remote file {plan.remote_file} was not removed: remove it yourself"
             raise FetchError(f"fetch step '{name}' failed ({what}){hint}; stopped, nothing retried", step=name,
                              returncode=rc)
         if name == "pull":
@@ -422,7 +457,7 @@ def fetch_discharge(discharge, path, connection, *, efit_tree, mse=False, thomso
 
     @param discharge Discharge number
     @param path The discharge file (HDF5, layout in :mod:`.shot_file`); one file per discharge
-    @param connection :class:`Connection` (login host, data server, scratch directory, ...)
+    @param connection :class:`Connection` (login host, data server, scratch directory, the user's open connection)
     @param efit_tree EFIT tree whose measurement block is fetched (the ``magnetics`` item, always required)
     @param mse Fetch the EFIT run's MSE arrays (opt-in; needed only for a fit with MSE)
     @param thomson_tree Fetch Thomson scattering from this tree (opt-in; for comparisons, :func:`.checks.thomson_check`)
@@ -433,55 +468,57 @@ def fetch_discharge(discharge, path, connection, *, efit_tree, mse=False, thomso
     @param kfiles Absolute paths of k-files on the login host to copy into the file (opt-in)
     @param kfile_source Name the k-files are stored under (default: ``efit_tree``)
     @param extra Further ``(tree, expression)`` nodes (opt-in)
-    @param device :class:`.device.Device` or the path of the user's ``mhdin.dat``: stored in the file so that the
-    file alone feeds :func:`.fit_inputs.slice_tables`
+    @param device :class:`.device.Device`, or the path of the user's ``mhdin.dat`` (stored as it is and read when the
+    tables are built, so fetching needs no compiled library): stored in the file so that the file alone feeds
+    :func:`.fit_inputs.slice_tables`
     @param times Slice times [s] to check the fetched time bases against (reported in ``coverage``; nothing refused)
     @param refetch Fetch again what the file already holds
-    @param dry_run Return what would be fetched and every command, run nothing and write nothing
+    @param dry_run Return what would be fetched, the connection mode and every command; run nothing, write nothing
     @param execute ``execute(argv, timeout=..., stdout=...)`` that runs one command (default :func:`run_command`)
-    @result Report ``{"discharge", "path", "dry_run", "items": {item: {"status", "source", "fetch", "in_file",
-    "commands", ...}}, "coverage"}``; with ``dry_run`` the status of an item to fetch is ``"would fetch"``
+    @result Report ``{"discharge", "path", "dry_run", "connection_mode", "commands", "items": {item: {"status",
+    "source", "fetch", "in_file", ...}}, "coverage"}``; with ``dry_run`` the status of an item to fetch is
+    ``"would fetch"``
 
-    The file is written after each item, so a fetch that fails part-way keeps what it stored and a second call
-    fetches only the rest.  :class:`FetchError` is raised when a command fails (connection, timeout, the pull) or
-    when the required ``magnetics`` item is not available; its message names the step or the nodes.
+    Every node still missing from the file, of every requested item, is pulled by ONE remote pull and ONE copy back
+    (:func:`compose_fetch`); each k-file by one copy.  When the file already holds everything requested, no remote
+    command runs at all.  The pulled nodes are written to the file item by item, each write crash-safe
+    (:func:`.shot_file.writing`), so a fetch that stops keeps what it stored and a second call fetches only the
+    rest.  :class:`FetchError` is raised when a command fails (the connection is closed, a timeout, the pull) or when
+    the required ``magnetics`` item is not available; its message names the step or the nodes.
     '''
     discharge = int(discharge)
     if not isinstance(connection, Connection):
-        raise ValueError("connection must be a Connection(host=..., server=..., scratch_dir=...)")
+        raise ValueError("connection must be a Connection(host=..., server=..., scratch_dir=..., control_path=...)")
     nodes = request_nodes(efit_tree=efit_tree, mse=mse, thomson_tree=thomson_tree, thomson_revision=thomson_revision,
                           thomson_systems=thomson_systems, profile_tree=profile_tree, beam_tree=beam_tree,
                           transport_tree=transport_tree, extra=extra)
     kfiles = [str(k) for k in kfiles]
     ksource = sf._name(kfile_source or efit_tree, "kfile_source")
-    if isinstance(device, (str, os.PathLike)):
-        from .device import device_from_mhdin
-        device = device_from_mhdin(device)
     path = str(path)
     local_dir = path + ".transfer"
     held = _held(path, discharge, nodes, kfiles, ksource)
     kw = connection.compose_kwargs()
-    report = {"discharge": discharge, "path": os.path.abspath(path), "dry_run": bool(dry_run), "items": {}}
-    plans = {}
+    report = {"discharge": discharge, "path": os.path.abspath(path), "dry_run": bool(dry_run),
+              "connection_mode": connection.mode, "commands": [], "items": {}}
+    todo = {}
     for item, ns in nodes.items():
-        todo = [n for n in ns if refetch or n.path not in held]
-        rec = {"source": ns[0].tree, "fetch": [n.expression for n in todo], "in_file": len(ns) - len(todo),
-               "required_nodes": [n.expression for n in ns if n.required]}
-        if todo:
-            plans[item] = (todo, compose_fetch(discharge, [(n.tree, n.expression) for n in todo],
-                                               local_dir=local_dir, **kw))
-            rec["commands"] = [s[1] for s in plans[item][1].steps]
-        rec["status"] = "would fetch" if (dry_run and todo) else ("in file" if not todo else None)
-        report["items"][item] = rec
+        todo[item] = [n for n in ns if refetch or n.path not in held]
+        report["items"][item] = {"source": ns[0].tree, "fetch": [n.expression for n in todo[item]],
+                                 "in_file": len(ns) - len(todo[item]),
+                                 "required_nodes": [n.expression for n in ns if n.required]}
+    pull_nodes = [n for item in nodes for n in todo[item]]
+    plan = compose_fetch(discharge, [(n.tree, n.expression) for n in pull_nodes], local_dir=local_dir, **kw) \
+        if pull_nodes else None
+    copies = []
     if kfiles:
-        todo = [k for k in kfiles if refetch or _kfile_path(ksource, k) not in held]
-        plans["kfiles"] = (todo, [compose_copy(discharge, k, host=kw["host"], local_dir=local_dir,
-                                               require_existing_connection=kw["require_existing_connection"],
-                                               control_path=kw["control_path"]) for k in todo])
-        report["items"]["kfiles"] = {"source": ksource, "fetch": todo, "in_file": len(kfiles) - len(todo),
-                                     "commands": [s[1] for p in plans["kfiles"][1] for s in p.steps],
-                                     "status": "would fetch" if (dry_run and todo) else
-                                     ("in file" if not todo else None)}
+        ktodo = [k for k in kfiles if refetch or _kfile_path(ksource, k) not in held]
+        copies = [compose_copy(discharge, k, host=kw["host"], local_dir=local_dir, control_path=kw["control_path"],
+                               allow_new_login=kw["allow_new_login"]) for k in ktodo]
+        todo["kfiles"] = ktodo
+        report["items"]["kfiles"] = {"source": ksource, "fetch": ktodo, "in_file": len(kfiles) - len(ktodo)}
+    report["commands"] = [s[1] for p in ([plan] if plan else []) + copies for s in p.steps]
+    for item, rec in report["items"].items():
+        rec["status"] = ("would fetch" if dry_run else None) if todo[item] else "in file"
     if dry_run:
         return report
     request = {"discharge": discharge, "options": dict(efit_tree=efit_tree, mse=bool(mse), thomson_tree=thomson_tree,
@@ -491,41 +528,48 @@ def fetch_discharge(discharge, path, connection, *, efit_tree, mse=False, thomso
                                                        transport_tree=transport_tree, kfiles=kfiles,
                                                        kfile_source=ksource, extra=[list(e) for e in extra],
                                                        refetch=bool(refetch), times=times),
-               "connection": {k: v for k, v in kw.items()}, "started_utc": sf._now(),
+               "connection": dict(kw, mode=connection.mode), "commands": report["commands"],
+               "started_utc": sf._now(),
                "items": {k: {kk: vv for kk, vv in v.items() if kk != "status"} for k, v in report["items"].items()}}
-    h5 = sf.open_shot_file(path, discharge, conventions=_CONVENTIONS)
-    try:
+    with sf.writing(path, discharge, conventions=_CONVENTIONS) as h5:
         req = sf.append_request(h5, request)
-    finally:
-        h5.close()
-    if device is not None:
+    if isinstance(device, (str, os.PathLike)):
+        sf.store_device_file(path, device, discharge)
+    elif device is not None:
         sf.store_device(path, device, discharge)
     order = [i for i in sf.ITEMS if i in report["items"]]
     try:
-        for k, item in enumerate(order):
-            rec = report["items"][item]
-            if item not in plans:
-                rec["status"] = _item_status(path, discharge, item, rec["source"])
-                continue
+        stage = "pull"
+        if plan is not None:
+            pulled_path = run_fetch(plan, execute)
             try:
-                if item == "kfiles":
-                    rec.update(_fetch_kfiles(path, discharge, plans[item][1], ksource, req, execute))
-                else:
-                    rec.update(_fetch_item(path, discharge, item, nodes[item], plans[item][1], req, execute))
-            except FetchError as e:
-                _set(path, discharge, item, rec["source"], "failed", str(e), req)
-                rec.update(status="failed", reason=str(e))
-                for later in order[k + 1:]:
-                    if later in plans:
-                        _set(path, discharge, later, report["items"][later]["source"], "not fetched",
-                             f"the fetch stopped when '{item}' failed", req)
-                        report["items"][later]["status"] = "not fetched"
-                _finish(path, discharge, req, "stopped", report)
-                raise FetchError(f"{e} -- discharge file {path}: what was stored is kept; call fetch_discharge "
-                                 "again to fetch the rest", step=e.step, returncode=e.returncode) from None
+                pulled = load_pull(pulled_path)
+                sha = _sha256(pulled_path)
+            finally:
+                os.remove(pulled_path)
+            for item in order:
+                if item != "kfiles" and todo[item]:
+                    report["items"][item].update(_write_item(path, discharge, item, nodes[item], pulled, sha, req))
+        stage = "kfiles"
+        if copies:
+            report["items"]["kfiles"].update(_fetch_kfiles(path, discharge, copies, ksource, req, execute))
+    except FetchError as e:
+        for item in order:
+            rec = report["items"][item]
+            if rec["status"] is None and todo[item]:
+                failed = item == "kfiles" or stage == "pull"
+                rec.update(status="failed" if failed else "not fetched", reason=str(e) if failed else
+                           f"the fetch stopped at '{e.step}'")
+                _set(path, discharge, item, rec["source"], rec["status"], rec["reason"], req)
+        _finish(path, discharge, req, "stopped", report)
+        raise FetchError(f"{e} -- discharge file {path}: what was stored is kept; call fetch_discharge "
+                         "again to fetch the rest", step=e.step, returncode=e.returncode) from None
     finally:
         if os.path.isdir(local_dir) and not os.listdir(local_dir):
             os.rmdir(local_dir)
+    for item in order:
+        if report["items"][item]["status"] == "in file":
+            report["items"][item]["status"] = _item_status(path, item, report["items"][item]["source"])
     report["coverage"] = {} if not times else {float(t): sf.time_coverage(path, float(t)) for t in times}
     mag = report["items"]["magnetics"]
     if mag["status"] != "fetched":
@@ -541,6 +585,8 @@ _CONVENTIONS = ("values as stored by the data server; this module's readers take
                 "EFIT's sign (COCOS 7), probe angles AMP2 in degrees counter-clockwise from +R, F-coil currents in "
                 "ampere-turns, E-coil currents, Ip and coil currents with the signs of the file, MTIME and GTIME in "
                 "ms (see reader_units of each node)")
+
+
 
 
 def _kfile_path(source, remote_path):
@@ -559,47 +605,30 @@ def _held(path, discharge, nodes, kfiles, ksource):
 
 
 def _set(path, discharge, item, source, status, reason, req, **extra):
-    h5 = sf.open_shot_file(path, discharge)
-    try:
+    with sf.writing(path, discharge) as h5:
         sf.set_status(h5, item, source, status=status, reason=reason, request=req, **extra)
-    finally:
-        h5.close()
 
 
 def _finish(path, discharge, req, outcome, report):
-    h5 = sf.open_shot_file(path, discharge)
-    try:
+    with sf.writing(path, discharge) as h5:
         sf.update_request(h5, req, outcome=outcome, finished_utc=sf._now(),
                           status={k: v.get("status") for k, v in report["items"].items()})
-    finally:
-        h5.close()
 
 
-def _item_status(path, discharge, item, source):
-    h5 = sf.open_shot_file(path, discharge)
-    try:
+def _item_status(path, item, source):
+    with sf._h5py().File(path, "r") as h5:
         return sf.status(h5).get(item, {}).get(source, {}).get("status", "fetched")
-    finally:
-        h5.close()
 
 
-def _fetch_item(path, discharge, item, all_nodes, plan, req, execute):
-    '''Run one item's pull, write its nodes, set its status from the nodes now in the file'''
-    pulled_path = run_fetch(plan, execute)
-    try:
-        pulled = load_pull(pulled_path)
-        sha = _sha256(pulled_path)
-    finally:
-        os.remove(pulled_path)
+def _write_item(path, discharge, item, all_nodes, pulled, sha, req):
+    '''Write one item's pulled nodes and set its status from the nodes now in the file (one crash-safe write)'''
     by_key = {(n.tree, n.expression): n for n in all_nodes}
-    h5 = sf.open_shot_file(path, discharge)
-    try:
+    with sf.writing(path, discharge) as h5:
         for key, rec in pulled.items():
             n = by_key.get(key)
-            if n is None:
-                raise FetchError(f"the pulled file holds a node that was not requested: {key}", step="result")
-            sf.write_node(h5, n.path, rec, tree=n.tree, expression=n.expression, item=item, request=req,
-                          reader_units=n.reader_units)
+            if n is not None:
+                sf.write_node(h5, n.path, rec, tree=n.tree, expression=n.expression, item=item, request=req,
+                              reader_units=n.reader_units)
         missing = [n for n in all_nodes if not sf.has_node(h5, n.path)]
         req_missing = [n for n in missing if n.required]
         why = {n.expression: str(h5[n.path].attrs.get("reason", "not pulled")) if n.path in h5 else "not pulled"
@@ -614,14 +643,12 @@ def _fetch_item(path, discharge, item, all_nodes, plan, req, execute):
         sf.set_status(h5, item, all_nodes[0].tree, status=st, reason=reason, request=req,
                       missing_required=[n.expression for n in req_missing],
                       missing_optional=[n.expression for n in missing if not n.required], transfer_sha256=sha)
-    finally:
-        h5.close()
     return {"status": st, "reason": reason, "missing": why}
 
 
 def _fetch_kfiles(path, discharge, plans, source, req, execute):
     '''Copy each k-file; a file the login host cannot read (the remote ``cat`` fails) is recorded as not
-    available; a failed connection (ssh return code 255, a timeout, a closed master) stops the fetch.'''
+    available; a failed connection (ssh return code 255, a timeout, a closed connection) stops the fetch.'''
     missing = {}
     for plan in plans:
         remote_path = plan.spec[0][1]
@@ -636,13 +663,10 @@ def _fetch_kfiles(path, discharge, plans, source, req, execute):
             sf.add_kfile(path, discharge, local, source=source, origin=remote_path, request=req)
         finally:
             os.remove(local)
-    h5 = sf.open_shot_file(path, discharge)
-    try:
-        st = "fetched" if not missing else "not available"
-        reason = "" if not missing else f"{len(missing)} k-file(s) not copied: " + "; ".join(missing)
+    st = "fetched" if not missing else "not available"
+    reason = "" if not missing else f"{len(missing)} k-file(s) not copied: " + "; ".join(missing)
+    with sf.writing(path, discharge) as h5:
         sf.set_status(h5, "kfiles", source, status=st, reason=reason, request=req, missing_optional=sorted(missing))
-    finally:
-        h5.close()
     return {"status": st, "reason": reason, "missing": missing}
 
 

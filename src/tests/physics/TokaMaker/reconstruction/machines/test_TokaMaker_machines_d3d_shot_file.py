@@ -97,8 +97,12 @@ def optional_server():
 
 
 def conn(tmp_path, **kw):
+    kw.setdefault("control_path", None if kw.get("allow_new_login") else "/sock")
     return d3d.Connection(host="userhost", server="dataserver", scratch_dir=str(tmp_path / "scratch"),
                           setup=[["module", "load", "x"]], **kw)
+
+
+CHECK = ["ssh", "-S", "/sock", "-O", "check", "--", "userhost"]
 
 
 def host(**kw):
@@ -128,11 +132,14 @@ def test_fetch_round_trip_and_layout(tmp_path, device):
     assert meta["status"]["magnetics"][TREE]["missing_optional"] == []
     req = meta["requests"]["000"]["request"]
     assert req["options"]["efit_tree"] == TREE and req["outcome"] == "done"
-    assert req["items"]["magnetics"]["commands"][0][:5] == ["ssh", "-o", "BatchMode=yes", "--", "userhost"]
+    # one pull and one copy back, each after the check of the user's connection
+    assert req["commands"][0] == req["commands"][2] == CHECK and len(req["commands"]) == 4
+    assert req["connection"]["mode"] == "existing connection only"
     sil = data["efit"][TREE]["measurements"]["SILOPT"]
     assert sil["expression"] == "\\MYEFIT::TOP.MEASUREMENTS.SILOPT" and sil["tree"] == TREE
     assert sil["status"] == "fetched" and sil["item"] == "magnetics" and sil["reader_units"] == "Wb/rad, EFIT sign"
     assert sil["units"] == "" and np.array_equal(sil["data"], np.array([arrays_at(k)["SILOPT"] for k in range(5)]))
+    assert re.fullmatch(r"[0-9a-f]{64}", sil["data_sha256"])
     assert data["efit"][TREE]["measurements"]["MTIME"]["units"] == "ms"
     assert data["efit"][TREE]["geqdsk"]["RZERO"]["data"] == 1.6955
     # the device is stored and read back as it was
@@ -163,12 +170,14 @@ def test_each_opt_in_item(tmp_path, item, option):
     d3d.fetch_discharge(5, off, conn(tmp_path), efit_tree=TREE, execute=f_off)
     rep = d3d.fetch_discharge(5, on, conn(tmp_path), efit_tree=TREE, execute=f_on, **option)
     assert item not in d3d.read_shot_file(off)["meta"]["status"]
-    assert len(f_off.pulled_specs) == 1 and len(f_on.pulled_specs) == 2
+    # one pull per call, holding the opt-in item's nodes as well
+    assert len(f_off.pulled_specs) == 1 and len(f_on.pulled_specs) == 1
+    assert len(f_on.pulled_specs[0]) > len(f_off.pulled_specs[0])
     assert rep["items"][item]["status"] == "fetched"
     data = d3d.read_shot_file(on)
     assert data["meta"]["status"][item][rep["items"][item]["source"]]["status"] == "fetched"
     stored = [n for _, n in d3d.shot_file.iter_nodes(data) if n["item"] == item and n["status"] == "fetched"]
-    assert stored and {n["expression"] for n in stored} <= {e for _, e in f_on.pulled_specs[1]}
+    assert stored and {n["expression"] for n in stored} <= {e for _, e in f_on.pulled_specs[0]}
 
 
 def test_mse_is_opt_in_and_only_mse_nodes_are_pulled(tmp_path):
@@ -176,11 +185,14 @@ def test_mse_is_opt_in_and_only_mse_nodes_are_pulled(tmp_path):
     assert set(nodes) == {"magnetics"}
     assert not any("GAM" in n.expression for n in nodes["magnetics"])
     req = [n.expression.rsplit(".", 1)[1] for n in nodes["magnetics"] if n.required]
-    assert req == ["MTIME", "SILOPT", "SIGSIL", "FWTSI", "CSILOP", "SAISIL", "EXPMPI", "SIGMPI", "FWTMP2", "CMPR2",
-                   "SAIMPI", "FCCURT", "SIGFCC", "FWTFC", "CCBRSP", "CHIFCC", "ECCURT", "SIGECC", "FWTEC", "CECURR",
-                   "CHIECC", "PLASMA", "SIGPASMA", "FWTPASMA", "CPASMA", "CHIPASMA"]
+    # required: what a magnetics fit needs (measured values, their fit weights, the time base, coil currents, Ip)
+    assert req == ["MTIME", "SILOPT", "FWTSI", "EXPMPI", "FWTMP2", "FCCURT", "FWTFC", "ECCURT", "FWTEC", "PLASMA"]
+    opt = [n.expression.rsplit(".", 1)[1] for n in nodes["magnetics"] if not n.required]
+    assert {"SIGSIL", "SIGMPI", "SIGFCC", "SIGECC", "SIGPASMA", "CHIFCC", "CHIECC", "CHIPASMA", "FWTPASMA", "PSIREF",
+            "FWTDIA", "CHIDFLUX", "CSILOP", "BCENTR"} <= set(opt) and len(opt) == 25
     m = d3d.request_nodes(efit_tree=TREE, mse=True)["mse"]
-    assert [n.expression.rsplit(".", 1)[1] for n in m if not n.required] == ["A5GAM", "A6GAM", "A7GAM"]
+    assert [n.expression.rsplit(".", 1)[1] for n in m if not n.required] == ["SIGGAM", "CMGAM", "CHIGAM", "A5GAM",
+                                                                              "A6GAM", "A7GAM"]
 
 
 def test_optional_item_absent_is_recorded_not_failed(tmp_path):
@@ -245,43 +257,75 @@ def test_dry_run_runs_nothing_and_writes_nothing(tmp_path):
     assert set(rep["items"]) == {"magnetics", "mse", "thomson", "profiles", "beams", "transport_code", "extra",
                                  "kfiles"}
     assert all(r["status"] == "would fetch" for r in rep["items"].values())
-    pull = rep["items"]["mse"]["commands"]
-    assert [c[-1].split()[0] for c in pull] == ["bash", "cat", "rm"]
+    # the mode in force; one pull and one copy back for every item, one copy per k-file, each after the check
+    assert rep["connection_mode"] == "existing connection only"
+    kinds = ["check" if c == CHECK else c[-1].split()[0] for c in rep["commands"]]
+    assert kinds == ["check", "bash", "check", "cat", "check", "cat"]
+    assert rep["commands"][-1][-1] == "cat -- /runs/k000005.02500"
     assert "\\MYEFIT::TOP.MEASUREMENTS.TANGAM" in rep["items"]["mse"]["fetch"]
-    assert rep["items"]["kfiles"]["commands"] == [["ssh", "-o", "BatchMode=yes", "--", "userhost",
-                                                   "cat -- /runs/k000005.02500"]]
-    # a dry run on a file that holds magnetics reports them as in the file, with no command
+    opt_out = d3d.fetch_discharge(5, path, conn(tmp_path, allow_new_login=True), efit_tree=TREE, execute=refuse,
+                                  dry_run=True)
+    assert opt_out["connection_mode"].startswith("may open new connections") and opt_out["commands"][0][:3] == [
+        "ssh", "-o", "BatchMode=yes"]
+    # a dry run on a file that holds magnetics reports them as in the file, and pulls only MSE
     d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, execute=host())
     rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, mse=True, execute=refuse, dry_run=True)
-    assert rep["items"]["magnetics"]["status"] == "in file" and "commands" not in rep["items"]["magnetics"]
-    assert rep["items"]["mse"]["status"] == "would fetch"
+    assert rep["items"]["magnetics"]["status"] == "in file" and rep["items"]["magnetics"]["fetch"] == []
+    assert rep["items"]["mse"]["status"] == "would fetch" and "SILOPT" not in json.dumps(rep["commands"])
+
+
+def test_everything_in_the_file_runs_no_remote_command(tmp_path):
+    def refuse(argv, timeout, stdout=None):
+        raise AssertionError("a remote command ran")
+    path = str(tmp_path / "d.h5")
+    text = kfile_text(base._in1(), base._ins())
+    d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, mse=True, kfiles=["/runs/k000005.02500"],
+                        execute=host(files={"/runs/k000005.02500": text}))
+    rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, mse=True, kfiles=["/runs/k000005.02500"],
+                              execute=refuse)
+    assert rep["commands"] == [] and {r["status"] for r in rep["items"].values()} == {"fetched"}
 
 
 def test_partial_fetch_resumes(tmp_path):
     path = str(tmp_path / "d.h5")
-    # steps 1-3 magnetics (pull, copy back, cleanup); step 4 = the MSE pull fails as a lost connection does
-    fake = host(fail={4: 255})
-    with pytest.raises(d3d.FetchError, match=r"step 'pull' failed \(return code 255\).*call fetch_discharge again"):
-        d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, mse=True, profile_tree="PROF", execute=fake)
-    assert len(fake.calls) == 4
+    text = kfile_text(base._in1(), base._ins())
+    files = {"/runs/k000005.02500": text}
+    opts = dict(efit_tree=TREE, mse=True, profile_tree="PROF", kfiles=["/runs/k000005.02500"])
+    # steps 1-4: check, the one pull, check, the copy back; step 6, the k-file copy, fails as a lost connection does
+    fake = host(fail={6: 255}, files=files)
+    with pytest.raises(d3d.FetchError, match=r"step 'copy' failed \(return code 255\).*call fetch_discharge again"):
+        d3d.fetch_discharge(5, path, conn(tmp_path), execute=fake, **opts)
+    assert len(fake.calls) == 6 and len(fake.pulled_specs) == 1
     st = d3d.read_shot_file(path)["meta"]["status"]
-    assert st["magnetics"][TREE]["status"] == "fetched" and st["mse"][TREE]["status"] == "failed"
-    assert st["profiles"]["PROF"]["status"] == "not fetched"
+    assert st["magnetics"][TREE]["status"] == st["mse"][TREE]["status"] == st["profiles"]["PROF"]["status"] == \
+        "fetched"
+    assert st["kfiles"][TREE]["status"] == "failed"
     assert d3d.read_shot_file(path)["meta"]["requests"]["000"]["request"]["outcome"] == "stopped"
-    fake = host()
-    rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, mse=True, profile_tree="PROF", execute=fake)
-    assert len(fake.pulled_specs) == 2 and not any("SILOPT" in e for s in fake.pulled_specs for _, e in s)
-    assert rep["items"]["mse"]["status"] == rep["items"]["profiles"]["status"] == "fetched"
+    fake = host(files=files)
+    rep = d3d.fetch_discharge(5, path, conn(tmp_path), execute=fake, **opts)
+    assert fake.pulled_specs == [] and [k for k, _ in fake.calls] == ["check", "cat"]
+    assert rep["items"]["kfiles"]["status"] == rep["items"]["mse"]["status"] == "fetched"
+    # the copy back of the pull fails: nothing of that call is stored, its items are recorded as failed
+    p2 = str(tmp_path / "e.h5")
+    with pytest.raises(d3d.FetchError, match=r"step 'fetch_result' failed.*may remain: remove it yourself"):
+        d3d.fetch_discharge(5, p2, conn(tmp_path), efit_tree=TREE, mse=True, execute=host(fail={4: 255}))
+    data = d3d.read_shot_file(p2)
+    assert data["meta"]["status"]["magnetics"][TREE]["status"] == data["meta"]["status"]["mse"][TREE]["status"] == \
+        "failed"
+    assert "efit" not in data
 
 
-def test_timeout_and_closed_master_stop_the_fetch(tmp_path):
+def test_timeout_and_closed_connection_stop_the_fetch(tmp_path):
     with pytest.raises(d3d.FetchError, match=r"step 'pull' failed \(timed out after 3600 s\)"):
-        d3d.fetch_discharge(5, str(tmp_path / "a.h5"), conn(tmp_path), efit_tree=TREE, execute=host(timeout_at={1}))
+        d3d.fetch_discharge(5, str(tmp_path / "a.h5"), conn(tmp_path), efit_tree=TREE, execute=host(timeout_at={2}))
+    # the user's connection is closed: one check, then a stop with what to do; nothing retried, no other mode
     fake = host(fail={1: 255})
-    with pytest.raises(d3d.FetchError, match="master connection is not open"):
-        d3d.fetch_discharge(5, str(tmp_path / "b.h5"), conn(tmp_path, require_existing_connection=True,
-                                                            control_path="/s"), efit_tree=TREE, execute=fake)
-    assert len(fake.calls) == 1 and fake.calls[0][0] == "check"
+    with pytest.raises(d3d.FetchError, match="connection you opened is not open.*open it first.*control_path"):
+        d3d.fetch_discharge(5, str(tmp_path / "b.h5"), conn(tmp_path), efit_tree=TREE, execute=fake)
+    assert [k for k, _ in fake.calls] == ["check"]
+    # no control socket and no opt-out: refused before anything runs
+    with pytest.raises(ValueError, match="no control_path: the fetch uses only an ssh connection you opened"):
+        d3d.Connection(host="userhost", server="dataserver", scratch_dir="/x")
 
 
 def test_kfiles_fetch_and_slice(tmp_path, device):
@@ -294,17 +338,22 @@ def test_kfiles_fetch_and_slice(tmp_path, device):
     assert rep["items"]["kfiles"]["status"] == "not available" and "/runs/missing" in rep["items"]["kfiles"]["reason"]
     k = d3d.read_shot_file(path)["efit"][TREE]["kfiles"]["k000005.02500"]
     assert k["data"] == text and k["time_s"] == 2.5 and k["expression"] == "/runs/k000005.02500"
-    st = d3d.slice_tables(path, 2.5, kfile=True, efit_constants=d3d.EFIT_DEFAULTS)
+    st = d3d.slice_tables(path, 2.5, kfile=True, sigma_model="default", efit_constants=d3d.EFIT_DEFAULTS)
     ref = d3d.kfile_tables(base._kfile(tmp_path), device, groups=["flux_loop", "bpol_probe", "pf_current", "ip",
                                                                   "diamagnetic_flux"],
                            efit_constants=d3d.EFIT_DEFAULTS)
     _same_tables(st, ref)
+    assert st.meta["uncertainty_source"]["route"] == "k-file" and st.meta["uncertainty_source"]["model"] == \
+        "efit_kersil:source"
+    # the uncertainty model is named by the caller: never chosen silently
+    with pytest.raises(ValueError, match="name the uncertainty model with sigma_model"):
+        d3d.slice_tables(path, 2.5, kfile=True, efit_constants=d3d.EFIT_DEFAULTS)
     with pytest.raises(ValueError, match=r"no stored k-file .* at t = 2.51 s \(stored k-file times \[2.5\] s\)"):
-        d3d.slice_tables(path, 2.51, kfile=True)
+        d3d.slice_tables(path, 2.51, kfile=True, sigma_model="default")
     # a failed connection while copying a k-file stops the fetch
     with pytest.raises(d3d.FetchError, match="return code 255"):
         d3d.fetch_discharge(5, str(tmp_path / "e.h5"), conn(tmp_path), efit_tree=TREE, kfiles=["/runs/x"],
-                            execute=host(fail={4: 255}))
+                            execute=host(fail={6: 255}))
 
 
 def test_add_local_kfile(tmp_path, device):
@@ -312,7 +361,7 @@ def test_add_local_kfile(tmp_path, device):
     d3d.store_device(path, device, 5)
     p = d3d.add_kfile(path, 5, base._kfile(tmp_path), source="MYRUN")
     assert p == "efit/MYRUN/kfiles/kfile_test"
-    st = d3d.slice_tables(path, 2.5, kfile=True, fit="magnetics_mse", er_corrected=True,
+    st = d3d.slice_tables(path, 2.5, kfile=True, fit="magnetics_mse", er_corrected=True, sigma_model="default",
                           efit_constants=d3d.EFIT_DEFAULTS)
     assert set(st.tables) == {"flux_loop", "bpol_probe", "pf_current", "ip", "diamagnetic_flux", "mse"}
 
@@ -336,6 +385,8 @@ def test_fit_kinds_choose_the_groups(tmp_path, device):
     magnetic = {"flux_loop", "bpol_probe", "pf_current", "ip", "diamagnetic_flux"}
     mag = d3d.slice_tables(path, 2.5, **ARR)
     assert set(mag.tables) == magnetic and mag.meta["fit_kind"] == "magnetics"
+    assert mag.meta["uncertainty_source"]["route"] == "stored" and mag.meta["uncertainty_source"]["nodes"][
+        "pf_current"] == ["SIGFCC", "SIGECC"]
     # the tables from the file equal the reader's on the same arrays
     ref = d3d.efit_array_tables(arrays_at(2), device, groups=sorted(magnetic), **ARR)
     _same_tables(mag, ref)
@@ -449,6 +500,177 @@ def test_request_is_recorded_exactly(tmp_path):
     rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, execute=host(), **ALL_OPTIONS)
     req = d3d.read_shot_file(path)["meta"]["requests"]["000"]["request"]
     assert req["options"]["thomson_tree"] == "TSTREE" and req["connection"]["host"] == "userhost"
+    assert req["commands"] == json.loads(json.dumps(rep["commands"])) and len(req["commands"]) == 4
     for item in ("magnetics", "mse", "thomson", "profiles", "beams", "transport_code", "extra"):
-        assert req["items"][item]["commands"] == json.loads(json.dumps(rep["items"][item]["commands"]))
+        assert req["items"][item]["fetch"] == rep["items"][item]["fetch"]
         assert req["status"][item] in ("fetched", "not available")
+
+
+# ------------------------------------------------------------------------------------------------ trees as stored
+M = f"\\{TREE}::TOP.MEASUREMENTS."
+#: Nodes an EFIT run's tree may hold no data for (or not have): stored uncertainties, chi-squared values, the Ip and
+#: diamagnetic fit weights and the reference flux.
+NOT_STORED = ("SIGSIL", "SIGMPI", "SIGFCC", "SIGECC", "SIGPASMA", "CHIFCC", "CHIECC", "CHIPASMA", "FWTPASMA",
+              "PSIREF", "FWTDIA", "CHIDFLUX")
+
+
+def stored_like(drop=NOT_STORED, inverse_mse=True):
+    '''A host whose EFIT tree is shaped like a stored run: the nodes of ``drop`` absent, A5GAM .. A7GAM absent, no
+    units on any measurement node or MTIME, and the MSE weight stored as the inverse of the stored uncertainty'''
+    nodes = efit_server(mtime_units="")
+    if inverse_mse:
+        nodes[M + "FWTGAM"] = {"data": 1.0 / nodes[M + "SIGGAM"]["data"], "units": ""}
+    return host(nodes=nodes, drop=[M + k for k in drop])
+
+
+def test_stored_tree_shape_fetches_magnetics_and_mse(tmp_path, device):
+    path = str(tmp_path / "d.h5")
+    rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, device=device, execute=stored_like())
+    assert rep["items"]["magnetics"]["status"] == "fetched"
+    st = d3d.read_shot_file(path)["meta"]["status"]["magnetics"][TREE]
+    assert st["missing_required"] == [] and sorted(st["missing_optional"]) == sorted(M + k for k in NOT_STORED)
+    rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, mse=True, execute=stored_like())
+    assert rep["items"]["mse"]["status"] == "fetched"
+    data = d3d.read_shot_file(path)
+    assert M + "A7GAM" in data["meta"]["status"]["mse"][TREE]["missing_optional"]
+    assert data["efit"][TREE]["measurements"]["MTIME"]["units"] == ""
+    assert data["efit"][TREE]["measurements"]["SIGSIL"]["status"] == "not available"
+    assert re.search(r"magnetics +MYEFIT: fetched \(23 nodes stored, 12 not available\)", d3d.describe_shot_file(path))
+    # the tables: no stored uncertainty, so no tables from the arrays; the message lists the sources
+    with pytest.raises(ValueError, match=r"holds no stored uncertainty or fit weight .*flux_loop: SIGSIL.*ip: "
+                                         r"SIGPASMA, FWTPASMA.*kfile=True.*efit_kersil.*efit_vbit.*"
+                                         r"allow_missing_bits.*No uncertainty is assumed"):
+        d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute")
+    # with the run's k-file, each named rule-based model gives the reader's tables, and the source is recorded
+    d3d.add_kfile(path, 5, base._kfile(tmp_path), source=TREE)
+    groups = ["flux_loop", "bpol_probe", "pf_current", "ip", "diamagnetic_flux"]
+    for opts in (dict(sigma_model="efit_kersil", kersil_reference="source", efit_constants=d3d.EFIT_DEFAULTS),
+                 dict(sigma_model="efit_kersil", kersil_reference="siref", efit_constants=d3d.EFIT_DEFAULTS),
+                 dict(sigma_model="efit_vbit")):
+        st = d3d.slice_tables(path, 2.5, kfile=True, **opts)
+        _same_tables(st, d3d.kfile_tables(base._kfile(tmp_path), device, groups=groups, **opts))
+        assert st.meta["uncertainty_source"]["model"] == st.meta["sigma_model_id"] != "unstated"
+        assert st.meta["uncertainty_source"]["selection"] == "named by the caller"
+
+
+def test_stored_weight_that_is_the_inverse_uncertainty_is_refused(tmp_path, device):
+    path = str(tmp_path / "d.h5")
+    d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, mse=True, device=device,
+                        execute=stored_like(drop=()))
+    st = d3d.slice_tables(path, 2.5, **ARR)
+    assert st.meta["uncertainty_source"]["route"] == "stored"
+    # MTIME without units: read in the reader's unit, and the assumption is recorded, as are the silent node units
+    assert st.time == 2.5 and "server silent" in st.meta["time_base"]
+    assert st.meta["assumptions"][0].startswith("MTIME carries no units from the server: read in ms")
+    assert "carry no units from the server, read in their reader_units" in st.meta["assumptions"][1]
+    _same_tables(st, d3d.efit_array_tables(arrays_at(2), device, groups=sorted(st.tables), **ARR))
+    with pytest.raises(ValueError, match=r"\['mse'\] the stored fit weight times the stored uncertainty is 1.*count "
+                                         r"the uncertainty twice; refused.*kfile=True"):
+        d3d.slice_tables(path, 2.5, fit="magnetics_mse", er_corrected=True, **ARR)
+
+
+def test_fetch_and_file_need_no_compiled_library(tmp_path, monkeypatch):
+    import importlib
+    import importlib.abc
+    import sys
+    import types
+    root = os.path.dirname(os.path.dirname(os.path.dirname(d3d.__file__)))
+    blocked = ("OpenFUSIONToolkit._interface", "OpenFUSIONToolkit._core", "OpenFUSIONToolkit.TokaMaker")
+
+    class Unavailable(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path=None, target=None):
+            if name.startswith(blocked):
+                raise ImportError(f"compiled library unavailable: {name}")
+            return None
+
+    before = [k for k in sys.modules if k.split(".")[0] == "OpenFUSIONToolkit"]
+    for k in before:
+        monkeypatch.delitem(sys.modules, k)
+    for name, sub in (("OpenFUSIONToolkit", ""), ("OpenFUSIONToolkit.machines", "machines")):
+        pkg = types.ModuleType(name)
+        pkg.__path__ = [os.path.join(root, sub) if sub else root]
+        monkeypatch.setitem(sys.modules, name, pkg)
+    monkeypatch.setattr(sys, "meta_path", [Unavailable()] + sys.meta_path)
+    try:
+        fresh = importlib.import_module("OpenFUSIONToolkit.machines.d3d")
+        mhdin = tmp_path / "mhdin.dat"
+        mhdin.write_text(mhdin_text(base.LOOPS, base.PROBES, base.TURNS, base.ECID))
+        path = str(tmp_path / "d.h5")
+        c = fresh.Connection(host="userhost", server="dataserver", scratch_dir=str(tmp_path / "scratch"),
+                             control_path="/sock")
+        rep = fresh.fetch_discharge(5, path, c, efit_tree=TREE, mse=True, device=str(mhdin), execute=host())
+        assert rep["items"]["magnetics"]["status"] == rep["items"]["mse"]["status"] == "fetched"
+        assert "mhdin.dat" in fresh.describe_shot_file(path)
+        assert not any(k.startswith(blocked) for k in sys.modules)
+        # reading the stored description into tables uses the solver's reader
+        with pytest.raises(ImportError, match="compiled library unavailable"):
+            fresh.load_device(path)
+    finally:
+        for k in [k for k in sys.modules if k.split(".")[0] == "OpenFUSIONToolkit" and k not in before]:
+            del sys.modules[k]
+
+
+def test_stored_description_file_reads_back_as_the_description(tmp_path):
+    mhdin = tmp_path / "mhdin.dat"
+    mhdin.write_text(mhdin_text(base.LOOPS, base.PROBES, base.TURNS, base.ECID))
+    path = str(tmp_path / "d.h5")
+    d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, device=str(mhdin), execute=host())
+    back, ref = d3d.load_device(path), d3d.device_from_mhdin(str(mhdin))
+    for part in ("flux_loops", "probes", "f_coils", "e_coils", "probe_n_avg", "source"):
+        assert getattr(back, part) == getattr(ref, part), part
+    import h5py
+    with h5py.File(path, "a") as h5:
+        h5["device/mhdin"][0] ^= 1
+    with pytest.raises(ValueError, match="does not match its SHA-256"):
+        d3d.load_device(path)
+
+
+def test_checksum_refuses_a_changed_file(tmp_path, device):
+    import h5py
+    path = str(tmp_path / "d.h5")
+    d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, device=device, execute=host())
+    d3d.add_kfile(path, 5, base._kfile(tmp_path), source=TREE)
+    d3d.read_shot_file(path)
+    with h5py.File(path, "a") as h5:
+        h5[f"efit/{TREE}/measurements/SILOPT/data"][0, 0] += 1e-9
+    with pytest.raises(ValueError, match=r"node /efit/MYEFIT/measurements/SILOPT: the stored values do not match "
+                                         r"the checksum .*refetch=True"):
+        d3d.read_shot_file(path)
+    p2 = str(tmp_path / "k.h5")
+    d3d.add_kfile(p2, 5, base._kfile(tmp_path), source=TREE)
+    with h5py.File(p2, "a") as h5:
+        ds = h5[f"efit/{TREE}/kfiles/kfile_test/data"]
+        ds[()] = ds[()].decode().replace("2500", "2510")
+    with pytest.raises(ValueError, match="kfiles/kfile_test: the stored values do not match the checksum"):
+        d3d.read_shot_file(p2)
+    with h5py.File(p2, "a") as h5:
+        h5["meta"].attrs["format_version"] = 1
+    with pytest.raises(ValueError, match="format version 1; this module reads version 2"):
+        d3d.read_shot_file(p2)
+
+
+def test_interrupted_write_leaves_the_file_as_it_was(tmp_path, monkeypatch):
+    path = str(tmp_path / "d.h5")
+    d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, execute=host())
+    with open(path, "rb") as fh:
+        before = fh.read()
+    with pytest.raises(RuntimeError, match="stopped"):
+        with d3d.shot_file.writing(path, 5) as h5:
+            del h5["efit"]
+            raise RuntimeError("stopped")
+    with open(path, "rb") as fh:
+        assert fh.read() == before
+    # a fetch that stops while writing an item: the file stays readable, without any part of that item
+    real, n = d3d.shot_file.write_node, []
+
+    def failing(*a, **k):
+        n.append(1)
+        if len(n) == 3:
+            raise OSError("no space left on device")
+        return real(*a, **k)
+    monkeypatch.setattr(d3d.shot_file, "write_node", failing)
+    with pytest.raises(OSError, match="no space left"):
+        d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, mse=True, execute=host())
+    data = d3d.read_shot_file(path)
+    assert "mse" not in data["efit"][TREE] and data["efit"][TREE]["measurements"]["SILOPT"]["request"] == "000"
+    assert not [f for f in os.listdir(tmp_path) if ".writing-" in f]

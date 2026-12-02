@@ -14,7 +14,7 @@ import numpy as np
 
 from . import shot_file as sf
 from .shot_file import TIME_UNITS
-from .tables import TWO_PI
+from .tables import EFIT_GROUP_NODES, EFIT_SIGMA_FLOOR, KFILE_SIGMA_MODELS, TWO_PI
 
 # =====================================================================================================
 # From the discharge file to the tables of one slice
@@ -101,6 +101,63 @@ def _f0_at(run, data, t, tol):
     return bv * rv, f"EFIT run BCENTR x RZERO at {tb[i]:.6g} s ({how})"
 
 
+#: The other uncertainty sources, named in the refusal of the stored-array route.
+UNCERTAINTY_SOURCES = (
+    "Uncertainty sources: (1) the EFIT run's k-file at this time: fetch it with fetch_discharge(..., kfiles=[<path "
+    "on the login host>]) or store a local one with add_kfile, then call slice_tables(..., kfile=True, "
+    "sigma_model=...) naming a rule-based model: 'efit_kersil' (kersil_reference='source' or 'siref'; ERRSIL, SICONT, "
+    "ERSIL8 from the k-file or efit_constants=EFIT_DEFAULTS) or 'efit_vbit' (SERROR, VBIT from the k-file or "
+    "serror=..., vbit=...), with the k-file's digitizer bits (or allow_missing_bits=True to take a zero floor "
+    "explicitly); (2) no rule-based model reads the stored arrays: they hold no digitizer bits, SERROR, VBIT, "
+    "KERSIL or reference flux.  No uncertainty is assumed.")
+#: Relative round-off within which ``weight x uncertainty = 1`` marks a stored weight that already holds the
+#: inverse uncertainty.
+INVERSE_WEIGHT_RTOL = 1e-6
+_GROUP_PARTS = {"pf_current": ("f_coil", "e_coil")}
+
+
+def _stored_uncertainty(arrays, groups, src):
+    '''The uncertainty source of the stored-array route: the EFIT run's stored uncertainty of every group, recorded,
+    or a refusal that names what is missing and lists the other sources.  A group whose stored weight is the inverse
+    of its stored uncertainty on every weighted channel is refused too: the reader takes the weight as EFIT's input
+    weight next to the uncertainty, which would count the uncertainty twice.'''
+    missing, inverse, used = {}, [], {}
+    for g in groups:
+        parts = _GROUP_PARTS.get(g, (g,))
+        sig, wt = [EFIT_GROUP_NODES[p][1] for p in parts], [EFIT_GROUP_NODES[p][2] for p in parts]
+        absent = [k for k in sig + wt if k not in arrays]
+        if absent:
+            missing[g] = absent
+            continue
+        used[g] = sig
+        w = np.concatenate([np.ravel(np.asarray(arrays[k], float)) for k in wt])
+        s = np.concatenate([np.ravel(np.asarray(arrays[k], float)) for k in sig])
+        k = (w > 0) & np.isfinite(s) & (s > EFIT_SIGMA_FLOOR)
+        if w.size == s.size and np.any(k) and np.allclose(w[k] * s[k], 1.0, rtol=INVERSE_WEIGHT_RTOL, atol=0.0):
+            inverse.append(g)
+    if missing:
+        what = "; ".join(f"{g}: {', '.join(v)}" for g, v in missing.items())
+        raise ValueError(f"EFIT run {src!r}: the discharge file holds no stored uncertainty or fit weight for the "
+                         f"groups of this fit ({what} not available). {UNCERTAINTY_SOURCES}")
+    if inverse:
+        raise ValueError(f"EFIT run {src!r}: for {inverse} the stored fit weight times the stored uncertainty is 1 on "
+                         "every weighted channel: the run stored its weights already divided by the uncertainty, and "
+                         "reading both would count the uncertainty twice; refused. " + UNCERTAINTY_SOURCES)
+    return {"route": "stored", "nodes": used, "text": f"EFIT run {src}'s stored uncertainties"}
+
+
+def _unit_assumptions(ok, arrays, how):
+    '''What the stored-array route assumed about units the server did not state'''
+    out = []
+    if not str(ok["MTIME"].get("units", "")).strip():
+        out.append(f"MTIME carries no units from the server: read in ms, the reader's unit ({how})")
+    silent = sorted(k for k in arrays if k in ok and k != "MTIME" and not str(ok[k].get("units", "")).strip())
+    if silent:
+        out.append(f"{len(silent)} node(s) carry no units from the server, read in their reader_units: "
+                   + ", ".join(silent))
+    return out
+
+
 def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=False, device=None, time_window=None,
                  flux_storage=None, flux_reference=None, er_corrected=None, time_tol_s=1e-6, **reader_options):
     ''':class:`.tables.SliceTables` of one time of a discharge file, with the measurement groups of one kind of fit.
@@ -118,9 +175,16 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
     @param flux_storage ``"relative"`` / ``"absolute"``; required for the EFIT arrays (they do not state it)
     @param flux_reference Reference loop of relative storage
     @param er_corrected Whether the MSE angles are E_r-corrected (required when the MSE group is built)
-    @param reader_options Further options of the reader (e.g. ``efit_constants``, ``unfitted_coils``)
-    @result :class:`.tables.SliceTables`; ``meta`` adds ``fit_kind``, ``discharge``, ``efit_source``, ``input`` and,
-    for the EFIT arrays, ``F0`` (``BCENTR x RZERO`` at ``t``) when the file holds them, with ``F0_source``
+    @param reader_options Further options of the reader (e.g. ``efit_constants``, ``unfitted_coils``); with
+    ``kfile=True`` the uncertainty model ``sigma_model`` must be named (:data:`.tables.KFILE_SIGMA_MODELS`)
+    @result :class:`.tables.SliceTables`; ``meta`` adds ``fit_kind``, ``discharge``, ``efit_source``, ``input``,
+    ``uncertainty_source`` and, for the EFIT arrays, ``time_base``, ``assumptions`` (units the server did not state)
+    and ``F0`` (``BCENTR x RZERO`` at ``t``) when the file holds them, with ``F0_source``
+
+    Where the uncertainties come from: with the EFIT arrays, the run's stored uncertainties (``SIGSIL``, ``SIGMPI``,
+    ``SIGFCC``, ``SIGECC``, ``SIGPASMA``, ``SIGDIA``, ``SIGGAM``) with their fit weights; when a group of the fit has
+    none, or its stored weight is the inverse of its stored uncertainty, the call is refused with the other sources
+    (:data:`UNCERTAINTY_SOURCES`).  With ``kfile=True``, the rule-based model the caller names.  Nothing is assumed.
 
     Pass the result to :func:`to_measurement_set` (the kinetic fit) or :func:`to_constraints` (the solver's
     reconstruction).  The readers and their uncertainty rules are used unchanged.
@@ -133,6 +197,11 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
         device = sf.load_device(data)
     meta = {"fit_kind": fit, "discharge": int(data["meta"]["discharge"]), "efit_source": src}
     if kfile:
+        if "sigma_model" not in reader_options:
+            raise ValueError(f"kfile=True: name the uncertainty model with sigma_model=... (one of "
+                             f"{KFILE_SIGMA_MODELS}: 'efit_kersil' with kersil_reference='source' or 'siref', "
+                             "'efit_vbit', 'efit_stored' with stored_sigma, or 'default' for the reader's documented "
+                             "choice); no uncertainty model is chosen for you")
         ks = [(name, n) for name, n in (run.get("kfiles") or {}).items() if isinstance(n, dict)
               and n.get("kind") == "node" and np.isfinite(float(n.get("time_s", np.nan)))
               and abs(float(n["time_s"]) - t) <= time_tol_s]
@@ -154,6 +223,9 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
             out = kfile_tables(p, device, groups=groups, er_corrected=er_corrected, time_window=time_window,
                                flux_storage=flux_storage, flux_reference=flux_reference, **reader_options)
         meta["input"] = f"k-file {name} ({node.get('expression')}, sha256 {node.get('sha256')})"
+        meta["uncertainty_source"] = {"route": "k-file", "model": out.meta["sigma_model_id"],
+                                      "selection": out.meta["sigma_model_selection"],
+                                      "text": f"rule-based model {out.meta['sigma_model_id']} on k-file {name}"}
     else:
         if time_window is None or flux_storage is None:
             raise ValueError("the EFIT run's stored arrays do not state the averaging window or the loops' storage "
@@ -162,11 +234,13 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
         meas, mse_nodes = run.get("measurements", {}), run.get("mse", {})
         ok = {k: n for part in (meas, mse_nodes) for k, n in part.items()
               if isinstance(n, dict) and n.get("status") == "fetched"}
-        from .tables import EFIT_GROUP_NODES
-        present = {("pf_current" if g in ("f_coil", "e_coil") else g) for g, ns in EFIT_GROUP_NODES.items()
-                   if all(k in ok for k in ns)}
-        if not all(all(k in ok for k in EFIT_GROUP_NODES[g]) for g in ("f_coil", "e_coil")):
-            present.discard("pf_current")
+        from .tables import EFIT_REQUIRED_NODES, MSE_GEOMETRY_NODES
+        present = {g for g in ("flux_loop", "bpol_probe", "ip", "diamagnetic_flux")
+                   if all(k in ok for k in EFIT_REQUIRED_NODES[g])}
+        if all(k in ok for g in ("f_coil", "e_coil") for k in EFIT_REQUIRED_NODES[g]):
+            present.add("pf_current")
+        if all(k in ok for k in EFIT_REQUIRED_NODES["mse"] + MSE_GEOMETRY_NODES[:6]):
+            present.add("mse")
         groups = _groups_for(fit, mse, present)
         if "SILOPT" not in ok:
             raise ValueError("the discharge file has no SILOPT for this EFIT source")
@@ -175,6 +249,7 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
             raise ValueError(f"the EFIT run's time base is not usable: {how}")
         i = _nearest(tb, t, time_tol_s, "EFIT (MTIME)")
         arrays = {k: _row(n, k, tb, i) for k, n in ok.items() if k != "MTIME"}
+        meta["uncertainty_source"] = _stored_uncertainty(arrays, groups, src)
         raw = float(np.atleast_1d(np.asarray(ok["MTIME"]["data"], float))[i])
         fac = TIME_UNITS.get(str(ok["MTIME"].get("units", "")).strip().lower(), 1e-3)   # checked by time_base
         arrays["MTIME"] = np.array([raw if fac == 1e-3 else tb[i] * 1e3])        # the reader's unit, ms
@@ -182,6 +257,8 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
                                 flux_reference=flux_reference, groups=groups, er_corrected=er_corrected,
                                 **reader_options)
         meta["input"] = f"EFIT run {src}: stored arrays at {tb[i]:.6g} s ({how})"
+        meta["time_base"] = how
+        meta["assumptions"] = _unit_assumptions(ok, arrays, how)
         f0, why = _f0_at(run, data, t, time_tol_s)
         meta.update(F0=f0, F0_source=why)
     out.meta.update({k: v for k, v in meta.items() if not (k == "F0" and v is None)})

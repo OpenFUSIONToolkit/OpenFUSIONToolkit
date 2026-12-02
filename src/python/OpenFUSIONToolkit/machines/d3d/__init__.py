@@ -34,9 +34,11 @@ Names.  Host names, user names, paths, discharge numbers and tree names are alwa
 The coil and beam names and the EFIT measurement node names are those of the public data-mapping package OMAS
 (``gafusion/omas``, ``omas/machine_mappings``: ``d3d.py``, ``_efit.json``).
 
-Fetch: what it does to the network is described in :mod:`.fetch`.  In short: ordinary ``ssh`` calls with the
-user's own ssh configuration (which may connect and authenticate with the user's keys; never a password prompt), or,
-with ``require_existing_connection=True``, only through the user's open master connection; a fetch never retries.
+Fetch: what it does to the network is described in :mod:`.fetch`.  In short: only through an ssh connection the
+user opened (its control socket is checked before every remote command; no command can log in, prompt or retry),
+one pull and one copy back per call, none when the file already holds everything asked for.  Fetching and the
+discharge file need only ``numpy`` and ``h5py``; the tables (:mod:`.tables`, :mod:`.fit_inputs`) use the solver's
+readers.
 
 Sign conventions assumed here (each is stated where it is used):
 
@@ -62,32 +64,33 @@ frame with the same module.
 '''
 from .checks import thomson_check
 from .device import E_COILS, F_COILS, Device, device_from_mhdin
-from .fetch import (BEAM_NAMES, PROFILE_FIT_NODES, THOMSON_QUANTITIES, TRANSPORT_CODE_POINTS, Connection, FetchError,
-                    FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull, request_nodes,
-                    run_command, run_fetch)
-from .fit_inputs import (FIT_KINDS, discharge_orientation, kinetic_inputs, slice_tables, to_constraints,
-                         to_measurement_set, transport_code_coverage, transport_code_sources, transport_code_values)
+from .fetch import (BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODES, THOMSON_QUANTITIES, TRANSPORT_CODE_POINTS,
+                    Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
+                    request_nodes, run_command, run_fetch)
+from .fit_inputs import (FIT_KINDS, UNCERTAINTY_SOURCES, discharge_orientation, kinetic_inputs, slice_tables,
+                         to_constraints, to_measurement_set, transport_code_coverage, transport_code_sources,
+                         transport_code_values)
 from .shot_file import (ITEMS, STATUSES, add_kfile, describe_shot_file, load_device, node_records, read_shot_file,
-                        store_device, time_coverage)
-from .tables import (EFIT_DEFAULTS, ChannelTable, SliceTables, efit_array_tables, flux_gauge, kersil_loop_sigma,
-                     kfile_tables)
+                        store_device, store_device_file, time_coverage)
+from .tables import (EFIT_DEFAULTS, EFIT_REQUIRED_NODES, ChannelTable, SliceTables, efit_array_tables, flux_gauge,
+                     kersil_loop_sigma, kfile_tables)
 
 __all__ = [
     # device
     "F_COILS", "E_COILS", "Device", "device_from_mhdin",
     # fetch
     "fetch_discharge", "Connection", "request_nodes", "Node", "FetchError", "FetchPlan", "compose_fetch",
-    "compose_copy", "run_fetch", "run_command", "load_pull", "PROFILE_FIT_NODES", "BEAM_NAMES",
+    "compose_copy", "run_fetch", "run_command", "load_pull", "OPEN_A_CONNECTION", "PROFILE_FIT_NODES", "BEAM_NAMES",
     "THOMSON_QUANTITIES", "TRANSPORT_CODE_POINTS",
     # discharge file
-    "ITEMS", "STATUSES", "read_shot_file", "describe_shot_file", "store_device", "load_device", "add_kfile",
-    "node_records", "time_coverage",
+    "ITEMS", "STATUSES", "read_shot_file", "describe_shot_file", "store_device", "store_device_file", "load_device",
+    "add_kfile", "node_records", "time_coverage",
     # tables
-    "EFIT_DEFAULTS", "ChannelTable", "SliceTables", "flux_gauge", "kersil_loop_sigma", "kfile_tables",
-    "efit_array_tables",
+    "EFIT_DEFAULTS", "EFIT_REQUIRED_NODES", "ChannelTable", "SliceTables", "flux_gauge", "kersil_loop_sigma",
+    "kfile_tables", "efit_array_tables",
     # fit inputs
-    "FIT_KINDS", "slice_tables", "kinetic_inputs", "to_measurement_set", "to_constraints", "discharge_orientation",
-    "transport_code_coverage", "transport_code_values", "transport_code_sources",
+    "FIT_KINDS", "UNCERTAINTY_SOURCES", "slice_tables", "kinetic_inputs", "to_measurement_set", "to_constraints",
+    "discharge_orientation", "transport_code_coverage", "transport_code_values", "transport_code_sources",
     # checks
     "thomson_check",
 ]
