@@ -8,6 +8,7 @@ configure_file( test_TokaMaker_kinetic_conductivity.py ${CMAKE_CURRENT_BINARY_DI
 configure_file( test_TokaMaker_kinetic_conductivity_spitzer.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_geometry.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_gfile_geometry.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_gfile_geometry_solver.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_diffusion_analytic.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_diffusion_guards.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_outer_layer.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
