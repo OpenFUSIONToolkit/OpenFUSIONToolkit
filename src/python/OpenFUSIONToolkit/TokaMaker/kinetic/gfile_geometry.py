@@ -13,7 +13,7 @@ equilibrium before its first solve:
   ``f_t``, ``<R>``, ``<1/R>`` and the rest of :class:`.geometry.FluxSurfaceGeometry`, built by
   :meth:`.geometry.FluxSurfaceGeometry.from_psi_coordinates` exactly as :func:`.geometry.from_tokamaker` builds it
   from a solved TokaMaker equilibrium (the same tabulations, here from the g-file);
-* ``rho(R, Z)`` and ``|B|(R, Z)`` of the same equilibrium, and per traced surface the samples of ``|B|`` and of the
+* ``rho(R, Z)``, ``|B|(R, Z)`` and the field components of the same equilibrium, and per traced surface the samples of ``|B|`` and of the
   transit weight ``dl / B_p`` (the inputs of ``sources.FluxSurfaceField``), for a beam deposition and trapping model;
 * :meth:`GfileGeometry.jphi`: the flux-surface-averaged toroidal current density of the file, the plain
   ``<j_phi>`` that the current model uses (``initial_profiles`` of a fit).
@@ -133,6 +133,21 @@ class GfileGeometry:
         bp = np.hypot(self._spl.ev(Z, R, dx=0, dy=1), self._spl.ev(Z, R, dx=1, dy=0)) / R
         F = np.abs(self._fpol(np.clip(self.psi_n_of_rz(R, Z), 0.0, 1.0)))
         return np.sqrt(bp ** 2 + (F / R) ** 2)
+
+    def field(self, R, Z):
+        """``(B_R, B_phi, B_Z)`` [T] at points (R, Z) [m], shape (n, 3), in the lab and in the right-handed
+        ``(R, phi, Z)`` frame (the frame of the MSE coefficients, ``diagnostics.mse_from_field``), with the signs
+        the file's COCOS gives them: ``B_R = s psi_Z / R``, ``B_Z = -s psi_R / R`` (``s = sigma_RpZ sigma_Bp``, flux
+        per radian, the formulas of the reader), ``B_phi = sigma_RpZ F / R`` (``F`` of psi_N clipped to [0, 1]).  A
+        file whose flux does not follow the COCOS it is read with (for example a facility file of a reversed current
+        written with the flux sign of a positive one) gives ``B_R`` and ``B_Z`` of the wrong sign; ``B_phi`` takes
+        its sign from ``FPOL``."""
+        R, Z = np.asarray(R, float).ravel(), np.asarray(Z, float).ravel()
+        cc = _cocos_params(self._eq.cocos)
+        s = cc["sigma_RpZ"] * cc["sigma_Bp"]
+        F = self._fpol(np.clip(self.psi_n_of_rz(R, Z), 0.0, 1.0))
+        return np.column_stack((s * self._spl.ev(Z, R, dx=1, dy=0) / R, cc["sigma_RpZ"] * F / R,
+                                -s * self._spl.ev(Z, R, dx=0, dy=1) / R))
 
     def field_surfaces(self):
         """``(rho, B, w)`` of the traced surfaces: the first three arguments of ``sources.FluxSurfaceField``

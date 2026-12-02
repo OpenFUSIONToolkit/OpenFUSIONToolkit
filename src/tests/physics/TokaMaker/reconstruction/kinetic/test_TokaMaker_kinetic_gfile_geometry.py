@@ -158,6 +158,20 @@ def test_coordinates_and_field(geo):
     assert all(np.all(b_ > 0) and np.all(w_ > 0) and b_.shape == w_.shape for b_, w_ in zip(B, w))
 
 
+def test_field_components_in_the_files_cocos():
+    """COCOS 1: ``B_R = psi_Z / R``, ``B_Z = -psi_R / R``, ``B_phi = F / R``; the same field from a COCOS 11 file
+    (flux in Wb) and, with every sign reversed, from a file with the flux of the other sign."""
+    R, Z = np.array([1.9, 2.0, 1.5]), np.array([0.1, -0.3, 0.2])
+    psi_r = 2 * S * (2 * R * (R ** 2 - R0 ** 2) + BZ * R * Z ** 2)
+    psi_z = 2 * S * BZ * R ** 2 * Z
+    exact = np.column_stack((psi_z / R, F0 / R, -psi_r / R))
+    for raw, cocos, sign in ((solovev_raw(129), 1, 1.0), (solovev_raw(129, cocos11=True), 11, 1.0),
+                             (solovev_raw(129, sign=-1.0), 1, -1.0)):
+        b = gfile_geometry(GEQDSKEquilibrium.from_raw(raw, cocos=cocos), npsi=8).field(R, Z)
+        assert np.allclose(b[:, [0, 2]], sign * exact[:, [0, 2]], rtol=1e-6, atol=0.0)
+        assert np.allclose(b[:, 1], exact[:, 1], rtol=1e-12, atol=0.0)        # F constant: round-off of its spline
+
+
 def test_reads_a_file_written_by_the_writer(tmp_path, geo):
     path = str(tmp_path / "solovev.geqdsk")
     write_geqdsk(solovev_raw(129), path)
