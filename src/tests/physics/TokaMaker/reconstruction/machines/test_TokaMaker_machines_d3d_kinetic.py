@@ -139,6 +139,10 @@ def test_profile_units_are_converted_or_refused(tmp_path, device):
     assert p["units"]["ITEMPFIT"]["source"] == "caller" and np.array_equal(p["x"], sfile.RHO)
     with pytest.raises(ValueError, match="contradicts the stored unit 'keV'"):
         d3d.profiles_at(path, 2.5, max_gap_s=0.040, units={"ITEMPFIT": "keV", "ETEMPFIT": "eV"})
+    # halfway between the stored times 2500 and 2520 ms: factor (1.1 + 1.2) / 2 = 1.15, linear in time
+    mid = d3d.profiles_at(path, 2.51, max_gap_s=0.040, units={"ITEMPFIT": "keV"})
+    assert np.allclose(mid["values"]["EDENSFIT"], 5.75e19 * (1 - sfile.RHO ** 2), rtol=1e-14)
+    assert mid["coverage"]["EDENSFIT"]["bracket"] == [1, 2]
     with pytest.raises(ValueError, match="does not cover"):
         d3d.profiles_at(path, 2.51, max_gap_s=0.010, units={"ITEMPFIT": "keV"})
     with pytest.raises(ValueError, match="profile fit ZDENSFIT of 'PROF': .*TreeNNF"):
@@ -164,6 +168,7 @@ def test_neutral_beams_from_the_beam_nodes(tmp_path, device):
     assert len(beams) == 1 and isinstance(beams[0], NeutralBeam)
     b = beams[0]
     assert (b.name, b.power, b.energy, b.A, b.direction) == ("30L", pytest.approx(4.0e6), 8.0e4, 2.0, -1)
+    assert rec["beams"]["30L"]["n_samples"] == 3
     assert rec["beams"]["30R"]["used"] is False and "min_power_w" in rec["beams"]["30R"]["reason"]
     assert d3d.neutral_beams(path, 2.51, time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=-1)[0][0] \
         .direction == 1
