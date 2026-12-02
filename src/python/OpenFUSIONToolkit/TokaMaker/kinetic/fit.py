@@ -13,7 +13,11 @@ default, thermal + fast-ion pressure) iterated to consistency with the anchored 
   k-file route: the EFIT-weighted channels), scored in the measurement's own form (flux loops
   relative to the reference loop when the set says so; probes length-averaged when lengths exist);
 * ``pf_current``: only coils whose measurement is a constraint (role ``"fitted"``; held coils are
-  exact by construction, free coils carry no measurement constraint -- EFIT semantics);
+  exact by construction, free coils carry no measurement constraint -- EFIT semantics).  Held coils are therefore
+  not data rows: they are not in ``chi2["n_data"]``, the coil rows of ``chi2["inner_dof_record"]``,
+  ``chi2["dof"]`` or ``chi2["fit_groups"]["pf_current"]``; the descriptive ``chi2["scored_all"]`` (its
+  ``pf_current`` and ``total``) and ``chi2["scored_all_dof"]["n_channels"]`` do count them, with residuals near
+  zero by construction;
 * ``ip``;
 * ``mse``: only when the group is declared E_r-corrected (``meta['er_corrected']``) -- MSE whose
   E_r status is not established is not a fit constraint;
