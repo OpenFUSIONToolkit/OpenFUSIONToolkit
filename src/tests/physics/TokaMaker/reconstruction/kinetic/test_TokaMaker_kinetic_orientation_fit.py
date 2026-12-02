@@ -22,12 +22,14 @@ public device geometry (``kinetic_fit_testing.coarse_mesh``, plasma resolution 5
 Checked, against the slice with Ip > 0 and B_T > 0:
 
 (a) the invariant quantities are the same, bit for bit: status, free set, fitted parameters and their sigmas, chi^2
-    (objective, data, prior, per group), number of solves, |q| (axis, 0.95, 0.9), the pressure frames, the solved
+    (objective, data, prior, per group), number of solves, |q| (axis, 0.95, 0.9; in the record's ``q`` and in the
+    final solve's statistics), the pressure frames, the solved
     flux on the mesh nodes, and the pressure, flux, P', FF' and |q| of the written g-file.  A sign missing on any
     input row or in the score map makes the fit of the reversed slice another fit (or a refusal);
 (b) the lab outputs carry the discharge's signs: the measured and fitted Ip (sign(Ip)), the modeled flux loops,
     probes, coil currents and the VSC current (times sign(Ip)), the modeled MSE (times sign(Ip) sign(B_T)), the
-    helicity signs; a sign error in the output maps shows here;
+    helicity signs, and the solver's signed q kept beside |q| in the final solve's statistics (sign of B_T in the
+    solver's frame); a sign error in the output maps shows here;
 (c) the g-file read back with OFT's reader (``util.read_eqdsk``) has the facility convention: CURRENT of sign(Ip),
     BCENTR and every FPOL of sign(B_T), SIMAG < SIBRY, QPSI > 0; TokaMaker's own file (``convention='native'``) has
     CURRENT > 0, SIMAG > SIBRY and QPSI of sign(B_T).
@@ -155,7 +157,10 @@ def child(out, sip, sbt):
     rec["fit"] = dict(status=res.status, free=list(res.free), theta=_hex(res.theta), sigma=_hex(res.sigma),
                       chi2=_hex(res.chi2), params=_hex(res.params), n_solves=rr.get("n_solves"),
                       q={k: _hex(rr["q"][k]) for k in ("q_0", "q_95", "q_90")}, helicity=rr["q"]["helicity"],
-                      pressure_frames=_hex(rr.get("pressure_frames")))
+                      pressure_frames=_hex(rr.get("pressure_frames")),
+                      stats_q={k: _hex((rr["final_center"]["stats"] or {}).get(k)) for k in ("q_0", "q_95", "q_90")},
+                      stats_q_signed={k: _hex(v) for k, v in
+                                      (rr["final_center"]["stats"] or {}).get("q_solver_signed", {}).items()})
     if center.get("snap") is None:
         with open(out, "w") as fh:
             json.dump(rec, fh)
@@ -205,7 +210,8 @@ def _base(results):
 def test_invariant_quantities_identical(results, signs):
     r, b = results[signs], _base(results)
     assert r["truth"] == b["truth"], (signs, r["truth"], b["truth"])
-    for k in ("status", "free", "theta", "sigma", "chi2", "params", "n_solves", "q", "pressure_frames", "psi_sha"):
+    for k in ("status", "free", "theta", "sigma", "chi2", "params", "n_solves", "q", "pressure_frames", "psi_sha",
+              "stats_q"):
         assert r["fit"][k] == b["fit"][k], (signs, k)
     for k in ("psirz", "pprime", "ffprim", "pres", "qpsi"):
         assert r["gfile"]["facility"]["sha"][k] == b["gfile"]["facility"]["sha"][k], (signs, k)
@@ -234,6 +240,11 @@ def test_lab_outputs_carry_the_discharge_signs(results, signs):
     assert {k: float.fromhex(v) for k, v in tot.items()} == {k: sip * float.fromhex(v) for k, v in totb.items()}
     assert float.fromhex(r["lab"]["coils"]["vsc_A"]) == sip * float.fromhex(b["lab"]["coils"]["vsc_A"])
     assert r["fit"]["helicity"] == {"sign_ip": sip, "sign_bt": sbt, "sign_q_lab": sip * sbt, "sign_q_solved": sbt}
+    # the final solve's statistics state |q| (equal to the record's q) and keep the solver's signed q beside it
+    assert r["fit"]["stats_q"] == r["fit"]["q"]
+    qs = {k: float.fromhex(v) for k, v in r["fit"]["stats_q_signed"].items()}
+    assert set(qs) == {"q_0", "q_95", "q_90"}
+    assert all(np.sign(v) == sbt and abs(v) == float.fromhex(r["fit"]["stats_q"][k]) for k, v in qs.items()), qs
 
 
 @pytest.mark.parametrize("signs", SIGNS)

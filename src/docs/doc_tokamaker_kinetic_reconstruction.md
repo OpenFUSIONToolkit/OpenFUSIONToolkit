@@ -164,7 +164,7 @@ Two definitions are used and always named:
   | `F0`, diamagnetic flux, MSE angles, \f$ E_r \f$ | as given |
   | modeled signals in the score and the records | lab frame: poloidal-field quantities times \f$ \mathrm{sign}(I_p) \f$; MSE with field orientation \f$ (\mathrm{sign}(I_p), 1) \f$ |
   | coil and vertical stability coil currents in the records | lab frame (`coil_currents`; the solver's values under `solved_frame`) |
-  | q in the records | \f$ \lvert q \rvert \f$, with the signs beside it (`q`, entry `helicity`: \f$ \mathrm{sign}(I_p)\,\mathrm{sign}(B_T) \f$ is the sign of q in TokaMaker's own convention in the lab) |
+  | q in the records | \f$ \lvert q \rvert \f$, with the signs beside it (`q`, entry `helicity`: \f$ \mathrm{sign}(I_p)\,\mathrm{sign}(B_T) \f$ is the sign of q in TokaMaker's own convention in the lab); the final solve's statistics (`final_center`, entry `stats`) also state \f$ \lvert q \rvert \f$, with the solver's signed values in `q_solver_signed` |
   | driven current and beam or EC directions (`sources`) | relative to \f$ I_p \f$ (co-current positive), so the same for either direction |
 
   The fit with \f$ I_p < 0 \f$ is then the fit with \f$ I_p > 0 \f$ of the mirror-image data, bit for bit, and

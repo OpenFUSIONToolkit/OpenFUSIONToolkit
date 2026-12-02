@@ -423,6 +423,23 @@ def q_record(stats, orientation):
     return out
 
 
+#: Keys of a solved state's statistics that hold q (stated as ``|q|`` in the records).
+Q_STATS_KEYS = ("q_0", "q_95", "q_90")
+
+
+def stats_record(stats):
+    """A solved state's statistics for the records: ``q_0``, ``q_95`` and ``q_90`` as ``|q|``, the solver's signed
+    values beside them in ``q_solver_signed`` (the solver's q carries the sign of F0 in its own frame; the helicity
+    of the discharge is in ``record["q"]``), every other entry unchanged.  A record only."""
+    if not isinstance(stats, dict):
+        return stats
+    out = dict(stats)
+    signed = {k: stats[k] for k in Q_STATS_KEYS if stats.get(k) is not None}
+    out.update({k: _ori.q_magnitude(v) for k, v in signed.items()})
+    out["q_solver_signed"] = signed
+    return out
+
+
 def residual_vector(fm, ms, groups, settings, coil_roles):
     """Normalized residuals of the fit groups on the solver's current state, plus the score table."""
     tab = score(fm.gs, ms, groups=groups, orientation=_score_map(fm))
@@ -2088,7 +2105,7 @@ def ip_record(tab, ms, params, fitted):
 def _final_extra(center, fm, ms, kin=None):
     asm = center["res"].assembly
     return dict(final_center=dict(passes=center["res"].passes, passes_record=center["res"].record.get("passes"),
-                                  stats=center["res"].solve.stats, solve_status=center["res"].solve.status,
+                                  stats=stats_record(center["res"].solve.stats), solve_status=center["res"].solve.status,
                                   verification=center["res"].solve.record["policy"].get("verification"),
                                   q_check=center["res"].record.get("q_check")),
                 assembly=dict({k: v for k, v in asm.items() if k != "state"}),

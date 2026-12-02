@@ -1176,3 +1176,14 @@ def test_prior_and_bound_overrides_use_the_family_names_and_unknown_names_are_re
             FIT.FitSettings(**kw)
     with pytest.raises(ValueError, match="lo < hi"):
         FIT.FitSettings(bounds={"s_bs": (2.0, 0.5)})
+
+
+def test_stats_record_states_q_magnitude_with_the_signed_values_beside():
+    stats = {"q_0": -1.05, "q_95": -4.2, "q_90": -3.6, "l_i": 0.9, "Ip": 1.2e6}
+    out = FIT.stats_record(stats)
+    assert (out["q_0"], out["q_95"], out["q_90"]) == (1.05, 4.2, 3.6)
+    assert out["q_solver_signed"] == {"q_0": -1.05, "q_95": -4.2, "q_90": -3.6}
+    assert out["l_i"] == 0.9 and out["Ip"] == 1.2e6 and stats["q_0"] == -1.05      # input not changed
+    part = FIT.stats_record({"q_0": 2.0, "q_90": None, "l_i": 1.0})
+    assert part["q_0"] == 2.0 and part["q_90"] is None and part["q_solver_signed"] == {"q_0": 2.0}
+    assert FIT.stats_record(None) is None
