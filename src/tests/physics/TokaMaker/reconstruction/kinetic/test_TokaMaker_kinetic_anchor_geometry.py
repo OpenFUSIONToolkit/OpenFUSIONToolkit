@@ -259,6 +259,19 @@ def test_the_ray_move_records_the_point_crossing_beyond_the_x_point_and_the_fit_
     assert f["anchor_move_outliers"]["flag"] is False and f["anchor_move_beyond_x_point"]["flag"] is False
 
 
+def test_anchor_move_outlier_needs_a_jump_above_the_floor():
+    """Ordinary moves of a first step -- a median of 0.2 mm and a contiguous zone of 1-10 mm, all above the relative
+    cap of 0.6 mm -- are not outliers; a single point moved by more than 15 mm is.  The record keeps the relative cap
+    and the floor."""
+    zone = [0.2] * 300 + list(np.linspace(1.0, 10.0, 30))
+    f = FIT.fit_flags(_follow_record(dict(moves_mm=zone)))
+    step = f["anchor_move_outliers"]["steps"][0]
+    assert f["anchor_move_outliers"]["flag"] is False and step["points"] == []
+    assert step["cap_mm"] == pytest.approx(0.6) and step["floor_mm"] == FIT.FLAG_ANCHOR_MOVE_FLOOR_MM == 15.0
+    f = FIT.fit_flags(_follow_record(dict(moves_mm=zone + [15.0, 16.0])))
+    assert f["anchor_move_outliers"]["flag"] is True and f["anchor_move_outliers"]["steps"][0]["points"] == [331]
+
+
 def test_fit_flags_thresholds_and_missing_quantities():
     """X-point distance flagged above 15 mm, the outboard-midplane displacement above 5 mm of either sign; a flag
     is None when the record does not hold its quantity (no reference X-point, no midplane value, no anchor moves)"""
