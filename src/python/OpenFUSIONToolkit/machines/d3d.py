@@ -292,8 +292,8 @@ KFILE_SIGMA_MODELS = ("default", "efit_stored", "efit_kersil", "efit_vbit")
 #: Readings of the reference flux in the ``efit_kersil`` flux-loop rule.
 KERSIL_REFERENCE_READINGS = ("source", "siref")
 #: A stored uncertainty that does not exceed this (file units) is taken as no uncertainty: the channel is invalid.
-#: A convention of this module, not a value taken from EFIT: it only separates a zero (or round-off) uncertainty
-#: in stored EFIT outputs from a real one.
+#: The same number EFIT's data input uses (``efit/data_input.F90``): a channel whose uncertainty does not exceed
+#: ``1.0e-10`` gets zero weight there.  Here it separates a zero (or round-off) stored uncertainty from a real one.
 EFIT_SIGMA_FLOOR = 1.0e-10
 #: Names of the EFIT constants of the KERSIL flux-loop rule.
 KERSIL_CONSTANTS = ("ERRSIL", "SICONT", "ERSIL8")
@@ -441,7 +441,8 @@ def kfile_tables(kfile, device, groups=None, *, er_corrected=None, flux_scale=-T
     @param flux_reference Label of the reference loop; must agree with ``|NSLREF|`` when both are known
     @param flux_storage ``"relative"`` / ``"absolute"``: the caller's statement for a slice one file cannot decide
     @param sigma_model ``"default"`` (EFIT's stored sigma when ``stored_sigma`` is given, else ``"efit_kersil"`` with
-    the ``"siref"`` reading), ``"efit_stored"``, ``"efit_kersil"`` (``kersil_reference`` required) or ``"efit_vbit"``
+    the ``"source"`` reading, which is what EFIT's code does), ``"efit_stored"``, ``"efit_kersil"``
+    (``kersil_reference`` required) or ``"efit_vbit"``
     (``max(SERROR |x|, VBIT bit)``; reference loop ``VBIT bit``; ``SERROR |PLASMA|`` for Ip)
     @param unfitted_coils Coils with EFIT fit weight 0: ``"score"`` (valid, weight 1, role ``"free"``: scored, not
     fitted, by the kinetic fit; not emitted as active constraints by :func:`to_constraints`) or ``"drop"`` (invalid)
@@ -469,10 +470,10 @@ def kfile_tables(kfile, device, groups=None, *, er_corrected=None, flux_scale=-T
         if stored_sigma is not None:
             sigma_model, selection = "efit_stored", "default: EFIT's stored sigma supplied"
         else:
-            if kersil_reference not in (None, "siref"):
-                raise ValueError("the default model uses the 'siref' reading; name sigma_model='efit_kersil'")
-            sigma_model, kersil_reference = "efit_kersil", "siref"
-            selection = "default: no stored sigma; EFIT's KERSIL flux-loop rule (reading 'siref') and EFIT's rule"
+            if kersil_reference not in (None, "source"):
+                raise ValueError("the default model uses the 'source' reading; name sigma_model='efit_kersil'")
+            sigma_model, kersil_reference = "efit_kersil", "source"
+            selection = "default: no stored sigma; EFIT's KERSIL flux-loop rule (reading 'source') and EFIT's rule"
     else:
         selection = "named by the caller"
     if sigma_model == "efit_kersil" and kersil_reference not in KERSIL_REFERENCE_READINGS:
@@ -789,8 +790,8 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
     @param er_corrected Whether ``TANGAM`` is E_r-corrected (stated; required for the MSE group)
     @param unfitted_coils As in :func:`kfile_tables`; every coil's role is ``"fitted"`` (weight > 0) or ``"free"``
     (the arrays carry no ``IECURR``, so no coil is ``"held"``)
-    A channel is valid when its weight is positive and its sigma finite and above :data:`EFIT_SIGMA_FLOOR` (a
-    convention of this module).  Coil currents are
+    A channel is valid when its weight is positive and its sigma finite and above :data:`EFIT_SIGMA_FLOOR` (EFIT's
+    zero-weight threshold).  Coil currents are
     ``FCCURT / TURNFC`` (ampere-turns to per turn, as ``BRSP``) and ``ECCURT`` as stored.
     '''
     A = {str(k).upper(): np.asarray(v, dtype=float) for k, v in arrays.items()}

@@ -194,7 +194,7 @@ def test_kersil_rule_by_hand(tmp_path, device):
     # loop 3 max(0.0075, 2e-3, 1e-3) = 0.0075; reference max(0.03 * 0.2, 1e-3, 1e-3) = 0.006  (all x 2 pi)
     t = d3d.kfile_tables(_kfile(tmp_path), device, groups=["flux_loop"], **KW).tables["flux_loop"]
     assert t.sigma == pytest.approx(TWO_PI * np.array([0.006, 0.015, 0.0075]), rel=1e-14)
-    # EFIT's own reading ('source'): IECURR = 1, FITSIREF false -> SIREF added to every loop, same numbers
+    # named explicitly: IECURR = 1, FITSIREF false -> SIREF added to every loop, same numbers
     src = d3d.kfile_tables(_kfile(tmp_path), device, groups=["flux_loop"], sigma_model="efit_kersil",
                            kersil_reference="source", **KW).tables["flux_loop"]
     assert src.sigma == pytest.approx(TWO_PI * np.array([0.006, 0.015, 0.0075]), rel=1e-14)
@@ -205,10 +205,16 @@ def test_kersil_rule_by_hand(tmp_path, device):
     # KERSIL = 2: the reference loop gets ERSIL8 = 1e-3
     k2 = d3d.kfile_tables(_kfile(tmp_path, _in1(KERSIL=[2.0])), device, groups=["flux_loop"], **KW)
     assert k2.tables["flux_loop"].sigma[0] == pytest.approx(TWO_PI * 1e-3, rel=1e-14)
-    # absolute storage, COILS = [0.3, 0.5, -0.25], SIREF = 0.3: psi_m - psi_ref = [0, 0.2, -0.55];
-    # loop 2 max(0.006, 1.5e-3, 1e-3) = 0.006, loop 3 max(0.0165, 2e-3, 1e-3) = 0.0165, reference 0.03 * 0.3 = 0.009
-    ab = d3d.kfile_tables(_kfile(tmp_path, _in1(COILS=[0.3, 0.5, -0.25], SIREF=[0.3])), device, groups=["flux_loop"],
+    # absolute storage declared by the caller, COILS = [0.3, 0.5, -0.25], SIREF = 0.3.  Default ('source' reading):
+    # EFIT still adds SIREF to every loop, psi = [0.6, 0.8, 0.05], psi_m - psi_ref = [0, 0.2, -0.55]:
+    # loop 2 max(0.006, 1.5e-3, 1e-3) = 0.006, loop 3 max(0.0165, 2e-3, 1e-3) = 0.0165, reference 0.03 * 0.6 = 0.018
+    ab_in1 = _in1(COILS=[0.3, 0.5, -0.25], SIREF=[0.3])
+    ab = d3d.kfile_tables(_kfile(tmp_path, ab_in1), device, groups=["flux_loop"],
                           flux_storage="absolute", **KW).tables["flux_loop"]
+    assert ab.sigma == pytest.approx(TWO_PI * np.array([0.018, 0.006, 0.0165]), rel=1e-14)
+    # the 'siref' reading takes the stored values as the fluxes: same differences, reference 0.03 * 0.3 = 0.009
+    ab = d3d.kfile_tables(_kfile(tmp_path, ab_in1), device, groups=["flux_loop"], flux_storage="absolute",
+                          sigma_model="efit_kersil", kersil_reference="siref", **KW).tables["flux_loop"]
     assert ab.sigma == pytest.approx(TWO_PI * np.array([0.009, 0.006, 0.0165]), rel=1e-14)
     assert ab.meta["kersil"]["assumption"] is None
 
