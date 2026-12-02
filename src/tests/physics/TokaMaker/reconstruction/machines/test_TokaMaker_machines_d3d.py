@@ -24,6 +24,8 @@ LOOPS = (["PSF1A", "LOOPB", "LOOPC"], [1.0, 1.5, 2.0], [0.5, 1.0, -0.5])
 PROBES = (["PRB1", "PRB2"], [1.1, 2.2], [0.1, -0.2], [90.0, 30.0], [0.1, -0.05])
 TURNS = [58.0] * 9 + [55.0] * 9
 ECID = [1, 1, 2, 3, 4, 5, 6]
+#: Coil turns of a solver mesh that has the description's turns
+MESH_TURNS = dict(zip(d3d.F_COILS, TURNS))
 
 
 @pytest.fixture
@@ -237,16 +239,45 @@ def test_coil_currents_per_turn_and_unfitted_coils(tmp_path, device):
     assert roles["F1A"] == "fitted" and roles["F9B"] == "free" and roles["ECOILA"] == "held"
     assert pf.valid.all() and pf.weight[17] == 1.0
     idx = {c: i for i, c in enumerate(d3d.F_COILS + d3d.E_COILS)}
-    out = d3d.to_constraints(st, idx)
+    out = d3d.to_constraints(st, idx, mesh_coil_turns=MESH_TURNS)
     use = {lab: c.use for lab, c in zip(out["labels"]["pf_current"], out["constraints"]["pf_current"])}
     assert use["F1A"] is True and use["F9B"] is False and use["ECOILA"] is False
-    out = d3d.to_constraints(st, idx, fit_unfitted_coils=True)
+    out = d3d.to_constraints(st, idx, fit_unfitted_coils=True, mesh_coil_turns=MESH_TURNS)
     assert all(c.use for c in out["constraints"]["pf_current"])
     dropped = d3d.kfile_tables(_kfile(tmp_path), device, groups=["pf_current"], unfitted_coils="drop")
     assert not dropped.tables["pf_current"].valid[17]
-    g = d3d.to_measurement_set(st).groups["pf_current"]
+    g = d3d.to_measurement_set(st, mesh_coil_turns=MESH_TURNS).groups["pf_current"]
     assert g.geometry["coil_names"][17] == "F9B" and g.valid[17] and g.weight[17] == 1.0
     assert g.meta["coil_roles"]["F9B"] == "free"
+
+
+def test_coil_turns_of_the_description_and_of_the_mesh(tmp_path, device):
+    '''Coil currents are per turn of the description; a mesh whose coils carry other turns is refused unless the
+    caller states the conversion, which gives ampere-turns per mesh turn; both converters run the check.'''
+    st = d3d.kfile_tables(_kfile(tmp_path), device, groups=["pf_current", "ip"])
+    assert st.tables["pf_current"].meta["device_turns"]["F1A"] == 58.0
+    one = {c: {"nturns": 1.0} for c in d3d.F_COILS + d3d.E_COILS}          # a mesh file's coil dictionary
+    idx = {c: i for i, c in enumerate(d3d.F_COILS + d3d.E_COILS)}
+    for convert in (lambda **k: d3d.to_measurement_set(st, **k), lambda **k: d3d.to_constraints(st, idx, **k)):
+        with pytest.raises(ValueError, match=r"pass mesh_coil_turns=.*load_gs_mesh"):
+            convert()
+        with pytest.raises(ValueError, match=r"differ for 18 F-coil\(s\): F1A \(58 vs 1\).*coil_turn_conversion="
+                                             r"'per_mesh_turn'"):
+            convert(mesh_coil_turns=one)
+    # stated conversion: 1000 A per description turn x 58 turns = 58000 A per mesh turn; sigma 30 A x 58
+    g = d3d.to_measurement_set(st, mesh_coil_turns=one, coil_turn_conversion="per_mesh_turn").groups["pf_current"]
+    assert g.measured[0] == pytest.approx(58000.0, rel=1e-15) and g.sigma[0] == pytest.approx(30.0 * 58, rel=1e-14)
+    assert g.measured[9] == pytest.approx(58000.0, rel=1e-15) and g.measured[18] == 2000.0      # E-coils as stored
+    assert len(g.meta["coil_turns"]["differ"]) == 18 and g.meta["coil_turns"]["differ"]["F9B"]["ratio"] == 55.0
+    c = d3d.to_constraints(st, idx, mesh_coil_turns=one, coil_turn_conversion="per_mesh_turn")
+    assert c["constraints"]["pf_current"][0].val == pytest.approx(58000.0, rel=1e-15)
+    assert c["record"]["coil_turns"]["conversion"] == "per_mesh_turn"
+    # equal turns: nothing converted, nothing differs; without coil currents no mesh turns are needed
+    same = d3d.to_measurement_set(st, mesh_coil_turns=MESH_TURNS).groups["pf_current"]
+    assert np.array_equal(same.measured, st.tables["pf_current"].measured) and same.meta["coil_turns"]["differ"] == {}
+    d3d.to_measurement_set(st, groups=["ip"])
+    with pytest.raises(ValueError, match="conversion must be"):
+        d3d.coil_turns_check(st, one, conversion="per_device_turn")
 
 
 # ------------------------------------------------------------------------------------------------ MSE
@@ -333,7 +364,7 @@ def test_reversed_current_constraints_are_the_mirror_image(tmp_path, device):
     pos = d3d.kfile_tables(_kfile(tmp_path, _in1(**bt), {}, "kpos"), device, groups=_NO_MSE, **KW)
     neg = d3d.kfile_tables(_kfile(tmp_path, _mirrored_in1(**bt), {}, "kneg"), device, groups=_NO_MSE, **KW)
     assert pos.meta["F0"] == neg.meta["F0"] == -2.0 * 1.6955
-    cp, cn = d3d.to_constraints(pos, idx), d3d.to_constraints(neg, idx)
+    cp, cn = (d3d.to_constraints(x, idx, mesh_coil_turns=MESH_TURNS) for x in (pos, neg))
     for g in _NO_MSE:
         assert len(cp["constraints"][g]) == len(cn["constraints"][g]) > 0, g
         for a, b in zip(cp["constraints"][g], cn["constraints"][g]):
@@ -348,13 +379,13 @@ def test_reversed_current_constraints_are_the_mirror_image(tmp_path, device):
     assert rn["F0"] == -2.0 * 1.6955
     # without BTOR: the same mirror from the current's sign, no field direction recorded
     nob = d3d.kfile_tables(_kfile(tmp_path, _mirrored_in1(), {}, "knob"), device, groups=_NO_MSE, **KW)
-    cb = d3d.to_constraints(nob, idx)
+    cb = d3d.to_constraints(nob, idx, mesh_coil_turns=MESH_TURNS)
     assert [c.val for c in cb["constraints"]["flux_loop"]] == [c.val for c in cn["constraints"]["flux_loop"]]
     assert cb["record"]["orientation"]["discharge"]["bt_sign"] is None and cb["record"]["orientation"]["F0"] is None
     # with the MSE group
     two = d3d.kfile_tables(_kfile(tmp_path, _mirrored_in1(**bt), None, "kmse"), device, er_corrected=True, **KW)
     with pytest.raises(ValueError, match="MSE"):
-        d3d.to_constraints(two, idx)
+        d3d.to_constraints(two, idx, mesh_coil_turns=MESH_TURNS)
 
 
 def test_measurement_set_declares_the_discharge_directions_and_signed_f0(tmp_path, device):
@@ -364,17 +395,18 @@ def test_measurement_set_declares_the_discharge_directions_and_signed_f0(tmp_pat
     from OpenFUSIONToolkit.TokaMaker.kinetic.forward import orientation_record
     st = d3d.kfile_tables(_kfile(tmp_path, _mirrored_in1(BTOR=[-2.0], RCENTR=[1.6955])), device, er_corrected=True,
                           **KW)
-    ms = d3d.to_measurement_set(st)
+    ms = d3d.to_measurement_set(st, mesh_coil_turns=MESH_TURNS)
     assert ms.meta["discharge_orientation"] == {"ip_sign": -1.0, "bt_sign": -1.0}
     assert ms.meta["F0"] == -2.0 * 1.6955 and ms.groups["ip"].measured[0] == -1.0e6
     o, rec = orientation_record(ms, ms.meta["F0"])
     assert (o.sign_ip, o.sign_bt) == (-1.0, -1.0)
     with pytest.raises(ValueError, match="B_T sign"):
         orientation_record(ms, -ms.meta["F0"])
-    assert d3d.to_measurement_set(st, f0=3.0).meta["discharge_orientation"]["bt_sign"] == 1.0
+    ms3 = d3d.to_measurement_set(st, f0=3.0, mesh_coil_turns=MESH_TURNS)
+    assert ms3.meta["discharge_orientation"]["bt_sign"] == 1.0
     plain = d3d.kfile_tables(_kfile(tmp_path, _in1(), None, "kplain"), device, er_corrected=True, **KW)
     assert d3d.discharge_orientation(plain) == (None, None)
-    assert "discharge_orientation" not in d3d.to_measurement_set(plain).meta
+    assert "discharge_orientation" not in d3d.to_measurement_set(plain, mesh_coil_turns=MESH_TURNS).meta
     o, f0 = d3d.discharge_orientation(plain, f0=-3.4)
     assert (o.sign_ip, o.sign_bt, f0) == (1.0, -1.0, -3.4)
 
@@ -405,7 +437,7 @@ def test_efit_array_tables_read_folded_weights(device):
     assert fl.sigma[0] == pytest.approx(TWO_PI * 1e-3, rel=1e-15) and list(fl.weight) == [1.0, 0.0, 0.0]
     assert pr.sigma == pytest.approx([1e-3, 1e-3], rel=1e-15) and ip.sigma[0] == pytest.approx(3e3, rel=1e-15)
     assert mse.sigma == pytest.approx([0.01, 0.01], rel=1e-15) and list(mse.weight) == [1.0, 1.0]
-    ms = d3d.to_measurement_set(st)
+    ms = d3d.to_measurement_set(st, mesh_coil_turns=MESH_TURNS)
     assert ms.groups["mse"].sigma[0] == pytest.approx(0.01, rel=1e-15)   # not 0.01^2: the weight is not folded twice
     # the arrays without any stored uncertainty: the same uncertainties on every fitted channel
     bare = {k: v for k, v in _arrays().items() if not k.startswith("SIG")}
@@ -432,7 +464,7 @@ def test_efit_array_tables(device):
     assert st.time == 2.5 and set(st.tables) == {"flux_loop", "bpol_probe", "pf_current", "ip", "mse"}
     fl = st.tables["flux_loop"]
     assert list(fl.valid) == [True, False, False] and fl.meta["absolute_offset"] == pytest.approx(-TWO_PI * 0.2)
-    c = d3d.to_constraints(st, missing_coils="skip")["constraints"]["flux_loop"]
+    c = d3d.to_constraints(st, missing_coils="skip", mesh_coil_turns=MESH_TURNS)["constraints"]["flux_loop"]
     assert c[0].val == pytest.approx(TWO_PI * 0.2)                   # 2 pi (SILOPT + PSIREF) of the reference loop
     pf = st.tables["pf_current"]
     assert pf.measured[0] == pytest.approx(1000.0) and pf.sigma[0] == pytest.approx(10.0)   # / 58 turns
@@ -461,7 +493,7 @@ def test_measurement_set_passes_the_fit_checks(tmp_path, device):
     from OpenFUSIONToolkit.TokaMaker.kinetic.forward import orientation_record
     from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import MeasurementSet
     st = d3d.kfile_tables(_kfile(tmp_path), device, er_corrected=True, **KW)
-    ms = d3d.to_measurement_set(st)
+    ms = d3d.to_measurement_set(st, mesh_coil_turns=MESH_TURNS)
     assert isinstance(ms, MeasurementSet) and ms.time == 2.5 and ms.time_window == pytest.approx(0.02)
     assert set(ms.groups) == {"flux_loop", "bpol_probe", "ip", "diamagnetic_flux", "pf_current", "mse"}
     # probe directions (cos AMP2, sin AMP2): 90 deg -> (0, 1); 30 deg -> (0.8660..., 0.5); lengths SMP2; NSMP2 25

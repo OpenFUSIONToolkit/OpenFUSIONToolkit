@@ -392,8 +392,9 @@ def test_fit_kinds_choose_the_groups(tmp_path, device):
     # the tables from the file equal the reader's on the same arrays
     ref = d3d.efit_array_tables(arrays_at(2), device, groups=sorted(magnetic), **ARR)
     _same_tables(mag, ref)
-    assert set(d3d.to_measurement_set(mag).groups) == magnetic
-    assert set(d3d.to_constraints(mag, missing_coils="skip")["constraints"]) == magnetic
+    assert set(d3d.to_measurement_set(mag, mesh_coil_turns=base.MESH_TURNS).groups) == magnetic
+    assert set(d3d.to_constraints(mag, missing_coils="skip", mesh_coil_turns=base.MESH_TURNS)["constraints"]) == \
+        magnetic
     kin = d3d.slice_tables(path, 2.5, fit="kinetic", **ARR)
     assert set(kin.tables) == magnetic
     with pytest.raises(ValueError, match="er_corrected"):
@@ -403,7 +404,7 @@ def test_fit_kinds_choose_the_groups(tmp_path, device):
     _same_tables(mm, d3d.efit_array_tables(arrays_at(2), device, er_corrected=True, groups=sorted(magnetic) + ["mse"],
                                            **ARR))
     km = d3d.slice_tables(path, 2.5, fit="kinetic", mse=True, er_corrected=True, **ARR)
-    assert set(d3d.to_measurement_set(km).groups) == magnetic | {"mse"}
+    assert set(d3d.to_measurement_set(km, mesh_coil_turns=base.MESH_TURNS).groups) == magnetic | {"mse"}
     with pytest.raises(ValueError, match="fit='magnetics_mse'"):
         d3d.slice_tables(path, 2.5, mse=True, er_corrected=True, **ARR)
     with pytest.raises(ValueError, match="fit must be one of"):
@@ -430,7 +431,8 @@ def test_slice_time_and_statements_are_checked(tmp_path, device):
     # F0 from the run's BCENTR x RZERO, with the directions declared to the fit
     st = d3d.slice_tables(path, 2.5, **ARR)
     assert st.meta["F0"] == -2.0 * 1.6955 and "BCENTR x RZERO" in st.meta["F0_source"]
-    assert d3d.to_measurement_set(st).meta["discharge_orientation"] == {"ip_sign": 1.0, "bt_sign": -1.0}
+    assert d3d.to_measurement_set(st, mesh_coil_turns=base.MESH_TURNS).meta["discharge_orientation"] == {
+        "ip_sign": 1.0, "bt_sign": -1.0}
     # a time base the server states in seconds is read in seconds
     p2 = str(tmp_path / "s.h5")
     nodes = efit_server()

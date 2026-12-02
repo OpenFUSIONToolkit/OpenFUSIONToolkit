@@ -394,9 +394,9 @@ def kinetic_inputs(data, t, *, max_gap_s, time_window=None, profile_source=None,
 # Channel tables -> the kinetic fit's measurement set
 # =====================================================================================================
 _COPY_META = ("sigma_rule", "sigma_model_id", "weight_convention", "sigma_source", "coils_form", "coils_form_rule",
-              "coils_form_evidence", "FITSIREF", "reference_convention", "siref", "NSLREF", "kersil", "bit_source", "coil_roles", "IECURR", "units",
-              "current_convention", "not_fitted_by_efit", "unfitted_coils", "er_corrected", "KEECUR", "n_active",
-              "no_data_sentinel")
+              "coils_form_evidence", "FITSIREF", "reference_convention", "siref", "NSLREF", "kersil", "bit_source",
+              "coil_roles", "IECURR", "units", "current_convention", "not_fitted_by_efit", "unfitted_coils",
+              "er_corrected", "KEECUR", "n_active", "no_data_sentinel")
 
 
 def _weighted(t, ok):
@@ -428,8 +428,76 @@ def discharge_orientation(slice_tables, f0=None):
     return Orientation.from_values(meas[ok[0]], f0, source="measured Ip (first valid sample) and F0"), f0
 
 
+#: Conversions of the coil currents a caller may state when the description's turns differ from the mesh's.
+COIL_TURN_CONVERSIONS = ("per_mesh_turn",)
+
+
+def coil_turns_check(slice_tables, mesh_coil_turns, conversion=None, rtol=1e-9):
+    '''Compare the F-coil turns of the description (``TURNFC``) with the turns of the solver mesh's coils.
+
+    The tables give F-coil currents in amperes per turn of the description (ampere-turns / ``TURNFC``); the solver's
+    coil current (``coil_current_con``, the kinetic fit's ``pf_current``) is per turn of the mesh's coil region.  When
+    the two turn counts differ, the measured currents would be wrong by their ratio.  Nothing is converted unless
+    the caller states it.
+
+    @param mesh_coil_turns ``{coil name: turns}``, or the coil dictionary of the mesh file
+    (``TokaMaker.meshing.load_gs_mesh(...)[3]``, whose entries carry ``"nturns"``)
+    @param conversion ``None`` (a mismatch is refused) or ``"per_mesh_turn"`` (currents and uncertainties of the
+    differing coils times ``TURNFC / mesh turns``: ampere-turns per mesh turn)
+    @param rtol Relative tolerance of "equal turns"
+    @result ``(factors, record)``: ``factors`` per channel of the ``pf_current`` table (1 where unchanged)
+    '''
+    t = slice_tables.tables.get("pf_current")
+    if t is None:
+        return None, {"checked": False, "reason": "no pf_current group"}
+    if conversion not in (None,) + COIL_TURN_CONVERSIONS:
+        raise ValueError(f"conversion must be None or one of {COIL_TURN_CONVERSIONS}")
+    mesh = {str(k): float(v["nturns"] if isinstance(v, dict) else v) for k, v in dict(mesh_coil_turns).items()}
+    dev = t.meta.get("device_turns")
+    if not isinstance(dev, dict):
+        raise ValueError("the pf_current table does not state the description's coil turns (device_turns)")
+    factors = np.ones(len(t.labels))
+    differ, absent = {}, []
+    for i, lab in enumerate(t.labels):
+        if lab not in dev:
+            continue
+        if lab not in mesh:
+            absent.append(lab)
+            continue
+        d, m = float(dev[lab]), mesh[lab]
+        if not (np.isfinite(m) and m > 0):
+            raise ValueError(f"mesh coil {lab}: turns {m!r} are not a positive number")
+        if not np.isclose(d, m, rtol=rtol, atol=0.0):
+            differ[lab] = {"description": d, "mesh": m, "ratio": d / m}
+            factors[i] = d / m
+    rec = {"checked": True, "convention": t.meta.get("current_convention"), "conversion": conversion,
+           "differ": differ, "not_in_mesh": absent,
+           "e_coils": "as stored (the description has no E-coil turns): not checked"}
+    if differ and conversion is None:
+        show = ", ".join(f"{k} ({v['description']:g} vs {v['mesh']:g})" for k, v in list(differ.items())[:6])
+        raise ValueError(f"coil turns of the description and of the mesh differ for {len(differ)} F-coil(s): {show}. "
+                         "The measured coil currents are amperes per turn of the description; the solver's are per "
+                         "turn of the mesh coil, so they would be wrong by that ratio.  Use a description whose "
+                         "turns are the mesh's, or state coil_turn_conversion='per_mesh_turn' (ampere-turns per mesh "
+                         "turn); refused")
+    if not differ:
+        factors = None
+    return factors, rec
+
+
+def _pf_turns(st, groups, mesh_coil_turns, conversion):
+    '''The coil-turns check on the path to the fit inputs: per-channel factors of the pf_current group, record'''
+    if "pf_current" not in groups:
+        return None, {"checked": False, "reason": "no pf_current group"}
+    if mesh_coil_turns is None:
+        raise ValueError("pf_current: the coil currents are amperes per turn of the description; pass "
+                         "mesh_coil_turns=... (the solver mesh's coil turns, e.g. load_gs_mesh(<mesh>)[3]) so that "
+                         "they are checked against the mesh's (coil_turns_check), or leave pf_current out of groups")
+    return coil_turns_check(st, mesh_coil_turns, conversion)
+
+
 def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, point_probes=False, groups=None,
-                       f0=None):
+                       f0=None, mesh_coil_turns=None, coil_turn_conversion=None):
     '''The kinetic fit's ``kinetic.interfaces.MeasurementSet`` from :class:`SliceTables`.
 
     Per group (units and signs of the fit's ``kinetic.diagnostics``):
@@ -444,9 +512,11 @@ def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, poin
       ``probe_n_avg`` (default: the description's ``NSMP2``; refused when neither states it) unless
       ``point_probes``;
     * ``ip`` [A], ``diamagnetic_flux`` [Wb]: as in the tables;
-    * ``pf_current`` [A per turn]: ``geometry["coil_names"]`` and ``meta["coil_roles"]`` (``fitted`` / ``held`` /
-      ``free``); coils EFIT did not fit keep weight 1 and are scored, not fitted (the fit fits only ``fitted``
-      coils);
+    * ``pf_current`` [A per turn of the mesh coil]: ``geometry["coil_names"]`` and ``meta["coil_roles"]``
+      (``fitted`` / ``held`` / ``free``); coils EFIT did not fit keep weight 1 and are scored, not fitted (the fit
+      fits only ``fitted`` coils).  The table's currents are per turn of the description: ``mesh_coil_turns`` (the
+      mesh's coil turns) is required and checked against the description's turns by :func:`coil_turns_check`
+      (``coil_turn_conversion`` as there; the record is ``meta["coil_turns"]``);
     * ``mse``: ``quantity = "tan_polarisation_angle"``, IMAS coefficients, ``er_corrected`` as stated.  The fit uses
       MSE as a fit constraint only when it is declared E_r-corrected; the score refuses an E_r supplied with
       E_r-corrected data.  No ``field_orientation`` is set (the fit's default).
@@ -464,6 +534,7 @@ def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, poin
     if not np.isfinite(st.time_window):
         raise ValueError("the slice's time_window is not finite: state it when building the tables")
     names = list(groups) if groups is not None else list(st.tables)
+    turns, turns_rec = _pf_turns(st, names, mesh_coil_turns, coil_turn_conversion)
     out = {}
     for g in names:
         if g not in st.tables:
@@ -472,6 +543,8 @@ def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, poin
         ok = np.asarray(t.valid, bool) & (np.asarray(t.weight, float) > 0)
         sig, wt = _weighted(t, ok)
         meas = np.asarray(t.measured, float).copy()
+        if g == "pf_current" and turns is not None:
+            meas, sig = meas * turns, sig * turns
         geo, meta = {}, {k: t.meta[k] for k in _COPY_META if k in t.meta}
         meta["sigma_model"] = t.meta.get("sigma_model_id", "unstated")
         meta["sigma"] = "table sigma / EFIT fit weight"
@@ -505,6 +578,7 @@ def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, poin
                 meta.update(probe_model="finite_length", probe_n_avg=int(n_avg))
         elif g == "pf_current":
             geo = {"coil_names": list(t.geometry.get("coil_names", t.labels))}
+            meta["coil_turns"] = turns_rec
         elif g == "mse":
             if t.meta.get("quantity") != "tan":
                 raise ValueError("MSE: the table does not hold tan(gamma)")
@@ -530,7 +604,8 @@ def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, poin
 # Channel tables -> the solver's reconstruction constraints
 # =====================================================================================================
 def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_probes=False, mse_E_R=None,
-                   unused="skip", missing_coils="refuse", fit_unfitted_coils=False, fitted_reference=False, f0=None):
+                   unused="skip", missing_coils="refuse", fit_unfitted_coils=False, fitted_reference=False, f0=None,
+                   mesh_coil_turns=None, coil_turn_conversion=None):
     '''Constraint objects of ``TokaMaker.reconstruction`` from :class:`SliceTables`.
 
     The fit weight is folded into the error (``err = sigma / weight``).  Flux loops become ``fluxLoop_con`` on the
@@ -541,9 +616,10 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
     are ``coil_current_con`` [A per turn] on ``coil_index[name]`` (e.g. ``{k: v['id'] for k, v in
     mygs.coil_sets.items()}``); only coils whose role is ``"fitted"`` are active (``use=True``): ``"held"`` and
     ``"free"`` coils are added with ``use=False`` unless ``fit_unfitted_coils=True``; a coil the mesh does not have
-    raises unless ``missing_coils="skip"``.  MSE chords are ``MSE_con`` (``quantity='tan'``): E_r-corrected data
-    take ``E_R = 0`` and refuse a supplied ``mse_E_R``; uncorrected data need ``mse_E_R`` (one value per chord
-    [V/m], zeros allowed and recorded).
+    raises unless ``missing_coils="skip"``.  The currents are checked against the mesh's coil turns
+    (``mesh_coil_turns``, required with coil currents; :func:`coil_turns_check` with ``coil_turn_conversion``).
+    MSE chords are ``MSE_con`` (``quantity='tan'``): E_r-corrected data take ``E_R = 0`` and refuse a supplied
+    ``mse_E_R``; uncorrected data need ``mse_E_R`` (one value per chord [V/m], zeros allowed and recorded).
 
     The solver reconstructs with a positive plasma current.  A discharge with ``Ip < 0`` (the sign of the first valid
     Ip sample) is given as its mirror image, with the kinetic fit's maps (``kinetic.orientation``): the plasma current
@@ -566,9 +642,11 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
     if missing_coils not in ("refuse", "skip"):
         raise ValueError("missing_coils must be 'refuse' or 'skip'")
     from OpenFUSIONToolkit.TokaMaker.kinetic import orientation as ori
+    turns, turns_rec = _pf_turns(slice_tables, list(slice_tables.tables), mesh_coil_turns, coil_turn_conversion)
     cons, labs, skipped = {}, {}, {}
     rec = {"error": "sigma / EFIT fit weight", "probe_model": None, "probe_n_avg": None, "mse_E_R": None,
-           "coils_active": "fitted" + (", held and free (fit_unfitted_coils)" if fit_unfitted_coils else " only")}
+           "coils_active": "fitted" + (", held and free (fit_unfitted_coils)" if fit_unfitted_coils else " only"),
+           "coil_turns": turns_rec}
     o, F0 = discharge_orientation(slice_tables, f0)
     if o is None and "ip" in slice_tables.tables:
         # no F0: the current direction alone sets every map here (the toroidal field's sign is not used)
@@ -636,6 +714,7 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
                 skipped[g].append(lab)
                 continue
             err = float(t.sigma[i] / t.weight[i]) if t.weight[i] > 0 else float(t.sigma[i])
+            fac = float(turns[i]) if g == "pf_current" and turns is not None else 1.0
             if g == "flux_loop":
                 c = fluxLoop_con(loc=[t.geometry["r"][i], t.geometry["z"][i]], val=float(val[i]), err=abs(f) * err,
                                  use=ok)
@@ -654,8 +733,8 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
                         skipped[g].append(lab)
                         continue
                     raise ValueError(f"coil {lab!r} has no index in coil_index (pass missing_coils='skip' to drop it)")
-                c = coil_current_con(ind=int(coil_index[lab]), val=ori.to_solve_frame(float(t.measured[i]), o), err=err,
-                                     use=ok)
+                c = coil_current_con(ind=int(coil_index[lab]), val=ori.to_solve_frame(fac * float(t.measured[i]), o),
+                                     err=fac * err, use=ok)
             elif g == "mse":
                 c = MSE_con(loc=[float(t.geometry["r"][i]), float(t.geometry["z"][i])],
                             coefs=t.geometry["coefficients"][i], val=float(t.measured[i]), err=err, quantity="tan",

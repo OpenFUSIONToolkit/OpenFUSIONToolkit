@@ -87,7 +87,7 @@ with open("k_synthetic", "w") as fh:
 
 dev = d3d.device_from_mhdin("mhdin.dat")
 st = d3d.kfile_tables("k_synthetic", dev, er_corrected=True, efit_constants=d3d.EFIT_DEFAULTS)
-ms = d3d.to_measurement_set(st)
+ms = d3d.to_measurement_set(st, mesh_coil_turns=dict(zip(d3d.F_COILS, turns)))
 fm.reconfigure(ms, lmode_boundary(), case_id="d3d")          # the forward model's own checks and rows
 tab = score(gs, ms)
 res = {g: float(np.max(np.abs(tab.residual(g)))) for g in ms.groups}

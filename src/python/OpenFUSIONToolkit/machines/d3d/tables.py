@@ -474,7 +474,9 @@ def _coil_table(nl, device, table, arrays, unfitted_coils, stored):
             else:
                 roles[lab] = "held" if iecurr == 1.0 else "undetermined"
     extra = {"coil_roles": roles, "IECURR": iecurr, "bit_source": "; ".join(src), "units": "A per turn",
-             "current_convention": {"BRSP": "k-file ampere-turns / TURNFC", "ECURRT": "as written (A)"},
+             "current_convention": {"BRSP": "k-file ampere-turns / TURNFC: amperes per turn of the description",
+                                    "ECURRT": "as written (A)"},
+             "device_turns": dict(zip(device.f_coils["labels"], (float(x) for x in device.f_coils["turns"]))),
              "coil_arrays": {k: names[k] for k, _, _ in parts}}
     sig = None if stored is None else _stored(stored, "pf_current", len(labels))
     return table("pf_current", val, fwt, bit, labels, {"coil_names": list(labels)}, scale=scale, extra=extra,
@@ -685,6 +687,10 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
             wt = t.meta["efit_fit_weight"]
             t.meta.update(coil_roles={lab: ("fitted" if wt[i] > 0 else "free") for i, lab in enumerate(t.labels)},
                           units="A per turn", unfitted_coils=unfitted_coils,
+                          current_convention={"FCCURT": "ampere-turns / TURNFC: amperes per turn of the description",
+                                              "ECCURT": "as stored (A)"},
+                          device_turns=dict(zip(device.f_coils["labels"],
+                                                (float(x) for x in device.f_coils["turns"]))),
                           not_fitted_by_efit=[t.labels[i] for i in np.nonzero(wt <= 0)[0]])
             out.tables[g] = t
         elif g in ("ip", "diamagnetic_flux"):
