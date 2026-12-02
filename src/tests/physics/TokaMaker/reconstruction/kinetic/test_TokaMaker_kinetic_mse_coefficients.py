@@ -19,11 +19,16 @@ projection of ``E`` on that plane, and gamma is its angle from ``h`` toward ``Z`
 which is the EFIT form with ``A1 = cos(a - b)``, ``A2 = cos a``, ``A3 = -sin a``, ``A4 = 0``, ``A5 = sin(b) / v``,
 ``A6 = 1 / v``, ``A7 = 0``.  The test computes ``E`` and the angle with vector algebra (``numpy.cross`` and
 projections) and compares with the package's coefficient form, so a swapped coefficient slot or sign shows.
+
+The E_r correction (``mse_er_correction``) is checked on synthetic chords: angles made by the coefficient form with
+an electric field and corrected with the same field return the angle of the same magnetic field without one, to
+round-off (a few operations on values of order one: about 1e-15; the bound 1e-12 leaves three decades); with no
+electric field the measured value is returned unchanged; chords with only A1, A2 and A5 give the first-order form.
 """
 import numpy as np
 import pytest
 
-from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_from_field
+from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_er_correction, mse_from_field
 from OpenFUSIONToolkit.TokaMaker.kinetic.measurements import (efit_to_imas_coefficients,
                                            imas_to_efit_coefficients, tan_gamma_imas)
 
@@ -124,3 +129,61 @@ def test_signs_follow_the_field():
         mapped = float(mse_from_field(B[None, :], c, sign_pol=sp, sign_tor=st)[0])
         assert mapped == pytest.approx(float(mse_from_field((B * (sp, st, sp))[None, :], c)[0]), rel=1e-14)
         assert mapped == pytest.approx(np.arctan(_sigma_tan_gamma(a, b, v, B * (sp, st, sp))), rel=1e-12)
+
+
+def _chords(n, rng, full):
+    """n synthetic chords: EFIT-form coefficients near those of a tangential beam view, or (full) all 9 IMAS
+    coefficients; fields of a tokamak edge-to-core range, E_R and E_Z up to 50 kV/m."""
+    if full:
+        c = rng.uniform(-0.3, 0.3, size=(n, 9))
+        c[:, 0] = rng.uniform(0.6, 1.0, n)
+        c[:, 6] = rng.uniform(0.6, 1.0, n)
+        c[:, 3] = rng.uniform(-2e-6, 2e-6, n)
+        c[:, 7:9] = rng.uniform(-2e-6, 2e-6, size=(n, 2))
+    else:
+        c = np.array([efit_to_imas_coefficients(rng.uniform(0.6, 1.0), rng.uniform(0.6, 1.0), rng.uniform(-0.3, 0.3),
+                                                rng.uniform(-0.05, 0.05), rng.uniform(-2e-6, 2e-6),
+                                                rng.uniform(-2e-6, 2e-6), rng.uniform(-1e-7, 1e-7)) for _ in range(n)])
+    B = np.column_stack((rng.uniform(-0.3, 0.3, n), rng.choice([-1.0, 1.0], n) * rng.uniform(1.0, 2.5, n),
+                         rng.uniform(-0.4, 0.4, n)))
+    return c, B, rng.uniform(-5e4, 5e4, n), rng.uniform(-5e4, 5e4, n)
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("quantity", ["polarisation_angle", "tan_polarisation_angle"])
+def test_er_correction_recovers_the_angle_without_electric_field(full, quantity):
+    rng = np.random.default_rng(7)
+    c, B, er, ez = _chords(200, rng, full)
+    measured = mse_from_field(B, c, er, ez, quantity=quantity)
+    clean = mse_from_field(B, c, 0.0, 0.0, quantity=quantity)
+    got = mse_er_correction(measured, c, B, er, ez, quantity=quantity)
+    assert np.max(np.abs(got - clean)) < 1e-12
+    assert np.max(np.abs(measured - clean)) > 1e-3          # the electric field matters at this size
+
+
+def test_er_correction_is_the_identity_without_electric_field():
+    rng = np.random.default_rng(11)
+    c, B, _, _ = _chords(50, rng, True)
+    measured = mse_from_field(B, c, 0.0, 0.0)
+    assert np.array_equal(mse_er_correction(measured, c, B, 0.0), measured)
+    assert np.array_equal(mse_er_correction(measured, c, B, np.zeros(50), np.zeros(50)), measured)
+
+
+def test_er_correction_first_order_form_for_a1_a2_a5_chords():
+    rng = np.random.default_rng(3)
+    n = 40
+    a1, a2, a5 = rng.uniform(0.6, 1.0, n), rng.uniform(0.6, 1.0, n), rng.uniform(-2e-6, 2e-6, n)
+    c = np.array([efit_to_imas_coefficients(x, y, 0.0, 0.0, z, 0.0, 0.0) for x, y, z in zip(a1, a2, a5)])
+    B = np.column_stack((rng.uniform(-0.3, 0.3, n), rng.uniform(1.0, 2.5, n), rng.uniform(-0.4, 0.4, n)))
+    er = rng.uniform(-5e4, 5e4, n)
+    t = mse_from_field(B, c, er, 0.0, quantity="tan_polarisation_angle")
+    got = mse_er_correction(t, c, B, er, quantity="tan_polarisation_angle")
+    assert np.max(np.abs(got - (t - a5 * er / (a2 * B[:, 1])))) < 1e-12
+
+
+def test_er_correction_checks_its_inputs():
+    c, B = np.ones((2, 9)), np.ones((2, 3))
+    with pytest.raises(ValueError):
+        mse_er_correction([0.1, 0.2], c, B, 1.0, quantity="angle")
+    with pytest.raises(ValueError):
+        mse_er_correction([0.1, 0.2, 0.3], c, B, 1.0)

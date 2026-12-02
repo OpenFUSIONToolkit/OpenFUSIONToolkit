@@ -708,6 +708,53 @@ def mse_from_field(B, coefficients, e_r=0.0, e_z=0.0, sign_pol=1.0,
     return np.arctan(tg) if quantity == "polarisation_angle" else tg
 
 
+def mse_er_correction(measured, coefficients, B, e_r, e_z=0.0, quantity="polarisation_angle"):
+    """Remove the electric-field terms from measured MSE angles: the angle each chord would measure in the same
+    magnetic field with ``E_R = E_Z = 0``, the form the fit models for a group declared E_r-corrected.
+
+    Coefficients and frame as :func:`mse_from_field` (IMAS order; the EFIT form ``A1 .. A7`` maps onto it, B. W. Rice
+    et al., Phys. Rev. Lett. 79, 2694 (1997)).  With ``t`` the measured ``tan(gamma)``, the vertical field that
+    the chord saw follows from the coefficient form solved for ``B_Z``::
+
+        B_Z = (t (c5 B_R + c6 B_phi + c7 E_R + c8 E_Z) - c1 B_R - c2 B_phi - c3 E_R) / (c0 - c4 t)
+
+    and the corrected tangent is the form with that ``B_Z`` and no electric field::
+
+        t_0 = (c0 B_Z + c1 B_R + c2 B_phi) / (c4 B_Z + c5 B_R + c6 B_phi)
+
+    This is exact for the coefficient form.  The measured angle fixes ``B_Z``; ``B_R`` and ``B_phi`` [T] (``B``,
+    ``(n, 3)`` = ``(B_R, B_phi, B_Z)`` at the chords, its ``B_Z`` column is not used) enter only beside the
+    electric-field terms, so their error matters at the size of the correction itself.  For a chord with only
+    ``A1``, ``A2`` and ``A5`` (``c4 = c5 = c7 = c8 = c1 = c2 = 0``) it reduces to the usual first-order form
+    ``t_0 = t - A5 E_R / (A2 B_phi)``.
+
+    Signs: ``B`` in the lab with the discharge's current and field directions, in the right-handed ``(R, phi, Z)``
+    frame of the coefficients; ``E_R`` [V/m] positive outward along R, ``E_Z`` [V/m] positive upward (scalars or
+    per-chord arrays).  ``measured`` is ``gamma`` [rad] or ``tan(gamma)`` (``quantity``, as
+    :data:`MSE_QUANTITIES`) and the result is the same quantity.  Where both ``E_R`` and ``E_Z`` are zero the
+    measured value is returned unchanged; where ``c0 - c4 t`` or the corrected denominator is zero the result is NaN.
+    """
+    if quantity not in MSE_QUANTITIES:
+        raise ValueError(f"mse_er_correction: quantity must be one of {MSE_QUANTITIES}")
+    m = np.asarray(measured, dtype=float).ravel()
+    B = np.asarray(B, dtype=float).reshape(-1, 3)
+    c = np.asarray(coefficients, dtype=float).reshape(-1, 9)
+    if not (c.shape[0] == B.shape[0] == m.size):
+        raise ValueError("mse_er_correction: one measured value, one row of 9 coefficients and one field per chord")
+    er = np.broadcast_to(np.asarray(e_r, dtype=float), m.shape)
+    ez = np.broadcast_to(np.asarray(e_z, dtype=float), m.shape)
+    t = np.tan(m) if quantity == "polarisation_angle" else m
+    br, bphi = B[:, 0], B[:, 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bz = ((t * (c[:, 5] * br + c[:, 6] * bphi + c[:, 7] * er + c[:, 8] * ez) - c[:, 1] * br - c[:, 2] * bphi
+               - c[:, 3] * er) / (c[:, 0] - c[:, 4] * t))
+        den = c[:, 4] * bz + c[:, 5] * br + c[:, 6] * bphi
+        t0 = (c[:, 0] * bz + c[:, 1] * br + c[:, 2] * bphi) / den
+    t0 = np.where(np.isfinite(t0) & (den != 0.0), t0, np.nan)
+    out = np.arctan(t0) if quantity == "polarisation_angle" else t0
+    return np.where((er == 0.0) & (ez == 0.0), m, out)
+
+
 def _mse_num_den(B, coefficients, e_r, e_z, sign_pol, sign_tor):
     """Numerator and denominator of :func:`mse_from_field`."""
     B = np.asarray(B, dtype=float).reshape(-1, 3)
