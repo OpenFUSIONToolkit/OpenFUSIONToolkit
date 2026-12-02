@@ -43,7 +43,7 @@ def arrays_at(k):
     '''EFIT arrays at time index k: the base test's arrays (at k = 2, 2500 ms, exactly) with the measured values
     shifted by 0.001 (k - 2), plus a diamagnetic group'''
     a = {key.upper(): np.asarray(v, float) for key, v in base._arrays().items()}
-    a.update(DIAMAG=np.array([1.5e-3]), SIGDIA=np.array([1e-4]), FWTDIA=np.array([1.0]), CDFLUX=np.array([1.5e-3]),
+    a.update(DIAMAG=np.array([1.5e-3]), SIGDIA=np.array([1e-4]), FWTDIA=np.array([1e4]), CDFLUX=np.array([1.5e-3]),
              CHIDFLUX=np.array([0.0]))
     for key in MEASURED:
         a[key] = a[key] + 0.001 * (k - 2)
@@ -385,8 +385,10 @@ def test_fit_kinds_choose_the_groups(tmp_path, device):
     magnetic = {"flux_loop", "bpol_probe", "pf_current", "ip", "diamagnetic_flux"}
     mag = d3d.slice_tables(path, 2.5, **ARR)
     assert set(mag.tables) == magnetic and mag.meta["fit_kind"] == "magnetics"
-    assert mag.meta["uncertainty_source"]["route"] == "stored" and mag.meta["uncertainty_source"]["nodes"][
-        "pf_current"] == ["SIGFCC", "SIGECC"]
+    us = mag.meta["uncertainty_source"]
+    assert us["route"] == "stored" and us["weight_convention"] == "folded"
+    assert us["nodes"]["pf_current"] == {"weights": ["FWTFC", "FWTEC"],
+                                         "stored_uncertainty_checked": ["SIGFCC", "SIGECC"]}
     # the tables from the file equal the reader's on the same arrays
     ref = d3d.efit_array_tables(arrays_at(2), device, groups=sorted(magnetic), **ARR)
     _same_tables(mag, ref)
@@ -536,13 +538,36 @@ def test_stored_tree_shape_fetches_magnetics_and_mse(tmp_path, device):
     assert data["efit"][TREE]["measurements"]["MTIME"]["units"] == ""
     assert data["efit"][TREE]["measurements"]["SIGSIL"]["status"] == "not available"
     assert re.search(r"magnetics +MYEFIT: fetched \(23 nodes stored, 12 not available\)", d3d.describe_shot_file(path))
-    # the tables: no stored uncertainty, so no tables from the arrays; the message lists the sources
-    with pytest.raises(ValueError, match=r"holds no stored uncertainty or fit weight .*flux_loop: SIGSIL.*ip: "
-                                         r"SIGPASMA, FWTPASMA.*kfile=True.*efit_kersil.*efit_vbit.*"
-                                         r"allow_missing_bits.*No uncertainty is assumed"):
+    # the folded weights give every uncertainty but the plasma current's, which must be given: never assumed
+    with pytest.raises(ValueError, match=r"stores no plasma-current fit weight .*holds no k-file .*ip_sigma=<value in "
+                                         r"A>.*No uncertainty is assumed"):
         d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute")
-    # with the run's k-file, each named rule-based model gives the reader's tables, and the source is recorded
+    ref = d3d.efit_array_tables(arrays_at(2), device, time_window=0.02, flux_storage="absolute",
+                                groups=["flux_loop", "bpol_probe", "pf_current"])
+    st = d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", ip_sigma=4.0e3)
+    assert set(st.tables) == {"flux_loop", "bpol_probe", "pf_current", "ip"}
+    for g in ("flux_loop", "bpol_probe", "pf_current"):         # equal on every channel the run fitted
+        fitted = np.asarray(ref.tables[g].meta["efit_fit_weight"]) > 0
+        assert np.array_equal(st.tables[g].sigma[fitted], ref.tables[g].sigma[fitted]), g
+        assert np.array_equal(st.tables[g].valid[fitted], ref.tables[g].valid[fitted]), g
+    assert st.tables["ip"].sigma[0] == 4.0e3 and st.meta["uncertainty_source"]["nodes"]["ip"]["route"] == "caller"
+    # with a k-file of the discharge: EFIT's bit rule, max(SERROR |Ip|, VBIT BITIP) = max(0.03 x 1.001e6, 10 x 100)
     d3d.add_kfile(path, 5, base._kfile(tmp_path), source=TREE)
+    with pytest.raises(ValueError, match=r"holds k-file\(s\) \['kfile_test'\].*ip_sigma='kfile'"):
+        d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute")
+    st = d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", ip_sigma="kfile")
+    ip = st.tables["ip"]
+    assert ip.measured[0] == pytest.approx(1.0e6 + 0.0) and ip.sigma[0] == pytest.approx(0.03 * 1.0e6, rel=1e-14)
+    assert st.meta["uncertainty_source"]["nodes"]["ip"] == {"route": "k-file bit rule", "kfile": "kfile_test",
+                                                            "rule": "max(SERROR |x|, VBIT bit)"}
+    st2 = d3d.slice_tables(path, 2.51, time_window=0.02, flux_storage="absolute", ip_sigma="kfile")
+    assert st2.tables["ip"].measured[0] == pytest.approx(1.0e6 + 0.001)       # the stored Ip of that time
+    # a run that stores its Ip weight takes no ip_sigma
+    full = str(tmp_path / "full.h5")
+    d3d.fetch_discharge(5, full, conn(tmp_path), efit_tree=TREE, device=device, execute=host())
+    with pytest.raises(ValueError, match="remove ip_sigma"):
+        d3d.slice_tables(full, 2.5, time_window=0.02, flux_storage="absolute", ip_sigma=1.0)
+    # with the run's k-file, each named rule-based model gives the reader's tables, and the source is recorded
     groups = ["flux_loop", "bpol_probe", "pf_current", "ip", "diamagnetic_flux"]
     for opts in (dict(sigma_model="efit_kersil", kersil_reference="source", efit_constants=d3d.EFIT_DEFAULTS),
                  dict(sigma_model="efit_kersil", kersil_reference="siref", efit_constants=d3d.EFIT_DEFAULTS),
@@ -553,20 +578,25 @@ def test_stored_tree_shape_fetches_magnetics_and_mse(tmp_path, device):
         assert st.meta["uncertainty_source"]["selection"] == "named by the caller"
 
 
-def test_stored_weight_that_is_the_inverse_uncertainty_is_refused(tmp_path, device):
+def test_stored_weights_are_read_folded_and_checked(tmp_path, device):
     path = str(tmp_path / "d.h5")
     d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, mse=True, device=device,
                         execute=stored_like(drop=()))
-    st = d3d.slice_tables(path, 2.5, **ARR)
+    st = d3d.slice_tables(path, 2.5, fit="magnetics_mse", er_corrected=True, **ARR)
     assert st.meta["uncertainty_source"]["route"] == "stored"
+    assert st.tables["mse"].sigma == pytest.approx([0.01, 0.01], rel=1e-14)          # 1 / FWTGAM, = SIGGAM
     # MTIME without units: read in the reader's unit, and the assumption is recorded, as are the silent node units
     assert st.time == 2.5 and "server silent" in st.meta["time_base"]
     assert st.meta["assumptions"][0].startswith("MTIME carries no units from the server: read in ms")
     assert "carry no units from the server, read in their reader_units" in st.meta["assumptions"][1]
-    _same_tables(st, d3d.efit_array_tables(arrays_at(2), device, groups=sorted(st.tables), **ARR))
-    with pytest.raises(ValueError, match=r"\['mse'\] the stored fit weight times the stored uncertainty is 1.*count "
-                                         r"the uncertainty twice; refused.*kfile=True"):
-        d3d.slice_tables(path, 2.5, fit="magnetics_mse", er_corrected=True, **ARR)
+    _same_tables(st, d3d.efit_array_tables(arrays_at(2), device, groups=sorted(st.tables), er_corrected=True, **ARR))
+    # a tree whose stored uncertainty disagrees with its weights is refused, naming the group
+    nodes = efit_server()
+    nodes[M + "FWTGAM"] = {"data": np.ones_like(nodes[M + "FWTGAM"]["data"]), "units": ""}
+    p2 = str(tmp_path / "e.h5")
+    d3d.fetch_discharge(5, p2, conn(tmp_path), efit_tree=TREE, mse=True, device=device, execute=host(nodes=nodes))
+    with pytest.raises(ValueError, match="group 'mse': stored uncertainty x fit weight is not 1"):
+        d3d.slice_tables(p2, 2.5, fit="magnetics_mse", er_corrected=True, **ARR)
 
 
 def test_fetch_and_file_need_no_compiled_library(tmp_path, monkeypatch):

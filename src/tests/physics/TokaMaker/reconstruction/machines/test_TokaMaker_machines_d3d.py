@@ -381,15 +381,49 @@ def test_measurement_set_declares_the_discharge_directions_and_signed_f0(tmp_pat
 
 # ------------------------------------------------------------------------------------------------ EFIT arrays
 def _arrays():
+    '''Stored EFIT arrays of one time, as a run writes them: each fit weight folded with the uncertainty,
+    FWT = 1 / SIG on the fitted channels and 0 on the others'''
     return {"MTIME": [2500.0], "PSIREF": [0.2], "SILOPT": [0.0, 0.2, 0.3], "SIGSIL": [1e-3, 0.0, 1e-3],
-            "FWTSI": [1, 1, 0], "CSILOP": [0.1, 0.2, 0.3], "SAISIL": [0, 0, 0], "EXPMPI": [0.1, 0.2],
-            "SIGMPI": [1e-3, 1e-3], "FWTMP2": [1, 1], "CMPR2": [0.1, 0.2], "SAIMPI": [0, 0], "FCCURT": [5.8e4] * 18,
-            "SIGFCC": [580.0] * 18, "FWTFC": [1.0] * 17 + [0.0], "CCBRSP": [5.8e4] * 18, "CHIFCC": [0.0] * 18,
-            "ECCURT": [1.0] * 6, "SIGECC": [1.0] * 6, "FWTEC": [0.0] * 6, "CECURR": [1.0] * 6, "CHIECC": [0.0] * 6,
-            "plasma": [1e6], "SIGPASMA": [3e3], "FWTPASMA": [1.0], "CPASMA": [1e6], "CHIPASMA": [0.0],
-            "TANGAM": [0.1, 0.0], "SIGGAM": [0.01, 0.01], "FWTGAM": [1, 1], "CMGAM": [0.1, 0.0], "CHIGAM": [0, 0],
-            "RRGAM": [1.8, 1.9], "ZZGAM": [0, 0], "A1GAM": [0.7, 0.7], "A2GAM": [0.6, 0.6], "A3GAM": [0.1, 0.1],
-            "A4GAM": [0.0, 0.0]}
+            "FWTSI": [1e3, 0, 0], "CSILOP": [0.1, 0.2, 0.3], "SAISIL": [0, 0, 0], "EXPMPI": [0.1, 0.2],
+            "SIGMPI": [1e-3, 1e-3], "FWTMP2": [1e3, 1e3], "CMPR2": [0.1, 0.2], "SAIMPI": [0, 0],
+            "FCCURT": [5.8e4] * 18, "SIGFCC": [580.0] * 18, "FWTFC": [1.0 / 580.0] * 17 + [0.0],
+            "CCBRSP": [5.8e4] * 18, "CHIFCC": [0.0] * 18, "ECCURT": [1.0] * 6, "SIGECC": [1.0] * 6,
+            "FWTEC": [0.0] * 6, "CECURR": [1.0] * 6, "CHIECC": [0.0] * 6, "plasma": [1e6], "SIGPASMA": [3e3],
+            "FWTPASMA": [1.0 / 3e3], "CPASMA": [1e6], "CHIPASMA": [0.0], "TANGAM": [0.1, 0.0], "SIGGAM": [0.01, 0.01],
+            "FWTGAM": [100.0, 100.0], "CMGAM": [0.1, 0.0], "CHIGAM": [0, 0], "RRGAM": [1.8, 1.9], "ZZGAM": [0, 0],
+            "A1GAM": [0.7, 0.7], "A2GAM": [0.6, 0.6], "A3GAM": [0.1, 0.1], "A4GAM": [0.0, 0.0]}
+
+
+def test_efit_array_tables_read_folded_weights(device):
+    '''The uncertainty is 1 / FWT with weight 1 (FWT = 0: not fitted); a stored SIG is only checked; the same
+    tables without any stored SIG; SIG x FWT != 1 is refused; the convention is recorded in every table.'''
+    kw = dict(time_window=0.02, flux_storage="absolute", er_corrected=True)
+    st = d3d.efit_array_tables(_arrays(), device, **kw)
+    for g, t in st.tables.items():
+        assert t.meta["weight_convention"] == "folded" and t.meta["sigma_model_id"] == "efit_stored", g
+    fl, pr, ip, mse = (st.tables[g] for g in ("flux_loop", "bpol_probe", "ip", "mse"))
+    assert fl.sigma[0] == pytest.approx(TWO_PI * 1e-3, rel=1e-15) and list(fl.weight) == [1.0, 0.0, 0.0]
+    assert pr.sigma == pytest.approx([1e-3, 1e-3], rel=1e-15) and ip.sigma[0] == pytest.approx(3e3, rel=1e-15)
+    assert mse.sigma == pytest.approx([0.01, 0.01], rel=1e-15) and list(mse.weight) == [1.0, 1.0]
+    ms = d3d.to_measurement_set(st)
+    assert ms.groups["mse"].sigma[0] == pytest.approx(0.01, rel=1e-15)   # not 0.01^2: the weight is not folded twice
+    # the arrays without any stored uncertainty: the same uncertainties on every fitted channel
+    bare = {k: v for k, v in _arrays().items() if not k.startswith("SIG")}
+    sb = d3d.efit_array_tables(bare, device, **kw)
+    for g, t in st.tables.items():
+        b = sb.tables[g]
+        fitted = np.asarray(t.meta["efit_fit_weight"]) > 0
+        assert np.array_equal(b.sigma[fitted], t.sigma[fitted]) and np.array_equal(b.valid[fitted], t.valid[fitted])
+    # a coil EFIT did not fit is scored with its stored uncertainty, and has none without it
+    assert st.tables["pf_current"].valid[17] and not sb.tables["pf_current"].valid[17]
+    assert "SIGFCC" in sb.tables["pf_current"].meta["not_stored"]
+    # weights that are not the inverse of the stored uncertainties: refused (here: input weights 0/1)
+    unfolded = dict(_arrays(), FWTGAM=[1.0, 1.0])
+    with pytest.raises(ValueError, match=r"group 'mse': stored uncertainty x fit weight is not 1 on 2 of 2 weighted"):
+        d3d.efit_array_tables(unfolded, device, **kw)
+    with pytest.raises(ValueError, match="group 'flux_loop'"):
+        d3d.efit_array_tables(dict(_arrays(), SIGSIL=[1e-3 * (1 + 2e-6), 0.0, 1e-3]), device, **kw)
+    d3d.efit_array_tables(dict(_arrays(), SIGSIL=[1e-3 * (1 + 5e-7), 0.0, 1e-3]), device, **kw)
 
 
 def test_efit_array_tables(device):

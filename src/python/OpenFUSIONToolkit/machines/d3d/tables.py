@@ -566,9 +566,18 @@ EFIT_NODE_UNITS = dict(
                                               "CHIGAM")})
 
 
+#: How the stored fit weights of an EFIT run are read (recorded in every table's ``meta["weight_convention"]``):
+#: EFIT writes each fit weight already divided by the channel's uncertainty, ``FWT = w / SIG`` (its chi-squared is
+#: ``((measured - computed) x FWT)^2``), so the uncertainty is ``1 / FWT`` and the fit weight 1.
+WEIGHT_CONVENTION = "folded"
+#: Relative tolerance of the check ``SIG x FWT = 1`` on the weighted channels of a group whose stored uncertainty
+#: ``SIG`` is in the arrays as well (round-off of single-precision storage is below 1e-6).
+FOLDED_WEIGHT_RTOL = 1.0e-6
+
+
 def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_reference=None, groups=None,
                       flux_scale=-TWO_PI, er_corrected=None, unfitted_coils="score"):
-    '''Channel tables from the stored measurement arrays of one EFIT time (EFIT's own sigma).
+    '''Channel tables from the stored measurement arrays of one EFIT time (EFIT's own uncertainties).
 
     @param arrays ``{node name: array at this time}`` (names of :data:`EFIT_GROUP_NODES` and
     :data:`MSE_GEOMETRY_NODES`, case-blind; ``MTIME`` [ms] gives the time)
@@ -580,11 +589,17 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
     @param er_corrected Whether ``TANGAM`` is E_r-corrected (stated; required for the MSE group)
     @param unfitted_coils As in :func:`kfile_tables`; every coil's role is ``"fitted"`` (weight > 0) or ``"free"``
     (the arrays carry no ``IECURR``, so no coil is ``"held"``)
-    A channel is valid when its weight is positive and its sigma finite and above :data:`EFIT_SIGMA_FLOOR` (EFIT's
-    zero-weight threshold).  Coil currents are
-    ``FCCURT / TURNFC`` (ampere-turns to per turn, as ``BRSP``) and ``ECCURT`` as stored.  The computed signals and
-    chi-squared values (``CSILOP``, ``SAISIL``, ...) are only recorded (``meta["efit_fitted"]``, ``meta["efit_chi2"]``):
-    when absent they are recorded as NaN and named in ``meta["not_stored"]``.
+
+    Uncertainties (:data:`WEIGHT_CONVENTION`): an EFIT run stores its fit weights folded with the uncertainty,
+    ``FWT = w / SIG``.  A channel with ``FWT > 0`` has the uncertainty ``1 / FWT`` and weight 1; a channel with
+    ``FWT = 0`` was not fitted (weight 0; a coil not fitted keeps a stored ``SIG`` when the arrays hold one, else it
+    has no uncertainty).  When the arrays hold the stored uncertainty ``SIG*`` of a group as well, ``SIG x FWT``
+    must be 1 within :data:`FOLDED_WEIGHT_RTOL` on every weighted channel, else the group is refused.  A channel is
+    valid when its weight is positive and its uncertainty finite and above :data:`EFIT_SIGMA_FLOOR`.  Coil currents
+    are ``FCCURT / TURNFC`` (ampere-turns to amperes per turn of the description, as ``BRSP``) and ``ECCURT`` as
+    stored.  The computed signals and chi-squared values (``CSILOP``, ``SAISIL``, ...) are only recorded
+    (``meta["efit_fitted"]``, ``meta["efit_chi2"]``): when absent they are recorded as NaN and named in
+    ``meta["not_stored"]``.
     '''
     A = {str(k).upper(): np.asarray(v, dtype=float) for k, v in arrays.items()}
     if "MTIME" not in A:
@@ -607,10 +622,23 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
         return a[:n]
 
     def build(name, keys_list, labels, geometry, scale=1.0, coil_rule=None):
-        val, sig, wt = (np.concatenate([get(k[i], m) for k, m in keys_list]) for i in range(3))
-        absent = [k[i] for k, _ in keys_list for i in (3, 4) if k[i] not in A]
+        val, fwt = (np.concatenate([get(k[i], m) for k, m in keys_list]) for i in (0, 2))
+        absent = [k[i] for k, _ in keys_list for i in (1, 3, 4) if k[i] not in A]
         fit, chi = (np.concatenate([get(k[i], m) if k[i] in A else np.full(m, np.nan) for k, m in keys_list])
                     for i in (3, 4))
+        pos = np.isfinite(fwt) & (fwt > 0)
+        stored = None
+        if all(k[1] in A for k, _ in keys_list):
+            stored = np.concatenate([get(k[1], m) for k, m in keys_list])
+            prod = stored[pos] * fwt[pos]
+            bad = ~(np.abs(prod - 1.0) <= FOLDED_WEIGHT_RTOL)
+            if np.any(bad):
+                raise ValueError(f"EFIT arrays, group '{name}': stored uncertainty x fit weight is not 1 on "
+                                 f"{int(bad.sum())} of {prod.size} weighted channels (from {np.nanmin(prod):.7g} to "
+                                 f"{np.nanmax(prod):.7g}): the stored weights are not the inverse of these stored "
+                                 "uncertainties; refused")
+        sig = np.where(pos, 1.0 / np.where(pos, fwt, 1.0), np.nan if stored is None else stored)
+        wt = np.where(pos, 1.0, 0.0)
         val, sig, fit = val * scale, sig * np.abs(scale), fit * scale
         good = np.isfinite(val) & np.isfinite(sig) & (sig > EFIT_SIGMA_FLOOR * np.abs(scale))
         sig = np.where(good, sig, np.nan)
@@ -618,10 +646,11 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
             valid, weight = _coil_validity(wt, good, coil_rule)
         else:
             valid, weight = good & (wt > 0), wt
+        rule = "1 / EFIT's stored fit weight" + ("" if stored is None else " (stored uncertainty checked equal)")
         return ChannelTable(group=name, labels=list(labels), measured=val, sigma=sig, weight=weight, valid=valid,
-                            geometry=geometry, meta={"sigma_rule": "EFIT's stored sigma", "efit_fit_weight": wt,
-                                                     "efit_fitted": fit, "efit_chi2": chi, "not_stored": absent,
-                                                     "sigma_model_id": "efit_stored"})
+                            geometry=geometry, meta={"sigma_rule": rule, "weight_convention": WEIGHT_CONVENTION,
+                                                     "efit_fit_weight": fwt, "efit_fitted": fit, "efit_chi2": chi,
+                                                     "not_stored": absent, "sigma_model_id": "efit_stored"})
 
     out = SliceTables(time=float(np.atleast_1d(A["MTIME"])[0]) * 1e-3, time_window=float(time_window), tables={},
                       meta={"source": "efit_arrays", "device_source": dict(device.source)})

@@ -67,7 +67,7 @@ from .device import E_COILS, F_COILS, Device, device_from_mhdin
 from .fetch import (BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODES, THOMSON_QUANTITIES, TRANSPORT_CODE_POINTS,
                     Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
                     request_nodes, run_command, run_fetch)
-from .fit_inputs import (FIT_KINDS, UNCERTAINTY_SOURCES, discharge_orientation, kinetic_inputs, slice_tables,
+from .fit_inputs import (FIT_KINDS, IP_SIGMA_SOURCES, discharge_orientation, kinetic_inputs, slice_tables,
                          to_constraints, to_measurement_set, transport_code_coverage, transport_code_sources,
                          transport_code_values)
 from .shot_file import (ITEMS, STATUSES, add_kfile, describe_shot_file, load_device, node_records, read_shot_file,
@@ -89,7 +89,7 @@ __all__ = [
     "EFIT_DEFAULTS", "EFIT_REQUIRED_NODES", "ChannelTable", "SliceTables", "flux_gauge", "kersil_loop_sigma",
     "kfile_tables", "efit_array_tables",
     # fit inputs
-    "FIT_KINDS", "UNCERTAINTY_SOURCES", "slice_tables", "kinetic_inputs", "to_measurement_set", "to_constraints",
+    "FIT_KINDS", "IP_SIGMA_SOURCES", "slice_tables", "kinetic_inputs", "to_measurement_set", "to_constraints",
     "discharge_orientation", "transport_code_coverage", "transport_code_values", "transport_code_sources",
     # checks
     "thomson_check",

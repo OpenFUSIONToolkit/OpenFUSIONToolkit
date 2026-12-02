@@ -14,7 +14,7 @@ import numpy as np
 
 from . import shot_file as sf
 from .shot_file import TIME_UNITS
-from .tables import EFIT_GROUP_NODES, EFIT_SIGMA_FLOOR, KFILE_SIGMA_MODELS, TWO_PI
+from .tables import EFIT_GROUP_NODES, KFILE_SIGMA_MODELS, TWO_PI
 
 # =====================================================================================================
 # From the discharge file to the tables of one slice
@@ -101,49 +101,76 @@ def _f0_at(run, data, t, tol):
     return bv * rv, f"EFIT run BCENTR x RZERO at {tb[i]:.6g} s ({how})"
 
 
-#: The other uncertainty sources, named in the refusal of the stored-array route.
-UNCERTAINTY_SOURCES = (
-    "Uncertainty sources: (1) the EFIT run's k-file at this time: fetch it with fetch_discharge(..., kfiles=[<path "
-    "on the login host>]) or store a local one with add_kfile, then call slice_tables(..., kfile=True, "
-    "sigma_model=...) naming a rule-based model: 'efit_kersil' (kersil_reference='source' or 'siref'; ERRSIL, SICONT, "
-    "ERSIL8 from the k-file or efit_constants=EFIT_DEFAULTS) or 'efit_vbit' (SERROR, VBIT from the k-file or "
-    "serror=..., vbit=...), with the k-file's digitizer bits (or allow_missing_bits=True to take a zero floor "
-    "explicitly); (2) no rule-based model reads the stored arrays: they hold no digitizer bits, SERROR, VBIT, "
-    "KERSIL or reference flux.  No uncertainty is assumed.")
-#: Relative round-off within which ``weight x uncertainty = 1`` marks a stored weight that already holds the
-#: inverse uncertainty.
-INVERSE_WEIGHT_RTOL = 1e-6
 _GROUP_PARTS = {"pf_current": ("f_coil", "e_coil")}
+#: The ways to give the plasma-current uncertainty when the EFIT run stores no Ip fit weight (``FWTPASMA``).
+IP_SIGMA_SOURCES = ("kfile",)
 
 
-def _stored_uncertainty(arrays, groups, src):
-    '''The uncertainty source of the stored-array route: the EFIT run's stored uncertainty of every group, recorded,
-    or a refusal that names what is missing and lists the other sources.  A group whose stored weight is the inverse
-    of its stored uncertainty on every weighted channel is refused too: the reader takes the weight as EFIT's input
-    weight next to the uncertainty, which would count the uncertainty twice.'''
-    missing, inverse, used = {}, [], {}
+def _uncertainty_record(arrays, groups, src):
+    '''Where each group's uncertainty comes from on the stored-array route (recorded in ``meta``)'''
+    nodes = {}
     for g in groups:
         parts = _GROUP_PARTS.get(g, (g,))
         sig, wt = [EFIT_GROUP_NODES[p][1] for p in parts], [EFIT_GROUP_NODES[p][2] for p in parts]
-        absent = [k for k in sig + wt if k not in arrays]
-        if absent:
-            missing[g] = absent
-            continue
-        used[g] = sig
-        w = np.concatenate([np.ravel(np.asarray(arrays[k], float)) for k in wt])
-        s = np.concatenate([np.ravel(np.asarray(arrays[k], float)) for k in sig])
-        k = (w > 0) & np.isfinite(s) & (s > EFIT_SIGMA_FLOOR)
-        if w.size == s.size and np.any(k) and np.allclose(w[k] * s[k], 1.0, rtol=INVERSE_WEIGHT_RTOL, atol=0.0):
-            inverse.append(g)
-    if missing:
-        what = "; ".join(f"{g}: {', '.join(v)}" for g, v in missing.items())
-        raise ValueError(f"EFIT run {src!r}: the discharge file holds no stored uncertainty or fit weight for the "
-                         f"groups of this fit ({what} not available). {UNCERTAINTY_SOURCES}")
-    if inverse:
-        raise ValueError(f"EFIT run {src!r}: for {inverse} the stored fit weight times the stored uncertainty is 1 on "
-                         "every weighted channel: the run stored its weights already divided by the uncertainty, and "
-                         "reading both would count the uncertainty twice; refused. " + UNCERTAINTY_SOURCES)
-    return {"route": "stored", "nodes": used, "text": f"EFIT run {src}'s stored uncertainties"}
+        if all(k in arrays for k in wt):
+            nodes[g] = {"weights": wt, "stored_uncertainty_checked": [k for k in sig if k in arrays]}
+    return {"route": "stored", "weight_convention": "folded", "nodes": nodes,
+            "text": f"EFIT run {src}: 1 / stored fit weight (weights stored folded with the uncertainty)"}
+
+
+def _ip_table(arrays, run, t, time_window, device, ip_sigma, ip_kfile, src, time_tol_s):
+    '''The ``ip`` table of the stored-array route when the run stores no Ip fit weight: EFIT's bit rule
+    ``max(SERROR |Ip|, VBIT BITIP)`` with the constants of a k-file of the discharge (``ip_sigma="kfile"``, the rule
+    of :func:`.tables.kfile_tables`), or the caller's value [A].  Returns ``(table, record)``.'''
+    from .tables import ChannelTable, kfile_tables
+    ip = float(np.ravel(np.asarray(arrays["PLASMA"], float))[0])
+    ks = {name: n for name, n in (run.get("kfiles") or {}).items() if isinstance(n, dict) and n.get("kind") == "node"}
+    if ip_sigma is None:
+        have = (f"the discharge file holds k-file(s) {sorted(ks)} of source {src!r}: pass ip_sigma='kfile' for "
+                "EFIT's bit rule max(SERROR |Ip|, VBIT BITIP) with that k-file's constants, or ip_sigma=<value in A>"
+                if ks else "the discharge file holds no k-file of this source (fetch_discharge(..., kfiles=[...]) or "
+                "add_kfile) for EFIT's bit rule: pass ip_sigma=<value in A>")
+        raise ValueError(f"EFIT run {src!r} stores no plasma-current fit weight or uncertainty (FWTPASMA, SIGPASMA): "
+                         f"{have}.  No uncertainty is assumed.")
+    if isinstance(ip_sigma, str):
+        if ip_sigma not in IP_SIGMA_SOURCES:
+            raise ValueError(f"ip_sigma must be one of {IP_SIGMA_SOURCES} or a value [A]")
+        if ip_kfile is not None:
+            if ip_kfile not in ks:
+                raise ValueError(f"ip_kfile {ip_kfile!r} is not a stored k-file of source {src!r} ({sorted(ks)})")
+            name = ip_kfile
+        else:
+            at_t = [k for k, n in ks.items() if abs(float(n.get("time_s", np.nan)) - t) <= time_tol_s]
+            cands = at_t or list(ks)
+            if len(cands) != 1:
+                raise ValueError(f"ip_sigma='kfile': {'no' if not cands else 'more than one'} stored k-file to take "
+                                 f"the constants from ({sorted(ks)}): name one with ip_kfile=...")
+            name = cands[0]
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, name)
+            with open(p, "w") as fh:
+                fh.write(str(ks[name]["data"]))
+            from .device import _read_namelist
+            nl = _read_namelist(p)
+        need = [k for k in ("SERROR", "VBIT", "BITIP", "FWTCUR") if k not in nl]
+        if need:
+            raise ValueError(f"ip_sigma='kfile': k-file {name} lacks {need}")
+        sub = {k: nl[k] for k in ("SERROR", "VBIT", "BITIP", "FWTCUR")}
+        sub["PLASMA"] = [ip]
+        table = kfile_tables(sub, device, groups=["ip"], sigma_model="default", time=t,
+                             time_window=time_window).tables["ip"]
+        table.meta.update(sigma_source=f"EFIT's bit rule with the constants of k-file {name} "
+                                       f"(sha256 {ks[name].get('sha256')}); measured Ip from the stored arrays")
+        return table, {"route": "k-file bit rule", "kfile": name, "rule": table.meta["sigma_rule"]}
+    s = float(ip_sigma)
+    if not np.isfinite(s) or s <= 0:
+        raise ValueError("ip_sigma must be a finite value > 0 [A]")
+    table = ChannelTable(group="ip", labels=["ip"], measured=np.array([ip]), sigma=np.array([s]),
+                         weight=np.array([1.0]), valid=np.array([bool(np.isfinite(ip))]), geometry={},
+                         meta={"sigma_rule": "stated by the caller", "sigma_model_id": "caller",
+                               "sigma_source": "caller (ip_sigma)"})
+    return table, {"route": "caller", "value_A": s}
 
 
 def _unit_assumptions(ok, arrays, how):
@@ -159,7 +186,8 @@ def _unit_assumptions(ok, arrays, how):
 
 
 def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=False, device=None, time_window=None,
-                 flux_storage=None, flux_reference=None, er_corrected=None, time_tol_s=1e-6, **reader_options):
+                 flux_storage=None, flux_reference=None, er_corrected=None, ip_sigma=None, ip_kfile=None,
+                 time_tol_s=1e-6, **reader_options):
     ''':class:`.tables.SliceTables` of one time of a discharge file, with the measurement groups of one kind of fit.
 
     @param data The discharge file (path) or its :func:`.shot_file.read_shot_file` dictionary
@@ -175,16 +203,22 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
     @param flux_storage ``"relative"`` / ``"absolute"``; required for the EFIT arrays (they do not state it)
     @param flux_reference Reference loop of relative storage
     @param er_corrected Whether the MSE angles are E_r-corrected (required when the MSE group is built)
+    @param ip_sigma Plasma-current uncertainty when the EFIT run stores no Ip fit weight (``FWTPASMA``): ``"kfile"``
+    (EFIT's bit rule ``max(SERROR |Ip|, VBIT BITIP)`` of :func:`.tables.kfile_tables` with the constants and the
+    Ip weight ``FWTCUR`` of a k-file of the discharge in the file: the one at ``t``, else the only one, else
+    ``ip_kfile``) or a value [A]; refused when the run stores its Ip weight
+    @param ip_kfile Name of the stored k-file whose constants ``ip_sigma="kfile"`` uses
     @param reader_options Further options of the reader (e.g. ``efit_constants``, ``unfitted_coils``); with
     ``kfile=True`` the uncertainty model ``sigma_model`` must be named (:data:`.tables.KFILE_SIGMA_MODELS`)
     @result :class:`.tables.SliceTables`; ``meta`` adds ``fit_kind``, ``discharge``, ``efit_source``, ``input``,
     ``uncertainty_source`` and, for the EFIT arrays, ``time_base``, ``assumptions`` (units the server did not state)
     and ``F0`` (``BCENTR x RZERO`` at ``t``) when the file holds them, with ``F0_source``
 
-    Where the uncertainties come from: with the EFIT arrays, the run's stored uncertainties (``SIGSIL``, ``SIGMPI``,
-    ``SIGFCC``, ``SIGECC``, ``SIGPASMA``, ``SIGDIA``, ``SIGGAM``) with their fit weights; when a group of the fit has
-    none, or its stored weight is the inverse of its stored uncertainty, the call is refused with the other sources
-    (:data:`UNCERTAINTY_SOURCES`).  With ``kfile=True``, the rule-based model the caller names.  Nothing is assumed.
+    Where the uncertainties come from: with the EFIT arrays, the run's stored fit weights, which EFIT writes folded
+    with the uncertainty (``FWT = w / SIG``): the uncertainty is ``1 / FWT`` (:func:`.tables.efit_array_tables`; a
+    stored ``SIG*`` is checked against it).  The plasma current has no stored weight in many runs: then ``ip_sigma``
+    is required (the k-file bit rule, or the caller's value).  With ``kfile=True``, the rule-based model the caller
+    names.  ``meta["uncertainty_source"]`` records the source of every group.  Nothing is assumed.
 
     Pass the result to :func:`to_measurement_set` (the kinetic fit) or :func:`to_constraints` (the solver's
     reconstruction).  The readers and their uncertainty rules are used unchanged.
@@ -197,6 +231,8 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
         device = sf.load_device(data)
     meta = {"fit_kind": fit, "discharge": int(data["meta"]["discharge"]), "efit_source": src}
     if kfile:
+        if ip_sigma is not None or ip_kfile is not None:
+            raise ValueError("ip_sigma / ip_kfile belong to the stored-array route; the k-file has its own Ip rule")
         if "sigma_model" not in reader_options:
             raise ValueError(f"kfile=True: name the uncertainty model with sigma_model=... (one of "
                              f"{KFILE_SIGMA_MODELS}: 'efit_kersil' with kersil_reference='source' or 'siref', "
@@ -249,13 +285,20 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
             raise ValueError(f"the EFIT run's time base is not usable: {how}")
         i = _nearest(tb, t, time_tol_s, "EFIT (MTIME)")
         arrays = {k: _row(n, k, tb, i) for k, n in ok.items() if k != "MTIME"}
-        meta["uncertainty_source"] = _stored_uncertainty(arrays, groups, src)
+        meta["uncertainty_source"] = _uncertainty_record(arrays, groups, src)
         raw = float(np.atleast_1d(np.asarray(ok["MTIME"]["data"], float))[i])
         fac = TIME_UNITS.get(str(ok["MTIME"].get("units", "")).strip().lower(), 1e-3)   # checked by time_base
         arrays["MTIME"] = np.array([raw if fac == 1e-3 else tb[i] * 1e3])        # the reader's unit, ms
+        ip_from_run = "ip" not in groups or EFIT_GROUP_NODES["ip"][2] in arrays
+        if ip_from_run and ip_sigma is not None:
+            raise ValueError("ip_sigma is given but the EFIT run stores its plasma-current fit weight (FWTPASMA): "
+                             "remove ip_sigma")
         out = efit_array_tables(arrays, device, time_window=time_window, flux_storage=flux_storage,
-                                flux_reference=flux_reference, groups=groups, er_corrected=er_corrected,
-                                **reader_options)
+                                flux_reference=flux_reference, groups=[g for g in groups if ip_from_run or g != "ip"],
+                                er_corrected=er_corrected, **reader_options)
+        if not ip_from_run:
+            out.tables["ip"], meta["uncertainty_source"]["nodes"]["ip"] = _ip_table(
+                arrays, run, t, time_window, device, ip_sigma, ip_kfile, src, time_tol_s)
         meta["input"] = f"EFIT run {src}: stored arrays at {tb[i]:.6g} s ({how})"
         meta["time_base"] = how
         meta["assumptions"] = _unit_assumptions(ok, arrays, how)
@@ -350,8 +393,8 @@ def kinetic_inputs(data, t, *, max_gap_s, time_window=None, profile_source=None,
 # =====================================================================================================
 # Channel tables -> the kinetic fit's measurement set
 # =====================================================================================================
-_COPY_META = ("sigma_rule", "sigma_model_id", "coils_form", "coils_form_rule", "coils_form_evidence", "FITSIREF",
-              "reference_convention", "siref", "NSLREF", "kersil", "bit_source", "coil_roles", "IECURR", "units",
+_COPY_META = ("sigma_rule", "sigma_model_id", "weight_convention", "sigma_source", "coils_form", "coils_form_rule",
+              "coils_form_evidence", "FITSIREF", "reference_convention", "siref", "NSLREF", "kersil", "bit_source", "coil_roles", "IECURR", "units",
               "current_convention", "not_fitted_by_efit", "unfitted_coils", "er_corrected", "KEECUR", "n_active",
               "no_data_sentinel")
 
