@@ -258,6 +258,44 @@ def test_er_from_the_profile_fits(tmp_path, device):
     assert rec["units"]["TROTFIT"]["factor"] == 1e3 and rec["rotation_sign"] == 1
 
 
+def test_profile_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
+    '''Profile fits whose time dimension carries no stored unit: refused, naming time_axis; with the unit stated
+    by time_axis the profiles and E_r equal those of the same fits stored with the unit; a stated unit that contradicts
+    a stored one is refused.'''
+    def profile_nodes(time_units):
+        nodes = {}
+        for name, val, units in (("ITEMPFIT", 1.5 * (1.0 - sfile.RHO ** 2), "keV"),
+                                 ("ZDENSFIT", 0.5 * (1.1 - sfile.RHO ** 2), "10^19/m^3"),
+                                 ("TROTFIT", 20.0 * (1.0 - sfile.RHO), "krad/s")):
+            nodes[f"\\TOP.PROFILES.{name}"] = {"data": np.array([val] * 3), "units": units,
+                                               "dims": [sfile.RHO, sfile.TP], "dim_units": ["", time_units]}
+        return nodes
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    stored = fetched(tmp_path / "a", device, nodes=profile_nodes("ms"), profile_tree="PROF")
+    silent = fetched(tmp_path / "b", device, nodes=profile_nodes(""), profile_tree="PROF")
+    mid = {"x": sfile.RHO, "psi_n": sfile.RHO ** 2, "r": 1.7 + 0.6 * sfile.RHO, "b_z": -0.4 * np.ones(11)}
+    opts = dict(max_gap_s=0.040, midplane=mid, z_imp=6.0, rotation_sign=1, poloidal_rotation="neglected")
+    with pytest.raises(ValueError, match=r"profile fit ZDENSFIT: no time base .*time_axis=\(dimension, unit\)"):
+        d3d.er_from_profile_fits(silent, 2.51, **opts)
+    ref, rref = d3d.er_from_profile_fits(stored, 2.51, **opts)
+    er, rec = d3d.er_from_profile_fits(silent, 2.51, time_axis=(1, "ms"), **opts)
+    for k in ("psi_n", "e_r", "dpsin_dr"):
+        assert np.array_equal(er[k], ref[k]), k
+    assert rec["coverage"]["TROTFIT"]["time_axis"] == {"dimension": 1, "stored": "", "used": "ms", "source": "caller"}
+    assert rref["coverage"]["TROTFIT"]["time_axis"] == "as stored"
+    assert rec["coverage"]["TROTFIT"]["bracket"] == rref["coverage"]["TROTFIT"]["bracket"] == [1, 2]
+    # a stated unit equal to the stored one is accepted; one that contradicts it, or no time unit, is refused
+    _, r2 = d3d.er_from_profile_fits(stored, 2.51, time_axis=(1, "msec"), **opts)
+    assert r2["coverage"]["ZDENSFIT"]["time_axis"]["source"] == "server"
+    with pytest.raises(ValueError, match="stated time unit 's' contradicts the stored unit 'ms' of dimension 1"):
+        d3d.er_from_profile_fits(stored, 2.51, time_axis=(1, "s"), **opts)
+    with pytest.raises(ValueError, match="stated time unit 'V' is not one of"):
+        d3d.er_from_profile_fits(silent, 2.51, time_axis=(1, "V"), **opts)
+    with pytest.raises(ValueError, match=r"time_axis must be \(dimension, unit\)"):
+        d3d.er_from_profile_fits(silent, 2.51, time_axis="ms", **opts)
+
+
 def test_er_correction_of_the_mse_angles(tmp_path, device):
     '''Refused on angles already corrected.  With uncorrected angles the corrected table states er_corrected=True,
     keeps the uncorrected angles, and E_r = 0 leaves them unchanged.  Angles made by the MSE forward model with an

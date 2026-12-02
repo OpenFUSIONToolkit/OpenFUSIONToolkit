@@ -9,8 +9,9 @@ chords with the E_r correction of the MSE angles (:func:`er_force_balance`, :fun
 :func:`er_correct_mse`)
 
 Units: a stored unit is read through the tables below (spaces ignored, case-blind); an empty or unknown unit is
-refused unless the caller states it (``units={node: unit}``), and a stated unit that contradicts a known stored one
-is refused.  Every conversion is recorded.
+refused unless the caller states it (``units={node: unit}``; for the time dimension of the profile fits,
+``time_axis=(dimension, unit)``), and a stated unit that contradicts a known stored one is refused.  Every conversion
+is recorded.
 '''
 import copy
 
@@ -58,6 +59,31 @@ def unit_factor(stored, table, stated=None, what="value"):
     return known[key], {"stored": str(stored), "used": str(stored), "source": "server", "factor": known[key]}
 
 
+def _stated_time_axis(node, name, time_axis):
+    '''``(node, record)``: the profile-fit node with the caller's time unit ``time_axis = (dimension, unit)`` on
+    that stored dimension when its stored unit is empty; a stated unit that contradicts a stored one is refused'''
+    if time_axis is None:
+        return node, None
+    if not (isinstance(time_axis, (tuple, list)) and len(time_axis) == 2):
+        raise ValueError("time_axis must be (dimension, unit), e.g. (1, 'ms')")
+    dim, unit = time_axis
+    if dim not in (0, 1) or f"dim{dim}" not in node:
+        raise ValueError(f"profile fit {name}: time_axis names dimension {dim!r}, which the stored node does not have")
+    key = str(unit).replace(" ", "").lower()
+    if key not in sf.TIME_UNITS:
+        raise ValueError(f"profile fit {name}: stated time unit {unit!r} is not one of {sorted(sf.TIME_UNITS)}")
+    stored = str(node.get(f"dim{dim}_units", "")).replace(" ", "").lower()
+    rec = {"dimension": dim, "stored": str(node.get(f"dim{dim}_units", "")), "used": str(unit), "source": "caller"}
+    if stored:
+        if sf.TIME_UNITS.get(stored) != sf.TIME_UNITS[key]:
+            raise ValueError(f"profile fit {name}: stated time unit {unit!r} contradicts the stored unit "
+                             f"{node.get(f'dim{dim}_units')!r} of dimension {dim}; refused")
+        return node, dict(rec, source="server")
+    out = dict(node)
+    out[f"dim{dim}_units"] = str(unit)
+    return out, rec
+
+
 def _profile_source(data, source):
     trees = sorted((data.get("profiles") or {}).keys())
     if not trees:
@@ -71,13 +97,16 @@ def _profile_source(data, source):
     return tree
 
 
-def profiles_at(data, t, *, max_gap_s, nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"), units=None, source=None):
+def profiles_at(data, t, *, max_gap_s, nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"), units=None, time_axis=None,
+                source=None):
     '''Fitted profiles at ``t`` [s] in SI units, on their stored radial coordinate.
 
     @param max_gap_s Largest spacing [s] of the two stored times around ``t`` (linear in time between them; no
     extrapolation, :func:`.fit_inputs.transport_code_coverage`)
     @param nodes Profile-fit nodes to read (:data:`PROFILE_QUANTITIES`); each must be in the file and cover ``t``
-    @param units ``{node: unit}`` for nodes whose stored unit is empty or unknown
+    @param units ``{node: unit}`` for nodes whose stored unit is empty or unknown (the values only)
+    @param time_axis ``(dimension, unit)``, e.g. ``(1, "ms")``: the unit of the nodes' stored time dimension when the
+    file states none for it (no time unit is assumed); recorded in ``coverage[node]["time_axis"]``
     @result ``{"x", "x_units", "values": {node: array}, "units": {node: record}, "coverage", "source"}``.  All nodes
     must share one radial grid ``x`` (as stored; what coordinate it is, the caller states where it is used).
     '''
@@ -93,6 +122,12 @@ def profiles_at(data, t, *, max_gap_s, nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"
         if not node or node.get("status") != "fetched":
             why = "not in the file" if not node else node.get("reason", "not available")
             raise ValueError(f"profile fit {name} of {tree!r}: {why}")
+        node, trec = _stated_time_axis(node, name, time_axis)
+        tb, how = sf.time_base(node, data)
+        if tb is None:
+            raise ValueError(f"profile fit {name}: no time base ({how}): state the unit of its time dimension with "
+                             "time_axis=(dimension, unit), e.g. (1, 'ms'); units={...} states the values' units "
+                             "only; refused")
         prof = _at_time(node, data, t, max_gap_s, name)
         if prof["coordinate"] is None:
             raise ValueError(f"profile fit {name}: no radial coordinate stored")
@@ -104,7 +139,7 @@ def profiles_at(data, t, *, max_gap_s, nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"
         out["x"], out["x_units"] = x, prof["coordinate_units"]
         out["values"][name] = np.asarray(prof["values"], float) * fac
         out["units"][name] = dict(rec, quantity=quantity, si=si)
-        out["coverage"][name] = prof["coverage"]
+        out["coverage"][name] = dict(prof["coverage"], time_axis=trec or "as stored")
     return out
 
 
@@ -321,7 +356,7 @@ def midplane_map(geometry, coordinate, *, n=400):
 
 
 def er_from_profile_fits(data, t, *, max_gap_s, midplane, z_imp, rotation_sign, poloidal_rotation, units=None,
-                         source=None):
+                         time_axis=None, source=None):
     '''``E_r`` at the outboard midplane from the profile fits of the discharge file (:func:`er_force_balance` with
     the impurity density ``ZDENSFIT``, the ion temperature ``ITEMPFIT`` as the impurity temperature, and the
     toroidal angular velocity ``TROTFIT``), on ``psi_N``.
@@ -333,12 +368,13 @@ def er_from_profile_fits(data, t, *, max_gap_s, midplane, z_imp, rotation_sign, 
     @param rotation_sign +1 when a positive ``TROTFIT`` is rotation along +phi of the (R, phi, Z) frame, -1 when
     along -phi (stated: the stored node does not say)
     @param poloidal_rotation As in :func:`er_force_balance`
+    @param units, time_axis As in :func:`profiles_at` (the values' units; the unit of the stored time dimension)
     @result ``({"psi_n", "e_r", "dpsin_dr"}, record)`` for :func:`mse_er_on_chords`
     '''
     if rotation_sign not in (1, -1):
         raise ValueError("rotation_sign must be +1 or -1 (stated)")
     prof = profiles_at(data, t, max_gap_s=max_gap_s, nodes=("ZDENSFIT", "ITEMPFIT", "TROTFIT"), units=units,
-                       source=source)
+                       time_axis=time_axis, source=source)
     x = prof["x"]
     m = {k: np.asarray(midplane[k], float) for k in ("x", "psi_n", "r", "b_z")}
     if np.any(np.diff(m["x"]) <= 0) or x.min() < m["x"][0] or x.max() > m["x"][-1]:
