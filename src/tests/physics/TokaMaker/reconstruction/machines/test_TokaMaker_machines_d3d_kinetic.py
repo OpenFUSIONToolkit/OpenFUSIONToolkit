@@ -313,7 +313,8 @@ def test_kinetic_inputs_in_one_call(tmp_path, device):
                n_fast="none", ti_coverage=dict(points=pts, core_psi_n_max=None))
     ki = d3d.kinetic_inputs(path, 2.5, measurements=MEAS, beams=dict(time_window=0.02, geometry=GEO, min_power_w=1e4),
                             profiles=dict(max_gap_s=0.040, coordinate="psi_n", units={"ITEMPFIT": "keV"},
-                                          assemble=asm), equilibrium=dict(gfile=str(tmp_path / "g.eqdsk"), cocos=1))
+                                          assemble=asm), equilibrium=dict(gfile=str(tmp_path / "g.eqdsk"), cocos=1,
+                                                                        geometry=dict(psi_pad_axis=0.05)))
     assert all(ki["parts"][p]["present"] for p in ("measurements", "profiles", "kinetics", "beams", "equilibrium",
                                                    "orientation"))
     assert not ki["parts"]["mse_er_correction"]["present"] and not ki["parts"]["transport_code"]["present"]
@@ -324,6 +325,7 @@ def test_kinetic_inputs_in_one_call(tmp_path, device):
     assert [b.name for b in ki["beams"]] == ["30L"] and ki["beams"][0].direction == -1
     assert ki["equilibrium"]["boundary"].shape == (18, 2)
     # the starting flux on any nodes: the file's flux (0.51 on the axis at 2500 ms) times -sign(SIBRY - SIMAG) = +1
+    # (the coarse 9 x 11 test grid resolves no surface near the axis: the geometry starts at psi_N = 0.05)
     eqp = ki["equilibrium"]
     assert eqp["start"](np.array([[1.7, 0.0], [2.2, 0.0]])) == pytest.approx([0.51, 0.0], abs=1e-9)
     assert eqp["geometry"].psi_n_of_rz(np.array([2.2]), np.array([0.0]))[0] == pytest.approx(1.0, abs=1e-9)

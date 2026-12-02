@@ -411,7 +411,8 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     (:func:`transport_code_sources` on the file's stored transport-code run; refused when it does not cover ``t``)
     @param equilibrium ``{"gfile": path, "cocos": index}``: the EFIT run's g-file of the slice written there
     (:func:`.equilibrium.write_gfile`, needs ``fetch_discharge(..., equilibrium=True)``), read back with TokaMaker's
-    reader with the stated COCOS index of the run's g-files (``"cocos"``, required); the record adds its boundary
+    reader with the stated COCOS index of the run's g-files (``"cocos"``, required) and optional ``"geometry"``
+    (options of ``gfile_geometry``: resolution and padding; its defaults otherwise); the record adds its boundary
     points, ``"geometry"`` (``TokaMaker.kinetic.gfile_geometry.gfile_geometry`` of the file: the beam model's
     geometry, ``rho(R, Z)`` and field), ``"start"`` (the file's flux on the solver's nodes as a callable of the node
     coordinates, ``kinetic.forward.psi_on_nodes`` with the sign ``-sign(SIBRY - SIMAG)``: the ``start`` of
@@ -448,7 +449,8 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
         eopt = dict(equilibrium)
         if "cocos" not in eopt:
             raise ValueError("equilibrium: state the COCOS index of the EFIT run's g-files (cocos=...)")
-        present("equilibrium", _gfile_start(data, t, eopt["gfile"], int(eopt["cocos"]), st.meta.get("efit_source")))
+        present("equilibrium", _gfile_start(data, t, eopt["gfile"], int(eopt["cocos"]), st.meta.get("efit_source"),
+                                            eopt.get("geometry") or {}))
         geo = out["equilibrium"]["geometry"]
     if mse_er is not None:
         e = dict(mse_er)
@@ -532,7 +534,7 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     return out
 
 
-def _gfile_start(data, t, path, cocos, source):
+def _gfile_start(data, t, path, cocos, source, geometry_options):
     '''The equilibrium part of :func:`kinetic_inputs`: the run's g-file written to ``path``, its g-file geometry,
     the starting flux as a callable of the solver's nodes and the starting current.'''
     from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
@@ -541,14 +543,14 @@ def _gfile_start(data, t, path, cocos, source):
     from .equilibrium import write_gfile
     rec = write_gfile(data, t, path, source=source)
     eq = GEQDSKEquilibrium(str(path), cocos=cocos)
-    geo = gfile_geometry(eq)
+    geo = gfile_geometry(eq, **geometry_options)
     sign = -float(np.sign(eq.psi_boundary - eq.psi_axis))
     R, Z, psi = (np.asarray(a, float) for a in (eq.R_grid, eq.Z_grid, eq.psi_RZ))
 
     def start(nodes):
         return psi_on_nodes(nodes, R, Z, psi, sign)
     x = np.linspace(0.0, 1.0, 129)
-    rec.update(cocos=cocos, geometry=geo, start=start, jphi=(x, geo.jphi(x)), F0=float(eq.R_center * eq.B_center),
+    rec.update(cocos=cocos, geometry=geo, geometry_options=dict(geometry_options), start=start, jphi=(x, geo.jphi(x)), F0=float(eq.R_center * eq.B_center),
                start_rule=f"psi_on_nodes of the g-file, sign -sign(SIBRY - SIMAG) = {sign:+.0f}")
     return rec
 

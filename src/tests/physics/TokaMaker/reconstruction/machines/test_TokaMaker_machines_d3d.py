@@ -445,7 +445,7 @@ def test_e_coil_roles_alike_on_the_kfile_and_stored_array_routes(tmp_path, devic
     # the same with the uncertainty one per coil
     at2 = d3d.efit_array_tables(arr, device, time_window=0.02, flux_storage="absolute", groups=["pf_current"],
                                 e_coil_role="held", e_coil_sigma=[100.0] * 6).tables["pf_current"]
-    assert np.array_equal(at2.sigma, at.sigma)
+    assert np.array_equal(at2.sigma, at.sigma, equal_nan=True)
 
 
 def test_stated_e_coil_roles_score_free_and_fitted_coils(device):
@@ -456,14 +456,14 @@ def test_stated_e_coil_roles_score_free_and_fitted_coils(device):
     bare = {k: v for k, v in _arrays().items() if k != "SIGECC"}
     d = d3d.efit_array_tables(bare, device, **kw).tables["pf_current"]
     e = [d.labels.index(c) for c in d3d.E_COILS]
-    assert not d.valid[e].any() and d.meta["not_scored"] == list(d3d.E_COILS)
+    assert not d.valid[e].any() and d.meta["not_scored"] == ["F9B"] + list(d3d.E_COILS)   # F9B: unfitted, no SIGFCC
     assert all(d.meta["coil_roles"][c] == "free" for c in d3d.E_COILS) and not d.meta["e_coil_role"].get("stated")
     for role in ("free", "fitted"):
         with pytest.raises(ValueError, match=f"e_coil_role='{role}': E-coils .* have no uncertainty"):
             d3d.efit_array_tables(bare, device, e_coil_role=role, **kw)
         t = d3d.efit_array_tables(bare, device, e_coil_role=role, e_coil_sigma=50.0, **kw).tables["pf_current"]
         assert t.valid[e].all() and np.all(t.weight[e] == 1.0) and np.all(t.sigma[e] == 50.0)
-        assert all(t.meta["coil_roles"][c] == role for c in d3d.E_COILS) and t.meta["not_scored"] == []
+        assert all(t.meta["coil_roles"][c] == role for c in d3d.E_COILS) and t.meta["not_scored"] == ["F9B"]
         assert np.array_equal(t.sigma[:18], d.sigma[:18], equal_nan=True)            # F-coils unchanged
     # stored SIGECC is used before a stated value
     t = d3d.efit_array_tables(_arrays(), device, e_coil_role="free", e_coil_sigma=50.0, **kw).tables["pf_current"]
