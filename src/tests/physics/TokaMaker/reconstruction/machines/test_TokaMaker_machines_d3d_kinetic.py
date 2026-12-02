@@ -198,21 +198,45 @@ def psi_n_map(R, Z):
     return ((np.asarray(R) - 1.7) ** 2 + (np.asarray(Z) / 2.0) ** 2) / 0.25
 
 
+def field_map(R, Z):
+    '''(B_R, B_phi, B_Z) = (0.1, -3.4 / R, -0.3) T'''
+    R = np.asarray(R, float)
+    return np.column_stack((0.1 + 0.0 * R, -3.4 / R, -0.3 + 0.0 * R))
+
+
 def test_er_on_the_mse_chords_by_hand():
     '''E_r = 1e4 psi_N at the midplane, where d psi_N/dR = 8 (R_mid - 1.7) = 8 sqrt(psi_N / 4) = 4 sqrt(psi_N); at a
     chord (2.0, 0.2): psi_N = (0.09 + 0.01) / 0.25 = 0.4, d psi_N/dR = 2.4, so E_R = 4000 x 2.4 / (4 sqrt(0.4));
-    B_phi = F / R = -3.4 / 2.0.  A chord outside the plasma is dropped when allowed, refused otherwise.'''
+    the field is the equilibrium's at the chord.  A chord outside the plasma is dropped when allowed, refused
+    otherwise.'''
     x = np.linspace(0.0, 1.0, 201)                       # psi_N = 0.4 is a grid point
     er = {"psi_n": x, "e_r": 1e4 * x, "dpsin_dr": 4.0 * np.sqrt(x)}
     r, z = np.array([2.0, 2.4, 1.9]), np.array([0.2, 0.0, 0.0])
     act = np.array([True, True, False])
-    out = d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, f_of_psi_n=lambda p: -3.4 + 0 * p,
-                               max_dropped=1)
+    out = d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, field_of_rz=field_map, max_dropped=1)
     assert out["dropped"] == [1] and out["evaluated"] == [0]                   # chord 2: psi_N = 1.96 > 1
     assert out["E_R"][0] == pytest.approx(4000.0 * 2.4 / (4.0 * np.sqrt(0.4)), rel=1e-6)
-    assert out["B_phi"][0] == pytest.approx(-1.7) and np.isnan(out["E_R"][2])
+    assert np.allclose(out["B"][0], [0.1, -1.7, -0.3]) and np.isnan(out["E_R"][2]) and np.all(np.isnan(out["B"][1]))
     with pytest.raises(ValueError, match=r"1 active chords lie outside .* more than max_dropped = 0; refused"):
-        d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, f_of_psi_n=lambda p: p, max_dropped=0)
+        d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, field_of_rz=field_map, max_dropped=0)
+
+
+def test_midplane_map_from_a_gfile_geometry():
+    '''The midplane map of a g-file geometry: psi_N, R and B_Z along Z = Z_axis outward from the axis, against
+    psi_N, or against rho (then only inside the boundary).'''
+    class Geo:
+        class _eq:
+            R_mag, Z_mag, R_grid = 1.7, 0.0, np.linspace(1.0, 2.5, 31)
+        psi_n_of_rz = staticmethod(psi_n_map)
+        field = staticmethod(field_map)
+        rho_of_psi_n = staticmethod(np.sqrt)
+    m = d3d.midplane_map(Geo, "psi_n", n=80)
+    assert np.allclose(m["psi_n"], (m["r"] - 1.7) ** 2 / 0.25) and m["r"][-1] == pytest.approx(2.5)
+    assert np.array_equal(m["x"], m["psi_n"]) and np.allclose(m["b_z"], -0.3)
+    m = d3d.midplane_map(Geo, "rho_tor_norm", n=80)
+    assert m["psi_n"].max() <= 1.0 and np.allclose(m["x"], np.sqrt(m["psi_n"]))
+    with pytest.raises(ValueError, match="coordinate"):
+        d3d.midplane_map(Geo, "rho")
 
 
 def test_er_from_the_profile_fits(tmp_path, device):
@@ -235,23 +259,38 @@ def test_er_from_the_profile_fits(tmp_path, device):
 
 
 def test_er_correction_of_the_mse_angles(tmp_path, device):
-    '''Refused on angles already corrected; with uncorrected angles, the corrected table states er_corrected=True,
-    keeps the uncorrected angles and gives the dropped chords weight 0 (the correction itself is the kinetic
-    package's).'''
+    '''Refused on angles already corrected.  With uncorrected angles the corrected table states er_corrected=True,
+    keeps the uncorrected angles, and E_r = 0 leaves them unchanged.  Angles made by the MSE forward model with an
+    E_R field are corrected to the angles the same model gives without it (the correction is the kinetic package's
+    diagnostics.mse_er_correction, with E_R from mse_er_on_chords and the field of the caller's equilibrium).'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_from_field
     st = d3d.efit_array_tables(sfile.arrays_at(2), device, groups=["mse"], er_corrected=True, **ARR)
     er = {"psi_n": np.linspace(0.0, 1.0, 50), "e_r": np.zeros(50), "dpsin_dr": np.ones(50)}
-    kw = dict(psi_n_of_rz=psi_n_map, f_of_psi_n=lambda p: -3.4 + 0 * p, max_dropped=0)
+    kw = dict(psi_n_of_rz=psi_n_map, field_of_rz=field_map, max_dropped=0)
     with pytest.raises(ValueError, match="does not state er_corrected=False"):
         d3d.er_correct_mse(st, er, **kw)
-    from OpenFUSIONToolkit.TokaMaker.kinetic import measurements as M
-    if not hasattr(M, "mse_er_correction"):
-        pytest.skip("the kinetic package's mse_er_correction is not in this build")
     unc = d3d.efit_array_tables(sfile.arrays_at(2), device, groups=["mse"], er_corrected=False, **ARR)
     out = d3d.er_correct_mse(unc, er, er_source="zero field", **kw)
     t = out.tables["mse"]
     assert t.meta["er_corrected"] is True and unc.tables["mse"].meta["er_corrected"] is False
     assert np.array_equal(t.meta["tan_gamma_uncorrected"], unc.tables["mse"].measured)
-    assert np.allclose(t.measured[t.valid], unc.tables["mse"].measured[t.valid])         # E_r = 0: unchanged
+    assert np.array_equal(t.measured, unc.tables["mse"].measured)                       # E_r = 0: unchanged
+    # a field: chord 0 at (1.8, 0), psi_N = 0.04, d psi_N/dR = 0.8; E_r,mid = 1e4 psi_N, (d psi_N/dR)_mid = 4 sqrt(psi_N)
+    arr = dict(sfile.arrays_at(2), A5GAM=np.array([0.05, 0.05]))
+    unc = d3d.efit_array_tables(arr, device, groups=["mse"], er_corrected=False, **ARR)
+    tab = unc.tables["mse"]
+    x = np.linspace(0.0, 1.0, 101)
+    er = {"psi_n": x, "e_r": 1e4 * x, "dpsin_dr": 4.0 * np.sqrt(x)}
+    e_r = 1e4 * 0.04 * 0.8 / (4.0 * 0.2)
+    B = field_map(tab.geometry["r"], tab.geometry["z"])
+    coef = np.asarray(tab.geometry["coefficients"], float)
+    tab.measured = np.where(tab.valid, mse_from_field(B, coef, e_r, 0.0, quantity="tan_polarisation_angle"),
+                            tab.measured)
+    out = d3d.er_correct_mse(unc, er, er_source="synthetic", **kw).tables["mse"]
+    assert out.meta["er_correction"]["applied_to"] == ["mse_000"]
+    assert out.meta["er_correction"]["E_R"][0] == pytest.approx(e_r, rel=1e-6)
+    ref = mse_from_field(B, coef, 0.0, 0.0, quantity="tan_polarisation_angle")
+    assert abs(tab.measured[0] - ref[0]) > 1e-3 and out.measured[0] == pytest.approx(ref[0], rel=1e-9)
 
 
 # ------------------------------------------------------------------------------------------------ the one call
@@ -274,7 +313,7 @@ def test_kinetic_inputs_in_one_call(tmp_path, device):
                n_fast="none", ti_coverage=dict(points=pts, core_psi_n_max=None))
     ki = d3d.kinetic_inputs(path, 2.5, measurements=MEAS, beams=dict(time_window=0.02, geometry=GEO, min_power_w=1e4),
                             profiles=dict(max_gap_s=0.040, coordinate="psi_n", units={"ITEMPFIT": "keV"},
-                                          assemble=asm), equilibrium=dict(gfile=str(tmp_path / "g.eqdsk")))
+                                          assemble=asm), equilibrium=dict(gfile=str(tmp_path / "g.eqdsk"), cocos=1))
     assert all(ki["parts"][p]["present"] for p in ("measurements", "profiles", "kinetics", "beams", "equilibrium",
                                                    "orientation"))
     assert not ki["parts"]["mse_er_correction"]["present"] and not ki["parts"]["transport_code"]["present"]
@@ -284,5 +323,12 @@ def test_kinetic_inputs_in_one_call(tmp_path, device):
     assert prof["ne"][0] == pytest.approx(5.25e19) and prof["te"][0] == pytest.approx(2100.0)
     assert [b.name for b in ki["beams"]] == ["30L"] and ki["beams"][0].direction == -1
     assert ki["equilibrium"]["boundary"].shape == (18, 2)
+    # the starting flux on any nodes: the file's flux (0.51 on the axis at 2500 ms) times -sign(SIBRY - SIMAG) = +1
+    eqp = ki["equilibrium"]
+    assert eqp["start"](np.array([[1.7, 0.0], [2.2, 0.0]])) == pytest.approx([0.51, 0.0], abs=1e-9)
+    assert eqp["geometry"].psi_n_of_rz(np.array([2.2]), np.array([0.0]))[0] == pytest.approx(1.0, abs=1e-9)
+    assert eqp["jphi"][0].shape == eqp["jphi"][1].shape == (129,) and eqp["cocos"] == 1
+    with pytest.raises(ValueError, match="state the COCOS index"):
+        d3d.kinetic_inputs(path, 2.5, measurements=MEAS, equilibrium=dict(gfile=str(tmp_path / "g2.eqdsk")))
     ms = ki["measurements"]
     assert ms.groups["pf_current"].meta["coil_turns"]["differ"] == {} and ms.meta["F0"] == ki["F0"]

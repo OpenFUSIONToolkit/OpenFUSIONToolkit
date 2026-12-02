@@ -361,9 +361,11 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     ``ip_sigma``, ``mse``, ``er_corrected``, ...) and of :func:`to_measurement_set` (``mesh_coil_turns``,
     ``coil_turn_conversion``, ``probe_n_avg``, ``point_probes``, ``groups``); required
     @param mse_er The E_r correction of the MSE angles (:func:`.profiles.er_correct_mse`; the MSE table must state
-    ``er_corrected=False``): ``{"psi_n_of_rz", "f_of_psi_n", "max_dropped"}`` and either ``"er"`` (``{"psi_n",
-    "e_r", "dpsin_dr"}``, the caller's ``E_r``, with ``"er_source"``) or ``"from_profile_fits"`` (the options of
-    :func:`.profiles.er_from_profile_fits`)
+    ``er_corrected=False``): ``{"max_dropped"}``, optional ``"psi_n_of_rz"`` and ``"field_of_rz"`` (default: the
+    g-file geometry of ``equilibrium``), and either ``"er"`` (``{"psi_n", "e_r", "dpsin_dr"}``, the caller's ``E_r``,
+    with ``"er_source"``) or ``"from_profile_fits"`` (the options of :func:`.profiles.er_from_profile_fits`; its
+    ``midplane`` may be replaced by ``"coordinate"``, the profile fits' coordinate, for the midplane map of the
+    g-file geometry, :func:`.profiles.midplane_map`)
     @param profiles ``{"max_gap_s", "coordinate"}`` (``"psi_n"`` or ``"rho_tor_norm"``: what the profile fits'
     radial coordinate is, stated), optional ``"units"``, ``"source"``, ``"nodes"`` (default ``EDENSFIT``,
     ``ETEMPFIT``, ``ITEMPFIT``) and ``"assemble"``: the further options of ``kinetic.kinetics.assemble_kinetic_inputs``
@@ -373,8 +375,13 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     the current direction is the measured Ip's
     @param transport_code ``{"source", "rho", "max_gap_s"}`` and optional ``"ec_supplied_separately"``
     (:func:`transport_code_sources` on the file's stored transport-code run; refused when it does not cover ``t``)
-    @param equilibrium ``{"gfile": path}``: the EFIT run's g-file of the slice written there
-    (:func:`.equilibrium.write_gfile`, needs ``fetch_discharge(..., equilibrium=True)``) and its boundary points
+    @param equilibrium ``{"gfile": path, "cocos": index}``: the EFIT run's g-file of the slice written there
+    (:func:`.equilibrium.write_gfile`, needs ``fetch_discharge(..., equilibrium=True)``), read back with TokaMaker's
+    reader with the stated COCOS index of the run's g-files (``"cocos"``, required); the record adds its boundary
+    points, ``"geometry"`` (``TokaMaker.kinetic.gfile_geometry.gfile_geometry`` of the file: the beam model's
+    geometry, ``rho(R, Z)`` and field), ``"start"`` (the file's flux on the solver's nodes as a callable of the node
+    coordinates, ``kinetic.forward.psi_on_nodes`` with the sign ``-sign(SIBRY - SIMAG)``: the ``start`` of
+    ``kinetic_slice_data``) and ``"jphi"`` (``(psi_N, <j_phi>)`` of the file on 129 points: the starting current)
     @param f0 Signed ``F0`` [T m] when the file has no ``BCENTR`` / ``RZERO``
     @result ``{"measurements": MeasurementSet, "slice_tables", "mse_er_correction", "profiles": {"x", "coordinate",
     "values": {node: SI array}, "units": {node: record}}, "kinetics": KineticInputs, "beams": [NeutralBeam],
@@ -400,14 +407,33 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     if m.pop("fit", "kinetic") != "kinetic":
         raise ValueError("kinetic_inputs builds the measurements of a kinetic fit (fit='kinetic')")
     st = slice_tables(data, t, "kinetic", **m)
+    geo = None
+    if equilibrium is None:
+        absent("equilibrium", "not requested")
+    else:
+        eopt = dict(equilibrium)
+        if "cocos" not in eopt:
+            raise ValueError("equilibrium: state the COCOS index of the EFIT run's g-files (cocos=...)")
+        present("equilibrium", _gfile_start(data, t, eopt["gfile"], int(eopt["cocos"]), st.meta.get("efit_source")))
+        geo = out["equilibrium"]["geometry"]
     if mse_er is not None:
         e = dict(mse_er)
         if ("er" in e) == ("from_profile_fits" in e):
             raise ValueError("mse_er: give either 'er' (with 'er_source') or 'from_profile_fits'")
+        if geo is None and not ("psi_n_of_rz" in e and "field_of_rz" in e):
+            raise ValueError("mse_er: give psi_n_of_rz and field_of_rz, or the equilibrium part for its geometry")
+        e.setdefault("psi_n_of_rz", None if geo is None else geo.psi_n_of_rz)
+        e.setdefault("field_of_rz", None if geo is None else geo.field)
         if "er" in e:
             er, src = e.pop("er"), e.pop("er_source", "the caller")
         else:
-            er, rec = pr.er_from_profile_fits(data, t, **e.pop("from_profile_fits"))
+            fo = dict(e.pop("from_profile_fits"))
+            if "midplane" not in fo:
+                if geo is None or "coordinate" not in fo:
+                    raise ValueError("mse_er: from_profile_fits needs 'midplane', or 'coordinate' with the "
+                                     "equilibrium part (the midplane map of its g-file geometry)")
+                fo["midplane"] = pr.midplane_map(geo, fo.pop("coordinate"))
+            er, rec = pr.er_from_profile_fits(data, t, **fo)
             src = f"profile fits of the discharge file: {rec['formula']}"
         st = pr.er_correct_mse(st, er, er_source=src, **e)
         present("mse_er_correction", st.tables["mse"].meta["er_correction"])
@@ -469,12 +495,28 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
         sp, cov = transport_code_sources(sf.node_records(data), tc.pop("source"), t, tc.pop("rho"),
                                          tc.pop("max_gap_s"), **tc)
         present("transport_code", sp, cov["rule"])
-    if equilibrium is None:
-        absent("equilibrium", "not requested")
-    else:
-        from .equilibrium import write_gfile
-        present("equilibrium", write_gfile(data, t, dict(equilibrium)["gfile"], source=st.meta.get("efit_source")))
     return out
+
+
+def _gfile_start(data, t, path, cocos, source):
+    '''The equilibrium part of :func:`kinetic_inputs`: the run's g-file written to ``path``, its g-file geometry,
+    the starting flux as a callable of the solver's nodes and the starting current.'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
+    from OpenFUSIONToolkit.TokaMaker.kinetic.forward import psi_on_nodes
+    from OpenFUSIONToolkit.TokaMaker.kinetic.gfile_geometry import gfile_geometry
+    from .equilibrium import write_gfile
+    rec = write_gfile(data, t, path, source=source)
+    eq = GEQDSKEquilibrium(str(path), cocos=cocos)
+    geo = gfile_geometry(eq)
+    sign = -float(np.sign(eq.psi_boundary - eq.psi_axis))
+    R, Z, psi = (np.asarray(a, float) for a in (eq.R_grid, eq.Z_grid, eq.psi_RZ))
+
+    def start(nodes):
+        return psi_on_nodes(nodes, R, Z, psi, sign)
+    x = np.linspace(0.0, 1.0, 129)
+    rec.update(cocos=cocos, geometry=geo, start=start, jphi=(x, geo.jphi(x)), F0=float(eq.R_center * eq.B_center),
+               start_rule=f"psi_on_nodes of the g-file, sign -sign(SIBRY - SIMAG) = {sign:+.0f}")
+    return rec
 
 
 # =====================================================================================================
