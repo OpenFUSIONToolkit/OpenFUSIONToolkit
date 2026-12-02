@@ -25,7 +25,11 @@ from scipy.sparse.csgraph import connected_components
 from matplotlib.path import Path
 
 MU0 = 4e-7 * np.pi      # vacuum permeability [H/m]
-LN_LAMBDA = 15.0        # Coulomb logarithm, used for the Spitzer resistivity in both stages
+# Coulomb logarithm, used for the Spitzer resistivity in both stages. Fixed, because the channel has a
+# prescribed temperature and no density: 15 is the NRL value (startup_plasma.coulomb_log) at
+# n_e ~ 1e18 m^-3 and T_e ~ 100 eV, the end of burn-through (14 at 50 eV). startup_plasma, which evolves
+# n_e and T_e, computes it at every step instead.
+LN_LAMBDA = 15.0
 
 
 # ============================================================================ geometry and fields
