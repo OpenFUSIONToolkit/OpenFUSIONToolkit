@@ -124,7 +124,8 @@ def writing(path, discharge, conventions=None):
     try:
         h5 = _open(tmp, discharge, conventions, path)
     except Exception:
-        os.remove(tmp)
+        if os.path.exists(tmp):
+            os.remove(tmp)
         raise
     try:
         yield h5
