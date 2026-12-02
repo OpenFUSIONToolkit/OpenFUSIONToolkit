@@ -23,7 +23,8 @@ USE oft_sort, ONLY: sort_array
 USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, cell_is_curved
 !---
 USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr, &
-  oft_graph, oft_graph_ptr
+  oft_graph, oft_graph_ptr, &
+  OFT_ACCESS_READ, OFT_ACCESS_WRITE, OFT_ACCESS_READWRITE, OFT_ACCESS_ACCUMULATE
 USE oft_deriv_matrices, ONLY: oft_diagmatrix, create_diagmatrix
 USE oft_solver_base, ONLY: oft_solver, oft_solver_bc
 #ifdef HAVE_ARPACK
@@ -34,7 +35,7 @@ USE fem_base, ONLY: oft_fem_type, oft_bfem_type, fem_max_levels, oft_ml_fem_type
   oft_afem_type
 USE fem_utils, ONLY: fem_interp, bfem_interp
 USE oft_lag_basis, ONLY: oft_lag_eval_all, oft_lag_geval_all, oft_lag_eval, oft_blag_d2eval, &
-  oft_lag_nodes, oft_blag_eval, oft_2D_lagrange_cast, &
+  oft_lag_nodes, oft_blag_eval, oft_blag_eval_all, oft_2D_lagrange_cast, &
   oft_blag_geval, oft_lag_npos, oft_scalar_fem, oft_scalar_bfem
 IMPLICIT NONE
 #include "local.h"
@@ -76,6 +77,9 @@ end type oft_lag_bg2interp
 !------------------------------------------------------------------------------
 type, extends(bfem_interp) :: oft_lag_bvrinterp
   class(oft_vector), pointer :: u => NULL() !< Field for interpolation
+  class(oft_vector), pointer :: ux => NULL() !< Field for interpolation
+  class(oft_vector), pointer :: uy => NULL() !< Field for interpolation
+  class(oft_vector), pointer :: uz => NULL() !< Field for interpolation
   real(r8), pointer, dimension(:,:) :: vals => NULL() !< Local values
   class(oft_scalar_bfem), pointer :: lag_rep => NULL() !< Lagrange FE representation
 contains
@@ -86,6 +90,15 @@ contains
   !> Delete reconstruction object
   procedure :: delete => lag_bvrinterp_delete
 end type oft_lag_bvrinterp
+!------------------------------------------------------------------------------
+!> Interpolate \f$ \nabla \f$ of a Lagrange field
+!------------------------------------------------------------------------------
+type, extends(oft_lag_bvrinterp) :: oft_lag_bvcinterp
+  logical :: cylindrical = .FALSE. !< Curl in cylindrical coordinates?
+contains
+  !> Reconstruct field
+  procedure :: interp => lag_bvcinterp
+end type oft_lag_bvcinterp
 !------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------
@@ -170,20 +183,20 @@ real(r8), intent(in) :: gop(3,3) !< Logical gradient vectors at `f` [3,3]
 real(r8), intent(out) :: val(:) !< Reconstructed field at `f` [1]
 integer(i4), allocatable :: j(:)
 integer(i4) :: jc
-real(r8) :: rop(1)
+real(r8), allocatable :: rop(:)
 DEBUG_STACK_PUSH
 !---
 IF(.NOT.ASSOCIATED(self%vals))CALL oft_abort('Setup has not been called!','lag_brinterp',__FILE__)
 !---Get dofs
-allocate(j(self%lag_rep%nce))
+allocate(j(self%lag_rep%nce),rop(self%lag_rep%nce))
 call self%lag_rep%ncdofs(cell,j) ! get DOFs
 !---Reconstruct field
+call oft_blag_eval_all(self%lag_rep,cell,f,rop)
 val=0.d0
 do jc=1,self%lag_rep%nce
-  call oft_blag_eval(self%lag_rep,cell,jc,f,rop(1))
-  val=val+self%vals(j(jc))*rop
+  val=val+self%vals(j(jc))*rop(jc)
 end do
-deallocate(j)
+deallocate(j,rop)
 DEBUG_STACK_POP
 end subroutine lag_brinterp
 !------------------------------------------------------------------------------
@@ -256,12 +269,23 @@ IF(.NOT.oft_2D_lagrange_cast(self%lag_rep,lag_rep))CALL oft_abort("Incorrect FE 
 self%mesh=>self%lag_rep%mesh
 !---Get local slice
 IF(.NOT.ASSOCIATED(self%vals))ALLOCATE(self%vals(3,self%lag_rep%ne))
-vtmp=>self%vals(1,:)
-CALL self%u%get_local(vtmp,1)
-vtmp=>self%vals(2,:)
-CALL self%u%get_local(vtmp,2)
-vtmp=>self%vals(3,:)
-CALL self%u%get_local(vtmp,3)
+IF(ASSOCIATED(self%u))THEN
+  vtmp=>self%vals(1,:)
+  CALL self%u%get_local(vtmp,1)
+  vtmp=>self%vals(2,:)
+  CALL self%u%get_local(vtmp,2)
+  vtmp=>self%vals(3,:)
+  CALL self%u%get_local(vtmp,3)
+ELSE IF(ASSOCIATED(self%ux))THEN
+  vtmp=>self%vals(1,:)
+  CALL self%ux%get_local(vtmp)
+  vtmp=>self%vals(2,:)
+  CALL self%uy%get_local(vtmp)
+  vtmp=>self%vals(3,:)
+  CALL self%uz%get_local(vtmp)
+ELSE
+  CALL oft_abort("No vector associated","lag_bvrinterp_setup",__FILE__)
+END IF
 end subroutine lag_bvrinterp_setup
 !------------------------------------------------------------------------------
 !> Destroy temporary internal storage
@@ -301,18 +325,61 @@ deallocate(j)
 DEBUG_STACK_POP
 end subroutine lag_bvrinterp
 !------------------------------------------------------------------------------
+!> Reconstruct the curl of a boundary Lagrange vector field
+!------------------------------------------------------------------------------
+subroutine lag_bvcinterp(self,cell,f,gop,val)
+class(oft_lag_bvcinterp), intent(inout) :: self
+integer(i4), intent(in) :: cell !< Cell for interpolation
+real(r8), intent(in) :: f(:) !< Position in cell in logical coord [3]
+real(r8), intent(in) :: gop(3,3) !< Logical gradient vectors at f [3,3]
+real(r8), intent(out) :: val(:) !< Reconstructed field at f [3]
+integer(i4), allocatable :: j(:)
+integer(i4) :: jc
+real(r8) :: rop(3),fop,pt(3)
+DEBUG_STACK_PUSH
+!---
+IF(.NOT.ASSOCIATED(self%vals))CALL oft_abort('Setup has not been called!', &
+  'lag_bvcinterp',__FILE__)
+!---Get dofs
+allocate(j(self%lag_rep%nce))
+call self%lag_rep%ncdofs(cell,j) ! get DOFs
+!---Reconstruct field
+IF(self%cylindrical)THEN
+  val=0.d0
+  pt=self%mesh%log2phys(cell,f)
+  do jc=1,self%lag_rep%nce
+    call oft_blag_eval(self%lag_rep,cell,jc,f,fop)
+    call oft_blag_geval(self%lag_rep,cell,jc,f,rop,gop)
+    rop(3) = rop(2); rop(2) = 0.d0 ! Shuffle 2D gradient to 3D cylindrical
+    val(1) = val(1) + (self%vals(3,j(jc))*rop(2)/pt(1) - self%vals(2,j(jc))*rop(3))
+    val(2) = val(2) + (self%vals(1,j(jc))*rop(3) - self%vals(3,j(jc))*rop(1))
+    val(3) = val(3) + (pt(1)*self%vals(2,j(jc))*rop(1) + self%vals(2,j(jc))*fop - self%vals(1,j(jc))*rop(2))/pt(1)
+  end do
+ELSE
+  val=0.d0
+  do jc=1,self%lag_rep%nce
+    call oft_blag_geval(self%lag_rep,cell,jc,f,rop,gop)
+    val(1) = val(1) + (self%vals(3,j(jc))*rop(2) - self%vals(2,j(jc))*rop(3))
+    val(2) = val(2) + (self%vals(1,j(jc))*rop(3) - self%vals(3,j(jc))*rop(1))
+    val(3) = val(3) + (self%vals(2,j(jc))*rop(1) - self%vals(1,j(jc))*rop(2))
+  end do
+END IF
+deallocate(j)
+DEBUG_STACK_POP
+end subroutine lag_bvcinterp
+!------------------------------------------------------------------------------
 !> Zero a surface Lagrange scalar field at all boundary nodes
 !------------------------------------------------------------------------------
 subroutine zerob_apply(self,a)
 class(oft_blag_zerob), intent(inout) :: self
 class(oft_vector), intent(inout) :: a !< Field to be zeroed
 integer(i4) :: i,j
-real(r8), pointer, dimension(:) :: vloc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vloc
 DEBUG_STACK_PUSH
 NULLIFY(vloc)
 !---Cast to vector type
 NULLIFY(vloc)
-call a%get_local(vloc)
+CALL a%borrow_local(vloc,OFT_ACCESS_READWRITE)
 !---Zero boundary values
 !$omp parallel do private(j)
 do i=1,self%ML_lag_rep%current_level%nbe
@@ -321,8 +388,8 @@ do i=1,self%ML_lag_rep%current_level%nbe
   IF(self%ML_lag_rep%current_level%global%gbe(j))vloc(j)=0.d0
 end do
 !---
-call a%restore_local(vloc)
-deallocate(vloc)
+!---Every process sharing a value zeroes it (global boundary flag), so no sync is needed
+CALL a%release_local(vloc,OFT_ACCESS_READWRITE,sync=.FALSE.)
 DEBUG_STACK_POP
 end subroutine zerob_apply
 !------------------------------------------------------------------------------
@@ -341,20 +408,20 @@ subroutine zerogrnd_apply(self,a)
 class(oft_blag_zerogrnd), intent(inout) :: self
 class(oft_vector), intent(inout) :: a !< Field to be zeroed
 integer(i4) :: i,j
-real(r8), pointer, dimension(:) :: vloc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vloc
 DEBUG_STACK_PUSH
 NULLIFY(vloc)
 !---Cast to vector type
 NULLIFY(vloc)
-call a%get_local(vloc)
+CALL a%borrow_local(vloc,OFT_ACCESS_READWRITE)
 vloc(self%ML_lag_rep%current_level%lbe(1))=0.d0
 ! !---Zero boundary values
 ! !$omp parallel do
 ! do i=1,oft_blagrange%nbe
 !   vloc(oft_blagrange%lbe(i))=0.d0
 ! end do
-call a%restore_local(vloc)
-deallocate(vloc)
+!---Keep owner sync: the zeroed node (first local boundary node) differs between processes
+CALL a%release_local(vloc,OFT_ACCESS_READWRITE,sync=.TRUE.)
 DEBUG_STACK_POP
 end subroutine zerogrnd_apply
 !------------------------------------------------------------------------------
@@ -364,13 +431,13 @@ subroutine zeroe_apply(self,a)
 class(oft_blag_zeroe), intent(inout) :: self
 class(oft_vector), intent(inout) :: a !< Field to be zeroed
 integer(i4) :: i,j
-real(r8), pointer, dimension(:) :: vloc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vloc
 class(oft_scalar_bfem), pointer :: this
 DEBUG_STACK_PUSH
 IF(.NOT.oft_2D_lagrange_cast(this,self%ML_lag_rep%current_level))CALL oft_abort("Incorrect FE type","zeroe_apply",__FILE__)
 !---Cast to vector type
 NULLIFY(vloc)
-call a%get_local(vloc)
+CALL a%borrow_local(vloc,OFT_ACCESS_READWRITE)
 !---Zero boundary values
 !$omp parallel do private(j)
 do i=1,this%ne
@@ -378,8 +445,8 @@ do i=1,this%ne
   if(self%parent_geom_flag(j)/=3)vloc(i)=0.d0
 end do
 !---
-call a%restore_local(vloc)
-deallocate(vloc)
+!---Keep owner sync (zeroing uses parent mesh geometry flags)
+CALL a%release_local(vloc,OFT_ACCESS_READWRITE,sync=.TRUE.)
 DEBUG_STACK_POP
 end subroutine zeroe_apply
 !------------------------------------------------------------------------------
@@ -492,7 +559,7 @@ class(oft_afem_type), target, intent(inout) :: fe_rep
 class(oft_matrix), pointer, intent(inout) :: mat !< Matrix object
 character(LEN=*), intent(in) :: bc !< Boundary condition
 INTEGER(i4), optional, intent(in) :: parent_geom_flag(:) !< Parent FE geometry type flag
-integer(i4) :: i,m,jr,jc
+integer(i4) :: i,m,jr,jc,bc_flag
 integer(i4), allocatable :: j(:)
 real(r8) :: vol,det,goptmp(3,4),elapsed_time
 real(r8), allocatable :: gop(:,:),lop(:,:)
@@ -514,6 +581,16 @@ IF(.NOT.ASSOCIATED(mat))THEN
 ELSE
   CALL mat%zero
 END IF
+!---
+bc_flag=0
+SELECT CASE(TRIM(bc))
+  CASE("zerob")
+    bc_flag=1
+  CASE("grnd")
+    bc_flag=2
+  CASE("edges")
+    bc_flag=3
+END SELECT
 !------------------------------------------------------------------------------
 ! Operator integration
 !------------------------------------------------------------------------------
@@ -541,18 +618,18 @@ do i=1,lag_rep%mesh%nc
   !---Get local to global DOF mapping
   call lag_rep%ncdofs(i,j)
   !---Apply bc to local matrix
-  SELECT CASE(TRIM(bc))
-    CASE("zerob")
+  SELECT CASE(bc_flag)
+    CASE(1)
       DO jr=1,lag_rep%nce
         IF(lag_rep%global%gbe(j(jr)))lop(jr,:)=0.d0
       END DO
-    CASE("grnd")
+    CASE(2)
       IF(ANY(lag_rep%mesh%igrnd>0))THEN
         DO jr=1,lag_rep%nce
           IF(ANY(j(jr)==lag_rep%mesh%igrnd))lop(jr,:)=0.d0
         END DO
       END IF
-    CASE("edges")
+    CASE(3)
       DO jr=1,lag_rep%nce
         jc=lag_rep%parent%le(j(jr))
         IF(parent_geom_flag(jc)/=3)lop(jr,:)=0.d0
@@ -568,8 +645,8 @@ deallocate(j,gop,lop)
 ALLOCATE(lop(1,1),j(1))
 !---Set diagonal entries for dirichlet rows
 lop(1,1)=1.d0
-SELECT CASE(TRIM(bc))
-  CASE("zerob")
+SELECT CASE(bc_flag)
+  CASE(1)
     DO i=1,lag_rep%nbe
       IF(.NOT.lag_rep%linkage%leo(i))CYCLE
       jr=lag_rep%lbe(i)
@@ -578,7 +655,7 @@ SELECT CASE(TRIM(bc))
         call mat%add_values(j,j,lop,1,1)
       END IF
     END DO
-  CASE("grnd")
+  CASE(2)
     IF(ANY(lag_rep%mesh%igrnd>0))THEN
       DO i=1,lag_rep%nbe
         IF(.NOT.lag_rep%linkage%leo(i))CYCLE
@@ -589,7 +666,7 @@ SELECT CASE(TRIM(bc))
         END IF
       END DO
     END IF
-  CASE("edges")
+  CASE(3)
     DO i=1,lag_rep%ne
       IF(lag_rep%be(i))CYCLE
       jr=lag_rep%parent%le(i)
@@ -632,14 +709,15 @@ CLASS(oft_vector), INTENT(inout) :: x !< Field projected onto boundary Lagrange 
 INTEGER(i4) :: i,m,k,jc,cell,ptmap(3)
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: j
 REAL(r8) :: vol,det,etmp(1),sgop(3,3),rop
-REAL(r8), POINTER, DIMENSION(:) :: xloc,xtmp
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: xloc
+REAL(r8), POINTER, DIMENSION(:) :: xtmp
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
 DEBUG_STACK_PUSH
 IF(.NOT.oft_2D_lagrange_cast(lag_rep,fe_rep))CALL oft_abort("Incorrect FE type","oft_blag_project",__FILE__)
 !---Initialize vectors to zero
 NULLIFY(xloc)
 call x%set(0.d0)
-call x%get_local(xloc)
+CALL x%borrow_local(xloc,OFT_ACCESS_ACCUMULATE)
 !---Operator integration loop
 !$omp parallel default(firstprivate) shared(field,xloc,lag_rep) private(det,xtmp)
 allocate(j(lag_rep%nce),xtmp(lag_rep%nce))
@@ -667,8 +745,7 @@ do i=1,lag_rep%mesh%nc
 end do
 deallocate(j,xtmp)
 !$omp end parallel
-call x%restore_local(xloc,add=.TRUE.)
-deallocate(xloc)
+CALL x%release_local(xloc,OFT_ACCESS_ACCUMULATE,.TRUE.)
 DEBUG_STACK_POP
 END SUBROUTINE oft_blag_project
 !---------------------------------------------------------------------------------
@@ -687,18 +764,18 @@ INTEGER(i4) :: i,m,k,jc,cell,ptmap(3)
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: j
 REAL(r8) :: vol,det,etmp(3),sgop(3,3),rop
 REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: vloc 
-REAL(r8), POINTER, DIMENSION(:) :: xloc,yloc,zloc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: xloc,yloc,zloc
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
 DEBUG_STACK_PUSH
 IF(.NOT.oft_2D_lagrange_cast(lag_rep,fe_rep))CALL oft_abort("Incorrect FE type","oft_blag_vproject",__FILE__)
 !---Initialize vectors to zero
 NULLIFY(xloc,yloc,zloc)
 call x%set(0.d0)
-call x%get_local(xloc)
+CALL x%borrow_local(xloc,OFT_ACCESS_ACCUMULATE)
 call y%set(0.d0)
-call y%get_local(yloc)
+CALL y%borrow_local(yloc,OFT_ACCESS_ACCUMULATE)
 call z%set(0.d0)
-call z%get_local(zloc)
+CALL z%borrow_local(zloc,OFT_ACCESS_ACCUMULATE)
 !---Operator integration loop
 !$omp parallel default(firstprivate) shared(field,xloc,yloc,zloc) private(vloc,det)
 allocate(j(lag_rep%nce),vloc(lag_rep%nce,3))
@@ -732,10 +809,9 @@ do i=1,lag_rep%mesh%nc
 end do
 deallocate(j,vloc)
 !$omp end parallel
-call x%restore_local(xloc,add=.TRUE.)
-call y%restore_local(yloc,add=.TRUE.)
-call z%restore_local(zloc,add=.TRUE.)
-deallocate(xloc,yloc,zloc)
+CALL x%release_local(xloc,OFT_ACCESS_ACCUMULATE,.TRUE.)
+CALL y%release_local(yloc,OFT_ACCESS_ACCUMULATE,.TRUE.)
+CALL z%release_local(zloc,OFT_ACCESS_ACCUMULATE,.TRUE.)
 DEBUG_STACK_POP
 END SUBROUTINE oft_blag_vproject
 !---------------------------------------------------------------------------------
@@ -752,7 +828,7 @@ CLASS(oft_vector), INTENT(inout) :: x !< Field projected onto boundary Lagrange 
 INTEGER(i4) :: i,m,k,jc,cell,ptmap(3)
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: j
 REAL(r8) :: vol,det,flog(4),norm(3),etmp(3),sgop(3,3),vgop(3,4),rop
-REAL(r8), POINTER, DIMENSION(:) :: xloc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: xloc
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
 CLASS(oft_scalar_fem), POINTER :: vlag_rep
 DEBUG_STACK_PUSH
@@ -760,9 +836,9 @@ IF(.NOT.oft_2D_lagrange_cast(lag_rep,fe_rep))CALL oft_abort("Incorrect FE type",
 !---Initialize vectors to zero
 NULLIFY(xloc)
 call x%set(0.d0)
-call x%get_local(xloc)
+CALL x%borrow_local(xloc,OFT_ACCESS_ACCUMULATE)
 !---Operator integration loop
-!$omp parallel default(firstprivate) shared(field,xloc) private(det)
+!$omp parallel default(firstprivate) shared(field,xloc,vmesh) private(det)
 allocate(j(lag_rep%nce))
 !$omp do schedule(guided)
 do i=1,lag_rep%mesh%nc
@@ -787,8 +863,7 @@ do i=1,lag_rep%mesh%nc
 end do
 deallocate(j)
 !$omp end parallel
-call x%restore_local(xloc,add=.TRUE.)
-deallocate(xloc)
+CALL x%release_local(xloc,OFT_ACCESS_ACCUMULATE,.TRUE.)
 DEBUG_STACK_POP
 END SUBROUTINE oft_blag_nproject
 end module oft_blag_operators

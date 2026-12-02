@@ -12,15 +12,29 @@ scripts \ref doc_mesh_native_conv "described below".
 
 In order to load a native mesh file `cad_type = 0` must be specified in the `mesh_options` group
 (see \ref doc_input_mesh). The mesh filename and some native-specific options are specified at runtime
-in the `cubit_options` group. The options available in this group are listed below.
+in the `native_mesh_options` group. The options available in this group are listed below.
 
 **Option group:** `native_mesh_options`
 |  Option  |  Description  | Type [dim] |
 |----|----|----|
-filename,reflect,ref_periodic
 | `filename=""`  | Name of mesh file | str(OFT_PATH_SLEN) |
 | `reflect=F`    | Reflect mesh about xy-plane? | bool |
 | `ref_periodic=F` | Make mesh periodic in z-direction following reflection? | int |
+| `zstretch=1.`  | Scale for z-direction | float |
+| `cyl_mesh=F`   | Project refined and high-order nodes onto cylinders about the z-axis | bool |
+| `cyl_rmin=0.`  | Only project nodes with radius above this value when `cyl_mesh=T` | float |
+| `reflect_copy_reg=T` | Keep region numbers for reflected cells (otherwise they are offset) | bool |
+
+\subsection doc_mesh_native_periodic Periodicity
+
+Periodicity information is read from the mesh file (see the conversion scripts below). Two types of
+periodicity are supported:
+ - **Planar**: the periodic planes are normal to the z-axis, and points are matched by translation in z.
+ - **Revolved**: the domain is a wedge and points are matched by rotation. The axis of rotation **must be
+   the x-axis**, so every periodic plane must contain it. Physics modules that support revolved domains
+   assume this (eg. vector fields are rotated across periodic boundaries, and the axis is detected from
+   \f$ y^2 + z^2 = 0 \f$). The mesh setup aborts if a periodic plane is neither normal to z nor contains
+   the x-axis.
 
 \section doc_mesh_native_conv Converting Meshes
 
@@ -43,6 +57,9 @@ use the `OFT_convert_gmsh.py` script (as below). The `--in_file` argument must b
 format with the same name, but `*.h5` extension, in the current working directory.
 
 \note Currently only Tet/Tri meshes are supported in both linear and quadratic variants.
+
+\note Both the version 1 (`$NOD`/`$ELM`) and version 2 (`$Nodes`/`$Elements`) MSH formats are supported, as is
+the MEDIT format written by Gmsh's `-format mesh` option.
 
 \verbatim
 ~$ python /path/to/oft/bin/OFT_convert_gmsh.py --in_file=/path/to/gmsh_mesh.msh

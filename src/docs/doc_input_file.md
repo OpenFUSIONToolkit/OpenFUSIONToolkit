@@ -43,7 +43,7 @@ Physics modules with settings groups:
 
 This group contains options which are common to the OFT hierarchical mesh environment. The settings control the type of mesh, and resulting
 CAD respresentation, used as well as the number of multi-grid levels to be constructed and refinement parameters. Additional mesh settings specific
-to a given CAD representation are specified as part of their documentation: \ref doc_t3d, \ref doc_cubit
+to a given CAD representation are specified as part of their documentation: \ref doc_mesh_native, \ref doc_t3d
 
 The number of mesh levels can be set using the `nlevels` variable. This variable sets the total number of grid levels including the transfer
 level which is created by domain decomposition. The variable `nbase` is used in conjunction with this setting to create a certain number of grid
@@ -66,11 +66,12 @@ created by edge division will remain at the mid point of the coarse level edge r
 |  Option  |  Description  | Type |
 |------------|------------|-----|
 | `meshname=""`     | Name of mesh for use with I/O | str(40) |
-| `cad_type=1`      | Type of mesh for import (0 = Native, 1 = T3D, 2 = Exodus, 3 = GMSH, 91 = Sphere, 92 = Cube) | int |
+| `cad_type=1`      | Type of mesh for import (0 = Native, 1 = T3D, 91 = Sphere, 92 = Cube) | int |
 | `nlevels=2`       | Total number of MG levels | int |
 | `nbase=1`         | Number of base refinements before decomposition to MPI | int |
 | `grid_order=1`    | Order of finest level tetrahedra (1-2) | int |
 | `fix_boundary=T`  | Adjust new boundary points to CAD boundary | bool |
+| `ho_curve_all=F`  | When refining a quadratic volume mesh, place new points with the quadratic mapping of every cell, not only cells touching the boundary (surface meshes always use every cell) | bool |
 
 # Finite element smoother settings {#doc_input_fem}
 
