@@ -9,7 +9,8 @@ What is specific to the device, kept out of the solver and the kinetic helper pa
 order of use:
 
 * :mod:`.device` -- F-coil and E-coil names and :func:`device_from_mhdin`, which reads the sensor and coil tables of
-  the user's EFIT ``mhdin.dat`` with the solver's reader (:func:`OpenFUSIONToolkit.TokaMaker.util.read_mhdin`);
+  the user's EFIT ``mhdin.dat`` with the solver's reader (:func:`OpenFUSIONToolkit.TokaMaker.util.read_mhdin`), or
+  :func:`device_from_omas`, the same tables from the public OMAS machine description;
 * :mod:`.fetch` -- :func:`fetch_discharge`, the entry point: one call with a discharge number, a file path, a
   :class:`Connection` (the user's login host and data server) and the choice of what to fetch.  Only the EFIT run's
   magnetic measurements are required; MSE, k-files, Thomson scattering, profile fits, beams and transport-code
@@ -20,12 +21,17 @@ order of use:
   :func:`describe_shot_file`;
 * :mod:`.tables` -- an EFIT k-file (:func:`kfile_tables`) or an EFIT run's stored measurement arrays at one time
   (:func:`efit_array_tables`) to per-channel tables of value, uncertainty, weight and validity
-  (:class:`SliceTables`);
+  (:class:`SliceTables`), with the stored fit weights read as folded with the uncertainty;
 * :mod:`.fit_inputs` -- :func:`slice_tables` takes the tables of one time of a discharge file with the groups of
   one kind of fit (:data:`FIT_KINDS`: magnetics; magnetics and MSE; kinetic); the tables to the kinetic fit's
   measurement set (:func:`to_measurement_set`, a ``kinetic.interfaces.MeasurementSet``) or to the solver's
-  reconstruction constraints (:func:`to_constraints`); a stored transport-code run to the driven-current and
-  fast-ion pressure profiles of the current model (:func:`transport_code_sources`);
+  reconstruction constraints (:func:`to_constraints`), with the coil currents checked against the solver mesh's
+  coil turns (:func:`coil_turns_check`); a stored transport-code run to the driven-current and fast-ion pressure
+  profiles of the current model (:func:`transport_code_sources`); :func:`kinetic_inputs`, every input of a kinetic
+  fit of one slice in one call;
+* :mod:`.profiles` -- profile fits in SI units (:func:`profiles_at`), neutral beams (:func:`neutral_beams`) and the
+  E_r correction of the MSE angles (:func:`er_from_profile_fits`, :func:`mse_er_on_chords`, :func:`er_correct_mse`);
+* :mod:`.equilibrium` -- the EFIT run's g-file of a slice, written with TokaMaker's writer (:func:`write_gfile`);
 * :mod:`.checks` -- optional quality checks that return a report and steer nothing (:func:`thomson_check`).
 
 Every public name is importable from this package (``from OpenFUSIONToolkit.machines import d3d``).
@@ -53,7 +59,10 @@ Sign conventions assumed here (each is stated where it is used):
 * MSE: EFIT's coefficients ``AA1GAM`` .. ``AA7GAM`` are passed unchanged in the IMAS order; EFIT evaluates them with
   the signed fields (``B_phi = F/R`` with the sign of F), so no orientation is folded in here; whether a delivered
   set of coefficients already absorbs a field direction is the provider's convention and is not checked here;
-* beams: only beam names (fetch node lists); no beam geometry or direction is assumed here.
+* beams: the beam-line geometry is the caller's; a beam's ``direction`` (+1 co-Ip) is the caller's injection
+  direction along phi times the sign of the measured plasma current;
+* coil currents: amperes per turn of the machine description; the solver's are per turn of the mesh coil
+  (:func:`coil_turns_check`).
 
 Current and field directions: the tables keep the file's signs.  :func:`discharge_orientation` reads the
 discharge's directions from the sign of the plasma current and of ``F0`` (``BTOR x RCENTR`` of a k-file,

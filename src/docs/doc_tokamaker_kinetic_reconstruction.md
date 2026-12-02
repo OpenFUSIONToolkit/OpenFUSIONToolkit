@@ -370,8 +370,9 @@ machine description, EFIT k-file and stored-array readers with EFIT's uncertaint
 `MeasurementSet` above (`machines.d3d.to_measurement_set`: flux-loop storage form and offset, coil roles, MSE stated
 as E_r-corrected or not, the discharge's current and field directions with the signed `F0` to pass to the fit), the
 transport-code source arrays as `SourceProfiles`, and a data fetch that writes everything fetched for a discharge
-into one file. The vertical stability coil pairing, the reference radius, the anchor outline and the kinetic
-profiles stay the caller's; the class does not import the module.
+into one file, from which one call gives the inputs of a kinetic fit of one slice (measurement set, profiles,
+beams, transport-code sources, the EFIT run's g-file and boundary). The vertical stability coil pairing, the
+reference radius and the choices listed below stay the caller's; the class does not import the module.
 
 ## DIII-D data: fetch, discharge file and fit inputs
 The DIII-D module (`from OpenFUSIONToolkit.machines import d3d`) is used in this order: fetch a discharge into its
@@ -382,10 +383,12 @@ fit wanted, and pass them to the fit.
 - An ssh login (`user@login-host`, or an alias of your own ssh configuration) on a host that reaches the data
   server, with a Python that has `numpy` and `MDSplus` there (the commands that load them are `setup`).
 - An absolute scratch directory on that host (the pull writes one file there and removes it).
-- The name of the EFIT tree whose measurement block is your reconstruction input, and your EFIT machine description
-  `mhdin.dat` (sensor and coil tables, in the order of that EFIT's arrays).
+- The name of the EFIT tree whose measurement block is your reconstruction input, and a machine description in the
+  order of that EFIT's arrays: your EFIT `mhdin.dat` (`device='mhdin.dat'`), or the public OMAS description of the
+  period (`d3d.device_from_omas('<omas>/machine_mappings/support_files/d3d/<period>/mhdin_ods.json')`, passed as
+  `device=`; it states no probe averaging count, so give `probe_n_avg=` there or when the measurement set is built).
 - Locally: OpenFUSIONToolkit with `h5py` (already a dependency). Fetching and the discharge file use only `numpy` and
-  `h5py`; building the tables uses the solver's readers.
+  `h5py` and work without the compiled library; building the tables uses the solver's readers.
 
 ### Connection
 The module never logs in. It uses only an ssh connection you opened yourself, so no call can make a failed or new
@@ -429,6 +432,7 @@ times.
 |--------|------|---------|-----------------|
 | `efit_tree` | `magnetics` | required | flux loops, probes, coil currents, Ip, diamagnetic flux, `MTIME`, and the run's `BCENTR`, `RZERO` |
 | `mse=True` | `mse` | off | the EFIT run's MSE angles, uncertainties, weights and chord geometry |
+| `equilibrium=True` | `equilibrium` | off | the rest of the EFIT run's g-file block (grids, flux, profiles, boundary, limiter), for the g-file of a slice |
 | `kfiles=[...]` | `kfiles` | none | k-files copied from absolute paths on the login host (`d3d.add_kfile` stores local ones) |
 | `thomson_tree` | `thomson` | off | Thomson density and temperature with errors, time, R, Z (`thomson_systems`, `thomson_revision`) |
 | `profile_tree` | `profiles` | off | fitted n_e, T_e, T_i, n_imp and rotation profiles |
@@ -442,6 +446,7 @@ What a node of an EFIT item must be, decided by what a fit needs, not by what a 
 |------|----------|---------------------------------------------------------------|
 | `magnetics` | `MTIME`; measured values and fit weights: `SILOPT`, `FWTSI`, `EXPMPI`, `FWTMP2`, `FCCURT`, `FWTFC`, `ECCURT`, `FWTEC`; `PLASMA` | stored uncertainties `SIGSIL`, `SIGMPI`, `SIGFCC`, `SIGECC`, `SIGPASMA`; chi-squared `SAISIL`, `SAIMPI`, `CHIFCC`, `CHIECC`, `CHIPASMA`; computed signals `CSILOP`, `CMPR2`, `CCBRSP`, `CECURR`, `CPASMA`; the Ip weight `FWTPASMA`; `PSIREF`; the diamagnetic group; `BCENTR`, `RZERO`, `GTIME` |
 | `mse` | `TANGAM`, `FWTGAM`, `RRGAM`, `ZZGAM`, `A1GAM` .. `A4GAM` | `SIGGAM`, `CMGAM`, `CHIGAM`, `A5GAM` .. `A7GAM` (absent ones are taken as 0, and recorded) |
+| `equilibrium` | `R`, `Z`, `PSIRZ`, `RMAXIS`, `ZMAXIS`, `SSIMAG`, `SSIBRY`, `CPASMA`, `FPOL`, `PRES`, `FFPRIM`, `PPRIME`, `QPSI`, `NBBBS`, `RBBBS`, `ZBBBS` | `XLIM`, `YLIM` |
 
 An optional node or item the server cannot deliver is recorded as `not available` with the server's reason, and the
 fetch goes on. A missing required node of the `magnetics` item raises `d3d.FetchError` naming the node, after storing
@@ -462,7 +467,7 @@ change is made on a copy that replaces the file only when complete, so a fetch t
 | `/meta/requests/NNN` | the exact request of each call: options, node lists, commands, outcome |
 | `/device` | the machine description used: your `mhdin.dat` as stored bytes (read when the tables are built), or the tables of a `Device`; file name and SHA-256 |
 | `/efit/<tree>/measurements/<NODE>` | the EFIT run's measurement block (`SILOPT`, `EXPMPI`, `FCCURT`, `ECCURT`, `PLASMA`, ...) |
-| `/efit/<tree>/geqdsk/<NODE>` | `BCENTR`, `RZERO`, `GTIME` |
+| `/efit/<tree>/geqdsk/<NODE>` | `BCENTR`, `RZERO`, `GTIME`; the rest of the g-file block with `equilibrium=True` |
 | `/efit/<tree>/mse/<NODE>` | MSE arrays and geometry |
 | `/efit/<source>/kfiles/<name>` | k-file text, origin, SHA-256, slice time |
 | `/thomson/<tree>/<SYSTEM>/<QUANTITY>` | Thomson scattering |
@@ -482,44 +487,93 @@ itself. MSE is never included unless the kind of fit asks for it. Units the serv
 them, `MTIME` included) are read in the documented reader units, and this is recorded in `meta["assumptions"]`.
 
 #### Where uncertainties come from
-No uncertainty is ever assumed; `meta["uncertainty_source"]` records the one used.
-- **Stored by the EFIT run**: from the stored arrays, every group of the fit needs its stored uncertainty
-  (`SIGSIL`, `SIGMPI`, `SIGFCC` and `SIGECC`, `SIGPASMA`, `SIGDIA`, `SIGGAM`) and fit weight. Many EFIT trees hold no
-  stored uncertainty for the magnetics; then the call is refused with the options below. It is also refused for a
-  group whose stored weight times its stored uncertainty is 1 on every weighted channel: such a run stored its
-  weights already divided by the uncertainty, and reading both would count the uncertainty twice.
+No uncertainty is ever assumed; `meta["uncertainty_source"]` records the one used for every group.
+- **The EFIT run's stored fit weights**: an EFIT run writes each fit weight already divided by the channel's
+  uncertainty (`FWT = w / SIG`; its chi-squared is `((measured - computed) x FWT)^2`). The tables take the
+  uncertainty as `1 / FWT` with weight 1; a channel with `FWT = 0` was not fitted. When the tree also holds the
+  stored uncertainty (`SIGSIL`, `SIGMPI`, `SIGFCC`, `SIGECC`, `SIGDIA`, `SIGGAM`), `SIG x FWT` must be 1 on every
+  weighted channel (relative `1e-6`), else the group is refused. Every table records `weight_convention="folded"`.
+- **The plasma current**: many runs store no Ip weight or uncertainty (`FWTPASMA`, `SIGPASMA`). Then
+  `slice_tables(..., ip_sigma=...)` is required: `ip_sigma='kfile'` uses EFIT's bit rule
+  `max(SERROR |Ip|, VBIT BITIP)` (the k-file reader's rule) with the constants of a k-file of the discharge in the
+  file (`kfiles=[...]` or `d3d.add_kfile`; the one at `t`, else the only one, else name it with `ip_kfile=`), or
+  `ip_sigma=<value in A>` states it.
 - **A rule-based model on the run's k-file**: fetch the k-file at `t` (`kfiles=[...]`, or `d3d.add_kfile`) and call
   `slice_tables(..., kfile=True, sigma_model=...)` naming the model: `'efit_kersil'` (with
   `kersil_reference='source'` or `'siref'`; `ERRSIL`, `SICONT`, `ERSIL8` from the k-file, or
   `efit_constants=d3d.EFIT_DEFAULTS`) or `'efit_vbit'` (`SERROR`, `VBIT` from the k-file, or `serror=`, `vbit=`), with
   the k-file's digitizer bits (or `allow_missing_bits=True` to take a zero floor explicitly). `sigma_model` has no
   default here.
-- No rule-based model reads the stored arrays: they hold no digitizer bits, `SERROR`, `VBIT`, `KERSIL` or reference
-  flux.
+
+#### Coil turns
+The tables give F-coil currents in amperes per turn of the machine description (`FCCURT / TURNFC`, `BRSP / TURNFC`);
+the solver's coil current is per turn of the mesh's coil region, and a mesh may carry other turn counts (a mesh with
+one turn per coil region is common). `to_measurement_set` and `to_constraints` therefore need the mesh's coil turns
+whenever coil currents are converted, and `d3d.coil_turns_check` compares them with the description's: a mismatch is
+refused unless you state `coil_turn_conversion='per_mesh_turn'` (ampere-turns per mesh turn). The record
+(`meta["coil_turns"]`) names the coils that differ.
+```python
+from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
+mesh_coils = load_gs_mesh('<mesh file>')[3]          # {coil name: {..., 'nturns': ...}}
+```
 
 Magnetics only (flux loops, probes, coil currents, Ip, and the diamagnetic flux when fetched):
 ```python
-st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics', kfile=True, sigma_model='efit_kersil',
-                      kersil_reference='source')     # or stored arrays: time_window=0.02, flux_storage='absolute'
+st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics', time_window=0.02, flux_storage='absolute',
+                      ip_sigma='kfile')            # or kfile=True with a named sigma_model
 coil_index = {k: v['id'] for k, v in mygs.coil_sets.items()}     # mygs: the TokaMaker object
-cons = d3d.to_constraints(st, coil_index)        # the solver's reconstruction constraints
+cons = d3d.to_constraints(st, coil_index, mesh_coil_turns=mesh_coils)   # the solver's reconstruction constraints
 ```
 Magnetics and MSE (fetched with `mse=True`; whether the angles are E_r-corrected is stated):
 ```python
 st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics_mse', er_corrected=True, time_window=0.02,
-                      flux_storage='absolute')
-ms = d3d.to_measurement_set(st)
+                      flux_storage='absolute', ip_sigma='kfile')
+ms = d3d.to_measurement_set(st, mesh_coil_turns=mesh_coils)
 ```
-Kinetic (the magnetic groups, plus MSE with `mse=True`; the fit's `FitSettings.fit_groups` decides what it fits):
+
+#### MSE and the radial electric field
+The kinetic fit uses MSE only when its angles are declared E_r-corrected. For angles that are not, the module can
+remove the E_r effect itself, as an explicit step (`mse_er` of `d3d.kinetic_inputs`, or `d3d.er_correct_mse` on the
+tables built with `er_corrected=False`):
+- E_r at the outboard midplane from the radial force balance of the impurity the charge-exchange measurement sees,
+  `E_R = (1 / (Z e n_Z)) dp_Z/dR - omega_phi R B_Z` with the poloidal rotation neglected (stated), from the file's
+  profile fits `ZDENSFIT`, `ITEMPFIT` (taken as the impurity temperature) and `TROTFIT`
+  (`d3d.er_from_profile_fits`; K. H. Burrell, Phys. Plasmas 4, 1499 (1997)), on your equilibrium's midplane map
+  (`psi_N`, major radius and signed `B_Z` against the profile coordinate). Or pass your own E_r table.
+- At each chord, `E_R = E_r,mid(psi_N) (d psi_N/dR)(chord) / (d psi_N/dR)_mid(psi_N)` (E_r is a flux function times
+  `grad psi`) and `B_phi = F / R` (`d3d.mse_er_on_chords`; B. W. Rice et al., Phys. Rev. Lett. 79, 2694 (1997)).
+  Chords outside the E_r table or the plasma are dropped up to `max_dropped` (stated, no default); more are refused.
+- The correction itself is the kinetic package's; the corrected table states `er_corrected=True`, keeps the
+  uncorrected angles and records `E_R`, `B_phi` and the dropped chords. Without the needed profiles the step refuses;
+  uncorrected MSE can still be scored by stating `er_corrected=False`, and the fit then does not fit it.
+
+#### Kinetic: from the file to the inputs of the fit
+Fetch what a kinetic fit needs into the discharge file, then take one slice in one call:
 ```python
-st = d3d.slice_tables('d147131.h5', 2.5, fit='kinetic', time_window=0.02, flux_storage='absolute')
-ms = d3d.to_measurement_set(st)                  # meta carries the directions and the signed F0
-extra = d3d.kinetic_inputs('d147131.h5', 2.5, max_gap_s=0.04, time_window=0.02)   # profiles, beam powers
-sources, _ = d3d.transport_code_sources(d3d.node_records('d147131.h5'), '<transport tree>', 2.5, rho, 0.04)
+d3d.fetch_discharge(147131, 'd147131.h5', conn, efit_tree='<EFIT tree>', device='mhdin.dat', mse=True,
+                    equilibrium=True, profile_tree='<profile tree>', beam_tree='<beam tree>',
+                    kfiles=['/<path on the login host>/<k-file>'])
+ki = d3d.kinetic_inputs(
+    'd147131.h5', 2.5,
+    measurements=dict(time_window=0.02, flux_storage='absolute', ip_sigma='kfile', mse=True, er_corrected=True,
+                      mesh_coil_turns=mesh_coils),
+    profiles=dict(max_gap_s=0.04, coordinate='rho_tor_norm',      # what the profile fits' coordinate is
+                  assemble=dict(zeff_candidates=..., zeff_source=..., zeff_rule=dict(thresholds=...), z_imp=6.0,
+                                ti_coverage=..., n_fast=...)),
+    beams=dict(time_window=0.02, geometry=<beam lines>, min_power_w=<W>),
+    equilibrium=dict(gfile='g147131.02500'))
+print(ki['parts'])          # every part: present, or absent with the reason
 ```
-`F0` comes from the run's `BCENTR x RZERO` at `t` (or `BTOR x RCENTR` of a k-file); the measurement set declares the
-discharge's current and field directions with it. The profiles keep the server's units and coordinate; assembling
-them for the fit (`kinetic.kinetics.assemble_kinetic_inputs`) and the transport-code grid `rho` are the caller's.
+The result holds the measurement set (`ki['measurements']`), the profile fits in m^-3, eV and rad/s with their unit
+table (`ki['profiles']['units']`), the assembled kinetic inputs (`ki['kinetics']`), the neutral beams as the sources
+module's `NeutralBeam` objects (`ki['beams']`), the stored transport-code sources when asked for
+(`transport_code=dict(source=..., rho=..., max_gap_s=...)`; a time the run does not cover is refused), the EFIT run's
+g-file written with TokaMaker's writer and its boundary (`ki['equilibrium']`), the discharge's directions and the
+signed `F0` (`ki['F0']`). A part asked for that cannot be built raises; nothing is skipped silently. Profile units:
+an empty or unknown stored unit is refused unless stated (`profiles=dict(..., units={'ITEMPFIT': 'keV'})`).
+What stays yours: the beam-line geometry and energy fractions (not in the beam nodes), the power below which a beam
+counts as off, the Z_eff rule's thresholds and candidates, the ion-temperature coverage points, the fast-ion density,
+the profile coordinate, the beam deposition model (`TokaMaker.sources`), and the starting flux of the fit.
 
 ### Optional checks
 Checks return a report and steer nothing; no fetch or fit needs them. `d3d.time_coverage(file, t)` says whether each
@@ -537,8 +591,11 @@ between the Thomson points and the fitted profiles.
 | `... timed out after N s` | a command ran longer than its timeout (`Connection.timeout_s` for the pull) |
 | `required item 'magnetics' ... is not available from tree ...` | the EFIT tree has no run for this discharge, or the name is wrong; the message names a missing required node and the server's error |
 | `TreeNODATA` / `TreeNNF` on optional nodes in `describe_shot_file` | normal: the tree holds no stored uncertainty, chi-squared value, `PSIREF`, `A7GAM`, ...; recorded, not an error |
-| `holds no stored uncertainty or fit weight for the groups of this fit` | the EFIT run stored none: use its k-file with a named `sigma_model` (Where uncertainties come from) |
-| `the stored fit weight times the stored uncertainty is 1` | the run stored its weights divided by the uncertainty: use the k-file route |
+| `stores no plasma-current fit weight or uncertainty` | pass `ip_sigma='kfile'` (with a k-file of the discharge in the file) or `ip_sigma=<A>` |
+| `stored uncertainty x fit weight is not 1` | the tree's stored uncertainties disagree with its weights: the group is refused; use the k-file route |
+| `coil turns of the description and of the mesh differ` | use a description with the mesh's turns, or state `coil_turn_conversion='per_mesh_turn'` |
+| `pass mesh_coil_turns=...` | the coil currents are checked against the solver mesh's coil turns: pass them |
+| `stored unit '' is empty` | state the unit of that node (`units={node: unit}`) |
 | `kfile=True: name the uncertainty model with sigma_model=...` | the k-file route has no default model: name one |
 | `holds discharge A, not B` | the file belongs to another discharge: one file per discharge |
 | `... do not match the checksum written with them` | the file was changed after it was written: fetch the node again (`refetch=True`) or restore the file |
