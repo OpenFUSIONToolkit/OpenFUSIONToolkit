@@ -91,6 +91,7 @@ the OPEN-ADAS terms forbid redistributing the files with a modelling code.
 SI units (m, s, m^-3, m^3/s, W m^3) except temperatures [eV].
 """
 import os
+import re
 import urllib.request
 import warnings
 
@@ -111,7 +112,8 @@ ETA_SPITZER = 5.2649e-5     # parallel Spitzer resistivity coefficient [Ohm m eV
 ETA_EN = 2.3e-6
 EQUI_COEF = 7.75e-34        # electron-ion equilibration [W m^3 eV^0.5 amu] (thesis eq. 3.33)
 
-ADAS_DIR = os.environ.get('OFT_ADAS_DIR', os.path.join(os.path.expanduser('~'), '.cache', 'oft_breakdown_startup', 'adas'))
+ADAS_DIR = os.environ.get('OFT_ADAS_DIR',
+                          os.path.join(os.path.expanduser('~'), '.cache', 'oft_breakdown_startup', 'adas'))
 ADAS_URL = 'https://open.adas.ac.uk/download/adf11/{cls}/{name}.dat'
 ADAS15_URL = 'https://open.adas.ac.uk/download/adf15/{cls}/{name}.dat'
 
@@ -134,7 +136,8 @@ IONIZATION_EV = {
     'n': [14.53413, 29.60125, 47.4453, 77.4735, 97.8901, 552.06741, 667.0461377],
     'o': [13.618055, 35.12112, 54.93554, 77.41350, 113.8990, 138.1189, 739.32697, 871.4099138],
 }
-T_RATE_MIN = 0.02           # rates are extrapolated (log-log) below the ADAS tables down to this [eV] (~room temperature)
+# rates are extrapolated (log-log) below the ADAS tables down to this [eV] (~room temperature)
+T_RATE_MIN = 0.02
 MASS_AMU = {'h': 1.007825, 'd': 2.014102, 'be': 9.01218, 'c': 12.0107, 'n': 14.0067, 'o': 15.9994}
 
 
@@ -158,12 +161,14 @@ def adas_file(name):
     if not os.path.isfile(path):
         os.makedirs(ADAS_DIR, exist_ok=True)
         if name.startswith('pec'):
-            url = ADAS15_URL.format(cls=name.split('_')[0].replace('#', '%5D%5B'), name=name.replace('#', '%5D%5B'))
+            quoted = name.replace('#', '%5D%5B')
+            url = ADAS15_URL.format(cls=quoted.split('_')[0], name=quoted)
         else:
             url = ADAS_URL.format(cls=name.split('_')[0], name=name)
         with urllib.request.urlopen(url, timeout=60) as r:
             text = r.read().decode('latin-1')
-        if 'DOCTYPE' in text[:200] or '/' not in text.split('\n')[0]:     # OPEN-ADAS answers a missing file with a web page
+        # OPEN-ADAS answers a missing file with a web page
+        if 'DOCTYPE' in text[:200] or '/' not in text.split('\n')[0]:
             raise FileNotFoundError(f'{name}: not an adf11 file at {url}')
         with open(path + '.part', 'w') as f:                  # atomic: a broken download leaves no cache file
             f.write(text)
@@ -204,8 +209,6 @@ def read_adf15(path, wavelength, kind):
     """Photon emissivity coefficient of an adf15 file: the block at `wavelength` [A] (within 0.5 A) of TYPE
     `kind` ('EXCIT', 'RECOM' or 'CHEXC') as f(Te [eV], ne [m^-3]) -> PEC [photons m^3/s], bilinear in
     log10 ne, log10 Te, held at the table's edges."""
-    import re
-    from scipy.interpolate import RegularGridInterpolator
     with open(path, encoding='latin-1') as f:
         lines = f.read().split('\n')
     for i, line in enumerate(lines):
@@ -219,7 +222,10 @@ def read_adf15(path, wavelength, kind):
             lne, lT = np.log10(vals[:n_ne]) + 6.0, np.log10(vals[n_ne:n_ne + n_T])
             lpec = np.log10(np.maximum(np.reshape(vals[n_ne + n_T:], (n_ne, n_T)), 1e-74)) - 6.0   # cm^3/s -> m^3/s
             f = RegularGridInterpolator((lne, lT), lpec)
-            return lambda Te, ne: 10 ** float(f((np.clip(np.log10(ne), lne[0], lne[-1]), np.clip(np.log10(Te), lT[0], lT[-1]))))
+
+            def pec(Te, ne):
+                return 10 ** float(f((np.clip(np.log10(ne), lne[0], lne[-1]), np.clip(np.log10(Te), lT[0], lT[-1]))))
+            return pec
     raise ValueError(f'no {kind} block at {wavelength} A in {path}')
 
 
@@ -261,14 +267,20 @@ class AtomicSpecies:
             t = self.tables[kind] = read_adf11(adas_file(fname))
             if t['z_max'] != self.Z or list(t['z1']) != list(range(1, self.Z + 1)):
                 raise ValueError(f'{fname}: blocks Z1 = {list(t["z1"])} for Z = {self.Z}')
-            self._interp[kind] = [RegularGridInterpolator((t['logT'], t['logne']), b, bounds_error=False, fill_value=None)
-                                  for b in t['blocks']]
+            self._interp[kind] = []
+            for b in t['blocks']:
+                self._interp[kind].append(RegularGridInterpolator((t['logT'], t['logne']), b, bounds_error=False,
+                                                                  fill_value=None))
         dE = IONIZATION_EV['h'][0] - self.W                      # endothermicity of capture by z+1 -> z [eV]
-        self.cx_threshold = np.where(dE > 0, dE, 0.0) if files['ccd'].startswith('ccd89') else np.zeros(self.Z)
+        if files['ccd'].startswith('ccd89'):
+            self.cx_threshold = np.where(dE > 0, dE, 0.0)
+        else:
+            self.cx_threshold = np.zeros(self.Z)
 
     def _eval(self, kind, Te, ne):
         t = self.tables[kind]
-        lT = np.clip(np.log10(np.maximum(Te, 1e-30)), min(np.log10(T_RATE_MIN), t['logT'][0]), t['logT'][-1])
+        lT_min = min(np.log10(T_RATE_MIN), t['logT'][0])
+        lT = np.clip(np.log10(np.maximum(Te, 1e-30)), lT_min, t['logT'][-1])
         ln = np.clip(np.log10(np.maximum(ne, 1e-30)), t['logne'][0], t['logne'][-1])
         lT, ln = np.broadcast_arrays(lT, ln)
         pts = np.stack([lT.ravel(), ln.ravel()], axis=-1)
@@ -427,7 +439,8 @@ class PlasmaCircuit:
         def f(t, I_s):
             return self.K_ss @ (-self.M_sc @ self.coil_rate(t) - self.R_s * I_s)
         x0 = np.zeros(self.ns) if I_s0 is None else I_s0
-        sol = solve_ivp(f, (t0, t1), x0, method='BDF', rtol=rtol, atol=1e-6, max_step=np.min(np.diff(self.t_coil)) * 50)
+        sol = solve_ivp(f, (t0, t1), x0, method='BDF', rtol=rtol, atol=1e-6,
+                        max_step=np.min(np.diff(self.t_coil)) * 50)
         return sol.y[:, -1]
 
 
@@ -575,13 +588,16 @@ class PlasmaModel:
                  shrink='compress', T_cx=None, E_dis=0.0, dis_per_cx=False,
                  neutrals='uniform', L_sol=30.0, ec=None, lines=None, electron_neutral=True):
         self.L_sol = L_sol
-        self.ec = None if ec is None else dict({'freq': 110e9, 'harmonic': 2, 'R_wall': 0.9, 'c': np.pi}, **ec)
-        if self.ec is not None and self.ec['harmonic'] != 2:
-            raise ValueError('ec: only the second harmonic (X2) is modelled')
+        self.ec = None
+        if ec is not None:
+            self.ec = dict({'freq': 110e9, 'harmonic': 2, 'R_wall': 0.9, 'c': np.pi}, **ec)
+            if self.ec['harmonic'] != 2:
+                raise ValueError('ec: only the second harmonic (X2) is modelled')
         self.electron_neutral = electron_neutral
         if neutrals not in ('uniform', 'kinetic', 'sol'):
             raise ValueError(f'unknown neutrals {neutrals!r}')
-        self.T_cx, self.E_dis, self.dis_per_cx, self.neutrals = (T_n if T_cx is None else T_cx), E_dis, dis_per_cx, neutrals
+        self.T_cx = T_n if T_cx is None else T_cx
+        self.E_dis, self.dis_per_cx, self.neutrals = E_dis, dis_per_cx, neutrals
         if shrink not in ('compress', 'lose'):
             raise ValueError(f'unknown shrink {shrink!r}')
         self.shrink = shrink
@@ -591,9 +607,13 @@ class PlasmaModel:
         self.V_V, self.T_n, self.lnL, self.li, self.inductance = V_V, T_n, lnL, li, inductance
         self.screening, self.fixed_T, self.paux, self.fuelling = screening, fixed_T, paux, fuelling
         self.m_fuel = self.species[0].mass_amu * AMU
-        el = {('d' if n in ('h', 'd') else n): i for i, n in enumerate(self.names)}
-        self.lines = {k: (el['d' if e in ('h', 'd') else e], z, read_adf15(adas_file(f), w, 'EXCIT'),
-                          read_adf15(adas_file(f), w, 'RECOM')) for k, (f, w, e, z) in (lines or {}).items()}
+        el = {}                                              # species index by element, 'h' filed as 'd'
+        for i, n in enumerate(self.names):
+            el['d' if n == 'h' else n] = i
+        self.lines = {}
+        for k, (f, w, e, z) in (lines or {}).items():
+            self.lines[k] = (el['d' if e == 'h' else e], z, read_adf15(adas_file(f), w, 'EXCIT'),
+                             read_adf15(adas_file(f), w, 'RECOM'))
         self.slices, k = [], 0                               # slice of y holding species i (charge states 0..Z)
         for s in self.species:
             self.slices.append(slice(k, k + s.Z + 1))
@@ -665,7 +685,8 @@ class PlasmaModel:
             Vo = max(self.V_V - Vp, 1e-3)
             if self.neutrals == 'sol':
                 L_sol = geo.get('L_sol', np.nan)
-                L_sol = L_sol if np.isfinite(L_sol) and L_sol > 0 else self.L_sol
+                if not (np.isfinite(L_sol) and L_sol > 0):
+                    L_sol = self.L_sol
                 Cs0 = np.sqrt((Te + Ti) * EV / self.m_fuel)
                 delta_sol = np.sqrt(Te / (8 * abs(Bphi)) * L_sol / Cs0)
             for i, (s, rs) in enumerate(zip(self.species, r)):
@@ -682,12 +703,18 @@ class PlasmaModel:
         nz = [n / Vp for n in N]                              # entry 0 unused for ions
         # transport (thesis eq. 3.49-3.54; K22 eq. 17)
         Cs = np.sqrt((Te + Ti) * EV / self.m_fuel)
-        tau_par = geo['tau_par'] if 'tau_par' in geo else geo['Lf'] / Cs
+        if 'tau_par' in geo:
+            tau_par = geo['tau_par']
+        else:
+            tau_par = geo['Lf'] / Cs
         tau_perp = 8 * a ** 2 * abs(Bphi) / Te
         tau = 1.0 / (1.0 / tau_par + 1.0 / tau_perp + geo.get('nu_conv', 0.0))     # nu_conv: convective loss
         # resistance and inductance
         Zeff = sum(np.dot(np.arange(len(n)) ** 2, n) for n in N) / max(Ne, 1.0)
-        lnL = float(coulomb_log(ne, Te)) if self.lnL is None else self.lnL
+        if self.lnL is None:
+            lnL = float(coulomb_log(ne, Te))
+        else:
+            lnL = self.lnL
         eta_ei = ETA_SPITZER * Zeff * lnL / max(Te, 0.05) ** 1.5           # [Ohm m]
         eta_en = 0.0
         if self.electron_neutral:                             # K20 eq. 4, fuel atoms averaged over V_p
@@ -704,7 +731,8 @@ class PlasmaModel:
         else:
             g2 = self.geometry(t + h, Ip)
         g3 = self.geometry(t, Ip + hI)
-        dLp = (plasma_inductance(g2['R'], g2['a'], g2['kappa'], self.li, self.inductance) - Lp) / h      # dL_p/dt at fixed I_p
+        # dL_p/dt at fixed I_p
+        dLp = (plasma_inductance(g2['R'], g2['a'], g2['kappa'], self.li, self.inductance) - Lp) / h
         dLdI = (plasma_inductance(g3['R'], g3['a'], g3['kappa'], self.li, self.inductance) - Lp) / hI
         Lp_eff = Lp + Ip * dLdI          # d(L_p I_p)/dt = (L_p + I_p dL_p/dI_p) dI_p/dt + (dL_p/dt) I_p
         # sources and powers
@@ -716,17 +744,20 @@ class PlasmaModel:
             Z, W = s.Z, s.W
             S, al, plt, prb = rs['S'], rs['alpha'], rs['plt'], rs['prb']
             cx = cx_rate[i]
+            E_dis = self.E_dis if i == 0 else 0.0             # dissociation cost: fuel atoms only
             if sol_iz[i] > 0:                                 # SOL ionization of the influx: energy only
-                P_sol += sol_iz[i] * ((W[0] + (self.E_dis if i == 0 else 0.0)) * EV + plt[0] / S[0]) / Vp
+                P_sol += sol_iz[i] * ((W[0] + E_dis) * EV + plt[0] / S[0]) / Vp
             # ionization and recombination between z and z+1 (z = 0: neutrals in V_n)
             for z in range(Z):
-                V_src = Vn[i] if z == 0 else Vp
-                dens = n0[i] if z == 0 else nz[i][z]
+                if z == 0:
+                    V_src, dens, E_iz = Vn[i], n0[i], W[z] + E_dis
+                else:
+                    V_src, dens, E_iz = Vp, nz[i][z], W[z]
                 ion = V_src * S[z] * ne * dens                    # ionizations per second, z -> z+1
                 rec = Vp * al[z] * ne * nz[i][z + 1]              # recombinations per second, z+1 -> z
                 dN[i][z] += rec - ion
                 dN[i][z + 1] += ion - rec
-                P_iz += V_src * S[z] * (W[z] + (self.E_dis if (i == 0 and z == 0) else 0.0)) * EV * ne * dens / Vp
+                P_iz += V_src * S[z] * E_iz * EV * ne * dens / Vp
                 if i == 0 and z == 0:                             # new fuel ions bring 3/2 T_cx
                     P_fc += 1.5 * self.T_cx * EV * ion / Vp
                 if z == 0:                                        # an ion recombined to the atom takes 3/2 T_i
@@ -755,7 +786,9 @@ class PlasmaModel:
             P_iz += self.E_dis * EV * (Vn[f] * n0[f] * cx_rate[f][0] * nz[f][1] + cx_sum) / Vp
         # wall: fuel recycling (+ external fuelling) and impurity release by every ion species
         out = [N[i][1:].sum() / tau for i in range(len(self.species))]       # ions to the wall [1/s]
-        shrink = max(-(g2['Vp'] - Vp) / h, 0.0) / Vp if self.shrink == 'lose' else 0.0     # [1/s]
+        shrink = 0.0                                          # [1/s]
+        if self.shrink == 'lose':
+            shrink = max(-(g2['Vp'] - Vp) / h, 0.0) / Vp
         for i in range(len(self.species)):
             dN[i][1:] -= N[i][1:] * shrink
             out[i] += N[i][1:].sum() * shrink
@@ -766,14 +799,17 @@ class PlasmaModel:
             dN[i][0] += sum(self.wall.Y(A, s.name) * o for A, o in zip(self.names, out))
         # energy
         P_oh = Ip ** 2 * Rp / Vp
-        P_aux = 0.0 if self.paux is None else self.paux(t) / Vp
+        P_aux = 0.0
+        if self.paux is not None:
+            P_aux = self.paux(t) / Vp
         f_ec = 0.0
         if self.ec is not None:
             ec = self.ec
             w = 2 * np.pi * ec['freq']
             R_res = ec['harmonic'] * EV * abs(Bphi) * R / (ME * w)
             if R - a <= R_res <= R + a:
-                tau_ec = ec['c'] * ne * EV ** 2 / (EPS0 * ME * w ** 2) * Te * EV / (ME * C_LIGHT ** 2) * w * R / C_LIGHT
+                tau_ec = (ec['c'] * ne * EV ** 2 / (EPS0 * ME * w ** 2) * Te * EV / (ME * C_LIGHT ** 2)
+                          * w * R / C_LIGHT)
                 f_ec = (1 - np.exp(-tau_ec)) / (1 - ec['R_wall'] * np.exp(-tau_ec))
             P_aux += f_ec * ec['P'](t) / Vp
         P_econ = 1.5 * ne * Te * EV / tau
@@ -789,14 +825,17 @@ class PlasmaModel:
         else:
             dIs, dy[self.iIp], V = self.circuit.derivs(t, y[self.iIs:], Ip, Rp, Lp_eff, dLp)
             dy[self.iIs:] = dIs
-        eps = {'eps_' + k: ne * ((n0[i] if z == 0 else nz[i][z]) * f_exc(Te, ne) + nz[i][z + 1] * f_rec(Te, ne))
-               for k, (i, z, f_exc, f_rec) in self.lines.items()}
+        eps = {}                                              # synthetic line emission
+        for k, (i, z, f_exc, f_rec) in self.lines.items():
+            n_lo = n0[i] if z == 0 else nz[i][z]              # the neutral density inside the plasma for z = 0
+            eps['eps_' + k] = ne * (n_lo * f_exc(Te, ne) + nz[i][z + 1] * f_rec(Te, ne))
         return {**eps, 't': t, 'dy': dy, 'ne': ne, 'Te': Te, 'Ti': Ti, 'Ip': Ip, 'n0': n0, 'n0_out': n0_out,
                 'nz': nz, 'N': N, 'lnL': lnL, 'eta_ei': eta_ei, 'eta_en': eta_en,
                 'Vn': Vn, 'gamma': gam, 'tau': tau, 'tau_par': tau_par, 'tau_perp': tau_perp, 'Zeff': Zeff,
-                'Rp': Rp, 'Lp': Lp, 'Lp_eff': Lp_eff, 'dLp_dt': dLp, 'Vloop': V, 'P_oh': P_oh, 'P_aux': P_aux, 'P_iz': P_iz, 'P_rad': P_rad,
-                'P_equi': P_equi, 'P_econ': P_econ, 'P_cx': P_cx, 'P_fc': P_fc, 'P_sol': P_sol, 'delta_sol': delta_sol, 'f_ec': f_ec, 'P_icon': P_icon, 'P_irec': P_irec, 'Vp': Vp,
-                'shrink_rate': shrink}
+                'Rp': Rp, 'Lp': Lp, 'Lp_eff': Lp_eff, 'dLp_dt': dLp, 'Vloop': V,
+                'P_oh': P_oh, 'P_aux': P_aux, 'P_iz': P_iz, 'P_rad': P_rad, 'P_equi': P_equi, 'P_econ': P_econ,
+                'P_cx': P_cx, 'P_fc': P_fc, 'P_sol': P_sol, 'delta_sol': delta_sol, 'f_ec': f_ec,
+                'P_icon': P_icon, 'P_irec': P_irec, 'Vp': Vp, 'shrink_rate': shrink}
 
     def rhs(self, t, y):
         return self.terms(t, y)['dy']
@@ -830,7 +869,7 @@ class PlasmaModel:
         return out
 
 
-# ============================================================================ field lines and plasma volume (K22 sec. 2.2)
+# ============================================================================ field lines, plasma volume (K22 sec. 2.2)
 TORR = 133.322368           # Pa
 TOWNSEND_A, TOWNSEND_B = 510.0, 1.25e4     # 1/(m Torr), V/(m Torr): K22 eq. 13 (hydrogen isotopes)
 
@@ -848,7 +887,8 @@ def townsend_field(p, L, L_factor=1.0):
     return np.where(x > 1.0, TOWNSEND_B * pt / np.log(np.maximum(x, 1.0 + 1e-12)), np.inf)
 
 
-DRIFT_COEF = 43.0           # m^2 Torr / (V s): electron parallel drift v_d = 43 E/p[Torr] in H2, D2 (Hammond et al. 2018)
+# m^2 Torr / (V s): electron parallel drift v_d = 43 E/p[Torr] in H2, D2 (Hammond et al. 2018)
+DRIFT_COEF = 43.0
 
 
 def avalanche_rate(p, L, E, L_factor=1.0):
@@ -859,7 +899,8 @@ def avalanche_rate(p, L, E, L_factor=1.0):
     pt = np.asarray(p, float) / TORR
     L, E = L_factor * np.asarray(L, float), np.abs(np.asarray(E, float))
     alpha = TOWNSEND_A * pt * np.exp(-TOWNSEND_B * pt / np.maximum(E, 1e-30))
-    return np.where(np.isfinite(L) & (L > 0), DRIFT_COEF * E / pt * (alpha - 1.0 / np.where(L > 0, L, 1.0)), -np.inf)
+    nu = DRIFT_COEF * E / pt * (alpha - 1.0 / np.where(L > 0, L, 1.0))
+    return np.where(np.isfinite(L) & (L > 0), nu, -np.inf)
 
 
 def filament_psi(R, Z, Rf, Zf, rho=0.0):
@@ -905,7 +946,8 @@ class FieldLineMap:
             raise ValueError('FieldLineMap needs a uniform grid')
         self.RR, self.ZZ = np.meshgrid(self.R, self.Z)
         self.wall = np.asarray(wall, float)[:, :2]
-        self.inside = Path(self.wall).contains_points(np.column_stack([self.RR.ravel(), self.ZZ.ravel()])).reshape(self.RR.shape)
+        pts = np.column_stack([self.RR.ravel(), self.ZZ.ravel()])
+        self.inside = Path(self.wall).contains_points(pts).reshape(self.RR.shape)
         self.F0, self.psi_units = F0, psi_units
         self.dA = self.dR * self.dZ
         pad = np.pad(self.inside, 1, constant_values=False)          # cells next to the wall (or grid edge)
@@ -952,13 +994,17 @@ class FieldLineMap:
         if W is not None:
             g = self.current_psi(W)
             psi = psi + Ip * g
-            dpsi = dpsi + dIp * g + (Ip * self.current_psi(dW) if dW is not None and Ip != 0.0 else 0.0)
+            dpsi_W = 0.0                                                # Ip dW/dt: the distribution changes
+            if dW is not None and Ip != 0.0:
+                dpsi_W = Ip * self.current_psi(dW)
+            dpsi = dpsi + dIp * g + dpsi_W
         elif Rp is not None and (Ip != 0.0 or dIp != 0.0):
             g = filament_psi(self.RR, self.ZZ, Rp, Zp)
             psi = psi + Ip * g
             h = 1e-4
-            dg = ((filament_psi(self.RR, self.ZZ, Rp + h, Zp) - filament_psi(self.RR, self.ZZ, Rp - h, Zp)) / (2 * h) * dRp
-                  + (filament_psi(self.RR, self.ZZ, Rp, Zp + h) - filament_psi(self.RR, self.ZZ, Rp, Zp - h)) / (2 * h) * dZp)
+            dg_dR = (filament_psi(self.RR, self.ZZ, Rp + h, Zp) - filament_psi(self.RR, self.ZZ, Rp - h, Zp)) / (2 * h)
+            dg_dZ = (filament_psi(self.RR, self.ZZ, Rp, Zp + h) - filament_psi(self.RR, self.ZZ, Rp, Zp - h)) / (2 * h)
+            dg = dg_dR * dRp + dg_dZ * dZp
             dpsi = dpsi + dIp * g + Ip * dg
         return psi, -dpsi / self.RR
 
@@ -973,7 +1019,8 @@ class FieldLineMap:
         stable root (Ip f' < 0) that way, or to the limited position at that end."""
         j = int(np.clip(np.searchsorted(self.Z, Z) - 1, 0, len(self.Z) - 2))
         v = (Z - self.Z[j]) / self.dZ
-        psi = (1 - v) * np.tensordot(I_u, self.psi_units[:, j], 1) + v * np.tensordot(I_u, self.psi_units[:, j + 1], 1)
+        psi = ((1 - v) * np.tensordot(I_u, self.psi_units[:, j], 1)
+               + v * np.tensordot(I_u, self.psi_units[:, j + 1], 1))
         ok = self.inside[j] & self.inside[j + 1]
         R = self.R[ok]
         BZ = np.gradient(psi, self.dR)[ok] / R
@@ -988,10 +1035,16 @@ class FieldLineMap:
         F = Ip * (BZ + MU0 * Ip * (np.log(8 * R / a) + beta_p + li / 2 - 1.5) / (4 * np.pi * R))
         k = np.nonzero((F[:-1] > 0) & (F[1:] <= 0))[0]                   # stable: F from + (out) to - (in)
         Rr = R[k] + self.dR * F[k] / (F[k] - F[k + 1])
-        R0 = float(np.clip(R_near if R_near is not None else R.mean(), R[0], R[-1]))
+        if R_near is None:
+            R_near = R.mean()
+        R0 = float(np.clip(R_near, R[0], R[-1]))
         if np.interp(R0, R, F) > 0:                                      # pushed out: the next root outward
-            return float(Rr[Rr >= R0].min()) if (Rr >= R0).any() else float(R[-1])
-        return float(Rr[Rr <= R0].max()) if (Rr <= R0).any() else float(R[0])
+            if (Rr >= R0).any():
+                return float(Rr[Rr >= R0].min())
+            return float(R[-1])
+        if (Rr <= R0).any():                                             # pushed in: the next root inward
+            return float(Rr[Rr <= R0].max())
+        return float(R[0])
 
     def mutual(self, R, Z):
         """M_p [nu]: mutual inductance of a filament at (R, Z) with 1 A per turn in each unit,
@@ -1017,7 +1070,6 @@ class FieldLineMap:
         masked wall is open and is extended along its end segments to the wall polygon (the masked
         contour stops within a cell of it)."""
         from contourpy import contour_generator
-        from scipy.interpolate import RegularGridInterpolator
         Bp = np.sqrt(BR ** 2 + BZ ** 2)
         f_w = RegularGridInterpolator((self.Z, self.R), B / np.maximum(Bp, 1e-12), bounds_error=False, fill_value=None)
         f_e = RegularGridInterpolator((self.Z, self.R), Epar, bounds_error=False, fill_value=None)
@@ -1036,7 +1088,10 @@ class FieldLineMap:
             mp, ds = 0.5 * (line[1:] + line[:-1]), np.hypot(*np.diff(line, axis=0).T)
             w = ds * f_w(mp[:, ::-1])
             Lr = w.sum()
-            return (np.inf if closed else Lr), abs(np.sum(w * f_e(mp[:, ::-1]))) / max(Lr, 1e-300), closed
+            E_mean = abs(np.sum(w * f_e(mp[:, ::-1]))) / max(Lr, 1e-300)
+            if closed:
+                return np.inf, E_mean, closed
+            return Lr, E_mean, closed
 
         def through(pts):
             pts = np.atleast_2d(pts)
@@ -1101,8 +1156,9 @@ class FieldLineMap:
         closed = _closed_cells(psi, ins, self.edge)                  # closed lines, by topology
         opn = ins & ~closed
         lo, hi = psi[ins].min(), psi[ins].max()
-        gpsi = self.RR * np.sqrt(BR ** 2 + BZ ** 2) * max(self.dR, self.dZ)         # psi change across a cell
-        dpsi = max((hi - lo) / n_bands, 2.0 * np.percentile(gpsi[opn if opn.any() else ins], 90), 1e-30)
+        gpsi = self.RR * np.sqrt(BR ** 2 + BZ ** 2) * max(self.dR, self.dZ)     # psi change across a cell
+        cells_g = opn if opn.any() else ins
+        dpsi = max((hi - lo) / n_bands, 2.0 * np.percentile(gpsi[cells_g], 90), 1e-30)
         n_bands = max(int(np.ceil((hi - lo) / dpsi)), 1)              # open tubes >= ~2 cells wide (90 %)
         band = np.where(ins, np.minimum(((psi - lo) / dpsi).astype(int), n_bands - 1), -1)
         key = np.where(ins, 2 * band + closed, -1)                   # open and closed cells in separate tubes
@@ -1126,8 +1182,11 @@ class FieldLineMap:
         is_open = np.bincount(tube_c, closed.ravel()[cells], nt) == 0
         ctr = self._contours(psi, Ephi, B, BR, BZ, Epar)
         stats = ctr['stats']
-        cell_of = lambda x: (np.clip(np.rint((x[..., 1] - self.Z[0]) / self.dZ).astype(int), 0, len(self.Z) - 1),
-                             np.clip(np.rint((x[..., 0] - self.R[0]) / self.dR).astype(int), 0, len(self.R) - 1))
+
+        def cell_of(x):                                             # (Z, R) indices of the cells holding points x
+            kz = np.clip(np.rint((x[..., 1] - self.Z[0]) / self.dZ).astype(int), 0, len(self.Z) - 1)
+            kr = np.clip(np.rint((x[..., 0] - self.R[0]) / self.dR).astype(int), 0, len(self.R) - 1)
+            return kz, kr
         L, Ep = np.where(is_open, np.nan, np.inf), np.zeros(nt)      # open tubes no contour reaches: L unknown
         for jb in range(n_bands):                                   # one contour per band, at its centre
             for line in ctr['gen'].lines(lo + (jb + 0.5) * dpsi):
@@ -1188,17 +1247,29 @@ class FieldLineMap:
             jj = np.where((self.R > Rx[g]) & (self.R < Rx[g + 1]))[0]
             inn = ins[k, jj]
             if g not in (0, n_mid) and len(jj) and not inn.all():    # the wall crosses the mid-plane here
-                e_up[g] = psi[k, jj[np.argmin(inn)] - 1] if inn[0] else px[g]
-                e_dn[g] = psi[k, jj[len(inn) - 1 - np.argmin(inn[::-1])] + 1] if inn[-1] else px[g + 1]
+                e_up[g] = px[g]
+                if inn[0]:                                           # last inside cell before the gap
+                    e_up[g] = psi[k, jj[np.argmin(inn)] - 1]
+                e_dn[g] = px[g + 1]
+                if inn[-1]:                                          # first inside cell after the gap
+                    e_dn[g] = psi[k, jj[len(inn) - 1 - np.argmin(inn[::-1])] + 1]
             seg = psi[k, jj[inn]]                                    # psi extremum overshooting the gap ends
-            ext.append((min(seg.min(), lo_s[g]), max(seg.max(), hi_s[g])) if len(seg) else (lo_s[g], hi_s[g]))
+            if len(seg):
+                ext.append((min(seg.min(), lo_s[g]), max(seg.max(), hi_s[g])))
+            else:
+                ext.append((lo_s[g], hi_s[g]))
         span = 0.5 * gpsi
         strips = np.zeros_like(opn)
         for i in np.where(mid['held'] & (tm >= 0))[0]:
             r = [pm[i], psi[km[i], jm[i]]]
             for g, e in ((i, e_dn[i]), (i + 1, e_up[i + 1])):        # the gaps below and above point i
                 over = ext[g][0] < lo_s[g] or ext[g][1] > hi_s[g]
-                r += [x for x in ext[g] if (x < lo_s[g] or x > hi_s[g])] if over else [e]
+                if not over:
+                    r.append(e)
+                    continue
+                for x in ext[g]:                                     # up to the extremum
+                    if x < lo_s[g] or x > hi_s[g]:
+                        r.append(x)
             a, b = min(r), max(r)
             lab, _ = ndimage.label(opn & (psi + span >= a) & (psi - span <= b), structure=np.ones((3, 3)))
             if lab[km[i], jm[i]]:
@@ -1212,24 +1283,32 @@ class FieldLineMap:
         if breakdown or plasma_exists:
             take |= ~is_open                                         # closed lines count once there is plasma
         plasma = np.isin(tube, np.where(take)[0]) | strips
-        out = {'tube': tube, 'tubes': {'open': is_open, 'L': L, 'Epar': Ep, 'ET': ET, 'bd': bd, 'V': V, 'A': A},
-               'mid': mid, 'breakdown': breakdown, 'plasma': plasma, 'dpsi': dpsi, 'L_factor': L_factor}
+        tubes = {'open': is_open, 'L': L, 'Epar': Ep, 'ET': ET, 'bd': bd, 'V': V, 'A': A}
+        out = {'tube': tube, 'tubes': tubes, 'mid': mid, 'breakdown': breakdown, 'plasma': plasma, 'dpsi': dpsi,
+               'L_factor': L_factor}
         out.update(self.shape(plasma, shape_rule))
         w = np.where(plasma, self.RR, 0.0)
         out['f_closed'] = float(w[closed].sum() / max(w.sum(), 1e-300))
         wo = np.where(plasma & ~closed, self.RR, 0.0)                # open part of the region
-        out['Bp_open'] = float((wo * np.hypot(BR, BZ)).sum() / wo.sum()) if wo.sum() > 0 else np.nan
-        out['E_open'] = float((wo * np.abs(Ephi)).sum() / wo.sum()) if wo.sum() > 0 else np.nan
+        out['Bp_open'] = out['E_open'] = np.nan
+        if wo.sum() > 0:
+            out['Bp_open'] = float((wo * np.hypot(BR, BZ)).sum() / wo.sum())
+            out['E_open'] = float((wo * np.abs(Ephi)).sum() / wo.sum())
         in_pl = plasma[km, jm] & (tm >= 0)                           # mid-plane lines inside the plasma
         if region == 'midplane':
             in_pl &= mid['held'] | ~mid['open']
         op = in_pl & mid['open'] & np.isfinite(mid['L'])
         out['f_open'] = float(op.sum() / max(in_pl.sum(), 1))
         ip = np.where(plasma[km, jm] & (tm >= 0))[0]                 # SOL: open mid-plane lines next to the region
-        Ls = [mid['L'][j] for j in ((ip.min() - 1, ip.max() + 1) if ip.size else ())
-              if 0 <= j < n_mid and mid['open'][j] and np.isfinite(mid['L'][j])]
+        Ls = []
+        if ip.size:
+            for j in (ip.min() - 1, ip.max() + 1):                    # the lines on either side of the region
+                if 0 <= j < n_mid and mid['open'][j] and np.isfinite(mid['L'][j]):
+                    Ls.append(mid['L'][j])
         out['L_sol'] = float(np.mean(Ls)) if Ls else np.nan
-        out['L_open'] = float(mid['L'][op].mean()) if op.any() else np.inf
+        out['L_open'] = np.inf
+        if op.any():
+            out['L_open'] = float(mid['L'][op].mean())
         if not op.any():
             out['Lf'] = np.inf
         elif tau_form == 'volume_fraction':
@@ -1282,7 +1361,6 @@ class FieldLineMap:
         """Follow the line through x0 = (R, Z) both ways with steps dl [m] along B (K22 eq. 11 'euler',
         or 'rk4'), fields interpolated bilinearly on the grid. Returns (L [m] (inf if it closes on
         itself), |<E_par>| [V/m] (mean over the step points, K22 eq. 12), closed)."""
-        from scipy.interpolate import RegularGridInterpolator
         from matplotlib.path import Path
         BR, BZ, Bphi = self.bfield(psi)
         B = np.sqrt(BR ** 2 + BZ ** 2 + Bphi ** 2)
@@ -1290,7 +1368,9 @@ class FieldLineMap:
         fZ = RegularGridInterpolator((self.Z, self.R), BZ / B, bounds_error=False, fill_value=None)
         fE = RegularGridInterpolator((self.Z, self.R), Bphi / B * Ephi, bounds_error=False, fill_value=None)
         wall = Path(self.wall)
-        v = lambda x: np.array([fR((x[1], x[0])), fZ((x[1], x[0]))])
+
+        def v(x):                                                   # unit vector of B_pol / |B| at x
+            return np.array([fR((x[1], x[0])), fZ((x[1], x[0]))])
         x0 = np.asarray(x0, float)
         n_tot, E_sum, L_end = 1, float(fE((x0[1], x0[0]))), 0.0
         for sgn in (1.0, -1.0):
@@ -1300,17 +1380,22 @@ class FieldLineMap:
                 if scheme == 'euler':
                     step = dl * v(x)
                 else:
-                    k1 = v(x); k2 = v(x + 0.5 * sgn * dl * k1); k3 = v(x + 0.5 * sgn * dl * k2); k4 = v(x + sgn * dl * k3)
+                    k1 = v(x)
+                    k2 = v(x + 0.5 * sgn * dl * k1)
+                    k3 = v(x + 0.5 * sgn * dl * k2)
+                    k4 = v(x + sgn * dl * k3)
                     step = dl / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
                 x = x + sgn * step
                 s_pol += np.hypot(*step)
                 if not wall.contains_point(x):
                     s = np.hypot(*step)                             # the part of the last step inside the wall
-                    L_end += dl * min(_ray_to_polygon(x_old, sgn * step / max(s, 1e-300), self.wall) / max(s, 1e-300), 1.0)
+                    d_wall = _ray_to_polygon(x_old, sgn * step / max(s, 1e-300), self.wall)
+                    L_end += dl * min(d_wall / max(s, 1e-300), 1.0)
                     break
                 n_tot += 1
                 E_sum += float(fE((x[1], x[0])))
-                if s_pol > 4 * max(self.dR, np.hypot(*step)) and np.hypot(*(x - x0)) < max(4 * np.hypot(*step), 0.5 * self.dR):
+                ds = np.hypot(*step)                                # back at x0 after a full turn: closed
+                if s_pol > 4 * max(self.dR, ds) and np.hypot(*(x - x0)) < max(4 * ds, 0.5 * self.dR):
                     return np.inf, abs(E_sum / n_tot), True
             else:
                 return np.inf, abs(E_sum / n_tot), False
@@ -1342,9 +1427,17 @@ def _closed_cells(psi, inside, edge):
             for c in order[g0:g1]:
                 done[c] = True
                 i, j = divmod(c, nR)
-                for n in ((c - nR) if i > 0 else -1, (c + nR) if i < nZ - 1 else -1, (c - 1) if j > 0 else -1,
-                          (c + 1) if j < nR - 1 else -1):
-                    if n >= 0 and done[n]:
+                nbrs = []                                          # 4-neighbours on the grid
+                if i > 0:
+                    nbrs.append(c - nR)
+                if i < nZ - 1:
+                    nbrs.append(c + nR)
+                if j > 0:
+                    nbrs.append(c - 1)
+                if j < nR - 1:
+                    nbrs.append(c + 1)
+                for n in nbrs:
+                    if done[n]:
                         r, rc = find(n), find(c)
                         if r != rc:
                             parent[r] = rc
@@ -1362,17 +1455,21 @@ def _ray_to_polygon(x, d, poly):
     den = d[0] * e[:, 1] - d[1] * e[:, 0]
     ok = np.abs(den) > 1e-300
     w = a - x
-    t = np.where(ok, (w[:, 0] * e[:, 1] - w[:, 1] * e[:, 0]) / np.where(ok, den, 1), -1)      # along the ray
-    u = np.where(ok, (w[:, 0] * d[1] - w[:, 1] * d[0]) / np.where(ok, den, 1), -1)            # along the edge
+    den_ok = np.where(ok, den, 1)
+    t = np.where(ok, (w[:, 0] * e[:, 1] - w[:, 1] * e[:, 0]) / den_ok, -1)      # along the ray
+    u = np.where(ok, (w[:, 0] * d[1] - w[:, 1] * d[0]) / den_ok, -1)            # along the edge
     hit = ok & (t >= 0) & (u >= 0) & (u <= 1)
-    return float(t[hit].min()) if hit.any() else 0.0
+    if hit.any():
+        return float(t[hit].min())
+    return 0.0
 
 
 def _dist_to_polygon(x, poly):
     """Shortest distance [m] from point x to the closed polygon poly [n, 2]."""
     a, b = poly, np.roll(poly, -1, axis=0)
     ab = b - a
-    t = np.clip(np.einsum('ij,ij->i', x - a, ab) / np.maximum(np.einsum('ij,ij->i', ab, ab), 1e-300), 0, 1)
+    ab2 = np.maximum(np.einsum('ij,ij->i', ab, ab), 1e-300)
+    t = np.clip(np.einsum('ij,ij->i', x - a, ab) / ab2, 0, 1)
     return float(np.min(np.hypot(*(a + t[:, None] * ab - x).T)))
 
 
@@ -1391,8 +1488,12 @@ def geometry_between(ga, gb, ta, dt):
         g['Lf'] = 1.0 / (1.0 / ga['Lf'] + s * (1.0 / gb['Lf'] - 1.0 / ga['Lf']))
         g['rate'] = {}
         for k in ('R', 'a', 'kappa', 'Vp', 'A'):
-            if k in ga:
-                g['rate'][k] = (gb[k] - ga[k]) / dt if 0.0 <= s_raw < 1.0 else 0.0
+            if k not in ga:
+                continue
+            if 0.0 <= s_raw < 1.0:
+                g['rate'][k] = (gb[k] - ga[k]) / dt
+            else:
+                g['rate'][k] = 0.0
         return g
     return geometry
 
@@ -1502,7 +1603,8 @@ def run_with_field_lines(model, fmap, p_fill, t_start, t_end, y0=None, dt_map=1e
     """
     if Rp is None and position == 'fixed':
         raise ValueError('Rp (the plasma current position, the circuit filament radius) must be given')
-    if hold not in ('k22', 'sustained') or pressure not in ('neutral', 'fill') or position not in ('fixed', 'region', 'distributed', 'force'):
+    if (hold not in ('k22', 'sustained') or pressure not in ('neutral', 'fill')
+            or position not in ('fixed', 'region', 'distributed', 'force')):
         raise ValueError(f'unknown hold {hold!r}, pressure {pressure!r} or position {position!r}')
     circ = model.circuit
     V_wall = fmap.wall_volume()
@@ -1514,8 +1616,10 @@ def run_with_field_lines(model, fmap, p_fill, t_start, t_end, y0=None, dt_map=1e
             'Bp_open', 'E_open', 'L_factor')
     maps = {k: [] for k in ('t', 'p', 'n_bd', 'n_held', 'breakdown', 'Rp', 'Zp', 'R_eq', 'beta_p', 'nu_av') + keys}
     held = np.zeros(n_mid, bool)
-    I_coil = lambda t: np.array([np.interp(t, circ.t_coil, circ.I_coil[:, j]) for j in range(nc)])
     log = log or (lambda *a: None)
+
+    def I_coil(t):                                                      # coil currents [nc] at t
+        return np.array([np.interp(t, circ.t_coil, circ.I_coil[:, j]) for j in range(nc)])
 
     def analyze(t, I_s, dI_s, Ip, dIp, plasma_exists=False, p=p_fill, pos=(Rp, Zp), vel=(0.0, 0.0), cur=None):
         nonlocal held
@@ -1535,16 +1639,17 @@ def run_with_field_lines(model, fmap, p_fill, t_start, t_end, y0=None, dt_map=1e
             held = held | o['mid']['held']
         maps['t'].append(t)
         maps['p'].append(p)
-        maps['Rp'].append(pos[0] if pos[0] is not None else np.nan)
+        maps['Rp'].append(np.nan if pos[0] is None else pos[0])
         maps['Zp'].append(pos[1])
-        maps['R_eq'].append(np.nan), maps['beta_p'].append(np.nan)
+        maps['R_eq'].append(np.nan)
+        maps['beta_p'].append(np.nan)
         nu = avalanche_rate(p, o['mid']['L'], o['mid']['Epar'], L_factor)
         maps['nu_av'].append(float(np.max(nu, initial=-np.inf)))
         maps['n_bd'].append(int(o['mid']['bd'].sum()))
         maps['n_held'].append(int(o['mid']['held'].sum()))
         maps['breakdown'].append(o['breakdown'])
         for k in keys:
-            maps[k].append(o[k] if k in o else np.nan)
+            maps[k].append(o.get(k, np.nan))
         return o
 
     def weights(o):                                                     # J ~ 1/R over the plasma region
@@ -1560,7 +1665,8 @@ def run_with_field_lines(model, fmap, p_fill, t_start, t_end, y0=None, dt_map=1e
         return g
 
     # vacuum until the first Townsend breakdown
-    f = lambda t, I: circ.K_ss @ (-circ.M_sc @ circ.coil_rate(t) - circ.R_s * I)
+    def f(t, I):                                                        # dI_s/dt with no plasma
+        return circ.K_ss @ (-circ.M_sc @ circ.coil_rate(t) - circ.R_s * I)
     I_s = circ.vacuum(circ.t_coil[0], t_start)
     t, o, t_br, G = t_start, None, None, 0.0
     if avalanche is not None:
@@ -1575,7 +1681,10 @@ def run_with_field_lines(model, fmap, p_fill, t_start, t_end, y0=None, dt_map=1e
         if start:
             t_br = t
             break
-        G = max(G + maps['nu_av'][-1] * dt_map, 0.0) if np.isfinite(maps['nu_av'][-1]) else 0.0
+        if np.isfinite(maps['nu_av'][-1]):                              # avalanche growth, floored at 0
+            G = max(G + maps['nu_av'][-1] * dt_map, 0.0)
+        else:
+            G = 0.0
         I_s = solve_ivp(f, (t, t + dt_map), I_s, method='BDF', rtol=1e-8, atol=1e-6).y[:, -1]
         t += dt_map
     if t_br is None:
@@ -1583,8 +1692,15 @@ def run_with_field_lines(model, fmap, p_fill, t_start, t_end, y0=None, dt_map=1e
         return {'t_bd': None, 'out': None, 'status': 0, 'message': 'no breakdown', 't_stop': t_end,
                 'maps': {k: np.array(v) for k, v in maps.items()}}
     g_prev = g_last = geo_of(o)
-    P_prev = P_last = (Rp, Zp) if position == 'fixed' else (o['R_vol'], Zp if position == 'force' else o['Z_vol'])
-    W_prev = W_last = weights(o) if position == 'distributed' else None
+    if position == 'fixed':                                          # filament position (Rp, Zp)
+        P_prev = P_last = (Rp, Zp)
+    elif position == 'force':
+        P_prev = P_last = (o['R_vol'], Zp)
+    else:
+        P_prev = P_last = (o['R_vol'], o['Z_vol'])
+    W_prev = W_last = None                                           # current fractions (distributed)
+    if position == 'distributed':
+        W_prev = W_last = weights(o)
     if y0 is None:
         y0 = model.initial_state(p_fill, g_last, Te0=Te0, gamma0=gamma0, impurity_fraction=impurity_fraction)
     y0 = np.array(y0, float)
@@ -1608,16 +1724,23 @@ def run_with_field_lines(model, fmap, p_fill, t_start, t_end, y0=None, dt_map=1e
                 status, message = o_run['status'], o_run['message']
                 log(f'solver stopped at {t * 1e3:.1f} ms: {message}')
                 break
-            outs.append({k: v[1:] if len(outs) else v for k, v in o_run.items() if isinstance(v, np.ndarray)})
+            o_arr = {}                                                   # arrays; the first point repeats
+            for k, v in o_run.items():
+                if isinstance(v, np.ndarray):
+                    o_arr[k] = v[1:] if len(outs) else v
+            outs.append(o_arr)
             y, t0, t = o_run['y'][-1], t, t1
             tt = model.terms(t, y)
             p_now = p_fill
             if pressure == 'neutral':                                    # the fuel gas outside the plasma
                 p_now = tt['n0_out'][0] * model.T_n * EV / 2
-            vel = ((P_last[0] - P_prev[0]) / (t1 - t0), (P_last[1] - P_prev[1]) / (t1 - t0)) if position in ('region', 'force') else (0.0, 0.0)
-            cur = (W_last, (W_last - W_prev) / (t1 - t0)) if position == 'distributed' else None
-            o = analyze(t, y[model.iIs:], tt['dy'][model.iIs:], y[model.iIp], tt['dy'][model.iIp], plasma_exists=True,
-                        p=p_now, pos=P_last, vel=vel, cur=cur)
+            vel, cur = (0.0, 0.0), None                                  # filament velocity, distributed current
+            if position in ('region', 'force'):
+                vel = ((P_last[0] - P_prev[0]) / (t1 - t0), (P_last[1] - P_prev[1]) / (t1 - t0))
+            elif position == 'distributed':
+                cur = (W_last, (W_last - W_prev) / (t1 - t0))
+            o = analyze(t, y[model.iIs:], tt['dy'][model.iIs:], y[model.iIp], tt['dy'][model.iIp],
+                        plasma_exists=True, p=p_now, pos=P_last, vel=vel, cur=cur)
             g_prev, P_prev, W_prev = g_last, P_last, W_last
             if o['Vp'] > 0:
                 g_new = geo_of(o)
@@ -1633,12 +1756,16 @@ def run_with_field_lines(model, fmap, p_fill, t_start, t_end, y0=None, dt_map=1e
                     P_last = (P_last[0] + w * (o['R_vol'] - P_last[0]), P_last[1] + w * (o['Z_vol'] - P_last[1]))
                 if position == 'force':
                     Ip, a = y[model.iIp], o['a']
-                    beta_p = o['f_closed'] * 2 * MU0 * tt['ne'] * (tt['Te'] + tt['Ti']) * EV / max(MU0 * abs(Ip) / (2 * np.pi * a), 1e-9) ** 2
-                    R_eq = fmap.force_balance_R(np.concatenate([I_coil(t), y[model.iIs:]]), Ip, Zp, a, beta_p, li, P_last[0])
+                    B_pa = max(MU0 * abs(Ip) / (2 * np.pi * a), 1e-9)
+                    beta_p = o['f_closed'] * 2 * MU0 * tt['ne'] * (tt['Te'] + tt['Ti']) * EV / B_pa ** 2
+                    I_u = np.concatenate([I_coil(t), y[model.iIs:]])
+                    R_eq = fmap.force_balance_R(I_u, Ip, Zp, a, beta_p, li, P_last[0])
                     P_last = (P_last[0] + min(dt_map / tau_pos, 1.0) * (R_eq - P_last[0]), Zp)
                     maps['R_eq'][-1], maps['beta_p'][-1] = R_eq, beta_p
     finally:
         circ.move(M_saved[0], M_saved[1], M_saved[2], M_saved[3])
-    out = {k: np.concatenate([d[k] for d in outs]) for k in outs[0]} if outs else None
+    out = None
+    if outs:
+        out = {k: np.concatenate([d[k] for d in outs]) for k in outs[0]}
     return {'t_bd': t_br, 'out': out, 'status': status, 'message': message, 't_stop': t,
             'maps': {k: np.array(v) for k, v in maps.items()}}
