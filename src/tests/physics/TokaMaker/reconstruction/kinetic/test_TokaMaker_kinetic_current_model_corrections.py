@@ -29,6 +29,8 @@ with its edge non-inductive current, the package's steady diffusion solver).
   the axis <J.B> change and the model q change equal the direct ones to round-off (1e-9 relative), the amplitudes
   above their prior sigma and an axis change above the 5 % reporting level are flagged, and zero amplitudes record a
   zero effect with no flag.
+* The diagnostic prior flag of the record: the amplitudes' prior chi^2 by hand and the flag at a stated level, the
+  rest of the record unchanged by the level.
 """
 from types import SimpleNamespace
 
@@ -278,6 +280,32 @@ def test_axis_flag_from_mid_and_outer_corrections_only_with_the_conductivity_ret
     assert not any("axis <J.B>" in f for f in lo["flags"]), lo["flags"]
     for r in rec.values():
         assert sum("prior sigmas" in f for f in r["flags"]) == 2
+
+
+def test_prior_flag_records_the_amplitudes_prior_chi2_and_steers_nothing():
+    """The corrections' prior chi^2 (1.5^2 + 1^2 + 0.5^2 = 3.5 at amplitudes 0.03, 0.02, 0.01 of Ip, sigma 0.02) and
+    the diagnostic flag at the stated level; the rest of the record is the same at either level."""
+    lag, kin, src = _fixture_inputs()
+    rec = {}
+    for lv in (CM.CORRECTION_PRIOR_FLAG_LEVEL, 3.0):
+        cfg = CM.CurrentModelSettings(r0=GEO.R0, corr_prior_flag_level=lv)
+        asm = CM.assemble(lag, kin, src, dict(a_corr=(0.03, 0.02, 0.01)), cfg, IP0)
+        rec[lv] = CM.steady_correction_effect(lag, asm, kin, src, cfg, [0.02, 0.02, 0.02])
+        pf = rec[lv]["prior_flag"]
+        assert pf["prior_chi2"] == pytest.approx(3.5, rel=1e-12) and pf["max_ratio"] == pytest.approx(1.5, rel=1e-12)
+        assert pf["n_with_prior"] == 3 and pf["level"] == lv
+    assert rec[CM.CORRECTION_PRIOR_FLAG_LEVEL]["prior_flag"]["far_from_prior"] is False
+    assert rec[3.0]["prior_flag"]["far_from_prior"] is True
+    a, b = rec[CM.CORRECTION_PRIOR_FLAG_LEVEL], rec[3.0]
+    assert {k: v for k, v in a.items() if k != "prior_flag"} == {k: v for k, v in b.items() if k != "prior_flag"}
+    # the plain function: corrections without a prior are left out; none with a prior gives no number
+    r = CM.correction_prior_record([0.1, -0.2, 0.05], [0.02, 0.02, None], level=50.0)
+    assert r["prior_chi2"] == pytest.approx(125.0, rel=1e-12) and r["n_with_prior"] == 2 and r["far_from_prior"]
+    e = CM.correction_prior_record([0.1], [None])
+    assert e["prior_chi2"] is None and e["far_from_prior"] is None and e["n_with_prior"] == 0
+    for bad in (0.0, -1.0, float("nan"), True):
+        with pytest.raises(ValueError, match="corr_prior_flag_level"):
+            CM.CurrentModelSettings(r0=GEO.R0, corr_prior_flag_level=bad)
 
 
 def test_bootstrap_multiplier_scales_the_bootstrap_source():

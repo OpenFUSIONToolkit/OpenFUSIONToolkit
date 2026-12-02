@@ -185,6 +185,12 @@ CORRECTION_Q_RHO = 0.2
 #: REPORTING level (not an acceptance criterion; nothing is rejected or changed by it): a result whose corrections
 #: change the axis <J.B> by more than this fraction of its uncorrected value carries a plain flag.
 CORRECTION_AXIS_REPORT_LEVEL = 0.05
+#: Default level of the diagnostic flag ``prior_flag["far_from_prior"]`` of :func:`correction_core_effect`
+#: (:attr:`CurrentModelSettings.corr_prior_flag_level`): a result whose current-correction amplitudes have a prior
+#: chi^2, ``sum_k (a_k / sigma_k)^2``, above this level is marked as having corrections far outside their priors (a
+#: sign that the current model does not represent the measured current profile, e.g. one that has not relaxed).  A
+#: DIAGNOSTIC flag only: it steers nothing and is not an acceptance criterion.  PROVISIONAL.
+CORRECTION_PRIOR_FLAG_LEVEL = 50.0
 #: Core treatments of the current model (:attr:`CurrentModelSettings.core_relaxation`, module docstring):
 #: ``"q_floor"`` (default; time-averaged, q held at ``q_floor``) and ``"none"``.
 CORE_RELAXATIONS = ("q_floor", "none")
@@ -376,6 +382,8 @@ class CurrentModelSettings:
     corr_width_rho: float = 0.1                           # their width (standard deviation) in rho_tor,norm
     corr_return: str = "conductivity"     # CORRECTION_RETURNS: how a steady-form correction's net current returns
     corr_return_width_ratio: float = 2.0  # "local": width of the compensating Gaussian / corr_width_rho
+    corr_prior_flag_level: float = CORRECTION_PRIOR_FLAG_LEVEL   # diagnostic flag level of the corrections' prior
+    #                                                              chi^2 (correction_prior_record; steers nothing)
 
     def __post_init__(self):
         if self.r0 is not None:
@@ -388,6 +396,9 @@ class CurrentModelSettings:
         qf = float(self.q_floor)
         if not (np.isfinite(qf) and qf > 0.0):
             raise ValueError("q_floor must be finite and > 0")
+        lv = self.corr_prior_flag_level
+        if isinstance(lv, (bool, np.bool_)) or not (np.isfinite(float(lv)) and float(lv) > 0.0):
+            raise ValueError("corr_prior_flag_level must be a finite number > 0")
         v = self.pass_relaxation
         if v is not None and (isinstance(v, bool) or not (np.isfinite(float(v)) and 0.0 < float(v) < 1.0)):
             raise ValueError("pass_relaxation must be None (off) or a number strictly between 0 and 1")
@@ -1031,6 +1042,24 @@ def _enclosed_current(lag, asm, rho):
     return float(np.interp(rho, rf * lag["rho_map"].rho_edge, cum))
 
 
+def correction_prior_record(amplitudes, prior_sigmas, level=CORRECTION_PRIOR_FLAG_LEVEL):
+    """How far the current-correction amplitudes sit from their priors (a DIAGNOSTIC record; it steers nothing,
+    changes no status and is not an acceptance criterion).
+
+    ``prior_chi2`` is ``sum_k (a_k / sigma_k)^2`` over the corrections that have a prior (zero-mean Gaussian prior
+    rows of the fit, ``sigma_k`` their prior sigmas), ``max_ratio`` the largest ``|a_k| / sigma_k``, and
+    ``far_from_prior`` whether ``prior_chi2`` exceeds ``level``.  None of them when no correction has a prior."""
+    lv = float(level)
+    r = [abs(float(a)) / float(s) for a, s in zip(amplitudes, prior_sigmas) if s is not None and float(s) > 0.0]
+    chi2 = float(np.sum(np.square(r))) if r else None
+    return dict(prior_chi2=chi2, max_ratio=(float(max(r)) if r else None), n_with_prior=len(r), level=lv,
+                far_from_prior=(None if chi2 is None else bool(chi2 > lv)),
+                definition="prior_chi2 = sum over the corrections of (amplitude / prior sigma)^2; far_from_prior = "
+                           "prior_chi2 > level",
+                note="diagnostic flag only: it steers nothing and is not an acceptance criterion; the level is "
+                     "provisional")
+
+
 def correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how):
     """What the current corrections do to the core of one result (a RECORD; nothing is changed or rejected).
 
@@ -1043,7 +1072,8 @@ def correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how):
     change of the model q (diffusion q on the held geometry) at the axis face and at rho_tor,norm =
     :data:`CORRECTION_Q_RHO`.  ``flags`` lists, in plain words, every amplitude above its prior sigma and an axis
     ``<J.B>`` change above :data:`CORRECTION_AXIS_REPORT_LEVEL` of its uncorrected value -- a REPORTING level, not an
-    acceptance criterion."""
+    acceptance criterion.  ``prior_flag`` (:func:`correction_prior_record`, level ``cfg.corr_prior_flag_level``)
+    records the amplitudes' prior chi^2 and a diagnostic flag; it is kept apart from ``flags`` and steers nothing."""
     amps = [float(a) for a in full_params(asm["params"])["a_corr"]]
     rc = CORRECTION_CORE_RHO
     ip = float(asm["ip"])
@@ -1079,6 +1109,7 @@ def correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how):
                 q_axis_model=dict(corrected=float(q1[0]), uncorrected=float(q0[0])), d_q_axis_model=float(q1[0] - q0[0]),
                 q_rho=CORRECTION_Q_RHO, q_at_rho=dict(corrected=qr1, uncorrected=qr0), d_q_at_rho=qr1 - qr0,
                 reporting_level_axis=CORRECTION_AXIS_REPORT_LEVEL, flags=flags, flagged=bool(flags),
+                prior_flag=correction_prior_record(amps, prior_sigmas, cfg.corr_prior_flag_level),
                 note="recording only: the reporting level is not an acceptance criterion")
 
 
@@ -1096,7 +1127,8 @@ def steady_correction_effect(lag, asm, kin, src, cfg, prior_sigmas):
         asm0 = assemble(lag, kin, src, zero_corrections(p), cfg, asm["ip"])
     except (ModelFailure, ValueError, RuntimeError) as exc:
         return dict(computed=False, how=how, reason=f"{type(exc).__name__}: {exc}"[:300],
-                    amplitudes=list(p["a_corr"]), prior_sigmas=list(prior_sigmas))
+                    amplitudes=list(p["a_corr"]), prior_sigmas=list(prior_sigmas),
+                    prior_flag=correction_prior_record(p["a_corr"], prior_sigmas, cfg.corr_prior_flag_level))
     return correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how)
 
 
