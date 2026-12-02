@@ -540,6 +540,89 @@ def test_efit_array_tables(device):
         d3d.efit_array_tables({"SILOPT": [0.1]}, device, time_window=0.02, flux_storage="absolute")
 
 
+def _loop_arrays(silopt, psiref, sig_ref):
+    '''Stored arrays of the flux loops only, every loop fitted (FWT = 1 / SIG): reference loop PSF1A first.'''
+    sig = [sig_ref, 1e-3, 1e-3]
+    return {"MTIME": [2500.0], "PSIREF": [psiref], "SILOPT": list(silopt), "SIGSIL": sig,
+            "FWTSI": [1.0 / s for s in sig]}
+
+
+def test_flux_offset_fitted_states_the_prior_row(device):
+    '''flux_offset="fitted" adds the offset model and its prior row (c0 = -absolute_offset = 2 pi PSIREF,
+    s0 = the reference loop's uncertainty 2 pi x 4e-3) and nothing else; the default and an explicit "reference"
+    give the tables of a call without the argument; the measurement set carries the prior row in its own units and
+    no reference loop; the refusals.'''
+    kw = dict(time_window=0.02, flux_storage="relative", flux_reference="PSF1A", groups=["flux_loop"])
+    arr = _loop_arrays([0.0, 0.2, 0.3], 0.2, 4e-3)
+    plain = d3d.efit_array_tables(arr, device, **kw).tables["flux_loop"]
+    ref = d3d.efit_array_tables(arr, device, flux_offset="reference", **kw).tables["flux_loop"]
+    fit = d3d.efit_array_tables(arr, device, flux_offset="fitted", **kw).tables["flux_loop"]
+    assert set(ref.meta) == set(plain.meta) and not any(k.startswith("flux_offset") for k in plain.meta)
+    for t in (ref, fit):
+        for f in ("measured", "sigma", "weight", "valid"):
+            assert np.array_equal(getattr(t, f), getattr(plain, f), equal_nan=True), f
+        assert t.meta["absolute_offset"] == plain.meta["absolute_offset"] == pytest.approx(-TWO_PI * 0.2)
+    assert fit.meta["flux_offset"] == "fitted" and fit.meta["flux_offset_reference"] == "PSF1A"
+    assert fit.meta["flux_offset_prior"] == pytest.approx([TWO_PI * 0.2, TWO_PI * 4e-3], rel=1e-15)
+    assert set(fit.meta) - set(plain.meta) == {"flux_offset", "flux_offset_reference", "flux_offset_prior",
+                                               "flux_offset_rule"}
+    g0 = d3d.to_measurement_set(d3d.efit_array_tables(arr, device, **kw)).groups["flux_loop"]
+    g = d3d.to_measurement_set(d3d.efit_array_tables(arr, device, flux_offset="fitted", **kw)).groups["flux_loop"]
+    assert g0.meta["flux_reference"] == "PSF1A" and "flux_offset" not in g0.meta
+    assert "flux_reference" not in g.meta and g.meta["flux_offset"] == "fitted"
+    assert g.meta["flux_offset_reference"] == "PSF1A" and g.meta["reference_convention"] == "measured"
+    assert g.meta["flux_offset_prior"] == pytest.approx([-g.meta["absolute_offset"], g.sigma[0]], rel=1e-15)
+    assert g.meta["flux_offset_prior"] == pytest.approx([TWO_PI * 0.2, TWO_PI * 4e-3], rel=1e-15)
+    for f in ("measured", "sigma", "weight", "valid"):
+        assert np.array_equal(getattr(g, f), getattr(g0, f), equal_nan=True), f
+    with pytest.raises(ValueError, match="flux_offset must be one of"):
+        d3d.efit_array_tables(arr, device, flux_offset="free", **kw)
+    with pytest.raises(ValueError, match="flux_offset='fitted' needs flux_storage='relative'"):
+        d3d.efit_array_tables(arr, device, time_window=0.02, flux_storage="absolute", groups=["flux_loop"],
+                              flux_offset="fitted")
+    with pytest.raises(ValueError, match="cannot fit"):
+        d3d.to_constraints(d3d.efit_array_tables(arr, device, flux_offset="fitted", **kw))
+
+
+def test_flux_offset_fitted_recovers_a_known_common_offset(device, monkeypatch):
+    '''Loops measured relative to PSF1A, whose measured reference flux is 2 x its sigma off the true one: the
+    fitted offset is the weighted mean of the loops' common offset and the prior row (closed form below): the true
+    offset to 1/34 of the reference error here (the prior row has 1/34 of the total weight), with one extra datum and
+    one extra parameter.  The reference model scores the loops relative to PSF1A and records no offset.'''
+    import importlib
+    from types import SimpleNamespace
+    SC = importlib.import_module("OpenFUSIONToolkit.TokaMaker.kinetic.score")
+    psi = np.array([0.50, 0.70, 0.80])                  # true absolute loop fluxes [Wb/rad, EFIT sign]
+    s_ref, err = 4e-3, 8e-3                             # reference loop sigma and the error of the measured PSIREF
+    arr = _loop_arrays(psi - psi[0], psi[0] + err, s_ref)
+    model = -TWO_PI * psi                               # exact absolute model in the set's units (-2 pi x EFIT flux)
+
+    def flux_loop(eq, geo, reference=None):
+        return SimpleNamespace(value=model - (model[0] if reference is not None else 0.0), reason=[""] * 3)
+    monkeypatch.setattr(SC._diag, "flux_loop", flux_loop)
+    monkeypatch.setattr(SC, "resolve_orientation", lambda eq, ms, o=None: dict(sign_ip=1.0, sign_bt=1.0,
+                                                                                  source="test"))
+    kw = dict(time_window=0.02, flux_storage="relative", flux_reference="PSF1A", groups=["flux_loop"])
+    ms = d3d.to_measurement_set(d3d.efit_array_tables(arr, device, flux_offset="fitted", **kw))
+    tab = SC.score(0, ms, groups=["flux_loop"])
+    c_true = TWO_PI * psi[0]                            # measured (relative) - absolute model, on every loop
+    w = np.array([1.0 / s_ref ** 2, 1e6, 1e6]) / TWO_PI ** 2
+    c0, w0 = TWO_PI * (psi[0] + err), 1.0 / (TWO_PI * s_ref) ** 2
+    expect = (np.sum(w) * c_true + w0 * c0) / (np.sum(w) + w0)
+    rec = SC.flux_offset_record(tab)
+    assert rec["offset"] == pytest.approx(expect, rel=1e-12)
+    assert rec["offset"] - c_true == pytest.approx(TWO_PI * err / 34.0, rel=1e-9)   # weights 1 : 16 : 16 + prior 1
+    assert rec["prior"] == pytest.approx([c0, TWO_PI * s_ref], rel=1e-15)
+    assert rec["n_extra_data"] == 1 and rec["n_extra_params"] == 1
+    assert rec["prior_chi2"] == pytest.approx((33.0 / 34.0 * err / s_ref) ** 2, rel=1e-9)
+    assert tab.chi2("flux_loop") == pytest.approx(33.0 / 34.0 ** 2 * (err / s_ref) ** 2, rel=1e-9)
+    # the reference model: loops scored relative to PSF1A, no fitted offset
+    ms0 = d3d.to_measurement_set(d3d.efit_array_tables(arr, device, **kw))
+    tab0 = SC.score(0, ms0, groups=["flux_loop"])
+    assert SC.flux_offset_record(tab0) is None
+    assert tab0.chi2("flux_loop") == pytest.approx(0.0, abs=1e-12)    # relative data minus relative model: exact
+
+
 # ------------------------------------------------------------------------------------------------ measurement set
 def test_measurement_set_passes_the_fit_checks(tmp_path, device):
     from OpenFUSIONToolkit.TokaMaker.kinetic import measurements as M

@@ -73,6 +73,11 @@ UNFITTED_COIL_RULES = ("score", "drop")
 #: ``"held"`` (currents held at the measured values, EFIT's ``IECURR = 1``), ``"fitted"`` (measurement rows in the
 #: solve) or ``"free"`` (no constraint in the solve; scored as a cross-check).
 E_COIL_ROLES = ("held", "fitted", "free")
+#: Measurement models of the flux loops' common offset on the stored-array route (:func:`efit_array_tables`,
+#: ``flux_offset``): ``"reference"`` (the loops relative to the measured reference loop: its measured flux is the
+#: offset, with no freedom) or ``"fitted"`` (the loops absolute plus ONE fitted additive offset, with the measured
+#: reference flux as a prior row on it).
+FLUX_OFFSET_MODELS = ("reference", "fitted")
 
 
 def flux_gauge(in1, coils, ref_index, flux_scale, stated=None):
@@ -620,7 +625,7 @@ def _state_e_coil_role(t, nf, ne, roles, role, e_coil_sigma):
 
 def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_reference=None, groups=None,
                       flux_scale=-TWO_PI, er_corrected=None, unfitted_coils="score", e_coil_role=None,
-                      e_coil_sigma=None):
+                      e_coil_sigma=None, flux_offset="reference"):
     '''Channel tables from the stored measurement arrays of one EFIT time (EFIT's own uncertainties).
 
     @param arrays ``{node name: array at this time}`` (names of :data:`EFIT_GROUP_NODES` and
@@ -641,6 +646,18 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
     scored (valid, weight 1) and so need an uncertainty as well.  Recorded as ``meta["e_coil_role"]``
     @param e_coil_sigma Uncertainty [A] of the E-coil currents (one value or one per E-coil) for E-coils with fit
     weight 0 and no stored ``SIGECC``; only with ``e_coil_role``
+    @param flux_offset Measurement model of the loops' common offset (:data:`FLUX_OFFSET_MODELS`), stated by the
+    caller; only with ``flux_storage="relative"`` when ``"fitted"``.  ``"reference"`` (default): the loops are
+    scored relative to the reference loop ``flux_reference``, whose measured flux ``PSIREF`` fixes the offset.
+    ``"fitted"``: the loops are scored absolutely plus ONE additive offset ``c`` common to all loops, fitted in
+    closed form in the score, with one prior row ``(c - c0) / s0`` on it, where ``c0 = -absolute_offset`` (the
+    measured reference flux expressed as an offset) and ``s0`` the reference loop's own uncertainty (``1 / FWTSI``
+    of that loop).  This is the model of an EFIT run that fits its reference flux.  In the degrees of freedom the
+    prior row counts as one datum and the offset as one parameter.  When the reference loop is not valid the prior
+    row is absent and the offset is fitted to the loops alone.  The forward solve's loop targets are the same in
+    both models (``measured + absolute_offset``).  Recorded in the flux-loop table's ``meta`` as ``flux_offset``,
+    ``flux_offset_reference`` and ``flux_offset_prior`` (``(c0, s0)`` in the table's units); with
+    ``"reference"`` these keys are not set and the tables are as without this argument
 
     Uncertainties (:data:`WEIGHT_CONVENTION`): an EFIT run stores its fit weights folded with the uncertainty,
     ``FWT = w / SIG``.  A channel with ``FWT > 0`` has the uncertainty ``1 / FWT`` and weight 1; a channel with
@@ -664,6 +681,11 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
         raise ValueError(f"e_coil_role must be None or one of {E_COIL_ROLES}")
     if e_coil_sigma is not None and e_coil_role is None:
         raise ValueError("e_coil_sigma is used only with a stated e_coil_role")
+    if flux_offset not in FLUX_OFFSET_MODELS:
+        raise ValueError(f"flux_offset must be one of {FLUX_OFFSET_MODELS}")
+    if flux_offset == "fitted" and flux_storage != "relative":
+        raise ValueError("flux_offset='fitted' needs flux_storage='relative': its prior row is the measured "
+                         "reference flux PSIREF of loop flux_reference")
     groups = list(groups or [g for g in ("flux_loop", "bpol_probe", "pf_current", "ip", "diamagnetic_flux", "mse")
                              if EFIT_GROUP_NODES["f_coil" if g == "pf_current" else g][0] in A])
 
@@ -721,6 +743,13 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
                 psiref = get("PSIREF", 1)[0]
                 t.meta.update(coils_form="relative", coils_form_rule="caller", reference_convention="measured",
                               absolute_offset=float(flux_scale) * float(psiref), flux_reference=flux_reference)
+                if flux_offset == "fitted":
+                    iref = labs.index(flux_reference)
+                    t.meta.update(flux_offset="fitted", flux_offset_reference=flux_reference,
+                                  flux_offset_prior=[-float(t.meta["absolute_offset"]), float(t.sigma[iref])],
+                                  flux_offset_rule="one additive offset common to all loops, fitted, with the prior "
+                                                   "row (c - c0) / s0: c0 = -absolute_offset (the measured "
+                                                   "reference flux), s0 = the reference loop's uncertainty")
             else:
                 if flux_reference is not None:
                     raise ValueError("flux_reference is given but flux_storage is 'absolute'")

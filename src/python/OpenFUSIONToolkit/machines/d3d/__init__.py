@@ -84,7 +84,7 @@ from .profiles import (er_correct_mse, er_force_balance, er_from_profile_fits, m
                        neutral_beams, profiles_at)
 from .shot_file import (ITEMS, STATUSES, add_kfile, describe_shot_file, load_device, node_records, read_shot_file,
                         store_device, store_device_file, time_coverage)
-from .tables import (E_COIL_ROLES, EFIT_DEFAULTS, EFIT_REQUIRED_NODES, ChannelTable, SliceTables, efit_array_tables, flux_gauge,
+from .tables import (E_COIL_ROLES, EFIT_DEFAULTS, FLUX_OFFSET_MODELS, EFIT_REQUIRED_NODES, ChannelTable, SliceTables, efit_array_tables, flux_gauge,
                      kersil_loop_sigma, kfile_tables)
 
 __all__ = [
@@ -98,7 +98,7 @@ __all__ = [
     "ITEMS", "STATUSES", "read_shot_file", "describe_shot_file", "store_device", "store_device_file", "load_device",
     "add_kfile", "node_records", "time_coverage",
     # tables
-    "E_COIL_ROLES", "EFIT_DEFAULTS", "EFIT_REQUIRED_NODES", "ChannelTable", "SliceTables", "flux_gauge", "kersil_loop_sigma",
+    "E_COIL_ROLES", "EFIT_DEFAULTS", "FLUX_OFFSET_MODELS", "EFIT_REQUIRED_NODES", "ChannelTable", "SliceTables", "flux_gauge", "kersil_loop_sigma",
     "kfile_tables", "efit_array_tables",
     # fit inputs
     "FIT_KINDS", "IP_SIGMA_SOURCES", "COIL_TURN_CONVERSIONS", "coil_turns_check", "slice_tables", "kinetic_inputs",

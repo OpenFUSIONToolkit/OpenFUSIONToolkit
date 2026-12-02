@@ -266,7 +266,8 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
     ``ip_kfile``) or a value [A]; refused when the run stores its Ip weight
     @param ip_kfile Name of the stored k-file whose constants ``ip_sigma="kfile"`` (and ``e_coil_sigma="kfile"``) use
     @param reader_options Further options of the reader (e.g. ``efit_constants``, ``unfitted_coils``, and on the
-    stored-array route ``e_coil_role`` with ``e_coil_sigma``: a value [A] or ``"kfile"``, EFIT's bit rule
+    stored-array route ``flux_offset`` (the loops' offset model, :data:`.tables.FLUX_OFFSET_MODELS`) and
+    ``e_coil_role`` with ``e_coil_sigma``: a value [A] or ``"kfile"``, EFIT's bit rule
     ``max(SERROR |I|, VBIT BITEC)`` with the constants of the k-file ``ip_sigma="kfile"`` uses); with
     ``kfile=True`` the uncertainty model ``sigma_model`` must be named (:data:`.tables.KFILE_SIGMA_MODELS`)
     @result :class:`.tables.SliceTables`; ``meta`` adds ``fit_kind``, ``discharge``, ``efit_source``, ``input``,
@@ -712,8 +713,10 @@ def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, poin
       the table's value), with ``meta`` ``coils_form``, ``absolute_offset`` (the absolute flux is ``measured +
       absolute_offset``; the forward model's rows use it) and ``flux_reference`` (the reference loop of relative
       storage with a measured reference: the score then models ``psi_m - psi_ref``); EFIT-fitted reference fluxes
-      (``FITSIREF``) carry ``reference_convention = "fitted"`` and ``flux_offset = "fitted"``; an undetermined form
-      is refused;
+      (``FITSIREF``) carry ``reference_convention = "fitted"`` and ``flux_offset = "fitted"``; a table built with
+      ``flux_offset="fitted"`` (:func:`.tables.efit_array_tables`) carries ``flux_offset = "fitted"``,
+      ``flux_offset_reference`` and ``flux_offset_prior`` ``(-absolute_offset, sigma of the reference loop)`` in the
+      set's units, and no ``flux_reference`` (the score fits the offset); an undetermined form is refused;
     * ``bpol_probe`` [T]: ``direction = (cos AMP2, sin AMP2)``, ``length = SMP2``; finite-length probes with
       ``probe_n_avg`` (default: the description's ``NSMP2``; refused when neither states it) unless
       ``point_probes``;
@@ -764,6 +767,12 @@ def to_measurement_set(slice_tables, machine="DIII-D", *, probe_n_avg=None, poin
             meta["absolute_offset"] = float(t.meta["absolute_offset"]) * k
             if t.meta.get("reference_convention") == "fitted":
                 meta["flux_offset"] = "fitted"
+            elif t.meta.get("flux_offset") == "fitted":
+                # stated fitted offset (tables.efit_array_tables): loops absolute plus one fitted offset, with the
+                # measured reference flux as its prior row; c0 and s0 in the set's units
+                ref = t.meta["flux_offset_reference"]
+                meta.update(flux_offset="fitted", flux_offset_reference=ref,
+                            flux_offset_prior=[-meta["absolute_offset"], float(sig[t.labels.index(ref)])])
             elif form == "relative":
                 if not t.meta.get("flux_reference"):
                     raise ValueError("flux loops: relative storage without a named reference loop")
@@ -899,6 +908,9 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
             if t.meta.get("reference_convention") == "fitted" and not fitted_reference:
                 raise ValueError("flux loops: the reference flux is EFIT's fitted value (FITSIREF); pass "
                                  "fitted_reference=True to use it as measured")
+            if t.meta.get("flux_offset") == "fitted":
+                raise ValueError("flux loops: the tables state a fitted common offset (flux_offset='fitted'), which "
+                                 "the solver's constraints cannot fit; build them with flux_offset='reference'")
             f = TWO_PI / float(t.meta["flux_scale"])
             val = ori.to_solve_frame(f * (t.measured + float(t.meta["absolute_offset"])), o)
         if g == "bpol_probe":
