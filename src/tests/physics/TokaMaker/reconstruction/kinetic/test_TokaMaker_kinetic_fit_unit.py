@@ -1187,3 +1187,115 @@ def test_stats_record_states_q_magnitude_with_the_signed_values_beside():
     part = FIT.stats_record({"q_0": 2.0, "q_90": None, "l_i": 1.0})
     assert part["q_0"] == 2.0 and part["q_90"] is None and part["q_solver_signed"] == {"q_0": 2.0}
     assert FIT.stats_record(None) is None
+
+
+# ============================================================== rank-one updated step Jacobian (jacobian_steps="broyden")
+#: Quadratic response of the mocked residuals: ``r = A (t - TRUE) + C_NL (t - TRUE)^2 + B`` (a Jacobian that changes
+#: along the path, so a step Jacobian is only an approximation).
+C_NL = np.array([0.8, 0.5, -0.3, 1.1])
+
+
+def _install_nonlinear(monkeypatch, fm):
+    calls = _install(monkeypatch, fm)
+
+    def residual_vector(fm_, ms, groups, settings, roles):
+        d = fm_.theta_state - TRUE
+        return A[:, 0] * d + C_NL * d * d + B, [("flux_loop", s) for s in "abcd"], \
+            SimpleNamespace(model={}, excluded={}, notes=[])
+
+    monkeypatch.setattr(FIT, "residual_vector", residual_vector)
+    return calls
+
+
+def test_broyden_update_meets_the_secant_condition():
+    rng = np.random.default_rng(3)
+    J = rng.normal(size=(6, 3))
+    s = np.array([0.01, -0.002, 0.03])
+    dr = rng.normal(size=6)
+    scale = np.array([0.005, 0.002, 0.02])
+    Jn = FIT.broyden_update(J, s, dr, scale)
+    assert np.allclose(Jn @ s, dr, rtol=0, atol=1e-12)
+    # the change is rank one and along the scaled step
+    assert np.linalg.matrix_rank(Jn - J, tol=1e-12) == 1
+    assert np.array_equal(FIT.broyden_update(J, np.zeros(3), dr, scale), J)
+
+
+def test_broyden_refresh_rules():
+    st = FIT.FitSettings(max_iter=12)
+    ok = dict(accepted=True, trials=[dict(status="consistent", gain_ratio=0.9)])
+    assert FIT.broyden_refresh_reason(False, 3, 0, ok, st) == "no step Jacobian yet"
+    assert FIT.broyden_refresh_reason(True, 11, 0, ok, st) == "last iteration allowed"
+    assert "used for" in FIT.broyden_refresh_reason(True, 3, FIT.BROYDEN_MAX_AGE, ok, st)
+    assert FIT.broyden_refresh_reason(True, 3, 0, ok, st) is None
+    assert FIT.broyden_refresh_reason(True, 0, 0, None, st) is None
+    bad = dict(accepted=True, trials=[dict(status="solve_failed"), dict(status="consistent", gain_ratio=0.9)])
+    assert "failed trial" in FIT.broyden_refresh_reason(True, 3, 0, bad, st)
+    rej = dict(accepted=True, trials=[dict(status="consistent", gain_ratio=-1.0),
+                                      dict(status="consistent", gain_ratio=0.9)])
+    assert "rejected trial" in FIT.broyden_refresh_reason(True, 3, 0, rej, st)
+    poor = dict(accepted=True, trials=[dict(status="consistent", gain_ratio=0.1)])
+    assert "gain ratio" in FIT.broyden_refresh_reason(True, 3, 0, poor, st)
+
+
+def test_broyden_steps_keep_the_stopping_tests_and_covariance_on_consistent_columns(monkeypatch):
+    """On a nonlinear mocked model the rank-one updated step Jacobian drives some steps; the stopping test that ends
+    the fit is made on consistent columns at that center, and the covariance is the one of consistent forward
+    differences at the returned center (recomputed here from the model)."""
+    kin, src = _kin()
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    fm0 = FakeFM()
+    _install_nonlinear(monkeypatch, fm0)
+    ref = FIT.reconstruct(fm0, kin, src, cfg, _fs(free=("s_bs",)), params0=dict(s_bs=0.5))
+    fm = FakeFM()
+    _install_nonlinear(monkeypatch, fm)
+    out = FIT.reconstruct(fm, kin, src, cfg, _fs(free=("s_bs",), jacobian_steps="broyden"), params0=dict(s_bs=0.5))
+    assert ref.status in FIT.CONVERGED_STATUSES and out.status in FIT.CONVERGED_STATUSES
+    its = out.record["iterations"]
+    assert any("jacobian_broyden" in e for e in its)
+    assert all(t["columns"] in ("broyden", "consistent") for e in its for t in e.get("trials", []))
+    last = its[-1]
+    assert last["stopping_tests"]["converged"] and last["jacobian"]["column_kind"].startswith("consistent")
+    assert out.record["final_jacobian"]["column_kind"].startswith("consistent")
+    assert out.record["broyden"]["n_iterations_on_step_jacobian"] >= 1
+    # the covariance from consistent forward differences at the returned center
+    t = out.theta[0]
+    col = out.record["final_jacobian"]["columns"][0]
+    h = float(col["final_h"])
+
+    def r(x):
+        d = x - TRUE
+        return A[:, 0] * d + C_NL * d * d + B
+    Jfd = ((r(t + h) - r(t)) / h)[:, None]
+    Ja = np.vstack((Jfd, [[1.0 / FIT.PARAMETERS["s_bs"]["prior"][1]]]))
+    assert out.covariance[0, 0] == pytest.approx(np.linalg.inv(Ja.T @ Ja)[0, 0], rel=1e-9)
+    # the same MAP point within the stopping tolerance (0.1 posterior sigma)
+    assert abs(out.theta[0] - ref.theta[0]) < 0.1 * ref.sigma[0]
+    # the noise is the same single measurement in both modes
+    assert out.record["noise"]["chi2"] == ref.record["noise"]["chi2"]
+
+
+def test_default_fit_has_no_broyden_record(monkeypatch):
+    fm = FakeFM()
+    _install_nonlinear(monkeypatch, fm)
+    kin, src = _kin()
+    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0), _fs(free=("s_bs",)), params0=dict(s_bs=0.5))
+    assert "broyden" not in out.record
+    assert not any(k in e for e in out.record["iterations"]
+                   for k in ("jacobian_broyden", "jacobian_refresh", "stopping_tests_broyden"))
+
+
+def test_broyden_refits_of_the_moving_target_start_from_the_step_jacobian(monkeypatch):
+    """Each refit of the moving anchor target starts with the step Jacobian of the kept fit before it; the refits
+    end on consistent columns and the result is the default's within the stopping tolerance."""
+    fm0 = FakeFMAnchor([1.0, 0.5, 0.25, 0.6])
+    _install_anchor(monkeypatch, fm0)
+    ref = _anchor_fit(fm0, anchor_follow=True)
+    fm = FakeFMAnchor([1.0, 0.5, 0.25, 0.6])
+    _install_anchor(monkeypatch, fm)
+    out = _anchor_fit(fm, anchor_follow=True, jacobian_steps="broyden")
+    assert out.status == ref.status == "converged"
+    assert out.record["anchor_follow"]["n_moves_kept"] == ref.record["anchor_follow"]["n_moves_kept"] == 2
+    assert out.record["broyden"]["handed_over"] is True
+    assert out.record["final_jacobian"]["column_kind"].startswith("consistent")
+    assert abs(out.theta[0] - ref.theta[0]) < 0.1 * ref.sigma[0]
+    assert out.covariance[0, 0] == pytest.approx(ref.covariance[0, 0], rel=1e-9)
