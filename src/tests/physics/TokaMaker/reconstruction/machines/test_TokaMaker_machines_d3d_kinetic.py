@@ -116,3 +116,134 @@ def test_gfile_from_the_fetched_equilibrium(tmp_path, device):
                         execute=sfile.host(nodes=bad))
     with pytest.raises(ValueError, match=r"PSIRZ of shape \(9, 11\) at one time is not \(Z, R\) = \(11, 9\)"):
         d3d.gfile_arrays(p3, 2.5)
+
+
+# ------------------------------------------------------------------------------------------------ profiles, beams
+ITEMP = {"\\TOP.PROFILES.ITEMPFIT": {"data": np.array([1.5 * (1.0 - sfile.RHO ** 2)] * 3), "units": "",
+                                     "dims": [sfile.RHO, sfile.TP], "dim_units": ["", "ms"]}}
+
+
+def test_profile_units_are_converted_or_refused(tmp_path, device):
+    '''Profiles at a slice in m^-3 and eV from their stored units; an empty unit is refused unless stated; a stated
+    unit that contradicts the stored one is refused; every conversion is recorded.'''
+    path = fetched(tmp_path, device, nodes=ITEMP, profile_tree="PROF")
+    with pytest.raises(ValueError, match=r"profile fit ITEMPFIT: stored unit '' is empty .*units=\{\.\.\.\}"):
+        d3d.profiles_at(path, 2.5, max_gap_s=0.040)
+    p = d3d.profiles_at(path, 2.5, max_gap_s=0.040, units={"ITEMPFIT": "keV"})
+    # at the stored time 2500 ms (factor 1.1): n_e 5.5e19 (1 - rho^2) m^-3, T_e 2.2 keV -> 2200 eV, T_i 1.5 keV
+    assert np.allclose(p["values"]["EDENSFIT"], 5.5e19 * (1 - sfile.RHO ** 2), rtol=1e-14)
+    assert np.allclose(p["values"]["ETEMPFIT"], 2200.0 * (1 - sfile.RHO ** 2), rtol=1e-14)
+    assert np.allclose(p["values"]["ITEMPFIT"], 1500.0 * (1 - sfile.RHO ** 2), rtol=1e-14)
+    assert p["units"]["EDENSFIT"] == {"stored": "10^19/m^3", "used": "10^19/m^3", "source": "server", "factor": 1e19,
+                                      "quantity": "electron density", "si": "m^-3"}
+    assert p["units"]["ITEMPFIT"]["source"] == "caller" and np.array_equal(p["x"], sfile.RHO)
+    with pytest.raises(ValueError, match="contradicts the stored unit 'keV'"):
+        d3d.profiles_at(path, 2.5, max_gap_s=0.040, units={"ITEMPFIT": "keV", "ETEMPFIT": "eV"})
+    with pytest.raises(ValueError, match="does not cover"):
+        d3d.profiles_at(path, 2.51, max_gap_s=0.010, units={"ITEMPFIT": "keV"})
+    with pytest.raises(ValueError, match="profile fit ZDENSFIT of 'PROF': .*TreeNNF"):
+        d3d.profiles_at(path, 2.5, max_gap_s=0.040, nodes=("ZDENSFIT",))
+
+
+BEAM = {"\\NB::TOP.NB30L.VBEAM": {"data": np.array(80.0), "units": "kV"},
+        "\\NB::TOP.NB30L.GAS": {"data": "D"},
+        "\\NB::TOP.NB30R.PINJ_30R": {"data": np.zeros(5), "units": "W",
+                                      "dims": [np.array([2490.0, 2495.0, 2500.0, 2505.0, 2510.0])],
+                                      "dim_units": ["ms"]}}
+GEO = {"30L": dict(tangency_radius=1.15, source_r=8.0, source_z=0.0, vertical_angle=0.0, direction_phi=-1,
+                   current_fractions=(0.6, 0.3, 0.1))}
+
+
+def test_neutral_beams_from_the_beam_nodes(tmp_path, device):
+    '''Beam 30L: mean PINJ over the window (4 MW, the three samples within 10 ms of 2510 ms), full energy 80 kV ->
+    8e4 eV, deuterium, direction -phi with Ip along +phi -> counter-Ip; 30R (zero power) is off; a beam that injects
+    without geometry, or with an unknown gas, is refused.'''
+    from OpenFUSIONToolkit.TokaMaker.sources import NeutralBeam
+    path = fetched(tmp_path, device, nodes=BEAM, beam_tree="NB")
+    beams, rec = d3d.neutral_beams(path, 2.51, time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
+    assert len(beams) == 1 and isinstance(beams[0], NeutralBeam)
+    b = beams[0]
+    assert (b.name, b.power, b.energy, b.A, b.direction) == ("30L", pytest.approx(4.0e6), 8.0e4, 2.0, -1)
+    assert rec["beams"]["30R"]["used"] is False and "min_power_w" in rec["beams"]["30R"]["reason"]
+    assert d3d.neutral_beams(path, 2.51, time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=-1)[0][0] \
+        .direction == 1
+    with pytest.raises(ValueError, match="geometry has no entry"):
+        d3d.neutral_beams(path, 2.51, time_window=0.02, geometry={}, min_power_w=1e4, ip_sign=1)
+    p2 = str(tmp_path / "x.h5")
+    d3d.fetch_discharge(5, p2, sfile.conn(tmp_path), efit_tree=TREE, device=device, beam_tree="NB",
+                        execute=sfile.host(nodes=dict(BEAM, **{"\\NB::TOP.NB30L.GAS": {"data": "HE"}})))
+    with pytest.raises(ValueError, match="gas 'HE' is not one of"):
+        d3d.neutral_beams(p2, 2.51, time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
+
+
+# ------------------------------------------------------------------------------------------------ E_r of the chords
+def test_er_force_balance_by_hand():
+    '''p = n T e with n = 1e19 m^-3 and T = 1000 (2.5 - R) eV: dp/dR = -1000 e n, so the pressure term is -1000 / Z;
+    with omega = 1e4 rad/s and B_Z = -0.5 T: -omega R B_Z = 5000 R.'''
+    r = np.linspace(1.8, 2.3, 6)
+    er = d3d.er_force_balance(r, -0.5 * np.ones(6), 1e19 * np.ones(6), 1000.0 * (2.5 - r), 1e4 * np.ones(6), 6.0,
+                              poloidal_rotation="neglected")
+    assert np.allclose(er, -1000.0 / 6.0 + 5000.0 * r, rtol=1e-12)
+    with pytest.raises(ValueError, match="poloidal_rotation"):
+        d3d.er_force_balance(r, r, r, r, r, 6.0, poloidal_rotation=None)
+
+
+def psi_n_map(R, Z):
+    '''psi_N = ((R - 1.7)^2 + (Z / 2)^2) / 0.25: d psi_N / dR = 8 (R - 1.7)'''
+    return ((np.asarray(R) - 1.7) ** 2 + (np.asarray(Z) / 2.0) ** 2) / 0.25
+
+
+def test_er_on_the_mse_chords_by_hand():
+    '''E_r = 1e4 psi_N at the midplane, where d psi_N/dR = 8 (R_mid - 1.7) = 8 sqrt(psi_N / 4) = 4 sqrt(psi_N); at a
+    chord (2.0, 0.2): psi_N = (0.09 + 0.01) / 0.25 = 0.4, d psi_N/dR = 2.4, so E_R = 4000 x 2.4 / (4 sqrt(0.4));
+    B_phi = F / R = -3.4 / 2.0.  A chord outside the plasma is dropped when allowed, refused otherwise.'''
+    x = np.linspace(0.0, 1.0, 201)                       # psi_N = 0.4 is a grid point
+    er = {"psi_n": x, "e_r": 1e4 * x, "dpsin_dr": 4.0 * np.sqrt(x)}
+    r, z = np.array([2.0, 2.4, 1.9]), np.array([0.2, 0.0, 0.0])
+    act = np.array([True, True, False])
+    out = d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, f_of_psi_n=lambda p: -3.4 + 0 * p,
+                               max_dropped=1)
+    assert out["dropped"] == [1] and out["evaluated"] == [0]                   # chord 2: psi_N = 1.96 > 1
+    assert out["E_R"][0] == pytest.approx(4000.0 * 2.4 / (4.0 * np.sqrt(0.4)), rel=1e-6)
+    assert out["B_phi"][0] == pytest.approx(-1.7) and np.isnan(out["E_R"][2])
+    with pytest.raises(ValueError, match=r"1 active chords lie outside .* more than max_dropped = 0; refused"):
+        d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, f_of_psi_n=lambda p: p, max_dropped=0)
+
+
+def test_er_from_the_profile_fits(tmp_path, device):
+    '''E_r of the file's profile fits: n_Z, T_i (keV -> eV) and omega (krad/s -> rad/s) at the slice, on the caller's
+    midplane map; the same as er_force_balance on those profiles.'''
+    nodes = dict(ITEMP)
+    for name, val, units in (("ZDENSFIT", 0.5 * (1.1 - sfile.RHO ** 2), "10^19/m^3"),
+                             ("TROTFIT", 20.0 * (1.0 - sfile.RHO), "krad/s")):
+        nodes[f"\\TOP.PROFILES.{name}"] = {"data": np.array([val] * 3), "units": units, "dims": [sfile.RHO, sfile.TP],
+                                           "dim_units": ["", "ms"]}
+    path = fetched(tmp_path, device, nodes=nodes, profile_tree="PROF")
+    mid = {"x": sfile.RHO, "psi_n": sfile.RHO ** 2, "r": 1.7 + 0.6 * sfile.RHO, "b_z": -0.4 * np.ones(11)}
+    er, rec = d3d.er_from_profile_fits(path, 2.5, max_gap_s=0.040, midplane=mid, z_imp=6.0, rotation_sign=1,
+                                       poloidal_rotation="neglected", units={"ITEMPFIT": "keV"})
+    ref = d3d.er_force_balance(mid["r"], mid["b_z"], 0.5e19 * (1.1 - sfile.RHO ** 2), 1500.0 * (1 - sfile.RHO ** 2),
+                               2e4 * (1 - sfile.RHO), 6.0, poloidal_rotation="neglected")
+    assert np.allclose(er["e_r"], ref, rtol=1e-12) and np.allclose(er["psi_n"], sfile.RHO ** 2)
+    assert np.allclose(er["dpsin_dr"], np.gradient(sfile.RHO ** 2, mid["r"]))
+    assert rec["units"]["TROTFIT"]["factor"] == 1e3 and rec["rotation_sign"] == 1
+
+
+def test_er_correction_of_the_mse_angles(tmp_path, device):
+    '''Refused on angles already corrected; with uncorrected angles, the corrected table states er_corrected=True,
+    keeps the uncorrected angles and gives the dropped chords weight 0 (the correction itself is the kinetic
+    package's).'''
+    st = d3d.efit_array_tables(sfile.arrays_at(2), device, groups=["mse"], er_corrected=True, **ARR)
+    er = {"psi_n": np.linspace(0.0, 1.0, 50), "e_r": np.zeros(50), "dpsin_dr": np.ones(50)}
+    kw = dict(psi_n_of_rz=psi_n_map, f_of_psi_n=lambda p: -3.4 + 0 * p, max_dropped=0)
+    with pytest.raises(ValueError, match="does not state er_corrected=False"):
+        d3d.er_correct_mse(st, er, **kw)
+    from OpenFUSIONToolkit.TokaMaker.kinetic import measurements as M
+    if not hasattr(M, "mse_er_correction"):
+        pytest.skip("the kinetic package's mse_er_correction is not in this build")
+    unc = d3d.efit_array_tables(sfile.arrays_at(2), device, groups=["mse"], er_corrected=False, **ARR)
+    out = d3d.er_correct_mse(unc, er, er_source="zero field", **kw)
+    t = out.tables["mse"]
+    assert t.meta["er_corrected"] is True and unc.tables["mse"].meta["er_corrected"] is False
+    assert np.array_equal(t.meta["tan_gamma_uncorrected"], unc.tables["mse"].measured)
+    assert np.allclose(t.measured[t.valid], unc.tables["mse"].measured[t.valid])         # E_r = 0: unchanged

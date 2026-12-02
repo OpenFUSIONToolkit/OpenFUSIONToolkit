@@ -71,6 +71,8 @@ from .fetch import (BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODES, THOMSON_QU
 from .fit_inputs import (COIL_TURN_CONVERSIONS, FIT_KINDS, IP_SIGMA_SOURCES, coil_turns_check, discharge_orientation,
                          kinetic_inputs, slice_tables, to_constraints, to_measurement_set, transport_code_coverage,
                          transport_code_sources, transport_code_values)
+from .profiles import (er_correct_mse, er_force_balance, er_from_profile_fits, mse_er_on_chords, neutral_beams,
+                       profiles_at)
 from .shot_file import (ITEMS, STATUSES, add_kfile, describe_shot_file, load_device, node_records, read_shot_file,
                         store_device, store_device_file, time_coverage)
 from .tables import (EFIT_DEFAULTS, EFIT_REQUIRED_NODES, ChannelTable, SliceTables, efit_array_tables, flux_gauge,
@@ -93,7 +95,8 @@ __all__ = [
     "FIT_KINDS", "IP_SIGMA_SOURCES", "COIL_TURN_CONVERSIONS", "coil_turns_check", "slice_tables", "kinetic_inputs",
     "to_measurement_set", "to_constraints", "discharge_orientation", "transport_code_coverage",
     "transport_code_values", "transport_code_sources",
-    # the run's g-file
+    # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file
+    "profiles_at", "neutral_beams", "er_force_balance", "er_from_profile_fits", "mse_er_on_chords", "er_correct_mse",
     "gfile_arrays", "write_gfile",
     # checks
     "thomson_check",

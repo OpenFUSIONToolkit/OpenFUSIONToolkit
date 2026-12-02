@@ -14,13 +14,10 @@ import numpy as np
 
 from . import shot_file as sf
 from .fit_inputs import _at_time
+from .profiles import DENSITY_UNITS, TEMPERATURE_UNITS
 
-#: Density and temperature units read by :func:`thomson_check` (factor to m^-3 and eV; spaces ignored, case-blind);
-#: anything else is not compared (reported).
-DENSITY_UNITS = {"m^-3": 1.0, "m**-3": 1.0, "m-3": 1.0, "/m^3": 1.0, "1/m^3": 1.0, "/m**3": 1.0, "cm^-3": 1e6,
-                 "cm**-3": 1e6, "/cm^3": 1e6, "1e19m^-3": 1e19, "1e19/m^3": 1e19, "10^19/m^3": 1e19,
-                 "10**19/m**3": 1e19, "10^19m^-3": 1e19}
-TEMPERATURE_UNITS = {"ev": 1.0, "kev": 1e3}
+#: Density and temperature units read by :func:`thomson_check`: the tables of :mod:`.profiles`; anything else is not
+#: compared (reported).
 #: Thomson quantity -> (profile-fit node, units table)
 _PAIRS = {"DENSITY": ("EDENSFIT", DENSITY_UNITS), "TEMP": ("ETEMPFIT", TEMPERATURE_UNITS)}
 

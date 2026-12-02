@@ -1,0 +1,367 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
+r'''! Kinetic inputs of one slice from the discharge file: fitted profiles in SI units (:func:`profiles_at`), the
+neutral beams as the sources module's beam objects (:func:`neutral_beams`), and the radial electric field on the MSE
+chords with the E_r correction of the MSE angles (:func:`er_force_balance`, :func:`mse_er_on_chords`,
+:func:`er_correct_mse`)
+
+Units: a stored unit is read through the tables below (spaces ignored, case-blind); an empty or unknown unit is
+refused unless the caller states it (``units={node: unit}``), and a stated unit that contradicts a known stored one
+is refused.  Every conversion is recorded.
+'''
+import copy
+
+import numpy as np
+
+from . import shot_file as sf
+
+#: Density units (factor to m^-3).
+DENSITY_UNITS = {"m^-3": 1.0, "m**-3": 1.0, "m-3": 1.0, "/m^3": 1.0, "1/m^3": 1.0, "/m**3": 1.0, "cm^-3": 1e6,
+                 "cm**-3": 1e6, "/cm^3": 1e6, "1e19m^-3": 1e19, "1e19/m^3": 1e19, "10^19/m^3": 1e19,
+                 "10**19/m**3": 1e19, "10^19m^-3": 1e19}
+#: Temperature units (factor to eV).
+TEMPERATURE_UNITS = {"ev": 1.0, "kev": 1e3}
+#: Angular-velocity units (factor to rad/s).
+ANGULAR_VELOCITY_UNITS = {"rad/s": 1.0, "1/s": 1.0, "krad/s": 1e3}
+#: Power units (factor to W) and voltage units (factor to V).
+POWER_UNITS = {"w": 1.0, "kw": 1e3, "mw": 1e6}
+VOLTAGE_UNITS = {"v": 1.0, "kv": 1e3}
+#: Profile-fit nodes (:data:`.fetch.PROFILE_FIT_NODES`): (quantity, unit table, SI unit).
+PROFILE_QUANTITIES = {"EDENSFIT": ("electron density", DENSITY_UNITS, "m^-3"),
+                      "ETEMPFIT": ("electron temperature", TEMPERATURE_UNITS, "eV"),
+                      "ITEMPFIT": ("ion temperature", TEMPERATURE_UNITS, "eV"),
+                      "ZDENSFIT": ("impurity density", DENSITY_UNITS, "m^-3"),
+                      "TROTFIT": ("toroidal angular velocity", ANGULAR_VELOCITY_UNITS, "rad/s")}
+E_CHARGE = 1.602176634e-19  # elementary charge [C]
+
+
+def unit_factor(stored, table, stated=None, what="value"):
+    '''Factor from the stored unit to the SI unit of ``table``; ``stated``: the caller's unit when the stored one is
+    empty or unknown.  Returns ``(factor, record)``; refuses an empty or unknown unit nobody stated and a stated unit
+    that disagrees with a known stored one.'''
+    key = str(stored or "").replace(" ", "").lower()
+    known = {k.lower(): v for k, v in table.items()}
+    if stated is not None:
+        skey = str(stated).replace(" ", "").lower()
+        if skey not in known:
+            raise ValueError(f"{what}: stated unit {stated!r} is not one of {sorted(table)}")
+        if key in known and known[key] != known[skey]:
+            raise ValueError(f"{what}: stated unit {stated!r} contradicts the stored unit {stored!r}; refused")
+        return known[skey], {"stored": str(stored or ""), "used": str(stated), "source": "caller",
+                             "factor": known[skey]}
+    if key not in known:
+        raise ValueError(f"{what}: stored unit {stored!r} is " + ("empty" if not key else "not known here")
+                         + f" (known: {sorted(table)}): state it with units={{...}}; refused")
+    return known[key], {"stored": str(stored), "used": str(stored), "source": "server", "factor": known[key]}
+
+
+def _profile_source(data, source):
+    trees = sorted((data.get("profiles") or {}).keys())
+    if not trees:
+        raise ValueError("the discharge file holds no profile fits: fetch them with fetch_discharge(..., "
+                         "profile_tree=...)")
+    if source is None and len(trees) > 1:
+        raise ValueError(f"the discharge file has profile fits from {trees}: name one with source=...")
+    tree = source or trees[0]
+    if tree not in trees:
+        raise ValueError(f"the discharge file has no profile fits from {tree!r} (it has {trees})")
+    return tree
+
+
+def profiles_at(data, t, *, max_gap_s, nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"), units=None, source=None):
+    '''Fitted profiles at ``t`` [s] in SI units, on their stored radial coordinate.
+
+    @param max_gap_s Largest spacing [s] of the two stored times around ``t`` (linear in time between them; no
+    extrapolation, :func:`.fit_inputs.transport_code_coverage`)
+    @param nodes Profile-fit nodes to read (:data:`PROFILE_QUANTITIES`); each must be in the file and cover ``t``
+    @param units ``{node: unit}`` for nodes whose stored unit is empty or unknown
+    @result ``{"x", "x_units", "values": {node: array}, "units": {node: record}, "coverage", "source"}``.  All nodes
+    must share one radial grid ``x`` (as stored; what coordinate it is, the caller states where it is used).
+    '''
+    from .fit_inputs import _at_time
+    data = sf._as_data(data)
+    tree = _profile_source(data, source)
+    units = dict(units or {})
+    out = {"values": {}, "units": {}, "coverage": {}, "source": tree}
+    for name in nodes:
+        if name not in PROFILE_QUANTITIES:
+            raise ValueError(f"unknown profile node {name!r}; known: {sorted(PROFILE_QUANTITIES)}")
+        node = data["profiles"][tree].get(name)
+        if not node or node.get("status") != "fetched":
+            why = "not in the file" if not node else node.get("reason", "not available")
+            raise ValueError(f"profile fit {name} of {tree!r}: {why}")
+        prof = _at_time(node, data, t, max_gap_s, name)
+        if prof["coordinate"] is None:
+            raise ValueError(f"profile fit {name}: no radial coordinate stored")
+        quantity, table, si = PROFILE_QUANTITIES[name]
+        fac, rec = unit_factor(node.get("units", ""), table, units.get(name), f"profile fit {name}")
+        x = np.asarray(prof["coordinate"], float)
+        if "x" in out and (x.shape != out["x"].shape or not np.array_equal(x, out["x"])):
+            raise ValueError(f"profile fit {name} is on another radial grid than {nodes[0]}")
+        out["x"], out["x_units"] = x, prof["coordinate_units"]
+        out["values"][name] = np.asarray(prof["values"], float) * fac
+        out["units"][name] = dict(rec, quantity=quantity, si=si)
+        out["coverage"][name] = prof["coverage"]
+    return out
+
+
+# =====================================================================================================
+# Neutral beams
+# =====================================================================================================
+#: Beam gases read from the ``GAS`` node and the mass number they give.
+BEAM_GASES = {"D": 2.0, "D2": 2.0, "H": 1.0, "H2": 1.0}
+
+
+def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units=None, source=None):
+    '''The beams injecting around ``t`` [s] as ``TokaMaker.sources.NeutralBeam`` objects, from the beam nodes of the
+    discharge file and the caller's beam geometry.
+
+    @param time_window Full window [s]: the injected power is the mean of the ``PINJ`` samples within
+    ``|time - t| <= time_window / 2``, the full energy the mean ``VBEAM`` [V -> eV for singly charged ions] over the
+    samples of that window where the power exceeds ``min_power_w`` (or the stored value when ``VBEAM`` has no time
+    axis)
+    @param geometry ``{beam name: {"tangency_radius", "source_r", "source_z" [m], "vertical_angle" [rad],
+    "direction_phi" (+1: injection along +phi of the right-handed (R, phi, Z) frame, -1 along -phi), and
+    "current_fractions" or "power_fractions" (three, summing to 1)}}``: the beam lines' data (not in the beam
+    nodes); every beam that injects must be described
+    @param min_power_w A beam whose mean power does not exceed this [W] is taken as off (stated: no default)
+    @param ip_sign Sign of the plasma current (+1 along +phi): the beam's ``direction`` (+1 co-Ip) is
+    ``direction_phi x ip_sign``
+    @param units ``{"PINJ": unit, "VBEAM": unit}`` when the stored units are empty or unknown
+    @result ``(beams, record)``; the record lists every beam with its mean power, the samples used and the reason a
+    beam was left out
+    '''
+    from OpenFUSIONToolkit.TokaMaker.sources import NeutralBeam
+    data = sf._as_data(data)
+    trees = sorted((data.get("beams") or {}).keys())
+    if not trees:
+        raise ValueError("the discharge file holds no beam nodes: fetch them with fetch_discharge(..., beam_tree=...)")
+    tree = source or (trees[0] if len(trees) == 1 else None)
+    if tree not in trees:
+        raise ValueError(f"name the beam source: the file has {trees}")
+    if ip_sign not in (1, -1, 1.0, -1.0):
+        raise ValueError("ip_sign must be +1 or -1")
+    if not (np.isfinite(min_power_w) and min_power_w >= 0):
+        raise ValueError("min_power_w must be a finite power >= 0 [W]")
+    units = dict(units or {})
+    beams, rec = [], {"source": tree, "time_s": float(t), "window_s": float(time_window),
+                      "min_power_w": float(min_power_w), "beams": {}}
+    for name, fields in sorted(data["beams"][tree].items()):
+        if not isinstance(fields, dict):
+            continue
+        node = fields.get("PINJ")
+        if not node or node.get("status") != "fetched":
+            rec["beams"][name] = {"used": False, "reason": "PINJ not in the file"}
+            continue
+        tb, how = sf.time_base(node, data)
+        p = np.asarray(node["data"], float).ravel()
+        if tb is None or tb.size != p.size:
+            raise ValueError(f"beam {name}: PINJ has no usable time base ({how})")
+        fp, prec = unit_factor(node.get("units", ""), POWER_UNITS, units.get("PINJ"), f"beam {name} PINJ")
+        sel = np.abs(tb - t) <= 0.5 * time_window
+        if not np.any(sel):
+            raise ValueError(f"beam {name}: no PINJ sample within {time_window} s around {t} s")
+        p = p * fp
+        power = float(np.mean(p[sel]))
+        r = {"power_mean_w": power, "n_samples": int(sel.sum()), "power_units": prec, "time_base": how}
+        if power <= min_power_w:
+            rec["beams"][name] = dict(r, used=False, reason=f"mean power {power:.4g} W <= min_power_w")
+            continue
+        if name not in geometry:
+            raise ValueError(f"beam {name} injects ({power:.4g} W) but geometry has no entry for it")
+        geo = dict(geometry[name])
+        vb, gas = fields.get("VBEAM"), fields.get("GAS")
+        if not vb or vb.get("status") != "fetched":
+            raise ValueError(f"beam {name}: VBEAM not in the file (the full energy is needed)")
+        fv, vrec = unit_factor(vb.get("units", ""), VOLTAGE_UNITS, units.get("VBEAM"), f"beam {name} VBEAM")
+        v = np.asarray(vb["data"], float).ravel() * fv
+        if v.size == 1:
+            energy, erule = float(v[0]), "stored value"
+        else:
+            vt, vhow = sf.time_base(vb, data)
+            if vt is None or vt.size != v.size:
+                raise ValueError(f"beam {name}: VBEAM has no usable time base ({vhow})")
+            on = (np.abs(vt - t) <= 0.5 * time_window) & (np.interp(vt, tb, p) > min_power_w)
+            if not np.any(on):
+                raise ValueError(f"beam {name}: no VBEAM sample within the window while the beam injects")
+            energy, erule = float(np.mean(v[on])), f"mean of {int(on.sum())} samples while injecting"
+        if not gas or gas.get("status") != "fetched":
+            raise ValueError(f"beam {name}: GAS not in the file (the beam species is needed)")
+        gname = str(np.asarray(gas["data"]).ravel()[0]).strip().strip("'\"").upper()
+        if gname not in BEAM_GASES:
+            raise ValueError(f"beam {name}: gas {gname!r} is not one of {sorted(BEAM_GASES)}")
+        dphi = geo.pop("direction_phi", None)
+        if dphi not in (1, -1):
+            raise ValueError(f"beam {name}: geometry needs direction_phi = +1 or -1")
+        beams.append(NeutralBeam(name=name, power=power, energy=energy, A=BEAM_GASES[gname], Z=1.0,
+                                 direction=int(dphi * ip_sign), **geo))
+        rec["beams"][name] = dict(r, used=True, energy_ev=energy, energy_rule=erule, voltage_units=vrec, gas=gname,
+                                  direction_phi=int(dphi))
+    return beams, rec
+
+
+# =====================================================================================================
+# Radial electric field and the E_r correction of the MSE angles
+# =====================================================================================================
+def er_force_balance(r, b_z, n_imp, t_imp_ev, omega_phi, z_imp, *, poloidal_rotation):
+    r'''Radial electric field at the outboard midplane from the radial force balance of one ion species.
+
+    For a species of charge ``Z e``, density ``n``, pressure ``p = n T`` and velocity ``v``,
+    ``E = grad p / (Z e n) - v x B``.  At the outboard midplane, with the toroidal velocity ``v_phi = omega_phi R``
+    and the poloidal velocity neglected, the R component in the right-handed (R, phi, Z) frame is::
+
+        E_R = (1 / (Z e n)) dp/dR - omega_phi R B_Z
+
+    (K. H. Burrell, Phys. Plasmas 4, 1499 (1997), the radial force balance; B. W. Rice et al., Phys. Rev. Lett. 79,
+    2694 (1997), its use with the MSE measurement).  ``dp/dR`` is ``numpy.gradient`` of ``p`` on the samples.
+
+    @param r Major radius [m] of the samples at the outboard midplane (strictly increasing)
+    @param b_z Vertical field [T] there, signed in the (R, phi, Z) frame
+    @param n_imp, t_imp_ev Density [m^-3] and temperature [eV] of the species (the impurity the charge-exchange
+    measurement sees)
+    @param omega_phi Toroidal angular velocity [rad/s], positive along +phi
+    @param z_imp Charge number of the species
+    @param poloidal_rotation Must be ``"neglected"``: the caller's statement that the poloidal-velocity term
+    ``v_pol B_phi`` is left out
+    @result ``E_R`` [V/m] on the samples
+    '''
+    if poloidal_rotation != "neglected":
+        raise ValueError("poloidal_rotation must be stated as 'neglected' (the only treatment here)")
+    r, b_z, n, te, om = (np.asarray(a, float) for a in (r, b_z, n_imp, t_imp_ev, omega_phi))
+    if r.ndim != 1 or r.size < 3 or np.any(np.diff(r) <= 0):
+        raise ValueError("r must be at least three strictly increasing radii")
+    if any(a.shape != r.shape for a in (b_z, n, te, om)):
+        raise ValueError("every profile must be on the samples of r")
+    if np.any(~np.isfinite(n)) or np.any(n <= 0) or not z_imp > 0:
+        raise ValueError("the species density must be finite and > 0, and its charge > 0")
+    p = n * te * E_CHARGE
+    return np.gradient(p, r) / (z_imp * E_CHARGE * n) - om * r * b_z
+
+
+def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, f_of_psi_n, max_dropped, dr=1.0e-4):
+    r'''The radial electric field ``E_R`` and the toroidal field ``B_phi`` at the MSE chords.
+
+    ``E_r`` is a flux function times ``grad psi`` (``E = -dPhi/dpsi grad psi``), so its R component at a chord at
+    flux ``psi_N`` is the outboard-midplane value at the same flux scaled by the ratio of the radial derivatives of
+    ``psi_N``::
+
+        E_R(chord) = E_r,mid(psi_N) (d psi_N/dR)(chord) / (d psi_N/dR)_mid(psi_N)
+
+    (B. W. Rice et al., Phys. Rev. Lett. 79, 2694 (1997)); ``B_phi = F(psi_N) / R``.  ``(d psi_N / dR)`` at the chord
+    is the central difference of ``psi_n_of_rz`` with step ``dr`` [m].
+
+    @param r, z Chord positions [m]; ``active``: the chords to evaluate (valid and weighted)
+    @param er ``{"psi_n", "e_r", "dpsin_dr"}``: ``E_r`` [V/m] at the outboard midplane and ``d psi_N / dR`` [1/m]
+    there, on increasing ``psi_n`` (e.g. :func:`er_from_profile_fits`)
+    @param psi_n_of_rz, f_of_psi_n The equilibrium's ``psi_N(R, Z)`` and signed ``F(psi_N)`` [T m] (e.g. a g-file
+    geometry's ``psi_n_of_rz`` and the file's ``FPOL``)
+    @param max_dropped Most active chords that may lie outside the ``E_r`` table or the plasma (``psi_N`` outside
+    ``[psi_n[0], min(psi_n[-1], 1)]``): those are dropped, and more than this refuses (stated: no default)
+    @result ``{"E_R", "B_phi", "psi_n", "dropped": [indices], "evaluated": [indices]}``
+    '''
+    r, z = np.asarray(r, float), np.asarray(z, float)
+    active = np.asarray(active, bool)
+    x, e, d = (np.asarray(er[k], float) for k in ("psi_n", "e_r", "dpsin_dr"))
+    if x.ndim != 1 or x.size < 2 or np.any(np.diff(x) <= 0) or e.shape != x.shape or d.shape != x.shape:
+        raise ValueError("er: psi_n strictly increasing, e_r and dpsin_dr on it")
+    if int(max_dropped) != max_dropped or max_dropped < 0:
+        raise ValueError("max_dropped must be a whole number >= 0")
+    pn = np.full(r.shape, np.nan)
+    dpdr = np.full(r.shape, np.nan)
+    if np.any(active):
+        pn[active] = np.asarray(psi_n_of_rz(r[active], z[active]), float)
+        dpdr[active] = (np.asarray(psi_n_of_rz(r[active] + dr, z[active]), float)
+                        - np.asarray(psi_n_of_rz(r[active] - dr, z[active]), float)) / (2.0 * dr)
+    inside = active & np.isfinite(pn) & np.isfinite(dpdr) & (pn >= x[0]) & (pn <= min(x[-1], 1.0))
+    dropped = np.flatnonzero(active & ~inside)
+    if dropped.size > max_dropped:
+        raise ValueError(f"MSE E_r correction: {dropped.size} active chords lie outside the E_r table or the plasma "
+                         f"(psi_N {[None if not np.isfinite(v) else round(float(v), 4) for v in pn[dropped]]}; table "
+                         f"{x[0]:.4g}..{min(x[-1], 1.0):.4g}), more than max_dropped = {max_dropped}; refused")
+    E = np.full(r.shape, np.nan)
+    B = np.full(r.shape, np.nan)
+    E[inside] = np.interp(pn[inside], x, e) * dpdr[inside] / np.interp(pn[inside], x, d)
+    B[inside] = np.asarray(f_of_psi_n(pn[inside]), float) / r[inside]
+    return {"E_R": E, "B_phi": B, "psi_n": pn, "dropped": [int(i) for i in dropped],
+            "evaluated": [int(i) for i in np.flatnonzero(inside)]}
+
+
+def er_from_profile_fits(data, t, *, max_gap_s, midplane, z_imp, rotation_sign, poloidal_rotation, units=None,
+                         source=None):
+    '''``E_r`` at the outboard midplane from the profile fits of the discharge file (:func:`er_force_balance` with
+    the impurity density ``ZDENSFIT``, the ion temperature ``ITEMPFIT`` as the impurity temperature, and the
+    toroidal angular velocity ``TROTFIT``), on ``psi_N``.
+
+    @param midplane ``{"x", "psi_n", "r", "b_z"}``: for the profile fits' radial coordinate ``x`` (as stored), the
+    equilibrium's ``psi_N``, outboard-midplane major radius [m] and signed vertical field [T] there (from the
+    caller's equilibrium); interpolated linearly onto the stored ``x`` (no extrapolation)
+    @param z_imp Charge number of the impurity (stated)
+    @param rotation_sign +1 when a positive ``TROTFIT`` is rotation along +phi of the (R, phi, Z) frame, -1 when
+    along -phi (stated: the stored node does not say)
+    @param poloidal_rotation As in :func:`er_force_balance`
+    @result ``({"psi_n", "e_r", "dpsin_dr"}, record)`` for :func:`mse_er_on_chords`
+    '''
+    if rotation_sign not in (1, -1):
+        raise ValueError("rotation_sign must be +1 or -1 (stated)")
+    prof = profiles_at(data, t, max_gap_s=max_gap_s, nodes=("ZDENSFIT", "ITEMPFIT", "TROTFIT"), units=units,
+                       source=source)
+    x = prof["x"]
+    m = {k: np.asarray(midplane[k], float) for k in ("x", "psi_n", "r", "b_z")}
+    if np.any(np.diff(m["x"]) <= 0) or x.min() < m["x"][0] or x.max() > m["x"][-1]:
+        raise ValueError("midplane: x must be increasing and cover the profile fits' radial grid (no extrapolation)")
+    pn, rr, bz = (np.interp(x, m["x"], m[k]) for k in ("psi_n", "r", "b_z"))
+    v = prof["values"]
+    er = er_force_balance(rr, bz, v["ZDENSFIT"], v["ITEMPFIT"], rotation_sign * v["TROTFIT"], z_imp,
+                          poloidal_rotation=poloidal_rotation)
+    keep = pn <= 1.0
+    if np.any(np.diff(pn[keep]) <= 0):
+        raise ValueError("midplane: psi_n must increase with x inside the plasma")
+    out = {"psi_n": pn[keep], "e_r": er[keep], "dpsin_dr": np.gradient(pn, rr)[keep]}
+    rec = {"formula": "E_R = (1 / (Z e n)) dp/dR - omega_phi R B_Z at the outboard midplane; poloidal rotation "
+                      "neglected", "z_imp": z_imp, "rotation_sign": rotation_sign, "units": prof["units"],
+           "coverage": prof["coverage"], "source": prof["source"],
+           "assumptions": ["the impurity temperature is the fitted ion temperature (ITEMPFIT)"]}
+    return out, rec
+
+
+def er_correct_mse(slice_tables, er, *, psi_n_of_rz, f_of_psi_n, max_dropped, dr=1.0e-4, er_source=""):
+    '''The slice's MSE angles with the E_r effect removed, as a new :class:`.tables.SliceTables` whose MSE table
+    states ``er_corrected=True`` (the input is not changed).
+
+    ``E_R`` and ``B_phi`` at the active chords come from :func:`mse_er_on_chords`; the correction itself is the
+    kinetic package's ``kinetic.measurements.mse_er_correction(tan_gamma, coefficients, E_R, B_phi)`` on the chords'
+    IMAS coefficients.  Chords dropped by the ``max_dropped`` rule get weight 0 (named in the record).  The table
+    must state ``er_corrected=False``: data already corrected are refused.
+
+    @param er_source Where ``er`` came from (recorded)
+    @result :class:`.tables.SliceTables`; ``tables["mse"].meta["er_correction"]`` is the record
+    '''
+    st = copy.deepcopy(slice_tables)
+    t = st.tables.get("mse")
+    if t is None:
+        raise ValueError("the slice tables have no MSE group")
+    if t.meta.get("er_corrected") is not False:
+        raise ValueError("the MSE table does not state er_corrected=False: correcting it would count E_r twice "
+                         "(build the tables with er_corrected=False for uncorrected angles)")
+    active = np.asarray(t.valid, bool) & (np.asarray(t.weight, float) > 0)
+    ch = mse_er_on_chords(t.geometry["r"], t.geometry["z"], active, er, psi_n_of_rz=psi_n_of_rz,
+                          f_of_psi_n=f_of_psi_n, max_dropped=max_dropped, dr=dr)
+    ev = np.asarray(ch["evaluated"], int)
+    tan_raw = np.asarray(t.measured, float).copy()
+    meas = tan_raw.copy()
+    coef = np.asarray(t.geometry["coefficients"], float)
+    from OpenFUSIONToolkit.TokaMaker.kinetic.measurements import mse_er_correction
+    cor, crec = mse_er_correction(tan_raw[ev], coef[ev], ch["E_R"][ev], ch["B_phi"][ev])
+    meas[ev] = np.asarray(cor, float)
+    valid, weight = np.asarray(t.valid, bool).copy(), np.asarray(t.weight, float).copy()
+    valid[ch["dropped"]], weight[ch["dropped"]] = False, 0.0
+    t.measured, t.valid, t.weight = meas, valid, weight
+    t.meta.update(er_corrected=True, tan_gamma_uncorrected=tan_raw, er_correction={
+        "applied_to": [t.labels[i] for i in ev], "dropped": [t.labels[i] for i in ch["dropped"]],
+        "max_dropped": int(max_dropped), "E_R": ch["E_R"], "B_phi": ch["B_phi"], "psi_n": ch["psi_n"],
+        "er_source": er_source, "correction": crec, "rule": "E_R(chord) = E_r,mid(psi_N) (dpsi_N/dR)(chord) / "
+                                                            "(dpsi_N/dR)_mid(psi_N); B_phi = F / R"})
+    return st
