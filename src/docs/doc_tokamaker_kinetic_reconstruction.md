@@ -384,26 +384,46 @@ fit wanted, and pass them to the fit.
 - An absolute scratch directory on that host (the pull writes one file there and removes it).
 - The name of the EFIT tree whose measurement block is your reconstruction input, and your EFIT machine description
   `mhdin.dat` (sensor and coil tables, in the order of that EFIT's arrays).
-- Locally: OpenFUSIONToolkit with `h5py` (already a dependency).
+- Locally: OpenFUSIONToolkit with `h5py` (already a dependency). Fetching and the discharge file use only `numpy` and
+  `h5py`; building the tables uses the solver's readers.
 
-The module never asks for a password, never retries and never chooses a host, tree or path for you. By default each
-command is an ordinary `ssh` call with your own ssh configuration (it may open a connection with your keys or agent);
-with `require_existing_connection=True` and `control_path` it only uses a master connection you opened yourself and
-fails at once when that connection is closed.
+### Connection
+The module never logs in. It uses only an ssh connection you opened yourself, so no call can make a failed or new
+login attempt (facilities that count failed logins can block your address). Open one connection first, with
+connection sharing in your ssh configuration, for example in `~/.ssh/config`:
+```
+Host <alias>
+    HostName <login host>
+    User <user>
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 4h
+```
+then run `ssh <alias>` yourself, log in, and leave it (or exit: `ControlPersist` keeps the connection). Pass the same
+socket path to the module as `control_path` (with `%r`, `%h`, `%p` expanded, for example
+`~/.ssh/cm-<user>@<login host>:22`). Before every remote command the module checks that socket (`ssh -O check`), and
+every remote command runs with `ControlMaster=no`, `ProxyCommand=false` and `BatchMode=yes`: when the connection is
+closed the fetch stops at once with `the ssh connection you opened is not open ... open it first`; open it again
+yourself and call again. Nothing is retried and no other mode or host is tried. `allow_new_login=True` is the only
+way to let ssh connect and authenticate on its own; it is never chosen for you.
 
 ### The one call
 ```python
 from OpenFUSIONToolkit.machines import d3d
 
-conn = d3d.Connection(host='user@login-host', server='<data server>', scratch_dir='/scratch/<user>/oft',
+conn = d3d.Connection(host='<alias>', server='<data server>', scratch_dir='/scratch/<user>/oft',
+                      control_path='~/.ssh/cm-<user>@<login host>:22',
                       setup=[['module', 'load', '<module with MDSplus>']])
 report = d3d.fetch_discharge(147131, 'd147131.h5', conn, efit_tree='<EFIT tree>', device='mhdin.dat')
 print(d3d.describe_shot_file('d147131.h5'))
 ```
-Only the EFIT run's magnetic measurements are fetched by default. Add what you need with the options below; calling
-again on the same file fetches only what it does not hold yet (for example `mse=True` later adds MSE and refetches
-nothing else). `dry_run=True` returns every command that would run and runs none. `times=[...]` reports whether each
-fetched item covers those slice times.
+Only the EFIT run's magnetic
+measurements are fetched by default. Add what you need with the options below; calling again on the same file fetches
+only what it does not hold yet (for example `mse=True` later adds MSE and refetches nothing else). Each call issues
+one remote pull and one copy back for everything it fetches (each after the socket check), plus one copy per k-file;
+a call that finds everything in the file issues no remote command. `dry_run=True` returns the connection mode and
+every command that would run, and runs none. `times=[...]` reports whether each fetched item covers those slice
+times.
 
 | Option | Item | Default | What is fetched |
 |--------|------|---------|-----------------|
@@ -416,21 +436,31 @@ fetched item covers those slice times.
 | `transport_tree` | `transport_code` | off | stored fast-ion pressure and driven current |
 | `extra=[(tree, expression)]` | `extra` | none | any further node |
 
-An optional item the server cannot deliver is recorded as `not available` with the server's reason, and the fetch
-goes on. A missing node of the required `magnetics` item raises `d3d.FetchError` naming the node, after storing what
-was fetched.
+What a node of an EFIT item must be, decided by what a fit needs, not by what a complete tree would hold:
+
+| Item | Required | Optional (recorded as `not available` when the tree has none) |
+|------|----------|---------------------------------------------------------------|
+| `magnetics` | `MTIME`; measured values and fit weights: `SILOPT`, `FWTSI`, `EXPMPI`, `FWTMP2`, `FCCURT`, `FWTFC`, `ECCURT`, `FWTEC`; `PLASMA` | stored uncertainties `SIGSIL`, `SIGMPI`, `SIGFCC`, `SIGECC`, `SIGPASMA`; chi-squared `SAISIL`, `SAIMPI`, `CHIFCC`, `CHIECC`, `CHIPASMA`; computed signals `CSILOP`, `CMPR2`, `CCBRSP`, `CECURR`, `CPASMA`; the Ip weight `FWTPASMA`; `PSIREF`; the diamagnetic group; `BCENTR`, `RZERO`, `GTIME` |
+| `mse` | `TANGAM`, `FWTGAM`, `RRGAM`, `ZZGAM`, `A1GAM` .. `A4GAM` | `SIGGAM`, `CMGAM`, `CHIGAM`, `A5GAM` .. `A7GAM` (absent ones are taken as 0, and recorded) |
+
+An optional node or item the server cannot deliver is recorded as `not available` with the server's reason, and the
+fetch goes on. A missing required node of the `magnetics` item raises `d3d.FetchError` naming the node, after storing
+what was fetched.
 
 ### What the discharge file contains
 One HDF5 file per discharge. Every fetched node is a group with `data` (and `dim0`, `dim1` when the server gives
 them) and the attributes `tree`, `expression` (the exact node), `item`, `status`, `reason`, `units` (as the server
-states them), `reader_units` (what the module's readers take the values to be) and `request`. Values are stored as
-the server returned them: no unit, sign or time conversion happens when the file is written.
+states them; often empty), `reader_units` (what the module's readers take the values to be), `request` and
+`data_sha256`. Values are stored as the server returned them: no unit, sign or time conversion happens when the file
+is written. Every read checks each node against its checksum and refuses a node changed after it was written. Every
+change is made on a copy that replaces the file only when complete, so a fetch that stops never leaves a damaged file
+(a leftover `<file>.writing-<n>` from a stopped process can be deleted).
 
 | Path | Holds |
 |------|-------|
 | `/meta` | discharge, creation time, code version, conventions; per item and source the status (`fetched`, `not available`, `failed`, `not fetched`; an item never asked for is absent) with the reason and the missing nodes |
 | `/meta/requests/NNN` | the exact request of each call: options, node lists, commands, outcome |
-| `/device` | the machine description used (sensor and coil tables, file name and SHA-256) |
+| `/device` | the machine description used: your `mhdin.dat` as stored bytes (read when the tables are built), or the tables of a `Device`; file name and SHA-256 |
 | `/efit/<tree>/measurements/<NODE>` | the EFIT run's measurement block (`SILOPT`, `EXPMPI`, `FCCURT`, `ECCURT`, `PLASMA`, ...) |
 | `/efit/<tree>/geqdsk/<NODE>` | `BCENTR`, `RZERO`, `GTIME` |
 | `/efit/<tree>/mse/<NODE>` | MSE arrays and geometry |
@@ -448,11 +478,29 @@ the server returned them: no unit, sign or time conversion happens when the file
 of fit; a time that is not stored is refused with the nearest stored times. The EFIT run's stored arrays do not state
 the averaging window or the storage form of the loop fluxes, so both are stated (`time_window`, `flux_storage`, and
 `flux_reference` for relative storage); with `kfile=True` the stored k-file at `t` is read instead and states them
-itself. MSE is never included unless the kind of fit asks for it.
+itself. MSE is never included unless the kind of fit asks for it. Units the server did not state (often all of
+them, `MTIME` included) are read in the documented reader units, and this is recorded in `meta["assumptions"]`.
+
+#### Where uncertainties come from
+No uncertainty is ever assumed; `meta["uncertainty_source"]` records the one used.
+- **Stored by the EFIT run**: from the stored arrays, every group of the fit needs its stored uncertainty
+  (`SIGSIL`, `SIGMPI`, `SIGFCC` and `SIGECC`, `SIGPASMA`, `SIGDIA`, `SIGGAM`) and fit weight. Many EFIT trees hold no
+  stored uncertainty for the magnetics; then the call is refused with the options below. It is also refused for a
+  group whose stored weight times its stored uncertainty is 1 on every weighted channel: such a run stored its
+  weights already divided by the uncertainty, and reading both would count the uncertainty twice.
+- **A rule-based model on the run's k-file**: fetch the k-file at `t` (`kfiles=[...]`, or `d3d.add_kfile`) and call
+  `slice_tables(..., kfile=True, sigma_model=...)` naming the model: `'efit_kersil'` (with
+  `kersil_reference='source'` or `'siref'`; `ERRSIL`, `SICONT`, `ERSIL8` from the k-file, or
+  `efit_constants=d3d.EFIT_DEFAULTS`) or `'efit_vbit'` (`SERROR`, `VBIT` from the k-file, or `serror=`, `vbit=`), with
+  the k-file's digitizer bits (or `allow_missing_bits=True` to take a zero floor explicitly). `sigma_model` has no
+  default here.
+- No rule-based model reads the stored arrays: they hold no digitizer bits, `SERROR`, `VBIT`, `KERSIL` or reference
+  flux.
 
 Magnetics only (flux loops, probes, coil currents, Ip, and the diamagnetic flux when fetched):
 ```python
-st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics', time_window=0.02, flux_storage='absolute')
+st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics', kfile=True, sigma_model='efit_kersil',
+                      kersil_reference='source')     # or stored arrays: time_window=0.02, flux_storage='absolute'
 coil_index = {k: v['id'] for k, v in mygs.coil_sets.items()}     # mygs: the TokaMaker object
 cons = d3d.to_constraints(st, coil_index)        # the solver's reconstruction constraints
 ```
@@ -482,15 +530,23 @@ between the Thomson points and the fitted profiles.
 ### Common failures
 | Message | Meaning and what to do |
 |---------|------------------------|
-| `fetch step 'check_master' failed ... master connection is not open` | `require_existing_connection=True` and your master connection is closed: open it yourself, then call again |
-| `fetch step 'pull' failed (return code 255)` | ssh could not connect, or the connection dropped: check `ssh <host>` yourself; what was stored is kept, call again |
+| `Connection: no control_path ...` | the fetch only uses a connection you opened: open one and pass its socket (see Connection) |
+| `fetch step 'check_master' failed ... the ssh connection you opened is not open` | your connection is closed (or the socket path is wrong): open it again yourself, then call again |
+| `fetch step 'pull' failed (return code 255)` | the connection dropped during the pull: open it again; what was stored is kept, call again |
 | `fetch step 'pull' failed (return code 1) -- ...` | the pull itself failed on the login host (Python or MDSplus not found, data server unreachable): check `setup`, `python`, `server` |
 | `... timed out after N s` | a command ran longer than its timeout (`Connection.timeout_s` for the pull) |
-| `required item 'magnetics' ... is not available from tree ...` | the EFIT tree has no run for this discharge, or the name is wrong; the message names a missing node and the server's error |
+| `required item 'magnetics' ... is not available from tree ...` | the EFIT tree has no run for this discharge, or the name is wrong; the message names a missing required node and the server's error |
+| `TreeNODATA` / `TreeNNF` on optional nodes in `describe_shot_file` | normal: the tree holds no stored uncertainty, chi-squared value, `PSIREF`, `A7GAM`, ...; recorded, not an error |
+| `holds no stored uncertainty or fit weight for the groups of this fit` | the EFIT run stored none: use its k-file with a named `sigma_model` (Where uncertainties come from) |
+| `the stored fit weight times the stored uncertainty is 1` | the run stored its weights divided by the uncertainty: use the k-file route |
+| `kfile=True: name the uncertainty model with sigma_model=...` | the k-file route has no default model: name one |
 | `holds discharge A, not B` | the file belongs to another discharge: one file per discharge |
+| `... do not match the checksum written with them` | the file was changed after it was written: fetch the node again (`refetch=True`) or restore the file |
+| `has format version 1` | the file was written by an earlier version: fetch into a new file |
 | `t = ... is not a stored EFIT (MTIME) time` | choose one of the stored times listed |
 | `MSE is not in the discharge file` | fetch it with `mse=True` (only that is fetched) |
 | `the EFIT run's stored arrays do not state ...` | pass `time_window` and `flux_storage` (or use `kfile=True`) |
+| `EFIT arrays: PSIREF absent` | `flux_storage='relative'` needs the reference flux, which the tree may not hold: use the k-file route, or state `'absolute'` only if it is |
 | `... the time axis cannot be decided` | an array whose two axes both have the length of the time base: refused rather than guessed |
 
 ## Known limits
