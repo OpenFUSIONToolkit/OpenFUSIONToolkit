@@ -267,6 +267,62 @@ result.record                      # every setting, default and diagnostic in ef
   the probe correction has its own threshold, `CurrentModelSettings.probe_tol_sigma` (in probe sigmas; the same
   default value as `pass_tol`). `result.record['settings']` holds the fit settings as the caller passed them.
 
+### From a g-file and measured data to a fit
+A prior equilibrium (a g-file, for example the facility's own reconstruction of the slice) gives the anchor
+outline, the starting flux, the starting current and the geometry a beam model needs; the measured data give the
+measurement set and the kinetic profiles. Every step is a public call (`measurements`, `kinetics` and `recon` as
+in the block above, as the example notebook builds them for its synthetic slice; `beams`, `ions`, the profiles on
+`G.rho`, the slice time `t` and `e_r_on_chords` are the caller's):
+
+```python
+import numpy as np
+from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
+from OpenFUSIONToolkit.TokaMaker.kinetic.gfile_geometry import gfile_geometry
+from OpenFUSIONToolkit.TokaMaker.kinetic.forward import psi_on_nodes
+from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_er_correction
+from OpenFUSIONToolkit.TokaMaker.sources import FluxSurfaceField, SimpleBeamModel, to_source_profiles
+
+eq = GEQDSKEquilibrium('g_prior', cocos=1)            # TokaMaker's own reader; state the file's COCOS
+geo = gfile_geometry(eq)                              # surfaces traced on the bicubic flux map
+G = geo.geometry                                      # rho, dV/drho, trapped fraction, <R>, <1/R> on rho_tor_norm
+
+# MSE: remove the electric-field terms with E_R on the chords (its source is the caller's)
+mse = measurements.groups['mse']
+pts = (mse.geometry['r'], mse.geometry['z'])
+mse.measured = mse_er_correction(mse.measured, mse.geometry['coefficients'], geo.field(*pts), e_r_on_chords,
+                                 quantity=mse.meta.get('quantity', 'polarisation_angle'))
+mse.meta['er_corrected'] = True
+
+# beams on the prior equilibrium's geometry (kinetic profiles evaluated on G.rho by the caller)
+field = FluxSurfaceField(*geo.field_surfaces(), geo.b_of_rz)
+beam = SimpleBeamModel(beams, smoothing_width=0.05, compute_nbcd=True).compute(
+    G.rho, time=t, ne=ne, te_ev=te, ions=ions, zeff=zeff, ft=G.trapped_fraction, B0=G.B0, R0=G.R0,
+    dvol_drho=G.dvol_drho, rho_of_rz=geo.rho_of_rz, field=field)
+sources = to_source_profiles(beam, acknowledge='built-in driven current used for this fit')
+
+# starting state: the prior flux on the solver's nodes and the prior <j_phi> with the kinetic pressure
+x = np.linspace(0.0, 1.0, 129)
+start = lambda nodes: psi_on_nodes(nodes, eq.R_grid, eq.Z_grid, eq.psi_RZ, -np.sign(eq.psi_boundary - eq.psi_axis))
+init = (x, geo.jphi(x), kinetics.thermal_pressure_at(psi_n=x, rho=geo.rho_of_psi_n(x)))
+data = kinetic_slice_data(measurements, kinetics, sources, np.column_stack((eq.boundary_R, eq.boundary_Z)),
+                          eq.R_center * eq.B_center, start=start, initial_profiles=init)
+result = recon.run(data, measurements.time, mode='slice')
+```
+
+- `gfile_geometry` normalizes rho to the toroidal flux inside the file's boundary (traced to
+  \f$ \psi_N = 0.999 \f$, the rest extrapolated and recorded); `geo.jphi` is the plain \f$ \langle j_\phi
+  \rangle = p'\langle R \rangle + FF'\langle 1/R \rangle/\mu_0 \f$ of the file in the fit's positive-current frame,
+  the starting current only. `geo.field` takes its signs from the file's COCOS. The resolution arguments and the
+  conventions are in the module's documentation (`kinetic.gfile_geometry`).
+- `mse_er_correction` is exact for the coefficient form: it solves the form for the \f$ B_Z \f$ the chord saw and
+  evaluates it again without the electric field (for chords with only \f$ A_1, A_2, A_5 \f$ this is
+  \f$ \tan\gamma - A_5 E_R/(A_2 B_\phi) \f$). Where \f$ E_R \f$ comes from, and what to do with chords outside the
+  range where it is known, belong to the caller or a machine module.
+- The record holds flags for the reader (`record['flags']`; they steer nothing): an X-point of the fit more than
+  15 mm from its reference X-point, the boundary more than 5 mm from the reference at the outboard midplane, a kept
+  move of the anchor target with a point that jumped (moved more than both the relative cap of the move and 15 mm),
+  and a kept move with a point beyond a solved X-point.
+
 Set the environment variable `GFORTRAN_UNBUFFERED_PRECONNECTED=y` in the shell before Python starts (setting it
 from inside Python has no effect once the Fortran runtime is loaded): the forward model reads the solver's
 per-iteration output (residual history, vertical stability coil current), and without it that output may arrive
