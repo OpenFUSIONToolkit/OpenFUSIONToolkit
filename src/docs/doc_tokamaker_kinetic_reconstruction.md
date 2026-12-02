@@ -444,7 +444,7 @@ What a node of an EFIT item must be, decided by what a fit needs, not by what a 
 
 | Item | Required | Optional (recorded as `not available` when the tree has none) |
 |------|----------|---------------------------------------------------------------|
-| `magnetics` | `MTIME`; measured values and fit weights: `SILOPT`, `FWTSI`, `EXPMPI`, `FWTMP2`, `FCCURT`, `FWTFC`, `ECCURT`, `FWTEC`; `PLASMA` | stored uncertainties `SIGSIL`, `SIGMPI`, `SIGFCC`, `SIGECC`, `SIGPASMA`; chi-squared `SAISIL`, `SAIMPI`, `CHIFCC`, `CHIECC`, `CHIPASMA`; computed signals `CSILOP`, `CMPR2`, `CCBRSP`, `CECURR`, `CPASMA`; the Ip weight `FWTPASMA`; `PSIREF`; the diamagnetic group; `BCENTR`, `RZERO`, `GTIME` |
+| `magnetics` | `MTIME`; measured values and fit weights: `SILOPT`, `FWTSI`, `EXPMPI`, `FWTMP2`, `FCCURT`, `FWTFC`, `ECCURT`, `FWTEC`; `PLASMA` | stored uncertainties `SIGSIL`, `SIGMPI`, `SIGFCC`, `SIGECC`, `SIGPASMA`; chi-squared `SAISIL`, `SAIMPI`, `CHIFCC`, `CHIECC`, `CHIPASMA`; computed signals `CSILOP`, `CMPR2`, `CCBRSP`, `CECURR`, `CPASMA`; the Ip weight `FWTPASMA`; the diamagnetic group; `BCENTR`, `RZERO`, `GTIME`; the reference flux `PSIREF` with its time base `ATIME`, from the run's a-file results |
 | `mse` | `TANGAM`, `FWTGAM`, `RRGAM`, `ZZGAM`, `A1GAM` .. `A4GAM` | `SIGGAM`, `CMGAM`, `CHIGAM`, `A5GAM` .. `A7GAM` (absent ones are taken as 0, and recorded) |
 | `equilibrium` | `R`, `Z`, `PSIRZ`, `RMAXIS`, `ZMAXIS`, `SSIMAG`, `SSIBRY`, `CPASMA`, `FPOL`, `PRES`, `FFPRIM`, `PPRIME`, `QPSI`, `NBBBS`, `RBBBS`, `ZBBBS` | `XLIM`, `YLIM` |
 
@@ -588,7 +588,8 @@ g-file written with TokaMaker's writer, its boundary, its g-file geometry (`eq['
 geometry as in "From a g-file and measured data to a fit"), the starting flux as a callable of the solver's nodes
 (`eq['start']`) and the starting current (`eq['jphi']`) (`ki['equilibrium']`), the discharge's directions and the
 signed `F0` (`ki['F0']`). A part asked for that cannot be built raises; nothing is skipped silently. Profile units:
-an empty or unknown stored unit is refused unless stated (`profiles=dict(..., units={'ITEMPFIT': 'keV'})`).
+an empty or unknown stored unit is refused unless stated (`profiles=dict(..., units={'ITEMPFIT': 'keV'})`; a time
+dimension stored with no unit: `time_axis=(1, 'ms')`).
 What stays yours: the beam-line geometry and energy fractions (not in the beam nodes), the power below which a beam
 counts as off, the Z_eff rule's thresholds and candidates, the ion-temperature coverage points, the fast-ion density,
 the profile coordinate, the beam deposition model (`TokaMaker.sources`, on `eq['geometry']`; `sources` and the
@@ -615,6 +616,7 @@ between the Thomson points and the fitted profiles.
 | `coil turns of the description and of the mesh differ` | use a description with the mesh's turns, or state `coil_turn_conversion='per_mesh_turn'` |
 | `pass mesh_coil_turns=...` | the coil currents are checked against the solver mesh's coil turns: pass them |
 | `stored unit '' is empty` | state the unit of that node (`units={node: unit}`) |
+| `profile fit ...: no time base` | the profile fits' time dimension has no stored unit: state it (`time_axis=(dimension, unit)`, e.g. `(1, 'ms')`) |
 | `kfile=True: name the uncertainty model with sigma_model=...` | the k-file route has no default model: name one |
 | `holds discharge A, not B` | the file belongs to another discharge: one file per discharge |
 | `... do not match the checksum written with them` | the file was changed after it was written: fetch the node again (`refetch=True`) or restore the file |
@@ -623,6 +625,7 @@ between the Thomson points and the fitted profiles.
 | `MSE is not in the discharge file` | fetch it with `mse=True` (only that is fetched) |
 | `the EFIT run's stored arrays do not state ...` | pass `time_window` and `flux_storage` (or use `kfile=True`) |
 | `EFIT arrays: PSIREF absent` | `flux_storage='relative'` needs the reference flux, which the tree may not hold: use the k-file route, or state `'absolute'` only if it is |
+| `the EFIT run stores no reference flux PSIREF at this time` | the run wrote no a-file result at this time (its `ATIME` holds fewer times than `MTIME`); the reference flux is matched to the slice time exactly, never interpolated: choose a time it holds, or use the k-file route |
 | `... the time axis cannot be decided` | an array whose two axes both have the length of the time base: refused rather than guessed |
 
 ## Known limits
