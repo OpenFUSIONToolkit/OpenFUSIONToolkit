@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 
+import h5py  # noqa: F401  (imported before the process guard below: its first import queries the platform)
 import numpy as np
 import pytest
 
@@ -602,11 +603,12 @@ def test_stored_weights_are_read_folded_and_checked(tmp_path, device):
 
 
 def test_fetch_and_file_need_no_compiled_library(tmp_path, monkeypatch):
+    '''With the compiled library unavailable (its loader modules and the solver package cannot be imported), the
+    real packages import -- the top-level package, the machines package and this module, none of them replaced --
+    and a fetch writes the discharge file; only reading the description into tables needs the solver's reader.'''
     import importlib
     import importlib.abc
     import sys
-    import types
-    root = os.path.dirname(os.path.dirname(os.path.dirname(d3d.__file__)))
     blocked = ("OpenFUSIONToolkit._interface", "OpenFUSIONToolkit._core", "OpenFUSIONToolkit.TokaMaker")
 
     class Unavailable(importlib.abc.MetaPathFinder):
@@ -618,13 +620,13 @@ def test_fetch_and_file_need_no_compiled_library(tmp_path, monkeypatch):
     before = [k for k in sys.modules if k.split(".")[0] == "OpenFUSIONToolkit"]
     for k in before:
         monkeypatch.delitem(sys.modules, k)
-    for name, sub in (("OpenFUSIONToolkit", ""), ("OpenFUSIONToolkit.machines", "machines")):
-        pkg = types.ModuleType(name)
-        pkg.__path__ = [os.path.join(root, sub) if sub else root]
-        monkeypatch.setitem(sys.modules, name, pkg)
     monkeypatch.setattr(sys, "meta_path", [Unavailable()] + sys.meta_path)
     try:
         fresh = importlib.import_module("OpenFUSIONToolkit.machines.d3d")
+        top = sys.modules["OpenFUSIONToolkit"]
+        assert top.__file__.endswith("__init__.py") and sys.modules["OpenFUSIONToolkit.machines"].__file__
+        with pytest.raises(ImportError, match="compiled library unavailable"):
+            top.OFT_env
         mhdin = tmp_path / "mhdin.dat"
         mhdin.write_text(mhdin_text(base.LOOPS, base.PROBES, base.TURNS, base.ECID))
         path = str(tmp_path / "d.h5")
