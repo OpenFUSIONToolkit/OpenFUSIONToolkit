@@ -3,7 +3,10 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-# Writers of synthetic EFIT namelist files (machine description and k-file) for the machine-module tests.
+# Writers of synthetic EFIT namelist files (machine description and k-file) and a fake login host for the
+# machine-module tests.
+import os
+
 import numpy as np
 
 
@@ -39,3 +42,115 @@ def mhdin_text(loops, probes, turns, ecid, per_line=3, n_avg=25):
 def kfile_text(in1, ins=None, per_line=4):
     '''A k-file: group ``IN1`` then ``INS``'''
     return block("IN1", in1, per_line) + (block("INS", ins, 2) if ins else "")
+
+
+# ------------------------------------------------------------------------------------------------ fake login host
+class _Value:
+    def __init__(self, v):
+        self._v = v
+
+    def data(self):
+        return self._v
+
+
+class FakeMDSplus:
+    '''A stand-in for the ``MDSplus`` module of the login host: ``nodes`` maps an exact node expression to
+    ``{"data", "dims": [dim0, dim1], "units", "dim_units": [..]}``; an expression not in ``nodes`` raises as a
+    missing node does; a tree in ``bad_trees`` cannot be opened.'''
+
+    def __init__(self, nodes, bad_trees=()):
+        self.nodes, self.bad_trees, self.queries = nodes, set(bad_trees), []
+        fake = self
+
+        class Connection:
+            def __init__(self, server):
+                fake.server = server
+
+            def openTree(self, tree, discharge):
+                if tree in fake.bad_trees:
+                    raise RuntimeError(f"TreeFOPENR: tree {tree} discharge {discharge}")
+
+            def closeTree(self, tree, discharge):
+                pass
+
+            def get(self, q):
+                fake.queries.append(q)
+                return _Value(fake.query(q))
+
+        self.Connection = Connection
+
+    def node(self, expr):
+        if expr not in self.nodes:
+            raise KeyError(f"TreeNNF: node not found {expr}")
+        return self.nodes[expr]
+
+    def query(self, q):
+        for head, field in (("units_of(dim_of(", "dim_units"), ("dim_of(", "dims")):
+            if q.startswith(head):
+                expr, ax = q[len(head):].rstrip(")").rsplit(",", 1)
+                vals = self.node(expr).get(field) or []
+                if int(ax) >= len(vals) or vals[int(ax)] is None:
+                    raise IndexError("no such dimension")
+                return vals[int(ax)]
+        if q.startswith("units_of("):
+            return self.node(q[len("units_of("):-1]).get("units", "")
+        return self.node(q)["data"]
+
+
+class FakeLoginHost:
+    '''An ``execute`` for ``run_fetch`` that plays the login host on the local file system: the pull runs the real
+    remote script with :class:`FakeMDSplus`; ``cat`` copies a local file (``files`` maps remote paths to text for
+    k-files); ``rm -f`` removes it.  ``fail`` = ``{(step number, ...): return code}``; ``timeout_at``: step numbers
+    that time out.  ``calls`` records ``(step kind, argv)``.'''
+
+    def __init__(self, mds, files=None, fail=None, timeout_at=()):
+        self.mds, self.files, self.fail, self.timeout_at = mds, dict(files or {}), dict(fail or {}), set(timeout_at)
+        self.calls, self.pulled_specs = [], []
+
+    def __call__(self, argv, timeout, stdout=None):
+        import json
+        import shlex
+        import subprocess
+        import sys
+        n = len(self.calls) + 1
+        cmd = argv[-1]
+        kind = "check" if "-O" in argv else ("pull" if cmd.startswith("bash ") else shlex.split(cmd)[0])
+        self.calls.append((kind, list(argv)))
+        if n in self.timeout_at:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if n in self.fail:
+            return self.fail[n]
+        if kind == "pull":
+            words = shlex.split(shlex.split(cmd)[3])
+            i = words.index("-c")
+            script, server, spec, out_file, discharge = words[i + 1:i + 6]
+            self.pulled_specs.append(json.loads(spec))
+            os.makedirs(os.path.dirname(out_file), exist_ok=True)
+            saved_argv, saved_mod = sys.argv, sys.modules.get("MDSplus")
+            sys.argv, sys.modules["MDSplus"] = ["-c", server, spec, out_file, discharge], self.mds
+            try:
+                exec(compile(script, "<remote pull>", "exec"), {"__name__": "__main__"})
+            finally:
+                sys.argv = saved_argv
+                if saved_mod is None:
+                    del sys.modules["MDSplus"]
+                else:
+                    sys.modules["MDSplus"] = saved_mod
+            return 0
+        if kind == "cat":
+            src = shlex.split(cmd)[2]
+            if src in self.files:
+                with open(stdout, "w") as fh:
+                    fh.write(self.files[src])
+                return 0
+            if not os.path.isfile(src):
+                return 1
+            with open(src, "rb") as fi, open(stdout, "wb") as fo:
+                fo.write(fi.read())
+            return 0
+        if kind == "rm":
+            p = shlex.split(cmd)[3]
+            if os.path.isfile(p):
+                os.remove(p)
+            return 0
+        return 0
