@@ -86,7 +86,13 @@ converted to the plain surface average \f$ \langle j_\phi \rangle \f$ by the Gra
 - Driven current and fast-ion pressure: supplied as arrays (`kinetic.current_model.SourceProfiles`); this package
   never computes them.
 - Corrections: Gaussians \f$ g_k \f$ in \f$ \rho_{tor,norm} \f$ (centers 0.2, 0.5, 0.8 by default) with amplitudes
-  \f$ a_k \f$ in fractions of \f$ I_p \f$, a model-discrepancy term with a prior width of 0.02. By default
+  \f$ a_k \f$ in fractions of \f$ I_p \f$, a model-discrepancy term with a prior width of 0.02. Every result
+  records the amplitudes' prior chi-squared \f$ \sum_k (a_k / \sigma_k)^2 \f$, the largest \f$ |a_k| / \sigma_k \f$
+  and a diagnostic flag when the chi-squared exceeds `CurrentModelSettings.corr_prior_flag_level` (default 50,
+  provisional) in `record["correction_core_effect"]["prior_flag"]`: corrections far outside their priors mean the
+  model does not represent the measured current profile (for example one that has not yet relaxed early in a
+  discharge). The flag steers nothing and is not an acceptance criterion.
+  By default
   (`CurrentModelSettings.corr_inner_shape='shelf_positive'`) the innermost correction keeps the plain Gaussian for a
   zero or negative amplitude, and for a positive amplitude is held at its peak value from its center in to the axis
   (a flat inner side), blended in smoothly over the amplitudes 0 to `corr_inner_shape_blend` (default 0.02): a
@@ -485,6 +491,20 @@ the averaging window or the storage form of the loop fluxes, so both are stated 
 `flux_reference` for relative storage); with `kfile=True` the stored k-file at `t` is read instead and states them
 itself. MSE is never included unless the kind of fit asks for it. Units the server did not state (often all of
 them, `MTIME` included) are read in the documented reader units, and this is recorded in `meta["assumptions"]`.
+
+#### The flux loops' common offset
+With relative storage the loops are measured against a reference loop, so their common offset has to be modeled.
+`slice_tables(..., flux_offset=...)` states the model on the stored-array route (`d3d.FLUX_OFFSET_MODELS`):
+- `"reference"` (default): the loops are scored relative to the reference loop (`flux_reference`); its measured
+  flux `PSIREF` fixes the offset, with no freedom.
+- `"fitted"`: the loops are scored absolutely plus ONE additive offset `c`, common to all loops and fitted in closed
+  form in the score, with one prior row `(c - c0) / s0` on it: `c0 = -absolute_offset` is the measured reference
+  flux expressed as an offset, and `s0` is the reference loop's own uncertainty (`1 / FWTSI` of that loop). This is
+  the model of an EFIT run that fits its reference flux. The prior row counts as one datum and the offset as one
+  parameter in the degrees of freedom (`chi2["n_data_flux_offset_prior"]`, `chi2["n_params_flux_offset"]`); when
+  the reference loop is not valid the prior row is absent and the offset is fitted to the loops alone. The forward
+  solve's loop targets (`measured + absolute_offset`) are the same in both models. Only with
+  `flux_storage='relative'`; `to_constraints` refuses such tables (the solver's constraints cannot fit an offset).
 
 #### Where uncertainties come from
 No uncertainty is ever assumed; `meta["uncertainty_source"]` records the one used for every group.
