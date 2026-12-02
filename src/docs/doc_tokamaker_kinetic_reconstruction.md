@@ -60,6 +60,16 @@ These are the fit's groups (`FitSettings.fit_groups`); the fit scores and record
 set (Thomson scattering, diamagnetic flux) are neither fitted nor scored by the fit; `kinetic.score.score` scores
 them on any solved equilibrium.
 
+How held coils are counted. A coil with the role `'held'` (for example the E-coils with `e_coil_role="held"`) is
+fixed at its measured current in the solve, so it is not a data row of the fit: it is not in `chi2["n_data"]`, not
+in the coil rows of the inner degrees of freedom (`chi2["inner_dof_record"]["n_rows"]["fitted_coil"]`), not in
+`chi2["dof"]` (= `n_data` - `n_params` - `inner_dof` - `dof_anchor_boundary`) and not in
+`chi2["fit_groups"]["pf_current"]`, which sums the fitted coils only. The descriptive all-channels table
+`chi2["scored_all"]` does include held coils: its `pf_current` and `total` entries count them, with residuals near
+zero by construction, and `chi2["scored_all_dof"]["n_channels"]` counts them as channels. For example, with 40 flux
+loops, 67 probes, 18 fitted F-coils, 6 held E-coils, the plasma current and 15 MSE chords, `n_data` is 141 and
+`scored_all["total"]["n"]` is 147. `record["coil_residuals"]` lists held and fitted coils (`coils_counted`).
+
 The free-boundary solve of each pass ("anchored forward solve", `kinetic.forward.ForwardModel`) takes the model's
 \f$ \langle j_\phi \rangle \f$ and pressure as TokaMaker `jphi-linterp` and `linterp` profiles and fits the coil
 currents in the same solve to the flux loops, probes and coil measurements, plus isoflux rows on a supplied
@@ -83,8 +93,12 @@ converted to the plain surface average \f$ \langle j_\phi \rangle \f$ by the Gra
   axis falls below the floor, the resistivity in a central region is flattened until \f$ q \ge 1 \f$). What the
   floor did is recorded.
 - Bootstrap current: Redl 2021, evaluated by TokaMaker's own bootstrap evaluation, multiplier \f$ s_{bs} \f$.
-- Driven current and fast-ion pressure: supplied as arrays (`kinetic.current_model.SourceProfiles`); this package
-  never computes them.
+- Driven current and fast-ion pressure: the fit takes them as arrays (`kinetic.current_model.SourceProfiles`) and
+  does not compute them itself. They come from a transport code or from the built-in neutral-beam model of
+  `TokaMaker.sources` (`SimpleBeamModel`; beam-driven current with `compute_nbcd=True`). That model flags its
+  driven current as not validated: `sources.to_source_profiles` passes a flagged driven current only with a stated
+  reason (`acknowledge=...`, otherwise it raises), and the flag and the reason travel with the arrays
+  (`SourceProfiles.convention["not_validated_acknowledged"]` and `["acknowledgement"]`).
 - Corrections: Gaussians \f$ g_k \f$ in \f$ \rho_{tor,norm} \f$ (centers 0.2, 0.5, 0.8 by default) with amplitudes
   \f$ a_k \f$ in fractions of \f$ I_p \f$, a model-discrepancy term with a prior width of 0.02. Every result
   records the amplitudes' prior chi-squared \f$ \sum_k (a_k / \sigma_k)^2 \f$, the largest \f$ |a_k| / \sigma_k \f$
@@ -358,6 +372,17 @@ result = recon.run(data, measurements.time, mode='slice')
   15 mm from its reference X-point, the boundary more than 5 mm from the reference at the outboard midplane, a kept
   move of the anchor target with a point that jumped (moved more than both the relative cap of the move and 15 mm),
   and a kept move with a point beyond a solved X-point.
+- The safety factor at the magnetic axis (`record['q_axis']`, a record that steers nothing). The statistic `q_0`
+  of `record['q']` and of the solver's statistics is \f$ q \f$ at \f$ \hat{\psi} = 0.02 \f$ (the solver's
+  definition), not an axis value. `q_axis['q0']` is the closed form
+  \f$ q_0 = |F_0| / (R_0 \sqrt{\psi_{RR}\psi_{ZZ} - \psi_{RZ}^2}) \f$ at the axis, with the second derivatives of
+  \f$ \psi \f$ from a least-squares quadratic fit on the 48 solver nodes nearest the axis (with elements of order 2
+  the second derivatives are constant on each element, so a patch of elements is needed); `patch_sensitivity`
+  repeats it with 24 and 96 nodes. `cross_check` extrapolates the traced \f$ q \f$ on
+  \f$ \hat{\psi} = 0.01 \ldots 0.03 \f$ linearly to the axis and states the difference. `profile` gives
+  \f$ q \f$ on \f$ \hat{\psi} = 0 \f$ (the closed form) and 100 points from 0.01 to 0.995 (traced; the outer limit
+  is fixed, a failed trace is NaN). On a Solov'ev equilibrium with known \f$ q_0 \f$ the closed form is within
+  0.1-0.4 % on the test meshes.
 
 Set the environment variable `GFORTRAN_UNBUFFERED_PRECONNECTED=y` in the shell before Python starts (setting it
 from inside Python has no effect once the Fortran runtime is loaded): the forward model reads the solver's
