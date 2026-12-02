@@ -7,7 +7,8 @@
 
 The modules take arrays and device data from the caller; nothing device-specific is defined here.
 They import only numpy, scipy and the standard library, except ``bootstrap``, which calls the solver's own
-bootstrap evaluation (``TokaMaker.eval_bootstrap``) on a ``TokaMaker`` object passed in by the caller.
+bootstrap evaluation (``TokaMaker.eval_bootstrap``) on a ``TokaMaker`` object passed in by the caller, and
+``gfile_geometry``, which reads g-files with TokaMaker's own reader (``TokaMaker.eqdsk``).
 
 @authors Daniel Burgess
 @date November 2026
