@@ -6,7 +6,6 @@
 # TokaMaker tests: machines.d3d (device layer of kinetic reconstruction).  No network and no experimental data:
 # synthetic machine descriptions and k-files written by the tests; fetch commands composed and run only with a fake
 # executor (no host is contacted).  Expected values are computed by hand in the comments.
-import inspect
 import json
 import os
 import re
@@ -63,7 +62,9 @@ KW = dict(efit_constants=d3d.EFIT_DEFAULTS)
 
 # ------------------------------------------------------------------------------------------------ naming rule
 def test_module_source_carries_no_private_names():
-    src = inspect.getsource(d3d)
+    pkg = os.path.dirname(d3d.__file__)
+    src = "".join(open(os.path.join(pkg, f)).read() for f in sorted(os.listdir(pkg)) if f.endswith(".py"))
+    assert "def kfile_tables" in src and "def compose_fetch" in src
     assert not re.search(r"(^|[^0-9.])(1[4-9][0-9]{4}|20[0-9]{4})([^0-9]|$)", src)   # no discharge-like numbers
     assert not re.search(r"[A-Za-z0-9-]+\.(com|edu|gov|org|net)\b", src)              # no host names
     assert not re.search(r"\w@\w", src)                                              # no user@host
