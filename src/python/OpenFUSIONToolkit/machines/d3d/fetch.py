@@ -12,7 +12,7 @@ and the choice of what to fetch, and writes everything fetched into one HDF5 fil
 
 | Item | Option | Default | Nodes |
 |------|--------|---------|-------|
-| ``magnetics`` | ``efit_tree`` (required) | always | the EFIT run's measurement block (:data:`MAGNETICS_NODES`); ``BCENTR``, ``RZERO``, ``GTIME`` |
+| ``magnetics`` | ``efit_tree`` (required) | always | the EFIT run's measurement block (:data:`MAGNETICS_NODES`); ``BCENTR``, ``RZERO``, ``GTIME``; ``PSIREF``, ``ATIME`` (:data:`AEQDSK_NODES`) |
 | ``mse`` | ``mse=True`` | off | the EFIT run's MSE arrays (:data:`MSE_NODES`) |
 | ``equilibrium`` | ``equilibrium=True`` | off | the EFIT run's g-file block (:data:`EQUILIBRIUM_NODES`) |
 | ``kfiles`` | ``kfiles=[remote paths]`` | none | k-files copied from the login host |
@@ -67,14 +67,18 @@ from .tables import EFIT_GROUP_NODES, EFIT_NODE_UNITS, EFIT_REQUIRED_NODES, MSE_
 # =====================================================================================================
 #: EFIT measurement nodes of the ``magnetics`` item.  Required: what a magnetics fit needs, the time base ``MTIME``
 #: and per group the measured values and their fit weights (:data:`.tables.EFIT_REQUIRED_NODES`; coil currents and
-#: Ip included).  Optional: the stored uncertainties, chi-squared values and computed signals, the Ip fit weight,
-#: ``PSIREF`` (needed only for relative loop storage) and the diamagnetic flux.
+#: Ip included).  Optional: the stored uncertainties, chi-squared values and computed signals, the Ip fit weight
+#: and the diamagnetic flux.
 _MAG_GROUPS = ("flux_loop", "bpol_probe", "f_coil", "e_coil", "ip")
 MAGNETICS_NODES = ("MTIME",) + tuple(n for g in _MAG_GROUPS for n in EFIT_REQUIRED_NODES[g])
 MAGNETICS_OPTIONAL_NODES = tuple(n for g in _MAG_GROUPS for n in EFIT_GROUP_NODES[g] if n not in
-                                 EFIT_REQUIRED_NODES[g]) + ("PSIREF",) + EFIT_GROUP_NODES["diamagnetic_flux"]
+                                 EFIT_REQUIRED_NODES[g]) + EFIT_GROUP_NODES["diamagnetic_flux"]
 #: The run's vacuum field and its radius, for the signed ``F0`` (optional; OMAS ``_efit.json`` g-file block).
 GEQDSK_NODES = ("BCENTR", "RZERO", "GTIME")
+#: The measured reference flux of relative loop storage (optional; needed only for it) and its time base.  An EFIT
+#: run stores ``PSIREF`` with its a-file results, on that block's own time base ``ATIME``, which can hold fewer times
+#: than ``MTIME`` (no a-file result for some times).
+AEQDSK_NODES = ("PSIREF", "ATIME")
 #: The rest of the run's g-file block, for :func:`.equilibrium.write_gfile` (the ``equilibrium`` item; OMAS
 #: ``_efit.json``): required are the grids, the flux, the profiles and the boundary; the limiter is optional.
 EQUILIBRIUM_NODES = ("R", "Z", "PSIRZ", "RMAXIS", "ZMAXIS", "SSIMAG", "SSIBRY", "CPASMA", "FPOL", "PRES", "FFPRIM",
@@ -129,7 +133,9 @@ def request_nodes(*, efit_tree, mse=False, equilibrium=False, thomson_tree=None,
            + [Node("magnetics", f"efit/{t}/measurements/{n}", t, meas + n, False, EFIT_NODE_UNITS.get(n))
               for n in MAGNETICS_OPTIONAL_NODES]
            + [Node("magnetics", f"efit/{t}/geqdsk/{n}", t, f"\\{t}::TOP.RESULTS.GEQDSK.{n}", False,
-                   EFIT_NODE_UNITS.get(n)) for n in GEQDSK_NODES]}
+                   EFIT_NODE_UNITS.get(n)) for n in GEQDSK_NODES]
+           + [Node("magnetics", f"efit/{t}/aeqdsk/{n}", t, f"\\{t}::TOP.RESULTS.AEQDSK.{n}", False,
+                   EFIT_NODE_UNITS.get(n)) for n in AEQDSK_NODES]}
     if mse:
         out["mse"] = [Node("mse", f"efit/{t}/mse/{n}", t, meas + n, n in MSE_NODES, EFIT_NODE_UNITS.get(n))
                       for n in MSE_NODES + MSE_OPTIONAL_NODES]

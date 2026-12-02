@@ -82,11 +82,13 @@ def test_request_nodes_trees_are_arguments():
     spec = [(n.tree, n.expression) for ns in nodes.values() for n in ns]
     assert {t for t, _ in spec} == {"MYEFIT", "MYPROF", "MYTC", "MYNB"}
     assert ("MYEFIT", "\\MYEFIT::TOP.MEASUREMENTS.SILOPT") in spec
-    assert ("MYEFIT", "\\MYEFIT::TOP.MEASUREMENTS.PSIREF") in spec
+    # the reference flux is asked for where an EFIT run stores it: with the a-file results, on their time base ATIME
+    assert ("MYEFIT", "\\MYEFIT::TOP.RESULTS.AEQDSK.PSIREF") in spec and ("MYEFIT", "\\MYEFIT::TOP.RESULTS.AEQDSK.ATIME") in spec
+    assert ("MYEFIT", "\\MYEFIT::TOP.MEASUREMENTS.PSIREF") not in spec
     assert ("MYPROF", "\\TOP.PROFILES.EDENSFIT") in spec and ("MYTC", "\\MYTC::TOP.HCD:J_CD") in spec
     assert ("MYNB", "\\MYNB::TOP.NB30L.PINJ_30L") in spec and ("MYNB", "\\MYNB::TOP.NB33R.GAS") in spec
-    # magnetics: MTIME, PSIREF and 6 groups of 5 EFIT nodes (MSE only on request), the run's BCENTR, RZERO, GTIME
-    assert len(spec) == 2 + 6 * 5 + 3 + 5 + 4 + 4 * 8
+    # magnetics: MTIME and 6 groups of 5 EFIT nodes (MSE only on request), the run's BCENTR, RZERO, GTIME, PSIREF, ATIME
+    assert len(spec) == 1 + 6 * 5 + 3 + 2 + 5 + 4 + 4 * 8
     assert len(d3d.request_nodes(efit_tree="E", mse=True)["mse"]) == 5 + 9
     with pytest.raises(ValueError, match="control character"):
         d3d.request_nodes(efit_tree="E", extra=[("A\t", "x")])

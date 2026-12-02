@@ -18,6 +18,7 @@ import pytest
 import test_TokaMaker_machines_d3d as base
 from d3d_testing import FakeLoginHost, FakeMDSplus, kfile_text, mhdin_text
 from OpenFUSIONToolkit.machines import d3d
+from OpenFUSIONToolkit.machines.d3d import fetch as d3d_fetch
 
 TREE, MT = "MYEFIT", np.array([2480.0, 2490.0, 2500.0, 2510.0, 2520.0])    # 5 EFIT times [ms]
 MEASURED = {"SILOPT", "EXPMPI", "FCCURT", "ECCURT", "PLASMA", "DIAMAG", "TANGAM"}
@@ -52,16 +53,21 @@ def arrays_at(k):
     return a
 
 
-def efit_server(tree=TREE, mtime_units="ms", drop=()):
-    '''Synthetic EFIT nodes: per-time arrays as (time, channel), per-time scalars as (time,), MTIME (time,)'''
+def efit_server(tree=TREE, mtime_units="ms", drop=(), a_times=None):
+    '''Synthetic EFIT nodes: per-time arrays as (time, channel), per-time scalars as (time,), MTIME (time,); the
+    reference flux PSIREF with the a-file results, on their time base ATIME: the indices ``a_times`` of MTIME (all)'''
     rows = [arrays_at(k) for k in range(MT.size)]
     out = {}
     for key in rows[0]:
-        if key in drop:
+        if key in drop or key == "PSIREF":
             continue
         stack = np.array([r[key] for r in rows])
         data = stack[:, 0] if (key in PER_TIME or key == "MTIME") else stack
         out[f"\\{tree}::TOP.MEASUREMENTS.{key}"] = {"data": data, "units": mtime_units if key == "MTIME" else ""}
+    ka = list(range(MT.size)) if a_times is None else list(a_times)
+    a = f"\\{tree}::TOP.RESULTS.AEQDSK."
+    out.update({a + "PSIREF": {"data": np.array([rows[k]["PSIREF"][0] for k in ka]), "units": ""},
+                a + "ATIME": {"data": MT[ka].copy(), "units": mtime_units}})
     g = f"\\{tree}::TOP.RESULTS.GEQDSK."
     out.update({g + "BCENTR": {"data": -2.0 * np.ones(MT.size), "units": "T"}, g + "RZERO": {"data": 1.6955},
                 g + "GTIME": {"data": MT.copy(), "units": "ms"}})
@@ -177,7 +183,7 @@ def test_fetch_round_trip_and_layout(tmp_path, device):
     # no transfer file is left, locally or on the login host
     assert not os.path.exists(path + ".transfer") and os.listdir(tmp_path / "scratch") == []
     text = d3d.describe_shot_file(path)
-    assert "discharge 12345" in text and re.search(r"magnetics +MYEFIT: fetched \(35 nodes stored, 0 not", text)
+    assert "discharge 12345" in text and re.search(r"magnetics +MYEFIT: fetched \(36 nodes stored, 0 not", text)
     assert re.search(r"mse +not requested", text)
 
 
@@ -218,7 +224,7 @@ def test_mse_is_opt_in_and_only_mse_nodes_are_pulled(tmp_path):
     assert req == ["MTIME", "SILOPT", "FWTSI", "EXPMPI", "FWTMP2", "FCCURT", "FWTFC", "ECCURT", "FWTEC", "PLASMA"]
     opt = [n.expression.rsplit(".", 1)[1] for n in nodes["magnetics"] if not n.required]
     assert {"SIGSIL", "SIGMPI", "SIGFCC", "SIGECC", "SIGPASMA", "CHIFCC", "CHIECC", "CHIPASMA", "FWTPASMA", "PSIREF",
-            "FWTDIA", "CHIDFLUX", "CSILOP", "BCENTR"} <= set(opt) and len(opt) == 25
+            "ATIME", "FWTDIA", "CHIDFLUX", "CSILOP", "BCENTR"} <= set(opt) and len(opt) == 26
     m = d3d.request_nodes(efit_tree=TREE, mse=True)["mse"]
     assert [n.expression.rsplit(".", 1)[1] for n in m if not n.required] == ["SIGGAM", "CMGAM", "CHIGAM", "A5GAM",
                                                                               "A6GAM", "A7GAM"]
@@ -480,6 +486,79 @@ def test_slice_time_and_statements_are_checked(tmp_path, device):
     assert rep["coverage"][2.505]["magnetics"][TREE]["covered"] is False
 
 
+PSI = 0.2 + 0.01 * np.arange(MT.size)        # a distinct reference flux PSIREF at each EFIT time [Wb/rad]
+
+
+def with_psiref(k):
+    a = arrays_at(k)
+    a["PSIREF"] = PSI[k:k + 1]
+    return a
+
+
+def test_reference_flux_on_its_own_time_base(tmp_path, device, monkeypatch):
+    '''Relative loop storage takes the run's PSIREF from its a-file block, on that block's time base ATIME, at the
+    slice time by exact time match: a run with no a-file result at some times (ATIME a strict subset of MTIME) gives
+    the reader's tables at every time it holds; a time it does not hold, or holds only nearly, is refused for
+    relative storage only; a file that holds PSIREF with the measurements (on MTIME) is read as before.'''
+    magnetic = sorted({"flux_loop", "bpol_probe", "pf_current", "ip", "diamagnetic_flux"})
+    absolute = dict(time_window=0.02, flux_storage="absolute")
+
+    def write(name, a_times=None, measurements=False, aeqdsk=True, shift_ms=0.0):
+        nodes = efit_server(a_times=a_times)
+        ka = list(range(MT.size)) if a_times is None else list(a_times)
+        nodes[A + "PSIREF"]["data"] = PSI[ka]
+        nodes[A + "ATIME"]["data"] = MT[ka] + shift_ms
+        if measurements:
+            nodes[M + "PSIREF"] = {"data": PSI.copy(), "units": ""}
+        with monkeypatch.context() as mp:
+            if measurements:                    # the request of a file written before: PSIREF with the measurements
+                mp.setattr(d3d_fetch, "MAGNETICS_OPTIONAL_NODES", d3d_fetch.MAGNETICS_OPTIONAL_NODES + ("PSIREF",))
+            if not aeqdsk:
+                mp.setattr(d3d_fetch, "AEQDSK_NODES", ())
+            path = str(tmp_path / f"{name}.h5")
+            d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, device=device, execute=host(nodes=nodes))
+        return path
+
+    full, sub = write("full"), write("sub", a_times=[0, 2, 3, 4])            # no a-file result at 2490 ms
+    old = write("old", measurements=True, aeqdsk=False)
+    assert "aeqdsk" not in d3d.read_shot_file(old)["efit"][TREE]
+    assert d3d.read_shot_file(sub)["efit"][TREE]["aeqdsk"]["ATIME"]["data"].size == 4
+    for t, k in ((2.5, 2), (2.51, 3)):
+        ref = d3d.efit_array_tables(with_psiref(k), device, groups=magnetic, **ARR)
+        for path in (full, sub, old):
+            st = d3d.slice_tables(path, t, **ARR)
+            _same_tables(st, ref)
+            assert st.tables["flux_loop"].meta["absolute_offset"] == pytest.approx(-2.0 * np.pi * PSI[k], rel=1e-15)
+            assert st.tables["flux_loop"].meta["absolute_offset"] == ref.tables["flux_loop"].meta["absolute_offset"]
+        assert "psiref" not in d3d.slice_tables(old, t, **ARR).meta
+    rec = d3d.slice_tables(sub, 2.5, **ARR).meta["psiref"]
+    assert rec["index"] == 1 and rec["n_times"] == 4 and rec["match"] == "exact time"
+    assert rec["node"] == A + "PSIREF" and rec["time_base"] == "ATIME [ms]"
+    # 2490 ms has no a-file result: refused for relative storage, naming the time and the cause; absolute is read
+    with pytest.raises(ValueError, match=r"t = 2.49 s: the EFIT run stores no reference flux PSIREF at this time "
+                                         r"\(its a-file time base ATIME holds 4 times"):
+        d3d.slice_tables(sub, 2.49, **ARR)
+    _same_tables(d3d.slice_tables(sub, 2.49, **absolute),
+                 d3d.efit_array_tables(with_psiref(1), device, groups=magnetic, **absolute))
+    # an a-file time 1e-4 ms away from the slice time is not the slice time: no nearest time is taken
+    near = write("near", shift_ms=1.0e-4)
+    with pytest.raises(ValueError, match=r"t = 2.5 s: the EFIT run stores no reference flux PSIREF"):
+        d3d.slice_tables(near, 2.5, **ARR)
+    # an a-file time base in seconds against MTIME in ms: the same times, matched
+    nodes = efit_server()
+    nodes[A + "PSIREF"]["data"] = PSI.copy()
+    nodes[A + "ATIME"] = {"data": MT * 1e-3, "units": "s"}
+    sec = str(tmp_path / "sec.h5")
+    d3d.fetch_discharge(5, sec, conn(tmp_path), efit_tree=TREE, device=device, execute=host(nodes=nodes))
+    for t, k in ((2.5, 2), (2.51, 3)):
+        _same_tables(d3d.slice_tables(sec, t, **ARR),
+                     d3d.efit_array_tables(with_psiref(k), device, groups=magnetic, **ARR))
+    # PSIREF stored both with the measurements and with the a-file results: refused, not chosen
+    both = write("both", measurements=True)
+    with pytest.raises(ValueError, match="holds PSIREF of this EFIT source twice"):
+        d3d.slice_tables(both, 2.5, **ARR)
+
+
 def test_transport_code_route_from_the_file(tmp_path, device):
     '''The transport-code run is opt-in at fetch and explicit at use: kinetic_inputs gives the same sources as the
     pulled-data route; a time it does not cover is refused; not asked for, the part is recorded absent.'''
@@ -543,6 +622,12 @@ def test_request_is_recorded_exactly(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ trees as stored
 M = f"\\{TREE}::TOP.MEASUREMENTS."
+A = f"\\{TREE}::TOP.RESULTS.AEQDSK."
+
+
+def stored_path(k):
+    '''Expression of the EFIT node ``k``: the a-file block for PSIREF and ATIME, else the measurement block'''
+    return (A if k in ("PSIREF", "ATIME") else M) + k
 #: Nodes an EFIT run's tree may hold no data for (or not have): stored uncertainties, chi-squared values, the Ip and
 #: diamagnetic fit weights and the reference flux.
 NOT_STORED = ("SIGSIL", "SIGMPI", "SIGFCC", "SIGECC", "SIGPASMA", "CHIFCC", "CHIECC", "CHIPASMA", "FWTPASMA",
@@ -555,7 +640,7 @@ def stored_like(drop=NOT_STORED, inverse_mse=True):
     nodes = efit_server(mtime_units="")
     if inverse_mse:
         nodes[M + "FWTGAM"] = {"data": 1.0 / nodes[M + "SIGGAM"]["data"], "units": ""}
-    return host(nodes=nodes, drop=[M + k for k in drop])
+    return host(nodes=nodes, drop=[stored_path(k) for k in drop])
 
 
 def test_stored_tree_shape_fetches_magnetics_and_mse(tmp_path, device):
@@ -563,14 +648,14 @@ def test_stored_tree_shape_fetches_magnetics_and_mse(tmp_path, device):
     rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, device=device, execute=stored_like())
     assert rep["items"]["magnetics"]["status"] == "fetched"
     st = d3d.read_shot_file(path)["meta"]["status"]["magnetics"][TREE]
-    assert st["missing_required"] == [] and sorted(st["missing_optional"]) == sorted(M + k for k in NOT_STORED)
+    assert st["missing_required"] == [] and sorted(st["missing_optional"]) == sorted(stored_path(k) for k in NOT_STORED)
     rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, mse=True, execute=stored_like())
     assert rep["items"]["mse"]["status"] == "fetched"
     data = d3d.read_shot_file(path)
     assert M + "A7GAM" in data["meta"]["status"]["mse"][TREE]["missing_optional"]
     assert data["efit"][TREE]["measurements"]["MTIME"]["units"] == ""
     assert data["efit"][TREE]["measurements"]["SIGSIL"]["status"] == "not available"
-    assert re.search(r"magnetics +MYEFIT: fetched \(23 nodes stored, 12 not available\)", d3d.describe_shot_file(path))
+    assert re.search(r"magnetics +MYEFIT: fetched \(24 nodes stored, 12 not available\)", d3d.describe_shot_file(path))
     # the folded weights give every uncertainty but the plasma current's, which must be given: never assumed
     with pytest.raises(ValueError, match=r"stores no plasma-current fit weight .*holds no k-file .*ip_sigma=<value in "
                                          r"A>.*No uncertainty is assumed"):

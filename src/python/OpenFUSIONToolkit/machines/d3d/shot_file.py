@@ -14,6 +14,7 @@ Layout (every group and dataset name below is fixed; ``<tree>`` is the tree name
 | ``/device`` | the machine description used: sensor and coil tables (:func:`store_device`), or the user's ``mhdin.dat`` as stored bytes (:func:`store_device_file`); source file name and SHA-256 |
 | ``/efit/<tree>/measurements/<NODE>`` | the EFIT run's measurement block: magnetics, coil currents, Ip, diamagnetic flux, ``MTIME`` |
 | ``/efit/<tree>/geqdsk/<NODE>`` | ``BCENTR``, ``RZERO``, ``GTIME`` of the same run (the signed vacuum field for ``F0``); the rest of its g-file block (opt-in) |
+| ``/efit/<tree>/aeqdsk/<NODE>`` | ``PSIREF`` of the same run, the reference flux of relative loop storage, with its a-file time base ``ATIME`` |
 | ``/efit/<tree>/mse/<NODE>`` | the EFIT run's MSE arrays and chord geometry (opt-in) |
 | ``/efit/<source>/kfiles/<name>`` | k-file text (opt-in), with its origin, SHA-256 and slice time |
 | ``/thomson/<tree>/<SYSTEM>/<QUANTITY>`` | Thomson scattering (opt-in) |
@@ -443,8 +444,9 @@ def node_records(data):
 def time_base(node, data=None):
     '''Time base [s] of a node and how it was found, or ``(None, reason)``.
 
-    EFIT measurement and MSE nodes use their run's ``MTIME``, the run's ``geqdsk`` nodes its ``GTIME``, a Thomson
-    quantity its system's ``TIME`` node; any other node the one dimension whose units are a time unit
+    EFIT measurement and MSE nodes use their run's ``MTIME``, the run's ``geqdsk`` nodes its ``GTIME``, its
+    ``aeqdsk`` nodes its ``ATIME``, a Thomson quantity its system's ``TIME`` node; any other node the one
+    dimension whose units are a time unit
     (:data:`TIME_UNITS`).  No time base is guessed: a node whose time base is not stated this way gets None.
     '''
     def from_node(n, what):
@@ -457,11 +459,12 @@ def time_base(node, data=None):
 
     tree, item, expr = node.get("tree"), node.get("item"), str(node.get("expression", ""))
     if data is not None and item in ("magnetics", "mse", "equilibrium"):
-        sub = "geqdsk" if ".RESULTS.GEQDSK." in expr else "measurements"
-        key = "GTIME" if sub == "geqdsk" else "MTIME"
+        sub = "geqdsk" if ".RESULTS.GEQDSK." in expr else "aeqdsk" if ".RESULTS.AEQDSK." in expr else "measurements"
+        key = {"geqdsk": "GTIME", "aeqdsk": "ATIME"}.get(sub, "MTIME")
         n = get_node(data, f"efit/{tree}/{sub}/{key}")
         if n is not None and n.get("status") == "fetched" and not str(n.get("units", "")).strip():
-            # EFIT's MTIME / GTIME are in ms (OMAS _common.py); stated in reader_units, used when the server is silent
+            # EFIT's MTIME / GTIME / ATIME are in ms (OMAS _common.py); stated in reader_units, used when the server
+            # is silent
             return np.atleast_1d(np.asarray(n["data"], float)) * 1e-3, f"{key} [ms, the reader's unit; server silent]"
         return from_node(n, key)
     if data is not None and item == "thomson":
@@ -494,7 +497,7 @@ def time_coverage(data, t, items=None):
                 if n.get("item") != item or n.get("tree") != src or n.get("status") != "fetched":
                     continue
                 expr = str(n.get("expression", ""))
-                if expr.endswith(("MTIME", "GTIME", ":TIME")) or (item == "magnetics" and ".RESULTS.GEQDSK." in expr):
+                if expr.endswith(("MTIME", "GTIME", ":TIME")) or (item == "magnetics" and ".RESULTS." in expr):
                     continue
                 tb, how = time_base(n, data)
                 if tb is None or tb.size == 0:

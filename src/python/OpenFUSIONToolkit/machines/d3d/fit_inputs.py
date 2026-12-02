@@ -73,6 +73,34 @@ def _row(node, name, tb, i):
     raise ValueError(f"EFIT node {name}: array of shape {a.shape} is not on its run's time base of {nt} times")
 
 
+#: Equality of two stored EFIT times [s] (the a-file time ``ATIME`` of ``PSIREF`` against the slice's ``MTIME``):
+#: equal within 4 machine epsilons of the time, the round-off of converting either to seconds.  An EFIT run writes
+#: both from the same slice times, so a time it holds in both is the same stored value; the tolerance admits only
+#: that conversion (when the two nodes state different time units) and is far below any spacing of EFIT times.  No
+#: interpolation and no nearest time.
+EFIT_TIME_MATCH_RTOL = 4.0 * np.finfo(float).eps
+
+
+def _psiref_at(node, data, t_slice):
+    '''``(PSIREF at the slice, record)`` from the run's a-file block, on its own time base ``ATIME``, at the slice time
+    ``t_slice`` [s] (the slice's ``MTIME``) by exact time match (:data:`EFIT_TIME_MATCH_RTOL`)'''
+    tb, how = sf.time_base(node, data)
+    if tb is None:
+        raise ValueError(f"PSIREF of the EFIT run: its time base is not usable: {how}")
+    hit = np.flatnonzero(np.abs(tb - t_slice) <= EFIT_TIME_MATCH_RTOL * abs(t_slice))
+    if hit.size == 0:
+        raise ValueError(f"t = {t_slice:.9g} s: the EFIT run stores no reference flux PSIREF at this time (its a-file "
+                         f"time base ATIME holds {tb.size} times from {tb.min():.9g} to {tb.max():.9g} s, not this "
+                         "one: the run wrote no a-file result here), so flux_storage='relative' cannot be used at "
+                         "this time; use another stored time or the k-file route")
+    if hit.size > 1:
+        raise ValueError(f"t = {t_slice:.9g} s: the EFIT run's a-file time base ATIME holds this time "
+                         f"{hit.size} times; refused")
+    k = int(hit[0])
+    return _row(node, "PSIREF", tb, k), {"node": node.get("expression"), "time_base": how, "index": k,
+                                         "n_times": int(tb.size), "match": "exact time"}
+
+
 def _nearest(tb, t, tol, what):
     i = int(np.argmin(np.abs(tb - t)))
     if abs(tb[i] - t) > tol:
@@ -227,7 +255,10 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
     @param device :class:`.device.Device` (default: the one stored in the file)
     @param time_window Full averaging window [s]; required for the EFIT arrays (they do not state it)
     @param flux_storage ``"relative"`` / ``"absolute"``; required for the EFIT arrays (they do not state it)
-    @param flux_reference Reference loop of relative storage
+    @param flux_reference Reference loop of relative storage; its measured flux ``PSIREF`` is the run's a-file value,
+    taken on that block's own time base ``ATIME`` at the slice's time by exact time match (no interpolation, no
+    nearest time): a time with no a-file result is refused for relative storage (a file that holds ``PSIREF`` with
+    the measurements, on ``MTIME``, is read as before)
     @param er_corrected Whether the MSE angles are E_r-corrected (required when the MSE group is built)
     @param ip_sigma Plasma-current uncertainty when the EFIT run stores no Ip fit weight (``FWTPASMA``): ``"kfile"``
     (EFIT's bit rule ``max(SERROR |Ip|, VBIT BITIP)`` of :func:`.tables.kfile_tables` with the constants and the
@@ -239,7 +270,8 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
     ``max(SERROR |I|, VBIT BITEC)`` with the constants of the k-file ``ip_sigma="kfile"`` uses); with
     ``kfile=True`` the uncertainty model ``sigma_model`` must be named (:data:`.tables.KFILE_SIGMA_MODELS`)
     @result :class:`.tables.SliceTables`; ``meta`` adds ``fit_kind``, ``discharge``, ``efit_source``, ``input``,
-    ``uncertainty_source`` and, for the EFIT arrays, ``time_base``, ``assumptions`` (units the server did not state)
+    ``uncertainty_source`` and, for the EFIT arrays, ``time_base``, ``psiref`` (where the reference flux of relative
+    storage was read, when from the a-file block), ``assumptions`` (units the server did not state)
     and ``F0`` (``BCENTR x RZERO`` at ``t``) when the file holds them, with ``F0_source``
 
     Where the uncertainties come from: with the EFIT arrays, the run's stored fit weights, which EFIT writes folded
@@ -317,6 +349,15 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
         raw = float(np.atleast_1d(np.asarray(ok["MTIME"]["data"], float))[i])
         fac = TIME_UNITS.get(str(ok["MTIME"].get("units", "")).strip().lower(), 1e-3)   # checked by time_base
         arrays["MTIME"] = np.array([raw if fac == 1e-3 else tb[i] * 1e3])        # the reader's unit, ms
+        units_ok = ok
+        aeq = run.get("aeqdsk") or {}
+        if (flux_storage == "relative" and "flux_loop" in groups and isinstance(aeq.get("PSIREF"), dict)
+                and aeq["PSIREF"].get("status") == "fetched"):
+            if "PSIREF" in arrays:
+                raise ValueError("the discharge file holds PSIREF of this EFIT source twice (with the measurements "
+                                 "and with the a-file results); refused")
+            arrays["PSIREF"], meta["psiref"] = _psiref_at(aeq["PSIREF"], data, tb[i])
+            units_ok = dict(ok, PSIREF=aeq["PSIREF"])
         ip_from_run = "ip" not in groups or EFIT_GROUP_NODES["ip"][2] in arrays
         if ip_from_run and ip_sigma is not None:
             raise ValueError("ip_sigma is given but the EFIT run stores its plasma-current fit weight (FWTPASMA): "
@@ -335,7 +376,7 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
                 arrays, run, t, time_window, device, ip_sigma, ip_kfile, src, time_tol_s)
         meta["input"] = f"EFIT run {src}: stored arrays at {tb[i]:.6g} s ({how})"
         meta["time_base"] = how
-        meta["assumptions"] = _unit_assumptions(ok, arrays, how)
+        meta["assumptions"] = _unit_assumptions(units_ok, arrays, how)
         f0, why = _f0_at(run, data, t, time_tol_s)
         meta.update(F0=f0, F0_source=why)
     out.meta.update({k: v for k, v in meta.items() if not (k == "F0" and v is None)})

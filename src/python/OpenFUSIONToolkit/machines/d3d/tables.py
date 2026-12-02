@@ -557,11 +557,12 @@ EFIT_REQUIRED_NODES = {"flux_loop": ("SILOPT", "FWTSI"), "bpol_probe": ("EXPMPI"
 #: MSE geometry nodes of an EFIT run (``A5GAM`` .. ``A7GAM`` may be absent: taken as 0, and recorded).
 MSE_GEOMETRY_NODES = ("RRGAM", "ZZGAM", "A1GAM", "A2GAM", "A3GAM", "A4GAM", "A5GAM", "A6GAM", "A7GAM")
 #: The units :func:`efit_array_tables` takes each EFIT node to be in (written to the discharge file as
-#: ``reader_units``).  ``MTIME`` [ms]: OMAS ``_common.py``; ``PSIREF`` the reference flux of relative storage;
+#: ``reader_units``).  ``MTIME`` [ms]: OMAS ``_common.py``; ``PSIREF`` the reference flux of relative storage, on
+#: the run's a-file time base ``ATIME`` [ms];
 #: ``BCENTR`` [T] at ``RZERO`` [m] and ``GTIME`` [ms]: the run's g-file block (OMAS ``_efit.json``).  The diamagnetic
 #: flux is taken as stored, in Wb.
 EFIT_NODE_UNITS = dict(
-    MTIME="ms", PSIREF="Wb/rad, EFIT sign", GTIME="ms", BCENTR="T", RZERO="m",
+    MTIME="ms", PSIREF="Wb/rad, EFIT sign", ATIME="ms", GTIME="ms", BCENTR="T", RZERO="m",
     **{n: "Wb/rad, EFIT sign" for n in ("SILOPT", "SIGSIL", "CSILOP")},
     **{n: "T" for n in ("EXPMPI", "SIGMPI", "CMPR2")},
     **{n: "ampere-turns" for n in ("FCCURT", "SIGFCC", "CCBRSP")},
