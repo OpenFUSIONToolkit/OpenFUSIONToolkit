@@ -540,17 +540,30 @@ EFIT_GROUP_NODES = {
 }
 #: MSE geometry nodes of an EFIT run.
 MSE_GEOMETRY_NODES = ("RRGAM", "ZZGAM", "A1GAM", "A2GAM", "A3GAM", "A4GAM", "A5GAM", "A6GAM", "A7GAM")
-#: Every measurement node pulled for :func:`efit_array_tables` (``MTIME``: OMAS ``_common.py``; ``PSIREF`` the
-#: reference flux of relative storage).
-EFIT_MEASUREMENT_NODES = (("MTIME", "PSIREF") + tuple(n for v in EFIT_GROUP_NODES.values() for n in v)
-                          + MSE_GEOMETRY_NODES)
+#: The units :func:`efit_array_tables` takes each EFIT node to be in (written to the discharge file as
+#: ``reader_units``).  ``MTIME`` [ms]: OMAS ``_common.py``; ``PSIREF`` the reference flux of relative storage;
+#: ``BCENTR`` [T] at ``RZERO`` [m] and ``GTIME`` [ms]: the run's g-file block (OMAS ``_efit.json``).  The diamagnetic
+#: flux is taken as stored, in Wb.
+EFIT_NODE_UNITS = dict(
+    MTIME="ms", PSIREF="Wb/rad, EFIT sign", GTIME="ms", BCENTR="T", RZERO="m",
+    **{n: "Wb/rad, EFIT sign" for n in ("SILOPT", "SIGSIL", "CSILOP")},
+    **{n: "T" for n in ("EXPMPI", "SIGMPI", "CMPR2")},
+    **{n: "ampere-turns" for n in ("FCCURT", "SIGFCC", "CCBRSP")},
+    **{n: "A" for n in ("ECCURT", "SIGECC", "CECURR", "PLASMA", "SIGPASMA", "CPASMA")},
+    **{n: "Wb, as stored" for n in ("DIAMAG", "SIGDIA", "CDFLUX")},
+    **{n: "1" for n in ("TANGAM", "SIGGAM", "CMGAM", "A1GAM", "A2GAM", "A3GAM", "A4GAM", "A5GAM", "A6GAM",
+                        "A7GAM")},
+    **{n: "m" for n in ("RRGAM", "ZZGAM")},
+    **{n: "1 (fit weight or chi^2)" for n in ("FWTSI", "SAISIL", "FWTMP2", "SAIMPI", "FWTFC", "CHIFCC", "FWTEC",
+                                              "CHIECC", "FWTPASMA", "CHIPASMA", "FWTDIA", "CHIDFLUX", "FWTGAM",
+                                              "CHIGAM")})
 
 
 def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_reference=None, groups=None,
                       flux_scale=-TWO_PI, er_corrected=None, unfitted_coils="score"):
     '''Channel tables from the stored measurement arrays of one EFIT time (EFIT's own sigma).
 
-    @param arrays ``{node name: array at this time}`` (names of :data:`EFIT_MEASUREMENT_NODES`, case-blind;
+    @param arrays ``{node name: array at this time}`` (names of :data:`EFIT_GROUP_NODES` and :data:`MSE_GEOMETRY_NODES`, case-blind;
     ``MTIME`` [ms] gives the time)
     @param device :class:`Device` in the arrays' channel order
     @param time_window Full averaging window [s] of the EFIT run (the arrays do not state it)

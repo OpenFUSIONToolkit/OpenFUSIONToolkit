@@ -10,10 +10,14 @@ order of use:
 
 * :mod:`.device` -- F-coil and E-coil names and :func:`device_from_mhdin`, which reads the sensor and coil tables of
   the user's EFIT ``mhdin.dat`` with the solver's reader (:func:`OpenFUSIONToolkit.TokaMaker.util.read_mhdin`);
-* :mod:`.fetch` -- :func:`compose_fetch` writes down the commands that pull a node list for one discharge on a login
-  host the user names, through the user's own ssh configuration, and :func:`run_fetch` runs them only with a
-  function the caller passes in (:func:`run_command` is one).  :class:`FetchCache` keeps the pulled files by
-  discharge and node list;
+* :mod:`.fetch` -- :func:`fetch_discharge`, the entry point: one call with a discharge number, a file path, a
+  :class:`Connection` (the user's login host and data server) and the choice of what to fetch.  Only the EFIT run's
+  magnetic measurements are required; MSE, k-files, Thomson scattering, profile fits, beams and transport-code
+  points are opt-in.  It is built on :func:`compose_fetch` (the commands, never run by it) and :func:`run_fetch`
+  (runs them with a function the caller passes in, :func:`run_command` by default in :func:`fetch_discharge`);
+* :mod:`.shot_file` -- the discharge file: one HDF5 file per discharge holding everything fetched for it, with each
+  node's source, units and status, the requests made and the machine description; :func:`read_shot_file`,
+  :func:`describe_shot_file`;
 * :mod:`.tables` -- an EFIT k-file (:func:`kfile_tables`) or an EFIT run's stored measurement arrays at one time
   (:func:`efit_array_tables`) to per-channel tables of value, uncertainty, weight and validity
   (:class:`SliceTables`);
@@ -28,16 +32,9 @@ Names.  Host names, user names, paths, discharge numbers and tree names are alwa
 The coil and beam names and the EFIT measurement node names are those of the public data-mapping package OMAS
 (``gafusion/omas``, ``omas/machine_mappings``: ``d3d.py``, ``_efit.json``).
 
-Fetch: what it does to the network.  By default every remote command is an ordinary ``ssh`` call with the user's
-ssh configuration, so it MAY open a new connection and authenticate (keys or agent; ``BatchMode=yes`` forbids
-password prompts, not authentication).  With ``require_existing_connection=True`` every remote command is preceded
-by ``ssh -O check`` on the user's control socket and carries ``ControlMaster=no`` with ``ProxyCommand=false``:
-when the socket is gone, ssh runs ``false`` instead of connecting and the step fails locally (OpenSSH
-``ssh_config(5)``: a client with ``ControlMaster=no`` falls back to connecting normally, and the connection is
-made through ``ProxyCommand``).  Commands are argument vectors; the one remote command string is built from
-``shlex.quote``-d words and needs a POSIX shell on the login host.  A fetch stops at the first failed step and
-never retries.  The only remote file written is the pulled file, inside the user-named scratch directory, and it
-is removed after it is copied back.
+Fetch: what it does to the network is described in :mod:`.fetch`.  In short: ordinary ``ssh`` calls with the
+user's own ssh configuration (which may connect and authenticate with the user's keys; never a password prompt), or,
+with ``require_existing_connection=True``, only through the user's open master connection; a fetch never retries.
 
 Sign conventions assumed here (each is stated where it is used):
 
@@ -62,17 +59,30 @@ checks its ``F0`` against them, and :func:`to_constraints` maps the constraints 
 frame with the same module.
 '''
 from .device import E_COILS, F_COILS, Device, device_from_mhdin
-from .fetch import (BEAM_NAMES, PROFILE_FIT_NODES, TRANSPORT_CODE_POINTS, FetchCache, FetchError, FetchPlan,
-                    compose_fetch, load_pull, node_spec, run_command, run_fetch)
+from .fetch import (BEAM_NAMES, PROFILE_FIT_NODES, THOMSON_QUANTITIES, TRANSPORT_CODE_POINTS, Connection, FetchError,
+                    FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull, request_nodes,
+                    run_command, run_fetch)
 from .fit_inputs import (discharge_orientation, to_constraints, to_measurement_set, transport_code_coverage,
                          transport_code_sources, transport_code_values)
-from .tables import (EFIT_DEFAULTS, EFIT_MEASUREMENT_NODES, ChannelTable, SliceTables, efit_array_tables,
-                     flux_gauge, kersil_loop_sigma, kfile_tables)
+from .shot_file import (ITEMS, STATUSES, add_kfile, describe_shot_file, load_device, node_records, read_shot_file,
+                        store_device, time_coverage)
+from .tables import (EFIT_DEFAULTS, ChannelTable, SliceTables, efit_array_tables, flux_gauge, kersil_loop_sigma,
+                     kfile_tables)
 
 __all__ = [
-    "F_COILS", "E_COILS", "Device", "device_from_mhdin", "EFIT_DEFAULTS", "ChannelTable", "SliceTables",
-    "flux_gauge", "kersil_loop_sigma", "kfile_tables", "efit_array_tables", "to_measurement_set",
-    "to_constraints", "discharge_orientation", "EFIT_MEASUREMENT_NODES", "PROFILE_FIT_NODES", "BEAM_NAMES",
-    "TRANSPORT_CODE_POINTS", "node_spec", "FetchPlan", "FetchError", "compose_fetch", "run_fetch", "run_command",
-    "load_pull", "FetchCache", "transport_code_coverage", "transport_code_values", "transport_code_sources",
+    # device
+    "F_COILS", "E_COILS", "Device", "device_from_mhdin",
+    # fetch
+    "fetch_discharge", "Connection", "request_nodes", "Node", "FetchError", "FetchPlan", "compose_fetch",
+    "compose_copy", "run_fetch", "run_command", "load_pull", "PROFILE_FIT_NODES", "BEAM_NAMES",
+    "THOMSON_QUANTITIES", "TRANSPORT_CODE_POINTS",
+    # discharge file
+    "ITEMS", "STATUSES", "read_shot_file", "describe_shot_file", "store_device", "load_device", "add_kfile",
+    "node_records", "time_coverage",
+    # tables
+    "EFIT_DEFAULTS", "ChannelTable", "SliceTables", "flux_gauge", "kersil_loop_sigma", "kfile_tables",
+    "efit_array_tables",
+    # fit inputs
+    "to_measurement_set", "to_constraints", "discharge_orientation",
+    "transport_code_coverage", "transport_code_values", "transport_code_sources",
 ]

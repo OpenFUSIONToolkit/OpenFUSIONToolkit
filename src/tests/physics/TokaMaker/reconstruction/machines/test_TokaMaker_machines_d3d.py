@@ -73,18 +73,21 @@ def test_module_source_carries_no_private_names():
     assert src.isascii()
 
 
-def test_node_spec_trees_are_arguments():
-    with pytest.raises(ValueError, match="no node set"):
-        d3d.node_spec()
-    spec = d3d.node_spec(efit_tree="MYEFIT", profile_tree="MYPROF", transport_tree="MYTC", beam_tree="MYNB")
+def test_request_nodes_trees_are_arguments():
+    with pytest.raises(ValueError, match="efit_tree"):
+        d3d.request_nodes(efit_tree="")
+    nodes = d3d.request_nodes(efit_tree="MYEFIT", profile_tree="MYPROF", transport_tree="MYTC", beam_tree="MYNB")
+    spec = [(n.tree, n.expression) for ns in nodes.values() for n in ns]
     assert {t for t, _ in spec} == {"MYEFIT", "MYPROF", "MYTC", "MYNB"}
     assert ("MYEFIT", "\\MYEFIT::TOP.MEASUREMENTS.SILOPT") in spec
     assert ("MYEFIT", "\\MYEFIT::TOP.MEASUREMENTS.PSIREF") in spec
     assert ("MYPROF", "\\TOP.PROFILES.EDENSFIT") in spec and ("MYTC", "\\MYTC::TOP.HCD:J_CD") in spec
     assert ("MYNB", "\\MYNB::TOP.NB30L.PINJ_30L") in spec and ("MYNB", "\\MYNB::TOP.NB33R.GAS") in spec
-    assert len(spec) == len(d3d.EFIT_MEASUREMENT_NODES) + 5 + 4 + 4 * 8
+    # magnetics: MTIME, PSIREF and 6 groups of 5 EFIT nodes (MSE only on request), the run's BCENTR, RZERO, GTIME
+    assert len(spec) == 2 + 6 * 5 + 3 + 5 + 4 + 4 * 8
+    assert len(d3d.request_nodes(efit_tree="E", mse=True)["mse"]) == 5 + 9
     with pytest.raises(ValueError, match="control character"):
-        d3d.node_spec(extra=[("A\t", "x")])
+        d3d.request_nodes(efit_tree="E", extra=[("A\t", "x")])
 
 
 def test_efit_defaults_are_efit_source_values():
@@ -464,11 +467,12 @@ def _no_process(monkeypatch):
 
 def test_compose_fetch_argument_vectors(tmp_path, monkeypatch):
     _no_process(monkeypatch)
-    spec = d3d.node_spec(efit_tree="MYEFIT")
+    spec = [(n.tree, n.expression) for n in d3d.request_nodes(efit_tree="MYEFIT")["magnetics"]]
     plan = d3d.compose_fetch(12345, spec, local_dir=str(tmp_path), **FETCH)
-    key = d3d.FetchCache.key(12345, spec)
-    remote = f"/scratch/me/pull/d3d_12345_{key}.npz"
-    assert plan.remote_file == remote and plan.result == os.path.join(str(tmp_path), f"d3d_12345_{key}.npz")
+    remote = plan.remote_file
+    assert re.fullmatch(r"/scratch/me/pull/d3d_12345_[0-9a-f]{16}\.npz", remote)
+    assert plan.result == os.path.join(str(tmp_path), os.path.basename(remote))
+    assert d3d.compose_fetch(12345, spec[:-1], local_dir=str(tmp_path), **FETCH).remote_file != remote
     assert [s[0] for s in plan.steps] == ["pull", "fetch_result", "cleanup"]
     pull = plan.steps[0][1]
     assert pull[:5] == ["ssh", "-o", "BatchMode=yes", "--", "userhost"] and len(pull) == 6
@@ -485,7 +489,7 @@ def test_compose_fetch_argument_vectors(tmp_path, monkeypatch):
 
 def test_compose_fetch_existing_connection_only(tmp_path, monkeypatch):
     _no_process(monkeypatch)
-    spec = d3d.node_spec(efit_tree="T")
+    spec = [("T", "\\T::TOP.MEASUREMENTS.SILOPT")]
     plan = d3d.compose_fetch(7, spec, local_dir=str(tmp_path), require_existing_connection=True,
                              control_path="/my sock/cm", **FETCH)
     assert [s[0] for s in plan.steps] == ["check_master", "pull", "check_master", "fetch_result", "check_master",
@@ -503,7 +507,7 @@ def test_compose_fetch_existing_connection_only(tmp_path, monkeypatch):
 
 def test_compose_fetch_hostile_inputs(tmp_path, monkeypatch):
     _no_process(monkeypatch)
-    spec = d3d.node_spec(extra=[("T'; rm -rf ~ ;'", "\\T::TOP.A \"quoted\" ; x")])
+    spec = [("T'; rm -rf ~ ;'", "\\T::TOP.A \"quoted\" ; x")]
     hostile = dict(scratch_dir="/scr atch/it's; here/-dir", server="srv; touch x", setup=[["-n", "a b", "'c'"]])
     plan = d3d.compose_fetch(1, spec, host="h", local_dir=str(tmp_path), **hostile)
     words = shlex.split(shlex.split(plan.steps[0][1][-1])[3])
@@ -527,7 +531,7 @@ def _pulled_file(path):
 
 def test_run_fetch_stops_at_first_failure(tmp_path, monkeypatch):
     _no_process(monkeypatch)
-    spec = d3d.node_spec(efit_tree="T")
+    spec = [("T", "\\T::TOP.MEASUREMENTS.SILOPT")]
     mux = d3d.compose_fetch(7, spec, local_dir=str(tmp_path), require_existing_connection=True, control_path="/s",
                             **FETCH)
     calls = []
@@ -569,23 +573,6 @@ def test_run_command_takes_argument_vectors(tmp_path):
     res = d3d.run_command([sys.executable, "-c", "import sys; print(sys.argv[1])", "a b; c"], timeout=60,
                           stdout=str(out))
     assert res.returncode == 0 and out.read_text() == "a b; c\n"
-
-
-def test_fetch_cache(tmp_path):
-    spec = d3d.node_spec(efit_tree="T")
-    src = tmp_path / "pulled.npz"
-    np.savez(src, nodes=np.array(["T\tx"]), errors="{}", n0_data=np.ones(2))
-    cache = d3d.FetchCache(str(tmp_path / "cache"))
-    assert not cache.has(5, spec)
-    with pytest.raises(FileNotFoundError):
-        cache.load(5, spec)
-    p = cache.store(5, spec, str(src))
-    assert cache.has(5, spec) and not cache.has(6, spec) and not cache.has(5, spec[:-1])
-    assert np.array_equal(cache.load(5, spec)[("T", "x")]["data"], np.ones(2))
-    with open(p, "ab") as fh:
-        fh.write(b"0")
-    with pytest.raises(ValueError, match="manifest"):
-        cache.load(5, spec)
 
 
 # ------------------------------------------------------------------------------------------------ transport code
