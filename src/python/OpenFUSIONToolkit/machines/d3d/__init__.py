@@ -21,10 +21,12 @@ order of use:
 * :mod:`.tables` -- an EFIT k-file (:func:`kfile_tables`) or an EFIT run's stored measurement arrays at one time
   (:func:`efit_array_tables`) to per-channel tables of value, uncertainty, weight and validity
   (:class:`SliceTables`);
-* :mod:`.fit_inputs` -- the tables to the kinetic fit's measurement set (:func:`to_measurement_set`, a
-  ``kinetic.interfaces.MeasurementSet``) or to the solver's reconstruction constraints (:func:`to_constraints`); a
-  stored transport-code run to the driven-current and fast-ion pressure profiles of the current model
-  (:func:`transport_code_sources`).
+* :mod:`.fit_inputs` -- :func:`slice_tables` takes the tables of one time of a discharge file with the groups of
+  one kind of fit (:data:`FIT_KINDS`: magnetics; magnetics and MSE; kinetic); the tables to the kinetic fit's
+  measurement set (:func:`to_measurement_set`, a ``kinetic.interfaces.MeasurementSet``) or to the solver's
+  reconstruction constraints (:func:`to_constraints`); a stored transport-code run to the driven-current and
+  fast-ion pressure profiles of the current model (:func:`transport_code_sources`);
+* :mod:`.checks` -- optional quality checks that return a report and steer nothing (:func:`thomson_check`).
 
 Every public name is importable from this package (``from OpenFUSIONToolkit.machines import d3d``).
 
@@ -58,12 +60,13 @@ at its reference radius, or a caller's value) with the kinetic fit's own ``kinet
 checks its ``F0`` against them, and :func:`to_constraints` maps the constraints into the solver's positive-current
 frame with the same module.
 '''
+from .checks import thomson_check
 from .device import E_COILS, F_COILS, Device, device_from_mhdin
 from .fetch import (BEAM_NAMES, PROFILE_FIT_NODES, THOMSON_QUANTITIES, TRANSPORT_CODE_POINTS, Connection, FetchError,
                     FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull, request_nodes,
                     run_command, run_fetch)
-from .fit_inputs import (discharge_orientation, to_constraints, to_measurement_set, transport_code_coverage,
-                         transport_code_sources, transport_code_values)
+from .fit_inputs import (FIT_KINDS, discharge_orientation, kinetic_inputs, slice_tables, to_constraints,
+                         to_measurement_set, transport_code_coverage, transport_code_sources, transport_code_values)
 from .shot_file import (ITEMS, STATUSES, add_kfile, describe_shot_file, load_device, node_records, read_shot_file,
                         store_device, time_coverage)
 from .tables import (EFIT_DEFAULTS, ChannelTable, SliceTables, efit_array_tables, flux_gauge, kersil_loop_sigma,
@@ -83,6 +86,8 @@ __all__ = [
     "EFIT_DEFAULTS", "ChannelTable", "SliceTables", "flux_gauge", "kersil_loop_sigma", "kfile_tables",
     "efit_array_tables",
     # fit inputs
-    "to_measurement_set", "to_constraints", "discharge_orientation",
+    "FIT_KINDS", "slice_tables", "kinetic_inputs", "to_measurement_set", "to_constraints", "discharge_orientation",
     "transport_code_coverage", "transport_code_values", "transport_code_sources",
+    # checks
+    "thomson_check",
 ]

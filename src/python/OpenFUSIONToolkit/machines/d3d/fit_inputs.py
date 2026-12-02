@@ -3,13 +3,272 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-r'''! Channel tables to fit inputs: the kinetic fit's measurement set (:func:`to_measurement_set`), the solver's
-reconstruction constraints (:func:`to_constraints`), and a stored transport-code run to current-model sources
-(:func:`transport_code_sources`)
+r'''! From the discharge file to fit inputs: the tables of one slice with the groups of one kind of fit
+(:func:`slice_tables`, :data:`FIT_KINDS`) and the kinetic fit's other inputs (:func:`kinetic_inputs`); the tables to
+the kinetic fit's measurement set (:func:`to_measurement_set`) or to the solver's reconstruction constraints
+(:func:`to_constraints`); a stored transport-code run to current-model sources (:func:`transport_code_sources`)
 '''
+import os
+
 import numpy as np
 
+from . import shot_file as sf
+from .shot_file import TIME_UNITS
 from .tables import TWO_PI
+
+# =====================================================================================================
+# From the discharge file to the tables of one slice
+# =====================================================================================================
+#: Kinds of fit and the measurement groups each takes from the discharge file.  ``magnetics``: the magnetic groups
+#: present (the diamagnetic flux only when it was fetched); ``magnetics_mse``: the same plus MSE (required);
+#: ``kinetic``: the magnetic groups, plus MSE only with ``mse=True`` (the kinetic fit then decides which groups it
+#: fits, ``kinetic.fit.FitSettings.fit_groups``), and :func:`kinetic_inputs` for the profiles and beams.
+FIT_KINDS = ("magnetics", "magnetics_mse", "kinetic")
+MAGNETIC_GROUPS = ("flux_loop", "bpol_probe", "pf_current", "ip", "diamagnetic_flux")
+#: Arrays of a k-file that make a group present (as :func:`.tables.kfile_tables` reads them).
+_KFILE_GROUP_KEYS = {"flux_loop": ("COILS",), "bpol_probe": ("EXPMP2",), "ip": ("PLASMA",),
+                     "pf_current": ("BRSP", "ECURRT"), "diamagnetic_flux": ("DFLUX",), "mse": ("TGAMMA",)}
+
+
+def _efit_source(data, source):
+    have = sorted((data.get("efit") or {}).keys())
+    if source is not None:
+        if source not in have:
+            raise ValueError(f"the discharge file has no EFIT source {source!r} (it has {have})")
+        return source
+    if len(have) != 1:
+        raise ValueError(f"the discharge file has EFIT sources {have}: name one with source=...")
+    return have[0]
+
+
+def _groups_for(fit, mse, present):
+    if fit not in FIT_KINDS:
+        raise ValueError(f"fit must be one of {FIT_KINDS}, got {fit!r}")
+    if mse and fit != "kinetic":
+        raise ValueError("mse=True is the kinetic fit's option; for a magnetics fit with MSE use fit='magnetics_mse'")
+    groups = [g for g in MAGNETIC_GROUPS if g in present]
+    for g in ("flux_loop", "bpol_probe", "pf_current", "ip"):
+        if g not in present:
+            raise ValueError(f"group '{g}' is not in the discharge file's EFIT input: a {fit} fit needs it")
+    if fit == "magnetics_mse" or mse:
+        if "mse" not in present:
+            raise ValueError("MSE is not in the discharge file: fetch it with fetch_discharge(..., mse=True)")
+        groups.append("mse")
+    return groups
+
+
+def _row(node, name, tb, i):
+    '''The values of one EFIT node at time index ``i`` of its run's time base ``tb``'''
+    a = np.asarray(node["data"], float)
+    nt = tb.size
+    if a.ndim == 1 and a.size == nt:
+        return a[i:i + 1]
+    if a.ndim == 2:
+        axes = [ax for ax in (0, 1) if a.shape[ax] == nt]
+        if len(axes) == 1:
+            return np.take(a, i, axis=axes[0])
+        if len(axes) == 2:
+            raise ValueError(f"EFIT node {name}: both axes of its {a.shape} array have the length of the time base "
+                             f"({nt}): the time axis cannot be decided; refused")
+    raise ValueError(f"EFIT node {name}: array of shape {a.shape} is not on its run's time base of {nt} times")
+
+
+def _nearest(tb, t, tol, what):
+    i = int(np.argmin(np.abs(tb - t)))
+    if abs(tb[i] - t) > tol:
+        near = sorted(set(float(x) for x in tb[max(i - 1, 0):i + 2]))
+        raise ValueError(f"t = {t} s is not a stored {what} time (tolerance {tol:g} s); nearest stored times "
+                         f"{near} s")
+    return i
+
+
+def _f0_at(run, data, t, tol):
+    '''``(F0 = BCENTR x RZERO at t, source)`` from the run's g-file block, or ``(None, reason)``'''
+    geq = run.get("geqdsk", {})
+    b, r = geq.get("BCENTR"), geq.get("RZERO")
+    if not (b and r and b.get("status") == "fetched" and r.get("status") == "fetched"):
+        return None, "BCENTR / RZERO not in the discharge file"
+    tb, how = sf.time_base(b, data)
+    if tb is None:
+        return None, f"BCENTR has no time base: {how}"
+    try:
+        i = _nearest(tb, t, tol, "g-file (GTIME)")
+        bv = float(_row(b, "BCENTR", tb, i)[0])
+        rv = np.asarray(r["data"], float)
+        rv = float(rv.ravel()[0]) if rv.size == 1 else float(_row(r, "RZERO", tb, i)[0])
+    except ValueError as e:
+        return None, str(e)
+    return bv * rv, f"EFIT run BCENTR x RZERO at {tb[i]:.6g} s ({how})"
+
+
+def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=False, device=None, time_window=None,
+                 flux_storage=None, flux_reference=None, er_corrected=None, time_tol_s=1e-6, **reader_options):
+    ''':class:`.tables.SliceTables` of one time of a discharge file, with the measurement groups of one kind of fit.
+
+    @param data The discharge file (path) or its :func:`.shot_file.read_shot_file` dictionary
+    @param t Slice time [s]: a stored EFIT time (EFIT arrays) or the ``ITIME`` of a stored k-file, within
+    ``time_tol_s``; any other time is refused with the nearest stored times
+    @param fit ``"magnetics"``, ``"magnetics_mse"`` or ``"kinetic"`` (:data:`FIT_KINDS`)
+    @param mse With ``fit="kinetic"``: add the MSE group (never added otherwise)
+    @param source EFIT source in the file (default: the only one)
+    @param kfile Build from the stored k-file at ``t`` (:func:`.tables.kfile_tables`) instead of the EFIT run's
+    stored arrays (:func:`.tables.efit_array_tables`)
+    @param device :class:`.device.Device` (default: the one stored in the file)
+    @param time_window Full averaging window [s]; required for the EFIT arrays (they do not state it)
+    @param flux_storage ``"relative"`` / ``"absolute"``; required for the EFIT arrays (they do not state it)
+    @param flux_reference Reference loop of relative storage
+    @param er_corrected Whether the MSE angles are E_r-corrected (required when the MSE group is built)
+    @param reader_options Further options of the reader (e.g. ``efit_constants``, ``unfitted_coils``)
+    @result :class:`.tables.SliceTables`; ``meta`` adds ``fit_kind``, ``discharge``, ``efit_source``, ``input`` and,
+    for the EFIT arrays, ``F0`` (``BCENTR x RZERO`` at ``t``) when the file holds them, with ``F0_source``
+
+    Pass the result to :func:`to_measurement_set` (the kinetic fit) or :func:`to_constraints` (the solver's
+    reconstruction).  The readers and their uncertainty rules are used unchanged.
+    '''
+    from .tables import efit_array_tables, kfile_tables
+    data = sf._as_data(data)
+    src = _efit_source(data, source)
+    run = data["efit"][src]
+    if device is None:
+        device = sf.load_device(data)
+    meta = {"fit_kind": fit, "discharge": int(data["meta"]["discharge"]), "efit_source": src}
+    if kfile:
+        ks = [(name, n) for name, n in (run.get("kfiles") or {}).items() if isinstance(n, dict)
+              and n.get("kind") == "node" and np.isfinite(float(n.get("time_s", np.nan)))
+              and abs(float(n["time_s"]) - t) <= time_tol_s]
+        if len(ks) != 1:
+            times = sorted(float(n.get("time_s", np.nan)) for n in (run.get("kfiles") or {}).values()
+                           if isinstance(n, dict) and n.get("kind") == "node")
+            raise ValueError(f"{'no' if not ks else 'more than one'} stored k-file of source {src!r} at t = {t} s "
+                             f"(stored k-file times {times} s)")
+        name, node = ks[0]
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, name)
+            with open(p, "w") as fh:
+                fh.write(str(node["data"]))
+            from .device import _read_namelist
+            keys = set(_read_namelist(p))
+            present = {g for g, k in _KFILE_GROUP_KEYS.items() if any(x in keys for x in k)}
+            groups = _groups_for(fit, mse, present)
+            out = kfile_tables(p, device, groups=groups, er_corrected=er_corrected, time_window=time_window,
+                               flux_storage=flux_storage, flux_reference=flux_reference, **reader_options)
+        meta["input"] = f"k-file {name} ({node.get('expression')}, sha256 {node.get('sha256')})"
+    else:
+        if time_window is None or flux_storage is None:
+            raise ValueError("the EFIT run's stored arrays do not state the averaging window or the loops' storage "
+                             "form: pass time_window=... [s] and flux_storage='relative' or 'absolute' (with "
+                             "flux_reference for relative)")
+        meas, mse_nodes = run.get("measurements", {}), run.get("mse", {})
+        ok = {k: n for part in (meas, mse_nodes) for k, n in part.items()
+              if isinstance(n, dict) and n.get("status") == "fetched"}
+        from .tables import EFIT_GROUP_NODES
+        present = {("pf_current" if g in ("f_coil", "e_coil") else g) for g, ns in EFIT_GROUP_NODES.items()
+                   if all(k in ok for k in ns)}
+        if not all(all(k in ok for k in EFIT_GROUP_NODES[g]) for g in ("f_coil", "e_coil")):
+            present.discard("pf_current")
+        groups = _groups_for(fit, mse, present)
+        if "SILOPT" not in ok:
+            raise ValueError("the discharge file has no SILOPT for this EFIT source")
+        tb, how = sf.time_base(ok["SILOPT"], data)
+        if tb is None:
+            raise ValueError(f"the EFIT run's time base is not usable: {how}")
+        i = _nearest(tb, t, time_tol_s, "EFIT (MTIME)")
+        arrays = {k: _row(n, k, tb, i) for k, n in ok.items() if k != "MTIME"}
+        raw = float(np.atleast_1d(np.asarray(ok["MTIME"]["data"], float))[i])
+        fac = TIME_UNITS.get(str(ok["MTIME"].get("units", "")).strip().lower(), 1e-3)   # checked by time_base
+        arrays["MTIME"] = np.array([raw if fac == 1e-3 else tb[i] * 1e3])        # the reader's unit, ms
+        out = efit_array_tables(arrays, device, time_window=time_window, flux_storage=flux_storage,
+                                flux_reference=flux_reference, groups=groups, er_corrected=er_corrected,
+                                **reader_options)
+        meta["input"] = f"EFIT run {src}: stored arrays at {tb[i]:.6g} s ({how})"
+        f0, why = _f0_at(run, data, t, time_tol_s)
+        meta.update(F0=f0, F0_source=why)
+    out.meta.update({k: v for k, v in meta.items() if not (k == "F0" and v is None)})
+    return out
+
+
+def _at_time(node, data, t, max_gap_s, what):
+    '''Values of a timed node at ``t``: the stored time, or linear between the two stored times around ``t`` at
+    most ``max_gap_s`` apart (:func:`transport_code_coverage`); the other dimension is returned as the coordinate.'''
+    tb, how = sf.time_base(node, data)
+    if tb is None:
+        raise ValueError(f"{what}: no time base ({how})")
+    a = np.asarray(node["data"], float)
+    axes = [ax for ax in range(a.ndim) if a.shape[ax] == tb.size]
+    if len(axes) != 1:
+        raise ValueError(f"{what}: array {a.shape} with a time base of {tb.size}: the time axis cannot be decided")
+    cov = transport_code_coverage(tb, t, max_gap_s)
+    if not cov["covered"]:
+        raise ValueError(f"{what}: does not cover t = {t} s: {cov['reason']}")
+    k0, k1 = cov["bracket"]
+    w = cov["weight"]
+    v = (1 - w) * np.take(a, k0, axis=axes[0]) + w * np.take(a, k1, axis=axes[0])
+    tdim = next((ax for ax in (0, 1) if f"dim{ax}" in node and str(node.get(f"dim{ax}_units", "")).strip().lower()
+                 in TIME_UNITS), None)
+    other = [ax for ax in (0, 1) if f"dim{ax}" in node and ax != tdim]
+    coord = None if not other else np.asarray(node[f"dim{other[0]}"], float)
+    return {"values": v, "units": node.get("units", ""), "coordinate": coord,
+            "coordinate_units": None if not other else node.get(f"dim{other[0]}_units", ""),
+            "coverage": dict(cov, time_base=how), "expression": node.get("expression")}
+
+
+def kinetic_inputs(data, t, *, max_gap_s, time_window=None, profile_source=None, beam_source=None):
+    '''What a kinetic fit can take from the discharge file at ``t`` [s], besides the measurement set: the fitted
+    profiles and the beam powers.  Values keep the server's units (stated per entry); the caller assembles them
+    (``kinetic.kinetics.assemble_kinetic_inputs``, the sources module), and the transport-code sources come from
+    :func:`transport_code_sources` with ``shot_file.node_records(data)``.
+
+    @param max_gap_s Largest spacing [s] of the two stored profile times around ``t`` (no default)
+    @param time_window Full window [s] for the beam-power means (beams are left out without it)
+    @result ``{"profiles": {node: {"values", "units", "coordinate", "coordinate_units", "coverage", "expression"}},
+    "beams": {beam: {"power_mean", "units", "n_samples", "window_s"}}, "unusable": {name: reason}}``
+    '''
+    data = sf._as_data(data)
+    out = {"profiles": {}, "beams": {}, "unusable": {}}
+    for part, src_name in (("profiles", profile_source), ("beams", beam_source)):
+        trees = sorted((data.get(part) or {}).keys())
+        if not trees:
+            continue
+        if src_name is None and len(trees) > 1:
+            raise ValueError(f"the discharge file has {part} from {trees}: name one")
+        tree = src_name or trees[0]
+        if tree not in trees:
+            raise ValueError(f"the discharge file has no {part} from {tree!r} (it has {trees})")
+        group = data[part][tree]
+        if part == "profiles":
+            for name, node in group.items():
+                if not isinstance(node, dict) or node.get("kind") != "node":
+                    continue
+                if node.get("status") != "fetched":
+                    out["unusable"][name] = node.get("reason", "not available")
+                    continue
+                try:
+                    out["profiles"][name] = _at_time(node, data, t, max_gap_s, name)
+                except ValueError as e:
+                    out["unusable"][name] = str(e)
+            continue
+        if time_window is None:
+            out["unusable"]["beams"] = "no time_window given for the beam-power means"
+            continue
+        for beam, fields in group.items():
+            node = fields.get("PINJ") if isinstance(fields, dict) else None
+            if not node or node.get("status") != "fetched":
+                out["unusable"][f"beam {beam}"] = "PINJ not in the discharge file"
+                continue
+            tb, how = sf.time_base(node, data)
+            v = np.asarray(node["data"], float).ravel()
+            if tb is None or tb.size != v.size:
+                out["unusable"][f"beam {beam}"] = f"PINJ time base: {how}"
+                continue
+            sel = np.abs(tb - t) <= 0.5 * time_window
+            if not np.any(sel):
+                out["unusable"][f"beam {beam}"] = f"no PINJ sample within {time_window} s around {t} s"
+                continue
+            out["beams"][beam] = {"power_mean": float(np.mean(v[sel])), "units": node.get("units", ""),
+                                  "n_samples": int(sel.sum()), "window_s": float(time_window), "time_base": how}
+    return out
+
 
 # =====================================================================================================
 # Channel tables -> the kinetic fit's measurement set
@@ -291,8 +550,6 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
 # =====================================================================================================
 # Stored transport-code run -> current-model sources
 # =====================================================================================================
-#: Units accepted for the stored time base (factor to s); anything else is refused.
-TC_TIME_UNITS = {"ms": 1e-3, "msec": 1e-3, "s": 1.0, "sec": 1.0}
 #: Units accepted per stored point (factor to Pa, A/m^2, m); anything else, or no units, is refused.
 TC_DATA_UNITS = {
     "EQU:PRESS_BEAM": {"pa": 1.0, "n/m^2": 1.0, "n/m**2": 1.0, "kpa": 1e3},
@@ -322,7 +579,7 @@ def transport_code_coverage(times, t, max_gap_s):
 def transport_code_values(pulled, tree, t, max_gap_s, points=("EQU:PRESS_BEAM", "HCD:J_CD", "EQU:RMAJ0")):
     '''Values of stored transport-code points at ``t`` [s] from a :func:`load_pull` dict, in Pa, A/m^2 and m.
 
-    Time is the node's ``dim0`` in its stored units (:data:`TC_TIME_UNITS`) on the LAST axis of its data; the data
+    Time is the node's ``dim0`` in its stored units (:data:`TIME_UNITS`) on the LAST axis of its data; the data
     are converted from their stored units (:data:`TC_DATA_UNITS`); missing or unknown units are refused, as is a
     missing point.  Every point must share the first point's time grid; ``max_gap_s`` [s] (no default) is the
     largest spacing of the two stored times around ``t``.'''
@@ -332,14 +589,14 @@ def transport_code_values(pulled, tree, t, max_gap_s, points=("EQU:PRESS_BEAM", 
             raise ValueError(f"transport-code point {p} not in the pulled data"
                              + (f" ({rec['error']})" if rec and "error" in rec else ""))
         tu = str(rec.get("dim0_units", "")).strip().lower()
-        if tu not in TC_TIME_UNITS:
+        if tu not in TIME_UNITS:
             raise ValueError(f"transport-code point {p}: time units {rec.get('dim0_units')!r} not one of "
-                             f"{sorted(TC_TIME_UNITS)}: refused")
+                             f"{sorted(TIME_UNITS)}: refused")
         du = str(rec.get("units", "")).strip().lower().replace(" ", "")
         table = TC_DATA_UNITS.get(p)
         if table is None or du not in table:
             raise ValueError(f"transport-code point {p}: units {rec.get('units')!r} not known here: refused")
-        d, tp = np.asarray(rec["data"], float) * table[du], np.asarray(rec["dim0"], float) * TC_TIME_UNITS[tu]
+        d, tp = np.asarray(rec["data"], float) * table[du], np.asarray(rec["dim0"], float) * TIME_UNITS[tu]
         if d.shape[-1] != tp.size:
             raise ValueError(f"transport-code point {p}: last data axis {d.shape} does not match its time axis")
         return d, tp
