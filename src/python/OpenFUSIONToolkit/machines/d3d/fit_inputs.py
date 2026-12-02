@@ -118,6 +118,49 @@ def _uncertainty_record(arrays, groups, src):
             "text": f"EFIT run {src}: 1 / stored fit weight (weights stored folded with the uncertainty)"}
 
 
+def _constants_kfile(run, t, kfile_name, src, time_tol_s, what):
+    '''``(name, namelist)`` of the stored k-file whose constants a bit rule takes: ``kfile_name`` when given, else
+    the one at ``t``, else the only one.'''
+    ks = {name: n for name, n in (run.get("kfiles") or {}).items() if isinstance(n, dict) and n.get("kind") == "node"}
+    if kfile_name is not None:
+        if kfile_name not in ks:
+            raise ValueError(f"ip_kfile {kfile_name!r} is not a stored k-file of source {src!r} ({sorted(ks)})")
+        name = kfile_name
+    else:
+        at_t = [k for k, n in ks.items() if abs(float(n.get("time_s", np.nan)) - t) <= time_tol_s]
+        cands = at_t or list(ks)
+        if len(cands) != 1:
+            raise ValueError(f"{what}: {'no' if not cands else 'more than one'} stored k-file to take the constants "
+                             f"from ({sorted(ks)}): name one with ip_kfile=...")
+        name = cands[0]
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        p = os.path.join(tmp, name)
+        with open(p, "w") as fh:
+            fh.write(str(ks[name]["data"]))
+        from .device import _read_namelist
+        return name, _read_namelist(p)
+
+
+def _e_coil_sigma_kfile(arrays, run, t, time_window, device, ip_kfile, src, time_tol_s):
+    '''E-coil uncertainties [A] by EFIT's bit rule ``max(SERROR |I|, VBIT BITEC)`` of :func:`.tables.kfile_tables`
+    with the constants of a stored k-file (the one ``ip_sigma="kfile"`` uses) and the measured E-coil currents of the
+    stored arrays.  Returns ``(sigma, record)``.'''
+    from .tables import kfile_tables
+    name, nl = _constants_kfile(run, t, ip_kfile, src, time_tol_s, "e_coil_sigma='kfile'")
+    need = [k for k in ("SERROR", "VBIT", "BITEC") if k not in nl]
+    if need:
+        raise ValueError(f"e_coil_sigma='kfile': k-file {name} lacks {need}")
+    ne = len(device.e_coils["labels"])
+    cur = np.ravel(np.asarray(arrays["ECCURT"], float))[:ne]
+    sub = {k: nl[k] for k in ("SERROR", "VBIT", "BITEC")}
+    sub.update(ECURRT=list(cur), FWTEC=[0.0] * ne, IECURR=1)
+    tab = kfile_tables(sub, device, groups=["pf_current"], sigma_model="default", time=t,
+                       time_window=time_window).tables["pf_current"]
+    return np.asarray(tab.sigma, float), {"route": "k-file bit rule", "kfile": name, "rule": tab.meta["sigma_rule"],
+                                          "kfile_sha256": run["kfiles"][name].get("sha256")}
+
+
 def _ip_table(arrays, run, t, time_window, device, ip_sigma, ip_kfile, src, time_tol_s):
     '''The ``ip`` table of the stored-array route when the run stores no Ip fit weight: EFIT's bit rule
     ``max(SERROR |Ip|, VBIT BITIP)`` with the constants of a k-file of the discharge (``ip_sigma="kfile"``, the rule
@@ -135,24 +178,7 @@ def _ip_table(arrays, run, t, time_window, device, ip_sigma, ip_kfile, src, time
     if isinstance(ip_sigma, str):
         if ip_sigma not in IP_SIGMA_SOURCES:
             raise ValueError(f"ip_sigma must be one of {IP_SIGMA_SOURCES} or a value [A]")
-        if ip_kfile is not None:
-            if ip_kfile not in ks:
-                raise ValueError(f"ip_kfile {ip_kfile!r} is not a stored k-file of source {src!r} ({sorted(ks)})")
-            name = ip_kfile
-        else:
-            at_t = [k for k, n in ks.items() if abs(float(n.get("time_s", np.nan)) - t) <= time_tol_s]
-            cands = at_t or list(ks)
-            if len(cands) != 1:
-                raise ValueError(f"ip_sigma='kfile': {'no' if not cands else 'more than one'} stored k-file to take "
-                                 f"the constants from ({sorted(ks)}): name one with ip_kfile=...")
-            name = cands[0]
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            p = os.path.join(tmp, name)
-            with open(p, "w") as fh:
-                fh.write(str(ks[name]["data"]))
-            from .device import _read_namelist
-            nl = _read_namelist(p)
+        name, nl = _constants_kfile(run, t, ip_kfile, src, time_tol_s, "ip_sigma='kfile'")
         need = [k for k in ("SERROR", "VBIT", "BITIP", "FWTCUR") if k not in nl]
         if need:
             raise ValueError(f"ip_sigma='kfile': k-file {name} lacks {need}")
@@ -207,8 +233,10 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
     (EFIT's bit rule ``max(SERROR |Ip|, VBIT BITIP)`` of :func:`.tables.kfile_tables` with the constants and the
     Ip weight ``FWTCUR`` of a k-file of the discharge in the file: the one at ``t``, else the only one, else
     ``ip_kfile``) or a value [A]; refused when the run stores its Ip weight
-    @param ip_kfile Name of the stored k-file whose constants ``ip_sigma="kfile"`` uses
-    @param reader_options Further options of the reader (e.g. ``efit_constants``, ``unfitted_coils``); with
+    @param ip_kfile Name of the stored k-file whose constants ``ip_sigma="kfile"`` (and ``e_coil_sigma="kfile"``) use
+    @param reader_options Further options of the reader (e.g. ``efit_constants``, ``unfitted_coils``, and on the
+    stored-array route ``e_coil_role`` with ``e_coil_sigma``: a value [A] or ``"kfile"``, EFIT's bit rule
+    ``max(SERROR |I|, VBIT BITEC)`` with the constants of the k-file ``ip_sigma="kfile"`` uses); with
     ``kfile=True`` the uncertainty model ``sigma_model`` must be named (:data:`.tables.KFILE_SIGMA_MODELS`)
     @result :class:`.tables.SliceTables`; ``meta`` adds ``fit_kind``, ``discharge``, ``efit_source``, ``input``,
     ``uncertainty_source`` and, for the EFIT arrays, ``time_base``, ``assumptions`` (units the server did not state)
@@ -293,6 +321,12 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
         if ip_from_run and ip_sigma is not None:
             raise ValueError("ip_sigma is given but the EFIT run stores its plasma-current fit weight (FWTPASMA): "
                              "remove ip_sigma")
+        if isinstance(reader_options.get("e_coil_sigma"), str):
+            if reader_options["e_coil_sigma"] != "kfile":
+                raise ValueError("e_coil_sigma must be 'kfile' or a value [A]")
+            reader_options = dict(reader_options)
+            reader_options["e_coil_sigma"], meta["uncertainty_source"]["nodes"]["e_coil"] = _e_coil_sigma_kfile(
+                arrays, run, t, time_window, device, ip_kfile, src, time_tol_s)
         out = efit_array_tables(arrays, device, time_window=time_window, flux_storage=flux_storage,
                                 flux_reference=flux_reference, groups=[g for g in groups if ip_from_run or g != "ip"],
                                 er_corrected=er_corrected, **reader_options)
@@ -524,7 +558,7 @@ def _gfile_start(data, t, path, cocos, source):
 # =====================================================================================================
 _COPY_META = ("sigma_rule", "sigma_model_id", "weight_convention", "sigma_source", "coils_form", "coils_form_rule",
               "coils_form_evidence", "FITSIREF", "reference_convention", "siref", "NSLREF", "kersil", "bit_source",
-              "coil_roles", "IECURR", "units", "current_convention", "not_fitted_by_efit", "unfitted_coils",
+              "coil_roles", "e_coil_role", "not_scored", "IECURR", "units", "current_convention", "not_fitted_by_efit", "unfitted_coils",
               "er_corrected", "KEECUR", "n_active", "no_data_sentinel")
 
 

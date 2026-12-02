@@ -69,6 +69,10 @@ EFIT_SIGMA_FLOOR = 1.0e-10
 KERSIL_CONSTANTS = ("ERRSIL", "SICONT", "ERSIL8")
 #: Treatments of coils EFIT gave fit weight 0 (:func:`kfile_tables`, :func:`efit_array_tables`).
 UNFITTED_COIL_RULES = ("score", "drop")
+#: Roles the caller may state for every E-coil on the stored-array route (:func:`efit_array_tables`, ``e_coil_role``):
+#: ``"held"`` (currents held at the measured values, EFIT's ``IECURR = 1``), ``"fitted"`` (measurement rows in the
+#: solve) or ``"free"`` (no constraint in the solve; scored as a cross-check).
+E_COIL_ROLES = ("held", "fitted", "free")
 
 
 def flux_gauge(in1, coils, ref_index, flux_scale, stated=None):
@@ -473,7 +477,10 @@ def _coil_table(nl, device, table, arrays, unfitted_coils, stored):
                 roles[lab] = "fitted" if w > 0 else "free"
             else:
                 roles[lab] = "held" if iecurr == 1.0 else "undetermined"
-    extra = {"coil_roles": roles, "IECURR": iecurr, "bit_source": "; ".join(src), "units": "A per turn",
+    erole = sorted({roles[lab] for lab in names.get("ECURRT", []) if lab in roles})
+    extra = {"coil_roles": roles, "e_coil_role": {"role": erole[0] if len(erole) == 1 else erole, "stated": False,
+                                                  "rule": f"from the k-file's IECURR = {iecurr}"},
+             "IECURR": iecurr, "bit_source": "; ".join(src), "units": "A per turn",
              "current_convention": {"BRSP": "k-file ampere-turns / TURNFC: amperes per turn of the description",
                                     "ECURRT": "as written (A)"},
              "device_turns": dict(zip(device.f_coils["labels"], (float(x) for x in device.f_coils["turns"]))),
@@ -577,8 +584,42 @@ WEIGHT_CONVENTION = "folded"
 FOLDED_WEIGHT_RTOL = 1.0e-6
 
 
+def _state_e_coil_role(t, nf, ne, roles, role, e_coil_sigma):
+    '''Apply a stated E-coil role to the coil table ``t`` of :func:`efit_array_tables` (E-coils are its last ``ne``
+    channels) and return the record.  E-coils with fit weight 0 and no stored uncertainty take ``e_coil_sigma``;
+    ``"fitted"`` and ``"free"`` E-coils must have an uncertainty, ``"held"`` E-coils without one are held but not
+    scored.'''
+    idx = np.arange(nf, nf + ne)
+    sig = np.asarray(t.sigma, float).copy()
+    src = "stored (1 / fit weight, or SIGECC)"
+    if e_coil_sigma is not None:
+        given = np.asarray(e_coil_sigma, float).ravel()
+        given = np.full(ne, given[0]) if given.size == 1 else given
+        if given.size != ne or np.any(~np.isfinite(given)) or np.any(given <= 0):
+            raise ValueError(f"e_coil_sigma must be one finite value > 0 or {ne} of them (one per E-coil) [A]")
+        fill = ~np.isfinite(sig[idx])
+        sig[idx[fill]] = given[fill]
+        src = "e_coil_sigma (stated) where the arrays hold none"
+    meas = np.asarray(t.measured, float)
+    good = np.isfinite(meas[idx]) & np.isfinite(sig[idx]) & (sig[idx] > 0)
+    if role in ("fitted", "free") and not np.all(good):
+        bad = [t.labels[i] for i, g in zip(idx, good) if not g]
+        raise ValueError(f"e_coil_role={role!r}: E-coils {bad} have no uncertainty (no fit weight, no stored SIGECC): "
+                         "give e_coil_sigma; a fitted or free E-coil is scored, which needs one")
+    valid, weight = np.asarray(t.valid, bool).copy(), np.asarray(t.weight, float).copy()
+    valid[idx], weight[idx] = good, np.where(good, 1.0, 0.0)
+    t.sigma, t.valid, t.weight = np.where(np.isfinite(sig), sig, np.nan), valid, weight
+    for i in idx:
+        roles[t.labels[i]] = role
+    return {"role": role, "stated": True, "uncertainty": src,
+            "scored": [t.labels[i] for i, g in zip(idx, good) if g],
+            "rule": {"held": "currents held at the measured values (EFIT IECURR = 1)",
+                     "fitted": "measurement rows in the solve", "free": "no constraint in the solve; scored"}[role]}
+
+
 def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_reference=None, groups=None,
-                      flux_scale=-TWO_PI, er_corrected=None, unfitted_coils="score"):
+                      flux_scale=-TWO_PI, er_corrected=None, unfitted_coils="score", e_coil_role=None,
+                      e_coil_sigma=None):
     '''Channel tables from the stored measurement arrays of one EFIT time (EFIT's own uncertainties).
 
     @param arrays ``{node name: array at this time}`` (names of :data:`EFIT_GROUP_NODES` and
@@ -589,8 +630,16 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
     ``"relative"`` (to the measured reference flux ``PSIREF`` of loop ``flux_reference``)
     @param flux_scale Multiplies ``SILOPT``, ``SIGSIL`` and ``PSIREF`` [Wb/rad] (default ``-2 pi``)
     @param er_corrected Whether ``TANGAM`` is E_r-corrected (stated; required for the MSE group)
-    @param unfitted_coils As in :func:`kfile_tables`; every coil's role is ``"fitted"`` (weight > 0) or ``"free"``
-    (the arrays carry no ``IECURR``, so no coil is ``"held"``)
+    @param unfitted_coils As in :func:`kfile_tables`; without ``e_coil_role`` every coil's role is ``"fitted"``
+    (weight > 0) or ``"free"`` (the arrays carry no ``IECURR``, so no coil is ``"held"``).  An unfitted coil with no
+    uncertainty (no stored ``SIG*``, no ``e_coil_sigma``) cannot be scored: it is invalid; every coil that is not
+    scored is named in ``meta["not_scored"]``
+    @param e_coil_role ``None`` (the roles above) or one of :data:`E_COIL_ROLES` for every E-coil, stated by the
+    caller (what EFIT did with the measured E-coil currents is a namelist option the arrays do not carry):
+    ``"held"`` as EFIT's ``IECURR = 1``; ``"fitted"`` needs an uncertainty for every E-coil; ``"free"`` E-coils are
+    scored (valid, weight 1) and so need an uncertainty as well.  Recorded as ``meta["e_coil_role"]``
+    @param e_coil_sigma Uncertainty [A] of the E-coil currents (one value or one per E-coil) for E-coils with fit
+    weight 0 and no stored ``SIGECC``; only with ``e_coil_role``
 
     Uncertainties (:data:`WEIGHT_CONVENTION`): an EFIT run stores its fit weights folded with the uncertainty,
     ``FWT = w / SIG``.  A channel with ``FWT > 0`` has the uncertainty ``1 / FWT`` and weight 1; a channel with
@@ -610,6 +659,10 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
         raise ValueError("flux_storage must be 'relative' or 'absolute' (stated; the arrays do not say)")
     if unfitted_coils not in UNFITTED_COIL_RULES:
         raise ValueError(f"unfitted_coils must be one of {UNFITTED_COIL_RULES}")
+    if e_coil_role is not None and e_coil_role not in E_COIL_ROLES:
+        raise ValueError(f"e_coil_role must be None or one of {E_COIL_ROLES}")
+    if e_coil_sigma is not None and e_coil_role is None:
+        raise ValueError("e_coil_sigma is used only with a stated e_coil_role")
     groups = list(groups or [g for g in ("flux_loop", "bpol_probe", "pf_current", "ip", "diamagnetic_flux", "mse")
                              if EFIT_GROUP_NODES["f_coil" if g == "pf_current" else g][0] in A])
 
@@ -685,7 +738,13 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
             t = build(g, [(EFIT_GROUP_NODES["f_coil"], nf), (EFIT_GROUP_NODES["e_coil"], ne)],
                       device.labels(g), {"coil_names": device.labels(g)}, scale=scale, coil_rule=unfitted_coils)
             wt = t.meta["efit_fit_weight"]
-            t.meta.update(coil_roles={lab: ("fitted" if wt[i] > 0 else "free") for i, lab in enumerate(t.labels)},
+            roles = {lab: ("fitted" if wt[i] > 0 else "free") for i, lab in enumerate(t.labels)}
+            erec = {"role": None, "stated": False, "rule": "each coil by its stored fit weight: 'fitted' above 0, "
+                                                            "else 'free'"}
+            if e_coil_role is not None:
+                erec = _state_e_coil_role(t, nf, ne, roles, e_coil_role, e_coil_sigma)
+            t.meta.update(coil_roles=roles, e_coil_role=erec,
+                          not_scored=[lab for lab, v in zip(t.labels, t.valid) if not v],
                           units="A per turn", unfitted_coils=unfitted_coils,
                           current_convention={"FCCURT": "ampere-turns / TURNFC: amperes per turn of the description",
                                               "ECCURT": "as stored (A)"},

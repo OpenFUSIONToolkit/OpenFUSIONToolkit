@@ -426,6 +426,58 @@ def _arrays():
             "A1GAM": [0.7, 0.7], "A2GAM": [0.6, 0.6], "A3GAM": [0.1, 0.1], "A4GAM": [0.0, 0.0]}
 
 
+def test_e_coil_roles_alike_on_the_kfile_and_stored_array_routes(tmp_path, device):
+    '''A k-file with IECURR = 1 holds its E-coils; the stored arrays of the same slice with e_coil_role="held" and
+    the k-file's bit-rule uncertainty, max(0.03 x 2000, 10 x 10) = 100 A, give the same roles and the same E-coil
+    values; the F-coil roles follow the fit weights on both routes.'''
+    kt = d3d.kfile_tables(_kfile(tmp_path), device, er_corrected=True, **KW).tables["pf_current"]
+    arr = {k: v for k, v in _arrays().items() if k != "SIGECC"}
+    arr["ECCURT"] = [2.0e3] * 6
+    at = d3d.efit_array_tables(arr, device, time_window=0.02, flux_storage="absolute", groups=["pf_current"],
+                               e_coil_role="held", e_coil_sigma=100.0).tables["pf_current"]
+    assert at.labels == kt.labels and at.meta["coil_roles"] == kt.meta["coil_roles"]
+    assert all(kt.meta["coil_roles"][c] == "held" for c in d3d.E_COILS)
+    assert at.meta["e_coil_role"]["role"] == kt.meta["e_coil_role"]["role"] == "held"
+    e = [kt.labels.index(c) for c in d3d.E_COILS]
+    for name in ("measured", "sigma", "weight", "valid"):
+        assert np.array_equal(getattr(at, name)[e], getattr(kt, name)[e]), name
+    assert np.allclose(at.measured[:18], kt.measured[:18], rtol=1e-15)                  # amperes per turn on both
+    # the same with the uncertainty one per coil
+    at2 = d3d.efit_array_tables(arr, device, time_window=0.02, flux_storage="absolute", groups=["pf_current"],
+                                e_coil_role="held", e_coil_sigma=[100.0] * 6).tables["pf_current"]
+    assert np.array_equal(at2.sigma, at.sigma)
+
+
+def test_stated_e_coil_roles_score_free_and_fitted_coils(device):
+    '''Without a stated role an E-coil EFIT did not fit and with no uncertainty is not scored, and is named; a stated
+    "free" or "fitted" role needs an uncertainty and scores every E-coil (valid, weight 1); "held" without one holds
+    the coils without scoring them.'''
+    kw = dict(time_window=0.02, flux_storage="absolute", groups=["pf_current"])
+    bare = {k: v for k, v in _arrays().items() if k != "SIGECC"}
+    d = d3d.efit_array_tables(bare, device, **kw).tables["pf_current"]
+    e = [d.labels.index(c) for c in d3d.E_COILS]
+    assert not d.valid[e].any() and d.meta["not_scored"] == list(d3d.E_COILS)
+    assert all(d.meta["coil_roles"][c] == "free" for c in d3d.E_COILS) and not d.meta["e_coil_role"].get("stated")
+    for role in ("free", "fitted"):
+        with pytest.raises(ValueError, match=f"e_coil_role='{role}': E-coils .* have no uncertainty"):
+            d3d.efit_array_tables(bare, device, e_coil_role=role, **kw)
+        t = d3d.efit_array_tables(bare, device, e_coil_role=role, e_coil_sigma=50.0, **kw).tables["pf_current"]
+        assert t.valid[e].all() and np.all(t.weight[e] == 1.0) and np.all(t.sigma[e] == 50.0)
+        assert all(t.meta["coil_roles"][c] == role for c in d3d.E_COILS) and t.meta["not_scored"] == []
+        assert np.array_equal(t.sigma[:18], d.sigma[:18], equal_nan=True)            # F-coils unchanged
+    # stored SIGECC is used before a stated value
+    t = d3d.efit_array_tables(_arrays(), device, e_coil_role="free", e_coil_sigma=50.0, **kw).tables["pf_current"]
+    assert np.all(t.sigma[e] == 1.0)
+    h = d3d.efit_array_tables(bare, device, e_coil_role="held", **kw).tables["pf_current"]
+    assert all(h.meta["coil_roles"][c] == "held" for c in d3d.E_COILS) and h.meta["e_coil_role"]["scored"] == []
+    with pytest.raises(ValueError, match="e_coil_sigma is used only with a stated e_coil_role"):
+        d3d.efit_array_tables(bare, device, e_coil_sigma=50.0, **kw)
+    with pytest.raises(ValueError, match="e_coil_role must be None or one of"):
+        d3d.efit_array_tables(bare, device, e_coil_role="pinned", **kw)
+    with pytest.raises(ValueError, match="e_coil_sigma must be one finite value"):
+        d3d.efit_array_tables(bare, device, e_coil_role="free", e_coil_sigma=[1.0, 2.0], **kw)
+
+
 def test_efit_array_tables_read_folded_weights(device):
     '''The uncertainty is 1 / FWT with weight 1 (FWT = 0: not fitted); a stored SIG is only checked; the same
     tables without any stored SIG; SIG x FWT != 1 is refused; the convention is recorded in every table.'''

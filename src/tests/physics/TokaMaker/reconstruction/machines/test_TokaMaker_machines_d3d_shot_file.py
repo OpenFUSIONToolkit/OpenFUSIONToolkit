@@ -593,6 +593,15 @@ def test_stored_tree_shape_fetches_magnetics_and_mse(tmp_path, device):
     assert ip.measured[0] == pytest.approx(1.0e6 + 0.0) and ip.sigma[0] == pytest.approx(0.03 * 1.0e6, rel=1e-14)
     assert st.meta["uncertainty_source"]["nodes"]["ip"] == {"route": "k-file bit rule", "kfile": "kfile_test",
                                                             "rule": "max(SERROR |x|, VBIT bit)"}
+    # E-coils stated held, their uncertainty by the same k-file's bit rule: max(0.03 x 1.0, 10 x 10) = 100 A
+    st3 = d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", ip_sigma="kfile", e_coil_role="held",
+                           e_coil_sigma="kfile")
+    pf = st3.tables["pf_current"]
+    e = [pf.labels.index(c) for c in d3d.E_COILS]
+    assert all(pf.meta["coil_roles"][c] == "held" for c in d3d.E_COILS) and pf.meta["e_coil_role"]["role"] == "held"
+    assert np.allclose(pf.sigma[e], 100.0, rtol=1e-14) and pf.valid[e].all() and np.all(pf.weight[e] == 1.0)
+    assert st3.meta["uncertainty_source"]["nodes"]["e_coil"]["kfile"] == "kfile_test"
+    assert pf.meta["coil_roles"]["F1A"] == st.tables["pf_current"].meta["coil_roles"]["F1A"] == "fitted"
     st2 = d3d.slice_tables(path, 2.51, time_window=0.02, flux_storage="absolute", ip_sigma="kfile")
     assert st2.tables["ip"].measured[0] == pytest.approx(1.0e6 + 0.001)       # the stored Ip of that time
     # a run that stores its Ip weight takes no ip_sigma
