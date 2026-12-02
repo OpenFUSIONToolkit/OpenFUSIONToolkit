@@ -251,8 +251,11 @@ result.record                      # every setting, default and diagnostic in ef
   \f$ T_i \f$ is not measured inside the boundary is refused unless an assumption is named) or
   `kinetic.current_model.KineticProfiles` (on \f$ \hat{\psi} \f$).
 - `sources`: `kinetic.current_model.SourceProfiles` (`SourceProfiles(psi_n)` for none).
-- `boundary`: the anchor outline (R, Z) [m]; `F0` = \f$ R B_\phi \f$ [T m] signed; `start`: \f$ \psi \f$ on the mesh
-  nodes (for example `kinetic.forward.psi_on_nodes` of a prior g-file). A new solver has no solved equilibrium to
+- `boundary`: the anchor outline (R, Z) [m]; `F0` = \f$ R B_\phi \f$ [T m] signed; `start`: \f$ \psi \f$ on the
+  solver's nodes, or a callable that returns it from the solver's node coordinates (for example
+  `lambda nodes: psi_on_nodes(nodes, ...)` with `kinetic.forward.psi_on_nodes` of a prior g-file). With finite
+  elements of order 2 (the default) or more the solver has nodes that are not mesh vertices, known only once the
+  reconstruction has set up its solver inside `run()`: the callable is called then. A new solver has no solved equilibrium to
   evaluate the current model on, so the first run from \f$ \psi \f$ also needs `initial_profiles` = \f$ (\hat{\psi},
   \langle j_\phi \rangle, p) \f$ for one starting solve (for example the prior equilibrium's current density and the
   kinetic pressure); it is a starting state, not part of the answer.

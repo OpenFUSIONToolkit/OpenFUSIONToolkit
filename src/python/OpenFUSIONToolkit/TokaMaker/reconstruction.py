@@ -1333,9 +1333,12 @@ class kinetic_slice_data():
         @param boundary Anchor of the forward solve: (R, Z) points [m] of a prior equilibrium's last closed flux surface,
         shape (n, 2)
         @param F0 Vacuum \f$ R B_\phi \f$ [T m], signed as the discharge
-        @param start Starting state of the fit: \f$ \psi \f$ on the mesh nodes [Wb/rad] in TokaMaker's convention (for
-        example `kinetic.forward.psi_on_nodes` of a prior equilibrium), or an equilibrium copy of the reconstruction's
-        own solver (a previous result's @ref kinetic_slice_result.equilibrium "equilibrium()")
+        @param start Starting state of the fit: \f$ \psi \f$ on the solver's nodes [Wb/rad] in TokaMaker's convention
+        (for example `kinetic.forward.psi_on_nodes` of a prior equilibrium); a callable that returns it from the
+        solver's node coordinates (array (n, 2) of R, Z [m]), called once the solver is set up (with finite elements
+        of order 2 or more the solver has nodes that are not mesh vertices, so they are known only then); or an
+        equilibrium copy of the reconstruction's own solver (a previous result's
+        @ref kinetic_slice_result.equilibrium "equilibrium()")
         @param coil_roles Coil name -> `'fitted'`, `'held'` or `'free'`; None: `measurements.groups['pf_current'].meta['coil_roles']`
         @param reference_points Points of the anchor equilibrium that are only recorded (displacement of the fitted
         boundary): `'x_points'` [(R, Z), ...] and `'strike_points'` {name: (R, Z)}
@@ -1352,7 +1355,7 @@ class kinetic_slice_data():
         self.boundary = boundary
         ## Vacuum \f$ R B_\phi \f$ [T m]
         self.F0 = F0
-        ## Starting state (psi on the mesh nodes, or an equilibrium copy of the reconstruction's solver)
+        ## Starting state (psi on the solver's nodes, a callable of the node coordinates, or an equilibrium copy)
         self.start = start
         ## Coil roles (None: from the measurement set)
         self.coil_roles = coil_roles
@@ -1582,7 +1585,7 @@ class kinetic_reconstruction():
         import copy
         from .kinetic import forward as kinetic_forward
         from .kinetic import speed as kinetic_speed
-        if isinstance(data.start, numpy.ndarray) and data.initial_profiles is None:
+        if (isinstance(data.start, numpy.ndarray) or callable(data.start)) and data.initial_profiles is None:
             # on every run: psi on the mesh nodes is not a solved equilibrium to evaluate the current model on
             raise ValueError('a run that starts from psi on the mesh nodes has no solved equilibrium to evaluate the '
                              'current model on: give initial_profiles (x, <j_phi>, p)')
@@ -1617,7 +1620,10 @@ class kinetic_reconstruction():
             raise ValueError('mode must be one of {0}'.format(list(KINETIC_MODES)))
         d = self._select(data, time)
         fm = self._forward_model_for(d, label)
+        start = d.start
+        if callable(start):
+            start = numpy.asarray(start(numpy.asarray(fm.gs.r)[:, :2].copy()), dtype=numpy.float64)
         fr = kinetic_fit.reconstruct(fm, d.kinetics, d.sources, self.model_settings, settings=self.fit_settings,
-                                     params0=d.params0, start=d.start, initial_profiles=d.initial_profiles, label=label,
+                                     params0=d.params0, start=start, initial_profiles=d.initial_profiles, label=label,
                                      speed=self.speed)
         return kinetic_slice_result(time, fr)

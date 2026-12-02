@@ -20,6 +20,10 @@ the solver's multithreaded sums need not be bitwise repeatable):
 * fit: through the class, one free parameter (the bootstrap multiplier ``s_bs``; the plasma-current target joins as
   the fit's default ``ip_target='fitted'`` makes it), every other setting the helper package's default.
 
+A start given as a callable is then handed the solver's node coordinates once a new reconstruction has set up its
+solver (finite elements of order 2: more nodes than mesh vertices), where it evaluates the written g-file's flux
+with ``kinetic.forward.psi_on_nodes`` and stops the run before the fit.
+
 Checked: the fit's status is a convergence, each fitted parameter returns to its true value within 3 of its own Laplace
 sigmas (the noisy-closure bound of ``test_TokaMaker_kinetic_closure_default``), the g-file of the fitted equilibrium is
 written by TokaMaker's writer and reads back, and the class gives EXACTLY the result of calling
@@ -173,6 +177,33 @@ def child(out):
     rec["direct"] = dict(status=fr.status, wall=time.perf_counter() - t0)
     rec["identity"] = compare(dict(fit=res.fit, psi=np.array(recon.gs.get_psi(False))),
                               dict(fit=fr, psi=np.array(fm_d.gs.get_psi(False))))
+    # a start given as a callable of the solver's nodes: psi of the written g-file on them (finite elements of order
+    # 2, so the solver has nodes that are not mesh vertices); the run stops in the callable, before the fit
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
+
+    class _Stop(Exception):
+        pass
+    seen = {}
+
+    def start_from_gfile(nodes):
+        eq = GEQDSKEquilibrium("kinetic_fit.geqdsk")
+        psi = FW.psi_on_nodes(nodes, eq.R_grid, eq.Z_grid, eq.psi_RZ, -np.sign(eq.psi_boundary - eq.psi_axis))
+        seen.update(nodes=np.array(nodes), psi_size=int(psi.size), psi_finite=bool(np.all(np.isfinite(psi))))
+        raise _Stop()
+    recon_c = kinetic_reconstruction(env, mesh_file, machine={"name": "DIII-D-like test case", "vsc": dict(_VSC), "r0": R0},
+                                     fit_settings=FIT.FitSettings(free=_FREE))
+    data_c = kinetic_slice_data(ms, kin, src, bnd, R0 * B0, start=start_from_gfile, coil_roles=roles,
+                                initial_profiles=init, params0=dict(_P0))
+    try:
+        recon_c.run(data_c, ms.time, mode="slice", label="slice")
+        rec["callable_start"] = dict(stopped=False)
+    except _Stop:
+        rec["callable_start"] = dict(stopped=True, n_nodes=int(seen["nodes"].shape[0]), psi_size=seen["psi_size"],
+                                     psi_finite=seen["psi_finite"], n_psi_solver=int(psi0.size),
+                                     n_mesh_points=int(load_gs_mesh(mesh_file)[0].shape[0]),
+                                     nodes_equal=bool(np.array_equal(seen["nodes"], np.asarray(recon.gs.r)[:, :2])))
+    except Exception as exc:  # noqa: BLE001
+        rec["callable_start"] = dict(stopped=False, error=f"{type(exc).__name__}: {exc}")
     rec["wall_total"] = time.perf_counter() - t_all
     with open(out, "w") as fh:
         json.dump(rec, fh, indent=1, default=str)
@@ -213,6 +244,14 @@ def test_class_equals_direct_call(result):
     assert result["direct"]["status"] == result["class"]["status"]
     assert idn["num_diff"] == 0 and idn["other_diff"] == 0 and idn["only_one"] == 0, idn
     assert idn["num_equal"] > 1000, idn
+
+
+def test_callable_start_gets_the_solvers_nodes(result):
+    c = result["callable_start"]
+    assert c["stopped"], c
+    # order 2: more solver nodes than mesh vertices; the callable sees exactly the solver's nodes
+    assert c["n_nodes"] == c["n_psi_solver"] == c["psi_size"] > c["n_mesh_points"], c
+    assert c["nodes_equal"] and c["psi_finite"], c
 
 
 # ------------------------------------------------------------------ interface checks (no solver)
@@ -312,6 +351,12 @@ def test_psi_start_of_a_new_solver_needs_initial_profiles():
     with pytest.raises(ValueError, match="initial_profiles"):
         r.run(d, 1.0, mode="slice")
     assert r.forward_model is sentinel
+    # the same for a start given as a callable of the solver's nodes
+    d = kinetic_slice_data(MeasurementSet("test", 1.0, 0.01, {}), None, None, None, -3.4, start=lambda nodes: nodes[:, 0])
+    r = _recon()
+    with pytest.raises(ValueError, match="initial_profiles"):
+        r.run(d, 1.0, mode="slice")
+    assert r.forward_model is None
 
 
 if __name__ == "__main__":
