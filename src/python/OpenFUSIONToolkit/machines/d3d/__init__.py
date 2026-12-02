@@ -63,7 +63,8 @@ checks its ``F0`` against them, and :func:`to_constraints` maps the constraints 
 frame with the same module.
 '''
 from .checks import thomson_check
-from .device import E_COILS, F_COILS, Device, device_from_mhdin
+from .device import E_COILS, F_COILS, Device, device_from_mhdin, device_from_omas
+from .equilibrium import gfile_arrays, write_gfile
 from .fetch import (BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODES, THOMSON_QUANTITIES, TRANSPORT_CODE_POINTS,
                     Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
                     request_nodes, run_command, run_fetch)
@@ -77,7 +78,7 @@ from .tables import (EFIT_DEFAULTS, EFIT_REQUIRED_NODES, ChannelTable, SliceTabl
 
 __all__ = [
     # device
-    "F_COILS", "E_COILS", "Device", "device_from_mhdin",
+    "F_COILS", "E_COILS", "Device", "device_from_mhdin", "device_from_omas",
     # fetch
     "fetch_discharge", "Connection", "request_nodes", "Node", "FetchError", "FetchPlan", "compose_fetch",
     "compose_copy", "run_fetch", "run_command", "load_pull", "OPEN_A_CONNECTION", "PROFILE_FIT_NODES", "BEAM_NAMES",
@@ -92,6 +93,8 @@ __all__ = [
     "FIT_KINDS", "IP_SIGMA_SOURCES", "COIL_TURN_CONVERSIONS", "coil_turns_check", "slice_tables", "kinetic_inputs",
     "to_measurement_set", "to_constraints", "discharge_orientation", "transport_code_coverage",
     "transport_code_values", "transport_code_sources",
+    # the run's g-file
+    "gfile_arrays", "write_gfile",
     # checks
     "thomson_check",
 ]

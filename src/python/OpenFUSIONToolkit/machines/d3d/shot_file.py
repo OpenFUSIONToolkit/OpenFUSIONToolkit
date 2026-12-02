@@ -13,7 +13,7 @@ Layout (every group and dataset name below is fixed; ``<tree>`` is the tree name
 | ``/meta/requests/<NNN>`` | ``request_json``: the exact request of one fetch call (options, node lists, commands, outcome) |
 | ``/device`` | the machine description used: sensor and coil tables (:func:`store_device`), or the user's ``mhdin.dat`` as stored bytes (:func:`store_device_file`); source file name and SHA-256 |
 | ``/efit/<tree>/measurements/<NODE>`` | the EFIT run's measurement block: magnetics, coil currents, Ip, diamagnetic flux, ``MTIME`` |
-| ``/efit/<tree>/geqdsk/<NODE>`` | ``BCENTR``, ``RZERO``, ``GTIME`` of the same run (the signed vacuum field for ``F0``) |
+| ``/efit/<tree>/geqdsk/<NODE>`` | ``BCENTR``, ``RZERO``, ``GTIME`` of the same run (the signed vacuum field for ``F0``); the rest of its g-file block (opt-in) |
 | ``/efit/<tree>/mse/<NODE>`` | the EFIT run's MSE arrays and chord geometry (opt-in) |
 | ``/efit/<source>/kfiles/<name>`` | k-file text (opt-in), with its origin, SHA-256 and slice time |
 | ``/thomson/<tree>/<SYSTEM>/<QUANTITY>`` | Thomson scattering (opt-in) |
@@ -49,7 +49,7 @@ import numpy as np
 FILE_FORMAT = "OpenFUSIONToolkit DIII-D discharge file"
 FORMAT_VERSION = 2
 #: What can be fetched; ``magnetics`` is required, the others are opt-in.
-ITEMS = ("magnetics", "mse", "kfiles", "thomson", "profiles", "beams", "transport_code", "extra")
+ITEMS = ("magnetics", "mse", "equilibrium", "kfiles", "thomson", "profiles", "beams", "transport_code", "extra")
 #: Status of an item: ``fetched`` (every node the item needs is stored), ``not available`` (fetched, but the
 #: server lacks a node the item needs), ``failed`` (a fetch step failed), ``not fetched`` (the fetch stopped
 #: before the item), ``not requested``.
@@ -456,7 +456,7 @@ def time_base(node, data=None):
         return np.atleast_1d(np.asarray(n["data"], float)) * TIME_UNITS[u], f"{what} [{u}]"
 
     tree, item, expr = node.get("tree"), node.get("item"), str(node.get("expression", ""))
-    if data is not None and item in ("magnetics", "mse"):
+    if data is not None and item in ("magnetics", "mse", "equilibrium"):
         sub = "geqdsk" if ".RESULTS.GEQDSK." in expr else "measurements"
         key = "GTIME" if sub == "geqdsk" else "MTIME"
         n = get_node(data, f"efit/{tree}/{sub}/{key}")
@@ -494,13 +494,13 @@ def time_coverage(data, t, items=None):
                 if n.get("item") != item or n.get("tree") != src or n.get("status") != "fetched":
                     continue
                 expr = str(n.get("expression", ""))
-                if expr.endswith(("MTIME", "GTIME", ":TIME")) or ".RESULTS.GEQDSK." in expr:
+                if expr.endswith(("MTIME", "GTIME", ":TIME")) or (item == "magnetics" and ".RESULTS.GEQDSK." in expr):
                     continue
                 tb, how = time_base(n, data)
                 if tb is None or tb.size == 0:
                     r = {"covered": None, "reason": how}
                     continue
-                if item in ("magnetics", "mse"):
+                if item in ("magnetics", "mse", "equilibrium"):
                     i = int(np.argmin(np.abs(tb - t)))
                     near = sorted(set(float(x) for x in tb[max(i - 1, 0):i + 2]))
                     r = {"covered": bool(abs(tb[i] - t) <= 1e-6), "rule": "a stored EFIT time within 1e-6 s",

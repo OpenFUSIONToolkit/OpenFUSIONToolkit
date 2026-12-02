@@ -14,6 +14,7 @@ and the choice of what to fetch, and writes everything fetched into one HDF5 fil
 |------|--------|---------|-------|
 | ``magnetics`` | ``efit_tree`` (required) | always | the EFIT run's measurement block (:data:`MAGNETICS_NODES`); ``BCENTR``, ``RZERO``, ``GTIME`` |
 | ``mse`` | ``mse=True`` | off | the EFIT run's MSE arrays (:data:`MSE_NODES`) |
+| ``equilibrium`` | ``equilibrium=True`` | off | the EFIT run's g-file block (:data:`EQUILIBRIUM_NODES`) |
 | ``kfiles`` | ``kfiles=[remote paths]`` | none | k-files copied from the login host |
 | ``thomson`` | ``thomson_tree=`` | off | :data:`THOMSON_QUANTITIES` per system of ``thomson_systems`` |
 | ``profiles`` | ``profile_tree=`` | off | :data:`PROFILE_FIT_NODES` |
@@ -74,6 +75,11 @@ MAGNETICS_OPTIONAL_NODES = tuple(n for g in _MAG_GROUPS for n in EFIT_GROUP_NODE
                                  EFIT_REQUIRED_NODES[g]) + ("PSIREF",) + EFIT_GROUP_NODES["diamagnetic_flux"]
 #: The run's vacuum field and its radius, for the signed ``F0`` (optional; OMAS ``_efit.json`` g-file block).
 GEQDSK_NODES = ("BCENTR", "RZERO", "GTIME")
+#: The rest of the run's g-file block, for :func:`.equilibrium.write_gfile` (the ``equilibrium`` item; OMAS
+#: ``_efit.json``): required are the grids, the flux, the profiles and the boundary; the limiter is optional.
+EQUILIBRIUM_NODES = ("R", "Z", "PSIRZ", "RMAXIS", "ZMAXIS", "SSIMAG", "SSIBRY", "CPASMA", "FPOL", "PRES", "FFPRIM",
+                     "PPRIME", "QPSI", "NBBBS", "RBBBS", "ZBBBS")
+EQUILIBRIUM_OPTIONAL_NODES = ("XLIM", "YLIM")
 #: EFIT MSE nodes of the ``mse`` item.  Required: the angles, their weights, the chord positions and ``A1GAM`` ..
 #: ``A4GAM``.  Optional: the stored uncertainty, chi-squared and computed angles, and ``A5GAM`` .. ``A7GAM`` (the
 #: reader takes absent ones as 0 and records it).
@@ -101,13 +107,14 @@ class Node:
     reader_units: Optional[str] = None
 
 
-def request_nodes(*, efit_tree, mse=False, thomson_tree=None, thomson_revision="BLESSED",
+def request_nodes(*, efit_tree, mse=False, equilibrium=False, thomson_tree=None, thomson_revision="BLESSED",
                   thomson_systems=("CORE", "TANGENTIAL"), profile_tree=None, beam_tree=None, transport_tree=None,
                   extra=()):
     '''The nodes of a fetch per item, ``{item: [Node]}``; every tree name is the caller's.
 
     @param efit_tree EFIT tree whose measurement block is the reconstruction input (required)
     @param mse Add the EFIT run's MSE arrays
+    @param equilibrium Add the EFIT run's g-file block (:data:`EQUILIBRIUM_NODES`), for a g-file of a slice
     @param thomson_tree Add Thomson scattering from this tree, revision ``thomson_revision`` (OMAS's default name),
     systems ``thomson_systems``
     @param profile_tree Add the fitted kinetic profiles of this profile-fit tree
@@ -126,6 +133,10 @@ def request_nodes(*, efit_tree, mse=False, thomson_tree=None, thomson_revision="
     if mse:
         out["mse"] = [Node("mse", f"efit/{t}/mse/{n}", t, meas + n, n in MSE_NODES, EFIT_NODE_UNITS.get(n))
                       for n in MSE_NODES + MSE_OPTIONAL_NODES]
+    if equilibrium:
+        out["equilibrium"] = [Node("equilibrium", f"efit/{t}/geqdsk/{n}", t, f"\\{t}::TOP.RESULTS.GEQDSK.{n}",
+                                   n in EQUILIBRIUM_NODES, "as stored (g-file units)")
+                              for n in EQUILIBRIUM_NODES + EQUILIBRIUM_OPTIONAL_NODES]
     if thomson_tree:
         tt, rev = sf._name(thomson_tree, "thomson_tree"), sf._name(thomson_revision, "thomson_revision")
         out["thomson"] = [Node("thomson", f"thomson/{tt}/{sf._name(s, 'Thomson system')}/{q}", tt,
@@ -449,7 +460,7 @@ def load_pull(path):
 # =====================================================================================================
 # The entry point
 # =====================================================================================================
-def fetch_discharge(discharge, path, connection, *, efit_tree, mse=False, thomson_tree=None,
+def fetch_discharge(discharge, path, connection, *, efit_tree, mse=False, equilibrium=False, thomson_tree=None,
                     thomson_revision="BLESSED", thomson_systems=("CORE", "TANGENTIAL"), profile_tree=None,
                     beam_tree=None, transport_tree=None, kfiles=(), kfile_source=None, extra=(), device=None,
                     times=None, refetch=False, dry_run=False, execute=run_command):
@@ -460,6 +471,8 @@ def fetch_discharge(discharge, path, connection, *, efit_tree, mse=False, thomso
     @param connection :class:`Connection` (login host, data server, scratch directory, the user's open connection)
     @param efit_tree EFIT tree whose measurement block is fetched (the ``magnetics`` item, always required)
     @param mse Fetch the EFIT run's MSE arrays (opt-in; needed only for a fit with MSE)
+    @param equilibrium Fetch the EFIT run's g-file block (opt-in; for :func:`.equilibrium.write_gfile`, the prior
+    equilibrium of a kinetic fit)
     @param thomson_tree Fetch Thomson scattering from this tree (opt-in; for comparisons, :func:`.checks.thomson_check`)
     @param thomson_revision, thomson_systems Thomson revision and systems
     @param profile_tree Fetch the fitted kinetic profiles of this tree (opt-in; for a kinetic fit)
@@ -489,7 +502,8 @@ def fetch_discharge(discharge, path, connection, *, efit_tree, mse=False, thomso
     discharge = int(discharge)
     if not isinstance(connection, Connection):
         raise ValueError("connection must be a Connection(host=..., server=..., scratch_dir=..., control_path=...)")
-    nodes = request_nodes(efit_tree=efit_tree, mse=mse, thomson_tree=thomson_tree, thomson_revision=thomson_revision,
+    nodes = request_nodes(efit_tree=efit_tree, mse=mse, equilibrium=equilibrium, thomson_tree=thomson_tree,
+                          thomson_revision=thomson_revision,
                           thomson_systems=thomson_systems, profile_tree=profile_tree, beam_tree=beam_tree,
                           transport_tree=transport_tree, extra=extra)
     kfiles = [str(k) for k in kfiles]
@@ -521,7 +535,8 @@ def fetch_discharge(discharge, path, connection, *, efit_tree, mse=False, thomso
         rec["status"] = ("would fetch" if dry_run else None) if todo[item] else "in file"
     if dry_run:
         return report
-    request = {"discharge": discharge, "options": dict(efit_tree=efit_tree, mse=bool(mse), thomson_tree=thomson_tree,
+    request = {"discharge": discharge, "options": dict(efit_tree=efit_tree, mse=bool(mse),
+                                                       equilibrium=bool(equilibrium), thomson_tree=thomson_tree,
                                                        thomson_revision=thomson_revision,
                                                        thomson_systems=list(thomson_systems),
                                                        profile_tree=profile_tree, beam_tree=beam_tree,

@@ -11,7 +11,7 @@ import os
 import re
 import subprocess
 
-import h5py  # noqa: F401  (imported before the process guard below: its first import queries the platform)
+import h5py  # imported before the process guard below: its first import queries the platform
 import numpy as np
 import pytest
 
@@ -94,6 +94,33 @@ def optional_server():
         out[expr] = {"data": rec["data"], "dims": [rec["dim0"]], "units": rec["units"],
                      "dim_units": [rec["dim0_units"]]}
     out["\\X::TOP.EXTRA"] = {"data": np.arange(4.0), "units": "V"}
+    out.update(equilibrium_nodes())
+    return out
+
+
+GR, GZ = np.linspace(1.0, 2.4, 9), np.linspace(-1.0, 1.0, 11)        # g-file grids (NW = 9, NH = 11)
+
+
+def gfile_psi(k):
+    '''PSIRZ at EFIT time index k: an elliptic flux map, 0.5 (1 + 0.01 k) on the axis (1.7, 0), 0 on the boundary'''
+    rr, zz = np.meshgrid(GR, GZ)
+    return 0.5 * (1.0 + 0.01 * k) * (1.0 - (rr - 1.7) ** 2 / 0.5 ** 2 - zz ** 2 / 0.8 ** 2)
+
+
+def equilibrium_nodes(tree=TREE):
+    '''The run's g-file block per EFIT time (time first), as the equilibrium item fetches it'''
+    g = f"\\{tree}::TOP.RESULTS.GEQDSK."
+    nt, th = MT.size, np.linspace(0.0, 2.0 * np.pi, 20)
+    per_time = {"RMAXIS": 1.7 * np.ones(nt), "ZMAXIS": np.zeros(nt), "SSIMAG": 0.5 * (1 + 0.01 * np.arange(nt)),
+                "SSIBRY": np.zeros(nt), "CPASMA": 1.0e6 * np.ones(nt), "NBBBS": 18.0 * np.ones(nt),
+                "PSIRZ": np.array([gfile_psi(k) for k in range(nt)]),
+                "RBBBS": np.array([1.7 + 0.5 * np.cos(th)] * nt), "ZBBBS": np.array([0.8 * np.sin(th)] * nt)}
+    for i, name in enumerate(("FPOL", "PRES", "FFPRIM", "PPRIME", "QPSI")):
+        per_time[name] = np.array([(i + 1.0) * np.linspace(1.0, 2.0, GR.size) * (1 + 0.01 * k) for k in range(nt)])
+    out = {g + k: {"data": v} for k, v in per_time.items()}
+    out.update({g + "R": {"data": GR, "units": "m"}, g + "Z": {"data": GZ, "units": "m"},
+                g + "XLIM": {"data": np.array([1.0, 2.4, 2.4, 1.0])}, g + "YLIM": {"data": np.array([-1.0, -1.0, 1.0,
+                                                                                                   1.0])}})
     return out
 
 
@@ -115,7 +142,7 @@ def host(**kw):
     return FakeLoginHost(FakeMDSplus(nodes), **kw)
 
 
-ALL_OPTIONS = dict(mse=True, thomson_tree="TSTREE", profile_tree="PROF", beam_tree="NB", transport_tree="TC",
+ALL_OPTIONS = dict(mse=True, equilibrium=True, thomson_tree="TSTREE", profile_tree="PROF", beam_tree="NB", transport_tree="TC",
                    extra=[("X", "\\X::TOP.EXTRA")])
 
 
@@ -161,7 +188,8 @@ def test_file_of_another_discharge_is_refused(tmp_path):
         d3d.fetch_discharge(2, path, conn(tmp_path), efit_tree=TREE, execute=host())
 
 
-@pytest.mark.parametrize("item,option", [("mse", dict(mse=True)), ("thomson", dict(thomson_tree="TSTREE")),
+@pytest.mark.parametrize("item,option", [("mse", dict(mse=True)), ("equilibrium", dict(equilibrium=True)),
+                                         ("thomson", dict(thomson_tree="TSTREE")),
                                          ("profiles", dict(profile_tree="PROF")), ("beams", dict(beam_tree="NB")),
                                          ("transport_code", dict(transport_tree="TC")),
                                          ("extra", dict(extra=[("X", "\\X::TOP.EXTRA")]))])
@@ -255,8 +283,8 @@ def test_dry_run_runs_nothing_and_writes_nothing(tmp_path):
     rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, kfiles=["/runs/k000005.02500"],
                               execute=refuse, dry_run=True, **ALL_OPTIONS)
     assert not os.path.exists(path) and not os.path.exists(path + ".transfer")
-    assert set(rep["items"]) == {"magnetics", "mse", "thomson", "profiles", "beams", "transport_code", "extra",
-                                 "kfiles"}
+    assert set(rep["items"]) == {"magnetics", "mse", "equilibrium", "thomson", "profiles", "beams", "transport_code",
+                                 "extra", "kfiles"}
     assert all(r["status"] == "would fetch" for r in rep["items"].values())
     # the mode in force; one pull and one copy back for every item, one copy per k-file, each after the check
     assert rep["connection_mode"] == "existing connection only"
@@ -506,7 +534,7 @@ def test_request_is_recorded_exactly(tmp_path):
     req = d3d.read_shot_file(path)["meta"]["requests"]["000"]["request"]
     assert req["options"]["thomson_tree"] == "TSTREE" and req["connection"]["host"] == "userhost"
     assert req["commands"] == json.loads(json.dumps(rep["commands"])) and len(req["commands"]) == 4
-    for item in ("magnetics", "mse", "thomson", "profiles", "beams", "transport_code", "extra"):
+    for item in ("magnetics", "mse", "equilibrium", "thomson", "profiles", "beams", "transport_code", "extra"):
         assert req["items"][item]["fetch"] == rep["items"][item]["fetch"]
         assert req["status"][item] in ("fetched", "not available")
 
@@ -652,7 +680,6 @@ def test_stored_description_file_reads_back_as_the_description(tmp_path):
     back, ref = d3d.load_device(path), d3d.device_from_mhdin(str(mhdin))
     for part in ("flux_loops", "probes", "f_coils", "e_coils", "probe_n_avg", "source"):
         assert getattr(back, part) == getattr(ref, part), part
-    import h5py
     with h5py.File(path, "a") as h5:
         h5["device/mhdin"][0] ^= 1
     with pytest.raises(ValueError, match="does not match its SHA-256"):
@@ -660,7 +687,6 @@ def test_stored_description_file_reads_back_as_the_description(tmp_path):
 
 
 def test_checksum_refuses_a_changed_file(tmp_path, device):
-    import h5py
     path = str(tmp_path / "d.h5")
     d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, device=device, execute=host())
     d3d.add_kfile(path, 5, base._kfile(tmp_path), source=TREE)

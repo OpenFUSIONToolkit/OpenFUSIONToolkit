@@ -176,3 +176,62 @@ def device_from_mhdin(path, f_coil_names=F_COILS, e_coil_names=E_COILS):
         probe_n_avg=None if nsmp2 is None else int(nsmp2),
         source={"file": os.path.basename(str(path)), "sha256": sha})
 
+
+
+def device_from_omas(path, probe_n_avg=None, f_coil_names=F_COILS, e_coil_names=E_COILS):
+    '''Read the sensor and coil tables of a machine description in the JSON form of the public data-mapping package
+    OMAS (``omas/machine_mappings/support_files/d3d/<first discharge of the period>/mhdin_ods.json``: IMAS
+    ``magnetics`` and ``pf_active``), for users who have no EFIT ``mhdin.dat``.  Needs only ``json`` and ``numpy``.
+
+    Flux loops: ``identifier`` and the first ``position``; probes: ``identifier``, ``position``, ``length`` and
+    ``AMP2 = -poloidal_angle`` [deg] (the IMAS probe angle is ``-AMP2``); F-coils by name in ``f_coil_names`` order:
+    the first element's ``rectangle`` (an ``outline`` gives its center and bounding box, recorded) and ``turns`` =
+    the sum of ``|turns_with_sign|`` over the coil's elements (``TURNFC``); E-coil groups by name (``e_coil_names``,
+    all required).  Channels are taken in the file's order, which must be the EFIT run's channel order.  The JSON
+    states no probe averaging count: ``probe_n_avg`` is the caller's (``None``: finite-length probes then need it
+    stated where the measurement set is built).
+    '''
+    import json
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    d = json.loads(raw.decode())
+    try:
+        mag, pf = d["magnetics"], d["pf_active"]["coil"]
+        loops, probes = mag["flux_loop"], mag["b_field_pol_probe"]
+    except (KeyError, TypeError) as e:
+        raise ValueError(f"{os.path.basename(str(path))}: not an OMAS machine description (missing {e})") from None
+    coils = {str(c["name"]).strip(): c for c in pf}
+    missing = [n for n in tuple(f_coil_names) + tuple(e_coil_names) if n not in coils]
+    if missing:
+        raise ValueError(f"{os.path.basename(str(path))}: coils {missing} not in pf_active")
+    fc, shapes = [], {}
+    for name in f_coil_names:
+        els = coils[name]["element"]
+        geo = els[0]["geometry"]
+        if "rectangle" in geo:
+            q = geo["rectangle"]
+            r, z, w, h = (float(q[k]) for k in ("r", "z", "width", "height"))
+        elif "outline" in geo:
+            o = geo["outline"]
+            r, z = float(np.mean(o["r"])), float(np.mean(o["z"]))
+            w, h = float(np.ptp(o["r"])), float(np.ptp(o["z"]))
+            shapes[name] = "outline: center and bounding box"
+        else:
+            raise ValueError(f"coil {name}: no rectangle or outline geometry")
+        fc.append((r, z, w, h, float(sum(abs(float(e.get("turns_with_sign", 1.0))) for e in els))))
+    loop = [(str(f["identifier"]).strip(), float(f["position"][0]["r"]), float(f["position"][0]["z"])) for f in loops]
+    prb = [(str(p["identifier"]).strip(), float(p["position"]["r"]), float(p["position"]["z"]),
+            float(-np.degrees(p["poloidal_angle"])), float(p.get("length", np.nan))) for p in probes]
+    if any(not np.isfinite(p[4]) for p in prb):
+        raise ValueError("probe without a length in the OMAS description")
+    src = {"file": os.path.basename(str(path)), "sha256": hashlib.sha256(raw).hexdigest(), "format": "OMAS JSON"}
+    if shapes:
+        src["coil_shapes"] = json.dumps(shapes, sort_keys=True)
+    return Device(
+        flux_loops={"labels": [x[0] for x in loop], "r": [x[1] for x in loop], "z": [x[2] for x in loop]},
+        probes={"labels": [x[0] for x in prb], "r": [x[1] for x in prb], "z": [x[2] for x in prb],
+                "angle_deg": [x[3] for x in prb], "length": [x[4] for x in prb]},
+        f_coils={"labels": list(f_coil_names), "r": [c[0] for c in fc], "z": [c[1] for c in fc],
+                 "w": [c[2] for c in fc], "h": [c[3] for c in fc], "turns": [c[4] for c in fc]},
+        e_coils={"labels": list(e_coil_names)}, probe_n_avg=None if probe_n_avg is None else int(probe_n_avg),
+        source=src)
