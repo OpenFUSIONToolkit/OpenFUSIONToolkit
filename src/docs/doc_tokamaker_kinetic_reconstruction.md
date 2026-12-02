@@ -498,6 +498,14 @@ No uncertainty is ever assumed; `meta["uncertainty_source"]` records the one use
   `max(SERROR |Ip|, VBIT BITIP)` (the k-file reader's rule) with the constants of a k-file of the discharge in the
   file (`kfiles=[...]` or `d3d.add_kfile`; the one at `t`, else the only one, else name it with `ip_kfile=`), or
   `ip_sigma=<value in A>` states it.
+- **The E-coils**: the stored arrays do not say what the EFIT run did with the measured E-coil currents (EFIT's
+  `IECURR` is a namelist option). By default each coil's role follows its stored weight (`"fitted"` above 0, else
+  `"free"`). `slice_tables(..., e_coil_role=...)` states one role for every E-coil (`d3d.E_COIL_ROLES`): `"held"`
+  (currents held at the measured values, as `IECURR = 1`), `"fitted"` or `"free"` (no constraint in the solve,
+  scored as a cross-check). Fitted and free E-coils need an uncertainty: the stored one, or
+  `e_coil_sigma='kfile'` (EFIT's bit rule `max(SERROR |I|, VBIT BITEC)` with the k-file of `ip_sigma='kfile'`) or a
+  value in A. The table records the role (`meta["e_coil_role"]`) and every coil that is not scored
+  (`meta["not_scored"]`). A k-file states `IECURR` itself.
 - **A rule-based model on the run's k-file**: fetch the k-file at `t` (`kfiles=[...]`, or `d3d.add_kfile`) and call
   `slice_tables(..., kfile=True, sigma_model=...)` naming the model: `'efit_kersil'` (with
   `kersil_reference='source'` or `'siref'`; `ERRSIL`, `SICONT`, `ERSIL8` from the k-file, or
@@ -538,13 +546,16 @@ tables built with `er_corrected=False`):
 - E_r at the outboard midplane from the radial force balance of the impurity the charge-exchange measurement sees,
   `E_R = (1 / (Z e n_Z)) dp_Z/dR - omega_phi R B_Z` with the poloidal rotation neglected (stated), from the file's
   profile fits `ZDENSFIT`, `ITEMPFIT` (taken as the impurity temperature) and `TROTFIT`
-  (`d3d.er_from_profile_fits`; K. H. Burrell, Phys. Plasmas 4, 1499 (1997)), on your equilibrium's midplane map
-  (`psi_N`, major radius and signed `B_Z` against the profile coordinate). Or pass your own E_r table.
+  (`d3d.er_from_profile_fits`; K. H. Burrell, Phys. Plasmas 4, 1499 (1997)), on an equilibrium's midplane map
+  (`psi_N`, major radius and signed `B_Z` against the profile coordinate; `d3d.midplane_map` gives it from a g-file
+  geometry). Or pass your own E_r table.
 - At each chord, `E_R = E_r,mid(psi_N) (d psi_N/dR)(chord) / (d psi_N/dR)_mid(psi_N)` (E_r is a flux function times
-  `grad psi`) and `B_phi = F / R` (`d3d.mse_er_on_chords`; B. W. Rice et al., Phys. Rev. Lett. 79, 2694 (1997)).
-  Chords outside the E_r table or the plasma are dropped up to `max_dropped` (stated, no default); more are refused.
-- The correction itself is the kinetic package's; the corrected table states `er_corrected=True`, keeps the
-  uncorrected angles and records `E_R`, `B_phi` and the dropped chords. Without the needed profiles the step refuses;
+  `grad psi`), and the field `(B_R, B_phi, B_Z)` of the equilibrium at the chord (`d3d.mse_er_on_chords`; B. W. Rice
+  et al., Phys. Rev. Lett. 79, 2694 (1997)). Chords outside the E_r table or the plasma are dropped up to
+  `max_dropped` (stated, no default); more are refused.
+- The correction itself is the kinetic package's `diagnostics.mse_er_correction` (above); the corrected table states
+  `er_corrected=True`, keeps the uncorrected angles and records `E_R`, the field and the dropped chords. With the
+  equilibrium part of `d3d.kinetic_inputs`, its g-file geometry gives `psi_N(R, Z)`, the field and the midplane map. Without the needed profiles the step refuses;
   uncorrected MSE can still be scored by stating `er_corrected=False`, and the fit then does not fit it.
 
 #### Kinetic: from the file to the inputs of the fit
@@ -555,25 +566,33 @@ d3d.fetch_discharge(147131, 'd147131.h5', conn, efit_tree='<EFIT tree>', device=
                     kfiles=['/<path on the login host>/<k-file>'])
 ki = d3d.kinetic_inputs(
     'd147131.h5', 2.5,
-    measurements=dict(time_window=0.02, flux_storage='absolute', ip_sigma='kfile', mse=True, er_corrected=True,
+    measurements=dict(time_window=0.02, flux_storage='absolute', ip_sigma='kfile', mse=True, er_corrected=False,
                       mesh_coil_turns=mesh_coils),
+    mse_er=dict(max_dropped=1, from_profile_fits=dict(max_gap_s=0.04, coordinate='rho_tor_norm', z_imp=6.0,
+                                                      rotation_sign=1, poloidal_rotation='neglected')),
     profiles=dict(max_gap_s=0.04, coordinate='rho_tor_norm',      # what the profile fits' coordinate is
                   assemble=dict(zeff_candidates=..., zeff_source=..., zeff_rule=dict(thresholds=...), z_imp=6.0,
                                 ti_coverage=..., n_fast=...)),
     beams=dict(time_window=0.02, geometry=<beam lines>, min_power_w=<W>),
-    equilibrium=dict(gfile='g147131.02500'))
+    equilibrium=dict(gfile='g147131.02500', cocos=1))
 print(ki['parts'])          # every part: present, or absent with the reason
+eq = ki['equilibrium']
+data = kinetic_slice_data(ki['measurements'], ki['kinetics'], sources, eq['boundary'], ki['F0'], start=eq['start'],
+                          initial_profiles=(*eq['jphi'], pressure))
 ```
 The result holds the measurement set (`ki['measurements']`), the profile fits in m^-3, eV and rad/s with their unit
 table (`ki['profiles']['units']`), the assembled kinetic inputs (`ki['kinetics']`), the neutral beams as the sources
 module's `NeutralBeam` objects (`ki['beams']`), the stored transport-code sources when asked for
 (`transport_code=dict(source=..., rho=..., max_gap_s=...)`; a time the run does not cover is refused), the EFIT run's
-g-file written with TokaMaker's writer and its boundary (`ki['equilibrium']`), the discharge's directions and the
+g-file written with TokaMaker's writer, its boundary, its g-file geometry (`eq['geometry']`, the beam model's
+geometry as in "From a g-file and measured data to a fit"), the starting flux as a callable of the solver's nodes
+(`eq['start']`) and the starting current (`eq['jphi']`) (`ki['equilibrium']`), the discharge's directions and the
 signed `F0` (`ki['F0']`). A part asked for that cannot be built raises; nothing is skipped silently. Profile units:
 an empty or unknown stored unit is refused unless stated (`profiles=dict(..., units={'ITEMPFIT': 'keV'})`).
 What stays yours: the beam-line geometry and energy fractions (not in the beam nodes), the power below which a beam
 counts as off, the Z_eff rule's thresholds and candidates, the ion-temperature coverage points, the fast-ion density,
-the profile coordinate, the beam deposition model (`TokaMaker.sources`), and the starting flux of the fit.
+the profile coordinate, the beam deposition model (`TokaMaker.sources`, on `eq['geometry']`; `sources` and the
+starting `pressure` above), and the COCOS index of the run's g-files.
 
 ### Optional checks
 Checks return a report and steer nothing; no fetch or fit needs them. `d3d.time_coverage(file, t)` says whether each
