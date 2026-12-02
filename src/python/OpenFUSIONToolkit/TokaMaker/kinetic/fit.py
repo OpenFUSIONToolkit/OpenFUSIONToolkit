@@ -83,6 +83,14 @@ table also places the profiles; the fit then records ``record["placement"]`` (:f
 the first center does not start under the placement, makes the whole fit once more with psi_N kept, recorded as the
 fallback.
 
+Every result with a final center records the safety factor at the magnetic axis and a q profile that reaches it
+(``record["q_axis"]``, :func:`q_axis_record`; records that steer nothing): the closed-form axis value from the
+second derivatives of psi on a patch of solver nodes around the axis (:func:`.coordinates.psi_hessian_patch`), with
+its patch rule and its spread over half and twice the patch, a cross-check from a straight-line extrapolation in
+psi_N of the traced q of the innermost surfaces and the difference of the two, and a q profile on psi_N = 0 (the
+closed-form value) plus :data:`Q_PROFILE_AXIS_PSIN`.  The statistic ``q_0`` of ``record["q"]`` and of the solver's
+statistics stays q at psi_N = 0.02 (the solver's definition).
+
 Every prior, bound, step rule and stopping criterion is an explicit setting recorded in the
 result (they are decisions for the user; the defaults are this package's proposals).
 
@@ -444,6 +452,69 @@ def q_record(stats, orientation):
     out = {k: (None if (stats or {}).get(k) is None else _ori.q_magnitude(stats[k])) for k in ("q_0", "q_95", "q_90")}
     out["helicity"] = None if orientation is None else orientation.helicity()
     out["note"] = "|q|; the direction of the field-line winding is in helicity"
+    return out
+
+
+#: psi_N of the traced surfaces of the axis cross-check of :func:`q_axis_record` (straight line in psi_N).
+Q_AXIS_TRACE_PSIN = (0.01, 0.015, 0.02, 0.025, 0.03)
+#: psi_N of the traced part of the q profile of :func:`q_axis_record` (after the axis point psi_N = 0).  The outer
+#: limit is fixed at 0.995: q diverges at a separatrix, and the record does not trace closer to it; a failed trace
+#: is NaN and the record states the outermost finite point.
+Q_PROFILE_AXIS_PSIN = tuple(np.linspace(0.01, 0.995, 100).tolist())
+
+
+def q_axis_record(gs, n_nodes=None):
+    """RECORD that steers nothing: q at the magnetic axis of the solver's present state and a q profile that reaches
+    the axis (module docstring).  ``q0`` is ``|F0| / (R0 sqrt(psi_RR psi_ZZ - psi_RZ^2))`` with F0 the solver's F
+    at psi_N = 0, R0 its axis and the second derivatives of :func:`.coordinates.psi_hessian_patch` on the
+    ``n_nodes`` (default :data:`.coordinates.Q_AXIS_PATCH_NODES`) nodes nearest the axis; ``q0_solver_signed`` keeps
+    the sign the solver's q carries (that of F0 in its frame), the helicity of the discharge is in
+    ``record["q"]``.  ``patch_sensitivity``: the same value with half and twice the nodes and the largest relative
+    deviation from ``q0``.  ``cross_check``: the straight-line extrapolation in psi_N of the traced ``|q|`` on
+    :data:`Q_AXIS_TRACE_PSIN` and its difference from ``q0``.  ``profile``: psi_N = 0 (``q0``) and
+    :data:`Q_PROFILE_AXIS_PSIN` with the traced ``|q|``.  A failure of any part is stated in the record and never
+    raised."""
+    from . import coordinates as _co
+    n = int(_co.Q_AXIS_PATCH_NODES if n_nodes is None else n_nodes)
+    out = dict(method="F0 / (R0 sqrt(psi_RR psi_ZZ - psi_RZ^2)); second derivatives of psi from a least-squares "
+                      "quadratic fit on the solver nodes nearest the axis",
+               patch_rule=f"the {n} nodes nearest the axis in (R, Z)", note="|q|; the solver's q carries the sign "
+               "of F0 in its frame; the direction of the field-line winding is in record['q']['helicity']")
+    try:
+        r0, z0 = (float(v) for v in gs.o_point)
+        f0 = float(np.asarray(gs.get_profiles(psi=np.array([0.0]))[1], float)[0])
+        psi = np.asarray(gs.get_psi(False), float)
+        r, z = np.asarray(gs.r, float)[:, 0], np.asarray(gs.r, float)[:, 1]
+        hs = {m: _co.psi_hessian_patch(r, z, psi, r0, z0, m) for m in (max(6, n // 2), n, 2 * n)}
+        qs = {m: _co.q_axis_closed_form(f0, r0, h) for m, h in hs.items()}
+        q0s = qs[n]
+        out.update(q0=_ori.q_magnitude(q0s), q0_solver_signed=q0s, F0=f0, R0=r0, Z0=z0,
+                   hessian={k: hs[n][k] for k in ("psi_rr", "psi_zz", "psi_rz", "grad", "radius_m", "rms")},
+                   n_nodes=n, patch_sensitivity=dict(
+                       n_nodes=list(qs), q0=[_ori.q_magnitude(v) for v in qs.values()],
+                       max_rel_deviation=float(max(abs(abs(v) - abs(q0s)) for v in qs.values()) / abs(q0s))))
+    except Exception as exc:  # noqa: BLE001 -- a record: any failure is stated, never raised
+        out.update(q0=float("nan"), error=f"{type(exc).__name__}: {exc}"[:300])
+    try:
+        xs = np.asarray(Q_AXIS_TRACE_PSIN, float)
+        qt = np.abs(np.asarray(gs.get_q(psi=xs)[1], float))
+        ex = _co.q_axis_linear_extrapolation(xs, qt)
+        q0 = out.get("q0", float("nan"))
+        out["cross_check"] = dict(method="straight-line least squares in psi_N of the traced |q|", psi_n=xs, q=qt,
+                                  q0=ex["q0"], slope=ex["slope"], rms_rel=ex["rms_rel"],
+                                  difference=float(q0 - ex["q0"]), rel_difference=float((q0 - ex["q0"]) / ex["q0"]))
+    except Exception as exc:  # noqa: BLE001
+        out["cross_check"] = dict(error=f"{type(exc).__name__}: {exc}"[:300])
+    try:
+        xp = np.asarray(Q_PROFILE_AXIS_PSIN, float)
+        qp = np.abs(np.asarray(gs.get_q(psi=xp)[1], float))
+        fin = np.isfinite(qp)
+        out["profile"] = dict(psi_n=np.concatenate(([0.0], xp)), q=np.concatenate(([out.get("q0", np.nan)], qp)),
+                              axis_point="psi_N = 0 is the closed-form q0; the rest is the traced |q|",
+                              outer_limit="fixed at psi_N = 0.995", n_failed_traces=int(np.count_nonzero(~fin)),
+                              outermost_finite_psi_n=(float(xp[fin][-1]) if fin.any() else None))
+    except Exception as exc:  # noqa: BLE001
+        out["profile"] = dict(error=f"{type(exc).__name__}: {exc}"[:300])
     return out
 
 
@@ -2284,6 +2355,7 @@ def _final_extra(center, fm, ms, kin=None):
                 chi2_detail=center["chi2"], boundary=fm.boundary_distance(),
                 coil_currents=_coil_currents(fm, center["res"].solve),
                 radial_coordinate=_radial_coordinate(fm, kin),
+                q_axis=q_axis_record(fm.gs),
                 pressure_frames=pressure_frames_record(center["res"].solve, fm),
                 pressure_factor=asm.get("pressure_factor"),
                 excluded_channels={k: v for k, v in center["all_tab"].excluded.items()},

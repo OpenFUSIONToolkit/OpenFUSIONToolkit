@@ -93,6 +93,23 @@ basis, so the two axis values differ only where the profiles do (the values of e
 in ``axis["per_side"]``).  ``axis_method="per_side"`` fits each side on its own points.  The tolerance is the same in
 both methods.
 
+On-axis q in closed form (a record; nothing reads it).  Near the magnetic axis psi is quadratic in the distance from
+the axis, and the flux-surface integral ``q = (F / 2 pi) oint dl / (R |grad psi|)`` of the elliptic surfaces gives
+
+.. code-block:: text
+
+    q0 = F0 / (R0 sqrt(psi_RR psi_ZZ - psi_RZ^2))
+
+with ``F0`` and ``R0`` at the axis and psi per radian.  :func:`psi_hessian_patch` takes the second derivatives from a
+least-squares fit of ``psi = c + g . x + x^T H x / 2`` (``x = (R - R0, Z - Z0)``) to the flux on the solver nodes
+nearest the axis: with finite elements of order 2 the second derivatives are constant on each element, so a single
+element does not give them at the axis; a patch of nodes around it does.  Patch rule: the
+:data:`Q_AXIS_PATCH_NODES` nodes nearest the axis (Euclidean distance in (R, Z)); the record repeats the fit with half
+and twice that many nodes and states the spread.  With elements of order 2 (six nodes per element) 48 nodes span
+about two rings of elements around the axis, so the fit averages the element-wise second derivatives of several
+elements on every side.  On a patch symmetric about the axis the cubic terms of psi do not bias the fitted second
+derivatives (odd moments vanish); the leading error is quartic, of relative size ``(patch radius / minor radius)^2``.
+
 @authors Daniel Burgess
 @date November 2026
 @ingroup doxy_oft_python
@@ -105,7 +122,8 @@ import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 __all__ = ["RhoMap", "rho_map_from_geometry", "solver_knots", "KNOT_RULES", "KnotSettings", "QCheckSettings",
-           "Q_CHECK_DEFAULT", "AXIS_METHODS", "q_consistency", "axis_q"]
+           "Q_CHECK_DEFAULT", "AXIS_METHODS", "q_consistency", "axis_q", "Q_AXIS_PATCH_NODES", "psi_hessian_patch",
+           "q_axis_closed_form", "q_axis_linear_extrapolation"]
 
 #: Knot rules understood by :func:`solver_knots`.
 KNOT_RULES = ("rho_tor_uniform", "sqrt_psin_uniform", "psin_uniform")
@@ -394,3 +412,54 @@ def axis_q(rho, q, window=(0.05, 0.15), degree=2):
     c, *_ = np.linalg.lstsq(V, qq[m], rcond=None)
     res = qq[m] - V @ c
     return dict(q0=float(c[0]), rms_rel=float(np.sqrt(np.mean(res ** 2)) / abs(c[0])), n=n)
+
+
+#: Number of solver nodes nearest the magnetic axis in the least-squares patch of :func:`psi_hessian_patch`.
+Q_AXIS_PATCH_NODES = 48
+
+
+def psi_hessian_patch(r, z, psi, r0, z0, n_nodes=Q_AXIS_PATCH_NODES):
+    """Second derivatives of psi at ``(r0, z0)`` from a least-squares quadratic fit to the ``n_nodes`` nodes nearest
+    that point (module docstring, "On-axis q").  ``r``, ``z``, ``psi``: node coordinates [m] and flux.  Returns
+    ``dict(psi_rr, psi_zz, psi_rz, grad=(dpsi/dR, dpsi/dZ), n_nodes, radius_m, rms)``; ``radius_m`` is the distance of
+    the farthest node used, ``rms`` the rms residual of the fit.  Fewer than 6 nodes raises ``ValueError``."""
+    r, z, psi = (np.asarray(v, dtype=float).ravel() for v in (r, z, psi))
+    n = int(n_nodes)
+    if n < 6 or r.size < n:
+        raise ValueError(f"psi Hessian patch: {n} nodes requested of {r.size} (need 6 <= n <= number of nodes)")
+    d = np.hypot(r - float(r0), z - float(z0))
+    idx = np.argsort(d, kind="stable")[:n]
+    h = float(d[idx[-1]])
+    if not h > 0.0:
+        raise ValueError("psi Hessian patch: all nodes at the expansion point")
+    x, y = (r[idx] - float(r0)) / h, (z[idx] - float(z0)) / h
+    A = np.column_stack((np.ones(n), x, y, 0.5 * x * x, x * y, 0.5 * y * y))
+    c, *_ = np.linalg.lstsq(A, psi[idx], rcond=None)
+    res = psi[idx] - A @ c
+    return dict(psi_rr=float(c[3]) / h ** 2, psi_rz=float(c[4]) / h ** 2, psi_zz=float(c[5]) / h ** 2,
+                grad=(float(c[1]) / h, float(c[2]) / h), n_nodes=n, radius_m=h,
+                rms=float(np.sqrt(np.mean(res ** 2))))
+
+
+def q_axis_closed_form(f0, r0, hess):
+    """Signed on-axis q ``F0 / (R0 sqrt(psi_RR psi_ZZ - psi_RZ^2))`` from :func:`psi_hessian_patch`'s second
+    derivatives (the sign is that of ``F0``, as the solver's q); NaN when the determinant is not positive (the point
+    is not an extremum of psi)."""
+    det = hess["psi_rr"] * hess["psi_zz"] - hess["psi_rz"] ** 2
+    if not (np.isfinite(det) and det > 0.0):
+        return float("nan")
+    return float(f0) / (float(r0) * float(np.sqrt(det)))
+
+
+def q_axis_linear_extrapolation(psi_n, q):
+    """Axis value of a traced q by a straight-line least-squares fit in psi_N (q is regular in psi_N at the axis):
+    ``dict(q0, slope, rms_rel, n)`` over the finite points; fewer than 3 raises ``ValueError``."""
+    x, qq = np.asarray(psi_n, float), np.abs(np.asarray(q, float))
+    m = np.isfinite(x) & np.isfinite(qq)
+    n = int(np.count_nonzero(m))
+    if n < 3:
+        raise ValueError(f"linear axis extrapolation: {n} finite points (need >= 3)")
+    V = np.column_stack((np.ones(n), x[m]))
+    c, *_ = np.linalg.lstsq(V, qq[m], rcond=None)
+    res = qq[m] - V @ c
+    return dict(q0=float(c[0]), slope=float(c[1]), rms_rel=float(np.sqrt(np.mean(res ** 2)) / abs(c[0])), n=n)

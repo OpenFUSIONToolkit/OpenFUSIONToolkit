@@ -60,6 +60,7 @@ configure_file( test_TokaMaker_kinetic_synthetic_adapter.py ${CMAKE_CURRENT_BINA
 configure_file( test_TokaMaker_kinetic_reconstruction_class.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_default_core_live.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_records_coil_radial_solver.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_q_axis.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_cut_cells_solver.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_robustness_options_solver.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_solver_maxits_solver.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
