@@ -333,60 +333,147 @@ def _at_time(node, data, t, max_gap_s, what):
             "coverage": dict(cov, time_base=how), "expression": node.get("expression")}
 
 
-def kinetic_inputs(data, t, *, max_gap_s, time_window=None, profile_source=None, beam_source=None):
-    '''What a kinetic fit can take from the discharge file at ``t`` [s], besides the measurement set: the fitted
-    profiles and the beam powers.  Values keep the server's units (stated per entry); the caller assembles them
-    (``kinetic.kinetics.assemble_kinetic_inputs``, the sources module), and the transport-code sources come from
-    :func:`transport_code_sources` with ``shot_file.node_records(data)``.
+#: The parts :func:`kinetic_inputs` returns, in order.
+KINETIC_PARTS = ("measurements", "mse_er_correction", "profiles", "kinetics", "beams", "transport_code",
+                 "equilibrium", "orientation")
+#: Measurement-part options that belong to :func:`to_measurement_set` (the rest go to :func:`slice_tables`).
+_SET_OPTIONS = ("mesh_coil_turns", "coil_turn_conversion", "probe_n_avg", "point_probes", "groups")
 
-    @param max_gap_s Largest spacing [s] of the two stored profile times around ``t`` (no default)
-    @param time_window Full window [s] for the beam-power means (beams are left out without it)
-    @result ``{"profiles": {node: {"values", "units", "coordinate", "coordinate_units", "coverage", "expression"}},
-    "beams": {beam: {"power_mean", "units", "n_samples", "window_s"}}, "unusable": {name: reason}}``
+
+def _ip_sign(st):
+    t = st.tables.get("ip")
+    if t is None:
+        return None
+    meas = np.asarray(t.measured, float).reshape(-1)
+    ok = np.nonzero(np.asarray(t.valid, bool).reshape(-1) & np.isfinite(meas) & (meas != 0))[0]
+    return None if ok.size == 0 else float(np.sign(meas[ok[0]]))
+
+
+def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=None, transport_code=None,
+                   equilibrium=None, f0=None):
+    '''Everything a kinetic reconstruction of one slice takes from the discharge file, in one call: each part is
+    built only when its options are given, and ``parts`` records for every part of :data:`KINETIC_PARTS` whether it
+    is present and why not.  A part that is asked for and cannot be built raises (nothing is skipped silently).
+
+    @param data The discharge file (path) or its :func:`.shot_file.read_shot_file` dictionary
+    @param t Slice time [s] (a stored EFIT time)
+    @param measurements Options of :func:`slice_tables` (``fit="kinetic"``; ``time_window``, ``flux_storage``,
+    ``ip_sigma``, ``mse``, ``er_corrected``, ...) and of :func:`to_measurement_set` (``mesh_coil_turns``,
+    ``coil_turn_conversion``, ``probe_n_avg``, ``point_probes``, ``groups``); required
+    @param mse_er The E_r correction of the MSE angles (:func:`.profiles.er_correct_mse`; the MSE table must state
+    ``er_corrected=False``): ``{"psi_n_of_rz", "f_of_psi_n", "max_dropped"}`` and either ``"er"`` (``{"psi_n",
+    "e_r", "dpsin_dr"}``, the caller's ``E_r``, with ``"er_source"``) or ``"from_profile_fits"`` (the options of
+    :func:`.profiles.er_from_profile_fits`)
+    @param profiles ``{"max_gap_s", "coordinate"}`` (``"psi_n"`` or ``"rho_tor_norm"``: what the profile fits'
+    radial coordinate is, stated), optional ``"units"``, ``"source"``, ``"nodes"`` (default ``EDENSFIT``,
+    ``ETEMPFIT``, ``ITEMPFIT``) and ``"assemble"``: the further options of ``kinetic.kinetics.assemble_kinetic_inputs``
+    (``zeff_candidates`` -- or ``"profile_fits"`` for the impurity-density fit ``ZDENSFIT`` --, ``zeff_source``,
+    ``zeff_rule`` with the rule's ``thresholds``, which have no default, ``z_imp``, ``ti_coverage``, ``n_fast``, ...)
+    @param beams Options of :func:`.profiles.neutral_beams` (``time_window``, ``geometry``, ``min_power_w``, ...);
+    the current direction is the measured Ip's
+    @param transport_code ``{"source", "rho", "max_gap_s"}`` and optional ``"ec_supplied_separately"``
+    (:func:`transport_code_sources` on the file's stored transport-code run; refused when it does not cover ``t``)
+    @param equilibrium ``{"gfile": path}``: the EFIT run's g-file of the slice written there
+    (:func:`.equilibrium.write_gfile`, needs ``fetch_discharge(..., equilibrium=True)``) and its boundary points
+    @param f0 Signed ``F0`` [T m] when the file has no ``BCENTR`` / ``RZERO``
+    @result ``{"measurements": MeasurementSet, "slice_tables", "mse_er_correction", "profiles": {"x", "coordinate",
+    "values": {node: SI array}, "units": {node: record}}, "kinetics": KineticInputs, "beams": [NeutralBeam],
+    "beam_record", "transport_code": SourceProfiles, "equilibrium": record with "boundary", "orientation":
+    {"ip_sign", "bt_sign"}, "F0", "parts": {part: {"present", "reason"}}}``; the profile values are in m^-3, eV and
+    rad/s.  With ``kinetics``, ``sources`` (``transport_code``, or the beams through the sources module), the
+    boundary, ``F0`` and a starting flux this is a ``kinetic_slice_data`` of the reconstruction class.
     '''
+    from . import profiles as pr
     data = sf._as_data(data)
-    out = {"profiles": {}, "beams": {}, "unusable": {}}
-    for part, src_name in (("profiles", profile_source), ("beams", beam_source)):
-        trees = sorted((data.get(part) or {}).keys())
-        if not trees:
-            continue
-        if src_name is None and len(trees) > 1:
-            raise ValueError(f"the discharge file has {part} from {trees}: name one")
-        tree = src_name or trees[0]
-        if tree not in trees:
-            raise ValueError(f"the discharge file has no {part} from {tree!r} (it has {trees})")
-        group = data[part][tree]
-        if part == "profiles":
-            for name, node in group.items():
-                if not isinstance(node, dict) or node.get("kind") != "node":
-                    continue
-                if node.get("status") != "fetched":
-                    out["unusable"][name] = node.get("reason", "not available")
-                    continue
-                try:
-                    out["profiles"][name] = _at_time(node, data, t, max_gap_s, name)
-                except ValueError as e:
-                    out["unusable"][name] = str(e)
-            continue
-        if time_window is None:
-            out["unusable"]["beams"] = "no time_window given for the beam-power means"
-            continue
-        for beam, fields in group.items():
-            node = fields.get("PINJ") if isinstance(fields, dict) else None
-            if not node or node.get("status") != "fetched":
-                out["unusable"][f"beam {beam}"] = "PINJ not in the discharge file"
-                continue
-            tb, how = sf.time_base(node, data)
-            v = np.asarray(node["data"], float).ravel()
-            if tb is None or tb.size != v.size:
-                out["unusable"][f"beam {beam}"] = f"PINJ time base: {how}"
-                continue
-            sel = np.abs(tb - t) <= 0.5 * time_window
-            if not np.any(sel):
-                out["unusable"][f"beam {beam}"] = f"no PINJ sample within {time_window} s around {t} s"
-                continue
-            out["beams"][beam] = {"power_mean": float(np.mean(v[sel])), "units": node.get("units", ""),
-                                  "n_samples": int(sel.sum()), "window_s": float(time_window), "time_base": how}
+    out = {"parts": {}}
+
+    def absent(part, reason):
+        out[part] = None
+        out["parts"][part] = {"present": False, "reason": reason}
+
+    def present(part, value, note=""):
+        out[part] = value
+        out["parts"][part] = {"present": True, "reason": note}
+
+    m = dict(measurements)
+    set_opts = {k: m.pop(k) for k in _SET_OPTIONS if k in m}
+    if m.pop("fit", "kinetic") != "kinetic":
+        raise ValueError("kinetic_inputs builds the measurements of a kinetic fit (fit='kinetic')")
+    st = slice_tables(data, t, "kinetic", **m)
+    if mse_er is not None:
+        e = dict(mse_er)
+        if ("er" in e) == ("from_profile_fits" in e):
+            raise ValueError("mse_er: give either 'er' (with 'er_source') or 'from_profile_fits'")
+        if "er" in e:
+            er, src = e.pop("er"), e.pop("er_source", "the caller")
+        else:
+            er, rec = pr.er_from_profile_fits(data, t, **e.pop("from_profile_fits"))
+            src = f"profile fits of the discharge file: {rec['formula']}"
+        st = pr.er_correct_mse(st, er, er_source=src, **e)
+        present("mse_er_correction", st.tables["mse"].meta["er_correction"])
+    else:
+        absent("mse_er_correction", "not requested" + (" (MSE stated E_r-corrected)" if st.tables.get("mse") is not
+                                                        None and st.tables["mse"].meta.get("er_corrected") else ""))
+    out["slice_tables"] = st
+    present("measurements", to_measurement_set(st, f0=f0, **set_opts))
+    ms = out["measurements"]
+    if "discharge_orientation" in ms.meta:
+        present("orientation", dict(ms.meta["discharge_orientation"]))
+        out["F0"] = ms.meta["F0"]
+    else:
+        absent("orientation", "no valid Ip sample or no F0 (BCENTR x RZERO not in the file and no f0 given)")
+        out["F0"] = None
+    if profiles is None:
+        absent("profiles", "not requested")
+        absent("kinetics", "not requested")
+    else:
+        p = dict(profiles)
+        coord = p.pop("coordinate", None)
+        if coord not in ("psi_n", "rho_tor_norm"):
+            raise ValueError("profiles: state coordinate='psi_n' or 'rho_tor_norm' (what the profile fits' radial "
+                             "coordinate is; the file does not say)")
+        asm = p.pop("assemble", None)
+        nodes = tuple(p.pop("nodes", ("EDENSFIT", "ETEMPFIT", "ITEMPFIT")))
+        zc = None if asm is None else asm.get("zeff_candidates")
+        if zc == "profile_fits" and "ZDENSFIT" not in nodes:
+            nodes += ("ZDENSFIT",)
+        prof = pr.profiles_at(data, t, nodes=nodes, **p)
+        prof["coordinate"] = coord
+        present("profiles", prof)
+        if asm is None:
+            absent("kinetics", "no assemble options given")
+        else:
+            from OpenFUSIONToolkit.TokaMaker.kinetic.kinetics import assemble_kinetic_inputs
+            a = dict(asm)
+            if a.get("zeff_candidates") == "profile_fits":
+                a["zeff_candidates"] = {"profile_fit_impurity_density": {
+                    "kind": "impurity_density", "value": prof["values"]["ZDENSFIT"],
+                    "provenance": f"profile fit ZDENSFIT of {prof['source']}"}}
+            v = prof["values"]
+            a.setdefault("source", f"profile fits of {prof['source']} at {t} s")
+            present("kinetics", assemble_kinetic_inputs(prof["x"], v["EDENSFIT"], v["ETEMPFIT"], v["ITEMPFIT"],
+                                                        coordinate=coord, **a))
+    if beams is None:
+        absent("beams", "not requested")
+    else:
+        sign = _ip_sign(st)
+        if sign is None:
+            raise ValueError("beams: the slice has no valid Ip sample, so the beams' direction is not known")
+        b, brec = pr.neutral_beams(data, t, ip_sign=sign, **beams)
+        out["beam_record"] = brec
+        present("beams", b, f"{len(b)} beam(s) injecting")
+    if transport_code is None:
+        absent("transport_code", "not requested")
+    else:
+        tc = dict(transport_code)
+        sp, cov = transport_code_sources(sf.node_records(data), tc.pop("source"), t, tc.pop("rho"),
+                                         tc.pop("max_gap_s"), **tc)
+        present("transport_code", sp, cov["rule"])
+    if equilibrium is None:
+        absent("equilibrium", "not requested")
+    else:
+        from .equilibrium import write_gfile
+        present("equilibrium", write_gfile(data, t, dict(equilibrium)["gfile"], source=st.meta.get("efit_source")))
     return out
 
 

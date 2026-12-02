@@ -247,3 +247,37 @@ def test_er_correction_of_the_mse_angles(tmp_path, device):
     assert t.meta["er_corrected"] is True and unc.tables["mse"].meta["er_corrected"] is False
     assert np.array_equal(t.meta["tan_gamma_uncorrected"], unc.tables["mse"].measured)
     assert np.allclose(t.measured[t.valid], unc.tables["mse"].measured[t.valid])         # E_r = 0: unchanged
+
+
+# ------------------------------------------------------------------------------------------------ the one call
+def test_kinetic_inputs_in_one_call(tmp_path, device):
+    '''Measurement set, profiles in SI with their unit table, the assembled kinetic inputs, beams, the g-file and
+    its boundary, the discharge's directions and signed F0: each part present or absent with its reason.'''
+    nodes = dict(BEAM)
+    for name, scale, units in (("EDENSFIT", 5.0, "10^19/m^3"), ("ETEMPFIT", 2.0, "keV"), ("ITEMPFIT", 1.5, "")):
+        nodes[f"\\TOP.PROFILES.{name}"] = {"data": np.array([scale * (1.05 - sfile.RHO ** 2)] * 3), "units": units,
+                                            "dims": [sfile.RHO, sfile.TP], "dim_units": ["", "ms"]}
+    path = fetched(tmp_path, device, nodes=nodes, profile_tree="PROF", beam_tree="NB", equilibrium=True)
+    ki = d3d.kinetic_inputs(path, 2.5, measurements=MEAS)
+    assert ki["parts"]["measurements"]["present"] and not ki["parts"]["profiles"]["present"]
+    assert ki["parts"]["kinetics"]["reason"] == "not requested" and ki["F0"] == -2.0 * 1.6955
+    assert ki["orientation"] == {"ip_sign": 1.0, "bt_sign": -1.0}
+    with pytest.raises(ValueError, match="state coordinate='psi_n' or 'rho_tor_norm'"):
+        d3d.kinetic_inputs(path, 2.5, measurements=MEAS, profiles=dict(max_gap_s=0.040))
+    pts = {"value": np.array([1400.0, 800.0]), "psi_N": np.array([0.1, 0.5]), "sigma": np.array([50.0, 50.0])}
+    asm = dict(zeff_candidates={"flat": ("zeff", 1.8 * np.ones(11))}, zeff_source="flat", z_imp=6.0,
+               n_fast="none", ti_coverage=dict(points=pts, core_psi_n_max=None))
+    ki = d3d.kinetic_inputs(path, 2.5, measurements=MEAS, beams=dict(time_window=0.02, geometry=GEO, min_power_w=1e4),
+                            profiles=dict(max_gap_s=0.040, coordinate="psi_n", units={"ITEMPFIT": "keV"},
+                                          assemble=asm), equilibrium=dict(gfile=str(tmp_path / "g.eqdsk")))
+    assert all(ki["parts"][p]["present"] for p in ("measurements", "profiles", "kinetics", "beams", "equilibrium",
+                                                   "orientation"))
+    assert not ki["parts"]["mse_er_correction"]["present"] and not ki["parts"]["transport_code"]["present"]
+    assert ki["profiles"]["coordinate"] == "psi_n" and ki["profiles"]["units"]["ETEMPFIT"]["si"] == "eV"
+    kin = ki["kinetics"]
+    prof = kin.profiles_at(psi_n=np.array([0.0]))
+    assert prof["ne"][0] == pytest.approx(5.25e19) and prof["te"][0] == pytest.approx(2100.0)
+    assert [b.name for b in ki["beams"]] == ["30L"] and ki["beams"][0].direction == -1
+    assert ki["equilibrium"]["boundary"].shape == (18, 2)
+    ms = ki["measurements"]
+    assert ms.groups["pf_current"].meta["coil_turns"]["differ"] == {} and ms.meta["F0"] == ki["F0"]

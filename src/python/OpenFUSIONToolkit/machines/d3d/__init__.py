@@ -68,7 +68,7 @@ from .equilibrium import gfile_arrays, write_gfile
 from .fetch import (BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODES, THOMSON_QUANTITIES, TRANSPORT_CODE_POINTS,
                     Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
                     request_nodes, run_command, run_fetch)
-from .fit_inputs import (COIL_TURN_CONVERSIONS, FIT_KINDS, IP_SIGMA_SOURCES, coil_turns_check, discharge_orientation,
+from .fit_inputs import (COIL_TURN_CONVERSIONS, FIT_KINDS, IP_SIGMA_SOURCES, KINETIC_PARTS, coil_turns_check, discharge_orientation,
                          kinetic_inputs, slice_tables, to_constraints, to_measurement_set, transport_code_coverage,
                          transport_code_sources, transport_code_values)
 from .profiles import (er_correct_mse, er_force_balance, er_from_profile_fits, mse_er_on_chords, neutral_beams,
@@ -96,8 +96,8 @@ __all__ = [
     "to_measurement_set", "to_constraints", "discharge_orientation", "transport_code_coverage",
     "transport_code_values", "transport_code_sources",
     # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file
-    "profiles_at", "neutral_beams", "er_force_balance", "er_from_profile_fits", "mse_er_on_chords", "er_correct_mse",
-    "gfile_arrays", "write_gfile",
+    "KINETIC_PARTS", "profiles_at", "neutral_beams", "er_force_balance", "er_from_profile_fits", "mse_er_on_chords",
+    "er_correct_mse", "gfile_arrays", "write_gfile",
     # checks
     "thomson_check",
 ]

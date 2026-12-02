@@ -480,22 +480,24 @@ def test_slice_time_and_statements_are_checked(tmp_path, device):
     assert rep["coverage"][2.505]["magnetics"][TREE]["covered"] is False
 
 
-def test_kinetic_inputs_and_transport_code_from_the_file(tmp_path, device):
+def test_transport_code_route_from_the_file(tmp_path, device):
+    '''The transport-code run is opt-in at fetch and explicit at use: kinetic_inputs gives the same sources as the
+    pulled-data route; a time it does not cover is refused; not asked for, the part is recorded absent.'''
     path = str(tmp_path / "d.h5")
-    d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, device=device, execute=host(), **ALL_OPTIONS)
-    ki = d3d.kinetic_inputs(path, 2.51, max_gap_s=0.040, time_window=0.02)
-    # halfway between the profile times 2500 and 2520 ms: factor (1.1 + 1.2) / 2 = 1.15; units as stored
-    ne = ki["profiles"]["EDENSFIT"]
-    assert np.allclose(ne["values"], 5.0 * (1 - RHO ** 2) * 1.15) and ne["units"] == "10^19/m^3"
-    assert np.array_equal(ne["coordinate"], RHO) and ne["coverage"]["bracket"] == [1, 2]
-    # beam 30L: the samples at 2500, 2505 and 2510 ms lie within half the 20 ms window of 2510 ms: mean 4 MW
-    assert ki["beams"]["30L"]["power_mean"] == pytest.approx(4.0e6) and ki["beams"]["30L"]["n_samples"] == 3
-    narrow = d3d.kinetic_inputs(path, 2.51, max_gap_s=0.010)
-    assert "EDENSFIT" not in narrow["profiles"] and "does not cover" in narrow["unusable"]["EDENSFIT"]
+    d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, device=device, execute=host(), transport_tree="TC")
     pulled, rho = base._tc_pulled([2480.0, 2500.0, 2520.0], tree="TC")
-    sp, _ = d3d.transport_code_sources(d3d.node_records(path), "TC", 2.51, rho, 0.040)
     ref, _ = d3d.transport_code_sources(pulled, "TC", 2.51, rho, 0.040)
+    meas = dict(ARR, mesh_coil_turns=base.MESH_TURNS)
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=meas, transport_code=dict(source="TC", rho=rho, max_gap_s=0.040))
+    sp = ki["transport_code"]
     assert np.array_equal(sp.jtor_r0_cd, ref.jtor_r0_cd) and np.array_equal(sp.p_fast, ref.p_fast)
+    assert ki["parts"]["transport_code"] == {"present": True, "reason": "linear between stored times at most 0.04 s "
+                                                                         "apart"}
+    with pytest.raises(ValueError, match="transport-code run does not cover t = 2.51 s"):
+        d3d.kinetic_inputs(path, 2.51, measurements=meas, transport_code=dict(source="TC", rho=rho, max_gap_s=0.010))
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=meas)
+    assert ki["transport_code"] is None and ki["parts"]["transport_code"]["reason"] == "not requested"
+    assert set(ki["parts"]) == set(d3d.KINETIC_PARTS)
 
 
 def test_thomson_check_reports_and_steers_nothing(tmp_path, device):
