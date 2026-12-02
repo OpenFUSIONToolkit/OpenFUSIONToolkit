@@ -125,7 +125,9 @@ states.
   Conventions).
 
 **Opt-in items, not validated.** The experimental under-relaxation of the consistency loop (`pass_relaxation`),
-lagged Jacobian columns, the noise retry and stall diagnostics of the fit, a finite-element order of 3 or 4
+lagged Jacobian columns, the rank-one updated step Jacobian (`jacobian_steps="broyden"`: steps may use the
+last consistent-column Jacobian with secant updates; the stopping tests, status and covariance still use consistent
+columns at that center), the noise retry and stall diagnostics of the fit, a finite-element order of 3 or 4
 (`ForwardSettings.fe_order`, default 2), and any driven current from a built-in source model. Each is off by default and recorded when on.
 
 **Provisional defaults.** The anchor weight factor 3 (a lower factor fits the magnetics better and converges less

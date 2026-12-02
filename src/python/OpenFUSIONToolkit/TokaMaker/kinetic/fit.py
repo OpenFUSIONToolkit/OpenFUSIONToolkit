@@ -136,6 +136,24 @@ hold, and when no lagged step descends (before a stall is declared) -- and a con
 Jacobian computed for that purpose is then also used for that iteration's step.  The covariance is
 always from consistent columns, also after ``failed_trials``.
 
+Rank-one updated step Jacobian (``jacobian_steps="broyden"``, an option; default ``"consistent"``).  The optimizer's
+STEPS may use a Jacobian that is not recomputed at every center: the last consistent-column Jacobian, updated after
+every trial whose solve succeeded (accepted or rejected) by the rank-one secant update of C. G. Broyden, Math. Comp.
+19, 577 (1965), in parameters scaled by their first steps ``step0``
+(``J += (dr - J s) (s/step0^2)^T / |s/step0|^2``, ``dr`` the change of the data residuals over the step ``s``).
+Consistent columns are recomputed at the center of an iteration when (1) there is no step Jacobian yet, (2) the
+iteration is the last one allowed (``max_iter``), (3) the step Jacobian was already used for
+:data:`BROYDEN_MAX_AGE` iterations since its consistent columns, (4) the previous iteration had a failed or a
+rejected trial, or its accepted trial's gain ratio (realized over predicted chi^2 decrease) was below
+:data:`BROYDEN_GAIN_MIN`, (5) the stopping tests hold on the step Jacobian, or (6) no step descends with it (before
+a stall is declared, as with lagged columns).  The definition of convergence is unchanged: the stopping tests that
+end a fit, its status and its covariance are ALWAYS made on consistent columns at that center; the tests on the
+step Jacobian only decide when the consistent columns are computed.  The noise is the same measurement as in the
+default (the first column of the first center; made before the first step when that center has a step Jacobian).
+Within the moving anchor target (:func:`reconstruct`) each refit starts with the step Jacobian of the fit before
+it.  The record says which Jacobian each iteration used and why consistent columns were computed
+(``record["broyden"]``, per iteration ``jacobian_refresh`` or ``jacobian_broyden``).
+
 The columns of a Jacobian are evaluated one after the other in this process.
 The in-process speed options (the memo of pure evaluations, the indexed point location, reused statistics) are on
 by default and change no value; ``speed=SpeedSettings.all_off()`` turns them off (:mod:`.speed`).
@@ -198,7 +216,13 @@ from ..sources.priors import DRIVEN_CURRENT_SCALE_SIGMA, FAST_ION_PRESSURE_SCALE
 #: numerical failures (a model failure is a RuntimeError).  Any other error in record code is a defect and raises.
 RECORD_ERRORS = (ValueError, ArithmeticError, RuntimeError, np.linalg.LinAlgError)
 #: Column kinds the optimizer's steps may use (:attr:`FitSettings.jacobian_steps`).
-JACOBIAN_STEP_KINDS = ("consistent", "lagged")
+JACOBIAN_STEP_KINDS = ("consistent", "lagged", "broyden")
+#: ``jacobian_steps="broyden"``: the number of iterations a rank-one updated step Jacobian is used before its
+#: consistent columns are computed again (module docstring, rule 3).
+BROYDEN_MAX_AGE = 2
+#: ``jacobian_steps="broyden"``: an accepted trial whose gain ratio (realized over predicted chi^2 decrease) is below
+#: this value makes the next iteration compute consistent columns (module docstring, rule 4).
+BROYDEN_GAIN_MIN = 0.25
 #: Prior width of the temperature factor ``s_temp`` (relative; a stated value, of the size of the systematic
 #: uncertainty of the temperature profiles).
 TEMPERATURE_FACTOR_SIGMA = 0.10
@@ -267,7 +291,7 @@ class FitSettings:
     max_step: Dict[str, float] = field(default_factory=lambda: dict(s_pfast=0.1, s_cd=0.1, s_bs=0.2, a_corr=0.04,
                                                                     ip_rel=0.02, s_temp=0.05, s_press=0.05))
     final_gn_step: bool = True           # take the undamped GN step of the converged test (accepted within noise)
-    jacobian_steps: str = "consistent"   # "consistent" or "lagged": the columns used for the optimizer's STEPS
+    jacobian_steps: str = "consistent"   # "consistent", "lagged" or "broyden": the columns used for the optimizer's STEPS
     #                                      (stopping tests and covariance always use consistent columns)
     ip_target: str = "fitted"            # "fitted": ip_rel joins the parameters (Ip row its datum); "measured":
     #                                      the Ip target is held at the measured value
@@ -547,6 +571,42 @@ def lm_step(A, g, lam, cap):
     if scale > 1.0:
         return delta / scale, True
     return delta, False
+
+
+def broyden_update(J, s, dr, scale):
+    """Rank-one secant update of a step Jacobian (``jacobian_steps="broyden"``, module docstring): returns ``J'`` with
+    ``J' s = dr`` that differs from ``J`` least in the parameters scaled by ``scale`` (their first steps).  A zero
+    step returns ``J`` unchanged."""
+    J = np.array(J, dtype=float, copy=True)
+    s = np.asarray(s, float)
+    su = s / scale
+    den = float(su @ su)
+    if not den > 0.0:
+        return J
+    return J + np.outer(np.asarray(dr, float) - J @ s, su / scale) / den
+
+
+def broyden_refresh_reason(has_jacobian, it, age, last_entry, settings):
+    """Why consistent columns are computed at the start of iteration ``it`` with ``jacobian_steps="broyden"`` (rules
+    1-4 of the module docstring; rules 5 and 6 are applied in the iteration), or None when the step Jacobian is
+    used."""
+    if not has_jacobian:
+        return "no step Jacobian yet"
+    if it >= settings.max_iter - 1:
+        return "last iteration allowed"
+    if age >= BROYDEN_MAX_AGE:
+        return f"step Jacobian used for {BROYDEN_MAX_AGE} iterations"
+    if last_entry is not None:
+        trials = last_entry.get("trials", [])
+        if any(t.get("status") != "consistent" for t in trials):
+            return "a failed trial in the previous iteration"
+        if len(trials) > (1 if last_entry.get("accepted") else 0):
+            return "a rejected trial in the previous iteration"
+        if last_entry.get("accepted"):
+            gr = trials[-1].get("gain_ratio") if trials else None
+            if gr is None or gr < BROYDEN_GAIN_MIN:
+                return f"gain ratio of the accepted trial below {BROYDEN_GAIN_MIN}"
+    return None
 
 
 def stopping_tests(A, g, settings, noise_chi2, history):
@@ -1062,9 +1122,12 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
     box = {}
     dbox = {} if defer else None
     target0 = fm.anchor_target() if defer else None
+    # jacobian_steps="broyden": each refit starts with the step Jacobian of the kept fit before it
+    jbox = {} if base.jacobian_steps == "broyden" else None
+    jkw = {} if jbox is None else dict(jacobian_box=jbox)
     fr = _reconstruct_checked(fm, kin, src, cfg, settings=base, params0=params0, start=start,
                               initial_profiles=initial_profiles, label=label, speed=speed, start_box_out=box,
-                              defer_box=dbox, record_settings=st)
+                              defer_box=dbox, record_settings=st, **jkw)
 
     def data_chi2(r):
         return float((r.chi2 or {}).get("data", float("nan")))
@@ -1120,9 +1183,11 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         nbox = {}
         ndbox = {} if defer else None
         ntarget = fm.anchor_target() if defer else None
+        njbox = None if jbox is None else {"in": jbox.get("out")}
+        jkw = {} if njbox is None else dict(jacobian_box=njbox)
         new = _reconstruct_checked(fm, kin, src, cfg, settings=base, params0=dict(fr.params), start=keep_state,
                                    label=f"{label}:anchor{k}", speed=speed, start_box_out=nbox, defer_box=ndbox,
-                                   record_settings=st)
+                                   record_settings=st, **jkw)
         c_old, c_new = data_chi2(fr), data_chi2(new)
         if not sig:
             kept = bool(new.status in CONVERGED_STATUSES and c_new < c_old)
@@ -1144,6 +1209,8 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
             sigrec["r"] = steps[-1]["r_after"]
             sigrec["dof_charged"] += steps[-1]["k_eff"]
         fr, box = new, nbox
+        if jbox is not None:
+            jbox = njbox
         if defer:
             chain.append((k, new, ndbox, ntarget, nbox))
     else:
@@ -1265,9 +1332,11 @@ def _complete_deferred(fm, chain, steps, stop):
 
 
 def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None,
-                         label="fit", speed=None, start_box_out=None, defer_box=None, record_settings=None):
+                         label="fit", speed=None, start_box_out=None, defer_box=None, record_settings=None,
+                         jacobian_box=None):
     """One fit of :func:`reconstruct` with its branch log (``start_box_out`` receives the starting parameters; ``defer_box``: :func:`_follow_anchor` with ``anchor_follow_defer_final_jacobian``, receives
-    ``complete`` when the fit was returned without its final Jacobian)."""
+    ``complete`` when the fit was returned without its final Jacobian; ``jacobian_box``: with
+    ``jacobian_steps="broyden"``, ``"in"`` the step Jacobian to start from, receives ``"out"``)."""
     token = blog = parent = None
     start_box = {} if start_box_out is None else start_box_out
     parent = _cm.current_branch_log()             # the branch log: a record only
@@ -1276,6 +1345,8 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
         eff = _speed.effective(speed)                 # the default SpeedSettings() when none is given
         _speed.check_speed(eff, fm)
         dkw = {} if defer_box is None else dict(defer_box=defer_box)      # without it, the call as before
+        if jacobian_box is not None:
+            dkw["jacobian_box"] = jacobian_box
         with _speed.speed_scope(eff):                 # each in-process option set as in eff, also when off
             out = _reconstruct(fm, kin, src, cfg, settings=settings, params0=params0, start=start,
                                initial_profiles=initial_profiles, label=label, speed=speed,
@@ -1318,15 +1389,18 @@ def _note_jacobian(jacobians, log, i0, c, lab):
 
 
 def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None, label="fit",
-                 speed=None, start_box=None, defer_box=None, record_settings=None):
-    """:func:`reconstruct` with its branch log open (``start_box`` receives the starting parameters; ``defer_box``:
-    see :func:`_reconstruct_checked`; ``record_settings``: the caller's settings, recorded as ``settings`` when this
+                 speed=None, start_box=None, defer_box=None, record_settings=None, jacobian_box=None):
+    """:func:`reconstruct` with its branch log open (``start_box`` receives the starting parameters; ``defer_box`` and
+    ``jacobian_box``: see :func:`_reconstruct_checked`; ``record_settings``: the caller's settings, recorded as ``settings`` when this
     fit runs under internal ones -- the fits of the moving anchor target, :func:`_follow_anchor`)."""
     t_all = time.perf_counter()
     speed_given = speed
     speed = _speed.check_speed(speed, fm)
     branch_jacobians = []
     settings = settings or FitSettings()
+    # jacobian_steps="broyden" (module docstring): the step Jacobian and its counters; None in the other modes
+    bro = (dict(J=None, age=0, handed_over=False, n_fresh=0, n_approx=0, n_updates=0, pre=None)
+           if settings.jacobian_steps == "broyden" else None)
     names = _expand(settings.free, cfg)
     ms = fm.ms
     coil_roles = {n: v["role"] for n, v in fm.rows_record["coils"]["per_coil"].items()}
@@ -1434,6 +1508,14 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         rec["floor_effect"] = _cm.floor_effect_record(rec["core"], q_chk, q_eq, q_tr, q_s0)
         # whether the floor's branch changed between the assemblies of this fit: a record only, nothing reads it
         rec["floor_branch_record"] = _cm.branch_flip_record(_cm.current_branch_log(), branch_jacobians, rec["core"])
+        if bro is not None:
+            # jacobian_steps="broyden": what the step Jacobian did (a record only; absent in the default)
+            rec["broyden"] = dict(
+                handed_over=bro["handed_over"], n_consistent_jacobians=bro["n_fresh"],
+                n_iterations_on_step_jacobian=bro["n_approx"], n_updates=bro["n_updates"],
+                max_age=BROYDEN_MAX_AGE, gain_min=BROYDEN_GAIN_MIN,
+                rule="steps may use the last consistent-column Jacobian with rank-one secant updates; the stopping "
+                     "tests that end the fit, its status and its covariance use consistent columns at that center")
         cov = np.full((len(names), len(names)), np.nan)
         sig = np.full(len(names), np.nan)
         chi = {}
@@ -1706,8 +1788,15 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 return None, dict(reason=f"lagged reference solve failed: {why}", columns=[], column_kind="lagged")
         J = np.zeros((c["r_data"].size, len(names)))
         cols = []
+        pre = bro["pre"] if (bro is not None and not lagged) else None
         for j, n in enumerate(names):
-            info, early = one_column(c, j, n, lab, lagged, solve_col, r_ref, J, cols)
+            if pre is not None and pre["center"] is c and pre["j"] == j:
+                # jacobian_steps="broyden": this column was made at this center before its first step (with the
+                # noise measurement); the same solves, not repeated
+                J[:, j] = pre["col"]
+                info, early = dict(pre["info"], made_before_first_step=True), None
+            else:
+                info, early = one_column(c, j, n, lab, lagged, solve_col, r_ref, J, cols)
             if early is not None:
                 return early
             cols.append(info)
@@ -1774,15 +1863,78 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     rel_hist = []
     stop = None
     lagged_steps = settings.jacobian_steps == "lagged"
+    broyden = bro is not None
+    step_scale = np.array([_spec(n, settings)["step0"] for n in names]) if broyden else None
 
     def normal_eq(Jm):
         Ja = np.vstack((Jm, _prior_jac(names, settings)))
         return Ja.T @ Ja, Ja.T @ center["r"]
 
+    def broyden_fresh(Jm):
+        # jacobian_steps="broyden": consistent columns were computed; they are the new step Jacobian
+        bro.update(J=np.array(Jm, dtype=float, copy=True), age=0, n_fresh=bro["n_fresh"] + 1)
+        if jacobian_box is not None:
+            jacobian_box["out"] = dict(index=ref_index, names=list(names), J=bro["J"])
+
+    def broyden_secant(c, trial_c):
+        # jacobian_steps="broyden": rank-one update from a trial whose solve succeeded (accepted or rejected)
+        if bro["J"] is None:
+            return
+        bro["J"] = broyden_update(bro["J"], trial_c["theta"] - c["theta"], trial_c["r_data"] - c["r_data"],
+                                  step_scale)
+        bro["n_updates"] += 1
+        if jacobian_box is not None:
+            jacobian_box["out"] = dict(index=ref_index, names=list(names), J=bro["J"])
+
+    def broyden_first_column(c, lab):
+        """jacobian_steps="broyden", a center with a step Jacobian before its first step: its consistent first column
+        (which measures the noise, as the first column of the default does), kept for that center's consistent
+        Jacobian.  Returns ``None`` or the failed Jacobian's ``(None, info)``."""
+        Jt = np.zeros((c["r_data"].size, len(names)))
+        info, early = one_column(c, 0, names[0], lab, False, column_solve, c["r_data"], Jt, [])
+        if early is not None:
+            return early
+        if info.get("failed"):
+            return None, dict(reason=f"column {names[0]} failed: {info['failed']}", columns=[info],
+                              column_kind="consistent solves (no lagged inputs)")
+        bro["pre"] = dict(center=c, j=0, col=Jt[:, 0].copy(), info=info)
+        bro["J"][:, 0] = Jt[:, 0]
+        return None
+
+    if broyden and jacobian_box is not None:
+        hin = jacobian_box.get("in")
+        if hin is not None and hin.get("names") == list(names) and _same_index(hin.get("index"), ref_index):
+            bro.update(J=np.array(hin["J"], dtype=float, copy=True), handed_over=True)
+
     for it in range(settings.max_iter):
         entry = dict(it=it, theta=center["theta"].tolist(), chi2=center["chi2"]["objective"])
-        need_consistent = not lagged_steps
-        if lagged_steps:
+        need_consistent = not (lagged_steps or broyden)
+        if broyden:
+            stop = None                         # only consistent-column tests are recorded as stopping tests
+            why = broyden_refresh_reason(bro["J"] is not None, it, bro["age"], log[-1] if log else None, settings)
+            if why is None and noise["norm"] is None:
+                failed = broyden_first_column(center, f"{label}:it{it}")
+                if failed is not None:
+                    entry.update(jacobian=failed[1], status="jacobian_failed")
+                    log.append(entry)
+                    return finish("jacobian_failed", center, None)
+            if why is None:
+                A, g = normal_eq(bro["J"])
+                stop_b = stopping_tests(A, g, settings, noise["chi2"] or 0.0, rel_hist)
+                entry["stopping_tests_broyden"] = stop_b
+                if stop_b.get("converged"):
+                    why = "the stopping tests hold on the step Jacobian"
+            if why is None:
+                J, J_consistent = bro["J"], False
+                jinfo = dict(column_kind="rank-one updated step Jacobian", age=bro["age"],
+                             handed_over=bro["handed_over"], n_updates=bro["n_updates"])
+                entry["jacobian_broyden"] = jinfo
+                bro["age"] += 1
+                bro["n_approx"] += 1
+            else:
+                need_consistent = True
+                entry["jacobian_refresh"] = why
+        elif lagged_steps:
             stop = None                         # only consistent-column tests are recorded as stopping tests
             Jl, jl_info = jacobian(center, f"{label}:it{it}:lag", lagged=True)
             entry["jacobian_lagged"] = jl_info
@@ -1805,6 +1957,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 entry["status"] = "jacobian_failed"
                 log.append(entry)
                 return finish("jacobian_failed", center, None)
+            if broyden:
+                broyden_fresh(J)
             A, g = normal_eq(J)
             stop = stopping_tests(A, g, settings, noise["chi2"] or 0.0, rel_hist)
             entry["stopping_tests"] = stop
@@ -1837,8 +1991,10 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 tr = dict(lam=lam, delta=step.tolist(), capped=bool(capped), predicted_dchi2=pred,
                           status=(tres.status if trial is None else "consistent"), passes=tres.passes,
                           chi2=(None if trial is None else trial["chi2"]["objective"]), wall_s=tres.wall_s,
-                          columns="consistent" if J_consistent else "lagged")
+                          columns="consistent" if J_consistent else ("broyden" if broyden else "lagged"))
                 entry.setdefault("trials", []).append(tr)
+                if broyden and trial is not None:
+                    broyden_secant(center, trial)
                 if trial is None:
                     fails += 1
                     lam *= settings.lm_up
@@ -1879,6 +2035,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 entry["status"] = "jacobian_failed"
                 log.append(entry)
                 return finish("jacobian_failed", center, None)
+            if broyden:
+                broyden_fresh(J)
             A, g = normal_eq(J)
             stop = stopping_tests(A, g, settings, noise["chi2"] or 0.0, rel_hist)
             entry["stopping_tests"] = stop
@@ -1896,6 +2054,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             if settings.final_gn_step and np.any(tt != center["theta"]):
                 trial, tres = evaluate(tt, center["snap"], f"{label}:it{it}:final_gn",
                                        ref_index=ref_index, start_geometry=center.get("geometry"))
+                if broyden and trial is not None:
+                    broyden_secant(center, trial)
                 fin = dict(delta=(tt - center["theta"]).tolist(), status=(tres.status if trial is None else "consistent"),
                            chi2=None if trial is None else trial["chi2"]["objective"],
                            chi2_center=center["chi2"]["objective"],
@@ -1938,6 +2098,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             restore_center(center)
             Jf, jf_info = jacobian(center, f"{label}:final")
             restore_center(center)
+            if broyden and Jf is not None:
+                broyden_fresh(Jf)
             extra = _final_extra(center, fm, ms, kin)
             extra["final_jacobian"] = jf_info
             extra["final_stopping_tests"] = stop_final
@@ -1958,6 +2120,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                         and "noise" in rec else {})))
     else:
         Jf, jf_info = jacobian(center, f"{label}:final")
+        if broyden and Jf is not None:
+            broyden_fresh(Jf)
     restore_center(center)
     extra = _final_extra(center, fm, ms, kin)
     extra["final_jacobian"] = jf_info
