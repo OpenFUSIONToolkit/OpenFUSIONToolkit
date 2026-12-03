@@ -18,17 +18,7 @@
 #include <stdint.h>
 #include "slu_ddefs.h"
 
-typedef struct {
-    SuperMatrix *L;
-    SuperMatrix *U;
-    int *perm_c;
-    int *perm_r;
-    int *etree;
-    superlu_options_t options;
-#if SUPERLU_VER_MAJOR >= 5
-    GlobalLU_t Glu;
-#endif
-} factors_t;
+#include "superlu_bridge_common.h"
 
 void
 oft_superlu_dgssv_c(int iopt, int n, int nnz, int nrhs,
@@ -231,36 +221,6 @@ oft_superlu_dgssv_c(int iopt, int n, int nnz, int nrhs,
     }
 }
 
-/* Free an ILU factor handle and everything it owns (L and U are only destroyed
- * once their storage has been created by dgsitrf) */
-static void
-oft_superlu_ilu_free(factors_t *LUfactors)
-{
-    if ( !LUfactors ) return;
-    if ( LUfactors->L ) {
-        if ( LUfactors->L->Store ) Destroy_SuperNode_Matrix(LUfactors->L);
-        SUPERLU_FREE(LUfactors->L);
-    }
-    if ( LUfactors->U ) {
-        if ( LUfactors->U->Store ) Destroy_CompCol_Matrix(LUfactors->U);
-        SUPERLU_FREE(LUfactors->U);
-    }
-    if ( LUfactors->etree ) SUPERLU_FREE(LUfactors->etree);
-    if ( LUfactors->perm_r ) SUPERLU_FREE(LUfactors->perm_r);
-    if ( LUfactors->perm_c ) SUPERLU_FREE(LUfactors->perm_c);
-    SUPERLU_FREE(LUfactors);
-}
-
-/* Empty SuperMatrix for dgsitrf to fill (Store stays NULL until it does) */
-static SuperMatrix *
-oft_superlu_ilu_new_matrix(void)
-{
-    SuperMatrix *M = (SuperMatrix *) SUPERLU_MALLOC( sizeof(SuperMatrix) );
-    if ( !M ) ABORT("Malloc fails for SuperMatrix.");
-    M->Store = NULL;
-    return M;
-}
-
 void
 oft_superlu_dgsisx_c(int iopt, int n, int nnz, int nrhs,
                      double *values, int *colind, int *rowptr,
@@ -314,9 +274,6 @@ oft_superlu_dgsisx_c(int iopt, int n, int nnz, int nrhs,
     int panel_size, relax;
     trans_t trans;
     superlu_options_t options;
-#if SUPERLU_VER_MAJOR >= 5
-    GlobalLU_t Glu;
-#endif
     SuperLUStat_t stat;
     factors_t *LUfactors;
 #if SUPERLU_VER_MAJOR >= 5
@@ -329,76 +286,10 @@ oft_superlu_dgsisx_c(int iopt, int n, int nnz, int nrhs,
     *info = 0;
 
     if ( iopt == 1 || iopt == 3 ) { /* iLU decomposition */
-        if ( drop_tol < 0.0 || fill_factor <= 0.0 || fill_tol < 0.0
-             || pivot_thresh < 0.0 || pivot_thresh > 1.0 || milu < 0 || milu > 3
-             || perm_spec < -1 || perm_spec > 3 ) {
-            fprintf(stderr,"Invalid ILU option passed to oft_superlu_dgsisx_c()\n");
-            *info = -1;
-            return;
-        }
-        if ( iopt == 1 ) {
-            /* Fresh factorization: options and permutation arrays are sized and set up anew */
-            oft_superlu_ilu_free(*f_factors);
-            *f_factors = NULL;
-            LUfactors = (factors_t*) SUPERLU_MALLOC(sizeof(factors_t));
-            if ( !LUfactors ) ABORT("Malloc fails for factors_t.");
-            LUfactors->L = NULL;
-            LUfactors->U = NULL;
-            LUfactors->etree = NULL;
-            LUfactors->perm_r = NULL;
-            LUfactors->perm_c = NULL;
-            if ( !(LUfactors->perm_r = intMalloc(n)) ) ABORT("Malloc fails for perm_r[].");
-            if ( !(LUfactors->perm_c = intMalloc(n)) ) ABORT("Malloc fails for perm_c[].");
-            if ( !(LUfactors->etree = intMalloc(n)) ) ABORT("Malloc fails for etree[].");
-            ilu_set_default_options(&options);
-            /*
-            * Column permutation vector perm_c[], according to permc_spec:
-            *   permc_spec = 0: natural ordering
-            *   permc_spec = 1: minimum degree on structure of A'*A
-            *   permc_spec = 2: minimum degree on structure of A'+A
-            *   permc_spec = 3: approximate minimum degree for unsymmetric matrices
-            */
-            if ( perm_spec == 0 ) {
-                options.ColPerm = NATURAL;
-            } else if (perm_spec == 1) {
-                options.ColPerm = MMD_ATA;
-            } else if (perm_spec == 2) {
-                options.ColPerm = MMD_AT_PLUS_A;
-            } else if (perm_spec == 3) {
-                options.ColPerm = COLAMD;
-            } /* perm_spec == -1: SuperLU default (COLAMD) */
-            options.Fact = DOFACT;
-        } else {
-            if ( !*f_factors ) {
-                fprintf(stderr,"Refactor without a factorization passed to oft_superlu_dgsisx_c()\n");
-                *info = -1;
-                return;
-            }
-            LUfactors = *f_factors;
-            /* Previous factors are replaced (dgsitrf allocates new storage) */
-            if ( LUfactors->L->Store ) Destroy_SuperNode_Matrix(LUfactors->L);
-            LUfactors->L->Store = NULL;
-            if ( LUfactors->U->Store ) Destroy_CompCol_Matrix(LUfactors->U);
-            LUfactors->U->Store = NULL;
-            options = LUfactors->options;
-            options.Fact = SamePattern;
-        }
-        /* Numerical options apply to every factorization */
-        options.ILU_DropTol = drop_tol;
-        options.ILU_FillFactor = fill_factor;
-        options.ILU_FillTol = fill_tol;
-        options.DiagPivotThresh = pivot_thresh;
-        if ( milu == 0 ) {
-            options.ILU_MILU = SILU;
-        } else if ( milu == 1 ) {
-            options.ILU_MILU = SMILU_1;
-        } else if ( milu == 2 ) {
-            options.ILU_MILU = SMILU_2;
-        } else {
-            options.ILU_MILU = SMILU_3;
-        }
-        if ( !LUfactors->L ) LUfactors->L = oft_superlu_ilu_new_matrix();
-        if ( !LUfactors->U ) LUfactors->U = oft_superlu_ilu_new_matrix();
+        LUfactors = oft_superlu_ilu_begin(iopt, n, f_factors, perm_spec, drop_tol,
+                                          fill_factor, fill_tol, pivot_thresh, milu,
+                                          &options, "oft_superlu_dgsisx_c", info);
+        if ( !LUfactors ) return;
         L = LUfactors->L;
         U = LUfactors->U;
         perm_c = LUfactors->perm_c;
@@ -417,7 +308,7 @@ oft_superlu_dgsisx_c(int iopt, int n, int nnz, int nrhs,
         finfo = 0;
 #if SUPERLU_VER_MAJOR >= 5
         dgsitrf(&options, &AC, relax, panel_size, etree,
-                NULL, 0, perm_c, perm_r, L, U, &Glu, &stat, &finfo);
+                NULL, 0, perm_c, perm_r, L, U, &LUfactors->Glu, &stat, &finfo);
 #else
         dgsitrf(&options, &AC, relax, panel_size, etree,
                 NULL, 0, perm_c, perm_r, L, U, &stat, &finfo);
@@ -427,22 +318,8 @@ oft_superlu_dgsisx_c(int iopt, int n, int nnz, int nrhs,
         Destroy_SuperMatrix_Store(&A);
         Destroy_CompCol_Permuted(&AC);
         StatFree(&stat);
-        if ( *info < 0 || *info > n || !L->Store || !U->Store ) {
-            /* Failed factorization: no usable factors, release the handle */
-            if ( *info == 0 ) *info = n + 1;
-            oft_superlu_ilu_free(LUfactors);
-            *f_factors = NULL;
-            *nnz_lu = 0;
-            return;
-        }
-        /* Save the factors (and options for refactoring) in the factors handle */
-        LUfactors->options = options;
-#if SUPERLU_VER_MAJOR >= 5
-        LUfactors->Glu = Glu;
-#endif
-        *f_factors = LUfactors;
-        *nnz_lu = (int64_t) ((SCformat *) L->Store)->nnz
-                + (int64_t) ((NCformat *) U->Store)->nnz - (int64_t) n;
+        /* Keep the factors (and options for refactoring), or release a failed factorization */
+        oft_superlu_ilu_finish(LUfactors, f_factors, n, &options, nnz_lu, info);
 
     } else if ( iopt == 2 ) { /* Triangular solve */
         if ( !*f_factors ) {
