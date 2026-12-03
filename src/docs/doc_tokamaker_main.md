@@ -41,10 +41,10 @@ new meshes, see \ref doc_gs_main_mesh_ex.
  - \subpage doc_tMaker_MANTA_ex2
  - \subpage doc_tMaker_ARC_ex2
  - \subpage doc_tMaker_SPARC_ex2
+ - \subpage doc_tMaker_MASTU_ex1
 
 ### Equilibrium Reconstruction
  - \subpage doc_tMaker_ITER_ex4
- - \subpage doc_tMaker_MASTU_ex1
 
 ### Dipole Equilibria
  - \subpage doc_tMaker_dipole_ex2
