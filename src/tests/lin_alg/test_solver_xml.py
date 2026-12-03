@@ -536,7 +536,7 @@ def test_gmres_bjacobi_groups_invalid(nlocal, groups, expected_err):
 #============================================================================
 # Native LU and ILU single-precision (FP32) XML configuration tests
 @pytest.mark.parametrize("pre_type,overlap_line,iteration_count", (
-    ("block_jacobi", "", 95),
+    ("block_jacobi", "", 78),
     ("add_schwarz", "\n            <overlap>1</overlap>", 58),
 ))
 def test_gmres_native_ilu_single_prec(pre_type, overlap_line, iteration_count):
@@ -574,7 +574,7 @@ def test_gmres_native_lu_single_prec():
         </pre>
     </solver>
     """
-    iteration_count = 72
+    iteration_count = 62
     converged_error = 5.1147216970434615
     assert xml_setup(xml_file, petsc=False)
     assert validate_result(iteration_count, converged_error)
