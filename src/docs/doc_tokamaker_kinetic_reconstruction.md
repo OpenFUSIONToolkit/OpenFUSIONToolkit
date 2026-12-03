@@ -371,10 +371,12 @@ result = recon.run(data, measurements.time, mode='slice')
 - The record holds flags for the reader (`record['flags']`; they steer nothing): an X-point of the fit more than
   15 mm from its reference X-point, the boundary more than 5 mm from the reference at the outboard midplane, a kept
   move of the anchor target with a point that jumped (moved more than both the relative cap of the move and 15 mm),
-  and a kept move with a point beyond a solved X-point.
+  a kept move with a point beyond a solved X-point, and the closed-form axis \f$ q \f$ more than 5 % from its
+  cross-check (`q_axis_cross_check`, below).
 - The safety factor at the magnetic axis (`record['q_axis']`, a record that steers nothing). The statistic `q_0`
-  of `record['q']` and of the solver's statistics is \f$ q \f$ at \f$ \hat{\psi} = 0.02 \f$ (the solver's
-  definition), not an axis value. `q_axis['q0']` is the closed form
+  of `record['q']` is the closed-form axis value `q_axis['q0']`; \f$ q \f$ at \f$ \hat{\psi} = 0.02 \f$, the
+  solver's own `q_0`, is kept beside it as `record['q']['q_psin_0p02']`, and the solver's statistics
+  (`record['final_center']['stats']`) are unchanged. `q_axis['q0']` is the closed form
   \f$ q_0 = |F_0| / (R_0 \sqrt{\psi_{RR}\psi_{ZZ} - \psi_{RZ}^2}) \f$ at the axis, with the second derivatives of
   \f$ \psi \f$ from a least-squares quadratic fit on the 48 solver nodes nearest the axis (with elements of order 2
   the second derivatives are constant on each element, so a patch of elements is needed); `patch_sensitivity`
@@ -382,7 +384,8 @@ result = recon.run(data, measurements.time, mode='slice')
   \f$ \hat{\psi} = 0.01 \ldots 0.03 \f$ linearly to the axis and states the difference. `profile` gives
   \f$ q \f$ on \f$ \hat{\psi} = 0 \f$ (the closed form) and 100 points from 0.01 to 0.995 (traced; the outer limit
   is fixed, a failed trace is NaN). On a Solov'ev equilibrium with known \f$ q_0 \f$ the closed form is within
-  0.1-0.4 % on the test meshes.
+  0.1-0.4 % on the test meshes. The flag `record['flags']['q_axis_cross_check']` is set when the closed form and
+  the cross-check differ by more than 5 % (`fit.FLAG_Q_AXIS_CROSS_CHECK_REL`); it steers nothing.
 
 Set the environment variable `GFORTRAN_UNBUFFERED_PRECONNECTED=y` in the shell before Python starts (setting it
 from inside Python has no effect once the Fortran runtime is loaded): the forward model reads the solver's
