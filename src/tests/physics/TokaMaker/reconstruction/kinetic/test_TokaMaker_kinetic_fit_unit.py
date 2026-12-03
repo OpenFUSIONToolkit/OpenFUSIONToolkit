@@ -614,7 +614,7 @@ def _anchor_fit(fm, **kw):
 
 def test_anchor_follow_is_on_by_default_and_checked():
     s = FIT.FitSettings()
-    assert s.anchor_follow is True and s.anchor_follow_fraction == 0.5 and s.anchor_follow_max_steps == 8
+    assert s.anchor_follow is True and s.anchor_follow_fraction == 1.0 and s.anchor_follow_max_steps == 8
     assert s.as_dict()["anchor_follow"] is True
     for bad in (dict(anchor_follow=1), dict(anchor_follow_fraction=0.0), dict(anchor_follow_fraction=1.5),
                 dict(anchor_follow_max_steps=0), dict(anchor_follow_max_steps=2.5)):
@@ -640,7 +640,7 @@ def test_default_fit_moves_the_anchor_target(monkeypatch):
     _install_sig(monkeypatch, fm)
     out = _sig_fit(fm)
     rec = out.record["anchor_follow"]
-    assert rec["applied"] and rec["max_steps"] == 8 and rec["fraction"] == 0.5
+    assert rec["applied"] and rec["max_steps"] == 8 and rec["fraction"] == 1.0
     assert rec["significance"]["rule_name"] == "significance" and rec["significance"]["t_iso"] == 4.0
     assert [s["kept"] for s in rec["steps"]] == [True, True, False] and fm.target == 1
     assert rec["steps"][2]["alternatives"]["any_decrease"] is True

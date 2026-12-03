@@ -313,7 +313,7 @@ class FitSettings:
     # Moving anchor target (:func:`reconstruct`, "anchor_follow"), ON by default:
     anchor_follow: bool = True           # True (default): after the fit, move the anchor target toward the solved boundary and
     #                                      refit, while the fitted groups' chi^2 falls (the weight never changes)
-    anchor_follow_fraction: float = 0.5  # fraction of the way to the solved boundary per move
+    anchor_follow_fraction: float = 1.0  # fraction of the way to the solved boundary per move (1.0: a full step)
     anchor_follow_max_steps: int = 8     # cost bound: at most this many moves
     # run-time option of the moving anchor target, ON by default (:func:`reconstruct`, "Final Jacobian of the returned
     # fit only")
@@ -794,7 +794,8 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
 
     ``settings.anchor_follow`` (on by default): the moving anchor target.  The fit above first,
     with the reference boundary as the anchor target.  Then, at most ``anchor_follow_max_steps`` times: every point of
-    the anchor target moves ``anchor_follow_fraction`` of the way to the solved boundary
+    the anchor target moves ``anchor_follow_fraction`` of the way to the solved boundary (default 1.0, a full step: the
+    target is put on the solved boundary; a value below 1 takes that fraction of the step)
     (:meth:`.forward.ForwardModel.move_anchor_target`; the anchor weight never changes) and the fit is run again from
     the converged state and parameters.  A move is KEPT only if the refit converges and passes the keep rule below; at
     the first move that is not kept the target and the state are put back and the last kept fit is the result.  The
