@@ -153,10 +153,13 @@ END TYPE superlu_struc
 !! The 0-based index copies are rebuilt with the symbolic setup. They are allocatable,
 !! so copies of a solver are independent. The factor handle cannot be copied: it is
 !! only used and freed by the structure that created it (identified by its address in
-!! `owner`), and a copy factors anew on its next application instead.
+!! `owner`), and a copy factors anew on its next application instead. The handle is
+!! created, used and freed by the SuperLU interface of one precision (`single`), as
+!! the double- and single-precision factors are not interchangeable.
 !------------------------------------------------------------------------------
 TYPE :: superlu_ilu_struc
   INTEGER(i4) :: col_perm = -2 !< Column permutation of the current symbolic setup (-2 if none)
+  LOGICAL :: single = .FALSE. !< Precision of `f_factors` (`.TRUE.` for single-precision factors)
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< SuperLU factor handle
   TYPE(C_PTR) :: owner = C_NULL_PTR !< Address of the structure that created `f_factors`
   INTEGER(c_int), ALLOCATABLE, DIMENSION(:) :: kr !< Row pointer (0-based indices) [nr+1]
@@ -314,10 +317,21 @@ END TYPE oft_lusolver
 !! - "super": threshold-based ILU with partial pivoting (ILUTP) from SuperLU
 !!   (`dgsitrf`, the factorization of the `dgsisx` driver, without its equilibration
 !!   and MC64 row permutation). Options: `drop_tol`, `fill_factor`, `milu`,
-!!   `col_perm`, `fill_tol` and `pivot_thresh` (`single_prec` is not supported).
+!!   `col_perm`, `fill_tol`, `pivot_thresh` and `single_prec` (`sgsitrf`, which
+!!   requires a SuperLU library with single-precision routines, `HAVE_SUPERLU_SINGLE`).
 !!   Requires OFT to be built with SuperLU. The factorization and solve are
 !!   thread-safe for SuperLU 5 and later; for older versions calls are serialized and
 !!   @ref ilusolver_check_thread "check_thread" returns `.FALSE.`.
+!!
+!! With `single_prec` ("native" and "super") the matrix is divided by its largest
+!! magnitude (`a_scale`) and factored in single precision (FP32); each right hand side
+!! is divided by its own largest magnitude for the FP32 solve, and the solution is
+!! scaled back in double precision. This keeps the factorization within the FP32 range
+!! for matrices of any scale. The "super" tolerances (`drop_tol`, `fill_tol`) are
+!! relative to the magnitudes of the matrix columns, so the scaling does not change
+!! them, but a `drop_tol` near or below FP32 round-off (about 1E-7) keeps entries that
+!! are round-off noise. The precision cannot be changed while the solver is
+!! initialized (delete it first).
 !!
 !! The symbolic setup (and for "super" the column ordering) is redone on first use,
 !! on `update(new_pattern=.TRUE.)` and whenever the non-zero pattern or size of the
@@ -487,6 +501,41 @@ INTERFACE
   INTEGER(c_int), INTENT(out) :: info !< Return status (0 -> success, <0 -> invalid argument,
   !! 1..n -> number of zero pivots replaced (iopt 1/3), >n -> memory allocation failure (iopt 1/3))
   END SUBROUTINE oft_superlu_dgsisx
+#ifdef HAVE_SUPERLU_SINGLE
+!------------------------------------------------------------------------------
+!> Interface to the single-precision incomplete LU factorization (ILUTP, sgsitrf) and
+!! solve of SuperLU
+!!
+!! Arguments as for @ref oft_superlu_dgsisx, with single-precision values and right
+!! hand sides. Factor handles are not interchangeable with those of
+!! @ref oft_superlu_dgsisx.
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_superlu_sgsisx(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb,f_factors, &
+    col_perm,drop_tol,fill_factor,fill_tol,pivot_thresh,milu,nnz_lu,info) BIND(C,NAME="oft_superlu_sgsisx_c")
+  IMPORT c_int, c_int64_t, c_float, c_double, c_ptr
+  INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> factorization (an existing
+  !! one is freed first), 2 -> triangular solve, 3 -> refactor a matrix with the same non-zero
+  !! pattern, 4 -> free all the storage)
+  INTEGER(c_int), VALUE, INTENT(in) :: n !< Number of rows
+  INTEGER(c_int), VALUE, INTENT(in) :: nnz !< Number of non-zeros
+  INTEGER(c_int), VALUE, INTENT(in) :: nrhs !< Number of RHS to solve (iopt 2)
+  REAL(c_float), DIMENSION(*), INTENT(in) :: values !< Matrix values in CSR format [nnz] (iopt 1/3)
+  INTEGER(c_int), DIMENSION(*), INTENT(in) :: colind !< Column indices in CSR format, 0-based [nnz] (iopt 1/3)
+  INTEGER(c_int), DIMENSION(*), INTENT(in) :: rowptr !< Row pointer into colind, 0-based [n+1] (iopt 1/3)
+  REAL(c_float), DIMENSION(*), INTENT(inout) :: b !< Right hand sides -> overwritten with solutions [ldb,nrhs] (iopt 2)
+  INTEGER(c_int), VALUE, INTENT(in) :: ldb !< Leading dimension of `b`
+  TYPE(c_ptr), INTENT(inout) :: f_factors !< Pointer to SuperLU internal data storage (C_NULL_PTR after
+  !! iopt 4 and after a failed factorization)
+  INTEGER(c_int), VALUE, INTENT(in) :: col_perm !< Column permutation method (iopt 1)
+  REAL(c_double), VALUE, INTENT(in) :: drop_tol !< Drop tolerance (`ILU_DropTol`)
+  REAL(c_double), VALUE, INTENT(in) :: fill_factor !< Fill factor bound (`ILU_FillFactor`)
+  REAL(c_double), VALUE, INTENT(in) :: fill_tol !< Zero pivot replacement threshold (`ILU_FillTol`)
+  REAL(c_double), VALUE, INTENT(in) :: pivot_thresh !< Diagonal pivoting threshold (`DiagPivotThresh`)
+  INTEGER(c_int), VALUE, INTENT(in) :: milu !< Modified ILU variant (`ILU_MILU`; 0 -> SILU, 1-3 -> SMILU_1-3)
+  INTEGER(c_int64_t), INTENT(out) :: nnz_lu !< Non-zeros of L+U (iopt 1/3)
+  INTEGER(c_int), INTENT(out) :: info !< Return status (as for @ref oft_superlu_dgsisx)
+  END SUBROUTINE oft_superlu_sgsisx
+#endif
 #endif
 #ifdef HAVE_SUPERLU_DIST
 !------------------------------------------------------------------------------
@@ -2679,9 +2728,9 @@ IF(.NOT.self%initialized)THEN
 #if !defined(HAVE_SUPERLU)
       CALL oft_abort('OFT not compiled with SuperLU (required by ILU package "super")', &
         'ilusolver_apply',__FILE__)
-#else
-      IF(self%factor_single)CALL oft_abort('Single-precision (FP32) not supported for the SuperLU ILU '// &
-        'package ("super"); use "native"','ilusolver_apply',__FILE__)
+#elif !defined(HAVE_SUPERLU_SINGLE)
+      IF(self%factor_single)CALL oft_abort('Single-precision (FP32) not available in compiled SuperLU', &
+        'ilusolver_apply',__FILE__)
 #endif
     CASE DEFAULT
       CALL oft_abort('Unknown ILU package','ilusolver_apply', __FILE__)
@@ -2766,16 +2815,16 @@ END IF
 CALL lu_get_values(A_native,self%full_local.AND.(.NOT.ASSOCIATED(self%A_slice)),self%refactor, &
   mat_vals,'ilusolver_apply')
 IF(self%refactor)THEN
+  IF(self%factor_single)THEN
+    !---Scale matrix to unit maximum magnitude for the FP32 conversion
+    self%a_scale=0.d0
+    DO i=1,A_native%nnz
+      self%a_scale=MAX(self%a_scale,ABS(mat_vals(i)))
+    END DO
+    IF(self%a_scale==0.d0)self%a_scale=1.d0
+  END IF
   SELECT CASE(TRIM(self%package))
     CASE("native")
-      IF(self%factor_single)THEN
-        !---Scale matrix to unit maximum magnitude for the FP32 conversion
-        self%a_scale=0.d0
-        DO i=1,A_native%nnz
-          self%a_scale=MAX(self%a_scale,ABS(mat_vals(i)))
-        END DO
-        IF(self%a_scale==0.d0)self%a_scale=1.d0
-      END IF
       IF(.NOT.self%threaded)THEN
         CALL ilu_native_factor(self,A_native,mat_vals,ierr)
       ELSE IF(ASSOCIATED(self%native_struct%psched))THEN
@@ -2860,9 +2909,9 @@ END SUBROUTINE ilusolver_apply
 !! symbolic key). Multiple right hand sides are solved one at a time, except for
 !! "super", which solves them together.
 !!
-!! With single-precision factors (`single_prec`) each right hand side is scaled to
-!! unit maximum magnitude and converted to FP32 for the solve, and the solution is
-!! scaled back with the matrix scale factor of the factorization.
+!! With single-precision factors (`single_prec`, "native" and "super") each right
+!! hand side is scaled to unit maximum magnitude and converted to FP32 for the solve,
+!! and the solution is scaled back with the matrix scale factor of the factorization.
 !------------------------------------------------------------------------------
 SUBROUTINE ilusolver_solve(self,A_native,nrhs,x)
 CLASS(oft_ilusolver), INTENT(inout) :: self
@@ -2928,7 +2977,7 @@ SELECT CASE(TRIM(self%package))
 #endif
   CASE("super")
 #ifdef HAVE_SUPERLU
-    CALL ilu_superlu_solve(self%superlu_ilu,A_native%nr,nrhs,x)
+    CALL ilu_superlu_solve(self%superlu_ilu,A_native%nr,nrhs,x,self%a_scale)
 #endif
   CASE DEFAULT
     CALL oft_abort('Unknown factorization package','ilusolver_solve',__FILE__)
@@ -3111,6 +3160,11 @@ END SUBROUTINE ilu_superlu_claim
 !> SuperLU ILUTP factorization: full factorization if there are no factors, otherwise
 !! a refactorization reusing the column permutation and elimination tree
 !!
+!! With `single_prec` the factorization is computed in single precision (`sgsitrf`)
+!! from the matrix values divided by the solver's scale factor (set by the caller).
+!! Factors of the other precision (never expected, as the precision is fixed while
+!! the solver is initialized) are freed and a full factorization is done.
+!!
 !! Aborts on invalid options or a failed factorization, and warns (once per process)
 !! when zero pivots were replaced.
 !------------------------------------------------------------------------------
@@ -3119,22 +3173,52 @@ CLASS(oft_ilusolver), INTENT(inout) :: self !< Solver
 CLASS(oft_native_matrix), INTENT(in) :: A_native !< Matrix to factor
 REAL(r8), CONTIGUOUS, INTENT(in) :: mat_vals(:) !< Values to factor [nnz]
 INTEGER(c_int) :: mode,ierr
+INTEGER(i4) :: i
 INTEGER(c_int64_t) :: nnz_lu
 REAL(c_double) :: rdum(1)
+REAL(c_float) :: r4dum(1)
+REAL(c_float), ALLOCATABLE, DIMENSION(:) :: vals_r4
 CHARACTER(LEN=OFT_ERROR_SLEN) :: msg
 CALL ilu_superlu_check_options(self)
+IF(c_associated(self%superlu_ilu%f_factors).AND.(self%superlu_ilu%single.NEQV.self%factor_single))THEN
+  CALL ilu_superlu_free_factors(self%superlu_ilu)
+END IF
 mode=3
 IF(.NOT.c_associated(self%superlu_ilu%f_factors))mode=1
-rdum=0.d0
+IF(self%factor_single)THEN
+#ifdef HAVE_SUPERLU_SINGLE
+  !---Scaled FP32 copy of the values (only needed during the factorization)
+  ALLOCATE(vals_r4(A_native%nnz))
+  DO i=1,A_native%nnz
+    vals_r4(i)=REAL(mat_vals(i)/self%a_scale,c_float)
+  END DO
+  r4dum=0.0_c_float
 #if !defined( SUPERLU_VER_MAJOR ) || SUPERLU_VER_MAJOR < 5
-!$omp critical (superlu_solve)
+  !$omp critical (superlu_solve)
 #endif
-CALL oft_superlu_dgsisx(mode,A_native%nr,A_native%nnz,0,mat_vals,self%superlu_ilu%lc, &
-  self%superlu_ilu%kr,rdum,1,self%superlu_ilu%f_factors,self%superlu_ilu%col_perm,self%drop_tol, &
-  self%fill_factor,self%fill_tol,self%pivot_thresh,self%milu,nnz_lu,ierr)
+  CALL oft_superlu_sgsisx(mode,A_native%nr,A_native%nnz,0,vals_r4,self%superlu_ilu%lc, &
+    self%superlu_ilu%kr,r4dum,1,self%superlu_ilu%f_factors,self%superlu_ilu%col_perm,self%drop_tol, &
+    self%fill_factor,self%fill_tol,self%pivot_thresh,self%milu,nnz_lu,ierr)
 #if !defined( SUPERLU_VER_MAJOR ) || SUPERLU_VER_MAJOR < 5
-!$omp end critical (superlu_solve)
+  !$omp end critical (superlu_solve)
 #endif
+  DEALLOCATE(vals_r4)
+#else
+  CALL oft_abort('Single-precision (FP32) not available in compiled SuperLU','ilu_superlu_factor',__FILE__)
+#endif
+ELSE
+  rdum=0.d0
+#if !defined( SUPERLU_VER_MAJOR ) || SUPERLU_VER_MAJOR < 5
+  !$omp critical (superlu_solve)
+#endif
+  CALL oft_superlu_dgsisx(mode,A_native%nr,A_native%nnz,0,mat_vals,self%superlu_ilu%lc, &
+    self%superlu_ilu%kr,rdum,1,self%superlu_ilu%f_factors,self%superlu_ilu%col_perm,self%drop_tol, &
+    self%fill_factor,self%fill_tol,self%pivot_thresh,self%milu,nnz_lu,ierr)
+#if !defined( SUPERLU_VER_MAJOR ) || SUPERLU_VER_MAJOR < 5
+  !$omp end critical (superlu_solve)
+#endif
+END IF
+self%superlu_ilu%single=self%factor_single
 CALL ilu_superlu_claim(self%superlu_ilu)
 IF(ierr<0)THEN
   CALL oft_abort('Invalid arguments to the SuperLU ILU factorization','ilu_superlu_factor',__FILE__)
@@ -3145,53 +3229,119 @@ END IF
 self%npivot_replaced=ierr
 self%nnz_factor=nnz_lu
 IF(ierr>0)CALL ilu_pivot_warning('ILUT (SuperLU): replaced ',' zero pivot(s) of ',ierr,A_native%nr)
-IF(oft_debug_print(2))WRITE(*,'(2X,A,I0,A,I0,A,F8.3)')'SuperLU ILU factors: nnz(L+U) = ',nnz_lu, &
-  ' (nnz(A) = ',A_native%nnz,'), fill ratio = ',REAL(nnz_lu,r8)/REAL(MAX(A_native%nnz,1),r8)
+IF(oft_debug_print(2))WRITE(*,'(2X,A,A,I0,A,I0,A,F8.3)')'SuperLU ILU factors (', &
+  MERGE('FP32','FP64',self%factor_single),'): nnz(L+U) = ',nnz_lu,' (nnz(A) = ',A_native%nnz, &
+  '), fill ratio = ',REAL(nnz_lu,r8)/REAL(MAX(A_native%nnz,1),r8)
 END SUBROUTINE ilu_superlu_factor
 !------------------------------------------------------------------------------
 !> Approximate solve with existing SuperLU ILUTP factors (in place)
+!!
+!! Single-precision factors (`sstruct%single`) solve all right hand sides together
+!! in FP32, each scaled to unit maximum magnitude, and the solutions are scaled back
+!! with the matrix scale factor of the factorization (see @ref ilusolver_solve).
 !------------------------------------------------------------------------------
-SUBROUTINE ilu_superlu_solve(sstruct,nr,nrhs,x)
+SUBROUTINE ilu_superlu_solve(sstruct,nr,nrhs,x,a_scale)
 TYPE(superlu_ilu_struc), INTENT(inout) :: sstruct !< SuperLU ILU information
 INTEGER(i4), INTENT(in) :: nr !< Number of rows
 INTEGER(i4), INTENT(in) :: nrhs !< Number of right hand sides
 REAL(r8), INTENT(inout) :: x(nr,nrhs) !< Input: RHS, Output: Solution
+REAL(r8), INTENT(in) :: a_scale !< Matrix scale factor of single-precision factors
 INTEGER(c_int) :: ierr,idum(1)
+INTEGER(i4) :: i,j
 INTEGER(c_int64_t) :: nnz_lu
 REAL(c_double) :: rdum(1)
+REAL(c_float) :: r4dum(1)
+REAL(r8) :: sol_scale
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: b_scale
+REAL(c_float), ALLOCATABLE, DIMENSION(:,:) :: x_r4
 IF(.NOT.c_associated(sstruct%f_factors))CALL oft_abort('No SuperLU ILU factors','ilu_superlu_solve',__FILE__)
-idum=0; rdum=0.d0
+idum=0
+IF(sstruct%single)THEN
+#ifdef HAVE_SUPERLU_SINGLE
+  ALLOCATE(x_r4(nr,nrhs),b_scale(nrhs))
+  DO i=1,nrhs
+    b_scale(i)=0.d0
+    DO j=1,nr
+      b_scale(i)=MAX(b_scale(i),ABS(x(j,i)))
+    END DO
+    IF(b_scale(i)>0.d0)THEN
+      DO j=1,nr
+        x_r4(j,i)=REAL(x(j,i)/b_scale(i),c_float)
+      END DO
+    ELSE
+      x_r4(:,i)=0.0_c_float
+    END IF
+  END DO
+  r4dum=0.0_c_float
 #if !defined( SUPERLU_VER_MAJOR ) || SUPERLU_VER_MAJOR < 5
-!$omp critical (superlu_solve)
+  !$omp critical (superlu_solve)
 #endif
-CALL oft_superlu_dgsisx(2,nr,0,nrhs,rdum,idum,idum,x,nr,sstruct%f_factors,0,0.d0,1.d0,0.d0, &
-  0.d0,0,nnz_lu,ierr)
+  CALL oft_superlu_sgsisx(2,nr,0,nrhs,r4dum,idum,idum,x_r4,nr,sstruct%f_factors,0,0.d0,1.d0,0.d0, &
+    0.d0,0,nnz_lu,ierr)
 #if !defined( SUPERLU_VER_MAJOR ) || SUPERLU_VER_MAJOR < 5
-!$omp end critical (superlu_solve)
+  !$omp end critical (superlu_solve)
 #endif
+  DO i=1,nrhs
+    sol_scale=b_scale(i)/a_scale
+    DO j=1,nr
+      x(j,i)=REAL(x_r4(j,i),r8)*sol_scale
+    END DO
+  END DO
+  DEALLOCATE(x_r4,b_scale)
+#else
+  ierr=-1
+#endif
+ELSE
+  rdum=0.d0
+#if !defined( SUPERLU_VER_MAJOR ) || SUPERLU_VER_MAJOR < 5
+  !$omp critical (superlu_solve)
+#endif
+  CALL oft_superlu_dgsisx(2,nr,0,nrhs,rdum,idum,idum,x,nr,sstruct%f_factors,0,0.d0,1.d0,0.d0, &
+    0.d0,0,nnz_lu,ierr)
+#if !defined( SUPERLU_VER_MAJOR ) || SUPERLU_VER_MAJOR < 5
+  !$omp end critical (superlu_solve)
+#endif
+END IF
 IF(ierr/=0)CALL oft_abort('Solve failed (SuperLU ILU)','ilu_superlu_solve',__FILE__)
 END SUBROUTINE ilu_superlu_solve
 !------------------------------------------------------------------------------
-!> Free SuperLU ILUTP factors (if created by this structure) and index copies
+!> Free SuperLU ILUTP factors (if created by this structure) with the interface of
+!! their precision, keeping the index copies
 !------------------------------------------------------------------------------
-SUBROUTINE ilu_superlu_free(sstruct)
+SUBROUTINE ilu_superlu_free_factors(sstruct)
 TYPE(superlu_ilu_struc), INTENT(inout) :: sstruct !< SuperLU ILU information
 INTEGER(c_int) :: ierr,idum(1)
 INTEGER(c_int64_t) :: nnz_lu
 REAL(c_double) :: rdum(1)
+REAL(c_float) :: r4dum(1)
 IF(c_associated(sstruct%f_factors).AND.ilu_superlu_owned(sstruct))THEN
-  idum=0; rdum=0.d0
+  idum=0; rdum=0.d0; r4dum=0.0_c_float
 #if !defined( SUPERLU_VER_MAJOR ) || SUPERLU_VER_MAJOR < 5
   !$omp critical (superlu_solve)
 #endif
-  CALL oft_superlu_dgsisx(4,0,0,0,rdum,idum,idum,rdum,1,sstruct%f_factors,0,0.d0,1.d0,0.d0, &
-    0.d0,0,nnz_lu,ierr)
+  IF(sstruct%single)THEN
+#ifdef HAVE_SUPERLU_SINGLE
+    CALL oft_superlu_sgsisx(4,0,0,0,r4dum,idum,idum,r4dum,1,sstruct%f_factors,0,0.d0,1.d0,0.d0, &
+      0.d0,0,nnz_lu,ierr)
+#endif
+  ELSE
+    CALL oft_superlu_dgsisx(4,0,0,0,rdum,idum,idum,rdum,1,sstruct%f_factors,0,0.d0,1.d0,0.d0, &
+      0.d0,0,nnz_lu,ierr)
+  END IF
 #if !defined( SUPERLU_VER_MAJOR ) || SUPERLU_VER_MAJOR < 5
   !$omp end critical (superlu_solve)
 #endif
 END IF
 sstruct%f_factors=C_NULL_PTR
 sstruct%owner=C_NULL_PTR
+sstruct%single=.FALSE.
+END SUBROUTINE ilu_superlu_free_factors
+!------------------------------------------------------------------------------
+!> Free SuperLU ILUTP factors (if created by this structure) and index copies
+!------------------------------------------------------------------------------
+SUBROUTINE ilu_superlu_free(sstruct)
+TYPE(superlu_ilu_struc), INTENT(inout) :: sstruct !< SuperLU ILU information
+CALL ilu_superlu_free_factors(sstruct)
 sstruct%col_perm=-2
 IF(ALLOCATED(sstruct%kr))DEALLOCATE(sstruct%kr)
 IF(ALLOCATED(sstruct%lc))DEALLOCATE(sstruct%lc)
@@ -3239,9 +3389,10 @@ end subroutine ilusolver_update
 !> Setup solver from XML definition
 !!
 !! Options: `package` (factorization package: "native", "mkl" or "super");
-!! for "native" only: `single_prec` (factor and solve in single precision),
-!! `pivot_tol` (relative small-pivot threshold), `diag_shift` (relative diagonal
-!! shift) and `threaded` (use the level-scheduled threaded solve, default `T`); for
+!! for "native" and "super": `single_prec` (factor and solve in single precision);
+!! for "native" only: `pivot_tol` (relative small-pivot threshold), `diag_shift`
+!! (relative diagonal shift) and `threaded` (use the level-scheduled threaded solve,
+!! default `T`); for
 !! "super" only: `drop_tol` (drop tolerance), `fill_factor` (fill bound), `milu`
 !! (modified ILU variant, 0-3), `col_perm` (column permutation, -1-3), `fill_tol`
 !! (zero pivot replacement threshold) and `pivot_thresh` (diagonal pivoting
