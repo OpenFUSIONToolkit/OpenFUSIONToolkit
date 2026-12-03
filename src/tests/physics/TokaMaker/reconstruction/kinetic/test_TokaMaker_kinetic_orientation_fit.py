@@ -156,7 +156,8 @@ def child(out, sip, sbt):
     center = rr.get("center") or {}
     rec["fit"] = dict(status=res.status, free=list(res.free), theta=_hex(res.theta), sigma=_hex(res.sigma),
                       chi2=_hex(res.chi2), params=_hex(res.params), n_solves=rr.get("n_solves"),
-                      q={k: _hex(rr["q"][k]) for k in ("q_0", "q_95", "q_90")}, helicity=rr["q"]["helicity"],
+                      q={k: _hex(rr["q"][k]) for k in ("q_0", "q_psin_0p02", "q_95", "q_90")},
+                      helicity=rr["q"]["helicity"],
                       pressure_frames=_hex(rr.get("pressure_frames")),
                       stats_q={k: _hex((rr["final_center"]["stats"] or {}).get(k)) for k in ("q_0", "q_95", "q_90")},
                       stats_q_signed={k: _hex(v) for k, v in
@@ -240,8 +241,10 @@ def test_lab_outputs_carry_the_discharge_signs(results, signs):
     assert {k: float.fromhex(v) for k, v in tot.items()} == {k: sip * float.fromhex(v) for k, v in totb.items()}
     assert float.fromhex(r["lab"]["coils"]["vsc_A"]) == sip * float.fromhex(b["lab"]["coils"]["vsc_A"])
     assert r["fit"]["helicity"] == {"sign_ip": sip, "sign_bt": sbt, "sign_q_lab": sip * sbt, "sign_q_solved": sbt}
-    # the final solve's statistics state |q| (equal to the record's q) and keep the solver's signed q beside it
-    assert r["fit"]["stats_q"] == r["fit"]["q"]
+    # the final solve's statistics state |q| (equal to the record's q; its q_0 is the record's q at psi_N = 0.02, the
+    # record's own q_0 is the closed-form axis value) and keep the solver's signed q beside it
+    q = r["fit"]["q"]
+    assert r["fit"]["stats_q"] == {"q_0": q["q_psin_0p02"], "q_95": q["q_95"], "q_90": q["q_90"]}
     qs = {k: float.fromhex(v) for k, v in r["fit"]["stats_q_signed"].items()}
     assert set(qs) == {"q_0", "q_95", "q_90"}
     assert all(np.sign(v) == sbt and abs(v) == float.fromhex(r["fit"]["stats_q"][k]) for k, v in qs.items()), qs

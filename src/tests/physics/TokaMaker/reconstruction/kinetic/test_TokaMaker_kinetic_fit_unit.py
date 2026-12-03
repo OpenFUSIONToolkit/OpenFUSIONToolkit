@@ -1178,6 +1178,38 @@ def test_prior_and_bound_overrides_use_the_family_names_and_unknown_names_are_re
         FIT.FitSettings(bounds={"s_bs": (2.0, 0.5)})
 
 
+def test_q_record_q0_is_the_closed_form_axis_value():
+    """``record["q"]["q_0"]`` is the closed-form axis value of the axis record (``None`` without it); q at psi_N =
+    0.02, the solver's ``q_0``, is kept as ``q_psin_0p02``; q_95 and q_90 as before."""
+    stats = {"q_0": -1.05, "q_95": -4.2, "q_90": -3.6}
+    out = FIT.q_record(stats, None, dict(q0=0.98))
+    assert out["q_0"] == 0.98 and out["q_psin_0p02"] == 1.05 and (out["q_95"], out["q_90"]) == (4.2, 3.6)
+    assert out["q_0_definition"] == FIT.Q0_DEFINITION and "psi_N = 0.02" in out["q_0_definition"]
+    none = FIT.q_record(stats, None)
+    assert none["q_0"] is None and none["q_psin_0p02"] == 1.05
+    nan = FIT.q_record(stats, None, dict(q0=float("nan"), error="ValueError: x"))
+    assert np.isnan(nan["q_0"]) and nan["q_psin_0p02"] == 1.05          # a failed closed form is not replaced
+    assert FIT.q_record(None, None, dict(q0=1.0))["q_psin_0p02"] is None
+
+
+def test_q_axis_cross_check_flag_level_and_missing_values():
+    """The flag ``q_axis_cross_check`` (a record only) is set above a 5 % relative difference of the closed-form
+    axis q and its straight-line cross-check, either sign; None without the cross-check."""
+    assert FIT.FLAG_Q_AXIS_CROSS_CHECK_REL == 0.05
+
+    def flag(rel):
+        return FIT.fit_flags(dict(q_axis=dict(q0=1.0, cross_check=dict(q0=1.0 / (1.0 + rel), rel_difference=rel))))
+
+    for rel, want in ((0.049, False), (-0.049, False), (0.051, True), (-0.051, True)):
+        f = flag(rel)["q_axis_cross_check"]
+        assert f["flag"] is want and f["rel_difference"] == rel and f["threshold_rel"] == 0.05
+        assert f["q0_closed_form"] == 1.0 and f["q0_extrapolated"] == pytest.approx(1.0 / (1.0 + rel))
+    for rec in ({}, dict(q_axis=dict(q0=1.0)), dict(q_axis=dict(q0=1.0, cross_check=dict(error="ValueError: x"))),
+                dict(q_axis=dict(q0=float("nan"), cross_check=dict(q0=1.0, rel_difference=float("nan"))))):
+        f = FIT.fit_flags(rec)["q_axis_cross_check"]
+        assert f["flag"] is None and f["rel_difference"] is None
+
+
 def test_stats_record_states_q_magnitude_with_the_signed_values_beside():
     stats = {"q_0": -1.05, "q_95": -4.2, "q_90": -3.6, "l_i": 0.9, "Ip": 1.2e6}
     out = FIT.stats_record(stats)

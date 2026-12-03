@@ -21,8 +21,9 @@ not physics results.
 (c) The fit record on the kinetic fixture (``kinetic_fit_testing``; registered DIII-D-like test mesh
     ``DIIID_mesh.h5``, slow): a fit with no free parameter records ``q_axis``; its axis value is finite, the patch
     spread (measured 1.1e-3 over 24, 48 and 96 nodes) and the closed-form vs extrapolation difference (measured
-    2.9e-3) stay within the measured values times 2 (:data:`FIXTURE_BOUNDS`); the profile starts at psi_N = 0 with the closed-form value; the existing ``q`` record
-    is unchanged (``q_0`` is still the solver's q at psi_N = 0.02).
+    2.9e-3) stay within the measured values times 2 (:data:`FIXTURE_BOUNDS`); the profile starts at psi_N = 0 with the closed-form value; the ``q`` record's
+    ``q_0`` is the closed-form value and its ``q_psin_0p02`` the solver's q at psi_N = 0.02; the flag
+    ``q_axis_cross_check`` is not set (the difference is far below its 5 % level).
 """
 import json
 import os
@@ -165,6 +166,7 @@ def child(out):
     R = fr.record
     st = (R.get("final_center") or {}).get("stats") or {}
     rec = dict(truth=tr.status, status=fr.status, q_axis=R.get("q_axis"), q=R.get("q"), stats_q0=st.get("q_0"),
+               flag=(R.get("flags") or {}).get("q_axis_cross_check"),
                patches={str(m): FIT.q_axis_record(gs, n_nodes=m)["q0"] for m in (12, 24, 48, 96, 192)})
     with open(out, "w") as fh:
         json.dump(base._jsonable(rec), fh)
@@ -198,8 +200,11 @@ def test_fit_record_carries_the_axis_q(fit_result):
     prof = qa["profile"]
     assert prof["psi_n"][0] == 0.0 and prof["q"][0] == qa["q0"] and len(prof["psi_n"]) == 101
     assert prof["n_failed_traces"] == 0 and prof["outermost_finite_psi_n"] == pytest.approx(0.995)
-    # the existing record is unchanged: q_0 is the solver's q at psi_N = 0.02
-    assert r["q"]["q_0"] == abs(r["stats_q0"])
+    # the q record: q_0 is the closed-form axis value, q at psi_N = 0.02 (the solver's q_0) is kept beside it
+    assert r["q"]["q_0"] == qa["q0"] and r["q"]["q_psin_0p02"] == abs(r["stats_q0"])
+    fl = r["flag"]
+    assert fl["flag"] is False and fl["threshold_rel"] == 0.05
+    assert fl["rel_difference"] == qa["cross_check"]["rel_difference"]
 
 
 if __name__ == "__main__":

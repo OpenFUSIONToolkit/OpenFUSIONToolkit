@@ -92,8 +92,11 @@ Every result with a final center records the safety factor at the magnetic axis 
 second derivatives of psi on a patch of solver nodes around the axis (:func:`.coordinates.psi_hessian_patch`), with
 its patch rule and its spread over half and twice the patch, a cross-check from a straight-line extrapolation in
 psi_N of the traced q of the innermost surfaces and the difference of the two, and a q profile on psi_N = 0 (the
-closed-form value) plus :data:`Q_PROFILE_AXIS_PSIN`.  The statistic ``q_0`` of ``record["q"]`` and of the solver's
-statistics stays q at psi_N = 0.02 (the solver's definition).
+closed-form value) plus :data:`Q_PROFILE_AXIS_PSIN`.  The statistic ``q_0`` of ``record["q"]`` is that closed-form
+axis value; q at psi_N = 0.02 (the solver's definition of its ``q_0``) is kept beside it as ``q_psin_0p02``, and the
+solver's own statistics (``record["final_center"]["stats"]``) are unchanged.  The flag ``q_axis_cross_check``
+(:func:`fit_flags`) is set when the closed form and its cross-check differ by more than
+:data:`FLAG_Q_AXIS_CROSS_CHECK_REL`.
 
 Every prior, bound, step rule and stopping criterion is an explicit setting recorded in the
 result (they are decisions for the user; the defaults are this package's proposals).
@@ -449,11 +452,23 @@ def _score_map(fm):
     return None if get is None else get()
 
 
-def q_record(stats, orientation):
-    """``|q|`` on axis (q_0), at psi_N 0.95 and 0.9 of a solved state's statistics, with the helicity signs of the
-    discharge (:meth:`.orientation.Orientation.helicity`): the solver's q carries the sign of F0 in its own frame,
-    the record states magnitudes and the signs apart.  A record only."""
-    out = {k: (None if (stats or {}).get(k) is None else _ori.q_magnitude(stats[k])) for k in ("q_0", "q_95", "q_90")}
+#: Definition of ``q_0`` of :func:`q_record`.
+Q0_DEFINITION = ("|q| at the magnetic axis in closed form, |F0| / (R0 sqrt(psi_RR psi_ZZ - psi_RZ^2)) "
+                 "(record['q_axis']['q0']); q_psin_0p02 is |q| at psi_N = 0.02, the solver's own q_0")
+
+
+def q_record(stats, orientation, q_axis=None):
+    """``|q|`` on axis (``q_0``: the closed-form axis value ``q_axis["q0"]`` of :func:`q_axis_record`, ``None``
+    without that record), at psi_N 0.95 and 0.9 of a solved state's statistics, and at psi_N = 0.02
+    (``q_psin_0p02``, the solver's statistic ``q_0``), with the helicity signs of the discharge
+    (:meth:`.orientation.Orientation.helicity`): the solver's q carries the sign of F0 in its own frame, the record
+    states magnitudes and the signs apart.  A record only."""
+    st = stats or {}
+    out = {k: (None if st.get(k) is None else _ori.q_magnitude(st[k])) for k in ("q_95", "q_90")}
+    q0 = (q_axis or {}).get("q0") if isinstance(q_axis, dict) else None
+    out["q_0"] = None if q0 is None else float(q0)
+    out["q_psin_0p02"] = None if st.get("q_0") is None else _ori.q_magnitude(st["q_0"])
+    out["q_0_definition"] = Q0_DEFINITION
     out["helicity"] = None if orientation is None else orientation.helicity()
     out["note"] = "|q|; the direction of the field-line winding is in helicity"
     return out
@@ -1005,6 +1020,9 @@ FLAG_OUTBOARD_MIDPLANE_MM = 5.0
 #: move above 15 mm is larger than any boundary displacement the record treats as ordinary.  The flag only: the cap
 #: that steers the "normal" geometry (``FitSettings.anchor_move_cap_factor`` / ``anchor_move_cap_mm``) is unchanged.
 FLAG_ANCHOR_MOVE_FLOOR_MM = 15.0
+#: Relative difference of the closed-form axis q and its straight-line cross-check (``record["q_axis"]``) above which
+#: the flag ``q_axis_cross_check`` of :func:`fit_flags` is set.
+FLAG_Q_AXIS_CROSS_CHECK_REL = 0.05
 
 
 def fit_flags(record, settings=None):
@@ -1023,7 +1041,10 @@ def fit_flags(record, settings=None):
       points do not move: they are listed and the flag stays ``False``);
     * ``anchor_move_beyond_x_point``: a kept move with a point whose boundary crossing lies beyond a solved X-point
       (the private-flux side of its half-plane); under the "normal" geometry such points do not move, so the flag
-      stays ``False`` and their count is listed.
+      stays ``False`` and their count is listed;
+    * ``q_axis_cross_check``: the closed-form axis q (``record["q_axis"]["q0"]``, the record's ``q_0``) and the
+      straight-line extrapolation of the traced q (``record["q_axis"]["cross_check"]``) differ by more than
+      :data:`FLAG_Q_AXIS_CROSS_CHECK_REL` relative to the extrapolation (``None`` when either is missing).
     """
     st = settings or FitSettings()
     rec = record if isinstance(record, dict) else {}
@@ -1065,6 +1086,13 @@ def fit_flags(record, settings=None):
     out["anchor_move_beyond_x_point"] = dict(
         flag=(any(r["kept"] and r["moved"] and (r["n_points"] or 0) > 0 for r in beyond) if af else None),
         rule="the boundary crossing of a moved point lies beyond a solved X-point, (c - x).(o - x) <= 0", steps=beyond)
+    cc = (rec.get("q_axis") or {}).get("cross_check") if isinstance(rec.get("q_axis"), dict) else None
+    rel = cc.get("rel_difference") if isinstance(cc, dict) else None
+    rel = float(rel) if rel is not None and np.isfinite(float(rel)) else None
+    out["q_axis_cross_check"] = dict(flag=(abs(rel) > FLAG_Q_AXIS_CROSS_CHECK_REL if rel is not None else None),
+                                     threshold_rel=FLAG_Q_AXIS_CROSS_CHECK_REL, rel_difference=rel,
+                                     q0_closed_form=(rec.get("q_axis") or {}).get("q0") if rel is not None else None,
+                                     q0_extrapolated=cc.get("q0") if rel is not None else None)
     out["note"] = "record only: no flag changes the fit, its status or its uncertainties"
     return out
 
@@ -1564,7 +1592,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                   center["params"] if center is not None else _to_params(th, names, base),
                                   "ip_rel" in names)
         rec["q"] = q_record(getattr(getattr(center["res"], "solve", None), "stats", None) if center is not None
-                            else None, getattr(fm, "orientation", None))
+                            else None, getattr(fm, "orientation", None), rec.get("q_axis"))
         rec["coil_residuals"] = coil_residual_record(center["all_tab"] if center is not None else None, ms, coil_roles)
         rec["correction_core_effect"] = _correction_effect_record(center, kin, src, cfg, settings)
         # the core treatment of the final center: core_relaxation, q_floor, whether the floor acted, the floor radius
