@@ -10,7 +10,7 @@
 !! or incomplete (`use_ilu=T`) LU sub-solvers from the package selected by
 !! `sol_type` (LU: 1 SuperLU, 2 SuperLU-DIST, 3 MUMPS, 4 UMFPACK, 5 MKL,
 !! 6 STRUMPACK, 7 LAPACK; ILU: 0 native ILU(0), 1 SuperLU ILUTP with default
-!! options, 5 MKL ILU(0)).
+!! options, 5 MKL ILU(0)), in double or single (`single_prec`) precision.
 !!
 !! The current test cases are:
 !! - Solve the Poisson equation \f$ \nabla \cdot \nabla T = 1 \f$
@@ -249,8 +249,8 @@ CALL u%set(0.d0)
 CALL linv%apply(u,v)
 cits_save=linv%cits
 uu=SQRT(u%dot(u))
-!---Verify matrix scaling prevents FP32 underflow in native ILU(0)
-IF(use_ilu.AND.single_prec.AND.(sol_type==0).AND.(nlocal==1).AND.(.NOT.direct_pre))THEN
+!---Verify matrix scaling prevents FP32 underflow in native ILU(0) and SuperLU ILUTP
+IF(use_ilu.AND.single_prec.AND.((sol_type==0).OR.(sol_type==1)).AND.(nlocal==1).AND.(.NOT.direct_pre))THEN
   DO i=1,lop_native%nnz
     lop_native%M(i)=mat_tiny_scale*lop_native%M(i)
   END DO

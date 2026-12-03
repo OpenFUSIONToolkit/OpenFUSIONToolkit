@@ -12,8 +12,9 @@
 !! - Solve the Poisson equation \f$ \nabla \cdot \nabla T = 1 \f$
 !! - Solve the Poisson equation \f$ \nabla \cdot \nabla T = 1 \f$, with MG
 !!
-!! Solver definitions that need SuperLU set `need_superlu` in `test_solver_xml_options`; the
-!! test prints `SKIP TEST` for them when OFT is built without SuperLU.
+!! Solver definitions that need SuperLU set `need_superlu` in `test_solver_xml_options`, and
+!! those that also need its single-precision (FP32) routines `need_superlu_single`; the test
+!! prints `SKIP TEST` for them when OFT is built without SuperLU (or its FP32 routines).
 !!
 !! @authors Chris Hansen
 !! @date April 2013
@@ -47,8 +48,9 @@ INTEGER(i4) :: cell_parts=0
 INTEGER(i4) :: test_type=1
 LOGICAL :: direct_ilu=.FALSE.
 LOGICAL :: need_superlu=.FALSE.
+LOGICAL :: need_superlu_single=.FALSE.
 TYPE(oft_fem_cell_overlap), TARGET :: cbld
-NAMELIST/test_solver_xml_options/cell_parts,test_type,direct_ilu,need_superlu
+NAMELIST/test_solver_xml_options/cell_parts,test_type,direct_ilu,need_superlu,need_superlu_single
 TYPE(multigrid_mesh), TARGET :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
 TYPE(oft_lag_zerob), TARGET :: lag_zerob
@@ -59,7 +61,12 @@ OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
 READ(io_unit,test_solver_xml_options,IOSTAT=ierr)
 CLOSE(io_unit)
 #if !defined( HAVE_SUPERLU )
-IF(need_superlu)THEN
+IF(need_superlu.OR.need_superlu_single)THEN
+  WRITE(*,*)'SKIP TEST'
+  CALL oft_finalize
+END IF
+#elif !defined( HAVE_SUPERLU_SINGLE )
+IF(need_superlu_single)THEN
   WRITE(*,*)'SKIP TEST'
   CALL oft_finalize
 END IF

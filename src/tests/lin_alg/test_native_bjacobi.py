@@ -10,6 +10,8 @@ dist_LU_solvers = (2,3,6)
 # ILU packages: 0 native ILU(0), 1 SuperLU ILUTP (default options), 5 MKL ILU(0)
 ILU_solvers = (0,1,5)
 FP32_LU_solvers = (1,2,7)
+# FP32 ILU packages: 0 native ILU(0), 1 SuperLU ILUTP (skipped without single-precision SuperLU)
+FP32_ILU_solvers = (0,1)
 
 # Basic template for input file
 oft_in_template = """
@@ -279,22 +281,27 @@ def test_LU_periodic_fp32():
     converged_error = 3.7946416900090698
     check_solver(1, 1, 7, iteration_count, converged_error, dist_lu='T', ref_per='T,T,F', single_prec='T')
 
+# Single-process FP32 ILU runs also check that a matrix scaled far below the FP32 range gives the
+# same (scaled) solution; FP32 ILUTP needs as many iterations as the FP64 one
 @pytest.mark.coverage
-def test_ILU_base_fp32():
-    iteration_count = 40
+@pytest.mark.parametrize("solver_type", FP32_ILU_solvers)
+def test_ILU_base_fp32(solver_type):
+    iteration_count = ilu_count(solver_type, 40, 8)
     converged_error = 1.4688646289584524
-    check_solver(1, 1, 0, iteration_count, converged_error, use_ilu='T', single_prec='T')
+    check_solver(1, 1, solver_type, iteration_count, converged_error, use_ilu='T', single_prec='T')
 
 @pytest.mark.coverage
-def test_ILU_mpi2_fp32():
-    iteration_count = 64
+@pytest.mark.parametrize("solver_type", FP32_ILU_solvers)
+def test_ILU_mpi2_fp32(solver_type):
+    iteration_count = ilu_count(solver_type, 64, 49)
     converged_error = 1.4688646289584524
-    check_solver(2, 1, 0, iteration_count, converged_error, use_ilu='T', single_prec='T')
+    check_solver(2, 1, solver_type, iteration_count, converged_error, use_ilu='T', single_prec='T')
 
-def test_ILU_periodic_fp32():
-    iteration_count = 60
+@pytest.mark.parametrize("solver_type", FP32_ILU_solvers)
+def test_ILU_periodic_fp32(solver_type):
+    iteration_count = ilu_count(solver_type, 60, 9)
     converged_error = 3.7946416900090698
-    check_solver(1, 1, 0, iteration_count, converged_error, use_ilu='T', direct_pre='T', ref_per='T,T,F', single_prec='T')
+    check_solver(1, 1, solver_type, iteration_count, converged_error, use_ilu='T', direct_pre='T', ref_per='T,T,F', single_prec='T')
 
 @pytest.mark.coverage
 @pytest.mark.parametrize("solver_type,use_ilu,expected_msg", (
@@ -302,7 +309,6 @@ def test_ILU_periodic_fp32():
     (4, 'F', 'Single-precision (FP32) not supported by UMFPACK'),
     (5, 'F', 'Single-precision (FP32) not yet supported for MKL-PARDISO'),
     (5, 'T', 'Single-precision (FP32) not supported for MKL ILU0'),
-    (1, 'T', 'Single-precision (FP32) not supported for the SuperLU ILU package'),
     (6, 'F', 'Single-precision (FP32) not yet supported for STRUMPACK'),
 ))
 def test_fp32_unsupported(solver_type, use_ilu, expected_msg):

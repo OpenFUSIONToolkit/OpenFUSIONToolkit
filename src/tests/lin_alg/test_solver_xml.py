@@ -35,7 +35,7 @@ xml_template = """
 
 # Common setup function and process handling
 def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1, direct_ilu=False, expect_abort=None,
-              superlu=False):
+              superlu=False, superlu_single=False):
     os.chdir(test_dir)
     petsc_flag=('T' if petsc else 'F')
     nbase = 3
@@ -43,11 +43,12 @@ def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1,
         nbase = 2 # Distribute finest level for MPI runs
     with open('oft.in','w+') as fid:
         fid.write(oft_in_template.format(petsc_flag,nbase,ppn))
-        if cell_parts > 0 or test_type != 1 or direct_ilu or superlu:
+        if cell_parts > 0 or test_type != 1 or direct_ilu or superlu or superlu_single:
             direct_ilu_flag = 'T' if direct_ilu else 'F'
             superlu_flag = 'T' if superlu else 'F'
-            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n test_type={1}\n direct_ilu={2}\n need_superlu={3}\n/\n".format(
-                cell_parts, test_type, direct_ilu_flag, superlu_flag))
+            superlu_single_flag = 'T' if superlu_single else 'F'
+            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n test_type={1}\n direct_ilu={2}\n need_superlu={3}\n need_superlu_single={4}\n/\n".format(
+                cell_parts, test_type, direct_ilu_flag, superlu_flag, superlu_single_flag))
     if direct_ilu:
         return run_OFT("./test_solver_xml oft.in", nprocs, 60, expect_abort=expect_abort)
     with open('oft_in.xml','w+') as fid:
@@ -344,6 +345,34 @@ def test_gmres_schwarz_ilut_options(ilu_opts):
     assert validate_result(iteration_count,converged_error)
 
 #============================================================================
+# SuperLU ILUTP sub-solver of block-Jacobi and restricted Schwarz (4 subdomains, as above) in double
+# and single (FP32, <single_prec>T</single_prec>) precision: the FP32 factors drop the same entries
+# (the tolerances are relative, so the FP32 scaling does not change them) and need as many
+# iterations as the FP64 ones. Skipped without SuperLU, and FP32 also without its FP32 routines.
+@pytest.mark.parametrize("single_prec", ("F", "T"))
+@pytest.mark.parametrize("pre_type", ("block_jacobi", "add_schwarz"))
+def test_gmres_ilut_single_prec(pre_type, single_prec):
+    overlap_line = {"block_jacobi": "",
+                    "add_schwarz": "\n            <overlap>1</overlap><type>restricted</type>"}[pre_type]
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="{0}">
+            <nlocal>4</nlocal>{1}
+            <pre type="ilu">
+                <package>super</package>
+                <single_prec>{2}</single_prec>
+            </pre>
+        </pre>
+    </solver>
+    """.format(pre_type, overlap_line, single_prec)
+    iteration_count = {"block_jacobi": 62, "add_schwarz": 18}[pre_type]
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file,petsc=False,superlu=True,superlu_single=(single_prec == "T"))
+    assert validate_result(iteration_count,converged_error)
+
+#============================================================================
 # Native ILU(0) on the whole process-local subdomain (Schwarz with one block, applied from serial
 # code, where the level-scheduled solve may use all threads) with and without threading: the
 # threaded solve is bitwise identical to the serial one, so the iteration count is the same
@@ -581,11 +610,13 @@ def test_gmres_native_lu_single_prec():
 
 #============================================================================
 # SuperLU ILUTP sub-solver of Schwarz (one subdomain per process grown by one layer across
-# processes, as above) and of block-Jacobi with boundary overlap (full local matrix) on 2 processes.
-# Skipped without SuperLU.
+# processes, as above) and of block-Jacobi with boundary overlap (full local matrix) on 2 processes,
+# in double and single (FP32) precision (same iteration counts). Skipped without SuperLU, and FP32
+# also without its FP32 routines.
 @pytest.mark.mpi
+@pytest.mark.parametrize("single_prec", ("F", "T"))
 @pytest.mark.parametrize("pre_type", ("add_schwarz", "block_jacobi"))
-def test_gmres_ilut_mpi2(pre_type):
+def test_gmres_ilut_mpi2(pre_type, single_prec):
     pre_opts = {"add_schwarz": "<overlap>1</overlap><type>restricted</type>",
                 "block_jacobi": "<boverlap>T</boverlap>"}[pre_type]
     xml_file = """
@@ -595,11 +626,11 @@ def test_gmres_ilut_mpi2(pre_type):
         <pre type="{0}">
             <nlocal>1</nlocal>
             {1}
-            <pre type="ilu"><package>super</package><drop_tol>1.E-3</drop_tol></pre>
+            <pre type="ilu"><package>super</package><drop_tol>1.E-3</drop_tol><single_prec>{2}</single_prec></pre>
         </pre>
     </solver>
-    """.format(pre_type, pre_opts)
+    """.format(pre_type, pre_opts, single_prec)
     iteration_count = {"add_schwarz": 9, "block_jacobi": 21}[pre_type]
     converged_error = 0.6394036978170452
-    assert xml_setup(xml_file,petsc=False,nprocs=2,superlu=True)
+    assert xml_setup(xml_file,petsc=False,nprocs=2,superlu=True,superlu_single=(single_prec == "T"))
     assert validate_result(iteration_count,converged_error)

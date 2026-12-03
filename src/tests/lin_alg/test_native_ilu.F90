@@ -42,9 +42,18 @@
 !!   permutation changes, zero pivot replacement, copies and repeated deletion.
 !! - 8: Comparison of native ILU(0) and SuperLU ILUTP for several drop tolerances on the
 !!   Lagrange Laplacian of order `order` on a single process: factorization and solve
-!!   times, non-zeros of the factors and GMRES iterations (written to `ilu_compare.results`).
+!!   times, non-zeros of the factors and GMRES iterations (written to `ilu_compare.results`),
+!!   also for single-precision (FP32) factors (the SuperLU ones only when its
+!!   single-precision routines are available).
+!! - 9: Single-precision (FP32) SuperLU ILUTP (`single_prec`) on local matrices built
+!!   directly: complete LU to FP32 accuracy, agreement with the double-precision ILUTP,
+!!   invariance under matrix scaling (also below the FP32 range), refactoring after value
+!!   changes (bitwise equal to a new factorization) and pattern changes, several right
+!!   hand sides of very different scales, zero pivot replacement, switching precision
+!!   after deletion, copies and repeated deletion.
 !!
-!! Cases 7 and 8, and case 2 or 3 with `ilu_pkg='super'`, print `SKIP TEST` without SuperLU.
+!! Cases 7 and 8, and case 2 or 3 with `ilu_pkg='super'`, print `SKIP TEST` without SuperLU,
+!! and case 9 without the single-precision SuperLU routines.
 !!
 !! @ingroup testing
 !------------------------------------------------------------------------------
@@ -90,7 +99,12 @@ CLOSE(io_unit)
 local_seam%skip=.TRUE.
 nfail=0
 #if !defined( HAVE_SUPERLU )
-IF((case_id==7).OR.(case_id==8).OR.(TRIM(ilu_pkg)=='super'))THEN
+IF((case_id==7).OR.(case_id==8).OR.(case_id==9).OR.(TRIM(ilu_pkg)=='super'))THEN
+  WRITE(*,*)'SKIP TEST'
+  CALL oft_finalize
+END IF
+#elif !defined( HAVE_SUPERLU_SINGLE )
+IF(case_id==9)THEN
   WRITE(*,*)'SKIP TEST'
   CALL oft_finalize
 END IF
@@ -137,6 +151,11 @@ SELECT CASE(case_id)
     CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,minlev=-1)
     lag_zerob%ML_lag_rep=>ML_oft_lagrange
     CALL test_compare()
+  CASE(9)
+    CALL test_super_fp32()
+    CALL test_super_fp32_refactor()
+    CALL test_super_fp32_nrhs()
+    CALL test_super_fp32_copy()
   CASE DEFAULT
     CALL oft_abort('Unknown test case','main',__FILE__)
 END SELECT
@@ -1264,6 +1283,7 @@ INTEGER(i8), INTENT(out) :: nnz
 TYPE(oft_ilusolver) :: fresh
 TYPE(oft_native_vector), POINTER :: u
 fresh%package='super'
+fresh%single_prec=ilu%single_prec
 fresh%drop_tol=ilu%drop_tol
 fresh%fill_factor=ilu%fill_factor
 fresh%milu=ilu%milu
@@ -1535,15 +1555,259 @@ CALL ilu_copy2%delete
 DEALLOCATE(ilu_copy2)
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_super_copy
+! Single-precision (FP32) SuperLU ILUTP: without dropping it is a complete LU to FP32
+! accuracy (not to double round-off); with dropping it agrees with the double-precision
+! ILUTP to FP32 round-off with the same fill (the tolerances are relative, so the matrix
+! scaling does not change the dropping); scaling the matrix by a power of 2, also far
+! below the FP32 range, scales the solution exactly; zero pivots are replaced and the
+! matrix values are not modified
+SUBROUTINE test_super_fp32()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_ilusolver) :: ilu,ilud
+REAL(r8), ALLOCATABLE :: x(:),xd(:),vsave(:)
+REAL(r8) :: res
+INTEGER(i8) :: nnzd
+INTEGER(i4) :: n
+REAL(r8), PARAMETER :: tiny_scale=2.d0**(-166)
+A=>make_grid(10,1.d0)
+n=A%nr
+ALLOCATE(x(n),xd(n),vsave(A%nnz))
+vsave=A%M
+u=>make_vec(n); g=>make_vec(n)
+CALL fill_rhs(g)
+!---No dropping: complete LU in FP32
+CALL super_exact_opts(ilu)
+ilu%single_prec=.TRUE.
+ilu%A=>A
+CALL ilu%apply(u,g)
+res=rel_resid(A,u%v,g%v)
+CALL check('Super FP32: exact to FP32 accuracy without dropping',res<1.d-5)
+CALL check('Super FP32: factors are single precision',res>1.d-12)
+CALL check('Super FP32: no pivots replaced',ilu%npivot_replaced==0)
+CALL check('Super FP32: matrix values unchanged',same_r(vsave,A%M))
+CALL check('Super FP32: thread safe',ilu%check_thread())
+CALL ilu%delete
+!---Dropping: close to the double-precision ILUTP with the same options
+ilud%package='super'
+ilud%drop_tol=1.d-2
+ilud%A=>A
+CALL ilud%apply(u,g)
+xd=u%v
+nnzd=ilud%nnz_factor
+CALL ilud%delete
+ilu%drop_tol=1.d-2
+ilu%fill_factor=10.d0
+ilu%A=>A
+u%v=0.d0
+CALL ilu%apply(u,g)
+x=u%v
+CALL check('Super FP32: dropping is inexact',rel_resid(A,x,g%v)>1.d-4)
+CALL check('Super FP32: close to FP64 ILUTP',MAXVAL(ABS(x-xd))<1.d-5*MAXVAL(ABS(xd)))
+CALL check('Super FP32: same fill as FP64 ILUTP',ABS(ilu%nnz_factor-nnzd)<=nnzd/100)
+!---Matrix scaled by a power of 2 below the FP32 range: the scaled values factored in FP32
+!---are unchanged, so the solution is scaled exactly
+A%M=tiny_scale*A%M
+CALL ilu%update
+u%v=0.d0
+CALL ilu%apply(u,g)
+CALL check('Super FP32: tiny matrix scaled exactly',same_r(tiny_scale*u%v,x))
+A%M=A%M/tiny_scale
+CALL check('Super FP32: tiny matrix restored',same_r(vsave,A%M))
+CALL ilu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+!---Zero pivot of a singular matrix (see test_super_pivots)
+A=>make_matrix(2,[1,3,5],[1,2,1,2],[1.d0,1.d0,1.d0,1.d0])
+u=>make_vec(2); g=>make_vec(2)
+g%v=[1.d0,2.d0]
+CALL super_exact_opts(ilu)
+ilu%single_prec=.TRUE.
+ilu%col_perm=0
+ilu%A=>A
+CALL ilu%apply(u,g)
+CALL check('Super FP32 pivots: zero pivot replaced',ilu%npivot_replaced==1)
+CALL check('Super FP32 pivots: solution finite',ALL(ABS(u%v)<HUGE(1.d0)))
+CALL ilu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+DEALLOCATE(x,xd,vsave)
+END SUBROUTINE test_super_fp32
+! Single-precision refactoring: new values with the same pattern (SamePattern refactor)
+! give the same factors as a new FP32 factorization (bitwise), pattern and size changes
+! and update(new_pattern=.TRUE.) are handled as in double precision, and the precision
+! can be changed after deleting the solver (factors are freed by the interface of their
+! precision)
+SUBROUTINE test_super_fp32_refactor()
+TYPE(oft_native_matrix), POINTER :: A1,A2,A3
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_ilusolver) :: ilu
+REAL(r8), ALLOCATABLE :: x(:)
+REAL(r8) :: res
+INTEGER(i4) :: i,j
+INTEGER(i8) :: nnz
+A1=>make_grid(8,1.d0)
+u=>make_vec(A1%nr); g=>make_vec(A1%nr)
+ALLOCATE(x(A1%nr))
+CALL fill_rhs(g)
+ilu%package='super'
+ilu%single_prec=.TRUE.
+ilu%drop_tol=5.d-2
+ilu%A=>A1
+CALL ilu%apply(u,g)
+!---New values (row dependent, so the dropped entries change): SamePattern refactor
+DO i=1,A1%nr
+  DO j=A1%kr(i),A1%kr(i+1)-1
+    IF(A1%lc(j)/=i)A1%M(j)=A1%M(j)*(1.d0+0.5d0*COS(REAL(3*i+j,r8)))
+  END DO
+END DO
+CALL ilu%update
+CALL ilu%apply(u,g)
+CALL super_fresh(ilu,A1,g,x,nnz)
+CALL check('Super FP32 refactor: new values = new factorization',same_r(u%v,x))
+CALL check('Super FP32 refactor: new values, same fill',ilu%nnz_factor==nnz)
+!---Changed numerical option at the next update
+ilu%drop_tol=1.d-1
+CALL ilu%update
+CALL ilu%apply(u,g)
+CALL super_fresh(ilu,A1,g,x,nnz)
+CALL check('Super FP32 refactor: changed option = new factorization',same_r(u%v,x).AND.(ilu%nnz_factor==nnz))
+CALL free_vec(u); CALL free_vec(g)
+!---Larger matrix (new pattern and size), detected without update
+CALL super_exact_opts(ilu)
+A2=>make_grid(10,1.d0)
+u=>make_vec(A2%nr); g=>make_vec(A2%nr)
+CALL fill_rhs(g)
+ilu%A=>A2
+CALL ilu%apply(u,g)
+CALL check('Super FP32 refactor: larger matrix, new pattern detected',rel_resid(A2,u%v,g%v)<1.d-5)
+!---Same size, different pattern object
+A3=>make_banded(A2%nr,3,0.5d0)
+ilu%A=>A3
+CALL ilu%apply(u,g)
+CALL check('Super FP32 refactor: new pattern object detected',rel_resid(A3,u%v,g%v)<1.d-5)
+!---Explicit request for a new symbolic setup
+A3%M=3.d0*A3%M
+CALL ilu%update(new_pattern=.TRUE.)
+CALL ilu%apply(u,g)
+CALL check('Super FP32 refactor: update(new_pattern)',rel_resid(A3,u%v,g%v)<1.d-5)
+!---Precision changed after deletion: double, then single precision again
+CALL ilu%delete
+ilu%single_prec=.FALSE.
+ilu%A=>A3
+CALL ilu%apply(u,g)
+CALL check('Super FP32 refactor: FP64 after deletion',rel_resid(A3,u%v,g%v)<1.d-13)
+CALL ilu%delete
+ilu%single_prec=.TRUE.
+ilu%A=>A3
+CALL ilu%apply(u,g)
+res=rel_resid(A3,u%v,g%v)
+CALL check('Super FP32 refactor: FP32 after deletion',(res<1.d-5).AND.(res>1.d-12))
+CALL ilu%delete
+CALL free_mat(A1); CALL free_mat(A2); CALL free_mat(A3)
+CALL free_vec(u); CALL free_vec(g)
+DEALLOCATE(x)
+END SUBROUTINE test_super_fp32_refactor
+! Several right hand sides solved together in FP32, each scaled by its own largest
+! magnitude: right hand sides far outside the FP32 range and a zero right hand side
+! (zero solution) are solved in the same call
+SUBROUTINE test_super_fp32_nrhs()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_ilusolver) :: ilu
+REAL(r8), ALLOCATABLE :: rhs(:,:),x1(:)
+REAL(r8) :: res
+INTEGER(i4) :: i,n
+A=>make_grid(8,1.d0)
+n=A%nr
+u=>make_vec(n); g=>make_vec(n)
+ALLOCATE(rhs(n,2),x1(n))
+CALL fill_rhs(g)
+g%v=1.d45*g%v
+DO i=1,n
+  rhs(i,1)=1.d-45*COS(0.3d0*REAL(n-i,r8))
+END DO
+rhs(:,2)=0.d0
+!---Reference: one right hand side at a time
+CALL super_exact_opts(ilu)
+ilu%single_prec=.TRUE.
+ilu%A=>A
+CALL ilu%apply(u,g)
+x1=u%v
+CALL ilu%delete
+!---All together
+ilu%nrhs=3
+ALLOCATE(ilu%sec_rhs(n,2))
+ilu%sec_rhs=rhs
+ilu%A=>A
+u%v=0.d0
+CALL ilu%apply(u,g)
+res=MAX(rel_resid(A,u%v,g%v),rel_resid(A,ilu%sec_rhs(:,1),rhs(:,1)))
+CALL check('Super FP32: several right hand sides',res<1.d-5)
+CALL check('Super FP32: several right hand sides, zero solution',ALL(ilu%sec_rhs(:,2)==0.d0))
+CALL check('Super FP32: several right hand sides = one at a time', &
+  MAXVAL(ABS(u%v-x1))<1.d-5*MAXVAL(ABS(x1)))
+CALL ilu%delete
+DEALLOCATE(ilu%sec_rhs)
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+DEALLOCATE(rhs,x1)
+END SUBROUTINE test_super_fp32_nrhs
+! Copies of a factored single-precision solver factor anew (no shared SuperLU factors),
+! and deleting either, twice, or before factoring, is safe
+SUBROUTINE test_super_fp32_copy()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+CLASS(oft_solver), POINTER :: ilu,ilu_copy,ilu_copy2
+TYPE(oft_ilusolver) :: tmp
+REAL(r8), ALLOCATABLE :: x(:)
+A=>make_grid(8,1.d0)
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+ALLOCATE(x(A%nr))
+CALL fill_rhs(g)
+CALL super_exact_opts(tmp)
+tmp%single_prec=.TRUE.
+ALLOCATE(ilu, source=tmp)
+ALLOCATE(ilu_copy2, source=ilu)
+ilu%A=>A
+CALL ilu%apply(u,g)
+x=u%v
+CALL check('Super FP32 copy: original',rel_resid(A,u%v,g%v)<1.d-5)
+ALLOCATE(ilu_copy, source=ilu)
+u%v=0.d0
+CALL ilu_copy%apply(u,g)
+CALL check('Super FP32 copy: copy factors anew',same_r(u%v,x))
+u%v=0.d0
+CALL ilu%apply(u,g)
+CALL check('Super FP32 copy: original after copy',same_r(u%v,x))
+CALL ilu%delete
+CALL ilu%delete
+DEALLOCATE(ilu)
+u%v=0.d0
+CALL ilu_copy%apply(u,g)
+CALL check('Super FP32 copy: copy after original deleted',same_r(u%v,x))
+CALL ilu_copy%delete
+DEALLOCATE(ilu_copy)
+ilu_copy2%A=>A
+u%v=0.d0
+CALL ilu_copy2%apply(u,g)
+CALL check('Super FP32 copy: copy of unapplied solver',same_r(u%v,x))
+CALL ilu_copy2%delete
+CALL ilu_copy2%delete
+DEALLOCATE(ilu_copy2)
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+DEALLOCATE(x)
+END SUBROUTINE test_super_fp32_copy
 ! Native ILU(0) against SuperLU ILUTP for several drop tolerances (and fill bounds and MILU
 ! variants) on the Laplacian (one process): time of the first application (setup and factorization), refactorization and
-! solve (minimum over batches), non-zeros of the factors and GMRES iterations
+! solve (minimum over batches), non-zeros of the factors and GMRES iterations; the last configurations
+! repeat native ILU(0) and ILUTP (drop tolerances 1E-3 and 1E-4) with single-precision (FP32) factors
+! (ILUTP only with the single-precision SuperLU routines, otherwise these are not run)
 SUBROUTINE test_compare()
-INTEGER(i4), PARAMETER :: ncfg=8,nbatch=3
-CHARACTER(LEN=7), PARAMETER :: pkgs(ncfg)=['native','super ','super ','super ','super ','super ','super ','super ']
-REAL(r8), PARAMETER :: dtols(ncfg)=[0.d0,1.d-2,1.d-3,1.d-4,1.d-4,1.d-2,1.d-3,1.d-3]
-REAL(r8), PARAMETER :: ffacs(ncfg)=[10.d0,10.d0,10.d0,10.d0,30.d0,10.d0,10.d0,10.d0]
-INTEGER(i4), PARAMETER :: milus(ncfg)=[0,0,0,0,0,2,2,1]
+INTEGER(i4), PARAMETER :: ncfg=11,nbatch=3
+CHARACTER(LEN=7), PARAMETER :: pkgs(ncfg)=['native','super ','super ','super ','super ','super ','super ','super ', &
+  'native','super ','super ']
+REAL(r8), PARAMETER :: dtols(ncfg)=[0.d0,1.d-2,1.d-3,1.d-4,1.d-4,1.d-2,1.d-3,1.d-3,0.d0,1.d-3,1.d-4]
+REAL(r8), PARAMETER :: ffacs(ncfg)=[10.d0,10.d0,10.d0,10.d0,30.d0,10.d0,10.d0,10.d0,10.d0,10.d0,30.d0]
+INTEGER(i4), PARAMETER :: milus(ncfg)=[0,0,0,0,0,2,2,1,0,0,0]
+LOGICAL, PARAMETER :: precs(ncfg)=[.FALSE.,.FALSE.,.FALSE.,.FALSE.,.FALSE.,.FALSE.,.FALSE.,.FALSE.,.TRUE.,.TRUE.,.TRUE.]
 TYPE(oft_native_gmres_solver) :: linv
 TYPE(oft_ilusolver), TARGET :: ilu
 CLASS(oft_vector), POINTER :: u,v,b
@@ -1566,10 +1830,14 @@ IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit,FILE='ilu_compare.results')
   WRITE(io_unit,*)A_native%nr,A_native%nnz
   WRITE(*,'(A,I10,A,I12)')'ILU comparison: nr = ',A_native%nr,', nnz = ',A_native%nnz
-  WRITE(*,'(A)')'ILU comparison: package  drop_tol  fill milu   first (s)  factor (s)   solve (s)  nnz(L+U)/nnz(A)  GMRES its'
+  WRITE(*,'(A)')'ILU comparison: package prec  drop_tol  fill milu   first (s)  factor (s)   solve (s)  nnz(L+U)/nnz(A)  GMRES its'
 END IF
 DO k=1,ncfg
+#ifndef HAVE_SUPERLU_SINGLE
+  IF(precs(k).AND.(TRIM(pkgs(k))=='super'))CYCLE
+#endif
   ilu%package=pkgs(k)
+  ilu%single_prec=precs(k)
   ilu%drop_tol=dtols(k)
   ilu%fill_factor=ffacs(k)
   ilu%milu=milus(k)
@@ -1610,7 +1878,8 @@ DO k=1,ncfg
   CALL check('Comparison: GMRES converged',SQRT(res)<1.d-6*SQRT(b%dot(b)))
   CALL check('Comparison: iterations',nits>0)
   IF(oft_env%head_proc)THEN
-    WRITE(*,'(A,A8,ES9.1,F6.0,I5,3ES12.3,F17.3,I11)')'ILU comparison: ',pkgs(k),dtols(k),ffacs(k),milus(k), &
+    WRITE(*,'(A,A8,A5,ES9.1,F6.0,I5,3ES12.3,F17.3,I11)')'ILU comparison: ',pkgs(k), &
+      MERGE('FP32','FP64',precs(k)),dtols(k),ffacs(k),milus(k), &
       tfirst,tfactor,tsolve,REAL(ilu%nnz_factor,r8)/REAL(A_native%nnz,r8),nits
     WRITE(io_unit,*)k,tfirst,tfactor,tsolve,ilu%nnz_factor,nits
   END IF

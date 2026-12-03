@@ -192,26 +192,55 @@ def test_ilu_superlu():
     Skipped without SuperLU.'''
     assert run_ilu(1, 7) is not None
 
+@pytest.mark.coverage
+def test_ilu_superlu_fp32():
+    '''Single-precision (FP32) SuperLU ILUTP ("super" package with single_prec) on matrices built
+    directly: without dropping it solves to FP32 accuracy (and not to double round-off); with dropping
+    it agrees with the double-precision ILUTP to FP32 round-off with the same fill; scaling the matrix
+    by a power of 2 far below the FP32 range scales the solution exactly (the matrix is divided by its
+    largest magnitude before the FP32 conversion); refactoring after value and option changes matches
+    a new FP32 factorization bitwise; pattern and size changes and update(new_pattern=.TRUE.) redo the
+    symbolic setup; several right hand sides (outside the FP32 range, and zero) are solved together;
+    zero pivots are replaced and counted; the precision can be changed after deleting the solver; and
+    copies of a factored solver factor anew and are deleted independently. Skipped without the
+    single-precision SuperLU routines.'''
+    assert run_ilu(1, 9) is not None
+
 def test_ilu_compare():
     '''Comparison harness for native ILU(0) and SuperLU ILUTP at drop tolerances 1E-2, 1E-3 and 1E-4
     (the last also with a larger fill bound) and MILU variants on the quadratic Lagrange Laplacian
     (one process): all preconditioned GMRES solves converge, ILUTP with the default drop tolerance
     (1E-3) needs fewer iterations than ILU(0), a larger drop tolerance does not need fewer, and a
-    smaller one with a larger fill bound does not need more. Reports factorization and solve times
-    and the fill of the factors; larger cases are run by hand by raising nlevels, nbase and order in
-    oft.in. Skipped without SuperLU.'''
+    smaller one with a larger fill bound does not need more. The single-precision (FP32) ILU(0) and
+    ILUTP (drop tolerances 1E-3 and 1E-4; ILUTP only with the single-precision SuperLU routines) need
+    about as many iterations as their double-precision counterparts, with about the same fill.
+    Reports factorization and solve times and the fill of the factors; larger cases are run by hand
+    by raising nlevels, nbase and order in oft.in. Skipped without SuperLU.'''
     write_input(1, 8)
     assert run_OFT("./test_native_ilu", 1, 120)
     with open('ilu.results', 'r') as fid:
         assert int(fid.readline()) == 0
     with open('ilu_compare.results', 'r') as fid:
         nr, nnz = [int(val) for val in fid.readline().split()]
-        results = [fid.readline().split() for _ in range(8)]
-    its = [int(row[5]) for row in results]
-    print("nr = {0}, nnz = {1}, iterations: {2}".format(nr, nnz, its))
+        rows = {}
+        for line in fid:
+            if line.strip():
+                vals = line.split()
+                rows[int(vals[0])] = (int(vals[4]), int(vals[5]))
+    its = [rows[k][1] for k in range(1, 9)]
+    print("nr = {0}, nnz = {1}, iterations: {2}".format(nr, nnz, [rows[k][1] for k in sorted(rows)]))
     assert min(its) > 0
     # Configurations 1-5: native ILU(0), then ILUTP (SILU) with drop_tol 1E-2, 1E-3, 1E-4 and 1E-4 with
     # fill_factor 30 (with the default bound of 10, 1E-4 can reach the bound on larger meshes, where
     # entries are then dropped by size alone and the preconditioner weakens)
     assert its[2] < its[0]
     assert its[4] <= its[2] <= its[1]
+    # Configurations 9-11: FP32 native ILU(0), ILUTP with drop_tol 1E-3, and 1E-4 with fill_factor 30,
+    # against their FP64 counterparts 1, 3 and 5 (ILUTP ones missing without single-precision SuperLU)
+    for k32, k64 in ((9, 1), (10, 3), (11, 5)):
+        if k32 not in rows:
+            continue
+        nnz32, its32 = rows[k32]
+        nnz64, its64 = rows[k64]
+        assert abs(its32 - its64) <= max(2, 0.1*its64)
+        assert abs(nnz32 - nnz64) <= 0.02*nnz64
