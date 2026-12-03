@@ -318,7 +318,10 @@ def test_gmres_schwarz_ilu_options(ilu_opts):
 # against 58); a larger drop tolerance keeps less fill and needs more, and a tight fill bound (twice
 # the non-zeros of the matrix) drops by size alone and is weaker than ILU(0); the MILU variant and
 # natural column ordering are weaker on this operator; the pivoting options leave the
-# factorization of this operator essentially unchanged. Skipped without SuperLU.
+# factorization of this operator essentially unchanged. Skipped without SuperLU. The counts are the
+# same with SuperLU 6 and 7; with the natural ordering the count depends most on the METIS partition
+# of the 4 subdomains (26 with METIS built by build_libs.py, which enables its own random number
+# generator, GKRAND; 33 with distribution METIS packages, which use the C library's).
 @pytest.mark.parametrize("ilu_opts", ("default", "drop_tol", "fill_factor", "milu", "col_perm", "pivoting"))
 def test_gmres_schwarz_ilut_options(ilu_opts):
     opts = {"default": "",
@@ -340,7 +343,7 @@ def test_gmres_schwarz_ilut_options(ilu_opts):
     </solver>
     """.format(opts)
     iteration_count = {"default": 18, "drop_tol": 22, "fill_factor": 66,
-                       "milu": 20, "col_perm": 33, "pivoting": 18}[ilu_opts]
+                       "milu": 20, "col_perm": 26, "pivoting": 18}[ilu_opts]
     converged_error = 5.1147216970434615
     assert xml_setup(xml_file,petsc=False,superlu=True)
     assert validate_result(iteration_count,converged_error)
@@ -350,6 +353,8 @@ def test_gmres_schwarz_ilut_options(ilu_opts):
 # and single (FP32, <single_prec>T</single_prec>) precision: the FP32 factors drop the same entries
 # (the tolerances are relative, so the FP32 scaling does not change them) and need as many
 # iterations as the FP64 ones. Skipped without SuperLU, and FP32 also without its FP32 routines.
+# Block-Jacobi without overlap depends strongly on the METIS partition of the 4 blocks: the counts are
+# those with METIS built by build_libs.py (GKRAND); distribution METIS packages give 62.
 @pytest.mark.parametrize("single_prec", ("F", "T"))
 @pytest.mark.parametrize("pre_type", ("block_jacobi", "add_schwarz"))
 def test_gmres_ilut_single_prec(pre_type, single_prec):
@@ -368,7 +373,7 @@ def test_gmres_ilut_single_prec(pre_type, single_prec):
         </pre>
     </solver>
     """.format(pre_type, overlap_line, single_prec)
-    iteration_count = {"block_jacobi": 62, "add_schwarz": 18}[pre_type]
+    iteration_count = {"block_jacobi": 69, "add_schwarz": 18}[pre_type]
     converged_error = 5.1147216970434615
     assert xml_setup(xml_file,petsc=False,superlu=True,superlu_single=(single_prec == "T"))
     assert validate_result(iteration_count,converged_error)
@@ -565,9 +570,11 @@ def test_gmres_bjacobi_groups_invalid(nlocal, groups, expected_err):
 
 
 #============================================================================
-# Native LU and ILU single-precision (FP32) XML configuration tests
+# Native LU and ILU single-precision (FP32) XML configuration tests. The block-Jacobi counts depend
+# on the METIS partition of the 4 blocks: they are those with METIS built by build_libs.py (GKRAND),
+# as in CI; distribution METIS packages give 78 (ILU) and 62 (LU).
 @pytest.mark.parametrize("pre_type,overlap_line,iteration_count", (
-    ("block_jacobi", "", 78),
+    ("block_jacobi", "", 92),
     ("add_schwarz", "\n            <overlap>1</overlap>", 58),
 ))
 def test_gmres_native_ilu_single_prec(pre_type, overlap_line, iteration_count):
@@ -605,7 +612,7 @@ def test_gmres_native_lu_single_prec():
         </pre>
     </solver>
     """
-    iteration_count = 62
+    iteration_count = 69
     converged_error = 5.1147216970434615
     assert xml_setup(xml_file, petsc=False)
     assert validate_result(iteration_count, converged_error)
