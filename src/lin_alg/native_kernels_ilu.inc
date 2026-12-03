@@ -32,10 +32,12 @@
 ! native_ilu_sched_active is false (single thread, already inside an active parallel
 ! region, or a schedule that is not expected to pay off), it runs serially and may
 ! be called from inside a parallel region. With it, it opens one parallel region and
-! processes the rows of each level concurrently, with exactly the per-row arithmetic
-! of the serial path, so results are bitwise identical for any number of threads.
-! The threaded solve reads a copy of the factors reordered to follow the schedules
-! (nk_ilu0_sched_values).
+! processes the rows of each level concurrently. Both paths compute every row with the
+! same out-of-line routines (ilu0_row_lower, ilu0_row_upper), from the same values in
+! the same order, so results are bitwise identical for any number of threads by
+! construction: the compiler cannot contract multiply-adds (FMA) or vectorize the row
+! arithmetic differently in the two paths. The threaded solve reads a copy of the
+! factors reordered to follow the schedules (nk_ilu0_sched_values).
 !---------------------------------------------------------------------------------
 USE omp_lib
 USE oft_local
@@ -164,9 +166,11 @@ END SUBROUTINE k_ilu0_factor
 !! "native_ilu_sched_active" for when they are used), the rows of each level of the
 !! forward and backward schedules are processed concurrently in one parallel region,
 !! reading the factors from `sfac` (the copy of `fac` reordered by
-!! @ref k_ilu0_sched_values). Each row is computed exactly as in the serial path, with
-!! its entries in the same order, from finished values, so the result is bitwise
-!! identical for any number of threads.
+!! @ref k_ilu0_sched_values). Each row is computed from finished values, with its
+!! entries in the same order and by the same out-of-line routines as in the serial
+!! path (@ref ilu0_row_lower, @ref ilu0_row_upper), so the result is bitwise identical
+!! for any number of threads, whatever the compiler's contraction (FMA) and
+!! vectorization choices.
 !!
 !! @note Without `sched` the kernel is serial (no OpenMP directives), so it may be
 !! called from inside a parallel region (see @ref k_ilu0_factor).
@@ -180,8 +184,7 @@ KT, CONTIGUOUS, INTENT(in) :: fac(:) !< Factor values from @ref k_ilu0_factor [n
 KT, INTENT(inout) :: x(nr) !< Right-hand side on input, solution on output [nr]
 TYPE(native_ilu_sched), OPTIONAL, INTENT(in) :: sched !< Level schedules for threaded execution (optional, with `sfac`)
 KT, CONTIGUOUS, OPTIONAL, INTENT(in) :: sfac(:) !< Factor values reordered by @ref k_ilu0_sched_values [nnz] (optional)
-INTEGER(i4) :: i,j
-KT :: tmp
+INTEGER(i4) :: i
 IF(PRESENT(sched).AND.PRESENT(sfac))THEN
   IF(native_ilu_sched_active(sched,nr))THEN
     CALL ilu0_solve_sched(nr,sfac,x,sched)
@@ -190,21 +193,67 @@ IF(PRESENT(sched).AND.PRESENT(sfac))THEN
 END IF
 !---Forward substitution (unit lower triangle)
 DO i=1,nr
-  tmp=x(i)
-  DO j=kr(i),dloc(i)-1
-    tmp=tmp-fac(j)*x(lc(j))
-  END DO
-  x(i)=tmp
+  x(i)=ilu0_row_lower(dloc(i)-kr(i),fac(kr(i):dloc(i)-1),lc(kr(i):dloc(i)-1),x,x(i))
 END DO
 !---Backward substitution (upper triangle, inverted pivots on the diagonal)
 DO i=nr,1,-1
-  tmp=x(i)
-  DO j=dloc(i)+1,kr(i+1)-1
-    tmp=tmp-fac(j)*x(lc(j))
-  END DO
-  x(i)=fac(dloc(i))*tmp
+  x(i)=ilu0_row_upper(kr(i+1)-1-dloc(i),fac(dloc(i)+1:kr(i+1)-1),lc(dloc(i)+1:kr(i+1)-1),x,x(i), &
+    fac(dloc(i)))
 END DO
 END SUBROUTINE k_ilu0_solve
+!---------------------------------------------------------------------------------
+!> One row of the ILU(0) forward substitution, \f$ b - \sum_j v_j y_{k_j} \f$
+!!
+!! Used by the serial (@ref k_ilu0_solve) and the level-scheduled (@ref lsolve_rows)
+!! solves. It is never inlined, so both evaluate every row with the same machine code
+!! and their results are bitwise identical by construction, whatever the compiler's
+!! contraction of multiply-adds (FMA, eg. GCC's default `-ffp-contract=fast` on arm64)
+!! or vectorization choices would be in the two callers.
+!!
+!! @result Row value after the substitution
+!---------------------------------------------------------------------------------
+FUNCTION ilu0_row_lower(n,vals,idx,y,b) RESULT(tmp)
+#if defined( __GFORTRAN__ ) && ( __GNUC__ >= 12 )
+!GCC$ ATTRIBUTES NOINLINE :: ilu0_row_lower
+#endif
+!DIR$ ATTRIBUTES NOINLINE :: ilu0_row_lower
+INTEGER(i4), INTENT(in) :: n !< Number of entries of the row in the triangle
+KT, INTENT(in) :: vals(n) !< Factor values of the entries [n]
+INTEGER(i4), INTENT(in) :: idx(n) !< Location in `y` of the value multiplying each entry [n]
+KT, INTENT(in) :: y(*) !< Values of the finished rows
+KT, INTENT(in) :: b !< Right-hand side of the row
+KT :: tmp
+INTEGER(i4) :: j
+tmp=b
+DO j=1,n
+  tmp=tmp-vals(j)*y(idx(j))
+END DO
+END FUNCTION ilu0_row_lower
+!---------------------------------------------------------------------------------
+!> One row of the ILU(0) backward substitution, \f$ d (b - \sum_j v_j y_{k_j}) \f$
+!! with the inverted pivot \f$ d \f$ (see @ref ilu0_row_lower)
+!!
+!! @result Row value after the substitution
+!---------------------------------------------------------------------------------
+FUNCTION ilu0_row_upper(n,vals,idx,y,b,dinv) RESULT(tmp)
+#if defined( __GFORTRAN__ ) && ( __GNUC__ >= 12 )
+!GCC$ ATTRIBUTES NOINLINE :: ilu0_row_upper
+#endif
+!DIR$ ATTRIBUTES NOINLINE :: ilu0_row_upper
+INTEGER(i4), INTENT(in) :: n !< Number of entries of the row in the triangle, without the diagonal
+KT, INTENT(in) :: vals(n) !< Factor values of the entries [n]
+INTEGER(i4), INTENT(in) :: idx(n) !< Location in `y` of the value multiplying each entry [n]
+KT, INTENT(in) :: y(*) !< Values of the finished rows
+KT, INTENT(in) :: b !< Result of the forward substitution for the row
+KT, INTENT(in) :: dinv !< Inverted pivot of the row
+KT :: tmp
+INTEGER(i4) :: j
+tmp=b
+DO j=1,n
+  tmp=tmp-vals(j)*y(idx(j))
+END DO
+tmp=dinv*tmp
+END FUNCTION ilu0_row_upper
 !---------------------------------------------------------------------------------
 !> Reorder ILU(0) factors to follow level schedules, for the threaded solve
 !!
@@ -294,14 +343,9 @@ INTEGER(i4), INTENT(in) :: k2 !< Last position
 KT, CONTIGUOUS, INTENT(in) :: sfac(:) !< Reordered factor values [nnz]
 KT, CONTIGUOUS, INTENT(in) :: x(:) !< Right-hand side [nr]
 KT, CONTIGUOUS, INTENT(inout) :: yl(:) !< Result by forward-schedule position [nr]
-INTEGER(i4) :: j,k
-KT :: tmp
+INTEGER(i4) :: k
 DO k=k1,k2
-  tmp=x(perm(k))
-  DO j=kp(k),kp(k+1)-1
-    tmp=tmp-sfac(j)*yl(col(j))
-  END DO
-  yl(k)=tmp
+  yl(k)=ilu0_row_lower(kp(k+1)-kp(k),sfac(kp(k):kp(k+1)-1),col(kp(k):kp(k+1)-1),yl,x(perm(k)))
 END DO
 END SUBROUTINE lsolve_rows
 !---------------------------------------------------------------------------------
@@ -316,13 +360,9 @@ INTEGER(i4), INTENT(in) :: k2 !< Last position
 KT, CONTIGUOUS, INTENT(in) :: sfac(:) !< Reordered factor values [nnz]
 KT, CONTIGUOUS, INTENT(in) :: yl(:) !< Result of the forward sweep by forward-schedule position [nr]
 KT, CONTIGUOUS, INTENT(inout) :: yu(:) !< Result by backward-schedule position [nr]
-INTEGER(i4) :: j,k
-KT :: tmp
+INTEGER(i4) :: k
 DO k=k1,k2
-  tmp=yl(col(kp(k)))
-  DO j=kp(k)+1,kp(k+1)-1
-    tmp=tmp-sfac(j)*yu(col(j))
-  END DO
-  yu(k)=sfac(kp(k))*tmp
+  yu(k)=ilu0_row_upper(kp(k+1)-kp(k)-1,sfac(kp(k)+1:kp(k+1)-1),col(kp(k)+1:kp(k+1)-1),yu, &
+    yl(col(kp(k))),sfac(kp(k)))
 END DO
 END SUBROUTINE usolve_rows

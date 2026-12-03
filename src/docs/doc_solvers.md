@@ -114,7 +114,9 @@ near or below FP32 round-off (about 1.E-7) keeps entries that are round-off nois
 is best combined with moderate drop tolerances (eg. the default 1.E-3), where the preconditioner is far
 less accurate than FP32 anyway. Matrix entries smaller than about 1.E-38 times the largest one
 underflow to zero in FP32, which can turn a small pivot into a replaced zero pivot (`fill_tol`). The
-threaded solve gives bitwise identical results to the serial one in both precisions; it is used when
+threaded solve gives bitwise identical results to the serial one in both precisions (by construction:
+both compute each row with the same routine, so compiler choices such as fused multiply-adds cannot
+differ between them); it is used when
 more than one thread is available, the solver is not applied inside a parallel region (eg. Block
 Jacobi with several blocks per task), and the level structure of the matrix makes it worthwhile.
 
