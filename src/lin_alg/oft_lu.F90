@@ -166,6 +166,19 @@ TYPE :: superlu_ilu_struc
   INTEGER(c_int), ALLOCATABLE, DIMENSION(:) :: lc !< Column indices (0-based indices) [nnz]
 END TYPE superlu_ilu_struc
 !------------------------------------------------------------------------------
+!> MKL ILU(0) solver information ("mkl" package of @ref oft_ilusolver)
+!!
+!! The factors are held by the MKL interface (`oft_mkl_ilu_c`), together with private
+!! copies of the matrix structure. As for @ref superlu_ilu_struc, the factor handle
+!! cannot be copied: it is only used and freed by the structure that created it
+!! (identified by its address in `owner`), and a copy factors anew on its next
+!! application instead.
+!------------------------------------------------------------------------------
+TYPE :: mkl_ilu_struc
+  TYPE(C_PTR) :: f_factors = C_NULL_PTR !< MKL ILU(0) factor handle
+  TYPE(C_PTR) :: owner = C_NULL_PTR !< Address of the structure that created `f_factors`
+END TYPE mkl_ilu_struc
+!------------------------------------------------------------------------------
 !> STRUMPACK solver information
 !!
 !! Numerical options left at their default values (`-1`) use the STRUMPACK defaults.
@@ -406,7 +419,7 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_ilusolver
   TYPE(superlu_ilu_struc) :: superlu_ilu !< SuperLU ILUTP solver information
 #endif
 #ifdef HAVE_MKL
-  TYPE(pardiso_struc) :: pardiso_struct !< MKL/PARDISO solver information
+  TYPE(mkl_ilu_struc) :: mkl_ilu !< MKL ILU(0) solver information
 #endif
   !> Submatrix of locally-owned rows/columns, factored in place of the full local matrix
   !! when it contains redundant rows from periodicity (see @ref lu_use_slice)
@@ -749,8 +762,9 @@ INTERFACE
   SUBROUTINE oft_mkl_ilu(iopt,n,nnz,values,colind, &
     rowptr,b,f_factors,info) BIND(C,NAME="oft_mkl_ilu_c")
   IMPORT c_int, c_double, c_ptr
-  INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> performs iLU0 decomposition for the
-  !! first time, 2 -> performs triangular solve, 3 -> free all the storage in the end)
+  INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> performs iLU0 decomposition,
+  !! reallocating the factor storage if the size changed, 2 -> performs triangular solve,
+  !! 3 -> free all the storage in the end)
   INTEGER(c_int), VALUE, INTENT(in) :: n !< Number of rows
   INTEGER(c_int), VALUE, INTENT(in) :: nnz !< Number of non-zeros
   REAL(c_double), DIMENSION(nnz), INTENT(in) :: values !< Matrix values in CRS format [nnz]
@@ -758,7 +772,9 @@ INTERFACE
   INTEGER(c_int), DIMENSION(n+1), INTENT(in) :: rowptr !< Row pointer into colind [n+1]
   REAL(c_double), DIMENSION(n), INTENT(inout) :: b !< Right hand side -> overwritten with solution [n]
   TYPE(c_ptr), INTENT(inout) :: f_factors !< Pointer to MKL internal data storage
-  INTEGER(c_int), INTENT(inout) :: info !< Pointer to MKL internal data storage
+  !> Return status (0 -> success; < 0 -> error from `dcsrilu0` or of the call;
+  !! > 1000 -> Sparse BLAS error, 1000 plus its `sparse_status_t`)
+  INTEGER(c_int), INTENT(inout) :: info
   END SUBROUTINE oft_mkl_ilu
 #endif
 END INTERFACE
@@ -2737,6 +2753,16 @@ IF(.NOT.self%initialized)THEN
   END SELECT
   self%initialized=.TRUE.
 END IF
+#ifdef HAVE_MKL
+IF(TRIM(self%package)=='mkl')THEN
+  !---Factors created by another solver (this one is a copy): factor anew
+  IF(.NOT.ilu_mkl_owned(self%mkl_ilu))THEN
+    self%mkl_ilu%f_factors=C_NULL_PTR
+    self%mkl_ilu%owner=C_NULL_PTR
+    self%refactor=.TRUE.
+  END IF
+END IF
+#endif
 #ifdef HAVE_SUPERLU
 IF(TRIM(self%package)=='super')THEN
   !---Factors created by another solver (this one is a copy): factor anew
@@ -2848,9 +2874,11 @@ IF(self%refactor)THEN
     CASE("mkl")
 #ifdef HAVE_MKL
       ALLOCATE(vtmp(A_native%nr)) ! RHS argument (not used by the factorization)
+      ierr=0
       CALL oft_mkl_ilu(1,A_native%nr,A_native%nnz,mat_vals,A_native%lc, &
-        A_native%kr,vtmp,self%pardiso_struct%f_factors,ierr)
+        A_native%kr,vtmp,self%mkl_ilu%f_factors,ierr)
       DEALLOCATE(vtmp)
+      CALL ilu_mkl_claim(self%mkl_ilu)
       IF(ierr/=0)THEN
         WRITE(msg,'(A,I0,A)')'Factorization failed (MKL error ',ierr,')'
         CALL oft_abort(msg,'ilusolver_apply',__FILE__)
@@ -2921,6 +2949,7 @@ REAL(r8), INTENT(inout) :: x(A_native%nr,nrhs) !< Input: RHS, Output: Solution
 INTEGER(i4) :: i,j,ierr
 REAL(r8) :: b_scale,sol_scale
 REAL(r4), ALLOCATABLE, DIMENSION(:) :: x_r4
+CHARACTER(LEN=OFT_ERROR_SLEN) :: msg
 SELECT CASE(TRIM(self%package))
   CASE("native")
     IF(self%factor_single)THEN
@@ -2970,9 +2999,13 @@ SELECT CASE(TRIM(self%package))
   CASE("mkl")
 #ifdef HAVE_MKL
     DO i=1,nrhs
+      ierr=0
       CALL oft_mkl_ilu(2,A_native%nr,A_native%nnz,A_native%M,A_native%lc, &
-        A_native%kr,x(:,i),self%pardiso_struct%f_factors,ierr)
-      IF(ierr/=0)CALL oft_abort('Solve failed (MKL)','ilusolver_solve',__FILE__)
+        A_native%kr,x(:,i),self%mkl_ilu%f_factors,ierr)
+      IF(ierr/=0)THEN
+        WRITE(msg,'(A,I0,A)')'Solve failed (MKL error ',ierr,')'
+        CALL oft_abort(msg,'ilusolver_solve',__FILE__)
+      END IF
     END DO
 #endif
   CASE("super")
@@ -3107,13 +3140,39 @@ END SUBROUTINE ilu_native_free
 !------------------------------------------------------------------------------
 SUBROUTINE ilusolver_mkl_free(self)
 CLASS(oft_ilusolver), INTENT(inout) :: self
-INTEGER(i4) :: ierr,ivals(1)
+INTEGER(i4) :: ierr,ivals(2)
 REAL(r8) :: rvals(1)
-IF(.NOT.c_associated(self%pardiso_struct%f_factors))RETURN
-ivals=0; rvals=0.d0
-CALL oft_mkl_ilu(3,1,1,rvals,ivals,ivals,rvals,self%pardiso_struct%f_factors,ierr)
-self%pardiso_struct%f_factors=C_NULL_PTR
+!---Factors of another solver (this one is a copy) are only dropped
+IF(c_associated(self%mkl_ilu%f_factors).AND.ilu_mkl_owned(self%mkl_ilu))THEN
+  ivals=0; rvals=0.d0; ierr=0
+  CALL oft_mkl_ilu(3,1,1,rvals,ivals,ivals,rvals,self%mkl_ilu%f_factors,ierr)
+END IF
+self%mkl_ilu%f_factors=C_NULL_PTR
+self%mkl_ilu%owner=C_NULL_PTR
 END SUBROUTINE ilusolver_mkl_free
+!------------------------------------------------------------------------------
+!> Are the MKL ILU(0) factors of a structure owned by it (see @ref mkl_ilu_struc)?
+!!
+!! @result Factors owned (or none)?
+!------------------------------------------------------------------------------
+FUNCTION ilu_mkl_owned(mstruct) RESULT(owned)
+TYPE(mkl_ilu_struc), TARGET, INTENT(in) :: mstruct !< MKL ILU(0) information
+LOGICAL :: owned
+owned=.TRUE.
+IF(.NOT.c_associated(mstruct%f_factors))RETURN
+owned=c_associated(mstruct%owner,C_LOC(mstruct))
+END FUNCTION ilu_mkl_owned
+!------------------------------------------------------------------------------
+!> Record a structure as the owner of its MKL ILU(0) factors (if any)
+!------------------------------------------------------------------------------
+SUBROUTINE ilu_mkl_claim(mstruct)
+TYPE(mkl_ilu_struc), TARGET, INTENT(inout) :: mstruct !< MKL ILU(0) information
+IF(c_associated(mstruct%f_factors))THEN
+  mstruct%owner=C_LOC(mstruct)
+ELSE
+  mstruct%owner=C_NULL_PTR
+END IF
+END SUBROUTINE ilu_mkl_claim
 #endif
 #ifdef HAVE_SUPERLU
 !------------------------------------------------------------------------------
