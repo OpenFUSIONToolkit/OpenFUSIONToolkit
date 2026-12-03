@@ -128,7 +128,8 @@ iterations than ILU(0) on the larger cases). The MILU variants needed more itera
 ILU on these operators. ILUTP therefore pays off when a factorization is reused for many solves, or
 when ILU(0) converges slowly or not at all. The `native` options (`pivot_tol`, `diag_shift`,
 `threaded`) do not apply to `mkl` or `super`, and the `super` options do not apply to the ILU(0)
-packages.
+packages. As the default package is `mkl` in builds with MKL, give `<package>native</package>`
+explicitly when relying on the `native` options or on single precision.
 
 \warning The native solver only supports local solves: as a sub-solver to Block Jacobi or Additive
 Schwarz, or directly in serial runs. Applied directly to a system distributed across MPI tasks it aborts,

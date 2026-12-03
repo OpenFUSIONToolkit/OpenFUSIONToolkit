@@ -33,9 +33,9 @@ oft_in_template = """
 /
 """
 
-# ILU packages run on the operator tests: native ILU(0) and SuperLU ILUTP (skipped by the
-# test program when OFT is built without SuperLU)
-ILU_packages = ('native', 'super')
+# ILU packages run on the operator tests: native ILU(0), SuperLU ILUTP and MKL ILU(0) (the last two
+# skipped by the test program when OFT is built without SuperLU or MKL)
+ILU_packages = ('native', 'super', 'mkl')
 
 def write_input(nprocs, case_id, order=2, package='native'):
     # Distributed runs decompose the base mesh and refine once more
@@ -205,6 +205,16 @@ def test_ilu_superlu_fp32():
     copies of a factored solver factor anew and are deleted independently. Skipped without the
     single-precision SuperLU routines.'''
     assert run_ilu(1, 9) is not None
+
+@pytest.mark.coverage
+def test_ilu_mkl():
+    '''MKL ILU(0) ("mkl" package) on matrices built directly, with the package-independent checks of
+    test_ilu_local: one application solves banded systems with no dropped fill to round-off,
+    refactoring after value changes and after switching to matrices with a different pattern or size
+    (the factor storage and its copy of the structure are rebuilt), copies of a factored solver
+    factor anew instead of sharing the MKL factors (deleting the original leaves the copy usable),
+    and matrices without a pattern. Skipped without MKL.'''
+    assert run_ilu(1, 10) is not None
 
 def test_ilu_compare():
     '''Comparison harness for native ILU(0) and SuperLU ILUTP at drop tolerances 1E-2, 1E-3 and 1E-4

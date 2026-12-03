@@ -51,9 +51,14 @@
 !!   changes (bitwise equal to a new factorization) and pattern changes, several right
 !!   hand sides of very different scales, zero pivot replacement, switching precision
 !!   after deletion, copies and repeated deletion.
+!! - 10: The package-independent checks of case 1 (exact solve of banded matrices,
+!!   refactoring after value, pattern and size changes, copies of a factored solver and
+!!   matrices without a pattern) with MKL ILU(0) ("mkl").
 !!
 !! Cases 7 and 8, and case 2 or 3 with `ilu_pkg='super'`, print `SKIP TEST` without SuperLU,
-!! and case 9 without the single-precision SuperLU routines.
+!! and case 9 without the single-precision SuperLU routines. Case 10, and case 2 or 3 with
+!! `ilu_pkg='mkl'`, print `SKIP TEST` without MKL. All other checks use the "native" package,
+!! whatever the default package of the build.
 !!
 !! @ingroup testing
 !------------------------------------------------------------------------------
@@ -82,6 +87,7 @@ INTEGER(i4) :: case_id = 1
 INTEGER(i4) :: order = 2
 INTEGER(i4) :: its(2) = -1
 CHARACTER(LEN=7) :: ilu_pkg = 'native'
+CHARACTER(LEN=7) :: local_pkg = 'native' ! ILU package of the package-independent local checks
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
 TYPE(oft_lag_zerob), TARGET :: lag_zerob
@@ -105,6 +111,12 @@ IF((case_id==7).OR.(case_id==8).OR.(case_id==9).OR.(TRIM(ilu_pkg)=='super'))THEN
 END IF
 #elif !defined( HAVE_SUPERLU_SINGLE )
 IF(case_id==9)THEN
+  WRITE(*,*)'SKIP TEST'
+  CALL oft_finalize
+END IF
+#endif
+#if !defined( HAVE_MKL )
+IF((case_id==10).OR.(TRIM(ilu_pkg)=='mkl'))THEN
   WRITE(*,*)'SKIP TEST'
   CALL oft_finalize
 END IF
@@ -156,6 +168,12 @@ SELECT CASE(case_id)
     CALL test_super_fp32_refactor()
     CALL test_super_fp32_nrhs()
     CALL test_super_fp32_copy()
+  CASE(10)
+    local_pkg='mkl'
+    CALL test_exact()
+    CALL test_refactor()
+    CALL test_copy()
+    CALL test_no_pattern()
   CASE DEFAULT
     CALL oft_abort('Unknown test case','main',__FILE__)
 END SELECT
@@ -293,6 +311,7 @@ TYPE(oft_native_matrix), POINTER :: A
 TYPE(oft_native_vector), POINTER :: u,g
 TYPE(oft_ilusolver) :: ilu
 INTEGER(i4) :: bw
+ilu%package=local_pkg
 DO bw=1,2
   A=>make_banded(40,bw,1.d0)
   u=>make_vec(40); g=>make_vec(40)
@@ -315,6 +334,7 @@ SUBROUTINE test_refactor()
 TYPE(oft_native_matrix), POINTER :: A1,A2,A3
 TYPE(oft_native_vector), POINTER :: u,g
 TYPE(oft_ilusolver) :: ilu
+ilu%package=local_pkg
 !---Tridiagonal, 30 rows
 A1=>make_banded(30,1,1.d0)
 u=>make_vec(30); g=>make_vec(30)
@@ -375,6 +395,7 @@ DO k=1,3
   A=>make_matrix(2,[1,3,5],[1,2,1,2],[1.d0,1.d0,1.d0,1.d0+eps])
   u=>make_vec(2); g=>make_vec(2)
   g%v=[1.d0,0.d0]
+  ilu%package='native'
   ilu%A=>A
   ilu%pivot_tol=1.d-8
   CALL ilu%apply(u,g)
@@ -411,6 +432,7 @@ DO i=1,As%nr
 END DO
 u=>make_vec(40); g=>make_vec(40)
 CALL fill_rhs(g)
+ilu%package='native'
 ilu%A=>A
 ilu%diag_shift=alpha
 CALL ilu%apply(u,g)
@@ -428,6 +450,10 @@ A=>make_banded(40,1,1.d0)
 u=>make_vec(40); g=>make_vec(40)
 CALL fill_rhs(g)
 ALLOCATE(oft_ilusolver::ilu)
+SELECT TYPE(ilu)
+  CLASS IS(oft_ilusolver)
+    ilu%package=local_pkg
+END SELECT
 ilu%A=>A
 CALL ilu%apply(u,g)
 ALLOCATE(ilu_copy, source=ilu)
@@ -450,6 +476,7 @@ A=>make_banded(40,2,1.d0,no_pattern=.TRUE.)
 CALL check('Matrix without pattern',.NOT.ASSOCIATED(A%pattern))
 u=>make_vec(40); g=>make_vec(40)
 CALL fill_rhs(g)
+ilu%package=local_pkg
 ilu%A=>A
 CALL ilu%apply(u,g)
 CALL check('ILU(0) exact for matrix without pattern',rel_resid(A,u%v,g%v)<1.d-13)
@@ -654,6 +681,7 @@ A1=>make_banded(40,1,1.d-20)
 A2=>make_banded(60,2,1.d20)
 u=>make_vec(40); g=>make_vec(40)
 CALL fill_rhs(g)
+ilu%package='native'
 ilu%single_prec=.TRUE.
 ilu%A=>A1
 CALL ilu%apply(u,g)
@@ -741,6 +769,7 @@ CALL ML_oft_lagrange%vec_create(g)
 CALL oft_lag_getlop(ML_oft_lagrange%current_level,lop,'zerob')
 IF(.NOT.native_matrix_cast(A_native,lop))CALL oft_abort('Native matrix required','test_timing',__FILE__)
 CALL g%set(1.d0)
+ilu%package='native'
 ilu%A=>lop
 CALL timer%tick
 CALL ilu%apply(u,g)
@@ -1103,6 +1132,8 @@ NULLIFY(v1)
 CALL g%get_local(v1)
 v1=b
 CALL g%restore_local(v1)
+ilu1%package='native'
+ilu2%package='native'
 ilu1%A=>lop
 ilu2%A=>lop
 ilu2%threaded=.FALSE.
@@ -1212,6 +1243,7 @@ TYPE(oft_schwarz_precond), TARGET :: sw
 TYPE(oft_ilusolver), TARGET :: sub
 TYPE(oft_timer) :: timer
 INTEGER(i4) :: i
+sub%package='native'
 sub%threaded=threaded
 sw%overlap=1
 sw%pre=>sub
