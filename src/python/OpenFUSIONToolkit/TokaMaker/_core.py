@@ -228,6 +228,8 @@ class tokamaker_settings:
         self.maxits = 40
         ## Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$)
         self.mode = 1
+        ## Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta with steps limited at cell boundaries)
+        self.trace_type = 3
         ## Under-relaxation factor for NL fixed-point iteration
         self.urf = 0.2
         ## Convergence tolerance for NL solver
@@ -259,6 +261,8 @@ class tokamaker_settings:
             raise ValueError("Both `ffp_target_weight` and `pp_target_weight` must be negative (hard constraint) or positive (soft constraint)")
         if (self.ffp_target_weight <= 0.0) and (self.opoint_target_weight > 0.0):
             raise ValueError("If `opoint_target_weight` is positive, both `ffp_target_weight` and `pp_target_weight` must be positive as well (soft constraint)")
+        if self.trace_type not in (1, 3):
+            raise ValueError("`trace_type` must be 1 (LSODE) or 3 (Runge-Kutta)")
         c_struct_instance = tokamaker_settings_cstruct()
         c_struct_instance.pm = self.pm
         c_struct_instance.free_boundary = self.free_boundary
@@ -267,6 +271,7 @@ class tokamaker_settings:
         c_struct_instance.mirror_mode = self.mirror_mode
         c_struct_instance.maxits = self.maxits
         c_struct_instance.mode = self.mode
+        c_struct_instance.trace_type = self.trace_type
         c_struct_instance.urf = self.urf
         c_struct_instance.nl_tol = self.nl_tol
         c_struct_instance.rmin = self.rmin
@@ -1180,7 +1185,7 @@ class TokaMaker():
         in [Jackson et al.](https://dx.doi.org/10.1088/0029-5515/48/12/125002)
 
         @param lcfs_pad Padding at LCFS for boundary calculations (default: 1.0 for limited; 0.99 for diverted)
-        @param li_normalization Form of normalized \f$ l_i \f$ ('std', 'ITER')
+        @param li_normalization Form of normalized \f$ l_i \f$ returned as `l_i` ('std', 'ITER'); both forms are also returned as `l_i_std` and `l_i_iter`
         @param geom_type Method for computing geometric major/minor radius ('max': Use LCFS extrema, 'mid': Use axis plane extrema)
         @param beta_Ip Override \f$ I_p \f$ used for beta calculations
         @result Dictionary of equilibrium parameters
@@ -1193,7 +1198,7 @@ class TokaMaker():
         r'''! Print information (Ip, q, etc.) about current G-S equilbirium
 
         @param lcfs_pad Padding at LCFS for boundary calculations (default: 1.0 for limited; 0.99 for diverted)
-        @param li_normalization Form of normalized \f$ l_i \f$ ('std', 'ITER')
+        @param li_normalization Form of normalized \f$ l_i \f$ to print ('std', 'ITER', or 'all' for both)
         @param geom_type Method for computing geometric major/minor radius ('max': Use LCFS extrema, 'mid': Use axis plane extrema)
         @param beta_Ip Override \f$ I_p \f$ used for beta calculations
         '''
@@ -2544,6 +2549,10 @@ class TokaMaker():
         @param coil_currents Coil currents at the end of the timestep (if `None`, current coil currents are used)
         @param coil_voltages Coil voltages to apply over the timestep (if `None`, zero voltages are assumed)
         @result new time, new dt, # of NL iterations, # of linear iterations, # of retries
+
+        @note If every attempt fails, # of retries is negative (-4), but the returned time is still advanced (by the
+        last reduced timestep, `dt/16`) even though the solution is not advanced. Check that # of retries is
+        non-negative after each step.
         '''
         dt = c_double(dt)
         time = c_double(time)
@@ -2615,7 +2624,7 @@ class TokaMaker():
           below q_s (``saw_rule``); the Ip-neutral current that does this is added to ``jphi_saw``
         @param saw_dq, saw_tol, saw_relax, saw_ramp, saw_rule See ``set_boot_ops()``
 
-        @result Dictionary with 1-D numpy array values (A/m² unless noted). All current densities, inputs
+        @result Dictionary with 1-D numpy array values (A/m^2 unless noted). All current densities, inputs
           included, are TokaMaker \f$j_\phi = \langle j_\phi \rangle = \langle R \rangle P' + \langle 1/R \rangle FF'/\mu_0\f$
           (see doc_tokamaker_current_conventions):
           - ``'psi_n'`` Normalised poloidal flux grid (0 = axis, 1 = LCFS) of the ``ffp_prof['x']`` nodes
@@ -2624,7 +2633,7 @@ class TokaMaker():
           - ``'jphi_bs_raw'`` Field-aligned bootstrap current density from the Redl PoP 2021 formula,
             \f$\langle j_{BS} \cdot B \rangle F \langle 1/R \rangle/\langle B^2 \rangle\f$ [A/m^2]
           - ``'jphi_pd_raw'`` Pressure-driven (diamagnetic + Pfirsch-Schlueter) current density,
-            \f$P'(\langle R \rangle - F^2 \langle 1/R \rangle/\langle B^2 \rangle)\f$ [A/m²]
+            \f$P'(\langle R \rangle - F^2 \langle 1/R \rangle/\langle B^2 \rangle)\f$ [A/m^2]
           - ``'jphi_total'`` Total toroidal current density = jphi_ind + jphi_bs + jphi_pd + jphi_saw + jphi_fixed [A/m^2]
           - ``'jphi_bs'`` ``'jphi_bs_raw'``, (optionally) edge-isolated, scaled by ``scale_jbs`` and (optionally) tapered [A/m^2]
           - ``'jphi_pd'`` ``'jphi_pd_raw'``, (optionally) tapered; not isolated or scaled by ``scale_jbs`` [A/m^2]
@@ -2680,7 +2689,7 @@ class TokaMaker():
         for _prof, _name in ((te_prof, 'te_prof'), (ti_prof, 'ti_prof')):
             if numpy.max(_prof['y']) > 500.0:
                 warn(
-                    f"{_name}: maximum value ({numpy.max(_prof['y']):.1f}) exceeds 500 — "
+                    f"{_name}: maximum value ({numpy.max(_prof['y']):.1f}) exceeds 500 -- "
                     "assuming input is in eV and converting to keV.",
                     UserWarning, stacklevel=2,
                 )
@@ -3265,7 +3274,7 @@ class TokaMaker_equilibrium():
         @param diagnose_bs Print alpha/Ip scalars, bootstrap current stats, and full profile tables each NL iteration. (Internal default: False)
         @param taper_edge_jphi Smoothly taper all current components (jphi_ind, _bs, _pd, _fixed, _saw) to zero at the LCFS. (Internal default: False)
         @param taper_edge_psi0 psi_N (standard: 0=axis, 1=LCFS) where the taper begins. (Internal default: 0.999)
-        @param taper_edge_shape Taper shape: 1=cos²/Hann, 2=quintic smoothstep, 3=cubic power. (Internal default: 2)
+        @param taper_edge_shape Taper shape: 1=cos^2/Hann, 2=quintic smoothstep, 3=cubic power. (Internal default: 2)
         @param saw_q_s Sawtooth reset q floor; 0 = off. (Internal default: 0)
         @param saw_dq Reset regions end where the base q crosses saw_q_s + saw_dq. (Internal default: 0.03)
         @param saw_tol Threshold on relative change in jphi_saw to freeze it. (Internal default: 1e-4)
@@ -3301,9 +3310,9 @@ class TokaMaker_equilibrium():
 
         @result Dictionary of 1-D numpy arrays, keys `_BOOT_PROF_NAMES` (those available), or `None`
           if no profiles have been computed. `'psi_n'` is in standard convention (0 = axis, 1 = LCFS).
-          Current densities are TokaMaker \f$j_\phi = \langle j_\phi \rangle\f$ in A/m² (see
+          Current densities are TokaMaker \f$j_\phi = \langle j_\phi \rangle\f$ in A/m^2 (see
           doc_tokamaker_current_conventions); `'jdotB_bs_raw'` is the Redl
-          \f$\langle j_{BS} \cdot B \rangle\f$ [T A/m²] behind `'jphi_bs_raw'`. `_raw`: from the last
+          \f$\langle j_{BS} \cdot B \rangle\f$ [T A/m^2] behind `'jphi_bs_raw'`. `_raw`: from the last
           bootstrap evaluation, before scaling, isolation and taper; no suffix: as added into `'jphi_total'`.
           It also holds the sawtooth scalars `'saw_rho_m'`, `'saw_rho_out'`, `'saw_n_dips'` (zero without a reset).
         '''
@@ -3694,7 +3703,7 @@ class TokaMaker_equilibrium():
         in [Jackson et al.](https://dx.doi.org/10.1088/0029-5515/48/12/125002)
 
         @param lcfs_pad Padding at LCFS for boundary calculations (default: 1.0 for limited; 0.99 for diverted)
-        @param li_normalization Form of normalized \f$ l_i \f$ ('std', 'ITER')
+        @param li_normalization Form of normalized \f$ l_i \f$ returned as `l_i` ('std', 'ITER'); both forms are also returned as `l_i_std` and `l_i_iter`
         @param geom_type Method for computing geometric major/minor radius ('max': Use LCFS extrema, 'mid': Use axis plane extrema)
         @param beta_Ip Override \f$ I_p \f$ used for beta calculations
         @result Dictionary of equilibrium parameters
@@ -3742,11 +3751,12 @@ class TokaMaker_equilibrium():
                         zbounds[0,:] = x_points[-(i+1),:]
                         break
         # Compute normalized inductance
-        if li_normalization.lower() == 'std':
-            li = (Bp_vol/vol)/numpy.power(mu0*Ip/dl,2)
-        elif li_normalization.lower() == 'iter':
-            li = 2.0*Bp_vol/(numpy.power(mu0*Ip,2)*self.o_point[0])
-        else:
+        li = {
+            'std': (Bp_vol/vol)/numpy.power(mu0*Ip/dl,2),
+            'iter': 2.0*Bp_vol/(numpy.power(mu0*Ip,2)*self.o_point[0])
+        }
+        li_norm = li_normalization.lower()
+        if li_norm not in li:
             raise ValueError('Invalid "li_normalization"')
         # Compute geometric major/minor radius
         if geom_type == 'mid':
@@ -3782,7 +3792,9 @@ class TokaMaker_equilibrium():
             'beta_pol': 100.0*(2.0*pvol*mu0/vol)/numpy.power(Ip*mu0/dl,2),
             'dflux': dflux,
             'tflux': tflux,
-            'l_i': li
+            'l_i': li[li_norm],
+            'l_i_std': li['std'],
+            'l_i_iter': li['iter']
         }
         if abs(self._F0) > 0.0:
             F0_abs = abs(self._F0)
@@ -3794,11 +3806,15 @@ class TokaMaker_equilibrium():
         r'''! Print information (Ip, q, etc.) about current G-S equilbirium
 
         @param lcfs_pad Padding at LCFS for boundary calculations (default: 1.0 for limited; 0.99 for diverted)
-        @param li_normalization Form of normalized \f$ l_i \f$ ('std', 'ITER')
+        @param li_normalization Form of normalized \f$ l_i \f$ to print ('std', 'ITER', or 'all' for both)
         @param geom_type Method for computing geometric major/minor radius ('max': Use LCFS extrema, 'mid': Use axis plane extrema)
         @param beta_Ip Override \f$ I_p \f$ used for beta calculations
         '''
-        eq_stats = self.get_stats(lcfs_pad=lcfs_pad,axis_pad=axis_pad,li_normalization=li_normalization,geom_type=geom_type,beta_Ip=beta_Ip)
+        li_norm = li_normalization.lower()
+        stats_norm = li_normalization
+        if li_norm == 'all':
+            stats_norm = 'std'
+        eq_stats = self.get_stats(lcfs_pad=lcfs_pad,axis_pad=axis_pad,li_normalization=stats_norm,geom_type=geom_type,beta_Ip=beta_Ip)
         print("Equilibrium Statistics:")
         if self.diverted:
             print("  Topology                =   Diverted")
@@ -3826,7 +3842,13 @@ class TokaMaker_equilibrium():
         print("  <Beta_n>   [%]          =   {0:7.4F}".format(eq_stats['beta_n'])) if 'beta_n' in eq_stats else None
         print("  Diamagnetic flux [Wb]   =   {0:11.4E}".format(eq_stats['dflux'])) if 'dflux' in eq_stats else None
         print("  Toroidal flux [Wb]      =   {0:11.4E}".format(eq_stats['tflux'])) if 'tflux' in eq_stats else None
-        print("  l_i                     =   {0:7.4F}".format(eq_stats['l_i'])) if 'l_i' in eq_stats else None
+        if 'l_i' in eq_stats:
+            if li_norm == 'all':
+                li_keys = [key for key in eq_stats if key.startswith('l_i_')]
+            else:
+                li_keys = ['l_i_'+li_norm]
+            for key in li_keys:
+                print("  {0:24}=   {1:7.4F}".format(key,eq_stats[key]))
 
     def calc_loopvoltage(self):
         r'''! Get plasma loop voltage
@@ -3853,12 +3875,12 @@ class TokaMaker_equilibrium():
         @param npsi Number of points for uniform sampling (ignored if `psi` is not None)
         @param return_eps If True, append the local inverse aspect ratio array to the return tuple
         @result Tuple `(psi, fc, r_avgs, modb_avgs)`, or `(psi, fc, r_avgs, modb_avgs, eps)` when `return_eps=True`
-          - `psi` [npsi] — normalised poloidal flux \f$\hat{\psi}\f$ of each sample
-          - `fc` [npsi] — circulating-particle fraction \f$f_c\f$ (Sauter 1999)
-          - `r_avgs` dict — flux-surface averaged values \f${<R>,<1/R>,<a>}\f$ where a is minor radius
-          - `modb_avgs` [2, npsi] — flux-surface-averaged magnetic field values:
+          - `psi` [npsi] -- normalised poloidal flux \f$\hat{\psi}\f$ of each sample
+          - `fc` [npsi] -- circulating-particle fraction \f$f_c\f$ (Sauter 1999)
+          - `r_avgs` dict -- flux-surface averaged values \f${<R>,<1/R>,<a>}\f$ where a is minor radius
+          - `modb_avgs` [2, npsi] -- flux-surface-averaged magnetic field values:
             row 0: \f$\langle |B| \rangle\f$, row 1: \f$\langle |B|^2 \rangle\f$
-          - `eps` [npsi] *(only when `return_eps=True`)* — local inverse aspect ratio
+          - `eps` [npsi] *(only when `return_eps=True`)* -- local inverse aspect ratio
             \f$\varepsilon = (R_{\max} - R_{\min}) / (R_{\max} + R_{\min})\f$ (Redl 2021 \f$r/R_0\f$, with the
             surface's major radius \f$R_0 = (R_{\max} + R_{\min})/2\f$, as OMFIT and FUSE), where
             \f$R_{\max}\f$ and \f$R_{\min}\f$ are the maximum and minimum major radius of the surface

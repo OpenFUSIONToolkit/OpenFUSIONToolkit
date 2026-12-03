@@ -55,7 +55,8 @@ INTEGER(i4) :: minlev = 1
 REAL(r8) :: delta = 1.d-4
 REAL(r8) :: v_alf = 1.d4
 LOGICAL :: linear = .FALSE.
-NAMELIST/test_alfven_options/order,minlev,delta,linear
+REAL(r8) :: escale = -1.d0
+NAMELIST/test_alfven_options/order,minlev,delta,linear,escale
 !------------------------------------------------------------------------------
 ! Initialize enviroment
 !------------------------------------------------------------------------------
@@ -137,7 +138,7 @@ IF(linear)THEN
   CALL xmhd_ML_lagrange%vec_create(dden)
   CALL xmhd_ML_lagrange%vec_create(dtemp)
   CALL den%set(1.d19)
-  CALL temp%set(1.d1)
+  CALL temp%set(0.5d0)
   equil_fields%B=>b
   equil_fields%V=>vel
   equil_fields%Ne=>den
@@ -146,7 +147,11 @@ IF(linear)THEN
   pert_fields%V=>dvel
   pert_fields%Ne=>dden
   pert_fields%Ti=>dtemp
-  CALL xmhd_lin_run(equil_fields,pert_fields)
+  IF(escale>0.d0)THEN
+    CALL xmhd_lin_run(equil_fields,pert_fields,escale=escale)
+  ELSE
+    CALL xmhd_lin_run(equil_fields,pert_fields)
+  END IF
   CALL den%delete
   CALL dden%delete
   CALL temp%delete
@@ -162,7 +167,7 @@ ELSE
   CALL xmhd_ML_lagrange%vec_create(den)
   CALL xmhd_ML_lagrange%vec_create(temp)
   CALL den%set(1.d19)
-  CALL temp%set(1.d1)
+  CALL temp%set(0.5d0)
   equil_fields%B=>b
   equil_fields%V=>vel
   equil_fields%Ne=>den
