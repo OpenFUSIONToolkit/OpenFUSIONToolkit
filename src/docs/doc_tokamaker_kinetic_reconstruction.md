@@ -547,12 +547,15 @@ No uncertainty is ever assumed; `meta["uncertainty_source"]` records the one use
   file (`kfiles=[...]` or `d3d.add_kfile`; the one at `t`, else the only one, else name it with `ip_kfile=`), or
   `ip_sigma=<value in A>` states it.
 - **The E-coils**: the stored arrays do not say what the EFIT run did with the measured E-coil currents (EFIT's
-  `IECURR` is a namelist option). By default each coil's role follows its stored weight (`"fitted"` above 0, else
-  `"free"`). `slice_tables(..., e_coil_role=...)` states one role for every E-coil (`d3d.E_COIL_ROLES`): `"held"`
-  (currents held at the measured values, as `IECURR = 1`), `"fitted"` or `"free"` (no constraint in the solve,
-  scored as a cross-check). Fitted and free E-coils need an uncertainty: the stored one, or
-  `e_coil_sigma='kfile'` (EFIT's bit rule `max(SERROR |I|, VBIT BITEC)` with the k-file of `ip_sigma='kfile'`) or a
-  value in A. The table records the role (`meta["e_coil_role"]`) and every coil that is not scored
+  `IECURR` is a namelist option). By default every E-coil is `"fitted"` (`d3d.E_COIL_ROLE_DEFAULT`): its current
+  is a scored measurement row with its uncertainty, fitted like the F-coils. `slice_tables(..., e_coil_role=...)`
+  states another role for every E-coil (`d3d.E_COIL_ROLES`): `"held"` (currents held at the measured values, as
+  `IECURR = 1`) or `"free"` (no constraint in the solve, scored as a cross-check). Fitted and free E-coils need an
+  uncertainty: the stored one, or `e_coil_sigma='kfile'` (EFIT's bit rule `max(SERROR |I|, VBIT BITEC)` with the
+  k-file of `ip_sigma='kfile'`) or a value in A; when the arrays hold none and none is stated, the call is refused
+  and names these arguments (no uncertainty is assumed and no other role is taken). `"held"` is the right choice
+  for a comparison with an EFIT run that held its E-coil currents. The table records the role
+  (`meta["e_coil_role"]`, `stated` False for the default) and every coil that is not scored
   (`meta["not_scored"]`). A k-file states `IECURR` itself.
 - **A rule-based model on the run's k-file**: fetch the k-file at `t` (`kfiles=[...]`, or `d3d.add_kfile`) and call
   `slice_tables(..., kfile=True, sigma_model=...)` naming the model: `'efit_kersil'` (with
@@ -576,14 +579,14 @@ mesh_coils = load_gs_mesh('<mesh file>')[3]          # {coil name: {..., 'nturns
 Magnetics only (flux loops, probes, coil currents, Ip, and the diamagnetic flux when fetched):
 ```python
 st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics', time_window=0.02, flux_storage='absolute',
-                      ip_sigma='kfile')            # or kfile=True with a named sigma_model
+                      ip_sigma='kfile', e_coil_sigma='kfile')   # or kfile=True with a named sigma_model
 coil_index = {k: v['id'] for k, v in mygs.coil_sets.items()}     # mygs: the TokaMaker object
 cons = d3d.to_constraints(st, coil_index, mesh_coil_turns=mesh_coils)   # the solver's reconstruction constraints
 ```
 Magnetics and MSE (fetched with `mse=True`; whether the angles are E_r-corrected is stated):
 ```python
 st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics_mse', er_corrected=True, time_window=0.02,
-                      flux_storage='absolute', ip_sigma='kfile')
+                      flux_storage='absolute', ip_sigma='kfile', e_coil_sigma='kfile')
 ms = d3d.to_measurement_set(st, mesh_coil_turns=mesh_coils)
 ```
 
@@ -614,8 +617,8 @@ d3d.fetch_discharge(147131, 'd147131.h5', conn, efit_tree='<EFIT tree>', device=
                     kfiles=['/<path on the login host>/<k-file>'])
 ki = d3d.kinetic_inputs(
     'd147131.h5', 2.5,
-    measurements=dict(time_window=0.02, flux_storage='absolute', ip_sigma='kfile', mse=True, er_corrected=False,
-                      mesh_coil_turns=mesh_coils),
+    measurements=dict(time_window=0.02, flux_storage='absolute', ip_sigma='kfile', e_coil_sigma='kfile', mse=True,
+                      er_corrected=False, mesh_coil_turns=mesh_coils),
     mse_er=dict(max_dropped=1, from_profile_fits=dict(max_gap_s=0.04, coordinate='rho_tor_norm', z_imp=6.0,
                                                       rotation_sign=1, poloidal_rotation='neglected')),
     profiles=dict(max_gap_s=0.04, coordinate='rho_tor_norm',      # what the profile fits' coordinate is
