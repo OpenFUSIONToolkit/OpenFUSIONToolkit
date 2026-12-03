@@ -73,6 +73,30 @@ def model(ref, ref_x=None, stride=4, weight=3.0, xpoints=((R0, -1.0),)):
     return fm
 
 
+def test_the_default_full_step_puts_the_target_on_the_solved_boundary_and_records_the_points(synth):
+    """The default step (``FitSettings().anchor_follow_fraction`` = 1.0): every point of the ray move lands on its
+    crossing of the solved boundary (psi_N = 1), recorded as ``solved_boundary_points``; the normal move records its
+    crossings (target point + s x normal) and moves the uncapped points onto them."""
+    frac = FIT.FitSettings().anchor_follow_fraction
+    assert frac == 1.0
+    ref = separatrix(scale=0.99)
+    fm = model(ref)
+    rec = fm.move_anchor_target(frac)
+    new, pts = fm.anchor_target(), np.asarray(rec["solved_boundary_points"], float)
+    assert rec["fraction"] == 1.0 and rec["n_not_moved"] == 0 and pts.shape == ref.shape
+    np.testing.assert_array_equal(new, ref + 1.0 * (pts - ref))
+    np.testing.assert_allclose(psi_n(new), 1.0, atol=1e-6)
+    fm = model(ref)
+    rn = fm.move_anchor_target_normal(frac)
+    s, _why, nrm = model(ref).normal_crossings(ref, 0.05)
+    pn = np.asarray(rn["solved_boundary_points"], float)
+    fin = np.isfinite(s)
+    np.testing.assert_allclose(pn[fin], ref[fin] + s[fin, None] * nrm[fin], atol=1e-12)
+    assert np.all(np.isnan(pn[~fin]))
+    mv = np.array([m != 0 for m in rn["moves_mm"]])
+    np.testing.assert_allclose(fm.anchor_target()[mv], pn[mv], atol=1e-12)
+
+
 def test_the_ray_move_jumps_through_the_private_flux_region_and_the_normal_move_does_not(synth):
     """A far jump in miniature: the reference X-point vertex 10 mm inside the solved X-point; its ray passes the
     X-point into the private-flux region and first reaches psi_N = 1 351 mm on: the ray move moves it ~180 mm.  The

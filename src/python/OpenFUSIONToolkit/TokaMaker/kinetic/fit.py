@@ -482,6 +482,19 @@ Q_AXIS_TRACE_PSIN = (0.01, 0.015, 0.02, 0.025, 0.03)
 Q_PROFILE_AXIS_PSIN = tuple(np.linspace(0.01, 0.995, 100).tolist())
 
 
+def _closed_form_axis_q(gs, patches):
+    """The closed-form axis q of the solver's present state on each patch size of ``patches`` (nodes nearest the
+    axis): ``(R0, Z0, F0, {n: hessian}, {n: signed q0})`` (:func:`q_axis_record`).  Raises on failure."""
+    from . import coordinates as _co
+    r0, z0 = (float(v) for v in gs.o_point)
+    f0 = float(np.asarray(gs.get_profiles(psi=np.array([0.0]))[1], float)[0])
+    psi = np.asarray(gs.get_psi(False), float)
+    r, z = np.asarray(gs.r, float)[:, 0], np.asarray(gs.r, float)[:, 1]
+    hs = {m: _co.psi_hessian_patch(r, z, psi, r0, z0, m) for m in patches}
+    qs = {m: _co.q_axis_closed_form(f0, r0, h) for m, h in hs.items()}
+    return r0, z0, f0, hs, qs
+
+
 def q_axis_record(gs, n_nodes=None):
     """RECORD that steers nothing: q at the magnetic axis of the solver's present state and a q profile that reaches
     the axis (module docstring).  ``q0`` is ``|F0| / (R0 sqrt(psi_RR psi_ZZ - psi_RZ^2))`` with F0 the solver's F
@@ -500,12 +513,7 @@ def q_axis_record(gs, n_nodes=None):
                patch_rule=f"the {n} nodes nearest the axis in (R, Z)", note="|q|; the solver's q carries the sign "
                "of F0 in its frame; the direction of the field-line winding is in record['q']['helicity']")
     try:
-        r0, z0 = (float(v) for v in gs.o_point)
-        f0 = float(np.asarray(gs.get_profiles(psi=np.array([0.0]))[1], float)[0])
-        psi = np.asarray(gs.get_psi(False), float)
-        r, z = np.asarray(gs.r, float)[:, 0], np.asarray(gs.r, float)[:, 1]
-        hs = {m: _co.psi_hessian_patch(r, z, psi, r0, z0, m) for m in (max(6, n // 2), n, 2 * n)}
-        qs = {m: _co.q_axis_closed_form(f0, r0, h) for m, h in hs.items()}
+        r0, z0, f0, hs, qs = _closed_form_axis_q(gs, (max(6, n // 2), n, 2 * n))
         q0s = qs[n]
         out.update(q0=_ori.q_magnitude(q0s), q0_solver_signed=q0s, F0=f0, R0=r0, Z0=z0,
                    hessian={k: hs[n][k] for k in ("psi_rr", "psi_zz", "psi_rz", "grad", "radius_m", "rms")},
@@ -816,6 +824,14 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     the first move that is not kept the target and the state are put back and the last kept fit is the result.  The
     reference boundary then acts as a starting guess and an implicit prior whose strength is the number of moves; every
     step is in ``record["anchor_follow"]``.  The moves run under the fit's speed options, as the fits do.
+
+    Per-move diagnostics (a record that steers nothing): ``record["anchor_follow"]["move_diagnostics"]``, one entry
+    per fit (step 0, the first fit, then each move tried) with ``kept``, the solves and wall time of that fit (the
+    first fit's, or the refit's, without a deferred final Jacobian), the summary of its accepted center
+    (:func:`_fit_summary`: l_i, |q_95|, closed-form axis |q| ``q_0``, |q| at psi_N = 0.02, pressure factor, free
+    parameters, chi^2 of the fitted groups and by group) and, for a move, the anchor target's points before and after
+    it and the solved boundary points it went toward (m, rounded to 0.01 mm; about 3 x 2 x the number of target
+    points numbers per move).
 
     Keep rule of a move (``settings.anchor_keep_rule``): ``"significance"`` (default,
     :data:`ANCHOR_SIGNIFICANCE_RULE`) keeps a move only if the fall of ``chi2["data"]`` exceeds the fit's measured
@@ -1218,6 +1234,65 @@ def _boundary_brief(fr):
                 x_points=[x.get("distance") for x in (dm.get("x_points") or [])])
 
 
+#: Rounding of the boundary points of the per-move diagnostics (:func:`_move_diagnostics`), m (0.01 mm).
+MOVE_POINTS_DECIMALS = 5
+
+
+def _points_m(p):
+    """An (n, 2) point array as a list of [R, Z] (m, rounded to :data:`MOVE_POINTS_DECIMALS`), None for a point
+    with a non-finite coordinate; None when ``p`` is None."""
+    a = None if p is None else np.asarray(p, float)
+    if a is None or a.ndim != 2 or a.shape[1] != 2:
+        return None
+    a = np.round(a, MOVE_POINTS_DECIMALS)
+    return [None if not np.all(np.isfinite(x)) else [float(x[0]), float(x[1])] for x in a]
+
+
+def _fit_summary(fm, fr):
+    """Summary scalars of one fit of the moving anchor target (a record that steers nothing): status, the fitted
+    groups' chi^2 (``chi2_data``) and by group, the free parameters, and at the fit's accepted center l_i, |q_95|,
+    |q| on axis in closed form (``q_0``, as ``record["q"]["q_0"]``), |q| at psi_N = 0.02 and the pressure factor.
+    The closed form is evaluated at the center's state, and the solver's state is put back."""
+    out = dict(status=fr.status)
+    ch = fr.chi2 if isinstance(getattr(fr, "chi2", None), dict) else {}
+    out["chi2_data"] = ch.get("data")
+    out["chi2_by_group"] = dict(ch["fit_groups"]) if isinstance(ch.get("fit_groups"), dict) else None
+    out["parameters"] = {str(n): float(v) for n, v in zip(getattr(fr, "free", None) or [],
+                                                          np.ravel(getattr(fr, "theta", [])))}
+    c = fr.record.get("center") if isinstance(getattr(fr, "record", None), dict) else None
+    res = c.get("res") if isinstance(c, dict) else None
+    if res is None:
+        return out
+    st = getattr(getattr(res, "solve", None), "stats", None) or {}
+    q = {k: (None if st.get(k) is None else _ori.q_magnitude(st[k])) for k in ("q_95", "q_0")}
+    out.update(l_i=st.get("l_i"), q_95=q["q_95"], q_psin_0p02=q["q_0"])
+    pf = (getattr(res, "assembly", None) or {}).get("pressure_factor")
+    out["pressure_factor"] = pf.get("value") if isinstance(pf, dict) else pf
+    out["q_0"] = None
+    if c.get("snap") is not None:
+        s0 = fm.snapshot()
+        try:
+            fm.restore(c["snap"])
+            from . import coordinates as _co
+            n = int(_co.Q_AXIS_PATCH_NODES)
+            out["q_0"] = _ori.q_magnitude(_closed_form_axis_q(fm.gs, (n,))[4][n])
+        except Exception as exc:  # noqa: BLE001 -- a record: any failure is stated, never raised
+            out["q_0_error"] = f"{type(exc).__name__}: {exc}"[:200]
+        finally:
+            fm.restore(s0)
+    return out
+
+
+def _move_diagnostics(target_before, target_after, move, n_solves, wall_s):
+    """Per-move diagnostics (a record that steers nothing): the anchor target's points before and after the move,
+    the solved boundary points the move went toward (``move["solved_boundary_points"]``, taken out of the move
+    record; None from a forward model that does not give them), and the solves and wall time of the refit."""
+    pts = move.pop("solved_boundary_points", None) if isinstance(move, dict) else None
+    return dict(target_before=_points_m(target_before), target_after=_points_m(target_after),
+                solved_boundary=_points_m(pts), refit_n_solves=int(n_solves), refit_wall_s=round(float(wall_s), 2),
+                units="m; points rounded to 0.01 mm; refit solves and wall time without a deferred final Jacobian")
+
+
 def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed):
     """The moving anchor target of :func:`reconstruct` (``FitSettings.anchor_follow``; with
     ``anchor_follow_defer_final_jacobian``, the final Jacobian of the returned fit only)."""
@@ -1237,6 +1312,9 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         return float((r.chi2 or {}).get("data", float("nan")))
 
     steps = [dict(step=0, status=fr.status, chi2_data=data_chi2(fr), kept=True)]
+    # per-move diagnostics (:func:`reconstruct`, "Per-move diagnostics"): a record beside the steps
+    diags = [dict(step=0, fit_n_solves=fm.n_solves - n0, fit_wall_s=round(time.perf_counter() - t0, 2),
+                  fit_summary=_fit_summary(fm, fr))]
     rec = dict(applied=True, fraction=float(st.anchor_follow_fraction), max_steps=int(st.anchor_follow_max_steps),
                rule="a move is kept only if the refit converges and the fitted groups' chi^2 (chi2['data']) is lower "
                     "than before; the anchor weight never changes; the reference boundary is the first target",
@@ -1284,6 +1362,8 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
                                                 radius_m=1e-3 * float(st.anchor_xpoint_radius_mm))
         else:
             move = fm.move_anchor_target(st.anchor_follow_fraction)
+        target_after = fm.anchor_target()
+        n_r, t_r = fm.n_solves, time.perf_counter()
         nbox = {}
         ndbox = {} if defer else None
         ntarget = fm.anchor_target() if defer else None
@@ -1292,6 +1372,8 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         new = _reconstruct_checked(fm, kin, src, cfg, settings=base, params0=dict(fr.params), start=keep_state,
                                    label=f"{label}:anchor{k}", speed=speed, start_box_out=nbox, defer_box=ndbox,
                                    record_settings=st, **jkw)
+        diags.append(dict(step=k, **_move_diagnostics(keep_target, target_after, move, fm.n_solves - n_r,
+                                                      time.perf_counter() - t_r), fit_summary=_fit_summary(fm, new)))
         c_old, c_new = data_chi2(fr), data_chi2(new)
         if not sig:
             kept = bool(new.status in CONVERGED_STATUSES and c_new < c_old)
@@ -1324,6 +1406,10 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         rec["final_jacobian_deferred"] = drec
     rec.update(stop=stop, n_moves_kept=sum(1 for x in steps[1:] if x["kept"]), n_solves_total=fm.n_solves - n0,
                wall_s_total=round(time.perf_counter() - t0, 2))
+    kept_at = {x["step"]: bool(x["kept"]) for x in steps}
+    for d in diags:
+        d["kept"] = kept_at.get(d["step"], False)        # a move dropped by a failed deferred final Jacobian: False
+    rec["move_diagnostics"] = diags
     if sig:
         _anchor_dof_and_note(fr, steps, sigrec)
     if isinstance(getattr(fr, "record", None), dict):

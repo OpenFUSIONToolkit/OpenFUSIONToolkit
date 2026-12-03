@@ -1429,6 +1429,7 @@ class ForwardModel:
                    target_from_reference_mean_mm=1e3 * float(np.mean(off)),
                    sign="positive: the target lies outside the reference boundary, along the ray from the magnetic axis")
         out.update(self._ray_move_points(c, found, m, ax))
+        out["solved_boundary_points"] = c.tolist()
         return out
 
     def _ray_move_points(self, crossings, found, moves, o):
@@ -1606,7 +1607,8 @@ class ForwardModel:
         others), ``"hold"`` (put at the reference boundary) or ``"drop"`` (rows removed by :meth:`set_anchor_drop`;
         those points stay).  The anchor weight is unchanged.  Returns the record (mm): the keys of
         :meth:`move_anchor_target` plus the per-point record, the tension before the move and, per point, what the
-        ray rule would have moved (``ray_shadow_mm``, no extra solve; a comparison record)."""
+        ray rule would have moved (``ray_shadow_mm``, no extra solve; a comparison record).  ``solved_boundary_points``
+        (m, a list of [R, Z], both methods): the crossing each point moves toward, NaN where it has none."""
         fraction = float(fraction)
         if not 0.0 < fraction <= 1.0:
             raise ValueError(f"fraction = {fraction!r}: must be in (0, 1]")
@@ -1653,7 +1655,10 @@ class ForwardModel:
                     target_from_reference_rms_mm=1e3 * float(np.sqrt(np.mean(off ** 2))),
                     target_from_reference_mean_mm=1e3 * float(np.mean(off)),
                     sign="moves_mm / attempted_mm: signed along the target's local outward normal (positive "
-                         "outward); off from the reference: positive outside, along the ray from the magnetic axis")
+                         "outward); off from the reference: positive outside, along the ray from the magnetic axis",
+                    solved_boundary_points=np.where(np.isfinite(p["s"])[:, None],
+                                                    b + np.where(np.isfinite(p["s"]), p["s"], 0.0)[:, None] * p["nrm"],
+                                                    np.nan).tolist())
 
     def anchor_offset(self):
         """The anchor target's displacement from the reference boundary as a function of the poloidal angle about the

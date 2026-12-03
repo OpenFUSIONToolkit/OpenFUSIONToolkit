@@ -860,6 +860,40 @@ def test_significance_rule_keeps_only_moves_above_noise_and_their_freedom(monkey
     assert [x["kept"] for x in off.record["anchor_follow"]["steps"]] == [True, True, False] and fmo.target == 1
 
 
+def test_move_diagnostics_are_recorded_per_fit_and_steer_nothing(monkeypatch):
+    """``anchor_follow["move_diagnostics"]``: one entry per fit (the first fit and each move tried) with its kept
+    flag, solves, wall time and summary; for a move the target before and after it (the mock's polygons, rounded to
+    0.01 mm) and no solved points (the mock does not give them).  The steps and the move records are as without it,
+    and with the summary replaced by a constant the fit and its steps are the same."""
+    scale = [1.0, 0.5, 0.45, 0.44, 0.435]
+    fm = FakeFMSig(scale)
+    _install_sig(monkeypatch, fm)
+    out = _sig_fit(fm, anchor_follow_max_steps=4)
+    rec = out.record["anchor_follow"]
+    st, dg = rec["steps"], rec["move_diagnostics"]
+    assert [d["step"] for d in dg] == [x["step"] for x in st] == [0, 1, 2]
+    assert [d["kept"] for d in dg] == [x["kept"] for x in st] == [True, True, False]
+    assert all("diagnostics" not in x for x in st)
+    assert all("solved_boundary_points" not in x["move"] for x in st[1:])
+    assert dg[0]["fit_n_solves"] > 0 and all(d["refit_n_solves"] > 0 for d in dg[1:])
+    assert dg[0]["fit_n_solves"] + sum(d["refit_n_solves"] for d in dg[1:]) <= rec["n_solves_total"]
+    assert all(d["fit_wall_s"] >= 0.0 for d in dg[:1]) and all(d["refit_wall_s"] >= 0.0 for d in dg[1:])
+    for k in (1, 2):
+        np.testing.assert_allclose(np.array(dg[k]["target_before"]), np.round(fm._poly(k - 1), 5), atol=0.0)
+        np.testing.assert_allclose(np.array(dg[k]["target_after"]), np.round(fm._poly(k), 5), atol=0.0)
+        assert dg[k]["solved_boundary"] is None
+    for d, x in zip(dg, st):
+        sm = d["fit_summary"]
+        assert sm["status"] == x["status"] and sm["chi2_data"] == x["chi2_data"]
+        assert sm["parameters"].keys() == {"s_bs"} and sm["q_psin_0p02"] == 1.0
+    fm2 = FakeFMSig(scale)
+    _install_sig(monkeypatch, fm2)
+    monkeypatch.setattr(FIT, "_fit_summary", lambda fm_, fr_: {})
+    off = _sig_fit(fm2, anchor_follow_max_steps=4)
+    assert repr(off.record["anchor_follow"]["steps"]) == repr(st)
+    assert repr(off.theta) == repr(out.theta) and repr(off.chi2) == repr(out.chi2) and fm2.target == fm.target
+
+
 def test_significance_rule_keeps_nothing_without_the_hat_matrix_trace(monkeypatch):
     """No trace of the isoflux rows (a forward model without the coil-solve hat matrix): no move can be charged,
     so none is kept (recorded); the reported dof is unchanged."""
