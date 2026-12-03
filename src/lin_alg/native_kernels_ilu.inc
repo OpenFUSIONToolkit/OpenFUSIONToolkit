@@ -208,12 +208,14 @@ END SUBROUTINE k_ilu0_solve
 !! solves. It is never inlined, so both evaluate every row with the same machine code
 !! and their results are bitwise identical by construction, whatever the compiler's
 !! contraction of multiply-adds (FMA, eg. GCC's default `-ffp-contract=fast` on arm64)
-!! or vectorization choices would be in the two callers.
+!! or vectorization choices would be in the two callers. The no-inline attribute needs
+!! gfortran 13 or newer (or the Intel compilers); older gfortran versions may inline it,
+!! so the identity then depends on both callers being compiled alike.
 !!
 !! @result Row value after the substitution
 !---------------------------------------------------------------------------------
 FUNCTION ilu0_row_lower(n,vals,idx,y,b) RESULT(tmp)
-#if defined( __GFORTRAN__ ) && ( __GNUC__ >= 12 )
+#if defined( __GFORTRAN__ ) && ( __GNUC__ >= 13 )
 !GCC$ ATTRIBUTES NOINLINE :: ilu0_row_lower
 #endif
 !DIR$ ATTRIBUTES NOINLINE :: ilu0_row_lower
@@ -236,7 +238,7 @@ END FUNCTION ilu0_row_lower
 !! @result Row value after the substitution
 !---------------------------------------------------------------------------------
 FUNCTION ilu0_row_upper(n,vals,idx,y,b,dinv) RESULT(tmp)
-#if defined( __GFORTRAN__ ) && ( __GNUC__ >= 12 )
+#if defined( __GFORTRAN__ ) && ( __GNUC__ >= 13 )
 !GCC$ ATTRIBUTES NOINLINE :: ilu0_row_upper
 #endif
 !DIR$ ATTRIBUTES NOINLINE :: ilu0_row_upper
