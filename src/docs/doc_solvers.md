@@ -60,7 +60,7 @@ Native only options
 | Group         | Description | Type      | List |
 |---------------|-------------|-----------|------|
 | `distributed` | Factor full distributed system across all MPI tasks (`superd`, `mumps`, and `strumpack` only) | bool | No |
-| `single_prec` | Factor and solve in single precision (FP32) with FP64 conversion (`lapack`, `super`, and `superd` when built with single precision; also supported for native `<solver type="ilu">` / `<pre type="ilu">` with `<package>native</package>`) | bool | No |
+| `single_prec` | Factor and solve in single precision (FP32) with FP64 conversion (`lapack`, `super`, and `superd` when built with single precision; also supported for native `<solver type="ilu">` / `<pre type="ilu">` with `<package>native</package>` or `<package>super</package>`, see \ref doc_solvers_basic_ilu) | bool | No |
 
 Native STRUMPACK options, in a `<strumpack>` group (values of `-1` or omitted use the STRUMPACK defaults)
 
@@ -91,22 +91,32 @@ Three native packages are available:
   unless OFT is built with MKL.
 - `mkl`: ILU(0) from MKL; the default when OFT is built with MKL.
 - `super`: threshold-based ILU with partial pivoting (ILUTP) from SuperLU (`dgsitrf`, as used by its
-  `dgsisx` driver, without the driver's equilibration and MC64 row permutation). Requires OFT to be
-  built with SuperLU. Fill is controlled by a drop tolerance and a fill bound, so the factors are
-  more accurate (and more expensive) than ILU(0).
+  `dgsisx` driver, without the driver's equilibration and MC64 row permutation), in double or single
+  precision (`single_prec`, with `sgsitrf`). Requires OFT to be built with SuperLU, and for single
+  precision a SuperLU library with its single-precision routines (detected at configure time). Fill
+  is controlled by a drop tolerance and a fill bound, so the factors are more accurate (and more
+  expensive) than ILU(0).
 
 The symbolic setup is redone automatically when the non-zero pattern or size of the matrix changes,
 and the factorization after the solver is updated. For `super`, a refactorization with an unchanged
 pattern reuses the column permutation and elimination tree, which gives the same factors as a new
 factorization.
 
-With `single_prec` (`native` only; `mkl` and `super` abort) the matrix is divided by its largest
-magnitude and the factors are computed and applied in single precision (FP32), with each right hand
-side scaled the same way, which halves the memory and bandwidth of the factors. The pivot threshold
-is relative, so it does not depend on the scaling. The threaded solve gives bitwise identical results
-to the serial one in both precisions; it is used when more than one thread is available, the solver
-is not applied inside a parallel region (eg. Block Jacobi with several blocks per task), and the
-level structure of the matrix makes it worthwhile.
+With `single_prec` (`native` and `super`; `mkl` aborts, as does `super` without the single-precision
+SuperLU routines) the matrix is divided by its largest magnitude and the factors are computed and
+applied in single precision (FP32), with each right hand side scaled the same way and the solution
+scaled back in double precision, which halves the memory and bandwidth of the factors and keeps the
+factorization within the FP32 range for matrices of any scale. The precision cannot be changed while
+the solver is in use (delete it first). The `native` pivot threshold and the `super` tolerances
+(`drop_tol`, `fill_tol`) are relative to the magnitudes of the matrix rows or columns, so they do not
+depend on the scaling, and FP32 ILUTP drops essentially the same entries as FP64 ILUTP. A `drop_tol`
+near or below FP32 round-off (about 1.E-7) keeps entries that are round-off noise, so single precision
+is best combined with moderate drop tolerances (eg. the default 1.E-3), where the preconditioner is far
+less accurate than FP32 anyway. Matrix entries smaller than about 1.E-38 times the largest one
+underflow to zero in FP32, which can turn a small pivot into a replaced zero pivot (`fill_tol`). The
+threaded solve gives bitwise identical results to the serial one in both precisions; it is used when
+more than one thread is available, the solver is not applied inside a parallel region (eg. Block
+Jacobi with several blocks per task), and the level structure of the matrix makes it worthwhile.
 
 The `super` defaults keep a moderate amount of fill. On the Lagrange Laplacian (quadratic and cubic
 elements, 1-30k rows, one process) `drop_tol=1.E-3` gives factors with 3.5-5 times the non-zeros
@@ -129,6 +139,7 @@ except on periodic grids, where (as for the LU solver) the locally-owned rows an
 | Group      | Description | Type      | List |
 |------------|-------------|-----------|------|
 | `package`  | Solver package to use {native, mkl, super} | str | No |
+| `single_prec` | Factor and solve in single precision (FP32) with matrix and right hand side scaling (`native` and `super`; default: false) | bool | No |
 
 `native` only options
 
@@ -137,7 +148,6 @@ except on periodic grids, where (as for the LU solver) the locally-owned rows an
 | `pivot_tol`  | Relative small-pivot threshold: pivots smaller in magnitude than `pivot_tol` times the largest magnitude in their row are replaced (default: 1.E-12) | real | No |
 | `diag_shift` | Relative diagonal shift \f$ \alpha \f$: factor \f$ A + \alpha \mathrm{diag}(A) \f$ (default: 0) | real | No |
 | `threaded`   | Use the level-scheduled threaded solve (default: true) | bool | No |
-| `single_prec` | Factor and solve in single precision (FP32) with matrix and right hand side scaling (default: false) | bool | No |
 
 `super` only options
 
