@@ -98,8 +98,8 @@ converted to the plain surface average \f$ \langle j_\phi \rangle \f$ by the Gra
 The default free set is `FitSettings.free = ('a_corr', 's_press')`, with `ip_rel` joining as above.
 
 **Moving anchor target (on by default).** After the fit with the supplied outline as the anchor target, every
-point of the target moves half of the way to the solved boundary (`anchor_follow_fraction`) and the fit is repeated
-from the previous result, at most `anchor_follow_max_steps` = 8 moves. A move is kept only if the refit converges
+point of the target moves to the solved boundary (a full step, `anchor_follow_fraction` = 1.0; a value below 1
+moves it that fraction of the way) and the fit is repeated from the previous result, at most `anchor_follow_max_steps` = 8 moves. A move is kept only if the refit converges
 and the fall of the fitted groups' \f$ \chi^2 \f$ exceeds both the measured \f$ \chi^2 \f$ noise and
 \f$ s^2 Q_{0.95}(k) \f$, the 95 % quantile of \f$ \chi^2 \f$ with \f$ k \f$ degrees of freedom scaled by the fit's
 \f$ \chi^2 \f$ per degree of freedom, where \f$ k \f$ is the share of the coil freedom held by the anchor that the
@@ -112,7 +112,10 @@ plasma side of the X-points within a window, caps each point's move, and treats 
 as set by `anchor_xpoint_points` (`'move'`, `'hold'` at the outline, or `'drop'` their isoflux rows, with the
 remaining rows' weight raised so that the anchor's total weight is unchanged). The anchor's total weight never
 changes, the supplied outline stays the reference of every boundary record, and every step is in the record
-(`anchor_follow`). `FitSettings(anchor_follow=False)` gives the fit of the supplied outline alone. By default the final covariance Jacobian is computed only for
+(`anchor_follow`). Per-move diagnostics that steer nothing are in `anchor_follow['move_diagnostics']`: for the first
+fit and each move tried, the solves and wall time of that fit and its summary (\f$ l_i \f$, \f$ q_{95} \f$, the
+closed-form axis \f$ q \f$, the pressure factor, the free parameters, the fitted groups' \f$ \chi^2 \f$ in all and by
+group), and for a move the target's points before and after it and the solved boundary points it went toward. `FitSettings(anchor_follow=False)` gives the fit of the supplied outline alone. By default the final covariance Jacobian is computed only for
 the fit that is returned (`anchor_follow_defer_final_jacobian`, a run-time option); the returned fit is the same as
 without it except when an earlier kept fit's final Jacobian would fail while a later one succeeds, which the record
 states.
