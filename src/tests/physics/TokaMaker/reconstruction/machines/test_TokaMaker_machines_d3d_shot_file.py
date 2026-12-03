@@ -656,13 +656,16 @@ def test_stored_tree_shape_fetches_magnetics_and_mse(tmp_path, device):
     assert data["efit"][TREE]["measurements"]["MTIME"]["units"] == ""
     assert data["efit"][TREE]["measurements"]["SIGSIL"]["status"] == "not available"
     assert re.search(r"magnetics +MYEFIT: fetched \(24 nodes stored, 12 not available\)", d3d.describe_shot_file(path))
-    # the folded weights give every uncertainty but the plasma current's, which must be given: never assumed
+    # the folded weights give every uncertainty but the plasma current's and the E-coils', which must be given (the
+    # E-coils, fitted by default, held here): never assumed
+    with pytest.raises(ValueError, match=r"e_coil_role='fitted' \(the default role\).*State e_coil_sigma"):
+        d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", ip_sigma=4.0e3)
     with pytest.raises(ValueError, match=r"stores no plasma-current fit weight .*holds no k-file .*ip_sigma=<value in "
                                          r"A>.*No uncertainty is assumed"):
-        d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute")
+        d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", e_coil_role="held")
     ref = d3d.efit_array_tables(arrays_at(2), device, time_window=0.02, flux_storage="absolute",
-                                groups=["flux_loop", "bpol_probe", "pf_current"])
-    st = d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", ip_sigma=4.0e3)
+                                groups=["flux_loop", "bpol_probe", "pf_current"], e_coil_role="held")
+    st = d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", ip_sigma=4.0e3, e_coil_role="held")
     assert set(st.tables) == {"flux_loop", "bpol_probe", "pf_current", "ip"}
     for g in ("flux_loop", "bpol_probe", "pf_current"):         # equal on every channel the run fitted
         fitted = np.asarray(ref.tables[g].meta["efit_fit_weight"]) > 0
@@ -672,8 +675,8 @@ def test_stored_tree_shape_fetches_magnetics_and_mse(tmp_path, device):
     # with a k-file of the discharge: EFIT's bit rule, max(SERROR |Ip|, VBIT BITIP) = max(0.03 x 1.001e6, 10 x 100)
     d3d.add_kfile(path, 5, base._kfile(tmp_path), source=TREE)
     with pytest.raises(ValueError, match=r"holds k-file\(s\) \['kfile_test'\].*ip_sigma='kfile'"):
-        d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute")
-    st = d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", ip_sigma="kfile")
+        d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", e_coil_role="held")
+    st = d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", ip_sigma="kfile", e_coil_role="held")
     ip = st.tables["ip"]
     assert ip.measured[0] == pytest.approx(1.0e6 + 0.0) and ip.sigma[0] == pytest.approx(0.03 * 1.0e6, rel=1e-14)
     assert st.meta["uncertainty_source"]["nodes"]["ip"] == {"route": "k-file bit rule", "kfile": "kfile_test",
@@ -687,7 +690,13 @@ def test_stored_tree_shape_fetches_magnetics_and_mse(tmp_path, device):
     assert np.allclose(pf.sigma[e], 100.0, rtol=1e-14) and pf.valid[e].all() and np.all(pf.weight[e] == 1.0)
     assert st3.meta["uncertainty_source"]["nodes"]["e_coil"]["kfile"] == "kfile_test"
     assert pf.meta["coil_roles"]["F1A"] == st.tables["pf_current"].meta["coil_roles"]["F1A"] == "fitted"
-    st2 = d3d.slice_tables(path, 2.51, time_window=0.02, flux_storage="absolute", ip_sigma="kfile")
+    # the default E-coil role, fitted, with the same k-file's bit rule: the same E-coil rows, scored and fitted
+    st4 = d3d.slice_tables(path, 2.5, time_window=0.02, flux_storage="absolute", ip_sigma="kfile", e_coil_sigma="kfile")
+    pf4 = st4.tables["pf_current"]
+    assert all(pf4.meta["coil_roles"][c] == "fitted" for c in d3d.E_COILS) and pf4.meta["e_coil_role"]["stated"] is False
+    for name in ("measured", "sigma", "weight", "valid"):
+        assert np.array_equal(getattr(pf4, name), getattr(pf, name), equal_nan=name == "sigma"), name
+    st2 = d3d.slice_tables(path, 2.51, time_window=0.02, flux_storage="absolute", ip_sigma="kfile", e_coil_role="held")
     assert st2.tables["ip"].measured[0] == pytest.approx(1.0e6 + 0.001)       # the stored Ip of that time
     # a run that stores its Ip weight takes no ip_sigma
     full = str(tmp_path / "full.h5")

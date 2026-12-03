@@ -266,9 +266,11 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
     ``ip_kfile``) or a value [A]; refused when the run stores its Ip weight
     @param ip_kfile Name of the stored k-file whose constants ``ip_sigma="kfile"`` (and ``e_coil_sigma="kfile"``) use
     @param reader_options Further options of the reader (e.g. ``efit_constants``, ``unfitted_coils``, and on the
-    stored-array route ``flux_offset`` (the loops' offset model, :data:`.tables.FLUX_OFFSET_MODELS`) and
-    ``e_coil_role`` with ``e_coil_sigma``: a value [A] or ``"kfile"``, EFIT's bit rule
-    ``max(SERROR |I|, VBIT BITEC)`` with the constants of the k-file ``ip_sigma="kfile"`` uses); with
+    stored-array route ``flux_offset`` (the loops' offset model, :data:`.tables.FLUX_OFFSET_MODELS`),
+    ``e_coil_role`` (default ``"fitted"``, :data:`.tables.E_COIL_ROLE_DEFAULT`: the E-coil currents are scored
+    measurement rows) and ``e_coil_sigma``: a value [A] or ``"kfile"``, EFIT's bit rule
+    ``max(SERROR |I|, VBIT BITEC)`` with the constants of the k-file ``ip_sigma="kfile"`` uses; a fitted or free
+    E-coil with no stored uncertainty needs it, else the call is refused); with
     ``kfile=True`` the uncertainty model ``sigma_model`` must be named (:data:`.tables.KFILE_SIGMA_MODELS`)
     @result :class:`.tables.SliceTables`; ``meta`` adds ``fit_kind``, ``discharge``, ``efit_source``, ``input``,
     ``uncertainty_source`` and, for the EFIT arrays, ``time_base``, ``psiref`` (where the reference flux of relative

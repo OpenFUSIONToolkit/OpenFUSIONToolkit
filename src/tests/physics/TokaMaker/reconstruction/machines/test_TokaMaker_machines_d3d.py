@@ -451,33 +451,55 @@ def test_e_coil_roles_alike_on_the_kfile_and_stored_array_routes(tmp_path, devic
 
 
 def test_stated_e_coil_roles_score_free_and_fitted_coils(device):
-    '''Without a stated role an E-coil EFIT did not fit and with no uncertainty is not scored, and is named; a stated
-    "free" or "fitted" role needs an uncertainty and scores every E-coil (valid, weight 1); "held" without one holds
-    the coils without scoring them.'''
+    '''A "free" or "fitted" role needs an uncertainty and scores every E-coil (valid, weight 1); without one the call
+    is refused; "held" without one holds the coils without scoring them.'''
     kw = dict(time_window=0.02, flux_storage="absolute", groups=["pf_current"])
     bare = {k: v for k, v in _arrays().items() if k != "SIGECC"}
-    d = d3d.efit_array_tables(bare, device, **kw).tables["pf_current"]
+    d = d3d.efit_array_tables(bare, device, e_coil_role="held", **kw).tables["pf_current"]
     e = [d.labels.index(c) for c in d3d.E_COILS]
     assert not d.valid[e].any() and d.meta["not_scored"] == ["F9B"] + list(d3d.E_COILS)   # F9B: unfitted, no SIGFCC
-    assert all(d.meta["coil_roles"][c] == "free" for c in d3d.E_COILS) and not d.meta["e_coil_role"].get("stated")
     for role in ("free", "fitted"):
         with pytest.raises(ValueError, match=f"e_coil_role='{role}': E-coils .* have no uncertainty"):
             d3d.efit_array_tables(bare, device, e_coil_role=role, **kw)
         t = d3d.efit_array_tables(bare, device, e_coil_role=role, e_coil_sigma=50.0, **kw).tables["pf_current"]
         assert t.valid[e].all() and np.all(t.weight[e] == 1.0) and np.all(t.sigma[e] == 50.0)
         assert all(t.meta["coil_roles"][c] == role for c in d3d.E_COILS) and t.meta["not_scored"] == ["F9B"]
+        assert t.meta["e_coil_role"]["stated"] is True
         assert np.array_equal(t.sigma[:18], d.sigma[:18], equal_nan=True)            # F-coils unchanged
     # stored SIGECC is used before a stated value
     t = d3d.efit_array_tables(_arrays(), device, e_coil_role="free", e_coil_sigma=50.0, **kw).tables["pf_current"]
     assert np.all(t.sigma[e] == 1.0)
     h = d3d.efit_array_tables(bare, device, e_coil_role="held", **kw).tables["pf_current"]
     assert all(h.meta["coil_roles"][c] == "held" for c in d3d.E_COILS) and h.meta["e_coil_role"]["scored"] == []
-    with pytest.raises(ValueError, match="e_coil_sigma is used only with a stated e_coil_role"):
-        d3d.efit_array_tables(bare, device, e_coil_sigma=50.0, **kw)
-    with pytest.raises(ValueError, match="e_coil_role must be None or one of"):
+    with pytest.raises(ValueError, match="e_coil_role must be None"):
         d3d.efit_array_tables(bare, device, e_coil_role="pinned", **kw)
     with pytest.raises(ValueError, match="e_coil_sigma must be one finite value"):
         d3d.efit_array_tables(bare, device, e_coil_role="free", e_coil_sigma=[1.0, 2.0], **kw)
+
+
+def test_default_e_coil_role_is_fitted_or_refused_with_the_arguments_to_state(device):
+    '''With no stated role every E-coil is "fitted" (d3d.E_COIL_ROLE_DEFAULT): the same table as a stated "fitted",
+    recorded as not stated; with no uncertainty in the arrays the call is refused and the message names e_coil_sigma
+    and e_coil_role="held" (no other role is taken, no uncertainty assumed); e_coil_sigma alone is accepted.'''
+    assert d3d.E_COIL_ROLE_DEFAULT == "fitted" and d3d.E_COIL_ROLE_DEFAULT in d3d.E_COIL_ROLES
+    kw = dict(time_window=0.02, flux_storage="absolute", groups=["pf_current"])
+    t0 = d3d.efit_array_tables(_arrays(), device, **kw).tables["pf_current"]
+    t1 = d3d.efit_array_tables(_arrays(), device, e_coil_role="fitted", **kw).tables["pf_current"]
+    for name in ("labels", "measured", "sigma", "weight", "valid"):
+        assert np.array_equal(np.asarray(getattr(t0, name)), np.asarray(getattr(t1, name))), name
+    assert t0.meta["coil_roles"] == t1.meta["coil_roles"]
+    assert all(t0.meta["coil_roles"][c] == "fitted" for c in d3d.E_COILS)
+    assert t0.meta["e_coil_role"]["role"] == "fitted" and t0.meta["e_coil_role"]["stated"] is False
+    assert t1.meta["e_coil_role"]["stated"] is True
+    e = [t0.labels.index(c) for c in d3d.E_COILS]
+    assert t0.valid[e].all() and np.all(t0.sigma[e] == 1.0)                          # the stored SIGECC
+    bare = {k: v for k, v in _arrays().items() if k != "SIGECC"}
+    with pytest.raises(ValueError) as exc:
+        d3d.efit_array_tables(bare, device, **kw)
+    msg = str(exc.value)
+    assert "(the default role)" in msg and "e_coil_sigma" in msg and "e_coil_role='held'" in msg
+    t2 = d3d.efit_array_tables(bare, device, e_coil_sigma=50.0, **kw).tables["pf_current"]
+    assert np.all(t2.sigma[e] == 50.0) and t2.valid[e].all() and t2.meta["e_coil_role"]["stated"] is False
 
 
 def test_efit_array_tables_read_folded_weights(device):
@@ -495,7 +517,7 @@ def test_efit_array_tables_read_folded_weights(device):
     assert ms.groups["mse"].sigma[0] == pytest.approx(0.01, rel=1e-15)   # not 0.01^2: the weight is not folded twice
     # the arrays without any stored uncertainty: the same uncertainties on every fitted channel
     bare = {k: v for k, v in _arrays().items() if not k.startswith("SIG")}
-    sb = d3d.efit_array_tables(bare, device, **kw)
+    sb = d3d.efit_array_tables(bare, device, e_coil_role="held", **kw)    # no E-coil uncertainty: held, not scored
     for g, t in st.tables.items():
         b = sb.tables[g]
         fitted = np.asarray(t.meta["efit_fit_weight"]) > 0
