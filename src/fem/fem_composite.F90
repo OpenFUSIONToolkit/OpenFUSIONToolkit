@@ -15,7 +15,7 @@ MODULE fem_composite
 USE oft_base
 USE oft_stitching, ONLY: oft_seam, seam_list, destory_seam
 USE oft_io, ONLY: hdf5_rst, hdf5_write, hdf5_read, hdf5_rst_destroy, hdf5_create_file, &
-  hdf5_field_exist
+  hdf5_field_exist, hdf5_file
 !---
 USE oft_la_base, ONLY: oft_vector, oft_map, map_list, oft_graph_ptr, &
   oft_matrix, oft_matrix_ptr, oft_local_mat, oft_ml_vecspace
@@ -197,12 +197,15 @@ end subroutine fem_vec_create
 !------------------------------------------------------------------------------
 !> Save a Lagrange scalar field to a HDF5 restart file
 !------------------------------------------------------------------------------
-subroutine fem_vec_save(self,source,filename,path,append)
+subroutine fem_vec_save(self,source,filename,path,append,handle)
 class(oft_fem_comp_type), intent(inout) :: self
 class(oft_vector), target, intent(inout) :: source !< Source field
 character(LEN=*), intent(in) :: filename !< Name of destination file
 character(LEN=*), intent(in) :: path !< Field label in file
 logical, optional, intent(in) :: append !< Append to file instead of creating?
+!> Open file handle (optional). Must be opened with `local=.FALSE.`, all ranks must call,
+!! and `append` is ignored (the file is never created or truncated)
+type(hdf5_file), optional, intent(inout) :: handle
 INTEGER(i4) :: i
 real(r8), pointer, dimension(:) :: valtmp
 class(oft_vector), pointer :: outfield
@@ -212,7 +215,12 @@ logical :: do_append
 DEBUG_STACK_PUSH
 do_append=.FALSE.
 IF(PRESENT(append))do_append=append
-IF(oft_env%head_proc)THEN
+IF(PRESENT(handle))THEN
+  IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
+    'File handle must be global (opened with local=.FALSE.)','fem_vec_save',__FILE__)
+  IF(.NOT.hdf5_field_exist(filename,fem_idx_path,handle=handle)) &
+    CALL hdf5_write(fem_idx_ver,filename,fem_idx_path,handle=handle)
+ELSE IF(oft_env%head_proc)THEN
   IF(do_append)THEN
     IF(.NOT.hdf5_field_exist(filename,fem_idx_path))CALL hdf5_write(fem_idx_ver,filename,fem_idx_path)
   ELSE
@@ -235,7 +243,7 @@ DO i=1,self%nfields
   CALL source%get_local(valtmp,i)
   CALL outfield%restore_local(valtmp)
   CALL native_vector_slice_push(outvec,self%fields(i)%fe%global%le,rst_info)
-  CALL hdf5_write(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)))
+  CALL hdf5_write(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),handle=handle)
   CALL hdf5_rst_destroy(rst_info)
   !---
   CALL outfield%delete
@@ -246,12 +254,14 @@ end subroutine fem_vec_save
 !------------------------------------------------------------------------------
 !> Load a Lagrange scalar field from a HDF5 restart file
 !------------------------------------------------------------------------------
-subroutine fem_vec_load(self,source,filename,path,err_flag)
+subroutine fem_vec_load(self,source,filename,path,err_flag,handle)
 class(oft_fem_comp_type), intent(inout) :: self
 class(oft_vector), target, intent(inout) :: source !< Destination field
 character(LEN=*), intent(in) :: filename !< Name of source file
 character(LEN=*), intent(in) :: path !< ield path in file
 integer(i4), optional, intent(out) :: err_flag !< Error flag
+!> Open file handle (optional). Must be opened with `local=.FALSE.` and all ranks must call
+type(hdf5_file), optional, intent(inout) :: handle
 INTEGER(i4) :: i,version
 integer(i8), pointer, dimension(:) :: lge
 real(r8), pointer, dimension(:) :: valtmp
@@ -260,7 +270,11 @@ class(oft_native_vector), pointer :: invec
 type(hdf5_rst) :: rst_info
 logical :: success
 DEBUG_STACK_PUSH
-CALL hdf5_read(version,filename,fem_idx_path,success)
+IF(PRESENT(handle))THEN
+  IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
+    'File handle must be global (opened with local=.FALSE.)','fem_vec_load',__FILE__)
+END IF
+CALL hdf5_read(version,filename,fem_idx_path,success,handle=handle)
 IF(.NOT.success)THEN
   IF(PRESENT(err_flag))THEN
     err_flag=2
@@ -284,7 +298,7 @@ DO i=1,self%nfields
   !---
   CALL native_vector_slice_push(invec,lge,rst_info,alloc_only=.TRUE.)
   IF(PRESENT(err_flag))THEN
-    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),success=success)
+    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),success=success,handle=handle)
     IF(.NOT.success)THEN
       err_flag=-i
       CALL infield%delete
@@ -294,7 +308,7 @@ DO i=1,self%nfields
       EXIT
     END IF
   ELSE
-    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)))
+    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),handle=handle)
   END IF
   CALL native_vector_slice_pop(invec,lge,rst_info)
   CALL infield%get_local(valtmp)
