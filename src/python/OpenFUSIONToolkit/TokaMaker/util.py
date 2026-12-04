@@ -9,6 +9,7 @@
 @date April 2024
 @ingroup doxy_oft_python
 '''
+import re
 import struct
 import numpy
 from collections import OrderedDict
@@ -455,8 +456,41 @@ def compute_forces_components(tMaker_obj,psi,cell_centered=False):
         return J_cond, B_cond, mask, tMaker_obj.r
 
 
+def _upper_keys(raw):
+    r'''! View of a namelist dictionary keyed by upper-case names (Fortran names are case-insensitive)'''
+    return {key.upper(): value for key, value in raw.items()}
+
+
+def _finite_entries(raw, key, path):
+    r'''! Numeric array of a namelist entry, refusing null (NaN) or other non-finite entries
+
+    @param raw Namelist dictionary keyed by upper-case names
+    @param key Name of the entry
+    @param path File the entry was read from (for the error message)
+    @result Array of the entry's values
+    '''
+    values = numpy.atleast_1d(numpy.asarray(raw[key], dtype=float))
+    bad = numpy.flatnonzero(~numpy.isfinite(values))
+    if bad.size > 0:
+        raise ValueError("{0} in {1} has null or non-finite entries at positions {2} (1-based)".format(
+            key, path, list(bad + 1)))
+    return values
+
+
+def _namelist_names(value):
+    r'''! List of names from a namelist string array, as returned by `read_fortran_namelist`
+
+    Single-quoted names may contain blanks; other names are separated by blanks.
+    '''
+    return [quoted.replace("''", "'") if quoted else bare
+            for quoted, bare in re.findall(r"'((?:[^']|'')*)'|(\S+)", value)]
+
+
 def read_mhdin(path, e_coil_names=None, f_coil_names=None):
     r'''Read mhdin.dat file.
+
+    Names are case-insensitive. Null or non-finite entries in the coil geometry or probe angles raise
+    `ValueError`.
 
     @param path Path to file
     @param e_coil_names Names of E coils (hardcoded, generates indexed names if None)
@@ -465,41 +499,40 @@ def read_mhdin(path, e_coil_names=None, f_coil_names=None):
     @result raw Dictionary containing all other data from mhdin.dat
     '''
     raw = read_fortran_namelist(path)
+    nml = _upper_keys(raw)
     machine_dict = OrderedDict()
 
     # Expand later
     keys = ['MPNAM2', 'LPNAME']
     for key in keys:
-        names = raw[key].replace("'", " ")
-        names = names.split()
-        machine_dict[key] = names
+        machine_dict[key] = _namelist_names(nml[key])
 
     e_coil_dict = OrderedDict()
-
-    for i in range(len(raw['ECID'])):
-        idx = int(raw['ECID'][i]) - 1
+    ecid = _finite_entries(nml, 'ECID', path)
+    re_, ze, we, he = (_finite_entries(nml, key, path) for key in ('RE', 'ZE', 'WE', 'HE'))
+    for i in range(len(ecid)):
+        idx = int(ecid[i]) - 1
         e_coil_name = "ECOIL{:03d}".format(idx + 1)
         if e_coil_names:
             e_coil_name = e_coil_names[idx]
         if e_coil_name not in e_coil_dict:
             e_coil_dict[e_coil_name] = []
-        e_coil_dict[e_coil_name].append([float(raw['RE'][i]), float(raw['ZE'][i]), float(raw['WE'][i]), float(raw['HE'][i])])
+        e_coil_dict[e_coil_name].append([float(re_[i]), float(ze[i]), float(we[i]), float(he[i])])
     machine_dict['ECOIL'] = e_coil_dict
 
     f_coil_dict = OrderedDict()
-    for i in range(len(raw['FCID'])):
+    rf, zf, wf, hf, turnfc = (_finite_entries(nml, key, path) for key in ('RF', 'ZF', 'WF', 'HF', 'TURNFC'))
+    for i in range(len(numpy.atleast_1d(nml['FCID']))):
         f_coil_name = "FCOIL{:03d}".format(i + 1)
         if f_coil_names:
             f_coil_name = f_coil_names[i]
-        f_coil_dict[f_coil_name] = [float(raw['RF'][i]), float(raw['ZF'][i]), float(raw['WF'][i]), float(raw['HF'][i]), float(raw['TURNFC'][i])]
+        f_coil_dict[f_coil_name] = [float(rf[i]), float(zf[i]), float(wf[i]), float(hf[i]), float(turnfc[i])]
     machine_dict['FCOIL'] = f_coil_dict
 
     probe_angle_dict = OrderedDict()
-    i = 0
-    probe_angles = raw['AMP2']
-    for probe_name in machine_dict['MPNAM2']:
+    probe_angles = _finite_entries(nml, 'AMP2', path)
+    for i, probe_name in enumerate(machine_dict['MPNAM2']):
         probe_angle_dict[probe_name] = float(probe_angles[i])
-        i = i + 1
     machine_dict['AMP2'] = probe_angle_dict
 
     return machine_dict, raw
@@ -507,6 +540,9 @@ def read_mhdin(path, e_coil_names=None, f_coil_names=None):
 
 def read_kfile(path, machine_dict, e_coil_names=None, f_coil_names=None):
     r'''Read k-file.
+
+    Names are case-insensitive. Null or non-finite entries in the measurements or weights raise `ValueError`
+    (Fortran would keep the program's default there, which this reader does not know).
 
     @param path Path to file
     @param e_coil_names Names of E coils (hardcoded, generates indexed names if None)
@@ -519,37 +555,21 @@ def read_kfile(path, machine_dict, e_coil_names=None, f_coil_names=None):
     @result raw Dictionary containing all other data from k-file.
     '''
     raw = read_fortran_namelist(path)
+    nml = _upper_keys(raw)
 
-    probe_names = machine_dict['MPNAM2']
-    probe_vals = raw['EXPMP2']
-    probe_weights = raw['FWTMP2']
-    probes_dict = OrderedDict()
-    for i in range(len(probe_names)):
-        probes_dict[probe_names[i]] = [probe_vals[i], probe_weights[i]]
+    def table(names, val_key, wt_key):
+        vals = _finite_entries(nml, val_key, path)
+        wts = _finite_entries(nml, wt_key, path)
+        return OrderedDict((name, [vals[i], wts[i]]) for i, name in enumerate(names))
 
-    loop_names = machine_dict['LPNAME']
-    loop_vals = raw['COILS']
-    loop_weights = raw['FWTSI']
-    loops_dict = OrderedDict()
-    for i in range(len(loop_names)):
-        loops_dict[loop_names[i]] = [loop_vals[i], loop_weights[i]]
-
+    probes_dict = table(machine_dict['MPNAM2'], 'EXPMP2', 'FWTMP2')
+    loops_dict = table(machine_dict['LPNAME'], 'COILS', 'FWTSI')
     if e_coil_names is None:
         e_coil_names = sorted(machine_dict['ECOIL'].keys())
-    e_coil_vals = raw['ECURRT']
-    e_coil_weights = raw['FWTEC']
-    e_coil_dict = OrderedDict()
-    for i in range(len(e_coil_names)):
-        e_coil_dict[e_coil_names[i]] = [e_coil_vals[i], e_coil_weights[i]]
-
+    e_coil_dict = table(e_coil_names, 'ECURRT', 'FWTEC')
     if f_coil_names is None:
         f_coil_names = sorted(machine_dict['FCOIL'].keys())
-    f_coil_vals = raw['BRSP']
-    f_coil_weights = raw['FWTFC']
-    f_coil_dict = OrderedDict()
-
-    for i in range(len(f_coil_names)):
-        f_coil_dict[f_coil_names[i]] = [f_coil_vals[i], f_coil_weights[i]]
+    f_coil_dict = table(f_coil_names, 'BRSP', 'FWTFC')
     return probes_dict, loops_dict, e_coil_dict, f_coil_dict, raw
 
 

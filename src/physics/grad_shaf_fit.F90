@@ -12,7 +12,7 @@
 !! @ingroup doxy_oft_physics
 !------------------------------------------------------------------------------
 MODULE oft_gs_fit
-USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_nan
+USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_nan, ieee_value, ieee_quiet_nan
 USE oft_base
 USE oft_io, ONLY: hdf5_read, oft_file_exist
 USE oft_mesh_type, ONLY: oft_bmesh, bmesh_findcell
@@ -35,6 +35,8 @@ PRIVATE
 !---------------------------------------------------------------------------------
 TYPE :: fit_constraint
   INTEGER(4) :: ncomp = 0 !< Number of non-axisymmetric compensations
+  INTEGER(4) :: nproj = 0 !< Number of evaluation points moved onto the mesh boundary (off-mesh points)
+  REAL(8) :: proj_dist = 0.d0 !< Largest distance an evaluation point was moved [m]
   REAL(8) :: wt = 1.d0 !< Constraint weight
   REAL(8) :: val = 0.d0 !< Constraint value
   REAL(8), POINTER, DIMENSION(:) :: nax_corr => NULL() !< Non-axisymmetric compensations
@@ -51,6 +53,8 @@ CONTAINS
   PROCEDURE :: get_nax => fit_dummy_nax_corr
   !> Does constraint use parallelism in calculation?
   PROCEDURE :: is_parallel => fit_dummy_parallel
+  !> Locate evaluation point(s) in the mesh
+  PROCEDURE :: locate => fit_dummy_locate
   !> Destructor
   PROCEDURE :: destroy => fit_destroy
 END TYPE fit_constraint
@@ -65,6 +69,16 @@ CONTAINS
   !> Evaluate constraint value
   PROCEDURE :: eval => fit_coil_eval
 END TYPE coil_constraint
+!---------------------------------------------------------------------------------
+!> Coil total current constraint: the coil's current plus its share of the virtual vertical stability coil
+!---------------------------------------------------------------------------------
+TYPE, EXTENDS(coil_constraint) :: coil_total_constraint
+CONTAINS
+  !> Compute error
+  PROCEDURE :: error => fit_coil_total_error
+  !> Evaluate constraint value
+  PROCEDURE :: eval => fit_coil_total_eval
+END TYPE coil_total_constraint
 !---------------------------------------------------------------------------------
 !> Virtual VSC current constraint
 !---------------------------------------------------------------------------------
@@ -91,7 +105,48 @@ CONTAINS
   PROCEDURE :: eval => fit_field_eval
   !> Setup 3D error field compensation information
   PROCEDURE :: setup_comp => fit_field_setup_comp
+  !> Locate evaluation point in the mesh
+  PROCEDURE :: locate => fit_field_locate
 END TYPE field_constraint
+!---------------------------------------------------------------------------------
+!> Motional Stark effect (MSE) pitch angle constraint
+!!
+!! \f$ \tan \gamma = (c_0 B_Z + c_1 B_R + c_2 B_\phi + c_3 E_R) /
+!! (c_4 B_Z + c_5 B_R + c_6 B_\phi + c_7 E_R + c_8 E_Z) \f$ (IMAS coefficient order; `coefs(k+1)` holds
+!! \f$ c_k \f$), with the field evaluated as for \ref field_constraint
+!---------------------------------------------------------------------------------
+TYPE, EXTENDS(field_constraint) :: mse_constraint
+  INTEGER(4) :: quantity = 1 !< Measured quantity (1 -> \f$ \tan \gamma \f$, 2 -> \f$ \gamma \f$ [rad])
+  REAL(8) :: coefs(9) = 0.d0 !< Geometry coefficients \f$ c_0 \ldots c_8 \f$ (IMAS order)
+  REAL(8) :: efield(2) = 0.d0 !< Radial and vertical electric field \f$ (E_R, E_Z) \f$ [V/m]
+CONTAINS
+  !> Evaluate constraint value
+  PROCEDURE :: eval => fit_mse_eval
+  !> Setup 3D error field compensation information (none for MSE)
+  PROCEDURE :: setup_comp => fit_mse_setup_comp
+END TYPE mse_constraint
+!---------------------------------------------------------------------------------
+!> Finite-length magnetic field probe constraint
+!!
+!! The field component along the normal `v` is averaged over `npts` points, the midpoints of `npts` equal
+!! parts of a straight segment of length |`length`| centered on the probe location. The segment lies along
+!! the poloidal (R, Z) projection of `v` for `length` > 0 and perpendicular to it (that projection rotated
+!! by +90 degrees in the R-Z plane) for `length` < 0.
+!---------------------------------------------------------------------------------
+TYPE, EXTENDS(field_constraint) :: flfield_constraint
+  INTEGER(4) :: npts = 1 !< Number of averaging points
+  REAL(8) :: length = 0.d0 !< Signed probe length [m]
+  INTEGER(4), POINTER, DIMENSION(:) :: cells => NULL() !< Cells containing the averaging points
+  REAL(8), POINTER, DIMENSION(:,:) :: fs => NULL() !< Logical coordinates of the averaging points
+  REAL(8), POINTER, DIMENSION(:,:) :: pts => NULL() !< Averaging points (R, Z, 0)
+CONTAINS
+  !> Evaluate constraint value
+  PROCEDURE :: eval => fit_flfield_eval
+  !> Place and locate the averaging points in the mesh
+  PROCEDURE :: locate => fit_flfield_locate
+  !> Destructor
+  PROCEDURE :: destroy => fit_flfield_destroy
+END TYPE flfield_constraint
 !---------------------------------------------------------------------------------
 !> Flux loop constraint
 !---------------------------------------------------------------------------------
@@ -104,6 +159,8 @@ CONTAINS
   PROCEDURE :: error => fit_flux_error
   !> Evaluate constraint value
   PROCEDURE :: eval => fit_flux_eval
+  !> Locate evaluation point in the mesh
+  PROCEDURE :: locate => fit_flux_locate
 END TYPE flux_constraint
 !---------------------------------------------------------------------------------
 !> Saddle loop constraint
@@ -122,6 +179,8 @@ CONTAINS
   PROCEDURE :: eval => fit_saddle_eval
   !> Setup 3D error field compensation information
   PROCEDURE :: setup_comp => fit_saddle_setup_comp
+  !> Locate the legs in the mesh
+  PROCEDURE :: locate => fit_saddle_locate
 END TYPE saddle_constraint
 !---------------------------------------------------------------------------------
 !> Toroidal current constraint
@@ -157,6 +216,8 @@ CONTAINS
   PROCEDURE :: error => fit_press_error
   !> Evaluate constraint value
   PROCEDURE :: eval => fit_press_eval
+  !> Locate evaluation point in the mesh
+  PROCEDURE :: locate => fit_press_locate
 END TYPE press_constraint
 !---------------------------------------------------------------------------------
 !> Safety factor constraint
@@ -205,9 +266,11 @@ LOGICAL, PRIVATE :: fit_F0 = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fixed_centering = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: linearized_fit = .FALSE. !< Needs docs
 TYPE(fit_constraint_ptr), POINTER, DIMENSION(:) :: conlist => NULL() !< Needs docs
+TYPE(oft_lag_brinterp) :: fit_psi_interp !< Flux interpolator shared by all constraint evaluations of one pass
+TYPE(oft_lag_bginterp) :: fit_gpsi_interp !< Flux gradient interpolator sharing the values of \ref fit_psi_interp
 !---
 PUBLIC fit_constraint, field_constraint, itor_constraint, fit_pm
-PUBLIC fit_constraint_ptr, fit_gs, fit_gs_error, fit_load, fit_gs_setup, fit_gs_destroy
+PUBLIC fit_constraint_ptr, fit_gs, fit_gs_error, fit_load, fit_gs_setup, fit_gs_destroy, fit_gs_locate
 CONTAINS
 !---------------------------------------------------------------------------------
 !> Needs Docs
@@ -246,24 +309,45 @@ TYPE(fit_constraint_ptr), POINTER, DIMENSION(:), INTENT(in) :: constraints !< Ne
 CHARACTER(LEN=*), INTENT(in) :: outpath !< Needs docs
 REAL(r8), OPTIONAL, INTENT(inout) :: error_mat(:,:) !< Error matrix
 integer(4) :: i,io_unit
-!---Evaluate errors
+real(8) :: err,model
+!---Evaluate errors (the error and the modeled signal of a constraint come from one evaluation)
 gs_active=>gs
+CALL fit_interp_setup(gs)
 IF(PRESENT(error_mat))THEN
   DO i=1,SIZE(constraints)
-    error_mat(1,i)=constraints(i)%con%error(gs)
-    error_mat(2,i)=constraints(i)%con%eval(gs)
+    error_mat(1,i)=fit_con_error(constraints(i)%con,gs,model)
+    error_mat(2,i)=model
     error_mat(3,i)=constraints(i)%con%val
     error_mat(4,i)=constraints(i)%con%get_nax(gs)
   END DO
 ELSE
   OPEN(NEWUNIT=io_unit,FILE=TRIM(outpath))
   DO i=1,SIZE(constraints)
-    WRITE(io_unit,'(I8,4ES20.12)')i,constraints(i)%con%error(gs),constraints(i)%con%eval(gs),constraints(i)%con%val, &
-    constraints(i)%con%get_nax(gs)
+    err=fit_con_error(constraints(i)%con,gs,model)
+    WRITE(io_unit,'(I8,4ES20.12)')i,err,model,constraints(i)%con%val,constraints(i)%con%get_nax(gs)
   END DO
   CLOSE(io_unit)
 END IF
+CALL fit_interp_delete
 END SUBROUTINE fit_gs_error
+!---------------------------------------------------------------------------------
+!> Locate the evaluation points of all constraints in the mesh and report those moved onto the boundary
+!!
+!! Off-mesh points are moved to the nearest boundary node, as on first evaluation; locating first does not
+!! change any later evaluation.
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_gs_locate(gs,constraints,loc_mat)
+TYPE(gs_equil), TARGET, INTENT(inout) :: gs !< Equilibrium
+TYPE(fit_constraint_ptr), POINTER, DIMENSION(:), INTENT(in) :: constraints !< Constraints
+REAL(8), INTENT(inout) :: loc_mat(:,:) !< Per constraint: number of moved points, largest distance moved [m] [2,ncons]
+INTEGER(4) :: i
+gs_active=>gs
+DO i=1,SIZE(constraints)
+  CALL constraints(i)%con%locate(gs)
+  loc_mat(1,i)=REAL(constraints(i)%con%nproj,8)
+  loc_mat(2,i)=constraints(i)%con%proj_dist
+END DO
+END SUBROUTINE fit_gs_locate
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
@@ -498,10 +582,12 @@ ELSE
 END IF
 !---
 OPEN(NEWUNIT=io_unit,FILE=TRIM(outpath))
+CALL fit_interp_setup(gs_active)
 DO i=1,ncons
   WRITE(io_unit,'(I8,4ES20.12)')i,error(i),conlist(i)%con%eval(gs_active),conlist(i)%con%val, &
   conlist(i)%con%get_nax(gs_active)
 END DO
+CALL fit_interp_delete
 CLOSE(io_unit)
 OPEN(NEWUNIT=io_unit,FILE=TRIM(outpath)//'_cofs')
 WRITE(io_unit,*)ncofs
@@ -756,6 +842,7 @@ IF(iflag==1)THEN
   !---
   abs_err=0.d0
   rel_err=0.d0
+  CALL fit_interp_setup(gs_active)
   !$omp parallel do schedule(dynamic,1)
   DO i=1,m
     IF(conlist(i)%con%is_parallel())CYCLE
@@ -768,6 +855,14 @@ IF(iflag==1)THEN
       IF(ABS(conlist(i)%con%val)>1.d-10)rel_err(i)=abs_err(i)/conlist(i)%con%val
     END IF
   END DO
+  !---Unused constraints (weight zero) do not count in the printed maximum errors
+  DO i=1,m
+    IF(conlist(i)%con%wt<=0.d0)THEN
+      abs_err(i)=0.d0
+      rel_err(i)=0.d0
+    END IF
+  END DO
+  CALL fit_interp_delete
   IF(ierr==0)THEN
     IF(SQRT(SUM(err**2))<chi_best)THEN
       chi_best=SQRT(SUM(err**2))
@@ -1074,16 +1169,18 @@ IF(ierr<0)THEN
   END DO
   IF(.NOT.gs_active%device%free)gs_active%ffp_scale=ffp_scalein
 ELSE
+  CALL fit_interp_setup(gs_active) ! Outside the parallel loop: evaluations only read the interpolators
   !$omp parallel do schedule(dynamic,1)
   DO i=1,m
     IF(conlist(i)%con%is_parallel())CYCLE
-    err(i)=conlist(i)%con%error(gs_active)
+    err(i)=fit_con_error(conlist(i)%con,gs_active)
   END DO
   DO i=1,m
     IF(conlist(i)%con%is_parallel())THEN
-      err(i)=conlist(i)%con%error(gs_active)
+      err(i)=fit_con_error(conlist(i)%con,gs_active)
     END IF
   END DO
+  CALL fit_interp_delete
 END IF
 END SUBROUTINE run_err
 !---------------------------------------------------------------------------------
@@ -1094,6 +1191,7 @@ CHARACTER(LEN=*), INTENT(in) :: filename !< Needs docs
 TYPE(fit_constraint_ptr), POINTER, INTENT(out) :: cons(:) !< Needs docs
 !---
 TYPE(coil_constraint), POINTER :: coil_con
+TYPE(coil_total_constraint), POINTER :: coil_total_con
 TYPE(field_constraint), POINTER :: field_con
 TYPE(flux_constraint), POINTER :: flux_con
 TYPE(saddle_constraint), POINTER :: saddle_con
@@ -1102,6 +1200,8 @@ TYPE(dflux_constraint), POINTER :: dflux_con
 TYPE(press_constraint), POINTER :: press_con
 ! TYPE(injlam_constraint), POINTER :: injlam_con
 TYPE(q_constraint), POINTER :: q_con
+TYPE(mse_constraint), POINTER :: mse_con
+TYPE(flfield_constraint), POINTER :: flfield_con
 !---
 INTEGER(4) :: i,j,k,n,m,npsi,io_unit,ncons,neddy
 REAL(8) :: rtmp(2)
@@ -1194,6 +1294,33 @@ DO i=1,n
       READ(io_unit,*,END=300)coil_con%coil
       READ(io_unit,*,END=300)coil_con%val,coil_con%wt
       cons(j)%con=>coil_con
+    CASE(15)
+      ALLOCATE(coil_total_con)
+      READ(io_unit,*,END=300)coil_total_con%coil
+      READ(io_unit,*,END=300)coil_total_con%val,coil_total_con%wt
+      cons(j)%con=>coil_total_con
+    CASE(13)
+      ALLOCATE(mse_con)
+      READ(io_unit,*,END=300)rtmp,mse_con%phi
+      READ(io_unit,*,END=300)mse_con%coefs
+      READ(io_unit,*,END=300)mse_con%efield
+      READ(io_unit,*,END=300)mse_con%quantity
+      READ(io_unit,*,END=300)mse_con%val,mse_con%wt
+      IF((mse_con%quantity<1).OR.(mse_con%quantity>2))CALL oft_abort('Invalid MSE quantity.','fit_load',__FILE__)
+      mse_con%r(1:2)=rtmp
+      cons(j)%con=>mse_con
+    CASE(14)
+      ALLOCATE(flfield_con)
+      READ(io_unit,*,END=300)rtmp,flfield_con%phi
+      READ(io_unit,*,END=300)flfield_con%v
+      READ(io_unit,*,END=300)flfield_con%length,flfield_con%npts
+      READ(io_unit,*,END=300)flfield_con%val,flfield_con%wt
+      IF(flfield_con%npts<1)CALL oft_abort('Invalid number of probe averaging points.','fit_load',__FILE__)
+      IF((flfield_con%length/=0.d0).AND.(ABS(flfield_con%v(1))+ABS(flfield_con%v(3))<=0.d0)) &
+        CALL oft_abort('Finite-length probe requires a poloidal normal component.','fit_load',__FILE__)
+      flfield_con%r(1:2)=rtmp
+      neddy=neddy+1
+      cons(j)%con=>flfield_con
     CASE DEFAULT
       CALL oft_abort('Invalid constraint type.','fit_load',__FILE__)
   END SELECT
@@ -1231,14 +1358,28 @@ RETURN
                    'fit_load',__FILE__)
 END SUBROUTINE fit_load
 !---------------------------------------------------------------------------------
+!> Weighted error of a constraint, zero for an unused constraint (weight zero) even where its modeled signal is
+!! not finite, so an unused row never enters the fit
+!---------------------------------------------------------------------------------
+FUNCTION fit_con_error(con,gs,model) RESULT(err)
+CLASS(fit_constraint), INTENT(inout) :: con !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
+REAL(8) :: err !< Weighted error
+err=con%error(gs,model)
+IF(con%wt<=0.d0)err=0.d0
+END FUNCTION fit_con_error
+!---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
-FUNCTION fit_dummy_error(self,gs) RESULT(err)
+FUNCTION fit_dummy_error(self,gs,model) RESULT(err)
 CLASS(fit_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
 REAL(8) :: err !< Needs docs
 CALL oft_abort('No constraint type specified.','fit_dummy_error',__FILE__)
 err=0.d0
+IF(PRESENT(model))model=0.d0
 END FUNCTION fit_dummy_error
 !---------------------------------------------------------------------------------
 !> Needs Docs
@@ -1275,6 +1416,13 @@ LOGICAL :: is_parallel !< Needs docs
 is_parallel=.FALSE.
 END FUNCTION fit_dummy_parallel
 !---------------------------------------------------------------------------------
+!> Locate evaluation points (nothing to locate for constraints without a location)
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_dummy_locate(self,gs)
+CLASS(fit_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+END SUBROUTINE fit_dummy_locate
+!---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
 SUBROUTINE fit_destroy(self)
@@ -1286,11 +1434,13 @@ END SUBROUTINE fit_destroy
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
-FUNCTION fit_coil_error(self,gs) RESULT(err)
+FUNCTION fit_coil_error(self,gs,model) RESULT(err)
 CLASS(coil_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
 REAL(8) :: err !< Needs docs
 err = (gs%coil_currs(self%coil)/mu0 - self%val)*self%wt
+IF(PRESENT(model))model=self%eval(gs)
 END FUNCTION fit_coil_error
 !---------------------------------------------------------------------------------
 !> Needs Docs
@@ -1302,13 +1452,38 @@ REAL(8) :: val !< Needs docs
 val = gs%coil_currs(self%coil)/mu0
 END FUNCTION fit_coil_eval
 !---------------------------------------------------------------------------------
+!> Compute coil total current constraint error, with the sign of \ref fit_coil_error
+!---------------------------------------------------------------------------------
+FUNCTION fit_coil_total_error(self,gs,model) RESULT(err)
+CLASS(coil_total_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
+REAL(8) :: err !< Weighted error (model - value)*weight
+REAL(8) :: total
+total = self%eval(gs)
+err = (total - self%val)*self%wt
+IF(PRESENT(model))model=total
+END FUNCTION fit_coil_total_error
+!---------------------------------------------------------------------------------
+!> Evaluate coil total current constraint: the coil's current plus its share of the virtual vertical stability
+!! coil [A] (the quantity returned by `tokamaker_get_coil_currents`)
+!---------------------------------------------------------------------------------
+FUNCTION fit_coil_total_eval(self,gs) RESULT(val)
+CLASS(coil_total_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+REAL(8) :: val !< Total coil current [A]
+val = (gs%coil_currs(self%coil) + gs%device%coil_vcont(self%coil)*gs%vcontrol_val)/mu0
+END FUNCTION fit_coil_total_eval
+!---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
-FUNCTION fit_vcont_error(self,gs) RESULT(err)
+FUNCTION fit_vcont_error(self,gs,model) RESULT(err)
 CLASS(vcont_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
 REAL(8) :: err !< Needs docs
 err = (gs%vcontrol_val - self%val)*self%wt
+IF(PRESENT(model))model=self%eval(gs)
 END FUNCTION fit_vcont_error
 !---------------------------------------------------------------------------------
 !> Needs Docs
@@ -1322,12 +1497,14 @@ END FUNCTION fit_vcont_eval
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
-FUNCTION fit_q_error(self,gs) RESULT(err)
+FUNCTION fit_q_error(self,gs,model) RESULT(err)
 CLASS(q_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
 REAL(8) :: err !< Needs docs
 REAL(8) :: qval
 qval = self%eval(gs)
+IF(PRESENT(model))model=qval
 IF(qval<-1.d98)THEN ! Trace failed (-1.d99), skip the constraint
   CALL oft_warn('fit_q_error: q trace failed, constraint skipped')
   err = 0.d0
@@ -1400,11 +1577,13 @@ END FUNCTION fit_q_parallel
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
-FUNCTION fit_field_error(self,gs) RESULT(err)
+FUNCTION fit_field_error(self,gs,model) RESULT(err)
 CLASS(field_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
 REAL(8) :: err !< Needs docs
 err = self%eval(gs)
+IF(PRESENT(model))model=err
 IF(ASSOCIATED(self%nax_corr))err=err+DOT_PRODUCT(self%nax_corr,gs%device%cond_weights)
 err = (self%val - err)*self%wt
 END FUNCTION fit_field_error
@@ -1415,50 +1594,186 @@ FUNCTION fit_field_eval(self,gs) RESULT(val)
 CLASS(field_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
 REAL(8) :: val !< Needs docs
-TYPE(oft_lag_brinterp) :: psi_eval
-TYPE(oft_lag_bginterp) :: psi_geval
-REAL(8) :: goptmp(3,3),v,psi(1),gpsi(3),rmin,rdiff,btmp(3)
-INTEGER(4) :: i,ip
-CLASS(oft_bmesh), POINTER :: smesh
-smesh=>gs%device%mesh
-IF(self%cell==0)THEN
-  call bmesh_findcell(smesh,self%cell,self%r,self%f)
-  IF((minval(self%f)<-1.d-6).OR.(maxval(self%f)>1.d0+1.d-6))THEN
-    ip=0
-    rmin=1.d99
-    DO i=1,smesh%nbp
-      rdiff=SUM((self%r-smesh%r(:,smesh%lbp(i)))**2)
-      IF(rdiff<rmin)THEN
-        rmin=rdiff
-        ip=i
-      END IF
-    END DO
-    IF(oft_debug_print(1))WRITE(*,*)'Point projected',self%r,smesh%r(:,smesh%lbp(ip))
-    self%r=smesh%r(:,smesh%lbp(ip))
-    self%cell=0
-    call bmesh_findcell(smesh,self%cell,self%r,self%f)
-  END IF
-END IF
-!---
-psi_eval%u=>gs%psi
-CALL psi_eval%setup(gs%device%fe_rep)
-psi_geval%u=>gs%psi
-CALL psi_geval%setup(gs%device%fe_rep)
-call smesh%jacobian(self%cell,self%f,goptmp,v)
-call psi_eval%interp(self%cell,self%f,goptmp,psi)
-call psi_geval%interp(self%cell,self%f,goptmp,gpsi)
-CALL psi_eval%delete()
-CALL psi_geval%delete()
-btmp(1)= -gs%psiscale*gpsi(2)/self%r(1)
-IF(gs%mode==0)THEN
-  btmp(2)= gs%psiscale*(gs%ffp_scale*gs%I%f(psi(1))+gs%I%f_offset)/self%r(1)
-ELSE
-  btmp(2)=gs%psiscale*SIGN(1.d0,gs%I%f_offset)*SQRT(gs%ffp_scale*gs%I%f(psi(1)) + gs%I%f_offset**2)/self%r(1)
-END IF
-btmp(3)= gs%psiscale*gpsi(1)/self%r(1)
+REAL(8) :: btmp(3)
+IF(self%cell==0)CALL fit_locate_point(gs%device%mesh,self%r,self%cell,self%f,self%nproj,self%proj_dist)
+CALL fit_bvec_eval(gs,self%cell,self%f,self%r,btmp)
 !---
 val = DOT_PRODUCT(btmp,self%v)
 END FUNCTION fit_field_eval
+!---------------------------------------------------------------------------------
+!> Locate field constraint point in the mesh
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_field_locate(self,gs)
+CLASS(field_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+IF(self%cell==0)CALL fit_locate_point(gs%device%mesh,self%r,self%cell,self%f,self%nproj,self%proj_dist)
+END SUBROUTINE fit_field_locate
+!---------------------------------------------------------------------------------
+!> Find the mesh cell containing a constraint point
+!!
+!! A point outside the mesh is moved to the nearest boundary node; the move is counted in `nproj` and its
+!! distance kept in `proj_dist` if it is the largest so far
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_locate_point(smesh,r,cell,f,nproj,proj_dist)
+CLASS(oft_bmesh), INTENT(in) :: smesh !< Mesh
+REAL(8), INTENT(inout) :: r(3) !< Location of the point (R, Z, 0); replaced by the boundary node if projected
+INTEGER(4), INTENT(inout) :: cell !< Cell containing the point (0 on input)
+REAL(8), INTENT(out) :: f(3) !< Logical coordinates of the point in `cell`
+INTEGER(4), INTENT(inout) :: nproj !< Number of points moved onto the boundary
+REAL(8), INTENT(inout) :: proj_dist !< Largest distance a point was moved [m]
+REAL(8) :: rmin,rdiff
+INTEGER(4) :: i,ip
+CALL bmesh_findcell(smesh,cell,r,f)
+IF((MINVAL(f)<-1.d-6).OR.(MAXVAL(f)>1.d0+1.d-6))THEN
+  ip=0
+  rmin=1.d99
+  DO i=1,smesh%nbp
+    rdiff=SUM((r-smesh%r(:,smesh%lbp(i)))**2)
+    IF(rdiff<rmin)THEN
+      rmin=rdiff
+      ip=i
+    END IF
+  END DO
+  IF(oft_debug_print(1))WRITE(*,*)'Point projected',r,smesh%r(:,smesh%lbp(ip))
+  nproj=nproj+1
+  proj_dist=MAX(proj_dist,SQRT(rmin))
+  r=smesh%r(:,smesh%lbp(ip))
+  cell=0
+  CALL bmesh_findcell(smesh,cell,r,f)
+END IF
+END SUBROUTINE fit_locate_point
+!---------------------------------------------------------------------------------
+!> Set up the flux and flux gradient interpolators shared by all constraint evaluations of one pass
+!!
+!! Called outside any parallel region before a pass over the constraints, and paired with
+!! \ref fit_interp_delete after it; \f$ \psi \f$ must not change in between. Evaluations, also from several
+!! threads, only read the interpolators.
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_interp_setup(gs)
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+IF(ASSOCIATED(fit_psi_interp%vals))CALL oft_abort('Interpolators already set up','fit_interp_setup',__FILE__)
+fit_psi_interp%u=>gs%psi
+CALL fit_psi_interp%setup(gs%device%fe_rep)
+CALL fit_gpsi_interp%shared_setup(fit_psi_interp)
+END SUBROUTINE fit_interp_setup
+!---------------------------------------------------------------------------------
+!> Delete the interpolators set up by \ref fit_interp_setup
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_interp_delete
+CALL fit_gpsi_interp%delete()
+CALL fit_psi_interp%delete()
+END SUBROUTINE fit_interp_delete
+!---------------------------------------------------------------------------------
+!> Check that the shared interpolators are set up on the flux of `gs`
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_interp_check(gs,caller)
+TYPE(gs_equil), INTENT(in) :: gs !< Equilibrium
+CHARACTER(LEN=*), INTENT(in) :: caller !< Calling routine (for the error message)
+IF(.NOT.ASSOCIATED(fit_psi_interp%u,gs%psi))CALL oft_abort('Interpolators not set up for this equilibrium', &
+  caller,__FILE__)
+END SUBROUTINE fit_interp_check
+!---------------------------------------------------------------------------------
+!> Evaluate the magnetic field \f$ (B_R, B_\phi, B_Z) \f$ at a point already located in the mesh
+!!
+!! The toroidal field uses \f$ F(\psi) \f$ at the point (no in-plasma test), as all field constraints do
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_bvec_eval(gs,cell,f,r,btmp)
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+INTEGER(4), INTENT(in) :: cell !< Cell containing the point
+REAL(8), INTENT(in) :: f(3) !< Logical coordinates of the point in `cell`
+REAL(8), INTENT(in) :: r(3) !< Location of the point (R, Z, 0)
+REAL(8), INTENT(out) :: btmp(3) !< Field \f$ (B_R, B_\phi, B_Z) \f$ [T]
+REAL(8) :: goptmp(3,3),v,psi(1),gpsi(3)
+CALL fit_interp_check(gs,'fit_bvec_eval')
+CALL gs%device%mesh%jacobian(cell,f,goptmp,v)
+CALL fit_psi_interp%interp(cell,f,goptmp,psi)
+CALL fit_gpsi_interp%interp(cell,f,goptmp,gpsi)
+btmp(1)= -gs%psiscale*gpsi(2)/r(1)
+IF(gs%mode==0)THEN
+  btmp(2)= gs%psiscale*(gs%ffp_scale*gs%I%f(psi(1))+gs%I%f_offset)/r(1)
+ELSE
+  btmp(2)=gs%psiscale*SIGN(1.d0,gs%I%f_offset)*SQRT(gs%ffp_scale*gs%I%f(psi(1)) + gs%I%f_offset**2)/r(1)
+END IF
+btmp(3)= gs%psiscale*gpsi(1)/r(1)
+END SUBROUTINE fit_bvec_eval
+!---------------------------------------------------------------------------------
+!> Evaluate MSE constraint: \f$ \tan \gamma \f$ or \f$ \gamma = \arctan(\tan \gamma) \f$ [rad]
+!---------------------------------------------------------------------------------
+FUNCTION fit_mse_eval(self,gs) RESULT(val)
+CLASS(mse_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+REAL(8) :: val !< Modeled \f$ \tan \gamma \f$ or \f$ \gamma \f$ (NaN if the denominator is zero)
+REAL(8) :: btmp(3),num,den
+IF(self%cell==0)CALL fit_locate_point(gs%device%mesh,self%r,self%cell,self%f,self%nproj,self%proj_dist)
+CALL fit_bvec_eval(gs,self%cell,self%f,self%r,btmp)
+num = self%coefs(1)*btmp(3) + self%coefs(2)*btmp(1) + self%coefs(3)*btmp(2) + self%coefs(4)*self%efield(1)
+den = self%coefs(5)*btmp(3) + self%coefs(6)*btmp(1) + self%coefs(7)*btmp(2) + self%coefs(8)*self%efield(1) &
+  + self%coefs(9)*self%efield(2)
+IF(den==0.d0)THEN ! Undefined: NaN marks the evaluation as failed in the fit (as any NaN constraint value)
+  val = ieee_value(val,ieee_quiet_nan)
+  RETURN
+END IF
+val = num/den
+IF(self%quantity==2)val = ATAN(val)
+END FUNCTION fit_mse_eval
+!---------------------------------------------------------------------------------
+!> No 3D error field compensation for MSE constraints
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_mse_setup_comp(self)
+CLASS(mse_constraint), INTENT(inout) :: self !< Constraint
+self%ncomp=0
+END SUBROUTINE fit_mse_setup_comp
+!---------------------------------------------------------------------------------
+!> Evaluate finite-length probe constraint: mean of \f$ \mathbf{B} \cdot \mathbf{v} \f$ over the averaging points
+!---------------------------------------------------------------------------------
+FUNCTION fit_flfield_eval(self,gs) RESULT(val)
+CLASS(flfield_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+REAL(8) :: val !< Modeled signal
+INTEGER(4) :: k
+REAL(8) :: btmp(3)
+IF(.NOT.ASSOCIATED(self%cells))CALL fit_flfield_locate(self,gs)
+val=0.d0
+DO k=1,self%npts
+  CALL fit_bvec_eval(gs,self%cells(k),self%fs(:,k),self%pts(:,k),btmp)
+  val=val+DOT_PRODUCT(btmp,self%v)
+END DO
+val=val/REAL(self%npts,8)
+END FUNCTION fit_flfield_eval
+!---------------------------------------------------------------------------------
+!> Place and locate the averaging points of a finite-length probe (off-mesh points are projected)
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_flfield_locate(self,gs)
+CLASS(flfield_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+INTEGER(4) :: k
+REAL(8) :: t(2),tnorm,s
+IF(ASSOCIATED(self%cells))RETURN
+ALLOCATE(self%cells(self%npts),self%fs(3,self%npts),self%pts(3,self%npts))
+t=0.d0
+tnorm=SQRT(self%v(1)**2+self%v(3)**2)
+IF(tnorm>0.d0)THEN
+  IF(self%length>=0.d0)THEN
+    t=[self%v(1),self%v(3)]/tnorm
+  ELSE
+    t=[-self%v(3),self%v(1)]/tnorm
+  END IF
+END IF
+DO k=1,self%npts
+  s=(REAL(k-1,8)-0.5d0*REAL(self%npts-1,8))*ABS(self%length)/REAL(self%npts,8)
+  self%pts(:,k)=[self%r(1)+s*t(1),self%r(2)+s*t(2),0.d0]
+  self%cells(k)=0
+  CALL fit_locate_point(gs%device%mesh,self%pts(:,k),self%cells(k),self%fs(:,k),self%nproj,self%proj_dist)
+END DO
+END SUBROUTINE fit_flfield_locate
+!---------------------------------------------------------------------------------
+!> Destroy finite-length probe constraint
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_flfield_destroy(self)
+CLASS(flfield_constraint), INTENT(inout) :: self !< Constraint
+IF(ASSOCIATED(self%cells))DEALLOCATE(self%cells,self%fs,self%pts)
+CALL fit_destroy(self)
+END SUBROUTINE fit_flfield_destroy
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
@@ -1472,12 +1787,14 @@ END SUBROUTINE fit_field_setup_comp
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
-FUNCTION fit_flux_error(self,gs) RESULT(err)
+FUNCTION fit_flux_error(self,gs,model) RESULT(err)
 CLASS(flux_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
 REAL(8) :: err !< Needs docs
 REAL(8) :: psitmp
 psitmp = self%eval(gs)
+IF(PRESENT(model))model=psitmp
 err = (self%val - psitmp)*self%wt
 END FUNCTION fit_flux_error
 !---------------------------------------------------------------------------------
@@ -1487,46 +1804,35 @@ FUNCTION fit_flux_eval(self,gs) RESULT(val)
 CLASS(flux_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
 REAL(8) :: val !< Needs docs
-TYPE(oft_lag_brinterp) :: psi_eval
-REAL(8) :: goptmp(3,3),v,psi(1),rmin,rdiff
-INTEGER(4) :: i,ip
+REAL(8) :: goptmp(3,3),v,psi(1)
 CLASS(oft_bmesh), POINTER :: smesh
 smesh=>gs%device%mesh
-IF(self%cell==0)THEN
-  call bmesh_findcell(smesh,self%cell,self%r,self%f)
-  IF((minval(self%f)<-1.d-6).OR.(maxval(self%f)>1.d0+1.d-6))THEN
-    ip=0
-    rmin=1.d99
-    DO i=1,smesh%nbp
-      rdiff=SUM((self%r-smesh%r(:,smesh%lbp(i)))**2)
-      IF(rdiff<rmin)THEN
-        rmin=rdiff
-        ip=i
-      END IF
-    END DO
-    IF(oft_debug_print(1))WRITE(*,*)'Point projected',self%r,smesh%r(:,smesh%lbp(ip))
-    self%r=smesh%r(:,smesh%lbp(ip))
-    self%cell=0
-    call bmesh_findcell(smesh,self%cell,self%r,self%f)
-  END IF
-END IF
+IF(self%cell==0)CALL fit_locate_point(smesh,self%r,self%cell,self%f,self%nproj,self%proj_dist)
 !---
-psi_eval%u=>gs%psi
-CALL psi_eval%setup(gs%device%fe_rep)
+CALL fit_interp_check(gs,'fit_flux_eval')
 call smesh%jacobian(self%cell,self%f,goptmp,v)
-call psi_eval%interp(self%cell,self%f,goptmp,psi)
-CALL psi_eval%delete()
+call fit_psi_interp%interp(self%cell,self%f,goptmp,psi)
 !---
 val = psi(1)*2.d0*pi
 END FUNCTION fit_flux_eval
 !---------------------------------------------------------------------------------
+!> Locate flux loop point in the mesh
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_flux_locate(self,gs)
+CLASS(flux_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+IF(self%cell==0)CALL fit_locate_point(gs%device%mesh,self%r,self%cell,self%f,self%nproj,self%proj_dist)
+END SUBROUTINE fit_flux_locate
+!---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
-FUNCTION fit_saddle_error(self,gs) RESULT(err)
+FUNCTION fit_saddle_error(self,gs,model) RESULT(err)
 CLASS(saddle_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
 REAL(8) :: err !< Needs docs
 err = self%eval(gs)
+IF(PRESENT(model))model=err
 IF(ASSOCIATED(self%nax_corr))err=err+DOT_PRODUCT(self%nax_corr,gs%device%cond_weights)
 err = (self%val - err)*self%wt
 END FUNCTION fit_saddle_error
@@ -1537,27 +1843,34 @@ FUNCTION fit_saddle_eval(self,gs) RESULT(val)
 CLASS(saddle_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
 REAL(8) :: val !< Needs docs
-TYPE(oft_lag_brinterp) :: psi_eval
 REAL(8) :: goptmp(3,3),psi(1,2)
 INTEGER(4) :: i
-IF(self%cells(1)==0)THEN
-  DO i=1,2
-    call bmesh_findcell(gs%device%mesh,self%cells(i),self%r(:,i),self%f(:,i))
-    IF((MINVAL(self%f(:,i))<-1.d-6).OR.(MAXVAL(self%f(:,i))>1.d0+1.d-6))THEN
-      CALL oft_abort("Saddle coil off mesh","fit_saddle_error",__FILE__)
-    END IF
-  END DO
-END IF
+IF(ANY(self%cells==0))CALL self%locate(gs)
 !---
-psi_eval%u=>gs%psi
-CALL psi_eval%setup(gs%device%fe_rep)
+CALL fit_interp_check(gs,'fit_saddle_eval')
 DO i=1,2
-  call psi_eval%interp(self%cells(i),self%f(:,i),goptmp,psi(:,i))
+  call fit_psi_interp%interp(self%cells(i),self%f(:,i),goptmp,psi(:,i))
 END DO
-CALL psi_eval%delete
 !---
 val = -(psi(1,1)-psi(1,2))*self%width
 END FUNCTION fit_saddle_eval
+!---------------------------------------------------------------------------------
+!> Locate both legs of a saddle loop in the mesh; a leg off the mesh is moved to the nearest boundary node, as
+!! for other constraints (\ref fit_locate_point)
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_saddle_locate(self,gs)
+CLASS(saddle_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+INTEGER(4) :: i
+REAL(8) :: r(3),f(3)
+DO i=1,2
+  IF(self%cells(i)/=0)CYCLE
+  r=self%r(:,i)
+  CALL fit_locate_point(gs%device%mesh,r,self%cells(i),f,self%nproj,self%proj_dist)
+  self%r(:,i)=r
+  self%f(:,i)=f
+END DO
+END SUBROUTINE fit_saddle_locate
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
@@ -1588,12 +1901,14 @@ END SUBROUTINE fit_saddle_setup_comp
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
-FUNCTION fit_itor_error(self,gs) RESULT(err)
+FUNCTION fit_itor_error(self,gs,model) RESULT(err)
 CLASS(itor_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
 REAL(8) :: err !< Needs docs
 REAL(8) :: itor
 itor = self%eval(gs)
+IF(PRESENT(model))model=itor
 err = (self%val - itor)*self%wt
 END FUNCTION fit_itor_error
 !---------------------------------------------------------------------------------
@@ -1618,12 +1933,14 @@ END FUNCTION fit_itor_parallel
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
-FUNCTION fit_dflux_error(self,gs) RESULT(err)
+FUNCTION fit_dflux_error(self,gs,model) RESULT(err)
 CLASS(dflux_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present)
 REAL(8) :: err !< Needs docs
 REAL(8) :: dflux
 dflux=self%eval(gs)
+IF(PRESENT(model))model=dflux
 err = (self%val - dflux)*self%wt
 END FUNCTION fit_dflux_error
 !---------------------------------------------------------------------------------
@@ -1638,19 +1955,20 @@ END FUNCTION fit_dflux_eval
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
-FUNCTION fit_press_error(self,gs) RESULT(err)
+FUNCTION fit_press_error(self,gs,model) RESULT(err)
 CLASS(press_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
+REAL(8), OPTIONAL, INTENT(out) :: model !< Modeled signal, the value of `eval` (if present; without the guidance
+!! value used for the error outside the plasma)
 REAL(8) :: err !< Needs docs
 REAL(8) :: press,psi(1),goptmp(3,4)
-TYPE(oft_lag_brinterp) :: psi_eval
 LOGICAL :: in_plasma
 press = self%eval(gs)
+IF(PRESENT(model))model=press
 !---Handle outside plasma guidance
 IF(self%r(1)>0.d0)THEN
-  psi_eval%u=>gs%psi
-  CALL psi_eval%setup(gs%device%fe_rep)
-  call psi_eval%interp(self%cell,self%f,goptmp,psi)
+  CALL fit_interp_check(gs,'fit_press_error')
+  call fit_psi_interp%interp(self%cell,self%f,goptmp,psi)
   in_plasma=.TRUE.
   IF(gs_test_bounds(gs,self%r))THEN
     IF(psi(1)<=gs%plasma_bounds(1))in_plasma=.FALSE.
@@ -1661,7 +1979,6 @@ IF(self%r(1)>0.d0)THEN
     err=gs%psiscale*gs%psiscale*gs%p_scale*gs%P%f(gs%plasma_bounds(2))/mu0/(gs%plasma_bounds(2)-gs%plasma_bounds(1))
     press=err*(psi(1)-gs%plasma_bounds(1))
   END IF
-  CALL psi_eval%delete()
 END IF
 err = (self%val - press)*self%wt
 END FUNCTION fit_press_error
@@ -1672,40 +1989,28 @@ FUNCTION fit_press_eval(self,gs) RESULT(val)
 CLASS(press_constraint), INTENT(inout) :: self !< Needs docs
 TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
 REAL(8) :: val !< Needs docs
-TYPE(oft_lag_brinterp) :: psi_eval
-REAL(8) :: goptmp(3,3),v,psi(1),rmin,rdiff
-INTEGER(4) :: i,ip
+REAL(8) :: goptmp(3,3),v,psi(1)
 CLASS(oft_bmesh), POINTER :: smesh
 smesh=>gs%device%mesh
 IF(self%r(1)<0.d0)THEN ! Magnetic axis pressure constraint
   val = gs%psiscale*gs%psiscale*gs%p_scale*gs%P%f(gs%plasma_bounds(2))/mu0
   RETURN
 END IF
-IF(self%cell==0)THEN
-  call bmesh_findcell(smesh,self%cell,self%r,self%f)
-  IF((minval(self%f)<-1.d-6).OR.(maxval(self%f)>1.d0+1.d-6))THEN
-    ip=0
-    rmin=1.d99
-    DO i=1,smesh%nbp
-      rdiff=SUM((self%r-smesh%r(:,smesh%lbp(i)))**2)
-      IF(rdiff<rmin)THEN
-        rmin=rdiff
-        ip=i
-      END IF
-    END DO
-    IF(oft_debug_print(1))WRITE(*,*)'Point projected',self%r,smesh%r(:,smesh%lbp(ip))
-    self%r=smesh%r(:,smesh%lbp(ip))
-    self%cell=0
-    call bmesh_findcell(smesh,self%cell,self%r,self%f)
-  END IF
-END IF
+IF(self%cell==0)CALL fit_locate_point(smesh,self%r,self%cell,self%f,self%nproj,self%proj_dist)
 !---
-psi_eval%u=>gs%psi
-CALL psi_eval%setup(gs%device%fe_rep)
+CALL fit_interp_check(gs,'fit_press_eval')
 call smesh%jacobian(self%cell,self%f,goptmp,v)
-call psi_eval%interp(self%cell,self%f,goptmp,psi)
-CALL psi_eval%delete
+call fit_psi_interp%interp(self%cell,self%f,goptmp,psi)
 !---
 val = gs%psiscale*gs%psiscale*gs%p_scale*gs%P%f(psi(1))/mu0
 END FUNCTION fit_press_eval
+!---------------------------------------------------------------------------------
+!> Locate pressure constraint point in the mesh (none for the magnetic axis form, R < 0)
+!---------------------------------------------------------------------------------
+SUBROUTINE fit_press_locate(self,gs)
+CLASS(press_constraint), INTENT(inout) :: self !< Constraint
+TYPE(gs_equil), INTENT(inout) :: gs !< Equilibrium
+IF(self%r(1)<0.d0)RETURN
+IF(self%cell==0)CALL fit_locate_point(gs%device%mesh,self%r,self%cell,self%f,self%nproj,self%proj_dist)
+END SUBROUTINE fit_press_locate
 END MODULE oft_gs_fit
