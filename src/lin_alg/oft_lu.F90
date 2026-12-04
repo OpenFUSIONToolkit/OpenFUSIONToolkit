@@ -1650,6 +1650,10 @@ END SUBROUTINE strumpack_sparse_call
 #endif
 !------------------------------------------------------------------------------
 !> Check for thread safety
+!!
+!! "super" is thread safe for SuperLU 5.2.0 and later, including its column orderings
+!! (see @ref ilusolver_check_thread); calls to older or unknown versions are serialized
+!! (`superlu_solve` critical section).
 !------------------------------------------------------------------------------
 recursive function lusolver_check_thread(self) result(thread_safe)
 class(oft_lusolver), intent(inout) :: self
@@ -3669,10 +3673,13 @@ end subroutine ilusolver_setup_xml
 !> Check for thread safety
 !!
 !! Different solvers may be applied concurrently from different threads. SuperLU 5
-!! and later keep no global state in the factorization and solve ("super" package;
-!! checked for 5.2.1 and 6.0.1). Older versions use global storage, so their calls
-!! are serialized (`superlu_solve` critical section, shared with @ref oft_lusolver)
-!! and the solver reports itself as not thread safe.
+!! and later keep no global state in the factorization and solve ("super" package),
+!! including the column orderings computed by `get_perm_c` (the minimum degree
+!! orderings of `mmd.c`, whose f2c-generated routines used `static` locals up to
+!! SuperLU 4.3, COLAMD and the natural ordering): checked in the sources of 5.2.0
+!! to 7.0.1. The version is only known from 5.2.0 (`SUPERLU_MAJOR_VERSION`); calls to
+!! older or unknown versions are serialized (`superlu_solve` critical section, shared
+!! with @ref oft_lusolver) and the solver reports itself as not thread safe.
 !!
 !! @result Thread safe?
 !------------------------------------------------------------------------------
