@@ -197,9 +197,10 @@ END SUBROUTINE field_probe_eval
 !------------------------------------------------------------------------------
 !> Setup history file for repeated saves
 !------------------------------------------------------------------------------
-SUBROUTINE field_probe_setup_save(self,filename)
+SUBROUTINE field_probe_setup_save(self,filename,field_name)
 CLASS(field_probe), INTENT(inout) :: self
 CHARACTER(LEN=*), INTENT(in) :: filename !< Filename for history file
+CHARACTER(LEN=*), INTENT(in) :: field_name !< Field name for history file
 !---
 INTEGER(i4) :: i,j,io_unit
 CHARACTER(LEN=4) :: fid
@@ -208,11 +209,11 @@ CHARACTER(LEN=OFT_SLEN) :: desc_str
 self%filename=filename
 !---Setup history file
 IF(oft_env%head_proc)THEN
-100 FORMAT('B-Field? packed(',I2,',',I4,')')
+100 FORMAT('Packed field (',I2,',',I4,')')
   WRITE(desc_str,100)self%dim, self%nprobes
   CALL self%hist_file%setup(filename)
   CALL self%hist_file%add_field('time', 'r8', desc="Simulation time [s]")
-  CALL self%hist_file%add_field('B', 'r8', desc=desc_str, fsize=self%dim*self%nprobes)
+  CALL self%hist_file%add_field(field_name, 'r8', desc=desc_str, fsize=self%dim*self%nprobes)
   CALL self%hist_file%write_header
   CALL self%hist_file%open
   CALL self%hist_file%close
@@ -452,7 +453,7 @@ IF(raxis==2)ptind(2)=3
 !---Set quadrature order
 CALL mesh%quad_rule(quad_order,quad)
 tflux=0.d0
-!$omp parallel do default(firstprivate) shared(field,quad,raxis,ptind) private(curved) reduction(+:tflux)
+!$omp parallel do default(firstprivate) shared(mesh,field,quad,raxis,ptind) private(curved) reduction(+:tflux)
 DO i=1,mesh%nc
   curved=cell_is_curved(mesh,i)
   DO m=1,quad%np
@@ -484,7 +485,7 @@ DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(field,quad) private(curved) reduction(+:energy)
+!$omp parallel do default(firstprivate) shared(mesh,field,quad) private(curved) reduction(+:energy)
 DO i=1,mesh%nc
   curved=cell_is_curved(mesh,i)
   DO m=1,quad%np
@@ -514,7 +515,7 @@ DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(field,quad) private(curved) reduction(+:energy)
+!$omp parallel do default(firstprivate) shared(mesh,field,quad) private(curved) reduction(+:energy)
 DO i=1,mesh%nc
   curved=cell_is_curved(mesh,i)
   DO m=1,quad%np
@@ -543,7 +544,7 @@ DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(field,quad) reduction(+:energy)
+!$omp parallel do default(firstprivate) shared(mesh,field,quad) reduction(+:energy)
 do i=1,mesh%nc
   !---Loop over quadrature points
   do m=1,quad%np
@@ -573,7 +574,7 @@ DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(field,quad) private(curved) reduction(+:energy)
+!$omp parallel do default(firstprivate) shared(mesh,field,quad) private(curved) reduction(+:energy)
 DO i=1,mesh%nc
   curved=cell_is_curved(mesh,i)
   DO m=1,quad%np
@@ -604,7 +605,7 @@ DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do  default(firstprivate) shared(field,weight,quad) private(curved) reduction(+:energy)
+!$omp parallel do  default(firstprivate) shared(mesh,field,weight,quad) private(curved) reduction(+:energy)
 DO i=1,mesh%nc
   curved=cell_is_curved(mesh,i)
   DO m=1,quad%np
@@ -634,7 +635,7 @@ DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%bmesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(field,quad) reduction(+:energy)
+!$omp parallel do default(firstprivate) shared(mesh,field,quad) reduction(+:energy)
 do i=1,mesh%bmesh%nc
   CALL mesh%get_surf_map(i,cell,ptmap) ! Find parent cell and logical coordinate mapping
   !---Loop over quadrature points
@@ -668,7 +669,7 @@ DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(field,quad,reg_mask) reduction(+:energy)
+!$omp parallel do default(firstprivate) shared(mesh,field,quad,reg_mask) reduction(+:energy)
 do i=1,mesh%nc
   IF(PRESENT(reg_mask))THEN
     IF(mesh%reg(i)/=reg_mask)CYCLE
@@ -700,7 +701,7 @@ DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%bmesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(field,quad) reduction(+:energy)
+!$omp parallel do default(firstprivate) shared(mesh,field,quad) reduction(+:energy)
 do i=1,mesh%bmesh%nc
   CALL mesh%get_surf_map(i,cell,ptmap) ! Find parent cell and logical coordinate mapping
   !---Loop over quadrature points
