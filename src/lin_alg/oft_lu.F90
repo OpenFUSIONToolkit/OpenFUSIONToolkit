@@ -1066,17 +1066,20 @@ CASE("superd")
         mat_vals,self%pardiso_struct%kr,self%pardiso_struct%lc,self%pardiso_struct%perm, &
         nrhs,self%pardiso_struct%iparm,self%pardiso_struct%msglvl,b,vals,ierr)
       IF(ierr/=0)CALL oft_abort('Factorization failed (MKL-PARDISO)','lusolver_apply',__FILE__)
-      !---Default parameters (iparm(1)=0) would re-enable weighted matching on later factorizations
-      IF(self%row_perm)self%pardiso_struct%iparm(1)=0
+      !---Only disable the matrix checker, user-supplied parameters (iparm(1)=1) must be kept for
+      !   all later phases as default parameters (iparm(1)=0) would override `row_perm` (iparm(13))
+      !   and `iter_refine` (iparm(8))
       self%pardiso_struct%iparm(27)=0
       self%refactor=.FALSE.
       self%update_graph=.FALSE.
     END IF
     mode=33
+    !---Maximum number of iterative refinement steps (0 -> only when perturbed pivots are
+    !   encountered during factorization, which cannot be disabled)
     IF(self%iter_refine)THEN
-      self%pardiso_struct%iparm(8)=0
+      self%pardiso_struct%iparm(8)=2
     ELSE
-      self%pardiso_struct%iparm(8)=1
+      self%pardiso_struct%iparm(8)=0
     END IF
     CALL pardiso(self%pardiso_struct%pt,1,1,self%pardiso_struct%mtype,mode,A_native%nr, &
       mat_vals,self%pardiso_struct%kr,self%pardiso_struct%lc,self%pardiso_struct%perm, &
