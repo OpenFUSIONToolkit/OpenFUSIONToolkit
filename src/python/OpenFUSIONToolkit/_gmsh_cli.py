@@ -74,16 +74,19 @@ def read_node_block(fid, end_tag):
     return r
 
 
-def read_element_block(fid, end_tag, version=1, physical_regions=False):
+def read_element_block(fid, end_tag, version=1, physical_regions=True, physical_names=None):
     '''! Read a GMSH element block, whose section tag has already been consumed
 
-    Triangles are only used as cells if no tetrahedra are present (surface mesh).
+    Triangles are only used as cells if no tetrahedra are present (surface mesh). Lower dimensional
+    elements (eg. lines on a surface mesh) are ignored.
 
     @param fid Open file handle
     @param end_tag Section tag terminating the element block (without the leading "$")
     @param version Format version (1 or 2)
-    @param physical_regions Use the physical tag of each element as its region (otherwise all 1)
-    @result Cell list, region list, and number of linear points per cell
+    @param physical_regions Make each physical group of the cells its own region (otherwise all 1)
+    If any cell does not belong to a physical group (eg. none are defined) all cells are placed in region 1.
+    @param physical_names Physical group names keyed by (dimension, tag) (optional)
+    @result Cell list, region list, number of linear points per cell, and region names (or `None`)
     '''
     mesh_nelems = int(fid.readline())
     lf = []
@@ -96,7 +99,7 @@ def read_element_block(fid, end_tag, version=1, physical_regions=False):
             phys, nodes = line_vals[2], line_vals[5:]
         else:
             ntags = line_vals[2]
-            phys, nodes = (line_vals[3] if ntags > 0 else 1), line_vals[3+ntags:]
+            phys, nodes = (line_vals[3] if ntags > 0 else 0), line_vals[3+ntags:]
         if line_vals[1] in (2,9):
             lf.append(nodes)
             lf_reg.append(phys)
@@ -112,9 +115,56 @@ def read_element_block(fid, end_tag, version=1, physical_regions=False):
         lc = np.array(lc, dtype=np.int32)
         reg = np.array(lc_reg, dtype=np.int32)
         ncp_lin = 4
-    if (not physical_regions) or np.any(reg <= 0):
+    reg_names = None
+    if physical_regions and np.any(reg <= 0):
+        if np.any(reg > 0):
+            print("  Warning: Some cells do not belong to a physical group, using a single region")
+        physical_regions = False
+    if physical_regions:
+        reg, reg_names = map_physical_regions(reg, ncp_lin-1, physical_names)
+    else:
         reg = np.ones((lc.shape[0],), dtype=np.int32)
-    return lc, reg, ncp_lin
+    return lc, reg, ncp_lin, reg_names
+
+
+def map_physical_regions(phys_tags, cell_dim, physical_names=None):
+    '''! Map the physical group tags of the cells to contiguous regions
+
+    Each physical group becomes one region, numbered from 1 in order of increasing physical tag.
+
+    @param phys_tags Physical tag of each cell [nc]
+    @param cell_dim Dimension of the cells (2 or 3), used to match physical names
+    @param physical_names Physical group names keyed by (dimension, tag) (optional)
+    @result Region list [nc] and region names (`None` if no physical names are available)
+    '''
+    unique_tags, reg = np.unique(phys_tags, return_inverse=True)
+    reg = np.asarray(reg, dtype=np.int32).reshape(-1) + 1
+    reg_names = None
+    if physical_names:
+        reg_names = [physical_names.get((cell_dim, int(tag)), "") for tag in unique_tags]
+    for i, tag in enumerate(unique_tags):
+        if reg_names is None:
+            print("  Region {0:4d}: physical tag {1}".format(i+1, tag))
+        else:
+            print("  Region {0:4d}: physical tag {1} \"{2}\"".format(i+1, tag, reg_names[i]))
+    if (reg_names is not None) and all(name == "" for name in reg_names):
+        reg_names = None
+    return reg, reg_names
+
+
+def read_physical_names(fid):
+    '''! Read a GMSH `$PhysicalNames` block, whose section tag has already been consumed
+
+    @param fid Open file handle
+    @result Dictionary of physical group names keyed by (dimension, tag)
+    '''
+    physical_names = {}
+    nnames = int(fid.readline())
+    for i in range(nnames):
+        line_split = fid.readline().strip().split(maxsplit=2)
+        physical_names[(int(line_split[0]), int(line_split[1]))] = line_split[2].strip().strip('"')
+    check_tag_line(fid, "EndPhysicalNames")
+    return physical_names
 
 
 def read_medit(fid):
@@ -173,54 +223,85 @@ def read_medit(fid):
     return r, lc, reg, ncp_lin
 
 
-def read_msh1(fid, physical_regions=False):
+def read_msh1(fid, physical_regions=True):
     '''! Read a GMSH mesh in the version 1 (`$NOD`/`$ELM`) format
 
-    The leading "$NOD" tag is consumed by @ref read_mesh before this is called.
+    The leading "$NOD" tag is consumed by @ref read_mesh before this is called. This format does not
+    support physical group names.
 
     @param fid Open file handle
-    @param physical_regions Use physical tags as regions
+    @param physical_regions Make each physical group its own region
+    @result Point list, cell list, region list, number of linear points per cell, and region names (`None`)
     '''
     # Read in vertices
     r = read_node_block(fid, "ENDNOD")
     # Read in cells
     check_tag_line(fid, "ELM")
-    lc, reg, ncp_lin = read_element_block(fid, "ENDELM", 1, physical_regions)
-    return r, lc, reg, ncp_lin
+    lc, reg, ncp_lin, reg_names = read_element_block(fid, "ENDELM", 1, physical_regions)
+    return r, lc, reg, ncp_lin, reg_names
 
 
-def read_msh2(fid, physical_regions=False):
+def read_msh2(fid, physical_regions=True):
     '''! Read a GMSH mesh in the version 2 (`$Nodes`/`$Elements`) format
 
-    The leading "$MeshFormat" tag is consumed by @ref read_mesh before this is called.
+    The leading "$MeshFormat" tag is consumed by @ref read_mesh before this is called. Names of physical
+    groups are read from the `$PhysicalNames` section if present.
 
     @param fid Open file handle
-    @param physical_regions Use physical tags as regions
+    @param physical_regions Make each physical group its own region
+    @result Point list, cell list, region list, number of linear points per cell, and region names (or `None`)
     '''
-    fid.readline() # Mesh format numbers
+    format_split = fid.readline().split() # Mesh format numbers
+    if (int(float(format_split[0])) != 2) or (int(format_split[1]) != 0):
+        raise ValueError('Unsupported GMSH format "{0}", only ASCII version 2 and 1 files are supported'.format(" ".join(format_split)))
     check_tag_line(fid, "EndMeshFormat")
+    # Read optional physical group names (skipping other sections) until vertices are found
+    physical_names = None
+    while True:
+        line = fid.readline()
+        if line == "":
+            raise ValueError('Expected line tag "$Nodes" not found before end of file')
+        line = line.strip()
+        if line.lower() == "$nodes":
+            break
+        elif line.lower() == "$physicalnames":
+            physical_names = read_physical_names(fid)
+        elif line.startswith("$"):
+            end_tag = "$End" + line[1:]
+            while True:
+                skip_line = fid.readline()
+                if skip_line == "":
+                    raise ValueError('Expected line tag "{0}" not found before end of file'.format(end_tag))
+                if skip_line.strip().lower() == end_tag.lower():
+                    break
     # Read in vertices
-    check_tag_line(fid, "Nodes")
     r = read_node_block(fid, "EndNodes")
     # Read in cells
     check_tag_line(fid, "Elements")
-    lc, reg, ncp_lin = read_element_block(fid, "EndElements", 2, physical_regions)
-    return r, lc, reg, ncp_lin
+    lc, reg, ncp_lin, reg_names = read_element_block(fid, "EndElements", 2, physical_regions, physical_names)
+    return r, lc, reg, ncp_lin, reg_names
 
 
-def read_mesh(filename, physical_regions=False):
+def read_mesh(filename, physical_regions=True):
+    '''! Read a GMSH (version 1 or 2 `.msh`) or MEDIT (`.mesh`) mesh file
+
+    @param filename Input mesh file
+    @param physical_regions Make each physical group its own region (GMSH formats only)
+    @result Mesh type, point list, cell list (0-based), region list, high-order information, and region names (or `None`)
+    '''
     print()
     print("Reading mesh: {0}".format(filename))
     with open(filename,'r') as fid:
         mesh_format_line = fid.readline().strip()
         if mesh_format_line == '$MeshFormat': # GMSH version 2 format
-            r, lc, reg, ncp_lin = read_msh2(fid, physical_regions)
+            r, lc, reg, ncp_lin, reg_names = read_msh2(fid, physical_regions)
             ed_map_tet = ed_map_tet_msh
         elif mesh_format_line == '$NOD': # GMSH version 1 format
-            r, lc, reg, ncp_lin = read_msh1(fid, physical_regions)
+            r, lc, reg, ncp_lin, reg_names = read_msh1(fid, physical_regions)
             ed_map_tet = ed_map_tet_msh
         else: # MEDIT format
             r, lc, reg, ncp_lin = read_medit(fid)
+            reg_names = None
             ed_map_tet = ed_map_tet_medit
     #
     mesh_np = r.shape[0]
@@ -270,24 +351,25 @@ def read_mesh(filename, physical_regions=False):
     print("  # of cells   = {0}".format(mesh_nc))
     print("  # of regions = {0}".format(nReg))
     #
-    return mesh_type, r_new, lc_new, reg, ho_info
+    return mesh_type, r_new, lc_new, reg, ho_info, reg_names
 
 
-def convert_gmsh_to_native(in_file, out_file=None, physical_regions=False):
+def convert_gmsh_to_native(in_file, out_file=None, physical_regions=True):
     '''! Convert GMSH mesh to native Open FUSION Toolkit mesh
 
     @param in_file Input mesh file
     @param out_file Output mesh file (optional, default is `in_file` with `.h5` extension)
-    @param physical_regions Use physical tags as regions (otherwise all cells are region 1)
+    @param physical_regions Make each physical group its own region, named after the physical group if
+    available (otherwise all cells are region 1)
     '''
     if out_file is None:
         out_file = os.path.splitext(in_file)[0] + ".h5"
 
     # Read input GMSH file
-    mesh_type, r, lc, reg, ho_info = read_mesh(in_file, physical_regions)
+    mesh_type, r, lc, reg, ho_info, reg_names = read_mesh(in_file, physical_regions)
 
     # Write output file
-    write_native_mesh(out_file, mesh_type.split('_')[0], r, lc, reg, ho_info=ho_info)
+    write_native_mesh(out_file, mesh_type.split('_')[0], r, lc, reg, ho_info=ho_info, reg_names=reg_names)
 
 
 def script_entry():
@@ -300,10 +382,11 @@ def script_entry():
     parser.description = "Convert a GMSH mesh file to native Open FUSION Toolkit mesh format"
     parser.add_argument("--in_file", type=str, required=True, help="Input mesh file")
     parser.add_argument("--out_file", type=str, default=None, help="Ouput mesh file")
-    parser.add_argument("--physical_regions", action="store_true", default=False, help="Use physical tags as regions")
+    parser.add_argument("--single_region", action="store_true", default=False, help="Place all cells in a single region (ignore physical groups)")
+    parser.add_argument("--physical_regions", action="store_true", default=False, help=argparse.SUPPRESS) # Deprecated, now the default
     options = parser.parse_args()
 
-    convert_gmsh_to_native(options.in_file, options.out_file, options.physical_regions)
+    convert_gmsh_to_native(options.in_file, options.out_file, physical_regions=(not options.single_region))
 
 
 ## @page convert_gmsh `OFT_convert_gmsh`: GMSH to native Open FUSION Toolkit mesh conversion
@@ -312,7 +395,7 @@ def script_entry():
 # This script converts a GMSH mesh file to native Open FUSION Toolkit mesh format.
 #
 #```shell
-# usage: OFT_convert_gmsh [-h] --in_file IN_FILE [--out_file OUT_FILE] [--physical_regions]
+# usage: OFT_convert_gmsh [-h] --in_file IN_FILE [--out_file OUT_FILE] [--single_region]
 #
 # Convert a GMSH mesh file to native Open FUSION Toolkit mesh format
 #
@@ -320,8 +403,13 @@ def script_entry():
 #   -h, --help           show this help message and exit
 #   --in_file IN_FILE    Input mesh file
 #   --out_file OUT_FILE  Ouput mesh file
-#   --physical_regions   Use physical tags as regions
+#   --single_region      Place all cells in a single region (ignore physical groups)
 #```
 #
-# By default every cell is assigned to region 1. With `--physical_regions` the physical tag of each element is
-# used as its region, which is needed for example to define the sheets of a ThinCurr mesh with junctions.
+# By default each physical group of the cells (physical surfaces for a surface mesh, physical volumes for a volume
+# mesh) becomes its own region, numbered from 1 in order of increasing physical tag. This is needed for example to
+# define the sheets of a ThinCurr mesh with junctions. If the file defines names for the physical groups
+# (`$PhysicalNames`) they are stored as the region names. Physical groups of lower dimensional elements (eg. curves on
+# a surface mesh) are ignored. If no physical groups are defined for the cells, or some cells do not belong to one, all
+# cells are assigned to region 1. Use `--single_region` to always assign all cells to region 1. The former
+# `--physical_regions` flag is still accepted, but has no effect.

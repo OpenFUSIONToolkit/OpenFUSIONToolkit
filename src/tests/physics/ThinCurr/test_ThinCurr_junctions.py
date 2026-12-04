@@ -160,13 +160,31 @@ def test_expanded_map(mesh):
 
 
 def test_gmsh_physical_regions(tmp_path):
-    '''The GMSH reader returns geometric entities as regions by default, or physical groups on request'''
+    '''The GMSH reader returns one region per physical group (numbered in order of physical tag and named from
+    $PhysicalNames) by default, or a single region on request'''
     msh = tmp_path / 'two.msh'
-    msh.write_text('\n'.join(['$MeshFormat', '2.2 0 8', '$EndMeshFormat', '$Nodes', '4', '1 0 0 0', '2 1 0 0',
-                              '3 1 1 0', '4 0 1 0', '$EndNodes', '$Elements', '2', '1 2 2 7 1 1 2 3',
-                              '2 2 3 9 2 0 1 3 4', '$EndElements', '']))
-    assert list(read_mesh(str(msh))[3]) == [1, 1]
-    assert list(read_mesh(str(msh), physical_regions=True)[3]) == [7, 9]
+    msh.write_text('\n'.join(['$MeshFormat', '2.2 0 8', '$EndMeshFormat', '$PhysicalNames', '3', '1 4 "EDGE"',
+                              '2 9 "UPPER SHEET"', '2 7 "LOWER"', '$EndPhysicalNames', '$Nodes', '4', '1 0 0 0',
+                              '2 1 0 0', '3 1 1 0', '4 0 1 0', '$EndNodes', '$Elements', '4', '1 1 2 4 1 1 2',
+                              '2 2 2 9 1 1 3 4', '3 2 2 7 1 1 2 3', '4 2 3 9 2 0 1 3 4', '$EndElements', '']))
+    out = read_mesh(str(msh), physical_regions=False)
+    assert list(out[3]) == [1, 1, 1]
+    assert out[5] is None
+    out = read_mesh(str(msh))
+    assert list(out[3]) == [2, 1, 2]
+    assert out[5] == ['LOWER', 'UPPER SHEET']
+    # Without names
+    lines = msh.read_text().split('\n')
+    msh.write_text('\n'.join(lines[:3] + lines[9:]))
+    out = read_mesh(str(msh))
+    assert list(out[3]) == [2, 1, 2]
+    assert out[5] is None
+    # Without physical groups (all cells tagged 0)
+    msh.write_text('\n'.join(lines[:3] + lines[9:]).replace(' 2 9 ', ' 2 0 ').replace(' 2 7 ', ' 2 0 ')
+                   .replace(' 3 9 ', ' 3 0 '))
+    out = read_mesh(str(msh))
+    assert list(out[3]) == [1, 1, 1]
+    assert out[5] is None
 
 
 def test_insulate_file(tmp_path):
