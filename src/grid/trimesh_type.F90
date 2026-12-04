@@ -24,7 +24,8 @@
 !---------------------------------------------------------------------------------
 MODULE oft_trimesh_type
 USE oft_base
-USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes, hdf5_write, hdf5_create_file, hdf5_create_group
+USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes, hdf5_write, hdf5_create_file, hdf5_create_group, &
+  hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_lag_poly
 USE oft_tet_quadrature, ONLY: oft_quad_type, set_quad_2d
 USE oft_mesh_type, ONLY: oft_bmesh, bmesh_destroy, cell_is_curved
@@ -84,6 +85,7 @@ LOGICAL, OPTIONAL, INTENT(in) :: ascii !< Mesh stored in ASCII format?
 INTEGER(i4) :: i,io_unit,ndims
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: dim_sizes
 LOGICAL :: read_ascii,success
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 read_ascii=.FALSE.
 IF(PRESENT(ascii))read_ascii=ascii
@@ -105,19 +107,21 @@ IF(read_ascii)THEN
   END DO
   CLOSE(io_unit)
 ELSE
-  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/R",ndims,dim_sizes)
+  CALL hdf5_open_file(fh,TRIM(filename),readonly=.TRUE.)
+  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/R",ndims,dim_sizes,handle=fh)
   IF(ndims==-1)CALL oft_abort('"mesh/R" field does not exist', 'trimesh_load', __FILE__)
   self%np=dim_sizes(2)
-  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/LC",ndims,dim_sizes)
+  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/LC",ndims,dim_sizes,handle=fh)
   IF(ndims==-1)CALL oft_abort('"mesh/LC" field does not exist', 'trimesh_load', __FILE__)
   IF(dim_sizes(1)/=3)CALL oft_abort('"mesh/LC" has wrong first dimension (must be 3)', 'trimesh_load', __FILE__)
   self%nc=dim_sizes(2)
   ALLOCATE(self%r(3,self%np))
-  CALL hdf5_read(self%r,TRIM(filename),"mesh/R",success)
+  CALL hdf5_read(self%r,TRIM(filename),"mesh/R",success,handle=fh)
   IF(.NOT.success)CALL oft_abort('Error reading points','trimesh_load',__FILE__)
   ALLOCATE(self%lc(3,self%nc))
-  CALL hdf5_read(self%lc,TRIM(filename),"mesh/LC",success)
+  CALL hdf5_read(self%lc,TRIM(filename),"mesh/LC",success,handle=fh)
   IF(.NOT.success)CALL oft_abort('Error reading cells','trimesh_load',__FILE__)
+  CALL hdf5_close_file(fh)
 END IF
 ALLOCATE(self%reg(self%nc))
 self%reg=1
