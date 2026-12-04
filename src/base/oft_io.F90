@@ -17,7 +17,6 @@
 !! @ingroup doxy_oft_base
 !------------------------------------------------------------------------------
 MODULE oft_io
-USE, INTRINSIC :: iso_c_binding, ONLY: C_FUNPTR, C_PTR, C_INT, C_NULL_FUNPTR, C_NULL_PTR
 USE oft_base
 USE hdf5
 IMPLICIT NONE
@@ -105,33 +104,11 @@ TYPE :: hdf5_file
   CHARACTER(LEN=OFT_PATH_SLEN) :: filename = '' !< Name of file
 END TYPE hdf5_file
 !------------------------------------------------------------------------------
-!> Saved HDF5 automatic error printing state (see \ref oft_io::hdf5_quiet_begin)
+!> State of a \ref oft_io::hdf5_quiet_begin call, passed to \ref oft_io::hdf5_quiet_end
 !------------------------------------------------------------------------------
 TYPE :: hdf5_err_state
-  LOGICAL :: active = .FALSE. !< Was error printing changed?
-  TYPE(C_FUNPTR) :: func = C_NULL_FUNPTR !< Saved error handler
-  TYPE(C_PTR) :: client_data = C_NULL_PTR !< Saved error handler data
+  LOGICAL :: active = .FALSE. !< Did the call turn off error printing (needs matching end)?
 END TYPE hdf5_err_state
-!------------------------------------------------------------------------------
-!> Interfaces to HDF5 C error handler routines, used to save and restore the error
-!! printing state (not available in the Fortran interface for all supported versions)
-!------------------------------------------------------------------------------
-INTERFACE
-  FUNCTION hdf5_c_eget_auto(estack_id,func,client_data) BIND(C,NAME='H5Eget_auto2') RESULT(herr)
-    IMPORT :: HID_T, C_FUNPTR, C_PTR, C_INT
-    INTEGER(HID_T), VALUE, INTENT(in) :: estack_id
-    TYPE(C_FUNPTR), INTENT(out) :: func
-    TYPE(C_PTR), INTENT(out) :: client_data
-    INTEGER(C_INT) :: herr
-  END FUNCTION hdf5_c_eget_auto
-  FUNCTION hdf5_c_eset_auto(estack_id,func,client_data) BIND(C,NAME='H5Eset_auto2') RESULT(herr)
-    IMPORT :: HID_T, C_FUNPTR, C_PTR, C_INT
-    INTEGER(HID_T), VALUE, INTENT(in) :: estack_id
-    TYPE(C_FUNPTR), VALUE, INTENT(in) :: func
-    TYPE(C_PTR), VALUE, INTENT(in) :: client_data
-    INTEGER(C_INT) :: herr
-  END FUNCTION hdf5_c_eset_auto
-END INTERFACE
 !------------------------------------------------------------------------------
 !> Information for XDMF plotting groups in HDF5 plot file
 !------------------------------------------------------------------------------
@@ -188,9 +165,10 @@ INTEGER(i4) :: hdf5_ts=0 !< Number of HDF5 time steps
 INTEGER(i4), PARAMETER :: hdf5_nl=800 !< Maximum number of HDF5 fields
 INTEGER(i4), PARAMETER :: hdf5_flen=40 !< Maximum size of HDF5 filenames
 INTEGER(i4), PRIVATE :: hdf5_lib_count=0 !< Reference count for HDF5 Fortran interface
+INTEGER(i4), PRIVATE :: hdf5_quiet_count=0 !< Number of active \ref oft_io::hdf5_quiet_begin calls
 INTEGER(i4), PRIVATE, PARAMETER :: hdf5_chunk_tag=7140 !< MPI tag for serial HDF5 chunk transfers
 !---Internal helpers
-PRIVATE hdf5_err_state, hdf5_c_eget_auto, hdf5_c_eset_auto, hdf5_quiet_begin, hdf5_quiet_end, &
+PRIVATE hdf5_err_state, hdf5_quiet_begin, hdf5_quiet_end, &
   hdf5_handle_begin, hdf5_handle_end, hdf5_remove_existing, hdf5_path_exists, hdf5_dset_sizes, &
   hdf5_dset_create, hdf5_dset_finish_write, hdf5_write_rst_fh, hdf5_read_rst_fh, hdf5_rst_dset_open, &
   hdf5_slab_rw
@@ -675,29 +653,39 @@ hdf5_lib_count=hdf5_lib_count-1
 IF(hdf5_lib_count==0)CALL h5close_f(error)
 END SUBROUTINE hdf5_lib_finalize
 !------------------------------------------------------------------------------
-!> Turn off automatic printing of HDF5 errors, saving the current state
+!> Turn off automatic printing of HDF5 errors
 !!
-!! Must be paired with \ref oft_io::hdf5_quiet_end, which restores the saved state (so
-!! printing is not turned back on if the caller had turned it off). Has no effect if
-!! `quiet=.FALSE.` or the HDF5 interface is not initialized on this rank.
+!! Must be paired with \ref oft_io::hdf5_quiet_end. Calls may be nested: printing is
+!! turned off by the first call and only turned back on when the matching last call to
+!! \ref oft_io::hdf5_quiet_end is made, so an inner call never re-enables printing while
+!! an outer call still needs it off. Has no effect if `quiet=.FALSE.` or the HDF5
+!! interface is not initialized on this rank.
+!!
+!! @note Printing is only controlled through these routines within OFT, so their count
+!! is the only state that needs to be tracked.
 !------------------------------------------------------------------------------
 SUBROUTINE hdf5_quiet_begin(state,quiet)
-TYPE(hdf5_err_state), INTENT(out) :: state !< Saved error printing state
+TYPE(hdf5_err_state), INTENT(out) :: state !< State of this call
 LOGICAL, INTENT(in) :: quiet !< Turn off error printing?
+INTEGER(i4) :: error
+INTEGER(i4), PARAMETER :: print_off=0
 state%active=.FALSE.
 IF((.NOT.quiet).OR.(hdf5_lib_count<=0))RETURN
-IF(hdf5_c_eget_auto(H5E_DEFAULT_F,state%func,state%client_data)<0)RETURN
-IF(hdf5_c_eset_auto(H5E_DEFAULT_F,C_NULL_FUNPTR,C_NULL_PTR)<0)RETURN
+IF(hdf5_quiet_count==0)CALL h5eset_auto_f(print_off, error)
+hdf5_quiet_count=hdf5_quiet_count+1
 state%active=.TRUE.
 END SUBROUTINE hdf5_quiet_begin
 !------------------------------------------------------------------------------
-!> Restore automatic printing of HDF5 errors saved by \ref oft_io::hdf5_quiet_begin
+!> End a \ref oft_io::hdf5_quiet_begin call, turning printing back on if no other calls
+!! are active
 !------------------------------------------------------------------------------
 SUBROUTINE hdf5_quiet_end(state)
-TYPE(hdf5_err_state), INTENT(inout) :: state !< Saved error printing state
-INTEGER(C_INT) :: herr
+TYPE(hdf5_err_state), INTENT(inout) :: state !< State of matching begin call
+INTEGER(i4) :: error
+INTEGER(i4), PARAMETER :: print_on=1
 IF(.NOT.state%active)RETURN
-herr=hdf5_c_eset_auto(H5E_DEFAULT_F,state%func,state%client_data)
+hdf5_quiet_count=MAX(hdf5_quiet_count-1,0)
+IF((hdf5_quiet_count==0).AND.(hdf5_lib_count>0))CALL h5eset_auto_f(print_on, error)
 state%active=.FALSE.
 END SUBROUTINE hdf5_quiet_end
 !------------------------------------------------------------------------------
