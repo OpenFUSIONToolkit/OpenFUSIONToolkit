@@ -53,8 +53,9 @@ LOGICAL :: use_ilu = .FALSE.
 LOGICAL :: dist_lu = .FALSE.
 LOGICAL :: direct_pre = .FALSE. ! Use LU/ILU solver directly as preconditioner (implied by `dist_lu`)
 LOGICAL :: single_prec = .FALSE. ! Factor and solve in single precision (FP32)
+LOGICAL :: row_perm = .TRUE. ! Permute rows before LU factorization (packages that support it)
 INTEGER(i4) :: grnd_dir = 0 ! Direction of grounding reference point (0 -> mesh default)
-NAMELIST/test_bj_options/nlocal,sol_type,use_ilu,dist_lu,direct_pre,single_prec,grnd_dir
+NAMELIST/test_bj_options/nlocal,sol_type,use_ilu,dist_lu,direct_pre,single_prec,row_perm,grnd_dir
 IF(use_petsc)THEN
   WRITE(*,*)'SKIP TEST'
   STOP
@@ -216,6 +217,7 @@ ELSE
   linv_pre%pre=>linv_pre_lu
   linv_pre_lu%distributed=dist_lu
   linv_pre_lu%single_prec=single_prec
+  linv_pre_lu%row_perm=row_perm
   !---Distributed factorization must perform full setup even if not requested
   IF(dist_lu.AND.(oft_env%nprocs>1))CALL linv_pre_lu%update(.FALSE.)
   SELECT CASE(sol_type)
@@ -271,10 +273,14 @@ IF(dist_lu)THEN
   CALL check_lu(linv_pre_lu,lop,v,check_tiny=.TRUE.)
   !---Same pattern: amplify a symmetric subset of off-diagonal entries to change pivoting
   !---(STRUMPACK reuses its matching/scaling for same-pattern refactors, so large value
-  !---changes require a full factorization)
-  CALL scale_entries(lag_rep,lop_native,7,20.d0)
-  CALL linv_pre_lu%update(sol_type==6)
-  CALL check_lu(linv_pre_lu,lop,v)
+  !---changes require a full factorization). Only checked with row permutation, as the
+  !---resulting matrix is not diagonally dominant and factorizations without pivoting
+  !---(eg. SuperLU-DIST static pivoting without MC64) are unstable.
+  IF(row_perm)THEN
+    CALL scale_entries(lag_rep,lop_native,7,20.d0)
+    CALL linv_pre_lu%update(sol_type==6)
+    CALL check_lu(linv_pre_lu,lop,v)
+  END IF
   !---Full refactorization requested (serial only), which reinitializes the solver package
   !---state (and the locally-owned submatrix on periodic grids)
   IF(oft_env%nprocs==1)THEN
@@ -426,6 +432,7 @@ CALL lu%apply(x,b)
 lu_ref%A=>A
 lu_ref%package=lu%package
 lu_ref%distributed=lu%distributed
+lu_ref%row_perm=lu%row_perm
 CALL lu_ref%apply(x_ref,b)
 xnorm=SQRT(x_ref%dot(x_ref))
 IF(lu%single_prec)THEN
