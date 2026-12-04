@@ -9,6 +9,13 @@
 #include <stdbool.h>
 #include "superlu_sdefs.h"
 
+/* Row permutation (static pivoting) used when row permutation is enabled */
+#if (SUPERLU_DIST_MAJOR_VERSION > 5) || ((SUPERLU_DIST_MAJOR_VERSION == 5) && (SUPERLU_DIST_MINOR_VERSION > 3))
+#define OFT_SLUD_ROWPERM_MC64 LargeDiag_MC64
+#else
+#define OFT_SLUD_ROWPERM_MC64 LargeDiag
+#endif
+
 typedef struct {
     sScalePermstruct_t *ScalePermstruct;
     sLUstruct_t *LUstruct;
@@ -19,9 +26,10 @@ void
 oft_superlu_dist_sgssv_c(int iopt, int_t n, int_t nnz, int nrhs,
                          float *values, int_t *colind, int_t *rowptr,
                          float *b, int ldb, gridinfo_t *grid,
-                         factors_dist_s_t **f_factors, int perm_spec, bool iter_refine, int *info)
+                         factors_dist_s_t **f_factors, int perm_spec, bool iter_refine, bool row_perm, int *info)
 /*
  * Fortran wrapper to use psgssvx_ABglobal() in single precision (FP32).
+ * If row_perm is false no row permutation (MC64) is applied before factorization.
  */
 {
     superlu_dist_options_t options;
@@ -64,11 +72,7 @@ oft_superlu_dist_sgssv_c(int iopt, int_t n, int_t nnz, int nrhs,
 
         set_default_options_dist(&options);
         options.Equil = NO;
-#if (SUPERLU_DIST_MAJOR_VERSION > 5) || ((SUPERLU_DIST_MAJOR_VERSION == 5) && (SUPERLU_DIST_MINOR_VERSION > 3))
-        options.RowPerm = LargeDiag_MC64;
-#else
-        options.RowPerm = LargeDiag;
-#endif
+        options.RowPerm = row_perm ? OFT_SLUD_ROWPERM_MC64 : NOROWPERM;
         options.ColPerm = MMD_AT_PLUS_A;
         options.ReplaceTinyPivot = NO;
         if (!iter_refine) options.IterRefine = NO;
@@ -103,11 +107,7 @@ oft_superlu_dist_sgssv_c(int iopt, int_t n, int_t nnz, int nrhs,
         PStatInit(&stat);
         set_default_options_dist(&options);
         options.Equil = NO;
-#if (SUPERLU_DIST_MAJOR_VERSION > 5) || ((SUPERLU_DIST_MAJOR_VERSION == 5) && (SUPERLU_DIST_MINOR_VERSION > 3))
-        options.RowPerm = LargeDiag_MC64;
-#else
-        options.RowPerm = LargeDiag;
-#endif
+        options.RowPerm = row_perm ? OFT_SLUD_ROWPERM_MC64 : NOROWPERM;
         options.ColPerm = MMD_AT_PLUS_A;
         options.ReplaceTinyPivot = NO;
         if (!iter_refine) options.IterRefine = NO;
@@ -170,11 +170,12 @@ void
 oft_superlu_dist_psgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t fst_row,
                            int nrhs, double *values, double a_scale, int_t *colind, int_t *rowptr,
                            float *b, int ldb, gridinfo_t *grid,
-                           factors_dist_loc_s_t **f_factors, bool iter_refine, int *info)
+                           factors_dist_loc_s_t **f_factors, bool iter_refine, bool row_perm, int *info)
 /*
  * Fortran wrapper to use psgssvx() in single precision (FP32) with a row-distributed matrix.
  * Input matrix values are passed in double precision, scaled by 1/a_scale, and converted to
  * float while copying into SuperLU-DIST's internal SLU_NR_loc storage.
+ * If row_perm is false no row permutation (MC64) is applied before factorization.
  */
 {
     factors_dist_loc_s_t *LUfactors;
@@ -199,11 +200,6 @@ oft_superlu_dist_psgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t 
             LUfactors->A_set = false;
             set_default_options_dist(&LUfactors->options);
             LUfactors->options.Equil = NO;
-#if (SUPERLU_DIST_MAJOR_VERSION > 5) || ((SUPERLU_DIST_MAJOR_VERSION == 5) && (SUPERLU_DIST_MINOR_VERSION > 3))
-            LUfactors->options.RowPerm = LargeDiag_MC64;
-#else
-            LUfactors->options.RowPerm = LargeDiag;
-#endif
             LUfactors->options.ReplaceTinyPivot = NO;
             if (!iter_refine) LUfactors->options.IterRefine = NOREFINE;
             LUfactors->options.Trans = NOTRANS;
@@ -218,6 +214,7 @@ oft_superlu_dist_psgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t 
             sDestroy_LU(LUfactors->n, grid, &LUfactors->LUstruct);
             LUfactors->options.Fact = DOFACT;
         }
+        LUfactors->options.RowPerm = row_perm ? OFT_SLUD_ROWPERM_MC64 : NOROWPERM;
 
         if ( LUfactors->A_set ) Destroy_CompRowLoc_Matrix_dist(&LUfactors->A);
         a_vals = floatMalloc_dist(nnz_loc);
