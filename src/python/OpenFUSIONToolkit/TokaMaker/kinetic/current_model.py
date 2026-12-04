@@ -129,6 +129,26 @@ basis function by position), while one at rho 0.5 or 0.8 changes the axis ``<J.B
 flank does reach inside rho 0.3 for a center at 0.5.  Every fit records what its corrections did
 to the core (:func:`correction_core_effect`).
 
+Inner side of the innermost correction (:attr:`CurrentModelSettings.corr_inner_shape`,
+:data:`CORRECTION_INNER_SHAPES`).  Default ``"shelf_positive"``: while the innermost amplitude (center 0.2 by
+default) is zero or negative its shape is the plain Gaussian; for a positive amplitude the Gaussian is held at its
+peak value from its center in to the axis (a flat inner side, zero slope on the axis), blended in smoothly over the
+amplitudes 0 to ``corr_inner_shape_blend`` (default 0.02, the amplitude's prior width):
+
+.. code-block:: text
+
+    g = g_plain + w(a) (g_flat - g_plain),   w = t^3 (10 - 15 t + 6 t^2),   t = a / blend  (0 <= t <= 1)
+
+``w`` is 0 for ``a <= 0`` and 1 for ``a >= blend``, with zero first and second derivatives at both ends, so the
+correction ``a g`` has continuous first and second derivatives in the amplitude.  Why: a positive correction with the
+plain shape adds current in a ring at rho 0.2 and less inside it, a hollow structure that no measurement asks for; a
+negative one (current taken out near rho 0.2) keeps the plain shape.  The normalization stays the plain Gaussian's,
+so outside its center the shape is unchanged and, for a positive amplitude, the amplitude is no longer exactly the
+fraction of Ip the correction carries: a unit amplitude of the flat shape carries ``I_flat / I_plain`` of Ip (about
+1.09 for the default center and width; recorded per fit as ``inner_shape_current_ratio``,
+:func:`correction_current_ratio`).  ``corr_inner_shape="gaussian"`` keeps the plain Gaussian for every amplitude;
+with it, and for every zero or negative amplitude with the default, the model is unchanged to the bit.
+
 :func:`lagged_solve` (geometry-dependent inputs lagged from a center) is kept for callers that
 want it; the fit (:mod:`.fit`) now takes its Jacobian columns from consistent solves.
 
@@ -177,6 +197,15 @@ Q_AXIS_PSIN = 1.0e-6
 #: on the axis); ``"local"`` -- each correction is the Gaussian minus a wider co-centered Gaussian scaled to zero net
 #: current, so the steady ohmic current is unchanged and the return sits in the correction's own flanks.
 CORRECTION_RETURNS = ("conductivity", "local")
+#: Inner side of the INNERMOST current correction (:attr:`CurrentModelSettings.corr_inner_shape`, module docstring):
+#: ``"shelf_positive"`` (default) -- the plain Gaussian while its amplitude is zero or negative; for a positive
+#: amplitude the Gaussian is held at its peak value from its center in to the axis (flat inner side), blended in
+#: smoothly over the amplitudes 0 to :attr:`CurrentModelSettings.corr_inner_shape_blend` (:func:`shelf_blend_weight`);
+#: ``"gaussian"`` -- the plain Gaussian for every amplitude (the earlier default).
+CORRECTION_INNER_SHAPES = ("shelf_positive", "gaussian")
+#: Default blend amplitude of ``corr_inner_shape="shelf_positive"`` (fraction of Ip): the prior width of a correction
+#: amplitude (0.02), so the shape changes on the amplitude scale the prior calls small.
+CORRECTION_SHELF_BLEND_AMPLITUDE = 0.02
 #: rho_tor,norm inside which the corrections' change of the enclosed current is reported
 #: (:func:`correction_core_effect`).
 CORRECTION_CORE_RHO = 0.3
@@ -382,6 +411,10 @@ class CurrentModelSettings:
     corr_width_rho: float = 0.1                           # their width (standard deviation) in rho_tor,norm
     corr_return: str = "conductivity"     # CORRECTION_RETURNS: how a steady-form correction's net current returns
     corr_return_width_ratio: float = 2.0  # "local": width of the compensating Gaussian / corr_width_rho
+    corr_inner_shape: str = "shelf_positive"   # CORRECTION_INNER_SHAPES: inner side of the innermost correction
+    #                                            ("gaussian": the plain Gaussian for every amplitude)
+    corr_inner_shape_blend: float = CORRECTION_SHELF_BLEND_AMPLITUDE   # "shelf_positive": amplitude (fraction of Ip)
+    #                                            over which the flat inner side blends in; 0 = a sharp switch at 0
     corr_prior_flag_level: float = CORRECTION_PRIOR_FLAG_LEVEL   # diagnostic flag level of the corrections' prior
     #                                                              chi^2 (correction_prior_record; steers nothing)
 
@@ -399,6 +432,11 @@ class CurrentModelSettings:
         lv = self.corr_prior_flag_level
         if isinstance(lv, (bool, np.bool_)) or not (np.isfinite(float(lv)) and float(lv) > 0.0):
             raise ValueError("corr_prior_flag_level must be a finite number > 0")
+        if self.corr_inner_shape not in CORRECTION_INNER_SHAPES:
+            raise ValueError(f"corr_inner_shape must be one of {CORRECTION_INNER_SHAPES}")
+        bl = self.corr_inner_shape_blend
+        if isinstance(bl, (bool, np.bool_, str, bytes)) or not (np.isfinite(float(bl)) and float(bl) >= 0.0):
+            raise ValueError("corr_inner_shape_blend must be a finite number >= 0")
         v = self.pass_relaxation
         if v is not None and (isinstance(v, bool) or not (np.isfinite(float(v)) and 0.0 < float(v) < 1.0)):
             raise ValueError("pass_relaxation must be None (off) or a number strictly between 0 and 1")
@@ -594,7 +632,44 @@ def _interp(x, y, xq, log=False):
     return np.exp(v) if log else v
 
 
-def correction_shapes(lag, cfg, ip):
+def shelf_blend_weight(a, blend):
+    """Weight ``w`` of the flat inner side in the innermost correction shape at amplitude ``a``
+    (``corr_inner_shape="shelf_positive"``, :data:`CORRECTION_INNER_SHAPES`): 0 for ``a <= 0``, 1 for ``a >= blend``,
+    and between them ``w = t^3 (10 - 15 t + 6 t^2)``, ``t = a / blend`` (zero first and second derivatives at both
+    ends).  ``blend = 0`` is the sharp switch: 1 for every ``a > 0``."""
+    a = float(a)
+    if a <= 0.0:
+        return 0.0
+    blend = float(blend)
+    if blend <= 0.0 or a >= blend:
+        return 1.0
+    t = a / blend
+    return t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
+
+
+def inner_shelf_weight(cfg, a_corr=None):
+    """``(k, w)``: index ``k`` of the innermost correction and the weight ``w`` of its flat inner side (shape =
+    plain + w (flat - plain)); ``w = 0`` with ``corr_inner_shape="gaussian"`` and, with ``"shelf_positive"``,
+    :func:`shelf_blend_weight` of the innermost amplitude in ``a_corr`` (None: the shapes of zero amplitudes, i.e.
+    the plain Gaussian)."""
+    if cfg.corr_inner_shape not in CORRECTION_INNER_SHAPES:
+        raise ValueError(f"corr_inner_shape must be one of {CORRECTION_INNER_SHAPES}")
+    k_in = int(np.argmin(cfg.corr_centers_rho))
+    if cfg.corr_inner_shape == "gaussian" or a_corr is None:
+        return k_in, 0.0
+    return k_in, shelf_blend_weight(a_corr[k_in], cfg.corr_inner_shape_blend)
+
+
+def correction_gaussian(rho, center, width, shelf=False):
+    """``exp(-(rho - center)^2 / (2 width^2))``; with ``shelf`` held at its peak value 1 for ``rho < center`` (the
+    flat inner side, :data:`CORRECTION_INNER_SHAPES`; continuous with a continuous first derivative at the center,
+    zero slope on the axis).  Without ``shelf`` the plain Gaussian, operation for operation."""
+    rho = np.asarray(rho, float)
+    g = np.exp(-0.5 * ((rho - center) / width) ** 2)
+    return np.where(rho < center, 1.0, g) if shelf else g
+
+
+def correction_shapes(lag, cfg, ip, a_corr=None):
     """Unit current-correction shapes ``g_k`` on the physics grid (``<J.B>`` [A T/m^2] per unit
     amplitude): Gaussians in rho_tor,norm, centers ``corr_centers_rho``, width ``corr_width_rho``,
     each normalized so that it carries ``I = Ip`` (``I = F_lcfs int <J.B>/(2 pi F^2) dV`` over the
@@ -610,7 +685,16 @@ def correction_shapes(lag, cfg, ip):
 
     with ``w = corr_width_rho`` and ``r = corr_return_width_ratio``: the first term is the default shape (the
     amplitude stays the fraction of Ip it carries) and the second returns that current in the correction's own
-    flanks."""
+    flanks.
+
+    Inner side of the innermost correction (:data:`CORRECTION_INNER_SHAPES`, module docstring): with the default
+    ``corr_inner_shape="shelf_positive"`` its shape is ``plain + w (flat - plain)`` with ``w`` from its amplitude in
+    ``a_corr`` (:func:`inner_shelf_weight`; None, or a zero or negative amplitude: the plain shape, to the bit),
+    chosen anew on every call.  The flat shape holds the Gaussian (both terms with ``"local"``) at its peak inside
+    its center (:func:`correction_gaussian`); the normalization ``norm`` is the plain Gaussian's, so with the default
+    return the shape outside the center is the plain one and a unit amplitude carries ``I_flat / I_1`` (> 1) of Ip
+    (:func:`correction_current_ratio`); with ``"local"`` the zero-net ratio ``lam`` is taken over the flat terms.
+    Center, width, prior and every other correction are unchanged."""
     if cfg.corr_return not in CORRECTION_RETURNS:
         raise ValueError(f"corr_return must be one of {CORRECTION_RETURNS}")
     geom, layer = lag["geom"], lag["layer"]
@@ -622,30 +706,76 @@ def correction_shapes(lag, cfg, ip):
     local = cfg.corr_return == "local"
     if local and not float(cfg.corr_return_width_ratio) > 1.0:
         raise ValueError("corr_return_width_ratio must be > 1")
-    out = []
-    for rc0 in cfg.corr_centers_rho:
+    k_in, w_in = inner_shelf_weight(cfg, a_corr)
+
+    def one(rc0, shelf):
         w = float(cfg.corr_width_rho)
         dom = _trapezoid(gc["dvol_drho"] * np.exp(-0.5 * ((rho_std_g - rc0) / w) ** 2)
                            / (2 * np.pi * gc["fpol"] ** 2), geom.rho)
         lay = layer.integral(layer.source_density(np.exp(-0.5 * ((rho_l - rc0) / w) ** 2)))
         norm = abs(float(ip)) / (layer.fpol_lcfs * (dom + lay))
-        if not local:
-            out.append(np.exp(-0.5 * ((rho_ge - rc0) / w) ** 2) * norm)
-            continue
-        wr = float(cfg.corr_return_width_ratio) * w
-        dom_r = _trapezoid(gc["dvol_drho"] * np.exp(-0.5 * ((rho_std_g - rc0) / wr) ** 2)
+        if shelf:
+            # the plain Gaussian's normalization (the shape outside the center is unchanged); the zero-net return of
+            # "local" is taken over the flat shape
+            dom = _trapezoid(gc["dvol_drho"] * correction_gaussian(rho_std_g, rc0, w, True)
                              / (2 * np.pi * gc["fpol"] ** 2), geom.rho)
-        lay_r = layer.integral(layer.source_density(np.exp(-0.5 * ((rho_l - rc0) / wr) ** 2)))
-        out.append(local_return_shape(rho_ge, rc0, w, wr, (dom + lay) / (dom_r + lay_r)) * norm)
+            lay = layer.integral(layer.source_density(correction_gaussian(rho_l, rc0, w, True)))
+        if not local:
+            return correction_gaussian(rho_ge, rc0, w, shelf) * norm
+        wr = float(cfg.corr_return_width_ratio) * w
+        dom_r = _trapezoid(gc["dvol_drho"] * correction_gaussian(rho_std_g, rc0, wr, shelf)
+                             / (2 * np.pi * gc["fpol"] ** 2), geom.rho)
+        lay_r = layer.integral(layer.source_density(correction_gaussian(rho_l, rc0, wr, shelf)))
+        return local_return_shape(rho_ge, rc0, w, wr, (dom + lay) / (dom_r + lay_r), shelf=shelf) * norm
+
+    out = []
+    for k, rc0 in enumerate(cfg.corr_centers_rho):
+        if k != k_in or w_in == 0.0:
+            out.append(one(rc0, False))
+        elif w_in == 1.0:
+            out.append(one(rc0, True))
+        else:
+            # inside the blend amplitude: plain + w (flat - plain)
+            g0 = one(rc0, False)
+            out.append(g0 + w_in * (one(rc0, True) - g0))
     return out
 
 
-def local_return_shape(rho, center, width, return_width, lam):
+def correction_current_ratio(lag, cfg, a_corr=None):
+    """Per correction: the current a unit amplitude carries over Ip's, with the default return (1 for the plain
+    shape; ``I_flat / I_1`` for the innermost one with its flat inner side and ``1 + w (I_flat / I_1 - 1)`` inside the
+    blend, :func:`correction_shapes`; ``a_corr`` as there).  A record only."""
+    geom, layer, rmap = lag["geom"], lag["layer"], lag["rho_map"]
+    gc = geom.evaluate(geom.rho, ["dvol_drho", "fpol"])
+    rho_std_g = geom.rho * rmap.rho_edge
+    rho_l = rmap.rho_of_psin(layer.psi_n)
+    k_in, w_in = inner_shelf_weight(cfg, a_corr)
+    out = []
+    for k, rc0 in enumerate(cfg.corr_centers_rho):
+        if k != k_in or w_in == 0.0:
+            out.append(1.0)
+            continue
+        w = float(cfg.corr_width_rho)
+        tot = []
+        for shelf in (False, True):
+            tot.append(_trapezoid(gc["dvol_drho"] * correction_gaussian(rho_std_g, rc0, w, shelf)
+                                  / (2 * np.pi * gc["fpol"] ** 2), geom.rho)
+                       + layer.integral(layer.source_density(correction_gaussian(rho_l, rc0, w, shelf))))
+        r = float(tot[1] / tot[0])
+        out.append(r if w_in == 1.0 else 1.0 + w_in * (r - 1.0))
+    return out
+
+
+def local_return_shape(rho, center, width, return_width, lam, shelf=False):
     """``G(rho; center, width) - lam G(rho; center, return_width)`` (unnormalized local-return correction shape,
     :func:`correction_shapes`); ``lam = I_1 / I_r`` makes it carry zero net current.  Since ``return_width >
     width``, ``G(rho; c, return_width) >= G(rho; c, width)`` everywhere, so ``I_r >= I_1`` and ``0 < lam <= 1``; at
-    the axis ``|shape(0)| <= exp(-center^2 / (2 return_width^2))`` (the larger of the two terms there)."""
+    the axis ``|shape(0)| <= exp(-center^2 / (2 return_width^2))`` (the larger of the two terms there).  With
+    ``shelf`` both terms are held at their peak inside the center (:func:`correction_gaussian`): the shape is the
+    constant ``1 - lam`` there, and ``lam`` must then be the ratio of the flat integrals."""
     rho = np.asarray(rho, float)
+    if shelf:
+        return correction_gaussian(rho, center, width, True) - lam * correction_gaussian(rho, center, return_width, True)
     return np.exp(-0.5 * ((rho - center) / width) ** 2) - lam * np.exp(-0.5 * ((rho - center) / return_width) ** 2)
 
 
@@ -700,10 +830,19 @@ def assemble(lag, kin, src, params, cfg, ip):
     if any(a != 0.0 for a in p["a_corr"]):
         if len(p["a_corr"]) != len(cfg.corr_centers_rho):
             raise ValueError("a_corr needs one amplitude per correction center")
-        shapes = correction_shapes(lag, cfg, ipv)
-        for a, g, rc0 in zip(p["a_corr"], shapes, cfg.corr_centers_rho):
+        shapes = correction_shapes(lag, cfg, ipv, p["a_corr"])
+        k_in, w_in = inner_shelf_weight(cfg, p["a_corr"])
+        for k, (a, g, rc0) in enumerate(zip(p["a_corr"], shapes, cfg.corr_centers_rho)):
             jcorr = jcorr + a * g
             corr_shapes.append(dict(center_rho_tor=rc0, width_rho_tor=cfg.corr_width_rho, amplitude_fraction_of_ip=a))
+            if k == k_in:
+                # the inner side applied (module docstring) and the current a unit amplitude carries over Ip's
+                corr_shapes[-1].update(
+                    inner_shape=cfg.corr_inner_shape,
+                    inner_shape_applied="shelf" if w_in == 1.0 else ("gaussian" if w_in == 0.0 else "blend"),
+                    inner_shape_weight=w_in, inner_shape_blend=float(cfg.corr_inner_shape_blend),
+                    inner_shape_current_ratio=(correction_current_ratio(lag, cfg, p["a_corr"])[k]
+                                               if cfg.corr_return == "conductivity" else None))
     jni_ge = jbs + jcd + jcorr
     sol = build_solver(lag, jni_ge, ipv)
     lx = layer.psi_n
