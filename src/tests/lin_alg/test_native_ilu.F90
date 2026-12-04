@@ -26,15 +26,17 @@
 !!   factorization and the serial and level-scheduled (threaded) solves for 1, 2, 4,
 !!   ... threads.
 !! - 5: Level-scheduled (threaded) ILU(0) solve and solver on a non-symmetric variant
-!!   of the Lagrange Laplacian: schedule structure, bitwise identity with the serial
-!!   solve (real, complex and single precision, with pivot replacement and diagonal
-!!   shift, for several thread counts), the serial path inside parallel regions, and
-!!   the threaded solver against the serial one (double and single precision).
+!!   of the Lagrange Laplacian: schedule structure, agreement with the serial solve up
+!!   to rounding (same operations in the same order for each row; eg. fused multiply-add
+!!   contraction may differ) for real, complex and single precision, with pivot
+!!   replacement and diagonal shift, for several thread counts, identical repeated
+!!   threaded solves, the serial path inside parallel regions, and the threaded solver
+!!   against the serial one (double and single precision).
 !! - 6: GMRES on the Laplacian of order `order` preconditioned by Schwarz (one
 !!   subdomain per process, overlap 1) with ILU(0), with and without threading:
-!!   iteration counts and solutions must be identical; wall times of the first
-!!   solve (including setup and factorization) and of a repeated solve are written
-!!   to `ilu_timing.results`.
+!!   iteration counts must be equal and solutions the same up to rounding; wall times
+!!   of the first solve (including setup and factorization) and of a repeated solve are
+!!   written to `ilu_timing.results`.
 !! - 7: SuperLU ILUTP ("super") on local matrices built directly: complete LU with no
 !!   dropping (also for several right hand sides and matrices without a pattern),
 !!   refactoring after value and option changes (bitwise equal to a new factorization),
@@ -83,6 +85,16 @@ USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: oft_lag_zerob, oft_lag_getlop, oft_lag_getmop
 IMPLICIT NONE
 INTEGER(i4) :: io_unit,ierr,nfail
+! Tolerances on the relative max-norm difference between the threaded (level-scheduled) and
+! serial ILU(0) solves, which agree up to rounding (eg. from fused multiply-add contraction).
+! Observed: at most 3.8E-16 (complex; real and FP32 identical) with FMA on x86-64
+! (-march=haswell), and 7.9E-16 (FP64) and 4.0E-7 (FP32) with a deliberate 1 ulp
+! perturbation of every row of the threaded solve. Races (missing level barriers) give
+! differences of 7E-2 or more, or non-finite values.
+REAL(r8), PARAMETER :: tol_thr_r8 = 1.d-12 ! Real and complex, double precision
+REAL(r8), PARAMETER :: tol_thr_r4 = 1.d-4 ! Single-precision (FP32) factors
+! Largest relative difference observed by check_close (double, complex, FP32)
+REAL(r8) :: dmax_thr(3) = 0.d0
 INTEGER(i4) :: case_id = 1
 INTEGER(i4) :: order = 2
 INTEGER(i4) :: its(2) = -1
@@ -195,6 +207,17 @@ IF(.NOT.pass)THEN
   WRITE(*,'(2A)')'FAILED: ',name
 END IF
 END SUBROUTINE check
+! Record a failed check if a result differs from its reference by more than rounding: the
+! relative max-norm difference d (from rdiff_r, rdiff_r4 or rdiff_c) must be at most tol.
+! Prints d and keeps the largest one of each value type ityp (1 double, 2 complex, 3 FP32)
+SUBROUTINE check_close(name,d,tol,ityp)
+CHARACTER(LEN=*), INTENT(in) :: name
+REAL(r8), INTENT(in) :: d,tol
+INTEGER(i4), INTENT(in) :: ityp
+IF(oft_env%head_proc)WRITE(*,'(2A,ES10.2)')name,': max. rel. difference =',d
+dmax_thr(ityp)=MAX(dmax_thr(ityp),d)
+CALL check(name//': same solution up to rounding',d<=tol)
+END SUBROUTINE check_close
 ! Local (single process) square CSR matrix from its structure and values (optionally
 ! without a pattern object, as built by code that sets kr/lc directly)
 FUNCTION make_matrix(n,kr,lc,vals,no_pattern) RESULT(A)
@@ -868,7 +891,7 @@ CALL omp_set_num_threads(nthreads_max)
 CALL native_ilu_sched_free(sched)
 DEALLOCATE(fac,sfac,x,b)
 END SUBROUTINE timing_kernels
-! Bitwise equality of real and complex arrays
+! Bitwise equality of real, complex and FP32 arrays
 FUNCTION same_r(x,y) RESULT(same)
 REAL(r8), INTENT(in) :: x(:),y(:)
 LOGICAL :: same
@@ -881,6 +904,37 @@ LOGICAL :: same
 same=(SIZE(x)==SIZE(y))
 IF(same)same=ALL(TRANSFER(x,0_i8,2*SIZE(x))==TRANSFER(y,0_i8,2*SIZE(y)))
 END FUNCTION same_c
+FUNCTION same_r4(x,y) RESULT(same)
+REAL(r4), INTENT(in) :: x(:),y(:)
+LOGICAL :: same
+same=(SIZE(x)==SIZE(y))
+IF(same)same=ALL(TRANSFER(x,0_i4,SIZE(x))==TRANSFER(y,0_i4,SIZE(y)))
+END FUNCTION same_r4
+! Relative max-norm difference max|x-y|/max|y| of real, FP32 and complex arrays (HUGE for
+! different sizes or non-finite differences, eg. from a race reading unset values)
+FUNCTION rdiff_r(x,y) RESULT(d)
+REAL(r8), INTENT(in) :: x(:),y(:)
+REAL(r8) :: d
+d=HUGE(1.d0)
+IF(SIZE(x)/=SIZE(y))RETURN
+IF(.NOT.ALL(ABS(x-y)<=HUGE(1.d0)))RETURN
+d=MAXVAL(ABS(x-y))
+IF(d>0.d0)d=d/MAX(MAXVAL(ABS(y)),TINY(1.d0))
+END FUNCTION rdiff_r
+FUNCTION rdiff_r4(x,y) RESULT(d)
+REAL(r4), INTENT(in) :: x(:),y(:)
+REAL(r8) :: d
+d=rdiff_r(REAL(x,r8),REAL(y,r8))
+END FUNCTION rdiff_r4
+FUNCTION rdiff_c(x,y) RESULT(d)
+COMPLEX(c8), INTENT(in) :: x(:),y(:)
+REAL(r8) :: d
+d=HUGE(1.d0)
+IF(SIZE(x)/=SIZE(y))RETURN
+IF(.NOT.ALL(ABS(x-y)<=HUGE(1.d0)))RETURN
+d=MAXVAL(ABS(x-y))
+IF(d>0.d0)d=d/MAX(MAXVAL(ABS(y)),TINY(1.d0))
+END FUNCTION rdiff_c
 ! Level of each row in one sweep of a schedule
 SUBROUTINE row_levels(nr,ls,level)
 INTEGER(i4), INTENT(in) :: nr
@@ -964,7 +1018,11 @@ END DO
 ok=ok.AND.(npar==ls%npar)
 END FUNCTION seg_valid
 ! Factor with the (serial) real kernel, then solve with the serial and the scheduled
-! kernels and compare bitwise; returns the number of replaced pivots and the error flag
+! kernels: the solutions must agree up to rounding (same operations in the same order for
+! each row, but in different code, which the compiler may contract into fused multiply-adds
+! differently), and a repeated scheduled solve with the same number of threads must give the
+! same solution bitwise (each row is computed by the same code from the same values,
+! whichever thread runs it). Returns the number of replaced pivots and the error flag
 SUBROUTINE compare_real(A,dloc,vals,b,sched,ptol,shift,name,nrep,ierr)
 CLASS(oft_native_matrix), INTENT(in) :: A
 INTEGER(i4), INTENT(in) :: dloc(:)
@@ -973,8 +1031,8 @@ TYPE(native_ilu_sched), INTENT(in) :: sched
 REAL(r8), INTENT(in) :: ptol,shift
 CHARACTER(LEN=*), INTENT(in) :: name
 INTEGER(i4), INTENT(out) :: nrep,ierr
-REAL(r8), ALLOCATABLE :: fac(:),sfac(:),x0(:),x1(:)
-ALLOCATE(fac(A%nnz),sfac(A%nnz),x0(A%nr),x1(A%nr))
+REAL(r8), ALLOCATABLE :: fac(:),sfac(:),x0(:),x1(:),x2(:)
+ALLOCATE(fac(A%nnz),sfac(A%nnz),x0(A%nr),x1(A%nr),x2(A%nr))
 CALL nk_ilu0_factor(A%nr,A%kr,A%lc,dloc,vals,ptol,shift,fac,nrep,ierr)
 CALL check(name//': factorization succeeded',ierr==0)
 IF(ierr==0)THEN
@@ -983,9 +1041,12 @@ IF(ierr==0)THEN
   CALL nk_ilu0_sched_values(A%nr,A%kr,dloc,fac,sched,sfac)
   x1=b
   CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x1,sched,sfac)
-  CALL check(name//': identical solution',same_r(x0,x1))
+  CALL check_close(name,rdiff_r(x1,x0),tol_thr_r8,1)
+  x2=b
+  CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x2,sched,sfac)
+  CALL check(name//': repeated scheduled solve identical',same_r(x2,x1))
 END IF
-DEALLOCATE(fac,sfac,x0,x1)
+DEALLOCATE(fac,sfac,x0,x1,x2)
 END SUBROUTINE compare_real
 ! Single-precision version of compare_real (factors of vals/a_scale)
 SUBROUTINE compare_r4(A,dloc,vals,b,sched,ptol,shift,name,nrep,ierr)
@@ -996,8 +1057,8 @@ TYPE(native_ilu_sched), INTENT(in) :: sched
 REAL(r8), INTENT(in) :: ptol,shift
 CHARACTER(LEN=*), INTENT(in) :: name
 INTEGER(i4), INTENT(out) :: nrep,ierr
-REAL(r4), ALLOCATABLE :: fac(:),sfac(:),x0(:),x1(:)
-ALLOCATE(fac(A%nnz),sfac(A%nnz),x0(A%nr),x1(A%nr))
+REAL(r4), ALLOCATABLE :: fac(:),sfac(:),x0(:),x1(:),x2(:)
+ALLOCATE(fac(A%nnz),sfac(A%nnz),x0(A%nr),x1(A%nr),x2(A%nr))
 CALL nk_ilu0_factor(A%nr,A%kr,A%lc,dloc,vals,ptol,shift,fac,nrep,ierr,MAXVAL(ABS(vals)))
 CALL check(name//': factorization succeeded',ierr==0)
 IF(ierr==0)THEN
@@ -1006,9 +1067,12 @@ IF(ierr==0)THEN
   CALL nk_ilu0_sched_values(A%nr,A%kr,dloc,fac,sched,sfac)
   x1=REAL(b/MAXVAL(ABS(b)),r4)
   CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x1,sched,sfac)
-  CALL check(name//': identical solution',ALL(TRANSFER(x0,0_i4,SIZE(x0))==TRANSFER(x1,0_i4,SIZE(x1))))
+  CALL check_close(name,rdiff_r4(x1,x0),tol_thr_r4,3)
+  x2=REAL(b/MAXVAL(ABS(b)),r4)
+  CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x2,sched,sfac)
+  CALL check(name//': repeated scheduled solve identical',same_r4(x2,x1))
 END IF
-DEALLOCATE(fac,sfac,x0,x1)
+DEALLOCATE(fac,sfac,x0,x1,x2)
 END SUBROUTINE compare_r4
 ! Complex version of compare_real
 SUBROUTINE compare_cplx(A,dloc,vals,b,sched,ptol,shift,name,nrep,ierr)
@@ -1019,8 +1083,8 @@ TYPE(native_ilu_sched), INTENT(in) :: sched
 REAL(r8), INTENT(in) :: ptol,shift
 CHARACTER(LEN=*), INTENT(in) :: name
 INTEGER(i4), INTENT(out) :: nrep,ierr
-COMPLEX(c8), ALLOCATABLE :: fac(:),sfac(:),x0(:),x1(:)
-ALLOCATE(fac(A%nnz),sfac(A%nnz),x0(A%nr),x1(A%nr))
+COMPLEX(c8), ALLOCATABLE :: fac(:),sfac(:),x0(:),x1(:),x2(:)
+ALLOCATE(fac(A%nnz),sfac(A%nnz),x0(A%nr),x1(A%nr),x2(A%nr))
 CALL nk_ilu0_factor(A%nr,A%kr,A%lc,dloc,vals,ptol,shift,fac,nrep,ierr)
 CALL check(name//': factorization succeeded',ierr==0)
 IF(ierr==0)THEN
@@ -1029,11 +1093,14 @@ IF(ierr==0)THEN
   CALL nk_ilu0_sched_values(A%nr,A%kr,dloc,fac,sched,sfac)
   x1=b
   CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x1,sched,sfac)
-  CALL check(name//': identical solution',same_c(x0,x1))
+  CALL check_close(name,rdiff_c(x1,x0),tol_thr_r8,2)
+  x2=b
+  CALL nk_ilu0_solve(A%nr,A%kr,A%lc,dloc,fac,x2,sched,sfac)
+  CALL check(name//': repeated scheduled solve identical',same_c(x2,x1))
 END IF
-DEALLOCATE(fac,sfac,x0,x1)
+DEALLOCATE(fac,sfac,x0,x1,x2)
 END SUBROUTINE compare_cplx
-! Level-scheduled ILU(0) solve and solver against the serial ones (bitwise)
+! Level-scheduled ILU(0) solve and solver against the serial ones (same up to rounding)
 SUBROUTINE test_threaded()
 CLASS(oft_matrix), POINTER :: lop => NULL()
 CLASS(oft_native_matrix), POINTER :: A
@@ -1042,7 +1109,7 @@ TYPE(native_ilu_sched) :: sched
 TYPE(native_ilu_sched), POINTER :: psched
 TYPE(oft_ilusolver) :: ilu1,ilu2
 INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: dloc
-REAL(r8), ALLOCATABLE :: av(:),b(:),fac0(:),sfac0(:),xt(:),x0(:)
+REAL(r8), ALLOCATABLE :: av(:),b(:),fac0(:),sfac0(:),xt(:),x0(:),w(:)
 REAL(r8), POINTER, DIMENSION(:) :: v1,v2
 COMPLEX(c8), ALLOCATABLE :: cav(:),cb(:)
 INTEGER(i4) :: i,j,k,nt,nthreads,nrep,ierr
@@ -1097,6 +1164,7 @@ DO nt=2,4
 END DO
 CALL omp_set_num_threads(nthreads)
 !---Inside a parallel region (eg. block-Jacobi with several blocks) the solve runs serially
+!   (the serial code path, so the same solution as the serial solve bitwise)
 ALLOCATE(fac0(A%nnz),sfac0(A%nnz),x0(A%nr))
 CALL nk_ilu0_factor(A%nr,A%kr,A%lc,dloc,av,0.9d0,0.1d0,fac0,nrep,ierr)
 CALL nk_ilu0_sched_values(A%nr,A%kr,dloc,fac0,sched,sfac0)
@@ -1146,15 +1214,22 @@ CALL check('Threaded solver: same replaced pivots',(ilu1%npivot_replaced==ilu2%n
 CALL check('Threaded solver: schedule used iff threads>1', &
   ALLOCATED(ilu1%native_struct%sfac).EQV.(nthreads>1))
 CALL check('Serial solver: no schedule',.NOT.ALLOCATED(ilu2%native_struct%sfac))
-!---Second application (reused factors) and a refactorization
+NULLIFY(v1)
+CALL u1%get_local(v1)
+ALLOCATE(w(SIZE(v1)))
+w=v1
+DEALLOCATE(v1)
+!---Second application (reused factors) and a refactorization: the same code on the same
+!   values as the first application, so the same solution bitwise
 CALL ilu1%apply(u1,g)
 CALL ilu1%update
 CALL ilu1%apply(u1,g)
 NULLIFY(v1,v2)
 CALL u1%get_local(v1)
 CALL u2%get_local(v2)
-CALL check('Threaded solver: identical solution',same_r(v1,v2))
-DEALLOCATE(v1,v2)
+CALL check('Threaded solver: refactored solution identical',same_r(v1,w))
+CALL check_close('Threaded solver',rdiff_r(v1,v2),tol_thr_r8,1)
+DEALLOCATE(v1,v2,w)
 !---Same with single-precision factors
 CALL ilu1%delete; CALL ilu2%delete
 ilu1%A=>lop
@@ -1166,13 +1241,21 @@ CALL ilu2%apply(u2,g)
 CALL check('Threaded FP32 solver: schedule used iff threads>1', &
   ALLOCATED(ilu1%native_struct%sfac_r4).EQV.(nthreads>1))
 CALL check('Serial FP32 solver: no schedule',.NOT.ALLOCATED(ilu2%native_struct%sfac_r4))
+NULLIFY(v1)
+CALL u1%get_local(v1)
+ALLOCATE(w(SIZE(v1)))
+w=v1
+DEALLOCATE(v1)
 CALL ilu1%update
 CALL ilu1%apply(u1,g)
 NULLIFY(v1,v2)
 CALL u1%get_local(v1)
 CALL u2%get_local(v2)
-CALL check('Threaded FP32 solver: identical solution',same_r(v1,v2))
-DEALLOCATE(v1,v2)
+CALL check('Threaded FP32 solver: refactored solution identical',same_r(v1,w))
+CALL check_close('Threaded FP32 solver',rdiff_r(v1,v2),tol_thr_r4,3)
+DEALLOCATE(v1,v2,w)
+IF(oft_env%head_proc)WRITE(*,'(A,3ES10.2)')'Max. rel. serial/threaded difference (real, complex, FP32):', &
+  dmax_thr
 psched%use_solve=.FALSE.
 CALL ilu1%delete; CALL ilu2%delete
 CALL u1%delete; CALL u2%delete; CALL g%delete
@@ -1182,7 +1265,7 @@ CALL lop%delete
 DEALLOCATE(lop)
 END SUBROUTINE test_threaded
 ! GMRES with Schwarz (one subdomain per process, overlap 1) and ILU(0), with threading
-! enabled and disabled: identical iterations and solutions, and wall times of a first
+! enabled and disabled: equal iterations and solutions up to rounding, and wall times of a first
 ! solve (setup, factorization and iterations) and of a repeated solve
 SUBROUTINE test_schwarz_timing()
 CLASS(oft_vector), POINTER :: u,v,b
@@ -1208,7 +1291,9 @@ DO k=1,2
     ALLOCATE(u1(SIZE(vals)))
     u1=vals
   ELSE
-    CALL check('Schwarz: identical solution with and without threading',same_r(u1,vals))
+    !---GMRES converges to a relative residual of 1E-14 (its=-3), so the solutions differ
+    !   only by rounding (7.4E-16 with the perturbed threaded solve described above)
+    CALL check_close('Schwarz: solution with and without threading',rdiff_r(vals,u1),tol_thr_r8,1)
   END IF
   DEALLOCATE(vals)
 END DO

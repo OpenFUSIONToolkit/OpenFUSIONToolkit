@@ -289,7 +289,8 @@ def test_gmres_schwarz(schwarz_type):
 # named, as these options apply to it only and the default package is "mkl" in MKL builds): a
 # small-pivot threshold leaves the factorization of this well-conditioned operator unchanged, while a
 # diagonal shift factors a perturbed operator and so weakens the preconditioner; the threaded
-# (level-scheduled) solve gives identical results, so disabling it changes nothing
+# (level-scheduled) solve gives the same results up to rounding, so disabling it does not change
+# the iteration count
 @pytest.mark.parametrize("ilu_opts", ("pivot_tol", "diag_shift", "threaded"))
 def test_gmres_schwarz_ilu_options(ilu_opts):
     opts = {"pivot_tol": "<pivot_tol>1.E-8</pivot_tol>",
@@ -381,8 +382,8 @@ def test_gmres_ilut_single_prec(pre_type, single_prec):
 #============================================================================
 # Native ILU(0) on the whole process-local subdomain (Schwarz with one block, applied from serial
 # code, where the level-scheduled solve may use all threads) with and without threading (the
-# "native" package named, see above): the threaded solve is bitwise identical to the serial one,
-# so the iteration count is the same
+# "native" package named, see above): the threaded solve is the same as the serial one up to
+# rounding (eg. from fused multiply-add contraction), so the iteration count is the same
 @pytest.mark.parametrize("threaded", ("T", "F"))
 def test_gmres_schwarz_ilu_threaded(threaded):
     xml_file = """

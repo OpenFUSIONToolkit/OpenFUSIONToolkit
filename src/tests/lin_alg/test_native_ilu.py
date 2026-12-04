@@ -145,11 +145,14 @@ def test_ilu_threaded(nthreads):
     '''Level-scheduled (OpenMP threaded) ILU(0) solve on a non-symmetric variant of the quadratic
     Lagrange Laplacian, run with 1, 2 and 4 threads: the schedules group rows by dependency level
     (checked against the matrix structure), the scheduled solve is used exactly when more than one
-    thread is available, and its solutions are bitwise identical to the serial solve for real,
-    complex and single-precision (FP32) factors, with and without replaced pivots and a diagonal
-    shift, and 2 to 4 threads. Inside a parallel region the solve runs serially, patterns without a
-    diagonal entry in every row are never threaded, and the threaded ILU(0) solver matches the
-    serial one bitwise, also with single_prec.'''
+    thread is available, and its solutions are the same as those of the serial solve up to rounding
+    (same operations in the same order for each row, but fused multiply-add contraction may differ;
+    relative max-norm difference at most 1E-12, 1E-4 with FP32 factors) for real, complex and
+    single-precision (FP32) factors, with and without replaced pivots and a diagonal shift, and 2 to 4
+    threads. A repeated threaded solve with the same number of threads gives the same solution
+    bitwise. Inside a parallel region the solve runs serially (bitwise equal to the serial solve),
+    patterns without a diagonal entry in every row are never threaded, and the threaded ILU(0)
+    solver matches the serial one up to rounding, also with single_prec.'''
     its = run_ilu(1, 5, nthreads)
     assert its is not None
 
@@ -157,8 +160,8 @@ def test_ilu_threaded(nthreads):
 def test_ilu_schwarz_mpi2():
     '''GMRES on the Poisson equation preconditioned by Schwarz (one subdomain per process, overlap 1)
     with ILU(0) on 2 processes and 2 threads, with and without the threaded solve: iteration
-    counts and solutions must be identical. Also reports wall times (end-to-end timing harness;
-    larger cases are run by hand by raising nlevels and order in oft.in).'''
+    counts must be equal and solutions the same up to rounding. Also reports wall times (end-to-end
+    timing harness; larger cases are run by hand by raising nlevels and order in oft.in).'''
     its = run_ilu(2, 6, 2)
     assert its is not None
     print("Iterations: ", its)
