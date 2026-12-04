@@ -83,7 +83,15 @@ converted to the plain surface average \f$ \langle j_\phi \rangle \f$ by the Gra
 - Driven current and fast-ion pressure: supplied as arrays (`kinetic.current_model.SourceProfiles`); this package
   never computes them.
 - Corrections: Gaussians \f$ g_k \f$ in \f$ \rho_{tor,norm} \f$ (centers 0.2, 0.5, 0.8 by default) with amplitudes
-  \f$ a_k \f$ in fractions of \f$ I_p \f$, a model-discrepancy term with a prior width of 0.02.
+  \f$ a_k \f$ in fractions of \f$ I_p \f$, a model-discrepancy term with a prior width of 0.02. By default
+  (`CurrentModelSettings.corr_inner_shape='shelf_positive'`) the innermost correction keeps the plain Gaussian for a
+  zero or negative amplitude, and for a positive amplitude is held at its peak value from its center in to the axis
+  (a flat inner side), blended in smoothly over the amplitudes 0 to `corr_inner_shape_blend` (default 0.02): a
+  positive correction with the plain shape would add a current ring at \f$ \rho \f$ 0.2 that no measurement asks
+  for. The flat side keeps the plain Gaussian's normalization, so for a positive amplitude the amplitude is no
+  longer exactly the fraction of \f$ I_p \f$ carried (about 1.09 per unit amplitude for the default center and
+  width; recorded per correction as `inner_shape_current_ratio`). `corr_inner_shape='gaussian'` gives the plain
+  Gaussian for every amplitude.
 
 | Parameter | Meaning | Prior (mean, sigma) |
 |---|---|---|
