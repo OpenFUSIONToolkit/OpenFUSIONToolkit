@@ -287,7 +287,7 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_lusolver
   !! matrix's sparsity pattern are detected automatically and trigger a full factorization.
   LOGICAL :: distributed = .FALSE.
   INTEGER(i4) :: nrhs = 1 !< Number of right hand sides
-  INTEGER(i4), POINTER, DIMENSION(:) :: ipiv => NULL() !< Row pivot array ("lapack" only)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: ipiv => NULL() !< Row pivot array ("lapack" only)
   REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: atmp => NULL() !< Local dense matrix ("lapack" only)
   REAL(r4), POINTER, CONTIGUOUS, DIMENSION(:,:) :: atmp_r4 => NULL() !< Local single-precision dense matrix ("lapack" only)
   REAL(r8), POINTER, DIMENSION(:,:) :: sec_rhs => NULL() !< Storage for additional RHS data
@@ -855,6 +855,12 @@ REAL(r8), ALLOCATABLE, DIMENSION(:) :: b_scale
 REAL(r8), POINTER, DIMENSION(:) :: csc_vals,vtmp
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: mat_vals !< Matrix values (`M` or `Mfull`, contiguous: passed to explicit-shape arguments without copies)
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: vals,b !< RHS/solution work arrays (contiguous: passed to explicit-shape and implicit-interface arguments without copies)
+!> Dense factors and pivots ("lapack"), as local contiguous pointers: passed to LAPACK without
+!! copies (the components themselves are packed into matrix-sized temporaries by some
+!! compilers, eg. gfortran, which can overflow the stack of OpenMP threads)
+REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: dmat
+REAL(r4), CONTIGUOUS, POINTER, DIMENSION(:,:) :: dmat_r4
+INTEGER(i4), CONTIGUOUS, POINTER, DIMENSION(:) :: piv
 CLASS(oft_native_matrix), POINTER :: A_native
 CLASS(oft_matrix), POINTER :: A_tmp
 TYPE(oft_timer) :: mytimer
@@ -1328,11 +1334,13 @@ CASE("superd")
             self%atmp_r4(i,A_native%lc(j))=REAL(mat_vals(j)/self%a_scale,r4)
           END DO
         END DO
-        CALL sgetrf(A_native%nr,A_native%nr,self%atmp_r4,A_native%nr,self%ipiv,info)
+        dmat_r4=>self%atmp_r4; piv=>self%ipiv
+        CALL sgetrf(A_native%nr,A_native%nr,dmat_r4,A_native%nr,piv,info)
         IF(info/=0)CALL oft_abort('Factorization failed (LAPACK FP32)','lusolver_apply',__FILE__)
         self%refactor=.FALSE.
       END IF
-      CALL sgetrs('N',A_native%nr,nrhs,self%atmp_r4,A_native%nr,self%ipiv,vals_r4,ldb,info)
+      dmat_r4=>self%atmp_r4; piv=>self%ipiv
+      CALL sgetrs('N',A_native%nr,nrhs,dmat_r4,A_native%nr,piv,vals_r4,ldb,info)
       IF(info/=0)CALL oft_abort('Solve failed (LAPACK FP32)','lusolver_apply',__FILE__)
     ELSE
       IF(.NOT.ASSOCIATED(self%atmp))THEN
@@ -1351,11 +1359,13 @@ CASE("superd")
             self%atmp(i,A_native%lc(j))=mat_vals(j)
           END DO
         END DO
-        CALL dgetrf(A_native%nr,A_native%nr,self%atmp,A_native%nr,self%ipiv,info)
+        dmat=>self%atmp; piv=>self%ipiv
+        CALL dgetrf(A_native%nr,A_native%nr,dmat,A_native%nr,piv,info)
         IF(info/=0)CALL oft_abort('Factorization failed (LAPACK)','lusolver_apply',__FILE__)
         self%refactor=.FALSE.
       END IF
-      CALL dgetrs('N',A_native%nr,nrhs,self%atmp,A_native%nr,self%ipiv,vals,ldb,info)
+      dmat=>self%atmp; piv=>self%ipiv
+      CALL dgetrs('N',A_native%nr,nrhs,dmat,A_native%nr,piv,vals,ldb,info)
       IF(info/=0)CALL oft_abort('Solve failed (LAPACK)','lusolver_apply',__FILE__)
     END IF
   CASE DEFAULT
@@ -2825,12 +2835,19 @@ IF(self%update_graph.OR.(.NOT.lu_key_matches(self%sym_key,A_native)))THEN
 #endif
     CASE("super")
 #ifdef HAVE_SUPERLU
-      !---Full factorization (new column ordering) with new 0-based index copies
+      !---Full factorization (new column ordering) with new 0-based index copies. Explicit
+      !   loops: array expressions such as `A_native%kr-1` may be evaluated in stack
+      !   temporaries of the size of the matrix, which can overflow the stack of OpenMP
+      !   threads (block sub-solvers are factored in parallel), eg. with Intel compilers
       CALL ilu_superlu_free(self%superlu_ilu)
       ALLOCATE(self%superlu_ilu%kr(A_native%nr+1))
       ALLOCATE(self%superlu_ilu%lc(A_native%nnz))
-      self%superlu_ilu%kr=A_native%kr-1
-      self%superlu_ilu%lc=A_native%lc-1
+      DO i=1,A_native%nr+1
+        self%superlu_ilu%kr(i)=A_native%kr(i)-1
+      END DO
+      DO i=1,A_native%nnz
+        self%superlu_ilu%lc(i)=A_native%lc(i)-1
+      END DO
       self%superlu_ilu%col_perm=self%col_perm
 #endif
   END SELECT
@@ -2901,13 +2918,18 @@ IF(self%nrhs>1)THEN
   ALLOCATE(vals(A_native%nr,nrhs))
   vtmp=>vals(:,1)
   CALL g%get_local(vtmp)
+  !---Explicit loops for copies between pointer arrays (see the index copies above)
   DO i=2,nrhs
-    vals(:,i) = self%sec_rhs(:,i-1)
+    DO j=1,A_native%nr
+      vals(j,i)=self%sec_rhs(j,i-1)
+    END DO
   END DO
   CALL ilusolver_solve(self,A_native,nrhs,vals)
   CALL u%restore_local(vals(:,1))
   DO i=2,nrhs
-    self%sec_rhs(:,i-1) = vals(:,i)
+    DO j=1,A_native%nr
+      self%sec_rhs(j,i-1)=vals(j,i)
+    END DO
   END DO
   DEALLOCATE(vals)
 ELSE IF(ASSOCIATED(self%A_slice))THEN
@@ -2923,7 +2945,9 @@ ELSE
   NULLIFY(uvals,gvals)
   CALL g%borrow_local(gvals,OFT_ACCESS_READ)
   CALL u%borrow_local(uvals,OFT_ACCESS_WRITE)
-  uvals=gvals
+  DO i=1,A_native%nr
+    uvals(i)=gvals(i)
+  END DO
   CALL g%release_local(gvals,OFT_ACCESS_READ,sync=.FALSE.)
   vals(1:A_native%nr,1:1)=>uvals
   CALL ilusolver_solve(self,A_native,1,vals)
