@@ -72,6 +72,31 @@ type :: hdf5_rst
   real(r8), pointer, dimension(:) :: data => NULL() !< Array holding local data
 end type hdf5_rst
 !------------------------------------------------------------------------------
+!> Handle to an open HDF5 file
+!!
+!! Opened with \ref oft_io::hdf5_open_file and closed with \ref oft_io::hdf5_close_file.
+!! Passing a handle (`handle=` argument) to \ref oft_io::hdf5_write, \ref oft_io::hdf5_read,
+!! \ref oft_io::hdf5_field_exist and related routines performs the operation on the already
+!! open file, instead of opening and closing the file for every call. This reduces the number
+!! of file-system metadata operations, which can be slow on large parallel file systems.
+!!
+!! Handles opened with `parallel=.TRUE.` are collective: every rank in `oft_env%comm` must
+!! open the handle, make the same sequence of calls using it, and close it. In this mode
+!! non-distributed data is written by rank 0 only, and read by rank 0 and broadcast to all
+!! other ranks. When built with parallel HDF5 the file is opened on all ranks with the MPI-IO
+!! driver; otherwise it is only opened on rank 0 (distributed data is then written/read by
+!! each rank in turn, as without a handle).
+!------------------------------------------------------------------------------
+type :: hdf5_file
+  integer(HID_T) :: id = -1 !< HDF5 file identifier (only valid if `has_id`)
+  logical :: is_open = .FALSE. !< Is the handle open?
+  logical :: parallel = .FALSE. !< Handle shared by all ranks (collective)?
+  logical :: mpio = .FALSE. !< File opened on all ranks with the MPI-IO driver?
+  logical :: has_id = .FALSE. !< Is the file open on this rank?
+  logical :: readonly = .FALSE. !< File opened read-only?
+  character(LEN=OFT_PATH_SLEN) :: filename = '' !< Name of file
+end type hdf5_file
+!------------------------------------------------------------------------------
 !> Information for XDMF plotting groups in HDF5 plot file
 !------------------------------------------------------------------------------
 type :: xdmf_plot_file
@@ -126,6 +151,14 @@ integer(i4) :: hdf5_fcount=0 !< Number of HDF5 fields
 integer(i4) :: hdf5_ts=0 !< Number of HDF5 time steps
 integer(i4), parameter :: hdf5_nl=800 !< Maximum number of HDF5 fields
 integer(i4), parameter :: hdf5_flen=40 !< Maximum size of HDF5 filenames
+integer(i4), private :: hdf5_lib_count=0 !< Reference count for HDF5 Fortran interface
+!---Internal helpers
+PRIVATE hdf5_bcast_l, hdf5_bcast_i4, hdf5_bcast_i8, hdf5_bcast_r8, hdf5_bcast_chars, &
+  hdf5_handle_begin, hdf5_handle_end, hdf5_remove_existing, hdf5_path_exists, hdf5_dset_sizes, &
+  hdf5_write_rst_fh, hdf5_read_rst_fh, hdf5_rst_dset_open
+#ifdef HAVE_PHDF5
+PRIVATE hdf5_mpio_fapl
+#endif
 contains
 !---------------------------------------------------------------------------------
 !> Setup Open FUSION Toolkit binary I/O file
@@ -566,10 +599,10 @@ sizes=-1
 IF(.NOT.exists)RETURN
 DEBUG_STACK_PUSH
 !---Try to open file as HDF5 file
-call h5open_f(error)
+call hdf5_lib_init
 call h5fopen_f(TRIM(filepath), H5F_ACC_RDONLY_F, file_id, error)
 IF(error/=0)THEN
-  call h5close_f(error)
+  call hdf5_lib_finalize
   DEBUG_STACK_POP
   RETURN
 END IF
@@ -577,37 +610,151 @@ CALL H5Fget_filesize_f(file_id,sizes(1),error)
 CALL H5Fget_freespace_f(file_id,sizes(2),error)
 !---Close file and finalize HDF5
 call h5fclose_f(file_id, error)
-call h5close_f(error)
+call hdf5_lib_finalize
 DEBUG_STACK_POP
 end function hdf5_file_size
 !------------------------------------------------------------------------------
-!> Test for exitence of a field in a HDF5 file
+!> Initialize the HDF5 Fortran interface (reference counted)
 !!
-!! @result Logical flag indicating existence of field and file
+!! Every call must be matched by a call to \ref oft_io::hdf5_lib_finalize.
+!! The interface is only initialized by the first call and closed by the matching
+!! last call to \ref oft_io::hdf5_lib_finalize, so nested use (eg. while a
+!! \ref oft_io::hdf5_file handle is open) does not invalidate HDF5 identifiers.
 !------------------------------------------------------------------------------
-function hdf5_field_exist(filepath,path) result(exists)
-character(LEN=*), intent(in) :: filepath !< Path to file
-character(LEN=*), intent(in) :: path !< Path of field in file
-integer :: access_flag,error,subpath
-integer(HID_T) :: file_id,dset_id
+subroutine hdf5_lib_init()
+integer :: error
+IF(hdf5_lib_count==0)THEN
+  CALL h5open_f(error)
+  IF(error/=0)CALL oft_abort('Error initializing HDF5 interface','hdf5_lib_init',__FILE__)
+END IF
+hdf5_lib_count=hdf5_lib_count+1
+end subroutine hdf5_lib_init
+!------------------------------------------------------------------------------
+!> Release the HDF5 Fortran interface (reference counted)
+!!
+!! See \ref oft_io::hdf5_lib_init
+!------------------------------------------------------------------------------
+subroutine hdf5_lib_finalize()
+integer :: error
+IF(hdf5_lib_count<=0)RETURN
+hdf5_lib_count=hdf5_lib_count-1
+IF(hdf5_lib_count==0)CALL h5close_f(error)
+end subroutine hdf5_lib_finalize
+!------------------------------------------------------------------------------
+!> Is this rank responsible for non-distributed data in a file handle?
+!!
+!! For serial handles this is always true, for parallel handles this is rank 0.
+!------------------------------------------------------------------------------
+function hdf5_is_root(handle) result(is_root)
+type(hdf5_file), intent(in) :: handle !< File handle
+logical :: is_root
+is_root=(.NOT.handle%parallel).OR.(oft_env%rank==0)
+end function hdf5_is_root
+!------------------------------------------------------------------------------
+!> Broadcast logical value from rank 0 (no-op without MPI)
+!------------------------------------------------------------------------------
+subroutine hdf5_bcast_l(val)
+logical, intent(inout) :: val !< Value to broadcast
+#ifdef HAVE_MPI
+integer(i4) :: ierr
+IF(oft_env%nprocs==1)RETURN
+CALL MPI_Bcast(val,1,OFT_MPI_LOGICAL,0,oft_env%comm,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_Bcast','hdf5_bcast_l',__FILE__)
+#endif
+end subroutine hdf5_bcast_l
+!------------------------------------------------------------------------------
+!> Broadcast integer(i4) values from rank 0 (no-op without MPI)
+!------------------------------------------------------------------------------
+subroutine hdf5_bcast_i4(vals,n)
+integer(i4), intent(in) :: n !< Number of values
+integer(i4), intent(inout) :: vals(n) !< Values to broadcast
+#ifdef HAVE_MPI
+integer(i4) :: ierr
+IF(oft_env%nprocs==1.OR.n<=0)RETURN
+CALL MPI_Bcast(vals,n,OFT_MPI_I4,0,oft_env%comm,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_Bcast','hdf5_bcast_i4',__FILE__)
+#endif
+end subroutine hdf5_bcast_i4
+!------------------------------------------------------------------------------
+!> Broadcast integer(i8) values from rank 0 (no-op without MPI)
+!------------------------------------------------------------------------------
+subroutine hdf5_bcast_i8(vals,n)
+integer(i4), intent(in) :: n !< Number of values
+integer(i8), intent(inout) :: vals(n) !< Values to broadcast
+#ifdef HAVE_MPI
+integer(i4) :: ierr
+IF(oft_env%nprocs==1.OR.n<=0)RETURN
+CALL MPI_Bcast(vals,n,OFT_MPI_I8,0,oft_env%comm,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_Bcast','hdf5_bcast_i8',__FILE__)
+#endif
+end subroutine hdf5_bcast_i8
+!------------------------------------------------------------------------------
+!> Broadcast real(r8) values from rank 0 (no-op without MPI)
+!------------------------------------------------------------------------------
+subroutine hdf5_bcast_r8(vals,n)
+integer(i4), intent(in) :: n !< Number of values
+real(r8), intent(inout) :: vals(n) !< Values to broadcast
+#ifdef HAVE_MPI
+integer(i4) :: ierr
+IF(oft_env%nprocs==1.OR.n<=0)RETURN
+CALL MPI_Bcast(vals,n,OFT_MPI_R8,0,oft_env%comm,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_Bcast','hdf5_bcast_r8',__FILE__)
+#endif
+end subroutine hdf5_bcast_r8
+!------------------------------------------------------------------------------
+!> Broadcast character values from rank 0 (no-op without MPI)
+!------------------------------------------------------------------------------
+subroutine hdf5_bcast_chars(vals,n)
+integer(i4), intent(in) :: n !< Number of strings
+character(LEN=*), intent(inout) :: vals(n) !< Strings to broadcast
+#ifdef HAVE_MPI
+integer(i4) :: ierr
+IF(oft_env%nprocs==1.OR.n*LEN(vals)<=0)RETURN
+CALL MPI_Bcast(vals,n*LEN(vals),OFT_MPI_CHAR,0,oft_env%comm,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_Bcast','hdf5_bcast_chars',__FILE__)
+#endif
+end subroutine hdf5_bcast_chars
+#ifdef HAVE_PHDF5
+!------------------------------------------------------------------------------
+!> Create a file access property list for MPI-IO on `oft_env%comm`
+!------------------------------------------------------------------------------
+subroutine hdf5_mpio_fapl(plist_id)
+integer(HID_T), intent(out) :: plist_id !< Property list (must be closed by caller)
+integer :: error
+CALL h5pcreate_f(H5P_FILE_ACCESS_F, plist_id, error)
+IF(error/=0)CALL oft_abort('Error creating property list','hdf5_mpio_fapl',__FILE__)
+#ifdef OFT_MPI_F08
+CALL h5pset_fapl_mpio_f(plist_id, oft_env%comm%MPI_VAL, MPI_INFO_NULL%MPI_VAL, error)
+#else
+CALL h5pset_fapl_mpio_f(plist_id, oft_env%comm, MPI_INFO_NULL, error)
+#endif
+IF(error/=0)CALL oft_abort('Error setting MPI-IO driver','hdf5_mpio_fapl',__FILE__)
+end subroutine hdf5_mpio_fapl
+#endif
+!------------------------------------------------------------------------------
+!> Test for existence of an object in an open HDF5 file
+!!
+!! Each level of `path` is checked in turn so that missing groups do not
+!! produce HDF5 errors.
+!!
+!! @result Logical flag indicating existence of object
+!------------------------------------------------------------------------------
+function hdf5_path_exists(file_id,path,warn_case) result(exists)
+integer(HID_T), intent(in) :: file_id !< Open HDF5 file
+character(LEN=*), intent(in) :: path !< Path of object in file
+logical, intent(in) :: warn_case !< Warn if a lowercase variant of the path exists?
+integer :: error,subpath
 logical :: exists,exists_lc
 character(LEN=:), allocatable :: path_lc
-exists=oft_file_exist(filepath)
-IF(.NOT.exists)RETURN
-DEBUG_STACK_PUSH
-!---Try to open file as HDF5 file
-access_flag=H5F_ACC_RDONLY_F
-call h5open_f(error)
-call h5fopen_f(TRIM(filepath), access_flag, file_id, error)
-IF(error/=0)exists=.FALSE.
-!---Check for desired field
+exists=.TRUE.
 DO subpath=1,LEN_TRIM(path)
   IF(.NOT.exists)EXIT
   IF(subpath<LEN_TRIM(path).AND.path(subpath:subpath)/="/")CYCLE
   CALL h5lexists_f(file_id, "/"//path(1:subpath), exists, error)
+  IF(error/=0)exists=.FALSE.
 END DO
 !---Check for lowercase variant of path (HDF5 is case sensitive)
-IF(.NOT.exists)THEN
+IF((.NOT.exists).AND.warn_case)THEN
   path_lc=TRIM(path)
   CALL string_to_lower(path_lc)
   exists_lc=.TRUE.
@@ -615,249 +762,474 @@ IF(.NOT.exists)THEN
     IF(.NOT.exists_lc)EXIT
     IF(subpath<LEN_TRIM(path).AND.path(subpath:subpath)/="/")CYCLE
     CALL h5lexists_f(file_id, "/"//path_lc(1:subpath), exists_lc, error)
+    IF(error/=0)exists_lc=.FALSE.
   END DO
   IF(exists_lc)THEN
     CALL oft_warn('Case variant of path exists in HDF5 file: '//TRIM(path))
   END IF
 END IF
-!---Close file and finalize HDF5
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+end function hdf5_path_exists
+!------------------------------------------------------------------------------
+!> Open (or create) an HDF5 file and return a handle for use with other routines
+!!
+!! The handle can be passed to \ref oft_io::hdf5_write, \ref oft_io::hdf5_read,
+!! \ref oft_io::hdf5_field_exist, and related routines (`handle=` argument) to perform
+!! several operations on a file while only opening and closing it once. The handle must be
+!! closed with \ref oft_io::hdf5_close_file.
+!!
+!! With `parallel=.TRUE.` this call, all calls using the handle, and
+!! \ref oft_io::hdf5_close_file are collective over `oft_env%comm`. See
+!! \ref oft_io::hdf5_file for details.
+!------------------------------------------------------------------------------
+subroutine hdf5_open_file(handle,filename,create,readonly,parallel,persistent_space_tracking,success)
+type(hdf5_file), intent(inout) :: handle !< File handle
+character(LEN=*), intent(in) :: filename !< Name of file
+logical, optional, intent(in) :: create !< Create a new file, replacing any existing file (default: `.FALSE.`)
+logical, optional, intent(in) :: readonly !< Open existing file read-only (default: `.FALSE.`)
+logical, optional, intent(in) :: parallel !< Open file collectively on all ranks (default: `.FALSE.`)
+logical, optional, intent(in) :: persistent_space_tracking !< Track free space in new file (default: `.FALSE.`)
+logical, optional, intent(out) :: success !< File opened successfully? (abort on failure if not present)
+integer :: i,error,ierr
+integer(i4), parameter :: zero=0,one=1
+integer(HID_T) :: fapl_id,fcpl_id
+integer(HSIZE_T) :: zero_size = 0
+logical :: do_create,do_readonly,do_parallel,track_free,ok,ok_local
+DEBUG_STACK_PUSH
+IF(handle%is_open)CALL oft_abort('Handle already open for file: '//TRIM(handle%filename), &
+  'hdf5_open_file',__FILE__)
+do_create=.FALSE.
+IF(PRESENT(create))do_create=create
+do_readonly=.FALSE.
+IF(PRESENT(readonly))do_readonly=readonly
+do_parallel=.FALSE.
+IF(PRESENT(parallel))do_parallel=parallel
+IF(do_create.AND.do_readonly)CALL oft_abort('Cannot create a read-only file','hdf5_open_file',__FILE__)
+IF(LEN_TRIM(filename)>OFT_PATH_SLEN)CALL oft_abort('Filename too long: '//TRIM(filename), &
+  'hdf5_open_file',__FILE__)
+!---Setup handle
+handle%filename=TRIM(filename)
+handle%parallel=do_parallel
+handle%readonly=do_readonly
+handle%mpio=.FALSE.
+#ifdef HAVE_PHDF5
+handle%mpio=do_parallel.AND.(oft_env%nprocs>1)
+#endif
+handle%has_id=handle%mpio.OR.hdf5_is_root(handle)
+handle%id=-1
+IF(do_create.AND.oft_debug_print(1).AND.hdf5_is_root(handle))WRITE(*,'(3A)')oft_indent, &
+  'Creating HDF5 output file: ',TRIM(filename)
+!---Wait for existing file to be available (parallel only, checked on root)
+ok=.TRUE.
+IF(do_parallel.AND.(.NOT.do_create))THEN
+  IF(hdf5_is_root(handle))THEN
+    DO i=1,OFT_HDF5_WAIT
+      ok=oft_file_exist(filename)
+      IF(ok)EXIT
+      error=oft_sleep(1)
+    END DO
+  END IF
+  CALL hdf5_bcast_l(ok)
+END IF
+!---Open/create file
+IF(ok.AND.handle%has_id)THEN
+  CALL hdf5_lib_init
+  IF(PRESENT(success))CALL h5eset_auto_f(zero,ierr)
+  fapl_id=H5P_DEFAULT_F
+#ifdef HAVE_PHDF5
+  IF(handle%mpio)CALL hdf5_mpio_fapl(fapl_id)
+#endif
+  IF(do_create)THEN
+    fcpl_id=H5P_DEFAULT_F
+    track_free=.FALSE.
+    IF(PRESENT(persistent_space_tracking))track_free=persistent_space_tracking
+    IF(track_free)THEN
+#if defined(OFT_HDF5_FS_TRACK)
+      CALL h5pcreate_f(H5P_FILE_CREATE_F,fcpl_id,ierr)
+      CALL h5pset_file_space_strategy_f(fcpl_id,H5F_FSPACE_STRATEGY_FSM_AGGR_F,.TRUE.,zero_size,ierr)
+#else
+      IF(hdf5_is_root(handle))CALL oft_warn('HDF5 free space tracking requires HDF5 v1.14.3+')
+#endif
+    END IF
+    CALL h5fcreate_f(TRIM(filename),H5F_ACC_TRUNC_F,handle%id,error, &
+      creation_prp=fcpl_id,access_prp=fapl_id)
+    IF(fcpl_id/=H5P_DEFAULT_F)CALL h5pclose_f(fcpl_id,ierr)
+  ELSE
+    IF(do_readonly)THEN
+      CALL h5fopen_f(TRIM(filename),H5F_ACC_RDONLY_F,handle%id,error,access_prp=fapl_id)
+    ELSE
+      CALL h5fopen_f(TRIM(filename),H5F_ACC_RDWR_F,handle%id,error,access_prp=fapl_id)
+    END IF
+  END IF
+  ok=(error==0)
+  IF(fapl_id/=H5P_DEFAULT_F)CALL h5pclose_f(fapl_id,ierr)
+  IF(PRESENT(success))CALL h5eset_auto_f(one,ierr)
+  IF(.NOT.ok)CALL hdf5_lib_finalize
+END IF
+!---Make result consistent across ranks
+IF(do_parallel)THEN
+  ok_local=ok
+  ok=oft_mpi_and(ok)
+  IF(ok_local.AND.(.NOT.ok).AND.handle%has_id)THEN
+    CALL h5fclose_f(handle%id,ierr)
+    CALL hdf5_lib_finalize
+  END IF
+END IF
+IF(.NOT.ok)THEN
+  handle%id=-1
+  handle%has_id=.FALSE.
+  handle%is_open=.FALSE.
+  IF(PRESENT(success))THEN
+    success=.FALSE.
+    DEBUG_STACK_POP
+    RETURN
+  END IF
+  IF(do_create)THEN
+    CALL oft_abort('Error creating file: '//TRIM(filename),'hdf5_open_file',__FILE__)
+  ELSE
+    CALL oft_abort('Error opening file: '//TRIM(filename),'hdf5_open_file',__FILE__)
+  END IF
+END IF
+handle%is_open=.TRUE.
+IF(PRESENT(success))success=.TRUE.
+DEBUG_STACK_POP
+end subroutine hdf5_open_file
+!------------------------------------------------------------------------------
+!> Close an HDF5 file handle opened with \ref oft_io::hdf5_open_file
+!!
+!! Collective for handles opened with `parallel=.TRUE.`
+!------------------------------------------------------------------------------
+subroutine hdf5_close_file(handle)
+type(hdf5_file), intent(inout) :: handle !< File handle
+integer :: error
+IF(.NOT.handle%is_open)RETURN
+DEBUG_STACK_PUSH
+IF(handle%has_id)THEN
+  CALL h5fclose_f(handle%id,error)
+  IF(error/=0)CALL oft_warn('Error closing file: '//TRIM(handle%filename))
+  CALL hdf5_lib_finalize
+END IF
+!---Ensure file is complete before any rank proceeds
+IF(handle%parallel)CALL oft_mpi_barrier(error)
+handle%id=-1
+handle%is_open=.FALSE.
+handle%has_id=.FALSE.
+handle%mpio=.FALSE.
+DEBUG_STACK_POP
+end subroutine hdf5_close_file
+!------------------------------------------------------------------------------
+!> Get file handle for an operation, either from an existing handle or by opening the file
+!!
+!! Must be paired with \ref oft_io::hdf5_handle_end
+!------------------------------------------------------------------------------
+subroutine hdf5_handle_begin(fh,filename,routine,handle,write_access,ok)
+type(hdf5_file), intent(out) :: fh !< Handle to use for operation
+character(LEN=*), intent(in) :: filename !< Name of file (used if `handle` is not present)
+character(LEN=*), intent(in) :: routine !< Name of calling routine (for errors)
+type(hdf5_file), optional, intent(in) :: handle !< Existing open handle
+logical, intent(in) :: write_access !< Write access required?
+logical, optional, intent(out) :: ok !< File available? (abort on failure if not present)
+logical :: success
+IF(PRESENT(handle))THEN
+  IF(.NOT.handle%is_open)CALL oft_abort('File handle is not open',routine,__FILE__)
+  IF(write_access.AND.handle%readonly)CALL oft_abort('File opened read-only: '//TRIM(handle%filename), &
+    routine,__FILE__)
+  fh=handle
+  IF(PRESENT(ok))ok=.TRUE.
+ELSE
+  CALL hdf5_open_file(fh,filename,readonly=(.NOT.write_access),success=success)
+  IF(PRESENT(ok))THEN
+    ok=success
+  ELSE
+    IF(.NOT.success)CALL oft_abort('Error opening file: '//TRIM(filename),routine,__FILE__)
+  END IF
+END IF
+end subroutine hdf5_handle_begin
+!------------------------------------------------------------------------------
+!> Finish operation started with \ref oft_io::hdf5_handle_begin
+!!
+!! Closes the file if it was opened by \ref oft_io::hdf5_handle_begin
+!------------------------------------------------------------------------------
+subroutine hdf5_handle_end(fh,handle)
+type(hdf5_file), intent(inout) :: fh !< Handle used for operation
+type(hdf5_file), optional, intent(in) :: handle !< Existing open handle
+IF(.NOT.PRESENT(handle))CALL hdf5_close_file(fh)
+end subroutine hdf5_handle_end
+!------------------------------------------------------------------------------
+!> Remove existing object before it is (re)written
+!------------------------------------------------------------------------------
+subroutine hdf5_remove_existing(fh,path)
+type(hdf5_file), intent(in) :: fh !< File handle
+character(LEN=*), intent(in) :: path !< Path of object in file
+integer :: error
+IF(.NOT.fh%has_id)RETURN
+IF(hdf5_path_exists(fh%id,path,hdf5_is_root(fh)))THEN
+  IF(hdf5_is_root(fh))CALL oft_warn('Overwriting existing object "'//TRIM(path)//'" in file '//TRIM(fh%filename))
+  CALL h5ldelete_f(fh%id, "/"//TRIM(path), error)
+  IF(error/=0)CALL oft_abort('Error deleting object','hdf5_remove_existing',__FILE__)
+END IF
+end subroutine hdf5_remove_existing
+!------------------------------------------------------------------------------
+!> Test for exitence of a field in a HDF5 file
+!!
+!! @result Logical flag indicating existence of field and file
+!------------------------------------------------------------------------------
+function hdf5_field_exist(filepath,path,handle) result(exists)
+character(LEN=*), intent(in) :: filepath !< Path to file
+character(LEN=*), intent(in) :: path !< Path of field in file
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
+integer :: error
+integer(HID_T) :: file_id
+logical :: exists
+IF(PRESENT(handle))THEN
+  IF(.NOT.handle%is_open)CALL oft_abort('File handle is not open','hdf5_field_exist',__FILE__)
+  exists=.FALSE.
+  IF(hdf5_is_root(handle))exists=hdf5_path_exists(handle%id,path,.TRUE.)
+  IF(handle%parallel)CALL hdf5_bcast_l(exists)
+  RETURN
+END IF
+exists=oft_file_exist(filepath)
+IF(.NOT.exists)RETURN
+DEBUG_STACK_PUSH
+!---Try to open file as HDF5 file
+call hdf5_lib_init
+call h5fopen_f(TRIM(filepath), H5F_ACC_RDONLY_F, file_id, error)
+IF(error/=0)THEN
+  exists=.FALSE.
+ELSE
+  exists=hdf5_path_exists(file_id,path,.TRUE.)
+  call h5fclose_f(file_id, error)
+END IF
+call hdf5_lib_finalize
 DEBUG_STACK_POP
 end function hdf5_field_exist
 !------------------------------------------------------------------------------
-!> Test for exitence of a field in a HDF5 file
+!> Get dimensions of a dataset in an open HDF5 file
 !------------------------------------------------------------------------------
-subroutine hdf5_field_get_sizes(filepath,path,ndims,dim_sizes)
+subroutine hdf5_dset_sizes(file_id,path,ndims,dim_sizes)
+integer(HID_T), intent(in) :: file_id !< Open HDF5 file
+character(LEN=*), intent(in) :: path !< Path of field in file
+integer(4), intent(out)  :: ndims !< Number of dimensions in field (<0 on error)
+integer(4), allocatable, dimension(:), intent(out) :: dim_sizes !< Size of each dimension
+integer(4) :: error
+integer(hsize_t), allocatable, dimension(:) :: tmp_sizes,maxdims
+integer(HID_T) :: dset_id,dspace_id
+CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
+IF(error==0)THEN
+  CALL h5dget_space_f(dset_id, dspace_id, error)
+  IF(error==0)THEN
+    CALL h5sget_simple_extent_ndims_f(dspace_id, ndims, error)
+    IF(error==0)THEN
+      ALLOCATE(dim_sizes(ndims),tmp_sizes(ndims),maxdims(ndims))
+      CALL h5sget_simple_extent_dims_f(dspace_id, tmp_sizes, maxdims, error)
+      IF(error>=0)THEN
+        dim_sizes=INT(tmp_sizes,4)
+      ELSE
+        ndims=-6
+        DEALLOCATE(dim_sizes)
+      END IF
+      DEALLOCATE(tmp_sizes,maxdims)
+      !---Close dataspace/set
+      call h5sclose_f(dspace_id, error)
+    ELSE
+      ndims=-5
+    END IF
+    call h5dclose_f(dset_id, error)
+  ELSE
+    ndims=-4
+  END IF
+ELSE
+  ndims=-3
+END IF
+end subroutine hdf5_dset_sizes
+!------------------------------------------------------------------------------
+!> Get dimensions of a field in a HDF5 file
+!------------------------------------------------------------------------------
+subroutine hdf5_field_get_sizes(filepath,path,ndims,dim_sizes,handle)
 character(LEN=*), intent(in) :: filepath !< Path to file
 character(LEN=*), intent(in) :: path !< Path of field in file
 integer(4), intent(out)  :: ndims !< Number of dimensions in field
 integer(4), allocatable, dimension(:), intent(out) :: dim_sizes !< Size of each dimension
-integer(4) :: access_flag,error
-integer(hsize_t), allocatable, dimension(:) :: tmp_sizes,maxdims
-integer(HID_T) :: file_id,dset_id,dspace_id
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
+integer(4) :: access_flag,error,ntmp(1)
+integer(HID_T) :: file_id
 ndims=-1
+IF(PRESENT(handle))THEN
+  IF(.NOT.handle%is_open)CALL oft_abort('File handle is not open','hdf5_field_get_sizes',__FILE__)
+  IF(hdf5_is_root(handle))THEN
+    IF(hdf5_path_exists(handle%id,path,.TRUE.))CALL hdf5_dset_sizes(handle%id,path,ndims,dim_sizes)
+  END IF
+  IF(handle%parallel)THEN
+    ntmp=ndims
+    CALL hdf5_bcast_i4(ntmp,1)
+    ndims=ntmp(1)
+    IF(ndims>0)THEN
+      IF(.NOT.hdf5_is_root(handle))ALLOCATE(dim_sizes(ndims))
+      CALL hdf5_bcast_i4(dim_sizes,ndims)
+    END IF
+  END IF
+  RETURN
+END IF
 IF(.NOT.hdf5_field_exist(filepath,path))RETURN
 DEBUG_STACK_PUSH
 !---Try to open file as HDF5 file
 access_flag=H5F_ACC_RDONLY_F
-call h5open_f(error)
+call hdf5_lib_init
 call h5fopen_f(TRIM(filepath), access_flag, file_id, error)
 IF(error==0)THEN
-  !---Check for desired field
-  CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
-  IF(error==0)THEN
-    CALL h5dget_space_f(dset_id, dspace_id, error)
-    IF(error==0)THEN
-      CALL h5sget_simple_extent_ndims_f(dspace_id, ndims, error)
-      IF(error==0)THEN
-        ALLOCATE(dim_sizes(ndims),tmp_sizes(ndims),maxdims(ndims))
-        CALL h5sget_simple_extent_dims_f(dspace_id, tmp_sizes, maxdims, error)
-        IF(error>=0)THEN
-          dim_sizes=INT(tmp_sizes,4)
-        ELSE
-          ndims=-6
-          DEALLOCATE(dim_sizes)
-        END IF
-        DEALLOCATE(tmp_sizes,maxdims)
-        !---Close dataspace/set
-        call h5sclose_f(dspace_id, error)
-      ELSE
-        ndims=-5
-      END IF
-      call h5dclose_f(dset_id, error)
-    ELSE
-      ndims=-4
-    END IF
-  ELSE
-    ndims=-3
-  END IF
+  CALL hdf5_dset_sizes(file_id,path,ndims,dim_sizes)
+  call h5fclose_f(file_id, error)
 ELSE
   ndims=-2
 END IF
-!---Close file and finalize HDF5
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+call hdf5_lib_finalize
 DEBUG_STACK_POP
 end subroutine hdf5_field_get_sizes
 !------------------------------------------------------------------------------
 !> Create an empty HDF5 output file
+!!
+!! Equivalent to \ref oft_io::hdf5_open_file with `create=.TRUE.` followed by
+!! \ref oft_io::hdf5_close_file.
 !------------------------------------------------------------------------------
 subroutine hdf5_create_file(filename,persistent_space_tracking)
 character(LEN=*), intent(in) :: filename !< Name of file to be created
-logical, optional, intent(in) :: persistent_space_tracking
-integer :: error
-integer(HID_T) :: file_id,plist_id
-integer(HSIZE_T) :: zero = 0
-logical :: track_free
+logical, optional, intent(in) :: persistent_space_tracking !< Track free space in file?
+type(hdf5_file) :: handle
 DEBUG_STACK_PUSH
-!---Get processor rank for file creation
-IF(oft_debug_print(1))WRITE(*,'(3A)')oft_indent,'Creating HDF5 output file: ',TRIM(filename)
-!---Initialize HDF5 system
-call h5open_f(error)
-!---Create HDF5 file
-track_free=.FALSE.
-IF(PRESENT(persistent_space_tracking))track_free=persistent_space_tracking
-IF(track_free)THEN
-#if defined(OFT_HDF5_FS_TRACK)
-  CALL H5Pcreate_f(H5P_FILE_CREATE_F,plist_id,error)
-  CALL H5Pset_file_space_strategy_f(plist_id,H5F_FSPACE_STRATEGY_FSM_AGGR_F,.TRUE.,zero,error)
-  CALL h5fcreate_f(TRIM(filename), H5F_ACC_TRUNC_F, file_id, error, creation_prp=plist_id)
-  CALL h5pclose_f(plist_id, error)
-#else
-  call oft_warn('HDF5 free space tracking requires HDF5 v1.14.3+')
-  call h5fcreate_f(TRIM(filename), H5F_ACC_TRUNC_F, file_id, error)
-#endif
-ELSE
-  call h5fcreate_f(TRIM(filename), H5F_ACC_TRUNC_F, file_id, error)
-END IF
-call h5fclose_f(file_id, error)
-!---Finalize HDF5 system
-call h5close_f(error)
+CALL hdf5_open_file(handle,filename,create=.TRUE.,persistent_space_tracking=persistent_space_tracking)
+CALL hdf5_close_file(handle)
 DEBUG_STACK_POP
 end subroutine hdf5_create_file
 !------------------------------------------------------------------------------
 !> Create HDF5 group in existing file
 !------------------------------------------------------------------------------
-subroutine hdf5_create_group(filename,group_name)
+subroutine hdf5_create_group(filename,group_name,handle)
 character(LEN=*), intent(in) :: filename !< Name of HDF5 file
 character(LEN=*), intent(in) :: group_name !< Group path
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer :: error
-integer(HID_T) :: file_id,grp_id
+integer(HID_T) :: grp_id
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-!---Initialize HDF5 and open vector dump file
-call h5open_f(error)
-CALL h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-IF(error/=0)CALL oft_abort('Error opening file','hdf5_create_group',__FILE__)
-CALL h5gcreate_f(file_id, "/"//TRIM(group_name), grp_id, error)
-CALL h5gclose_f(grp_id, error)
-!---Close vector dump file and finalize HDF5
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+CALL hdf5_handle_begin(fh,filename,'hdf5_create_group',handle,.TRUE.)
+IF(fh%has_id)THEN
+  CALL h5gcreate_f(fh%id, "/"//TRIM(group_name), grp_id, error)
+  IF(error==0)CALL h5gclose_f(grp_id, error)
+END IF
+CALL hdf5_handle_end(fh,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_create_group
 !------------------------------------------------------------------------------
 !> Delete HDF5 object in existing file
 !------------------------------------------------------------------------------
-subroutine hdf5_delete_obj(filename,obj_path)
+subroutine hdf5_delete_obj(filename,obj_path,handle)
 character(LEN=*), intent(in) :: filename !< Name of HDF5 file
 character(LEN=*), intent(in) :: obj_path !< Object path
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer :: error
-integer(HID_T) :: file_id,grp_id
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-!---Initialize HDF5 and open vector dump file
-call h5open_f(error)
-CALL h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-IF(error/=0)CALL oft_abort('Error opening file','hdf5_delete_obj',__FILE__)
-CALL h5ldelete_f(file_id, "/"//TRIM(obj_path), error)
-IF(error/=0)CALL oft_abort('Error deleting object','hdf5_delete_obj',__FILE__)
-!---Close vector dump file and finalize HDF5
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+CALL hdf5_handle_begin(fh,filename,'hdf5_delete_obj',handle,.TRUE.)
+IF(fh%has_id)THEN
+  CALL h5ldelete_f(fh%id, "/"//TRIM(obj_path), error)
+  IF(error/=0)CALL oft_abort('Error deleting object','hdf5_delete_obj',__FILE__)
+END IF
+CALL hdf5_handle_end(fh,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_delete_obj
 !------------------------------------------------------------------------------
 !> Add string attribute to existing object (group or dataset)
 !------------------------------------------------------------------------------
-subroutine hdf5_add_string_attribute(filename,objname,aname,attr_data)
+subroutine hdf5_add_string_attribute(filename,objname,aname,attr_data,handle)
 character(LEN=*), intent(in) :: filename !< Name of HDF5 file
 character(LEN=*), intent(in) :: objname !< Name of object (dataset or group)
 character(LEN=*), intent(in) :: aname !< Attribute name
 character(LEN=80), dimension(:), intent(in) :: attr_data !< Attribute data (80-character lines)
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer :: arank,error
-integer(HID_T) :: file_id,obj_id,aspace_id,atype_id,attr_id
+integer(HID_T) :: obj_id,aspace_id,atype_id,attr_id
 INTEGER(SIZE_T) :: attrlen
 INTEGER(HSIZE_T), DIMENSION(1) :: adims
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-!---Initialize HDF5 and open vector dump file
-call h5open_f(error)
-CALL h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-IF(error/=0)THEN
-  call h5close_f(error)
-  CALL oft_abort('Error opening file','hdf5_add_string_attribute',__FILE__)
+CALL hdf5_handle_begin(fh,filename,'hdf5_add_string_attribute',handle,.TRUE.)
+IF(fh%has_id)THEN
+  !---Open an existing object
+  CALL h5oopen_f(fh%id, objname, obj_id, error)
+  IF(error/=0)THEN
+    CALL hdf5_handle_end(fh,handle)
+    CALL oft_abort('Error opening object','hdf5_add_string_attribute',__FILE__)
+  END IF
+  !---Create scalar data space for the attribute
+  arank=1
+  adims = SIZE(attr_data)
+  CALL h5screate_simple_f(arank, adims, aspace_id, error)
+  !---Create datatype for the attribute
+  CALL h5tcopy_f(H5T_NATIVE_CHARACTER, atype_id, error)
+  attrlen = 80
+  CALL h5tset_size_f(atype_id, attrlen, error)
+  !---Create attribute and write data
+  CALL h5acreate_f(obj_id, aname, atype_id, aspace_id, attr_id, error)
+  CALL h5awrite_f(attr_id, atype_id, attr_data, adims, error)
+  !---Close HDF5 objects
+  CALL h5aclose_f(attr_id, error)
+  CALL h5tclose_f(atype_id, error)
+  CALL h5sclose_f(aspace_id, error)
+  CALL h5oclose_f(obj_id, error)
 END IF
-!---Open an existing object
-CALL h5oopen_f(file_id, objname, obj_id, error)
-IF(error/=0)THEN
-  call h5fclose_f(file_id, error)
-  call h5close_f(error)
-  CALL oft_abort('Error opening object','hdf5_add_string_attribute',__FILE__)
-END IF
-!---Create scalar data space for the attribute
-arank=1
-adims = SIZE(attr_data)
-CALL h5screate_simple_f(arank, adims, aspace_id, error)
-!---Create datatype for the attribute
-CALL h5tcopy_f(H5T_NATIVE_CHARACTER, atype_id, error)
-attrlen = 80
-CALL h5tset_size_f(atype_id, attrlen, error)
-!---Create attribute and write data
-CALL h5acreate_f(obj_id, aname, atype_id, aspace_id, attr_id, error)
-CALL h5awrite_f(attr_id, atype_id, attr_data, adims, error)
-!---Close HDF5 objects
-CALL h5aclose_f(attr_id, error)
-CALL h5tclose_f(atype_id, error)
-CALL h5sclose_f(aspace_id, error)
-CALL h5oclose_f(obj_id, error)
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+CALL hdf5_handle_end(fh,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_add_string_attribute
 !------------------------------------------------------------------------------
 !> String implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_write_string(string,filename,path)
+subroutine hdf5_write_string(string,filename,path,handle)
 character(LEN=*), intent(in) :: string !< String to write to file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
-logical :: write_single
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: error
 integer(i4), parameter :: one=1
-integer(HID_T) :: file_id,dspace_id,dset_id
+integer(HID_T) :: dspace_id,dset_id
 INTEGER(HSIZE_T), DIMENSION(1) :: dims
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-!---Remove field if it already exists
-IF(hdf5_field_exist(filename,path))THEN
-  CALL oft_warn('Overwriting existing object "'//TRIM(path)//'" in file '//TRIM(filename))
-  CALL hdf5_delete_obj(filename,path)
+CALL hdf5_handle_begin(fh,filename,'hdf5_write_string',handle,.TRUE.)
+IF(fh%has_id)THEN
+  CALL hdf5_remove_existing(fh,path)
+  !---Create dataset and perform write
+  dims=LEN(string)
+  call h5screate_simple_f(one,dims,dspace_id,error)
+  call h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_CHARACTER, &
+    dspace_id, dset_id, error)
+  IF(hdf5_is_root(fh))call h5dwrite_f(dset_id, H5T_NATIVE_CHARACTER, string, dims, error)
+  !---Close dataset
+  call h5dclose_f(dset_id, error)
+  call h5sclose_f(dspace_id, error)
 END IF
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-IF(error/=0)CALL oft_abort('Error opening file','hdf5_write_string',__FILE__)
-!---Create dataset and perform write
-dims=LEN(string)
-call h5screate_simple_f(one,dims,dspace_id,error)
-call h5dcreate_f(file_id, "/"//TRIM(path), H5T_NATIVE_CHARACTER, &
-  dspace_id, dset_id, error)
-call h5dwrite_f(dset_id, H5T_NATIVE_CHARACTER, string, dims, error)
-!---Close dataset
-call h5dclose_f(dset_id, error)
-call h5sclose_f(dspace_id, error)
-!---Close file and HDF5
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+CALL hdf5_handle_end(fh,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_write_string
 !------------------------------------------------------------------------------
 !> real(r8) scalar implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_write_scalar_r8(val,filename,path,single_prec)
+subroutine hdf5_write_scalar_r8(val,filename,path,single_prec,handle)
 real(r8), intent(in) :: val !< Value to write to file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(in) :: single_prec !< Save as single precision?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 real(r8) :: tmpval(1)
 tmpval(1)=val
-CALL hdf5_write_1d_r8(tmpval,filename,path,single_prec)
+CALL hdf5_write_1d_r8(tmpval,filename,path,single_prec,handle)
 end subroutine hdf5_write_scalar_r8
 !------------------------------------------------------------------------------
 !> integer(i4) scalar implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_write_scalar_l(val,filename,path)
+subroutine hdf5_write_scalar_l(val,filename,path,handle)
 logical, intent(in) :: val !< Value to write to file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: tmpval(1)
 DEBUG_STACK_PUSH
 IF(val)THEN
@@ -865,307 +1237,281 @@ IF(val)THEN
 ELSE
   tmpval(1)=0
 END IF
-CALL hdf5_write_1d_i4(tmpval,filename,path)
+CALL hdf5_write_1d_i4(tmpval,filename,path,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_write_scalar_l
 !------------------------------------------------------------------------------
 !> integer(i4) scalar implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_write_scalar_i4(val,filename,path)
+subroutine hdf5_write_scalar_i4(val,filename,path,handle)
 integer(i4), intent(in) :: val !< Value to write to file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: tmpval(1)
 DEBUG_STACK_PUSH
 tmpval(1)=val
-CALL hdf5_write_1d_i4(tmpval,filename,path)
+CALL hdf5_write_1d_i4(tmpval,filename,path,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_write_scalar_i4
 !------------------------------------------------------------------------------
 !> integer(i8) scalar implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_write_scalar_i8(val,filename,path)
+subroutine hdf5_write_scalar_i8(val,filename,path,handle)
 integer(i8), intent(in) :: val !< Value to write to file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i8) :: tmpval(1)
 DEBUG_STACK_PUSH
 tmpval(1)=val
-CALL hdf5_write_1d_i8(tmpval,filename,path)
+CALL hdf5_write_1d_i8(tmpval,filename,path,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_write_scalar_i8
 !------------------------------------------------------------------------------
 !> real(r8) 1D array implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_write_1d_r8(array,filename,path,single_prec)
+subroutine hdf5_write_1d_r8(array,filename,path,single_prec,handle)
 real(r8), intent(in) :: array(:) !< Values to write to file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(in) :: single_prec !< Save as single precision?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 logical :: write_single
 integer(i4) :: error
 integer(i4), parameter :: one=1
-integer(HID_T) :: file_id,dspace_id,dset_id
+integer(HID_T) :: dspace_id,dset_id
 INTEGER(HSIZE_T), DIMENSION(1) :: dims
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-!---Remove field if it already exists
-IF(hdf5_field_exist(filename,path))THEN
-  CALL oft_warn('Overwriting existing object "'//TRIM(path)//'" in file '//TRIM(filename))
-  CALL hdf5_delete_obj(filename,path)
-END IF
 !---Write at lower precision?
 write_single=.FALSE.
 IF(PRESENT(single_prec))write_single=single_prec
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-IF(error/=0)CALL oft_abort('Error opening file','hdf5_write_1d_r8',__FILE__)
-!---Create dataset and perform write
-dims=SHAPE(array)
-call h5screate_simple_f(one,dims,dspace_id,error)
-IF(write_single)THEN
-  call h5dcreate_f(file_id, "/"//TRIM(path), H5T_NATIVE_REAL, &
-    dspace_id, dset_id, error)
-  call h5dwrite_f(dset_id, H5T_NATIVE_REAL, REAL(array,4), dims, error)
-ELSE
-  call h5dcreate_f(file_id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, &
-    dspace_id, dset_id, error)
-  call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, array, dims, error)
+CALL hdf5_handle_begin(fh,filename,'hdf5_write_1d_r8',handle,.TRUE.)
+IF(fh%has_id)THEN
+  CALL hdf5_remove_existing(fh,path)
+  !---Create dataset and perform write
+  dims=SHAPE(array)
+  call h5screate_simple_f(one,dims,dspace_id,error)
+  IF(write_single)THEN
+    call h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_REAL, &
+      dspace_id, dset_id, error)
+    IF(hdf5_is_root(fh))call h5dwrite_f(dset_id, H5T_NATIVE_REAL, REAL(array,4), dims, error)
+  ELSE
+    call h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, &
+      dspace_id, dset_id, error)
+    IF(hdf5_is_root(fh))call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, array, dims, error)
+  END IF
+  !---Close dataset
+  call h5dclose_f(dset_id, error)
+  call h5sclose_f(dspace_id, error)
 END IF
-!---Close dataset
-call h5dclose_f(dset_id, error)
-call h5sclose_f(dspace_id, error)
-!---Close file and HDF5
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+CALL hdf5_handle_end(fh,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_write_1d_r8
 !------------------------------------------------------------------------------
 !> integer(i4) 1D array implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_write_1d_i4(array,filename,path)
+subroutine hdf5_write_1d_i4(array,filename,path,handle)
 integer(i4), intent(in) :: array(:) !< Values to write to file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
-logical :: write_single
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: error
 integer(i4), parameter :: one=1
-integer(HID_T) :: file_id,dspace_id,dset_id
+integer(HID_T) :: dspace_id,dset_id
 INTEGER(HSIZE_T), DIMENSION(1) :: dims
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-!---Remove field if it already exists
-IF(hdf5_field_exist(filename,path))THEN
-  CALL oft_warn('Overwriting existing object "'//TRIM(path)//'" in file '//TRIM(filename))
-  CALL hdf5_delete_obj(filename,path)
+CALL hdf5_handle_begin(fh,filename,'hdf5_write_1d_i4',handle,.TRUE.)
+IF(fh%has_id)THEN
+  CALL hdf5_remove_existing(fh,path)
+  !---Create dataset and perform write
+  dims=SHAPE(array)
+  call h5screate_simple_f(one,dims,dspace_id,error)
+  call h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_INTEGER, &
+    dspace_id, dset_id, error)
+  IF(hdf5_is_root(fh))call h5dwrite_f(dset_id, H5T_NATIVE_INTEGER, array, dims, error)
+  !---Close dataset
+  call h5dclose_f(dset_id, error)
+  call h5sclose_f(dspace_id, error)
 END IF
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-IF(error/=0)CALL oft_abort('Error opening file','hdf5_write_1d_i4',__FILE__)
-!---Create dataset and perform write
-dims=SHAPE(array)
-call h5screate_simple_f(one,dims,dspace_id,error)
-call h5dcreate_f(file_id, "/"//TRIM(path), H5T_NATIVE_INTEGER, &
-  dspace_id, dset_id, error)
-call h5dwrite_f(dset_id, H5T_NATIVE_INTEGER, array, dims, error)
-!---Close dataset
-call h5dclose_f(dset_id, error)
-call h5sclose_f(dspace_id, error)
-!---Close file and HDF5
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+CALL hdf5_handle_end(fh,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_write_1d_i4
 !------------------------------------------------------------------------------
 !> integer(i8) 1D array implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_write_1d_i8(array,filename,path)
+subroutine hdf5_write_1d_i8(array,filename,path,handle)
 integer(i8), intent(in) :: array(:) !< Values to write to file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
-logical :: write_single
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: error
 integer(i4), parameter :: one=1
-integer(HID_T) :: file_id,dspace_id,dset_id
+integer(HID_T) :: dspace_id,dset_id
 INTEGER(HSIZE_T), DIMENSION(1) :: dims
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-!---Remove field if it already exists
-IF(hdf5_field_exist(filename,path))THEN
-  CALL oft_warn('Overwriting existing object "'//TRIM(path)//'" in file '//TRIM(filename))
-  CALL hdf5_delete_obj(filename,path)
+CALL hdf5_handle_begin(fh,filename,'hdf5_write_1d_i8',handle,.TRUE.)
+IF(fh%has_id)THEN
+  CALL hdf5_remove_existing(fh,path)
+  !---Create dataset and perform write
+  dims=SHAPE(array)
+  call h5screate_simple_f(one,dims,dspace_id,error)
+  call h5dcreate_f(fh%id, "/"//TRIM(path), H5T_STD_I64LE, &
+    dspace_id, dset_id, error)
+  IF(hdf5_is_root(fh))call h5dwrite_f(dset_id, H5T_STD_I64LE, array, dims, error)
+  !---Close dataset
+  call h5dclose_f(dset_id, error)
+  call h5sclose_f(dspace_id, error)
 END IF
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-IF(error/=0)CALL oft_abort('Error opening file','hdf5_write_1d_i8',__FILE__)
-!---Create dataset and perform write
-dims=SHAPE(array)
-call h5screate_simple_f(one,dims,dspace_id,error)
-call h5dcreate_f(file_id, "/"//TRIM(path), H5T_STD_I64LE, &
-  dspace_id, dset_id, error)
-call h5dwrite_f(dset_id, H5T_STD_I64LE, array, dims, error)
-!---Close dataset
-call h5dclose_f(dset_id, error)
-call h5sclose_f(dspace_id, error)
-!---Close file and HDF5
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+CALL hdf5_handle_end(fh,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_write_1d_i8
 !------------------------------------------------------------------------------
 !> real(r8) 2D array implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_write_2d_r8(array,filename,path,single_prec)
+subroutine hdf5_write_2d_r8(array,filename,path,single_prec,handle)
 real(r8), intent(in) :: array(:,:) !< Values to write to file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(in) :: single_prec !< Save as single precision?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 logical :: write_single
 integer(i4) :: error
 integer(i4), parameter :: two=2
-integer(HID_T) :: file_id,dspace_id,dset_id
+integer(HID_T) :: dspace_id,dset_id
 INTEGER(HSIZE_T), DIMENSION(2) :: dims
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-!---Remove field if it already exists
-IF(hdf5_field_exist(filename,path))THEN
-  CALL oft_warn('Overwriting existing object "'//TRIM(path)//'" in file '//TRIM(filename))
-  CALL hdf5_delete_obj(filename,path)
-END IF
 !---Write at lower precision?
 write_single=.FALSE.
 IF(PRESENT(single_prec))write_single=single_prec
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-IF(error/=0)CALL oft_abort('Error opening file','hdf5_write_2d_r8',__FILE__)
-!---Create dataset and perform write
-dims=SHAPE(array)
-call h5screate_simple_f(two,dims,dspace_id,error)
-IF(write_single)THEN
-  call h5dcreate_f(file_id, "/"//TRIM(path), H5T_NATIVE_REAL, &
-    dspace_id, dset_id, error)
-  call h5dwrite_f(dset_id, H5T_NATIVE_REAL, REAL(array,4), dims, error)
-ELSE
-  call h5dcreate_f(file_id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, &
-    dspace_id, dset_id, error)
-  call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, array, dims, error)
+CALL hdf5_handle_begin(fh,filename,'hdf5_write_2d_r8',handle,.TRUE.)
+IF(fh%has_id)THEN
+  CALL hdf5_remove_existing(fh,path)
+  !---Create dataset and perform write
+  dims=SHAPE(array)
+  call h5screate_simple_f(two,dims,dspace_id,error)
+  IF(write_single)THEN
+    call h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_REAL, &
+      dspace_id, dset_id, error)
+    IF(hdf5_is_root(fh))call h5dwrite_f(dset_id, H5T_NATIVE_REAL, REAL(array,4), dims, error)
+  ELSE
+    call h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, &
+      dspace_id, dset_id, error)
+    IF(hdf5_is_root(fh))call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, array, dims, error)
+  END IF
+  !---Close dataset
+  call h5dclose_f(dset_id, error)
+  call h5sclose_f(dspace_id, error)
 END IF
-!---Close dataset
-call h5dclose_f(dset_id, error)
-call h5sclose_f(dspace_id, error)
-!---Close file and HDF5
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+CALL hdf5_handle_end(fh,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_write_2d_r8
 !------------------------------------------------------------------------------
 !> integer(i4) 2D array implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_write_2d_i4(array,filename,path)
+subroutine hdf5_write_2d_i4(array,filename,path,handle)
 integer(i4), intent(in) :: array(:,:) !< Values to write to file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
-logical :: write_single
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: error
 integer(i4), parameter :: two=2
-integer(HID_T) :: file_id
 integer(HID_T) :: dspace_id,dset_id
 INTEGER(HSIZE_T), DIMENSION(2) :: dims
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-!---Remove field if it already exists
-IF(hdf5_field_exist(filename,path))THEN
-  CALL oft_warn('Overwriting existing object "'//TRIM(path)//'" in file '//TRIM(filename))
-  CALL hdf5_delete_obj(filename,path)
+CALL hdf5_handle_begin(fh,filename,'hdf5_write_2d_i4',handle,.TRUE.)
+IF(fh%has_id)THEN
+  CALL hdf5_remove_existing(fh,path)
+  !---Create dataset and perform write
+  dims=SHAPE(array)
+  call h5screate_simple_f(two,dims,dspace_id,error)
+  call h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_INTEGER, &
+    dspace_id, dset_id, error)
+  IF(hdf5_is_root(fh))call h5dwrite_f(dset_id, H5T_NATIVE_INTEGER, array, dims, error)
+  !---Close dataset
+  call h5dclose_f(dset_id, error)
+  call h5sclose_f(dspace_id, error)
 END IF
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-IF(error/=0)CALL oft_abort('Error opening file','hdf5_write_2d_i4',__FILE__)
-!---Create dataset and perform write
-dims=SHAPE(array)
-call h5screate_simple_f(two,dims,dspace_id,error)
-call h5dcreate_f(file_id, "/"//TRIM(path), H5T_NATIVE_INTEGER, &
-  dspace_id, dset_id, error)
-call h5dwrite_f(dset_id, H5T_NATIVE_INTEGER, array, dims, error)
-!---Close dataset
-call h5dclose_f(dset_id, error)
-call h5sclose_f(dspace_id, error)
-!---Close file and HDF5
-call h5fclose_f(file_id, error)
-call h5close_f(error)
+CALL hdf5_handle_end(fh,handle)
 DEBUG_STACK_POP
 end subroutine hdf5_write_2d_i4
 !------------------------------------------------------------------------------
 !> FE vector implementation of \ref oft_io::hdf5_write
+!!
+!! Collective: must be called by all ranks. If `handle` is present and the data is
+!! distributed (`rst_info%full=.FALSE.`), it must be a parallel handle.
 !------------------------------------------------------------------------------
-subroutine hdf5_write_rst(rst_info,filename,path)
+subroutine hdf5_write_rst(rst_info,filename,path,handle)
 type(hdf5_rst), intent(in) :: rst_info !< Restart data (structure containing data and mapping)
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
-integer(i4) :: i,error,one=1
-integer(HID_T) :: file_id
+type(hdf5_file), optional, intent(inout) :: handle !< Open file handle (optional)
+integer(i4) :: error
+type(hdf5_file) :: fh
+DEBUG_STACK_PUSH
+if(oft_debug_print(2))write(*,'(3A)')oft_indent,'Writing FE vector to file: ',TRIM(filename)
+IF(PRESENT(handle))THEN
+  IF(.NOT.handle%is_open)CALL oft_abort('File handle is not open','hdf5_write_rst',__FILE__)
+  CALL hdf5_write_rst_fh(rst_info,path,handle)
+ELSE
+  !---Wait for any pending operations on file (eg. creation on head task)
+  CALL oft_mpi_barrier(error)
+  CALL hdf5_open_file(fh,filename,parallel=.TRUE.)
+  CALL hdf5_write_rst_fh(rst_info,path,fh)
+  CALL hdf5_close_file(fh)
+END IF
+DEBUG_STACK_POP
+end subroutine hdf5_write_rst
+!------------------------------------------------------------------------------
+!> Write FE vector to open file (see \ref oft_io::hdf5_write_rst)
+!------------------------------------------------------------------------------
+subroutine hdf5_write_rst_fh(rst_info,path,fh)
+type(hdf5_rst), intent(in) :: rst_info !< Restart data (structure containing data and mapping)
+character(LEN=*), intent(in) :: path !< Variable path in file
+type(hdf5_file), intent(inout) :: fh !< Open file handle
+integer(i4) :: error
+integer(i4), parameter :: one=1
 integer(HID_T) :: dset_id
 integer(HID_T) :: filespace,memspace
 integer(HSIZE_T), DIMENSION(1) :: dims,count
 integer(HSSIZE_T), DIMENSION(1) :: offset
-real(r8), pointer :: data(:)
 #ifdef HAVE_PHDF5
-integer(i4) :: info
 integer(HID_T) :: plist_id
 #else
-integer(i4) :: j
+integer(i4) :: i
+integer(HID_T) :: file_id
 #endif
-DEBUG_STACK_PUSH
-if(oft_debug_print(2))write(*,'(3A)')oft_indent,'Writing FE vector to file: ',TRIM(filename)
+IF(fh%readonly)CALL oft_abort('File opened read-only: '//TRIM(fh%filename),'hdf5_write_rst',__FILE__)
+IF((.NOT.rst_info%full).AND.(.NOT.fh%parallel).AND.(oft_env%nprocs>1))CALL oft_abort( &
+  'Distributed write requires a parallel file handle','hdf5_write_rst',__FILE__)
 !---Remove field if it already exists
-IF(oft_env%head_proc)THEN
-  IF(hdf5_field_exist(filename,path))THEN
-    CALL oft_warn('Overwriting existing object "'//TRIM(path)//'" in file '//TRIM(filename))
-    CALL hdf5_delete_obj(filename,path)
-  END IF
-END IF
-CALL oft_mpi_barrier(error)
+CALL hdf5_remove_existing(fh,path)
 !---Setup local chunk
 dims=rst_info%dim
 count=rst_info%count
 offset=rst_info%offset
-data=>rst_info%data
-!---Initialize HDF5 interface
-call h5open_f(error)
-!---Wait up to OFT_HDF5_WAIT seconds for file to be available
-DO i=1,OFT_HDF5_WAIT
-  IF(oft_file_exist(filename))EXIT
-  error=oft_sleep(1)
-END DO
-IF(i>OFT_HDF5_WAIT)CALL oft_abort("Exceeded timeout waiting for output file", "hdf5_write_rst", __FILE__)
 !---Save to file
-if(rst_info%full)then
-  IF(oft_env%rank==0)THEN
-    CALL h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-    IF(error/=0)CALL oft_abort('Error opening file', 'hdf5_write_rst', __FILE__)
+IF(rst_info%full.OR.(oft_env%nprocs==1))THEN
+  IF(fh%has_id)THEN
     !---Create dataset
     CALL h5screate_simple_f(one, dims, filespace, error)
-    CALL h5dcreate_f(file_id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, filespace, dset_id, error)
+    CALL h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, filespace, dset_id, error)
     !---Write data to file
-    CALL h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, data, dims, error)
-    !---Close file and HDF5 internal repesentations
+    IF(hdf5_is_root(fh))CALL h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, rst_info%data, dims, error)
+    !---Close HDF5 internal repesentations
     CALL h5sclose_f(filespace, error)
     call h5dclose_f(dset_id, error)
-    call h5fclose_f(file_id, error)
   END IF
-else
-#ifdef HAVE_MPI
+ELSE
 #ifdef HAVE_PHDF5
-  info = MPI_INFO_NULL
-  !---Open file
-  CALL h5pcreate_f(H5P_FILE_ACCESS_F, plist_id, error)
-  CALL h5pset_fapl_mpio_f(plist_id, MPI_COMM_WORLD, info, error)
-  CALL h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error, access_prp=plist_id)
-  IF(error/=0)CALL oft_abort('Error opening file', 'hdf5_write_rst', __FILE__)
-  CALL h5pclose_f(plist_id, error)
   !---Create dataset
   CALL h5screate_simple_f(one, dims, filespace, error)
-  CALL h5dcreate_f(file_id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, filespace, dset_id, error)
+  CALL h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, filespace, dset_id, error)
   CALL h5sclose_f(filespace, error)
   !---Define local chunk
   CALL h5screate_simple_f(one, count, memspace, error)
@@ -1175,39 +1521,37 @@ else
   CALL h5pcreate_f(H5P_DATASET_XFER_F, plist_id, error)
   CALL h5pset_dxpl_mpio_f(plist_id, H5FD_MPIO_COLLECTIVE_F, error)
   !---Write data to file
-  CALL h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, data, count, error, &
+  CALL h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, rst_info%data, count, error, &
                   file_space_id=filespace, mem_space_id=memspace, xfer_prp=plist_id)
-  !---Close file and HDF5 internal repesentations
+  !---Close HDF5 internal repesentations
   CALL h5sclose_f(filespace, error)
   CALL h5sclose_f(memspace, error)
   call h5dclose_f(dset_id, error)
   call h5pclose_f(plist_id, error)
-  call h5fclose_f(file_id, error)
 #else
-  if(oft_env%rank==0)then
-    !---Open file and create dataset
-    CALL h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
-    IF(error/=0)CALL oft_abort('Error opening file', 'hdf5_write_rst', __FILE__)
+  !---Create dataset and release file (root only)
+  IF(fh%has_id)THEN
     CALL h5screate_simple_f(one, dims, filespace, error)
-    CALL h5dcreate_f(file_id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, filespace, dset_id, error)
-    !---Close file and HDF5 internal repesentations
+    CALL h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, filespace, dset_id, error)
     CALL h5sclose_f(filespace, error)
     call h5dclose_f(dset_id, error)
-    call h5fclose_f(file_id, error)
-  end if
+    call h5fclose_f(fh%id, error)
+  END IF
   !---Loop over processors outputing chunks
+  CALL hdf5_lib_init
   do i=1,oft_env%nprocs
     CALL oft_mpi_barrier(error)
     if(oft_env%rank+1==i)then
       !---Open file and dataset
-      CALL h5fopen_f(TRIM(filename), H5F_ACC_RDWR_F, file_id, error)
+      CALL h5fopen_f(TRIM(fh%filename), H5F_ACC_RDWR_F, file_id, error)
+      IF(error/=0)CALL oft_abort('Error opening file', 'hdf5_write_rst', __FILE__)
       CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
       !---Define local chunk
       CALL h5screate_simple_f(one, count, memspace, error)
       CALL h5dget_space_f(dset_id, filespace, error)
       CALL h5sselect_hyperslab_f(filespace, H5S_SELECT_SET_F, offset, count, error)
       !---Write data to file
-      CALL h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, data, count, error, &
+      CALL h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, rst_info%data, count, error, &
         file_space_id=filespace, mem_space_id=memspace)
       !---Close file and HDF5 internal repesentations
       CALL h5sclose_f(filespace, error)
@@ -1216,29 +1560,29 @@ else
       CALL h5fclose_f(file_id, error)
     end if
   end do
+  CALL oft_mpi_barrier(error)
+  CALL hdf5_lib_finalize
+  !---Reopen file on root
+  IF(fh%has_id)THEN
+    CALL h5fopen_f(TRIM(fh%filename), H5F_ACC_RDWR_F, fh%id, error)
+    IF(error/=0)CALL oft_abort('Error reopening file', 'hdf5_write_rst', __FILE__)
+  END IF
 #endif
-#else
-  call oft_abort("Requested distributed write without MPI","hdf5_write_rst",__FILE__)
-#endif
-end if
-!---Finalize HDF5 interface
-call h5close_f(error)
-!---Synchronize processes
-CALL oft_mpi_barrier(error)
-DEBUG_STACK_POP
-end subroutine hdf5_write_rst
+END IF
+end subroutine hdf5_write_rst_fh
 !------------------------------------------------------------------------------
 !> String implementation of \ref oft_io::hdf5_read
 !------------------------------------------------------------------------------
-subroutine hdf5_read_string(string,filename,path,success)
+subroutine hdf5_read_string(string,filename,path,success,handle)
 character(LEN=:), allocatable, intent(inout) :: string !< String to read from file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(out) :: success !< Successful read?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: i
 character(LEN=:), allocatable :: strings(:)
 IF(ALLOCATED(string))DEALLOCATE(string)
-CALL hdf5_read_strings(strings,filename,path,success)
+CALL hdf5_read_strings(strings,filename,path,success,handle)
 IF(PRESENT(success))THEN
   IF(.NOT.success)RETURN
 END IF
@@ -1275,87 +1619,94 @@ end subroutine hdf5_read_string
 !------------------------------------------------------------------------------
 !> String implementation of \ref oft_io::hdf5_read
 !------------------------------------------------------------------------------
-subroutine hdf5_read_strings(strings,filename,path,success)
+subroutine hdf5_read_strings(strings,filename,path,success,handle)
 character(LEN=:), allocatable, intent(inout) :: strings(:) !< String to read from file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(out) :: success !< Successful read?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: error
 integer(i4), parameter :: one=1,zero=0
 INTEGER(HSIZE_T) :: space_count,string_size
-integer(HID_T) :: file_id,dset_id,dspace_id,type_id
+integer(HID_T) :: dset_id,dspace_id,type_id
 INTEGER(HSIZE_T), DIMENSION(1) :: dims
-! DEBUG_STACK_PUSH
-IF(PRESENT(success))THEN
-  success=.FALSE.
-  CALL h5eset_auto_f(zero, error)
+INTEGER(i8) :: sizes(2)
+logical :: ok
+type(hdf5_file) :: fh
+IF(PRESENT(success))success=.FALSE.
+CALL hdf5_handle_begin(fh,filename,'hdf5_read_strings',handle,.FALSE.,ok)
+IF(ok.AND.hdf5_is_root(fh))THEN
+  IF(PRESENT(success))CALL h5eset_auto_f(zero, error)
+  ok=.FALSE.
+  CALL h5dopen_f(fh%id, "/"//TRIM(path), dset_id, error)
+  IF(error==0)THEN
+    !---Get string size
+    CALL H5Dget_type_f(dset_id, type_id, error)
+    IF(error==0)THEN
+      CALL H5Tget_size_f(type_id, string_size, error)
+      IF(error==0)THEN
+        !---Get dataset size
+        CALL h5dget_space_f(dset_id, dspace_id, error)
+        IF(error==0)THEN
+          CALL h5sget_simple_extent_npoints_f(dspace_id, space_count, error)
+          IF(error==0)THEN
+            dims = space_count
+            IF(ALLOCATED(strings))DEALLOCATE(strings)
+            ALLOCATE(CHARACTER(LEN=string_size) :: strings(dims(1)))
+            call h5dread_f(dset_id, type_id, strings, dims, error)
+            ok=(error==0)
+            IF(.NOT.ok)DEALLOCATE(strings)
+          END IF
+          CALL h5sclose_f(dspace_id, error)
+        END IF
+      END IF
+      CALL h5tclose_f(type_id, error)
+    END IF
+    call h5dclose_f(dset_id, error)
+  END IF
+  IF(PRESENT(success))CALL h5eset_auto_f(one, error)
 END IF
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDONLY_F, file_id, error)
-IF(error/=0)GOTO 104
-CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
-IF(error/=0)GOTO 103
-!---Get string size
-CALL H5Dget_type_f(dset_id, type_id, error)
-IF(error/=0)GOTO 102
-CALL H5Tget_size_f(type_id, string_size, error)
-IF(error/=0)GOTO 101
-!---Get dataset size (should be 1)
-CALL h5dget_space_f(dset_id, dspace_id, error)
-IF(error/=0)GOTO 101
-CALL h5sget_simple_extent_npoints_f(dspace_id, space_count, error)
-IF(error/=0)GOTO 100
-dims = space_count
-IF(ALLOCATED(strings))DEALLOCATE(strings)
-ALLOCATE(CHARACTER(LEN=string_size) :: strings(dims(1)))
-call h5dread_f(dset_id, type_id, strings, dims, error)
-IF(error/=0)THEN
-  DEALLOCATE(strings)
-  GOTO 100
+!---Share result with other ranks
+IF(fh%parallel)THEN
+  CALL hdf5_bcast_l(ok)
+  IF(ok)THEN
+    IF(hdf5_is_root(fh))sizes=[INT(LEN(strings),8),INT(SIZE(strings),8)]
+    CALL hdf5_bcast_i8(sizes,2)
+    IF(.NOT.hdf5_is_root(fh))THEN
+      IF(ALLOCATED(strings))DEALLOCATE(strings)
+      ALLOCATE(CHARACTER(LEN=sizes(1)) :: strings(sizes(2)))
+    END IF
+    CALL hdf5_bcast_chars(strings,INT(sizes(2),4))
+  END IF
 END IF
-!---Close and finalize HDF5
-CALL h5sclose_f(dspace_id, error)
-CALL h5tclose_f(type_id, error)
-call h5dclose_f(dset_id, error)
-call h5fclose_f(file_id, error)
-call h5close_f(error)
-! DEBUG_STACK_POP
-IF(PRESENT(success))THEN
-  success=.TRUE.
-  CALL h5eset_auto_f(one, error)
-END IF
-RETURN
-100 CALL h5sclose_f(dspace_id, error)
-101 CALL h5tclose_f(type_id, error)
-102 CALL h5dclose_f(dset_id, error)
-103 CALL h5fclose_f(file_id, error)
-104 CALL h5close_f(error)
-IF(PRESENT(success))CALL h5eset_auto_f(one, error)
+CALL hdf5_handle_end(fh,handle)
+IF(PRESENT(success))success=ok
 end subroutine hdf5_read_strings
 !------------------------------------------------------------------------------
 !> real(r8) scalar implementation of \ref oft_io::hdf5_read
 !------------------------------------------------------------------------------
-subroutine hdf5_read_scalar_r8(val,filename,path,success)
+subroutine hdf5_read_scalar_r8(val,filename,path,success,handle)
 real(r8), intent(out) :: val !< Value to read from file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(out) :: success !< Successful read?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 real(r8) :: tmpval(1)
-CALL hdf5_read_1d_r8(tmpval,filename,path,success)
+CALL hdf5_read_1d_r8(tmpval,filename,path,success,handle)
 val=tmpval(1)
 end subroutine hdf5_read_scalar_r8
 !------------------------------------------------------------------------------
 !> logical scalar implementation of \ref oft_io::hdf5_read
 !------------------------------------------------------------------------------
-subroutine hdf5_read_scalar_l(val,filename,path,success)
+subroutine hdf5_read_scalar_l(val,filename,path,success,handle)
 logical, intent(out) :: val !< Value to read from file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(out) :: success !< Successful read?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 logical :: success_read
 integer(i4) :: tmpval(1)
-CALL hdf5_read_1d_i4(tmpval,filename,path,success_read)
+CALL hdf5_read_1d_i4(tmpval,filename,path,success_read,handle)
 IF(.NOT.success_read)THEN
   val=.FALSE.
   IF(PRESENT(success))success=.FALSE.
@@ -1375,419 +1726,342 @@ end subroutine hdf5_read_scalar_l
 !------------------------------------------------------------------------------
 !> integer(i4) scalar implementation of \ref oft_io::hdf5_read
 !------------------------------------------------------------------------------
-subroutine hdf5_read_scalar_i4(val,filename,path,success)
+subroutine hdf5_read_scalar_i4(val,filename,path,success,handle)
 integer(i4), intent(out) :: val !< Value to read from file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(out) :: success !< Successful read?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: tmpval(1)
-CALL hdf5_read_1d_i4(tmpval,filename,path,success)
+CALL hdf5_read_1d_i4(tmpval,filename,path,success,handle)
 val=tmpval(1)
 end subroutine hdf5_read_scalar_i4
 !------------------------------------------------------------------------------
 !> real(r8) 1D array implementation of \ref oft_io::hdf5_read
 !------------------------------------------------------------------------------
-subroutine hdf5_read_1d_r8(array,filename,path,success)
+subroutine hdf5_read_1d_r8(array,filename,path,success,handle)
 real(r8), intent(inout) :: array(:) !< Values to read from file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(out) :: success !< Successful read?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: error
 integer(i4), parameter :: one=1,zero=0
-integer(HID_T) :: file_id,dset_id
+integer(HID_T) :: dset_id
 INTEGER(HSIZE_T), DIMENSION(1) :: dims
-! DEBUG_STACK_PUSH
-IF(PRESENT(success))THEN
-  success=.FALSE.
-  CALL h5eset_auto_f(zero, error)
+logical :: ok
+type(hdf5_file) :: fh
+IF(PRESENT(success))success=.FALSE.
+CALL hdf5_handle_begin(fh,filename,'hdf5_read_1d_r8',handle,.FALSE.,ok)
+IF(ok.AND.hdf5_is_root(fh))THEN
+  IF(PRESENT(success))CALL h5eset_auto_f(zero, error)
+  CALL h5dopen_f(fh%id, "/"//TRIM(path), dset_id, error)
+  ok=(error==0)
+  IF(ok)THEN
+    dims=SHAPE(array)
+    call h5dread_f(dset_id, H5T_NATIVE_DOUBLE, array, dims, error)
+    ok=(error==0)
+    call h5dclose_f(dset_id, error)
+  END IF
+  IF(PRESENT(success))CALL h5eset_auto_f(one, error)
 END IF
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDONLY_F, file_id, error)
-IF(error/=0)GOTO 102
-CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
-IF(error/=0)GOTO 101
-!---
-dims=SHAPE(array)
-call h5dread_f(dset_id, H5T_NATIVE_DOUBLE, array, dims, error)
-IF(error/=0)GOTO 100
-!---Close and finalize HDF5
-call h5dclose_f(dset_id, error)
-call h5fclose_f(file_id, error)
-call h5close_f(error)
-! DEBUG_STACK_POP
-IF(PRESENT(success))THEN
-  success=.TRUE.
-  CALL h5eset_auto_f(one, error)
+!---Share result with other ranks
+IF(fh%parallel)THEN
+  CALL hdf5_bcast_l(ok)
+  IF(ok)CALL hdf5_bcast_r8(array,SIZE(array))
 END IF
-RETURN
-100 CALL h5dclose_f(dset_id, error)
-101 CALL h5fclose_f(file_id, error)
-102 CALL h5close_f(error)
-IF(PRESENT(success))CALL h5eset_auto_f(one, error)
+CALL hdf5_handle_end(fh,handle)
+IF(PRESENT(success))success=ok
 end subroutine hdf5_read_1d_r8
 !------------------------------------------------------------------------------
 !> integer(i4) 1D array implementation of \ref oft_io::hdf5_read
 !------------------------------------------------------------------------------
-subroutine hdf5_read_1d_i4(array,filename,path,success)
+subroutine hdf5_read_1d_i4(array,filename,path,success,handle)
 integer(i4), intent(inout) :: array(:) !< Values to read from file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(out) :: success !< Successful read?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: error
 integer(i4), parameter :: one=1,zero=0
-integer(HID_T) :: file_id,dset_id
+integer(HID_T) :: dset_id
 INTEGER(HSIZE_T), DIMENSION(1) :: dims
-! DEBUG_STACK_PUSH
-IF(PRESENT(success))THEN
-  success=.FALSE.
-  CALL h5eset_auto_f(zero, error)
+logical :: ok
+type(hdf5_file) :: fh
+IF(PRESENT(success))success=.FALSE.
+CALL hdf5_handle_begin(fh,filename,'hdf5_read_1d_i4',handle,.FALSE.,ok)
+IF(ok.AND.hdf5_is_root(fh))THEN
+  IF(PRESENT(success))CALL h5eset_auto_f(zero, error)
+  CALL h5dopen_f(fh%id, "/"//TRIM(path), dset_id, error)
+  ok=(error==0)
+  IF(ok)THEN
+    dims=SHAPE(array)
+    call h5dread_f(dset_id, H5T_NATIVE_INTEGER, array, dims, error)
+    ok=(error==0)
+    call h5dclose_f(dset_id, error)
+  END IF
+  IF(PRESENT(success))CALL h5eset_auto_f(one, error)
 END IF
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDONLY_F, file_id, error)
-IF(error/=0)GOTO 102
-CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
-IF(error/=0)GOTO 101
-!---
-dims=SHAPE(array)
-call h5dread_f(dset_id, H5T_NATIVE_INTEGER, array, dims, error)
-IF(error/=0)GOTO 100
-!---Close and finalize HDF5
-call h5dclose_f(dset_id, error)
-call h5fclose_f(file_id, error)
-call h5close_f(error)
-! DEBUG_STACK_POP
-IF(PRESENT(success))THEN
-  success=.TRUE.
-  CALL h5eset_auto_f(one, error)
+!---Share result with other ranks
+IF(fh%parallel)THEN
+  CALL hdf5_bcast_l(ok)
+  IF(ok)CALL hdf5_bcast_i4(array,SIZE(array))
 END IF
-RETURN
-100 CALL h5dclose_f(dset_id, error)
-101 CALL h5fclose_f(file_id, error)
-102 CALL h5close_f(error)
-IF(PRESENT(success))CALL h5eset_auto_f(one, error)
+CALL hdf5_handle_end(fh,handle)
+IF(PRESENT(success))success=ok
 end subroutine hdf5_read_1d_i4
 !------------------------------------------------------------------------------
 !> real(r8) 2D array implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_read_2d_r8(array,filename,path,success)
+subroutine hdf5_read_2d_r8(array,filename,path,success,handle)
 real(r8), intent(inout) :: array(:,:) !< Values to read from file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(out) :: success !< Successful read?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: error
-integer(i4), parameter :: two=2,one=1,zero=0
-integer(HID_T) :: file_id,dset_id
+integer(i4), parameter :: one=1,zero=0
+integer(HID_T) :: dset_id
 INTEGER(HSIZE_T), DIMENSION(2) :: dims
-! DEBUG_STACK_PUSH
-IF(PRESENT(success))THEN
-  success=.FALSE.
-  CALL h5eset_auto_f(zero, error)
+logical :: ok
+type(hdf5_file) :: fh
+IF(PRESENT(success))success=.FALSE.
+CALL hdf5_handle_begin(fh,filename,'hdf5_read_2d_r8',handle,.FALSE.,ok)
+IF(ok.AND.hdf5_is_root(fh))THEN
+  IF(PRESENT(success))CALL h5eset_auto_f(zero, error)
+  CALL h5dopen_f(fh%id, "/"//TRIM(path), dset_id, error)
+  ok=(error==0)
+  IF(ok)THEN
+    dims=SHAPE(array)
+    call h5dread_f(dset_id, H5T_NATIVE_DOUBLE, array, dims, error)
+    ok=(error==0)
+    call h5dclose_f(dset_id, error)
+  END IF
+  IF(PRESENT(success))CALL h5eset_auto_f(one, error)
 END IF
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDONLY_F, file_id, error)
-IF(error/=0)GOTO 102
-CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
-IF(error/=0)GOTO 101
-!---
-dims=SHAPE(array)
-call h5dread_f(dset_id, H5T_NATIVE_DOUBLE, array, dims, error)
-IF(error/=0)GOTO 100
-!---Close and finalize HDF5
-call h5dclose_f(dset_id, error)
-call h5fclose_f(file_id, error)
-call h5close_f(error)
-! DEBUG_STACK_POP
-IF(PRESENT(success))THEN
-  success=.TRUE.
-  CALL h5eset_auto_f(one, error)
+!---Share result with other ranks
+IF(fh%parallel)THEN
+  CALL hdf5_bcast_l(ok)
+  IF(ok)CALL hdf5_bcast_r8(array,SIZE(array))
 END IF
-RETURN
-100 CALL h5dclose_f(dset_id, error)
-101 CALL h5fclose_f(file_id, error)
-102 CALL h5close_f(error)
-IF(PRESENT(success))CALL h5eset_auto_f(one, error)
+CALL hdf5_handle_end(fh,handle)
+IF(PRESENT(success))success=ok
 end subroutine hdf5_read_2d_r8
 !------------------------------------------------------------------------------
 !> integer(i4) 2D array implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
-subroutine hdf5_read_2d_i4(array,filename,path,success)
+subroutine hdf5_read_2d_i4(array,filename,path,success,handle)
 integer(i4), intent(inout) :: array(:,:) !< Values to read from file
 character(LEN=*), intent(in) :: filename !< Path to file
 character(LEN=*), intent(in) :: path !< Variable path in file
 logical, optional, intent(out) :: success !< Successful read?
+type(hdf5_file), optional, intent(in) :: handle !< Open file handle (optional)
 integer(i4) :: error
-integer(i4), parameter :: two=2,one=1,zero=0
-integer(HID_T) :: file_id,dset_id
+integer(i4), parameter :: one=1,zero=0
+integer(HID_T) :: dset_id
 INTEGER(HSIZE_T), DIMENSION(2) :: dims
-! DEBUG_STACK_PUSH
-IF(PRESENT(success))THEN
-  success=.FALSE.
-  CALL h5eset_auto_f(zero, error)
+logical :: ok
+type(hdf5_file) :: fh
+IF(PRESENT(success))success=.FALSE.
+CALL hdf5_handle_begin(fh,filename,'hdf5_read_2d_i4',handle,.FALSE.,ok)
+IF(ok.AND.hdf5_is_root(fh))THEN
+  IF(PRESENT(success))CALL h5eset_auto_f(zero, error)
+  CALL h5dopen_f(fh%id, "/"//TRIM(path), dset_id, error)
+  ok=(error==0)
+  IF(ok)THEN
+    dims=SHAPE(array)
+    call h5dread_f(dset_id, H5T_NATIVE_INTEGER, array, dims, error)
+    ok=(error==0)
+    call h5dclose_f(dset_id, error)
+  END IF
+  IF(PRESENT(success))CALL h5eset_auto_f(one, error)
 END IF
-!---Initialize HDF5 and open file
-call h5open_f(error)
-call h5fopen_f(TRIM(filename), H5F_ACC_RDONLY_F, file_id, error)
-IF(error/=0)GOTO 102
-CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
-IF(error/=0)GOTO 101
-!---
-dims=SHAPE(array)
-call h5dread_f(dset_id, H5T_NATIVE_INTEGER, array, dims, error)
-IF(error/=0)GOTO 100
-!---Close and finalize HDF5
-call h5dclose_f(dset_id, error)
-call h5fclose_f(file_id, error)
-call h5close_f(error)
-! DEBUG_STACK_POP
-IF(PRESENT(success))THEN
-  success=.TRUE.
-  CALL h5eset_auto_f(one, error)
+!---Share result with other ranks
+IF(fh%parallel)THEN
+  CALL hdf5_bcast_l(ok)
+  IF(ok)CALL hdf5_bcast_i4(array,SIZE(array))
 END IF
-RETURN
-100 CALL h5dclose_f(dset_id, error)
-101 CALL h5fclose_f(file_id, error)
-102 CALL h5close_f(error)
-IF(PRESENT(success))CALL h5eset_auto_f(one, error)
+CALL hdf5_handle_end(fh,handle)
+IF(PRESENT(success))success=ok
 end subroutine hdf5_read_2d_i4
 !------------------------------------------------------------------------------
-!> FE vector implementation of \ref oft_io::hdf5_write
+!> FE vector implementation of \ref oft_io::hdf5_read
+!!
+!! Collective: must be called by all ranks. If `handle` is present and the data is
+!! distributed (`rst_info%full=.FALSE.`), it must be a parallel handle.
 !------------------------------------------------------------------------------
-subroutine hdf5_read_rst(rst_info,filename,path,success)
+subroutine hdf5_read_rst(rst_info,filename,path,success,handle)
 type(hdf5_rst), intent(inout) :: rst_info !< Restart data (structure containing mapping and data holder)
 character(*), intent(in) :: filename !< Path to file
 character(*), intent(in) :: path !< Variable path in file
 logical, optional, intent(out) :: success !< Successful read?
-integer(i4) :: i,error
-integer(i4), parameter :: two=2,one=1,zero=0
-integer :: access_flag
-integer(HID_T) :: file_id
+type(hdf5_file), optional, intent(inout) :: handle !< Open file handle (optional)
+integer(i4) :: error
+logical :: ok
+type(hdf5_file) :: fh
+IF(PRESENT(success))success=.FALSE.
+if(oft_debug_print(2))write(*,'(2X,2A)')'Reading field from restart file: ',TRIM(filename)
+IF(PRESENT(handle))THEN
+  IF(.NOT.handle%is_open)CALL oft_abort('File handle is not open','hdf5_read_rst',__FILE__)
+  ok=hdf5_read_rst_fh(rst_info,path,handle,PRESENT(success))
+ELSE
+  CALL oft_mpi_barrier(error)
+  CALL hdf5_open_file(fh,filename,readonly=.TRUE.,parallel=.TRUE.,success=ok)
+  IF(.NOT.ok)THEN
+    IF(PRESENT(success))RETURN
+    CALL oft_abort('Error opening file: '//TRIM(filename),'hdf5_read_rst',__FILE__)
+  END IF
+  ok=hdf5_read_rst_fh(rst_info,path,fh,PRESENT(success))
+  CALL hdf5_close_file(fh)
+END IF
+IF(PRESENT(success))success=ok
+end subroutine hdf5_read_rst
+!------------------------------------------------------------------------------
+!> Read FE vector from open file (see \ref oft_io::hdf5_read_rst)
+!!
+!! @result Was data read successfully? (abort on failure unless `quiet`)
+!------------------------------------------------------------------------------
+function hdf5_read_rst_fh(rst_info,path,fh,quiet) result(ok)
+type(hdf5_rst), intent(inout) :: rst_info !< Restart data (structure containing mapping and data holder)
+character(*), intent(in) :: path !< Variable path in file
+type(hdf5_file), intent(inout) :: fh !< Open file handle
+logical, intent(in) :: quiet !< Return on failure instead of aborting
+logical :: ok
+integer(i4) :: error
+integer(i4), parameter :: one=1,zero=0
 integer(HID_T) :: dset_id
 integer(HID_T) :: filespace,memspace
 integer(HSIZE_T) :: space_count
-integer(HSIZE_T), DIMENSION(1) :: dims,count
+integer(HSIZE_T), DIMENSION(1) :: count
 integer(HSSIZE_T), DIMENSION(1) :: offset
-real(r8), pointer :: data(:)
-logical :: exists
+character(LEN=40) :: err_msg
 #ifdef HAVE_PHDF5
-integer(i4) :: info
 integer(HID_T) :: plist_id
-#endif
-! DEBUG_STACK_PUSH
-IF(PRESENT(success))THEN
-  success=.FALSE.
-  CALL h5eset_auto_f(zero, error)
-END IF
-!---Set filename and check for file
-CALL oft_mpi_barrier(error)
-!---Set access flag
-access_flag=H5F_ACC_RDONLY_F
-if(oft_debug_print(2))write(*,'(2X,2A)')'Reading field from restart file: ',TRIM(filename)
-!---Wait up to OFT_HDF5_WAIT seconds for file to be available
-DO i=1,OFT_HDF5_WAIT
-  IF(oft_file_exist(filename))EXIT
-  error=oft_sleep(1)
-END DO
-IF(i>OFT_HDF5_WAIT)CALL oft_abort("Exceeded timeout waiting for output file", "hdf5_read_rst", __FILE__)
-!---Read data
-if(rst_info%full)then
-  !---Initialize HDF5 and open vector dump file
-  call h5open_f(error)
-  call h5fopen_f(TRIM(filename), access_flag, file_id, error)
-  IF(error/=0)THEN
-    IF(PRESENT(success))GOTO 103
-    CALL oft_abort('Error opening file','hdf5_read_rst',__FILE__)
-  END IF
-  !---
-  dims=rst_info%dim
-  count=rst_info%count
-  offset=0
-  data=>rst_info%data
-  !---
-  call h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
-  IF(error/=0)THEN
-    IF(PRESENT(success))GOTO 102
-    CALL oft_abort('Error opening dataset','hdf5_read_rst',__FILE__)
-  END IF
-  !---Check size
-  CALL h5dget_space_f(dset_id, memspace, error)
-  CALL h5sget_simple_extent_npoints_f(memspace, space_count, error)
-  IF(error/=0)THEN
-    IF(PRESENT(success))GOTO 101
-    CALL oft_abort('Could not read dataset size','hdf5_read_rst',__FILE__)
-  END IF
-  IF(space_count/=rst_info%dim)THEN
-    IF(PRESENT(success))GOTO 101
-    CALL oft_abort('Dataset size does not match','hdf5_read_rst',__FILE__)
-  END IF
-  CALL h5dread_f(dset_id, H5T_NATIVE_DOUBLE, data, count, error)
-  IF(error/=0)THEN
-    IF(PRESENT(success))GOTO 100
-    CALL oft_abort('Error reading dataset','hdf5_read_rst',__FILE__)
-  END IF
-  !---Close dataset
-  CALL h5sclose_f(memspace, error)
-  call h5dclose_f(dset_id, error)
-  !---Close vector dump file and finalize HDF5
-  call h5fclose_f(file_id, error)
-  call h5close_f(error)
-else
-#ifdef HAVE_MPI
-#ifdef HAVE_PHDF5
-  info = MPI_INFO_NULL
-  !---Initialize HDF5 and open restart file
-  call h5open_f(error)
-  !---Initliazie parallel I/O
-  CALL h5pcreate_f(H5P_FILE_ACCESS_F, plist_id, error)
-  CALL h5pset_fapl_mpio_f(plist_id, int(oft_env%comm,4), info, error)
-  !---
-  CALL h5fopen_f(TRIM(filename), access_flag, file_id, error, access_prp=plist_id)
-  IF(error/=0)THEN
-    IF(PRESENT(success))GOTO 103
-    CALL oft_abort('Error opening file','hdf5_read_rst',__FILE__)
-  END IF
-  CALL h5pclose_f(plist_id, error)
-  !---
-  dims=rst_info%dim
-  count=rst_info%count
-  offset=rst_info%offset
-  data=>rst_info%data
-  !---Write out cell data
-  CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
-  IF(error/=0)THEN
-    IF(PRESENT(success))GOTO 102
-    CALL oft_abort('Error opening dataset','hdf5_read_rst',__FILE__)
-  END IF
-  !---Check size
-  CALL h5dget_space_f(dset_id, memspace, error)
-  CALL h5sget_simple_extent_npoints_f(memspace, space_count, error)
-  IF(error/=0)THEN
-    IF(PRESENT(success))GOTO 101
-    CALL oft_abort('Could not read dataset size','hdf5_read_rst',__FILE__)
-  END IF
-  IF(space_count/=rst_info%dim)THEN
-    IF(PRESENT(success))GOTO 101
-    CALL oft_abort('Dataset size does not match','hdf5_read_rst',__FILE__)
-  END IF
-  !---Write out cell data
-  CALL h5screate_simple_f(one, count, memspace, error)
-  !---Write out cell data
-  CALL h5dget_space_f(dset_id, filespace, error)
-  CALL h5sselect_hyperslab_f (filespace, H5S_SELECT_SET_F, offset, count, error)
-  !---Write out cell data
-  CALL h5pcreate_f(H5P_DATASET_XFER_F, plist_id, error)
-  CALL h5pset_dxpl_mpio_f(plist_id, H5FD_MPIO_COLLECTIVE_F, error)
-  CALL h5dread_f(dset_id, H5T_NATIVE_DOUBLE, data, count, error, &
-    file_space_id=filespace, mem_space_id=memspace, xfer_prp=plist_id)
-  IF(error/=0)THEN
-    IF(PRESENT(success))GOTO 100
-    CALL oft_abort('Error reading dataset','hdf5_read_rst',__FILE__)
-  END IF
-  !---Write out cell data
-  CALL h5sclose_f(filespace, error)
-  CALL h5sclose_f(memspace, error)
-  !---Write out cell data
-  call h5dclose_f(dset_id, error)
-  call h5pclose_f(plist_id, error)
-  !---Write out cell data
-  call h5fclose_f(file_id, error)
-  !---Synchronize processes
-  CALL oft_mpi_barrier(error)
-  call h5close_f(error)
 #else
-  !---Initialize HDF5 and open vector dump file
-  call h5open_f(error)
-  !---
-  dims=rst_info%dim
-  count=rst_info%count
-  offset=rst_info%offset
-  data=>rst_info%data
+integer(i4) :: i
+integer(HID_T) :: file_id
+#endif
+IF((.NOT.rst_info%full).AND.(.NOT.fh%parallel).AND.(oft_env%nprocs>1))CALL oft_abort( &
+  'Distributed read requires a parallel file handle','hdf5_read_rst',__FILE__)
+ok=.TRUE.
+err_msg='Error reading dataset'
+count=rst_info%count
+offset=rst_info%offset
+IF(quiet)CALL h5eset_auto_f(zero, error)
+IF(rst_info%full.OR.(oft_env%nprocs==1))THEN
+  !---Read full dataset on root and share with other ranks
+  IF(hdf5_is_root(fh))THEN
+    ok=hdf5_rst_dset_open(fh%id,path,rst_info%dim,dset_id,err_msg)
+    IF(ok)THEN
+      CALL h5dread_f(dset_id, H5T_NATIVE_DOUBLE, rst_info%data, count, error)
+      ok=(error==0)
+      call h5dclose_f(dset_id, error)
+    END IF
+  END IF
+  IF(fh%parallel)THEN
+    CALL hdf5_bcast_l(ok)
+    IF(ok)CALL hdf5_bcast_r8(rst_info%data,rst_info%count)
+  END IF
+ELSE
+#ifdef HAVE_PHDF5
+  ok=hdf5_rst_dset_open(fh%id,path,rst_info%dim,dset_id,err_msg)
+  IF(ok)THEN
+    !---Define local chunk
+    CALL h5screate_simple_f(one, count, memspace, error)
+    CALL h5dget_space_f(dset_id, filespace, error)
+    CALL h5sselect_hyperslab_f(filespace, H5S_SELECT_SET_F, offset, count, error)
+    !---Read data
+    CALL h5pcreate_f(H5P_DATASET_XFER_F, plist_id, error)
+    CALL h5pset_dxpl_mpio_f(plist_id, H5FD_MPIO_COLLECTIVE_F, error)
+    CALL h5dread_f(dset_id, H5T_NATIVE_DOUBLE, rst_info%data, count, error, &
+      file_space_id=filespace, mem_space_id=memspace, xfer_prp=plist_id)
+    ok=(error==0)
+    !---Close HDF5 internal repesentations
+    CALL h5sclose_f(filespace, error)
+    CALL h5sclose_f(memspace, error)
+    call h5pclose_f(plist_id, error)
+    call h5dclose_f(dset_id, error)
+  END IF
+#else
+  !---Release file (root only)
+  IF(fh%has_id)call h5fclose_f(fh%id, error)
+  !---Loop over processors reading chunks
+  CALL hdf5_lib_init
   do i=1,oft_env%nprocs
     if(oft_env%rank+1==i)then
-      !---
-      call h5fopen_f(TRIM(filename), access_flag, file_id, error)
-      IF(error/=0)THEN
-        IF(PRESENT(success))GOTO 103
-        CALL oft_abort('Error opening file','hdf5_read_rst',__FILE__)
+      CALL h5fopen_f(TRIM(fh%filename), H5F_ACC_RDONLY_F, file_id, error)
+      ok=(error==0)
+      IF(ok)THEN
+        ok=hdf5_rst_dset_open(file_id,path,rst_info%dim,dset_id,err_msg)
+        IF(ok)THEN
+          CALL h5screate_simple_f(one, count, memspace, error)
+          CALL h5dget_space_f(dset_id, filespace, error)
+          CALL h5sselect_hyperslab_f(filespace, H5S_SELECT_SET_F, offset, count, error)
+          CALL h5dread_f(dset_id, H5T_NATIVE_DOUBLE, rst_info%data, count, error, &
+            file_space_id=filespace, mem_space_id=memspace)
+          ok=(error==0)
+          CALL h5sclose_f(filespace, error)
+          CALL h5sclose_f(memspace, error)
+          call h5dclose_f(dset_id, error)
+        END IF
+        call h5fclose_f(file_id, error)
+      ELSE
+        err_msg='Error opening file'
       END IF
-      !---
-      CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
-      IF(error/=0)THEN
-        IF(PRESENT(success))GOTO 102
-        CALL oft_abort('Error opening dataset','hdf5_read_rst',__FILE__)
-      END IF
-      !---Check size
-      CALL h5dget_space_f(dset_id, memspace, error)
-      CALL h5sget_simple_extent_npoints_f(memspace, space_count, error)
-      IF(error/=0)THEN
-        IF(PRESENT(success))GOTO 101
-        CALL oft_abort('Could not read dataset size','hdf5_read_rst',__FILE__)
-      END IF
-      IF(space_count/=rst_info%dim)THEN
-        IF(PRESENT(success))GOTO 101
-        CALL oft_abort('Dataset size does not match','hdf5_read_rst',__FILE__)
-      END IF
-      !---
-      CALL h5screate_simple_f(one, count, memspace, error)
-      CALL h5dget_space_f(dset_id, filespace, error)
-      CALL h5sselect_hyperslab_f(filespace, H5S_SELECT_SET_F, offset, count, error)
-      !---
-      CALL h5dread_f(dset_id, H5T_NATIVE_DOUBLE, data, count, error, &
-        file_space_id=filespace, mem_space_id=memspace)
-      IF(error/=0)THEN
-        IF(PRESENT(success))GOTO 100
-        CALL oft_abort('Error reading dataset','hdf5_read_rst',__FILE__)
-      END IF
-      !---Close dataset
-      CALL h5sclose_f(filespace, error)
-      CALL h5sclose_f(memspace, error)
-      !---Close dataset
-      call h5dclose_f(dset_id, error)
-      !---Close vector dump file and finalize HDF5
-      call h5fclose_f(file_id, error)
     end if
     CALL oft_mpi_barrier(error)
   end do
-  call h5close_f(error)
+  CALL hdf5_lib_finalize
+  !---Reopen file on root
+  IF(fh%has_id)THEN
+    IF(fh%readonly)THEN
+      CALL h5fopen_f(TRIM(fh%filename), H5F_ACC_RDONLY_F, fh%id, error)
+    ELSE
+      CALL h5fopen_f(TRIM(fh%filename), H5F_ACC_RDWR_F, fh%id, error)
+    END IF
+    IF(error/=0)CALL oft_abort('Error reopening file', 'hdf5_read_rst', __FILE__)
+  END IF
 #endif
-#else
-  call oft_abort("Requested distributed read without MPI","hdf5_read_rst",__FILE__)
-#endif
-end if
-IF(PRESENT(success))THEN
-  success=.TRUE.
-  CALL h5eset_auto_f(one, error)
+  ok=oft_mpi_and(ok)
 END IF
-! DEBUG_STACK_POP
-RETURN
-100 CALL h5sclose_f(memspace, error)
-#ifdef HAVE_MPI
-IF(.NOT.rst_info%full)THEN
-#ifdef HAVE_PHDF5
-  CALL h5pclose_f(plist_id, error)
-#endif
-  CALL h5sclose_f(filespace, error)
+IF(quiet)CALL h5eset_auto_f(one, error)
+IF((.NOT.ok).AND.(.NOT.quiet))CALL oft_abort(TRIM(err_msg)//' "'//TRIM(path)//'" in file ' &
+  //TRIM(fh%filename),'hdf5_read_rst',__FILE__)
+end function hdf5_read_rst_fh
+!------------------------------------------------------------------------------
+!> Open dataset for FE vector and check its size
+!!
+!! @result Was dataset opened successfully (dataset is closed on failure)
+!------------------------------------------------------------------------------
+function hdf5_rst_dset_open(file_id,path,dim,dset_id,err_msg) result(ok)
+integer(HID_T), intent(in) :: file_id !< Open HDF5 file
+character(*), intent(in) :: path !< Variable path in file
+integer(i8), intent(in) :: dim !< Expected size of dataset
+integer(HID_T), intent(out) :: dset_id !< Dataset identifier
+character(LEN=*), intent(inout) :: err_msg !< Error message
+logical :: ok
+integer(i4) :: error
+integer(HID_T) :: dspace_id
+integer(HSIZE_T) :: space_count
+CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
+IF(error/=0)THEN
+  err_msg='Error opening dataset'
+  ok=.FALSE.
+  RETURN
 END IF
-#endif
-101 CALL h5dclose_f(dset_id, error)
-102 CALL h5fclose_f(file_id, error)
-103 CALL h5close_f(error)
-IF(PRESENT(success))CALL h5eset_auto_f(one, error)
-#ifdef HAVE_MPI
-IF(.NOT.rst_info%full)THEN
-#ifdef HAVE_PHDF5
-  CALL oft_mpi_barrier(error)
-#else
-  do i=oft_env%rank+1,oft_env%nprocs
-    CALL oft_mpi_barrier(error)
-  end do
-#endif
+!---Check size
+CALL h5dget_space_f(dset_id, dspace_id, error)
+CALL h5sget_simple_extent_npoints_f(dspace_id, space_count, error)
+ok=(error==0)
+CALL h5sclose_f(dspace_id, error)
+IF(.NOT.ok)THEN
+  err_msg='Could not read dataset size'
+ELSE IF(space_count/=dim)THEN
+  err_msg='Dataset size does not match'
+  ok=.FALSE.
 END IF
-#endif
-! DEBUG_STACK_POP
-end subroutine hdf5_read_rst
+IF(.NOT.ok)CALL h5dclose_f(dset_id, error)
+end function hdf5_rst_dset_open
 !------------------------------------------------------------------------------
 !> Deallocate internal storage fields created for HDF5 collective I/O
 !------------------------------------------------------------------------------

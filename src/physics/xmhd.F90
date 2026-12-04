@@ -32,7 +32,7 @@ MODULE xmhd
 #endif
 USE oft_base
 USE oft_io, ONLY: hdf5_read, hdf5_write, oft_file_exist, &
-  hdf5_field_exist, oft_bin_file, xdmf_plot_file
+  hdf5_field_exist, oft_bin_file, xdmf_plot_file, hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_mesh, cell_is_curved
 USE multigrid, ONLY: multigrid_mesh, multigrid_level, multigrid_base_pushcc
@@ -1169,6 +1169,7 @@ real(r8) :: fac,lramp,tflux,tcurr,t,dtin,div_error,jump_error,derror,de_scale
 real(r8) :: ndens,npart,temp_avg,tempe_avg,mesh_vol,temp_rms
 real(r8), pointer, dimension(:) :: vals => NULL()
 character(LEN=XMHD_RST_LEN) :: rst_char
+TYPE(hdf5_file) :: rst_fh
 character(LEN=OFT_SLEN) :: comm_line
 !---Extrapolation fields
 integer(i4) :: nextrap
@@ -1337,8 +1338,10 @@ ELSE
   t=0.d0
   !---Create initial conditions restart file
   WRITE(rst_char,105)0
-  CALL oft_xmhd_rst_save(du, t, dt, 'xMHD_'//rst_char//'.rst', 'U')
-  CALL xmhd_rep%vec_save(u0,'xMHD_'//rst_char//'.rst','U0', append=.TRUE.)
+  CALL hdf5_open_file(rst_fh,'xMHD_'//rst_char//'.rst',create=.TRUE.,parallel=.TRUE.)
+  CALL oft_xmhd_rst_save(du, t, dt, 'xMHD_'//rst_char//'.rst', 'U', handle=rst_fh)
+  CALL xmhd_rep%vec_save(u0,'xMHD_'//rst_char//'.rst','U0', handle=rst_fh)
+  CALL hdf5_close_file(rst_fh)
   !---Setup history file
   IF(oft_env%head_proc)CALL hist_file%write_header
 END IF
@@ -4723,49 +4726,80 @@ end subroutine oft_xmhd_create
 !------------------------------------------------------------------------------
 !> Save xMHD solution state to a restart file
 !------------------------------------------------------------------------------
-subroutine oft_xmhd_rst_save(u,t,dt,filename,path)
+subroutine oft_xmhd_rst_save(u,t,dt,filename,path,handle)
 class(oft_vector), pointer, intent(inout) :: u !< Solution to save
 real(r8), intent(in) :: t !< Current solution time
 real(r8), intent(in) :: dt !< Current timestep
 character(LEN=*), intent(in) :: filename !< Name of restart file
 character(LEN=*), intent(in) :: path !< Path to store solution vector in file
+!> Open file handle for `filename` (optional, must be opened with `parallel=.TRUE.`).
+!! If not present `filename` is created, replacing any existing file.
+type(hdf5_file), optional, intent(inout) :: handle
+type(hdf5_file) :: rst_fh
 DEBUG_STACK_PUSH
-CALL xmhd_rep%vec_save(u,filename,path)
-IF(oft_env%head_proc)THEN
-  CALL hdf5_write(t,filename,'t')
-  CALL hdf5_write(dt,filename,'dt')
-  CALL hdf5_write(xmhd_rst_version,filename,'xMHD_Version')
-  !---Save scales
-  CALL hdf5_write(vel_scale,filename,'vel_scale')
-  CALL hdf5_write(den_scale,filename,'den_scale')
-  CALL hdf5_write(temp_scale,filename,'temp_scale')
-  IF(n2_ind>0)CALL hdf5_write(n2_scale,filename,'n2_scale')
-  IF(j2_ind>0)CALL hdf5_write(j2_scale,filename,'j2_scale')
+IF(PRESENT(handle))THEN
+  CALL rst_save_fh(handle)
+ELSE
+  !---Create file and write all data while open (collective)
+  CALL hdf5_open_file(rst_fh,filename,create=.TRUE.,parallel=.TRUE.)
+  CALL rst_save_fh(rst_fh)
+  CALL hdf5_close_file(rst_fh)
 END IF
 DEBUG_STACK_POP
+CONTAINS
+!> Write restart data to open file
+subroutine rst_save_fh(fh)
+type(hdf5_file), intent(inout) :: fh !< Open file handle
+CALL xmhd_rep%vec_save(u,filename,path,handle=fh)
+CALL hdf5_write(t,filename,'t',handle=fh)
+CALL hdf5_write(dt,filename,'dt',handle=fh)
+CALL hdf5_write(xmhd_rst_version,filename,'xMHD_Version',handle=fh)
+!---Save scales
+CALL hdf5_write(vel_scale,filename,'vel_scale',handle=fh)
+CALL hdf5_write(den_scale,filename,'den_scale',handle=fh)
+CALL hdf5_write(temp_scale,filename,'temp_scale',handle=fh)
+IF(n2_ind>0)CALL hdf5_write(n2_scale,filename,'n2_scale',handle=fh)
+IF(j2_ind>0)CALL hdf5_write(j2_scale,filename,'j2_scale',handle=fh)
+end subroutine rst_save_fh
 end subroutine oft_xmhd_rst_save
 !------------------------------------------------------------------------------
 !> Load xMHD solution state from a restart file
 !------------------------------------------------------------------------------
-subroutine oft_xmhd_rst_load(u,filename,path,t,dt,rst_version_out)
+subroutine oft_xmhd_rst_load(u,filename,path,t,dt,rst_version_out,handle)
 class(oft_vector), pointer, intent(inout) :: u !< Solution to load
 character(LEN=*), intent(in) :: filename !< Name of restart file
 character(LEN=*), intent(in) :: path !< Path to store solution vector in file
 real(r8), optional, intent(out) :: t !< Time of loaded solution
 real(r8), optional, intent(out) :: dt !< Timestep at loaded time
 integer(i4), optional, intent(out) :: rst_version_out !< Version number
+!> Open file handle for `filename` (optional, must be opened with `parallel=.TRUE.`)
+type(hdf5_file), optional, intent(inout) :: handle
+type(hdf5_file) :: rst_fh
 integer(i4) :: i,rst_version
 real(r8) :: scale_tmp
 real(r8), pointer, dimension(:) :: stmp
 DEBUG_STACK_PUSH
-CALL xmhd_rep%vec_load(u,filename,path)
-IF(PRESENT(t))CALL hdf5_read(t,filename,'t')
-IF(PRESENT(dt))CALL hdf5_read(dt,filename,'dt')
-CALL hdf5_read(rst_version,filename,'xMHD_Version')
+IF(PRESENT(handle))THEN
+  CALL rst_load_fh(handle)
+ELSE
+  !---Open file once and read all data (collective)
+  CALL hdf5_open_file(rst_fh,filename,readonly=.TRUE.,parallel=.TRUE.)
+  CALL rst_load_fh(rst_fh)
+  CALL hdf5_close_file(rst_fh)
+END IF
+DEBUG_STACK_POP
+CONTAINS
+!> Read restart data from open file
+subroutine rst_load_fh(fh)
+type(hdf5_file), intent(inout) :: fh !< Open file handle
+CALL xmhd_rep%vec_load(u,filename,path,handle=fh)
+IF(PRESENT(t))CALL hdf5_read(t,filename,'t',handle=fh)
+IF(PRESENT(dt))CALL hdf5_read(dt,filename,'dt',handle=fh)
+CALL hdf5_read(rst_version,filename,'xMHD_Version',handle=fh)
 IF(PRESENT(rst_version_out))rst_version_out=rst_version
 !---Rescale if necessary scales
 IF(rst_version>2)THEN
-  CALL hdf5_read(scale_tmp,filename,'vel_scale')
+  CALL hdf5_read(scale_tmp,filename,'vel_scale',handle=fh)
 ELSE
   scale_tmp=1.d3
 END IF
@@ -4779,8 +4813,8 @@ IF(scale_tmp/=vel_scale)THEN
   END DO
   DEALLOCATE(stmp)
 END IF
-IF(rst_version>3.OR.(rst_version>2.AND.hdf5_field_exist(filename,'temp_scale')))THEN
-  CALL hdf5_read(scale_tmp,filename,'temp_scale')
+IF(rst_version>3.OR.(rst_version>2.AND.hdf5_field_exist(filename,'temp_scale',handle=fh)))THEN
+  CALL hdf5_read(scale_tmp,filename,'temp_scale',handle=fh)
 ELSE
   scale_tmp=1.d0
 END IF
@@ -4798,7 +4832,7 @@ IF(scale_tmp/=temp_scale)THEN
   DEALLOCATE(stmp)
 END IF
 IF(rst_version>2)THEN
-  CALL hdf5_read(scale_tmp,filename,'den_scale')
+  CALL hdf5_read(scale_tmp,filename,'den_scale',handle=fh)
   IF(den_scale<0.d0)den_scale=scale_tmp
   IF(scale_tmp/=den_scale)THEN
     NULLIFY(stmp)
@@ -4808,7 +4842,7 @@ IF(rst_version>2)THEN
     DEALLOCATE(stmp)
   END IF
   IF(n2_ind>0)THEN
-    CALL hdf5_read(scale_tmp,filename,'n2_scale')
+    CALL hdf5_read(scale_tmp,filename,'n2_scale',handle=fh)
     IF(scale_tmp/=n2_scale)THEN
       NULLIFY(stmp)
       CALL u%get_local(stmp, n2_ind)
@@ -4818,7 +4852,7 @@ IF(rst_version>2)THEN
     END IF
   END IF
   IF(j2_ind>0)THEN
-    CALL hdf5_read(scale_tmp,filename,'j2_scale')
+    CALL hdf5_read(scale_tmp,filename,'j2_scale',handle=fh)
     IF(scale_tmp/=j2_scale)THEN
       NULLIFY(stmp)
       CALL u%get_local(stmp, j2_ind)
@@ -4828,7 +4862,7 @@ IF(rst_version>2)THEN
     END IF
   END IF
 END IF
-DEBUG_STACK_POP
+end subroutine rst_load_fh
 end subroutine oft_xmhd_rst_load
 !------------------------------------------------------------------------------
 !> Replace subfields in xMHD solution vector with specified fields

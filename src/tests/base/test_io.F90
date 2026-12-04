@@ -13,7 +13,8 @@
 !--------------------------------------------------------------------------------
 PROGRAM test_io
 USE oft_base
-USE oft_io, ONLY: hdf5_write, hdf5_read, hdf5_create_file
+USE oft_io, ONLY: hdf5_write, hdf5_read, hdf5_create_file, hdf5_file, hdf5_open_file, &
+  hdf5_close_file, hdf5_field_exist, hdf5_field_get_sizes, hdf5_create_group
 !--Grid
 USE oft_mesh_cube, ONLY: mesh_cube_id
 USE multigrid, ONLY: multigrid_mesh
@@ -34,6 +35,10 @@ TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
 CLASS(oft_vector), POINTER :: vec_tmp,vec_chk
 INTEGER(i4) :: test_id=1
+INTEGER(i4) :: ndims
+INTEGER(i4), ALLOCATABLE :: dim_sizes(:)
+CHARACTER(LEN=:), ALLOCATABLE :: str_chk
+TYPE(hdf5_file) :: fh,fh2
 NAMELIST/test_io_options/test_id
 !------------------------------------------------------------------------------
 ! Initialize enviroment
@@ -145,6 +150,109 @@ SELECT CASE(test_id)
     !
     CALL vec_tmp%delete()
     DEALLOCATE(vec_tmp)
+  CASE(6) !< Test file handles (parallel, all ranks)
+    CALL oft_lag_setup(mg_mesh,2,ML_oft_lagrange,minlev=-1)
+    CALL ML_oft_lagrange%vec_create(vec_tmp)
+    CALL vec_tmp%set(0.d0,random=.TRUE.)
+    norm = vec_tmp%dot(vec_tmp)
+    CALL ML_oft_lagrange%vec_create(vec_chk)
+    !---Write everything through one handle
+    CALL hdf5_open_file(fh,"oft_test.rst",create=.TRUE.,parallel=.TRUE.)
+    CALL hdf5_write(ival,"oft_test.rst","ival",handle=fh)
+    CALL hdf5_write(iarray,"oft_test.rst","iarray",handle=fh)
+    CALL hdf5_write(imat,"oft_test.rst","imat",handle=fh)
+    CALL hdf5_write(2.d0*rval,"oft_test.rst","rval",handle=fh)
+    CALL hdf5_write(rval,"oft_test.rst","rval",handle=fh) ! Overwrite existing field
+    CALL hdf5_write(rarray,"oft_test.rst","rarray",handle=fh)
+    CALL hdf5_write(rmat,"oft_test.rst","rmat",handle=fh)
+    CALL hdf5_write("test string","oft_test.rst","str",handle=fh)
+    CALL hdf5_create_group("oft_test.rst","grp",handle=fh)
+    CALL hdf5_write(ival,"oft_test.rst","grp/ival",handle=fh)
+    CALL ML_oft_lagrange%current_level%vec_save(vec_tmp,"oft_test.rst","vec",handle=fh)
+    IF(.NOT.hdf5_field_exist("oft_test.rst","grp/ival",handle=fh))CALL oft_abort( &
+      "Field not found with handle","test_io",__FILE__)
+    IF(hdf5_field_exist("oft_test.rst","grp/empty",handle=fh))CALL oft_abort( &
+      "Missing field found with handle","test_io",__FILE__)
+    CALL hdf5_close_file(fh)
+    !---Read everything back through one read-only handle (checked on all ranks)
+    CALL hdf5_open_file(fh,"oft_test.rst",readonly=.TRUE.,parallel=.TRUE.)
+    CALL hdf5_read(ival_chk,"oft_test.rst","ival",handle=fh)
+    IF(ival/=ival_chk)CALL oft_abort("Integer values do not match","test_io",__FILE__)
+    CALL hdf5_read(iarray_chk,"oft_test.rst","iarray",handle=fh)
+    IF(ANY(iarray/=iarray_chk))CALL oft_abort("Integer arrays do not match","test_io",__FILE__)
+    CALL hdf5_read(imat_chk,"oft_test.rst","imat",handle=fh)
+    IF(ANY(imat/=imat_chk))CALL oft_abort("Integer matrices do not match","test_io",__FILE__)
+    CALL hdf5_read(rval_chk,"oft_test.rst","rval",handle=fh)
+    IF(rval/=rval_chk)CALL oft_abort("Real values do not match","test_io",__FILE__)
+    CALL hdf5_read(rarray_chk,"oft_test.rst","rarray",handle=fh)
+    IF(ANY(rarray/=rarray_chk))CALL oft_abort("Real arrays do not match","test_io",__FILE__)
+    CALL hdf5_read(rmat_chk,"oft_test.rst","rmat",handle=fh)
+    IF(ANY(rmat/=rmat_chk))CALL oft_abort("Real matrices do not match","test_io",__FILE__)
+    CALL hdf5_read(str_chk,"oft_test.rst","str",handle=fh)
+    IF(str_chk/="test string")CALL oft_abort("Strings do not match","test_io",__FILE__)
+    CALL hdf5_read(ival_chk,"oft_test.rst","grp/ival",handle=fh)
+    IF(ival/=ival_chk)CALL oft_abort("Integer values in group do not match","test_io",__FILE__)
+    CALL hdf5_field_get_sizes("oft_test.rst","rmat",ndims,dim_sizes,handle=fh)
+    IF(ndims/=2)CALL oft_abort("Wrong number of dimensions","test_io",__FILE__)
+    IF(ANY(dim_sizes/=[2,2]))CALL oft_abort("Wrong dimension sizes","test_io",__FILE__)
+    CALL ML_oft_lagrange%current_level%vec_load(vec_chk,"oft_test.rst","vec",handle=fh)
+    CALL vec_chk%add(1.d0,-1.d0,vec_tmp)
+    norm_chk = vec_chk%dot(vec_chk)
+    IF(ABS(norm_chk/norm)>1.d-14)CALL oft_abort("Vectors do not match","test_io",__FILE__)
+    !---Missing fields
+    CALL hdf5_read(rval_chk,"oft_test.rst","empty",success=success,handle=fh)
+    IF(success)CALL oft_abort("Success reported for real read of missing field","test_io",__FILE__)
+    CALL hdf5_read(str_chk,"oft_test.rst","empty",success=success,handle=fh)
+    IF(success)CALL oft_abort("Success reported for string read of missing field","test_io",__FILE__)
+    CALL ML_oft_lagrange%current_level%vec_load(vec_chk,"oft_test.rst","empty",err_flag=ierr,handle=fh)
+    IF(ierr==0)CALL oft_abort("Success reported for vector read of missing field","test_io",__FILE__)
+    CALL hdf5_close_file(fh)
+    !---Files written with handles are readable without them (and vice versa)
+    CALL ML_oft_lagrange%current_level%vec_load(vec_chk,"oft_test.rst","vec")
+    CALL vec_chk%add(1.d0,-1.d0,vec_tmp)
+    norm_chk = vec_chk%dot(vec_chk)
+    IF(ABS(norm_chk/norm)>1.d-14)CALL oft_abort("Vectors do not match (no handle)","test_io",__FILE__)
+    IF(oft_env%head_proc)THEN
+      CALL hdf5_read(rval_chk,"oft_test.rst","rval")
+      IF(rval/=rval_chk)CALL oft_abort("Real values do not match (no handle)","test_io",__FILE__)
+    END IF
+    CALL oft_mpi_barrier(ierr)
+    CALL ML_oft_lagrange%current_level%vec_save(vec_tmp,"oft_test2.rst","vec")
+    CALL hdf5_open_file(fh,"oft_test2.rst",readonly=.TRUE.,parallel=.TRUE.)
+    CALL ML_oft_lagrange%current_level%vec_load(vec_chk,"oft_test2.rst","vec",handle=fh)
+    CALL hdf5_close_file(fh)
+    CALL vec_chk%add(1.d0,-1.d0,vec_tmp)
+    norm_chk = vec_chk%dot(vec_chk)
+    IF(ABS(norm_chk/norm)>1.d-14)CALL oft_abort("Vectors do not match (handle read)","test_io",__FILE__)
+    !
+    CALL vec_tmp%delete()
+    CALL vec_chk%delete()
+    DEALLOCATE(vec_tmp,vec_chk)
+  CASE(7) !< Test serial file handles mixed with calls that open files themselves
+    IF(oft_env%head_proc)THEN
+      CALL hdf5_create_file("oft_test2.rst")
+      CALL hdf5_write(ival,"oft_test2.rst","ival")
+      CALL hdf5_open_file(fh,"oft_test.rst",create=.TRUE.)
+      CALL hdf5_write(rarray,"oft_test.rst","rarray",handle=fh)
+      !---Open/close a second file while the handle is open
+      IF(.NOT.hdf5_field_exist("oft_test2.rst","ival"))CALL oft_abort("Field not found","test_io",__FILE__)
+      CALL hdf5_read(ival_chk,"oft_test2.rst","ival")
+      IF(ival/=ival_chk)CALL oft_abort("Integer values do not match","test_io",__FILE__)
+      CALL hdf5_open_file(fh2,"oft_test2.rst",readonly=.TRUE.)
+      CALL hdf5_read(ival_chk,"oft_test2.rst","ival",handle=fh2)
+      CALL hdf5_close_file(fh2)
+      IF(ival/=ival_chk)CALL oft_abort("Integer values do not match","test_io",__FILE__)
+      !---Handle must still be usable
+      CALL hdf5_write(rmat,"oft_test.rst","rmat",handle=fh)
+      CALL hdf5_read(rarray_chk,"oft_test.rst","rarray",handle=fh)
+      IF(ANY(rarray/=rarray_chk))CALL oft_abort("Real arrays do not match","test_io",__FILE__)
+      CALL hdf5_close_file(fh)
+      CALL hdf5_read(rmat_chk,"oft_test.rst","rmat")
+      IF(ANY(rmat/=rmat_chk))CALL oft_abort("Real matrices do not match","test_io",__FILE__)
+      !---Opening a missing file with `success` reports failure
+      CALL hdf5_open_file(fh,"oft_missing.rst",readonly=.TRUE.,success=success)
+      IF(success.OR.fh%is_open)CALL oft_abort("Success reported for missing file","test_io",__FILE__)
+    END IF
 END SELECT
 !---Finalize enviroment
 CALL oft_finalize
