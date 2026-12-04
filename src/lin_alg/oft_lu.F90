@@ -294,6 +294,9 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_lusolver
   REAL(r4), POINTER, CONTIGUOUS, DIMENSION(:,:) :: atmp_r4 => NULL() !< Local single-precision dense matrix ("lapack" only)
   REAL(r8), POINTER, DIMENSION(:,:) :: sec_rhs => NULL() !< Storage for additional RHS data
   CHARACTER(LEN=9) :: package = DEF_LU_PACK !< Factorization package
+  !> Package the solver was initialized with (owner of the package storage, freed by
+  !! `delete`). A change of `package` while initialized reinitializes the solver.
+  CHARACTER(LEN=9), PRIVATE :: init_package = ''
 #if defined( HAVE_SUPERLU ) || defined( HAVE_SUPERLU_DIST ) || defined( HAVE_UMFPACK )
   TYPE(superlu_struc) :: superlu_struct !< SuperLU solver information
 #endif
@@ -349,9 +352,10 @@ END TYPE oft_lusolver
 !! initialized (delete it first).
 !!
 !! The symbolic setup (and for "super" the column ordering) is redone on first use,
-!! on `update(new_pattern=.TRUE.)` and whenever the non-zero pattern or size of the
+!! on `update(new_pattern=.TRUE.)`, whenever the non-zero pattern or size of the
 !! matrix changes (for matrices without a pattern object, whenever the contents of
-!! their row pointer or column list change); the numerical factorization is redone
+!! their row pointer or column list change) and when `package` is changed, which also
+!! frees the storage of the previous package; the numerical factorization is redone
 !! after any call to `update`.
 !! For "super" a numerical refactorization reuses the column permutation and
 !! elimination tree (`SamePattern`), which depend on the pattern only, so it gives
@@ -418,6 +422,9 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_ilusolver
   INTEGER(i8) :: nnz_factor = 0
   REAL(r8), POINTER, DIMENSION(:,:) :: sec_rhs => NULL() !< Storage for additional RHS data
   CHARACTER(LEN=7) :: package = DEF_ILU_PACK !< Factorization package
+  !> Package of the current setup. A change of `package` while initialized redoes
+  !! the symbolic setup, which frees the storage of all packages.
+  CHARACTER(LEN=7), PRIVATE :: setup_package = ''
   TYPE(lu_symbolic_key) :: sym_key !< Matrix structure the factor storage was set up for
   TYPE(native_ilu_struc) :: native_struct !< Data for native iLU solver
 #if defined( HAVE_SUPERLU )
@@ -883,8 +890,16 @@ END IF
 IF(self%initialized.AND.(self%single_prec.NEQV.self%factor_single))CALL oft_abort( &
   'Cannot change single_prec after solver initialization; delete and reinitialize solver', &
   'lusolver_apply',__FILE__)
+!---Package changed since initialization: free the storage of the old package (owned by
+!---the package that created it) and reinitialize
+IF(self%initialized.AND.(TRIM(self%package)/=TRIM(self%init_package)))THEN
+  A_tmp=>self%A
+  CALL self%delete
+  self%A=>A_tmp
+END IF
 !---Check for distributed solve
 IF(.NOT.self%initialized)THEN
+  self%init_package=self%package
   self%dist%active=.FALSE.
   IF(self%distributed.AND.(oft_env%nprocs>1).AND.ASSOCIATED(g%stitch_info))THEN
     self%dist%active=.NOT.(g%stitch_info%skip.OR.g%stitch_info%full)
@@ -1667,6 +1682,7 @@ IF(self%dist%active)THEN
   IF(ASSOCIATED(self%sec_rhs))DEALLOCATE(self%sec_rhs)
   NULLIFY(self%A)
   self%initialized=.FALSE.
+  self%init_package=''
   self%factor_single=.FALSE.
   self%a_scale=1.d0
   RETURN
@@ -1681,7 +1697,9 @@ ELSE IF(ASSOCIATED(self%A))THEN
   nr=self%A%nr
 END IF
 ALLOCATE(ivals(1),rvals(1),r4vals(1))
-SELECT CASE(TRIM(self%package))
+!---Storage is owned by the package the solver was initialized with (`package` may
+!---have been changed since)
+SELECT CASE(TRIM(self%init_package))
 #ifdef HAVE_SUPERLU
   CASE("super")
     mode=4
@@ -1772,6 +1790,7 @@ IF(ASSOCIATED(self%A_slice))THEN
 END IF
 NULLIFY(self%A)
 self%initialized=.FALSE.
+self%init_package=''
 self%factor_single=.FALSE.
 self%a_scale=1.d0
 end subroutine lusolver_delete
@@ -2206,7 +2225,8 @@ INTEGER(i4) :: mode,nrhs,ldb,ierr,ivals(1)
 REAL(r4) :: r4vals(1)
 REAL(r8) :: rvals(1)
 DEBUG_STACK_PUSH
-SELECT CASE(TRIM(self%package))
+!---Storage is owned by the package the solver was initialized with
+SELECT CASE(TRIM(self%init_package))
 #ifdef HAVE_SUPERLU_DIST
   CASE("superd")
     nrhs=0
@@ -2782,9 +2802,10 @@ IF(ASSOCIATED(self%A_slice))THEN
     'ilusolver_apply',__FILE__)
   A_native=>self%A_slice
 END IF
-!---Check package
-IF(.NOT.self%initialized)THEN
-  self%factor_single=self%single_prec
+!---Check package, on initialization and when it was changed since the current setup
+!---(the symbolic setup is then redone, freeing the storage of the previous package)
+IF((.NOT.self%initialized).OR.(TRIM(self%package)/=TRIM(self%setup_package)))THEN
+  IF(.NOT.self%initialized)self%factor_single=self%single_prec
   SELECT CASE(TRIM(self%package))
     CASE("native")
       ! Nothing to do
@@ -2806,6 +2827,8 @@ IF(.NOT.self%initialized)THEN
     CASE DEFAULT
       CALL oft_abort('Unknown ILU package','ilusolver_apply', __FILE__)
   END SELECT
+  self%setup_package=self%package
+  self%update_graph=.TRUE.
   self%initialized=.TRUE.
 END IF
 #ifdef HAVE_MKL
@@ -2837,9 +2860,10 @@ IF(self%update_graph.OR.(.NOT.lu_key_matches(self%sym_key,A_native)))THEN
   ELSE
     CALL ilu_check_structure(A_native)
   END IF
+  !---Storage of all packages (sized for the previous structure, or left by a previous package)
+  CALL ilu_free_storage(self)
   SELECT CASE(TRIM(self%package))
     CASE("native")
-      CALL ilu_native_free(self%native_struct)
       IF(self%factor_single)THEN
         ALLOCATE(self%native_struct%fac_r4(A_native%nnz))
       ELSE
@@ -2873,17 +2897,13 @@ IF(self%update_graph.OR.(.NOT.lu_key_matches(self%sym_key,A_native)))THEN
         END IF
       END IF
     CASE("mkl")
-#ifdef HAVE_MKL
-      !---Factor storage is sized for the previous matrix
-      CALL ilusolver_mkl_free(self)
-#endif
+      ! Factor storage is (re)allocated by the factorization
     CASE("super")
 #ifdef HAVE_SUPERLU
       !---Full factorization (new column ordering) with new 0-based index copies. Explicit
       !   loops: array expressions such as `A_native%kr-1` may be evaluated in stack
       !   temporaries of the size of the matrix, which can overflow the stack of OpenMP
       !   threads (block sub-solvers are factored in parallel), eg. with Intel compilers
-      CALL ilu_superlu_free(self%superlu_ilu)
       ALLOCATE(self%superlu_ilu%kr(A_native%nr+1))
       ALLOCATE(self%superlu_ilu%lc(A_native%nnz))
       DO i=1,A_native%nr+1
@@ -3186,6 +3206,23 @@ ELSE
   END IF
 END IF
 END SUBROUTINE ilu_native_solve_r4
+!------------------------------------------------------------------------------
+!> Free the factor storage of all ILU packages
+!!
+!! Each package frees only what it allocated, and factors created by another solver
+!! (this one is a copy) are dropped without being freed (see @ref superlu_ilu_struc
+!! and @ref mkl_ilu_struc), so this is safe whichever package was used last.
+!------------------------------------------------------------------------------
+SUBROUTINE ilu_free_storage(self)
+CLASS(oft_ilusolver), INTENT(inout) :: self
+CALL ilu_native_free(self%native_struct)
+#ifdef HAVE_MKL
+CALL ilusolver_mkl_free(self)
+#endif
+#ifdef HAVE_SUPERLU
+CALL ilu_superlu_free(self%superlu_ilu)
+#endif
+END SUBROUTINE ilu_free_storage
 !------------------------------------------------------------------------------
 !> Free native ILU(0) factor storage
 !------------------------------------------------------------------------------
@@ -3656,25 +3693,17 @@ LOGICAL, optional, intent(in) :: propogate !< Update matrix non-zero pattern? (o
 self%refactor=.TRUE.
 self%update_graph=.TRUE.
 CALL lu_key_reset(self%sym_key)
+!---Storage of all packages, unconditionally (`package` may have been changed since the
+!---setup; each package frees only what it owns)
+CALL ilu_free_storage(self)
+self%setup_package=''
+self%nnz_factor=0
 IF(.NOT.self%initialized)THEN
   NULLIFY(self%A)
   self%factor_single=.FALSE.
   self%a_scale=1.d0
   RETURN
 END IF
-SELECT CASE(TRIM(self%package))
-#ifdef HAVE_MKL
-  CASE("mkl")
-    CALL ilusolver_mkl_free(self)
-#endif
-  CASE("native")
-    CALL ilu_native_free(self%native_struct)
-#ifdef HAVE_SUPERLU
-  CASE("super")
-    CALL ilu_superlu_free(self%superlu_ilu)
-#endif
-END SELECT
-self%nnz_factor=0
 IF(ASSOCIATED(self%A_slice))THEN
   CALL self%A_slice%delete
   DEALLOCATE(self%A_slice)
