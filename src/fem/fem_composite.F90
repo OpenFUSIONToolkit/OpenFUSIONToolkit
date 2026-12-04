@@ -203,7 +203,7 @@ class(oft_vector), target, intent(inout) :: source !< Source field
 character(LEN=*), intent(in) :: filename !< Name of destination file
 character(LEN=*), intent(in) :: path !< Field label in file
 logical, optional, intent(in) :: append !< Append to file instead of creating?
-!> Open file handle (optional). Must be opened with `parallel=.TRUE.`, all ranks must call,
+!> Open file handle (optional). Must be opened with `local=.FALSE.`, all ranks must call,
 !! and `append` is ignored (the file is never created or truncated)
 type(hdf5_file), optional, intent(inout) :: handle
 INTEGER(i4) :: i
@@ -216,8 +216,8 @@ DEBUG_STACK_PUSH
 do_append=.FALSE.
 IF(PRESENT(append))do_append=append
 IF(PRESENT(handle))THEN
-  IF((.NOT.handle%parallel).AND.(oft_env%nprocs>1))CALL oft_abort( &
-    'File handle must be opened with parallel=.TRUE.','fem_vec_save',__FILE__)
+  IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
+    'File handle must be global (opened with local=.FALSE.)','fem_vec_save',__FILE__)
   IF(.NOT.hdf5_field_exist(filename,fem_idx_path,handle=handle)) &
     CALL hdf5_write(fem_idx_ver,filename,fem_idx_path,handle=handle)
 ELSE IF(oft_env%head_proc)THEN
@@ -260,7 +260,7 @@ class(oft_vector), target, intent(inout) :: source !< Destination field
 character(LEN=*), intent(in) :: filename !< Name of source file
 character(LEN=*), intent(in) :: path !< ield path in file
 integer(i4), optional, intent(out) :: err_flag !< Error flag
-!> Open file handle (optional). Must be opened with `parallel=.TRUE.` and all ranks must call
+!> Open file handle (optional). Must be opened with `local=.FALSE.` and all ranks must call
 type(hdf5_file), optional, intent(inout) :: handle
 INTEGER(i4) :: i,version
 integer(i8), pointer, dimension(:) :: lge
@@ -271,8 +271,8 @@ type(hdf5_rst) :: rst_info
 logical :: success
 DEBUG_STACK_PUSH
 IF(PRESENT(handle))THEN
-  IF((.NOT.handle%parallel).AND.(oft_env%nprocs>1))CALL oft_abort( &
-    'File handle must be opened with parallel=.TRUE.','fem_vec_load',__FILE__)
+  IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
+    'File handle must be global (opened with local=.FALSE.)','fem_vec_load',__FILE__)
 END IF
 CALL hdf5_read(version,filename,fem_idx_path,success,handle=handle)
 IF(.NOT.success)THEN

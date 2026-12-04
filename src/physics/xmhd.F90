@@ -1338,7 +1338,7 @@ ELSE
   t=0.d0
   !---Create initial conditions restart file
   WRITE(rst_char,105)0
-  CALL hdf5_open_file(rst_fh,'xMHD_'//rst_char//'.rst',create=.TRUE.,parallel=.TRUE.)
+  CALL hdf5_open_file(rst_fh,'xMHD_'//rst_char//'.rst',create=.TRUE.,local=.FALSE.)
   CALL oft_xmhd_rst_save(du, t, dt, 'xMHD_'//rst_char//'.rst', 'U', handle=rst_fh)
   CALL xmhd_rep%vec_save(u0,'xMHD_'//rst_char//'.rst','U0', handle=rst_fh)
   CALL hdf5_close_file(rst_fh)
@@ -4732,7 +4732,7 @@ real(r8), intent(in) :: t !< Current solution time
 real(r8), intent(in) :: dt !< Current timestep
 character(LEN=*), intent(in) :: filename !< Name of restart file
 character(LEN=*), intent(in) :: path !< Path to store solution vector in file
-!> Open file handle for `filename` (optional, must be opened with `parallel=.TRUE.`).
+!> Open file handle for `filename` (optional, must be opened with `local=.FALSE.`).
 !! If not present `filename` is created, replacing any existing file.
 type(hdf5_file), optional, intent(inout) :: handle
 type(hdf5_file) :: rst_fh
@@ -4741,7 +4741,7 @@ IF(PRESENT(handle))THEN
   CALL rst_save_fh(handle)
 ELSE
   !---Create file and write all data while open (collective)
-  CALL hdf5_open_file(rst_fh,filename,create=.TRUE.,parallel=.TRUE.)
+  CALL hdf5_open_file(rst_fh,filename,create=.TRUE.,local=.FALSE.)
   CALL rst_save_fh(rst_fh)
   CALL hdf5_close_file(rst_fh)
 END IF
@@ -4772,7 +4772,7 @@ character(LEN=*), intent(in) :: path !< Path to store solution vector in file
 real(r8), optional, intent(out) :: t !< Time of loaded solution
 real(r8), optional, intent(out) :: dt !< Timestep at loaded time
 integer(i4), optional, intent(out) :: rst_version_out !< Version number
-!> Open file handle for `filename` (optional, must be opened with `parallel=.TRUE.`)
+!> Open file handle for `filename` (optional, must be opened with `local=.FALSE.`)
 type(hdf5_file), optional, intent(inout) :: handle
 type(hdf5_file) :: rst_fh
 integer(i4) :: i,rst_version
@@ -4783,7 +4783,7 @@ IF(PRESENT(handle))THEN
   CALL rst_load_fh(handle)
 ELSE
   !---Open file once and read all data (collective)
-  CALL hdf5_open_file(rst_fh,filename,readonly=.TRUE.,parallel=.TRUE.)
+  CALL hdf5_open_file(rst_fh,filename,readonly=.TRUE.,local=.FALSE.)
   CALL rst_load_fh(rst_fh)
   CALL hdf5_close_file(rst_fh)
 END IF
@@ -5208,7 +5208,7 @@ WRITE(rst_char,100)rst_cur
 READ(rst_char,100,IOSTAT=io_stat)rst_tmp
 IF((io_stat/=0).OR.(rst_tmp/=rst_cur))CALL oft_abort("Step count exceeds format width", "xmhd_plot", __FILE__)
 file_tmp='xMHD_'//rst_char//'.rst'
-CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,parallel=.TRUE.,success=rst,wait=.FALSE.)
+CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,local=.FALSE.,success=rst,wait=.FALSE.)
 IF(rst)THEN
   linear=hdf5_field_exist(file_tmp,'U0_Bc',handle=rst_fh)
   CALL hdf5_close_file(rst_fh)
@@ -5227,7 +5227,7 @@ ELSE
   CLOSE(io_unit)
 END IF
 !---Check for optional fields
-CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,parallel=.TRUE.,success=rst)
+CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,local=.FALSE.,success=rst,wait=.FALSE.)
 IF(rst)THEN
   xmhd_two_temp=hdf5_field_exist(file_tmp,'U_Te',handle=rst_fh)
   IF(hdf5_field_exist(file_tmp,'U_n2',handle=rst_fh))d2_dens=1.d0
@@ -5401,7 +5401,7 @@ ELSE
   IF((io_stat/=0).OR.(rst_tmp/=rst_cur))CALL oft_abort("Step count exceeds format width", "xmhd_plot", __FILE__)
   file_tmp='xMHD_'//rst_char//'.rst'
 END IF
-CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,parallel=.TRUE.,success=rst)
+CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,local=.FALSE.,success=rst,wait=.FALSE.)
 IF(.NOT.rst)THEN
   CALL oft_abort('Restart file does not exist.','xmhd_plot',__FILE__)
 ELSE
@@ -5444,7 +5444,7 @@ DO
     IF((io_stat/=0).OR.(rst_tmp/=rst_cur))CALL oft_abort("Step count exceeds format width", "xmhd_plot", __FILE__)
     file_tmp='xMHD_'//rst_char//'.rst'
   END IF
-  CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,parallel=.TRUE.,success=rst)
+  CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,local=.FALSE.,success=rst,wait=.FALSE.)
   IF(.NOT.rst)THEN
     CALL oft_abort('Restart file does not exist.','xmhd_plot',__FILE__)
   ELSE
