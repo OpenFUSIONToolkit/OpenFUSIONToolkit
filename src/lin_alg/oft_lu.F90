@@ -117,16 +117,18 @@ END TYPE native_ilu_struc
 !> Matrix structure a factorization was set up for (symbolic setup is redone when it changes)
 !!
 !! Identified by the matrix's non-zero pattern (@ref oft_native_pattern::id, which is
-!! never reused) when the matrix has one, otherwise by the row pointer and column
-!! list arrays it uses, together with the number of rows and non-zeros. The pointers
-!! are references only and are never deallocated through this object.
+!! never reused) when the matrix has one, otherwise by the contents of its row pointer
+!! and column list (copied here), together with the number of rows and non-zeros.
+!! Comparing contents rather than addresses also detects a structure rebuilt in place
+!! (or in arrays reallocated at the same addresses) with the same size; it costs one
+!! pass over the structure per check, for matrices without a pattern only.
 !------------------------------------------------------------------------------
 TYPE :: lu_symbolic_key
   INTEGER(i8) :: pattern_id = -1 !< Id of the matrix pattern (0 if the matrix has none, -1 if not set up)
   INTEGER(i4) :: nr = -1 !< Number of rows
   INTEGER(i4) :: nnz = -1 !< Number of non-zeros
-  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr => NULL() !< Row pointer used (matrices without a pattern)
-  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lc => NULL() !< Column list used (matrices without a pattern)
+  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: kr !< Copy of the row pointer (matrices without a pattern) [nr+1]
+  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: lc !< Copy of the column list (matrices without a pattern) [nnz]
 END TYPE lu_symbolic_key
 !------------------------------------------------------------------------------
 !> SuperLU solver information
@@ -348,7 +350,9 @@ END TYPE oft_lusolver
 !!
 !! The symbolic setup (and for "super" the column ordering) is redone on first use,
 !! on `update(new_pattern=.TRUE.)` and whenever the non-zero pattern or size of the
-!! matrix changes; the numerical factorization is redone after any call to `update`.
+!! matrix changes (for matrices without a pattern object, whenever the contents of
+!! their row pointer or column list change); the numerical factorization is redone
+!! after any call to `update`.
 !! For "super" a numerical refactorization reuses the column permutation and
 !! elimination tree (`SamePattern`), which depend on the pattern only, so it gives
 !! the same factors as a full factorization of the new values (dropping is applied
@@ -1810,31 +1814,68 @@ FUNCTION lu_key_matches(key,A_native) RESULT(match)
 TYPE(lu_symbolic_key), INTENT(in) :: key !< Structure used for the existing setup
 CLASS(oft_native_matrix), INTENT(in) :: A_native !< Matrix to factor
 LOGICAL :: match
+INTEGER(i4) :: i
 match=(key%nr==A_native%nr).AND.(key%nnz==A_native%nnz)
 IF(.NOT.match)RETURN
 IF(ASSOCIATED(A_native%pattern))THEN
   match=(key%pattern_id==A_native%pattern%id)
 ELSE
-  match=(key%pattern_id==0).AND.ASSOCIATED(key%kr,A_native%kr).AND.ASSOCIATED(key%lc,A_native%lc)
+  !---Compare the structure itself (explicit loops, see @ref lu_key_set)
+  match=(key%pattern_id==0).AND.ALLOCATED(key%kr).AND.ALLOCATED(key%lc)
+  IF(.NOT.match)RETURN
+  DO i=1,A_native%nr+1
+    IF(key%kr(i)/=A_native%kr(i))THEN
+      match=.FALSE.
+      RETURN
+    END IF
+  END DO
+  DO i=1,A_native%nnz
+    IF(key%lc(i)/=A_native%lc(i))THEN
+      match=.FALSE.
+      RETURN
+    END IF
+  END DO
 END IF
 END FUNCTION lu_key_matches
 !------------------------------------------------------------------------------
 !> Record the structure of a matrix for a factorization's symbolic setup
+!!
+!! For matrices without a pattern the row pointer and column list are copied with
+!! explicit loops: array assignments between pointer arrays may be evaluated in stack
+!! temporaries of the size of the matrix, which can overflow the stack of OpenMP
+!! threads (block sub-solvers are set up in parallel), eg. with Intel compilers.
 !------------------------------------------------------------------------------
 SUBROUTINE lu_key_set(key,A_native)
 TYPE(lu_symbolic_key), INTENT(inout) :: key !< Structure used for the setup
 CLASS(oft_native_matrix), INTENT(in) :: A_native !< Matrix to factor
+INTEGER(i4) :: i
+CALL lu_key_reset(key)
 key%nr=A_native%nr
 key%nnz=A_native%nnz
 IF(ASSOCIATED(A_native%pattern))THEN
   key%pattern_id=A_native%pattern%id
-  NULLIFY(key%kr,key%lc)
 ELSE
   key%pattern_id=0
-  key%kr=>A_native%kr
-  key%lc=>A_native%lc
+  ALLOCATE(key%kr(A_native%nr+1),key%lc(A_native%nnz))
+  DO i=1,A_native%nr+1
+    key%kr(i)=A_native%kr(i)
+  END DO
+  DO i=1,A_native%nnz
+    key%lc(i)=A_native%lc(i)
+  END DO
 END IF
 END SUBROUTINE lu_key_set
+!------------------------------------------------------------------------------
+!> Reset a symbolic key to "not set up", freeing its structure copies
+!------------------------------------------------------------------------------
+SUBROUTINE lu_key_reset(key)
+TYPE(lu_symbolic_key), INTENT(inout) :: key !< Key to reset
+key%pattern_id=-1
+key%nr=-1
+key%nnz=-1
+IF(ALLOCATED(key%kr))DEALLOCATE(key%kr)
+IF(ALLOCATED(key%lc))DEALLOCATE(key%lc)
+END SUBROUTINE lu_key_reset
 !------------------------------------------------------------------------------
 !> Check that a CSR matrix has a diagonal entry in every row and sorted columns
 !!
@@ -3612,10 +3653,9 @@ end function ilusolver_check_thread
 subroutine ilusolver_delete(self,propogate)
 class(oft_ilusolver), intent(inout) :: self
 LOGICAL, optional, intent(in) :: propogate !< Update matrix non-zero pattern? (optional)
-TYPE(lu_symbolic_key) :: key_reset
 self%refactor=.TRUE.
 self%update_graph=.TRUE.
-self%sym_key=key_reset
+CALL lu_key_reset(self%sym_key)
 IF(.NOT.self%initialized)THEN
   NULLIFY(self%A)
   self%factor_single=.FALSE.
