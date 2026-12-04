@@ -8,6 +8,7 @@ install(DIRECTORY MANTA DESTINATION examples/TokaMaker COMPONENT examples)
 install(DIRECTORY ARC DESTINATION examples/TokaMaker COMPONENT examples)
 install(DIRECTORY Dipole DESTINATION examples/TokaMaker COMPONENT examples)
 install(DIRECTORY WHAM DESTINATION examples/TokaMaker COMPONENT examples)
+install(DIRECTORY MAST-U DESTINATION examples/TokaMaker COMPONENT examples)
 install(DIRECTORY AdvancedWorkflows DESTINATION examples/TokaMaker COMPONENT examples)
 
 if( OFT_BUILD_TESTS )
