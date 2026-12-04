@@ -197,8 +197,9 @@ def test_ilu_superlu():
     of a factored solver factor anew and are deleted independently (no shared SuperLU factors); a
     matrix without a pattern rebuilt in place with the same size is refactored with a new symbolic
     setup; and changing the package of an initialized ILU solver (super/native) or LU solver
-    (super/lapack) frees the storage of the previous package and solves exactly with the new one.
-    Skipped without SuperLU.'''
+    (super/lapack) frees the storage of the previous package and solves exactly with the new one,
+    for the LU solver also with three right hand sides whose additional storage (sec_rhs) is
+    allocated by the caller and kept across the change. Skipped without SuperLU.'''
     assert run_ilu(1, 7) is not None
 
 @pytest.mark.parametrize("nthreads", (2, 4))

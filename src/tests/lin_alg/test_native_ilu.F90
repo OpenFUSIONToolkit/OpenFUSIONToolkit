@@ -2100,14 +2100,16 @@ END SUBROUTINE test_no_pattern_rebuild
 ! Changing the package of an initialized solver: the ILU solver redoes its setup with the
 ! new package and frees the storage of the previous one (SuperLU factors and index copies,
 ! native factors), and the direct LU solver is reinitialized with the new package after
-! freeing the storage of the old one. Both solve exactly after each change and after a
-! delete (no storage is leaked; checked by running this case under valgrind)
+! freeing the storage of the old one, keeping the caller's additional right hand side
+! storage (sec_rhs, as allocated eg. by TokaMaker). Both solve exactly after each change
+! and after a delete (no storage is leaked; checked by running this case under valgrind)
 SUBROUTINE test_package_switch()
 TYPE(oft_native_matrix), POINTER :: A
 TYPE(oft_native_vector), POINTER :: u,g
 TYPE(oft_ilusolver) :: ilu
-TYPE(oft_lusolver) :: lu
-INTEGER(i4) :: k
+TYPE(oft_lusolver) :: lu,lu3
+REAL(r8), ALLOCATABLE :: rhs(:,:)
+INTEGER(i4) :: i,k
 CHARACTER(LEN=7), PARAMETER :: ilu_pkgs(4) = ['super  ','native ','super  ','native ']
 CHARACTER(LEN=6), PARAMETER :: lu_pkgs(3) = ['super ','lapack','super ']
 !---Banded (no fill outside the pattern): ILU(0) and ILUTP without dropping are exact
@@ -2141,6 +2143,34 @@ DO k=1,3
   CALL check('LU package switch to '//TRIM(lu_pkgs(k)),rel_resid(A,u%v,g%v)<1.d-13)
 END DO
 CALL lu%delete
+!---Three right hand sides, the second and third in storage allocated by the caller, which
+!   must survive the reinitialization for a package change
+ALLOCATE(rhs(40,2))
+DO k=1,2
+  DO i=1,40
+    rhs(i,k)=COS(0.3d0*REAL(i*(k+1),r8))
+  END DO
+END DO
+lu3%nrhs=3
+ALLOCATE(lu3%sec_rhs(40,2))
+lu3%A=>A
+DO k=1,3
+  lu3%package=lu_pkgs(k)
+  lu3%sec_rhs=rhs
+  u%v=0.d0
+  CALL lu3%apply(u,g)
+  CALL check('LU package switch to '//TRIM(lu_pkgs(k))//' (3 RHS): sec_rhs kept',ASSOCIATED(lu3%sec_rhs))
+  IF(.NOT.ASSOCIATED(lu3%sec_rhs))EXIT
+  CALL check('LU package switch to '//TRIM(lu_pkgs(k))//' (3 RHS): first',rel_resid(A,u%v,g%v)<1.d-13)
+  CALL check('LU package switch to '//TRIM(lu_pkgs(k))//' (3 RHS): second', &
+    rel_resid(A,lu3%sec_rhs(:,1),rhs(:,1))<1.d-13)
+  CALL check('LU package switch to '//TRIM(lu_pkgs(k))//' (3 RHS): third', &
+    rel_resid(A,lu3%sec_rhs(:,2),rhs(:,2))<1.d-13)
+END DO
+!---A delete requested by the caller frees the additional RHS storage (unchanged behavior)
+CALL lu3%delete
+CALL check('LU delete frees sec_rhs',.NOT.ASSOCIATED(lu3%sec_rhs))
+DEALLOCATE(rhs)
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_package_switch
 ! SuperLU ILUTP sub-solvers of block-Jacobi with 4 blocks, factored concurrently (one block

@@ -874,6 +874,7 @@ REAL(r4), CONTIGUOUS, POINTER, DIMENSION(:,:) :: dmat_r4
 INTEGER(i4), CONTIGUOUS, POINTER, DIMENSION(:) :: piv
 CLASS(oft_native_matrix), POINTER :: A_native
 CLASS(oft_matrix), POINTER :: A_tmp
+REAL(r8), POINTER, DIMENSION(:,:) :: rhs_tmp
 TYPE(oft_timer) :: mytimer
 TYPE(oft_graph) :: csr_graph
 TYPE(oft_graph) :: csc_graph
@@ -891,11 +892,15 @@ IF(self%initialized.AND.(self%single_prec.NEQV.self%factor_single))CALL oft_abor
   'Cannot change single_prec after solver initialization; delete and reinitialize solver', &
   'lusolver_apply',__FILE__)
 !---Package changed since initialization: free the storage of the old package (owned by
-!---the package that created it) and reinitialize
+!---the package that created it) and reinitialize. The matrix and the additional RHS
+!---storage belong to the caller and are kept (delete frees `sec_rhs`).
 IF(self%initialized.AND.(TRIM(self%package)/=TRIM(self%init_package)))THEN
   A_tmp=>self%A
+  rhs_tmp=>self%sec_rhs
+  NULLIFY(self%sec_rhs)
   CALL self%delete
   self%A=>A_tmp
+  self%sec_rhs=>rhs_tmp
 END IF
 !---Check for distributed solve
 IF(.NOT.self%initialized)THEN
@@ -915,9 +920,13 @@ END IF
 !---replaced matrix) requires the solver to be reinitialized with a rebuilt submatrix.
 IF(self%initialized.AND.ASSOCIATED(self%A_slice))THEN
   IF((self%refactor.AND.self%update_graph).OR.(.NOT.ASSOCIATED(self%A_slice%parent,A_native)))THEN
+    !---Keep the caller's matrix and additional RHS storage (see above)
     A_tmp=>self%A
+    rhs_tmp=>self%sec_rhs
+    NULLIFY(self%sec_rhs)
     CALL self%delete
     self%A=>A_tmp
+    self%sec_rhs=>rhs_tmp
   END IF
 END IF
 IF(.NOT.self%initialized)THEN
@@ -1036,6 +1045,8 @@ ELSE
   CALL g%get_local(vtmp)
 END IF
 IF(self%nrhs>1)THEN
+  IF(.NOT.ASSOCIATED(self%sec_rhs))CALL oft_abort('Additional RHS storage ("sec_rhs") not set', &
+    'lusolver_apply',__FILE__)
   nrhs=self%nrhs
   DO i=2,self%nrhs
     DO j=1,A_native%nr
