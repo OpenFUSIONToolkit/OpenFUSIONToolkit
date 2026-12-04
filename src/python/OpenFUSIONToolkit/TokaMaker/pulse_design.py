@@ -235,6 +235,31 @@ def fsa_psi_norm(n_surfaces=N_SURFACES, last_surface_factor=0.9999, psi_min=1.0e
     return np.linspace(np.sqrt(psi_min), np.sqrt(last_surface_factor), n_surfaces) ** 2
 
 
+# Inner surfaces tried, in order, when the outermost requested surface fails to trace.
+_TRACE_PSI_STEPS = (0.99, 0.98, 0.97)
+
+
+def _trace_outermost_surface(equil, psi_max=1.0):
+    r'''! Trace the surface at psi_max, stepping inward through _TRACE_PSI_STEPS until a trace
+        returns a non-empty contour.
+
+        Tracing at or very near the separatrix is unreliable for diverted equilibria (the
+        surface is singular at the X-point).
+
+        @param equil TokaMaker or TokaMaker_equilibrium object.
+        @param psi_max Outermost surface to try, in \f$\hat{\psi}\f$.
+        @result (n, 2) contour [R, Z], or None if no surface traced.
+    '''
+    for psi in (psi_max,) + tuple(p for p in _TRACE_PSI_STEPS if p < psi_max):
+        try:
+            lcfs = equil.trace_surf(psi)
+        except Exception:
+            lcfs = None
+        if lcfs is not None and len(lcfs) > 0:
+            return lcfs
+    return None
+
+
 def seed_from_equilibrium(equil, n_surfaces=N_SURFACES, last_surface_factor=0.9999):
     r'''! Seed record read straight off a solved TokaMaker equilibrium.
 
@@ -255,7 +280,12 @@ def seed_from_equilibrium(equil, n_surfaces=N_SURFACES, last_surface_factor=0.99
     psi_norm = np.linspace(0.0, 1.0, N_PSI)
     _, F, Fp, P, Pp = equil.get_profiles(psi=psi_norm)
     # The LCFS itself is singular when diverted; take the outermost traced surface.
-    lcfs = np.array(equil.trace_surf(float(fsa['psi_norm'][-1])), dtype=float)
+    psi_last = float(fsa['psi_norm'][-1])
+    lcfs = _trace_outermost_surface(equil, psi_last)
+    if lcfs is None:
+        raise ValueError(f'seed_from_equilibrium: no flux surface at or inside psi_N = {psi_last:.4g} '
+                         f'could be traced (tried {psi_last:.4g} and {_TRACE_PSI_STEPS}).')
+    lcfs = np.asarray(lcfs, dtype=float)
     R_centr = 0.5 * (lcfs[:, 0].max() + lcfs[:, 0].min())
     return {
         'R_centr': R_centr,
@@ -317,6 +347,10 @@ def resample_lcfs_by_angle(lcfs, n=50):
             blend of two shapes (limited and diverted, or two seeds) is an intermediate shape. Linear
             interpolation in angle keeps X-point corners sharp, where a spline would overshoot them.
             Requires the LCFS to be star-shaped about its center (each ray crosses it once).
+
+            @param lcfs Closed LCFS contour, (n_pts, 2) array of [R, Z] points.
+            @param n Number of poloidal angles to resample at.
+            @result (n, 2) array of [R, Z] at angles from -pi to pi about the geometric center.
     '''
     rz = np.asarray(lcfs, dtype=float)
     R_c = 0.5 * (rz[:, 0].max() + rz[:, 0].min())
@@ -373,6 +407,12 @@ class TokaMaker_TORAX:
 
         self._seeds = [seed_from_eqdsk(s, self._cocos) if isinstance(s, (str, os.PathLike))
                        else s for s in seeds]
+        # TORAX applies one geometry type to every time slice, so fail here rather than in
+        # fly() after the initial TORAX relax.
+        n_fsa_seeds = sum('fsa_profiles' in s['geometry'] for s in self._seeds)
+        if 0 < n_fsa_seeds < len(self._seeds):
+            raise ValueError(f'seeds mix gEQDSK files and seed_from_equilibrium records '
+                             f'({n_fsa_seeds} of {len(self._seeds)} are records); use one kind for all seeds.')
 
         self._current_loop = 0
 
@@ -473,6 +513,7 @@ class TokaMaker_TORAX:
         self._state['eta_prof']       = {}  # resistivity profile
         self._state['pp_prof_equil']  = {}  # seed p' (normalized)
         self._state['p_prof_equil']   = {}  # seed pressure (normalized)
+        self._state['jphi_prof_equil'] = {}  # seed <j_phi> [A/m^2] (loop-1 jphi blend reference)
         self._state['ffp_prof_tx']    = {}  # FF' from TORAX
         self._state['pp_prof_tx']     = {}  # p' from TORAX
         self._state['ffp_prof_tm']    = {}  # FF' from TM solve (FF, not FF')
@@ -481,6 +522,7 @@ class TokaMaker_TORAX:
         self._state['pp_prof_tm_prev']  = {}  # pp_prof_tm from the previous loop (blend reference)
         self._state['p_prof_tm_prev']   = {}  # p_prof_tm from the previous loop (p-space blend reference)
         self._state['j_tot_prev']       = {}  # j_tot (TORAX) from the previous loop (jphi blend reference)
+        self._state['ffp_ni_prof_prev'] = {}  # ffp_ni_prof (TORAX) from the previous loop (FF'_NI blend reference)
         self._state['p_prof_tm']      = {}  # pressure from TM solve
         self._state['p_prof_tx']      = {}  # pressure from TORAX
         self._state['f_prof_tm']      = {}  # F=RBphi from TM solve
@@ -563,6 +605,7 @@ class TokaMaker_TORAX:
         psi_axis = []
         psi_lcfs = []
         pres_prof = []
+        jphi_prof = []
 
         # Seed records are already TM-native (see seed_from_eqdsk for the gEQDSK sign flip),
         # so nothing here needs to know where a seed came from.
@@ -597,6 +640,10 @@ class TokaMaker_TORAX:
             pp_prof.append(np.interp(self._psi_N, g['psi_norm'], g['pprime']))
             q_prof.append(np.interp(self._psi_N, g['psi_norm'], g['qpsi']))
             pres_prof.append(np.interp(self._psi_N, g['psi_norm'], g['pres']))
+            # <j_phi> = <R> p' + <1/R> FF'/mu_0 (GS relation, TM-native signs), with <R> and
+            # 1/<1/R> taken as R_centr: only its shape is used, as the reference the loop-1
+            # jphi fallback ladder blends TORAX's j_tot toward.
+            jphi_prof.append(g['R_centr'] * pp_prof[-1] + ffp_prof[-1] / (mu_0 * g['R_centr']))
 
         self.lcfs = lcfs
 
@@ -637,6 +684,7 @@ class TokaMaker_TORAX:
             self._state['pp_prof_equil'][i]['y'] /= self._state['pp_prof_equil'][i]['y'][0]
             self._state['p_prof_equil'][i]['y'] /= self._state['p_prof_equil'][i]['y'][0]
             self._state['q_prof_equil'][i] = {'x': self._psi_N.copy(), 'y': interp_prof(q_prof, t), 'type': 'linterp'}
+            self._state['jphi_prof_equil'][i] = {'x': self._psi_N.copy(), 'y': interp_prof(jphi_prof, t), 'type': 'jphi-linterp'}
 
             self._state['eta_prof'][i]= {
                 'x': self._psi_N.copy(),
@@ -1926,6 +1974,10 @@ class TokaMaker_TORAX:
                 window shorter than the period averages a random phase). Returns `time` itself
                 outside that range, when it holds fewer than two crashes, or when the nearest
                 midpoint is more than one cycle away (before the first / after the last crash).
+
+                @param data_tree TORAX output DataTree from _run_torax.
+                @param time TokaMaker time (s).
+                @result TORAX time (s) to sample profiles at.
         '''
         if self._t_ave_toggle != 'sawtooth' or not np.any(self._flattop):
             return time
@@ -2604,14 +2656,19 @@ class TokaMaker_TORAX:
     def _write_eqdsks(self):
         r'''! Write one gEQDSK per TokaMaker timestep of the final loop (fly(save_eqdsks=True)).
 
-                Purely diagnostic; nothing reads these back. _state['equil'][i] holds the most
-                recent solve at each timestep, which is the final loop's.
+                Purely diagnostic; nothing reads these back. Only timesteps whose final-loop
+                solve was accepted are written: after a failed or rejected solve,
+                _state['equil'][i] holds an earlier loop's equilibrium or the rejected one.
         '''
         lp = max((k[0] for k in self._equil_fsa), default=self._current_loop)
         n_written = 0
+        skipped = []
         for i in range(len(self._tm_times)):
             equil = self._state['equil'].get(i)
             if equil is None:
+                continue
+            if (lp, i) not in self._equil_fsa:
+                skipped.append(i)
                 continue
             path = os.path.join(self._out_dir, f'{lp:03d}.{i:03d}.eqdsk')
             try:
@@ -2625,6 +2682,8 @@ class TokaMaker_TORAX:
             else:
                 n_written += 1
         self._log(f'save_eqdsks: wrote {n_written}/{len(self._tm_times)} gEQDSKs from loop {lp}.')
+        if skipped:
+            self._log(f'save_eqdsks: skipped t indices {skipped} (no accepted loop-{lp} solve).')
 
     def _test_tx_geometry(self, entry):
         r'''! Return whether TORAX accepts a geometry entry as ToraxConfig geometry.
@@ -2770,6 +2829,12 @@ class TokaMaker_TORAX:
 
                 @param data_tree TORAX output DataTree from _run_torax.
         '''
+        # Reset first: a loop that never reaches H-mode must not report an earlier loop's
+        # transition times or H-mode window.
+        self._lh_time = None
+        self._hl_time = None
+        self._state['confinement_mode'][:] = False
+
         mode = data_tree['model_state/pedestal'].confinement_mode
         tx_times = mode.coords['time'].values
         h_codes = [int(ConfinementMode.H_MODE), int(ConfinementMode.TRANSITIONING_TO_H_MODE)]
@@ -3014,6 +3079,14 @@ class TokaMaker_TORAX:
                     )
             except Exception as _e:
                 self._log(f'Warning: could not snapshot TORAX profiles at t_init for next relax: {_e}')
+
+            # Previous loop's TORAX current profiles: the references the jphi and FF'_NI
+            # fallback ladders in _run_tm blend, so they are kept before _tx_update
+            # overwrites them. Empty on the first loop (ffp_ni_prof holds empty placeholders
+            # until TORAX has run).
+            self._state['j_tot_prev'] = copy.deepcopy(self._state['j_tot'])
+            self._state['ffp_ni_prof_prev'] = {k: copy.deepcopy(prof) for k, prof in self._state['ffp_ni_prof'].items()
+                                               if len(prof['x']) > 0}
 
             v_loops = np.zeros(len(self._tm_times))
             for i, t in enumerate(self._tm_times):
@@ -3289,12 +3362,11 @@ class TokaMaker_TORAX:
             self._push_coil_bounds(self._global_bounds_dict())
 
         # Snapshot previous loop's TM-solved profiles before they are overwritten, so the
-        # convolution helpers can convolve toward the previous successful solution.
+        # convolution helpers can convolve toward the previous successful solution. (The
+        # previous loop's TORAX j_tot and FF'_NI are snapshotted in _run_tx.)
         self._state['ffp_prof_tm_prev']  = copy.deepcopy(self._state.get('ffp_prof_tm', {}))
         self._state['pp_prof_tm_prev']   = copy.deepcopy(self._state.get('pp_prof_tm', {}))
         self._state['p_prof_tm_prev']    = copy.deepcopy(self._state.get('p_prof_tm', {}))
-        self._state['ffp_ni_prof_prev']  = copy.deepcopy(self._state.get('ffp_ni_prof', {}))
-        self._state['j_tot_prev']        = copy.deepcopy(self._state.get('j_tot', {}))
         self._state['psi_grid_prev_tm'] = {}
 
         if (self._steady_state_mode
@@ -3324,10 +3396,6 @@ class TokaMaker_TORAX:
             self._log(f'  TM coil bounds [A-turns]{_rl}:')
             for cname, (lo, hi) in self._coil_bounds.items():
                 self._log(f'    {cname}: [{lo:.3g}, {hi:.3g}] A-turns')
-
-
-        if 0 in self._psi_warm_start and self._psi_warm_start[0] is not None:
-            self._tm.set_psi_dt(psi0=self._psi_warm_start[0], dt=1.0e10)
 
         # Progress bar counts actual GS attempts (subsampled loop 0 -> 13/13 not 13/25).
         _pbar_total = len(solve_idx_list)
@@ -3476,7 +3544,9 @@ class TokaMaker_TORAX:
                 # Eddy currents in the conducting structures: backward-Euler step from the last
                 # solved psi of this loop, J = -(psi - psi0) / (eta R dt). A failed solve stores
                 # None, so step back to the last good one (otherwise the previous step's psi0/dt
-                # would be reused against the wrong interval).
+                # would be reused against the wrong interval). With no good solve earlier in this
+                # loop (always the case at the first timestep) the time term is switched off with
+                # dt -> infinity; otherwise TokaMaker would keep the previous loop's last psi0/dt.
                 _j = prev_tm_idx
                 while _j is not None and self._state['psi_grid_prev_tm'].get(_j) is None:
                     _j = prev_solve_for[_j]
@@ -3485,6 +3555,8 @@ class TokaMaker_TORAX:
                         psi0=self._state['psi_grid_prev_tm'][_j],
                         dt=self._tm_times[i] - self._tm_times[_j],
                     )
+                else:
+                    self._tm.set_psi_dt(psi0=self._tm.get_psi(normalized=False), dt=1.0e10)
 
                 skip_coil_update = False
                 step_fail_msg = None  # set when TM GS succeeds but its geometry is unusable
@@ -3496,14 +3568,14 @@ class TokaMaker_TORAX:
                 jphi_prof_raw   = copy.deepcopy(self._state['j_tot'][i])
 
                 # Reference profiles to convolve the raw TORAX profiles toward. Prefer the
-                # previous loop's profile at this timestep; fall back to zeros (ffp_ni), this
-                # loop's jphi, or an analytic power-flux pressure shape (p) on loop 1.
+                # previous loop's profile at this timestep; on loop 1 fall back to zeros
+                # (ffp_ni) and the seed equilibrium's jphi, an independent smooth shape.
                 ffp_ni_prev = self._state['ffp_ni_prof_prev'].get(i)
                 jphi_prev   = self._state['j_tot_prev'].get(i)
                 p_prev      = self._state['p_prof_tm_prev'].get(i)
 
                 ffp_ni_ref = ffp_ni_prev if ffp_ni_prev is not None else {'x': self._psi_N.copy(), 'y': np.zeros_like(self._psi_N), 'type': 'linterp'}
-                jphi_ref   = jphi_prev   if jphi_prev   is not None else jphi_prof_raw
+                jphi_ref   = jphi_prev   if jphi_prev   is not None else self._state['jphi_prof_equil'][i]
 
                 # p' is convolved in pressure space rather than directly: p peaks on axis, so
                 # _convolve_prof's peak normalization pins the mix at TORAX's pax for every
@@ -3928,7 +4000,7 @@ class TokaMaker_TORAX:
         # is singular at the X-point), so fall through successive inner surfaces -- the same
         # robust helper the LCFS-evolution plot uses. Doing this here keeps lcfs_geo_tm dense
         # through the diverted phase (previously it went None, breaking the LCFS shape error).
-        lcfs_tm = _trace_lcfs_for_evolution_plot(self._state['equil'][i])
+        lcfs_tm = _trace_outermost_surface(self._state['equil'][i])
         self._state['lcfs_geo_tm'][i] = np.asarray(lcfs_tm) if lcfs_tm is not None else None
 
         try:
@@ -4417,9 +4489,8 @@ class TokaMaker_TORAX:
         # -- Flattop detection --
         Ip_arr = np.array(self._state['Ip'])
         Ip_max = np.max(Ip_arr)
-        # Flattop starts where Ip reaches its maximum; a looser threshold (e.g. 0.95) would
-        # start the flattop, and flattop averaging, while Ip is still ramping.
-        flattop_threshold = 0.999 * Ip_max
+        # Flattop spans the first to the last time Ip is within 1% of its maximum:.
+        flattop_threshold = 0.99 * Ip_max
         above = Ip_arr >= flattop_threshold
         if np.any(above):
             ft_start = self._tm_times[np.argmax(above)]
@@ -5432,7 +5503,11 @@ def _fmt_saved_artifact_link(path):
 
 
 def _fmt_duration(seconds):
-    r'''! Wall-clock duration as "Xm Y.Zs" (or "X.Ys" under a minute).'''
+    r'''! Wall-clock duration as "Xm Y.Zs" (or "X.Ys" under a minute).
+
+    @param seconds Duration (s), or None.
+    @result Formatted string ('--' for None).
+    '''
     if seconds is None:
         return '--'
     mins, secs = divmod(round(float(seconds), 1), 60)
@@ -5476,6 +5551,12 @@ def _plot_xpoint_markers(tt, ax, i, equil, ms=10):
 
     Targets come from _state, as they were handed to TokaMaker for this solve, so they only
     appear on steps where they were actually applied. Achieved X-points come from equil.
+
+    @param tt TokaMaker_TORAX object.
+    @param ax Matplotlib axes to draw on.
+    @param i Timestep index.
+    @param equil Solved TokaMaker equilibrium at timestep i, or None to skip achieved X-points.
+    @param ms Marker size.
     '''
     sad = tt._state.get('saddle_targets', {}).get(i)
     if sad is not None and len(sad) > 0:
@@ -5750,6 +5831,10 @@ def _tm_solve_stats(equil, fsa):
         against. Shape uses the outermost traced surface and the LCFS-extrema convention,
         matching TokaMaker `get_stats(geom_type='max')`, as @ref _contour_shape_stats does
         for the seed.
+
+        @param equil Solved TokaMaker equilibrium.
+        @param fsa Flux surface averages of equil, as handed to TORAX (get_fsa()).
+        @result Dict of Ip, pax, psi_lcfs, q0, q95, R_geo, a_geo, kappa, delta and topology.
     '''
     a_geo = float(fsa['R_max'][-1] - fsa['R_min'][-1]) / 2.0
     R_geo = float(fsa['R_max'][-1] + fsa['R_min'][-1]) / 2.0
@@ -6065,13 +6150,13 @@ def tm_diagnostic_plot(tt, i, t, level_attempts, solve_succeeded, save_path=None
     _raw_p_prof    = s.get('p_prof_tx',        {}).get(i)
 
     # jphi (prescribed-current) inputs: the raw TORAX j_total fed into the early levels,
-    # and the reference it is convolved toward (previous loop's j_total, or the raw j_total
-    # itself on loop 1 -- matching the jphi_ref fallback in the solve loop). The convolved
-    # jphi levels themselves are stored under attempt['ffp'] with type 'jphi-linterp'.
+    # and the reference it is convolved toward (previous loop's j_total, or the seed
+    # equilibrium's jphi on loop 1 -- matching the jphi_ref fallback in the solve loop). The
+    # convolved jphi levels themselves are stored under attempt['ffp'] with type 'jphi-linterp'.
     _jphi_raw_prof = s.get('j_tot', {}).get(i)
     _jphi_ref_prof = s.get('j_tot_prev', {}).get(i)
     if _jphi_ref_prof is None:
-        _jphi_ref_prof = _jphi_raw_prof
+        _jphi_ref_prof = s.get('jphi_prof_equil', {}).get(i)
 
     # Which profile family actually fed TokaMaker on the succeeded solve: jphi-convolution
     # levels carry type 'jphi-linterp' on their 'ffp' entry; FF'/p' levels carry 'linterp'.
@@ -6169,8 +6254,8 @@ def tm_diagnostic_plot(tt, i, t, level_attempts, solve_succeeded, save_path=None
         ax_jphi_in.plot(_jphi_raw_prof['x'], np.asarray(_jphi_raw_prof['y'], dtype=float) / 1e6,
                         'k-', lw=2, label=r'$j_\phi$ TORAX raw (loop %d)' % tt._current_loop)
     if _jphi_ref_prof is not None:
-        _ref_is_self = (s.get('j_tot_prev', {}).get(i) is None)
-        _ref_lbl = (r'$j_\phi$ ref (= raw, loop 1)' if _ref_is_self
+        _ref_is_seed = (s.get('j_tot_prev', {}).get(i) is None)
+        _ref_lbl = (r'$j_\phi$ ref (seed)' if _ref_is_seed
                     else r'$j_\phi$ ref (loop %d)' % (tt._current_loop - 1))
         ax_jphi_in.plot(_jphi_ref_prof['x'], np.asarray(_jphi_ref_prof['y'], dtype=float) / 1e6,
                         color='tab:purple', lw=1.8, ls='-.', alpha=0.85, label=_ref_lbl)
@@ -7923,21 +8008,6 @@ def plot_coil_current_tunnel(tt, save_path=None, display=True, margin_frac=0.1):
 
 # -- LCFS evolution plot -------------------------------------------------------
 
-_LCFS_EVO_PSI_TRY = (1.0, 0.99, 0.98, 0.97)
-
-
-def _trace_lcfs_for_evolution_plot(equil):
-    r'''! Try successive normalized psi surfaces until tracing returns a non-empty contour.'''
-    for psi in _LCFS_EVO_PSI_TRY:
-        try:
-            lcfs = equil.trace_surf(psi)
-        except Exception:
-            lcfs = None
-        if lcfs is not None and len(lcfs) > 0:
-            return lcfs
-    return None
-
-
 def plot_lcfs_evolution(tt, save_path=None, display=True, one_plot=False):
     r'''! Plot time evolution of the last closed flux surface for each phase.
 
@@ -8008,10 +8078,10 @@ def plot_lcfs_evolution(tt, save_path=None, display=True, one_plot=False):
                 equil = equil_data.get(i)
                 if equil is None:
                     continue
-                lcfs = _trace_lcfs_for_evolution_plot(equil)
+                lcfs = _trace_outermost_surface(equil)
                 if lcfs is None or len(lcfs) == 0:
                     if getattr(tt, '_output_mode', None) == 'debug' and hasattr(tt, '_print'):
-                        psi_str = ', '.join(str(p) for p in _LCFS_EVO_PSI_TRY)
+                        psi_str = ', '.join(str(p) for p in (1.0,) + _TRACE_PSI_STEPS)
                         tt._print(
                             f'  LCFS evolution: no contour traced at time index {i} '
                             f'(t={times[i]:.4g} s, tried psi_N={psi_str})'

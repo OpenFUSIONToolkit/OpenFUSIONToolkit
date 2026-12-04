@@ -210,6 +210,20 @@ def _run_tokamaker_torax(
             truncate_eq=False,
         )
 
+        # Record the geometry model of every config handed to TORAX (relaxes and coupling
+        # loops), so the test asserts on what fly() actually ran.
+        import torax
+        torax_geometry_types = []
+        run_torax = tt._run_torax
+
+        def _recording_run_torax(config):
+            if not isinstance(config, torax.ToraxConfig):
+                config = torax.ToraxConfig.from_dict(config)
+            torax_geometry_types.append(config.geometry.model_name)
+            return run_torax(config)
+
+        tt._run_torax = _recording_run_torax
+
         tt.set_TORAX_grid(grid_type="n_rho", grid=51)
 
         n_sample = 100
@@ -265,11 +279,7 @@ def _run_tokamaker_torax(
     times = np.asarray(tt._tm_times)
     out: Dict[str, Any] = {}
     out.update(seed_metrics)
-    # Resolved through the same helper fly() uses, so this asserts on the geometry
-    # type TORAX was actually handed, not on how the seeds were built.
-    out["torax_geometry_type"] = str(
-        tt._tx_geometry({0.0: seeds[0]["geometry"]})["model_name"]
-    )
+    out["torax_geometry_types"] = sorted(set(torax_geometry_types))
     out["Ip_flattop_MA"] = float(Ip_flattop / 1.0e6)
     out["t_final_s"] = float(t_final)
     out["tx_dt_s"] = float(tx_dt)
@@ -320,9 +330,9 @@ def test_tokamaker_torax() -> None:
     assert isinstance(result, dict)
     assert "Ip_flattop_MA" in result
     assert "t_final_s" in result
-    # Guards the FSA geometry path: seeds built by seed_from_equilibrium must reach
-    # TORAX as the 'tokamaker' geometry, not as re-contoured gEQDSKs.
-    assert result["torax_geometry_type"] == "tokamaker"
+    # Guards the FSA geometry path: every TORAX run fly() made (seed relax and coupling
+    # loops) must get the 'tokamaker' geometry, not re-contoured gEQDSKs.
+    assert result["torax_geometry_types"] == ["tokamaker"]
 
 
 def test_save_state_json(tmp_path) -> None:
