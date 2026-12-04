@@ -1792,9 +1792,12 @@ IF(full_local)THEN
     caller,__FILE__)
   mat_vals=>A_native%Mfull
 ELSE
-  IF((.NOT.A_native%force_local).AND.(INT(A_native%nr,i8)/=A_native%nrg))CALL oft_abort( &
-    'Matrix is distributed across processes; use this solver inside a "block_jacobi" '// &
-    'or "add_schwarz" preconditioner',caller,__FILE__)
+  !---Only checked when the global size is set (`nrg` is 0 for matrices built without it)
+  IF((.NOT.A_native%force_local).AND.(oft_env%nprocs>1).AND.(A_native%nrg>0))THEN
+    IF(INT(A_native%nr,i8)/=A_native%nrg)CALL oft_abort( &
+      'Matrix is distributed across processes; use this solver inside a "block_jacobi" '// &
+      'or "add_schwarz" preconditioner',caller,__FILE__)
+  END IF
   mat_vals=>A_native%M
 END IF
 END SUBROUTINE lu_get_values
