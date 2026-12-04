@@ -239,7 +239,7 @@ def test_core_effect_record_against_direct_steady_states(ret):
     assert rec["computed"] and rec["basis"]["corr_return"] == ret
     # direct: the two steady states on the same geometry
     rf = CurrentState.uniform_faces(cfg.n_cells)
-    shapes = CM.correction_shapes(lag, cfg, IP0)
+    shapes = CM.correction_shapes(lag, cfg, IP0, amps)      # the shapes of these amplitudes (default inner side)
     p1 = CM.build_solver(lag, lag["jbs"] + sum(a * g for a, g in zip(amps, shapes)), IP0)
     p0 = CM.build_solver(lag, lag["jbs"], IP0)
     pr1, pr0 = p1.profiles(p1.steady_state(rf)), p0.profiles(p0.steady_state(rf))
