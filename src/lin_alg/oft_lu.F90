@@ -377,8 +377,9 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_ilusolver
   !> Diagonal shift ("native" only): factor \f$ A + \alpha \mathrm{diag}(A) \f$ instead of \f$ A \f$
   REAL(r8) :: diag_shift = 0.d0
   !> Use the level-scheduled (OpenMP threaded) solve ("native" only; the factorization
-  !! is serial). Results are bitwise identical either way, in double and in single
-  !! precision; the threaded solve is only
+  !! is serial). Results are the same either way up to rounding (eg. from fused
+  !! multiply-add contraction), in double and in single precision, with the same
+  !! operations in the same order for each row; the threaded solve is only
   !! used when called outside of a parallel region and when the level structure of the
   !! matrix makes it worthwhile (see @ref oft_native_kernels_base::native_ilu_sched_build
   !! "native_ilu_sched_build"). Disabling takes effect at the next application;

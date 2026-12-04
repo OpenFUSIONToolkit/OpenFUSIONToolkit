@@ -32,8 +32,11 @@
 ! native_ilu_sched_active is false (single thread, already inside an active parallel
 ! region, or a schedule that is not expected to pay off), it runs serially and may
 ! be called from inside a parallel region. With it, it opens one parallel region and
-! processes the rows of each level concurrently, with exactly the per-row arithmetic
-! of the serial path, so results are bitwise identical for any number of threads.
+! processes the rows of each level concurrently, with the same operations in the same
+! order for each row as the serial path, so results are the same up to rounding (eg.
+! from fused multiply-add contraction, which the compiler may apply differently to the
+! two loops) for any number of threads. Repeated threaded solves with the same number
+! of threads give identical results (rows of a level are independent).
 ! The threaded solve reads a copy of the factors reordered to follow the schedules
 ! (nk_ilu0_sched_values).
 !---------------------------------------------------------------------------------
@@ -164,9 +167,10 @@ END SUBROUTINE k_ilu0_factor
 !! "native_ilu_sched_active" for when they are used), the rows of each level of the
 !! forward and backward schedules are processed concurrently in one parallel region,
 !! reading the factors from `sfac` (the copy of `fac` reordered by
-!! @ref k_ilu0_sched_values). Each row is computed exactly as in the serial path, with
-!! its entries in the same order, from finished values, so the result is bitwise
-!! identical for any number of threads.
+!! @ref k_ilu0_sched_values). Each row is computed from finished values with the same
+!! operations as in the serial path, with its entries in the same order, so the result
+!! is the same up to rounding (eg. from fused multiply-add contraction, which the
+!! compiler may apply differently to the two loops) for any number of threads.
 !!
 !! @note Without `sched` the kernel is serial (no OpenMP directives), so it may be
 !! called from inside a parallel region (see @ref k_ilu0_factor).
