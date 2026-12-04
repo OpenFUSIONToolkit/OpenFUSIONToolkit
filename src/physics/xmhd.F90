@@ -5160,6 +5160,7 @@ real(r8) :: ndens
 TYPE(xdmf_plot_file) :: xdmf
 LOGICAL :: rst,first
 character(LEN=XMHD_RST_LEN) :: rst_char
+TYPE(hdf5_file) :: rst_fh
 CHARACTER(LEN=OFT_PATH_SLEN) :: file_tmp,file_prev
 !---Input variables
 real(r8) :: lin_tol,nl_tol,dt_run
@@ -5207,7 +5208,11 @@ WRITE(rst_char,100)rst_cur
 READ(rst_char,100,IOSTAT=io_stat)rst_tmp
 IF((io_stat/=0).OR.(rst_tmp/=rst_cur))CALL oft_abort("Step count exceeds format width", "xmhd_plot", __FILE__)
 file_tmp='xMHD_'//rst_char//'.rst'
-IF(oft_file_exist(file_tmp))linear=hdf5_field_exist(file_tmp,'U0_Bc')
+CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,parallel=.TRUE.,success=rst,wait=.FALSE.)
+IF(rst)THEN
+  linear=hdf5_field_exist(file_tmp,'U0_Bc',handle=rst_fh)
+  CALL hdf5_close_file(rst_fh)
+END IF
 !---Find first file to be processed
 IF(TRIM(file_list)=="none")THEN
   rst_cur=rst_start
@@ -5222,10 +5227,12 @@ ELSE
   CLOSE(io_unit)
 END IF
 !---Check for optional fields
-IF(oft_file_exist(file_tmp))THEN
-  xmhd_two_temp=hdf5_field_exist(file_tmp,'U_Te')
-  IF(hdf5_field_exist(file_tmp,'U_n2'))d2_dens=1.d0
-  IF(hdf5_field_exist(file_tmp,'U_j2'))eta_hyper=1.d0
+CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,parallel=.TRUE.,success=rst)
+IF(rst)THEN
+  xmhd_two_temp=hdf5_field_exist(file_tmp,'U_Te',handle=rst_fh)
+  IF(hdf5_field_exist(file_tmp,'U_n2',handle=rst_fh))d2_dens=1.d0
+  IF(hdf5_field_exist(file_tmp,'U_j2',handle=rst_fh))eta_hyper=1.d0
+  CALL hdf5_close_file(rst_fh)
 ELSE
   CALL oft_abort("First restart file cannot be found or is inaccessible",'xmhd_plot',__FILE__)
 END IF
@@ -5394,12 +5401,12 @@ ELSE
   IF((io_stat/=0).OR.(rst_tmp/=rst_cur))CALL oft_abort("Step count exceeds format width", "xmhd_plot", __FILE__)
   file_tmp='xMHD_'//rst_char//'.rst'
 END IF
-rst=oft_file_exist(TRIM(file_tmp))
-CALL oft_mpi_barrier(ierr)
+CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,parallel=.TRUE.,success=rst)
 IF(.NOT.rst)THEN
   CALL oft_abort('Restart file does not exist.','xmhd_plot',__FILE__)
 ELSE
-  CALL oft_xmhd_rst_load(u, file_tmp, 'U', t=t)
+  CALL oft_xmhd_rst_load(u, file_tmp, 'U', t=t, handle=rst_fh)
+  CALL hdf5_close_file(rst_fh)
 END IF
 !---Initialize time sampling
 IF(t0<t.AND.dt>0.d0)CALL oft_abort('Requested start time is not in *.rst range', &
@@ -5437,20 +5444,21 @@ DO
     IF((io_stat/=0).OR.(rst_tmp/=rst_cur))CALL oft_abort("Step count exceeds format width", "xmhd_plot", __FILE__)
     file_tmp='xMHD_'//rst_char//'.rst'
   END IF
-  rst=oft_file_exist(TRIM(file_tmp))
-  CALL oft_mpi_barrier(ierr)
+  CALL hdf5_open_file(rst_fh,file_tmp,readonly=.TRUE.,parallel=.TRUE.,success=rst)
   IF(.NOT.rst)THEN
     CALL oft_abort('Restart file does not exist.','xmhd_plot',__FILE__)
   ELSE
-    CALL hdf5_read(t,file_tmp,'t')
+    CALL hdf5_read(t,file_tmp,'t',handle=rst_fh)
   END IF
   IF(dt<0.d0)td=t
   first=.FALSE.
+  !---Load fields while file is open, if needed for the next sample point
+  IF(td>=tp.AND.td<=t)CALL oft_xmhd_rst_load(u, file_tmp, 'U', handle=rst_fh)
+  CALL hdf5_close_file(rst_fh)
 !------------------------------------------------------------------------------
 ! Check if next sample point is in current time interval
 !------------------------------------------------------------------------------
   IF(td>=tp.AND.td<=t)THEN
-    CALL oft_xmhd_rst_load(u, file_tmp, 'U')
     IF(u_ip/=ip)THEN
       CALL oft_xmhd_rst_load(up, file_prev, 'U')
     END IF

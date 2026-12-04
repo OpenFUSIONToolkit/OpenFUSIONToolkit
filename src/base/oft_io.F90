@@ -84,8 +84,9 @@ end type hdf5_rst
 !! open the handle, make the same sequence of calls using it, and close it. In this mode
 !! non-distributed data is written by rank 0 only, and read by rank 0 and broadcast to all
 !! other ranks. When built with parallel HDF5 the file is opened on all ranks with the MPI-IO
-!! driver; otherwise it is only opened on rank 0 (distributed data is then written/read by
-!! each rank in turn, as without a handle).
+!! driver. Otherwise the file is only ever opened on rank 0 and distributed data is sent to
+!! (or from) rank 0 over MPI, so other ranks never access the file (and never need to see a
+!! file just created on another node).
 !------------------------------------------------------------------------------
 type :: hdf5_file
   integer(HID_T) :: id = -1 !< HDF5 file identifier (only valid if `has_id`)
@@ -155,7 +156,9 @@ integer(i4), private :: hdf5_lib_count=0 !< Reference count for HDF5 Fortran int
 !---Internal helpers
 PRIVATE hdf5_bcast_l, hdf5_bcast_i4, hdf5_bcast_i8, hdf5_bcast_r8, hdf5_bcast_chars, &
   hdf5_handle_begin, hdf5_handle_end, hdf5_remove_existing, hdf5_path_exists, hdf5_dset_sizes, &
-  hdf5_write_rst_fh, hdf5_read_rst_fh, hdf5_rst_dset_open
+  hdf5_write_rst_fh, hdf5_read_rst_fh, hdf5_rst_dset_open, hdf5_slab_rw, hdf5_chunk_send_hdr, &
+  hdf5_chunk_recv_hdr, hdf5_chunk_send_data, hdf5_chunk_recv_data
+integer(i4), private, parameter :: hdf5_chunk_tag=7140 !< MPI tag for serial HDF5 chunk transfers
 #ifdef HAVE_PHDF5
 PRIVATE hdf5_mpio_fapl
 #endif
@@ -781,7 +784,7 @@ end function hdf5_path_exists
 !! \ref oft_io::hdf5_close_file are collective over `oft_env%comm`. See
 !! \ref oft_io::hdf5_file for details.
 !------------------------------------------------------------------------------
-subroutine hdf5_open_file(handle,filename,create,readonly,parallel,persistent_space_tracking,success)
+subroutine hdf5_open_file(handle,filename,create,readonly,parallel,persistent_space_tracking,success,wait)
 type(hdf5_file), intent(inout) :: handle !< File handle
 character(LEN=*), intent(in) :: filename !< Name of file
 logical, optional, intent(in) :: create !< Create a new file, replacing any existing file (default: `.FALSE.`)
@@ -789,7 +792,10 @@ logical, optional, intent(in) :: readonly !< Open existing file read-only (defau
 logical, optional, intent(in) :: parallel !< Open file collectively on all ranks (default: `.FALSE.`)
 logical, optional, intent(in) :: persistent_space_tracking !< Track free space in new file (default: `.FALSE.`)
 logical, optional, intent(out) :: success !< File opened successfully? (abort on failure if not present)
-integer :: i,error,ierr
+!> Wait up to `OFT_HDF5_WAIT` seconds for an existing file to become visible (parallel only,
+!! default: `.TRUE.`). Use `.FALSE.` when the file may legitimately be absent.
+logical, optional, intent(in) :: wait
+integer :: i,nwait,error,ierr
 integer(i4), parameter :: zero=0,one=1
 integer(HID_T) :: fapl_id,fcpl_id
 integer(HSIZE_T) :: zero_size = 0
@@ -818,17 +824,22 @@ handle%has_id=handle%mpio.OR.hdf5_is_root(handle)
 handle%id=-1
 IF(do_create.AND.oft_debug_print(1).AND.hdf5_is_root(handle))WRITE(*,'(3A)')oft_indent, &
   'Creating HDF5 output file: ',TRIM(filename)
-!---Wait for existing file to be available (parallel only, checked on root)
+!---Wait for existing file to become visible (it may have been created on another node)
+!---on each rank that will open it: all ranks with MPI-IO, otherwise only rank 0
 ok=.TRUE.
 IF(do_parallel.AND.(.NOT.do_create))THEN
-  IF(hdf5_is_root(handle))THEN
-    DO i=1,OFT_HDF5_WAIT
+  nwait=OFT_HDF5_WAIT
+  IF(PRESENT(wait))THEN
+    IF(.NOT.wait)nwait=1
+  END IF
+  IF(handle%has_id)THEN
+    DO i=1,nwait
       ok=oft_file_exist(filename)
-      IF(ok)EXIT
+      IF(ok.OR.(i==nwait))EXIT
       error=oft_sleep(1)
     END DO
   END IF
-  CALL hdf5_bcast_l(ok)
+  ok=oft_mpi_and(ok)
 END IF
 !---Open/create file
 IF(ok.AND.handle%has_id)THEN
@@ -1483,8 +1494,10 @@ integer(HSSIZE_T), DIMENSION(1) :: offset
 #ifdef HAVE_PHDF5
 integer(HID_T) :: plist_id
 #else
-integer(i4) :: i
-integer(HID_T) :: file_id
+integer(i4) :: i,chunk_count
+integer(i8) :: chunk_offset
+real(r8), allocatable, dimension(:) :: chunk
+logical :: ok
 #endif
 IF(fh%readonly)CALL oft_abort('File opened read-only: '//TRIM(fh%filename),'hdf5_write_rst',__FILE__)
 IF((.NOT.rst_info%full).AND.(.NOT.fh%parallel).AND.(oft_env%nprocs>1))CALL oft_abort( &
@@ -1529,44 +1542,35 @@ ELSE
   call h5dclose_f(dset_id, error)
   call h5pclose_f(plist_id, error)
 #else
-  !---Create dataset and release file (root only)
-  IF(fh%has_id)THEN
+#ifdef HAVE_MPI
+  !---Serial HDF5: only rank 0 accesses the file (other ranks may not see it yet if it
+  !---was just created). Each rank's chunk is sent to rank 0, which writes it.
+  IF(hdf5_is_root(fh))THEN
     CALL h5screate_simple_f(one, dims, filespace, error)
     CALL h5dcreate_f(fh%id, "/"//TRIM(path), H5T_NATIVE_DOUBLE, filespace, dset_id, error)
     CALL h5sclose_f(filespace, error)
+    ok=hdf5_slab_rw(dset_id,rst_info%offset,rst_info%count,rst_info%data,.TRUE.)
+    DO i=1,oft_env%nprocs-1
+      CALL hdf5_chunk_recv_hdr(i,chunk_offset,chunk_count)
+      IF(chunk_count>0)THEN
+        IF(ALLOCATED(chunk))THEN
+          IF(SIZE(chunk)<chunk_count)DEALLOCATE(chunk)
+        END IF
+        IF(.NOT.ALLOCATED(chunk))ALLOCATE(chunk(chunk_count))
+        CALL hdf5_chunk_recv_data(i,chunk,chunk_count)
+        ok=hdf5_slab_rw(dset_id,chunk_offset,chunk_count,chunk,.TRUE.).AND.ok
+      END IF
+    END DO
+    IF(ALLOCATED(chunk))DEALLOCATE(chunk)
     call h5dclose_f(dset_id, error)
-    call h5fclose_f(fh%id, error)
+    IF(.NOT.ok)CALL oft_abort('Error writing dataset "'//TRIM(path)//'"','hdf5_write_rst',__FILE__)
+  ELSE
+    CALL hdf5_chunk_send_hdr(rst_info%offset,rst_info%count)
+    IF(rst_info%count>0)CALL hdf5_chunk_send_data(0,rst_info%data,rst_info%count)
   END IF
-  !---Loop over processors outputing chunks
-  CALL hdf5_lib_init
-  do i=1,oft_env%nprocs
-    CALL oft_mpi_barrier(error)
-    if(oft_env%rank+1==i)then
-      !---Open file and dataset
-      CALL h5fopen_f(TRIM(fh%filename), H5F_ACC_RDWR_F, file_id, error)
-      IF(error/=0)CALL oft_abort('Error opening file', 'hdf5_write_rst', __FILE__)
-      CALL h5dopen_f(file_id, "/"//TRIM(path), dset_id, error)
-      !---Define local chunk
-      CALL h5screate_simple_f(one, count, memspace, error)
-      CALL h5dget_space_f(dset_id, filespace, error)
-      CALL h5sselect_hyperslab_f(filespace, H5S_SELECT_SET_F, offset, count, error)
-      !---Write data to file
-      CALL h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, rst_info%data, count, error, &
-        file_space_id=filespace, mem_space_id=memspace)
-      !---Close file and HDF5 internal repesentations
-      CALL h5sclose_f(filespace, error)
-      CALL h5sclose_f(memspace, error)
-      CALL h5dclose_f(dset_id, error)
-      CALL h5fclose_f(file_id, error)
-    end if
-  end do
-  CALL oft_mpi_barrier(error)
-  CALL hdf5_lib_finalize
-  !---Reopen file on root
-  IF(fh%has_id)THEN
-    CALL h5fopen_f(TRIM(fh%filename), H5F_ACC_RDWR_F, fh%id, error)
-    IF(error/=0)CALL oft_abort('Error reopening file', 'hdf5_write_rst', __FILE__)
-  END IF
+#else
+  CALL oft_abort("Requested distributed write without MPI","hdf5_write_rst",__FILE__)
+#endif
 #endif
 END IF
 end subroutine hdf5_write_rst_fh
@@ -1938,8 +1942,9 @@ character(LEN=40) :: err_msg
 #ifdef HAVE_PHDF5
 integer(HID_T) :: plist_id
 #else
-integer(i4) :: i
-integer(HID_T) :: file_id
+integer(i4) :: i,chunk_count
+integer(i8) :: chunk_offset
+real(r8), allocatable, dimension(:) :: chunk
 #endif
 IF((.NOT.rst_info%full).AND.(.NOT.fh%parallel).AND.(oft_env%nprocs>1))CALL oft_abort( &
   'Distributed read requires a parallel file handle','hdf5_read_rst',__FILE__)
@@ -1983,44 +1988,36 @@ ELSE
     call h5dclose_f(dset_id, error)
   END IF
 #else
-  !---Release file (root only)
-  IF(fh%has_id)call h5fclose_f(fh%id, error)
-  !---Loop over processors reading chunks
-  CALL hdf5_lib_init
-  do i=1,oft_env%nprocs
-    if(oft_env%rank+1==i)then
-      CALL h5fopen_f(TRIM(fh%filename), H5F_ACC_RDONLY_F, file_id, error)
-      ok=(error==0)
-      IF(ok)THEN
-        ok=hdf5_rst_dset_open(file_id,path,rst_info%dim,dset_id,err_msg)
-        IF(ok)THEN
-          CALL h5screate_simple_f(one, count, memspace, error)
-          CALL h5dget_space_f(dset_id, filespace, error)
-          CALL h5sselect_hyperslab_f(filespace, H5S_SELECT_SET_F, offset, count, error)
-          CALL h5dread_f(dset_id, H5T_NATIVE_DOUBLE, rst_info%data, count, error, &
-            file_space_id=filespace, mem_space_id=memspace)
-          ok=(error==0)
-          CALL h5sclose_f(filespace, error)
-          CALL h5sclose_f(memspace, error)
-          call h5dclose_f(dset_id, error)
+#ifdef HAVE_MPI
+  !---Serial HDF5: only rank 0 accesses the file. Rank 0 reads each rank's chunk and sends it.
+  IF(hdf5_is_root(fh))ok=hdf5_rst_dset_open(fh%id,path,rst_info%dim,dset_id,err_msg)
+  CALL hdf5_bcast_l(ok)
+  IF(ok)THEN
+    IF(hdf5_is_root(fh))THEN
+      ok=hdf5_slab_rw(dset_id,rst_info%offset,rst_info%count,rst_info%data,.FALSE.)
+      DO i=1,oft_env%nprocs-1
+        CALL hdf5_chunk_recv_hdr(i,chunk_offset,chunk_count)
+        IF(chunk_count>0)THEN
+          IF(ALLOCATED(chunk))THEN
+            IF(SIZE(chunk)<chunk_count)DEALLOCATE(chunk)
+          END IF
+          IF(.NOT.ALLOCATED(chunk))ALLOCATE(chunk(chunk_count))
+          ok=hdf5_slab_rw(dset_id,chunk_offset,chunk_count,chunk,.FALSE.).AND.ok
+          CALL hdf5_chunk_send_data(i,chunk,chunk_count) ! Always send so receiver does not hang
         END IF
-        call h5fclose_f(file_id, error)
-      ELSE
-        err_msg='Error opening file'
-      END IF
-    end if
-    CALL oft_mpi_barrier(error)
-  end do
-  CALL hdf5_lib_finalize
-  !---Reopen file on root
-  IF(fh%has_id)THEN
-    IF(fh%readonly)THEN
-      CALL h5fopen_f(TRIM(fh%filename), H5F_ACC_RDONLY_F, fh%id, error)
+      END DO
+      IF(ALLOCATED(chunk))DEALLOCATE(chunk)
+      call h5dclose_f(dset_id, error)
     ELSE
-      CALL h5fopen_f(TRIM(fh%filename), H5F_ACC_RDWR_F, fh%id, error)
+      CALL hdf5_chunk_send_hdr(rst_info%offset,rst_info%count)
+      IF(rst_info%count>0)CALL hdf5_chunk_recv_data(0,rst_info%data,rst_info%count)
     END IF
-    IF(error/=0)CALL oft_abort('Error reopening file', 'hdf5_read_rst', __FILE__)
+    CALL hdf5_bcast_l(ok)
   END IF
+#else
+  ok=.FALSE.
+  err_msg='Distributed read without MPI'
+#endif
 #endif
   ok=oft_mpi_and(ok)
 END IF
@@ -2062,6 +2059,99 @@ ELSE IF(space_count/=dim)THEN
 END IF
 IF(.NOT.ok)CALL h5dclose_f(dset_id, error)
 end function hdf5_rst_dset_open
+!------------------------------------------------------------------------------
+!> Write or read a contiguous chunk of a 1D dataset (independent I/O)
+!!
+!! @result Was the operation successful?
+!------------------------------------------------------------------------------
+function hdf5_slab_rw(dset_id,offset,count,data,write) result(ok)
+integer(HID_T), intent(in) :: dset_id !< Open dataset
+integer(i8), intent(in) :: offset !< Offset of chunk in dataset
+integer(i4), intent(in) :: count !< Size of chunk
+real(r8), intent(inout) :: data(:) !< Chunk data (at least `count` values)
+logical, intent(in) :: write !< Write (`.TRUE.`) or read (`.FALSE.`)?
+logical :: ok
+integer(i4) :: error
+integer(i4), parameter :: one=1
+integer(HID_T) :: filespace,memspace
+integer(HSIZE_T), DIMENSION(1) :: cnt
+integer(HSSIZE_T), DIMENSION(1) :: off
+ok=.TRUE.
+IF(count<=0)RETURN
+cnt=count
+off=offset
+CALL h5screate_simple_f(one, cnt, memspace, error)
+CALL h5dget_space_f(dset_id, filespace, error)
+CALL h5sselect_hyperslab_f(filespace, H5S_SELECT_SET_F, off, cnt, error)
+IF(write)THEN
+  CALL h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, data, cnt, error, &
+    file_space_id=filespace, mem_space_id=memspace)
+ELSE
+  CALL h5dread_f(dset_id, H5T_NATIVE_DOUBLE, data, cnt, error, &
+    file_space_id=filespace, mem_space_id=memspace)
+END IF
+ok=(error==0)
+CALL h5sclose_f(filespace, error)
+CALL h5sclose_f(memspace, error)
+end function hdf5_slab_rw
+!------------------------------------------------------------------------------
+!> Send location of local chunk of a distributed dataset to rank 0
+!------------------------------------------------------------------------------
+subroutine hdf5_chunk_send_hdr(offset,count)
+integer(i8), intent(in) :: offset !< Offset of chunk in dataset
+integer(i4), intent(in) :: count !< Size of chunk
+#ifdef HAVE_MPI
+integer(i4) :: ierr
+integer(i8) :: hdr(2)
+hdr=[offset,INT(count,8)]
+CALL MPI_Send(hdr,2,OFT_MPI_I8,0,hdf5_chunk_tag,oft_env%comm,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_Send','hdf5_chunk_send_hdr',__FILE__)
+#endif
+end subroutine hdf5_chunk_send_hdr
+!------------------------------------------------------------------------------
+!> Receive location of chunk of a distributed dataset from rank `src` (on rank 0)
+!------------------------------------------------------------------------------
+subroutine hdf5_chunk_recv_hdr(src,offset,count)
+integer(i4), intent(in) :: src !< Source rank
+integer(i8), intent(out) :: offset !< Offset of chunk in dataset
+integer(i4), intent(out) :: count !< Size of chunk
+integer(i8) :: hdr(2)
+#ifdef HAVE_MPI
+integer(i4) :: ierr
+CALL MPI_Recv(hdr,2,OFT_MPI_I8,src,hdf5_chunk_tag,oft_env%comm,MPI_STATUS_IGNORE,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_Recv','hdf5_chunk_recv_hdr',__FILE__)
+#else
+hdr=0
+#endif
+offset=hdr(1)
+count=INT(hdr(2),4)
+end subroutine hdf5_chunk_recv_hdr
+!------------------------------------------------------------------------------
+!> Send chunk of a distributed dataset to rank `dest`
+!------------------------------------------------------------------------------
+subroutine hdf5_chunk_send_data(dest,data,count)
+integer(i4), intent(in) :: dest !< Destination rank
+real(r8), intent(in) :: data(:) !< Chunk data (at least `count` values)
+integer(i4), intent(in) :: count !< Size of chunk
+#ifdef HAVE_MPI
+integer(i4) :: ierr
+CALL MPI_Send(data,count,OFT_MPI_R8,dest,hdf5_chunk_tag+1,oft_env%comm,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_Send','hdf5_chunk_send_data',__FILE__)
+#endif
+end subroutine hdf5_chunk_send_data
+!------------------------------------------------------------------------------
+!> Receive chunk of a distributed dataset from rank `src`
+!------------------------------------------------------------------------------
+subroutine hdf5_chunk_recv_data(src,data,count)
+integer(i4), intent(in) :: src !< Source rank
+real(r8), intent(inout) :: data(:) !< Chunk data (at least `count` values)
+integer(i4), intent(in) :: count !< Size of chunk
+#ifdef HAVE_MPI
+integer(i4) :: ierr
+CALL MPI_Recv(data,count,OFT_MPI_R8,src,hdf5_chunk_tag+1,oft_env%comm,MPI_STATUS_IGNORE,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_Recv','hdf5_chunk_recv_data',__FILE__)
+#endif
+end subroutine hdf5_chunk_recv_data
 !------------------------------------------------------------------------------
 !> Deallocate internal storage fields created for HDF5 collective I/O
 !------------------------------------------------------------------------------
