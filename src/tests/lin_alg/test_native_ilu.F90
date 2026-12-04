@@ -13,7 +13,8 @@
 !!   (no fill outside the pattern) is an exact LU factorization, refactoring after
 !!   value changes and after switching to matrices with a different pattern or
 !!   size (with and without `update(new_pattern=.TRUE.)`), matrices without a
-!!   pattern, small-pivot replacement (sign preserving), diagonal shift, deep copies
+!!   pattern (also with their structure rebuilt in place with the same size), matrices
+!!   without a global size (`nrg=0`), small-pivot replacement (sign preserving), diagonal shift, deep copies
 !!   of a factored solver, the real and complex ILU(0) kernels called directly, and
 !!   single-precision (FP32) factors (kernel and solver).
 !! - 2: Poisson equation on a unit cube with GMRES: ILU (package `ilu_pkg`) applied
@@ -41,7 +42,9 @@
 !!   dropping (also for several right hand sides and matrices without a pattern),
 !!   refactoring after value and option changes (bitwise equal to a new factorization),
 !!   after pattern and size changes and after `update(new_pattern=.TRUE.)`, column
-!!   permutation changes, zero pivot replacement, copies and repeated deletion.
+!!   permutation changes, zero pivot replacement, copies and repeated deletion, matrices
+!!   without a pattern rebuilt in place, and changing the package of an initialized ILU
+!!   solver ("super" and "native") and LU solver ("super" and "lapack").
 !! - 8: Comparison of native ILU(0) and SuperLU ILUTP for several drop tolerances on the
 !!   Lagrange Laplacian of order `order` on a single process: factorization and solve
 !!   times, non-zeros of the factors and GMRES iterations (written to `ilu_compare.results`),
@@ -55,9 +58,12 @@
 !!   after deletion, copies and repeated deletion.
 !! - 10: The package-independent checks of case 1 (exact solve of banded matrices,
 !!   refactoring after value, pattern and size changes, copies of a factored solver and
-!!   matrices without a pattern) with MKL ILU(0) ("mkl").
+!!   matrices without a pattern, also rebuilt in place) with MKL ILU(0) ("mkl").
+!! - 11: SuperLU ILUTP sub-solvers of block-Jacobi with 4 blocks, factored concurrently
+!!   (all threads) and one at a time (one thread), for each column ordering: same fill
+!!   and same preconditioned vector up to rounding, over repeated full factorizations.
 !!
-!! Cases 7 and 8, and case 2 or 3 with `ilu_pkg='super'`, print `SKIP TEST` without SuperLU,
+!! Cases 7, 8 and 11, and case 2 or 3 with `ilu_pkg='super'`, print `SKIP TEST` without SuperLU,
 !! and case 9 without the single-precision SuperLU routines. Case 10, and case 2 or 3 with
 !! `ilu_pkg='mkl'`, print `SKIP TEST` without MKL. All other checks use the "native" package,
 !! whatever the default package of the build.
@@ -76,7 +82,7 @@ USE oft_native_la, ONLY: oft_native_matrix, oft_native_vector, oft_native_patter
   native_pattern_ilu_sched
 USE oft_native_solvers, ONLY: oft_bjprecond, oft_schwarz_precond, oft_native_gmres_solver
 USE oft_solver_base, ONLY: oft_solver
-USE oft_lu, ONLY: oft_ilusolver
+USE oft_lu, ONLY: oft_ilusolver, oft_lusolver
 USE oft_native_kernels, ONLY: nk_ilu0_factor, nk_ilu0_solve, nk_ilu0_sched_values, &
   native_ilu_sched, native_level_sched, native_ilu_sched_build, native_ilu_sched_free, &
   native_ilu_sched_stats, native_ilu_sched_active, native_ilu_level_rows
@@ -117,7 +123,7 @@ CLOSE(io_unit)
 local_seam%skip=.TRUE.
 nfail=0
 #if !defined( HAVE_SUPERLU )
-IF((case_id==7).OR.(case_id==8).OR.(case_id==9).OR.(TRIM(ilu_pkg)=='super'))THEN
+IF((case_id==7).OR.(case_id==8).OR.(case_id==9).OR.(case_id==11).OR.(TRIM(ilu_pkg)=='super'))THEN
   WRITE(*,*)'SKIP TEST'
   CALL oft_finalize
 END IF
@@ -141,6 +147,8 @@ SELECT CASE(case_id)
     CALL test_shift()
     CALL test_copy()
     CALL test_no_pattern()
+    CALL test_no_pattern_rebuild('native')
+    CALL test_nrg_unset()
     CALL test_kernels()
     CALL test_fp32()
   CASE(2,3)
@@ -170,6 +178,8 @@ SELECT CASE(case_id)
     CALL test_super_options()
     CALL test_super_pivots()
     CALL test_super_copy()
+    CALL test_no_pattern_rebuild('super')
+    CALL test_package_switch()
   CASE(8)
     CALL multigrid_construct(mg_mesh)
     CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,minlev=-1)
@@ -186,6 +196,12 @@ SELECT CASE(case_id)
     CALL test_refactor()
     CALL test_copy()
     CALL test_no_pattern()
+    CALL test_no_pattern_rebuild('mkl')
+  CASE(11)
+    CALL multigrid_construct(mg_mesh)
+    CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,minlev=-1)
+    lag_zerob%ML_lag_rep=>ML_oft_lagrange
+    CALL test_super_concurrent()
   CASE DEFAULT
     CALL oft_abort('Unknown test case','main',__FILE__)
 END SELECT
@@ -2010,4 +2026,207 @@ DEALLOCATE(u,v,b)
 CALL lop%delete; CALL mop%delete
 DEALLOCATE(lop,mop)
 END SUBROUTINE test_compare
+! ILU of a matrix whose global size is not set (nrg=0, as for matrices built by hand without
+! it) and that is not marked local is not treated as distributed: only a global size that
+! is set and differs from the local one (on more than one process) aborts
+SUBROUTINE test_nrg_unset()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_ilusolver) :: ilu
+A=>make_banded(40,2,1.d0)
+A%nrg=0; A%ncg=0
+A%force_local=.FALSE.
+u=>make_vec(40); g=>make_vec(40)
+CALL fill_rhs(g)
+ilu%package=local_pkg
+ilu%A=>A
+CALL ilu%apply(u,g)
+CALL check('ILU of matrix without global size',rel_resid(A,u%v,g%v)<1.d-13)
+CALL ilu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_nrg_unset
+! A matrix without a pattern whose structure is rebuilt in place (same arrays, so the same
+! addresses, number of rows and non-zeros, but a different structure) is detected by the
+! symbolic key, which compares the structure itself: update() without new_pattern then also
+! redoes the symbolic setup (diagonal index and schedules for "native", index copies and
+! column ordering for "super"), and the new factors solve the new matrix exactly
+SUBROUTINE test_no_pattern_rebuild(pkg)
+CHARACTER(LEN=*), INTENT(in) :: pkg
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_ilusolver) :: ilu
+INTEGER(i4) :: i,k,n
+n=40
+!---Tridiagonal (3n-2 non-zeros), no fill outside the pattern
+A=>make_banded(n,1,1.d0,no_pattern=.TRUE.)
+u=>make_vec(n); g=>make_vec(n)
+CALL fill_rhs(g)
+ilu%package=pkg
+IF(TRIM(pkg)=='super')CALL super_exact_opts(ilu)
+ilu%A=>A
+CALL ilu%apply(u,g)
+CALL check(TRIM(pkg)//' rebuilt structure: first matrix',rel_resid(A,u%v,g%v)<1.d-13)
+!---Same rows and non-zeros: row 1 gains column 3 and row n loses column n-1, which moves
+!   the diagonal entry of rows 2 to n-1 (there is still no fill outside the structure, so
+!   ILU(0) remains an exact LU factorization)
+k=0
+DO i=1,n
+  A%kr(i)=k+1
+  IF(i==1)THEN
+    A%lc(k+1)=1; A%lc(k+2)=2; A%lc(k+3)=3
+    A%M(k+1)=4.d0; A%M(k+2)=-1.d0; A%M(k+3)=-0.5d0
+    k=k+3
+  ELSE IF(i==n)THEN
+    A%lc(k+1)=n
+    A%M(k+1)=3.5d0
+    k=k+1
+  ELSE
+    A%lc(k+1)=i-1; A%lc(k+2)=i; A%lc(k+3)=i+1
+    A%M(k+1)=-1.d0+0.3d0*COS(REAL(i,r8)); A%M(k+2)=4.d0+0.1d0*SIN(REAL(i,r8))
+    A%M(k+3)=-1.d0+0.2d0*SIN(REAL(3*i,r8))
+    k=k+3
+  END IF
+END DO
+A%kr(n+1)=k+1
+CALL check(TRIM(pkg)//' rebuilt structure: same number of non-zeros',k==A%nnz)
+CALL ilu%update
+u%v=0.d0
+CALL ilu%apply(u,g)
+CALL check(TRIM(pkg)//' rebuilt structure: refactored with new symbolic setup', &
+  rel_resid(A,u%v,g%v)<1.d-13)
+CALL ilu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_no_pattern_rebuild
+! Changing the package of an initialized solver: the ILU solver redoes its setup with the
+! new package and frees the storage of the previous one (SuperLU factors and index copies,
+! native factors), and the direct LU solver is reinitialized with the new package after
+! freeing the storage of the old one. Both solve exactly after each change and after a
+! delete (no storage is leaked; checked by running this case under valgrind)
+SUBROUTINE test_package_switch()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_ilusolver) :: ilu
+TYPE(oft_lusolver) :: lu
+INTEGER(i4) :: k
+CHARACTER(LEN=7), PARAMETER :: ilu_pkgs(4) = ['super  ','native ','super  ','native ']
+CHARACTER(LEN=6), PARAMETER :: lu_pkgs(3) = ['super ','lapack','super ']
+!---Banded (no fill outside the pattern): ILU(0) and ILUTP without dropping are exact
+A=>make_banded(40,2,1.d0)
+u=>make_vec(40); g=>make_vec(40)
+CALL fill_rhs(g)
+CALL super_exact_opts(ilu)
+ilu%A=>A
+DO k=1,4
+  ilu%package=ilu_pkgs(k)
+  u%v=0.d0
+  CALL ilu%apply(u,g)
+  CALL check('ILU package switch to '//TRIM(ilu_pkgs(k)),rel_resid(A,u%v,g%v)<1.d-13)
+END DO
+CALL check('ILU package switch: native factors',ilu%nnz_factor==A%nnz)
+CALL ilu%delete
+ilu%A=>A
+u%v=0.d0
+CALL ilu%apply(u,g)
+CALL check('ILU package switch: apply after delete',rel_resid(A,u%v,g%v)<1.d-13)
+ilu%package='super'
+u%v=0.d0
+CALL ilu%apply(u,g)
+CALL check('ILU package switch: super after delete',rel_resid(A,u%v,g%v)<1.d-13)
+CALL ilu%delete
+lu%A=>A
+DO k=1,3
+  lu%package=lu_pkgs(k)
+  u%v=0.d0
+  CALL lu%apply(u,g)
+  CALL check('LU package switch to '//TRIM(lu_pkgs(k)),rel_resid(A,u%v,g%v)<1.d-13)
+END DO
+CALL lu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_package_switch
+! SuperLU ILUTP sub-solvers of block-Jacobi with 4 blocks, factored concurrently (one block
+! per thread, as allowed by check_thread for SuperLU 5.2 and later) and one at a time (one
+! thread), for each column ordering (natural, minimum degree on A'A and A'+A, COLAMD).
+! The full factorization, including the column ordering, is repeated several times with all
+! threads; each time the fill of the factors (summed over the blocks) must equal that of
+! the single-thread factorization and the preconditioned vector must be the same up to
+! rounding. The default drop tolerance is used, so a different column ordering (eg. from a
+! race in the ordering routines) changes both
+SUBROUTINE test_super_concurrent()
+CLASS(oft_vector), POINTER :: x,b
+CLASS(oft_matrix), POINTER :: lop => NULL()
+CLASS(oft_matrix), POINTER :: mop => NULL()
+TYPE(oft_bjprecond) :: bj_pre
+TYPE(oft_ilusolver), TARGET :: ilu_sub
+REAL(r8), POINTER, DIMENSION(:) :: vals
+REAL(r8), ALLOCATABLE :: xser(:)
+REAL(r8) :: d,dmax
+INTEGER(i8) :: nnz_ser,nnz_thr
+INTEGER(i4) :: k,r,nthreads
+INTEGER(i4), PARAMETER :: nrep = 10
+INTEGER(i4), PARAMETER :: perms(4) = [0,1,2,3]
+CHARACTER(LEN=40) :: tag
+nthreads=omp_get_max_threads()
+CALL ML_oft_lagrange%vec_create(x)
+CALL ML_oft_lagrange%vec_create(b)
+CALL oft_lag_getlop(ML_oft_lagrange%current_level,lop,'zerob')
+CALL oft_lag_getmop(ML_oft_lagrange%current_level,mop,'none')
+CALL x%set(1.d0)
+CALL mop%apply(x,b)
+CALL lag_zerob%apply(b)
+DO k=1,4
+  WRITE(tag,'(A,I0)')'Concurrent super ILU, col_perm=',perms(k)
+  ilu_sub%package='super'
+  ilu_sub%col_perm=perms(k)
+  bj_pre%A=>lop
+  bj_pre%nlocal=4
+  bj_pre%pre=>ilu_sub
+  !---Reference: blocks factored and solved one at a time
+  CALL omp_set_num_threads(1)
+  CALL x%set(0.d0)
+  CALL bj_pre%apply(x,b)
+  nnz_ser=bj_nnz_factor(bj_pre)
+  NULLIFY(vals)
+  CALL x%get_local(vals)
+  ALLOCATE(xser(SIZE(vals)))
+  xser=vals
+  CALL check(TRIM(tag)//': 4 blocks',bj_pre%nlocal==4)
+  CALL check(TRIM(tag)//': non-zero result',MAXVAL(ABS(xser))>0.d0)
+  !---Blocks factored concurrently, full factorization (with column ordering) each time
+  CALL omp_set_num_threads(nthreads)
+  dmax=0.d0
+  DO r=1,nrep
+    CALL bj_pre%update(.TRUE.)
+    CALL x%set(0.d0)
+    CALL bj_pre%apply(x,b)
+    nnz_thr=bj_nnz_factor(bj_pre)
+    CALL x%get_local(vals)
+    d=rdiff_r(vals,xser)
+    dmax=MAX(dmax,d)
+    CALL check(TRIM(tag)//': same fill',nnz_thr==nnz_ser)
+    CALL check(TRIM(tag)//': same result up to rounding',d<=tol_thr_r8)
+  END DO
+  IF(oft_env%head_proc)WRITE(*,'(2A,I0,A,L1,A,I0,A,ES10.2)')TRIM(tag),': threads = ',nthreads, &
+    ', thread safe = ',ilu_sub%check_thread(),', nnz(L+U) = ',nnz_ser,', max. rel. difference =',dmax
+  DEALLOCATE(vals,xser)
+  CALL bj_pre%delete
+  CALL ilu_sub%delete
+END DO
+CALL x%delete; CALL b%delete
+DEALLOCATE(x,b)
+CALL lop%delete; CALL mop%delete
+DEALLOCATE(lop,mop)
+END SUBROUTINE test_super_concurrent
+! Number of non-zeros of the factors of the ILU sub-solvers of a block-Jacobi preconditioner
+FUNCTION bj_nnz_factor(bj) RESULT(nnz)
+TYPE(oft_bjprecond), INTENT(in) :: bj
+INTEGER(i8) :: nnz
+INTEGER(i4) :: i
+nnz=0
+DO i=1,bj%nlocal
+  SELECT TYPE(sub=>bj%solvers(i)%s)
+    CLASS IS(oft_ilusolver)
+      nnz=nnz+sub%nnz_factor
+  END SELECT
+END DO
+END FUNCTION bj_nnz_factor
 END PROGRAM test_native_ilu

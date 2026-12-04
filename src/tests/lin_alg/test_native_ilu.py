@@ -73,7 +73,10 @@ def test_ilu_local():
     '''ILU(0) on matrices built directly: one application solves banded systems with no dropped fill
     to round-off (ILU(0) is then the exact LU factorization), refactoring after value changes and after
     switching to matrices with a different pattern or size (detected automatically, or requested with
-    update(new_pattern=.TRUE.)), sign-preserving replacement of small and zero pivots (checked against
+    update(new_pattern=.TRUE.)), matrices without a pattern whose structure is rebuilt in place with
+    the same size (detected from the structure itself on update() without new_pattern), matrices
+    without a global size (nrg=0, factored as local), sign-preserving replacement of small and zero
+    pivots (checked against
     the solution with the replaced pivot), the diagonal shift (exact solve of the shifted matrix),
     deep copies of a factored solver, and single-precision (FP32) factors: the kernel factors match
     the double-precision ones to FP32 round-off and do not change when the matrix and scale factor are
@@ -191,9 +194,24 @@ def test_ilu_superlu():
     after changes of the numerical options reuses the column permutation and elimination tree and
     matches a new factorization bitwise; pattern and size changes, update(new_pattern=.TRUE.) and
     column permutation changes redo the symbolic setup; zero pivots are replaced and counted; copies
-    of a factored solver factor anew and are deleted independently (no shared SuperLU factors).
+    of a factored solver factor anew and are deleted independently (no shared SuperLU factors); a
+    matrix without a pattern rebuilt in place with the same size is refactored with a new symbolic
+    setup; and changing the package of an initialized ILU solver (super/native) or LU solver
+    (super/lapack) frees the storage of the previous package and solves exactly with the new one.
     Skipped without SuperLU.'''
     assert run_ilu(1, 7) is not None
+
+@pytest.mark.parametrize("nthreads", (2, 4))
+def test_ilu_superlu_concurrent(nthreads):
+    '''SuperLU ILUTP ("super") sub-solvers of block-Jacobi with 4 blocks on the quadratic Lagrange
+    Laplacian, factored concurrently by nthreads threads (block sub-solvers are factored in parallel
+    when check_thread allows it, ie. for SuperLU 5.2 and later) and one at a time, for each column
+    ordering (natural, minimum degree on A'A and A'+A, COLAMD): over 10 repeated full factorizations
+    (including the column ordering) the fill of the factors must equal the single-thread one and the
+    preconditioned vector must be the same up to rounding (relative max-norm difference at most
+    1E-12). With the default drop tolerance a different column ordering, eg. from a race in the
+    ordering routines, changes both. Skipped without SuperLU.'''
+    assert run_ilu(1, 11, nthreads) is not None
 
 @pytest.mark.coverage
 def test_ilu_superlu_fp32():
@@ -216,7 +234,7 @@ def test_ilu_mkl():
     refactoring after value changes and after switching to matrices with a different pattern or size
     (the factor storage and its copy of the structure are rebuilt), copies of a factored solver
     factor anew instead of sharing the MKL factors (deleting the original leaves the copy usable),
-    and matrices without a pattern. Skipped without MKL.'''
+    and matrices without a pattern, also rebuilt in place with the same size. Skipped without MKL.'''
     assert run_ilu(1, 10) is not None
 
 def test_ilu_compare():
