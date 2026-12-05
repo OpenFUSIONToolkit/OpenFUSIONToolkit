@@ -654,7 +654,30 @@ only as the stated fallback when the IDA-lite file is absent or does not cover t
 What stays yours: the beam-line geometry and energy fractions (not in the beam nodes), the power below which a beam
 counts as off, the Z_eff rule's thresholds and candidates, the ion-temperature coverage points, the fast-ion density,
 the profile coordinate, the beam deposition model (`TokaMaker.sources`, on `eq['geometry']`; `sources` and the
-starting `pressure` above), and the COCOS index of the run's g-files.
+starting `pressure` above), and the COCOS index of the run's g-files. The readers and stated defaults below give
+each of them for the validated route.
+
+#### Further readers and stated defaults
+| Call | Reads | Gives |
+|------|-------|-------|
+| `d3d.ida_lite_profiles(..., quantities=..., raw_points=...)` | the IDA-lite file's `Zeff`, `q`, `Rmaj_midplane`, `E_r`, `dPsiN_dR_midplane` (`d3d.IDA_LITE_QUANTITIES`) and the raw carbon density and temperature points (`d3d.IDA_LITE_RAW_POINTS`) | values in SI units on the file's psi_N. `Zeff` is a profile (a missing point is refused); the others are as stored, a missing point kept as NaN and counted. Raw points come from the one stored time the slice uses (fill values removed) and are never interpolated in time; `slice_window` is that time's averaging window as stored |
+| `d3d.profile_on_grid(x, grid, values, what)` | a profile on the file's grid | linear interpolation onto the fit's psi_N; refused outside the grid |
+| `d3d.ida_lite_zeff_inputs(read, x, slice_time=, thresholds=)` | the read above | the `zeff_candidates` (`cer_carbon` with its raw points, `vb_zeff`) and `zeff_rule` of `assemble_kinetic_inputs` with `zeff_source='checked'` |
+| `d3d.ida_lite_mse_er(read)`, `d3d.ida_lite_midplane_radius(read)` | the read above | the E_r table of `mse_er=dict(er=...)` (points where E_r and d psi_N/dR hold values); the `midplane_radius` argument of `assemble_kinetic_inputs` |
+| `d3d.beams_from_nbi_ids(path, file, t, ip_sign=, time_window=, min_power_w=, on_fraction=)` | the beam power nodes of the discharge file and an IMAS `nbi` description (HDF5, OMAS layout) | `NeutralBeam` objects. Power: mean of the power node in the window, split over a source's unit groups by their in-window power ratio. Energy and current fractions: medians over the window's samples above `on_fraction` of a group's in-window peak. Geometry comes from the description. A source with power in the window whose groups hold none there is refused (`d3d.BeamSplitOutsideWindow`): power from outside the window is never used. The description's own provenance (`code`, `ids_properties`) is recorded |
+| `d3d.beam_optics_from_nbi_ids(path, beams)` | the same description | each beam's optics (`sources.optics_from_ids`: widths, focal lengths, divergence, apertures) |
+| `d3d.efit_averaging_window(file, t)` | `TAVEM` of the EFIT run's a-file results (fetched with the `magnetics` item), exact time match on `ATIME` | `time_window = 2 x TAVEM` [s] (TAVEM is the half-width), for `slice_tables(time_window=...)` |
+| `GfileGeometry.psi_n_of_rho(rho)`, `.psi_rho_tables()` | the traced surfaces of a g-file geometry | psi_N at rho (linear in the tables, with the axis and boundary added); the tables of `fast_ion_density(..., coordinate='psi_n')` |
+
+`d3d.KINETIC_DEFAULTS` holds the stated defaults of the validated route, each as `{'value': ..., 'source': ...}`: the
+time-window and flux-storage rules, the Ip and E-coil uncertainty rules, the fit groups, the coil-turn conversion,
+`max_dropped` of the MSE step, the IDA-lite time offset (30 ms) and fit grid (201 points), the Z_eff rule and its
+21 thresholds, carbon as the impurity, the T_i coverage limit (psi_N 0.5), the beam window (100 ms), off-power
+(1e4 W) and on-fraction (0.05), the beam model's settings (`n_beamlets=128`, `smoothing_width=0.05`, ...), the
+g-file COCOS index, the vertical stability coil pair, the reference radius rule, the FE order and the thread count.
+Values with no literature source say "set on the DIII-D validation suite". Tree names are not defaults. The IMAS
+`nbi` description must come from you: the public OMAS mapping of the DIII-D beams fills only names, power, energy
+and species, not the geometry, fractions or optics these readers take from the description.
 
 ### Optional checks
 Checks return a report and steer nothing; no fetch or fit needs them. `d3d.time_coverage(file, t)` says whether each
@@ -680,6 +703,8 @@ between the Thomson points and the fitted profiles.
 | `profile fit ...: no time base` | the profile fits' time dimension has no stored unit: state it (`time_axis=(dimension, unit)`, e.g. `(1, 'ms')`) |
 | `beam ...: power node ... has no usable time base` | the beam nodes' time dimension has no stored unit: state it (`beams=dict(..., time_axis='ms')`) |
 | `beam ...: the power by tag ... and by node path ... differ` | the two power nodes of a beam disagree: check which is right before fitting |
+| `beam ...: injects ... but none of its unit groups ... holds power within ...` | the beam description has no power for that source in the window (`d3d.BeamSplitOutsideWindow`): check the description's time base against the discharge's; power from outside the window is not used |
+| `EFIT run ...: TAVEM ...: fetch the magnetics item again ...` | the discharge file was fetched before `TAVEM` was requested: fetch the `magnetics` item again, or state `time_window` |
 | `kfile=True: name the uncertainty model with sigma_model=...` | the k-file route has no default model: name one |
 | `holds discharge A, not B` | the file belongs to another discharge: one file per discharge |
 | `... do not match the checksum written with them` | the file was changed after it was written: fetch the node again (`refetch=True`) or restore the file |
