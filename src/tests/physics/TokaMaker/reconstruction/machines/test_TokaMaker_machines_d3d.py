@@ -71,7 +71,8 @@ def test_module_source_carries_no_private_names():
     assert not re.search(r"[A-Za-z0-9-]+\.(com|edu|gov|org|net)\b", src)              # no host names
     assert not re.search(r"\w@\w", src)                                              # no user@host
     assert not re.search(r"/(Users|home|mnt|fusion|cscratch)/", src)                 # no private paths
-    assert not re.search(r"(EFIT|ZIPFIT)0[0-9]", src)                                # tree names are arguments
+    assert not re.search(r"ZIPFIT0[0-9]", src)                                       # profile tree names are arguments
+    # EFIT tree names (EFIT01, EFIT02, ...) are allowed: the EFIT run of the validated route is a stated default
     assert src.isascii()
 
 

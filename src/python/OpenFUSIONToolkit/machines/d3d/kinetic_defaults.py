@@ -10,7 +10,8 @@ source names it; a value with none says "set on the DIII-D validation suite" (th
 of this module was validated: the values were chosen there and are published as they were used, not tuned for any
 other case).  Every value is a default the caller may replace; none is a convergence criterion of the fit.  The
 lower-level calls of this module keep their own arguments without defaults; these values are what a caller passes
-to them for the validated route.  Tree names are not defaults: the EFIT run and the other trees stay arguments.
+to them for the validated route.  The EFIT run the validation suite used is published (``efit_tree``); the
+lower-level calls still take every tree name as an argument, and no other tree name is a default.
 '''
 #: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).
 KINETIC_DEFAULTS_VERSION = 1
@@ -29,6 +30,8 @@ ZEFF_THRESHOLDS = dict(coverage_rho_inner_max=0.30, coverage_rho_outer_min=0.80,
 
 #: The stated defaults: ``{key: {"value": ..., "source": "..."}}``.
 KINETIC_DEFAULTS = {
+    "efit_tree": dict(value="EFIT02", source="the EFIT run (MSE-constrained) whose magnetics, MSE, averaging window "
+                                             "and g-file the kinetic fit used; " + _VALIDATION),
     "time_window_rule": dict(value="2 x TAVEM", source="EFIT input documentation: TAVEM is the half-width of the "
                                                        "run's averaging window (efit_averaging_window)"),
     "flux_storage_rule": dict(value="absolute when the run's PSIREF at the slice is exactly 0, else relative",

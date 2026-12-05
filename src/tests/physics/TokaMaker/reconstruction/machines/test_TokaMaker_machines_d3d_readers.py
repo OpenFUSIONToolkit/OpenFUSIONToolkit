@@ -326,4 +326,5 @@ def test_kinetic_defaults_carry_values_and_sources():
         (0.5, 0.1, 1e4)
     assert K["beam_model"]["value"]["n_beamlets"] == 128 and K["beam_model"]["value"]["smoothing_width"] == 0.05
     assert K["profile_max_offset_s"]["value"] == 0.03 and K["z_imp"]["value"] == 6.0
+    assert K["efit_tree"]["value"] == "EFIT02"
     assert "validation suite" in K["beam_on_fraction"]["source"]
