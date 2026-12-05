@@ -411,6 +411,9 @@ def _at_time(node, data, t, max_gap_s, what):
             "coverage": dict(cov, time_base=how), "expression": node.get("expression")}
 
 
+#: Fallbacks of the IDA-lite profile route (:func:`kinetic_inputs`): None (refuse when the file is absent or does not
+#: cover the slice) or ``"profile_fits"`` (the discharge file's profile fits, :func:`.profiles.profiles_at`).
+PROFILE_FALLBACKS = (None, "profile_fits")
 #: Sources of the fast-ion pressure and the driven current a kinetic slice can use (:func:`kinetic_inputs`).
 FAST_ION_SOURCES = ("beam_model", "transport_code", "transport_code_where_covered")
 #: The parts :func:`kinetic_inputs` returns, in order.
@@ -447,7 +450,12 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     ``midplane`` may be replaced by ``"coordinate"``, the profile fits' coordinate, for the midplane map of the
     g-file geometry, :func:`.profiles.midplane_map`)
     @param profiles ``{"max_gap_s", "coordinate"}`` (``"psi_n"`` or ``"rho_tor_norm"``: what the profile fits'
-    radial coordinate is, stated), optional ``"units"``, ``"source"``, ``"nodes"`` (default ``EDENSFIT``,
+    radial coordinate is, stated), optional ``"ida_lite"``: ``{"path", "time_unit", "max_gap_s" and/or
+    "max_offset_s", "units"}`` (:func:`.profiles.ida_lite_profiles`; preferred when given; its coordinate is the
+    file's psi_N) with ``"fallback"`` (:data:`PROFILE_FALLBACKS`: ``"profile_fits"`` uses the discharge file's
+    profile fits when the IDA-lite file is absent or does not cover ``t``; None refuses; the route used is recorded
+    in ``profiles["route"]``; the profile-fit options are needed only for the fallback), ``"units"``, ``"source"``,
+    ``"nodes"`` (default ``EDENSFIT``,
     ``ETEMPFIT``, ``ITEMPFIT``) and ``"assemble"``: the further options of ``kinetic.kinetics.assemble_kinetic_inputs``
     (``zeff_candidates`` -- or ``"profile_fits"`` for the impurity-density fit ``ZDENSFIT`` --, ``zeff_source``,
     ``zeff_rule`` with the rule's ``thresholds``, which have no default, ``z_imp``, ``ti_coverage``, ``n_fast``, ...)
@@ -552,8 +560,12 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
         absent("kinetics", "not requested")
     else:
         p = dict(profiles)
+        ida = p.pop("ida_lite", None)
+        fallback = p.pop("fallback", None)
+        if fallback not in PROFILE_FALLBACKS:
+            raise ValueError(f"profiles: fallback must be one of {PROFILE_FALLBACKS}, not {fallback!r}")
         coord = p.pop("coordinate", None)
-        if coord not in ("psi_n", "rho_tor_norm"):
+        if (ida is None or fallback == "profile_fits") and coord not in ("psi_n", "rho_tor_norm"):
             raise ValueError("profiles: state coordinate='psi_n' or 'rho_tor_norm' (what the profile fits' radial "
                              "coordinate is; the file does not say)")
         asm = p.pop("assemble", None)
@@ -561,9 +573,30 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
         zc = None if asm is None else asm.get("zeff_candidates")
         if zc == "profile_fits" and "ZDENSFIT" not in nodes:
             nodes += ("ZDENSFIT",)
-        prof = pr.profiles_at(data, t, nodes=nodes, **p)
-        prof["coordinate"] = coord
-        present("profiles", prof)
+        prof, why = None, "no IDA-lite file given"
+        if ida is not None:
+            io = dict(ida)
+            ipath = io.pop("path", None)
+            if ipath and os.path.isfile(ipath):
+                try:
+                    prof = pr.ida_lite_profiles(ipath, t, nodes=nodes, **io)
+                except pr.IdaLiteNotCovered as exc:
+                    if fallback is None:
+                        raise
+                    why = str(exc)
+                else:
+                    prof["route"] = {"used": "ida_lite", "file": os.path.basename(ipath), "sha256": prof["sha256"],
+                                     "reason": "IDA-lite file covers the slice (preferred)"}
+            elif fallback is None:
+                raise ValueError(f"profiles: IDA-lite file {ipath!r} not found and no fallback stated")
+            else:
+                why = f"IDA-lite file {ipath!r} not found"
+        if prof is None:
+            prof = pr.profiles_at(data, t, nodes=nodes, **p)
+            prof["coordinate"] = coord
+            prof["route"] = {"used": "profile_fits", "reason": why if ida is None else f"fallback: {why}"}
+        coord = prof["coordinate"]
+        present("profiles", prof, prof["route"]["used"])
         if asm is None:
             absent("kinetics", "no assemble options given")
         else:

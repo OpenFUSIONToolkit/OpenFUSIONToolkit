@@ -487,3 +487,94 @@ def test_fast_ion_source_route(tmp_path, device):
     with pytest.raises(ValueError, match="fast_ion_source must be one of"):
         d3d.kinetic_inputs(path, 2.51, measurements=MEAS, fast_ion_source="auto")
 
+
+# ------------------------------------------------------------------------------------------------ IDA-lite files
+IDA_X = np.linspace(0.0, 1.2, 25)
+
+
+def _ida_file(path, times=(2500, 2520), layout=2, units=None, nan_at=None):
+    '''A synthetic IDA-lite file of the direct layout: per time k the profiles (1 + 0.1 k) x shape, with _err'''
+    import h5py
+    u = dict({"n_e": "m^-3", "T_e": "eV", "T_12C6": "keV", "n_12C6": "m^-3", "omega_tor_12C6": "1/s"},
+             **(units or {}))
+    base_vals = {"n_e": 4e19, "T_e": 3e3, "T_12C6": 2.5, "n_12C6": 2e17, "omega_tor_12C6": 1e5}
+    with h5py.File(path, "w") as f:
+        f["psi_n"] = IDA_X.astype(np.float32)
+        f["time"] = np.asarray(times, np.int64)
+        f["time_win_start"] = np.asarray(times, float) * 1e-3 - 0.1
+        f["time_win_end"] = np.asarray(times, float) * 1e-3 + 0.1
+        for v, b in base_vals.items():
+            a = np.array([b * (1.0 + 0.1 * k) * (1.3 - IDA_X ** 2) for k in range(len(times))])
+            if nan_at is not None and v == "T_e":
+                a[:, nan_at] = np.nan
+            if layout == 3:
+                a = np.array([a] * 4).transpose(1, 0, 2)
+            f[v] = a
+            f[v + "_err"] = 0.1 * a
+            for name in (v, v + "_err"):
+                if u[v] is not None:
+                    f[name].attrs["unit"] = u[v]
+    return str(path)
+
+
+def test_ida_lite_profiles(tmp_path):
+    '''SI values on the file's psi_N, linear in time between stored times or the nearest stored time within a stated
+    offset; uncertainties carried; refused: no time rule, no time unit, an empty unit, fill values, a 3-D layout.'''
+    p = _ida_file(tmp_path / "a.cdf")
+    shape = 1.3 - IDA_X ** 2
+    out = d3d.ida_lite_profiles(p, 2.51, time_unit="ms", max_gap_s=0.040,
+                                nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT", "ZDENSFIT", "TROTFIT"))
+    # halfway between 2500 ms (factor 1.0) and 2520 ms (1.1): 1.05; T_12C6 stored in keV -> x 1e3 eV
+    assert out["coordinate"] == "psi_n" and np.array_equal(out["x"], IDA_X.astype(np.float32).astype(float))
+    assert np.allclose(out["values"]["EDENSFIT"], 4e19 * 1.05 * shape, rtol=1e-6)
+    assert np.allclose(out["values"]["ITEMPFIT"], 2.5e3 * 1.05 * shape, rtol=1e-6)
+    assert np.allclose(out["errors"]["ITEMPFIT"], 0.1 * 2.5e3 * 1.05 * shape, rtol=1e-6)
+    assert out["variables"]["ITEMPFIT"] == "T_12C6" and out["units"]["ITEMPFIT"]["factor"] == 1e3
+    assert out["units"]["TROTFIT"]["si"] == "rad/s" and out["coverage"]["EDENSFIT"]["bracket"] == [0, 1]
+    one = _ida_file(tmp_path / "one.cdf", times=(2500,))
+    near = d3d.ida_lite_profiles(one, 2.51, time_unit="ms", max_offset_s=0.030)
+    assert np.allclose(near["values"]["ETEMPFIT"], 3e3 * shape, rtol=1e-6)
+    assert near["coverage"]["ETEMPFIT"]["offset_s"] == pytest.approx(-0.01)
+    with pytest.raises(d3d.IdaLiteNotCovered, match="nearest stored time"):
+        d3d.ida_lite_profiles(one, 2.51, time_unit="ms", max_offset_s=0.005)
+    with pytest.raises(ValueError, match="state max_gap_s and/or max_offset_s"):
+        d3d.ida_lite_profiles(one, 2.51, time_unit="ms")
+    with pytest.raises(ValueError, match="time_unit"):
+        d3d.ida_lite_profiles(one, 2.51, time_unit="", max_offset_s=0.03)
+    bare = _ida_file(tmp_path / "bare.cdf", units={"T_e": None})
+    with pytest.raises(ValueError, match="IDA-lite T_e: stored unit '' is empty"):
+        d3d.ida_lite_profiles(bare, 2.51, time_unit="ms", max_gap_s=0.040)
+    assert d3d.ida_lite_profiles(bare, 2.51, time_unit="ms", max_gap_s=0.040, units={"ETEMPFIT": "eV"})[
+        "units"]["ETEMPFIT"]["source"] == "caller"
+    with pytest.raises(ValueError, match="T_e: 1 grid points hold no value"):
+        d3d.ida_lite_profiles(_ida_file(tmp_path / "nan.cdf", nan_at=24), 2.51, time_unit="ms", max_gap_s=0.040)
+    with pytest.raises(ValueError, match="3-D sample layout is not read"):
+        d3d.ida_lite_profiles(_ida_file(tmp_path / "ens.cdf", layout=3), 2.51, time_unit="ms", max_gap_s=0.040)
+
+
+def test_kinetic_inputs_ida_lite_with_profile_fit_fallback(tmp_path, device):
+    '''IDA-lite preferred when given and covering; the profile fits only as the stated fallback (file absent or not
+    covering), with the route recorded; no fallback stated: refused.'''
+    nodes = dict(BEAM)
+    for name, scale, units in (("EDENSFIT", 5.0, "10^19/m^3"), ("ETEMPFIT", 2.0, "keV"), ("ITEMPFIT", 1.5, "keV")):
+        nodes[f"\\TOP.PROFILES.{name}"] = {"data": np.array([scale * (1.05 - sfile.RHO ** 2)] * 3), "units": units,
+                                            "dims": [sfile.RHO, sfile.TP], "dim_units": ["", "ms"]}
+    path = fetched(tmp_path, device, nodes=nodes, profile_tree="PROF")
+    ida = dict(path=_ida_file(tmp_path / "i.cdf"), time_unit="ms", max_gap_s=0.040)
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=dict(ida_lite=ida))
+    pr = ki["profiles"]
+    assert pr["route"]["used"] == "ida_lite" and pr["coordinate"] == "psi_n" and pr["x"].size == IDA_X.size
+    assert ki["parts"]["profiles"] == {"present": True, "reason": "ida_lite"}
+    fb = dict(ida_lite=dict(ida, max_gap_s=0.010), fallback="profile_fits", max_gap_s=0.040, coordinate="psi_n")
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=fb)
+    assert ki["profiles"]["route"]["used"] == "profile_fits" and "does not cover" in ki["profiles"]["route"]["reason"]
+    assert np.allclose(ki["profiles"]["values"]["EDENSFIT"], 5e19 * (1.05 - sfile.RHO ** 2), rtol=1e-14)
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=dict(fb, ida_lite=dict(ida, path=str(
+        tmp_path / "absent.cdf"))))
+    assert ki["profiles"]["route"]["used"] == "profile_fits" and "not found" in ki["profiles"]["route"]["reason"]
+    with pytest.raises(d3d.IdaLiteNotCovered):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=dict(ida_lite=dict(ida, max_gap_s=0.010)))
+    with pytest.raises(ValueError, match="state coordinate="):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=dict(ida_lite=ida, fallback="profile_fits"))
+    with pytest.raises(ValueError, match="fallback must be one of"):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=dict(ida_lite=ida, fallback="zipfit"))

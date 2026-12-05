@@ -3,10 +3,10 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-r'''! Kinetic inputs of one slice from the discharge file: fitted profiles in SI units (:func:`profiles_at`), the
-neutral beams as the sources module's beam objects (:func:`neutral_beams`), and the radial electric field on the MSE
-chords with the E_r correction of the MSE angles (:func:`er_force_balance`, :func:`mse_er_on_chords`,
-:func:`er_correct_mse`)
+r'''! Kinetic inputs of one slice from the discharge file: fitted profiles in SI units (:func:`profiles_at`, or
+from an IDA-lite profile file, :func:`ida_lite_profiles`), the neutral beams as the sources module's beam objects
+(:func:`neutral_beams`), and the radial electric field on the MSE chords with the E_r correction of the MSE angles
+(:func:`er_force_balance`, :func:`mse_er_on_chords`, :func:`er_correct_mse`)
 
 Units: a stored unit is read through the tables below (spaces ignored, case-blind); an empty or unknown unit is
 refused unless the caller states it (``units={node: unit}``; for the time dimension of the profile fits,
@@ -298,6 +298,130 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
         rec["beams"][name] = dict(r, used=True, energy_ev=energy, energy_rule=erule, voltage_units=vrec, gas=gname,
                                   direction_phi=int(dphi))
     return beams, rec
+
+
+# =====================================================================================================
+# IDA-lite profile files
+# =====================================================================================================
+#: Profile-fit node names (:data:`PROFILE_QUANTITIES`) and the IDA-lite variables that give them: electron density
+#: and temperature, the carbon (CER) temperature taken as the ion temperature, the carbon density as the impurity
+#: density, the carbon toroidal angular velocity.  Each variable's uncertainty is ``<variable>_err``.
+IDA_LITE_VARIABLES = {"EDENSFIT": "n_e", "ETEMPFIT": "T_e", "ITEMPFIT": "T_12C6", "ZDENSFIT": "n_12C6",
+                      "TROTFIT": "omega_tor_12C6"}
+
+
+def _ida_attr(ds, key):
+    v = ds.attrs.get(key)
+    if v is None:
+        return ""
+    if isinstance(v, bytes):
+        return v.decode("ascii", "replace")
+    v = np.asarray(v)
+    return str(v.ravel()[0].decode("ascii", "replace") if v.dtype.kind == "S" else v.ravel()[0]) if v.size else ""
+
+
+def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
+                      nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"), units=None):
+    '''Fitted profiles at ``t`` [s] in SI units from an IDA-lite profile file (netCDF-4, read as HDF5), on its
+    ``psi_n`` grid, in the form of :func:`profiles_at`.
+
+    The file's direct layout is read: one ``psi_n`` grid, ``time`` (one or more times) and per variable an array
+    (time, psi_n) with a ``unit`` attribute and its ``<variable>_err``; a 3-D (posterior-sample) layout is refused.
+    Variables are those of :data:`IDA_LITE_VARIABLES`; their units go through this module's unit tables (an empty or
+    unknown unit is refused unless stated in ``units``).  Grid points the file holds as NaN (its fill value) are
+    refused, not filled.
+
+    @param time_unit Unit of the file's ``time`` variable (``"ms"`` or ``"s"``; stated, the file stores none)
+    @param max_gap_s Linear in time between the two stored times around ``t`` at most this far apart
+    (:func:`.fit_inputs.transport_code_coverage`)
+    @param max_offset_s Otherwise the stored time nearest ``t`` when it is at most this far from ``t`` (a file of one
+    window holds one time, its window center); at least one of the two is required, neither has a default
+    @param nodes Profile-fit names to read (:data:`IDA_LITE_VARIABLES`)
+    @param units ``{node: unit}`` for variables whose stored unit is empty or unknown
+    @result ``{"x", "x_units", "coordinate": "psi_n", "values": {node: array}, "errors": {node: array},
+    "units": {node: record}, "coverage", "source", "variables": {node: variable}, "sha256", "time_window"}``
+    (``time_window``: the file's averaging windows as stored, when it has them)
+    '''
+    import hashlib
+    from .fit_inputs import transport_code_coverage
+    h5py = sf._h5py()
+    if max_gap_s is None and max_offset_s is None:
+        raise ValueError("ida_lite_profiles: state max_gap_s and/or max_offset_s (no default)")
+    tkey = str(time_unit).replace(" ", "").lower()
+    if tkey not in sf.TIME_UNITS:
+        raise ValueError(f"ida_lite_profiles: time_unit {time_unit!r} is not one of {sorted(sf.TIME_UNITS)}")
+    units = dict(units or {})
+    with open(path, "rb") as fh:
+        sha = hashlib.sha256(fh.read()).hexdigest()
+    out = {"values": {}, "errors": {}, "units": {}, "coverage": {}, "variables": {}, "coordinate": "psi_n",
+           "x_units": "", "sha256": sha, "source": "IDA-lite profile file"}
+    with h5py.File(path, "r") as f:
+        for need in ("psi_n", "time"):
+            if need not in f:
+                raise ValueError(f"IDA-lite file: no '{need}' variable")
+        x = np.asarray(f["psi_n"][...], float)
+        times = np.asarray(f["time"][...], float).ravel() * sf.TIME_UNITS[tkey]
+        if x.ndim != 1:
+            raise ValueError(f"IDA-lite file: psi_n has shape {x.shape}; only the direct layout (one psi_n grid) "
+                             "is read")
+        if times.size == 0 or np.any(np.diff(times) <= 0):
+            raise ValueError("IDA-lite file: time is empty or not strictly increasing")
+        cov = None
+        if max_gap_s is not None:
+            cov = transport_code_coverage(times, t, max_gap_s)
+        if (cov is None or not cov["covered"]) and max_offset_s is not None:
+            k = int(np.argmin(np.abs(times - t)))
+            off = float(times[k] - t)
+            cov = ({"covered": True, "bracket": [k, k], "weight": 0.0, "offset_s": off,
+                    "rule": f"nearest stored time, {abs(off):.4g} s from t (at most {max_offset_s:g} s)"}
+                   if abs(off) <= max_offset_s + 1e-12 else
+                   {"covered": False, "reason": f"nearest stored time {abs(off):.4g} s from t > {max_offset_s:g} s"
+                    + ("" if cov is None else f"; {cov['reason']}")})
+        if not cov["covered"]:
+            raise IdaLiteNotCovered(f"IDA-lite file does not cover t = {t} s: {cov['reason']}")
+        k0, k1 = cov["bracket"]
+        w = cov["weight"]
+        if "time_win_start" in f and "time_win_end" in f:
+            out["time_window"] = {"start": np.asarray(f["time_win_start"][...], float).ravel().tolist(),
+                                  "end": np.asarray(f["time_win_end"][...], float).ravel().tolist(),
+                                  "units": "as stored (the file states none; recorded only, not used)"}
+        for name in nodes:
+            if name not in IDA_LITE_VARIABLES:
+                raise ValueError(f"no IDA-lite variable for {name!r}; known: {sorted(IDA_LITE_VARIABLES)}")
+            var = IDA_LITE_VARIABLES[name]
+            if var not in f:
+                raise ValueError(f"IDA-lite file: no variable {var!r} (for {name})")
+            quantity, table, si = PROFILE_QUANTITIES[name]
+            fac, rec = unit_factor(_ida_attr(f[var], "unit"), table, units.get(name), f"IDA-lite {var}")
+            vals = {}
+            for key in (var, var + "_err"):
+                if key not in f:
+                    if key == var:
+                        raise ValueError(f"IDA-lite file: no variable {key!r}")
+                    continue
+                a = np.asarray(f[key][...], float)
+                if a.ndim != 2 or a.shape != (times.size, x.size):
+                    raise ValueError(f"IDA-lite {key}: shape {a.shape}, expected (time, psi_n) = "
+                                     f"{(times.size, x.size)} (a 3-D sample layout is not read)")
+                v = (1.0 - w) * a[k0] + w * a[k1]
+                if not np.all(np.isfinite(v)):
+                    raise ValueError(f"IDA-lite {key}: {int(np.sum(~np.isfinite(v)))} grid points hold no value "
+                                     "(fill value) at the slice; refused (not filled)")
+                vals[key] = v * fac
+            if var + "_err" in f and _ida_attr(f[var + "_err"], "unit") not in ("", _ida_attr(f[var], "unit")):
+                raise ValueError(f"IDA-lite {var}_err: unit differs from {var}'s")
+            out["values"][name] = vals[var]
+            if var + "_err" in vals:
+                out["errors"][name] = vals[var + "_err"]
+            out["units"][name] = dict(rec, quantity=quantity, si=si)
+            out["variables"][name] = var
+            out["coverage"][name] = dict(cov, time_axis={"used": str(time_unit), "source": "caller"})
+    out["x"] = x
+    return out
+
+
+class IdaLiteNotCovered(ValueError):
+    '''The IDA-lite file does not cover the slice time (:func:`ida_lite_profiles`).'''
 
 
 # =====================================================================================================
