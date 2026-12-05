@@ -19,6 +19,7 @@ configure_file( test_TokaMaker_kinetic_current_model_pass_loop.py ${CMAKE_CURREN
 configure_file( test_TokaMaker_kinetic_q_floor.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_q_floor_continuous.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_corr_inner_shape.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_blend_central_column.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_from_tokamaker.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_placement.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_placement_inputs.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
