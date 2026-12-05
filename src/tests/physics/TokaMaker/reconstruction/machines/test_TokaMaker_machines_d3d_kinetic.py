@@ -447,3 +447,43 @@ def test_beam_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
     with pytest.raises(ValueError, match="contradicts the stored unit 'ms'"):
         d3d.neutral_beams(_beam_file(tmp_path, device, "t2.h5", BEAM), 2.51, time_axis="s", **opts)
 
+
+# ------------------------------------------------------------------------------------------------ fast-ion source route
+def test_fast_ion_source_route(tmp_path, device):
+    '''Default 'beam_model' (unchanged): the transport-code part only when asked, recorded as not used;
+    'transport_code' uses the run (refused where it does not cover the slice); 'transport_code_where_covered' falls
+    back to the beam model there, which then needs the beams options.'''
+    path = fetched(tmp_path, device, nodes=BEAM, beam_tree="NB", transport_tree="TC")
+    beams = dict(time_window=0.02, geometry=GEO, min_power_w=1e4)
+    tc = dict(source="TC", rho=np.linspace(0.0, 1.0, 11), max_gap_s=0.040)
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, beams=beams)
+    assert ki["fast_ion_source"] == {"requested": "beam_model", "transport_code_in_file": ["TC"], "used": "beam_model",
+                                     "transport_code_covers": None, "reason": "a transport-code run is in the file; "
+                                     "not requested (coverage not checked)"}
+    assert ki["sources"] is None and not ki["parts"]["transport_code"]["present"]
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, beams=beams, transport_code=tc)
+    assert ki["fast_ion_source"]["used"] == "beam_model" and ki["fast_ion_source"]["transport_code_covers"] is True
+    assert ki["parts"]["transport_code"]["present"] and ki["sources"] is None
+    ref = ki["transport_code"]
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=tc, fast_ion_source="transport_code")
+    assert ki["fast_ion_source"]["used"] == "transport_code" and ki["sources"] is ki["transport_code"]
+    assert np.array_equal(ki["sources"].p_fast, ref.p_fast) and np.array_equal(ki["sources"].jtor_r0_cd,
+                                                                               ref.jtor_r0_cd)
+    far = dict(tc, max_gap_s=0.010)
+    with pytest.raises(d3d.TransportCodeNotCovered):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=far, fast_ion_source="transport_code")
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, beams=beams, transport_code=far,
+                            fast_ion_source="transport_code_where_covered")
+    assert ki["fast_ion_source"]["used"] == "beam_model" and ki["fast_ion_source"]["transport_code_covers"] is False
+    assert not ki["parts"]["transport_code"]["present"] and ki["sources"] is None and len(ki["beams"]) == 1
+    with pytest.raises(ValueError, match="beam-model fallback needs the beams options"):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=far,
+                           fast_ion_source="transport_code_where_covered")
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=tc,
+                            fast_ion_source="transport_code_where_covered")
+    assert ki["fast_ion_source"]["used"] == "transport_code"
+    with pytest.raises(ValueError, match="needs the transport_code options"):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, fast_ion_source="transport_code")
+    with pytest.raises(ValueError, match="fast_ion_source must be one of"):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, fast_ion_source="auto")
+

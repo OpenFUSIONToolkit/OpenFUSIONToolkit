@@ -78,7 +78,8 @@ from .fetch import (BEAM_FIELDS, BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODE
                     TRANSPORT_CODE_POINTS,
                     Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
                     request_nodes, run_command, run_fetch)
-from .fit_inputs import (COIL_TURN_CONVERSIONS, FIT_KINDS, IP_SIGMA_SOURCES, KINETIC_PARTS, coil_turns_check, discharge_orientation,
+from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_SIGMA_SOURCES, KINETIC_PARTS,
+                         TransportCodeNotCovered, coil_turns_check, discharge_orientation,
                          kinetic_inputs, slice_tables, to_constraints, to_measurement_set, transport_code_coverage,
                          transport_code_sources, transport_code_values)
 from .profiles import (er_correct_mse, er_force_balance, er_from_profile_fits, midplane_map, mse_er_on_chords,
@@ -105,7 +106,8 @@ __all__ = [
     # fit inputs
     "FIT_KINDS", "IP_SIGMA_SOURCES", "COIL_TURN_CONVERSIONS", "coil_turns_check", "slice_tables", "kinetic_inputs",
     "to_measurement_set", "to_constraints", "discharge_orientation", "transport_code_coverage",
-    "transport_code_values", "transport_code_sources",
+    "transport_code_values", "transport_code_sources", "FAST_ION_SOURCES",
+    "TransportCodeNotCovered",
     # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file
     "KINETIC_PARTS", "profiles_at", "neutral_beams", "er_force_balance", "er_from_profile_fits", "midplane_map", "mse_er_on_chords",
     "er_correct_mse", "gfile_arrays", "write_gfile",

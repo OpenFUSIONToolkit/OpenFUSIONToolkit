@@ -821,15 +821,19 @@ def test_run_command_takes_argument_vectors(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------ transport code
-def _tc_pulled(times, time_units="ms", units=None, tree="TC"):
+def _tc_pulled(times, time_units="ms", units=None, tree="TC", stored_rho=False):
     rho = np.linspace(0.0, 1.0, 11)
     nt = len(times)
     prof = np.outer(1.0 - rho ** 2, 1.0 + 0.1 * np.arange(nt))          # (rho, time): time on the last axis
     u = dict({"EQU:PRESS_BEAM": "Pa", "HCD:J_CD": "A/m^2", "NBI:J_NBCD": "A/m^2", "EQU:RMAJ0": "m"}, **(units or {}))
     data = {"EQU:PRESS_BEAM": 1e4 * prof, "HCD:J_CD": 1e5 * prof, "NBI:J_NBCD": 5e4 * prof,
             "EQU:RMAJ0": 1.7 * np.ones(nt)}
-    return {(tree, f"\\{tree}::TOP.{p}"): {"data": d, "dim0": np.asarray(times, float), "units": u[p],
-                                           "dim0_units": time_units} for p, d in data.items()}, rho
+    out = {(tree, f"\\{tree}::TOP.{p}"): {"data": d, "dim0": np.asarray(times, float), "units": u[p],
+                                          "dim0_units": time_units} for p, d in data.items()}
+    if stored_rho:          # the profiles' own radial grid, as the server returns it (dim1, label 'rho')
+        for p in ("EQU:PRESS_BEAM", "HCD:J_CD", "NBI:J_NBCD"):
+            out[(tree, f"\\{tree}::TOP.{p}")].update(dim1=rho.copy(), dim1_units="rho")
+    return out, rho
 
 
 def test_transport_code_route():
@@ -870,3 +874,34 @@ def test_transport_code_route():
     with pytest.raises(ValueError, match="refused"):
         d3d.transport_code_sources(neg, "TC", 2.51, rho, 0.040)
 
+
+def test_transport_code_energy_density_unit_and_stored_rho():
+    '''J/m^3 is a pressure in Pa exactly; rho='stored' takes the profiles' own radial grid and gives the same sources
+    as that grid passed in; a stored grid that is missing, differs between the points or leaves [0, 1] is refused.'''
+    pulled, rho = _tc_pulled([2480.0, 2500.0, 2520.0], stored_rho=True)
+    ref, _ = d3d.transport_code_sources(pulled, "TC", 2.51, rho, 0.040)
+    jm3, _ = _tc_pulled([2480.0, 2500.0, 2520.0], units={"EQU:PRESS_BEAM": "J/m^3"}, stored_rho=True)
+    sp, cov = d3d.transport_code_sources(jm3, "TC", 2.51, "stored", 0.040)
+    assert np.array_equal(sp.p_fast, ref.p_fast) and np.array_equal(sp.jtor_r0_cd, ref.jtor_r0_cd)
+    assert sp.coordinate == "rho_tor_norm" and np.array_equal(sp.psi_n, rho)     # the grid attribute of SourceProfiles
+    assert cov["rho"]["rho"] == "stored" and cov["rho"]["label"] == "rho" and cov["rho"]["n"] == 11
+    assert cov["rho"]["points"] == ["EQU:PRESS_BEAM", "HCD:J_CD"]
+    # the beam-only current is checked against the pressure's grid
+    _, cov2 = d3d.transport_code_sources(pulled, "TC", 2.51, "stored", 0.040, ec_supplied_separately=True)
+    assert cov2["rho"]["points"] == ["EQU:PRESS_BEAM", "NBI:J_NBCD"]
+    plain, _ = _tc_pulled([2480.0, 2500.0, 2520.0])
+    with pytest.raises(ValueError, match="stores no radial dimension"):
+        d3d.transport_code_sources(plain, "TC", 2.51, "stored", 0.040)
+    other = {k: dict(v) for k, v in pulled.items()}
+    other[("TC", "\\TC::TOP.HCD:J_CD")]["dim1"] = rho ** 2
+    with pytest.raises(ValueError, match="different radial grids"):
+        d3d.transport_code_sources(other, "TC", 2.51, "stored", 0.040)
+    wide = {k: dict(v) for k, v in pulled.items()}
+    for p in ("EQU:PRESS_BEAM", "HCD:J_CD"):
+        wide[("TC", f"\\TC::TOP.{p}")]["dim1"] = 1.2 * rho
+    with pytest.raises(ValueError, match="within \\[0, 1\\]"):
+        d3d.transport_code_sources(wide, "TC", 2.51, "stored", 0.040)
+    with pytest.raises(ValueError, match="a grid or 'stored'"):
+        d3d.transport_code_sources(pulled, "TC", 2.51, "file", 0.040)
+    with pytest.raises(d3d.TransportCodeNotCovered):
+        d3d.transport_code_sources(pulled, "TC", 3.0, "stored", 0.040)
