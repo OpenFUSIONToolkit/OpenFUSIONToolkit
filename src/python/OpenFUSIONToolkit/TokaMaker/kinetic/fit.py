@@ -323,6 +323,9 @@ class FitSettings:
     #                                      refit, while the fitted groups' chi^2 falls (the weight never changes)
     anchor_follow_fraction: float = 1.0  # fraction of the way to the solved boundary per move (1.0: a full step)
     anchor_follow_max_steps: int = 8     # cost bound: at most this many moves
+    # first-fit statuses after which the moves may start (:func:`reconstruct`, "Moves after a first fit that did not
+    # converge"); the default, the converged statuses only, is the behavior without this option
+    anchor_follow_after: Sequence[str] = ("converged", "converged_within_noise")
     # run-time option of the moving anchor target, ON by default (:func:`reconstruct`, "Final Jacobian of the returned
     # fit only")
     anchor_follow_defer_final_jacobian: bool = True
@@ -369,6 +372,12 @@ class FitSettings:
         if isinstance(self.anchor_follow_max_steps, bool) or int(self.anchor_follow_max_steps) != \
                 self.anchor_follow_max_steps or self.anchor_follow_max_steps < 1:
             raise ValueError("anchor_follow_max_steps must be a whole number >= 1")
+        after = self.anchor_follow_after
+        if isinstance(after, str) or not all(isinstance(s, str) for s in after) \
+                or not set(CONVERGED_STATUSES) <= set(after) \
+                or not set(after) <= set(CONVERGED_STATUSES) | set(ANCHOR_FOLLOW_AFTER_EXTRA):
+            raise ValueError(f"anchor_follow_after must be a sequence of statuses holding {CONVERGED_STATUSES} and "
+                             f"optionally any of {ANCHOR_FOLLOW_AFTER_EXTRA}")
         if self.ip_target == "measured" and "ip_rel" in self.free:
             raise ValueError("ip_rel is free but ip_target='measured' holds the Ip target: choose one")
         if not isinstance(self.anchor_follow_defer_final_jacobian, bool):
@@ -830,6 +839,15 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     reference boundary then acts as a starting guess and an implicit prior whose strength is the number of moves; every
     step is in ``record["anchor_follow"]``.  The moves run under the fit's speed options, as the fits do.
 
+    Moves after a first fit that did not converge (``settings.anchor_follow_after``, a non-default option): by
+    default the moves start only after a converged first fit.  ``anchor_follow_after`` lists the first-fit statuses
+    after which they may start: the converged statuses always, and optionally ``stalled_no_significant_descent`` and
+    ``max_iter``.  Nothing else changes: the keep rule, the cap and the boundary's freedom counted in dof are the same,
+    a move is kept only if its refit converges, and the returned fit carries its own status (the first fit, with its
+    own status, when no move is kept).  ``record["anchor_follow"]["first_fit"]`` records the first fit's status,
+    whether the moves could start, whether they started only because of this option (``by_option``) and how many
+    moves were tried.
+
     Per-move diagnostics (a record that steers nothing): ``record["anchor_follow"]["move_diagnostics"]``, one entry
     per fit (step 0, the first fit, then each move tried) with ``kept``, the solves and wall time of that fit (the
     first fit's, or the refit's, without a deferred final Jacobian), the summary of its accepted center
@@ -1138,6 +1156,14 @@ def _apply_anchor_drop(fm, st):
 
 #: Fit statuses that count as converged for the moving anchor target.
 CONVERGED_STATUSES = ("converged", "converged_within_noise")
+#: First-fit statuses that ``FitSettings.anchor_follow_after`` may add to :data:`CONVERGED_STATUSES`.
+ANCHOR_FOLLOW_AFTER_EXTRA = ("stalled_no_significant_descent", "max_iter")
+
+
+def _moves_may_start(status, st):
+    """Whether the moves of the anchor target may start after a first fit of this status
+    (``FitSettings.anchor_follow_after``; the converged statuses always)."""
+    return status in CONVERGED_STATUSES or status in tuple(st.anchor_follow_after)
 
 #: Keep rules of a move of the anchor target (``FitSettings.anchor_keep_rule``).
 ANCHOR_KEEP_RULES = ("any_decrease", "significance")
@@ -1345,8 +1371,14 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
     # the kept fits in order (deferred final Jacobians only): (step, result, deferral box, anchor target, start box)
     chain = [(0, fr, dbox, target0, box)] if defer else None
     stop = None
+    # the first fit's status and the statuses after which the moves may start (FitSettings.anchor_follow_after; a
+    # record that steers nothing)
+    first = dict(status=fr.status, moves_after=list(st.anchor_follow_after),
+                 moves_may_start=_moves_may_start(fr.status, st),
+                 by_option=bool(fr.status not in CONVERGED_STATUSES and _moves_may_start(fr.status, st)))
+    rec["first_fit"] = first
     for k in range(1, int(st.anchor_follow_max_steps) + 1):
-        if fr.status not in CONVERGED_STATUSES:
+        if fr.status not in CONVERGED_STATUSES and not (k == 1 and first["moves_may_start"]):
             stop = f"the fit before move {k} is not converged ({fr.status})"
             break
         c_prev = fr.record.get("center") if isinstance(getattr(fr, "record", None), dict) else None
@@ -1406,8 +1438,10 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
             chain.append((k, new, ndbox, ntarget, nbox))
     else:
         stop = f"the cap of {int(st.anchor_follow_max_steps)} moves"
+    first["moves_tried"] = len(steps) - 1
     if defer:
-        fr, box, stop, drec = _complete_deferred(fm, chain, steps, stop)
+        fr, box, stop, drec = _complete_deferred(fm, chain, steps, stop,
+                                                 after=st.anchor_follow_after if first["moves_may_start"] else ())
         rec["final_jacobian_deferred"] = drec
     rec.update(stop=stop, n_moves_kept=sum(1 for x in steps[1:] if x["kept"]), n_solves_total=fm.n_solves - n0,
                wall_s_total=round(time.perf_counter() - t0, 2))
@@ -1484,12 +1518,13 @@ def _anchor_dof_and_note(fr, steps, sigrec):
         fr.record["covariance_note_anchor"] = ANCHOR_COVARIANCE_NOTE
 
 
-def _complete_deferred(fm, chain, steps, stop):
+def _complete_deferred(fm, chain, steps, stop, after=()):
     """The final Jacobian of the returned fit (``FitSettings.anchor_follow_defer_final_jacobian``): the last kept fit
     of ``chain`` is completed at its own anchor target (its deferral box's ``complete``); when its final Jacobian
     fails and an earlier kept fit exists, that move is marked not kept (as the default would have marked it), the
     later steps are dropped and the fit before it is completed in its place.  Returns ``(result, start box, stop,
-    record)``; ``steps`` is edited in place."""
+    record)``; ``steps`` is edited in place.  ``after``: the first-fit statuses after which the moves started
+    (``FitSettings.anchor_follow_after``); a first fit of such a status keeps the record of the moves tried."""
     drec = dict(on=True, completed=[], backtracked=[],
                 rule="the final Jacobian is computed only for the returned fit, at its own center, anchor target and "
                      "branch log; a fit whose final Jacobian fails is not kept (as by default) and the fit before it "
@@ -1518,7 +1553,7 @@ def _complete_deferred(fm, chain, steps, stop):
         stop = f"move {k} not kept: refit {fr.status}"
         chain.pop()
         fm.set_anchor_target(chain[-1][3] if chain[-1][3] is not None else target)
-    if len(chain) == 1 and fr.status not in CONVERGED_STATUSES:
+    if len(chain) == 1 and fr.status not in CONVERGED_STATUSES and fr.status not in tuple(after):
         # the first fit itself: by default no move is made after it
         del steps[1:]
         steps[0] = dict(steps[0], status=fr.status)
