@@ -115,8 +115,12 @@ The default free set is `FitSettings.free = ('a_corr', 's_press')`, with `ip_rel
 
 **Moving anchor target (on by default).** After the fit with the supplied outline as the anchor target, every
 point of the target moves to the solved boundary (a full step, `anchor_follow_fraction` = 1.0; a value below 1
-moves it that fraction of the way) and the fit is repeated from the previous result, at most `anchor_follow_max_steps` = 8 moves. A move is kept only if the refit converges
-and the fall of the fitted groups' \f$ \chi^2 \f$ exceeds both the measured \f$ \chi^2 \f$ noise and
+moves it that fraction of the way) and the fit is repeated from the previous result, at most `anchor_follow_max_steps` = 8 moves.
+The moves start after a first fit that converged and, by default, also after one that stalled
+(`stalled_no_significant_descent`, which is not converged): `anchor_follow_after` = ('converged',
+'converged_within_noise', 'stalled_no_significant_descent'); `'max_iter'` may be added, and
+`anchor_follow_after=('converged', 'converged_within_noise')` starts them only after a converged first fit. A move is
+kept only if the refit converges and the fall of the fitted groups' \f$ \chi^2 \f$ exceeds both the measured \f$ \chi^2 \f$ noise and
 \f$ s^2 Q_{0.95}(k) \f$, the 95 % quantile of \f$ \chi^2 \f$ with \f$ k \f$ degrees of freedom scaled by the fit's
 \f$ \chi^2 \f$ per degree of freedom, where \f$ k \f$ is the share of the coil freedom held by the anchor that the
 move releases to the data (`anchor_keep_rule='significance'`, level `anchor_keep_alpha` = 0.05); the kept moves'
@@ -134,7 +138,10 @@ closed-form axis \f$ q \f$, the pressure factor, the free parameters, the fitted
 group), and for a move the target's points before and after it and the solved boundary points it went toward. `FitSettings(anchor_follow=False)` gives the fit of the supplied outline alone. By default the final covariance Jacobian is computed only for
 the fit that is returned (`anchor_follow_defer_final_jacobian`, a run-time option); the returned fit is the same as
 without it except when an earlier kept fit's final Jacobian would fail while a later one succeeds, which the record
-states.
+states. When no move is kept, the first fit is returned with its own status; a stalled first fit then stays
+`stalled_no_significant_descent`, after the solves of the moves tried. The record `anchor_follow['first_fit']` states
+the first fit's status, whether the moves could start and how many were tried. A fit whose first fit converges is the
+same for every value of `anchor_follow_after`.
 
 **Stated assumptions.**
 - Steady state: the ohmic current is the relaxed (steady-state) response; the slice carries no current history.
@@ -369,7 +376,8 @@ the class does not import it.
 - **Ramp-up phases are not validated.** The model assumes a relaxed (steady-state) ohmic current.
 - **Wall time is minutes per slice, not seconds**: each Jacobian column is a full consistent solve of several
   free-boundary solves, and the moving anchor target (default) repeats the fit once per move (at most 8 moves; each
-  refit starts from the previous result). On the registered DIII-D-like test mesh with one thread, the example's
+  refit starts from the previous result), also after a first fit that stalled. On the registered DIII-D-like test
+  mesh with one thread, the example's
   fit (free `s_bs`, with `ip_rel`) made 46 solves in the returned fit and 344 in all (8 moves), about 9 minutes;
   the default free set (`a_corr`, `s_press`, with `ip_rel`) made 124 and 836, about 18 minutes. The record's
   `n_solves` counts the returned fit's solves, `anchor_follow` the total.

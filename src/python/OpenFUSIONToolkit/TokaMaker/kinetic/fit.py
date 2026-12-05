@@ -140,7 +140,8 @@ lambda is multiplied by the fixed factors ``lm_down`` after an accepted step (no
    failure, a changed channel set) is a rejected step (lambda x ``lm_up``);
 5. a trial is accepted only if it lowers chi^2 by more than ``noise_factor * noise_chi2``; when no
    trial does up to ``lm_lambda_max`` the fit stops as ``stalled_no_significant_descent`` (NOT
-   converged; the stopping-test values are recorded);
+   converged; the stopping-test values are recorded; by default the moves of the anchor target still
+   start after a stalled first fit, :func:`reconstruct`);
 6. final: the accepted center is consistent and verified by construction; the Laplace covariance
    ``(J_a^T J_a)^-1`` (data and prior rows) uses a fresh consistent-solve Jacobian at that center.
 
@@ -835,18 +836,23 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     the anchor target moves ``anchor_follow_fraction`` of the way to the solved boundary (default 1.0, a full step: the
     target is put on the solved boundary; a value below 1 takes that fraction of the step)
     (:meth:`.forward.ForwardModel.move_anchor_target`; the anchor weight never changes) and the fit is run again from
-    the converged state and parameters.  A move is KEPT only if the refit converges and passes the keep rule below; at
-    the first move that is not kept the target and the state are put back and the last kept fit is the result.  The
-    reference boundary then acts as a starting guess and an implicit prior whose strength is the number of moves; every
-    step is in ``record["anchor_follow"]``.  The moves run under the fit's speed options, as the fits do.
+    the previous fit's state and parameters.  A move is KEPT only if the refit converges and passes the keep rule
+    below; at the first move that is not kept the target and the state are put back and the last kept fit is the
+    result.  The reference boundary then acts as a starting guess and an implicit prior whose strength is the number
+    of moves; every step is in ``record["anchor_follow"]``.  The moves run under the fit's speed options, as the fits
+    do.
 
-    Moves after a first fit that did not converge (``settings.anchor_follow_after``, a non-default option): by
-    default the moves start only after a converged first fit.  ``anchor_follow_after`` lists the first-fit statuses
-    after which they may start: the converged statuses always, and optionally ``stalled_no_significant_descent`` and
-    ``max_iter``.  Nothing else changes: the keep rule, the cap and the boundary's freedom counted in dof are the same,
-    a move is kept only if its refit converges, and the returned fit carries its own status (the first fit, with its
-    own status, when no move is kept).  ``record["anchor_follow"]["first_fit"]`` records the first fit's status,
-    whether the moves could start, whether they started only because of this option (``by_option``) and how many
+    Moves after a first fit that did not converge (``settings.anchor_follow_after``): ``anchor_follow_after`` lists
+    the first-fit statuses after which the moves may start: the converged statuses always, and optionally
+    ``stalled_no_significant_descent`` and ``max_iter``.  The default is the converged statuses and
+    ``stalled_no_significant_descent``: a first fit that stalls (NOT converged) goes on to the moves, and a refit
+    after a move may then converge; ``max_iter`` is not in the default.
+    ``("converged", "converged_within_noise")`` starts the moves only after a converged first fit.  Nothing else
+    changes: the keep rule, the cap and the boundary's freedom counted in dof are the same, a move is kept only if its
+    refit converges, and the returned fit carries its own status (the first fit, with its own status, when no move is
+    kept, at the cost of the moves tried).  A fit whose first fit converges is the same under every value of the
+    option.  ``record["anchor_follow"]["first_fit"]`` records the first fit's status, the statuses in effect, whether
+    the moves could start, whether they started after a first fit that did not converge (``by_option``) and how many
     moves were tried.
 
     Per-move diagnostics (a record that steers nothing): ``record["anchor_follow"]["move_diagnostics"]``, one entry
