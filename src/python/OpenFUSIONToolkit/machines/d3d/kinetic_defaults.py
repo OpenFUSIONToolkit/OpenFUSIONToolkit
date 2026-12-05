@@ -1,0 +1,95 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
+r'''! Stated defaults of a DIII-D kinetic fit of one slice (:data:`KINETIC_DEFAULTS`)
+
+One dictionary: per choice its ``value`` and a one-line ``source``.  A value with a literature or data-mapping
+source names it; a value with none says "set on the DIII-D validation suite" (the slices on which the kinetic fit
+of this module was validated: the values were chosen there and are published as they were used, not tuned for any
+other case).  Every value is a default the caller may replace; none is a convergence criterion of the fit.  The
+lower-level calls of this module keep their own arguments without defaults; these values are what a caller passes
+to them for the validated route.  The EFIT run and the beam tree the validation suite used are published
+(``efit_tree``, ``beam_tree``); the lower-level calls still take every tree name as an argument, and no other tree
+name is a default.  The ``profile_fit_*`` values apply only when the caller names the profile fits as the profile
+source (``fit_kinetic_slice(..., profile_source="profile_fits")``), never otherwise.
+'''
+#: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).
+KINETIC_DEFAULTS_VERSION = 1
+
+_VALIDATION = "set on the DIII-D validation suite"
+
+#: The thresholds of the checked-source Z_eff rule (``TokaMaker.kinetic.zeff_sources.ZeffRuleThresholds``), as used
+#: on the validation suite.
+ZEFF_THRESHOLDS = dict(coverage_rho_inner_max=0.30, coverage_rho_outer_min=0.80, coverage_min_points=8,
+                       coverage_window_s=0.025, placeholder_rel_spread_min=1e-3, placeholder_rel_sigma_max=1.0,
+                       ni_fraction_min=0.0, ni_fraction_warn=0.1, points_abs_median_z_max=2.0,
+                       points_ratio_min=2.0 / 3.0, points_ratio_max=3.0 / 2.0, points_rho_max=0.9,
+                       points_core_rho_max=0.5, line_rel_sigma_max=0.25, copy_rel_diff_min=1e-3, flat_ptp_min=0.02,
+                       core_cv_advisory=0.05, tension_z_max=2.0, psi_n_test_max=0.9, psi_n_plasma_max=1.0,
+                       psi_n_core_median_max=0.5)
+
+#: The stated defaults: ``{key: {"value": ..., "source": "..."}}``.
+KINETIC_DEFAULTS = {
+    "efit_tree": dict(value="EFIT02", source="the EFIT run (MSE-constrained) whose magnetics, MSE, averaging window "
+                                             "and g-file the kinetic fit used; " + _VALIDATION),
+    "beam_tree": dict(value="NB", source="the facility's neutral-beam tree, whose beam power nodes the kinetic fit "
+                                         "used; " + _VALIDATION),
+    "time_window_rule": dict(value="2 x TAVEM", source="EFIT input documentation: TAVEM is the half-width of the "
+                                                       "run's averaging window (efit_averaging_window)"),
+    "flux_storage_rule": dict(value="absolute when the run's PSIREF at the slice is exactly 0, else relative",
+                              source="inferred from the stored PSIREF (the stored arrays do not state the storage); "
+                                     + _VALIDATION),
+    "flux_reference": dict(value="PSF1A", source="the reference loop of relative storage; " + _VALIDATION),
+    "ip_sigma": dict(value="kfile", source="EFIT's bit rule max(SERROR |Ip|, VBIT BITIP) with the discharge's "
+                                           "k-file, when the run stores no Ip fit weight (slice_tables)"),
+    "e_coil_role": dict(value="fitted", source="E_COIL_ROLE_DEFAULT of this module"),
+    "e_coil_sigma": dict(value="kfile", source="EFIT's bit rule max(SERROR |I|, VBIT BITEC) with the discharge's "
+                                               "k-file (slice_tables)"),
+    "fit_groups": dict(value=("flux_loop", "bpol_probe", "pf_current", "ip", "mse"),
+                       source="the kinetic fit's default fit groups (kinetic.fit.FitSettings)"),
+    "coil_turn_conversion": dict(value="per_mesh_turn", source="a unit conversion (ampere-turns per mesh turn), "
+                                                               "recorded (coil_turns_check)"),
+    "mse_er_max_dropped": dict(value=1, source=_VALIDATION),
+    "profile_max_offset_s": dict(value=0.030, source="nearest stored IDA-lite time at most this far from the "
+                                                     "slice; " + _VALIDATION),
+    "profile_grid_points": dict(value=201, source="psi_N 0..1, the file's profiles interpolated linearly "
+                                                  "(profile_on_grid); " + _VALIDATION),
+    "profile_fit_time_axis": dict(value=(1, "ms"), source="the profile fits' time dimension and its unit when the "
+                                                          "file states none (OMAS d3d core-profiles mapping: "
+                                                          "dim_of(node, 1) in ms)"),
+    "profile_fit_max_gap_s": dict(value=0.04, source="largest spacing of the two stored profile-fit times around "
+                                                     "the slice (linear in time between them); " + _VALIDATION),
+    "zeff_source": dict(value="checked", source="the checked-source Z_eff rule (TokaMaker.kinetic.zeff_sources) "
+                                                "with candidates cer_carbon and vb_zeff (ida_lite_zeff_inputs)"),
+    "zeff_thresholds": dict(value=ZEFF_THRESHOLDS,
+                            source="each threshold set from its measured distribution over the files of the DIII-D "
+                                   "validation suite; psi_n_plasma_max (the boundary) and ni_fraction_min (n_i >= 0) "
+                                   "are definitional"),
+    "z_imp": dict(value=6.0, source="carbon, the impurity whose C6+ line the charge-exchange (CER) system "
+                                    "measures; T_i taken as the carbon temperature"),
+    "ti_core_psi_n_max": dict(value=0.5, source="T_i coverage: the raw CER temperature points must reach inside "
+                                                "this psi_N; " + _VALIDATION),
+    "beam_window_s": dict(value=0.100, source="full window of the beam power mean (beams_from_nbi_ids) and of the "
+                                              "beam model; " + _VALIDATION),
+    "beam_min_power_w": dict(value=1e4, source="a beam source whose mean power does not exceed this is off; "
+                                               + _VALIDATION),
+    "beam_on_fraction": dict(value=0.05, source="samples above this fraction of a unit group's largest in-window "
+                                                "power give its energy and fractions; " + _VALIDATION),
+    "beam_model": dict(value=dict(smoothing_width=0.05, compute_nbcd=True, deposition="beamlets", n_beamlets=128,
+                                  trapping="zero_orbit_width"),
+                       source="TokaMaker.sources.SimpleBeamModel settings; smoothing_width smooths the modeled "
+                              "deposition, not data; no convergence test of n_beamlets is cited; the driven current "
+                              "is not validated; " + _VALIDATION),
+    "gfile_cocos": dict(value=1, source="the COCOS the validation suite read EFIT g-files with; " + _VALIDATION
+                                        + " (OMAS instead identifies an EFIT run's COCOS from the signs of BCENTR "
+                                          "and CPASMA: 1, 3, 5 or 7)"),
+    "vsc": dict(value={"F9A": 1.0, "F9B": -1.0}, source="the vertical stability coil pair of the DIII-D example "
+                                                        "and docs"),
+    "r0_rule": dict(value="RCENTR of the EFIT run's g-file at the slice", source="the g-file's own reference "
+                                                                                "radius"),
+    "fe_order": dict(value=2, source="the forward model's default finite-element order"),
+    "nthreads": dict(value=1, source="one thread: results reproducible bit for bit (the internal inductance "
+                                     "varies with the thread count); " + _VALIDATION),
+}

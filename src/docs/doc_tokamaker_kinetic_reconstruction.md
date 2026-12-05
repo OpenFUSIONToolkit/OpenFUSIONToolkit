@@ -1,0 +1,816 @@
+Kinetic equilibrium reconstruction in TokaMaker     {#doc_tokamaker_kinetic_reconstruction}
+================
+
+[TOC]
+
+The \ref OpenFUSIONToolkit.TokaMaker.reconstruction.kinetic_reconstruction "kinetic_reconstruction" class fits one
+time slice of a tokamak discharge: it finds the free-boundary equilibrium whose current profile follows from a
+current model driven by the measured kinetic profiles, and whose magnetic signals best match the measurements. It
+sits beside the \ref OpenFUSIONToolkit.TokaMaker.reconstruction.reconstruction "reconstruction" class (whose
+constraint types are described in \ref doc_tokamaker_recon_constraints) and is a thin layer over the helper package
+`OpenFUSIONToolkit.TokaMaker.kinetic`, which holds the measurement containers, the synthetic diagnostics, the
+current model, the anchored forward solve and the fit. The class adds no computation of its own: a fit through it
+gives exactly the result of calling `kinetic.fit.reconstruct` with the same inputs.
+
+An example on a synthetic DIII-D-like case is \ref doc_tMaker_DIIID_ex5.
+
+**What the example does and does not demonstrate.** The example makes its own slice: the "measurements" are
+evaluated, with Gaussian noise of their stated uncertainties, on an equilibrium computed by the same current model
+the fit uses (default model, \f$ s_{bs} = 1 \f$, analytic L-mode profiles, no driven current or fast ions), with
+made-up sensor and MSE geometry, on the public DIII-D-like mesh of the examples and tests (`DIIID_mesh.h5`, 34,660
+cells, element order 2; a coarse mesh that does not resolve an H-mode pedestal). It shows the inputs the class
+needs, one run, the fit record and a comparison with the known truth, and it serves as a regression case. It is
+not a physics validation: the model cannot be wrong for its own synthetic data, so the example says nothing about
+model error on a real discharge, about a finer mesh, or about real diagnostics. It frees the bootstrap multiplier
+\f$ s_{bs} \f$ (with `ip_rel`), started deliberately wrong, so that one recovered parameter is easy to see; the
+default free set, used when `FitSettings()` is passed, is the correction amplitudes `a_corr` and the pressure factor
+`s_press` (with `ip_rel`).
+
+## What is solved for, and from which data
+The unknowns are a few physical parameters of the current model (table below), not free coefficients of
+\f$ F F' \f$ and \f$ P' \f$. For each trial value the current model and the free-boundary solve are iterated to
+consistency ("consistent solve"), and the parameters are found as the maximum a posteriori (MAP) point of
+
+\f[ \chi^2 = \sum_i \left( \frac{m_i - v_i}{\sigma_i} \right)^2 + \sum_j \left( \frac{\theta_j - \mu_j}{s_j} \right)^2 \f]
+
+over the valid channels, with the modeled signal \f$ m_i \f$, the measured value \f$ v_i \f$ and its uncertainty
+\f$ \sigma_i \f$, and a Gaussian prior \f$ (\mu_j, s_j) \f$ per free parameter. A channel is left out by marking it
+invalid (`valid=False`); `kinetic.interfaces.ConstraintGroup` refuses a valid channel without a finite value and a
+finite \f$ \sigma > 0 \f$, and any weight other than 1 on a valid channel. The minimum is found by Levenberg-Marquardt
+with forward-difference Jacobian columns, each a full consistent solve. The fit stops only through stated tests on a
+fresh Jacobian (the undamped Gauss-Newton step below 0.1 posterior standard deviations, or the predicted decrease
+below a floor set by the measured solver noise, or small relative decreases); the uncertainties are the Laplace
+covariance at the final point. By default (`jacobian_steps="broyden"`) the steps between fresh Jacobians reuse the
+last fresh Jacobian with rank-one secant (Broyden) updates, so fewer columns are solved; the stopping tests, the
+status and the covariance still use fresh finite-difference Jacobians at that point, and
+`FitSettings(jacobian_steps="consistent")` turns the reuse off (a fresh Jacobian at every step). Every prior, bound,
+step rule and stopping test is a field of `kinetic.fit.FitSettings` and is written to the fit record.
+
+The rows of \f$ \chi^2 \f$ (groups of `kinetic.interfaces.MeasurementSet`, named after the IMAS data dictionary):
+
+| Group | Rows used in the fit |
+|---|---|
+| `flux_loop` | every valid flux loop on the mesh; the solve takes them in the absolute gauge, so the group must state it (`meta['absolute_offset']` and `meta['coils_form']`; the IMAS adapter sets `'absolute'` and 0); the score compares them in the stored form (absolute, or relative to `meta['flux_reference']`) |
+| `bpol_probe` | every valid poloidal-field probe, length-averaged when the probe has a length |
+| `pf_current` | coils with the role `'fitted'` (their total current, including the vertical stability coil share); `'held'` coils are fixed at their measurement, `'free'` coils are unconstrained. Roles come from `coil_roles` or the group's `meta['coil_roles']`; a coil with a measurement but no role is refused, a coil of the mesh with neither is free (the adapters require a role for every coil channel). Coil names are `geometry['coil_names']`, else the channel labels |
+| `ip` | the plasma current |
+| `mse` | MSE chords, only when the group is declared E_r-corrected (`meta['er_corrected']`) |
+
+These are the fit's groups (`FitSettings.fit_groups`); the fit scores and records only them. Other groups of the
+set (Thomson scattering, diamagnetic flux) are neither fitted nor scored by the fit; `kinetic.score.score` scores
+them on any solved equilibrium.
+
+How held coils are counted. A coil with the role `'held'` (for example the E-coils with `e_coil_role="held"`) is
+fixed at its measured current in the solve, so it is not a data row of the fit: it is not in `chi2["n_data"]`, not
+in the coil rows of the inner degrees of freedom (`chi2["inner_dof_record"]["n_rows"]["fitted_coil"]`), not in
+`chi2["dof"]` (= `n_data` - `n_params` - `inner_dof` - `dof_anchor_boundary`) and not in
+`chi2["fit_groups"]["pf_current"]`, which sums the fitted coils only. The descriptive all-channels table
+`chi2["scored_all"]` does include held coils: its `pf_current` and `total` entries count them, with residuals near
+zero by construction, and `chi2["scored_all_dof"]["n_channels"]` counts them as channels. For example, with 40 flux
+loops, 67 probes, 18 fitted F-coils, 6 held E-coils, the plasma current and 15 MSE chords, `n_data` is 141 and
+`scored_all["total"]["n"]` is 147. `record["coil_residuals"]` lists held and fitted coils (`coils_counted`).
+
+The free-boundary solve of each pass ("anchored forward solve", `kinetic.forward.ForwardModel`) takes the model's
+\f$ \langle j_\phi \rangle \f$ and pressure as TokaMaker `jphi-linterp` and `linterp` profiles and fits the coil
+currents in the same solve to the flux loops, probes and coil measurements, plus isoflux rows on a supplied
+boundary outline (the anchor, from a prior magnetic equilibrium). A solve counts as converged only when the solver
+converged and a warm re-solve reproduces the magnetic axis within 0.5 mm and \f$ q_0 \f$, \f$ l_i(3) \f$ and the
+plasma current within \f$ 10^{-3} \f$.
+
+## The current model in brief
+On the geometry of the current equilibrium,
+
+\f[ \langle \mathbf{J}\cdot\mathbf{B} \rangle = \sigma_{neo} \langle \mathbf{E}\cdot\mathbf{B} \rangle
+    + s_{bs} \langle \mathbf{J}\cdot\mathbf{B} \rangle_{BS} + s_{cd} \langle \mathbf{J}\cdot\mathbf{B} \rangle_{CD}
+    + \sum_k a_k g_k(\rho) \f]
+
+converted to the plain surface average \f$ \langle j_\phi \rangle \f$ by the Grad-Shafranov identity (see
+\ref doc_tokamaker_current_conventions), and \f$ p = p_{thermal}(n_e, T_e, n_i, T_i, n_{imp}) + s_{pf}\, p_{fast} \f$.
+
+- Ohmic part: the steady state of the flux-diffusion equation with the plasma current as boundary condition and
+  the neoclassical conductivity (Redl 2021) of the kinetic profiles.
+- Core: by default the time-averaged state with a resistive q floor at 1 (where the steady state's \f$ q \f$ on
+  axis falls below the floor, the resistivity in a central region is flattened until \f$ q \ge 1 \f$). What the
+  floor did is recorded.
+- Bootstrap current: Redl 2021, evaluated by TokaMaker's own bootstrap evaluation, multiplier \f$ s_{bs} \f$.
+- Driven current and fast-ion pressure: the fit takes them as arrays (`kinetic.current_model.SourceProfiles`) and
+  does not compute them itself. They come from a transport code or from the built-in neutral-beam model of
+  `TokaMaker.sources` (`SimpleBeamModel`; beam-driven current with `compute_nbcd=True`). That model flags its
+  driven current as not validated: `sources.to_source_profiles` passes a flagged driven current only with a stated
+  reason (`acknowledge=...`, otherwise it raises), and the flag and the reason travel with the arrays
+  (`SourceProfiles.convention["not_validated_acknowledged"]` and `["acknowledgement"]`).
+- Corrections: Gaussians \f$ g_k \f$ in \f$ \rho_{tor,norm} \f$ (centers 0.2, 0.5, 0.8 by default) with amplitudes
+  \f$ a_k \f$ in fractions of \f$ I_p \f$, a model-discrepancy term with a prior width of 0.02. Every result
+  records the amplitudes' prior chi-squared \f$ \sum_k (a_k / \sigma_k)^2 \f$, the largest \f$ |a_k| / \sigma_k \f$
+  and a diagnostic flag when the chi-squared exceeds `CurrentModelSettings.corr_prior_flag_level` (default 50,
+  provisional) in `record["correction_core_effect"]["prior_flag"]`: corrections far outside their priors mean the
+  model does not represent the measured current profile (for example one that has not yet relaxed early in a
+  discharge). The flag steers nothing and is not an acceptance criterion.
+  By default
+  (`CurrentModelSettings.corr_inner_shape='shelf_positive'`) the innermost correction keeps the plain Gaussian for a
+  zero or negative amplitude, and for a positive amplitude is held at its peak value from its center in to the axis
+  (a flat inner side), blended in smoothly over the amplitudes 0 to `corr_inner_shape_blend` (default 0.02): a
+  positive correction with the plain shape would add a current ring at \f$ \rho \f$ 0.2 that no measurement asks
+  for. The flat side keeps the plain Gaussian's normalization, so for a positive amplitude the amplitude is no
+  longer exactly the fraction of \f$ I_p \f$ carried (about 1.09 per unit amplitude for the default center and
+  width; recorded per correction as `inner_shape_current_ratio`). `corr_inner_shape='gaussian'` gives the plain
+  Gaussian for every amplitude. Inside the blend (\f$ 0 < a < \f$ `corr_inner_shape_blend`) the shape is curved in
+  its own amplitude, so a forward difference is not an accurate derivative there, least of all when its step
+  reaches across the end of the blend; an inaccurate column can predict a descent that no trial finds, and the fit
+  then stalls. While the center's innermost amplitude lies inside the blend, its Jacobian column is therefore a
+  central difference: the mean of the forward column and a backward one at the opposite of the same step (one more
+  consistent solve per Jacobian). The steps, the noise measurement and the stopping tests are those of every other
+  column, and every other column, as this one outside the blend or with `corr_inner_shape='gaussian'`, stays a
+  forward difference. The record says per column (`blend_central_column`) and per Jacobian
+  (`blend_central_column_used`) whether the central column was used.
+
+| Parameter | Meaning | Prior (mean, sigma) |
+|---|---|---|
+| `a_corr` | the correction amplitudes (free by default) | (0, 0.02) |
+| `s_press` | pressure factor: the pressure of the force balance is `s_press` times the kinetic pressure (thermal plus scaled fast-ion); the profiles, bootstrap current and conductivity are not scaled (free by default; recorded as `pressure_factor`, flagged outside 0.9 to 1.1) | (1, 0.10), provisional |
+| `ip_rel` | plasma-current target relative to the measured \f$ I_p \f$ (joins automatically, `ip_target='fitted'`) | none; its datum is the \f$ I_p \f$ row |
+| `s_bs` | bootstrap multiplier | (1, 0.5) |
+| `s_cd` | driven-current multiplier | (1, 0.25) |
+| `s_pfast` | fast-ion pressure multiplier | (1, 0.2) |
+| `s_temp` | temperature factor on \f$ T_e \f$ and \f$ T_i \f$ (thermal pressure, bootstrap current and conductivity follow) | (1, 0.10) |
+
+The default free set is `FitSettings.free = ('a_corr', 's_press')`, with `ip_rel` joining as above.
+
+**Moving anchor target (on by default).** After the fit with the supplied outline as the anchor target, every
+point of the target moves to the solved boundary (a full step, `anchor_follow_fraction` = 1.0; a value below 1
+moves it that fraction of the way) and the fit is repeated from the previous result, at most `anchor_follow_max_steps` = 8 moves.
+The moves start after a first fit that converged and, by default, also after one that stalled
+(`stalled_no_significant_descent`, which is not converged): `anchor_follow_after` = ('converged',
+'converged_within_noise', 'stalled_no_significant_descent'); `'max_iter'` may be added, and
+`anchor_follow_after=('converged', 'converged_within_noise')` starts them only after a converged first fit. A move is
+kept only if the refit converges and the fall of the fitted groups' \f$ \chi^2 \f$ exceeds both the measured \f$ \chi^2 \f$ noise and
+\f$ s^2 Q_{0.95}(k) \f$, the 95 % quantile of \f$ \chi^2 \f$ with \f$ k \f$ degrees of freedom scaled by the fit's
+\f$ \chi^2 \f$ per degree of freedom, where \f$ k \f$ is the share of the coil freedom held by the anchor that the
+move releases to the data (`anchor_keep_rule='significance'`, level `anchor_keep_alpha` = 0.05); the kept moves'
+\f$ k \f$ is subtracted from the reported degrees of freedom (`chi2['dof_anchor_boundary']`), and the covariance does
+not include the target's dependence on the parameters (stated in the record). `anchor_keep_rule='any_decrease'`
+keeps a move on any fall of that \f$ \chi^2 \f$. By default each point moves along the ray from the solved magnetic
+axis (`anchor_move_geometry='ray'`); `'normal'` moves it along the target's local outward normal to a crossing on the
+plasma side of the X-points within a window, caps each point's move, and treats the points near an active X-point
+as set by `anchor_xpoint_points` (`'move'`, `'hold'` at the outline, or `'drop'` their isoflux rows, with the
+remaining rows' weight raised so that the anchor's total weight is unchanged). The anchor's total weight never
+changes, the supplied outline stays the reference of every boundary record, and every step is in the record
+(`anchor_follow`). Per-move diagnostics that steer nothing are in `anchor_follow['move_diagnostics']`: for the first
+fit and each move tried, the solves and wall time of that fit and its summary (\f$ l_i \f$, \f$ q_{95} \f$, the
+closed-form axis \f$ q \f$, the pressure factor, the free parameters, the fitted groups' \f$ \chi^2 \f$ in all and by
+group), and for a move the target's points before and after it and the solved boundary points it went toward. `FitSettings(anchor_follow=False)` gives the fit of the supplied outline alone. By default the final covariance Jacobian is computed only for
+the fit that is returned (`anchor_follow_defer_final_jacobian`, a run-time option); the returned fit is the same as
+without it except when an earlier kept fit's final Jacobian would fail while a later one succeeds, which the record
+states. When no move is kept, the first fit is returned with its own status; a stalled first fit then stays
+`stalled_no_significant_descent`, after the solves of the moves tried. The record `anchor_follow['first_fit']` states
+the first fit's status, whether the moves could start and how many were tried. A fit whose first fit converges is the
+same for every value of `anchor_follow_after`.
+
+**Stated assumptions.**
+- Steady state: the ohmic current is the relaxed (steady-state) response; the slice carries no current history.
+- The kinetic profiles, \f$ Z_{eff} \f$ and the supplied sources are inputs, not fitted (only their multipliers).
+- Fixed axisymmetric equilibrium, isotropic pressure (the fast-ion pressure enters as \f$ (p_\parallel + 2 p_\perp)/3 \f$).
+- Either direction of the plasma current and of the toroidal field (see "Current and field directions" under
+  Conventions).
+
+**Opt-in items, not validated.** The experimental under-relaxation of the consistency loop (`pass_relaxation`),
+lagged Jacobian columns (`jacobian_steps="lagged"`), the noise retry and stall diagnostics of the fit, a
+finite-element order of 3 or 4 (`ForwardSettings.fe_order`, default 2), and any driven current from a built-in source model. Each is off by default and recorded when on.
+
+**Provisional defaults.** The anchor weight factor 3 (a lower factor fits the magnetics better and converges less
+often), the q-floor level 1, the prior width of the pressure factor and its flag range are proposals still under
+validation.
+
+## Internal inductance
+Two definitions are used and always named:
+
+- \f$ l_i(1) = \dfrac{\langle B_p^2 \rangle_V}{B_{p,a}^2} \f$ with \f$ B_{p,a} = \mu_0 I_p / L \f$ and \f$ L \f$ the
+  length of the boundary contour: TokaMaker's `get_stats()` default (`'std'`) normalization, which traces the
+  \f$ \hat{\psi} = 0.99 \f$ surface. It is the quantity of the consistency loop's state test.
+- \f$ l_i(3) = \dfrac{2 \int B_p^2\, dV}{\mu_0^2 I_p^2 R_{axis}} \f$: TokaMaker's `'iter'` normalization, which uses
+  no traced length. It is the quantity of the verified-convergence test, because the traced length of a diverted
+  boundary can jump by a few tenths of a percent between states that do not move.
+
+## Conventions
+- **Flux sign.** Flux-loop values in a `MeasurementSet` follow IMAS (COCOS 11): \f$ \psi_{11} = -2\pi\psi \f$ with
+  TokaMaker's \f$ \psi \f$ per radian (see \ref doc_tokamaker_recon_constraints). The forward solve's flux-loop
+  targets are converted to TokaMaker's \f$ 2\pi\psi \f$; field components, currents and the diamagnetic flux need no
+  conversion.
+- **MSE.** Coefficients in the IMAS order, frame and \f$ E_r \f$ status stated by the caller
+  (`meta['field_orientation']`, `meta['er_corrected']`); the fit models the chords on its positive-current solve
+  with `field_orientation` \f$ (\mathrm{sign}(I_p), 1) \f$ and refuses a set that states another one.
+- **Current and field directions.** A `MeasurementSet` and `F0` are given as measured, in the lab frame (toroidal
+  angle counter-clockwise seen from above). TokaMaker solves with a positive plasma current, so every slice is
+  solved in the positive-current frame: at \f$ |I_p| \f$, with `F0` of its own sign. Reversing the plasma current
+  is an exact symmetry of the Grad-Shafranov problem (\f$ \psi \to -\psi \f$, every toroidal current reversed,
+  \f$ F \f$ unchanged), so a slice with \f$ I_p < 0 \f$ is solved as its mirror image
+  (`kinetic.orientation`):
+
+  | quantity | sign used |
+  |---|---|
+  | inputs to the solve: flux loops and their absolute offset, probe fields, coil currents | times \f$ \mathrm{sign}(I_p) \f$; held-coil bounds built around the mapped measurement |
+  | plasma-current target | \f$ \lvert I_p \rvert \f$ |
+  | `F0`, diamagnetic flux, MSE angles, \f$ E_r \f$ | as given |
+  | modeled signals in the score and the records | lab frame: poloidal-field quantities times \f$ \mathrm{sign}(I_p) \f$; MSE with field orientation \f$ (\mathrm{sign}(I_p), 1) \f$ |
+  | coil and vertical stability coil currents in the records | lab frame (`coil_currents`; the solver's values under `solved_frame`) |
+  | q in the records | \f$ \lvert q \rvert \f$, with the signs beside it (`q`, entry `helicity`: \f$ \mathrm{sign}(I_p)\,\mathrm{sign}(B_T) \f$ is the sign of q in TokaMaker's own convention in the lab); the final solve's statistics (`final_center`, entry `stats`) also state \f$ \lvert q \rvert \f$, with the solver's signed values in `q_solver_signed` |
+  | driven current and beam or EC directions (`sources`) | relative to \f$ I_p \f$ (co-current positive), so the same for either direction |
+
+  The fit with \f$ I_p < 0 \f$ is then the fit with \f$ I_p > 0 \f$ of the mirror-image data, bit for bit, and
+  with \f$ B_T \f$ reversed the solve and the fit are the same except for the toroidal-field signs. The direction
+  is read from the first valid Ip sample and from `F0`; a set that states `meta['discharge_orientation']`
+  (`ip_sign`, `bt_sign`) or `meta['orientation_map']` that disagrees with them, or an Ip sample of the other
+  direction, is refused. A starting flux from a g-file enters the solver's convention (flux maximum on the axis)
+  with the sign \f$ -\mathrm{sign}(\mathrm{SIBRY} - \mathrm{SIMAG}) \f$ of that file (`kinetic.forward.psi_on_nodes`),
+  not with the sign of \f$ I_p \f$.
+
+  g-file: \ref OpenFUSIONToolkit.TokaMaker.reconstruction.kinetic_slice_result.save_geqdsk "save_geqdsk()" writes
+  by default the convention of a facility's own reconstruction files (`convention='facility'`): `CURRENT` signed as
+  \f$ I_p \f$, `BCENTR` and `FPOL` as \f$ B_T \f$, \f$ \psi \f$ increasing outward (`SIMAG < SIBRY`) with
+  `PPRIME` and `FFPRIM` the derivatives with respect to that \f$ \psi \f$, and `QPSI > 0`. It is TokaMaker's own
+  file with only the signs of the signed values changed, checked on read-back; the record lists the fields changed
+  and the sign checks. `convention='native'` writes TokaMaker's own file of the positive-current solve unchanged
+  (`CURRENT > 0`, `SIMAG > SIBRY`, `QPSI` and `FPOL` of the sign of \f$ B_T \f$; its `cocos` option applies). The
+  rule `QPSI > 0` is that of facility files with \f$ (I_p, B_T) \f$ = (+, -), (-, -) and (+, +); no file with
+  \f$ I_p < 0 \f$ and \f$ B_T > 0 \f$ was available to check it.
+- **Radial coordinate.** Model profiles live on \f$ \rho_{tor,norm} \f$ of the current equilibrium; kinetic inputs
+  are placed by the coordinate they carry, which the caller states (`assemble_kinetic_inputs(coordinate=...)`,
+  required, no default; `kinetic.current_model.KineticProfiles` on \f$ \hat{\psi} \f$). Profiles on
+  \f$ \rho_{tor,norm} \f$ are placed by the fit's own \f$ \rho_{tor,norm} \f$. Profiles on \f$ \psi_N \f$ are
+  placed by one of two rules (`assemble_kinetic_inputs(placement=...)`):
+  - `placement="psi_n"`, **the default**: \f$ \psi_N \f$ kept. Every profile point is used at the same
+    \f$ \psi_N \f$ on the fit's equilibrium, in every pass.
+  - `placement="minor_radius"`, **opt-in**: every pass places the profiles by normalized outboard-midplane minor
+    radius \f$ x = (R - R_{axis}) / (R_{sep} - R_{axis}) \f$, along the horizontal ray through the magnetic axis.
+    A point is used where the fit's current equilibrium has the same \f$ x \f$ that the producer's equilibrium had
+    at that point. \f$ n_e \f$, \f$ T_e \f$, \f$ T_i \f$, \f$ Z_{eff} \f$ (and with it the impurity and ion
+    densities) and the fast-ion density follow this map. The fast-ion pressure and the driven current
+    (`SourceProfiles`) do not.
+
+  Limits of the opt-in:
+  - It needs the outboard-midplane table of the producer's equilibrium (`midplane_radius`), and it is refused for
+    profiles on \f$ \rho_{tor,norm} \f$.
+  - It falls back to \f$ \psi_N \f$ kept in two cases: when no map can be built from that table (no table, or a
+    check of the table fails), and when the fit does not start under the placement, in which case the whole fit is
+    made once more with \f$ \psi_N \f$ kept. A fallback is never silent: it is warned about and recorded with its
+    reason (`placement`, entry `fallback`).
+  - The reported uncertainties (covariance and sigmas) do not include the placement's dependence on the fit
+    parameters. Each Jacobian column holds the map of its pass fixed, so this derivative is left out (stated in the
+    record, `placement`, entry `covariance_note`).
+
+  The record `placement` also states the producer's table, the map on the converged equilibrium, the label residual
+  at convergence and the label change in every pass. None of these steers the fit. When the kinetic inputs carry the
+  outboard-midplane major radius of the equilibrium that produced them, the record `radial_coordinate` states how far
+  the fitted flux surfaces sit from those surfaces in real space (the largest \f$ |\Delta R| \f$ and the value at the
+  edge); it steers nothing.
+- **Pressure frame.** TokaMaker solves with zero pressure at the boundary; the separatrix pressure is carried
+  separately, and the g-file written by
+  \ref OpenFUSIONToolkit.TokaMaker.reconstruction.kinetic_slice_result.save_geqdsk "save_geqdsk()" holds the full
+  pressure (TokaMaker's `lcfs_pressure`); its record states the fitted pressure factor, for which the g-file format
+  has no field.
+
+## Use
+```python
+from OpenFUSIONToolkit import OFT_env
+from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_reconstruction, kinetic_slice_data
+from OpenFUSIONToolkit.TokaMaker.kinetic.fit import FitSettings
+
+myOFT = OFT_env(nthreads=2)
+recon = kinetic_reconstruction(myOFT, 'mesh.h5', machine={'vsc': {'F9A': 1.0, 'F9B': -1.0}, 'r0': 1.6955},
+                               fit_settings=FitSettings())      # settings objects of the helper package
+data = kinetic_slice_data(measurements, kinetics, sources, boundary, F0, start=psi_nodes,
+                          initial_profiles=(x, jphi, p))   # first solve of a new solver
+result = recon.run(data, measurements.time, mode='slice')   # mode is required
+print(result.status, result.free, result.theta, result.sigma)
+result.save_geqdsk('g_fit')        # full pressure, facility sign convention (see Conventions)
+result.record                      # every setting, default and diagnostic in effect
+```
+
+- `measurements`: `kinetic.interfaces.MeasurementSet` (built by hand, by
+  `kinetic.adapters.imas_json.measurements_from_imas` from IMAS JSON, or by a machine module such as
+  `machines.d3d.to_measurement_set`). The IMAS reader
+  follows the data dictionary of major version 3 (COCOS 11): it reads and records each IDS's data-dictionary version
+  and refuses another major version, a COCOS other than 11 or an IDS without a stated version (the caller may state
+  it, `data_dictionary=`); it takes the IDS time base of `homogeneous_time = 1`; it leaves saddle and other
+  non-toroidal flux loops invalid with the reason recorded; it reads probe lengths; and it needs `coil_roles` for
+  the coil currents and `mse_er_corrected` for MSE.
+- `kinetics`: `kinetic.kinetics.assemble_kinetic_inputs(...)` (on \f$ \psi_N \f$ or \f$ \rho_{tor,norm} \f$, stated
+  by the required `coordinate`; profiles on \f$ \psi_N \f$ are used on the fit's own \f$ \psi_N \f$ unless
+  `placement="minor_radius"` is chosen, see Conventions; with the checked
+  \f$ Z_{eff} \f$ source rule and the required ion-temperature coverage check `ti_coverage`: a slice whose
+  \f$ T_i \f$ is not measured inside the boundary is refused unless an assumption is named) or
+  `kinetic.current_model.KineticProfiles` (on \f$ \hat{\psi} \f$).
+- `sources`: `kinetic.current_model.SourceProfiles` (`SourceProfiles(psi_n)` for none).
+- `boundary`: the anchor outline (R, Z) [m]; `F0` = \f$ R B_\phi \f$ [T m] signed; `start`: \f$ \psi \f$ on the
+  solver's nodes, or a callable that returns it from the solver's node coordinates (for example
+  `lambda nodes: psi_on_nodes(nodes, ...)` with `kinetic.forward.psi_on_nodes` of a prior g-file). With finite
+  elements of order 2 (the default) or more the solver has nodes that are not mesh vertices, known only once the
+  reconstruction has set up its solver inside `run()`: the callable is called then. A new solver has no solved equilibrium to
+  evaluate the current model on, so the first run from \f$ \psi \f$ also needs `initial_profiles` = \f$ (\hat{\psi},
+  \langle j_\phi \rangle, p) \f$ for one starting solve (for example the prior equilibrium's current density and the
+  kinetic pressure); it is a starting state, not part of the answer.
+- Settings: `forward_settings` (`kinetic.forward.ForwardSettings`), `fit_settings` (`kinetic.fit.FitSettings`),
+  `model_settings` (`kinetic.current_model.CurrentModelSettings`) and `speed` (`kinetic.speed.SpeedSettings`) are
+  the helper package's own objects with their own defaults; nothing is renamed. `FitSettings.priors`, `bounds` and
+  `max_step` are keyed by the parameter family names of the table above (for example `priors={'a_corr': (0.0,
+  0.02)}` sets the prior of every correction amplitude); an unknown name is refused. The consistency loop's test on
+  the probe correction has its own threshold, `CurrentModelSettings.probe_tol_sigma` (in probe sigmas; the same
+  default value as `pass_tol`). `result.record['settings']` holds the fit settings as the caller passed them.
+
+### From a g-file and measured data to a fit
+A prior equilibrium (a g-file, for example the facility's own reconstruction of the slice) gives the anchor
+outline, the starting flux, the starting current and the geometry a beam model needs; the measured data give the
+measurement set and the kinetic profiles. Every step is a public call (`measurements`, `kinetics` and `recon` as
+in the block above, as the example notebook builds them for its synthetic slice; `beams`, `ions`, the profiles on
+`G.rho`, the slice time `t` and `e_r_on_chords` are the caller's):
+
+```python
+import numpy as np
+from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
+from OpenFUSIONToolkit.TokaMaker.kinetic.gfile_geometry import gfile_geometry
+from OpenFUSIONToolkit.TokaMaker.kinetic.forward import psi_on_nodes
+from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_er_correction
+from OpenFUSIONToolkit.TokaMaker.sources import FluxSurfaceField, SimpleBeamModel, to_source_profiles
+
+eq = GEQDSKEquilibrium('g_prior', cocos=1)            # TokaMaker's own reader; state the file's COCOS
+geo = gfile_geometry(eq)                              # surfaces traced on the bicubic flux map
+G = geo.geometry                                      # rho, dV/drho, trapped fraction, <R>, <1/R> on rho_tor_norm
+
+# MSE: remove the electric-field terms with E_R on the chords (its source is the caller's)
+mse = measurements.groups['mse']
+pts = (mse.geometry['r'], mse.geometry['z'])
+mse.measured = mse_er_correction(mse.measured, mse.geometry['coefficients'], geo.field(*pts), e_r_on_chords,
+                                 quantity=mse.meta.get('quantity', 'polarisation_angle'))
+mse.meta['er_corrected'] = True
+
+# beams on the prior equilibrium's geometry (kinetic profiles evaluated on G.rho by the caller)
+field = FluxSurfaceField(*geo.field_surfaces(), geo.b_of_rz)
+beam = SimpleBeamModel(beams, smoothing_width=0.05, compute_nbcd=True).compute(
+    G.rho, time=t, ne=ne, te_ev=te, ions=ions, zeff=zeff, ft=G.trapped_fraction, B0=G.B0, R0=G.R0,
+    dvol_drho=G.dvol_drho, rho_of_rz=geo.rho_of_rz, field=field)
+sources = to_source_profiles(beam, acknowledge='built-in driven current used for this fit')
+
+# starting state: the prior flux on the solver's nodes and the prior <j_phi> with the kinetic pressure
+x = np.linspace(0.0, 1.0, 129)
+start = lambda nodes: psi_on_nodes(nodes, eq.R_grid, eq.Z_grid, eq.psi_RZ, -np.sign(eq.psi_boundary - eq.psi_axis))
+init = (x, geo.jphi(x), kinetics.thermal_pressure_at(psi_n=x, rho=geo.rho_of_psi_n(x)))
+data = kinetic_slice_data(measurements, kinetics, sources, np.column_stack((eq.boundary_R, eq.boundary_Z)),
+                          eq.R_center * eq.B_center, start=start, initial_profiles=init)
+result = recon.run(data, measurements.time, mode='slice')
+```
+
+- `gfile_geometry` normalizes rho to the toroidal flux inside the file's boundary (traced to
+  \f$ \psi_N = 0.999 \f$, the rest extrapolated and recorded); `geo.jphi` is the plain \f$ \langle j_\phi
+  \rangle = p'\langle R \rangle + FF'\langle 1/R \rangle/\mu_0 \f$ of the file in the fit's positive-current frame,
+  the starting current only. `geo.field` takes its signs from the file's COCOS. The resolution arguments and the
+  conventions are in the module's documentation (`kinetic.gfile_geometry`).
+- `mse_er_correction` is exact for the coefficient form: it solves the form for the \f$ B_Z \f$ the chord saw and
+  evaluates it again without the electric field (for chords with only \f$ A_1, A_2, A_5 \f$ this is
+  \f$ \tan\gamma - A_5 E_R/(A_2 B_\phi) \f$). Where \f$ E_R \f$ comes from, and what to do with chords outside the
+  range where it is known, belong to the caller or a machine module.
+- The record holds flags for the reader (`record['flags']`; they steer nothing): an X-point of the fit more than
+  15 mm from its reference X-point, the boundary more than 5 mm from the reference at the outboard midplane, a kept
+  move of the anchor target with a point that jumped (moved more than both the relative cap of the move and 15 mm),
+  a kept move with a point beyond a solved X-point, and the closed-form axis \f$ q \f$ more than 5 % from its
+  cross-check (`q_axis_cross_check`, below).
+- The safety factor at the magnetic axis (`record['q_axis']`, a record that steers nothing). The statistic `q_0`
+  of `record['q']` is the closed-form axis value `q_axis['q0']`; \f$ q \f$ at \f$ \hat{\psi} = 0.02 \f$, the
+  solver's own `q_0`, is kept beside it as `record['q']['q_psin_0p02']`, and the solver's statistics
+  (`record['final_center']['stats']`) are unchanged. `q_axis['q0']` is the closed form
+  \f$ q_0 = |F_0| / (R_0 \sqrt{\psi_{RR}\psi_{ZZ} - \psi_{RZ}^2}) \f$ at the axis, with the second derivatives of
+  \f$ \psi \f$ from a least-squares quadratic fit on the 48 solver nodes nearest the axis (with elements of order 2
+  the second derivatives are constant on each element, so a patch of elements is needed); `patch_sensitivity`
+  repeats it with 24 and 96 nodes. `cross_check` extrapolates the traced \f$ q \f$ on
+  \f$ \hat{\psi} = 0.01 \ldots 0.03 \f$ linearly to the axis and states the difference. `profile` gives
+  \f$ q \f$ on \f$ \hat{\psi} = 0 \f$ (the closed form) and 100 points from 0.01 to 0.995 (traced; the outer limit
+  is fixed, a failed trace is NaN). On a Solov'ev equilibrium with known \f$ q_0 \f$ the closed form is within
+  0.1-0.4 % on the test meshes. The flag `record['flags']['q_axis_cross_check']` is set when the closed form and
+  the cross-check differ by more than 5 % (`fit.FLAG_Q_AXIS_CROSS_CHECK_REL`); it steers nothing.
+
+Set the environment variable `GFORTRAN_UNBUFFERED_PRECONNECTED=y` in the shell before Python starts (setting it
+from inside Python has no effect once the Fortran runtime is loaded): the forward model reads the solver's
+per-iteration output (residual history, vertical stability coil current), and without it that output may arrive
+buffered. The record says whether the variable was set when OpenFUSIONToolkit was imported (`history_capture`).
+With buffered output a solve can fail to find its own iteration lines and stop with an error. For the same reason
+the TokaMaker object's print setting (`settings.pm`, on by default) must stay on: a solver with it off prints no
+iteration lines and is refused by name (`kinetic.forward.SolverOutputDisabled`).
+
+## What is device-specific: the machine module
+Everything device-specific is an argument: the mesh, the vertical stability coil pairing and the reference radius
+(`machine`), sensor geometry and uncertainties (inside the `MeasurementSet`), coil roles, the anchor outline, the
+kinetic profiles and the sources. A machine module (`OpenFUSIONToolkit.machines`, starting with DIII-D) builds the
+measurement set and the sources from a device's own data: the coil names and the sensor tables of the user's EFIT
+machine description, EFIT k-file and stored-array readers with EFIT's uncertainty rules, their conversion to the
+`MeasurementSet` above (`machines.d3d.to_measurement_set`: flux-loop storage form and offset, coil roles, MSE stated
+as E_r-corrected or not, the discharge's current and field directions with the signed `F0` to pass to the fit), the
+transport-code source arrays as `SourceProfiles`, and a data fetch that writes everything fetched for a discharge
+into one file, from which one call gives the inputs of a kinetic fit of one slice (measurement set, profiles,
+beams, transport-code sources, the EFIT run's g-file and boundary). The vertical stability coil pairing, the
+reference radius and the choices listed below stay the caller's; the class does not import the module.
+
+## DIII-D data: fetch, discharge file and fit inputs
+The DIII-D module (`from OpenFUSIONToolkit.machines import d3d`) is used in this order: fetch a discharge into its
+discharge file, look at what the file holds, take the tables of one time with the measurement groups of the kind of
+fit wanted, and pass them to the fit.
+
+### What you need
+- An ssh login (`user@login-host`, or an alias of your own ssh configuration) on a host that reaches the data
+  server, with a Python that has `numpy` and `MDSplus` there (the commands that load them are `setup`).
+- An absolute scratch directory on that host (the pull writes one file there and removes it).
+- The name of the EFIT tree whose measurement block is your reconstruction input, and a machine description in the
+  order of that EFIT's arrays: your EFIT `mhdin.dat` (`device='mhdin.dat'`), or the public OMAS description of the
+  period (`d3d.device_from_omas('<omas>/machine_mappings/support_files/d3d/<period>/mhdin_ods.json')`, passed as
+  `device=`; it states no probe averaging count, so give `probe_n_avg=` there or when the measurement set is built).
+- Locally: OpenFUSIONToolkit with `h5py` (already a dependency). Fetching and the discharge file use only `numpy` and
+  `h5py` and work without the compiled library; building the tables uses the solver's readers.
+
+### Connection
+The module never logs in. It uses only an ssh connection you opened yourself, so no call can make a failed or new
+login attempt (facilities that count failed logins can block your address). Open one connection first, with
+connection sharing in your ssh configuration, for example in `~/.ssh/config`:
+```
+Host <alias>
+    HostName <login host>
+    User <user>
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 4h
+```
+then run `ssh <alias>` yourself, log in, and leave it (or exit: `ControlPersist` keeps the connection). Pass the same
+socket path to the module as `control_path` (with `%r`, `%h`, `%p` expanded, for example
+`~/.ssh/cm-<user>@<login host>:22`). Before every remote command the module checks that socket (`ssh -O check`), and
+every remote command runs with `ControlMaster=no`, `ProxyCommand=false` and `BatchMode=yes`: when the connection is
+closed the fetch stops at once with `the ssh connection you opened is not open ... open it first`; open it again
+yourself and call again. Nothing is retried and no other mode or host is tried. `allow_new_login=True` is the only
+way to let ssh connect and authenticate on its own; it is never chosen for you.
+
+### The one call
+```python
+from OpenFUSIONToolkit.machines import d3d
+
+conn = d3d.Connection(host='<alias>', server='<data server>', scratch_dir='/scratch/<user>/oft',
+                      control_path='~/.ssh/cm-<user>@<login host>:22',
+                      setup=[['module', 'load', '<module with MDSplus>']])
+report = d3d.fetch_discharge(147131, 'd147131.h5', conn, efit_tree='<EFIT tree>', device='mhdin.dat')
+print(d3d.describe_shot_file('d147131.h5'))
+```
+Only the EFIT run's magnetic
+measurements are fetched by default. Add what you need with the options below; calling again on the same file fetches
+only what it does not hold yet (for example `mse=True` later adds MSE and refetches nothing else). Each call issues
+one remote pull and one copy back for everything it fetches (each after the socket check), plus one copy per k-file;
+a call that finds everything in the file issues no remote command. `dry_run=True` returns the connection mode and
+every command that would run, and runs none. `times=[...]` reports whether each fetched item covers those slice
+times.
+
+| Option | Item | Default | What is fetched |
+|--------|------|---------|-----------------|
+| `efit_tree` | `magnetics` | required | flux loops, probes, coil currents, Ip, diamagnetic flux, `MTIME`, and the run's `BCENTR`, `RZERO` |
+| `mse=True` | `mse` | off | the EFIT run's MSE angles, uncertainties, weights and chord geometry |
+| `equilibrium=True` | `equilibrium` | off | the rest of the EFIT run's g-file block (grids, flux, profiles, boundary, limiter), for the g-file of a slice |
+| `kfiles=[...]` | `kfiles` | none | k-files copied from absolute paths on the login host (`d3d.add_kfile` stores local ones) |
+| `thomson_tree` | `thomson` | off | Thomson density and temperature with errors, time, R, Z (`thomson_systems`, `thomson_revision`) |
+| `profile_tree` | `profiles` | off | fitted n_e, T_e, T_i, n_imp and rotation profiles |
+| `beam_tree` | `beams` | off | power (by its tag and by the source's node path), time, voltage, the source's scalar voltage and gas of each neutral beam |
+| `transport_tree` | `transport_code` | off | stored fast-ion pressure and driven current |
+| `extra=[(tree, expression)]` | `extra` | none | any further node |
+
+What a node of an EFIT item must be, decided by what a fit needs, not by what a complete tree would hold:
+
+| Item | Required | Optional (recorded as `not available` when the tree has none) |
+|------|----------|---------------------------------------------------------------|
+| `magnetics` | `MTIME`; measured values and fit weights: `SILOPT`, `FWTSI`, `EXPMPI`, `FWTMP2`, `FCCURT`, `FWTFC`, `ECCURT`, `FWTEC`; `PLASMA` | stored uncertainties `SIGSIL`, `SIGMPI`, `SIGFCC`, `SIGECC`, `SIGPASMA`; chi-squared `SAISIL`, `SAIMPI`, `CHIFCC`, `CHIECC`, `CHIPASMA`; computed signals `CSILOP`, `CMPR2`, `CCBRSP`, `CECURR`, `CPASMA`; the Ip weight `FWTPASMA`; the diamagnetic group; `BCENTR`, `RZERO`, `GTIME`; the reference flux `PSIREF` with its time base `ATIME`, from the run's a-file results |
+| `mse` | `TANGAM`, `FWTGAM`, `RRGAM`, `ZZGAM`, `A1GAM` .. `A4GAM` | `SIGGAM`, `CMGAM`, `CHIGAM`, `A5GAM` .. `A7GAM` (absent ones are taken as 0, and recorded) |
+| `equilibrium` | `R`, `Z`, `PSIRZ`, `RMAXIS`, `ZMAXIS`, `SSIMAG`, `SSIBRY`, `CPASMA`, `FPOL`, `PRES`, `FFPRIM`, `PPRIME`, `QPSI`, `NBBBS`, `RBBBS`, `ZBBBS` | `XLIM`, `YLIM` |
+
+An optional node or item the server cannot deliver is recorded as `not available` with the server's reason, and the
+fetch goes on. A missing required node of the `magnetics` item raises `d3d.FetchError` naming the node, after storing
+what was fetched.
+
+### What the discharge file contains
+One HDF5 file per discharge. Every fetched node is a group with `data` (and `dim0`, `dim1` when the server gives
+them) and the attributes `tree`, `expression` (the exact node), `item`, `status`, `reason`, `units` (as the server
+states them; often empty), `reader_units` (what the module's readers take the values to be), `request` and
+`data_sha256`. Values are stored as the server returned them: no unit, sign or time conversion happens when the file
+is written. Every read checks each node against its checksum and refuses a node changed after it was written. Every
+change is made on a copy that replaces the file only when complete, so a fetch that stops never leaves a damaged file
+(a leftover `<file>.writing-<n>` from a stopped process can be deleted).
+
+| Path | Holds |
+|------|-------|
+| `/meta` | discharge, creation time, code version, conventions; per item and source the status (`fetched`, `not available`, `failed`, `not fetched`; an item never asked for is absent) with the reason and the missing nodes |
+| `/meta/requests/NNN` | the exact request of each call: options, node lists, commands, outcome |
+| `/device` | the machine description used: your `mhdin.dat` as stored bytes (read when the tables are built), or the tables of a `Device`; file name and SHA-256 |
+| `/efit/<tree>/measurements/<NODE>` | the EFIT run's measurement block (`SILOPT`, `EXPMPI`, `FCCURT`, `ECCURT`, `PLASMA`, ...) |
+| `/efit/<tree>/geqdsk/<NODE>` | `BCENTR`, `RZERO`, `GTIME`; the rest of the g-file block with `equilibrium=True` |
+| `/efit/<tree>/mse/<NODE>` | MSE arrays and geometry |
+| `/efit/<source>/kfiles/<name>` | k-file text, origin, SHA-256, slice time |
+| `/thomson/<tree>/<SYSTEM>/<QUANTITY>` | Thomson scattering |
+| `/profiles/<tree>/<NODE>` | fitted profiles |
+| `/beams/<tree>/<BEAM>/<FIELD>` | neutral beams |
+| `/transport_code/<tree>/<POINT>` | transport-code points |
+| `/extra/<tree>/<nNNN>` | further nodes |
+
+`d3d.read_shot_file(path)` returns the file as a plain nested dictionary, `d3d.describe_shot_file(path)` lists it.
+
+### From the file to the fit
+`d3d.slice_tables(file, t, fit=...)` takes one stored EFIT time `t` [s] and builds the measurement groups of the kind
+of fit; a time that is not stored is refused with the nearest stored times. The EFIT run's stored arrays do not state
+the averaging window or the storage form of the loop fluxes, so both are stated (`time_window`, `flux_storage`, and
+`flux_reference` for relative storage); with `kfile=True` the stored k-file at `t` is read instead and states them
+itself. MSE is never included unless the kind of fit asks for it. Units the server did not state (often all of
+them, `MTIME` included) are read in the documented reader units, and this is recorded in `meta["assumptions"]`.
+
+#### The flux loops' common offset
+With relative storage the loops are measured against a reference loop, so their common offset has to be modeled.
+`slice_tables(..., flux_offset=...)` states the model on the stored-array route (`d3d.FLUX_OFFSET_MODELS`):
+- `"reference"` (default): the loops are scored relative to the reference loop (`flux_reference`); its measured
+  flux `PSIREF` fixes the offset, with no freedom.
+- `"fitted"`: the loops are scored absolutely plus ONE additive offset `c`, common to all loops and fitted in closed
+  form in the score, with one prior row `(c - c0) / s0` on it: `c0 = -absolute_offset` is the measured reference
+  flux expressed as an offset, and `s0` is the reference loop's own uncertainty (`1 / FWTSI` of that loop). This is
+  the model of an EFIT run that fits its reference flux. The prior row counts as one datum and the offset as one
+  parameter in the degrees of freedom (`chi2["n_data_flux_offset_prior"]`, `chi2["n_params_flux_offset"]`); when
+  the reference loop is not valid the prior row is absent and the offset is fitted to the loops alone. The forward
+  solve's loop targets (`measured + absolute_offset`) are the same in both models. Only with
+  `flux_storage='relative'`; `to_constraints` refuses such tables (the solver's constraints cannot fit an offset).
+
+#### Where uncertainties come from
+No uncertainty is ever assumed; `meta["uncertainty_source"]` records the one used for every group.
+- **The EFIT run's stored fit weights**: an EFIT run writes each fit weight already divided by the channel's
+  uncertainty (`FWT = w / SIG`; its chi-squared is `((measured - computed) x FWT)^2`). The tables take the
+  uncertainty as `1 / FWT` with weight 1; a channel with `FWT = 0` was not fitted. When the tree also holds the
+  stored uncertainty (`SIGSIL`, `SIGMPI`, `SIGFCC`, `SIGECC`, `SIGDIA`, `SIGGAM`), `SIG x FWT` must be 1 on every
+  weighted channel (relative `1e-6`), else the group is refused. Every table records `weight_convention="folded"`.
+- **The plasma current**: many runs store no Ip weight or uncertainty (`FWTPASMA`, `SIGPASMA`). Then
+  `slice_tables(..., ip_sigma=...)` is required: `ip_sigma='kfile'` uses EFIT's bit rule
+  `max(SERROR |Ip|, VBIT BITIP)` (the k-file reader's rule) with the constants of a k-file of the discharge in the
+  file (`kfiles=[...]` or `d3d.add_kfile`; the one at `t`, else the only one, else name it with `ip_kfile=`), or
+  `ip_sigma=<value in A>` states it.
+- **The E-coils**: the stored arrays do not say what the EFIT run did with the measured E-coil currents (EFIT's
+  `IECURR` is a namelist option). By default every E-coil is `"fitted"` (`d3d.E_COIL_ROLE_DEFAULT`): its current
+  is a scored measurement row with its uncertainty, fitted like the F-coils. `slice_tables(..., e_coil_role=...)`
+  states another role for every E-coil (`d3d.E_COIL_ROLES`): `"held"` (currents held at the measured values, as
+  `IECURR = 1`) or `"free"` (no constraint in the solve, scored as a cross-check). Fitted and free E-coils need an
+  uncertainty: the stored one, or `e_coil_sigma='kfile'` (EFIT's bit rule `max(SERROR |I|, VBIT BITEC)` with the
+  k-file of `ip_sigma='kfile'`) or a value in A; when the arrays hold none and none is stated, the call is refused
+  and names these arguments (no uncertainty is assumed and no other role is taken). `"held"` is the right choice
+  for a comparison with an EFIT run that held its E-coil currents. The table records the role
+  (`meta["e_coil_role"]`, `stated` False for the default) and every coil that is not scored
+  (`meta["not_scored"]`). A k-file states `IECURR` itself.
+- **A rule-based model on the run's k-file**: fetch the k-file at `t` (`kfiles=[...]`, or `d3d.add_kfile`) and call
+  `slice_tables(..., kfile=True, sigma_model=...)` naming the model: `'efit_kersil'` (with
+  `kersil_reference='source'` or `'siref'`; `ERRSIL`, `SICONT`, `ERSIL8` from the k-file, or
+  `efit_constants=d3d.EFIT_DEFAULTS`) or `'efit_vbit'` (`SERROR`, `VBIT` from the k-file, or `serror=`, `vbit=`), with
+  the k-file's digitizer bits (or `allow_missing_bits=True` to take a zero floor explicitly). `sigma_model` has no
+  default here.
+
+#### Coil turns
+The tables give F-coil currents in amperes per turn of the machine description (`FCCURT / TURNFC`, `BRSP / TURNFC`);
+the solver's coil current is per turn of the mesh's coil region, and a mesh may carry other turn counts (a mesh with
+one turn per coil region is common). `to_measurement_set` and `to_constraints` therefore need the mesh's coil turns
+whenever coil currents are converted, and `d3d.coil_turns_check` compares them with the description's: a mismatch is
+refused unless you state `coil_turn_conversion='per_mesh_turn'` (ampere-turns per mesh turn). The record
+(`meta["coil_turns"]`) names the coils that differ.
+```python
+from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
+mesh_coils = load_gs_mesh('<mesh file>')[3]          # {coil name: {..., 'nturns': ...}}
+```
+
+Magnetics only (flux loops, probes, coil currents, Ip, and the diamagnetic flux when fetched):
+```python
+st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics', time_window=0.02, flux_storage='absolute',
+                      ip_sigma='kfile', e_coil_sigma='kfile')   # or kfile=True with a named sigma_model
+coil_index = {k: v['id'] for k, v in mygs.coil_sets.items()}     # mygs: the TokaMaker object
+cons = d3d.to_constraints(st, coil_index, mesh_coil_turns=mesh_coils)   # the solver's reconstruction constraints
+```
+Magnetics and MSE (fetched with `mse=True`; whether the angles are E_r-corrected is stated):
+```python
+st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics_mse', er_corrected=True, time_window=0.02,
+                      flux_storage='absolute', ip_sigma='kfile', e_coil_sigma='kfile')
+ms = d3d.to_measurement_set(st, mesh_coil_turns=mesh_coils)
+```
+
+#### MSE and the radial electric field
+The kinetic fit uses MSE only when its angles are declared E_r-corrected. For angles that are not, the module can
+remove the E_r effect itself, as an explicit step (`mse_er` of `d3d.kinetic_inputs`, or `d3d.er_correct_mse` on the
+tables built with `er_corrected=False`):
+- E_r at the outboard midplane from the radial force balance of the impurity the charge-exchange measurement sees,
+  `E_R = (1 / (Z e n_Z)) dp_Z/dR - omega_phi R B_Z` with the poloidal rotation neglected (stated), from the file's
+  profile fits `ZDENSFIT`, `ITEMPFIT` (taken as the impurity temperature) and `TROTFIT`
+  (`d3d.er_from_profile_fits`; K. H. Burrell, Phys. Plasmas 4, 1499 (1997)), on an equilibrium's midplane map
+  (`psi_N`, major radius and signed `B_Z` against the profile coordinate; `d3d.midplane_map` gives it from a g-file
+  geometry). Or pass your own E_r table.
+- At each chord, `E_R = E_r,mid(psi_N) (d psi_N/dR)(chord) / (d psi_N/dR)_mid(psi_N)` (E_r is a flux function times
+  `grad psi`), and the field `(B_R, B_phi, B_Z)` of the equilibrium at the chord (`d3d.mse_er_on_chords`; B. W. Rice
+  et al., Phys. Rev. Lett. 79, 2694 (1997)). Chords outside the E_r table or the plasma are dropped up to
+  `max_dropped` (stated, no default); more are refused.
+- The correction itself is the kinetic package's `diagnostics.mse_er_correction` (above); the corrected table states
+  `er_corrected=True`, keeps the uncorrected angles and records `E_R`, the field and the dropped chords. With the
+  equilibrium part of `d3d.kinetic_inputs`, its g-file geometry gives `psi_N(R, Z)`, the field and the midplane map. Without the needed profiles the step refuses;
+  uncorrected MSE can still be scored by stating `er_corrected=False`, and the fit then does not fit it.
+
+#### Kinetic: from the file to the inputs of the fit
+Fetch what a kinetic fit needs into the discharge file, then take one slice in one call:
+```python
+d3d.fetch_discharge(147131, 'd147131.h5', conn, efit_tree='<EFIT tree>', device='mhdin.dat', mse=True,
+                    equilibrium=True, profile_tree='<profile tree>', beam_tree='<beam tree>',
+                    kfiles=['/<path on the login host>/<k-file>'])
+ki = d3d.kinetic_inputs(
+    'd147131.h5', 2.5,
+    measurements=dict(time_window=0.02, flux_storage='absolute', ip_sigma='kfile', e_coil_sigma='kfile', mse=True,
+                      er_corrected=False, mesh_coil_turns=mesh_coils),
+    mse_er=dict(max_dropped=1, from_profile_fits=dict(max_gap_s=0.04, coordinate='rho_tor_norm', z_imp=6.0,
+                                                      rotation_sign=1, poloidal_rotation='neglected')),
+    profiles=dict(max_gap_s=0.04, coordinate='rho_tor_norm',      # what the profile fits' coordinate is
+                  assemble=dict(zeff_candidates=..., zeff_source=..., zeff_rule=dict(thresholds=...), z_imp=6.0,
+                                ti_coverage=..., n_fast=...)),
+    beams=dict(time_window=0.02, geometry=<beam lines>, min_power_w=<W>),
+    equilibrium=dict(gfile='g147131.02500', cocos=1))
+print(ki['parts'])          # every part: present, or absent with the reason
+eq = ki['equilibrium']
+data = kinetic_slice_data(ki['measurements'], ki['kinetics'], sources, eq['boundary'], ki['F0'], start=eq['start'],
+                          initial_profiles=(*eq['jphi'], pressure))
+```
+The result holds the measurement set (`ki['measurements']`), the profile fits in m^-3, eV and rad/s with their unit
+table (`ki['profiles']['units']`), the assembled kinetic inputs (`ki['kinetics']`), the neutral beams as the sources
+module's `NeutralBeam` objects (`ki['beams']`), the stored transport-code sources when asked for
+(`transport_code=dict(source=..., rho=..., max_gap_s=...)`, `rho='stored'` for the run's own radial grid; a time
+the run does not cover is refused), which source of the fast-ion pressure and the driven current the slice uses
+(`fast_ion_source=`: `'beam_model'`, the default, `'transport_code'` or `'transport_code_where_covered'`; recorded in
+`ki['fast_ion_source']`, with the transport-code sources in `ki['sources']` when that route is used), the EFIT run's
+g-file written with TokaMaker's writer, its boundary, its g-file geometry (`eq['geometry']`, the beam model's
+geometry as in "From a g-file and measured data to a fit"), the starting flux as a callable of the solver's nodes
+(`eq['start']`) and the starting current (`eq['jphi']`) (`ki['equilibrium']`), the discharge's directions and the
+signed `F0` (`ki['F0']`). A part asked for that cannot be built raises; nothing is skipped silently. Profile units:
+an empty or unknown stored unit is refused unless stated (`profiles=dict(..., units={'ITEMPFIT': 'keV'})`; a time
+dimension stored with no unit: `time_axis=(1, 'ms')`; for the beam nodes `beams=dict(..., time_axis='ms')`).
+Beams: the power is read from the node fetched by its tag, else by the source's node path (both holding different
+data is refused); the full energy from the time-dependent voltage, else from the source's stored scalar voltage; the
+node and rule used are recorded per beam (`ki['beam_record']`).
+Profiles from an IDA-lite file: `profiles=dict(ida_lite=dict(path=..., time_unit='ms', max_offset_s=...),
+fallback='profile_fits', max_gap_s=..., coordinate=...)` reads n_e, T_e, the carbon temperature (as T_i), the carbon
+density and rotation on the file's psi_N (`d3d.ida_lite_profiles`). The profile fits of the discharge file are an
+explicit alternative, never a default: they are used in place of an absent or non-covering IDA-lite file only when
+you state `fallback='profile_fits'` (with the default `fallback=None` such a slice is refused); the route used is
+recorded (`ki['profiles']['route']`).
+
+#### Further readers and stated defaults
+| Call | Reads | Gives |
+|------|-------|-------|
+| `d3d.ida_lite_profiles(..., quantities=..., raw_points=...)` | the IDA-lite file's `Zeff`, `q`, `Rmaj_midplane`, `E_r`, `dPsiN_dR_midplane` (`d3d.IDA_LITE_QUANTITIES`) and the raw carbon density and temperature points (`d3d.IDA_LITE_RAW_POINTS`) | values in SI units on the file's psi_N. `Zeff` is a profile (a missing point is refused); the others are as stored, a missing point kept as NaN and counted. Raw points come from the one stored time the slice uses (fill values removed) and are never interpolated in time; `slice_window` is that time's averaging window as stored |
+| `d3d.profile_on_grid(x, grid, values, what)` | a profile on the file's grid | linear interpolation onto the fit's psi_N; refused outside the grid |
+| `d3d.ida_lite_zeff_inputs(read, x, slice_time=, thresholds=)` | the read above | the `zeff_candidates` (`cer_carbon` with its raw points, `vb_zeff`) and `zeff_rule` of `assemble_kinetic_inputs` with `zeff_source='checked'` |
+| `d3d.ida_lite_mse_er(read)`, `d3d.ida_lite_midplane_radius(read)` | the read above | the E_r table of `mse_er=dict(er=...)` (points where E_r and d psi_N/dR hold values); the `midplane_radius` argument of `assemble_kinetic_inputs` |
+| `d3d.beams_from_nbi_ids(path, file, t, ip_sign=, time_window=, min_power_w=, on_fraction=)` | the beam power nodes of the discharge file and an IMAS `nbi` description (HDF5, OMAS layout) | `NeutralBeam` objects. Power: mean of the power node in the window (tested in the node's stored time unit, both edge samples kept), split over a source's unit groups by their in-window power ratio. Energy and current fractions: medians over the window's samples above `on_fraction` of a group's in-window peak. Geometry comes from the description. A source with power in the window whose groups hold none there is refused (`d3d.BeamSplitOutsideWindow`): power from outside the window is never used. The description's own provenance (`code`, `ids_properties`) is recorded |
+| `d3d.beam_optics_from_nbi_ids(path, beams)` | the same description | each beam's optics (`sources.optics_from_ids`: widths, focal lengths, divergence, apertures) |
+| `d3d.efit_averaging_window(file, t)` | `TAVEM` of the EFIT run's a-file results (fetched with the `magnetics` item), exact time match on `ATIME` | `time_window = 2 x TAVEM` [s] (TAVEM is the half-width), for `slice_tables(time_window=...)` |
+| `GfileGeometry.psi_n_of_rho(rho)`, `.psi_rho_tables()` | the traced surfaces of a g-file geometry | psi_N at rho (linear in the tables, with the axis and boundary added); the tables of `fast_ion_density(..., coordinate='psi_n')` |
+
+`d3d.KINETIC_DEFAULTS` holds the stated defaults of the validated route, each as `{'value': ..., 'source': ...}`: the
+EFIT run (`EFIT02`), the time-window and flux-storage rules, the Ip and E-coil uncertainty rules, the fit groups, the
+coil-turn conversion, `max_dropped` of the MSE step, the IDA-lite time offset (30 ms) and fit grid (201 points), the
+Z_eff rule and its 21 thresholds, carbon as the impurity, the T_i coverage limit (psi_N 0.5), the beam window (100
+ms), off-power (1e4 W) and on-fraction (0.05), the beam model's settings (`n_beamlets=128`, `smoothing_width=0.05`,
+...), the g-file COCOS index, the vertical stability coil pair, the reference radius rule, the FE order and the thread
+count, and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the profile fits. Values
+with no literature source say "set on the DIII-D validation suite". The EFIT run and the beam tree (`NB`) are the only
+tree names published as defaults; every call still takes its tree names as arguments. The IMAS `nbi` description must come from
+you: the public OMAS mapping of the DIII-D beams fills only names, power, energy and species, not the geometry,
+fractions or optics these readers take from the description.
+
+#### The validated route in two calls: `fetch_kinetic`, then `fit_kinetic_slice`
+`d3d.fetch_kinetic` fetches everything the route takes from the facility into the discharge file, and
+`d3d.fit_kinetic_slice` takes the file and one time to the fit, with `d3d.KINETIC_DEFAULTS` as the stated defaults.
+You supply three files that have no default: the mesh (one that resolves the pedestal), the discharge's IDA-lite
+profile file and the IMAS `nbi` description of its beam lines.
+```python
+from OpenFUSIONToolkit.machines import d3d
+
+conn = d3d.Connection(host='<alias>', server='<data server>', scratch_dir='/scratch/<user>/oft',
+                      control_path='~/.ssh/cm-<user>@<login host>:22',
+                      setup=[['module', 'load', '<module with MDSplus>']])
+case = d3d.kinetic_case('cases', 147131)                 # cases/147131/discharge.h5, cases/147131/t<ms>/
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas package directory>')
+fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<pedestal-resolving mesh>.h5', ida_lite='<IDA-lite file>',
+                            beam_description='<nbi description>.h5',
+                            beam_window_s=0.1, zeff_thresholds={'coverage_min_points': 8})   # any default by name
+print(fit.status, fit.record['chi2'], fit.gfile)
+```
+`fetch_kinetic` first opens each tree it names (the EFIT run, the beam tree, the profile-fit tree when asked for) once
+for the discharge on the login host: a tree that does not exist stops it with one `d3d.TreeNotFound` naming the tree
+and the discharge, before anything is pulled or written. Then it makes one `fetch_discharge` call (the EFIT run's
+magnetics with `TAVEM` and `PSIREF`, MSE, the g-file block, the beam nodes of `beam_tree`, the profile fits of
+`profile_tree` only when you give it, and the machine description: `device=`, or `omas_root=` for the public
+OMAS description of the discharge's period), plus a k-file of the EFIT run at every time in `times`. The k-file is
+copied when you name it (`kfiles=[<path on the login host>]`, which takes precedence), else generated on the login
+host from the run's own snap namelist (`\<EFIT tree>::TOP.NAMELIST`) with `write_kfile` on and EFIT's own MSE E_r
+correction off (`mse_usecer=0`, an option): EFIT in input mode 5 (k-files only, no solve) in a new directory under the
+connection's scratch directory, removed after the copy. EFIT's environment on the login host is an option with the
+facility's documented values as defaults (`efit_setup`, `efit_executable`, `efit_grid`).
+`dry_run=True` lists every command, the tree check and the generation's included.
+
+`fit_kinetic_slice` composes the readers above: the measurements over 2 x `TAVEM`, flux storage from `PSIREF`, the Ip
+and E-coil uncertainties by the k-file bit rule, MSE corrected with the IDA-lite E_r, the EFIT run's g-file as anchor
+and start, the IDA-lite profiles with the checked Z_eff rule and the T_i coverage points, the beams from the power
+nodes and the `nbi` description through the beam model (its fast-ion density in a second assembly of the profiles,
+its fast-ion pressure and driven current as the sources; the driven current is flagged not validated by the model),
+one thread. Every default is a keyword of the same name (`fit.record['front_end']` records the overrides and the
+defaults' version; an unknown name is refused); `zeff_thresholds` and `beam_model` are updated entry by entry.
+`setup_only=True` stops before the first solve and returns the assembled inputs (`fit.inputs['slice_data']`, the
+`kinetic_slice_data`, with the measurement set, kinetic inputs, sources, beams and machine). With a case (or
+`out_dir=`) the slice's directory receives `record.json`, `efit.geqdsk` (the anchor) and `fit.geqdsk`, written for a
+converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`). A refused input raises; with
+`on_refusal='record'` it is returned as the status `refused_inputs` with its class, message and stage. Not done yet:
+a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked), the transport-code fast-ion
+source, and a negative plasma current.
+
+Profile fits instead of IDA-lite (explicit only). A slice without an IDA-lite file is refused unless you name the
+facility's automatic profile fits (ZIPFIT) as the profile source; they are never used automatically:
+```python
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas>', profile_tree='<profile-fit tree>')
+fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<mesh>.h5', beam_description='<nbi>.h5', profile_source='profile_fits',
+                            ida_lite='<IDA-lite file, optional>')
+```
+n_e, T_e, T_i (the carbon temperature) and the carbon density are read at the slice (`d3d.profiles_at`, linear in time
+between stored times at most 40 ms apart; stored times in ms), interpolated onto normalized toroidal rho 0..1 and
+placed on the fit's own surfaces by it. Z_eff is the named candidate of the carbon-density fit (Z = 6; the checked
+rule is not used) and no midplane radius is supplied. The MSE E_r correction and the T_i coverage points come from the
+IDA-lite file when you give one; without it the E_r comes from the profile fits (`d3d.er_from_profile_fits`, with the
+rotation sign, poloidal-rotation rule and units you state in `profile_fit_er`) and there are no T_i coverage points.
+`fit.record['kinetics']['sources_of']` states the source of the profiles, the MSE E_r, Z_eff, the T_i coverage points
+and the midplane radius. Known differences from the IDA-lite route on the DIII-D validation suite: the pedestal sits
+0.03-0.04 further in in psi_N, q95 is about 0.2 lower, and slices whose edge Z_eff from the carbon-density fit exceeds
+6 are refused.
+
+| Refusal | What to supply |
+|---------|----------------|
+| `KineticInputMissing: mesh / ida_lite / beam_description ... (required, no default)` | the file (for `ida_lite`, or name the profile fits with `profile_source='profile_fits'`) |
+| `TreeNotFound: tree ... cannot be opened for discharge ...` | a named tree does not exist for the discharge: check the tree name and the discharge number |
+| `KfileGenerationError: ... Invalid line in namelist` | the stored snap namelist holds a line this EFIT build rejects: pass `kfiles=[...]`, or fetch with `generate_kfile=False` and state `ip_sigma` / `e_coil_sigma` in the fit |
+| `KineticInputMissing: ... holds no k-file of <tree>` | fetch it with `fetch_kinetic`, or state the uncertainties in A |
+| `KineticOverrideRefused: unknown override(s)` | name a key of `d3d.KINETIC_DEFAULTS` |
+| `PlasmaCurrentDirectionRefused` | a negative plasma current is not supported yet: the EFIT run's g-file is read with COCOS 1, which is right only for a positive current |
+| `SolverOutputBuffered` | set `GFORTRAN_UNBUFFERED_PRECONNECTED=y` before Python starts |
+
+### Optional checks
+Checks return a report and steer nothing; no fetch or fit needs them. `d3d.time_coverage(file, t)` says whether each
+fetched item covers `t`. `d3d.thomson_check(file, t, window_s=..., coordinate_of=f, max_gap_s=...)` counts the
+Thomson points near `t` and, with a map `f(R, Z)` onto the profile fit's coordinate, gives the normalized differences
+between the Thomson points and the fitted profiles.
+
+### Common failures
+| Message | Meaning and what to do |
+|---------|------------------------|
+| `Connection: no control_path ...` | the fetch only uses a connection you opened: open one and pass its socket (see Connection) |
+| `fetch step 'check_master' failed ... the ssh connection you opened is not open` | your connection is closed (or the socket path is wrong): open it again yourself, then call again |
+| `fetch step 'pull' failed (return code 255)` | the connection dropped during the pull: open it again; what was stored is kept, call again |
+| `fetch step 'pull' failed (return code 1) -- ...` | the pull itself failed on the login host (Python or MDSplus not found, data server unreachable): check `setup`, `python`, `server` |
+| `... timed out after N s` | a command ran longer than its timeout (`Connection.timeout_s` for the pull) |
+| `required item 'magnetics' ... is not available from tree ...` | the EFIT tree has no run for this discharge, or the name is wrong; the message names a missing required node and the server's error |
+| `TreeNODATA` / `TreeNNF` on optional nodes in `describe_shot_file` | normal: the tree holds no stored uncertainty, chi-squared value, `PSIREF`, `A7GAM`, ...; recorded, not an error |
+| `stores no plasma-current fit weight or uncertainty` | pass `ip_sigma='kfile'` (with a k-file of the discharge in the file) or `ip_sigma=<A>` |
+| `stored uncertainty x fit weight is not 1` | the tree's stored uncertainties disagree with its weights: the group is refused; use the k-file route |
+| `coil turns of the description and of the mesh differ` | use a description with the mesh's turns, or state `coil_turn_conversion='per_mesh_turn'` |
+| `pass mesh_coil_turns=...` | the coil currents are checked against the solver mesh's coil turns: pass them |
+| `stored unit '' is empty` | state the unit of that node (`units={node: unit}`) |
+| `profile fit ...: no time base` | the profile fits' time dimension has no stored unit: state it (`time_axis=(dimension, unit)`, e.g. `(1, 'ms')`) |
+| `beam ...: power node ... has no usable time base` | the beam nodes' time dimension has no stored unit: state it (`beams=dict(..., time_axis='ms')`) |
+| `beam ...: the power by tag ... and by node path ... differ` | the two power nodes of a beam disagree: check which is right before fitting |
+| `beam ...: injects ... but none of its unit groups ... holds power within ...` | the beam description has no power for that source in the window (`d3d.BeamSplitOutsideWindow`): check the description's time base against the discharge's; power from outside the window is not used |
+| `EFIT run ...: TAVEM ...: fetch the magnetics item again ...` | the discharge file was fetched before `TAVEM` was requested: fetch the `magnetics` item again, or state `time_window` |
+| `kfile=True: name the uncertainty model with sigma_model=...` | the k-file route has no default model: name one |
+| `holds discharge A, not B` | the file belongs to another discharge: one file per discharge |
+| `... do not match the checksum written with them` | the file was changed after it was written: fetch the node again (`refetch=True`) or restore the file |
+| `has format version 1` | the file was written by an earlier version: fetch into a new file |
+| `t = ... is not a stored EFIT (MTIME) time` | choose one of the stored times listed |
+| `MSE is not in the discharge file` | fetch it with `mse=True` (only that is fetched) |
+| `the EFIT run's stored arrays do not state ...` | pass `time_window` and `flux_storage` (or use `kfile=True`) |
+| `EFIT arrays: PSIREF absent` | `flux_storage='relative'` needs the reference flux, which the tree may not hold: use the k-file route, or state `'absolute'` only if it is |
+| `the EFIT run stores no reference flux PSIREF at this time` | the run wrote no a-file result at this time (its `ATIME` holds fewer times than `MTIME`); the reference flux is matched to the slice time exactly, never interpolated: choose a time it holds, or use the k-file route |
+| `... the time axis cannot be decided` | an array whose two axes both have the length of the time base: refused rather than guessed |
+
+## Known limits
+- **Single slice only.** `run(..., mode='slice')` is the only mode.
+- **The anchor's strength depends on the outline's point count.** Every fourth point of the supplied boundary
+  becomes an isoflux row with the same weight, so an outline with more points anchors the boundary more strongly.
+  The displacement of the fitted boundary from the anchor is recorded (`boundary`).
+- **Ramp-up phases are not validated.** The model assumes a relaxed (steady-state) ohmic current.
+- **Wall time is minutes per slice, not seconds**: each Jacobian column is a full consistent solve of several
+  free-boundary solves, and the moving anchor target (default) repeats the fit once per move (at most 8 moves; each
+  refit starts from the previous result), also after a first fit that stalled. On the registered DIII-D-like test
+  mesh with one thread and a fresh Jacobian at every step (`jacobian_steps="consistent"`; the default reuses
+  Jacobians between fresh ones), the example's
+  fit (free `s_bs`, with `ip_rel`) made 46 solves in the returned fit and 344 in all (8 moves), about 9 minutes;
+  the default free set (`a_corr`, `s_press`, with `ip_rel`) made 124 and 836, about 18 minutes. The record's
+  `n_solves` counts the returned fit's solves, `anchor_follow` the total.
+- **One process per fit.** The Jacobian columns are solved one after the other; the speed options (on by default)
+  change no value.
+- The solver offers no getter for the vertical stability coil current and the residual history; both are parsed
+  from its printed output (see `GFORTRAN_UNBUFFERED_PRECONNECTED` above).
+- **Solver warnings that change no result.** A fit started from a flux array on a new TokaMaker object prints
+  `gs_get_qprof: Trace did not complete` on every profile node and then `jphi_update: flux-surface evaluation
+  failed on a profile node`, once: setting the first current profile evaluates it on a state whose magnetic axis
+  and boundary have not been located yet. The solve that follows locates them, clears the failure and evaluates the
+  profile again before its first iteration. A solve from a rough starting flux (for example `init_psi`) can
+  likewise warn about surfaces near the boundary that cannot be traced at its first evaluation; for that evaluation
+  only they take the averages of the nearest traced surface.

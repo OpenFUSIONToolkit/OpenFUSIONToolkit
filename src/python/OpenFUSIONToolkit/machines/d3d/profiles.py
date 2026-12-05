@@ -1,0 +1,990 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
+r'''! Kinetic inputs of one slice from the discharge file: fitted profiles in SI units (:func:`profiles_at`, or
+from an IDA-lite profile file, :func:`ida_lite_profiles`), the neutral beams as the sources module's beam objects
+(:func:`neutral_beams`), and the radial electric field on the MSE chords with the E_r correction of the MSE angles
+(:func:`er_force_balance`, :func:`mse_er_on_chords`, :func:`er_correct_mse`)
+
+Units: a stored unit is read through the tables below (spaces ignored, case-blind); an empty or unknown unit is
+refused unless the caller states it (``units={node: unit}``; for the time dimension of the profile fits,
+``time_axis=(dimension, unit)``), and a stated unit that contradicts a known stored one is refused.  Every conversion
+is recorded.
+'''
+import copy
+
+import numpy as np
+
+from . import shot_file as sf
+
+#: Density units (factor to m^-3).
+DENSITY_UNITS = {"m^-3": 1.0, "m**-3": 1.0, "m-3": 1.0, "/m^3": 1.0, "1/m^3": 1.0, "/m**3": 1.0, "cm^-3": 1e6,
+                 "cm**-3": 1e6, "/cm^3": 1e6, "1e19m^-3": 1e19, "1e19/m^3": 1e19, "10^19/m^3": 1e19,
+                 "10**19/m**3": 1e19, "10^19m^-3": 1e19}
+#: Temperature units (factor to eV).
+TEMPERATURE_UNITS = {"ev": 1.0, "kev": 1e3}
+#: Angular-velocity units (factor to rad/s).
+ANGULAR_VELOCITY_UNITS = {"rad/s": 1.0, "1/s": 1.0, "krad/s": 1e3}
+#: Power units (factor to W) and voltage units (factor to V).
+POWER_UNITS = {"w": 1.0, "kw": 1e3, "mw": 1e6}
+VOLTAGE_UNITS = {"v": 1.0, "kv": 1e3}
+#: Profile-fit nodes (:data:`.fetch.PROFILE_FIT_NODES`): (quantity, unit table, SI unit).
+PROFILE_QUANTITIES = {"EDENSFIT": ("electron density", DENSITY_UNITS, "m^-3"),
+                      "ETEMPFIT": ("electron temperature", TEMPERATURE_UNITS, "eV"),
+                      "ITEMPFIT": ("ion temperature", TEMPERATURE_UNITS, "eV"),
+                      "ZDENSFIT": ("impurity density", DENSITY_UNITS, "m^-3"),
+                      "TROTFIT": ("toroidal angular velocity", ANGULAR_VELOCITY_UNITS, "rad/s")}
+E_CHARGE = 1.602176634e-19  # elementary charge [C]
+
+
+def unit_factor(stored, table, stated=None, what="value"):
+    '''Factor from the stored unit to the SI unit of ``table``; ``stated``: the caller's unit when the stored one is
+    empty or unknown.  Returns ``(factor, record)``; refuses an empty or unknown unit nobody stated and a stated unit
+    that disagrees with a known stored one.'''
+    key = str(stored or "").replace(" ", "").lower()
+    known = {k.lower(): v for k, v in table.items()}
+    if stated is not None:
+        skey = str(stated).replace(" ", "").lower()
+        if skey not in known:
+            raise ValueError(f"{what}: stated unit {stated!r} is not one of {sorted(table)}")
+        if key in known and known[key] != known[skey]:
+            raise ValueError(f"{what}: stated unit {stated!r} contradicts the stored unit {stored!r}; refused")
+        return known[skey], {"stored": str(stored or ""), "used": str(stated), "source": "caller",
+                             "factor": known[skey]}
+    if key not in known:
+        raise ValueError(f"{what}: stored unit {stored!r} is " + ("empty" if not key else "not known here")
+                         + f" (known: {sorted(table)}): state it with units={{...}}; refused")
+    return known[key], {"stored": str(stored), "used": str(stored), "source": "server", "factor": known[key]}
+
+
+def _stated_time_axis(node, name, time_axis, what="profile fit"):
+    '''``(node, record)``: the node (a profile fit, or a beam node with ``what="beam"``) with the caller's time unit
+    ``time_axis = (dimension, unit)`` on that stored dimension when its stored unit is empty; a stated unit that
+    contradicts a stored one is refused'''
+    if time_axis is None:
+        return node, None
+    if not (isinstance(time_axis, (tuple, list)) and len(time_axis) == 2):
+        raise ValueError("time_axis must be (dimension, unit), e.g. (1, 'ms')")
+    dim, unit = time_axis
+    if dim not in (0, 1) or f"dim{dim}" not in node:
+        raise ValueError(f"{what} {name}: time_axis names dimension {dim!r}, which the stored node does not have")
+    key = str(unit).replace(" ", "").lower()
+    if key not in sf.TIME_UNITS:
+        raise ValueError(f"{what} {name}: stated time unit {unit!r} is not one of {sorted(sf.TIME_UNITS)}")
+    stored = str(node.get(f"dim{dim}_units", "")).replace(" ", "").lower()
+    rec = {"dimension": dim, "stored": str(node.get(f"dim{dim}_units", "")), "used": str(unit), "source": "caller"}
+    if stored:
+        if sf.TIME_UNITS.get(stored) != sf.TIME_UNITS[key]:
+            raise ValueError(f"{what} {name}: stated time unit {unit!r} contradicts the stored unit "
+                             f"{node.get(f'dim{dim}_units')!r} of dimension {dim}; refused")
+        return node, dict(rec, source="server")
+    out = dict(node)
+    out[f"dim{dim}_units"] = str(unit)
+    return out, rec
+
+
+def _profile_source(data, source):
+    trees = sorted((data.get("profiles") or {}).keys())
+    if not trees:
+        raise ValueError("the discharge file holds no profile fits: fetch them with fetch_discharge(..., "
+                         "profile_tree=...)")
+    if source is None and len(trees) > 1:
+        raise ValueError(f"the discharge file has profile fits from {trees}: name one with source=...")
+    tree = source or trees[0]
+    if tree not in trees:
+        raise ValueError(f"the discharge file has no profile fits from {tree!r} (it has {trees})")
+    return tree
+
+
+def profiles_at(data, t, *, max_gap_s, nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"), units=None, time_axis=None,
+                source=None):
+    '''Fitted profiles at ``t`` [s] in SI units, on their stored radial coordinate.
+
+    @param max_gap_s Largest spacing [s] of the two stored times around ``t`` (linear in time between them; no
+    extrapolation, :func:`.fit_inputs.transport_code_coverage`)
+    @param nodes Profile-fit nodes to read (:data:`PROFILE_QUANTITIES`); each must be in the file and cover ``t``
+    @param units ``{node: unit}`` for nodes whose stored unit is empty or unknown (the values only)
+    @param time_axis ``(dimension, unit)``, e.g. ``(1, "ms")``: the unit of the nodes' stored time dimension when the
+    file states none for it (no time unit is assumed); recorded in ``coverage[node]["time_axis"]``
+    @result ``{"x", "x_units", "values": {node: array}, "units": {node: record}, "coverage", "source"}``.  All nodes
+    must share one radial grid ``x`` (as stored; what coordinate it is, the caller states where it is used).
+    '''
+    from .fit_inputs import _at_time
+    data = sf._as_data(data)
+    tree = _profile_source(data, source)
+    units = dict(units or {})
+    out = {"values": {}, "units": {}, "coverage": {}, "source": tree}
+    for name in nodes:
+        if name not in PROFILE_QUANTITIES:
+            raise ValueError(f"unknown profile node {name!r}; known: {sorted(PROFILE_QUANTITIES)}")
+        node = data["profiles"][tree].get(name)
+        if not node or node.get("status") != "fetched":
+            why = "not in the file" if not node else node.get("reason", "not available")
+            raise ValueError(f"profile fit {name} of {tree!r}: {why}")
+        node, trec = _stated_time_axis(node, name, time_axis)
+        tb, how = sf.time_base(node, data)
+        if tb is None:
+            raise ValueError(f"profile fit {name}: no time base ({how}): state the unit of its time dimension with "
+                             "time_axis=(dimension, unit), e.g. (1, 'ms'); units={...} states the values' units "
+                             "only; refused")
+        prof = _at_time(node, data, t, max_gap_s, name)
+        if prof["coordinate"] is None:
+            raise ValueError(f"profile fit {name}: no radial coordinate stored")
+        quantity, table, si = PROFILE_QUANTITIES[name]
+        fac, rec = unit_factor(node.get("units", ""), table, units.get(name), f"profile fit {name}")
+        x = np.asarray(prof["coordinate"], float)
+        if "x" in out and (x.shape != out["x"].shape or not np.array_equal(x, out["x"])):
+            raise ValueError(f"profile fit {name} is on another radial grid than {nodes[0]}")
+        out["x"], out["x_units"] = x, prof["coordinate_units"]
+        out["values"][name] = np.asarray(prof["values"], float) * fac
+        out["units"][name] = dict(rec, quantity=quantity, si=si)
+        out["coverage"][name] = dict(prof["coverage"], time_axis=trec or "as stored")
+    return out
+
+
+# =====================================================================================================
+# Neutral beams
+# =====================================================================================================
+#: Beam gases read from the ``GAS`` node and the mass number they give.
+BEAM_GASES = {"D": 2.0, "D2": 2.0, "H": 1.0, "H2": 1.0}
+
+
+def _fetched(node):
+    '''True when a beam node was fetched and holds at least one value'''
+    return bool(node) and node.get("status") == "fetched" and np.asarray(node.get("data", [])).size > 0
+
+
+def _beam_power_node(name, fields):
+    '''``(node, record)``: the injected-power node of one beam, by tag (``PINJ``) or, when the tag gave nothing, by the
+    source's node path (``PINJ_PATH``); when both hold data they must be the same signal (values and time axis).'''
+    tag, path = fields.get("PINJ"), fields.get("PINJ_PATH")
+    if _fetched(tag) and _fetched(path):
+        same = (np.shape(tag["data"]) == np.shape(path["data"])
+                and np.array_equal(np.asarray(tag["data"], float), np.asarray(path["data"], float))
+                and np.array_equal(np.asarray(tag.get("dim0", []), float), np.asarray(path.get("dim0", []), float))
+                and str(tag.get("units", "")) == str(path.get("units", ""))
+                and str(tag.get("dim0_units", "")) == str(path.get("dim0_units", "")))
+        if not same:
+            raise ValueError(f"beam {name}: the power by tag ({tag.get('expression')}) and by node path "
+                             f"({path.get('expression')}) differ; refused (state which is right by removing the other)")
+        return tag, {"node": "PINJ", "expression": tag.get("expression"), "rule": "tag; node path identical"}
+    if _fetched(tag):
+        return tag, {"node": "PINJ", "expression": tag.get("expression"), "rule": "tag"}
+    if _fetched(path):
+        return path, {"node": "PINJ_PATH", "expression": path.get("expression"),
+                      "rule": "node path (the tag gave no data" + ("" if tag else ": not in the file") + ")"}
+    return None, None
+
+
+def _beam_window(node, t, time_window, label):
+    '''``(mask, record)``: the samples of a beam node within ``|time - t| <= time_window / 2``, tested in the unit
+    the node's time dimension is stored in (that dimension is not converted; ``t`` and the half-window [s] are
+    expressed in its unit).  Both edge samples are kept; no allowance is added.'''
+    found = [(ax, str(node.get(f"dim{ax}_units", "")).strip().lower()) for ax in (0, 1) if f"dim{ax}" in node]
+    times = [(ax, u) for ax, u in found if u in sf.TIME_UNITS]
+    if len(times) != 1:
+        raise ValueError(f"{label}: " + ("no dimension with a time unit" if not times else
+                                         "two dimensions with time units") + f" (dimension units "
+                         f"{[u for _, u in found]})")
+    ax, u = times[0]
+    ts = np.asarray(node[f"dim{ax}"], float).ravel()
+    tu, hu = float(t) / sf.TIME_UNITS[u], 0.5 * float(time_window) / sf.TIME_UNITS[u]
+    return np.abs(ts - tu) <= hu, {"unit": u, "t": tu, "half_width": hu}
+
+
+def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units=None, source=None, time_axis=None):
+    '''The beams injecting around ``t`` [s] as ``TokaMaker.sources.NeutralBeam`` objects, from the beam nodes of the
+    discharge file and the caller's beam geometry.
+
+    Power: the ``PINJ`` node fetched by its tag; when the tag holds no data, the ``PINJ_PATH`` node of the source's
+    node path (files fetched before the tag was asked for hold only this one, stored as ``PINJ``); when both hold data
+    they must be identical, else the beam is refused.  Full energy: the time-dependent ``VBEAM``; when ``VBEAM`` is
+    not in the file or holds no values, the source's stored scalar ``NBVAC_SCALAR``.  The node and the rule used are
+    recorded per beam.
+
+    @param time_window Full window [s]: the injected power is the mean of the power samples within
+    ``|time - t| <= time_window / 2``, the full energy the mean ``VBEAM`` [V -> eV for singly charged ions] over the
+    samples of that window where the power exceeds ``min_power_w`` (or the stored value when ``VBEAM`` has no time
+    axis; or ``NBVAC_SCALAR`` as above).  The window is tested in the unit each node's time dimension is stored in
+    (``t`` and the half-window expressed in that unit, the stored axis not converted); a sample exactly on either
+    edge is kept
+    @param geometry ``{beam name: {"tangency_radius", "source_r", "source_z" [m], "vertical_angle" [rad],
+    "direction_phi" (+1: injection along +phi of the right-handed (R, phi, Z) frame, -1 along -phi), and
+    "current_fractions" or "power_fractions" (three, summing to 1)}}``: the beam lines' data (not in the beam
+    nodes); every beam that injects must be described
+    @param min_power_w A beam whose mean power does not exceed this [W] is taken as off (stated: no default)
+    @param ip_sign Sign of the plasma current (+1 along +phi): the beam's ``direction`` (+1 co-Ip) is
+    ``direction_phi x ip_sign``
+    @param units ``{"PINJ": unit, "VBEAM": unit, "NBVAC_SCALAR": unit}`` when the stored units are empty or unknown
+    (``"PINJ"`` applies to the power node used, tag or path)
+    @param time_axis Unit of the power and voltage nodes' time dimension (e.g. ``"ms"``) when the file states none
+    for it (no time unit is assumed); a unit that contradicts a stored one is refused; recorded per beam
+    @result ``(beams, record)``; the record lists every beam with its mean power, the samples used, the power node,
+    the voltage rule and the reason a beam was left out
+    '''
+    from OpenFUSIONToolkit.TokaMaker.sources import NeutralBeam
+    data = sf._as_data(data)
+    trees = sorted((data.get("beams") or {}).keys())
+    if not trees:
+        raise ValueError("the discharge file holds no beam nodes: fetch them with fetch_discharge(..., beam_tree=...)")
+    tree = source or (trees[0] if len(trees) == 1 else None)
+    if tree not in trees:
+        raise ValueError(f"name the beam source: the file has {trees}")
+    if ip_sign not in (1, -1, 1.0, -1.0):
+        raise ValueError("ip_sign must be +1 or -1")
+    if not (np.isfinite(min_power_w) and min_power_w >= 0):
+        raise ValueError("min_power_w must be a finite power >= 0 [W]")
+    units = dict(units or {})
+    beams, rec = [], {"source": tree, "time_s": float(t), "window_s": float(time_window),
+                      "min_power_w": float(min_power_w), "time_axis": time_axis or "as stored", "beams": {}}
+
+    def timed(node, field):
+        '''the node with the stated time unit on its time dimension (dim0) when that has none stored'''
+        if time_axis is None or "dim0" not in node:
+            return node, None
+        return _stated_time_axis(node, f"{name} {field}", (0, time_axis), what="beam")
+
+    for name, fields in sorted(data["beams"][tree].items()):
+        if not isinstance(fields, dict):
+            continue
+        node, pnode = _beam_power_node(name, fields)
+        if node is None:
+            rec["beams"][name] = {"used": False, "reason": "no power node with data in the file (PINJ by tag or "
+                                                           "PINJ_PATH)"}
+            continue
+        node, ptrec = timed(node, "PINJ")
+        tb, how = sf.time_base(node, data)
+        p = np.asarray(node["data"], float).ravel()
+        if tb is None or tb.size != p.size:
+            raise ValueError(f"beam {name}: power node {pnode['node']} has no usable time base ({how})"
+                             + ("" if time_axis else "; state its unit with time_axis='ms' (or 's') when the file "
+                                                     "stores none"))
+        fp, prec = unit_factor(node.get("units", ""), POWER_UNITS, units.get("PINJ"), f"beam {name} PINJ")
+        sel, wrec = _beam_window(node, t, time_window, f"beam {name} PINJ")
+        if not np.any(sel):
+            raise ValueError(f"beam {name}: no power sample within {time_window} s around {t} s")
+        p = p * fp
+        power = float(np.mean(p[sel]))
+        r = {"power_mean_w": power, "n_samples": int(sel.sum()), "power_units": prec, "time_base": how,
+             "power_node": pnode, "time_axis": ptrec or "as stored", "window_stored_unit": wrec}
+        if power <= min_power_w:
+            rec["beams"][name] = dict(r, used=False, reason=f"mean power {power:.4g} W <= min_power_w")
+            continue
+        if name not in geometry:
+            raise ValueError(f"beam {name} injects ({power:.4g} W) but geometry has no entry for it")
+        geo = dict(geometry[name])
+        vb, vs, gas = fields.get("VBEAM"), fields.get("NBVAC_SCALAR"), fields.get("GAS")
+        if _fetched(vb):
+            fv, vrec = unit_factor(vb.get("units", ""), VOLTAGE_UNITS, units.get("VBEAM"), f"beam {name} VBEAM")
+            v = np.asarray(vb["data"], float).ravel() * fv
+            if v.size == 1:
+                energy, erule = float(v[0]), "VBEAM: stored value"
+            else:
+                vb, _ = timed(vb, "VBEAM")
+                vt, vhow = sf.time_base(vb, data)
+                if vt is None or vt.size != v.size:
+                    raise ValueError(f"beam {name}: VBEAM has no usable time base ({vhow})")
+                on = _beam_window(vb, t, time_window, f"beam {name} VBEAM")[0] & (np.interp(vt, tb, p) > min_power_w)
+                if not np.any(on):
+                    raise ValueError(f"beam {name}: no VBEAM sample within the window while the beam injects")
+                energy, erule = float(np.mean(v[on])), f"VBEAM: mean of {int(on.sum())} samples while injecting"
+        elif _fetched(vs):
+            fv, vrec = unit_factor(vs.get("units", ""), VOLTAGE_UNITS, units.get("NBVAC_SCALAR"),
+                                   f"beam {name} NBVAC_SCALAR")
+            v = np.asarray(vs["data"], float).ravel() * fv
+            if v.size != 1:
+                raise ValueError(f"beam {name}: NBVAC_SCALAR holds {v.size} values, not one")
+            why = "not in the file" if not vb else ("holds no data" if vb.get("status") == "fetched" else
+                                                    vb.get("reason", "not available"))
+            energy, erule = float(v[0]), f"NBVAC_SCALAR: stored scalar voltage (VBEAM {why})"
+        else:
+            raise ValueError(f"beam {name}: neither VBEAM nor NBVAC_SCALAR holds data (the full energy is needed)")
+        if not (np.isfinite(energy) and energy > 0):
+            raise ValueError(f"beam {name}: full energy {energy!r} eV is not a positive number ({erule})")
+        if not gas or gas.get("status") != "fetched":
+            raise ValueError(f"beam {name}: GAS not in the file (the beam species is needed)")
+        gname = str(np.asarray(gas["data"]).ravel()[0]).strip().strip("'\"").upper()
+        if gname not in BEAM_GASES:
+            raise ValueError(f"beam {name}: gas {gname!r} is not one of {sorted(BEAM_GASES)}")
+        dphi = geo.pop("direction_phi", None)
+        if dphi not in (1, -1):
+            raise ValueError(f"beam {name}: geometry needs direction_phi = +1 or -1")
+        beams.append(NeutralBeam(name=name, power=power, energy=energy, A=BEAM_GASES[gname], Z=1.0,
+                                 direction=int(dphi * ip_sign), **geo))
+        rec["beams"][name] = dict(r, used=True, energy_ev=energy, energy_rule=erule, voltage_units=vrec, gas=gname,
+                                  direction_phi=int(dphi))
+    return beams, rec
+
+
+# =====================================================================================================
+# Neutral beams with the beam lines of an IMAS nbi description
+# =====================================================================================================
+class BeamSplitOutsideWindow(ValueError):
+    '''A beam source injects in the window but its unit groups in the beam description hold no power there: the
+    split of its power over the groups would need power from outside the window (:func:`beams_from_nbi_ids`).'''
+
+
+def _nbi_units(path):
+    '''The unit groups of an IMAS ``nbi`` description stored as HDF5 (OMAS layout ``nbi/unit/<i>/...``), in the
+    order of their indices, and the description's own provenance.'''
+    h5py = sf._h5py()
+
+    def text(v):
+        return v.decode("ascii", "replace") if isinstance(v, bytes) else str(v)
+    units = []
+    with h5py.File(path, "r") as f:
+        if "nbi/time" not in f or "nbi/unit" not in f:
+            raise ValueError("beam description: no nbi/time or nbi/unit (an IMAS nbi description stored as HDF5 is "
+                             "read)")
+        t = np.asarray(f["nbi/time"][()], float).ravel()
+        for u in sorted(f["nbi/unit"].keys(), key=int):
+            U = f[f"nbi/unit/{u}"]
+            G = U["beamlets_group/0"]
+            units.append(dict(index=int(u), name=text(U["name"][()]), Rtan=float(G["tangency_radius"][()]),
+                              angle=float(G["angle"][()]), direction=int(G["direction"][()]),
+                              r=float(G["position/r"][()]), z=float(G["position/z"][()]),
+                              A=float(U["species/a"][()]), Z=float(U["species/z_n"][()]),
+                              P=np.asarray(U["power_launched/data"][()], float),
+                              E=np.asarray(U["energy/data"][()], float),
+                              cf=np.asarray(U["beam_current_fraction/data"][()], float)))
+        prov = {}
+        for key in ("code/name", "code/version", "code/commit", "ids_properties/source", "ids_properties/comment",
+                    "ids_properties/creation_date"):
+            if "nbi/" + key in f:
+                v = f["nbi/" + key][()]
+                prov[key] = text(np.asarray(v).ravel()[0] if np.ndim(v) else v)
+    return t, units, prov
+
+
+def beams_from_nbi_ids(path, data, t, *, ip_sign, time_window, min_power_w, on_fraction, source=None, units=None,
+                       time_axis=None):
+    '''The beams injecting around ``t`` [s] as ``TokaMaker.sources.NeutralBeam`` objects: the injected power of each
+    source from the discharge file's beam nodes, everything else from an IMAS ``nbi`` description of the discharge
+    (``path``, HDF5 in the OMAS layout).
+
+    Power of a source: the mean of its power node's samples within ``|time - t| <= time_window / 2`` (the power
+    node by tag, else by the source's node path, both identical when both hold data, as :func:`neutral_beams`; its
+    stored unit through :data:`POWER_UNITS`).  A source whose mean power does not exceed ``min_power_w`` is off.
+    Unit groups of a source: the description's units named ``<source>`` or ``<source>_<suffix>``; an injecting
+    source with none is refused.  The source's power is split over its groups by the ratio of the groups' mean
+    ``power_launched`` within the window.  When no group of the source holds power within the window the split is
+    refused (:class:`BeamSplitOutsideWindow`): power from outside the window is never used.  A group with no power
+    within the window gets no beam (named in the source's ``groups_without_power``).  Per group: full energy [eV]
+    and current fractions are the medians of ``energy`` and ``beam_current_fraction`` over the window's samples
+    where the group's ``power_launched`` exceeds ``on_fraction`` times its largest value in the window (fractions
+    normalized to sum 1); species ``a``, ``z_n``; tangency radius, source position and vertical angle of
+    ``beamlets_group[0]``.
+
+    @param ip_sign Sign of the plasma current along +phi.  Sign-dependent: a beam's ``direction`` (+1 co-Ip) is
+    ``sign(beamlets_group.direction x ip_sign)``, the IMAS direction being +1 for injection counter-clockwise seen
+    from above (+phi of the right-handed (R, phi, Z) frame); the toroidal field direction does not enter
+    @param time_window Full window [s] (stated, no default).  The power samples are tested in the unit their time
+    dimension is stored in (``t`` and the half-window expressed in that unit, the stored axis not converted); a
+    sample exactly on either edge is kept
+    @param min_power_w A source whose mean power does not exceed this [W] is off (stated, no default)
+    @param on_fraction Fraction of a group's largest in-window power above which its samples give the energy and
+    fractions (stated, no default)
+    @param units ``{"PINJ": unit}`` when the power node's stored unit is empty or unknown
+    @param time_axis Unit of the power node's time dimension when the file states none (e.g. ``"ms"``)
+    @result ``(beams, record)``: per source the mean power, samples, power node, groups and their weights; the
+    description's path, SHA-256 and own provenance (``code``, ``ids_properties``)
+    '''
+    import hashlib
+    from OpenFUSIONToolkit.TokaMaker.sources import NeutralBeam
+    from .fetch import BEAM_NAMES
+    data = sf._as_data(data)
+    trees = sorted((data.get("beams") or {}).keys())
+    if not trees:
+        raise ValueError("the discharge file holds no beam nodes: fetch them with fetch_discharge(..., beam_tree=...)")
+    tree = source or (trees[0] if len(trees) == 1 else None)
+    if tree not in trees:
+        raise ValueError(f"name the beam source: the file has {trees}")
+    if ip_sign not in (1, -1, 1.0, -1.0):
+        raise ValueError("ip_sign must be +1 or -1")
+    for nm, v in (("time_window", time_window), ("min_power_w", min_power_w), ("on_fraction", on_fraction)):
+        if v is None or not (np.isfinite(v) and v >= 0):
+            raise ValueError(f"{nm} must be a finite number >= 0 (stated, no default)")
+    units = dict(units or {})
+    with open(path, "rb") as fh:
+        sha = hashlib.sha256(fh.read()).hexdigest()
+    ti, groups, prov = _nbi_units(path)
+    win = np.abs(ti - t) <= 0.5 * time_window
+    beams, rec = [], {"description": {"path": str(path), "sha256": sha, "provenance": prov}, "source": tree,
+                      "time_s": float(t), "window_s": float(time_window), "min_power_w": float(min_power_w),
+                      "on_fraction": float(on_fraction), "time_axis": time_axis or "as stored", "sources": {},
+                      "ip_sign": int(ip_sign)}
+    for src in BEAM_NAMES:
+        fields = data["beams"][tree].get(src) or {}
+        node, pnode = _beam_power_node(src, fields)
+        if node is None:
+            raise ValueError(f"beam {src}: no power node with data in the file (PINJ by tag or PINJ_PATH); refused, "
+                             "not taken as zero")
+        if time_axis is not None and "dim0" in node:
+            node, ptrec = _stated_time_axis(node, f"{src} PINJ", (0, time_axis), what="beam")
+        else:
+            ptrec = None
+        tb, how = sf.time_base(node, data)
+        p = np.asarray(node["data"], float).ravel()
+        if tb is None or tb.size != p.size:
+            raise ValueError(f"beam {src}: power node {pnode['node']} has no usable time base ({how})"
+                             + ("" if time_axis else "; state its unit with time_axis='ms' (or 's')"))
+        fp, prec = unit_factor(node.get("units", ""), POWER_UNITS, units.get("PINJ"), f"beam {src} PINJ")
+        sel, wrec = _beam_window(node, t, time_window, f"beam {src} PINJ")
+        if not np.any(sel):
+            raise ValueError(f"beam {src}: no power sample within {time_window} s around {t} s")
+        pm = float(np.mean((p * fp)[sel]))
+        grp = [u for u in groups if u["name"] == src or u["name"].startswith(src + "_")]
+        r = {"power_mean_w": pm, "n_samples": int(sel.sum()), "power_node": pnode, "power_units": prec,
+             "time_base": how, "time_axis": ptrec or "as stored", "window_stored_unit": wrec,
+             "groups": [u["name"] for u in grp]}
+        rec["sources"][src] = r
+        if pm <= min_power_w:
+            r.update(used=False, reason=f"mean power {pm:.4g} W <= min_power_w")
+            continue
+        if not grp:
+            raise ValueError(f"beam {src}: on ({pm:.3g} W) but absent from the beam description")
+        pw = np.array([np.mean(u["P"][win]) for u in grp]) if np.any(win) else np.zeros(len(grp))
+        if not pw.sum() > 0:
+            raise BeamSplitOutsideWindow(
+                f"beam {src}: injects {pm:.4g} W in the window, but none of its unit groups {r['groups']} in the beam "
+                f"description holds power within {time_window} s around {t} s; splitting its power would need power "
+                "from outside the window: refused")
+        r.update(used=True, weights={})
+        for u, wgt in zip(grp, pw / pw.sum()):
+            r["weights"][u["name"]] = float(wgt)
+            if not np.any(u["P"][win] > 0):
+                r.setdefault("groups_without_power", []).append(u["name"])
+                continue
+            on = win & (u["P"] > on_fraction * np.max(u["P"][win]))
+            E = float(np.median(u["E"][on]))
+            cf = np.median(u["cf"][:, on], axis=1)
+            if not (E > 1e3 and np.all(np.isfinite(cf)) and cf.sum() > 0):
+                raise ValueError(f"beam group {u['name']}: no usable energy / fractions in the window")
+            beams.append(NeutralBeam(name=u["name"], power=pm * wgt, energy=E, A=u["A"], Z=u["Z"],
+                                     direction=int(np.sign(u["direction"] * ip_sign)),
+                                     current_fractions=tuple(cf / cf.sum()), tangency_radius=u["Rtan"],
+                                     source_r=u["r"], source_z=u["z"], vertical_angle=u["angle"]))
+    rec["P_total_W"] = float(sum(b.power for b in beams))
+    return beams, rec
+
+
+def beam_optics_from_nbi_ids(path, beams):
+    '''Each beam's optics (``TokaMaker.sources.optics_from_ids``: widths, focal lengths, divergence components and
+    apertures) from its unit group in the IMAS ``nbi`` description ``path`` (HDF5, OMAS layout), on the beam's own
+    pencil geometry.  ``beams``: from :func:`beams_from_nbi_ids`.  ``(optics {name: BeamOptics}, record)``.'''
+    from OpenFUSIONToolkit.TokaMaker.sources import optics_from_ids
+    h5py = sf._h5py()
+
+    def walk(g):
+        return {k: (walk(g[k]) if hasattr(g[k], "keys") else g[k][()]) for k in g}
+    out, rec = {}, {}
+    with h5py.File(path, "r") as f:
+        named = {}
+        for u in f["nbi/unit"]:
+            nm = f[f"nbi/unit/{u}"]["name"][()]
+            named[nm.decode("ascii", "replace") if isinstance(nm, bytes) else str(nm)] = f[f"nbi/unit/{u}"]
+        for b in beams:
+            if b.name not in named:
+                raise ValueError(f"beam {b.name}: no unit of that name in the beam description")
+            U = named[b.name]
+            G = walk(U["beamlets_group/0"])
+            G["divergence_component"] = [G["divergence_component"][k]
+                                         for k in sorted(G.get("divergence_component", {}), key=int)]
+            aps = [walk(U[f"aperture/{a}"]) for a in sorted(U["aperture"].keys(), key=int)] if "aperture" in U else []
+            out[b.name] = optics_from_ids(G, aps, source_r=b.source_r, source_z=b.source_z,
+                                          tangency_radius=b.tangency_radius, vertical_angle=b.vertical_angle)
+            rec[b.name] = out[b.name].record()
+    return out, dict(path=str(path), units=rec)
+
+
+# =====================================================================================================
+# IDA-lite profile files
+# =====================================================================================================
+#: Profile-fit node names (:data:`PROFILE_QUANTITIES`) and the IDA-lite variables that give them: electron density
+#: and temperature, the carbon (CER) temperature taken as the ion temperature, the carbon density as the impurity
+#: density, the carbon toroidal angular velocity.  Each variable's uncertainty is ``<variable>_err``.
+IDA_LITE_VARIABLES = {"EDENSFIT": "n_e", "ETEMPFIT": "T_e", "ITEMPFIT": "T_12C6", "ZDENSFIT": "n_12C6",
+                      "TROTFIT": "omega_tor_12C6"}
+#: Dimensionless, length, electric-field and inverse-length units (factor to the SI unit).
+DIMENSIONLESS_UNITS = {"-": 1.0, "1": 1.0}
+LENGTH_UNITS = {"m": 1.0, "cm": 1e-2}
+EFIELD_UNITS = {"v/m": 1.0, "kv/m": 1e3}
+INVERSE_LENGTH_UNITS = {"1/m": 1.0, "m^-1": 1.0, "/m": 1.0}
+#: Further IDA-lite quantities (:func:`ida_lite_profiles` ``quantities=``): name -> (variable, unit table, SI unit,
+#: whether a grid point without a value is refused).  The effective charge is a profile like n_e (no missing point
+#: is accepted); the producing equilibrium's q and midplane major radius and the midplane E_r and d psi_N/dR are
+#: returned as stored, a point without a value (the file's fill value) kept as NaN and counted.
+IDA_LITE_QUANTITIES = {"zeff": ("Zeff", DIMENSIONLESS_UNITS, "-", True),
+                       "q": ("q", DIMENSIONLESS_UNITS, "-", False),
+                       "midplane_radius": ("Rmaj_midplane", LENGTH_UNITS, "m", False),
+                       "e_r": ("E_r", EFIELD_UNITS, "V/m", False),
+                       "dpsin_dr": ("dPsiN_dR_midplane", INVERSE_LENGTH_UNITS, "1/m", False)}
+#: Raw measurement points of an IDA-lite file (:func:`ida_lite_profiles` ``raw_points=``): profile-fit name ->
+#: (value variable, its uncertainty, its psi_N positions): the charge-exchange (CER) carbon density and temperature
+#: points the file's fits were made to, one row per stored time, padded with fill values.
+IDA_LITE_RAW_POINTS = {"ZDENSFIT": ("raw_n_12C6", "raw_n_12C6_err", "psin_n_12C6"),
+                       "ITEMPFIT": ("raw_T_12C6", "raw_T_12C6_err", "psin_T_12C6")}
+#: Magnitude above which a stored value is a netCDF fill marker, not data (a file convention).
+FILL_ABS_MIN = 1e30
+
+
+def _ida_attr(ds, key):
+    v = ds.attrs.get(key)
+    if v is None:
+        return ""
+    if isinstance(v, bytes):
+        return v.decode("ascii", "replace")
+    v = np.asarray(v)
+    return str(v.ravel()[0].decode("ascii", "replace") if v.dtype.kind == "S" else v.ravel()[0]) if v.size else ""
+
+
+def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
+                      nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"), units=None, quantities=(), raw_points=()):
+    '''Fitted profiles at ``t`` [s] in SI units from an IDA-lite profile file (netCDF-4, read as HDF5), on its
+    ``psi_n`` grid, in the form of :func:`profiles_at`.
+
+    The file's direct layout is read: one ``psi_n`` grid, ``time`` (one or more times) and per variable an array
+    (time, psi_n) with a ``unit`` attribute and its ``<variable>_err``; a 3-D (posterior-sample) layout is refused.
+    Variables are those of :data:`IDA_LITE_VARIABLES`; their units go through this module's unit tables (an empty or
+    unknown unit is refused unless stated in ``units``).  Grid points the file holds as NaN (its fill value) are
+    refused, not filled.
+
+    @param time_unit Unit of the file's ``time`` variable (``"ms"`` or ``"s"``; stated, the file stores none)
+    @param max_gap_s Linear in time between the two stored times around ``t`` at most this far apart
+    (:func:`.fit_inputs.transport_code_coverage`)
+    @param max_offset_s Otherwise the stored time nearest ``t`` when it is at most this far from ``t`` (a file of one
+    window holds one time, its window center); at least one of the two is required, neither has a default
+    @param nodes Profile-fit names to read (:data:`IDA_LITE_VARIABLES`)
+    @param units ``{node: unit}`` for variables whose stored unit is empty or unknown (also ``{quantity: unit}`` for
+    ``quantities``)
+    @param quantities Further quantities to read (:data:`IDA_LITE_QUANTITIES`): ``"zeff"`` (the file's effective
+    charge, a profile: a missing point is refused), ``"q"``, ``"midplane_radius"``, ``"e_r"``, ``"dpsin_dr"`` (as
+    stored; a missing point stays NaN and is counted in ``quantity_units[name]["n_missing"]``)
+    @param raw_points Raw measurement points to read (:data:`IDA_LITE_RAW_POINTS`: ``"ZDENSFIT"``, ``"ITEMPFIT"``),
+    at the one stored time the slice uses (a slice between two stored times is refused for them: points are not
+    interpolated in time); padding removed (non-finite values or positions and fill values); an uncertainty that is
+    non-finite or a fill value is NaN; a file without the three variables gives None, with the reason recorded
+    @result ``{"x", "x_units", "coordinate": "psi_n", "values": {node: array}, "errors": {node: array},
+    "units": {node: record}, "coverage", "source", "variables": {node: variable}, "sha256", "time_window"}``
+    (``time_window``: the file's averaging windows as stored, when it has them), and with ``quantities``:
+    ``"quantities": {name: array}``, ``"quantity_errors"``, ``"quantity_units"``; with ``raw_points``:
+    ``"raw_points": {node: {"value", "sigma", "psi_N", "units"} or None}``.  When the slice uses one stored time
+    (index ``"time_index"``), ``"slice_window"`` is that time's averaging window ``(start, end)`` as stored (the file
+    states no unit for it).
+    '''
+    import hashlib
+    from .fit_inputs import transport_code_coverage
+    h5py = sf._h5py()
+    if max_gap_s is None and max_offset_s is None:
+        raise ValueError("ida_lite_profiles: state max_gap_s and/or max_offset_s (no default)")
+    tkey = str(time_unit).replace(" ", "").lower()
+    if tkey not in sf.TIME_UNITS:
+        raise ValueError(f"ida_lite_profiles: time_unit {time_unit!r} is not one of {sorted(sf.TIME_UNITS)}")
+    units = dict(units or {})
+    with open(path, "rb") as fh:
+        sha = hashlib.sha256(fh.read()).hexdigest()
+    out = {"values": {}, "errors": {}, "units": {}, "coverage": {}, "variables": {}, "coordinate": "psi_n",
+           "x_units": "", "sha256": sha, "source": "IDA-lite profile file"}
+    with h5py.File(path, "r") as f:
+        for need in ("psi_n", "time"):
+            if need not in f:
+                raise ValueError(f"IDA-lite file: no '{need}' variable")
+        x = np.asarray(f["psi_n"][...], float)
+        times = np.asarray(f["time"][...], float).ravel() * sf.TIME_UNITS[tkey]
+        if x.ndim != 1:
+            raise ValueError(f"IDA-lite file: psi_n has shape {x.shape}; only the direct layout (one psi_n grid) "
+                             "is read")
+        if times.size == 0 or np.any(np.diff(times) <= 0):
+            raise ValueError("IDA-lite file: time is empty or not strictly increasing")
+        cov = None
+        if max_gap_s is not None:
+            cov = transport_code_coverage(times, t, max_gap_s)
+        if (cov is None or not cov["covered"]) and max_offset_s is not None:
+            k = int(np.argmin(np.abs(times - t)))
+            off = float(times[k] - t)
+            cov = ({"covered": True, "bracket": [k, k], "weight": 0.0, "offset_s": off,
+                    "rule": f"nearest stored time, {abs(off):.4g} s from t (at most {max_offset_s:g} s)"}
+                   if abs(off) <= max_offset_s + 1e-12 else
+                   {"covered": False, "reason": f"nearest stored time {abs(off):.4g} s from t > {max_offset_s:g} s"
+                    + ("" if cov is None else f"; {cov['reason']}")})
+        if not cov["covered"]:
+            raise IdaLiteNotCovered(f"IDA-lite file does not cover t = {t} s: {cov['reason']}")
+        k0, k1 = cov["bracket"]
+        w = cov["weight"]
+        if "time_win_start" in f and "time_win_end" in f:
+            out["time_window"] = {"start": np.asarray(f["time_win_start"][...], float).ravel().tolist(),
+                                  "end": np.asarray(f["time_win_end"][...], float).ravel().tolist(),
+                                  "units": "as stored (the file states none; recorded only, not used)"}
+        for name in nodes:
+            if name not in IDA_LITE_VARIABLES:
+                raise ValueError(f"no IDA-lite variable for {name!r}; known: {sorted(IDA_LITE_VARIABLES)}")
+            var = IDA_LITE_VARIABLES[name]
+            if var not in f:
+                raise ValueError(f"IDA-lite file: no variable {var!r} (for {name})")
+            quantity, table, si = PROFILE_QUANTITIES[name]
+            fac, rec = unit_factor(_ida_attr(f[var], "unit"), table, units.get(name), f"IDA-lite {var}")
+            vals = {}
+            for key in (var, var + "_err"):
+                if key not in f:
+                    if key == var:
+                        raise ValueError(f"IDA-lite file: no variable {key!r}")
+                    continue
+                a = np.asarray(f[key][...], float)
+                if a.ndim != 2 or a.shape != (times.size, x.size):
+                    raise ValueError(f"IDA-lite {key}: shape {a.shape}, expected (time, psi_n) = "
+                                     f"{(times.size, x.size)} (a 3-D sample layout is not read)")
+                v = (1.0 - w) * a[k0] + w * a[k1]
+                if not np.all(np.isfinite(v)):
+                    raise ValueError(f"IDA-lite {key}: {int(np.sum(~np.isfinite(v)))} grid points hold no value "
+                                     "(fill value) at the slice; refused (not filled)")
+                vals[key] = v * fac
+            if var + "_err" in f and _ida_attr(f[var + "_err"], "unit") not in ("", _ida_attr(f[var], "unit")):
+                raise ValueError(f"IDA-lite {var}_err: unit differs from {var}'s")
+            out["values"][name] = vals[var]
+            if var + "_err" in vals:
+                out["errors"][name] = vals[var + "_err"]
+            out["units"][name] = dict(rec, quantity=quantity, si=si)
+            out["variables"][name] = var
+            out["coverage"][name] = dict(cov, time_axis={"used": str(time_unit), "source": "caller"})
+        k_one = k0 if w == 0.0 else (k1 if w == 1.0 else None)    # the one stored time the slice uses, if any
+        if k_one is not None:
+            out["time_index"] = int(k_one)
+            if "time_window" in out:
+                out["slice_window"] = (out["time_window"]["start"][k_one], out["time_window"]["end"][k_one])
+        if quantities:
+            out.update(quantities={}, quantity_errors={}, quantity_units={})
+        for name in quantities:
+            if name not in IDA_LITE_QUANTITIES:
+                raise ValueError(f"no IDA-lite quantity {name!r}; known: {sorted(IDA_LITE_QUANTITIES)}")
+            var, table, si, refuse_missing = IDA_LITE_QUANTITIES[name]
+            if var not in f:
+                raise ValueError(f"IDA-lite file: no variable {var!r} (for {name})")
+            fac, rec = unit_factor(_ida_attr(f[var], "unit"), table, units.get(name), f"IDA-lite {var}")
+            vals = {}
+            for key in (var, var + "_err"):
+                if key not in f:
+                    continue
+                a = np.asarray(f[key][...], float)
+                if a.ndim != 2 or a.shape != (times.size, x.size):
+                    raise ValueError(f"IDA-lite {key}: shape {a.shape}, expected (time, psi_n) = "
+                                     f"{(times.size, x.size)} (a 3-D sample layout is not read)")
+                v = (1.0 - w) * a[k0] + w * a[k1]
+                if refuse_missing and not np.all(np.isfinite(v)):
+                    raise ValueError(f"IDA-lite {key}: {int(np.sum(~np.isfinite(v)))} grid points hold no value "
+                                     "(fill value) at the slice; refused (not filled)")
+                vals[key] = v * fac
+            if var + "_err" in f and _ida_attr(f[var + "_err"], "unit") not in ("", _ida_attr(f[var], "unit")):
+                raise ValueError(f"IDA-lite {var}_err: unit differs from {var}'s")
+            out["quantities"][name] = vals[var]
+            if var + "_err" in vals:
+                out["quantity_errors"][name] = vals[var + "_err"]
+            out["quantity_units"][name] = dict(rec, variable=var, si=si,
+                                               n_missing=int(np.sum(~np.isfinite(vals[var]))))
+        if raw_points:
+            out["raw_points"] = {}
+            if k_one is None:
+                raise ValueError("IDA-lite raw points belong to one stored time; the slice lies between two "
+                                 f"(weight {w:.4g}): use max_offset_s (the nearest stored time) to read them; refused")
+        for name in raw_points:
+            if name not in IDA_LITE_RAW_POINTS:
+                raise ValueError(f"no IDA-lite raw points for {name!r}; known: {sorted(IDA_LITE_RAW_POINTS)}")
+            val, err, pos = IDA_LITE_RAW_POINTS[name]
+            absent = [n for n in (val, err, pos) if n not in f]
+            if absent:
+                out["raw_points"][name] = None
+                out.setdefault("raw_points_absent", {})[name] = f"the file has no {absent}"
+                continue
+            fac, rec = unit_factor(_ida_attr(f[val], "unit"), PROFILE_QUANTITIES[name][1], units.get(name),
+                                   f"IDA-lite {val}")
+            if _ida_attr(f[err], "unit") not in ("", _ida_attr(f[val], "unit")):
+                raise ValueError(f"IDA-lite {err}: unit differs from {val}'s")
+            v, e, p = (np.asarray(f[n][k_one], float).ravel() for n in (val, err, pos))
+            with np.errstate(invalid="ignore"):
+                ok = np.isfinite(v) & np.isfinite(p) & (np.abs(v) < FILL_ABS_MIN) & (np.abs(p) < FILL_ABS_MIN)
+                e = np.where(np.isfinite(e) & (np.abs(e) < FILL_ABS_MIN), e, np.nan)
+            out["raw_points"][name] = {"value": v[ok] * fac, "sigma": e[ok] * fac, "psi_N": p[ok],
+                                       "units": dict(rec, si=PROFILE_QUANTITIES[name][2]),
+                                       "variables": (val, err, pos), "n_stored": int(v.size)}
+    out["x"] = x
+    return out
+
+
+def profile_on_grid(x, grid, values, what):
+    '''Values given on ``grid`` (e.g. an IDA-lite file's psi_N) at ``x`` by linear interpolation; ``x`` outside
+    ``grid`` (beyond 1e-9) is refused: no extrapolation.'''
+    x = np.asarray(x, float)
+    grid = np.asarray(grid, float)
+    if np.any(x < grid[0] - 1e-9) or np.any(x > grid[-1] + 1e-9):
+        raise ValueError(f"{what}: outside the file's grid: refused")
+    return np.interp(x, grid, values)
+
+
+def ida_lite_zeff_inputs(profiles, x, *, slice_time, thresholds, label=None):
+    '''The effective-charge candidates and rule of the checked-source Z_eff rule
+    (``TokaMaker.kinetic.zeff_sources``, ``zeff_source="checked"``) from an IDA-lite read
+    (:func:`ida_lite_profiles` with ``nodes`` holding ``"ZDENSFIT"``, ``quantities`` holding ``"zeff"`` and
+    ``"q"``, and ``raw_points`` holding ``"ZDENSFIT"`` when the file has them), on the fit's psi_N grid ``x``
+    (:func:`profile_on_grid`).
+
+    Candidates: ``"cer_carbon"`` (kind ``"impurity_density"``: the carbon density with its uncertainty and the raw
+    carbon-density points as ``fit_points``) and ``"vb_zeff"`` (kind ``"zeff"``: the file's effective charge with its
+    uncertainty).  The rule carries ``slice_time`` [s], the caller's ``thresholds`` (e.g.
+    ``KINETIC_DEFAULTS["zeff_thresholds"]["value"]``), ``|q|`` on ``x`` and, when the file states one, the slice's
+    averaging window as stored.
+
+    @result ``(candidates, rule)``: the ``zeff_candidates`` and ``zeff_rule`` of ``assemble_kinetic_inputs``
+    '''
+    g = profiles["x"]
+    lab = label or "IDA-lite file"
+    for need, where in (("ZDENSFIT", "values"), ("zeff", "quantities"), ("q", "quantities")):
+        if need not in (profiles.get(where) or {}):
+            raise ValueError(f"ida_lite_zeff_inputs: the read has no {need!r} in {where!r}")
+    cands = {"cer_carbon": dict(kind="impurity_density",
+                                value=profile_on_grid(x, g, profiles["values"]["ZDENSFIT"], "n_12C6"),
+                                provenance=f"{lab} n_12C6"),
+             "vb_zeff": dict(kind="zeff", value=profile_on_grid(x, g, profiles["quantities"]["zeff"], "Zeff"),
+                             provenance=f"{lab} Zeff")}
+    if "ZDENSFIT" in profiles.get("errors", {}):
+        cands["cer_carbon"]["sigma"] = profile_on_grid(x, g, profiles["errors"]["ZDENSFIT"], "n_12C6 sigma")
+    if "zeff" in profiles.get("quantity_errors", {}):
+        cands["vb_zeff"]["sigma"] = profile_on_grid(x, g, profiles["quantity_errors"]["zeff"], "Zeff sigma")
+    raw = (profiles.get("raw_points") or {}).get("ZDENSFIT")
+    if raw is not None:
+        cands["cer_carbon"]["fit_points"] = dict(value=raw["value"], sigma=raw["sigma"], psi_N=raw["psi_N"],
+                                                 label=f"{lab} raw impurity-density points")
+    rule = dict(slice_time=slice_time, thresholds=dict(thresholds),
+                q=np.abs(profile_on_grid(x, g, profiles["quantities"]["q"], "q")))
+    if profiles.get("slice_window") is not None:
+        rule["slice_window"] = tuple(profiles["slice_window"])
+    return cands, rule
+
+
+def ida_lite_mse_er(profiles, label=None):
+    '''The E_r table of the MSE correction (``mse_er=dict(er=...)`` of :func:`.fit_inputs.kinetic_inputs`) from an
+    IDA-lite read with ``quantities`` holding ``"e_r"`` and ``"dpsin_dr"``: the file's psi_N, E_r and d psi_N/dR at
+    the outboard midplane at the points where all three hold a value.'''
+    q = profiles.get("quantities") or {}
+    if "e_r" not in q or "dpsin_dr" not in q:
+        raise ValueError("ida_lite_mse_er: read the file with quantities=('e_r', 'dpsin_dr', ...)")
+    g = np.asarray(profiles["x"], float)
+    m = np.isfinite(g) & np.isfinite(q["e_r"]) & np.isfinite(q["dpsin_dr"])
+    return dict(psi_n=g[m], e_r=q["e_r"][m], dpsin_dr=q["dpsin_dr"][m],
+                source=(label or "IDA-lite file") + " E_r and dpsi_N/dR at the outboard midplane")
+
+
+def ida_lite_midplane_radius(profiles, label=None):
+    '''``(psi_N, R, label)`` of the producing equilibrium's outboard-midplane major radius from an IDA-lite read with
+    ``quantities`` holding ``"midplane_radius"``: the file's grid up to and including the first point beyond
+    psi_N = 1 (the ``midplane_radius`` argument of ``assemble_kinetic_inputs``).'''
+    q = profiles.get("quantities") or {}
+    if "midplane_radius" not in q:
+        raise ValueError("ida_lite_midplane_radius: read the file with quantities=('midplane_radius', ...)")
+    g = np.asarray(profiles["x"], float)
+    n_in = int(np.searchsorted(g, 1.0, side="right")) + 1
+    return g[:n_in], q["midplane_radius"][:n_in], (label or "IDA-lite file") + " Rmaj_midplane"
+
+
+class IdaLiteNotCovered(ValueError):
+    '''The IDA-lite file does not cover the slice time (:func:`ida_lite_profiles`).'''
+
+
+# =====================================================================================================
+# Radial electric field and the E_r correction of the MSE angles
+# =====================================================================================================
+def er_force_balance(r, b_z, n_imp, t_imp_ev, omega_phi, z_imp, *, poloidal_rotation):
+    r'''Radial electric field at the outboard midplane from the radial force balance of one ion species.
+
+    For a species of charge ``Z e``, density ``n``, pressure ``p = n T`` and velocity ``v``,
+    ``E = grad p / (Z e n) - v x B``.  At the outboard midplane, with the toroidal velocity ``v_phi = omega_phi R``
+    and the poloidal velocity neglected, the R component in the right-handed (R, phi, Z) frame is::
+
+        E_R = (1 / (Z e n)) dp/dR - omega_phi R B_Z
+
+    (K. H. Burrell, Phys. Plasmas 4, 1499 (1997), the radial force balance; B. W. Rice et al., Phys. Rev. Lett. 79,
+    2694 (1997), its use with the MSE measurement).  ``dp/dR`` is ``numpy.gradient`` of ``p`` on the samples.
+
+    @param r Major radius [m] of the samples at the outboard midplane (strictly increasing)
+    @param b_z Vertical field [T] there, signed in the (R, phi, Z) frame
+    @param n_imp, t_imp_ev Density [m^-3] and temperature [eV] of the species (the impurity the charge-exchange
+    measurement sees)
+    @param omega_phi Toroidal angular velocity [rad/s], positive along +phi
+    @param z_imp Charge number of the species
+    @param poloidal_rotation Must be ``"neglected"``: the caller's statement that the poloidal-velocity term
+    ``v_pol B_phi`` is left out
+    @result ``E_R`` [V/m] on the samples
+    '''
+    if poloidal_rotation != "neglected":
+        raise ValueError("poloidal_rotation must be stated as 'neglected' (the only treatment here)")
+    r, b_z, n, te, om = (np.asarray(a, float) for a in (r, b_z, n_imp, t_imp_ev, omega_phi))
+    if r.ndim != 1 or r.size < 3 or np.any(np.diff(r) <= 0):
+        raise ValueError("r must be at least three strictly increasing radii")
+    if any(a.shape != r.shape for a in (b_z, n, te, om)):
+        raise ValueError("every profile must be on the samples of r")
+    if np.any(~np.isfinite(n)) or np.any(n <= 0) or not z_imp > 0:
+        raise ValueError("the species density must be finite and > 0, and its charge > 0")
+    p = n * te * E_CHARGE
+    return np.gradient(p, r) / (z_imp * E_CHARGE * n) - om * r * b_z
+
+
+def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped, dr=1.0e-4):
+    r'''The radial electric field ``E_R`` and the magnetic field at the MSE chords.
+
+    ``E_r`` is a flux function times ``grad psi`` (``E = -dPhi/dpsi grad psi``), so its R component at a chord at
+    flux ``psi_N`` is the outboard-midplane value at the same flux scaled by the ratio of the radial derivatives of
+    ``psi_N``::
+
+        E_R(chord) = E_r,mid(psi_N) (d psi_N/dR)(chord) / (d psi_N/dR)_mid(psi_N)
+
+    (B. W. Rice et al., Phys. Rev. Lett. 79, 2694 (1997)).  ``(d psi_N / dR)`` at the chord is the central difference
+    of ``psi_n_of_rz`` with step ``dr`` [m].
+
+    @param r, z Chord positions [m]; ``active``: the chords to evaluate (valid and weighted)
+    @param er ``{"psi_n", "e_r", "dpsin_dr"}``: ``E_r`` [V/m] at the outboard midplane and ``d psi_N / dR`` [1/m]
+    there, on increasing ``psi_n`` (e.g. :func:`er_from_profile_fits`)
+    @param psi_n_of_rz, field_of_rz The equilibrium's ``psi_N(R, Z)`` and field ``(B_R, B_phi, B_Z)(R, Z)`` [T],
+    shape (n, 3), signed in the right-handed (R, phi, Z) frame of the MSE coefficients (e.g. a g-file geometry's
+    ``psi_n_of_rz`` and ``field``, ``TokaMaker.kinetic.gfile_geometry``)
+    @param max_dropped Most active chords that may lie outside the ``E_r`` table or the plasma (``psi_N`` outside
+    ``[psi_n[0], min(psi_n[-1], 1)]``): those are dropped, and more than this refuses (stated: no default)
+    @result ``{"E_R", "B": (n, 3), "psi_n", "dropped": [indices], "evaluated": [indices]}``
+    '''
+    r, z = np.asarray(r, float), np.asarray(z, float)
+    active = np.asarray(active, bool)
+    x, e, d = (np.asarray(er[k], float) for k in ("psi_n", "e_r", "dpsin_dr"))
+    if x.ndim != 1 or x.size < 2 or np.any(np.diff(x) <= 0) or e.shape != x.shape or d.shape != x.shape:
+        raise ValueError("er: psi_n strictly increasing, e_r and dpsin_dr on it")
+    if int(max_dropped) != max_dropped or max_dropped < 0:
+        raise ValueError("max_dropped must be a whole number >= 0")
+    pn = np.full(r.shape, np.nan)
+    dpdr = np.full(r.shape, np.nan)
+    if np.any(active):
+        pn[active] = np.asarray(psi_n_of_rz(r[active], z[active]), float)
+        dpdr[active] = (np.asarray(psi_n_of_rz(r[active] + dr, z[active]), float)
+                        - np.asarray(psi_n_of_rz(r[active] - dr, z[active]), float)) / (2.0 * dr)
+    inside = active & np.isfinite(pn) & np.isfinite(dpdr) & (pn >= x[0]) & (pn <= min(x[-1], 1.0))
+    dropped = np.flatnonzero(active & ~inside)
+    if dropped.size > max_dropped:
+        raise ValueError(f"MSE E_r correction: {dropped.size} active chords lie outside the E_r table or the plasma "
+                         f"(psi_N {[None if not np.isfinite(v) else round(float(v), 4) for v in pn[dropped]]}; table "
+                         f"{x[0]:.4g}..{min(x[-1], 1.0):.4g}), more than max_dropped = {max_dropped}; refused")
+    E = np.full(r.shape, np.nan)
+    B = np.full(r.shape + (3,), np.nan)
+    E[inside] = np.interp(pn[inside], x, e) * dpdr[inside] / np.interp(pn[inside], x, d)
+    if np.any(inside):
+        B[inside] = np.asarray(field_of_rz(r[inside], z[inside]), float).reshape(-1, 3)
+    return {"E_R": E, "B": B, "psi_n": pn, "dropped": [int(i) for i in dropped],
+            "evaluated": [int(i) for i in np.flatnonzero(inside)]}
+
+
+def midplane_map(geometry, coordinate, *, n=400):
+    '''The outboard-midplane map that :func:`er_from_profile_fits` takes, from an equilibrium's geometry: along
+    ``Z = Z_axis`` from the magnetic axis outward to the edge of the equilibrium's grid, ``psi_N``, ``R`` and the
+    signed ``B_Z``, against the profile fits' radial coordinate.
+
+    @param geometry A g-file geometry (``TokaMaker.kinetic.gfile_geometry.gfile_geometry``): its ``psi_n_of_rz``,
+    ``field`` and ``rho_of_psi_n`` are used
+    @param coordinate ``"psi_n"`` or ``"rho_tor_norm"`` (what the profile fits' coordinate is, stated); with
+    ``"rho_tor_norm"`` the map ends at ``psi_N = 1`` (rho is not defined outside the boundary)
+    @param n Number of samples between the axis and the grid edge
+    @result ``{"x", "psi_n", "r", "b_z"}``, ``x`` strictly increasing
+    '''
+    if coordinate not in ("psi_n", "rho_tor_norm"):
+        raise ValueError("coordinate must be 'psi_n' or 'rho_tor_norm' (stated)")
+    eq = geometry._eq
+    r_ax, z_ax = float(eq.R_mag), float(eq.Z_mag)
+    rr = np.linspace(r_ax, float(np.max(eq.R_grid)), int(n) + 1)[1:]
+    zz = np.full(rr.shape, z_ax)
+    pn = np.asarray(geometry.psi_n_of_rz(rr, zz), float)
+    keep = np.cumprod(np.concatenate(([True], np.diff(pn) > 0))).astype(bool) & (pn >= 0.0)
+    if coordinate == "rho_tor_norm":
+        keep &= pn <= 1.0
+    rr, pn = rr[keep], pn[keep]
+    if rr.size < 3:
+        raise ValueError("midplane_map: psi_N does not increase outward from the axis on the midplane")
+    x = pn if coordinate == "psi_n" else geometry.rho_of_psi_n(pn)
+    return {"x": x, "psi_n": pn, "r": rr, "b_z": np.asarray(geometry.field(rr, zz), float)[:, 2]}
+
+
+def er_from_profile_fits(data, t, *, max_gap_s, midplane, z_imp, rotation_sign, poloidal_rotation, units=None,
+                         time_axis=None, source=None):
+    '''``E_r`` at the outboard midplane from the profile fits of the discharge file (:func:`er_force_balance` with
+    the impurity density ``ZDENSFIT``, the ion temperature ``ITEMPFIT`` as the impurity temperature, and the
+    toroidal angular velocity ``TROTFIT``), on ``psi_N``.
+
+    @param midplane ``{"x", "psi_n", "r", "b_z"}``: for the profile fits' radial coordinate ``x`` (as stored), the
+    equilibrium's ``psi_N``, outboard-midplane major radius [m] and signed vertical field [T] there (from the
+    caller's equilibrium); interpolated linearly onto the stored ``x`` (no extrapolation)
+    @param z_imp Charge number of the impurity (stated)
+    @param rotation_sign +1 when a positive ``TROTFIT`` is rotation along +phi of the (R, phi, Z) frame, -1 when
+    along -phi (stated: the stored node does not say)
+    @param poloidal_rotation As in :func:`er_force_balance`
+    @param units, time_axis As in :func:`profiles_at` (the values' units; the unit of the stored time dimension)
+    @result ``({"psi_n", "e_r", "dpsin_dr"}, record)`` for :func:`mse_er_on_chords`
+    '''
+    if rotation_sign not in (1, -1):
+        raise ValueError("rotation_sign must be +1 or -1 (stated)")
+    prof = profiles_at(data, t, max_gap_s=max_gap_s, nodes=("ZDENSFIT", "ITEMPFIT", "TROTFIT"), units=units,
+                       time_axis=time_axis, source=source)
+    x = prof["x"]
+    m = {k: np.asarray(midplane[k], float) for k in ("x", "psi_n", "r", "b_z")}
+    if np.any(np.diff(m["x"]) <= 0) or x.min() < m["x"][0] or x.max() > m["x"][-1]:
+        raise ValueError("midplane: x must be increasing and cover the profile fits' radial grid (no extrapolation)")
+    pn, rr, bz = (np.interp(x, m["x"], m[k]) for k in ("psi_n", "r", "b_z"))
+    v = prof["values"]
+    er = er_force_balance(rr, bz, v["ZDENSFIT"], v["ITEMPFIT"], rotation_sign * v["TROTFIT"], z_imp,
+                          poloidal_rotation=poloidal_rotation)
+    keep = pn <= 1.0
+    if np.any(np.diff(pn[keep]) <= 0):
+        raise ValueError("midplane: psi_n must increase with x inside the plasma")
+    out = {"psi_n": pn[keep], "e_r": er[keep], "dpsin_dr": np.gradient(pn, rr)[keep]}
+    rec = {"formula": "E_R = (1 / (Z e n)) dp/dR - omega_phi R B_Z at the outboard midplane; poloidal rotation "
+                      "neglected", "z_imp": z_imp, "rotation_sign": rotation_sign, "units": prof["units"],
+           "coverage": prof["coverage"], "source": prof["source"],
+           "assumptions": ["the impurity temperature is the fitted ion temperature (ITEMPFIT)"]}
+    return out, rec
+
+
+def er_correct_mse(slice_tables, er, *, psi_n_of_rz, field_of_rz, max_dropped, dr=1.0e-4, er_source=""):
+    '''The slice's MSE angles with the E_r effect removed, as a new :class:`.tables.SliceTables` whose MSE table
+    states ``er_corrected=True`` (the input is not changed).
+
+    ``E_R`` and the field at the active chords come from :func:`mse_er_on_chords`; the correction itself is the
+    kinetic package's ``kinetic.diagnostics.mse_er_correction`` (``E_Z = 0``) on the chords' ``tan(gamma)`` and IMAS
+    coefficients.  Chords dropped by the ``max_dropped`` rule get weight 0 (named in the record).  The table
+    must state ``er_corrected=False``: data already corrected are refused.
+
+    @param er_source Where ``er`` came from (recorded)
+    @result :class:`.tables.SliceTables`; ``tables["mse"].meta["er_correction"]`` is the record
+    '''
+    st = copy.deepcopy(slice_tables)
+    t = st.tables.get("mse")
+    if t is None:
+        raise ValueError("the slice tables have no MSE group")
+    if t.meta.get("er_corrected") is not False:
+        raise ValueError("the MSE table does not state er_corrected=False: correcting it would count E_r twice "
+                         "(build the tables with er_corrected=False for uncorrected angles)")
+    active = np.asarray(t.valid, bool) & (np.asarray(t.weight, float) > 0)
+    if t.meta.get("quantity") != "tan":
+        raise ValueError("the MSE table does not hold tan(gamma) (meta['quantity'] = 'tan')")
+    ch = mse_er_on_chords(t.geometry["r"], t.geometry["z"], active, er, psi_n_of_rz=psi_n_of_rz,
+                          field_of_rz=field_of_rz, max_dropped=max_dropped, dr=dr)
+    ev = np.asarray(ch["evaluated"], int)
+    tan_raw = np.asarray(t.measured, float).copy()
+    meas = tan_raw.copy()
+    coef = np.asarray(t.geometry["coefficients"], float)
+    from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_er_correction
+    meas[ev] = mse_er_correction(tan_raw[ev], coef[ev], ch["B"][ev], ch["E_R"][ev], quantity="tan_polarisation_angle")
+    if np.any(~np.isfinite(meas[ev])):
+        bad = [t.labels[i] for i in ev[~np.isfinite(meas[ev])]]
+        raise ValueError(f"MSE E_r correction: no corrected angle for chords {bad} (zero denominator)")
+    valid, weight = np.asarray(t.valid, bool).copy(), np.asarray(t.weight, float).copy()
+    valid[ch["dropped"]], weight[ch["dropped"]] = False, 0.0
+    t.measured, t.valid, t.weight = meas, valid, weight
+    t.meta.update(er_corrected=True, tan_gamma_uncorrected=tan_raw, er_correction={
+        "applied_to": [t.labels[i] for i in ev], "dropped": [t.labels[i] for i in ch["dropped"]],
+        "max_dropped": int(max_dropped), "E_R": ch["E_R"], "B": ch["B"], "psi_n": ch["psi_n"],
+        "er_source": er_source, "correction": "kinetic.diagnostics.mse_er_correction (E_Z = 0)",
+        "rule": "E_R(chord) = E_r,mid(psi_N) (dpsi_N/dR)(chord) / (dpsi_N/dR)_mid(psi_N)"})
+    return st

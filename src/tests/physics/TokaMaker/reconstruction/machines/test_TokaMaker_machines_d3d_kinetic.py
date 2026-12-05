@@ -1,0 +1,585 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
+# TokaMaker tests: machines.d3d kinetic inputs from the discharge file -- the machine description in the public OMAS
+# form, the EFIT run's g-file, profile units, neutral beams, the E_r of the MSE chords and the one call to the
+# inputs of a kinetic fit.  Synthetic data only, served by the fake login host of the discharge-file tests; any
+# attempt to start a process fails the test.  Expected values are computed by hand in the comments.
+import json
+import subprocess
+
+import h5py  # noqa: F401  (imported before the process guard below: its first import queries the platform)
+import numpy as np
+import pytest
+
+import test_TokaMaker_machines_d3d as base
+import test_TokaMaker_machines_d3d_shot_file as sfile
+from OpenFUSIONToolkit.machines import d3d
+
+TREE, ARR = sfile.TREE, sfile.ARR
+MEAS = dict(ARR, mesh_coil_turns=base.MESH_TURNS)
+
+
+@pytest.fixture(autouse=True)
+def no_process(monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("a test tried to start a process")
+    monkeypatch.setattr(subprocess, "run", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+
+
+@pytest.fixture
+def device(tmp_path):
+    p = tmp_path / "mhdin.dat"
+    from d3d_testing import mhdin_text
+    p.write_text(mhdin_text(base.LOOPS, base.PROBES, base.TURNS, base.ECID))
+    return d3d.device_from_mhdin(str(p))
+
+
+def fetched(tmp_path, device, nodes=None, **options):
+    path = str(tmp_path / "d.h5")
+    d3d.fetch_discharge(5, path, sfile.conn(tmp_path), efit_tree=TREE, device=device,
+                        execute=sfile.host(nodes=nodes or {}), **options)
+    return path
+
+
+# ------------------------------------------------------------------------------------------------ description
+def _omas(path, outline=False, drop=None):
+    coils = [{"name": e, "element": [{"geometry": {"rectangle": {"r": 0.8, "z": 0.0, "width": 0.01, "height": 0.1}},
+                                      "turns_with_sign": 1.0}]} for e in d3d.E_COILS]
+    for i, f in enumerate(d3d.F_COILS):
+        geo = {"rectangle": {"r": 1.0 + 0.05 * i, "z": 0.1 * i - 0.9, "width": 0.05, "height": 0.2}}
+        if outline and f == "F6A":
+            geo = {"outline": {"r": [2.0, 2.2, 2.2, 2.0], "z": [0.0, 0.1, 0.5, 0.4]}}
+        coils.append({"name": f, "element": [{"geometry": geo, "turns_with_sign": -29.0 if i < 9 else 27.5},
+                                             {"geometry": geo, "turns_with_sign": 29.0 if i < 9 else 27.5}]})
+    d = {"magnetics": {
+        "flux_loop": [{"identifier": n, "position": [{"r": r, "z": z}]} for n, r, z in zip(*base.LOOPS)],
+        "b_field_pol_probe": [{"identifier": n, "position": {"r": r, "z": z}, "poloidal_angle": -np.radians(a),
+                               "length": ln} for n, r, z, a, ln in zip(*base.PROBES)]},
+        "pf_active": {"coil": [c for c in coils if c["name"] != drop]}}
+    path.write_text(json.dumps(d))
+    return str(path)
+
+
+def test_device_from_the_public_omas_description(tmp_path, device):
+    '''The OMAS description gives the tables of the equivalent mhdin.dat: AMP2 = -poloidal_angle, TURNFC = the sum of
+    the element turns (58 = 29 + 29, 55 = 27.5 + 27.5); no probe averaging count unless stated; stored and read back
+    from the discharge file; an outline coil is recorded; a missing coil is refused.'''
+    dev = d3d.device_from_omas(_omas(tmp_path / "d.json"), probe_n_avg=25)
+    for part in ("flux_loops", "e_coils"):
+        assert getattr(dev, part) == getattr(device, part), part
+    for k in ("labels", "r", "z", "length"):
+        assert dev.probes[k] == device.probes[k], k
+    assert dev.probes["angle_deg"] == pytest.approx(device.probes["angle_deg"], abs=1e-12)
+    assert dev.f_coils["turns"] == device.f_coils["turns"] and dev.f_coils["r"] == pytest.approx(device.f_coils["r"])
+    assert dev.probe_n_avg == 25 and d3d.device_from_omas(_omas(tmp_path / "e.json")).probe_n_avg is None
+    path = str(tmp_path / "f.h5")
+    d3d.store_device(path, dev, 5)
+    back = d3d.load_device(path)
+    assert back.f_coils == dev.f_coils and back.source["format"] == "OMAS JSON"
+    out = d3d.device_from_omas(_omas(tmp_path / "o.json", outline=True))
+    i = d3d.F_COILS.index("F6A")
+    assert (out.f_coils["r"][i], out.f_coils["w"][i], out.f_coils["h"][i]) == pytest.approx((2.1, 0.2, 0.5))
+    assert "F6A" in out.source["coil_shapes"]
+    with pytest.raises(ValueError, match=r"coils \['F9B'\] not in pf_active"):
+        d3d.device_from_omas(_omas(tmp_path / "m.json", drop="F9B"))
+
+
+# ------------------------------------------------------------------------------------------------ g-file
+def test_gfile_from_the_fetched_equilibrium(tmp_path, device):
+    '''The g-file of a stored time, written with TokaMaker's writer, reads back with TokaMaker's reader as stored;
+    other times and an incomplete block are refused.'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import _read_geqdsk
+    path = fetched(tmp_path, device, equilibrium=True)
+    rec = d3d.write_gfile(path, 2.51, str(tmp_path / "g.eqdsk"))
+    g = _read_geqdsk(str(tmp_path / "g.eqdsk"))
+    assert (g["NW"], g["NH"]) == (9, 11) and rec["time_s"] == pytest.approx(2.51) and rec["limiter"] == "stored"
+    assert np.allclose(g["PSIRZ"], sfile.gfile_psi(3), rtol=1e-9, atol=1e-12)     # time index 3: 2510 ms
+    assert g["SIMAG"] == pytest.approx(0.5 * 1.03) and g["BCENTR"] == -2.0 and g["RCENTR"] == pytest.approx(1.6955)
+    assert g["RLEFT"] == 1.0 and g["RDIM"] == pytest.approx(1.4) and g["ZDIM"] == pytest.approx(2.0)
+    assert np.allclose(g["FPOL"], np.linspace(1.0, 2.0, 9) * 1.03) and g["NBBBS"] == 18
+    assert rec["boundary"].shape == (18, 2) and rec["boundary"][0] == pytest.approx([2.2, 0.0])
+    with pytest.raises(ValueError, match=r"t = 2.505 s is not a stored g-file \(GTIME\) time"):
+        d3d.write_gfile(path, 2.505, str(tmp_path / "h.eqdsk"))
+    p2 = str(tmp_path / "e.h5")
+    d3d.fetch_discharge(5, p2, sfile.conn(tmp_path), efit_tree=TREE, device=device, execute=sfile.host())
+    with pytest.raises(ValueError, match=r"lacks g-file nodes \['R', 'Z', 'PSIRZ'.*equilibrium=True"):
+        d3d.gfile_arrays(p2, 2.5)
+    bad = sfile.equilibrium_nodes()
+    key = f"\\{TREE}::TOP.RESULTS.GEQDSK.PSIRZ"
+    bad[key] = {"data": np.transpose(bad[key]["data"], (0, 2, 1))}
+    p3 = str(tmp_path / "b.h5")
+    d3d.fetch_discharge(5, p3, sfile.conn(tmp_path), efit_tree=TREE, device=device, equilibrium=True,
+                        execute=sfile.host(nodes=bad))
+    with pytest.raises(ValueError, match=r"PSIRZ of shape \(9, 11\) at one time is not \(Z, R\) = \(11, 9\)"):
+        d3d.gfile_arrays(p3, 2.5)
+
+
+# ------------------------------------------------------------------------------------------------ profiles, beams
+ITEMP = {"\\TOP.PROFILES.ITEMPFIT": {"data": np.array([1.5 * (1.0 - sfile.RHO ** 2)] * 3), "units": "",
+                                     "dims": [sfile.RHO, sfile.TP], "dim_units": ["", "ms"]}}
+
+
+def test_profile_units_are_converted_or_refused(tmp_path, device):
+    '''Profiles at a slice in m^-3 and eV from their stored units; an empty unit is refused unless stated; a stated
+    unit that contradicts the stored one is refused; every conversion is recorded.'''
+    path = fetched(tmp_path, device, nodes=ITEMP, profile_tree="PROF")
+    with pytest.raises(ValueError, match=r"profile fit ITEMPFIT: stored unit '' is empty .*units=\{\.\.\.\}"):
+        d3d.profiles_at(path, 2.5, max_gap_s=0.040)
+    p = d3d.profiles_at(path, 2.5, max_gap_s=0.040, units={"ITEMPFIT": "keV"})
+    # at the stored time 2500 ms (factor 1.1): n_e 5.5e19 (1 - rho^2) m^-3, T_e 2.2 keV -> 2200 eV, T_i 1.5 keV
+    assert np.allclose(p["values"]["EDENSFIT"], 5.5e19 * (1 - sfile.RHO ** 2), rtol=1e-14)
+    assert np.allclose(p["values"]["ETEMPFIT"], 2200.0 * (1 - sfile.RHO ** 2), rtol=1e-14)
+    assert np.allclose(p["values"]["ITEMPFIT"], 1500.0 * (1 - sfile.RHO ** 2), rtol=1e-14)
+    assert p["units"]["EDENSFIT"] == {"stored": "10^19/m^3", "used": "10^19/m^3", "source": "server", "factor": 1e19,
+                                      "quantity": "electron density", "si": "m^-3"}
+    assert p["units"]["ITEMPFIT"]["source"] == "caller" and np.array_equal(p["x"], sfile.RHO)
+    with pytest.raises(ValueError, match="contradicts the stored unit 'keV'"):
+        d3d.profiles_at(path, 2.5, max_gap_s=0.040, units={"ITEMPFIT": "keV", "ETEMPFIT": "eV"})
+    # halfway between the stored times 2500 and 2520 ms: factor (1.1 + 1.2) / 2 = 1.15, linear in time
+    mid = d3d.profiles_at(path, 2.51, max_gap_s=0.040, units={"ITEMPFIT": "keV"})
+    assert np.allclose(mid["values"]["EDENSFIT"], 5.75e19 * (1 - sfile.RHO ** 2), rtol=1e-14)
+    assert mid["coverage"]["EDENSFIT"]["bracket"] == [1, 2]
+    with pytest.raises(ValueError, match="does not cover"):
+        d3d.profiles_at(path, 2.51, max_gap_s=0.010, units={"ITEMPFIT": "keV"})
+    with pytest.raises(ValueError, match="profile fit ZDENSFIT of 'PROF': .*TreeNNF"):
+        d3d.profiles_at(path, 2.5, max_gap_s=0.040, nodes=("ZDENSFIT",))
+
+
+BEAM = {"\\NB::TOP.NB30L.VBEAM": {"data": np.array(80.0), "units": "kV"},
+        "\\NB::TOP.NB30L.GAS": {"data": "D"},
+        "\\NB::TOP.NB30R.PINJ_30R": {"data": np.zeros(5), "units": "W",
+                                      "dims": [np.array([2490.0, 2495.0, 2500.0, 2505.0, 2510.0])],
+                                      "dim_units": ["ms"]}}
+GEO = {"30L": dict(tangency_radius=1.15, source_r=8.0, source_z=0.0, vertical_angle=0.0, direction_phi=-1,
+                   current_fractions=(0.6, 0.3, 0.1))}
+
+
+def test_neutral_beams_from_the_beam_nodes(tmp_path, device):
+    '''Beam 30L: mean PINJ over the window (4 MW, the three samples within 10 ms of 2510 ms), full energy 80 kV ->
+    8e4 eV, deuterium, direction -phi with Ip along +phi -> counter-Ip; 30R (zero power) is off; a beam that injects
+    without geometry, or with an unknown gas, is refused.'''
+    from OpenFUSIONToolkit.TokaMaker.sources import NeutralBeam
+    path = fetched(tmp_path, device, nodes=BEAM, beam_tree="NB")
+    beams, rec = d3d.neutral_beams(path, 2.51, time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
+    assert len(beams) == 1 and isinstance(beams[0], NeutralBeam)
+    b = beams[0]
+    assert (b.name, b.power, b.energy, b.A, b.direction) == ("30L", pytest.approx(4.0e6), 8.0e4, 2.0, -1)
+    assert rec["beams"]["30L"]["n_samples"] == 3
+    # the window is tested in the stored unit (ms): around 2500 ms both edge samples (2490, 2510 ms) are kept, which
+    # the same test on the axis converted to s would not do (2490 ms falls outside by round-off)
+    edge = d3d.neutral_beams(path, 2.5, time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)[1]["beams"]["30L"]
+    assert edge["n_samples"] == 5 and edge["power_mean_w"] == 3.0e6
+    assert edge["window_stored_unit"] == {"unit": "ms", "t": 2500.0, "half_width": 10.0}
+    assert rec["beams"]["30R"]["used"] is False and "min_power_w" in rec["beams"]["30R"]["reason"]
+    assert d3d.neutral_beams(path, 2.51, time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=-1)[0][0] \
+        .direction == 1
+    with pytest.raises(ValueError, match="geometry has no entry"):
+        d3d.neutral_beams(path, 2.51, time_window=0.02, geometry={}, min_power_w=1e4, ip_sign=1)
+    p2 = str(tmp_path / "x.h5")
+    d3d.fetch_discharge(5, p2, sfile.conn(tmp_path), efit_tree=TREE, device=device, beam_tree="NB",
+                        execute=sfile.host(nodes=dict(BEAM, **{"\\NB::TOP.NB30L.GAS": {"data": "HE"}})))
+    with pytest.raises(ValueError, match="gas 'HE' is not one of"):
+        d3d.neutral_beams(p2, 2.51, time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
+
+
+# ------------------------------------------------------------------------------------------------ E_r of the chords
+def test_er_force_balance_by_hand():
+    '''p = n T e with n = 1e19 m^-3 and T = 1000 (2.5 - R) eV: dp/dR = -1000 e n, so the pressure term is -1000 / Z;
+    with omega = 1e4 rad/s and B_Z = -0.5 T: -omega R B_Z = 5000 R.'''
+    r = np.linspace(1.8, 2.3, 6)
+    er = d3d.er_force_balance(r, -0.5 * np.ones(6), 1e19 * np.ones(6), 1000.0 * (2.5 - r), 1e4 * np.ones(6), 6.0,
+                              poloidal_rotation="neglected")
+    assert np.allclose(er, -1000.0 / 6.0 + 5000.0 * r, rtol=1e-12)
+    with pytest.raises(ValueError, match="poloidal_rotation"):
+        d3d.er_force_balance(r, r, r, r, r, 6.0, poloidal_rotation=None)
+
+
+def psi_n_map(R, Z):
+    '''psi_N = ((R - 1.7)^2 + (Z / 2)^2) / 0.25: d psi_N / dR = 8 (R - 1.7)'''
+    return ((np.asarray(R) - 1.7) ** 2 + (np.asarray(Z) / 2.0) ** 2) / 0.25
+
+
+def field_map(R, Z):
+    '''(B_R, B_phi, B_Z) = (0.1, -3.4 / R, -0.3) T'''
+    R = np.asarray(R, float)
+    return np.column_stack((0.1 + 0.0 * R, -3.4 / R, -0.3 + 0.0 * R))
+
+
+def test_er_on_the_mse_chords_by_hand():
+    '''E_r = 1e4 psi_N at the midplane, where d psi_N/dR = 8 (R_mid - 1.7) = 8 sqrt(psi_N / 4) = 4 sqrt(psi_N); at a
+    chord (2.0, 0.2): psi_N = (0.09 + 0.01) / 0.25 = 0.4, d psi_N/dR = 2.4, so E_R = 4000 x 2.4 / (4 sqrt(0.4));
+    the field is the equilibrium's at the chord.  A chord outside the plasma is dropped when allowed, refused
+    otherwise.'''
+    x = np.linspace(0.0, 1.0, 201)                       # psi_N = 0.4 is a grid point
+    er = {"psi_n": x, "e_r": 1e4 * x, "dpsin_dr": 4.0 * np.sqrt(x)}
+    r, z = np.array([2.0, 2.4, 1.9]), np.array([0.2, 0.0, 0.0])
+    act = np.array([True, True, False])
+    out = d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, field_of_rz=field_map, max_dropped=1)
+    assert out["dropped"] == [1] and out["evaluated"] == [0]                   # chord 2: psi_N = 1.96 > 1
+    assert out["E_R"][0] == pytest.approx(4000.0 * 2.4 / (4.0 * np.sqrt(0.4)), rel=1e-6)
+    assert np.allclose(out["B"][0], [0.1, -1.7, -0.3]) and np.isnan(out["E_R"][2]) and np.all(np.isnan(out["B"][1]))
+    with pytest.raises(ValueError, match=r"1 active chords lie outside .* more than max_dropped = 0; refused"):
+        d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, field_of_rz=field_map, max_dropped=0)
+
+
+def test_midplane_map_from_a_gfile_geometry():
+    '''The midplane map of a g-file geometry: psi_N, R and B_Z along Z = Z_axis outward from the axis, against
+    psi_N, or against rho (then only inside the boundary).'''
+    class Geo:
+        class _eq:
+            R_mag, Z_mag, R_grid = 1.7, 0.0, np.linspace(1.0, 2.5, 31)
+        psi_n_of_rz = staticmethod(psi_n_map)
+        field = staticmethod(field_map)
+        rho_of_psi_n = staticmethod(np.sqrt)
+    m = d3d.midplane_map(Geo, "psi_n", n=80)
+    assert np.allclose(m["psi_n"], (m["r"] - 1.7) ** 2 / 0.25) and m["r"][-1] == pytest.approx(2.5)
+    assert np.array_equal(m["x"], m["psi_n"]) and np.allclose(m["b_z"], -0.3)
+    m = d3d.midplane_map(Geo, "rho_tor_norm", n=80)
+    assert m["psi_n"].max() <= 1.0 and np.allclose(m["x"], np.sqrt(m["psi_n"]))
+    with pytest.raises(ValueError, match="coordinate"):
+        d3d.midplane_map(Geo, "rho")
+
+
+def test_er_from_the_profile_fits(tmp_path, device):
+    '''E_r of the file's profile fits: n_Z, T_i (keV -> eV) and omega (krad/s -> rad/s) at the slice, on the caller's
+    midplane map; the same as er_force_balance on those profiles.'''
+    nodes = dict(ITEMP)
+    for name, val, units in (("ZDENSFIT", 0.5 * (1.1 - sfile.RHO ** 2), "10^19/m^3"),
+                             ("TROTFIT", 20.0 * (1.0 - sfile.RHO), "krad/s")):
+        nodes[f"\\TOP.PROFILES.{name}"] = {"data": np.array([val] * 3), "units": units, "dims": [sfile.RHO, sfile.TP],
+                                           "dim_units": ["", "ms"]}
+    path = fetched(tmp_path, device, nodes=nodes, profile_tree="PROF")
+    mid = {"x": sfile.RHO, "psi_n": sfile.RHO ** 2, "r": 1.7 + 0.6 * sfile.RHO, "b_z": -0.4 * np.ones(11)}
+    er, rec = d3d.er_from_profile_fits(path, 2.5, max_gap_s=0.040, midplane=mid, z_imp=6.0, rotation_sign=1,
+                                       poloidal_rotation="neglected", units={"ITEMPFIT": "keV"})
+    ref = d3d.er_force_balance(mid["r"], mid["b_z"], 0.5e19 * (1.1 - sfile.RHO ** 2), 1500.0 * (1 - sfile.RHO ** 2),
+                               2e4 * (1 - sfile.RHO), 6.0, poloidal_rotation="neglected")
+    assert np.allclose(er["e_r"], ref, rtol=1e-12) and np.allclose(er["psi_n"], sfile.RHO ** 2)
+    assert np.allclose(er["dpsin_dr"], np.gradient(sfile.RHO ** 2, mid["r"]))
+    assert rec["units"]["TROTFIT"]["factor"] == 1e3 and rec["rotation_sign"] == 1
+
+
+def test_profile_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
+    '''Profile fits whose time dimension carries no stored unit: refused, naming time_axis; with the unit stated
+    by time_axis the profiles and E_r equal those of the same fits stored with the unit; a stated unit that contradicts
+    a stored one is refused.'''
+    def profile_nodes(time_units):
+        nodes = {}
+        for name, val, units in (("ITEMPFIT", 1.5 * (1.0 - sfile.RHO ** 2), "keV"),
+                                 ("ZDENSFIT", 0.5 * (1.1 - sfile.RHO ** 2), "10^19/m^3"),
+                                 ("TROTFIT", 20.0 * (1.0 - sfile.RHO), "krad/s")):
+            nodes[f"\\TOP.PROFILES.{name}"] = {"data": np.array([val] * 3), "units": units,
+                                               "dims": [sfile.RHO, sfile.TP], "dim_units": ["", time_units]}
+        return nodes
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    stored = fetched(tmp_path / "a", device, nodes=profile_nodes("ms"), profile_tree="PROF")
+    silent = fetched(tmp_path / "b", device, nodes=profile_nodes(""), profile_tree="PROF")
+    mid = {"x": sfile.RHO, "psi_n": sfile.RHO ** 2, "r": 1.7 + 0.6 * sfile.RHO, "b_z": -0.4 * np.ones(11)}
+    opts = dict(max_gap_s=0.040, midplane=mid, z_imp=6.0, rotation_sign=1, poloidal_rotation="neglected")
+    with pytest.raises(ValueError, match=r"profile fit ZDENSFIT: no time base .*time_axis=\(dimension, unit\)"):
+        d3d.er_from_profile_fits(silent, 2.51, **opts)
+    ref, rref = d3d.er_from_profile_fits(stored, 2.51, **opts)
+    er, rec = d3d.er_from_profile_fits(silent, 2.51, time_axis=(1, "ms"), **opts)
+    for k in ("psi_n", "e_r", "dpsin_dr"):
+        assert np.array_equal(er[k], ref[k]), k
+    assert rec["coverage"]["TROTFIT"]["time_axis"] == {"dimension": 1, "stored": "", "used": "ms", "source": "caller"}
+    assert rref["coverage"]["TROTFIT"]["time_axis"] == "as stored"
+    assert rec["coverage"]["TROTFIT"]["bracket"] == rref["coverage"]["TROTFIT"]["bracket"] == [1, 2]
+    # a stated unit equal to the stored one is accepted; one that contradicts it, or no time unit, is refused
+    _, r2 = d3d.er_from_profile_fits(stored, 2.51, time_axis=(1, "msec"), **opts)
+    assert r2["coverage"]["ZDENSFIT"]["time_axis"]["source"] == "server"
+    with pytest.raises(ValueError, match="stated time unit 's' contradicts the stored unit 'ms' of dimension 1"):
+        d3d.er_from_profile_fits(stored, 2.51, time_axis=(1, "s"), **opts)
+    with pytest.raises(ValueError, match="stated time unit 'V' is not one of"):
+        d3d.er_from_profile_fits(silent, 2.51, time_axis=(1, "V"), **opts)
+    with pytest.raises(ValueError, match=r"time_axis must be \(dimension, unit\)"):
+        d3d.er_from_profile_fits(silent, 2.51, time_axis="ms", **opts)
+
+
+def test_er_correction_of_the_mse_angles(tmp_path, device):
+    '''Refused on angles already corrected.  With uncorrected angles the corrected table states er_corrected=True,
+    keeps the uncorrected angles, and E_r = 0 leaves them unchanged.  Angles made by the MSE forward model with an
+    E_R field are corrected to the angles the same model gives without it (the correction is the kinetic package's
+    diagnostics.mse_er_correction, with E_R from mse_er_on_chords and the field of the caller's equilibrium).'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_from_field
+    st = d3d.efit_array_tables(sfile.arrays_at(2), device, groups=["mse"], er_corrected=True, **ARR)
+    er = {"psi_n": np.linspace(0.0, 1.0, 50), "e_r": np.zeros(50), "dpsin_dr": np.ones(50)}
+    kw = dict(psi_n_of_rz=psi_n_map, field_of_rz=field_map, max_dropped=0)
+    with pytest.raises(ValueError, match="does not state er_corrected=False"):
+        d3d.er_correct_mse(st, er, **kw)
+    unc = d3d.efit_array_tables(sfile.arrays_at(2), device, groups=["mse"], er_corrected=False, **ARR)
+    out = d3d.er_correct_mse(unc, er, er_source="zero field", **kw)
+    t = out.tables["mse"]
+    assert t.meta["er_corrected"] is True and unc.tables["mse"].meta["er_corrected"] is False
+    assert np.array_equal(t.meta["tan_gamma_uncorrected"], unc.tables["mse"].measured)
+    assert np.array_equal(t.measured, unc.tables["mse"].measured)                       # E_r = 0: unchanged
+    # a field: chord 0 at (1.8, 0), psi_N = 0.04, d psi_N/dR = 0.8; E_r,mid = 1e4 psi_N, (d psi_N/dR)_mid = 4 sqrt(psi_N)
+    arr = dict(sfile.arrays_at(2), A5GAM=np.array([0.05, 0.05]))
+    unc = d3d.efit_array_tables(arr, device, groups=["mse"], er_corrected=False, **ARR)
+    tab = unc.tables["mse"]
+    x = np.linspace(0.0, 1.0, 101)
+    er = {"psi_n": x, "e_r": 1e4 * x, "dpsin_dr": 4.0 * np.sqrt(x)}
+    e_r = 1e4 * 0.04 * 0.8 / (4.0 * 0.2)
+    B = field_map(tab.geometry["r"], tab.geometry["z"])
+    coef = np.asarray(tab.geometry["coefficients"], float)
+    tab.measured = np.where(tab.valid, mse_from_field(B, coef, e_r, 0.0, quantity="tan_polarisation_angle"),
+                            tab.measured)
+    out = d3d.er_correct_mse(unc, er, er_source="synthetic", **kw).tables["mse"]
+    assert out.meta["er_correction"]["applied_to"] == ["mse_000"]
+    assert out.meta["er_correction"]["E_R"][0] == pytest.approx(e_r, rel=1e-6)
+    ref = mse_from_field(B, coef, 0.0, 0.0, quantity="tan_polarisation_angle")
+    assert abs(tab.measured[0] - ref[0]) > 1e-3 and out.measured[0] == pytest.approx(ref[0], rel=1e-9)
+
+
+# ------------------------------------------------------------------------------------------------ the one call
+def test_kinetic_inputs_in_one_call(tmp_path, device):
+    '''Measurement set, profiles in SI with their unit table, the assembled kinetic inputs, beams, the g-file and
+    its boundary, the discharge's directions and signed F0: each part present or absent with its reason.'''
+    nodes = dict(BEAM)
+    for name, scale, units in (("EDENSFIT", 5.0, "10^19/m^3"), ("ETEMPFIT", 2.0, "keV"), ("ITEMPFIT", 1.5, "")):
+        nodes[f"\\TOP.PROFILES.{name}"] = {"data": np.array([scale * (1.05 - sfile.RHO ** 2)] * 3), "units": units,
+                                            "dims": [sfile.RHO, sfile.TP], "dim_units": ["", "ms"]}
+    path = fetched(tmp_path, device, nodes=nodes, profile_tree="PROF", beam_tree="NB", equilibrium=True)
+    ki = d3d.kinetic_inputs(path, 2.5, measurements=MEAS)
+    assert ki["parts"]["measurements"]["present"] and not ki["parts"]["profiles"]["present"]
+    assert ki["parts"]["kinetics"]["reason"] == "not requested" and ki["F0"] == -2.0 * 1.6955
+    assert ki["orientation"] == {"ip_sign": 1.0, "bt_sign": -1.0}
+    with pytest.raises(ValueError, match="state coordinate='psi_n' or 'rho_tor_norm'"):
+        d3d.kinetic_inputs(path, 2.5, measurements=MEAS, profiles=dict(max_gap_s=0.040))
+    pts = {"value": np.array([1400.0, 800.0]), "psi_N": np.array([0.1, 0.5]), "sigma": np.array([50.0, 50.0])}
+    asm = dict(zeff_candidates={"flat": ("zeff", 1.8 * np.ones(11))}, zeff_source="flat", z_imp=6.0,
+               n_fast="none", ti_coverage=dict(points=pts, core_psi_n_max=None))
+    ki = d3d.kinetic_inputs(path, 2.5, measurements=MEAS, beams=dict(time_window=0.02, geometry=GEO, min_power_w=1e4),
+                            profiles=dict(max_gap_s=0.040, coordinate="psi_n", units={"ITEMPFIT": "keV"},
+                                          assemble=asm), equilibrium=dict(gfile=str(tmp_path / "g.eqdsk"), cocos=1,
+                                                                        geometry=dict(psi_pad_axis=0.05)))
+    assert all(ki["parts"][p]["present"] for p in ("measurements", "profiles", "kinetics", "beams", "equilibrium",
+                                                   "orientation"))
+    assert not ki["parts"]["mse_er_correction"]["present"] and not ki["parts"]["transport_code"]["present"]
+    assert ki["profiles"]["coordinate"] == "psi_n" and ki["profiles"]["units"]["ETEMPFIT"]["si"] == "eV"
+    kin = ki["kinetics"]
+    prof = kin.profiles_at(psi_n=np.array([0.0]))
+    assert prof["ne"][0] == pytest.approx(5.25e19) and prof["te"][0] == pytest.approx(2100.0)
+    assert [b.name for b in ki["beams"]] == ["30L"] and ki["beams"][0].direction == -1
+    assert ki["equilibrium"]["boundary"].shape == (18, 2)
+    # the starting flux on any nodes: the file's flux (0.51 on the axis at 2500 ms) times -sign(SIBRY - SIMAG) = +1
+    # (the coarse 9 x 11 test grid resolves no surface near the axis: the geometry starts at psi_N = 0.05)
+    eqp = ki["equilibrium"]
+    assert eqp["start"](np.array([[1.7, 0.0], [2.2, 0.0]])) == pytest.approx([0.51, 0.0], abs=1e-9)
+    assert eqp["geometry"].psi_n_of_rz(np.array([2.2]), np.array([0.0]))[0] == pytest.approx(1.0, abs=1e-9)
+    assert eqp["jphi"][0].shape == eqp["jphi"][1].shape == (129,) and eqp["cocos"] == 1
+    with pytest.raises(ValueError, match="state the COCOS index"):
+        d3d.kinetic_inputs(path, 2.5, measurements=MEAS, equilibrium=dict(gfile=str(tmp_path / "g2.eqdsk")))
+    ms = ki["measurements"]
+    assert ms.groups["pf_current"].meta["coil_turns"]["differ"] == {} and ms.meta["F0"] == ki["F0"]
+
+
+# ------------------------------------------------------------------------------------------------ beam power and voltage
+TAG30L = "\\NB::PINJ_30L"
+PATH30L = "\\NB::TOP.NB30L.PINJ_30L"          # served by the fake host: 1 .. 5 MW at 2490 .. 2510 ms
+
+
+def _beam_file(tmp_path, device, name, nodes, drop=()):
+    path = str(tmp_path / name)
+    d3d.fetch_discharge(5, path, sfile.conn(tmp_path), efit_tree=TREE, device=device, beam_tree="NB",
+                        execute=sfile.host(nodes=nodes, drop=drop))
+    return path
+
+
+def test_beam_power_by_tag_or_node_path(tmp_path, device):
+    '''Power by the tag when it holds data, by the node path otherwise; both identical: tag, recorded; both holding
+    different data: refused.  The mean is 4 MW in every accepted case (samples 3, 4, 5 MW within 10 ms of 2510 ms).'''
+    opts = dict(time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
+    served = sfile.optional_server()[PATH30L]
+    both = _beam_file(tmp_path, device, "both.h5", dict(BEAM, **{TAG30L: dict(served)}))
+    b, rec = d3d.neutral_beams(both, 2.51, **opts)
+    assert b[0].power == pytest.approx(4.0e6) and rec["beams"]["30L"]["power_node"]["rule"] == \
+        "tag; node path identical"
+    tag_only = _beam_file(tmp_path, device, "tag.h5", dict(BEAM, **{TAG30L: dict(served)}), drop=[PATH30L])
+    b, rec = d3d.neutral_beams(tag_only, 2.51, **opts)
+    assert b[0].power == pytest.approx(4.0e6) and rec["beams"]["30L"]["power_node"] == {
+        "node": "PINJ", "expression": TAG30L, "rule": "tag"}
+    path_only = _beam_file(tmp_path, device, "path.h5", BEAM)
+    b, rec = d3d.neutral_beams(path_only, 2.51, **opts)
+    assert b[0].power == pytest.approx(4.0e6) and rec["beams"]["30L"]["power_node"]["node"] == "PINJ_PATH"
+    assert rec["beams"]["30L"]["power_node"]["rule"].startswith("node path (the tag gave no data")
+    differ = _beam_file(tmp_path, device, "differ.h5", dict(BEAM, **{TAG30L: dict(served, data=2 * served["data"])}))
+    with pytest.raises(ValueError, match="by tag .* and by node path .* differ; refused"):
+        d3d.neutral_beams(differ, 2.51, **opts)
+    none = _beam_file(tmp_path, device, "none.h5", BEAM, drop=[PATH30L])
+    _, rec = d3d.neutral_beams(none, 2.51, **opts)
+    assert rec["beams"]["30L"] == {"used": False, "reason": "no power node with data in the file (PINJ by tag or "
+                                                            "PINJ_PATH)"}
+
+
+def test_beam_scalar_voltage_when_vbeam_has_no_data(tmp_path, device):
+    '''Without VBEAM (not stored, or stored empty) the full energy is the source's scalar NBVAC_SCALAR: 80.8 kV ->
+    8.08e4 eV, recorded; VBEAM with data keeps precedence; neither: refused.'''
+    opts = dict(time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
+    scalar = {"\\NB::TOP.NB30L:NBVAC_SCALAR": {"data": np.array(80.8e3), "units": "V"}}
+    no_vb = {k: v for k, v in BEAM.items() if not k.endswith("VBEAM")}
+    p1 = _beam_file(tmp_path, device, "s1.h5", dict(no_vb, **scalar))
+    b, rec = d3d.neutral_beams(p1, 2.51, **opts)
+    assert b[0].energy == pytest.approx(8.08e4, rel=1e-15)
+    assert rec["beams"]["30L"]["energy_rule"].startswith("NBVAC_SCALAR: stored scalar voltage (VBEAM ")
+    p2 = _beam_file(tmp_path, device, "s2.h5", dict(BEAM, **{"\\NB::TOP.NB30L.VBEAM": {"data": np.array([]),
+                                                                                       "units": "V"}}, **scalar))
+    b, rec = d3d.neutral_beams(p2, 2.51, **opts)
+    assert b[0].energy == pytest.approx(8.08e4, rel=1e-15) and "NBVAC_SCALAR" in rec["beams"]["30L"]["energy_rule"]
+    p3 = _beam_file(tmp_path, device, "s3.h5", dict(BEAM, **scalar))
+    b, rec = d3d.neutral_beams(p3, 2.51, **opts)
+    assert b[0].energy == 8.0e4 and rec["beams"]["30L"]["energy_rule"] == "VBEAM: stored value"
+    p4 = _beam_file(tmp_path, device, "s4.h5", no_vb)
+    with pytest.raises(ValueError, match="neither VBEAM nor NBVAC_SCALAR holds data"):
+        d3d.neutral_beams(p4, 2.51, **opts)
+
+
+def test_beam_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
+    '''Power stored with an empty time unit: refused, with the hint; time_axis='ms' gives the same beam as a stored
+    'ms' axis and is recorded; a stated unit that contradicts a stored one is refused.'''
+    opts = dict(time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
+    served = sfile.optional_server()[PATH30L]
+    p = _beam_file(tmp_path, device, "t.h5", dict(BEAM, **{PATH30L: dict(served, dim_units=[""])}))
+    with pytest.raises(ValueError, match="no usable time base .*time_axis='ms'"):
+        d3d.neutral_beams(p, 2.51, **opts)
+    b, rec = d3d.neutral_beams(p, 2.51, time_axis="ms", **opts)
+    assert b[0].power == pytest.approx(4.0e6) and rec["beams"]["30L"]["time_axis"]["source"] == "caller"
+    with pytest.raises(ValueError, match="contradicts the stored unit 'ms'"):
+        d3d.neutral_beams(_beam_file(tmp_path, device, "t2.h5", BEAM), 2.51, time_axis="s", **opts)
+
+
+# ------------------------------------------------------------------------------------------------ fast-ion source route
+def test_fast_ion_source_route(tmp_path, device):
+    '''Default 'beam_model' (unchanged): the transport-code part only when asked, recorded as not used;
+    'transport_code' uses the run (refused where it does not cover the slice); 'transport_code_where_covered' falls
+    back to the beam model there, which then needs the beams options.'''
+    path = fetched(tmp_path, device, nodes=BEAM, beam_tree="NB", transport_tree="TC")
+    beams = dict(time_window=0.02, geometry=GEO, min_power_w=1e4)
+    tc = dict(source="TC", rho=np.linspace(0.0, 1.0, 11), max_gap_s=0.040)
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, beams=beams)
+    assert ki["fast_ion_source"] == {"requested": "beam_model", "transport_code_in_file": ["TC"], "used": "beam_model",
+                                     "transport_code_covers": None, "reason": "a transport-code run is in the file; "
+                                     "not requested (coverage not checked)"}
+    assert ki["sources"] is None and not ki["parts"]["transport_code"]["present"]
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, beams=beams, transport_code=tc)
+    assert ki["fast_ion_source"]["used"] == "beam_model" and ki["fast_ion_source"]["transport_code_covers"] is True
+    assert ki["parts"]["transport_code"]["present"] and ki["sources"] is None
+    ref = ki["transport_code"]
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=tc, fast_ion_source="transport_code")
+    assert ki["fast_ion_source"]["used"] == "transport_code" and ki["sources"] is ki["transport_code"]
+    assert np.array_equal(ki["sources"].p_fast, ref.p_fast) and np.array_equal(ki["sources"].jtor_r0_cd,
+                                                                               ref.jtor_r0_cd)
+    far = dict(tc, max_gap_s=0.010)
+    with pytest.raises(d3d.TransportCodeNotCovered):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=far, fast_ion_source="transport_code")
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, beams=beams, transport_code=far,
+                            fast_ion_source="transport_code_where_covered")
+    assert ki["fast_ion_source"]["used"] == "beam_model" and ki["fast_ion_source"]["transport_code_covers"] is False
+    assert not ki["parts"]["transport_code"]["present"] and ki["sources"] is None and len(ki["beams"]) == 1
+    with pytest.raises(ValueError, match="beam-model fallback needs the beams options"):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=far,
+                           fast_ion_source="transport_code_where_covered")
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=tc,
+                            fast_ion_source="transport_code_where_covered")
+    assert ki["fast_ion_source"]["used"] == "transport_code"
+    with pytest.raises(ValueError, match="needs the transport_code options"):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, fast_ion_source="transport_code")
+    with pytest.raises(ValueError, match="fast_ion_source must be one of"):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, fast_ion_source="auto")
+
+
+# ------------------------------------------------------------------------------------------------ IDA-lite files
+IDA_X = np.linspace(0.0, 1.2, 25)
+
+
+def _ida_file(path, times=(2500, 2520), layout=2, units=None, nan_at=None):
+    '''A synthetic IDA-lite file of the direct layout: per time k the profiles (1 + 0.1 k) x shape, with _err'''
+    import h5py
+    u = dict({"n_e": "m^-3", "T_e": "eV", "T_12C6": "keV", "n_12C6": "m^-3", "omega_tor_12C6": "1/s"},
+             **(units or {}))
+    base_vals = {"n_e": 4e19, "T_e": 3e3, "T_12C6": 2.5, "n_12C6": 2e17, "omega_tor_12C6": 1e5}
+    with h5py.File(path, "w") as f:
+        f["psi_n"] = IDA_X.astype(np.float32)
+        f["time"] = np.asarray(times, np.int64)
+        f["time_win_start"] = np.asarray(times, float) * 1e-3 - 0.1
+        f["time_win_end"] = np.asarray(times, float) * 1e-3 + 0.1
+        for v, b in base_vals.items():
+            a = np.array([b * (1.0 + 0.1 * k) * (1.3 - IDA_X ** 2) for k in range(len(times))])
+            if nan_at is not None and v == "T_e":
+                a[:, nan_at] = np.nan
+            if layout == 3:
+                a = np.array([a] * 4).transpose(1, 0, 2)
+            f[v] = a
+            f[v + "_err"] = 0.1 * a
+            for name in (v, v + "_err"):
+                if u[v] is not None:
+                    f[name].attrs["unit"] = u[v]
+    return str(path)
+
+
+def test_ida_lite_profiles(tmp_path):
+    '''SI values on the file's psi_N, linear in time between stored times or the nearest stored time within a stated
+    offset; uncertainties carried; refused: no time rule, no time unit, an empty unit, fill values, a 3-D layout.'''
+    p = _ida_file(tmp_path / "a.cdf")
+    shape = 1.3 - IDA_X ** 2
+    out = d3d.ida_lite_profiles(p, 2.51, time_unit="ms", max_gap_s=0.040,
+                                nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT", "ZDENSFIT", "TROTFIT"))
+    # halfway between 2500 ms (factor 1.0) and 2520 ms (1.1): 1.05; T_12C6 stored in keV -> x 1e3 eV
+    assert out["coordinate"] == "psi_n" and np.array_equal(out["x"], IDA_X.astype(np.float32).astype(float))
+    assert np.allclose(out["values"]["EDENSFIT"], 4e19 * 1.05 * shape, rtol=1e-6)
+    assert np.allclose(out["values"]["ITEMPFIT"], 2.5e3 * 1.05 * shape, rtol=1e-6)
+    assert np.allclose(out["errors"]["ITEMPFIT"], 0.1 * 2.5e3 * 1.05 * shape, rtol=1e-6)
+    assert out["variables"]["ITEMPFIT"] == "T_12C6" and out["units"]["ITEMPFIT"]["factor"] == 1e3
+    assert out["units"]["TROTFIT"]["si"] == "rad/s" and out["coverage"]["EDENSFIT"]["bracket"] == [0, 1]
+    one = _ida_file(tmp_path / "one.cdf", times=(2500,))
+    near = d3d.ida_lite_profiles(one, 2.51, time_unit="ms", max_offset_s=0.030)
+    assert np.allclose(near["values"]["ETEMPFIT"], 3e3 * shape, rtol=1e-6)
+    assert near["coverage"]["ETEMPFIT"]["offset_s"] == pytest.approx(-0.01)
+    with pytest.raises(d3d.IdaLiteNotCovered, match="nearest stored time"):
+        d3d.ida_lite_profiles(one, 2.51, time_unit="ms", max_offset_s=0.005)
+    with pytest.raises(ValueError, match="state max_gap_s and/or max_offset_s"):
+        d3d.ida_lite_profiles(one, 2.51, time_unit="ms")
+    with pytest.raises(ValueError, match="time_unit"):
+        d3d.ida_lite_profiles(one, 2.51, time_unit="", max_offset_s=0.03)
+    bare = _ida_file(tmp_path / "bare.cdf", units={"T_e": None})
+    with pytest.raises(ValueError, match="IDA-lite T_e: stored unit '' is empty"):
+        d3d.ida_lite_profiles(bare, 2.51, time_unit="ms", max_gap_s=0.040)
+    assert d3d.ida_lite_profiles(bare, 2.51, time_unit="ms", max_gap_s=0.040, units={"ETEMPFIT": "eV"})[
+        "units"]["ETEMPFIT"]["source"] == "caller"
+    with pytest.raises(ValueError, match="T_e: 1 grid points hold no value"):
+        d3d.ida_lite_profiles(_ida_file(tmp_path / "nan.cdf", nan_at=24), 2.51, time_unit="ms", max_gap_s=0.040)
+    with pytest.raises(ValueError, match="3-D sample layout is not read"):
+        d3d.ida_lite_profiles(_ida_file(tmp_path / "ens.cdf", layout=3), 2.51, time_unit="ms", max_gap_s=0.040)
+
+
+def test_kinetic_inputs_ida_lite_with_profile_fit_fallback(tmp_path, device):
+    '''IDA-lite preferred when given and covering; the profile fits only as the stated fallback (file absent or not
+    covering), with the route recorded; no fallback stated: refused.'''
+    nodes = dict(BEAM)
+    for name, scale, units in (("EDENSFIT", 5.0, "10^19/m^3"), ("ETEMPFIT", 2.0, "keV"), ("ITEMPFIT", 1.5, "keV")):
+        nodes[f"\\TOP.PROFILES.{name}"] = {"data": np.array([scale * (1.05 - sfile.RHO ** 2)] * 3), "units": units,
+                                            "dims": [sfile.RHO, sfile.TP], "dim_units": ["", "ms"]}
+    path = fetched(tmp_path, device, nodes=nodes, profile_tree="PROF")
+    ida = dict(path=_ida_file(tmp_path / "i.cdf"), time_unit="ms", max_gap_s=0.040)
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=dict(ida_lite=ida))
+    pr = ki["profiles"]
+    assert pr["route"]["used"] == "ida_lite" and pr["coordinate"] == "psi_n" and pr["x"].size == IDA_X.size
+    assert ki["parts"]["profiles"] == {"present": True, "reason": "ida_lite"}
+    fb = dict(ida_lite=dict(ida, max_gap_s=0.010), fallback="profile_fits", max_gap_s=0.040, coordinate="psi_n")
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=fb)
+    assert ki["profiles"]["route"]["used"] == "profile_fits" and "does not cover" in ki["profiles"]["route"]["reason"]
+    assert np.allclose(ki["profiles"]["values"]["EDENSFIT"], 5e19 * (1.05 - sfile.RHO ** 2), rtol=1e-14)
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=dict(fb, ida_lite=dict(ida, path=str(
+        tmp_path / "absent.cdf"))))
+    assert ki["profiles"]["route"]["used"] == "profile_fits" and "not found" in ki["profiles"]["route"]["reason"]
+    with pytest.raises(d3d.IdaLiteNotCovered):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=dict(ida_lite=dict(ida, max_gap_s=0.010)))
+    with pytest.raises(ValueError, match="state coordinate="):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=dict(ida_lite=ida, fallback="profile_fits"))
+    with pytest.raises(ValueError, match="fallback must be one of"):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, profiles=dict(ida_lite=ida, fallback="zipfit"))
