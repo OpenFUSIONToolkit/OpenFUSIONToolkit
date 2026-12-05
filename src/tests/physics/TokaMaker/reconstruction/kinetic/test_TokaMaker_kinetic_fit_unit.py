@@ -339,7 +339,7 @@ def test_lagged_step_columns_keep_the_convergence_definition(monkeypatch, scale)
     cfg = CM.CurrentModelSettings(r0=1.0)
     fm0 = FakeFM()
     _install(monkeypatch, fm0)
-    ref = FIT.reconstruct(fm0, kin, src, cfg, _fs(free=SAW_FREE), params0=dict(s_bs=0.5))
+    ref = FIT.reconstruct(fm0, kin, src, cfg, _fs(free=SAW_FREE, jacobian_steps="consistent"), params0=dict(s_bs=0.5))
     fm = FakeFM()
     _install_lagged_bias(monkeypatch, fm, scale)
     out = FIT.reconstruct(fm, kin, src, cfg, _fs(free=SAW_FREE, jacobian_steps="lagged"),
@@ -1311,7 +1311,7 @@ def test_broyden_steps_keep_the_stopping_tests_and_covariance_on_consistent_colu
     cfg = CM.CurrentModelSettings(r0=1.0)
     fm0 = FakeFM()
     _install_nonlinear(monkeypatch, fm0)
-    ref = FIT.reconstruct(fm0, kin, src, cfg, _fs(free=("s_bs",)), params0=dict(s_bs=0.5))
+    ref = FIT.reconstruct(fm0, kin, src, cfg, _fs(free=("s_bs",), jacobian_steps="consistent"), params0=dict(s_bs=0.5))
     fm = FakeFM()
     _install_nonlinear(monkeypatch, fm)
     out = FIT.reconstruct(fm, kin, src, cfg, _fs(free=("s_bs",), jacobian_steps="broyden"), params0=dict(s_bs=0.5))
@@ -1362,10 +1362,10 @@ def test_broyden_is_the_default_and_consistent_selects_consistent_columns_at_eve
 
 def test_broyden_refits_of_the_moving_target_start_from_the_step_jacobian(monkeypatch):
     """Each refit of the moving anchor target starts with the step Jacobian of the kept fit before it; the refits
-    end on consistent columns and the result is the default's within the stopping tolerance."""
+    end on consistent columns and the result is that of the consistent route within the stopping tolerance."""
     fm0 = FakeFMAnchor([1.0, 0.5, 0.25, 0.6])
     _install_anchor(monkeypatch, fm0)
-    ref = _anchor_fit(fm0, anchor_follow=True)
+    ref = _anchor_fit(fm0, anchor_follow=True, jacobian_steps="consistent")
     fm = FakeFMAnchor([1.0, 0.5, 0.25, 0.6])
     _install_anchor(monkeypatch, fm)
     out = _anchor_fit(fm, anchor_follow=True, jacobian_steps="broyden")
