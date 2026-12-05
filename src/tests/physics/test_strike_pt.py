@@ -112,6 +112,6 @@ def test_strike_pt():
                 sp_on_lim = True
                 break
         if not sp_on_lim:
-            return False
+            all_sp_on_lim = False
             break
     assert all_sp_on_lim
