@@ -145,7 +145,7 @@ lambda is multiplied by the fixed factors ``lm_down`` after an accepted step (no
 6. final: the accepted center is consistent and verified by construction; the Laplace covariance
    ``(J_a^T J_a)^-1`` (data and prior rows) uses a fresh consistent-solve Jacobian at that center.
 
-Lagged step columns (``jacobian_steps="lagged"``, an option; default ``"consistent"``).  The
+Lagged step columns (``jacobian_steps="lagged"``, an option; default ``"broyden"``).  The
 optimizer's STEPS may use lagged columns: each a single forward solve with the geometry-dependent
 inputs (geometry, conductivity, bootstrap) held at
 the center's own values (:func:`.current_model.lagged_solve` on the geometry the center's assembly
@@ -157,11 +157,12 @@ hold, and when no lagged step descends (before a stall is declared) -- and a con
 Jacobian computed for that purpose is then also used for that iteration's step.  The covariance is
 always from consistent columns, also after ``failed_trials``.
 
-Rank-one updated step Jacobian (``jacobian_steps="broyden"``, an option; default ``"consistent"``).  The optimizer's
-STEPS may use a Jacobian that is not recomputed at every center: the last consistent-column Jacobian, updated after
-every trial whose solve succeeded (accepted or rejected) by the rank-one secant update of C. G. Broyden, Math. Comp.
-19, 577 (1965), in parameters scaled by their first steps ``step0``
-(``J += (dr - J s) (s/step0^2)^T / |s/step0|^2``, ``dr`` the change of the data residuals over the step ``s``).
+Rank-one updated step Jacobian (``jacobian_steps="broyden"``, the DEFAULT; ``"consistent"`` computes consistent
+columns at every center, steps 2-3 above, and is the way to turn it off).  The optimizer's STEPS may use a Jacobian
+that is not recomputed at every center: the last consistent-column Jacobian, updated after every trial whose solve
+succeeded (accepted or rejected) by the rank-one secant update of C. G. Broyden, Math. Comp. 19, 577 (1965), in
+parameters scaled by their first steps ``step0`` (``J += (dr - J s) (s/step0^2)^T / |s/step0|^2``, ``dr`` the
+change of the data residuals over the step ``s``).
 Consistent columns are recomputed at the center of an iteration when (1) there is no step Jacobian yet, (2) the
 iteration is the last one allowed (``max_iter``), (3) the step Jacobian was already used for
 :data:`BROYDEN_MAX_AGE` iterations since its consistent columns, (4) the previous iteration had a failed or a
@@ -169,8 +170,9 @@ rejected trial, or its accepted trial's gain ratio (realized over predicted chi^
 :data:`BROYDEN_GAIN_MIN`, (5) the stopping tests hold on the step Jacobian, or (6) no step descends with it (before
 a stall is declared, as with lagged columns).  The definition of convergence is unchanged: the stopping tests that
 end a fit, its status and its covariance are ALWAYS made on consistent columns at that center; the tests on the
-step Jacobian only decide when the consistent columns are computed.  The noise is the same measurement as in the
-default (the first column of the first center; made before the first step when that center has a step Jacobian).
+step Jacobian only decide when the consistent columns are computed.  The noise is the same measurement as with
+``"consistent"`` (the first column of the first center; made before the first step when that center has a step
+Jacobian).
 Within the moving anchor target (:func:`reconstruct`) each refit starts with the step Jacobian of the fit before
 it.  The record says which Jacobian each iteration used and why consistent columns were computed
 (``record["broyden"]``, per iteration ``jacobian_refresh`` or ``jacobian_broyden``).
@@ -312,8 +314,9 @@ class FitSettings:
     max_step: Dict[str, float] = field(default_factory=lambda: dict(s_pfast=0.1, s_cd=0.1, s_bs=0.2, a_corr=0.04,
                                                                     ip_rel=0.02, s_temp=0.05, s_press=0.05))
     final_gn_step: bool = True           # take the undamped GN step of the converged test (accepted within noise)
-    jacobian_steps: str = "consistent"   # "consistent", "lagged" or "broyden": the columns used for the optimizer's STEPS
-    #                                      (stopping tests and covariance always use consistent columns)
+    jacobian_steps: str = "broyden"      # "broyden" (default), "consistent" or "lagged": the columns used for the
+    #                                      optimizer's STEPS (stopping tests and covariance always use consistent
+    #                                      columns); "consistent" computes consistent columns at every center
     ip_target: str = "fitted"            # "fitted": ip_rel joins the parameters (Ip row its datum); "measured":
     #                                      the Ip target is held at the measured value
     # NON-DEFAULT robustness options (module docstring, "Robustness options"):
@@ -1791,7 +1794,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         # whether the floor's branch changed between the assemblies of this fit: a record only, nothing reads it
         rec["floor_branch_record"] = _cm.branch_flip_record(_cm.current_branch_log(), branch_jacobians, rec["core"])
         if bro is not None:
-            # jacobian_steps="broyden": what the step Jacobian did (a record only; absent in the default)
+            # jacobian_steps="broyden": what the step Jacobian did (a record only; absent in the other modes)
             rec["broyden"] = dict(
                 handed_over=bro["handed_over"], n_consistent_jacobians=bro["n_fresh"],
                 n_iterations_on_step_jacobian=bro["n_approx"], n_updates=bro["n_updates"],

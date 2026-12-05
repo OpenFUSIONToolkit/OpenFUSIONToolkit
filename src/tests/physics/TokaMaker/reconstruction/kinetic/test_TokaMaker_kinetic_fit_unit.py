@@ -1340,14 +1340,24 @@ def test_broyden_steps_keep_the_stopping_tests_and_covariance_on_consistent_colu
     assert out.record["noise"]["chi2"] == ref.record["noise"]["chi2"]
 
 
-def test_default_fit_has_no_broyden_record(monkeypatch):
+def test_broyden_is_the_default_and_consistent_selects_consistent_columns_at_every_center(monkeypatch):
+    """``jacobian_steps="broyden"`` is the default (the step Jacobian is recorded); the stated non-default value
+    ``"consistent"`` selects consistent columns at every center: no step-Jacobian record and every trial's step on
+    consistent columns."""
+    assert FIT.FitSettings().jacobian_steps == "broyden"
+    kin, src = _kin()
     fm = FakeFM()
     _install_nonlinear(monkeypatch, fm)
-    kin, src = _kin()
     out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0), _fs(free=("s_bs",)), params0=dict(s_bs=0.5))
+    assert "broyden" in out.record
+    fm = FakeFM()
+    _install_nonlinear(monkeypatch, fm)
+    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0),
+                          _fs(free=("s_bs",), jacobian_steps="consistent"), params0=dict(s_bs=0.5))
     assert "broyden" not in out.record
     assert not any(k in e for e in out.record["iterations"]
                    for k in ("jacobian_broyden", "jacobian_refresh", "stopping_tests_broyden"))
+    assert all(t["columns"] == "consistent" for e in out.record["iterations"] for t in e.get("trials", []))
 
 
 def test_broyden_refits_of_the_moving_target_start_from_the_step_jacobian(monkeypatch):
