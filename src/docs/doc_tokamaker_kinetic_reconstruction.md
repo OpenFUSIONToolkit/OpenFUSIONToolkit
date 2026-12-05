@@ -651,11 +651,6 @@ Profiles from an IDA-lite file: `profiles=dict(ida_lite=dict(path=..., time_unit
 fallback='profile_fits', max_gap_s=..., coordinate=...)` reads n_e, T_e, the carbon temperature (as T_i), the carbon
 density and rotation on the file's psi_N (`d3d.ida_lite_profiles`); the profile fits of the discharge file are used
 only as the stated fallback when the IDA-lite file is absent or does not cover the slice (`ki['profiles']['route']`).
-What stays yours: the beam-line geometry and energy fractions (not in the beam nodes), the power below which a beam
-counts as off, the Z_eff rule's thresholds and candidates, the ion-temperature coverage points, the fast-ion density,
-the profile coordinate, the beam deposition model (`TokaMaker.sources`, on `eq['geometry']`; `sources` and the
-starting `pressure` above), and the COCOS index of the run's g-files. The readers and stated defaults below give
-each of them for the validated route.
 
 #### Further readers and stated defaults
 | Call | Reads | Gives |
@@ -679,6 +674,61 @@ count. Values with no literature source say "set on the DIII-D validation suite"
 published as a default; every call still takes its tree names as arguments. The IMAS `nbi` description must come from
 you: the public OMAS mapping of the DIII-D beams fills only names, power, energy and species, not the geometry,
 fractions or optics these readers take from the description.
+
+#### The validated route in two calls: `fetch_kinetic`, then `fit_kinetic_slice`
+`d3d.fetch_kinetic` fetches everything the route takes from the facility into the discharge file, and
+`d3d.fit_kinetic_slice` takes the file and one time to the fit, with `d3d.KINETIC_DEFAULTS` as the stated defaults.
+You supply three files that have no default: the mesh (one that resolves the pedestal), the discharge's IDA-lite
+profile file and the IMAS `nbi` description of its beam lines.
+```python
+from OpenFUSIONToolkit.machines import d3d
+
+conn = d3d.Connection(host='<alias>', server='<data server>', scratch_dir='/scratch/<user>/oft',
+                      control_path='~/.ssh/cm-<user>@<login host>:22',
+                      setup=[['module', 'load', '<module with MDSplus>']])
+case = d3d.kinetic_case('cases', 147131)                 # cases/147131/discharge.h5, cases/147131/t<ms>/
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], beam_tree='<beam tree>',
+                  omas_root='<omas package directory>', efit_support_dir='<EFIT support directory>')
+fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<pedestal-resolving mesh>.h5', ida_lite='<IDA-lite file>',
+                            beam_description='<nbi description>.h5',
+                            beam_window_s=0.1, zeff_thresholds={'coverage_min_points': 8})   # any default by name
+print(fit.status, fit.record['chi2'], fit.gfile)
+```
+`fetch_kinetic` makes one `fetch_discharge` call (the EFIT run's magnetics with `TAVEM` and `PSIREF`, MSE, the
+g-file block, the beam nodes of `beam_tree`, and the machine description: `device=`, or `omas_root=` for the public
+OMAS description of the discharge's period), plus a k-file of the EFIT run at every time in `times`. The k-file is
+copied when you name it (`kfiles=[<path on the login host>]`, which takes precedence), else generated on the login
+host from the run's own snap namelist (`\<EFIT tree>::TOP.NAMELIST`) with `write_kfile` on and EFIT's own MSE E_r
+correction off (`mse_usecer=0`, an option): EFIT in input mode 5 (k-files only, no solve) in a new directory under the
+connection's scratch directory, removed after the copy. EFIT's environment on the login host is an option with the
+facility's documented values as defaults (`efit_setup`, `efit_executable`, `efit_grid`); its machine support directory
+(`efit_support_dir`, EFIT's `link_efit`) has no default. `dry_run=True` lists every command, the generation's
+included.
+
+`fit_kinetic_slice` composes the readers above: the measurements over 2 x `TAVEM`, flux storage from `PSIREF`, the Ip
+and E-coil uncertainties by the k-file bit rule, MSE corrected with the IDA-lite E_r, the EFIT run's g-file as anchor
+and start, the IDA-lite profiles with the checked Z_eff rule and the T_i coverage points, the beams from the power
+nodes and the `nbi` description through the beam model (its fast-ion density in a second assembly of the profiles,
+its fast-ion pressure and driven current as the sources; the driven current is flagged not validated by the model),
+one thread. Every default is a keyword of the same name (`fit.record['front_end']` records the overrides and the
+defaults' version; an unknown name is refused); `zeff_thresholds` and `beam_model` are updated entry by entry.
+`setup_only=True` stops before the first solve and returns the assembled inputs (`fit.inputs['slice_data']`, the
+`kinetic_slice_data`, with the measurement set, kinetic inputs, sources, beams and machine). With a case (or
+`out_dir=`) the slice's directory receives `record.json`, `efit.geqdsk` (the anchor) and `fit.geqdsk`, written for a
+converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`). A refused input raises; with
+`on_refusal='record'` it is returned as the status `refused_inputs` with its class, message and stage. Not done yet:
+a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked), the profile fits as a
+fallback for a slice without IDA-lite profiles, the transport-code fast-ion source, and a negative plasma current.
+
+| Refusal | What to supply |
+|---------|----------------|
+| `KineticInputMissing: mesh / ida_lite / beam_description ... (required, no default)` | the file |
+| `KineticInputMissing: ... efit_support_dir=` | EFIT's support directory on the login host, or `kfiles=[...]` |
+| `KfileGenerationError: ... Invalid line in namelist` | the stored snap namelist holds a line this EFIT build rejects: pass `kfiles=[...]`, or fetch with `generate_kfile=False` and state `ip_sigma` / `e_coil_sigma` in the fit |
+| `KineticInputMissing: ... holds no k-file of <tree>` | fetch it with `fetch_kinetic`, or state the uncertainties in A |
+| `KineticOverrideRefused: unknown override(s)` | name a key of `d3d.KINETIC_DEFAULTS` |
+| `PlasmaCurrentDirectionRefused` | a negative plasma current is not supported yet: the EFIT run's g-file is read with COCOS 1, which is right only for a positive current |
+| `SolverOutputBuffered` | set `GFORTRAN_UNBUFFERED_PRECONNECTED=y` before Python starts |
 
 ### Optional checks
 Checks return a report and steer nothing; no fetch or fit needs them. `d3d.time_coverage(file, t)` says whether each
