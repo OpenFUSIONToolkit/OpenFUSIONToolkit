@@ -319,6 +319,7 @@ type(oft_timer) :: mytimer
 type(oft_hcurl_zerob), target :: hcurl_zerob
 type(oft_lag_zerob), target :: lag_zerob
 !---
+TYPE(hdf5_file) :: rst_fh
 DEBUG_STACK_PUSH
 IF(PRESENT(nm))THEN
   IF(nm<=0.OR.nm>20)CALL oft_abort("Invalid number of modes requested.", "taylor_hmodes", __FILE__)
@@ -435,10 +436,12 @@ do k=1,self%nm
     if(save_rst)then
       if(oft_file_exist(rst_filename))then
         WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hffa_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_m',k
-        IF(hdf5_field_exist(rst_filename,field_name))THEN
-          CALL self%ML_hcurl%current_level%vec_load(u,rst_filename,field_name,ierr)
+        CALL hdf5_open_file(rst_fh,rst_filename,readonly=.TRUE.,local=.FALSE.)
+        IF(hdf5_field_exist(rst_filename,field_name,handle=rst_fh))THEN
+          CALL self%ML_hcurl%current_level%vec_load(u,rst_filename,field_name,ierr,handle=rst_fh)
           IF(ierr/=0)WRITE(*,*)'Error reading field, skipping'
         END IF
+        CALL hdf5_close_file(rst_fh)
       end if
     end if
 !------------------------------------------------------------------------------
@@ -550,6 +553,8 @@ real(r8) :: alam,venergy
 integer(i4) :: i,j,k,nlevels,ierr
 logical :: have_rst,save_rst
 character(LEN=16) :: field_name
+TYPE(hdf5_file) :: rst_fh
+LOGICAL :: rst_open
 DEBUG_STACK_PUSH
 NULLIFY(lop,mop)
 NULLIFY(ml_lop)
@@ -558,10 +563,16 @@ save_rst=.FALSE.
 IF(PRESENT(rst_filename))save_rst=.TRUE.
 IF(save_rst)THEN
   have_rst=oft_file_exist(TRIM(rst_filename))
-  DO i=1,self%nh
-    WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hvac_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-    have_rst=have_rst.AND.hdf5_field_exist(rst_filename,field_name)
-  END DO
+  IF(have_rst)THEN
+    CALL hdf5_open_file(rst_fh,TRIM(rst_filename),readonly=.TRUE.,success=rst_open)
+    have_rst=rst_open
+    DO i=1,self%nh
+      IF(.NOT.have_rst)EXIT
+      WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hvac_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
+      have_rst=hdf5_field_exist(rst_filename,field_name,handle=rst_fh)
+    END DO
+    IF(rst_open)CALL hdf5_close_file(rst_fh)
+  END IF
 ELSE
   have_rst=.FALSE.
 END IF
@@ -612,10 +623,12 @@ DO i=1,self%nh
   IF(save_rst)THEN
     IF(oft_file_exist(rst_filename))THEN
       WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hvac_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-      IF(hdf5_field_exist(rst_filename,field_name))THEN
-        CALL self%ML_hcurl_grad%current_level%vec_load(u,rst_filename,field_name)
+      CALL hdf5_open_file(rst_fh,rst_filename,readonly=.TRUE.,local=.FALSE.)
+      IF(hdf5_field_exist(rst_filename,field_name,handle=rst_fh))THEN
+        CALL self%ML_hcurl_grad%current_level%vec_load(u,rst_filename,field_name,handle=rst_fh)
         have_rst=.TRUE.
       END IF
+      CALL hdf5_close_file(rst_fh)
     END IF
   END IF
   !---Compute jump and solve
@@ -696,6 +709,8 @@ logical :: have_rst,save_rst
 character(LEN=16) :: field_name
 type(oft_hcurl_zerob), target :: hcurl_zerob
 type(oft_lag_zerob), target :: lag_zerob
+TYPE(hdf5_file) :: rst_fh
+LOGICAL :: rst_open
 DEBUG_STACK_PUSH
 NULLIFY(lop_lag,mop,mop_hcurl,wop)
 NULLIFY(ml_wop)
@@ -707,10 +722,16 @@ save_rst=.FALSE.
 IF(PRESENT(rst_filename))save_rst=.TRUE.
 IF(save_rst)THEN
   have_rst=oft_file_exist(TRIM(rst_filename))
-  DO i=1,self%nh
-    WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hcur_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-    have_rst=have_rst.AND.hdf5_field_exist(rst_filename,field_name)
-  END DO
+  IF(have_rst)THEN
+    CALL hdf5_open_file(rst_fh,TRIM(rst_filename),readonly=.TRUE.,success=rst_open)
+    have_rst=rst_open
+    DO i=1,self%nh
+      IF(.NOT.have_rst)EXIT
+      WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hcur_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
+      have_rst=hdf5_field_exist(rst_filename,field_name,handle=rst_fh)
+    END DO
+    IF(rst_open)CALL hdf5_close_file(rst_fh)
+  END IF
 ELSE
   have_rst=.FALSE.
 END IF
@@ -779,10 +800,12 @@ DO i=1,self%nh
   IF(save_rst)THEN
     IF(oft_file_exist(rst_filename))THEN
       WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hcur_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-      IF(hdf5_field_exist(rst_filename,field_name))THEN
-        CALL self%ML_hcurl%current_level%vec_load(u,rst_filename,field_name)
+      CALL hdf5_open_file(rst_fh,rst_filename,readonly=.TRUE.,local=.FALSE.)
+      IF(hdf5_field_exist(rst_filename,field_name,handle=rst_fh))THEN
+        CALL self%ML_hcurl%current_level%vec_load(u,rst_filename,field_name,handle=rst_fh)
         have_rst=.TRUE.
       END IF
+      CALL hdf5_close_file(rst_fh)
     END IF
   END IF
   IF(.NOT.have_rst)THEN
@@ -872,6 +895,8 @@ logical :: do_orthog,have_rst,save_rst
 character(LEN=16) :: field_name
 type(oft_hcurl_zerob), target :: hcurl_zerob
 type(oft_lag_zerob), target :: lag_zerob
+TYPE(hdf5_file) :: rst_fh
+LOGICAL :: rst_open
 DEBUG_STACK_PUSH
 IF(.NOT.ASSOCIATED(self%hcpc))CALL oft_abort("Vacuum fields not available", &
 "taylor_injectors", __FILE__)
@@ -883,15 +908,20 @@ save_rst=.FALSE.
 IF(PRESENT(rst_filename))save_rst=.TRUE.
 IF(save_rst)THEN
   have_rst=oft_file_exist(rst_filename)
-  lam_file=-1.d99
-  IF(hdf5_field_exist(rst_filename,'lambda'))CALL hdf5_read(lam_file,rst_filename,'lambda')
-  IF(ABS(lam_file-lambda)<lam_load_tol)THEN
+  IF(have_rst)THEN
+    CALL hdf5_open_file(rst_fh,rst_filename,readonly=.TRUE.,success=rst_open)
+    have_rst=rst_open
+    IF(have_rst)THEN
+      lam_file=-1.d99
+      IF(hdf5_field_exist(rst_filename,'lambda',handle=rst_fh))CALL hdf5_read(lam_file,rst_filename,'lambda',handle=rst_fh)
+      have_rst=(ABS(lam_file-lambda)<lam_load_tol)
+    END IF
     DO i=1,self%nh
+      IF(.NOT.have_rst)EXIT
       WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'gffa_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-      have_rst=have_rst.AND.hdf5_field_exist(rst_filename,field_name)
+      have_rst=hdf5_field_exist(rst_filename,field_name,handle=rst_fh)
     END DO
-  ELSE
-    have_rst=.FALSE.
+    IF(rst_open)CALL hdf5_close_file(rst_fh)
   END IF
 ELSE
   have_rst=.FALSE.
@@ -963,15 +993,17 @@ do i=1,self%nh
   have_rst=.FALSE.
   IF(save_rst)THEN
     IF(oft_file_exist(rst_filename))THEN
+      CALL hdf5_open_file(rst_fh,rst_filename,readonly=.TRUE.,local=.FALSE.)
       lam_file=-1.d99
-      IF(hdf5_field_exist(rst_filename,'lambda'))CALL hdf5_read(lam_file,rst_filename,'lambda')
+      IF(hdf5_field_exist(rst_filename,'lambda',handle=rst_fh))CALL hdf5_read(lam_file,rst_filename,'lambda',handle=rst_fh)
       IF(ABS(lam_file-lambda)<lam_load_tol)THEN
         WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'gffa_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-        IF(hdf5_field_exist(rst_filename,field_name))THEN
-          CALL self%ML_hcurl%current_level%vec_load(u,rst_filename,field_name)
+        IF(hdf5_field_exist(rst_filename,field_name,handle=rst_fh))THEN
+          CALL self%ML_hcurl%current_level%vec_load(u,rst_filename,field_name,handle=rst_fh)
           have_rst=.TRUE.
         END IF
       END IF
+      CALL hdf5_close_file(rst_fh)
     END IF
   END IF
   IF(.NOT.have_rst)THEN
@@ -996,8 +1028,10 @@ do i=1,self%nh
     IF(.NOT.oft_file_exist(rst_filename))THEN
       WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'gffa_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
       CALL oft_mpi_barrier(ierr)
-      CALL self%ML_hcurl%current_level%vec_save(u,rst_filename,field_name)
-      IF(oft_env%head_proc)CALL hdf5_write(lambda,rst_filename,'lambda')
+      CALL hdf5_open_file(rst_fh,rst_filename,create=.TRUE.,local=.FALSE.)
+      CALL self%ML_hcurl%current_level%vec_save(u,rst_filename,field_name,handle=rst_fh)
+      CALL hdf5_write(lambda,rst_filename,'lambda',handle=rst_fh)
+      CALL hdf5_close_file(rst_fh)
     END IF
   END IF
   !---

@@ -13,7 +13,7 @@
 !---------------------------------------------------------------------------------
 MODULE oft_quadmesh_type
 USE oft_base
-USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes, hdf5_write, hdf5_create_file, hdf5_create_group, &
+USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes, hdf5_write, hdf5_create_group, &
   hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_gauss_quadrature, ONLY: oft_quad_type, set_quad_2d
 USE oft_lag_poly
@@ -140,6 +140,7 @@ CHARACTER(LEN=*), INTENT(in) :: filename !< File to save mesh to
 LOGICAL, OPTIONAL, INTENT(in) :: ascii !< Save file in ASCII format?
 INTEGER(i4) :: i,io_unit
 LOGICAL :: write_ascii
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 write_ascii=.FALSE.
 IF(PRESENT(ascii))write_ascii=ascii
@@ -157,10 +158,11 @@ IF(write_ascii)THEN
   END DO
   CLOSE(io_unit)
 ELSE
-  CALL hdf5_create_file(TRIM(filename))
-  CALL hdf5_create_group(TRIM(filename),'mesh')
-  CALL hdf5_write(self%r,TRIM(filename),"mesh/R")
-  CALL hdf5_write(self%lc,TRIM(filename),"mesh/LC")
+  CALL hdf5_open_file(fh,TRIM(filename),create=.TRUE.)
+  CALL hdf5_create_group(TRIM(filename),'mesh',handle=fh)
+  CALL hdf5_write(self%r,TRIM(filename),"mesh/R",handle=fh)
+  CALL hdf5_write(self%lc,TRIM(filename),"mesh/LC",handle=fh)
+  CALL hdf5_close_file(fh)
 END IF
 DEBUG_STACK_POP
 END SUBROUTINE quadmesh_save

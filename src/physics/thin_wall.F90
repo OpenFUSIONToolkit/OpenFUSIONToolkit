@@ -3776,30 +3776,34 @@ END SUBROUTINE add_col
 !> Load the operators from the cache file if its key matches the model
 FUNCTION load_from_file() RESULT(exists)
 INTEGER(4) :: hash_tmp(4),file_counts(4),jhash(1)
-LOGICAL :: exists
+LOGICAL :: exists,opened
+TYPE(hdf5_file) :: fh
 IF(TRIM(save_file)/='none')THEN
   INQUIRE(FILE=TRIM(save_file),EXIST=exists)
   IF(exists)THEN
     CALL cache_key(hash_tmp)
     WRITE(*,'(3A)')oft_indent,'Loading B-field operator from file: ',TRIM(save_file)
-    CALL hdf5_read(file_counts,TRIM(save_file),'MODEL_hash',success=exists)
+    CALL hdf5_open_file(fh,TRIM(save_file),readonly=.TRUE.,success=opened)
+    exists=opened
+    IF(exists)CALL hdf5_read(file_counts,TRIM(save_file),'MODEL_hash',success=exists,handle=fh)
     IF(exists)exists=ALL(file_counts==hash_tmp)
     IF(exists.AND.ASSOCIATED(self%junc))THEN
-      CALL hdf5_read(jhash,TRIM(save_file),'JUNCTION_hash',success=exists)
+      CALL hdf5_read(jhash,TRIM(save_file),'JUNCTION_hash',success=exists,handle=fh)
       IF(exists)exists=(jhash(1)==tw_junction_hash(self))
     END IF
     IF(exists)THEN
       ALLOCATE(self%Bel(self%mesh%np,self%nelems,3))
-      CALL hdf5_read(self%Bel(:,:,1),TRIM(save_file),'Bel_X',success=exists)
-      IF(exists)CALL hdf5_read(self%Bel(:,:,2),TRIM(save_file),'Bel_Y',success=exists)
-      IF(exists)CALL hdf5_read(self%Bel(:,:,3),TRIM(save_file),'Bel_Z',success=exists)
+      CALL hdf5_read(self%Bel(:,:,1),TRIM(save_file),'Bel_X',success=exists,handle=fh)
+      IF(exists)CALL hdf5_read(self%Bel(:,:,2),TRIM(save_file),'Bel_Y',success=exists,handle=fh)
+      IF(exists)CALL hdf5_read(self%Bel(:,:,3),TRIM(save_file),'Bel_Z',success=exists,handle=fh)
       IF(exists)THEN
         ALLOCATE(self%Bdr(self%mesh%np,self%n_icoils,3))
-        CALL hdf5_read(self%Bdr(:,:,1),TRIM(save_file),'Bdr_X',success=exists)
-        IF(exists)CALL hdf5_read(self%Bdr(:,:,2),TRIM(save_file),'Bdr_Y',success=exists)
-        IF(exists)CALL hdf5_read(self%Bdr(:,:,3),TRIM(save_file),'Bdr_Z',success=exists)
+        CALL hdf5_read(self%Bdr(:,:,1),TRIM(save_file),'Bdr_X',success=exists,handle=fh)
+        IF(exists)CALL hdf5_read(self%Bdr(:,:,2),TRIM(save_file),'Bdr_Y',success=exists,handle=fh)
+        IF(exists)CALL hdf5_read(self%Bdr(:,:,3),TRIM(save_file),'Bdr_Z',success=exists,handle=fh)
       END IF
     END IF
+    IF(opened)CALL hdf5_close_file(fh)
     IF(exists)RETURN
     IF(ASSOCIATED(self%Bel))DEALLOCATE(self%Bel)
     IF(ASSOCIATED(self%Bdr))DEALLOCATE(self%Bdr)
@@ -3812,18 +3816,20 @@ END FUNCTION load_from_file
 !> Save the operators to the cache file
 SUBROUTINE save_to_file()
 INTEGER(4) :: hash_tmp(4)
+TYPE(hdf5_file) :: fh
 IF(TRIM(save_file)/='none')THEN
   CALL cache_key(hash_tmp)
   WRITE(*,'(2A)')oft_indent,'Saving B-field operator to file: ',TRIM(save_file)
-  CALL hdf5_create_file(TRIM(save_file))
-  CALL hdf5_write(hash_tmp,TRIM(save_file),'MODEL_hash')
-  IF(ASSOCIATED(self%junc))CALL hdf5_write([tw_junction_hash(self)],TRIM(save_file),'JUNCTION_hash')
-  CALL hdf5_write(self%Bel(:,:,1),TRIM(save_file),'Bel_X')
-  CALL hdf5_write(self%Bel(:,:,2),TRIM(save_file),'Bel_Y')
-  CALL hdf5_write(self%Bel(:,:,3),TRIM(save_file),'Bel_Z')
-  CALL hdf5_write(self%Bdr(:,:,1),TRIM(save_file),'Bdr_X')
-  CALL hdf5_write(self%Bdr(:,:,2),TRIM(save_file),'Bdr_Y')
-  CALL hdf5_write(self%Bdr(:,:,3),TRIM(save_file),'Bdr_Z')
+  CALL hdf5_open_file(fh,TRIM(save_file),create=.TRUE.)
+  CALL hdf5_write(hash_tmp,TRIM(save_file),'MODEL_hash',handle=fh)
+  IF(ASSOCIATED(self%junc))CALL hdf5_write([tw_junction_hash(self)],TRIM(save_file),'JUNCTION_hash',handle=fh)
+  CALL hdf5_write(self%Bel(:,:,1),TRIM(save_file),'Bel_X',handle=fh)
+  CALL hdf5_write(self%Bel(:,:,2),TRIM(save_file),'Bel_Y',handle=fh)
+  CALL hdf5_write(self%Bel(:,:,3),TRIM(save_file),'Bel_Z',handle=fh)
+  CALL hdf5_write(self%Bdr(:,:,1),TRIM(save_file),'Bdr_X',handle=fh)
+  CALL hdf5_write(self%Bdr(:,:,2),TRIM(save_file),'Bdr_Y',handle=fh)
+  CALL hdf5_write(self%Bdr(:,:,3),TRIM(save_file),'Bdr_Z',handle=fh)
+  CALL hdf5_close_file(fh)
 END IF
 END SUBROUTINE save_to_file
 !> Cache key: element count and mesh hashes, with the count negated for a model with junctions (whose
@@ -4364,6 +4370,7 @@ CHARACTER(LEN=16) :: coil_ind
 CHARACTER(LEN=OFT_PATH_SLEN) :: coil_path
 CHARACTER(LEN=:), ALLOCATABLE :: str_tmp
 TYPE(tw_coil_set), POINTER :: coil_tmp
+TYPE(hdf5_file) :: coil_fh
 !---Count coil sets
 ncoils=0
 CALL xml_get_element(group_node,"coil_set",coil_sets,ierr)
@@ -4449,7 +4456,9 @@ DO i=1,ncoils
         WRITE(coil_ind,'(I6,2X,I6)')i,j
         CALL oft_abort('Misformatted "path" attribute in coil '//coil_ind,'tw_load_coils_xml',__FILE__)
       END IF
-      CALL hdf5_field_get_sizes(str_tmp(1:ipath-1),str_tmp(ipath+1:),ndims,dim_sizes)
+      CALL hdf5_open_file(coil_fh,str_tmp(1:ipath-1),readonly=.TRUE.,success=success)
+      ndims=-1
+      IF(success)CALL hdf5_field_get_sizes(str_tmp(1:ipath-1),str_tmp(ipath+1:),ndims,dim_sizes,handle=coil_fh)
       IF(ndims<0)THEN
         WRITE(coil_ind,'(I6,2X,I6)')i,j
         CALL oft_abort('Failed to read HDF5 data sizes for coil '//coil_ind,'tw_load_coils_xml',__FILE__)
@@ -4461,7 +4470,8 @@ DO i=1,ncoils
       coil_tmp%coils(j)%npts=dim_sizes(2)
       DEALLOCATE(dim_sizes)
       ALLOCATE(coil_tmp%coils(j)%pts(3,coil_tmp%coils(j)%npts))
-      CALL hdf5_read(coil_tmp%coils(j)%pts,str_tmp(1:ipath-1),str_tmp(ipath+1:),success=success)
+      CALL hdf5_read(coil_tmp%coils(j)%pts,str_tmp(1:ipath-1),str_tmp(ipath+1:),success=success,handle=coil_fh)
+      CALL hdf5_close_file(coil_fh)
       IF(.NOT.success)THEN
         WRITE(coil_ind,'(I6,2X,I6)')i,j
         CALL oft_abort('Failed to read HDF5 data for coil '//coil_ind,'tw_load_coils_xml',__FILE__)

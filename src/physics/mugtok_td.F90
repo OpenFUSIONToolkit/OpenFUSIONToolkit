@@ -1,6 +1,6 @@
 MODULE mugtok_td
 USE oft_base
-USE oft_io, ONLY: hdf5_read, xdmf_plot_file, oft_file_exist
+USE oft_io, ONLY: xdmf_plot_file, oft_file_exist
 USE oft_quadrature, ONLY: oft_quad_type
 USE oft_mesh_type, ONLY: oft_bmesh, cell_is_curved
 USE multigrid, ONLY: multigrid_mesh
@@ -1419,8 +1419,7 @@ DO
   rst_exist=oft_file_exist(TRIM(file_tmp))
   CALL oft_mpi_barrier(ierr)
   IF(.NOT.rst_exist) EXIT ! reached the end of the saved restart files
-  CALL hdf5_read(t,TRIM(file_tmp),'t')
-  CALL self%mug%rst_load(u,TRIM(file_tmp),'U')
+  CALL self%mug%rst_load(u,TRIM(file_tmp),'U',t=t)
   CALL xdmf_plot%add_timestep(t)
   nplotted=nplotted+1
   !---Density
@@ -1489,8 +1488,7 @@ IF(self%mug%incomp)THEN
     rst_exist=oft_file_exist(TRIM(file_tmp))
     CALL oft_mpi_barrier(ierr)
     IF(.NOT.rst_exist) EXIT
-    CALL hdf5_read(t,TRIM(file_tmp),'t')
-    CALL self%mug%rst_load(u,TRIM(file_tmp),'U')
+    CALL self%mug%rst_load(u,TRIM(file_tmp),'U',t=t)
     CALL xdmf_plot_p%add_timestep(t)
     NULLIFY(plot_vals)
     CALL u%get_local(plot_vals,5)
