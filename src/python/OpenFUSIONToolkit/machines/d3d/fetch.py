@@ -240,12 +240,13 @@ class FetchPlan:
     '''The commands of one pull, composed by :func:`compose_fetch` and never run by it.
 
     ``steps``: ``[(name, argv, timeout_s, stdout_path or None)]`` in order; ``result``: local path of the pulled
-    file; ``remote_file``: the one remote file the pull writes (inside the scratch directory; None for a copy).
+    file (None for remote commands that copy nothing back); ``remote_file``: the one remote file (or directory) the
+    commands write (inside the scratch directory; None for a copy).
     '''
     discharge: int
     spec: list
     steps: list
-    result: str
+    result: Optional[str]
     remote_file: Optional[str]
     mode: str
 
@@ -417,11 +418,13 @@ def run_fetch(plan, execute):
 
     Runs the steps in order and stops at the first failure with :class:`FetchError` (no retry; nothing further is
     run on the remote host, and the message names a remote file left behind).  A step that exceeds its timeout or
-    cannot be started fails the same way.  Returns the local path of the pulled file.
+    cannot be started fails the same way.  Returns the local path of the pulled file (None for a plan whose
+    ``result`` is None: remote commands only, nothing copied back).
     '''
     if execute is None:
         raise ValueError("run_fetch needs execute= (e.g. run_command): nothing runs by default")
-    os.makedirs(os.path.dirname(plan.result) or ".", exist_ok=True)
+    if plan.result is not None:
+        os.makedirs(os.path.dirname(plan.result) or ".", exist_ok=True)
     pulled = False
     for name, argv, timeout, stdout in plan.steps:
         try:
@@ -445,6 +448,8 @@ def run_fetch(plan, execute):
                              returncode=rc)
         if name == "pull":
             pulled = True
+    if plan.result is None:
+        return None
     if not os.path.isfile(plan.result) or os.path.getsize(plan.result) == 0:
         raise FetchError(f"fetch finished but {plan.result} is missing or empty", step="result")
     return plan.result
