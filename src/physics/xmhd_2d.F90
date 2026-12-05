@@ -24,7 +24,7 @@ MODULE xmhd_2d
 #define XMHD_ITCACHE 10
 USE oft_base
 USE oft_io, ONLY: hdf5_read, hdf5_write, oft_file_exist, &
-  hdf5_field_exist, oft_bin_file, xdmf_plot_file
+  hdf5_field_exist, oft_bin_file, xdmf_plot_file, hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_bmesh, cell_is_curved
 USE multigrid, ONLY: multigrid_mesh
@@ -1952,12 +1952,14 @@ real(r8), intent(in) :: t !< Current solution time
 real(r8), intent(in) :: dt !< Current timestep
 character(LEN=*), intent(in) :: filename !< Name of restart file
 character(LEN=*), intent(in) :: path !< Path to store solution vector in file
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-CALL self%fe_rep%vec_save(u,filename,path)
-IF(oft_env%head_proc)THEN
-  CALL hdf5_write(t,filename,'t')
-  CALL hdf5_write(dt,filename,'dt')
-END IF
+!---Create file and write all data while open (collective)
+CALL hdf5_open_file(fh,filename,create=.TRUE.,local=.FALSE.)
+CALL self%fe_rep%vec_save(u,filename,path,handle=fh)
+CALL hdf5_write(t,filename,'t',handle=fh)
+CALL hdf5_write(dt,filename,'dt',handle=fh)
+CALL hdf5_close_file(fh)
 DEBUG_STACK_POP
 end subroutine rst_save
 !---------------------------------------------------------------------------
@@ -1970,9 +1972,13 @@ end subroutine rst_save
 subroutine save_background(self,filename)
 class(oft_xmhd_2d_sim), intent(inout) :: self
 character(LEN=*), intent(in) :: filename !< Name of restart file (must already exist)
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-CALL oft_blagrange%vec_save(self%psi_vac,filename,'psi_vac',append=.TRUE.)
-IF(oft_env%head_proc)CALL hdf5_write(self%B_0,filename,'B_0')
+!---Open existing file once and append all data (collective)
+CALL hdf5_open_file(fh,filename,local=.FALSE.)
+CALL oft_blagrange%vec_save(self%psi_vac,filename,'psi_vac',handle=fh)
+CALL hdf5_write(self%B_0,filename,'B_0',handle=fh)
+CALL hdf5_close_file(fh)
 DEBUG_STACK_POP
 end subroutine save_background
 
@@ -1999,6 +2005,7 @@ real(r8), pointer :: plot_vals(:),plot_vec(:,:),plot_u0(:),psi_bg(:)
 real(r8) :: b0_plot(3)
 integer(i4) :: bg_err
 logical :: bg_found
+type(hdf5_file) :: rst_fh
 class(oft_vector), pointer :: psi_vac_plot
 !---Solver objects
 CLASS(oft_solver), POINTER :: lminv => NULL()
@@ -2053,10 +2060,12 @@ b0_plot=0.d0
 bg_found=oft_file_exist(TRIM(file_tmp))
 CALL oft_mpi_barrier(ierr)
 IF(bg_found)THEN
-  CALL oft_blagrange%vec_load(psi_vac_plot,TRIM(file_tmp),'psi_vac',err_flag=bg_err)
+  CALL hdf5_open_file(rst_fh,TRIM(file_tmp),readonly=.TRUE.,local=.FALSE.)
+  CALL oft_blagrange%vec_load(psi_vac_plot,TRIM(file_tmp),'psi_vac',err_flag=bg_err,handle=rst_fh)
   bg_found=(bg_err==0)
+  IF(bg_found)CALL hdf5_read(b0_plot,TRIM(file_tmp),'B_0',success=bg_found,handle=rst_fh)
+  CALL hdf5_close_file(rst_fh)
 END IF
-IF(bg_found)CALL hdf5_read(b0_plot,TRIM(file_tmp),'B_0',success=bg_found)
 IF(.NOT.bg_found)THEN
   CALL psi_vac_plot%set(0.d0)
   b0_plot=0.d0
@@ -2107,8 +2116,7 @@ IF(self%linear)THEN
   IF(.NOT.rst_exist)THEN
     CALL oft_abort('Equilibrium restart file does not exist.','xmhd_plot',__FILE__)
   ELSE
-    CALL hdf5_read(t,file_tmp,'t')
-    CALL self%rst_load(u0,file_tmp, 'U')
+    CALL self%rst_load(u0,file_tmp,'U',t=t)
   END IF
 END IF
 
@@ -2129,8 +2137,7 @@ DO
   IF(.NOT.rst_exist)THEN
     EXIT !CALL oft_abort('Restart file does not exist.','xmhd_plot',__FILE__)
   ELSE
-    CALL hdf5_read(t,file_tmp,'t')
-    CALL self%rst_load(u,file_tmp, 'U')
+    CALL self%rst_load(u,file_tmp,'U',t=t)
   END IF
   IF(self%linear)THEN
     CALL u%add(1.d0, 1.d0, u0)
@@ -2202,8 +2209,7 @@ IF(self%incomp)THEN
     rst_exist=oft_file_exist(TRIM(file_tmp))
     CALL oft_mpi_barrier(ierr)
     IF(.NOT.rst_exist) EXIT
-    CALL hdf5_read(t,file_tmp,'t')
-    CALL self%rst_load(u,file_tmp,'U')
+    CALL self%rst_load(u,file_tmp,'U',t=t)
     IF(self%linear)CALL u%add(1.d0, 1.d0, u0)
     CALL xdmf_plot_p%add_timestep(t)
     NULLIFY(plot_vals)
@@ -2235,10 +2241,14 @@ character(LEN=*), intent(in) :: filename !< Name of restart file
 character(LEN=*), intent(in) :: path !< Path to store solution vector in file
 real(r8), optional, intent(out) :: t !< Time of loaded solution
 real(r8), optional, intent(out) :: dt !< Timestep at loaded time
+type(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-CALL self%fe_rep%vec_load(u,filename,path)
-IF(PRESENT(t))CALL hdf5_read(t,filename,'t')
-IF(PRESENT(dt))CALL hdf5_read(dt,filename,'dt')
+!---Open file once and read all data (collective)
+CALL hdf5_open_file(fh,filename,readonly=.TRUE.,local=.FALSE.)
+CALL self%fe_rep%vec_load(u,filename,path,handle=fh)
+IF(PRESENT(t))CALL hdf5_read(t,filename,'t',handle=fh)
+IF(PRESENT(dt))CALL hdf5_read(dt,filename,'dt',handle=fh)
+CALL hdf5_close_file(fh)
 DEBUG_STACK_POP
 end subroutine rst_load
 

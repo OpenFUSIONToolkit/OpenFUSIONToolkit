@@ -16,7 +16,7 @@ USE oft_base
 USE spline_mod
 USE oft_sort, ONLY: sort_matrix, sort_array
 USE oft_io, ONLY: hdf5_field_exist, hdf5_read, hdf5_write, &
-  xdmf_plot_file, hdf5_create_file, hdf5_create_group
+  xdmf_plot_file, hdf5_create_file, hdf5_create_group, hdf5_file
 USE oft_quadrature, ONLY: oft_quad_type
 USE oft_gauss_quadrature, ONLY: set_quad_1d
 USE oft_tet_quadrature, ONLY: set_quad_2d
@@ -485,11 +485,12 @@ abstract interface
   !------------------------------------------------------------------------------
   !> Save flux function to HDF5 file
   !------------------------------------------------------------------------------
-  subroutine flux_save_hdf5(self,filename,path)
-    import flux_func
+  subroutine flux_save_hdf5(self,filename,path,handle)
+    import flux_func, hdf5_file
     class(flux_func), intent(inout) :: self
     character(LEN=*), intent(in) :: filename
     character(LEN=*), intent(in) :: path
+    TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
   end subroutine flux_save_hdf5
   !------------------------------------------------------------------------------
   !> Save flux function to text file
@@ -505,12 +506,13 @@ abstract interface
   !------------------------------------------------------------------------------
   !> Load flux function from HDF5 file
   !------------------------------------------------------------------------------
-  subroutine flux_load_hdf5(self,filename,path,success)
-    import flux_func
+  subroutine flux_load_hdf5(self,filename,path,success,handle)
+    import flux_func, hdf5_file
     class(flux_func), intent(inout) :: self
     character(LEN=*), intent(in) :: filename
     character(LEN=*), intent(in) :: path
     logical, intent(out) :: success
+    TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
   end subroutine flux_load_hdf5
   !------------------------------------------------------------------------------
   !> Load flux function from text file
