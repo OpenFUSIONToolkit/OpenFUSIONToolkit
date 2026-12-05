@@ -40,8 +40,11 @@ finite \f$ \sigma > 0 \f$, and any weight other than 1 on a valid channel. The m
 with forward-difference Jacobian columns, each a full consistent solve. The fit stops only through stated tests on a
 fresh Jacobian (the undamped Gauss-Newton step below 0.1 posterior standard deviations, or the predicted decrease
 below a floor set by the measured solver noise, or small relative decreases); the uncertainties are the Laplace
-covariance at the final point. Every prior, bound, step rule and stopping test is a field of `kinetic.fit.FitSettings`
-and is written to the fit record.
+covariance at the final point. By default (`jacobian_steps="broyden"`) the steps between fresh Jacobians reuse the
+last fresh Jacobian with rank-one secant (Broyden) updates, so fewer columns are solved; the stopping tests, the
+status and the covariance still use fresh finite-difference Jacobians at that point, and
+`FitSettings(jacobian_steps="consistent")` turns the reuse off (a fresh Jacobian at every step). Every prior, bound,
+step rule and stopping test is a field of `kinetic.fit.FitSettings` and is written to the fit record.
 
 The rows of \f$ \chi^2 \f$ (groups of `kinetic.interfaces.MeasurementSet`, named after the IMAS data dictionary):
 
@@ -151,10 +154,8 @@ same for every value of `anchor_follow_after`.
   Conventions).
 
 **Opt-in items, not validated.** The experimental under-relaxation of the consistency loop (`pass_relaxation`),
-lagged Jacobian columns, the rank-one updated step Jacobian (`jacobian_steps="broyden"`: steps may use the
-last consistent-column Jacobian with secant updates; the stopping tests, status and covariance still use consistent
-columns at that center), the noise retry and stall diagnostics of the fit, a finite-element order of 3 or 4
-(`ForwardSettings.fe_order`, default 2), and any driven current from a built-in source model. Each is off by default and recorded when on.
+lagged Jacobian columns (`jacobian_steps="lagged"`), the noise retry and stall diagnostics of the fit, a
+finite-element order of 3 or 4 (`ForwardSettings.fe_order`, default 2), and any driven current from a built-in source model. Each is off by default and recorded when on.
 
 **Provisional defaults.** The anchor weight factor 3 (a lower factor fits the magnetics better and converges less
 often), the q-floor level 1, the prior width of the pressure factor and its flag range are proposals still under
@@ -377,7 +378,8 @@ the class does not import it.
 - **Wall time is minutes per slice, not seconds**: each Jacobian column is a full consistent solve of several
   free-boundary solves, and the moving anchor target (default) repeats the fit once per move (at most 8 moves; each
   refit starts from the previous result), also after a first fit that stalled. On the registered DIII-D-like test
-  mesh with one thread, the example's
+  mesh with one thread and a fresh Jacobian at every step (`jacobian_steps="consistent"`; the default reuses
+  Jacobians between fresh ones), the example's
   fit (free `s_bs`, with `ip_rel`) made 46 solves in the returned fit and 344 in all (8 moves), about 9 minutes;
   the default free set (`a_corr`, `s_press`, with `ip_rel`) made 124 and 836, about 18 minutes. The record's
   `n_solves` counts the returned fit's solves, `anchor_follow` the total.
