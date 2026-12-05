@@ -115,6 +115,21 @@ class GfileGeometry:
         ys = np.concatenate(([0.0], self.rho_n ** 2, [1.0]))
         return np.sqrt(np.clip(PchipInterpolator(xs, ys)(x), 0.0, 1.0))
 
+    def psi_rho_tables(self):
+        """``(psi_n_table, rho_table)``: the traced surfaces' psi_N and rho with the axis (0, 0) and the boundary
+        (1, 1) added; the tables of ``sources.fast_ion_density(..., coordinate="psi_n")`` and :meth:`psi_n_of_rho`."""
+        return (np.concatenate(([0.0], self.psi_n, [1.0])), np.concatenate(([0.0], self.rho_n, [1.0])))
+
+    def psi_n_of_rho(self, rho):
+        """psi_N at rho_tor_norm in [0, 1]: linear interpolation in the tables of :meth:`psi_rho_tables`.  It is not
+        the exact inverse of :meth:`rho_of_psi_n` (PCHIP of ``rho^2``): the two differ between traced surfaces by
+        the interpolation error, which shrinks with the number of traced surfaces (``npsi``)."""
+        rho = np.asarray(rho, float)
+        if np.any(rho < 0.0) or np.any(rho > 1.0):
+            raise ValueError("psi_n_of_rho: rho must lie in [0, 1]")
+        psi_tab, rho_tab = self.psi_rho_tables()
+        return np.interp(rho, rho_tab, psi_tab)
+
     def rho_of_rz(self, R, Z):
         """rho_tor_norm at points (R, Z) [m]; NaN outside the file's boundary polygon or where psi_N > 1 (psi_N
         below 0, the interpolation's round-off next to the axis, counts as 0)."""
