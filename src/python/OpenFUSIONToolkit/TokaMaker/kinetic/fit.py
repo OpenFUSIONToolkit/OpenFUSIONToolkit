@@ -118,7 +118,12 @@ lambda is multiplied by the fixed factors ``lm_down`` after an accepted step (no
    ever evaluated outside its bounds).  A column whose solve fails is retried once with the opposite step; when a
    grown step fails after a smaller step gave a column, that smaller column is kept (flagged "no information",
    ``kept_smaller_step`` in the column record); a column with no successful solve stops the fit as
-   ``jacobian_failed``;
+   ``jacobian_failed``.  One exception to forward differences: the column of the innermost correction's amplitude
+   while it lies inside the blend of its flat inner side (``corr_inner_shape="shelf_positive"``,
+   ``0 < a < corr_inner_shape_blend``) is the mean of that forward column and a backward one at the opposite of
+   its final step (a central difference; the shape is curved in the amplitude there,
+   :func:`blend_central_column_applies`), recorded as ``blend_central_column`` in the column record and
+   ``blend_central_column_used`` in the Jacobian's;
 3. stopping tests at the center, with that fresh Jacobian (:func:`stopping_tests`): converged when
    (a) the UNDAMPED Gauss-Newton step is below ``step_tol_sigma`` posterior sigmas in every
    parameter, or (b) the Newton decrement ``g^T A^-1 g`` (the predicted chi^2 decrease of that step)
@@ -1567,6 +1572,51 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
     return out
 
 
+def blend_central_column_applies(cfg, name, a):
+    """True when the Jacobian column of parameter ``name`` at the center value ``a`` is made by central differences:
+    the inner side of the innermost correction is ``corr_inner_shape="shelf_positive"`` with a positive
+    ``corr_inner_shape_blend``, ``name`` is that correction's amplitude (``a_corr_k``, ``k`` the innermost center) and
+    ``0 < a < corr_inner_shape_blend`` (inside the blend of the plain and the flat inner side).
+
+    Inside the blend the correction's shape is curved in its own amplitude (the weight
+    :func:`.current_model.shelf_blend_weight` is a quintic in ``a / blend``), so a forward difference carries an
+    error of first order in its step, worst when the step reaches across the end of the blend, where the shape stops
+    changing.  An inaccurate column can predict a descent that no trial finds (the fit then stalls short of the
+    minimum).  A central difference cancels the first-order error term.  Every other
+    column, and this one outside the zone or with ``corr_inner_shape="gaussian"`` (a plain shape, linear in its
+    amplitude), stays a forward difference."""
+    if getattr(cfg, "corr_inner_shape", None) != "shelf_positive":
+        return False
+    k_in = _cm.inner_shelf_weight(cfg)[0]
+    if name != f"a_corr_{k_in}":
+        return False
+    blend = float(cfg.corr_inner_shape_blend)
+    return blend > 0.0 and 0.0 < a < blend
+
+
+def blend_central_column(cfg, name, theta, j, h, bounds, col, r_ref, solve_back):
+    """The central-difference column of parameter ``j`` when :func:`blend_central_column_applies` holds at the center
+    ``theta``; ``(col, record)``.
+
+    ``h`` is the signed step of the forward column ``col`` (``(r(theta + h e_j) - r_ref) / h``); the backward point
+    is ``theta - h e_j``, solved by ``solve_back(theta_back)`` -> ``(residuals or None, why)``, and the column returned
+    is the mean of the forward and the backward column.  The step is not changed, grown or re-tested against the noise.
+    When the rule does not apply the column is returned unchanged with ``record = None``; when the backward point is
+    outside the parameter ``bounds`` ``(lo, hi)`` or its solve fails, the forward column is kept and the record says
+    so (``used=False``)."""
+    if not blend_central_column_applies(cfg, name, theta[j]):
+        return col, None
+    tb = theta.copy()
+    tb[j] -= h
+    rec = dict(back=float(tb[j]), forward=float(theta[j] + h))
+    if not bounds[0] <= tb[j] <= bounds[1]:
+        return col, dict(rec, used=False, reason="backward point outside the parameter bounds: forward column kept")
+    rb, why = solve_back(tb)
+    if rb is None:
+        return col, dict(rec, used=False, reason=f"backward solve failed: {why}; forward column kept")
+    return 0.5 * (col + (rb - r_ref) / (-h)), dict(rec, used=True)
+
+
 def _note_jacobian(jacobians, log, i0, c, lab):
     """Record the floor branches of one Jacobian's assemblies (``log[i0:]``) and of its center ``c``."""
     if log is None or i0 is None:
@@ -1956,6 +2006,14 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 break
             h *= settings.step_growth
         last = info["attempts"][-1]
+        if kept is not None and not last.get("status"):
+            # the innermost correction's amplitude inside the blend of its flat inner side: central difference
+            # (blend_central_column_applies says why); same step, nothing else of the column changes
+            J[:, j], central = blend_central_column(
+                cfg, n, c["theta"], j, kept, (lo[j], hi[j]), J[:, j], r_ref,
+                lambda tb: solve_col(c, tb, f"{lab}:col{j}:blend_back")[:2])
+            if central is not None:
+                info["blend_central_column"] = central
         if last.get("status") and kept is not None:
             # a grown step failed after a smaller step gave a column (below the noise): that column is kept
             info["kept_smaller_step"] = dict(h=kept, failed_h=last.get("h"), failed_status=last["status"])
@@ -1995,6 +2053,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                   column_kind="lagged" if lagged else "consistent")
         out = dict(noise_norm=noise["norm"], noise_chi2=noise["chi2"],
                    noise_source="consistent re-solve (measured once)", columns=cols,
+                   blend_central_column_used=any((ci.get("blend_central_column") or {}).get("used", False)
+                                                 for ci in cols),
                    column_kind=("lagged single solves (geometry-dependent inputs of the center)" if lagged
                                 else "consistent solves (no lagged inputs)"))
         return J, out
