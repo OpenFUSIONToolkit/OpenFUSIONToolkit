@@ -10,8 +10,10 @@ source names it; a value with none says "set on the DIII-D validation suite" (th
 of this module was validated: the values were chosen there and are published as they were used, not tuned for any
 other case).  Every value is a default the caller may replace; none is a convergence criterion of the fit.  The
 lower-level calls of this module keep their own arguments without defaults; these values are what a caller passes
-to them for the validated route.  The EFIT run the validation suite used is published (``efit_tree``); the
-lower-level calls still take every tree name as an argument, and no other tree name is a default.
+to them for the validated route.  The EFIT run and the beam tree the validation suite used are published
+(``efit_tree``, ``beam_tree``); the lower-level calls still take every tree name as an argument, and no other tree
+name is a default.  The ``profile_fit_*`` values apply only when the caller names the profile fits as the profile
+source (``fit_kinetic_slice(..., profile_source="profile_fits")``), never otherwise.
 '''
 #: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).
 KINETIC_DEFAULTS_VERSION = 1
@@ -32,6 +34,8 @@ ZEFF_THRESHOLDS = dict(coverage_rho_inner_max=0.30, coverage_rho_outer_min=0.80,
 KINETIC_DEFAULTS = {
     "efit_tree": dict(value="EFIT02", source="the EFIT run (MSE-constrained) whose magnetics, MSE, averaging window "
                                              "and g-file the kinetic fit used; " + _VALIDATION),
+    "beam_tree": dict(value="NB", source="the facility's neutral-beam tree, whose beam power nodes the kinetic fit "
+                                         "used; " + _VALIDATION),
     "time_window_rule": dict(value="2 x TAVEM", source="EFIT input documentation: TAVEM is the half-width of the "
                                                        "run's averaging window (efit_averaging_window)"),
     "flux_storage_rule": dict(value="absolute when the run's PSIREF at the slice is exactly 0, else relative",
@@ -52,6 +56,11 @@ KINETIC_DEFAULTS = {
                                                      "slice; " + _VALIDATION),
     "profile_grid_points": dict(value=201, source="psi_N 0..1, the file's profiles interpolated linearly "
                                                   "(profile_on_grid); " + _VALIDATION),
+    "profile_fit_time_axis": dict(value=(1, "ms"), source="the profile fits' time dimension and its unit when the "
+                                                          "file states none (OMAS d3d core-profiles mapping: "
+                                                          "dim_of(node, 1) in ms)"),
+    "profile_fit_max_gap_s": dict(value=0.04, source="largest spacing of the two stored profile-fit times around "
+                                                     "the slice (linear in time between them); " + _VALIDATION),
     "zeff_source": dict(value="checked", source="the checked-source Z_eff rule (TokaMaker.kinetic.zeff_sources) "
                                                 "with candidates cer_carbon and vb_zeff (ida_lite_zeff_inputs)"),
     "zeff_thresholds": dict(value=ZEFF_THRESHOLDS,

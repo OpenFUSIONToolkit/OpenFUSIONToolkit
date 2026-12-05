@@ -30,9 +30,9 @@ order of use:
   profiles of the current model (:func:`transport_code_sources`); :func:`kinetic_inputs`, every input of a kinetic
   fit of one slice in one call;
 * :mod:`.profiles` -- profile fits in SI units (:func:`profiles_at`) or from an IDA-lite profile file
-  (:func:`ida_lite_profiles`, the preferred input with the profile fits as a stated fallback in
-  :func:`kinetic_inputs`; its effective charge, raw points, E_r and midplane radius to the fit's inputs with
-  :func:`ida_lite_zeff_inputs`, :func:`ida_lite_mse_er`, :func:`ida_lite_midplane_radius`), neutral beams
+  (:func:`ida_lite_profiles`, the preferred input; its effective charge, raw points, E_r and midplane radius to the
+  fit's inputs with :func:`ida_lite_zeff_inputs`, :func:`ida_lite_mse_er`, :func:`ida_lite_midplane_radius`; the
+  profile fits are an explicit alternative, used only when the caller names them), neutral beams
   (:func:`neutral_beams`, or :func:`beams_from_nbi_ids` and :func:`beam_optics_from_nbi_ids` with the beam lines of an
   IMAS ``nbi`` description) and the
   E_r correction of the MSE angles (:func:`er_from_profile_fits`, :func:`mse_er_on_chords`, :func:`er_correct_mse`);
@@ -40,9 +40,11 @@ order of use:
 * :mod:`.kinetic_defaults` -- :data:`KINETIC_DEFAULTS`, the stated defaults of a kinetic fit of one slice, each with
   its source;
 * :mod:`.kinetic_fit` -- the one-call route: :func:`fetch_kinetic` (everything a kinetic fit takes from the facility,
-  with a k-file of the EFIT run generated on the login host or copied), :func:`fit_kinetic_slice` (discharge file and
-  time to fit result, record and g-file with the stated defaults; ``setup_only=True`` stops before the first solve)
-  and :func:`kinetic_case` (the paths of a case directory);
+  with a k-file of the EFIT run generated on the login host or copied, after one check that each named tree exists
+  for the discharge), :func:`fit_kinetic_slice` (discharge file and time to fit result, record and g-file with the
+  stated defaults; the IDA-lite profiles by default, the discharge file's profile fits only when named with
+  ``profile_source="profile_fits"``; ``setup_only=True`` stops before the first solve) and :func:`kinetic_case` (the
+  paths of a case directory);
 * :mod:`.checks` -- optional quality checks that return a report and steer nothing (:func:`thomson_check`).
 
 Every public name is importable from this package (``from OpenFUSIONToolkit.machines import d3d``).
@@ -98,9 +100,9 @@ from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_
                          transport_code_sources, transport_code_values)
 from .kinetic_defaults import KINETIC_DEFAULTS, KINETIC_DEFAULTS_VERSION
 from .kinetic_fit import (EFIT_EXECUTABLE_DEFAULT, EFIT_GRID_DEFAULT, EFIT_SETUP_DEFAULT, MSE_CERTREE_DEFAULT,
-                          MSE_USECER_DEFAULT, KfileGenerationError, KineticCase, KineticFitRefused, KineticInputMissing,
+                          MSE_USECER_DEFAULT, PROFILE_SOURCES, KfileGenerationError, KineticCase, KineticFitRefused, KineticInputMissing,
                           KineticOverrideRefused, KineticSliceFit, PlasmaCurrentDirectionRefused, SolverOutputBuffered,
-                          compose_kfile_generation, device_for_discharge, edit_snap_namelist, fetch_kinetic,
+                          TreeNotFound, compose_kfile_generation, compose_tree_check, device_for_discharge, edit_snap_namelist, fetch_kinetic,
                           fit_kinetic_slice, kfile_name, kinetic_case, resolve_settings)
 from .profiles import (IDA_LITE_QUANTITIES, IDA_LITE_RAW_POINTS, IDA_LITE_VARIABLES, BeamSplitOutsideWindow,
                        IdaLiteNotCovered, beam_optics_from_nbi_ids, beams_from_nbi_ids, er_correct_mse,
@@ -142,9 +144,9 @@ __all__ = [
     # one-call route
     "fetch_kinetic", "fit_kinetic_slice", "kinetic_case", "KineticCase", "KineticSliceFit", "KineticFitRefused",
     "KineticInputMissing", "KineticOverrideRefused", "PlasmaCurrentDirectionRefused", "SolverOutputBuffered",
-    "KfileGenerationError", "compose_kfile_generation", "edit_snap_namelist", "kfile_name", "device_for_discharge",
+    "KfileGenerationError", "TreeNotFound", "compose_kfile_generation", "compose_tree_check", "edit_snap_namelist", "kfile_name", "device_for_discharge",
     "resolve_settings", "EFIT_SETUP_DEFAULT", "EFIT_EXECUTABLE_DEFAULT", "EFIT_GRID_DEFAULT", "MSE_USECER_DEFAULT",
-    "MSE_CERTREE_DEFAULT",
+    "MSE_CERTREE_DEFAULT", "PROFILE_SOURCES",
     # checks
     "thomson_check",
 ]

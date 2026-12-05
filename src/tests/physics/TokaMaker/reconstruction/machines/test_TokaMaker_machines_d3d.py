@@ -70,7 +70,13 @@ def test_module_source_carries_no_private_names():
     assert not re.search(r"(^|[^0-9.])(1[4-9][0-9]{4}|20[0-9]{4})([^0-9]|$)", src)   # no discharge-like numbers
     assert not re.search(r"[A-Za-z0-9-]+\.(com|edu|gov|org|net)\b", src)              # no host names
     assert not re.search(r"\w@\w", src)                                              # no user@host
-    assert not re.search(r"/(Users|home|mnt|fusion|cscratch)/", src)                 # no private paths
+    # no private paths; the one exception is the facility's EFIT support directory, the k-file generation's default
+    # (one module-level constant of kinetic_fit, on a line of its own)
+    paths = [ln for ln in src.splitlines() if re.search(r"/(Users|home|mnt|fusion|cscratch)/", ln)]
+    assert len(paths) <= 1
+    if paths:
+        assert re.fullmatch(r'EFIT_SUPPORT_DIR_DEFAULT = "/fusion/[A-Za-z0-9_./-]+"', paths[0])
+        assert paths[0] in open(os.path.join(pkg, "kinetic_fit.py")).read().splitlines()
     assert not re.search(r"ZIPFIT0[0-9]", src)                                       # profile tree names are arguments
     # EFIT tree names (EFIT01, EFIT02, ...) are allowed: the EFIT run of the validated route is a stated default
     assert src.isascii()

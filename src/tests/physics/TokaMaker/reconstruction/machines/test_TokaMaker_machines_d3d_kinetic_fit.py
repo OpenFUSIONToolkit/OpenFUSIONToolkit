@@ -63,9 +63,30 @@ class KfileHost(FakeLoginHost):
         self.rejected, self.generated = rejected, []
 
     def __call__(self, argv, timeout, stdout=None):
+        import contextlib
+        import io
         import sys
         cmd = argv[-1]
         words = shlex.split(cmd)
+        if words[:3] == ["bash", "-l", "-c"] and "TREE_CHECK_DONE" in words[3]:
+            self.calls.append(("tree_check", list(argv)))
+            tok = shlex.split(words[3])
+            i = tok.index("-c")
+            saved_argv, saved_mod = sys.argv, sys.modules.get("MDSplus")
+            sys.argv, sys.modules["MDSplus"] = ["-c"] + tok[i + 2:], self.mds
+            err, rc = io.StringIO(), 0
+            try:
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    exec(compile(tok[i + 1], "<remote tree check>", "exec"), {"__name__": "__main__"})
+            except SystemExit as e:
+                rc = int(e.code or 0)
+            finally:
+                sys.argv = saved_argv
+                if saved_mod is None:
+                    del sys.modules["MDSplus"]
+                else:
+                    sys.modules["MDSplus"] = saved_mod
+            return Proc(rc, err.getvalue().encode())
         if words[:3] == ["bash", "-l", "-c"] and "efit_snap.dat" in words[3]:
             n = len(self.calls) + 1
             self.calls.append(("generate", list(argv)))
@@ -209,16 +230,30 @@ def mesh_file(path, turns=None):
     return str(path)
 
 
-def kinetic_host(ip_sign=1.0, bt_sign=-1.0, rejected=None, snap=SNAP, **kw):
+def profile_fit_nodes():
+    '''Profile fits on normalized toroidal rho 0..1 at 2480, 2500 and 2520 ms: n_e 5e19 (1.05 - rho^2), T_e 2 keV,
+    T_C 1.5 keV and n_C 1e18 times the same shape (Z_eff 1.6), rotation 20 krad/s (1 - rho)'''
+    out = {}
+    for name, val, units in (("EDENSFIT", 5.0, "10^19/m^3"), ("ETEMPFIT", 2.0, "keV"), ("ITEMPFIT", 1.5, "keV"),
+                             ("ZDENSFIT", 0.1, "10^19/m^3")):
+        out[f"\\TOP.PROFILES.{name}"] = {"data": np.array([val * (1.05 - sfile.RHO ** 2)] * 3), "units": units,
+                                         "dims": [sfile.RHO, sfile.TP], "dim_units": ["", "ms"]}
+    out["\\TOP.PROFILES.TROTFIT"] = {"data": np.array([20.0 * (1.0 - sfile.RHO)] * 3), "units": "krad/s",
+                                     "dims": [sfile.RHO, sfile.TP], "dim_units": ["", "ms"]}
+    return out
+
+
+def kinetic_host(ip_sign=1.0, bt_sign=-1.0, rejected=None, snap=SNAP, bad_trees=(), **kw):
     nodes = sfile.efit_server()
     nodes.update(sfile.optional_server())
     nodes.update(gfile_nodes(ip_sign, bt_sign))
     nodes.update(beam_nodes())
+    nodes.update(profile_fit_nodes())
     nodes[f"\\{TREE}::TOP.NAMELIST"] = {"data": snap}
     # as on many EFIT runs: no stored Ip weight or uncertainty, no stored E-coil uncertainty (the k-file rule)
     for k in ("FWTPASMA", "SIGPASMA", "SIGECC"):
         nodes.pop(f"\\{TREE}::TOP.MEASUREMENTS.{k}")
-    return KfileHost(FakeMDSplus(nodes), rejected=rejected, **kw)
+    return KfileHost(FakeMDSplus(nodes, bad_trees=bad_trees), rejected=rejected, **kw)
 
 
 def fetch(tmp_path, device, name="d.h5", host=None, **kw):
@@ -264,9 +299,11 @@ def test_kfile_generated_on_the_login_host(tmp_path, device):
     assert rep["kfile_route"] == "generated" and rep["items"]["kfiles"]["status"] == "fetched"
     assert rep["items"]["kfiles"]["generated"] == ["k000005.02500", "k000005.02510"]
     kinds = [k for k, _ in fake.calls]
-    assert kinds == ["check", "pull", "check", "cat", "check", "generate", "check", "cat", "check", "cat", "check",
-                     "rm"]
-    gen = fake.calls[5][1]
+    assert kinds == ["check", "tree_check", "check", "pull", "check", "cat", "check", "generate", "check", "cat",
+                     "check", "cat", "check", "rm"]
+    assert shlex.split(shlex.split(fake.calls[1][1][-1])[3])[-3:] == ["5", TREE, "NB"]   # each named tree once
+    assert rep["tree_check"] == {"trees": [TREE, "NB"], "status": "all opened"}
+    gen = fake.calls[7][1]
     assert gen[:3] == ["ssh", "-S", "/sock"] and "BatchMode=yes" in gen and "ProxyCommand=false" in gen
     script = shlex.split(gen[-1])[3]
     tok = shlex.split(script)
@@ -324,12 +361,13 @@ def test_rejected_snap_namelist(tmp_path, device):
 
 def test_fetch_kinetic_dry_run_and_refusals(tmp_path, device):
     '''dry_run lists every command (the generation's included) and writes nothing; refused before any command: no
-    machine description, no times or no EFIT support directory for the generation, a time not on a whole ms, an
+    machine description, no times for the generation, a time not on a whole ms, an
     option fetch_kinetic sets itself.'''
     fake = kinetic_host()
     rep = fetch(tmp_path, device, host=fake, dry_run=True)[1]
     assert fake.calls == [] and not os.path.exists(tmp_path / "d.h5")
-    assert rep["items"]["kfiles"]["status"] == "would generate" and len(rep["commands"]) == 4 + 6
+    assert rep["items"]["kfiles"]["status"] == "would generate" and len(rep["commands"]) == 2 + 4 + 6
+    assert rep["tree_check"]["status"] == "would check"
     c = sfile.conn(tmp_path)
     kw = dict(efit_tree=TREE, beam_tree="NB", execute=fake)
     p = str(tmp_path / "e.h5")
@@ -337,8 +375,6 @@ def test_fetch_kinetic_dry_run_and_refusals(tmp_path, device):
         d3d.fetch_kinetic(5, p, c, times=[T], efit_support_dir="/s", **kw)
     with pytest.raises(d3d.KineticInputMissing, match="pass times="):
         d3d.fetch_kinetic(5, p, c, device=device, efit_support_dir="/s", **kw)
-    with pytest.raises(d3d.KineticInputMissing, match="efit_support_dir="):
-        d3d.fetch_kinetic(5, p, c, device=device, times=[T], **kw)
     with pytest.raises(ValueError, match="whole number of milliseconds"):
         d3d.fetch_kinetic(5, p, c, device=device, times=[2.5105], efit_support_dir="/s", **kw)
     with pytest.raises(d3d.KineticOverrideRefused, match="sets \\['mse'\\] itself"):
@@ -466,3 +502,93 @@ def test_kinetic_case_layout(tmp_path, device):
     d = tmp_path / "cases" / "5" / "t02510"
     assert fit.paths == {"record": str(d / "record.json"), "anchor_gfile": str(d / "efit.geqdsk")}
     assert os.path.isfile(d / "record.json") and os.path.isfile(d / "efit.geqdsk")
+
+
+# ------------------------------------------------------------------------------------------------ follow-up rulings
+def test_tree_check_before_the_pull(tmp_path, device):
+    '''Each named tree is opened once for the discharge before anything is pulled; a tree that does not exist gives
+    ONE TreeNotFound naming the tree and the discharge, and nothing is pulled or written.'''
+    fake = kinetic_host(bad_trees=("NOBEAMS",))
+    with pytest.raises(d3d.TreeNotFound, match=r"^tree NOBEAMS cannot be opened for discharge 5 on the data server"):
+        d3d.fetch_kinetic(5, str(tmp_path / "d.h5"), sfile.conn(tmp_path), times=[T], efit_tree=TREE,
+                          beam_tree="NOBEAMS", device=device, execute=fake)
+    assert [k for k, _ in fake.calls] == ["check", "tree_check"] and not os.path.exists(tmp_path / "d.h5")
+    two = kinetic_host(bad_trees=("NOBEAMS", "NOPROF"))
+    with pytest.raises(d3d.TreeNotFound, match=r"^trees NOBEAMS, NOPROF cannot be opened for discharge 5"):
+        d3d.fetch_kinetic(5, str(tmp_path / "e.h5"), sfile.conn(tmp_path), times=[T], efit_tree=TREE,
+                          beam_tree="NOBEAMS", profile_tree="NOPROF", device=device, execute=two)
+    assert [k for k, _ in two.calls] == ["check", "tree_check"]
+
+
+def test_beam_tree_and_efit_support_defaults(tmp_path, device):
+    '''The beam tree defaults to the published NB (KINETIC_DEFAULTS, with its source); the EFIT support directory
+    defaults to the k-file backend's constant, which is not among the published defaults; the profile fits are
+    fetched only when asked for.'''
+    from OpenFUSIONToolkit.machines.d3d import kinetic_fit
+    assert d3d.KINETIC_DEFAULTS["beam_tree"]["value"] == "NB" and d3d.KINETIC_DEFAULTS["beam_tree"]["source"]
+    assert "efit_support_dir" not in d3d.KINETIC_DEFAULTS and not hasattr(d3d, "EFIT_SUPPORT_DIR_DEFAULT")
+    fake = kinetic_host()
+    path = str(tmp_path / "d.h5")
+    rep = d3d.fetch_kinetic(5, path, sfile.conn(tmp_path), times=[T], efit_tree=TREE, device=device, execute=fake)
+    script = shlex.split([a for k, a in fake.calls if k == "generate"][0][-1])[3]
+    assert "export link_efit=" + shlex.quote(kinetic_fit.EFIT_SUPPORT_DIR_DEFAULT) in script
+    assert rep["kfile_generation"]["options"]["efit_support_dir"] is None
+    data = d3d.read_shot_file(path)
+    assert "NB" in data["beams"] and not data.get("profiles")
+    fake2 = kinetic_host()
+    d3d.fetch_kinetic(5, str(tmp_path / "p.h5"), sfile.conn(tmp_path), times=[T], efit_tree=TREE, device=device,
+                      profile_tree="PROF", execute=fake2)
+    assert list(d3d.read_shot_file(str(tmp_path / "p.h5"))["profiles"]) == ["PROF"]
+    assert shlex.split(shlex.split(fake2.calls[1][1][-1])[3])[-3:] == [TREE, "NB", "PROF"]
+
+
+def test_profile_fits_only_when_named(tmp_path, device):
+    '''Without an IDA-lite file the default route is refused with a message naming profile_source; the profile fits
+    are used only with profile_source="profile_fits": on normalized toroidal rho, Z_eff from the named carbon-density
+    candidate, no midplane radius, the IDA-lite file (when given) supplying only the MSE E_r and the T_i coverage
+    points, each source stated in the record.  Without an IDA-lite file the E_r options must be stated.'''
+    path = str(tmp_path / "d.h5")
+    d3d.fetch_kinetic(5, path, sfile.conn(tmp_path), times=[T], efit_tree=TREE, device=device, profile_tree="PROF",
+                      execute=kinetic_host())
+    ins = inputs(tmp_path)
+    ida = ins.pop("ida_lite")
+    with pytest.raises(d3d.KineticInputMissing, match="profile_source='profile_fits' \\(an explicit alternative"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
+    with pytest.raises(d3d.KineticOverrideRefused, match="profile_source must be one of"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="zipfit", ida_lite=ida, **ins)
+    with pytest.raises(d3d.KineticOverrideRefused, match="apply only with profile_source='profile_fits'"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_tree="PROF", **ins)
+    a = d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, **ins)
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_source="profile_fits", **ins)
+    assert fit.status == "setup_only" and fit.record["profile_source"] == "profile_fits"
+    kin = fit.inputs["slice_data"].kinetics
+    assert kin.coordinate == "rho_tor_norm" and a.inputs["slice_data"].kinetics.coordinate == "psi_n"
+    k = fit.record["kinetics"]
+    assert k["zeff_source"] == "profile_fit_impurity_density" and k["profile_fits"]["source"] == "PROF"
+    assert k["profile_fits"]["coverage"]["EDENSFIT"]["bracket"] == [1, 2]
+    so = k["sources_of"]
+    assert so["profiles"].startswith("profile fits of PROF") and so["midplane_radius"] == "not supplied"
+    assert so["mse_er"].startswith("IDA-lite file") and so["ti_coverage_points"].startswith("IDA-lite file")
+    assert "checked rule is not used" in so["zeff"]
+    # the same MSE E_r correction as the IDA-lite route (the IDA-lite file supplies it in both)
+    me_a, me_z = (f.inputs["slice_data"].measurements.groups["mse"] for f in (a, fit))
+    assert np.array_equal(me_a.measured, me_z.measured)
+    # n_e on rho: the profile fits' values at rho (linear onto the 201-point grid)
+    x = np.linspace(0.0, 1.0, 201)
+    ref = np.interp(x, sfile.RHO, 5e19 * (1.05 - sfile.RHO ** 2))
+    assert np.allclose(kin.profiles_at(rho=x)["ne"], ref, rtol=1e-12)
+    with pytest.raises(d3d.KineticOverrideRefused, match="Z_eff is the named candidate"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_source="profile_fits",
+                              zeff_source="checked", **ins)
+    # without an IDA-lite file: the E_r options are required (no defaults) ...
+    with pytest.raises(d3d.KineticInputMissing, match="state profile_fit_er="):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits", **ins)
+    with pytest.raises(d3d.KineticOverrideRefused, match="profile_fit_er: unknown options"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits",
+                              profile_fit_er={"rotation_sign": 1, "sign": 1}, **ins)
+    # ... and with them the E_r step of the measurements runs the public route (kinetic_inputs, from_profile_fits),
+    # which gives no E_r table for these fits: the slice is refused there, nothing is fitted
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits", on_refusal="record",
+                                profile_fit_er={"rotation_sign": 1, "poloidal_rotation": "neglected"}, **ins)
+    assert fit.status == "refused_inputs" and fit.record["refusal"]["stage"] == "measurements"
+    assert fit.record["ida_lite"] is None and "slice_data" not in fit.inputs

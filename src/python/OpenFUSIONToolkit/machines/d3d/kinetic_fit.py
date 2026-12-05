@@ -20,6 +20,16 @@ Three calls on top of the lower-level calls of this package, which they compose 
 What the caller supplies (none has a default): the mesh (``mesh=``; a pedestal-resolving mesh), the IDA-lite profile
 file of the discharge (``ida_lite=``) and the IMAS ``nbi`` description of its beam lines (``beam_description=``).
 
+Profile source.  The kinetic profiles come from the IDA-lite file (``profile_source="ida_lite"``, the default and
+the validated route).  The facility's automatic profile fits held in the discharge file are an explicit alternative,
+used only when the caller names them (``profile_source="profile_fits"``; fetched with ``fetch_kinetic(...,
+profile_tree=...)``); they are never used in place of a missing or non-covering IDA-lite file.  With the profile fits
+the profiles are placed on the fit's own surfaces by normalized toroidal rho, the effective charge is the one named
+candidate of the impurity-density fit (``ZDENSFIT``, Z = 6) and no midplane radius is supplied; the MSE E_r
+correction and the T_i coverage points come from the IDA-lite file when one is given, otherwise the E_r from the
+profile fits (:func:`.profiles.er_from_profile_fits`, with the options the caller states in ``profile_fit_er``) and
+no T_i coverage points.  The record states which source supplied each (``record["kinetics"]["sources_of"]``).
+
 Refusals are named exceptions whose message says what to supply: :class:`KineticInputMissing`,
 :class:`KineticOverrideRefused`, :class:`PlasmaCurrentDirectionRefused`, :class:`SolverOutputBuffered` (all
 :class:`KineticFitRefused`, a ``ValueError``) and, in the fetch, :class:`KfileGenerationError` (a
@@ -97,6 +107,8 @@ EFIT_GRID_DEFAULT = 65
 #: profile tree EFIT then reads E_r from, ``mse_certree`` (0 CERQUICK, 1 CERAUTO, 2 CERFIT, 3 CERNEUR).
 MSE_USECER_DEFAULT = 0
 MSE_CERTREE_DEFAULT = 1
+#: EFIT's machine support directory on the login host (``link_efit``) when the caller names none.
+EFIT_SUPPORT_DIR_DEFAULT = "/fusion/projects/codes/efit/c8/support_files/DIII-D/"
 #: The switches the generation sets in the snap namelist (any line setting one of them is removed first).
 SNAP_SWITCHES = ("mse_usecer", "mse_certree", "mse_use_cer330", "mse_use_cer210", "write_kfile")
 #: EFIT input mode 5: k-files from the snap namelist, no equilibrium solve.  The two zeros that follow the mode
@@ -164,8 +176,8 @@ def _whole_ms(times):
     return out
 
 
-def compose_kfile_generation(discharge, times, *, efit_tree, host, server, scratch_dir, local_dir, efit_support_dir,
-                             control_path=None, setup=(), python="python3", allow_new_login=False,
+def compose_kfile_generation(discharge, times, *, efit_tree, host, server, scratch_dir, local_dir,
+                             efit_support_dir=None, control_path=None, setup=(), python="python3", allow_new_login=False,
                              efit_setup=EFIT_SETUP_DEFAULT, efit_executable=EFIT_EXECUTABLE_DEFAULT,
                              efit_grid=EFIT_GRID_DEFAULT, mse_usecer=MSE_USECER_DEFAULT,
                              mse_certree=MSE_CERTREE_DEFAULT, timeout_s=600):
@@ -182,7 +194,8 @@ def compose_kfile_generation(discharge, times, *, efit_tree, host, server, scrat
     else).  Each is preceded by the check of the user's connection unless ``allow_new_login``.
 
     @param times Slice times [s], whole milliseconds (EFIT names its k-files by whole milliseconds)
-    @param efit_support_dir EFIT's machine support directory on the login host (``link_efit``; required, no default)
+    @param efit_support_dir EFIT's machine support directory on the login host (``link_efit``; None: the
+    facility default)
     @result ``{"generate": FetchPlan, "copies": [FetchPlan], "cleanup": FetchPlan, "remote_dir", "kfiles": {t_ms:
     remote path}, "snap": remote path}``
     '''
@@ -195,7 +208,7 @@ def compose_kfile_generation(discharge, times, *, efit_tree, host, server, scrat
     server, python, scratch_dir = _plain("server", server), _plain("python", python), _plain("scratch_dir", scratch_dir)
     if not scratch_dir.startswith("/") or ".." in scratch_dir.split("/"):
         raise ValueError("compose_kfile_generation: scratch_dir must be an absolute path without '..'")
-    support = _plain("efit_support_dir", efit_support_dir)
+    support = _plain("efit_support_dir", EFIT_SUPPORT_DIR_DEFAULT if efit_support_dir is None else efit_support_dir)
     exe = _plain("efit_executable", efit_executable)
     if isinstance(setup, str) or any(isinstance(c, str) or not c for c in setup):
         raise ValueError("compose_kfile_generation: setup is a list of argument vectors (lists of words)")
@@ -238,12 +251,81 @@ def compose_kfile_generation(discharge, times, *, efit_tree, host, server, scrat
             "remote_dir": rdir, "kfiles": kf, "snap": posixpath.join(rdir, snap)}
 
 
+# The tree check, run on the login host with the user's Python and MDSplus before the pull.  argv: server,
+# discharge, tree names.  Opens each tree for the discharge once; reads and writes nothing.  Exit code 4 and one
+# line "TREE_MISSING <tree>: <error>" per tree that cannot be opened.
+_TREE_CHECK_EXIT = 4
+_REMOTE_TREE_CHECK = r'''import sys
+import MDSplus
+server, discharge, trees = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+conn = MDSplus.Connection(server)
+bad = []
+for tree in trees:
+    try:
+        conn.openTree(tree, discharge)
+    except Exception as e:
+        bad.append("TREE_MISSING %s: %s: %s" % (tree, type(e).__name__, str(e)[:200]))
+        continue
+    try:
+        conn.closeTree(tree, discharge)
+    except Exception:
+        pass
+if bad:
+    sys.stderr.write("\n".join(bad) + "\n")
+    sys.exit(4)
+print("TREE_CHECK_DONE", len(trees))
+'''
+
+
+class TreeNotFound(FetchError):
+    '''A tree named in :func:`fetch_kinetic` cannot be opened for the discharge (checked once per tree before the
+    pull; nothing was pulled or written).'''
+
+
+def compose_tree_check(discharge, trees, *, host, server, control_path=None, setup=(), python="python3",
+                       allow_new_login=False, timeout_s=300):
+    '''Commands that open each tree of ``trees`` for ``discharge`` once on the user's login host (the user's Python
+    and MDSplus, as the pull of :func:`.fetch.fetch_discharge`), preceded by the check of the user's connection
+    unless ``allow_new_login``; composed, never run here.  A tree that cannot be opened makes the command fail with
+    return code 4 and one line ``TREE_MISSING <tree>: <error>`` per such tree.  :class:`.fetch.FetchPlan`.'''
+    discharge = int(discharge)
+    trees = [sf._name(t, "tree") for t in trees]
+    if not trees:
+        raise ValueError("compose_tree_check: no tree")
+    remote, check = _ssh(host, control_path, allow_new_login)
+    server, python = _plain("server", server), _plain("python", python)
+    if isinstance(setup, str) or any(isinstance(c, str) or not c for c in setup):
+        raise ValueError("compose_tree_check: setup is a list of argument vectors (lists of words)")
+    parts = [shlex.join([_plain("setup word", w) for w in c]) for c in setup]
+    parts.append(shlex.join([python, "-c", _REMOTE_TREE_CHECK, server, str(discharge)] + trees))
+    steps = [("tree_check", remote(shlex.join(["bash", "-l", "-c", " && ".join(parts)])), int(timeout_s), None)]
+    if check is not None:
+        steps = [check] + steps
+    mode = "may open new connections (allow_new_login=True)" if allow_new_login else "existing connection only"
+    return FetchPlan(discharge=discharge, spec=[(t, "") for t in trees], steps=steps, result=None, remote_file=None,
+                     mode=mode)
+
+
+def _named_trees(efit_tree, beam_tree, more):
+    '''The tree names of a fetch_kinetic call, each once, in order'''
+    out = [efit_tree, beam_tree]
+    for k in ("profile_tree", "thomson_tree", "transport_tree"):
+        if more.get(k):
+            out.append(more[k])
+    out += [t for t, _ in (more.get("extra") or ()) if t]
+    seen = []
+    for t in out:
+        if t not in seen:
+            seen.append(t)
+    return seen
+
+
 # =====================================================================================================
 # The fetch
 # =====================================================================================================
 #: Options :func:`fetch_kinetic` sets itself (not passed through to :func:`.fetch.fetch_discharge`).
-_FETCH_SET = ("efit_tree", "mse", "equilibrium", "beam_tree", "kfiles", "kfile_source", "device", "times",
-              "refetch", "dry_run", "execute")
+_FETCH_SET = ("efit_tree", "mse", "equilibrium", "beam_tree", "profile_tree", "kfiles", "kfile_source", "device",
+              "times", "refetch", "dry_run", "execute")
 
 
 def device_for_discharge(omas_root, discharge, probe_n_avg=None):
@@ -290,18 +372,25 @@ def _has_device(path, discharge):
         return "device" in h5
 
 
-def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree, efit_tree=None, device=None,
-                  omas_root=None, kfiles=(), generate_kfile=True, efit_support_dir=None,
+def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, efit_tree=None, profile_tree=None,
+                  device=None, omas_root=None, kfiles=(), generate_kfile=True, efit_support_dir=None,
                   efit_setup=EFIT_SETUP_DEFAULT, efit_executable=EFIT_EXECUTABLE_DEFAULT, efit_grid=EFIT_GRID_DEFAULT,
                   mse_usecer=MSE_USECER_DEFAULT, mse_certree=MSE_CERTREE_DEFAULT, kfile_scratch_dir=None,
                   kfile_timeout_s=600, refetch=False, dry_run=False, execute=run_command, **more):
     '''Fetch everything a kinetic fit of one or more slices takes from the facility into the discharge file
     ``path`` (created when absent, added to when present; what it already holds is not fetched again).
 
+    Before anything is pulled, each tree the call names (the EFIT run, the beam tree, the profile-fit tree when
+    asked for, and any tree of ``more``) is opened once for the discharge on the login host
+    (:func:`compose_tree_check`); a tree that does not exist stops the fetch with one :class:`TreeNotFound` naming
+    the tree(s) and the discharge, before anything is pulled or written.  This check runs only when something is to
+    be pulled or generated.
+
     One call of :func:`.fetch.fetch_discharge` with the EFIT run's magnetics (with its averaging window ``TAVEM``
     and reference flux), MSE (``mse=True``) and g-file block (``equilibrium=True``), the beam nodes of
-    ``beam_tree``, the machine description and any further option in ``more`` (``extra=``, ``profile_tree=``, ...).
-    Then a k-file of the EFIT run at every slice time, by one of two routes:
+    ``beam_tree``, the profile fits of ``profile_tree`` only when it is given, the machine description and any
+    further option in ``more`` (``extra=``, ...).  Then a k-file of the EFIT run at every slice time, by one of two
+    routes:
 
     * ``kfiles=[absolute paths on the login host]``: copied (they take precedence: nothing is generated);
     * otherwise, with ``generate_kfile=True`` (default): generated on the login host from the run's own snap
@@ -319,14 +408,17 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree, efit_tr
     unless ``kfile_scratch_dir``)
     @param times Slice times [s]: checked against the fetched time bases, and the times of the generated k-files
     (required to generate)
-    @param beam_tree The beam tree (required)
+    @param beam_tree The beam tree (default ``KINETIC_DEFAULTS["beam_tree"]``)
     @param efit_tree EFIT tree (default ``KINETIC_DEFAULTS["efit_tree"]``)
+    @param profile_tree The facility's profile-fit tree: fetched only when given (for ``fit_kinetic_slice(...,
+    profile_source="profile_fits")``; no default)
     @param device Machine description (:class:`.device.Device` or the path of an ``mhdin.dat``), or ``omas_root``
     (the ``omas`` package directory: the public description of the discharge's period, :func:`device_for_discharge`);
     refused when neither is given and the file holds none
     @param kfiles Absolute paths of k-files on the login host (take precedence over the generation)
     @param generate_kfile Generate the k-files when ``kfiles`` is empty (default True)
-    @param efit_support_dir EFIT's machine support directory on the login host (``link_efit``); required to generate
+    @param efit_support_dir EFIT's machine support directory on the login host (``link_efit``; None: the facility
+    default)
     @param efit_setup, efit_executable, efit_grid EFIT's environment, executable and grid size on the login host
     (:data:`EFIT_SETUP_DEFAULT`, :data:`EFIT_EXECUTABLE_DEFAULT`, :data:`EFIT_GRID_DEFAULT`)
     @param mse_usecer, mse_certree EFIT's own MSE E_r switches in the generated k-files (default off,
@@ -347,7 +439,9 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree, efit_tr
     if bad:
         raise KineticOverrideRefused(f"fetch_kinetic sets {bad} itself; pass them by their own keyword")
     tree = sf._name(efit_tree or KINETIC_DEFAULTS["efit_tree"]["value"], "efit_tree")
-    sf._name(beam_tree, "beam_tree")
+    beam_tree = sf._name(beam_tree or KINETIC_DEFAULTS["beam_tree"]["value"], "beam_tree")
+    if profile_tree is not None:
+        more = dict(more, profile_tree=sf._name(profile_tree, "profile_tree"))
     kfiles = [str(k) for k in kfiles]
     dev_rec = None
     if device is None and omas_root is not None:
@@ -364,11 +458,6 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree, efit_tr
             if not times:
                 raise KineticInputMissing("k-file generation needs the slice times: pass times=[...] [s] (or "
                                           "kfiles=[...], the k-files' paths on the login host)")
-            if efit_support_dir is None:
-                raise KineticInputMissing(
-                    "k-file generation needs EFIT's machine support directory on the login host: pass "
-                    "efit_support_dir='<directory>' (EFIT's link_efit), or kfiles=[...] (the k-files' paths on the "
-                    "login host), or generate_kfile=False with ip_sigma / e_coil_sigma stated in the fit")
             all_ms = _whole_ms(times)
             have = {round(ts * 1e3) for ts in held.values() if np.isfinite(ts)}
             gen_ms = [ms for ms in all_ms if refetch or ms not in have]
@@ -376,16 +465,39 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree, efit_tr
             raise KineticInputMissing(
                 "no k-file: the fit's default uncertainty rules (ip_sigma='kfile', e_coil_sigma='kfile') take the "
                 "constants of a k-file of the discharge: pass kfiles=[...] (paths on the login host) or "
-                "generate_kfile=True with efit_support_dir=..., or use fetch_discharge directly")
-    report = fetch_discharge(discharge, path, connection, efit_tree=tree, mse=True, equilibrium=True,
-                             beam_tree=beam_tree, kfiles=kfiles, device=device, times=times, refetch=refetch,
-                             dry_run=dry_run, execute=execute, **more)
+                "generate_kfile=True, or use fetch_discharge directly")
+    fetch_kw = dict(efit_tree=tree, mse=True, equilibrium=True, beam_tree=beam_tree, kfiles=kfiles, device=device,
+                    times=times, refetch=refetch, execute=execute, **more)
+    kw = connection.compose_kwargs()
+    pending = fetch_discharge(discharge, path, connection, dry_run=True, **fetch_kw)["commands"]
+    check_cmds = []
+    if pending or gen_ms:
+        trees = _named_trees(tree, beam_tree, more)
+        tplan = compose_tree_check(discharge, trees, host=kw["host"], server=kw["server"],
+                                   control_path=kw["control_path"], setup=kw["setup"], python=kw["python"],
+                                   allow_new_login=kw["allow_new_login"])
+        check_cmds = [s[1] for s in tplan.steps]
+        if not dry_run:
+            try:
+                run_fetch(tplan, execute)
+            except FetchError as e:
+                if e.step != "tree_check" or e.returncode != _TREE_CHECK_EXIT:
+                    raise
+                missing = re.findall(r"TREE_MISSING (\S+):", str(e)) or ["(not named by the server)"]
+                raise TreeNotFound(
+                    f"tree{'s' if len(missing) > 1 else ''} {', '.join(missing)} cannot be opened for discharge "
+                    f"{discharge} on the data server: check the tree name and the discharge number (each named tree "
+                    f"was opened once before the pull; nothing was pulled or written) -- {e}",
+                    step=e.step, returncode=e.returncode) from None
+    report = fetch_discharge(discharge, path, connection, dry_run=dry_run, **fetch_kw)
+    report["commands"] = check_cmds + list(report["commands"])
+    if check_cmds:
+        report["tree_check"] = {"trees": trees, "status": "would check" if dry_run else "all opened"}
     if dev_rec is not None:
         report["device_from_omas"] = dev_rec
     report["kfile_route"] = "supplied" if kfiles else ("generated" if gen_ms else "in file")
     if not gen_ms:
         return report
-    kw = connection.compose_kwargs()
     local_dir = path + ".transfer"
     plans = compose_kfile_generation(
         discharge, [ms * 1e-3 for ms in gen_ms], efit_tree=tree, host=kw["host"], server=kw["server"],
@@ -512,6 +624,17 @@ ON_REFUSAL = ("raise", "record")
 WRITE_GFILE = ("converged", "always")
 #: The beam model's ion species: the main ion deuterium (A 2, Z 1) and the impurity carbon (A 12, Z 6).
 BEAM_MODEL_IONS = (("D", 2.0, 1.0), ("C", 12.0, 6.0))
+#: Where the kinetic profiles come from (``fit_kinetic_slice(profile_source=...)``): the IDA-lite file (default), or
+#: the profile fits held in the discharge file, only when named.
+PROFILE_SOURCES = ("ida_lite", "profile_fits")
+#: The profile fits' radial coordinate: normalized toroidal rho (OMAS d3d core-profiles mapping,
+#: ``grid.rho_tor_norm``); the profiles are placed on the fit's own surfaces by it.
+PROFILE_FIT_COORDINATE = "rho_tor_norm"
+#: The profile-fit nodes a kinetic fit reads, and the options of ``profile_fit_er`` (those of
+#: :func:`.profiles.er_from_profile_fits` the caller states; no defaults).
+_FIT_NODES = ("EDENSFIT", "ETEMPFIT", "ITEMPFIT", "ZDENSFIT")
+_FIT_ER_OPTIONS = ("rotation_sign", "poloidal_rotation", "units")
+_FIT_CANDIDATE = "profile_fit_impurity_density"
 #: The IDA-lite file's variables a kinetic fit reads.
 _IDA_NODES = ("EDENSFIT", "ETEMPFIT", "ITEMPFIT", "ZDENSFIT")
 _IDA_QUANTITIES = ("zeff", "q", "midplane_radius", "e_r", "dpsin_dr")
@@ -641,9 +764,10 @@ def _refuse_negative_ip(ki):
             "of its geometry (used by the MSE E_r correction) would have the wrong sign. Nothing was fitted.")
 
 
-def fit_kinetic_slice(discharge_file, t, *, mesh, ida_lite, beam_description, out_dir=None, setup_only=False,
-                      on_refusal="raise", write_gfile="converged", fit_settings=None, beam_tree=None,
-                      beam_time_axis=None, ida_lite_time_unit="ms", label=None, **overrides):
+def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description, ida_lite=None, profile_source="ida_lite",
+                      profile_tree=None, profile_fit_er=None, out_dir=None, setup_only=False, on_refusal="raise",
+                      write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
+                      label=None, **overrides):
     '''Kinetic reconstruction of the slice ``t`` of a discharge file, with the stated defaults
     :data:`.kinetic_defaults.KINETIC_DEFAULTS` (any of them replaced by a keyword of the same name).
 
@@ -662,9 +786,24 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, ida_lite, beam_description, ou
     @param discharge_file The discharge file, or a :class:`KineticCase` (its file; ``out_dir`` then defaults to the
     slice's directory)
     @param t Slice time [s] (a stored EFIT time)
+    With ``profile_source="profile_fits"`` (named by the caller; never chosen automatically) the kinetic profiles
+    are the discharge file's profile fits instead (module docstring, "Profile source"): n_e, T_e, T_i (the carbon
+    temperature) and the carbon density of ``profile_tree`` at ``t`` (:func:`.profiles.profiles_at`, linear in time,
+    ``KINETIC_DEFAULTS["profile_fit_max_gap_s"]`` and ``["profile_fit_time_axis"]``), interpolated linearly onto
+    normalized toroidal rho 0..1 and placed on the fit's own surfaces by it; Z_eff from the named candidate of the
+    carbon-density fit (Z = 6; the checked rule and its thresholds are not used); no midplane radius.  Known
+    differences from the IDA-lite route on the validation suite: the pedestal sits 0.03-0.04 further in in psi_N,
+    q95 is about 0.2 lower, and slices whose edge Z_eff from the carbon-density fit exceeds 6 are refused.
+
     @param mesh TokaMaker mesh file (required, no default: a mesh that resolves the pedestal)
-    @param ida_lite The discharge's IDA-lite profile file (required)
     @param beam_description The IMAS ``nbi`` description of the discharge's beam lines (HDF5, OMAS layout; required)
+    @param ida_lite The discharge's IDA-lite profile file (required with ``profile_source="ida_lite"``; with the
+    profile fits it supplies the MSE E_r and the T_i coverage points when given)
+    @param profile_source :data:`PROFILE_SOURCES`: ``"ida_lite"`` (default) or ``"profile_fits"`` (explicit only)
+    @param profile_tree The profile-fit tree of the discharge file (None: the only one); profile fits only
+    @param profile_fit_er Profile fits without an IDA-lite file only: the options of
+    :func:`.profiles.er_from_profile_fits` for the MSE E_r (``rotation_sign``, ``poloidal_rotation`` and optional
+    ``units``; stated, no defaults)
     @param out_dir Directory for ``record.json``, ``efit.geqdsk`` (the anchor) and ``fit.geqdsk`` (None: nothing is
     written, the anchor goes to a temporary directory)
     @param setup_only Stop before the first solve: return the assembled inputs (status ``"setup_only"``)
@@ -673,7 +812,6 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, ida_lite, beam_description, ou
     @param write_gfile ``"converged"`` (default): the fit's g-file only for a converged status; ``"always"``: also
     ``fit.<status>.geqdsk`` for any other status that has a fitted equilibrium
     @param fit_settings ``kinetic.fit.FitSettings`` (None: its defaults)
-    @param beam_tree Beam tree of the discharge file (None: the only one)
     @param beam_time_axis Unit of the beam power nodes' time dimension when the file states none (e.g. ``"ms"``)
     @param ida_lite_time_unit Unit of the IDA-lite file's time (the files state none; ``"ms"``)
     @param label Label of the fit (default ``"<discharge>@<ms>"``)
@@ -689,11 +827,42 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, ida_lite, beam_description, ou
             out_dir = discharge_file.slice_dir(t)
         discharge_file = discharge_file.discharge_file
     vals, fe_rec = resolve_settings(overrides)
+    if profile_source not in PROFILE_SOURCES:
+        raise KineticOverrideRefused(f"profile_source must be one of {PROFILE_SOURCES}, not {profile_source!r}")
     if not os.path.isfile(str(discharge_file)):
         raise KineticInputMissing(f"discharge file {discharge_file!r} not found: fetch it with fetch_kinetic")
-    for what, p in (("mesh", mesh), ("ida_lite", ida_lite), ("beam_description", beam_description)):
+    for what, p in (("mesh", mesh), ("beam_description", beam_description)):
         if p is None or not os.path.isfile(str(p)):
             raise KineticInputMissing(f"{what}: {p!r} is not a file: pass {what}=<path> (required, no default)")
+    if profile_source == "ida_lite":
+        if ida_lite is None or not os.path.isfile(str(ida_lite)):
+            raise KineticInputMissing(
+                f"ida_lite: {ida_lite!r} is not a file: pass ida_lite=<path> (required, no default), or name the "
+                "discharge file's profile fits with profile_source='profile_fits' (an explicit alternative, never "
+                "used automatically)")
+        bad = [k for k, v in (("profile_tree", profile_tree), ("profile_fit_er", profile_fit_er)) if v is not None]
+        if bad:
+            raise KineticOverrideRefused(f"{bad} apply only with profile_source='profile_fits'")
+    else:
+        if ida_lite is not None and not os.path.isfile(str(ida_lite)):
+            raise KineticInputMissing(f"ida_lite: {ida_lite!r} is not a file (with the profile fits it is optional: "
+                                      "it supplies the MSE E_r and the T_i coverage points)")
+        fixed = sorted({"zeff_source", "zeff_thresholds"} & set(overrides))
+        if fixed:
+            raise KineticOverrideRefused(f"{fixed}: with profile_source='profile_fits' Z_eff is the named candidate "
+                                         "of the carbon-density fit (the checked rule is not used)")
+        if ida_lite is not None and profile_fit_er is not None:
+            raise KineticOverrideRefused("profile_fit_er: the MSE E_r comes from the IDA-lite file when one is given")
+        if ida_lite is None:
+            if profile_fit_er is None:
+                raise KineticInputMissing(
+                    "profile_source='profile_fits' without an IDA-lite file: the MSE E_r then comes from the profile "
+                    "fits (er_from_profile_fits): state profile_fit_er={'rotation_sign': +1 or -1, "
+                    "'poloidal_rotation': ..., 'units': {...}} (no defaults), or pass ida_lite=<path> for the E_r and "
+                    "the T_i coverage points")
+            bad = sorted(set(profile_fit_er) - set(_FIT_ER_OPTIONS))
+            if bad:
+                raise KineticOverrideRefused(f"profile_fit_er: unknown options {bad} (known: {list(_FIT_ER_OPTIONS)})")
     if not setup_only and not os.environ.get("GFORTRAN_UNBUFFERED_PRECONNECTED"):
         raise SolverOutputBuffered("set GFORTRAN_UNBUFFERED_PRECONNECTED=y in the shell before Python starts (the "
                                    "fit record reads the vertical stability coil current and the residual history "
@@ -702,7 +871,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, ida_lite, beam_description, ou
     rec = {"front_end": dict(fe_rec, values=jsonable(vals), setup_only=bool(setup_only)),
            "discharge_file": dict(path=os.path.abspath(str(discharge_file)), sha256=_sha256(discharge_file)),
            "t_s": t, "mesh": dict(path=os.path.abspath(str(mesh)), sha256=_sha256(mesh)),
-           "ida_lite": dict(path=os.path.abspath(str(ida_lite)), sha256=_sha256(ida_lite)),
+           "profile_source": profile_source,
+           "ida_lite": None if ida_lite is None else dict(path=os.path.abspath(str(ida_lite)),
+                                                          sha256=_sha256(ida_lite)),
            "beam_description": dict(path=os.path.abspath(str(beam_description)), sha256=_sha256(beam_description))}
     paths = {}
     if out_dir is not None:
@@ -723,8 +894,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, ida_lite, beam_description, ou
             if out_dir is not None:
                 paths["anchor_gfile"] = gpath
             out = _run(discharge_file, t, mesh, ida_lite, beam_description, vals, rec, stage, gpath, setup_only,
-                       fit_settings, beam_tree, beam_time_axis, ida_lite_time_unit, label, out_dir, write_gfile,
-                       paths)
+                       fit_settings, beam_time_axis, ida_lite_time_unit, label, out_dir, write_gfile, paths,
+                       profile_source, profile_tree, profile_fit_er)
             return finish(**out)
     except ValueError as exc:
         rec["refusal"] = {"class": type(exc).__name__, "message": str(exc), "stage": stage[0]}
@@ -741,8 +912,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, ida_lite, beam_description, ou
         raise
 
 
-def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_settings, beam_tree, beam_time_axis,
-         ida_time_unit, label, out_dir, write_gfile, paths):
+def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_settings, beam_time_axis,
+         ida_time_unit, label, out_dir, write_gfile, paths, profile_source, profile_tree, profile_fit_er):
     from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
     from OpenFUSIONToolkit.TokaMaker.kinetic import zeff_sources
     from OpenFUSIONToolkit.TokaMaker.kinetic.forward import ForwardSettings
@@ -786,15 +957,30 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     rec["measurements"] = dict(time_window=wrec, flux_storage=srec, ip_weight_stored=ipw,
                                options={k: v for k, v in meas.items() if k != "mesh_coil_turns"})
     stage[0] = "profiles"
-    ida = pr.ida_lite_profiles(ida_lite, t, time_unit=ida_time_unit, max_offset_s=K["profile_max_offset_s"],
-                               nodes=_IDA_NODES, quantities=_IDA_QUANTITIES, raw_points=_IDA_RAW)
-    ilabel = f"IDA-lite file {os.path.basename(str(ida_lite))}"
-    er = pr.ida_lite_mse_er(ida, label=ilabel)
+    fits = profile_source == "profile_fits"
+    ida = ilabel = None
+    if ida_lite is not None:
+        ida = pr.ida_lite_profiles(ida_lite, t, time_unit=ida_time_unit, max_offset_s=K["profile_max_offset_s"],
+                                   nodes=_IDA_NODES, quantities=_IDA_QUANTITIES, raw_points=_IDA_RAW)
+        ilabel = f"IDA-lite file {os.path.basename(str(ida_lite))}"
+        er = pr.ida_lite_mse_er(ida, label=ilabel)
+    pf = None
+    if fits:
+        pf = pr.profiles_at(data, t, max_gap_s=K["profile_fit_max_gap_s"], nodes=_FIT_NODES,
+                            time_axis=tuple(K["profile_fit_time_axis"]), source=profile_tree)
+        flabel = f"profile fits of {pf['source']}"
     stage[0] = "measurements"
-    ki = kinetic_inputs(data, t, measurements=meas,
-                        mse_er=dict(max_dropped=K["mse_er_max_dropped"], er={k: er[k] for k in ("psi_n", "e_r",
-                                                                                                "dpsin_dr")},
-                                    er_source=er["source"]),
+    if ida is not None:
+        mse_er = dict(max_dropped=K["mse_er_max_dropped"], er={k: er[k] for k in ("psi_n", "e_r", "dpsin_dr")},
+                      er_source=er["source"])
+        er_from = er["source"]
+    else:
+        mse_er = dict(max_dropped=K["mse_er_max_dropped"], from_profile_fits=dict(
+            profile_fit_er, max_gap_s=K["profile_fit_max_gap_s"], z_imp=float(K["z_imp"]),
+            time_axis=tuple(K["profile_fit_time_axis"]), source=pf["source"], coordinate=PROFILE_FIT_COORDINATE))
+        er_from = (f"{flabel}: er_from_profile_fits (force balance of the carbon density, temperature and rotation "
+                   f"fits) with the caller's options {jsonable(dict(profile_fit_er))}")
+    ki = kinetic_inputs(data, t, measurements=meas, mse_er=mse_er,
                         equilibrium=dict(gfile=gpath, cocos=int(K["gfile_cocos"])))
     _refuse_negative_ip(ki)
     ms, eq = ki["measurements"], ki["equilibrium"]
@@ -812,37 +998,48 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     rec["mse_er_correction"] = ki["mse_er_correction"]
     stage[0] = "kinetics"
     x = np.linspace(0.0, 1.0, int(K["profile_grid_points"]))
-    cands, rule = pr.ida_lite_zeff_inputs(ida, x, slice_time=t, thresholds=K["zeff_thresholds"], label=ilabel)
-    raw_ti = (ida.get("raw_points") or {}).get("ITEMPFIT")
+    raw_ti = None if ida is None else (ida.get("raw_points") or {}).get("ITEMPFIT")
     tip = (dict(value=np.zeros(0), sigma=np.zeros(0), psi_N=np.zeros(0)) if raw_ti is None else
            {k: raw_ti[k] for k in ("value", "sigma", "psi_N")})
-    xm, rm, mlab = pr.ida_lite_midplane_radius(ida, label=ilabel)
-    v = ida["values"]
-    ne, te, ti = (pr.profile_on_grid(x, ida["x"], v[n], q) for n, q in (("EDENSFIT", "n_e"), ("ETEMPFIT", "T_e"),
-                                                                      ("ITEMPFIT", "T_C")))
+    tip_label = (f"{ilabel} raw T_C points (T_i = T_C)" if ida is not None else
+                 "none: no IDA-lite file, and the discharge file holds no raw T_i points")
+    if not fits:
+        cands, rule = pr.ida_lite_zeff_inputs(ida, x, slice_time=t, thresholds=K["zeff_thresholds"], label=ilabel)
+        zsrc, coord = K["zeff_source"], "psi_n"
+        midplane = pr.ida_lite_midplane_radius(ida, label=ilabel)
+        v = ida["values"]
+        ne, te, ti = (pr.profile_on_grid(x, ida["x"], v[n], q) for n, q in (("EDENSFIT", "n_e"),
+                                                                          ("ETEMPFIT", "T_e"), ("ITEMPFIT", "T_C")))
+        plabel, prov = ilabel, dict(ne=f"{ilabel} n_e", te=f"{ilabel} T_e", ti=f"{ilabel} T_12C6 (T_i = T_C)")
+    else:
+        v = pf["values"]
+        ne, te, ti, nz = (pr.profile_on_grid(x, pf["x"], v[n], f"{flabel} {n}") for n in _FIT_NODES)
+        cands = {_FIT_CANDIDATE: dict(kind="impurity_density", value=nz,
+                                      provenance=f"profile fit ZDENSFIT of {pf['source']}")}
+        rule, zsrc, coord, midplane = None, _FIT_CANDIDATE, PROFILE_FIT_COORDINATE, None
+        plabel = flabel
+        prov = dict(ne=f"{flabel} EDENSFIT", te=f"{flabel} ETEMPFIT", ti=f"{flabel} ITEMPFIT (T_i = T_C)")
 
     def assemble(n_fast, n_fast_source):
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always", zeff_sources.ZeffSourceWarning)
             warnings.simplefilter("always", TiCoverageWarning)
             kin = assemble_kinetic_inputs(
-                x, ne, te, ti, zeff_candidates=cands, zeff_source=K["zeff_source"], zeff_rule=rule,
-                z_imp=float(K["z_imp"]), coordinate="psi_n", n_fast=n_fast, n_fast_source=n_fast_source,
-                source=f"{ilabel} at t = {t} s", provenance=dict(ne=f"{ilabel} n_e", te=f"{ilabel} T_e",
-                                                                 ti=f"{ilabel} T_12C6 (T_i = T_C)"),
-                ti_coverage=dict(points=dict(tip, label=f"{ilabel} raw T_C points (T_i = T_C)"),
-                                 core_psi_n_max=K["ti_core_psi_n_max"]),
-                midplane_radius=(xm, rm, mlab))
+                x, ne, te, ti, zeff_candidates=cands, zeff_source=zsrc, zeff_rule=rule,
+                z_imp=float(K["z_imp"]), coordinate=coord, n_fast=n_fast, n_fast_source=n_fast_source,
+                source=f"{plabel} at t = {t} s", provenance=prov,
+                ti_coverage=dict(points=dict(tip, label=tip_label), core_psi_n_max=K["ti_core_psi_n_max"]),
+                midplane_radius=midplane)
         return kin, [str(m.message)[:400] for m in w]
     kin0, w0 = assemble("none", "none (first pass, for the beam deposition)")
     stage[0] = "beams"
     psi_tab, rho_tab = geo.psi_rho_tables()
-    d = kin0.profiles_at(psi_n=geo.psi_n_of_rho(G.rho))
+    d = kin0.profiles_at(rho=G.rho) if fits else kin0.profiles_at(psi_n=geo.psi_n_of_rho(G.rho))
     ions = [IonSpecies(n, a, z, d[k]) for (n, a, z), k in zip(BEAM_MODEL_IONS, ("ni", "nimp"))]
     ip_sign = ms.meta["discharge_orientation"]["ip_sign"]
     beams, brec = pr.beams_from_nbi_ids(ods, data, t, ip_sign=ip_sign, time_window=K["beam_window_s"],
                                         min_power_w=K["beam_min_power_w"], on_fraction=K["beam_on_fraction"],
-                                        source=beam_tree, time_axis=beam_time_axis)
+                                        source=K["beam_tree"], time_axis=beam_time_axis)
     if not beams:
         raise KineticInputMissing(f"no beam injects at t = {t} s (power above {K['beam_min_power_w']} W in the "
                                   "window): this front end models the fast ions with the beam model only")
@@ -856,20 +1053,41 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                       time_window=K["beam_window_s"], field=FluxSurfaceField(*geo.field_surfaces(), geo.b_of_rz))
     src = to_source_profiles(s, acknowledge="DIII-D kinetic front end: the beam model's driven current (flagged "
                                             "not validated by the model), used as the slice's driven current")
-    nf, nfs = fast_ion_density(s, x, coordinate="psi_n", psi_n_table=psi_tab, rho_table=rho_tab)
+    if fits:
+        nf, nfs = fast_ion_density(s, x, coordinate=PROFILE_FIT_COORDINATE)
+    else:
+        nf, nfs = fast_ion_density(s, x, coordinate="psi_n", psi_n_table=psi_tab, rho_table=rho_tab)
     stage[0] = "kinetics"
     kin, w1 = assemble(nf, "sources module beam model (fast_ion_density): " + nfs)
     rec["beams"] = dict(beams=brec, optics=orec, settings=model.settings(), not_validated=dict(s.not_validated),
                         ions=[list(i) for i in BEAM_MODEL_IONS])
-    rec["kinetics"] = dict(ida_lite={k: ida.get(k) for k in ("sha256", "coverage", "units", "slice_window",
-                                                             "time_index")},
+    sources_of = dict(
+        profiles=plabel + (" (normalized toroidal rho, placed on the fit's own surfaces)" if fits else
+                           " (psi_N)"),
+        mse_er=er_from, ti_coverage_points=tip_label,
+        zeff=(f"the named candidate {_FIT_CANDIDATE!r} (carbon-density fit ZDENSFIT of {pf['source']}, Z = 6); the "
+              "checked rule is not used" if fits else f"the checked rule on the {ilabel} candidates"),
+        midplane_radius="not supplied" if fits else f"{ilabel}")
+    rec["kinetics"] = dict(profile_source=profile_source,
+                           ida_lite=None if ida is None else {k: ida.get(k) for k in (
+                               "sha256", "coverage", "units", "slice_window", "time_index")},
+                           profile_fits=None if pf is None else dict(
+                               source=pf["source"], units=pf["units"], coverage=pf["coverage"],
+                               stored_grid=dict(n=int(np.size(pf["x"])), min=float(np.min(pf["x"])),
+                                                max=float(np.max(pf["x"]))),
+                               coordinate=PROFILE_FIT_COORDINATE, max_gap_s=K["profile_fit_max_gap_s"],
+                               time_axis=list(K["profile_fit_time_axis"]),
+                               grid=f"normalized toroidal rho 0..1, {x.size} points (linear interpolation)"),
+                           sources_of=sources_of,
                            zeff_source=kin.record.get("zeff_source"), zeff_rule=kin.record.get("zeff_rule"),
                            ti_coverage=kin.record.get("ti_coverage"), warnings_pass0=w0, warnings=w1,
-                           coordinate=kin.coordinate, candidates=kin.record.get("candidates"))
+                           coordinate=kin.coordinate, candidates=kin.record.get("candidates"),
+                           midplane_radius=kin.record.get("midplane_radius"))
     stage[0] = "starting_state"
     xj, jj = eq["jphi"]
     rx = geo.rho_of_psi_n(xj)
-    pg = np.asarray(kin.thermal_pressure_at(psi_n=xj), float) + np.asarray(src.p_fast_at(xj, rho=rx), float)
+    pth = kin.thermal_pressure_at(rho=rx) if fits else kin.thermal_pressure_at(psi_n=xj)
+    pg = np.asarray(pth, float) + np.asarray(src.p_fast_at(xj, rho=rx), float)
     rec["starting_state"] = dict(psi=eq["start_rule"], jphi="the g-file geometry's <j_phi>", jphi_axis=float(jj[0]),
                                  pressure_rule="kinetic thermal + fast-ion pressure of the inputs", p_axis=float(pg[0]))
     r0 = K["r0_rule"]
