@@ -169,6 +169,11 @@ def test_neutral_beams_from_the_beam_nodes(tmp_path, device):
     b = beams[0]
     assert (b.name, b.power, b.energy, b.A, b.direction) == ("30L", pytest.approx(4.0e6), 8.0e4, 2.0, -1)
     assert rec["beams"]["30L"]["n_samples"] == 3
+    # the window is tested in the stored unit (ms): around 2500 ms both edge samples (2490, 2510 ms) are kept, which
+    # the same test on the axis converted to s would not do (2490 ms falls outside by round-off)
+    edge = d3d.neutral_beams(path, 2.5, time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)[1]["beams"]["30L"]
+    assert edge["n_samples"] == 5 and edge["power_mean_w"] == 3.0e6
+    assert edge["window_stored_unit"] == {"unit": "ms", "t": 2500.0, "half_width": 10.0}
     assert rec["beams"]["30R"]["used"] is False and "min_power_w" in rec["beams"]["30R"]["reason"]
     assert d3d.neutral_beams(path, 2.51, time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=-1)[0][0] \
         .direction == 1

@@ -241,6 +241,10 @@ def test_beams_from_an_nbi_description(tmp_path, device):
     assert rec["sources"]["30R"]["used"] is False and rec["sources"]["30L"]["n_samples"] == 3
     assert rec["description"]["provenance"]["code/name"] == "synthetic beam module"
     assert rec["P_total_W"] == pytest.approx(7e6)
+    # the window is tested in the stored unit (ms): around 2500 ms both edge samples (2490, 2510 ms) are kept
+    edge = d3d.beams_from_nbi_ids(ids, path, 2.5, **opts)[1]["sources"]["30L"]
+    assert edge["n_samples"] == 5 and edge["power_mean_w"] == 3.0e6
+    assert edge["window_stored_unit"] == {"unit": "ms", "t": 2500.0, "half_width": 10.0}
     assert d3d.beams_from_nbi_ids(ids, path, 2.51, **dict(opts, ip_sign=1))[0][0].direction == 1
     optics, orec = d3d.beam_optics_from_nbi_ids(ids, beams)
     assert set(optics) == set(by) and optics["30L"].width_h == 0.12 and len(optics["30L"].apertures) == 1

@@ -178,6 +178,22 @@ def _beam_power_node(name, fields):
     return None, None
 
 
+def _beam_window(node, t, time_window, label):
+    '''``(mask, record)``: the samples of a beam node within ``|time - t| <= time_window / 2``, tested in the unit
+    the node's time dimension is stored in (that dimension is not converted; ``t`` and the half-window [s] are
+    expressed in its unit).  Both edge samples are kept; no allowance is added.'''
+    found = [(ax, str(node.get(f"dim{ax}_units", "")).strip().lower()) for ax in (0, 1) if f"dim{ax}" in node]
+    times = [(ax, u) for ax, u in found if u in sf.TIME_UNITS]
+    if len(times) != 1:
+        raise ValueError(f"{label}: " + ("no dimension with a time unit" if not times else
+                                         "two dimensions with time units") + f" (dimension units "
+                         f"{[u for _, u in found]})")
+    ax, u = times[0]
+    ts = np.asarray(node[f"dim{ax}"], float).ravel()
+    tu, hu = float(t) / sf.TIME_UNITS[u], 0.5 * float(time_window) / sf.TIME_UNITS[u]
+    return np.abs(ts - tu) <= hu, {"unit": u, "t": tu, "half_width": hu}
+
+
 def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units=None, source=None, time_axis=None):
     '''The beams injecting around ``t`` [s] as ``TokaMaker.sources.NeutralBeam`` objects, from the beam nodes of the
     discharge file and the caller's beam geometry.
@@ -191,7 +207,9 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
     @param time_window Full window [s]: the injected power is the mean of the power samples within
     ``|time - t| <= time_window / 2``, the full energy the mean ``VBEAM`` [V -> eV for singly charged ions] over the
     samples of that window where the power exceeds ``min_power_w`` (or the stored value when ``VBEAM`` has no time
-    axis; or ``NBVAC_SCALAR`` as above)
+    axis; or ``NBVAC_SCALAR`` as above).  The window is tested in the unit each node's time dimension is stored in
+    (``t`` and the half-window expressed in that unit, the stored axis not converted); a sample exactly on either
+    edge is kept
     @param geometry ``{beam name: {"tangency_radius", "source_r", "source_z" [m], "vertical_angle" [rad],
     "direction_phi" (+1: injection along +phi of the right-handed (R, phi, Z) frame, -1 along -phi), and
     "current_fractions" or "power_fractions" (three, summing to 1)}}``: the beam lines' data (not in the beam
@@ -244,13 +262,13 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
                              + ("" if time_axis else "; state its unit with time_axis='ms' (or 's') when the file "
                                                      "stores none"))
         fp, prec = unit_factor(node.get("units", ""), POWER_UNITS, units.get("PINJ"), f"beam {name} PINJ")
-        sel = np.abs(tb - t) <= 0.5 * time_window
+        sel, wrec = _beam_window(node, t, time_window, f"beam {name} PINJ")
         if not np.any(sel):
             raise ValueError(f"beam {name}: no power sample within {time_window} s around {t} s")
         p = p * fp
         power = float(np.mean(p[sel]))
         r = {"power_mean_w": power, "n_samples": int(sel.sum()), "power_units": prec, "time_base": how,
-             "power_node": pnode, "time_axis": ptrec or "as stored"}
+             "power_node": pnode, "time_axis": ptrec or "as stored", "window_stored_unit": wrec}
         if power <= min_power_w:
             rec["beams"][name] = dict(r, used=False, reason=f"mean power {power:.4g} W <= min_power_w")
             continue
@@ -268,7 +286,7 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
                 vt, vhow = sf.time_base(vb, data)
                 if vt is None or vt.size != v.size:
                     raise ValueError(f"beam {name}: VBEAM has no usable time base ({vhow})")
-                on = (np.abs(vt - t) <= 0.5 * time_window) & (np.interp(vt, tb, p) > min_power_w)
+                on = _beam_window(vb, t, time_window, f"beam {name} VBEAM")[0] & (np.interp(vt, tb, p) > min_power_w)
                 if not np.any(on):
                     raise ValueError(f"beam {name}: no VBEAM sample within the window while the beam injects")
                 energy, erule = float(np.mean(v[on])), f"VBEAM: mean of {int(on.sum())} samples while injecting"
@@ -353,16 +371,18 @@ def beams_from_nbi_ids(path, data, t, *, ip_sign, time_window, min_power_w, on_f
     source with none is refused.  The source's power is split over its groups by the ratio of the groups' mean
     ``power_launched`` within the window.  When no group of the source holds power within the window the split is
     refused (:class:`BeamSplitOutsideWindow`): power from outside the window is never used.  A group with no power
-    within the window gets no beam (recorded).  Per group: full energy [eV] and current fractions are the medians of
-    ``energy`` and ``beam_current_fraction`` over the window's samples where the group's ``power_launched`` exceeds
-    ``on_fraction`` times its largest value in the window (fractions normalized to sum 1); species ``a``, ``z_n``;
-    tangency radius, source position and vertical angle of ``beamlets_group[0]``.
+    within the window gets no beam (named in the source's ``groups_without_power``).  Per group: full energy [eV]
+    and current fractions are the medians of ``energy`` and ``beam_current_fraction`` over the window's samples
+    where the group's ``power_launched`` exceeds ``on_fraction`` times its largest value in the window (fractions
+    normalized to sum 1); species ``a``, ``z_n``; tangency radius, source position and vertical angle of
+    ``beamlets_group[0]``.
 
     @param ip_sign Sign of the plasma current along +phi.  Sign-dependent: a beam's ``direction`` (+1 co-Ip) is
     ``sign(beamlets_group.direction x ip_sign)``, the IMAS direction being +1 for injection counter-clockwise seen
     from above (+phi of the right-handed (R, phi, Z) frame); the toroidal field direction does not enter
-    @param time_window Full window [s] (stated, no default).  The power samples are tested in seconds (the stored
-    time axis converted); a sample exactly on the window's edge in the stored unit may fall either side by round-off
+    @param time_window Full window [s] (stated, no default).  The power samples are tested in the unit their time
+    dimension is stored in (``t`` and the half-window expressed in that unit, the stored axis not converted); a
+    sample exactly on either edge is kept
     @param min_power_w A source whose mean power does not exceed this [W] is off (stated, no default)
     @param on_fraction Fraction of a group's largest in-window power above which its samples give the energy and
     fractions (stated, no default)
@@ -411,13 +431,14 @@ def beams_from_nbi_ids(path, data, t, *, ip_sign, time_window, min_power_w, on_f
             raise ValueError(f"beam {src}: power node {pnode['node']} has no usable time base ({how})"
                              + ("" if time_axis else "; state its unit with time_axis='ms' (or 's')"))
         fp, prec = unit_factor(node.get("units", ""), POWER_UNITS, units.get("PINJ"), f"beam {src} PINJ")
-        sel = np.abs(tb - t) <= 0.5 * time_window
+        sel, wrec = _beam_window(node, t, time_window, f"beam {src} PINJ")
         if not np.any(sel):
             raise ValueError(f"beam {src}: no power sample within {time_window} s around {t} s")
         pm = float(np.mean((p * fp)[sel]))
         grp = [u for u in groups if u["name"] == src or u["name"].startswith(src + "_")]
         r = {"power_mean_w": pm, "n_samples": int(sel.sum()), "power_node": pnode, "power_units": prec,
-             "time_base": how, "time_axis": ptrec or "as stored", "groups": [u["name"] for u in grp]}
+             "time_base": how, "time_axis": ptrec or "as stored", "window_stored_unit": wrec,
+             "groups": [u["name"] for u in grp]}
         rec["sources"][src] = r
         if pm <= min_power_w:
             r.update(used=False, reason=f"mean power {pm:.4g} W <= min_power_w")
