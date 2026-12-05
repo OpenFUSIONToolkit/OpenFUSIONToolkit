@@ -2862,7 +2862,7 @@ class TokaMaker():
             if self.reg[i] not in [1, 3]:
                 jphi_plot[i] = 0
                 continue # Ignore all regions except plasma and vacuum
-            rz1 = numpy.mean(self.r[self.lc[i]][:2], axis=0)
+            rz1 = numpy.mean(self.r[self.lc[i]], axis=0)
             if window is not None and (rz1[0] < window[0] or rz1[0] > window[1] or rz1[1] < window[2] or rz1[1] > window[3]):
                 jphi_plot[i] = 0
                 continue
