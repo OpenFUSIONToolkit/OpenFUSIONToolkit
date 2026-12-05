@@ -67,6 +67,22 @@ new meshes, see \ref doc_gs_main_mesh_ex.
 \section doc_gs_main_conv Conventions
  - \subpage doc_tokamaker_current_conventions
 
+\section doc_gs_main_geqdsk gEQDSK files and COCOS
+TokaMaker writes gEQDSK files natively in COCOS 7 (O. Sauter and S. Yu. Medvedev, Comput. Phys. Commun. **184**, 293 (2013)):
+\f$ \psi \f$ per radian, decreasing outward for \f$ I_p > 0 \f$, with \f$ \phi \f$ counter-clockwise seen from above. The solver
+requires \f$ I_p > 0 \f$. All COCOS rules for g-files are in the \ref OpenFUSIONToolkit.TokaMaker.cocos "TokaMaker.cocos" module.
+
+ * Writing: \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.save_eqdsk "save_eqdsk()" writes COCOS 7 by default, unchanged from
+   earlier versions. `cocos=k` (1-8 or 11-18) converts the native file to COCOS k in Python, and `ip_sign=-1` writes the mirror
+   state with the plasma current reversed. `keep="lab"` keeps the physical directions of \f$ I_p \f$ and \f$ B_0 \f$ when
+   \f$ \phi \f$ changes direction; `keep="numeric_signs"` keeps their numerical signs. With the default `keep`, `cocos=2` gives the
+   same file as before (\f$ \psi \f$, \f$ P' \f$ and \f$ FF' \f$ negated; \f$ F \f$, \f$ B_0 \f$, \f$ I_p \f$ and \f$ q \f$ kept).
+ * Reading: \ref OpenFUSIONToolkit.TokaMaker.eqdsk.read_geqdsk "read_geqdsk()" takes the file's COCOS index (default 1), or
+   `cocos="identify"` with `odd_phi` and `psi_per_radian`, which cannot be read from a file. A stated index that the file's signs
+   contradict is used as given, with a warning.
+ * Converting raw g-file data: `cocos.convert_geqdsk()`, `cocos.reverse_ip()`, `cocos.reverse_bt()`; identifying and checking:
+   `cocos.identify_cocos()`, `cocos.check_cocos()`.
+
 \section doc_gs_main_mesh Building meshes using gs_Domain
 TokaMaker includes built-in meshing functionality through the \ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain "gs_Domain" class,
 which leverages the [triangle](https://pypi.org/project/triangle/) python package to generated unstructured triangular grids.

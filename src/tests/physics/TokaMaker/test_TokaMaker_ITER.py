@@ -158,6 +158,23 @@ def test_ITER_eq(order,helicity):
     results = mp_run(run_ITER_case,(1.0,(order,),'',helicity))
     assert validate_dict(results,eq_dict)
     assert validate_eqdsk('tokamaker.eqdsk','ITER_test.eqdsk',helicity)
+    # The native file is COCOS 7. Read in that convention, and after conversion to indices that differ from it
+    # in each sign of Table I of Sauter and Medvedev (2013) and in the 2 pi factor, the q column has the sign
+    # sigma_rhotp*sign(Ip*B0), the traced q has the sign of the q column and the enclosed current has the sign
+    # of Ip; converting back to COCOS 7 restores the native data exactly where only signs change
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import read_geqdsk
+    eq7 = read_geqdsk(os.path.join(test_dir,'tokamaker.eqdsk'),cocos=7)
+    sigma_rhotp = {7: 1, 1: 1, 2: 1, 3: -1, 8: 1, 17: 1} # Table I
+    for cocos in (7,1,2,3,8,17):
+        eq = eq7 if cocos == 7 else eq7.cocosify(cocos,copy=True)
+        assert np.all(np.sign(eq._raw['QPSI']) == sigma_rhotp[cocos]
+                      *np.sign(eq._raw['CURRENT']*eq._raw['BCENTR'])), cocos
+        assert np.all(np.sign(eq.q_profile[1:-1]) == np.sign(eq._raw['QPSI'][0])), cocos
+        assert np.sign(eq.averages['ip'][-1]) == np.sign(eq._raw['CURRENT']), cocos
+        if cocos < 10:
+            eq_rt = eq.cocosify(7,copy=True)
+            for key in ('SIMAG','SIBRY','PSIRZ','PPRIME','FFPRIM','FPOL','BCENTR','CURRENT','QPSI'):
+                assert np.array_equal(eq_rt._raw[key],eq7._raw[key]), (cocos,key)
     assert validate_ifile('tokamaker.ifile','ITER_test.ifile',helicity)
     # Optional records are written only on request and leave the others unchanged
     ifile = read_ifile(os.path.join(test_dir,'tokamaker.ifile'))
