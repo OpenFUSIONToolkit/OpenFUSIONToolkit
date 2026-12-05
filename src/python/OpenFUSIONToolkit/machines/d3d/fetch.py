@@ -18,7 +18,7 @@ and the choice of what to fetch, and writes everything fetched into one HDF5 fil
 | ``kfiles`` | ``kfiles=[remote paths]`` | none | k-files copied from the login host |
 | ``thomson`` | ``thomson_tree=`` | off | :data:`THOMSON_QUANTITIES` per system of ``thomson_systems`` |
 | ``profiles`` | ``profile_tree=`` | off | :data:`PROFILE_FIT_NODES` |
-| ``beams`` | ``beam_tree=`` | off | power, time, voltage and gas per beam of :data:`BEAM_NAMES` |
+| ``beams`` | ``beam_tree=`` | off | :data:`BEAM_FIELDS` per beam of :data:`BEAM_NAMES` (power by tag and by path, time, voltage, scalar voltage, gas) |
 | ``transport_code`` | ``transport_tree=`` | off | :data:`TRANSPORT_CODE_POINTS` |
 | ``extra`` | ``extra=[(tree, expression)]`` | none | as given |
 
@@ -93,8 +93,13 @@ MSE_OPTIONAL_NODES = tuple(n for n in EFIT_GROUP_NODES["mse"] if n not in MSE_NO
 THOMSON_QUANTITIES = ("DENSITY", "DENSITY_E", "TEMP", "TEMP_E", "TIME", "R", "Z")
 #: Profile-fit nodes of a profile-fit tree (tree name an argument); OMAS ``d3d.py`` core-profiles mapping.
 PROFILE_FIT_NODES = ("EDENSFIT", "ETEMPFIT", "ITEMPFIT", "ZDENSFIT", "TROTFIT")
-#: Neutral-beam names and per-beam node fields; OMAS ``d3d.py``, ``nbi_active_hardware``.
+#: Neutral-beam names; OMAS ``d3d.py``, ``nbi_active_hardware``.  Per beam ``b`` the ``beams`` item asks for
+#: :data:`BEAM_FIELDS`: the injected power by its tag ``PINJ_<b>`` (``PINJ``) and by the source's node path
+#: (``PINJ_PATH``; older trees do not hold it there), ``TINJ``, the time-dependent voltage ``VBEAM``, the source's
+#: stored scalar voltage ``NBVAC_SCALAR`` (used by :func:`.profiles.neutral_beams` only when ``VBEAM`` holds no data)
+#: and the gas ``GAS``.
 BEAM_NAMES = ("30L", "30R", "15L", "15R", "21L", "21R", "33L", "33R")
+BEAM_FIELDS = ("PINJ", "PINJ_PATH", "TINJ", "VBEAM", "NBVAC_SCALAR", "GAS")
 #: Stored transport-code point names used by :func:`.fit_inputs.transport_code_sources` (tree name an argument).
 TRANSPORT_CODE_POINTS = ("EQU:PRESS_BEAM", "HCD:J_CD", "NBI:J_NBCD", "EQU:RMAJ0")
 
@@ -154,10 +159,12 @@ def request_nodes(*, efit_tree, mse=False, equilibrium=False, thomson_tree=None,
                            for n in PROFILE_FIT_NODES]
     if beam_tree:
         bt = sf._name(beam_tree, "beam_tree")
-        out["beams"] = [Node("beams", f"beams/{bt}/{b}/{f}", bt, f"\\{bt}::TOP.NB{b}.{f}_{b}", False)
-                        for b in BEAM_NAMES for f in ("PINJ", "TINJ")]
-        out["beams"] += [Node("beams", f"beams/{bt}/{b}/{f}", bt, f"\\{bt}::TOP.NB{b}.{f}", False)
-                         for b in BEAM_NAMES for f in ("VBEAM", "GAS")]
+        out["beams"] = []
+        for b in BEAM_NAMES:
+            exprs = {"PINJ": f"\\{bt}::PINJ_{b}", "PINJ_PATH": f"\\{bt}::TOP.NB{b}.PINJ_{b}",
+                     "TINJ": f"\\{bt}::TOP.NB{b}.TINJ_{b}", "VBEAM": f"\\{bt}::TOP.NB{b}.VBEAM",
+                     "NBVAC_SCALAR": f"\\{bt}::TOP.NB{b}:NBVAC_SCALAR", "GAS": f"\\{bt}::TOP.NB{b}.GAS"}
+            out["beams"] += [Node("beams", f"beams/{bt}/{b}/{f}", bt, exprs[f], False) for f in BEAM_FIELDS]
     if transport_tree:
         ct = sf._name(transport_tree, "transport_tree")
         out["transport_code"] = [Node("transport_code", f"transport_code/{ct}/{p}", ct, f"\\{ct}::TOP.{p}", False)

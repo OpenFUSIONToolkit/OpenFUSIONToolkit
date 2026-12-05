@@ -372,3 +372,78 @@ def test_kinetic_inputs_in_one_call(tmp_path, device):
         d3d.kinetic_inputs(path, 2.5, measurements=MEAS, equilibrium=dict(gfile=str(tmp_path / "g2.eqdsk")))
     ms = ki["measurements"]
     assert ms.groups["pf_current"].meta["coil_turns"]["differ"] == {} and ms.meta["F0"] == ki["F0"]
+
+
+# ------------------------------------------------------------------------------------------------ beam power and voltage
+TAG30L = "\\NB::PINJ_30L"
+PATH30L = "\\NB::TOP.NB30L.PINJ_30L"          # served by the fake host: 1 .. 5 MW at 2490 .. 2510 ms
+
+
+def _beam_file(tmp_path, device, name, nodes, drop=()):
+    path = str(tmp_path / name)
+    d3d.fetch_discharge(5, path, sfile.conn(tmp_path), efit_tree=TREE, device=device, beam_tree="NB",
+                        execute=sfile.host(nodes=nodes, drop=drop))
+    return path
+
+
+def test_beam_power_by_tag_or_node_path(tmp_path, device):
+    '''Power by the tag when it holds data, by the node path otherwise; both identical: tag, recorded; both holding
+    different data: refused.  The mean is 4 MW in every accepted case (samples 3, 4, 5 MW within 10 ms of 2510 ms).'''
+    opts = dict(time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
+    served = sfile.optional_server()[PATH30L]
+    both = _beam_file(tmp_path, device, "both.h5", dict(BEAM, **{TAG30L: dict(served)}))
+    b, rec = d3d.neutral_beams(both, 2.51, **opts)
+    assert b[0].power == pytest.approx(4.0e6) and rec["beams"]["30L"]["power_node"]["rule"] == \
+        "tag; node path identical"
+    tag_only = _beam_file(tmp_path, device, "tag.h5", dict(BEAM, **{TAG30L: dict(served)}), drop=[PATH30L])
+    b, rec = d3d.neutral_beams(tag_only, 2.51, **opts)
+    assert b[0].power == pytest.approx(4.0e6) and rec["beams"]["30L"]["power_node"] == {
+        "node": "PINJ", "expression": TAG30L, "rule": "tag"}
+    path_only = _beam_file(tmp_path, device, "path.h5", BEAM)
+    b, rec = d3d.neutral_beams(path_only, 2.51, **opts)
+    assert b[0].power == pytest.approx(4.0e6) and rec["beams"]["30L"]["power_node"]["node"] == "PINJ_PATH"
+    assert rec["beams"]["30L"]["power_node"]["rule"].startswith("node path (the tag gave no data")
+    differ = _beam_file(tmp_path, device, "differ.h5", dict(BEAM, **{TAG30L: dict(served, data=2 * served["data"])}))
+    with pytest.raises(ValueError, match="by tag .* and by node path .* differ; refused"):
+        d3d.neutral_beams(differ, 2.51, **opts)
+    none = _beam_file(tmp_path, device, "none.h5", BEAM, drop=[PATH30L])
+    _, rec = d3d.neutral_beams(none, 2.51, **opts)
+    assert rec["beams"]["30L"] == {"used": False, "reason": "no power node with data in the file (PINJ by tag or "
+                                                            "PINJ_PATH)"}
+
+
+def test_beam_scalar_voltage_when_vbeam_has_no_data(tmp_path, device):
+    '''Without VBEAM (not stored, or stored empty) the full energy is the source's scalar NBVAC_SCALAR: 80.8 kV ->
+    8.08e4 eV, recorded; VBEAM with data keeps precedence; neither: refused.'''
+    opts = dict(time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
+    scalar = {"\\NB::TOP.NB30L:NBVAC_SCALAR": {"data": np.array(80.8e3), "units": "V"}}
+    no_vb = {k: v for k, v in BEAM.items() if not k.endswith("VBEAM")}
+    p1 = _beam_file(tmp_path, device, "s1.h5", dict(no_vb, **scalar))
+    b, rec = d3d.neutral_beams(p1, 2.51, **opts)
+    assert b[0].energy == pytest.approx(8.08e4, rel=1e-15)
+    assert rec["beams"]["30L"]["energy_rule"].startswith("NBVAC_SCALAR: stored scalar voltage (VBEAM ")
+    p2 = _beam_file(tmp_path, device, "s2.h5", dict(BEAM, **{"\\NB::TOP.NB30L.VBEAM": {"data": np.array([]),
+                                                                                       "units": "V"}}, **scalar))
+    b, rec = d3d.neutral_beams(p2, 2.51, **opts)
+    assert b[0].energy == pytest.approx(8.08e4, rel=1e-15) and "NBVAC_SCALAR" in rec["beams"]["30L"]["energy_rule"]
+    p3 = _beam_file(tmp_path, device, "s3.h5", dict(BEAM, **scalar))
+    b, rec = d3d.neutral_beams(p3, 2.51, **opts)
+    assert b[0].energy == 8.0e4 and rec["beams"]["30L"]["energy_rule"] == "VBEAM: stored value"
+    p4 = _beam_file(tmp_path, device, "s4.h5", no_vb)
+    with pytest.raises(ValueError, match="neither VBEAM nor NBVAC_SCALAR holds data"):
+        d3d.neutral_beams(p4, 2.51, **opts)
+
+
+def test_beam_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
+    '''Power stored with an empty time unit: refused, with the hint; time_axis='ms' gives the same beam as a stored
+    'ms' axis and is recorded; a stated unit that contradicts a stored one is refused.'''
+    opts = dict(time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
+    served = sfile.optional_server()[PATH30L]
+    p = _beam_file(tmp_path, device, "t.h5", dict(BEAM, **{PATH30L: dict(served, dim_units=[""])}))
+    with pytest.raises(ValueError, match="no usable time base .*time_axis='ms'"):
+        d3d.neutral_beams(p, 2.51, **opts)
+    b, rec = d3d.neutral_beams(p, 2.51, time_axis="ms", **opts)
+    assert b[0].power == pytest.approx(4.0e6) and rec["beams"]["30L"]["time_axis"]["source"] == "caller"
+    with pytest.raises(ValueError, match="contradicts the stored unit 'ms'"):
+        d3d.neutral_beams(_beam_file(tmp_path, device, "t2.h5", BEAM), 2.51, time_axis="s", **opts)
+

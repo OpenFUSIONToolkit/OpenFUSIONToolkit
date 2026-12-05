@@ -87,8 +87,13 @@ def test_request_nodes_trees_are_arguments():
     assert ("MYEFIT", "\\MYEFIT::TOP.MEASUREMENTS.PSIREF") not in spec
     assert ("MYPROF", "\\TOP.PROFILES.EDENSFIT") in spec and ("MYTC", "\\MYTC::TOP.HCD:J_CD") in spec
     assert ("MYNB", "\\MYNB::TOP.NB30L.PINJ_30L") in spec and ("MYNB", "\\MYNB::TOP.NB33R.GAS") in spec
+    # beam power by its tag and by the source's node path; the stored scalar voltage of each source
+    assert ("MYNB", "\\MYNB::PINJ_30L") in spec and ("MYNB", "\\MYNB::TOP.NB15R:NBVAC_SCALAR") in spec
+    beams = {n.path: n.expression for n in nodes["beams"]}
+    assert beams["beams/MYNB/21L/PINJ"] == "\\MYNB::PINJ_21L" and beams["beams/MYNB/21L/PINJ_PATH"] == \
+        "\\MYNB::TOP.NB21L.PINJ_21L" and not any(n.required for n in nodes["beams"])
     # magnetics: MTIME and 6 groups of 5 EFIT nodes (MSE only on request), the run's BCENTR, RZERO, GTIME, PSIREF, ATIME
-    assert len(spec) == 1 + 6 * 5 + 3 + 2 + 5 + 4 + 4 * 8
+    assert len(spec) == 1 + 6 * 5 + 3 + 2 + 5 + 4 + len(d3d.BEAM_FIELDS) * 8 and len(d3d.BEAM_FIELDS) == 6
     assert len(d3d.request_nodes(efit_tree="E", mse=True)["mse"]) == 5 + 9
     with pytest.raises(ValueError, match="control character"):
         d3d.request_nodes(efit_tree="E", extra=[("A\t", "x")])
@@ -864,3 +869,4 @@ def test_transport_code_route():
                                                   data=-np.ones((11, 3)))
     with pytest.raises(ValueError, match="refused"):
         d3d.transport_code_sources(neg, "TC", 2.51, rho, 0.040)
+

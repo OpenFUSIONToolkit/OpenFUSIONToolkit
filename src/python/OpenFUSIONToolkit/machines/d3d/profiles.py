@@ -59,24 +59,25 @@ def unit_factor(stored, table, stated=None, what="value"):
     return known[key], {"stored": str(stored), "used": str(stored), "source": "server", "factor": known[key]}
 
 
-def _stated_time_axis(node, name, time_axis):
-    '''``(node, record)``: the profile-fit node with the caller's time unit ``time_axis = (dimension, unit)`` on
-    that stored dimension when its stored unit is empty; a stated unit that contradicts a stored one is refused'''
+def _stated_time_axis(node, name, time_axis, what="profile fit"):
+    '''``(node, record)``: the node (a profile fit, or a beam node with ``what="beam"``) with the caller's time unit
+    ``time_axis = (dimension, unit)`` on that stored dimension when its stored unit is empty; a stated unit that
+    contradicts a stored one is refused'''
     if time_axis is None:
         return node, None
     if not (isinstance(time_axis, (tuple, list)) and len(time_axis) == 2):
         raise ValueError("time_axis must be (dimension, unit), e.g. (1, 'ms')")
     dim, unit = time_axis
     if dim not in (0, 1) or f"dim{dim}" not in node:
-        raise ValueError(f"profile fit {name}: time_axis names dimension {dim!r}, which the stored node does not have")
+        raise ValueError(f"{what} {name}: time_axis names dimension {dim!r}, which the stored node does not have")
     key = str(unit).replace(" ", "").lower()
     if key not in sf.TIME_UNITS:
-        raise ValueError(f"profile fit {name}: stated time unit {unit!r} is not one of {sorted(sf.TIME_UNITS)}")
+        raise ValueError(f"{what} {name}: stated time unit {unit!r} is not one of {sorted(sf.TIME_UNITS)}")
     stored = str(node.get(f"dim{dim}_units", "")).replace(" ", "").lower()
     rec = {"dimension": dim, "stored": str(node.get(f"dim{dim}_units", "")), "used": str(unit), "source": "caller"}
     if stored:
         if sf.TIME_UNITS.get(stored) != sf.TIME_UNITS[key]:
-            raise ValueError(f"profile fit {name}: stated time unit {unit!r} contradicts the stored unit "
+            raise ValueError(f"{what} {name}: stated time unit {unit!r} contradicts the stored unit "
                              f"{node.get(f'dim{dim}_units')!r} of dimension {dim}; refused")
         return node, dict(rec, source="server")
     out = dict(node)
@@ -150,14 +151,47 @@ def profiles_at(data, t, *, max_gap_s, nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"
 BEAM_GASES = {"D": 2.0, "D2": 2.0, "H": 1.0, "H2": 1.0}
 
 
-def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units=None, source=None):
+def _fetched(node):
+    '''True when a beam node was fetched and holds at least one value'''
+    return bool(node) and node.get("status") == "fetched" and np.asarray(node.get("data", [])).size > 0
+
+
+def _beam_power_node(name, fields):
+    '''``(node, record)``: the injected-power node of one beam, by tag (``PINJ``) or, when the tag gave nothing, by the
+    source's node path (``PINJ_PATH``); when both hold data they must be the same signal (values and time axis).'''
+    tag, path = fields.get("PINJ"), fields.get("PINJ_PATH")
+    if _fetched(tag) and _fetched(path):
+        same = (np.shape(tag["data"]) == np.shape(path["data"])
+                and np.array_equal(np.asarray(tag["data"], float), np.asarray(path["data"], float))
+                and np.array_equal(np.asarray(tag.get("dim0", []), float), np.asarray(path.get("dim0", []), float))
+                and str(tag.get("units", "")) == str(path.get("units", ""))
+                and str(tag.get("dim0_units", "")) == str(path.get("dim0_units", "")))
+        if not same:
+            raise ValueError(f"beam {name}: the power by tag ({tag.get('expression')}) and by node path "
+                             f"({path.get('expression')}) differ; refused (state which is right by removing the other)")
+        return tag, {"node": "PINJ", "expression": tag.get("expression"), "rule": "tag; node path identical"}
+    if _fetched(tag):
+        return tag, {"node": "PINJ", "expression": tag.get("expression"), "rule": "tag"}
+    if _fetched(path):
+        return path, {"node": "PINJ_PATH", "expression": path.get("expression"),
+                      "rule": "node path (the tag gave no data" + ("" if tag else ": not in the file") + ")"}
+    return None, None
+
+
+def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units=None, source=None, time_axis=None):
     '''The beams injecting around ``t`` [s] as ``TokaMaker.sources.NeutralBeam`` objects, from the beam nodes of the
     discharge file and the caller's beam geometry.
 
-    @param time_window Full window [s]: the injected power is the mean of the ``PINJ`` samples within
+    Power: the ``PINJ`` node fetched by its tag; when the tag holds no data, the ``PINJ_PATH`` node of the source's
+    node path (files fetched before the tag was asked for hold only this one, stored as ``PINJ``); when both hold data
+    they must be identical, else the beam is refused.  Full energy: the time-dependent ``VBEAM``; when ``VBEAM`` is
+    not in the file or holds no values, the source's stored scalar ``NBVAC_SCALAR``.  The node and the rule used are
+    recorded per beam.
+
+    @param time_window Full window [s]: the injected power is the mean of the power samples within
     ``|time - t| <= time_window / 2``, the full energy the mean ``VBEAM`` [V -> eV for singly charged ions] over the
     samples of that window where the power exceeds ``min_power_w`` (or the stored value when ``VBEAM`` has no time
-    axis)
+    axis; or ``NBVAC_SCALAR`` as above)
     @param geometry ``{beam name: {"tangency_radius", "source_r", "source_z" [m], "vertical_angle" [rad],
     "direction_phi" (+1: injection along +phi of the right-handed (R, phi, Z) frame, -1 along -phi), and
     "current_fractions" or "power_fractions" (three, summing to 1)}}``: the beam lines' data (not in the beam
@@ -165,9 +199,12 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
     @param min_power_w A beam whose mean power does not exceed this [W] is taken as off (stated: no default)
     @param ip_sign Sign of the plasma current (+1 along +phi): the beam's ``direction`` (+1 co-Ip) is
     ``direction_phi x ip_sign``
-    @param units ``{"PINJ": unit, "VBEAM": unit}`` when the stored units are empty or unknown
-    @result ``(beams, record)``; the record lists every beam with its mean power, the samples used and the reason a
-    beam was left out
+    @param units ``{"PINJ": unit, "VBEAM": unit, "NBVAC_SCALAR": unit}`` when the stored units are empty or unknown
+    (``"PINJ"`` applies to the power node used, tag or path)
+    @param time_axis Unit of the power and voltage nodes' time dimension (e.g. ``"ms"``) when the file states none
+    for it (no time unit is assumed); a unit that contradicts a stored one is refused; recorded per beam
+    @result ``(beams, record)``; the record lists every beam with its mean power, the samples used, the power node,
+    the voltage rule and the reason a beam was left out
     '''
     from OpenFUSIONToolkit.TokaMaker.sources import NeutralBeam
     data = sf._as_data(data)
@@ -183,46 +220,71 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
         raise ValueError("min_power_w must be a finite power >= 0 [W]")
     units = dict(units or {})
     beams, rec = [], {"source": tree, "time_s": float(t), "window_s": float(time_window),
-                      "min_power_w": float(min_power_w), "beams": {}}
+                      "min_power_w": float(min_power_w), "time_axis": time_axis or "as stored", "beams": {}}
+
+    def timed(node, field):
+        '''the node with the stated time unit on its time dimension (dim0) when that has none stored'''
+        if time_axis is None or "dim0" not in node:
+            return node, None
+        return _stated_time_axis(node, f"{name} {field}", (0, time_axis), what="beam")
+
     for name, fields in sorted(data["beams"][tree].items()):
         if not isinstance(fields, dict):
             continue
-        node = fields.get("PINJ")
-        if not node or node.get("status") != "fetched":
-            rec["beams"][name] = {"used": False, "reason": "PINJ not in the file"}
+        node, pnode = _beam_power_node(name, fields)
+        if node is None:
+            rec["beams"][name] = {"used": False, "reason": "no power node with data in the file (PINJ by tag or "
+                                                           "PINJ_PATH)"}
             continue
+        node, ptrec = timed(node, "PINJ")
         tb, how = sf.time_base(node, data)
         p = np.asarray(node["data"], float).ravel()
         if tb is None or tb.size != p.size:
-            raise ValueError(f"beam {name}: PINJ has no usable time base ({how})")
+            raise ValueError(f"beam {name}: power node {pnode['node']} has no usable time base ({how})"
+                             + ("" if time_axis else "; state its unit with time_axis='ms' (or 's') when the file "
+                                                     "stores none"))
         fp, prec = unit_factor(node.get("units", ""), POWER_UNITS, units.get("PINJ"), f"beam {name} PINJ")
         sel = np.abs(tb - t) <= 0.5 * time_window
         if not np.any(sel):
-            raise ValueError(f"beam {name}: no PINJ sample within {time_window} s around {t} s")
+            raise ValueError(f"beam {name}: no power sample within {time_window} s around {t} s")
         p = p * fp
         power = float(np.mean(p[sel]))
-        r = {"power_mean_w": power, "n_samples": int(sel.sum()), "power_units": prec, "time_base": how}
+        r = {"power_mean_w": power, "n_samples": int(sel.sum()), "power_units": prec, "time_base": how,
+             "power_node": pnode, "time_axis": ptrec or "as stored"}
         if power <= min_power_w:
             rec["beams"][name] = dict(r, used=False, reason=f"mean power {power:.4g} W <= min_power_w")
             continue
         if name not in geometry:
             raise ValueError(f"beam {name} injects ({power:.4g} W) but geometry has no entry for it")
         geo = dict(geometry[name])
-        vb, gas = fields.get("VBEAM"), fields.get("GAS")
-        if not vb or vb.get("status") != "fetched":
-            raise ValueError(f"beam {name}: VBEAM not in the file (the full energy is needed)")
-        fv, vrec = unit_factor(vb.get("units", ""), VOLTAGE_UNITS, units.get("VBEAM"), f"beam {name} VBEAM")
-        v = np.asarray(vb["data"], float).ravel() * fv
-        if v.size == 1:
-            energy, erule = float(v[0]), "stored value"
+        vb, vs, gas = fields.get("VBEAM"), fields.get("NBVAC_SCALAR"), fields.get("GAS")
+        if _fetched(vb):
+            fv, vrec = unit_factor(vb.get("units", ""), VOLTAGE_UNITS, units.get("VBEAM"), f"beam {name} VBEAM")
+            v = np.asarray(vb["data"], float).ravel() * fv
+            if v.size == 1:
+                energy, erule = float(v[0]), "VBEAM: stored value"
+            else:
+                vb, _ = timed(vb, "VBEAM")
+                vt, vhow = sf.time_base(vb, data)
+                if vt is None or vt.size != v.size:
+                    raise ValueError(f"beam {name}: VBEAM has no usable time base ({vhow})")
+                on = (np.abs(vt - t) <= 0.5 * time_window) & (np.interp(vt, tb, p) > min_power_w)
+                if not np.any(on):
+                    raise ValueError(f"beam {name}: no VBEAM sample within the window while the beam injects")
+                energy, erule = float(np.mean(v[on])), f"VBEAM: mean of {int(on.sum())} samples while injecting"
+        elif _fetched(vs):
+            fv, vrec = unit_factor(vs.get("units", ""), VOLTAGE_UNITS, units.get("NBVAC_SCALAR"),
+                                   f"beam {name} NBVAC_SCALAR")
+            v = np.asarray(vs["data"], float).ravel() * fv
+            if v.size != 1:
+                raise ValueError(f"beam {name}: NBVAC_SCALAR holds {v.size} values, not one")
+            why = "not in the file" if not vb else ("holds no data" if vb.get("status") == "fetched" else
+                                                    vb.get("reason", "not available"))
+            energy, erule = float(v[0]), f"NBVAC_SCALAR: stored scalar voltage (VBEAM {why})"
         else:
-            vt, vhow = sf.time_base(vb, data)
-            if vt is None or vt.size != v.size:
-                raise ValueError(f"beam {name}: VBEAM has no usable time base ({vhow})")
-            on = (np.abs(vt - t) <= 0.5 * time_window) & (np.interp(vt, tb, p) > min_power_w)
-            if not np.any(on):
-                raise ValueError(f"beam {name}: no VBEAM sample within the window while the beam injects")
-            energy, erule = float(np.mean(v[on])), f"mean of {int(on.sum())} samples while injecting"
+            raise ValueError(f"beam {name}: neither VBEAM nor NBVAC_SCALAR holds data (the full energy is needed)")
+        if not (np.isfinite(energy) and energy > 0):
+            raise ValueError(f"beam {name}: full energy {energy!r} eV is not a positive number ({erule})")
         if not gas or gas.get("status") != "fetched":
             raise ValueError(f"beam {name}: GAS not in the file (the beam species is needed)")
         gname = str(np.asarray(gas["data"]).ravel()[0]).strip().strip("'\"").upper()
