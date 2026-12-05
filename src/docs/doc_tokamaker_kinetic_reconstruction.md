@@ -649,8 +649,10 @@ data is refused); the full energy from the time-dependent voltage, else from the
 node and rule used are recorded per beam (`ki['beam_record']`).
 Profiles from an IDA-lite file: `profiles=dict(ida_lite=dict(path=..., time_unit='ms', max_offset_s=...),
 fallback='profile_fits', max_gap_s=..., coordinate=...)` reads n_e, T_e, the carbon temperature (as T_i), the carbon
-density and rotation on the file's psi_N (`d3d.ida_lite_profiles`); the profile fits of the discharge file are used
-only as the stated fallback when the IDA-lite file is absent or does not cover the slice (`ki['profiles']['route']`).
+density and rotation on the file's psi_N (`d3d.ida_lite_profiles`). The profile fits of the discharge file are an
+explicit alternative, never a default: they are used in place of an absent or non-covering IDA-lite file only when
+you state `fallback='profile_fits'` (with the default `fallback=None` such a slice is refused); the route used is
+recorded (`ki['profiles']['route']`).
 
 #### Further readers and stated defaults
 | Call | Reads | Gives |
@@ -670,8 +672,9 @@ coil-turn conversion, `max_dropped` of the MSE step, the IDA-lite time offset (3
 Z_eff rule and its 21 thresholds, carbon as the impurity, the T_i coverage limit (psi_N 0.5), the beam window (100
 ms), off-power (1e4 W) and on-fraction (0.05), the beam model's settings (`n_beamlets=128`, `smoothing_width=0.05`,
 ...), the g-file COCOS index, the vertical stability coil pair, the reference radius rule, the FE order and the thread
-count. Values with no literature source say "set on the DIII-D validation suite". The EFIT run is the only tree name
-published as a default; every call still takes its tree names as arguments. The IMAS `nbi` description must come from
+count, and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the profile fits. Values
+with no literature source say "set on the DIII-D validation suite". The EFIT run and the beam tree (`NB`) are the only
+tree names published as defaults; every call still takes its tree names as arguments. The IMAS `nbi` description must come from
 you: the public OMAS mapping of the DIII-D beams fills only names, power, energy and species, not the geometry,
 fractions or optics these readers take from the description.
 
@@ -687,23 +690,24 @@ conn = d3d.Connection(host='<alias>', server='<data server>', scratch_dir='/scra
                       control_path='~/.ssh/cm-<user>@<login host>:22',
                       setup=[['module', 'load', '<module with MDSplus>']])
 case = d3d.kinetic_case('cases', 147131)                 # cases/147131/discharge.h5, cases/147131/t<ms>/
-d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], beam_tree='<beam tree>',
-                  omas_root='<omas package directory>', efit_support_dir='<EFIT support directory>')
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas package directory>')
 fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<pedestal-resolving mesh>.h5', ida_lite='<IDA-lite file>',
                             beam_description='<nbi description>.h5',
                             beam_window_s=0.1, zeff_thresholds={'coverage_min_points': 8})   # any default by name
 print(fit.status, fit.record['chi2'], fit.gfile)
 ```
-`fetch_kinetic` makes one `fetch_discharge` call (the EFIT run's magnetics with `TAVEM` and `PSIREF`, MSE, the
-g-file block, the beam nodes of `beam_tree`, and the machine description: `device=`, or `omas_root=` for the public
+`fetch_kinetic` first opens each tree it names (the EFIT run, the beam tree, the profile-fit tree when asked for) once
+for the discharge on the login host: a tree that does not exist stops it with one `d3d.TreeNotFound` naming the tree
+and the discharge, before anything is pulled or written. Then it makes one `fetch_discharge` call (the EFIT run's
+magnetics with `TAVEM` and `PSIREF`, MSE, the g-file block, the beam nodes of `beam_tree`, the profile fits of
+`profile_tree` only when you give it, and the machine description: `device=`, or `omas_root=` for the public
 OMAS description of the discharge's period), plus a k-file of the EFIT run at every time in `times`. The k-file is
 copied when you name it (`kfiles=[<path on the login host>]`, which takes precedence), else generated on the login
 host from the run's own snap namelist (`\<EFIT tree>::TOP.NAMELIST`) with `write_kfile` on and EFIT's own MSE E_r
 correction off (`mse_usecer=0`, an option): EFIT in input mode 5 (k-files only, no solve) in a new directory under the
 connection's scratch directory, removed after the copy. EFIT's environment on the login host is an option with the
-facility's documented values as defaults (`efit_setup`, `efit_executable`, `efit_grid`); its machine support directory
-(`efit_support_dir`, EFIT's `link_efit`) has no default. `dry_run=True` lists every command, the generation's
-included.
+facility's documented values as defaults (`efit_setup`, `efit_executable`, `efit_grid`).
+`dry_run=True` lists every command, the tree check and the generation's included.
 
 `fit_kinetic_slice` composes the readers above: the measurements over 2 x `TAVEM`, flux storage from `PSIREF`, the Ip
 and E-coil uncertainties by the k-file bit rule, MSE corrected with the IDA-lite E_r, the EFIT run's g-file as anchor
@@ -717,13 +721,31 @@ defaults' version; an unknown name is refused); `zeff_thresholds` and `beam_mode
 `out_dir=`) the slice's directory receives `record.json`, `efit.geqdsk` (the anchor) and `fit.geqdsk`, written for a
 converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`). A refused input raises; with
 `on_refusal='record'` it is returned as the status `refused_inputs` with its class, message and stage. Not done yet:
-a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked), the profile fits as a
-fallback for a slice without IDA-lite profiles, the transport-code fast-ion source, and a negative plasma current.
+a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked), the transport-code fast-ion
+source, and a negative plasma current.
+
+Profile fits instead of IDA-lite (explicit only). A slice without an IDA-lite file is refused unless you name the
+facility's automatic profile fits (ZIPFIT) as the profile source; they are never used automatically:
+```python
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas>', profile_tree='<profile-fit tree>')
+fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<mesh>.h5', beam_description='<nbi>.h5', profile_source='profile_fits',
+                            ida_lite='<IDA-lite file, optional>')
+```
+n_e, T_e, T_i (the carbon temperature) and the carbon density are read at the slice (`d3d.profiles_at`, linear in time
+between stored times at most 40 ms apart; stored times in ms), interpolated onto normalized toroidal rho 0..1 and
+placed on the fit's own surfaces by it. Z_eff is the named candidate of the carbon-density fit (Z = 6; the checked
+rule is not used) and no midplane radius is supplied. The MSE E_r correction and the T_i coverage points come from the
+IDA-lite file when you give one; without it the E_r comes from the profile fits (`d3d.er_from_profile_fits`, with the
+rotation sign, poloidal-rotation rule and units you state in `profile_fit_er`) and there are no T_i coverage points.
+`fit.record['kinetics']['sources_of']` states the source of the profiles, the MSE E_r, Z_eff, the T_i coverage points
+and the midplane radius. Known differences from the IDA-lite route on the DIII-D validation suite: the pedestal sits
+0.03-0.04 further in in psi_N, q95 is about 0.2 lower, and slices whose edge Z_eff from the carbon-density fit exceeds
+6 are refused.
 
 | Refusal | What to supply |
 |---------|----------------|
-| `KineticInputMissing: mesh / ida_lite / beam_description ... (required, no default)` | the file |
-| `KineticInputMissing: ... efit_support_dir=` | EFIT's support directory on the login host, or `kfiles=[...]` |
+| `KineticInputMissing: mesh / ida_lite / beam_description ... (required, no default)` | the file (for `ida_lite`, or name the profile fits with `profile_source='profile_fits'`) |
+| `TreeNotFound: tree ... cannot be opened for discharge ...` | a named tree does not exist for the discharge: check the tree name and the discharge number |
 | `KfileGenerationError: ... Invalid line in namelist` | the stored snap namelist holds a line this EFIT build rejects: pass `kfiles=[...]`, or fetch with `generate_kfile=False` and state `ip_sigma` / `e_coil_sigma` in the fit |
 | `KineticInputMissing: ... holds no k-file of <tree>` | fetch it with `fetch_kinetic`, or state the uncertainties in A |
 | `KineticOverrideRefused: unknown override(s)` | name a key of `d3d.KINETIC_DEFAULTS` |
