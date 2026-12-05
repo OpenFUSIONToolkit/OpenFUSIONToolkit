@@ -106,7 +106,7 @@ def create_prof_file(self, filename, profile_dict, name, include_sol=False):
             raise ValueError('Dimension 0 of "y_basis" must be 1 larger than the length of "weights" for multi-linear profile.')
         if numpy.min(numpy.diff(x)) < 0.0:
             raise ValueError("psi values in {0} profile must be monotonically increasing".format(name))
-        if (x[0] < 0.0) or (x[-1] > 1.0):
+        if (x[0] < 0.0) or (x[-1] > 1.0 and not include_sol):
             raise ValueError("Invalid psi values in {0} profile ({1}, {2})".format(name, x[0], x[-1]))
         if self.psi_convention == 0:
             x = 1.0 - x
@@ -2876,18 +2876,22 @@ class TokaMaker():
             r_plot = self.r[:,0]
             z_plot = self.r[:,1]
 
+        # Set window size
+        if window:
+            ax.set_xlim(window[0], window[1])
+            ax.set_ylim(window[2], window[3])
+
         # Convert to MA
         jphi_plot /= 1.0E6
         mask = jphi_plot != 0
+        if not mask.any():
+            return
         heatmap = ax.tripcolor(
             r_plot, z_plot,
             self.lc[mask],
             facecolors=jphi_plot[mask],
             cmap=cmap
         )
-        if window:
-            ax.set_xlim(window[0], window[1])
-            ax.set_ylim(window[2], window[3])
         fig.colorbar(heatmap, ax=ax)
         
 class TokaMaker_equilibrium():
