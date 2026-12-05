@@ -92,8 +92,8 @@ def test_request_nodes_trees_are_arguments():
     beams = {n.path: n.expression for n in nodes["beams"]}
     assert beams["beams/MYNB/21L/PINJ"] == "\\MYNB::PINJ_21L" and beams["beams/MYNB/21L/PINJ_PATH"] == \
         "\\MYNB::TOP.NB21L.PINJ_21L" and not any(n.required for n in nodes["beams"])
-    # magnetics: MTIME and 6 groups of 5 EFIT nodes (MSE only on request), the run's BCENTR, RZERO, GTIME, PSIREF, ATIME
-    assert len(spec) == 1 + 6 * 5 + 3 + 2 + 5 + 4 + len(d3d.BEAM_FIELDS) * 8 and len(d3d.BEAM_FIELDS) == 6
+    # magnetics: MTIME and 6 groups of 5 EFIT nodes (MSE only on request), the run's BCENTR, RZERO, GTIME, PSIREF, ATIME, TAVEM
+    assert len(spec) == 1 + 6 * 5 + 3 + 3 + 5 + 4 + len(d3d.BEAM_FIELDS) * 8 and len(d3d.BEAM_FIELDS) == 6
     assert len(d3d.request_nodes(efit_tree="E", mse=True)["mse"]) == 5 + 9
     with pytest.raises(ValueError, match="control character"):
         d3d.request_nodes(efit_tree="E", extra=[("A\t", "x")])

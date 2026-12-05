@@ -77,8 +77,9 @@ MAGNETICS_OPTIONAL_NODES = tuple(n for g in _MAG_GROUPS for n in EFIT_GROUP_NODE
 GEQDSK_NODES = ("BCENTR", "RZERO", "GTIME")
 #: The measured reference flux of relative loop storage (optional; needed only for it) and its time base.  An EFIT
 #: run stores ``PSIREF`` with its a-file results, on that block's own time base ``ATIME``, which can hold fewer times
-#: than ``MTIME`` (no a-file result for some times).
-AEQDSK_NODES = ("PSIREF", "ATIME")
+#: than ``MTIME`` (no a-file result for some times).  ``TAVEM``, on the same time base, is the half-width of the
+#: run's averaging window of the measurements (EFIT input ``TAVEM``; :func:`.fit_inputs.efit_averaging_window`).
+AEQDSK_NODES = ("PSIREF", "ATIME", "TAVEM")
 #: The rest of the run's g-file block, for :func:`.equilibrium.write_gfile` (the ``equilibrium`` item; OMAS
 #: ``_efit.json``): required are the grids, the flux, the profiles and the boundary; the limiter is optional.
 EQUILIBRIUM_NODES = ("R", "Z", "PSIRZ", "RMAXIS", "ZMAXIS", "SSIMAG", "SSIBRY", "CPASMA", "FPOL", "PRES", "FFPRIM",

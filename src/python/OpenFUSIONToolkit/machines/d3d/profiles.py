@@ -301,6 +301,184 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
 
 
 # =====================================================================================================
+# Neutral beams with the beam lines of an IMAS nbi description
+# =====================================================================================================
+class BeamSplitOutsideWindow(ValueError):
+    '''A beam source injects in the window but its unit groups in the beam description hold no power there: the
+    split of its power over the groups would need power from outside the window (:func:`beams_from_nbi_ids`).'''
+
+
+def _nbi_units(path):
+    '''The unit groups of an IMAS ``nbi`` description stored as HDF5 (OMAS layout ``nbi/unit/<i>/...``), in the
+    order of their indices, and the description's own provenance.'''
+    h5py = sf._h5py()
+
+    def text(v):
+        return v.decode("ascii", "replace") if isinstance(v, bytes) else str(v)
+    units = []
+    with h5py.File(path, "r") as f:
+        if "nbi/time" not in f or "nbi/unit" not in f:
+            raise ValueError("beam description: no nbi/time or nbi/unit (an IMAS nbi description stored as HDF5 is "
+                             "read)")
+        t = np.asarray(f["nbi/time"][()], float).ravel()
+        for u in sorted(f["nbi/unit"].keys(), key=int):
+            U = f[f"nbi/unit/{u}"]
+            G = U["beamlets_group/0"]
+            units.append(dict(index=int(u), name=text(U["name"][()]), Rtan=float(G["tangency_radius"][()]),
+                              angle=float(G["angle"][()]), direction=int(G["direction"][()]),
+                              r=float(G["position/r"][()]), z=float(G["position/z"][()]),
+                              A=float(U["species/a"][()]), Z=float(U["species/z_n"][()]),
+                              P=np.asarray(U["power_launched/data"][()], float),
+                              E=np.asarray(U["energy/data"][()], float),
+                              cf=np.asarray(U["beam_current_fraction/data"][()], float)))
+        prov = {}
+        for key in ("code/name", "code/version", "code/commit", "ids_properties/source", "ids_properties/comment",
+                    "ids_properties/creation_date"):
+            if "nbi/" + key in f:
+                v = f["nbi/" + key][()]
+                prov[key] = text(np.asarray(v).ravel()[0] if np.ndim(v) else v)
+    return t, units, prov
+
+
+def beams_from_nbi_ids(path, data, t, *, ip_sign, time_window, min_power_w, on_fraction, source=None, units=None,
+                       time_axis=None):
+    '''The beams injecting around ``t`` [s] as ``TokaMaker.sources.NeutralBeam`` objects: the injected power of each
+    source from the discharge file's beam nodes, everything else from an IMAS ``nbi`` description of the discharge
+    (``path``, HDF5 in the OMAS layout).
+
+    Power of a source: the mean of its power node's samples within ``|time - t| <= time_window / 2`` (the power
+    node by tag, else by the source's node path, both identical when both hold data, as :func:`neutral_beams`; its
+    stored unit through :data:`POWER_UNITS`).  A source whose mean power does not exceed ``min_power_w`` is off.
+    Unit groups of a source: the description's units named ``<source>`` or ``<source>_<suffix>``; an injecting
+    source with none is refused.  The source's power is split over its groups by the ratio of the groups' mean
+    ``power_launched`` within the window.  When no group of the source holds power within the window the split is
+    refused (:class:`BeamSplitOutsideWindow`): power from outside the window is never used.  A group with no power
+    within the window gets no beam (recorded).  Per group: full energy [eV] and current fractions are the medians of
+    ``energy`` and ``beam_current_fraction`` over the window's samples where the group's ``power_launched`` exceeds
+    ``on_fraction`` times its largest value in the window (fractions normalized to sum 1); species ``a``, ``z_n``;
+    tangency radius, source position and vertical angle of ``beamlets_group[0]``.
+
+    @param ip_sign Sign of the plasma current along +phi.  Sign-dependent: a beam's ``direction`` (+1 co-Ip) is
+    ``sign(beamlets_group.direction x ip_sign)``, the IMAS direction being +1 for injection counter-clockwise seen
+    from above (+phi of the right-handed (R, phi, Z) frame); the toroidal field direction does not enter
+    @param time_window Full window [s] (stated, no default).  The power samples are tested in seconds (the stored
+    time axis converted); a sample exactly on the window's edge in the stored unit may fall either side by round-off
+    @param min_power_w A source whose mean power does not exceed this [W] is off (stated, no default)
+    @param on_fraction Fraction of a group's largest in-window power above which its samples give the energy and
+    fractions (stated, no default)
+    @param units ``{"PINJ": unit}`` when the power node's stored unit is empty or unknown
+    @param time_axis Unit of the power node's time dimension when the file states none (e.g. ``"ms"``)
+    @result ``(beams, record)``: per source the mean power, samples, power node, groups and their weights; the
+    description's path, SHA-256 and own provenance (``code``, ``ids_properties``)
+    '''
+    import hashlib
+    from OpenFUSIONToolkit.TokaMaker.sources import NeutralBeam
+    from .fetch import BEAM_NAMES
+    data = sf._as_data(data)
+    trees = sorted((data.get("beams") or {}).keys())
+    if not trees:
+        raise ValueError("the discharge file holds no beam nodes: fetch them with fetch_discharge(..., beam_tree=...)")
+    tree = source or (trees[0] if len(trees) == 1 else None)
+    if tree not in trees:
+        raise ValueError(f"name the beam source: the file has {trees}")
+    if ip_sign not in (1, -1, 1.0, -1.0):
+        raise ValueError("ip_sign must be +1 or -1")
+    for nm, v in (("time_window", time_window), ("min_power_w", min_power_w), ("on_fraction", on_fraction)):
+        if v is None or not (np.isfinite(v) and v >= 0):
+            raise ValueError(f"{nm} must be a finite number >= 0 (stated, no default)")
+    units = dict(units or {})
+    with open(path, "rb") as fh:
+        sha = hashlib.sha256(fh.read()).hexdigest()
+    ti, groups, prov = _nbi_units(path)
+    win = np.abs(ti - t) <= 0.5 * time_window
+    beams, rec = [], {"description": {"path": str(path), "sha256": sha, "provenance": prov}, "source": tree,
+                      "time_s": float(t), "window_s": float(time_window), "min_power_w": float(min_power_w),
+                      "on_fraction": float(on_fraction), "time_axis": time_axis or "as stored", "sources": {},
+                      "ip_sign": int(ip_sign)}
+    for src in BEAM_NAMES:
+        fields = data["beams"][tree].get(src) or {}
+        node, pnode = _beam_power_node(src, fields)
+        if node is None:
+            raise ValueError(f"beam {src}: no power node with data in the file (PINJ by tag or PINJ_PATH); refused, "
+                             "not taken as zero")
+        if time_axis is not None and "dim0" in node:
+            node, ptrec = _stated_time_axis(node, f"{src} PINJ", (0, time_axis), what="beam")
+        else:
+            ptrec = None
+        tb, how = sf.time_base(node, data)
+        p = np.asarray(node["data"], float).ravel()
+        if tb is None or tb.size != p.size:
+            raise ValueError(f"beam {src}: power node {pnode['node']} has no usable time base ({how})"
+                             + ("" if time_axis else "; state its unit with time_axis='ms' (or 's')"))
+        fp, prec = unit_factor(node.get("units", ""), POWER_UNITS, units.get("PINJ"), f"beam {src} PINJ")
+        sel = np.abs(tb - t) <= 0.5 * time_window
+        if not np.any(sel):
+            raise ValueError(f"beam {src}: no power sample within {time_window} s around {t} s")
+        pm = float(np.mean((p * fp)[sel]))
+        grp = [u for u in groups if u["name"] == src or u["name"].startswith(src + "_")]
+        r = {"power_mean_w": pm, "n_samples": int(sel.sum()), "power_node": pnode, "power_units": prec,
+             "time_base": how, "time_axis": ptrec or "as stored", "groups": [u["name"] for u in grp]}
+        rec["sources"][src] = r
+        if pm <= min_power_w:
+            r.update(used=False, reason=f"mean power {pm:.4g} W <= min_power_w")
+            continue
+        if not grp:
+            raise ValueError(f"beam {src}: on ({pm:.3g} W) but absent from the beam description")
+        pw = np.array([np.mean(u["P"][win]) for u in grp]) if np.any(win) else np.zeros(len(grp))
+        if not pw.sum() > 0:
+            raise BeamSplitOutsideWindow(
+                f"beam {src}: injects {pm:.4g} W in the window, but none of its unit groups {r['groups']} in the beam "
+                f"description holds power within {time_window} s around {t} s; splitting its power would need power "
+                "from outside the window: refused")
+        r.update(used=True, weights={})
+        for u, wgt in zip(grp, pw / pw.sum()):
+            r["weights"][u["name"]] = float(wgt)
+            if not np.any(u["P"][win] > 0):
+                r.setdefault("groups_without_power", []).append(u["name"])
+                continue
+            on = win & (u["P"] > on_fraction * np.max(u["P"][win]))
+            E = float(np.median(u["E"][on]))
+            cf = np.median(u["cf"][:, on], axis=1)
+            if not (E > 1e3 and np.all(np.isfinite(cf)) and cf.sum() > 0):
+                raise ValueError(f"beam group {u['name']}: no usable energy / fractions in the window")
+            beams.append(NeutralBeam(name=u["name"], power=pm * wgt, energy=E, A=u["A"], Z=u["Z"],
+                                     direction=int(np.sign(u["direction"] * ip_sign)),
+                                     current_fractions=tuple(cf / cf.sum()), tangency_radius=u["Rtan"],
+                                     source_r=u["r"], source_z=u["z"], vertical_angle=u["angle"]))
+    rec["P_total_W"] = float(sum(b.power for b in beams))
+    return beams, rec
+
+
+def beam_optics_from_nbi_ids(path, beams):
+    '''Each beam's optics (``TokaMaker.sources.optics_from_ids``: widths, focal lengths, divergence components and
+    apertures) from its unit group in the IMAS ``nbi`` description ``path`` (HDF5, OMAS layout), on the beam's own
+    pencil geometry.  ``beams``: from :func:`beams_from_nbi_ids`.  ``(optics {name: BeamOptics}, record)``.'''
+    from OpenFUSIONToolkit.TokaMaker.sources import optics_from_ids
+    h5py = sf._h5py()
+
+    def walk(g):
+        return {k: (walk(g[k]) if hasattr(g[k], "keys") else g[k][()]) for k in g}
+    out, rec = {}, {}
+    with h5py.File(path, "r") as f:
+        named = {}
+        for u in f["nbi/unit"]:
+            nm = f[f"nbi/unit/{u}"]["name"][()]
+            named[nm.decode("ascii", "replace") if isinstance(nm, bytes) else str(nm)] = f[f"nbi/unit/{u}"]
+        for b in beams:
+            if b.name not in named:
+                raise ValueError(f"beam {b.name}: no unit of that name in the beam description")
+            U = named[b.name]
+            G = walk(U["beamlets_group/0"])
+            G["divergence_component"] = [G["divergence_component"][k]
+                                         for k in sorted(G.get("divergence_component", {}), key=int)]
+            aps = [walk(U[f"aperture/{a}"]) for a in sorted(U["aperture"].keys(), key=int)] if "aperture" in U else []
+            out[b.name] = optics_from_ids(G, aps, source_r=b.source_r, source_z=b.source_z,
+                                          tangency_radius=b.tangency_radius, vertical_angle=b.vertical_angle)
+            rec[b.name] = out[b.name].record()
+    return out, dict(path=str(path), units=rec)
+
+
+# =====================================================================================================
 # IDA-lite profile files
 # =====================================================================================================
 #: Profile-fit node names (:data:`PROFILE_QUANTITIES`) and the IDA-lite variables that give them: electron density
@@ -308,6 +486,27 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
 #: density, the carbon toroidal angular velocity.  Each variable's uncertainty is ``<variable>_err``.
 IDA_LITE_VARIABLES = {"EDENSFIT": "n_e", "ETEMPFIT": "T_e", "ITEMPFIT": "T_12C6", "ZDENSFIT": "n_12C6",
                       "TROTFIT": "omega_tor_12C6"}
+#: Dimensionless, length, electric-field and inverse-length units (factor to the SI unit).
+DIMENSIONLESS_UNITS = {"-": 1.0, "1": 1.0}
+LENGTH_UNITS = {"m": 1.0, "cm": 1e-2}
+EFIELD_UNITS = {"v/m": 1.0, "kv/m": 1e3}
+INVERSE_LENGTH_UNITS = {"1/m": 1.0, "m^-1": 1.0, "/m": 1.0}
+#: Further IDA-lite quantities (:func:`ida_lite_profiles` ``quantities=``): name -> (variable, unit table, SI unit,
+#: whether a grid point without a value is refused).  The effective charge is a profile like n_e (no missing point
+#: is accepted); the producing equilibrium's q and midplane major radius and the midplane E_r and d psi_N/dR are
+#: returned as stored, a point without a value (the file's fill value) kept as NaN and counted.
+IDA_LITE_QUANTITIES = {"zeff": ("Zeff", DIMENSIONLESS_UNITS, "-", True),
+                       "q": ("q", DIMENSIONLESS_UNITS, "-", False),
+                       "midplane_radius": ("Rmaj_midplane", LENGTH_UNITS, "m", False),
+                       "e_r": ("E_r", EFIELD_UNITS, "V/m", False),
+                       "dpsin_dr": ("dPsiN_dR_midplane", INVERSE_LENGTH_UNITS, "1/m", False)}
+#: Raw measurement points of an IDA-lite file (:func:`ida_lite_profiles` ``raw_points=``): profile-fit name ->
+#: (value variable, its uncertainty, its psi_N positions): the charge-exchange (CER) carbon density and temperature
+#: points the file's fits were made to, one row per stored time, padded with fill values.
+IDA_LITE_RAW_POINTS = {"ZDENSFIT": ("raw_n_12C6", "raw_n_12C6_err", "psin_n_12C6"),
+                       "ITEMPFIT": ("raw_T_12C6", "raw_T_12C6_err", "psin_T_12C6")}
+#: Magnitude above which a stored value is a netCDF fill marker, not data (a file convention).
+FILL_ABS_MIN = 1e30
 
 
 def _ida_attr(ds, key):
@@ -321,7 +520,7 @@ def _ida_attr(ds, key):
 
 
 def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
-                      nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"), units=None):
+                      nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"), units=None, quantities=(), raw_points=()):
     '''Fitted profiles at ``t`` [s] in SI units from an IDA-lite profile file (netCDF-4, read as HDF5), on its
     ``psi_n`` grid, in the form of :func:`profiles_at`.
 
@@ -337,10 +536,22 @@ def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
     @param max_offset_s Otherwise the stored time nearest ``t`` when it is at most this far from ``t`` (a file of one
     window holds one time, its window center); at least one of the two is required, neither has a default
     @param nodes Profile-fit names to read (:data:`IDA_LITE_VARIABLES`)
-    @param units ``{node: unit}`` for variables whose stored unit is empty or unknown
+    @param units ``{node: unit}`` for variables whose stored unit is empty or unknown (also ``{quantity: unit}`` for
+    ``quantities``)
+    @param quantities Further quantities to read (:data:`IDA_LITE_QUANTITIES`): ``"zeff"`` (the file's effective
+    charge, a profile: a missing point is refused), ``"q"``, ``"midplane_radius"``, ``"e_r"``, ``"dpsin_dr"`` (as
+    stored; a missing point stays NaN and is counted in ``quantity_units[name]["n_missing"]``)
+    @param raw_points Raw measurement points to read (:data:`IDA_LITE_RAW_POINTS`: ``"ZDENSFIT"``, ``"ITEMPFIT"``),
+    at the one stored time the slice uses (a slice between two stored times is refused for them: points are not
+    interpolated in time); padding removed (non-finite values or positions and fill values); an uncertainty that is
+    non-finite or a fill value is NaN; a file without the three variables gives None, with the reason recorded
     @result ``{"x", "x_units", "coordinate": "psi_n", "values": {node: array}, "errors": {node: array},
     "units": {node: record}, "coverage", "source", "variables": {node: variable}, "sha256", "time_window"}``
-    (``time_window``: the file's averaging windows as stored, when it has them)
+    (``time_window``: the file's averaging windows as stored, when it has them), and with ``quantities``:
+    ``"quantities": {name: array}``, ``"quantity_errors"``, ``"quantity_units"``; with ``raw_points``:
+    ``"raw_points": {node: {"value", "sigma", "psi_N", "units"} or None}``.  When the slice uses one stored time
+    (index ``"time_index"``), ``"slice_window"`` is that time's averaging window ``(start, end)`` as stored (the file
+    states no unit for it).
     '''
     import hashlib
     from .fit_inputs import transport_code_coverage
@@ -416,8 +627,142 @@ def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
             out["units"][name] = dict(rec, quantity=quantity, si=si)
             out["variables"][name] = var
             out["coverage"][name] = dict(cov, time_axis={"used": str(time_unit), "source": "caller"})
+        k_one = k0 if w == 0.0 else (k1 if w == 1.0 else None)    # the one stored time the slice uses, if any
+        if k_one is not None:
+            out["time_index"] = int(k_one)
+            if "time_window" in out:
+                out["slice_window"] = (out["time_window"]["start"][k_one], out["time_window"]["end"][k_one])
+        if quantities:
+            out.update(quantities={}, quantity_errors={}, quantity_units={})
+        for name in quantities:
+            if name not in IDA_LITE_QUANTITIES:
+                raise ValueError(f"no IDA-lite quantity {name!r}; known: {sorted(IDA_LITE_QUANTITIES)}")
+            var, table, si, refuse_missing = IDA_LITE_QUANTITIES[name]
+            if var not in f:
+                raise ValueError(f"IDA-lite file: no variable {var!r} (for {name})")
+            fac, rec = unit_factor(_ida_attr(f[var], "unit"), table, units.get(name), f"IDA-lite {var}")
+            vals = {}
+            for key in (var, var + "_err"):
+                if key not in f:
+                    continue
+                a = np.asarray(f[key][...], float)
+                if a.ndim != 2 or a.shape != (times.size, x.size):
+                    raise ValueError(f"IDA-lite {key}: shape {a.shape}, expected (time, psi_n) = "
+                                     f"{(times.size, x.size)} (a 3-D sample layout is not read)")
+                v = (1.0 - w) * a[k0] + w * a[k1]
+                if refuse_missing and not np.all(np.isfinite(v)):
+                    raise ValueError(f"IDA-lite {key}: {int(np.sum(~np.isfinite(v)))} grid points hold no value "
+                                     "(fill value) at the slice; refused (not filled)")
+                vals[key] = v * fac
+            if var + "_err" in f and _ida_attr(f[var + "_err"], "unit") not in ("", _ida_attr(f[var], "unit")):
+                raise ValueError(f"IDA-lite {var}_err: unit differs from {var}'s")
+            out["quantities"][name] = vals[var]
+            if var + "_err" in vals:
+                out["quantity_errors"][name] = vals[var + "_err"]
+            out["quantity_units"][name] = dict(rec, variable=var, si=si,
+                                               n_missing=int(np.sum(~np.isfinite(vals[var]))))
+        if raw_points:
+            out["raw_points"] = {}
+            if k_one is None:
+                raise ValueError("IDA-lite raw points belong to one stored time; the slice lies between two "
+                                 f"(weight {w:.4g}): use max_offset_s (the nearest stored time) to read them; refused")
+        for name in raw_points:
+            if name not in IDA_LITE_RAW_POINTS:
+                raise ValueError(f"no IDA-lite raw points for {name!r}; known: {sorted(IDA_LITE_RAW_POINTS)}")
+            val, err, pos = IDA_LITE_RAW_POINTS[name]
+            absent = [n for n in (val, err, pos) if n not in f]
+            if absent:
+                out["raw_points"][name] = None
+                out.setdefault("raw_points_absent", {})[name] = f"the file has no {absent}"
+                continue
+            fac, rec = unit_factor(_ida_attr(f[val], "unit"), PROFILE_QUANTITIES[name][1], units.get(name),
+                                   f"IDA-lite {val}")
+            if _ida_attr(f[err], "unit") not in ("", _ida_attr(f[val], "unit")):
+                raise ValueError(f"IDA-lite {err}: unit differs from {val}'s")
+            v, e, p = (np.asarray(f[n][k_one], float).ravel() for n in (val, err, pos))
+            with np.errstate(invalid="ignore"):
+                ok = np.isfinite(v) & np.isfinite(p) & (np.abs(v) < FILL_ABS_MIN) & (np.abs(p) < FILL_ABS_MIN)
+                e = np.where(np.isfinite(e) & (np.abs(e) < FILL_ABS_MIN), e, np.nan)
+            out["raw_points"][name] = {"value": v[ok] * fac, "sigma": e[ok] * fac, "psi_N": p[ok],
+                                       "units": dict(rec, si=PROFILE_QUANTITIES[name][2]),
+                                       "variables": (val, err, pos), "n_stored": int(v.size)}
     out["x"] = x
     return out
+
+
+def profile_on_grid(x, grid, values, what):
+    '''Values given on ``grid`` (e.g. an IDA-lite file's psi_N) at ``x`` by linear interpolation; ``x`` outside
+    ``grid`` (beyond 1e-9) is refused: no extrapolation.'''
+    x = np.asarray(x, float)
+    grid = np.asarray(grid, float)
+    if np.any(x < grid[0] - 1e-9) or np.any(x > grid[-1] + 1e-9):
+        raise ValueError(f"{what}: outside the file's grid: refused")
+    return np.interp(x, grid, values)
+
+
+def ida_lite_zeff_inputs(profiles, x, *, slice_time, thresholds, label=None):
+    '''The effective-charge candidates and rule of the checked-source Z_eff rule
+    (``TokaMaker.kinetic.zeff_sources``, ``zeff_source="checked"``) from an IDA-lite read
+    (:func:`ida_lite_profiles` with ``nodes`` holding ``"ZDENSFIT"``, ``quantities`` holding ``"zeff"`` and
+    ``"q"``, and ``raw_points`` holding ``"ZDENSFIT"`` when the file has them), on the fit's psi_N grid ``x``
+    (:func:`profile_on_grid`).
+
+    Candidates: ``"cer_carbon"`` (kind ``"impurity_density"``: the carbon density with its uncertainty and the raw
+    carbon-density points as ``fit_points``) and ``"vb_zeff"`` (kind ``"zeff"``: the file's effective charge with its
+    uncertainty).  The rule carries ``slice_time`` [s], the caller's ``thresholds`` (e.g.
+    ``KINETIC_DEFAULTS["zeff_thresholds"]["value"]``), ``|q|`` on ``x`` and, when the file states one, the slice's
+    averaging window as stored.
+
+    @result ``(candidates, rule)``: the ``zeff_candidates`` and ``zeff_rule`` of ``assemble_kinetic_inputs``
+    '''
+    g = profiles["x"]
+    lab = label or "IDA-lite file"
+    for need, where in (("ZDENSFIT", "values"), ("zeff", "quantities"), ("q", "quantities")):
+        if need not in (profiles.get(where) or {}):
+            raise ValueError(f"ida_lite_zeff_inputs: the read has no {need!r} in {where!r}")
+    cands = {"cer_carbon": dict(kind="impurity_density",
+                                value=profile_on_grid(x, g, profiles["values"]["ZDENSFIT"], "n_12C6"),
+                                provenance=f"{lab} n_12C6"),
+             "vb_zeff": dict(kind="zeff", value=profile_on_grid(x, g, profiles["quantities"]["zeff"], "Zeff"),
+                             provenance=f"{lab} Zeff")}
+    if "ZDENSFIT" in profiles.get("errors", {}):
+        cands["cer_carbon"]["sigma"] = profile_on_grid(x, g, profiles["errors"]["ZDENSFIT"], "n_12C6 sigma")
+    if "zeff" in profiles.get("quantity_errors", {}):
+        cands["vb_zeff"]["sigma"] = profile_on_grid(x, g, profiles["quantity_errors"]["zeff"], "Zeff sigma")
+    raw = (profiles.get("raw_points") or {}).get("ZDENSFIT")
+    if raw is not None:
+        cands["cer_carbon"]["fit_points"] = dict(value=raw["value"], sigma=raw["sigma"], psi_N=raw["psi_N"],
+                                                 label=f"{lab} raw impurity-density points")
+    rule = dict(slice_time=slice_time, thresholds=dict(thresholds),
+                q=np.abs(profile_on_grid(x, g, profiles["quantities"]["q"], "q")))
+    if profiles.get("slice_window") is not None:
+        rule["slice_window"] = tuple(profiles["slice_window"])
+    return cands, rule
+
+
+def ida_lite_mse_er(profiles, label=None):
+    '''The E_r table of the MSE correction (``mse_er=dict(er=...)`` of :func:`.fit_inputs.kinetic_inputs`) from an
+    IDA-lite read with ``quantities`` holding ``"e_r"`` and ``"dpsin_dr"``: the file's psi_N, E_r and d psi_N/dR at
+    the outboard midplane at the points where all three hold a value.'''
+    q = profiles.get("quantities") or {}
+    if "e_r" not in q or "dpsin_dr" not in q:
+        raise ValueError("ida_lite_mse_er: read the file with quantities=('e_r', 'dpsin_dr', ...)")
+    g = np.asarray(profiles["x"], float)
+    m = np.isfinite(g) & np.isfinite(q["e_r"]) & np.isfinite(q["dpsin_dr"])
+    return dict(psi_n=g[m], e_r=q["e_r"][m], dpsin_dr=q["dpsin_dr"][m],
+                source=(label or "IDA-lite file") + " E_r and dpsi_N/dR at the outboard midplane")
+
+
+def ida_lite_midplane_radius(profiles, label=None):
+    '''``(psi_N, R, label)`` of the producing equilibrium's outboard-midplane major radius from an IDA-lite read with
+    ``quantities`` holding ``"midplane_radius"``: the file's grid up to and including the first point beyond
+    psi_N = 1 (the ``midplane_radius`` argument of ``assemble_kinetic_inputs``).'''
+    q = profiles.get("quantities") or {}
+    if "midplane_radius" not in q:
+        raise ValueError("ida_lite_midplane_radius: read the file with quantities=('midplane_radius', ...)")
+    g = np.asarray(profiles["x"], float)
+    n_in = int(np.searchsorted(g, 1.0, side="right")) + 1
+    return g[:n_in], q["midplane_radius"][:n_in], (label or "IDA-lite file") + " Rmaj_midplane"
 
 
 class IdaLiteNotCovered(ValueError):

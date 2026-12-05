@@ -31,9 +31,14 @@ order of use:
   fit of one slice in one call;
 * :mod:`.profiles` -- profile fits in SI units (:func:`profiles_at`) or from an IDA-lite profile file
   (:func:`ida_lite_profiles`, the preferred input with the profile fits as a stated fallback in
-  :func:`kinetic_inputs`), neutral beams (:func:`neutral_beams`) and the
+  :func:`kinetic_inputs`; its effective charge, raw points, E_r and midplane radius to the fit's inputs with
+  :func:`ida_lite_zeff_inputs`, :func:`ida_lite_mse_er`, :func:`ida_lite_midplane_radius`), neutral beams
+  (:func:`neutral_beams`, or :func:`beams_from_nbi_ids` and :func:`beam_optics_from_nbi_ids` with the beam lines of an
+  IMAS ``nbi`` description) and the
   E_r correction of the MSE angles (:func:`er_from_profile_fits`, :func:`mse_er_on_chords`, :func:`er_correct_mse`);
 * :mod:`.equilibrium` -- the EFIT run's g-file of a slice, written with TokaMaker's writer (:func:`write_gfile`);
+* :mod:`.kinetic_defaults` -- :data:`KINETIC_DEFAULTS`, the stated defaults of a kinetic fit of one slice, each with
+  its source;
 * :mod:`.checks` -- optional quality checks that return a report and steer nothing (:func:`thomson_check`).
 
 Every public name is importable from this package (``from OpenFUSIONToolkit.machines import d3d``).
@@ -62,7 +67,9 @@ Sign conventions assumed here (each is stated where it is used):
   the signed fields (``B_phi = F/R`` with the sign of F), so no orientation is folded in here; whether a delivered
   set of coefficients already absorbs a field direction is the provider's convention and is not checked here;
 * beams: the beam-line geometry is the caller's; a beam's ``direction`` (+1 co-Ip) is the caller's injection
-  direction along phi times the sign of the measured plasma current;
+  direction along phi times the sign of the measured plasma current (with an IMAS ``nbi`` description,
+  :func:`beams_from_nbi_ids`: its ``beamlets_group.direction``, +1 counter-clockwise seen from above, times that
+  sign);
 * coil currents: amperes per turn of the machine description; the solver's are per turn of the mesh coil
   (:func:`coil_turns_check`).
 
@@ -82,10 +89,15 @@ from .fetch import (BEAM_FIELDS, BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODE
                     request_nodes, run_command, run_fetch)
 from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_SIGMA_SOURCES, KINETIC_PARTS,
                          PROFILE_FALLBACKS, TransportCodeNotCovered, coil_turns_check, discharge_orientation,
+                         efit_averaging_window,
                          kinetic_inputs, slice_tables, to_constraints, to_measurement_set, transport_code_coverage,
                          transport_code_sources, transport_code_values)
-from .profiles import (IDA_LITE_VARIABLES, IdaLiteNotCovered, er_correct_mse, er_force_balance, er_from_profile_fits,
-                       ida_lite_profiles, midplane_map, mse_er_on_chords, neutral_beams, profiles_at)
+from .kinetic_defaults import KINETIC_DEFAULTS, KINETIC_DEFAULTS_VERSION
+from .profiles import (IDA_LITE_QUANTITIES, IDA_LITE_RAW_POINTS, IDA_LITE_VARIABLES, BeamSplitOutsideWindow,
+                       IdaLiteNotCovered, beam_optics_from_nbi_ids, beams_from_nbi_ids, er_correct_mse,
+                       er_force_balance, er_from_profile_fits, ida_lite_midplane_radius, ida_lite_mse_er,
+                       ida_lite_profiles, ida_lite_zeff_inputs, midplane_map, mse_er_on_chords, neutral_beams,
+                       profile_on_grid, profiles_at)
 from .shot_file import (ITEMS, STATUSES, add_kfile, describe_shot_file, load_device, node_records, read_shot_file,
                         store_device, store_device_file, time_coverage)
 from .tables import (E_COIL_ROLE_DEFAULT, E_COIL_ROLES, EFIT_DEFAULTS, FLUX_OFFSET_MODELS, EFIT_REQUIRED_NODES, ChannelTable, SliceTables, efit_array_tables, flux_gauge,
@@ -109,11 +121,15 @@ __all__ = [
     "FIT_KINDS", "IP_SIGMA_SOURCES", "COIL_TURN_CONVERSIONS", "coil_turns_check", "slice_tables", "kinetic_inputs",
     "to_measurement_set", "to_constraints", "discharge_orientation", "transport_code_coverage",
     "transport_code_values", "transport_code_sources", "FAST_ION_SOURCES", "PROFILE_FALLBACKS",
-    "TransportCodeNotCovered",
+    "TransportCodeNotCovered", "efit_averaging_window",
     # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file
     "KINETIC_PARTS", "profiles_at", "ida_lite_profiles", "IDA_LITE_VARIABLES", "IdaLiteNotCovered",
     "neutral_beams", "er_force_balance", "er_from_profile_fits", "midplane_map", "mse_er_on_chords",
-    "er_correct_mse", "gfile_arrays", "write_gfile",
+    "er_correct_mse", "gfile_arrays", "write_gfile", "IDA_LITE_QUANTITIES", "IDA_LITE_RAW_POINTS",
+    "profile_on_grid", "ida_lite_zeff_inputs", "ida_lite_mse_er", "ida_lite_midplane_radius", "beams_from_nbi_ids",
+    "beam_optics_from_nbi_ids", "BeamSplitOutsideWindow",
+    # stated defaults
+    "KINETIC_DEFAULTS", "KINETIC_DEFAULTS_VERSION",
     # checks
     "thomson_check",
 ]

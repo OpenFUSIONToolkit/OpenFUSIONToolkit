@@ -55,7 +55,8 @@ def arrays_at(k):
 
 def efit_server(tree=TREE, mtime_units="ms", drop=(), a_times=None):
     '''Synthetic EFIT nodes: per-time arrays as (time, channel), per-time scalars as (time,), MTIME (time,); the
-    reference flux PSIREF with the a-file results, on their time base ATIME: the indices ``a_times`` of MTIME (all)'''
+    reference flux PSIREF and the averaging half-width TAVEM with the a-file results, on their time base ATIME: the
+    indices ``a_times`` of MTIME (all)'''
     rows = [arrays_at(k) for k in range(MT.size)]
     out = {}
     for key in rows[0]:
@@ -67,7 +68,8 @@ def efit_server(tree=TREE, mtime_units="ms", drop=(), a_times=None):
     ka = list(range(MT.size)) if a_times is None else list(a_times)
     a = f"\\{tree}::TOP.RESULTS.AEQDSK."
     out.update({a + "PSIREF": {"data": np.array([rows[k]["PSIREF"][0] for k in ka]), "units": ""},
-                a + "ATIME": {"data": MT[ka].copy(), "units": mtime_units}})
+                a + "ATIME": {"data": MT[ka].copy(), "units": mtime_units},
+                a + "TAVEM": {"data": 0.01 * np.ones(len(ka)), "units": "s"}})
     g = f"\\{tree}::TOP.RESULTS.GEQDSK."
     out.update({g + "BCENTR": {"data": -2.0 * np.ones(MT.size), "units": "T"}, g + "RZERO": {"data": 1.6955},
                 g + "GTIME": {"data": MT.copy(), "units": "ms"}})
@@ -183,7 +185,7 @@ def test_fetch_round_trip_and_layout(tmp_path, device):
     # no transfer file is left, locally or on the login host
     assert not os.path.exists(path + ".transfer") and os.listdir(tmp_path / "scratch") == []
     text = d3d.describe_shot_file(path)
-    assert "discharge 12345" in text and re.search(r"magnetics +MYEFIT: fetched \(36 nodes stored, 0 not", text)
+    assert "discharge 12345" in text and re.search(r"magnetics +MYEFIT: fetched \(37 nodes stored, 0 not", text)
     assert re.search(r"mse +not requested", text)
 
 
@@ -224,7 +226,7 @@ def test_mse_is_opt_in_and_only_mse_nodes_are_pulled(tmp_path):
     assert req == ["MTIME", "SILOPT", "FWTSI", "EXPMPI", "FWTMP2", "FCCURT", "FWTFC", "ECCURT", "FWTEC", "PLASMA"]
     opt = [n.expression.rsplit(".", 1)[1] for n in nodes["magnetics"] if not n.required]
     assert {"SIGSIL", "SIGMPI", "SIGFCC", "SIGECC", "SIGPASMA", "CHIFCC", "CHIECC", "CHIPASMA", "FWTPASMA", "PSIREF",
-            "ATIME", "FWTDIA", "CHIDFLUX", "CSILOP", "BCENTR"} <= set(opt) and len(opt) == 26
+            "ATIME", "TAVEM", "FWTDIA", "CHIDFLUX", "CSILOP", "BCENTR"} <= set(opt) and len(opt) == 27
     m = d3d.request_nodes(efit_tree=TREE, mse=True)["mse"]
     assert [n.expression.rsplit(".", 1)[1] for n in m if not n.required] == ["SIGGAM", "CMGAM", "CHIGAM", "A5GAM",
                                                                               "A6GAM", "A7GAM"]
@@ -655,7 +657,7 @@ def test_stored_tree_shape_fetches_magnetics_and_mse(tmp_path, device):
     assert M + "A7GAM" in data["meta"]["status"]["mse"][TREE]["missing_optional"]
     assert data["efit"][TREE]["measurements"]["MTIME"]["units"] == ""
     assert data["efit"][TREE]["measurements"]["SIGSIL"]["status"] == "not available"
-    assert re.search(r"magnetics +MYEFIT: fetched \(24 nodes stored, 12 not available\)", d3d.describe_shot_file(path))
+    assert re.search(r"magnetics +MYEFIT: fetched \(25 nodes stored, 12 not available\)", d3d.describe_shot_file(path))
     # the folded weights give every uncertainty but the plasma current's and the E-coils', which must be given (the
     # E-coils, fitted by default, held here): never assumed
     with pytest.raises(ValueError, match=r"e_coil_role='fitted' \(the default role\).*State e_coil_sigma"):

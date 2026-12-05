@@ -101,6 +101,47 @@ def _psiref_at(node, data, t_slice):
                                          "n_times": int(tb.size), "match": "exact time"}
 
 
+def efit_averaging_window(data, t, *, source=None, units=None):
+    '''The EFIT run's averaging window of the measurements at the slice ``t`` [s]: ``2 x TAVEM`` (EFIT input
+    documentation: ``TAVEM`` is the half-width of the window over which the run averaged its measurements), from the
+    run's a-file block (fetched with the ``magnetics`` item, :data:`.fetch.AEQDSK_NODES`) on its own time base
+    ``ATIME`` by exact time match (:data:`EFIT_TIME_MATCH_RTOL`; no interpolation, no nearest time).  The stored
+    time unit of ``TAVEM`` is used (:data:`.shot_file.TIME_UNITS`); an empty or unknown one is refused unless stated
+    (``units="s"`` or ``"ms"``).  The result is what ``slice_tables(..., time_window=...)`` takes.
+
+    @result ``(time_window_s, record)``; the record holds ``tavem_s``, the node, its stored unit and the time match
+    '''
+    data = sf._as_data(data)
+    src = _efit_source(data, source)
+    node = (data["efit"][src].get("aeqdsk") or {}).get("TAVEM")
+    if not node or node.get("status") != "fetched":
+        why = "not in the file" if not node else node.get("reason", "not available")
+        raise ValueError(f"EFIT run {src!r}: TAVEM {why}: fetch the magnetics item again with this version, or "
+                         "state time_window yourself")
+    tb, how = sf.time_base(node, data)
+    if tb is None:
+        raise ValueError(f"TAVEM of the EFIT run: its time base is not usable: {how}")
+    hit = np.flatnonzero(np.abs(tb - t) <= EFIT_TIME_MATCH_RTOL * abs(t))
+    if hit.size != 1:
+        raise ValueError(f"t = {t:.9g} s: the EFIT run's a-file time base ATIME holds this time {hit.size} times "
+                         "(exactly one is needed: no interpolation, no nearest time); refused")
+    stored = str(node.get("units", "") or "")
+    key = str(units if units is not None else stored).replace(" ", "").lower()
+    if key not in TIME_UNITS:
+        raise ValueError(f"TAVEM: {'stated' if units is not None else 'stored'} unit {key!r} is not a time unit of "
+                         f"{sorted(TIME_UNITS)}; state it with units='s' or 'ms'")
+    skey = stored.replace(" ", "").lower()
+    if units is not None and skey in TIME_UNITS and TIME_UNITS[skey] != TIME_UNITS[key]:
+        raise ValueError(f"TAVEM: stated unit {units!r} contradicts the stored unit {stored!r}; refused")
+    k = int(hit[0])
+    tavem = float(_row(node, "TAVEM", tb, k)[0]) * TIME_UNITS[key]
+    if not (np.isfinite(tavem) and tavem > 0):
+        raise ValueError(f"TAVEM at t = {t:.9g} s is {tavem!r}: not a positive half-width; refused")
+    return 2.0 * tavem, {"tavem_s": tavem, "node": node.get("expression"), "units": stored,
+                         "unit_source": "caller" if units is not None else "server", "time_base": how, "index": k,
+                         "match": "exact time", "rule": "time_window = 2 x TAVEM (TAVEM: half-width)"}
+
+
 def _nearest(tb, t, tol, what):
     i = int(np.argmin(np.abs(tb - t)))
     if abs(tb[i] - t) > tol:
