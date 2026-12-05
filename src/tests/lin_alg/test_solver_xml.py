@@ -34,7 +34,8 @@ xml_template = """
 """
 
 # Common setup function and process handling
-def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1, direct_ilu=False, expect_abort=None):
+def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1, direct_ilu=False, expect_abort=None,
+              superlu=False, superlu_single=False):
     os.chdir(test_dir)
     petsc_flag=('T' if petsc else 'F')
     nbase = 3
@@ -42,10 +43,12 @@ def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1,
         nbase = 2 # Distribute finest level for MPI runs
     with open('oft.in','w+') as fid:
         fid.write(oft_in_template.format(petsc_flag,nbase,ppn))
-        if cell_parts > 0 or test_type != 1 or direct_ilu:
+        if cell_parts > 0 or test_type != 1 or direct_ilu or superlu or superlu_single:
             direct_ilu_flag = 'T' if direct_ilu else 'F'
-            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n test_type={1}\n direct_ilu={2}\n/\n".format(
-                cell_parts, test_type, direct_ilu_flag))
+            superlu_flag = 'T' if superlu else 'F'
+            superlu_single_flag = 'T' if superlu_single else 'F'
+            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n test_type={1}\n direct_ilu={2}\n need_superlu={3}\n need_superlu_single={4}\n/\n".format(
+                cell_parts, test_type, direct_ilu_flag, superlu_flag, superlu_single_flag))
     if direct_ilu:
         return run_OFT("./test_solver_xml oft.in", nprocs, 60, expect_abort=expect_abort)
     with open('oft_in.xml','w+') as fid:
@@ -282,6 +285,125 @@ def test_gmres_schwarz(schwarz_type):
     assert validate_result(iteration_count,converged_error)
 
 #============================================================================
+# Native ILU(0) options from XML (restricted Schwarz sub-solver as above, with the "native" package
+# named, as these options apply to it only and the default package is "mkl" in MKL builds): a
+# small-pivot threshold leaves the factorization of this well-conditioned operator unchanged, while a
+# diagonal shift factors a perturbed operator and so weakens the preconditioner; the threaded
+# (level-scheduled) solve gives the same results up to rounding, so disabling it does not change
+# the iteration count
+@pytest.mark.parametrize("ilu_opts", ("pivot_tol", "diag_shift", "threaded"))
+def test_gmres_schwarz_ilu_options(ilu_opts):
+    opts = {"pivot_tol": "<pivot_tol>1.E-8</pivot_tol>",
+            "diag_shift": "<pivot_tol>0.0</pivot_tol><diag_shift>0.5</diag_shift>",
+            "threaded": "<threaded>F</threaded>"}[ilu_opts]
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="add_schwarz">
+            <nlocal>4</nlocal>
+            <overlap>1</overlap>
+            <type>restricted</type>
+            <pre type="ilu"><package>native</package>{0}</pre>
+        </pre>
+    </solver>
+    """.format(opts)
+    iteration_count = {"pivot_tol": 58, "diag_shift": 111, "threaded": 58}[ilu_opts]
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file,petsc=False)
+    assert validate_result(iteration_count,converged_error)
+
+#============================================================================
+# SuperLU ILUTP ("super" package) options from XML (restricted Schwarz sub-solver as above): the
+# default drop tolerance (1E-3) keeps much more fill than ILU(0) and needs far fewer iterations (18
+# against 58); a larger drop tolerance keeps less fill and needs more, and a tight fill bound (twice
+# the non-zeros of the matrix) drops by size alone and is weaker than ILU(0); the MILU variant and
+# natural column ordering are weaker on this operator; the pivoting options leave the
+# factorization of this operator essentially unchanged. Skipped without SuperLU. The counts are the
+# same with SuperLU 6 and 7; with the natural ordering the count depends most on the METIS partition
+# of the 4 subdomains (26 with METIS built by build_libs.py, which enables its own random number
+# generator, GKRAND; 33 with distribution METIS packages, which use the C library's).
+@pytest.mark.parametrize("ilu_opts", ("default", "drop_tol", "fill_factor", "milu", "col_perm", "pivoting"))
+def test_gmres_schwarz_ilut_options(ilu_opts):
+    opts = {"default": "",
+            "drop_tol": "<drop_tol>1.E-2</drop_tol>",
+            "fill_factor": "<fill_factor>2.0</fill_factor>",
+            "milu": "<milu>2</milu>",
+            "col_perm": "<col_perm>0</col_perm>",
+            "pivoting": "<fill_tol>1.E-4</fill_tol><pivot_thresh>1.0</pivot_thresh>"}[ilu_opts]
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="add_schwarz">
+            <nlocal>4</nlocal>
+            <overlap>1</overlap>
+            <type>restricted</type>
+            <pre type="ilu"><package>super</package>{0}</pre>
+        </pre>
+    </solver>
+    """.format(opts)
+    iteration_count = {"default": 18, "drop_tol": 22, "fill_factor": 66,
+                       "milu": 20, "col_perm": 26, "pivoting": 18}[ilu_opts]
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file,petsc=False,superlu=True)
+    assert validate_result(iteration_count,converged_error)
+
+#============================================================================
+# SuperLU ILUTP sub-solver of block-Jacobi and restricted Schwarz (4 subdomains, as above) in double
+# and single (FP32, <single_prec>T</single_prec>) precision: the FP32 factors drop the same entries
+# (the tolerances are relative, so the FP32 scaling does not change them) and need as many
+# iterations as the FP64 ones. Skipped without SuperLU, and FP32 also without its FP32 routines.
+# Block-Jacobi without overlap depends strongly on the METIS partition of the 4 blocks: the counts are
+# those with METIS built by build_libs.py (GKRAND); distribution METIS packages give 62.
+@pytest.mark.parametrize("single_prec", ("F", "T"))
+@pytest.mark.parametrize("pre_type", ("block_jacobi", "add_schwarz"))
+def test_gmres_ilut_single_prec(pre_type, single_prec):
+    overlap_line = {"block_jacobi": "",
+                    "add_schwarz": "\n            <overlap>1</overlap><type>restricted</type>"}[pre_type]
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="{0}">
+            <nlocal>4</nlocal>{1}
+            <pre type="ilu">
+                <package>super</package>
+                <single_prec>{2}</single_prec>
+            </pre>
+        </pre>
+    </solver>
+    """.format(pre_type, overlap_line, single_prec)
+    iteration_count = {"block_jacobi": 69, "add_schwarz": 18}[pre_type]
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file,petsc=False,superlu=True,superlu_single=(single_prec == "T"))
+    assert validate_result(iteration_count,converged_error)
+
+#============================================================================
+# Native ILU(0) on the whole process-local subdomain (Schwarz with one block, applied from serial
+# code, where the level-scheduled solve may use all threads) with and without threading (the
+# "native" package named, see above): the threaded solve is the same as the serial one up to
+# rounding (eg. from fused multiply-add contraction), so the iteration count is the same
+@pytest.mark.parametrize("threaded", ("T", "F"))
+def test_gmres_schwarz_ilu_threaded(threaded):
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="add_schwarz">
+            <nlocal>1</nlocal>
+            <overlap>1</overlap>
+            <type>restricted</type>
+            <pre type="ilu"><package>native</package><threaded>{0}</threaded></pre>
+        </pre>
+    </solver>
+    """.format(threaded)
+    iteration_count = 58
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file,petsc=False)
+    assert validate_result(iteration_count,converged_error)
+
+#============================================================================
 # Native overlapping Schwarz selected from XML: one subdomain per process grown by one layer
 # across processes
 @pytest.mark.mpi
@@ -449,9 +571,11 @@ def test_gmres_bjacobi_groups_invalid(nlocal, groups, expected_err):
 
 
 #============================================================================
-# Native LU and ILU single-precision (FP32) XML configuration tests
+# Native LU and ILU single-precision (FP32) XML configuration tests. The block-Jacobi counts depend
+# on the METIS partition of the 4 blocks: they are those with METIS built by build_libs.py (GKRAND),
+# as in CI; distribution METIS packages give 78 (ILU) and 62 (LU).
 @pytest.mark.parametrize("pre_type,overlap_line,iteration_count", (
-    ("block_jacobi", "", 95),
+    ("block_jacobi", "", 92),
     ("add_schwarz", "\n            <overlap>1</overlap>", 58),
 ))
 def test_gmres_native_ilu_single_prec(pre_type, overlap_line, iteration_count):
@@ -489,7 +613,34 @@ def test_gmres_native_lu_single_prec():
         </pre>
     </solver>
     """
-    iteration_count = 72
+    iteration_count = 69
     converged_error = 5.1147216970434615
     assert xml_setup(xml_file, petsc=False)
     assert validate_result(iteration_count, converged_error)
+
+#============================================================================
+# SuperLU ILUTP sub-solver of Schwarz (one subdomain per process grown by one layer across
+# processes, as above) and of block-Jacobi with boundary overlap (full local matrix) on 2 processes,
+# in double and single (FP32) precision (same iteration counts). Skipped without SuperLU, and FP32
+# also without its FP32 routines.
+@pytest.mark.mpi
+@pytest.mark.parametrize("single_prec", ("F", "T"))
+@pytest.mark.parametrize("pre_type", ("add_schwarz", "block_jacobi"))
+def test_gmres_ilut_mpi2(pre_type, single_prec):
+    pre_opts = {"add_schwarz": "<overlap>1</overlap><type>restricted</type>",
+                "block_jacobi": "<boverlap>T</boverlap>"}[pre_type]
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="{0}">
+            <nlocal>1</nlocal>
+            {1}
+            <pre type="ilu"><package>super</package><drop_tol>1.E-3</drop_tol><single_prec>{2}</single_prec></pre>
+        </pre>
+    </solver>
+    """.format(pre_type, pre_opts, single_prec)
+    iteration_count = {"add_schwarz": 9, "block_jacobi": 21}[pre_type]
+    converged_error = 0.6394036978170452
+    assert xml_setup(xml_file,petsc=False,nprocs=2,superlu=True,superlu_single=(single_prec == "T"))
+    assert validate_result(iteration_count,converged_error)
