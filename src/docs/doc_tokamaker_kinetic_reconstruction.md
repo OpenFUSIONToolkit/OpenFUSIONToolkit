@@ -504,6 +504,7 @@ change is made on a copy that replaces the file only when complete, so a fetch t
 | `/efit/<tree>/geqdsk/<NODE>` | `BCENTR`, `RZERO`, `GTIME`; the rest of the g-file block with `equilibrium=True` |
 | `/efit/<tree>/mse/<NODE>` | MSE arrays and geometry |
 | `/efit/<source>/kfiles/<name>` | k-file text, origin, SHA-256, slice time |
+| `/efit/<source>/kfiles_mse_er/<name>` | the same, for k-files of a run with EFIT's own MSE E_r correction on (`MSE_USECER = 1`; `d3d.add_kfile(..., item='kfiles_mse_er')` refuses any other) |
 | `/thomson/<tree>/<SYSTEM>/<QUANTITY>` | Thomson scattering |
 | `/profiles/<tree>/<NODE>` | fitted profiles |
 | `/beams/<tree>/<BEAM>/<FIELD>` | neutral beams |
@@ -704,8 +705,10 @@ magnetics with `TAVEM` and `PSIREF`, MSE, the g-file block, the beam nodes of `b
 OMAS description of the discharge's period), plus a k-file of the EFIT run at every time in `times`. The k-file is
 copied when you name it (`kfiles=[<path on the login host>]`, which takes precedence), else generated on the login
 host from the run's own snap namelist (`\<EFIT tree>::TOP.NAMELIST`) with `write_kfile` on and EFIT's own MSE E_r
-correction off (`mse_usecer=0`, an option): EFIT in input mode 5 (k-files only, no solve) in a new directory under the
-connection's scratch directory, removed after the copy. EFIT's environment on the login host is an option with the
+correction off (`mse_usecer=0`): EFIT in input mode 5 (k-files only, no solve) in a new directory under the
+connection's scratch directory, removed after the copy. With `profile_tree` a second k-file per time is generated the
+same way with EFIT's own correction on (`mse_usecer=1`, `mse_certree` an option) and stored apart
+(`/efit/<tree>/kfiles_mse_er`); a k-file of one kind never counts as the other. EFIT's environment on the login host is an option with the
 facility's documented values as defaults (`efit_setup`, `efit_executable`, `efit_grid`).
 `dry_run=True` lists every command, the tree check and the generation's included.
 
@@ -728,15 +731,19 @@ Profile fits instead of IDA-lite (explicit only). A slice without an IDA-lite fi
 facility's automatic profile fits (ZIPFIT) as the profile source; they are never used automatically:
 ```python
 d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas>', profile_tree='<profile-fit tree>')
-fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<mesh>.h5', beam_description='<nbi>.h5', profile_source='profile_fits',
-                            ida_lite='<IDA-lite file, optional>')
+fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<mesh>.h5', beam_description='<nbi>.h5', profile_source='profile_fits')
 ```
 n_e, T_e, T_i (the carbon temperature) and the carbon density are read at the slice (`d3d.profiles_at`, linear in time
 between stored times at most 40 ms apart; stored times in ms), interpolated onto normalized toroidal rho 0..1 and
 placed on the fit's own surfaces by it. Z_eff is the named candidate of the carbon-density fit (Z = 6; the checked
-rule is not used) and no midplane radius is supplied. The MSE E_r correction and the T_i coverage points come from the
-IDA-lite file when you give one; without it the E_r comes from the profile fits (`d3d.er_from_profile_fits`, with the
-rotation sign, poloidal-rotation rule and units you state in `profile_fit_er`) and there are no T_i coverage points.
+rule is not used) and no midplane radius is supplied. The MSE is EFIT's own E_r-corrected MSE: the MSE block
+(`TGAMMA`, `SGAMMA`, `FWTGAM` and the chord geometry) of the run's k-file at the slice generated with EFIT's correction
+on, which corrects for the toroidal-rotation term only. It is refused when the file holds no such k-file at the slice,
+when the stored k-file does not switch the correction on, or when EFIT did not apply it (`TGAMMA` equal to
+`TGAMMAUNCOR`, as EFIT leaves it when it finds no rotation data). The discharge file holds no ion-temperature
+measurement points, so the T_i coverage check refuses such a slice (`TiCoverageRefused`); a source of T_i points for
+this route is not settled. With an IDA-lite file (`ida_lite=`) the MSE E_r correction and the T_i coverage points come
+from it, as on the default route.
 `fit.record['kinetics']['sources_of']` states the source of the profiles, the MSE E_r, Z_eff, the T_i coverage points
 and the midplane radius. Known differences from the IDA-lite route on the DIII-D validation suite: the pedestal sits
 0.03-0.04 further in in psi_N, q95 is about 0.2 lower, and slices whose edge Z_eff from the carbon-density fit exceeds
@@ -748,6 +755,8 @@ and the midplane radius. Known differences from the IDA-lite route on the DIII-D
 | `TreeNotFound: tree ... cannot be opened for discharge ...` | a named tree does not exist for the discharge: check the tree name and the discharge number |
 | `KfileGenerationError: ... Invalid line in namelist` | the stored snap namelist holds a line this EFIT build rejects: pass `kfiles=[...]`, or fetch with `generate_kfile=False` and state `ip_sigma` / `e_coil_sigma` in the fit |
 | `KineticInputMissing: ... holds no k-file of <tree>` | fetch it with `fetch_kinetic`, or state the uncertainties in A |
+| `mse_from_kfile=True: no k-file of EFIT run ... with EFIT's MSE E_r switch on` | profile fits without an IDA-lite file: fetch with `fetch_kinetic(..., profile_tree=...)`, which generates it |
+| `TiCoverageRefused` (profile fits, no IDA-lite file) | no ion-temperature points on this route: give `ida_lite=` |
 | `KineticOverrideRefused: unknown override(s)` | name a key of `d3d.KINETIC_DEFAULTS` |
 | `PlasmaCurrentDirectionRefused` | a negative plasma current is not supported yet: the EFIT run's g-file is read with COCOS 1, which is right only for a positive current |
 | `SolverOutputBuffered` | set `GFORTRAN_UNBUFFERED_PRECONNECTED=y` before Python starts |
