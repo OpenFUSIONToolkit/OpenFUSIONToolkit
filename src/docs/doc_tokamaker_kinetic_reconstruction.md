@@ -470,7 +470,7 @@ times.
 | `kfiles=[...]` | `kfiles` | none | k-files copied from absolute paths on the login host (`d3d.add_kfile` stores local ones) |
 | `thomson_tree` | `thomson` | off | Thomson density and temperature with errors, time, R, Z (`thomson_systems`, `thomson_revision`) |
 | `profile_tree` | `profiles` | off | fitted n_e, T_e, T_i, n_imp and rotation profiles |
-| `beam_tree` | `beams` | off | power, time, voltage and gas of each neutral beam |
+| `beam_tree` | `beams` | off | power (by its tag and by the source's node path), time, voltage, the source's scalar voltage and gas of each neutral beam |
 | `transport_tree` | `transport_code` | off | stored fast-ion pressure and driven current |
 | `extra=[(tree, expression)]` | `extra` | none | any further node |
 
@@ -634,13 +634,23 @@ data = kinetic_slice_data(ki['measurements'], ki['kinetics'], sources, eq['bound
 The result holds the measurement set (`ki['measurements']`), the profile fits in m^-3, eV and rad/s with their unit
 table (`ki['profiles']['units']`), the assembled kinetic inputs (`ki['kinetics']`), the neutral beams as the sources
 module's `NeutralBeam` objects (`ki['beams']`), the stored transport-code sources when asked for
-(`transport_code=dict(source=..., rho=..., max_gap_s=...)`; a time the run does not cover is refused), the EFIT run's
+(`transport_code=dict(source=..., rho=..., max_gap_s=...)`, `rho='stored'` for the run's own radial grid; a time
+the run does not cover is refused), which source of the fast-ion pressure and the driven current the slice uses
+(`fast_ion_source=`: `'beam_model'`, the default, `'transport_code'` or `'transport_code_where_covered'`; recorded in
+`ki['fast_ion_source']`, with the transport-code sources in `ki['sources']` when that route is used), the EFIT run's
 g-file written with TokaMaker's writer, its boundary, its g-file geometry (`eq['geometry']`, the beam model's
 geometry as in "From a g-file and measured data to a fit"), the starting flux as a callable of the solver's nodes
 (`eq['start']`) and the starting current (`eq['jphi']`) (`ki['equilibrium']`), the discharge's directions and the
 signed `F0` (`ki['F0']`). A part asked for that cannot be built raises; nothing is skipped silently. Profile units:
 an empty or unknown stored unit is refused unless stated (`profiles=dict(..., units={'ITEMPFIT': 'keV'})`; a time
-dimension stored with no unit: `time_axis=(1, 'ms')`).
+dimension stored with no unit: `time_axis=(1, 'ms')`; for the beam nodes `beams=dict(..., time_axis='ms')`).
+Beams: the power is read from the node fetched by its tag, else by the source's node path (both holding different
+data is refused); the full energy from the time-dependent voltage, else from the source's stored scalar voltage; the
+node and rule used are recorded per beam (`ki['beam_record']`).
+Profiles from an IDA-lite file: `profiles=dict(ida_lite=dict(path=..., time_unit='ms', max_offset_s=...),
+fallback='profile_fits', max_gap_s=..., coordinate=...)` reads n_e, T_e, the carbon temperature (as T_i), the carbon
+density and rotation on the file's psi_N (`d3d.ida_lite_profiles`); the profile fits of the discharge file are used
+only as the stated fallback when the IDA-lite file is absent or does not cover the slice (`ki['profiles']['route']`).
 What stays yours: the beam-line geometry and energy fractions (not in the beam nodes), the power below which a beam
 counts as off, the Z_eff rule's thresholds and candidates, the ion-temperature coverage points, the fast-ion density,
 the profile coordinate, the beam deposition model (`TokaMaker.sources`, on `eq['geometry']`; `sources` and the
@@ -668,6 +678,8 @@ between the Thomson points and the fitted profiles.
 | `pass mesh_coil_turns=...` | the coil currents are checked against the solver mesh's coil turns: pass them |
 | `stored unit '' is empty` | state the unit of that node (`units={node: unit}`) |
 | `profile fit ...: no time base` | the profile fits' time dimension has no stored unit: state it (`time_axis=(dimension, unit)`, e.g. `(1, 'ms')`) |
+| `beam ...: power node ... has no usable time base` | the beam nodes' time dimension has no stored unit: state it (`beams=dict(..., time_axis='ms')`) |
+| `beam ...: the power by tag ... and by node path ... differ` | the two power nodes of a beam disagree: check which is right before fitting |
 | `kfile=True: name the uncertainty model with sigma_model=...` | the k-file route has no default model: name one |
 | `holds discharge A, not B` | the file belongs to another discharge: one file per discharge |
 | `... do not match the checksum written with them` | the file was changed after it was written: fetch the node again (`refetch=True`) or restore the file |
