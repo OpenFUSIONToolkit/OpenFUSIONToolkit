@@ -324,8 +324,9 @@ class FitSettings:
     anchor_follow_fraction: float = 1.0  # fraction of the way to the solved boundary per move (1.0: a full step)
     anchor_follow_max_steps: int = 8     # cost bound: at most this many moves
     # first-fit statuses after which the moves may start (:func:`reconstruct`, "Moves after a first fit that did not
-    # converge"); the default, the converged statuses only, is the behavior without this option
-    anchor_follow_after: Sequence[str] = ("converged", "converged_within_noise")
+    # converge"); default: the converged statuses and a stalled first fit; ("converged", "converged_within_noise")
+    # starts the moves only after a converged first fit; "max_iter" may be added
+    anchor_follow_after: Sequence[str] = ("converged", "converged_within_noise", "stalled_no_significant_descent")
     # run-time option of the moving anchor target, ON by default (:func:`reconstruct`, "Final Jacobian of the returned
     # fit only")
     anchor_follow_defer_final_jacobian: bool = True
@@ -1554,7 +1555,7 @@ def _complete_deferred(fm, chain, steps, stop, after=()):
         chain.pop()
         fm.set_anchor_target(chain[-1][3] if chain[-1][3] is not None else target)
     if len(chain) == 1 and fr.status not in CONVERGED_STATUSES and fr.status not in tuple(after):
-        # the first fit itself: by default no move is made after it
+        # the first fit itself, of a status not in anchor_follow_after: no move is made after it
         del steps[1:]
         steps[0] = dict(steps[0], status=fr.status)
         stop = f"the fit before move 1 is not converged ({fr.status})"

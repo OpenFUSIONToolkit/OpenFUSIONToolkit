@@ -9,6 +9,10 @@ import pytest
 from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
 
 STALL = "stalled_no_significant_descent"
+#: the default: the converged statuses and a stalled first fit
+DEFAULT = FIT.CONVERGED_STATUSES + (STALL,)
+#: the converged statuses only: the moves start only after a converged first fit (the opt-out)
+OLD = FIT.CONVERGED_STATUSES
 
 
 class ScriptFM:
@@ -63,70 +67,83 @@ def _run(monkeypatch, script, **kw):
     return out, out.record["anchor_follow"], fm, calls
 
 
-def test_default_is_the_converged_statuses_and_is_checked():
+def test_default_is_the_converged_statuses_and_a_stall_and_is_checked():
     s = FIT.FitSettings()
-    assert tuple(s.anchor_follow_after) == FIT.CONVERGED_STATUSES
-    assert tuple(s.as_dict()["anchor_follow_after"]) == FIT.CONVERGED_STATUSES
-    FIT.FitSettings(anchor_follow_after=FIT.CONVERGED_STATUSES + (STALL,))
-    FIT.FitSettings(anchor_follow_after=FIT.CONVERGED_STATUSES + (STALL, "max_iter"))
-    for bad in ("converged", ("converged",), FIT.CONVERGED_STATUSES + ("failed_trials",),
-                FIT.CONVERGED_STATUSES + (1,)):
+    assert tuple(s.anchor_follow_after) == DEFAULT
+    assert tuple(s.as_dict()["anchor_follow_after"]) == DEFAULT
+    assert "max_iter" not in s.anchor_follow_after
+    FIT.FitSettings(anchor_follow_after=OLD)
+    FIT.FitSettings(anchor_follow_after=DEFAULT + ("max_iter",))
+    FIT.FitSettings(anchor_follow_after=OLD + ("max_iter",))
+    # the option can only widen the converged statuses: both are required, and only the two extras may be added
+    for bad in ("converged", ("converged",), ("converged_within_noise", STALL), (STALL,), (STALL, "max_iter"),
+                OLD + ("failed_trials",), DEFAULT + ("jacobian_failed",), OLD + (1,)):
         with pytest.raises(ValueError):
             FIT.FitSettings(anchor_follow_after=bad)
 
 
 def test_moves_may_start_is_a_status_test():
     d = FIT.FitSettings()
-    m2 = FIT.FitSettings(anchor_follow_after=FIT.CONVERGED_STATUSES + (STALL, "max_iter"))
+    old = FIT.FitSettings(anchor_follow_after=OLD)
+    m2 = FIT.FitSettings(anchor_follow_after=DEFAULT + ("max_iter",))
     for s in FIT.CONVERGED_STATUSES:
-        assert FIT._moves_may_start(s, d) and FIT._moves_may_start(s, m2)
-    for s in (STALL, "max_iter"):
-        assert not FIT._moves_may_start(s, d) and FIT._moves_may_start(s, m2)
+        assert FIT._moves_may_start(s, d) and FIT._moves_may_start(s, old) and FIT._moves_may_start(s, m2)
+    assert FIT._moves_may_start(STALL, d) and not FIT._moves_may_start(STALL, old) and FIT._moves_may_start(STALL, m2)
+    assert not FIT._moves_may_start("max_iter", d) and not FIT._moves_may_start("max_iter", old)
+    assert FIT._moves_may_start("max_iter", m2)
     for s in ("failed_trials", "failed_initial_consistency", STALL + "_no_final_jacobian"):
-        assert not FIT._moves_may_start(s, m2)
+        for st in (d, old, m2):
+            assert not FIT._moves_may_start(s, st)
 
 
-def test_stalled_first_fit_by_default_stops_the_moves(monkeypatch):
-    out, rec, fm, calls = _run(monkeypatch, [(STALL, 50.0), ("converged", 40.0)])
+def test_stalled_first_fit_with_the_converged_statuses_only_stops_the_moves(monkeypatch):
+    out, rec, fm, calls = _run(monkeypatch, [(STALL, 50.0), ("converged", 40.0)], anchor_follow_after=OLD)
     assert out.status == STALL and fm.moves == 0 and len(calls) == 1
     assert len(rec["steps"]) == 1 and "move 1 is not converged" in rec["stop"]
-    assert rec["first_fit"] == dict(status=STALL, moves_after=list(FIT.CONVERGED_STATUSES), moves_may_start=False,
+    assert rec["first_fit"] == dict(status=STALL, moves_after=list(OLD), moves_may_start=False,
                                     by_option=False, moves_tried=0)
 
 
-def test_option_lets_moves_start_after_a_stall_and_the_kept_refit_is_returned(monkeypatch):
-    out, rec, fm, calls = _run(monkeypatch, [(STALL, 50.0), ("converged", 40.0), ("converged", 45.0)],
-                               anchor_follow_after=FIT.CONVERGED_STATUSES + (STALL,))
+def test_by_default_moves_start_after_a_stall_and_the_kept_refit_is_returned(monkeypatch):
+    out, rec, fm, calls = _run(monkeypatch, [(STALL, 50.0), ("converged", 40.0), ("converged", 45.0)])
     assert [s["kept"] for s in rec["steps"]] == [True, True, False] and fm.moves == 2
     assert out.status == "converged" and out.chi2["data"] == 40.0 and fm.target == 1
     assert rec["n_moves_kept"] == 1 and "did not fall" in rec["stop"]
-    assert rec["first_fit"]["by_option"] is True and rec["first_fit"]["moves_tried"] == 2
+    assert rec["first_fit"] == dict(status=STALL, moves_after=list(DEFAULT), moves_may_start=True,
+                                    by_option=True, moves_tried=2)
 
 
 def test_no_kept_move_returns_the_first_fit_with_its_own_status(monkeypatch):
-    # move 1 refit lowers chi^2 but does not converge: not kept (the keep rule is unchanged)
-    out, rec, fm, calls = _run(monkeypatch, [(STALL, 50.0), (STALL, 40.0)],
-                               anchor_follow_after=FIT.CONVERGED_STATUSES + (STALL,))
+    # default: move 1 refit lowers chi^2 but does not converge: not kept (the keep rule is unchanged)
+    out, rec, fm, calls = _run(monkeypatch, [(STALL, 50.0), (STALL, 40.0)])
     assert out.status == STALL and out.chi2["data"] == 50.0 and fm.target == 0
     assert [s["kept"] for s in rec["steps"]] == [True, False] and rec["n_moves_kept"] == 0
     assert "move 1 not kept: refit" in rec["stop"] and rec["first_fit"]["moves_tried"] == 1
-    # a converged refit with a higher chi^2 is not kept either
+    # max_iter added explicitly: a converged refit with a higher chi^2 is not kept either
     out, rec, fm, calls = _run(monkeypatch, [("max_iter", 50.0), ("converged", 55.0)],
-                               anchor_follow_after=FIT.CONVERGED_STATUSES + (STALL, "max_iter"))
+                               anchor_follow_after=DEFAULT + ("max_iter",))
     assert out.status == "max_iter" and rec["n_moves_kept"] == 0 and "did not fall" in rec["stop"]
+    assert rec["first_fit"]["by_option"] is True and rec["first_fit"]["moves_tried"] == 1
 
 
-def test_status_not_listed_still_stops_the_moves(monkeypatch):
-    out, rec, fm, calls = _run(monkeypatch, [("max_iter", 50.0), ("converged", 40.0)],
-                               anchor_follow_after=FIT.CONVERGED_STATUSES + (STALL,))
+def test_max_iter_stops_the_moves_by_default_and_starts_them_only_when_added(monkeypatch):
+    script = [("max_iter", 50.0), ("converged", 40.0), ("converged", 45.0)]
+    out, rec, fm, calls = _run(monkeypatch, script)
     assert out.status == "max_iter" and fm.moves == 0 and rec["first_fit"]["moves_may_start"] is False
+    assert "move 1 is not converged" in rec["stop"]
+    out, rec, fm, calls = _run(monkeypatch, script, anchor_follow_after=DEFAULT + ("max_iter",))
+    assert out.status == "converged" and out.chi2["data"] == 40.0 and rec["n_moves_kept"] == 1
+    assert rec["first_fit"]["by_option"] is True
 
 
 def test_option_changes_nothing_after_a_converged_first_fit(monkeypatch):
     script = [("converged", 50.0), ("converged_within_noise", 45.0), ("converged", 44.0), ("converged", 47.0)]
-    a = _run(monkeypatch, script)
-    b = _run(monkeypatch, script, anchor_follow_after=FIT.CONVERGED_STATUSES + (STALL, "max_iter"))
-    for key in ("steps", "stop", "n_moves_kept", "n_solves_total"):
-        assert a[1][key] == b[1][key]
-    assert a[0].status == b[0].status and a[0].chi2 == b[0].chi2 and a[2].target == b[2].target == 2
-    assert a[1]["first_fit"]["by_option"] is False and b[1]["first_fit"]["by_option"] is False
+    runs = [_run(monkeypatch, script), _run(monkeypatch, script, anchor_follow_after=OLD),
+            _run(monkeypatch, script, anchor_follow_after=DEFAULT + ("max_iter",))]
+    a = runs[0]
+    for b in runs[1:]:
+        for key in ("steps", "stop", "n_moves_kept", "n_solves_total"):
+            assert a[1][key] == b[1][key]
+        assert a[0].status == b[0].status and a[0].chi2 == b[0].chi2 and a[2].target == b[2].target == 2
+    for r in runs:
+        assert r[1]["first_fit"]["by_option"] is False and r[1]["first_fit"]["moves_may_start"] is True
