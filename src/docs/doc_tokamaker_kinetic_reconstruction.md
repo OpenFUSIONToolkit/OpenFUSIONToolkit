@@ -91,7 +91,15 @@ converted to the plain surface average \f$ \langle j_\phi \rangle \f$ by the Gra
   for. The flat side keeps the plain Gaussian's normalization, so for a positive amplitude the amplitude is no
   longer exactly the fraction of \f$ I_p \f$ carried (about 1.09 per unit amplitude for the default center and
   width; recorded per correction as `inner_shape_current_ratio`). `corr_inner_shape='gaussian'` gives the plain
-  Gaussian for every amplitude.
+  Gaussian for every amplitude. Inside the blend (\f$ 0 < a < \f$ `corr_inner_shape_blend`) the shape is curved in
+  its own amplitude, so a forward difference is not an accurate derivative there, least of all when its step
+  reaches across the end of the blend; an inaccurate column can predict a descent that no trial finds, and the fit
+  then stalls. While the center's innermost amplitude lies inside the blend, its Jacobian column is therefore a
+  central difference: the mean of the forward column and a backward one at the opposite of the same step (one more
+  consistent solve per Jacobian). The steps, the noise measurement and the stopping tests are those of every other
+  column, and every other column, as this one outside the blend or with `corr_inner_shape='gaussian'`, stays a
+  forward difference. The record says per column (`blend_central_column`) and per Jacobian
+  (`blend_central_column_used`) whether the central column was used.
 
 | Parameter | Meaning | Prior (mean, sigma) |
 |---|---|---|
