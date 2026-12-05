@@ -16,7 +16,8 @@ USE oft_base
 USE spline_mod
 USE oft_sort, ONLY: sort_matrix, sort_array
 USE oft_io, ONLY: hdf5_field_exist, hdf5_read, hdf5_write, &
-  xdmf_plot_file, hdf5_create_file, hdf5_create_group, hdf5_file
+  xdmf_plot_file, hdf5_create_group, hdf5_file, hdf5_open_file, &
+  hdf5_close_file
 USE oft_quadrature, ONLY: oft_quad_type
 USE oft_gauss_quadrature, ONLY: set_quad_1d
 USE oft_tet_quadrature, ONLY: set_quad_2d
@@ -5480,6 +5481,7 @@ type(gs_prof_interp) :: field
 integer(4) :: i,io_unit
 real(8), allocatable :: Fout(:,:)
 logical :: pm_save,write_legacy
+type(hdf5_file) :: fh
 !---
 NULLIFY(vals_tmp)
 write_legacy=.FALSE.
@@ -5526,22 +5528,23 @@ IF(PRESENT(filename))THEN
     CLOSE(io_unit)
     DEALLOCATE(Fout)
   ELSE
-    CALL hdf5_create_file(filename)
-    CALL hdf5_create_group(filename,'mesh')
-    CALL hdf5_write(self%device%fe_rep%mesh%r,filename,'mesh/R')
-    CALL hdf5_write(self%device%fe_rep%mesh%lc,filename,'mesh/LC')
-    CALL hdf5_create_group(filename,'tokamaker')
-    CALL hdf5_write(self%device%fe_rep%order,filename,'tokamaker/FE_ORDER')
+    CALL hdf5_open_file(fh,filename,create=.TRUE.)
+    CALL hdf5_create_group(filename,'mesh',handle=fh)
+    CALL hdf5_write(self%device%fe_rep%mesh%r,filename,'mesh/R',handle=fh)
+    CALL hdf5_write(self%device%fe_rep%mesh%lc,filename,'mesh/LC',handle=fh)
+    CALL hdf5_create_group(filename,'tokamaker',handle=fh)
+    CALL hdf5_write(self%device%fe_rep%order,filename,'tokamaker/FE_ORDER',handle=fh)
     CALL br%get_local(vals_tmp)
-    CALL hdf5_write(vals_tmp,filename,'tokamaker/BR')
+    CALL hdf5_write(vals_tmp,filename,'tokamaker/BR',handle=fh)
     CALL bt%get_local(vals_tmp)
-    CALL hdf5_write(vals_tmp,filename,'tokamaker/BT')
+    CALL hdf5_write(vals_tmp,filename,'tokamaker/BT',handle=fh)
     CALL bz%get_local(vals_tmp)
-    CALL hdf5_write(vals_tmp,filename,'tokamaker/BZ')
+    CALL hdf5_write(vals_tmp,filename,'tokamaker/BZ',handle=fh)
     CALL press%get_local(vals_tmp)
-    CALL hdf5_write(vals_tmp,filename,'tokamaker/P')
+    CALL hdf5_write(vals_tmp,filename,'tokamaker/P',handle=fh)
     CALL self%psi%get_local(vals_tmp)
-    CALL hdf5_write(vals_tmp,filename,'tokamaker/PSI')
+    CALL hdf5_write(vals_tmp,filename,'tokamaker/PSI',handle=fh)
+    CALL hdf5_close_file(fh)
   END IF
 END IF
 !---Clean up
