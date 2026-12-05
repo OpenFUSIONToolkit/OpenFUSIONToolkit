@@ -100,7 +100,7 @@ from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_
                          transport_code_sources, transport_code_values)
 from .kinetic_defaults import KINETIC_DEFAULTS, KINETIC_DEFAULTS_VERSION
 from .kinetic_fit import (EFIT_EXECUTABLE_DEFAULT, EFIT_GRID_DEFAULT, EFIT_SETUP_DEFAULT, MSE_CERTREE_DEFAULT,
-                          MSE_USECER_DEFAULT, PROFILE_SOURCES, KfileGenerationError, KineticCase, KineticFitRefused, KineticInputMissing,
+                          MSE_USECER_DEFAULT, PROFILE_SOURCES, KFILE_KINDS, KfileGenerationError, KineticCase, KineticFitRefused, KineticInputMissing,
                           KineticOverrideRefused, KineticSliceFit, PlasmaCurrentDirectionRefused, SolverOutputBuffered,
                           TreeNotFound, compose_kfile_generation, compose_tree_check, device_for_discharge, edit_snap_namelist, fetch_kinetic,
                           fit_kinetic_slice, kfile_name, kinetic_case, resolve_settings)
@@ -109,8 +109,8 @@ from .profiles import (IDA_LITE_QUANTITIES, IDA_LITE_RAW_POINTS, IDA_LITE_VARIAB
                        er_force_balance, er_from_profile_fits, ida_lite_midplane_radius, ida_lite_mse_er,
                        ida_lite_profiles, ida_lite_zeff_inputs, midplane_map, mse_er_on_chords, neutral_beams,
                        profile_on_grid, profiles_at)
-from .shot_file import (ITEMS, STATUSES, add_kfile, describe_shot_file, load_device, node_records, read_shot_file,
-                        store_device, store_device_file, time_coverage)
+from .shot_file import (ITEMS, KFILE_ITEMS, STATUSES, add_kfile, describe_shot_file, kfile_mse_usecer, load_device,
+                        node_records, read_shot_file, store_device, store_device_file, time_coverage)
 from .tables import (E_COIL_ROLE_DEFAULT, E_COIL_ROLES, EFIT_DEFAULTS, FLUX_OFFSET_MODELS, EFIT_REQUIRED_NODES, ChannelTable, SliceTables, efit_array_tables, flux_gauge,
                      kersil_loop_sigma, kfile_tables)
 
@@ -124,7 +124,7 @@ __all__ = [
     "THOMSON_QUANTITIES", "TRANSPORT_CODE_POINTS",
     # discharge file
     "ITEMS", "STATUSES", "read_shot_file", "describe_shot_file", "store_device", "store_device_file", "load_device",
-    "add_kfile", "node_records", "time_coverage",
+    "add_kfile", "node_records", "time_coverage", "KFILE_ITEMS", "kfile_mse_usecer",
     # tables
     "E_COIL_ROLE_DEFAULT", "E_COIL_ROLES", "EFIT_DEFAULTS", "FLUX_OFFSET_MODELS", "EFIT_REQUIRED_NODES", "ChannelTable", "SliceTables", "flux_gauge", "kersil_loop_sigma",
     "kfile_tables", "efit_array_tables",
@@ -146,7 +146,7 @@ __all__ = [
     "KineticInputMissing", "KineticOverrideRefused", "PlasmaCurrentDirectionRefused", "SolverOutputBuffered",
     "KfileGenerationError", "TreeNotFound", "compose_kfile_generation", "compose_tree_check", "edit_snap_namelist", "kfile_name", "device_for_discharge",
     "resolve_settings", "EFIT_SETUP_DEFAULT", "EFIT_EXECUTABLE_DEFAULT", "EFIT_GRID_DEFAULT", "MSE_USECER_DEFAULT",
-    "MSE_CERTREE_DEFAULT", "PROFILE_SOURCES",
+    "MSE_CERTREE_DEFAULT", "PROFILE_SOURCES", "KFILE_KINDS",
     # checks
     "thomson_check",
 ]

@@ -54,7 +54,8 @@ class Proc:
 class KfileHost(FakeLoginHost):
     '''The fake login host of the fetch tests, plus the k-file generation: the snap step runs the module's real
     remote script against the fake MDSplus (which serves the run's snap namelist); "EFIT" (not run) writes the
-    k-file of each time named in the command, with the constants of a synthetic k-file, unless the snap namelist
+    k-file of each time named in the command, with the constants of a synthetic k-file (with EFIT's own MSE E_r
+    switch on in the edited snap namelist: the k-file of :func:`efit_er_kfile_text`), unless the snap namelist
     holds a line of ``rejected`` (then nothing is written, the log says so, and the command fails with code 3, as
     the composed command does); ``rm -rf`` removes the directory.'''
 
@@ -119,8 +120,9 @@ class KfileHost(FakeLoginHost):
                         return Proc(3, f"EFIT mode 5 wrote no k-file {name}; end of its log:\n Invalid line in "
                                        f"namelist: {self.rejected}".encode())
                     in1 = base._in1(ITIME=[float(t0)], ISHOT=[float(shot)])
+                    on = " mse_usecer = 1" in snap.splitlines()
                     with open(os.path.join(rdir, name), "w") as fh:
-                        fh.write(kfile_text(in1, base._ins()))
+                        fh.write(efit_er_kfile_text(in1) if on else kfile_text(in1, base._ins()))
                     self.generated.append(name)
             return Proc(0)
         if words[:3] == ["rm", "-rf", "--"]:
@@ -128,6 +130,18 @@ class KfileHost(FakeLoginHost):
             shutil.rmtree(words[3], ignore_errors=True)
             return Proc(0)
         return super().__call__(argv, timeout, stdout)
+
+
+#: EFIT's corrected and uncorrected angles of the synthetic switch-on k-file (chord 3 is not fitted, FWTGAM 0)
+TGAMMA_ER, TGAMMA_RAW = [0.102, 0.049, -0.05], [0.1, 0.05, -0.05]
+
+
+def efit_er_kfile_text(in1, tgamma=None):
+    '''A k-file as EFIT writes it with its own MSE E_r correction on: TGAMMA corrected (:data:`TGAMMA_ER`, or
+    ``tgamma``), TGAMMAUNCOR the raw angle, and MSE_USECER = 1 in its INS group'''
+    text = kfile_text(in1, base._ins(TGAMMA=TGAMMA_ER if tgamma is None else tgamma, TGAMMAUNCOR=TGAMMA_RAW))
+    assert text.endswith("/\n")
+    return text[:-2] + "  MSE_USECER = 1  MSE_CERTREE = 1\n/\n"
 
 
 def gfile_nodes(ip_sign=1.0, bt_sign=-1.0, tree=TREE):
@@ -546,7 +560,7 @@ def test_profile_fits_only_when_named(tmp_path, device):
     '''Without an IDA-lite file the default route is refused with a message naming profile_source; the profile fits
     are used only with profile_source="profile_fits": on normalized toroidal rho, Z_eff from the named carbon-density
     candidate, no midplane radius, the IDA-lite file (when given) supplying only the MSE E_r and the T_i coverage
-    points, each source stated in the record.  Without an IDA-lite file the E_r options must be stated.'''
+    points, each source stated in the record.'''
     path = str(tmp_path / "d.h5")
     d3d.fetch_kinetic(5, path, sfile.conn(tmp_path), times=[T], efit_tree=TREE, device=device, profile_tree="PROF",
                       execute=kinetic_host())
@@ -580,15 +594,125 @@ def test_profile_fits_only_when_named(tmp_path, device):
     with pytest.raises(d3d.KineticOverrideRefused, match="Z_eff is the named candidate"):
         d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_source="profile_fits",
                               zeff_source="checked", **ins)
-    # without an IDA-lite file: the E_r options are required (no defaults) ...
-    with pytest.raises(d3d.KineticInputMissing, match="state profile_fit_er="):
-        d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits", **ins)
-    with pytest.raises(d3d.KineticOverrideRefused, match="profile_fit_er: unknown options"):
+    # without an IDA-lite file the MSE is EFIT's own E_r-corrected MSE (test_profile_fits_without_ida_lite); the
+    # E_r from the profile fits is not an option of the front end
+    with pytest.raises(d3d.KineticOverrideRefused, match="unknown override\\(s\\) \\['profile_fit_er'\\]"):
         d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits",
-                              profile_fit_er={"rotation_sign": 1, "sign": 1}, **ins)
-    # ... and with them the E_r step of the measurements runs the public route (kinetic_inputs, from_profile_fits),
-    # which gives no E_r table for these fits: the slice is refused there, nothing is fitted
+                              profile_fit_er={"rotation_sign": 1, "poloidal_rotation": "neglected"}, **ins)
+
+
+# ------------------------------------------------------------------------------------------------ profile fits, no IDA-lite
+def test_switch_on_kfiles_stored_apart(tmp_path, device):
+    '''With profile_tree the fetch also generates, at every slice time, the k-file with EFIT's own MSE E_r correction
+    on (mse_usecer = 1 in the edited snap namelist) and stores it apart (/efit/<run>/kfiles_mse_er); the switch-off
+    k-files of the bit rules are generated as before.  Neither store is satisfied by a k-file of the other kind, and
+    add_kfile refuses a switch-off k-file in the switch-on store.'''
+    fake = kinetic_host()
+    path, rep = fetch(tmp_path, device, host=fake, profile_tree="PROF")
+    assert rep["kfile_route"] == "generated" and rep["kfile_mse_er_route"] == "generated"
+    args = []
+    for g in [a for k, a in fake.calls if k == "generate"]:
+        tok = shlex.split(shlex.split(g[-1])[3])
+        i = tok.index("-c")
+        args.append(tok[i + 2:i + 8])
+    assert args == [["dataserver", TREE, "5", "efit_snap.dat", "0", "1"],
+                    ["dataserver", TREE, "5", "efit_snap.dat", "1", "1"]]
+    assert rep["kfile_generation"]["options"]["mse_usecer"] == 0 and "store" not in rep["kfile_generation"]
+    assert rep["kfile_mse_er_generation"]["options"]["mse_usecer"] == 1
+    assert rep["kfile_mse_er_generation"]["store"] == "kfiles_mse_er"
+    assert rep["kfile_mse_er_generation"]["remote_dir"] != rep["kfile_generation"]["remote_dir"]
+    data = d3d.read_shot_file(path)
+    off, on = data["efit"][TREE]["kfiles"], data["efit"][TREE]["kfiles_mse_er"]
+    assert list(off) == list(on) == ["k000005.02510"]
+    assert d3d.kfile_mse_usecer(off["k000005.02510"]["data"]) is None
+    assert d3d.kfile_mse_usecer(on["k000005.02510"]["data"]) == 1 and on["k000005.02510"]["item"] == "kfiles_mse_er"
+    assert data["meta"]["status"]["kfiles_mse_er"][TREE]["status"] == "fetched"
+    assert rep["items"]["kfiles_mse_er"]["generated"] == ["k000005.02510"]
+    again = kinetic_host()
+    rep2 = fetch(tmp_path, device, host=again, profile_tree="PROF")[1]
+    assert rep2["kfile_route"] == rep2["kfile_mse_er_route"] == "in file" and again.calls == []
+    # without profile_tree the switch-on store is not asked for
+    assert "kfile_mse_er_route" not in fetch(tmp_path, device, host=kinetic_host())[1]
+    # a switch-on k-file in the bit rules' store counts for neither generation
+    on_txt = tmp_path / "on" / "k000005.02510"
+    on_txt.parent.mkdir()
+    on_txt.write_text(efit_er_kfile_text(base._in1(ITIME=[2510.0], ISHOT=[5.0])))
+    other = str(tmp_path / "o.h5")
+    d3d.fetch_discharge(5, other, sfile.conn(tmp_path), efit_tree=TREE, device=device, mse=True, equilibrium=True,
+                        beam_tree="NB", profile_tree="PROF", execute=kinetic_host())
+    d3d.add_kfile(other, 5, str(on_txt), source=TREE)
+    rep3 = fetch(tmp_path, device, name="o.h5", host=kinetic_host(), profile_tree="PROF", dry_run=True)[1]
+    assert rep3["kfile_route"] == "generated" and rep3["kfile_mse_er_route"] == "generated"
+    off_txt = tmp_path / "off" / "k000005.02500"
+    off_txt.parent.mkdir()
+    off_txt.write_text(kfile_text(base._in1(ITIME=[2500.0], ISHOT=[5.0]), base._ins()))
+    with pytest.raises(ValueError, match="MSE_USECER is None \\(not set\\).*item='kfiles'"):
+        d3d.add_kfile(other, 5, str(off_txt), source=TREE, item="kfiles_mse_er")
+    with pytest.raises(ValueError, match="item must be one of"):
+        d3d.add_kfile(other, 5, str(off_txt), source=TREE, item="kfiles_er")
+    assert d3d.kfile_mse_usecer(" &efitin\n  a=1  mse_usecer = 0\n /\n") == 0
+    with pytest.raises(ValueError, match="different values"):
+        d3d.kfile_mse_usecer("  MSE_USECER = 1\n mse_usecer = 0\n")
+
+
+def test_profile_fits_without_ida_lite(tmp_path, device):
+    '''profile_source="profile_fits" with no IDA-lite file: the MSE group is the MSE block of the switch-on k-file
+    at the slice (TGAMMA, EFIT's corrected angle, with SGAMMA, FWTGAM and its chord geometry), stated E_r-corrected,
+    with no E_r step of ours; the magnetics are those of the default route.  With no ion-temperature points the T_i
+    coverage check then refuses the slice (stage "kinetics").  Refused before that: a file without a switch-on
+    k-file at the slice (naming the other store when it has one), a switch-on k-file in which EFIT did not apply the
+    correction.'''
+    path = fetch(tmp_path, device, profile_tree="PROF")[0]
+    ins = inputs(tmp_path)
+    ida = ins.pop("ida_lite")
+    kw = dict(source=TREE, time_window=0.02, flux_storage="absolute", ip_sigma="kfile", e_coil_sigma="kfile",
+              mse=True)
+    st = d3d.slice_tables(path, T, "kinetic", er_corrected=True, mse_from_kfile=True, **kw)
+    m = st.tables["mse"]
+    assert np.array_equal(m.measured, TGAMMA_ER) and np.array_equal(m.sigma, [0.01, 0.02, 0.01])
+    assert list(m.valid) == [True, True, False] and m.meta["er_corrected"] is True and m.meta["MSE_USECER"] == 1
+    assert np.array_equal(m.meta["tan_gamma_uncorrected"], TGAMMA_RAW) and m.meta["input"].startswith("k-file k000005")
+    assert st.meta["uncertainty_source"]["nodes"]["mse"]["kfile"] == "k000005.02510"
+    ref = d3d.slice_tables(path, T, "kinetic", er_corrected=False, **kw)
+    assert set(st.tables) == set(ref.tables)
+    for g in set(ref.tables) - {"mse"}:
+        assert np.array_equal(st.tables[g].measured, ref.tables[g].measured)
+        assert np.array_equal(st.tables[g].sigma, ref.tables[g].sigma, equal_nan=True)
+    with pytest.raises(ValueError, match="state er_corrected=True"):
+        d3d.slice_tables(path, T, "kinetic", er_corrected=False, mse_from_kfile=True, **kw)
     fit = d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits", on_refusal="record",
-                                profile_fit_er={"rotation_sign": 1, "poloidal_rotation": "neglected"}, **ins)
+                                out_dir=str(tmp_path / "o"), **ins)
+    assert fit.status == "refused_inputs" and fit.record["refusal"]["class"] == "TiCoverageRefused"
+    assert fit.record["refusal"]["stage"] == "kinetics" and fit.record["ida_lite"] is None
+    assert "no valid point inside the boundary (0 point(s) given" in fit.record["refusal"]["message"]
+    opts = fit.record["measurements"]["options"]
+    assert opts["mse_from_kfile"] is True and opts["er_corrected"] is True
+    g = fit.record["measurements"]["groups"]["mse"]
+    assert g["n"] == 3 and g["n_valid"] == 2 and g["meta"]["er_corrected"] is True
+    assert fit.record["mse_er_correction"]["route"].startswith("EFIT's own")
+    assert fit.record["mse_er_correction"]["kfile"]["kfile"] == "k000005.02510"
+    # the default route and the profile fits with an IDA-lite file do not read the switch-on store
+    for f in (d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, **ins),
+              d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_source="profile_fits", **ins)):
+        assert "mse_from_kfile" not in f.record["measurements"]["options"]
+        assert f.record["measurements"]["options"]["er_corrected"] is False
+        assert f.record["kinetics"]["sources_of"]["mse_er"].startswith("IDA-lite file")
+    # a file with the profile fits and only the bit rules' k-file: refused, naming the other store
+    bare = str(tmp_path / "b.h5")
+    d3d.fetch_discharge(5, bare, sfile.conn(tmp_path), efit_tree=TREE, device=device, mse=True, equilibrium=True,
+                        beam_tree="NB", profile_tree="PROF", execute=kinetic_host())
+    plain = tmp_path / "plain" / "k000005.02510"
+    plain.parent.mkdir()
+    plain.write_text(kfile_text(base._in1(ITIME=[2510.0], ISHOT=[5.0]), base._ins()))
+    d3d.add_kfile(bare, 5, str(plain), source=TREE)
+    with pytest.raises(ValueError, match="no k-file of EFIT run 'MYEFIT' with EFIT's MSE E_r switch on .*of the "
+                                         "other kind.*profile_tree"):
+        d3d.fit_kinetic_slice(bare, T, setup_only=True, profile_source="profile_fits", **ins)
+    # a switch-on k-file in which EFIT applied no correction (no CER data: TGAMMA = TGAMMAUNCOR)
+    flat = tmp_path / "flat" / "k000005.02510"
+    flat.parent.mkdir()
+    flat.write_text(efit_er_kfile_text(base._in1(ITIME=[2510.0], ISHOT=[5.0]), tgamma=TGAMMA_RAW))
+    d3d.add_kfile(bare, 5, str(flat), source=TREE, item="kfiles_mse_er")
+    fit = d3d.fit_kinetic_slice(bare, T, setup_only=True, profile_source="profile_fits", on_refusal="record", **ins)
     assert fit.status == "refused_inputs" and fit.record["refusal"]["stage"] == "measurements"
-    assert fit.record["ida_lite"] is None and "slice_data" not in fit.inputs
+    assert "correction was not applied (TGAMMA equals TGAMMAUNCOR on 2 of 2 active" in fit.record["refusal"]["message"]

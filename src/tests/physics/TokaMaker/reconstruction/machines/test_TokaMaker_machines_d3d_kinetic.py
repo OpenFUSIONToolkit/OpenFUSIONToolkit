@@ -244,6 +244,27 @@ def test_midplane_map_from_a_gfile_geometry():
         d3d.midplane_map(Geo, "rho")
 
 
+def test_midplane_map_trims_z_with_r():
+    '''A field that reads Z as well as R: the samples outside the boundary (rho) or beyond the last increasing psi_N
+    are dropped from R and Z together, so the field is evaluated on the kept samples only (B_Z = -0.3 + 0.0 Z at
+    Z = Z_axis = 0.05, on every kept sample).'''
+    def field_rz(R, Z):
+        R, Z = np.asarray(R, float), np.asarray(Z, float)
+        return np.column_stack((0.1 + 0.0 * R * Z, -3.4 / R + 0.0 * Z, -0.3 + 0.0 * (R + Z)))
+
+    class Geo:
+        class _eq:
+            R_mag, Z_mag, R_grid = 1.7, 0.05, np.linspace(1.0, 2.5, 31)
+        psi_n_of_rz = staticmethod(psi_n_map)
+        field = staticmethod(field_rz)
+        rho_of_psi_n = staticmethod(np.sqrt)
+    m = d3d.midplane_map(Geo, "rho_tor_norm", n=80)
+    n_all = 80
+    assert 3 <= m["r"].size < n_all and m["b_z"].shape == m["r"].shape == m["psi_n"].shape
+    assert m["psi_n"].max() <= 1.0 and np.allclose(m["b_z"], -0.3)
+    assert np.allclose(m["psi_n"], ((m["r"] - 1.7) ** 2 + 0.025 ** 2) / 0.25)
+
+
 def test_er_from_the_profile_fits(tmp_path, device):
     '''E_r of the file's profile fits: n_Z, T_i (keV -> eV) and omega (krad/s -> rad/s) at the slice, on the caller's
     midplane map; the same as er_force_balance on those profiles.'''

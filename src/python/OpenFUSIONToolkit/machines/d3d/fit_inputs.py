@@ -9,6 +9,7 @@ the kinetic fit's measurement set (:func:`to_measurement_set`) or to the solver'
 (:func:`to_constraints`); a stored transport-code run to current-model sources (:func:`transport_code_sources`)
 '''
 import os
+import re
 
 import numpy as np
 
@@ -211,6 +212,64 @@ def _constants_kfile(run, t, kfile_name, src, time_tol_s, what):
         return name, _read_namelist(p)
 
 
+def _mse_kfile_mse_er(run, t, src, time_tol_s, er_corrected):
+    '''The MSE table of the stored k-file at ``t`` of the run's switch-on store (``/efit/<run>/kfiles_mse_er``, EFIT's
+    own MSE E_r correction on): the k-file's own MSE block (``TGAMMA`` -- EFIT's corrected angle --, ``SGAMMA``,
+    ``FWTGAM`` and the chord geometry) read by the k-file reader, with the checks that the text switches the
+    correction on and that EFIT applied it (``TGAMMA`` differs from ``TGAMMAUNCOR`` on every active chord).
+    ``(table, record)``.'''
+    from .device import _read_namelist
+    from .tables import _mse_table
+    if er_corrected is not True:
+        raise ValueError("mse_from_kfile=True: the k-file's TGAMMA is EFIT's E_r-corrected angle: state "
+                         "er_corrected=True")
+    store = {k: n for k, n in (run.get("kfiles_mse_er") or {}).items() if isinstance(n, dict)
+             and n.get("kind") == "node" and n.get("status") == "fetched"}
+    at_t = [k for k, n in store.items() if abs(float(n.get("time_s", np.nan)) - t) <= time_tol_s]
+    if len(at_t) != 1:
+        off = sorted(k for k, n in (run.get("kfiles") or {}).items() if isinstance(n, dict)
+                     and n.get("kind") == "node" and abs(float(n.get("time_s", np.nan)) - t) <= time_tol_s)
+        held = sorted((k, float(n.get("time_s", np.nan))) for k, n in store.items())
+        raise ValueError(
+            f"mse_from_kfile=True: {'no' if not at_t else 'more than one'} k-file of EFIT run {src!r} with EFIT's MSE "
+            f"E_r switch on (MSE_USECER = 1) at t = {t} s in the discharge file (switch-on k-files held: {held})"
+            + (f"; the k-file(s) {off} at this time are of the other kind (the bit rules' store, not used for the "
+               "corrected MSE)" if off else "")
+            + ": fetch it with fetch_kinetic(..., profile_tree=...), which generates it with the switch on, or store "
+            "one with add_kfile(..., item='kfiles_mse_er')")
+    name = at_t[0]
+    node = store[name]
+    text = str(node["data"])
+    usecer = sf.kfile_mse_usecer(text)
+    if usecer != 1:
+        raise ValueError(f"k-file {name} of the switch-on store sets MSE_USECER = {usecer}: not EFIT's E_r-corrected "
+                         "MSE; refused")
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        p = os.path.join(tmp, name)
+        with open(p, "w") as fh:
+            fh.write(text)
+        nl = _read_namelist(p)
+    if "TGAMMAUNCOR" not in nl:
+        raise ValueError(f"k-file {name}: no TGAMMAUNCOR, so whether EFIT applied its E_r correction cannot be "
+                         "checked; refused")
+    tab = _mse_table(nl, True, None, False, "efit_sgamma")
+    n_act, n_diff = tab.meta["n_active"], tab.meta["n_tgamma_differs_from_uncorrected"]
+    if n_act == 0:
+        raise ValueError(f"k-file {name}: no active MSE chord; refused")
+    if n_diff != n_act:
+        raise ValueError(f"k-file {name}: EFIT's E_r correction was not applied (TGAMMA equals TGAMMAUNCOR on "
+                         f"{n_act - n_diff} of {n_act} active chords; EFIT does this when it finds no CER data for "
+                         "the time, and then also sets the chords' SGAMMA to 100); refused")
+    certree = re.findall(r"(?i)(?:^|[\s,])mse_certree\s*=\s*([^\s,/]*)", text)
+    tab.meta.update(input=f"k-file {name} ({node.get('expression')}, sha256 {node.get('sha256')})",
+                    er_correction="EFIT's own (k-file with MSE_USECER = 1; TGAMMA is the corrected angle, TGAMMAUNCOR "
+                                  "the uncorrected)",
+                    MSE_USECER=usecer, MSE_CERTREE=certree[0] if certree else None)
+    return tab, {"route": "k-file with EFIT's MSE E_r switch on", "kfile": name, "sha256": node.get("sha256"),
+                 "text": f"k-file {name}: SGAMMA (sigma), FWTGAM (weights), TGAMMA (EFIT's corrected angle)"}
+
+
 def _e_coil_sigma_kfile(arrays, run, t, time_window, device, ip_kfile, src, time_tol_s):
     '''E-coil uncertainties [A] by EFIT's bit rule ``max(SERROR |I|, VBIT BITEC)`` of :func:`.tables.kfile_tables`
     with the constants of a stored k-file (the one ``ip_sigma="kfile"`` uses) and the measured E-coil currents of the
@@ -282,7 +341,7 @@ def _unit_assumptions(ok, arrays, how):
 
 def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=False, device=None, time_window=None,
                  flux_storage=None, flux_reference=None, er_corrected=None, ip_sigma=None, ip_kfile=None,
-                 time_tol_s=1e-6, **reader_options):
+                 mse_from_kfile=False, time_tol_s=1e-6, **reader_options):
     ''':class:`.tables.SliceTables` of one time of a discharge file, with the measurement groups of one kind of fit.
 
     @param data The discharge file (path) or its :func:`.shot_file.read_shot_file` dictionary
@@ -306,6 +365,12 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
     Ip weight ``FWTCUR`` of a k-file of the discharge in the file: the one at ``t``, else the only one, else
     ``ip_kfile``) or a value [A]; refused when the run stores its Ip weight
     @param ip_kfile Name of the stored k-file whose constants ``ip_sigma="kfile"`` (and ``e_coil_sigma="kfile"``) use
+    @param mse_from_kfile With the EFIT run's stored arrays: build the MSE group from the run's stored k-file at ``t``
+    with EFIT's own MSE E_r correction switched on (``/efit/<run>/kfiles_mse_er``, :func:`.shot_file.add_kfile`):
+    its own MSE block, ``TGAMMA`` (EFIT's corrected angle) with ``SGAMMA`` and ``FWTGAM`` and its chord geometry,
+    instead of the run's MSE arrays; ``er_corrected=True`` must be stated.  Refused when that store holds no k-file
+    at ``t`` (also when only a k-file of the other store is there), when its text does not set ``MSE_USECER = 1``,
+    or when EFIT did not apply the correction (``TGAMMA`` equal to ``TGAMMAUNCOR`` on an active chord)
     @param reader_options Further options of the reader (e.g. ``efit_constants``, ``unfitted_coils``, and on the
     stored-array route ``flux_offset`` (the loops' offset model, :data:`.tables.FLUX_OFFSET_MODELS`),
     ``e_coil_role`` (default ``"fitted"``, :data:`.tables.E_COIL_ROLE_DEFAULT`: the E-coil currents are scored
@@ -335,6 +400,8 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
         device = sf.load_device(data)
     meta = {"fit_kind": fit, "discharge": int(data["meta"]["discharge"]), "efit_source": src}
     if kfile:
+        if mse_from_kfile:
+            raise ValueError("mse_from_kfile belongs to the stored-array route (kfile=True reads the k-file's own MSE)")
         if ip_sigma is not None or ip_kfile is not None:
             raise ValueError("ip_sigma / ip_kfile belong to the stored-array route; the k-file has its own Ip rule")
         if "sigma_model" not in reader_options:
@@ -379,9 +446,12 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
                    if all(k in ok for k in EFIT_REQUIRED_NODES[g])}
         if all(k in ok for g in ("f_coil", "e_coil") for k in EFIT_REQUIRED_NODES[g]):
             present.add("pf_current")
-        if all(k in ok for k in EFIT_REQUIRED_NODES["mse"] + MSE_GEOMETRY_NODES[:6]):
+        if mse_from_kfile or all(k in ok for k in EFIT_REQUIRED_NODES["mse"] + MSE_GEOMETRY_NODES[:6]):
             present.add("mse")
         groups = _groups_for(fit, mse, present)
+        mse_k = None
+        if mse_from_kfile and "mse" in groups:
+            mse_k = _mse_kfile_mse_er(run, t, src, time_tol_s, er_corrected)
         if "SILOPT" not in ok:
             raise ValueError("the discharge file has no SILOPT for this EFIT source")
         tb, how = sf.time_base(ok["SILOPT"], data)
@@ -413,8 +483,11 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
             reader_options["e_coil_sigma"], meta["uncertainty_source"]["nodes"]["e_coil"] = _e_coil_sigma_kfile(
                 arrays, run, t, time_window, device, ip_kfile, src, time_tol_s)
         out = efit_array_tables(arrays, device, time_window=time_window, flux_storage=flux_storage,
-                                flux_reference=flux_reference, groups=[g for g in groups if ip_from_run or g != "ip"],
+                                flux_reference=flux_reference,
+                                groups=[g for g in groups if (ip_from_run or g != "ip") and (mse_k is None or g != "mse")],
                                 er_corrected=er_corrected, **reader_options)
+        if mse_k is not None:
+            out.tables["mse"], meta["uncertainty_source"]["nodes"]["mse"] = mse_k
         if not ip_from_run:
             out.tables["ip"], meta["uncertainty_source"]["nodes"]["ip"] = _ip_table(
                 arrays, run, t, time_window, device, ip_sigma, ip_kfile, src, time_tol_s)

@@ -17,6 +17,7 @@ Layout (every group and dataset name below is fixed; ``<tree>`` is the tree name
 | ``/efit/<tree>/aeqdsk/<NODE>`` | ``PSIREF`` of the same run, the reference flux of relative loop storage, with its a-file time base ``ATIME`` |
 | ``/efit/<tree>/mse/<NODE>`` | the EFIT run's MSE arrays and chord geometry (opt-in) |
 | ``/efit/<source>/kfiles/<name>`` | k-file text (opt-in), with its origin, SHA-256 and slice time |
+| ``/efit/<source>/kfiles_mse_er/<name>`` | k-file text of a run of EFIT with its own MSE E_r correction switched on (``MSE_USECER = 1``; opt-in, kept apart from ``kfiles``) |
 | ``/thomson/<tree>/<SYSTEM>/<QUANTITY>`` | Thomson scattering (opt-in) |
 | ``/profiles/<tree>/<NODE>`` | fitted kinetic profiles (opt-in) |
 | ``/beams/<tree>/<BEAM>/<FIELD>`` | neutral-beam power, voltage and gas (opt-in) |
@@ -50,7 +51,13 @@ import numpy as np
 FILE_FORMAT = "OpenFUSIONToolkit DIII-D discharge file"
 FORMAT_VERSION = 2
 #: What can be fetched; ``magnetics`` is required, the others are opt-in.
-ITEMS = ("magnetics", "mse", "equilibrium", "kfiles", "thomson", "profiles", "beams", "transport_code", "extra")
+ITEMS = ("magnetics", "mse", "equilibrium", "kfiles", "kfiles_mse_er", "thomson", "profiles", "beams", "transport_code",
+         "extra")
+#: The k-file items (text nodes, :func:`add_kfile`): ``kfiles`` (any k-file of the run; the bit rules take their
+#: constants from it) and ``kfiles_mse_er`` (only k-files whose text switches EFIT's own MSE E_r correction on,
+#: ``MSE_USECER = 1``: their ``TGAMMA`` is EFIT's corrected angle).  The two are stored apart, so a k-file of one
+#: kind is never found where the other is looked for.
+KFILE_ITEMS = ("kfiles", "kfiles_mse_er")
 #: Status of an item: ``fetched`` (every node the item needs is stored), ``not available`` (fetched, but the
 #: server lacks a node the item needs), ``failed`` (a fetch step failed), ``not fetched`` (the fetch stopped
 #: before the item), ``not requested``.
@@ -281,27 +288,53 @@ def load_device(data):
     return Device(probe_n_avg=None if n_avg < 0 else n_avg, source=dict(d["source"]), **parts)
 
 
-def add_kfile(path, discharge, kfile, *, source, name=None, origin=None, request="local"):
-    '''Store one k-file in the discharge file at ``/efit/<source>/kfiles/<name>`` (text, SHA-256, origin, and its
+def kfile_mse_usecer(text):
+    '''EFIT's own MSE E_r switch ``MSE_USECER`` as a k-file's text sets it: the value (0 or 1) of every assignment
+    of it in the text (EFIT writes it in its ``INS`` group and again in the snap namelist it appends), None when the
+    text sets it nowhere.  Assignments that disagree, or a value other than an integer, are refused.'''
+    vals = re.findall(r"(?i)(?:^|[\s,])mse_usecer\s*=\s*([^\s,/]*)", str(text))
+    if not vals:
+        return None
+    try:
+        ints = {int(v) for v in vals}
+    except ValueError:
+        raise ValueError(f"k-file: MSE_USECER is not an integer ({vals})") from None
+    if len(ints) != 1:
+        raise ValueError(f"k-file: MSE_USECER is set to different values in one file ({vals}); refused")
+    return ints.pop()
+
+
+def add_kfile(path, discharge, kfile, *, source, name=None, origin=None, request="local", item="kfiles"):
+    '''Store one k-file in the discharge file at ``/efit/<source>/<item>/<name>`` (text, SHA-256, origin, and its
     slice time ``ITIME`` [ms] read with the repository's namelist reader).
 
     @param kfile Local path of the k-file
     @param source Name of the EFIT run the k-file belongs to (a tree name, or any label)
     @param name Stored name (default: the file's base name)
     @param origin Where it came from (default: the local path)
+    @param item One of :data:`KFILE_ITEMS`: ``"kfiles"`` (default) or ``"kfiles_mse_er"``, which takes only a k-file
+    whose text switches EFIT's own MSE E_r correction on (:func:`kfile_mse_usecer` is 1; anything else is refused)
     '''
+    if item not in KFILE_ITEMS:
+        raise ValueError(f"item must be one of {KFILE_ITEMS}, not {item!r}")
     with open(kfile, "rb") as fh:
         raw = fh.read()
     text = raw.decode("ascii", errors="strict")
     name = _name(name or os.path.basename(str(kfile)), "k-file name")
+    if item == "kfiles_mse_er":
+        usecer = kfile_mse_usecer(text)
+        if usecer != 1:
+            raise ValueError(f"k-file {name}: MSE_USECER is {usecer} ({'not set' if usecer is None else 'off'}), so "
+                             "its TGAMMA is not EFIT's E_r-corrected angle: it is not stored as a k-file with EFIT's "
+                             "MSE E_r switch on (store it with item='kfiles')")
     time_s, reason = _kfile_time(kfile)
     with writing(path, discharge) as h5:
-        p = f"efit/{_name(source, 'k-file source')}/kfiles/{name}"
+        p = f"efit/{_name(source, 'k-file source')}/{item}/{name}"
         if p in h5:
             del h5[p]
         g = h5.require_group(p)
         g.create_dataset("data", data=text, dtype=_h5py().string_dtype())
-        g.attrs.update(kind="node", item="kfiles", status="fetched", reason=reason or "", tree=str(source),
+        g.attrs.update(kind="node", item=item, status="fetched", reason=reason or "", tree=str(source),
                        expression=str(origin or os.path.abspath(str(kfile))), units="", dim0_units="", dim1_units="",
                        reader_units="k-file namelist text", sha256=hashlib.sha256(raw).hexdigest(),
                        time_s=np.nan if time_s is None else float(time_s), request=str(request), fetched_utc=_now())
@@ -363,7 +396,7 @@ def _verify(node, where):
     '''Refuse a fetched node whose values do not match the checksum stored when it was written'''
     if node.get("status") != "fetched":
         return
-    if node.get("item") == "kfiles":
+    if node.get("item") in KFILE_ITEMS:
         ok = hashlib.sha256(str(node.get("data", "")).encode("ascii", errors="replace")).hexdigest() == node.get(
             "sha256")
     else:
@@ -434,7 +467,7 @@ def node_records(data):
     (:func:`.fit_inputs.transport_code_sources`).'''
     out = {}
     for _, n in iter_nodes(_as_data(data)):
-        if n.get("status") != "fetched" or n.get("item") == "kfiles":
+        if n.get("status") != "fetched" or n.get("item") in KFILE_ITEMS:
             continue
         out[(n["tree"], n["expression"])] = {k: n[k] for k in ("data", "dim0", "dim1", "units", "dim0_units",
                                                                  "dim1_units") if k in n}
@@ -490,7 +523,7 @@ def time_coverage(data, t, items=None):
         if items is not None and item not in items:
             continue
         for src, rec in by_src.items():
-            if rec.get("status") != "fetched" or item == "kfiles":
+            if rec.get("status") != "fetched" or item in KFILE_ITEMS:
                 continue
             r = {"covered": None, "reason": "no timed node"}
             for _, n in iter_nodes(data):

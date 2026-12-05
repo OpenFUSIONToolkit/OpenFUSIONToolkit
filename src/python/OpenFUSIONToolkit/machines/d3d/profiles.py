@@ -900,7 +900,7 @@ def midplane_map(geometry, coordinate, *, n=400):
     keep = np.cumprod(np.concatenate(([True], np.diff(pn) > 0))).astype(bool) & (pn >= 0.0)
     if coordinate == "rho_tor_norm":
         keep &= pn <= 1.0
-    rr, pn = rr[keep], pn[keep]
+    rr, zz, pn = rr[keep], zz[keep], pn[keep]
     if rr.size < 3:
         raise ValueError("midplane_map: psi_N does not increase outward from the axis on the midplane")
     x = pn if coordinate == "psi_n" else geometry.rho_of_psi_n(pn)
