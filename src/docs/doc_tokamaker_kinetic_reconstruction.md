@@ -470,6 +470,7 @@ times.
 | `kfiles=[...]` | `kfiles` | none | k-files copied from absolute paths on the login host (`d3d.add_kfile` stores local ones) |
 | `thomson_tree` | `thomson` | off | Thomson density and temperature with errors, time, R, Z (`thomson_systems`, `thomson_revision`) |
 | `profile_tree` | `profiles` | off | fitted n_e, T_e, T_i, n_imp and rotation profiles |
+| `profile_tree` | `profile_fit_points` | off | the input points of the T_i fit (`ITEMPFIT:RAWDATA`): values, positions, uncertainty, channel names |
 | `beam_tree` | `beams` | off | power (by its tag and by the source's node path), time, voltage, the source's scalar voltage and gas of each neutral beam |
 | `transport_tree` | `transport_code` | off | stored fast-ion pressure and driven current |
 | `extra=[(tree, expression)]` | `extra` | none | any further node |
@@ -701,7 +702,7 @@ print(fit.status, fit.record['chi2'], fit.gfile)
 for the discharge on the login host: a tree that does not exist stops it with one `d3d.TreeNotFound` naming the tree
 and the discharge, before anything is pulled or written. Then it makes one `fetch_discharge` call (the EFIT run's
 magnetics with `TAVEM` and `PSIREF`, MSE, the g-file block, the beam nodes of `beam_tree`, the profile fits of
-`profile_tree` only when you give it, and the machine description: `device=`, or `omas_root=` for the public
+`profile_tree` with the input points of its T_i fit only when you give it, and the machine description: `device=`, or `omas_root=` for the public
 OMAS description of the discharge's period), plus a k-file of the EFIT run at every time in `times`. The k-file is
 copied when you name it (`kfiles=[<path on the login host>]`, which takes precedence), else generated on the login
 host from the run's own snap namelist (`\<EFIT tree>::TOP.NAMELIST`) with `write_kfile` on and EFIT's own MSE E_r
@@ -740,9 +741,12 @@ rule is not used) and no midplane radius is supplied. The MSE is EFIT's own E_r-
 (`TGAMMA`, `SGAMMA`, `FWTGAM` and the chord geometry) of the run's k-file at the slice generated with EFIT's correction
 on, which corrects for the toroidal-rotation term only. It is refused when the file holds no such k-file at the slice,
 when the stored k-file does not switch the correction on, or when EFIT did not apply it (`TGAMMA` equal to
-`TGAMMAUNCOR`, as EFIT leaves it when it finds no rotation data). The discharge file holds no ion-temperature
-measurement points, so the T_i coverage check refuses such a slice (`TiCoverageRefused`); a source of T_i points for
-this route is not settled. With an IDA-lite file (`ida_lite=`) the MSE E_r correction and the T_i coverage points come
+`TGAMMAUNCOR`, as EFIT leaves it when it finds no rotation data). The T_i coverage check (the same check and
+limit as on the default route) takes the input points of the profile-fit tree's own T_i fit (`ITEMPFIT:RAWDATA`,
+fetched with the fits; `d3d.profile_fit_points_at`) from the stored time(s) the fit at the slice is taken from: their
+position is the fit's own normalized toroidal rho, mapped to psi_N by the anchor g-file; points beyond rho 1 are
+outside the plasma and are not used. `fit.record['ti_coverage_points']` records the rows, the counts and the mapping.
+With an IDA-lite file (`ida_lite=`) the MSE E_r correction and the T_i coverage points come
 from it, as on the default route.
 `fit.record['kinetics']['sources_of']` states the source of the profiles, the MSE E_r, Z_eff, the T_i coverage points
 and the midplane radius. Known differences from the IDA-lite route on the DIII-D validation suite: the pedestal sits
@@ -756,7 +760,8 @@ and the midplane radius. Known differences from the IDA-lite route on the DIII-D
 | `KfileGenerationError: ... Invalid line in namelist` | the stored snap namelist holds a line this EFIT build rejects: pass `kfiles=[...]`, or fetch with `generate_kfile=False` and state `ip_sigma` / `e_coil_sigma` in the fit |
 | `KineticInputMissing: ... holds no k-file of <tree>` | fetch it with `fetch_kinetic`, or state the uncertainties in A |
 | `mse_from_kfile=True: no k-file of EFIT run ... with EFIT's MSE E_r switch on` | profile fits without an IDA-lite file: fetch with `fetch_kinetic(..., profile_tree=...)`, which generates it |
-| `TiCoverageRefused` (profile fits, no IDA-lite file) | no ion-temperature points on this route: give `ida_lite=` |
+| `KineticInputMissing: ... takes the input points of the ion-temperature fit` | profile fits without an IDA-lite file: fetch with `fetch_kinetic(..., profile_tree=...)`, which stores them |
+| `KineticInputMissing: ... no finite input point of ITEMPFIT` | the T_i fit has no input point at the slice: T_i is not measured there |
 | `KineticOverrideRefused: unknown override(s)` | name a key of `d3d.KINETIC_DEFAULTS` |
 | `PlasmaCurrentDirectionRefused` | a negative plasma current is not supported yet: the EFIT run's g-file is read with COCOS 1, which is right only for a positive current |
 | `SolverOutputBuffered` | set `GFORTRAN_UNBUFFERED_PRECONNECTED=y` before Python starts |
