@@ -363,8 +363,8 @@ class StartupProblem:
         w0, w1 = bd['window']
         self.K = [k for k in range(1, N + 1) if t[k - 1] >= w0 - 1e-12 and t[k] <= w1 + 1e-12]
         for k in self.K:
-            d, c0 = daff(s * self.Cpsi / self.Rp[:, None] / (t[k] - t[k - 1]), k)
-            P.le(d, -bd['E_min'] + c0, tag='E_floor')
+            d, c0 = daff(s * self.Cpsi / self.Rp[:, None] / (t[k] - t[k - 1]), k)    # d.v + c0 = -s E_phi
+            P.le(d, -bd['E_min'] - c0, tag='E_floor')
         # Lloyd-type cones at both ends of each step k, with E_phi of the step:
         #   ||(B_R, B_Z + kb I_p)|| <= B_phi s E_phi / (margin E_star) + ks s I_p
         # 'lloyd': breakdown region, total field, kb = ks = 0. 'stray': points across the channel up to
