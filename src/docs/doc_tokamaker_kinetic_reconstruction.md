@@ -472,7 +472,7 @@ times.
 | `profile_tree` | `profiles` | off | fitted n_e, T_e, T_i, n_imp and rotation profiles |
 | `profile_tree` | `profile_fit_points` | off | the input points of the T_i fit (`ITEMPFIT:RAWDATA`): values, positions, uncertainty, channel names |
 | `beam_tree` | `beams` | off | power (by its tag and by the source's node path), time, voltage, the source's scalar voltage and gas of each neutral beam |
-| `transport_tree` | `transport_code` | off | stored fast-ion pressure, fast-ion density, driven currents, flux, signs, powers; the run's times, success flags and label |
+| `transport_tree` | `transport_code` | off | stored fast-ion pressure, fast-ion density, driven currents, flux, signs, powers; the run's own n_e, T_e, T_i, Z_eff (record only); the run's times, success flags and label |
 | `extra=[(tree, expression)]` | `extra` | none | any further node |
 
 What a node of an EFIT item must be, decided by what a fit needs, not by what a complete tree would hold:
@@ -752,6 +752,12 @@ measured one, or the run's psi_N(rho) farther than `transport_psi_rho_max_diff` 
 comparison only. `fit.record['fast_ion_source']` states the run (its label and the EFIT run it used), the stored time
 and offset, the points and units, the sign conversion, the coordinate check, the power balance and the comparison;
 the `transport_*` keys of `d3d.KINETIC_DEFAULTS` are refused without `fast_ion_source='transport_code'`.
+The run computed its fast ions from its own n_e, T_e, T_i and Z_eff, which need not be the fit's.
+`fit.record['fast_ion_source']['profile_consistency']` states how far apart they are on the run's rho grid at the
+stored time (relative difference (run - fit) / fit: largest, where, on axis, volume average), with a classical scaling
+estimate of the implied change of the fast-ion pressure, p_fast ~ T_e^1.5 / n_e at a fixed source (an estimate only,
+its limits stated). It is a record: it changes no input and refuses nothing; profiles the file does not hold
+(`d3d.TRANSPORT_CODE_THERMAL_POINTS`, fetched with the run) are "not stored".
 
 Profile fits instead of IDA-lite (explicit only). A slice without an IDA-lite file is refused unless you name the
 facility's automatic profile fits (ZIPFIT) as the profile source; they are never used automatically:
