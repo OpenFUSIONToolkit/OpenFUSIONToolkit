@@ -9,7 +9,7 @@ from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
 from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
 from OpenFUSIONToolkit.TokaMaker.util import read_eqdsk
-from test_TokaMaker import mp_run
+from tokamaker_testing import mp_run
 
 import matplotlib.pyplot as plt
 
