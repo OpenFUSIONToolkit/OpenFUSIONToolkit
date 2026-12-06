@@ -515,31 +515,6 @@ def interp_keys(keys, t):
     return np.array([np.interp(t, k[:, 0], k[:, j]) for j in range(1, k.shape[1])]).T
 
 
-class UnitSampler:
-    """Flux linkage of a nodal flux with every coil and segment: Phi_u = 2 pi n_u <psi>_u, averaged
-    over the unit's cells with its current distribution (uniform for coils, 1/R for segments)."""
-
-    def __init__(self, machine):
-        P, LC, REG = machine.mesh
-        area, cen = cell_geometry(P, LC)
-        pts, rows, cols, vals, npt = [], [], [], [], 0
-        w_seg = [area[s['cells']] / cen[s['cells'], 0] for s in machine.segments]   # J ~ 1/R
-        groups = list(zip(machine.coil_cells, machine.coil_turns)) + \
-            [(s['cells'], w / w.sum()) for s, w in zip(machine.segments, w_seg)]
-        for i, (cells, v) in enumerate(groups):          # v: turns per cell (sums to the unit's turns)
-            pts.append(cen[cells])
-            rows += [i] * len(cells)
-            cols += list(range(npt, npt + len(cells)))
-            vals += list(v)
-            npt += len(cells)
-        self.pts = np.vstack(pts)
-        self.S = sp.csr_matrix((vals, (rows, cols)), shape=(len(groups), npt))
-
-    def linkage(self, gs, psi_nodal):
-        """Flux linkage [Wb] of the nodal flux psi_nodal [Wb/rad] with every unit (coils, then segments)."""
-        return 2 * np.pi * (self.S @ eval_fields(gs, psi_nodal[None, :], self.pts)['psi'][0])
-
-
 class GSRamp:
     """Stage 2: a ramp of TokaMaker free-boundary equilibria from the stage-1 hand-off, I_p(t) and the
     boundary shape prescribed per slice, optimized jointly with stage 1 by Picard iteration:
@@ -604,7 +579,7 @@ class GSRamp:
         if (abs(stage1.t[-1] - self.t[0]) > 1e-9
                 or abs(stage1.s * stage1.x[-1, stage1.ip] - self.Ip[0]) > 0.02 * self.Ip[0]):
             raise ValueError('stage 1 must end where the ramp starts (same time and I_p)')
-        self.sampler = UnitSampler(machine)
+        self.unit_ids = [machine.gs.coil_sets[n]['id'] for n in machine.unit_names]   # TokaMaker coil index
         gs, pu, om = machine.gs, machine.psi_u, circuit.output_matrix
         # boundary targets: explicit points per slice, else create_isoflux from the shape keyframes
         explicit = rp.get('targets') or {}
@@ -674,7 +649,8 @@ class GSRamp:
     # ----------------------------------------------------------- TokaMaker update
     def tm_update(self, I_units, w_pin, first=False):
         """Solve every slice with TokaMaker, coil + structure currents pinned to I_units [n_slices, nu] with
-        weight w_pin; store the plasma's own flux psi_p = psi - psi_external (under-relaxed after the first
+        weight w_pin; store the plasma's own flux psi_p = psi - psi_external and its flux linkage with every
+        unit, Phi_p = M_pu I_p from TokaMaker's plasma-coil mutual inductances (both under-relaxed after the first
         pass). first: the seeding pass, marching in time (each slice pinned to the previous solved slice's
         currents). Returns the number of failed slices."""
         from OpenFUSIONToolkit.TokaMaker.util import create_power_flux_fun
@@ -731,11 +707,13 @@ class GSRamp:
             new = psi - m.psi_u.T @ Itm
             if self.psi_p[k] is not None:
                 dpsi.append(np.abs(new - self.psi_p[k]).max() / max(np.abs(new).max(), 1e-12))
+            new_Phi = gs.get_coil_Lmat()[-1, self.unit_ids] * float(st['Ip'])
             if first or self.psi_p[k] is None:
-                self.psi_p[k] = new
-            else:                                        # under-relax the plasma flux
+                self.psi_p[k], self.Phi_p[k] = new, new_Phi
+            else:                                        # under-relax the plasma flux and its linkage
                 alpha = rp['relax']
                 self.psi_p[k] = (1 - alpha) * self.psi_p[k] + alpha * new
+                self.Phi_p[k] = (1 - alpha) * self.Phi_p[k] + alpha * new_Phi
             self.stale[k] = False
             xpts = gs.get_xpoints()[0]
             self.tm_info[k] = {'psi_bounds': [float(x) for x in gs.psi_bounds], 'Ip': float(st['Ip']),
@@ -759,7 +737,7 @@ class GSRamp:
         shape_err_m [m] and flux_mismatch_Wb [Wb]. Returns the solver status."""
         c, m, joint, s1, rp = self.c, self.m, self.joint, self.stage1, self.scen['ramp']
         t, N, nv = self.t, len(self.t) - 1, c.ncirc
-        Phi = np.array([self.sampler.linkage(m.gs, p) for p in self.psi_p])        # [N+1, nu]
+        Phi = np.array(self.Phi_p)                                                # [N+1, nu]
         isoA = [eval_fields(m.gs, self.psi_p[k][None, :], self.iso[k])['psi'][0] for k in range(N + 1)]
         P = joint['P0'].clone()                          # stage 1's variables and constraints
         V = P.var('V_ramp', N * nv, np.tile(c.V_max, N))
@@ -959,7 +937,7 @@ class GSRamp:
             raise ValueError('shape_tol_m needs measure: the boundary error is measured on TokaMaker\'s solution')
         rp, n = self.scen['ramp'], len(self.t)
         self.x_prev, self.prox_factor = None, 1.0
-        self.psi_p, self.psi_tot, self.tm_info = [None] * n, [None] * n, [None] * n
+        self.psi_p, self.Phi_p, self.psi_tot, self.tm_info = [None] * n, [None] * n, [None] * n, [None] * n
         self.stale, self.dpsi_rel = [True] * n, np.inf
         I_prev = self.unit_currents(np.repeat(self.x0[None, :], n, axis=0))
         self.history = []
@@ -977,6 +955,7 @@ class GSRamp:
                 lo, hi = lo[-1], hi[0]
                 w = (self.t[k] - self.t[lo]) / (self.t[hi] - self.t[lo])
                 self.psi_p[k] = (1 - w) * self.psi_p[lo] + w * self.psi_p[hi]
+                self.Phi_p[k] = (1 - w) * self.Phi_p[lo] + w * self.Phi_p[hi]
                 self.psi_tot[k] = (1 - w) * self.psi_tot[lo] + w * self.psi_tot[hi]
                 a, b = self.tm_info[lo], self.tm_info[hi]
                 psi_bounds = [(1 - w) * x + w * y for x, y in zip(a['psi_bounds'], b['psi_bounds'])]
@@ -1044,7 +1023,7 @@ class GSRamp:
         flux conservation (M dx = -U^T dPhi) would kick the currents by dx; returned relative to the coil
         limits and to the largest structure current at the hand-off."""
         s1, nc = self.stage1, self.m.nc
-        Phi_gs = self.sampler.linkage(self.m.gs, self.psi_p[0])
+        Phi_gs = self.Phi_p[0]
         dPhi = Phi_gs - s1.plasma.M_u * s1.x[-1, s1.ip]
         dI = self.unit_currents((-self.c.Minv @ (self.c.U.T @ dPhi))[None, :])[0]
         I0 = self.unit_currents(self.x0[None, :])[0]
