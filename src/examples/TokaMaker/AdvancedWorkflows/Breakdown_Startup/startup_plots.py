@@ -103,8 +103,9 @@ def _coil_and_supply_panels(ax_I, ax_V, s1, t, I_coil, V, V_title):
     for n, s in zip(m.coil_names, stem):                 # pair colour; the lower coil of a pair dashed
         ls = '--' if n.endswith('L') else '-'
         style.append({'color': cmap(stems.index(s) % cmap.N), 'ls': ls})
+    I_lim = np.abs(m.coil_lim).max(axis=1)              # largest |limit|: also for unipolar coils
     for i in np.flatnonzero(np.abs(circ.T).sum(axis=1) > 0):
-        ax_I.plot(t, I_coil[:, i] / m.coil_lim[i, 1], lw=1.2, label=m.coil_names[i], **style[i])
+        ax_I.plot(t, I_coil[:, i] / I_lim[i], lw=1.2, label=m.coil_names[i], **style[i])
     ax_I.set(ylabel='$I / I_{max}$', title='coil currents', ylim=(-1.08, 1.08))
     ax_I.legend(fontsize=6, ncol=2)
     for j in range(circ.ncirc):
@@ -340,7 +341,7 @@ def startup_frames(model, g, s1, res, ramp, zoom, n_grid=61):
               't1': s1.t, 'Bmax': res['B_pts_ext'].max(axis=1), 'flux1': res['flux_bound_Wb'],
               't2': ramp.t, 'flux2': 2 * np.pi * ramp.Fb, 'stray': s1.channel_stray()}
     return {'frames': frames, 'traces': traces, 'used': np.abs(s1.c.T).sum(axis=1) > 0,
-            'coil_lim': np.abs(model.coil_lim[:, 1]), 'region': (rg['R'], rg['Z'], rg['radius']),
+            'coil_lim': np.abs(model.coil_lim).max(axis=1), 'region': (rg['R'], rg['Z'], rg['radius']),
             'channel': (pl['Rc'], pl['Zc'], pl['a']), 'window': bd['window'],
             'threshold': bd['margin'] * bd['E_star'], 'zoom': zoom, 'R': R, 'Z': Z}
 
