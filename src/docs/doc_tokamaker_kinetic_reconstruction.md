@@ -472,7 +472,7 @@ times.
 | `profile_tree` | `profiles` | off | fitted n_e, T_e, T_i, n_imp and rotation profiles |
 | `profile_tree` | `profile_fit_points` | off | the input points of the T_i fit (`ITEMPFIT:RAWDATA`): values, positions, uncertainty, channel names |
 | `beam_tree` | `beams` | off | power (by its tag and by the source's node path), time, voltage, the source's scalar voltage and gas of each neutral beam |
-| `transport_tree` | `transport_code` | off | stored fast-ion pressure and driven current |
+| `transport_tree` | `transport_code` | off | stored fast-ion pressure, fast-ion density, driven currents, flux, signs, powers; the run's times, success flags and label |
 | `extra=[(tree, expression)]` | `extra` | none | any further node |
 
 What a node of an EFIT item must be, decided by what a fit needs, not by what a complete tree would hold:
@@ -510,6 +510,7 @@ change is made on a copy that replaces the file only when complete, so a fetch t
 | `/profiles/<tree>/<NODE>` | fitted profiles |
 | `/beams/<tree>/<BEAM>/<FIELD>` | neutral beams |
 | `/transport_code/<tree>/<POINT>` | transport-code points |
+| `/transport_code/<tree>/run/<NODE>` | the transport-code run's own nodes (`TIME`, `SUCCESS`, `GOOD_TIMES`, `TREE`, `EFITID`, ...) |
 | `/extra/<tree>/<nNNN>` | further nodes |
 
 `d3d.read_shot_file(path)` returns the file as a plain nested dictionary, `d3d.describe_shot_file(path)` lists it.
@@ -636,10 +637,13 @@ data = kinetic_slice_data(ki['measurements'], ki['kinetics'], sources, eq['bound
 The result holds the measurement set (`ki['measurements']`), the profile fits in m^-3, eV and rad/s with their unit
 table (`ki['profiles']['units']`), the assembled kinetic inputs (`ki['kinetics']`), the neutral beams as the sources
 module's `NeutralBeam` objects (`ki['beams']`), the stored transport-code sources when asked for
-(`transport_code=dict(source=..., rho=..., max_gap_s=...)`, `rho='stored'` for the run's own radial grid; a time
-the run does not cover is refused), which source of the fast-ion pressure and the driven current the slice uses
-(`fast_ion_source=`: `'beam_model'`, the default, `'transport_code'` or `'transport_code_where_covered'`; recorded in
-`ki['fast_ion_source']`, with the transport-code sources in `ki['sources']` when that route is used), the EFIT run's
+(`transport_code=dict(source=..., rho=..., max_offset_s=..., driven_current=..., max_psi_n_diff=...)`, `rho='stored'`
+for the run's own radial grid; the run's nearest good stored time within `max_offset_s`, never interpolated in time;
+a run that does not cover the slice, whose Ip or B_T sign differs from the measured one, or whose psi_N(rho) differs
+from the anchor's by more than `max_psi_n_diff` is refused), which source of the fast ions -- pressure, density and
+driven current together -- the slice uses (`fast_ion_source=`: `'classical_slowing_down'`, the default, or
+`'transport_code'`; never chosen automatically; recorded in `ki['fast_ion_source']`, with the transport-code sources
+in `ki['sources']` and its fast-ion density in the kinetics part when that route is used), the EFIT run's
 g-file written with TokaMaker's writer, its boundary, its g-file geometry (`eq['geometry']`, the beam model's
 geometry as in "From a g-file and measured data to a fit"), the starting flux as a callable of the solver's nodes
 (`eq['start']`) and the starting current (`eq['jphi']`) (`ki['equilibrium']`), the discharge's directions and the
@@ -698,11 +702,11 @@ fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<pedestal-resolving mesh>.h5', ida_
                             beam_window_s=0.1, zeff_thresholds={'coverage_min_points': 8})   # any default by name
 print(fit.status, fit.record['chi2'], fit.gfile)
 ```
-`fetch_kinetic` first opens each tree it names (the EFIT run, the beam tree, the profile-fit tree when asked for) once
+`fetch_kinetic` first opens each tree it names (the EFIT run, the beam tree, the profile-fit and transport-code trees when asked for) once
 for the discharge on the login host: a tree that does not exist stops it with one `d3d.TreeNotFound` naming the tree
 and the discharge, before anything is pulled or written. Then it makes one `fetch_discharge` call (the EFIT run's
 magnetics with `TAVEM` and `PSIREF`, MSE, the g-file block, the beam nodes of `beam_tree`, the profile fits of
-`profile_tree` with the input points of its T_i fit only when you give it, and the machine description: `device=`, or `omas_root=` for the public
+`profile_tree` with the input points of its T_i fit only when you give it, the transport-code run of `transport_tree` only when you give it, and the machine description: `device=`, or `omas_root=` for the public
 OMAS description of the discharge's period), plus a k-file of the EFIT run at every time in `times`. The k-file is
 copied when you name it (`kfiles=[<path on the login host>]`, which takes precedence), else generated on the login
 host from the run's own snap namelist (`\<EFIT tree>::TOP.NAMELIST`) with `write_kfile` on and EFIT's own MSE E_r
@@ -725,8 +729,29 @@ defaults' version; an unknown name is refused); `zeff_thresholds` and `beam_mode
 `out_dir=`) the slice's directory receives `record.json`, `efit.geqdsk` (the anchor) and `fit.geqdsk`, written for a
 converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`). A refused input raises; with
 `on_refusal='record'` it is returned as the status `refused_inputs` with its class, message and stage. Not done yet:
-a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked), the transport-code fast-ion
-source, and a negative plasma current.
+a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked), and a negative plasma current.
+
+Transport-code fast ions instead of the built-in model (explicit only). The fast ions -- pressure, density and driven
+current -- come from the built-in model by default (`fast_ion_source='classical_slowing_down'`: the beams deposited
+and slowed down classically, no orbit or transport effects). A stored autoONETWO run is used only when you name it:
+```python
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas>', transport_tree='AOT')
+fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<mesh>.h5', ida_lite='<IDA-lite file>',
+                            fast_ion_source='transport_code')            # transport_tree= names another run tree
+```
+The run's fast-ion pressure (`EQU:PRESS_BEAM`, the isotropic equivalent), fast-ion density (`NBI:ENBEAM`, in
+quasineutrality) and beam-driven current (`NBI:J_NBCD`, `transport_driven_current`) are read at the run's nearest good
+stored time (in `GOOD_TIMES` with `SUCCESS` 1) within `transport_max_offset_s` (10 ms; a tie goes to the earlier time;
+no interpolation in time) and placed on the fit's surfaces by normalized toroidal rho. The run stores its currents in
+the lab frame as `<J_phi R0/R>` (checked against its own total currents on three runs: the integral over the
+volume divided by 2 pi R0 gives the stored total to 0.2 %); the driven current is multiplied by the run's own Ip
+sign. Refused: a run that does not cover the slice (`TransportCodeNotCovered`); stored units or a time unit not
+known, a radial grid that is not exactly 0..1, a negative pressure or density, the run's Ip or B_T sign against the
+measured one, or the run's psi_N(rho) farther than `transport_psi_rho_max_diff` (0.02) from the anchor g-file's
+(`TransportCodeRefused`). The beam description is optional on this route; when given, the built-in model runs for
+comparison only. `fit.record['fast_ion_source']` states the run (its label and the EFIT run it used), the stored time
+and offset, the points and units, the sign conversion, the coordinate check, the power balance and the comparison;
+the `transport_*` keys of `d3d.KINETIC_DEFAULTS` are refused without `fast_ion_source='transport_code'`.
 
 Profile fits instead of IDA-lite (explicit only). A slice without an IDA-lite file is refused unless you name the
 facility's automatic profile fits (ZIPFIT) as the profile source; they are never used automatically:
@@ -763,6 +788,9 @@ and the midplane radius. Known differences from the IDA-lite route on the DIII-D
 | `KineticInputMissing: ... takes the input points of the ion-temperature fit` | profile fits without an IDA-lite file: fetch with `fetch_kinetic(..., profile_tree=...)`, which stores them |
 | `KineticInputMissing: ... no finite input point of ITEMPFIT` | the T_i fit has no input point at the slice: T_i is not measured there |
 | `KineticOverrideRefused: unknown override(s)` | name a key of `d3d.KINETIC_DEFAULTS` |
+| `KineticInputMissing: ... no transport-code run` / `... lacks [...]` | fetch it with `fetch_kinetic(..., transport_tree=...)` |
+| `TransportCodeNotCovered` | the run has no good stored time within `transport_max_offset_s` of the slice: use the built-in model |
+| `TransportCodeRefused: ... orientation mismatch` / `... coordinate mismatch` | the run does not match the discharge's directions or the anchor's flux-surface map: use the built-in model |
 | `PlasmaCurrentDirectionRefused` | a negative plasma current is not supported yet: the EFIT run's g-file is read with COCOS 1, which is right only for a positive current |
 | `SolverOutputBuffered` | set `GFORTRAN_UNBUFFERED_PRECONNECTED=y` before Python starts |
 
