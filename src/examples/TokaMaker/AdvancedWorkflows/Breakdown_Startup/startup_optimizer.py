@@ -150,12 +150,14 @@ class ConicProblem:
             n_nonneg += add_rows(self._row_block(terms, rhs.size, ntot), rhs, False, tag)
         if n_nonneg:
             cones.append(clarabel.NonnegativeConeT(n_nonneg))
+        soc_dims = []
         for t_terms, t0, v_terms, v0, tag in self._soc:  # each cone scaled by its largest coefficient
             A = sp.vstack([-self._row_block(t_terms, 1, ntot), self._row_block(v_terms, v0.size, ntot)], format='csr')
             sc = max(abs(A).max(), 1e-300)
             rows_A.append(A / sc)
             rows_b.append(np.concatenate([[t0], -v0]) / sc)
             cones.append(clarabel.SecondOrderConeT(A.shape[0]))
+            soc_dims.append(A.shape[0])
         A, b = sp.vstack(rows_A, format='csc'), np.concatenate(rows_b)
         q = np.zeros(ntot)
         for v, c in self._lin:
@@ -172,10 +174,17 @@ class ConicProblem:
             r = A @ self._x - b                          # residuals of the normalised rows
             self._eq_res = float(np.abs(r[:n_zero]).max(initial=0.0))
             self._ineq_res = float(np.maximum(r[n_zero:n_zero + n_nonneg], 0.0).max(initial=0.0))
+            # cones: slack -r = (t, v) must satisfy ||v|| <= t
+            self._soc_res, i0 = 0.0, n_zero + n_nonneg
+            for n in soc_dims:
+                sl = -r[i0:i0 + n]
+                self._soc_res = max(self._soc_res, float(np.linalg.norm(sl[1:]) - sl[0]))
+                i0 += n
             self.violations = self.evaluate({v: self.value(v) for v in self.vars.values()})
             entry = (step, self.status)
             if self.status == 'AlmostSolved':
-                entry += (f'equality residual {self._eq_res:.1e}',)
+                entry += (f'residuals: equality {self._eq_res:.1e}, inequality {self._ineq_res:.1e}, '
+                          f'cone {self._soc_res:.1e}',)
             self.solve_log.append(entry)
             # stop when accepted, or on a definite answer (e.g. infeasible); retry only on these failures
             retry = ('NumericalError', 'InsufficientProgress', 'MaxIterations', 'AlmostSolved')
@@ -184,9 +193,12 @@ class ConicProblem:
         return self.status
 
     def accepted(self, tol=1e-6):
-        """Solved, or AlmostSolved with every equality and inequality met to tol in the normalised rows."""
-        return self.status == 'Solved' or (self.status == 'AlmostSolved' and self._eq_res <= tol
-                                           and self._ineq_res <= tol)
+        """Solved, or AlmostSolved with every equality, inequality and second-order cone met to tol in
+        the normalised rows."""
+        if self.status == 'Solved':
+            return True
+        return (self.status == 'AlmostSolved' and self._eq_res <= tol and self._ineq_res <= tol
+                and self._soc_res <= tol)
 
     def evaluate(self, values):
         """Largest violation of every constraint tag (physical units) for variable values {Var: array}:
