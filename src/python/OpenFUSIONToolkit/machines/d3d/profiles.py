@@ -13,6 +13,7 @@ refused unless the caller states it (``units={node: unit}``; for the time dimens
 ``time_axis=(dimension, unit)``), and a stated unit that contradicts a known stored one is refused.  Every conversion
 is recorded.
 '''
+import ast
 import copy
 
 import numpy as np
@@ -142,6 +143,97 @@ def profiles_at(data, t, *, max_gap_s, nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"
         out["units"][name] = dict(rec, quantity=quantity, si=si)
         out["coverage"][name] = dict(prof["coverage"], time_axis=trec or "as stored")
     return out
+
+
+def _stored_names(node):
+    '''A stored array of names: as stored, or the pull's text of a nested list (:data:`.fetch._REMOTE_PULL` stores a
+    non-numeric array as the text of its list), read back as an array; None when it is neither'''
+    names = np.asarray(node["data"])
+    if names.ndim == 0:
+        try:
+            names = np.asarray(ast.literal_eval(str(names)))
+        except (ValueError, SyntaxError):
+            return None
+    return names.astype(str) if names.dtype.kind in "USO" else None
+
+
+def profile_fit_points_at(data, t, *, max_gap_s, node="ITEMPFIT", units=None, time_axis=None, source=None):
+    '''The input points of a profile fit at ``t`` [s] (the ``profile_fit_points`` item,
+    :data:`.fetch.PROFILE_FIT_POINT_PARTS`), values in SI units, on the fit's own radial coordinate, selected by the
+    time rule of :func:`profiles_at`: the stored row at ``t``, or the two rows around ``t`` at most ``max_gap_s``
+    apart (the rows the fit at ``t`` is interpolated from; both are kept).  Points are not interpolated in time and
+    nothing is removed: padding (non-finite entries) stays in the arrays for the caller's check to drop.
+
+    @param max_gap_s Largest spacing [s] of the two stored times around ``t`` (as :func:`profiles_at`)
+    @param node The fit whose points are read (:data:`.fetch.PROFILE_FIT_POINT_FITS`)
+    @param units ``{node: unit}`` when the stored unit of the values is empty or unknown
+    @param time_axis ``(dimension, unit)`` of the stored time dimension when the file states none (as
+    :func:`profiles_at`)
+    @param source The profile-fit tree (None: the only one)
+    @result ``{"value", "sigma" (None when no uncertainty is stored), "x" (the fit's radial coordinate of each
+    point), "channel" (None when no names are stored), "rows", "row_times_s", "coverage", "units", "sigma_source",
+    "source", "expression", "n_stored"}``
+    '''
+    from .fit_inputs import transport_code_coverage
+    data = sf._as_data(data)
+    trees = sorted((data.get("profile_fit_points") or {}).keys())
+    fetch = "fetch them with fetch_kinetic(..., profile_tree=...) or fetch_discharge(..., profile_tree=...)"
+    if not trees:
+        raise ValueError(f"the discharge file holds no input points of the profile fits (profile_fit_points): {fetch}")
+    if source is None and len(trees) > 1:
+        raise ValueError(f"the discharge file has profile-fit points from {trees}: name one with source=...")
+    tree = source or trees[0]
+    if tree not in trees:
+        raise ValueError(f"the discharge file has no profile-fit points from {tree!r} (it has {trees}): {fetch}")
+    if node not in PROFILE_QUANTITIES:
+        raise ValueError(f"unknown profile node {node!r}; known: {sorted(PROFILE_QUANTITIES)}")
+    parts = data["profile_fit_points"][tree].get(node) or {}
+    raw = parts.get("RAWDATA")
+    if not raw or raw.get("status") != "fetched":
+        why = "not in the file" if not raw else raw.get("reason", "not available")
+        raise ValueError(f"input points of profile fit {node} of {tree!r}: {why}; {fetch}")
+    raw, trec = _stated_time_axis(raw, f"{node} input points", time_axis)
+    tb, how = sf.time_base(raw, data)
+    if tb is None:
+        raise ValueError(f"input points of profile fit {node}: no time base ({how}): state the unit of its time "
+                         "dimension with time_axis=(dimension, unit), e.g. (1, 'ms'); refused")
+    v = np.asarray(raw["data"], float)
+    tdim = next(ax for ax in (0, 1) if str(raw.get(f"dim{ax}_units", "")).strip().lower() in sf.TIME_UNITS)
+    xdim = 1 - tdim
+    if v.ndim != 2 or v.shape[0] != tb.size or f"dim{xdim}" not in raw:
+        raise ValueError(f"input points of profile fit {node}: values {v.shape} are not (time {tb.size}, point) with "
+                         "a stored position of each point; refused")
+    x = np.asarray(raw[f"dim{xdim}"], float)
+    if x.shape != v.shape:
+        raise ValueError(f"input points of profile fit {node}: positions {x.shape} do not match the values "
+                         f"{v.shape}; refused")
+    cov = transport_code_coverage(tb, t, max_gap_s)
+    if not cov["covered"]:
+        raise ValueError(f"input points of profile fit {node}: do not cover t = {t} s: {cov['reason']}")
+    k0, k1 = cov["bracket"]
+    rows = [k0] if k0 == k1 else [k for k, w in ((k0, 1.0 - cov["weight"]), (k1, cov["weight"])) if w > 0]
+    quantity, table, si = PROFILE_QUANTITIES[node]
+    fac, urec = unit_factor(raw.get("units", ""), table, dict(units or {}).get(node), f"input points of {node}")
+    sigma, srec = None, "no stored uncertainty"
+    err = parts.get("ERROR")
+    if err and err.get("status") == "fetched":
+        e = np.asarray(err["data"], float)
+        if e.shape != v.shape:
+            raise ValueError(f"input points of profile fit {node}: stored uncertainty {e.shape} does not match the "
+                             f"values {v.shape}; refused")
+        sigma, srec = np.concatenate([e[k] for k in rows]) * fac, f"stored ({err.get('expression')})"
+    channel = None
+    ch = parts.get("CHORD")
+    if ch and ch.get("status") == "fetched":
+        names = _stored_names(ch)
+        if names is not None and names.shape == v.shape:
+            channel = np.char.strip(np.concatenate([names[k] for k in rows]))
+    return {"value": np.concatenate([v[k] for k in rows]) * fac, "sigma": sigma,
+            "x": np.concatenate([x[k] for k in rows]), "channel": channel, "rows": rows,
+            "row_times_s": [float(tb[k]) for k in rows],
+            "coverage": dict(cov, time_base=how, time_axis=trec or "as stored"),
+            "units": dict(urec, quantity=quantity, si=si), "sigma_source": srec, "source": tree,
+            "expression": raw.get("expression"), "n_stored": int(sum(v[k].size for k in rows))}
 
 
 # =====================================================================================================

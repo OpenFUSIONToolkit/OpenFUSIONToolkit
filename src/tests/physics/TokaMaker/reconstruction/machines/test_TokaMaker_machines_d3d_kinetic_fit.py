@@ -9,6 +9,7 @@
 # only; any attempt to start a process fails the test.
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -655,13 +656,51 @@ def test_switch_on_kfiles_stored_apart(tmp_path, device):
         d3d.kfile_mse_usecer("  MSE_USECER = 1\n mse_usecer = 0\n")
 
 
+def test_profile_fit_points_fetched_and_read(tmp_path, device):
+    '''With profile_tree the fetch also stores the input points of the ion-temperature fit (values, the uncertainty,
+    the channel names; the item profile_fit_points, with the reader's time unit stated where the server gives none);
+    without it the item is not asked for.  The reader selects the points by the fits' time rule (the stored row, or
+    both rows around t), converts the values to eV and keeps the padding; refusals name what to fetch or state.'''
+    path = fetch(tmp_path, device, profile_tree="PROF")[0]
+    data = d3d.read_shot_file(path)
+    assert data["meta"]["status"]["profile_fit_points"]["PROF"]["status"] == "fetched"
+    parts = data["profile_fit_points"]["PROF"]["ITEMPFIT"]
+    assert sorted(parts) == ["CHORD", "ERROR", "RAWDATA"]
+    raw = parts["RAWDATA"]
+    assert raw["expression"] == "\\TOP.PROFILES.ITEMPFIT:RAWDATA" and raw["dim1_units"] == "" and raw["units"] == "keV"
+    assert "dim1: ms, the reader's unit" in raw["reader_units"]
+    assert parts["ERROR"]["expression"] == "error_of(\\TOP.PROFILES.ITEMPFIT:RAWDATA)"
+    assert "profile_fit_points" not in d3d.read_shot_file(fetch(tmp_path, device, name="n.h5")[0])["meta"]["status"]
+    # t between two stored rows: both rows, as stored (padding kept), in eV
+    p = d3d.profile_fit_points_at(path, T, max_gap_s=0.04, time_axis=(1, "ms"))
+    assert p["rows"] == [1, 2] and p["n_stored"] == 12 and p["row_times_s"] == [2.5, 2.52]
+    v = np.array([1.5e3 * (1.05 - sfile.PT_RHO ** 2) * f for f in (1.1, 1.2)])
+    v[:, -1] = 1.0
+    v[-1, -2:] = np.nan
+    assert np.allclose(p["value"], v.ravel(), equal_nan=True, rtol=1e-14)
+    assert np.isnan(p["x"][-2:]).all() and np.array_equal(p["x"][:6], sfile.PT_RHO)
+    assert np.allclose(p["sigma"][:6], [200.0] * 5 + [1e-3]) and p["sigma_source"].startswith("stored (error_of(")
+    assert list(p["channel"][:6]) == ["TANG1", "TANG2", "TANG3", "TANG4", "TANG5", ""]
+    assert p["coverage"]["time_axis"]["source"] == "caller" and p["units"]["si"] == "eV"
+    assert d3d.profile_fit_points_at(path, 2.5, max_gap_s=0.04, time_axis=(1, "ms"))["rows"] == [1]
+    with pytest.raises(ValueError, match="no time base"):
+        d3d.profile_fit_points_at(path, T, max_gap_s=0.04)
+    with pytest.raises(ValueError, match="do not cover t = 2.6 s"):
+        d3d.profile_fit_points_at(path, 2.6, max_gap_s=0.04, time_axis=(1, "ms"))
+    bare = str(tmp_path / "bare.h5")
+    d3d.fetch_discharge(5, bare, sfile.conn(tmp_path), efit_tree=TREE, execute=kinetic_host())
+    with pytest.raises(ValueError, match="holds no input points of the profile fits.*profile_tree"):
+        d3d.profile_fit_points_at(bare, T, max_gap_s=0.04, time_axis=(1, "ms"))
+
+
 def test_profile_fits_without_ida_lite(tmp_path, device):
     '''profile_source="profile_fits" with no IDA-lite file: the MSE group is the MSE block of the switch-on k-file
     at the slice (TGAMMA, EFIT's corrected angle, with SGAMMA, FWTGAM and its chord geometry), stated E_r-corrected,
-    with no E_r step of ours; the magnetics are those of the default route.  With no ion-temperature points the T_i
-    coverage check then refuses the slice (stage "kinetics").  Refused before that: a file without a switch-on
-    k-file at the slice (naming the other store when it has one), a switch-on k-file in which EFIT did not apply the
-    correction.'''
+    with no E_r step of ours; the magnetics are those of the default route.  The T_i coverage check (unchanged, with
+    its criterion) takes the input points of the ion-temperature fit at the slice, rho mapped to psi_N by the anchor
+    g-file, points beyond rho 1 and padding not handed to it.  Refused: a file without those points or with only
+    padding at the slice, a file without a switch-on k-file at the slice (naming the other store when it has one), a
+    switch-on k-file in which EFIT did not apply the correction.'''
     path = fetch(tmp_path, device, profile_tree="PROF")[0]
     ins = inputs(tmp_path)
     ida = ins.pop("ida_lite")
@@ -682,21 +721,47 @@ def test_profile_fits_without_ida_lite(tmp_path, device):
         d3d.slice_tables(path, T, "kinetic", er_corrected=False, mse_from_kfile=True, **kw)
     fit = d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits", on_refusal="record",
                                 out_dir=str(tmp_path / "o"), **ins)
-    assert fit.status == "refused_inputs" and fit.record["refusal"]["class"] == "TiCoverageRefused"
-    assert fit.record["refusal"]["stage"] == "kinetics" and fit.record["ida_lite"] is None
-    assert "no valid point inside the boundary (0 point(s) given" in fit.record["refusal"]["message"]
+    assert fit.status == "setup_only" and fit.record["ida_lite"] is None
+    tp = fit.record["ti_coverage_points"]
+    assert tp["rows"] == [1, 2] and tp["n_stored"] == 12 and tp["n_padding"] == 2 and tp["n_beyond_rho_1"] == 1
+    assert tp["n_handed_to_check"] == 9 and tp["n_channels"] == 5 and tp["source"] == "PROF"
+    cov = fit.record["kinetics"]["ti_coverage"]
+    assert cov["verdict"] == "covered" and cov["n_valid_inside"] == 9 and cov["core_psi_n_max"] == 0.5
+    assert cov["core_criterion"] == "applied" and cov["points"].startswith("profile fits of PROF ITEMPFIT input points")
+    geo = fit.inputs["kinetic_inputs"]["equilibrium"]["geometry"]
+    assert np.isclose(cov["psi_n_inner"], geo.psi_n_of_rho(0.1), rtol=1e-14)
+    assert np.isclose(cov["psi_n_outer"], geo.psi_n_of_rho(0.9), rtol=1e-14)
+    assert fit.record["kinetics"]["sources_of"]["ti_coverage_points"] == cov["points"]
     opts = fit.record["measurements"]["options"]
     assert opts["mse_from_kfile"] is True and opts["er_corrected"] is True
     g = fit.record["measurements"]["groups"]["mse"]
     assert g["n"] == 3 and g["n_valid"] == 2 and g["meta"]["er_corrected"] is True
     assert fit.record["mse_er_correction"]["route"].startswith("EFIT's own")
     assert fit.record["mse_er_correction"]["kfile"]["kfile"] == "k000005.02510"
-    # the default route and the profile fits with an IDA-lite file do not read the switch-on store
+    # the default route and the profile fits with an IDA-lite file read neither the switch-on store nor the points
     for f in (d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, **ins),
               d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_source="profile_fits", **ins)):
         assert "mse_from_kfile" not in f.record["measurements"]["options"]
         assert f.record["measurements"]["options"]["er_corrected"] is False
         assert f.record["kinetics"]["sources_of"]["mse_er"].startswith("IDA-lite file")
+        assert f.record["kinetics"]["sources_of"]["ti_coverage_points"].startswith("IDA-lite file")
+        assert "ti_coverage_points" not in f.record
+    # without the points, or with padding only at the slice: refused, saying what is missing
+    for drop, match in (("RAWDATA", "takes the input points of the ion-temperature fit.*node not found.*profile_tree"),
+                        (None, "no finite input point of ITEMPFIT in the stored row\\(s\\) at 2500 ms, 2520 ms")):
+        h = kinetic_host()
+        if drop:
+            for k in [k for k in h.mds.nodes if ":RAWDATA" in k]:
+                h.mds.nodes.pop(k)
+        else:
+            for k in [k for k in h.mds.nodes if ":RAWDATA" in k and "CHORD" not in k]:
+                h.mds.nodes[k]["data"][1:] = np.nan
+            h.mds.nodes["\\TOP.PROFILES.ITEMPFIT:RAWDATA"]["dims"][0][1:] = np.nan
+        other = fetch(tmp_path, device, name=f"p{drop}.h5", host=h, profile_tree="PROF")[0]
+        f = d3d.fit_kinetic_slice(other, T, setup_only=True, profile_source="profile_fits", on_refusal="record",
+                                  **ins)
+        assert f.status == "refused_inputs" and f.record["refusal"]["class"] == "KineticInputMissing"
+        assert re.search(match, f.record["refusal"]["message"]), f.record["refusal"]["message"]
     # a file with the profile fits and only the bit rules' k-file: refused, naming the other store
     bare = str(tmp_path / "b.h5")
     d3d.fetch_discharge(5, bare, sfile.conn(tmp_path), efit_tree=TREE, device=device, mse=True, equilibrium=True,

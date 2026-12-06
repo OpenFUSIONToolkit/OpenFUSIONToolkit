@@ -18,6 +18,7 @@ and the choice of what to fetch, and writes everything fetched into one HDF5 fil
 | ``kfiles`` | ``kfiles=[remote paths]`` | none | k-files copied from the login host |
 | ``thomson`` | ``thomson_tree=`` | off | :data:`THOMSON_QUANTITIES` per system of ``thomson_systems`` |
 | ``profiles`` | ``profile_tree=`` | off | :data:`PROFILE_FIT_NODES` |
+| ``profile_fit_points`` | ``profile_tree=`` | off | the input points of the ion-temperature fit (:data:`PROFILE_FIT_POINT_PARTS`) |
 | ``beams`` | ``beam_tree=`` | off | :data:`BEAM_FIELDS` per beam of :data:`BEAM_NAMES` (power by tag and by path, time, voltage, scalar voltage, gas) |
 | ``transport_code`` | ``transport_tree=`` | off | :data:`TRANSPORT_CODE_POINTS` |
 | ``extra`` | ``extra=[(tree, expression)]`` | none | as given |
@@ -94,6 +95,18 @@ MSE_OPTIONAL_NODES = tuple(n for n in EFIT_GROUP_NODES["mse"] if n not in MSE_NO
 THOMSON_QUANTITIES = ("DENSITY", "DENSITY_E", "TEMP", "TEMP_E", "TIME", "R", "Z")
 #: Profile-fit nodes of a profile-fit tree (tree name an argument); OMAS ``d3d.py`` core-profiles mapping.
 PROFILE_FIT_NODES = ("EDENSFIT", "ETEMPFIT", "ITEMPFIT", "ZDENSFIT", "TROTFIT")
+#: The input points of a profile fit (``:RAWDATA`` under the fit node; the ``profile_fit_points`` item, fetched with
+#: ``profile_tree``), for the fits of :data:`PROFILE_FIT_POINT_FITS`: per part ``(expression suffix, required, reader
+#: units)``.  ``RAWDATA`` holds the measured values (time x point, padded with non-finite values), ``dim0`` the radial
+#: position of each point in the fit's own radial coordinate and ``dim1`` the fit's own time base (the server states
+#: no unit for either; the readers take the time in ms, as for the fits, :func:`.profiles.profile_fit_points_at`);
+#: ``ERROR`` the stored uncertainty of each point and ``CHORD`` the channel name of each point (both optional).
+PROFILE_FIT_POINT_FITS = ("ITEMPFIT",)
+PROFILE_FIT_POINT_PARTS = {
+    "RAWDATA": (":RAWDATA", True, "as stored (units); dim0: the fit's own radial coordinate (normalized toroidal rho), "
+                                  "dim1: ms, the reader's unit when the server states none"),
+    "ERROR": (":RAWDATA", False, "as RAWDATA"),
+    "CHORD": (":RAWDATA:CHORD", False, "channel names, as stored")}
 #: Neutral-beam names; OMAS ``d3d.py``, ``nbi_active_hardware``.  Per beam ``b`` the ``beams`` item asks for
 #: :data:`BEAM_FIELDS`: the injected power by its tag ``PINJ_<b>`` (``PINJ``) and by the source's node path
 #: (``PINJ_PATH``; older trees do not hold it there), ``TINJ``, the time-dependent voltage ``VBEAM``, the source's
@@ -127,7 +140,8 @@ def request_nodes(*, efit_tree, mse=False, equilibrium=False, thomson_tree=None,
     @param equilibrium Add the EFIT run's g-file block (:data:`EQUILIBRIUM_NODES`), for a g-file of a slice
     @param thomson_tree Add Thomson scattering from this tree, revision ``thomson_revision`` (OMAS's default name),
     systems ``thomson_systems``
-    @param profile_tree Add the fitted kinetic profiles of this profile-fit tree
+    @param profile_tree Add the fitted kinetic profiles of this profile-fit tree, and the input points of its
+    ion-temperature fit (the ``profile_fit_points`` item)
     @param beam_tree Add the neutral-beam nodes of this tree
     @param transport_tree Add the transport-code points of this tree
     @param extra Further ``(tree, expression)`` pairs (``tree = ""`` for expressions that need no tree)
@@ -158,6 +172,11 @@ def request_nodes(*, efit_tree, mse=False, equilibrium=False, thomson_tree=None,
         pt = sf._name(profile_tree, "profile_tree")
         out["profiles"] = [Node("profiles", f"profiles/{pt}/{n}", pt, f"\\TOP.PROFILES.{n}", False)
                            for n in PROFILE_FIT_NODES]
+        out["profile_fit_points"] = [
+            Node("profile_fit_points", f"profile_fit_points/{pt}/{n}/{part}", pt,
+                 (f"error_of(\\TOP.PROFILES.{n}{suffix})" if part == "ERROR" else f"\\TOP.PROFILES.{n}{suffix}"),
+                 required, units)
+            for n in PROFILE_FIT_POINT_FITS for part, (suffix, required, units) in PROFILE_FIT_POINT_PARTS.items()]
     if beam_tree:
         bt = sf._name(beam_tree, "beam_tree")
         out["beams"] = []
@@ -494,7 +513,8 @@ def fetch_discharge(discharge, path, connection, *, efit_tree, mse=False, equili
     equilibrium of a kinetic fit)
     @param thomson_tree Fetch Thomson scattering from this tree (opt-in; for comparisons, :func:`.checks.thomson_check`)
     @param thomson_revision, thomson_systems Thomson revision and systems
-    @param profile_tree Fetch the fitted kinetic profiles of this tree (opt-in; for a kinetic fit)
+    @param profile_tree Fetch the fitted kinetic profiles of this tree and the input points of its ion-temperature fit
+    (opt-in; for a kinetic fit)
     @param beam_tree Fetch the neutral-beam nodes of this tree (opt-in)
     @param transport_tree Fetch the stored transport-code points of this tree (opt-in)
     @param kfiles Absolute paths of k-files on the login host to copy into the file (opt-in)

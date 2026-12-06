@@ -103,7 +103,30 @@ def optional_server():
                      "dim_units": [rec["dim0_units"]]}
     out["\\X::TOP.EXTRA"] = {"data": np.arange(4.0), "units": "V"}
     out.update(equilibrium_nodes())
+    out.update(profile_point_nodes())
     return out
+
+
+#: Input points of the ion-temperature fit (3 times x 6 slots): five carbon points at rho 0.1 .. 0.9 and, per row, an
+#: edge point at rho 1.2 with no channel name; the last row has one slot of padding (NaN) in place of its last point.
+PT_RHO = np.array([0.1, 0.3, 0.5, 0.7, 0.9, 1.2])
+
+
+def profile_point_nodes(tree_expr="\\TOP.PROFILES.ITEMPFIT"):
+    '''The ITEMPFIT input points as the server returns them: values (time, point) in keV, positions (time, point) as
+    dim0 and the fit's times as dim1, both without units; the uncertainty and the channel names'''
+    x = np.array([PT_RHO] * TP.size)
+    v = np.array([1.5 * (1.05 - PT_RHO ** 2) * (1.0 + 0.1 * j) for j in range(TP.size)])
+    v[:, -1] = 0.001
+    e = np.full(v.shape, 0.2)
+    e[:, -1] = 1e-6
+    for a in (x, v, e):
+        a[-1, -2:] = np.nan
+    names = np.array([["TANG1 ", "TANG2 ", "TANG3 ", "TANG4 ", "TANG5 ", "      "]] * TP.size)
+    names[-1, -2:] = "      "
+    return {f"{tree_expr}:RAWDATA": {"data": v, "dims": [x, TP], "units": "keV", "dim_units": ["", ""]},
+            f"error_of({tree_expr}:RAWDATA)": {"data": e, "units": ""},
+            f"{tree_expr}:RAWDATA:CHORD": {"data": names, "dims": [x, TP], "units": "", "dim_units": ["", ""]}}
 
 
 GR, GZ = np.linspace(1.0, 2.4, 9), np.linspace(-1.0, 1.0, 11)        # g-file grids (NW = 9, NH = 11)
@@ -198,7 +221,8 @@ def test_file_of_another_discharge_is_refused(tmp_path):
 
 @pytest.mark.parametrize("item,option", [("mse", dict(mse=True)), ("equilibrium", dict(equilibrium=True)),
                                          ("thomson", dict(thomson_tree="TSTREE")),
-                                         ("profiles", dict(profile_tree="PROF")), ("beams", dict(beam_tree="NB")),
+                                         ("profiles", dict(profile_tree="PROF")),
+                                         ("profile_fit_points", dict(profile_tree="PROF")), ("beams", dict(beam_tree="NB")),
                                          ("transport_code", dict(transport_tree="TC")),
                                          ("extra", dict(extra=[("X", "\\X::TOP.EXTRA")]))])
 def test_each_opt_in_item(tmp_path, item, option):
@@ -291,8 +315,8 @@ def test_dry_run_runs_nothing_and_writes_nothing(tmp_path):
     rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, kfiles=["/runs/k000005.02500"],
                               execute=refuse, dry_run=True, **ALL_OPTIONS)
     assert not os.path.exists(path) and not os.path.exists(path + ".transfer")
-    assert set(rep["items"]) == {"magnetics", "mse", "equilibrium", "thomson", "profiles", "beams", "transport_code",
-                                 "extra", "kfiles"}
+    assert set(rep["items"]) == {"magnetics", "mse", "equilibrium", "thomson", "profiles", "profile_fit_points", "beams",
+                                 "transport_code", "extra", "kfiles"}
     assert all(r["status"] == "would fetch" for r in rep["items"].values())
     # the mode in force; one pull and one copy back for every item, one copy per k-file, each after the check
     assert rep["connection_mode"] == "existing connection only"

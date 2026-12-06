@@ -89,7 +89,8 @@ frame with the same module.
 from .checks import thomson_check
 from .device import E_COILS, F_COILS, Device, device_from_mhdin, device_from_omas
 from .equilibrium import gfile_arrays, write_gfile
-from .fetch import (BEAM_FIELDS, BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODES, THOMSON_QUANTITIES,
+from .fetch import (BEAM_FIELDS, BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODES, PROFILE_FIT_POINT_FITS,
+                    PROFILE_FIT_POINT_PARTS, THOMSON_QUANTITIES,
                     TRANSPORT_CODE_POINTS,
                     Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
                     request_nodes, run_command, run_fetch)
@@ -108,7 +109,7 @@ from .profiles import (IDA_LITE_QUANTITIES, IDA_LITE_RAW_POINTS, IDA_LITE_VARIAB
                        IdaLiteNotCovered, beam_optics_from_nbi_ids, beams_from_nbi_ids, er_correct_mse,
                        er_force_balance, er_from_profile_fits, ida_lite_midplane_radius, ida_lite_mse_er,
                        ida_lite_profiles, ida_lite_zeff_inputs, midplane_map, mse_er_on_chords, neutral_beams,
-                       profile_on_grid, profiles_at)
+                       profile_fit_points_at, profile_on_grid, profiles_at)
 from .shot_file import (ITEMS, KFILE_ITEMS, STATUSES, add_kfile, describe_shot_file, kfile_mse_usecer, load_device,
                         node_records, read_shot_file, store_device, store_device_file, time_coverage)
 from .tables import (E_COIL_ROLE_DEFAULT, E_COIL_ROLES, EFIT_DEFAULTS, FLUX_OFFSET_MODELS, EFIT_REQUIRED_NODES, ChannelTable, SliceTables, efit_array_tables, flux_gauge,
@@ -120,6 +121,7 @@ __all__ = [
     # fetch
     "fetch_discharge", "Connection", "request_nodes", "Node", "FetchError", "FetchPlan", "compose_fetch",
     "compose_copy", "run_fetch", "run_command", "load_pull", "OPEN_A_CONNECTION", "PROFILE_FIT_NODES", "BEAM_NAMES",
+    "PROFILE_FIT_POINT_FITS", "PROFILE_FIT_POINT_PARTS",
     "BEAM_FIELDS",
     "THOMSON_QUANTITIES", "TRANSPORT_CODE_POINTS",
     # discharge file
@@ -134,7 +136,7 @@ __all__ = [
     "transport_code_values", "transport_code_sources", "FAST_ION_SOURCES", "PROFILE_FALLBACKS",
     "TransportCodeNotCovered", "efit_averaging_window",
     # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file
-    "KINETIC_PARTS", "profiles_at", "ida_lite_profiles", "IDA_LITE_VARIABLES", "IdaLiteNotCovered",
+    "KINETIC_PARTS", "profiles_at", "profile_fit_points_at", "ida_lite_profiles", "IDA_LITE_VARIABLES", "IdaLiteNotCovered",
     "neutral_beams", "er_force_balance", "er_from_profile_fits", "midplane_map", "mse_er_on_chords",
     "er_correct_mse", "gfile_arrays", "write_gfile", "IDA_LITE_QUANTITIES", "IDA_LITE_RAW_POINTS",
     "profile_on_grid", "ida_lite_zeff_inputs", "ida_lite_mse_er", "ida_lite_midplane_radius", "beams_from_nbi_ids",

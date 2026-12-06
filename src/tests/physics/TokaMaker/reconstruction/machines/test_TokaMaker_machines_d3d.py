@@ -100,7 +100,13 @@ def test_request_nodes_trees_are_arguments():
     assert beams["beams/MYNB/21L/PINJ"] == "\\MYNB::PINJ_21L" and beams["beams/MYNB/21L/PINJ_PATH"] == \
         "\\MYNB::TOP.NB21L.PINJ_21L" and not any(n.required for n in nodes["beams"])
     # magnetics: MTIME and 6 groups of 5 EFIT nodes (MSE only on request), the run's BCENTR, RZERO, GTIME, PSIREF, ATIME, TAVEM
-    assert len(spec) == 1 + 6 * 5 + 3 + 3 + 5 + 4 + len(d3d.BEAM_FIELDS) * 8 and len(d3d.BEAM_FIELDS) == 6
+    # with the profile fits, the input points of the ion-temperature fit: values, their uncertainty, channel names
+    assert len(spec) == 1 + 6 * 5 + 3 + 3 + 5 + 3 + 4 + len(d3d.BEAM_FIELDS) * 8 and len(d3d.BEAM_FIELDS) == 6
+    assert [(n.path, n.expression, n.required) for n in nodes["profile_fit_points"]] == [
+        ("profile_fit_points/MYPROF/ITEMPFIT/RAWDATA", "\\TOP.PROFILES.ITEMPFIT:RAWDATA", True),
+        ("profile_fit_points/MYPROF/ITEMPFIT/ERROR", "error_of(\\TOP.PROFILES.ITEMPFIT:RAWDATA)", False),
+        ("profile_fit_points/MYPROF/ITEMPFIT/CHORD", "\\TOP.PROFILES.ITEMPFIT:RAWDATA:CHORD", False)]
+    assert "profile_fit_points" not in d3d.request_nodes(efit_tree="E")
     assert len(d3d.request_nodes(efit_tree="E", mse=True)["mse"]) == 5 + 9
     with pytest.raises(ValueError, match="control character"):
         d3d.request_nodes(efit_tree="E", extra=[("A\t", "x")])

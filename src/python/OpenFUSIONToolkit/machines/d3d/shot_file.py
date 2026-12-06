@@ -20,6 +20,7 @@ Layout (every group and dataset name below is fixed; ``<tree>`` is the tree name
 | ``/efit/<source>/kfiles_mse_er/<name>`` | k-file text of a run of EFIT with its own MSE E_r correction switched on (``MSE_USECER = 1``; opt-in, kept apart from ``kfiles``) |
 | ``/thomson/<tree>/<SYSTEM>/<QUANTITY>`` | Thomson scattering (opt-in) |
 | ``/profiles/<tree>/<NODE>`` | fitted kinetic profiles (opt-in) |
+| ``/profile_fit_points/<tree>/<NODE>/<PART>`` | the input points of a profile fit (``RAWDATA``, ``ERROR``, ``CHORD``; opt-in, with the profile fits) |
 | ``/beams/<tree>/<BEAM>/<FIELD>`` | neutral-beam power, voltage and gas (opt-in) |
 | ``/transport_code/<tree>/<POINT>`` | stored transport-code points (opt-in) |
 | ``/extra/<tree>/<nNNN>`` | further nodes the user named (opt-in) |
@@ -51,8 +52,8 @@ import numpy as np
 FILE_FORMAT = "OpenFUSIONToolkit DIII-D discharge file"
 FORMAT_VERSION = 2
 #: What can be fetched; ``magnetics`` is required, the others are opt-in.
-ITEMS = ("magnetics", "mse", "equilibrium", "kfiles", "kfiles_mse_er", "thomson", "profiles", "beams", "transport_code",
-         "extra")
+ITEMS = ("magnetics", "mse", "equilibrium", "kfiles", "kfiles_mse_er", "thomson", "profiles", "profile_fit_points",
+         "beams", "transport_code", "extra")
 #: The k-file items (text nodes, :func:`add_kfile`): ``kfiles`` (any k-file of the run; the bit rules take their
 #: constants from it) and ``kfiles_mse_er`` (only k-files whose text switches EFIT's own MSE E_r correction on,
 #: ``MSE_USECER = 1``: their ``TGAMMA`` is EFIT's corrected angle).  The two are stored apart, so a k-file of one
