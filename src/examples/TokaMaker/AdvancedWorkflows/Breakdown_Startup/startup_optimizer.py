@@ -15,6 +15,7 @@ The scenario keys each stage reads (defaults, units) are listed in the StartupPr
 docstrings. Units: SI (A, V, T, m, s, Ohm); psi in Wb/rad (TokaMaker's convention, flux in Wb is
 2 pi psi); electron temperatures in eV.
 """
+import copy
 import time
 
 import numpy as np
@@ -272,10 +273,14 @@ class StartupProblem:
     """
 
     def __init__(self, machine, circuit, scen, settings=None):
-        """circuit: a plasma-free CircuitModel. The channel is added to it as one more state (current set by
-        the circuit equations, Spitzer resistance); with Ip_prescribed it is not a circuit state: its
-        current is a known last state component and its changing flux linkage a known forcing.
+        """circuit: a plasma-free CircuitModel, left unchanged. The channel is added to a copy of it
+        (self.c) as one more state (current set by the circuit equations, Spitzer resistance); with
+        Ip_prescribed it is not a circuit state: its current is a known last state component and its
+        changing flux linkage a known forcing. The same circuit can then be passed to GSRamp.
         settings: extra Clarabel settings (inherited by the ramp's joint programs)."""
+        if circuit.plasma is not None:
+            raise ValueError('StartupProblem needs a plasma-free CircuitModel (it adds the channel itself)')
+        circuit = copy.deepcopy(circuit)
         self.m, self.c, self.scen, self.settings = machine, circuit, scen, settings
         self.s = 1.0                                     # sign of I_p and E_phi: positive I_p only
         self.t = time_grid(scen['time'])
@@ -584,9 +589,12 @@ class GSRamp:
     """
 
     def __init__(self, machine, circuit, scen, stage1, log=print):
-        """circuit: a plasma-free CircuitModel with stage 1's circuits; stage1: the SOLVED StartupProblem
-        the ramp starts from (and re-optimizes); log: function called with progress messages."""
+        """circuit: a plasma-free CircuitModel with stage 1's circuits (TokaMaker carries the plasma);
+        stage1: the SOLVED StartupProblem the ramp starts from (and re-optimizes); log: function called
+        with progress messages."""
         from OpenFUSIONToolkit.TokaMaker.util import create_isoflux
+        if circuit.plasma is not None:
+            raise ValueError('GSRamp needs a plasma-free CircuitModel: TokaMaker carries the plasma')
         self.m, self.c, self.scen, self.log, self.stage1 = machine, circuit, scen, log, stage1
         rp, tc = scen['ramp'], scen['ramp']['time']
         n = int(round((tc['t_end'] - tc['t_start']) / tc['dt']))
