@@ -5489,7 +5489,7 @@ type(gs_prof_interp) :: field
 integer(4) :: i,io_unit
 real(8), allocatable :: Fout(:,:)
 logical :: pm_save,write_legacy
-type(hdf5_file) :: fh
+TYPE(hdf5_file) :: fh
 !---
 NULLIFY(vals_tmp)
 write_legacy=.FALSE.

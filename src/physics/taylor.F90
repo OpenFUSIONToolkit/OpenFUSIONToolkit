@@ -45,7 +45,7 @@ USE oft_hcurl_grad_operators, ONLY: oft_hcurl_grad_divout, hcurl_grad_getmop, hc
 USE diagnostic, ONLY: tfluxfun
 implicit none
 #include "local.h"
-PRIVATE :: taylor_rst_open_write
+PRIVATE :: taylor_rst_open_write, taylor_rst_open_read
 !------------------------------------------------------------------------------
 !> Interpolate a Taylor state field
 !!
@@ -435,15 +435,14 @@ do k=1,self%nm
     !   if(ML_oft_hcurl%level==ML_oft_hcurl%blevel+1)cycle
     ! end if
     if(save_rst)then
-      if(oft_file_exist(rst_filename))then
+      IF(taylor_rst_open_read(rst_fh,rst_filename))THEN
         WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hffa_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_m',k
-        CALL hdf5_open_file(rst_fh,rst_filename,readonly=.TRUE.,local=.FALSE.)
         IF(hdf5_field_exist(rst_filename,field_name,handle=rst_fh))THEN
           CALL self%ML_hcurl%current_level%vec_load(u,rst_filename,field_name,ierr,handle=rst_fh)
           IF(ierr/=0)WRITE(*,*)'Error reading field, skipping'
         END IF
         CALL hdf5_close_file(rst_fh)
-      end if
+      END IF
     end if
 !------------------------------------------------------------------------------
 ! Solve
@@ -575,6 +574,8 @@ IF(save_rst)THEN
     END DO
     IF(rst_open)CALL hdf5_close_file(rst_fh)
   END IF
+  !---Same decision on all ranks (it controls collective solver setup)
+  have_rst=oft_mpi_and(have_rst)
 ELSE
   have_rst=.FALSE.
 END IF
@@ -623,9 +624,8 @@ DO i=1,self%nh
   IF(.NOT.ASSOCIATED(tmp))CALL u%new(tmp)
   field_loaded=.FALSE.
   IF(save_rst)THEN
-    IF(oft_file_exist(rst_filename))THEN
+    IF(taylor_rst_open_read(rst_fh,rst_filename))THEN
       WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hvac_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-      CALL hdf5_open_file(rst_fh,rst_filename,readonly=.TRUE.,local=.FALSE.)
       IF(hdf5_field_exist(rst_filename,field_name,handle=rst_fh))THEN
         CALL self%ML_hcurl_grad%current_level%vec_load(u,rst_filename,field_name,handle=rst_fh)
         field_loaded=.TRUE.
@@ -646,9 +646,10 @@ DO i=1,self%nh
 !------------------------------------------------------------------------------
   IF(save_rst.AND.(.NOT.field_loaded))THEN
     WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hvac_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-    CALL taylor_rst_open_write(rst_fh,rst_filename)
-    CALL self%ML_hcurl_grad%current_level%vec_save(u,rst_filename,field_name,handle=rst_fh)
-    CALL hdf5_close_file(rst_fh)
+    IF(taylor_rst_open_write(rst_fh,rst_filename))THEN
+      CALL self%ML_hcurl_grad%current_level%vec_save(u,rst_filename,field_name,handle=rst_fh)
+      CALL hdf5_close_file(rst_fh)
+    END IF
   END IF
   !---Compute field energy
   CALL mop%apply(u,tmp)
@@ -734,6 +735,8 @@ IF(save_rst)THEN
     END DO
     IF(rst_open)CALL hdf5_close_file(rst_fh)
   END IF
+  !---Same decision on all ranks (it controls collective solver setup)
+  have_rst=oft_mpi_and(have_rst)
 ELSE
   have_rst=.FALSE.
 END IF
@@ -800,9 +803,8 @@ DO i=1,self%nh
   u=>self%hcur(i)%f
   field_loaded=.FALSE.
   IF(save_rst)THEN
-    IF(oft_file_exist(rst_filename))THEN
+    IF(taylor_rst_open_read(rst_fh,rst_filename))THEN
       WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hcur_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-      CALL hdf5_open_file(rst_fh,rst_filename,readonly=.TRUE.,local=.FALSE.)
       IF(hdf5_field_exist(rst_filename,field_name,handle=rst_fh))THEN
         CALL self%ML_hcurl%current_level%vec_load(u,rst_filename,field_name,handle=rst_fh)
         field_loaded=.TRUE.
@@ -838,9 +840,10 @@ DO i=1,self%nh
 !------------------------------------------------------------------------------
   IF(save_rst.AND.(.NOT.field_loaded))THEN
     WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'hcur_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-    CALL taylor_rst_open_write(rst_fh,rst_filename)
-    CALL self%ML_hcurl%current_level%vec_save(u,rst_filename,field_name,handle=rst_fh)
-    CALL hdf5_close_file(rst_fh)
+    IF(taylor_rst_open_write(rst_fh,rst_filename))THEN
+      CALL self%ML_hcurl%current_level%vec_save(u,rst_filename,field_name,handle=rst_fh)
+      CALL hdf5_close_file(rst_fh)
+    END IF
   END IF
 END DO
 !---
@@ -896,7 +899,7 @@ logical :: do_orthog,have_rst,save_rst
 character(LEN=16) :: field_name
 type(oft_hcurl_zerob), target :: hcurl_zerob
 type(oft_lag_zerob), target :: lag_zerob
-LOGICAL :: field_loaded
+LOGICAL :: field_loaded,lam_match,fields_saved
 TYPE(hdf5_file) :: rst_fh
 LOGICAL :: rst_open
 DEBUG_STACK_PUSH
@@ -906,6 +909,8 @@ IF(.NOT.ASSOCIATED(self%hcpc))CALL oft_abort("Vacuum fields not available", &
 IF(.NOT.ASSOCIATED(self%hcur))CALL taylor_vac_curr(self,hmodes,rst_filename)
 WRITE(*,*)'Inj curr done'
 !
+lam_match=.FALSE.
+fields_saved=.FALSE.
 save_rst=.FALSE.
 IF(PRESENT(rst_filename))save_rst=.TRUE.
 IF(save_rst)THEN
@@ -918,6 +923,7 @@ IF(save_rst)THEN
       IF(hdf5_field_exist(rst_filename,'lambda',handle=rst_fh))CALL hdf5_read(lam_file,rst_filename,'lambda',handle=rst_fh)
       have_rst=(ABS(lam_file-lambda)<lam_load_tol)
     END IF
+    lam_match=have_rst
     DO i=1,self%nh
       IF(.NOT.have_rst)EXIT
       WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'gffa_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
@@ -925,6 +931,9 @@ IF(save_rst)THEN
     END DO
     IF(rst_open)CALL hdf5_close_file(rst_fh)
   END IF
+  !---Same decision on all ranks (it controls collective solver setup and loads)
+  have_rst=oft_mpi_and(have_rst)
+  lam_match=oft_mpi_and(lam_match)
 ELSE
   have_rst=.FALSE.
 END IF
@@ -993,17 +1002,13 @@ do i=1,self%nh
   CALL self%ML_hcurl%vec_create(self%gffa(i)%f)
   u=>self%gffa(i)%f
   field_loaded=.FALSE.
-  IF(save_rst)THEN
-    IF(oft_file_exist(rst_filename))THEN
-      CALL hdf5_open_file(rst_fh,rst_filename,readonly=.TRUE.,local=.FALSE.)
-      lam_file=-1.d99
-      IF(hdf5_field_exist(rst_filename,'lambda',handle=rst_fh))CALL hdf5_read(lam_file,rst_filename,'lambda',handle=rst_fh)
-      IF(ABS(lam_file-lambda)<lam_load_tol)THEN
-        WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'gffa_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-        IF(hdf5_field_exist(rst_filename,field_name,handle=rst_fh))THEN
-          CALL self%ML_hcurl%current_level%vec_load(u,rst_filename,field_name,handle=rst_fh)
-          field_loaded=.TRUE.
-        END IF
+  !---Only load fields computed for this lambda (decided once, before any field is overwritten)
+  IF(save_rst.AND.lam_match)THEN
+    IF(taylor_rst_open_read(rst_fh,rst_filename))THEN
+      WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'gffa_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
+      IF(hdf5_field_exist(rst_filename,field_name,handle=rst_fh))THEN
+        CALL self%ML_hcurl%current_level%vec_load(u,rst_filename,field_name,handle=rst_fh)
+        field_loaded=.TRUE.
       END IF
       CALL hdf5_close_file(rst_fh)
     END IF
@@ -1028,14 +1033,23 @@ do i=1,self%nh
 !------------------------------------------------------------------------------
   IF(save_rst.AND.(.NOT.field_loaded))THEN
     WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'gffa_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
-    CALL taylor_rst_open_write(rst_fh,rst_filename)
-    CALL self%ML_hcurl%current_level%vec_save(u,rst_filename,field_name,handle=rst_fh)
-    CALL hdf5_write(lambda,rst_filename,'lambda',handle=rst_fh)
-    CALL hdf5_close_file(rst_fh)
+    IF(taylor_rst_open_write(rst_fh,rst_filename))THEN
+      CALL self%ML_hcurl%current_level%vec_save(u,rst_filename,field_name,handle=rst_fh)
+      CALL hdf5_close_file(rst_fh)
+      fields_saved=.TRUE.
+    END IF
   END IF
   !---
   CALL u%add(lambda**2,lambda,self%hcur(i)%f)
 end do
+!---Record lambda only once every field for it is in the file, so an interrupted run
+!---never leaves fields from an older lambda marked as matching
+IF(fields_saved)THEN
+  IF(taylor_rst_open_write(rst_fh,rst_filename))THEN
+    CALL hdf5_write(lambda,rst_filename,'lambda',handle=rst_fh)
+    CALL hdf5_close_file(rst_fh)
+  END IF
+END IF
 self%lambda=lambda
 !---
 CALL tmp%delete
@@ -1074,18 +1088,36 @@ end subroutine taylor_injectors
 !!
 !! The file is created only if the head task does not see it, so fields already
 !! in the file (eg. from other stages sharing the file) are kept.
+!!
+!! @result `.TRUE.` if the file was opened; otherwise (eg. an existing file that is
+!! not a valid HDF5 file) a warning is printed and the caller should skip saving
 !------------------------------------------------------------------------------
-SUBROUTINE taylor_rst_open_write(fh,filename)
+FUNCTION taylor_rst_open_write(fh,filename) RESULT(opened)
 TYPE(hdf5_file), INTENT(out) :: fh !< File handle (global)
 CHARACTER(LEN=*), INTENT(in) :: filename !< Restart file name
 INTEGER(i4) :: ierr
-LOGICAL :: exists
+LOGICAL :: exists,opened
 !---Wait for any pending operations on the file before checking for it
 CALL oft_mpi_barrier(ierr)
 exists=oft_file_exist(filename)
 CALL oft_mpi_bcast(exists)
-CALL hdf5_open_file(fh,filename,create=(.NOT.exists),local=.FALSE.)
-END SUBROUTINE taylor_rst_open_write
+CALL hdf5_open_file(fh,filename,create=(.NOT.exists),local=.FALSE.,success=opened)
+IF((.NOT.opened).AND.oft_env%head_proc)CALL oft_warn('Unable to open restart file "'// &
+  TRIM(filename)//'" for writing, restart data not saved')
+END FUNCTION taylor_rst_open_write
+!------------------------------------------------------------------------------
+!> Open a restart file for reading with a global handle
+!!
+!! @result `.TRUE.` if the file exists on all ranks and was opened; otherwise the
+!! caller should compute the field instead of loading it
+!------------------------------------------------------------------------------
+FUNCTION taylor_rst_open_read(fh,filename) RESULT(opened)
+TYPE(hdf5_file), INTENT(out) :: fh !< File handle (global)
+CHARACTER(LEN=*), INTENT(in) :: filename !< Restart file name
+LOGICAL :: opened
+opened=oft_mpi_and(oft_file_exist(filename))
+IF(opened)CALL hdf5_open_file(fh,filename,readonly=.TRUE.,local=.FALSE.,success=opened)
+END FUNCTION taylor_rst_open_read
 !------------------------------------------------------------------------------
 !> Compute force-free plasma response to external fields generated by @ref
 !! taylor::taylor_vacuum "taylor_vacuum"

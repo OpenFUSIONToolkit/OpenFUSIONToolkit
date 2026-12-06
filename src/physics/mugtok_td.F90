@@ -1416,8 +1416,8 @@ DO
   IF((io_stat/=0).OR.(rst_tmp/=rst_cur)) &
     CALL oft_abort("Step count exceeds format width","mugtok_td_plot",__FILE__)
   file_tmp='mugtok_'//rst_char//'.rst'
-  rst_exist=oft_file_exist(TRIM(file_tmp))
   CALL oft_mpi_barrier(ierr)
+  rst_exist=oft_mpi_and(oft_file_exist(TRIM(file_tmp)))
   IF(.NOT.rst_exist) EXIT ! reached the end of the saved restart files
   CALL self%mug%rst_load(u,TRIM(file_tmp),'U',t=t)
   CALL xdmf_plot%add_timestep(t)
@@ -1485,8 +1485,8 @@ IF(self%mug%incomp)THEN
     IF(rst_cur > rst_end) EXIT
     WRITE(rst_char,110)rst_cur
     file_tmp='mugtok_'//rst_char//'.rst'
-    rst_exist=oft_file_exist(TRIM(file_tmp))
     CALL oft_mpi_barrier(ierr)
+    rst_exist=oft_mpi_and(oft_file_exist(TRIM(file_tmp)))
     IF(.NOT.rst_exist) EXIT
     CALL self%mug%rst_load(u,TRIM(file_tmp),'U',t=t)
     CALL xdmf_plot_p%add_timestep(t)

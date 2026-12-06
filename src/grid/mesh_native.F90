@@ -94,22 +94,22 @@ cyl_mesh=.FALSE.
 cyl_rmin=0.d0
 reflect_copy_reg=.TRUE.
 IF(oft_env%head_proc)THEN
-    IF(ALLOCATED(r_mem).AND.ALLOCATED(lc_mem).AND.ALLOCATED(reg_mem))THEN
-        np_mem=SIZE(r_mem,DIM=2)
-    ELSE
-        OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-        READ(io_unit,native_mesh_options,IOSTAT=ierr)
-        CLOSE(io_unit)
-        IF(ierr<0)CALL oft_abort('No "native_mesh_options" found in input file.','native_load_vmesh',__FILE__)
-        IF(ierr>0)CALL oft_abort('Error parsing "native_mesh_options" in input file.','native_load_vmesh',__FILE__)
-        IF(TRIM(filename)=='none')CALL oft_abort('No mesh file specified','native_load_vmesh',__FILE__)
-        !
-        WRITE(*,'(2A)')oft_indent,'Native volume mesh:'
-        CALL oft_increase_indent
-        WRITE(*,'(3A)')oft_indent,'Filename = ',TRIM(filename)
-    END IF
-ELSE
+  IF(ALLOCATED(r_mem).AND.ALLOCATED(lc_mem).AND.ALLOCATED(reg_mem))THEN
+    np_mem=SIZE(r_mem,DIM=2)
+  ELSE
+    OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
+    READ(io_unit,native_mesh_options,IOSTAT=ierr)
+    CLOSE(io_unit)
+    IF(ierr<0)CALL oft_abort('No "native_mesh_options" found in input file.','native_load_vmesh',__FILE__)
+    IF(ierr>0)CALL oft_abort('Error parsing "native_mesh_options" in input file.','native_load_vmesh',__FILE__)
+    IF(TRIM(filename)=='none')CALL oft_abort('No mesh file specified','native_load_vmesh',__FILE__)
+    !
+    WRITE(*,'(2A)')oft_indent,'Native volume mesh:'
     CALL oft_increase_indent
+    WRITE(*,'(3A)')oft_indent,'Filename = ',TRIM(filename)
+  END IF
+ELSE
+  CALL oft_increase_indent
 END IF
 !---Broadcast input information
 #ifdef HAVE_MPI
@@ -132,33 +132,33 @@ IF(ierr/=0)CALL oft_abort('Error in MPI_Bcast','native_load_vmesh',__FILE__)
 #endif
 !---Open mesh file once on all ranks (collective, rank 0 reads and broadcasts)
 IF(np_mem<=0)THEN
-    CALL hdf5_open_file(fh,TRIM(filename),readonly=.TRUE.,local=.FALSE.,success=success)
-    IF(.NOT.success)CALL oft_abort('Unable to open mesh file "'//TRIM(filename)//'"','native_load_vmesh',__FILE__)
+  CALL hdf5_open_file(fh,TRIM(filename),readonly=.TRUE.,local=.FALSE.,success=success)
+  IF(.NOT.success)CALL oft_abort('Unable to open mesh file "'//TRIM(filename)//'"','native_load_vmesh',__FILE__)
 END IF
 !---Read in mesh sizes
 IF(np_mem>0)THEN
-    ALLOCATE(dim_sizes(2))
-    dim_sizes=SHAPE(lc_mem)
+  ALLOCATE(dim_sizes(2))
+  dim_sizes=SHAPE(lc_mem)
 ELSE
-    CALL hdf5_field_get_sizes(TRIM(filename),"mesh/LC",ndims,dim_sizes,handle=fh)
-    IF(ndims==-1)CALL oft_abort('"mesh/LC" field does not exist in input file', 'native_load_vmesh', __FILE__)
+  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/LC",ndims,dim_sizes,handle=fh)
+  IF(ndims==-1)CALL oft_abort('"mesh/LC" field does not exist in input file', 'native_load_vmesh', __FILE__)
 END IF
 IF(dim_sizes(2)==0)CALL oft_abort('Zero length cell list','native_load_vmesh',__FILE__)
 !---Allocate mesh
 SELECT CASE(dim_sizes(1))
-    CASE(4)
-        ALLOCATE(oft_tetmesh::mg_mesh%meshes(mg_mesh%mgdim))
-        ALLOCATE(oft_trimesh::mg_mesh%smeshes(mg_mesh%mgdim))
-    CASE(8)
-        ALLOCATE(oft_hexmesh::mg_mesh%meshes(mg_mesh%mgdim))
-        ALLOCATE(oft_quadmesh::mg_mesh%smeshes(mg_mesh%mgdim))
-    CASE DEFAULT
-        CALL oft_abort('Invalid cell type','native_load_vmesh',__FILE__)
+  CASE(4)
+    ALLOCATE(oft_tetmesh::mg_mesh%meshes(mg_mesh%mgdim))
+    ALLOCATE(oft_trimesh::mg_mesh%smeshes(mg_mesh%mgdim))
+  CASE(8)
+    ALLOCATE(oft_hexmesh::mg_mesh%meshes(mg_mesh%mgdim))
+    ALLOCATE(oft_quadmesh::mg_mesh%smeshes(mg_mesh%mgdim))
+  CASE DEFAULT
+    CALL oft_abort('Invalid cell type','native_load_vmesh',__FILE__)
 END SELECT
 DO i=1,mg_mesh%mgdim
-    CALL mg_mesh%meshes(i)%setup(mesh_native_id)
-    CALL mg_mesh%smeshes(i)%setup(mesh_native_id,.TRUE.)
-    mg_mesh%meshes(i)%bmesh=>mg_mesh%smeshes(i)
+  CALL mg_mesh%meshes(i)%setup(mesh_native_id)
+  CALL mg_mesh%smeshes(i)%setup(mesh_native_id,.TRUE.)
+  mg_mesh%meshes(i)%bmesh=>mg_mesh%smeshes(i)
 END DO
 CALL multigrid_level(mg_mesh,1)
 mesh=>mg_mesh%meshes(1)
@@ -167,89 +167,89 @@ mesh%nc=dim_sizes(2)
 !
 DEALLOCATE(dim_sizes)
 IF(np_mem>0)THEN
-    ALLOCATE(dim_sizes(2))
-    dim_sizes=SHAPE(r_mem)
+  ALLOCATE(dim_sizes(2))
+  dim_sizes=SHAPE(r_mem)
 ELSE
-    CALL hdf5_field_get_sizes(TRIM(filename),"mesh/R",ndims,dim_sizes,handle=fh)
-    IF(ndims==-1)CALL oft_abort('"mesh/R" field does not exist in input file', 'native_load_vmesh', __FILE__)
+  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/R",ndims,dim_sizes,handle=fh)
+  IF(ndims==-1)CALL oft_abort('"mesh/R" field does not exist in input file', 'native_load_vmesh', __FILE__)
 END IF
 mesh%np=dim_sizes(2)
 IF(mesh%np==0)CALL oft_abort('Zero length point list','native_load_vmesh',__FILE__)
 !---Read in points
 ALLOCATE(mesh%r(3,mesh%np))
 IF(np_mem>0)THEN
-    mesh%r=r_mem
-    DEALLOCATE(r_mem)
+  mesh%r=r_mem
+  DEALLOCATE(r_mem)
 ELSE
-    CALL hdf5_read(mesh%r,TRIM(filename),"mesh/R",success,handle=fh)
-    IF(.NOT.success)CALL oft_abort('Error reading points','native_load_vmesh',__FILE__)
+  CALL hdf5_read(mesh%r,TRIM(filename),"mesh/R",success,handle=fh)
+  IF(.NOT.success)CALL oft_abort('Error reading points','native_load_vmesh',__FILE__)
 END IF
 mesh%r(3,:)=mesh%r(3,:)*zstretch
 !---Read in cells
 ALLOCATE(mesh%lc(mesh%cell_np,mesh%nc))
 IF(np_mem>0)THEN
-    mesh%lc=lc_mem
-    DEALLOCATE(lc_mem)
+  mesh%lc=lc_mem
+  DEALLOCATE(lc_mem)
 ELSE
-    CALL hdf5_read(mesh%lc,TRIM(filename),"mesh/LC",success,handle=fh)
-    IF(.NOT.success)CALL oft_abort('Error reading cells','native_load_vmesh',__FILE__)
+  CALL hdf5_read(mesh%lc,TRIM(filename),"mesh/LC",success,handle=fh)
+  IF(.NOT.success)CALL oft_abort('Error reading cells','native_load_vmesh',__FILE__)
 END IF
 !---Read in region list and other information
 mesh_order=1
 ALLOCATE(mesh%reg(mesh%nc))
 IF(np_mem>0)THEN
-    mesh%reg=reg_mem
-    DEALLOCATE(reg_mem)
+  mesh%reg=reg_mem
+  DEALLOCATE(reg_mem)
 ELSE
-    CALL hdf5_read(mesh%reg,TRIM(filename),"mesh/REG",success,handle=fh)
-    IF(.NOT.success)CALL oft_abort('Error reading region list','native_load_vmesh',__FILE__)
-    !---Read high-order mesh information
-    IF(hdf5_field_exist(TRIM(filename),"mesh/ho_info/LE",handle=fh))THEN
-        mesh_order=2
-        CALL hdf5_field_get_sizes(TRIM(filename),"mesh/ho_info/R",ndims,dim_sizes,handle=fh)
-        IF(ndims==-1)CALL oft_abort('"mesh/ho_info/R" field does not exist in input file', 'native_load_vmesh', __FILE__)
-        np_ho=dim_sizes(2)
-        ALLOCATE(r_ho(3,np_ho))
-        CALL hdf5_read(r_ho,TRIM(filename),"mesh/ho_info/R",success,handle=fh)
-        IF(.NOT.success)CALL oft_abort('Error reading quadratic points','native_load_vmesh',__FILE__)
-        r_ho(3,:)=r_ho(3,:)*zstretch
-        CALL hdf5_field_get_sizes(TRIM(filename),"mesh/ho_info/LE",ndims,dim_sizes,handle=fh)
-        ALLOCATE(le_ho(2,dim_sizes(2)))
-        CALL hdf5_read(le_ho,TRIM(filename),"mesh/ho_info/LE",success,handle=fh)
-        IF(.NOT.success)CALL oft_abort('Error reading quadratic edges','native_load_vmesh',__FILE__)
-        IF(hdf5_field_exist(TRIM(filename),"mesh/ho_info/LF",handle=fh))THEN
-            CALL hdf5_field_get_sizes(TRIM(filename),"mesh/ho_info/LF",ndims,dim_sizes,handle=fh)
-            ALLOCATE(lf_ho(4,dim_sizes(2)))
-            CALL hdf5_read(lf_ho,TRIM(filename),"mesh/ho_info/LF",success,handle=fh)
-            IF(.NOT.success)CALL oft_abort('Error reading quadratic faces','native_load_vmesh',__FILE__)
-        END IF
+  CALL hdf5_read(mesh%reg,TRIM(filename),"mesh/REG",success,handle=fh)
+  IF(.NOT.success)CALL oft_abort('Error reading region list','native_load_vmesh',__FILE__)
+  !---Read high-order mesh information
+  IF(hdf5_field_exist(TRIM(filename),"mesh/ho_info/LE",handle=fh))THEN
+    mesh_order=2
+    CALL hdf5_field_get_sizes(TRIM(filename),"mesh/ho_info/R",ndims,dim_sizes,handle=fh)
+    IF(ndims==-1)CALL oft_abort('"mesh/ho_info/R" field does not exist in input file', 'native_load_vmesh', __FILE__)
+    np_ho=dim_sizes(2)
+    ALLOCATE(r_ho(3,np_ho))
+    CALL hdf5_read(r_ho,TRIM(filename),"mesh/ho_info/R",success,handle=fh)
+    IF(.NOT.success)CALL oft_abort('Error reading quadratic points','native_load_vmesh',__FILE__)
+    r_ho(3,:)=r_ho(3,:)*zstretch
+    CALL hdf5_field_get_sizes(TRIM(filename),"mesh/ho_info/LE",ndims,dim_sizes,handle=fh)
+    ALLOCATE(le_ho(2,dim_sizes(2)))
+    CALL hdf5_read(le_ho,TRIM(filename),"mesh/ho_info/LE",success,handle=fh)
+    IF(.NOT.success)CALL oft_abort('Error reading quadratic edges','native_load_vmesh',__FILE__)
+    IF(hdf5_field_exist(TRIM(filename),"mesh/ho_info/LF",handle=fh))THEN
+      CALL hdf5_field_get_sizes(TRIM(filename),"mesh/ho_info/LF",ndims,dim_sizes,handle=fh)
+      ALLOCATE(lf_ho(4,dim_sizes(2)))
+      CALL hdf5_read(lf_ho,TRIM(filename),"mesh/ho_info/LF",success,handle=fh)
+      IF(.NOT.success)CALL oft_abort('Error reading quadratic faces','native_load_vmesh',__FILE__)
     END IF
-    !---Read periodicity information
-    IF(ref_periodic)THEN
-        IF(.NOT.hdf5_field_exist(TRIM(filename),"mesh/periodicity/nodes",handle=fh))THEN
-          IF(hdf5_field_exist(TRIM(filename),"mesh/periodicity/NODES",handle=fh))THEN
-            CALL hdf5_field_get_sizes(TRIM(filename),"mesh/periodicity/NODES",ndims,dim_sizes,handle=fh)
-            ALLOCATE(per_nodes(dim_sizes(1)))
-            CALL hdf5_read(per_nodes,TRIM(filename),"mesh/periodicity/NODES",success,handle=fh)
-          ELSE
-            CALL oft_abort("Periodic nodeset not found in file", &
-              "native_load_vmesh",__FILE__)
-          END IF
-        ELSE
-          CALL hdf5_field_get_sizes(TRIM(filename),"mesh/periodicity/nodes",ndims,dim_sizes,handle=fh)
-          ALLOCATE(per_nodes(dim_sizes(1)))
-          CALL hdf5_read(per_nodes,TRIM(filename),"mesh/periodicity/nodes",success,handle=fh)
-        END IF
-        IF(oft_env%head_proc)WRITE(*,'(2A,I8)')oft_indent,'Found periodic points',dim_sizes(1)
+  END IF
+  !---Read periodicity information
+  IF(ref_periodic)THEN
+    IF(.NOT.hdf5_field_exist(TRIM(filename),"mesh/periodicity/nodes",handle=fh))THEN
+      IF(hdf5_field_exist(TRIM(filename),"mesh/periodicity/NODES",handle=fh))THEN
+      CALL hdf5_field_get_sizes(TRIM(filename),"mesh/periodicity/NODES",ndims,dim_sizes,handle=fh)
+      ALLOCATE(per_nodes(dim_sizes(1)))
+      CALL hdf5_read(per_nodes,TRIM(filename),"mesh/periodicity/NODES",success,handle=fh)
+      ELSE
+      CALL oft_abort("Periodic nodeset not found in file", &
+        "native_load_vmesh",__FILE__)
+      END IF
+    ELSE
+      CALL hdf5_field_get_sizes(TRIM(filename),"mesh/periodicity/nodes",ndims,dim_sizes,handle=fh)
+      ALLOCATE(per_nodes(dim_sizes(1)))
+      CALL hdf5_read(per_nodes,TRIM(filename),"mesh/periodicity/nodes",success,handle=fh)
     END IF
-    !---Read other nodeset information
-    CALL native_read_nodesets(nsets,TRIM(filename),handle=fh)
-    CALL hdf5_close_file(fh)
+    IF(oft_env%head_proc)WRITE(*,'(2A,I8)')oft_indent,'Found periodic points',dim_sizes(1)
+  END IF
+  !---Read other nodeset information
+  CALL native_read_nodesets(nsets,TRIM(filename),handle=fh)
+  CALL hdf5_close_file(fh)
 END IF
 !---
 IF(reflect)THEN
-    call mesh_global_resolution(mesh)
-    call native_reflect(mesh,.1d0*mesh%hmin)
+  call mesh_global_resolution(mesh)
+  call native_reflect(mesh,.1d0*mesh%hmin)
 END IF
 IF(oft_env%rank/=0)DEALLOCATE(mesh%r,mesh%lc,mesh%reg)
 CALL oft_decrease_indent
@@ -300,22 +300,22 @@ np_mem=-1
 filename='none'
 zstretch=1.d0
 IF(oft_env%head_proc)THEN
-    IF(ALLOCATED(r_mem).AND.ALLOCATED(lc_mem).AND.ALLOCATED(reg_mem))THEN
-        np_mem=SIZE(r_mem,DIM=2)
-    ELSE
-        OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-        READ(io_unit,native_mesh_options,IOSTAT=ierr)
-        CLOSE(io_unit)
-        IF(ierr<0)CALL oft_abort('No "native_mesh_options" found in input file.','native_load_smesh',__FILE__)
-        IF(ierr>0)CALL oft_abort('Error parsing "native_mesh_options" in input file.','native_load_smesh',__FILE__)
-        IF(TRIM(filename)=='none')CALL oft_abort('No mesh file specified','native_load_smesh',__FILE__)
-        !
-        WRITE(*,'(2A)')oft_indent,'Native surface mesh:'
-        CALL oft_increase_indent
-        WRITE(*,'(3A)')oft_indent,'Filename = ',TRIM(filename)
-    END IF
-ELSE
+  IF(ALLOCATED(r_mem).AND.ALLOCATED(lc_mem).AND.ALLOCATED(reg_mem))THEN
+    np_mem=SIZE(r_mem,DIM=2)
+  ELSE
+    OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
+    READ(io_unit,native_mesh_options,IOSTAT=ierr)
+    CLOSE(io_unit)
+    IF(ierr<0)CALL oft_abort('No "native_mesh_options" found in input file.','native_load_smesh',__FILE__)
+    IF(ierr>0)CALL oft_abort('Error parsing "native_mesh_options" in input file.','native_load_smesh',__FILE__)
+    IF(TRIM(filename)=='none')CALL oft_abort('No mesh file specified','native_load_smesh',__FILE__)
+    !
+    WRITE(*,'(2A)')oft_indent,'Native surface mesh:'
     CALL oft_increase_indent
+    WRITE(*,'(3A)')oft_indent,'Filename = ',TRIM(filename)
+  END IF
+ELSE
+  CALL oft_increase_indent
 END IF
 !---Broadcast input information
 #ifdef HAVE_MPI
@@ -332,29 +332,29 @@ IF(ierr/=0)CALL oft_abort('Error in MPI_Bcast','native_load_vmesh',__FILE__)
 #endif
 !---Open mesh file once on all ranks (collective, rank 0 reads and broadcasts)
 IF(np_mem<=0)THEN
-    CALL hdf5_open_file(fh,TRIM(filename),readonly=.TRUE.,local=.FALSE.,success=success)
-    IF(.NOT.success)CALL oft_abort('Unable to open mesh file "'//TRIM(filename)//'"','native_load_smesh',__FILE__)
+  CALL hdf5_open_file(fh,TRIM(filename),readonly=.TRUE.,local=.FALSE.,success=success)
+  IF(.NOT.success)CALL oft_abort('Unable to open mesh file "'//TRIM(filename)//'"','native_load_smesh',__FILE__)
 END IF
 !---Read in mesh sizes
 IF(np_mem>0)THEN
-    ALLOCATE(dim_sizes(2))
-    dim_sizes=SHAPE(lc_mem)
+  ALLOCATE(dim_sizes(2))
+  dim_sizes=SHAPE(lc_mem)
 ELSE
-    CALL hdf5_field_get_sizes(TRIM(filename),"mesh/LC",ndims,dim_sizes,handle=fh)
-    IF(ndims==-1)CALL oft_abort('"mesh/LC" field does not exist in input file', 'native_load_smesh', __FILE__)
+  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/LC",ndims,dim_sizes,handle=fh)
+  IF(ndims==-1)CALL oft_abort('"mesh/LC" field does not exist in input file', 'native_load_smesh', __FILE__)
 END IF
 IF(dim_sizes(2)==0)CALL oft_abort('Zero length cell list','native_load_smesh',__FILE__)
 !---Allocate mesh
 SELECT CASE(dim_sizes(1))
-    CASE(3)
-        ALLOCATE(oft_trimesh::mg_mesh%smeshes(mg_mesh%mgdim))
-    CASE(4)
-        ALLOCATE(oft_quadmesh::mg_mesh%smeshes(mg_mesh%mgdim))
-    CASE DEFAULT
-        CALL oft_abort('Invalid cell type','native_load_smesh',__FILE__)
+  CASE(3)
+    ALLOCATE(oft_trimesh::mg_mesh%smeshes(mg_mesh%mgdim))
+  CASE(4)
+    ALLOCATE(oft_quadmesh::mg_mesh%smeshes(mg_mesh%mgdim))
+  CASE DEFAULT
+    CALL oft_abort('Invalid cell type','native_load_smesh',__FILE__)
 END SELECT
 DO i=1,mg_mesh%mgdim
-    CALL mg_mesh%smeshes(i)%setup(mesh_native_id,.FALSE.)
+  CALL mg_mesh%smeshes(i)%setup(mesh_native_id,.FALSE.)
 END DO
 CALL multigrid_level(mg_mesh,1)
 smesh=>mg_mesh%smeshes(1)
@@ -362,11 +362,11 @@ smesh%nc=dim_sizes(2)
 !
 DEALLOCATE(dim_sizes)
 IF(np_mem>0)THEN
-    ALLOCATE(dim_sizes(2))
-    dim_sizes=SHAPE(r_mem)
+  ALLOCATE(dim_sizes(2))
+  dim_sizes=SHAPE(r_mem)
 ELSE
-    CALL hdf5_field_get_sizes(TRIM(filename),"mesh/R",ndims,dim_sizes,handle=fh)
-    IF(ndims==-1)CALL oft_abort('"mesh/R" field does not exist in input file', 'native_load_smesh', __FILE__)
+  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/R",ndims,dim_sizes,handle=fh)
+  IF(ndims==-1)CALL oft_abort('"mesh/R" field does not exist in input file', 'native_load_smesh', __FILE__)
 END IF
 is_2d=(dim_sizes(1)==2)
 smesh%np=dim_sizes(2)
@@ -375,82 +375,82 @@ DEALLOCATE(dim_sizes)
 !---Read in points
 ALLOCATE(smesh%r(3,smesh%np))
 IF(is_2d)THEN
-    smesh%dim=2
-    smesh%r=0.d0
-    IF(np_mem>0)THEN
-        smesh%r(1:2,:)=r_mem
-        DEALLOCATE(r_mem)
-    ELSE
-        ALLOCATE(rtmp(2,smesh%np))
-        CALL hdf5_read(rtmp,TRIM(filename),"mesh/R",success,handle=fh)
-        IF(.NOT.success)CALL oft_abort('Error reading points','native_load_smesh',__FILE__)
-        smesh%r(1:2,:)=rtmp
-        DEALLOCATE(rtmp)
-    END IF
+  smesh%dim=2
+  smesh%r=0.d0
+  IF(np_mem>0)THEN
+    smesh%r(1:2,:)=r_mem
+    DEALLOCATE(r_mem)
+  ELSE
+    ALLOCATE(rtmp(2,smesh%np))
+    CALL hdf5_read(rtmp,TRIM(filename),"mesh/R",success,handle=fh)
+    IF(.NOT.success)CALL oft_abort('Error reading points','native_load_smesh',__FILE__)
+    smesh%r(1:2,:)=rtmp
+    DEALLOCATE(rtmp)
+  END IF
 ELSE
-    IF(np_mem>0)THEN
-        smesh%r=r_mem
-        DEALLOCATE(r_mem)
-    ELSE
-        CALL hdf5_read(smesh%r,TRIM(filename),"mesh/R",success,handle=fh)
-        IF(.NOT.success)CALL oft_abort('Error reading points','native_load_smesh',__FILE__)
-    END IF
+  IF(np_mem>0)THEN
+    smesh%r=r_mem
+    DEALLOCATE(r_mem)
+  ELSE
+    CALL hdf5_read(smesh%r,TRIM(filename),"mesh/R",success,handle=fh)
+    IF(.NOT.success)CALL oft_abort('Error reading points','native_load_smesh',__FILE__)
+  END IF
 END IF
 !---Read in cells
 ALLOCATE(smesh%lc(smesh%cell_np,smesh%nc))
 IF(np_mem>0)THEN
-    smesh%lc=lc_mem
-    DEALLOCATE(lc_mem)
+  smesh%lc=lc_mem
+  DEALLOCATE(lc_mem)
 ELSE
-    CALL hdf5_read(smesh%lc,TRIM(filename),"mesh/LC",success,handle=fh)
-    IF(.NOT.success)CALL oft_abort('Error reading cells','native_load_smesh',__FILE__)
+  CALL hdf5_read(smesh%lc,TRIM(filename),"mesh/LC",success,handle=fh)
+  IF(.NOT.success)CALL oft_abort('Error reading cells','native_load_smesh',__FILE__)
 END IF
 !---Read in region list and other information
 ALLOCATE(smesh%reg(smesh%nc))
 mesh_order=1
 IF(np_mem>0)THEN
-    smesh%reg=reg_mem
-    DEALLOCATE(reg_mem)
+  smesh%reg=reg_mem
+  DEALLOCATE(reg_mem)
 ELSE
-    CALL hdf5_read(smesh%reg,TRIM(filename),"mesh/REG",success,handle=fh)
-    IF(.NOT.success)CALL oft_abort('Error reading region list','native_load_smesh',__FILE__)
-    !---Read high-order mesh information
-    IF(hdf5_field_exist(TRIM(filename),"mesh/ho_info/LE",handle=fh))THEN
-        mesh_order=2
-        CALL hdf5_field_get_sizes(TRIM(filename),"mesh/ho_info/R",ndims,dim_sizes,handle=fh)
-        IF(ndims==-1)CALL oft_abort('"mesh/ho_info/R" field does not exist in input file', 'native_load_smesh', __FILE__)
-        np_ho=dim_sizes(2)
-        ALLOCATE(r_ho(3,np_ho))
-        IF(dim_sizes(1)==2)THEN
-            ALLOCATE(rtmp(2,np_ho))
-            CALL hdf5_read(rtmp,TRIM(filename),"mesh/ho_info/R",success,handle=fh)
-            r_ho(1:2,:)=rtmp
-            DEALLOCATE(rtmp)
-        ELSE
-            CALL hdf5_read(r_ho,TRIM(filename),"mesh/ho_info/R",success,handle=fh)
-        END IF
-        IF(.NOT.success)CALL oft_abort('Error reading quadratic points','native_load_smesh',__FILE__)
-        ALLOCATE(le_ho(2,np_ho))
-        CALL hdf5_read(le_ho,TRIM(filename),"mesh/ho_info/LE",success,handle=fh)
-        IF(.NOT.success)CALL oft_abort('Error reading quadratic edges','native_load_smesh',__FILE__)
-        r_ho(3,:)=r_ho(3,:)*zstretch
+  CALL hdf5_read(smesh%reg,TRIM(filename),"mesh/REG",success,handle=fh)
+  IF(.NOT.success)CALL oft_abort('Error reading region list','native_load_smesh',__FILE__)
+  !---Read high-order mesh information
+  IF(hdf5_field_exist(TRIM(filename),"mesh/ho_info/LE",handle=fh))THEN
+    mesh_order=2
+    CALL hdf5_field_get_sizes(TRIM(filename),"mesh/ho_info/R",ndims,dim_sizes,handle=fh)
+    IF(ndims==-1)CALL oft_abort('"mesh/ho_info/R" field does not exist in input file', 'native_load_smesh', __FILE__)
+    np_ho=dim_sizes(2)
+    ALLOCATE(r_ho(3,np_ho))
+    IF(dim_sizes(1)==2)THEN
+      ALLOCATE(rtmp(2,np_ho))
+      CALL hdf5_read(rtmp,TRIM(filename),"mesh/ho_info/R",success,handle=fh)
+      r_ho(1:2,:)=rtmp
+      DEALLOCATE(rtmp)
+    ELSE
+      CALL hdf5_read(r_ho,TRIM(filename),"mesh/ho_info/R",success,handle=fh)
     END IF
-    !---Read periodicity information
-    IF(ref_periodic)THEN
-        IF(.NOT.hdf5_field_exist(TRIM(filename),"mesh/periodicity/NODES",handle=fh))CALL oft_abort( &
-        "Periodic nodeset not found in file","native_load_smesh",__FILE__)
-        CALL hdf5_field_get_sizes(TRIM(filename),"mesh/periodicity/NODES",ndims,dim_sizes,handle=fh)
-        ALLOCATE(per_nodes(dim_sizes(1)))
-        CALL hdf5_read(per_nodes,TRIM(filename),"mesh/periodicity/NODES",success,handle=fh)
-        IF(oft_env%head_proc)WRITE(*,'(2A,I8)')oft_indent,'Found periodic points',dim_sizes(1)
-    END IF
-    CALL hdf5_close_file(fh)
+    IF(.NOT.success)CALL oft_abort('Error reading quadratic points','native_load_smesh',__FILE__)
+    ALLOCATE(le_ho(2,np_ho))
+    CALL hdf5_read(le_ho,TRIM(filename),"mesh/ho_info/LE",success,handle=fh)
+    IF(.NOT.success)CALL oft_abort('Error reading quadratic edges','native_load_smesh',__FILE__)
+    r_ho(3,:)=r_ho(3,:)*zstretch
+  END IF
+  !---Read periodicity information
+  IF(ref_periodic)THEN
+    IF(.NOT.hdf5_field_exist(TRIM(filename),"mesh/periodicity/NODES",handle=fh))CALL oft_abort( &
+    "Periodic nodeset not found in file","native_load_smesh",__FILE__)
+    CALL hdf5_field_get_sizes(TRIM(filename),"mesh/periodicity/NODES",ndims,dim_sizes,handle=fh)
+    ALLOCATE(per_nodes(dim_sizes(1)))
+    CALL hdf5_read(per_nodes,TRIM(filename),"mesh/periodicity/NODES",success,handle=fh)
+    IF(oft_env%head_proc)WRITE(*,'(2A,I8)')oft_indent,'Found periodic points',dim_sizes(1)
+  END IF
+  CALL hdf5_close_file(fh)
 END IF
 smesh%r(3,:)=smesh%r(3,:)*zstretch
 !---
 IF(reflect)THEN
-    call mesh_global_resolution(smesh)
-    call native_reflect(smesh,.1d0*smesh%hmin)
+  call mesh_global_resolution(smesh)
+  call native_reflect(smesh,.1d0*smesh%hmin)
 END IF
 IF(oft_env%rank/=0)DEALLOCATE(smesh%r,smesh%lc,smesh%reg)
 CALL oft_decrease_indent
@@ -467,9 +467,9 @@ TYPE(oft_1d_int), POINTER, INTENT(inout) :: nsets(:) !< Nodesets (allocated only
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: native_filename !< Mesh file (default: `filename`)
 TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for mesh file (optional)
 IF(PRESENT(native_filename))THEN
-    CALL native_read_sets(nsets,'NODESET',native_filename,handle)
+  CALL native_read_sets(nsets,'NODESET',native_filename,handle)
 ELSE
-    CALL native_read_sets(nsets,'NODESET',filename,handle)
+  CALL native_read_sets(nsets,'NODESET',filename,handle)
 END IF
 END SUBROUTINE native_read_nodesets
 !---------------------------------------------------------------------------------
@@ -483,9 +483,9 @@ TYPE(oft_1d_int), POINTER, INTENT(inout) :: ssets(:) !< Sidesets (allocated only
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: native_filename !< Mesh file (default: `filename`)
 TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for mesh file (optional)
 IF(PRESENT(native_filename))THEN
-    CALL native_read_sets(ssets,'SIDESET',native_filename,handle)
+  CALL native_read_sets(ssets,'SIDESET',native_filename,handle)
 ELSE
-    CALL native_read_sets(ssets,'SIDESET',filename,handle)
+  CALL native_read_sets(ssets,'SIDESET',filename,handle)
 END IF
 END SUBROUTINE native_read_sidesets
 !---------------------------------------------------------------------------------
@@ -500,13 +500,13 @@ TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for mesh file (op
 LOGICAL :: success
 TYPE(hdf5_file) :: fh
 IF(PRESENT(handle))THEN
-    CALL read_sets(handle)
+  CALL read_sets(handle)
 ELSE
-    IF(.NOT.oft_file_exist(native_filename))RETURN
-    CALL hdf5_open_file(fh,native_filename,readonly=.TRUE.,success=success)
-    IF(.NOT.success)RETURN
-    CALL read_sets(fh)
-    CALL hdf5_close_file(fh)
+  IF(.NOT.oft_file_exist(native_filename))RETURN
+  CALL hdf5_open_file(fh,native_filename,readonly=.TRUE.,success=success)
+  IF(.NOT.success)RETURN
+  CALL read_sets(fh)
+  CALL hdf5_close_file(fh)
 END IF
 CONTAINS
 !> Read sets using open file handle
@@ -521,13 +521,13 @@ CALL hdf5_read(num_sets,native_filename,"mesh/NUM_"//set_type//"S",success=succe
 IF(.NOT.success)RETURN
 ALLOCATE(sets(num_sets))
 DO j=1,num_sets
-    WRITE(blknum,'(I4.4)')j
-    CALL hdf5_field_get_sizes(native_filename,"mesh/"//set_type//blknum,ndims,dim_sizes,handle=file)
-    sets(j)%n=dim_sizes(1)
-    DEALLOCATE(dim_sizes)
-    ALLOCATE(sets(j)%v(sets(j)%n))
-    CALL hdf5_read(sets(j)%v,native_filename,"mesh/"//set_type//blknum,success=success,handle=file)
-    IF(.NOT.success)sets(j)%n=-1
+  WRITE(blknum,'(I4.4)')j
+  CALL hdf5_field_get_sizes(native_filename,"mesh/"//set_type//blknum,ndims,dim_sizes,handle=file)
+  sets(j)%n=dim_sizes(1)
+  DEALLOCATE(dim_sizes)
+  ALLOCATE(sets(j)%v(sets(j)%n))
+  CALL hdf5_read(sets(j)%v,native_filename,"mesh/"//set_type//blknum,success=success,handle=file)
+  IF(.NOT.success)sets(j)%n=-1
 END DO
 CALL oft_decrease_indent
 END SUBROUTINE read_sets

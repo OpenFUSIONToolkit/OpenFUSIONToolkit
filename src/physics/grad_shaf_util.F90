@@ -483,12 +483,12 @@ end subroutine gs_save_tokamaker
 !!
 !! The file is opened once and all data is read through the same handle.
 !------------------------------------------------------------------------------
-subroutine gs_load_tokamaker(self,filename,error_string)
-class(gs_equil), intent(inout) :: self !< G-S object
-character(LEN=*), intent(in) :: filename !< Name of file to load
-CHARACTER(LEN=OFT_ERROR_SLEN), intent(out) :: error_string !< Error message (empty on success)
+SUBROUTINE gs_load_tokamaker(self,filename,error_string)
+CLASS(gs_equil), INTENT(inout) :: self !< G-S object
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of file to load
+CHARACTER(LEN=OFT_ERROR_SLEN), INTENT(out) :: error_string !< Error message (empty on success)
 TYPE(hdf5_file) :: fh
-logical :: success
+LOGICAL :: success
 error_string=''
 CALL hdf5_open_file(fh,filename,readonly=.TRUE.,success=success)
 IF(.NOT.success)THEN
@@ -497,14 +497,14 @@ IF(.NOT.success)THEN
 END IF
 CALL gs_load_tokamaker_fh(self,filename,error_string,fh)
 CALL hdf5_close_file(fh)
-end subroutine gs_load_tokamaker
+END SUBROUTINE gs_load_tokamaker
 !------------------------------------------------------------------------------
 !> Load TokaMaker equilibrium using an open file handle (see \ref oft_gs_util::gs_load_tokamaker)
 !------------------------------------------------------------------------------
-subroutine gs_load_tokamaker_fh(self,filename,error_string,fh)
-class(gs_equil), intent(inout) :: self !< G-S object
-character(LEN=*), intent(in) :: filename !< Name of file to load
-CHARACTER(LEN=OFT_ERROR_SLEN), intent(out) :: error_string !< Error message (empty on success)
+SUBROUTINE gs_load_tokamaker_fh(self,filename,error_string,fh)
+CLASS(gs_equil), INTENT(inout) :: self !< G-S object
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of file to load
+CHARACTER(LEN=OFT_ERROR_SLEN), INTENT(out) :: error_string !< Error message (empty on success)
 TYPE(hdf5_file), INTENT(in) :: fh !< Open handle for `filename`
 integer(4) :: hash_tmp,hash_in,io_unit,int_tmp,ndims
 integer(i4), allocatable :: dim_sizes(:)
@@ -965,7 +965,7 @@ END IF
 CALL self%P%update(self)
 IF(ASSOCIATED(self%I_NI))CALL self%I_NI%update(self)
 IF(ASSOCIATED(self%eta))CALL self%eta%update(self)
-end subroutine gs_load_tokamaker_fh
+END SUBROUTINE gs_load_tokamaker_fh
 !---------------------------------------------------------------------------
 !> Save an inverse-equilibrium (flux-coordinate) file, Fortran unformatted
 !!

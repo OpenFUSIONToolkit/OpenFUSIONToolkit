@@ -1520,7 +1520,7 @@ class(oft_vector), pointer :: outfield
 class(oft_native_vector), pointer :: outvec
 type(hdf5_rst) :: rst_info
 logical :: do_append
-type(hdf5_file) :: fh
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 do_append=.FALSE.
 IF(PRESENT(append))do_append=append
@@ -1538,8 +1538,8 @@ CONTAINS
 !------------------------------------------------------------------------------
 !> Write field to an open global file handle
 !------------------------------------------------------------------------------
-subroutine vec_save_fh(file)
-type(hdf5_file), intent(inout) :: file !< Open global file handle
+SUBROUTINE vec_save_fh(file)
+TYPE(hdf5_file), INTENT(inout) :: file !< Open global file handle
 IF(.NOT.hdf5_field_exist(filename,fem_idx_path,handle=file)) &
   CALL hdf5_write(fem_idx_ver,filename,fem_idx_path,handle=file)
 NULLIFY(valtmp)
@@ -1557,7 +1557,7 @@ CALL hdf5_write(rst_info,filename,path,handle=file)
 CALL outfield%delete
 DEALLOCATE(outfield,valtmp)
 CALL hdf5_rst_destroy(rst_info)
-end subroutine vec_save_fh
+END SUBROUTINE vec_save_fh
 end subroutine afem_vec_save
 !------------------------------------------------------------------------------
 !> Load a Lagrange scalar field from a HDF5 restart file
@@ -1577,7 +1577,7 @@ class(oft_vector), pointer :: infield
 class(oft_native_vector), pointer :: invec
 type(hdf5_rst) :: rst_info
 logical :: success
-type(hdf5_file) :: fh
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 IF(PRESENT(handle))THEN
   IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
@@ -1599,8 +1599,8 @@ CONTAINS
 !------------------------------------------------------------------------------
 !> Read field from an open global file handle
 !------------------------------------------------------------------------------
-subroutine vec_load_fh(file)
-type(hdf5_file), intent(inout) :: file !< Open global file handle
+SUBROUTINE vec_load_fh(file)
+TYPE(hdf5_file), INTENT(inout) :: file !< Open global file handle
 CALL hdf5_read(version,filename,fem_idx_path,success=success,handle=file)
 IF(.NOT.success)THEN
   IF(PRESENT(err_flag))THEN
@@ -1643,7 +1643,7 @@ CALL infield%delete
 NULLIFY(lge)
 DEALLOCATE(infield,valtmp)
 CALL hdf5_rst_destroy(rst_info)
-end subroutine vec_load_fh
+END SUBROUTINE vec_load_fh
 end subroutine afem_vec_load
 !------------------------------------------------------------------------------
 !> Create self-matrix for FE representation

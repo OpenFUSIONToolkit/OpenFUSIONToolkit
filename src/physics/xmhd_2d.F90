@@ -1945,14 +1945,14 @@ end subroutine setup_bc
 !---------------------------------------------------------------------------
 !> Save xMHD solution state to a restart file
 !---------------------------------------------------------------------------
-subroutine rst_save(self,u,t,dt,filename,path)
-class(oft_xmhd_2d_sim), intent(inout) :: self
-class(oft_vector), pointer, intent(inout) :: u !< Solution to save
-real(r8), intent(in) :: t !< Current solution time
-real(r8), intent(in) :: dt !< Current timestep
-character(LEN=*), intent(in) :: filename !< Name of restart file
-character(LEN=*), intent(in) :: path !< Path to store solution vector in file
-type(hdf5_file) :: fh
+SUBROUTINE rst_save(self,u,t,dt,filename,path)
+CLASS(oft_xmhd_2d_sim), INTENT(inout) :: self
+CLASS(oft_vector), POINTER, INTENT(inout) :: u !< Solution to save
+REAL(r8), INTENT(in) :: t !< Current solution time
+REAL(r8), INTENT(in) :: dt !< Current timestep
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of restart file
+CHARACTER(LEN=*), INTENT(in) :: path !< Path to store solution vector in file
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 !---Create file and write all data while open (collective)
 CALL hdf5_open_file(fh,filename,create=.TRUE.,local=.FALSE.)
@@ -1961,7 +1961,7 @@ CALL hdf5_write(t,filename,'t',handle=fh)
 CALL hdf5_write(dt,filename,'dt',handle=fh)
 CALL hdf5_close_file(fh)
 DEBUG_STACK_POP
-end subroutine rst_save
+END SUBROUTINE rst_save
 !---------------------------------------------------------------------------
 !> Save the fixed background fields (vacuum flux `psi_vac` and background field `B_0`)
 !! to an existing restart file
@@ -1969,10 +1969,10 @@ end subroutine rst_save
 !! The run drivers add these to the step-0 restart file, so that @ref xmhd_2d_plot can
 !! include them in the plotted totals.
 !---------------------------------------------------------------------------
-subroutine save_background(self,filename)
-class(oft_xmhd_2d_sim), intent(inout) :: self
-character(LEN=*), intent(in) :: filename !< Name of restart file (must already exist)
-type(hdf5_file) :: fh
+SUBROUTINE save_background(self,filename)
+CLASS(oft_xmhd_2d_sim), INTENT(inout) :: self
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of restart file (must already exist)
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 !---Open existing file once and append all data (collective)
 CALL hdf5_open_file(fh,filename,local=.FALSE.)
@@ -1980,7 +1980,7 @@ CALL oft_blagrange%vec_save(self%psi_vac,filename,'psi_vac',handle=fh)
 CALL hdf5_write(self%B_0,filename,'B_0',handle=fh)
 CALL hdf5_close_file(fh)
 DEBUG_STACK_POP
-end subroutine save_background
+END SUBROUTINE save_background
 
 !---------------------------------------------------------------------------
 !> Plot the current solution state using XDMF/HDF5 output
@@ -2005,7 +2005,7 @@ real(r8), pointer :: plot_vals(:),plot_vec(:,:),plot_u0(:),psi_bg(:)
 real(r8) :: b0_plot(3)
 integer(i4) :: bg_err
 logical :: bg_found
-type(hdf5_file) :: rst_fh
+TYPE(hdf5_file) :: rst_fh
 class(oft_vector), pointer :: psi_vac_plot
 !---Solver objects
 CLASS(oft_solver), POINTER :: lminv => NULL()
@@ -2057,10 +2057,10 @@ file_tmp='xmhd2d_'//rst_char//'.rst'
 CALL oft_blagrange%vec_create(psi_vac_plot)
 CALL psi_vac_plot%set(0.d0)
 b0_plot=0.d0
-bg_found=oft_file_exist(TRIM(file_tmp))
 CALL oft_mpi_barrier(ierr)
+bg_found=oft_mpi_and(oft_file_exist(TRIM(file_tmp)))
+IF(bg_found)CALL hdf5_open_file(rst_fh,TRIM(file_tmp),readonly=.TRUE.,local=.FALSE.,success=bg_found)
 IF(bg_found)THEN
-  CALL hdf5_open_file(rst_fh,TRIM(file_tmp),readonly=.TRUE.,local=.FALSE.)
   CALL oft_blagrange%vec_load(psi_vac_plot,TRIM(file_tmp),'psi_vac',err_flag=bg_err,handle=rst_fh)
   bg_found=(bg_err==0)
   IF(bg_found)CALL hdf5_read(b0_plot,TRIM(file_tmp),'B_0',success=bg_found,handle=rst_fh)
@@ -2111,8 +2111,8 @@ CALL mesh%setup_io(xdmf_plot,oft_blagrange%order)
 !---------------------------------------------------------------------------
 IF(self%linear)THEN
   file_tmp='xmhd2d_eq.rst'
-  rst_exist=oft_file_exist(TRIM(file_tmp))
   CALL oft_mpi_barrier(ierr)
+  rst_exist=oft_mpi_and(oft_file_exist(TRIM(file_tmp)))
   IF(.NOT.rst_exist)THEN
     CALL oft_abort('Equilibrium restart file does not exist.','xmhd_plot',__FILE__)
   ELSE
@@ -2132,8 +2132,8 @@ DO
   IF((io_stat/=0).OR.(rst_tmp/=rst_cur))CALL oft_abort("Step count exceeds format width", "xmhd_plot", __FILE__)
   file_tmp='xmhd2d_'//rst_char//'.rst'
   !Read file
-  rst_exist=oft_file_exist(TRIM(file_tmp))
   CALL oft_mpi_barrier(ierr)
+  rst_exist=oft_mpi_and(oft_file_exist(TRIM(file_tmp)))
   IF(.NOT.rst_exist)THEN
     EXIT !CALL oft_abort('Restart file does not exist.','xmhd_plot',__FILE__)
   ELSE
@@ -2206,8 +2206,8 @@ IF(self%incomp)THEN
     IF(rst_cur > rst_end) EXIT
     WRITE(rst_char,100)rst_cur
     file_tmp='xmhd2d_'//rst_char//'.rst'
-    rst_exist=oft_file_exist(TRIM(file_tmp))
     CALL oft_mpi_barrier(ierr)
+    rst_exist=oft_mpi_and(oft_file_exist(TRIM(file_tmp)))
     IF(.NOT.rst_exist) EXIT
     CALL self%rst_load(u,file_tmp,'U',t=t)
     IF(self%linear)CALL u%add(1.d0, 1.d0, u0)
@@ -2234,14 +2234,14 @@ end subroutine xmhd_2d_plot
 !---------------------------------------------------------------------------
 !> Load xMHD solution state from a restart file
 !---------------------------------------------------------------------------
-subroutine rst_load(self,u,filename,path,t,dt)
-class(oft_xmhd_2d_sim), intent(inout) :: self
-class(oft_vector), pointer, intent(inout) :: u !< Solution to load
-character(LEN=*), intent(in) :: filename !< Name of restart file
-character(LEN=*), intent(in) :: path !< Path to store solution vector in file
-real(r8), optional, intent(out) :: t !< Time of loaded solution
-real(r8), optional, intent(out) :: dt !< Timestep at loaded time
-type(hdf5_file) :: fh
+SUBROUTINE rst_load(self,u,filename,path,t,dt)
+CLASS(oft_xmhd_2d_sim), INTENT(inout) :: self
+CLASS(oft_vector), POINTER, INTENT(inout) :: u !< Solution to load
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of restart file
+CHARACTER(LEN=*), INTENT(in) :: path !< Path to store solution vector in file
+REAL(r8), OPTIONAL, INTENT(out) :: t !< Time of loaded solution
+REAL(r8), OPTIONAL, INTENT(out) :: dt !< Timestep at loaded time
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 !---Open file once and read all data (collective)
 CALL hdf5_open_file(fh,filename,readonly=.TRUE.,local=.FALSE.)
@@ -2250,6 +2250,6 @@ IF(PRESENT(t))CALL hdf5_read(t,filename,'t',handle=fh)
 IF(PRESENT(dt))CALL hdf5_read(dt,filename,'dt',handle=fh)
 CALL hdf5_close_file(fh)
 DEBUG_STACK_POP
-end subroutine rst_load
+END SUBROUTINE rst_load
 
 END MODULE xmhd_2d

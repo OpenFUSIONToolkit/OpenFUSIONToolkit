@@ -3969,15 +3969,18 @@ END SUBROUTINE tw_setup_hole
 !------------------------------------------------------------------------------
 !> Read coil sets for HDF5 mesh file
 !------------------------------------------------------------------------------
-subroutine tw_load_hdf5(self,filepath,hole_ns,error_string)
+SUBROUTINE tw_load_hdf5(self,filepath,hole_ns,error_string)
 TYPE(tw_type), INTENT(inout) :: self !< ThinCurr object
 CHARACTER(LEN=*), INTENT(in) :: filepath !< Path to mesh file
 TYPE(oft_1d_int), POINTER, INTENT(inout) :: hole_ns(:) !< Hole nodesets (from mesh file if present)
 CHARACTER(LEN=:), ALLOCATABLE, INTENT(out) :: error_string !< Error message (allocated on failure)
 TYPE(hdf5_file) :: fh
 LOGICAL :: success
-!---Nothing to load if file is missing (same result on all ranks)
-IF(.NOT.oft_mpi_and(oft_file_exist(TRIM(filepath))))RETURN
+!---Without a mesh file there is nothing to read, but defaults (eg. `sens_mask`) are still set up
+IF(.NOT.oft_mpi_and(oft_file_exist(TRIM(filepath))))THEN
+  CALL tw_load_hdf5_fh(self,filepath,hole_ns,error_string)
+  RETURN
+END IF
 !---Open file once on all ranks (collective, rank 0 reads and broadcasts)
 CALL hdf5_open_file(fh,TRIM(filepath),readonly=.TRUE.,local=.FALSE.,success=success)
 IF(.NOT.success)THEN
@@ -3986,16 +3989,16 @@ IF(.NOT.success)THEN
 END IF
 CALL tw_load_hdf5_fh(self,filepath,hole_ns,error_string,fh)
 CALL hdf5_close_file(fh)
-end subroutine tw_load_hdf5
+END SUBROUTINE tw_load_hdf5
 !------------------------------------------------------------------------------
 !> Load ThinCurr model information from an open mesh file (see \ref thin_wall::tw_load_hdf5)
 !------------------------------------------------------------------------------
-subroutine tw_load_hdf5_fh(self,filepath,hole_ns,error_string,fh)
+SUBROUTINE tw_load_hdf5_fh(self,filepath,hole_ns,error_string,fh)
 TYPE(tw_type), INTENT(inout) :: self !< ThinCurr object
 CHARACTER(LEN=*), INTENT(in) :: filepath !< Path to mesh file
 TYPE(oft_1d_int), POINTER, INTENT(inout) :: hole_ns(:) !< Hole nodesets (from mesh file if present)
 CHARACTER(LEN=:), ALLOCATABLE, INTENT(out) :: error_string !< Error message (allocated on failure)
-TYPE(hdf5_file), INTENT(in) :: fh !< Open handle for mesh file
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: fh !< Open handle for mesh file (absent if the file does not exist)
 integer(4) :: ncoils,ncoil_sets,nread,coil_type,nmasked
 LOGICAL :: success
 INTEGER(4) :: i,j,k,io_unit,ierr,id,cell,ipath,ndims,n_jumpers,npts_tmp
@@ -4346,7 +4349,7 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/CLOSURES',handle=fh))THEN
     RETURN
   END IF
 END IF
-end subroutine tw_load_hdf5_fh
+END SUBROUTINE tw_load_hdf5_fh
 !------------------------------------------------------------------------------
 !> Read coil sets for "oft_in.xml" file
 !------------------------------------------------------------------------------
@@ -5075,16 +5078,16 @@ END SUBROUTINE tw_save_hole_debug
 !! If `handle` is present it is used for all writes, otherwise the file is opened (or
 !! created) once with a global handle. Collective in either case.
 !------------------------------------------------------------------------------
-subroutine tw_rst_save(self,u,filename,path,append,handle)
-class(tw_type), intent(in) :: self !< Thin-wall model object
-class(oft_vector), pointer, intent(inout) :: u !< Solution to save
-character(LEN=*), intent(in) :: filename !< Name of restart file
-character(LEN=*), intent(in) :: path !< Path to store solution vector in file
-logical, optional, intent(in) :: append !< Append to file? (optional, ignored if `handle` is present)
+SUBROUTINE tw_rst_save(self,u,filename,path,append,handle)
+CLASS(tw_type), INTENT(in) :: self !< Thin-wall model object
+CLASS(oft_vector), POINTER, INTENT(inout) :: u !< Solution to save
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of restart file
+CHARACTER(LEN=*), INTENT(in) :: path !< Path to store solution vector in file
+LOGICAL, OPTIONAL, INTENT(in) :: append !< Append to file? (optional, ignored if `handle` is present)
 !> Open file handle (optional, must be opened with `local=.FALSE.`)
-type(hdf5_file), optional, intent(inout) :: handle
-type(hdf5_file) :: fh
-logical :: do_append
+TYPE(hdf5_file), OPTIONAL, INTENT(inout) :: handle
+TYPE(hdf5_file) :: fh
+LOGICAL :: do_append
 DEBUG_STACK_PUSH
 IF(PRESENT(handle))THEN
   CALL rst_save_fh(handle,.NOT.hdf5_field_exist(filename,tw_idx_path,handle=handle))
@@ -5102,14 +5105,14 @@ END IF
 DEBUG_STACK_POP
 CONTAINS
 !> Write solution vector to open file
-subroutine rst_save_fh(file,write_idx)
-type(hdf5_file), intent(inout) :: file !< Open file handle
-logical, intent(in) :: write_idx !< Write file format version?
-integer(8) :: i
-integer(8), allocatable, dimension(:) :: global_le
-real(8), allocatable :: pcoil_vals(:)
-class(oft_native_vector), pointer :: outvec
-type(hdf5_rst) :: rst_info
+SUBROUTINE rst_save_fh(file,write_idx)
+TYPE(hdf5_file), INTENT(inout) :: file !< Open file handle
+LOGICAL, INTENT(in) :: write_idx !< Write file format version?
+INTEGER(8) :: i
+INTEGER(8), ALLOCATABLE, DIMENSION(:) :: global_le
+REAL(8), ALLOCATABLE :: pcoil_vals(:)
+CLASS(oft_native_vector), POINTER :: outvec
+TYPE(hdf5_rst) :: rst_info
 IF(write_idx)CALL hdf5_write(tw_idx_ver,filename,tw_idx_path,handle=file)
 !---
 IF(oft_env%head_proc.AND.oft_env%pm)WRITE(*,'(6A)')oft_indent,'Writing "',TRIM(path), &
@@ -5131,21 +5134,21 @@ IF(self%n_vcoils>0)THEN
 END IF
 CALL hdf5_rst_destroy(rst_info)
 DEALLOCATE(global_le)
-end subroutine rst_save_fh
-end subroutine tw_rst_save
+END SUBROUTINE rst_save_fh
+END SUBROUTINE tw_rst_save
 !------------------------------------------------------------------------------
 !> Load Thin-wall solution vector from a restart file
 !------------------------------------------------------------------------------
-subroutine tw_rst_load(u,filename,path,handle)
-class(oft_vector), target, intent(inout) :: u !< Solution to load
-character(LEN=*), intent(in) :: filename !< Name of restart file
-character(LEN=*), intent(in) :: path !< Path to load solution vector in file
+SUBROUTINE tw_rst_load(u,filename,path,handle)
+CLASS(oft_vector), TARGET, INTENT(inout) :: u !< Solution to load
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of restart file
+CHARACTER(LEN=*), INTENT(in) :: path !< Path to load solution vector in file
 !> Open file handle (optional, must be opened with `local=.FALSE.`)
-type(hdf5_file), optional, intent(inout) :: handle
-integer(8) :: i
-integer(8), allocatable, dimension(:) :: global_le
-class(oft_native_vector), pointer :: invec
-type(hdf5_rst) :: rst_info
+TYPE(hdf5_file), OPTIONAL, INTENT(inout) :: handle
+INTEGER(8) :: i
+INTEGER(8), ALLOCATABLE, DIMENSION(:) :: global_le
+CLASS(oft_native_vector), POINTER :: invec
+TYPE(hdf5_rst) :: rst_info
 DEBUG_STACK_PUSH
 IF(oft_env%head_proc.AND.oft_env%pm)WRITE(*,*)'Reading "',TRIM(path), &
   '" from restart file "',TRIM(filename),'"'
@@ -5164,7 +5167,7 @@ CALL native_vector_slice_pop(invec,global_le,rst_info)
 CALL hdf5_rst_destroy(rst_info)
 DEALLOCATE(global_le)
 DEBUG_STACK_POP
-end subroutine tw_rst_load
+END SUBROUTINE tw_rst_load
 !---------------------------------------------------------------------------------
 !> Set up an explicit hole from its (cell, vertex, sign) triples (value sign at that corner of the cell)
 !---------------------------------------------------------------------------------
