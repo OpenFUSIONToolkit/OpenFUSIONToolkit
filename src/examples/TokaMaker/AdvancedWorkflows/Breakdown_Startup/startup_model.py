@@ -10,7 +10,8 @@
     MachineModel        inductances, resistances, unit flux maps and coil limits from TokaMaker
     CircuitModel        M dx/dt + R x = S V for the supplies, structure (and plasma channel)
     feed_forward        structure (and channel) currents driven by given coil currents (validation)
-    ChannelPlasma       the early plasma as a uniform-current ring: one more circuit element
+    ChannelPlasma       the early plasma as a uniform-current ring (TokaMaker's flux of it): one more
+                        circuit element
     FieldTracer, townsend_window, paschen_Emin   connection length and Townsend avalanche check
 
 SI units (m, s, A, V) except electron temperatures [eV] and the Townsend constants [Torr based].
@@ -380,54 +381,42 @@ class ChannelPlasma:
     """The early plasma as a toroidal ring of uniform current, minor radius a [m], centred at
     (Rc, Zc) [m]; li internal inductance, Zeff effective charge, lnL Coulomb logarithm.
 
-        L_p = mu0 Rc (ln(8 Rc/a) - 2 + l_i/2)   self-inductance [H]
+        psi_n = its own flux per ampere [Wb/rad/A] at the mesh nodes, from TokaMaker: init_psi with no
+                coil currents is a vacuum solve with a uniform current inside the circle, scaled to I_p = 1 A
         M_u = 2 pi <psi_u>_channel              mutual inductance with every coil and segment [H]
+        L_p = mu0 Rc (ln(8 Rc/a) - 2 + l_i/2)   self-inductance [H] (l_i a parameter, e.g. that of the
+                                                first equilibrium the channel hands over to)
         R_p = eta 2 pi Rc / (pi a^2)            resistance [Ohm], with the parallel Spitzer
         eta = 5.2e-5 Zeff lnL / Te^1.5          resistivity [Ohm m, Te in eV] (NRL Formulary)
+    Creating it overwrites the TokaMaker instance's flux and coil currents and resets its targets.
     """
 
     def __init__(self, machine, Rc, Zc, a, li=0.5, Zeff=2.0, lnL=LN_LAMBDA):
         self.Rc, self.Zc, self.a, self.li, self.Zeff, self.lnL = Rc, Zc, a, li, Zeff, lnL
+        self.gs = gs = machine.gs
         self.qp, self.qw = _disk_quadrature(Rc, Zc, a, n_r=8, n_t=24)
-        self.M_u = 2 * np.pi * eval_fields(machine.gs, machine.psi_u, self.qp)['psi'] @ self.qw
+        self.M_u = 2 * np.pi * eval_fields(gs, machine.psi_u, self.qp)['psi'] @ self.qw
         self.L_p = MU0 * Rc * (np.log(8 * Rc / a) - 2 + li / 2)
+        gs.set_coil_currents({})
+        gs.set_targets(Ip=1.0)                           # init_psi scales its solution to the I_p target
+        gs.init_psi(Rc, Zc, a, 1.0, 0.0)
+        gs.set_targets()
+        cc, _ = gs.get_coil_currents()                   # zero (unless shape targets made init_psi fit coils)
+        self.psi_n = gs.get_psi(normalized=False) - machine.psi_u.T @ np.array([cc[n] for n in machine.unit_names])
 
     def resistance(self, Te_eV):
         """Channel resistance [Ohm] at electron temperature Te_eV [eV] (floored at 0.1 eV)."""
         eta = 5.2e-5 * self.Zeff * self.lnL / np.maximum(Te_eV, 0.1) ** 1.5
         return eta * 2 * np.pi * self.Rc / (np.pi * self.a ** 2)
 
-    def field_at(self, pts, h=1e-3):
-        """psi [Wb/rad], B_R, B_Z [T] per ampere of channel current at pts [n_pts, 2]; gradient by
-        central difference with step h [m]."""
-        pts = np.atleast_2d(pts)
-        dpsi_dR = (self.psi_unit(pts + [h, 0]) - self.psi_unit(pts - [h, 0])) / (2 * h)
-        dpsi_dZ = (self.psi_unit(pts + [0, h]) - self.psi_unit(pts - [0, h])) / (2 * h)
-        return self.psi_unit(pts), -dpsi_dZ / pts[:, 0], dpsi_dR / pts[:, 0]
+    def field_at(self, pts):
+        """psi [Wb/rad], B_R, B_Z [T] per ampere of channel current at pts [n_pts, 2]."""
+        f = eval_fields(self.gs, self.psi_n, pts)
+        return f['psi'][0], f['Br'][0], f['Bz'][0]
 
     def psi_unit(self, x):
-        """Flux [Wb/rad] per ampere of channel current at points x [n, 2]: a sum of filaments
-        (eval_green), one per quadrature cell, whose log singularity inside the cell is replaced by
-        the flux of a straight uniform wire of the cell's area (finite, smooth inside the channel)."""
-        from OpenFUSIONToolkit.TokaMaker.util import eval_green
-        x = np.atleast_2d(np.asarray(x, float))
-        q0 = self.qp[0]
-        if not hasattr(self, '_cR'):
-            # near a filament psi ~ -cR ln(d): fit cR at the first filament (cR scales with its R)
-            d1, d2 = 1e-4, 1e-3
-            g = -eval_green(np.array([[q0[0] + d1, q0[1]], [q0[0] + d2, q0[1]]]), q0)
-            self._cR = -(g[1] - g[0]) / np.log(d2 / d1)
-        total = np.zeros(len(x))
-        for q, w, rc in zip(self.qp, self.qw, self.a * np.sqrt(self.qw)):   # rc: radius of the cell's area
-            d = np.hypot(x[:, 0] - q[0], x[:, 1] - q[1])
-            f = -eval_green(x, q)
-            inside = d < rc
-            if inside.any():                             # uniform-wire core
-                di = np.maximum(d[inside], 1e-12)
-                f[inside] += -(self._cR * q[0] / q0[0]) * (np.log(rc) - np.log(di)
-                                                           + 0.5 * (di ** 2 / rc ** 2 - 1))
-            total += w * f
-        return total
+        """Flux [Wb/rad] per ampere of channel current at points x [n, 2]."""
+        return eval_fields(self.gs, self.psi_n, x)['psi'][0]
 
 
 def Te_burnthrough(t, t_bd, Te0=5.0, Te1=100.0, tau=0.1):

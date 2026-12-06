@@ -187,7 +187,7 @@ def nodal_flux(model, circuit, x, plasma=None, Ip=0.0):
     with the units <- state map U, e.g. a CircuitModel with the channel added, or a StartupProblem."""
     psi = model.psi_u.T @ (circuit.U @ x)
     if plasma is not None and Ip:
-        psi = psi + Ip * plasma.psi_unit(model.gs.r[:, :2])
+        psi = psi + Ip * plasma.psi_n
     return psi
 
 
