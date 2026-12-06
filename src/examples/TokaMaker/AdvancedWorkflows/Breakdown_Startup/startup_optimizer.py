@@ -954,7 +954,9 @@ class GSRamp:
         within 5 tol of the convex program's, and the raw plasma flux changes by < 5 tol. measure: optional
         function (ramp, k) -> boundary error [m] of slice k on TokaMaker's solution (e.g. with
         startup_plots.lcfs_distance); its maximum is kept in self.history (one record per iteration) and,
-        if shape_tol_m is given, must also be below it."""
+        if shape_tol_m is given, must also be below it (shape_tol_m needs measure)."""
+        if shape_tol_m is not None and measure is None:
+            raise ValueError('shape_tol_m needs measure: the boundary error is measured on TokaMaker\'s solution')
         rp, n = self.scen['ramp'], len(self.t)
         self.x_prev, self.prox_factor = None, 1.0
         self.psi_p, self.psi_tot, self.tm_info = [None] * n, [None] * n, [None] * n
