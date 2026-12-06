@@ -14,7 +14,8 @@ import cvxopt as cx
 import csv
 from scipy.linalg import expm
 
-def optimize_trajectories(mygs, lcfs, psi_lcfs, dt=0.1,
+def optimize_trajectories(mygs, lcfs, psi_lcfs,
+                          resistances, density, dt=0.1,
                           we=1, wDe=.1, wD2e=.1,
                           wu=1.E-2, wDu=1, wD2u=1):
     #==============================================================================
@@ -122,18 +123,10 @@ def optimize_trajectories(mygs, lcfs, psi_lcfs, dt=0.1,
 
     M_full = np.block([[Lmat, M_cv],[M_cv.T, M_vv]])
 
-    R_coil = {}
-    with open('./src/examples/TokaMaker/DIIID/toksys_d3d_resistances.csv', mode='r') as f:
-        reader = csv.reader(f)
-        _ = next(reader)
-        _ = next(reader)
-        for row in reader:
-            if row[2] in mygs.coil_sets:
-                R_coil[row[2]] = float(row[3])
-    missing = [name for name in coil_names if name not in R_coil]
+    missing = [name for name in coil_names if name not in resistances]
     if missing:
         raise ValueError(f'No resistance for coils {missing}')
-    R_full = np.diag([R_coil[name] for name in coil_names] + list(np.diag(M_vv)/vv_tau))
+    R_full = np.diag([resistances[name] for name in coil_names] + list(np.diag(M_vv)/vv_tau))
 
     #==============================================================================
     # Plasma coupling: TokaMaker's plasma-coil mutuals, and 2*pi*int J_plasma psi_k dA for the modes
@@ -215,7 +208,6 @@ def optimize_trajectories(mygs, lcfs, psi_lcfs, dt=0.1,
     Ip = np.zeros(n_eq)
     Vp = np.zeros(n_eq)
     psi_target = np.zeros(n_eq)
-    density = np.append(np.linspace(1E19, 1E20, 5), [1E20] * 5)
     X = np.zeros((n_eq, nx))
     Vsol = np.zeros((n_eq, ncoils))
     Phi = np.zeros((n_eq, nx))
