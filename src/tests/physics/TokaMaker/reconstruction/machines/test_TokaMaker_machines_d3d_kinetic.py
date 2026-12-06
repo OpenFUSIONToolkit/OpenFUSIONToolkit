@@ -476,42 +476,56 @@ def test_beam_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
 
 # ------------------------------------------------------------------------------------------------ fast-ion source route
 def test_fast_ion_source_route(tmp_path, device):
-    '''Default 'beam_model' (unchanged): the transport-code part only when asked, recorded as not used;
-    'transport_code' uses the run (refused where it does not cover the slice); 'transport_code_where_covered' falls
-    back to the beam model there, which then needs the beams options.'''
-    path = fetched(tmp_path, device, nodes=BEAM, beam_tree="NB", transport_tree="TC")
+    '''Default 'classical_slowing_down' (unchanged): the transport-code part only when asked, recorded as not used;
+    'transport_code' uses the run for the pressure, the driven current and -- in the kinetics part -- the fast-ion
+    density (an n_fast of the caller is refused); refused where it does not cover the slice; no automatic choice.'''
+    nodes = dict(BEAM)
+    for name, scale, units in (("EDENSFIT", 5.0, "10^19/m^3"), ("ETEMPFIT", 2.0, "keV"), ("ITEMPFIT", 1.5, "keV")):
+        nodes[f"\\TOP.PROFILES.{name}"] = {"data": np.array([scale * (1.05 - sfile.RHO ** 2)] * 3), "units": units,
+                                            "dims": [sfile.RHO, sfile.TP], "dim_units": ["", "ms"]}
+    path = fetched(tmp_path, device, nodes=nodes, beam_tree="NB", transport_tree="TC", profile_tree="PROF")
     beams = dict(time_window=0.02, geometry=GEO, min_power_w=1e4)
-    tc = dict(source="TC", rho=np.linspace(0.0, 1.0, 11), max_gap_s=0.040)
+    tc = dict(source="TC", rho="stored", max_offset_s=0.010, driven_current="NBI:J_NBCD", max_psi_n_diff=0.02,
+              psi_n_of_rho=lambda r: np.asarray(r) ** 2)
     ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, beams=beams)
-    assert ki["fast_ion_source"] == {"requested": "beam_model", "transport_code_in_file": ["TC"], "used": "beam_model",
-                                     "transport_code_covers": None, "reason": "a transport-code run is in the file; "
-                                     "not requested (coverage not checked)"}
+    assert ki["fast_ion_source"] == {"requested": "classical_slowing_down", "transport_code_in_file": ["TC"],
+                                     "used": "classical_slowing_down",
+                                     "reason": "a transport-code run is in the file; not requested"}
     assert ki["sources"] is None and not ki["parts"]["transport_code"]["present"]
     ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, beams=beams, transport_code=tc)
-    assert ki["fast_ion_source"]["used"] == "beam_model" and ki["fast_ion_source"]["transport_code_covers"] is True
+    assert ki["fast_ion_source"]["used"] == "classical_slowing_down" and "for comparison" in \
+        ki["fast_ion_source"]["reason"]
     assert ki["parts"]["transport_code"]["present"] and ki["sources"] is None
     ref = ki["transport_code"]
-    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=tc, fast_ion_source="transport_code")
+    pts = {"value": np.array([1400.0, 800.0]), "psi_N": np.array([0.1, 0.5]), "sigma": np.array([50.0, 50.0])}
+    asm = dict(zeff_candidates={"flat": ("zeff", 1.8 * np.ones(11))}, zeff_source="flat", z_imp=6.0,
+               ti_coverage=dict(points=pts, core_psi_n_max=None))
+    prof = dict(max_gap_s=0.040, coordinate="rho_tor_norm", assemble=asm)
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=tc, fast_ion_source="transport_code",
+                            profiles=prof)
     assert ki["fast_ion_source"]["used"] == "transport_code" and ki["sources"] is ki["transport_code"]
+    assert "TC at the stored time 2.5 s" in ki["fast_ion_source"]["reason"]
     assert np.array_equal(ki["sources"].p_fast, ref.p_fast) and np.array_equal(ki["sources"].jtor_r0_cd,
                                                                                ref.jtor_r0_cd)
-    far = dict(tc, max_gap_s=0.010)
+    # the kinetics part's fast-ion density is the run's NBI:ENBEAM at the stored time (2500 ms), linear in rho
+    rho = np.linspace(0.0, 1.0, 11)
+    kin = ki["kinetics"]
+    assert np.allclose(kin.x, rho) and np.allclose(kin.n_fast, 2e18 * (1 - rho ** 2) * 1.1, rtol=1e-12, atol=0.0)
+    with pytest.raises(ValueError, match="the fast-ion density is the run's NBI:ENBEAM"):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=tc, fast_ion_source="transport_code",
+                           profiles=dict(prof, assemble=dict(asm, n_fast="none")))
     with pytest.raises(d3d.TransportCodeNotCovered):
-        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=far, fast_ion_source="transport_code")
-    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, beams=beams, transport_code=far,
-                            fast_ion_source="transport_code_where_covered")
-    assert ki["fast_ion_source"]["used"] == "beam_model" and ki["fast_ion_source"]["transport_code_covers"] is False
-    assert not ki["parts"]["transport_code"]["present"] and ki["sources"] is None and len(ki["beams"]) == 1
-    with pytest.raises(ValueError, match="beam-model fallback needs the beams options"):
-        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=far,
-                           fast_ion_source="transport_code_where_covered")
-    ki = d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=tc,
-                            fast_ion_source="transport_code_where_covered")
-    assert ki["fast_ion_source"]["used"] == "transport_code"
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code=dict(tc, max_offset_s=0.005),
+                           fast_ion_source="transport_code")
     with pytest.raises(ValueError, match="needs the transport_code options"):
         d3d.kinetic_inputs(path, 2.51, measurements=MEAS, fast_ion_source="transport_code")
-    with pytest.raises(ValueError, match="fast_ion_source must be one of"):
-        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, fast_ion_source="auto")
+    with pytest.raises(ValueError, match="give psi_n_of_rho, or the equilibrium part"):
+        d3d.kinetic_inputs(path, 2.51, measurements=MEAS, transport_code={k: v for k, v in tc.items()
+                                                                          if k != "psi_n_of_rho"})
+    for gone in ("auto", "beam_model", "transport_code_where_covered"):          # removed values: no alias
+        with pytest.raises(ValueError, match="fast_ion_source must be one of"):
+            d3d.kinetic_inputs(path, 2.51, measurements=MEAS, fast_ion_source=gone)
+    assert d3d.FAST_ION_SOURCES == ("classical_slowing_down", "transport_code")
 
 
 # ------------------------------------------------------------------------------------------------ IDA-lite files

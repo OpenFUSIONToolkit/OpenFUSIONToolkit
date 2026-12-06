@@ -781,3 +781,116 @@ def test_profile_fits_without_ida_lite(tmp_path, device):
     fit = d3d.fit_kinetic_slice(bare, T, setup_only=True, profile_source="profile_fits", on_refusal="record", **ins)
     assert fit.status == "refused_inputs" and fit.record["refusal"]["stage"] == "measurements"
     assert "correction was not applied (TGAMMA equals TGAMMAUNCOR on 2 of 2 active" in fit.record["refusal"]["message"]
+
+
+# ------------------------------------------------------------------------------------------------ fast-ion source
+def _tc_host(ip_sign=1.0, bt_sign=-1.0, run_ip=None, run_bt=None, drop=()):
+    '''The kinetic host with a stored transport-code run "TC" whose own signs are ``run_ip`` / ``run_bt`` (default:
+    the measured ones); ``drop``: points of the run the server does not hold'''
+    h = kinetic_host(ip_sign, bt_sign)
+    h.mds.nodes.update(sfile.tc_nodes(ip=ip_sign if run_ip is None else run_ip, bt=bt_sign if run_bt is None
+                                      else run_bt))
+    for p in drop:
+        del h.mds.nodes[f"\\TC::TOP.{p}"]
+    return h
+
+
+def test_classical_slowing_down_is_the_default_route(tmp_path, device):
+    '''The built-in model is the default and is recorded as such; a transport-code key without the transport-code
+    source, or a removed or unknown source name, is refused; the beam description stays required on this route.'''
+    path, rep = fetch(tmp_path, device, host=_tc_host(), transport_tree="TC")
+    assert rep["tree_check"]["trees"] == [TREE, "NB", "TC"]                     # the named transport tree is checked
+    assert d3d.read_shot_file(path)["transport_code"]["TC"]["run"]["SUCCESS"]["status"] == "fetched"
+    ins = inputs(tmp_path)
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
+    assert fit.record["fast_ion_source"] == {"requested": "classical_slowing_down", "used": "classical_slowing_down"}
+    assert fit.record["kinetics"]["sources_of"]["fast_ions"].startswith("the built-in model (classical_slowing_down)")
+    assert "used_for" not in fit.record["beams"] and fit.inputs["sources"] is not None
+    for key, val in (("transport_tree", "TC"), ("transport_max_offset_s", 0.02),
+                     ("transport_driven_current", "HCD:J_CD"), ("transport_psi_rho_max_diff", 0.05)):
+        with pytest.raises(d3d.KineticOverrideRefused, match="apply only with fast_ion_source='transport_code'"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, **dict(ins, **{key: val}))
+    for gone in ("beam_model", "transport_code_where_covered", "auto"):          # removed values: no alias
+        with pytest.raises(d3d.KineticOverrideRefused, match="fast_ion_source must be one of"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, fast_ion_source=gone, **ins)
+    with pytest.raises(d3d.KineticInputMissing, match="beam_description=<path> \\(required, no default\\)"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, **dict(ins, beam_description=None))
+    K = d3d.KINETIC_DEFAULTS
+    assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
+            K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
+    assert d3d.KINETIC_DEFAULTS_VERSION == 2
+
+
+@pytest.mark.parametrize("bt_sign", [1.0, -1.0])
+def test_transport_code_fast_ions_only_when_named(tmp_path, device, bt_sign):
+    '''fast_ion_source="transport_code": the run's fast-ion pressure, fast-ion density and beam-driven current (lab
+    frame times the run's Ip sign) at its nearest good stored time, placed by rho; the beam description optional (when
+    given, the built-in model runs for comparison only); the record states the source, the run, the time, the
+    coordinate check and the power balance.  Ip > 0 with either field direction (Ip < 0: the front end's temporary
+    refusal comes first).'''
+    path = fetch(tmp_path, device, host=_tc_host(1.0, bt_sign), transport_tree="TC")[0]
+    ins = dict(inputs(tmp_path), beam_description=None)
+    out = tmp_path / "out"
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC",
+                                out_dir=str(out), **ins)
+    assert fit.status == "setup_only"
+    src = fit.inputs["sources"]
+    rho = np.linspace(0.0, 1.0, 11)
+    # T = 2510 ms: 2500 and 2520 ms are both 10 ms away: the earlier stored time, profile factor 1.1
+    assert src.coordinate == "rho_tor_norm" and np.allclose(src.p_fast, 1e4 * (1 - rho ** 2) * 1.1)
+    assert np.allclose(src.jtor_r0_cd, 5e4 * (1 - rho ** 2) * 1.1)            # co-injected run: co-current
+    kin = fit.inputs["kinetics"]
+    xs = np.array([0.2, 0.5])
+    nf = kin.profiles_at(psi_n=xs)["n_fast"]
+    geo = fit.inputs["kinetic_inputs"]["equilibrium"]["geometry"]
+    assert np.allclose(nf, np.interp(geo.rho_of_psi_n(xs), rho, 2e18 * (1 - rho ** 2) * 1.1), rtol=2e-2)
+    r = json.load(open(out / "record.json"))
+    f = r["fast_ion_source"]
+    assert f["requested"] == f["used"] == "transport_code" and f["tree"] == "TC" and f["run_label"] == "TC02"
+    assert f["stored_time_s"] == pytest.approx(2.50) and f["offset_s"] == pytest.approx(-0.01) and f["time"]["tie"]
+    assert f["driven_current"] == "NBI:J_NBCD x IPSIGN, taken as <J_phi R0/R>" and f["n_fast"] == "NBI:ENBEAM"
+    assert f["efitid"] == "EFIT02" and f["efitid_matches_efit_tree"] is False and f["efit_tree"] == TREE
+    assert f["signs"]["run_ipsign"] == 1.0 and f["signs"]["run_btsign"] == bt_sign
+    assert f["coordinate_check"]["max_abs_diff"] <= 0.02 and f["power_balance"]["PFLOSS_W"] == 4.0e5
+    assert f["power_balance"]["beam_tree_mean_power_W"] is None
+    assert f["classical_slowing_down_comparison"] == {"not_run": "no beam description given"}
+    assert r["beam_description"] is None and r["beams"] == {"not_run": "no beam description given"}
+    assert r["kinetics"]["sources_of"]["fast_ions"].startswith("transport-code run TC (run TC02) at the stored time")
+    assert r["front_end"]["overrides"]["transport_tree"] == "TC"
+    # with the beam description: the built-in model runs for comparison only, the sources stay the run's
+    fit2 = d3d.fit_kinetic_slice(path, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC",
+                                 **inputs(tmp_path))
+    assert np.array_equal(fit2.inputs["sources"].p_fast, src.p_fast)
+    c = fit2.record["fast_ion_source"]["classical_slowing_down_comparison"]
+    assert c["used"] == "no: comparison only" and c["W_fast_J"]["classical_slowing_down"] > 0
+    assert c["W_fast_J"]["transport_code"] > 0 and c["injected_power_W"] == pytest.approx(3.0e6)
+    assert 0 < c["deposited_power_W"] <= c["injected_power_W"] and len(c["p_fast_Pa"]["transport_code"]) == 3
+    assert fit2.record["beams"]["used_for"] == "comparison only (fast_ion_source='transport_code')"
+    assert fit2.record["fast_ion_source"]["power_balance"]["beam_tree_mean_power_W"] == pytest.approx(3.0e6)
+
+
+def test_transport_code_refusals(tmp_path, device):
+    '''Refused with what to supply: no run of the tree in the file, a point it needs missing (both naming the fetch);
+    a time the run does not cover; the run's B_T or Ip sign against the measured one; Ip < 0 still refused first.'''
+    path = fetch(tmp_path, device, host=_tc_host(), transport_tree="TC")[0]
+    ins = inputs(tmp_path)
+    with pytest.raises(d3d.KineticInputMissing, match=r"no transport-code run 'AOT' .*transport_tree='AOT'"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, fast_ion_source="transport_code", **ins)
+    with pytest.raises(d3d.TransportCodeNotCovered):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC",
+                              transport_max_offset_s=0.005, **ins)
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC",
+                                transport_max_offset_s=0.005, on_refusal="record", **ins)
+    assert fit.status == "refused_inputs" and fit.record["refusal"]["class"] == "TransportCodeNotCovered"
+    p2 = fetch(tmp_path, device, name="e.h5", host=_tc_host(drop=("NBI:ENBEAM",)), transport_tree="TC")[0]
+    with pytest.raises(d3d.KineticInputMissing, match=r"lacks \['NBI:ENBEAM'\]: fetch it with fetch_kinetic"):
+        d3d.fit_kinetic_slice(p2, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC", **ins)
+    p3 = fetch(tmp_path, device, name="b.h5", host=_tc_host(1.0, -1.0, run_bt=1.0), transport_tree="TC")[0]
+    with pytest.raises(d3d.TransportCodeRefused, match="orientation mismatch"):
+        d3d.fit_kinetic_slice(p3, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC", **ins)
+    p4 = fetch(tmp_path, device, name="i.h5", host=_tc_host(1.0, -1.0, run_ip=-1.0), transport_tree="TC")[0]
+    with pytest.raises(d3d.TransportCodeRefused, match="orientation mismatch"):
+        d3d.fit_kinetic_slice(p4, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC", **ins)
+    p5 = fetch(tmp_path, device, name="n.h5", host=_tc_host(-1.0, -1.0), transport_tree="TC")[0]
+    with pytest.raises(d3d.PlasmaCurrentDirectionRefused):
+        d3d.fit_kinetic_slice(p5, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC", **ins)

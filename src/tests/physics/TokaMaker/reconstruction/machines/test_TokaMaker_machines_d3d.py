@@ -93,6 +93,11 @@ def test_request_nodes_trees_are_arguments():
     assert ("MYEFIT", "\\MYEFIT::TOP.RESULTS.AEQDSK.PSIREF") in spec and ("MYEFIT", "\\MYEFIT::TOP.RESULTS.AEQDSK.ATIME") in spec
     assert ("MYEFIT", "\\MYEFIT::TOP.MEASUREMENTS.PSIREF") not in spec
     assert ("MYPROF", "\\TOP.PROFILES.EDENSFIT") in spec and ("MYTC", "\\MYTC::TOP.HCD:J_CD") in spec
+    # the transport-code run: its points (TOP.<BRANCH>:<NODE>) and its own run nodes (TOP:<NODE>), all optional
+    tcn = {n.path: (n.expression, n.required) for n in nodes["transport_code"]}
+    assert tcn["transport_code/MYTC/NBI:ENBEAM"] == ("\\MYTC::TOP.NBI:ENBEAM", False)
+    assert tcn["transport_code/MYTC/run/GOOD_TIMES"] == ("\\MYTC::TOP:GOOD_TIMES", False)
+    assert len(tcn) == len(d3d.TRANSPORT_CODE_POINTS) + len(d3d.TRANSPORT_CODE_RUN_NODES) == 15 + 7
     assert ("MYNB", "\\MYNB::TOP.NB30L.PINJ_30L") in spec and ("MYNB", "\\MYNB::TOP.NB33R.GAS") in spec
     # beam power by its tag and by the source's node path; the stored scalar voltage of each source
     assert ("MYNB", "\\MYNB::PINJ_30L") in spec and ("MYNB", "\\MYNB::TOP.NB15R:NBVAC_SCALAR") in spec
@@ -101,7 +106,7 @@ def test_request_nodes_trees_are_arguments():
         "\\MYNB::TOP.NB21L.PINJ_21L" and not any(n.required for n in nodes["beams"])
     # magnetics: MTIME and 6 groups of 5 EFIT nodes (MSE only on request), the run's BCENTR, RZERO, GTIME, PSIREF, ATIME, TAVEM
     # with the profile fits, the input points of the ion-temperature fit: values, their uncertainty, channel names
-    assert len(spec) == 1 + 6 * 5 + 3 + 3 + 5 + 3 + 4 + len(d3d.BEAM_FIELDS) * 8 and len(d3d.BEAM_FIELDS) == 6
+    assert len(spec) == 1 + 6 * 5 + 3 + 3 + 5 + 3 + 22 + len(d3d.BEAM_FIELDS) * 8 and len(d3d.BEAM_FIELDS) == 6
     assert [(n.path, n.expression, n.required) for n in nodes["profile_fit_points"]] == [
         ("profile_fit_points/MYPROF/ITEMPFIT/RAWDATA", "\\TOP.PROFILES.ITEMPFIT:RAWDATA", True),
         ("profile_fit_points/MYPROF/ITEMPFIT/ERROR", "error_of(\\TOP.PROFILES.ITEMPFIT:RAWDATA)", False),
@@ -834,87 +839,197 @@ def test_run_command_takes_argument_vectors(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------ transport code
-def _tc_pulled(times, time_units="ms", units=None, tree="TC", stored_rho=False):
+TC_PROFILES = ("EQU:PRESS_BEAM", "NBI:ENBEAM", "NBI:J_NBCD", "HCD:J_CD", "EQU:POL_FLUX", "EQU:ENN_D")
+
+
+def _tc_pulled(times, time_units="ms", units=None, tree="TC", stored_rho=False, ip=1.0, bt=-1.0, co=1.0,
+               failed=(), extra_times=()):
+    '''A stored transport-code run as the pull returns it: profiles (rho, time) on 11 points of rho 0..1 with the
+    time on the last axis; per stored time the scalars; the run nodes TIME (``times`` plus ``extra_times``, attempted
+    times that failed), SUCCESS (0 at those and at the times in ``failed``) and GOOD_TIMES (``times`` minus
+    ``failed``).  The run's own signs are ``ip`` / ``bt``; its currents are stored in the lab frame: the beam-driven
+    current of a co-injected run (``co`` = +1) has the sign of ``ip``, of a counter-injected one (``co`` = -1) the
+    opposite.  psi_N(rho) = rho^2.'''
     rho = np.linspace(0.0, 1.0, 11)
     nt = len(times)
     prof = np.outer(1.0 - rho ** 2, 1.0 + 0.1 * np.arange(nt))          # (rho, time): time on the last axis
-    u = dict({"EQU:PRESS_BEAM": "Pa", "HCD:J_CD": "A/m^2", "NBI:J_NBCD": "A/m^2", "EQU:RMAJ0": "m"}, **(units or {}))
-    data = {"EQU:PRESS_BEAM": 1e4 * prof, "HCD:J_CD": 1e5 * prof, "NBI:J_NBCD": 5e4 * prof,
-            "EQU:RMAJ0": 1.7 * np.ones(nt)}
+    u = dict({"EQU:PRESS_BEAM": "Pa", "NBI:ENBEAM": "/m^3", "HCD:J_CD": "A/m^2", "NBI:J_NBCD": "A/m^2",
+              "EQU:POL_FLUX": "V-s/radian", "EQU:ENN_D": "/m^3", "EQU:RMAJ0": "m", "EQU:IPSIGN": "",
+              "EQU:BTSIGN": "", "NBI:PINJ": "W", "NBI:PNB_INJ": "W", "NBI:PNB_ABS": "W", "HCD:PFLOSS": "W",
+              "NBI:I_NBCD": "A", "HCD:I_EC": "A"}, **(units or {}))
+    one = np.ones(nt)
+    data = {"EQU:PRESS_BEAM": 1e4 * prof, "NBI:ENBEAM": 2e18 * prof, "HCD:J_CD": ip * co * 1e5 * prof,
+            "NBI:J_NBCD": ip * co * 5e4 * prof, "EQU:POL_FLUX": -0.3 * ip * np.outer(rho ** 2, one) + 0.1,
+            "EQU:ENN_D": 1e16 * np.outer(rho ** 4, one), "EQU:RMAJ0": 1.7 * one, "EQU:IPSIGN": ip * one,
+            "EQU:BTSIGN": bt * one, "NBI:PINJ": 3.0e6 * one, "NBI:PNB_INJ": 2.9e6 * one, "NBI:PNB_ABS": 2.5e6 * one,
+            "HCD:PFLOSS": 4.0e5 * one, "NBI:I_NBCD": ip * co * 1.2e5 * one, "HCD:I_EC": 0.0 * one}
     out = {(tree, f"\\{tree}::TOP.{p}"): {"data": d, "dim0": np.asarray(times, float), "units": u[p],
                                           "dim0_units": time_units} for p, d in data.items()}
     if stored_rho:          # the profiles' own radial grid, as the server returns it (dim1, label 'rho')
-        for p in ("EQU:PRESS_BEAM", "HCD:J_CD", "NBI:J_NBCD"):
+        for p in TC_PROFILES:
             out[(tree, f"\\{tree}::TOP.{p}")].update(dim1=rho.copy(), dim1_units="rho")
+    tall = np.array(sorted(list(times) + list(extra_times)), float)
+    ok = np.array([float(x in times and x not in failed) for x in tall])
+    good = np.array([x for x in times if x not in failed], float)
+    for n, d, un in (("TIME", tall, time_units), ("SUCCESS", ok, ""), ("GOOD_TIMES", good, time_units),
+                     ("TREE", "TC02", ""), ("EFITID", "EFIT02", ""), ("RUN_DATE", "01-Jan-2000", ""),
+                     ("TREE_VERSION", "1.0", "")):
+        out[(tree, f"\\{tree}::TOP:{n}")] = {"data": d, "units": un}
     return out, rho
 
 
+#: The transport-code options of the tests: the anchor's psi_N(rho) is the run's own (rho^2)
+TC_OPTS = dict(max_offset_s=0.010, driven_current="NBI:J_NBCD", ip_sign=1.0, bt_sign=-1.0,
+               psi_n_of_rho=lambda r: np.asarray(r) ** 2, max_psi_n_diff=0.02)
+
+
+def test_transport_code_time_rule():
+    '''The nearest good stored time within the offset, a tie to the earlier time; a failed time (SUCCESS 0) or a
+    time not in GOOD_TIMES is never chosen; nothing within the offset is refused; never interpolated.'''
+    pulled, _ = _tc_pulled([2480.0, 2500.0, 2520.0, 2600.0], extra_times=[2460.0])
+    k, rec = d3d.transport_code_time(pulled, "TC", 2.504, 0.010)
+    assert k == 1 and rec["stored_time_s"] == pytest.approx(2.50) and rec["offset_s"] == pytest.approx(-0.004)
+    assert rec["neighbors_s"] == [pytest.approx(2.48), pytest.approx(2.52)] and rec["tie"] is False
+    k, rec = d3d.transport_code_time(pulled, "TC", 2.51, 0.010)          # 10 ms from 2500 and from 2520: the earlier
+    assert k == 1 and rec["tie"] is True and "tie to the earlier" in rec["rule"]
+    assert d3d.transport_code_time(pulled, "TC", 2.517, 0.010)[0] == 2
+    with pytest.raises(d3d.TransportCodeNotCovered, match=r"within 0.01 s \(nearest: 2520 ms, 2600 ms\)"):
+        d3d.transport_code_time(pulled, "TC", 2.56, 0.010)
+    with pytest.raises(d3d.TransportCodeNotCovered):
+        d3d.transport_code_time(pulled, "TC", 2.455, 0.010)              # attempted at 2460, failed: not a good time
+    # a stored time whose SUCCESS flag is 0 (and so not in GOOD_TIMES) is never chosen
+    failed, _ = _tc_pulled([2480.0, 2500.0, 2520.0], failed=[2500.0])
+    with pytest.raises(d3d.TransportCodeNotCovered):                       # 2500 failed; 2480 / 2520 too far
+        d3d.transport_code_time(failed, "TC", 2.500, 0.010, times=[2.48, 2.50, 2.52])
+    assert d3d.transport_code_time(failed, "TC", 2.512, 0.010, times=[2.48, 2.50, 2.52])[0] == 2
+    no_run = {k: v for k, v in pulled.items() if not k[1].endswith(":SUCCESS")}
+    with pytest.raises(ValueError, match="SUCCESS not in the pulled data"):
+        d3d.transport_code_time(no_run, "TC", 2.50, 0.010)
+    bad_unit = {k: (dict(v, units="") if k[1].endswith(":GOOD_TIMES") else v) for k, v in pulled.items()}
+    with pytest.raises(d3d.TransportCodeRefused, match="GOOD_TIMES: time units"):
+        d3d.transport_code_time(bad_unit, "TC", 2.50, 0.010)
+
+
 def test_transport_code_route():
-    cov = d3d.transport_code_coverage([2.48, 2.50, 2.52, 2.60], 2.51, 0.040)
-    assert cov["covered"] and cov["bracket"] == [1, 2] and cov["weight"] == pytest.approx(0.5)
-    assert d3d.transport_code_coverage([2.48, 2.50, 2.52, 2.60], 2.50, 0.040)["rule"] == "stored time"
-    assert not d3d.transport_code_coverage([2.48, 2.50, 2.52, 2.60], 2.55, 0.040)["covered"]
+    '''Stored values at the chosen stored time (never between two); units converted; the beam-driven or the total
+    driven current; refusals: unknown units, no time unit, a missing point, a grid not exactly 0..1, a negative
+    pressure or density.'''
     pulled, rho = _tc_pulled([2480.0, 2500.0, 2520.0])
-    # halfway between the stored times 2500 and 2520 ms: profile factor (1.1 + 1.2) / 2 = 1.15
-    sp, cov = d3d.transport_code_sources(pulled, "TC", 2.51, rho, 0.040)
+    # 2510 ms: 2500 and 2520 are both 10 ms away, the earlier is taken: profile factor 1.1, not interpolated
+    sp, rec = d3d.transport_code_sources(pulled, "TC", 2.51, rho=rho, **TC_OPTS)
     assert sp.coordinate == "rho_tor_norm" and sp.r0_cd == pytest.approx(1.7)
-    assert np.allclose(sp.jtor_r0_cd, 1e5 * (1 - rho ** 2) * 1.15)
-    sp2, _ = d3d.transport_code_sources(pulled, "TC", 2.51, rho, 0.040, ec_supplied_separately=True)
-    assert np.allclose(sp2.jtor_r0_cd, 5e4 * (1 - rho ** 2) * 1.15)
+    assert np.allclose(sp.jtor_r0_cd, 5e4 * (1 - rho ** 2) * 1.1) and np.allclose(sp.p_fast, 1e4 * (1 - rho ** 2) * 1.1)
+    assert rec["time"]["stored_time_s"] == pytest.approx(2.50)
+    assert rec["driven_current"] == "NBI:J_NBCD x IPSIGN, taken as <J_phi R0/R>"
+    assert np.allclose(rec["n_fast"]["values"], 2e18 * (1 - rho ** 2) * 1.1) and rec["n_fast_point"] == "NBI:ENBEAM"
+    assert rec["run"] == {"TREE": "TC02", "EFITID": "EFIT02", "RUN_DATE": "01-Jan-2000", "TREE_VERSION": "1.0"}
+    assert rec["recorded"]["NBI:PNB_INJ"] == 2.9e6 and rec["recorded_missing"] == []
+    assert rec["ec_current_not_taken"] == {"I_EC_A": 0.0, "nonzero": False, "taken": False}
+    assert rec["coordinate_check"]["max_abs_diff"] == pytest.approx(0.0, abs=1e-12)
+    sp2, _ = d3d.transport_code_sources(pulled, "TC", 2.51, rho=rho, **dict(TC_OPTS, driven_current="HCD:J_CD"))
+    assert np.allclose(sp2.jtor_r0_cd, 1e5 * (1 - rho ** 2) * 1.1)
+    with pytest.raises(ValueError, match="driven_current must be one of"):
+        d3d.transport_code_sources(pulled, "TC", 2.51, rho=rho, **dict(TC_OPTS, driven_current="HCD:J_NI"))
     # stored units are used: times in s, pressure in kPa (x 1e3), current density in A/cm^2 (x 1e4)
-    p_s, _ = _tc_pulled([2.48, 2.50, 2.52], time_units="s", units={"EQU:PRESS_BEAM": "kPa", "HCD:J_CD": "A/cm^2"})
-    v, _ = d3d.transport_code_values(p_s, "TC", 2.51, 0.040)
-    assert np.allclose(v["EQU:PRESS_BEAM"], 1e7 * (1 - rho ** 2) * 1.15)
-    assert np.allclose(v["HCD:J_CD"], 1e9 * (1 - rho ** 2) * 1.15)
-    for bad, match in (({"EQU:PRESS_BEAM": "keV"}, "units 'keV'"), ({"HCD:J_CD": ""}, "units ''")):
+    p_s, _ = _tc_pulled([2.48, 2.50, 2.52], time_units="s", units={"EQU:PRESS_BEAM": "kPa", "NBI:J_NBCD": "A/cm^2"})
+    v, _ = d3d.transport_code_values(p_s, "TC", 2.50, 0.010, points=("EQU:PRESS_BEAM", "NBI:J_NBCD"))
+    assert np.allclose(v["EQU:PRESS_BEAM"], 1e7 * (1 - rho ** 2) * 1.1)
+    assert np.allclose(v["NBI:J_NBCD"], 5e8 * (1 - rho ** 2) * 1.1)
+    for bad, match in (({"EQU:PRESS_BEAM": "keV"}, "units 'keV'"), ({"NBI:J_NBCD": ""}, "units ''"),
+                       ({"NBI:ENBEAM": "keV"}, "ENBEAM: units 'keV'")):
         p_b, _ = _tc_pulled([2480.0, 2500.0, 2520.0], units=bad)
-        with pytest.raises(ValueError, match=match):
-            d3d.transport_code_values(p_b, "TC", 2.51, 0.040)
+        with pytest.raises(d3d.TransportCodeRefused, match=match):
+            d3d.transport_code_sources(p_b, "TC", 2.51, rho=rho, **TC_OPTS)
     p_t, _ = _tc_pulled([2480.0, 2500.0, 2520.0], time_units="")
-    with pytest.raises(ValueError, match="time units"):
-        d3d.transport_code_values(p_t, "TC", 2.51, 0.040)
-    with pytest.raises(ValueError, match="does not cover"):
-        d3d.transport_code_values(pulled, "TC", 3.0, 0.040)
+    with pytest.raises(d3d.TransportCodeRefused, match="time units"):
+        d3d.transport_code_values(p_t, "TC", 2.50, 0.010)
+    with pytest.raises(d3d.TransportCodeNotCovered, match="does not cover"):
+        d3d.transport_code_values(pulled, "TC", 3.0, 0.010)
     missing = dict(pulled)
-    missing[("TC", "\\TC::TOP.NBI:J_NBCD")] = {"error": "TreeNNF"}
-    with pytest.raises(ValueError, match="NBI:J_NBCD not in the pulled data"):
-        d3d.transport_code_sources(missing, "TC", 2.51, rho, 0.040, ec_supplied_separately=True)
-    with pytest.raises(ValueError, match="rho has 10 points"):
-        d3d.transport_code_sources(pulled, "TC", 2.51, rho[:-1], 0.040)
-    neg = dict(pulled)
-    neg[("TC", "\\TC::TOP.EQU:PRESS_BEAM")] = dict(pulled[("TC", "\\TC::TOP.EQU:PRESS_BEAM")],
-                                                  data=-np.ones((11, 3)))
-    with pytest.raises(ValueError, match="refused"):
-        d3d.transport_code_sources(neg, "TC", 2.51, rho, 0.040)
+    missing[("TC", "\\TC::TOP.NBI:ENBEAM")] = {"error": "TreeNNF"}
+    with pytest.raises(ValueError, match="NBI:ENBEAM not in the pulled data"):
+        d3d.transport_code_sources(missing, "TC", 2.51, rho=rho, **TC_OPTS)
+    with pytest.raises(d3d.TransportCodeRefused, match="rho has 10 points"):
+        d3d.transport_code_sources(pulled, "TC", 2.51, rho=np.linspace(0.0, 1.0, 10), **TC_OPTS)
+    for grid in (np.linspace(0.1, 1.0, 11), np.linspace(0.0, 0.9, 11), 1.2 * rho):   # no padding, no rescaling
+        with pytest.raises(d3d.TransportCodeRefused, match="exactly 0 to exactly 1"):
+            d3d.transport_code_sources(pulled, "TC", 2.51, rho=grid, **TC_OPTS)
+    for p in ("EQU:PRESS_BEAM", "NBI:ENBEAM"):
+        neg = dict(pulled)
+        neg[("TC", f"\\TC::TOP.{p}")] = dict(pulled[("TC", f"\\TC::TOP.{p}")], data=-np.ones((11, 3)))
+        with pytest.raises(d3d.TransportCodeRefused, match=f"{p} < 0 .*no clipping"):
+            d3d.transport_code_sources(neg, "TC", 2.51, rho=rho, **TC_OPTS)
+
+
+@pytest.mark.parametrize("ip,bt", [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)])
+def test_transport_code_current_sign_in_the_four_directions(ip, bt):
+    '''The run stores its currents in the lab frame (its bootstrap and total currents carry the sign of its Ip): the
+    driven current handed to the current model is the stored one times the run's IPSIGN, so a co-injected run gives
+    a co-current (> 0) driven current and a counter-injected run a counter-current (< 0) one for every (Ip, B_T); B_T
+    does not enter.  A run whose IPSIGN or BTSIGN differs from the measured sign is refused.'''
+    opts = dict(TC_OPTS, ip_sign=ip, bt_sign=bt)
+    for co in (1.0, -1.0):
+        pulled, rho = _tc_pulled([2480.0, 2500.0, 2520.0], ip=ip, bt=bt, co=co, stored_rho=True)
+        stored = pulled[("TC", "\\TC::TOP.NBI:J_NBCD")]["data"][:, 1]
+        assert np.all(np.sign(stored[:-1]) == ip * co)                    # lab frame
+        sp, rec = d3d.transport_code_sources(pulled, "TC", 2.50, rho="stored", **opts)
+        assert np.all(np.sign(sp.jtor_r0_cd[:-1]) == co)                  # relative to Ip
+        assert np.array_equal(sp.jtor_r0_cd, ip * stored)
+        assert rec["signs"]["run_ipsign"] == ip and rec["signs"]["run_btsign"] == bt
+        assert np.all(sp.p_fast >= 0) and np.all(rec["n_fast"]["values"] >= 0)   # sign-free
+        for wrong in (dict(opts, ip_sign=-ip), dict(opts, bt_sign=-bt)):
+            with pytest.raises(d3d.TransportCodeRefused, match="orientation mismatch"):
+                d3d.transport_code_sources(pulled, "TC", 2.50, rho="stored", **wrong)
+    odd, _ = _tc_pulled([2480.0, 2500.0, 2520.0], ip=ip, bt=bt)
+    odd[("TC", "\\TC::TOP.EQU:IPSIGN")]["data"] = 0.5 * np.ones(3)
+    with pytest.raises(d3d.TransportCodeRefused, match="IPSIGN = 0.5"):
+        d3d.transport_code_sources(odd, "TC", 2.50, rho=np.linspace(0.0, 1.0, 11), **opts)
+
+
+def test_transport_code_coordinate_check():
+    '''The run's psi_N(rho) (POL_FLUX normalized at rho 0 and 1, either sign of the flux) against the anchor's: the
+    largest difference is recorded; above the bound the slice is refused; a flux that is not monotonic is refused.'''
+    pulled, rho = _tc_pulled([2480.0, 2500.0, 2520.0], stored_rho=True)
+    shifted = dict(TC_OPTS, psi_n_of_rho=lambda r: np.asarray(r) ** 2 + 0.015 * np.sin(np.pi * np.asarray(r)))
+    _, rec = d3d.transport_code_sources(pulled, "TC", 2.50, rho="stored", **shifted)
+    c = rec["coordinate_check"]
+    assert c["max_abs_diff"] == pytest.approx(0.015, rel=1e-3) and c["at_rho"] == pytest.approx(0.5)
+    assert c["bound"] == 0.02
+    for opts in (dict(TC_OPTS, psi_n_of_rho=lambda r: np.asarray(r)), dict(shifted, max_psi_n_diff=0.01)):
+        with pytest.raises(d3d.TransportCodeRefused, match="coordinate mismatch"):
+            d3d.transport_code_sources(pulled, "TC", 2.50, rho="stored", **opts)
+    wavy = {k: dict(v) for k, v in pulled.items()}
+    wavy[("TC", "\\TC::TOP.EQU:POL_FLUX")]["data"] = np.outer(np.sin(3 * rho), np.ones(3))
+    with pytest.raises(d3d.TransportCodeRefused, match="not strictly increasing"):
+        d3d.transport_code_sources(wavy, "TC", 2.50, rho="stored", **TC_OPTS)
 
 
 def test_transport_code_energy_density_unit_and_stored_rho():
     '''J/m^3 is a pressure in Pa exactly; rho='stored' takes the profiles' own radial grid and gives the same sources
-    as that grid passed in; a stored grid that is missing, differs between the points or leaves [0, 1] is refused.'''
+    as that grid passed in; a stored grid that is missing or differs between the points is refused; the fast-ion
+    density goes onto a kinetic grid linearly in rho.'''
     pulled, rho = _tc_pulled([2480.0, 2500.0, 2520.0], stored_rho=True)
-    ref, _ = d3d.transport_code_sources(pulled, "TC", 2.51, rho, 0.040)
+    ref, _ = d3d.transport_code_sources(pulled, "TC", 2.51, rho=rho, **TC_OPTS)
     jm3, _ = _tc_pulled([2480.0, 2500.0, 2520.0], units={"EQU:PRESS_BEAM": "J/m^3"}, stored_rho=True)
-    sp, cov = d3d.transport_code_sources(jm3, "TC", 2.51, "stored", 0.040)
+    sp, rec = d3d.transport_code_sources(jm3, "TC", 2.51, rho="stored", **TC_OPTS)
     assert np.array_equal(sp.p_fast, ref.p_fast) and np.array_equal(sp.jtor_r0_cd, ref.jtor_r0_cd)
     assert sp.coordinate == "rho_tor_norm" and np.array_equal(sp.psi_n, rho)     # the grid attribute of SourceProfiles
-    assert cov["rho"]["rho"] == "stored" and cov["rho"]["label"] == "rho" and cov["rho"]["n"] == 11
-    assert cov["rho"]["points"] == ["EQU:PRESS_BEAM", "HCD:J_CD"]
-    # the beam-only current is checked against the pressure's grid
-    _, cov2 = d3d.transport_code_sources(pulled, "TC", 2.51, "stored", 0.040, ec_supplied_separately=True)
-    assert cov2["rho"]["points"] == ["EQU:PRESS_BEAM", "NBI:J_NBCD"]
+    assert rec["rho"]["rho"] == "stored" and rec["rho"]["label"] == "rho" and rec["rho"]["n"] == 11
+    assert rec["rho"]["points"] == ["EQU:PRESS_BEAM", "NBI:ENBEAM", "NBI:J_NBCD", "EQU:POL_FLUX"]
+    x = np.linspace(0.0, 1.0, 7)
+    nf, src = d3d.transport_code_fast_ion_density(rec, x, coordinate="rho_tor_norm")
+    assert np.allclose(nf, np.interp(x, rho, 2e18 * (1 - rho ** 2) * 1.1)) and "NBI:ENBEAM" in src
+    from OpenFUSIONToolkit.TokaMaker.sources.conventions import psi_n_to_rho
+    nf2, _ = d3d.transport_code_fast_ion_density(rec, x ** 2, coordinate="psi_n", psi_n_table=rho ** 2, rho_table=rho)
+    assert np.array_equal(nf2, np.interp(psi_n_to_rho(x ** 2, rho ** 2, rho), rho, rec["n_fast"]["values"]))
     plain, _ = _tc_pulled([2480.0, 2500.0, 2520.0])
-    with pytest.raises(ValueError, match="stores no radial dimension"):
-        d3d.transport_code_sources(plain, "TC", 2.51, "stored", 0.040)
+    with pytest.raises(d3d.TransportCodeRefused, match="stores no radial dimension"):
+        d3d.transport_code_sources(plain, "TC", 2.51, rho="stored", **TC_OPTS)
     other = {k: dict(v) for k, v in pulled.items()}
-    other[("TC", "\\TC::TOP.HCD:J_CD")]["dim1"] = rho ** 2
-    with pytest.raises(ValueError, match="different radial grids"):
-        d3d.transport_code_sources(other, "TC", 2.51, "stored", 0.040)
-    wide = {k: dict(v) for k, v in pulled.items()}
-    for p in ("EQU:PRESS_BEAM", "HCD:J_CD"):
-        wide[("TC", f"\\TC::TOP.{p}")]["dim1"] = 1.2 * rho
-    with pytest.raises(ValueError, match="within \\[0, 1\\]"):
-        d3d.transport_code_sources(wide, "TC", 2.51, "stored", 0.040)
+    other[("TC", "\\TC::TOP.NBI:J_NBCD")]["dim1"] = rho ** 2
+    with pytest.raises(d3d.TransportCodeRefused, match="different radial grids"):
+        d3d.transport_code_sources(other, "TC", 2.51, rho="stored", **TC_OPTS)
     with pytest.raises(ValueError, match="a grid or 'stored'"):
-        d3d.transport_code_sources(pulled, "TC", 2.51, "file", 0.040)
+        d3d.transport_code_sources(pulled, "TC", 2.51, rho="file", **TC_OPTS)
     with pytest.raises(d3d.TransportCodeNotCovered):
-        d3d.transport_code_sources(pulled, "TC", 3.0, "stored", 0.040)
+        d3d.transport_code_sources(pulled, "TC", 3.0, rho="stored", **TC_OPTS)

@@ -104,7 +104,7 @@ def profiles_at(data, t, *, max_gap_s, nodes=("EDENSFIT", "ETEMPFIT", "ITEMPFIT"
     '''Fitted profiles at ``t`` [s] in SI units, on their stored radial coordinate.
 
     @param max_gap_s Largest spacing [s] of the two stored times around ``t`` (linear in time between them; no
-    extrapolation, :func:`.fit_inputs.transport_code_coverage`)
+    extrapolation, :func:`.fit_inputs.linear_time_coverage`)
     @param nodes Profile-fit nodes to read (:data:`PROFILE_QUANTITIES`); each must be in the file and cover ``t``
     @param units ``{node: unit}`` for nodes whose stored unit is empty or unknown (the values only)
     @param time_axis ``(dimension, unit)``, e.g. ``(1, "ms")``: the unit of the nodes' stored time dimension when the
@@ -174,7 +174,7 @@ def profile_fit_points_at(data, t, *, max_gap_s, node="ITEMPFIT", units=None, ti
     point), "channel" (None when no names are stored), "rows", "row_times_s", "coverage", "units", "sigma_source",
     "source", "expression", "n_stored"}``
     '''
-    from .fit_inputs import transport_code_coverage
+    from .fit_inputs import linear_time_coverage
     data = sf._as_data(data)
     trees = sorted((data.get("profile_fit_points") or {}).keys())
     fetch = "fetch them with fetch_kinetic(..., profile_tree=...) or fetch_discharge(..., profile_tree=...)"
@@ -207,7 +207,7 @@ def profile_fit_points_at(data, t, *, max_gap_s, node="ITEMPFIT", units=None, ti
     if x.shape != v.shape:
         raise ValueError(f"input points of profile fit {node}: positions {x.shape} do not match the values "
                          f"{v.shape}; refused")
-    cov = transport_code_coverage(tb, t, max_gap_s)
+    cov = linear_time_coverage(tb, t, max_gap_s)
     if not cov["covered"]:
         raise ValueError(f"input points of profile fit {node}: do not cover t = {t} s: {cov['reason']}")
     k0, k1 = cov["bracket"]
@@ -645,7 +645,7 @@ def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
 
     @param time_unit Unit of the file's ``time`` variable (``"ms"`` or ``"s"``; stated, the file stores none)
     @param max_gap_s Linear in time between the two stored times around ``t`` at most this far apart
-    (:func:`.fit_inputs.transport_code_coverage`)
+    (:func:`.fit_inputs.linear_time_coverage`)
     @param max_offset_s Otherwise the stored time nearest ``t`` when it is at most this far from ``t`` (a file of one
     window holds one time, its window center); at least one of the two is required, neither has a default
     @param nodes Profile-fit names to read (:data:`IDA_LITE_VARIABLES`)
@@ -667,7 +667,7 @@ def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
     states no unit for it).
     '''
     import hashlib
-    from .fit_inputs import transport_code_coverage
+    from .fit_inputs import linear_time_coverage
     h5py = sf._h5py()
     if max_gap_s is None and max_offset_s is None:
         raise ValueError("ida_lite_profiles: state max_gap_s and/or max_offset_s (no default)")
@@ -692,7 +692,7 @@ def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
             raise ValueError("IDA-lite file: time is empty or not strictly increasing")
         cov = None
         if max_gap_s is not None:
-            cov = transport_code_coverage(times, t, max_gap_s)
+            cov = linear_time_coverage(times, t, max_gap_s)
         if (cov is None or not cov["covered"]) and max_offset_s is not None:
             k = int(np.argmin(np.abs(times - t)))
             off = float(times[k] - t)

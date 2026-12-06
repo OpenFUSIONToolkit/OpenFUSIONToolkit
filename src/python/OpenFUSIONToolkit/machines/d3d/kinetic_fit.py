@@ -18,7 +18,8 @@ Three calls on top of the lower-level calls of this package, which they compose 
 * :func:`kinetic_case` -- the paths of a case directory (no logic).
 
 What the caller supplies (none has a default): the mesh (``mesh=``; a pedestal-resolving mesh), the IDA-lite profile
-file of the discharge (``ida_lite=``) and the IMAS ``nbi`` description of its beam lines (``beam_description=``).
+file of the discharge (``ida_lite=``) and the IMAS ``nbi`` description of its beam lines (``beam_description=``; optional
+only with ``fast_ion_source="transport_code"``).
 
 Profile source.  The kinetic profiles come from the IDA-lite file (``profile_source="ida_lite"``, the default and
 the validated route).  The facility's automatic profile fits held in the discharge file are an explicit alternative,
@@ -35,11 +36,28 @@ tree's own ion-temperature fit at the slice (``ITEMPFIT:RAWDATA``, fetched with 
 criterion are those of the IDA-lite route.  The record states which source supplied each
 (``record["kinetics"]["sources_of"]``).
 
+Fast-ion source.  The fast ions -- their pressure, their density (in quasineutrality) and the driven current, always
+together -- come from the built-in model (``fast_ion_source="classical_slowing_down"``, the default and the validated
+route: the beams of the beam tree and the IMAS ``nbi`` description deposited and slowed down classically by the
+sources module; no orbit or transport effects).  A stored transport-code run (autoONETWO) is an explicit alternative,
+used only when the caller names it (``fast_ion_source="transport_code"``; fetched with ``fetch_kinetic(...,
+transport_tree=...)``; the tree ``KINETIC_DEFAULTS["transport_tree"]`` unless ``transport_tree=`` names another); it
+is never used in place of the built-in model, and a run that does not cover the slice refuses it.  On that route the
+run's fast-ion pressure ``EQU:PRESS_BEAM``, its fast-ion density ``NBI:ENBEAM`` and its beam-driven current
+``NBI:J_NBCD`` (stored in the lab frame, multiplied by the run's own Ip sign) at its nearest good stored time
+within ``transport_max_offset_s`` (no interpolation in time) are placed on the fit's surfaces by normalized toroidal
+rho; the run's Ip and B_T signs must equal the measured ones and its psi_N(rho) must lie within
+``transport_psi_rho_max_diff`` of the anchor g-file's, else the slice is refused
+(:class:`.fit_inputs.TransportCodeRefused`).  The beam description is then optional; when given, the built-in model
+also runs, for comparison only (``record["fast_ion_source"]["classical_slowing_down_comparison"]``).  The record
+states the source (``record["fast_ion_source"]``, ``record["kinetics"]["sources_of"]["fast_ions"]``).
+
 Refusals are named exceptions whose message says what to supply: :class:`KineticInputMissing`,
 :class:`KineticOverrideRefused`, :class:`PlasmaCurrentDirectionRefused`, :class:`SolverOutputBuffered` (all
 :class:`KineticFitRefused`, a ``ValueError``) and, in the fetch, :class:`KfileGenerationError` (a
 :class:`.fetch.FetchError`).  The lower-level refusals (``ZeffSourceRefused``, ``TiCoverageRefused``,
-:class:`.profiles.IdaLiteNotCovered`, :class:`.profiles.BeamSplitOutsideWindow`, ...) pass through unchanged; with
+:class:`.profiles.IdaLiteNotCovered`, :class:`.profiles.BeamSplitOutsideWindow`,
+:class:`.fit_inputs.TransportCodeNotCovered`, :class:`.fit_inputs.TransportCodeRefused`, ...) pass through unchanged; with
 ``on_refusal="record"`` every ``ValueError`` is returned as the status ``"refused_inputs"`` with its class and
 message.
 
@@ -394,7 +412,7 @@ def _has_device(path, discharge):
 
 
 def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, efit_tree=None, profile_tree=None,
-                  device=None, omas_root=None, kfiles=(), generate_kfile=True, efit_support_dir=None,
+                  transport_tree=None, device=None, omas_root=None, kfiles=(), generate_kfile=True, efit_support_dir=None,
                   efit_setup=EFIT_SETUP_DEFAULT, efit_executable=EFIT_EXECUTABLE_DEFAULT, efit_grid=EFIT_GRID_DEFAULT,
                   mse_certree=MSE_CERTREE_DEFAULT, kfile_scratch_dir=None, kfile_timeout_s=600, refetch=False,
                   dry_run=False, execute=run_command, **more):
@@ -410,7 +428,8 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, ef
     One call of :func:`.fetch.fetch_discharge` with the EFIT run's magnetics (with its averaging window ``TAVEM``
     and reference flux), MSE (``mse=True``) and g-file block (``equilibrium=True``), the beam nodes of
     ``beam_tree``, the profile fits of ``profile_tree`` (with the input points of its ion-temperature fit) only when
-    it is given, the machine description and any
+    it is given, the transport-code run of ``transport_tree`` (:data:`.fetch.TRANSPORT_CODE_POINTS` and
+    :data:`.fetch.TRANSPORT_CODE_RUN_NODES`) only when it is given, the machine description and any
     further option in ``more`` (``extra=``, ...).  Then a k-file of the EFIT run at every slice time, by one of two
     routes:
 
@@ -443,6 +462,8 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, ef
     @param efit_tree EFIT tree (default ``KINETIC_DEFAULTS["efit_tree"]``)
     @param profile_tree The facility's profile-fit tree: fetched only when given (for ``fit_kinetic_slice(...,
     profile_source="profile_fits")``; no default), with the k-files of EFIT's own MSE E_r correction
+    @param transport_tree The tree of a stored transport-code run: fetched only when given (for
+    ``fit_kinetic_slice(..., fast_ion_source="transport_code")``; no default here, None: nothing of it is fetched)
     @param device Machine description (:class:`.device.Device` or the path of an ``mhdin.dat``), or ``omas_root``
     (the ``omas`` package directory: the public description of the discharge's period, :func:`device_for_discharge`);
     refused when neither is given and the file holds none
@@ -477,6 +498,8 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, ef
     beam_tree = sf._name(beam_tree or KINETIC_DEFAULTS["beam_tree"]["value"], "beam_tree")
     if profile_tree is not None:
         more = dict(more, profile_tree=sf._name(profile_tree, "profile_tree"))
+    if transport_tree is not None:
+        more = dict(more, transport_tree=sf._name(transport_tree, "transport_tree"))
     kfiles = [str(k) for k in kfiles]
     dev_rec = None
     if device is None and omas_root is not None:
@@ -701,6 +724,15 @@ _IDA_NODES = ("EDENSFIT", "ETEMPFIT", "ITEMPFIT", "ZDENSFIT")
 _IDA_QUANTITIES = ("zeff", "q", "midplane_radius", "e_r", "dpsin_dr")
 _IDA_RAW = ("ZDENSFIT", "ITEMPFIT")
 _MERGED = ("zeff_thresholds", "beam_model")
+#: The KINETIC_DEFAULTS keys that apply only with ``fast_ion_source="transport_code"``.
+_TRANSPORT_KEYS = ("transport_tree", "transport_max_offset_s", "transport_driven_current", "transport_psi_rho_max_diff")
+#: The transport-code points the transport-code route needs (besides the driven current) and the run nodes of its
+#: time rule; a discharge file without one of them is refused, naming the fetch.
+_TC_NEEDED = ("EQU:PRESS_BEAM", "NBI:ENBEAM", "EQU:POL_FLUX", "EQU:RMAJ0", "EQU:IPSIGN", "EQU:BTSIGN")
+_TC_RUN_NEEDED = ("TIME", "GOOD_TIMES", "SUCCESS")
+#: psi_N of the points at which the built-in model's fast-ion pressure is recorded for comparison on the
+#: transport-code route.
+_COMPARE_PSI_N = (0.5, 0.8, 0.95)
 
 
 def _sha256(p):
@@ -858,8 +890,77 @@ def _profile_fit_ti_points(fpts, geo, flabel, t):
     return pts, label, rec
 
 
-def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description, ida_lite=None, profile_source="ida_lite",
-                      profile_tree=None, out_dir=None, setup_only=False, on_refusal="raise",
+def _transport_route(data, t, K, ms, geo, G, x, fits, psi_tab, rho_tab, efit_tree, beams, bsrc, bsources, beam_note):
+    '''The fast ions of ``fast_ion_source="transport_code"``: the stored run of ``K["transport_tree"]`` through
+    :func:`.fit_inputs.transport_code_sources` (the run's signs against the measured ones, its psi_N(rho) against the
+    anchor's), its fast-ion density on the kinetic grid ``x`` and the record; the built-in model's sources
+    ``bsrc`` (when the beam description was given) for comparison only.  ``(sources, n_fast, n_fast source, record,
+    sources_of text)``; ``bsources``: the built-in model's ``NonInductiveSources`` (deposition record)'''
+    from OpenFUSIONToolkit.TokaMaker.sources.beam import volume_integral
+    from .fit_inputs import transport_code_fast_ion_density, transport_code_sources
+    ct = sf._name(K["transport_tree"], "transport_tree")
+    fetch_hint = f"fetch it with fetch_kinetic(..., transport_tree={ct!r})"
+    if ct not in (data.get("transport_code") or {}):
+        have = sorted((data.get("transport_code") or {}).keys())
+        raise KineticInputMissing(f"fast_ion_source='transport_code': the discharge file holds no transport-code run "
+                                  f"{ct!r} (it has {have}): {fetch_hint}")
+    need = [f"transport_code/{ct}/{p}" for p in _TC_NEEDED + (K["transport_driven_current"],)]
+    need += [f"transport_code/{ct}/run/{n}" for n in _TC_RUN_NEEDED]
+    missing = [p.split("/", 2)[2] for p in need if (sf.get_node(data, p) or {}).get("status") != "fetched"]
+    if missing:
+        raise KineticInputMissing(f"fast_ion_source='transport_code': the transport-code run {ct!r} of the discharge "
+                                  f"file lacks {missing}: {fetch_hint}")
+    o = ms.meta["discharge_orientation"]
+    src, trec = transport_code_sources(sf.node_records(data), ct, t, rho="stored",
+                                       max_offset_s=float(K["transport_max_offset_s"]),
+                                       driven_current=K["transport_driven_current"], ip_sign=float(o["ip_sign"]),
+                                       bt_sign=float(o["bt_sign"]), psi_n_of_rho=geo.psi_n_of_rho,
+                                       max_psi_n_diff=float(K["transport_psi_rho_max_diff"]))
+    if fits:
+        nf, nfs = transport_code_fast_ion_density(trec, x, coordinate=PROFILE_FIT_COORDINATE)
+    else:
+        nf, nfs = transport_code_fast_ion_density(trec, x, coordinate="psi_n", psi_n_table=psi_tab, rho_table=rho_tab)
+    run = trec["run"]
+    efitid = None if run.get("EFITID") is None else run["EFITID"].strip()
+    tm = trec["time"]
+    xs = np.asarray(_COMPARE_PSI_N, float)
+    rs = geo.rho_of_psi_n(xs)
+    psi_g = geo.psi_n_of_rho(G.rho)
+
+    def w_fast(sp):
+        return float(1.5 * volume_integral(G.rho, G.dvol_drho, np.asarray(sp.p_fast_at(psi_g, rho=G.rho), float)))
+    power = {k: trec["recorded"].get(p) for k, p in (("PINJ_W", "NBI:PINJ"), ("PNB_INJ_W", "NBI:PNB_INJ"),
+                                                      ("PNB_ABS_W", "NBI:PNB_ABS"), ("PFLOSS_W", "HCD:PFLOSS"))}
+    power["beam_tree_mean_power_W"] = (None if not beams else float(sum(b.power for b in beams)))
+    comparison = {"not_run": beam_note}
+    if bsrc is not None:
+        comparison = dict(
+            used="no: comparison only",
+            p_fast_Pa={"psi_n": xs, "classical_slowing_down": np.asarray(bsrc.p_fast_at(xs, rho=rs), float),
+                       "transport_code": np.asarray(src.p_fast_at(xs, rho=rs), float)},
+            W_fast_J={"classical_slowing_down": w_fast(bsrc), "transport_code": w_fast(src),
+                      "rule": "1.5 x the volume integral of p_fast over the anchor g-file's volume"},
+            injected_power_W=float(sum(b.power for b in beams)),
+            deposited_power_W=float(sum(b.power * sum(f * (1.0 - sh) for f, sh in zip(
+                bsources.meta["beams"][b.name]["power_fractions"], bsources.meta["beams"][b.name]["shine_through"]))
+                for b in beams)),
+            deposited_rule="beam power x sum over components of power fraction x (1 - shine-through)")
+    rec = dict(requested="transport_code", used="transport_code", tree=ct, run_label=run.get("TREE"),
+               efitid=efitid, efitid_matches_efit_tree=(None if efitid is None else efitid == efit_tree),
+               efit_tree=efit_tree, run_date=run.get("RUN_DATE"), tree_version=run.get("TREE_VERSION"),
+               stored_time_s=tm["stored_time_s"], offset_s=tm["offset_s"], time=tm, points=trec["points"],
+               units=trec["units"], driven_current=trec["driven_current"], n_fast=trec["n_fast_point"],
+               signs=trec["signs"], rho=trec["rho"], r0_m=trec["r0_m"], coordinate_check=trec["coordinate_check"],
+               power_balance=power, recorded=trec["recorded"], recorded_missing=trec["recorded_missing"],
+               ec_current_not_taken=trec["ec_current_not_taken"], classical_slowing_down_comparison=comparison)
+    label = f"{ct}" + (f" (run {run['TREE']})" if run.get("TREE") else "")
+    fast_of = (f"transport-code run {label} at the stored time {tm['stored_time_s']:g} s: EQU:PRESS_BEAM, NBI:ENBEAM "
+               f"and {trec['driven_current']}")
+    return src, nf, nfs, rec, fast_of
+
+
+def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lite=None, profile_source="ida_lite",
+                      profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
                       label=None, **overrides):
     '''Kinetic reconstruction of the slice ``t`` of a discharge file, with the stated defaults
@@ -901,11 +1002,23 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description, ida_lite=Non
     exceeds 6 are refused.
 
     @param mesh TokaMaker mesh file (required, no default: a mesh that resolves the pedestal)
-    @param beam_description The IMAS ``nbi`` description of the discharge's beam lines (HDF5, OMAS layout; required)
+    With ``fast_ion_source="transport_code"`` (named by the caller; never chosen automatically) the fast ions come
+    from the stored transport-code run of ``transport_tree`` (module docstring, "Fast-ion source";
+    :func:`.fit_inputs.transport_code_sources`): its fast-ion pressure, fast-ion density and beam-driven current
+    (``transport_driven_current``) at the nearest good stored time within ``transport_max_offset_s``, the run's Ip and
+    B_T signs checked against the measured ones and its psi_N(rho) against the anchor's (``transport_psi_rho_max_diff``);
+    the record is ``record["fast_ion_source"]``.
+
+    @param beam_description The IMAS ``nbi`` description of the discharge's beam lines (HDF5, OMAS layout; required
+    with the built-in fast-ion model; optional with ``fast_ion_source="transport_code"``, where the built-in model then
+    runs for comparison only)
     @param ida_lite The discharge's IDA-lite profile file (required with ``profile_source="ida_lite"``; with the
     profile fits it is optional and supplies the MSE E_r and the T_i coverage points when given)
     @param profile_source :data:`PROFILE_SOURCES`: ``"ida_lite"`` (default) or ``"profile_fits"`` (explicit only)
     @param profile_tree The profile-fit tree of the discharge file (None: the only one); profile fits only
+    @param fast_ion_source :data:`.fit_inputs.FAST_ION_SOURCES`: ``"classical_slowing_down"`` (default, the built-in
+    model) or ``"transport_code"`` (explicit only; ``transport_tree=`` and the other ``transport_*`` keys of
+    KINETIC_DEFAULTS apply only then)
     @param out_dir Directory for ``record.json``, ``efit.geqdsk`` (the anchor) and ``fit.geqdsk`` (None: nothing is
     written, the anchor goes to a temporary directory)
     @param setup_only Stop before the first solve: return the assembled inputs (status ``"setup_only"``)
@@ -929,11 +1042,19 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description, ida_lite=Non
             out_dir = discharge_file.slice_dir(t)
         discharge_file = discharge_file.discharge_file
     vals, fe_rec = resolve_settings(overrides)
+    from .fit_inputs import FAST_ION_SOURCES
+    if fast_ion_source not in FAST_ION_SOURCES:
+        raise KineticOverrideRefused(f"fast_ion_source must be one of {FAST_ION_SOURCES}, not {fast_ion_source!r}")
+    tc_keys = sorted(set(_TRANSPORT_KEYS) & set(overrides))
+    if fast_ion_source != "transport_code" and tc_keys:
+        raise KineticOverrideRefused(f"{tc_keys} apply only with fast_ion_source='transport_code'")
     if profile_source not in PROFILE_SOURCES:
         raise KineticOverrideRefused(f"profile_source must be one of {PROFILE_SOURCES}, not {profile_source!r}")
     if not os.path.isfile(str(discharge_file)):
         raise KineticInputMissing(f"discharge file {discharge_file!r} not found: fetch it with fetch_kinetic")
     for what, p in (("mesh", mesh), ("beam_description", beam_description)):
+        if what == "beam_description" and fast_ion_source == "transport_code" and p is None:
+            continue
         if p is None or not os.path.isfile(str(p)):
             raise KineticInputMissing(f"{what}: {p!r} is not a file: pass {what}=<path> (required, no default)")
     if profile_source == "ida_lite":
@@ -963,7 +1084,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description, ida_lite=Non
            "profile_source": profile_source,
            "ida_lite": None if ida_lite is None else dict(path=os.path.abspath(str(ida_lite)),
                                                           sha256=_sha256(ida_lite)),
-           "beam_description": dict(path=os.path.abspath(str(beam_description)), sha256=_sha256(beam_description))}
+           "beam_description": None if beam_description is None else dict(path=os.path.abspath(str(beam_description)),
+                                                                          sha256=_sha256(beam_description))}
     paths = {}
     if out_dir is not None:
         os.makedirs(out_dir, exist_ok=True)
@@ -984,7 +1106,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description, ida_lite=Non
                 paths["anchor_gfile"] = gpath
             out = _run(discharge_file, t, mesh, ida_lite, beam_description, vals, rec, stage, gpath, setup_only,
                        fit_settings, beam_time_axis, ida_lite_time_unit, label, out_dir, write_gfile, paths,
-                       profile_source, profile_tree)
+                       profile_source, profile_tree, fast_ion_source)
             return finish(**out)
     except ValueError as exc:
         rec["refusal"] = {"class": type(exc).__name__, "message": str(exc), "stage": stage[0]}
@@ -1002,7 +1124,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description, ida_lite=Non
 
 
 def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_settings, beam_time_axis,
-         ida_time_unit, label, out_dir, write_gfile, paths, profile_source, profile_tree):
+         ida_time_unit, label, out_dir, write_gfile, paths, profile_source, profile_tree, fast_ion_source):
     from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
     from OpenFUSIONToolkit.TokaMaker.kinetic import zeff_sources
     from OpenFUSIONToolkit.TokaMaker.kinetic.forward import ForwardSettings
@@ -1138,40 +1260,65 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     kin0, w0 = assemble("none", "none (first pass, for the beam deposition)")
     stage[0] = "beams"
     psi_tab, rho_tab = geo.psi_rho_tables()
-    d = kin0.profiles_at(rho=G.rho) if fits else kin0.profiles_at(psi_n=geo.psi_n_of_rho(G.rho))
-    ions = [IonSpecies(n, a, z, d[k]) for (n, a, z), k in zip(BEAM_MODEL_IONS, ("ni", "nimp"))]
+    tc = fast_ion_source == "transport_code"
     ip_sign = ms.meta["discharge_orientation"]["ip_sign"]
-    beams, brec = pr.beams_from_nbi_ids(ods, data, t, ip_sign=ip_sign, time_window=K["beam_window_s"],
-                                        min_power_w=K["beam_min_power_w"], on_fraction=K["beam_on_fraction"],
-                                        source=K["beam_tree"], time_axis=beam_time_axis)
-    if not beams:
-        raise KineticInputMissing(f"no beam injects at t = {t} s (power above {K['beam_min_power_w']} W in the "
-                                  "window): this front end models the fast ions with the beam model only")
-    optics, orec = pr.beam_optics_from_nbi_ids(ods, beams)
-    bm = dict(K["beam_model"])
-    model = SimpleBeamModel(beams, smoothing_width=bm["smoothing_width"], compute_nbcd=bm["compute_nbcd"],
-                            deposition=bm["deposition"], optics=optics, n_beamlets=bm["n_beamlets"],
-                            trapping=bm["trapping"])
-    s = model.compute(G.rho, time=t, ne=d["ne"], te_ev=d["te"], ions=ions, zeff=d["zeff"], ft=G.trapped_fraction,
-                      B0=G.B0, R0=G.R0, dvol_drho=G.dvol_drho, rho_of_rz=geo.rho_of_rz,
-                      time_window=K["beam_window_s"], field=FluxSurfaceField(*geo.field_surfaces(), geo.b_of_rz))
-    src = to_source_profiles(s, acknowledge="DIII-D kinetic front end: the beam model's driven current (flagged "
-                                            "not validated by the model), used as the slice's driven current")
-    if fits:
-        nf, nfs = fast_ion_density(s, x, coordinate=PROFILE_FIT_COORDINATE)
+    beams = optics = model = s = bsrc = None
+    beam_note = "no beam description given"
+    if ods is not None:
+        d = kin0.profiles_at(rho=G.rho) if fits else kin0.profiles_at(psi_n=geo.psi_n_of_rho(G.rho))
+        ions = [IonSpecies(n, a, z, d[k]) for (n, a, z), k in zip(BEAM_MODEL_IONS, ("ni", "nimp"))]
+        beams, brec = pr.beams_from_nbi_ids(ods, data, t, ip_sign=ip_sign, time_window=K["beam_window_s"],
+                                            min_power_w=K["beam_min_power_w"], on_fraction=K["beam_on_fraction"],
+                                            source=K["beam_tree"], time_axis=beam_time_axis)
+        if not beams and not tc:
+            raise KineticInputMissing(f"no beam injects at t = {t} s (power above {K['beam_min_power_w']} W in the "
+                                      "window): the built-in fast-ion model (fast_ion_source='classical_slowing_down') "
+                                      "takes its fast ions from the beams")
+        if not beams:
+            beam_note = f"no beam injects at t = {t} s (power above {K['beam_min_power_w']} W in the window)"
+        else:
+            optics, orec = pr.beam_optics_from_nbi_ids(ods, beams)
+            bm = dict(K["beam_model"])
+            model = SimpleBeamModel(beams, smoothing_width=bm["smoothing_width"], compute_nbcd=bm["compute_nbcd"],
+                                    deposition=bm["deposition"], optics=optics, n_beamlets=bm["n_beamlets"],
+                                    trapping=bm["trapping"])
+            s = model.compute(G.rho, time=t, ne=d["ne"], te_ev=d["te"], ions=ions, zeff=d["zeff"],
+                              ft=G.trapped_fraction, B0=G.B0, R0=G.R0, dvol_drho=G.dvol_drho, rho_of_rz=geo.rho_of_rz,
+                              time_window=K["beam_window_s"],
+                              field=FluxSurfaceField(*geo.field_surfaces(), geo.b_of_rz))
+            bsrc = to_source_profiles(s, acknowledge="DIII-D kinetic front end: the beam model's driven current "
+                                                     "(flagged not validated by the model), used as the slice's "
+                                                     "driven current")
+    if not tc:
+        src = bsrc
+        if fits:
+            nf, nfs = fast_ion_density(s, x, coordinate=PROFILE_FIT_COORDINATE)
+        else:
+            nf, nfs = fast_ion_density(s, x, coordinate="psi_n", psi_n_table=psi_tab, rho_table=rho_tab)
+        nfs = "sources module beam model (fast_ion_density): " + nfs
+        rec["fast_ion_source"] = {"requested": fast_ion_source, "used": "classical_slowing_down"}
+        fast_of = ("the built-in model (classical_slowing_down): the beams through the sources module's beam model "
+                   "(classical slowing down, no orbit or transport effects)")
     else:
-        nf, nfs = fast_ion_density(s, x, coordinate="psi_n", psi_n_table=psi_tab, rho_table=rho_tab)
+        stage[0] = "fast_ions"
+        src, nf, nfs, rec["fast_ion_source"], fast_of = _transport_route(data, t, K, ms, geo, G, x, fits, psi_tab,
+                                                                         rho_tab, tree, beams, bsrc, s, beam_note)
     stage[0] = "kinetics"
-    kin, w1 = assemble(nf, "sources module beam model (fast_ion_density): " + nfs)
-    rec["beams"] = dict(beams=brec, optics=orec, settings=model.settings(), not_validated=dict(s.not_validated),
-                        ions=[list(i) for i in BEAM_MODEL_IONS])
+    kin, w1 = assemble(nf, nfs)
+    if s is not None:
+        rec["beams"] = dict(beams=brec, optics=orec, settings=model.settings(), not_validated=dict(s.not_validated),
+                            ions=[list(i) for i in BEAM_MODEL_IONS])
+        if tc:
+            rec["beams"]["used_for"] = "comparison only (fast_ion_source='transport_code')"
+    else:
+        rec["beams"] = {"not_run": beam_note}
     sources_of = dict(
         profiles=plabel + (" (normalized toroidal rho, placed on the fit's own surfaces)" if fits else
                            " (psi_N)"),
         mse_er=er_from, ti_coverage_points=tip_label,
         zeff=(f"the named candidate {_FIT_CANDIDATE!r} (carbon-density fit ZDENSFIT of {pf['source']}, Z = 6); the "
               "checked rule is not used" if fits else f"the checked rule on the {ilabel} candidates"),
-        midplane_radius="not supplied" if fits else f"{ilabel}")
+        midplane_radius="not supplied" if fits else f"{ilabel}", fast_ions=fast_of)
     rec["kinetics"] = dict(profile_source=profile_source,
                            ida_lite=None if ida is None else {k: ida.get(k) for k in (
                                "sha256", "coverage", "units", "slice_window", "time_index")},

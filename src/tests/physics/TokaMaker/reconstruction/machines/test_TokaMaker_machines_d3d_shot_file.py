@@ -97,13 +97,23 @@ def optional_server():
     out["\\NB::TOP.NB30L.PINJ_30L"] = {"data": np.array([1.0e6, 2.0e6, 3.0e6, 4.0e6, 5.0e6]), "units": "W",
                                        "dims": [np.array([2490.0, 2495.0, 2500.0, 2505.0, 2510.0])],
                                        "dim_units": ["ms"]}
-    pulled, _ = base._tc_pulled([2480.0, 2500.0, 2520.0], tree="TC")
-    for (_, expr), rec in pulled.items():
-        out[expr] = {"data": rec["data"], "dims": [rec["dim0"]], "units": rec["units"],
-                     "dim_units": [rec["dim0_units"]]}
+    out.update(tc_nodes())
     out["\\X::TOP.EXTRA"] = {"data": np.arange(4.0), "units": "V"}
     out.update(equilibrium_nodes())
     out.update(profile_point_nodes())
+    return out
+
+
+def tc_nodes(tree="TC", **kw):
+    '''The transport-code run of the base test (:func:`_tc_pulled`, with the profiles' own radial grid) as the
+    server returns it: profiles with dim0 the time, dim1 rho; scalars with dim0 the time; the run nodes without
+    dimensions'''
+    pulled, _ = base._tc_pulled([2480.0, 2500.0, 2520.0], tree=tree, stored_rho=True, **kw)
+    out = {}
+    for (_, expr), rec in pulled.items():
+        dims = [rec[k] for k in ("dim0", "dim1") if k in rec]
+        out[expr] = {"data": rec["data"], "units": rec["units"], "dims": dims,
+                     "dim_units": [rec[k] for k in ("dim0_units", "dim1_units") if k in rec]}
     return out
 
 
@@ -586,20 +596,28 @@ def test_reference_flux_on_its_own_time_base(tmp_path, device, monkeypatch):
 
 
 def test_transport_code_route_from_the_file(tmp_path, device):
-    '''The transport-code run is opt-in at fetch and explicit at use: kinetic_inputs gives the same sources as the
-    pulled-data route; a time it does not cover is refused; not asked for, the part is recorded absent.'''
+    '''The transport-code run is opt-in at fetch (its points and run nodes) and explicit at use: kinetic_inputs gives
+    the same sources as the pulled-data route; a time it does not cover is refused; not asked for, the part is
+    recorded absent.'''
     path = str(tmp_path / "d.h5")
     d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, device=device, execute=host(), transport_tree="TC")
-    pulled, rho = base._tc_pulled([2480.0, 2500.0, 2520.0], tree="TC")
-    ref, _ = d3d.transport_code_sources(pulled, "TC", 2.51, rho, 0.040)
+    data = d3d.read_shot_file(path)
+    assert data["transport_code"]["TC"]["run"]["GOOD_TIMES"]["status"] == "fetched"
+    assert data["transport_code"]["TC"]["NBI:ENBEAM"]["dim1_units"] == "rho"
+    pulled, rho = base._tc_pulled([2480.0, 2500.0, 2520.0], tree="TC", stored_rho=True)
+    opts = dict(base.TC_OPTS, ip_sign=1.0, bt_sign=-1.0)
+    ref, _ = d3d.transport_code_sources(pulled, "TC", 2.51, rho="stored", **opts)
     meas = dict(ARR, mesh_coil_turns=base.MESH_TURNS)
-    ki = d3d.kinetic_inputs(path, 2.51, measurements=meas, transport_code=dict(source="TC", rho=rho, max_gap_s=0.040))
+    tc = dict(source="TC", rho="stored", max_offset_s=0.010, driven_current="NBI:J_NBCD", max_psi_n_diff=0.02,
+              psi_n_of_rho=opts["psi_n_of_rho"])
+    ki = d3d.kinetic_inputs(path, 2.51, measurements=meas, transport_code=tc)
     sp = ki["transport_code"]
     assert np.array_equal(sp.jtor_r0_cd, ref.jtor_r0_cd) and np.array_equal(sp.p_fast, ref.p_fast)
-    assert ki["parts"]["transport_code"] == {"present": True, "reason": "linear between stored times at most 0.04 s "
-                                                                         "apart"}
-    with pytest.raises(ValueError, match="transport-code run does not cover t = 2.51 s"):
-        d3d.kinetic_inputs(path, 2.51, measurements=meas, transport_code=dict(source="TC", rho=rho, max_gap_s=0.010))
+    assert ki["parts"]["transport_code"]["present"] and "nearest good stored time" in \
+        ki["parts"]["transport_code"]["reason"]
+    assert ki["transport_code_record"]["time"]["stored_time_s"] == pytest.approx(2.50)
+    with pytest.raises(d3d.TransportCodeNotCovered, match="does not cover t = 2.51 s"):
+        d3d.kinetic_inputs(path, 2.51, measurements=meas, transport_code=dict(tc, max_offset_s=0.005))
     ki = d3d.kinetic_inputs(path, 2.51, measurements=meas)
     assert ki["transport_code"] is None and ki["parts"]["transport_code"]["reason"] == "not requested"
     assert set(ki["parts"]) == set(d3d.KINETIC_PARTS)

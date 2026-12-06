@@ -13,10 +13,12 @@ lower-level calls of this module keep their own arguments without defaults; thes
 to them for the validated route.  The EFIT run and the beam tree the validation suite used are published
 (``efit_tree``, ``beam_tree``); the lower-level calls still take every tree name as an argument, and no other tree
 name is a default.  The ``profile_fit_*`` values apply only when the caller names the profile fits as the profile
-source (``fit_kinetic_slice(..., profile_source="profile_fits")``), never otherwise.
+source (``fit_kinetic_slice(..., profile_source="profile_fits")``), never otherwise.  Likewise the ``transport_*``
+values apply only when the caller names a transport-code run as the source of the fast ions
+(``fit_kinetic_slice(..., fast_ion_source="transport_code")``), never otherwise: they never switch the source.
 '''
 #: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).
-KINETIC_DEFAULTS_VERSION = 1
+KINETIC_DEFAULTS_VERSION = 2
 
 _VALIDATION = "set on the DIII-D validation suite"
 
@@ -82,6 +84,18 @@ KINETIC_DEFAULTS = {
                        source="TokaMaker.sources.SimpleBeamModel settings; smoothing_width smooths the modeled "
                               "deposition, not data; no convergence test of n_beamlets is cited; the driven current "
                               "is not validated; " + _VALIDATION),
+    "transport_tree": dict(value="AOT", source="the facility's tree of the automated transport-code (autoONETWO) runs; "
+                                              "used only with fast_ion_source='transport_code'"),
+    "transport_max_offset_s": dict(value=0.010, source="the transport-code run's nearest good stored time at most this "
+                                                       "far from the slice (half the runs' usual 20 ms spacing); no "
+                                                       "interpolation in time; transport-code route only"),
+    "transport_driven_current": dict(value="NBI:J_NBCD", source="the run's beam-driven current only (the default "
+                                                                "route models no electron-cyclotron current); "
+                                                                "transport-code route only"),
+    "transport_psi_rho_max_diff": dict(value=0.02, source="largest allowed difference of the run's psi_N(rho) from the "
+                                                          "anchor g-file's, anywhere in rho 0..1 (the coordinate "
+                                                          "check, refusing); set before any run; transport-code route "
+                                                          "only"),
     "gfile_cocos": dict(value=1, source="the COCOS the validation suite read EFIT g-files with; " + _VALIDATION
                                         + " (OMAS instead identifies an EFIT run's COCOS from the signs of BCENTR "
                                           "and CPASMA: 1, 3, 5 or 7)"),

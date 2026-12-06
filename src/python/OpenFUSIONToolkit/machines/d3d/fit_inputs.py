@@ -502,7 +502,7 @@ def slice_tables(data, t, fit="magnetics", *, mse=False, source=None, kfile=Fals
 
 def _at_time(node, data, t, max_gap_s, what):
     '''Values of a timed node at ``t``: the stored time, or linear between the two stored times around ``t`` at
-    most ``max_gap_s`` apart (:func:`transport_code_coverage`); the other dimension is returned as the coordinate.'''
+    most ``max_gap_s`` apart (:func:`linear_time_coverage`); the other dimension is returned as the coordinate.'''
     tb, how = sf.time_base(node, data)
     if tb is None:
         raise ValueError(f"{what}: no time base ({how})")
@@ -510,7 +510,7 @@ def _at_time(node, data, t, max_gap_s, what):
     axes = [ax for ax in range(a.ndim) if a.shape[ax] == tb.size]
     if len(axes) != 1:
         raise ValueError(f"{what}: array {a.shape} with a time base of {tb.size}: the time axis cannot be decided")
-    cov = transport_code_coverage(tb, t, max_gap_s)
+    cov = linear_time_coverage(tb, t, max_gap_s)
     if not cov["covered"]:
         raise ValueError(f"{what}: does not cover t = {t} s: {cov['reason']}")
     k0, k1 = cov["bracket"]
@@ -528,8 +528,11 @@ def _at_time(node, data, t, max_gap_s, what):
 #: Fallbacks of the IDA-lite profile route (:func:`kinetic_inputs`): None (refuse when the file is absent or does not
 #: cover the slice) or ``"profile_fits"`` (the discharge file's profile fits, :func:`.profiles.profiles_at`).
 PROFILE_FALLBACKS = (None, "profile_fits")
-#: Sources of the fast-ion pressure and the driven current a kinetic slice can use (:func:`kinetic_inputs`).
-FAST_ION_SOURCES = ("beam_model", "transport_code", "transport_code_where_covered")
+#: Sources of the fast ions of a kinetic slice -- fast-ion pressure, fast-ion density and driven current, always
+#: together (:func:`kinetic_inputs`, ``fit_kinetic_slice``): ``"classical_slowing_down"`` (the built-in model: the
+#: beams deposited and slowed down classically by the sources module, no orbit or transport effects) or
+#: ``"transport_code"`` (a stored transport-code run, only when named; never chosen automatically).
+FAST_ION_SOURCES = ("classical_slowing_down", "transport_code")
 #: The parts :func:`kinetic_inputs` returns, in order.
 KINETIC_PARTS = ("measurements", "mse_er_correction", "profiles", "kinetics", "beams", "transport_code",
                  "equilibrium", "orientation")
@@ -547,7 +550,7 @@ def _ip_sign(st):
 
 
 def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=None, transport_code=None,
-                   equilibrium=None, f0=None, fast_ion_source="beam_model"):
+                   equilibrium=None, f0=None, fast_ion_source="classical_slowing_down"):
     '''Everything a kinetic reconstruction of one slice takes from the discharge file, in one call: each part is
     built only when its options are given, and ``parts`` records for every part of :data:`KINETIC_PARTS` whether it
     is present and why not.  A part that is asked for and cannot be built raises (nothing is skipped silently).
@@ -575,18 +578,19 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     ``zeff_rule`` with the rule's ``thresholds``, which have no default, ``z_imp``, ``ti_coverage``, ``n_fast``, ...)
     @param beams Options of :func:`.profiles.neutral_beams` (``time_window``, ``geometry``, ``min_power_w``, ...);
     the current direction is the measured Ip's
-    @param transport_code ``{"source", "rho", "max_gap_s"}`` and optional ``"ec_supplied_separately"``
-    (:func:`transport_code_sources` on the file's stored transport-code run; ``"rho"`` a grid or ``"stored"``;
-    refused when it does not cover ``t``, except with ``fast_ion_source="transport_code_where_covered"``)
-    @param fast_ion_source Which source of the fast-ion pressure and the driven current the slice uses
-    (:data:`FAST_ION_SOURCES`): ``"beam_model"`` (default): the beams through the sources module's beam model (built
-    by the caller from the ``beams`` part); a transport-code part, when asked for, is built and kept for comparison
-    only.  ``"transport_code"``: the stored transport-code run (``transport_code`` options required; refused when it
-    does not cover ``t``).  ``"transport_code_where_covered"``: the transport-code run where it covers ``t``, the beam
-    model otherwise (then the ``beams`` options are required).  Recorded in ``"fast_ion_source"`` with whether the
-    file holds a transport-code run and whether it covers the slice; ``"sources"`` is the transport-code
-    ``SourceProfiles`` when that route is used, else None.  The fast-ion density of quasineutrality is not changed
-    by this choice (the transport-code points fetched do not include it).
+    @param transport_code ``{"source", "rho", "max_offset_s", "driven_current", "max_psi_n_diff"}`` and optional
+    ``"psi_n_of_rho"`` (:func:`transport_code_sources` on the file's stored transport-code run of the tree
+    ``"source"``; ``"rho"`` a grid or ``"stored"``; the measured Ip and B_T signs from the measurements; the anchor's
+    psi_N(rho) of the coordinate check from the ``equilibrium`` part's geometry unless ``"psi_n_of_rho"`` is given;
+    refused when the run does not cover ``t``)
+    @param fast_ion_source Which source of the fast ions -- pressure, density and driven current together -- the
+    slice uses (:data:`FAST_ION_SOURCES`): ``"classical_slowing_down"`` (default): the beams through the sources
+    module's beam model (built by the caller from the ``beams`` part); a transport-code part, when asked for, is
+    built and kept for comparison only.  ``"transport_code"``: the stored transport-code run (``transport_code``
+    options required; refused when it does not cover ``t``); the ``kinetics`` part then takes its fast-ion density
+    (``NBI:ENBEAM``, :func:`transport_code_fast_ion_density`; an ``n_fast`` in the assemble options is refused).
+    Recorded in ``"fast_ion_source"`` with whether the file holds a transport-code run; ``"sources"`` is the
+    transport-code ``SourceProfiles`` when that route is used, else None.
     @param equilibrium ``{"gfile": path, "cocos": index}``: the EFIT run's g-file of the slice written there
     (:func:`.equilibrium.write_gfile`, needs ``fetch_discharge(..., equilibrium=True)``), read back with TokaMaker's
     reader with the stated COCOS index of the run's g-files (``"cocos"``, required) and optional ``"geometry"``
@@ -598,7 +602,7 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     @param f0 Signed ``F0`` [T m] when the file has no ``BCENTR`` / ``RZERO``
     @result ``{"measurements": MeasurementSet, "slice_tables", "mse_er_correction", "profiles": {"x", "coordinate",
     "values": {node: SI array}, "units": {node: record}}, "kinetics": KineticInputs, "beams": [NeutralBeam],
-    "beam_record", "transport_code": SourceProfiles, "equilibrium": record with "boundary", "orientation":
+    "beam_record", "transport_code": SourceProfiles, "transport_code_record", "equilibrium": record with "boundary", "orientation":
     {"ip_sign", "bt_sign"}, "F0", "fast_ion_source": record, "sources": SourceProfiles or None, "parts": {part:
     {"present", "reason"}}}``; the profile values are in m^-3, eV and
     rad/s.  With ``kinetics``, ``sources`` (``transport_code``, or the beams through the sources module), the
@@ -609,9 +613,9 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     out = {"parts": {}}
     if fast_ion_source not in FAST_ION_SOURCES:
         raise ValueError(f"fast_ion_source must be one of {FAST_ION_SOURCES}, not {fast_ion_source!r}")
-    if fast_ion_source != "beam_model" and transport_code is None:
-        raise ValueError(f"fast_ion_source={fast_ion_source!r} needs the transport_code options "
-                         "({'source', 'rho', 'max_gap_s'})")
+    if fast_ion_source == "transport_code" and transport_code is None:
+        raise ValueError("fast_ion_source='transport_code' needs the transport_code options ({'source', 'rho', "
+                         "'max_offset_s', 'driven_current', 'max_psi_n_diff'})")
 
     def absent(part, reason):
         out[part] = None
@@ -669,6 +673,40 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     else:
         absent("orientation", "no valid Ip sample or no F0 (BCENTR x RZERO not in the file and no f0 given)")
         out["F0"] = None
+    tc_trees = sorted((data.get("transport_code") or {}).keys())
+    route = {"requested": fast_ion_source, "transport_code_in_file": tc_trees}
+    out["transport_code_record"] = None
+    if transport_code is None:
+        absent("transport_code", "not requested")
+        route.update(used="classical_slowing_down",
+                     reason="no transport-code run in the file" if not tc_trees else
+                     "a transport-code run is in the file; not requested")
+    else:
+        tc = dict(transport_code)
+        if out["parts"]["orientation"]["present"] is False:
+            raise ValueError("transport_code: the measured Ip and B_T signs are needed (orientation part absent)")
+        pr_of = tc.pop("psi_n_of_rho", None)
+        if pr_of is None:
+            if geo is None:
+                raise ValueError("transport_code: give psi_n_of_rho, or the equilibrium part for its geometry (the "
+                                 "anchor's psi_N(rho) of the coordinate check)")
+            pr_of = geo.psi_n_of_rho
+        o = out["orientation"]
+        sp, trec = transport_code_sources(sf.node_records(data), tc.pop("source"), t, rho=tc.pop("rho"),
+                                          max_offset_s=tc.pop("max_offset_s"),
+                                          driven_current=tc.pop("driven_current"), ip_sign=float(o["ip_sign"]),
+                                          bt_sign=float(o["bt_sign"]), psi_n_of_rho=pr_of,
+                                          max_psi_n_diff=tc.pop("max_psi_n_diff"), **tc)
+        present("transport_code", sp, trec["time"]["rule"])
+        out["transport_code_record"] = trec
+        if fast_ion_source == "classical_slowing_down":
+            route.update(used="classical_slowing_down",
+                         reason="a transport-code run covers the slice and was not used (fast_ion_source="
+                                "'classical_slowing_down'); its sources are in the 'transport_code' part for comparison")
+        else:
+            route.update(used="transport_code",
+                         reason=f"transport-code run {trec['tree']} at the stored time {trec['time']['stored_time_s']:g}"
+                                f" s ({trec['time']['rule']}; rho: {trec['rho']['rho']})")
     if profiles is None:
         absent("profiles", "not requested")
         absent("kinetics", "not requested")
@@ -722,6 +760,17 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
                     "provenance": f"profile fit ZDENSFIT of {prof['source']}"}}
             v = prof["values"]
             a.setdefault("source", f"profile fits of {prof['source']} at {t} s")
+            if route["used"] == "transport_code":
+                if "n_fast" in a or "n_fast_source" in a:
+                    raise ValueError("fast_ion_source='transport_code': the fast-ion density is the run's NBI:ENBEAM; "
+                                     "give no n_fast in the assemble options")
+                tabs = (dict(psi_n_table=geo.psi_rho_tables()[0], rho_table=geo.psi_rho_tables()[1])
+                        if coord == "psi_n" and geo is not None else {})
+                if coord == "psi_n" and geo is None:
+                    raise ValueError("fast_ion_source='transport_code' with psi_N profiles: the equilibrium part is "
+                                     "needed to place the run's fast-ion density by rho")
+                a["n_fast"], a["n_fast_source"] = transport_code_fast_ion_density(
+                    out["transport_code_record"], prof["x"], coordinate=coord, **tabs)
             present("kinetics", assemble_kinetic_inputs(prof["x"], v["EDENSFIT"], v["ETEMPFIT"], v["ITEMPFIT"],
                                                         coordinate=coord, **a))
     if beams is None:
@@ -733,36 +782,6 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
         b, brec = pr.neutral_beams(data, t, ip_sign=sign, **beams)
         out["beam_record"] = brec
         present("beams", b, f"{len(b)} beam(s) injecting")
-    tc_trees = sorted((data.get("transport_code") or {}).keys())
-    route = {"requested": fast_ion_source, "transport_code_in_file": tc_trees}
-    if transport_code is None:
-        absent("transport_code", "not requested")
-        route.update(used="beam_model", transport_code_covers=None,
-                     reason="no transport-code run in the file" if not tc_trees else
-                     "a transport-code run is in the file; not requested (coverage not checked)")
-    else:
-        tc = dict(transport_code)
-        try:
-            sp, cov = transport_code_sources(sf.node_records(data), tc.pop("source"), t, tc.pop("rho"),
-                                             tc.pop("max_gap_s"), **tc)
-        except TransportCodeNotCovered as exc:
-            if fast_ion_source != "transport_code_where_covered":
-                raise
-            absent("transport_code", str(exc))
-            route.update(used="beam_model", transport_code_covers=False,
-                         reason=f"transport-code run does not cover the slice ({exc}): beam model")
-        else:
-            present("transport_code", sp, cov["rule"])
-            if fast_ion_source == "beam_model":
-                route.update(used="beam_model", transport_code_covers=True,
-                             reason="a transport-code run covers the slice and was not used (fast_ion_source="
-                                    "'beam_model'); its sources are in the 'transport_code' part for comparison")
-            else:
-                route.update(used="transport_code", transport_code_covers=True,
-                             reason=f"transport-code run ({cov['rule']}; rho: {cov['rho']['rho']})")
-    if route["used"] == "beam_model" and fast_ion_source != "beam_model" and beams is None:
-        raise ValueError("fast_ion_source='transport_code_where_covered': the run does not cover the slice and the "
-                         "beam-model fallback needs the beams options")
     out["fast_ion_source"] = route
     out["sources"] = out["transport_code"] if route["used"] == "transport_code" else None
     return out
@@ -1157,25 +1176,13 @@ def to_constraints(slice_tables, coil_index=None, *, probe_n_avg=None, point_pro
 
 
 # =====================================================================================================
-# Stored transport-code run -> current-model sources
+# Stored time grids: the stored time, or linear between two stored times (profile fits, IDA-lite files)
 # =====================================================================================================
-#: Units accepted per stored point (factor to Pa, A/m^2, m; an energy density J/m^3 is a pressure in Pa exactly);
-#: anything else, or no units, is refused.
-TC_DATA_UNITS = {
-    "EQU:PRESS_BEAM": {"pa": 1.0, "n/m^2": 1.0, "n/m**2": 1.0, "j/m^3": 1.0, "j/m**3": 1.0, "kpa": 1e3},
-    "HCD:J_CD": {"a/m^2": 1.0, "a/m**2": 1.0, "a/cm^2": 1e4, "a/cm**2": 1e4, "ma/m^2": 1e6, "ma/m**2": 1e6},
-    "NBI:J_NBCD": {"a/m^2": 1.0, "a/m**2": 1.0, "a/cm^2": 1e4, "a/cm**2": 1e4, "ma/m^2": 1e6, "ma/m**2": 1e6},
-    "EQU:RMAJ0": {"m": 1.0, "cm": 1e-2},
-}
-
-
-class TransportCodeNotCovered(ValueError):
-    '''The stored transport-code run does not cover the slice time (:func:`transport_code_values`).'''
-
-
-def transport_code_coverage(times, t, max_gap_s):
-    '''Whether a stored transport-code time grid ``times`` [s] covers the slice time ``t`` [s]: a stored time, or the
-    two stored times around ``t`` at most ``max_gap_s`` apart (linear in time between them).  No extrapolation.'''
+def linear_time_coverage(times, t, max_gap_s):
+    '''Whether a stored time grid ``times`` [s] covers the slice time ``t`` [s]: a stored time, or the two stored
+    times around ``t`` at most ``max_gap_s`` apart (linear in time between them).  No extrapolation.  The rule of the
+    profile fits and of an IDA-lite file read with ``max_gap_s``; the transport-code run has its own rule
+    (:func:`transport_code_time`).'''
     times = np.asarray(times, float)
     if t < times[0] - 1e-9 or t > times[-1] + 1e-9:
         return {"covered": False, "reason": f"t outside {times[0]:.4f}-{times[-1]:.4f} s"}
@@ -1190,97 +1197,313 @@ def transport_code_coverage(times, t, max_gap_s):
             "rule": f"linear between stored times at most {max_gap_s:g} s apart"}
 
 
-def transport_code_values(pulled, tree, t, max_gap_s, points=("EQU:PRESS_BEAM", "HCD:J_CD", "EQU:RMAJ0")):
-    '''Values of stored transport-code points at ``t`` [s] from a :func:`load_pull` dict, in Pa, A/m^2 and m.
+# =====================================================================================================
+# Stored transport-code run -> current-model sources
+# =====================================================================================================
+#: Units accepted per stored point (factor to Pa, m^-3, A/m^2, Wb/rad, m, W, A; an energy density J/m^3 is a
+#: pressure in Pa exactly; the signs are pure numbers, stored without units); anything else, or no units where
+#: units are listed, is refused.
+_PER_M3 = {"/m^3": 1.0, "/m**3": 1.0, "m^-3": 1.0, "m**-3": 1.0, "1/m^3": 1.0, "#/m^3": 1.0, "/cm^3": 1e6,
+           "cm^-3": 1e6}
+_A_PER_M2 = {"a/m^2": 1.0, "a/m**2": 1.0, "a/cm^2": 1e4, "a/cm**2": 1e4, "ma/m^2": 1e6, "ma/m**2": 1e6}
+TC_DATA_UNITS = {
+    "EQU:PRESS_BEAM": {"pa": 1.0, "n/m^2": 1.0, "n/m**2": 1.0, "j/m^3": 1.0, "j/m**3": 1.0, "kpa": 1e3},
+    "NBI:ENBEAM": _PER_M3,
+    "EQU:ENN_D": _PER_M3,
+    "HCD:J_CD": _A_PER_M2,
+    "NBI:J_NBCD": _A_PER_M2,
+    "EQU:POL_FLUX": {"v-s/radian": 1.0, "v-s/rad": 1.0, "wb/rad": 1.0, "wb/radian": 1.0, "v*s/rad": 1.0},
+    "EQU:RMAJ0": {"m": 1.0, "cm": 1e-2},
+    "EQU:IPSIGN": {"": 1.0},
+    "EQU:BTSIGN": {"": 1.0},
+    "NBI:PINJ": {"w": 1.0, "mw": 1e6},
+    "NBI:PNB_INJ": {"w": 1.0, "mw": 1e6},
+    "NBI:PNB_ABS": {"w": 1.0, "mw": 1e6},
+    "HCD:PFLOSS": {"w": 1.0, "mw": 1e6},
+    "NBI:I_NBCD": {"a": 1.0, "ka": 1e3, "ma": 1e6},
+    "HCD:I_EC": {"a": 1.0, "ka": 1e3, "ma": 1e6},
+}
+#: The driven-current points a transport-code route can take (``transport_code_sources(driven_current=...)``): the
+#: beam-driven current only (``NBI:J_NBCD``) or the total driven current (``HCD:J_CD``, which adds the
+#: electron-cyclotron current).
+TRANSPORT_DRIVEN_CURRENTS = ("NBI:J_NBCD", "HCD:J_CD")
+#: Points recorded at the chosen time (not used by the sources): powers, the driven currents and the EC current.
+_TC_RECORD_POINTS = ("NBI:PINJ", "NBI:PNB_INJ", "NBI:PNB_ABS", "HCD:PFLOSS", "NBI:I_NBCD", "HCD:I_EC")
+#: The run's own text nodes, recorded as stored.
+_TC_RUN_TEXT = ("TREE", "EFITID", "RUN_DATE", "TREE_VERSION")
+
+
+class TransportCodeNotCovered(ValueError):
+    '''The stored transport-code run has no good stored time within the allowed offset of the slice time
+    (:func:`transport_code_time`).'''
+
+
+class TransportCodeRefused(ValueError):
+    '''The stored transport-code run cannot be used for the slice as stored: units, time unit, radial grid, a
+    negative pressure or density, the run's current or field direction against the measured one, or its psi_N(rho)
+    against the anchor's (:func:`transport_code_sources`).  Nothing is clipped, padded or rescaled.'''
+
+
+def _tc_node(pulled, tree, name, run=False):
+    return pulled.get((tree, f"\\{tree}::TOP:{name}" if run else f"\\{tree}::TOP.{name}"))
+
+
+def transport_code_time(pulled, tree, t, max_offset_s, times=None):
+    '''The stored time of a transport-code run a slice at ``t`` [s] uses: the nearest good stored time with
+    ``|t_stored - t| <= max_offset_s`` [s] (a tie goes to the earlier time), else :class:`TransportCodeNotCovered`.
+    No interpolation in time, no extrapolation.
+
+    A stored time is good when it is one of the run's ``GOOD_TIMES`` and the run's ``SUCCESS`` flag at that time of
+    its ``TIME`` grid is 1 (both run nodes required, :data:`.fetch.TRANSPORT_CODE_RUN_NODES`, with a time unit of
+    :data:`.shot_file.TIME_UNITS`).  ``times``: the stored profiles' own time grid [s] (default: ``GOOD_TIMES``);
+    a time on it is matched to ``GOOD_TIMES`` / ``TIME`` within 1e-9 s (round-off of the unit conversion).  Returns
+    the index into ``times`` and a record (stored time, offset, the good stored times on either side of ``t``, the
+    rule).'''
+    def run_times(name):
+        rec = _tc_node(pulled, tree, name, run=True)
+        if rec is None or "error" in rec or "data" not in rec:
+            raise ValueError(f"transport-code run node {name} not in the pulled data"
+                             + (f" ({rec['error']})" if rec and "error" in rec else "") + ": the time rule needs it")
+        u = str(rec.get("units", "")).strip().lower()
+        if u not in TIME_UNITS:
+            raise TransportCodeRefused(f"transport-code run node {name}: time units {rec.get('units')!r} not one of "
+                                       f"{sorted(TIME_UNITS)}: refused")
+        return np.atleast_1d(np.asarray(rec["data"], float)) * TIME_UNITS[u]
+    good, tall = run_times("GOOD_TIMES"), run_times("TIME")
+    srec = _tc_node(pulled, tree, "SUCCESS", run=True)
+    if srec is None or "error" in srec or "data" not in srec:
+        raise ValueError("transport-code run node SUCCESS not in the pulled data: the time rule needs it")
+    success = np.atleast_1d(np.asarray(srec["data"], float))
+    if success.shape != tall.shape:
+        raise TransportCodeRefused(f"transport-code run: SUCCESS {success.shape} and TIME {tall.shape} differ in "
+                                   "length: refused")
+    times = good if times is None else np.atleast_1d(np.asarray(times, float))
+    ok = np.zeros(times.size, bool)
+    for k, ts in enumerate(times):
+        j = np.flatnonzero(np.abs(tall - ts) <= 1e-9)
+        ok[k] = bool(np.any(np.abs(good - ts) <= 1e-9)) and j.size == 1 and success[j[0]] == 1
+    rule = (f"nearest good stored time (in GOOD_TIMES, SUCCESS = 1) within {max_offset_s:g} s, a tie to the earlier "
+            "time; no interpolation in time")
+    idx = np.flatnonzero(ok)
+    if idx.size == 0:
+        raise TransportCodeNotCovered(f"transport-code run {tree}: no good stored time")
+    d = np.abs(times[idx] - t)
+    best = float(d.min())
+    if best > max_offset_s + 1e-9:
+        before, after = times[idx][times[idx] < t], times[idx][times[idx] > t]
+        near = ", ".join(f"{1e3 * float(x):g} ms" for x in (before[-1:].tolist() + after[:1].tolist()))
+        raise TransportCodeNotCovered(f"transport-code run {tree} does not cover t = {t} s: no good stored time "
+                                      f"within {max_offset_s:g} s (nearest: {near or 'none'})")
+    cand = idx[np.abs(d - best) <= 1e-9]
+    k = int(cand[np.argmin(times[cand])])
+    before, after = times[idx][times[idx] < times[k]], times[idx][times[idx] > times[k]]
+    return k, {"stored_time_s": float(times[k]), "offset_s": float(times[k] - t), "rule": rule,
+               "max_offset_s": float(max_offset_s), "tie": bool(cand.size > 1),
+               "neighbors_s": [float(before[-1]) if before.size else None, float(after[0]) if after.size else None],
+               "n_good": int(idx.size)}
+
+
+def transport_code_values(pulled, tree, t, max_offset_s, points=("EQU:PRESS_BEAM", "NBI:J_NBCD", "EQU:RMAJ0")):
+    '''Values of stored transport-code points at the run's stored time for ``t`` [s] (:func:`transport_code_time`)
+    from a :func:`load_pull` dict, in Pa, m^-3, A/m^2, Wb/rad, m, W and A.
 
     Time is the node's ``dim0`` in its stored units (:data:`TIME_UNITS`) on the LAST axis of its data; the data
-    are converted from their stored units (:data:`TC_DATA_UNITS`); missing or unknown units are refused, as is a
-    missing point.  Every point must share the first point's time grid; ``max_gap_s`` [s] (no default) is the
-    largest spacing of the two stored times around ``t``.'''
+    are converted from their stored units (:data:`TC_DATA_UNITS`); missing or unknown units or time units are
+    refused (:class:`TransportCodeRefused`), a missing point raises ``ValueError``.  Every point must share the first
+    point's time grid.  ``(values, time record)``.'''
     def node(p):
-        rec = pulled.get((tree, f"\\{tree}::TOP.{p}"))
+        rec = _tc_node(pulled, tree, p)
         if rec is None or "error" in rec or "data" not in rec or "dim0" not in rec:
             raise ValueError(f"transport-code point {p} not in the pulled data"
                              + (f" ({rec['error']})" if rec and "error" in rec else ""))
         tu = str(rec.get("dim0_units", "")).strip().lower()
         if tu not in TIME_UNITS:
-            raise ValueError(f"transport-code point {p}: time units {rec.get('dim0_units')!r} not one of "
-                             f"{sorted(TIME_UNITS)}: refused")
+            raise TransportCodeRefused(f"transport-code point {p}: time units {rec.get('dim0_units')!r} not one of "
+                                       f"{sorted(TIME_UNITS)}: refused")
         du = str(rec.get("units", "")).strip().lower().replace(" ", "")
         table = TC_DATA_UNITS.get(p)
         if table is None or du not in table:
-            raise ValueError(f"transport-code point {p}: units {rec.get('units')!r} not known here: refused")
+            raise TransportCodeRefused(f"transport-code point {p}: units {rec.get('units')!r} not known here: refused")
         d, tp = np.asarray(rec["data"], float) * table[du], np.asarray(rec["dim0"], float) * TIME_UNITS[tu]
         if d.shape[-1] != tp.size:
-            raise ValueError(f"transport-code point {p}: last data axis {d.shape} does not match its time axis")
+            raise TransportCodeRefused(f"transport-code point {p}: last data axis {d.shape} does not match its time "
+                                       "axis")
         return d, tp
     d0, t0 = node(points[0])
-    cov = transport_code_coverage(t0, t, max_gap_s)
-    if not cov["covered"]:
-        raise TransportCodeNotCovered(f"transport-code run does not cover t = {t} s: {cov['reason']}")
+    k, trec = transport_code_time(pulled, tree, t, max_offset_s, times=t0)
     out = {}
     for p in points:
         d, tp = node(p)
         if tp.shape != t0.shape or not np.allclose(tp, t0, rtol=0.0, atol=1e-9):
-            raise ValueError(f"transport-code point {p} is on another time grid than {points[0]}")
-        k0, k1 = cov["bracket"]
-        w = cov["weight"]
-        out[p] = (1 - w) * d[..., k0] + w * d[..., k1]
-    return out, cov
+            raise TransportCodeRefused(f"transport-code point {p} is on another time grid than {points[0]}")
+        out[p] = d[..., k]
+    return out, trec
 
 
 def _stored_rho(pulled, tree, points):
     '''The radial grid the stored transport-code profiles carry (``dim1`` of each point), checked: present, one
-    dimension, the same on every point, strictly increasing and within [0, 1].  Returns ``(rho, record)``.'''
+    dimension, the same on every point.  Returns ``(rho, record)``.'''
     grids = []
     for p in points:
-        rec = pulled.get((tree, f"\\{tree}::TOP.{p}")) or {}
+        rec = _tc_node(pulled, tree, p) or {}
         if "dim1" not in rec:
-            raise ValueError(f"rho='stored': transport-code point {p} stores no radial dimension (dim1)")
+            raise TransportCodeRefused(f"rho='stored': transport-code point {p} stores no radial dimension (dim1)")
         grids.append((p, np.asarray(rec["dim1"], float), str(rec.get("dim1_units", ""))))
     p0, rho, label = grids[0]
     for p, g, lab in grids[1:]:
         if g.shape != rho.shape or not np.array_equal(g, rho) or lab != label:
-            raise ValueError(f"rho='stored': {p} and {p0} are stored on different radial grids")
-    if rho.ndim != 1 or rho.size < 2 or not np.all(np.isfinite(rho)) or np.any(np.diff(rho) <= 0) \
-            or rho[0] < 0.0 or rho[-1] > 1.0:
-        raise ValueError("rho='stored': the stored radial grid is not a strictly increasing grid within [0, 1]")
+            raise TransportCodeRefused(f"rho='stored': {p} and {p0} are stored on different radial grids")
     return rho, {"rho": "stored", "points": [g[0] for g in grids], "label": label, "n": int(rho.size),
-                 "range": [float(rho[0]), float(rho[-1])],
+                 "range": [float(rho[0]), float(rho[-1])] if rho.size else None,
                  "taken_as": "rho_tor_norm (the caller's statement by rho='stored'; the file's label does not say)"}
 
 
-def transport_code_sources(pulled, tree, t, rho, max_gap_s, ec_supplied_separately=False):
-    '''``kinetic.current_model.SourceProfiles`` from a stored transport-code run at ``t`` [s] on ``rho``.
+def _check_rho_grid(rho):
+    '''The transport-code profiles' radial grid must run strictly increasing from exactly 0 to exactly 1: it is not
+    padded, extrapolated or rescaled.'''
+    if rho.ndim != 1 or rho.size < 2 or not np.all(np.isfinite(rho)) or np.any(np.diff(rho) <= 0) \
+            or rho[0] != 0.0 or rho[-1] != 1.0:
+        raise TransportCodeRefused("the transport-code profiles' radial grid is not strictly increasing from exactly "
+                                   "0 to exactly 1: refused (no padding, extrapolation or rescaling)")
 
-    ``rho``: the rho_tor,norm grid of the stored profiles (the caller's statement; its length must match), or
-    ``"stored"``: the radial grid the stored profiles carry (their ``dim1``, the same on the pressure and the current
-    point, strictly increasing within [0, 1]), taken as rho_tor,norm by the caller's statement; recorded in the
-    returned coverage record (``cov["rho"]``).
-    Fast-ion pressure ``EQU:PRESS_BEAM`` and the driven current ``HCD:J_CD`` (total), or ``NBI:J_NBCD`` (beam only)
-    when an electron-cyclotron current is supplied to the fit separately (the caller's statement, not checked);
-    ``EQU:RMAJ0`` is the reference radius.  The stored driven current is taken in the form ``<J_phi R0/R>``: the
-    caller confirms that the stored run uses it (not checked here).  A negative pressure is refused.  The profiles
-    stay on the transport code's own rho_tor,norm and are placed by the fit's rho_tor,norm in every pass.'''
+
+def _sign_of(v, name):
+    s = float(np.ravel(v)[0])
+    if s not in (1.0, -1.0):
+        raise TransportCodeRefused(f"transport-code run: {name} = {s:g} at the stored time, not +1 or -1: refused")
+    return s
+
+
+def transport_code_sources(pulled, tree, t, *, rho, max_offset_s, driven_current, ip_sign, bt_sign, psi_n_of_rho,
+                           max_psi_n_diff):
+    '''``kinetic.current_model.SourceProfiles`` and the fast-ion density from a stored transport-code run
+    (autoONETWO) at its stored time for ``t`` [s] (:func:`transport_code_time`: the nearest good stored time within
+    ``max_offset_s``, never interpolated).
+
+    What is taken: the fast-ion pressure ``EQU:PRESS_BEAM`` (the isotropic equivalent), the fast-ion density
+    ``NBI:ENBEAM`` and the driven current ``driven_current`` (:data:`TRANSPORT_DRIVEN_CURRENTS`: ``NBI:J_NBCD``, the
+    beam-driven current, or ``HCD:J_CD``, the total), with ``EQU:RMAJ0`` as its reference radius.  The run stores its
+    currents in the lab frame (signed as the toroidal direction, its own ``EQU:IPSIGN`` the sign of its plasma
+    current) in the form ``<J_phi R0/R>`` (``I = int J dV / (2 pi R0)``); ``SourceProfiles`` takes the driven current
+    signed relative to Ip, so the stored values are multiplied by the run's ``EQU:IPSIGN`` at the stored time.  The
+    toroidal field's direction does not enter this conversion.
+
+    Refused (:class:`TransportCodeRefused`): units or time units not known; a radial grid that does not run strictly
+    increasing from exactly 0 to exactly 1 (``rho``: ``"stored"``, the profiles' own ``dim1``, taken as
+    rho_tor_norm by this statement, or the caller's rho_tor_norm grid); a negative pressure or density (no
+    clipping); the run's ``EQU:IPSIGN`` or ``EQU:BTSIGN`` at the stored time other than the measured ``ip_sign`` /
+    ``bt_sign`` (an orientation mismatch); the run's psi_N(rho) (``EQU:POL_FLUX`` normalized by its values at rho 0
+    and 1) farther than ``max_psi_n_diff`` anywhere on the grid from the anchor's ``psi_n_of_rho(rho)`` (a
+    coordinate mismatch), or not strictly increasing.  A missing point raises ``ValueError``; no good stored time
+    within ``max_offset_s`` raises :class:`TransportCodeNotCovered`.
+
+    The profiles stay on the transport code's own rho_tor,norm and are placed by the fit's rho_tor,norm in every
+    pass.  ``(SourceProfiles, record)``; the record holds the stored time, the points with their units and
+    conversions, the sign conversion, the coordinate check, the run's own label nodes, the recorded powers and
+    currents, and ``"n_fast"`` (``{"rho", "values"}``, m^-3, the fast-ion density on the stored grid, for
+    :func:`transport_code_fast_ion_density`).'''
     from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import SourceProfiles
-    cd = "NBI:J_NBCD" if ec_supplied_separately else "HCD:J_CD"
-    v, cov = transport_code_values(pulled, tree, t, max_gap_s, points=("EQU:PRESS_BEAM", cd, "EQU:RMAJ0"))
-    pb = np.asarray(v["EQU:PRESS_BEAM"], float)
+    if driven_current not in TRANSPORT_DRIVEN_CURRENTS:
+        raise ValueError(f"driven_current must be one of {TRANSPORT_DRIVEN_CURRENTS}, not {driven_current!r}")
+    prof = ("EQU:PRESS_BEAM", "NBI:ENBEAM", driven_current, "EQU:POL_FLUX")
+    v, trec = transport_code_values(pulled, tree, t, max_offset_s,
+                                    points=prof + ("EQU:RMAJ0", "EQU:IPSIGN", "EQU:BTSIGN"))
     if isinstance(rho, str):
         if rho != "stored":
             raise ValueError(f"rho must be a grid or 'stored', not {rho!r}")
-        rho, rrec = _stored_rho(pulled, tree, ("EQU:PRESS_BEAM", cd))
+        rho, rrec = _stored_rho(pulled, tree, prof)
     else:
         rrec = {"rho": "caller's grid", "taken_as": "rho_tor_norm (the caller's statement)"}
-    cov = dict(cov, rho=rrec)
     rho = np.asarray(rho, float)
-    if pb.shape != rho.shape or np.asarray(v[cd]).shape != rho.shape:
-        raise ValueError(f"rho has {rho.size} points; the stored profiles have {pb.size}")
-    if np.any(pb < 0):
-        raise ValueError("EQU:PRESS_BEAM < 0: refused (no clipping)")
-    sp = SourceProfiles(rho, p_fast=pb, jtor_r0_cd=np.asarray(v[cd], float),
-                        r0_cd=float(np.asarray(v["EQU:RMAJ0"]).ravel()[0]), coordinate="rho_tor_norm",
-                        convention={"jtor_r0_cd": f"stored transport-code {cd}, taken as <J_phi R0/R>",
+    _check_rho_grid(rho)
+    for p in prof:
+        if np.asarray(v[p]).shape != rho.shape:
+            raise TransportCodeRefused(f"rho has {rho.size} points; the stored profile {p} has "
+                                       f"{np.asarray(v[p]).size}")
+    pb, nb = np.asarray(v["EQU:PRESS_BEAM"], float), np.asarray(v["NBI:ENBEAM"], float)
+    for name, a in (("EQU:PRESS_BEAM", pb), ("NBI:ENBEAM", nb)):
+        if not np.all(np.isfinite(a)) or np.any(a < 0):
+            raise TransportCodeRefused(f"{name} < 0 or not finite at the stored time: refused (no clipping)")
+    run_ip, run_bt = _sign_of(v["EQU:IPSIGN"], "EQU:IPSIGN"), _sign_of(v["EQU:BTSIGN"], "EQU:BTSIGN")
+    if ip_sign not in (1.0, -1.0) or bt_sign not in (1.0, -1.0):
+        raise ValueError("ip_sign and bt_sign: the measured signs, +1 or -1")
+    if run_ip != float(ip_sign) or run_bt != float(bt_sign):
+        raise TransportCodeRefused(
+            f"transport-code run {tree}: its plasma current / toroidal field signs at the stored time "
+            f"(EQU:IPSIGN {run_ip:+g}, EQU:BTSIGN {run_bt:+g}) differ from the measured ones (Ip {float(ip_sign):+g}, "
+            f"B_T {float(bt_sign):+g}): an orientation mismatch; refused")
+    pf = np.asarray(v["EQU:POL_FLUX"], float)
+    if not np.all(np.isfinite(pf)) or pf[-1] == pf[0]:
+        raise TransportCodeRefused("EQU:POL_FLUX at the stored time is not finite or equal at rho 0 and 1: refused")
+    psin_run = (pf - pf[0]) / (pf[-1] - pf[0])
+    if np.any(np.diff(psin_run) <= 0):
+        raise TransportCodeRefused("the run's psi_N(rho) from EQU:POL_FLUX is not strictly increasing: refused")
+    psin_anchor = np.asarray(psi_n_of_rho(rho), float)
+    diff = psin_run - psin_anchor
+    j = int(np.argmax(np.abs(diff)))
+    crec = {"max_abs_diff": float(abs(diff[j])), "at_rho": float(rho[j]), "bound": float(max_psi_n_diff),
+            "rule": "the run's psi_N(rho) (EQU:POL_FLUX normalized by its values at rho 0 and 1) against the "
+                    "anchor's psi_N at the same rho, largest difference over the grid"}
+    if not abs(diff[j]) <= max_psi_n_diff:
+        raise TransportCodeRefused(f"transport-code run {tree}: its psi_N(rho) differs from the anchor's by "
+                                   f"{abs(diff[j]):.4f} at rho {rho[j]:.3f} > {max_psi_n_diff:g}: a coordinate mismatch; "
+                                   "refused")
+    jl = np.asarray(v[driven_current], float)
+    if not np.all(np.isfinite(jl)):
+        raise TransportCodeRefused(f"{driven_current} not finite at the stored time: refused")
+    r0 = float(np.ravel(v["EQU:RMAJ0"])[0])
+    st = trec["stored_time_s"]
+    sp = SourceProfiles(rho, p_fast=pb, jtor_r0_cd=run_ip * jl, r0_cd=r0, coordinate="rho_tor_norm",
+                        convention={"jtor_r0_cd": f"stored transport-code {driven_current} (lab frame) x EQU:IPSIGN "
+                                                  f"({run_ip:+g}): signed relative to Ip, taken as <J_phi R0/R>",
                                     "p_fast": "stored transport-code EQU:PRESS_BEAM (isotropic equivalent)"},
-                        source=f"stored transport-code run at {t} s ({cov['rule']})")
-    return sp, cov
+                        source=f"stored transport-code run {tree} at the stored time {st:g} s for t = {t} s")
+    extra, missing = {}, []
+    for p in _TC_RECORD_POINTS:
+        try:
+            ev, _ = transport_code_values(pulled, tree, t, max_offset_s, points=(p,))
+            extra[p] = float(np.ravel(ev[p])[0])
+        except ValueError as e:
+            missing.append(f"{p}: {e}")
+    run = {}
+    for n in _TC_RUN_TEXT:
+        r = _tc_node(pulled, tree, n, run=True)
+        run[n] = None if r is None or "error" in r or "data" not in r else str(np.asarray(r["data"]).tolist())
+    units = {p: str((_tc_node(pulled, tree, p) or {}).get("units", "")) for p in prof + ("EQU:RMAJ0",)}
+    rec = dict(tree=tree, time=trec, rho=rrec, run=run, units=units,
+               points={"p_fast": "EQU:PRESS_BEAM", "n_fast": "NBI:ENBEAM", "driven_current": driven_current,
+                       "r0": "EQU:RMAJ0", "coordinate_check": "EQU:POL_FLUX"},
+               driven_current=f"{driven_current} x IPSIGN, taken as <J_phi R0/R>", n_fast_point="NBI:ENBEAM",
+               signs={"run_ipsign": run_ip, "run_btsign": run_bt, "measured_ip": float(ip_sign),
+                      "measured_bt": float(bt_sign), "conversion": "driven current x run's EQU:IPSIGN (lab frame -> "
+                                                                   "relative to Ip); B_T does not enter"},
+               r0_m=r0, coordinate_check=crec, recorded=extra, recorded_missing=missing,
+               ec_current_not_taken=(None if "HCD:I_EC" not in extra else
+                                     {"I_EC_A": extra["HCD:I_EC"], "nonzero": extra["HCD:I_EC"] != 0.0,
+                                      "taken": driven_current == "HCD:J_CD"}),
+               n_fast={"rho": rho.copy(), "values": nb.copy(), "units": "m^-3"})
+    return sp, rec
+
+
+def transport_code_fast_ion_density(record, x, *, coordinate, psi_n_table=None, rho_table=None):
+    '''The transport-code run's fast-ion density (``record["n_fast"]`` of :func:`transport_code_sources`) on the
+    kinetic inputs' grid ``x``, as ``TokaMaker.sources.fast_ion_density`` places the beam model's: ``coordinate``
+    ``"rho_tor_norm"`` (``x`` is rho) or ``"psi_n"`` with the caller's equilibrium tables; linear in rho; refused
+    outside the stored grid (no extrapolation).  ``(n_fast, source string)``.'''
+    from OpenFUSIONToolkit.TokaMaker.sources.conventions import psi_n_to_rho
+    x = np.asarray(x, float)
+    if coordinate == "rho_tor_norm":
+        r = x
+    elif coordinate == "psi_n":
+        if psi_n_table is None or rho_table is None:
+            raise ValueError("coordinate='psi_n' needs psi_n_table and rho_table from the caller's equilibrium")
+        r = psi_n_to_rho(x, psi_n_table, rho_table)
+    else:
+        raise ValueError(f"coordinate must be 'rho_tor_norm' or 'psi_n' (got {coordinate!r})")
+    grid, vals = np.asarray(record["n_fast"]["rho"], float), np.asarray(record["n_fast"]["values"], float)
+    if not np.all(np.isfinite(r)) or r.min() < grid[0] - 1e-12 or r.max() > grid[-1] + 1e-12:
+        raise ValueError(f"the grid reaches rho outside the transport-code grid [{grid[0]:g}, {grid[-1]:g}]: not "
+                         "extrapolated")
+    st = record["time"]["stored_time_s"]
+    return (np.interp(np.clip(r, grid[0], grid[-1]), grid, vals),
+            f"transport-code run {record['tree']} NBI:ENBEAM at the stored time {st:g} s (linear in rho)")

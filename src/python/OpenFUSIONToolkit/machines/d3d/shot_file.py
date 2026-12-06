@@ -23,6 +23,7 @@ Layout (every group and dataset name below is fixed; ``<tree>`` is the tree name
 | ``/profile_fit_points/<tree>/<NODE>/<PART>`` | the input points of a profile fit (``RAWDATA``, ``ERROR``, ``CHORD``; opt-in, with the profile fits) |
 | ``/beams/<tree>/<BEAM>/<FIELD>`` | neutral-beam power, voltage and gas (opt-in) |
 | ``/transport_code/<tree>/<POINT>`` | stored transport-code points (opt-in) |
+| ``/transport_code/<tree>/run/<NODE>`` | the transport-code run's own nodes: times, success flags, good times, label (opt-in, with the points) |
 | ``/extra/<tree>/<nNNN>`` | further nodes the user named (opt-in) |
 
 A node is a group with datasets ``data`` and, when the server gave them, ``dim0`` and ``dim1``, and the attributes

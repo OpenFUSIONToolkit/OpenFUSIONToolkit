@@ -27,7 +27,8 @@ order of use:
   measurement set (:func:`to_measurement_set`, a ``kinetic.interfaces.MeasurementSet``) or to the solver's
   reconstruction constraints (:func:`to_constraints`), with the coil currents checked against the solver mesh's
   coil turns (:func:`coil_turns_check`); a stored transport-code run to the driven-current and fast-ion pressure
-  profiles of the current model (:func:`transport_code_sources`); :func:`kinetic_inputs`, every input of a kinetic
+  profiles of the current model and its fast-ion density (:func:`transport_code_sources`, at the nearest good stored
+  time, :func:`transport_code_time`); :func:`kinetic_inputs`, every input of a kinetic
   fit of one slice in one call;
 * :mod:`.profiles` -- profile fits in SI units (:func:`profiles_at`) or from an IDA-lite profile file
   (:func:`ida_lite_profiles`, the preferred input; its effective charge, raw points, E_r and midplane radius to the
@@ -91,14 +92,15 @@ from .device import E_COILS, F_COILS, Device, device_from_mhdin, device_from_oma
 from .equilibrium import gfile_arrays, write_gfile
 from .fetch import (BEAM_FIELDS, BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODES, PROFILE_FIT_POINT_FITS,
                     PROFILE_FIT_POINT_PARTS, THOMSON_QUANTITIES,
-                    TRANSPORT_CODE_POINTS,
+                    TRANSPORT_CODE_POINTS, TRANSPORT_CODE_RUN_NODES,
                     Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
                     request_nodes, run_command, run_fetch)
 from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_SIGMA_SOURCES, KINETIC_PARTS,
-                         PROFILE_FALLBACKS, TransportCodeNotCovered, coil_turns_check, discharge_orientation,
-                         efit_averaging_window,
-                         kinetic_inputs, slice_tables, to_constraints, to_measurement_set, transport_code_coverage,
-                         transport_code_sources, transport_code_values)
+                         PROFILE_FALLBACKS, TRANSPORT_DRIVEN_CURRENTS, TransportCodeNotCovered, TransportCodeRefused,
+                         coil_turns_check, discharge_orientation, efit_averaging_window, kinetic_inputs,
+                         linear_time_coverage, slice_tables, to_constraints, to_measurement_set,
+                         transport_code_fast_ion_density, transport_code_sources, transport_code_time,
+                         transport_code_values)
 from .kinetic_defaults import KINETIC_DEFAULTS, KINETIC_DEFAULTS_VERSION
 from .kinetic_fit import (EFIT_EXECUTABLE_DEFAULT, EFIT_GRID_DEFAULT, EFIT_SETUP_DEFAULT, MSE_CERTREE_DEFAULT,
                           MSE_USECER_DEFAULT, PROFILE_SOURCES, KFILE_KINDS, KfileGenerationError, KineticCase, KineticFitRefused, KineticInputMissing,
@@ -123,7 +125,7 @@ __all__ = [
     "compose_copy", "run_fetch", "run_command", "load_pull", "OPEN_A_CONNECTION", "PROFILE_FIT_NODES", "BEAM_NAMES",
     "PROFILE_FIT_POINT_FITS", "PROFILE_FIT_POINT_PARTS",
     "BEAM_FIELDS",
-    "THOMSON_QUANTITIES", "TRANSPORT_CODE_POINTS",
+    "THOMSON_QUANTITIES", "TRANSPORT_CODE_POINTS", "TRANSPORT_CODE_RUN_NODES",
     # discharge file
     "ITEMS", "STATUSES", "read_shot_file", "describe_shot_file", "store_device", "store_device_file", "load_device",
     "add_kfile", "node_records", "time_coverage", "KFILE_ITEMS", "kfile_mse_usecer",
@@ -132,9 +134,10 @@ __all__ = [
     "kfile_tables", "efit_array_tables",
     # fit inputs
     "FIT_KINDS", "IP_SIGMA_SOURCES", "COIL_TURN_CONVERSIONS", "coil_turns_check", "slice_tables", "kinetic_inputs",
-    "to_measurement_set", "to_constraints", "discharge_orientation", "transport_code_coverage",
-    "transport_code_values", "transport_code_sources", "FAST_ION_SOURCES", "PROFILE_FALLBACKS",
-    "TransportCodeNotCovered", "efit_averaging_window",
+    "to_measurement_set", "to_constraints", "discharge_orientation", "linear_time_coverage", "transport_code_time",
+    "transport_code_values", "transport_code_sources", "transport_code_fast_ion_density", "FAST_ION_SOURCES",
+    "TRANSPORT_DRIVEN_CURRENTS", "PROFILE_FALLBACKS", "TransportCodeNotCovered", "TransportCodeRefused",
+    "efit_averaging_window",
     # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file
     "KINETIC_PARTS", "profiles_at", "profile_fit_points_at", "ida_lite_profiles", "IDA_LITE_VARIABLES", "IdaLiteNotCovered",
     "neutral_beams", "er_force_balance", "er_from_profile_fits", "midplane_map", "mse_er_on_chords",
