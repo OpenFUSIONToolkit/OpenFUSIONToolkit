@@ -97,7 +97,9 @@ def test_request_nodes_trees_are_arguments():
     tcn = {n.path: (n.expression, n.required) for n in nodes["transport_code"]}
     assert tcn["transport_code/MYTC/NBI:ENBEAM"] == ("\\MYTC::TOP.NBI:ENBEAM", False)
     assert tcn["transport_code/MYTC/run/GOOD_TIMES"] == ("\\MYTC::TOP:GOOD_TIMES", False)
-    assert len(tcn) == len(d3d.TRANSPORT_CODE_POINTS) + len(d3d.TRANSPORT_CODE_RUN_NODES) == 15 + 7
+    assert tcn["transport_code/MYTC/EQU:T_E"] == ("\\MYTC::TOP.EQU:T_E", False)
+    assert len(tcn) == len(d3d.TRANSPORT_CODE_POINTS) + len(d3d.TRANSPORT_CODE_THERMAL_POINTS) + \
+        len(d3d.TRANSPORT_CODE_RUN_NODES) == 15 + 4 + 7
     assert ("MYNB", "\\MYNB::TOP.NB30L.PINJ_30L") in spec and ("MYNB", "\\MYNB::TOP.NB33R.GAS") in spec
     # beam power by its tag and by the source's node path; the stored scalar voltage of each source
     assert ("MYNB", "\\MYNB::PINJ_30L") in spec and ("MYNB", "\\MYNB::TOP.NB15R:NBVAC_SCALAR") in spec
@@ -106,7 +108,7 @@ def test_request_nodes_trees_are_arguments():
         "\\MYNB::TOP.NB21L.PINJ_21L" and not any(n.required for n in nodes["beams"])
     # magnetics: MTIME and 6 groups of 5 EFIT nodes (MSE only on request), the run's BCENTR, RZERO, GTIME, PSIREF, ATIME, TAVEM
     # with the profile fits, the input points of the ion-temperature fit: values, their uncertainty, channel names
-    assert len(spec) == 1 + 6 * 5 + 3 + 3 + 5 + 3 + 22 + len(d3d.BEAM_FIELDS) * 8 and len(d3d.BEAM_FIELDS) == 6
+    assert len(spec) == 1 + 6 * 5 + 3 + 3 + 5 + 3 + 26 + len(d3d.BEAM_FIELDS) * 8 and len(d3d.BEAM_FIELDS) == 6
     assert [(n.path, n.expression, n.required) for n in nodes["profile_fit_points"]] == [
         ("profile_fit_points/MYPROF/ITEMPFIT/RAWDATA", "\\TOP.PROFILES.ITEMPFIT:RAWDATA", True),
         ("profile_fit_points/MYPROF/ITEMPFIT/ERROR", "error_of(\\TOP.PROFILES.ITEMPFIT:RAWDATA)", False),
@@ -840,16 +842,21 @@ def test_run_command_takes_argument_vectors(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ transport code
 TC_PROFILES = ("EQU:PRESS_BEAM", "NBI:ENBEAM", "NBI:J_NBCD", "HCD:J_CD", "EQU:POL_FLUX", "EQU:ENN_D")
+#: The run's own thermal profiles of the tests on rho 0..1 (11 points), at the first stored time (n_e /m^3, T keV)
+_TC_RHO = np.linspace(0.0, 1.0, 11)
+TC_THERMAL = {"EQU:DENS_E": 4e19 * (1.0 - 0.6 * _TC_RHO ** 2), "EQU:T_E": 3.0 * (1.0 - 0.9 * _TC_RHO ** 2),
+              "EQU:T_I": 2.5 * (1.0 - 0.9 * _TC_RHO ** 2), "EQU:Z_EFF": 2.0 + 0.0 * _TC_RHO}
 
 
 def _tc_pulled(times, time_units="ms", units=None, tree="TC", stored_rho=False, ip=1.0, bt=-1.0, co=1.0,
-               failed=(), extra_times=()):
+               failed=(), extra_times=(), thermal=False):
     '''A stored transport-code run as the pull returns it: profiles (rho, time) on 11 points of rho 0..1 with the
     time on the last axis; per stored time the scalars; the run nodes TIME (``times`` plus ``extra_times``, attempted
     times that failed), SUCCESS (0 at those and at the times in ``failed``) and GOOD_TIMES (``times`` minus
     ``failed``).  The run's own signs are ``ip`` / ``bt``; its currents are stored in the lab frame: the beam-driven
     current of a co-injected run (``co`` = +1) has the sign of ``ip``, of a counter-injected one (``co`` = -1) the
-    opposite.  psi_N(rho) = rho^2.'''
+    opposite.  psi_N(rho) = rho^2.  ``thermal``: also the run's own thermal profiles (:data:`TC_THERMAL`: n_e in /m^3,
+    T_e and T_i in keV, Z_eff without units).'''
     rho = np.linspace(0.0, 1.0, 11)
     nt = len(times)
     prof = np.outer(1.0 - rho ** 2, 1.0 + 0.1 * np.arange(nt))          # (rho, time): time on the last axis
@@ -863,10 +870,13 @@ def _tc_pulled(times, time_units="ms", units=None, tree="TC", stored_rho=False, 
             "EQU:ENN_D": 1e16 * np.outer(rho ** 4, one), "EQU:RMAJ0": 1.7 * one, "EQU:IPSIGN": ip * one,
             "EQU:BTSIGN": bt * one, "NBI:PINJ": 3.0e6 * one, "NBI:PNB_INJ": 2.9e6 * one, "NBI:PNB_ABS": 2.5e6 * one,
             "HCD:PFLOSS": 4.0e5 * one, "NBI:I_NBCD": ip * co * 1.2e5 * one, "HCD:I_EC": 0.0 * one}
+    if thermal:
+        u = dict({"EQU:DENS_E": "/m^3", "EQU:T_E": "keV", "EQU:T_I": "keV", "EQU:Z_EFF": ""}, **u)
+        data.update({p: np.outer(f, 1.0 + 0.1 * np.arange(nt)) for p, f in TC_THERMAL.items()})
     out = {(tree, f"\\{tree}::TOP.{p}"): {"data": d, "dim0": np.asarray(times, float), "units": u[p],
                                           "dim0_units": time_units} for p, d in data.items()}
     if stored_rho:          # the profiles' own radial grid, as the server returns it (dim1, label 'rho')
-        for p in TC_PROFILES:
+        for p in TC_PROFILES + (tuple(TC_THERMAL) if thermal else ()):
             out[(tree, f"\\{tree}::TOP.{p}")].update(dim1=rho.copy(), dim1_units="rho")
     tall = np.array(sorted(list(times) + list(extra_times)), float)
     ok = np.array([float(x in times and x not in failed) for x in tall])
@@ -1033,3 +1043,63 @@ def test_transport_code_energy_density_unit_and_stored_rho():
         d3d.transport_code_sources(pulled, "TC", 2.51, rho="file", **TC_OPTS)
     with pytest.raises(d3d.TransportCodeNotCovered):
         d3d.transport_code_sources(pulled, "TC", 3.0, rho="stored", **TC_OPTS)
+
+
+def _fit_profiles_off(rho):
+    '''Fit profiles a known factor away from the run's of :func:`_tc_pulled` at 2500 ms (factor 1.1): n_e lower by
+    1.25, T_e higher by 1.2, T_i higher by 1 + 0.1 rho, Z_eff 2.0 against the run's 2.2 (eV and m^-3)'''
+    r = np.asarray(rho, float)
+    th = {p: np.interp(r, _TC_RHO, f) * 1.1 for p, f in TC_THERMAL.items()}
+    return {"ne": th["EQU:DENS_E"] / 1.25, "te": 1e3 * th["EQU:T_E"] * 1.2,
+            "ti": 1e3 * th["EQU:T_I"] * (1.0 + 0.1 * r), "zeff": 2.0 + 0.0 * r, "n_fast": 0.0 * r}
+
+
+def test_transport_code_profile_consistency_record():
+    '''The run's own thermal profiles against the fit's on the run's rho at the fast ions' stored time: the relative
+    difference (run - fit) / fit, its largest magnitude and where, its average; the classical scaling estimate
+    (T_e,fit / T_e,run)^1.5 (n_e,run / n_e,fit) - 1, labeled an estimate.  Never raises: a profile not in the data
+    is "not stored", one with unknown units "not compared", and without n_e or T_e the estimate is not run.'''
+    pulled, rho = _tc_pulled([2480.0, 2500.0, 2520.0], stored_rho=True, thermal=True)
+    sp, trec = d3d.transport_code_sources(pulled, "TC", 2.51, rho="stored", **TC_OPTS)
+    kw = dict(max_offset_s=0.010, stored_time_s=trec["time"]["stored_time_s"], rho=rho, p_fast=sp.p_fast,
+              fit_profiles_at=_fit_profiles_off)
+    out = d3d.transport_code_profile_consistency(pulled, "TC", 2.51, **kw)
+    assert out["used_for"].startswith("record only") and out["stored_time_s"] == pytest.approx(2.50)
+    p = out["profiles"]
+    assert {k: p[k]["status"] for k in p} == {"n_e": "compared", "T_e": "compared", "T_i": "compared",
+                                              "Z_eff": "compared"}
+    assert p["n_e"]["max_abs_relative_difference"] == pytest.approx(0.25)
+    assert p["n_e"]["mean_relative_difference"] == pytest.approx(0.25) and p["n_e"]["fit_units"] == "m^-3"
+    assert np.allclose(p["T_e"]["relative_difference"], 1 / 1.2 - 1) and p["T_e"]["units"] == "keV"
+    assert p["T_i"]["at_rho"] == 1.0 and p["T_i"]["relative_difference_there"] == pytest.approx(1 / 1.1 - 1)
+    assert p["T_i"]["relative_difference_on_axis"] == pytest.approx(0.0, abs=1e-15)
+    assert 0 < p["T_i"]["mean_abs_relative_difference"] < 1 - 1 / 1.1
+    assert p["Z_eff"]["max_abs_relative_difference"] == pytest.approx(0.1)
+    est = out["classical_scaling_estimate"]
+    assert est["label"] == "ESTIMATE" and "T_e^1.5 / n_e" in est["formula"] and est["limits"]
+    expect = 1.2 ** 1.5 * 1.25 - 1.0
+    assert np.allclose(est["implied_relative_change"], expect) and est["p_fast_weighted_mean"] == pytest.approx(expect)
+    assert est["at_p_fast_peak"] == {"rho": 0.0, "change": pytest.approx(expect)}
+    # volume weights: a constant difference has the same average with any weights
+    vol = d3d.transport_code_profile_consistency(pulled, "TC", 2.51, dvol_drho_at=lambda r: 4.0 * r + 0.1, **kw)
+    assert vol["weights"] == "the anchor's dV/drho" and out["weights"].startswith("rho")
+    assert vol["profiles"]["n_e"]["mean_relative_difference"] == pytest.approx(0.25)
+    assert vol["profiles"]["T_i"]["mean_abs_relative_difference"] != p["T_i"]["mean_abs_relative_difference"]
+    # not stored: every profile, and no estimate; nothing raised
+    plain, _ = _tc_pulled([2480.0, 2500.0, 2520.0], stored_rho=True)
+    none = d3d.transport_code_profile_consistency(plain, "TC", 2.51, **kw)
+    assert {k: v["status"] for k, v in none["profiles"].items()} == dict.fromkeys(("n_e", "T_e", "T_i", "Z_eff"),
+                                                                                  "not stored")
+    assert none["classical_scaling_estimate"]["not_run"] == "needs the run's n_e and T_e (n_e: not stored, T_e: not " \
+                                                            "stored)"
+    # unknown units, another radial grid: not compared, recorded with the reason
+    odd = {k: dict(v) for k, v in pulled.items()}
+    odd[("TC", "\\TC::TOP.EQU:T_E")]["units"] = "furlongs"
+    odd[("TC", "\\TC::TOP.EQU:Z_EFF")]["dim1"] = rho ** 2
+    r = d3d.transport_code_profile_consistency(odd, "TC", 2.51, **kw)
+    assert r["profiles"]["T_e"]["status"].startswith("not compared: transport-code point EQU:T_E: units 'furlongs'")
+    assert r["profiles"]["Z_eff"]["status"] == "not compared: stored on another radial grid than the fast-ion profiles"
+    assert r["profiles"]["n_e"]["status"] == "compared" and "T_e: not compared" in r["classical_scaling_estimate"][
+        "not_run"]
+    assert d3d.FAST_ION_PRESSURE_SCALING.startswith("estimate only") and \
+        d3d.TRANSPORT_CODE_THERMAL_POINTS == ("EQU:DENS_E", "EQU:T_E", "EQU:T_I", "EQU:Z_EFF")

@@ -20,7 +20,7 @@ and the choice of what to fetch, and writes everything fetched into one HDF5 fil
 | ``profiles`` | ``profile_tree=`` | off | :data:`PROFILE_FIT_NODES` |
 | ``profile_fit_points`` | ``profile_tree=`` | off | the input points of the ion-temperature fit (:data:`PROFILE_FIT_POINT_PARTS`) |
 | ``beams`` | ``beam_tree=`` | off | :data:`BEAM_FIELDS` per beam of :data:`BEAM_NAMES` (power by tag and by path, time, voltage, scalar voltage, gas) |
-| ``transport_code`` | ``transport_tree=`` | off | :data:`TRANSPORT_CODE_POINTS`, :data:`TRANSPORT_CODE_RUN_NODES` |
+| ``transport_code`` | ``transport_tree=`` | off | :data:`TRANSPORT_CODE_POINTS`, :data:`TRANSPORT_CODE_THERMAL_POINTS`, :data:`TRANSPORT_CODE_RUN_NODES` |
 | ``extra`` | ``extra=[(tree, expression)]`` | none | as given |
 
 A node is either required by its item or optional; what is required is decided by what a fit needs (the measured
@@ -126,6 +126,10 @@ BEAM_FIELDS = ("PINJ", "PINJ_PATH", "TINJ", "VBEAM", "NBVAC_SCALAR", "GAS")
 TRANSPORT_CODE_POINTS = ("EQU:PRESS_BEAM", "NBI:ENBEAM", "NBI:J_NBCD", "HCD:J_CD", "EQU:POL_FLUX", "EQU:ENN_D",
                          "EQU:RMAJ0", "EQU:IPSIGN", "EQU:BTSIGN", "NBI:PINJ", "NBI:PNB_INJ", "NBI:PNB_ABS",
                          "HCD:PFLOSS", "NBI:I_NBCD", "HCD:I_EC")
+#: The run's own thermal profiles (electron density, electron and ion temperature, Z_eff; on the same rho and time
+#: grids as the points above), the profiles the run computed its fast ions with: read only for the record
+#: :func:`.fit_inputs.transport_code_profile_consistency` (never by a fit).  Optional at fetch.
+TRANSPORT_CODE_THERMAL_POINTS = ("EQU:DENS_E", "EQU:T_E", "EQU:T_I", "EQU:Z_EFF")
 #: Nodes of the run itself (``\<tree>::TOP:<NODE>``, stored at ``/transport_code/<tree>/run/<NODE>``): every time
 #: the run attempted (``TIME``) with its ``SUCCESS`` flag, the good times (``GOOD_TIMES``, the stored profiles' time
 #: base), the run's own label (``TREE``), the EFIT run it used (``EFITID``), ``RUN_DATE`` and ``TREE_VERSION``.  All
@@ -203,7 +207,7 @@ def request_nodes(*, efit_tree, mse=False, equilibrium=False, thomson_tree=None,
     if transport_tree:
         ct = sf._name(transport_tree, "transport_tree")
         out["transport_code"] = ([Node("transport_code", f"transport_code/{ct}/{p}", ct, f"\\{ct}::TOP.{p}", False)
-                                  for p in TRANSPORT_CODE_POINTS]
+                                  for p in TRANSPORT_CODE_POINTS + TRANSPORT_CODE_THERMAL_POINTS]
                                  + [Node("transport_code", f"transport_code/{ct}/run/{n}", ct, f"\\{ct}::TOP:{n}",
                                          False) for n in TRANSPORT_CODE_RUN_NODES])
     if extra:
@@ -534,7 +538,7 @@ def fetch_discharge(discharge, path, connection, *, efit_tree, mse=False, equili
     (opt-in; for a kinetic fit)
     @param beam_tree Fetch the neutral-beam nodes of this tree (opt-in)
     @param transport_tree Fetch the stored transport-code points and run nodes of this tree (opt-in;
-    :data:`TRANSPORT_CODE_POINTS`, :data:`TRANSPORT_CODE_RUN_NODES`)
+    :data:`TRANSPORT_CODE_POINTS`, :data:`TRANSPORT_CODE_THERMAL_POINTS`, :data:`TRANSPORT_CODE_RUN_NODES`)
     @param kfiles Absolute paths of k-files on the login host to copy into the file (opt-in)
     @param kfile_source Name the k-files are stored under (default: ``efit_tree``)
     @param extra Further ``(tree, expression)`` nodes (opt-in)

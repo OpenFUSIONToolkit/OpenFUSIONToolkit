@@ -1222,6 +1222,10 @@ TC_DATA_UNITS = {
     "HCD:PFLOSS": {"w": 1.0, "mw": 1e6},
     "NBI:I_NBCD": {"a": 1.0, "ka": 1e3, "ma": 1e6},
     "HCD:I_EC": {"a": 1.0, "ka": 1e3, "ma": 1e6},
+    "EQU:DENS_E": _PER_M3,
+    "EQU:T_E": {"ev": 1.0, "kev": 1e3},
+    "EQU:T_I": {"ev": 1.0, "kev": 1e3},
+    "EQU:Z_EFF": {"": 1.0, "-": 1.0},
 }
 #: The driven-current points a transport-code route can take (``transport_code_sources(driven_current=...)``): the
 #: beam-driven current only (``NBI:J_NBCD``) or the total driven current (``HCD:J_CD``, which adds the
@@ -1507,3 +1511,108 @@ def transport_code_fast_ion_density(record, x, *, coordinate, psi_n_table=None, 
     st = record["time"]["stored_time_s"]
     return (np.interp(np.clip(r, grid[0], grid[-1]), grid, vals),
             f"transport-code run {record['tree']} NBI:ENBEAM at the stored time {st:g} s (linear in rho)")
+
+
+#: The run's own thermal profiles compared by :func:`transport_code_profile_consistency` (name in the record, point,
+#: name of the fit's profile in ``kinetic.kinetics.KineticInputs.profiles_at``).
+_TC_THERMAL = (("n_e", "EQU:DENS_E", "ne"), ("T_e", "EQU:T_E", "te"), ("T_i", "EQU:T_I", "ti"),
+               ("Z_eff", "EQU:Z_EFF", "zeff"))
+#: The classical scaling estimate of the record of :func:`transport_code_profile_consistency`.
+FAST_ION_PRESSURE_SCALING = (
+    "estimate only: p_fast proportional to the classical slowing-down time on electrons, tau_s ~ T_e^1.5 / n_e, at "
+    "a fixed fast-ion source; implied relative change = (T_e,fit / T_e,run)^1.5 x (n_e,run / n_e,fit) - 1")
+_FAST_ION_SCALING_LIMITS = (
+    "ignores the change of the beam deposition with n_e, the critical energy (slowing down on ions), the Coulomb "
+    "logarithm, Z_eff, orbit widths and fast-ion losses; local in rho (no transport of fast ions)")
+
+
+def transport_code_profile_consistency(pulled, tree, t, *, max_offset_s, stored_time_s, rho, p_fast, fit_profiles_at,
+                                       dvol_drho_at=None):
+    '''How far the fit's own thermal profiles are from the ones a transport-code run computed its fast ions with: a
+    RECORD, never a refusal.  It steers nothing; no threshold or warning level is applied.
+
+    The run's ``EQU:DENS_E``, ``EQU:T_E``, ``EQU:T_I`` and ``EQU:Z_EFF`` (:data:`.fetch.TRANSPORT_CODE_THERMAL_POINTS`,
+    optional at fetch) at the stored time ``stored_time_s`` [s] of the run's fast ions (the same time rule,
+    :func:`transport_code_time`) on its own radial grid ``rho`` (rho_tor_norm, the fast-ion profiles' grid) against
+    ``fit_profiles_at(rho)`` (a dict with ``ne`` [m^-3], ``te``, ``ti`` [eV] and ``zeff``, the fit's kinetic inputs
+    at those rho).  Per profile: the relative difference (run - fit) / fit at every grid point, its largest magnitude
+    and where it is, the value on axis and its average over the grid (weights ``dvol_drho_at(rho)``, the anchor's
+    dV/drho, else rho; trapezoid rule).  A profile the file does not hold is ``"not stored"``; one whose units,
+    time or grid cannot be read is ``"not compared"`` with the reason.
+
+    With n_e and T_e compared, the classical scaling estimate (:data:`FAST_ION_PRESSURE_SCALING`, labeled an
+    estimate, with its limits): the implied relative change of p_fast at every grid point, its value where the run's
+    ``p_fast`` peaks, and its average weighted by the run's ``p_fast`` and the same volume weights (the implied
+    relative change of the fast-ion stored energy).'''
+    rho = np.asarray(rho, float)
+    if dvol_drho_at is None:
+        w, wrule = rho.copy(), "rho (no volume given)"
+    else:
+        w, wrule = np.asarray(dvol_drho_at(rho), float), "the anchor's dV/drho"
+
+    def average(f, weights):
+        ok = np.isfinite(f) & np.isfinite(weights)
+        x, g, v = rho[ok], f[ok] * weights[ok], weights[ok]
+        if x.size < 2:
+            return None
+        den = float(np.sum(0.5 * (v[1:] + v[:-1]) * np.diff(x)))
+        return None if den == 0.0 else float(np.sum(0.5 * (g[1:] + g[:-1]) * np.diff(x))) / den
+
+    out = dict(used_for="record only: steers nothing, refuses nothing; no threshold",
+               compared="the transport-code run's own thermal profiles against the fit's kinetic inputs on the "
+                        "run's rho grid at the run's stored time",
+               difference="(run - fit) / fit", stored_time_s=float(stored_time_s),
+               grid=dict(n=int(rho.size), coordinate="rho_tor_norm (the run's own grid)"), weights=wrule, profiles={})
+    fit, run = None, {}
+    for key, p, fk in _TC_THERMAL:
+        node = _tc_node(pulled, tree, p)
+        if node is None or "error" in node or "data" not in node:
+            out["profiles"][key] = {"point": p, "status": "not stored"}
+            continue
+        try:
+            vals, trec = transport_code_values(pulled, tree, t, max_offset_s, points=(p,))
+        except ValueError as e:
+            out["profiles"][key] = {"point": p, "status": f"not compared: {e}"}
+            continue
+        v = np.asarray(vals[p], float)
+        if abs(trec["stored_time_s"] - stored_time_s) > 1e-9:
+            reason = f"stored time {trec['stored_time_s']:g} s, not the fast ions' {stored_time_s:g} s"
+        elif "dim1" in node and not np.array_equal(np.asarray(node["dim1"], float), rho):
+            reason = "stored on another radial grid than the fast-ion profiles"
+        elif v.shape != rho.shape:
+            reason = f"{v.size} values on a grid of {rho.size}"
+        else:
+            reason = None
+        if reason is not None:
+            out["profiles"][key] = {"point": p, "status": f"not compared: {reason}"}
+            continue
+        if fit is None:
+            fit = {k: np.asarray(a, float) for k, a in fit_profiles_at(rho).items()}
+        f = fit[fk]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rel = (v - f) / f
+        ok = np.isfinite(rel)
+        j = int(np.flatnonzero(ok)[np.argmax(np.abs(rel[ok]))]) if ok.any() else None
+        run[key] = v
+        out["profiles"][key] = dict(
+            point=p, status="compared", units=str(node.get("units", "")),
+            fit_units={"ne": "m^-3", "te": "eV", "ti": "eV", "zeff": "-"}[fk],
+            max_abs_relative_difference=None if j is None else float(abs(rel[j])),
+            at_rho=None if j is None else float(rho[j]), relative_difference_there=None if j is None else float(rel[j]),
+            relative_difference_on_axis=float(rel[0]), mean_relative_difference=average(rel, w),
+            mean_abs_relative_difference=average(np.abs(rel), w), n_points_not_finite=int(np.sum(~ok)),
+            run=v.copy(), fit=f.copy(), relative_difference=rel)
+    est = dict(label="ESTIMATE", formula=FAST_ION_PRESSURE_SCALING, limits=_FAST_ION_SCALING_LIMITS)
+    if "n_e" in run and "T_e" in run:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            change = (fit["te"] / run["T_e"]) ** 1.5 * (run["n_e"] / fit["ne"]) - 1.0
+        pf = np.asarray(p_fast, float)
+        k = int(np.argmax(pf))
+        est.update(implied_relative_change=change, at_p_fast_peak=dict(rho=float(rho[k]), change=float(change[k])),
+                   on_axis=float(change[0]), p_fast_weighted_mean=average(change, w * pf),
+                   p_fast_weighted_mean_is="the implied relative change of the fast-ion stored energy")
+    else:
+        est["not_run"] = "needs the run's n_e and T_e (" + ", ".join(
+            f"{k}: {out['profiles'][k]['status']}" for k in ("n_e", "T_e") if k not in run) + ")"
+    out["classical_scaling_estimate"] = est
+    return out

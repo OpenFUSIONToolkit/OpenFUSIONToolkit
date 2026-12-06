@@ -784,12 +784,13 @@ def test_profile_fits_without_ida_lite(tmp_path, device):
 
 
 # ------------------------------------------------------------------------------------------------ fast-ion source
-def _tc_host(ip_sign=1.0, bt_sign=-1.0, run_ip=None, run_bt=None, drop=()):
+def _tc_host(ip_sign=1.0, bt_sign=-1.0, run_ip=None, run_bt=None, drop=(), thermal=False):
     '''The kinetic host with a stored transport-code run "TC" whose own signs are ``run_ip`` / ``run_bt`` (default:
-    the measured ones); ``drop``: points of the run the server does not hold'''
+    the measured ones); ``drop``: points of the run the server does not hold; ``thermal``: the run's own thermal
+    profiles too'''
     h = kinetic_host(ip_sign, bt_sign)
     h.mds.nodes.update(sfile.tc_nodes(ip=ip_sign if run_ip is None else run_ip, bt=bt_sign if run_bt is None
-                                      else run_bt))
+                                      else run_bt, thermal=thermal))
     for p in drop:
         del h.mds.nodes[f"\\TC::TOP.{p}"]
     return h
@@ -867,6 +868,56 @@ def test_transport_code_fast_ions_only_when_named(tmp_path, device, bt_sign):
     assert 0 < c["deposited_power_W"] <= c["injected_power_W"] and len(c["p_fast_Pa"]["transport_code"]) == 3
     assert fit2.record["beams"]["used_for"] == "comparison only (fast_ion_source='transport_code')"
     assert fit2.record["fast_ion_source"]["power_balance"]["beam_tree_mean_power_W"] == pytest.approx(3.0e6)
+
+
+@pytest.mark.parametrize("profile_source", ["ida_lite", "profile_fits"])
+def test_transport_code_profile_consistency_steers_nothing(tmp_path, device, profile_source):
+    '''The record of how far the fit's own n_e, T_e, T_i and Z_eff are from the transport-code run's: present when
+    the file holds the run's thermal profiles ("not stored" otherwise), and the sources, kinetic inputs and the slice
+    data of the fit bit-identical with and without them in the file: it steers and refuses nothing.'''
+    ins = dict(inputs(tmp_path), beam_description=None)
+    kw = dict(profile_tree="PROF") if profile_source == "profile_fits" else {}
+    if profile_source == "profile_fits":
+        ins.pop("ida_lite")
+        ins["profile_source"] = "profile_fits"
+    fits = []
+    for name, thermal in (("plain.h5", False), ("thermal.h5", True)):
+        path = fetch(tmp_path, device, name=name, host=_tc_host(thermal=thermal), transport_tree="TC", **kw)[0]
+        fits.append(d3d.fit_kinetic_slice(path, T, setup_only=True, fast_ion_source="transport_code",
+                                          transport_tree="TC", **ins))
+    a, b = fits
+    pa, pb = a.record["fast_ion_source"]["profile_consistency"], b.record["fast_ion_source"]["profile_consistency"]
+    assert {k: v["status"] for k, v in pa["profiles"].items()} == dict.fromkeys(("n_e", "T_e", "T_i", "Z_eff"),
+                                                                                "not stored")
+    assert {k: v["status"] for k, v in pb["profiles"].items()} == dict.fromkeys(("n_e", "T_e", "T_i", "Z_eff"),
+                                                                                "compared")
+    assert pb["weights"] == "the anchor's dV/drho" and pb["stored_time_s"] == pytest.approx(2.50)
+    est = pb["classical_scaling_estimate"]
+    assert est["label"] == "ESTIMATE" and np.isfinite(est["p_fast_weighted_mean"])
+    assert "not_run" in pa["classical_scaling_estimate"]
+    # the fit's own profiles on the run's grid are the kinetic inputs the fit uses
+    kin, geo = b.inputs["kinetics"], b.inputs["kinetic_inputs"]["equilibrium"]["geometry"]
+    rho = np.linspace(0.0, 1.0, 11)
+    own = kin.profiles_at(rho=rho) if profile_source == "profile_fits" else kin.profiles_at(psi_n=geo.psi_n_of_rho(rho))
+    assert np.array_equal(pb["profiles"]["T_e"]["fit"], own["te"]) and np.array_equal(pb["profiles"]["n_e"]["fit"],
+                                                                                      own["ne"])
+    assert np.allclose(pb["profiles"]["T_e"]["run"], 1e3 * 1.1 * 3.0 * (1.0 - 0.9 * rho ** 2))
+    # nothing the fit uses changes
+    sa, sb = a.inputs["sources"], b.inputs["sources"]
+    for f in ("psi_n", "p_fast", "jtor_r0_cd"):
+        assert np.asarray(getattr(sa, f)).tobytes() == np.asarray(getattr(sb, f)).tobytes()
+    xs = np.linspace(0.0, 1.0, 41)
+    ka, kb = (f.inputs["kinetics"].profiles_at(**({"rho": xs} if profile_source == "profile_fits" else {"psi_n": xs}))
+              for f in fits)
+    assert all(ka[k].tobytes() == kb[k].tobytes() for k in ka)
+    la, lb = a.inputs["slice_data"], b.inputs["slice_data"]
+    for x, y in zip(la.initial_profiles, lb.initial_profiles):
+        assert np.asarray(x).tobytes() == np.asarray(y).tobytes()
+    assert np.asarray(la.boundary).tobytes() == np.asarray(lb.boundary).tobytes() and la.F0 == lb.F0
+    ra, rb = (dict(f.record["fast_ion_source"]) for f in fits)
+    ra.pop("profile_consistency"), rb.pop("profile_consistency")
+    assert json.dumps(ra, sort_keys=True, default=str) == json.dumps(rb, sort_keys=True, default=str)
+    assert a.record["kinetics"]["sources_of"] == b.record["kinetics"]["sources_of"]
 
 
 def test_transport_code_refusals(tmp_path, device):

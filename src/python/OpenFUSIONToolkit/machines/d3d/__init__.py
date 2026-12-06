@@ -92,7 +92,7 @@ from .device import E_COILS, F_COILS, Device, device_from_mhdin, device_from_oma
 from .equilibrium import gfile_arrays, write_gfile
 from .fetch import (BEAM_FIELDS, BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODES, PROFILE_FIT_POINT_FITS,
                     PROFILE_FIT_POINT_PARTS, THOMSON_QUANTITIES,
-                    TRANSPORT_CODE_POINTS, TRANSPORT_CODE_RUN_NODES,
+                    TRANSPORT_CODE_POINTS, TRANSPORT_CODE_RUN_NODES, TRANSPORT_CODE_THERMAL_POINTS,
                     Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
                     request_nodes, run_command, run_fetch)
 from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_SIGMA_SOURCES, KINETIC_PARTS,
@@ -100,7 +100,7 @@ from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_
                          coil_turns_check, discharge_orientation, efit_averaging_window, kinetic_inputs,
                          linear_time_coverage, slice_tables, to_constraints, to_measurement_set,
                          transport_code_fast_ion_density, transport_code_sources, transport_code_time,
-                         transport_code_values)
+                         transport_code_values, transport_code_profile_consistency, FAST_ION_PRESSURE_SCALING)
 from .kinetic_defaults import KINETIC_DEFAULTS, KINETIC_DEFAULTS_VERSION
 from .kinetic_fit import (EFIT_EXECUTABLE_DEFAULT, EFIT_GRID_DEFAULT, EFIT_SETUP_DEFAULT, MSE_CERTREE_DEFAULT,
                           MSE_USECER_DEFAULT, PROFILE_SOURCES, KFILE_KINDS, KfileGenerationError, KineticCase, KineticFitRefused, KineticInputMissing,
@@ -125,7 +125,7 @@ __all__ = [
     "compose_copy", "run_fetch", "run_command", "load_pull", "OPEN_A_CONNECTION", "PROFILE_FIT_NODES", "BEAM_NAMES",
     "PROFILE_FIT_POINT_FITS", "PROFILE_FIT_POINT_PARTS",
     "BEAM_FIELDS",
-    "THOMSON_QUANTITIES", "TRANSPORT_CODE_POINTS", "TRANSPORT_CODE_RUN_NODES",
+    "THOMSON_QUANTITIES", "TRANSPORT_CODE_POINTS", "TRANSPORT_CODE_RUN_NODES", "TRANSPORT_CODE_THERMAL_POINTS",
     # discharge file
     "ITEMS", "STATUSES", "read_shot_file", "describe_shot_file", "store_device", "store_device_file", "load_device",
     "add_kfile", "node_records", "time_coverage", "KFILE_ITEMS", "kfile_mse_usecer",
@@ -135,7 +135,8 @@ __all__ = [
     # fit inputs
     "FIT_KINDS", "IP_SIGMA_SOURCES", "COIL_TURN_CONVERSIONS", "coil_turns_check", "slice_tables", "kinetic_inputs",
     "to_measurement_set", "to_constraints", "discharge_orientation", "linear_time_coverage", "transport_code_time",
-    "transport_code_values", "transport_code_sources", "transport_code_fast_ion_density", "FAST_ION_SOURCES",
+    "transport_code_values", "transport_code_sources", "transport_code_fast_ion_density",
+    "transport_code_profile_consistency", "FAST_ION_PRESSURE_SCALING", "FAST_ION_SOURCES",
     "TRANSPORT_DRIVEN_CURRENTS", "PROFILE_FALLBACKS", "TransportCodeNotCovered", "TransportCodeRefused",
     "efit_averaging_window",
     # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file

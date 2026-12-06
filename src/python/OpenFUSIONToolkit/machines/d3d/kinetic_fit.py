@@ -50,7 +50,11 @@ rho; the run's Ip and B_T signs must equal the measured ones and its psi_N(rho) 
 ``transport_psi_rho_max_diff`` of the anchor g-file's, else the slice is refused
 (:class:`.fit_inputs.TransportCodeRefused`).  The beam description is then optional; when given, the built-in model
 also runs, for comparison only (``record["fast_ion_source"]["classical_slowing_down_comparison"]``).  The record
-states the source (``record["fast_ion_source"]``, ``record["kinetics"]["sources_of"]["fast_ions"]``).
+states the source (``record["fast_ion_source"]``, ``record["kinetics"]["sources_of"]["fast_ions"]``).  It also
+states how far the fit's own n_e, T_e, T_i and Z_eff are from the run's (the profiles the run computed its fast ions
+with), with the classical scaling estimate of the implied change of the fast-ion pressure
+(``record["fast_ion_source"]["profile_consistency"]``, :func:`.fit_inputs.transport_code_profile_consistency`): a
+record only, it steers and refuses nothing; profiles the file does not hold are "not stored".
 
 Refusals are named exceptions whose message says what to supply: :class:`KineticInputMissing`,
 :class:`KineticOverrideRefused`, :class:`PlasmaCurrentDirectionRefused`, :class:`SolverOutputBuffered` (all
@@ -428,8 +432,8 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, ef
     One call of :func:`.fetch.fetch_discharge` with the EFIT run's magnetics (with its averaging window ``TAVEM``
     and reference flux), MSE (``mse=True``) and g-file block (``equilibrium=True``), the beam nodes of
     ``beam_tree``, the profile fits of ``profile_tree`` (with the input points of its ion-temperature fit) only when
-    it is given, the transport-code run of ``transport_tree`` (:data:`.fetch.TRANSPORT_CODE_POINTS` and
-    :data:`.fetch.TRANSPORT_CODE_RUN_NODES`) only when it is given, the machine description and any
+    it is given, the transport-code run of ``transport_tree`` (:data:`.fetch.TRANSPORT_CODE_POINTS`,
+    :data:`.fetch.TRANSPORT_CODE_THERMAL_POINTS` and :data:`.fetch.TRANSPORT_CODE_RUN_NODES`) only when it is given, the machine description and any
     further option in ``more`` (``extra=``, ...).  Then a k-file of the EFIT run at every slice time, by one of two
     routes:
 
@@ -959,6 +963,27 @@ def _transport_route(data, t, K, ms, geo, G, x, fits, psi_tab, rho_tab, efit_tre
     return src, nf, nfs, rec, fast_of
 
 
+def _transport_profile_consistency(data, t, K, kin, geo, G, fits, src, tree, stored_time_s):
+    '''``record["fast_ion_source"]["profile_consistency"]`` of the transport-code route: the run's own thermal
+    profiles against the fit's kinetic inputs ``kin`` on the run's rho grid (the fast-ion sources' grid ``src``),
+    volume weights from the anchor's dV/drho (:func:`.fit_inputs.transport_code_profile_consistency`).  A record
+    only: it reads the inputs and changes none of them; anything it cannot do is recorded, never raised.'''
+    from .fit_inputs import transport_code_profile_consistency
+    if src.coordinate != "rho_tor_norm":
+        return {"not_run": f"the fast-ion sources are on {src.coordinate}, not the run's rho"}
+    rho = np.asarray(src.psi_n, float)
+
+    def fit_at(r):
+        return kin.profiles_at(rho=r) if fits else kin.profiles_at(psi_n=geo.psi_n_of_rho(r))
+    try:
+        return transport_code_profile_consistency(
+            sf.node_records(data), tree, t, max_offset_s=float(K["transport_max_offset_s"]),
+            stored_time_s=stored_time_s, rho=rho, p_fast=np.asarray(src.p_fast, float), fit_profiles_at=fit_at,
+            dvol_drho_at=lambda r: np.interp(r, np.asarray(G.rho, float), np.asarray(G.dvol_drho, float)))
+    except Exception as exc:  # a record only: never refuses the slice
+        return {"not_run": f"{type(exc).__name__}: {str(exc)[:400]}"}
+
+
 def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lite=None, profile_source="ida_lite",
                       profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
@@ -1305,6 +1330,9 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                                                                          rho_tab, tree, beams, bsrc, s, beam_note)
     stage[0] = "kinetics"
     kin, w1 = assemble(nf, nfs)
+    if tc:
+        rec["fast_ion_source"]["profile_consistency"] = _transport_profile_consistency(
+            data, t, K, kin, geo, G, fits, src, rec["fast_ion_source"]["tree"], rec["fast_ion_source"]["stored_time_s"])
     if s is not None:
         rec["beams"] = dict(beams=brec, optics=orec, settings=model.settings(), not_validated=dict(s.not_validated),
                             ions=[list(i) for i in BEAM_MODEL_IONS])
