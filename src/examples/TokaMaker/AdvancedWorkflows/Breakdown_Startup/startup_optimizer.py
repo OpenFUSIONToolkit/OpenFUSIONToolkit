@@ -945,13 +945,24 @@ class GSRamp:
         maxits0 = gs.settings.maxits
         try:
             self.tm_update(I_prev, w_pin=rp['seed_weight'], first=True)
-            # slices the seeding pass could not solve: interpolate from the solved neighbours as a starting
-            # guess for the first convex program; they stay unsolved and must solve in a later pass
+            # slices the seeding pass could not solve: interpolate from the solved neighbours (or, at either
+            # end of the ramp, take the nearest solved slice scaled by I_p) as a starting guess for the first
+            # convex program; they stay unsolved and must solve in a later pass
             ok = [k for k in range(n) if self.psi_p[k] is not None]
             for k in range(n):
                 lo, hi = [j for j in ok if j < k], [j for j in ok if j > k]
-                if self.psi_p[k] is not None or not lo or not hi:
-                    continue                             # solved, or nothing to interpolate from (stops below)
+                if self.psi_p[k] is not None or not ok:
+                    continue                             # solved, or nothing to start from (stops below)
+                if not hi or not lo:
+                    j = (lo or hi[:1])[-1]               # nearest solved slice
+                    s = float(abs(self.Ip[k] / self.Ip[j]))
+                    self.psi_p[k], self.Phi_p[k] = s * self.psi_p[j], s * self.Phi_p[j]
+                    self.psi_tot[k], self.tm_info[k] = self.psi_tot[j], {**self.tm_info[j], 'ext_dev_rel': np.inf}
+                    if self.ohm_scheme == 'current_weighted':
+                        self.wJ[k] = self.wJ[j]
+                    self.log(f'    TokaMaker slice {k} (t={self.t[k]:.2f} s): starting guess from slice {j} '
+                             f'scaled by I_p')
+                    continue
                 lo, hi = lo[-1], hi[0]
                 w = (self.t[k] - self.t[lo]) / (self.t[hi] - self.t[lo])
                 self.psi_p[k] = (1 - w) * self.psi_p[lo] + w * self.psi_p[hi]
