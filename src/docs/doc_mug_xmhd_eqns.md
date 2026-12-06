@@ -4,7 +4,9 @@ MUG: Extended MHD equations (H(Curl) + Lagrange implementation)     {#doc_mug_xm
 [TOC]
 
 This page documents the system of equations advanced by the nonlinear time integration in the
-primary MUG implementation (\ref xmhd, driven by \ref xmhd::xmhd_run "xmhd_run"). The complete
+primary MUG implementation (\ref xmhd, driven by \ref xmhd::xmhd_run "xmhd_run"). The Lagrange-only
+variant (\ref xmhd_lag) advances the same system, with the differences listed in
+\ref doc_mug_xmhd_eqns_lag. The complete
 system is defined by the nonlinear residual function \ref xmhd::xmhd_errmatrix_apply
 "xmhd_errmatrix_apply". The Jacobian built in \ref xmhd::xmhd_build_ops "xmhd_build_ops" is used only
 for preconditioning, so it contains only an approximate subset of the terms below and is not
@@ -20,8 +22,8 @@ Runtime options referenced below are set in the `xmhd_options` group of the inpu
 | \f$ B \f$   | H(Curl) + \f$ \nabla H^1 \f$ | T | |
 | \f$ V \f$   | Vector Lagrange | m/s | Stored scaled by `vel_scale` |
 | \f$ n \f$   | Lagrange | m^-3 | Stored scaled by `den_scale` |
-| \f$ T_i \f$ | Lagrange | eV | Ion temperature |
-| \f$ T_e \f$ | Lagrange | eV | Electron temperature (two-temperature model only, enabled by passing `Te` in the initial fields to \ref xmhd::xmhd_run "xmhd_run") |
+| \f$ T_i \f$ | Lagrange | eV | Ion temperature, stored scaled by `temp_scale` |
+| \f$ T_e \f$ | Lagrange | eV | Electron temperature, stored scaled by `temp_scale` (two-temperature model only, enabled by passing `Te` in the initial fields to \ref xmhd::xmhd_run "xmhd_run") |
 | \f$ N_2 \f$ | Lagrange | m^-5 | Hyper-diffusion auxiliary field (`d2_dens>0` only) |
 | \f$ J_2 \f$ | H(Curl) | T/m^2 | Hyper-resistivity auxiliary field (`eta_hyper>0` only) |
 
@@ -31,6 +33,11 @@ The following conventions are used throughout:
  - \f$ m_i = \mu_{ion} m_p \f$ (`mu_ion`) and \f$ m_e' = f_{m_e} m_e \f$, where \f$ f_{m_e} \f$ is the artificial electron
    mass enhancement `me_factor`.
  - \f$ n_0 \f$ is the density scale `den_scale`, which defaults to the RMS value of the initial density.
+ - `vel_scale` and `temp_scale` default to `-1` (automatic), selecting \f$ v_{\text{scale}} = (\mu_0 n_0 m_i)^{-1/2} \f$
+   and \f$ T_{\text{scale}} = v_{\text{scale}} \sqrt{m_i T_0 / k} \f$ (where \f$ T_0 \f$ is the initial RMS temperature).
+   These choices balance the off-diagonal Alfven (\f$ B \f$-\f$ V \f$) and acoustic (\f$ V \f$-\f$ T \f$) Jacobian coupling
+   blocks symmetrically (at \f$ v_A \f$ and \f$ c_s = \sqrt{k T_0 / m_i} \f$, respectively, independent of plasma \f$ \beta \f$)
+   rather than normalizing stored \f$ T \f$ to \f$ O(1) \f$.
  - Resistivities, viscosities, and diffusivities are given in diffusivity units (m^2/s). In particular,
    \f$ \eta \f$ is the physical resistivity divided by \f$ \mu_0 \f$.
  - \f$ \hat{b} = B / \left( |B| + \epsilon_B \right) \f$, where \f$ \epsilon_B \f$ is `xmhd_B_eps`.
@@ -126,8 +133,6 @@ This is Braginskii's parallel stress, with \f$ \mu_\parallel = m_i n_0 \nu_\para
 stress rather than replacing its parallel part, so with `visc_type='iso'` the total parallel
 coefficient is \f$ \mu_\parallel + \mu_f \f$.
 
-\note In the Lagrange-only variant (\ref xmhd_lag), `nu_par` is still the isotropic fluid viscosity.
-
 **Gyroviscosity** (\f$ \Pi_{gv} \f$)
 
 If `nu_gyro>0`
@@ -194,9 +199,10 @@ In these cells only resistive diffusion of \f$ B \f$ is solved:
 \quad \eta_w = \eta_{reg} \, f_\eta(\textbf{r}) \f]
 
 Here \f$ \eta_{reg} \f$ is the absolute wall resistivity, not a scale factor on `eta`. The velocity, density,
-and temperature equations are not assembled in solid cells. Nodes in solid regions are treated as
-boundary nodes for the velocity when `vbc` is `'all'`, `'norm'`, or `'tang'`, and for density and temperature
-when `nbc='d'` and `tbc='d'`, respectively.
+and temperature equations are not assembled in solid cells. The velocity is held fixed at all nodes in solid
+regions for any `vbc`. Nodes in solid regions are treated as boundary nodes for density and temperature when
+`nbc='d'` and `tbc='d'`, respectively (\ref xmhd_lag holds them fixed for any `nbc` and `tbc`, see
+\ref doc_mug_xmhd_eqns_lag).
 
 \section doc_mug_xmhd_eqns_temp Temperature
 
@@ -358,3 +364,24 @@ Additional details:
  - Rows of the auxiliary equations (\f$ N_2 \f$, \f$ J_2 \f$) are scaled by `n2_scale` and `j2_scale`. They are
    assembled only for the implicit solve, and the right-hand side uses the auxiliary fields from the
    previous step.
+
+\section doc_mug_xmhd_eqns_lag Lagrange-only variant
+
+The Lagrange-only variant (\ref xmhd_lag) solves the system above, with the same options, time
+discretization, and boundary conditions, but represents the magnetic field using vector Lagrange
+elements (the same basis as \f$ V \f$). The differences are:
+ - As the nodal magnetic field is not divergence free by construction, a divergence cleaning term is
+   added to the induction equation (including solid regions)
+   \f[ \frac{\partial B}{\partial t} = - \nabla \times E + \kappa_{db} \nabla \nabla \cdot B \f]
+   where \f$ \kappa_{db} \f$ is set by `k_db` (m^2/s, default 1). The term is integrated by parts with the
+   boundary term dropped and is always time-centered. The periodic divergence cleaning of \ref xmhd is not
+   used (`nclean` is ignored), and the divergence error \f$ \int (\nabla \cdot B)^2 dV \f$ is always computed
+   and reported (`xmhd_monitor_div` is ignored).
+ - The magnetic field boundary condition (`bbc`) is applied to the nodal field: `bbc='bc'` holds the normal
+   component of \f$ B \f$ fixed, and `bbc='ic'` holds the tangential components fixed, on the boundary. On the
+   axis of rotationally periodic (revolved) meshes the components normal to the axis are held fixed, as for
+   \f$ V \f$.
+ - Density and temperature are held fixed at all nodes in solid regions for any `nbc` and `tbc`, as for the
+   velocity.
+ - The hyper-resistivity terms (`eta_hyper>0`), which use an auxiliary H(Curl) field \f$ J_2 \f$ with the
+   Lagrange magnetic field, have not been verified against \ref xmhd.

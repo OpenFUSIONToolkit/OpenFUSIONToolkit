@@ -1,6 +1,8 @@
 set( LA_OBJS
   lin_alg_base.F90
+  native_kernels.F90
   native_la.F90
+  native_overlap.F90
   petsc_la.F90
   deriv_matrices.F90
 )
@@ -9,7 +11,9 @@ set( SOLVER_OBJS
   native_solvers.F90
   petsc_solvers.F90
   superlu_bridge.c
+  superlu_s_bridge.c
   superlu_dist_bridge.c
+  superlu_dist_s_bridge.c
   umfpack_bridge.c
   strumpack_bridge.cxx
   mkl_bridge.c
@@ -30,4 +34,8 @@ add_library( oftla
 # STRUMPACK C++ interface requires C++17
 if( OFT_STRUMPACK_FOUND )
   target_compile_features( oftla PRIVATE cxx_std_17 )
+  # C++ sources are not compiled with the MPI compiler wrappers
+  if( OFT_STRUMPACK_MPI )
+    target_include_directories( oftla PRIVATE ${MPI_C_INCLUDE_DIRS} )
+  endif()
 endif()

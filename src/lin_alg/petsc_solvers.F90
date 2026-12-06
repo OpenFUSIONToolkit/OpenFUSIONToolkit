@@ -148,6 +148,9 @@ end type oft_petsc_asprecond
 type, abstract, public, extends(oft_solver) :: oft_petsc_solver
   TYPE(tksp) :: solver !< PETSc solver object
   LOGICAL :: dist = .FALSE. !< Matrix/Vector are distributed
+  INTEGER(i4), PRIVATE :: its_ksp = -1 !< Cached maximum iteration count set on KSP
+  REAL(r8), PRIVATE :: atol_ksp = -1.d0 !< Cached absolute tolerance set on KSP
+  REAL(r8), PRIVATE :: rtol_ksp = -1.d0 !< Cached relative tolerance set on KSP
 CONTAINS
   !> Update solver with new settings/operators
   PROCEDURE :: update => petsc_solver_update
@@ -235,6 +238,7 @@ contains
   !> Setup PETSc solver object
   PROCEDURE :: setup_ksp => direct_setup_ksp
 end type oft_petsc_direct_solver
+PRIVATE asm_set_local_subdomains, gasm_set_subdomains, petsc_solver_sync_tol, petsc_ksp_diverged
 !---Start subroutines
 contains
 !------------------------------------------------------------------------------
@@ -347,10 +351,59 @@ integer(i4) :: ierr
 DEBUG_STACK_PUSH
 IF(self%initialized)CALL KSPDestroy(self%solver,ierr)
 NULLIFY(self%A)
+self%its_ksp=-1
+self%atol_ksp=-1.d0
+self%rtol_ksp=-1.d0
 self%initialized=.FALSE.
 CALL solver_delete(self,propogate)
 DEBUG_STACK_POP
 end subroutine petsc_solver_delete
+!------------------------------------------------------------------------------
+!> Synchronize KSP tolerances when solver settings change between applies
+!------------------------------------------------------------------------------
+SUBROUTINE petsc_solver_sync_tol(self)
+CLASS(oft_petsc_solver), INTENT(inout) :: self !< Solver object
+INTEGER(i4) :: its,ierr
+DEBUG_STACK_PUSH
+IF(self%rtol/=self%rtol_ksp.OR.self%atol/=self%atol_ksp.OR.self%its/=self%its_ksp)THEN
+#if (PETSC_VERSION_MAJOR==3 && PETSC_VERSION_MINOR<22)
+  its=10000
+  IF(self%its>0)its=self%its
+  CALL KSPSetTolerances(self%solver,self%rtol,self%atol, &
+    PETSC_DEFAULT_REAL,its,ierr)
+#else
+  its=PETSC_DETERMINE_INTEGER
+  IF(self%its>0)its=self%its
+  CALL KSPSetTolerances(self%solver,self%rtol,self%atol, &
+    PETSC_CURRENT_REAL,its,ierr)
+#endif
+  self%rtol_ksp=self%rtol
+  self%atol_ksp=self%atol
+  self%its_ksp=self%its
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE petsc_solver_sync_tol
+!------------------------------------------------------------------------------
+!> Check whether a PETSc KSP solve stopped with a diverged reason
+!------------------------------------------------------------------------------
+FUNCTION petsc_ksp_diverged(ksp) RESULT(diverged)
+TYPE(tksp), INTENT(inout) :: ksp !< PETSc KSP object
+LOGICAL :: diverged !< True if KSP stopped with a diverged reason
+INTEGER(i4) :: ierr
+#if (PETSC_VERSION_MAJOR==3 && PETSC_VERSION_MINOR<23)
+INTEGER(i4) :: reason
+#else
+TYPE(eKSPConvergedReason) :: reason
+#endif
+DEBUG_STACK_PUSH
+CALL KSPGetConvergedReason(ksp,reason,ierr)
+#if (PETSC_VERSION_MAJOR==3 && PETSC_VERSION_MINOR<23)
+diverged=(reason<0)
+#else
+diverged=(reason%v<0)
+#endif
+DEBUG_STACK_POP
+END FUNCTION petsc_ksp_diverged
 !------------------------------------------------------------------------------
 !> Setup performance monitor for PETSc solver
 !------------------------------------------------------------------------------
@@ -403,13 +456,19 @@ self%cits=0
 IF(.NOT.self%initialized)THEN
   CALL petsc_solver_setup(self)
   CALL self%setup_ksp(self%solver)
+  self%rtol_ksp=self%rtol
+  self%atol_ksp=self%atol
+  self%its_ksp=self%its
   self%initialized=.TRUE.
+ELSE
+  CALL petsc_solver_sync_tol(self)
 END IF
 !---Apply solver
 IF((oft_env%pm.AND.oft_env%head_proc))WRITE(*,*)'Starting PETSc CG solver'
 IF(oft_env%pm)CALL petsc_solver_setup_pm(self%solver)
 CALL KSPSolve(self%solver,gv%v,uv%v,ierr)
 CALL KSPGetIterationNumber(self%solver,self%cits,ierr)
+IF(petsc_ksp_diverged(self%solver))self%cits=-1
 CALL KSPSetReusePreconditioner(self%solver,PETSC_TRUE,ierr)
 uv%loc_current=.FALSE.
 gv%loc_current=.FALSE.
@@ -583,13 +642,19 @@ END IF
 IF(.NOT.self%initialized)THEN
   CALL petsc_solver_setup(self)
   CALL self%setup_ksp(self%solver)
+  self%rtol_ksp=self%rtol
+  self%atol_ksp=self%atol
+  self%its_ksp=self%its
   self%initialized=.TRUE.
+ELSE
+  CALL petsc_solver_sync_tol(self)
 END IF
 !---
 IF((oft_env%pm.AND.oft_env%head_proc))WRITE(*,*)'Starting PETSc GMRES solver'
 IF(oft_env%pm)CALL petsc_solver_setup_pm(self%solver)
 CALL KSPSolve(self%solver,gv%v,uv%v,ierr)
 CALL KSPGetIterationNumber(self%solver,self%cits,ierr)
+IF(petsc_ksp_diverged(self%solver))self%cits=-1
 IF(oft_env%pm.AND.oft_env%head_proc)CALL KSPConvergedReasonView(self%solver,PETSC_VIEWER_STDOUT_SELF,ierr)
 CALL KSPSetReusePreconditioner(self%solver,PETSC_TRUE,ierr)
 uv%loc_current=.FALSE.
@@ -825,13 +890,19 @@ IF(.NOT.self%initialized)THEN
   IF(self%its>0)its=self%its
   CALL KSPSetTolerances(self%solver,self%rtol,self%atol, &
   PETSC_DEFAULT_REAL,its,ierr)
+  self%rtol_ksp=self%rtol
+  self%atol_ksp=self%atol
+  self%its_ksp=self%its
   self%initialized=.TRUE.
+ELSE
+  CALL petsc_solver_sync_tol(self)
 END IF
 !---
 IF((oft_env%pm.AND.oft_env%head_proc))WRITE(*,*)'Starting PETSc Jacobi solver'
 IF(oft_env%pm)CALL petsc_solver_setup_pm(self%solver)
 CALL KSPSolve(self%solver,gv%v,uv%v,ierr)
 CALL KSPGetIterationNumber(self%solver,self%cits,ierr)
+IF(petsc_ksp_diverged(self%solver))self%cits=-1
 uv%loc_current=.FALSE.
 gv%loc_current=.FALSE.
 DEBUG_STACK_POP
@@ -1428,7 +1499,7 @@ TYPE(tpc), INTENT(inout) :: pc !< PETSc PC object
 LOGICAL, INTENT(in) :: dist !< Flag for local vs distributed solve?
 TYPE(tpc) :: pc_local
 TYPE(tksp), POINTER, DIMENSION(:) :: ksp
-TYPE(tis), POINTER, DIMENSION(:) :: is_parts,is_outer
+TYPE(tis), POINTER, DIMENSION(:) :: is_parts
 TYPE(tmat) :: sub_mat
 !---
 INTEGER(i4) :: i,iblk,j,ierr,n_local,loc_start,loc_end,ncolor,node_num
@@ -1475,14 +1546,7 @@ IF(self%n_local==-1)THEN
       END IF
       loc_start=loc_start+loc_end
     END DO
-#if (PETSC_VERSION_MAJOR==3 && PETSC_VERSION_MINOR<22)
-    CALL PCGASMSetSubdomains(pc,n_local,is_parts,PETSC_NULL_IS,ierr)
-#else
-    CALL PCGASMSetSubdomains(pc,n_local,is_parts,[PETSC_NULL_IS],ierr)
-    DO i=1,n_local
-      CALL ISDestroy(is_parts(i),ierr)
-    END DO
-#endif
+    CALL gasm_set_subdomains(pc,mat%M,self%overlap,is_parts)
     DEALLOCATE(is_parts)
   ELSE
     ALLOCATE(is_parts(n_local))
@@ -1492,11 +1556,7 @@ IF(self%n_local==-1)THEN
       CALL ISCreateStride(PETSC_COMM_SELF,loc_end,loc_start,1,is_parts(i),ierr)
       loc_start=loc_start+loc_end
     END DO
-#if (PETSC_VERSION_MAJOR==3 && PETSC_VERSION_MINOR<22)
-    CALL PCASMSetLocalSubdomains(pc,n_local,PETSC_NULL_IS,is_parts,ierr)
-#else
-    CALL PCASMSetLocalSubdomains(pc,n_local,[PETSC_NULL_IS],is_parts,ierr)
-#endif
+    CALL asm_set_local_subdomains(pc,mat%M,self%overlap,is_parts)
     DEALLOCATE(is_parts)
   END IF
 ELSE IF(self%n_local>=1)THEN
@@ -1533,11 +1593,7 @@ ELSE IF(self%n_local>=1)THEN
         loc_start=loc_start+loc_end
       END DO
     END IF
-#if (PETSC_VERSION_MAJOR==3 && PETSC_VERSION_MINOR<22)
-    CALL PCASMSetLocalSubdomains(pc,n_local,PETSC_NULL_IS,is_parts,ierr)
-#else
-    CALL PCASMSetLocalSubdomains(pc,n_local,[PETSC_NULL_IS],is_parts,ierr)
-#endif
+    CALL asm_set_local_subdomains(pc,mat%M,self%overlap,is_parts)
     DEALLOCATE(is_parts)
   ELSE
     IF((self%full_node>=1).AND.(oft_env%ppn>=1))THEN
@@ -1550,29 +1606,13 @@ ELSE IF(self%n_local>=1)THEN
       ELSE
         CALL ISCreateStride(oft_env%node_comm,loc_end-loc_start,loc_start,1,is_parts(1),ierr)
       END IF
-      ALLOCATE(is_outer(n_local))
-      DO i=1,n_local
-        CALL ISDuplicate(is_parts(i),is_outer(i),ierr)
-      END DO
-      CALL MatIncreaseOverlapSplit(mat%M,n_local,is_outer,self%overlap,ierr)
-#if (PETSC_VERSION_MAJOR==3 && PETSC_VERSION_MINOR<22)
-      CALL PCGASMSetSubdomains(pc,n_local,is_parts,is_outer,ierr)
-#else
-      CALL PCGASMSetSubdomains(pc,n_local,is_parts,is_outer,ierr)
-      DO i=1,n_local
-        CALL ISDestroy(is_parts(i),ierr)
-      END DO
-#endif
-      DEALLOCATE(is_parts,is_outer)
+      CALL gasm_set_subdomains(pc,mat%M,self%overlap,is_parts)
+      DEALLOCATE(is_parts)
     ELSE
       ALLOCATE(is_parts(n_local))
       CALL MatGetOwnershipRange(mat%M,loc_start,loc_end,ierr)
       CALL ISCreateStride(PETSC_COMM_SELF,loc_end-loc_start,loc_start,1,is_parts(1),ierr)
-#if (PETSC_VERSION_MAJOR==3 && PETSC_VERSION_MINOR<22)
-      CALL PCASMSetLocalSubdomains(pc,n_local,PETSC_NULL_IS,is_parts,ierr)
-#else
-      CALL PCASMSetLocalSubdomains(pc,n_local,[PETSC_NULL_IS],is_parts,ierr)
-#endif
+      CALL asm_set_local_subdomains(pc,mat%M,self%overlap,is_parts)
       DEALLOCATE(is_parts)
     END IF
   END IF
@@ -1611,6 +1651,76 @@ DEALLOCATE(ksp)
 #endif
 DEBUG_STACK_POP
 end subroutine asprecond_setup
+!------------------------------------------------------------------------------
+!> Set local subdomains for a PETSc ASM preconditioner
+!!
+!! Overlapping subdomains are constructed explicitly from copies of the
+!! non-overlapping subdomains (`is_parts`), extended by `overlap` using
+!! `MatIncreaseOverlap`, instead of passing `PETSC_NULL_IS` and letting PETSc
+!! build them. The Fortran bindings of PETSc 3.23 do not translate a null
+!! object array (`[PETSC_NULL_IS]`) to `NULL`, which causes PETSc to use
+!! invalid index sets.
+!!
+!! @note On exit the index sets in `is_parts` have been destroyed. This is safe
+!! for all supported PETSc versions (3.20+), as `PCASMSetLocalSubdomains` takes
+!! its own reference to each index set.
+!------------------------------------------------------------------------------
+SUBROUTINE asm_set_local_subdomains(pc,mat,overlap,is_parts)
+TYPE(tpc), INTENT(inout) :: pc !< PETSc PC object
+TYPE(tmat), INTENT(in) :: mat !< PETSc matrix defining subdomain connectivity
+INTEGER(i4), INTENT(in) :: overlap !< Number of levels of overlap to add
+TYPE(tis), INTENT(inout) :: is_parts(:) !< Non-overlapping local subdomains
+TYPE(tis), ALLOCATABLE, DIMENSION(:) :: is_outer
+INTEGER(i4) :: i,n,ierr
+DEBUG_STACK_PUSH
+n=SIZE(is_parts)
+ALLOCATE(is_outer(n))
+DO i=1,n
+  CALL ISDuplicate(is_parts(i),is_outer(i),ierr)
+END DO
+IF(overlap>0)CALL MatIncreaseOverlap(mat,n,is_outer,overlap,ierr)
+CALL PCASMSetLocalSubdomains(pc,n,is_outer,is_parts,ierr)
+DO i=1,n
+  CALL ISDestroy(is_outer(i),ierr)
+  CALL ISDestroy(is_parts(i),ierr)
+END DO
+DEALLOCATE(is_outer)
+DEBUG_STACK_POP
+END SUBROUTINE asm_set_local_subdomains
+!------------------------------------------------------------------------------
+!> Set subdomains for a PETSc GASM preconditioner
+!!
+!! Outer (overlapping) subdomains are constructed explicitly from copies of the
+!! inner subdomains (`is_parts`), extended by `overlap` using
+!! `MatIncreaseOverlapSplit`, instead of passing `PETSC_NULL_IS` (see
+!! @ref asm_set_local_subdomains).
+!!
+!! @note On exit the index sets in `is_parts` have been destroyed. This is safe
+!! for all supported PETSc versions (3.20+), as `PCGASMSetSubdomains` takes
+!! its own reference to each index set.
+!------------------------------------------------------------------------------
+SUBROUTINE gasm_set_subdomains(pc,mat,overlap,is_parts)
+TYPE(tpc), INTENT(inout) :: pc !< PETSc PC object
+TYPE(tmat), INTENT(in) :: mat !< PETSc matrix defining subdomain connectivity
+INTEGER(i4), INTENT(in) :: overlap !< Number of levels of overlap to add
+TYPE(tis), INTENT(inout) :: is_parts(:) !< Inner (non-overlapping) subdomains
+TYPE(tis), ALLOCATABLE, DIMENSION(:) :: is_outer
+INTEGER(i4) :: i,n,ierr
+DEBUG_STACK_PUSH
+n=SIZE(is_parts)
+ALLOCATE(is_outer(n))
+DO i=1,n
+  CALL ISDuplicate(is_parts(i),is_outer(i),ierr)
+END DO
+IF(overlap>0)CALL MatIncreaseOverlapSplit(mat,n,is_outer,overlap,ierr)
+CALL PCGASMSetSubdomains(pc,n,is_parts,is_outer,ierr)
+DO i=1,n
+  CALL ISDestroy(is_outer(i),ierr)
+  CALL ISDestroy(is_parts(i),ierr)
+END DO
+DEALLOCATE(is_outer)
+DEBUG_STACK_POP
+END SUBROUTINE gasm_set_subdomains
 !------------------------------------------------------------------------------
 !> Setup additive Schwarz preconditioner from XML definition
 !------------------------------------------------------------------------------
@@ -1701,37 +1811,32 @@ end subroutine set_solver_package
 subroutine create_lu_pc(self,pc)
 CLASS(oft_petsc_factordef), INTENT(inout) :: self !< Solver object
 TYPE(tpc), INTENT(inout) :: pc !< PETSc PC object
-INTEGER(i4) :: i,ierr
-LOGICAL :: factor_req
+INTEGER(i4) :: ierr
 DEBUG_STACK_PUSH
 !---
 SELECT CASE(TRIM(self%type))
   CASE('lu')
     CALL PCSetType(pc,PCLU,ierr)
-    factor_req=.TRUE.
   CASE('ilu')
     CALL PCSetType(pc,PCILU,ierr)
-    factor_req=.TRUE.
   CASE DEFAULT
     CALL oft_abort("Unknown sub solver.","create_lu_pc",__FILE__)
 END SELECT
 !---
-IF(factor_req)THEN
-  SELECT CASE(TRIM(self%package))
-    CASE('petsc')
-      CALL set_solver_package(pc,MATSOLVERPETSC,ierr)
-    CASE('super')
-      CALL set_solver_package(pc,MATSOLVERSUPERLU,ierr)
-    CASE('superd')
-      CALL set_solver_package(pc,MATSOLVERSUPERLU_DIST,ierr)
-    CASE('mumps')
-      CALL set_solver_package(pc,MATSOLVERMUMPS,ierr)
-    CASE('umfpack')
-      CALL set_solver_package(pc,MATSOLVERUMFPACK,ierr)
-    CASE DEFAULT
-      CALL oft_abort("Unknown solver package: "//TRIM(self%package),"create_lu_pc",__FILE__)
-  END SELECT
-END IF
+SELECT CASE(TRIM(self%package))
+  CASE('petsc')
+    CALL set_solver_package(pc,MATSOLVERPETSC,ierr)
+  CASE('super')
+    CALL set_solver_package(pc,MATSOLVERSUPERLU,ierr)
+  CASE('superd')
+    CALL set_solver_package(pc,MATSOLVERSUPERLU_DIST,ierr)
+  CASE('mumps')
+    CALL set_solver_package(pc,MATSOLVERMUMPS,ierr)
+  CASE('umfpack')
+    CALL set_solver_package(pc,MATSOLVERUMFPACK,ierr)
+  CASE DEFAULT
+    CALL oft_abort("Unknown solver package: "//TRIM(self%package),"create_lu_pc",__FILE__)
+END SELECT
 DEBUG_STACK_POP
 end subroutine create_lu_pc
 !---------------------------------------------------------------------------------
@@ -1742,29 +1847,25 @@ CLASS(oft_petsc_factordef), INTENT(inout) :: self !< Solver object
 TYPE(xml_node), INTENT(in) :: solver_node !< XML element containing solver definition
 INTEGER(i4), OPTIONAL, INTENT(in) :: level !< Level in MG hierarchy (optional)
 !---
-INTEGER(i4) :: i,ierr,nnodes,nread
+INTEGER(i4) :: ierr
 TYPE(xml_node) :: current_node
-CHARACTER(LEN=:), ALLOCATABLE :: factor_type,factor_package
+CHARACTER(LEN=:), ALLOCATABLE :: factor_package
 DEBUG_STACK_PUSH
 !---
 CALL xml_get_element(solver_node,"type",current_node,ierr)
-IF(ierr==0)THEN
-  CALL xml_read_content(current_node,factor_type,iostat=ierr)
-  IF(ierr/=0)CALL oft_xml_abort("Error reading `type` node","lu_pc_load_xml",__FILE__)
-  IF(ALLOCATED(factor_type))THEN
-    IF(LEN(factor_type)>6)CALL oft_abort('Factorization type name too long','lu_pc_load_xml',__FILE__)
-    self%type=factor_type
-    DEALLOCATE(factor_type)
-  END IF
-END IF
+IF(ierr==0)CALL oft_xml_abort( &
+  "`type` element is no longer supported; select 'lu' or 'ilu' on the <solver> element", &
+  "lu_pc_load_xml",__FILE__)
 !---
 CALL xml_get_element(solver_node,"package",current_node,ierr)
 IF(ierr==0)THEN
   CALL xml_read_content(current_node,factor_package,iostat=ierr)
   IF(ierr/=0)CALL oft_xml_abort("Error reading `package` node","lu_pc_load_xml",__FILE__)
   IF(ALLOCATED(factor_package))THEN
-    IF(LEN(factor_package)>6)CALL oft_abort('Factorization package name too long','lu_pc_load_xml',__FILE__)
-    self%package=factor_package
+    IF(LEN_TRIM(factor_package)>0)THEN
+      IF(LEN_TRIM(factor_package)>LEN(self%package))CALL oft_abort('Factorization package name too long','lu_pc_load_xml',__FILE__)
+      self%package=TRIM(factor_package)
+    END IF
     DEALLOCATE(factor_package)
   END IF
 END IF
