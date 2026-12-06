@@ -11,8 +11,6 @@ from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
 from OpenFUSIONToolkit.TokaMaker.util import read_eqdsk
 from tokamaker_testing import mp_run
 
-import matplotlib.pyplot as plt
-
 def run_strike_pt_case(mp_q):
     myOFT = OFT_env(nthreads=2)
     mygs = TokaMaker(myOFT)
@@ -92,16 +90,16 @@ def run_strike_pt_case(mp_q):
     try:
         mygs.solve()
     except ValueError:
-        mp_q.put(None)
+        print('hello world')
+        mp_q.put(None, None)
         return
 
     strike_pts = mygs.get_strike_points()
-    return strike_pts
+    mp_q.put((strike_pts, eqdsk))
 
 @pytest.mark.coverage
 def test_strike_pt():
-    strike_pts = mp_run(run_strike_pt_case,(),timeout=60)
-    eqdsk = read_eqdsk('g192185.02440')
+    strike_pts, eqdsk = mp_run(run_strike_pt_case,(),timeout=60)
 
     all_sp_on_lim = True
     for sp in strike_pts:
