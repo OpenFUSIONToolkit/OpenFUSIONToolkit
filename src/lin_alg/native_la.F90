@@ -2972,6 +2972,7 @@ INTEGER, INTENT(IN), OPTIONAL :: nfields
 integer(i4), dimension(:), allocatable :: bit_flags
 integer(i4) :: i, j
 INTEGER(i8), ALLOCATABLE, DIMENSION(:) :: lg !< global index of each element
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 IF(oft_env%nprocs>1)CALL oft_abort('Not supported for nprocs>1','mat_save',__FILE__)
 ALLOCATE(lg(self%nr))
@@ -2986,19 +2987,20 @@ DO i=1,self%ni
   END DO
 END DO
 !---
-CALL hdf5_create_file(filename)
+CALL hdf5_open_file(fh,filename,create=.TRUE.)
 !---Save matrix
-CALL hdf5_create_group(filename, path)
-CALL hdf5_write(self%nr,filename,TRIM(path)//'/nr')
-CALL hdf5_write(self%nc,filename,TRIM(path)//'/nc')
-CALL hdf5_write(self%kr,filename,TRIM(path)//'/kr')
-CALL hdf5_write(self%lc,filename,TRIM(path)//'/lc')
-CALL hdf5_write(self%nrg,filename,TRIM(path)//'/nrg')
-CALL hdf5_write(self%ncg,filename,TRIM(path)//'/ncg')
-CALL hdf5_write(self%M,filename,TRIM(path)//'/M')
-CALL hdf5_write(lg,filename,TRIM(path)//'/lg')
-If(PRESENT(bc_flags))CALL hdf5_write(bit_flags,filename,TRIM(path)//'/bc_flags')
-IF(PRESENT(nfields))CALL hdf5_write(nfields,filename,TRIM(path)//'/nfields')
+CALL hdf5_create_group(filename, path,handle=fh)
+CALL hdf5_write(self%nr,filename,TRIM(path)//'/nr',handle=fh)
+CALL hdf5_write(self%nc,filename,TRIM(path)//'/nc',handle=fh)
+CALL hdf5_write(self%kr,filename,TRIM(path)//'/kr',handle=fh)
+CALL hdf5_write(self%lc,filename,TRIM(path)//'/lc',handle=fh)
+CALL hdf5_write(self%nrg,filename,TRIM(path)//'/nrg',handle=fh)
+CALL hdf5_write(self%ncg,filename,TRIM(path)//'/ncg',handle=fh)
+CALL hdf5_write(self%M,filename,TRIM(path)//'/M',handle=fh)
+CALL hdf5_write(lg,filename,TRIM(path)//'/lg',handle=fh)
+If(PRESENT(bc_flags))CALL hdf5_write(bit_flags,filename,TRIM(path)//'/bc_flags',handle=fh)
+IF(PRESENT(nfields))CALL hdf5_write(nfields,filename,TRIM(path)//'/nfields',handle=fh)
+CALL hdf5_close_file(fh)
 DEALLOCATE(lg)
 DEBUG_STACK_POP
 end subroutine mat_save
