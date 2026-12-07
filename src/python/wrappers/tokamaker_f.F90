@@ -93,7 +93,7 @@ TYPE :: tokamaker_instance
   TYPE(multigrid_mesh), POINTER :: ml_mesh => NULL() !< ML mesh container
   TYPE(oft_ml_fem_type), POINTER :: ML_oft_blagrange => NULL() !< Finite element container
   TYPE(gs_factory), POINTER :: device => NULL() !< G-S device object
-  TYPE(gs_eq_ptr), ALLOCATABLE :: gs_equils(:) !< Active G-S equilibrium objects
+  TYPE(gs_eq_ptr), POINTER, DIMENSION(:) :: gs_equils => NULL() !< Active G-S equilibrium objects
   TYPE(fit_constraint_ptr), POINTER, DIMENSION(:) :: recon_constraints => NULL() !< Constraints for equilibrium reconstruction
   TYPE(oft_tmaker_td), POINTER :: gs_td => NULL() !< Time-dependent G-S object
 END TYPE tokamaker_instance
@@ -336,6 +336,7 @@ END DO
 IF(ASSOCIATED(tMaker_obj%r_plot))DEALLOCATE(tMaker_obj%r_plot)
 IF(ASSOCIATED(tMaker_obj%lc_plot))DEALLOCATE(tMaker_obj%lc_plot)
 IF(ASSOCIATED(tMaker_obj%reg_plot))DEALLOCATE(tMaker_obj%reg_plot)
+IF(ASSOCIATED(tMaker_obj%gs_equils))DEALLOCATE(tMaker_obj%gs_equils)
 IF(ASSOCIATED(tMaker_obj%device))THEN
   CALL tMaker_obj%device%delete()
   DEALLOCATE(tMaker_obj%device)
@@ -1785,7 +1786,7 @@ tMaker_obj%device%maxits=settings%maxits
 tMaker_obj%device%nl_tol=settings%nl_tol
 tMaker_obj%mode=settings%mode
 
-IF(ALLOCATED(tMaker_obj%gs_equils))THEN
+IF(ASSOCIATED(tMaker_obj%gs_equils))THEN
   IF(ASSOCIATED(tMaker_obj%gs_equils(1)%eq))THEN
     DO i=1, tMaker_obj%n_eq
       tMaker_obj%gs_equils(i)%eq%mode=tMaker_obj%mode
