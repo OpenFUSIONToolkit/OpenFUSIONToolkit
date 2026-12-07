@@ -579,7 +579,6 @@ ALLOCATE(self%zerob_bc)
 self%zerob_bc%ML_lag_rep=>self%ML_fe_rep
 ALLOCATE(self%zerogrnd_bc)
 self%zerogrnd_bc%ML_lag_rep=>self%ML_fe_rep
-! ALLOCATE(self%gs_solvers(self%n_eq))
 end subroutine gs_setup
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -2736,6 +2735,9 @@ IF(PRESENT(ierr))THEN
 END IF
 end subroutine gs_step
 
+!------------------------------------------------------------------------------
+!> Calculate a single equilibrium using one GS Solver object
+!------------------------------------------------------------------------------
 subroutine gs_solve(self,equil,ierr)
 class(gs_factory), intent(inout) :: self !< G-S factory/device object
 class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
@@ -2750,8 +2752,6 @@ IF(oft_env%pm)THEN
   WRITE(*,'(2A)')oft_indent,'Starting non-linear GS solver (update)'
   CALL oft_increase_indent
 END IF
-! DEALLOCATE(self%gs_solvers)
-! ALLOCATE(self%gs_solvers(1))
 CALL self%gs_solvers(1)%setup(self, equil)
 DO i=1,self%maxits
   CALL self%gs_solvers(1)%step(self, equil, i, converged, step_err)
@@ -3075,7 +3075,6 @@ DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
 DEALLOCATE(vals_tmp)
 !---
 IF(self%compute_chi)CALL equil%get_chi
-! ierr=error_flag
 self%timing(1)=self%timing(1)+(omp_get_wtime()-t0)
 IF(PRESENT(ierr))THEN
   ierr=error_flag

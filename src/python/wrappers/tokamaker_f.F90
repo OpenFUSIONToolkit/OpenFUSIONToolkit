@@ -630,6 +630,7 @@ tMaker_obj%device%timing=0.d0
 CALL tMaker_obj%device%solve(tMaker_obj%gs_equils(1)%eq,ierr)
 IF(vacuum)tMaker_obj%gs_equils(1)%eq%has_plasma=vac_save
 IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
+! Set nonlinear iteration count on GS Solver object
 nl_its=tMaker_obj%device%gs_solvers(1)%nl_its
 END SUBROUTINE tokamaker_solve
 
