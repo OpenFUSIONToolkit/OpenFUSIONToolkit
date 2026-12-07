@@ -628,7 +628,7 @@ ki = d3d.kinetic_inputs(
                   assemble=dict(zeff_candidates=..., zeff_source=..., zeff_rule=dict(thresholds=...), z_imp=6.0,
                                 ti_coverage=..., n_fast=...)),
     beams=dict(time_window=0.02, geometry=<beam lines>, min_power_w=<W>),
-    equilibrium=dict(gfile='g147131.02500', cocos=1))
+    equilibrium=dict(gfile='g147131.02500', cocos='by_ip_sign'))
 print(ki['parts'])          # every part: present, or absent with the reason
 eq = ki['equilibrium']
 data = kinetic_slice_data(ki['measurements'], ki['kinetics'], sources, eq['boundary'], ki['F0'], start=eq['start'],
@@ -646,8 +646,10 @@ driven current together -- the slice uses (`fast_ion_source=`: `'classical_slowi
 in `ki['sources']` and its fast-ion density in the kinetics part when that route is used), the EFIT run's
 g-file written with TokaMaker's writer, its boundary, its g-file geometry (`eq['geometry']`, the beam model's
 geometry as in "From a g-file and measured data to a fit"), the starting flux as a callable of the solver's nodes
-(`eq['start']`) and the starting current (`eq['jphi']`) (`ki['equilibrium']`), the discharge's directions and the
-signed `F0` (`ki['F0']`). A part asked for that cannot be built raises; nothing is skipped silently. Profile units:
+(`eq['start']`) and the starting current (`eq['jphi']`) (`ki['equilibrium']`; `cocos='by_ip_sign'` reads the g-file
+with COCOS 1 or 7 by the measured current direction and checks its signs, `eq['sign_checks']`, refusing a `CURRENT` or
+`BCENTR` of the other sign; or state an index), the discharge's directions and the signed `F0` (`ki['F0']`). A part
+asked for that cannot be built raises; nothing is skipped silently. Profile units:
 an empty or unknown stored unit is refused unless stated (`profiles=dict(..., units={'ITEMPFIT': 'keV'})`; a time
 dimension stored with no unit: `time_axis=(1, 'ms')`). Beam time unit: the power and voltage nodes' time dimension,
 when the file stores no unit for it (as a live fetch does), is taken in the module's `d3d.BEAM_TIME_UNIT` (`'ms'`, the
@@ -682,7 +684,7 @@ EFIT run (`EFIT02`), the time-window and flux-storage rules, the Ip and E-coil u
 coil-turn conversion, `max_dropped` of the MSE step, the IDA-lite time offset (30 ms) and fit grid (201 points), the
 Z_eff rule and its 21 thresholds, carbon as the impurity, the T_i coverage limit (psi_N 0.5), the beam window (100
 ms), off-power (1e4 W) and on-fraction (0.05), the beam model's settings (`n_beamlets=128`, `smoothing_width=0.05`,
-...), the g-file COCOS index, the vertical stability coil pair, the reference radius rule, the FE order and the thread
+...), the vertical stability coil pair, the reference radius rule, the FE order and the thread
 count, and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the profile fits. Values
 with no literature source say "set on the DIII-D validation suite". The EFIT run and the beam tree (`NB`) are the only
 tree names published as defaults; every call still takes its tree names as arguments. The IMAS `nbi` description must come from
@@ -736,7 +738,19 @@ defaults' version; an unknown name is refused); `zeff_thresholds` and `beam_mode
 `out_dir=`) the slice's directory receives `record.json`, `efit.geqdsk` (the anchor) and `fit.geqdsk`, written for a
 converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`). A refused input raises; with
 `on_refusal='record'` it is returned as the status `refused_inputs` with its class, message and stage. Not done yet:
-a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked), and a negative plasma current.
+a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked).
+
+Current and field directions. Both directions of the plasma current and of the toroidal field are taken. The EFIT
+run's g-file is read with the COCOS label of the measured current direction, 1 for Ip > 0 and 7 for Ip < 0
+(`d3d.GFILE_COCOS_BY_IP_SIGN`; not a default, no override), so its flux, `F` and field components -- the poloidal
+field enters the MSE E_r correction -- have their lab signs. A g-file whose `CURRENT` or `BCENTR` has the other sign
+than the measured plasma current or `F0` is refused (`d3d.AnchorDirectionRefused`). The label, the rule and every
+sign check of the file (`CURRENT`, `BCENTR`, `FPOL`, `SIMAG < SIBRY`, `QPSI > 0`) are in `fit.record['anchor']`. The
+beams' co- or counter-current direction is the description's direction times the measured current direction. The
+solver works with a positive plasma current: `fit.record['stats']`, `['q_profile']` (|q|) and `['boundary_solved']`
+come from that solve, as `fit.record['frame']` states with the discharge's directions and the measured Ip; the fit's
+own record (`fit.record['fit_record']`) holds its lab values, and `fit.geqdsk` is written in the facility's
+convention (`CURRENT`, `BCENTR` and `FPOL` signed as in the lab, `SIMAG < SIBRY`, `QPSI > 0`).
 
 Transport-code fast ions instead of the built-in model (explicit only). The fast ions -- pressure, density and driven
 current -- come from the built-in model by default (`fast_ion_source='classical_slowing_down'`: the beams deposited
@@ -810,7 +824,7 @@ and the midplane radius. Known differences from the IDA-lite route on the DIII-D
 | `KineticInputMissing: ... no transport-code run` / `... lacks [...]` | fetch it with `fetch_kinetic(..., transport_tree=...)` |
 | `TransportCodeNotCovered` | the run has no good stored time within `transport_max_offset_s` of the slice: use the built-in model |
 | `TransportCodeRefused: ... orientation mismatch` / `... coordinate mismatch` | the run does not match the discharge's directions or the anchor's flux-surface map: use the built-in model |
-| `PlasmaCurrentDirectionRefused` | a negative plasma current is not supported yet: the EFIT run's g-file is read with COCOS 1, which is right only for a positive current |
+| `AnchorDirectionRefused` | the EFIT run's g-file of the slice has a `CURRENT` or `BCENTR` of the other sign than the measured plasma current or `F0`: check that the g-file and the measurements are of the same discharge and run |
 | `SolverOutputBuffered` | set `GFORTRAN_UNBUFFERED_PRECONNECTED=y` before Python starts |
 
 ### Optional checks
