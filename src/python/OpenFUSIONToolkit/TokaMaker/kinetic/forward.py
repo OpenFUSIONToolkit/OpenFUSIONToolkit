@@ -266,9 +266,10 @@ def solver_build():
       agree; any disagreement (a Python package of one build with the library of another) raises ``RuntimeError``,
       because the settings structure would be misaligned;
     * ``cut_cell_setting``: the name of that setting (``lcfs_rule`` or ``lcfs_cut_cells``), None without one;
-    * ``liboftpy_path``, ``liboftpy_sha256``: the library file that was loaded and its hash.  The hash is the
-      reliable build identifier: the package version and the revision in the solver's banner are the same for a
-      patched and an unpatched build of one revision;
+    * ``liboftpy_file``, ``liboftpy_sha256``: the file name of the library that was loaded (not its directory: where
+      a build is installed is not part of the record) and its hash.  The hash is the reliable build identifier: the
+      package version and the revision in the solver's banner are the same for a patched and an unpatched build of
+      one revision;
     * ``tokamaker_python_sha256``: hashes of the TokaMaker Python files that define the settings and the structure;
     * ``oft_version``: the package's version string (not build-specific, see above).
     """
@@ -294,15 +295,20 @@ def solver_build():
                                                              ("TokaMaker/_interface.py", tm_interface))}
     build = dict(provides_lcfs_cut_cells=bool(in_python), cut_cell_setting=name,
                  library_symbol=symbol,
-                 oft_python=os.path.dirname(os.path.abspath(OpenFUSIONToolkit.__file__)),
                  oft_version=getattr(OpenFUSIONToolkit, "__version__", None),
-                 liboftpy_path=lib_path,
+                 liboftpy_file=os.path.basename(lib_path) if lib_path else None,
                  liboftpy_sha256=_sha256(lib_path) if lib_path and os.path.isfile(lib_path) else None,
                  tokamaker_python_sha256={n: _sha256(p) for n, p in py_files.items()},
                  identifier_note="liboftpy_sha256 identifies the build; oft_version and the solver banner's revision "
                                  "do not distinguish a patched from an unpatched build of one revision")
     _BUILD_CACHE["build"] = build
     return _copy_build(build)
+
+
+def _build_name(build):
+    '''The library of a build record as text for a message: file name and the start of its hash.'''
+    sha = build.get("liboftpy_sha256")
+    return f"{build.get('liboftpy_file')}, sha256 {sha[:12] if sha else None}"
 
 
 def _copy_build(build):
@@ -647,8 +653,8 @@ def configure_cut_cells(gs, option, build):
         raise RuntimeError(f"the TokaMaker settings (cut-cell setting {CUT_CELL_SETTING} present: {provided}) "
                            f"disagree with the build record ({build['provides_lcfs_cut_cells']})")
     if option == "on" and not provided:
-        raise RuntimeError(f"lcfs_cut_cells='on' but this OpenFUSIONToolkit build ({build.get('liboftpy_path')}) has "
-                           f"no {CUT_CELL_SETTING} setting")
+        raise RuntimeError(f"lcfs_cut_cells='on' but this OpenFUSIONToolkit build ({_build_name(build)}) has no "
+                           f"{CUT_CELL_SETTING} setting")
     want = bool(provided and option != "off")
     if provided:
         setattr(gs.settings, name, CUT_CELL_SETTINGS[name][0 if want else 1])
@@ -656,7 +662,7 @@ def configure_cut_cells(gs, option, build):
     if not provided:
         reason = ("the solver build does not provide the setting: the plasma source at the boundary uses the build's "
                   "point test of each quadrature point")
-        _notice_once("not_provided", f"TokaMaker.kinetic: this OpenFUSIONToolkit build ({build.get('liboftpy_path')}) "
+        _notice_once("not_provided", f"TokaMaker.kinetic: this OpenFUSIONToolkit build ({_build_name(build)}) "
                      f"has no {CUT_CELL_SETTING} setting; the forward solves run without the cut-cell quadrature at "
                      "the last closed flux surface (as before). Solves with a pressure gradient or current that is "
                      "finite at the boundary may then cycle or stall.")
@@ -722,7 +728,6 @@ class ForwardModel:
                  oft_env=None, case_id="case", ip=None, generation_coil_reg=None, reference_points=None, speed=None):
         from OpenFUSIONToolkit import OFT_env
         from OpenFUSIONToolkit.TokaMaker import TokaMaker
-        import OpenFUSIONToolkit
         self.settings = settings or ForwardSettings()
         s = self.settings
         if not s.vsc:
@@ -734,7 +739,7 @@ class ForwardModel:
         self.solver_build = solver_build()
         if s.lcfs_cut_cells == "on" and not self.solver_build["provides_lcfs_cut_cells"]:
             raise RuntimeError(f"lcfs_cut_cells='on' but this OpenFUSIONToolkit build "
-                               f"({self.solver_build['liboftpy_path']}) has no {CUT_CELL_SETTING} setting")
+                               f"({_build_name(self.solver_build)}) has no {CUT_CELL_SETTING} setting")
         self.env = oft_env if oft_env is not None else OFT_env(nthreads=s.nthreads)
         self.gs = TokaMaker(self.env)
         pts, lc, reg, coil_dict, cond_dict = mesh
@@ -745,7 +750,6 @@ class ForwardModel:
         self.F0 = float(F0)
         self.defaults = self._read_settings()
         self.iteration_limit = self._configure_iteration_limit(maxits)
-        self.oft_path = os.path.dirname(os.path.abspath(OpenFUSIONToolkit.__file__))
         self.n_solves = 0
         self.iteration_log = []
         self.history = []
@@ -986,7 +990,7 @@ class ForwardModel:
     def settings_record(self):
         """Case-level settings: OFT build and defaults, the cut-cell setting, every row and weight, coil roles,
         anchor."""
-        return dict(settings=self.settings.as_dict(), oft_python=self.oft_path, oft_defaults=self.defaults,
+        return dict(settings=self.settings.as_dict(), oft_defaults=self.defaults,
                     oft_settings_now=self._read_settings(), oft_settings_expected=dict(self.expected_settings),
                     F0=self.F0, rows=self.rows_record,
                     solver=self.solver_record(), n_solves=self.n_solves,

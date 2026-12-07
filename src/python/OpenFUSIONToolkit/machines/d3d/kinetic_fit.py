@@ -749,9 +749,19 @@ def _sha256(p):
     return h.hexdigest()
 
 
+#: The memory address in an object's repr (``<... object at 0x7f...>``): removed before a repr is written, so a record
+#: names the object's class (or function) and never an address that changes from run to run.
+_ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
+
+
+def _repr_without_address(o):
+    return _ADDRESS.sub("", repr(o))[:300]
+
+
 def jsonable(o):
     '''``o`` with numpy values, dataclasses and tuples made JSON-ready (non-finite floats as None / "inf"; anything
-    else not representable as its ``repr``)'''
+    else not representable as its ``repr`` without the memory address, e.g. ``<scipy.interpolate._cubic.
+    PchipInterpolator object>``)'''
     if isinstance(o, dict):
         return {str(k): jsonable(v) for k, v in o.items()}
     if isinstance(o, (list, tuple)):
@@ -770,10 +780,10 @@ def jsonable(o):
         try:
             return jsonable(dataclasses.asdict(o))
         except Exception:  # noqa: BLE001 -- not representable: its repr
-            return repr(o)[:300]
+            return _repr_without_address(o)
     if isinstance(o, (str, int, float, bool)) or o is None:
         return o
-    return repr(o)[:300]
+    return _repr_without_address(o)
 
 
 def resolve_settings(overrides):

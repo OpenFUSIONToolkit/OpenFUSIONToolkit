@@ -830,6 +830,51 @@ def test_output_grid_of_the_written_gfile(tmp_path, device, fake_fit):
             d3d.fit_kinetic_slice(path, T, setup_only=True, output_grid=bad, **ins)
 
 
+class _Opaque:
+    '''An object without a JSON form and with the default repr (which names its memory address)'''
+
+
+def test_record_holds_no_memory_address_and_no_source_tree_path(tmp_path, device, fake_fit, monkeypatch):
+    '''The written record of two runs of one slice: no memory address (an object without a JSON form is written as
+    its repr without the address, i.e. its class or function), no path into the installed package or its library
+    (the solver build is recorded by file name and hash); apart from the output directory the two records are
+    identical.'''
+    import OpenFUSIONToolkit
+    roots = [os.path.dirname(os.path.abspath(OpenFUSIONToolkit.__file__))]
+    try:
+        from OpenFUSIONToolkit import _interface
+        from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
+        build = FW.solver_build()
+        roots += [os.path.dirname(os.path.abspath(_interface.oftpy_lib._name)),
+                  os.path.dirname(os.path.realpath(_interface.oftpy_lib._name))]
+    except (ImportError, OSError, AttributeError):         # no library loaded: the record part only
+        build = None
+    init = _FakeResult.__init__
+
+    def with_objects(self, sl, written):
+        init(self, sl, written)
+        lag = dict(to_rho=PchipInterpolator([0.0, 0.5, 1.0], [0.0, 0.6, 1.0]), rule=lambda x: x)
+        self.record["center"] = dict(snap=_Opaque(), lag=lag, geometry=dict(snap=_Opaque(), lag=dict(lag)))
+        self.record["forward"] = dict(solver=dict(build=build))
+    monkeypatch.setattr(_FakeResult, "__init__", with_objects)
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    text = {}
+    for n in ("a", "b"):
+        fit = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / n), **ins)
+        assert fit.status == "converged"
+        with open(tmp_path / n / "record.json") as fh:
+            text[n] = fh.read()
+        assert not re.search(r"0x[0-9a-fA-F]+", text[n])
+        assert not any(r in text[n] for r in roots)
+        c = json.loads(text[n])["fit_record"]["center"]
+        assert c["snap"] == f"<{__name__}._Opaque object>"
+        assert c["lag"]["to_rho"].startswith("<scipy.interpolate.") and c["lag"]["to_rho"].endswith(
+            ".PchipInterpolator object>")
+        assert c["lag"]["rule"].startswith("<function test_record_holds_no_memory_address")
+    assert text["a"].replace(str(tmp_path / "a"), "OUT") == text["b"].replace(str(tmp_path / "b"), "OUT")
+
+
 def test_mse_sigma_rescore_steers_nothing(tmp_path, device, fake_fit, monkeypatch):
     '''record["mse_sigma_rescore"] after a fit: the fitted state's MSE chi2, total and per chord, recomputed with the
     other sigma -- on the IDA-lite route with the k-file's SGAMMA / FWTGAM, on the profile-fit route with the EFIT

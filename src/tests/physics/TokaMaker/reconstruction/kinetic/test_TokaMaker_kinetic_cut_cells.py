@@ -49,7 +49,7 @@ class _GS:
 
 
 def _build(provides):
-    return dict(provides_lcfs_cut_cells=provides, liboftpy_path="/x/liboftpy.so", liboftpy_sha256="0" * 64)
+    return dict(provides_lcfs_cut_cells=provides, liboftpy_file="liboftpy.so", liboftpy_sha256="0" * 64)
 
 
 @pytest.fixture
@@ -154,10 +154,18 @@ def test_solver_build_record_of_the_installed_build(monkeypatch):
     names = set(FW.CUT_CELL_SETTINGS) & set(vars(_core.tokamaker_settings()))
     assert b["provides_lcfs_cut_cells"] == bool(names) and len(names) <= 1
     assert b["cut_cell_setting"] == (names.pop() if names else None)
-    assert os.path.isfile(b["liboftpy_path"])
-    with open(b["liboftpy_path"], "rb") as f:
+    from OpenFUSIONToolkit import _interface
+    lib = _interface.oftpy_lib._name                     # the loaded library: its name and hash are recorded
+    assert b["liboftpy_file"] == os.path.basename(lib)
+    with open(lib, "rb") as f:
         assert b["liboftpy_sha256"] == hashlib.sha256(f.read()).hexdigest()
     assert set(b["tokamaker_python_sha256"]) == {"TokaMaker/_core.py", "TokaMaker/_interface.py"}
+    # where the build is installed is not in the record: no directory of the package or of the library
+    import OpenFUSIONToolkit
+    roots = {os.path.dirname(os.path.abspath(OpenFUSIONToolkit.__file__)), os.path.dirname(os.path.abspath(lib)),
+             os.path.dirname(os.path.realpath(lib))}
+    text = repr(b)
+    assert "oft_python" not in b and not any(r in text for r in roots)
     assert FW.solver_build() == b                        # cached, and a copy
     b2 = FW.solver_build()
     b2["tokamaker_python_sha256"].clear()
