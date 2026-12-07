@@ -105,7 +105,10 @@ def test_strike_pt():
     for sp in strike_pts:
         sp_on_lim = False
         for i, rz in enumerate(eqdsk['rzlim'][:-1]):
-            area = 0.5 * np.linalg.norm(np.cross(sp - rz, sp - eqdsk['rzlim'][i+1]))
+            area = 0.5 * np.linalg.norm(
+                np.cross(
+                    np.append(sp, 0) - np.append(rz, 0),
+                    np.append(sp, 0) - np.append(eqdsk['rzlim'][i+1], 0)))
             if area > 1e-3:
                 sp_on_lim = True
                 break
