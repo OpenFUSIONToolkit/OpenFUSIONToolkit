@@ -855,8 +855,8 @@ def test_beam_tree_and_efit_support_defaults(tmp_path, device):
 def test_profile_fits_only_when_named(tmp_path, device):
     '''Without an IDA-lite file the default route is refused with a message naming profile_source; the profile fits
     are used only with profile_source="profile_fits": on normalized toroidal rho, Z_eff from the named carbon-density
-    candidate, no midplane radius, the IDA-lite file (when given) supplying only the MSE E_r and the T_i coverage
-    points, each source stated in the record.'''
+    candidate, no midplane radius, each source stated in the record.  An IDA-lite file given with the profile fits is
+    refused (nothing of that route comes from it).'''
     path = str(tmp_path / "d.h5")
     d3d.fetch_kinetic(5, path, sfile.conn(tmp_path), times=[T], efit_tree=TREE, device=device, profile_tree="PROF",
                       execute=kinetic_host())
@@ -868,9 +868,14 @@ def test_profile_fits_only_when_named(tmp_path, device):
         d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="zipfit", ida_lite=ida, **ins)
     with pytest.raises(d3d.KineticOverrideRefused, match="apply only with profile_source='profile_fits'"):
         d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_tree="PROF", **ins)
-    a = d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, **ins)
-    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_source="profile_fits", **ins)
+    with pytest.raises(d3d.KineticOverrideRefused, match="ida_lite: an IDA-lite file is not taken with "
+                                                         "profile_source='profile_fits'"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_source="profile_fits", **ins)
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=None, profile_source="profile_fits",
+                                on_refusal="record", **ins)
     assert fit.status == "setup_only" and fit.record["profile_source"] == "profile_fits"
+    assert fit.record["ida_lite"] is None and fit.record["kinetics"]["ida_lite"] is None
+    a = d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, **ins)
     kin = fit.inputs["slice_data"].kinetics
     assert kin.coordinate == "rho_tor_norm" and a.inputs["slice_data"].kinetics.coordinate == "psi_n"
     k = fit.record["kinetics"]
@@ -878,20 +883,16 @@ def test_profile_fits_only_when_named(tmp_path, device):
     assert k["profile_fits"]["coverage"]["EDENSFIT"]["bracket"] == [1, 2]
     so = k["sources_of"]
     assert so["profiles"].startswith("profile fits of PROF") and so["midplane_radius"] == "not supplied"
-    assert so["mse_er"].startswith("IDA-lite file") and so["ti_coverage_points"].startswith("IDA-lite file")
+    assert so["mse_er"].startswith("EFIT's own MSE E_r correction")
+    assert so["ti_coverage_points"].startswith("profile fits of PROF ITEMPFIT input points")
     assert "checked rule is not used" in so["zeff"]
-    # the same MSE E_r correction as the IDA-lite route (the IDA-lite file supplies it in both)
-    me_a, me_z = (f.inputs["slice_data"].measurements.groups["mse"] for f in (a, fit))
-    assert np.array_equal(me_a.measured, me_z.measured)
     # n_e on rho: the profile fits' values at rho (linear onto the 201-point grid)
     x = np.linspace(0.0, 1.0, 201)
     ref = np.interp(x, sfile.RHO, 5e19 * (1.05 - sfile.RHO ** 2))
     assert np.allclose(kin.profiles_at(rho=x)["ne"], ref, rtol=1e-12)
     with pytest.raises(d3d.KineticOverrideRefused, match="Z_eff is the named candidate"):
-        d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_source="profile_fits",
-                              zeff_source="checked", **ins)
-    # without an IDA-lite file the MSE is EFIT's own E_r-corrected MSE (test_profile_fits_without_ida_lite); the
-    # E_r from the profile fits is not an option of the front end
+        d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits", zeff_source="checked", **ins)
+    # the E_r from the profile fits is not an option of the front end
     with pytest.raises(d3d.KineticOverrideRefused, match="unknown override\\(s\\) \\['profile_fit_er'\\]"):
         d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits",
                               profile_fit_er={"rotation_sign": 1, "poloidal_rotation": "neglected"}, **ins)
@@ -1033,9 +1034,10 @@ def test_profile_fits_without_ida_lite(tmp_path, device):
     assert g["n"] == 3 and g["n_valid"] == 2 and g["meta"]["er_corrected"] is True
     assert fit.record["mse_er_correction"]["route"].startswith("EFIT's own")
     assert fit.record["mse_er_correction"]["kfile"]["kfile"] == "k000005.02510"
-    # the default route and the profile fits with an IDA-lite file read neither the switch-on store nor the points
-    for f in (d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, **ins),
-              d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_source="profile_fits", **ins)):
+    # the default route reads neither the switch-on store nor the points; the profile fits refuse an IDA-lite file
+    with pytest.raises(d3d.KineticOverrideRefused, match="ida_lite: an IDA-lite file is not taken"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, profile_source="profile_fits", **ins)
+    for f in (d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=ida, **ins),):
         assert "mse_from_kfile" not in f.record["measurements"]["options"]
         assert f.record["measurements"]["options"]["er_corrected"] is False
         assert f.record["kinetics"]["sources_of"]["mse_er"].startswith("IDA-lite file")
