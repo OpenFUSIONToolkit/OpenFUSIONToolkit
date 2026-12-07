@@ -659,7 +659,10 @@ data is refused); the full energy from the time-dependent voltage, else from the
 node and rule used are recorded per beam (`ki['beam_record']`).
 Profiles from an IDA-lite file: `profiles=dict(ida_lite=dict(path=..., time_unit='ms', max_offset_s=...),
 fallback='profile_fits', max_gap_s=..., coordinate=...)` reads n_e, T_e, the carbon temperature (as T_i), the carbon
-density and rotation on the file's psi_N (`d3d.ida_lite_profiles`). The profile fits of the discharge file are an
+density and rotation on the file's psi_N (`d3d.ida_lite_profiles`). With `max_offset_s` the slice takes the nearest
+stored time; a slice exactly halfway between two stored times (distances equal within 1e-9 s, `d3d.TIE_ROUNDOFF_S`)
+takes the earlier one, the rule of the transport-code time (`d3d.nearest_stored_time`), and the choice is recorded
+(`time_choice`: stored time, offset, tie, rule). The profile fits of the discharge file are an
 explicit alternative, never a default: they are used in place of an absent or non-covering IDA-lite file only when
 you state `fallback='profile_fits'` (with the default `fallback=None` such a slice is refused); the route used is
 recorded (`ki['profiles']['route']`).
@@ -735,7 +738,12 @@ defaults' version; an unknown name is refused); `zeff_thresholds` and `beam_mode
 `setup_only=True` stops before the first solve and returns the assembled inputs (`fit.inputs['slice_data']`, the
 `kinetic_slice_data`, with the measurement set, kinetic inputs, sources, beams and machine). With a case (or
 `out_dir=`) the slice's directory receives `record.json`, `efit.geqdsk` (the anchor) and `fit.geqdsk`, written for a
-converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`). A refused input raises; with
+converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`). `record.json` holds no memory
+address and no path into the installed package: an object without a JSON form is written by its class or function
+name, and the solver build by its library's file name and hash (`liboftpy_file`, `liboftpy_sha256`); the paths you
+give (discharge file, mesh, IDA-lite file, beam description, output directory) are recorded as given, so two runs of
+one slice from two install locations differ only there. The IDA-lite time the slice used is in
+`fit.record['kinetics']['ida_lite']['time_choice']`. A refused input raises; with
 `on_refusal='record'` it is returned as the status `refused_inputs` with its class, message and stage. Not done yet:
 a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked).
 
