@@ -20,7 +20,7 @@ The COCOS label of the EFIT run's g-file is not a default and cannot be replaced
 of the plasma current (:data:`.fit_inputs.GFILE_COCOS_BY_IP_SIGN`).
 '''
 #: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).
-KINETIC_DEFAULTS_VERSION = 5
+KINETIC_DEFAULTS_VERSION = 6
 
 _VALIDATION = "set on the DIII-D validation suite"
 
@@ -58,8 +58,13 @@ KINETIC_DEFAULTS = {
     "mse_er_max_dropped": dict(value=1, source=_VALIDATION),
     "profile_max_offset_s": dict(value=0.030, source="nearest stored IDA-lite time at most this far from the "
                                                      "slice; " + _VALIDATION),
-    "profile_grid_points": dict(value=201, source="psi_N 0..1, the file's profiles interpolated linearly "
+    "profile_grid_points": dict(value=201, source="psi_N 0..1 (normalized toroidal rho 0..1 for the profile "
+                                                  "fits), the file's profiles resampled by profile_resample "
                                                   "(profile_on_grid); " + _VALIDATION),
+    "profile_resample": dict(value="pchip", source="the resample of the file's profiles onto the profile grid: "
+                                                   "'pchip' (shape-preserving cubic through the file's own points, "
+                                                   "no overshoot) or 'linear' (the earlier resample, kept for the "
+                                                   "resolution study's bridge arm)"),
     "profile_fit_time_axis": dict(value=(1, "ms"), source="the profile fits' time dimension and its unit when the "
                                                           "file states none (OMAS d3d core-profiles mapping: "
                                                           "dim_of(node, 1) in ms)"),

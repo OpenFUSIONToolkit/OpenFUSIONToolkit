@@ -847,22 +847,51 @@ def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
     return out
 
 
-def profile_on_grid(x, grid, values, what):
-    '''Values given on ``grid`` (e.g. an IDA-lite file's psi_N) at ``x`` by linear interpolation; ``x`` outside
-    ``grid`` (beyond 1e-9) is refused: no extrapolation.'''
+#: Methods of :func:`profile_on_grid`: ``"pchip"`` (the default) and ``"linear"`` (the earlier resample, kept for
+#: one arm of the resolution study).
+PROFILE_RESAMPLE_METHODS = ("pchip", "linear")
+
+
+def profile_on_grid(x, grid, values, what, method="pchip"):
+    '''Values given on ``grid`` (e.g. an IDA-lite file's psi_N) at ``x``; ``x`` outside ``grid`` (beyond 1e-9) is
+    refused: no extrapolation.
+
+    ``method="pchip"`` (default): the shape-preserving piecewise cubic Hermite interpolant (scipy
+    ``PchipInterpolator``) through the file's own finite points; between two points it stays between their values
+    (no overshoot: a non-negative profile or uncertainty stays non-negative), and at a point of the file it returns
+    that point's value exactly.  Where the file holds no value (not finite), the result holds none either, at the
+    same ``x`` as the linear resample (no gap is bridged).  ``method="linear"``: linear interpolation
+    (``np.interp``), the earlier resample.'''
     x = np.asarray(x, float)
     grid = np.asarray(grid, float)
+    if method not in PROFILE_RESAMPLE_METHODS:
+        raise ValueError(f"{what}: method must be one of {PROFILE_RESAMPLE_METHODS}, not {method!r}")
     if np.any(x < grid[0] - 1e-9) or np.any(x > grid[-1] + 1e-9):
         raise ValueError(f"{what}: outside the file's grid: refused")
-    return np.interp(x, grid, values)
+    lin = np.interp(x, grid, values)
+    if method == "linear":
+        return lin
+    from scipy.interpolate import PchipInterpolator
+    values = np.asarray(values, float)
+    if grid.ndim != 1 or values.shape != grid.shape or np.any(np.diff(grid) <= 0):
+        raise ValueError(f"{what}: the file's grid is not strictly increasing with one value per point: refused")
+    ok = np.isfinite(values)
+    if np.sum(ok) < 2:
+        raise ValueError(f"{what}: fewer than two finite points in the file: refused")
+    out = PchipInterpolator(grid[ok], values[ok], extrapolate=False)(np.clip(x, grid[0], grid[-1]))
+    k = np.clip(np.searchsorted(grid, x), 0, grid.size - 1)
+    at = grid[k] == x                                    # the file's own points: their values exactly
+    out[at] = values[k[at]]
+    out[np.isnan(lin)] = np.nan
+    return out
 
 
-def ida_lite_zeff_inputs(profiles, x, *, slice_time, thresholds, label=None):
+def ida_lite_zeff_inputs(profiles, x, *, slice_time, thresholds, label=None, method="pchip"):
     '''The effective-charge candidates and rule of the checked-source Z_eff rule
     (``TokaMaker.kinetic.zeff_sources``, ``zeff_source="checked"``) from an IDA-lite read
     (:func:`ida_lite_profiles` with ``nodes`` holding ``"ZDENSFIT"``, ``quantities`` holding ``"zeff"`` and
     ``"q"``, and ``raw_points`` holding ``"ZDENSFIT"`` when the file has them), on the fit's psi_N grid ``x``
-    (:func:`profile_on_grid`).
+    (:func:`profile_on_grid` with ``method``, the values and their uncertainties alike).
 
     Candidates: ``"cer_carbon"`` (kind ``"impurity_density"``: the carbon density with its uncertainty and the raw
     carbon-density points as ``fit_points``) and ``"vb_zeff"`` (kind ``"zeff"``: the file's effective charge with its
@@ -878,20 +907,20 @@ def ida_lite_zeff_inputs(profiles, x, *, slice_time, thresholds, label=None):
         if need not in (profiles.get(where) or {}):
             raise ValueError(f"ida_lite_zeff_inputs: the read has no {need!r} in {where!r}")
     cands = {"cer_carbon": dict(kind="impurity_density",
-                                value=profile_on_grid(x, g, profiles["values"]["ZDENSFIT"], "n_12C6"),
+                                value=profile_on_grid(x, g, profiles["values"]["ZDENSFIT"], "n_12C6", method),
                                 provenance=f"{lab} n_12C6"),
-             "vb_zeff": dict(kind="zeff", value=profile_on_grid(x, g, profiles["quantities"]["zeff"], "Zeff"),
+             "vb_zeff": dict(kind="zeff", value=profile_on_grid(x, g, profiles["quantities"]["zeff"], "Zeff", method),
                              provenance=f"{lab} Zeff")}
     if "ZDENSFIT" in profiles.get("errors", {}):
-        cands["cer_carbon"]["sigma"] = profile_on_grid(x, g, profiles["errors"]["ZDENSFIT"], "n_12C6 sigma")
+        cands["cer_carbon"]["sigma"] = profile_on_grid(x, g, profiles["errors"]["ZDENSFIT"], "n_12C6 sigma", method)
     if "zeff" in profiles.get("quantity_errors", {}):
-        cands["vb_zeff"]["sigma"] = profile_on_grid(x, g, profiles["quantity_errors"]["zeff"], "Zeff sigma")
+        cands["vb_zeff"]["sigma"] = profile_on_grid(x, g, profiles["quantity_errors"]["zeff"], "Zeff sigma", method)
     raw = (profiles.get("raw_points") or {}).get("ZDENSFIT")
     if raw is not None:
         cands["cer_carbon"]["fit_points"] = dict(value=raw["value"], sigma=raw["sigma"], psi_N=raw["psi_N"],
                                                  label=f"{lab} raw impurity-density points")
     rule = dict(slice_time=slice_time, thresholds=dict(thresholds),
-                q=np.abs(profile_on_grid(x, g, profiles["quantities"]["q"], "q")))
+                q=np.abs(profile_on_grid(x, g, profiles["quantities"]["q"], "q", method)))
     if profiles.get("slice_window") is not None:
         rule["slice_window"] = tuple(profiles["slice_window"])
     return cands, rule

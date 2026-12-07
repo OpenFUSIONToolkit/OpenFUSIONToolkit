@@ -819,6 +819,7 @@ def _check_grid_settings(K, overrides):
     different ``profile_grid_points`` override is refused (it sets that grid itself).'''
     from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import check_profile_points
     from OpenFUSIONToolkit.TokaMaker.kinetic.forward import check_fe_order
+    from . import profiles as pr
     try:
         check_fe_order(K["fe_order"])
         if K["profile_points"] is not None:
@@ -829,6 +830,9 @@ def _check_grid_settings(K, overrides):
     except ValueError as e:
         raise KineticOverrideRefused(str(e)) from None
     _output_grid(K["output_grid"])
+    if K["profile_resample"] not in pr.PROFILE_RESAMPLE_METHODS:
+        raise KineticOverrideRefused(f"profile_resample must be one of {pr.PROFILE_RESAMPLE_METHODS}, not "
+                                     f"{K['profile_resample']!r}")
 
 
 def _profile_points_record(n):
@@ -1350,6 +1354,14 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                                  "kfile": ki["slice_tables"].meta["uncertainty_source"]["nodes"]["mse"]})
     stage[0] = "kinetics"
     x = np.linspace(0.0, 1.0, int(K["profile_grid_points"]) if npts is None else npts)
+    rs = K["profile_resample"]
+    fgrid = np.asarray(pf["x"] if fits else ida["x"], float)
+    rec["profile_resample"] = dict(
+        method=rs, grid_points=int(x.size), coordinate=PROFILE_FIT_COORDINATE if fits else "psi_n",
+        file_points=int(fgrid.size), file_points_in_0_1=int(np.sum((fgrid >= 0.0) & (fgrid <= 1.0))),
+        rule=("PCHIP (shape-preserving cubic, scipy PchipInterpolator) through the file's own finite points, their "
+              "values reproduced at them" if rs == "pchip" else "linear interpolation (np.interp)") +
+        "; refused outside the file's grid (no extrapolation); values and uncertainties alike")
     if fpts is None:
         raw_ti = None if ida is None else (ida.get("raw_points") or {}).get("ITEMPFIT")
         tip = (dict(value=np.zeros(0), sigma=np.zeros(0), psi_N=np.zeros(0)) if raw_ti is None else
@@ -1359,16 +1371,17 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
         tip, tip_label, tip_rec = _profile_fit_ti_points(fpts, geo, flabel, t)
         rec["ti_coverage_points"] = tip_rec           # the record of the points, before the check may refuse
     if not fits:
-        cands, rule = pr.ida_lite_zeff_inputs(ida, x, slice_time=t, thresholds=K["zeff_thresholds"], label=ilabel)
+        cands, rule = pr.ida_lite_zeff_inputs(ida, x, slice_time=t, thresholds=K["zeff_thresholds"], label=ilabel,
+                                              method=rs)
         zsrc, coord = K["zeff_source"], "psi_n"
         midplane = pr.ida_lite_midplane_radius(ida, label=ilabel)
         v = ida["values"]
-        ne, te, ti = (pr.profile_on_grid(x, ida["x"], v[n], q) for n, q in (("EDENSFIT", "n_e"),
-                                                                          ("ETEMPFIT", "T_e"), ("ITEMPFIT", "T_C")))
+        ne, te, ti = (pr.profile_on_grid(x, ida["x"], v[n], q, rs) for n, q in (("EDENSFIT", "n_e"),
+                                                                              ("ETEMPFIT", "T_e"), ("ITEMPFIT", "T_C")))
         plabel, prov = ilabel, dict(ne=f"{ilabel} n_e", te=f"{ilabel} T_e", ti=f"{ilabel} T_12C6 (T_i = T_C)")
     else:
         v = pf["values"]
-        ne, te, ti, nz = (pr.profile_on_grid(x, pf["x"], v[n], f"{flabel} {n}") for n in _FIT_NODES)
+        ne, te, ti, nz = (pr.profile_on_grid(x, pf["x"], v[n], f"{flabel} {n}", rs) for n in _FIT_NODES)
         cands = {_FIT_CANDIDATE: dict(kind="impurity_density", value=nz,
                                       provenance=f"profile fit ZDENSFIT of {pf['source']}")}
         rule, zsrc, coord, midplane = None, _FIT_CANDIDATE, PROFILE_FIT_COORDINATE, None
@@ -1462,7 +1475,8 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                                                 max=float(np.max(pf["x"]))),
                                coordinate=PROFILE_FIT_COORDINATE, max_gap_s=K["profile_fit_max_gap_s"],
                                time_axis=list(K["profile_fit_time_axis"]),
-                               grid=f"normalized toroidal rho 0..1, {x.size} points (linear interpolation)"),
+                               grid=f"normalized toroidal rho 0..1, {x.size} points ("
+                               + ("linear interpolation)" if rs == "linear" else "PCHIP through the fit's points)")),
                            sources_of=sources_of,
                            zeff_source=kin.record.get("zeff_source"), zeff_rule=kin.record.get("zeff_rule"),
                            ti_coverage=kin.record.get("ti_coverage"), warnings_pass0=w0, warnings=w1,

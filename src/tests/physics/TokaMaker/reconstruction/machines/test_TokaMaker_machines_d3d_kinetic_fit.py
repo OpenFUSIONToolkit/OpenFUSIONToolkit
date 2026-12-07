@@ -17,6 +17,7 @@ import subprocess
 import h5py
 import numpy as np
 import pytest
+from scipy.interpolate import PchipInterpolator
 
 import test_TokaMaker_machines_d3d as base
 import test_TokaMaker_machines_d3d_kinetic as kinetic
@@ -454,7 +455,7 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     assert fit.inputs["reconstruction"].forward_settings.fe_order == 2
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 5
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 6
     a = rec["anchor"]
     assert a["cocos"] == d3d.GFILE_COCOS_BY_IP_SIGN[ip_sign] == (1 if ip_sign > 0 else 7)
     assert a["cocos_rule"].startswith(f"by the sign of the measured plasma current ({ip_sign:+.0f})")
@@ -678,6 +679,30 @@ def test_profile_points_set_every_profile_grid(tmp_path, device, n):
             d3d.fit_kinetic_slice(path, T, setup_only=True, profile_points=bad, **ins)
     with pytest.raises(d3d.KineticOverrideRefused, match="drop the profile_grid_points override"):
         d3d.fit_kinetic_slice(path, T, setup_only=True, profile_points=n, profile_grid_points=201, **ins)
+
+
+def test_profile_resample_setting(tmp_path, device):
+    '''profile_resample (default "pchip") selects the resample of the IDA-lite file's profiles onto the profile
+    grid: PCHIP through the file's own points, or "linear" (np.interp, the earlier resample); recorded with the
+    file's point count; any other value is refused before anything is read.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    assert d3d.KINETIC_DEFAULTS["profile_resample"]["value"] == "pchip"
+    d = d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
+    lin = d3d.fit_kinetic_slice(path, T, setup_only=True, profile_resample="linear", **ins)
+    ida = d3d.ida_lite_profiles(ins["ida_lite"], T, time_unit="ms", max_offset_s=0.03)
+    x = d.inputs["slice_data"].kinetics.x
+    g, ne = ida["x"], ida["values"]["EDENSFIT"]
+    assert np.array_equal(d.inputs["slice_data"].kinetics.ne, d3d.profile_on_grid(x, g, ne, "n_e"))
+    assert np.array_equal(lin.inputs["slice_data"].kinetics.ne, np.interp(x, g, ne))
+    r, rl = d.record["profile_resample"], lin.record["profile_resample"]
+    assert r["method"] == "pchip" and rl["method"] == "linear" and r["coordinate"] == "psi_n"
+    assert r["grid_points"] == 201 and r["file_points"] == g.size
+    assert r["file_points_in_0_1"] == int(np.sum((g >= 0) & (g <= 1)))
+    assert lin.record["front_end"]["values"]["profile_resample"] == "linear"
+    for bad in ("cubic", None, 1):
+        with pytest.raises(d3d.KineticOverrideRefused, match="profile_resample must be one of"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, profile_resample=bad, **ins)
 
 
 def test_fe_order_through_the_one_call_fit(tmp_path, device):
@@ -934,10 +959,18 @@ def test_profile_fits_only_when_named(tmp_path, device):
     assert so["mse_er"].startswith("EFIT's own MSE E_r correction")
     assert so["ti_coverage_points"].startswith("profile fits of PROF ITEMPFIT input points")
     assert "checked rule is not used" in so["zeff"]
-    # n_e on rho: the profile fits' values at rho (linear onto the 201-point grid)
+    # n_e on rho: the profile fits' values at rho (PCHIP onto the 201-point grid by default; linear when named)
     x = np.linspace(0.0, 1.0, 201)
-    ref = np.interp(x, sfile.RHO, 5e19 * (1.05 - sfile.RHO ** 2))
-    assert np.allclose(kin.profiles_at(rho=x)["ne"], ref, rtol=1e-12)
+    ne_file = 5e19 * (1.05 - sfile.RHO ** 2)
+    assert np.allclose(kin.profiles_at(rho=x)["ne"], PchipInterpolator(sfile.RHO, ne_file)(x), rtol=1e-12)
+    assert fit.record["profile_resample"]["method"] == "pchip" and fit.record["profile_resample"]["grid_points"] == 201
+    assert fit.record["profile_resample"]["coordinate"] == "rho_tor_norm"
+    assert fit.record["profile_resample"]["file_points"] == sfile.RHO.size
+    lin = d3d.fit_kinetic_slice(path, T, setup_only=True, ida_lite=None, profile_source="profile_fits",
+                                on_refusal="record", profile_resample="linear", **ins)
+    ref = np.interp(x, sfile.RHO, ne_file)
+    assert np.allclose(lin.inputs["slice_data"].kinetics.profiles_at(rho=x)["ne"], ref, rtol=1e-12)
+    assert lin.record["kinetics"]["profile_fits"]["grid"].endswith("(linear interpolation)")
     with pytest.raises(d3d.KineticOverrideRefused, match="Z_eff is the named candidate"):
         d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits", zeff_source="checked", **ins)
     # the E_r from the profile fits is not an option of the front end
@@ -1164,7 +1197,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 5
+    assert d3d.KINETIC_DEFAULTS_VERSION == 6
 
 
 def test_beam_power_without_a_stored_time_unit(tmp_path, device):

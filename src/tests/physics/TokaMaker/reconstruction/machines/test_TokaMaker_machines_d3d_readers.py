@@ -12,6 +12,7 @@ import subprocess
 import h5py
 import numpy as np
 import pytest
+from scipy.interpolate import PchipInterpolator
 
 import test_TokaMaker_machines_d3d as base
 import test_TokaMaker_machines_d3d_shot_file as sfile
@@ -129,9 +130,41 @@ def test_ida_lite_further_quantities_and_raw_points(tmp_path):
     assert np.allclose(mid["quantities"]["zeff"], 1.55 + 0.5 * x32, rtol=1e-6) and "slice_window" not in mid
 
 
+def test_profile_on_grid_pchip_and_linear():
+    '''The resample onto the profile grid: PCHIP (default) reproduces the file's own values exactly at its points,
+    stays between neighboring values (no overshoot; a non-negative profile or uncertainty stays non-negative, even
+    across a pedestal step), leaves a point without a value as none at the same places as the linear resample, and
+    refuses beyond the grid, an unknown method and a grid that does not increase; "linear" is np.interp.'''
+    g = np.concatenate([np.linspace(0.0, 0.9, 10), np.linspace(0.92, 1.0, 9), [1.1, 1.2]])
+    v = np.where(g < 0.95, 3.0 - g, 0.05)                    # a pedestal step: overshoot would show below 0.05
+    v[-2:] = [0.0, 0.0]
+    x = np.unique(np.concatenate([np.linspace(0.0, 1.0, 513), g[g <= 1.0]]))
+    y = d3d.profile_on_grid(x, g, v, "n_e")
+    k = np.searchsorted(g, x)
+    on = (k < g.size) & (g[np.minimum(k, g.size - 1)] == x)
+    assert on.sum() == np.sum(g <= 1.0) and np.array_equal(y[on], v[k[on]])
+    lo, hi = np.minimum(v[k - 1], v[k]), np.maximum(v[k - 1], v[k])
+    inner = ~on
+    assert np.all(y[inner] >= lo[inner]) and np.all(y[inner] <= hi[inner]) and np.all(y >= 0.0)
+    assert np.array_equal(y, d3d.profile_on_grid(x, g, v, "n_e", method="pchip"))
+    assert np.allclose(y[inner], PchipInterpolator(g, v)(x[inner]), rtol=1e-14, atol=0)
+    assert np.array_equal(d3d.profile_on_grid(x, g, v, "n_e", method="linear"), np.interp(x, g, v))
+    vn = v.copy()
+    vn[-1] = np.nan                                         # no value at psi_N 1.2
+    yn, ln = d3d.profile_on_grid(g, g, vn, "q"), d3d.profile_on_grid(g, g, vn, "q", method="linear")
+    assert np.array_equal(np.isnan(yn), np.isnan(ln)) and np.array_equal(yn[:-1], vn[:-1])
+    with pytest.raises(ValueError, match="outside the file's grid"):
+        d3d.profile_on_grid([1.3], g, v, "n_e")
+    with pytest.raises(ValueError, match="method must be one of"):
+        d3d.profile_on_grid(x, g, v, "n_e", method="cubic")
+    with pytest.raises(ValueError, match="not strictly increasing"):
+        d3d.profile_on_grid([0.5], [0.0, 0.5, 0.5, 1.0], [1.0, 2.0, 2.0, 3.0], "n_e")
+
+
 def test_ida_lite_to_the_fit_inputs(tmp_path):
-    '''Z_eff candidates and rule on a fit grid (linear in psi_N, refused beyond the file's grid), the E_r table of the
-    MSE step (finite points only), the midplane radius up to the first point beyond psi_N = 1.'''
+    '''Z_eff candidates and rule on a fit grid (PCHIP in psi_N by default, linear when named; refused beyond the
+    file's grid), the E_r table of the MSE step (finite points only), the midplane radius up to the first point
+    beyond psi_N = 1.'''
     p = _ida_file(tmp_path / "a.cdf")
     out = d3d.ida_lite_profiles(p, 2.51, time_unit="ms", max_offset_s=0.030, nodes=("ZDENSFIT",),
                                 quantities=("zeff", "q", "midplane_radius", "e_r", "dpsin_dr"),
@@ -140,8 +173,12 @@ def test_ida_lite_to_the_fit_inputs(tmp_path):
     th = d3d.KINETIC_DEFAULTS["zeff_thresholds"]["value"]
     cands, rule = d3d.ida_lite_zeff_inputs(out, xf, slice_time=2.51, thresholds=th)
     g = out["x"]
-    assert np.array_equal(cands["cer_carbon"]["value"], np.interp(xf, g, out["values"]["ZDENSFIT"]))
-    assert np.array_equal(cands["vb_zeff"]["sigma"], np.interp(xf, g, out["quantity_errors"]["zeff"]))
+    pch = [PchipInterpolator(g, out[a][b])(xf) for a, b in (("values", "ZDENSFIT"), ("quantity_errors", "zeff"))]
+    assert np.allclose(cands["cer_carbon"]["value"], pch[0], rtol=1e-13, atol=0)
+    assert np.allclose(cands["vb_zeff"]["sigma"], pch[1], rtol=1e-13, atol=0)
+    lc, _ = d3d.ida_lite_zeff_inputs(out, xf, slice_time=2.51, thresholds=th, method="linear")
+    assert np.array_equal(lc["cer_carbon"]["value"], np.interp(xf, g, out["values"]["ZDENSFIT"]))
+    assert np.array_equal(lc["vb_zeff"]["sigma"], np.interp(xf, g, out["quantity_errors"]["zeff"]))
     assert cands["cer_carbon"]["kind"] == "impurity_density" and cands["vb_zeff"]["kind"] == "zeff"
     assert cands["cer_carbon"]["fit_points"]["value"].size == 3
     assert np.all(rule["q"] > 0) and rule["q"][0] == pytest.approx(1.0) and rule["thresholds"] == th
@@ -348,7 +385,7 @@ def test_kinetic_defaults_carry_values_and_sources():
     the rule's own threshold class); the values the validation suite used.'''
     from OpenFUSIONToolkit.TokaMaker.kinetic.zeff_sources import THRESHOLD_KEYS, ZeffRuleThresholds
     K = d3d.KINETIC_DEFAULTS
-    assert d3d.KINETIC_DEFAULTS_VERSION == 5
+    assert d3d.KINETIC_DEFAULTS_VERSION == 6
     for k, v in K.items():
         assert set(v) == {"value", "source"} and isinstance(v["source"], str) and v["source"], k
         assert "\n" not in v["source"] and v["source"].isascii(), k
@@ -358,5 +395,5 @@ def test_kinetic_defaults_carry_values_and_sources():
         (0.5, 0.1, 1e4)
     assert K["beam_model"]["value"]["n_beamlets"] == 128 and K["beam_model"]["value"]["smoothing_width"] == 0.05
     assert K["profile_max_offset_s"]["value"] == 0.03 and K["z_imp"]["value"] == 6.0
-    assert K["efit_tree"]["value"] == "EFIT02"
+    assert K["efit_tree"]["value"] == "EFIT02" and K["profile_resample"]["value"] == "pchip"
     assert "validation suite" in K["beam_on_fraction"]["source"]
