@@ -984,6 +984,22 @@ def _transport_profile_consistency(data, t, K, kin, geo, G, fits, src, tree, sto
         return {"not_run": f"{type(exc).__name__}: {str(exc)[:400]}"}
 
 
+def _transport_slice_against_run(data, G, src, tree, stored_time_s):
+    '''``record["fast_ion_source"]["slice_against_run"]`` of the transport-code route: the fast-ion energy, the
+    absorbed beam power and their ratio at the stored time the slice uses against all good stored times of the same
+    run (:func:`.fit_inputs.transport_code_slice_against_run`).  A record only: it reads the inputs and changes
+    none of them; anything it cannot do is recorded, never raised.'''
+    from .fit_inputs import transport_code_slice_against_run
+    if src.coordinate != "rho_tor_norm":
+        return {"not_run": f"the fast-ion sources are on {src.coordinate}, not the run's rho"}
+    try:
+        return transport_code_slice_against_run(
+            sf.node_records(data), tree, stored_time_s=stored_time_s, rho=np.asarray(src.psi_n, float),
+            dvol_drho_at=lambda r: np.interp(r, np.asarray(G.rho, float), np.asarray(G.dvol_drho, float)))
+    except Exception as exc:  # a record only: never refuses the slice
+        return {"not_run": f"{type(exc).__name__}: {str(exc)[:400]}"}
+
+
 def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lite=None, profile_source="ida_lite",
                       profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
@@ -1333,6 +1349,8 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     if tc:
         rec["fast_ion_source"]["profile_consistency"] = _transport_profile_consistency(
             data, t, K, kin, geo, G, fits, src, rec["fast_ion_source"]["tree"], rec["fast_ion_source"]["stored_time_s"])
+        rec["fast_ion_source"]["slice_against_run"] = _transport_slice_against_run(
+            data, G, src, rec["fast_ion_source"]["tree"], rec["fast_ion_source"]["stored_time_s"])
     if s is not None:
         rec["beams"] = dict(beams=brec, optics=orec, settings=model.settings(), not_validated=dict(s.not_validated),
                             ions=[list(i) for i in BEAM_MODEL_IONS])

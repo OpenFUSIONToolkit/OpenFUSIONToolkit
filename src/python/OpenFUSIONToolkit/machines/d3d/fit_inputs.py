@@ -1252,17 +1252,13 @@ def _tc_node(pulled, tree, name, run=False):
     return pulled.get((tree, f"\\{tree}::TOP:{name}" if run else f"\\{tree}::TOP.{name}"))
 
 
-def transport_code_time(pulled, tree, t, max_offset_s, times=None):
-    '''The stored time of a transport-code run a slice at ``t`` [s] uses: the nearest good stored time with
-    ``|t_stored - t| <= max_offset_s`` [s] (a tie goes to the earlier time), else :class:`TransportCodeNotCovered`.
-    No interpolation in time, no extrapolation.
+def transport_code_good_times(pulled, tree, times=None):
+    '''Which stored times of a transport-code run are good: ``(times [s], mask)``.
 
     A stored time is good when it is one of the run's ``GOOD_TIMES`` and the run's ``SUCCESS`` flag at that time of
     its ``TIME`` grid is 1 (both run nodes required, :data:`.fetch.TRANSPORT_CODE_RUN_NODES`, with a time unit of
     :data:`.shot_file.TIME_UNITS`).  ``times``: the stored profiles' own time grid [s] (default: ``GOOD_TIMES``);
-    a time on it is matched to ``GOOD_TIMES`` / ``TIME`` within 1e-9 s (round-off of the unit conversion).  Returns
-    the index into ``times`` and a record (stored time, offset, the good stored times on either side of ``t``, the
-    rule).'''
+    a time on it is matched to ``GOOD_TIMES`` / ``TIME`` within 1e-9 s (round-off of the unit conversion).'''
     def run_times(name):
         rec = _tc_node(pulled, tree, name, run=True)
         if rec is None or "error" in rec or "data" not in rec:
@@ -1286,6 +1282,18 @@ def transport_code_time(pulled, tree, t, max_offset_s, times=None):
     for k, ts in enumerate(times):
         j = np.flatnonzero(np.abs(tall - ts) <= 1e-9)
         ok[k] = bool(np.any(np.abs(good - ts) <= 1e-9)) and j.size == 1 and success[j[0]] == 1
+    return times, ok
+
+
+def transport_code_time(pulled, tree, t, max_offset_s, times=None):
+    '''The stored time of a transport-code run a slice at ``t`` [s] uses: the nearest good stored time with
+    ``|t_stored - t| <= max_offset_s`` [s] (a tie goes to the earlier time), else :class:`TransportCodeNotCovered`.
+    No interpolation in time, no extrapolation.
+
+    A stored time is good by :func:`transport_code_good_times` (in the run's ``GOOD_TIMES`` with ``SUCCESS`` 1).
+    ``times``: the stored profiles' own time grid [s] (default: ``GOOD_TIMES``).  Returns the index into ``times``
+    and a record (stored time, offset, the good stored times on either side of ``t``, the rule).'''
+    times, ok = transport_code_good_times(pulled, tree, times)
     rule = (f"nearest good stored time (in GOOD_TIMES, SUCCESS = 1) within {max_offset_s:g} s, a tie to the earlier "
             "time; no interpolation in time")
     idx = np.flatnonzero(ok)
@@ -1307,6 +1315,28 @@ def transport_code_time(pulled, tree, t, max_offset_s, times=None):
                "n_good": int(idx.size)}
 
 
+def _tc_series(pulled, tree, p):
+    '''A stored transport-code point at all its stored times: ``(data in SI, times [s])``, time on the last data
+    axis; units and time units checked as :func:`transport_code_values` states.'''
+    rec = _tc_node(pulled, tree, p)
+    if rec is None or "error" in rec or "data" not in rec or "dim0" not in rec:
+        raise ValueError(f"transport-code point {p} not in the pulled data"
+                         + (f" ({rec['error']})" if rec and "error" in rec else ""))
+    tu = str(rec.get("dim0_units", "")).strip().lower()
+    if tu not in TIME_UNITS:
+        raise TransportCodeRefused(f"transport-code point {p}: time units {rec.get('dim0_units')!r} not one of "
+                                   f"{sorted(TIME_UNITS)}: refused")
+    du = str(rec.get("units", "")).strip().lower().replace(" ", "")
+    table = TC_DATA_UNITS.get(p)
+    if table is None or du not in table:
+        raise TransportCodeRefused(f"transport-code point {p}: units {rec.get('units')!r} not known here: refused")
+    d, tp = np.asarray(rec["data"], float) * table[du], np.asarray(rec["dim0"], float) * TIME_UNITS[tu]
+    if d.shape[-1] != tp.size:
+        raise TransportCodeRefused(f"transport-code point {p}: last data axis {d.shape} does not match its time "
+                                   "axis")
+    return d, tp
+
+
 def transport_code_values(pulled, tree, t, max_offset_s, points=("EQU:PRESS_BEAM", "NBI:J_NBCD", "EQU:RMAJ0")):
     '''Values of stored transport-code points at the run's stored time for ``t`` [s] (:func:`transport_code_time`)
     from a :func:`load_pull` dict, in Pa, m^-3, A/m^2, Wb/rad, m, W and A.
@@ -1316,23 +1346,7 @@ def transport_code_values(pulled, tree, t, max_offset_s, points=("EQU:PRESS_BEAM
     refused (:class:`TransportCodeRefused`), a missing point raises ``ValueError``.  Every point must share the first
     point's time grid.  ``(values, time record)``.'''
     def node(p):
-        rec = _tc_node(pulled, tree, p)
-        if rec is None or "error" in rec or "data" not in rec or "dim0" not in rec:
-            raise ValueError(f"transport-code point {p} not in the pulled data"
-                             + (f" ({rec['error']})" if rec and "error" in rec else ""))
-        tu = str(rec.get("dim0_units", "")).strip().lower()
-        if tu not in TIME_UNITS:
-            raise TransportCodeRefused(f"transport-code point {p}: time units {rec.get('dim0_units')!r} not one of "
-                                       f"{sorted(TIME_UNITS)}: refused")
-        du = str(rec.get("units", "")).strip().lower().replace(" ", "")
-        table = TC_DATA_UNITS.get(p)
-        if table is None or du not in table:
-            raise TransportCodeRefused(f"transport-code point {p}: units {rec.get('units')!r} not known here: refused")
-        d, tp = np.asarray(rec["data"], float) * table[du], np.asarray(rec["dim0"], float) * TIME_UNITS[tu]
-        if d.shape[-1] != tp.size:
-            raise TransportCodeRefused(f"transport-code point {p}: last data axis {d.shape} does not match its time "
-                                       "axis")
-        return d, tp
+        return _tc_series(pulled, tree, p)
     d0, t0 = node(points[0])
     k, trec = transport_code_time(pulled, tree, t, max_offset_s, times=t0)
     out = {}
@@ -1615,4 +1629,72 @@ def transport_code_profile_consistency(pulled, tree, t, *, max_offset_s, stored_
         est["not_run"] = "needs the run's n_e and T_e (" + ", ".join(
             f"{k}: {out['profiles'][k]['status']}" for k in ("n_e", "T_e") if k not in run) + ")"
     out["classical_scaling_estimate"] = est
+    return out
+
+
+def transport_code_slice_against_run(pulled, tree, *, stored_time_s, rho, dvol_drho_at=None):
+    '''How the stored time a slice uses compares with the rest of the same transport-code run: a RECORD, never a
+    refusal.  It steers nothing; no threshold or warning level is applied.
+
+    A run can hold good stored times (in ``GOOD_TIMES``, ``SUCCESS`` 1) whose fast-ion content is far from that of
+    its neighbors; nothing in the run marks them.  At every good stored time: the fast-ion energy, 1.5 x the
+    integral over the run's radial grid ``rho`` (rho_tor_norm, the fast-ion profiles' grid) of ``EQU:PRESS_BEAM``
+    with the weights ``dvol_drho_at(rho)`` (ONE dV/drho, the anchor's at the slice time, for all stored times: a
+    relative measure across the run, in J only as far as the volume does not change; with no volume given the
+    weights are rho and the number has no unit), the absorbed beam power ``NBI:PNB_ABS`` where stored, and the
+    energy per absorbed power [s] where the power is positive.  For each of the three: the value at
+    ``stored_time_s`` [s], the median, smallest and largest over the good stored times, the value over the median,
+    and the fraction of good stored times with a smaller value.  The series are kept.'''
+    rho = np.asarray(rho, float)
+    out = dict(used_for="record only: steers nothing, refuses nothing; no threshold",
+               compared="the stored time the slice uses against all good stored times of the same run",
+               stored_time_s=float(stored_time_s))
+    try:
+        pb, tp = _tc_series(pulled, tree, "EQU:PRESS_BEAM")
+        times, ok = transport_code_good_times(pulled, tree, tp)
+    except ValueError as e:
+        return dict(out, not_run=str(e))
+    node = _tc_node(pulled, tree, "EQU:PRESS_BEAM")
+    if pb.ndim != 2 or pb.shape[0] != rho.size:
+        return dict(out, not_run=f"EQU:PRESS_BEAM {pb.shape} is not (rho, time) on a grid of {rho.size}")
+    if "dim1" in node and not np.array_equal(np.asarray(node["dim1"], float), rho):
+        return dict(out, not_run="EQU:PRESS_BEAM is stored on another radial grid than the one given")
+    k = np.flatnonzero(ok & (np.abs(times - stored_time_s) <= 1e-9))
+    if k.size != 1:
+        return dict(out, not_run=f"{stored_time_s:g} s is not one good stored time of the run")
+    k = int(k[0])
+    if dvol_drho_at is None:
+        w, wrule, unit = rho.copy(), "rho (no volume given)", "no unit (rho weights)"
+    else:
+        w, wrule, unit = np.asarray(dvol_drho_at(rho), float), "the anchor's dV/drho at the slice time", "J"
+    g = pb * w[:, None]
+    energy = 1.5 * np.sum(0.5 * (g[1:] + g[:-1]) * np.diff(rho)[:, None], axis=0)
+
+    def against(v, use):
+        use = use & np.isfinite(v)
+        if not use[k]:
+            return {"status": "no value at the stored time"}
+        a = v[use]
+        med = float(np.median(a))
+        return dict(status="compared", at_stored_time=float(v[k]), run_median=med, run_min=float(a.min()),
+                    run_max=float(a.max()), over_run_median=(None if med == 0.0 else float(v[k]) / med),
+                    fraction_of_good_times_below=float(np.mean(a < v[k])), n=int(a.size))
+    out.update(n_good=int(ok.sum()), weights=wrule,
+               energy_rule="1.5 x the integral of EQU:PRESS_BEAM x weights over rho (trapezoid rule), the same "
+                           "weights at every stored time",
+               fast_ion_energy=dict(against(energy, ok), units=unit),
+               series=dict(time_s=times[ok].copy(), fast_ion_energy=energy[ok].copy()))
+    try:
+        pabs, tpa = _tc_series(pulled, tree, "NBI:PNB_ABS")
+        if pabs.shape != tp.shape or not np.allclose(tpa, tp, rtol=0.0, atol=1e-9):
+            raise TransportCodeRefused("NBI:PNB_ABS is on another time grid than EQU:PRESS_BEAM")
+    except ValueError as e:
+        out["absorbed_power"] = out["energy_per_absorbed_power"] = {"status": f"not compared: {e}"}
+        return out
+    with np.errstate(divide="ignore", invalid="ignore"):
+        per = np.where(pabs > 0.0, energy / pabs, np.nan)
+    out["absorbed_power"] = dict(against(pabs, ok), point="NBI:PNB_ABS", units="W")
+    out["energy_per_absorbed_power"] = dict(against(per, ok), units="s" if unit == "J" else unit + " / W",
+                                            defined_where="NBI:PNB_ABS > 0")
+    out["series"].update(absorbed_power_W=pabs[ok].copy(), energy_per_absorbed_power=per[ok].copy())
     return out

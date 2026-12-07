@@ -914,6 +914,12 @@ def test_transport_code_profile_consistency_steers_nothing(tmp_path, device, pro
     for x, y in zip(la.initial_profiles, lb.initial_profiles):
         assert np.asarray(x).tobytes() == np.asarray(y).tobytes()
     assert np.asarray(la.boundary).tobytes() == np.asarray(lb.boundary).tobytes() and la.F0 == lb.F0
+    # the slice against the rest of its run: present on both, the same with and without the thermal profiles
+    for f in fits:
+        sr = f.record["fast_ion_source"]["slice_against_run"]
+        assert sr["used_for"].startswith("record only") and sr["stored_time_s"] == pytest.approx(2.50)
+        assert sr["fast_ion_energy"]["status"] == "compared" and sr["fast_ion_energy"]["units"] == "J"
+        assert sr["energy_per_absorbed_power"]["status"] == "compared" and sr["n_good"] == sr["fast_ion_energy"]["n"]
     ra, rb = (dict(f.record["fast_ion_source"]) for f in fits)
     ra.pop("profile_consistency"), rb.pop("profile_consistency")
     assert json.dumps(ra, sort_keys=True, default=str) == json.dumps(rb, sort_keys=True, default=str)

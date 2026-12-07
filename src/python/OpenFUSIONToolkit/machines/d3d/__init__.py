@@ -100,7 +100,8 @@ from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_
                          coil_turns_check, discharge_orientation, efit_averaging_window, kinetic_inputs,
                          linear_time_coverage, slice_tables, to_constraints, to_measurement_set,
                          transport_code_fast_ion_density, transport_code_sources, transport_code_time,
-                         transport_code_values, transport_code_profile_consistency, FAST_ION_PRESSURE_SCALING)
+                         transport_code_values, transport_code_profile_consistency, FAST_ION_PRESSURE_SCALING,
+                         transport_code_good_times, transport_code_slice_against_run)
 from .kinetic_defaults import KINETIC_DEFAULTS, KINETIC_DEFAULTS_VERSION
 from .kinetic_fit import (EFIT_EXECUTABLE_DEFAULT, EFIT_GRID_DEFAULT, EFIT_SETUP_DEFAULT, MSE_CERTREE_DEFAULT,
                           MSE_USECER_DEFAULT, PROFILE_SOURCES, KFILE_KINDS, KfileGenerationError, KineticCase, KineticFitRefused, KineticInputMissing,
@@ -137,6 +138,7 @@ __all__ = [
     "to_measurement_set", "to_constraints", "discharge_orientation", "linear_time_coverage", "transport_code_time",
     "transport_code_values", "transport_code_sources", "transport_code_fast_ion_density",
     "transport_code_profile_consistency", "FAST_ION_PRESSURE_SCALING", "FAST_ION_SOURCES",
+    "transport_code_good_times", "transport_code_slice_against_run",
     "TRANSPORT_DRIVEN_CURRENTS", "PROFILE_FALLBACKS", "TransportCodeNotCovered", "TransportCodeRefused",
     "efit_averaging_window",
     # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file

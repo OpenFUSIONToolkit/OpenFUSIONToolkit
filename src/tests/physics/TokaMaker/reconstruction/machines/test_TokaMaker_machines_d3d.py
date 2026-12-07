@@ -1103,3 +1103,60 @@ def test_transport_code_profile_consistency_record():
         "not_run"]
     assert d3d.FAST_ION_PRESSURE_SCALING.startswith("estimate only") and \
         d3d.TRANSPORT_CODE_THERMAL_POINTS == ("EQU:DENS_E", "EQU:T_E", "EQU:T_I", "EQU:Z_EFF")
+
+
+def test_transport_code_slice_against_run_record():
+    '''The stored time a slice uses against all good stored times of the same run: fast-ion energy (1.5 x the
+    weighted integral of the stored fast-ion pressure), absorbed beam power and their ratio, each with the run's
+    median, the value over the median and the fraction of good times below.  A stored time whose fast-ion content
+    is half its neighbors' shows as 0.5 of the median; a failed time is not counted.  Never raises.'''
+    times = [2400.0, 2420.0, 2440.0, 2460.0, 2480.0, 2500.0, 2520.0]
+    pulled, rho = _tc_pulled(times, stored_rho=True, failed=(2400.0,))
+    key = ("TC", "\\TC::TOP.EQU:PRESS_BEAM")
+    shape = 1e4 * (1.0 - rho ** 2)
+    pulled[key]["data"] = np.outer(shape, [9.0, 1.0, 1.0, 1.0, 1.0, 0.5, 1.0])       # 2500 ms holds half
+    kw = dict(rho=rho, dvol_drho_at=lambda r: 4.0 * r + 0.1)
+    w = 4.0 * rho + 0.1
+    e1 = 1.5 * float(np.sum(0.5 * ((shape * w)[1:] + (shape * w)[:-1]) * np.diff(rho)))
+    out = d3d.transport_code_slice_against_run(pulled, "TC", stored_time_s=2.50, **kw)
+    assert out["used_for"].startswith("record only") and out["n_good"] == 6 and "not_run" not in out
+    assert out["weights"] == "the anchor's dV/drho at the slice time"
+    e = out["fast_ion_energy"]
+    assert e["status"] == "compared" and e["units"] == "J" and e["n"] == 6
+    assert e["at_stored_time"] == pytest.approx(0.5 * e1) and e["run_median"] == pytest.approx(e1)
+    assert e["over_run_median"] == pytest.approx(0.5) and e["fraction_of_good_times_below"] == 0.0
+    assert e["run_max"] == pytest.approx(e1)                  # the failed time (9 x) is not counted
+    pa, per = out["absorbed_power"], out["energy_per_absorbed_power"]
+    assert pa["at_stored_time"] == pytest.approx(2.5e6) and pa["over_run_median"] == pytest.approx(1.0)
+    assert per["units"] == "s" and per["at_stored_time"] == pytest.approx(0.5 * e1 / 2.5e6)
+    assert per["over_run_median"] == pytest.approx(0.5)
+    assert np.allclose(out["series"]["time_s"], 1e-3 * np.array(times[1:]))
+    assert np.allclose(out["series"]["fast_ion_energy"], e1 * np.array([1.0, 1.0, 1.0, 1.0, 0.5, 1.0]))
+    # an ordinary stored time of the same run
+    mid = d3d.transport_code_slice_against_run(pulled, "TC", stored_time_s=2.46, **kw)
+    assert mid["fast_ion_energy"]["over_run_median"] == pytest.approx(1.0)
+    assert mid["fast_ion_energy"]["fraction_of_good_times_below"] == pytest.approx(1 / 6)
+    # no absorbed power in the slice: the energy still compared, the ratio has no value there
+    off = {k: dict(v) for k, v in pulled.items()}
+    off[("TC", "\\TC::TOP.NBI:PNB_ABS")]["data"] = 2.5e6 * np.array([1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0])
+    r = d3d.transport_code_slice_against_run(off, "TC", stored_time_s=2.50, **kw)
+    assert r["energy_per_absorbed_power"]["status"] == "no value at the stored time"
+    assert r["absorbed_power"]["at_stored_time"] == 0.0
+    assert r["fast_ion_energy"]["over_run_median"] == pytest.approx(0.5)
+    # no volume given: rho weights, no unit; absorbed power not stored: recorded
+    plain = {k: v for k, v in pulled.items() if not k[1].endswith("NBI:PNB_ABS")}
+    r = d3d.transport_code_slice_against_run(plain, "TC", stored_time_s=2.50, rho=rho)
+    assert r["fast_ion_energy"]["units"].startswith("no unit") and r["fast_ion_energy"]["over_run_median"] == \
+        pytest.approx(0.5)
+    assert r["absorbed_power"]["status"].startswith("not compared: transport-code point NBI:PNB_ABS not in")
+    # what cannot be done is recorded, not raised: a failed time, another radial grid, unknown units
+    assert "not one good stored time" in d3d.transport_code_slice_against_run(pulled, "TC", stored_time_s=2.40, **kw)[
+        "not_run"]
+    assert "another radial grid" in d3d.transport_code_slice_against_run(pulled, "TC", stored_time_s=2.50,
+                                                                         rho=np.linspace(0.0, 1.0, 11) ** 2)["not_run"]
+    odd = {k: dict(v) for k, v in pulled.items()}
+    odd[key]["units"] = "furlongs"
+    assert "units 'furlongs'" in d3d.transport_code_slice_against_run(odd, "TC", stored_time_s=2.50, **kw)["not_run"]
+    # the good-time mask the time rule itself uses
+    tg, ok = d3d.transport_code_good_times(pulled, "TC", 1e-3 * np.array(times))
+    assert ok.tolist() == [False] + [True] * 6 and np.allclose(tg, 1e-3 * np.array(times))
