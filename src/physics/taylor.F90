@@ -1034,6 +1034,12 @@ do i=1,self%nh
   IF(save_rst.AND.(.NOT.field_loaded))THEN
     WRITE(field_name,'(A6,A2,A2,I2.2,A2,I2.2)')'gffa_g',self%ML_hcurl%ml_mesh%rlevel,'_p',self%ML_hcurl%current_level%order,'_h',i
     IF(taylor_rst_open_write(rst_fh,rst_filename))THEN
+      !---Before the first field for a new lambda overwrites anything, mark the file's lambda
+      !---as unset so an interrupted run cannot leave new fields under the old lambda
+      IF(.NOT.(lam_match.OR.fields_saved))THEN
+        lam_file=-1.d99
+        CALL hdf5_write(lam_file,rst_filename,'lambda',handle=rst_fh)
+      END IF
       CALL self%ML_hcurl%current_level%vec_save(u,rst_filename,field_name,handle=rst_fh)
       CALL hdf5_close_file(rst_fh)
       fields_saved=.TRUE.
@@ -1042,8 +1048,8 @@ do i=1,self%nh
   !---
   CALL u%add(lambda**2,lambda,self%hcur(i)%f)
 end do
-!---Record lambda only once every field for it is in the file, so an interrupted run
-!---never leaves fields from an older lambda marked as matching
+!---Record lambda only once every field for it is in the file (it was marked unset
+!---above if fields from an older lambda were being replaced)
 IF(fields_saved)THEN
   IF(taylor_rst_open_write(rst_fh,rst_filename))THEN
     CALL hdf5_write(lambda,rst_filename,'lambda',handle=rst_fh)
