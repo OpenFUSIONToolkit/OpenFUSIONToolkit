@@ -680,6 +680,21 @@ def test_profile_points_set_every_profile_grid(tmp_path, device, n):
         d3d.fit_kinetic_slice(path, T, setup_only=True, profile_points=n, profile_grid_points=201, **ins)
 
 
+def test_fe_order_through_the_one_call_fit(tmp_path, device):
+    '''fe_order (default 2) reaches the forward model's settings and the record; 3 is taken on the same mesh; an
+    order outside kinetic.forward.FE_ORDERS is refused before anything is read.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, fe_order=3, **ins)
+    assert fit.inputs["reconstruction"].forward_settings.fe_order == 3
+    assert fit.record["settings_in"]["forward"]["fe_order"] == 3 and fit.record["front_end"]["values"]["fe_order"] == 3
+    d = d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
+    assert d.record["front_end"]["values"]["fe_order"] == 2 and "fe_order" not in d.record["settings_in"]["forward"]
+    for bad in (1, 5, 2.5, "3"):
+        with pytest.raises(d3d.KineticOverrideRefused, match="fe_order must be one of"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, fe_order=bad, **ins)
+
+
 def test_kinetic_case_layout(tmp_path, device):
     '''Paths only: <root>/<discharge>/discharge.h5 and t<ms>/ per slice with record.json and efit.geqdsk'''
     case = d3d.kinetic_case(str(tmp_path / "cases"), 5)

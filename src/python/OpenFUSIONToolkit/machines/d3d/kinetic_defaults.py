@@ -102,7 +102,8 @@ KINETIC_DEFAULTS = {
                                                         "and docs"),
     "r0_rule": dict(value="RCENTR of the EFIT run's g-file at the slice", source="the g-file's own reference "
                                                                                 "radius"),
-    "fe_order": dict(value=2, source="the forward model's default finite-element order"),
+    "fe_order": dict(value=2, source="the forward model's default finite-element order (2, 3 or 4; "
+                                     "kinetic.forward.FE_ORDERS)"),
     "profile_points": dict(value=None, source="None: each profile grid its own value (solver knots 129, input "
                                               "profiles profile_grid_points, physics grid 201, flux-surface "
                                               "averages 200 / 201, current-diffusion cells 100, anchor g-file "

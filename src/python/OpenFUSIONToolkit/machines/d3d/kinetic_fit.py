@@ -799,10 +799,13 @@ def resolve_settings(overrides):
 
 
 def _check_grid_settings(K, overrides):
-    '''The point count ``profile_points`` of the resolved settings ``K`` checked before anything is read;
-    ``profile_points`` with a different ``profile_grid_points`` override is refused (it sets that grid itself).'''
+    '''The point count ``profile_points`` and the finite-element order ``fe_order`` of the resolved settings ``K``
+    checked before anything is read; ``profile_points`` with a different ``profile_grid_points`` override is
+    refused (it sets that grid itself).'''
     from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import check_profile_points
+    from OpenFUSIONToolkit.TokaMaker.kinetic.forward import check_fe_order
     try:
+        check_fe_order(K["fe_order"])
         if K["profile_points"] is not None:
             n = check_profile_points(K["profile_points"])
             if "profile_grid_points" in overrides and overrides["profile_grid_points"] != n:
