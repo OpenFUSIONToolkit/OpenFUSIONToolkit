@@ -355,6 +355,19 @@ class ForwardSettings:
         return d
 
 
+#: Attribute of a :meth:`ForwardModel.snapshot` that holds the inputs of the solve that set the snapshot's state.
+SOLVE_INPUTS_ATTRIBUTE = "kinetic_solve_inputs"
+
+
+def solve_inputs(snap):
+    """The inputs of the forward solve that set the state of the snapshot ``snap`` (:meth:`ForwardModel.snapshot`):
+    ``{"jphi_x", "jphi_y"}`` -- the ``<j_phi>`` table of the ``"jphi-linterp"`` current profile --, ``{"pprime_x",
+    "pprime_y"}`` -- the linearly interpolated P' table --, ``"foffset"`` (F0), and the targets ``"Ip"`` and ``"pax"``,
+    exactly as handed to TokaMaker's ``set_profiles`` and ``set_targets``; None when the snapshot was taken before any
+    solve (or does not come from a forward model)."""
+    return getattr(snap, SOLVE_INPUTS_ATTRIBUTE, None)
+
+
 @dataclass
 class SolveResult:
     """Outcome of one forward solve (``converged`` means flag AND verification)."""
@@ -720,9 +733,11 @@ class ForwardModel:
         limiter (names ``"<lower|upper>_<inner|outer>"``); no defaults (without them the solved
         X-points and strike points are listed without a displacement).
 
-    :meth:`reconfigure` rebuilds the rows on the same TokaMaker object (one OFT environment and
-    one TokaMaker object per process is the safe use of OFT).
+    :meth:`reconfigure` rebuilds the rows on the same TokaMaker object (one OFT environment per process; a second
+    TokaMaker object on another mesh, as the export solve uses, is an independent instance).
     """
+    #: inputs of the solve that set the solver's present state (set by :meth:`solve` and :meth:`restore`)
+    _state_inputs = None
 
     def __init__(self, mesh, F0, measurements, reference_boundary, coil_roles=None, settings=None,
                  oft_env=None, case_id="case", ip=None, generation_coil_reg=None, reference_points=None, speed=None):
@@ -753,6 +768,9 @@ class ForwardModel:
         self.n_solves = 0
         self.iteration_log = []
         self.history = []
+        # the profile and target inputs of the last solve that set the solver's present state (None before the first
+        # solve); carried by every snapshot (SOLVE_INPUTS_ATTRIBUTE) and back with every restore
+        self._state_inputs = None
         # the row set-up runs under the in-process speed options (``speed``; not given: the default SpeedSettings(),
         # as the fit entry point): the same rows bit for bit, the indexed point location instead of the
         # plain scan (:mod:`.speed`)
@@ -1055,11 +1073,19 @@ class ForwardModel:
 
     # ---------------------------------------------------------------- state
     def snapshot(self):
-        """A copy of the solver's equilibrium (psi, coil currents, profiles, targets)."""
-        return self.gs.copy_eq()
+        """A copy of the solver's equilibrium (psi, coil currents, profiles, targets).  The copy also carries, as its
+        attribute :data:`SOLVE_INPUTS_ATTRIBUTE`, the inputs of the solve that set this state (:func:`solve_inputs`;
+        None before the first solve): the arrays as they were handed to TokaMaker, at full precision."""
+        snap = self.gs.copy_eq()
+        try:
+            setattr(snap, SOLVE_INPUTS_ATTRIBUTE, self._state_inputs)
+        except AttributeError:      # a stand-in without attributes (tests): it carries no solve inputs
+            pass
+        return snap
 
     def restore(self, snap):
         self.gs.replace_eq(snap)
+        self._state_inputs = getattr(snap, SOLVE_INPUTS_ATTRIBUTE, None)
 
     def set_psi(self, psi_nodes):
         self.gs.set_psi(np.ascontiguousarray(psi_nodes, dtype=float))
@@ -1142,6 +1168,9 @@ class ForwardModel:
         gs.set_targets(Ip=ipv, pax=float(base["pax"]))
         gs.set_profiles(ffp_prof={"type": "jphi-linterp", "x": xj, "y": yj}, foffset=self.F0,
                         pp_prof={"type": "linterp", "x": np.asarray(xp, float), "y": np.asarray(base["pprime"], float)})
+        self._state_inputs = dict(jphi_x=np.array(xj, float), jphi_y=np.array(yj, float),
+                                  pprime_x=np.array(xp, float), pprime_y=np.array(base["pprime"], float),
+                                  foffset=float(self.F0), Ip=float(ipv), pax=float(base["pax"]))
         self._apply_rows()
         now = self._read_settings()
         cut_now = read_cut_cells(gs)

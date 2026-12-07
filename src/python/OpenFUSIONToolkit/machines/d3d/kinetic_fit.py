@@ -17,9 +17,11 @@ Three calls on top of the lower-level calls of this package, which they compose 
   of the same name) and ``setup_only=True`` to stop before the first solve with the assembled inputs;
 * :func:`kinetic_case` -- the paths of a case directory (no logic).
 
-What the caller supplies (none has a default): the mesh (``mesh=``; a pedestal-resolving mesh), the IDA-lite profile
-file of the discharge (``ida_lite=``) and the IMAS ``nbi`` description of its beam lines (``beam_description=``; optional
-only with ``fast_ion_source="transport_code"``).
+What the caller supplies (none has a default): the mesh (``mesh=``; a pedestal-resolving mesh), the mesh of the
+export solve (``export_mesh=``, or ``export_mesh=False``: after a converged fit its final state is solved once on that
+mesh, and that equilibrium is the written ``fit.geqdsk``; :func:`fit_kinetic_slice`), the IDA-lite profile file of the
+discharge (``ida_lite=``) and the IMAS ``nbi`` description of its beam lines (``beam_description=``; optional only
+with ``fast_ion_source="transport_code"``).
 
 Profile source.  The kinetic profiles come from the IDA-lite file (``profile_source="ida_lite"``, the default and
 the validated route).  The facility's automatic profile fits held in the discharge file are an explicit alternative,
@@ -112,6 +114,12 @@ class KineticInputMissing(KineticFitRefused):
 class KineticOverrideRefused(KineticFitRefused):
     '''An override that is not a key of :data:`.kinetic_defaults.KINETIC_DEFAULTS`, or a value this front end does
     not take.'''
+
+
+class ExportSolveWarning(UserWarning):
+    '''The export solve of a converged fit (``fit_kinetic_slice(..., export_mesh=...)``) did not converge or could not
+    be run: no export g-file was written, ``KineticSliceFit.gfile`` is None and ``record["export"]`` holds the
+    reason; the fit itself, its status and its fit-mesh g-file are unchanged.'''
 
 
 class SolverOutputBuffered(KineticFitRefused):
@@ -701,8 +709,11 @@ class KineticSliceFit:
     ``result``: the ``kinetic_slice_result`` (None when no fit ran); ``inputs``: everything assembled
     (``"kinetic_inputs"`` -- the output of :func:`.fit_inputs.kinetic_inputs` --, ``"kinetics"``, ``"sources"``,
     ``"beams"``, ``"slice_data"`` -- the ``kinetic_slice_data`` --, ``"machine"``, ``"reconstruction"`` -- the
-    ``kinetic_reconstruction`` --, ...); ``gfile``: the fit's g-file or None; ``paths``: files written;
-    ``mesh_check``: the record of the mesh check.'''
+    ``kinetic_reconstruction`` --, ...); ``gfile``: the written equilibrium (``fit.geqdsk``) or None -- with the export
+    on, the export solve's g-file, and None when the export solve did not converge --; ``fit_mesh_gfile``: the
+    g-file of the fit's own solution on the fit mesh (with the export off the same file as ``gfile``);
+    ``export_gfile``: the export solve's g-file or None; ``paths``: files written; ``mesh_check``: the record of the
+    mesh check.'''
     status: str
     record: dict
     result: object = None
@@ -710,6 +721,8 @@ class KineticSliceFit:
     gfile: Optional[str] = None
     paths: dict = dataclasses.field(default_factory=dict)
     mesh_check: dict = dataclasses.field(default_factory=dict)
+    fit_mesh_gfile: Optional[str] = None
+    export_gfile: Optional[str] = None
 
 
 ON_REFUSAL = ("raise", "record")
@@ -832,6 +845,10 @@ def _check_grid_settings(K, overrides):
     from . import profiles as pr
     try:
         check_fe_order(K["fe_order"])
+        try:
+            check_fe_order(K["export_fe_order"])
+        except ValueError as e:
+            raise ValueError(f"export_fe_order: {e}".replace("fe_order must", "the export order must")) from None
         if K["profile_points"] is not None:
             n = check_profile_points(K["profile_points"])
             if "profile_grid_points" in overrides and overrides["profile_grid_points"] != n:
@@ -884,6 +901,107 @@ def _file_points_grid(x, fgrid, on, coordinate):
                     "window (0.9 to its domain edge by default) are also merged into its physics grid and solver "
                     "knots (assembly records knots.source_points and physics_grid)")
     return grid, fp, rec
+
+
+#: File names in the slice directory with an export mesh: the fit's own solution on the fit mesh, and the hand-off to
+#: the export solve (the export solve's g-file is ``fit.geqdsk``).
+FIT_MESH_GFILE = "fit_mesh.geqdsk"
+EXPORT_STATE_FILE = "export_state.npz"
+
+
+def _check_export_mesh(export_mesh, mesh):
+    '''``export_mesh`` checked before anything is read: ``False`` (no export solve) or a mesh file holding the fit
+    mesh's coils; None (not given) is refused, naming both choices.  Returns True when the export is on.'''
+    if export_mesh is False:
+        return False
+    if export_mesh is None or isinstance(export_mesh, (bool, np.bool_)) or not os.path.isfile(str(export_mesh)):
+        raise KineticInputMissing(
+            f"export_mesh: {export_mesh!r}: pass export_mesh=<path> (the mesh of the export solve, whose equilibrium "
+            "becomes the written fit.geqdsk) or export_mesh=False (no export solve: the fit mesh's own solution is "
+            "fit.geqdsk); required, no default")
+    from OpenFUSIONToolkit.TokaMaker.kinetic.export import mesh_coil_names
+    a, b = mesh_coil_names(mesh), mesh_coil_names(export_mesh)
+    if a != b:
+        raise KineticOverrideRefused(f"export_mesh: its coils {b} are not the fit mesh's {a}")
+    return True
+
+
+def _export_record_start(export_mesh, K):
+    '''``record["export"]`` before the fit: on/off, the export mesh as ``record["mesh"]`` identifies the fit mesh
+    and the order'''
+    if export_mesh is None:
+        return {"on": False, "setting": "export_mesh=False"}
+    return {"on": True, "mesh": dict(path=os.path.abspath(str(export_mesh)), sha256=_sha256(export_mesh)),
+            "fe_order": int(K["export_fe_order"]), "fe_order_setting": "export_fe_order"}
+
+
+def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mesh_gfile, mesh):
+    '''The export solve of a converged fit (``fit_kinetic_slice(..., export_mesh=...)``) in this process, on a second
+    TokaMaker object (:mod:`OpenFUSIONToolkit.TokaMaker.kinetic.export`); fills ``xrec`` (``record["export"]``).
+    Returns the export g-file (None when not converged or not written; then :class:`ExportSolveWarning`).'''
+    import time
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
+    from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
+    t0 = time.perf_counter()
+    fm = recon.forward_model
+    xrec.update(attempted=True, route="in process: a second TokaMaker object on the export mesh (same OFT "
+                                      "environment and thread count as the fit)", gfile_written=False)
+    xrec["files"] = ({} if fit_mesh_gfile is None else
+                     {os.path.basename(fit_mesh_gfile): dict(solve="fit", mesh_sha256=_sha256(mesh),
+                                                             fe_order=int(K["fe_order"]))})
+    try:
+        gs_x, srec = X.setup_export_solver(env, load_gs_mesh(export_mesh), K["export_fe_order"], fm.F0,
+                                           dict(fm.settings.vsc), fm.settings.lcfs_cut_cells,
+                                           fm.settings.solver_maxits)
+        xrec["solver_setup"] = srec
+        state = X.capture_export_state(fm, snap, np.asarray(gs_x.r)[:, :2])
+        meta = state["meta"]
+        xrec["state"] = dict(n_jphi_points=int(state["jphi_x"].size), n_pprime_points=int(state["pprime_x"].size),
+                             Ip_target=meta["Ip"], pax_target=meta["pax"], foffset=meta["foffset"],
+                             isoflux_weight=meta["isoflux_weight"], separatrix=meta["separatrix"],
+                             psi_start=meta["psi_start"], coil_currents=meta["coil_currents"],
+                             solver_settings=meta["solver_settings"], version=meta["version"])
+        if out_dir is not None:
+            spath = os.path.join(out_dir, EXPORT_STATE_FILE)
+            X.save_export_state(state, spath)
+            xrec["state"].update(file=EXPORT_STATE_FILE, sha256=_sha256(spath))
+            paths["export_state"] = spath
+        fit_sum = X.equilibrium_summary(fm.gs)
+        sol = X.run_export_solve(gs_x, state)
+        xrec["solve"] = sol
+    except Exception as exc:  # noqa: BLE001 -- any failure of the export is reported; the fit stays as it is
+        xrec.update(status="failed", error=f"{type(exc).__name__}: {str(exc)[:2000]}",
+                    traceback=traceback.format_exc()[-4000:], wall_s=round(time.perf_counter() - t0, 3))
+        warnings.warn(f"export solve not run to the end ({type(exc).__name__}: {str(exc)[:300]}): no export g-file "
+                      "written; record['export'] holds the reason", ExportSolveWarning, stacklevel=3)
+        return None
+    if not sol["converged"]:
+        xrec.update(status="not_converged", error=sol["error"], wall_s=round(time.perf_counter() - t0, 3))
+        warnings.warn(f"export solve did not converge ({str(sol['error'])[:300]}): no export g-file written, "
+                      f"fit.gfile is None; the fit-mesh g-file is {FIT_MESH_GFILE}", ExportSolveWarning, stacklevel=3)
+        return None
+    exp_sum = X.equilibrium_summary(gs_x)
+    xrec.update(status="converged", fit=fit_sum, export=exp_sum, export_minus_fit=X.summary_differences(fit_sum,
+                                                                                                       exp_sum),
+                data_chi2="not scored: scoring the export equilibrium needs the measurement rows built on the export "
+                          "mesh (a forward model of its own); not done here")
+    gfile = None
+    if out_dir is not None:
+        gfile = os.path.join(out_dir, "fit.geqdsk")
+        nr, nz = _output_grid(K["output_grid"])
+        center = res.fit.record["center"]
+        asm = center["res"].assembly or {}
+        xrec["eqdsk"] = dict(X.write_kinetic_geqdsk(gs_x, gfile, center["res"].solve.record["p_sep"],
+                                                    res.fit.record["forward"]["rows"]["orientation"],
+                                                    pressure_factor=asm.get("pressure_factor"),
+                                                    convention="facility", nr=nr, nz=nz),
+                             path=gfile, sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="output_grid"))
+        xrec["gfile_written"] = True
+        xrec["files"]["fit.geqdsk"] = dict(solve="export", mesh_sha256=xrec["mesh"]["sha256"],
+                                           fe_order=int(K["export_fe_order"]))
+        paths["export_gfile"] = gfile
+    xrec["wall_s"] = round(time.perf_counter() - t0, 3)
+    return gfile
 
 
 def _mesh_resolution_check(mesh, anchor_boundary):
@@ -1122,7 +1240,7 @@ def _mse_sigma_rescore(data, t, tree, fit_record, efit_er):
         return {"status": "not run", "reason": f"{type(exc).__name__}: {str(exc)[:400]}", "fit_sigma": fit_rule}
 
 
-def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lite=None, profile_source="ida_lite",
+def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_description=None, ida_lite=None, profile_source="ida_lite",
                       profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
                       label=None, **overrides):
@@ -1163,7 +1281,20 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lit
     0.03-0.04 further in in psi_N, q95 is about 0.2 lower, and slices whose edge Z_eff from the carbon-density fit
     exceeds 6 are refused.
 
-    @param mesh TokaMaker mesh file (required, no default: a mesh that resolves the pedestal)
+    @param mesh TokaMaker mesh file of the fit (required, no default: a mesh that resolves the pedestal)
+    @param export_mesh TokaMaker mesh file of the export solve, or ``False`` (required, no default: one of the two
+    must be given).  A file: after a converged fit, its final state is solved ONCE on this mesh at the order
+    ``export_fe_order`` (default 3) in the fit's own profile form (the ``<j_phi>`` and P' tables, Ip and pax targets
+    of the fit's final solve, the fit's separatrix as isoflux points, the fit's coil rows with targets at the fitted
+    currents, psi of the fit as the start; :mod:`OpenFUSIONToolkit.TokaMaker.kinetic.export`), at the fit's own
+    solver settings; no consistency passes.  The export solve's equilibrium is then the written g-file
+    ``fit.geqdsk`` (``KineticSliceFit.gfile``) and the fit's own solution is written as ``fit_mesh.geqdsk``
+    (``KineticSliceFit.fit_mesh_gfile``); ``record["export"]`` holds the solve and the export-minus-fit differences.
+    An export solve that does not converge writes no export g-file: ``gfile`` is None, ``fit_mesh.geqdsk`` is still
+    written, the record says why and :class:`ExportSolveWarning` is issued; the fit's status is unchanged.  The
+    export mesh must hold the fit mesh's coils (checked before the fit).  ``False``: no export solve, the fit's own
+    solution is ``fit.geqdsk`` (the behavior without an export mesh).  Validated only for order-3 fits on the
+    example's fit mesh followed by an order-3 export on the example's export mesh.
     With ``fast_ion_source="transport_code"`` (named by the caller; never chosen automatically) the fast ions come
     from the stored transport-code run of ``transport_tree`` (module docstring, "Fast-ion source";
     :func:`.fit_inputs.transport_code_sources`): its fast-ion pressure, fast-ion density and beam-driven current
@@ -1181,8 +1312,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lit
     @param fast_ion_source :data:`.fit_inputs.FAST_ION_SOURCES`: ``"classical_slowing_down"`` (default, the built-in
     model) or ``"transport_code"`` (explicit only; ``transport_tree=`` and the other ``transport_*`` keys of
     KINETIC_DEFAULTS apply only then)
-    @param out_dir Directory for ``record.json``, ``efit.geqdsk`` (the anchor) and ``fit.geqdsk`` (None: nothing is
-    written, the anchor goes to a temporary directory)
+    @param out_dir Directory for ``record.json``, ``efit.geqdsk`` (the anchor), ``fit.geqdsk`` and, with an export
+    mesh, ``fit_mesh.geqdsk`` and ``export_state.npz`` (the hand-off to the export solve, :func:`.export.
+    load_export_state`) (None: nothing is written, the anchor goes to a temporary directory)
     @param setup_only Stop before the first solve: return the assembled inputs (status ``"setup_only"``)
     @param on_refusal ``"raise"`` (default): a refused input raises; ``"record"``: it is returned as the status
     ``"refused_inputs"`` (and written to ``record.json`` with ``out_dir``)
@@ -1222,6 +1354,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lit
             continue
         if p is None or not os.path.isfile(str(p)):
             raise KineticInputMissing(f"{what}: {p!r} is not a file: pass {what}=<path> (required, no default)")
+    export_on = _check_export_mesh(export_mesh, mesh)
     if profile_source == "ida_lite":
         if ida_lite is None or not os.path.isfile(str(ida_lite)):
             raise KineticInputMissing(
@@ -1249,6 +1382,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lit
     rec = {"front_end": dict(fe_rec, values=jsonable(vals), setup_only=bool(setup_only)),
            "discharge_file": dict(path=os.path.abspath(str(discharge_file)), sha256=_sha256(discharge_file)),
            "t_s": t, "mesh": dict(path=os.path.abspath(str(mesh)), sha256=_sha256(mesh)),
+           "export": _export_record_start(export_mesh if export_on else None, vals),
            "profile_source": profile_source,
            "ida_lite": None if ida_lite is None else dict(path=os.path.abspath(str(ida_lite)),
                                                           sha256=_sha256(ida_lite)),
@@ -1274,7 +1408,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lit
                 paths["anchor_gfile"] = gpath
             out = _run(discharge_file, t, mesh, ida_lite, beam_description, vals, rec, stage, gpath, setup_only,
                        fit_settings, beam_time_axis, ida_lite_time_unit, label, out_dir, write_gfile, paths,
-                       profile_source, profile_tree, fast_ion_source)
+                       profile_source, profile_tree, fast_ion_source, export_mesh if export_on else None)
             return finish(**out)
     except ValueError as exc:
         rec["refusal"] = {"class": type(exc).__name__, "message": str(exc), "stage": stage[0]}
@@ -1292,7 +1426,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lit
 
 
 def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_settings, beam_time_axis,
-         ida_time_unit, label, out_dir, write_gfile, paths, profile_source, profile_tree, fast_ion_source):
+         ida_time_unit, label, out_dir, write_gfile, paths, profile_source, profile_tree, fast_ion_source,
+         export_mesh):
     from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
     from OpenFUSIONToolkit.TokaMaker.kinetic import zeff_sources
     from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import CurrentModelSettings
@@ -1568,8 +1703,9 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     rec.update(free=list(res.free), theta=res.theta, sigma=res.sigma, params=res.params, covariance=res.covariance,
                chi2=res.chi2, fit_record=R, q_axis=R.get("q_axis"))
     rec["mse_sigma_rescore"] = _mse_sigma_rescore(data, t, tree, R, efit_er)
-    gfile = None
+    gfile = fit_mesh_gfile = export_gfile = None
     snap = res.equilibrium()
+    converged = res.status in CONVERGED_STATUSES
     if snap is not None:
         gs = recon.gs
         recon.forward_model.restore(snap)
@@ -1578,11 +1714,24 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
         rec["q_profile"] = dict(psi_n=qn, q=np.abs(np.asarray(qv)))
         rec["boundary_solved"] = np.asarray(gs.trace_surf(0.999), float)
         rec["stats"] = gs.get_stats(li_normalization="iter")
-        if out_dir is not None and (res.status in CONVERGED_STATUSES or write_gfile == "always"):
-            name = "fit.geqdsk" if res.status in CONVERGED_STATUSES else f"fit.{res.status}.geqdsk"
-            gfile = os.path.join(out_dir, name)
+        if out_dir is not None and (converged or write_gfile == "always"):
+            name = "fit.geqdsk" if converged else f"fit.{res.status}.geqdsk"
+            if converged and export_mesh is not None:
+                name = FIT_MESH_GFILE
+            gfile = fit_mesh_gfile = os.path.join(out_dir, name)
             nr, nz = _output_grid(K["output_grid"])
             rec["eqdsk"] = dict(res.save_geqdsk(gfile, convention="facility", nr=nr, nz=nz), path=gfile,
                                 sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="output_grid"))
             paths["fit_gfile"] = gfile
-    return dict(status=res.status, result=res, inputs=inputs, gfile=gfile, mesh_check=mesh_check)
+    if export_mesh is not None:
+        stage[0] = "export"
+        if converged and snap is not None:
+            export_gfile = _export(env, recon, res, snap, export_mesh, K, rec["export"], out_dir, paths,
+                                   fit_mesh_gfile, mesh)
+        else:
+            rec["export"].update(attempted=False, reason=f"the fit's status is {res.status!r} (the export solve "
+                                                         f"follows a converged fit only: {list(CONVERGED_STATUSES)})")
+        if converged:
+            gfile = export_gfile
+    return dict(status=res.status, result=res, inputs=inputs, gfile=gfile, mesh_check=mesh_check,
+                fit_mesh_gfile=fit_mesh_gfile, export_gfile=export_gfile)

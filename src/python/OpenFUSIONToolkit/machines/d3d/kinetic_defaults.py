@@ -20,7 +20,7 @@ The COCOS label of the EFIT run's g-file is not a default and cannot be replaced
 of the plasma current (:data:`.fit_inputs.GFILE_COCOS_BY_IP_SIGN`).
 '''
 #: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).
-KINETIC_DEFAULTS_VERSION = 7
+KINETIC_DEFAULTS_VERSION = 8
 
 _VALIDATION = "set on the DIII-D validation suite"
 
@@ -123,6 +123,11 @@ KINETIC_DEFAULTS = {
                                               "pass-consistency criterion (129) and the q check are not among them"),
     "output_grid": dict(value=(257, 257), source="nr x nz of the written g-file (TokaMaker's own default is "
                                                  "65 x 65); an output setting: the fit does not depend on it"),
+    "export_fe_order": dict(value=3, source="finite-element order of the export solve (fit_kinetic_slice(..., "
+                                            "export_mesh=...): one solve of the fit's final state on the export mesh, "
+                                            "whose equilibrium is the written g-file), independent of the fit's "
+                                            "fe_order; validated only as order 3 on the example's export mesh after "
+                                            "order-3 fits on the example's fit mesh; " + _VALIDATION),
     "nthreads": dict(value=1, source="one thread: results reproducible bit for bit (the internal inductance "
                                      "varies with the thread count); " + _VALIDATION),
 }

@@ -1462,8 +1462,8 @@ class kinetic_slice_result():
         @result Record of the written file (file name, separatrix pressure, pressure frame, pressure factor, sign
         convention)
         '''
+        from .kinetic import export as kinetic_export
         from .kinetic import orientation as kinetic_orientation
-        from .kinetic import pressure as kinetic_pressure
         if convention not in kinetic_orientation.GFILE_CONVENTIONS:
             raise ValueError('convention must be one of {0}'.format(list(kinetic_orientation.GFILE_CONVENTIONS)))
         center = self.fit.record.get('center')
@@ -1475,17 +1475,10 @@ class kinetic_slice_result():
             raise ValueError("cocos cannot be passed with the facility convention (written from TokaMaker's default "
                              "file); use convention='native' for TokaMaker's own COCOS options")
         asm = center['res'].assembly or {}
-        rec = kinetic_pressure.save_full_pressure_eqdsk(center['snap'], filename, center['res'].solve.record['p_sep'],
-                                                        pressure_factor=asm.get('pressure_factor'), **kwargs)
-        if convention == 'native':
-            return dict(rec, convention='native')
-        orient = kinetic_orientation.Orientation.from_record(self.fit.record['forward']['rows']['orientation'])
-        with open(filename, 'r', newline='') as fh:
-            native = fh.read()
-        text, frec = kinetic_orientation.gfile_text_to_facility(native, orient)
-        with open(filename, 'w', newline='') as fh:
-            fh.write(text)
-        return dict(rec, convention='facility', facility=frec)
+        return kinetic_export.write_kinetic_geqdsk(center['snap'], filename, center['res'].solve.record['p_sep'],
+                                                   lambda: self.fit.record['forward']['rows']['orientation'],
+                                                   pressure_factor=asm.get('pressure_factor'), convention=convention,
+                                                   **kwargs)
 
 
 class kinetic_reconstruction():

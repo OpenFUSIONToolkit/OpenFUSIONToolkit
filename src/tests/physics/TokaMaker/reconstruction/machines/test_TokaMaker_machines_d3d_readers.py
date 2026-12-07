@@ -385,7 +385,8 @@ def test_kinetic_defaults_carry_values_and_sources():
     the rule's own threshold class); the values the validation suite used.'''
     from OpenFUSIONToolkit.TokaMaker.kinetic.zeff_sources import THRESHOLD_KEYS, ZeffRuleThresholds
     K = d3d.KINETIC_DEFAULTS
-    assert d3d.KINETIC_DEFAULTS_VERSION == 7
+    assert d3d.KINETIC_DEFAULTS_VERSION == 8
+    assert K["export_fe_order"]["value"] == 3
     for k, v in K.items():
         assert set(v) == {"value", "source"} and isinstance(v["source"], str) and v["source"], k
         assert "\n" not in v["source"] and v["source"].isascii(), k

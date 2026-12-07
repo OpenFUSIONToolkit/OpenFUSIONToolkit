@@ -686,7 +686,8 @@ Z_eff rule and its 21 thresholds, carbon as the impurity, the T_i coverage limit
 ms), off-power (1e4 W) and on-fraction (0.05), the beam model's settings (`n_beamlets=128`, `smoothing_width=0.05`,
 ...), the vertical stability coil pair, the reference radius rule, the FE order (`fe_order`, 2), the profile
 point count (`profile_points`, None: each grid its own value), the file's own points in the grids
-(`file_points_in_grids`, True), the grid of the written g-file (`output_grid`, 257 x 257) and the thread count,
+(`file_points_in_grids`, True), the grid of the written g-file (`output_grid`, 257 x 257), the FE order of the export
+solve (`export_fe_order`, 3) and the thread count,
 and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the
 profile fits. Values
 with no literature source say "set on the DIII-D validation suite". The EFIT run and the beam tree (`NB`) are the only
@@ -697,8 +698,9 @@ fractions or optics these readers take from the description.
 #### The validated route in two calls: `fetch_kinetic`, then `fit_kinetic_slice`
 `d3d.fetch_kinetic` fetches everything the route takes from the facility into the discharge file, and
 `d3d.fit_kinetic_slice` takes the file and one time to the fit, with `d3d.KINETIC_DEFAULTS` as the stated defaults.
-You supply three files that have no default: the mesh (one that resolves the pedestal), the discharge's IDA-lite
-profile file and the IMAS `nbi` description of its beam lines.
+You supply four inputs that have no default: the mesh of the fit (one that resolves the pedestal), the mesh of the
+export solve (or `export_mesh=False`, see "Export solve" below), the discharge's IDA-lite profile file and the IMAS
+`nbi` description of its beam lines.
 ```python
 from OpenFUSIONToolkit.machines import d3d
 
@@ -707,8 +709,8 @@ conn = d3d.Connection(host='<alias>', server='<data server>', scratch_dir='/scra
                       setup=[['module', 'load', '<module with MDSplus>']])
 case = d3d.kinetic_case('cases', 147131)                 # cases/147131/discharge.h5, cases/147131/t<ms>/
 d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas package directory>')
-fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<pedestal-resolving mesh>.h5', ida_lite='<IDA-lite file>',
-                            beam_description='<nbi description>.h5',
+fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<pedestal-resolving mesh>.h5', export_mesh='<export mesh>.h5',
+                            ida_lite='<IDA-lite file>', beam_description='<nbi description>.h5',
                             beam_window_s=0.1, zeff_thresholds={'coverage_min_points': 8})   # any default by name
 print(fit.status, fit.record['chi2'], fit.gfile)
 ```
@@ -739,7 +741,8 @@ defaults' version; an unknown name is refused); `zeff_thresholds` and `beam_mode
 `setup_only=True` stops before the first solve and returns the assembled inputs (`fit.inputs['slice_data']`, the
 `kinetic_slice_data`, with the measurement set, kinetic inputs, sources, beams and machine). With a case (or
 `out_dir=`) the slice's directory receives `record.json`, `efit.geqdsk` (the anchor) and `fit.geqdsk`, written for a
-converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`). `record.json` holds no memory
+converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`); with an export mesh `fit.geqdsk` is
+the export solve's equilibrium and the fit's own solution is `fit_mesh.geqdsk` (see "Export solve"). `record.json` holds no memory
 address and no path into the installed package: an object without a JSON form is written by its class or function
 name, and the solver build by its library's file name and hash (`liboftpy_file`, `liboftpy_sha256`); the paths you
 give (discharge file, mesh, IDA-lite file, beam description, output directory) are recorded as given, so two runs of
@@ -785,6 +788,45 @@ elements on the same triangle mesh, no other input changes, and a solve at order
 `output_grid` (default 257 x 257; one number or `(nr, nz)`) is the grid of the written `fit.geqdsk`
 (`fit.record['eqdsk']['grid']`); it changes the file only, not the fit, and every other export setting
 (`lcfs_pad`, ...) is TokaMaker's.
+
+Export solve (`export_mesh=`, required: a mesh file or `False`). A fit iterates a few hundred solves on its own mesh;
+the flux map of its final solve represents the pedestal current only as well as that mesh does, and on a mesh that is
+fine enough for the fit itself the written equilibrium's edge current can still be smeared (on a validation slice
+with an 8.5 mm wide edge-current peak, the peak of -Delta* psi / (mu0 R) in the flux map of an order-3 fit on the
+example's `DIIID_mesh_fine.h5` was 0.73 of a 2 mm band-mesh reference, while its integral and everything the fit
+determines agreed). With `export_mesh='<mesh>.h5'` the fit's FINAL state is solved ONCE more on that mesh, at the
+order `export_fe_order` (default 3, independent of the fit's `fe_order`), in the profile form of the fit's own
+solves: the `<j_phi>` table and P' table of the fit's final solve, its Ip and pax targets and F0, the fit's
+separatrix as 128 isoflux points (psi_N = 1 by bisection along rays from the O-point with the fit solver's own
+interpolation) with the fit's anchor weight, the fit's coil rows with each single-coil target at the fitted current,
+the fitted coil currents, and the fit's psi interpolated onto the export nodes as the start
+(`TokaMaker.kinetic.export`). The nonlinear tolerance, relaxation and iteration limit are the fit's (checked equal);
+nothing is fitted again (no consistency passes, no bootstrap or fast-ion recomputation), and the hand-off never goes
+through g-file arrays. It runs in the fit's process on a second TokaMaker object (the TokaMaker objects are
+independent instances; the hand-off is also written to `export_state.npz` and reads back bit for bit,
+`export.load_export_state`). The export mesh must hold the fit mesh's coils (checked before the fit).
+
+| Case | `fit.gfile` | Files in the slice directory | `fit.record['export']` |
+|------|-------------|------------------------------|-------------------------|
+| `export_mesh=False` | `fit.geqdsk` (the fit mesh's solution) | as without the export | `{'on': False}` |
+| export mesh, converged fit, export converged | `fit.geqdsk` = the export solve | `fit.geqdsk` (export), `fit_mesh.geqdsk` (fit mesh), `export_state.npz` | `status='converged'`, solve, differences |
+| export mesh, converged fit, export not converged | None (`ExportSolveWarning`) | `fit_mesh.geqdsk`, `export_state.npz`; no `fit.geqdsk` | `status='not_converged'` (or `'failed'`) with the solver's message |
+| export mesh, fit not converged | as without the export | as without the export | `attempted=False` with the fit's status |
+
+`fit.fit_mesh_gfile` and `fit.export_gfile` name the two files; the fit's status never depends on the export. The
+export file is written by the writer of the fit's file (`TokaMaker.kinetic.export.write_kinetic_geqdsk`: the full
+pressure with the fit's separatrix pressure, the facility sign convention of the discharge's directions, the
+`output_grid`). `fit.record['export']` holds the export mesh (path and SHA-256, as `record['mesh']`) and order, the
+solver set-up, the hand-off (table sizes, targets, separatrix rays, start), the solve (`converged`, `error`,
+`iterations`, `final_residual`, residual history, `solve_wall_s`), `wall_s`, the fit's and the export's Ip, axis
+pressure, W, l_i, q_0, q_95 and outboard-midplane separatrix and their differences (`export_minus_fit`), and for each
+written file the mesh and order it came from (`files`). The data chi^2 is not scored on the export equilibrium (that
+needs the measurement rows built on the export mesh). A solve that does not converge is never repeated with other
+settings. The example notebook uses `DIIID_mesh_export.h5` (about 126,000 cells), stored next to it. Validated only
+for order-3 fits on `DIIID_mesh_fine.h5` followed by an order-3 export on `DIIID_mesh_export.h5`: on seven validation
+slices the export converged in 2-4 iterations (5-9 s), its edge-current peak was within 0.1 % of a full consistent
+re-evaluation on the export mesh, and its edge current, separatrix, l_i, q_0, q_95 and W met the study's criteria
+against fits on 2 mm band meshes (data chi^2 not compared). An order-2 fit followed by an order-3 export has not been tested.
 
 MSE sigma, a record. `fit.record['mse_sigma_rescore']` holds the fitted state's MSE chi^2, total and per chord,
 recomputed with the other MSE sigma: on the default route (which scores with the EFIT run's stored `1 / FWTGAM`) with

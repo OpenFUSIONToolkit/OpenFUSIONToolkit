@@ -14,6 +14,8 @@ import shlex
 import shutil
 import subprocess
 
+from types import SimpleNamespace
+
 import h5py
 import numpy as np
 import pytest
@@ -285,7 +287,7 @@ def fetch(tmp_path, device, name="d.h5", host=None, **kw):
 
 def inputs(tmp_path):
     return dict(mesh=mesh_file(tmp_path / "mesh.h5"), ida_lite=ida_file(tmp_path / "ida.cdf"),
-                beam_description=nbi_description(tmp_path / "nbi.h5"), efit_tree=TREE)
+                beam_description=nbi_description(tmp_path / "nbi.h5"), efit_tree=TREE, export_mesh=False)
 
 
 # ------------------------------------------------------------------------------------------------ k-file generation
@@ -455,7 +457,7 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     assert fit.inputs["reconstruction"].forward_settings.fe_order == 2
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 7
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 8
     tc = rec["kinetics"]["ida_lite"]["time_choice"]                    # the nearest stored IDA-lite time, recorded
     assert tc["stored_time_s"] == 2.5 and tc["offset_s"] == pytest.approx(-0.01) and tc["tie"] is False
     assert "a tie (distances equal within 1e-09 s) to the earlier time" in tc["rule"] and tc["max_offset_s"] == 0.03
@@ -758,6 +760,9 @@ class _FakeResult:
         self.chi2 = {"fit_groups": {"mse": 0.25 * len(rows)}}
         self.record = {"constraints": {"mse_polarisation_angle": rows}, "q_axis": 1.1}
         self._written = written
+        # what the export's g-file writer reads of the fit (separatrix pressure, pressure factor, orientation)
+        self.fit = SimpleNamespace(record={"center": {"res": SimpleNamespace(assembly={}, solve=SimpleNamespace(
+            record={"p_sep": 0.0}))}, "forward": {"rows": {"orientation": {}}}})
 
     def equilibrium(self):
         return "snap"
@@ -779,7 +784,11 @@ class _FakeRecon:
         from OpenFUSIONToolkit.TokaMaker.kinetic.fit import FitSettings
         self.forward_settings, self.fit_settings = forward_settings, fit_settings or FitSettings()
         self.model_settings = dataclasses.replace(model_settings or CurrentModelSettings(), r0=machine["r0"])
-        self.gs, self.forward_model = _FakeGS(), SimpleNamespace(restore=lambda snap: None)
+        self.gs = _FakeGS()
+        self.forward_model = SimpleNamespace(restore=lambda snap: None, gs=self.gs, F0=-3.4,
+                                             settings=SimpleNamespace(vsc=dict(machine["vsc"]),
+                                                                      lcfs_cut_cells="if_available",
+                                                                      solver_maxits=None))
 
     def run(self, sl, time, mode, label):
         self.slice_data = sl
@@ -1252,7 +1261,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 7
+    assert d3d.KINETIC_DEFAULTS_VERSION == 8
 
 
 @pytest.mark.parametrize("route", ["ida_lite", "profile_fits"])
@@ -1471,3 +1480,141 @@ def test_transport_code_refusals(tmp_path, device):
     p5 = fetch(tmp_path, device, name="n.h5", host=_tc_host(-1.0, -1.0, run_ip=1.0), transport_tree="TC")[0]
     with pytest.raises(d3d.TransportCodeRefused, match="orientation mismatch"):
         d3d.fit_kinetic_slice(p5, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC", **ins)
+
+
+# ------------------------------------------------------------------------------------------------ export solve
+@pytest.fixture
+def fake_export(monkeypatch):
+    '''The export solve's solver calls replaced by fakes (no solver): ``ctl["converged"]`` sets the outcome of the
+    export solve, ``ctl["raise"]`` makes the hand-off raise; the calls are collected in ``ctl["calls"]``.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
+    ctl = {"converged": True, "calls": [], "raise": None}
+    summ = dict(Ip=1.0e6, P_ax=1.0e5, W_MHD=3.0e5, l_i=1.0, q_95=4.0, q_0=1.05, R_sep_outboard_midplane=2.25)
+
+    def setup(env, mesh, order, F0, vsc, cut, maxits):
+        ctl["calls"].append(("setup", int(order)))
+        return SimpleNamespace(r=np.zeros((5, 3)), tag="export"), dict(fe_order=int(order), n_nodes=5)
+
+    def capture(fm, snap, nodes):
+        ctl["calls"].append(("capture", nodes.shape))
+        if ctl["raise"]:
+            raise ctl["raise"]
+        z = np.zeros(3)
+        return dict(jphi_x=z, jphi_y=z, pprime_x=z, pprime_y=z, separatrix=np.zeros((4, 2)), psi_start=np.zeros(5),
+                    meta=dict(version=X.EXPORT_STATE_VERSION, Ip=1.0e6, pax=1.0e5, foffset=-3.4, isoflux_weight=1.0,
+                              separatrix={"n": 4}, psi_start={"n_nodes": 5}, coil_currents={},
+                              solver_settings=dict(nl_tol=1e-6, urf=0.2, maxits=40)))
+
+    def solve(gs, state):
+        ctl["calls"].append(("solve",))
+        ok = ctl["converged"]
+        return dict(converged=ok, error=None if ok else "Exception: Nonlinear solve failed to converge",
+                    iterations=3 if ok else 40, final_residual=5e-7 if ok else None, solve_wall_s=1.0)
+
+    def summary(gs):
+        return dict(summ, Ip=summ["Ip"] + (1.0 if getattr(gs, "tag", "") == "export" else 0.0))
+
+    def write(eq, filename, p_sep, orientation, pressure_factor=None, convention="facility", **kw):
+        ctl["calls"].append(("write", dict(kw)))
+        with open(filename, "w") as fh:
+            fh.write("fake export g-file\n")
+        return {"file": str(filename), "convention": convention}
+    for name, f in (("setup_export_solver", setup), ("capture_export_state", capture), ("run_export_solve", solve),
+                    ("equilibrium_summary", summary), ("write_kinetic_geqdsk", write)):
+        monkeypatch.setattr(X, name, f)
+    return ctl
+
+
+def test_export_mesh_must_be_given_or_switched_off(tmp_path, device, fake_fit):
+    '''export_mesh has no default: omitted it is refused naming both choices; not a file, True, or a mesh with other
+    coils is refused before anything is read; an invalid export_fe_order is refused.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    ins.pop("export_mesh")
+    for bad in ({}, {"export_mesh": None}, {"export_mesh": True}, {"export_mesh": str(tmp_path / "none.h5")}):
+        with pytest.raises(d3d.KineticInputMissing, match="export_mesh=<path>.*export_mesh=False"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, **bad, **ins)
+    turns = dict(base.MESH_TURNS)
+    turns.pop(sorted(turns)[0])
+    other = mesh_file(tmp_path / "other.h5", turns=turns)
+    with pytest.raises(d3d.KineticOverrideRefused, match="export_mesh: its coils"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, export_mesh=other, **ins)
+    for bad in (1, 5, "3", True, None):
+        with pytest.raises(d3d.KineticOverrideRefused, match="export_fe_order"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, export_mesh=False, export_fe_order=bad, **ins)
+
+
+def test_export_off_writes_the_fit_mesh_file_as_before(tmp_path, device, fake_fit, fake_export):
+    '''export_mesh=False: no export solve; fit.geqdsk is the fit mesh's file (gfile = fit_mesh_gfile), no other
+    file, record["export"] = {"on": False, ...}.'''
+    path = fetch(tmp_path, device)[0]
+    out = tmp_path / "off"
+    fit = d3d.fit_kinetic_slice(path, T, out_dir=str(out), **inputs(tmp_path))
+    assert fit.status == "converged" and not fake_export["calls"]
+    assert fit.gfile == fit.fit_mesh_gfile == str(out / "fit.geqdsk") and fit.export_gfile is None
+    assert sorted(os.listdir(out)) == ["efit.geqdsk", "fit.geqdsk", "record.json"]
+    assert fit.record["export"] == {"on": False, "setting": "export_mesh=False"}
+    assert fit.record["eqdsk"]["path"] == str(out / "fit.geqdsk")
+    assert json.load(open(out / "record.json"))["export"] == {"on": False, "setting": "export_mesh=False"}
+
+
+def test_export_on_makes_the_export_the_written_equilibrium(tmp_path, device, fake_fit, fake_export):
+    '''A converged export: fit.geqdsk is the export solve's file (gfile = export_gfile), the fit's own solution is
+    fit_mesh.geqdsk (fit_mesh_gfile) with the record of the fit-mesh file as before, the hand-off is written; the
+    record names each file's mesh and order and holds the differences; the export runs at export_fe_order (3 by
+    default, independent of fe_order); everything else of the record is the record with the export off.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    ins["export_mesh"] = mesh_file(tmp_path / "export_mesh.h5")
+    out = tmp_path / "on"
+    fit = d3d.fit_kinetic_slice(path, T, out_dir=str(out), **ins)
+    assert fit.status == "converged"
+    assert fit.gfile == fit.export_gfile == str(out / "fit.geqdsk")
+    assert fit.fit_mesh_gfile == str(out / d3d.FIT_MESH_GFILE)
+    assert sorted(os.listdir(out)) == sorted(["efit.geqdsk", "fit.geqdsk", d3d.FIT_MESH_GFILE, d3d.EXPORT_STATE_FILE,
+                                             "record.json"])
+    assert open(out / "fit.geqdsk").read() == "fake export g-file\n"
+    assert open(out / d3d.FIT_MESH_GFILE).read() == "fake g-file\n"
+    assert ("setup", 3) in fake_export["calls"] and fake_export["calls"][-1] == ("write", {"nr": 257, "nz": 257})
+    x = fit.record["export"]
+    assert x["on"] and x["status"] == "converged" and x["gfile_written"] and x["fe_order"] == 3
+    assert x["mesh"]["sha256"] == d3d.kinetic_fit._sha256(ins["export_mesh"])
+    assert x["files"]["fit.geqdsk"]["solve"] == "export" and x["files"]["fit.geqdsk"]["fe_order"] == 3
+    assert x["files"][d3d.FIT_MESH_GFILE] == dict(solve="fit", mesh_sha256=fit.record["mesh"]["sha256"], fe_order=2)
+    assert x["export_minus_fit"]["Ip"] == 1.0 and x["solve"]["iterations"] == 3
+    assert x["state"]["file"] == d3d.EXPORT_STATE_FILE and "data_chi2" in x
+    assert fit.record["eqdsk"]["path"] == str(out / d3d.FIT_MESH_GFILE)
+    json.dumps(d3d.kinetic_fit.jsonable(fit.record))
+    off = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "off"), **inputs(tmp_path))
+    keys = ("export", "eqdsk.path", "eqdsk.file")
+    assert _without(fit.record, keys, out) == _without(off.record, keys, tmp_path / "off")
+    o4 = tmp_path / "o4"
+    d3d.fit_kinetic_slice(path, T, out_dir=str(o4), export_fe_order=4, fe_order=3, **ins)
+    assert ("setup", 4) in fake_export["calls"]
+    assert json.load(open(o4 / "record.json"))["export"]["files"][d3d.FIT_MESH_GFILE]["fe_order"] == 3
+
+
+@pytest.mark.parametrize("how", ["not_converged", "raised"])
+def test_export_failure_writes_no_export_file(tmp_path, device, fake_fit, fake_export, how):
+    '''An export solve that does not converge (or a hand-off that raises): no fit.geqdsk, gfile None, the fit's
+    status and its fit_mesh.geqdsk unchanged, ExportSolveWarning, and the record says why.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    ins["export_mesh"] = mesh_file(tmp_path / "export_mesh.h5")
+    if how == "raised":
+        fake_export["raise"] = RuntimeError("hand-off failed")
+    else:
+        fake_export["converged"] = False
+    out = tmp_path / how
+    with pytest.warns(d3d.ExportSolveWarning):
+        fit = d3d.fit_kinetic_slice(path, T, out_dir=str(out), **ins)
+    assert fit.status == "converged" and fit.gfile is None and fit.export_gfile is None
+    assert fit.fit_mesh_gfile == str(out / d3d.FIT_MESH_GFILE) and os.path.isfile(fit.fit_mesh_gfile)
+    assert not os.path.exists(out / "fit.geqdsk")
+    x = json.load(open(out / "record.json"))["export"]
+    assert x["gfile_written"] is False and "fit.geqdsk" not in x["files"]
+    if how == "raised":
+        assert x["status"] == "failed" and "hand-off failed" in x["error"]
+    else:
+        assert x["status"] == "not_converged" and "failed to converge" in x["error"]
+        assert not any(c[0] == "write" for c in fake_export["calls"])
