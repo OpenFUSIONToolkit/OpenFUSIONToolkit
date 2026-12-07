@@ -758,6 +758,12 @@ stored time (relative difference (run - fit) / fit: largest, where, on axis, vol
 estimate of the implied change of the fast-ion pressure, p_fast ~ T_e^1.5 / n_e at a fixed source (an estimate only,
 its limits stated). It is a record: it changes no input and refuses nothing; profiles the file does not hold
 (`d3d.TRANSPORT_CODE_THERMAL_POINTS`, fetched with the run) are "not stored".
+A run can hold stored times it marks good whose fast-ion content is far from that of the rest of the run.
+`fit.record['fast_ion_source']['slice_against_run']` puts the stored time the slice uses against all good stored times
+of the same run: the fast-ion energy (1.5 x the volume integral of the stored fast-ion pressure, with the anchor's
+volume at the slice time for every stored time), the absorbed beam power and the energy per absorbed power, each with
+the run's median, the value over the median and the fraction of good stored times below it. Also a record only: no
+threshold, nothing refused. Look at it before trusting a single stored time.
 
 Profile fits instead of IDA-lite (explicit only). A slice without an IDA-lite file is refused unless you name the
 facility's automatic profile fits (ZIPFIT) as the profile source; they are never used automatically:
