@@ -668,7 +668,7 @@ recorded (`ki['profiles']['route']`).
 | Call | Reads | Gives |
 |------|-------|-------|
 | `d3d.ida_lite_profiles(..., quantities=..., raw_points=...)` | the IDA-lite file's `Zeff`, `q`, `Rmaj_midplane`, `E_r`, `dPsiN_dR_midplane` (`d3d.IDA_LITE_QUANTITIES`) and the raw carbon density and temperature points (`d3d.IDA_LITE_RAW_POINTS`) | values in SI units on the file's psi_N. `Zeff` is a profile (a missing point is refused); the others are as stored, a missing point kept as NaN and counted. Raw points come from the one stored time the slice uses (fill values removed) and are never interpolated in time; `slice_window` is that time's averaging window as stored |
-| `d3d.profile_on_grid(x, grid, values, what)` | a profile on the file's grid | linear interpolation onto the fit's psi_N; refused outside the grid |
+| `d3d.profile_on_grid(x, grid, values, what, method='pchip')` | a profile on the file's grid | PCHIP through the file's own finite points onto the fit's grid (no overshoot; the file's values kept at its points), or `method='linear'`; refused outside the grid |
 | `d3d.ida_lite_zeff_inputs(read, x, slice_time=, thresholds=)` | the read above | the `zeff_candidates` (`cer_carbon` with its raw points, `vb_zeff`) and `zeff_rule` of `assemble_kinetic_inputs` with `zeff_source='checked'` |
 | `d3d.ida_lite_mse_er(read)`, `d3d.ida_lite_midplane_radius(read)` | the read above | the E_r table of `mse_er=dict(er=...)` (points where E_r and d psi_N/dR hold values); the `midplane_radius` argument of `assemble_kinetic_inputs` |
 | `d3d.beams_from_nbi_ids(path, file, t, ip_sign=, time_window=, min_power_w=, on_fraction=)` | the beam power nodes of the discharge file and an IMAS `nbi` description (HDF5, OMAS layout) | `NeutralBeam` objects. Power: mean of the power node in the window (tested in the node's stored time unit, both edge samples kept), split over a source's unit groups by their in-window power ratio. Energy and current fractions: medians over the window's samples above `on_fraction` of a group's in-window peak. Geometry comes from the description. A source with power in the window whose groups hold none there is refused (`d3d.BeamSplitOutsideWindow`): power from outside the window is never used. The description's own provenance (`code`, `ids_properties`) is recorded |
@@ -678,7 +678,7 @@ recorded (`ki['profiles']['route']`).
 
 `d3d.KINETIC_DEFAULTS` holds the stated defaults of the validated route, each as `{'value': ..., 'source': ...}`: the
 EFIT run (`EFIT02`), the time-window and flux-storage rules, the Ip and E-coil uncertainty rules, the fit groups, the
-coil-turn conversion, `max_dropped` of the MSE step, the IDA-lite time offset (30 ms) and fit grid (201 points), the
+coil-turn conversion, `max_dropped` of the MSE step, the IDA-lite time offset (30 ms) and fit grid (201 points) with its resample (`profile_resample`, PCHIP), the
 Z_eff rule and its 21 thresholds, carbon as the impurity, the T_i coverage limit (psi_N 0.5), the beam window (100
 ms), off-power (1e4 W) and on-fraction (0.05), the beam model's settings (`n_beamlets=128`, `smoothing_width=0.05`,
 ...), the vertical stability coil pair, the reference radius rule, the FE order (`fe_order`, 2), the profile
@@ -746,7 +746,10 @@ flux-surface-average geometry (200 / 201), the current-diffusion cells (N - 1; 1
 geometry the beam model uses (100 / 201) and the starting current (129). It does not change the comparison grid of
 the pass-consistency criterion (129 points) or the points of the q check: both are part of what "consistent" means.
 The lower-level form is `CurrentModelSettings(profile_points=N)`; `fit.record['profile_points']` lists the grids set
-and not set. `fe_order` (2, 3 or 4) is the finite-element order of the solve: TokaMaker builds the higher-order
+and not set. `profile_resample` (default `'pchip'`) is how the file's profiles and their uncertainties reach the input profile
+grid: the shape-preserving cubic (PCHIP) through the file's own points, which keeps the file's values at its points
+and does not overshoot between them; `'linear'` is the earlier linear interpolation, kept for comparison
+(`fit.record['profile_resample']`: method, grid and the file's point counts). `fe_order` (2, 3 or 4) is the finite-element order of the solve: TokaMaker builds the higher-order
 elements on the same triangle mesh, no other input changes, and a solve at order 3 takes about 1.8 times as long.
 `output_grid` (default 257 x 257; one number or `(nr, nz)`) is the grid of the written `fit.geqdsk`
 (`fit.record['eqdsk']['grid']`); it changes the file only, not the fit, and every other export setting
