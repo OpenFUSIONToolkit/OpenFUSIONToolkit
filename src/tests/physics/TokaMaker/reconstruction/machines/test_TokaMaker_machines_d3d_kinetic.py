@@ -187,17 +187,6 @@ def test_neutral_beams_from_the_beam_nodes(tmp_path, device):
 
 
 # ------------------------------------------------------------------------------------------------ E_r of the chords
-def test_er_force_balance_by_hand():
-    '''p = n T e with n = 1e19 m^-3 and T = 1000 (2.5 - R) eV: dp/dR = -1000 e n, so the pressure term is -1000 / Z;
-    with omega = 1e4 rad/s and B_Z = -0.5 T: -omega R B_Z = 5000 R.'''
-    r = np.linspace(1.8, 2.3, 6)
-    er = d3d.er_force_balance(r, -0.5 * np.ones(6), 1e19 * np.ones(6), 1000.0 * (2.5 - r), 1e4 * np.ones(6), 6.0,
-                              poloidal_rotation="neglected")
-    assert np.allclose(er, -1000.0 / 6.0 + 5000.0 * r, rtol=1e-12)
-    with pytest.raises(ValueError, match="poloidal_rotation"):
-        d3d.er_force_balance(r, r, r, r, r, 6.0, poloidal_rotation=None)
-
-
 def psi_n_map(R, Z):
     '''psi_N = ((R - 1.7)^2 + (Z / 2)^2) / 0.25: d psi_N / dR = 8 (R - 1.7)'''
     return ((np.asarray(R) - 1.7) ** 2 + (np.asarray(Z) / 2.0) ** 2) / 0.25
@@ -226,68 +215,10 @@ def test_er_on_the_mse_chords_by_hand():
         d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, field_of_rz=field_map, max_dropped=0)
 
 
-def test_midplane_map_from_a_gfile_geometry():
-    '''The midplane map of a g-file geometry: psi_N, R and B_Z along Z = Z_axis outward from the axis, against
-    psi_N, or against rho (then only inside the boundary).'''
-    class Geo:
-        class _eq:
-            R_mag, Z_mag, R_grid = 1.7, 0.0, np.linspace(1.0, 2.5, 31)
-        psi_n_of_rz = staticmethod(psi_n_map)
-        field = staticmethod(field_map)
-        rho_of_psi_n = staticmethod(np.sqrt)
-    m = d3d.midplane_map(Geo, "psi_n", n=80)
-    assert np.allclose(m["psi_n"], (m["r"] - 1.7) ** 2 / 0.25) and m["r"][-1] == pytest.approx(2.5)
-    assert np.array_equal(m["x"], m["psi_n"]) and np.allclose(m["b_z"], -0.3)
-    m = d3d.midplane_map(Geo, "rho_tor_norm", n=80)
-    assert m["psi_n"].max() <= 1.0 and np.allclose(m["x"], np.sqrt(m["psi_n"]))
-    with pytest.raises(ValueError, match="coordinate"):
-        d3d.midplane_map(Geo, "rho")
-
-
-def test_midplane_map_trims_z_with_r():
-    '''A field that reads Z as well as R: the samples outside the boundary (rho) or beyond the last increasing psi_N
-    are dropped from R and Z together, so the field is evaluated on the kept samples only (B_Z = -0.3 + 0.0 Z at
-    Z = Z_axis = 0.05, on every kept sample).'''
-    def field_rz(R, Z):
-        R, Z = np.asarray(R, float), np.asarray(Z, float)
-        return np.column_stack((0.1 + 0.0 * R * Z, -3.4 / R + 0.0 * Z, -0.3 + 0.0 * (R + Z)))
-
-    class Geo:
-        class _eq:
-            R_mag, Z_mag, R_grid = 1.7, 0.05, np.linspace(1.0, 2.5, 31)
-        psi_n_of_rz = staticmethod(psi_n_map)
-        field = staticmethod(field_rz)
-        rho_of_psi_n = staticmethod(np.sqrt)
-    m = d3d.midplane_map(Geo, "rho_tor_norm", n=80)
-    n_all = 80
-    assert 3 <= m["r"].size < n_all and m["b_z"].shape == m["r"].shape == m["psi_n"].shape
-    assert m["psi_n"].max() <= 1.0 and np.allclose(m["b_z"], -0.3)
-    assert np.allclose(m["psi_n"], ((m["r"] - 1.7) ** 2 + 0.025 ** 2) / 0.25)
-
-
-def test_er_from_the_profile_fits(tmp_path, device):
-    '''E_r of the file's profile fits: n_Z, T_i (keV -> eV) and omega (krad/s -> rad/s) at the slice, on the caller's
-    midplane map; the same as er_force_balance on those profiles.'''
-    nodes = dict(ITEMP)
-    for name, val, units in (("ZDENSFIT", 0.5 * (1.1 - sfile.RHO ** 2), "10^19/m^3"),
-                             ("TROTFIT", 20.0 * (1.0 - sfile.RHO), "krad/s")):
-        nodes[f"\\TOP.PROFILES.{name}"] = {"data": np.array([val] * 3), "units": units, "dims": [sfile.RHO, sfile.TP],
-                                           "dim_units": ["", "ms"]}
-    path = fetched(tmp_path, device, nodes=nodes, profile_tree="PROF")
-    mid = {"x": sfile.RHO, "psi_n": sfile.RHO ** 2, "r": 1.7 + 0.6 * sfile.RHO, "b_z": -0.4 * np.ones(11)}
-    er, rec = d3d.er_from_profile_fits(path, 2.5, max_gap_s=0.040, midplane=mid, z_imp=6.0, rotation_sign=1,
-                                       poloidal_rotation="neglected", units={"ITEMPFIT": "keV"})
-    ref = d3d.er_force_balance(mid["r"], mid["b_z"], 0.5e19 * (1.1 - sfile.RHO ** 2), 1500.0 * (1 - sfile.RHO ** 2),
-                               2e4 * (1 - sfile.RHO), 6.0, poloidal_rotation="neglected")
-    assert np.allclose(er["e_r"], ref, rtol=1e-12) and np.allclose(er["psi_n"], sfile.RHO ** 2)
-    assert np.allclose(er["dpsin_dr"], np.gradient(sfile.RHO ** 2, mid["r"]))
-    assert rec["units"]["TROTFIT"]["factor"] == 1e3 and rec["rotation_sign"] == 1
-
-
 def test_profile_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
     '''Profile fits whose time dimension carries no stored unit: refused, naming time_axis; with the unit stated
-    by time_axis the profiles and E_r equal those of the same fits stored with the unit; a stated unit that contradicts
-    a stored one is refused.'''
+    by time_axis the profiles equal those of the same fits stored with the unit; a stated unit that contradicts a
+    stored one is refused.'''
     def profile_nodes(time_units):
         nodes = {}
         for name, val, units in (("ITEMPFIT", 1.5 * (1.0 - sfile.RHO ** 2), "keV"),
@@ -300,26 +231,26 @@ def test_profile_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
     (tmp_path / "b").mkdir()
     stored = fetched(tmp_path / "a", device, nodes=profile_nodes("ms"), profile_tree="PROF")
     silent = fetched(tmp_path / "b", device, nodes=profile_nodes(""), profile_tree="PROF")
-    mid = {"x": sfile.RHO, "psi_n": sfile.RHO ** 2, "r": 1.7 + 0.6 * sfile.RHO, "b_z": -0.4 * np.ones(11)}
-    opts = dict(max_gap_s=0.040, midplane=mid, z_imp=6.0, rotation_sign=1, poloidal_rotation="neglected")
+    opts = dict(max_gap_s=0.040, nodes=("ZDENSFIT", "ITEMPFIT", "TROTFIT"))
     with pytest.raises(ValueError, match=r"profile fit ZDENSFIT: no time base .*time_axis=\(dimension, unit\)"):
-        d3d.er_from_profile_fits(silent, 2.51, **opts)
-    ref, rref = d3d.er_from_profile_fits(stored, 2.51, **opts)
-    er, rec = d3d.er_from_profile_fits(silent, 2.51, time_axis=(1, "ms"), **opts)
-    for k in ("psi_n", "e_r", "dpsin_dr"):
-        assert np.array_equal(er[k], ref[k]), k
-    assert rec["coverage"]["TROTFIT"]["time_axis"] == {"dimension": 1, "stored": "", "used": "ms", "source": "caller"}
-    assert rref["coverage"]["TROTFIT"]["time_axis"] == "as stored"
-    assert rec["coverage"]["TROTFIT"]["bracket"] == rref["coverage"]["TROTFIT"]["bracket"] == [1, 2]
+        d3d.profiles_at(silent, 2.51, **opts)
+    ref = d3d.profiles_at(stored, 2.51, **opts)
+    got = d3d.profiles_at(silent, 2.51, time_axis=(1, "ms"), **opts)
+    assert np.array_equal(got["x"], ref["x"])
+    for k in opts["nodes"]:
+        assert np.array_equal(got["values"][k], ref["values"][k]) and np.any(got["values"][k] != 0), k
+    assert got["coverage"]["TROTFIT"]["time_axis"] == {"dimension": 1, "stored": "", "used": "ms", "source": "caller"}
+    assert ref["coverage"]["TROTFIT"]["time_axis"] == "as stored"
+    assert got["coverage"]["TROTFIT"]["bracket"] == ref["coverage"]["TROTFIT"]["bracket"] == [1, 2]
     # a stated unit equal to the stored one is accepted; one that contradicts it, or no time unit, is refused
-    _, r2 = d3d.er_from_profile_fits(stored, 2.51, time_axis=(1, "msec"), **opts)
+    r2 = d3d.profiles_at(stored, 2.51, time_axis=(1, "msec"), **opts)
     assert r2["coverage"]["ZDENSFIT"]["time_axis"]["source"] == "server"
     with pytest.raises(ValueError, match="stated time unit 's' contradicts the stored unit 'ms' of dimension 1"):
-        d3d.er_from_profile_fits(stored, 2.51, time_axis=(1, "s"), **opts)
+        d3d.profiles_at(stored, 2.51, time_axis=(1, "s"), **opts)
     with pytest.raises(ValueError, match="stated time unit 'V' is not one of"):
-        d3d.er_from_profile_fits(silent, 2.51, time_axis=(1, "V"), **opts)
+        d3d.profiles_at(silent, 2.51, time_axis=(1, "V"), **opts)
     with pytest.raises(ValueError, match=r"time_axis must be \(dimension, unit\)"):
-        d3d.er_from_profile_fits(silent, 2.51, time_axis="ms", **opts)
+        d3d.profiles_at(silent, 2.51, time_axis="ms", **opts)
 
 
 def test_er_correction_of_the_mse_angles(tmp_path, device):

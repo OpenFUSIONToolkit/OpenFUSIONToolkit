@@ -579,10 +579,8 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     ``coil_turn_conversion``, ``probe_n_avg``, ``point_probes``, ``groups``); required
     @param mse_er The E_r correction of the MSE angles (:func:`.profiles.er_correct_mse`; the MSE table must state
     ``er_corrected=False``): ``{"max_dropped"}``, optional ``"psi_n_of_rz"`` and ``"field_of_rz"`` (default: the
-    g-file geometry of ``equilibrium``), and either ``"er"`` (``{"psi_n", "e_r", "dpsin_dr"}``, the caller's ``E_r``,
-    with ``"er_source"``) or ``"from_profile_fits"`` (the options of :func:`.profiles.er_from_profile_fits`; its
-    ``midplane`` may be replaced by ``"coordinate"``, the profile fits' coordinate, for the midplane map of the
-    g-file geometry, :func:`.profiles.midplane_map`)
+    g-file geometry of ``equilibrium``), and ``"er"`` (``{"psi_n", "e_r", "dpsin_dr"}``, the caller's ``E_r``,
+    e.g. :func:`.profiles.ida_lite_mse_er`, with ``"er_source"``)
     @param profiles ``{"max_gap_s", "coordinate"}`` (``"psi_n"`` or ``"rho_tor_norm"``: what the profile fits'
     radial coordinate is, stated), optional ``"ida_lite"``: ``{"path", "time_unit", "max_gap_s" and/or
     "max_offset_s", "units"}`` (:func:`.profiles.ida_lite_profiles`; preferred when given; its coordinate is the
@@ -680,23 +678,13 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
                                                 "1 for Ip > 0, 7 for Ip < 0")
     if mse_er is not None:
         e = dict(mse_er)
-        if ("er" in e) == ("from_profile_fits" in e):
-            raise ValueError("mse_er: give either 'er' (with 'er_source') or 'from_profile_fits'")
+        if "er" not in e:
+            raise ValueError("mse_er: give 'er' ({'psi_n', 'e_r', 'dpsin_dr'}, with 'er_source')")
         if geo is None and not ("psi_n_of_rz" in e and "field_of_rz" in e):
             raise ValueError("mse_er: give psi_n_of_rz and field_of_rz, or the equilibrium part for its geometry")
         e.setdefault("psi_n_of_rz", None if geo is None else geo.psi_n_of_rz)
         e.setdefault("field_of_rz", None if geo is None else geo.field)
-        if "er" in e:
-            er, src = e.pop("er"), e.pop("er_source", "the caller")
-        else:
-            fo = dict(e.pop("from_profile_fits"))
-            if "midplane" not in fo:
-                if geo is None or "coordinate" not in fo:
-                    raise ValueError("mse_er: from_profile_fits needs 'midplane', or 'coordinate' with the "
-                                     "equilibrium part (the midplane map of its g-file geometry)")
-                fo["midplane"] = pr.midplane_map(geo, fo.pop("coordinate"))
-            er, rec = pr.er_from_profile_fits(data, t, **fo)
-            src = f"profile fits of the discharge file: {rec['formula']}"
+        er, src = e.pop("er"), e.pop("er_source", "the caller")
         st = pr.er_correct_mse(st, er, er_source=src, **e)
         present("mse_er_correction", st.tables["mse"].meta["er_correction"])
     else:

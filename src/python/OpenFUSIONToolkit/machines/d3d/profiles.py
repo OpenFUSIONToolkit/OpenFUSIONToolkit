@@ -6,7 +6,7 @@
 r'''! Kinetic inputs of one slice from the discharge file: fitted profiles in SI units (:func:`profiles_at`, or
 from an IDA-lite profile file, :func:`ida_lite_profiles`), the neutral beams as the sources module's beam objects
 (:func:`neutral_beams`), and the radial electric field on the MSE chords with the E_r correction of the MSE angles
-(:func:`er_force_balance`, :func:`mse_er_on_chords`, :func:`er_correct_mse`)
+(:func:`mse_er_on_chords`, :func:`er_correct_mse`)
 
 Units: a stored unit is read through the tables below (spaces ignored, case-blind); an empty or unknown unit is
 refused unless the caller states it (``units={node: unit}``; for the time dimension of the profile fits,
@@ -37,7 +37,6 @@ PROFILE_QUANTITIES = {"EDENSFIT": ("electron density", DENSITY_UNITS, "m^-3"),
                       "ITEMPFIT": ("ion temperature", TEMPERATURE_UNITS, "eV"),
                       "ZDENSFIT": ("impurity density", DENSITY_UNITS, "m^-3"),
                       "TROTFIT": ("toroidal angular velocity", ANGULAR_VELOCITY_UNITS, "rad/s")}
-E_CHARGE = 1.602176634e-19  # elementary charge [C]
 
 
 def unit_factor(stored, table, stated=None, what="value"):
@@ -930,41 +929,6 @@ class IdaLiteNotCovered(ValueError):
 # =====================================================================================================
 # Radial electric field and the E_r correction of the MSE angles
 # =====================================================================================================
-def er_force_balance(r, b_z, n_imp, t_imp_ev, omega_phi, z_imp, *, poloidal_rotation):
-    r'''Radial electric field at the outboard midplane from the radial force balance of one ion species.
-
-    For a species of charge ``Z e``, density ``n``, pressure ``p = n T`` and velocity ``v``,
-    ``E = grad p / (Z e n) - v x B``.  At the outboard midplane, with the toroidal velocity ``v_phi = omega_phi R``
-    and the poloidal velocity neglected, the R component in the right-handed (R, phi, Z) frame is::
-
-        E_R = (1 / (Z e n)) dp/dR - omega_phi R B_Z
-
-    (K. H. Burrell, Phys. Plasmas 4, 1499 (1997), the radial force balance; B. W. Rice et al., Phys. Rev. Lett. 79,
-    2694 (1997), its use with the MSE measurement).  ``dp/dR`` is ``numpy.gradient`` of ``p`` on the samples.
-
-    @param r Major radius [m] of the samples at the outboard midplane (strictly increasing)
-    @param b_z Vertical field [T] there, signed in the (R, phi, Z) frame
-    @param n_imp, t_imp_ev Density [m^-3] and temperature [eV] of the species (the impurity the charge-exchange
-    measurement sees)
-    @param omega_phi Toroidal angular velocity [rad/s], positive along +phi
-    @param z_imp Charge number of the species
-    @param poloidal_rotation Must be ``"neglected"``: the caller's statement that the poloidal-velocity term
-    ``v_pol B_phi`` is left out
-    @result ``E_R`` [V/m] on the samples
-    '''
-    if poloidal_rotation != "neglected":
-        raise ValueError("poloidal_rotation must be stated as 'neglected' (the only treatment here)")
-    r, b_z, n, te, om = (np.asarray(a, float) for a in (r, b_z, n_imp, t_imp_ev, omega_phi))
-    if r.ndim != 1 or r.size < 3 or np.any(np.diff(r) <= 0):
-        raise ValueError("r must be at least three strictly increasing radii")
-    if any(a.shape != r.shape for a in (b_z, n, te, om)):
-        raise ValueError("every profile must be on the samples of r")
-    if np.any(~np.isfinite(n)) or np.any(n <= 0) or not z_imp > 0:
-        raise ValueError("the species density must be finite and > 0, and its charge > 0")
-    p = n * te * E_CHARGE
-    return np.gradient(p, r) / (z_imp * E_CHARGE * n) - om * r * b_z
-
-
 def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped, dr=1.0e-4):
     r'''The radial electric field ``E_R`` and the magnetic field at the MSE chords.
 
@@ -979,7 +943,7 @@ def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped,
 
     @param r, z Chord positions [m]; ``active``: the chords to evaluate (valid and weighted)
     @param er ``{"psi_n", "e_r", "dpsin_dr"}``: ``E_r`` [V/m] at the outboard midplane and ``d psi_N / dR`` [1/m]
-    there, on increasing ``psi_n`` (e.g. :func:`er_from_profile_fits`)
+    there, on increasing ``psi_n`` (e.g. :func:`ida_lite_mse_er`)
     @param psi_n_of_rz, field_of_rz The equilibrium's ``psi_N(R, Z)`` and field ``(B_R, B_phi, B_Z)(R, Z)`` [T],
     shape (n, 3), signed in the right-handed (R, phi, Z) frame of the MSE coefficients (e.g. a g-file geometry's
     ``psi_n_of_rz`` and ``field``, ``TokaMaker.kinetic.gfile_geometry``)
@@ -1013,74 +977,6 @@ def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped,
         B[inside] = np.asarray(field_of_rz(r[inside], z[inside]), float).reshape(-1, 3)
     return {"E_R": E, "B": B, "psi_n": pn, "dropped": [int(i) for i in dropped],
             "evaluated": [int(i) for i in np.flatnonzero(inside)]}
-
-
-def midplane_map(geometry, coordinate, *, n=400):
-    '''The outboard-midplane map that :func:`er_from_profile_fits` takes, from an equilibrium's geometry: along
-    ``Z = Z_axis`` from the magnetic axis outward to the edge of the equilibrium's grid, ``psi_N``, ``R`` and the
-    signed ``B_Z``, against the profile fits' radial coordinate.
-
-    @param geometry A g-file geometry (``TokaMaker.kinetic.gfile_geometry.gfile_geometry``): its ``psi_n_of_rz``,
-    ``field`` and ``rho_of_psi_n`` are used
-    @param coordinate ``"psi_n"`` or ``"rho_tor_norm"`` (what the profile fits' coordinate is, stated); with
-    ``"rho_tor_norm"`` the map ends at ``psi_N = 1`` (rho is not defined outside the boundary)
-    @param n Number of samples between the axis and the grid edge
-    @result ``{"x", "psi_n", "r", "b_z"}``, ``x`` strictly increasing
-    '''
-    if coordinate not in ("psi_n", "rho_tor_norm"):
-        raise ValueError("coordinate must be 'psi_n' or 'rho_tor_norm' (stated)")
-    eq = geometry._eq
-    r_ax, z_ax = float(eq.R_mag), float(eq.Z_mag)
-    rr = np.linspace(r_ax, float(np.max(eq.R_grid)), int(n) + 1)[1:]
-    zz = np.full(rr.shape, z_ax)
-    pn = np.asarray(geometry.psi_n_of_rz(rr, zz), float)
-    keep = np.cumprod(np.concatenate(([True], np.diff(pn) > 0))).astype(bool) & (pn >= 0.0)
-    if coordinate == "rho_tor_norm":
-        keep &= pn <= 1.0
-    rr, zz, pn = rr[keep], zz[keep], pn[keep]
-    if rr.size < 3:
-        raise ValueError("midplane_map: psi_N does not increase outward from the axis on the midplane")
-    x = pn if coordinate == "psi_n" else geometry.rho_of_psi_n(pn)
-    return {"x": x, "psi_n": pn, "r": rr, "b_z": np.asarray(geometry.field(rr, zz), float)[:, 2]}
-
-
-def er_from_profile_fits(data, t, *, max_gap_s, midplane, z_imp, rotation_sign, poloidal_rotation, units=None,
-                         time_axis=None, source=None):
-    '''``E_r`` at the outboard midplane from the profile fits of the discharge file (:func:`er_force_balance` with
-    the impurity density ``ZDENSFIT``, the ion temperature ``ITEMPFIT`` as the impurity temperature, and the
-    toroidal angular velocity ``TROTFIT``), on ``psi_N``.
-
-    @param midplane ``{"x", "psi_n", "r", "b_z"}``: for the profile fits' radial coordinate ``x`` (as stored), the
-    equilibrium's ``psi_N``, outboard-midplane major radius [m] and signed vertical field [T] there (from the
-    caller's equilibrium); interpolated linearly onto the stored ``x`` (no extrapolation)
-    @param z_imp Charge number of the impurity (stated)
-    @param rotation_sign +1 when a positive ``TROTFIT`` is rotation along +phi of the (R, phi, Z) frame, -1 when
-    along -phi (stated: the stored node does not say)
-    @param poloidal_rotation As in :func:`er_force_balance`
-    @param units, time_axis As in :func:`profiles_at` (the values' units; the unit of the stored time dimension)
-    @result ``({"psi_n", "e_r", "dpsin_dr"}, record)`` for :func:`mse_er_on_chords`
-    '''
-    if rotation_sign not in (1, -1):
-        raise ValueError("rotation_sign must be +1 or -1 (stated)")
-    prof = profiles_at(data, t, max_gap_s=max_gap_s, nodes=("ZDENSFIT", "ITEMPFIT", "TROTFIT"), units=units,
-                       time_axis=time_axis, source=source)
-    x = prof["x"]
-    m = {k: np.asarray(midplane[k], float) for k in ("x", "psi_n", "r", "b_z")}
-    if np.any(np.diff(m["x"]) <= 0) or x.min() < m["x"][0] or x.max() > m["x"][-1]:
-        raise ValueError("midplane: x must be increasing and cover the profile fits' radial grid (no extrapolation)")
-    pn, rr, bz = (np.interp(x, m["x"], m[k]) for k in ("psi_n", "r", "b_z"))
-    v = prof["values"]
-    er = er_force_balance(rr, bz, v["ZDENSFIT"], v["ITEMPFIT"], rotation_sign * v["TROTFIT"], z_imp,
-                          poloidal_rotation=poloidal_rotation)
-    keep = pn <= 1.0
-    if np.any(np.diff(pn[keep]) <= 0):
-        raise ValueError("midplane: psi_n must increase with x inside the plasma")
-    out = {"psi_n": pn[keep], "e_r": er[keep], "dpsin_dr": np.gradient(pn, rr)[keep]}
-    rec = {"formula": "E_R = (1 / (Z e n)) dp/dR - omega_phi R B_Z at the outboard midplane; poloidal rotation "
-                      "neglected", "z_imp": z_imp, "rotation_sign": rotation_sign, "units": prof["units"],
-           "coverage": prof["coverage"], "source": prof["source"],
-           "assumptions": ["the impurity temperature is the fitted ion temperature (ITEMPFIT)"]}
-    return out, rec
 
 
 def er_correct_mse(slice_tables, er, *, psi_n_of_rz, field_of_rz, max_dropped, dr=1.0e-4, er_source=""):
