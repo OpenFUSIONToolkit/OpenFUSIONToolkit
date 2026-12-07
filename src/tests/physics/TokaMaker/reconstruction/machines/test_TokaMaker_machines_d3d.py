@@ -1030,7 +1030,8 @@ def test_transport_code_coordinate_check():
 def test_transport_code_energy_density_unit_and_stored_rho():
     '''J/m^3 is a pressure in Pa exactly; rho='stored' takes the profiles' own radial grid and gives the same sources
     as that grid passed in; a stored grid that is missing or differs between the points is refused; the fast-ion
-    density goes onto a kinetic grid linearly in rho.'''
+    density goes onto a kinetic grid in rho, linearly (np.interp, bit for bit) or by PCHIP through the run's points
+    (default: the run's own values at its points).'''
     pulled, rho = _tc_pulled([2480.0, 2500.0, 2520.0], stored_rho=True)
     ref, _ = d3d.transport_code_sources(pulled, "TC", 2.51, rho=rho, **TC_OPTS)
     jm3, _ = _tc_pulled([2480.0, 2500.0, 2520.0], units={"EQU:PRESS_BEAM": "J/m^3"}, stored_rho=True)
@@ -1040,11 +1041,19 @@ def test_transport_code_energy_density_unit_and_stored_rho():
     assert rec["rho"]["rho"] == "stored" and rec["rho"]["label"] == "rho" and rec["rho"]["n"] == 11
     assert rec["rho"]["points"] == ["EQU:PRESS_BEAM", "NBI:ENBEAM", "NBI:J_NBCD", "EQU:POL_FLUX"]
     x = np.linspace(0.0, 1.0, 7)
-    nf, src = d3d.transport_code_fast_ion_density(rec, x, coordinate="rho_tor_norm")
+    nf, src = d3d.transport_code_fast_ion_density(rec, x, coordinate="rho_tor_norm", method="linear")
     assert np.allclose(nf, np.interp(x, rho, 2e18 * (1 - rho ** 2) * 1.1)) and "NBI:ENBEAM" in src
+    assert "linear in rho" in src
     from OpenFUSIONToolkit.TokaMaker.sources.conventions import psi_n_to_rho
-    nf2, _ = d3d.transport_code_fast_ion_density(rec, x ** 2, coordinate="psi_n", psi_n_table=rho ** 2, rho_table=rho)
+    nf2, _ = d3d.transport_code_fast_ion_density(rec, x ** 2, coordinate="psi_n", psi_n_table=rho ** 2, rho_table=rho,
+                                                 method="linear")
     assert np.array_equal(nf2, np.interp(psi_n_to_rho(x ** 2, rho ** 2, rho), rho, rec["n_fast"]["values"]))
+    xr = np.unique(np.concatenate((x, rho)))
+    pc, src_p = d3d.transport_code_fast_ion_density(rec, xr, coordinate="rho_tor_norm")
+    vals = np.asarray(rec["n_fast"]["values"], float)
+    assert np.array_equal(pc[np.isin(xr, rho)], vals) and "PCHIP in rho" in src_p
+    with pytest.raises(ValueError, match="method must be one of"):
+        d3d.transport_code_fast_ion_density(rec, x, coordinate="rho_tor_norm", method="spline")
     plain, _ = _tc_pulled([2480.0, 2500.0, 2520.0])
     with pytest.raises(d3d.TransportCodeRefused, match="stores no radial dimension"):
         d3d.transport_code_sources(plain, "TC", 2.51, rho="stored", **TC_OPTS)

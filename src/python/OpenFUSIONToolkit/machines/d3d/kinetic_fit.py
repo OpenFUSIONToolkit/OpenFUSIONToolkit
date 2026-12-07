@@ -1015,9 +1015,11 @@ def _transport_route(data, t, K, ms, geo, G, x, fits, psi_tab, rho_tab, efit_tre
                                        bt_sign=float(o["bt_sign"]), psi_n_of_rho=geo.psi_n_of_rho,
                                        max_psi_n_diff=float(K["transport_psi_rho_max_diff"]))
     if fits:
-        nf, nfs = transport_code_fast_ion_density(trec, x, coordinate=PROFILE_FIT_COORDINATE)
+        nf, nfs = transport_code_fast_ion_density(trec, x, coordinate=PROFILE_FIT_COORDINATE,
+                                                  method=K["profile_resample"])
     else:
-        nf, nfs = transport_code_fast_ion_density(trec, x, coordinate="psi_n", psi_n_table=psi_tab, rho_table=rho_tab)
+        nf, nfs = transport_code_fast_ion_density(trec, x, coordinate="psi_n", psi_n_table=psi_tab, rho_table=rho_tab,
+                                                  method=K["profile_resample"])
     run = trec["run"]
     efitid = None if run.get("EFITID") is None else run["EFITID"].strip()
     tm = trec["time"]
@@ -1401,7 +1403,10 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
         file_points=int(fgrid.size), file_points_in_0_1=int(np.sum((fgrid >= 0.0) & (fgrid <= 1.0))),
         rule=("PCHIP (shape-preserving cubic, scipy PchipInterpolator) through the file's own finite points, their "
               "values reproduced at them" if rs == "pchip" else "linear interpolation (np.interp)") +
-        "; refused outside the file's grid (no extrapolation); values and uncertainties alike")
+        "; refused outside the file's grid (no extrapolation); values and uncertainties alike",
+        fast_ion_density=("PCHIP in rho through the fast-ion model's (or transport-code run's) own points, their "
+                          "values reproduced at them" if rs == "pchip" else "linear interpolation in rho (np.interp)")
+        + " onto this grid")
     if fpts is None:
         raw_ti = None if ida is None else (ida.get("raw_points") or {}).get("ITEMPFIT")
         tip = (dict(value=np.zeros(0), sigma=np.zeros(0), psi_N=np.zeros(0)) if raw_ti is None else
@@ -1474,9 +1479,9 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     if not tc:
         src = bsrc
         if fits:
-            nf, nfs = fast_ion_density(s, x, coordinate=PROFILE_FIT_COORDINATE)
+            nf, nfs = fast_ion_density(s, x, coordinate=PROFILE_FIT_COORDINATE, method=rs)
         else:
-            nf, nfs = fast_ion_density(s, x, coordinate="psi_n", psi_n_table=psi_tab, rho_table=rho_tab)
+            nf, nfs = fast_ion_density(s, x, coordinate="psi_n", psi_n_table=psi_tab, rho_table=rho_tab, method=rs)
         nfs = "sources module beam model (fast_ion_density): " + nfs
         rec["fast_ion_source"] = {"requested": fast_ion_source, "used": "classical_slowing_down"}
         fast_of = ("the built-in model (classical_slowing_down): the beams through the sources module's beam model "

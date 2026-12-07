@@ -27,7 +27,8 @@ driven current      ``jdotb_cd`` = sum over the chosen sources of the flux-surfa
 fast-ion pressure   ``p_fast`` = sum over species of the isotropic-equivalent           Pa
                     (P_par + 2 P_perp) / 3 (C8), fast electrons included
 fast-ion density    sum over the ion species of ``n_fast`` (fast electrons excluded),   m^-3
-                    resampled onto the caller's radial grid; the kinetic inputs count
+                    resampled onto the caller's radial grid (PCHIP in rho through the
+                    sources' own points by default, or linear); the kinetic inputs count
                     each fast ion once with charge 1 (quasineutrality K1), so every
                     species must be singly charged (hydrogenic beam ions are)
 heating             not converted: the kinetic reconstruction does not take it          --
@@ -49,10 +50,33 @@ import numpy as np
 from .conventions import psi_n_to_rho
 from .provider import NonInductiveSources
 
-__all__ = ["to_source_profiles", "fast_ion_density", "FAST_ELECTRONS"]
+__all__ = ["to_source_profiles", "fast_ion_density", "resample_on_rho", "FAST_ELECTRONS", "RESAMPLE_METHODS"]
 
 #: Species label of fast electrons (IMAS ``electrons`` block, :mod:`.imas`); excluded from the fast-ion density.
 FAST_ELECTRONS = "electrons"
+#: How :func:`fast_ion_density` puts the density onto the caller's grid: ``"pchip"`` (shape-preserving cubic in rho
+#: through the sources' own points, their values reproduced at them) or ``"linear"`` (np.interp in rho).
+RESAMPLE_METHODS = ("pchip", "linear")
+
+
+def resample_on_rho(rho, grid, values, method="pchip"):
+    """``values`` given on the increasing rho ``grid`` at ``rho`` (already checked to lie inside ``grid``; clipped to
+    its ends): ``"linear"`` = ``np.interp``; ``"pchip"`` = scipy's PchipInterpolator through the grid's points, each
+    of them returning its own value exactly."""
+    if method not in RESAMPLE_METHODS:
+        raise ValueError(f"method must be one of {RESAMPLE_METHODS}, not {method!r}")
+    grid, values = np.asarray(grid, float), np.asarray(values, float)
+    r = np.clip(rho, grid[0], grid[-1])
+    if method == "linear":
+        return np.interp(r, grid, values)
+    from scipy.interpolate import PchipInterpolator
+    if grid.ndim != 1 or values.shape != grid.shape or grid.size < 2 or np.any(np.diff(grid) <= 0):
+        raise ValueError("PCHIP needs a strictly increasing grid of at least 2 points with one value per point")
+    out = PchipInterpolator(grid, values, extrapolate=False)(r)
+    k = np.clip(np.searchsorted(grid, r), 0, grid.size - 1)
+    at = grid[k] == r
+    out[at] = values[k[at]]
+    return out
 
 
 def _check(sources):
@@ -100,16 +124,19 @@ def to_source_profiles(sources, *, include=None, acknowledge=None):
                           coordinate="rho_tor_norm")
 
 
-def fast_ion_density(sources, x, *, coordinate, psi_n_table=None, rho_table=None):
+def fast_ion_density(sources, x, *, coordinate, psi_n_table=None, rho_table=None, method="pchip"):
     """Fast-ion density [m^-3] on the kinetic inputs' grid ``x`` and a source string for ``n_fast_source``.
 
     ``coordinate`` is that of ``x``, as for :func:`..kinetic.kinetics.assemble_kinetic_inputs`:
     ``"rho_tor_norm"`` (``x`` is rho_tor_norm), or ``"psi_n"`` with ``psi_n_table`` / ``rho_table``
     from the caller's equilibrium (C1; never inferred).  The sum over the ion species (fast electrons
-    excluded) is interpolated linearly in rho; points outside the sources' grid are refused (no
+    excluded) is interpolated in rho by ``method`` (:data:`RESAMPLE_METHODS`: ``"pchip"`` through the
+    sources' own points, or ``"linear"``); points outside the sources' grid are refused (no
     extrapolation).  Returns ``(n_fast, source)``.
     """
     _check(sources)
+    if method not in RESAMPLE_METHODS:
+        raise ValueError(f"method must be one of {RESAMPLE_METHODS}, not {method!r}")
     x = np.asarray(x, float)
     if coordinate == "rho_tor_norm":
         rho = x
@@ -130,4 +157,6 @@ def fast_ion_density(sources, x, *, coordinate, psi_n_table=None, rho_table=None
     total = sum((sources.n_fast[k] for k in species), np.zeros_like(grid))
     prov = sources.provenance
     src = f"{prov.provider} ({prov.source_code} {prov.source_version}): n_fast summed over " + ", ".join(species)
-    return np.interp(np.clip(rho, grid[0], grid[-1]), grid, total), src
+    if method == "linear":
+        return np.interp(np.clip(rho, grid[0], grid[-1]), grid, total), src
+    return resample_on_rho(rho, grid, total, "pchip"), src + " (PCHIP in rho through the sources' points)"

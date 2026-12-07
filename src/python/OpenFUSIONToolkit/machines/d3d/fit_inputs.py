@@ -900,7 +900,7 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
                     raise ValueError("fast_ion_source='transport_code' with psi_N profiles: the equilibrium part is "
                                      "needed to place the run's fast-ion density by rho")
                 a["n_fast"], a["n_fast_source"] = transport_code_fast_ion_density(
-                    out["transport_code_record"], prof["x"], coordinate=coord, **tabs)
+                    out["transport_code_record"], prof["x"], coordinate=coord, method="linear", **tabs)
             present("kinetics", assemble_kinetic_inputs(prof["x"], v["EDENSFIT"], v["ETEMPFIT"], v["ITEMPFIT"],
                                                         coordinate=coord, **a))
     if beams is None:
@@ -1716,12 +1716,16 @@ def transport_code_sources(pulled, tree, t, *, rho, max_offset_s, driven_current
     return sp, rec
 
 
-def transport_code_fast_ion_density(record, x, *, coordinate, psi_n_table=None, rho_table=None):
+def transport_code_fast_ion_density(record, x, *, coordinate, psi_n_table=None, rho_table=None, method="pchip"):
     '''The transport-code run's fast-ion density (``record["n_fast"]`` of :func:`transport_code_sources`) on the
     kinetic inputs' grid ``x``, as ``TokaMaker.sources.fast_ion_density`` places the beam model's: ``coordinate``
-    ``"rho_tor_norm"`` (``x`` is rho) or ``"psi_n"`` with the caller's equilibrium tables; linear in rho; refused
-    outside the stored grid (no extrapolation).  ``(n_fast, source string)``.'''
+    ``"rho_tor_norm"`` (``x`` is rho) or ``"psi_n"`` with the caller's equilibrium tables; in rho by ``method``
+    (``"pchip"`` through the run's own points, or ``"linear"``; ``TokaMaker.sources.fit_inputs.RESAMPLE_METHODS``);
+    refused outside the stored grid (no extrapolation).  ``(n_fast, source string)``.'''
     from OpenFUSIONToolkit.TokaMaker.sources.conventions import psi_n_to_rho
+    from OpenFUSIONToolkit.TokaMaker.sources.fit_inputs import RESAMPLE_METHODS, resample_on_rho
+    if method not in RESAMPLE_METHODS:
+        raise ValueError(f"method must be one of {RESAMPLE_METHODS}, not {method!r}")
     x = np.asarray(x, float)
     if coordinate == "rho_tor_norm":
         r = x
@@ -1736,8 +1740,12 @@ def transport_code_fast_ion_density(record, x, *, coordinate, psi_n_table=None, 
         raise ValueError(f"the grid reaches rho outside the transport-code grid [{grid[0]:g}, {grid[-1]:g}]: not "
                          "extrapolated")
     st = record["time"]["stored_time_s"]
-    return (np.interp(np.clip(r, grid[0], grid[-1]), grid, vals),
-            f"transport-code run {record['tree']} NBI:ENBEAM at the stored time {st:g} s (linear in rho)")
+    if method == "linear":
+        return (np.interp(np.clip(r, grid[0], grid[-1]), grid, vals),
+                f"transport-code run {record['tree']} NBI:ENBEAM at the stored time {st:g} s (linear in rho)")
+    return (resample_on_rho(r, grid, vals, "pchip"),
+            f"transport-code run {record['tree']} NBI:ENBEAM at the stored time {st:g} s (PCHIP in rho through the "
+            "run's points)")
 
 
 #: The run's own thermal profiles compared by :func:`transport_code_profile_consistency` (name in the record, point,

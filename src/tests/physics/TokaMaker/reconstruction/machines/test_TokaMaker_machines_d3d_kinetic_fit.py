@@ -706,6 +706,10 @@ def test_profile_resample_setting(tmp_path, device):
     assert r["grid_points"] == 201 and r["file_points"] == g.size
     assert r["file_points_in_0_1"] == int(np.sum((g >= 0) & (g <= 1)))
     assert lin.record["front_end"]["values"]["profile_resample"] == "linear"
+    # the beam model's fast-ion density follows the same setting (PCHIP in rho through the model's points, or linear)
+    kd, kl = d.inputs["slice_data"].kinetics, lin.inputs["slice_data"].kinetics
+    assert "PCHIP in rho" in kd.provenance["n_fast"] and "PCHIP" not in kl.provenance["n_fast"]
+    assert r["fast_ion_density"].startswith("PCHIP") and rl["fast_ion_density"].startswith("linear")
     for bad in ("cubic", None, 1):
         with pytest.raises(d3d.KineticOverrideRefused, match="profile_resample must be one of"):
             d3d.fit_kinetic_slice(path, T, setup_only=True, profile_resample=bad, **ins)

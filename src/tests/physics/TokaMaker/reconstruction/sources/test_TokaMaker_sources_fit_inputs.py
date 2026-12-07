@@ -12,7 +12,8 @@ from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import SourceProfiles
 from OpenFUSIONToolkit.TokaMaker.kinetic.kinetics import assemble_kinetic_inputs
 from OpenFUSIONToolkit.TokaMaker.sources import (IonSpecies, NeutralBeam, NonInductiveSources, Provenance,
                                                  SimpleBeamModel, from_imas)
-from OpenFUSIONToolkit.TokaMaker.sources.fit_inputs import fast_ion_density, to_source_profiles
+from OpenFUSIONToolkit.TokaMaker.sources.conventions import psi_n_to_rho
+from OpenFUSIONToolkit.TokaMaker.sources.fit_inputs import fast_ion_density, resample_on_rho, to_source_profiles
 from OpenFUSIONToolkit.TokaMaker.sources.provider import NotValidatedError
 
 RHO = np.linspace(0.0, 1.0, 41)
@@ -55,12 +56,13 @@ def test_source_profiles_carry_each_quantity_in_its_convention():
 def test_fast_ion_density_on_rho_and_on_psi_n():
     s = _sources()
     x = np.linspace(0.0, 1.0, 17)
-    n, src = fast_ion_density(s, x, coordinate="rho_tor_norm")
+    n, src = fast_ion_density(s, x, coordinate="rho_tor_norm", method="linear")
     lin = (RHO[1] - RHO[0]) ** 2 / 8 * 2 * 2.5e18                       # linear-interpolation bound h^2 |n''| / 8
     np.testing.assert_allclose(n, 2.5e18 * (1 - x ** 2), rtol=0, atol=lin)  # D + T, fast electrons excluded
     assert "D, T" in src and "electrons" not in src
     psi_tab = np.linspace(0.0, 1.0, 201)                                   # a hand table: rho = sqrt(psi_N)
-    n_psi, _ = fast_ion_density(s, psi_tab[::20], coordinate="psi_n", psi_n_table=psi_tab, rho_table=np.sqrt(psi_tab))
+    n_psi, _ = fast_ion_density(s, psi_tab[::20], coordinate="psi_n", psi_n_table=psi_tab, rho_table=np.sqrt(psi_tab),
+                                method="linear")
     np.testing.assert_allclose(n_psi, 2.5e18 * (1 - psi_tab[::20]), rtol=0, atol=1.01 * lin)
     with pytest.raises(ValueError):
         fast_ion_density(s, x, coordinate="psi_n")                         # no table: never inferred
@@ -114,3 +116,27 @@ def test_co_current_stays_positive_through_the_conversion_for_either_sign_of_ip(
           "core_profiles": {"time": [1.0], "global_quantities": {"ip": [ip * 1e6]}}}
     sp = to_source_profiles(from_imas(dd, 1.0, RHO, fast_pressure_components="imas_one_third", max_time_offset=1e-6))
     np.testing.assert_allclose(sp.jdotb_at(RHO, rho=RHO), CO, rtol=1e-12, atol=1e-9)
+
+
+def test_fast_ion_density_pchip_and_linear():
+    """method="pchip" (default): PCHIP in rho through the sources' own points, their values returned exactly there,
+    between them within the neighbors' range (shape-preserving); method="linear": np.interp on the clipped rho, bit
+    for bit the earlier expression; any other method refused."""
+    s = _sources()
+    total = sum(v for k, v in s.n_fast.items() if k != "electrons")
+    x = np.unique(np.concatenate((np.linspace(0.0, 1.0, 23), RHO)))
+    lin, src_l = fast_ion_density(s, x, coordinate="rho_tor_norm", method="linear")
+    assert np.array_equal(lin, np.interp(np.clip(x, RHO[0], RHO[-1]), RHO, total)) and "PCHIP" not in src_l
+    pc, src_p = fast_ion_density(s, x, coordinate="rho_tor_norm")
+    on = np.isin(x, RHO)
+    assert np.array_equal(pc[on], total[np.searchsorted(RHO, x[on])]) and "PCHIP" in src_p
+    k = np.clip(np.searchsorted(RHO, x), 1, RHO.size - 1)
+    lo, hi = np.minimum(total[k - 1], total[k]), np.maximum(total[k - 1], total[k])
+    assert np.all(pc >= lo * (1 - 1e-14)) and np.all(pc <= hi * (1 + 1e-14))
+    assert not np.array_equal(pc, lin)                                   # a curved profile: the two differ
+    psi_tab = np.linspace(0.0, 1.0, 201)
+    a, _ = fast_ion_density(s, psi_tab[::7], coordinate="psi_n", psi_n_table=psi_tab, rho_table=np.sqrt(psi_tab))
+    b = resample_on_rho(psi_n_to_rho(psi_tab[::7], psi_tab, np.sqrt(psi_tab)), RHO, total)
+    assert np.array_equal(a, b)
+    with pytest.raises(ValueError, match="method must be one of"):
+        fast_ion_density(s, x, coordinate="rho_tor_norm", method="cubic")
