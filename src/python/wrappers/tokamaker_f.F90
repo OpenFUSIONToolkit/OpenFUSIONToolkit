@@ -37,11 +37,11 @@ USE oft_gs, ONLY: gs_factory, gs_equil, gs_save_fields, gs_setup_walls, build_de
 USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_profile_load, gs_profile_save, &
   gs_calc_vloop, gs_save_tokamaker, gs_load_tokamaker
 USE oft_gs_profiles, ONLY: torflux_map, torflux_setup, torflux_attach, torflux_unwrap
-USE oft_gs_fit, ONLY: fit_gs, fit_gs_error, fit_gs_setup, fit_gs_destroy, fit_constraint_ptr, fit_pm
+USE oft_gs_fit, ONLY: fit_gs, fit_gs_error, fit_gs_setup, fit_gs_destroy, fit_constraint_ptr, fit_pm, fit_gs_locate
 USE oft_gs_td, ONLY: oft_tmaker_td, eig_gs_td
 USE grad_shaf_prof_phys, ONLY: create_dipole_b0_prof, dipole_ani_press, mirror_ani_slosh, gs_flux_int
 USE grad_shaf_bootstrap, ONLY: jphi_bs_flux_func, sauter_fc, saw_reset_1d, boot_prof_access, jphi_bs_carry_ffp, &
-  jphi_bs_missing_inputs
+  jphi_bs_missing_inputs, bootstrap_eval, imp_density
 USE diagnostic, ONLY: bscal_surf_int
 USE oft_base_f, ONLY: copy_string, copy_string_rev, oftpy_init
 IMPLICIT NONE
@@ -58,6 +58,7 @@ TYPE, BIND(C) :: tokamaker_settings_type
   INTEGER(KIND=c_int) :: maxits = 40 !< Maximum NL iteration count for G-S solver
   INTEGER(KIND=c_int) :: mode = 1 !< Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$)
   INTEGER(KIND=c_int) :: trace_type = 3 !< Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta)
+  INTEGER(KIND=c_int) :: lcfs_rule = 1 !< Rule for the plasma integrals at the LCFS (0 -> point test, 1 -> cut-cell quadrature)
   REAL(KIND=c_double) :: urf = 0.3d0 !< Under-relaxation factor for NL fixed-point iteration
   REAL(KIND=c_double) :: nl_tol = 1.d-6 !< Convergence tolerance for NL solver
   REAL(KIND=c_double) :: rmin = 0.d0 !< Minimum magnetic axis major radius, used to catch 'lost' equilibria
@@ -101,6 +102,10 @@ TYPE, BIND(C) :: tokamaker_boot_ops_type
   REAL(c_double)  :: saw_relax = 1.d0             !< Under-relaxation of jphi_saw
   REAL(c_double)  :: saw_ramp = 1.d-2             !< Reset weight ramp in q deficit (0 = hard trigger)
   INTEGER(c_int)  :: saw_rule = 2                 !< Reset rule: 1 fuse (axis to rho_m), 2 local (each dip, two-sided)
+  INTEGER(c_int)  :: ln_lambda_model = 1          !< Coulomb logarithms: 1 NRL, 2 Sauter 1999
+  LOGICAL(c_bool) :: imp_pressure = .FALSE.       !< Count the impurity in the ion pressure
+  INTEGER(c_int)  :: bs_model = 1                 !< Bootstrap coefficients: 1 Redl 2021, 2 Sauter 1999
+  INTEGER(c_int)  :: ion_charge_model = 1         !< Ion charge in nu_i*, ln Lambda_ii: 1 Koh form, 2 main-ion charge 1
 END TYPE tokamaker_boot_ops_type
 !---------------------------------------------------------------------------------
 !> TokaMaker wrapper object for Python API
@@ -639,6 +644,18 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 CLASS(flux_func), POINTER :: I_base
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF((bops%bs_model<1).OR.(bops%bs_model>2))THEN
+  CALL copy_string('Invalid bs_model (1 Redl 2021, 2 Sauter 1999)',error_str)
+  RETURN
+END IF
+IF((bops%ln_lambda_model<1).OR.(bops%ln_lambda_model>2))THEN
+  CALL copy_string('Invalid ln_lambda_model (1 NRL, 2 Sauter 1999)',error_str)
+  RETURN
+END IF
+IF((bops%ion_charge_model<1).OR.(bops%ion_charge_model>2))THEN
+  CALL copy_string('Invalid ion_charge_model (1 Koh form, 2 main-ion charge)',error_str)
+  RETURN
+END IF
 I_base=>torflux_unwrap(tMaker_equil_obj%I)
 SELECT TYPE(I => I_base)
 TYPE IS (jphi_bs_flux_func)
@@ -656,6 +673,10 @@ TYPE IS (jphi_bs_flux_func)
   I%boot_ops%saw_relax = bops%saw_relax
   I%boot_ops%saw_ramp = bops%saw_ramp
   I%boot_ops%saw_rule = bops%saw_rule
+  I%boot_ops%ln_lambda_model = bops%ln_lambda_model
+  I%boot_ops%imp_pressure = bops%imp_pressure
+  I%boot_ops%bs_model = bops%bs_model
+  I%boot_ops%ion_charge_model = bops%ion_charge_model
 CLASS DEFAULT
   CALL copy_string('Run set_profiles with a jphi-split-bootstrap profile before calling set_boot_ops.',error_str)
 END SELECT
@@ -691,6 +712,10 @@ TYPE IS (jphi_bs_flux_func)
   bops%saw_relax = I%boot_ops%saw_relax
   bops%saw_ramp = I%boot_ops%saw_ramp
   bops%saw_rule = I%boot_ops%saw_rule
+  bops%ln_lambda_model = I%boot_ops%ln_lambda_model
+  bops%imp_pressure = I%boot_ops%imp_pressure
+  bops%bs_model = I%boot_ops%bs_model
+  bops%ion_charge_model = I%boot_ops%ion_charge_model
 CLASS DEFAULT
   initialized = .FALSE. ! Not a bootstrap profile: no options
 END SELECT
@@ -774,6 +799,82 @@ INTEGER(i4) :: n_dips
 CALL saw_reset_1d(n,rho,q,itor,area,c1,q_s,dq,ramp,rule,q_new,dj,wr,scal(1),scal(2),scal(5),n_dips,scal(4),ierr)
 scal(3) = REAL(n_dips,8)
 END SUBROUTINE tokamaker_saw_reset_1d
+!---------------------------------------------------------------------------------
+!> Bootstrap current of the jphi-split-bootstrap model (@ref grad_shaf_bootstrap::bootstrap_eval) on the
+!! current equilibrium at given nodes and kinetic profiles, without changing the equilibrium or any
+!! bootstrap solve state. A node at the LCFS (psi_in = 0) is not used: its current is extrapolated as
+!! in the solve, and its f_t, nu* and geometry are left at zero.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_eval_bootstrap(tMaker_equil_ptr,npsi,psi_in,te,ti,ne,ni,zeff,nimp,ln_lambda_model, &
+    imp_mode,bs_model,ion_charge_model,profs,geom,error_str) BIND(C,NAME="tokamaker_eval_bootstrap")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
+INTEGER(c_int), VALUE, INTENT(in) :: npsi !< Number of nodes
+REAL(c_double), INTENT(in) :: psi_in(npsi) !< Normalized \f$ \psi \f$ of the nodes (0 at the LCFS, 1 at the axis), increasing
+REAL(c_double), INTENT(in) :: te(npsi) !< Electron temperature [keV]
+REAL(c_double), INTENT(in) :: ti(npsi) !< Ion temperature [keV]
+REAL(c_double), INTENT(in) :: ne(npsi) !< Electron density [m^-3]
+REAL(c_double), INTENT(in) :: ni(npsi) !< Main-ion density [m^-3]
+REAL(c_double), INTENT(in) :: zeff(npsi) !< Effective charge
+REAL(c_double), INTENT(in) :: nimp(npsi) !< Impurity density [m^-3] (used if imp_mode = 2)
+INTEGER(c_int), VALUE, INTENT(in) :: ln_lambda_model !< Coulomb logarithms: 1 NRL, 2 Sauter 1999
+INTEGER(c_int), VALUE, INTENT(in) :: imp_mode !< Impurity in the ion pressure: 0 none, 1 @ref grad_shaf_bootstrap::imp_density, 2 nimp
+INTEGER(c_int), VALUE, INTENT(in) :: bs_model !< Bootstrap coefficients: 1 Redl 2021, 2 Sauter 1999
+INTEGER(c_int), VALUE, INTENT(in) :: ion_charge_model !< Ion charge in nu_i*, ln Lambda_ii: 1 Koh form, 2 main-ion charge 1
+REAL(c_double), INTENT(out) :: profs(npsi,6) !< <j_BS.B> [T A/m^2], field-aligned and pressure-driven jphi [A/m^2], f_t, nu_e*, nu_i*
+REAL(c_double), INTENT(out) :: geom(npsi,8) !< Geometry of the evaluation's flux-surface pass: eps, (R_max+R_min)/2 [m], q,
+!! <R> [m], <1/R> [1/m], <1/R^2> [1/m^2], <|B|> [T], <|B|^2> [T^2]
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: i0,n,ierr
+REAL(r8), ALLOCATABLE :: te_ev(:),ti_ev(:),nz(:),jdotB(:),jphi_bs(:),jphi_pd(:)
+TYPE(gs_equil), POINTER :: tMaker_equil_obj
+IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(tMaker_equil_obj%plasma_bounds(1)<-1.d98)THEN
+  CALL copy_string('No equilibrium: solve before evaluating the bootstrap current',error_str)
+  RETURN
+END IF
+IF((ln_lambda_model<1).OR.(ln_lambda_model>2).OR.(imp_mode<0).OR.(imp_mode>2))THEN
+  CALL copy_string('Invalid ln_lambda_model or impurity option',error_str)
+  RETURN
+END IF
+IF((bs_model<1).OR.(bs_model>2))THEN
+  CALL copy_string('Invalid bs_model (1 Redl 2021, 2 Sauter 1999)',error_str)
+  RETURN
+END IF
+IF((ion_charge_model<1).OR.(ion_charge_model>2))THEN
+  CALL copy_string('Invalid ion_charge_model (1 Koh form, 2 main-ion charge)',error_str)
+  RETURN
+END IF
+profs=0.d0
+geom=0.d0
+i0=MERGE(2,1,psi_in(1)==0.d0) ! The LCFS is not a node
+n=npsi-i0+1
+ALLOCATE(te_ev(n),ti_ev(n),nz(n),jdotB(0:n),jphi_bs(0:n),jphi_pd(0:n))
+te_ev=te(i0:npsi)*1000.0_r8
+ti_ev=ti(i0:npsi)*1000.0_r8
+IF(MAXVAL(te_ev) > 5.0e5_r8)CALL oft_warn('eval_bootstrap: max(Te) > 500 keV -- profiles should be in keV, not eV')
+IF(MAXVAL(ti_ev) > 5.0e5_r8)CALL oft_warn('eval_bootstrap: max(Ti) > 500 keV -- profiles should be in keV, not eV')
+nz=nimp(i0:npsi)
+IF(imp_mode==1)CALL imp_density(n,ne(i0:npsi),ni(i0:npsi),zeff(i0:npsi),nz)
+! P' of the equilibrium, p_scale*P%fp (as gs_ffprim_pprime)
+IF(imp_mode==0)THEN
+  CALL bootstrap_eval(tMaker_equil_obj,n,psi_in(i0:npsi),te_ev,ti_ev,ne(i0:npsi),ni(i0:npsi),zeff(i0:npsi), &
+    tMaker_equil_obj%p_scale,ln_lambda_model,bs_model,ion_charge_model,jdotB,jphi_bs,jphi_pd,ierr, &
+    ft_out=profs(i0:npsi,4),nu_out=profs(i0:npsi,5:6),geo_out=geom(i0:npsi,:))
+ELSE
+  CALL bootstrap_eval(tMaker_equil_obj,n,psi_in(i0:npsi),te_ev,ti_ev,ne(i0:npsi),ni(i0:npsi),zeff(i0:npsi), &
+    tMaker_equil_obj%p_scale,ln_lambda_model,bs_model,ion_charge_model,jdotB,jphi_bs,jphi_pd,ierr,nimp=nz, &
+    ft_out=profs(i0:npsi,4),nu_out=profs(i0:npsi,5:6),geo_out=geom(i0:npsi,:))
+END IF
+IF(ierr/=0)THEN
+  CALL copy_string('Bootstrap evaluation failed (see warning)',error_str)
+  RETURN
+END IF
+profs(i0:npsi,1)=jdotB(1:n)
+profs(i0:npsi,2)=jphi_bs(1:n)-jphi_pd(1:n)
+profs(i0:npsi,3)=jphi_pd(1:n)
+IF(i0==2)profs(1,1:3)=[jdotB(0),jphi_bs(0)-jphi_pd(0),jphi_pd(0)]
+DEALLOCATE(te_ev,ti_ev,nz,jdotB,jphi_bs,jphi_pd)
+END SUBROUTINE tokamaker_eval_bootstrap
 !---------------------------------------------------------------------------------
 !> Initialize \f$ \psi \f$ using a uniform or specified current source
 !---------------------------------------------------------------------------------
@@ -1008,6 +1109,31 @@ ELSE
 END IF
 tMaker_obj%gs_equil%has_plasma=.TRUE.
 END SUBROUTINE tokamaker_recon_err
+!---------------------------------------------------------------------------------
+!> Locate reconstruction constraints in the mesh and report those moved onto the mesh boundary
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_recon_locate(tMaker_ptr,loc_mat,error_flag) BIND(C,NAME="tokamaker_recon_locate")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+TYPE(c_ptr), VALUE, INTENT(in) :: loc_mat !< Number of moved points and largest distance moved per constraint [2,ncons]
+INTEGER(c_int), INTENT(out) :: error_flag !< Error flag (0 if no error)
+REAL(r8), POINTER :: loc_mat_tmp(:,:)
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj))THEN
+  error_flag=-100
+  RETURN
+END IF
+IF(.NOT.tokamaker_require_equil(tMaker_obj))THEN
+  error_flag=-101
+  RETURN
+END IF
+IF(.NOT.ASSOCIATED(tMaker_obj%recon_constraints))THEN
+  error_flag=-102
+  RETURN
+END IF
+error_flag=0
+CALL c_f_pointer(loc_mat, loc_mat_tmp, [2,SIZE(tMaker_obj%recon_constraints)])
+CALL fit_gs_locate(tMaker_obj%gs_equil,tMaker_obj%recon_constraints,loc_mat_tmp)
+END SUBROUTINE tokamaker_recon_locate
 !---------------------------------------------------------------------------------
 !> Compute eigenvalues/eigenvectors of linearized plasma-conductor system
 !---------------------------------------------------------------------------------
@@ -1995,6 +2121,7 @@ tMaker_obj%device%urf=settings%urf
 tMaker_obj%device%maxits=settings%maxits
 tMaker_obj%device%nl_tol=settings%nl_tol
 tMaker_obj%device%trace_type=settings%trace_type
+tMaker_obj%device%lcfs_rule=settings%lcfs_rule
 tMaker_obj%mode=settings%mode
 IF(ASSOCIATED(tMaker_obj%gs_equil))tMaker_obj%gs_equil%mode=tMaker_obj%mode
 IF((.NOT.tMaker_obj%device%dipole_mode).AND.settings%dipole_mode)CALL oft_warn("TokaMaker's dipole functionality is experimental, use with caution and report bugs")
