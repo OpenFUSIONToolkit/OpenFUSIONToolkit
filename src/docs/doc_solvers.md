@@ -61,6 +61,12 @@ Native only options
 |---------------|-------------|-----------|------|
 | `distributed` | Factor full distributed system across all MPI tasks (`superd`, `mumps`, and `strumpack` only) | bool | No |
 | `single_prec` | Factor and solve in single precision (FP32) with FP64 conversion (`lapack`, `super`, and `superd` when built with single precision; also supported for native `<solver type="ilu">` / `<pre type="ilu">` with `<package>native</package>` or `<package>super</package>`, see \ref doc_solvers_basic_ilu) | bool | No |
+| `row_perm`    | Permute rows to place large entries on the diagonal before factorization (default: true): MC64 for `superd`, MC64 matching and scaling for `strumpack`, weighted matching and scaling (`iparm(13)` and `iparm(11)`) for `mkl`, and `ICNTL(6)` for `mumps` (local factorizations only, MUMPS does not apply it to distributed matrices). Other packages pivot during factorization and ignore this option | bool | No |
+
+\note Disabling the row permutation (`<row_perm>F</row_perm>`) is often advantageous when the LU solver is
+used as a preconditioner (eg. Block Jacobi sub-solver), as it reduces setup cost and keeps the factorization
+closer to the original matrix ordering. SuperLU-DIST uses static pivoting, so without the row permutation no
+pivoting is performed and the factorization may be inaccurate for matrices that are not diagonally dominant.
 
 Native STRUMPACK options, in a `<strumpack>` group (values of `-1` or omitted use the STRUMPACK defaults)
 
