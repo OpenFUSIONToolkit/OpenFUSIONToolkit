@@ -60,7 +60,12 @@ in ``[psi_n_min, c]`` (``source_psin``), :func:`solver_knots` merges them into t
 points, the way the edge knot and the layer knots are merged (:func:`merge_points`): every source point
 is a knot, a knot of the core rule closer than ``min_gap`` to a source point is the one removed, and two
 source points closer than ``min_gap`` to each other are both kept.  Without source points the knots are
-those of the rule alone, as before.
+those of the rule alone, as before.  The knots start at exactly 0, so a source point closer than ``min_gap``
+to 0 without being 0 is refused (a knot pair that close would carry equal inputs and zero the PCHIP
+slope at the axis); with the default window ``psi_n_min`` = 0.9 none can be.
+
+:func:`merge_points` itself protects no point by default: an end of the base grid closer than ``min_gap``
+to a merged point yields to it like any other base point, so that point becomes the grid's end.
 
 q consistency
 -------------
@@ -267,10 +272,12 @@ def merge_points(base, points, min_gap, protect=None):
     """The grid ``base`` merged with the points ``points`` (module docstring, "Source points").
 
     Every point of ``points`` is in the result exactly; a point of ``base`` closer than ``min_gap`` to one of them
-    is removed, unless ``protect`` (a boolean mask on ``base``; default: its first and last point) keeps it.  Points
-    closer than ``min_gap`` to each other are all kept; the result increases strictly.  Returns ``(grid, record)``,
-    the record with the counts: ``n_points`` (distinct points merged), ``n_base``, ``n_base_removed``, ``n``,
-    ``min_gap`` and ``min_spacing``."""
+    is removed, unless ``protect`` (a boolean mask on ``base``; default: none) keeps it.  The ends of ``base`` are
+    no exception: an end that close to a point yields to it, and that point is then the end of the grid (a grid
+    starting [0, 3.6e-24, ...] would hold two inputs at one place).  Points closer than ``min_gap`` to each other
+    are all kept; the result increases strictly.  Returns ``(grid, record)``, the record with the counts:
+    ``n_points`` (distinct points merged), ``n_base``, ``n_base_removed``, ``n``, ``min_gap``, ``min_spacing`` and
+    ``ends_yielded`` ([first, last]: whether that end of ``base`` was removed)."""
     base = np.asarray(base, dtype=float)
     pts = np.unique(np.asarray(points, dtype=float))
     if base.ndim != 1 or base.size < 2 or np.any(np.diff(base) <= 0) or not np.all(np.isfinite(base)):
@@ -282,7 +289,6 @@ def merge_points(base, points, min_gap, protect=None):
         raise ValueError("merge_points: min_gap must be > 0")
     if protect is None:
         protect = np.zeros(base.size, dtype=bool)
-        protect[[0, -1]] = True
     protect = np.asarray(protect, dtype=bool)
     if protect.shape != base.shape:
         raise ValueError("merge_points: protect must be a mask on the base grid")
@@ -296,7 +302,8 @@ def merge_points(base, points, min_gap, protect=None):
     if not np.all(np.isin(pts, grid)) or np.any(np.diff(grid) <= 0):
         raise RuntimeError("merge_points produced an invalid grid")
     rec = dict(n_points=int(pts.size), n_base=int(base.size), n_base_removed=int(np.count_nonzero(remove)),
-               n=int(grid.size), min_gap=gap, min_spacing=float(np.min(np.diff(grid))))
+               n=int(grid.size), min_gap=gap, min_spacing=float(np.min(np.diff(grid))),
+               ends_yielded=[bool(remove[0]), bool(remove[-1])])
     return grid, rec
 
 
@@ -354,6 +361,10 @@ def _knots_with_source_points(rho_map, s, c, source_psin):
     sp = np.unique(np.asarray(source_psin, dtype=float))
     if not np.all(np.isfinite(sp)) or (sp.size and (sp[0] < 0.0 or sp[-1] > c)):
         raise ValueError(f"source points must be finite psi_N inside [0, c = {c:g}]")
+    if sp.size and 0.0 < sp[0] < s.min_gap:
+        raise ValueError(f"source point psi_N = {sp[0]:.3g} is closer than min_gap = {s.min_gap:g} to the knot 0 "
+                         "without being 0: the knots start at exactly 0 and the pair would zero the axis slope; "
+                         "refused (raise the source points' window above it)")
     core = _rule_points(rho_map, s, c)
     inner = core[core < c - s.min_gap]
     dropped_layer = int(np.count_nonzero((core > c + s.min_gap) & (core < 1.0 - s.min_gap)))

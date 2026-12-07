@@ -863,9 +863,10 @@ def _profile_points_record(n):
 def _file_points_grid(x, fgrid, on, coordinate):
     '''The input profile grid with the file's own points (``file_points_in_grids``): ``(grid, source_points, record)``.
     On: the uniform grid ``x`` merged with every finite file point in [0, 1] (``coordinates.merge_points`` with the
-    knot rule's ``min_gap``: a uniform point that close to a file point is the one removed, the ends 0 and 1 stay,
-    no file point is dropped); the file points are also the kinetic inputs' source points (merged by the current
-    model into its physics grid and solver knots in its psi_N window).  Off: ``x`` as given, no source points.'''
+    knot rule's ``min_gap``: a uniform point that close to a file point is the one removed, the ends 0 and 1
+    included, so a file starting at 3.6e-24 starts the grid there; no file point is dropped); the file points are
+    also the kinetic inputs' source points (merged by the current model into its physics grid and solver knots in
+    its psi_N window).  Off: ``x`` as given, no source points.'''
     from OpenFUSIONToolkit.TokaMaker.kinetic.coordinates import KnotSettings, merge_points
     rec = dict(on=bool(on), coordinate=coordinate, uniform_points=int(x.size))
     if not on:
@@ -875,12 +876,13 @@ def _file_points_grid(x, fgrid, on, coordinate):
     grid, mrec = merge_points(x, fp, KnotSettings.min_gap)
     rec.update(grid_points=int(grid.size), file_points_merged=mrec["n_points"],
                uniform_points_removed=mrec["n_base_removed"], min_gap=mrec["min_gap"],
-               min_spacing=mrec["min_spacing"],
+               min_spacing=mrec["min_spacing"], ends_yielded=mrec["ends_yielded"],
+               grid_range=[float(grid[0]), float(grid[-1])],
                rule="the uniform grid merged with every file point in [0, 1], each with the file's own value; a "
-                    "uniform point closer than min_gap to a file point removed (the ends 0 and 1 kept); the file "
-                    "points with psi_N in the current model's window (0.9 to its domain edge by default) are also "
-                    "merged into its physics grid and solver knots (assembly records knots.source_points and "
-                    "physics_grid)")
+                    "uniform point closer than min_gap to a file point removed (an end 0 or 1 too: the file point "
+                    "is then the grid's end, ends_yielded); the file points with psi_N in the current model's "
+                    "window (0.9 to its domain edge by default) are also merged into its physics grid and solver "
+                    "knots (assembly records knots.source_points and physics_grid)")
     return grid, fp, rec
 
 

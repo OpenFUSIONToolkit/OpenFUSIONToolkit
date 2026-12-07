@@ -7,7 +7,9 @@
 merged into the physics grid and the solver knots (no solver; synthetic inputs and stub geometry).
 
 Checked: the merge rule (every source point kept exactly, the uniform neighbor removed, two close source points both
-kept, the ends kept); the knots with source points (each one a knot, the rule's points near them removed, the edge
+kept, an end of the base grid yields to a point closer than min_gap: a file starting at 3.6e-24 or ending
+1e-13 below 1 is the grid's end and the PCHIP slope there is not zeroed, a file starting at exactly 0 gives the same
+grid as before); the knots with source points (each one a knot, the rule's points near them removed, the edge
 and layer knots unchanged) and without them (the earlier knots, bit for bit); the physics grid with source points on
 psi_N and on rho_tor,norm and without them; the assembly's knots; the inputs' own checks.
 """
@@ -15,6 +17,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.interpolate import PchipInterpolator
 
 from OpenFUSIONToolkit.TokaMaker.kinetic import coordinates as CO
 from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
@@ -45,17 +48,67 @@ def test_merge_keeps_every_point_and_removes_the_uniform_neighbor():
     assert 0.4 in g2 and r2["n_base_removed"] == 0
 
 
-def test_merge_keeps_two_close_points_and_the_ends():
+def test_merge_keeps_two_close_points_and_the_ends_yield():
     base = np.linspace(0.0, 1.0, 11)
     pts = np.array([0.5, 0.5 + 0.1 * GAP, 1.0 - 0.5 * GAP, 0.2 * GAP])
     grid, rec = CO.merge_points(base, pts, GAP)
     assert np.all(np.isin(pts, grid)) and np.all(np.diff(grid) > 0)
-    assert grid[0] == 0.0 and grid[-1] == 1.0                 # the ends of the base grid stay
-    assert rec["min_spacing"] < GAP and rec["n_base_removed"] == 1        # only 0.5 itself (equal to a point)
+    assert grid[0] == 0.2 * GAP and grid[-1] == 1.0 - 0.5 * GAP          # the ends yield to the points
+    assert rec["ends_yielded"] == [True, True]
+    assert rec["min_spacing"] < GAP and rec["n_base_removed"] == 3        # 0.5 (equal to a point) and both ends
+    kept, rk = CO.merge_points(base, pts, GAP, protect=np.isin(base, [0.0, 1.0]))   # a caller's own protection
+    assert kept[0] == 0.0 and kept[-1] == 1.0 and rk["ends_yielded"] == [False, False]
     with pytest.raises(ValueError, match="min_gap"):
         CO.merge_points(base, pts, 0.0)
     g0, r0 = CO.merge_points(base, [], GAP)
     assert np.array_equal(g0, base) and r0["n_base_removed"] == 0
+
+
+def _resampled(grid, fx, f):
+    """Values on ``grid`` the way the front end resamples a file: the ends clipped to the file's first and last
+    point (a uniform 0 then carries the file's first value)."""
+    return f(np.clip(grid, fx[0], fx[-1]))
+
+
+@pytest.mark.parametrize("end", ["first", "last"])
+def test_end_yields_to_a_file_point_next_to_it(end):
+    """A file whose first point is 3.6e-24 (last point 1 - 1e-13): the grid starts (ends) at that file point, not at
+    the uniform 0 (1) beside it, and the PCHIP slope of a smooth profile there is the profile's own, not 0."""
+    f = lambda x: 2.0 - x - 0.5 * x ** 2                                   # slope -1 at 0, -2 at 1
+    fx = np.linspace(0.0, 1.0, 37)
+    if end == "first":
+        fx[0] = 3.6e-24
+    else:
+        fx[-1] = 1.0 - 1e-13
+    base = np.linspace(0.0, 1.0, 201)
+    grid, rec = CO.merge_points(base, fx, GAP)
+    i, want = (0, -1.0) if end == "first" else (-1, -2.0)
+    assert grid[i] == fx[i] and np.all(np.isin(fx, grid))
+    assert rec["ends_yielded"] == [True, True]                    # one end met by a file point at it, one beside it
+    assert rec["n_base_removed"] == 5 and grid.size == 201 - 5 + 37   # 0, 0.25, 0.5, 0.75, 1 (file points there)
+    slope = PchipInterpolator(grid, _resampled(grid, fx, f)).derivative()(grid[i])
+    assert abs(slope - want) < 0.01 * abs(want)
+    old, _ = CO.merge_points(base, fx, GAP, protect=np.isin(base, [0.0, 1.0]))      # the earlier rule: ends kept
+    assert PchipInterpolator(old, _resampled(old, fx, f)).derivative()(old[i]) == 0.0   # the defect it had
+    # the kinetic inputs on that grid: accepted, and psi_N = 0 / 1 read at the grid's end
+    ne = 5e19 * _resampled(grid, fx, f)
+    te = 3e3 * (1.05 - grid ** 2) + 50
+    k = KI.assemble_kinetic_inputs(grid, ne, te, te, zeff_candidates={"vb": ("zeff", np.full(grid.size, 1.8))},
+                                   zeff_source="vb", z_imp=6.0, coordinate="psi_n", n_fast="none",
+                                   ti_coverage=TI_COV, source_points=fx)
+    at = k.profiles_at(psi_n=np.array([0.0, 1.0]))["ne"]
+    assert at[0] == ne[0] and at[1] == ne[-1]
+
+
+def test_file_starting_at_zero_gives_the_same_grid():
+    """A file starting at exactly 0 and ending at exactly 1: the grid is the one of the earlier rule (ends kept),
+    bit for bit; only the record says the ends were met by file points."""
+    fx = np.concatenate(([0.0], np.sort(np.random.default_rng(3).uniform(0.0, 1.0, 40)), [1.0]))
+    base = np.linspace(0.0, 1.0, 201)
+    grid, rec = CO.merge_points(base, fx, GAP)
+    old, rold = CO.merge_points(base, fx, GAP, protect=np.isin(base, [0.0, 1.0]))
+    assert np.array_equal(grid, old) and grid[0] == 0.0 and grid[-1] == 1.0
+    assert rec["ends_yielded"] == [True, True] and rec["n_base_removed"] == rold["n_base_removed"] + 2
 
 
 # ------------------------------------------------------------------------------------------------ solver knots
@@ -79,6 +132,16 @@ def test_knots_carry_every_source_point(rule):
     assert rec["min_spacing_psin"] < GAP                                  # the two close points are both kept
     with pytest.raises(ValueError, match="inside"):
         CO.solver_knots(m, s, source_psin=[0.998])
+
+
+def test_knots_refuse_a_source_point_next_to_0():
+    """The knots start at exactly 0: a source point closer than min_gap to 0 without being 0 is refused (it would
+    zero the axis slope); 0 itself is accepted."""
+    rm = _analytic_rho_map()
+    with pytest.raises(ValueError, match="knot 0"):
+        CO.solver_knots(rm, source_psin=[3.6e-24, 0.95])
+    x, _ = CO.solver_knots(rm, source_psin=[0.0, 0.95])
+    assert x[0] == 0.0 and x[1] > GAP and 0.95 in x
 
 
 def test_knots_without_source_points_are_the_earlier_knots():

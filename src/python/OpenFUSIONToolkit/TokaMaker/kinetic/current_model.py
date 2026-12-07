@@ -74,7 +74,8 @@ coordinate; a profile file's points) have those with psi_N in ``[source_points_p
 0.995 by default; points given on rho_tor,norm are placed through the current pass's map) merged
 into the physics grid and into the solver knots as fixed points (:func:`.coordinates.merge_points`):
 every such point is on both, a rule point closer than ``knot_settings.min_gap`` to one is the one
-removed, and close source points are all kept.  The counts are recorded (assembly ``knots
+removed (an end of the physics grid's rule points included; the knots keep 0 exactly and refuse a source
+point closer than ``min_gap`` to it), and close source points are all kept.  The counts are recorded (assembly ``knots
 ["source_points"]`` and ``physics_grid``).  Inputs without source points: the grids of the rules alone.
 
 Pass-consistency loop (:func:`consistent_solve`): evaluate (1)-(4) on the current equilibrium,
@@ -627,10 +628,11 @@ def evaluate_geometry(gs, kin, cfg):
         ge = ge[np.concatenate(([True], np.diff(ge) > 1e-9))]
     else:
         # the rule's points (uniform in rho) and the layer samples, then the source points merged (module docstring,
-        # "Source points"): the rho-uniform points are the ones removed, the layer samples stay
+        # "Source points"): the rho-uniform points are the ones removed (its ends too: an end that close to a source
+        # point yields to it), the layer samples stay
         uni = rmap.psin_of_rho(np.linspace(0.0, 1.0, int(cfg.n_model_rho)))
         base = np.unique(np.concatenate((uni, layer.psi_n)))
-        protect = ~np.isin(base, uni) | (base == base[0]) | (base == base[-1])
+        protect = ~np.isin(base, uni)
         grid, mrec = merge_points(base, sp, cfg.knot_settings.min_gap, protect=protect)
         ge = np.clip(grid, cfg.fsa_pad_axis, 1.0 - cfg.fsa_pad_edge)
         ge = np.unique(ge)
