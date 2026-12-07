@@ -798,10 +798,25 @@ def resolve_settings(overrides):
     return vals, {"defaults_version": KINETIC_DEFAULTS_VERSION, "overrides": jsonable(dict(overrides))}
 
 
+def _output_grid(value):
+    '''``(nr, nz)`` of the ``output_grid`` setting: one whole number (nr = nz) or two, each >= 3'''
+    v = list(value) if isinstance(value, (list, tuple, np.ndarray)) else [value, value]
+    out = []
+    for x in v:
+        ok = not isinstance(x, (bool, np.bool_, str, bytes)) and isinstance(x, (int, float, np.integer, np.floating))
+        if not ok or not np.isfinite(float(x)) or float(x) != int(x) or int(x) < 3:
+            out = None
+            break
+        out.append(int(x))
+    if out is None or len(out) != 2:
+        raise KineticOverrideRefused(f"output_grid: one whole number >= 3 (nr = nz) or two (nr, nz), not {value!r}")
+    return tuple(out)
+
+
 def _check_grid_settings(K, overrides):
-    '''The point count ``profile_points`` and the finite-element order ``fe_order`` of the resolved settings ``K``
-    checked before anything is read; ``profile_points`` with a different ``profile_grid_points`` override is
-    refused (it sets that grid itself).'''
+    '''The point count ``profile_points``, the finite-element order ``fe_order`` and the g-file grid
+    ``output_grid`` of the resolved settings ``K`` checked before anything is read; ``profile_points`` with a
+    different ``profile_grid_points`` override is refused (it sets that grid itself).'''
     from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import check_profile_points
     from OpenFUSIONToolkit.TokaMaker.kinetic.forward import check_fe_order
     try:
@@ -813,6 +828,7 @@ def _check_grid_settings(K, overrides):
                                  f"profile_grid_points override ({overrides['profile_grid_points']!r})")
     except ValueError as e:
         raise KineticOverrideRefused(str(e)) from None
+    _output_grid(K["output_grid"])
 
 
 def _profile_points_record(n):
@@ -824,7 +840,8 @@ def _profile_points_record(n):
     return {"n": int(n), "grids": grids,
             "not_set": {"current_model.n_cmp": "the pass-consistency comparison grid (part of the criterion)",
                         "current_model.q_check": "the q-consistency check's points (part of the criterion)",
-                        "current_model.n_layer, knot_settings.n_layer_knots": "the outer layer's own rule"}}
+                        "current_model.n_layer, knot_settings.n_layer_knots": "the outer layer's own rule",
+                        "output_grid": "the written g-file's grid (an output setting)"}}
 
 
 def _mesh_resolution_check(mesh, anchor_boundary):
@@ -1477,6 +1494,8 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
         if out_dir is not None and (res.status in CONVERGED_STATUSES or write_gfile == "always"):
             name = "fit.geqdsk" if res.status in CONVERGED_STATUSES else f"fit.{res.status}.geqdsk"
             gfile = os.path.join(out_dir, name)
-            rec["eqdsk"] = dict(res.save_geqdsk(gfile, convention="facility"), path=gfile, sha256=_sha256(gfile))
+            nr, nz = _output_grid(K["output_grid"])
+            rec["eqdsk"] = dict(res.save_geqdsk(gfile, convention="facility", nr=nr, nz=nz), path=gfile,
+                                sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="output_grid"))
             paths["fit_gfile"] = gfile
     return dict(status=res.status, result=res, inputs=inputs, gfile=gfile, mesh_check=mesh_check)

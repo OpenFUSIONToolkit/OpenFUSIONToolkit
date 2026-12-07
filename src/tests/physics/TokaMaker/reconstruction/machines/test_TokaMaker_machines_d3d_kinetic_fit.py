@@ -454,7 +454,7 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     assert fit.inputs["reconstruction"].forward_settings.fe_order == 2
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 4
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 5
     a = rec["anchor"]
     assert a["cocos"] == d3d.GFILE_COCOS_BY_IP_SIGN[ip_sign] == (1 if ip_sign > 0 else 7)
     assert a["cocos_rule"].startswith(f"by the sign of the measured plasma current ({ip_sign:+.0f})")
@@ -693,6 +693,113 @@ def test_fe_order_through_the_one_call_fit(tmp_path, device):
     for bad in (1, 5, 2.5, "3"):
         with pytest.raises(d3d.KineticOverrideRefused, match="fe_order must be one of"):
             d3d.fit_kinetic_slice(path, T, setup_only=True, fe_order=bad, **ins)
+
+
+# ------------------------------------------------------------------------------------------------ a fake fit
+class _FakeGS:
+    def get_q(self, psi):
+        return None, np.full(len(psi), 2.0), None, None, None, None
+
+    def trace_surf(self, x):
+        return np.array([[1.7, 0.6], [2.2, 0.0], [1.7, -0.6], [1.2, 0.0]])
+
+    def get_stats(self, li_normalization):
+        return {"Ip": 1.0e6}
+
+
+class _FakeResult:
+    '''The result of the fake fit: the fitted MSE angle of every used chord is the measured one plus half its sigma
+    (chi2 0.25 per chord); a g-file is "written" (its keyword arguments kept in ``written``).'''
+
+    def __init__(self, sl, written):
+        g = sl.measurements.groups["mse"]
+        rows = []
+        for i in np.nonzero(np.asarray(g.valid, bool) & (np.asarray(g.weight, float) != 0))[0]:
+            m, s, w = float(g.measured[i]), float(g.sigma[i]), float(g.weight[i])
+            rows.append(dict(source=str(g.labels[i]), measured=m, measured_error_upper=s, reconstructed=m + 0.5 * s / w,
+                             weight=w, chi_squared=0.25))
+        self.status, self.free, self.theta, self.sigma = "converged", ["s_bs"], np.ones(1), np.full(1, 0.1)
+        self.params, self.covariance = {"s_bs": 1.0}, np.full((1, 1), 0.01)
+        self.chi2 = {"fit_groups": {"mse": 0.25 * len(rows)}}
+        self.record = {"constraints": {"mse_polarisation_angle": rows}, "q_axis": 1.1}
+        self._written = written
+
+    def equilibrium(self):
+        return "snap"
+
+    def save_geqdsk(self, filename, convention="facility", **kw):
+        self._written.append(dict(kw))
+        with open(filename, "w") as fh:
+            fh.write("fake g-file\n")
+        return {"file": str(filename), "convention": convention}
+
+
+class _FakeRecon:
+    written = []
+
+    def __init__(self, env, mesh, machine, forward_settings=None, fit_settings=None, model_settings=None):
+        import dataclasses
+        from types import SimpleNamespace
+        from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import CurrentModelSettings
+        from OpenFUSIONToolkit.TokaMaker.kinetic.fit import FitSettings
+        self.forward_settings, self.fit_settings = forward_settings, fit_settings or FitSettings()
+        self.model_settings = dataclasses.replace(model_settings or CurrentModelSettings(), r0=machine["r0"])
+        self.gs, self.forward_model = _FakeGS(), SimpleNamespace(restore=lambda snap: None)
+
+    def run(self, sl, time, mode, label):
+        self.slice_data = sl
+        return _FakeResult(sl, _FakeRecon.written)
+
+
+@pytest.fixture
+def fake_fit(monkeypatch):
+    '''fit_kinetic_slice with the reconstruction replaced by a fake (no solver): the written g-files' keyword
+    arguments are collected in the returned list'''
+    import OpenFUSIONToolkit
+    from OpenFUSIONToolkit.TokaMaker import reconstruction
+    _FakeRecon.written = []
+    monkeypatch.setattr(reconstruction, "kinetic_reconstruction", _FakeRecon)
+    monkeypatch.setattr(OpenFUSIONToolkit, "OFT_env", lambda nthreads=1: None)
+    monkeypatch.setenv("GFORTRAN_UNBUFFERED_PRECONNECTED", "y")
+    return _FakeRecon.written
+
+
+def _without(rec, paths, out_dir=None):
+    '''``rec`` as JSON with the entries at the dotted ``paths`` removed (and the output directory ``out_dir`` named
+    "OUT" in every string)'''
+    text = json.dumps(d3d.kinetic_fit.jsonable(rec))
+    r = json.loads(text if out_dir is None else text.replace(str(out_dir), "OUT"))
+    for p in paths:
+        *head, last = p.split(".")
+        d = r
+        for k in head:
+            d = d[k]
+        d.pop(last, None)
+    return r
+
+
+def test_output_grid_of_the_written_gfile(tmp_path, device, fake_fit):
+    '''The fit's g-file is written on 257 x 257 by default and on the grid output_grid names (one number or nr, nz),
+    recorded with the file; nothing else of the record or the fit's inputs changes with it; an invalid grid is
+    refused before anything is read.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    assert d3d.KINETIC_DEFAULTS["output_grid"]["value"] == (257, 257)
+    a = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "a"), **ins)
+    assert a.status == "converged" and a.gfile and fake_fit[-1] == {"nr": 257, "nz": 257}
+    assert a.record["eqdsk"]["grid"] == {"nr": 257, "nz": 257, "setting": "output_grid"}
+    b = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "b"), output_grid=65, **ins)
+    assert fake_fit[-1] == {"nr": 65, "nz": 65} and b.record["eqdsk"]["grid"]["nr"] == 65
+    c = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "c"), output_grid=(129, 257), **ins)
+    assert fake_fit[-1] == {"nr": 129, "nz": 257}
+    keys = ("front_end.values.output_grid", "front_end.overrides", "eqdsk")
+    ra, rb, rc = (_without(f.record, keys, tmp_path / n) for f, n in ((a, "a"), (b, "b"), (c, "c")))
+    assert ra == rb == rc
+    sa, sb = a.inputs["slice_data"], b.inputs["slice_data"]
+    assert all(_same_bits(x, y) for x, y in zip(sa.initial_profiles, sb.initial_profiles))
+    for bad in (2, 129.5, "257", (129,), (129, 129, 129), True, (129, None)):
+        with pytest.raises(d3d.KineticOverrideRefused, match="output_grid: one whole number >= 3"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, output_grid=bad, **ins)
 
 
 def test_kinetic_case_layout(tmp_path, device):
@@ -1007,7 +1114,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 4
+    assert d3d.KINETIC_DEFAULTS_VERSION == 5
 
 
 def test_beam_power_without_a_stored_time_unit(tmp_path, device):
