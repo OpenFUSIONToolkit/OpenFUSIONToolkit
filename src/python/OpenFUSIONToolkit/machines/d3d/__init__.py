@@ -90,8 +90,8 @@ frame with the same module.
 from .checks import thomson_check
 from .device import E_COILS, F_COILS, Device, device_from_mhdin, device_from_omas
 from .equilibrium import gfile_arrays, write_gfile
-from .fetch import (BEAM_FIELDS, BEAM_NAMES, OPEN_A_CONNECTION, PROFILE_FIT_NODES, PROFILE_FIT_POINT_FITS,
-                    PROFILE_FIT_POINT_PARTS, THOMSON_QUANTITIES,
+from .fetch import (BEAM_FIELDS, BEAM_NAMES, BEAM_TIME_UNIT, OPEN_A_CONNECTION, PROFILE_FIT_NODES,
+                    PROFILE_FIT_POINT_FITS, PROFILE_FIT_POINT_PARTS, THOMSON_QUANTITIES,
                     TRANSPORT_CODE_POINTS, TRANSPORT_CODE_RUN_NODES, TRANSPORT_CODE_THERMAL_POINTS,
                     Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
                     request_nodes, run_command, run_fetch)
@@ -125,7 +125,7 @@ __all__ = [
     "fetch_discharge", "Connection", "request_nodes", "Node", "FetchError", "FetchPlan", "compose_fetch",
     "compose_copy", "run_fetch", "run_command", "load_pull", "OPEN_A_CONNECTION", "PROFILE_FIT_NODES", "BEAM_NAMES",
     "PROFILE_FIT_POINT_FITS", "PROFILE_FIT_POINT_PARTS",
-    "BEAM_FIELDS",
+    "BEAM_FIELDS", "BEAM_TIME_UNIT",
     "THOMSON_QUANTITIES", "TRANSPORT_CODE_POINTS", "TRANSPORT_CODE_RUN_NODES", "TRANSPORT_CODE_THERMAL_POINTS",
     # discharge file
     "ITEMS", "STATUSES", "read_shot_file", "describe_shot_file", "store_device", "store_device_file", "load_device",

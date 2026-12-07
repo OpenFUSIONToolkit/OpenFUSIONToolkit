@@ -1068,7 +1068,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lit
     @param write_gfile ``"converged"`` (default): the fit's g-file only for a converged status; ``"always"``: also
     ``fit.<status>.geqdsk`` for any other status that has a fitted equilibrium
     @param fit_settings ``kinetic.fit.FitSettings`` (None: its defaults)
-    @param beam_time_axis Unit of the beam power nodes' time dimension when the file states none (e.g. ``"ms"``)
+    @param beam_time_axis Unit of the beam power nodes' time dimension (e.g. ``"ms"``; None: the stored unit, or
+    when the file states none the module's :data:`.fetch.BEAM_TIME_UNIT`, recorded as stated by the module and taken
+    only when the slice time lies inside the node's time range); a stated unit wins over the module's
     @param ida_lite_time_unit Unit of the IDA-lite file's time (the files state none; ``"ms"``)
     @param label Label of the fit (default ``"<discharge>@<ms>"``)
     @param overrides Keys of KINETIC_DEFAULTS; anything else is refused (:class:`KineticOverrideRefused`)

@@ -165,11 +165,11 @@ PT = np.array([2490.0, 2495.0, 2500.0, 2505.0, 2510.0])
 POWER = {"30L": [1e6, 2e6, 3e6, 4e6, 5e6], "15L": [2e6] * 5, "21L": [1e6] * 5}
 
 
-def _beam_nodes():
+def _beam_nodes(time_unit="ms"):
     out = {}
     for b in d3d.BEAM_NAMES:
         out[f"\\NB::TOP.NB{b}.PINJ_{b}"] = {"data": np.array(POWER.get(b, [0.0] * 5)), "units": "W",
-                                            "dims": [PT], "dim_units": ["ms"]}
+                                            "dims": [PT], "dim_units": [time_unit]}
     return out
 
 
@@ -256,6 +256,38 @@ def test_beams_from_an_nbi_description(tmp_path, device):
         d3d.beams_from_nbi_ids(_ids(tmp_path / "no30.h5", drop_30l=True), path, 2.51, **opts)
     with pytest.raises(ValueError, match="on_fraction must be a finite number"):
         d3d.beams_from_nbi_ids(ids, path, 2.51, **dict(opts, on_fraction=None))
+
+
+def test_beams_from_an_nbi_description_without_a_stored_time_unit(tmp_path, device):
+    '''Power nodes stored with an empty time unit (as a live fetch stores them): the module's BEAM_TIME_UNIT (ms) is
+    taken, recorded per source as the module's and not the file's, and the beams equal those of the same nodes stored
+    with 'ms'; the caller's time_axis wins (recorded as the caller's); a slice time outside the nodes' time range in
+    that unit is refused; the stored-unit file is recorded "as stored" as before.'''
+    ids = _ids(tmp_path / "nbi.h5")
+    opts = dict(ip_sign=-1, time_window=0.02, min_power_w=1e4, on_fraction=0.05)
+    paths = {}
+    for unit in ("ms", ""):
+        paths[unit] = str(tmp_path / f"d{unit or '_blank'}.h5")
+        d3d.fetch_discharge(5, paths[unit], sfile.conn(tmp_path), efit_tree=TREE, device=device, beam_tree="NB",
+                            execute=sfile.host(nodes=_beam_nodes(unit)))
+    ref, rrec = d3d.beams_from_nbi_ids(ids, paths["ms"], 2.51, **opts)
+    assert rrec["time_axis"] == "as stored" and all(r["time_axis"] == "as stored" for r in rrec["sources"].values())
+    beams, rec = d3d.beams_from_nbi_ids(ids, paths[""], 2.51, **opts)
+    assert [(b.name, b.power, b.energy, b.direction) for b in beams] == [(b.name, b.power, b.energy, b.direction)
+                                                                         for b in ref]
+    assert rec["P_total_W"] == rrec["P_total_W"]
+    for src, r in rec["sources"].items():
+        assert (r["n_samples"], r["power_mean_w"], r["window_stored_unit"]) == (
+            rrec["sources"][src]["n_samples"], rrec["sources"][src]["power_mean_w"],
+            rrec["sources"][src]["window_stored_unit"])
+        ta = r["time_axis"]
+        assert (ta["stored"], ta["used"], ta["source"], ta["check"]["range"]) == ("", "ms", "module", [2490.0, 2510.0])
+    assert rec["time_axis"]["source"] == "module" and rec["time_axis"]["used"] == "ms"
+    assert rec["time_axis"]["where_no_unit_stored"] == sorted(f"{b} PINJ" for b in d3d.BEAM_NAMES)
+    _, crec = d3d.beams_from_nbi_ids(ids, paths[""], 2.51, time_axis="ms", **opts)
+    assert crec["time_axis"] == "ms" and all(r["time_axis"]["source"] == "caller" for r in crec["sources"].values())
+    with pytest.raises(ValueError, match=r"30L PINJ: the file states no unit .* 2489 lies outside the stored range"):
+        d3d.beams_from_nbi_ids(ids, paths[""], 2.489, **opts)
 
 
 # ------------------------------------------------------------------------------------------------ TAVEM

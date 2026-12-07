@@ -114,6 +114,13 @@ PROFILE_FIT_POINT_PARTS = {
 #: and the gas ``GAS``.
 BEAM_NAMES = ("30L", "30R", "15L", "15R", "21L", "21R", "33L", "33R")
 BEAM_FIELDS = ("PINJ", "PINJ_PATH", "TINJ", "VBEAM", "NBVAC_SCALAR", "GAS")
+#: Unit of the time dimension (``dim0``) of the beam tree's power and voltage nodes (``PINJ``, ``PINJ_PATH``,
+#: ``VBEAM``): the facility's convention, milliseconds (OMAS ``d3d.py``, ``nbi_active_hardware``: ``dim_of(...)/1E3``).
+#: A fetch can store that dimension with no unit (the stored ``dim0_units`` is then empty); the beam readers
+#: (:func:`.profiles.neutral_beams`, :func:`.profiles.beams_from_nbi_ids`) then take this unit, record that this
+#: module stated it (not read from the file), and refuse unless the slice time in this unit lies inside the node's
+#: stored time range.  A stored unit is always used instead, and a unit the caller states (``time_axis=``) wins.
+BEAM_TIME_UNIT = "ms"
 #: Stored transport-code points (autoONETWO run trees; tree name an argument) read by
 #: :func:`.fit_inputs.transport_code_sources`: profiles on the run's own normalized toroidal rho (``dim1``) per stored
 #: time (``dim0``, the run's good times) -- the fast-ion pressure ``EQU:PRESS_BEAM`` (the isotropic equivalent, 2/3 of

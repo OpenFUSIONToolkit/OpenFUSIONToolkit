@@ -286,6 +286,50 @@ def _beam_window(node, t, time_window, label):
     return np.abs(ts - tu) <= hu, {"unit": u, "t": tu, "half_width": hu}
 
 
+def _beam_time_axis(node, label, t, time_axis):
+    '''``(node, record)``: the unit of a beam node's time dimension (``dim0``).  ``time_axis`` stated by the caller:
+    as :func:`_stated_time_axis` (``source = "caller"``; a contradicted stored unit refused).  Not stated and a unit
+    stored: the node unchanged, record None (the stored unit is read; an unknown one is refused by the readers).  Not
+    stated and none stored: the module's :data:`.fetch.BEAM_TIME_UNIT` (``source = "module"``), only when the slice
+    time ``t`` [s] expressed in that unit lies inside the node's stored time range, ``min(dim0) <= t <= max(dim0)``
+    over its finite values, edges included, no allowance; refused otherwise.'''
+    from .fetch import BEAM_TIME_UNIT
+    if "dim0" not in node:
+        return node, None
+    if time_axis is not None:
+        return _stated_time_axis(node, label, (0, time_axis), what="beam")
+    if str(node.get("dim0_units", "")).replace(" ", "").lower():
+        return node, None
+    ts = np.asarray(node["dim0"], float).ravel()
+    ts = ts[np.isfinite(ts)]
+    tu = float(t) / sf.TIME_UNITS[BEAM_TIME_UNIT]
+    rule = "min(dim0) <= t <= max(dim0), t in the stated unit, edges included, no allowance"
+    if ts.size == 0 or not (ts.min() <= tu <= ts.max()):
+        raise ValueError(f"beam {label}: the file states no unit for the time dimension; in the module's unit "
+                         f"{BEAM_TIME_UNIT!r} (BEAM_TIME_UNIT) the slice time {tu:.6g} lies outside the stored range "
+                         + (f"[{ts.min():.6g}, {ts.max():.6g}]" if ts.size else "(no finite time)")
+                         + "; refused, not guessed (state the unit with time_axis= when it is known)")
+    out = dict(node)
+    out["dim0_units"] = BEAM_TIME_UNIT
+    return out, {"dimension": 0, "stored": "", "used": BEAM_TIME_UNIT, "source": "module",
+                 "statement": "BEAM_TIME_UNIT of this module (the facility's convention for the beam tree), not "
+                              "read from the file",
+                 "check": {"rule": rule, "t": tu, "range": [float(ts.min()), float(ts.max())]}}
+
+
+def _beam_time_axis_summary(time_axis, records):
+    '''The reader's top-level ``time_axis`` entry: the caller's unit, else ``"as stored"`` when the module stated
+    no unit, else what the module stated and where'''
+    from .fetch import BEAM_TIME_UNIT
+    if time_axis is not None:
+        return time_axis
+    stated = sorted(k for k, r in records.items() if isinstance(r, dict) and r.get("source") == "module")
+    if not stated:
+        return "as stored"
+    return {"used": BEAM_TIME_UNIT, "source": "module", "where_no_unit_stored": stated,
+            "statement": "BEAM_TIME_UNIT of this module, not read from the file; as stored elsewhere"}
+
+
 def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units=None, source=None, time_axis=None):
     '''The beams injecting around ``t`` [s] as ``TokaMaker.sources.NeutralBeam`` objects, from the beam nodes of the
     discharge file and the caller's beam geometry.
@@ -311,8 +355,9 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
     ``direction_phi x ip_sign``
     @param units ``{"PINJ": unit, "VBEAM": unit, "NBVAC_SCALAR": unit}`` when the stored units are empty or unknown
     (``"PINJ"`` applies to the power node used, tag or path)
-    @param time_axis Unit of the power and voltage nodes' time dimension (e.g. ``"ms"``) when the file states none
-    for it (no time unit is assumed); a unit that contradicts a stored one is refused; recorded per beam
+    @param time_axis Unit of the power and voltage nodes' time dimension (e.g. ``"ms"``); it wins over the module's
+    :data:`.fetch.BEAM_TIME_UNIT`, which is taken only when the file states none and the slice time lies inside the
+    node's time range (:func:`_beam_time_axis`); a unit that contradicts a stored one is refused; recorded per beam
     @result ``(beams, record)``; the record lists every beam with its mean power, the samples used, the power node,
     the voltage rule and the reason a beam was left out
     '''
@@ -330,13 +375,14 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
         raise ValueError("min_power_w must be a finite power >= 0 [W]")
     units = dict(units or {})
     beams, rec = [], {"source": tree, "time_s": float(t), "window_s": float(time_window),
-                      "min_power_w": float(min_power_w), "time_axis": time_axis or "as stored", "beams": {}}
+                      "min_power_w": float(min_power_w), "time_axis": None, "beams": {}}
+    taxes = {}
 
     def timed(node, field):
-        '''the node with the stated time unit on its time dimension (dim0) when that has none stored'''
-        if time_axis is None or "dim0" not in node:
-            return node, None
-        return _stated_time_axis(node, f"{name} {field}", (0, time_axis), what="beam")
+        '''the node with the unit of its time dimension (dim0): the caller's, the stored one, or the module's'''
+        node, trec = _beam_time_axis(node, f"{name} {field}", t, time_axis)
+        taxes[f"{name} {field}"] = trec
+        return node, trec
 
     for name, fields in sorted(data["beams"][tree].items()):
         if not isinstance(fields, dict):
@@ -350,9 +396,7 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
         tb, how = sf.time_base(node, data)
         p = np.asarray(node["data"], float).ravel()
         if tb is None or tb.size != p.size:
-            raise ValueError(f"beam {name}: power node {pnode['node']} has no usable time base ({how})"
-                             + ("" if time_axis else "; state its unit with time_axis='ms' (or 's') when the file "
-                                                     "stores none"))
+            raise ValueError(f"beam {name}: power node {pnode['node']} has no usable time base ({how})")
         fp, prec = unit_factor(node.get("units", ""), POWER_UNITS, units.get("PINJ"), f"beam {name} PINJ")
         sel, wrec = _beam_window(node, t, time_window, f"beam {name} PINJ")
         if not np.any(sel):
@@ -407,6 +451,7 @@ def neutral_beams(data, t, *, time_window, geometry, min_power_w, ip_sign, units
                                  direction=int(dphi * ip_sign), **geo))
         rec["beams"][name] = dict(r, used=True, energy_ev=energy, energy_rule=erule, voltage_units=vrec, gas=gname,
                                   direction_phi=int(dphi))
+    rec["time_axis"] = _beam_time_axis_summary(time_axis, taxes)
     return beams, rec
 
 
@@ -479,7 +524,9 @@ def beams_from_nbi_ids(path, data, t, *, ip_sign, time_window, min_power_w, on_f
     @param on_fraction Fraction of a group's largest in-window power above which its samples give the energy and
     fractions (stated, no default)
     @param units ``{"PINJ": unit}`` when the power node's stored unit is empty or unknown
-    @param time_axis Unit of the power node's time dimension when the file states none (e.g. ``"ms"``)
+    @param time_axis Unit of the power node's time dimension (e.g. ``"ms"``); it wins over the module's
+    :data:`.fetch.BEAM_TIME_UNIT`, which is taken only when the file states none and the slice time lies inside the
+    node's time range (:func:`_beam_time_axis`); recorded per source
     @result ``(beams, record)``: per source the mean power, samples, power node, groups and their weights; the
     description's path, SHA-256 and own provenance (``code``, ``ids_properties``)
     '''
@@ -505,7 +552,7 @@ def beams_from_nbi_ids(path, data, t, *, ip_sign, time_window, min_power_w, on_f
     win = np.abs(ti - t) <= 0.5 * time_window
     beams, rec = [], {"description": {"path": str(path), "sha256": sha, "provenance": prov}, "source": tree,
                       "time_s": float(t), "window_s": float(time_window), "min_power_w": float(min_power_w),
-                      "on_fraction": float(on_fraction), "time_axis": time_axis or "as stored", "sources": {},
+                      "on_fraction": float(on_fraction), "time_axis": None, "sources": {},
                       "ip_sign": int(ip_sign)}
     for src in BEAM_NAMES:
         fields = data["beams"][tree].get(src) or {}
@@ -513,15 +560,11 @@ def beams_from_nbi_ids(path, data, t, *, ip_sign, time_window, min_power_w, on_f
         if node is None:
             raise ValueError(f"beam {src}: no power node with data in the file (PINJ by tag or PINJ_PATH); refused, "
                              "not taken as zero")
-        if time_axis is not None and "dim0" in node:
-            node, ptrec = _stated_time_axis(node, f"{src} PINJ", (0, time_axis), what="beam")
-        else:
-            ptrec = None
+        node, ptrec = _beam_time_axis(node, f"{src} PINJ", t, time_axis)
         tb, how = sf.time_base(node, data)
         p = np.asarray(node["data"], float).ravel()
         if tb is None or tb.size != p.size:
-            raise ValueError(f"beam {src}: power node {pnode['node']} has no usable time base ({how})"
-                             + ("" if time_axis else "; state its unit with time_axis='ms' (or 's')"))
+            raise ValueError(f"beam {src}: power node {pnode['node']} has no usable time base ({how})")
         fp, prec = unit_factor(node.get("units", ""), POWER_UNITS, units.get("PINJ"), f"beam {src} PINJ")
         sel, wrec = _beam_window(node, t, time_window, f"beam {src} PINJ")
         if not np.any(sel):
@@ -558,6 +601,8 @@ def beams_from_nbi_ids(path, data, t, *, ip_sign, time_window, min_power_w, on_f
                                      direction=int(np.sign(u["direction"] * ip_sign)),
                                      current_fractions=tuple(cf / cf.sum()), tangency_radius=u["Rtan"],
                                      source_r=u["r"], source_z=u["z"], vertical_angle=u["angle"]))
+    rec["time_axis"] = _beam_time_axis_summary(time_axis, {f"{k} PINJ": r.get("time_axis") for k, r in
+                                                            rec["sources"].items()})
     rec["P_total_W"] = float(sum(b.power for b in beams))
     return beams, rec
 

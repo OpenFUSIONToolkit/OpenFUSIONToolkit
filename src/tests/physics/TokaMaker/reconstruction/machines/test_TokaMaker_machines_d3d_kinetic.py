@@ -461,15 +461,41 @@ def test_beam_scalar_voltage_when_vbeam_has_no_data(tmp_path, device):
 
 
 def test_beam_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
-    '''Power stored with an empty time unit: refused, with the hint; time_axis='ms' gives the same beam as a stored
-    'ms' axis and is recorded; a stated unit that contradicts a stored one is refused.'''
+    '''Power stored with an empty time unit: the module states BEAM_TIME_UNIT (ms), recorded as the module's and not
+    the file's, and the beam equals that of the same node stored with 'ms'; refused when the slice time in that unit
+    lies outside the node's time range (2490 .. 2510 ms); the caller's time_axis wins and is recorded as the caller's;
+    a stored unit always wins over the module's ('s' read as s); an unknown stored unit is refused; a stated unit that
+    contradicts a stored one is refused.'''
     opts = dict(time_window=0.02, geometry=GEO, min_power_w=1e4, ip_sign=1)
     served = sfile.optional_server()[PATH30L]
+    assert d3d.BEAM_TIME_UNIT == "ms"
+    ref_b, ref = d3d.neutral_beams(_beam_file(tmp_path, device, "ref.h5", BEAM), 2.51, **opts)
+    assert ref["time_axis"] == "as stored" and ref["beams"]["30L"]["time_axis"] == "as stored"
     p = _beam_file(tmp_path, device, "t.h5", dict(BEAM, **{PATH30L: dict(served, dim_units=[""])}))
-    with pytest.raises(ValueError, match="no usable time base .*time_axis='ms'"):
-        d3d.neutral_beams(p, 2.51, **opts)
+    b, rec = d3d.neutral_beams(p, 2.51, **opts)
+    assert (b[0].power, b[0].energy, rec["beams"]["30L"]["n_samples"]) == (ref_b[0].power, ref_b[0].energy, 3)
+    assert rec["beams"]["30L"]["window_stored_unit"] == ref["beams"]["30L"]["window_stored_unit"]
+    ta = rec["beams"]["30L"]["time_axis"]
+    assert (ta["dimension"], ta["stored"], ta["used"], ta["source"]) == (0, "", "ms", "module")
+    assert "not read from the file" in ta["statement"] and ta["check"]["range"] == [2490.0, 2510.0]
+    assert ta["check"]["t"] == pytest.approx(2510.0) and ta["check"]["rule"].startswith("min(dim0) <= t <= max(dim0)")
+    assert rec["time_axis"]["source"] == "module" and rec["time_axis"]["where_no_unit_stored"] == ["30L PINJ"]
+    with pytest.raises(ValueError, match=r"30L PINJ: the file states no unit .* 2600 lies outside the stored range "
+                                         r"\[2490, 2510\]; refused"):
+        d3d.neutral_beams(p, 2.6, **opts)
     b, rec = d3d.neutral_beams(p, 2.51, time_axis="ms", **opts)
-    assert b[0].power == pytest.approx(4.0e6) and rec["beams"]["30L"]["time_axis"]["source"] == "caller"
+    assert b[0].power == ref_b[0].power and rec["beams"]["30L"]["time_axis"]["source"] == "caller"
+    assert rec["time_axis"] == "ms"
+    with pytest.raises(ValueError, match="no power sample within"):                 # the caller's unit wins
+        d3d.neutral_beams(p, 2.51, time_axis="s", **opts)
+    secs = _beam_file(tmp_path, device, "s.h5", dict(BEAM, **{PATH30L: dict(served, dims=[served["dims"][0] * 1e-3],
+                                                                              dim_units=["s"])}))
+    b, rec = d3d.neutral_beams(secs, 2.51, **opts)
+    assert b[0].power == pytest.approx(4.0e6) and rec["beams"]["30L"]["time_axis"] == "as stored"
+    assert rec["beams"]["30L"]["window_stored_unit"]["unit"] == "s" and rec["time_axis"] == "as stored"
+    odd = _beam_file(tmp_path, device, "u.h5", dict(BEAM, **{PATH30L: dict(served, dim_units=["furlong"])}))
+    with pytest.raises(ValueError, match="no usable time base"):
+        d3d.neutral_beams(odd, 2.51, **opts)
     with pytest.raises(ValueError, match="contradicts the stored unit 'ms'"):
         d3d.neutral_beams(_beam_file(tmp_path, device, "t2.h5", BEAM), 2.51, time_axis="s", **opts)
 

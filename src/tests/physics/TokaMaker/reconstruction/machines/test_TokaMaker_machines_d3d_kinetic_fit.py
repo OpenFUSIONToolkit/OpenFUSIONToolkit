@@ -822,6 +822,45 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     assert d3d.KINETIC_DEFAULTS_VERSION == 2
 
 
+def test_beam_power_without_a_stored_time_unit(tmp_path, device):
+    '''A file whose beam power nodes carry no time unit (as a live fetch stores them) needs no beam_time_axis: the
+    beams, the starting pressure and the beam record equal those of the same nodes stored with 'ms', except the
+    entries that say the unit was stated by the module (BEAM_TIME_UNIT) and not read from the file; beam_time_axis='ms'
+    still works and is recorded as the caller's; the file with stored units is recorded "as stored".'''
+    blank = kinetic_host()
+    for k in beam_nodes():
+        blank.mds.nodes[k] = dict(blank.mds.nodes[k], dim_units=[""])
+    p_ms, _ = fetch(tmp_path, device, name="ms.h5")
+    p_blank, _ = fetch(tmp_path, device, name="blank.h5", host=blank)
+    ins = inputs(tmp_path)
+    fits = {"stored": d3d.fit_kinetic_slice(p_ms, T, setup_only=True, **ins),
+            "module": d3d.fit_kinetic_slice(p_blank, T, setup_only=True, **ins),
+            "caller": d3d.fit_kinetic_slice(p_blank, T, setup_only=True, beam_time_axis="ms", **ins)}
+
+    def without_time_axis(r):
+        r = json.loads(json.dumps(r["beams"]["beams"], default=str))
+        r.pop("time_axis")
+        for s in r["sources"].values():
+            s.pop("time_axis")
+        return r
+    ref = fits["stored"]
+    for how, fit in fits.items():
+        assert fit.status == "setup_only"
+        assert [(b.name, b.power, b.energy, b.direction) for b in fit.inputs["beams"]] == \
+            [(b.name, b.power, b.energy, b.direction) for b in ref.inputs["beams"]]
+        assert fit.record["starting_state"]["p_axis"] == ref.record["starting_state"]["p_axis"]
+        assert without_time_axis(fit.record) == without_time_axis(ref.record)
+        top, per = fit.record["beams"]["beams"]["time_axis"], fit.record["beams"]["beams"]["sources"]
+        if how == "stored":
+            assert top == "as stored" and all(s["time_axis"] == "as stored" for s in per.values())
+        elif how == "module":
+            assert top["source"] == "module" and top["used"] == d3d.BEAM_TIME_UNIT == "ms"
+            assert all(s["time_axis"]["source"] == "module" and s["time_axis"]["stored"] == "" and
+                       "not read from the file" in s["time_axis"]["statement"] for s in per.values())
+        else:
+            assert top == "ms" and all(s["time_axis"]["source"] == "caller" for s in per.values())
+
+
 @pytest.mark.parametrize("bt_sign", [1.0, -1.0])
 def test_transport_code_fast_ions_only_when_named(tmp_path, device, bt_sign):
     '''fast_ion_source="transport_code": the run's fast-ion pressure, fast-ion density and beam-driven current (lab
