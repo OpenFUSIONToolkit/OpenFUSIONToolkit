@@ -96,7 +96,8 @@ from .fetch import (BEAM_FIELDS, BEAM_NAMES, BEAM_TIME_UNIT, OPEN_A_CONNECTION, 
                     Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
                     request_nodes, run_command, run_fetch)
 from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_SIGMA_SOURCES, KINETIC_PARTS,
-                         PROFILE_FALLBACKS, TRANSPORT_DRIVEN_CURRENTS, TransportCodeNotCovered, TransportCodeRefused,
+                         GFILE_COCOS_BY_IP_SIGN, AnchorDirectionRefused, PROFILE_FALLBACKS,
+                         TRANSPORT_DRIVEN_CURRENTS, TransportCodeNotCovered, TransportCodeRefused,
                          coil_turns_check, discharge_orientation, efit_averaging_window, kinetic_inputs,
                          linear_time_coverage, slice_tables, to_constraints, to_measurement_set,
                          transport_code_fast_ion_density, transport_code_sources, transport_code_time,
@@ -105,7 +106,7 @@ from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_
 from .kinetic_defaults import KINETIC_DEFAULTS, KINETIC_DEFAULTS_VERSION
 from .kinetic_fit import (EFIT_EXECUTABLE_DEFAULT, EFIT_GRID_DEFAULT, EFIT_SETUP_DEFAULT, MSE_CERTREE_DEFAULT,
                           MSE_USECER_DEFAULT, PROFILE_SOURCES, KFILE_KINDS, KfileGenerationError, KineticCase, KineticFitRefused, KineticInputMissing,
-                          KineticOverrideRefused, KineticSliceFit, PlasmaCurrentDirectionRefused, SolverOutputBuffered,
+                          KineticOverrideRefused, KineticSliceFit, SolverOutputBuffered,
                           TreeNotFound, compose_kfile_generation, compose_tree_check, device_for_discharge, edit_snap_namelist, fetch_kinetic,
                           fit_kinetic_slice, kfile_name, kinetic_case, resolve_settings)
 from .profiles import (IDA_LITE_QUANTITIES, IDA_LITE_RAW_POINTS, IDA_LITE_VARIABLES, BeamSplitOutsideWindow,
@@ -140,7 +141,7 @@ __all__ = [
     "transport_code_profile_consistency", "FAST_ION_PRESSURE_SCALING", "FAST_ION_SOURCES",
     "transport_code_good_times", "transport_code_slice_against_run",
     "TRANSPORT_DRIVEN_CURRENTS", "PROFILE_FALLBACKS", "TransportCodeNotCovered", "TransportCodeRefused",
-    "efit_averaging_window",
+    "efit_averaging_window", "GFILE_COCOS_BY_IP_SIGN", "AnchorDirectionRefused",
     # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file
     "KINETIC_PARTS", "profiles_at", "profile_fit_points_at", "ida_lite_profiles", "IDA_LITE_VARIABLES", "IdaLiteNotCovered",
     "neutral_beams", "er_force_balance", "er_from_profile_fits", "midplane_map", "mse_er_on_chords",
@@ -151,7 +152,7 @@ __all__ = [
     "KINETIC_DEFAULTS", "KINETIC_DEFAULTS_VERSION",
     # one-call route
     "fetch_kinetic", "fit_kinetic_slice", "kinetic_case", "KineticCase", "KineticSliceFit", "KineticFitRefused",
-    "KineticInputMissing", "KineticOverrideRefused", "PlasmaCurrentDirectionRefused", "SolverOutputBuffered",
+    "KineticInputMissing", "KineticOverrideRefused", "SolverOutputBuffered",
     "KfileGenerationError", "TreeNotFound", "compose_kfile_generation", "compose_tree_check", "edit_snap_namelist", "kfile_name", "device_for_discharge",
     "resolve_settings", "EFIT_SETUP_DEFAULT", "EFIT_EXECUTABLE_DEFAULT", "EFIT_GRID_DEFAULT", "MSE_USECER_DEFAULT",
     "MSE_CERTREE_DEFAULT", "PROFILE_SOURCES", "KFILE_KINDS",

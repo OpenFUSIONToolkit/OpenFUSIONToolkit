@@ -57,20 +57,26 @@ with), with the classical scaling estimate of the implied change of the fast-ion
 record only, it steers and refuses nothing; profiles the file does not hold are "not stored".
 
 Refusals are named exceptions whose message says what to supply: :class:`KineticInputMissing`,
-:class:`KineticOverrideRefused`, :class:`PlasmaCurrentDirectionRefused`, :class:`SolverOutputBuffered` (all
-:class:`KineticFitRefused`, a ``ValueError``) and, in the fetch, :class:`KfileGenerationError` (a
-:class:`.fetch.FetchError`).  The lower-level refusals (``ZeffSourceRefused``, ``TiCoverageRefused``,
-:class:`.profiles.IdaLiteNotCovered`, :class:`.profiles.BeamSplitOutsideWindow`,
+:class:`KineticOverrideRefused`, :class:`SolverOutputBuffered` (all :class:`KineticFitRefused`, a ``ValueError``)
+and, in the fetch, :class:`KfileGenerationError` (a :class:`.fetch.FetchError`).  The lower-level refusals
+(``ZeffSourceRefused``, ``TiCoverageRefused``, :class:`.profiles.IdaLiteNotCovered`,
+:class:`.profiles.BeamSplitOutsideWindow`, :class:`.fit_inputs.AnchorDirectionRefused`,
 :class:`.fit_inputs.TransportCodeNotCovered`, :class:`.fit_inputs.TransportCodeRefused`, ...) pass through unchanged; with
 ``on_refusal="record"`` every ``ValueError`` is returned as the status ``"refused_inputs"`` with its class and
 message.
 
-Sign handling.  The plasma current must be positive (along +phi) for now: a slice whose measured plasma current is
-negative is refused (:class:`PlasmaCurrentDirectionRefused`), because the EFIT run's g-file is read with the COCOS
-index of :data:`.kinetic_defaults.KINETIC_DEFAULTS` (``gfile_cocos = 1``), which is right for a positive current only
-(for a negative current the poloidal field of the g-file geometry, used by the MSE E_r step, would have the wrong
-sign).  Both directions of the toroidal field are taken.  Everything else that depends on a direction is read from
-the discharge's own data: the beams' direction from the measured plasma current, ``F0`` from the EFIT run.
+Sign handling.  Both directions of the plasma current and of the toroidal field are taken.  The EFIT run's g-file
+is read with the COCOS label given by the measured current direction, 1 for Ip > 0 and 7 for Ip < 0
+(:data:`.fit_inputs.GFILE_COCOS_BY_IP_SIGN`; no caller override), so its flux, ``F`` and field components (the MSE
+E_r correction uses its poloidal field) have their lab signs.  A g-file whose ``CURRENT`` or ``BCENTR`` has the other
+sign than the measured plasma current or ``F0`` is refused (:class:`.fit_inputs.AnchorDirectionRefused`); the label,
+the rule and every sign check are recorded (``record["anchor"]``).  Everything else that depends on a direction is
+read from the discharge's own data: the beams' direction from the measured plasma current, ``F0`` from the EFIT run.
+The solver works with a positive plasma current; the fit maps the measurements into that frame and its own outputs
+back to the lab (``record["fit_record"]``).  The front end's ``record["stats"]``, ``record["q_profile"]`` (|q|) and
+``record["boundary_solved"]`` come from the positive-current solve; ``record["frame"]`` says so, with the
+discharge's directions and the measured plasma current.  The written g-file is in the facility's convention
+(lab-signed ``CURRENT``, ``BCENTR`` and ``FPOL``).
 '''
 import dataclasses
 import hashlib
@@ -106,10 +112,6 @@ class KineticInputMissing(KineticFitRefused):
 class KineticOverrideRefused(KineticFitRefused):
     '''An override that is not a key of :data:`.kinetic_defaults.KINETIC_DEFAULTS`, or a value this front end does
     not take.'''
-
-
-class PlasmaCurrentDirectionRefused(KineticFitRefused):
-    '''The slice's measured plasma current is negative: not supported yet (module docstring, "Sign handling").'''
 
 
 class SolverOutputBuffered(KineticFitRefused):
@@ -851,14 +853,18 @@ def _ip_weight_stored(run):
     return ((run.get("measurements") or {}).get("FWTPASMA") or {}).get("status") == "fetched"
 
 
-def _refuse_negative_ip(ki):
-    '''The one place of the temporary refusal of a negative plasma current (module docstring)'''
-    o = ki.get("orientation") or {}
-    if o.get("ip_sign") is not None and float(o["ip_sign"]) < 0:
-        raise PlasmaCurrentDirectionRefused(
-            "the slice's measured plasma current is negative: not supported yet. The EFIT run's g-file is read with "
-            "COCOS index 1, which is right only for a positive plasma current; for a negative one the poloidal field "
-            "of its geometry (used by the MSE E_r correction) would have the wrong sign. Nothing was fitted.")
+def _frame_block(ki):
+    '''The record's frame block: which entries are in the solver's positive-current frame and which in the lab'''
+    o = ki["measurements"].meta["discharge_orientation"]
+    g = ki["slice_tables"].tables["ip"]
+    meas = np.asarray(g.measured, float).reshape(-1)
+    ok = np.nonzero(np.asarray(g.valid, bool).reshape(-1) & np.isfinite(meas))[0]
+    return {"solved_frame": "Ip > 0 (the solver's frame; the measurements are mapped into it by the fit)",
+            "discharge": {"ip_sign": float(o["ip_sign"]), "bt_sign": float(o["bt_sign"])},
+            "ip_measured_A": float(meas[ok[0]]) if ok.size else None,
+            "solved_frame_entries": ["stats", "q_profile (|q|)", "boundary_solved"],
+            "lab_entries": ["fit_record (the fit's own lab values)", "eqdsk (the facility's convention)",
+                            "anchor", "measurements"]}
 
 
 def _profile_fit_ti_points(fpts, geo, flabel, t):
@@ -1241,16 +1247,16 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     else:
         mse_er = None
     ki = kinetic_inputs(data, t, measurements=meas, mse_er=mse_er,
-                        equilibrium=dict(gfile=gpath, cocos=int(K["gfile_cocos"])))
+                        equilibrium=dict(gfile=gpath, cocos="by_ip_sign"))
     if efit_er:
         mt = ki["slice_tables"].tables["mse"].meta
         er_from = (f"EFIT's own MSE E_r correction: {mt['input']} (MSE_USECER = {mt['MSE_USECER']}, MSE_CERTREE = "
                    f"{mt['MSE_CERTREE']}); TGAMMA, SGAMMA, FWTGAM and the chord geometry of that k-file")
-    _refuse_negative_ip(ki)
     ms, eq = ki["measurements"], ki["equilibrium"]
     if ki["F0"] is None or "discharge_orientation" not in ms.meta:
         raise KineticInputMissing("the slice has no valid plasma-current sample or no F0 (the EFIT run's BCENTR x "
                                   "RZERO): fetch the magnetics item again")
+    rec["frame"] = _frame_block(ki)
     geo = eq["geometry"]
     G = geo.geometry
     mesh_check = _mesh_resolution_check(mesh, eq["boundary"])
@@ -1391,7 +1397,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                                  pressure_rule="kinetic thermal + fast-ion pressure of the inputs", p_axis=float(pg[0]))
     r0 = K["r0_rule"]
     if r0 == KINETIC_DEFAULTS["r0_rule"]["value"]:
-        r0 = float(GEQDSKEquilibrium(gpath, cocos=int(K["gfile_cocos"])).R_center)
+        r0 = float(GEQDSKEquilibrium(gpath, cocos=int(eq["cocos"])).R_center)
     else:
         r0 = float(r0)
     machine = {"name": "DIII-D", "vsc": dict(K["vsc"]), "r0": r0}

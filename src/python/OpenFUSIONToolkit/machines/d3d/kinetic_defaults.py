@@ -16,9 +16,11 @@ name is a default.  The ``profile_fit_*`` values apply only when the caller name
 source (``fit_kinetic_slice(..., profile_source="profile_fits")``), never otherwise.  Likewise the ``transport_*``
 values apply only when the caller names a transport-code run as the source of the fast ions
 (``fit_kinetic_slice(..., fast_ion_source="transport_code")``), never otherwise: they never switch the source.
+The COCOS label of the EFIT run's g-file is not a default and cannot be replaced: it follows the measured direction
+of the plasma current (:data:`.fit_inputs.GFILE_COCOS_BY_IP_SIGN`).
 '''
 #: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).
-KINETIC_DEFAULTS_VERSION = 2
+KINETIC_DEFAULTS_VERSION = 3
 
 _VALIDATION = "set on the DIII-D validation suite"
 
@@ -96,9 +98,6 @@ KINETIC_DEFAULTS = {
                                                           "anchor g-file's, anywhere in rho 0..1 (the coordinate "
                                                           "check, refusing); set before any run; transport-code route "
                                                           "only"),
-    "gfile_cocos": dict(value=1, source="the COCOS the validation suite read EFIT g-files with; " + _VALIDATION
-                                        + " (OMAS instead identifies an EFIT run's COCOS from the signs of BCENTR "
-                                          "and CPASMA: 1, 3, 5 or 7)"),
     "vsc": dict(value={"F9A": 1.0, "F9B": -1.0}, source="the vertical stability coil pair of the DIII-D example "
                                                         "and docs"),
     "r0_rule": dict(value="RCENTR of the EFIT run's g-file at the slice", source="the g-file's own reference "

@@ -536,6 +536,23 @@ FAST_ION_SOURCES = ("classical_slowing_down", "transport_code")
 #: The parts :func:`kinetic_inputs` returns, in order.
 KINETIC_PARTS = ("measurements", "mse_er_correction", "profiles", "kinetics", "beams", "transport_code",
                  "equilibrium", "orientation")
+#: The COCOS label the EFIT run's g-file is read with, by the sign of the measured plasma current (``"cocos":
+#: "by_ip_sign"`` of :func:`kinetic_inputs`): 1 for Ip > 0, 7 for Ip < 0.  For either toroidal-field direction these
+#: give the g-file's flux, ``F`` and all three field components their lab signs (the two labels differ only in
+#: sigma_Bp; 1 and 7 have the same sign entries in every COCOS table of this package).  The (+, -) and (-, +) field
+#: classes would be labeled 1 -> 5 and 7 -> 3 by their sigma_rhotp, which changes no field and no flux, only the sign
+#: of a traced q and the orientation of contours.
+GFILE_COCOS_BY_IP_SIGN = {1.0: 1, -1.0: 7}
+#: The sign checks of the g-file against the measured directions that refuse the slice (the others are recorded).
+GFILE_REFUSING_CHECKS = ("ip_sign", "bcentr_sign")
+
+
+class AnchorDirectionRefused(ValueError):
+    '''The EFIT run's g-file of the slice has a plasma current (``CURRENT``) or a toroidal field (``BCENTR``) of the
+    other sign than the measured plasma current or ``F0``: the label rule (:data:`GFILE_COCOS_BY_IP_SIGN`) would read
+    it with wrong field signs, so the slice is refused.'''
+
+
 #: Measurement-part options that belong to :func:`to_measurement_set` (the rest go to :func:`slice_tables`).
 _SET_OPTIONS = ("mesh_coil_turns", "coil_turn_conversion", "probe_n_avg", "point_probes", "groups")
 
@@ -591,9 +608,14 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     (``NBI:ENBEAM``, :func:`transport_code_fast_ion_density`; an ``n_fast`` in the assemble options is refused).
     Recorded in ``"fast_ion_source"`` with whether the file holds a transport-code run; ``"sources"`` is the
     transport-code ``SourceProfiles`` when that route is used, else None.
-    @param equilibrium ``{"gfile": path, "cocos": index}``: the EFIT run's g-file of the slice written there
-    (:func:`.equilibrium.write_gfile`, needs ``fetch_discharge(..., equilibrium=True)``), read back with TokaMaker's
-    reader with the stated COCOS index of the run's g-files (``"cocos"``, required) and optional ``"geometry"``
+    @param equilibrium ``{"gfile": path, "cocos": index or "by_ip_sign"}``: the EFIT run's g-file of the slice
+    written there (:func:`.equilibrium.write_gfile`, needs ``fetch_discharge(..., equilibrium=True)``), read back with
+    TokaMaker's reader with the COCOS index of the run's g-files (``"cocos"``, required): a stated index, or
+    ``"by_ip_sign"`` for the label of :data:`GFILE_COCOS_BY_IP_SIGN` by the sign of the slice's first valid Ip
+    sample.  With ``"by_ip_sign"`` the file's signs are checked against the measured directions
+    (``orientation.facility_gfile_sign_checks``; ``"sign_checks"`` of the record): a ``CURRENT`` or ``BCENTR`` of the
+    other sign than the measured Ip or ``F0`` is refused (:class:`AnchorDirectionRefused`), the other checks are
+    recorded.  Optional ``"geometry"``
     (options of ``gfile_geometry``: resolution and padding; its defaults otherwise); the record adds its boundary
     points, ``"geometry"`` (``TokaMaker.kinetic.gfile_geometry.gfile_geometry`` of the file: the beam model's
     geometry, ``rho(R, Z)`` and field), ``"start"`` (the file's flux on the solver's nodes as a callable of the node
@@ -636,10 +658,25 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     else:
         eopt = dict(equilibrium)
         if "cocos" not in eopt:
-            raise ValueError("equilibrium: state the COCOS index of the EFIT run's g-files (cocos=...)")
-        present("equilibrium", _gfile_start(data, t, eopt["gfile"], int(eopt["cocos"]), st.meta.get("efit_source"),
+            raise ValueError("equilibrium: state the COCOS index of the EFIT run's g-files (cocos=<index> or "
+                             "'by_ip_sign')")
+        by_ip = isinstance(eopt["cocos"], str)
+        if by_ip and eopt["cocos"] != "by_ip_sign":
+            raise ValueError(f"equilibrium: cocos is an index or 'by_ip_sign', not {eopt['cocos']!r}")
+        if by_ip:
+            ip_sign = _ip_sign(st)
+            if ip_sign is None:
+                raise ValueError("equilibrium: cocos='by_ip_sign' takes the sign of the slice's plasma current, and "
+                                 "the slice has no valid Ip sample")
+            cocos = GFILE_COCOS_BY_IP_SIGN[ip_sign]
+        else:
+            cocos = int(eopt["cocos"])
+        present("equilibrium", _gfile_start(data, t, eopt["gfile"], cocos, st.meta.get("efit_source"),
                                             eopt.get("geometry") or {}))
         geo = out["equilibrium"]["geometry"]
+        if by_ip:
+            out["equilibrium"]["cocos_rule"] = (f"by the sign of the measured plasma current ({ip_sign:+.0f}): "
+                                                "1 for Ip > 0, 7 for Ip < 0")
     if mse_er is not None:
         e = dict(mse_er)
         if ("er" in e) == ("from_profile_fits" in e):
@@ -670,6 +707,8 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     if "discharge_orientation" in ms.meta:
         present("orientation", dict(ms.meta["discharge_orientation"]))
         out["F0"] = ms.meta["F0"]
+        if equilibrium is not None and "cocos_rule" in out["equilibrium"]:
+            _gfile_sign_class(out["equilibrium"], out["orientation"], eopt["gfile"])
     else:
         absent("orientation", "no valid Ip sample or no F0 (BCENTR x RZERO not in the file and no f0 given)")
         out["F0"] = None
@@ -785,6 +824,25 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     out["fast_ion_source"] = route
     out["sources"] = out["transport_code"] if route["used"] == "transport_code" else None
     return out
+
+
+def _gfile_sign_class(eq, orientation, path):
+    '''The g-file's signs against the measured directions (``eq["sign_checks"]``); a ``CURRENT`` or ``BCENTR`` of
+    the other sign (:data:`GFILE_REFUSING_CHECKS`) is refused, the other checks are recorded.'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import _read_geqdsk
+    from OpenFUSIONToolkit.TokaMaker.kinetic.orientation import Orientation, facility_gfile_sign_checks
+    g = _read_geqdsk(str(path))
+    o = Orientation(orientation["ip_sign"], orientation["bt_sign"], source="measured Ip and F0")
+    checks = facility_gfile_sign_checks(dict(ip=g["CURRENT"], bcentr=g["BCENTR"], fpol=g["FPOL"], qpsi=g["QPSI"],
+                                             psimag=g["SIMAG"], psibry=g["SIBRY"]), o)
+    eq["sign_checks"] = dict(checks, refusing=list(GFILE_REFUSING_CHECKS))
+    bad = [k for k in GFILE_REFUSING_CHECKS if not checks[k]["pass"]]
+    if bad:
+        raise AnchorDirectionRefused(
+            "the EFIT run's g-file of the slice contradicts the measured directions ("
+            + "; ".join(f"{k}: file {checks[k]['read']:+g}, measured {checks[k]['expected']:+g}" for k in bad)
+            + f"): read with COCOS {eq['cocos']} by the sign of the measured plasma current, its fields would have "
+            "wrong signs. Nothing was fitted.")
 
 
 def _gfile_start(data, t, path, cocos, source, geometry_options):

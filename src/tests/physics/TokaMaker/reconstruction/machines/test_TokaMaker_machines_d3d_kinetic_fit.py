@@ -184,23 +184,25 @@ def beam_nodes():
                                          "dims": [pt], "dim_units": ["ms"]} for b in d3d.BEAM_NAMES}
 
 
-def nbi_description(path):
-    '''30L injecting counter-clockwise seen from above (IMAS direction +1), 21L_UP clockwise (-1)'''
+def nbi_description(path, mirror=False):
+    '''30L injecting counter-clockwise seen from above (IMAS direction +1), 21L_UP clockwise (-1); ``mirror``: both
+    directions reversed (the beams of the mirror image of a discharge)'''
     ti = np.linspace(2.40, 2.60, 21)
+    turn = -1 if mirror else 1
     with h5py.File(path, "w") as f:
         f["nbi/time"] = ti
         for i, (name, p, direction) in enumerate((("30L", 2e6, 1), ("21L_UP", 1e6, -1))):
-            readers._unit(f, i, name, p * np.ones(ti.size), 8.0e4 * np.ones(ti.size), direction=direction)
+            readers._unit(f, i, name, p * np.ones(ti.size), 8.0e4 * np.ones(ti.size), direction=turn * direction)
             del f[f"nbi/unit/{i}/beam_current_fraction/data"]
             f[f"nbi/unit/{i}/beam_current_fraction/data"] = np.array([[5.0] * ti.size, [3.0] * ti.size,
                                                                      [2.0] * ti.size])
     return str(path)
 
 
-def ida_file(path):
+def ida_file(path, er_sign=1.0):
     '''An IDA-lite file at 2500 and 2525 ms: n_e 4e19 (1.3 - psi^2), T_e 3 keV, T_C 2.5 keV and n_C 2e17 times the
-    same shape; Z_eff 1.4 + 0.2 psi; q = -(1 + 3 psi^2); E_r = 1e4 (psi - 0.5); 12 raw carbon points from psi_N 0.05
-    to 0.95 on the n_C and T_C profiles'''
+    same shape; Z_eff 1.4 + 0.2 psi; q = -(1 + 3 psi^2); E_r = er_sign 1e4 (psi - 0.5); 12 raw carbon points from
+    psi_N 0.05 to 0.95 on the n_C and T_C profiles'''
     x = np.linspace(0.0, 1.2, 49)
     times = (2500, 2525)
     pr = np.linspace(0.05, 0.95, 12)
@@ -222,7 +224,7 @@ def ida_file(path):
         put("Zeff_err", 0.1 * np.ones((2, x.size)), "-")
         put("q", np.array([-(1.0 + 3.0 * x ** 2)] * 2), "-")
         put("Rmaj_midplane", np.array([1.7 + 0.5 * np.sqrt(x)] * 2), "m")
-        put("E_r", np.array([1e4 * (x - 0.5)] * 2), "V/m")
+        put("E_r", np.array([er_sign * 1e4 * (x - 0.5)] * 2), "V/m")
         put("dPsiN_dR_midplane", np.array([4.0 * np.ones_like(x)] * 2), "1/m")
         for q, scale, u in (("n_12C6", 2e17, "m^-3"), ("T_12C6", 2.5e3, "eV")):
             put("raw_" + q, np.array([scale * (1.3 - pr ** 2)] * 2), u)
@@ -413,30 +415,32 @@ def test_device_of_the_discharge_period(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------ the fit, setup only
+@pytest.mark.parametrize("ip_sign", [1.0, -1.0])
 @pytest.mark.parametrize("bt_sign", [1.0, -1.0])
-def test_setup_only_in_the_four_directions(tmp_path, device, bt_sign):
-    '''Assembled inputs, no solve, for Ip > 0 with either field direction: the beams' direction from the
-    description times the measured Ip (30L co-current, 21L counter), F0 signed as the field, the vertical stability
-    coil pair, the EFIT run's g-file in the facility's convention (CURRENT and BCENTR signed, SIMAG < SIBRY, QPSI >
-    0), the k-file rule for Ip, the flux storage from PSIREF, the stated window 2 x TAVEM.  Ip < 0 with either field
-    direction: refused (the temporary refusal, test_negative_plasma_current_is_refused).'''
+def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
+    '''Assembled inputs, no solve, for both directions of the plasma current and of the toroidal field: the EFIT run's
+    g-file in the facility's convention (CURRENT and BCENTR signed, SIMAG < SIBRY, QPSI > 0) read with COCOS 1 for
+    Ip > 0 and 7 for Ip < 0, every sign check of it passing; the beams' direction from the description times the
+    measured Ip (30L co-current and 21L counter for Ip > 0, the other way round for Ip < 0); F0 signed as the field;
+    the g-file geometry's B_R and B_Z sign(Ip) times those of the Ip > 0 file and B_phi equal; the vertical stability
+    coil pair, the k-file rule for Ip, the flux storage from PSIREF, the stated window 2 x TAVEM; the frame block.'''
     from OpenFUSIONToolkit.TokaMaker.eqdsk import _read_geqdsk
     from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_slice_data
-    path = fetch(tmp_path, device, host=kinetic_host(1.0, bt_sign))[0]
+    path = fetch(tmp_path, device, host=kinetic_host(ip_sign, bt_sign))[0]
     out = tmp_path / "out"
     fit = d3d.fit_kinetic_slice(path, T, out_dir=str(out), setup_only=True, **inputs(tmp_path))
     assert fit.status == "setup_only" and fit.result is None and fit.gfile is None
     sl = fit.inputs["slice_data"]
     assert isinstance(sl, kinetic_slice_data) and sl.time == pytest.approx(T)
     beams = {b.name: b.direction for b in fit.inputs["beams"]}
-    assert beams == {"30L": 1, "21L_UP": -1}
+    assert beams == {"30L": int(ip_sign), "21L_UP": -int(ip_sign)}
     assert np.sign(sl.F0) == bt_sign and sl.F0 == pytest.approx(bt_sign * 2.0 * 1.6955)
     assert fit.inputs["machine"] == {"name": "DIII-D", "vsc": {"F9A": 1.0, "F9B": -1.0}, "r0": pytest.approx(1.6955)}
     g = _read_geqdsk(fit.paths["anchor_gfile"])
-    assert np.sign(g["CURRENT"]) == 1.0 and np.sign(g["BCENTR"]) == bt_sign and g["SIMAG"] < g["SIBRY"]
+    assert np.sign(g["CURRENT"]) == ip_sign and np.sign(g["BCENTR"]) == bt_sign and g["SIMAG"] < g["SIBRY"]
     assert np.all(np.asarray(g["QPSI"]) > 0)
     ms = sl.measurements
-    assert ms.meta["discharge_orientation"]["ip_sign"] == 1.0 and set(ms.groups) == set(
+    assert ms.meta["discharge_orientation"] == {"ip_sign": ip_sign, "bt_sign": bt_sign} and set(ms.groups) == set(
         d3d.KINETIC_DEFAULTS["fit_groups"]["value"])
     m = fit.record["measurements"]
     assert m["time_window"]["tavem_s"] == 0.01 and m["options"]["time_window"] == 0.02
@@ -450,22 +454,146 @@ def test_setup_only_in_the_four_directions(tmp_path, device, bt_sign):
     assert fit.inputs["reconstruction"].forward_settings.fe_order == 2
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION
-    neg = fetch(tmp_path, device, name="n.h5", host=kinetic_host(-1.0, bt_sign))[0]
-    with pytest.raises(d3d.PlasmaCurrentDirectionRefused):
-        d3d.fit_kinetic_slice(neg, T, setup_only=True, **inputs(tmp_path))
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 3
+    a = rec["anchor"]
+    assert a["cocos"] == d3d.GFILE_COCOS_BY_IP_SIGN[ip_sign] == (1 if ip_sign > 0 else 7)
+    assert a["cocos_rule"].startswith(f"by the sign of the measured plasma current ({ip_sign:+.0f})")
+    checks = {k: v for k, v in a["sign_checks"].items() if k != "refusing"}
+    assert set(checks) == {"ip_sign", "bcentr_sign", "fpol_sign", "psi_increasing_outward", "qpsi_sign"}
+    assert all(c["pass"] for c in checks.values()) and a["sign_checks"]["refusing"] == ["ip_sign", "bcentr_sign"]
+    assert checks["ip_sign"]["read"] == ip_sign and checks["bcentr_sign"]["read"] == bt_sign
+    fr = rec["frame"]
+    assert fr["solved_frame"].startswith("Ip > 0") and fr["discharge"] == {"ip_sign": ip_sign, "bt_sign": bt_sign}
+    assert fr["ip_measured_A"] == ip_sign * 1.0e6 and "stats" in fr["solved_frame_entries"]
+    assert "gfile_cocos" not in d3d.KINETIC_DEFAULTS
+    with pytest.raises(d3d.KineticOverrideRefused, match="unknown override"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, gfile_cocos=1, **inputs(tmp_path))
+    # the field of the g-file geometry against the Ip > 0 file of the same field direction
+    ref = fit if ip_sign > 0 else d3d.fit_kinetic_slice(
+        fetch(tmp_path, device, name="p.h5", host=kinetic_host(1.0, bt_sign))[0], T, setup_only=True,
+        **inputs(tmp_path))
+    geo, geo_p = (f.inputs["kinetic_inputs"]["equilibrium"]["geometry"] for f in (fit, ref))
+    r, z = np.array([1.45, 1.7, 1.95, 1.7]), np.array([0.0, 0.4, 0.1, -0.3])
+    b, bp = np.asarray(geo.field(r, z), float), np.asarray(geo_p.field(r, z), float)
+    assert np.all(np.abs(bp[:, [0, 2]]) > 0)
+    assert np.array_equal(b[:, [0, 2]], ip_sign * bp[:, [0, 2]]) and np.array_equal(b[:, 1], bp[:, 1])
+    assert np.sign(bp[1, 1]) == bt_sign
 
 
-def test_negative_plasma_current_is_refused(tmp_path, device):
-    '''The temporary refusal of Ip < 0 (one place): raised, or recorded with on_refusal="record"; never a fit'''
-    path = fetch(tmp_path, device, host=kinetic_host(-1.0, -1.0))[0]
-    with pytest.raises(d3d.PlasmaCurrentDirectionRefused, match="measured plasma current is negative: not supported"):
-        d3d.fit_kinetic_slice(path, T, setup_only=True, **inputs(tmp_path))
-    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, on_refusal="record", out_dir=str(tmp_path / "o"),
-                                **inputs(tmp_path))
-    assert fit.status == "refused_inputs" and fit.result is None and "slice_data" not in fit.inputs
-    assert fit.record["refusal"]["class"] == "PlasmaCurrentDirectionRefused"
-    assert json.load(open(tmp_path / "o" / "record.json"))["status"] == "refused_inputs"
+#: The EFIT run's stored poloidal-field quantities (flux loops, probes, F- and E-coil currents, plasma current and
+#: MSE angle, measured and computed): negated in the mirror image of a discharge
+_POLOIDAL = ("SILOPT", "CSILOP", "EXPMPI", "CMPR2", "FCCURT", "CCBRSP", "ECCURT", "CECURR", "CPASMA", "TANGAM", "CMGAM")
+
+
+def mirror_host(ip_sign, bt_sign):
+    '''The kinetic host with every poloidal-field quantity times ``ip_sign`` (the reference flux PSIREF too; the g-file
+    in the facility's convention of either current direction), the toroidal field and the diamagnetic flux kept.  The
+    MSE chords' radial- and vertical-field coefficients of the denominator (A3, A4) are zero in both images, so that
+    the measured angle is odd in the poloidal field.'''
+    h = kinetic_host(ip_sign, bt_sign)
+    nodes = h.mds.nodes
+    m = f"\\{TREE}::TOP.MEASUREMENTS."
+    for k in _POLOIDAL:
+        nodes[m + k] = dict(nodes[m + k], data=ip_sign * np.asarray(nodes[m + k]["data"], float))
+    a = f"\\{TREE}::TOP.RESULTS.AEQDSK.PSIREF"
+    nodes[a] = dict(nodes[a], data=ip_sign * np.asarray(nodes[a]["data"], float))
+    for k in ("A3GAM", "A4GAM"):
+        nodes[m + k] = dict(nodes[m + k], data=np.zeros_like(np.asarray(nodes[m + k]["data"], float)))
+    return h
+
+
+def _same_bits(a, b):
+    a, b = np.asarray(a), np.asarray(b)
+    return a.shape == b.shape and a.dtype == b.dtype and a.tobytes() == b.tobytes()
+
+
+@pytest.mark.parametrize("bt_sign", [1.0, -1.0])
+def test_mirror_image_gives_the_same_positive_frame_setup(tmp_path, device, bt_sign):
+    '''A discharge with Ip < 0 that is the exact mirror image of one with Ip > 0 (every poloidal-field quantity and
+    the reference flux negated, the beams' directions reversed, E_r negated with the MSE angle; the toroidal field
+    and the g-file's flux kept, as the facility's convention writes both) gives the same setup in the solver's
+    positive-current frame bit for bit: the starting flux on nodes, the starting profiles, the boundary, F0, the
+    kinetic profiles, the fast-ion sources and the beams; the measurements keep the lab signs (the poloidal groups,
+    the E_r-corrected MSE angle included, exactly negated; uncertainties, weights and validity equal).'''
+    fits = {}
+    for sgn in (1.0, -1.0):
+        path = fetch(tmp_path, device, name=f"m{sgn:+.0f}.h5", host=mirror_host(sgn, bt_sign))[0]
+        ins = dict(inputs(tmp_path), ida_lite=ida_file(tmp_path / f"ida{sgn:+.0f}.cdf", er_sign=sgn),
+                   beam_description=nbi_description(tmp_path / f"nbi{sgn:+.0f}.h5", mirror=sgn < 0))
+        fits[sgn] = d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
+    p, n = fits[1.0], fits[-1.0]
+    assert p.status == n.status == "setup_only"
+    assert p.record["anchor"]["cocos"] == 1 and n.record["anchor"]["cocos"] == 7
+    sp, sn = p.inputs["slice_data"], n.inputs["slice_data"]
+    rr, zz = np.meshgrid(np.linspace(1.3, 2.1, 9), np.linspace(-0.6, 0.6, 7))
+    nodes = np.column_stack([rr.ravel(), zz.ravel()])
+    assert _same_bits(sp.start(nodes), sn.start(nodes)) and np.any(np.asarray(sp.start(nodes)) != 0)
+    for a, b in zip(sp.initial_profiles, sn.initial_profiles):
+        assert _same_bits(a, b)
+    assert _same_bits(sp.boundary, sn.boundary) and sp.F0 == sn.F0 and np.sign(sp.F0) == bt_sign
+    xs = np.linspace(0.0, 1.0, 41)
+    kp, kn = sp.kinetics.profiles_at(psi_n=xs), sn.kinetics.profiles_at(psi_n=xs)
+    assert set(kp) == set(kn) and all(_same_bits(kp[k], kn[k]) for k in kp)
+    for f in ("psi_n", "p_fast", "jdotb_cd", "jtor_r0_cd"):
+        assert _same_bits(getattr(sp.sources, f), getattr(sn.sources, f)), f
+    assert [(b.name, b.power, b.energy, b.direction) for b in p.inputs["beams"]] == \
+        [(b.name, b.power, b.energy, b.direction) for b in n.inputs["beams"]]
+    assert {b.name: b.direction for b in n.inputs["beams"]} == {"30L": 1, "21L_UP": -1}
+    assert p.inputs["machine"] == n.inputs["machine"]
+    gp, gn = sp.measurements.groups, sn.measurements.groups
+    assert set(gp) == set(gn) == {"flux_loop", "bpol_probe", "pf_current", "ip", "mse"}
+    for name in gp:
+        a, b = gp[name], gn[name]
+        assert _same_bits(np.negative(np.asarray(a.measured, float)), np.asarray(b.measured, float)), name
+        assert np.any(np.asarray(a.measured)[np.asarray(a.valid, bool)] != 0), name
+        for attr in ("sigma", "weight", "valid"):
+            assert _same_bits(getattr(a, attr), getattr(b, attr)), (name, attr)
+    assert bool(gn["mse"].meta["er_corrected"])
+    ep, en = (np.asarray(f.record["mse_er_correction"]["E_R"], float) for f in (p, n))
+    ok = np.isfinite(ep)
+    assert np.any(ep[ok] != 0) and _same_bits(np.negative(ep[ok]), en[ok])           # E_R at the chords mirrored
+    tn = n.inputs["kinetic_inputs"]["slice_tables"].tables["mse"]
+    assert np.any(np.asarray(tn.measured) != np.asarray(tn.meta["tan_gamma_uncorrected"]))   # a correction applied
+    assert sp.measurements.meta["discharge_orientation"]["ip_sign"] == 1.0
+    assert sn.measurements.meta["discharge_orientation"]["ip_sign"] == -1.0
+
+
+def test_anchor_of_the_other_current_direction_is_refused(tmp_path, device):
+    '''A g-file whose CURRENT has the other sign than the measured plasma current is refused before any fit (read
+    with the label of the measured direction its fields would have wrong signs), for either measured direction;
+    raised, or recorded with on_refusal="record".'''
+    for ip_sign in (1.0, -1.0):
+        h = kinetic_host(ip_sign, -1.0)
+        c = f"\\{TREE}::TOP.RESULTS.GEQDSK.CPASMA"
+        h.mds.nodes[c] = dict(h.mds.nodes[c], data=-np.asarray(h.mds.nodes[c]["data"], float))
+        path = fetch(tmp_path, device, name=f"x{ip_sign:+.0f}.h5", host=h)[0]
+        msg = f"ip_sign: file {-ip_sign:+g}, measured {ip_sign:+g}"
+        with pytest.raises(d3d.AnchorDirectionRefused, match=re.escape(msg)):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, **inputs(tmp_path))
+        out = tmp_path / f"o{ip_sign:+.0f}"
+        fit = d3d.fit_kinetic_slice(path, T, setup_only=True, on_refusal="record", out_dir=str(out),
+                                    **inputs(tmp_path))
+        assert fit.status == "refused_inputs" and fit.result is None and "slice_data" not in fit.inputs
+        assert fit.record["refusal"]["class"] == "AnchorDirectionRefused"
+        assert json.load(open(out / "record.json"))["status"] == "refused_inputs"
+
+
+@pytest.mark.parametrize("bt_sign", [1.0, -1.0])
+def test_profile_fit_route_with_a_negative_current(tmp_path, device, bt_sign):
+    '''The profile-fit route (EFIT's own E_r-corrected MSE of the k-file) with Ip < 0: the g-file read with COCOS 7,
+    the beams counter to the description's direction times the current, the record's route and frame'''
+    path = fetch(tmp_path, device, host=kinetic_host(-1.0, bt_sign), profile_tree="PROF")[0]
+    ins = inputs(tmp_path)
+    ins.pop("ida_lite")
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits", **ins)
+    assert fit.status == "setup_only"
+    assert fit.record["anchor"]["cocos"] == 7 and all(
+        v["pass"] for k, v in fit.record["anchor"]["sign_checks"].items() if k != "refusing")
+    assert fit.record["mse_er_correction"]["route"] == "EFIT's own (k-file with MSE_USECER = 1)"
+    assert {b.name: b.direction for b in fit.inputs["beams"]} == {"30L": -1, "21L_UP": 1}
+    assert fit.record["frame"]["discharge"] == {"ip_sign": -1.0, "bt_sign": bt_sign}
+    assert np.sign(fit.inputs["slice_data"].F0) == bt_sign and fit.inputs["slice_data"].kinetics.coordinate == \
+        d3d.kinetic_fit.PROFILE_FIT_COORDINATE
 
 
 def test_overrides_and_refusals(tmp_path, device, monkeypatch):
@@ -819,7 +947,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 2
+    assert d3d.KINETIC_DEFAULTS_VERSION == 3
 
 
 def test_beam_power_without_a_stored_time_unit(tmp_path, device):
@@ -861,14 +989,15 @@ def test_beam_power_without_a_stored_time_unit(tmp_path, device):
             assert top == "ms" and all(s["time_axis"]["source"] == "caller" for s in per.values())
 
 
+@pytest.mark.parametrize("ip_sign", [1.0, -1.0])
 @pytest.mark.parametrize("bt_sign", [1.0, -1.0])
-def test_transport_code_fast_ions_only_when_named(tmp_path, device, bt_sign):
+def test_transport_code_fast_ions_only_when_named(tmp_path, device, ip_sign, bt_sign):
     '''fast_ion_source="transport_code": the run's fast-ion pressure, fast-ion density and beam-driven current (lab
     frame times the run's Ip sign) at its nearest good stored time, placed by rho; the beam description optional (when
     given, the built-in model runs for comparison only); the record states the source, the run, the time, the
-    coordinate check and the power balance.  Ip > 0 with either field direction (Ip < 0: the front end's temporary
-    refusal comes first).'''
-    path = fetch(tmp_path, device, host=_tc_host(1.0, bt_sign), transport_tree="TC")[0]
+    coordinate check and the power balance.  Both directions of the plasma current and of the field: the run's Ip and
+    B_T signs equal the measured ones, and the co-injected run's driven current is co-current in either direction.'''
+    path = fetch(tmp_path, device, host=_tc_host(ip_sign, bt_sign), transport_tree="TC")[0]
     ins = dict(inputs(tmp_path), beam_description=None)
     out = tmp_path / "out"
     fit = d3d.fit_kinetic_slice(path, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC",
@@ -890,7 +1019,8 @@ def test_transport_code_fast_ions_only_when_named(tmp_path, device, bt_sign):
     assert f["stored_time_s"] == pytest.approx(2.50) and f["offset_s"] == pytest.approx(-0.01) and f["time"]["tie"]
     assert f["driven_current"] == "NBI:J_NBCD x IPSIGN, taken as <J_phi R0/R>" and f["n_fast"] == "NBI:ENBEAM"
     assert f["efitid"] == "EFIT02" and f["efitid_matches_efit_tree"] is False and f["efit_tree"] == TREE
-    assert f["signs"]["run_ipsign"] == 1.0 and f["signs"]["run_btsign"] == bt_sign
+    assert f["signs"]["run_ipsign"] == ip_sign and f["signs"]["run_btsign"] == bt_sign
+    assert r["anchor"]["cocos"] == (1 if ip_sign > 0 else 7)
     assert f["coordinate_check"]["max_abs_diff"] <= 0.02 and f["power_balance"]["PFLOSS_W"] == 4.0e5
     assert f["power_balance"]["beam_tree_mean_power_W"] is None
     assert f["classical_slowing_down_comparison"] == {"not_run": "no beam description given"}
@@ -967,7 +1097,8 @@ def test_transport_code_profile_consistency_steers_nothing(tmp_path, device, pro
 
 def test_transport_code_refusals(tmp_path, device):
     '''Refused with what to supply: no run of the tree in the file, a point it needs missing (both naming the fetch);
-    a time the run does not cover; the run's B_T or Ip sign against the measured one; Ip < 0 still refused first.'''
+    a time the run does not cover; the run's B_T or Ip sign against the measured one, for either measured current
+    direction.'''
     path = fetch(tmp_path, device, host=_tc_host(), transport_tree="TC")[0]
     ins = inputs(tmp_path)
     with pytest.raises(d3d.KineticInputMissing, match=r"no transport-code run 'AOT' .*transport_tree='AOT'"):
@@ -987,6 +1118,6 @@ def test_transport_code_refusals(tmp_path, device):
     p4 = fetch(tmp_path, device, name="i.h5", host=_tc_host(1.0, -1.0, run_ip=-1.0), transport_tree="TC")[0]
     with pytest.raises(d3d.TransportCodeRefused, match="orientation mismatch"):
         d3d.fit_kinetic_slice(p4, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC", **ins)
-    p5 = fetch(tmp_path, device, name="n.h5", host=_tc_host(-1.0, -1.0), transport_tree="TC")[0]
-    with pytest.raises(d3d.PlasmaCurrentDirectionRefused):
+    p5 = fetch(tmp_path, device, name="n.h5", host=_tc_host(-1.0, -1.0, run_ip=1.0), transport_tree="TC")[0]
+    with pytest.raises(d3d.TransportCodeRefused, match="orientation mismatch"):
         d3d.fit_kinetic_slice(p5, T, setup_only=True, fast_ion_source="transport_code", transport_tree="TC", **ins)
