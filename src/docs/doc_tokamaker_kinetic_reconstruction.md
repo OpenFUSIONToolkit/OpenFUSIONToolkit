@@ -685,8 +685,9 @@ coil-turn conversion, `max_dropped` of the MSE step, the IDA-lite time offset (3
 Z_eff rule and its 21 thresholds, carbon as the impurity, the T_i coverage limit (psi_N 0.5), the beam window (100
 ms), off-power (1e4 W) and on-fraction (0.05), the beam model's settings (`n_beamlets=128`, `smoothing_width=0.05`,
 ...), the vertical stability coil pair, the reference radius rule, the FE order (`fe_order`, 2), the profile
-point count (`profile_points`, None: each grid its own value), the grid of the written g-file (`output_grid`, 257 x
-257) and the thread count, and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the
+point count (`profile_points`, None: each grid its own value), the file's own points in the grids
+(`file_points_in_grids`, True), the grid of the written g-file (`output_grid`, 257 x 257) and the thread count,
+and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the
 profile fits. Values
 with no literature source say "set on the DIII-D validation suite". The EFIT run and the beam tree (`NB`) are the only
 tree names published as defaults; every call still takes its tree names as arguments. The IMAS `nbi` description must come from
@@ -757,7 +758,20 @@ The lower-level form is `CurrentModelSettings(profile_points=N)`; `fit.record['p
 and not set. `profile_resample` (default `'pchip'`) is how the file's profiles and their uncertainties reach the input profile
 grid: the shape-preserving cubic (PCHIP) through the file's own points, which keeps the file's values at its points
 and does not overshoot between them; `'linear'` is the earlier linear interpolation, kept for comparison
-(`fit.record['profile_resample']`: method, grid and the file's point counts). `fe_order` (2, 3 or 4) is the finite-element order of the solve: TokaMaker builds the higher-order
+(`fit.record['profile_resample']`: method, grid and the file's point counts). `file_points_in_grids` (default True)
+keeps the profile file's own points through to the solver: every file point in [0, 1] (psi_N for IDA-lite, normalized
+toroidal rho for the profile fits) is a point of the input profile grid with the file's own value, and the file
+points with psi_N from 0.9 to the domain edge (0.995) are points of the current model's physics grid and solver knots
+in every pass (placed by rho through the pass's equilibrium for the profile fits). A uniform point closer than the
+knot rule's `min_gap` (1e-6) to a file point is the one removed; no file point is dropped, and two close file points
+are both kept. N (`profile_points`, or the grids' own counts) keeps its meaning: the uniform part of each grid.
+`fit.record['file_points_in_grids']` gives the counts of the input grid; the fit record's assembly gives those of
+the knots (`knots['source_points']`) and the physics grid (`physics_grid`). `file_points_in_grids=False` gives the
+uniform grids alone (the earlier grids, bit for bit). At the lower level the kinetic inputs carry the points as
+`source_points` (`assemble_kinetic_inputs(..., source_points=...)`) and `CurrentModelSettings
+.source_points_psin_min` (0.9) sets where they enter the physics grid and the knots; inputs without source points
+use the grids of the rules alone.
+`fe_order` (2, 3 or 4) is the finite-element order of the solve: TokaMaker builds the higher-order
 elements on the same triangle mesh, no other input changes, and a solve at order 3 takes about 1.8 times as long.
 `output_grid` (default 257 x 257; one number or `(nr, nz)`) is the grid of the written `fit.geqdsk`
 (`fit.record['eqdsk']['grid']`); it changes the file only, not the fit, and every other export setting
