@@ -165,7 +165,7 @@ import contextvars
 import copy
 import pickle
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
@@ -188,6 +188,39 @@ _trapezoid = getattr(np, "trapezoid", None) or np.trapz
 #: rule="psin_uniform")`` reproduces them up to the domain-edge rule; ``knots=DEFAULT_KNOTS``
 #: reproduces them exactly (fixed explicit knots, no edge rule).
 DEFAULT_KNOTS = np.linspace(0.0, 1.0, 129)
+#: The grids of the current model that one point count N sets together (:attr:`CurrentModelSettings.profile_points`):
+#: the solver knots (the P' and FF' tables TokaMaker receives), the physics grid (bootstrap, conductivity, pressure),
+#: the flux-surface-average geometry (``npsi`` surfaces, ``nrho`` points) and the current-diffusion cells (N - 1
+#: cells, i.e. N faces).  Not among them: the pass-consistency comparison grid ``n_cmp`` and the q-consistency check's
+#: points (both part of what "consistent" means), the outer layer's own samples ``n_layer`` and knots
+#: ``knot_settings.n_layer_knots`` (psi_N 0.995 - 1, resolved by its own rule).
+PROFILE_POINT_GRIDS = ("knot_settings.n_knots", "n_model_rho", "nrho", "npsi", "n_cells")
+#: Smallest point count N (the knot generation's own lower bound, :class:`.coordinates.KnotSettings`).
+PROFILE_POINTS_MIN = 8
+
+
+def check_profile_points(value):
+    """A point count N of :attr:`CurrentModelSettings.profile_points` checked: a whole number >=
+    :data:`PROFILE_POINTS_MIN` (an int, or a float with an integral value; a bool or a string is refused).  Returns
+    the int."""
+    msg = f"profile_points must be a whole number >= {PROFILE_POINTS_MIN}, got {value!r}"
+    if isinstance(value, (bool, np.bool_, str, bytes)) or value is None:
+        raise ValueError(msg)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(msg) from None
+    if not np.isfinite(v) or v != int(v) or int(v) < PROFILE_POINTS_MIN:
+        raise ValueError(msg)
+    return int(v)
+
+
+def profile_point_values(n):
+    """The value of each grid of :data:`PROFILE_POINT_GRIDS` at the point count ``n``."""
+    n = check_profile_points(n)
+    return {"knot_settings.n_knots": n, "n_model_rho": n, "nrho": n, "npsi": n, "n_cells": n - 1}
+
+
 #: psi_N at which the solved equilibrium's axis q is taken for the q-consistency check (traced q limit).
 Q_AXIS_PSIN = 1.0e-6
 #: Where the net current of a current correction returns (:attr:`CurrentModelSettings.corr_return`, module
@@ -417,8 +450,12 @@ class CurrentModelSettings:
     #                                            over which the flat inner side blends in; 0 = a sharp switch at 0
     corr_prior_flag_level: float = CORRECTION_PRIOR_FLAG_LEVEL   # diagnostic flag level of the corrections' prior
     #                                                              chi^2 (correction_prior_record; steers nothing)
+    profile_points: Optional[int] = None  # one point count N for the grids of PROFILE_POINT_GRIDS (None: each grid
+    #                                       its own value above); left out of as_dict when None
 
     def __post_init__(self):
+        if self.profile_points is not None:
+            self._set_profile_points()
         if self.r0 is not None:
             r0 = None if isinstance(self.r0, (bool, np.bool_, str, bytes)) else float(self.r0)
             if r0 is None or not (np.isfinite(r0) and r0 > 0.0):
@@ -441,8 +478,32 @@ class CurrentModelSettings:
         if v is not None and (isinstance(v, bool) or not (np.isfinite(float(v)) and 0.0 < float(v) < 1.0)):
             raise ValueError("pass_relaxation must be None (off) or a number strictly between 0 and 1")
 
+    def _set_profile_points(self):
+        """Set every grid of :data:`PROFILE_POINT_GRIDS` to its value at ``profile_points``.  A grid given its own
+        value (other than its default and other than the value at N) is refused, as are explicit ``knots``."""
+        n = check_profile_points(self.profile_points)
+        if self.knots is not None:
+            raise ValueError("profile_points sets the generated solver knots: explicit knots cannot be combined "
+                             "with it")
+        want = profile_point_values(n)
+        fields = type(self).__dataclass_fields__
+        default = {k: (KnotSettings.n_knots if k == "knot_settings.n_knots" else fields[k].default) for k in want}
+        now = {k: (self.knot_settings.n_knots if k == "knot_settings.n_knots" else getattr(self, k)) for k in want}
+        bad = sorted(k for k in want if now[k] not in (default[k], want[k]))
+        if bad:
+            raise ValueError(f"profile_points = {n} sets {list(PROFILE_POINT_GRIDS)} together: {bad} given their own "
+                             f"value ({', '.join(f'{k} = {now[k]}' for k in bad)}); set one or the other")
+        self.profile_points = n
+        for k, v in want.items():
+            if k == "knot_settings.n_knots":
+                self.knot_settings = replace(self.knot_settings, n_knots=v)
+            else:
+                setattr(self, k, v)
+
     def as_dict(self):
         d = asdict(self)
+        if d.get("profile_points") is None:
+            d.pop("profile_points", None)        # the default leaves records as they were before the setting existed
         if self.knots is None:
             d["knots"] = dict(generated_per_pass=True, **self.knot_settings.as_dict())
         else:

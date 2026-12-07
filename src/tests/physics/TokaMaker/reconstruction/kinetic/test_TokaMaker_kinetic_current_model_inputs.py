@@ -74,3 +74,35 @@ def test_ip_target_is_the_magnitude_times_one_plus_ip_rel():
     assert ip_target(1.2e6, {}) == 1.2e6 and ip_target(-1.2e6, None) == 1.2e6
     assert ip_target(1.2e6, {"ip_rel": 0.01}) == pytest.approx(1.212e6, rel=1e-15)
     assert ip_target(-1.2e6, {"ip_rel": -0.02}) == pytest.approx(1.176e6, rel=1e-15)
+
+
+def test_profile_points_set_the_profile_grids_together():
+    '''CurrentModelSettings(profile_points=N): the solver knots, the physics grid, the flux-surface-average geometry
+    and the current-diffusion cells (N - 1) set to N together; the comparison grid of the consistency criterion, the
+    q check and the outer layer unchanged; None (default) changes nothing and is left out of the record; a grid given
+    its own other value, explicit knots and a count that is not a whole number >= 8 are refused; filling in r0 later
+    (dataclasses.replace, as the reconstruction class does) keeps the grids.'''
+    import dataclasses
+    from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import (PROFILE_POINT_GRIDS, CurrentModelSettings,
+                                                                   check_profile_points)
+    d = CurrentModelSettings()
+    assert d.profile_points is None and "profile_points" not in d.as_dict()
+    assert (d.knot_settings.n_knots, d.n_model_rho, d.nrho, d.npsi, d.n_cells) == (129, 201, 201, 200, 100)
+    for n in (257, 513):
+        c = CurrentModelSettings(profile_points=n)
+        assert (c.knot_settings.n_knots, c.n_model_rho, c.nrho, c.npsi, c.n_cells) == (n, n, n, n, n - 1)
+        assert (c.n_cmp, c.q_check.n_rho, c.n_layer, c.knot_settings.n_layer_knots) == (129, 39, 40, 2)
+        a = c.as_dict()
+        assert a["profile_points"] == n and a["knots"]["n_knots"] == n and a["n_cmp"] == 129
+        r = dataclasses.replace(c, r0=1.7)
+        assert r.r0 == 1.7 and r.as_dict() == dict(a, r0=1.7)
+    assert set(PROFILE_POINT_GRIDS) == {"knot_settings.n_knots", "n_model_rho", "nrho", "npsi", "n_cells"}
+    assert CurrentModelSettings(profile_points=257, n_model_rho=257).n_model_rho == 257
+    with pytest.raises(ValueError, match="n_model_rho = 301"):
+        CurrentModelSettings(profile_points=257, n_model_rho=301)
+    with pytest.raises(ValueError, match="explicit knots cannot be combined"):
+        CurrentModelSettings(profile_points=257, knots=np.linspace(0.0, 1.0, 9))
+    for bad in (7, 257.5, True, "257", float("nan")):
+        with pytest.raises(ValueError, match="profile_points must be a whole number >= 8"):
+            CurrentModelSettings(profile_points=bad)
+    assert check_profile_points(257.0) == 257

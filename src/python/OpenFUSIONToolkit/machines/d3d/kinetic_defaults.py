@@ -20,7 +20,7 @@ The COCOS label of the EFIT run's g-file is not a default and cannot be replaced
 of the plasma current (:data:`.fit_inputs.GFILE_COCOS_BY_IP_SIGN`).
 '''
 #: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).
-KINETIC_DEFAULTS_VERSION = 3
+KINETIC_DEFAULTS_VERSION = 4
 
 _VALIDATION = "set on the DIII-D validation suite"
 
@@ -103,6 +103,12 @@ KINETIC_DEFAULTS = {
     "r0_rule": dict(value="RCENTR of the EFIT run's g-file at the slice", source="the g-file's own reference "
                                                                                 "radius"),
     "fe_order": dict(value=2, source="the forward model's default finite-element order"),
+    "profile_points": dict(value=None, source="None: each profile grid its own value (solver knots 129, input "
+                                              "profiles profile_grid_points, physics grid 201, flux-surface "
+                                              "averages 200 / 201, current-diffusion cells 100, anchor g-file "
+                                              "geometry 100 / 201, starting current 129); a whole number N sets "
+                                              "them all to N (diffusion cells N - 1); the comparison grid of the "
+                                              "pass-consistency criterion (129) and the q check are not among them"),
     "nthreads": dict(value=1, source="one thread: results reproducible bit for bit (the internal inductance "
                                      "varies with the thread count); " + _VALIDATION),
 }

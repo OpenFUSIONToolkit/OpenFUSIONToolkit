@@ -798,6 +798,32 @@ def resolve_settings(overrides):
     return vals, {"defaults_version": KINETIC_DEFAULTS_VERSION, "overrides": jsonable(dict(overrides))}
 
 
+def _check_grid_settings(K, overrides):
+    '''The point count ``profile_points`` of the resolved settings ``K`` checked before anything is read;
+    ``profile_points`` with a different ``profile_grid_points`` override is refused (it sets that grid itself).'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import check_profile_points
+    try:
+        if K["profile_points"] is not None:
+            n = check_profile_points(K["profile_points"])
+            if "profile_grid_points" in overrides and overrides["profile_grid_points"] != n:
+                raise ValueError(f"profile_points = {n} sets the input profile grid itself: drop the "
+                                 f"profile_grid_points override ({overrides['profile_grid_points']!r})")
+    except ValueError as e:
+        raise KineticOverrideRefused(str(e)) from None
+
+
+def _profile_points_record(n):
+    '''``record["profile_points"]``: the grids the point count ``n`` set, and the grids it does not set'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import profile_point_values
+    grids = {"current_model." + k: v for k, v in profile_point_values(n).items()}
+    grids.update({"profile_grid_points (input profiles, fast-ion density)": n, "anchor g-file geometry npsi": n,
+                  "anchor g-file geometry nrho (beam model, fast-ion sources)": n, "starting current points": n})
+    return {"n": int(n), "grids": grids,
+            "not_set": {"current_model.n_cmp": "the pass-consistency comparison grid (part of the criterion)",
+                        "current_model.q_check": "the q-consistency check's points (part of the criterion)",
+                        "current_model.n_layer, knot_settings.n_layer_knots": "the outer layer's own rule"}}
+
+
 def _mesh_resolution_check(mesh, anchor_boundary):
     '''STAGE 3 HOOK: the check that the mesh resolves the pedestal (element count across the edge band of the
     anchor equilibrium; refusing with a named exception) is not implemented yet.  It returns a record that says so;
@@ -1091,6 +1117,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lit
             out_dir = discharge_file.slice_dir(t)
         discharge_file = discharge_file.discharge_file
     vals, fe_rec = resolve_settings(overrides)
+    _check_grid_settings(vals, overrides)
     from .fit_inputs import FAST_ION_SOURCES
     if fast_ion_source not in FAST_ION_SOURCES:
         raise KineticOverrideRefused(f"fast_ion_source must be one of {FAST_ION_SOURCES}, not {fast_ion_source!r}")
@@ -1176,6 +1203,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
          ida_time_unit, label, out_dir, write_gfile, paths, profile_source, profile_tree, fast_ion_source):
     from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
     from OpenFUSIONToolkit.TokaMaker.kinetic import zeff_sources
+    from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import CurrentModelSettings
     from OpenFUSIONToolkit.TokaMaker.kinetic.forward import ForwardSettings
     from OpenFUSIONToolkit.TokaMaker.kinetic.kinetics import TiCoverageWarning, assemble_kinetic_inputs
     from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
@@ -1246,8 +1274,13 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
         er_from = er["source"]
     else:
         mse_er = None
-    ki = kinetic_inputs(data, t, measurements=meas, mse_er=mse_er,
-                        equilibrium=dict(gfile=gpath, cocos="by_ip_sign"))
+    npts = K["profile_points"]
+    eq_opts = dict(gfile=gpath, cocos="by_ip_sign")
+    if npts is not None:
+        npts = int(npts)
+        eq_opts.update(geometry=dict(npsi=npts, nrho=npts), start_points=npts)
+        rec["profile_points"] = _profile_points_record(npts)
+    ki = kinetic_inputs(data, t, measurements=meas, mse_er=mse_er, equilibrium=eq_opts)
     if efit_er:
         mt = ki["slice_tables"].tables["mse"].meta
         er_from = (f"EFIT's own MSE E_r correction: {mt['input']} (MSE_USECER = {mt['MSE_USECER']}, MSE_CERTREE = "
@@ -1269,7 +1302,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                                 {"route": "EFIT's own (k-file with MSE_USECER = 1)", "source": er_from,
                                  "kfile": ki["slice_tables"].meta["uncertainty_source"]["nodes"]["mse"]})
     stage[0] = "kinetics"
-    x = np.linspace(0.0, 1.0, int(K["profile_grid_points"]))
+    x = np.linspace(0.0, 1.0, int(K["profile_grid_points"]) if npts is None else npts)
     if fpts is None:
         raw_ti = None if ida is None else (ida.get("raw_points") or {}).get("ITEMPFIT")
         tip = (dict(value=np.zeros(0), sigma=np.zeros(0), psi_N=np.zeros(0)) if raw_ti is None else
@@ -1404,11 +1437,13 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     sl = kinetic_slice_data(ms, kin, src, np.asarray(eq["boundary"], float), ki["F0"], start=eq["start"],
                             reference_points=None, initial_profiles=(xj, jj, pg))
     fwd = ForwardSettings(vsc=dict(K["vsc"]), fe_order=K["fe_order"])
+    model_settings = None if npts is None else CurrentModelSettings(profile_points=npts)
     inputs = dict(kinetic_inputs=ki, ida_lite=ida, kinetics=kin, kinetics_pass0=kin0, sources=src, beams=beams,
                   beam_optics=optics, beam_model=model, beam_sources=s, slice_data=sl, machine=machine,
                   forward_settings=fwd, data=data)
     if setup_only:
-        recon = kinetic_reconstruction(None, str(mesh), machine, forward_settings=fwd, fit_settings=fit_settings)
+        recon = kinetic_reconstruction(None, str(mesh), machine, forward_settings=fwd, fit_settings=fit_settings,
+                                       model_settings=model_settings)
         inputs["reconstruction"] = recon
         rec["settings_in"] = dict(forward=recon.forward_settings.as_dict(), fit=recon.fit_settings.as_dict(),
                                   model=recon.model_settings.as_dict(), machine=machine)
@@ -1417,7 +1452,8 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     from OpenFUSIONToolkit import OFT_env
     from OpenFUSIONToolkit.TokaMaker.kinetic.fit import CONVERGED_STATUSES
     env = OFT_env(nthreads=int(K["nthreads"]))
-    recon = kinetic_reconstruction(env, str(mesh), machine, forward_settings=fwd, fit_settings=fit_settings)
+    recon = kinetic_reconstruction(env, str(mesh), machine, forward_settings=fwd, fit_settings=fit_settings,
+                                   model_settings=model_settings)
     inputs["reconstruction"] = recon
     rec["settings_in"] = dict(forward=recon.forward_settings.as_dict(), fit=recon.fit_settings.as_dict(),
                               model=recon.model_settings.as_dict(), machine=machine)

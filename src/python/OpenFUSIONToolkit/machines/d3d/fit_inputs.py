@@ -620,7 +620,8 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
     points, ``"geometry"`` (``TokaMaker.kinetic.gfile_geometry.gfile_geometry`` of the file: the beam model's
     geometry, ``rho(R, Z)`` and field), ``"start"`` (the file's flux on the solver's nodes as a callable of the node
     coordinates, ``kinetic.forward.psi_on_nodes`` with the sign ``-sign(SIBRY - SIMAG)``: the ``start`` of
-    ``kinetic_slice_data``) and ``"jphi"`` (``(psi_N, <j_phi>)`` of the file on 129 points: the starting current)
+    ``kinetic_slice_data``) and ``"jphi"`` (``(psi_N, <j_phi>)`` of the file on 129 points, or on ``"start_points"``
+    points when stated: the starting current)
     @param f0 Signed ``F0`` [T m] when the file has no ``BCENTR`` / ``RZERO``
     @result ``{"measurements": MeasurementSet, "slice_tables", "mse_er_correction", "profiles": {"x", "coordinate",
     "values": {node: SI array}, "units": {node: record}}, "kinetics": KineticInputs, "beams": [NeutralBeam],
@@ -672,7 +673,7 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
         else:
             cocos = int(eopt["cocos"])
         present("equilibrium", _gfile_start(data, t, eopt["gfile"], cocos, st.meta.get("efit_source"),
-                                            eopt.get("geometry") or {}))
+                                            eopt.get("geometry") or {}, eopt.get("start_points")))
         geo = out["equilibrium"]["geometry"]
         if by_ip:
             out["equilibrium"]["cocos_rule"] = (f"by the sign of the measured plasma current ({ip_sign:+.0f}): "
@@ -845,9 +846,15 @@ def _gfile_sign_class(eq, orientation, path):
             "wrong signs. Nothing was fitted.")
 
 
-def _gfile_start(data, t, path, cocos, source, geometry_options):
+#: psi_N points of the starting current ``<j_phi>`` of the anchor g-file (:func:`kinetic_inputs`, ``"jphi"`` of
+#: the equilibrium part) unless the caller states another count (``equilibrium={"start_points": N}``).
+START_POINTS_DEFAULT = 129
+
+
+def _gfile_start(data, t, path, cocos, source, geometry_options, start_points=None):
     '''The equilibrium part of :func:`kinetic_inputs`: the run's g-file written to ``path``, its g-file geometry,
-    the starting flux as a callable of the solver's nodes and the starting current.'''
+    the starting flux as a callable of the solver's nodes and the starting current (on ``start_points`` psi_N points,
+    None: :data:`START_POINTS_DEFAULT`; a stated count is recorded as ``"start_points"``).'''
     from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
     from OpenFUSIONToolkit.TokaMaker.kinetic.forward import psi_on_nodes
     from OpenFUSIONToolkit.TokaMaker.kinetic.gfile_geometry import gfile_geometry
@@ -860,7 +867,12 @@ def _gfile_start(data, t, path, cocos, source, geometry_options):
 
     def start(nodes):
         return psi_on_nodes(nodes, R, Z, psi, sign)
-    x = np.linspace(0.0, 1.0, 129)
+    n = START_POINTS_DEFAULT if start_points is None else int(start_points)
+    if start_points is not None:
+        if isinstance(start_points, (bool, np.bool_)) or n != start_points or n < 2:
+            raise ValueError(f"equilibrium: start_points must be a whole number >= 2, got {start_points!r}")
+        rec["start_points"] = n
+    x = np.linspace(0.0, 1.0, n)
     rec.update(cocos=cocos, geometry=geo, geometry_options=dict(geometry_options), start=start, jphi=(x, geo.jphi(x)), F0=float(eq.R_center * eq.B_center),
                start_rule=f"psi_on_nodes of the g-file, sign -sign(SIBRY - SIMAG) = {sign:+.0f}")
     return rec

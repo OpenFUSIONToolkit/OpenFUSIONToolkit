@@ -454,7 +454,7 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     assert fit.inputs["reconstruction"].forward_settings.fe_order == 2
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 3
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 4
     a = rec["anchor"]
     assert a["cocos"] == d3d.GFILE_COCOS_BY_IP_SIGN[ip_sign] == (1 if ip_sign > 0 else 7)
     assert a["cocos_rule"].startswith(f"by the sign of the measured plasma current ({ip_sign:+.0f})")
@@ -633,6 +633,51 @@ def test_overrides_and_refusals(tmp_path, device, monkeypatch):
     # the IDA-lite file does not cover the slice: the reader's own refusal
     with pytest.raises(d3d.IdaLiteNotCovered):
         d3d.fit_kinetic_slice(path, T, setup_only=True, profile_max_offset_s=0.005, **ins)
+
+
+# ------------------------------------------------------------------------------------------------ study settings
+def _grids(fit):
+    '''The point counts of every profile grid of a setup: solver knots, physics grid, flux-surface averages (npsi,
+    nrho), diffusion cells, input profiles, starting current, anchor g-file geometry (npsi, nrho)'''
+    ms = fit.inputs["reconstruction"].model_settings
+    sl = fit.inputs["slice_data"]
+    geo = fit.inputs["kinetic_inputs"]["equilibrium"]["geometry"]
+    return (ms.knot_settings.n_knots, ms.n_model_rho, ms.npsi, ms.nrho, ms.n_cells, sl.kinetics.x.size,
+            sl.initial_profiles[0].size, geo.psi_n.size, geo.geometry.rho.size)
+
+
+@pytest.mark.parametrize("n", [257, 513])
+def test_profile_points_set_every_profile_grid(tmp_path, device, n):
+    '''profile_points=N (one setting of the one-call fit) sets every grid that carries a profile to N together --
+    the solver knots, the physics grid, the flux-surface averages, the diffusion cells (N - 1), the input profiles,
+    the starting current and the anchor g-file geometry --, and is recorded; the comparison grid of the consistency
+    criterion and the q check are not changed; the default (None) keeps today's grids and leaves the record as it
+    was; a count that is not a whole number >= 8, and a different profile_grid_points with it, are refused.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    d = d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
+    assert d3d.KINETIC_DEFAULTS["profile_points"]["value"] is None
+    assert _grids(d) == (129, 201, 200, 201, 100, 201, 129, 100, 201)
+    assert "profile_points" not in d.record and "profile_points" not in d.record["settings_in"]["model"]
+    assert "start_points" not in d.record["anchor"] and d.record["anchor"]["geometry_options"] == {}
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, profile_points=n, **ins)
+    assert _grids(fit) == (n, n, n, n, n - 1, n, n, n, n)
+    ms = fit.inputs["reconstruction"].model_settings
+    assert (ms.n_cmp, ms.q_check.n_rho, ms.n_layer, ms.knot_settings.n_layer_knots) == (129, 39, 40, 2)
+    r = fit.record
+    assert r["front_end"]["values"]["profile_points"] == n and r["front_end"]["overrides"]["profile_points"] == n
+    assert r["profile_points"]["n"] == n and set(r["profile_points"]["not_set"]) >= {"current_model.n_cmp"}
+    assert r["settings_in"]["model"]["profile_points"] == n and r["settings_in"]["model"]["knots"]["n_knots"] == n
+    assert r["anchor"]["start_points"] == n and r["anchor"]["geometry_options"] == {"npsi": n, "nrho": n}
+    # the measurements do not depend on it
+    for name, g in d.inputs["slice_data"].measurements.groups.items():
+        h = fit.inputs["slice_data"].measurements.groups[name]
+        assert all(_same_bits(getattr(g, a), getattr(h, a)) for a in ("measured", "sigma", "weight", "valid")), name
+    for bad in (7, 257.5, True, "257"):
+        with pytest.raises(d3d.KineticOverrideRefused, match="profile_points must be a whole number >= 8"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, profile_points=bad, **ins)
+    with pytest.raises(d3d.KineticOverrideRefused, match="drop the profile_grid_points override"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, profile_points=n, profile_grid_points=201, **ins)
 
 
 def test_kinetic_case_layout(tmp_path, device):
@@ -947,7 +992,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 3
+    assert d3d.KINETIC_DEFAULTS_VERSION == 4
 
 
 def test_beam_power_without_a_stored_time_unit(tmp_path, device):
