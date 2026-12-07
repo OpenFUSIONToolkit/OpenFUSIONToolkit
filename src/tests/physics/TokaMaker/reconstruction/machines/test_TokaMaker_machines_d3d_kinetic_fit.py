@@ -802,6 +802,54 @@ def test_output_grid_of_the_written_gfile(tmp_path, device, fake_fit):
             d3d.fit_kinetic_slice(path, T, setup_only=True, output_grid=bad, **ins)
 
 
+def test_mse_sigma_rescore_steers_nothing(tmp_path, device, fake_fit, monkeypatch):
+    '''record["mse_sigma_rescore"] after a fit: the fitted state's MSE chi2, total and per chord, recomputed with the
+    other sigma -- on the IDA-lite route with the k-file's SGAMMA / FWTGAM, on the profile-fit route with the EFIT
+    run's stored 1 / FWTGAM -- chords matched by index; the fit's own sigma is the one of its measurement set.  The
+    fit's inputs, its result and the rest of the record are bit-identical when the other sigma is not stored ("not
+    stored" then recorded).'''
+    path = fetch(tmp_path, device, profile_tree="PROF")[0]
+    ins = inputs(tmp_path)
+    ida = ins.pop("ida_lite")
+    sig_fit = {}
+    for route, kw, other in (("ida_lite", dict(ida_lite=ida), "kfile"),
+                             ("profile_fits", dict(profile_source="profile_fits"), "efit_tree")):
+        oa, ob = tmp_path / f"{route}_a", tmp_path / f"{route}_b"
+        fit = d3d.fit_kinetic_slice(path, T, out_dir=str(oa), **kw, **ins)
+        r = fit.record["mse_sigma_rescore"]
+        assert r["status"] == "rescored" and r["record_only"].startswith("steers nothing"), route
+        o = d3d.mse_sigma_of(path, T, other, source=TREE)
+        assert r["other_sigma"] == o["rule"] and r["chord_match"].startswith("by chord index")
+        rows = fit.record["fit_record"]["constraints"]["mse_polarisation_angle"]
+        g = fit.inputs["slice_data"].measurements.groups["mse"]
+        assert r["n_chords"] + len(r["not_scored"]) == len(rows) and r["n_chords"] >= 1
+        for c in r["per_chord"]:
+            i = int(c["label"].split("_")[1])
+            assert c["sigma_other"] == o["sigma"][i] and c["sigma_fit"] == pytest.approx(g.sigma[i] / g.weight[i])
+            assert c["chi2_fit"] == pytest.approx(0.25) and c["chi2_other"] == pytest.approx(
+                0.25 * (c["sigma_fit"] / c["sigma_other"]) ** 2)
+        assert r["chi2_other"] == pytest.approx(sum(c["chi2_other"] for c in r["per_chord"]))
+        sig_fit[route] = {c["label"]: c for c in r["per_chord"]}
+        # the same fit with the other sigma not stored: identical but for the rescore's own entry
+        with monkeypatch.context() as mp:
+            def absent(*a, **k):
+                raise ValueError("not in the file")
+            mp.setattr(d3d.fit_inputs, "mse_sigma_of", absent)
+            bare = d3d.fit_kinetic_slice(path, T, out_dir=str(ob), **kw, **ins)
+        assert bare.record["mse_sigma_rescore"]["status"] == "not stored"
+        assert _without(bare.record, ("mse_sigma_rescore",), ob) == _without(fit.record, ("mse_sigma_rescore",), oa)
+        sa, sb = fit.inputs["slice_data"], bare.inputs["slice_data"]
+        for name, ga in sa.measurements.groups.items():
+            gb = sb.measurements.groups[name]
+            assert all(_same_bits(getattr(ga, a), getattr(gb, a)) for a in ("measured", "sigma", "weight", "valid"))
+        assert all(_same_bits(x, y) for x, y in zip(sa.initial_profiles, sb.initial_profiles))
+        assert _same_bits(sa.kinetics.ne, sb.kinetics.ne) and _same_bits(sa.sources.p_fast, sb.sources.p_fast)
+    # the profile-fit route's other sigma is the default route's own (the EFIT run's 1 / FWTGAM)
+    for lab, c in sig_fit["profile_fits"].items():
+        if lab in sig_fit["ida_lite"]:
+            assert c["sigma_other"] == pytest.approx(sig_fit["ida_lite"][lab]["sigma_fit"], rel=1e-14)
+
+
 def test_kinetic_case_layout(tmp_path, device):
     '''Paths only: <root>/<discharge>/discharge.h5 and t<ms>/ per slice with record.json and efit.geqdsk'''
     case = d3d.kinetic_case(str(tmp_path / "cases"), 5)

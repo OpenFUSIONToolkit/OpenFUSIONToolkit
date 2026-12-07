@@ -1052,6 +1052,31 @@ def _transport_slice_against_run(data, G, src, tree, stored_time_s):
         return {"not_run": f"{type(exc).__name__}: {str(exc)[:400]}"}
 
 
+def _mse_sigma_rescore(data, t, tree, fit_record, efit_er):
+    '''``record["mse_sigma_rescore"]``: the fitted state's MSE chi^2 (total and per chord) recomputed with the other
+    MSE sigma (:func:`.fit_inputs.mse_sigma_rescore`) -- on the profile-fit route (the switch-on k-file's sigma) with
+    the EFIT run's stored ``1 / FWTGAM``, on the IDA-lite route (the stored ``1 / FWTGAM``) with the k-file's
+    ``SGAMMA / FWTGAM`` (the bit rules' k-file at the slice).  A record only, made after the fit from its own rows: it
+    steers nothing; what the file does not hold is "not stored", anything else it cannot do "not run".'''
+    from .fit_inputs import mse_sigma_of, mse_sigma_rescore
+    if efit_er:
+        fit_rule, other = "SGAMMA / FWTGAM of the switch-on k-file (EFIT's own MSE sigma)", "efit_tree"
+    else:
+        fit_rule, other = "1 / FWTGAM of the EFIT run's stored MSE arrays", "kfile"
+    rows = ((fit_record or {}).get("constraints") or {}).get("mse_polarisation_angle")
+    if not rows:
+        return {"status": "not run", "reason": "the fit has no MSE rows (no MSE group in the fit)",
+                "fit_sigma": fit_rule}
+    try:
+        o = mse_sigma_of(data, t, other, source=tree)
+    except ValueError as e:
+        return {"status": "not stored", "reason": f"{other}: {e}", "fit_sigma": fit_rule}
+    try:
+        return dict(status="rescored", **mse_sigma_rescore(rows, o, fit_rule=fit_rule))
+    except Exception as exc:  # a record only: never fails the fit
+        return {"status": "not run", "reason": f"{type(exc).__name__}: {str(exc)[:400]}", "fit_sigma": fit_rule}
+
+
 def fit_kinetic_slice(discharge_file, t, *, mesh, beam_description=None, ida_lite=None, profile_source="ida_lite",
                       profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
@@ -1482,6 +1507,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     R = res.record
     rec.update(free=list(res.free), theta=res.theta, sigma=res.sigma, params=res.params, covariance=res.covariance,
                chi2=res.chi2, fit_record=R, q_axis=R.get("q_axis"))
+    rec["mse_sigma_rescore"] = _mse_sigma_rescore(data, t, tree, R, efit_er)
     gfile = None
     snap = res.equilibrium()
     if snap is not None:

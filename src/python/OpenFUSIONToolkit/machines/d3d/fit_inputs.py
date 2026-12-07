@@ -270,6 +270,107 @@ def _mse_kfile_mse_er(run, t, src, time_tol_s, er_corrected):
                  "text": f"k-file {name}: SGAMMA (sigma), FWTGAM (weights), TGAMMA (EFIT's corrected angle)"}
 
 
+#: The MSE sigmas a fitted state can be rescored with, a record only (:func:`mse_sigma_of`,
+#: :func:`mse_sigma_rescore`): ``"efit_tree"``, the EFIT run's stored ``1 / FWTGAM`` (the default route's MSE sigma),
+#: and ``"kfile"``, ``SGAMMA / FWTGAM`` of the run's k-file at the slice (EFIT's own; the profile-fit route's).
+MSE_SIGMA_SOURCES = ("efit_tree", "kfile")
+
+
+def mse_sigma_of(data, t, sigma_source, *, source=None, kfile_item="kfiles", time_tol_s=1e-6):
+    '''The per-chord MSE sigma of one of :data:`MSE_SIGMA_SOURCES` at the slice ``t`` [s] as a fit uses it (sigma
+    over weight: the uncertainty of the angle a chord is scored with), NaN on a chord without a positive weight and
+    sigma, for a rescore (:func:`mse_sigma_rescore`).  Reads only; nothing of a fit's inputs depends on it.
+
+    ``"efit_tree"``: ``1 / FWTGAM`` of the EFIT run's stored MSE arrays at the stored time ``t`` (weight 1, as
+    :func:`.tables.efit_array_tables` builds the default route's MSE group).  ``"kfile"``: ``SGAMMA / FWTGAM`` (or
+    ``SIGGAM``) of the run's stored k-file at ``t`` in the store ``kfile_item`` (``"kfiles"``, the bit rules'
+    k-files, or ``"kfiles_mse_er"``, the switch-on ones, whose MSE block the profile-fit route scores with).  A
+    ``ValueError`` says what the file does not hold.
+
+    @result ``{"labels": ["mse_000", ...], "sigma": array, "rule", "input"}`` (labels by chord index, as the MSE
+    tables name the chords)
+    '''
+    if sigma_source not in MSE_SIGMA_SOURCES:
+        raise ValueError(f"sigma_source must be one of {MSE_SIGMA_SOURCES}, not {sigma_source!r}")
+    data = sf._as_data(data)
+    src = _efit_source(data, source)
+    run = data["efit"][src]
+    if sigma_source == "efit_tree":
+        node = (run.get("mse") or {}).get("FWTGAM")
+        sil = (run.get("measurements") or {}).get("SILOPT")
+        if not (isinstance(node, dict) and node.get("status") == "fetched"):
+            raise ValueError(f"the discharge file holds no FWTGAM of EFIT run {src!r} (not stored)")
+        if not (isinstance(sil, dict) and sil.get("status") == "fetched"):
+            raise ValueError(f"the discharge file holds no SILOPT of EFIT run {src!r} (the runs' time base)")
+        tb, how = sf.time_base(sil, data)
+        if tb is None:
+            raise ValueError(f"the EFIT run's time base is not usable: {how}")
+        i = _nearest(tb, t, time_tol_s, "EFIT (MTIME)")
+        fw = np.asarray(_row(node, "FWTGAM", tb, i), float).ravel()
+        pos = np.isfinite(fw) & (fw > 0)
+        sig = np.where(pos, 1.0 / np.where(pos, fw, 1.0), np.nan)
+        rule = "1 / FWTGAM of the EFIT run's stored MSE arrays (weight 1): the default route's MSE sigma"
+        inp = f"EFIT run {src}: stored arrays at {tb[i]:.6g} s ({how})"
+    else:
+        from .device import _num, _read_namelist
+        store = {k: n for k, n in (run.get(kfile_item) or {}).items() if isinstance(n, dict)
+                 and n.get("kind") == "node" and n.get("status") == "fetched"}
+        at_t = [k for k, n in store.items() if abs(float(n.get("time_s", np.nan)) - t) <= time_tol_s]
+        if len(at_t) != 1:
+            raise ValueError(f"{'no' if not at_t else 'more than one'} k-file of EFIT run {src!r} at t = {t} s in "
+                             f"/efit/{src}/{kfile_item} (not stored)")
+        name = at_t[0]
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, name)
+            with open(p, "w") as fh:
+                fh.write(str(store[name]["data"]))
+            nl = _read_namelist(p)
+        key = "SGAMMA" if "SGAMMA" in nl else "SIGGAM"
+        if any(k not in nl for k in ("TGAMMA", key, "FWTGAM")):
+            raise ValueError(f"k-file {name}: no MSE block (TGAMMA, {key}, FWTGAM)")
+        n = _num(nl, "TGAMMA").size
+        sg, fw = _num(nl, key, n), _num(nl, "FWTGAM", n)
+        pos = np.isfinite(sg) & (sg > 0) & np.isfinite(fw) & (fw > 0)
+        sig = np.where(pos, sg / np.where(pos, fw, 1.0), np.nan)
+        rule = f"{key} / FWTGAM of the k-file {name} (EFIT's own MSE sigma): the profile-fit route's MSE sigma"
+        inp = f"k-file {name} of /efit/{src}/{kfile_item} (sha256 {store[name].get('sha256')})"
+    return {"labels": [f"mse_{k:03d}" for k in range(sig.size)], "sigma": sig, "rule": rule, "input": inp}
+
+
+def mse_sigma_rescore(rows, other, *, fit_rule):
+    '''The MSE chi^2 of a fitted state rescored with another sigma, a record only: it reads the fit's own MSE rows
+    and changes nothing.
+
+    @param rows The fit's MSE constraint rows (``record["constraints"]["mse_polarisation_angle"]`` of a kinetic fit:
+    ``source`` (chord label), ``measured``, ``measured_error_upper`` (sigma), ``reconstructed``, ``weight``)
+    @param other :func:`mse_sigma_of` of the other sigma; chords are matched by label (the chord index)
+    @param fit_rule What the fit's own sigma is (text)
+    @result ``{"chi2_other", "chi2_fit", "n_chords", "per_chord": [...], "not_scored", ...}``: per chord the label,
+    the fit's sigma (sigma / weight), the other sigma, their ratio and both chi^2; ``chi2_fit`` is the fit's own
+    MSE chi^2 over the same chords; a chord of the fit without a usable other sigma is listed in ``not_scored`` and
+    left out of both sums
+    '''
+    sig_o = dict(zip(other["labels"], np.asarray(other["sigma"], float)))
+    per, miss = [], []
+    for r in rows:
+        lab = str(r["source"])
+        so = sig_o.get(lab, np.nan)
+        if not (np.isfinite(so) and so > 0):
+            miss.append(lab)
+            continue
+        d = float(r["reconstructed"]) - float(r["measured"])
+        sf_ = float(r["measured_error_upper"]) / float(r["weight"])
+        per.append(dict(label=lab, sigma_fit=sf_, sigma_other=float(so), ratio_other_over_fit=float(so) / sf_,
+                        chi2_fit=(d / sf_) ** 2, chi2_other=(d / float(so)) ** 2))
+    return dict(record_only="steers nothing: the fitted state's MSE chi2 recomputed with the other sigma; the fit "
+                            "and its weights are unchanged",
+                fit_sigma=fit_rule, other_sigma=other["rule"], other_input=other["input"],
+                chord_match="by chord index (mse_NNN)", n_chords=len(per),
+                chi2_fit=float(sum(c["chi2_fit"] for c in per)), chi2_other=float(sum(c["chi2_other"] for c in per)),
+                per_chord=per, not_scored=miss)
+
+
 def _e_coil_sigma_kfile(arrays, run, t, time_window, device, ip_kfile, src, time_tol_s):
     '''E-coil uncertainties [A] by EFIT's bit rule ``max(SERROR |I|, VBIT BITEC)`` of :func:`.tables.kfile_tables`
     with the constants of a stored k-file (the one ``ip_sigma="kfile"`` uses) and the measured E-coil currents of the
