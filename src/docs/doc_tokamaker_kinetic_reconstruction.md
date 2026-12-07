@@ -175,7 +175,9 @@ same for every value of `anchor_follow_after`.
 
 **Opt-in items, not validated.** The experimental under-relaxation of the consistency loop (`pass_relaxation`),
 lagged Jacobian columns (`jacobian_steps="lagged"`), the noise retry and stall diagnostics of the fit, a
-finite-element order of 3 or 4 (`ForwardSettings.fe_order`, default 2), and any driven current from a built-in source model. Each is off by default and recorded when on.
+finite-element order of 3 or 4 (`ForwardSettings.fe_order`, default 2), one point count for every profile grid
+(`CurrentModelSettings.profile_points`, default None: each grid its own value), and any driven current from a
+built-in source model. Each is off by default and recorded when on.
 
 **Provisional defaults.** The anchor weight factor 3 (a lower factor fits the magnetics better and converges less
 often), the q-floor level 1, the prior width of the pressure factor and its flag range are proposals still under
@@ -597,19 +599,15 @@ ms = d3d.to_measurement_set(st, mesh_coil_turns=mesh_coils)
 The kinetic fit uses MSE only when its angles are declared E_r-corrected. For angles that are not, the module can
 remove the E_r effect itself, as an explicit step (`mse_er` of `d3d.kinetic_inputs`, or `d3d.er_correct_mse` on the
 tables built with `er_corrected=False`):
-- E_r at the outboard midplane from the radial force balance of the impurity the charge-exchange measurement sees,
-  `E_R = (1 / (Z e n_Z)) dp_Z/dR - omega_phi R B_Z` with the poloidal rotation neglected (stated), from the file's
-  profile fits `ZDENSFIT`, `ITEMPFIT` (taken as the impurity temperature) and `TROTFIT`
-  (`d3d.er_from_profile_fits`; K. H. Burrell, Phys. Plasmas 4, 1499 (1997)), on an equilibrium's midplane map
-  (`psi_N`, major radius and signed `B_Z` against the profile coordinate; `d3d.midplane_map` gives it from a g-file
-  geometry). Or pass your own E_r table.
+- E_r at the outboard midplane as a table `{'psi_n', 'e_r', 'dpsin_dr'}` on psi_N: the IDA-lite file's
+  (`d3d.ida_lite_mse_er`), or your own.
 - At each chord, `E_R = E_r,mid(psi_N) (d psi_N/dR)(chord) / (d psi_N/dR)_mid(psi_N)` (E_r is a flux function times
   `grad psi`), and the field `(B_R, B_phi, B_Z)` of the equilibrium at the chord (`d3d.mse_er_on_chords`; B. W. Rice
   et al., Phys. Rev. Lett. 79, 2694 (1997)). Chords outside the E_r table or the plasma are dropped up to
   `max_dropped` (stated, no default); more are refused.
 - The correction itself is the kinetic package's `diagnostics.mse_er_correction` (above); the corrected table states
   `er_corrected=True`, keeps the uncorrected angles and records `E_R`, the field and the dropped chords. With the
-  equilibrium part of `d3d.kinetic_inputs`, its g-file geometry gives `psi_N(R, Z)`, the field and the midplane map. Without the needed profiles the step refuses;
+  equilibrium part of `d3d.kinetic_inputs`, its g-file geometry gives `psi_N(R, Z)` and the field. Without an E_r table the step refuses;
   uncorrected MSE can still be scored by stating `er_corrected=False`, and the fit then does not fit it.
 
 #### Kinetic: from the file to the inputs of the fit
@@ -622,8 +620,7 @@ ki = d3d.kinetic_inputs(
     'd147131.h5', 2.5,
     measurements=dict(time_window=0.02, flux_storage='absolute', ip_sigma='kfile', e_coil_sigma='kfile', mse=True,
                       er_corrected=False, mesh_coil_turns=mesh_coils),
-    mse_er=dict(max_dropped=1, from_profile_fits=dict(max_gap_s=0.04, coordinate='rho_tor_norm', z_imp=6.0,
-                                                      rotation_sign=1, poloidal_rotation='neglected')),
+    mse_er=dict(max_dropped=1, er=er_table, er_source='<where the E_r comes from>'),   # {'psi_n', 'e_r', 'dpsin_dr'}
     profiles=dict(max_gap_s=0.04, coordinate='rho_tor_norm',      # what the profile fits' coordinate is
                   assemble=dict(zeff_candidates=..., zeff_source=..., zeff_rule=dict(thresholds=...), z_imp=6.0,
                                 ti_coverage=..., n_fast=...)),
@@ -684,8 +681,10 @@ EFIT run (`EFIT02`), the time-window and flux-storage rules, the Ip and E-coil u
 coil-turn conversion, `max_dropped` of the MSE step, the IDA-lite time offset (30 ms) and fit grid (201 points), the
 Z_eff rule and its 21 thresholds, carbon as the impurity, the T_i coverage limit (psi_N 0.5), the beam window (100
 ms), off-power (1e4 W) and on-fraction (0.05), the beam model's settings (`n_beamlets=128`, `smoothing_width=0.05`,
-...), the vertical stability coil pair, the reference radius rule, the FE order and the thread
-count, and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the profile fits. Values
+...), the vertical stability coil pair, the reference radius rule, the FE order (`fe_order`, 2), the profile
+point count (`profile_points`, None: each grid its own value), the grid of the written g-file (`output_grid`, 257 x
+257) and the thread count, and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the
+profile fits. Values
 with no literature source say "set on the DIII-D validation suite". The EFIT run and the beam tree (`NB`) are the only
 tree names published as defaults; every call still takes its tree names as arguments. The IMAS `nbi` description must come from
 you: the public OMAS mapping of the DIII-D beams fills only names, power, energy and species, not the geometry,
@@ -740,6 +739,25 @@ converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`). A
 `on_refusal='record'` it is returned as the status `refused_inputs` with its class, message and stage. Not done yet:
 a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked).
 
+Resolution settings (for convergence studies; the defaults reproduce the validated route bit for bit).
+`profile_points=N` sets every grid that carries a profile to N points together: the solver knots (the P' and FF'
+tables TokaMaker receives; 129 by default), the input profile grid (201), the current model's physics grid (201) and
+flux-surface-average geometry (200 / 201), the current-diffusion cells (N - 1; 100 by default), the anchor g-file
+geometry the beam model uses (100 / 201) and the starting current (129). It does not change the comparison grid of
+the pass-consistency criterion (129 points) or the points of the q check: both are part of what "consistent" means.
+The lower-level form is `CurrentModelSettings(profile_points=N)`; `fit.record['profile_points']` lists the grids set
+and not set. `fe_order` (2, 3 or 4) is the finite-element order of the solve: TokaMaker builds the higher-order
+elements on the same triangle mesh, no other input changes, and a solve at order 3 takes about 1.8 times as long.
+`output_grid` (default 257 x 257; one number or `(nr, nz)`) is the grid of the written `fit.geqdsk`
+(`fit.record['eqdsk']['grid']`); it changes the file only, not the fit, and every other export setting
+(`lcfs_pad`, ...) is TokaMaker's.
+
+MSE sigma, a record. `fit.record['mse_sigma_rescore']` holds the fitted state's MSE chi^2, total and per chord,
+recomputed with the other MSE sigma: on the default route (which scores with the EFIT run's stored `1 / FWTGAM`) with
+`SGAMMA / FWTGAM` of the k-file at the slice, on the profile-fit route (which scores with the switch-on k-file's
+`SGAMMA / FWTGAM`) with the stored `1 / FWTGAM`; chords matched by index. It steers nothing and changes no weight of
+the fit; "not stored" when the file does not hold the other sigma (`d3d.mse_sigma_of`, `d3d.mse_sigma_rescore`).
+
 Current and field directions. Both directions of the plasma current and of the toroidal field are taken. The EFIT
 run's g-file is read with the COCOS label of the measured current direction, 1 for Ip > 0 and 7 for Ip < 0
 (`d3d.GFILE_COCOS_BY_IP_SIGN`; not a default, no override), so its flux, `F` and field components -- the poloidal
@@ -770,7 +788,8 @@ sign. Refused: a run that does not cover the slice (`TransportCodeNotCovered`); 
 known, a radial grid that is not exactly 0..1, a negative pressure or density, the run's Ip or B_T sign against the
 measured one, or the run's psi_N(rho) farther than `transport_psi_rho_max_diff` (0.02) from the anchor g-file's
 (`TransportCodeRefused`). The beam description is optional on this route; when given, the built-in model runs for
-comparison only. `fit.record['fast_ion_source']` states the run (its label and the EFIT run it used), the stored time
+comparison only. `fit.record['fast_ion_source']` states the run (its label, the EFIT run it used and its run date
+at the stored time), the stored time
 and offset, the points and units, the sign conversion, the coordinate check, the power balance and the comparison;
 the `transport_*` keys of `d3d.KINETIC_DEFAULTS` are refused without `fast_ion_source='transport_code'`.
 The run computed its fast ions from its own n_e, T_e, T_i and Z_eff, which need not be the fit's.
@@ -804,8 +823,8 @@ limit as on the default route) takes the input points of the profile-fit tree's 
 fetched with the fits; `d3d.profile_fit_points_at`) from the stored time(s) the fit at the slice is taken from: their
 position is the fit's own normalized toroidal rho, mapped to psi_N by the anchor g-file; points beyond rho 1 are
 outside the plasma and are not used. `fit.record['ti_coverage_points']` records the rows, the counts and the mapping.
-With an IDA-lite file (`ida_lite=`) the MSE E_r correction and the T_i coverage points come
-from it, as on the default route.
+An IDA-lite file given with the profile fits is refused (`KineticOverrideRefused`): nothing of this route comes from
+it; use the default route for the IDA-lite profiles and E_r.
 `fit.record['kinetics']['sources_of']` states the source of the profiles, the MSE E_r, Z_eff, the T_i coverage points
 and the midplane radius. Known differences from the IDA-lite route on the DIII-D validation suite: the pedestal sits
 0.03-0.04 further in in psi_N, q95 is about 0.2 lower, and slices whose edge Z_eff from the carbon-density fit exceeds
@@ -817,8 +836,9 @@ and the midplane radius. Known differences from the IDA-lite route on the DIII-D
 | `TreeNotFound: tree ... cannot be opened for discharge ...` | a named tree does not exist for the discharge: check the tree name and the discharge number |
 | `KfileGenerationError: ... Invalid line in namelist` | the stored snap namelist holds a line this EFIT build rejects: pass `kfiles=[...]`, or fetch with `generate_kfile=False` and state `ip_sigma` / `e_coil_sigma` in the fit |
 | `KineticInputMissing: ... holds no k-file of <tree>` | fetch it with `fetch_kinetic`, or state the uncertainties in A |
-| `mse_from_kfile=True: no k-file of EFIT run ... with EFIT's MSE E_r switch on` | profile fits without an IDA-lite file: fetch with `fetch_kinetic(..., profile_tree=...)`, which generates it |
-| `KineticInputMissing: ... takes the input points of the ion-temperature fit` | profile fits without an IDA-lite file: fetch with `fetch_kinetic(..., profile_tree=...)`, which stores them |
+| `mse_from_kfile=True: no k-file of EFIT run ... with EFIT's MSE E_r switch on` | profile fits: fetch with `fetch_kinetic(..., profile_tree=...)`, which generates it |
+| `KineticInputMissing: ... takes the input points of the ion-temperature fit` | profile fits: fetch with `fetch_kinetic(..., profile_tree=...)`, which stores them |
+| `KineticOverrideRefused: ida_lite: an IDA-lite file is not taken with profile_source='profile_fits'` | drop `ida_lite=`, or use the default route |
 | `KineticInputMissing: ... no finite input point of ITEMPFIT` | the T_i fit has no input point at the slice: T_i is not measured there |
 | `KineticOverrideRefused: unknown override(s)` | name a key of `d3d.KINETIC_DEFAULTS` |
 | `KineticInputMissing: ... no transport-code run` / `... lacks [...]` | fetch it with `fetch_kinetic(..., transport_tree=...)` |
