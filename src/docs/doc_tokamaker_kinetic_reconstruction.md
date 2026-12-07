@@ -691,16 +691,17 @@ solve (`export_fe_order`, 3) and the thread count,
 and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the
 profile fits. Values
 with no literature source say "set on the DIII-D validation suite". The EFIT run and the beam tree (`NB`) are the only
-tree names published as defaults; every call still takes its tree names as arguments. The IMAS `nbi` description must come from
-you: the public OMAS mapping of the DIII-D beams fills only names, power, energy and species, not the geometry,
-fractions or optics these readers take from the description.
+tree names published as defaults; every call still takes its tree names as arguments. The IMAS `nbi` description is
+not part of the public fetch of the nodes: the public OMAS mapping of the DIII-D beams fills only names, power, energy
+and species, not the geometry, fractions or optics these readers take from the description. `fetch_kinetic` makes it
+on the login host with OMFIT, or you make it yourself (see "Beam description" below).
 
 #### The validated route in two calls: `fetch_kinetic`, then `fit_kinetic_slice`
 `d3d.fetch_kinetic` fetches everything the route takes from the facility into the discharge file, and
 `d3d.fit_kinetic_slice` takes the file and one time to the fit, with `d3d.KINETIC_DEFAULTS` as the stated defaults.
 You supply four inputs that have no default: the mesh of the fit (one that resolves the pedestal), the mesh of the
 export solve (or `export_mesh=False`, see "Export solve" below), the discharge's IDA-lite profile file and the IMAS
-`nbi` description of its beam lines.
+`nbi` description of its beam lines (made by `fetch_kinetic` into the case, or yours; see "Beam description" below).
 ```python
 from OpenFUSIONToolkit.machines import d3d
 
@@ -708,9 +709,10 @@ conn = d3d.Connection(host='<alias>', server='<data server>', scratch_dir='/scra
                       control_path='~/.ssh/cm-<user>@<login host>:22',
                       setup=[['module', 'load', '<module with MDSplus>']])
 case = d3d.kinetic_case('cases', 147131)                 # cases/147131/discharge.h5, cases/147131/t<ms>/
-d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas package directory>')
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas package directory>',
+                  omfit_command=['python', '-u', '<OMFIT source>/omfit/omfit.py'])   # also makes the beam description
 fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<pedestal-resolving mesh>.h5', export_mesh='<export mesh>.h5',
-                            ida_lite='<IDA-lite file>', beam_description='<nbi description>.h5',
+                            ida_lite='<IDA-lite file>',      # the beam description: the case's beam_description.h5
                             beam_window_s=0.1, zeff_thresholds={'coverage_min_points': 8})   # any default by name
 print(fit.status, fit.record['chi2'], fit.gfile)
 ```
@@ -727,7 +729,9 @@ connection's scratch directory, removed after the copy. With `profile_tree` a se
 same way with EFIT's own correction on (`mse_usecer=1`, `mse_certree` an option) and stored apart
 (`/efit/<tree>/kfiles_mse_er`); a k-file of one kind never counts as the other. EFIT's environment on the login host is an option with the
 facility's documented values as defaults (`efit_setup`, `efit_executable`, `efit_grid`).
-`dry_run=True` lists every command, the tree check and the generation's included.
+Then it makes the beam description on the login host (on by default, `make_beam_description=False` switches it off;
+see "Beam description" below).
+`dry_run=True` lists every command, the tree check, the generation's and the beam description's included.
 
 `fit_kinetic_slice` composes the readers above: the measurements over 2 x `TAVEM`, flux storage from `PSIREF`, the Ip
 and E-coil uncertainties by the k-file bit rule, MSE corrected with the IDA-lite E_r, the EFIT run's g-file as anchor
@@ -908,7 +912,10 @@ and the midplane radius. Known differences from the IDA-lite route on the DIII-D
 
 | Refusal | What to supply |
 |---------|----------------|
-| `KineticInputMissing: mesh / ida_lite / beam_description ... (required, no default)` | the file (for `ida_lite`, or name the profile fits with `profile_source='profile_fits'`) |
+| `KineticInputMissing: mesh / ida_lite / beam_description ... (required, no default)` | the file (for `ida_lite`, or name the profile fits with `profile_source='profile_fits'`; for `beam_description`, or make it with `fetch_kinetic` into the case) |
+| `KineticInputMissing: the beam description is to be made ...: pass omfit_command=[...]` | the OMFIT launcher on the login host, or `make_beam_description=False` and a description of your own |
+| `KineticInputMissing: a beam description ... the discharge file does not record it` | move that file away (the fetch then makes one), or pass `make_beam_description=False` and give it to the fit |
+| `BeamDescriptionError` | the OMFIT run failed or timed out: the message ends with the end of OMFIT's log; the run's directory is kept on the login host |
 | `TreeNotFound: tree ... cannot be opened for discharge ...` | a named tree does not exist for the discharge: check the tree name and the discharge number |
 | `KfileGenerationError: ... Invalid line in namelist` | the stored snap namelist holds a line this EFIT build rejects: pass `kfiles=[...]`, or fetch with `generate_kfile=False` and state `ip_sigma` / `e_coil_sigma` in the fit |
 | `KineticInputMissing: ... holds no k-file of <tree>` | fetch it with `fetch_kinetic`, or state the uncertainties in A |
@@ -922,6 +929,64 @@ and the midplane radius. Known differences from the IDA-lite route on the DIII-D
 | `TransportCodeRefused: ... orientation mismatch` / `... coordinate mismatch` | the run does not match the discharge's directions or the anchor's flux-surface map: use the built-in model |
 | `AnchorDirectionRefused` | the EFIT run's g-file of the slice has a `CURRENT` or `BCENTR` of the other sign than the measured plasma current or `F0`: check that the g-file and the measurements are of the same discharge and run |
 | `SolverOutputBuffered` | set `GFORTRAN_UNBUFFERED_PRECONNECTED=y` before Python starts |
+
+#### Beam description
+The built-in fast-ion model takes the geometry, energy, current fractions and optics of each beam line from an IMAS
+`nbi` description of the discharge (HDF5 in the OMAS layout); only the injected power comes from the discharge file's
+beam nodes. The public fetch of the nodes does not provide it.
+
+Made by the fetch. `fetch_kinetic` makes it on the login host with OMFIT, the way the facility's own beam-input
+script does: the OMFIT `RABBIT` module, its `DIII-D_BEAMS` beam data mapped to OMAS (`nubeam_to_omas`) and saved.
+The module ships the small OMFIT script that does this (`d3d.OMFIT_BEAM_SCRIPT`); the fetch writes it into a new
+directory of its own under the scratch directory, runs it there once, copies the description back and removes the
+directory. The run is direct (not through the facility's batch scheduler, as the k-file generation): about two
+minutes on one core of the login host. It lands beside the discharge file as `beam_description.h5`
+(`d3d.beam_description_path(file)`, in a case `case.beam_description`), and the discharge file records it (item
+`beam_description`: file name, SHA-256, time range of `nbi/time`, trim window and the request; `describe_shot_file`
+lists it and `time_coverage` reports whether a slice time lies in its time range).
+```python
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas package directory>',
+                  omfit_command=['python', '-u', '<OMFIT source>/omfit/omfit.py'],
+                  omfit_pythonpath=['<OMAS checkout>'])        # only when your OMFIT needs one in front
+print(case.beam_description)                                   # cases/147131/beam_description.h5
+```
+
+| Argument of `fetch_kinetic` | Default | What it is |
+|-----------------------------|---------|------------|
+| `make_beam_description` | `True` | make it when it is not beside the discharge file or does not cover `times`; `False`: nothing about it is done |
+| `omfit_command` | none (required to make it) | the OMFIT launcher on the login host as a list of words; the script name and its arguments follow it |
+| `omfit_setup` | `[['module', 'purge'], ['module', 'load', 'omfit']]` | commands that prepare OMFIT (`d3d.OMFIT_SETUP_DEFAULT`) |
+| `omfit_pythonpath` | none | absolute directories put in front of `PYTHONPATH` |
+| `beam_trim_tmax` | from `times` | end of the trim window [s] |
+| `remake_beam_description` | `True` | make it again when the recorded one does not cover a requested time |
+| `beam_scratch_dir` | the connection's | absolute directory on the login host for the run |
+| `beam_timeout_s` | 900 | timeout of the OMFIT run [s] |
+
+Trim window. The beam module trims the beam waveforms to a time window whose default ends at 6.0 s, so a slice
+after that has no beam power in the description and is refused (`d3d.BeamSplitOutsideWindow`). The fetch sets the
+window from 0 to the latest time in `times` plus 0.5 s, never ending before 6.0 s (`d3d.beam_trim_window`), or to
+`beam_trim_tmax`; the window used is recorded. A recorded description that covers every requested time is not made
+again; one that does not is made again with a covering window (with `remake_beam_description=False` it is reported
+as not covering and kept). A file at that path which the discharge file does not record (made by hand, for another
+discharge, or changed since) is refused, never used or replaced by the fetch. A run that fails or times out raises
+`d3d.BeamDescriptionError` with the end of OMFIT's log, after recording the failure; nothing is retried, nothing
+partial is written (a description already there is kept), and the run's directory is kept on the login host for
+inspection.
+
+In the fit. `fit_kinetic_slice(case, t, ...)` without `beam_description=` takes the case's `beam_description.h5`
+and records its path and SHA-256, with `from_case` and whether the discharge file records that file
+(`fit.record['beam_description']['recorded_by_fetch']`). A path passed as `beam_description=` always wins; without
+a case nothing changes (the path is required). With `fast_ion_source='transport_code'` the case's file is not taken
+unless passed.
+
+By hand. Without the fetch, make it on a host with OMFIT and the facility's data: load OMFIT's `RABBIT` module,
+set the experiment's shot and device (`DIII-D`), set the `DIII-D_BEAMS` physics settings `trim_tmin` and `trim_tmax`
+(the module trims to `trim_tmin = 0` .. `trim_tmax = 6.0` s by default: extend `trim_tmax` past your latest slice),
+run the `DIII-D_BEAMS` script `nubeam_to_omas` on an empty ODS and save it (`ods.save('<dir>/nbi_ods_<shot>.h5')`).
+The facility's RABBIT beam-input script does the same and also writes a `beams_<shot>.dat` (not used here). The
+module's own script is `d3d.OMFIT_BEAM_SCRIPT`, run as
+`<OMFIT launcher> <script>.py shot=<shot> "output_path='<absolute dir>'" trim_tmin=0.0 trim_tmax=<s>`. Pass the file
+as `beam_description=` (keep `make_beam_description=False` in the fetch if you put it beside the discharge file).
 
 ### Optional checks
 Checks return a report and steer nothing; no fetch or fit needs them. `d3d.time_coverage(file, t)` says whether each
