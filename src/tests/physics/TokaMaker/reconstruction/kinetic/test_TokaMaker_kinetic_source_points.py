@@ -97,7 +97,7 @@ def test_end_yields_to_a_file_point_next_to_it(end):
                                    zeff_source="vb", z_imp=6.0, coordinate="psi_n", n_fast="none",
                                    ti_coverage=TI_COV, source_points=fx)
     at = k.profiles_at(psi_n=np.array([0.0, 1.0]))["ne"]
-    assert at[0] == ne[0] and at[1] == ne[-1]
+    assert at[0] == ne[0] and abs(at[1] / ne[-1] - 1.0) < 1e-14     # the last node through PCHIP's last interval
 
 
 def test_file_starting_at_zero_gives_the_same_grid():
