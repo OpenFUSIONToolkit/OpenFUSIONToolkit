@@ -349,6 +349,7 @@ typedef struct {
 	OFT_SLUD_SOLVEstruct_t SOLVEstruct;
 	SuperMatrix A;
 	bool A_set;
+	bool row_perm; /* Row permutation used in the last factorization */
 } factors_dist_loc_t;
 
 static void oft_superlu_dist_loc_free(factors_dist_loc_t *LUfactors, gridinfo_t *grid)
@@ -383,7 +384,7 @@ oft_superlu_dist_pdgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t 
  *	  = 1, performs LU decomposition (new sparsity pattern)
  *	  = 2, performs triangular solve
  *	  = 3, performs LU decomposition for a new matrix with the same sparsity pattern
- *	       (orderings are recomputed, see below)
+ *	       (orderings are recomputed unless row permutation is disabled, see below)
  *	  = 4, frees all the storage in the end
  *
  * n	(input) int, global order of the matrix A
@@ -451,15 +452,19 @@ oft_superlu_dist_pdgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t 
 			OFT_SLUD_ScalePermstructInit(n, n, &LUfactors->ScalePermstruct);
 			OFT_SLUD_LUstructInit(n, &LUfactors->LUstruct);
 			*f_factors = LUfactors;
-		} else { /* Same pattern: reuse solver structures, but not orderings */
+		} else { /* Same pattern: reuse solver structures */
 			OFT_SLUD_Destroy_LU(LUfactors->n, grid, &LUfactors->LUstruct);
-			/* Fact = SamePattern (reuse of perm_c and etree) gives incorrect factors
+			/* Fact = SamePattern (reuse of perm_c) gives incorrect factors
 			   when MC64 selects a different row permutation for the new values
 			   (observed with SuperLU-DIST 8.2.1 and 9.2.1), so recompute all
-			   orderings. pdgssvx() re-initializes the solve structures. */
-			LUfactors->options.Fact = DOFACT;
+			   orderings when row permutation is used. Without row permutation
+			   perm_r is always the identity, so the column ordering from the last
+			   factorization (also without row permutation) is reused. pdgssvx()
+			   re-initializes the solve structures in both cases. */
+			LUfactors->options.Fact = ( row_perm || LUfactors->row_perm ) ? DOFACT : SamePattern;
 		}
 		LUfactors->options.RowPerm = row_perm ? OFT_SLUD_ROWPERM_MC64 : NOROWPERM;
+		LUfactors->row_perm = row_perm;
 
 		/* Create local matrix from copies of the input arrays */
 		if ( LUfactors->A_set ) Destroy_CompRowLoc_Matrix_dist(&LUfactors->A);

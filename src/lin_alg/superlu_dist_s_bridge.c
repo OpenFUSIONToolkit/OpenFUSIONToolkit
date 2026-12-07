@@ -152,6 +152,7 @@ typedef struct {
     sSOLVEstruct_t SOLVEstruct;
     SuperMatrix A;
     bool A_set;
+    bool row_perm; /* Row permutation used in the last factorization */
 } factors_dist_loc_s_t;
 
 static void oft_superlu_dist_loc_s_free(factors_dist_loc_s_t *LUfactors, gridinfo_t *grid)
@@ -212,9 +213,11 @@ oft_superlu_dist_psgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t 
             *f_factors = LUfactors;
         } else {
             sDestroy_LU(LUfactors->n, grid, &LUfactors->LUstruct);
-            LUfactors->options.Fact = DOFACT;
+            /* Reuse column ordering only without row permutation (see oft_superlu_dist_pdgssvx_c) */
+            LUfactors->options.Fact = ( row_perm || LUfactors->row_perm ) ? DOFACT : SamePattern;
         }
         LUfactors->options.RowPerm = row_perm ? OFT_SLUD_ROWPERM_MC64 : NOROWPERM;
+        LUfactors->row_perm = row_perm;
 
         if ( LUfactors->A_set ) Destroy_CompRowLoc_Matrix_dist(&LUfactors->A);
         a_vals = floatMalloc_dist(nnz_loc);

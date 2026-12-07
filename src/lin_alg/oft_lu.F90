@@ -194,7 +194,8 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_lusolver
   !! matrix's sparsity pattern are detected automatically and trigger a full factorization.
   LOGICAL :: distributed = .FALSE.
   !> Permute rows to place large entries on the diagonal before factorization ("superd" [MC64],
-  !! "strumpack" [MC64 matching], "mkl" [weighted matching, `iparm(13)`], and "mumps" [`ICNTL(6)`] only).
+  !! "strumpack" [MC64 matching and scaling], "mkl" [weighted matching and scaling, `iparm(11)` and `iparm(13)`],
+  !! and "mumps" [`ICNTL(6)`] only).
   !! Disabling the row permutation is often advantageous when the solver is used as a preconditioner.
   LOGICAL(kind=c_bool) :: row_perm = .TRUE.
   INTEGER(i4) :: nrhs = 1 !< Number of right hand sides
@@ -760,7 +761,11 @@ IF(.NOT.self%initialized)THEN
       ALLOCATE(self%pardiso_struct%perm(A_native%nr))
       self%pardiso_struct%iparm(1)=1
       self%pardiso_struct%iparm(27)=1
-      IF(.NOT.self%row_perm)self%pardiso_struct%iparm(13)=0 ! Disable weighted matching (row permutation)
+      IF(.NOT.self%row_perm)THEN
+        !---Disable weighted matching (row permutation) and the scaling computed with it
+        self%pardiso_struct%iparm(11)=0
+        self%pardiso_struct%iparm(13)=0
+      END IF
       CALL pardiso_set_graph(self%pardiso_struct,A_native)
 #else
       CALL oft_abort('OFT not compiled with MKL-PARDISO','lusolver_apply',__FILE__)
