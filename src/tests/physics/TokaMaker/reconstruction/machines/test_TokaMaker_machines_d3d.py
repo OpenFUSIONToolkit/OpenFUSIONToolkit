@@ -933,6 +933,19 @@ def test_transport_code_route():
     assert rec["driven_current"] == "NBI:J_NBCD x IPSIGN, taken as <J_phi R0/R>"
     assert np.allclose(rec["n_fast"]["values"], 2e18 * (1 - rho ** 2) * 1.1) and rec["n_fast_point"] == "NBI:ENBEAM"
     assert rec["run"] == {"TREE": "TC02", "EFITID": "EFIT02", "RUN_DATE": "01-Jan-2000", "TREE_VERSION": "1.0"}
+    assert rec["run_date_rule"] == "the node as stored (one value)"
+    # RUN_DATE with one value per time of the run (as stored: the text of a list, on the run's TIME): the value at
+    # the stored time only; a list without a time dimension is not matched
+    k = ("TC", "\\TC::TOP:RUN_DATE")
+    dates = [f"Mon Jan  1 00:00:{s:02d} 2000  " for s in range(3)]
+    per_time = {**pulled, k: {"data": str(dates), "units": "", "dim0": np.array([2480.0, 2500.0, 2520.0]),
+                              "dim0_units": "ms"}}
+    _, r = d3d.transport_code_sources(per_time, "TC", 2.51, rho=rho, **TC_OPTS)
+    assert r["run"]["RUN_DATE"] == "Mon Jan  1 00:00:01 2000" and r["run_date_rule"].startswith("the value at the "
+                                                                                                 "stored time 2.5 s")
+    _, r = d3d.transport_code_sources({**pulled, k: {"data": np.array(dates), "units": ""}}, "TC", 2.51, rho=rho,
+                                      **TC_OPTS)
+    assert r["run"]["RUN_DATE"] is None and r["run_date_rule"].startswith("not determined: 3 values")
     assert rec["recorded"]["NBI:PNB_INJ"] == 2.9e6 and rec["recorded_missing"] == []
     assert rec["ec_current_not_taken"] == {"I_EC_A": 0.0, "nonzero": False, "taken": False}
     assert rec["coordinate_check"]["max_abs_diff"] == pytest.approx(0.0, abs=1e-12)

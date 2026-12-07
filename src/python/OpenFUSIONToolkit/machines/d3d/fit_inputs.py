@@ -8,6 +8,7 @@ r'''! From the discharge file to fit inputs: the tables of one slice with the gr
 the kinetic fit's measurement set (:func:`to_measurement_set`) or to the solver's reconstruction constraints
 (:func:`to_constraints`); a stored transport-code run to current-model sources (:func:`transport_code_sources`)
 '''
+import ast
 import os
 import re
 
@@ -1551,6 +1552,42 @@ def _sign_of(v, name):
     return s
 
 
+def _tc_run_date(rec, stored_time_s):
+    '''``(RUN_DATE, rule)`` of a transport-code run for its stored time ``stored_time_s`` [s]: the node as stored
+    when it holds one value; when it holds one value per time (a list of strings, stored as such or as the text of a
+    list), the value at the stored time on the node's own time dimension (``dim0`` with a time unit, matched within
+    1e-9 s), surrounding blanks removed; None with the reason when the node is absent or the time cannot be
+    matched.  A record only.'''
+    if rec is None or "error" in rec or "data" not in rec:
+        return None, "not stored"
+    v = np.asarray(rec["data"]).tolist()
+    if isinstance(v, bytes):
+        v = v.decode()
+    if not isinstance(v, list):
+        text = str(v)
+        lit = None
+        if text.lstrip().startswith("["):
+            try:
+                lit = ast.literal_eval(text)
+            except (ValueError, SyntaxError):
+                lit = None
+        if not (isinstance(lit, list) and all(isinstance(x, str) for x in lit)):
+            return text, "the node as stored (one value)"
+        v = lit
+    vals = [x.decode() if isinstance(x, bytes) else str(x) for x in v]
+    if len(vals) == 1:
+        return vals[0].strip(), "the node's one value"
+    unit = str(rec.get("dim0_units", "")).strip().lower()
+    dim = None if "dim0" not in rec else np.atleast_1d(np.asarray(rec["dim0"], float))
+    if dim is None or unit not in TIME_UNITS or dim.size != len(vals):
+        return None, (f"not determined: {len(vals)} values and no time dimension of the same length with a time "
+                      "unit")
+    j = np.flatnonzero(np.abs(dim * TIME_UNITS[unit] - stored_time_s) <= 1e-9)
+    if j.size != 1:
+        return None, f"not determined: the stored time {stored_time_s:g} s is not one of the node's {len(vals)} times"
+    return vals[j[0]].strip(), f"the value at the stored time {stored_time_s:g} s (the node's time dimension)"
+
+
 def transport_code_sources(pulled, tree, t, *, rho, max_offset_s, driven_current, ip_sign, bt_sign, psi_n_of_rho,
                            max_psi_n_diff):
     '''``kinetic.current_model.SourceProfiles`` and the fast-ion density from a stored transport-code run
@@ -1646,8 +1683,9 @@ def transport_code_sources(pulled, tree, t, *, rho, max_offset_s, driven_current
     for n in _TC_RUN_TEXT:
         r = _tc_node(pulled, tree, n, run=True)
         run[n] = None if r is None or "error" in r or "data" not in r else str(np.asarray(r["data"]).tolist())
+    run["RUN_DATE"], run_date_rule = _tc_run_date(_tc_node(pulled, tree, "RUN_DATE", run=True), trec["stored_time_s"])
     units = {p: str((_tc_node(pulled, tree, p) or {}).get("units", "")) for p in prof + ("EQU:RMAJ0",)}
-    rec = dict(tree=tree, time=trec, rho=rrec, run=run, units=units,
+    rec = dict(tree=tree, time=trec, rho=rrec, run=run, run_date_rule=run_date_rule, units=units,
                points={"p_fast": "EQU:PRESS_BEAM", "n_fast": "NBI:ENBEAM", "driven_current": driven_current,
                        "r0": "EQU:RMAJ0", "coordinate_check": "EQU:POL_FLUX"},
                driven_current=f"{driven_current} x IPSIGN, taken as <J_phi R0/R>", n_fast_point="NBI:ENBEAM",

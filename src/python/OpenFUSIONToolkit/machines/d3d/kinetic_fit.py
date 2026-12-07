@@ -1003,7 +1003,8 @@ def _transport_route(data, t, K, ms, geo, G, x, fits, psi_tab, rho_tab, efit_tre
             deposited_rule="beam power x sum over components of power fraction x (1 - shine-through)")
     rec = dict(requested="transport_code", used="transport_code", tree=ct, run_label=run.get("TREE"),
                efitid=efitid, efitid_matches_efit_tree=(None if efitid is None else efitid == efit_tree),
-               efit_tree=efit_tree, run_date=run.get("RUN_DATE"), tree_version=run.get("TREE_VERSION"),
+               efit_tree=efit_tree, run_date=run.get("RUN_DATE"), run_date_rule=trec["run_date_rule"],
+               tree_version=run.get("TREE_VERSION"),
                stored_time_s=tm["stored_time_s"], offset_s=tm["offset_s"], time=tm, points=trec["points"],
                units=trec["units"], driven_current=trec["driven_current"], n_fast=trec["n_fast_point"],
                signs=trec["signs"], rho=trec["rho"], r0_m=trec["r0_m"], coordinate_check=trec["coordinate_check"],

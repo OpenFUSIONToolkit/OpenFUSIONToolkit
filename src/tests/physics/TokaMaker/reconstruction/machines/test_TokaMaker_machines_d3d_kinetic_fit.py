@@ -1236,6 +1236,7 @@ def test_transport_code_fast_ions_only_when_named(tmp_path, device, ip_sign, bt_
     assert f["stored_time_s"] == pytest.approx(2.50) and f["offset_s"] == pytest.approx(-0.01) and f["time"]["tie"]
     assert f["driven_current"] == "NBI:J_NBCD x IPSIGN, taken as <J_phi R0/R>" and f["n_fast"] == "NBI:ENBEAM"
     assert f["efitid"] == "EFIT02" and f["efitid_matches_efit_tree"] is False and f["efit_tree"] == TREE
+    assert isinstance(f["run_date"], str) and f["run_date_rule"]
     assert f["signs"]["run_ipsign"] == ip_sign and f["signs"]["run_btsign"] == bt_sign
     assert r["anchor"]["cocos"] == (1 if ip_sign > 0 else 7)
     assert f["coordinate_check"]["max_abs_diff"] <= 0.02 and f["power_balance"]["PFLOSS_W"] == 4.0e5
