@@ -98,6 +98,12 @@ the points happen to carry.  The map used is named in ``record["zeff_rule"]["rad
 The result evaluates on any equilibrium through :meth:`KineticInputs.profiles_at` with that
 equilibrium's ``(psi_N, rho)`` pair; the current model calls it on every pass.
 
+Source points (``source_points``, optional): the producer's own points on ``x``'s coordinate (e.g. the points of
+the file the profiles were read from), kept on the result.  The current model merges those with psi_N in its
+window into its physics grid and its solver knots (:mod:`.current_model`, "Source points").  None (default): the
+grids of the model's rules alone.  Refused with ``placement="minor_radius"`` (the points would need the placement's
+map); recorded in ``record["source_points"]``.
+
 @authors Daniel Burgess
 @date November 2026
 @ingroup doxy_oft_python
@@ -365,6 +371,8 @@ class KineticInputs:
     #: ``used`` (``"minor_radius"`` or ``"psi_n"``), ``producer`` (:class:`.placement.ProducerMap` or None),
     #: ``near_axis`` and ``fallback`` (None or a dict with ``stage`` and ``reason``).  None: psi_N kept, not requested.
     placement: Optional[Dict[str, Any]] = None
+    #: The producer's own points on ``coordinate`` (module docstring, "Source points"); None: not given.
+    source_points: Optional[np.ndarray] = None
 
     def placed_by_minor_radius(self):
         """True when these inputs are placed by normalized minor radius (evaluation needs ``x_map``)."""
@@ -460,7 +468,7 @@ class KineticInputs:
 def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_imp, coordinate,
                             n_fast=None, n_fast_source=None, provenance=None, ni_reference=None, source="",
                             disagreement_range=(0.0, 0.9), zeff_rule=None, midplane_radius=None, ti_coverage=None,
-                            placement="psi_n"):
+                            placement="psi_n", source_points=None):
     """Build :class:`KineticInputs` (module docstring).
 
     Parameters
@@ -517,12 +525,19 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
         and ``assumption_detail``): used only when the slice is not covered.  A slice that
         is not covered, with no assumption named, raises :class:`TiCoverageRefused`.  Recorded in
         ``record["ti_coverage"]``.
+    source_points : array, optional
+        The producer's own points on ``coordinate`` (module docstring, "Source points"): finite, inside ``x``'s
+        range; kept on the result (sorted, duplicates removed) and recorded in ``record["source_points"]``.  Refused
+        with ``placement="minor_radius"``.
     """
     if coordinate not in COORDINATES:
         raise ValueError(f"coordinate is required and must be one of {COORDINATES} (got {coordinate!r}): the "
                          "coordinate of x as the producer gave it; there is no default")
     if placement not in PLACEMENTS:
         raise ValueError(f"placement must be one of {PLACEMENTS} (got {placement!r})")
+    if placement == "minor_radius" and source_points is not None:
+        raise ValueError("source_points with placement='minor_radius': not supported (the points would need the "
+                         "placement's map); give one or the other")
     if placement == "minor_radius" and coordinate != "psi_n":
         raise ValueError("placement='minor_radius' is for profiles on psi_N (coordinate='psi_n'); profiles on "
                          "rho_tor,norm are placed by the fit's own rho_tor,norm")
@@ -695,9 +710,18 @@ def assemble_kinetic_inputs(x, ne, te, ti, *, zeff_candidates, zeff_source, z_im
     pstate = None
     if placement == "minor_radius":
         pstate = _assembly_placement(mid, rec, unusable)
+    spts = None
+    if source_points is not None:
+        spts = np.unique(np.asarray(source_points, dtype=float))
+        if spts.ndim != 1 or not np.all(np.isfinite(spts)) or (spts.size and (spts[0] < x[0] or spts[-1] > x[-1])):
+            raise ValueError(f"source_points must be finite points of {coordinate} inside x's range "
+                             f"[{x[0]:g}, {x[-1]:g}]")
+        rec["source_points"] = dict(n=int(spts.size), on_x=int(np.count_nonzero(np.isin(spts, x))),
+                                    coordinate=coordinate, use="merged by the current model into its physics grid and "
+                                    "solver knots where psi_N is in its window (current_model, 'Source points')")
     return KineticInputs(coordinate=coordinate, x=x, ne=out["ne"], te=out["te"], ti=out["ti"], zeff=zeff, ni=ni,
                          nimp=nimp, n_fast=nf, z_imp=z, provenance=prov, record=rec, source=source,
-                         midplane_radius=mid, placement=pstate)
+                         midplane_radius=mid, placement=pstate, source_points=spts)
 
 
 #: Record text of the psi_N-kept route.

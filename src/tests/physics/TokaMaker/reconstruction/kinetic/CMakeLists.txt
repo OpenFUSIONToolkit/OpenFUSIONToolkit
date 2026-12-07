@@ -73,3 +73,4 @@ configure_file( test_TokaMaker_kinetic_filament_magnetics.py ${CMAKE_CURRENT_BIN
 # Public DIII-D-like mesh and geometry of the TokaMaker examples, used by the fit fixtures
 configure_file( ${CMAKE_SOURCE_DIR}/examples/TokaMaker/DIIID/DIIID_mesh.h5 ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( ${CMAKE_SOURCE_DIR}/examples/TokaMaker/DIIID/DIIID_geom.json ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_source_points.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )

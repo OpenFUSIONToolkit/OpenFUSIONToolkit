@@ -843,6 +843,8 @@ def _check_grid_settings(K, overrides):
     if K["profile_resample"] not in pr.PROFILE_RESAMPLE_METHODS:
         raise KineticOverrideRefused(f"profile_resample must be one of {pr.PROFILE_RESAMPLE_METHODS}, not "
                                      f"{K['profile_resample']!r}")
+    if not isinstance(K["file_points_in_grids"], (bool, np.bool_)):
+        raise KineticOverrideRefused(f"file_points_in_grids must be True or False, not {K['file_points_in_grids']!r}")
 
 
 def _profile_points_record(n):
@@ -856,6 +858,30 @@ def _profile_points_record(n):
                         "current_model.q_check": "the q-consistency check's points (part of the criterion)",
                         "current_model.n_layer, knot_settings.n_layer_knots": "the outer layer's own rule",
                         "output_grid": "the written g-file's grid (an output setting)"}}
+
+
+def _file_points_grid(x, fgrid, on, coordinate):
+    '''The input profile grid with the file's own points (``file_points_in_grids``): ``(grid, source_points, record)``.
+    On: the uniform grid ``x`` merged with every finite file point in [0, 1] (``coordinates.merge_points`` with the
+    knot rule's ``min_gap``: a uniform point that close to a file point is the one removed, the ends 0 and 1 stay,
+    no file point is dropped); the file points are also the kinetic inputs' source points (merged by the current
+    model into its physics grid and solver knots in its psi_N window).  Off: ``x`` as given, no source points.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic.coordinates import KnotSettings, merge_points
+    rec = dict(on=bool(on), coordinate=coordinate, uniform_points=int(x.size))
+    if not on:
+        rec.update(grid_points=int(x.size), rule="the uniform grid alone (file_points_in_grids = False)")
+        return x, None, rec
+    fp = fgrid[np.isfinite(fgrid) & (fgrid >= 0.0) & (fgrid <= 1.0)]
+    grid, mrec = merge_points(x, fp, KnotSettings.min_gap)
+    rec.update(grid_points=int(grid.size), file_points_merged=mrec["n_points"],
+               uniform_points_removed=mrec["n_base_removed"], min_gap=mrec["min_gap"],
+               min_spacing=mrec["min_spacing"],
+               rule="the uniform grid merged with every file point in [0, 1], each with the file's own value; a "
+                    "uniform point closer than min_gap to a file point removed (the ends 0 and 1 kept); the file "
+                    "points with psi_N in the current model's window (0.9 to its domain edge by default) are also "
+                    "merged into its physics grid and solver knots (assembly records knots.source_points and "
+                    "physics_grid)")
+    return grid, fp, rec
 
 
 def _mesh_resolution_check(mesh, anchor_boundary):
@@ -1366,6 +1392,8 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     x = np.linspace(0.0, 1.0, int(K["profile_grid_points"]) if npts is None else npts)
     rs = K["profile_resample"]
     fgrid = np.asarray(pf["x"] if fits else ida["x"], float)
+    x, file_pts, rec["file_points_in_grids"] = _file_points_grid(x, fgrid, bool(K["file_points_in_grids"]),
+                                                                 PROFILE_FIT_COORDINATE if fits else "psi_n")
     rec["profile_resample"] = dict(
         method=rs, grid_points=int(x.size), coordinate=PROFILE_FIT_COORDINATE if fits else "psi_n",
         file_points=int(fgrid.size), file_points_in_0_1=int(np.sum((fgrid >= 0.0) & (fgrid <= 1.0))),
@@ -1407,7 +1435,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                 z_imp=float(K["z_imp"]), coordinate=coord, n_fast=n_fast, n_fast_source=n_fast_source,
                 source=f"{plabel} at t = {t} s", provenance=prov,
                 ti_coverage=dict(points=dict(tip, label=tip_label), core_psi_n_max=K["ti_core_psi_n_max"]),
-                midplane_radius=midplane)
+                midplane_radius=midplane, source_points=file_pts)
         return kin, [str(m.message)[:400] for m in w]
     kin0, w0 = assemble("none", "none (first pass, for the beam deposition)")
     stage[0] = "beams"

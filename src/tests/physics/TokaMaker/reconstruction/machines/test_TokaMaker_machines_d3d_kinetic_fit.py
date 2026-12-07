@@ -455,7 +455,7 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     assert fit.inputs["reconstruction"].forward_settings.fe_order == 2
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 6
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 7
     tc = rec["kinetics"]["ida_lite"]["time_choice"]                    # the nearest stored IDA-lite time, recorded
     assert tc["stored_time_s"] == 2.5 and tc["offset_s"] == pytest.approx(-0.01) and tc["tie"] is False
     assert "a tie (distances equal within 1e-09 s) to the earlier time" in tc["rule"] and tc["max_offset_s"] == 0.03
@@ -1245,7 +1245,50 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 6
+    assert d3d.KINETIC_DEFAULTS_VERSION == 7
+
+
+@pytest.mark.parametrize("route", ["ida_lite", "profile_fits"])
+def test_file_points_in_grids(tmp_path, device, route):
+    '''file_points_in_grids (default True): every file point in [0, 1] is on the input profile grid with the file's
+    own value, a uniform point within the knot rule's min_gap of one is the one removed, and the file points are the
+    kinetic inputs' source points (merged by the current model into its physics grid and knots); False: the uniform
+    grid alone and no source points; recorded with the counts; anything but True or False is refused.  A uniform
+    grid of 150 points puts the synthetic files' points between its points.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    kw = dict(setup_only=True, profile_grid_points=150)
+    if route == "profile_fits":
+        kw.update(ida_lite=None, profile_source="profile_fits", on_refusal="record")
+    assert d3d.KINETIC_DEFAULTS["file_points_in_grids"]["value"] is True
+    on = d3d.fit_kinetic_slice(path, T, **kw, **ins)
+    off = d3d.fit_kinetic_slice(path, T, file_points_in_grids=False, **kw, **ins)
+    kon, koff = on.inputs["slice_data"].kinetics, off.inputs["slice_data"].kinetics
+    if route == "profile_fits":
+        g = sfile.RHO
+        ne = 5e19 * (1.05 - g ** 2)
+    else:
+        ida = d3d.ida_lite_profiles(ins["ida_lite"], T, time_unit="ms", max_offset_s=0.03)
+        g, ne = ida["x"], ida["values"]["EDENSFIT"]
+    fp = g[(g >= 0.0) & (g <= 1.0)]
+    assert np.array_equal(koff.x, np.linspace(0.0, 1.0, 150)) and koff.source_points is None
+    assert np.all(np.isin(fp, kon.x)) and np.array_equal(kon.source_points, fp)
+    i = np.searchsorted(kon.x, fp)
+    np.testing.assert_allclose(kon.ne[i], np.interp(fp, g, ne), rtol=1e-12)    # the file's own values
+    if route == "ida_lite":
+        assert np.array_equal(kon.ne[i], np.asarray(ne)[(g >= 0.0) & (g <= 1.0)])
+    removed = [v for v in np.linspace(0.0, 1.0, 150) if v not in kon.x]
+    assert all(np.min(np.abs(fp - v)) < 1e-6 for v in removed)
+    r, ro = on.record["file_points_in_grids"], off.record["file_points_in_grids"]
+    assert r["on"] is True and r["uniform_points"] == 150 and r["file_points_merged"] == fp.size
+    kept = np.setdiff1d(np.linspace(0.0, 1.0, 150), removed)
+    assert r["grid_points"] == kon.x.size == kept.size + np.setdiff1d(fp, kept).size and len(removed) > 0
+    assert ro == dict(on=False, coordinate=r["coordinate"], uniform_points=150, grid_points=150,
+                      rule="the uniform grid alone (file_points_in_grids = False)")
+    assert on.record["front_end"]["values"]["file_points_in_grids"] is True
+    assert off.record["front_end"]["overrides"]["file_points_in_grids"] is False
+    with pytest.raises(d3d.KineticOverrideRefused, match="file_points_in_grids must be True or False"):
+        d3d.fit_kinetic_slice(path, T, file_points_in_grids="yes", **kw, **ins)
 
 
 def test_beam_power_without_a_stored_time_unit(tmp_path, device):

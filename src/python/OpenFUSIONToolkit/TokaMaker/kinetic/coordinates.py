@@ -54,6 +54,14 @@ there leaves the steep edge current represented by one linear segment).  Knots o
 that fall inside the layer, or closer than ``min_gap`` to the edge knot or to another knot, are
 dropped (recorded).
 
+Source points.  The kinetic inputs may carry the producer's own points (``source_points`` of
+:class:`.kinetics.KineticInputs`: the points of the file the profiles were given on).  Given their psi_N
+in ``[psi_n_min, c]`` (``source_psin``), :func:`solver_knots` merges them into the knots as fixed psi_N
+points, the way the edge knot and the layer knots are merged (:func:`merge_points`): every source point
+is a knot, a knot of the core rule closer than ``min_gap`` to a source point is the one removed, and two
+source points closer than ``min_gap`` to each other are both kept.  Without source points the knots are
+those of the rule alone, as before.
+
 q consistency
 -------------
 :func:`q_consistency` compares the solver's q(rho) with the diffusion model's q(rho) on the model
@@ -121,7 +129,8 @@ from typing import Any, Dict, Optional, Sequence
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
-__all__ = ["RhoMap", "rho_map_from_geometry", "solver_knots", "KNOT_RULES", "KnotSettings", "QCheckSettings",
+__all__ = ["RhoMap", "rho_map_from_geometry", "solver_knots", "merge_points", "KNOT_RULES", "KnotSettings",
+           "QCheckSettings",
            "Q_CHECK_DEFAULT", "AXIS_METHODS", "q_consistency", "axis_q", "Q_AXIS_PATCH_NODES", "psi_hessian_patch",
            "q_axis_closed_form", "q_axis_linear_extrapolation"]
 
@@ -254,23 +263,56 @@ class KnotSettings:
         return asdict(self)
 
 
-def solver_knots(rho_map, settings=None):
+def merge_points(base, points, min_gap, protect=None):
+    """The grid ``base`` merged with the points ``points`` (module docstring, "Source points").
+
+    Every point of ``points`` is in the result exactly; a point of ``base`` closer than ``min_gap`` to one of them
+    is removed, unless ``protect`` (a boolean mask on ``base``; default: its first and last point) keeps it.  Points
+    closer than ``min_gap`` to each other are all kept; the result increases strictly.  Returns ``(grid, record)``,
+    the record with the counts: ``n_points`` (distinct points merged), ``n_base``, ``n_base_removed``, ``n``,
+    ``min_gap`` and ``min_spacing``."""
+    base = np.asarray(base, dtype=float)
+    pts = np.unique(np.asarray(points, dtype=float))
+    if base.ndim != 1 or base.size < 2 or np.any(np.diff(base) <= 0) or not np.all(np.isfinite(base)):
+        raise ValueError("merge_points: the base grid must increase strictly (at least 2 finite points)")
+    if not np.all(np.isfinite(pts)):
+        raise ValueError("merge_points: the points must be finite")
+    gap = float(min_gap)
+    if not gap > 0.0:
+        raise ValueError("merge_points: min_gap must be > 0")
+    if protect is None:
+        protect = np.zeros(base.size, dtype=bool)
+        protect[[0, -1]] = True
+    protect = np.asarray(protect, dtype=bool)
+    if protect.shape != base.shape:
+        raise ValueError("merge_points: protect must be a mask on the base grid")
+    if pts.size:
+        k = np.clip(np.searchsorted(pts, base), 1, max(pts.size - 1, 1))
+        dist = np.minimum(np.abs(base - pts[k - 1]), np.abs(base - pts[np.minimum(k, pts.size - 1)]))
+        remove = (dist < gap) & ~protect
+    else:
+        remove = np.zeros(base.size, dtype=bool)
+    grid = np.unique(np.concatenate((base[~remove], pts)))
+    if not np.all(np.isin(pts, grid)) or np.any(np.diff(grid) <= 0):
+        raise RuntimeError("merge_points produced an invalid grid")
+    rec = dict(n_points=int(pts.size), n_base=int(base.size), n_base_removed=int(np.count_nonzero(remove)),
+               n=int(grid.size), min_gap=gap, min_spacing=float(np.min(np.diff(grid))))
+    return grid, rec
+
+
+def solver_knots(rho_map, settings=None, source_psin=None):
     """psi_N knots for one forward solve (module docstring).  Returns ``(psi_n_knots, record)``.
 
     ``rho_map`` is the :class:`RhoMap` of the CURRENT equilibrium (needed for ``rho_tor_uniform``; for
     the fixed rules only its ``psi_n_edge`` is used).  The knots run strictly from exactly 0 to exactly 1.
+    ``source_psin`` (optional): psi_N of source points inside ``[0, c]``, merged as fixed knots (module docstring,
+    "Source points"; the record's ``source_points``).  None: the knots of the rule alone.
     """
     s = settings or KnotSettings()
     c = float(rho_map.psi_n_edge)
-    if s.rule == "rho_tor_uniform":
-        core = rho_map.psin_of_rho(np.linspace(0.0, 1.0, int(s.n_knots)))
-        core[0], core[-1] = 0.0, 1.0
-    elif s.rule == "sqrt_psin_uniform":
-        core = np.linspace(0.0, np.sqrt(c), int(s.n_knots)) ** 2
-        core[-1] = c
-    else:
-        core = np.linspace(0.0, 1.0, int(s.n_knots))
-    core = np.asarray(core, dtype=float)
+    if source_psin is not None:
+        return _knots_with_source_points(rho_map, s, c, source_psin)
+    core = _rule_points(rho_map, s, c)
     inner = core[core < c - s.min_gap]
     dropped_layer = int(np.count_nonzero((core > c + s.min_gap) & (core < 1.0 - s.min_gap)))
     layer = c + (1.0 - c) * np.arange(1, s.n_layer_knots + 1) / (s.n_layer_knots + 1)
@@ -290,6 +332,54 @@ def solver_knots(rho_map, settings=None):
                dropped_core_points_in_layer=dropped_layer, dropped_close_points=dropped_close,
                min_spacing_psin=float(np.min(np.diff(x))), rho_first_interior=float(rho_k[1]),
                max_spacing_rho=float(np.max(np.diff(rho_k))))
+    return x, rec
+
+
+def _rule_points(rho_map, s, c):
+    """The points of the knot rule ``s.rule`` (``s.n_knots`` of them; psi_N)."""
+    if s.rule == "rho_tor_uniform":
+        core = rho_map.psin_of_rho(np.linspace(0.0, 1.0, int(s.n_knots)))
+        core[0], core[-1] = 0.0, 1.0
+    elif s.rule == "sqrt_psin_uniform":
+        core = np.linspace(0.0, np.sqrt(c), int(s.n_knots)) ** 2
+        core[-1] = c
+    else:
+        core = np.linspace(0.0, 1.0, int(s.n_knots))
+    return np.asarray(core, dtype=float)
+
+
+def _knots_with_source_points(rho_map, s, c, source_psin):
+    """:func:`solver_knots` with source points: the rule's knots inside the domain, the edge knot, the layer knots
+    and 1, merged with the source points (:func:`merge_points`; the rule's points are the ones removed)."""
+    sp = np.unique(np.asarray(source_psin, dtype=float))
+    if not np.all(np.isfinite(sp)) or (sp.size and (sp[0] < 0.0 or sp[-1] > c)):
+        raise ValueError(f"source points must be finite psi_N inside [0, c = {c:g}]")
+    core = _rule_points(rho_map, s, c)
+    inner = core[core < c - s.min_gap]
+    dropped_layer = int(np.count_nonzero((core > c + s.min_gap) & (core < 1.0 - s.min_gap)))
+    layer = c + (1.0 - c) * np.arange(1, s.n_layer_knots + 1) / (s.n_layer_knots + 1)
+    base = np.concatenate((inner, [c], layer, [1.0]))
+    protect = np.zeros(base.size, dtype=bool)
+    protect[0] = True
+    protect[inner.size:] = True                 # the edge knot, the layer knots and 1 stay where the rule puts them
+    x, mrec = merge_points(base, sp, s.min_gap, protect=protect)
+    if x[0] != 0.0 or x[-1] != 1.0 or np.any(np.diff(x) <= 0):
+        raise RuntimeError("knot generation produced an invalid set")
+    rho_k = rho_map.rho_of_psin(x)
+    on = np.isin(x, sp)
+    edge = (x >= 0.95) & (x <= c)
+    rec = dict(settings=s.as_dict(), n=int(x.size), psi_n_edge=c, n_layer=int(np.count_nonzero(x > c)),
+               dropped_core_points_in_layer=dropped_layer, dropped_close_points=0,
+               min_spacing_psin=float(np.min(np.diff(x))), rho_first_interior=float(rho_k[1]),
+               max_spacing_rho=float(np.max(np.diff(rho_k))),
+               source_points=dict(n_merged=int(sp.size), n_rule_points_removed=mrec["n_base_removed"],
+                                  n_rule_points=int(inner.size), on_knots=int(np.count_nonzero(on)),
+                                  psi_n_range=None if not sp.size else [float(sp[0]), float(sp[-1])],
+                                  min_gap=float(s.min_gap),
+                                  max_spacing_psin_0p95_to_c=(float(np.max(np.diff(x[edge]))) if
+                                                              np.count_nonzero(edge) > 1 else None),
+                                  rule="every source point is a knot; a rule point closer than min_gap to one is "
+                                       "removed; source points closer than min_gap to each other are all kept"))
     return x, rec
 
 

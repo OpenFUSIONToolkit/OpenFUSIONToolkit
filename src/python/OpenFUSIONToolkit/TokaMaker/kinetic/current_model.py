@@ -69,6 +69,14 @@ layer (psi_N > 0.995) is resolved for the solver by the domain-edge knot and two
 it; four layer knots gave the same reliability and cost on the public fixture, and the flat
 solver stall seen on some real cases is not lifted by them.
 
+Source points.  Kinetic inputs that carry the producer's own points (``source_points``, in their
+coordinate; a profile file's points) have those with psi_N in ``[source_points_psin_min, c]`` (0.9 to
+0.995 by default; points given on rho_tor,norm are placed through the current pass's map) merged
+into the physics grid and into the solver knots as fixed points (:func:`.coordinates.merge_points`):
+every such point is on both, a rule point closer than ``knot_settings.min_gap`` to one is the one
+removed, and close source points are all kept.  The counts are recorded (assembly ``knots
+["source_points"]`` and ``physics_grid``).  Inputs without source points: the grids of the rules alone.
+
 Pass-consistency loop (:func:`consistent_solve`): evaluate (1)-(4) on the current equilibrium,
 solve (:class:`.forward.ForwardModel`), repeat, until
 
@@ -177,7 +185,8 @@ from .bootstrap import EC, solver_jdotb
 from .conductivity import neoclassical_conductivity
 from .diffusion import CurrentDiffusion, CurrentState, IpBoundary, OuterLayer
 from .geometry import from_tokamaker
-from .coordinates import KnotSettings, QCheckSettings, q_consistency, rho_map_from_geometry, solver_knots
+from .coordinates import (KnotSettings, QCheckSettings, merge_points, q_consistency, rho_map_from_geometry,
+                          solver_knots)
 from . import placement as _pl
 from .pressure import pressure_gradient
 
@@ -452,6 +461,9 @@ class CurrentModelSettings:
     #                                                              chi^2 (correction_prior_record; steers nothing)
     profile_points: Optional[int] = None  # one point count N for the grids of PROFILE_POINT_GRIDS (None: each grid
     #                                       its own value above); left out of as_dict when None
+    source_points_psin_min: float = 0.9   # source points of the kinetic inputs (KineticInputs.source_points) with psi_N
+    #                                       in [this, c] are merged into the solver knots and the physics grid (module
+    #                                       docstring, "Source points"); inputs without source points: not used
 
     def __post_init__(self):
         if self.profile_points is not None:
@@ -477,6 +489,9 @@ class CurrentModelSettings:
         v = self.pass_relaxation
         if v is not None and (isinstance(v, bool) or not (np.isfinite(float(v)) and 0.0 < float(v) < 1.0)):
             raise ValueError("pass_relaxation must be None (off) or a number strictly between 0 and 1")
+        v = self.source_points_psin_min
+        if isinstance(v, (bool, np.bool_, str, bytes)) or not (np.isfinite(float(v)) and 0.0 <= float(v) < 1.0):
+            raise ValueError("source_points_psin_min must be a number in [0, 1)")
 
     def _set_profile_points(self):
         """Set every grid of :data:`PROFILE_POINT_GRIDS` to its value at ``profile_points``.  A grid given its own
@@ -602,11 +617,32 @@ def evaluate_geometry(gs, kin, cfg):
         knots = np.asarray(cfg.knots, dtype=float)
         if knots[0] != 0.0 or knots[-1] != 1.0:
             raise ValueError("knots must run from exactly 0 to exactly 1")
-    grid = np.unique(np.concatenate((rmap.psin_of_rho(np.linspace(0.0, 1.0, int(cfg.n_model_rho))), layer.psi_n)))
-    ge = np.clip(grid, cfg.fsa_pad_axis, 1.0 - cfg.fsa_pad_edge)
-    ge = np.unique(ge)
-    # drop near-duplicates created by the clipping (gap < 1e-9 in psi_N)
-    ge = ge[np.concatenate(([True], np.diff(ge) > 1e-9))]
+    sp, grec = _source_psin(kin, rmap, c, cfg)
+    if sp is None:
+        grid = np.unique(np.concatenate((rmap.psin_of_rho(np.linspace(0.0, 1.0, int(cfg.n_model_rho))),
+                                         layer.psi_n)))
+        ge = np.clip(grid, cfg.fsa_pad_axis, 1.0 - cfg.fsa_pad_edge)
+        ge = np.unique(ge)
+        # drop near-duplicates created by the clipping (gap < 1e-9 in psi_N)
+        ge = ge[np.concatenate(([True], np.diff(ge) > 1e-9))]
+    else:
+        # the rule's points (uniform in rho) and the layer samples, then the source points merged (module docstring,
+        # "Source points"): the rho-uniform points are the ones removed, the layer samples stay
+        uni = rmap.psin_of_rho(np.linspace(0.0, 1.0, int(cfg.n_model_rho)))
+        base = np.unique(np.concatenate((uni, layer.psi_n)))
+        protect = ~np.isin(base, uni) | (base == base[0]) | (base == base[-1])
+        grid, mrec = merge_points(base, sp, cfg.knot_settings.min_gap, protect=protect)
+        ge = np.clip(grid, cfg.fsa_pad_axis, 1.0 - cfg.fsa_pad_edge)
+        ge = np.unique(ge)
+        # drop near-duplicates created by the clipping (gap < 1e-9 in psi_N); a source point is never dropped
+        ge = ge[np.concatenate(([True], np.diff(ge) > 1e-9)) | np.isin(ge, sp)]
+        if not np.all(np.isin(sp, ge)):
+            raise ModelFailure("the physics grid lost a source point")
+        edge = (ge >= 0.95) & (ge <= c)
+        grec.update(n=int(ge.size), n_merged=mrec["n_points"], n_rule_points=int(uni.size),
+                    n_rule_points_removed=mrec["n_base_removed"], min_gap=mrec["min_gap"],
+                    max_spacing_psin_0p95_to_c=(float(np.max(np.diff(ge[edge]))) if np.count_nonzero(edge) > 1
+                                                else None))
     rho_ge = rmap.rho_of_psin(ge)
     fsa = gs.get_fsa(psi=ge)
     # the minor-radius placement (kinetics module docstring, opt-in): this pass's map, built on this equilibrium
@@ -646,7 +682,29 @@ def evaluate_geometry(gs, kin, cfg):
                fsa_psi_axis=float(fsa["psi_axis"]), fsa_psi_boundary=float(fsa["psi_boundary"]))
     if pl is not None:
         out["placement"] = pl
+    if sp is not None:
+        out.update(source_psin=sp, physics_grid=grec)
     return out
+
+
+def _source_psin(kin, rmap, c, cfg):
+    """psi_N of the kinetic inputs' source points in ``[cfg.source_points_psin_min, c]`` on this equilibrium (module
+    docstring, "Source points") and the start of their record; ``(None, None)`` for inputs without source points."""
+    pts = getattr(kin, "source_points", None)
+    if pts is None:
+        return None, None
+    pts = np.asarray(pts, dtype=float)
+    coord = getattr(kin, "coordinate", "psi_n")
+    if coord == "rho_tor_norm":
+        x = rmap.psin_of_rho(np.clip(pts, 0.0, 1.0))
+    elif coord == "psi_n":
+        x = pts
+    else:
+        raise ModelFailure(f"source points on the coordinate {coord!r}: not supported")
+    lo = float(cfg.source_points_psin_min)
+    sel = (x >= lo) & (x <= c)
+    sp = np.unique(x[sel])
+    return sp, dict(coordinate=coord, psi_n_window=[lo, c], n_given=int(pts.size), n_in_window=int(sp.size))
 
 
 def _placed(kin):
@@ -936,8 +994,10 @@ def assemble(lag, kin, src, params, cfg, ip):
     if cfg.knots is not None:
         xk = np.asarray(cfg.knots, dtype=float)
         krec = dict(rule="explicit fixed psi_N knots", n=int(xk.size))
+        if lag.get("source_psin") is not None:
+            krec["source_points"] = "not merged: explicit knots are used as given"
     else:
-        xk, krec = solver_knots(rmap, cfg.knot_settings)
+        xk, krec = solver_knots(rmap, cfg.knot_settings, source_psin=lag.get("source_psin"))
     rho_cmp = np.linspace(0.0, 1.0, int(cfg.n_cmp))
     x_cmp = rmap.psin_of_rho(rho_cmp)
     x_cmp[0], x_cmp[-1] = 0.0, 1.0
@@ -1007,6 +1067,8 @@ def assemble(lag, kin, src, params, cfg, ip):
                correction_form="source of the steady state" if corr_shapes else None,
                p_sep=float(pk[-1]), pax=float(pk[0] - pk[-1]), wall_s=round(time.perf_counter() - t0, 4),
                p_kinetic=pk / float(p["s_press"]), pressure_factor=pressure_factor_record(p["s_press"]))
+    if "physics_grid" in lag:
+        out["physics_grid"] = lag["physics_grid"]
     _log_assembly(core)          # the floor's branch, to the open branch log: a record only
     return out
 
