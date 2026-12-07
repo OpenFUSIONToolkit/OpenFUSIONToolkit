@@ -363,6 +363,312 @@ def _named_trees(efit_tree, beam_tree, more):
 
 
 # =====================================================================================================
+# Beam description on the login host
+# =====================================================================================================
+class BeamDescriptionError(FetchError):
+    '''Making the beam description on the login host failed or timed out, or the file copied back is not an IMAS
+    ``nbi`` description (:func:`fetch_kinetic`); the message ends with the end of OMFIT's log when the run itself
+    failed.  Nothing partial is written: a beam description already beside the discharge file is kept as it was,
+    everything else the fetch stored is kept, and the run's directory on the login host is kept for inspection.'''
+
+
+#: The beam description's file name, beside the discharge file (:func:`beam_description_path`; in a case directory
+#: :attr:`KineticCase.beam_description`).
+BEAM_DESCRIPTION_FILE = "beam_description.h5"
+#: The source name under which the discharge file records the beam description (item ``beam_description``): the
+#: OMFIT module whose beam-input route makes it.
+BEAM_DESCRIPTION_SOURCE = "RABBIT"
+#: OMFIT's environment on the login host (option ``omfit_setup`` of :func:`fetch_kinetic`; the facility's module, as
+#: :data:`EFIT_SETUP_DEFAULT`).  The OMFIT launcher itself has no default (``omfit_command``).
+OMFIT_SETUP_DEFAULT = (("module", "purge"), ("module", "load", "omfit"))
+#: The trim window [s] of the beam waveforms (the beam module's ``trim_tmin``, ``trim_tmax``): it starts at
+#: :data:`BEAM_TRIM_TMIN_S` and ends at the latest requested slice time plus :data:`BEAM_TRIM_MARGIN_S`, never
+#: before the module's own default end :data:`BEAM_TRIM_TMAX_DEFAULT_S`, unless the caller states the end
+#: (:func:`beam_trim_window`).
+BEAM_TRIM_TMIN_S = 0.0
+BEAM_TRIM_TMAX_DEFAULT_S = 6.0
+BEAM_TRIM_MARGIN_S = 0.5
+#: Timeout [s] of one run of OMFIT making the beam description (a run takes about two minutes on one core).
+BEAM_TIMEOUT_S_DEFAULT = 900
+_BEAM_SCRIPT_NAME = "oft_d3d_beam_description.py"
+_BEAM_LOG = "omfit_beam_description.log"
+
+#: The OMFIT script the fetch uploads into the run's directory on the login host and runs there: the RABBIT
+#: module's beam-input route (``DIII-D_BEAMS``, ``nubeam_to_omas``) for one discharge with the trim window set,
+#: saved as an OMAS ``nbi`` description (HDF5).
+OMFIT_BEAM_SCRIPT = r'''# IMAS nbi description of the beam lines of one DIII-D discharge (OMAS layout, HDF5),
+# made by the beam-input route of the OMFIT RABBIT module with the beam waveforms trimmed to
+# [trim_tmin, trim_tmax] s.  Uploaded and run by OpenFUSIONToolkit.machines.d3d.fetch_kinetic;
+# arguments: shot, output_path (absolute), trim_tmin, trim_tmax [s].
+import os
+defaultVars(shot=None, output_path=None, trim_tmin=0.0, trim_tmax=6.0)
+if shot is None:
+    raise ValueError("shot is not set")
+if not output_path or not os.path.isabs(str(output_path)):
+    raise ValueError("output_path must be an absolute path, not %r" % (output_path,))
+if not os.path.isdir(output_path):
+    os.makedirs(output_path)
+rabbit = root.loadModule("RABBIT")
+rabbit["SETTINGS"]["EXPERIMENT"]["shot"] = int(shot)
+rabbit["SETTINGS"]["EXPERIMENT"]["device"] = "DIII-D"
+rabbit["DIII-D_BEAMS"]["SETTINGS"]["PHYSICS"]["trim_tmin"] = float(trim_tmin)
+rabbit["DIII-D_BEAMS"]["SETTINGS"]["PHYSICS"]["trim_tmax"] = float(trim_tmax)
+print("OFT_BEAM_DESCRIPTION shot %d trim %r .. %r s" % (int(shot), float(trim_tmin), float(trim_tmax)))
+ods = ODS()
+rabbit["DIII-D_BEAMS"]["SCRIPTS"]["nubeam_to_omas"].run(ods=ods)
+out = os.path.join(output_path, "nbi_ods_%d.h5" % int(shot))
+ods.save(out)
+print("OFT_BEAM_DESCRIPTION_DONE %s" % out)
+'''
+
+
+def beam_description_path(discharge_file):
+    '''The beam description's path beside the discharge file: ``<its directory>/beam_description.h5``'''
+    return os.path.join(os.path.dirname(os.path.abspath(str(discharge_file))), BEAM_DESCRIPTION_FILE)
+
+
+def beam_trim_window(times=None, trim_tmax=None):
+    '''The trim window ``(tmin, tmax)`` [s] of a beam description for the slice ``times`` [s]: from
+    :data:`BEAM_TRIM_TMIN_S` to the latest time plus :data:`BEAM_TRIM_MARGIN_S`, never ending before
+    :data:`BEAM_TRIM_TMAX_DEFAULT_S`; or to ``trim_tmax`` when stated (refused when it ends before the latest
+    time).'''
+    ts = [float(t) for t in (times or ())]
+    if any(not np.isfinite(t) or t < BEAM_TRIM_TMIN_S for t in ts):
+        raise ValueError(f"beam description: slice times {ts} must be finite and not before {BEAM_TRIM_TMIN_S} s")
+    if trim_tmax is None:
+        return BEAM_TRIM_TMIN_S, max([BEAM_TRIM_TMAX_DEFAULT_S] + [t + BEAM_TRIM_MARGIN_S for t in ts])
+    tmax = float(trim_tmax)
+    if not np.isfinite(tmax) or tmax <= BEAM_TRIM_TMIN_S or (ts and tmax < max(ts)):
+        raise KineticOverrideRefused(f"beam_trim_tmax={trim_tmax!r} s: the trim window must end after "
+                                     f"{BEAM_TRIM_TMIN_S} s and not before the latest slice time")
+    return BEAM_TRIM_TMIN_S, tmax
+
+
+def beam_description_coverage(path, times=()):
+    '''The time range of an IMAS ``nbi`` description (HDF5, OMAS layout; ``nbi/time``), whether it covers each
+    slice time of ``times`` [s] (the rule: inside that range), its unit names and SHA-256.  Refused
+    (``ValueError``) when the file is not such a description.'''
+    from .profiles import _nbi_units
+    try:
+        t, units, _ = _nbi_units(path)
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"beam description {path}: not an IMAS nbi description in the OMAS layout "
+                         f"({type(e).__name__}: {e})") from None
+    if t.size == 0 or not np.all(np.isfinite(t)) or not units:
+        raise ValueError(f"beam description {path}: empty or non-finite nbi/time, or no unit")
+    lo, hi = float(t.min()), float(t.max())
+    return {"path": os.path.abspath(str(path)), "sha256": _sha256(path), "time_range_s": [lo, hi],
+            "n_times": int(t.size), "units": [u["name"] for u in units], "rule": "inside the range of nbi/time",
+            "covers": {float(x): bool(lo <= float(x) <= hi) for x in times}}
+
+
+def _words(name, v):
+    if isinstance(v, str) or not v:
+        raise ValueError(f"compose_beam_description: {name} is an argument vector (a non-empty list of words)")
+    return [_plain(f"{name} word", w) for w in v]
+
+
+def compose_beam_description(discharge, *, trim_window, host, scratch_dir, local_dir, omfit_command,
+                             omfit_setup=OMFIT_SETUP_DEFAULT, omfit_pythonpath=(), control_path=None,
+                             allow_new_login=False, timeout_s=BEAM_TIMEOUT_S_DEFAULT):
+    '''Commands that make the beam description of ``discharge`` on the user's login host with OMFIT and copy it
+    back; composed, never run here.
+
+    One remote command ``generate``, in a new directory of its own under ``scratch_dir`` (an output or log left there
+    by an earlier run removed first): the script :data:`OMFIT_BEAM_SCRIPT` written there, OMFIT's environment (``omfit_setup``; ``omfit_pythonpath`` put in front
+    of ``PYTHONPATH``), then ``omfit_command <script> shot=<discharge> output_path='<directory>' trim_tmin=<s>
+    trim_tmax=<s>`` under ``timeout timeout_s``, everything it prints in one log.  When OMFIT ends with a nonzero
+    code or writes no ``nbi_ods_<discharge>.h5`` the command stops with return code 3, the exit code and the end of
+    the log on the standard error.  Then one ``copy`` of that file (:func:`.fetch.compose_copy`) and one
+    ``remove_scratch`` (``rm -rf`` of the directory, and nothing else).  Each is preceded by the check of the user's
+    connection unless ``allow_new_login``.
+
+    @param trim_window ``(tmin, tmax)`` [s] (:func:`beam_trim_window`)
+    @param omfit_command The OMFIT launcher on the login host as an argument vector, e.g. ``["python", "-u",
+    "<OMFIT source>/omfit/omfit.py"]`` (required, no default); the script and its arguments follow it
+    @param omfit_setup Commands that prepare OMFIT, each an argument vector (:data:`OMFIT_SETUP_DEFAULT`)
+    @param omfit_pythonpath Absolute directories put in front of ``PYTHONPATH`` (e.g. an OMAS checkout; default none)
+    @result ``{"generate": FetchPlan, "copy": FetchPlan, "cleanup": FetchPlan, "remote_dir", "remote_file",
+    "trim_window_s"}``
+    '''
+    discharge = int(discharge)
+    remote, check = _ssh(host, control_path, allow_new_login)
+    scratch_dir = _plain("scratch_dir", scratch_dir)
+    if not scratch_dir.startswith("/") or ".." in scratch_dir.split("/"):
+        raise ValueError("compose_beam_description: scratch_dir must be an absolute path without '..'")
+    if omfit_command is None:
+        raise ValueError("compose_beam_description: omfit_command is required (the OMFIT launcher on the login host "
+                         "as a list of words; no default)")
+    cmd = _words("omfit_command", omfit_command)
+    if isinstance(omfit_setup, str) or any(isinstance(c, str) or not c for c in omfit_setup):
+        raise ValueError("compose_beam_description: omfit_setup is a list of argument vectors (lists of words)")
+    setup = [[_plain("omfit_setup word", w) for w in c] for c in omfit_setup]
+    if isinstance(omfit_pythonpath, str):
+        raise ValueError("compose_beam_description: omfit_pythonpath is a list of directories")
+    pp = [_plain("omfit_pythonpath entry", d) for d in omfit_pythonpath]
+    if any(not d.startswith("/") or ":" in d for d in pp):
+        raise ValueError("compose_beam_description: omfit_pythonpath entries are absolute directories without ':'")
+    tmin, tmax = (float(x) for x in trim_window)
+    if not (np.isfinite(tmin) and np.isfinite(tmax) and 0.0 <= tmin < tmax):
+        raise ValueError(f"compose_beam_description: trim window {trim_window!r} [s] must satisfy 0 <= tmin < tmax")
+    key = hashlib.sha256(json.dumps([discharge, tmin, tmax, OMFIT_BEAM_SCRIPT]).encode()).hexdigest()[:16]
+    rdir = posixpath.join(scratch_dir, f"d3d_beams_{discharge}_{key}")
+    out = f"nbi_ods_{discharge}.h5"
+    q = shlex.quote
+    log = q(_BEAM_LOG)
+    parts = [shlex.join(["mkdir", "-p", "--", rdir]), shlex.join(["cd", "--", rdir]),
+             shlex.join(["rm", "-f", "--", out, _BEAM_LOG]),
+             f"printf %s {q(OMFIT_BEAM_SCRIPT)} > {q(_BEAM_SCRIPT_NAME)}"]
+    run = [shlex.join(c) + f" >> {log} 2>&1" for c in setup]
+    if pp:
+        run.append("export PYTHONPATH=" + q(":".join(pp)) + '"${PYTHONPATH:+:$PYTHONPATH}"')
+    args = [_BEAM_SCRIPT_NAME, f"shot={discharge}", f"output_path={rdir!r}", f"trim_tmin={tmin!r}",
+            f"trim_tmax={tmax!r}"]
+    run.append(f"OPENBLAS_NUM_THREADS=1 timeout {int(timeout_s)} {shlex.join(cmd + args)} >> {log} 2>&1")
+    run.append("rc=$?")
+    msg = (f"OMFIT gave no beam description {out} (its exit code follows; 124: timed out after {int(timeout_s)} s); "
+           "end of its log:")
+    run.append(f'test "$rc" = 0 && test -s {q(out)} || {{ echo {q(msg)} "$rc" >&2 ; tail -n 60 {log} >&2 ; '
+               "exit 3 ; }")
+    script = " && ".join(parts) + " && ( " + " ; ".join(run) + " )"
+    gen = [("generate", remote(shlex.join(["bash", "-l", "-c", script])), int(timeout_s) + 600, None)]
+    clean = [("remove_scratch", remote(shlex.join(["rm", "-rf", "--", rdir])), 120, None)]
+    if check is not None:
+        gen, clean = [check] + gen, [check] + clean
+    mode = "may open new connections (allow_new_login=True)" if allow_new_login else "existing connection only"
+    rfile = posixpath.join(rdir, out)
+    copy = compose_copy(discharge, rfile, host=host, local_dir=local_dir, control_path=control_path,
+                        allow_new_login=allow_new_login)
+    return {"generate": FetchPlan(discharge=discharge, spec=[], steps=gen, result=None, remote_file=rdir, mode=mode),
+            "copy": copy,
+            "cleanup": FetchPlan(discharge=discharge, spec=[], steps=clean, result=None, remote_file=rdir, mode=mode),
+            "remote_dir": rdir, "remote_file": rfile, "trim_window_s": [tmin, tmax]}
+
+
+def _recorded_beam_description(path, discharge=None):
+    '''The discharge file's record of its beam description (status ``fetched``), or None'''
+    if not os.path.isfile(str(path)):
+        return None
+    with sf._h5py().File(str(path), "r") as h5:
+        if discharge is not None:
+            sf.check_meta(h5, path, discharge)
+        rec = sf.status(h5).get("beam_description", {}).get(BEAM_DESCRIPTION_SOURCE)
+    return rec if rec and rec.get("status") == "fetched" else None
+
+
+def _beam_description_plan(path, discharge, times, *, make, remake, refetch, trim_tmax):
+    '''What :func:`fetch_kinetic` does about the beam description, decided before anything runs:
+    ``{"action": "make" | "present" | "not covering" | "not made", "reason", "path", "trim_window_s", "coverage"}``.
+    A file beside the discharge file that the discharge file does not record (by its SHA-256) is refused.'''
+    local = beam_description_path(path)
+    if not make:
+        return {"action": "not made", "reason": "make_beam_description=False", "path": local}
+    window = list(beam_trim_window(times, trim_tmax))
+    out = {"path": local, "trim_window_s": window, "coverage": None}
+    rec = _recorded_beam_description(path, discharge)
+    if not os.path.isfile(local):
+        why = "recorded by the discharge file but absent" if rec else "no beam description beside the discharge file"
+        return dict(out, action="make", reason=why)
+    sha = _sha256(local)
+    if rec is None or rec.get("sha256") != sha:
+        raise KineticInputMissing(
+            f"a beam description {local} is beside the discharge file, but the discharge file does not record it "
+            "(made for another discharge, by hand, or changed since): it is neither used nor replaced by the fetch. "
+            "Move it away to have the fetch make one, or pass make_beam_description=False and give it to the fit "
+            "(beam_description=, or a case's file)")
+    cov = beam_description_coverage(local, times or ())
+    out["coverage"] = cov
+    missing = [t for t, ok in cov["covers"].items() if not ok]
+    if refetch:
+        return dict(out, action="make", reason="refetch=True")
+    if not missing:
+        return dict(out, action="present", reason="the recorded beam description covers every requested time")
+    why = (f"the recorded beam description covers {cov['time_range_s'][0]:g} .. {cov['time_range_s'][1]:g} s, not "
+           f"the slice time(s) {missing} s")
+    return dict(out, action="make" if remake else "not covering", reason=why)
+
+
+def _make_beam_description(discharge, path, connection, kw, report, plan, times, dry_run, execute, *, omfit_command,
+                           omfit_setup, omfit_pythonpath, beam_scratch_dir, beam_timeout_s):
+    '''The beam description step of :func:`fetch_kinetic` for ``plan["action"] == "make"``'''
+    local = plan["path"]
+    local_dir = path + ".transfer"
+    plans = compose_beam_description(
+        discharge, trim_window=plan["trim_window_s"], host=kw["host"],
+        scratch_dir=beam_scratch_dir or kw["scratch_dir"], local_dir=local_dir, omfit_command=omfit_command,
+        omfit_setup=omfit_setup, omfit_pythonpath=omfit_pythonpath,
+        control_path=kw["control_path"], allow_new_login=kw["allow_new_login"], timeout_s=beam_timeout_s)
+    commands = [s[1] for p in (plans["generate"], plans["copy"], plans["cleanup"]) for s in p.steps]
+    opts = dict(trim_window_s=plans["trim_window_s"], omfit_command=list(omfit_command),
+                omfit_setup=[list(c) for c in omfit_setup], omfit_pythonpath=list(omfit_pythonpath),
+                timeout_s=int(beam_timeout_s), script_sha256=hashlib.sha256(OMFIT_BEAM_SCRIPT.encode()).hexdigest(),
+                requested_times_s=[float(t) for t in times or ()])
+    info = {"path": local, "reason": plan["reason"], "remote_dir": plans["remote_dir"], "commands": commands,
+            "options": opts}
+    report["beam_description"] = info
+    report["commands"] = list(report["commands"]) + commands
+    item = {"source": BEAM_DESCRIPTION_SOURCE, "path": local, "trim_window_s": plans["trim_window_s"]}
+    if dry_run:
+        report["items"]["beam_description"] = dict(item, status="would make")
+        return
+    request = {"discharge": discharge, "options": dict(opts, beam_description_route="made"),
+               "connection": dict(kw, mode=connection.mode), "commands": commands, "started_utc": sf._now(),
+               "items": {"beam_description": {"source": BEAM_DESCRIPTION_SOURCE, "make": BEAM_DESCRIPTION_FILE}}}
+    with sf.writing(path, discharge) as h5:
+        req = sf.append_request(h5, request)
+
+    def fail(why, e):
+        with sf.writing(path, discharge) as h5:
+            sf.set_status(h5, "beam_description", BEAM_DESCRIPTION_SOURCE, status="failed", reason=why, request=req,
+                          missing_optional=[BEAM_DESCRIPTION_FILE])
+            sf.update_request(h5, req, outcome="beam description failed", finished_utc=sf._now())
+        report["items"]["beam_description"] = dict(item, status="failed", reason=why)
+        kept = (f"{local} is unchanged" if os.path.isfile(local) else "nothing was written beside the discharge file")
+        raise BeamDescriptionError(
+            f"{why} -- {kept}; the run's directory {plans['remote_dir']} is kept on the login host for inspection "
+            "(remove it yourself); nothing was retried. Fix the cause and call again, or make the description by hand "
+            "and pass make_beam_description=False (documentation: 'Beam description')",
+            step=getattr(e, "step", None), returncode=getattr(e, "returncode", None)) from None
+    got = None
+    try:
+        try:
+            run_fetch(plans["generate"], execute, stderr_chars=4000)
+        except FetchError as e:
+            fail(f"the beam description was not made on the login host (OMFIT, trim window "
+                 f"{plans['trim_window_s']} s): {e}", e)
+        try:
+            got = run_fetch(plans["copy"], execute)
+        except FetchError as e:
+            fail(f"the beam description made on the login host was not copied back: {e}", e)
+        try:
+            cov = beam_description_coverage(got, times or ())
+        except ValueError as e:
+            fail(f"the file copied back is not a usable beam description: {e}", e)
+        os.replace(got, local)
+        got = None
+        rec = dict(status="fetched", reason="", request=req, missing_optional=[], route="made",
+                   file=BEAM_DESCRIPTION_FILE, sha256=cov["sha256"], time_range_s=cov["time_range_s"],
+                   n_times=cov["n_times"], units=cov["units"], trim_window_s=plans["trim_window_s"],
+                   requested_times_s=opts["requested_times_s"])
+        with sf.writing(path, discharge) as h5:
+            sf.set_status(h5, "beam_description", BEAM_DESCRIPTION_SOURCE, **rec)
+            sf.update_request(h5, req, outcome="done", finished_utc=sf._now())
+        run_fetch(plans["cleanup"], execute)
+    finally:
+        if got is not None and os.path.isfile(got):
+            os.remove(got)
+        if os.path.isdir(local_dir) and not os.listdir(local_dir):
+            os.rmdir(local_dir)
+    report["items"]["beam_description"] = dict(item, status="fetched", time_range_s=cov["time_range_s"],
+                                               sha256=cov["sha256"], covers=cov["covers"])
+    if not all(cov["covers"].values()):
+        warnings.warn(f"the beam description made covers {cov['time_range_s']} s, not every requested time "
+                      f"{sorted(cov['covers'])} s: a fit at an uncovered time refuses its beams", stacklevel=3)
+
+
+# =====================================================================================================
 # The fetch
 # =====================================================================================================
 #: Options :func:`fetch_kinetic` sets itself (not passed through to :func:`.fetch.fetch_discharge`).
@@ -428,8 +734,10 @@ def _has_device(path, discharge):
 def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, efit_tree=None, profile_tree=None,
                   transport_tree=None, device=None, omas_root=None, kfiles=(), generate_kfile=True, efit_support_dir=None,
                   efit_setup=EFIT_SETUP_DEFAULT, efit_executable=EFIT_EXECUTABLE_DEFAULT, efit_grid=EFIT_GRID_DEFAULT,
-                  mse_certree=MSE_CERTREE_DEFAULT, kfile_scratch_dir=None, kfile_timeout_s=600, refetch=False,
-                  dry_run=False, execute=run_command, **more):
+                  mse_certree=MSE_CERTREE_DEFAULT, kfile_scratch_dir=None, kfile_timeout_s=600,
+                  make_beam_description=True, remake_beam_description=True, beam_trim_tmax=None, omfit_command=None,
+                  omfit_setup=OMFIT_SETUP_DEFAULT, omfit_pythonpath=(), beam_scratch_dir=None,
+                  beam_timeout_s=BEAM_TIMEOUT_S_DEFAULT, refetch=False, dry_run=False, execute=run_command, **more):
     '''Fetch everything a kinetic fit of one or more slices takes from the facility into the discharge file
     ``path`` (created when absent, added to when present; what it already holds is not fetched again).
 
@@ -465,6 +773,19 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, ef
     does not know) raises :class:`KfileGenerationError` after recording it, with the end of EFIT's log; the
     directory is then kept for inspection and named in the message.
 
+    Then, with ``make_beam_description=True`` (default), the IMAS ``nbi`` description of the discharge's beam lines
+    (the beam description the built-in fast-ion model takes) is made on the login host with OMFIT
+    (:func:`compose_beam_description`: the RABBIT module's beam-input route, run directly, about two minutes on one
+    core), its beam waveforms trimmed to :func:`beam_trim_window` of ``times`` (or ``beam_trim_tmax``), copied back
+    to :func:`beam_description_path` (``beam_description.h5`` beside the discharge file; in a case directory
+    :attr:`KineticCase.beam_description`) and recorded in the discharge file (item ``beam_description``, source
+    :data:`BEAM_DESCRIPTION_SOURCE`: file name, SHA-256, time range, trim window; :func:`.shot_file.time_coverage`
+    reports its coverage).  A recorded description that covers every requested time is not made again; one that
+    does not is made again with a covering window (unless ``remake_beam_description=False``: then reported, and
+    warned, as not covering).  A file at that path the discharge file does not record is refused
+    (:class:`KineticInputMissing`), never used or replaced.  A run that fails or times out raises
+    :class:`BeamDescriptionError` with the end of OMFIT's log after recording it; nothing partial is written.
+
     @param discharge Discharge number
     @param path The discharge file
     @param connection :class:`.fetch.Connection` (the user's open connection; its ``setup``, ``python`` and
@@ -493,12 +814,26 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, ef
     (:data:`MSE_CERTREE_DEFAULT`; written into both generations' snap namelists, used by the switch-on one)
     @param kfile_scratch_dir Absolute directory on the login host for the generation (default: the connection's)
     @param kfile_timeout_s Timeout of one EFIT run [s]
+    @param make_beam_description Make the beam description on the login host when it is not beside the discharge
+    file or does not cover ``times`` (default True; False: nothing about it is done)
+    @param remake_beam_description Make it again when the recorded one does not cover a requested time (default True)
+    @param beam_trim_tmax End of the trim window [s] (None: :func:`beam_trim_window`)
+    @param omfit_command The OMFIT launcher on the login host as an argument vector (required to make the beam
+    description; no default), e.g. ``["python", "-u", "<OMFIT source>/omfit/omfit.py"]``
+    @param omfit_setup Commands that prepare OMFIT on the login host (:data:`OMFIT_SETUP_DEFAULT`)
+    @param omfit_pythonpath Absolute directories on the login host put in front of ``PYTHONPATH`` for OMFIT (default
+    none)
+    @param beam_scratch_dir Absolute directory on the login host for the beam description's run (default: the
+    connection's)
+    @param beam_timeout_s Timeout of the OMFIT run [s] (:data:`BEAM_TIMEOUT_S_DEFAULT`)
     @param dry_run Return every command; run nothing, write nothing
     @param execute As :func:`.fetch.fetch_discharge`
     @result The report of :func:`.fetch.fetch_discharge` with ``"kfile_route"`` (``"supplied"``, ``"generated"``,
     ``"in file"``) and, when generating, ``"kfile_generation"`` (the commands and the k-files stored); with
     ``profile_tree`` also ``"kfile_mse_er_route"`` (``"generated"``, ``"in file"``, ``"not generated"``) and, when
-    generating them, ``"kfile_mse_er_generation"``
+    generating them, ``"kfile_mse_er_generation"``; ``"beam_description_route"`` (``"made"``, ``"present"``, ``"not
+    covering"``, ``"not made"``), ``items["beam_description"]`` and, when making it, ``"beam_description"`` (the
+    commands, the trim window, the run's directory)
     '''
     from .fetch import Connection
     discharge = int(discharge)
@@ -542,12 +877,19 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, ef
                 "no k-file: the fit's default uncertainty rules (ip_sigma='kfile', e_coil_sigma='kfile') take the "
                 "constants of a k-file of the discharge: pass kfiles=[...] (paths on the login host) or "
                 "generate_kfile=True, or use fetch_discharge directly")
+    bplan = _beam_description_plan(path, discharge, times, make=make_beam_description, remake=remake_beam_description,
+                                   refetch=refetch, trim_tmax=beam_trim_tmax)
+    if bplan["action"] == "make" and omfit_command is None:
+        raise KineticInputMissing(
+            f"the beam description is to be made ({bplan['reason']}): pass omfit_command=[...] (the OMFIT launcher on "
+            "the login host as a list of words), or make_beam_description=False and supply the beam description "
+            "yourself (documentation: 'Beam description')")
     fetch_kw = dict(efit_tree=tree, mse=True, equilibrium=True, beam_tree=beam_tree, kfiles=kfiles, device=device,
                     times=times, refetch=refetch, execute=execute, **more)
     kw = connection.compose_kwargs()
     pending = fetch_discharge(discharge, path, connection, dry_run=True, **fetch_kw)["commands"]
     check_cmds = []
-    if pending or gen:
+    if pending or gen or bplan["action"] == "make":
         trees = _named_trees(tree, beam_tree, more)
         tplan = compose_tree_check(discharge, trees, host=kw["host"], server=kw["server"],
                                    control_path=kw["control_path"], setup=kw["setup"], python=kw["python"],
@@ -582,6 +924,23 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, ef
         if item in gen:
             _generate_kfiles(discharge, path, connection, kw, report, item, usecer, gen[item], dry_run, execute,
                              **opts)
+    route = {"make": "made", "present": "present", "not covering": "not covering", "not made": "not made"}
+    report["beam_description_route"] = route[bplan["action"]]
+    if bplan["action"] == "make":
+        _make_beam_description(discharge, path, connection, kw, report, bplan, times, dry_run, execute,
+                               omfit_command=omfit_command, omfit_setup=omfit_setup, omfit_pythonpath=omfit_pythonpath,
+                               beam_scratch_dir=beam_scratch_dir, beam_timeout_s=beam_timeout_s)
+        if not dry_run and times:
+            report["coverage"] = {float(t): sf.time_coverage(path, float(t)) for t in times}
+    elif bplan["action"] in ("present", "not covering"):
+        cov = bplan["coverage"]
+        report["items"]["beam_description"] = {
+            "source": BEAM_DESCRIPTION_SOURCE, "path": bplan["path"], "time_range_s": cov["time_range_s"],
+            "sha256": cov["sha256"], "covers": cov["covers"],
+            "status": "present" if bplan["action"] == "present" else "does not cover"}
+        if bplan["action"] == "not covering":
+            report["items"]["beam_description"]["reason"] = bplan["reason"]
+            warnings.warn(f"{bplan['reason']} (remake_beam_description=False: not made again)", stacklevel=2)
     return report
 
 
@@ -682,6 +1041,11 @@ class KineticCase:
     def discharge_file(self):
         return os.path.join(self.directory, "discharge.h5")
 
+    @property
+    def beam_description(self):
+        '''The beam description beside the discharge file (``beam_description.h5``, made by :func:`fetch_kinetic`)'''
+        return os.path.join(self.directory, BEAM_DESCRIPTION_FILE)
+
     def slice_dir(self, t):
         '''The directory of the slice at ``t`` [s]: ``t<ms, 5 digits>`` (created)'''
         d = os.path.join(self.directory, f"t{int(round(float(t) * 1e3)):05d}")
@@ -690,9 +1054,10 @@ class KineticCase:
 
 
 def kinetic_case(root, discharge):
-    '''A case directory ``<root>/<discharge>/`` (created): ``discharge.h5`` (the discharge file) and per slice
-    ``t<ms>/`` with ``record.json``, ``fit.geqdsk`` (the fit's g-file) and ``efit.geqdsk`` (the EFIT run's g-file,
-    the anchor).  Paths only.'''
+    '''A case directory ``<root>/<discharge>/`` (created): ``discharge.h5`` (the discharge file),
+    ``beam_description.h5`` (the IMAS ``nbi`` description of the beam lines, made by :func:`fetch_kinetic`) and per
+    slice ``t<ms>/`` with ``record.json``, ``fit.geqdsk`` (the fit's g-file) and ``efit.geqdsk`` (the EFIT run's
+    g-file, the anchor).  Paths only.'''
     case = KineticCase(str(root), int(discharge))
     os.makedirs(case.directory, exist_ok=True)
     return case
@@ -1260,7 +1625,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     used with that acknowledged); the first solve's pressure the kinetic thermal plus fast-ion pressure; one thread.
 
     @param discharge_file The discharge file, or a :class:`KineticCase` (its file; ``out_dir`` then defaults to the
-    slice's directory)
+    slice's directory, and ``beam_description`` with the built-in fast-ion model to the case's
+    :attr:`KineticCase.beam_description` when that file exists; the record says so, with ``from_case`` and whether
+    the discharge file records that file, ``recorded_by_fetch``)
     @param t Slice time [s] (a stored EFIT time)
     With ``profile_source="profile_fits"`` (named by the caller; never chosen automatically) the kinetic profiles
     are the discharge file's profile fits instead (module docstring, "Profile source"): n_e, T_e, T_i (the carbon
@@ -1303,8 +1670,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     the record is ``record["fast_ion_source"]``.
 
     @param beam_description The IMAS ``nbi`` description of the discharge's beam lines (HDF5, OMAS layout; required
-    with the built-in fast-ion model; optional with ``fast_ion_source="transport_code"``, where the built-in model then
-    runs for comparison only)
+    with the built-in fast-ion model -- given a case, the case's file when this is None --; optional with
+    ``fast_ion_source="transport_code"``, where the built-in model then runs for comparison only and a case's file is
+    not taken unless passed here); an explicit path always wins
     @param ida_lite The discharge's IDA-lite profile file (required with ``profile_source="ida_lite"``; refused with
     the profile fits)
     @param profile_source :data:`PROFILE_SOURCES`: ``"ida_lite"`` (default) or ``"profile_fits"`` (explicit only)
@@ -1333,9 +1701,14 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
         raise KineticOverrideRefused(f"on_refusal must be one of {ON_REFUSAL}")
     if write_gfile not in WRITE_GFILE:
         raise KineticOverrideRefused(f"write_gfile must be one of {WRITE_GFILE}")
+    bd_case = None
     if isinstance(discharge_file, KineticCase):
         if out_dir is None:
             out_dir = discharge_file.slice_dir(t)
+        if beam_description is None and fast_ion_source != "transport_code":
+            bd_case = discharge_file.beam_description
+            if os.path.isfile(bd_case):
+                beam_description = bd_case
         discharge_file = discharge_file.discharge_file
     vals, fe_rec = resolve_settings(overrides)
     _check_grid_settings(vals, overrides)
@@ -1353,7 +1726,12 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
         if what == "beam_description" and fast_ion_source == "transport_code" and p is None:
             continue
         if p is None or not os.path.isfile(str(p)):
-            raise KineticInputMissing(f"{what}: {p!r} is not a file: pass {what}=<path> (required, no default)")
+            more_text = ""
+            if what == "beam_description" and bd_case is not None:
+                more_text = (f"; the case's {bd_case} is absent: make it with fetch_kinetic(..., omfit_command=[...]) "
+                             "or by hand (documentation: 'Beam description')")
+            raise KineticInputMissing(f"{what}: {p!r} is not a file: pass {what}=<path> (required, no default)"
+                                      + more_text)
     export_on = _check_export_mesh(export_mesh, mesh)
     if profile_source == "ida_lite":
         if ida_lite is None or not os.path.isfile(str(ida_lite)):
@@ -1388,6 +1766,12 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
                                                           sha256=_sha256(ida_lite)),
            "beam_description": None if beam_description is None else dict(path=os.path.abspath(str(beam_description)),
                                                                           sha256=_sha256(beam_description))}
+    if bd_case is not None and beam_description is not None:
+        frec = _recorded_beam_description(discharge_file)
+        rec["beam_description"].update(
+            from_case=True, recorded_by_fetch=bool(frec and frec.get("sha256") == rec["beam_description"]["sha256"]),
+            fetch_record=None if frec is None else {k: frec.get(k) for k in ("file", "sha256", "time_range_s",
+                                                                             "trim_window_s", "route", "updated_utc")})
     paths = {}
     if out_dir is not None:
         os.makedirs(out_dir, exist_ok=True)

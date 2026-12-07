@@ -280,6 +280,7 @@ def fetch(tmp_path, device, name="d.h5", host=None, **kw):
     path = str(tmp_path / name)
     kw.setdefault("times", [T])
     kw.setdefault("efit_support_dir", "/efit/support")
+    kw.setdefault("make_beam_description", False)              # the beam description's own tests set it
     rep = d3d.fetch_kinetic(5, path, sfile.conn(tmp_path), efit_tree=TREE, beam_tree="NB", device=device,
                             execute=host or kinetic_host(), **kw)
     return path, rep
@@ -389,7 +390,7 @@ def test_fetch_kinetic_dry_run_and_refusals(tmp_path, device):
     assert rep["items"]["kfiles"]["status"] == "would generate" and len(rep["commands"]) == 2 + 4 + 6
     assert rep["tree_check"]["status"] == "would check"
     c = sfile.conn(tmp_path)
-    kw = dict(efit_tree=TREE, beam_tree="NB", execute=fake)
+    kw = dict(efit_tree=TREE, beam_tree="NB", execute=fake, make_beam_description=False)
     p = str(tmp_path / "e.h5")
     with pytest.raises(d3d.KineticInputMissing, match="no machine description"):
         d3d.fetch_kinetic(5, p, c, times=[T], efit_support_dir="/s", **kw)
@@ -944,7 +945,7 @@ def test_kinetic_case_layout(tmp_path, device):
     case = d3d.kinetic_case(str(tmp_path / "cases"), 5)
     assert case.discharge_file == str(tmp_path / "cases" / "5" / "discharge.h5")
     d3d.fetch_kinetic(5, case.discharge_file, sfile.conn(tmp_path), times=[T], efit_tree=TREE, beam_tree="NB",
-                      device=device, efit_support_dir="/s", execute=kinetic_host())
+                      device=device, efit_support_dir="/s", execute=kinetic_host(), make_beam_description=False)
     fit = d3d.fit_kinetic_slice(case, T, setup_only=True, **inputs(tmp_path))
     d = tmp_path / "cases" / "5" / "t02510"
     assert fit.paths == {"record": str(d / "record.json"), "anchor_gfile": str(d / "efit.geqdsk")}
@@ -958,12 +959,13 @@ def test_tree_check_before_the_pull(tmp_path, device):
     fake = kinetic_host(bad_trees=("NOBEAMS",))
     with pytest.raises(d3d.TreeNotFound, match=r"^tree NOBEAMS cannot be opened for discharge 5 on the data server"):
         d3d.fetch_kinetic(5, str(tmp_path / "d.h5"), sfile.conn(tmp_path), times=[T], efit_tree=TREE,
-                          beam_tree="NOBEAMS", device=device, execute=fake)
+                          beam_tree="NOBEAMS", device=device, execute=fake, make_beam_description=False)
     assert [k for k, _ in fake.calls] == ["check", "tree_check"] and not os.path.exists(tmp_path / "d.h5")
     two = kinetic_host(bad_trees=("NOBEAMS", "NOPROF"))
     with pytest.raises(d3d.TreeNotFound, match=r"^trees NOBEAMS, NOPROF cannot be opened for discharge 5"):
         d3d.fetch_kinetic(5, str(tmp_path / "e.h5"), sfile.conn(tmp_path), times=[T], efit_tree=TREE,
-                          beam_tree="NOBEAMS", profile_tree="NOPROF", device=device, execute=two)
+                          beam_tree="NOBEAMS", profile_tree="NOPROF", device=device, execute=two,
+                          make_beam_description=False)
     assert [k for k, _ in two.calls] == ["check", "tree_check"]
 
 
@@ -976,7 +978,8 @@ def test_beam_tree_and_efit_support_defaults(tmp_path, device):
     assert "efit_support_dir" not in d3d.KINETIC_DEFAULTS and not hasattr(d3d, "EFIT_SUPPORT_DIR_DEFAULT")
     fake = kinetic_host()
     path = str(tmp_path / "d.h5")
-    rep = d3d.fetch_kinetic(5, path, sfile.conn(tmp_path), times=[T], efit_tree=TREE, device=device, execute=fake)
+    rep = d3d.fetch_kinetic(5, path, sfile.conn(tmp_path), times=[T], efit_tree=TREE, device=device, execute=fake,
+                            make_beam_description=False)
     script = shlex.split([a for k, a in fake.calls if k == "generate"][0][-1])[3]
     assert "export link_efit=" + shlex.quote(kinetic_fit.EFIT_SUPPORT_DIR_DEFAULT) in script
     assert rep["kfile_generation"]["options"]["efit_support_dir"] is None
@@ -984,7 +987,7 @@ def test_beam_tree_and_efit_support_defaults(tmp_path, device):
     assert "NB" in data["beams"] and not data.get("profiles")
     fake2 = kinetic_host()
     d3d.fetch_kinetic(5, str(tmp_path / "p.h5"), sfile.conn(tmp_path), times=[T], efit_tree=TREE, device=device,
-                      profile_tree="PROF", execute=fake2)
+                      profile_tree="PROF", execute=fake2, make_beam_description=False)
     assert list(d3d.read_shot_file(str(tmp_path / "p.h5"))["profiles"]) == ["PROF"]
     assert shlex.split(shlex.split(fake2.calls[1][1][-1])[3])[-3:] == [TREE, "NB", "PROF"]
 
@@ -996,7 +999,7 @@ def test_profile_fits_only_when_named(tmp_path, device):
     refused (nothing of that route comes from it).'''
     path = str(tmp_path / "d.h5")
     d3d.fetch_kinetic(5, path, sfile.conn(tmp_path), times=[T], efit_tree=TREE, device=device, profile_tree="PROF",
-                      execute=kinetic_host())
+                      execute=kinetic_host(), make_beam_description=False)
     ins = inputs(tmp_path)
     ida = ins.pop("ida_lite")
     with pytest.raises(d3d.KineticInputMissing, match="profile_source='profile_fits' \\(an explicit alternative"):
@@ -1618,3 +1621,264 @@ def test_export_failure_writes_no_export_file(tmp_path, device, fake_fit, fake_e
     else:
         assert x["status"] == "not_converged" and "failed to converge" in x["error"]
         assert not any(c[0] == "write" for c in fake_export["calls"])
+
+
+# ------------------------------------------------------------------------------------------------ beam description
+OMFIT = ["python", "-u", "/omfit/omfit.py"]
+
+
+def nbi_window_description(path, tmax, power_scale=1.0):
+    '''The description of :func:`nbi_description` on a time base 0 .. ``tmax`` s (as the beam module trims it)'''
+    ti = np.linspace(0.0, tmax, int(round(tmax / 0.01)) + 1)
+    with h5py.File(path, "w") as f:
+        f["nbi/time"] = ti
+        for i, (name, p, direction) in enumerate((("30L", 2e6, 1), ("21L_UP", 1e6, -1))):
+            readers._unit(f, i, name, power_scale * p * np.ones(ti.size), 8.0e4 * np.ones(ti.size),
+                          direction=direction)
+            del f[f"nbi/unit/{i}/beam_current_fraction/data"]
+            f[f"nbi/unit/{i}/beam_current_fraction/data"] = np.array([[5.0] * ti.size, [3.0] * ti.size,
+                                                                     [2.0] * ti.size])
+    return str(path)
+
+
+class BeamHost(KfileHost):
+    '''The fake login host of the k-file tests, plus the beam description: "OMFIT" (not run) writes the description
+    of :func:`nbi_window_description` up to the command's trim_tmax into the run's directory, after checking that
+    the uploaded script is the module's; ``beam_fail``: return code and standard error of a failed run instead (no
+    file written).  ``beam_runs`` records the parsed OMFIT arguments.'''
+
+    def __init__(self, mds, beam_fail=None, **kw):
+        super().__init__(mds, **kw)
+        self.beam_fail, self.beam_runs = beam_fail, []
+
+    def __call__(self, argv, timeout, stdout=None):
+        words = shlex.split(argv[-1])
+        if words[:3] == ["bash", "-l", "-c"] and "oft_d3d_beam_description.py" in words[3]:
+            n = len(self.calls) + 1
+            self.calls.append(("beam", list(argv)))
+            if n in self.timeout_at:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            tok = shlex.split(words[3])
+            rdir = tok[tok.index("cd") + 2]
+            assert tok[tok.index("printf") + 2] == d3d.OMFIT_BEAM_SCRIPT
+            i = tok.index("timeout")
+            args = dict(a.split("=", 1) for a in tok[i + 6:i + 10])
+            self.beam_runs.append(dict(args, timeout=tok[i + 1], launcher=tok[i + 2:i + 5], script=tok[i + 5]))
+            if self.beam_fail is not None:
+                return Proc(*self.beam_fail)
+            os.makedirs(rdir, exist_ok=True)
+            nbi_window_description(os.path.join(rdir, f"nbi_ods_{args['shot']}.h5"), float(args["trim_tmax"]))
+            return Proc(0)
+        return super().__call__(argv, timeout, stdout)
+
+
+def beam_host(**kw):
+    host = kinetic_host()
+    return BeamHost(host.mds, **kw)
+
+
+def beam_fetch(tmp_path, device, host, name="d.h5", **kw):
+    kw.setdefault("make_beam_description", True)
+    kw.setdefault("omfit_command", OMFIT)
+    return fetch(tmp_path, device, name=name, host=host, **kw)
+
+
+def test_beam_description_made_on_the_login_host(tmp_path, device):
+    '''After the k-files: ONE remote run (the module's OMFIT script uploaded into a new directory of its own, OMFIT's
+    environment and PYTHONPATH, the launcher under timeout with the trim window, its output tested), one copy back
+    and the removal of the directory, each after the connection check; the description lands beside the discharge
+    file, is recorded with its SHA-256, time range and trim window, and a second call runs nothing.'''
+    fake = beam_host()
+    path, rep = beam_fetch(tmp_path, device, fake, omfit_pythonpath=["/opt/omas", "/opt/more"])
+    kinds = [k for k, _ in fake.calls]
+    assert kinds[-6:] == ["check", "beam", "check", "cat", "check", "rm"] and kinds.count("beam") == 1
+    assert rep["beam_description_route"] == "made" and rep["items"]["beam_description"]["status"] == "fetched"
+    local = str(tmp_path / "beam_description.h5")
+    assert d3d.beam_description_path(path) == local and os.path.isfile(local)
+    argv = [a for k, a in fake.calls if k == "beam"][0]
+    assert argv[:3] == ["ssh", "-S", "/sock"] and "BatchMode=yes" in argv and "ProxyCommand=false" in argv
+    script = shlex.split(argv[-1])[3]
+    rdir = rep["beam_description"]["remote_dir"]
+    assert rdir.startswith(str(tmp_path / "scratch") + "/d3d_beams_5_")
+    assert script.startswith(f"mkdir -p -- {rdir} && cd -- {rdir} && rm -f -- nbi_ods_5.h5 "
+                             "omfit_beam_description.log && printf %s ")
+    assert ("module purge >> omfit_beam_description.log 2>&1 ; module load omfit >> omfit_beam_description.log 2>&1"
+            in script)
+    assert "export PYTHONPATH=/opt/omas:/opt/more\"${PYTHONPATH:+:$PYTHONPATH}\"" in script
+    assert (f"OPENBLAS_NUM_THREADS=1 timeout 900 python -u /omfit/omfit.py oft_d3d_beam_description.py shot=5 "
+            f"{shlex.quote('output_path=' + repr(rdir))} trim_tmin=0.0 trim_tmax=6.0 >> omfit_beam_description.log "
+            "2>&1 ; rc=$?") in script
+    assert 'test "$rc" = 0 && test -s nbi_ods_5.h5 ||' in script and "tail -n 60" in script and "exit 3" in script
+    run = fake.beam_runs[0]
+    assert run["launcher"] == OMFIT and run["output_path"] == repr(rdir) and run["trim_tmax"] == "6.0"
+    copy = [a for k, a in fake.calls if k == "cat"][-1]
+    assert shlex.split(copy[-1]) == ["cat", "--", rdir + "/nbi_ods_5.h5"]
+    assert not os.path.exists(rdir) and not os.path.exists(path + ".transfer")
+    # the record
+    st = d3d.read_shot_file(path)["meta"]["status"]["beam_description"]["RABBIT"]
+    assert st["status"] == "fetched" and st["file"] == "beam_description.h5" and st["route"] == "made"
+    assert st["sha256"] == kinetic_fit_module()._sha256(local) and st["time_range_s"] == [0.0, 6.0]
+    assert st["trim_window_s"] == [0.0, 6.0] and st["units"] == ["30L", "21L_UP"]
+    assert st["requested_times_s"] == [T]
+    req = d3d.read_shot_file(path)["meta"]["requests"]
+    last = req[sorted(req)[-1]]["request"]
+    assert last["outcome"] == "done" and last["options"]["omfit_command"] == OMFIT
+    assert last["options"]["trim_window_s"] == [0.0, 6.0] and last["commands"] == rep["beam_description"]["commands"]
+    assert re.search(r"beam_description RABBIT: fetched \(file beam_description.h5 beside this file, time 0 \.\. 6 s",
+                     d3d.describe_shot_file(path))
+    cov = d3d.time_coverage(path, T)["beam_description"]["RABBIT"]
+    assert cov["covered"] is True and cov["range_s"] == [0.0, 6.0]
+    assert d3d.time_coverage(path, 6.5)["beam_description"]["RABBIT"]["covered"] is False
+    assert rep["coverage"][T]["beam_description"]["RABBIT"]["covered"] is True
+    # present and covering: nothing runs
+    again = beam_host()
+    rep2 = beam_fetch(tmp_path, device, again)[1]
+    assert again.calls == [] and rep2["beam_description_route"] == "present"
+    assert rep2["items"]["beam_description"]["status"] == "present"
+    # nothing about it without the option, and the option's commands are absent from the k-file call sequence
+    rep3 = beam_fetch(tmp_path, device, beam_host(), make_beam_description=False)[1]
+    assert rep3["beam_description_route"] == "not made" and "beam_description" not in rep3["items"]
+
+
+def kinetic_fit_module():
+    from OpenFUSIONToolkit.machines.d3d import kinetic_fit
+    return kinetic_fit
+
+
+def test_beam_trim_window_rule(tmp_path, device):
+    '''Start 0; end the latest time plus 0.5 s, never before the module's 6.0 s; a stated end wins unless it ends
+    before the latest time'''
+    assert d3d.beam_trim_window([2.495]) == (0.0, 6.0) and d3d.beam_trim_window() == (0.0, 6.0)
+    assert d3d.beam_trim_window([2.5, 7.0]) == (0.0, 7.5)
+    assert d3d.beam_trim_window([2.5], trim_tmax=8.0) == (0.0, 8.0)
+    with pytest.raises(d3d.KineticOverrideRefused, match="beam_trim_tmax"):
+        d3d.beam_trim_window([6.5], trim_tmax=6.0)
+    fake = beam_host()
+    rep = beam_fetch(tmp_path, device, fake, times=[6.81])[1]
+    assert fake.beam_runs[0]["trim_tmax"] == repr(6.81 + 0.5) and rep["beam_description"]["options"][
+        "trim_window_s"] == [0.0, 6.81 + 0.5]
+    os.makedirs(tmp_path / "other")
+    fake2 = beam_host()
+    beam_fetch(tmp_path, device, fake2, name="other/e.h5", times=[T], beam_trim_tmax=9.0)
+    assert fake2.beam_runs[0]["trim_tmax"] == "9.0" and os.path.isfile(tmp_path / "other" / "beam_description.h5")
+
+
+def test_beam_description_not_covering_is_made_again(tmp_path, device):
+    '''A recorded description that does not cover a requested time: reported and warned with
+    remake_beam_description=False (nothing runs for it), made again with a covering window otherwise (replacing
+    the file only once the new one is copied and read)'''
+    path, _ = beam_fetch(tmp_path, device, beam_host())
+    local = str(tmp_path / "beam_description.h5")
+    sha0 = d3d.read_shot_file(path)["meta"]["status"]["beam_description"]["RABBIT"]["sha256"]
+    fake = beam_host()
+    with pytest.warns(UserWarning, match="not the slice time"):
+        rep = beam_fetch(tmp_path, device, fake, times=[T, 6.4], remake_beam_description=False)[1]
+    assert "beam" not in [k for k, _ in fake.calls] and rep["beam_description_route"] == "not covering"
+    assert rep["items"]["beam_description"]["status"] == "does not cover"
+    assert rep["items"]["beam_description"]["covers"] == {T: True, 6.4: False}
+    fake = beam_host()
+    rep = beam_fetch(tmp_path, device, fake, times=[T, 6.4])[1]
+    assert [k for k, _ in fake.calls].count("beam") == 1 and fake.beam_runs[0]["trim_tmax"] == repr(6.4 + 0.5)
+    assert rep["beam_description_route"] == "made" and "6.4" in rep["beam_description"]["reason"]
+    st = d3d.read_shot_file(path)["meta"]["status"]["beam_description"]["RABBIT"]
+    assert st["sha256"] != sha0 and st["sha256"] == kinetic_fit_module()._sha256(local)
+    assert st["time_range_s"] == [0.0, pytest.approx(6.9)]
+    assert d3d.beam_description_coverage(local, [6.4])["covers"] == {6.4: True}
+
+
+def test_beam_description_refusals_before_any_command(tmp_path, device):
+    '''No launcher, or a file beside the discharge file that the discharge file does not record: refused before any
+    command; the file is left as it is'''
+    fake = beam_host()
+    with pytest.raises(d3d.KineticInputMissing, match="omfit_command"):
+        beam_fetch(tmp_path, device, fake, omfit_command=None)
+    assert fake.calls == [] and not os.path.exists(tmp_path / "d.h5")
+    local = nbi_window_description(tmp_path / "beam_description.h5", 6.0)
+    sha = kinetic_fit_module()._sha256(local)
+    with pytest.raises(d3d.KineticInputMissing, match="does not record it"):
+        beam_fetch(tmp_path, device, fake)
+    assert fake.calls == [] and kinetic_fit_module()._sha256(local) == sha
+    os.remove(local)
+    with pytest.raises(ValueError, match="argument vector"):
+        beam_fetch(tmp_path, device, fake, omfit_command="python omfit.py", dry_run=True)
+    assert fake.calls == []
+
+
+def test_beam_description_dry_run(tmp_path, device):
+    '''dry_run lists the three beam commands (each after its connection check) and writes nothing'''
+    fake = beam_host()
+    rep = beam_fetch(tmp_path, device, fake, dry_run=True)[1]
+    assert fake.calls == [] and not os.path.exists(tmp_path / "d.h5")
+    assert not os.path.exists(tmp_path / "beam_description.h5")
+    assert rep["items"]["beam_description"]["status"] == "would make" and len(rep["commands"]) == 2 + 4 + 6 + 6
+    assert rep["commands"][-6:] == rep["beam_description"]["commands"]
+    assert rep["beam_description"]["options"]["trim_window_s"] == [0.0, 6.0]
+
+
+@pytest.mark.parametrize("how", ["failed", "timeout"])
+def test_beam_description_failure(tmp_path, device, how):
+    '''A run that fails (OMFIT's log tail in the message) or times out: BeamDescriptionError after recording it,
+    nothing retried, nothing written beside the discharge file (an existing description kept), the run's directory
+    kept and named; everything else stored'''
+    tail = "Traceback (most recent call last):\n" + "x" * 1500 + "\nKeyError: 'trim_tmax'"
+    kw = dict(beam_fail=(3, ("OMFIT gave no beam description nbi_ods_5.h5 (its exit code follows; 124: timed out "
+                             "after 900 s); end of its log: 1\n" + tail).encode())) if how == "failed" else {}
+    fake = beam_host(**kw)
+    if how == "timeout":
+        fetch(tmp_path, device, host=beam_host())       # everything else first: then check, tree_check, check, beam
+        fake.timeout_at = {4}
+    match = "KeyError: 'trim_tmax'" if how == "failed" else "timed out after 1500 s"
+    with pytest.raises(d3d.BeamDescriptionError, match=match) as err:
+        beam_fetch(tmp_path, device, fake)
+    assert "kept on the login host" in str(err.value) and "nothing was retried" in str(err.value)
+    if how == "failed":
+        assert "Traceback" in str(err.value)                     # the log tail is not cut to 400 characters
+    kinds = [k for k, _ in fake.calls]
+    assert kinds.count("beam") == 1 and kinds[-1] == "beam" and "rm" not in kinds[kinds.index("beam"):]
+    assert not os.path.exists(tmp_path / "beam_description.h5")
+    data = d3d.read_shot_file(str(tmp_path / "d.h5"))
+    st = data["meta"]["status"]["beam_description"]["RABBIT"]
+    assert st["status"] == "failed" and match.split()[0] in st["reason"]
+    assert data["meta"]["status"]["kfiles"][TREE]["status"] == "fetched"
+    assert "beam_description" not in d3d.time_coverage(str(tmp_path / "d.h5"), T)
+
+
+def test_failed_remake_keeps_the_description(tmp_path, device):
+    path, _ = beam_fetch(tmp_path, device, beam_host())
+    local = str(tmp_path / "beam_description.h5")
+    sha = kinetic_fit_module()._sha256(local)
+    with pytest.raises(d3d.BeamDescriptionError, match=f"{local} is unchanged"):
+        beam_fetch(tmp_path, device, beam_host(beam_fail=(3, b"end of its log: 1")), refetch=True)
+    assert kinetic_fit_module()._sha256(local) == sha
+
+
+def test_fit_takes_the_case_beam_description(tmp_path, device):
+    '''Given a case without beam_description=, the fit takes the case's file and records it (path, SHA-256, from the
+    case, recorded by the fetch); an explicit path wins; a case without the file is refused, naming it'''
+    case = d3d.kinetic_case(str(tmp_path / "cases"), 5)
+    ins = inputs(tmp_path)
+    explicit = ins.pop("beam_description")
+    kw = dict(times=[T], efit_tree=TREE, beam_tree="NB", device=device, efit_support_dir="/s")
+    d3d.fetch_kinetic(5, case.discharge_file, sfile.conn(tmp_path), execute=beam_host(), make_beam_description=False,
+                      **kw)
+    with pytest.raises(d3d.KineticInputMissing, match="the case's .*beam_description.h5 is absent"):
+        d3d.fit_kinetic_slice(case, T, setup_only=True, **ins)
+    d3d.fetch_kinetic(5, case.discharge_file, sfile.conn(tmp_path), execute=beam_host(), omfit_command=OMFIT, **kw)
+    assert case.beam_description == str(tmp_path / "cases" / "5" / "beam_description.h5")
+    assert os.path.isfile(case.beam_description)
+    fit = d3d.fit_kinetic_slice(case, T, setup_only=True, **ins)
+    r = fit.record["beam_description"]
+    assert r["path"] == case.beam_description and r["from_case"] is True and r["recorded_by_fetch"] is True
+    assert r["sha256"] == kinetic_fit_module()._sha256(case.beam_description)
+    assert r["fetch_record"]["trim_window_s"] == [0.0, 6.0]
+    assert fit.record["beams"]["beams"]["description"]["path"] == case.beam_description
+    # the same inputs as with the explicit path to the same file
+    same = d3d.fit_kinetic_slice(case.discharge_file, T, setup_only=True, beam_description=case.beam_description,
+                                 **ins)
+    assert same.record["beam_description"] == {"path": case.beam_description, "sha256": r["sha256"]}
+    js = kinetic_fit_module().jsonable
+    assert json.dumps(js(fit.record["beams"]), sort_keys=True) == json.dumps(js(same.record["beams"]), sort_keys=True)
+    # an explicit path wins over the case's file
+    other = d3d.fit_kinetic_slice(case, T, setup_only=True, beam_description=explicit, **ins)
+    assert other.record["beam_description"] == {"path": os.path.abspath(explicit),
+                                                "sha256": kinetic_fit_module()._sha256(explicit)}

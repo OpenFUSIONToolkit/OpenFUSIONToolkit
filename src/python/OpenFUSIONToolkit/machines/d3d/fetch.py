@@ -459,9 +459,9 @@ def run_command(argv, timeout, stdout=None):
                               timeout=timeout, check=False)
 
 
-def run_fetch(plan, execute):
+def run_fetch(plan, execute, stderr_chars=400):
     '''Run a :class:`FetchPlan` with ``execute(argv, timeout=..., stdout=...)`` (e.g. :func:`run_command`; required,
-    no default).
+    no default).  A failed step's message ends with the last ``stderr_chars`` characters of its standard error.
 
     Runs the steps in order and stops at the first failure with :class:`FetchError` (no retry; nothing further is
     run on the remote host, and the message names a remote file left behind).  A step that exceeds its timeout or
@@ -488,7 +488,8 @@ def run_fetch(plan, execute):
                 hint = " -- the ssh connection you opened is not open (or not yours): " + OPEN_A_CONNECTION
             err = getattr(res, "stderr", None) if rc is not None else None
             if err:
-                hint += " -- " + (err.decode(errors="replace") if isinstance(err, bytes) else str(err)).strip()[-400:]
+                text = err.decode(errors="replace") if isinstance(err, bytes) else str(err)
+                hint += " -- " + text.strip()[-int(stderr_chars):]
             if pulled:
                 hint += f"; the remote file {plan.remote_file} may remain: remove it yourself"
             raise FetchError(f"fetch step '{name}' failed ({what}){hint}; stopped, nothing retried", step=name,

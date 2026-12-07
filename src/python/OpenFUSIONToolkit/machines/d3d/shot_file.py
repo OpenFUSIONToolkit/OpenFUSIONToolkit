@@ -26,6 +26,10 @@ Layout (every group and dataset name below is fixed; ``<tree>`` is the tree name
 | ``/transport_code/<tree>/run/<NODE>`` | the transport-code run's own nodes: times, success flags, good times, label (opt-in, with the points) |
 | ``/extra/<tree>/<nNNN>`` | further nodes the user named (opt-in) |
 
+The beam description (the IMAS ``nbi`` description of the beam lines, tens of MB) is not stored in the file: it is
+the file ``beam_description.h5`` beside it, and the file holds only its record, the status of the item
+``beam_description`` (file name, SHA-256, time range of ``nbi/time``, trim window and the request that made it).
+
 A node is a group with datasets ``data`` and, when the server gave them, ``dim0`` and ``dim1``, and the attributes
 ``tree``, ``expression`` (the exact node expression), ``item``, ``status`` (``fetched`` or ``not available``),
 ``reason`` (the server's error when not available), ``units``, ``dim0_units``, ``dim1_units`` (as the server
@@ -54,7 +58,7 @@ FILE_FORMAT = "OpenFUSIONToolkit DIII-D discharge file"
 FORMAT_VERSION = 2
 #: What can be fetched; ``magnetics`` is required, the others are opt-in.
 ITEMS = ("magnetics", "mse", "equilibrium", "kfiles", "kfiles_mse_er", "thomson", "profiles", "profile_fit_points",
-         "beams", "transport_code", "extra")
+         "beams", "transport_code", "extra", "beam_description")
 #: The k-file items (text nodes, :func:`add_kfile`): ``kfiles`` (any k-file of the run; the bit rules take their
 #: constants from it) and ``kfiles_mse_er`` (only k-files whose text switches EFIT's own MSE E_r correction on,
 #: ``MSE_USECER = 1``: their ``TGAMMA`` is EFIT's corrected angle).  The two are stored apart, so a k-file of one
@@ -518,7 +522,8 @@ def time_base(node, data=None):
 def time_coverage(data, t, items=None):
     '''Whether each fetched item covers the slice time ``t`` [s]: per item and source, the time range of its first
     timed node and whether ``t`` lies inside it (EFIT items: whether ``t`` is a stored EFIT time within 1e-6 s, with
-    the nearest stored times).  A report; it steers nothing.'''
+    the nearest stored times; the beam description: whether ``t`` lies inside the time range of its ``nbi/time`` as
+    recorded when it was stored).  A report; it steers nothing.'''
     data = _as_data(data)
     out = {}
     for item, by_src in status(data).items():
@@ -526,6 +531,13 @@ def time_coverage(data, t, items=None):
             continue
         for src, rec in by_src.items():
             if rec.get("status") != "fetched" or item in KFILE_ITEMS:
+                continue
+            if item == "beam_description":
+                lo, hi = (float(x) for x in rec["time_range_s"])
+                out.setdefault(item, {})[src] = {"covered": bool(lo - 1e-9 <= t <= hi + 1e-9), "range_s": [lo, hi],
+                                                 "rule": "inside the time range of the description's nbi/time",
+                                                 "file": rec.get("file"), "sha256": rec.get("sha256"),
+                                                 "trim_window_s": rec.get("trim_window_s")}
                 continue
             r = {"covered": None, "reason": "no timed node"}
             for _, n in iter_nodes(data):
@@ -571,6 +583,10 @@ def describe_shot_file(data):
             n_na = sum(1 for _, n in nodes if n.get("item") == item and n.get("tree") == src
                        and n.get("status") != "fetched")
             line = f"  {item:15s} {src}: {rec['status']} ({n_ok} nodes stored, {n_na} not available)"
+            if item == "beam_description" and rec.get("status") == "fetched":
+                line = (f"  {item:15s} {src}: {rec['status']} (file {rec.get('file')} beside this file, time "
+                        f"{rec['time_range_s'][0]:g} .. {rec['time_range_s'][1]:g} s, trim window "
+                        f"{rec.get('trim_window_s')} s, sha256 {str(rec.get('sha256'))[:12]})")
             if rec.get("reason"):
                 line += f" -- {rec['reason']}"
             lines.append(line)

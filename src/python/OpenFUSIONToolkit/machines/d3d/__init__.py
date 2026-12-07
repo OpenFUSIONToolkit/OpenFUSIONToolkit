@@ -111,7 +111,11 @@ from .kinetic_fit import (EFIT_EXECUTABLE_DEFAULT, EFIT_GRID_DEFAULT, EFIT_SETUP
                           KineticOverrideRefused, KineticSliceFit, SolverOutputBuffered, ExportSolveWarning, FIT_MESH_GFILE,
                           EXPORT_STATE_FILE,
                           TreeNotFound, compose_kfile_generation, compose_tree_check, device_for_discharge, edit_snap_namelist, fetch_kinetic,
-                          fit_kinetic_slice, kfile_name, kinetic_case, resolve_settings)
+                          fit_kinetic_slice, kfile_name, kinetic_case, resolve_settings,
+                          BEAM_DESCRIPTION_FILE, BEAM_DESCRIPTION_SOURCE, BEAM_TIMEOUT_S_DEFAULT, BEAM_TRIM_MARGIN_S,
+                          BEAM_TRIM_TMAX_DEFAULT_S, BEAM_TRIM_TMIN_S, OMFIT_BEAM_SCRIPT, OMFIT_SETUP_DEFAULT,
+                          BeamDescriptionError, beam_description_coverage, beam_description_path, beam_trim_window,
+                          compose_beam_description)
 from .profiles import (IDA_LITE_QUANTITIES, IDA_LITE_RAW_POINTS, IDA_LITE_VARIABLES, BeamSplitOutsideWindow,
                        IdaLiteNotCovered, beam_optics_from_nbi_ids, beams_from_nbi_ids, er_correct_mse,
                        ida_lite_midplane_radius, ida_lite_mse_er, ida_lite_profiles, ida_lite_zeff_inputs,
@@ -161,6 +165,9 @@ __all__ = [
     "KfileGenerationError", "TreeNotFound", "compose_kfile_generation", "compose_tree_check", "edit_snap_namelist", "kfile_name", "device_for_discharge",
     "resolve_settings", "EFIT_SETUP_DEFAULT", "EFIT_EXECUTABLE_DEFAULT", "EFIT_GRID_DEFAULT", "MSE_USECER_DEFAULT",
     "MSE_CERTREE_DEFAULT", "PROFILE_SOURCES", "KFILE_KINDS",
+    "BEAM_DESCRIPTION_FILE", "BEAM_DESCRIPTION_SOURCE", "BEAM_TIMEOUT_S_DEFAULT", "BEAM_TRIM_MARGIN_S",
+    "BEAM_TRIM_TMAX_DEFAULT_S", "BEAM_TRIM_TMIN_S", "OMFIT_BEAM_SCRIPT", "OMFIT_SETUP_DEFAULT", "BeamDescriptionError",
+    "beam_description_coverage", "beam_description_path", "beam_trim_window", "compose_beam_description",
     # checks
     "thomson_check",
 ]
