@@ -649,7 +649,12 @@ geometry as in "From a g-file and measured data to a fit"), the starting flux as
 (`eq['start']`) and the starting current (`eq['jphi']`) (`ki['equilibrium']`), the discharge's directions and the
 signed `F0` (`ki['F0']`). A part asked for that cannot be built raises; nothing is skipped silently. Profile units:
 an empty or unknown stored unit is refused unless stated (`profiles=dict(..., units={'ITEMPFIT': 'keV'})`; a time
-dimension stored with no unit: `time_axis=(1, 'ms')`; for the beam nodes `beams=dict(..., time_axis='ms')`).
+dimension stored with no unit: `time_axis=(1, 'ms')`). Beam time unit: the power and voltage nodes' time dimension,
+when the file stores no unit for it (as a live fetch does), is taken in the module's `d3d.BEAM_TIME_UNIT` (`'ms'`, the
+facility's convention), recorded per node as stated by the module and not read from the file, and only when the slice
+time in that unit lies inside the node's stored time range (`min(dim0) <= t <= max(dim0)`, edges included, no
+allowance); otherwise refused. A stored unit is always used instead (an unknown one is refused), and a unit you state
+(`beams=dict(..., time_axis='ms')`; `beam_time_axis=` of `fit_kinetic_slice`) wins and is recorded as yours.
 Beams: the power is read from the node fetched by its tag, else by the source's node path (both holding different
 data is refused); the full energy from the time-dependent voltage, else from the source's stored scalar voltage; the
 node and rule used are recorded per beam (`ki['beam_record']`).
@@ -722,7 +727,9 @@ and E-coil uncertainties by the k-file bit rule, MSE corrected with the IDA-lite
 and start, the IDA-lite profiles with the checked Z_eff rule and the T_i coverage points, the beams from the power
 nodes and the `nbi` description through the beam model (its fast-ion density in a second assembly of the profiles,
 its fast-ion pressure and driven current as the sources; the driven current is flagged not validated by the model),
-one thread. Every default is a keyword of the same name (`fit.record['front_end']` records the overrides and the
+one thread. A live-fetched file needs no `beam_time_axis`: the beam time unit the file does not store is the module's
+`d3d.BEAM_TIME_UNIT`, recorded as such in `fit.record['beams']['beams']['time_axis']` and per source (see the beam
+time unit above). Every default is a keyword of the same name (`fit.record['front_end']` records the overrides and the
 defaults' version; an unknown name is refused); `zeff_thresholds` and `beam_model` are updated entry by entry.
 `setup_only=True` stops before the first solve and returns the assembled inputs (`fit.inputs['slice_data']`, the
 `kinetic_slice_data`, with the measurement set, kinetic inputs, sources, beams and machine). With a case (or
@@ -828,7 +835,8 @@ between the Thomson points and the fitted profiles.
 | `pass mesh_coil_turns=...` | the coil currents are checked against the solver mesh's coil turns: pass them |
 | `stored unit '' is empty` | state the unit of that node (`units={node: unit}`) |
 | `profile fit ...: no time base` | the profile fits' time dimension has no stored unit: state it (`time_axis=(dimension, unit)`, e.g. `(1, 'ms')`) |
-| `beam ...: power node ... has no usable time base` | the beam nodes' time dimension has no stored unit: state it (`beams=dict(..., time_axis='ms')`) |
+| `beam ...: power node ... has no usable time base` | the stored time unit is not a time unit (refused) |
+| `beam ... outside the stored range` | no stored time unit; slice time outside the node's range in `BEAM_TIME_UNIT` |
 | `beam ...: the power by tag ... and by node path ... differ` | the two power nodes of a beam disagree: check which is right before fitting |
 | `beam ...: injects ... but none of its unit groups ... holds power within ...` | the beam description has no power for that source in the window (`d3d.BeamSplitOutsideWindow`): check the description's time base against the discharge's; power from outside the window is not used |
 | `EFIT run ...: TAVEM ...: fetch the magnetics item again ...` | the discharge file was fetched before `TAVEM` was requested: fetch the `magnetics` item again, or state `time_window` |
