@@ -967,10 +967,13 @@ def stitch_meshes(meshes, rel_tol=0.1, keep=None, exclude=None):
             sk += list(np.array(_project_s(g['pts'], bpts, bs)) % length if closed else _project_s(g['pts'], bpts, bs))
             pk += list(g['pts'])
         sk, pk = np.array(sk), np.array(pk).reshape(-1, 3)
-        def in_kept(sv):
+        # Loop variables are bound as defaults: both closures are only ever called within
+        # the iteration that defines them, but a late-binding closure over a loop variable
+        # is flagged by ruff (B023) and is a trap if either is ever hoisted out.
+        def in_kept(sv, kept=kept, length=length, closed=closed):
             return any(_covers(g['span'], sv, length, closed) for g in kept)
 
-        def nearest_kept(sv):
+        def nearest_kept(sv, sk=sk, length=length, closed=closed):
             d = np.abs(sk - sv)
             d = np.minimum(d, length - d) if closed else d
             return int(np.argmin(d))
