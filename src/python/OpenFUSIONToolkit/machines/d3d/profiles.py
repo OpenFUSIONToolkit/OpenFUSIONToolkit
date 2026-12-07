@@ -691,7 +691,8 @@ def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
     @param max_gap_s Linear in time between the two stored times around ``t`` at most this far apart
     (:func:`.fit_inputs.linear_time_coverage`)
     @param max_offset_s Otherwise the stored time nearest ``t`` when it is at most this far from ``t`` (a file of one
-    window holds one time, its window center); at least one of the two is required, neither has a default
+    window holds one time, its window center), a tie to the earlier time (:func:`.fit_inputs.nearest_stored_time`);
+    at least one of the two is required, neither has a default
     @param nodes Profile-fit names to read (:data:`IDA_LITE_VARIABLES`)
     @param units ``{node: unit}`` for variables whose stored unit is empty or unknown (also ``{quantity: unit}`` for
     ``quantities``)
@@ -708,10 +709,11 @@ def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
     ``"quantities": {name: array}``, ``"quantity_errors"``, ``"quantity_units"``; with ``raw_points``:
     ``"raw_points": {node: {"value", "sigma", "psi_N", "units"} or None}``.  When the slice uses one stored time
     (index ``"time_index"``), ``"slice_window"`` is that time's averaging window ``(start, end)`` as stored (the file
-    states no unit for it).
+    states no unit for it).  When the nearest stored time is taken (``max_offset_s``), ``"time_choice"`` records it:
+    ``{"stored_time_s", "offset_s", "tie", "rule", "max_offset_s", "neighbors_s"}``.
     '''
     import hashlib
-    from .fit_inputs import linear_time_coverage
+    from .fit_inputs import TIE_ROUNDOFF_S, linear_time_coverage, nearest_stored_time
     h5py = sf._h5py()
     if max_gap_s is None and max_offset_s is None:
         raise ValueError("ida_lite_profiles: state max_gap_s and/or max_offset_s (no default)")
@@ -738,13 +740,19 @@ def ida_lite_profiles(path, t, *, time_unit, max_gap_s=None, max_offset_s=None,
         if max_gap_s is not None:
             cov = linear_time_coverage(times, t, max_gap_s)
         if (cov is None or not cov["covered"]) and max_offset_s is not None:
-            k = int(np.argmin(np.abs(times - t)))
+            k, best, tie = nearest_stored_time(times, t)
             off = float(times[k] - t)
-            cov = ({"covered": True, "bracket": [k, k], "weight": 0.0, "offset_s": off,
-                    "rule": f"nearest stored time, {abs(off):.4g} s from t (at most {max_offset_s:g} s)"}
-                   if abs(off) <= max_offset_s + 1e-12 else
-                   {"covered": False, "reason": f"nearest stored time {abs(off):.4g} s from t > {max_offset_s:g} s"
+            rule = (f"nearest stored time, {abs(off):.4g} s from t (at most {max_offset_s:g} s); a tie (distances "
+                    f"equal within {TIE_ROUNDOFF_S:g} s) to the earlier time")
+            cov = ({"covered": True, "bracket": [k, k], "weight": 0.0, "offset_s": off, "rule": rule}
+                   if best <= max_offset_s + 1e-12 else
+                   {"covered": False, "reason": f"nearest stored time {best:.4g} s from t > {max_offset_s:g} s"
                     + ("" if cov is None else f"; {cov['reason']}")})
+            if cov["covered"]:
+                out["time_choice"] = {"stored_time_s": float(times[k]), "offset_s": off, "tie": tie, "rule": rule,
+                                      "max_offset_s": float(max_offset_s),
+                                      "neighbors_s": [float(times[k - 1]) if k > 0 else None,
+                                                      float(times[k + 1]) if k + 1 < times.size else None]}
         if not cov["covered"]:
             raise IdaLiteNotCovered(f"IDA-lite file does not cover t = {t} s: {cov['reason']}")
         k0, k1 = cov["bracket"]

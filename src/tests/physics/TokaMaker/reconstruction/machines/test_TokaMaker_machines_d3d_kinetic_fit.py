@@ -456,6 +456,9 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
     assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 6
+    tc = rec["kinetics"]["ida_lite"]["time_choice"]                    # the nearest stored IDA-lite time, recorded
+    assert tc["stored_time_s"] == 2.5 and tc["offset_s"] == pytest.approx(-0.01) and tc["tie"] is False
+    assert "a tie (distances equal within 1e-09 s) to the earlier time" in tc["rule"] and tc["max_offset_s"] == 0.03
     a = rec["anchor"]
     assert a["cocos"] == d3d.GFILE_COCOS_BY_IP_SIGN[ip_sign] == (1 if ip_sign > 0 else 7)
     assert a["cocos_rule"].startswith(f"by the sign of the measured plasma current ({ip_sign:+.0f})")

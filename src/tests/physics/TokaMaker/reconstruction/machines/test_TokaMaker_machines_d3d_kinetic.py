@@ -549,6 +549,41 @@ def test_ida_lite_profiles(tmp_path):
         d3d.ida_lite_profiles(_ida_file(tmp_path / "ens.cdf", layout=3), 2.51, time_unit="ms", max_gap_s=0.040)
 
 
+def test_ida_lite_nearest_time_tie_goes_to_the_earlier(tmp_path):
+    '''The nearest stored IDA-lite time (max_offset_s): a slice exactly halfway between two stored times takes the
+    earlier one, whichever way the float round-off of t_k - t falls, and the choice is recorded (stored time, offset,
+    tie, rule); a slice nearer to the later time takes the later one, not a tie.'''
+    shape = 1.3 - IDA_X ** 2
+    for times, t in (((2215, 2225), 2.22), ((1875, 1885), 1.88), ((1975, 1985), 1.98)):
+        p = _ida_file(tmp_path / f"tie{times[0]}.cdf", times=times)
+        out = d3d.ida_lite_profiles(p, t, time_unit="ms", max_offset_s=0.030)
+        tc = out["time_choice"]
+        assert tc["stored_time_s"] == times[0] * 1e-3 and tc["tie"] is True and out["time_index"] == 0
+        assert tc["offset_s"] == pytest.approx(-0.005, abs=1e-12) and "a tie" in tc["rule"]
+        assert tc["neighbors_s"] == [None, times[1] * 1e-3] and tc["max_offset_s"] == 0.030
+        assert np.allclose(out["values"]["ETEMPFIT"], 3e3 * shape, rtol=1e-6)          # time 0: factor 1.0
+    p = _ida_file(tmp_path / "late.cdf", times=(2215, 2225))
+    late = d3d.ida_lite_profiles(p, 2.221, time_unit="ms", max_offset_s=0.030)
+    assert late["time_choice"]["stored_time_s"] == 2.225 and late["time_choice"]["tie"] is False
+    assert late["time_index"] == 1
+    lin = d3d.ida_lite_profiles(p, 2.22, time_unit="ms", max_gap_s=0.040)            # linear in time: no choice
+    assert "time_choice" not in lin and lin["coverage"]["ETEMPFIT"]["weight"] == pytest.approx(0.5)
+    with pytest.raises(d3d.IdaLiteNotCovered, match="nearest stored time"):         # the limit is unchanged
+        d3d.ida_lite_profiles(p, 2.22, time_unit="ms", max_offset_s=0.004)
+
+
+def test_nearest_stored_time_rule():
+    '''The shared rule: the nearest stored time, a tie (distances equal within TIE_ROUNDOFF_S) to the earlier; the
+    float round-off of t_k - t (2.225 - 2.22 < 2.22 - 2.215 in binary) does not decide.'''
+    tt = np.array([2215.0, 2225.0]) * 1e-3
+    assert int(np.argmin(np.abs(tt - 2.22))) == 1                       # what round-off alone would pick
+    assert d3d.nearest_stored_time(tt, 2.22) == (0, pytest.approx(0.005), True)
+    assert d3d.nearest_stored_time(tt, 2.2201)[0:3:2] == (1, False)
+    assert d3d.nearest_stored_time([2.5], 2.51)[0:3:2] == (0, False)
+    assert d3d.nearest_stored_time([2.48, 2.50, 2.52], 2.51) == (1, pytest.approx(0.01), True)
+    assert d3d.TIE_ROUNDOFF_S == 1e-9
+
+
 def test_kinetic_inputs_ida_lite_with_profile_fit_fallback(tmp_path, device):
     '''IDA-lite preferred when given and covering; the profile fits only as the stated fallback (file absent or not
     covering), with the route recorded; no fallback stated: refused.'''

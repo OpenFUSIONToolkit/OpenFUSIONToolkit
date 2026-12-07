@@ -57,7 +57,7 @@ KINETIC_DEFAULTS = {
                                                                "recorded (coil_turns_check)"),
     "mse_er_max_dropped": dict(value=1, source=_VALIDATION),
     "profile_max_offset_s": dict(value=0.030, source="nearest stored IDA-lite time at most this far from the "
-                                                     "slice; " + _VALIDATION),
+                                                     "slice (a tie to the earlier time); " + _VALIDATION),
     "profile_grid_points": dict(value=201, source="psi_N 0..1 (normalized toroidal rho 0..1 for the profile "
                                                   "fits), the file's profiles resampled by profile_resample "
                                                   "(profile_on_grid); " + _VALIDATION),

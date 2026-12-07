@@ -1357,6 +1357,24 @@ def linear_time_coverage(times, t, max_gap_s):
             "rule": f"linear between stored times at most {max_gap_s:g} s apart"}
 
 
+#: Round-off allowance [s] of the nearest-stored-time rule (:func:`nearest_stored_time`): two stored times whose
+#: distances from the slice differ by at most this much are equally near (a tie).
+TIE_ROUNDOFF_S = 1e-9
+
+
+def nearest_stored_time(times, t):
+    '''The stored time nearest ``t`` [s] among ``times`` [s], a tie to the earlier time: stored times whose distance
+    from ``t`` exceeds the smallest distance by at most :data:`TIE_ROUNDOFF_S` are equally near, and the earliest of
+    them is taken (the float round-off of ``t_k - t`` never decides).  The rule of the IDA-lite file read with
+    ``max_offset_s`` and of the transport-code run (:func:`transport_code_time`).  ``(index, smallest distance [s],
+    tie)``; no limit on the distance is applied here.'''
+    times = np.asarray(times, float)
+    d = np.abs(times - t)
+    best = float(d.min())
+    cand = np.flatnonzero(np.abs(d - best) <= TIE_ROUNDOFF_S)
+    return int(cand[np.argmin(times[cand])]), best, bool(cand.size > 1)
+
+
 # =====================================================================================================
 # Stored transport-code run -> current-model sources
 # =====================================================================================================
@@ -1459,18 +1477,16 @@ def transport_code_time(pulled, tree, t, max_offset_s, times=None):
     idx = np.flatnonzero(ok)
     if idx.size == 0:
         raise TransportCodeNotCovered(f"transport-code run {tree}: no good stored time")
-    d = np.abs(times[idx] - t)
-    best = float(d.min())
+    kk, best, tie = nearest_stored_time(times[idx], t)
     if best > max_offset_s + 1e-9:
         before, after = times[idx][times[idx] < t], times[idx][times[idx] > t]
         near = ", ".join(f"{1e3 * float(x):g} ms" for x in (before[-1:].tolist() + after[:1].tolist()))
         raise TransportCodeNotCovered(f"transport-code run {tree} does not cover t = {t} s: no good stored time "
                                       f"within {max_offset_s:g} s (nearest: {near or 'none'})")
-    cand = idx[np.abs(d - best) <= 1e-9]
-    k = int(cand[np.argmin(times[cand])])
+    k = int(idx[kk])
     before, after = times[idx][times[idx] < times[k]], times[idx][times[idx] > times[k]]
     return k, {"stored_time_s": float(times[k]), "offset_s": float(times[k] - t), "rule": rule,
-               "max_offset_s": float(max_offset_s), "tie": bool(cand.size > 1),
+               "max_offset_s": float(max_offset_s), "tie": tie,
                "neighbors_s": [float(before[-1]) if before.size else None, float(after[0]) if after.size else None],
                "n_good": int(idx.size)}
 

@@ -28,8 +28,8 @@ order of use:
   reconstruction constraints (:func:`to_constraints`), with the coil currents checked against the solver mesh's
   coil turns (:func:`coil_turns_check`); a stored transport-code run to the driven-current and fast-ion pressure
   profiles of the current model and its fast-ion density (:func:`transport_code_sources`, at the nearest good stored
-  time, :func:`transport_code_time`); :func:`kinetic_inputs`, every input of a kinetic
-  fit of one slice in one call;
+  time, :func:`transport_code_time`; a tie to the earlier time, :func:`nearest_stored_time`);
+  :func:`kinetic_inputs`, every input of a kinetic fit of one slice in one call;
 * :mod:`.profiles` -- profile fits in SI units (:func:`profiles_at`) or from an IDA-lite profile file
   (:func:`ida_lite_profiles`, the preferred input; its effective charge, raw points, E_r and midplane radius to the
   fit's inputs with :func:`ida_lite_zeff_inputs`, :func:`ida_lite_mse_er`, :func:`ida_lite_midplane_radius`; the
@@ -99,7 +99,8 @@ from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_
                          GFILE_COCOS_BY_IP_SIGN, AnchorDirectionRefused, PROFILE_FALLBACKS,
                          TRANSPORT_DRIVEN_CURRENTS, TransportCodeNotCovered, TransportCodeRefused,
                          coil_turns_check, discharge_orientation, efit_averaging_window, kinetic_inputs,
-                         linear_time_coverage, slice_tables, to_constraints, to_measurement_set,
+                         linear_time_coverage, nearest_stored_time, TIE_ROUNDOFF_S, slice_tables, to_constraints,
+                         to_measurement_set,
                          transport_code_fast_ion_density, transport_code_sources, transport_code_time,
                          transport_code_values, transport_code_profile_consistency, FAST_ION_PRESSURE_SCALING,
                          transport_code_good_times, transport_code_slice_against_run, MSE_SIGMA_SOURCES,
@@ -137,7 +138,8 @@ __all__ = [
     "kfile_tables", "efit_array_tables",
     # fit inputs
     "FIT_KINDS", "IP_SIGMA_SOURCES", "COIL_TURN_CONVERSIONS", "coil_turns_check", "slice_tables", "kinetic_inputs",
-    "to_measurement_set", "to_constraints", "discharge_orientation", "linear_time_coverage", "transport_code_time",
+    "to_measurement_set", "to_constraints", "discharge_orientation", "linear_time_coverage", "nearest_stored_time",
+    "TIE_ROUNDOFF_S", "transport_code_time",
     "transport_code_values", "transport_code_sources", "transport_code_fast_ion_density",
     "transport_code_profile_consistency", "FAST_ION_PRESSURE_SCALING", "FAST_ION_SOURCES",
     "transport_code_good_times", "transport_code_slice_against_run",

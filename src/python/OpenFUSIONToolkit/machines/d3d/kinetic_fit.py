@@ -1468,7 +1468,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
         midplane_radius="not supplied" if fits else f"{ilabel}", fast_ions=fast_of)
     rec["kinetics"] = dict(profile_source=profile_source,
                            ida_lite=None if ida is None else {k: ida.get(k) for k in (
-                               "sha256", "coverage", "units", "slice_window", "time_index")},
+                               "sha256", "coverage", "units", "slice_window", "time_index", "time_choice")},
                            profile_fits=None if pf is None else dict(
                                source=pf["source"], units=pf["units"], coverage=pf["coverage"],
                                stored_grid=dict(n=int(np.size(pf["x"])), min=float(np.min(pf["x"])),
