@@ -7,8 +7,11 @@ from oft_testing import run_OFT
 
 LU_solvers = (1,2,3,4,5,6)
 dist_LU_solvers = (2,3,6)
-ILU_solvers = (0,5)
+# ILU packages: 0 native ILU(0), 1 SuperLU ILUTP (default options), 5 MKL ILU(0)
+ILU_solvers = (0,1,5)
 FP32_LU_solvers = (1,2,7)
+# FP32 ILU packages: 0 native ILU(0), 1 SuperLU ILUTP (skipped without single-precision SuperLU)
+FP32_ILU_solvers = (0,1)
 row_perm_LU_solvers = (2,3,5,6)
 
 # Basic template for input file
@@ -82,6 +85,12 @@ def validate_result(iteration_count,converged_error):
         print("  Actual =   {0}".format(error_test))
         return False
     return True
+
+def ilu_count(solver_type, ilu0_count, ilut_count):
+    # Expected iterations for an ILU package: the ILU(0) packages share counts
+    if solver_type == 1:
+        return ilut_count
+    return ilu0_count
 
 #============================================================================
 #
@@ -195,7 +204,7 @@ def test_LU_periodic(solver_type):
 # Periodic grid (x and y): block-Jacobi with nlocal=1 and an ILU sub-solver
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_periodic_bjacobi(solver_type):
-    iteration_count = 60
+    iteration_count = ilu_count(solver_type, 60, 9)
     converged_error = 3.7946416900090698
     check_solver(1, 1, solver_type, iteration_count, converged_error, use_ilu='T', ref_per='T,T,F')
 # Periodic grid (x and y) using the ILU solver directly as the preconditioner, which factors
@@ -203,7 +212,7 @@ def test_ILU_periodic_bjacobi(solver_type):
 @pytest.mark.coverage
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_periodic(solver_type):
-    iteration_count = 60
+    iteration_count = ilu_count(solver_type, 60, 9)
     converged_error = 3.7946416900090698
     check_solver(1, 1, solver_type, iteration_count, converged_error, use_ilu='T', direct_pre='T', ref_per='T,T,F')
 
@@ -211,58 +220,58 @@ def test_ILU_periodic(solver_type):
 @pytest.mark.coverage
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_base(solver_type):
-    iteration_count = 40
+    iteration_count = ilu_count(solver_type, 40, 8)
     converged_error = 1.4688646289584524
     check_solver(1, 1, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_base_nlocal2(solver_type):
-    iteration_count = 59
+    iteration_count = ilu_count(solver_type, 59, 40)
     converged_error = 1.4688646289584524
     check_solver(1, 2, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
 @pytest.mark.coverage
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_base_nlocal2_part(solver_type):
-    iteration_count = 61
+    iteration_count = ilu_count(solver_type, 61, 46)
     converged_error = 1.4688646289584524
     check_solver(1, -2, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
 @pytest.mark.coverage
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_mpi2(solver_type):
-    iteration_count = 64
+    iteration_count = ilu_count(solver_type, 64, 49)
     converged_error = 1.4688646289584524
     check_solver(2, 1, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_mpi2_nlocal2(solver_type):
-    iteration_count = 69
+    iteration_count = ilu_count(solver_type, 69, 55)
     converged_error = 1.4688646289584524
     check_solver(2, 2, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
 @pytest.mark.coverage
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_mpi2_nlocal2_part(solver_type):
-    iteration_count = 67
+    iteration_count = ilu_count(solver_type, 67, 58)
     converged_error = 1.4688646289584524
     check_solver(2, -2, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_mpi4(solver_type):
-    iteration_count = 68
+    iteration_count = ilu_count(solver_type, 68, 57)
     converged_error = 1.4688646289584524
     check_solver(4, 1, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_mpi4_nlocal2(solver_type):
-    iteration_count = 73
+    iteration_count = ilu_count(solver_type, 73, 58)
     converged_error = 1.4688646289584524
     check_solver(4, 2, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_mpi4_nlocal2_part(solver_type):
-    iteration_count = 70
+    iteration_count = ilu_count(solver_type, 70, 64)
     converged_error = 1.4688646289584524
     check_solver(4, -2, solver_type, iteration_count, converged_error, use_ilu='T')
 
@@ -299,22 +308,27 @@ def test_LU_periodic_fp32():
     converged_error = 3.7946416900090698
     check_solver(1, 1, 7, iteration_count, converged_error, dist_lu='T', ref_per='T,T,F', single_prec='T')
 
+# Single-process FP32 ILU runs also check that a matrix scaled far below the FP32 range gives the
+# same (scaled) solution; FP32 ILUTP needs as many iterations as the FP64 one
 @pytest.mark.coverage
-def test_ILU_base_fp32():
-    iteration_count = 40
+@pytest.mark.parametrize("solver_type", FP32_ILU_solvers)
+def test_ILU_base_fp32(solver_type):
+    iteration_count = ilu_count(solver_type, 40, 8)
     converged_error = 1.4688646289584524
-    check_solver(1, 1, 0, iteration_count, converged_error, use_ilu='T', single_prec='T')
+    check_solver(1, 1, solver_type, iteration_count, converged_error, use_ilu='T', single_prec='T')
 
 @pytest.mark.coverage
-def test_ILU_mpi2_fp32():
-    iteration_count = 64
+@pytest.mark.parametrize("solver_type", FP32_ILU_solvers)
+def test_ILU_mpi2_fp32(solver_type):
+    iteration_count = ilu_count(solver_type, 64, 49)
     converged_error = 1.4688646289584524
-    check_solver(2, 1, 0, iteration_count, converged_error, use_ilu='T', single_prec='T')
+    check_solver(2, 1, solver_type, iteration_count, converged_error, use_ilu='T', single_prec='T')
 
-def test_ILU_periodic_fp32():
-    iteration_count = 60
+@pytest.mark.parametrize("solver_type", FP32_ILU_solvers)
+def test_ILU_periodic_fp32(solver_type):
+    iteration_count = ilu_count(solver_type, 60, 9)
     converged_error = 3.7946416900090698
-    check_solver(1, 1, 0, iteration_count, converged_error, use_ilu='T', direct_pre='T', ref_per='T,T,F', single_prec='T')
+    check_solver(1, 1, solver_type, iteration_count, converged_error, use_ilu='T', direct_pre='T', ref_per='T,T,F', single_prec='T')
 
 @pytest.mark.coverage
 @pytest.mark.parametrize("solver_type,use_ilu,expected_msg", (
