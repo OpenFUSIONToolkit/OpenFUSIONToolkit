@@ -16,7 +16,7 @@
 MODULE grad_shaf_bootstrap
 USE oft_base
 USE oft_gs, ONLY: gs_equil, flux_func, gsinv_interp, gs_factory, gs_psi2r, &
- gs_itor_nl, qprof_trace_tol, gs_fpol, qprof_backend
+ gs_itor_nl, qprof_trace_tol, gs_fpol, qprof_backend, gs_trace_tol
 USE oft_gs_profiles, ONLY: torflux_set_bounds
 USE oft_gs_contour, ONLY: gs_sauter_contour
 USE oft_lag_basis, ONLY: oft_blag_geval
@@ -26,7 +26,7 @@ USE tracing_2d, ONLY: set_tracer, active_tracer, tracinginv_fs
 USE grad_shaf_prof_phys, ONLY: eval_dIdA, gs_ravgs, gs_ravgs_failed, gs_flux_int, &
   gs_flux_cumint, jphi_update, jphi_copy, jphi_flux_func, jphi_psi_nodes
 USE oft_io, ONLY: hdf5_create_group, hdf5_write, hdf5_read, &
-  hdf5_field_get_sizes, hdf5_field_exist
+  hdf5_field_get_sizes, hdf5_field_exist, hdf5_file
 USE mhd_utils, ONLY: mu0
 IMPLICIT NONE
 !------------------------------------------------------------------------------
@@ -40,7 +40,7 @@ TYPE :: boot_ops
   LOGICAL :: diagnose_bs = .FALSE. !< Print alpha/Ip scalars, bootstrap stats, and full profile tables each NL iteration
   LOGICAL :: taper_edge_jphi = .FALSE. !< Taper all current components (jphi_ind, _bs, _pd, _fixed, _saw) to zero at the LCFS
   REAL(r8) :: taper_edge_psi0 = 0.999_r8 !< psi_N (standard: 0=axis, 1=LCFS) where edge taper begins
-  INTEGER(i4) :: taper_edge_shape = 2 !< Edge taper shape: 1=cos² (Hann), 2=quintic smoothstep, 3=cubic power
+  INTEGER(i4) :: taper_edge_shape = 2 !< Edge taper shape: 1=cos^2 (Hann), 2=quintic smoothstep, 3=cubic power
   REAL(r8) :: saw_q_s = 0.0_r8 !< Sawtooth reset q on axis (q_s); 0 = off (see @ref saw_reset_1d)
   REAL(r8) :: saw_dq = 0.03_r8 !< Reset regions end where q_base crosses saw_q_s + saw_dq
   REAL(r8) :: saw_tol = 1.0e-4_r8 !< Rel. change in jphi_saw (vs RMS total) below which jphi_saw is frozen
@@ -86,8 +86,8 @@ TYPE, EXTENDS(jphi_flux_func) :: jphi_bs_flux_func
   REAL(r8) :: djbs_min = HUGE(1.0d0)  !< Running minimum djbs seen so far
   INTEGER(i4) :: dalpha_no_improve = 0 !< Consecutive steps with non-decreasing dalpha
   REAL(r8) :: dalpha_last = HUGE(1.0d0) !< dalpha of the previous update (stall diagnostic)
-  REAL(r8), ALLOCATABLE :: jphi_bs_last(:) !< Scaled, untapered jphi_bs of the last evaluation (mu0*A/m²)
-  REAL(r8), ALLOCATABLE :: jphi_pd_last(:) !< Its pressure-driven part (mu0*A/m²)
+  REAL(r8), ALLOCATABLE :: jphi_bs_last(:) !< Scaled, untapered jphi_bs of the last evaluation (mu0*A/m^2)
+  REAL(r8), ALLOCATABLE :: jphi_pd_last(:) !< Its pressure-driven part (mu0*A/m^2)
   LOGICAL :: freeze_saw = .FALSE. !< Set .TRUE. once jphi_saw converges or stagnates, after jphi_bs is frozen
   INTEGER(i4) :: djsaw_no_improve = 0 !< Consecutive steps with non-decreasing djsaw
   REAL(r8) :: djsaw_min = HUGE(1.0d0) !< Running minimum djsaw
@@ -130,34 +130,35 @@ CONTAINS
 !> Save to HDF5: the profile definition, the F*F' knots (so a load restores the profile exactly),
 !! the options and the last profiles
 !------------------------------------------------------------------------------
-SUBROUTINE jphi_bs_save_hdf5(self,filename,path)
+SUBROUTINE jphi_bs_save_hdf5(self,filename,path,handle)
 CLASS(jphi_bs_flux_func), INTENT(inout) :: self
 CHARACTER(LEN=*), INTENT(in) :: filename
 CHARACTER(LEN=*), INTENT(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('jphi-split-bootstrap',filename,path//'/TYPE')
-CALL hdf5_write(self%npsi,filename,path//'/NPSI')
-CALL hdf5_write(self%x,filename,path//'/XVALS')
-CALL hdf5_write(self%jphi,filename,path//'/YVALS')
-CALL hdf5_write(self%j0,filename,path//'/J0')
-CALL hdf5_write(self%yp,filename,path//'/YPVALS')
-CALL hdf5_write(self%y0,filename,path//'/Y0')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('jphi-split-bootstrap',filename,path//'/TYPE',handle=handle)
+CALL hdf5_write(self%npsi,filename,path//'/NPSI',handle=handle)
+CALL hdf5_write(self%x,filename,path//'/XVALS',handle=handle)
+CALL hdf5_write(self%jphi,filename,path//'/YVALS',handle=handle)
+CALL hdf5_write(self%j0,filename,path//'/J0',handle=handle)
+CALL hdf5_write(self%yp,filename,path//'/YPVALS',handle=handle)
+CALL hdf5_write(self%y0,filename,path//'/Y0',handle=handle)
 IF(self%boot_ops%initialized)THEN
-  CALL hdf5_create_group(filename,path//'/BOOT_OPS')
-  CALL hdf5_write(MERGE(1_i4, 0_i4, self%boot_ops%isolate_edge_jbs),filename,path//'/BOOT_OPS/ISOLATE_EDGE_JBS')
-  CALL hdf5_write(self%boot_ops%scale_jbs,filename,path//'/BOOT_OPS/SCALE_JBS')
-  CALL hdf5_write(self%boot_ops%djbs_tol,filename,path//'/BOOT_OPS/DJBS_TOL')
-  CALL hdf5_write(MERGE(1_i4, 0_i4, self%boot_ops%diagnose_bs),filename,path//'/BOOT_OPS/DIAGNOSE_BS')
-  CALL hdf5_write(MERGE(1_i4, 0_i4, self%boot_ops%taper_edge_jphi),filename,path//'/BOOT_OPS/TAPER_EDGE_JPHI')
-  CALL hdf5_write(self%boot_ops%taper_edge_psi0,filename,path//'/BOOT_OPS/TAPER_EDGE_PSI0')
-  CALL hdf5_write(self%boot_ops%taper_edge_shape,filename,path//'/BOOT_OPS/TAPER_EDGE_SHAPE')
-  CALL hdf5_write(self%boot_ops%saw_q_s,filename,path//'/BOOT_OPS/SAW_Q_S')
-  CALL hdf5_write(self%boot_ops%saw_dq,filename,path//'/BOOT_OPS/SAW_DQ')
-  CALL hdf5_write(self%boot_ops%saw_tol,filename,path//'/BOOT_OPS/SAW_TOL')
-  CALL hdf5_write(self%boot_ops%saw_relax,filename,path//'/BOOT_OPS/SAW_RELAX')
-  CALL hdf5_write(self%boot_ops%saw_ramp,filename,path//'/BOOT_OPS/SAW_RAMP')
-  CALL hdf5_write(self%boot_ops%saw_rule,filename,path//'/BOOT_OPS/SAW_RULE')
+  CALL hdf5_create_group(filename,path//'/BOOT_OPS',handle=handle)
+  CALL hdf5_write(MERGE(1_i4, 0_i4, self%boot_ops%isolate_edge_jbs),filename,path//'/BOOT_OPS/ISOLATE_EDGE_JBS',handle=handle)
+  CALL hdf5_write(self%boot_ops%scale_jbs,filename,path//'/BOOT_OPS/SCALE_JBS',handle=handle)
+  CALL hdf5_write(self%boot_ops%djbs_tol,filename,path//'/BOOT_OPS/DJBS_TOL',handle=handle)
+  CALL hdf5_write(MERGE(1_i4, 0_i4, self%boot_ops%diagnose_bs),filename,path//'/BOOT_OPS/DIAGNOSE_BS',handle=handle)
+  CALL hdf5_write(MERGE(1_i4, 0_i4, self%boot_ops%taper_edge_jphi),filename,path//'/BOOT_OPS/TAPER_EDGE_JPHI',handle=handle)
+  CALL hdf5_write(self%boot_ops%taper_edge_psi0,filename,path//'/BOOT_OPS/TAPER_EDGE_PSI0',handle=handle)
+  CALL hdf5_write(self%boot_ops%taper_edge_shape,filename,path//'/BOOT_OPS/TAPER_EDGE_SHAPE',handle=handle)
+  CALL hdf5_write(self%boot_ops%saw_q_s,filename,path//'/BOOT_OPS/SAW_Q_S',handle=handle)
+  CALL hdf5_write(self%boot_ops%saw_dq,filename,path//'/BOOT_OPS/SAW_DQ',handle=handle)
+  CALL hdf5_write(self%boot_ops%saw_tol,filename,path//'/BOOT_OPS/SAW_TOL',handle=handle)
+  CALL hdf5_write(self%boot_ops%saw_relax,filename,path//'/BOOT_OPS/SAW_RELAX',handle=handle)
+  CALL hdf5_write(self%boot_ops%saw_ramp,filename,path//'/BOOT_OPS/SAW_RAMP',handle=handle)
+  CALL hdf5_write(self%boot_ops%saw_rule,filename,path//'/BOOT_OPS/SAW_RULE',handle=handle)
 END IF
-CALL boot_profs_save(self%boot_profs,filename,path//'/BOOT_PROFS')
+CALL boot_profs_save(self%boot_profs,filename,path//'/BOOT_PROFS',handle=handle)
 END SUBROUTINE jphi_bs_save_hdf5
 !------------------------------------------------------------------------------
 !> Save the profile definition to a text file
@@ -173,31 +174,32 @@ END SUBROUTINE jphi_bs_save_txt
 !------------------------------------------------------------------------------
 !> Load from HDF5 (see @ref jphi_bs_save_hdf5); options and profiles are optional
 !------------------------------------------------------------------------------
-SUBROUTINE jphi_bs_load_hdf5(self,filename,path,success)
+SUBROUTINE jphi_bs_load_hdf5(self,filename,path,success,handle)
 CLASS(jphi_bs_flux_func), INTENT(inout) :: self
 CHARACTER(LEN=*), INTENT(in) :: filename
 CHARACTER(LEN=*), INTENT(in) :: path
 LOGICAL, INTENT(out) :: success
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 INTEGER(i4) :: npsi
 INTEGER(i4) :: int_tmp, ierr
 REAL(r8) :: J0
 REAL(r8), ALLOCATABLE :: xvals(:),yvals(:)
-CALL hdf5_read(npsi,filename,path//'/NPSI',success=success)
+CALL hdf5_read(npsi,filename,path//'/NPSI',success=success,handle=handle)
 IF(.NOT.success)RETURN
 ALLOCATE(xvals(npsi),yvals(npsi))
-CALL hdf5_read(xvals,filename,path//'/XVALS',success=success)
+CALL hdf5_read(xvals,filename,path//'/XVALS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(yvals,filename,path//'/YVALS',success=success)
+CALL hdf5_read(yvals,filename,path//'/YVALS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(J0,filename,path//'/J0',success=success)
+CALL hdf5_read(J0,filename,path//'/J0',success=success,handle=handle)
 IF(.NOT.success)RETURN
 CALL create_jphi_bs_ff(self,npsi,xvals,yvals,J0) ! Load npsi,xvals,yvals,J0
 DEALLOCATE(xvals,yvals)
 !---F*F' knots (files written before they were saved get the update on load instead)
 self%ffp_restored=.FALSE.
-IF(hdf5_field_exist(filename,path//'/YPVALS').AND.hdf5_field_exist(filename,path//'/Y0'))THEN
-  CALL hdf5_read(self%y0,filename,path//'/Y0',success=success)
-  IF(success)CALL hdf5_read(self%yp,filename,path//'/YPVALS',success=success)
+IF(hdf5_field_exist(filename,path//'/YPVALS',handle=handle).AND.hdf5_field_exist(filename,path//'/Y0',handle=handle))THEN
+  CALL hdf5_read(self%y0,filename,path//'/Y0',success=success,handle=handle)
+  IF(success)CALL hdf5_read(self%yp,filename,path//'/YPVALS',success=success,handle=handle)
   IF(success)THEN
     ierr=self%set_cofs(self%yp)
     self%ffp_restored=.TRUE.
@@ -205,32 +207,32 @@ IF(hdf5_field_exist(filename,path//'/YPVALS').AND.hdf5_field_exist(filename,path
 END IF
 !---Options
 self%boot_ops%initialized = .FALSE.
-IF(hdf5_field_exist(filename,path//'/BOOT_OPS'))THEN
-  CALL hdf5_read(int_tmp,filename,path//'/BOOT_OPS/ISOLATE_EDGE_JBS',success=success)
+IF(hdf5_field_exist(filename,path//'/BOOT_OPS',handle=handle))THEN
+  CALL hdf5_read(int_tmp,filename,path//'/BOOT_OPS/ISOLATE_EDGE_JBS',success=success,handle=handle)
   IF(success) self%boot_ops%isolate_edge_jbs = (int_tmp/=0)
-  IF(hdf5_field_exist(filename,path//'/BOOT_OPS/PARAMETERIZE_JBS'))THEN
-    CALL hdf5_read(int_tmp,filename,path//'/BOOT_OPS/PARAMETERIZE_JBS',success=success)
+  IF(hdf5_field_exist(filename,path//'/BOOT_OPS/PARAMETERIZE_JBS',handle=handle))THEN
+    CALL hdf5_read(int_tmp,filename,path//'/BOOT_OPS/PARAMETERIZE_JBS',success=success,handle=handle)
     IF(success.AND.(int_tmp/=0))CALL oft_warn('jphi_bs_load: "parameterize_jbs" is no longer supported, ignored')
   END IF
-  CALL hdf5_read(self%boot_ops%scale_jbs,filename,path//'/BOOT_OPS/SCALE_JBS',success=success)
-  CALL hdf5_read(self%boot_ops%djbs_tol,filename,path//'/BOOT_OPS/DJBS_TOL',success=success)
-  CALL hdf5_read(int_tmp,filename,path//'/BOOT_OPS/DIAGNOSE_BS',success=success)
+  CALL hdf5_read(self%boot_ops%scale_jbs,filename,path//'/BOOT_OPS/SCALE_JBS',success=success,handle=handle)
+  CALL hdf5_read(self%boot_ops%djbs_tol,filename,path//'/BOOT_OPS/DJBS_TOL',success=success,handle=handle)
+  CALL hdf5_read(int_tmp,filename,path//'/BOOT_OPS/DIAGNOSE_BS',success=success,handle=handle)
   IF(success) self%boot_ops%diagnose_bs = (int_tmp/=0)
-  CALL hdf5_read(int_tmp,filename,path//'/BOOT_OPS/TAPER_EDGE_JPHI',success=success)
+  CALL hdf5_read(int_tmp,filename,path//'/BOOT_OPS/TAPER_EDGE_JPHI',success=success,handle=handle)
   IF(success) self%boot_ops%taper_edge_jphi = (int_tmp/=0)
-  CALL hdf5_read(self%boot_ops%taper_edge_psi0,filename,path//'/BOOT_OPS/TAPER_EDGE_PSI0',success=success)
-  CALL hdf5_read(self%boot_ops%taper_edge_shape,filename,path//'/BOOT_OPS/TAPER_EDGE_SHAPE',success=success)
-  IF(hdf5_field_exist(filename,path//'/BOOT_OPS/SAW_Q_S'))THEN
-    CALL hdf5_read(self%boot_ops%saw_q_s,filename,path//'/BOOT_OPS/SAW_Q_S',success=success)
-    CALL hdf5_read(self%boot_ops%saw_dq,filename,path//'/BOOT_OPS/SAW_DQ',success=success)
-    CALL hdf5_read(self%boot_ops%saw_tol,filename,path//'/BOOT_OPS/SAW_TOL',success=success)
-    CALL hdf5_read(self%boot_ops%saw_relax,filename,path//'/BOOT_OPS/SAW_RELAX',success=success)
-    CALL hdf5_read(self%boot_ops%saw_ramp,filename,path//'/BOOT_OPS/SAW_RAMP',success=success)
-    CALL hdf5_read(self%boot_ops%saw_rule,filename,path//'/BOOT_OPS/SAW_RULE',success=success)
+  CALL hdf5_read(self%boot_ops%taper_edge_psi0,filename,path//'/BOOT_OPS/TAPER_EDGE_PSI0',success=success,handle=handle)
+  CALL hdf5_read(self%boot_ops%taper_edge_shape,filename,path//'/BOOT_OPS/TAPER_EDGE_SHAPE',success=success,handle=handle)
+  IF(hdf5_field_exist(filename,path//'/BOOT_OPS/SAW_Q_S',handle=handle))THEN
+    CALL hdf5_read(self%boot_ops%saw_q_s,filename,path//'/BOOT_OPS/SAW_Q_S',success=success,handle=handle)
+    CALL hdf5_read(self%boot_ops%saw_dq,filename,path//'/BOOT_OPS/SAW_DQ',success=success,handle=handle)
+    CALL hdf5_read(self%boot_ops%saw_tol,filename,path//'/BOOT_OPS/SAW_TOL',success=success,handle=handle)
+    CALL hdf5_read(self%boot_ops%saw_relax,filename,path//'/BOOT_OPS/SAW_RELAX',success=success,handle=handle)
+    CALL hdf5_read(self%boot_ops%saw_ramp,filename,path//'/BOOT_OPS/SAW_RAMP',success=success,handle=handle)
+    CALL hdf5_read(self%boot_ops%saw_rule,filename,path//'/BOOT_OPS/SAW_RULE',success=success,handle=handle)
   END IF
   self%boot_ops%initialized = .TRUE.
 END IF
-CALL boot_profs_load(self%boot_profs,filename,path//'/BOOT_PROFS')
+CALL boot_profs_load(self%boot_profs,filename,path//'/BOOT_PROFS',handle=handle)
 success=.TRUE. ! BOOT_OPS and BOOT_PROFS are optional
 END SUBROUTINE jphi_bs_load_hdf5
 !------------------------------------------------------------------------------
@@ -439,10 +441,11 @@ END SUBROUTINE boot_prof_access
 !------------------------------------------------------------------------------
 !> Write the allocated @ref boot_profs arrays to group `path` (dataset names: upper-case array names)
 !------------------------------------------------------------------------------
-SUBROUTINE boot_profs_save(bp,filename,path)
+SUBROUTINE boot_profs_save(bp,filename,path,handle)
 TYPE(boot_profs), TARGET, INTENT(inout) :: bp
 CHARACTER(LEN=*), INTENT(in) :: filename
 CHARACTER(LEN=*), INTENT(in) :: path
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 REAL(r8), POINTER :: vals(:)
 INTEGER(i4) :: k
 LOGICAL :: group_made
@@ -450,41 +453,42 @@ group_made = .FALSE.
 DO k=1,SIZE(boot_prof_names)
   CALL boot_prof_access(bp,boot_prof_names(k),get=vals)
   IF(.NOT.ASSOCIATED(vals))CYCLE
-  IF(.NOT.group_made)CALL hdf5_create_group(filename,path)
+  IF(.NOT.group_made)CALL hdf5_create_group(filename,path,handle=handle)
   group_made = .TRUE.
-  CALL hdf5_write(vals,filename,path//'/'//h5_name(boot_prof_names(k)))
+  CALL hdf5_write(vals,filename,path//'/'//h5_name(boot_prof_names(k)),handle=handle)
 END DO
 IF(group_made)THEN
-  CALL hdf5_write(bp%saw_rho_m,filename,path//'/SAW_RHO_M')
-  CALL hdf5_write(bp%saw_rho_out,filename,path//'/SAW_RHO_OUT')
-  CALL hdf5_write(bp%saw_n_dips,filename,path//'/SAW_N_DIPS')
+  CALL hdf5_write(bp%saw_rho_m,filename,path//'/SAW_RHO_M',handle=handle)
+  CALL hdf5_write(bp%saw_rho_out,filename,path//'/SAW_RHO_OUT',handle=handle)
+  CALL hdf5_write(bp%saw_n_dips,filename,path//'/SAW_N_DIPS',handle=handle)
 END IF
 END SUBROUTINE boot_profs_save
 !------------------------------------------------------------------------------
 !> Read the @ref boot_profs arrays present in group `path`; the others are left unallocated
 !------------------------------------------------------------------------------
-SUBROUTINE boot_profs_load(bp,filename,path)
+SUBROUTINE boot_profs_load(bp,filename,path,handle)
 TYPE(boot_profs), TARGET, INTENT(inout) :: bp
 CHARACTER(LEN=*), INTENT(in) :: filename
 CHARACTER(LEN=*), INTENT(in) :: path
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 REAL(r8), ALLOCATABLE :: vals(:)
 INTEGER(i4), ALLOCATABLE :: dim_sizes(:)
 INTEGER(i4) :: k, ndims
 LOGICAL :: success
 bp = boot_profs()
-IF(.NOT.hdf5_field_exist(filename,path))RETURN
+IF(.NOT.hdf5_field_exist(filename,path,handle=handle))RETURN
 DO k=1,SIZE(boot_prof_names)
-  IF(.NOT.hdf5_field_exist(filename,path//'/'//h5_name(boot_prof_names(k))))CYCLE
-  CALL hdf5_field_get_sizes(filename,path//'/'//h5_name(boot_prof_names(k)),ndims,dim_sizes)
+  IF(.NOT.hdf5_field_exist(filename,path//'/'//h5_name(boot_prof_names(k)),handle=handle))CYCLE
+  CALL hdf5_field_get_sizes(filename,path//'/'//h5_name(boot_prof_names(k)),ndims,dim_sizes,handle=handle)
   ALLOCATE(vals(dim_sizes(1)))
-  CALL hdf5_read(vals,filename,path//'/'//h5_name(boot_prof_names(k)),success=success)
+  CALL hdf5_read(vals,filename,path//'/'//h5_name(boot_prof_names(k)),success=success,handle=handle)
   IF(success)CALL boot_prof_access(bp,boot_prof_names(k),set=vals)
   DEALLOCATE(vals,dim_sizes)
 END DO
-IF(hdf5_field_exist(filename,path//'/SAW_N_DIPS'))THEN
-  CALL hdf5_read(bp%saw_rho_m,filename,path//'/SAW_RHO_M',success=success)
-  CALL hdf5_read(bp%saw_rho_out,filename,path//'/SAW_RHO_OUT',success=success)
-  CALL hdf5_read(bp%saw_n_dips,filename,path//'/SAW_N_DIPS',success=success)
+IF(hdf5_field_exist(filename,path//'/SAW_N_DIPS',handle=handle))THEN
+  CALL hdf5_read(bp%saw_rho_m,filename,path//'/SAW_RHO_M',success=success,handle=handle)
+  CALL hdf5_read(bp%saw_rho_out,filename,path//'/SAW_RHO_OUT',success=success,handle=handle)
+  CALL hdf5_read(bp%saw_n_dips,filename,path//'/SAW_N_DIPS',success=success,handle=handle)
 END IF
 END SUBROUTINE boot_profs_load
 !------------------------------------------------------------------------------
@@ -500,7 +504,7 @@ END FUNCTION h5_name
 !> Update F*F' profile from the inductive jphi coupled with the bootstrap current.
 !!
 !! Called once per NL iteration (the first iteration of a solve runs @ref jphi_update and resets the
-!! convergence state). Current densities are TokaMaker jphi in mu0*A/m² on the nodes `psi_n`
+!! convergence state). Current densities are TokaMaker jphi in mu0*A/m^2 on the nodes `psi_n`
 !! (LCFS and the profile nodes `xpsi`):
 !!   1. Pressure scale.
 !!   2. jphi_fixed, the input sawtooth current jphi_saw_in and the bootstrap current jphi_bs (here
@@ -719,7 +723,7 @@ ELSE
   jphi_saw = jphi_saw_cur
 END IF
 IF(saw_on)self%jphi_saw_last = jphi_saw
-!--- 5. Total current, profiles (A/m²), F*F' knots
+!--- 5. Total current, profiles (A/m^2), F*F' knots
 jphi_total = alpha * jphi_ind + jphi_bs + jphi_fixed + jphi_saw
 IF(saw_on)self%jphi_total_last = jphi_total
 self%boot_profs%psi_n = psi_n
@@ -1471,7 +1475,7 @@ END DO
 CALL psi_int%delete()
 !---Trace the remaining surfaces
 IF(.NOT.ALL(done))THEN
-CALL set_tracer(1)
+CALL set_tracer(device%trace_type)
 !$omp parallel private(j,field,ptout,vout,h,h2,hf,ftu,ftl)
 ALLOCATE(field)
 field%u=>gseq%psi
@@ -1488,12 +1492,13 @@ ALLOCATE(ptout(3,active_tracer%maxsteps+1),vout(3,active_tracer%maxsteps))
 !$omp do schedule(dynamic,1)
 DO j=1,nr
   IF(done(j))CYCLE
-  IF(gseq%diverted.AND.psi_q(j)<0.02d0)THEN
-    active_tracer%tol=1.d-10
+  ! Tighter than for q alone, as the trapped fraction is a quadrature over the steps
+  IF(psi_q(j)<0.02d0)THEN
+    active_tracer%tol=gs_trace_tol(device,1.d-9,1.d-10)
   ELSE
-    active_tracer%tol=1.d-8
+    active_tracer%tol=gs_trace_tol(device,1.d-7,1.d-8)
   END IF
-  IF(qprof_trace_tol>0.d0)active_tracer%tol=qprof_trace_tol*MERGE(1.d-2,1.d0,gseq%diverted.AND.psi_q(j)<0.02d0)
+  IF(qprof_trace_tol>0.d0)active_tracer%tol=qprof_trace_tol*MERGE(1.d-2,1.d0,psi_q(j)<0.02d0)
   field%f_surf=fpol(j)
   field%bmax=0.d0
   field%rmax_surf = -1.d30
@@ -1566,7 +1571,7 @@ END FUNCTION sauter_hf
 !! @param psi        Normalised psi grid, OFT convention (0=LCFS, 1=axis)
 !! @param arr        Array to taper (modified in-place)
 !! @param psi0       psi (OFT convention) where the taper begins; it acts on psi <= psi0
-!! @param shape      Taper shape: 1=cos² (Hann), 2=quintic smoothstep, 3=cubic power
+!! @param shape      Taper shape: 1=cos^2 (Hann), 2=quintic smoothstep, 3=cubic power
 !------------------------------------------------------------------------------
 SUBROUTINE apply_edge_taper(n, psi, arr, psi0, shape)
 INTEGER(i4), INTENT(in)    :: n
@@ -1586,7 +1591,7 @@ DO i = 1, n
   t_taper = (psi0 - psi(i)) / span
   t_taper = MIN(MAX(t_taper, 0.0_r8), 1.0_r8)
   SELECT CASE (shape)
-    CASE (1)  ! cos² / Hann
+    CASE (1)  ! cos^2 / Hann
       w_taper = COS(HALF_PI * t_taper)**2
     CASE (2)  ! quintic smoothstep
       w_taper = 1.0_r8 - t_taper**3*(6.0_r8*t_taper**2 - 15.0_r8*t_taper + 10.0_r8)
@@ -1743,8 +1748,8 @@ DO i = 1, n_psi
   ni(i) = gseq%ni%fp(psi_N(i))
   Zeff(i) = gseq%Zeff%fp(psi_N(i))
 END DO
-IF(MAXVAL(Te) > 5.0e5_r8)CALL oft_warn('calculate_bootstrap: max(Te) > 500 keV — profiles should be in keV, not eV')
-IF(MAXVAL(Ti) > 5.0e5_r8)CALL oft_warn('calculate_bootstrap: max(Ti) > 500 keV — profiles should be in keV, not eV')
+IF(MAXVAL(Te) > 5.0e5_r8)CALL oft_warn('calculate_bootstrap: max(Te) > 500 keV -- profiles should be in keV, not eV')
+IF(MAXVAL(Ti) > 5.0e5_r8)CALL oft_warn('calculate_bootstrap: max(Ti) > 500 keV -- profiles should be in keV, not eV')
 ! Get I(psi) = R*Bt = F(psi) profile on the psi_N grid
 DO i = 1, n_psi
   f(i) = gs_fpol(gseq, psi_abs(i))
@@ -1764,8 +1769,8 @@ IF(ierr == 0)CALL gradient_(n_psi, psi_abs, Ti, dT_i_dpsi, ierr)
 IF(ierr == 0)CALL gradient_(n_psi, psi_abs, ne, dn_e_dpsi, ierr)
 IF(ierr == 0)CALL gradient_(n_psi, psi_abs, ni, dn_i_dpsi, ierr)
 IF(ierr /= 0)RETURN
-! In the Fortran internal convention psi increases LCFS→axis (opposite to the
-! standard Sauter/Redl derivation where psi increases axis→LCFS).  Negate
+! In the Fortran internal convention psi increases LCFS->axis (opposite to the
+! standard Sauter/Redl derivation where psi increases axis->LCFS).  Negate
 ! all gradients so the bootstrap formula sees the conventional sign.
 dT_e_dpsi = -dT_e_dpsi
 dT_i_dpsi = -dT_i_dpsi

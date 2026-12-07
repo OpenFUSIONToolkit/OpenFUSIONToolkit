@@ -16,6 +16,7 @@
 MODULE thin_wall_hodlr
 USE, INTRINSIC :: iso_c_binding, ONLY: c_int, c_float, c_sizeof
 USE thin_wall
+USE oft_la_base, ONLY: OFT_ACCESS_READ, OFT_ACCESS_WRITE
 IMPLICIT NONE
 #include "local.h"
 !---------------------------------------------------------------------------------
@@ -1010,6 +1011,7 @@ IF(mat_updated.AND.PRESENT(save_file))CALL save_to_file()
 CALL oft_decrease_indent
 CONTAINS
 SUBROUTINE save_to_file()
+TYPE(hdf5_file) :: fh
 INTEGER(4) :: ierr,io_unit,hash_tmp(6),file_counts(6)
 CHARACTER(LEN=5) :: matrix_id
 TYPE(HODLR_hash), TARGET :: sparse_hash
@@ -1028,8 +1030,8 @@ IF(TRIM(save_file)/='none')THEN
   hash_tmp(5) = oft_simple_hash(C_LOC(self%tw_obj%mesh%lc),INT(4*3*self%tw_obj%mesh%nc,8))
   hash_tmp(6) = oft_simple_hash(C_LOC(self%tw_obj%mesh%r),INT(8*3*self%tw_obj%mesh%np,8))
   WRITE(*,'(3A)')oft_indent,'Saving HODLR matrix to file: ',TRIM(save_file)
-  CALL hdf5_create_file(TRIM(save_file))
-  CALL hdf5_write(hash_tmp,TRIM(save_file),'MODEL_hash')
+  CALL hdf5_open_file(fh,TRIM(save_file),create=.TRUE.)
+  CALL hdf5_write(hash_tmp,TRIM(save_file),'MODEL_hash',handle=fh)
   !
   hash_tmp(6)=0
   DO i=1,self%ndense
@@ -1040,8 +1042,8 @@ IF(TRIM(save_file)/='none')THEN
     hash_tmp(4) = oft_simple_hash(C_LOC(self%levels(level)%blocks(j)%ielem),INT(4*self%levels(level)%blocks(j)%nelems,8))
     hash_tmp(5) = oft_simple_hash(C_LOC(self%levels(level)%blocks(k)%ielem),INT(4*self%levels(level)%blocks(k)%nelems,8))
     WRITE(matrix_id,'(I5)')i
-    CALL hdf5_write(hash_tmp,TRIM(save_file),'DENSE_hash_'//TRIM(ADJUSTL(matrix_id)))
-    CALL hdf5_write(self%dense_mats(i)%M,TRIM(save_file),'DENSE_'//TRIM(ADJUSTL(matrix_id)))
+    CALL hdf5_write(hash_tmp,TRIM(save_file),'DENSE_hash_'//TRIM(ADJUSTL(matrix_id)),handle=fh)
+    CALL hdf5_write(self%dense_mats(i)%M,TRIM(save_file),'DENSE_'//TRIM(ADJUSTL(matrix_id)),handle=fh)
   END DO
   !
   DO i=1,self%nsparse
@@ -1054,23 +1056,25 @@ IF(TRIM(save_file)/='none')THEN
     WRITE(matrix_id,'(I5)')i
     IF(ASSOCIATED(self%aca_dense(i)%M))THEN
       hash_tmp(6)=-1
-      CALL hdf5_write(hash_tmp,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id)))
-      CALL hdf5_write(self%aca_dense(i)%M,TRIM(save_file),'SPARSE_'//TRIM(ADJUSTL(matrix_id)))
+      CALL hdf5_write(hash_tmp,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id)),handle=fh)
+      CALL hdf5_write(self%aca_dense(i)%M,TRIM(save_file),'SPARSE_'//TRIM(ADJUSTL(matrix_id)),handle=fh)
     ELSE
       hash_tmp(6)=SIZE(self%aca_V_mats(i)%M,DIM=1)
-      CALL hdf5_write(hash_tmp,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id)))
-      CALL hdf5_write(self%aca_U_mats(i)%M,TRIM(save_file),'SPARSE_U_'//TRIM(ADJUSTL(matrix_id)))
-      CALL hdf5_write(self%aca_V_mats(i)%M,TRIM(save_file),'SPARSE_V_'//TRIM(ADJUSTL(matrix_id)))
+      CALL hdf5_write(hash_tmp,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id)),handle=fh)
+      CALL hdf5_write(self%aca_U_mats(i)%M,TRIM(save_file),'SPARSE_U_'//TRIM(ADJUSTL(matrix_id)),handle=fh)
+      CALL hdf5_write(self%aca_V_mats(i)%M,TRIM(save_file),'SPARSE_V_'//TRIM(ADJUSTL(matrix_id)),handle=fh)
     END IF
   END DO
   ! TODO: Save create appropriate hash to enable saving Vcoil matrix
   ! WRITE(io_unit)hash_tmp
   ! WRITE(io_unit)self%hole_Vcoil_mat%M
   ! CLOSE(io_unit)
+  CALL hdf5_close_file(fh)
 END IF
 END SUBROUTINE save_to_file
 !
 SUBROUTINE load_from_file()
+TYPE(hdf5_file) :: fh
 LOGICAL :: exists
 INTEGER(4) :: ierr,io_unit,hash_tmp(6),file_counts(6)
 CHARACTER(LEN=5) :: matrix_id
@@ -1093,7 +1097,8 @@ IF(TRIM(save_file)/='none')THEN
     hash_tmp(6) = oft_simple_hash(C_LOC(self%tw_obj%mesh%r),INT(8*3*self%tw_obj%mesh%np,8))
     WRITE(*,'(3A)')oft_indent,'Reading HODLR matrix from file: ',TRIM(save_file)
     CALL oft_increase_indent
-    CALL hdf5_read(file_counts,TRIM(save_file),'MODEL_hash',success=exists)
+    CALL hdf5_open_file(fh,TRIM(save_file),readonly=.TRUE.,success=exists)
+    IF(exists)CALL hdf5_read(file_counts,TRIM(save_file),'MODEL_hash',success=exists,handle=fh)
     IF(exists.AND.ALL(file_counts==hash_tmp))THEN
       hash_tmp(6)=0
       DO i=1,self%ndense
@@ -1104,10 +1109,10 @@ IF(TRIM(save_file)/='none')THEN
         hash_tmp(4) = oft_simple_hash(C_LOC(self%levels(level)%blocks(j)%ielem),INT(4*self%levels(level)%blocks(j)%nelems,8))
         hash_tmp(5) = oft_simple_hash(C_LOC(self%levels(level)%blocks(k)%ielem),INT(4*self%levels(level)%blocks(k)%nelems,8))
         WRITE(matrix_id,'(I5)')i
-        CALL hdf5_read(file_counts,TRIM(save_file),'DENSE_hash_'//TRIM(ADJUSTL(matrix_id)),success=exists)
+        CALL hdf5_read(file_counts,TRIM(save_file),'DENSE_hash_'//TRIM(ADJUSTL(matrix_id)),success=exists,handle=fh)
         IF(exists.AND.ALL(file_counts==hash_tmp))THEN
           ALLOCATE(self%dense_mats(i)%M(self%levels(level)%blocks(j)%nelems,self%levels(level)%blocks(k)%nelems))
-          CALL hdf5_read(self%dense_mats(i)%M,TRIM(save_file),'DENSE_'//TRIM(ADJUSTL(matrix_id)),success=exists)
+          CALL hdf5_read(self%dense_mats(i)%M,TRIM(save_file),'DENSE_'//TRIM(ADJUSTL(matrix_id)),success=exists,handle=fh)
           IF(.NOT.exists)DEALLOCATE(self%dense_mats(i)%M)
         END IF
       END DO
@@ -1120,20 +1125,20 @@ IF(TRIM(save_file)/='none')THEN
         hash_tmp(4) = oft_simple_hash(C_LOC(self%levels(level)%blocks(j)%ielem),INT(4*self%levels(level)%blocks(j)%nelems,8))
         hash_tmp(5) = oft_simple_hash(C_LOC(self%levels(level)%blocks(k)%ielem),INT(4*self%levels(level)%blocks(k)%nelems,8))
         WRITE(matrix_id,'(I5)')i
-        CALL hdf5_read(file_counts,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id)),success=exists)
+        CALL hdf5_read(file_counts,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id)),success=exists,handle=fh)
         IF(exists.AND.ALL(file_counts(1:5)==hash_tmp(1:5)))THEN
           IF(file_counts(6)<0)THEN
             ALLOCATE(self%aca_dense(i)%M(self%levels(level)%blocks(k)%nelems,self%levels(level)%blocks(j)%nelems))
-            CALL hdf5_read(self%aca_dense(i)%M,TRIM(save_file),'SPARSE_'//TRIM(ADJUSTL(matrix_id)),success=exists)
+            CALL hdf5_read(self%aca_dense(i)%M,TRIM(save_file),'SPARSE_'//TRIM(ADJUSTL(matrix_id)),success=exists,handle=fh)
             IF(.NOT.exists)DEALLOCATE(self%aca_dense(i)%M)
           ELSE
             ALLOCATE(self%aca_U_mats(i)%M(self%levels(level)%blocks(k)%nelems,file_counts(6)))
-            CALL hdf5_read(self%aca_U_mats(i)%M,TRIM(save_file),'SPARSE_U_'//TRIM(ADJUSTL(matrix_id)),success=exists)
+            CALL hdf5_read(self%aca_U_mats(i)%M,TRIM(save_file),'SPARSE_U_'//TRIM(ADJUSTL(matrix_id)),success=exists,handle=fh)
             IF(.NOT.exists)THEN
               DEALLOCATE(self%aca_U_mats(i)%M)
             ELSE
               ALLOCATE(self%aca_V_mats(i)%M(file_counts(6),self%levels(level)%blocks(j)%nelems))
-              CALL hdf5_read(self%aca_V_mats(i)%M,TRIM(save_file),'SPARSE_V_'//TRIM(ADJUSTL(matrix_id)),success=exists)
+              CALL hdf5_read(self%aca_V_mats(i)%M,TRIM(save_file),'SPARSE_V_'//TRIM(ADJUSTL(matrix_id)),success=exists,handle=fh)
               IF(.NOT.exists)DEALLOCATE(self%aca_U_mats(i)%M,self%aca_V_mats(i)%M)
             END IF
           END IF
@@ -1146,6 +1151,7 @@ IF(TRIM(save_file)/='none')THEN
         WRITE(*,*)'Model:',hash_tmp
       END IF
     END IF
+    CALL hdf5_close_file(fh)
     CALL oft_decrease_indent
   END IF
 END IF
@@ -1415,6 +1421,7 @@ IF(mat_updated.AND.PRESENT(save_file))CALL save_to_file()
 CALL oft_decrease_indent
 CONTAINS
 SUBROUTINE save_to_file()
+TYPE(hdf5_file) :: fh
 INTEGER(4) :: ierr,io_unit,hash_tmp(6),file_counts(6)
 CHARACTER(LEN=1) :: dim_id
 CHARACTER(LEN=5) :: matrix_id
@@ -1434,8 +1441,8 @@ IF(TRIM(save_file)/='none')THEN
   hash_tmp(5) = oft_simple_hash(C_LOC(self%tw_obj%mesh%lc),INT(4*3*self%tw_obj%mesh%nc,8))
   hash_tmp(6) = oft_simple_hash(C_LOC(self%tw_obj%mesh%r),INT(8*3*self%tw_obj%mesh%np,8))
   WRITE(*,'(3A)')oft_indent,'Saving HODLR matrix from file: ',TRIM(save_file)
-  CALL hdf5_create_file(TRIM(save_file))
-  CALL hdf5_write(hash_tmp,TRIM(save_file),'MODEL_hash')
+  CALL hdf5_open_file(fh,TRIM(save_file),create=.TRUE.)
+  CALL hdf5_write(hash_tmp,TRIM(save_file),'MODEL_hash',handle=fh)
   !
   hash_tmp(6)=0
   DO i=1,self%ndense
@@ -1446,10 +1453,10 @@ IF(TRIM(save_file)/='none')THEN
     hash_tmp(4) = oft_simple_hash(C_LOC(self%levels(level)%blocks(j)%ipts),INT(4*self%levels(level)%blocks(j)%np,8))
     hash_tmp(5) = oft_simple_hash(C_LOC(self%levels(level)%blocks(k)%ielem),INT(4*self%levels(level)%blocks(k)%nelems,8))
     WRITE(matrix_id,'(I5)')i
-    CALL hdf5_write(hash_tmp,TRIM(save_file),'DENSE_hash_'//TRIM(ADJUSTL(matrix_id)))
+    CALL hdf5_write(hash_tmp,TRIM(save_file),'DENSE_hash_'//TRIM(ADJUSTL(matrix_id)),handle=fh)
     DO dim=1,3
       WRITE(dim_id,'(I1)')dim
-      CALL hdf5_write(self%dense_B_mats(i,dim)%M,TRIM(save_file),'DENSE_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id)
+      CALL hdf5_write(self%dense_B_mats(i,dim)%M,TRIM(save_file),'DENSE_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,handle=fh)
     END DO
   END DO
   !
@@ -1471,13 +1478,13 @@ IF(TRIM(save_file)/='none')THEN
         WRITE(dim_id,'(I1)')dim
         IF(ASSOCIATED(self%aca_B_dense(ii,dim)%M))THEN
           hash_tmp(6)=-1
-          CALL hdf5_write(hash_tmp,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id)
-          CALL hdf5_write(self%aca_B_dense(ii,dim)%M,TRIM(save_file),'SPARSE_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id)
+          CALL hdf5_write(hash_tmp,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,handle=fh)
+          CALL hdf5_write(self%aca_B_dense(ii,dim)%M,TRIM(save_file),'SPARSE_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,handle=fh)
         ELSE
           hash_tmp(6)=SIZE(self%aca_BV_mats(ii,dim)%M,DIM=1)
-          CALL hdf5_write(hash_tmp,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id)
-          CALL hdf5_write(self%aca_BU_mats(ii,dim)%M,TRIM(save_file),'SPARSE_U_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id)
-          CALL hdf5_write(self%aca_BV_mats(ii,dim)%M,TRIM(save_file),'SPARSE_V_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id)
+          CALL hdf5_write(hash_tmp,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,handle=fh)
+          CALL hdf5_write(self%aca_BU_mats(ii,dim)%M,TRIM(save_file),'SPARSE_U_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,handle=fh)
+          CALL hdf5_write(self%aca_BV_mats(ii,dim)%M,TRIM(save_file),'SPARSE_V_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,handle=fh)
         END IF
       END DO
     END DO
@@ -1486,9 +1493,11 @@ IF(TRIM(save_file)/='none')THEN
   ! WRITE(io_unit)hash_tmp
   ! WRITE(io_unit)self%hole_Vcoil_mat%M
   ! CLOSE(io_unit)
+  CALL hdf5_close_file(fh)
 END IF
 END SUBROUTINE save_to_file
 SUBROUTINE read_from_file()
+TYPE(hdf5_file) :: fh
 INTEGER(4) :: ierr,io_unit,hash_tmp(6),file_counts(6)
 LOGICAL :: exists
 CHARACTER(LEN=1) :: dim_id
@@ -1512,7 +1521,8 @@ IF(TRIM(save_file)/='none')THEN
     hash_tmp(6) = oft_simple_hash(C_LOC(self%tw_obj%mesh%r),INT(8*3*self%tw_obj%mesh%np,8))
     WRITE(*,'(3A)')oft_indent,'Reading HODLR matrix from file: ',TRIM(save_file)
     CALL oft_increase_indent
-    CALL hdf5_read(file_counts,TRIM(save_file),'MODEL_hash',success=exists)
+    CALL hdf5_open_file(fh,TRIM(save_file),readonly=.TRUE.,success=exists)
+    IF(exists)CALL hdf5_read(file_counts,TRIM(save_file),'MODEL_hash',success=exists,handle=fh)
     ! OPEN(NEWUNIT=io_unit,FILE=TRIM(save_file),FORM='UNFORMATTED')
     ! READ(io_unit, IOSTAT=ierr)file_counts
     IF(exists.AND.ALL(file_counts==hash_tmp))THEN
@@ -1525,13 +1535,13 @@ IF(TRIM(save_file)/='none')THEN
         hash_tmp(4) = oft_simple_hash(C_LOC(self%levels(level)%blocks(j)%ipts),INT(4*self%levels(level)%blocks(j)%np,8))
         hash_tmp(5) = oft_simple_hash(C_LOC(self%levels(level)%blocks(k)%ielem),INT(4*self%levels(level)%blocks(k)%nelems,8))
         WRITE(matrix_id,'(I5)')i
-        CALL hdf5_read(file_counts,TRIM(save_file),'DENSE_hash_'//TRIM(ADJUSTL(matrix_id)),success=exists)
+        CALL hdf5_read(file_counts,TRIM(save_file),'DENSE_hash_'//TRIM(ADJUSTL(matrix_id)),success=exists,handle=fh)
         ! READ(io_unit, IOSTAT=ierr)file_counts
         IF(exists.AND.ALL(file_counts==hash_tmp))THEN
           DO dim=1,3
             ALLOCATE(self%dense_B_mats(i,dim)%M(self%levels(level)%blocks(j)%np,self%levels(level)%blocks(k)%nelems))
             WRITE(dim_id,'(I1)')dim
-            CALL hdf5_read(self%dense_B_mats(i,dim)%M,TRIM(save_file),'DENSE_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,success=exists)
+            CALL hdf5_read(self%dense_B_mats(i,dim)%M,TRIM(save_file),'DENSE_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,success=exists,handle=fh)
             ! READ(io_unit, IOSTAT=ierr)self%dense_B_mats(i,dim)%M
             IF(.NOT.exists)DEALLOCATE(self%dense_B_mats(i,dim)%M)
           END DO
@@ -1554,23 +1564,23 @@ IF(TRIM(save_file)/='none')THEN
             hash_tmp(1:3) = [level,j,k]
             hash_tmp(4) = oft_simple_hash(C_LOC(self%levels(level)%blocks(j)%ielem),INT(4*self%levels(level)%blocks(j)%nelems,8))
             hash_tmp(5) = oft_simple_hash(C_LOC(self%levels(level)%blocks(k)%ipts),INT(4*self%levels(level)%blocks(k)%np,8))
-            CALL hdf5_read(file_counts,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,success=exists)
+            CALL hdf5_read(file_counts,TRIM(save_file),'SPARSE_hash_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,success=exists,handle=fh)
             ! READ(io_unit, IOSTAT=ierr)file_counts
             IF(exists.AND.ALL(file_counts(1:5)==hash_tmp(1:5)))THEN
               IF(file_counts(6)<0)THEN
                 ALLOCATE(self%aca_B_dense(ii,dim)%M(self%levels(level)%blocks(k)%np,self%levels(level)%blocks(j)%nelems))
-                CALL hdf5_read(self%aca_B_dense(ii,dim)%M,TRIM(save_file),'SPARSE_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,success=exists)
+                CALL hdf5_read(self%aca_B_dense(ii,dim)%M,TRIM(save_file),'SPARSE_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,success=exists,handle=fh)
                 ! READ(io_unit, IOSTAT=ierr)self%aca_B_dense(ii,dim)%M
                 IF(.NOT.exists)DEALLOCATE(self%aca_B_dense(ii,dim)%M)
               ELSE
                 ALLOCATE(self%aca_BU_mats(ii,dim)%M(self%levels(level)%blocks(k)%np,file_counts(6)))
-                CALL hdf5_read(self%aca_BU_mats(ii,dim)%M,TRIM(save_file),'SPARSE_U_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,success=exists)
+                CALL hdf5_read(self%aca_BU_mats(ii,dim)%M,TRIM(save_file),'SPARSE_U_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,success=exists,handle=fh)
                 ! READ(io_unit, IOSTAT=ierr)self%aca_BU_mats(ii,dim)%M
                 IF(.NOT.exists)THEN
                   DEALLOCATE(self%aca_BU_mats(ii,dim)%M)
                 ELSE
                   ALLOCATE(self%aca_BV_mats(ii,dim)%M(file_counts(6),self%levels(level)%blocks(j)%nelems))
-                  CALL hdf5_read(self%aca_BV_mats(ii,dim)%M,TRIM(save_file),'SPARSE_V_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,success=exists)
+                  CALL hdf5_read(self%aca_BV_mats(ii,dim)%M,TRIM(save_file),'SPARSE_V_'//TRIM(ADJUSTL(matrix_id))//'_'//dim_id,success=exists,handle=fh)
                   ! READ(io_unit, IOSTAT=ierr)self%aca_BV_mats(ii,dim)%M
                   IF(.NOT.exists)DEALLOCATE(self%aca_BU_mats(ii,dim)%M,self%aca_BV_mats(ii,dim)%M)
                 END IF
@@ -1588,6 +1598,7 @@ IF(TRIM(save_file)/='none')THEN
       END IF
       ! CLOSE(io_unit)
     END IF
+    CALL hdf5_close_file(fh)
     CALL oft_decrease_indent
   END IF
 END IF
@@ -2194,67 +2205,78 @@ END SUBROUTINE fill_levels
 RECURSIVE SUBROUTINE subdivide_leaf(leaf,depth)
 TYPE(tw_oct_tree), TARGET, INTENT(inout) :: leaf
 INTEGER(4), INTENT(in) :: depth
-INTEGER(4) :: j,k,kk,i,ii,npts,sep_max(1)
+INTEGER(4) :: j,k,kk,i,ii,imed,sep_max(1)
 INTEGER(4), ALLOCATABLE, DIMENSION(:) :: child_mark
-REAL(8) :: xm,ym,zm,rleft(3),rdenom(3),locs(3),xs,extents(2,3),split_center(3)
-REAL(8), ALLOCATABLE, DIMENSION(:) :: vals
-REAL(8), PARAMETER :: pt_tol=0.d-6
+REAL(8) :: locs(3),xs,extents(2,3),split,vtol
+LOGICAL :: axis_tried(3)
+REAL(8), ALLOCATABLE, DIMENSION(:,:) :: vals
 TYPE(tw_oct_tree) :: child_tmp(2)
+CHARACTER(LEN=200) :: warn_msg
 ! WRITE(*,*)'Subdividing block',leaf%ncells,nblocks
 IF(nlevels>20)CALL oft_abort("Maximum recursion", "subdivide_leaf", __FILE__)
 nlevels=MAX(nlevels,depth)
-ALLOCATE(vals(leaf%npts),child_mark(leaf%npts))
-child_mark=0
-locs=0.d0
+!---Sort vertex coordinates along each axis and measure their spread about the median
+ALLOCATE(vals(leaf%npts,3),child_mark(leaf%npts))
+imed=INT(leaf%npts/2,4)
 DO j=1,3
-  vals=active_pts(j,leaf%pts)
-  CALL sort_array(vals,child_mark,leaf%npts)
-  split_center(j)=vals(INT(leaf%npts/2,4))
-  locs(j)=SUM((vals-split_center(j))**2)
+  vals(:,j)=active_pts(j,leaf%pts)
+  child_mark=0
+  CALL sort_array(vals(:,j),child_mark,leaf%npts)
+  locs(j)=SUM((vals(:,j)-vals(imed,j))**2)
 END DO
-DEALLOCATE(vals,child_mark)
-!---Split cell in half in each direction
-xm = split_center(1) !(leaf%bounds(1,1)+leaf%bounds(2,1))/2.d0
-ym = split_center(2) !(leaf%bounds(1,2)+leaf%bounds(2,2))/2.d0
-zm = split_center(3) !(leaf%bounds(1,3)+leaf%bounds(2,3))/2.d0
-DO k=1,leaf%npts
-  IF(ABS(active_pts(1,leaf%pts(k))-xm)<1.d-8)xm=xm+(leaf%bounds(2,1)-leaf%bounds(1,1))*1.d-4
-  IF(ABS(active_pts(2,leaf%pts(k))-ym)<1.d-8)ym=ym+(leaf%bounds(2,2)-leaf%bounds(1,2))*1.d-4
-  IF(ABS(active_pts(3,leaf%pts(k))-zm)<1.d-8)zm=zm+(leaf%bounds(2,3)-leaf%bounds(1,3))*1.d-4
+DEALLOCATE(child_mark)
+!---Values closer than this (relative to the size of the block) are treated as tied
+vtol=1.d-8*MAXVAL(leaf%bounds(2,:)-leaf%bounds(1,:))
+!---Choose the split plane, trying axes in order of decreasing spread about the median. The split is placed halfway
+!---between the median and the next distinct value above it (or below it if there is none above), so that both
+!---children are non-empty. If all values are tied the next axis is tried.
+axis_tried=.FALSE.
+DO ii=1,3
+  sep_max=MAXLOC(locs,MASK=.NOT.axis_tried)
+  j=sep_max(1)
+  axis_tried(j)=.TRUE.
+  DO k=imed+1,leaf%npts
+    IF(vals(k,j)>vals(imed,j)+vtol)EXIT
+  END DO
+  IF(k<=leaf%npts)THEN
+    split=(vals(imed,j)+vals(k,j))/2.d0
+    IF((split>vals(imed,j)).AND.(split<=vals(k,j)))EXIT
+  END IF
+  DO k=imed-1,1,-1
+    IF(vals(k,j)<vals(imed,j)-vtol)EXIT
+  END DO
+  IF(k>=1)THEN
+    split=(vals(k,j)+vals(imed,j))/2.d0
+    IF((split>vals(k,j)).AND.(split<=vals(imed,j)))EXIT
+  END IF
+  j=0
 END DO
-!---Split cell in half
+DEALLOCATE(vals)
+IF(j==0)THEN
+  !---Vertices coincide, so this block cannot be split further and is left as a leaf
+  WRITE(warn_msg,'(A,I0,A,I0,A,ES10.3,A)')"HODLR partitioning left a block of ",leaf%npts, &
+    " coincident vertices unsplit (target size ",leaf_target,", block width ", &
+    MAXVAL(leaf%bounds(2,:)-leaf%bounds(1,:)),")"
+  CALL oft_warn(warn_msg)
+  RETURN
+END IF
+!---Split cell in half at the plane (child 1: x_j >= split, child 2: x_j < split)
 child_tmp(1)%bounds=leaf%bounds
 child_tmp(2)%bounds=leaf%bounds
-sep_max=MAXLOC(locs)
-j=sep_max(1)
-!WRITE(*,*)'Split',j,locs
-locs=[xm,ym,zm]
-child_tmp(1)%bounds(1,j)=locs(j)
-child_tmp(2)%bounds(2,j)=locs(j)
-! WRITE(*,*)0
-! WRITE(*,*)leaf%bounds(:,1)
-! WRITE(*,*)leaf%bounds(:,2)
-! WRITE(*,*)leaf%bounds(:,3)
-! DO j=1,8
-!   WRITE(*,*)j
-!   WRITE(*,*)child_tmp(j)%bounds(:,1)
-!   WRITE(*,*)child_tmp(j)%bounds(:,2)
-!   WRITE(*,*)child_tmp(j)%bounds(:,3)
-! END DO
-!---
+child_tmp(1)%bounds(1,j)=split
+child_tmp(2)%bounds(2,j)=split
 ALLOCATE(child_mark(leaf%npts))
-child_mark=0
+DO k=1,leaf%npts
+  IF(active_pts(j,leaf%pts(k))>=split)THEN
+    child_mark(k)=1
+  ELSE
+    child_mark(k)=2
+  END IF
+END DO
 leaf%nchildren=0
 DO j=1,2
   child_tmp(j)%depth=depth
   child_tmp(j)%parent=>leaf
-  ! child_mark=0
-  rleft = child_tmp(j)%bounds(1,:)
-  rdenom = child_tmp(j)%bounds(2,:)-child_tmp(j)%bounds(1,:)
-  DO k=1,leaf%npts
-    locs = (active_pts(:,leaf%pts(k))-rleft)/rdenom
-    IF(ALL(locs>=-pt_tol).AND.ALL(locs<1.d0+pt_tol).AND.child_mark(k)==0)child_mark(k)=j
-  END DO
   child_tmp(j)%npts=COUNT(child_mark==j)
   IF(child_tmp(j)%npts==0)CYCLE
   ! IF(child_tmp(j)%npts<200)WRITE(*,*)'Small leaf',child_tmp(j)%npts
@@ -2292,24 +2314,7 @@ DO j=1,2
     child_tmp(j)%extent=MAX(child_tmp(j)%extent,magnitude(active_pts(:,child_tmp(j)%pts(k))-child_tmp(j)%center))
   END DO
 END DO
-IF(ANY(child_mark==0))THEN
-  WRITE(*,*)leaf%depth
-  WRITE(*,*)leaf%bounds(1,:)
-  WRITE(*,*)leaf%bounds(2,:)
-  WRITE(*,*)"---"
-  DO k=1,leaf%npts
-    IF(child_mark(k)==0)THEN
-      WRITE(*,*)active_pts(:,leaf%pts(k))
-      DO j=1,2!8
-        rleft = child_tmp(j)%bounds(1,:)
-        rdenom = child_tmp(j)%bounds(2,:)-child_tmp(j)%bounds(1,:)
-        locs = (active_pts(:,leaf%pts(k))-rleft)/rdenom
-        WRITE(*,*)j,locs
-      END DO
-    END IF
-  END DO
-  CALL oft_abort("Lost element in partitioning","tw_part_mesh::subdivide_leaf",__FILE__)
-END IF
+IF(ANY(child_tmp%npts==0))CALL oft_abort("Empty child in partitioning","tw_part_mesh::subdivide_leaf",__FILE__)
 DEALLOCATE(child_mark)
 !---Subdivide further
 IF(leaf%nchildren==0)RETURN
@@ -2726,7 +2731,8 @@ CLASS(oft_cvector), INTENT(inout) :: g !< RHS/Residual field
 !---
 INTEGER(4) :: i,j,k,l,n,level,iblock,max_size
 INTEGER(4), ALLOCATABLE, DIMENSION(:) :: imap,hole_inds
-COMPLEX(8), POINTER, DIMENSION(:) :: utmp,gtmp,ue,ge
+COMPLEX(8), POINTER, CONTIGUOUS, DIMENSION(:) :: utmp,gtmp
+COMPLEX(8), POINTER, DIMENSION(:) :: ue,ge
 COMPLEX(8), ALLOCATABLE, DIMENSION(:,:) :: vloc
 COMPLEX(4), ALLOCATABLE, DIMENSION(:,:) :: vloc4
 DEBUG_STACK_PUSH
@@ -2799,8 +2805,8 @@ IF(self%refactor)THEN
 END IF
 !
 NULLIFY(utmp,gtmp)
-CALL u%get_local(utmp)
-CALL g%get_local(gtmp)
+CALL u%borrow_local(utmp,OFT_ACCESS_WRITE)
+CALL g%borrow_local(gtmp,OFT_ACCESS_READ)
 utmp=(0.d0,0.d0)
 IF(ASSOCIATED(self%mf_obj%tw_obj%junc))THEN
   ALLOCATE(ue(tw_nelems_exp(self%mf_obj%tw_obj)),ge(tw_nelems_exp(self%mf_obj%tw_obj)))
@@ -2841,9 +2847,10 @@ IF(ASSOCIATED(self%mf_obj%tw_obj%junc))THEN
   CALL tw_junction_reduce_vec_c(self%mf_obj%tw_obj,ue,utmp)
   DEALLOCATE(ue,ge)
 END IF
-CALL u%restore_local(utmp)
+CALL u%release_local(utmp,OFT_ACCESS_WRITE,sync=.TRUE.)
+CALL g%release_local(gtmp,OFT_ACCESS_READ,sync=.FALSE.)
 CALL g%set((0.d0,0.d0))
-DEALLOCATE(utmp,gtmp,hole_inds)
+DEALLOCATE(hole_inds)
 DEBUG_STACK_POP
 CONTAINS
 !------------------------------------------------------------------------------
@@ -2943,7 +2950,8 @@ CLASS(oft_vector), INTENT(inout) :: g !< RHS/Residual field
 !---
 INTEGER(4) :: i,j,k,l,n,level,iblock,max_size,info
 INTEGER(4), ALLOCATABLE, DIMENSION(:) :: imap,hole_inds
-REAL(8), POINTER, DIMENSION(:) :: utmp,gtmp,ue,ge
+REAL(8), POINTER, CONTIGUOUS, DIMENSION(:) :: utmp,gtmp
+REAL(8), POINTER, DIMENSION(:) :: ue,ge
 REAL(8), ALLOCATABLE, DIMENSION(:,:) :: vloc
 REAL(4), ALLOCATABLE, DIMENSION(:,:) :: vloc4
 DEBUG_STACK_PUSH
@@ -3026,8 +3034,8 @@ IF(self%refactor)THEN
 END IF
 !
 NULLIFY(utmp,gtmp)
-CALL u%get_local(utmp)
-CALL g%get_local(gtmp)
+CALL u%borrow_local(utmp,OFT_ACCESS_WRITE)
+CALL g%borrow_local(gtmp,OFT_ACCESS_READ)
 utmp=0.d0
 IF(ASSOCIATED(self%mf_obj%tw_obj%junc))THEN
   ALLOCATE(ue(tw_nelems_exp(self%mf_obj%tw_obj)),ge(tw_nelems_exp(self%mf_obj%tw_obj)))
@@ -3070,9 +3078,10 @@ IF(ASSOCIATED(self%mf_obj%tw_obj%junc))THEN
   CALL tw_junction_reduce_vec(self%mf_obj%tw_obj,ue,utmp)
   DEALLOCATE(ue,ge)
 END IF
-CALL u%restore_local(utmp)
+CALL u%release_local(utmp,OFT_ACCESS_WRITE,sync=.TRUE.)
+CALL g%release_local(gtmp,OFT_ACCESS_READ,sync=.FALSE.)
 CALL g%set(0.d0)
-DEALLOCATE(utmp,gtmp,hole_inds)
+DEALLOCATE(hole_inds)
 DEBUG_STACK_POP
 CONTAINS
 !------------------------------------------------------------------------------

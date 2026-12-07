@@ -12,7 +12,7 @@
 !! @ingroup doxy_oft_physics
 !------------------------------------------------------------------------------
 module grad_shaf_prof_phys
-USE oft_io, only: hdf5_write, hdf5_read, hdf5_field_exist
+USE oft_io, only: hdf5_write, hdf5_read, hdf5_field_exist, hdf5_file
 use oft_base
 use oft_mesh_type, only: oft_bmesh, bmesh_findcell
 USE oft_la_base, ONLY: oft_vector
@@ -21,7 +21,7 @@ use oft_lag_basis, only: oft_blag_d2eval, oft_blag_geval
 USE oft_blag_operators, only: oft_lag_brinterp, oft_lag_bginterp
 use oft_gs, only: gs_equil, flux_func, gs_psi2r, oft_indent, &
   oft_increase_indent, oft_decrease_indent, gsinv_interp, gs_prof_interp, &
-  gs_get_qprof, gs_ani_press, gs_epsilon, qprof_backend, gs_fpol
+  gs_get_qprof, gs_ani_press, gs_epsilon, qprof_backend, gs_fpol, gs_trace_tol
 use oft_gs_contour, only: gs_fsa_contour
 use tracing_2d, only: set_tracer, active_tracer, tracinginv_fs
 use oft_gs_profiles, only: spline_flux_func, linterp_flux_func, linterp_copy, &
@@ -252,7 +252,7 @@ DO j=1,100
 END DO
 IF(oft_debug_print(2))WRITE(*,'(2A,ES11.3)')oft_indent,'Rmax = ',rmax
 !---Trace
-call set_tracer(1)
+call set_tracer(gseq%device%trace_type)
 !$omp parallel private(field,gop,vol,psi_surf,I,Ip,v,q,qp,vp,vpp,s,a,b,pp,pt)
 pt=[(.9d0*rmax+.1d0*raxis),zaxis,0.d0]
 field%u=>gseq%psi
@@ -260,7 +260,7 @@ CALL field%setup(gseq%device%fe_rep)
 active_tracer%neq=8
 active_tracer%B=>field
 active_tracer%maxsteps=8e4
-active_tracer%tol=1.d-9
+active_tracer%tol=gs_trace_tol(gseq%device,1.d-7,1.d-9)
 active_tracer%raxis=raxis
 active_tracer%zaxis=zaxis
 active_tracer%inv=.TRUE.
@@ -393,15 +393,16 @@ end subroutine minterpinv_apply
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine jphi_save_hdf5(self,filename,path)
+subroutine jphi_save_hdf5(self,filename,path,handle)
 class(jphi_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('jphi-linterp',filename,path//'/TYPE')
-CALL hdf5_write(self%npsi,filename,path//'/NPSI')
-CALL hdf5_write(self%x,filename,path//'/XVALS')
-CALL hdf5_write(self%jphi,filename,path//'/YVALS')
-CALL hdf5_write(self%j0,filename,path//'/J0')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('jphi-linterp',filename,path//'/TYPE',handle=handle)
+CALL hdf5_write(self%npsi,filename,path//'/NPSI',handle=handle)
+CALL hdf5_write(self%x,filename,path//'/XVALS',handle=handle)
+CALL hdf5_write(self%jphi,filename,path//'/YVALS',handle=handle)
+CALL hdf5_write(self%j0,filename,path//'/J0',handle=handle)
 end subroutine jphi_save_hdf5
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -417,22 +418,23 @@ end subroutine jphi_save_txt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine jphi_load_hdf5(self,filename,path,success)
+subroutine jphi_load_hdf5(self,filename,path,success,handle)
 class(jphi_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
 logical, intent(out) :: success
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 integer(i4) :: npsi
 real(r8) :: J0
 real(r8), allocatable :: xvals(:),yvals(:)
-CALL hdf5_read(npsi,filename,path//'/NPSI',success=success)
+CALL hdf5_read(npsi,filename,path//'/NPSI',success=success,handle=handle)
 IF(.NOT.success)RETURN
 ALLOCATE(xvals(npsi),yvals(npsi))
-CALL hdf5_read(xvals,filename,path//'/XVALS',success=success)
+CALL hdf5_read(xvals,filename,path//'/XVALS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(yvals,filename,path//'/YVALS',success=success)
+CALL hdf5_read(yvals,filename,path//'/YVALS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(J0,filename,path//'/J0',success=success)
+CALL hdf5_read(J0,filename,path//'/J0',success=success,handle=handle)
 IF(.NOT.success)RETURN
 CALL create_jphi_ff(self,npsi,xvals,yvals,J0)
 DEALLOCATE(xvals,yvals)
@@ -851,13 +853,14 @@ END SUBROUTINE create_dipole_b0_prof
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine dipole_b0_save_hdf5(self,filename,path)
+subroutine dipole_b0_save_hdf5(self,filename,path,handle)
 class(dipole_b0_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('dipole_b0',filename,path//'/TYPE')
-CALL hdf5_write(self%npsi,filename,path//'/NPSI')
-CALL hdf5_write(self%psi_pad,filename,path//'/PSI_PAD')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('dipole_b0',filename,path//'/TYPE',handle=handle)
+CALL hdf5_write(self%npsi,filename,path//'/NPSI',handle=handle)
+CALL hdf5_write(self%psi_pad,filename,path//'/PSI_PAD',handle=handle)
 end subroutine dipole_b0_save_hdf5
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -871,16 +874,17 @@ end subroutine dipole_b0_save_txt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine dipole_b0_load_hdf5(self,filename,path,success)
+subroutine dipole_b0_load_hdf5(self,filename,path,success,handle)
 class(dipole_b0_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
 logical, intent(out) :: success
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 integer(i4) :: npsi
 real(r8), allocatable :: xvals(:),yvals(:)
-CALL hdf5_read(npsi,filename,path//'/NPSI',success=success)
+CALL hdf5_read(npsi,filename,path//'/NPSI',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(self%psi_pad,filename,path//'/PSI_PAD',success=success)
+CALL hdf5_read(self%psi_pad,filename,path//'/PSI_PAD',success=success,handle=handle)
 IF(.NOT.success)RETURN
 CALL create_dipole_b0_prof(self,npsi)
 end subroutine dipole_b0_load_hdf5
@@ -962,7 +966,7 @@ DO j=1,100
 END DO
 IF(oft_debug_print(2))WRITE(*,'(2A,ES11.3)')oft_indent,'Rmin = ',rmax
 !---Trace
-call set_tracer(1)
+call set_tracer(gseq%device%trace_type)
 !$omp parallel private(field,gop,vol,psi_surf,I,Ip,v,q,qp,vp,vpp,s,a,b,pp,pt)
 pt=[(.9d0*rmax+.1d0*raxis),zaxis,0.d0]
 ALLOCATE(field)
@@ -971,7 +975,7 @@ CALL field%setup(gseq%device%fe_rep)
 active_tracer%neq=2
 active_tracer%B=>field
 active_tracer%maxsteps=8e4
-active_tracer%tol=1.d-9
+active_tracer%tol=gs_trace_tol(gseq%device,1.d-7,1.d-9)
 active_tracer%raxis=raxis
 active_tracer%zaxis=zaxis
 active_tracer%inv=.TRUE.
@@ -1153,13 +1157,14 @@ END SUBROUTINE create_mirror_b0_prof
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine mirror_b0_save_hdf5(self,filename,path)
+subroutine mirror_b0_save_hdf5(self,filename,path,handle)
 class(mirror_b0_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('mirror_b0',filename,path//'/TYPE')
-CALL hdf5_write(self%npsi,filename,path//'/NPSI')
-CALL hdf5_write(self%z_midplane,filename,path//'/Z_MIDPLANE')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('mirror_b0',filename,path//'/TYPE',handle=handle)
+CALL hdf5_write(self%npsi,filename,path//'/NPSI',handle=handle)
+CALL hdf5_write(self%z_midplane,filename,path//'/Z_MIDPLANE',handle=handle)
 end subroutine mirror_b0_save_hdf5
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -1174,16 +1179,17 @@ end subroutine mirror_b0_save_txt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine mirror_b0_load_hdf5(self,filename,path,success)
+subroutine mirror_b0_load_hdf5(self,filename,path,success,handle)
 class(mirror_b0_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
 logical, intent(out) :: success
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 integer(i4) :: npsi
 real(r8), allocatable :: xvals(:),yvals(:)
-CALL hdf5_read(npsi,filename,path//'/NPSI',success=success)
+CALL hdf5_read(npsi,filename,path//'/NPSI',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(self%z_midplane,filename,path//'/Z_MIDPLANE',success=success)
+CALL hdf5_read(self%z_midplane,filename,path//'/Z_MIDPLANE',success=success,handle=handle)
 IF(.NOT.success)RETURN
 CALL create_mirror_b0_prof(self,npsi)
 end subroutine mirror_b0_load_hdf5
