@@ -1258,11 +1258,11 @@ def test_file_points_in_grids(tmp_path, device, route):
     kinetic inputs' source points (merged by the current model into its physics grid and knots); False: the uniform
     grid alone and no source points; recorded with the counts; anything but True or False is refused.  A uniform
     grid of 150 points puts the synthetic files' points between its points.'''
-    path = fetch(tmp_path, device)[0]
+    path = fetch(tmp_path, device, **({"profile_tree": "PROF"} if route == "profile_fits" else {}))[0]
     ins = inputs(tmp_path)
     kw = dict(setup_only=True, profile_grid_points=150)
     if route == "profile_fits":
-        kw.update(profile_source="profile_fits", on_refusal="record")
+        kw.update(profile_source="profile_fits")
         ins["ida_lite"] = None
     assert d3d.KINETIC_DEFAULTS["file_points_in_grids"]["value"] is True
     on = d3d.fit_kinetic_slice(path, T, **kw, **ins)
