@@ -758,13 +758,22 @@ The lower-level form is `CurrentModelSettings(profile_points=N)`; `fit.record['p
 and not set. `profile_resample` (default `'pchip'`) is how the file's profiles and their uncertainties reach the input profile
 grid: the shape-preserving cubic (PCHIP) through the file's own points, which keeps the file's values at its points
 and does not overshoot between them; `'linear'` is the earlier linear interpolation, kept for comparison
-(`fit.record['profile_resample']`: method, grid and the file's point counts). `file_points_in_grids` (default True)
+(`fit.record['profile_resample']`: method, grid and the file's point counts). The fast-ion density of the built-in
+beam model or of a transport-code run follows the same setting onto the input profile grid: PCHIP in normalized
+toroidal rho through the model's (run's) own points, or linear (`fast_ion_density(..., method=)`,
+`transport_code_fast_ion_density(..., method=)`; the record's `fast_ion_density` entry). The fast-ion pressure and the
+driven current are not resampled there: the current model reads them by PCHIP on the sources' own grid.
+`file_points_in_grids` (default True)
 keeps the profile file's own points through to the solver: every file point in [0, 1] (psi_N for IDA-lite, normalized
 toroidal rho for the profile fits) is a point of the input profile grid with the file's own value, and the file
 points with psi_N from 0.9 to the domain edge (0.995) are points of the current model's physics grid and solver knots
 in every pass (placed by rho through the pass's equilibrium for the profile fits). A uniform point closer than the
-knot rule's `min_gap` (1e-6) to a file point is the one removed; no file point is dropped, and two close file points
-are both kept. N (`profile_points`, or the grids' own counts) keeps its meaning: the uniform part of each grid.
+knot rule's `min_gap` (1e-6) to a file point is the one removed, the grid's ends 0 and 1 included: a file whose
+first point is 3.6e-24 starts the grid there (an end kept beside it would hold the same value one point apart and
+zero the PCHIP slope at the axis; `ends_yielded` in the record). No file point is dropped or moved, and two close
+file points are both kept. The solver knots keep 0 and 1 exactly and refuse a source point closer than `min_gap` to
+0 without being 0 (none can be with the default window from 0.9). N (`profile_points`, or the grids' own counts)
+keeps its meaning: the uniform part of each grid.
 `fit.record['file_points_in_grids']` gives the counts of the input grid; the fit record's assembly gives those of
 the knots (`knots['source_points']`) and the physics grid (`physics_grid`). `file_points_in_grids=False` gives the
 uniform grids alone (the earlier grids, bit for bit). At the lower level the kinetic inputs carry the points as
