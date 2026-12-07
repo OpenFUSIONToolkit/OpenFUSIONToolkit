@@ -169,7 +169,7 @@ def test_physics_grid_places_rho_source_points_through_the_map(monkeypatch):
     assert np.all(np.isin(want, lag["phys"]["psi_n"])) and lag["physics_grid"]["coordinate"] == "rho_tor_norm"
     lag2 = CM.evaluate_geometry(gs, _kin("rho_tor_norm", sp), CM.CurrentModelSettings(r0=1.0,
                                                                                        source_points_psin_min=0.0))
-    assert np.isin(0.04, lag2["phys"]["psi_n"]) and lag2["physics_grid"]["n_in_window"] == 4
+    assert np.isin(0.2 ** 2, lag2["phys"]["psi_n"]) and lag2["physics_grid"]["n_in_window"] == 4
 
 
 def test_source_point_inputs_are_checked():

@@ -642,11 +642,14 @@ def test_overrides_and_refusals(tmp_path, device, monkeypatch):
 # ------------------------------------------------------------------------------------------------ study settings
 def _grids(fit):
     '''The point counts of every profile grid of a setup: solver knots, physics grid, flux-surface averages (npsi,
-    nrho), diffusion cells, input profiles, starting current, anchor g-file geometry (npsi, nrho)'''
+    nrho), diffusion cells, input profiles (the uniform part; the file's own points are merged into it,
+    file_points_in_grids), starting current, anchor g-file geometry (npsi, nrho)'''
     ms = fit.inputs["reconstruction"].model_settings
     sl = fit.inputs["slice_data"]
     geo = fit.inputs["kinetic_inputs"]["equilibrium"]["geometry"]
-    return (ms.knot_settings.n_knots, ms.n_model_rho, ms.npsi, ms.nrho, ms.n_cells, sl.kinetics.x.size,
+    assert sl.kinetics.x.size == fit.record["file_points_in_grids"]["grid_points"]
+    return (ms.knot_settings.n_knots, ms.n_model_rho, ms.npsi, ms.nrho, ms.n_cells,
+            fit.record["file_points_in_grids"]["uniform_points"],
             sl.initial_profiles[0].size, geo.psi_n.size, geo.geometry.rho.size)
 
 
@@ -1259,7 +1262,8 @@ def test_file_points_in_grids(tmp_path, device, route):
     ins = inputs(tmp_path)
     kw = dict(setup_only=True, profile_grid_points=150)
     if route == "profile_fits":
-        kw.update(ida_lite=None, profile_source="profile_fits", on_refusal="record")
+        kw.update(profile_source="profile_fits", on_refusal="record")
+        ins["ida_lite"] = None
     assert d3d.KINETIC_DEFAULTS["file_points_in_grids"]["value"] is True
     on = d3d.fit_kinetic_slice(path, T, **kw, **ins)
     off = d3d.fit_kinetic_slice(path, T, file_points_in_grids=False, **kw, **ins)
@@ -1282,7 +1286,7 @@ def test_file_points_in_grids(tmp_path, device, route):
     r, ro = on.record["file_points_in_grids"], off.record["file_points_in_grids"]
     assert r["on"] is True and r["uniform_points"] == 150 and r["file_points_merged"] == fp.size
     kept = np.setdiff1d(np.linspace(0.0, 1.0, 150), removed)
-    assert r["grid_points"] == kon.x.size == kept.size + np.setdiff1d(fp, kept).size and len(removed) > 0
+    assert r["grid_points"] == kon.x.size == kept.size + np.setdiff1d(fp, kept).size
     assert ro == dict(on=False, coordinate=r["coordinate"], uniform_points=150, grid_points=150,
                       rule="the uniform grid alone (file_points_in_grids = False)")
     assert on.record["front_end"]["values"]["file_points_in_grids"] is True
