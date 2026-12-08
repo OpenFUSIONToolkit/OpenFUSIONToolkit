@@ -87,6 +87,7 @@ import os
 import posixpath
 import re
 import shlex
+import sys
 import tempfile
 import traceback
 import warnings
@@ -1749,10 +1750,35 @@ def _mse_sigma_rescore(data, t, tree, fit_record, efit_er):
         return {"status": "not run", "reason": f"{type(exc).__name__}: {str(exc)[:400]}", "fit_sigma": fit_rule}
 
 
+# The OFT environment this module created (one per Python process): reused by later fits with the same thread count
+_OFT_ENV = None
+
+
+def _check_oft_env(oft_env, nthreads):
+    '''Refuse, before anything is written, a fit whose OFT environment cannot be the one with ``nthreads`` threads: a
+    given or kept environment with another thread count, or one that exists in this process but was neither given
+    nor created here'''
+    import OpenFUSIONToolkit
+    env = oft_env if oft_env is not None else _OFT_ENV
+    if env is not None:
+        have = getattr(env, "nthreads", None)
+        if have != nthreads:
+            raise KineticFitRefused(
+                f"nthreads: the OFT environment of this process has {have} threads, the fit asks for {nthreads} "
+                f"(one OFT environment per process): use nthreads={have}, or run the fit in a new process")
+        return
+    cls = OpenFUSIONToolkit.__dict__.get("OFT_env")
+    if cls is None:
+        cls = getattr(sys.modules.get("OpenFUSIONToolkit._core"), "OFT_env", None)
+    if getattr(cls, "instance", None) is not None:
+        raise KineticFitRefused("oft_env: an OFT environment already exists in this process and was not created by "
+                                "fit_kinetic_slice (one OFT environment per process): pass it as oft_env=")
+
+
 def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_description=None, ida_lite=None, profile_source="ida_lite",
                       profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
-                      label=None, **overrides):
+                      label=None, oft_env=None, **overrides):
     '''Kinetic reconstruction of the slice ``t`` of a discharge file, with the stated defaults
     :data:`.kinetic_defaults.KINETIC_DEFAULTS` (any of them replaced by a keyword of the same name).
 
@@ -1843,6 +1869,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     only when the slice time lies inside the node's time range); a stated unit wins over the module's
     @param ida_lite_time_unit Unit of the IDA-lite file's time (the files state none; ``"ms"``)
     @param label Label of the fit (default ``"<discharge>@<ms>"``)
+    @param oft_env The process's ``OFT_env`` when the caller has created one (None: the fit creates its own with
+    ``nthreads`` threads on its first call and reuses it on later calls); an environment with another thread count
+    than ``nthreads``, or one that exists but is not given, is refused before anything is written
     @param overrides Keys of KINETIC_DEFAULTS; anything else is refused (:class:`KineticOverrideRefused`).  The
     names follow TokaMaker's own arguments: ``order`` and ``export_order`` (``setup_model(order=)``) are the
     finite-element orders of the fit's solves and of the export solve; ``nr``, ``nz`` (``save_eqdsk``) the grid of
@@ -1914,6 +1943,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
         raise SolverOutputBuffered("set GFORTRAN_UNBUFFERED_PRECONNECTED=y in the shell before Python starts (the "
                                    "fit record reads the vertical stability coil current and the residual history "
                                    "from the solver's printed output), or use setup_only=True")
+    if not setup_only:
+        _check_oft_env(oft_env, int(vals["nthreads"]))
     t = float(t)
     rec = {"front_end": dict(fe_rec, values=jsonable(vals), setup_only=bool(setup_only)),
            "discharge_file": dict(path=os.path.abspath(str(discharge_file)), sha256=_sha256(discharge_file)),
@@ -1950,7 +1981,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
                 paths["anchor_gfile"] = gpath
             out = _run(discharge_file, t, mesh, ida_lite, beam_description, vals, rec, stage, gpath, setup_only,
                        fit_settings, beam_time_axis, ida_lite_time_unit, label, out_dir, write_gfile, paths,
-                       profile_source, profile_tree, fast_ion_source, export_mesh if export_on else None)
+                       profile_source, profile_tree, fast_ion_source, export_mesh if export_on else None, oft_env)
             return finish(**out)
     except ValueError as exc:
         rec["refusal"] = {"class": type(exc).__name__, "message": str(exc), "stage": stage[0]}
@@ -1969,7 +2000,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
 
 def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_settings, beam_time_axis,
          ida_time_unit, label, out_dir, write_gfile, paths, profile_source, profile_tree, fast_ion_source,
-         export_mesh):
+         export_mesh, oft_env=None):
     from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
     from OpenFUSIONToolkit.TokaMaker.kinetic import zeff_sources
     from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import CurrentModelSettings
@@ -2237,7 +2268,11 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     stage[0] = "fit"
     from OpenFUSIONToolkit import OFT_env
     from OpenFUSIONToolkit.TokaMaker.kinetic.fit import CONVERGED_STATUSES
-    env = OFT_env(nthreads=int(K["nthreads"]))
+    global _OFT_ENV
+    env = oft_env if oft_env is not None else _OFT_ENV
+    if env is None:
+        env = OFT_env(nthreads=int(K["nthreads"]))
+        _OFT_ENV = env
     recon = kinetic_reconstruction(env, str(mesh), machine, forward_settings=fwd, fit_settings=fit_settings,
                                    model_settings=model_settings)
     inputs["reconstruction"] = recon

@@ -944,6 +944,66 @@ def test_record_holds_no_memory_address_and_no_source_tree_path(tmp_path, device
     assert text["a"].replace(str(tmp_path / "a"), "OUT") == text["b"].replace(str(tmp_path / "b"), "OUT")
 
 
+class _FakeEnv:
+    '''An OFT environment stand-in: its thread count, and the number made'''
+    made = 0
+
+    def __init__(self, nthreads=2):
+        type(self).made += 1
+        self.nthreads = nthreads
+
+
+@pytest.fixture
+def fake_env(monkeypatch, fake_fit):
+    '''fake_fit with an OFT environment class that counts the environments made; no environment kept before'''
+    import OpenFUSIONToolkit
+    _FakeEnv.made = 0
+    monkeypatch.setattr(OpenFUSIONToolkit, "OFT_env", _FakeEnv)
+    monkeypatch.setattr(d3d.kinetic_fit, "_OFT_ENV", None)
+    return _FakeEnv
+
+
+def test_second_fit_reuses_the_environment(tmp_path, device, fake_env):
+    '''A second fit in one process reuses the environment the first created (one per process); a given environment
+    is used and none is made.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    a = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "a"), **ins)
+    env = d3d.kinetic_fit._OFT_ENV
+    assert a.status == "converged" and fake_env.made == 1 and env.nthreads == 1
+    b = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "b"), **ins)
+    assert b.status == "converged" and fake_env.made == 1 and d3d.kinetic_fit._OFT_ENV is env
+    d3d.kinetic_fit._OFT_ENV = None
+    own = _FakeEnv(nthreads=1)
+    c = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "c"), oft_env=own, **ins)
+    assert c.status == "converged" and fake_env.made == 2 and d3d.kinetic_fit._OFT_ENV is None
+
+
+def test_environment_refusals_write_nothing(tmp_path, device, fake_env, monkeypatch):
+    '''A fit whose thread count differs from the process's environment, or with an environment that exists but is
+    not given, is refused before anything is written: the record of an earlier fit in the same directory is kept.'''
+    import OpenFUSIONToolkit
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    out = tmp_path / "a"
+    a = d3d.fit_kinetic_slice(path, T, out_dir=str(out), **ins)
+    assert a.status == "converged"
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    with pytest.raises(d3d.KineticFitRefused, match="nthreads: the OFT environment of this process has 1 threads"):
+        d3d.fit_kinetic_slice(path, T, out_dir=str(out), nthreads=2, **ins)
+    with pytest.raises(d3d.KineticFitRefused, match="has 2 threads"):
+        d3d.fit_kinetic_slice(path, T, out_dir=str(out), oft_env=_FakeEnv(nthreads=2), **ins)
+    d3d.kinetic_fit._OFT_ENV = None
+    monkeypatch.setattr(_FakeEnv, "instance", _FakeEnv(nthreads=1), raising=False)
+    with pytest.raises(d3d.KineticFitRefused, match="pass it as oft_env="):
+        d3d.fit_kinetic_slice(path, T, out_dir=str(out), **ins)
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+    assert json.loads(before["record.json"])["status"] == "converged"
+    # setup_only makes no environment and is not refused
+    assert d3d.fit_kinetic_slice(path, T, setup_only=True, **ins).status == "setup_only"
+    assert OpenFUSIONToolkit.OFT_env is _FakeEnv
+
+
 def test_mse_sigma_rescore_steers_nothing(tmp_path, device, fake_fit, monkeypatch):
     '''record["mse_sigma_rescore"] after a fit: the fitted state's MSE chi2, total and per chord, recomputed with the
     other sigma -- on the IDA-lite route with the k-file's SGAMMA / FWTGAM, on the profile-fit route with the EFIT
