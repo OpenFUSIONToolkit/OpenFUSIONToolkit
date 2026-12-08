@@ -1057,6 +1057,35 @@ module's own script is `d3d.OMFIT_BEAM_SCRIPT`, run as
 `<OMFIT launcher> <script>.py shot=<shot> "output_path='<absolute dir>'" trim_tmin=0.0 trim_tmax=<s>`. Pass the file
 as `beam_description=` (keep `make_beam_description=False` in the fetch if you put it beside the discharge file).
 
+### Plots of the written files
+`TokaMaker.kinetic.plotting` plots the files a fit writes, read back from disk, so a figure shows exactly what the fit
+handed over; nothing is computed, smoothed or rescaled. Each function takes a path (or the object its reader
+returns), an optional figure and a dict of axes (`ax=`), returns `(fig, ax)`, does not call `plt.show` and saves only
+with `filename=`; matplotlib is imported only when a function is called.
+
+```python
+from OpenFUSIONToolkit.TokaMaker.kinetic.plotting import plot_gfile_summary, plot_pfile_summary, plot_fit_summary
+
+fig, ax = plot_gfile_summary('fit.geqdsk', label='kinetic fit', compare='efit.geqdsk',
+                             compare_label='reference EFIT', record='record.json')
+fig, ax = plot_pfile_summary('fit.peqdsk', gfile='fit.geqdsk', record='record.json')
+fig, ax = plot_fit_summary('record.json', filename='fit_summary.png')
+```
+
+- `plot_gfile_summary`: the flux map (contours of \f$ \hat{\psi} \f$ of `PSIRZ`, the boundary, the limiter and the
+  axis) and \f$ |q| \f$, `PRES` [kPa], \f$ P' \f$ and \f$ FF' \f$ on the file's uniform \f$ \hat{\psi} \f$ column. A
+  second g-file (`compare=`) is drawn dashed under the caller's label; with `record=` the record's on-axis value
+  `q_axis['q0']` is a marker at \f$ \hat{\psi} = 0 \f$.
+- `plot_pfile_summary`: the p-file's densities, temperatures and pressures in its own units; the thermal pressure is
+  drawn as `ptot - pb`. With `gfile=` the g-file's `PRES` is drawn dashed on the pressure panel, labeled as
+  `s_press` times `ptot` (with `record=`, with the fitted value): the g-file carries the pressure factor and the
+  p-file does not, and neither curve is rescaled.
+- `plot_fit_summary`: the normalized residual `weight * (reconstructed - measured) / measured_error_upper` of every
+  used channel of `record['fit_record']['constraints']`, by group, and \f$ \chi^2 \f$ per channel of each group of
+  `record['chi2']['scored_all']` (descriptive: divided by the channel count, not the degrees of freedom); the groups
+  the fit was fitted to (`record['chi2']['fit_groups']`) are filled, the groups only scored are hatched. A record
+  without a constraint table (a refused fit) is refused.
+
 ### Optional checks
 Checks return a report and steer nothing; no fetch or fit needs them. `d3d.time_coverage(file, t)` says whether each
 fetched item covers `t`. Time bases the server stored with no unit are read by stated rules, named in the report's
