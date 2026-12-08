@@ -20,14 +20,15 @@ from startup_model import eval_fields, cell_geometry
 
 
 class MeshGeometry:
-    """Triangulations, limiter and coil/segment cells of a MachineModel, derived once.
+    """Triangulations, limiter, coil and conductor cells of a MachineModel, derived once.
 
     On TokaMaker's mesh: R, Z, lc (nodes, triangles), lim (longest limiter contour [n, 2]),
-    cell_centre, node_in_lim, tri (whole mesh) and tri_in (triangles inside the limiter).
-    On the model mesh: coil_cells / seg_cells (cell indices per coil / segment), coil_centre,
-    seg_area, seg_region, region_colour (tab10 colour per region), coil_polys / seg_polys (their
-    triangles [n, 3, 2]), coil_of_cell / seg_of_cell (owner of each of those triangles) and
-    extent (R_min, R_max, Z_min, Z_max) framing every coil and segment."""
+    cell_centre, node_in_lim, tri (whole mesh) and tri_in (triangles inside the limiter);
+    coil_cells (cell indices per coil), coil_centre, coil_polys (their triangles [n, 3, 2]) and
+    coil_of_cell (owner of each of those triangles); cond_polys (triangles of the conducting
+    structure), cond_region (its region name per triangle) and J_modes [ns, n] (current density
+    [A/m^2] per unit amplitude of each structure mode on those triangles); extent (R_min, R_max,
+    Z_min, Z_max) framing every coil and conductor."""
 
     def __init__(self, model):
         gs = model.gs
@@ -40,34 +41,32 @@ class MeshGeometry:
         self.tri = mtri.Triangulation(self.R, self.Z, self.lc)
         self.tri_in = mtri.Triangulation(self.R, self.Z, self.lc, mask=~lim_path.contains_points(self.cell_centre))
 
-        P, LC, REG = model.mesh
-        area, centroid = cell_geometry(P, LC)
+        P, centroid = gs.r[:, :2], cell_geometry(gs.r[:, :2], gs.lc)[1]
         self.coil_cells = model.coil_cells
         self.coil_centre = np.array([centroid[c].mean(axis=0) for c in self.coil_cells])
-        self.seg_cells = [s['cells'] for s in model.segments]
-        self.seg_area = np.array([area[c].sum() for c in self.seg_cells])
-        self.seg_region = np.array([s['region'] for s in model.segments])
-        self.region_colour = {r: plt.get_cmap('tab10')(i) for i, r in enumerate(dict.fromkeys(self.seg_region))}
-        self.seg_of_cell = np.repeat(np.arange(len(self.seg_cells)), [len(c) for c in self.seg_cells])
         self.coil_of_cell = np.repeat(np.arange(len(self.coil_cells)), [len(c) for c in self.coil_cells])
-        self.seg_polys = P[:, :2][LC[np.concatenate(self.seg_cells)]]
-        self.coil_polys = P[:, :2][LC[np.concatenate(self.coil_cells)]]
+        self.coil_polys = P[self.lc[np.concatenate(self.coil_cells)]]
+        region = {c['reg_id']: name for name, c in gs._cond_dict.items() if c.get('eta', -1.0) > 0}
+        cond_cells = np.flatnonzero(np.isin(gs.reg, list(region)))
+        self.cond_polys = P[self.lc[cond_cells]]
+        self.cond_region = np.array([region[r] for r in gs.reg[cond_cells]])
+        self.J_modes = model.wall.J_cell[:, cond_cells]
 
-        all_pts = np.vstack([self.seg_polys.reshape(-1, 2), self.coil_polys.reshape(-1, 2)])
+        all_pts = np.vstack([self.cond_polys.reshape(-1, 2), self.coil_polys.reshape(-1, 2)])
         lo, hi = all_pts.min(axis=0), all_pts.max(axis=0)
         pad = 0.05 * (hi - lo).max()
         self.extent = (max(lo[0] - pad, 0.0), hi[0] + pad, lo[1] - pad, hi[1] + pad)
 
 
 def plot_machine(model, g, used, region, channel, shapes):
-    """Coils (driven dark, open light), structure segments by region (alternate segments darker),
-    limiter, breakdown region (R0, Z0, radius), early channel (Rc, Zc, a) and the ramp's target
-    shapes (list of [n, 2] boundaries, drawn closed)."""
+    """Coils (driven dark, open light), conducting structure by region, limiter, breakdown region
+    (R0, Z0, radius), early channel (Rc, Zc, a) and the ramp's target shapes (list of [n, 2]
+    boundaries, drawn closed)."""
     fig, ax = plt.subplots(figsize=(9, 8))
-    base = np.array([g.region_colour[r][:3] for r in g.seg_region])
-    shade = np.where(np.arange(len(g.seg_cells)) % 2, 0.75, 1.0)[:, None]
-    fc = np.c_[(base * shade)[g.seg_of_cell], np.ones(len(g.seg_of_cell))]
-    ax.add_collection(PolyCollection(g.seg_polys, facecolors=fc, edgecolors=fc, linewidths=0.3))
+    names = list(dict.fromkeys(g.cond_region))
+    colour = {r: plt.get_cmap('tab10')(i) for i, r in enumerate(names)}
+    fc = [colour[r] for r in g.cond_region]
+    ax.add_collection(PolyCollection(g.cond_polys, facecolors=fc, edgecolors=fc, linewidths=0.3))
     coil_fc = np.array(['0.35' if used[i] else '0.8' for i in g.coil_of_cell])
     ax.add_collection(PolyCollection(g.coil_polys, facecolors=coil_fc, edgecolors=coil_fc, linewidths=0.3))
     ax.plot(g.lim[:, 0], g.lim[:, 1], 'k', lw=1.2)
@@ -78,8 +77,8 @@ def plot_machine(model, g, used, region, channel, shapes):
     for i, p in enumerate(shapes):
         ax.plot(np.r_[p[:, 0], p[0, 0]], np.r_[p[:, 1], p[0, 1]], color='C4', lw=0.7, alpha=0.7,
                 label=None if i else 'ramp target shapes')
-    for rg, col in g.region_colour.items():                 # legend-only entries
-        ax.plot([], [], 's', color=col, label=f'{rg} ({int((g.seg_region == rg).sum())} segments)')
+    for rg in names:                                     # legend-only entries
+        ax.plot([], [], 's', color=colour[rg], label=rg)
     ax.plot([], [], 's', color='0.35', label='coil, driven')
     ax.plot([], [], 's', color='0.8', label='coil, open')
     ax.plot([], [], 'k', label='limiter')
@@ -225,11 +224,11 @@ def plot_breakdown_map(ax, mp, g, region, threshold, title=''):
     return h
 
 
-def plot_snapshot(ax, g, psi, I_seg, Jlim, used, lcfs=None, iso=None, title=''):
-    """Whole machine at one time: structure current density [MA/m^2] on +-Jlim (the returned
-    collection, for a colour bar), coils (open ones light grey), flux contours and, on ramp slices,
-    the last closed flux surface psi = lcfs and the target boundary points iso."""
-    h = PolyCollection(g.seg_polys, array=(I_seg / g.seg_area / 1e6)[g.seg_of_cell], cmap='PuOr_r',
+def plot_snapshot(ax, g, psi, I_struct, Jlim, used, lcfs=None, iso=None, title=''):
+    """Whole machine at one time: structure current density [MA/m^2] of mode amplitudes I_struct on
+    +-Jlim (the returned collection, for a colour bar), coils (open ones light grey), flux contours
+    and, on ramp slices, the last closed flux surface psi = lcfs and the target boundary points iso."""
+    h = PolyCollection(g.cond_polys, array=I_struct @ g.J_modes / 1e6, cmap='PuOr_r',
                        edgecolors='face', linewidths=0.2)
     h.set_clim(-Jlim, Jlim)
     ax.add_collection(h)
@@ -323,7 +322,7 @@ def startup_frames(model, g, s1, res, ramp, zoom, n_grid=61):
             phase = 'breakdown'
         else:
             phase = 'premag'
-        frames.append({'t': t, 'Ip': res['Ip'][k], 'I_coil': res['I_coil'][k], 'I_seg': res['I_struct'][k],
+        frames.append({'t': t, 'Ip': res['Ip'][k], 'I_coil': res['I_coil'][k], 'I_struct': res['I_struct'][k],
                        'psi': nodal_flux(model, s1, res['x'][k], s1.plasma, res['Ip'][k]), 'phase': phase,
                        'Bp': mp['Bp'], 'psi_map': mp['psi'],
                        'lloyd': mp['lloyd'] if 0 < k and phase != 'channel' else None})   # I_p = 0 there
@@ -333,8 +332,9 @@ def startup_frames(model, g, s1, res, ramp, zoom, n_grid=61):
     for k in range(1, len(ramp.t)):                       # slice 0 is the hand-off, already shown
         info = ramp.tm_info[k]
         f = eval_fields(model.gs, ramp.psi_tot[k][None, :], grid_pts)
-        frames.append({'t': ramp.t[k], 'Ip': ramp.Ip[k], 'I_coil': ramp.c.T @ ramp.x[k][:nc], 'I_seg': ramp.x[k][nc:],
-                       'psi': ramp.psi_tot[k], 'phase': 'ramp', 'psi_bounds': info['psi_bounds'], 'iso': ramp.iso[k],
+        frames.append({'t': ramp.t[k], 'Ip': ramp.Ip[k], 'I_coil': ramp.c.T @ ramp.x[k][:nc],
+                       'I_struct': ramp.x[k][nc:], 'psi': ramp.psi_tot[k], 'phase': 'ramp',
+                       'psi_bounds': info['psi_bounds'], 'iso': ramp.iso[k],
                        'Bp': np.hypot(f['Br'][0], f['Bz'][0]).reshape(R.shape), 'psi_map': f['psi'][0].reshape(R.shape),
                        'lcfs': _lcfs_poly(g, ramp.psi_tot[k], info['psi_bounds'][0], info['o_point'])})
     traces = {'t': np.r_[s1.t, ramp.t[1:]], 'Ip': np.r_[res['Ip'], ramp.Ip[1:]],
@@ -357,7 +357,7 @@ def make_startup_gif(d, g, path, dpi=100, colors=96, ms_frame=160, ms_max=400, m
     (BLUE, RED), LIGHT = COLORS[:2], '0.85'
     frames, traces, zoom = d['frames'], d['traces'], d['zoom']
     # fixed colour scales and trace limits over the whole animation
-    J = np.array([f['I_seg'] for f in frames]) / g.seg_area / 1e3      # structure current density [kA/m^2]
+    J = np.array([f['I_struct'] for f in frames]) @ g.J_modes / 1e3     # structure current density [kA/m^2]
     Jlim = np.percentile(np.abs(J), 99)
     Jnorm, Inorm, Bnorm = TwoSlopeNorm(0, -Jlim, Jlim), Normalize(-1, 1), LogNorm(0.1, 100)
     Ip_kA, Bmax_mT = traces['Ip'] / 1e3, 1e3 * traces['Bmax']
@@ -377,7 +377,7 @@ def make_startup_gif(d, g, path, dpi=100, colors=96, ms_frame=160, ms_max=400, m
             ax_tr = [fig.add_subplot(gsp[i, 2]) for i in range(3)]
 
             # (a) whole machine: structure current density, coil current / limit, poloidal flux
-            ax_m.add_collection(PolyCollection(g.seg_polys, array=J_f[g.seg_of_cell], cmap='RdBu_r', norm=Jnorm,
+            ax_m.add_collection(PolyCollection(g.cond_polys, array=J_f, cmap='RdBu_r', norm=Jnorm,
                                                edgecolors='face', linewidths=0.2))
             rel = frame['I_coil'] / d['coil_lim']
             fc = []                                      # coil colour: current / limit if driven, else grey

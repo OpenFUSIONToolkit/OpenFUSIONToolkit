@@ -580,7 +580,7 @@ class GSRamp:
         if (abs(stage1.t[-1] - self.t[0]) > 1e-9
                 or abs(stage1.s * stage1.x[-1, stage1.ip] - self.Ip[0]) > 0.02 * self.Ip[0]):
             raise ValueError('stage 1 must end where the ramp starts (same time and I_p)')
-        self.unit_ids = [machine.gs.coil_sets[n]['id'] for n in machine.unit_names]   # TokaMaker coil index
+        self.coil_ids = [machine.gs.coil_sets[n]['id'] for n in machine.coil_names]   # TokaMaker coil index
         gs, pu, om = machine.gs, machine.psi_u, circuit.output_matrix
         # boundary targets: explicit points per slice, else create_isoflux from the shape keyframes
         explicit = rp.get('targets') or {}
@@ -624,8 +624,8 @@ class GSRamp:
         if self.ohm_scheme not in ('trapezoid', 'backward', 'current_weighted'):
             raise ValueError(f'unknown ohm_scheme {self.ohm_scheme!r}')
         if self.ohm_scheme == 'current_weighted':        # plasma cells: TokaMaker region 1
-            area, cen = cell_geometry(*machine.mesh[:2])
-            cells = np.where(machine.mesh[2] == 1)[0]
+            area, cen = cell_geometry(gs.r[:, :2], gs.lc)
+            cells = np.flatnonzero(gs.reg == 1)
             self.pl_pts, self.pl_area, self.wJ = cen[cells], area[cells], [None] * (n + 1)
             self.C_pl = om(eval_fields(gs, pu, self.pl_pts)['psi'].T)
         # flux maps (state -> psi) at the targets, the wall, and each slice's contact point: the wall point
@@ -649,15 +649,16 @@ class GSRamp:
 
     # ----------------------------------------------------------- TokaMaker update
     def tm_update(self, I_units, w_pin, first=False):
-        """Solve every slice with TokaMaker, coil + structure currents pinned to I_units [n_slices, nu] with
-        weight w_pin; store the plasma's own flux psi_p = psi - psi_external and its flux linkage with every
-        unit, Phi_p = M_pu I_p from TokaMaker's plasma-coil mutual inductances (both under-relaxed after the first
-        pass). first: the seeding pass, marching in time (each slice pinned to the previous solved slice's
-        currents). Returns the number of failed slices."""
+        """Solve every slice with TokaMaker, coil currents pinned to I_units [n_slices, nu] with weight w_pin
+        and structure currents held at theirs; store the plasma's own flux psi_p = psi - psi_external and its
+        flux linkage with every unit, Phi_p = M_pu I_p (coils: TokaMaker's plasma-coil mutual inductances;
+        structure: WallModeCircuit.linkage of psi_p), both under-relaxed after the first pass. first: the
+        seeding pass, marching in time (each slice pinned to the previous solved slice's currents). Returns the
+        number of failed slices."""
         from OpenFUSIONToolkit.TokaMaker.util import create_power_flux_fun
         gs, m, rp = self.m.gs, self.m, self.scen['ramp']
         gs.set_profiles(ffp_prof=create_power_flux_fun(40, *rp['ffp']), pp_prof=create_power_flux_fun(40, *rp['pp']))
-        gs.set_coil_bounds({n: [-1e9, 1e9] for n in m.unit_names})
+        gs.set_coil_bounds({n: [-1e9, 1e9] for n in m.coil_names})
         gs.settings.maxits = 300
         gs.update_settings()
         nfail, prev_I, dpsi = 0, None, []
@@ -667,14 +668,14 @@ class GSRamp:
                 Ik = prev_I
             else:
                 Ik = I_units[k]
-            units = dict(zip(m.unit_names, Ik))
+            units = dict(zip(m.coil_names, Ik[:m.nc]))
             gs.set_targets(Ip=float(abs(self.Ip[k])), Ip_ratio=rp['Ip_ratio'])
             gs.set_isoflux_constraints(self.iso[k], weights=np.full(len(self.iso[k]), rp['iso_weight']))
             x_weights = None
             if self.xpts[k] is not None:
                 x_weights = np.full(len(self.xpts[k]), rp['iso_weight'])
             gs.set_saddle_constraints(self.xpts[k], weights=x_weights)
-            gs.set_psi_dt(np.zeros(gs.np), 1.0e9)        # static equilibria (no eddy-current term)
+            m.wall.set_currents(Ik[m.nc:])               # static equilibria with the structure currents held
             if self.psi_tot[k] is not None:
                 gs.set_psi(self.psi_tot[k])
             elif first and k > 0 and self.psi_tot[k - 1] is not None:
@@ -683,7 +684,7 @@ class GSRamp:
                 gs.init_psi(*self.shape[k])
             for attempt, wfac in enumerate([1.0, 0.1, 0.01]):     # loosen the pin if TokaMaker fails
                 reg_terms = []
-                for n, v in units.items():               # pin every coil and segment to its current
+                for n, v in units.items():               # pin every coil to its current
                     reg_terms.append(gs.coil_reg_term({n: 1.0}, target=float(v), weight=w_pin * wfac))
                 gs.set_coil_reg(reg_terms=reg_terms)
                 gs.set_coil_currents(units)
@@ -703,12 +704,12 @@ class GSRamp:
                 self.log(f'    TokaMaker slice {k} (t={self.t[k]:.2f} s) solved only with the coil pin '
                          f'loosened {1 / wfac:.0f}x')
             cc, _ = gs.get_coil_currents()
-            Itm = prev_I = np.array([cc[n] for n in m.unit_names])
+            Itm = prev_I = np.concatenate([[cc[n] for n in m.coil_names], Ik[m.nc:]])
             psi = self.psi_tot[k] = gs.get_psi(normalized=False)
             new = psi - m.psi_u.T @ Itm
             if self.psi_p[k] is not None:
                 dpsi.append(np.abs(new - self.psi_p[k]).max() / max(np.abs(new).max(), 1e-12))
-            new_Phi = gs.get_coil_Lmat()[-1, self.unit_ids] * float(st['Ip'])
+            new_Phi = np.concatenate([gs.get_coil_Lmat()[-1, self.coil_ids] * float(st['Ip']), m.wall.linkage(new)])
             if first or self.psi_p[k] is None:
                 self.psi_p[k], self.Phi_p[k] = new, new_Phi
             else:                                        # under-relax the plasma flux and its linkage
@@ -910,14 +911,14 @@ class GSRamp:
 
     def rel_change(self, dI, I_ref):
         """Largest relative change: coils relative to their limits, structure relative to the largest
-        segment current (at least 1 A)."""
+        structure mode amplitude (at least 1 A)."""
         nc = self.m.nc
         dI, I_ref = np.atleast_2d(dI), np.atleast_2d(I_ref)
         return max(float((np.abs(dI[:, :nc]) / np.abs(self.m.coil_lim).max(axis=1)).max()),
                    float(np.abs(dI[:, nc:]).max() / max(np.abs(I_ref[:, nc:]).max(), 1.0)))
 
     def unit_currents(self, x):
-        """States [n, nx] -> unit (coil and segment) currents [n, nu]."""
+        """States [n, nx] -> unit (coil and structure mode) currents [n, nu]."""
         return (self.c.U @ x.T).T
 
     def voltage_steps(self):
@@ -1025,7 +1026,7 @@ class GSRamp:
             gs.set_saddle_constraints(None)
             gs.set_targets()
             gs.set_coil_bounds(None)
-            gs.set_psi_dt(np.zeros(gs.np), 1.0e9)
+            gs.set_psi_dt(np.zeros(gs.np), -1.0)         # no eddy-current term
             gs.settings.maxits = maxits0
             gs.update_settings()
 

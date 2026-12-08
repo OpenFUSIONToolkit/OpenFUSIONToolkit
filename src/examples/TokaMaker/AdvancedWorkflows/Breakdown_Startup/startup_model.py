@@ -5,9 +5,8 @@
 #------------------------------------------------------------------------------
 """Machine, circuit and early-plasma models for breakdown and start-up design with TokaMaker.
 
-    segment_conductors  split the passive conductors into segments, each a 1-turn coil with a 1/R
-                        current distribution (the eddy-current model of the structure)
-    MachineModel        inductances, resistances, unit flux maps and coil limits from TokaMaker
+    MachineModel        inductances, resistances, unit flux maps and coil limits from TokaMaker, with the
+                        passive structure as its L/R eigenmodes (TokaMaker's WallModeCircuit)
     CircuitModel        M dx/dt + R x = S V for the supplies, structure (and plasma channel)
     feed_forward        structure (and channel) currents driven by given coil currents (validation)
     ChannelPlasma       the early plasma as a uniform-current ring (TokaMaker's flux of it): one more
@@ -19,11 +18,9 @@ Coil currents are per-turn [A]; psi is TokaMaker's poloidal flux per radian [Wb/
 voltage is -2 pi dpsi/dt, E_phi = -(dpsi/dt) / R, B_R = -(dpsi/dZ) / R and B_Z = (dpsi/dR) / R.
 """
 import numpy as np
-import scipy.sparse as sp
-from scipy.cluster.vq import kmeans2
 from scipy.linalg import expm
-from scipy.sparse.csgraph import connected_components
 from matplotlib.path import Path
+from OpenFUSIONToolkit.TokaMaker.util import WallModeCircuit
 
 MU0 = 4e-7 * np.pi      # vacuum permeability [H/m]
 # Coulomb logarithm, used for the Spitzer resistivity in both stages. Fixed, because the channel has a
@@ -88,154 +85,62 @@ def cell_geometry(P, LC):
     return 0.5 * np.abs(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0]), P[LC].mean(axis=1)
 
 
-# ============================================================================ structure segments
-def segment_conductors(P, LC, REG, cond_dict, n_segments, center, min_cells=2, seed=12345):
-    """Split every conducting region (eta > 0) of a TokaMaker mesh into segments.
-
-    Each region is cut into n_segments[name] patches by k-means of the cell centroids (so thick
-    regions are also split through their thickness), ordered by poloidal angle about center
-    (R, Z) [m]. Patches that are not node-connected are split (a segment must be ONE toroidal
-    loop) and pieces with < min_cells cells are merged into the first large piece they touch.
-    Each segment is a 1-turn coil with J ~ 1/R, so R_seg = 2 pi eta / sum(A_cell / R_cell) [Ohm].
-
-    Args: P, LC, REG mesh nodes, cells and region id per cell; cond_dict TokaMaker conductor dict
-    {name: {'reg_id', 'eta' [Ohm m], ...}}; n_segments {region name: count}; seed of k-means.
-
-    Returns (reg, segments, seg_coils, vac_dict):
-        reg        new region id per cell (the first segment of a region keeps the region's id)
-        segments   list of dicts: name, region, reg_id, cells, eta [Ohm m], R_ohm [Ohm]
-        seg_coils  TokaMaker coil_dict entries of the segments
-        vac_dict   the non-conducting entries of cond_dict
-    """
-    area, centroid = cell_geometry(P, LC)
-    reg = REG.copy()
-    next_id = int(REG.max()) + 1
-    vac_dict = {k: v for k, v in cond_dict.items() if not (v.get('eta', -1.0) > 0)}
-    segments, seg_coils = [], {}
-    for name, info in cond_dict.items():
-        region_cells = [] if name in vac_dict else np.where(REG == info['reg_id'])[0]
-        if len(region_cells) == 0:
-            continue
-        n_k = min(int(n_segments[name]), len(region_cells))
-        _, label = kmeans2(centroid[region_cells], n_k, minit='++', seed=seed, iter=50)
-        groups = [region_cells[label == j] for j in range(n_k) if np.any(label == j)]
-        dR, dZ = (np.array([centroid[c].mean(axis=0) for c in groups]) - center).T
-        groups = [groups[j] for j in np.argsort(np.arctan2(dZ, dR))]
-        # connected pieces of each patch, as rows of all_cells; adj = cells sharing a node
-        all_cells = np.concatenate(groups)
-        n_all = len(all_cells)
-        incidence = sp.csr_matrix((np.ones(LC[all_cells].size),
-                                   (np.repeat(np.arange(n_all), LC.shape[1]), LC[all_cells].ravel())),
-                                  shape=(n_all, int(LC.max()) + 1))
-        adj = (incidence @ incidence.T).tocsr()
-        pieces, i0 = [], 0
-        for cells in groups:
-            rows = np.arange(i0, i0 + len(cells))
-            i0 += len(cells)
-            n_comp, lab = connected_components(adj[rows][:, rows], directed=False)
-            pieces += [rows[lab == j] for j in range(n_comp)]
-        large = [p for p in pieces if len(p) >= min_cells]
-        for p in pieces:
-            if len(p) < min_cells:
-                touching = set(adj[p].indices)
-                j = next((j for j, big in enumerate(large) if touching.intersection(big)), None)
-                if j is None:
-                    large.append(p)
-                else:
-                    large[j] = np.concatenate([large[j], p])
-        for j, rows in enumerate(large):
-            cells = all_cells[rows]
-            rid = info['reg_id'] if j == 0 else next_id + j - 1
-            reg[cells] = rid
-            R_ohm = 2 * np.pi * info['eta'] / np.sum(area[cells] / centroid[cells, 0])
-            seg_name = f'{name}#{j:03d}'
-            segments.append({'name': seg_name, 'region': name, 'reg_id': int(rid), 'cells': cells,
-                             'eta': float(info['eta']), 'R_ohm': float(R_ohm)})
-            seg_coils[seg_name] = {'reg_id': int(rid), 'nturns': 1,
-                                   **{k: info[k] for k in ('allow_xpoints',) if k in info}}
-        next_id += len(large) - 1
-    return reg, segments, seg_coils, vac_dict
-
-
 # ============================================================================ machine model
 class MachineModel:
-    """Driven coils + segmented structure of a TokaMaker instance set up with the segment coils.
+    """Driven coils and passive structure of a TokaMaker instance set up with its conductors (finite eta).
 
-    Args: gs TokaMaker instance; mesh (P, LC, REG); coil_dict the driven coils (no segments), as
-    from load_gs_mesh: entries sharing a 'coil_set' are one coil (in series, one current per turn);
-    segments from segment_conductors; F0 = R B_phi [T m]; J_max coil current-density limit
-    [A/m^2]; coil_lim optional {coil: (lo, hi)} per-turn current limits [A] overriding J_max;
-    log progress-message callable.
+    The structure is represented by its slowest nmodes L/R eigenmodes (TokaMaker's WallModeCircuit), each one
+    circuit unit whose amplitude is in amperes (1 A of absolute current per unit amplitude).
 
-    Attributes: coil_names (coil sets), seg_names, unit_names (units = coils then segments); nc, ns;
-    nturns [nc] (net turns of each set); L [nu, nu] mutual inductances [H] (per-turn basis); R [nu]
-    resistances [Ohm] (coils 0: superconducting); psi_u [nu, n_nodes] vacuum flux [Wb/rad] of 1 A per
-    turn in each unit; coil_cells (cells of each coil) and coil_turns (turns carried by each of those
-    cells, each element's turns spread over its area); coil_area [nc] [m^2]; coil_lim [nc, 2] per-turn
-    current limits (lo, hi) [A].
+    Args: gs TokaMaker instance; F0 = R B_phi [T m]; nmodes number of structure modes; J_max coil current-density
+    limit [A/m^2]; coil_lim optional {coil: (lo, hi)} per-turn current limits [A] overriding J_max; log
+    progress-message callable.
+
+    Attributes: coil_names (coil sets, in TokaMaker order), unit_names (units = coils then structure modes); nc,
+    ns; wall (the WallModeCircuit: time constants tau, mode current densities J_cell, linkage, set_currents);
+    nturns [nc] (net turns of each set); L [nu, nu] mutual inductances [H] (per-turn basis); R [nu] resistances
+    [Ohm] (coils 0: superconducting); psi_u [nu, np] vacuum flux [Wb/rad] of 1 A per turn in each coil and of
+    unit amplitude of each mode; coil_cells (TokaMaker cells of each coil set); coil_area [nc] [m^2]; coil_lim
+    [nc, 2] per-turn current limits (lo, hi) [A].
     """
 
-    def __init__(self, gs, mesh, coil_dict, segments, F0, J_max=40.0e6, coil_lim=None, log=print):
-        P, LC, REG = mesh
-        self.gs, self.mesh, self.coil_dict, self.segments, self.F0 = gs, mesh, coil_dict, segments, F0
-        sets = {}
-        for name, c in coil_dict.items():
-            sets.setdefault(c.get('coil_set', name), []).append(c)
-        self.coil_names = list(sets)
-        self.seg_names = [s['name'] for s in segments]
-        self.unit_names = self.coil_names + self.seg_names
-        self.nc, self.ns = len(self.coil_names), len(self.seg_names)
-        area = cell_geometry(P, LC)[0]
-        self.nturns = np.zeros(self.nc)
-        self.coil_cells, self.coil_turns = [], []
-        for i, n in enumerate(self.coil_names):
-            cells, turns = [], []
-            for c in sets[n]:                            # every element (mesh region) of the coil set
-                x = np.where(REG == c['reg_id'])[0]
-                cells.append(x)
-                turns.append(c['nturns'] * area[x] / area[x].sum())   # the element's turns spread over its area
-                self.nturns[i] += c['nturns']
-            self.coil_cells.append(np.concatenate(cells))
-            self.coil_turns.append(np.concatenate(turns))
-        gs.set_coil_currents({self.coil_names[0]: 1.0})  # an equilibrium must exist before the
-        gs.solve(vacuum=True)                            # current distributions / field evaluations
-        r_nodes = gs.r[:, 0]
-        inv_r = np.where(r_nodes > 1e-8, 1.0 / np.maximum(r_nodes, 1e-8), 0.0)
-        for s in self.seg_names:                         # J ~ 1/R: uniform E_phi in each segment
-            gs.set_coil_current_dist(s, inv_r, normalize=True)
-        ids = [gs.coil_sets[n]['id'] for n in self.unit_names]
-        L = np.array(gs.Lcoils)[np.ix_(ids, ids)]
-        self.L = 0.5 * (L + L.T)                         # exact symmetry
-        log(f'computing the vacuum flux of a unit current in each of {len(self.unit_names)} units ...')
-        self.psi_u = np.array([self.unit_psi({n: 1.0}) for n in self.unit_names])
+    def __init__(self, gs, F0, nmodes=40, J_max=40.0e6, coil_lim=None, log=print):
+        self.gs, self.F0 = gs, F0
+        self.coil_names = sorted(gs.coil_sets, key=lambda n: gs.coil_sets[n]['id'])
+        ids = [gs.coil_sets[n]['id'] for n in self.coil_names]
+        self.nc, self.ns = len(ids), nmodes
+        self.unit_names = self.coil_names + [f'mode{k}' for k in range(nmodes)]
+        area = cell_geometry(gs.r[:, :2], gs.lc)[0]
+        self.nturns = np.array([gs.coil_sets[n]['net_turns'] for n in self.coil_names])
+        self.coil_cells = []
+        for n in self.coil_names:                        # every element (mesh region) of the coil set
+            regs = [c['reg_id'] for c in gs.coil_sets[n]['sub_coils']]
+            self.coil_cells.append(np.flatnonzero(np.isin(gs.reg, regs)))
+        gs.set_coil_currents({self.coil_names[0]: 1.0})  # the wall modes need an equilibrium
+        gs.solve(vacuum=True)
+        log(f'computing {nmodes} structure modes and the flux of each of {self.nc} coils ...')
+        self.wall = w = WallModeCircuit(gs, nmodes)
+        Lcc = np.array(gs.Lcoils)[np.ix_(ids, ids)]
+        M = w.M_coil[:, ids]
+        self.L = np.block([[0.5 * (Lcc + Lcc.T), M.T], [M, np.diag(w.L)]])
+        self.R = np.concatenate([np.zeros(self.nc), w.R])
+        self.psi_u = np.vstack([w.coil_psi[ids], w.psi])
         self.coil_area = np.array([area[c].sum() for c in self.coil_cells])
         I_max = J_max * self.coil_area / self.nturns
         self.coil_lim = np.column_stack([-I_max, I_max])
         for name, lim in (coil_lim or {}).items():
             self.coil_lim[self.coil_names.index(name)] = lim
-        self.R = np.concatenate([np.zeros(self.nc), [s['R_ohm'] for s in segments]])
-
-    def unit_psi(self, currents):
-        """Vacuum flux [Wb/rad] at the nodes of {unit: current [A per turn]} (other units zero)."""
-        self.gs.set_coil_currents(currents)
-        self.gs.set_psi(np.zeros(self.gs.np))
-        return self.gs.vac_solve().get_psi(normalized=False)
 
     def Bphi(self, R):
         """Toroidal field [T] at major radius R [m]."""
         return self.F0 / np.asarray(R)
-
-    def structure_time_constants(self):
-        """L/R eigenvalues [s] of the structure alone, slowest first."""
-        nc = self.nc
-        return np.sort(np.linalg.eigvals(np.linalg.solve(np.diag(self.R[nc:]), self.L[nc:, nc:])).real)[::-1]
 
 
 # ============================================================================ circuit model
 class CircuitModel:
     """Lumped circuit M dx/dt + R x = S V of the supplies, structure and plasma channel.
 
-    State x = [I_circ (per circuit, per-turn A); I_seg (segments, A); I_p (A, after add_plasma)].
+    State x = [I_circ (per circuit, per-turn A); structure mode amplitudes (A); I_p (A, after add_plasma)].
     Circuits: default one per coil, coils matching a substring in `exclude` left open; or
     circuits = {name: {coil: +1 (series) or -1 (anti-series), ...}}; coils in no circuit are open.
     V_max, V_min (default -V_max) [V] and extra series resistance R_circ [Ohm] are scalars,
@@ -348,9 +253,9 @@ def feed_forward(machine, t, I_coil, plasma=None, Ip=None, Rp=None):
     its changing flux linkage also drives the structure); with Rp [nt-1] [Ohm], its resistance on each
     step, it is a circuit state, L_p dI_p/dt + R_p I_p + sum_u M_pu dI_u/dt = 0 (prediction).
 
-    Returns X [nt, nc + ns + 1]: coil (as given), segment and channel currents [A]."""
+    Returns X [nt, nc + ns + 1]: coil currents (as given), structure mode amplitudes and channel current [A]."""
     nc = machine.nc
-    # the unknowns are the segment currents only: a circuit model with no supply circuits
+    # the unknowns are the structure modes only: a circuit model with no supply circuits
     circ = CircuitModel(machine, 1.0, circuits={})
     M_xc = machine.L[nc:, :nc]                            # state <- coil mutual inductances [H]
     W = np.diff(I_coil, axis=0) / np.diff(t)[:, None]     # forcing: coil current rates [A/s], constant per step
@@ -359,7 +264,7 @@ def feed_forward(machine, t, I_coil, plasma=None, Ip=None, Rp=None):
         circ.add_plasma(plasma)
         M_xc = np.vstack([M_xc, plasma.M_u[:nc]])
     elif Ip is not None:
-        # replay: the channel current is known, so its rate is one more forcing of the segments
+        # replay: the channel current is known, so its rate is one more forcing of the structure
         M_xc = np.hstack([M_xc, plasma.M_u[nc:, None]])
         W = np.hstack([W, (np.diff(Ip) / np.diff(t))[:, None]])
     x = np.zeros((len(t), circ.nx))                       # structure at rest at t[0]
@@ -383,7 +288,7 @@ class ChannelPlasma:
 
         psi_n = its own flux per ampere [Wb/rad/A] at the mesh nodes, from TokaMaker: init_psi with no
                 coil currents is a vacuum solve with a uniform current inside the circle, scaled to I_p = 1 A
-        M_u = 2 pi <psi_u>_channel              mutual inductance with every coil and segment [H]
+        M_u = 2 pi <psi_u>_channel              mutual inductance with every coil and structure mode [H]
         L_p = mu0 Rc (ln(8 Rc/a) - 2 + l_i/2)   self-inductance [H] (l_i a parameter, e.g. that of the
                                                 first equilibrium the channel hands over to)
         R_p = eta 2 pi Rc / (pi a^2)            resistance [Ohm], with the parallel Spitzer
@@ -402,7 +307,8 @@ class ChannelPlasma:
         gs.init_psi(Rc, Zc, a, 1.0, 0.0)
         gs.set_targets()
         cc, _ = gs.get_coil_currents()                   # zero (unless shape targets made init_psi fit coils)
-        self.psi_n = gs.get_psi(normalized=False) - machine.psi_u.T @ np.array([cc[n] for n in machine.unit_names])
+        I_coil = np.array([cc[n] for n in machine.coil_names])
+        self.psi_n = gs.get_psi(normalized=False) - machine.psi_u[:machine.nc].T @ I_coil
 
     def resistance(self, Te_eV):
         """Channel resistance [Ohm] at electron temperature Te_eV [eV] (floored at 0.1 eV)."""
