@@ -21,8 +21,9 @@ of the plasma current (:data:`.fit_inputs.GFILE_COCOS_BY_IP_SIGN`).
 '''
 #: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).  11: keys renamed to TokaMaker's
 #: own argument names (fe_order -> order, export_fe_order -> export_order, profile_points -> npsi, output_grid ->
-#: nr and nz); no value changed.  12: order 2 -> 3 (the validated recipe).
-KINETIC_DEFAULTS_VERSION = 12
+#: nr and nz); no value changed.  12: order 2 -> 3 (the validated recipe).  13: write_pfile added (the Osborne p-file
+#: beside the fit's g-file); no other value changed.
+KINETIC_DEFAULTS_VERSION = 13
 
 _VALIDATION = "set on the DIII-D validation suite"
 
@@ -138,6 +139,9 @@ KINETIC_DEFAULTS = {
                                                   "the file ends at psi_N = 1 - output_lcfs_pad, every profile "
                                                   "point inside the plasma (False runs the file to the separatrix "
                                                   "itself); an output setting"),
+    "write_pfile": dict(value=True, source="write the Osborne p-file of the kinetic profiles the fit used beside the "
+                                           "fit's g-file (fit.geqdsk -> fit.peqdsk), whenever that g-file is "
+                                           "written; an output setting: the fit does not depend on it"),
     "export_order": dict(value=3, source="finite-element order of the export solve (fit_kinetic_slice(..., "
                                          "export_mesh=...): one solve of the fit's final state on the export mesh, "
                                          "whose equilibrium is the written g-file), independent of the fit's "

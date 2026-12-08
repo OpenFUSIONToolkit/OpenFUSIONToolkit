@@ -458,7 +458,7 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     assert fit.inputs["reconstruction"].forward_settings.order == 3
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 12
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 13
     tc = rec["kinetics"]["ida_lite"]["time_choice"]                    # the nearest stored IDA-lite time, recorded
     assert tc["stored_time_s"] == 2.5 and tc["offset_s"] == pytest.approx(-0.01) and tc["tie"] is False
     assert "a tie (distances equal within 1e-09 s) to the earlier time" in tc["rule"] and tc["max_offset_s"] == 0.03
@@ -770,8 +770,16 @@ class _FakeResult:
         self.chi2 = {"fit_groups": {"mse": 0.25 * len(rows)}}
         self.record = {"constraints": {"mse_polarisation_angle": rows}, "q_axis": {"q0": 1.1}}
         self._written = written
-        # what the export's g-file writer reads of the fit (separatrix pressure, pressure factor, orientation)
-        self.fit = SimpleNamespace(record={"center": {"res": SimpleNamespace(assembly={}, solve=SimpleNamespace(
+        # what the export's g-file writer reads of the fit (separatrix pressure, pressure factor, orientation) and
+        # what the p-file reads (the final assembly's geometry, parameters, knots and kinetic pressure; a fake rho
+        # map rho = sqrt(psi_N), and the kinetic pressure evaluated the p-file's way: consistent by construction)
+        from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
+        from OpenFUSIONToolkit.TokaMaker.kinetic import pfile as PF
+        lag = {"rho_map": SimpleNamespace(rho_of_psin=lambda p: np.sqrt(np.asarray(p, float)))}
+        params, xk = CM.full_params({"s_press": 1.05}), np.linspace(0.0, 1.0, 21)
+        asm = dict(params=params, x=xk, p_kinetic=PF.fit_profile_blocks(sl.kinetics, sl.sources, lag, params,
+                                                                        xk)["ptot"])
+        self.fit = SimpleNamespace(record={"center": {"res": SimpleNamespace(assembly=asm, lag=lag, solve=SimpleNamespace(
             record={"p_sep": 0.0}))}, "forward": {"rows": {"orientation": {}}}})
 
     def equilibrium(self):
@@ -848,7 +856,9 @@ def test_nr_nz_of_the_written_gfile(tmp_path, device, fake_fit):
     assert fake_fit[-1] == {"nr": 129, "nz": 257, "lcfs_pad": 1e-4, "truncate_eq": True}
     # the record's q profile is on the file's psi_N grid: nr points (checked in test_q_profile_on_the_file_grid)
     assert [f.record["q_profile"]["n"] for f in (a, b, c)] == [257, 65, 129]
-    keys = ("front_end.values.nr", "front_end.values.nz", "front_end.overrides", "eqdsk", "q_profile")
+    keys = ("front_end.values.nr", "front_end.values.nz", "front_end.overrides", "eqdsk", "q_profile", "pfile")
+    # the p-file is on the g-file's psi_N column: nr points
+    assert [f.record["pfile"]["psi_n"]["n"] for f in (a, b, c)] == [257, 65, 129]
     ra, rb, rc = (_without(f.record, keys, tmp_path / n) for f, n in ((a, "a"), (b, "b"), (c, "c")))
     assert ra == rb == rc
     sa, sb = a.inputs["slice_data"], b.inputs["slice_data"]
@@ -1306,7 +1316,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 12
+    assert d3d.KINETIC_DEFAULTS_VERSION == 13
 
 
 @pytest.mark.parametrize("route", ["ida_lite", "profile_fits"])
@@ -1597,7 +1607,7 @@ def test_export_off_writes_the_fit_mesh_file_as_before(tmp_path, device, fake_fi
     fit = d3d.fit_kinetic_slice(path, T, out_dir=str(out), **inputs(tmp_path))
     assert fit.status == "converged" and not fake_export["calls"]
     assert fit.gfile == fit.fit_mesh_gfile == str(out / "fit.geqdsk") and fit.export_gfile is None
-    assert sorted(os.listdir(out)) == ["efit.geqdsk", "fit.geqdsk", "record.json"]
+    assert sorted(os.listdir(out)) == ["efit.geqdsk", "fit.geqdsk", "fit.peqdsk", "record.json"]
     assert fit.record["export"] == {"on": False, "setting": "export_mesh=False"}
     assert fit.record["eqdsk"]["path"] == str(out / "fit.geqdsk")
     assert json.load(open(out / "record.json"))["export"] == {"on": False, "setting": "export_mesh=False"}
@@ -1616,8 +1626,9 @@ def test_export_on_makes_the_export_the_written_equilibrium(tmp_path, device, fa
     assert fit.status == "converged"
     assert fit.gfile == fit.export_gfile == str(out / "fit.geqdsk")
     assert fit.fit_mesh_gfile == str(out / d3d.FIT_MESH_GFILE)
-    assert sorted(os.listdir(out)) == sorted(["efit.geqdsk", "fit.geqdsk", d3d.FIT_MESH_GFILE, d3d.EXPORT_STATE_FILE,
-                                             "record.json"])
+    assert sorted(os.listdir(out)) == sorted(["efit.geqdsk", "fit.geqdsk", "fit.peqdsk", d3d.FIT_MESH_GFILE,
+                                             d3d.EXPORT_STATE_FILE, "record.json"])
+    assert fit.pfile == str(out / "fit.peqdsk") and fit.record["pfile"]["equilibrium"] == "the export solve's (export mesh)"
     assert open(out / "fit.geqdsk").read() == "fake export g-file\n"
     assert open(out / d3d.FIT_MESH_GFILE).read() == "fake g-file\n"
     assert ("setup", 3) in fake_export["calls"] and fake_export["calls"][-1] == ("write", {"nr": 257, "nz": 257,
@@ -1632,7 +1643,7 @@ def test_export_on_makes_the_export_the_written_equilibrium(tmp_path, device, fa
     assert fit.record["eqdsk"]["path"] == str(out / d3d.FIT_MESH_GFILE)
     json.dumps(d3d.kinetic_fit.jsonable(fit.record))
     off = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "off"), **inputs(tmp_path))
-    keys = ("export", "eqdsk.path", "eqdsk.file")
+    keys = ("export", "eqdsk.path", "eqdsk.file", "pfile.equilibrium", "pfile.psi_n.equilibrium")
     assert _without(fit.record, keys, out) == _without(off.record, keys, tmp_path / "off")
     o4 = tmp_path / "o4"
     d3d.fit_kinetic_slice(path, T, out_dir=str(o4), export_order=4, order=3, **ins)
@@ -1657,6 +1668,9 @@ def test_export_failure_writes_no_export_file(tmp_path, device, fake_fit, fake_e
     assert fit.status == "converged" and fit.gfile is None and fit.export_gfile is None
     assert fit.fit_mesh_gfile == str(out / d3d.FIT_MESH_GFILE) and os.path.isfile(fit.fit_mesh_gfile)
     assert not os.path.exists(out / "fit.geqdsk")
+    assert not os.path.exists(out / "fit.peqdsk") and fit.pfile is None and "pfile" not in fit.paths
+    pr = json.load(open(out / "record.json"))["pfile"]
+    assert pr["written"] is False and pr["reason"] == "no g-file of the fit was written (the p-file follows the g-file)"
     x = json.load(open(out / "record.json"))["export"]
     assert x["gfile_written"] is False and "fit.geqdsk" not in x["files"]
     if how == "raised":
@@ -1664,6 +1678,44 @@ def test_export_failure_writes_no_export_file(tmp_path, device, fake_fit, fake_e
     else:
         assert x["status"] == "not_converged" and "failed to converge" in x["error"]
         assert not any(c[0] == "write" for c in fake_export["calls"])
+
+
+def test_pfile_beside_the_gfile(tmp_path, device, fake_fit):
+    '''write_pfile (default True): fit.peqdsk beside fit.geqdsk on the g-file's psi_N column (nr points; the row x is
+    the solver's surface x (1 - output_lcfs_pad)), the profiles the fit used in the p-file's units, the species block
+    last (carbon, deuterium, the beams' own ion), record["pfile"] with the pressure factor stated and applied to no
+    block; write_pfile=False writes none and says so; a value other than True or False is refused.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import pfile as PF
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    out = tmp_path / "p"
+    fit = d3d.fit_kinetic_slice(path, T, out_dir=str(out), nr=65, nz=65, **ins)
+    assert fit.status == "converged" and fit.pfile == fit.paths["pfile"] == str(out / "fit.peqdsk")
+    r = PF.read_pfile(fit.pfile)
+    assert r["order"] == ["ne", "te", "ni", "ti", "nb", "pb", "ptot", "nz1", "N Z A"]
+    pr = fit.record["pfile"]
+    assert pr["written"] and pr["sha256"] == d3d.kinetic_fit._sha256(fit.pfile) and pr["blocks"] == r["order"][:-1]
+    assert pr["units"] == {k: r["blocks"][k]["units"] for k in pr["blocks"]} and pr["units"]["ptot"] == "KPa"
+    assert pr["gfile"] == "fit.geqdsk" and pr["equilibrium"] == "the fit's (fit mesh)"
+    assert pr["psi_n"]["n"] == 65 and pr["psi_n"]["solver_edge"] == 1.0 - 1e-4 and pr["psi_n"]["truncate_eq"]
+    assert pr["factors"]["s_press"] == 1.05 and pr["factors"]["applied"].endswith("s_press applied to no block")
+    assert pr["check"]["max_rel_diff"] <= d3d.kinetic_fit.PFILE_ASSEMBLY_CHECK
+    sp = np.asarray(pr["species"]["rows"], float)
+    assert np.array_equal(r["species"], sp) and np.array_equal(sp[:2], [[6, 6, 12], [1, 1, 2]]) and sp.shape == (3, 3)
+    x = np.linspace(0.0, 1.0, 65)
+    for b in r["blocks"].values():
+        assert np.max(np.abs(b["psinorm"] - x)) <= PF.FORMAT_ROUNDING
+    s = x * (1.0 - 1e-4)
+    prof = fit.inputs["kinetics"].profiles_at(psi_n=s, rho=np.sqrt(s))
+    for key, name, f in (("ne", "ne", 1e-20), ("te", "te", 1e-3), ("ni", "ni", 1e-20), ("nb", "n_fast", 1e-20),
+                         ("nz1", "nimp", 1e-20)):
+        assert np.max(np.abs(r["blocks"][key]["value"] - prof[name] * f)) <= PF.FORMAT_ROUNDING, key
+    assert json.load(open(out / "record.json"))["pfile"]["sha256"] == pr["sha256"]
+    off = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "q"), write_pfile=False, **ins)
+    assert off.pfile is None and not os.path.exists(tmp_path / "q" / "fit.peqdsk")
+    assert off.record["pfile"]["written"] is False and off.record["pfile"]["reason"] == "write_pfile is False"
+    with pytest.raises(d3d.KineticOverrideRefused, match="write_pfile: True or False"):
+        d3d.fit_kinetic_slice(path, T, setup_only=True, write_pfile="yes", **ins)
 
 
 # ------------------------------------------------------------------------------------------------ beam description

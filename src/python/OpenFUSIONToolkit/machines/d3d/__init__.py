@@ -108,7 +108,7 @@ from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_
 from .kinetic_defaults import KINETIC_DEFAULTS, KINETIC_DEFAULTS_VERSION
 from .kinetic_fit import (EFIT_EXECUTABLE_DEFAULT, EFIT_GRID_DEFAULT, EFIT_SETUP_DEFAULT, MSE_CERTREE_DEFAULT,
                           MSE_USECER_DEFAULT, PROFILE_SOURCES, KFILE_KINDS, KfileGenerationError, KineticCase, KineticFitRefused, KineticInputMissing,
-                          KineticOverrideRefused, KineticSliceFit, SolverOutputBuffered, ExportSolveWarning, FIT_MESH_GFILE,
+                          KineticOverrideRefused, KineticSliceFit, SolverOutputBuffered, ExportSolveWarning, PfileWriteWarning, FIT_MESH_GFILE,
                           EXPORT_STATE_FILE,
                           TreeNotFound, compose_kfile_generation, compose_tree_check, device_for_discharge, edit_snap_namelist, fetch_kinetic,
                           fit_kinetic_slice, kfile_name, kinetic_case, resolve_settings,

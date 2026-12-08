@@ -761,7 +761,10 @@ defaults' version; an unknown name is refused); `zeff_thresholds` and `beam_mode
 `kinetic_slice_data`, with the measurement set, kinetic inputs, sources, beams and machine). With a case (or
 `out_dir=`) the slice's directory receives `record.json`, `efit.geqdsk` (the anchor) and `fit.geqdsk`, written for a
 converged fit only unless `write_gfile='always'` (then `fit.<status>.geqdsk`); with an export mesh `fit.geqdsk` is
-the export solve's equilibrium and the fit's own solution is `fit_mesh.geqdsk` (see "Export solve"). `record.json` holds no memory
+the export solve's equilibrium and the fit's own solution is `fit_mesh.geqdsk` (see "Export solve"). Beside the
+fit's g-file, whenever it is written, goes an Osborne p-file of the kinetic profiles the fit used, with the same name
+and the suffix `.peqdsk` (`fit.peqdsk`, `fit.pfile`, `fit.paths['pfile']`; setting `write_pfile`, default True; see
+"The p-file" below). `record.json` holds no memory
 address and no path into the installed package: an object without a JSON form is written by its class or function
 name, and the solver build by its library's file name and hash (`liboftpy_file`, `liboftpy_sha256`); the paths you
 give (discharge file, mesh, IDA-lite file, beam description, output directory) are recorded as given, so two runs of
@@ -817,6 +820,27 @@ are traced on the fit-mesh equilibrium (`equilibrium: "fit mesh"`; with an expor
 export equilibrium instead). A point whose trace fails is stored as null and counted (`n_failed`), never filled;
 `edge_psi_n`, `n` and `rule` state the grid. `nr` therefore sets the length of this block as well as the file's grid.
 
+The p-file (`fit.peqdsk`, `TokaMaker.kinetic.pfile`). An Osborne p-file: one block per quantity, a header
+`<n> psinorm <key>(<units>) d<key>/dpsiN` and `n` rows of \f$ \hat{\psi} \f$, the value and its derivative with
+respect to \f$ \hat{\psi} \f$, each written with six decimals, and the ion-species block `N Z A of ION SPECIES` last
+(atomic number, charge and mass number of the impurity, the main ion and the beam ion: carbon, deuterium and the
+beams' own ion). The blocks, in this order: `ne`, `te`, `ni`, `ti`, `nb`, `pb`, `ptot`, `nz1`; the densities
+(`ne`, `ni`, `nb` of the fast ions, `nz1` of carbon) in \f$ 10^{20} \f$ m\f$^{-3} \f$, `te` and `ti` in keV, the
+pressures (`pb` of the fast ions, `ptot`) in kPa. They are the profiles of the fit's final
+assembly, evaluated as the fit evaluated them: the kinetic inputs at the fitted temperature factor `s_temp`, placed
+with the fit's own \f$ \hat{\psi} \f$ to normalized toroidal rho map (which places the fast-ion pressure and every
+profile tabulated on rho), and the fast-ion pressure times `s_pfast`; `ptot` is \f$ e (n_e T_e + (n_i + n_C) T_i) \f$
+plus `pb`. The pressure factor `s_press` is applied to no block: the g-file's `PRES` is `s_press` times `ptot` (both
+values are in `fit.record['pfile']['factors']`). The blocks are on the g-file's own \f$ \hat{\psi} \f$ column (`nr`
+points uniform from 0 to 1), and each row is the solver's surface of the g-file's row: \f$ \hat{\psi}_{solver} =
+\hat{\psi} (1 - 10^{-4}) \f$ with the default `output_lcfs_pad` and `output_truncate_eq`, so the file's last row is the
+g-file's last surface; nothing is extrapolated, smoothed or clipped. The derivative column is `numpy.gradient` of the
+written values on that column. `fit.record['pfile']` holds the path and SHA-256, the blocks with their units and what
+each holds, the grid and the equilibrium it belongs to, the species, the factors, a check that the evaluation
+reproduces the final assembly's kinetic pressure on its knots, and what six decimals keep of each block
+(`precision`). No rotation or radial electric field block is written: the fit holds no rotation profile, and the
+IDA-lite file's E_r enters only the MSE correction at the chords.
+
 Export solve (`export_mesh=`, required: a mesh file or `False`). A fit iterates a few hundred solves on its own mesh;
 the flux map of its final solve represents the pedestal current only as well as that mesh does, and on a mesh that is
 fine enough for the fit itself the written equilibrium's edge current can still be smeared (on a validation slice
@@ -837,8 +861,8 @@ independent instances; the hand-off is also written to `export_state.npz` and re
 | Case | `fit.gfile` | Files in the slice directory | `fit.record['export']` |
 |------|-------------|------------------------------|-------------------------|
 | `export_mesh=False` | `fit.geqdsk` (the fit mesh's solution) | as without the export | `{'on': False}` |
-| export mesh, converged fit, export converged | `fit.geqdsk` = the export solve | `fit.geqdsk` (export), `fit_mesh.geqdsk` (fit mesh), `export_state.npz` | `status='converged'`, solve, differences |
-| export mesh, converged fit, export not converged | None (`ExportSolveWarning`) | `fit_mesh.geqdsk`, `export_state.npz`; no `fit.geqdsk` | `status='not_converged'` (or `'failed'`) with the solver's message |
+| export mesh, converged fit, export converged | `fit.geqdsk` = the export solve | `fit.geqdsk` and `fit.peqdsk` (export), `fit_mesh.geqdsk` (fit mesh), `export_state.npz` | `status='converged'`, solve, differences |
+| export mesh, converged fit, export not converged | None (`ExportSolveWarning`) | `fit_mesh.geqdsk`, `export_state.npz`; no `fit.geqdsk`, no `fit.peqdsk` | `status='not_converged'` (or `'failed'`) with the solver's message |
 | export mesh, fit not converged | as without the export | as without the export | `attempted=False` with the fit's status |
 
 `fit.fit_mesh_gfile` and `fit.export_gfile` name the two files; the fit's status never depends on the export. The

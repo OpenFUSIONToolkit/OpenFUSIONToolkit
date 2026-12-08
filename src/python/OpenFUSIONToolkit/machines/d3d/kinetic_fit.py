@@ -122,6 +122,11 @@ class ExportSolveWarning(UserWarning):
     reason; the fit itself, its status and its fit-mesh g-file are unchanged.'''
 
 
+class PfileWriteWarning(UserWarning):
+    '''The p-file of the fit's g-file (``write_pfile``) could not be written: ``KineticSliceFit.pfile`` is None and
+    ``record["pfile"]`` holds the reason; the fit, its status and its g-files are unchanged.'''
+
+
 class SolverOutputBuffered(KineticFitRefused):
     '''``GFORTRAN_UNBUFFERED_PRECONNECTED`` was not set before Python started: the fit record would lack the
     vertical stability coil current and the residual history, which are read from the solver's printed output.'''
@@ -1077,8 +1082,9 @@ class KineticSliceFit:
     ``kinetic_reconstruction`` --, ...); ``gfile``: the written equilibrium (``fit.geqdsk``) or None -- with the export
     on, the export solve's g-file, and None when the export solve did not converge --; ``fit_mesh_gfile``: the
     g-file of the fit's own solution on the fit mesh (with the export off the same file as ``gfile``);
-    ``export_gfile``: the export solve's g-file or None; ``paths``: files written; ``mesh_check``: the record of the
-    mesh check.'''
+    ``export_gfile``: the export solve's g-file or None; ``pfile``: the Osborne p-file of the kinetic profiles the fit
+    used, written beside ``gfile`` (``fit.peqdsk``; setting ``write_pfile``) or None; ``paths``: files written;
+    ``mesh_check``: the record of the mesh check.'''
     status: str
     record: dict
     result: object = None
@@ -1088,6 +1094,7 @@ class KineticSliceFit:
     mesh_check: dict = dataclasses.field(default_factory=dict)
     fit_mesh_gfile: Optional[str] = None
     export_gfile: Optional[str] = None
+    pfile: Optional[str] = None
 
 
 ON_REFUSAL = ("raise", "record")
@@ -1401,6 +1408,108 @@ def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mes
         paths["export_gfile"] = gfile
     xrec["wall_s"] = round(time.perf_counter() - t0, 3)
     return gfile
+
+
+#: The rule of the p-file (``record["pfile"]["rule"]``, :func:`_write_fit_pfile`).
+PFILE_RULE = ("an Osborne p-file beside the fit's g-file, written whenever that g-file is written (write_pfile True): "
+              "the kinetic profiles of the fit's final assembly (the solve whose equilibrium the g-file is, or whose "
+              "final state the export solve took), evaluated as that assembly evaluated them (kinetic inputs at "
+              "s_temp, the fit's own psi_N <-> rho_tor,norm map and placement, fast-ion pressure times s_pfast), on "
+              "the g-file's own psi_N column (nr points uniform from 0 to 1); the row at the file's psi_N x is the "
+              "solver's surface psi_N = x (1 - output_lcfs_pad) when the g-file is truncated (output_truncate_eq), "
+              "else psi_N = x, the surface of the g-file's row x; the pressure factor s_press is not applied to any "
+              "block (the g-file's PRES is s_press times ptot)")
+
+
+def _pfile_species(kin, beams):
+    '''Rows (N, Z, A) of the p-file's species block (impurity, main ion, beam ion) and their record.  The impurity is
+    the kinetic inputs' ``z_imp`` with its mass from :data:`BEAM_MODEL_IONS`, the main ion that table's hydrogenic
+    ion, the beam ion the beams' own (A, Z) when they all agree; a row that cannot be named is left out and the
+    record says so.'''
+    by_z = {float(z): (name, float(a)) for name, a, z in BEAM_MODEL_IONS}
+    rows, roles, notes = [], [], []
+    z_imp = float(getattr(kin, "z_imp", float("nan")))
+    if z_imp in by_z and z_imp > 1.0:
+        rows.append((z_imp, z_imp, by_z[z_imp][1]))
+        roles.append(f"impurity {by_z[z_imp][0]}")
+    else:
+        notes.append(f"impurity row left out: z_imp {z_imp!r} has no mass in BEAM_MODEL_IONS")
+    main = [(name, a, z) for name, a, z in BEAM_MODEL_IONS if float(z) == 1.0]
+    rows.append((1.0, 1.0, float(main[0][1])))
+    roles.append(f"main ion {main[0][0]}")
+    ab = sorted({(float(b.A), float(b.Z)) for b in (beams or [])})
+    if len(ab) == 1:
+        rows.append((ab[0][1], ab[0][1], ab[0][0]))
+        roles.append("beam ion (the beams' A and Z)")
+    else:
+        notes.append(f"beam row left out: the beams' (A, Z) are {ab or 'not given'}")
+    return rows, dict(rows=[list(r) for r in rows], roles=roles, notes=notes,
+                      order="impurities, main ion, beam ion (the species block is the file's last block)")
+
+
+def _write_fit_pfile(gfile, res, kin, src, beams, K, rec, paths, equilibrium):
+    '''The p-file beside the g-file ``gfile`` (``fit.geqdsk`` -> ``fit.peqdsk``), filling ``rec["pfile"]``.  Any
+    failure is recorded and warned about (:class:`PfileWriteWarning`); the fit and its g-files are unchanged.
+    Returns the path or None.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import pfile as P
+    from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import full_params
+    root =gfile[:-len(".geqdsk")] if gfile.endswith(".geqdsk") else gfile
+    path = root + ".peqdsk"
+    nr = _output_grid(K)[0]
+    edge = _output_edge(K)
+    scale = 1.0 - edge["lcfs_pad"] if edge["truncate_eq"] else 1.0
+    x_file = np.linspace(0.0, 1.0, nr)
+    prec = rec["pfile"] = dict(written=False, setting="write_pfile", rule=PFILE_RULE, gfile=os.path.basename(gfile),
+                               equilibrium=equilibrium)
+    try:
+        cres = res.fit.record["center"]["res"]
+        asm = cres.assembly
+        params = asm["params"]
+        prof = P.fit_profile_blocks(kin, src, cres.lag, params, x_file * scale)
+        # the same evaluation on the assembly's own knots reproduces its kinetic pressure: the check that these are
+        # the profiles the fit used
+        chk = P.fit_profile_blocks(kin, src, cres.lag, params, asm["x"])
+        pk = np.asarray(asm["p_kinetic"], float)
+        dev = float(np.max(np.abs(chk["ptot"] - pk)) / np.max(np.abs(pk)))
+        prec["check"] = dict(quantity="ptot on the final assembly's knots against its p_kinetic",
+                             max_rel_diff=dev, limit=PFILE_ASSEMBLY_CHECK, n_knots=int(pk.size))
+        if not dev <= PFILE_ASSEMBLY_CHECK:
+            raise ValueError(f"the evaluated kinetic pressure differs from the fit's assembly by {dev:.3g} "
+                             f"(relative; limit {PFILE_ASSEMBLY_CHECK:g})")
+        blocks = P.pfile_blocks(prof, x_file)
+        rows, srec = _pfile_species(kin, beams)
+        wrec = P.write_pfile(path, blocks, rows)
+    except Exception as exc:  # noqa: BLE001 -- a p-file that cannot be written is reported; the fit stays as it is
+        prec.update(error=f"{type(exc).__name__}: {str(exc)[:2000]}", traceback=traceback.format_exc()[-4000:])
+        if os.path.isfile(path):
+            os.remove(path)
+        warnings.warn(f"p-file not written ({type(exc).__name__}: {str(exc)[:300]}); record['pfile'] holds the "
+                      "reason", PfileWriteWarning, stacklevel=3)
+        return None
+    pf = asm.get("pressure_factor")
+    full = full_params(params)
+    prec.update(written=True, path=path, file=os.path.basename(path), sha256=_sha256(path), blocks=wrec["blocks"],
+                units={k: P.PFILE_UNITS[k] for k in wrec["blocks"]}, states={k: P.BLOCK_STATES[k] for k in wrec["blocks"]},
+                derivative=P.DERIVATIVE_RULE, species=srec, format="%f (six decimals) per number",
+                psi_n=dict(n=int(nr), grid="the g-file's own psi_N column: nr points uniform from 0 to 1",
+                           solver_psi_n_of_row=("x (1 - lcfs_pad)" if edge["truncate_eq"] else "x"),
+                           lcfs_pad=edge["lcfs_pad"], truncate_eq=edge["truncate_eq"],
+                           solver_edge=float(scale), equilibrium=equilibrium,
+                           rho_map="the fit's own psi_N <-> rho_tor,norm map of its final assembly (fast-ion "
+                                   "pressure, and every profile on a rho coordinate)",
+                           rho_edge=float(prof["rho"][-1])),
+                factors=dict(s_press=float(full["s_press"]), s_temp=float(full["s_temp"]),
+                             s_pfast=float(full["s_pfast"]), pressure_factor=pf,
+                             applied="s_temp (te, ti) and s_pfast (pb, ptot); s_press applied to no block"),
+                precision=P.precision_record(blocks), signs="no signed quantity: densities, temperatures, pressures "
+                                                            "and psi_N only")
+    paths["pfile"] = path
+    return path
+
+
+#: Largest relative difference allowed between the p-file evaluation on the final assembly's knots and that
+#: assembly's kinetic pressure (both are the same evaluation; anything above rounding means the wrong state).
+PFILE_ASSEMBLY_CHECK = 1e-12
 
 
 def _mesh_resolution_check(mesh, anchor_boundary):
@@ -1719,6 +1828,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     load_export_state`) (None: nothing is written, the anchor goes to a temporary directory); every written g-file
     of the fit ends at the solver's surface psi_N = 1 - 1e-4 (``output_lcfs_pad``, ``output_truncate_eq`` True; the record's
     ``eqdsk["edge"]``)
+    With ``write_pfile`` (default True) an Osborne p-file of the kinetic profiles the fit used is written beside the
+    fit's g-file, with the same name and the suffix ``.peqdsk`` (``fit.peqdsk``; ``KineticSliceFit.pfile``,
+    ``paths["pfile"]``, ``record["pfile"]``; :data:`PFILE_RULE`)
     @param setup_only Stop before the first solve: return the assembled inputs (status ``"setup_only"``)
     @param on_refusal ``"raise"`` (default): a refused input raises; ``"record"``: it is returned as the status
     ``"refused_inputs"`` (and written to ``record.json`` with ``out_dir``)
@@ -1755,6 +1867,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
         discharge_file = discharge_file.discharge_file
     vals, fe_rec = resolve_settings(overrides)
     _check_grid_settings(vals, overrides)
+    if not isinstance(vals["write_pfile"], (bool, np.bool_)):
+        raise KineticOverrideRefused(f"write_pfile: True or False, not {vals['write_pfile']!r}")
     from .fit_inputs import FAST_ION_SOURCES
     if fast_ion_source not in FAST_ION_SOURCES:
         raise KineticOverrideRefused(f"fast_ion_source must be one of {FAST_ION_SOURCES}, not {fast_ion_source!r}")
@@ -2158,5 +2272,14 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                                                          f"follows a converged fit only: {list(CONVERGED_STATUSES)})")
         if converged:
             gfile = export_gfile
+    pfile = None
+    if gfile is not None and K["write_pfile"]:
+        stage[0] = "pfile"
+        pfile = _write_fit_pfile(gfile, res, kin, src, beams, K, rec, paths,
+                                 "the export solve's (export mesh)" if gfile == export_gfile else "the fit's (fit mesh)")
+    else:
+        rec["pfile"] = dict(written=False, setting="write_pfile", rule=PFILE_RULE,
+                            reason=("write_pfile is False" if not K["write_pfile"] else
+                                    "no g-file of the fit was written (the p-file follows the g-file)"))
     return dict(status=res.status, result=res, inputs=inputs, gfile=gfile, mesh_check=mesh_check,
-                fit_mesh_gfile=fit_mesh_gfile, export_gfile=export_gfile)
+                fit_mesh_gfile=fit_mesh_gfile, export_gfile=export_gfile, pfile=pfile)
