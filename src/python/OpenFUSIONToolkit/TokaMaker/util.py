@@ -459,7 +459,7 @@ class WallModeCircuit:
     r'''! Lumped-circuit model of the passive conductors, built from their L/R eigenmodes
 
     The conductor current density is expanded in the slowest `nmodes` wall modes of
-    @ref TokaMaker._core.TokaMaker.compute_wall_modes "compute_wall_modes",
+    @ref TokaMaker.TokaMaker.compute_wall_modes "compute_wall_modes",
     \f$ J_\phi = \sum_k x_k j_k \f$ with \f$ j_k = \psi_k / (\eta R \tau_k) \f$, where \f$ \psi_k \f$ is the
     poloidal flux of mode \f$ k \f$ and \f$ \tau_k \f$ its L/R time. Each mode is scaled to carry 1 A of
     absolute current (\f$ \int |j_k| dA = 1 \f$ A), so the amplitudes \f$ x_k \f$ are in amperes. The modes
@@ -477,6 +477,7 @@ class WallModeCircuit:
      - `J_cell` Cell-averaged current density of each mode at unit amplitude [nmodes,nc] (A/m^2)
 
     @note Requires an equilibrium (eg. from a vacuum solve), and no Vcoils or non-continuous conductors.
+    Construction clears any eddy-current term set with `set_psi_dt`.
     '''
     def __init__(self,tMaker_obj,nmodes=40,pm=False):
         r'''! Compute the wall modes and their circuit parameters
@@ -517,7 +518,9 @@ class WallModeCircuit:
         self.J_cell = numpy.zeros((len(self.tau),tMaker_obj.nc))
         cell_current = (self._j*self._wts[None,:]).reshape(len(self.tau),len(cells),3).sum(axis=2)
         self.J_cell[:,cells] = cell_current/area[None,:]
-        # Coil-set fluxes (vacuum solves with unit current in each set) and mode-coil mutual inductances
+        # Coil-set fluxes (vacuum solves with unit current in each set, without an eddy-current term) and
+        # mode-coil mutual inductances
+        tMaker_obj.set_psi_dt(numpy.zeros((tMaker_obj.np,)),-1.0)
         psi_save = tMaker_obj.get_psi(normalized=False)
         currents_save, _ = tMaker_obj.get_coil_currents()
         self.coil_psi = numpy.zeros((tMaker_obj.ncoils,tMaker_obj.np))
@@ -542,7 +545,7 @@ class WallModeCircuit:
     def set_currents(self,x,dt=None):
         r'''! Hold the conductor currents at mode amplitudes `x` in subsequent TokaMaker solves
 
-        Sets the eddy-current reference flux (@ref TokaMaker._core.TokaMaker.set_psi_dt "set_psi_dt") to
+        Sets the eddy-current reference flux (@ref TokaMaker.TokaMaker.set_psi_dt "set_psi_dt") to
         \f$ \psi_0 = \sum_k x_k (1 + dt / \tau_k) \psi_k \f$: the implicit eddy-current step then drives
         exactly \f$ J_\phi = \sum_k x_k j_k \f$, plus the response to other flux in the conductors, which is
         of relative size \f$ \tau / dt \f$. Call `set_psi_dt` with `dt` <= 0 to remove.

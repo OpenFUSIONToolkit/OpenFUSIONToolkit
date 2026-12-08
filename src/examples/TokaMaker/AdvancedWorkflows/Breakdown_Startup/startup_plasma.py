@@ -14,7 +14,7 @@ simplified 0D model after the published DYON equations, H.-T. Kim, PhD thesis, I
     WallModel               recycling and sputtering yields (thesis ch. 5)
     PlasmaModel             0D energy and particle balance of electrons, ions and every charge state,
                             with neutral screening, transport and the plasma-current circuit
-    PlasmaCircuit           the vessel (segment) currents and I_p driven by given coil currents,
+    PlasmaCircuit           the structure (mode) currents and I_p driven by given coil currents,
                             integrated with the plasma model (K22 eq. 5-7)
     FieldLineMap            field-line analysis of the vacuum and plasma fields (K22 sec. 2.2): open-line
                             lengths, the Townsend test, the plasma region and its shape
@@ -72,7 +72,7 @@ code. In particular:
   value for R/a >= 3 and kappa <= 4, worse at lower aspect ratio).
 - Passive structure and breakdown time. The eddy-current circuit is exact for the conductors it is
   given. The induced loop voltage, the stray field and hence the breakdown region depend on which
-  conductors are included and how they are segmented. Differences from other codes or from measurements
+  conductors are included and how many structure modes are kept. Differences from other codes or from measurements
   should first be checked against the conductor set (input fidelity) before the model physics. The
   breakdown time is found by the model unless t_bd prescribes it.
 - Plasma-wall interaction. Constant sputtering and recycling yields only (thesis table 5.1). No
@@ -354,7 +354,7 @@ class WallModel:
 
 # ============================================================================ circuit (K22 eq. 5-7)
 class PlasmaCircuit:
-    """Passive (segment) currents I_s and the plasma current I_p driven by given coil currents
+    """Passive-structure (mode) currents I_s and the plasma current I_p driven by given coil currents
     (control-room mode, K22 eq. 5):
 
         [M_ss  M_sp] d [I_s]   [R_s   0 ] [I_s]     [M_sc] dI_c     [    0    ]
@@ -362,7 +362,7 @@ class PlasmaCircuit:
                      dt                                     dt
 
     Coil currents I_coil [nt, nc] (per turn, linear between the times t_coil [s]); L_units [nu, nu] and
-    R_seg [ns] the machine's unit inductances (per turn) and segment resistances; M_p [nu] the mutual
+    R_seg [ns] the machine's unit inductances (per turn) and structure-mode resistances; M_p [nu] the mutual
     inductance of 1 A of plasma current with 1 A per turn in each unit. L_p, R_p come from the plasma model.
 
     The plasma's position is fixed (M_p constant) unless move() sets M_p(t) linear over an interval;
@@ -530,7 +530,7 @@ class PlasmaModel:
         fixed_T          (Te, Ti) to hold the temperatures fixed (tests), else None
         paux             callable t -> absorbed auxiliary power [W] (thesis eq. 7.4), or None
         fuelling         callable t -> external fuel atoms per second (already times the efficiency), or None
-        circuit          PlasmaCircuit: I_p and the segment currents I_s (appended to y) driven by the
+        circuit          PlasmaCircuit: I_p and the structure currents I_s (appended to y) driven by the
                          coil currents (K22 eq. 5); None: I_p driven by a prescribed loop voltage
         T_cx             energy [eV] of the fuel atoms in the plasma (charge exchange, penetration); None: T_n
                          (the published model). With a D2 fill the atoms come from electron-impact
@@ -629,7 +629,7 @@ class PlasmaModel:
         n_fill = 2 p0 / T_n [atoms/m^3] (K20 eq. 1; K22 eq. 18). A fraction gamma0 (default 2e-3 Te0^1.5,
         K20 sec. 2.1) of the atoms in the plasma volume is ionized, the rest of the fill stays neutral.
         impurity_fraction {name: f}: f n_fill V_V neutral impurity atoms (eg. {'o': 0.001}).
-        I_s0: segment currents at the start (with a circuit; eg. PlasmaCircuit.vacuum), default 0."""
+        I_s0: structure currents at the start (with a circuit; eg. PlasmaCircuit.vacuum), default 0."""
         Ti0 = self.T_n if Ti0 is None else Ti0
         gamma0 = 2e-3 * Te0 ** 1.5 if gamma0 is None else gamma0
         n_fill = 2 * p0 / (self.T_n * EV)
