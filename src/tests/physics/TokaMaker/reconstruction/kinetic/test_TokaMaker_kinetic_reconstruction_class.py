@@ -282,7 +282,14 @@ def _result_with_center(s_press, p_sep=125.0):
     from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
     from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_slice_result
     calls = []
-    snap = SimpleNamespace(save_eqdsk=lambda filename, **kw: calls.append((filename, kw)))
+
+    def save_eqdsk(filename, **kw):
+        calls.append((filename, kw))
+        with open(filename, "w") as fh:  # the header the writer reads back (SIMAG 0.25, SIBRY -0.5)
+            fh.write("  stand-in\n" + "{0:16.9e}".format(0.0) * 5 + "\n"
+                     + "".join("{0:16.9e}".format(v) for v in (1.7, 0.0, 0.25, -0.5, 2.0)) + "\n")
+
+    snap = SimpleNamespace(save_eqdsk=save_eqdsk, psi_bounds=(-0.5, 0.25))
     res = SimpleNamespace(solve=SimpleNamespace(record=dict(p_sep=p_sep)),
                           assembly=dict(pressure_factor=CM.pressure_factor_record(s_press)))
     fit = SimpleNamespace(status="converged", record=dict(center=dict(snap=snap, res=res)))
@@ -290,11 +297,13 @@ def _result_with_center(s_press, p_sep=125.0):
 
 
 @pytest.mark.parametrize("s_press", [1.0, 1.04])
-def test_save_geqdsk_states_the_fitted_pressure_factor(s_press):
+def test_save_geqdsk_states_the_fitted_pressure_factor(s_press, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     r, calls = _result_with_center(s_press)
     rec = r.save_geqdsk("g_fit", convention="native", nr=33)
     assert rec["pressure_factor"] == s_press and rec["p_sep"] == 125.0 and rec["pressure_frame"] == "full"
-    assert calls == [("g_fit", dict(nr=33, lcfs_pressure=125.0))]
+    assert calls == [("g_fit", dict(lcfs_pad=1e-4, truncate_eq=False, nr=33, lcfs_pressure=125.0))]
+    assert rec["edge"]["file_edge_ratio"] == 1.0
     with pytest.raises(ValueError, match="pressure factor"):
         r.save_geqdsk("g_fit", pressure_factor=1.0)
     with pytest.raises(ValueError, match="lcfs_pressure"):
