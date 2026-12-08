@@ -527,8 +527,9 @@ class GSRamp:
          also covers the ramp and hand-off); its flux objective becomes a floor (flux_slack_Wb below its
          stand-alone optimum).
       3. Repeat until the currents, TokaMaker's response and the plasma flux stop changing.
-    Slices the seeding TokaMaker pass cannot solve get psi_p interpolated from their neighbours for the
-    first convex program, and must solve in a later pass.
+    Slices the seeding TokaMaker pass cannot solve get psi_p interpolated from their neighbours (at either
+    end of the ramp, the nearest solved slice's scaled by I_p) for the first convex program, and must solve
+    in a later pass.
 
     Scenario keys of scen['ramp'] (required unless a default is given):
       time {'t_start', 't_end', 'dt'} [s]   slice times (t_start = stage 1's t_end)
