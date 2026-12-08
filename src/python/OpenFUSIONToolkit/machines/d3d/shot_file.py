@@ -487,10 +487,20 @@ def time_base(node, data=None):
     ``aeqdsk`` nodes its ``ATIME``, a Thomson quantity its system's ``TIME`` node; any other node the one
     dimension whose units are a time unit
     (:data:`TIME_UNITS`).  No time base is guessed: a node whose time base is not stated this way gets None.
+    Where the server states no unit, three stated reader rules supply it, each named in the returned description
+    (``[<unit>, the reader's unit ...; server silent]``): EFIT's ``MTIME`` / ``GTIME`` / ``ATIME`` in ms (OMAS
+    ``_common.py``), a Thomson ``TIME`` node in :data:`.fetch.THOMSON_TIME_UNIT` and the time dimension (``dim0``)
+    of a beam power or voltage node (``PINJ_<beam>``, ``VBEAM``) in :data:`.fetch.BEAM_TIME_UNIT` (both OMAS
+    ``d3d.py``).  They are read rules: the file is not changed.
     '''
-    def from_node(n, what):
+    from .fetch import BEAM_TIME_UNIT, THOMSON_TIME_UNIT
+
+    def from_node(n, what, silent_unit=None, rule=None):
         if n is None or n.get("status") != "fetched":
             return None, f"{what} not in the file"
+        if silent_unit is not None and not str(n.get("units", "")).strip():
+            return (np.atleast_1d(np.asarray(n["data"], float)) * TIME_UNITS[silent_unit],
+                    f"{what} [{silent_unit}, the reader's unit ({rule}); server silent]")
         u = str(n.get("units", "")).strip().lower()
         if u not in TIME_UNITS:
             return None, f"{what} has units {n.get('units')!r}, not a time unit of {sorted(TIME_UNITS)}"
@@ -509,7 +519,12 @@ def time_base(node, data=None):
     if data is not None and item == "thomson":
         m = re.search(r"\.TS\.[^.]+\.([^.:]+):", expr)
         if m:
-            return from_node(get_node(data, f"thomson/{tree}/{m.group(1)}/TIME"), f"Thomson {m.group(1)} TIME")
+            return from_node(get_node(data, f"thomson/{tree}/{m.group(1)}/TIME"), f"Thomson {m.group(1)} TIME",
+                             THOMSON_TIME_UNIT, "THOMSON_TIME_UNIT")
+    if item == "beams" and "dim0" in node and not str(node.get("dim0_units", "")).strip() \
+            and re.search(r"(::|\.)(PINJ_[^.:]+|VBEAM)$", expr):
+        return (np.atleast_1d(np.asarray(node["dim0"], float)) * TIME_UNITS[BEAM_TIME_UNIT],
+                f"dim0 [{BEAM_TIME_UNIT}, the reader's unit (BEAM_TIME_UNIT); server silent]")
     found = [(ax, str(node.get(f"dim{ax}_units", "")).strip().lower()) for ax in (0, 1) if f"dim{ax}" in node]
     times = [(ax, u) for ax, u in found if u in TIME_UNITS]
     if len(times) != 1:

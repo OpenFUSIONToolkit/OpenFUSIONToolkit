@@ -93,6 +93,12 @@ MSE_NODES = EFIT_REQUIRED_NODES["mse"] + MSE_GEOMETRY_NODES[:6]
 MSE_OPTIONAL_NODES = tuple(n for n in EFIT_GROUP_NODES["mse"] if n not in MSE_NODES) + MSE_GEOMETRY_NODES[6:]
 #: Thomson quantities per system; OMAS ``d3d.py``, ``thomson_scattering_hardware`` (``.TS.<revision>.<system>``).
 THOMSON_QUANTITIES = ("DENSITY", "DENSITY_E", "TEMP", "TEMP_E", "TIME", "R", "Z")
+#: Unit of a Thomson system's time node ``TIME``: the facility's convention, milliseconds (OMAS ``d3d.py``,
+#: ``thomson_scattering_data``: ``n_e.time = <system>_TIME / 1e3`` into IMAS seconds).  A fetch can store the node
+#: with no unit (the server states none); :func:`.shot_file.time_base` then takes this unit and says so in the time
+#: base's description (``[ms, the reader's unit (THOMSON_TIME_UNIT); server silent]``).  A stored unit is always
+#: used instead.  A reader rule: files written before it was stated benefit too, unchanged.
+THOMSON_TIME_UNIT = "ms"
 #: Profile-fit nodes of a profile-fit tree (tree name an argument); OMAS ``d3d.py`` core-profiles mapping.
 PROFILE_FIT_NODES = ("EDENSFIT", "ETEMPFIT", "ITEMPFIT", "ZDENSFIT", "TROTFIT")
 #: The input points of a profile fit (``:RAWDATA`` under the fit node; the ``profile_fit_points`` item, fetched with
@@ -120,6 +126,8 @@ BEAM_FIELDS = ("PINJ", "PINJ_PATH", "TINJ", "VBEAM", "NBVAC_SCALAR", "GAS")
 #: (:func:`.profiles.neutral_beams`, :func:`.profiles.beams_from_nbi_ids`) then take this unit, record that this
 #: module stated it (not read from the file), and refuse unless the slice time in this unit lies inside the node's
 #: stored time range.  A stored unit is always used instead, and a unit the caller states (``time_axis=``) wins.
+#: The time base of these nodes in the file's reports (:func:`.shot_file.time_base`, :func:`.shot_file.time_coverage`)
+#: follows the same rule and says so (``dim0 [ms, the reader's unit (BEAM_TIME_UNIT); server silent]``).
 BEAM_TIME_UNIT = "ms"
 #: Stored transport-code points (autoONETWO run trees; tree name an argument) read by
 #: :func:`.fit_inputs.transport_code_sources`: profiles on the run's own normalized toroidal rho (``dim1``) per stored
@@ -192,8 +200,9 @@ def request_nodes(*, efit_tree, mse=False, equilibrium=False, thomson_tree=None,
     if thomson_tree:
         tt, rev = sf._name(thomson_tree, "thomson_tree"), sf._name(thomson_revision, "thomson_revision")
         out["thomson"] = [Node("thomson", f"thomson/{tt}/{sf._name(s, 'Thomson system')}/{q}", tt,
-                               f"\\{tt}::TOP.TS.{rev}.{s}:{q}", False) for s in thomson_systems
-                          for q in THOMSON_QUANTITIES]
+                               f"\\{tt}::TOP.TS.{rev}.{s}:{q}", False,
+                               f"{THOMSON_TIME_UNIT}, the reader's unit when the server states none" if q == "TIME"
+                               else None) for s in thomson_systems for q in THOMSON_QUANTITIES]
     if profile_tree:
         pt = sf._name(profile_tree, "profile_tree")
         out["profiles"] = [Node("profiles", f"profiles/{pt}/{n}", pt, f"\\TOP.PROFILES.{n}", False)

@@ -1042,7 +1042,11 @@ as `beam_description=` (keep `make_beam_description=False` in the fetch if you p
 
 ### Optional checks
 Checks return a report and steer nothing; no fetch or fit needs them. `d3d.time_coverage(file, t)` says whether each
-fetched item covers `t`. `d3d.thomson_check(file, t, window_s=..., coordinate_of=f, max_gap_s=...)` counts the
+fetched item covers `t`. Time bases the server stored with no unit are read by stated rules, named in the report's
+`time_base` (`[ms, the reader's unit (...); server silent]`): EFIT's `MTIME`/`GTIME`/`ATIME` in ms, a Thomson `TIME`
+node in `d3d.THOMSON_TIME_UNIT` and the time dimension of the beam power and voltage nodes in `d3d.BEAM_TIME_UNIT`
+(both `'ms'`, the facility's convention as OMAS `d3d.py` maps it); a stored unit is always used instead, and files
+written before these rules were stated are read the same way, unchanged. `d3d.thomson_check(file, t, window_s=..., coordinate_of=f, max_gap_s=...)` counts the
 Thomson points near `t` and, with a map `f(R, Z)` onto the profile fit's coordinate, gives the normalized differences
 between the Thomson points and the fitted profiles.
 

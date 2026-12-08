@@ -948,3 +948,38 @@ def test_file_without_tavem_is_refused_with_where_and_remedy(tmp_path, monkeypat
     w, rec = d3d.efit_averaging_window(path, 2.5)
     assert w == 0.02 and rec["node"] == A + "TAVEM" and rec["units"] == "s"
 
+
+def test_blank_time_units_read_by_the_stated_rules(tmp_path):
+    '''Thomson TIME and a beam power node's time dimension stored with no unit (the server states none): the time
+    base is read by the stated reader rules (THOMSON_TIME_UNIT, BEAM_TIME_UNIT, both ms) and says so; the stored
+    units stay empty (nothing is rewritten); a stored unit is used when there is one.'''
+    ts = "\\TSTREE::TOP.TS.BLESSED.CORE:"
+    pinj = "\\NB::TOP.NB30L.PINJ_30L"
+    srv = optional_server()
+    nodes = {ts + "TIME": dict(srv[ts + "TIME"], units=""), pinj: dict(srv[pinj], dim_units=[""])}
+    path = str(tmp_path / "d.h5")
+    d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, execute=host(nodes=nodes), thomson_tree="TSTREE",
+                        beam_tree="NB")
+    data = d3d.read_shot_file(path)
+    tnode = data["thomson"]["TSTREE"]["CORE"]["TIME"]
+    assert tnode["units"] == "" and data["beams"]["NB"]["30L"]["PINJ_PATH"]["dim0_units"] == ""
+    assert tnode["reader_units"] == "ms, the reader's unit when the server states none"
+    assert d3d.THOMSON_TIME_UNIT == d3d.BEAM_TIME_UNIT == "ms"
+    tb, how = d3d.shot_file.time_base(data["thomson"]["TSTREE"]["CORE"]["DENSITY"], data)
+    assert np.array_equal(tb, np.array([2490.0, 2498.0, 2502.0, 2530.0]) * 1e-3)
+    assert how == "Thomson CORE TIME [ms, the reader's unit (THOMSON_TIME_UNIT); server silent]"
+    tb, how = d3d.shot_file.time_base(data["beams"]["NB"]["30L"]["PINJ_PATH"], data)
+    assert np.array_equal(tb, np.array([2490.0, 2495.0, 2500.0, 2505.0, 2510.0]) * 1e-3)
+    assert how == "dim0 [ms, the reader's unit (BEAM_TIME_UNIT); server silent]"
+    cov = d3d.time_coverage(path, 2.5)
+    assert cov["beams"]["NB"]["covered"] is True and "BEAM_TIME_UNIT" in cov["beams"]["NB"]["time_base"]
+    assert cov["thomson"]["TSTREE"]["covered"] is True and "THOMSON_TIME_UNIT" in cov["thomson"]["TSTREE"]["time_base"]
+    assert d3d.time_coverage(path, 2.6)["beams"]["NB"]["covered"] is False
+    assert d3d.thomson_check(path, 2.5, window_s=0.01)["systems"]["CORE"]["frames_s"] == pytest.approx([2.498, 2.502])
+    # a stored unit is used instead of the rule
+    sec = str(tmp_path / "s.h5")
+    nodes = {ts + "TIME": dict(srv[ts + "TIME"], data=srv[ts + "TIME"]["data"] * 1e-3, units="s")}
+    d3d.fetch_discharge(5, sec, conn(tmp_path), efit_tree=TREE, execute=host(nodes=nodes), thomson_tree="TSTREE")
+    d2 = d3d.read_shot_file(sec)
+    tb, how = d3d.shot_file.time_base(d2["thomson"]["TSTREE"]["CORE"]["DENSITY"], d2)
+    assert how == "Thomson CORE TIME [s]" and tb == pytest.approx([2.49, 2.498, 2.502, 2.53], rel=1e-15)
