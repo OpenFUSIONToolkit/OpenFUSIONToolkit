@@ -291,7 +291,7 @@ def plot_fit_summary(record, fig=None, ax=None, filename=None):
         start += r.size
     ax['residual'].axhline(0.0, color=WONG_COLORS[0], lw=0.8)
     ax['residual'].set_xlabel('channel (used channels, groups side by side)')
-    ax['residual'].set_ylabel(r'normalized residual [$\sigma$]')
+    ax['residual'].set_ylabel(r'(model $-$ measured) / $\sigma$')
     ax['residual'].grid(True, ls=':')
     ax['residual'].legend(fontsize='small')
     scored = {k: v for k, v in (chi2.get('scored_all') or {}).items() if k != 'total' and v.get('n')}
