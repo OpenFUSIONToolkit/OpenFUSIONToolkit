@@ -234,7 +234,7 @@ def test_pass_loop_records_the_label_change_per_pass(monkeypatch):
 
     fm = FM()
 
-    def geom(gs, kin, cfg):
+    def geom(gs, kin, cfg, hold=None):
         pl = CM.fit_placement(_GS(r0=next(axes), e=E), kin)
         made.append(pl)
         return dict(wall_s=0.0, placement=pl)

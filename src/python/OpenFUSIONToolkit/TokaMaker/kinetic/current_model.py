@@ -186,8 +186,8 @@ from .bootstrap import EC, solver_jdotb
 from .conductivity import neoclassical_conductivity
 from .diffusion import CurrentDiffusion, CurrentState, IpBoundary, OuterLayer
 from .geometry import from_tokamaker
-from .coordinates import (KnotSettings, QCheckSettings, merge_points, q_consistency, rho_map_from_geometry,
-                          solver_knots)
+from .coordinates import (NEAR_DUPLICATE_GAP, KnotSettings, MergeHold, QCheckSettings, merge_points, q_consistency,
+                          rho_map_from_geometry, solver_knots)
 from . import placement as _pl
 from .pressure import pressure_gradient
 
@@ -602,10 +602,12 @@ def _psin_to_rho(xs, rs):
     return fwd, inv
 
 
-def evaluate_geometry(gs, kin, cfg):
+def evaluate_geometry(gs, kin, cfg, hold=None):
     """Geometry-dependent ("lagged") inputs on the current equilibrium: the diffusion geometry and
     outer layer, the psi_N <-> rho_tor,norm map, flux-surface averages, conductivity and the raw
-    bootstrap on the physics grid (``n_model_rho`` points uniform in rho plus the layer samples)."""
+    bootstrap on the physics grid (``n_model_rho`` points uniform in rho plus the layer samples).
+    ``hold``: the :class:`.coordinates.MergeHold` of the consistent solve (the source-point merge of the physics grid
+    and, through the returned ``merge_hold``, of the knots under its decision; None: the rule on every call)."""
     t0 = time.perf_counter()
     geom = from_tokamaker(gs, cfg.r0, npsi=cfg.npsi, psi_n_edge=cfg.psi_n_edge, nrho=cfg.nrho,
                           with_trapped_fraction=False, n_layer=cfg.n_layer)
@@ -625,7 +627,7 @@ def evaluate_geometry(gs, kin, cfg):
         ge = np.clip(grid, cfg.fsa_pad_axis, 1.0 - cfg.fsa_pad_edge)
         ge = np.unique(ge)
         # drop near-duplicates created by the clipping (gap < 1e-9 in psi_N)
-        ge = ge[np.concatenate(([True], np.diff(ge) > 1e-9))]
+        ge = ge[np.concatenate(([True], np.diff(ge) > NEAR_DUPLICATE_GAP))]
     else:
         # the rule's points (uniform in rho) and the layer samples, then the source points merged (module docstring,
         # "Source points"): the rho-uniform points are the ones removed (its ends too: an end that close to a source
@@ -633,11 +635,18 @@ def evaluate_geometry(gs, kin, cfg):
         uni = rmap.psin_of_rho(np.linspace(0.0, 1.0, int(cfg.n_model_rho)))
         base = np.unique(np.concatenate((uni, layer.psi_n)))
         protect = ~np.isin(base, uni)
-        grid, mrec = merge_points(base, sp, cfg.knot_settings.min_gap, protect=protect)
+        if hold is None:
+            grid, mrec = merge_points(base, sp, cfg.knot_settings.min_gap, protect=protect)
+            hrec = removed_rule = None
+        else:
+            # the held decision (coordinates module docstring, "Held merge decision"): rule points by their index
+            rule_index = np.where(protect, -1, np.searchsorted(uni, base))
+            grid, mrec, hrec, removed_rule = hold.merge("physics_grid", base, rule_index, sp,
+                                                        cfg.knot_settings.min_gap, protect=protect)
         ge = np.clip(grid, cfg.fsa_pad_axis, 1.0 - cfg.fsa_pad_edge)
         ge = np.unique(ge)
         # drop near-duplicates created by the clipping (gap < 1e-9 in psi_N); a source point is never dropped
-        ge = ge[np.concatenate(([True], np.diff(ge) > 1e-9)) | np.isin(ge, sp)]
+        ge = ge[np.concatenate(([True], np.diff(ge) > NEAR_DUPLICATE_GAP)) | np.isin(ge, sp)]
         if not np.all(np.isin(sp, ge)):
             raise ModelFailure("the physics grid lost a source point")
         edge = (ge >= 0.95) & (ge <= c)
@@ -645,6 +654,8 @@ def evaluate_geometry(gs, kin, cfg):
                     n_rule_points_removed=mrec["n_base_removed"], min_gap=mrec["min_gap"],
                     max_spacing_psin_0p95_to_c=(float(np.max(np.diff(ge[edge]))) if np.count_nonzero(edge) > 1
                                                 else None))
+        if hrec is not None:
+            grec["hold"] = hrec
     rho_ge = rmap.rho_of_psin(ge)
     fsa = gs.get_fsa(psi=ge)
     # the minor-radius placement (kinetics module docstring, opt-in): this pass's map, built on this equilibrium
@@ -686,6 +697,10 @@ def evaluate_geometry(gs, kin, cfg):
         out["placement"] = pl
     if sp is not None:
         out.update(source_psin=sp, physics_grid=grec)
+        if hold is not None:
+            # not records: the hold (the knots of the assembly on this geometry merge under it) and the rule indices
+            # this merge removed (the decision a hand-off of this geometry gives the next solve)
+            out.update(merge_hold=hold, merge_removed_rule_index=np.asarray(removed_rule, dtype=int))
     return out
 
 
@@ -999,7 +1014,8 @@ def assemble(lag, kin, src, params, cfg, ip):
         if lag.get("source_psin") is not None:
             krec["source_points"] = "not merged: explicit knots are used as given"
     else:
-        xk, krec = solver_knots(rmap, cfg.knot_settings, source_psin=lag.get("source_psin"))
+        xk, krec = solver_knots(rmap, cfg.knot_settings, source_psin=lag.get("source_psin"),
+                                hold=lag.get("merge_hold"))
     rho_cmp = np.linspace(0.0, 1.0, int(cfg.n_cmp))
     x_cmp = rmap.psin_of_rho(rho_cmp)
     x_cmp[0], x_cmp[-1] = 0.0, 1.0
@@ -1439,6 +1455,11 @@ def _handed_geometry(start, start_geometry, kin, cfg):
         return None
     if g.get("cfg_values") != _settings_values(cfg):
         return None
+    if (g["lag"].get("physics_grid") or {}).get("hold", {}).get("n_differ", 0) != 0:
+        # its physics grid kept a held decision the rule would not take on this state: evaluating afresh decides
+        # differently, so the hand-off would not be the same geometry (coordinates module docstring, "Held merge
+        # decision")
+        return None
     return copy.deepcopy(g["lag"])
 
 
@@ -1502,10 +1523,44 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
     ``max_passes``, or a q-consistency failure once the profiles have converged) are returned with
     ``converged=False`` and the reason; the solver is then left in its last state (the caller
     restores a snapshot).  A setting the model cannot run without (``cfg.r0`` not given) raises ``ValueError`` before
-    any solve."""
+    any solve.
+
+    Held merge decision (:class:`.coordinates.MergeHold`; coordinates module docstring): one consistent solve is one
+    call of this function, from its pass 0 (or the starting solve with ``initial_profiles``) to its return, whatever
+    the outcome.  The call makes one hold; the first source-point merge of the physics grid and of the knots in the
+    call decides which rule points are removed, every later pass of the call keeps that decision, and the hold is
+    closed when the call returns (the returned ``lag`` keeps it, closed: a solve lagged on it builds the same knots).
+    The next call decides afresh.  A geometry handed to pass 0 carries its own merge, the rule's on that state (a
+    geometry whose merge differs from the rule's is not handed), and that merge is this call's decision.  The record
+    gives the merge of each pass (``passes[k]["merge_hold"]``) and the counts of the call (``merge_hold``), with
+    source points only."""
     if cfg.r0 is None:
         raise ValueError("CurrentModelSettings.r0 (the reference major radius, device data) must be given before a "
                          "consistent solve")
+    hold = MergeHold()
+    try:
+        res = _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profiles, start_geometry, hold)
+    finally:
+        hold.close()
+    if hold.stats:
+        res.record["merge_hold"] = hold.summary()
+    return res
+
+
+def _pass_merge_record(lag, asm):
+    """The merge of one pass under the hold (physics grid and knots; nothing without source points)."""
+    out = {}
+    g = (lag or {}).get("physics_grid")
+    if isinstance(g, dict) and "hold" in g:
+        out["physics_grid"] = dict(g["hold"])
+    s = ((asm or {}).get("knots") or {}).get("source_points")
+    if isinstance(s, dict) and "hold" in s:
+        out["knots"] = dict(s["hold"])
+    return out
+
+
+def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profiles, start_geometry, hold):
+    """:func:`consistent_solve` under the merge hold ``hold``."""
     kin = kinetics_at(kin, params)
     t0 = time.perf_counter()
     ipv = ip_target(fm.ip_measured if ip is None else ip, params)
@@ -1555,8 +1610,17 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
         try:
             if k == 0 and handed is not None:
                 lag_k = handed
+                if "merge_hold" in lag_k:
+                    # the handed merge (the rule's on this state) is this solve's decision; its knots merge under
+                    # this solve's hold
+                    lag_k["merge_hold"] = hold
+                    g = lag_k["physics_grid"]["hold"]
+                    hold.seed("physics_grid", lag_k["merge_removed_rule_index"], g["n_rule_points_removed"])
+                    lag_k["physics_grid"]["hold"] = dict(state="decided",
+                                                         n_rule_points_removed=g["n_rule_points_removed"],
+                                                         n_differ=0, n_guard_removed=0)
             else:
-                lag_k = evaluate_geometry(fm.gs, kin, cfg)
+                lag_k = evaluate_geometry(fm.gs, kin, cfg, hold=hold)
             asm_k = assemble(lag_k, kin, src, params, cfg, ipv)
         except (ModelFailure, ValueError, RuntimeError) as exc:
             return ConsistentResult(False, "model_failure", k, asm, lag, res,
@@ -1565,6 +1629,9 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
         rec = dict(k=k, geometry_wall_s=lag_k["wall_s"], assembly_wall_s=asm_k["wall_s"],
                    fractions=asm_k["fractions"], sawtooth_active=asm_k["sawtooth"].get("active"),
                    n_knots=asm_k["knots"].get("n"))
+        mh = _pass_merge_record(lag_k, asm_k)
+        if mh:
+            rec["merge_hold"] = mh
         if "placement" in lag_k and lag is not None and "placement" in lag:
             # minor-radius placement (opt-in): the label change from the previous pass's map; a record only
             rec["placement_label_change"] = placement_label_change(lag["placement"], lag_k["placement"])

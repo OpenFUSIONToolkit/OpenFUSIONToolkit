@@ -1971,6 +1971,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     rec["center0"] = dict(status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
                           passes_record=res0.record.get("passes"), reason=res0.record.get("reason"),
                           q_check=res0.record.get("q_check"))
+    if "merge_hold" in res0.record:
+        rec["center0"]["merge_hold"] = res0.record["merge_hold"]
     if center is None:
         return finish("failed_initial_consistency", None)
     ref_index = center["index"]
@@ -2660,7 +2662,8 @@ def _final_extra(center, fm, ms, kin=None):
     return dict(final_center=dict(passes=center["res"].passes, passes_record=center["res"].record.get("passes"),
                                   stats=stats_record(center["res"].solve.stats), solve_status=center["res"].solve.status,
                                   verification=center["res"].solve.record["policy"].get("verification"),
-                                  q_check=center["res"].record.get("q_check")),
+                                  q_check=center["res"].record.get("q_check"),
+                                  **{k: center["res"].record[k] for k in ("merge_hold",) if k in center["res"].record}),
                 assembly=dict({k: v for k, v in asm.items() if k != "state"}),
                 constraints=constraints_table(center["all_tab"], ms, list(center["all_tab"].model)),
                 chi2_detail=center["chi2"], boundary=fm.boundary_distance(),

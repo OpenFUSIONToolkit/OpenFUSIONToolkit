@@ -65,7 +65,7 @@ class Recorder:
         self.seen = []
 
     def install(self, monkeypatch):
-        def evaluate_geometry(gs, kin, cfg):
+        def evaluate_geometry(gs, kin, cfg, hold=None):
             lag = dict(state=gs.fm.state.copy(), kin_target=float(kin.target), wall_s=0.0, nested=dict(v=[1.0]))
             self.evals.append(lag)
             return lag

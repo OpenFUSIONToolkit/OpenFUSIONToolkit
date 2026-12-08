@@ -76,7 +76,7 @@ class LoopFM:
 
 
 def _install_loop(monkeypatch, fm, G):
-    monkeypatch.setattr(CM, "evaluate_geometry", lambda gs, kin, cfg: dict(wall_s=0.0))
+    monkeypatch.setattr(CM, "evaluate_geometry", lambda gs, kin, cfg, hold=None: dict(wall_s=0.0))
 
     def assemble(lag, kin, src, params, cfg, ip):
         out = G(fm.state)

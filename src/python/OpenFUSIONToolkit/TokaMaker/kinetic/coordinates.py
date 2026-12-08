@@ -67,6 +67,27 @@ slope at the axis); with the default window ``psi_n_min`` = 0.9 none can be.
 :func:`merge_points` itself protects no point by default: an end of the base grid closer than ``min_gap``
 to a merged point yields to it like any other base point, so that point becomes the grid's end.
 
+Held merge decision.  The rule's points move with each pass's equilibrium (``rho_tor_uniform``) and the source points
+on psi_N do not, so a rule point lying about ``min_gap`` from a source point can be removed on one pass and kept on the
+next: the grid changes by one point between passes, derivative estimates at that surface change by a few percent
+(they depend on the spacing of neighboring points), and the pass map has two branches that the pass-consistency loop
+can alternate between without end.  The merge therefore takes its keep/drop decision once per consistent solve
+(:class:`MergeHold`): the first merge of a grid in a consistent solve decides, by the rule above, which rule points
+are removed (identified by their index in the rule, not by position); every later merge of that grid in the same
+solve removes the same rule points, which still move with the pass's equilibrium.  A new consistent solve decides
+afresh.  The grids held are the physics grid of the current model (``"physics_grid"``) and the solver knots
+(``"knots"``).  Without source points nothing is merged and nothing is held.
+
+Guard.  ``min_gap`` exists so that no grid holds two points at one place (equal inputs one point apart, a PCHIP slope
+or a three-point stencil over a vanishing spacing).  A rule point the decision keeps may drift toward a source point;
+the solve stays well posed as long as the two are distinct surfaces.  A kept rule point closer than
+:data:`NEAR_DUPLICATE_GAP` (1e-9 in psi_N, the line below which the physics grid already treats two points as one) to
+a source point is removed on that merge, and stays removed for the rest of the solve, so a rule point's membership
+changes at most once per solve and cannot alternate.  Such removals are recorded (``n_guard_removed``); the plain rule
+removes those points too (1e-9 < ``min_gap``).  The record of each held merge (``hold``) gives the state ("decided" or
+"held"), the rule points removed, how many of them the plain rule would have decided differently on that pass
+(``n_differ``) and the guard removals; :meth:`MergeHold.summary` gives the counts per consistent solve.
+
 q consistency
 -------------
 :func:`q_consistency` compares the solver's q(rho) with the diffusion model's q(rho) on the model
@@ -134,13 +155,17 @@ from typing import Any, Dict, Optional, Sequence
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
-__all__ = ["RhoMap", "rho_map_from_geometry", "solver_knots", "merge_points", "KNOT_RULES", "KnotSettings",
+__all__ = ["RhoMap", "rho_map_from_geometry", "solver_knots", "merge_points", "MergeHold", "NEAR_DUPLICATE_GAP",
+           "KNOT_RULES", "KnotSettings",
            "QCheckSettings",
            "Q_CHECK_DEFAULT", "AXIS_METHODS", "q_consistency", "axis_q", "Q_AXIS_PATCH_NODES", "psi_hessian_patch",
            "q_axis_closed_form", "q_axis_linear_extrapolation"]
 
 #: Knot rules understood by :func:`solver_knots`.
 KNOT_RULES = ("rho_tor_uniform", "sqrt_psin_uniform", "psin_uniform")
+#: psi_N spacing below which two grid points are one surface: the physics grid's near-duplicate line, and the guard of
+#: a held merge decision (module docstring, "Held merge decision")
+NEAR_DUPLICATE_GAP = 1.0e-9
 
 
 @dataclass
@@ -268,14 +293,24 @@ class KnotSettings:
         return asdict(self)
 
 
-def merge_points(base, points, min_gap, protect=None):
+def _distance_to_points(base, pts):
+    """Distance of each point of ``base`` to the nearest of the sorted points ``pts`` (inf without points)."""
+    if not pts.size:
+        return np.full(base.size, np.inf)
+    k = np.clip(np.searchsorted(pts, base), 1, max(pts.size - 1, 1))
+    return np.minimum(np.abs(base - pts[k - 1]), np.abs(base - pts[np.minimum(k, pts.size - 1)]))
+
+
+def merge_points(base, points, min_gap, protect=None, remove=None):
     """The grid ``base`` merged with the points ``points`` (module docstring, "Source points").
 
     Every point of ``points`` is in the result exactly; a point of ``base`` closer than ``min_gap`` to one of them
     is removed, unless ``protect`` (a boolean mask on ``base``; default: none) keeps it.  The ends of ``base`` are
     no exception: an end that close to a point yields to it, and that point is then the end of the grid (a grid
     starting [0, 3.6e-24, ...] would hold two inputs at one place).  Points closer than ``min_gap`` to each other
-    are all kept; the result increases strictly.  Returns ``(grid, record)``, the record with the counts:
+    are all kept; the result increases strictly.  ``remove`` (a boolean mask on ``base``; default None: the rule)
+    gives the points of ``base`` to remove instead of the rule, a decision held by :class:`MergeHold`; protected
+    points are never removed.  Returns ``(grid, record)``, the record with the counts:
     ``n_points`` (distinct points merged), ``n_base``, ``n_base_removed``, ``n``, ``min_gap``, ``min_spacing`` and
     ``ends_yielded`` ([first, last]: whether that end of ``base`` was removed)."""
     base = np.asarray(base, dtype=float)
@@ -292,10 +327,13 @@ def merge_points(base, points, min_gap, protect=None):
     protect = np.asarray(protect, dtype=bool)
     if protect.shape != base.shape:
         raise ValueError("merge_points: protect must be a mask on the base grid")
-    if pts.size:
-        k = np.clip(np.searchsorted(pts, base), 1, max(pts.size - 1, 1))
-        dist = np.minimum(np.abs(base - pts[k - 1]), np.abs(base - pts[np.minimum(k, pts.size - 1)]))
-        remove = (dist < gap) & ~protect
+    if remove is not None:
+        remove = np.asarray(remove, dtype=bool)
+        if remove.shape != base.shape:
+            raise ValueError("merge_points: remove must be a mask on the base grid")
+        remove = remove & ~protect
+    elif pts.size:
+        remove = (_distance_to_points(base, pts) < gap) & ~protect
     else:
         remove = np.zeros(base.size, dtype=bool)
     grid = np.unique(np.concatenate((base[~remove], pts)))
@@ -307,18 +345,98 @@ def merge_points(base, points, min_gap, protect=None):
     return grid, rec
 
 
-def solver_knots(rho_map, settings=None, source_psin=None):
+HOLD_RULE = ("the first merge of a grid in a consistent solve decides which rule points are removed (a rule point "
+             "closer than min_gap to a source point); later merges of that grid in the same solve remove the same rule "
+             "points (by rule index; they move with the equilibrium); a kept rule point closer than NEAR_DUPLICATE_GAP "
+             "to a source point is removed for the rest of the solve (guard); a new consistent solve decides afresh")
+
+
+class MergeHold:
+    """The keep/drop decision of the source-point merge, held for one consistent solve (module docstring, "Held merge
+    decision").  :func:`.current_model.consistent_solve` makes one per solve and closes it (:meth:`close`) when the
+    solve returns.  A closed hold still answers with its decisions (a forward solve lagged on that solve's geometry
+    builds the same knots as its last pass) but decides nothing new and records nothing more."""
+
+    def __init__(self):
+        self.removed = {}        # grid name -> set of the rule indices removed (the decision)
+        self.stats = {}          # grid name -> counts over the solve (summary)
+        self.is_open = True
+
+    def close(self):
+        self.is_open = False
+
+    def seed(self, name, removed_rule_index, n_removed=None):
+        """Take the decision of a grid evaluated outside this hold (the geometry handed to pass 0, whose merge equals
+        the rule's on that state) as this solve's decision."""
+        if not self.is_open or name in self.removed:
+            return
+        self.removed[name] = set(int(i) for i in np.asarray(removed_rule_index, dtype=int).ravel())
+        n = len(self.removed[name]) if n_removed is None else int(n_removed)
+        self.stats[name] = dict(n_rule_points_removed=n, merges=1, merges_differing=0, max_n_differ=0,
+                                n_guard_removed=0, seeded=True)
+
+    def merge(self, name, base, rule_index, points, min_gap, protect=None):
+        """:func:`merge_points` of ``base`` (with ``rule_index``: each point's index in its rule, -1 for a point that
+        is not a rule point) and ``points`` under the decision held for ``name``.  Returns ``(grid, record, hold
+        record, removed rule indices)``."""
+        base = np.asarray(base, dtype=float)
+        rule_index = np.asarray(rule_index, dtype=int)
+        if rule_index.shape != base.shape:
+            raise ValueError("MergeHold.merge: rule_index must be given for every base point")
+        pts = np.unique(np.asarray(points, dtype=float))
+        prot = np.zeros(base.size, dtype=bool) if protect is None else np.asarray(protect, dtype=bool)
+        dist = _distance_to_points(base, pts)
+        plain = (dist < float(min_gap)) & ~prot
+        is_rule = rule_index >= 0
+        guard = np.zeros(base.size, dtype=bool)
+        if name not in self.removed:
+            state = "decided"
+            remove = plain
+            if self.is_open:
+                self.removed[name] = set(int(i) for i in rule_index[remove & is_rule])
+        else:
+            state = "held"
+            dec = self.removed[name]
+            held = is_rule & ~prot & np.isin(rule_index, np.fromiter(dec, dtype=int, count=len(dec)))
+            guard = is_rule & ~prot & ~held & (dist < NEAR_DUPLICATE_GAP)
+            remove = held | guard | (~is_rule & plain)
+            if self.is_open and np.any(guard):
+                dec.update(int(i) for i in rule_index[guard])
+        grid, rec = merge_points(base, pts, min_gap, protect=prot, remove=remove)
+        n_differ = int(np.count_nonzero(remove != plain))
+        hrec = dict(state=state, n_rule_points_removed=int(np.count_nonzero(remove & is_rule)), n_differ=n_differ,
+                    n_guard_removed=int(np.count_nonzero(guard)))
+        if self.is_open:
+            st = self.stats.setdefault(name, dict(n_rule_points_removed=hrec["n_rule_points_removed"], merges=0,
+                                                  merges_differing=0, max_n_differ=0, n_guard_removed=0))
+            st["merges"] += 1
+            st["merges_differing"] += int(n_differ > 0)
+            st["max_n_differ"] = max(st["max_n_differ"], n_differ)
+            st["n_guard_removed"] += hrec["n_guard_removed"]
+        return grid, rec, hrec, rule_index[remove & is_rule]
+
+    def summary(self):
+        """Per grid: the rule points removed by the decision, the merges made, how many of them the plain rule would
+        have decided differently (and at most by how many points), the guard removals; and the rule."""
+        out = {k: dict(v) for k, v in self.stats.items()}
+        out["rule"] = HOLD_RULE
+        return out
+
+
+def solver_knots(rho_map, settings=None, source_psin=None, hold=None):
     """psi_N knots for one forward solve (module docstring).  Returns ``(psi_n_knots, record)``.
 
     ``rho_map`` is the :class:`RhoMap` of the CURRENT equilibrium (needed for ``rho_tor_uniform``; for
     the fixed rules only its ``psi_n_edge`` is used).  The knots run strictly from exactly 0 to exactly 1.
     ``source_psin`` (optional): psi_N of source points inside ``[0, c]``, merged as fixed knots (module docstring,
-    "Source points"; the record's ``source_points``).  None: the knots of the rule alone.
+    "Source points"; the record's ``source_points``).  None: the knots of the rule alone.  ``hold`` (optional): the
+    :class:`MergeHold` of the consistent solve, under whose decision the source points are merged (grid ``"knots"``;
+    module docstring, "Held merge decision").
     """
     s = settings or KnotSettings()
     c = float(rho_map.psi_n_edge)
     if source_psin is not None:
-        return _knots_with_source_points(rho_map, s, c, source_psin)
+        return _knots_with_source_points(rho_map, s, c, source_psin, hold)
     core = _rule_points(rho_map, s, c)
     inner = core[core < c - s.min_gap]
     dropped_layer = int(np.count_nonzero((core > c + s.min_gap) & (core < 1.0 - s.min_gap)))
@@ -355,7 +473,7 @@ def _rule_points(rho_map, s, c):
     return np.asarray(core, dtype=float)
 
 
-def _knots_with_source_points(rho_map, s, c, source_psin):
+def _knots_with_source_points(rho_map, s, c, source_psin, hold=None):
     """:func:`solver_knots` with source points: the rule's knots inside the domain, the edge knot, the layer knots
     and 1, merged with the source points (:func:`merge_points`; the rule's points are the ones removed)."""
     sp = np.unique(np.asarray(source_psin, dtype=float))
@@ -373,7 +491,12 @@ def _knots_with_source_points(rho_map, s, c, source_psin):
     protect = np.zeros(base.size, dtype=bool)
     protect[0] = True
     protect[inner.size:] = True                 # the edge knot, the layer knots and 1 stay where the rule puts them
-    x, mrec = merge_points(base, sp, s.min_gap, protect=protect)
+    if hold is None:
+        x, mrec = merge_points(base, sp, s.min_gap, protect=protect)
+        hrec = None
+    else:
+        rule_index = np.concatenate((np.arange(inner.size), np.full(base.size - inner.size, -1)))
+        x, mrec, hrec, _ = hold.merge("knots", base, rule_index, sp, s.min_gap, protect=protect)
     if x[0] != 0.0 or x[-1] != 1.0 or np.any(np.diff(x) <= 0):
         raise RuntimeError("knot generation produced an invalid set")
     rho_k = rho_map.rho_of_psin(x)
@@ -391,6 +514,8 @@ def _knots_with_source_points(rho_map, s, c, source_psin):
                                                               np.count_nonzero(edge) > 1 else None),
                                   rule="every source point is a knot; a rule point closer than min_gap to one is "
                                        "removed; source points closer than min_gap to each other are all kept"))
+    if hrec is not None:
+        rec["source_points"]["hold"] = hrec
     return x, rec
 
 
