@@ -1,3 +1,8 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
 """Unit tests of FitSettings.anchor_follow_after: the first-fit statuses after which the moves of the anchor target
 may start.  The fits are scripted (no solver): each call of the one-fit routine returns the next scripted status and
 fitted chi^2, so only the gate, the keep rule's use of the refit status and the record are tested."""
