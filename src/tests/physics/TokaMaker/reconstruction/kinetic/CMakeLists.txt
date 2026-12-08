@@ -46,6 +46,7 @@ configure_file( test_TokaMaker_kinetic_anchor_geometry.py ${CMAKE_CURRENT_BINARY
 configure_file( test_TokaMaker_kinetic_pressure_factor.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_pressure_frames.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_pressure_frames_solver.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_gfile_edge.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_probe_finite_length.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_q_floor_fit.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_records_coil_radial.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )

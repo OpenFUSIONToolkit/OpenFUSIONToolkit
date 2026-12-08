@@ -45,7 +45,10 @@ no pressure or beta constraint.  Any pressure-like constraint must compare in th
 
 Delivery: :func:`save_full_pressure_eqdsk` writes a g-file whose ``PRES`` is the full
 pressure (TokaMaker's ``lcfs_pressure``; ``PPRIME`` unchanged, so ``PRES`` still
-differentiates to it).
+differentiates to it).  The file ends at the solver's separatrix: :data:`GFILE_TRUNCATE_EQ` (False) and
+:data:`GFILE_LCFS_PAD` (1e-4) are passed to TokaMaker's ``save_eqdsk`` (``truncate_eq``, ``lcfs_pad``), so the file's
+``SIBRY`` is the solver's separatrix flux, its profiles run to psi_N = 1, and its boundary is the separatrix
+(:func:`gfile_edge_record`).
 
 @authors Daniel Burgess
 @date November 2026
@@ -53,6 +56,15 @@ differentiates to it).
 '''
 
 import numpy as np
+
+#: ``lcfs_pad`` of the kinetic g-files (TokaMaker ``save_eqdsk``): with ``truncate_eq=False`` the file runs to the
+#: separatrix (``SIBRY`` = the solver's separatrix flux; ``FPOL``, ``PRES``, ``FFPRIM``, ``PPRIME`` on the full psi_N
+#: grid [0, 1]); the pad is only where the surfaces are traced: ``QPSI`` at psi_N > 1 - pad is q at 1 - pad, and the
+#: boundary is the surface 1 - pad moved along rays from the O-point onto the separatrix.  TokaMaker's own defaults
+#: (``lcfs_pad=0.01``, ``truncate_eq=True``) end the file at the surface psi_N = 0.99 of the solver.
+GFILE_LCFS_PAD = 1e-4
+#: ``truncate_eq`` of the kinetic g-files (see :data:`GFILE_LCFS_PAD`).
+GFILE_TRUNCATE_EQ = False
 
 #: ``separatrix_pressure`` values.
 SEPARATRIX_PRESSURE_CHOICES = ("legacy", "offset")
@@ -193,19 +205,58 @@ def lcfs_kwargs(p_sep):
     return {} if p_sep == 0.0 else {"lcfs_pressure": p_sep}
 
 
-def save_full_pressure_eqdsk(eq, filename, p_sep, pressure_factor=None, **kwargs):
+def check_gfile_edge_settings(lcfs_pad, truncate_eq):
+    """``(lcfs_pad, truncate_eq)`` checked: a finite pad with 0 <= pad < 1 and a bool; ValueError otherwise."""
+    ok = not isinstance(lcfs_pad, (bool, np.bool_, str, bytes)) and isinstance(lcfs_pad, (int, float, np.integer,
+                                                                                         np.floating))
+    if not ok or not np.isfinite(float(lcfs_pad)) or not 0.0 <= float(lcfs_pad) < 1.0:
+        raise ValueError(f"lcfs_pad must be a finite number with 0 <= lcfs_pad < 1, not {lcfs_pad!r}")
+    if not isinstance(truncate_eq, (bool, np.bool_)):
+        raise ValueError(f"truncate_eq must be True or False, not {truncate_eq!r}")
+    return float(lcfs_pad), bool(truncate_eq)
+
+
+def save_full_pressure_eqdsk(eq, filename, p_sep, pressure_factor=None, lcfs_pad=GFILE_LCFS_PAD,
+                             truncate_eq=GFILE_TRUNCATE_EQ, **kwargs):
     """Write ``eq``'s equilibrium as a g-file carrying the FULL pressure: ``PRES`` = the
     solver's pressure + ``p_sep``; ``PPRIME`` unchanged.  Refuses an explicit
     ``lcfs_pressure`` (it would replace or double the offset).  Returns the record to keep
     next to the file.  ``pressure_factor``: the fit's pressure-factor record (or its value), kept in
     the returned record because the g-file format has no field for it: at a value other than 1 the
-    written pressure is that factor times the pressure of the kinetic profiles."""
+    written pressure is that factor times the pressure of the kinetic profiles.  ``lcfs_pad`` and
+    ``truncate_eq`` (TokaMaker's ``save_eqdsk``): default :data:`GFILE_LCFS_PAD` and
+    :data:`GFILE_TRUNCATE_EQ`, the file ending at the separatrix; both are in the record."""
     if "lcfs_pressure" in kwargs:
         raise ValueError("pass the separatrix pressure as p_sep, not lcfs_pressure")
-    eq.save_eqdsk(filename, **kwargs, **lcfs_kwargs(p_sep))
+    lcfs_pad, truncate_eq = check_gfile_edge_settings(lcfs_pad, truncate_eq)
+    eq.save_eqdsk(filename, lcfs_pad=lcfs_pad, truncate_eq=truncate_eq, **kwargs, **lcfs_kwargs(p_sep))
     return dict(file=str(filename), p_sep=float(p_sep), pressure_frame="full",
-                pressure_factor=_pressure_factor_value(pressure_factor),
+                pressure_factor=_pressure_factor_value(pressure_factor), lcfs_pad=lcfs_pad, truncate_eq=truncate_eq,
                 note="PRES = solver pressure + p_sep (TokaMaker lcfs_pressure); PPRIME unchanged")
+
+
+def gfile_header_fluxes(text):
+    """``(SIMAG, SIBRY)`` of a g-file's text (the third and fourth values of its second line, 5e16.9)."""
+    line = text.splitlines()[1]
+    vals = [float(line[16 * i:16 * (i + 1)]) for i in range(5)]
+    return vals[2], vals[3]
+
+
+def gfile_edge_record(text, psi_bounds, lcfs_pad, truncate_eq):
+    """Where a g-file written by TokaMaker ends: ``file_edge_ratio`` = (``SIBRY`` - ``SIMAG``) / (solver separatrix
+    flux - solver axis flux), from the file's TokaMaker text (native convention) and the solver's ``psi_bounds``
+    (separatrix, axis) of the written state.  1 with ``truncate_eq=False`` (the file ends at the separatrix), 1 -
+    ``lcfs_pad`` with ``truncate_eq=True``; to the file's precision (9 digits)."""
+    simag, sibry = gfile_header_fluxes(text)
+    p_lcfs, p_axis = float(psi_bounds[0]), float(psi_bounds[1])
+    return dict(lcfs_pad=float(lcfs_pad), truncate_eq=bool(truncate_eq),
+                file_edge_ratio=(sibry - simag) / (p_lcfs - p_axis),
+                traced_surface_psi_n=1.0 - float(lcfs_pad),
+                note=("file_edge_ratio = (SIBRY - SIMAG) / (solver separatrix flux - axis flux); "
+                      + ("truncate_eq=False: profiles on psi_N in [0, 1], QPSI at psi_N > 1 - lcfs_pad is q(1 - "
+                         "lcfs_pad), boundary = surface 1 - lcfs_pad moved onto the separatrix along rays"
+                         if not truncate_eq else
+                         "truncate_eq=True: the file's psi_N = 1 is the solver's 1 - lcfs_pad surface")))
 
 
 def _pressure_factor_value(pressure_factor):

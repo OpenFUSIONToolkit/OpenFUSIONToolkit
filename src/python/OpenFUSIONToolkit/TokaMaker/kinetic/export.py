@@ -303,15 +303,19 @@ def write_kinetic_geqdsk(eq, filename, p_sep, orientation_record, pressure_facto
     ``convention='facility'``, the facility sign convention of the discharge's directions
     (:func:`.orientation.gfile_text_to_facility` with ``orientation_record``, the orientation record of the fit's
     forward rows, or a function without arguments that returns it: read only after the file is written, and only with
-    the facility convention).  Returns the record of the file.'''
+    the facility convention).  The file ends at the solver's separatrix by default (``lcfs_pad`` and ``truncate_eq``
+    of :func:`.pressure.save_full_pressure_eqdsk`, passed in ``kwargs``); the record's ``edge``
+    (:func:`.pressure.gfile_edge_record`) states the two values and where the file ends.  Returns the record of the
+    file.'''
     from . import orientation as _ori
     from . import pressure as _pressure
     rec = _pressure.save_full_pressure_eqdsk(eq, filename, p_sep, pressure_factor=pressure_factor, **kwargs)
+    with open(filename, 'r', newline='') as fh:
+        native = fh.read()
+    rec = dict(rec, edge=_pressure.gfile_edge_record(native, eq.psi_bounds, rec['lcfs_pad'], rec['truncate_eq']))
     if convention == 'native':
         return dict(rec, convention='native')
     orient = _ori.Orientation.from_record(orientation_record() if callable(orientation_record) else orientation_record)
-    with open(filename, 'r', newline='') as fh:
-        native = fh.read()
     text, frec = _ori.gfile_text_to_facility(native, orient)
     with open(filename, 'w', newline='') as fh:
         fh.write(text)

@@ -38,7 +38,7 @@ _CHILD = textwrap.dedent('''
     p_sep = 0.05 * float(st["P_ax"])
     fa, fb = {out!r} + "/full.geqdsk", {out!r} + "/bare.geqdsk"
     rec = P.save_full_pressure_eqdsk(gs, fa, p_sep, nr=65, nz=65)
-    gs.save_eqdsk(fb, nr=65, nz=65)
+    gs.save_eqdsk(fb, nr=65, nz=65, lcfs_pad=P.GFILE_LCFS_PAD, truncate_eq=P.GFILE_TRUNCATE_EQ)
     a, b = read_eqdsk(fa), read_eqdsk(fb)
     x = np.linspace(0.0, 1.0, 129)
     psi_n, f, fp, p, pp = gs.get_profiles(psi=x.copy())
@@ -75,8 +75,8 @@ def test_full_pressure_delivery_round_trip(tmp_path):
     p_sep = d["p_sep"]
     np.testing.assert_allclose(d["dpres"], p_sep, rtol=1e-6)            # PRES(full) = PRES(bare) + p_sep
     assert d["pprime_equal"]
-    # the g-file's last point is psi_N = 1 - lcfs_pad (0.99 by default), so the bare write's
-    # edge PRES is the solver pressure there (not 0); the full write adds exactly p_sep
+    # the bare write uses the kinetic writer's edge settings (the file ends at the separatrix, psi_N = 1), so the
+    # two files share their grid; the full write adds exactly p_sep at every point
     # Bound derived from the g-file's storage: PRES is written in Fortran (5e16.9), i.e. v = m 10^e with a
     # 9-digit mantissa m in [0.1, 1) and e = floor(log10|v|) + 1, so each stored value is within half a unit of
     # its 9th significant digit, h(v) = 0.5 10^(e - 9), of the double it came from.  The full write's edge value
@@ -84,7 +84,7 @@ def test_full_pressure_delivery_round_trip(tmp_path):
     # stored_bare + p_sep by at most h(full) + h(bare), plus the double-precision rounding of the sum
     # (2 eps |full|, negligible).  That sum is the bound.
     def _half_unit_9(v):
-        return 0.5 * 10.0 ** (np.floor(np.log10(abs(v))) + 1 - 9)
+        return 0.0 if v == 0.0 else 0.5 * 10.0 ** (np.floor(np.log10(abs(v))) + 1 - 9)
     full, bare = d["pres_edge_full"], d["pres_edge_bare"]
     bound = _half_unit_9(full) + _half_unit_9(bare) + 2 * np.finfo(float).eps * abs(full)
     assert abs(full - (bare + p_sep)) <= bound, (full - (bare + p_sep), bound)

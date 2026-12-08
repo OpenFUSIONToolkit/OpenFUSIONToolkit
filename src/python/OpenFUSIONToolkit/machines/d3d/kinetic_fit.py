@@ -1201,6 +1201,17 @@ def _output_grid(value):
     return tuple(out)
 
 
+def _output_edge(K):
+    '''``{"lcfs_pad": ..., "truncate_eq": ...}`` of the settings ``output_lcfs_pad`` and ``output_truncate_eq``
+    (checked: :func:`TokaMaker.kinetic.pressure.check_gfile_edge_settings`)'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic.pressure import check_gfile_edge_settings
+    try:
+        pad, trunc = check_gfile_edge_settings(K["output_lcfs_pad"], K["output_truncate_eq"])
+    except ValueError as e:
+        raise KineticOverrideRefused(f"output_lcfs_pad / output_truncate_eq: {e}") from None
+    return dict(lcfs_pad=pad, truncate_eq=trunc)
+
+
 def _check_grid_settings(K, overrides):
     '''The point count ``profile_points``, the finite-element order ``fe_order`` and the g-file grid
     ``output_grid`` of the resolved settings ``K`` checked before anything is read; ``profile_points`` with a
@@ -1222,6 +1233,7 @@ def _check_grid_settings(K, overrides):
     except ValueError as e:
         raise KineticOverrideRefused(str(e)) from None
     _output_grid(K["output_grid"])
+    _output_edge(K)
     if K["profile_resample"] not in pr.PROFILE_RESAMPLE_METHODS:
         raise KineticOverrideRefused(f"profile_resample must be one of {pr.PROFILE_RESAMPLE_METHODS}, not "
                                      f"{K['profile_resample']!r}")
@@ -1359,7 +1371,7 @@ def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mes
         xrec["eqdsk"] = dict(X.write_kinetic_geqdsk(gs_x, gfile, center["res"].solve.record["p_sep"],
                                                     res.fit.record["forward"]["rows"]["orientation"],
                                                     pressure_factor=asm.get("pressure_factor"),
-                                                    convention="facility", nr=nr, nz=nz),
+                                                    convention="facility", nr=nr, nz=nz, **_output_edge(K)),
                              path=gfile, sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="output_grid"))
         xrec["gfile_written"] = True
         xrec["files"]["fit.geqdsk"] = dict(solve="export", mesh_sha256=xrec["mesh"]["sha256"],
@@ -1682,7 +1694,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     KINETIC_DEFAULTS apply only then)
     @param out_dir Directory for ``record.json``, ``efit.geqdsk`` (the anchor), ``fit.geqdsk`` and, with an export
     mesh, ``fit_mesh.geqdsk`` and ``export_state.npz`` (the hand-off to the export solve, :func:`.export.
-    load_export_state`) (None: nothing is written, the anchor goes to a temporary directory)
+    load_export_state`) (None: nothing is written, the anchor goes to a temporary directory); every written g-file
+    of the fit ends at the solver's separatrix (``output_lcfs_pad`` 1e-4, ``output_truncate_eq`` False; the record's
+    ``eqdsk["edge"]``)
     @param setup_only Stop before the first solve: return the assembled inputs (status ``"setup_only"``)
     @param on_refusal ``"raise"`` (default): a refused input raises; ``"record"``: it is returned as the status
     ``"refused_inputs"`` (and written to ``record.json`` with ``out_dir``)
@@ -2104,8 +2118,8 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                 name = FIT_MESH_GFILE
             gfile = fit_mesh_gfile = os.path.join(out_dir, name)
             nr, nz = _output_grid(K["output_grid"])
-            rec["eqdsk"] = dict(res.save_geqdsk(gfile, convention="facility", nr=nr, nz=nz), path=gfile,
-                                sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="output_grid"))
+            rec["eqdsk"] = dict(res.save_geqdsk(gfile, convention="facility", nr=nr, nz=nz, **_output_edge(K)),
+                                path=gfile, sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="output_grid"))
             paths["fit_gfile"] = gfile
     if export_mesh is not None:
         stage[0] = "export"
