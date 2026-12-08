@@ -197,6 +197,23 @@ def test_fit_summary_from_the_record(files):
     assert list(res) == ["flux_loop", "mse"] and res["mse"][0] == ["MSE0", "MSE1", "MSE2"]
 
 
+def test_fit_summary_from_the_engine_record(files):
+    '''The record of kinetic_reconstruction.run() holds the constraint table at record['constraints'] and the chi2
+    table at record['chi2_detail']: the same residuals and bars as the DIII-D front end's record'''
+    wrapped = _record()
+    rec = dict(status=wrapped["status"], constraints=wrapped["fit_record"]["constraints"], chi2_detail=wrapped["chi2"])
+    res, ref = PL.fit_residuals(rec), PL.fit_residuals(files["record"])
+    assert list(res) == list(ref) == ["flux_loop", "mse"]
+    for g in res:
+        assert res[g][0] == ref[g][0]
+        np.testing.assert_array_equal(res[g][1], ref[g][1])
+    fig, ax = PL.plot_fit_summary(rec)
+    fig.canvas.draw()
+    assert [t.get_text() for t in ax["chi2"].get_xticklabels()] == ["flux_loop", "mse"]
+    np.testing.assert_array_equal(_line(ax["residual"], "mse (3)").get_ydata(), ref["mse"][1])
+    np.testing.assert_allclose(_line(ax["chi2"], "total (n=8)").get_ydata(), 7.6875 / 8)
+
+
 def test_caller_axes_and_save(files, tmp_path):
     '''The caller's axes are drawn on and returned; the figure is saved only with a filename'''
     fig, axs = plt.subplots(1, 2)

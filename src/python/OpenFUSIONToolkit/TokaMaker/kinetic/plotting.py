@@ -13,8 +13,9 @@ shows exactly what the fit handed over:
    with a label of the caller's choice;
  - :func:`plot_pfile_summary`: an Osborne p-file (``fit.peqdsk``): densities, temperatures and pressures;
  - :func:`plot_fit_summary`: the record (``record.json``): the normalized residual of every used channel by
-   measurement group (``record['fit_record']['constraints']``) and \f$ \chi^2 \f$ per channel of each group
-   (``record['chi2']['scored_all']``).
+   measurement group (``record['fit_record']['constraints']``, or ``record['constraints']`` in the record of
+   ``kinetic_reconstruction.run()``) and \f$ \chi^2 \f$ per channel of each group (``record['chi2']['scored_all']``,
+   or ``record['chi2_detail']['scored_all']``).
 
 The pressure of the g-file (``PRES``) is the fitted pressure factor ``s_press`` times the p-file's ``ptot``; neither
 is rescaled here, and where both appear they are labeled as such.  Nothing is smoothed, fitted or interpolated.
@@ -247,14 +248,16 @@ def fit_residuals(record):
     The residual of a used channel is ``weight * (reconstructed - measured) / measured_error_upper``, the quantity whose
     square is the table's ``chi_squared``.
 
-    @param record Record of the fit (``record.json`` path or dict)
+    @param record Record of the fit (``record.json`` path or dict): the DIII-D front end's record (the table at
+    ``record['fit_record']['constraints']``) or the record of ``kinetic_reconstruction.run()`` (the table at
+    ``record['constraints']``)
     @result Dict ``{group: (sources, residuals)}`` in the table's order, group names as in ``record['chi2']``
     '''
     rec = _record(record)
-    table = ((rec or {}).get('fit_record') or {}).get('constraints')
+    table = ((rec or {}).get('fit_record') or {}).get('constraints') or (rec or {}).get('constraints')
     if not table:
-        raise ValueError("record: no constraint table (record['fit_record']['constraints']); "
-                         f"status {(rec or {}).get('status')!r}")
+        raise ValueError("record: no constraint table (record['fit_record']['constraints'] or "
+                         f"record['constraints']); status {(rec or {}).get('status')!r}")
     out = {}
     for g, rows in table.items():
         r = np.array([c['weight'] * (c['reconstructed'] - c['measured']) / c['measured_error_upper'] for c in rows],
@@ -282,7 +285,7 @@ def plot_fit_summary(record, fig=None, ax=None, filename=None):
     '''
     rec = _record(record)
     res = fit_residuals(rec)
-    chi2 = rec.get('chi2') or {}
+    chi2 = rec.get('chi2') or rec.get('chi2_detail') or {}
     fig, ax = _figure(fig, ax, FIT_PANELS, ([["residual", "chi2"]], (12, 4.5)))
     colors = {g: WONG_COLORS[(i + 1) % len(WONG_COLORS)] for i, g in enumerate(res)}
     start = 0
