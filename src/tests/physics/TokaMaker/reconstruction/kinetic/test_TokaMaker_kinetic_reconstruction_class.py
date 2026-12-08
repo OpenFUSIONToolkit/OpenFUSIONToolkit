@@ -168,6 +168,25 @@ def child(out):
                              ip_fit=float(recon.gs.get_stats()["Ip"]))
     except Exception as exc:  # noqa: BLE001
         rec["geqdsk"] = dict(error=f"{type(exc).__name__}: {exc}")
+    # the p-file evaluation of the profiles the fit used (kinetic.pfile): on the final assembly's knots it must give
+    # that assembly's kinetic pressure; then a p-file on the g-file's psi_N column, read back
+    try:
+        from OpenFUSIONToolkit.TokaMaker.kinetic import pfile as PF
+        cres = res.fit.record["center"]["res"]
+        asm = cres.assembly
+        chk = PF.fit_profile_blocks(kin, src, cres.lag, asm["params"], asm["x"])
+        pk = np.asarray(asm["p_kinetic"], float)
+        x_file = np.linspace(0.0, 1.0, 65)
+        prof_f = PF.fit_profile_blocks(kin, src, cres.lag, asm["params"], x_file * (1.0 - 1e-4))
+        blocks = PF.pfile_blocks(prof_f, x_file)
+        PF.write_pfile("kinetic_fit.peqdsk", blocks, [(6.0, 6.0, 12.0), (1.0, 1.0, 2.0)])
+        back = PF.read_pfile("kinetic_fit.peqdsk")
+        rec["pfile"] = dict(max_rel_ptot_vs_assembly=float(np.max(np.abs(chk["ptot"] - pk)) / np.max(np.abs(pk))),
+                            n_knots=int(pk.size), order=back["order"],
+                            max_abs_ne=float(np.max(np.abs(back["blocks"]["ne"]["value"] - blocks[0][2]))),
+                            s_press=float(asm["params"]["s_press"]))
+    except Exception as exc:  # noqa: BLE001
+        rec["pfile"] = dict(error=f"{type(exc).__name__}: {exc}")
     # the same fit by a direct call of the helper package
     t0 = time.perf_counter()
     fm_d = FW.ForwardModel(load_gs_mesh(mesh_file), R0 * B0, ms, bnd, coil_roles=roles,
@@ -228,6 +247,18 @@ def test_end_to_end_fit_returns_to_truth(result):
     for name, th, sg in zip(c["free"], c["theta"], c["sigma"]):
         assert np.isfinite(sg) and sg > 0, (name, sg)
         assert abs(th - truth[name]) <= 3.0 * sg, (name, th, truth[name], sg)
+
+
+def test_end_to_end_pfile_holds_the_profiles_the_fit_used(result):
+    '''The p-file evaluation (kinetic.pfile.fit_profile_blocks) on the final assembly's knots reproduces that
+    assembly's kinetic pressure (the same evaluation: rounding only); the written file reads back in order, with the
+    species block last and no fast-ion or impurity block (these inputs hold neither)'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import pfile as PF
+    p = result["pfile"]
+    assert "error" not in p, p
+    assert p["max_rel_ptot_vs_assembly"] <= 1e-12 and p["n_knots"] > 10
+    assert p["order"] == ["ne", "te", "ni", "ti", "pb", "ptot", "N Z A"]
+    assert p["max_abs_ne"] <= PF.FORMAT_ROUNDING
 
 
 def test_end_to_end_geqdsk_written(result):

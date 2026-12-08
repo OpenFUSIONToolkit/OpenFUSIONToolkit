@@ -76,3 +76,4 @@ configure_file( test_TokaMaker_kinetic_filament_magnetics.py ${CMAKE_CURRENT_BIN
 configure_file( ${CMAKE_SOURCE_DIR}/examples/TokaMaker/DIIID/DIIID_mesh.h5 ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( ${CMAKE_SOURCE_DIR}/examples/TokaMaker/DIIID/DIIID_geom.json ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_source_points.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_pfile.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
