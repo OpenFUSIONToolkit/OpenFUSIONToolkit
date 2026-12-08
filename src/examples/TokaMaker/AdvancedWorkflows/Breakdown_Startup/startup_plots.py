@@ -26,12 +26,13 @@ class MeshGeometry:
     cell_centre, node_in_lim, tri (whole mesh) and tri_in (triangles inside the limiter);
     coil_cells (cell indices per coil), coil_centre, coil_polys (their triangles [n, 3, 2]) and
     coil_of_cell (owner of each of those triangles); cond_polys (triangles of the conducting
-    structure), cond_region (its region name per triangle) and J_modes [ns, n] (current density
-    [A/m^2] per unit amplitude of each structure mode on those triangles); extent (R_min, R_max,
-    Z_min, Z_max) framing every coil and conductor."""
+    structure) and J_modes [ns, n] (current density [A/m^2] per unit amplitude of each structure
+    mode on those triangles); extent (R_min, R_max, Z_min, Z_max) framing every coil and
+    conductor; gs and wall, the TokaMaker instance and the model's WallModeCircuit."""
 
     def __init__(self, model):
-        gs = model.gs
+        gs = self.gs = model.gs
+        self.wall = model.wall
         self.R, self.Z = gs.r[:, 0].copy(), gs.r[:, 1].copy()
         self.lc = np.asarray(gs.lc)
         self.lim = max(gs.lim_contours, key=len)[:, :2]
@@ -46,10 +47,8 @@ class MeshGeometry:
         self.coil_centre = np.array([centroid[c].mean(axis=0) for c in self.coil_cells])
         self.coil_of_cell = np.repeat(np.arange(len(self.coil_cells)), [len(c) for c in self.coil_cells])
         self.coil_polys = P[self.lc[np.concatenate(self.coil_cells)]]
-        region = {c['reg_id']: name for name, c in gs._cond_dict.items() if c.get('eta', -1.0) > 0}
-        cond_cells = np.flatnonzero(np.isin(gs.reg, list(region)))
+        cond_cells = np.flatnonzero(np.any(model.wall.J_cell != 0, axis=0))
         self.cond_polys = P[self.lc[cond_cells]]
-        self.cond_region = np.array([region[r] for r in gs.reg[cond_cells]])
         self.J_modes = model.wall.J_cell[:, cond_cells]
 
         all_pts = np.vstack([self.cond_polys.reshape(-1, 2), self.coil_polys.reshape(-1, 2)])
@@ -58,18 +57,20 @@ class MeshGeometry:
         self.extent = (max(lo[0] - pad, 0.0), hi[0] + pad, lo[1] - pad, hi[1] + pad)
 
 
+def _machine(ax, g, used, cond_color=None):
+    """TokaMaker's machine plot: coils (driven dark, open ones drawn light over them), limiter and,
+    with cond_color, the conducting structure."""
+    g.gs.plot_machine(ax.figure, ax, vacuum_color=None, cond_color=cond_color, coil_color='0.35')
+    open_cells = ~np.asarray(used)[g.coil_of_cell]
+    ax.add_collection(PolyCollection(g.coil_polys[open_cells], facecolors='0.8', edgecolors='0.8', linewidths=0.3))
+
+
 def plot_machine(model, g, used, region, channel, shapes):
-    """Coils (driven dark, open light), conducting structure by region, limiter, breakdown region
-    (R0, Z0, radius), early channel (Rc, Zc, a) and the ramp's target shapes (list of [n, 2]
-    boundaries, drawn closed)."""
+    """Coils (driven dark, open light), conducting structure, limiter, breakdown region (R0, Z0,
+    radius), early channel (Rc, Zc, a) and the ramp's target shapes (list of [n, 2] boundaries,
+    drawn closed)."""
     fig, ax = plt.subplots(figsize=(9, 8))
-    names = list(dict.fromkeys(g.cond_region))
-    colour = {r: plt.get_cmap('tab10')(i) for i, r in enumerate(names)}
-    fc = [colour[r] for r in g.cond_region]
-    ax.add_collection(PolyCollection(g.cond_polys, facecolors=fc, edgecolors=fc, linewidths=0.3))
-    coil_fc = np.array(['0.35' if used[i] else '0.8' for i in g.coil_of_cell])
-    ax.add_collection(PolyCollection(g.coil_polys, facecolors=coil_fc, edgecolors=coil_fc, linewidths=0.3))
-    ax.plot(g.lim[:, 0], g.lim[:, 1], 'k', lw=1.2)
+    _machine(ax, g, used, cond_color='C0')
     for i, name in enumerate(model.coil_names):
         ax.text(*g.coil_centre[i], name, fontsize=7, ha='center', va='center', color='w' if used[i] else 'k')
     ax.add_patch(plt.Circle(region[:2], region[2], fill=False, ls='--', ec='C3', lw=1.5, label='breakdown region'))
@@ -77,13 +78,11 @@ def plot_machine(model, g, used, region, channel, shapes):
     for i, p in enumerate(shapes):
         ax.plot(np.r_[p[:, 0], p[0, 0]], np.r_[p[:, 1], p[0, 1]], color='C4', lw=0.7, alpha=0.7,
                 label=None if i else 'ramp target shapes')
-    for rg in names:                                     # legend-only entries
-        ax.plot([], [], 's', color=colour[rg], label=rg)
+    ax.plot([], [], 's', color='C0', label='conducting structure')       # legend-only entries
     ax.plot([], [], 's', color='0.35', label='coil, driven')
     ax.plot([], [], 's', color='0.8', label='coil, open')
     ax.plot([], [], 'k', label='limiter')
-    ax.set(xlim=g.extent[:2], ylim=g.extent[2:], aspect='equal', xlabel='R [m]', ylabel='Z [m]',
-           title='ARC V3A start-up model')
+    ax.set(xlim=g.extent[:2], ylim=g.extent[2:], xlabel='R [m]', ylabel='Z [m]', title='ARC V3A start-up model')
     ax.legend(fontsize=8, loc='center left', bbox_to_anchor=(1.01, 0.5))
     fig.tight_layout()
     return fig
@@ -225,19 +224,22 @@ def plot_breakdown_map(ax, mp, g, region, threshold, title=''):
 
 
 def plot_snapshot(ax, g, psi, I_struct, Jlim, used, lcfs=None, iso=None, title=''):
-    """Whole machine at one time: structure current density [MA/m^2] of mode amplitudes I_struct on
-    +-Jlim (the returned collection, for a colour bar), coils (open ones light grey), flux contours
-    and, on ramp slices, the last closed flux surface psi = lcfs and the target boundary points iso."""
-    h = PolyCollection(g.cond_polys, array=I_struct @ g.J_modes / 1e6, cmap='PuOr_r',
-                       edgecolors='face', linewidths=0.2)
+    """Whole machine at one time, with TokaMaker's plots: structure current density [MA/m^2] of mode
+    amplitudes I_struct on +-Jlim (plot_eddy; the returned collection, for a colour bar), coils (open
+    ones light grey), flux contours and, on ramp slices, the last closed flux surface psi = lcfs and
+    the target boundary points iso."""
+    n0 = len(ax.collections)
+    # J = -(dpsi/dt) / (eta R), and mode k decays as dpsi/dt = -psi_k / tau_k; 1e-6: J in MA/m^2
+    g.gs.plot_eddy(ax.figure, ax, dpsi_dt=-1e-6 * (I_struct / g.wall.tau) @ g.wall.psi, colormap='PuOr_r',
+                   clabel=None)
+    h = ax.collections[n0]
     h.set_clim(-Jlim, Jlim)
-    ax.add_collection(h)
-    coil_fc = np.array(['0.35' if used[i] else '0.8' for i in g.coil_of_cell])
-    ax.add_collection(PolyCollection(g.coil_polys, facecolors=coil_fc, edgecolors=coil_fc, linewidths=0.3))
-    ax.plot(g.lim[:, 0], g.lim[:, 1], 'k', lw=1.2)
-    ax.set(xlim=g.extent[:2], ylim=g.extent[2:], aspect='equal')
+    _machine(ax, g, used)
     psi_in = psi[g.node_in_lim]
-    ax.tricontour(g.tri, psi, levels=np.linspace(psi_in.min(), psi_in.max(), 21), colors='0.4', linewidths=0.5)
+    with plt.rc_context({'contour.linewidth': 0.5}):
+        g.gs.plot_psi(ax.figure, ax, psi=psi, normalized=False, plasma_color='0.4', xpoint_color=None,
+                      opoint_color=None, plasma_levels=np.linspace(psi_in.min(), psi_in.max(), 21))
+    ax.set(xlim=g.extent[:2], ylim=g.extent[2:])
     if lcfs is not None:                                 # the closed piece around the plasma only
         poly = _lcfs_poly(g, psi, lcfs, iso.mean(axis=0) if iso is not None else g.lim.mean(axis=0))
         if poly is not None:
