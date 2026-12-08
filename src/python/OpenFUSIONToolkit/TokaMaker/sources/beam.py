@@ -640,9 +640,12 @@ def beamlet_deposition(beam, optics, rho_of_rz, rho, dvol_drho, ne, te_ev, hydro
         S_op = smoothing_operator(rho, dv_arr, smoothing_width).T
         births, xw, p2w = births @ S_op, xw @ S_op, p2w @ S_op
         cw = None if cw is None else cw @ S_op
+        # the smoothing keeps a profile >= 0; a negative cell far from the births is round-off of the operator
+        births = np.maximum(births, 0.0)
     with np.errstate(invalid="ignore", divide="ignore"):
-        xi0 = np.where(births > 0, xw / births, 0.0)
-        p2 = np.where(births > 0, p2w / births, 0.0)
+        # a round-off sized birth density gives a round-off ratio: the averages are held to their ranges
+        xi0 = np.clip(np.where(births > 0, xw / births, 0.0), -1.0, 1.0)
+        p2 = np.clip(np.where(births > 0, p2w / births, 0.0), -0.5, 1.0)
         xi_cd = None if cw is None else np.clip(np.where(births > 0, cw / births, 0.0), -1.0, 1.0)
     info["rho_closest_approach"] = {"min": float(np.nanmin(rho_min)) if np.any(np.isfinite(rho_min)) else None,
                                     "weighted_mean": (float(np.nansum(wt * rho_min) / np.sum(wt[np.isfinite(rho_min)]))

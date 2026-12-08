@@ -194,6 +194,25 @@ def test_beam_through_the_axis_has_a_finite_axis_density_that_converges_and_cons
     assert axis[-1] < 0.5 * p05.births.sum(0)[0]   # still below the smoothed pencil's axis value
 
 
+def test_smoothed_births_of_an_edge_beam_stay_in_range():
+    '''A beam that deposits only near the edge (tangency radius 2.1 m, minor radius 0.6 m): the smoothing leaves
+    round-off sized cells in the core (negative ones among them before the guard, and pitch averages from their
+    ratios outside the ranges); the births are >= 0, |xi0| <= 1 and -1/2 <= <P2(xi0)> <= 1, and the volume
+    integral of the births is the one of the unsmoothed births.'''
+    ne, te, ions, _ = _plasma()
+    hyd, imp = _hyd_imp(ions)
+    dep = bm.beamlet_deposition(_beam(tangency_radius=2.1), _optics(), rho_of_rz, RHO, DV, ne, te, hyd, imp,
+                                n_beamlets=1, smoothing_width=0.05)
+    raw = bm.beamlet_deposition(_beam(tangency_radius=2.1), _optics(), rho_of_rz, RHO, DV, ne, te, hyd, imp,
+                                n_beamlets=1, smoothing_width=0.0)
+    assert np.all(dep.births >= 0.0) and np.all(np.isfinite(dep.births))
+    assert np.all(np.abs(dep.xi0) <= 1.0)
+    assert np.all((dep.p2_xi0 >= -0.5) & (dep.p2_xi0 <= 1.0))
+    assert np.all(raw.births[:, :30] == 0.0)         # no births inside rho 0.3 before the smoothing
+    w = bm.volume_weights(RHO, DV)
+    np.testing.assert_allclose(dep.births @ w, raw.births @ w, rtol=1e-12)
+
+
 def test_aperture_clipping_partial_and_full():
     ne, te, ions, _ = _plasma()
     hyd, imp = _hyd_imp(ions)
