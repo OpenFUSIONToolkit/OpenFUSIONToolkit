@@ -1553,7 +1553,8 @@ def _time_window(data, t, tree, rule):
         try:
             return efit_averaging_window(data, t, source=tree)
         except ValueError as e:
-            raise KineticInputMissing(f"{e} (or state the full window with time_window_rule=<seconds>)") from None
+            raise KineticInputMissing(f"default time_window_rule '2 x TAVEM': {e} (here: the full window in seconds "
+                                      "with time_window_rule=<seconds>)") from None
     try:
         w = float(rule)
     except (TypeError, ValueError):

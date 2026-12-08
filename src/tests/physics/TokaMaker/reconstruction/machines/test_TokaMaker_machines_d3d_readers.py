@@ -357,7 +357,7 @@ def test_efit_averaging_window_from_tavem(tmp_path, device):
     p4 = str(tmp_path / "n.h5")
     d3d.fetch_discharge(5, p4, sfile.conn(tmp_path), efit_tree=TREE, device=device,
                         execute=sfile.host(drop=[a + "TAVEM"]))
-    with pytest.raises(ValueError, match="TAVEM .*fetch the magnetics item again"):
+    with pytest.raises(ValueError, match="TAVEM not readable: .*recorded as not available by the fetch.*refetch=True"):
         d3d.efit_averaging_window(p4, 2.51)
 
 

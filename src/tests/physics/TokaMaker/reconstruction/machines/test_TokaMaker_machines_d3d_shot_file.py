@@ -925,3 +925,26 @@ def test_padded_labels_are_normalized_once_and_recorded(tmp_path):
     with pytest.raises(ValueError, match=r"flux_loops labels \['PSF1A'\] occur more than once"):
         d3d.device_from_mhdin(str(clash))
 
+
+def test_file_without_tavem_is_refused_with_where_and_remedy(tmp_path, monkeypatch):
+    '''A discharge file whose magnetics item was fetched before TAVEM was requested (TAVEM only as a user-named
+    extra node): the default window rule is refused, naming the node looked for, the extra node that is not read and
+    the remedy; fetching again with the current version adds only TAVEM, and the rule then reads it.'''
+    from OpenFUSIONToolkit.machines.d3d.kinetic_fit import KineticInputMissing, _time_window
+    path = str(tmp_path / "old.h5")
+    with monkeypatch.context() as mp:
+        mp.setattr(d3d_fetch, "AEQDSK_NODES", ("PSIREF", "ATIME"))
+        d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, execute=host(), extra=[(TREE, A + "TAVEM")])
+    assert "TAVEM" not in d3d.read_shot_file(path)["efit"][TREE]["aeqdsk"]
+    msg = (r"TAVEM not readable: the discharge file holds no node /efit/MYEFIT/aeqdsk/TAVEM, the only place it is "
+           r"looked for .*extra nodes hold .*AEQDSK\.TAVEM.*which are not read .*Remedy: call fetch_discharge on this "
+           r"file again with the current version")
+    with pytest.raises(ValueError, match=msg):
+        d3d.efit_averaging_window(path, 2.5)
+    with pytest.raises(KineticInputMissing, match="default time_window_rule '2 x TAVEM': .*time_window_rule=<seconds>"):
+        _time_window(path, 2.5, TREE, "2 x TAVEM")
+    rep = d3d.fetch_discharge(5, path, conn(tmp_path), efit_tree=TREE, execute=host(), extra=[(TREE, A + "TAVEM")])
+    assert rep["items"]["magnetics"]["fetch"] == [A + "TAVEM"]
+    w, rec = d3d.efit_averaging_window(path, 2.5)
+    assert w == 0.02 and rec["node"] == A + "TAVEM" and rec["units"] == "s"
+

@@ -1066,7 +1066,8 @@ between the Thomson points and the fitted profiles.
 | `beam ... outside the stored range` | no stored time unit; slice time outside the node's range in `BEAM_TIME_UNIT` |
 | `beam ...: the power by tag ... and by node path ... differ` | the two power nodes of a beam disagree: check which is right before fitting |
 | `beam ...: injects ... but none of its unit groups ... holds power within ...` | the beam description has no power for that source in the window (`d3d.BeamSplitOutsideWindow`): check the description's time base against the discharge's; power from outside the window is not used |
-| `EFIT run ...: TAVEM ...: fetch the magnetics item again ...` | the discharge file was fetched before `TAVEM` was requested: fetch the `magnetics` item again, or state `time_window` |
+| `EFIT run ...: TAVEM not readable: the discharge file holds no node /efit/<tree>/aeqdsk/TAVEM ...` | the file's magnetics item was fetched before `TAVEM` was requested (a `TAVEM` fetched as an `extra` node is not read, and the message says so): call `fetch_discharge` on the file again with the current version, which fetches only the nodes it lacks; or state the window (`time_window=` [s] of the readers, `time_window_rule=<seconds>` of `fit_kinetic_slice`) |
+| `EFIT run ...: TAVEM not readable: ... recorded as not available by the fetch` | the server did not deliver `TAVEM`: fetch again with `refetch=True` if it now does, or state the window as above |
 | `flux_reference ... is not a flux-loop label` | the reference loop is not in the machine description (labels and the name you give are compared without blank padding) |
 | `kfile=True: name the uncertainty model with sigma_model=...` | the k-file route has no default model: name one |
 | `holds discharge A, not B` | the file belongs to another discharge: one file per discharge |

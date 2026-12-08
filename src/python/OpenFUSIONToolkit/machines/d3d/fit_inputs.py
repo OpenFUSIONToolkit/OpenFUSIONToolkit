@@ -117,9 +117,21 @@ def efit_averaging_window(data, t, *, source=None, units=None):
     src = _efit_source(data, source)
     node = (data["efit"][src].get("aeqdsk") or {}).get("TAVEM")
     if not node or node.get("status") != "fetched":
-        why = "not in the file" if not node else node.get("reason", "not available")
-        raise ValueError(f"EFIT run {src!r}: TAVEM {why}: fetch the magnetics item again with this version, or "
-                         "state time_window yourself")
+        where = f"/efit/{src}/aeqdsk/TAVEM"
+        if not node:
+            why = (f"the discharge file holds no node {where}, the only place it is looked for (a file whose "
+                   "magnetics item was fetched before TAVEM was requested does not hold it)")
+            remedy = ("call fetch_discharge on this file again with the current version (it fetches only the nodes "
+                      "the file does not hold yet)")
+        else:
+            why = f"{where} is recorded as not available by the fetch: {node.get('reason', '')}"
+            remedy = "fetch it again with refetch=True if the server now holds it"
+        own = [n.get("expression") for p, n in sf.iter_nodes(data) if p.startswith("extra/")
+               and str(n.get("expression", "")).upper().endswith("AEQDSK.TAVEM")]
+        seen = (f"; the file's user-named extra nodes hold {own}, which are not read (extra nodes are the user's "
+                "own, outside the readers)") if own else ""
+        raise ValueError(f"EFIT run {src!r}: TAVEM not readable: {why}{seen}.  Remedy: {remedy}, or state the "
+                         "averaging window yourself")
     tb, how = sf.time_base(node, data)
     if tb is None:
         raise ValueError(f"TAVEM of the EFIT run: its time base is not usable: {how}")
