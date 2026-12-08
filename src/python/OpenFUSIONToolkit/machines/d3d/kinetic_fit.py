@@ -1209,6 +1209,27 @@ def _output_edge(K):
     return dict(lcfs_pad=pad, truncate_eq=trunc)
 
 
+#: The rule of ``record["q_profile"]`` (:func:`q_profile_record`).
+Q_PROFILE_RULE = ("|q| on nr points uniform in psi_N from 0 to 1 - output_lcfs_pad (the written g-file's psi_N grid); "
+                  "psi_N = 0 is q_axis.q0, every other point is traced (get_q); a failed trace is null, never filled")
+
+
+def q_profile_record(gs, q_axis, n, lcfs_pad):
+    '''``record["q_profile"]``: ``|q|`` of the solver's present state (the fit-mesh equilibrium) on ``n`` points
+    uniform in psi_N from 0 to ``1 - lcfs_pad``, the psi_N grid of the written g-file (settings ``nr`` and
+    ``output_lcfs_pad``).  The axis point is not traced: it is the record's closed-form axis value
+    ``q_axis["q0"]`` (NaN when that record has none).  The other points are one ``get_q`` call; a point whose trace
+    failed (the solver returns it as NaN) stays NaN (null in ``record.json``) and is counted in ``n_failed``; nothing
+    is filled, smoothed or interpolated.  A record that steers nothing.'''
+    n = int(n)
+    x = np.linspace(0.0, 1.0 - float(lcfs_pad), n)
+    q0 = q_axis.get("q0") if isinstance(q_axis, dict) else None
+    q0 = float("nan") if q0 is None else float(q0)
+    qt = np.abs(np.asarray(gs.get_q(psi=x[1:])[1], float))
+    return dict(psi_n=x, q=np.concatenate(([q0], qt)), axis_point="q_axis.q0, not traced", edge_psi_n=float(x[-1]),
+                n=n, n_failed=int(np.count_nonzero(~np.isfinite(qt))), equilibrium="fit mesh", rule=Q_PROFILE_RULE)
+
+
 def _check_grid_settings(K, overrides):
     '''The point count ``npsi``, the finite-element orders ``order`` and ``export_order`` and the g-file grid
     ``nr``, ``nz`` of the resolved settings ``K`` checked before anything is read; ``npsi`` with a different
@@ -2115,9 +2136,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     if snap is not None:
         gs = recon.gs
         recon.forward_model.restore(snap)
-        qn = np.linspace(0.02, 0.98, 49)
-        _, qv, _, _, _, _ = gs.get_q(psi=qn)
-        rec["q_profile"] = dict(psi_n=qn, q=np.abs(np.asarray(qv)))
+        rec["q_profile"] = q_profile_record(gs, rec.get("q_axis"), _output_grid(K)[0], _output_edge(K)["lcfs_pad"])
         rec["boundary_solved"] = np.asarray(gs.trace_surf(0.999), float)
         rec["stats"] = gs.get_stats(li_normalization="iter")
         if out_dir is not None and (converged or write_gfile == "always"):

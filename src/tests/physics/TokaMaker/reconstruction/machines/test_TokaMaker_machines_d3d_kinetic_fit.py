@@ -739,8 +739,13 @@ def test_order_through_the_one_call_fit(tmp_path, device):
 
 # ------------------------------------------------------------------------------------------------ a fake fit
 class _FakeGS:
+    calls = []
+
     def get_q(self, psi):
-        return None, np.full(len(psi), 2.0), None, None, None, None
+        '''q = -(1 + psi_N) (signed, as the solver's q can be); the trace "fails" (NaN) beyond psi_N 0.999'''
+        psi = np.asarray(psi, float)
+        _FakeGS.calls.append(psi.copy())
+        return None, np.where(psi > 0.999, np.nan, -(1.0 + psi)), None, None, None, None
 
     def trace_surf(self, x):
         return np.array([[1.7, 0.6], [2.2, 0.0], [1.7, -0.6], [1.2, 0.0]])
@@ -763,7 +768,7 @@ class _FakeResult:
         self.status, self.free, self.theta, self.sigma = "converged", ["s_bs"], np.ones(1), np.full(1, 0.1)
         self.params, self.covariance = {"s_bs": 1.0}, np.full((1, 1), 0.01)
         self.chi2 = {"fit_groups": {"mse": 0.25 * len(rows)}}
-        self.record = {"constraints": {"mse_polarisation_angle": rows}, "q_axis": 1.1}
+        self.record = {"constraints": {"mse_polarisation_angle": rows}, "q_axis": {"q0": 1.1}}
         self._written = written
         # what the export's g-file writer reads of the fit (separatrix pressure, pressure factor, orientation)
         self.fit = SimpleNamespace(record={"center": {"res": SimpleNamespace(assembly={}, solve=SimpleNamespace(
@@ -841,7 +846,9 @@ def test_nr_nz_of_the_written_gfile(tmp_path, device, fake_fit):
     assert fake_fit[-1] == {"nr": 65, "nz": 65, "lcfs_pad": 1e-4, "truncate_eq": True} and b.record["eqdsk"]["grid"]["nr"] == 65
     c = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "c"), nr=129, **ins)
     assert fake_fit[-1] == {"nr": 129, "nz": 257, "lcfs_pad": 1e-4, "truncate_eq": True}
-    keys = ("front_end.values.nr", "front_end.values.nz", "front_end.overrides", "eqdsk")
+    # the record's q profile is on the file's psi_N grid: nr points (checked in test_q_profile_on_the_file_grid)
+    assert [f.record["q_profile"]["n"] for f in (a, b, c)] == [257, 65, 129]
+    keys = ("front_end.values.nr", "front_end.values.nz", "front_end.overrides", "eqdsk", "q_profile")
     ra, rb, rc = (_without(f.record, keys, tmp_path / n) for f, n in ((a, "a"), (b, "b"), (c, "c")))
     assert ra == rb == rc
     sa, sb = a.inputs["slice_data"], b.inputs["slice_data"]
@@ -853,6 +860,33 @@ def test_nr_nz_of_the_written_gfile(tmp_path, device, fake_fit):
     for old in ("output_grid", "profile_points", "fe_order", "export_fe_order"):
         with pytest.raises(d3d.KineticOverrideRefused, match="unknown override"):
             d3d.fit_kinetic_slice(path, T, setup_only=True, **{old: 3}, **ins)
+
+
+def test_q_profile_on_the_file_grid(tmp_path, device, fake_fit):
+    '''record["q_profile"]: |q| on nr points uniform in psi_N from 0 to 1 - output_lcfs_pad (the written g-file's
+    grid); psi_N = 0 is q_axis.q0 and is not traced; every other point is one get_q call; a failed trace stays NaN
+    (null in record.json) and is counted, nothing is filled; the edge follows output_lcfs_pad.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    _FakeGS.calls = []
+    a = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "a"), **ins)
+    qp = a.record["q_profile"]
+    x, q = np.asarray(qp["psi_n"], float), np.asarray(qp["q"], float)
+    assert qp["n"] == x.size == q.size == d3d.KINETIC_DEFAULTS["nr"]["value"] == 257
+    assert x[0] == 0.0 and x[-1] == qp["edge_psi_n"] == 1.0 - 1e-4 and np.all(np.diff(x) > 0)
+    assert np.max(np.abs(np.diff(x) - (1.0 - 1e-4) / 256)) < 1e-15
+    assert q[0] == a.record["q_axis"]["q0"] == 1.1 and qp["axis_point"] == "q_axis.q0, not traced"
+    assert len(_FakeGS.calls) == 1 and np.array_equal(_FakeGS.calls[0], x[1:])     # the axis is not traced
+    fin = np.isfinite(q[1:])
+    assert qp["n_failed"] == int(np.count_nonzero(~fin)) == 1 and np.isnan(q[-1])  # the fake fails beyond 0.999
+    assert np.array_equal(q[1:][fin], 1.0 + x[1:][fin])                             # |q| of the traced points
+    assert qp["equilibrium"] == "fit mesh" and qp["rule"] == d3d.kinetic_fit.Q_PROFILE_RULE
+    with open(tmp_path / "a" / "record.json") as fh:
+        on_disk = json.load(fh)["q_profile"]
+    assert on_disk["q"][-1] is None and on_disk["n_failed"] == 1 and len(on_disk["psi_n"]) == 257
+    b = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "b"), output_lcfs_pad=0.01, nr=65, **ins)
+    qb = b.record["q_profile"]
+    assert qb["n"] == len(qb["psi_n"]) == 65 and qb["edge_psi_n"] == qb["psi_n"][-1] == 0.99 and qb["n_failed"] == 0
 
 
 class _Opaque:

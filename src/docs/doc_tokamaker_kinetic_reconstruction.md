@@ -806,10 +806,16 @@ use the grids of the rules alone.
 `order` (2, 3 or 4; default 3; TokaMaker's `setup_model(order=)`) is the finite-element order of the solve: TokaMaker builds the higher-order
 elements on the same triangle mesh, no other input changes, and a solve at order 3 takes about 1.8 times as long.
 `nr` and `nz` (default 257 each; TokaMaker's `save_eqdsk(nr=, nz=)`) are the grid of the written `fit.geqdsk`
-(`fit.record['eqdsk']['grid']`); it changes the file only, not the fit. `output_lcfs_pad` (1e-4) and
+(`fit.record['eqdsk']['grid']`); it changes the file and the record's q profile, not the fit. `output_lcfs_pad` (1e-4) and
 `output_truncate_eq` (True) are TokaMaker's `lcfs_pad` and `truncate_eq` of every written g-file: the file ends at
 the solver's surface \f$ \hat{\psi} = 1 - 10^{-4} \f$ (`fit.record['eqdsk']['edge']`, see "Where the g-file ends"); every other export setting
 is TokaMaker's.
+The record's q profile (`fit.record['q_profile']`, |q|, a record that steers nothing) is on the same
+\f$ \hat{\psi} \f$ grid as the file: `nr` points uniform from 0 to `1 - output_lcfs_pad`. The point at
+\f$ \hat{\psi} = 0 \f$ is not traced; it is the closed-form axis value `q_axis['q0']` (`axis_point`). The other points
+are traced on the fit-mesh equilibrium (`equilibrium: "fit mesh"`; with an export solve, `fit.geqdsk` comes from the
+export equilibrium instead). A point whose trace fails is stored as null and counted (`n_failed`), never filled;
+`edge_psi_n`, `n` and `rule` state the grid. `nr` therefore sets the length of this block as well as the file's grid.
 
 Export solve (`export_mesh=`, required: a mesh file or `False`). A fit iterates a few hundred solves on its own mesh;
 the flux map of its final solve represents the pedestal current only as well as that mesh does, and on a mesh that is
