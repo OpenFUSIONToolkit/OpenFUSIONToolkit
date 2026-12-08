@@ -11,6 +11,7 @@ the standard library; ``gfile_geometry`` reads g-files with TokaMaker's own read
 The forward model (``forward``), the solver-evaluated bootstrap
 (``bootstrap``) and measurement rows (``solver_rows``), the scoring (``score``) and the fit (``fit``)
 drive a ``TokaMaker`` object.
+``plotting`` plots the files a fit writes (gEQDSK file, p-file, record); it imports matplotlib when called.
 
 @authors Daniel Burgess
 @date November 2026
