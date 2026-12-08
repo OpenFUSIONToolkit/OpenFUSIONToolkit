@@ -149,7 +149,12 @@ kept only if the refit converges and the fall of the fitted groups' \f$ \chi^2 \
 move releases to the data (`anchor_keep_rule='significance'`, level `anchor_keep_alpha` = 0.05); the kept moves'
 \f$ k \f$ is subtracted from the reported degrees of freedom (`chi2['dof_anchor_boundary']`), and the covariance does
 not include the target's dependence on the parameters (stated in the record). `anchor_keep_rule='any_decrease'`
-keeps a move on any fall of that \f$ \chi^2 \f$. By default each point moves along the ray from the solved magnetic
+keeps a move on any fall of that \f$ \chi^2 \f$. A move whose refit does not end converged (it stalled, failed its
+initial consistency check, or ended in any other status) is not kept for a solver reason, not on the data; the step
+then records the refit's status, its \f$ \chi^2 \f$, the fall, the threshold the rule gives a converged refit and
+whether the fall exceeded it (`anchor_follow['steps'][k]['solver_drop']`), and the flag
+`record['flags']['anchor_move_dropped_solver']` names the step (the DIII-D front end repeats it as
+`fit.record['anchor_move_dropped_solver']`); the record steers nothing. By default each point moves along the ray from the solved magnetic
 axis (`anchor_move_geometry='ray'`); `'normal'` moves it along the target's local outward normal to a crossing on the
 plasma side of the X-points within a window, caps each point's move, and treats the points near an active X-point
 as set by `anchor_xpoint_points` (`'move'`, `'hold'` at the outline, or `'drop'` their isoflux rows, with the
@@ -387,8 +392,9 @@ result = recon.run(data, measurements.time, mode='slice')
 - The record holds flags for the reader (`record['flags']`; they steer nothing): an X-point of the fit more than
   15 mm from its reference X-point, the boundary more than 5 mm from the reference at the outboard midplane, a kept
   move of the anchor target with a point that jumped (moved more than both the relative cap of the move and 15 mm),
-  a kept move with a point beyond a solved X-point, and the closed-form axis \f$ q \f$ more than 5 % from its
-  cross-check (`q_axis_cross_check`, below).
+  a kept move with a point beyond a solved X-point, the closed-form axis \f$ q \f$ more than 5 % from its
+  cross-check (`q_axis_cross_check`, below), and a move of the anchor target dropped because its refit did not end
+  converged (`anchor_move_dropped_solver`: a solver reason, not the data).
 - The safety factor at the magnetic axis (`record['q_axis']`, a record that steers nothing). The statistic `q_0`
   of `record['q']` is the closed-form axis value `q_axis['q0']`; \f$ q \f$ at \f$ \hat{\psi} = 0.02 \f$, the
   solver's own `q_0`, is kept beside it as `record['q']['q_psin_0p02']`, and the solver's statistics

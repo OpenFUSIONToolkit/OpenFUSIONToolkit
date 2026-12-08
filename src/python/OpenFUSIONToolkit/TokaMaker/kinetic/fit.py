@@ -877,7 +877,11 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     displacement (rms, maximum, at the reference X-points) are recorded; the kept moves' ``k`` is subtracted from the
     returned fit's dof (``chi2["dof_anchor_boundary"]``) and the covariance carries :data:`ANCHOR_COVARIANCE_NOTE`.
     ``"any_decrease"`` keeps a move on any fall of ``chi2["data"]``; the boundary's freedom is then not counted in
-    dof.
+    dof.  Either rule judges a converged refit only: a move whose refit ends in any other status (stalled, failed its
+    initial consistency check, ...) is not kept, for a solver reason and not on the data.  Such a step carries the
+    record ``solver_drop`` (:func:`_solver_drop_record`: the refit's status, its chi^2 of the fitted groups, the fall,
+    the threshold the rule gives a converged refit, and whether the fall exceeded it; it steers nothing) and the fit's
+    flags name it (``record["flags"]["anchor_move_dropped_solver"]``, :func:`fit_flags`).
 
     Geometry of a move (``settings.anchor_move_geometry``): ``"ray"`` (default) is the move above, along the ray from
     the solved axis to the first psi_N = 1 (near an X-point that ray can pass through the private-flux region, where
@@ -1093,7 +1097,12 @@ def fit_flags(record, settings=None):
       stays ``False`` and their count is listed;
     * ``q_axis_cross_check``: the closed-form axis q (``record["q_axis"]["q0"]``, the record's ``q_0``) and the
       straight-line extrapolation of the traced q (``record["q_axis"]["cross_check"]``) differ by more than
-      :data:`FLAG_Q_AXIS_CROSS_CHECK_REL` relative to the extrapolation (``None`` when either is missing).
+      :data:`FLAG_Q_AXIS_CROSS_CHECK_REL` relative to the extrapolation (``None`` when either is missing);
+    * ``anchor_move_dropped_solver``: a move of the anchor target was not kept because its refit did not end converged
+      (stalled, failed its initial consistency check, any other status; or a kept move whose final Jacobian failed):
+      dropped for a solver reason, not on the data (``message``: :data:`SOLVER_DROP_MESSAGE`); per such move its step,
+      the refit's status, chi^2 of the fitted groups, the fall, the keep threshold as for a converged refit and
+      whether the fall exceeded it (from ``record["anchor_follow"]["steps"][k]["solver_drop"]``).
     """
     st = settings or FitSettings()
     rec = record if isinstance(record, dict) else {}
@@ -1142,6 +1151,16 @@ def fit_flags(record, settings=None):
                                      threshold_rel=FLAG_Q_AXIS_CROSS_CHECK_REL, rel_difference=rel,
                                      q0_closed_form=(rec.get("q_axis") or {}).get("q0") if rel is not None else None,
                                      q0_extrapolated=cc.get("q0") if rel is not None else None)
+    drops = [dict(step=x.get("step"), **{k: x["solver_drop"].get(k) for k in
+                                         ("refit_status", "chi2_data", "dchi2", "threshold", "exceeded")})
+             for x in ((af or {}).get("steps") or [])[1:] if isinstance(x, dict) and isinstance(x.get("solver_drop"),
+                                                                                                 dict)]
+    out["anchor_move_dropped_solver"] = dict(
+        flag=(bool(drops) if af else None), message=(SOLVER_DROP_MESSAGE if drops else None),
+        rule="a move of the anchor target not kept because its refit did not end converged (the keep rule judges "
+             "converged refits only); per move the refit's status, chi^2 of the fitted groups, its fall, the keep "
+             "threshold as for a converged refit and whether the fall exceeded it "
+             "(anchor_follow['steps'][k]['solver_drop'])", steps=drops)
     out["note"] = "record only: no flag changes the fit, its status or its uncertainties"
     return out
 
@@ -1428,6 +1447,10 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         else:
             kept, srow = _significance_keep(fm, fr, new, move, sigrec, st, c_old, c_new)
             steps.append(dict(step=k, status=new.status, chi2_data=c_new, kept=kept, move=move, **srow))
+        if not kept and new.status not in CONVERGED_STATUSES:
+            # a move dropped for a solver reason, not on the data (a record that steers nothing; fit_flags)
+            steps[-1]["solver_drop"] = _solver_drop_record(fm, fr, new, move, sigrec if sig else None, st, c_old,
+                                                           c_new)
         if not kept:
             fm.set_anchor_target(keep_target)
             fm.restore(keep_state)
@@ -1466,9 +1489,11 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
     return fr
 
 
-def _significance_keep(fm, fr, new, move, sigrec, st, c_old, c_new):
-    """The "significance" keep rule of one move (:data:`ANCHOR_SIGNIFICANCE_RULE`).  Returns ``(kept, record row)``."""
-    row = dict(dchi2=float(c_old - c_new))
+def _significance_threshold(fr, move, sigrec, st, c_old, tension_after):
+    """The threshold of the "significance" keep rule of one move (:data:`ANCHOR_SIGNIFICANCE_RULE`) for a refit whose
+    anchor tension after the move is ``tension_after`` [m] (None: not measured).  Returns the rule's intermediate
+    values (``noise``, ``dof_prev``, ``s2``, ``tension_before``, ``rho``, ``t_iso``, ``r_before``, ``k_eff``, ``q``,
+    ``noise_thr``, ``stat_thr``, ``thr``)."""
     noise = (fr.record.get("noise") or {}).get("chi2") if isinstance(getattr(fr, "record", None), dict) else None
     try:
         dof_prev = float(fr.chi2["dof"]) - float(sigrec["dof_charged"])
@@ -1482,9 +1507,6 @@ def _significance_keep(fm, fr, new, move, sigrec, st, c_old, c_new):
         tension_before = 1e-3 * float(move["tension_rms_mm"])
     else:
         tension_before = 1e-3 * float(move.get("move_rms_mm", float("nan"))) / f
-    tension_after = tension_after_max = None
-    if new.status in CONVERGED_STATUSES:
-        tension_after, tension_after_max = _anchor_tension(fm, new, st)
     rho = (min(1.0, max(0.0, tension_after / tension_before))
            if tension_after is not None and tension_before > 0 else float("nan"))
     t_iso = sigrec.get("t_iso")
@@ -1494,6 +1516,20 @@ def _significance_keep(fm, fr, new, move, sigrec, st, c_old, c_new):
     noise_thr = float(sigrec["noise_factor"]) * float(noise) if noise is not None else float("nan")
     stat_thr = s2 * q
     thr = max(noise_thr, stat_thr) if np.isfinite(noise_thr) and np.isfinite(stat_thr) else float("nan")
+    return dict(noise=noise, dof_prev=dof_prev, s2=s2, tension_before=tension_before, rho=rho, t_iso=t_iso,
+                r_before=r_before, k_eff=k_eff, q=q, noise_thr=noise_thr, stat_thr=stat_thr, thr=thr)
+
+
+def _significance_keep(fm, fr, new, move, sigrec, st, c_old, c_new):
+    """The "significance" keep rule of one move (:data:`ANCHOR_SIGNIFICANCE_RULE`).  Returns ``(kept, record row)``."""
+    row = dict(dchi2=float(c_old - c_new))
+    tension_after = tension_after_max = None
+    if new.status in CONVERGED_STATUSES:
+        tension_after, tension_after_max = _anchor_tension(fm, new, st)
+    sv = _significance_threshold(fr, move, sigrec, st, c_old, tension_after)
+    noise, dof_prev, s2, tension_before, rho = sv["noise"], sv["dof_prev"], sv["s2"], sv["tension_before"], sv["rho"]
+    t_iso, r_before, k_eff, q = sv["t_iso"], sv["r_before"], sv["k_eff"], sv["q"]
+    noise_thr, stat_thr, thr = sv["noise_thr"], sv["stat_thr"], sv["thr"]
     conv = new.status in CONVERGED_STATUSES
     kept = bool(conv and np.isfinite(thr) and row["dchi2"] > thr)
     aic = 2.0 * k_eff * s2
@@ -1510,6 +1546,50 @@ def _significance_keep(fm, fr, new, move, sigrec, st, c_old, c_new):
     if conv:
         row.update(_target_record(fm))
     return kept, row
+
+
+#: The reader's sentence of the flag ``anchor_move_dropped_solver`` (:func:`fit_flags`).
+SOLVER_DROP_MESSAGE = "a boundary move was dropped for a solver reason, not on the data"
+#: ``exceeded`` of a solver-dropped move whose refit has no chi^2 of the fitted groups (:func:`_solver_drop_record`).
+SOLVER_DROP_NOT_JUDGED = "not judged: no chi^2"
+
+
+def _solver_drop_record(fm, fr, new, move, sigrec, st, c_old, c_new, thresholds=None):
+    """A move of the anchor target not kept because its refit ``new`` did not end converged (the keep rule judges
+    converged refits only): a RECORD that steers nothing.  The refit's end status, its chi^2 of the fitted groups where
+    it has one, the fall against the fit before the move, the keep threshold as the keep rule computes it for a
+    converged refit (the "significance" rule: its noise and statistical parts with the anchor tension measured at the
+    refit's own accepted center; "any_decrease": 0), and whether the fall exceeded it (``True`` / ``False`` /
+    :data:`SOLVER_DROP_NOT_JUDGED`).  The move stays not kept whatever these values are.  ``thresholds``: the
+    "significance" rule's values already computed for this refit (``thr``, ``noise_thr``, ``stat_thr``; a kept move
+    whose deferred final Jacobian failed, :func:`_complete_deferred`) instead of computing them again."""
+    has = bool(np.isfinite(c_new))
+    ss = (new.record.get("stopping_summary") or {}) if isinstance(getattr(new, "record", None), dict) else {}
+    nz = (new.record.get("noise") or {}) if isinstance(getattr(new, "record", None), dict) else {}
+    out = dict(reason="solver", refit_status=new.status, chi2_data=c_new if has else None, chi2_data_before=c_old,
+               dchi2=float(c_old - c_new) if has else None, refit_noise_chi2=nz.get("chi2"),
+               refit_newton_decrement=ss.get("newton_decrement"), refit_grad_floor=ss.get("grad_floor"),
+               note="record only: the move is not kept because its refit did not end converged; the keep rule and "
+                    "its threshold are unchanged")
+    if sigrec is None:
+        out.update(threshold=0.0, threshold_rule="any_decrease: any fall of chi2['data']")
+    else:
+        sv = thresholds
+        if sv is None:
+            ta = _anchor_tension(fm, new, st)[0] if has else None
+            sv = _significance_threshold(fr, move, sigrec, st, c_old, ta)
+        out.update(threshold=sv["thr"] if np.isfinite(sv["thr"]) else None,
+                   noise_threshold=sv["noise_thr"] if np.isfinite(sv["noise_thr"]) else None,
+                   stat_threshold=sv["stat_thr"] if np.isfinite(sv["stat_thr"]) else None,
+                   threshold_rule="significance: the keep rule's threshold with the anchor tension at the refit's "
+                                  "accepted center, as for a converged refit")
+    if not has:
+        out["exceeded"] = SOLVER_DROP_NOT_JUDGED
+    elif out["threshold"] is None:
+        out["exceeded"] = "not judged: no threshold"
+    else:
+        out["exceeded"] = bool(out["dchi2"] > out["threshold"])
+    return out
 
 
 def _anchor_dof_and_note(fr, steps, sigrec):
@@ -1559,7 +1639,14 @@ def _complete_deferred(fm, chain, steps, stop, after=()):
         # the default computes this Jacobian with the refit: a failure there makes the move not kept
         drec["backtracked"].append(dict(step=k, status=fr.status))
         del steps[k + 1:]
-        steps[k] = dict(steps[k], status=fr.status, kept=False)
+        # a move dropped for a solver reason (a record that steers nothing; fit_flags): the record the default makes
+        # for this refit, whose final Jacobian fails with the refit (the keep rule's values are those of the row)
+        row = steps[k]
+        thr = (None if "threshold" not in row else
+               dict(thr=row["threshold"], noise_thr=row["noise_threshold"], stat_thr=row["stat_threshold"]))
+        drop = _solver_drop_record(fm, None, fr, row.get("move") or {}, None if thr is None else {}, None,
+                                   float(steps[k - 1]["chi2_data"]), float(row["chi2_data"]), thresholds=thr)
+        steps[k] = dict(row, status=fr.status, kept=False, solver_drop=drop)
         stop = f"move {k} not kept: refit {fr.status}"
         chain.pop()
         fm.set_anchor_target(chain[-1][3] if chain[-1][3] is not None else target)

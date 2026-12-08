@@ -2246,7 +2246,9 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     res = recon.run(sl, ms.time, mode="slice", label=label or f"{data['meta'].get('discharge')}@{t * 1e3:.0f}")
     R = res.record
     rec.update(free=list(res.free), theta=res.theta, sigma=res.sigma, params=res.params, covariance=res.covariance,
-               chi2=res.chi2, fit_record=R, q_axis=R.get("q_axis"))
+               chi2=res.chi2, fit_record=R, q_axis=R.get("q_axis"),
+               # a boundary move dropped for a solver reason, not on the data (the fit's flag; a record only)
+               anchor_move_dropped_solver=(R.get("flags") or {}).get("anchor_move_dropped_solver"))
     rec["mse_sigma_rescore"] = _mse_sigma_rescore(data, t, tree, R, efit_er)
     gfile = fit_mesh_gfile = export_gfile = None
     snap = res.equilibrium()
