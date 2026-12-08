@@ -106,9 +106,8 @@ class MachineModel:
 
     def __init__(self, gs, F0, nmodes=40, J_max=40.0e6, coil_lim=None, log=print):
         self.gs, self.F0 = gs, F0
-        self.coil_names = sorted(gs.coil_sets, key=lambda n: gs.coil_sets[n]['id'])
-        ids = [gs.coil_sets[n]['id'] for n in self.coil_names]
-        self.nc, self.ns = len(ids), nmodes
+        self.coil_names = list(gs.coil_sets)             # in TokaMaker order (coil set id 0, 1, ...)
+        self.nc, self.ns = len(self.coil_names), nmodes
         self.unit_names = self.coil_names + [f'mode{k}' for k in range(nmodes)]
         area = cell_geometry(gs.r[:, :2], gs.lc)[0]
         self.nturns = np.array([gs.coil_sets[n]['net_turns'] for n in self.coil_names])
@@ -120,11 +119,10 @@ class MachineModel:
         gs.solve(vacuum=True)
         log(f'computing {nmodes} structure modes and the flux of each of {self.nc} coils ...')
         self.wall = w = WallModeCircuit(gs, nmodes)
-        Lcc = np.array(gs.Lcoils)[np.ix_(ids, ids)]
-        M = w.M_coil[:, ids]
-        self.L = np.block([[0.5 * (Lcc + Lcc.T), M.T], [M, np.diag(w.L)]])
+        Lcc = np.array(gs.Lcoils)[:self.nc, :self.nc]
+        self.L = np.block([[0.5 * (Lcc + Lcc.T), w.M_coil.T], [w.M_coil, np.diag(w.L)]])
         self.R = np.concatenate([np.zeros(self.nc), w.R])
-        self.psi_u = np.vstack([w.coil_psi[ids], w.psi])
+        self.psi_u = np.vstack([w.coil_psi, w.psi])
         self.coil_area = np.array([area[c].sum() for c in self.coil_cells])
         I_max = J_max * self.coil_area / self.nturns
         self.coil_lim = np.column_stack([-I_max, I_max])

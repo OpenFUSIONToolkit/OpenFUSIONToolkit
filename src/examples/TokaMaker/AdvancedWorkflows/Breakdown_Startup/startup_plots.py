@@ -276,11 +276,11 @@ def _lcfs_poly(g, psi, psi_lcfs, center):
     return max(enclosing or pieces, key=len) if pieces else None
 
 
-def lcfs_distance(g, psi, psi_lcfs, pts, center=None):
+def lcfs_distance(g, psi, psi_lcfs, pts):
     """Distance [m] from each point in pts to the last closed flux surface psi = psi_lcfs: the nearest
     point over every contour piece inside the limiter (a limited boundary can be cut into several
     pieces by the wall, none of which need enclose the axis). Returns inf for every point if the
-    contour is empty. center is not used; it is kept for existing callers."""
+    contour is empty."""
     pieces = _lcfs_pieces(g, psi, psi_lcfs)
     if not pieces:
         return np.full(len(pts), np.inf)

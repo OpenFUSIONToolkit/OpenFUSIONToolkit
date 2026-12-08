@@ -580,7 +580,6 @@ class GSRamp:
         if (abs(stage1.t[-1] - self.t[0]) > 1e-9
                 or abs(stage1.s * stage1.x[-1, stage1.ip] - self.Ip[0]) > 0.02 * self.Ip[0]):
             raise ValueError('stage 1 must end where the ramp starts (same time and I_p)')
-        self.coil_ids = [machine.gs.coil_sets[n]['id'] for n in machine.coil_names]   # TokaMaker coil index
         gs, pu, om = machine.gs, machine.psi_u, circuit.output_matrix
         # boundary targets: explicit points per slice, else create_isoflux from the shape keyframes
         explicit = rp.get('targets') or {}
@@ -709,7 +708,7 @@ class GSRamp:
             new = psi - m.psi_u.T @ Itm
             if self.psi_p[k] is not None:
                 dpsi.append(np.abs(new - self.psi_p[k]).max() / max(np.abs(new).max(), 1e-12))
-            new_Phi = np.concatenate([gs.get_coil_Lmat()[-1, self.coil_ids] * float(st['Ip']), m.wall.linkage(new)])
+            new_Phi = np.concatenate([gs.get_coil_Lmat()[-1, :m.nc] * float(st['Ip']), m.wall.linkage(new)])
             if first or self.psi_p[k] is None:
                 self.psi_p[k], self.Phi_p[k] = new, new_Phi
             else:                                        # under-relax the plasma flux and its linkage
