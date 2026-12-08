@@ -21,8 +21,8 @@ of the plasma current (:data:`.fit_inputs.GFILE_COCOS_BY_IP_SIGN`).
 '''
 #: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).  11: keys renamed to TokaMaker's
 #: own argument names (fe_order -> order, export_fe_order -> export_order, profile_points -> npsi, output_grid ->
-#: nr and nz); no value changed.
-KINETIC_DEFAULTS_VERSION = 11
+#: nr and nz); no value changed.  12: order 2 -> 3 (the validated recipe).
+KINETIC_DEFAULTS_VERSION = 12
 
 _VALIDATION = "set on the DIII-D validation suite"
 
@@ -115,8 +115,10 @@ KINETIC_DEFAULTS = {
                                                         "and docs"),
     "r0_rule": dict(value="RCENTR of the EFIT run's g-file at the slice", source="the g-file's own reference "
                                                                                 "radius"),
-    "order": dict(value=2, source="finite-element order of the fit's equilibrium solves (TokaMaker setup_model "
-                                  "order; 2, 3 or 4, kinetic.forward.FE_ORDERS); 2 is the forward model's default"),
+    "order": dict(value=3, source="finite-element order of the fit's equilibrium solves (TokaMaker setup_model "
+                                  "order; 2, 3 or 4, kinetic.forward.FE_ORDERS): order 3 is the validated recipe, "
+                                  "order-3 fits on the example's fine fit mesh followed by the export solve at order "
+                                  "3 (export_order); the lower-level forward model's own default stays 2"),
     "npsi": dict(value=None, source="number of psi_N points of every flux-function grid of the fit, not only the "
                                     "flux-surface-average surfaces: None, each grid its own value (solver knots 129, "
                                     "input profiles profile_grid_points, physics grid 201, flux-surface averages "

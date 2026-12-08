@@ -455,10 +455,10 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     xj, jj, pg = sl.initial_profiles
     assert xj.shape == jj.shape == pg.shape == (129,) and np.all(np.isfinite(pg)) and pg[0] > pg[-1]
     assert sl.kinetics.coordinate == "psi_n" and np.all(np.asarray(sl.sources.p_fast) >= 0.0)
-    assert fit.inputs["reconstruction"].forward_settings.order == 2
+    assert fit.inputs["reconstruction"].forward_settings.order == 3
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 11
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 12
     tc = rec["kinetics"]["ida_lite"]["time_choice"]                    # the nearest stored IDA-lite time, recorded
     assert tc["stored_time_s"] == 2.5 and tc["offset_s"] == pytest.approx(-0.01) and tc["tie"] is False
     assert "a tie (distances equal within 1e-09 s) to the earlier time" in tc["rule"] and tc["max_offset_s"] == 0.03
@@ -719,7 +719,7 @@ def test_profile_resample_setting(tmp_path, device):
 
 
 def test_order_through_the_one_call_fit(tmp_path, device):
-    '''order (default 2) reaches the forward model's settings and the record; 3 is taken on the same mesh; an
+    '''order (default 3) reaches the forward model's settings and the record; 2 is taken on the same mesh; an
     order outside kinetic.forward.FE_ORDERS is refused before anything is read.'''
     path = fetch(tmp_path, device)[0]
     ins = inputs(tmp_path)
@@ -727,7 +727,11 @@ def test_order_through_the_one_call_fit(tmp_path, device):
     assert fit.inputs["reconstruction"].forward_settings.order == 3
     assert fit.record["settings_in"]["forward"]["order"] == 3 and fit.record["front_end"]["values"]["order"] == 3
     d = d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
-    assert d.record["front_end"]["values"]["order"] == 2 and "order" not in d.record["settings_in"]["forward"]
+    assert d3d.KINETIC_DEFAULTS["order"]["value"] == 3 and d.inputs["reconstruction"].forward_settings.order == 3
+    assert d.record["front_end"]["values"]["order"] == 3 and d.record["settings_in"]["forward"]["order"] == 3
+    two = d3d.fit_kinetic_slice(path, T, setup_only=True, order=2, **ins)
+    assert two.inputs["reconstruction"].forward_settings.order == 2 and two.record["front_end"]["values"]["order"] == 2
+    assert "order" not in two.record["settings_in"]["forward"]     # the forward model's own default: not recorded
     for bad in (1, 5, 2.5, "3"):
         with pytest.raises(d3d.KineticOverrideRefused, match="order must be one of"):
             d3d.fit_kinetic_slice(path, T, setup_only=True, order=bad, **ins)
@@ -1268,7 +1272,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 11
+    assert d3d.KINETIC_DEFAULTS_VERSION == 12
 
 
 @pytest.mark.parametrize("route", ["ida_lite", "profile_fits"])
@@ -1569,7 +1573,7 @@ def test_export_on_makes_the_export_the_written_equilibrium(tmp_path, device, fa
     '''A converged export: fit.geqdsk is the export solve's file (gfile = export_gfile), the fit's own solution is
     fit_mesh.geqdsk (fit_mesh_gfile) with the record of the fit-mesh file as before, the hand-off is written; the
     record names each file's mesh and order and holds the differences; the export runs at export_order (3 by
-    default, independent of order); everything else of the record is the record with the export off.'''
+    default, independent of order, whose default is also 3); everything else of the record is the record with the export off.'''
     path = fetch(tmp_path, device)[0]
     ins = inputs(tmp_path)
     ins["export_mesh"] = mesh_file(tmp_path / "export_mesh.h5")
@@ -1588,7 +1592,7 @@ def test_export_on_makes_the_export_the_written_equilibrium(tmp_path, device, fa
     assert x["on"] and x["status"] == "converged" and x["gfile_written"] and x["order"] == 3
     assert x["mesh"]["sha256"] == d3d.kinetic_fit._sha256(ins["export_mesh"])
     assert x["files"]["fit.geqdsk"]["solve"] == "export" and x["files"]["fit.geqdsk"]["order"] == 3
-    assert x["files"][d3d.FIT_MESH_GFILE] == dict(solve="fit", mesh_sha256=fit.record["mesh"]["sha256"], order=2)
+    assert x["files"][d3d.FIT_MESH_GFILE] == dict(solve="fit", mesh_sha256=fit.record["mesh"]["sha256"], order=3)
     assert x["export_minus_fit"]["Ip"] == 1.0 and x["solve"]["iterations"] == 3
     assert x["state"]["file"] == d3d.EXPORT_STATE_FILE and "data_chi2" in x
     assert fit.record["eqdsk"]["path"] == str(out / d3d.FIT_MESH_GFILE)

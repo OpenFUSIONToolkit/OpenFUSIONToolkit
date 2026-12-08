@@ -698,7 +698,7 @@ EFIT run (`EFIT02`), the time-window and flux-storage rules, the Ip and E-coil u
 coil-turn conversion, `max_dropped` of the MSE step, the IDA-lite time offset (30 ms) and fit grid (201 points) with its resample (`profile_resample`, PCHIP), the
 Z_eff rule and its 21 thresholds, carbon as the impurity, the T_i coverage limit (psi_N 0.5), the beam window (100
 ms), off-power (1e4 W) and on-fraction (0.05), the beam model's settings (`n_beamlets=128`, `smoothing_width=0.05`,
-...), the vertical stability coil pair, the reference radius rule, the FE order (`order`, 2), the profile
+...), the vertical stability coil pair, the reference radius rule, the FE order (`order`, 3), the profile
 point count (`npsi`, None: each grid its own value), the file's own points in the grids
 (`file_points_in_grids`, True), the grid of the written g-file (`nr`, `nz`, 257 x 257) and its edge
 (`output_lcfs_pad`, 1e-4; `output_truncate_eq`, True), the FE order of the export
@@ -803,7 +803,7 @@ uniform grids alone (the earlier grids, bit for bit). At the lower level the kin
 `source_points` (`assemble_kinetic_inputs(..., source_points=...)`) and `CurrentModelSettings
 .source_points_psin_min` (0.9) sets where they enter the physics grid and the knots; inputs without source points
 use the grids of the rules alone.
-`order` (2, 3 or 4; TokaMaker's `setup_model(order=)`) is the finite-element order of the solve: TokaMaker builds the higher-order
+`order` (2, 3 or 4; default 3; TokaMaker's `setup_model(order=)`) is the finite-element order of the solve: TokaMaker builds the higher-order
 elements on the same triangle mesh, no other input changes, and a solve at order 3 takes about 1.8 times as long.
 `nr` and `nz` (default 257 each; TokaMaker's `save_eqdsk(nr=, nz=)`) are the grid of the written `fit.geqdsk`
 (`fit.record['eqdsk']['grid']`); it changes the file only, not the fit. `output_lcfs_pad` (1e-4) and
