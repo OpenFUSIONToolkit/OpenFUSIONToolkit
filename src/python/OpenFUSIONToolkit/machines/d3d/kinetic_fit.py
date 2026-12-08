@@ -2065,6 +2065,9 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     rec["measurements"].update(meta=ms.meta, slice_meta=ki["slice_tables"].meta,
                                groups={k: dict(n=len(v.labels), n_valid=int(np.sum(v.valid)), meta=v.meta)
                                        for k, v in ms.groups.items()})
+    ftab = ki["slice_tables"].tables.get("flux_loop")
+    if ftab is not None and ftab.meta.get("flux_reference_label"):
+        rec["measurements"]["flux_reference_label"] = ftab.meta["flux_reference_label"]
     rec["mse_er_correction"] = (ki["mse_er_correction"] if not efit_er else
                                 {"route": "EFIT's own (k-file with MSE_USECER = 1)", "source": er_from,
                                  "kfile": ki["slice_tables"].meta["uncertainty_source"]["nodes"]["mse"]})

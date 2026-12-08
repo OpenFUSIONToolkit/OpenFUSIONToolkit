@@ -12,7 +12,7 @@ from typing import Dict, List
 
 import numpy as np
 
-from .device import _flag_bool, _num, _read_namelist, _scalar
+from .device import _flag_bool, _num, _read_namelist, _scalar, normalize_label
 
 TWO_PI = 2.0 * np.pi
 
@@ -209,6 +209,13 @@ def _coil_validity(fwt, good, unfitted_coils):
     return good & ~unfitted, fwt
 
 
+def _label_record(device, part, label):
+    '''How a label is stated in the description it was read from and in the normalized form every match uses
+    (:func:`.device.normalize_label`)'''
+    return {"normalized": label, "as_read": (getattr(device, "label_normalization", None) or {}).get(part, {}).get(
+        label, label), "rule": "blank padding removed (device.normalize_label)"}
+
+
 def kfile_tables(kfile, device, groups=None, *, er_corrected=None, flux_scale=-TWO_PI, flux_reference=None,
                  flux_storage=None, sigma_model="default", unfitted_coils="score", serror=None, time=None,
                  time_window=None, allow_missing_bits=False, efit_constants=None, kersil_reference=None,
@@ -220,7 +227,8 @@ def kfile_tables(kfile, device, groups=None, *, er_corrected=None, flux_scale=-T
     @param groups Groups to build (default: those present; a requested group absent from the file raises)
     @param er_corrected Whether ``TGAMMA`` is E_r-corrected (stated; required when the MSE group is built)
     @param flux_scale Multiplies ``COILS``, ``PSIBIT`` and ``SIREF`` (default ``-2 pi``: IMAS flux-loop sign)
-    @param flux_reference Label of the reference loop; must agree with ``|NSLREF|`` when both are known
+    @param flux_reference Label of the reference loop; must agree with ``|NSLREF|`` when both are known (matched
+    after :func:`.device.normalize_label`, as the description's labels are)
     @param flux_storage ``"relative"`` / ``"absolute"``: the caller's statement for a slice one file cannot decide
     @param sigma_model ``"default"`` (EFIT's stored sigma when ``stored_sigma`` is given, else ``"efit_kersil"`` with
     the ``"source"`` reading, which is what EFIT's code does), ``"efit_stored"``, ``"efit_kersil"``
@@ -300,7 +308,8 @@ def kfile_tables(kfile, device, groups=None, *, er_corrected=None, flux_scale=-T
                       meta={"source": "efit_kfile", "SERROR": serror, "SERROR_source": serror_src, "VBIT": vbit,
                             "VBIT_source": vbit_src, "sigma_model": sigma_model, "sigma_model_id": model_id,
                             "sigma_model_requested": requested_model, "sigma_model_selection": selection,
-                            "IMAGSIGMA": imag, "device_source": dict(device.source)})
+                            "IMAGSIGMA": imag, "device_source": dict(device.source),
+                            "device_label_normalization": dict(getattr(device, "label_normalization", None) or {})})
     btor, rcentr = _scalar(nl, "BTOR"), _scalar(nl, "RCENTR")
     out.meta.update(BTOR=btor, RCENTR=rcentr,
                     F0=(float(btor) * float(rcentr) if btor is not None and rcentr is not None else None))
@@ -373,6 +382,7 @@ def kfile_tables(kfile, device, groups=None, *, er_corrected=None, flux_scale=-T
     if "flux_loop" in groups and need("flux_loop", "COILS" in nl):
         labels = device.labels("flux_loop")
         n = len(labels)
+        flux_reference = None if flux_reference is None else normalize_label(flux_reference)
         if flux_reference is not None and flux_reference not in labels:
             raise ValueError(f"flux_reference {flux_reference!r} is not a flux-loop label")
         nsl = _scalar(nl, "NSLREF")
@@ -400,6 +410,8 @@ def kfile_tables(kfile, device, groups=None, *, er_corrected=None, flux_scale=-T
         extra = dict(gauge, flux_scale=flux_scale, bit_source=bsrc, NSLREF=nsl, NSLREF_source=nsl_src if nsl
                      is not None else None, flux_reference=(ref_label if gauge["reference_convention"] == "measured"
                                                              else None))
+        if extra["flux_reference"] is not None:
+            extra["flux_reference_label"] = _label_record(device, "flux_loops", extra["flux_reference"])
         ref = np.zeros(n, dtype=bool)
         if sigma_model == "efit_vbit" and ref_label is not None and gauge["coils_form"] == "relative":
             ref[iref] = True
@@ -642,7 +654,8 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
     @param device :class:`Device` in the arrays' channel order
     @param time_window Full averaging window [s] of the EFIT run (the arrays do not state it)
     @param flux_storage Storage form of ``SILOPT``, stated by the caller: ``"absolute"`` (offset 0) or
-    ``"relative"`` (to the measured reference flux ``PSIREF`` of loop ``flux_reference``)
+    ``"relative"`` (to the measured reference flux ``PSIREF`` of loop ``flux_reference``; matched after
+    :func:`.device.normalize_label`, as the description's labels are)
     @param flux_scale Multiplies ``SILOPT``, ``SIGSIL`` and ``PSIREF`` [Wb/rad] (default ``-2 pi``)
     @param er_corrected Whether ``TANGAM`` is E_r-corrected (stated; required for the MSE group)
     @param unfitted_coils As in :func:`kfile_tables`; every F-coil's role is ``"fitted"`` (weight > 0) or ``"free"``
@@ -683,6 +696,7 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
     ``meta["not_stored"]``.
     '''
     A = {str(k).upper(): np.asarray(v, dtype=float) for k, v in arrays.items()}
+    flux_reference = None if flux_reference is None else normalize_label(flux_reference)
     if "MTIME" not in A:
         raise ValueError("the EFIT arrays have no MTIME: the time of the slice is not stated")
     if flux_storage not in ("relative", "absolute"):
@@ -741,7 +755,8 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
                                                      "not_stored": absent, "sigma_model_id": "efit_stored"})
 
     out = SliceTables(time=float(np.atleast_1d(A["MTIME"])[0]) * 1e-3, time_window=float(time_window), tables={},
-                      meta={"source": "efit_arrays", "device_source": dict(device.source)})
+                      meta={"source": "efit_arrays", "device_source": dict(device.source),
+                            "device_label_normalization": dict(getattr(device, "label_normalization", None) or {})})
     for g in groups:
         if g == "flux_loop":
             labs = device.labels(g)
@@ -749,10 +764,12 @@ def efit_array_tables(arrays, device, *, time_window, flux_storage, flux_referen
                       {"r": list(device.flux_loops["r"]), "z": list(device.flux_loops["z"])}, scale=flux_scale)
             if flux_storage == "relative":
                 if flux_reference not in labs:
-                    raise ValueError("flux_storage='relative' needs flux_reference, a flux-loop label")
+                    raise ValueError(f"flux_storage='relative' needs flux_reference, a flux-loop label: "
+                                     f"{flux_reference!r} is not a flux-loop label (labels {labs})")
                 psiref = get("PSIREF", 1)[0]
                 t.meta.update(coils_form="relative", coils_form_rule="caller", reference_convention="measured",
-                              absolute_offset=float(flux_scale) * float(psiref), flux_reference=flux_reference)
+                              absolute_offset=float(flux_scale) * float(psiref), flux_reference=flux_reference,
+                              flux_reference_label=_label_record(device, "flux_loops", flux_reference))
                 if flux_offset == "fitted":
                     iref = labs.index(flux_reference)
                     t.meta.update(flux_offset="fitted", flux_offset_reference=flux_reference,

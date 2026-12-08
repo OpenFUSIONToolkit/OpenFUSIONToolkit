@@ -437,6 +437,10 @@ fit wanted, and pass them to the fit.
   order of that EFIT's arrays: your EFIT `mhdin.dat` (`device='mhdin.dat'`), or the public OMAS description of the
   period (`d3d.device_from_omas('<omas>/machine_mappings/support_files/d3d/<period>/mhdin_ods.json')`, passed as
   `device=`; it states no probe averaging count, so give `probe_n_avg=` there or when the measurement set is built).
+  Channel labels are normalized once, when a description is read (`d3d.normalize_label`: blank padding removed, as
+  an `mhdin.dat` writes its names as fixed-width quoted text); a label you name (`flux_reference`) is matched in the
+  same form, and `device.label_normalization` and the tables' `meta['device_label_normalization']` record each
+  label as read and as used (`fit.record['measurements']['flux_reference_label']` for the reference loop).
 - Locally: OpenFUSIONToolkit with `h5py` (already a dependency). Fetching and the discharge file use only `numpy` and
   `h5py` and work without the compiled library; building the tables uses the solver's readers.
 
@@ -1063,6 +1067,7 @@ between the Thomson points and the fitted profiles.
 | `beam ...: the power by tag ... and by node path ... differ` | the two power nodes of a beam disagree: check which is right before fitting |
 | `beam ...: injects ... but none of its unit groups ... holds power within ...` | the beam description has no power for that source in the window (`d3d.BeamSplitOutsideWindow`): check the description's time base against the discharge's; power from outside the window is not used |
 | `EFIT run ...: TAVEM ...: fetch the magnetics item again ...` | the discharge file was fetched before `TAVEM` was requested: fetch the `magnetics` item again, or state `time_window` |
+| `flux_reference ... is not a flux-loop label` | the reference loop is not in the machine description (labels and the name you give are compared without blank padding) |
 | `kfile=True: name the uncertainty model with sigma_model=...` | the k-file route has no default model: name one |
 | `holds discharge A, not B` | the file belongs to another discharge: one file per discharge |
 | `... do not match the checksum written with them` | the file was changed after it was written: fetch the node again (`refetch=True`) or restore the file |

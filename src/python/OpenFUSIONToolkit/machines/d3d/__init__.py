@@ -88,7 +88,7 @@ checks its ``F0`` against them, and :func:`to_constraints` maps the constraints 
 frame with the same module.
 '''
 from .checks import thomson_check
-from .device import E_COILS, F_COILS, Device, device_from_mhdin, device_from_omas
+from .device import E_COILS, F_COILS, Device, device_from_mhdin, device_from_omas, normalize_label
 from .equilibrium import gfile_arrays, write_gfile
 from .fetch import (BEAM_FIELDS, BEAM_NAMES, BEAM_TIME_UNIT, OPEN_A_CONNECTION, PROFILE_FIT_NODES,
                     PROFILE_FIT_POINT_FITS, PROFILE_FIT_POINT_PARTS, THOMSON_QUANTITIES,
@@ -128,7 +128,7 @@ from .tables import (E_COIL_ROLE_DEFAULT, E_COIL_ROLES, EFIT_DEFAULTS, FLUX_OFFS
 
 __all__ = [
     # device
-    "F_COILS", "E_COILS", "Device", "device_from_mhdin", "device_from_omas",
+    "F_COILS", "E_COILS", "Device", "device_from_mhdin", "device_from_omas", "normalize_label",
     # fetch
     "fetch_discharge", "Connection", "request_nodes", "Node", "FetchError", "FetchPlan", "compose_fetch",
     "compose_copy", "run_fetch", "run_command", "load_pull", "OPEN_A_CONNECTION", "PROFILE_FIT_NODES", "BEAM_NAMES",

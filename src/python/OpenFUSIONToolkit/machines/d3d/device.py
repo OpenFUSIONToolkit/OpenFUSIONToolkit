@@ -20,6 +20,16 @@ F_COILS = ("F1A", "F2A", "F3A", "F4A", "F5A", "F6A", "F7A", "F8A", "F9A",
            "F1B", "F2B", "F3B", "F4B", "F5B", "F6B", "F7B", "F8B", "F9B")
 #: E-coil group names in the order of ``ECURRT`` (group number ``ECID`` = position + 1); OMAS ``d3d.py``.
 E_COILS = ("ECOILA", "ECOILB", "E567UP", "E567DN", "E89DN", "E89UP")
+#: The parts of a :class:`Device` that hold channel labels.
+LABEL_PARTS = ("flux_loops", "probes", "f_coils", "e_coils")
+
+
+def normalize_label(label):
+    '''A channel label in the one form every match uses: the text without its blank padding (an EFIT machine
+    description writes its names as fixed-width quoted text, ``'PSF1A     '``).  Case and inner text are kept.  The
+    same rule is applied to the labels of a :class:`Device` (when it is built) and to every label a caller names
+    (``flux_reference``), so a padded and an unpadded spelling name the same channel.'''
+    return str(label).strip()
 
 
 @dataclass
@@ -30,6 +40,10 @@ class Device:
     ``AMP2``), ``length`` [m] (EFIT ``SMP2``, signed); ``f_coils``: ``labels``, ``r``, ``z``, ``w``, ``h`` [m],
     ``turns`` (``TURNFC``); ``e_coils``: ``labels`` (one per ``ECURRT`` entry).  ``probe_n_avg``: EFIT's probe
     averaging count ``NSMP2`` when the file states it, else None.  ``source``: file name and SHA-256.
+
+    Labels are normalized here, once, for every way a description is read (:func:`normalize_label`: blank padding
+    removed); ``label_normalization`` records each label this changed, ``{part: {normalized: as read}}`` (empty when
+    none).  Two labels of one part that become the same text are refused.
     '''
     flux_loops: Dict[str, list]
     probes: Dict[str, list]
@@ -37,6 +51,26 @@ class Device:
     e_coils: Dict[str, list]
     probe_n_avg: Optional[int] = None
     source: Dict[str, str] = field(default_factory=dict)
+    label_normalization: Dict[str, Dict[str, str]] = field(default_factory=dict)
+
+    def __post_init__(self):
+        record = {part: dict(v) for part, v in (self.label_normalization or {}).items()}
+        for part in LABEL_PARTS:
+            tab = getattr(self, part)
+            if "labels" not in tab:
+                continue
+            read = [str(x) for x in tab["labels"]]
+            norm = [normalize_label(x) for x in read]
+            changed = {n: r for n, r in zip(norm, read) if n != r}
+            if not changed:
+                continue
+            clash = sorted({n for n in changed if norm.count(n) > read.count(n) and norm.count(n) > 1})
+            if clash:
+                raise ValueError(f"machine description: {part} labels {clash} occur more than once once their "
+                                 "blank padding is removed; the channels cannot be told apart by name")
+            tab["labels"] = norm
+            record.setdefault(part, {}).update(changed)
+        self.label_normalization = record
 
     def labels(self, group):
         '''Channel labels of a group (``flux_loop``, ``bpol_probe``, ``pf_current``)'''
@@ -200,7 +234,7 @@ def device_from_omas(path, probe_n_avg=None, f_coil_names=F_COILS, e_coil_names=
         loops, probes = mag["flux_loop"], mag["b_field_pol_probe"]
     except (KeyError, TypeError) as e:
         raise ValueError(f"{os.path.basename(str(path))}: not an OMAS machine description (missing {e})") from None
-    coils = {str(c["name"]).strip(): c for c in pf}
+    coils = {normalize_label(c["name"]): c for c in pf}
     missing = [n for n in tuple(f_coil_names) + tuple(e_coil_names) if n not in coils]
     if missing:
         raise ValueError(f"{os.path.basename(str(path))}: coils {missing} not in pf_active")
@@ -219,8 +253,8 @@ def device_from_omas(path, probe_n_avg=None, f_coil_names=F_COILS, e_coil_names=
         else:
             raise ValueError(f"coil {name}: no rectangle or outline geometry")
         fc.append((r, z, w, h, float(sum(abs(float(e.get("turns_with_sign", 1.0))) for e in els))))
-    loop = [(str(f["identifier"]).strip(), float(f["position"][0]["r"]), float(f["position"][0]["z"])) for f in loops]
-    prb = [(str(p["identifier"]).strip(), float(p["position"]["r"]), float(p["position"]["z"]),
+    loop = [(str(f["identifier"]), float(f["position"][0]["r"]), float(f["position"][0]["z"])) for f in loops]
+    prb = [(str(p["identifier"]), float(p["position"]["r"]), float(p["position"]["z"]),
             float(-np.degrees(p["poloidal_angle"])), float(p.get("length", np.nan))) for p in probes]
     if any(not np.isfinite(p[4]) for p in prb):
         raise ValueError("probe without a length in the OMAS description")

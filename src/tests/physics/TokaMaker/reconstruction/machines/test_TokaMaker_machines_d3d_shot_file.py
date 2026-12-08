@@ -883,3 +883,45 @@ def test_interrupted_write_leaves_the_file_as_it_was(tmp_path, monkeypatch):
     data = d3d.read_shot_file(path)
     assert "mse" not in data["efit"][TREE] and data["efit"][TREE]["measurements"]["SILOPT"]["request"] == "000"
     assert not [f for f in os.listdir(tmp_path) if ".writing-" in f]
+
+
+# ------------------------------------------------------------------------------------------------ older-file gaps
+def test_padded_labels_are_normalized_once_and_recorded(tmp_path):
+    '''A machine description that writes its names as fixed-width quoted text: the labels are normalized once, when
+    the description is read (blank padding removed), for the description file stored in a discharge file too; the
+    default reference loop name and a padded spelling of it both match; the record states both forms.  Two labels
+    that become one name are refused.'''
+    padded = (["PSF1A    ", "LOOPB ", "LOOPC"],) + tuple(base.LOOPS[1:])
+    probes = (["PRB1  ", "PRB2"],) + tuple(base.PROBES[1:])
+    mhdin, plain = tmp_path / "padded.dat", tmp_path / "plain.dat"
+    mhdin.write_text(mhdin_text(padded, probes, base.TURNS, base.ECID))
+    plain.write_text(mhdin_text(base.LOOPS, base.PROBES, base.TURNS, base.ECID))
+    dev = d3d.device_from_mhdin(str(mhdin))
+    assert dev.labels("flux_loop") == ["PSF1A", "LOOPB", "LOOPC"] and dev.labels("bpol_probe") == ["PRB1", "PRB2"]
+    assert dev.label_normalization == {"flux_loops": {"PSF1A": "PSF1A    ", "LOOPB": "LOOPB "},
+                                       "probes": {"PRB1": "PRB1  "}}
+    assert d3d.device_from_mhdin(str(plain)).label_normalization == {}
+    assert d3d.normalize_label(" PSF1A   ") == "PSF1A"
+    files = {}
+    for name, src in (("padded", mhdin), ("plain", plain)):
+        files[name] = str(tmp_path / f"{name}.h5")
+        d3d.fetch_discharge(5, files[name], conn(tmp_path), efit_tree=TREE, device=str(src), execute=host())
+    assert d3d.load_device(files["padded"]).labels("flux_loop") == ["PSF1A", "LOOPB", "LOOPC"]
+    ref = d3d.slice_tables(files["plain"], 2.5, **ARR)
+    for stated in ("PSF1A", "PSF1A    ", " PSF1A"):
+        st = d3d.slice_tables(files["padded"], 2.5, **dict(ARR, flux_reference=stated))
+        _same_tables(st, ref)
+        fl = st.tables["flux_loop"].meta
+        assert fl["flux_reference"] == "PSF1A"
+        assert fl["flux_reference_label"]["normalized"] == "PSF1A"
+        assert fl["flux_reference_label"]["as_read"] == "PSF1A    "
+        assert st.meta["device_label_normalization"]["flux_loops"]["PSF1A"] == "PSF1A    "
+    assert ref.tables["flux_loop"].meta["flux_reference_label"]["as_read"] == "PSF1A"
+    with pytest.raises(ValueError, match="'NOPE' is not a flux-loop label"):
+        d3d.slice_tables(files["padded"], 2.5, **dict(ARR, flux_reference="NOPE  "))
+    clash = tmp_path / "clash.dat"
+    clash.write_text(mhdin_text((["PSF1A ", "PSF1A", "LOOPC"],) + tuple(base.LOOPS[1:]), base.PROBES, base.TURNS,
+                                base.ECID))
+    with pytest.raises(ValueError, match=r"flux_loops labels \['PSF1A'\] occur more than once"):
+        d3d.device_from_mhdin(str(clash))
+
