@@ -75,7 +75,7 @@ def _figure(fig, ax, panels, layout):
         return fig, ax
     import matplotlib.pyplot as plt
     if fig is None:
-        fig = plt.figure(figsize=layout[1])
+        fig = plt.figure(figsize=layout[1], constrained_layout=True)
     mosaic = fig.subplot_mosaic(layout[0])
     return fig, {k: mosaic[k] for k in panels}
 
@@ -133,6 +133,7 @@ def plot_gfile_summary(gfile, label='g-file', compare=None, compare_label='compa
     '''
     g = _gfile(gfile)
     rec = _record(record)
+    new_axes = ax is None
     fig, ax = _figure(fig, ax, GFILE_PANELS,
                       ([["psi", "q"], ["psi", "pres"], ["psi", "pprime"], ["psi", "ffprim"]], (11, 9)))
     curves = [(g, label, '-', WONG_COLORS[1])]
@@ -172,6 +173,9 @@ def plot_gfile_summary(gfile, label='g-file', compare=None, compare_label='compa
     ax['pprime'].set_ylabel("P' [Pa/(Wb/rad)]")
     ax['ffprim'].set_ylabel(r"FF' [T$^2$ m$^2$/(Wb/rad)]")
     ax['ffprim'].set_xlabel(r'$\hat{\psi}$')
+    if new_axes:     # one psi_N axis, labeled on the lowest panel
+        for k in ('q', 'pres', 'pprime'):
+            ax[k].tick_params(labelbottom=False)
     ax['q'].legend(fontsize='small')
     for k in GFILE_PANELS[1:]:
         ax[k].grid(True, ls=':')
@@ -310,9 +314,11 @@ def plot_fit_summary(record, fig=None, ax=None, filename=None):
     if total.get('n'):
         ax['chi2'].axhline(total['chi2_per_n'], ls='--', color=WONG_COLORS[0],
                            label=f"total (n={total['n']})")
-        ax['chi2'].legend(loc='upper right', fontsize='small')
+        ax['chi2'].legend(loc='best', fontsize='small')
+    ax['chi2'].margins(y=0.15)
     ax['chi2'].set_ylabel(r'$\chi^2$ / channel')
-    ax['chi2'].tick_params(axis='x', rotation=45)
+    ax['chi2'].set_xticks(np.arange(len(names)))
+    ax['chi2'].set_xticklabels(names, rotation=45, ha='right', rotation_mode='anchor')
     ax['chi2'].grid(True, ls=':', axis='y')
     _save(fig, filename)
     return fig, ax
