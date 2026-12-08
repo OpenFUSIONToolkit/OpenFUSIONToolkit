@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', 'python')))
-from OpenFUSIONToolkit.TokaMaker.reconstruction import Ip_con, Press_con, reconstruction
+from OpenFUSIONToolkit.TokaMaker.reconstruction import Ip_con, Press_con, reconstruction, saddle_con
 
 
 @pytest.fixture
@@ -78,3 +78,43 @@ def test_reconstruction_rejects_nonpositive_file_value(recon, constraint_type, l
         stream.write('1\n\n{0}\n{1}{2} 1.0\n\n'.format(constraint_type, location, value))
     with pytest.raises(ValueError, match='must be positive'):
         recon.read_fit_in()
+
+
+def test_reconstruction_add_saddle_round_trip(recon):
+    '''`add_saddle` must build a saddle_con and round-trip through the constraint file.
+
+    Regression test: `add_saddle` passed `p1`/`p2` to `saddle_con`, whose signature is
+    `pt1`/`pt2`, so every call raised TypeError and the method could never have been used.
+    '''
+    recon.add_saddle([1.24, 0.168], [1.24, -0.168], 0.6981317, 0.05, 0.001)
+    assert len(recon._saddles) == 1
+    recon.write_fit_in()
+    recon.read_fit_in()
+    assert len(recon._saddles) == 1
+    restored = recon._saddles[0]
+    assert restored.pt1 == pytest.approx([1.24, 0.168])
+    assert restored.pt2 == pytest.approx([1.24, -0.168])
+    assert restored.width == pytest.approx(0.6981317)
+    assert restored.val == pytest.approx(0.05)
+    assert restored.err == pytest.approx(0.001)
+
+
+def test_reconstruction_add_methods_construct_their_constraints(recon):
+    '''Every `add_*`/`set_*` helper must actually construct its constraint object.
+
+    A keyword mismatch between a helper and its constraint class is invisible until the
+    helper is called, which is how the `add_saddle` defect survived: each of these is a
+    single call that fails loudly if the two ever drift apart again.
+    '''
+    recon.add_flux_loop([1.5, 0.0], 0.1, 0.01)
+    recon.add_Mirnov([1.5, 0.0], [1.0, 0.0, 0.0], 0.2, 0.02)
+    recon.add_saddle([1.5, 0.1], [1.5, -0.1], 0.7, 0.3, 0.03)
+    recon.add_pressure([1.5, 0.0], 1000.0, 10.0)
+    recon.set_Ip(1.0E5, 1.0E3)
+    recon.set_DFlux(0.5, 0.05)
+    assert len(recon._flux_loops) == 1
+    assert len(recon._mirnovs) == 1
+    assert len(recon._saddles) == 1
+    assert len(recon._pressure_cons) == 1
+    assert recon._Ip_con is not None
+    assert recon._Dflux_con is not None
