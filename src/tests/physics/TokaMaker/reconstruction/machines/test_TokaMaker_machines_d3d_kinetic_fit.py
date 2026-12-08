@@ -458,7 +458,7 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     assert fit.inputs["reconstruction"].forward_settings.fe_order == 2
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 8
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 9
     tc = rec["kinetics"]["ida_lite"]["time_choice"]                    # the nearest stored IDA-lite time, recorded
     assert tc["stored_time_s"] == 2.5 and tc["offset_s"] == pytest.approx(-0.01) and tc["tie"] is False
     assert "a tie (distances equal within 1e-09 s) to the earlier time" in tc["rule"] and tc["max_offset_s"] == 0.03
@@ -1264,7 +1264,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 8
+    assert d3d.KINETIC_DEFAULTS_VERSION == 9
 
 
 @pytest.mark.parametrize("route", ["ida_lite", "profile_fits"])
