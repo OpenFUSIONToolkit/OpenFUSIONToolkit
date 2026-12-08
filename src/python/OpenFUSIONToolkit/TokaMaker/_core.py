@@ -1984,14 +1984,15 @@ class TokaMaker():
                     if colorbar is not None:
                         cax = colorbar.ax
                     colorbar = fig.colorbar(clf,ax=ax,cax=cax,label=coil_clabel)
-        else:
+        elif coil_color is not None:
             for _, coil_reg in self._coil_dict.items():
                 mask_tmp = (self.reg == coil_reg['reg_id'])
                 ax.tricontourf(r_plot, z_plot, self.lc[mask_tmp,:], mask_vals, colors=coil_color, alpha=1)
         # Shade conductors
-        for _, cond_reg in self._cond_dict.items():
-            mask_tmp = (self.reg == cond_reg['reg_id'])
-            ax.tricontourf(r_plot, z_plot, self.lc[mask_tmp,:], mask_vals, colors=cond_color, alpha=1)
+        if cond_color is not None:
+            for _, cond_reg in self._cond_dict.items():
+                mask_tmp = (self.reg == cond_reg['reg_id'])
+                ax.tricontourf(r_plot, z_plot, self.lc[mask_tmp,:], mask_vals, colors=cond_color, alpha=1)
         # Show limiter
         if limiter_color and (self.lim_contour is not None):
             for lim_contour in self.lim_contours:
