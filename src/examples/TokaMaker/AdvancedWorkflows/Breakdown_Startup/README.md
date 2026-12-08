@@ -25,7 +25,7 @@ Both notebooks use the same machine model, circuit model, breakdown checks and f
   - Figures: machine, traces, breakdown maps, snapshots, the whole pulse and the start-up animation.
   - `STYLE` and `COLORS`, the shared figure style.
 - **startup_plasma.py**
-  A simplified 0D plasma initiation (burn-through) model after the published equations of the DYON model (Kim, PhD thesis 2013; Kim et al., Nucl. Fusion 60 (2020) 126049, 62 (2022) 126012, 66 (2026) 036043). The notebooks do not use it yet.
+  A simplified 0D plasma initiation (burn-through) model after published equations (Kim, PhD thesis 2013; Kim et al., Nucl. Fusion 60 (2020) 126049, 62 (2022) 126012, 66 (2026) 036043). The notebooks do not use it yet.
   - `AtomicSpecies`: ADAS ionization, recombination, charge-exchange and radiation rates per charge state.
   - `PlasmaModel`: energy and particle balance of electrons, ions and every impurity charge state, with neutral screening, transport, the plasma resistance and inductance.
   - `PlasmaCircuit`: the plasma current and the passive-structure currents driven by given coil currents.

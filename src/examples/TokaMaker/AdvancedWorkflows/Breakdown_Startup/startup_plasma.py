@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 """Plasma initiation (burn-through) model for the Breakdown_Startup machine and circuit models: a
-simplified 0D model after the published DYON equations, H.-T. Kim, PhD thesis, Imperial College London
+simplified 0D model after the published equations of H.-T. Kim, PhD thesis, Imperial College London
 (2013) ("thesis"); Kim et al., Nucl. Fusion 60 126049 (2020) ("K20"), 62 126012 (2022) ("K22"), and
 66 036043 (2026) ("ITPA26").
 
