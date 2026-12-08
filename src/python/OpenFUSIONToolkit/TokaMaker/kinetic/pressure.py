@@ -45,10 +45,9 @@ no pressure or beta constraint.  Any pressure-like constraint must compare in th
 
 Delivery: :func:`save_full_pressure_eqdsk` writes a g-file whose ``PRES`` is the full
 pressure (TokaMaker's ``lcfs_pressure``; ``PPRIME`` unchanged, so ``PRES`` still
-differentiates to it).  The file ends at the solver's separatrix: :data:`GFILE_TRUNCATE_EQ` (False) and
+differentiates to it).  The file ends just inside the solver's separatrix: :data:`GFILE_TRUNCATE_EQ` (True) and
 :data:`GFILE_LCFS_PAD` (1e-4) are passed to TokaMaker's ``save_eqdsk`` (``truncate_eq``, ``lcfs_pad``), so the file's
-``SIBRY`` is the solver's separatrix flux, its profiles run to psi_N = 1, and its boundary is the separatrix
-(:func:`gfile_edge_record`).
+``SIBRY``, its profile grid and its boundary are the solver's surface psi_N = 1 - 1e-4 (:func:`gfile_edge_record`).
 
 @authors Daniel Burgess
 @date November 2026
@@ -57,14 +56,17 @@ differentiates to it).  The file ends at the solver's separatrix: :data:`GFILE_T
 
 import numpy as np
 
-#: ``lcfs_pad`` of the kinetic g-files (TokaMaker ``save_eqdsk``): with ``truncate_eq=False`` the file runs to the
-#: separatrix (``SIBRY`` = the solver's separatrix flux; ``FPOL``, ``PRES``, ``FFPRIM``, ``PPRIME`` on the full psi_N
-#: grid [0, 1]); the pad is only where the surfaces are traced: ``QPSI`` at psi_N > 1 - pad is q at 1 - pad, and the
-#: boundary is the surface 1 - pad moved along rays from the O-point onto the separatrix.  TokaMaker's own defaults
-#: (``lcfs_pad=0.01``, ``truncate_eq=True``) end the file at the surface psi_N = 0.99 of the solver.
+#: ``lcfs_pad`` of the kinetic g-files (TokaMaker ``save_eqdsk``): with ``truncate_eq=True`` the file ends at the
+#: solver's surface psi_N = 1 - pad (``SIBRY``, the profile grid of ``FPOL``, ``PRES``, ``FFPRIM``, ``PPRIME``,
+#: ``QPSI`` and the boundary all end there), so every profile point lies inside the plasma.  With
+#: ``truncate_eq=False`` the file runs to the separatrix itself and the pad is only where the surfaces are traced
+#: (``QPSI`` at psi_N > 1 - pad is q at 1 - pad; the boundary is the surface 1 - pad moved along rays from the
+#: O-point onto the separatrix); the last ``FFPRIM`` and ``PPRIME`` are then evaluated on the separatrix flux itself
+#: and can come out as zero.  TokaMaker's own defaults (``lcfs_pad=0.01``, ``truncate_eq=True``) end the file at the
+#: surface psi_N = 0.99 of the solver.
 GFILE_LCFS_PAD = 1e-4
 #: ``truncate_eq`` of the kinetic g-files (see :data:`GFILE_LCFS_PAD`).
-GFILE_TRUNCATE_EQ = False
+GFILE_TRUNCATE_EQ = True
 
 #: ``separatrix_pressure`` values.
 SEPARATRIX_PRESSURE_CHOICES = ("legacy", "offset")
@@ -225,7 +227,7 @@ def save_full_pressure_eqdsk(eq, filename, p_sep, pressure_factor=None, lcfs_pad
     the returned record because the g-file format has no field for it: at a value other than 1 the
     written pressure is that factor times the pressure of the kinetic profiles.  ``lcfs_pad`` and
     ``truncate_eq`` (TokaMaker's ``save_eqdsk``): default :data:`GFILE_LCFS_PAD` and
-    :data:`GFILE_TRUNCATE_EQ`, the file ending at the separatrix; both are in the record."""
+    :data:`GFILE_TRUNCATE_EQ`, the file ending at the solver's surface psi_N = 1 - 1e-4; both are in the record."""
     if "lcfs_pressure" in kwargs:
         raise ValueError("pass the separatrix pressure as p_sep, not lcfs_pressure")
     lcfs_pad, truncate_eq = check_gfile_edge_settings(lcfs_pad, truncate_eq)

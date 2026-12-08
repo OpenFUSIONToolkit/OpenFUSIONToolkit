@@ -1457,8 +1457,8 @@ class kinetic_slice_result():
         @param filename Name of the g-file
         @param convention `'facility'` (default) or `'native'`
         @param kwargs Passed unchanged to `TokaMaker_equilibrium.save_eqdsk` (grid, ...; its defaults apply), except
-        `lcfs_pad` and `truncate_eq`, whose defaults here are `1e-4` and `False` (`kinetic.pressure.GFILE_LCFS_PAD`,
-        `GFILE_TRUNCATE_EQ`): the file ends at the solver's separatrix, not at its psi_N = 0.99 surface (the record's
+        `lcfs_pad` and `truncate_eq`, whose defaults here are `1e-4` and `True` (`kinetic.pressure.GFILE_LCFS_PAD`,
+        `GFILE_TRUNCATE_EQ`): the file ends at the solver's psi_N = 1 - 1e-4 surface, not at its 0.99 surface (the record's
         `edge` states the two values and the file-edge ratio); `lcfs_pressure` and `pressure_factor` are refused (both are the fit's own), and `cocos` with the
         facility convention (it is written from TokaMaker's default file)
         @result Record of the written file (file name, separatrix pressure, pressure frame, pressure factor, sign

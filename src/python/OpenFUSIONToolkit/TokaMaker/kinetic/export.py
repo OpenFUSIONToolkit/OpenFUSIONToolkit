@@ -303,7 +303,7 @@ def write_kinetic_geqdsk(eq, filename, p_sep, orientation_record, pressure_facto
     ``convention='facility'``, the facility sign convention of the discharge's directions
     (:func:`.orientation.gfile_text_to_facility` with ``orientation_record``, the orientation record of the fit's
     forward rows, or a function without arguments that returns it: read only after the file is written, and only with
-    the facility convention).  The file ends at the solver's separatrix by default (``lcfs_pad`` and ``truncate_eq``
+    the facility convention).  The file ends at the solver's surface psi_N = 1 - 1e-4 by default (``lcfs_pad`` and ``truncate_eq``
     of :func:`.pressure.save_full_pressure_eqdsk`, passed in ``kwargs``); the record's ``edge``
     (:func:`.pressure.gfile_edge_record`) states the two values and where the file ends.  Returns the record of the
     file.'''

@@ -271,16 +271,18 @@ Two definitions are used and always named:
   pressure (TokaMaker's `lcfs_pressure`); its record states the fitted pressure factor, for which the g-file format
   has no field.
 - **Where the g-file ends.** Every g-file of the kinetic fit (`save_geqdsk()`, the fit's `fit.geqdsk` and
-  `fit_mesh.geqdsk`, the export solve's file) ends at the solver's separatrix: it is written with TokaMaker's
-  `save_eqdsk` options `truncate_eq=False` and `lcfs_pad=1e-4` (`kinetic.pressure.GFILE_TRUNCATE_EQ`,
-  `GFILE_LCFS_PAD`; TokaMaker's own defaults, `True` and `0.01`, end the file at the solver's
-  \f$ \hat{\psi} = 0.99 \f$ surface). `SIBRY` is the solver's separatrix flux and `FPOL`, `PRES`, `FFPRIM`, `PPRIME`
-  are given on the full \f$ \hat{\psi} \f$ grid [0, 1], so the last `PRES` is the separatrix pressure; the pad is
-  only where the edge surface is traced: the last `QPSI` (\f$ \hat{\psi} > 1 - 10^{-4} \f$) is \f$ q \f$ at
-  \f$ \hat{\psi} = 1 - 10^{-4} \f$ (finite, large next to an X-point), and the boundary (`RBBBS`, `ZBBBS`) is that
-  surface moved along rays from the O-point onto the separatrix. The record's `edge` states the two values and the
-  ratio (`SIBRY - SIMAG`) / (solver separatrix flux - axis flux), 1 for these settings. Both can be passed
-  (`save_geqdsk(..., lcfs_pad=0.01, truncate_eq=True)` reproduces the earlier files); for the DIII-D fit they are
+  `fit_mesh.geqdsk`, the export solve's file) ends just inside the solver's separatrix, at its surface
+  \f$ \hat{\psi} = 1 - 10^{-4} \f$: it is written with TokaMaker's `save_eqdsk` options `truncate_eq=True` and
+  `lcfs_pad=1e-4` (`kinetic.pressure.GFILE_TRUNCATE_EQ`, `GFILE_LCFS_PAD`; TokaMaker's own default pad, `0.01`, ends
+  the file at the solver's \f$ \hat{\psi} = 0.99 \f$ surface). `SIBRY`, the profile grid of `FPOL`, `PRES`, `FFPRIM`,
+  `PPRIME` and `QPSI`, and the boundary (`RBBBS`, `ZBBBS`) all end at that surface, so every profile point lies
+  inside the plasma and the last `QPSI` is finite (large next to an X-point); the file's \f$ \hat{\psi} \f$ is the
+  solver's divided by \f$ 1 - 10^{-4} \f$. `PSIRZ` is the solver's flux map, so the X-point of the flux map lies at
+  file \f$ \hat{\psi} \approx 1.0001 \f$. The record's `edge` states the two values and the ratio
+  (`SIBRY - SIMAG`) / (solver separatrix flux - axis flux), \f$ 1 - 10^{-4} \f$ for these settings. Both can be
+  passed: `truncate_eq=False` runs the file to the separatrix flux itself (the pad is then only where the edge
+  surface is traced), where the last `FFPRIM` and `PPRIME` are evaluated on the separatrix and can come out as zero;
+  `save_geqdsk(..., lcfs_pad=0.01, truncate_eq=True)` reproduces the earlier files. For the DIII-D fit they are
   the settings `output_lcfs_pad` and `output_truncate_eq`.
 
 ## Use
@@ -699,7 +701,7 @@ ms), off-power (1e4 W) and on-fraction (0.05), the beam model's settings (`n_bea
 ...), the vertical stability coil pair, the reference radius rule, the FE order (`fe_order`, 2), the profile
 point count (`profile_points`, None: each grid its own value), the file's own points in the grids
 (`file_points_in_grids`, True), the grid of the written g-file (`output_grid`, 257 x 257) and its edge
-(`output_lcfs_pad`, 1e-4; `output_truncate_eq`, False), the FE order of the export
+(`output_lcfs_pad`, 1e-4; `output_truncate_eq`, True), the FE order of the export
 solve (`export_fe_order`, 3) and the thread count,
 and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the
 profile fits. Values
@@ -804,8 +806,8 @@ use the grids of the rules alone.
 elements on the same triangle mesh, no other input changes, and a solve at order 3 takes about 1.8 times as long.
 `output_grid` (default 257 x 257; one number or `(nr, nz)`) is the grid of the written `fit.geqdsk`
 (`fit.record['eqdsk']['grid']`); it changes the file only, not the fit. `output_lcfs_pad` (1e-4) and
-`output_truncate_eq` (False) are TokaMaker's `lcfs_pad` and `truncate_eq` of every written g-file: the file ends at
-the solver's separatrix (`fit.record['eqdsk']['edge']`, see "Where the g-file ends"); every other export setting
+`output_truncate_eq` (True) are TokaMaker's `lcfs_pad` and `truncate_eq` of every written g-file: the file ends at
+the solver's surface \f$ \hat{\psi} = 1 - 10^{-4} \f$ (`fit.record['eqdsk']['edge']`, see "Where the g-file ends"); every other export setting
 is TokaMaker's.
 
 Export solve (`export_mesh=`, required: a mesh file or `False`). A fit iterates a few hundred solves on its own mesh;

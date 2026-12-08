@@ -1695,7 +1695,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     @param out_dir Directory for ``record.json``, ``efit.geqdsk`` (the anchor), ``fit.geqdsk`` and, with an export
     mesh, ``fit_mesh.geqdsk`` and ``export_state.npz`` (the hand-off to the export solve, :func:`.export.
     load_export_state`) (None: nothing is written, the anchor goes to a temporary directory); every written g-file
-    of the fit ends at the solver's separatrix (``output_lcfs_pad`` 1e-4, ``output_truncate_eq`` False; the record's
+    of the fit ends at the solver's surface psi_N = 1 - 1e-4 (``output_lcfs_pad``, ``output_truncate_eq`` True; the record's
     ``eqdsk["edge"]``)
     @param setup_only Stop before the first solve: return the assembled inputs (status ``"setup_only"``)
     @param on_refusal ``"raise"`` (default): a refused input raises; ``"record"``: it is returned as the status

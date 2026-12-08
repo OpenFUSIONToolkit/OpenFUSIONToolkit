@@ -6,9 +6,9 @@
 """TokaMaker tests: where the kinetic g-file ends (``kinetic.pressure.GFILE_LCFS_PAD``, ``GFILE_TRUNCATE_EQ``).
 
 The kinetic writer (``kinetic.pressure.save_full_pressure_eqdsk``, ``kinetic.export.write_kinetic_geqdsk``, used by
-``kinetic_slice_result.save_geqdsk`` and the DIII-D fit) passes ``truncate_eq=False`` and ``lcfs_pad=1e-4`` to
-TokaMaker's ``save_eqdsk``: the file's ``SIBRY`` is the solver's separatrix flux and its boundary lies on the
-separatrix.  Not slow: the defaults, the checks of the two settings, that they reach ``save_eqdsk``, the edge record
+``kinetic_slice_result.save_geqdsk`` and the DIII-D fit) passes ``truncate_eq=True`` and ``lcfs_pad=1e-4`` to
+TokaMaker's ``save_eqdsk``: the file's ``SIBRY`` and boundary are the solver's surface psi_N = 1 - 1e-4 (with
+``truncate_eq=False`` they are the separatrix itself).  Not slow: the defaults, the checks of the two settings, that they reach ``save_eqdsk``, the edge record
 of a g-file text, and the DIII-D settings.  Slow (live solver, child interpreter): the public synthetic equilibrium of
 ``kinetic_fit_testing._build_equilibrium`` written with the defaults, with TokaMaker's own pair (0.01, True) and with
 (1e-4, True); file-edge ratio, boundary on the separatrix, PRES at the edge, the old pair reproduced byte for byte,
@@ -28,7 +28,7 @@ from OpenFUSIONToolkit.TokaMaker.kinetic import pressure as P
 
 # ------------------------------------------------------------------------------------------------ not slow
 def test_defaults():
-    assert P.GFILE_LCFS_PAD == 1e-4 and P.GFILE_TRUNCATE_EQ is False
+    assert P.GFILE_LCFS_PAD == 1e-4 and P.GFILE_TRUNCATE_EQ is True
 
 
 class _Eq:
@@ -39,8 +39,8 @@ class _Eq:
 def test_settings_reach_save_eqdsk_and_the_record():
     eq = _Eq()
     rec = P.save_full_pressure_eqdsk(eq, "unused.geqdsk", 500.0, nr=33, nz=35)
-    assert eq.kw == dict(lcfs_pad=1e-4, truncate_eq=False, nr=33, nz=35, lcfs_pressure=500.0)
-    assert (rec["lcfs_pad"], rec["truncate_eq"]) == (1e-4, False)
+    assert eq.kw == dict(lcfs_pad=1e-4, truncate_eq=True, nr=33, nz=35, lcfs_pressure=500.0)
+    assert (rec["lcfs_pad"], rec["truncate_eq"]) == (1e-4, True)
     rec = P.save_full_pressure_eqdsk(eq, "unused.geqdsk", 0.0, lcfs_pad=0.01, truncate_eq=True)
     assert eq.kw == dict(lcfs_pad=0.01, truncate_eq=True)
     assert (rec["lcfs_pad"], rec["truncate_eq"]) == (0.01, True)
@@ -72,9 +72,9 @@ def test_d3d_settings_and_refusals():
     from OpenFUSIONToolkit.machines import d3d
     from OpenFUSIONToolkit.machines.d3d import kinetic_fit as KF
     K, _ = KF.resolve_settings({})
-    assert KF._output_edge(K) == dict(lcfs_pad=1e-4, truncate_eq=False)
+    assert KF._output_edge(K) == dict(lcfs_pad=1e-4, truncate_eq=True)
     K, rec = KF.resolve_settings(dict(output_lcfs_pad=0.01, output_truncate_eq=True))
-    assert KF._output_edge(K) == dict(lcfs_pad=0.01, truncate_eq=True) and rec["defaults_version"] == 9
+    assert KF._output_edge(K) == dict(lcfs_pad=0.01, truncate_eq=True) and rec["defaults_version"] == 10
     for bad in (dict(output_lcfs_pad=1.5), dict(output_truncate_eq="no")):
         K, _ = KF.resolve_settings(bad)
         with pytest.raises(d3d.KineticOverrideRefused):
@@ -96,8 +96,8 @@ def child(out):
     p_sep = 0.05 * float(gs.get_stats()["P_ax"])
     psin = X._psi_interpolator(gs)[0]
     res = dict(p_sep=p_sep, psi_bounds=[float(v) for v in gs.psi_bounds])
-    cases = {"default": {}, "old": dict(lcfs_pad=0.01, truncate_eq=True), "trunc_1e-4": dict(lcfs_pad=1e-4,
-                                                                                          truncate_eq=True)}
+    cases = {"default": {}, "old": dict(lcfs_pad=0.01, truncate_eq=True), "notrunc_1e-4": dict(lcfs_pad=1e-4,
+                                                                                            truncate_eq=False)}
     for name, kw in cases.items():
         f = f"{name}.geqdsk"
         rec = X.write_kinetic_geqdsk(gs, f, p_sep, None, convention="native", nr=65, nz=65, **kw)
@@ -147,7 +147,7 @@ def _ratio_bound(d, r):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("name, ratio", [("default", 1.0), ("old", 0.99), ("trunc_1e-4", 1.0 - 1e-4)])
+@pytest.mark.parametrize("name, ratio", [("default", 1.0 - 1e-4), ("old", 0.99), ("notrunc_1e-4", 1.0)])
 def test_file_edge_ratio(live, name, ratio):
     e = live[name]["edge"]
     assert abs(e["file_edge_ratio"] - ratio) <= _ratio_bound(live, ratio), (e["file_edge_ratio"], ratio)
@@ -155,23 +155,32 @@ def test_file_edge_ratio(live, name, ratio):
 
 
 @pytest.mark.slow
-def test_default_boundary_on_the_separatrix_and_sibry(live):
+def test_default_ends_at_the_padded_surface_and_untruncated_on_the_separatrix(live):
+    s, a = live["psi_bounds"][0], live["psi_bounds"][1]
+    # default (truncate_eq True, pad 1e-4): SIBRY is the solver's flux on psi_N = 1 - 1e-4 (native file)
     d = live["default"]
-    # SIBRY is the solver's separatrix flux (native file: SIBRY written as psi_bounds[0])
-    assert abs(d["psibry"] - live["psi_bounds"][0]) <= _half_unit_9(live["psi_bounds"][0])
-    # every boundary point on psi_N = 1: closer than a hundredth of the pad (the 1 - pad surface would be at 1e-4)
+    edge = s + 1e-4 * (a - s)
+    assert abs(d["psibry"] - edge) <= _half_unit_9(edge) + 4 * np.finfo(float).eps * abs(edge)
+    # every boundary point on that surface: closer than a hundredth of the pad
     bp = np.asarray(d["boundary_psi_n"], float)
+    assert np.max(np.abs(bp - (1.0 - 1e-4))) < 1e-6, np.max(np.abs(bp - (1.0 - 1e-4)))
+    # truncate_eq False at the same pad: SIBRY is the separatrix flux and the boundary lies on psi_N = 1
+    n = live["notrunc_1e-4"]
+    assert abs(n["psibry"] - s) <= _half_unit_9(s)
+    bp = np.asarray(n["boundary_psi_n"], float)
     assert np.max(np.abs(bp - 1.0)) < 1e-6, np.max(np.abs(bp - 1.0))
     # the old pair's boundary is the 0.99 surface
     assert np.max(np.abs(np.asarray(live["old"]["boundary_psi_n"], float) - 0.99)) < 1e-6
 
 
 @pytest.mark.slow
-def test_edge_pressure_is_the_separatrix_pressure(live):
-    # the solver's pressure is zero at the separatrix: the last PRES is p_sep to the file's precision
+def test_edge_pressure(live):
+    # the solver's pressure is zero at the separatrix: untruncated, the last PRES is p_sep to the file's precision;
+    # truncated at 1 - 1e-4 it is p_sep plus the pressure of that surface: above p_sep and below the old file's
     p_sep = live["p_sep"]
-    assert abs(live["default"]["pres_last"] - p_sep) <= _half_unit_9(p_sep) + 1e-12 * live["default"]["pres_first"]
-    assert live["old"]["pres_last"] > p_sep
+    n = live["notrunc_1e-4"]
+    assert abs(n["pres_last"] - p_sep) <= _half_unit_9(p_sep) + 1e-12 * n["pres_first"]
+    assert p_sep <= live["default"]["pres_last"] < live["old"]["pres_last"]
 
 
 @pytest.mark.slow
@@ -185,7 +194,7 @@ def test_facility_convention_at_the_new_edge(live):
     for sip, f in live["facility"].items():
         assert all(f["checks"].values()), f["checks"]
         assert np.sign(f["ip"]) == float(sip) and f["psimag"] < f["psibry"]
-        assert abs(f["ratio"] - 1.0) <= _ratio_bound(live, 1.0)
+        assert abs(f["ratio"] - (1.0 - 1e-4)) <= _ratio_bound(live, 1.0 - 1e-4)
 
 
 if __name__ == "__main__":

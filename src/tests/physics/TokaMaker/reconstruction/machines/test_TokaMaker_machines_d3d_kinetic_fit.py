@@ -458,7 +458,7 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     assert fit.inputs["reconstruction"].forward_settings.fe_order == 2
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 9
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 10
     tc = rec["kinetics"]["ida_lite"]["time_choice"]                    # the nearest stored IDA-lite time, recorded
     assert tc["stored_time_s"] == 2.5 and tc["offset_s"] == pytest.approx(-0.01) and tc["tie"] is False
     assert "a tie (distances equal within 1e-09 s) to the earlier time" in tc["rule"] and tc["max_offset_s"] == 0.03
@@ -831,12 +831,12 @@ def test_output_grid_of_the_written_gfile(tmp_path, device, fake_fit):
     ins = inputs(tmp_path)
     assert d3d.KINETIC_DEFAULTS["output_grid"]["value"] == (257, 257)
     a = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "a"), **ins)
-    assert a.status == "converged" and a.gfile and fake_fit[-1] == {"nr": 257, "nz": 257, "lcfs_pad": 1e-4, "truncate_eq": False}
+    assert a.status == "converged" and a.gfile and fake_fit[-1] == {"nr": 257, "nz": 257, "lcfs_pad": 1e-4, "truncate_eq": True}
     assert a.record["eqdsk"]["grid"] == {"nr": 257, "nz": 257, "setting": "output_grid"}
     b = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "b"), output_grid=65, **ins)
-    assert fake_fit[-1] == {"nr": 65, "nz": 65, "lcfs_pad": 1e-4, "truncate_eq": False} and b.record["eqdsk"]["grid"]["nr"] == 65
+    assert fake_fit[-1] == {"nr": 65, "nz": 65, "lcfs_pad": 1e-4, "truncate_eq": True} and b.record["eqdsk"]["grid"]["nr"] == 65
     c = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "c"), output_grid=(129, 257), **ins)
-    assert fake_fit[-1] == {"nr": 129, "nz": 257, "lcfs_pad": 1e-4, "truncate_eq": False}
+    assert fake_fit[-1] == {"nr": 129, "nz": 257, "lcfs_pad": 1e-4, "truncate_eq": True}
     keys = ("front_end.values.output_grid", "front_end.overrides", "eqdsk")
     ra, rb, rc = (_without(f.record, keys, tmp_path / n) for f, n in ((a, "a"), (b, "b"), (c, "c")))
     assert ra == rb == rc
@@ -1264,7 +1264,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 9
+    assert d3d.KINETIC_DEFAULTS_VERSION == 10
 
 
 @pytest.mark.parametrize("route", ["ida_lite", "profile_fits"])
@@ -1579,7 +1579,7 @@ def test_export_on_makes_the_export_the_written_equilibrium(tmp_path, device, fa
     assert open(out / "fit.geqdsk").read() == "fake export g-file\n"
     assert open(out / d3d.FIT_MESH_GFILE).read() == "fake g-file\n"
     assert ("setup", 3) in fake_export["calls"] and fake_export["calls"][-1] == ("write", {"nr": 257, "nz": 257,
-                                                                                      "lcfs_pad": 1e-4, "truncate_eq": False})
+                                                                                      "lcfs_pad": 1e-4, "truncate_eq": True})
     x = fit.record["export"]
     assert x["on"] and x["status"] == "converged" and x["gfile_written"] and x["fe_order"] == 3
     assert x["mesh"]["sha256"] == d3d.kinetic_fit._sha256(ins["export_mesh"])

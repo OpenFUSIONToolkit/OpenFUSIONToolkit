@@ -302,7 +302,7 @@ def test_save_geqdsk_states_the_fitted_pressure_factor(s_press, tmp_path, monkey
     r, calls = _result_with_center(s_press)
     rec = r.save_geqdsk("g_fit", convention="native", nr=33)
     assert rec["pressure_factor"] == s_press and rec["p_sep"] == 125.0 and rec["pressure_frame"] == "full"
-    assert calls == [("g_fit", dict(lcfs_pad=1e-4, truncate_eq=False, nr=33, lcfs_pressure=125.0))]
+    assert calls == [("g_fit", dict(lcfs_pad=1e-4, truncate_eq=True, nr=33, lcfs_pressure=125.0))]
     assert rec["edge"]["file_edge_ratio"] == 1.0
     with pytest.raises(ValueError, match="pressure factor"):
         r.save_geqdsk("g_fit", pressure_factor=1.0)
