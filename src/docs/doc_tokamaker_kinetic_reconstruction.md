@@ -583,14 +583,14 @@ mesh_coils = load_gs_mesh('<mesh file>')[3]          # {coil name: {..., 'nturns
 
 Magnetics only (flux loops, probes, coil currents, Ip, and the diamagnetic flux when fetched):
 ```python
-st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics', time_window=0.02, flux_storage='absolute',
+st = d3d.slice_tables('d147131.h5', 2.495, fit='magnetics', time_window=0.02, flux_storage='absolute',
                       ip_sigma='kfile', e_coil_sigma='kfile')   # or kfile=True with a named sigma_model
 coil_index = {k: v['id'] for k, v in mygs.coil_sets.items()}     # mygs: the TokaMaker object
 cons = d3d.to_constraints(st, coil_index, mesh_coil_turns=mesh_coils)   # the solver's reconstruction constraints
 ```
 Magnetics and MSE (fetched with `mse=True`; whether the angles are E_r-corrected is stated):
 ```python
-st = d3d.slice_tables('d147131.h5', 2.5, fit='magnetics_mse', er_corrected=True, time_window=0.02,
+st = d3d.slice_tables('d147131.h5', 2.495, fit='magnetics_mse', er_corrected=True, time_window=0.02,
                       flux_storage='absolute', ip_sigma='kfile', e_coil_sigma='kfile')
 ms = d3d.to_measurement_set(st, mesh_coil_turns=mesh_coils)
 ```
@@ -617,7 +617,7 @@ d3d.fetch_discharge(147131, 'd147131.h5', conn, efit_tree='<EFIT tree>', device=
                     equilibrium=True, profile_tree='<profile tree>', beam_tree='<beam tree>',
                     kfiles=['/<path on the login host>/<k-file>'])
 ki = d3d.kinetic_inputs(
-    'd147131.h5', 2.5,
+    'd147131.h5', 2.495,
     measurements=dict(time_window=0.02, flux_storage='absolute', ip_sigma='kfile', e_coil_sigma='kfile', mse=True,
                       er_corrected=False, mesh_coil_turns=mesh_coils),
     mse_er=dict(max_dropped=1, er=er_table, er_source='<where the E_r comes from>'),   # {'psi_n', 'e_r', 'dpsin_dr'}
@@ -709,9 +709,9 @@ conn = d3d.Connection(host='<alias>', server='<data server>', scratch_dir='/scra
                       control_path='~/.ssh/cm-<user>@<login host>:22',
                       setup=[['module', 'load', '<module with MDSplus>']])
 case = d3d.kinetic_case('cases', 147131)                 # cases/147131/discharge.h5, cases/147131/t<ms>/
-d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas package directory>',
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.495], omas_root='<omas package directory>',
                   omfit_command=['python', '-u', '<OMFIT source>/omfit/omfit.py'])   # also makes the beam description
-fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<pedestal-resolving mesh>.h5', export_mesh='<export mesh>.h5',
+fit = d3d.fit_kinetic_slice(case, 2.495, mesh='<pedestal-resolving mesh>.h5', export_mesh='<export mesh>.h5',
                             ida_lite='<IDA-lite file>',      # the beam description: the case's beam_description.h5
                             beam_window_s=0.1, zeff_thresholds={'coverage_min_points': 8})   # any default by name
 print(fit.status, fit.record['chi2'], fit.gfile)
@@ -854,8 +854,8 @@ Transport-code fast ions instead of the built-in model (explicit only). The fast
 current -- come from the built-in model by default (`fast_ion_source='classical_slowing_down'`: the beams deposited
 and slowed down classically, no orbit or transport effects). A stored autoONETWO run is used only when you name it:
 ```python
-d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas>', transport_tree='AOT')
-fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<mesh>.h5', ida_lite='<IDA-lite file>',
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.495], omas_root='<omas>', transport_tree='AOT')
+fit = d3d.fit_kinetic_slice(case, 2.495, mesh='<mesh>.h5', ida_lite='<IDA-lite file>',
                             fast_ion_source='transport_code')            # transport_tree= names another run tree
 ```
 The run's fast-ion pressure (`EQU:PRESS_BEAM`, the isotropic equivalent), fast-ion density (`NBI:ENBEAM`, in
@@ -888,8 +888,8 @@ threshold, nothing refused. Look at it before trusting a single stored time.
 Profile fits instead of IDA-lite (explicit only). A slice without an IDA-lite file is refused unless you name the
 facility's automatic profile fits (ZIPFIT) as the profile source; they are never used automatically:
 ```python
-d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas>', profile_tree='<profile-fit tree>')
-fit = d3d.fit_kinetic_slice(case, 2.5, mesh='<mesh>.h5', beam_description='<nbi>.h5', profile_source='profile_fits')
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.495], omas_root='<omas>', profile_tree='<profile-fit tree>')
+fit = d3d.fit_kinetic_slice(case, 2.495, mesh='<mesh>.h5', beam_description='<nbi>.h5', profile_source='profile_fits')
 ```
 n_e, T_e, T_i (the carbon temperature) and the carbon density are read at the slice (`d3d.profiles_at`, linear in time
 between stored times at most 40 ms apart; stored times in ms), interpolated onto normalized toroidal rho 0..1 and
@@ -945,7 +945,7 @@ minutes on one core of the login host. It lands beside the discharge file as `be
 `beam_description`: file name, SHA-256, time range of `nbi/time`, trim window and the request; `describe_shot_file`
 lists it and `time_coverage` reports whether a slice time lies in its time range).
 ```python
-d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.5], omas_root='<omas package directory>',
+d3d.fetch_kinetic(147131, case.discharge_file, conn, times=[2.495], omas_root='<omas package directory>',
                   omfit_command=['python', '-u', '<OMFIT source>/omfit/omfit.py'],
                   omfit_pythonpath=['<OMAS checkout>'])        # only when your OMFIT needs one in front
 print(case.beam_description)                                   # cases/147131/beam_description.h5
