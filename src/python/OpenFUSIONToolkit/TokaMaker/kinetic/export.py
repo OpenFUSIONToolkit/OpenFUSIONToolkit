@@ -187,12 +187,12 @@ def mesh_coil_names(mesh):
     return sorted(str(k) for k in dict(load_gs_mesh(mesh)[3]))
 
 
-def setup_export_solver(env, mesh, fe_order, F0, vsc, lcfs_cut_cells, solver_maxits):
-    '''A TokaMaker object on the export mesh ``mesh`` (``load_gs_mesh`` tuple) at ``fe_order``, with the fit's F0,
+def setup_export_solver(env, mesh, order, F0, vsc, lcfs_cut_cells, solver_maxits):
+    '''A TokaMaker object on the export mesh ``mesh`` (``load_gs_mesh`` tuple) at ``order``, with the fit's F0,
     vertical-stability-coil gains, cut-cell option and iteration limit (the forward model's own set-up calls).
     Returns ``(gs, record)``.'''
     from OpenFUSIONToolkit.TokaMaker import TokaMaker
-    order = _fw.check_fe_order(fe_order)
+    order = _fw.check_fe_order(order)
     maxits = _fw.check_solver_maxits(solver_maxits)
     gs = TokaMaker(env)
     pts, lc, reg, coil_dict, cond_dict = mesh
@@ -203,7 +203,7 @@ def setup_export_solver(env, mesh, fe_order, F0, vsc, lcfs_cut_cells, solver_max
     if maxits is not None:
         gs.settings.maxits = int(maxits)
         gs.update_settings()
-    return gs, dict(fe_order=order, n_nodes=int(gs.np), cut_cells=cut, solver_maxits=maxits)
+    return gs, dict(order=order, n_nodes=int(gs.np), cut_cells=cut, solver_maxits=maxits)
 
 
 def _settings(gs):

@@ -19,8 +19,10 @@ values apply only when the caller names a transport-code run as the source of th
 The COCOS label of the EFIT run's g-file is not a default and cannot be replaced: it follows the measured direction
 of the plasma current (:data:`.fit_inputs.GFILE_COCOS_BY_IP_SIGN`).
 '''
-#: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).
-KINETIC_DEFAULTS_VERSION = 10
+#: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).  11: keys renamed to TokaMaker's
+#: own argument names (fe_order -> order, export_fe_order -> export_order, profile_points -> npsi, output_grid ->
+#: nr and nz); no value changed.
+KINETIC_DEFAULTS_VERSION = 11
 
 _VALIDATION = "set on the DIII-D validation suite"
 
@@ -113,16 +115,19 @@ KINETIC_DEFAULTS = {
                                                         "and docs"),
     "r0_rule": dict(value="RCENTR of the EFIT run's g-file at the slice", source="the g-file's own reference "
                                                                                 "radius"),
-    "fe_order": dict(value=2, source="the forward model's default finite-element order (2, 3 or 4; "
-                                     "kinetic.forward.FE_ORDERS)"),
-    "profile_points": dict(value=None, source="None: each profile grid its own value (solver knots 129, input "
-                                              "profiles profile_grid_points, physics grid 201, flux-surface "
-                                              "averages 200 / 201, current-diffusion cells 100, anchor g-file "
-                                              "geometry 100 / 201, starting current 129); a whole number N sets "
-                                              "them all to N (diffusion cells N - 1); the comparison grid of the "
-                                              "pass-consistency criterion (129) and the q check are not among them"),
-    "output_grid": dict(value=(257, 257), source="nr x nz of the written g-file (TokaMaker's own default is "
-                                                 "65 x 65); an output setting: the fit does not depend on it"),
+    "order": dict(value=2, source="finite-element order of the fit's equilibrium solves (TokaMaker setup_model "
+                                  "order; 2, 3 or 4, kinetic.forward.FE_ORDERS); 2 is the forward model's default"),
+    "npsi": dict(value=None, source="number of psi_N points of every flux-function grid of the fit, not only the "
+                                    "flux-surface-average surfaces: None, each grid its own value (solver knots 129, "
+                                    "input profiles profile_grid_points, physics grid 201, flux-surface averages "
+                                    "200 / 201, current-diffusion cells 100, anchor g-file geometry 100 / 201, "
+                                    "starting current 129); a whole number N sets them all to N (diffusion cells "
+                                    "N - 1); the comparison grid of the pass-consistency criterion (129) and the q "
+                                    "check are not among them"),
+    "nr": dict(value=257, source="radial points of the written g-file (TokaMaker save_eqdsk nr; its own default "
+                                 "65); an output setting: the fit does not depend on it"),
+    "nz": dict(value=257, source="vertical points of the written g-file (TokaMaker save_eqdsk nz; its own default "
+                                 "65); an output setting: the fit does not depend on it"),
     "output_lcfs_pad": dict(value=1e-4, source="lcfs_pad of the written g-file (TokaMaker save_eqdsk; its own default "
                                                "0.01): with output_truncate_eq True the file ends at the solver's "
                                                "surface psi_N = 1 - pad; an output setting: the fit does not "
@@ -131,11 +136,11 @@ KINETIC_DEFAULTS = {
                                                   "the file ends at psi_N = 1 - output_lcfs_pad, every profile "
                                                   "point inside the plasma (False runs the file to the separatrix "
                                                   "itself); an output setting"),
-    "export_fe_order": dict(value=3, source="finite-element order of the export solve (fit_kinetic_slice(..., "
-                                            "export_mesh=...): one solve of the fit's final state on the export mesh, "
-                                            "whose equilibrium is the written g-file), independent of the fit's "
-                                            "fe_order; validated only as order 3 on the example's export mesh after "
-                                            "order-3 fits on the example's fit mesh; " + _VALIDATION),
+    "export_order": dict(value=3, source="finite-element order of the export solve (fit_kinetic_slice(..., "
+                                         "export_mesh=...): one solve of the fit's final state on the export mesh, "
+                                         "whose equilibrium is the written g-file), independent of the fit's "
+                                         "order; validated only as order 3 on the example's export mesh after "
+                                         "order-3 fits on the example's fit mesh; " + _VALIDATION),
     "nthreads": dict(value=1, source="one thread: results reproducible bit for bit (the internal inductance "
                                      "varies with the thread count); " + _VALIDATION),
 }

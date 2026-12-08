@@ -455,10 +455,10 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     xj, jj, pg = sl.initial_profiles
     assert xj.shape == jj.shape == pg.shape == (129,) and np.all(np.isfinite(pg)) and pg[0] > pg[-1]
     assert sl.kinetics.coordinate == "psi_n" and np.all(np.asarray(sl.sources.p_fast) >= 0.0)
-    assert fit.inputs["reconstruction"].forward_settings.fe_order == 2
+    assert fit.inputs["reconstruction"].forward_settings.order == 2
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 10
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 11
     tc = rec["kinetics"]["ida_lite"]["time_choice"]                    # the nearest stored IDA-lite time, recorded
     assert tc["stored_time_s"] == 2.5 and tc["offset_s"] == pytest.approx(-0.01) and tc["tie"] is False
     assert "a tie (distances equal within 1e-09 s) to the earlier time" in tc["rule"] and tc["max_offset_s"] == 0.03
@@ -657,8 +657,8 @@ def _grids(fit):
 
 
 @pytest.mark.parametrize("n", [257, 513])
-def test_profile_points_set_every_profile_grid(tmp_path, device, n):
-    '''profile_points=N (one setting of the one-call fit) sets every grid that carries a profile to N together --
+def test_npsi_sets_every_profile_grid(tmp_path, device, n):
+    '''npsi=N (one setting of the one-call fit) sets every grid that carries a profile to N together --
     the solver knots, the physics grid, the flux-surface averages, the diffusion cells (N - 1), the input profiles,
     the starting current and the anchor g-file geometry --, and is recorded; the comparison grid of the consistency
     criterion and the q check are not changed; the default (None) keeps today's grids and leaves the record as it
@@ -666,17 +666,17 @@ def test_profile_points_set_every_profile_grid(tmp_path, device, n):
     path = fetch(tmp_path, device)[0]
     ins = inputs(tmp_path)
     d = d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
-    assert d3d.KINETIC_DEFAULTS["profile_points"]["value"] is None
+    assert d3d.KINETIC_DEFAULTS["npsi"]["value"] is None
     assert _grids(d) == (129, 201, 200, 201, 100, 201, 129, 100, 201)
-    assert "profile_points" not in d.record and "profile_points" not in d.record["settings_in"]["model"]
+    assert "npsi" not in d.record and "profile_points" not in d.record["settings_in"]["model"]
     assert "start_points" not in d.record["anchor"] and d.record["anchor"]["geometry_options"] == {}
-    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, profile_points=n, **ins)
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, npsi=n, **ins)
     assert _grids(fit) == (n, n, n, n, n - 1, n, n, n, n)
     ms = fit.inputs["reconstruction"].model_settings
     assert (ms.n_cmp, ms.q_check.n_rho, ms.n_layer, ms.knot_settings.n_layer_knots) == (129, 39, 40, 2)
     r = fit.record
-    assert r["front_end"]["values"]["profile_points"] == n and r["front_end"]["overrides"]["profile_points"] == n
-    assert r["profile_points"]["n"] == n and set(r["profile_points"]["not_set"]) >= {"current_model.n_cmp"}
+    assert r["front_end"]["values"]["npsi"] == n and r["front_end"]["overrides"]["npsi"] == n
+    assert r["npsi"]["n"] == n and set(r["npsi"]["not_set"]) >= {"current_model.n_cmp"}
     assert r["settings_in"]["model"]["profile_points"] == n and r["settings_in"]["model"]["knots"]["n_knots"] == n
     assert r["anchor"]["start_points"] == n and r["anchor"]["geometry_options"] == {"npsi": n, "nrho": n}
     # the measurements do not depend on it
@@ -684,10 +684,10 @@ def test_profile_points_set_every_profile_grid(tmp_path, device, n):
         h = fit.inputs["slice_data"].measurements.groups[name]
         assert all(_same_bits(getattr(g, a), getattr(h, a)) for a in ("measured", "sigma", "weight", "valid")), name
     for bad in (7, 257.5, True, "257"):
-        with pytest.raises(d3d.KineticOverrideRefused, match="profile_points must be a whole number >= 8"):
-            d3d.fit_kinetic_slice(path, T, setup_only=True, profile_points=bad, **ins)
+        with pytest.raises(d3d.KineticOverrideRefused, match="npsi must be a whole number >= 8"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, npsi=bad, **ins)
     with pytest.raises(d3d.KineticOverrideRefused, match="drop the profile_grid_points override"):
-        d3d.fit_kinetic_slice(path, T, setup_only=True, profile_points=n, profile_grid_points=201, **ins)
+        d3d.fit_kinetic_slice(path, T, setup_only=True, npsi=n, profile_grid_points=201, **ins)
 
 
 def test_profile_resample_setting(tmp_path, device):
@@ -718,19 +718,19 @@ def test_profile_resample_setting(tmp_path, device):
             d3d.fit_kinetic_slice(path, T, setup_only=True, profile_resample=bad, **ins)
 
 
-def test_fe_order_through_the_one_call_fit(tmp_path, device):
-    '''fe_order (default 2) reaches the forward model's settings and the record; 3 is taken on the same mesh; an
+def test_order_through_the_one_call_fit(tmp_path, device):
+    '''order (default 2) reaches the forward model's settings and the record; 3 is taken on the same mesh; an
     order outside kinetic.forward.FE_ORDERS is refused before anything is read.'''
     path = fetch(tmp_path, device)[0]
     ins = inputs(tmp_path)
-    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, fe_order=3, **ins)
-    assert fit.inputs["reconstruction"].forward_settings.fe_order == 3
-    assert fit.record["settings_in"]["forward"]["fe_order"] == 3 and fit.record["front_end"]["values"]["fe_order"] == 3
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, order=3, **ins)
+    assert fit.inputs["reconstruction"].forward_settings.order == 3
+    assert fit.record["settings_in"]["forward"]["order"] == 3 and fit.record["front_end"]["values"]["order"] == 3
     d = d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
-    assert d.record["front_end"]["values"]["fe_order"] == 2 and "fe_order" not in d.record["settings_in"]["forward"]
+    assert d.record["front_end"]["values"]["order"] == 2 and "order" not in d.record["settings_in"]["forward"]
     for bad in (1, 5, 2.5, "3"):
-        with pytest.raises(d3d.KineticOverrideRefused, match="fe_order must be one of"):
-            d3d.fit_kinetic_slice(path, T, setup_only=True, fe_order=bad, **ins)
+        with pytest.raises(d3d.KineticOverrideRefused, match="order must be one of"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, order=bad, **ins)
 
 
 # ------------------------------------------------------------------------------------------------ a fake fit
@@ -823,28 +823,32 @@ def _without(rec, paths, out_dir=None):
     return r
 
 
-def test_output_grid_of_the_written_gfile(tmp_path, device, fake_fit):
-    '''The fit's g-file is written on 257 x 257 by default and on the grid output_grid names (one number or nr, nz),
-    recorded with the file; nothing else of the record or the fit's inputs changes with it; an invalid grid is
-    refused before anything is read.'''
+def test_nr_nz_of_the_written_gfile(tmp_path, device, fake_fit):
+    '''The fit's g-file is written on 257 x 257 by default and on the grid the settings nr and nz name, recorded
+    with the file; nothing else of the record or the fit's inputs changes with it; an invalid nr or nz is refused
+    before anything is read; the removed name output_grid is refused as an unknown setting.'''
     path = fetch(tmp_path, device)[0]
     ins = inputs(tmp_path)
-    assert d3d.KINETIC_DEFAULTS["output_grid"]["value"] == (257, 257)
+    assert (d3d.KINETIC_DEFAULTS["nr"]["value"], d3d.KINETIC_DEFAULTS["nz"]["value"]) == (257, 257)
     a = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "a"), **ins)
     assert a.status == "converged" and a.gfile and fake_fit[-1] == {"nr": 257, "nz": 257, "lcfs_pad": 1e-4, "truncate_eq": True}
-    assert a.record["eqdsk"]["grid"] == {"nr": 257, "nz": 257, "setting": "output_grid"}
-    b = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "b"), output_grid=65, **ins)
+    assert a.record["eqdsk"]["grid"] == {"nr": 257, "nz": 257, "setting": "nr, nz"}
+    b = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "b"), nr=65, nz=65, **ins)
     assert fake_fit[-1] == {"nr": 65, "nz": 65, "lcfs_pad": 1e-4, "truncate_eq": True} and b.record["eqdsk"]["grid"]["nr"] == 65
-    c = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "c"), output_grid=(129, 257), **ins)
+    c = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "c"), nr=129, **ins)
     assert fake_fit[-1] == {"nr": 129, "nz": 257, "lcfs_pad": 1e-4, "truncate_eq": True}
-    keys = ("front_end.values.output_grid", "front_end.overrides", "eqdsk")
+    keys = ("front_end.values.nr", "front_end.values.nz", "front_end.overrides", "eqdsk")
     ra, rb, rc = (_without(f.record, keys, tmp_path / n) for f, n in ((a, "a"), (b, "b"), (c, "c")))
     assert ra == rb == rc
     sa, sb = a.inputs["slice_data"], b.inputs["slice_data"]
     assert all(_same_bits(x, y) for x, y in zip(sa.initial_profiles, sb.initial_profiles))
-    for bad in (2, 129.5, "257", (129,), (129, 129, 129), True, (129, None)):
-        with pytest.raises(d3d.KineticOverrideRefused, match="output_grid: one whole number >= 3"):
-            d3d.fit_kinetic_slice(path, T, setup_only=True, output_grid=bad, **ins)
+    for name in ("nr", "nz"):
+        for bad in (2, 129.5, "257", (129, 129), True, None):
+            with pytest.raises(d3d.KineticOverrideRefused, match=f"{name}: a whole number >= 3"):
+                d3d.fit_kinetic_slice(path, T, setup_only=True, **{name: bad}, **ins)
+    for old in ("output_grid", "profile_points", "fe_order", "export_fe_order"):
+        with pytest.raises(d3d.KineticOverrideRefused, match="unknown override"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, **{old: 3}, **ins)
 
 
 class _Opaque:
@@ -1264,7 +1268,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 10
+    assert d3d.KINETIC_DEFAULTS_VERSION == 11
 
 
 @pytest.mark.parametrize("route", ["ida_lite", "profile_fits"])
@@ -1496,7 +1500,7 @@ def fake_export(monkeypatch):
 
     def setup(env, mesh, order, F0, vsc, cut, maxits):
         ctl["calls"].append(("setup", int(order)))
-        return SimpleNamespace(r=np.zeros((5, 3)), tag="export"), dict(fe_order=int(order), n_nodes=5)
+        return SimpleNamespace(r=np.zeros((5, 3)), tag="export"), dict(order=int(order), n_nodes=5)
 
     def capture(fm, snap, nodes):
         ctl["calls"].append(("capture", nodes.shape))
@@ -1530,7 +1534,7 @@ def fake_export(monkeypatch):
 
 def test_export_mesh_must_be_given_or_switched_off(tmp_path, device, fake_fit):
     '''export_mesh has no default: omitted it is refused naming both choices; not a file, True, or a mesh with other
-    coils is refused before anything is read; an invalid export_fe_order is refused.'''
+    coils is refused before anything is read; an invalid export_order is refused.'''
     path = fetch(tmp_path, device)[0]
     ins = inputs(tmp_path)
     ins.pop("export_mesh")
@@ -1543,8 +1547,8 @@ def test_export_mesh_must_be_given_or_switched_off(tmp_path, device, fake_fit):
     with pytest.raises(d3d.KineticOverrideRefused, match="export_mesh: its coils"):
         d3d.fit_kinetic_slice(path, T, setup_only=True, export_mesh=other, **ins)
     for bad in (1, 5, "3", True, None):
-        with pytest.raises(d3d.KineticOverrideRefused, match="export_fe_order"):
-            d3d.fit_kinetic_slice(path, T, setup_only=True, export_mesh=False, export_fe_order=bad, **ins)
+        with pytest.raises(d3d.KineticOverrideRefused, match="export_order: the export order must be one of"):
+            d3d.fit_kinetic_slice(path, T, setup_only=True, export_mesh=False, export_order=bad, **ins)
 
 
 def test_export_off_writes_the_fit_mesh_file_as_before(tmp_path, device, fake_fit, fake_export):
@@ -1564,8 +1568,8 @@ def test_export_off_writes_the_fit_mesh_file_as_before(tmp_path, device, fake_fi
 def test_export_on_makes_the_export_the_written_equilibrium(tmp_path, device, fake_fit, fake_export):
     '''A converged export: fit.geqdsk is the export solve's file (gfile = export_gfile), the fit's own solution is
     fit_mesh.geqdsk (fit_mesh_gfile) with the record of the fit-mesh file as before, the hand-off is written; the
-    record names each file's mesh and order and holds the differences; the export runs at export_fe_order (3 by
-    default, independent of fe_order); everything else of the record is the record with the export off.'''
+    record names each file's mesh and order and holds the differences; the export runs at export_order (3 by
+    default, independent of order); everything else of the record is the record with the export off.'''
     path = fetch(tmp_path, device)[0]
     ins = inputs(tmp_path)
     ins["export_mesh"] = mesh_file(tmp_path / "export_mesh.h5")
@@ -1581,10 +1585,10 @@ def test_export_on_makes_the_export_the_written_equilibrium(tmp_path, device, fa
     assert ("setup", 3) in fake_export["calls"] and fake_export["calls"][-1] == ("write", {"nr": 257, "nz": 257,
                                                                                       "lcfs_pad": 1e-4, "truncate_eq": True})
     x = fit.record["export"]
-    assert x["on"] and x["status"] == "converged" and x["gfile_written"] and x["fe_order"] == 3
+    assert x["on"] and x["status"] == "converged" and x["gfile_written"] and x["order"] == 3
     assert x["mesh"]["sha256"] == d3d.kinetic_fit._sha256(ins["export_mesh"])
-    assert x["files"]["fit.geqdsk"]["solve"] == "export" and x["files"]["fit.geqdsk"]["fe_order"] == 3
-    assert x["files"][d3d.FIT_MESH_GFILE] == dict(solve="fit", mesh_sha256=fit.record["mesh"]["sha256"], fe_order=2)
+    assert x["files"]["fit.geqdsk"]["solve"] == "export" and x["files"]["fit.geqdsk"]["order"] == 3
+    assert x["files"][d3d.FIT_MESH_GFILE] == dict(solve="fit", mesh_sha256=fit.record["mesh"]["sha256"], order=2)
     assert x["export_minus_fit"]["Ip"] == 1.0 and x["solve"]["iterations"] == 3
     assert x["state"]["file"] == d3d.EXPORT_STATE_FILE and "data_chi2" in x
     assert fit.record["eqdsk"]["path"] == str(out / d3d.FIT_MESH_GFILE)
@@ -1593,9 +1597,9 @@ def test_export_on_makes_the_export_the_written_equilibrium(tmp_path, device, fa
     keys = ("export", "eqdsk.path", "eqdsk.file")
     assert _without(fit.record, keys, out) == _without(off.record, keys, tmp_path / "off")
     o4 = tmp_path / "o4"
-    d3d.fit_kinetic_slice(path, T, out_dir=str(o4), export_fe_order=4, fe_order=3, **ins)
+    d3d.fit_kinetic_slice(path, T, out_dir=str(o4), export_order=4, order=3, **ins)
     assert ("setup", 4) in fake_export["calls"]
-    assert json.load(open(o4 / "record.json"))["export"]["files"][d3d.FIT_MESH_GFILE]["fe_order"] == 3
+    assert json.load(open(o4 / "record.json"))["export"]["files"][d3d.FIT_MESH_GFILE]["order"] == 3
 
 
 @pytest.mark.parametrize("how", ["not_converged", "raised"])

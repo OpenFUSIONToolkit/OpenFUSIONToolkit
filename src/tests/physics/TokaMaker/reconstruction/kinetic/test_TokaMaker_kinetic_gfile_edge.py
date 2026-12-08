@@ -74,7 +74,7 @@ def test_d3d_settings_and_refusals():
     K, _ = KF.resolve_settings({})
     assert KF._output_edge(K) == dict(lcfs_pad=1e-4, truncate_eq=True)
     K, rec = KF.resolve_settings(dict(output_lcfs_pad=0.01, output_truncate_eq=True))
-    assert KF._output_edge(K) == dict(lcfs_pad=0.01, truncate_eq=True) and rec["defaults_version"] == 10
+    assert KF._output_edge(K) == dict(lcfs_pad=0.01, truncate_eq=True) and rec["defaults_version"] == 11
     for bad in (dict(output_lcfs_pad=1.5), dict(output_truncate_eq="no")):
         K, _ = KF.resolve_settings(bad)
         with pytest.raises(d3d.KineticOverrideRefused):

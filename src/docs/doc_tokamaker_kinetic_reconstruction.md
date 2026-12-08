@@ -175,7 +175,7 @@ same for every value of `anchor_follow_after`.
 
 **Opt-in items, not validated.** The experimental under-relaxation of the consistency loop (`pass_relaxation`),
 lagged Jacobian columns (`jacobian_steps="lagged"`), the noise retry and stall diagnostics of the fit, a
-finite-element order of 3 or 4 (`ForwardSettings.fe_order`, default 2), one point count for every profile grid
+finite-element order of 3 or 4 (`ForwardSettings.order`, default 2), one point count for every profile grid
 (`CurrentModelSettings.profile_points`, default None: each grid its own value), and any driven current from a
 built-in source model. Each is off by default and recorded when on.
 
@@ -698,11 +698,11 @@ EFIT run (`EFIT02`), the time-window and flux-storage rules, the Ip and E-coil u
 coil-turn conversion, `max_dropped` of the MSE step, the IDA-lite time offset (30 ms) and fit grid (201 points) with its resample (`profile_resample`, PCHIP), the
 Z_eff rule and its 21 thresholds, carbon as the impurity, the T_i coverage limit (psi_N 0.5), the beam window (100
 ms), off-power (1e4 W) and on-fraction (0.05), the beam model's settings (`n_beamlets=128`, `smoothing_width=0.05`,
-...), the vertical stability coil pair, the reference radius rule, the FE order (`fe_order`, 2), the profile
-point count (`profile_points`, None: each grid its own value), the file's own points in the grids
-(`file_points_in_grids`, True), the grid of the written g-file (`output_grid`, 257 x 257) and its edge
+...), the vertical stability coil pair, the reference radius rule, the FE order (`order`, 2), the profile
+point count (`npsi`, None: each grid its own value), the file's own points in the grids
+(`file_points_in_grids`, True), the grid of the written g-file (`nr`, `nz`, 257 x 257) and its edge
 (`output_lcfs_pad`, 1e-4; `output_truncate_eq`, True), the FE order of the export
-solve (`export_fe_order`, 3) and the thread count,
+solve (`export_order`, 3) and the thread count,
 and the profile fits' time gap (40 ms) and time unit (ms), used only when you name the
 profile fits. Values
 with no literature source say "set on the DIII-D validation suite". The EFIT run and the beam tree (`NB`) are the only
@@ -771,12 +771,13 @@ one slice from two install locations differ only there. The IDA-lite time the sl
 a check that the mesh resolves the pedestal (`fit.mesh_check` says it was not checked).
 
 Resolution settings (for convergence studies; the defaults reproduce the validated route bit for bit).
-`profile_points=N` sets every grid that carries a profile to N points together: the solver knots (the P' and FF'
+`npsi=N` (TokaMaker's own name for a psi_N point count) sets every grid that carries a profile to N points together: the solver knots (the P' and FF'
 tables TokaMaker receives; 129 by default), the input profile grid (201), the current model's physics grid (201) and
 flux-surface-average geometry (200 / 201), the current-diffusion cells (N - 1; 100 by default), the anchor g-file
 geometry the beam model uses (100 / 201) and the starting current (129). It does not change the comparison grid of
 the pass-consistency criterion (129 points) or the points of the q check: both are part of what "consistent" means.
-The lower-level form is `CurrentModelSettings(profile_points=N)`; `fit.record['profile_points']` lists the grids set
+The lower-level form is `CurrentModelSettings(profile_points=N)` (whose own `npsi` is the flux-surface-average
+geometry alone); `fit.record['npsi']` lists the grids set
 and not set. `profile_resample` (default `'pchip'`) is how the file's profiles and their uncertainties reach the input profile
 grid: the shape-preserving cubic (PCHIP) through the file's own points, which keeps the file's values at its points
 and does not overshoot between them; `'linear'` is the earlier linear interpolation, kept for comparison
@@ -794,7 +795,7 @@ knot rule's `min_gap` (1e-6) to a file point is the one removed, the grid's ends
 first point is 3.6e-24 starts the grid there (an end kept beside it would hold the same value one point apart and
 zero the PCHIP slope at the axis; `ends_yielded` in the record). No file point is dropped or moved, and two close
 file points are both kept. The solver knots keep 0 and 1 exactly and refuse a source point closer than `min_gap` to
-0 without being 0 (none can be with the default window from 0.9). N (`profile_points`, or the grids' own counts)
+0 without being 0 (none can be with the default window from 0.9). N (`npsi`, or the grids' own counts)
 keeps its meaning: the uniform part of each grid.
 `fit.record['file_points_in_grids']` gives the counts of the input grid; the fit record's assembly gives those of
 the knots (`knots['source_points']`) and the physics grid (`physics_grid`). `file_points_in_grids=False` gives the
@@ -802,9 +803,9 @@ uniform grids alone (the earlier grids, bit for bit). At the lower level the kin
 `source_points` (`assemble_kinetic_inputs(..., source_points=...)`) and `CurrentModelSettings
 .source_points_psin_min` (0.9) sets where they enter the physics grid and the knots; inputs without source points
 use the grids of the rules alone.
-`fe_order` (2, 3 or 4) is the finite-element order of the solve: TokaMaker builds the higher-order
+`order` (2, 3 or 4; TokaMaker's `setup_model(order=)`) is the finite-element order of the solve: TokaMaker builds the higher-order
 elements on the same triangle mesh, no other input changes, and a solve at order 3 takes about 1.8 times as long.
-`output_grid` (default 257 x 257; one number or `(nr, nz)`) is the grid of the written `fit.geqdsk`
+`nr` and `nz` (default 257 each; TokaMaker's `save_eqdsk(nr=, nz=)`) are the grid of the written `fit.geqdsk`
 (`fit.record['eqdsk']['grid']`); it changes the file only, not the fit. `output_lcfs_pad` (1e-4) and
 `output_truncate_eq` (True) are TokaMaker's `lcfs_pad` and `truncate_eq` of every written g-file: the file ends at
 the solver's surface \f$ \hat{\psi} = 1 - 10^{-4} \f$ (`fit.record['eqdsk']['edge']`, see "Where the g-file ends"); every other export setting
@@ -816,7 +817,7 @@ fine enough for the fit itself the written equilibrium's edge current can still 
 with an 8.5 mm wide edge-current peak, the peak of -Delta* psi / (mu0 R) in the flux map of an order-3 fit on the
 example's `DIIID_mesh_fine.h5` was 0.73 of a 2 mm band-mesh reference, while its integral and everything the fit
 determines agreed). With `export_mesh='<mesh>.h5'` the fit's FINAL state is solved ONCE more on that mesh, at the
-order `export_fe_order` (default 3, independent of the fit's `fe_order`), in the profile form of the fit's own
+order `export_order` (default 3, independent of the fit's `order`), in the profile form of the fit's own
 solves: the `<j_phi>` table and P' table of the fit's final solve, its Ip and pax targets and F0, the fit's
 separatrix as 128 isoflux points (psi_N = 1 by bisection along rays from the O-point with the fit solver's own
 interpolation) with the fit's anchor weight, the fit's coil rows with each single-coil target at the fitted current,
@@ -837,7 +838,7 @@ independent instances; the hand-off is also written to `export_state.npz` and re
 `fit.fit_mesh_gfile` and `fit.export_gfile` name the two files; the fit's status never depends on the export. The
 export file is written by the writer of the fit's file (`TokaMaker.kinetic.export.write_kinetic_geqdsk`: the full
 pressure with the fit's separatrix pressure, the facility sign convention of the discharge's directions, the
-`output_grid`). `fit.record['export']` holds the export mesh (path and SHA-256, as `record['mesh']`) and order, the
+`nr`, `nz` grid). `fit.record['export']` holds the export mesh (path and SHA-256, as `record['mesh']`) and order, the
 solver set-up, the hand-off (table sizes, targets, separatrix rays, start), the solve (`converged`, `error`,
 `iterations`, `final_residual`, residual history, `solve_wall_s`), `wall_s`, the fit's and the export's Ip, axis
 pressure, W, l_i, q_0, q_95 and outboard-midplane separatrix and their differences (`export_minus_fit`), and for each

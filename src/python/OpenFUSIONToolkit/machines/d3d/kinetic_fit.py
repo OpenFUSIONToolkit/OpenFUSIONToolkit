@@ -1186,18 +1186,15 @@ def resolve_settings(overrides):
     return vals, {"defaults_version": KINETIC_DEFAULTS_VERSION, "overrides": jsonable(dict(overrides))}
 
 
-def _output_grid(value):
-    '''``(nr, nz)`` of the ``output_grid`` setting: one whole number (nr = nz) or two, each >= 3'''
-    v = list(value) if isinstance(value, (list, tuple, np.ndarray)) else [value, value]
+def _output_grid(K):
+    '''``(nr, nz)`` of the written g-file: the settings ``nr`` and ``nz``, each a whole number >= 3'''
     out = []
-    for x in v:
+    for name in ("nr", "nz"):
+        x = K[name]
         ok = not isinstance(x, (bool, np.bool_, str, bytes)) and isinstance(x, (int, float, np.integer, np.floating))
         if not ok or not np.isfinite(float(x)) or float(x) != int(x) or int(x) < 3:
-            out = None
-            break
+            raise KineticOverrideRefused(f"{name}: a whole number >= 3, not {x!r}")
         out.append(int(x))
-    if out is None or len(out) != 2:
-        raise KineticOverrideRefused(f"output_grid: one whole number >= 3 (nr = nz) or two (nr, nz), not {value!r}")
     return tuple(out)
 
 
@@ -1213,26 +1210,29 @@ def _output_edge(K):
 
 
 def _check_grid_settings(K, overrides):
-    '''The point count ``profile_points``, the finite-element order ``fe_order`` and the g-file grid
-    ``output_grid`` of the resolved settings ``K`` checked before anything is read; ``profile_points`` with a
-    different ``profile_grid_points`` override is refused (it sets that grid itself).'''
+    '''The point count ``npsi``, the finite-element orders ``order`` and ``export_order`` and the g-file grid
+    ``nr``, ``nz`` of the resolved settings ``K`` checked before anything is read; ``npsi`` with a different
+    ``profile_grid_points`` override is refused (it sets that grid itself).'''
     from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import check_profile_points
     from OpenFUSIONToolkit.TokaMaker.kinetic.forward import check_fe_order
     from . import profiles as pr
     try:
-        check_fe_order(K["fe_order"])
+        check_fe_order(K["order"])
         try:
-            check_fe_order(K["export_fe_order"])
+            check_fe_order(K["export_order"])
         except ValueError as e:
-            raise ValueError(f"export_fe_order: {e}".replace("fe_order must", "the export order must")) from None
-        if K["profile_points"] is not None:
-            n = check_profile_points(K["profile_points"])
+            raise ValueError(f"export_order: {e}".replace("order must", "the export order must", 1)) from None
+        if K["npsi"] is not None:
+            try:
+                n = check_profile_points(K["npsi"])
+            except ValueError as e:
+                raise ValueError(str(e).replace("profile_points must", "npsi must", 1)) from None
             if "profile_grid_points" in overrides and overrides["profile_grid_points"] != n:
-                raise ValueError(f"profile_points = {n} sets the input profile grid itself: drop the "
+                raise ValueError(f"npsi = {n} sets the input profile grid itself: drop the "
                                  f"profile_grid_points override ({overrides['profile_grid_points']!r})")
     except ValueError as e:
         raise KineticOverrideRefused(str(e)) from None
-    _output_grid(K["output_grid"])
+    _output_grid(K)
     _output_edge(K)
     if K["profile_resample"] not in pr.PROFILE_RESAMPLE_METHODS:
         raise KineticOverrideRefused(f"profile_resample must be one of {pr.PROFILE_RESAMPLE_METHODS}, not "
@@ -1242,7 +1242,8 @@ def _check_grid_settings(K, overrides):
 
 
 def _profile_points_record(n):
-    '''``record["profile_points"]``: the grids the point count ``n`` set, and the grids it does not set'''
+    '''``record["npsi"]``: the grids the point count ``n`` (the ``npsi`` setting) set, and the grids it does not
+    set'''
     from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import profile_point_values
     grids = {"current_model." + k: v for k, v in profile_point_values(n).items()}
     grids.update({"profile_grid_points (input profiles, fast-ion density)": n, "anchor g-file geometry npsi": n,
@@ -1251,7 +1252,7 @@ def _profile_points_record(n):
             "not_set": {"current_model.n_cmp": "the pass-consistency comparison grid (part of the criterion)",
                         "current_model.q_check": "the q-consistency check's points (part of the criterion)",
                         "current_model.n_layer, knot_settings.n_layer_knots": "the outer layer's own rule",
-                        "output_grid": "the written g-file's grid (an output setting)"}}
+                        "nr, nz": "the written g-file's grid (output settings)"}}
 
 
 def _file_points_grid(x, fgrid, on, coordinate):
@@ -1309,7 +1310,7 @@ def _export_record_start(export_mesh, K):
     if export_mesh is None:
         return {"on": False, "setting": "export_mesh=False"}
     return {"on": True, "mesh": dict(path=os.path.abspath(str(export_mesh)), sha256=_sha256(export_mesh)),
-            "fe_order": int(K["export_fe_order"]), "fe_order_setting": "export_fe_order"}
+            "order": int(K["export_order"]), "order_setting": "export_order"}
 
 
 def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mesh_gfile, mesh):
@@ -1325,9 +1326,9 @@ def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mes
                                       "environment and thread count as the fit)", gfile_written=False)
     xrec["files"] = ({} if fit_mesh_gfile is None else
                      {os.path.basename(fit_mesh_gfile): dict(solve="fit", mesh_sha256=_sha256(mesh),
-                                                             fe_order=int(K["fe_order"]))})
+                                                             order=int(K["order"]))})
     try:
-        gs_x, srec = X.setup_export_solver(env, load_gs_mesh(export_mesh), K["export_fe_order"], fm.F0,
+        gs_x, srec = X.setup_export_solver(env, load_gs_mesh(export_mesh), K["export_order"], fm.F0,
                                            dict(fm.settings.vsc), fm.settings.lcfs_cut_cells,
                                            fm.settings.solver_maxits)
         xrec["solver_setup"] = srec
@@ -1365,17 +1366,17 @@ def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mes
     gfile = None
     if out_dir is not None:
         gfile = os.path.join(out_dir, "fit.geqdsk")
-        nr, nz = _output_grid(K["output_grid"])
+        nr, nz = _output_grid(K)
         center = res.fit.record["center"]
         asm = center["res"].assembly or {}
         xrec["eqdsk"] = dict(X.write_kinetic_geqdsk(gs_x, gfile, center["res"].solve.record["p_sep"],
                                                     res.fit.record["forward"]["rows"]["orientation"],
                                                     pressure_factor=asm.get("pressure_factor"),
                                                     convention="facility", nr=nr, nz=nz, **_output_edge(K)),
-                             path=gfile, sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="output_grid"))
+                             path=gfile, sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="nr, nz"))
         xrec["gfile_written"] = True
         xrec["files"]["fit.geqdsk"] = dict(solve="export", mesh_sha256=xrec["mesh"]["sha256"],
-                                           fe_order=int(K["export_fe_order"]))
+                                           order=int(K["export_order"]))
         paths["export_gfile"] = gfile
     xrec["wall_s"] = round(time.perf_counter() - t0, 3)
     return gfile
@@ -1663,7 +1664,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     @param mesh TokaMaker mesh file of the fit (required, no default: a mesh that resolves the pedestal)
     @param export_mesh TokaMaker mesh file of the export solve, or ``False`` (required, no default: one of the two
     must be given).  A file: after a converged fit, its final state is solved ONCE on this mesh at the order
-    ``export_fe_order`` (default 3) in the fit's own profile form (the ``<j_phi>`` and P' tables, Ip and pax targets
+    ``export_order`` (default 3) in the fit's own profile form (the ``<j_phi>`` and P' tables, Ip and pax targets
     of the fit's final solve, the fit's separatrix as isoflux points, the fit's coil rows with targets at the fitted
     currents, psi of the fit as the start; :mod:`OpenFUSIONToolkit.TokaMaker.kinetic.export`), at the fit's own
     solver settings; no consistency passes.  The export solve's equilibrium is then the written g-file
@@ -1708,7 +1709,14 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     only when the slice time lies inside the node's time range); a stated unit wins over the module's
     @param ida_lite_time_unit Unit of the IDA-lite file's time (the files state none; ``"ms"``)
     @param label Label of the fit (default ``"<discharge>@<ms>"``)
-    @param overrides Keys of KINETIC_DEFAULTS; anything else is refused (:class:`KineticOverrideRefused`)
+    @param overrides Keys of KINETIC_DEFAULTS; anything else is refused (:class:`KineticOverrideRefused`).  The
+    names follow TokaMaker's own arguments: ``order`` and ``export_order`` (``setup_model(order=)``) are the
+    finite-element orders of the fit's solves and of the export solve; ``nr``, ``nz`` (``save_eqdsk``) the grid of
+    the written g-file; ``npsi`` the number of psi_N points of every flux-function grid of the fit, not only the
+    flux-surface-average surfaces: the solver knots (the P' and FF' tables), the input profiles
+    (``profile_grid_points``), the physics grid, the flux-surface-average geometry (surfaces and rho points), the
+    current-diffusion cells (``npsi`` - 1), the anchor g-file geometry and the starting current
+    (``record["npsi"]`` lists them)
     @result :class:`KineticSliceFit`
     '''
     if on_refusal not in ON_REFUSAL:
@@ -1898,12 +1906,12 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
         er_from = er["source"]
     else:
         mse_er = None
-    npts = K["profile_points"]
+    npts = K["npsi"]
     eq_opts = dict(gfile=gpath, cocos="by_ip_sign")
     if npts is not None:
         npts = int(npts)
         eq_opts.update(geometry=dict(npsi=npts, nrho=npts), start_points=npts)
-        rec["profile_points"] = _profile_points_record(npts)
+        rec["npsi"] = _profile_points_record(npts)
     ki = kinetic_inputs(data, t, measurements=meas, mse_er=mse_er, equilibrium=eq_opts)
     if efit_er:
         mt = ki["slice_tables"].tables["mse"].meta
@@ -2075,7 +2083,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     machine = {"name": "DIII-D", "vsc": dict(K["vsc"]), "r0": r0}
     sl = kinetic_slice_data(ms, kin, src, np.asarray(eq["boundary"], float), ki["F0"], start=eq["start"],
                             reference_points=None, initial_profiles=(xj, jj, pg))
-    fwd = ForwardSettings(vsc=dict(K["vsc"]), fe_order=K["fe_order"])
+    fwd = ForwardSettings(vsc=dict(K["vsc"]), order=K["order"])
     model_settings = None if npts is None else CurrentModelSettings(profile_points=npts)
     inputs = dict(kinetic_inputs=ki, ida_lite=ida, kinetics=kin, kinetics_pass0=kin0, sources=src, beams=beams,
                   beam_optics=optics, beam_model=model, beam_sources=s, slice_data=sl, machine=machine,
@@ -2117,9 +2125,9 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
             if converged and export_mesh is not None:
                 name = FIT_MESH_GFILE
             gfile = fit_mesh_gfile = os.path.join(out_dir, name)
-            nr, nz = _output_grid(K["output_grid"])
+            nr, nz = _output_grid(K)
             rec["eqdsk"] = dict(res.save_geqdsk(gfile, convention="facility", nr=nr, nz=nz, **_output_edge(K)),
-                                path=gfile, sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="output_grid"))
+                                path=gfile, sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="nr, nz"))
             paths["fit_gfile"] = gfile
     if export_mesh is not None:
         stage[0] = "export"
