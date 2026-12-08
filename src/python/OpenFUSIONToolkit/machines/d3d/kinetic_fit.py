@@ -97,7 +97,8 @@ from typing import Optional
 import numpy as np
 
 from . import shot_file as sf
-from .fetch import FetchError, FetchPlan, _plain, _ssh, compose_copy, fetch_discharge, run_command, run_fetch
+from .fetch import (FetchError, FetchPlan, _plain, _shell_join, _ssh, compose_copy, fetch_discharge, run_command,
+                    run_fetch)
 from .kinetic_defaults import KINETIC_DEFAULTS, KINETIC_DEFAULTS_VERSION
 
 
@@ -272,10 +273,11 @@ def compose_kfile_generation(discharge, times, *, efit_tree, host, server, scrat
     rdir = posixpath.join(scratch_dir, f"d3d_kfile_{discharge}_{key}")
     q = shlex.quote
     snap = "efit_snap.dat"
-    parts = [shlex.join(["mkdir", "-p", "--", rdir]), shlex.join(["cd", "--", rdir])] + [shlex.join(c) for c in setup]
-    parts.append(shlex.join([python, "-c", _REMOTE_SNAP, server, tree, str(discharge), snap, str(int(mse_usecer)),
-                             str(int(mse_certree))]))
-    efit = [shlex.join(c) + " >/dev/null 2>&1" for c in efit_setup]
+    parts = ([_shell_join(["mkdir", "-p", "--", rdir]), _shell_join(["cd", "--", rdir])]
+             + [_shell_join(c) for c in setup])
+    parts.append(_shell_join([python, "-c", _REMOTE_SNAP, server, tree, str(discharge), snap, str(int(mse_usecer)),
+                              str(int(mse_certree))]))
+    efit = [_shell_join(c) + " >/dev/null 2>&1" for c in efit_setup]
     efit.append("export link_efit=" + q(support))
     for ms in t_ms:
         kn, log = kfile_name(discharge, ms), f"efit_mode5_{ms:05d}.log"
@@ -284,8 +286,8 @@ def compose_kfile_generation(discharge, times, *, efit_tree, host, server, scrat
         efit.append(f"test -s {q(kn)} || {{ echo {q('EFIT mode 5 wrote no k-file ' + kn + '; end of its log:')} >&2 "
                     f"; tail -n 20 {q(log)} >&2 ; exit 3 ; }}")
     script = " && ".join(parts) + " && ( " + " ; ".join(efit) + " )"
-    gen = [("generate", remote(shlex.join(["bash", "-l", "-c", script])), int(timeout_s) * len(t_ms) + 600, None)]
-    clean = [("remove_scratch", remote(shlex.join(["rm", "-rf", "--", rdir])), 120, None)]
+    gen = [("generate", remote(_shell_join(["bash", "-l", "-c", script])), int(timeout_s) * len(t_ms) + 600, None)]
+    clean = [("remove_scratch", remote(_shell_join(["rm", "-rf", "--", rdir])), 120, None)]
     if check is not None:
         gen, clean = [check] + gen, [check] + clean
     mode = "may open new connections (allow_new_login=True)" if allow_new_login else "existing connection only"
@@ -344,9 +346,9 @@ def compose_tree_check(discharge, trees, *, host, server, control_path=None, set
     server, python = _plain("server", server), _plain("python", python)
     if isinstance(setup, str) or any(isinstance(c, str) or not c for c in setup):
         raise ValueError("compose_tree_check: setup is a list of argument vectors (lists of words)")
-    parts = [shlex.join([_plain("setup word", w) for w in c]) for c in setup]
-    parts.append(shlex.join([python, "-c", _REMOTE_TREE_CHECK, server, str(discharge)] + trees))
-    steps = [("tree_check", remote(shlex.join(["bash", "-l", "-c", " && ".join(parts)])), int(timeout_s), None)]
+    parts = [_shell_join([_plain("setup word", w) for w in c]) for c in setup]
+    parts.append(_shell_join([python, "-c", _REMOTE_TREE_CHECK, server, str(discharge)] + trees))
+    steps = [("tree_check", remote(_shell_join(["bash", "-l", "-c", " && ".join(parts)])), int(timeout_s), None)]
     if check is not None:
         steps = [check] + steps
     mode = "may open new connections (allow_new_login=True)" if allow_new_login else "existing connection only"
@@ -524,23 +526,23 @@ def compose_beam_description(discharge, *, trim_window, host, scratch_dir, local
     out = f"nbi_ods_{discharge}.h5"
     q = shlex.quote
     log = q(_BEAM_LOG)
-    parts = [shlex.join(["mkdir", "-p", "--", rdir]), shlex.join(["cd", "--", rdir]),
-             shlex.join(["rm", "-f", "--", out, _BEAM_LOG]),
+    parts = [_shell_join(["mkdir", "-p", "--", rdir]), _shell_join(["cd", "--", rdir]),
+             _shell_join(["rm", "-f", "--", out, _BEAM_LOG]),
              f"printf %s {q(OMFIT_BEAM_SCRIPT)} > {q(_BEAM_SCRIPT_NAME)}"]
-    run = [shlex.join(c) + f" >> {log} 2>&1" for c in setup]
+    run = [_shell_join(c) + f" >> {log} 2>&1" for c in setup]
     if pp:
         run.append("export PYTHONPATH=" + q(":".join(pp)) + '"${PYTHONPATH:+:$PYTHONPATH}"')
     args = [_BEAM_SCRIPT_NAME, f"shot={discharge}", f"output_path={rdir!r}", f"trim_tmin={tmin!r}",
             f"trim_tmax={tmax!r}"]
-    run.append(f"OPENBLAS_NUM_THREADS=1 timeout {int(timeout_s)} {shlex.join(cmd + args)} >> {log} 2>&1")
+    run.append(f"OPENBLAS_NUM_THREADS=1 timeout {int(timeout_s)} {_shell_join(cmd + args)} >> {log} 2>&1")
     run.append("rc=$?")
     msg = (f"OMFIT gave no beam description {out} (its exit code follows; 124: timed out after {int(timeout_s)} s); "
            "end of its log:")
     run.append(f'test "$rc" = 0 && test -s {q(out)} || {{ echo {q(msg)} "$rc" >&2 ; tail -n 60 {log} >&2 ; '
                "exit 3 ; }")
     script = " && ".join(parts) + " && ( " + " ; ".join(run) + " )"
-    gen = [("generate", remote(shlex.join(["bash", "-l", "-c", script])), int(timeout_s) + 600, None)]
-    clean = [("remove_scratch", remote(shlex.join(["rm", "-rf", "--", rdir])), 120, None)]
+    gen = [("generate", remote(_shell_join(["bash", "-l", "-c", script])), int(timeout_s) + 600, None)]
+    clean = [("remove_scratch", remote(_shell_join(["rm", "-rf", "--", rdir])), 120, None)]
     if check is not None:
         gen, clean = [check] + gen, [check] + clean
     mode = "may open new connections (allow_new_login=True)" if allow_new_login else "existing connection only"

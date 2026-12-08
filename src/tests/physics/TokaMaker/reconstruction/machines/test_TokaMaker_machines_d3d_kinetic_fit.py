@@ -292,6 +292,20 @@ def inputs(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------ k-file generation
+def test_shell_join_equals_shlex_join():
+    '''The command lines of the remote steps are the words quoted and joined exactly as shlex.join (Python 3.8)
+    does; the module's own helper keeps them on Python 3.7.'''
+    from OpenFUSIONToolkit.machines.d3d.fetch import _shell_join
+    cases = [[], [""], ["cat", "--", "/home/u/a b.h5"], ["bash", "-l", "-c", "a && b; echo $HOME 'x' \"y\""],
+             ["python", "-c", d3d.kinetic_fit._REMOTE_SNAP, "server", "TREE", "1", "snap.dat", "0", "2"],
+             ["rm", "-rf", "--", "~/scratch/*", "it's", "tab\tx", "new\nline", "\u00e9"]]
+    expected = [" ".join(shlex.quote(x) for x in c) for c in cases]
+    assert [_shell_join(c) for c in cases] == expected
+    assert _shell_join(iter(["a b", "c"])) == "'a b' c"
+    if hasattr(shlex, "join"):
+        assert [shlex.join(c) for c in cases] == expected
+
+
 def test_snap_namelist_edit():
     '''Every line setting one of the switches (any case) is removed; write_kfile on and the MSE E_r switches (EFIT's
     own E_r correction off by default) are inserted before the closing '/'; refused without &efitin or '/'.'''

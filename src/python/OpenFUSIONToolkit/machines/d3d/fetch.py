@@ -362,6 +362,11 @@ class Connection:
                     allow_new_login=self.allow_new_login)
 
 
+def _shell_join(argv):
+    '''The words ``argv`` as one shell command line, each ``shlex.quote``-d (``shlex.join``, which needs Python 3.8)'''
+    return " ".join(shlex.quote(x) for x in argv)
+
+
 def _plain(name, s):
     if not isinstance(s, str) or not s:
         raise ValueError(f"compose_fetch: {name} is required (a non-empty string; no default)")
@@ -430,9 +435,9 @@ def compose_fetch(discharge, spec, *, host, scratch_dir, server, local_dir, cont
     remote_file = posixpath.join(scratch_dir, f"d3d_{discharge}_{_pull_key(discharge, spec)}.npz")
     pull = [["mkdir", "-p", "--", scratch_dir]] + setup + \
         [[python, "-c", _REMOTE_PULL, server, json.dumps(spec), remote_file, str(discharge)]]
-    pull_cmd = shlex.join(["bash", "-l", "-c", " && ".join(shlex.join(c) for c in pull)])
+    pull_cmd = _shell_join(["bash", "-l", "-c", " && ".join(_shell_join(c) for c in pull)])
     result = os.path.join(local_dir, os.path.basename(remote_file))
-    back = shlex.join(["cat", "--", remote_file]) + " && " + shlex.join(["rm", "-f", "--", remote_file])
+    back = _shell_join(["cat", "--", remote_file]) + " && " + _shell_join(["rm", "-f", "--", remote_file])
     steps = [("pull", remote(pull_cmd), int(timeout_s), None), ("fetch_result", remote(back), 900, result)]
     if check is not None:
         steps = [s for step in steps for s in (check, step)]
@@ -450,7 +455,7 @@ def compose_copy(discharge, remote_path, *, host, local_dir, control_path=None, 
     if not remote_path.startswith("/") or ".." in remote_path.split("/") or remote_path.endswith("/"):
         raise ValueError("compose_copy: remote_path must be an absolute file path without '..'")
     result = os.path.join(local_dir, posixpath.basename(remote_path))
-    steps = [("copy", remote(shlex.join(["cat", "--", remote_path])), int(timeout_s), result)]
+    steps = [("copy", remote(_shell_join(["cat", "--", remote_path])), int(timeout_s), result)]
     if check is not None:
         steps = [check] + steps
     return FetchPlan(discharge=int(discharge), spec=[("", remote_path)], steps=steps, result=result,
