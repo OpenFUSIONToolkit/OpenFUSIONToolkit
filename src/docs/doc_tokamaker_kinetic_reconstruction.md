@@ -810,6 +810,17 @@ zero the PCHIP slope at the axis; `ends_yielded` in the record). No file point i
 file points are both kept. The solver knots keep 0 and 1 exactly and refuse a source point closer than `min_gap` to
 0 without being 0 (none can be with the default window from 0.9). N (`npsi`, or the grids' own counts)
 keeps its meaning: the uniform part of each grid.
+Within one consistent solve (one call of the pass-consistency loop, `current_model.consistent_solve`) the merge
+decides once which uniform points it removes. The uniform points move with each pass's equilibrium and the file
+points do not, so a uniform point lying about `min_gap` from a file point would otherwise be removed on one pass and
+kept on the next; derivative estimates at that surface depend on the spacing of the neighboring points, and the
+loop could alternate between the two grids without becoming consistent. The first merge of the physics grid and of
+the knots in a solve therefore decides by the rule above, and every later pass of that solve removes the same
+uniform points (by their index in the rule; they still move with the equilibrium); the next solve decides afresh.
+A kept uniform point that comes within 1e-9 in psi_N of a file point (one surface) is removed for the rest of the
+solve, so no grid holds two points at one place. Each pass record gives the merge (`merge_hold`: decided or held,
+the points removed, how many the plain rule would have decided differently on that pass, and the removals by the
+1e-9 guard), and the fit record's `center0` and `final_center` give the counts of that solve.
 `fit.record['file_points_in_grids']` gives the counts of the input grid; the fit record's assembly gives those of
 the knots (`knots['source_points']`) and the physics grid (`physics_grid`). `file_points_in_grids=False` gives the
 uniform grids alone (the earlier grids, bit for bit). At the lower level the kinetic inputs carry the points as
