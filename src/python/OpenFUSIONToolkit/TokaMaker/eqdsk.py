@@ -214,31 +214,37 @@ def _read_geqdsk(filename):
 # GEQDSK writer
 # ---------------------------------------------------------------------------
 
-def _geqdsk_field(v):
+def _geqdsk_field(v, name=None):
     r'''! One 16 character gEQDSK field
 
     Values whose magnitude is below 1E-99 are written as zero, as in the Fortran writer, since a three
-    digit exponent would widen the field; values of 1E100 or more raise `ValueError`.
+    digit exponent would widen the field; values of 1E100 or more, NaN and infinite values raise `ValueError`.
 
     @param v Value
+    @param name Name of the quantity, for the error message (None: not named)
     @result Field text
     '''
+    if not np.isfinite(v):
+        raise ValueError("{0}: the value {1} is not finite and cannot be written to a gEQDSK file".format(
+            name or "value", v))
     if (v != 0.0) and (abs(v) < 1.E-99):
         v = 0.0
     field = f"{v:16.9E}"
-    if np.isfinite(v) and len(field) - field.rfind("E") > 4:
+    if len(field) - field.rfind("E") > 4:
         raise ValueError("Value {0} does not fit a gEQDSK field".format(v))
     return field
 
 
-def _write_fortran_block(stream, values):
+def _write_fortran_block(stream, values, name=None):
     r'''! Write *values* in standard GEQDSK format (5 per line, 16 chars each, see `_geqdsk_field`)
 
     @param stream Open text stream to write to
     @param values 1-D sequence of floats to serialise
+    @param name Name of the block (a string) or of each value (a list), for the error messages
     '''
     for i, v in enumerate(values):
-        stream.write(_geqdsk_field(v))
+        stream.write(_geqdsk_field(v, name[i] if isinstance(name, (list, tuple)) else
+                                   (None if name is None else f"{name}[{i}]")))
         if (i + 1) % 5 == 0:
             stream.write("\n")
     if len(values) % 5 != 0:
@@ -264,13 +270,15 @@ def _write_geqdsk_to_stream(g, stream):
         g["CURRENT"], g["SIMAG"], 0.0, g["RMAXIS"], 0.0,
         g["ZMAXIS"], 0.0, g["SIBRY"], 0.0, 0.0,
     ]
-    _write_fortran_block(stream, scalars)
+    _write_fortran_block(stream, scalars, ["RDIM", "ZDIM", "RCENTR", "RLEFT", "ZMID", "RMAXIS", "ZMAXIS", "SIMAG",
+                                           "SIBRY", "BCENTR", "CURRENT", "SIMAG", "XDUM", "RMAXIS", "XDUM", "ZMAXIS",
+                                           "XDUM", "SIBRY", "XDUM", "XDUM"])
 
     for name in ("FPOL", "PRES", "FFPRIM", "PPRIME"):
-        _write_fortran_block(stream, g[name])
+        _write_fortran_block(stream, g[name], name)
 
-    _write_fortran_block(stream, g["PSIRZ"].ravel())
-    _write_fortran_block(stream, g["QPSI"])
+    _write_fortran_block(stream, g["PSIRZ"].ravel(), "PSIRZ")
+    _write_fortran_block(stream, g["QPSI"], "QPSI")
 
     nbbbs = int(g.get("NBBBS", len(g.get("RBBBS", []))))
     nlim = int(g.get("LIMITR", len(g.get("RLIM", []))))
@@ -280,13 +288,13 @@ def _write_geqdsk_to_stream(g, stream):
         bnd = np.empty(2 * nbbbs)
         bnd[0::2] = g["RBBBS"][:nbbbs]
         bnd[1::2] = g["ZBBBS"][:nbbbs]
-        _write_fortran_block(stream, bnd)
+        _write_fortran_block(stream, bnd, "RBBBS/ZBBBS")
 
     if nlim > 0:
         lim = np.empty(2 * nlim)
         lim[0::2] = g["RLIM"][:nlim]
         lim[1::2] = g["ZLIM"][:nlim]
-        _write_fortran_block(stream, lim)
+        _write_fortran_block(stream, lim, "RLIM/ZLIM")
 
     # --- Optional extended blocks (KVTOR/RVTOR/NMASS, PRESSW, PWPRIM,
     # DMION, RHOVN).  Emitted only when the dict contains them, so
@@ -297,17 +305,17 @@ def _write_geqdsk_to_stream(g, stream):
         kvtor = int(g["KVTOR"])
         rvtor = float(g["RVTOR"])
         nmass = int(g["NMASS"])
-        stream.write(f" {kvtor:5d} {_geqdsk_field(rvtor)} {nmass:5d}\n")
+        stream.write(f" {kvtor:5d} {_geqdsk_field(rvtor, 'RVTOR')} {nmass:5d}\n")
 
         if kvtor > 0 and "PRESSW" in g and "PWPRIM" in g:
-            _write_fortran_block(stream, g["PRESSW"])
-            _write_fortran_block(stream, g["PWPRIM"])
+            _write_fortran_block(stream, g["PRESSW"], "PRESSW")
+            _write_fortran_block(stream, g["PWPRIM"], "PWPRIM")
 
         if nmass > 0 and "DMION" in g:
-            _write_fortran_block(stream, g["DMION"])
+            _write_fortran_block(stream, g["DMION"], "DMION")
 
         if "RHOVN" in g and len(g["RHOVN"]) > 0:
-            _write_fortran_block(stream, g["RHOVN"])
+            _write_fortran_block(stream, g["RHOVN"], "RHOVN")
 
 
 def write_geqdsk(g, filename):

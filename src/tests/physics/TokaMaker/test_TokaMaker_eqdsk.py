@@ -5,6 +5,7 @@
 #------------------------------------------------------------------------------
 # TokaMaker tests: g-file and p-file readers/writers and COCOS conversion in TokaMaker.eqdsk
 import os
+import re
 import pytest
 import numpy as np
 from tokamaker_testing import validate_dict, load_fixture
@@ -271,6 +272,29 @@ def test_eqdsk_write_exponent_range(tmp_path):
     with pytest.raises(ValueError):
         write_geqdsk(raw, str(tmp_path / 'huge.geqdsk'))
     assert not (tmp_path / 'huge.geqdsk').exists()
+
+
+def test_eqdsk_write_refuses_non_finite(tmp_path):
+    '''write_geqdsk refuses a NaN or infinite value, naming the quantity, before the file is opened'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import read_geqdsk, write_geqdsk
+    raw0 = dict(read_geqdsk(os.path.join(test_dir, 'ITER_test.eqdsk'))._raw)
+    existing = tmp_path / 'existing.geqdsk'
+    write_geqdsk(raw0, str(existing))
+    before = existing.read_bytes()
+    for key, i, bad, label in (('PRES', 3, np.nan, 'PRES[3]'), ('QPSI', 0, np.inf, 'QPSI[0]'),
+                               ('PSIRZ', 7, -np.inf, 'PSIRZ[7]'), ('CURRENT', None, np.nan, 'CURRENT')):
+        raw = dict(raw0)
+        if i is None:
+            raw[key] = bad
+        else:
+            raw[key] = np.array(raw0[key], dtype=float)
+            raw[key].ravel()[i] = bad
+        with pytest.raises(ValueError, match=re.escape(label) + ": the value .* is not finite"):
+            write_geqdsk(raw, str(existing))
+        assert existing.read_bytes() == before
+        with pytest.raises(ValueError, match="not finite"):
+            write_geqdsk(raw, str(tmp_path / 'bad.geqdsk'))
+        assert not (tmp_path / 'bad.geqdsk').exists()
 
 
 def test_eqdsk_cocos_bytes_roundtrip():
