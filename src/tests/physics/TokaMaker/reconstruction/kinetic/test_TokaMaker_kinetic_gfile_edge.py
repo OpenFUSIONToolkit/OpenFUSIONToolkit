@@ -114,8 +114,9 @@ def child(out):
     res["ref_old_sha"] = _sha("ref_old.geqdsk")
     # facility convention, both current directions (the text conversion with its read-back sign checks)
     res["facility"] = {}
+    sbt = float(np.sign(read_eqdsk("default.geqdsk")["bcentr"]))
     for sip in (1.0, -1.0):
-        o = Orientation(sip, 1.0).record()
+        o = Orientation(sip, sbt).record()
         rec = X.write_kinetic_geqdsk(gs, f"fac_{int(sip):+d}.geqdsk", p_sep, o, convention="facility", nr=65, nz=65)
         g = read_eqdsk(f"fac_{int(sip):+d}.geqdsk")
         res["facility"][str(sip)] = dict(checks={k: v["pass"] for k, v in rec["facility"]["sign_checks"].items()},

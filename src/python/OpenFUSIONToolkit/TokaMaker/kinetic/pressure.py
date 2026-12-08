@@ -236,8 +236,8 @@ def save_full_pressure_eqdsk(eq, filename, p_sep, pressure_factor=None, lcfs_pad
 
 
 def gfile_header_fluxes(text):
-    """``(SIMAG, SIBRY)`` of a g-file's text (the third and fourth values of its second line, 5e16.9)."""
-    line = text.splitlines()[1]
+    """``(SIMAG, SIBRY)`` of a g-file's text (the third and fourth values of its second line of numbers, 5e16.9)."""
+    line = text.splitlines()[2]
     vals = [float(line[16 * i:16 * (i + 1)]) for i in range(5)]
     return vals[2], vals[3]
 
