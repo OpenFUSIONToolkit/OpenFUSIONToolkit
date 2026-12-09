@@ -121,12 +121,13 @@ class RailgunCase:
         '''Voltage-driven snowplow speed at transverse location s'''
         return (self.efield(s)**2/(2.*MU0*self.params['rho0']))**0.25
 
-    def piston_speed(self, s):
-        '''Speed of a magnetic piston driving a shock at transverse location s'''
+    def piston_speed(self, s, efield=None):
+        '''Speed of a magnetic piston driving a shock at transverse location s (or for a given E-field)'''
         rho0 = self.params['rho0']
         p0 = self.params['p0']
         c0 = np.sqrt(GAMMA*p0/rho0)
-        efield = self.efield(s)
+        if efield is None:
+            efield = self.efield(s)
 
         def shock_speed(v):
             return (GAMMA+1.)/4.*v + np.sqrt(((GAMMA+1.)/4.*v)**2 + c0**2)
@@ -135,12 +136,18 @@ class RailgunCase:
             return (efield/v)**2/(2.*MU0) - p0 - rho0*shock_speed(v)*v
         return brentq(balance, 1.E-3*c0, 1.E3*c0)
 
-    def flat_sheet_speed(self):
-        '''Snowplow speed for a flat sheet spanning the whole gap'''
+    def flat_sheet_efield(self):
+        '''Effective E-field for a flat sheet spanning the whole gap, from the area-averaged magnetic pressure'''
         if self.coax:
             ri, ro = self.gap
-            return (self.params['voltage']**2/(MU0*self.params['rho0']*(ro**2-ri**2)*np.log(ro/ri)))**0.25
-        return self.snowplow_speed(0.)
+            return self.params['voltage']*np.sqrt(2./((ro**2-ri**2)*np.log(ro/ri)))
+        return self.efield(0.)
+
+    def flat_sheet_speeds(self):
+        '''Snowplow and piston speeds for a flat sheet spanning the whole gap'''
+        efield = self.flat_sheet_efield()
+        v_sp = (efield**2/(2.*MU0*self.params['rho0']))**0.25
+        return v_sp, self.piston_speed(0., efield=efield)
 
     def profile(self, field, itime, s0, width=8.E-3, nbins=200):
         '''Average a field over points near transverse location s0, binned in x'''
@@ -223,6 +230,12 @@ def main():
     if len(cases) == 0:
         parser.error('At least one of --slab or --coax is required')
 
+    # Plot times for the centerline profiles and field maps
+    if options.time is None:
+        itimes = [c.times.shape[0]-1 for c in cases]
+    else:
+        itimes = [np.argmin(np.abs(c.times-options.time)) for c in cases]
+
     # Sheet trajectories and speeds
     fig, axes = plt.subplots(1, 2, figsize=(10., 3.8))
     series = []
@@ -252,17 +265,17 @@ def main():
         axes[0].plot(t_fit*1.E6, offset + v_piston*(t_fit - t_fit[0]) + speed*t_fit[0], '--', color=color, linewidth=1.5)
     for case in cases:
         if case.coax:
-            print('Coax, flat sheet: snowplow {0:.1f} km/s'.format(case.flat_sheet_speed()/1.E3))
+            v_sp, v_piston = case.flat_sheet_speeds()
+            print('{0:<24} {1:>10} {2:>10.1f} {3:>10.1f}'.format('Coax, flat sheet', '', v_piston/1.E3, v_sp/1.E3))
     axes[0].axhspan(X_TRACK[0], X_TRACK[1], color='#e8e8e3', zorder=0)
     axes[0].set_xlabel(r't [$\mu$s]')
     axes[0].set_ylabel('Current sheet position [m]')
     axes[0].set_title('Sheet position and speed (dashed/parentheses: piston estimate)', fontsize=10, loc='left', color=TEXT_COLOR)
     axes[0].legend(fontsize=8, frameon=False, loc='upper left')
 
-    # Centerline profiles for the first parallel-plate (or coaxial) case
-    case = cases[-1]
+    # Centerline profiles for the parallel-plate case (or the coaxial case if it is the only one)
+    case, itime = cases[-1], itimes[-1]
     s0 = 0. if not case.coax else 0.5*(case.gap[0]+case.gap[1])
-    itime = case.times.shape[0]//2 if options.time is None else np.argmin(np.abs(case.times-options.time))
     xbins, bbins = case.profile(case.b_perp, itime, s0)
     _, nbins = case.profile(case.n, itime, s0)
     _, vbins = case.profile(case.vx, itime, s0)
@@ -282,10 +295,6 @@ def main():
     plt.close(fig)
 
     # Field maps
-    if options.time is None:
-        itimes = [c.times.shape[0]-1 for c in cases]
-    else:
-        itimes = [np.argmin(np.abs(c.times-options.time)) for c in cases]
     plot_maps(cases, 'J', itimes, os.path.join(options.outdir, 'MUG_railgun_ex-J.png'),
               r'$J_{\perp}$ [MA/m$^2$]')
     plot_maps(cases, 'V', itimes, os.path.join(options.outdir, 'MUG_railgun_ex-V.png'),

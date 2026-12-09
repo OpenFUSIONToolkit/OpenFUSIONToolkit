@@ -15,6 +15,15 @@
 !! resulting \f$ J \times B \f$ force forms a current sheet that sweeps the plasma ahead of it down the channel,
 !! like a snowplow.
 !!
+!! The channel spans \f$ x \in [-0.5, 0.5] \f$ m, with the bias applied at the breech (\f$ x = -0.5 \f$ m). The
+!! electrodes are at \f$ y = \pm 0.05 \f$ m (parallel plate) or at \f$ r = 0.1 \f$ and \f$ 0.2 \f$ m (coaxial, with
+!! \f$ r \f$ measured from the x-axis). The bias field points along \f$ +y \f$ (parallel plate) or radially outward
+!! (coaxial), so \f$ J \times B \f$ pushes the plasma along \f$ +x \f$. Only a thin slice of each geometry is
+!! simulated: the parallel-plate channel is 2 cm thick and periodic in \f$ z \f$, and the coaxial channel is a
+!! 10 degree wedge that is periodic in angle. The parallel-plate case is therefore effectively 2D and the coaxial
+!! case effectively axisymmetric, with no non-axisymmetric modes. Strictly 2D problems like these can be run more
+!! cheaply with \ref doc_mug2d_main "MUG 2D"; this example uses the 3D code to show the 3D workflow.
+!!
 !!\section doc_mug_railgun_phys Physics background
 !!
 !! Accelerators of this type were studied extensively for space propulsion and plasma injection, starting with the
@@ -35,22 +44,39 @@
 !! \f[ v_{sp} = \left( \frac{E^2}{2 \mu_0 \rho_0} \right)^{1/4}, \qquad B = \frac{E}{v_{sp}}. \f]
 !!
 !! For the inputs below (\f$ V = 500 \f$ V across a gap of \f$ h = 10 \f$ cm, deuterium at
-!! \f$ n_0 = 5 \times 10^{19} m^{-3} \f$), \f$ v_{sp} \approx 88 \f$ km/s and \f$ B \approx 0.057 \f$ T. This is
-!! about Mach 2.8 relative to the initial 6 eV plasma, so the sheet drives a shock ahead of it.
+!! \f$ n_0 = 5 \times 10^{19} m^{-3} \f$), \f$ v_{sp} \approx 88 \f$ km/s and \f$ B \approx 0.057 \f$ T. The model is
+!! single-temperature (`te_factor=1` by default), so \f$ T_e = T_i = 6 \f$ eV and the initial sound speed is
+!! \f$ c_s = \sqrt{\gamma (T_e + T_i) / m_i} \approx 31 \f$ km/s. The sheet therefore moves at about Mach 2.8 and drives
+!! a shock ahead of it.
 !!
-!! The snowplow model assumes the swept-up plasma is compressed into an infinitely thin layer. At this Mach number the
-!! shock only compresses the plasma by a factor of about 3.3, so the swept-up plasma forms a layer that grows
-!! between the shock and the sheet. Treating the sheet as a magnetic piston moving at \f$ v \f$, the pressure behind the
-!! shock must balance the magnetic pressure, \f$ B^2 / 2 \mu_0 = p_0 + \rho_0 u_s v \f$, where the shock speed
+!! The snowplow model assumes the swept-up plasma is compressed into an infinitely thin layer. Treating the sheet
+!! instead as a magnetic piston moving at \f$ v \f$, the pressure behind the shock must balance the magnetic pressure,
+!! \f$ B^2 / 2 \mu_0 = p_0 + \rho_0 u_s v \f$, where the shock speed
 !! \f$ u_s = \frac{\gamma+1}{4} v + \sqrt{\left(\frac{\gamma+1}{4} v\right)^2 + c_s^2} \f$ follows from the
-!! Rankine-Hugoniot relations and \f$ c_s \f$ is the initial sound speed. With \f$ E = v B \f$ this gives a piston
-!! speed of 79 km/s, about 10% below the snowplow estimate, with the shock running ahead at 114 km/s.
+!! Rankine-Hugoniot relations. With \f$ E = v B \f$ this gives a piston speed of 79 km/s, about 10% below the snowplow
+!! estimate, with the shock running ahead at \f$ u_s \approx 114 \f$ km/s (shock Mach number 3.7). At this shock Mach
+!! number the plasma is compressed by only a factor of about 3.3, so the swept-up plasma forms a layer that grows
+!! between the shock and the sheet.
 !!
 !! In the coaxial case the bias field varies as \f$ E = V/(r \ln(r_o/r_i)) \f$. Applying the estimate above at
 !! each radius gives \f$ v \propto r^{-1/2} \f$ (105 km/s at the inner electrode and 75 km/s at the outer
 !! electrode for these inputs), so the sheet tilts, with the inner electrode leading. Pressure along the sheet
-!! partially evens out this difference. Treating the sheet as a single flat piston instead gives
-!! \f$ v^4 = V^2 / (\mu_0 \rho_0 (r_o^2 - r_i^2) \ln(r_o/r_i)) \f$, which is \f$ \approx 87 \f$ km/s.
+!! partially evens out this difference. Treating the sheet as a single flat sheet instead, and balancing the
+!! magnetic pressure averaged over its area, gives a snowplow speed
+!! \f$ v^4 = V^2 / (\mu_0 \rho_0 (r_o^2 - r_i^2) \ln(r_o/r_i)) \f$ of 87 km/s and a piston speed of 78 km/s.
+!!
+!! The main dimensionless parameters, using \f$ v \approx 88 \f$ km/s and the 0.1 m gap, are:
+!!
+!! | Quantity | Value | Meaning |
+!! |----------|-------|---------|
+!! | \f$ R_m = v h / \eta \f$ | ~350 (~3.5 in the entrance region) | Snowplow in the channel, deflagration-like near the breech |
+!! | \f$ Re = v h / \nu \f$ | ~20 | Strongly viscous |
+!! | \f$ Pe = v h / \kappa \f$ | ~9 | Strong thermal conduction |
+!! | \f$ \sqrt{\kappa t} \f$ at 10 \f$ \mu s \f$ | ~0.1 m | Heat diffuses across the whole gap during the run |
+!!
+!! The viscosity, density diffusion and thermal conduction are numerical regularization values chosen for the
+!! mesh resolution, not physical ones. The resistivity is constant (`eta_temp` is not set), so heated plasma does
+!! not become less resistive.
 !!
 !!\section doc_mug_railgun_code Code Walk Through
 !!
@@ -70,11 +96,16 @@ USE xmhd, ONLY: oft_xmhd_driver, oft_xmhd_pop, oft_xmhd_push, xmhd_sub_fields, &
 IMPLICIT NONE
 #include "local.h"
 !! To apply the bias electric field in the MHD simulation, we define a class that inherits from
-!! \ref xmhd::oft_xmhd_driver "oft_xmhd_driver". This class is called at the start of each nonlinear
-!! solve to modify the RHS and initial guess vectors as needed for source terms.
+!! \ref xmhd::oft_xmhd_driver "oft_xmhd_driver". On each time step this class is called after the RHS vector
+!! is formed and before the nonlinear solve, and it can modify the RHS and initial guess vectors as needed for
+!! source terms.
 !!
-!! Here we construct a `source` vector, which holds the surface contribution of the bias E-field to the
-!! B-field time-advance equation, and add it to the RHS with the appropriate voltage on every time step.
+!! In the weak form of Faraday's law, the tangential electric field on the boundary appears only as a surface
+!! term. With perfectly conducting walls (`bbc='bc'`) this term is zero, so adding it back on the breech
+!! imposes the bias there, and the breech acts as the insulating feed gap between the electrodes. Here we
+!! construct a `source` vector, which holds this surface term for a 1 V bias, and add it to the B-field part
+!! of the RHS on every time step. It is multiplied by the time step because the RHS is the time-integrated
+!! residual (see \ref doc_mug_xmhd_eqns_time), and the voltage is taken at the end of the step.
 TYPE, EXTENDS(oft_xmhd_driver) :: bias_esource
   REAL(r8) :: voltage = 1.d0                     ! Bias voltage [V]
   REAL(r8) :: ramp_time = 1.d-6                  ! Voltage ramp time [s]
@@ -94,7 +125,7 @@ END TYPE bias_esource
 !! parallel-plate vs coaxial configurations and compute geometry-specific constants.
 TYPE, EXTENDS(fem_interp) :: bias_einterp
   LOGICAL :: coax = .FALSE. ! Coaxial geometry?
-  REAL(r8) :: h = 0.d0      ! Electrode gap (parallel-plate) or \f$ \ln(r_o/r_i) \f$ (coaxial)
+  REAL(r8) :: h = 0.d0      ! Electrode gap (parallel-plate) or ln(ro/ri) (coaxial)
 CONTAINS
   ! Setup geometry-specific values
   PROCEDURE :: setup => bias_einterp_setup
@@ -109,7 +140,9 @@ CONTAINS
 !! When an instance of \ref xmhd::oft_xmhd_driver "oft_xmhd_driver" is passed to \ref xmhd::xmhd_run "xmhd_run"
 !! the `apply` method is called before each nonlinear solve, allowing the user to apply many generic BCs
 !! without having to modify the code of the MHD module itself. In this case we apply the bias electric field
-!! by adding its contribution to the RHS vector, with the voltage ramped linearly from zero over `ramp_time`.
+!! by adding its contribution to the RHS vector, with the voltage ramped linearly from zero over `ramp_time`
+!! (no ramp if `ramp_time=0`). The B-field part of the RHS is extracted with \ref xmhd::oft_xmhd_pop "oft_xmhd_pop",
+!! modified, and then copied back with \ref xmhd::oft_xmhd_push "oft_xmhd_push".
 SUBROUTINE bias_esource_apply(self,up,u,v,t,dt)
 CLASS(bias_esource), INTENT(inout) :: self ! Class object
 CLASS(oft_vector), INTENT(inout) :: up     ! Solution vector at start of time step
@@ -126,19 +159,21 @@ TYPE(oft_hcurl_grad_gzerop) :: grad_zerop
 !---------------------------------------------------------------------------
 IF(.NOT.ASSOCIATED(self%source))THEN
   CALL xmhd_ML_hcurl_grad%vec_create(self%source)
-  CALL bias_field%setup(xmhd_ML_lagrange%ml_mesh%mesh)
+  IF(.NOT.ASSOCIATED(bias_field%mesh))CALL bias_field%setup(xmhd_ML_lagrange%ml_mesh%mesh)
   CALL oft_hcurl_grad_cross_sint(xmhd_ML_hcurl_grad%current_level,bias_field,self%source)
+  ! Zero the vertex DOFs of the gradient subspace, which duplicate the lowest-order H(Curl) DOFs
   grad_zerop%ML_hcurl_grad_rep=>xmhd_ML_hcurl_grad
   CALL grad_zerop%apply(self%source)
 END IF
 !---------------------------------------------------------------------------
 ! Update RHS field with source BC
 !---------------------------------------------------------------------------
-CALL xmhd_ML_hcurl_grad%vec_create(sub_fields%B)         ! Allocate the field we want to retrieve
-CALL oft_xmhd_pop(v,sub_fields)                          ! Grab desired field from RHS vector
-volt_curr = self%voltage*MIN(1.d0,(t+dt)/self%ramp_time) ! Linearly ramp voltage
-CALL sub_fields%B%add(1.d0,dt*volt_curr,self%source)     ! Add source to B-field RHS
-CALL oft_xmhd_push(sub_fields,v)                         ! Return modified field to RHS vector
+CALL xmhd_ML_hcurl_grad%vec_create(sub_fields%B)     ! Allocate the field we want to retrieve
+CALL oft_xmhd_pop(v,sub_fields)                      ! Grab desired field from RHS vector
+volt_curr = self%voltage                             ! Voltage at the end of the step,
+IF(self%ramp_time>0.d0)volt_curr = volt_curr*MIN(1.d0,(t+dt)/self%ramp_time) ! linearly ramped
+CALL sub_fields%B%add(1.d0,dt*volt_curr,self%source) ! Add source to B-field RHS
+CALL oft_xmhd_push(sub_fields,v)                     ! Return modified field to RHS vector
 !---------------------------------------------------------------------------
 ! Delete temporaries
 !---------------------------------------------------------------------------
@@ -211,12 +246,18 @@ END SUBROUTINE bias_einterp_apply
 !! The breech is a closed, no-slip wall, so the plasma accelerated away from it would leave a near-vacuum
 !! behind the sheet. To keep the numerics well behaved, density is held at \f$ n_0 \f$ on the breech
 !! (see \ref doc_mug_railgun_input) and the resistivity (\f$ \eta \f$) and density diffusion
-!! (\f$ D \f$) are raised by up to a factor of 101 near the inlet. This refills the region behind the sheet
+!! (\f$ D \f$) are raised by a factor of about 100 near the inlet. This refills the region behind the sheet
 !! from the breech, and also gives a resistive, deflagration-like region in which the current sheet forms.
-!! The sheet leaves this region about 0.3 m from the breech, after which it propagates as a snowplow.
+!! The factor drops to 1 over a width of about 0.1 m centered at \f$ x \approx -0.3 \f$ m (20% of the length
+!! from the breech), so the sheet leaves this region about 0.3 m from the breech, after which it propagates
+!! as a snowplow.
 !!
 !! As with the driver, "shaping" functions are used to modify the dissipation coefficients without having
-!! to change the core MHD code. The function returns the factor applied to the base coefficient.
+!! to change the core MHD code. The function below is used for both `res_shaping` and `diff_shaping`, the
+!! spatial factors \f$ f(\textbf{r}) \f$ that multiply the resistivity (\ref doc_mug_xmhd_eqns_ind) and the
+!! density diffusion (\ref doc_mug_xmhd_eqns_cont). It returns the factor applied to the base coefficient.
+!! The channel extents (`xleft` and `xright`) are set by `bias_einterp_setup`, which the main program calls
+!! before the simulation starts, since the shaping functions are evaluated before the driver is first called.
 FUNCTION entrance_diff_shape(pt) RESULT(val)
 REAL(r8), INTENT(in) :: pt(3) ! Location in physical space
 REAL(r8) :: val               ! Scaling factor for dissipation coefficient
@@ -228,6 +269,12 @@ END MODULE railgun_helpers
 !! conditions and runs the simulation (or the post-processing). Runtime options are set in the main input
 !! file using the `railgun_options` group.
 !!
+!! Before running, the main program sets density and temperature floors (`den_floor` \f$ = n_0/5 \f$ and
+!! `temp_floor` \f$ = T_0/3 \f$). These are safeguards for the evacuated region behind the sheet (see
+!! \ref doc_mug_railgun_code_shape): coefficients are evaluated with the floored values, and cells that fall
+!! below a floor receive a small source (see \ref doc_mug_xmhd_eqns_floors). The velocity, density and
+!! temperature scale factors are left at their automatic values (see \ref doc_mug_xmhd_eqns_conv).
+!!
 !! **Option group:** `railgun_options`
 !! |  Option         |  Description  | Type [dim] |
 !! |-----------------|---------------|------------|
@@ -238,7 +285,10 @@ END MODULE railgun_helpers
 !! | `n0=1E19`       | Initial density [m^-3] | real |
 !! | `t0=5`          | Initial temperature [eV] | real |
 !! | `voltage=1E4`   | Bias voltage [V] | real |
-!! | `ramp_time=1E-6` | Time to linearly ramp the bias voltage [s] | real |
+!! | `ramp_time=1E-6` | Time to linearly ramp the bias voltage (0 for no ramp) [s] | real |
+!!
+!! \note `t0` in this group is the initial temperature. The `xmhd_plot_options` group in the same input
+!! file also has a `t0`, which there is the start time for plotting.
 PROGRAM MUG_railgun
 USE oft_base
 !--- Grid
@@ -255,11 +305,11 @@ USE oft_hcurl_basis, ONLY: oft_hcurl_setup, oft_hcurl_grad_setup
 USE oft_hcurl_operators, ONLY: hcurl_setup_interp
 USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp
 !--- Physics
-USE xmhd, ONLY: xmhd_run, xmhd_plot, xmhd_minlev, vel_scale, temp_floor, den_scale, &
+USE xmhd, ONLY: xmhd_run, xmhd_plot, xmhd_minlev, temp_floor, &
   den_floor, xmhd_sub_fields, xmhd_ML_hcurl, xmhd_ML_H1, xmhd_ML_hcurl_grad, xmhd_ML_H1grad, &
   xmhd_ML_lagrange, xmhd_ML_vlagrange, res_shaping, diff_shaping
 !--- Helper module
-USE railgun_helpers, ONLY: bias_esource, entrance_diff_shape
+USE railgun_helpers, ONLY: bias_esource, bias_field, entrance_diff_shape
 IMPLICIT NONE
 !--- Local variables
 INTEGER(i4) :: ierr,io_unit
@@ -277,7 +327,7 @@ REAL(r8) :: voltage = 1.d4
 REAL(r8) :: ramp_time = 1.d-6
 NAMELIST/railgun_options/order,minlev,plot_run,n0,t0,voltage,ramp_time,pm
 !---------------------------------------------------------------------------
-! Initialize enviroment
+! Initialize environment
 !---------------------------------------------------------------------------
 CALL oft_init
 !--- Read options
@@ -315,10 +365,8 @@ CALL hcurl_grad_setup_interp(xmhd_ML_hcurl_grad,xmhd_ML_H1)
 ! Run simulation or plotting
 !---------------------------------------------------------------------------
 xmhd_minlev=minlev       ! Lowest level for MG solvers
-vel_scale=1.d3           ! Velocity equation scale factor
-den_scale=n0             ! Density equation scale factor
-den_floor=n0/5.d0        ! Set density floor
-temp_floor=t0/3.d0       ! Set temperature floor
+den_floor=n0/5.d0        ! Density floor (safeguard for the evacuated region behind the sheet)
+temp_floor=t0/3.d0       ! Temperature floor (safeguard for the evacuated region behind the sheet)
 oft_env%pm=pm            ! Show linear iteration progress?
 IF(plot_run)THEN
   !--- Run plotting routine
@@ -330,9 +378,12 @@ ELSE
   CALL xmhd_ML_lagrange%vec_create(ic_fields%Ne)
   CALL xmhd_ML_lagrange%vec_create(ic_fields%Ti)
   !--- Set initial conditions (uniform plasma at rest with no magnetic field)
+  !--- Vectors from vec_create start at zero, so only density and temperature need to be set
   CALL ic_fields%Ne%set(n0)
   CALL ic_fields%Ti%set(t0)
-  !--- Set custom dissipation shaping at entrance
+  !--- Set custom dissipation shaping at entrance. The channel extents used by the shaping function
+  !--- must be set first, as it is evaluated before the driver is first called.
+  CALL bias_field%setup(mg_mesh%mesh)
   res_shaping=>entrance_diff_shape
   diff_shaping=>entrance_diff_shape
   !--- Run simulation
@@ -340,21 +391,24 @@ ELSE
   driver%ramp_time=ramp_time
   CALL xmhd_run(ic_fields,driver=driver)
 END IF
-!---Finalize enviroment
+!---Finalize environment
 CALL oft_finalize
 END PROGRAM MUG_railgun
 ! STOP SOURCE
 !!
 !!\section doc_mug_railgun_input Input files
 !!
-!! Below is an input file for the parallel-plate case, which can be used with this example in a parallel
-!! environment. This example should not be run with only a single process as solving the time-dependent MHD
-!! equations is significantly more challenging than previous examples. For more information on the options
-!! in the `xmhd_options` group see \ref xmhd::xmhd_run "xmhd_run". The coaxial input file (`oft_coax.in`) is
-!! the same apart from the mesh file and the number of partitions.
+!! Below is the input file for the parallel-plate case. The inputs are set up for runs with several MPI
+!! processes (3 were used for the results below): `nlevels=2` with `nbase=1` gives two copies of the mesh, with
+!! no refinement, the second of which is distributed across processes (see \ref doc_input_mesh). For
+!! more information on the options in the `xmhd_options` group see \ref xmhd::xmhd_read_settings "xmhd_read_settings",
+!! and see \ref doc_mug_xmhd_eqns for the equations solved. The coaxial input file (`oft_coax.in`) is the same
+!! apart from the mesh file and `xmhd_nparts`, the number of partitions used by the preconditioner (see below).
 !!
-!! The plasma model is single-fluid resistive MHD (`xmhd_hall=F`) with density and temperature advance.
-!! The resistivity is close to the Spitzer value at 6 eV. Ohmic and viscous heating are disabled, so the plasma is
+!! The plasma model is single-fluid resistive MHD (`xmhd_hall=F`, see \ref doc_mug_xmhd_eqns_ind) with density and
+!! temperature advance. MUG's `eta` is the resistivity divided by \f$ \mu_0 \f$, in m^2/s
+!! (\ref doc_mug_xmhd_eqns_conv); the value of 25 m^2/s used here is close to the Spitzer value at 6 eV (about
+!! 28 m^2/s). Ohmic and viscous heating are disabled, so the plasma is
 !! heated only by compression. The run covers 10.5 \f$ \mu s \f$, which ends shortly before the shock ahead of the
 !! sheet reaches the end wall of the channel. With the tetrahedral meshes provided, each case takes roughly 15
 !! (parallel plate) to 25 (coaxial) minutes on 3 MPI processes. The hexahedral meshes describe the same geometry
@@ -380,10 +434,20 @@ END PROGRAM MUG_railgun
 !! | 2 | Muzzle end wall (\f$ x = 0.5 \f$) | Zero flux | Zero flux | No-slip |
 !! | 3 | Electrodes | Zero flux | Fixed at \f$ T_0 \f$ (cold wall) | Free-slip |
 !!
-!! The remaining boundaries (z-faces of the slab and angular faces of the coaxial wedge) are periodic.
+!! The remaining boundaries (z-faces of the slab and angular faces of the coaxial wedge) are periodic. These
+!! nodesets are defined in the CUBIT journals below (\ref doc_mug_railgun_mesh): nodesets 1-3 there are the
+!! entries of `<den_bc>`, `<temp_bc>` and `<vel_bc>`, and nodeset 4 is the outer z (or angular) face of the
+!! meshed slice, which `--periodic_nodeset=-1` makes periodic with its mirror image after reflection. When
+!! building your own geometry, keep this nodeset order or adjust the XML entries to match.
 !!
-!! The preconditioner for the parallel-plate case is block Jacobi with an LU factorization on each MPI
-!! process. The coaxial case (`oft_coax.xml`) wraps the same preconditioner in a short GMRES iteration.
+!! The nonlinear system is solved matrix-free (`xmhd_mfnk=T`), so the assembled Jacobian is used only to build
+!! the preconditioner (see the introduction of \ref doc_mug_xmhd_eqns). The preconditioner for the parallel-plate
+!! case is block Jacobi (\ref doc_solvers_basic_bjacobi), with the matrix on each process split into
+!! `xmhd_nparts` partitions (divided across processes) that are each factored with LU
+!! (\ref doc_solvers_basic_lu). The coaxial case (`oft_coax.xml`) wraps the same preconditioner in a short
+!! GMRES iteration (\ref doc_solvers_krylov_gmres), which halves the number of outer iterations per time step and
+!! reduces the cost of each step by about 20%. The parallel-plate case shows a similar gain with this wrapper, so
+!! `oft_coax.xml` can also be used for it.
 !!
 ! OFT_DOC_INCLUDE: oft_slab.xml
 !!
@@ -395,6 +459,11 @@ END PROGRAM MUG_railgun
 !!~$ mpirun -np 3 ./MUG-railgun oft_coax.in oft_coax.xml
 !!\endverbatim
 !!
+!! Run the two cases in **separate directories** (each with a copy of its input files and mesh), as both write
+!! restart files (`xMHD_*.rst`), a history file (`xmhd.hist`) and plot files with the same names. During the run,
+!! global quantities such as the magnetic and kinetic energy are written to `xmhd.hist` every step, and can be
+!! plotted with the `plot_mug_hist.py` script (located in `bin` after installation) to monitor progress.
+!!
 !!\section doc_mug_railgun_post Post-Processing options
 !!
 !!\subsection doc_mug_railgun_post_plot Creating plot files
@@ -402,6 +471,8 @@ END PROGRAM MUG_railgun
 !! To generate 3D plots, and perform additional diagnostic sampling (see \ref xmhd::oft_xmhd_probe "oft_xmhd_probe"), a plot run can
 !! be performed by setting `plot_run=T` in the `railgun_options` input group, which calls \ref xmhd::xmhd_plot "xmhd_plot". With this option
 !! additional run time options are available in the `xmhd_plot_options` group that control how restart files are sampled for plotting.
+!! To make the plot files, set `plot_run=T` in the same input file and rerun the same command in the same directory.
+!! Each MPI process writes its own plot file (`oft_xdmf.XXXX.h5`).
 !!
 !! Once the post-processing run is complete `bin/OFT_build_xdmf.py` can be used to generate `*.xmf` files that can be loaded by
 !! [VisIt](https://visit-dav.github.io/visit-website/index.html), [ParaView](https://www.paraview.org/), or other visualization programs.
@@ -413,7 +484,7 @@ END PROGRAM MUG_railgun
 !! the sheet is between \f$ x = -0.2 \f$ and \f$ 0.35 \f$ m (after it leaves the resistive entrance region). It
 !! prints the measured speeds alongside the piston and snowplow estimates from \ref doc_mug_railgun_phys and
 !! creates the figures below. Run it from the directory above the two run directories (or pass their paths) after
-!! a plotting run in each.
+!! a plotting run in each. The script requires `numpy`, `scipy`, `h5py` and `matplotlib`.
 !!
 !!\verbatim
 !!~$ python plot_railgun.py --slab slab_run --coax coax_run --time 8.E-6
@@ -423,7 +494,7 @@ END PROGRAM MUG_railgun
 !!Coax, r = 0.15 m               89.0       77.3       86.1
 !!Coax, r = 0.18 m               88.4       70.1       78.6
 !!Parallel plate                 80.1       78.9       87.8
-!!Coax, flat sheet: snowplow 87.0 km/s
+!!Coax, flat sheet                          78.1       87.0
 !!\endverbatim
 !!
 !! In the parallel-plate case the sheet forms in the resistive entrance region and then moves down the channel at a
@@ -434,9 +505,13 @@ END PROGRAM MUG_railgun
 !!
 !! In the coaxial case the sheet tilts, with the inner electrode leading, as expected from the stronger field there.
 !! However, the tilt does not keep growing as the local (\f$ v \propto r^{-1/2} \f$) estimate would suggest. Instead the
-!! sheet moves as a single structure at about 88 km/s, close to the piston estimate at the inner electrode. Near
-!! the outer electrode, where the drive is weakest, the current spreads out and part of it trails behind along
-!! the electrode.
+!! sheet moves as a single structure at about 88 km/s. The closest analogue of the parallel-plate comparison is
+!! the flat-sheet piston estimate (78 km/s), which the coaxial sheet exceeds by about 13%. Its speed is instead
+!! close to the piston estimate near the inner electrode (91 km/s at r = 0.11 m), which suggests that the inner part
+!! of the sheet, where the drive is strongest, sets the pace. The near-agreement with the flat-sheet snowplow
+!! estimate (87 km/s) is likely a coincidence, since the snowplow estimate overpredicts the parallel-plate speed by
+!! about 10%. Near the outer electrode, where the drive is weakest, the current spreads out and part of it trails
+!! behind along the electrode.
 !!
 !! \image html MUG_railgun_ex-Sheet.png "Left: Current sheet position against time at several transverse locations, with fitted speeds and piston estimates (in parentheses, dashed lines). The shaded band is the range used for the fits. Right: Magnetic field, density and axial velocity along the center of the parallel-plate channel at 8.1 us, normalized by the snowplow estimates and initial density."
 !!
@@ -450,8 +525,14 @@ END PROGRAM MUG_railgun
 !! tetrahedral and hexahedral elements. Instructions to generate your own mesh for the geometry using
 !! [CUBIT](https://cubit.sandia.gov/) are also provided below. Only a thin slice of each geometry is
 !! meshed, which is then reflected across the \f$ z = 0 \f$ plane and made periodic in \f$ z \f$ (slab) or
-!! angle (coaxial) when loaded (`reflect=T` and `ref_periodic=T` in `native_mesh_options`). The coaxial
-!! geometry is detected automatically from the angular periodicity.
+!! angle (coaxial) when loaded (`reflect=T` and `ref_periodic=T` in `native_mesh_options`, see
+!! \ref doc_mesh_native_input). The coaxial geometry is detected automatically from the angular periodicity,
+!! which must be about the x-axis (see \ref doc_mesh_native_periodic).
+!!
+!! The meshes use elements of about 1 cm, with order 2 finite elements and no refinement (`nlevels=2`, `nbase=1`).
+!! This gives about 10 elements across the electrode gap and about 2 through the slab thickness. The
+!! dissipation coefficients in the input file are chosen for this resolution, so they should be revisited if
+!! the mesh is changed.
 !!
 !!\subsection doc_mug_railgun_mesh_par Parallel plate/Slab
 !! A suitable mesh for this example in slab geometry, with an electrode gap of 10 cm and a length of 1 m,
@@ -467,11 +548,11 @@ END PROGRAM MUG_railgun
 ! OFT_DOC_INCLUDE: MUG-coax_railgun.jou
 !!
 !! Once complete the mesh should be converted into the native mesh format using the `OFT_convert_cubit.py` script as
-!! below. The script is located in `bin` following installation or `src/utilities` in the base repo.
+!! below (see \ref doc_mesh_native_conv_cubit). The script is located in `bin` following installation.
 !!
 !!\verbatim
 !!~$ python OFT_convert_cubit.py --in_file=MUG-railgun-tet.g --periodic_nodeset=-1
 !!\endverbatim
 !!
-!! @note The option `--periodic_nodeset=-1` indicates that the surface corresponding to the last nodeset (python-style
+!! \note The option `--periodic_nodeset=-1` indicates that the surface corresponding to the last nodeset (python-style
 !! reverse indexing) should be treated as periodic following reflection.
