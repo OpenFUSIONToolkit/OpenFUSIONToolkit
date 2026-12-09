@@ -456,5 +456,9 @@ CALL phi%delete
 CALL rhs%delete
 CALL mop%delete
 DEALLOCATE(u,phi,rhs,mop)
+CALL minv%pre%delete
+DEALLOCATE(minv%pre)
+CALL minv%delete
+DEALLOCATE(minv)
 END SUBROUTINE test_div
 end program test_hcurl_grad

@@ -432,6 +432,17 @@ DEBUG_STACK_POP
 end subroutine cinterp_apply
 !------------------------------------------------------------------------------
 !> Reconstruct \f$ \nabla \cdot \f$ of a H(Curl) + Grad(H^1) vector field
+!!
+!! The divergence is computed as the Laplacian of the Grad(H^1) potential,
+!! including the grid curvature correction for curved tetrahedra and
+!! non-parallelepiped hexahedra.
+!!
+!! @warning Only the Grad(H^1) component is included. The H(Curl) basis
+!! functions are not divergence-free for order >= 2 (eg. the quadratic face
+!! function \f$ \lambda_2 \lambda_3 \nabla \lambda_1 - \lambda_1 \lambda_3 \nabla \lambda_2 \f$
+!! has divergence \f$ \nabla \lambda_3 \cdot (\lambda_2 \nabla \lambda_1 - \lambda_1 \nabla \lambda_2) \f$),
+!! so the result is a lower bound on the divergence of the full field when its
+!! H(Curl) component is nonzero.
 !------------------------------------------------------------------------------
 subroutine dinterp_apply(self,cell,f,gop,val)
 class(oft_hcurl_grad_dinterp), intent(inout) :: self
@@ -441,8 +452,10 @@ real(r8), intent(in) :: gop(3,4) !< Logical gradient vectors at f [3,4]
 real(r8), intent(out) :: val(:) !< Reconstructed field at f [1]
 integer(i4), allocatable :: j(:)
 integer(i4) :: jc
-real(r8) :: dop(6),g2op(6,10),Kmat(10,3),grad(3)
-real(r8), allocatable :: hgrad_rop(:,:)
+REAL(r8) :: dop(6),g2op(6,10),Kmat(10,3),g2K(6,3),lapK(3)
+REAL(r8) :: hgrad_rop(3,self%hgrad_rep%nce)
+LOGICAL :: curved
+REAL(r8), PARAMETER :: curv_tol = 1.d-12 !< Relative tolerance for detecting grid curvature
 DEBUG_STACK_PUSH
 !---
 IF(.NOT.ASSOCIATED(self%grad_vals))CALL oft_abort('Setup has not been called!','dinterp_apply',__FILE__)
@@ -468,26 +481,18 @@ val=0.d0
 ! Zero first so unused entries are well defined (hexahedral meshes only set g2op(:,1:6) and Kmat(1:6,:))
 g2op=0.d0; Kmat=0.d0
 CALL self%hcurl_rep%mesh%hessian(cell,f,g2op,Kmat)
-!---Gradient for grid curvature correction, Kmat is nonzero for curved (high-order)
-! tetrahedra and for any non-parallelepiped hexahedron (including trilinear ones)
-grad=0.d0
-IF(ANY(Kmat/=0.d0))THEN
-  ALLOCATE(hgrad_rop(3,self%hgrad_rep%nce))
-  CALL oft_h1_geval_all(self%hgrad_rep,cell,f,hgrad_rop,gop)
-  do jc=1,self%hgrad_rep%nce
-    grad=grad+self%cache_grad(jc,oft_tid)*hgrad_rop(:,jc)
-  end do
-  DEALLOCATE(hgrad_rop)
-END IF
-do jc=1,self%hgrad_rep%nce
-  call oft_h1_d2eval(self%hgrad_rep,cell,jc,f,dop,g2op)
+!---Grid curvature correction to the Laplacian, -trace(g2op*K*grad), which is nonzero for curved
+! (high-order) tetrahedra and any non-parallelepiped hexahedron (including trilinear ones). lapK
+! has units of the logical gradients, so it is compared with gop to ignore round-off on affine cells
+g2K=MATMUL(g2op,Kmat)
+lapK=g2K(1,:)+g2K(4,:)+g2K(6,:)
+curved=(MAXVAL(ABS(lapK))>curv_tol*MAXVAL(ABS(gop(:,1:3))))
+IF(curved)CALL oft_h1_geval_all(self%hgrad_rep,cell,f,hgrad_rop,gop)
+DO jc=1,self%hgrad_rep%nce
+  CALL oft_h1_d2eval(self%hgrad_rep,cell,jc,f,dop,g2op)
   val=val+self%cache_grad(jc,oft_tid)*(dop(1)+dop(4)+dop(6))
-end do
-!---Apply curvature correction to the Laplacian
-IF(ANY(Kmat/=0.d0))THEN
-  dop=MATMUL(g2op,MATMUL(Kmat,grad))
-  val=val-(dop(1)+dop(4)+dop(6))
-END IF
+  IF(curved)val=val-self%cache_grad(jc,oft_tid)*DOT_PRODUCT(lapK,hgrad_rop(:,jc))
+END DO
 DEBUG_STACK_POP
 end subroutine dinterp_apply
 !------------------------------------------------------------------------------
@@ -2182,8 +2187,8 @@ DO i=1,mesh%nf
   IF(inorm==0)CALL oft_abort("Could not identify face normal","hcurl_grad_jump_error",__FILE__)
   DO j=1,2
     !---Get curl and grad DOFs
-    call curl_rep%ncdofs(cell(j),j_hcurl)
-    call grad_rep%ncdofs(cell(j),j_hgrad)
+    CALL curl_rep%ncdofs(cell(j),j_hcurl)
+    CALL grad_rep%ncdofs(cell(j),j_hgrad)
     DO m=1,quad%np ! Loop over quadrature points
       !---Map face quadrature point to cell logical coordinates
       IF(fnp==3)THEN

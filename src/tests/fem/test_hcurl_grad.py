@@ -292,6 +292,7 @@ def test_div_cube(order, grid_type, mpi):
     assert hcurl_grad_setup(nbase, nlev, order, grid_type, div=True)
     assert validate_div_result(0.0, 0.0)[0]
 
+@pytest.mark.coverage
 @pytest.mark.parametrize("nlevels,order,grid_type,grid_order,exp_div,exp_jump", (
     (2, 1, 1, 2, 1.761940E-01, 9.998385E-02),  # Curved tets
     (3, 1, 1, 2, 7.244185E-02, 1.883735E-02),

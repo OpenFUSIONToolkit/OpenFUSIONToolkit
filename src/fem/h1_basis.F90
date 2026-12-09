@@ -1227,18 +1227,21 @@ rop(:,56) = 2.d0*x2*x3*x4*(-2.d0*x1 + x2)*gop(:,1) &
 end subroutine oft_h1_geval_all5
 end subroutine oft_h1_geval_all
 !------------------------------------------------------------------------------
-!> Evaluate H^1 gradient function
+!> Evaluate second derivatives of a H^1 interpolation function
 !!
 !! @note Evaluation is performed in logical coordinates with the resulting
-!! gradient with respect to physical coordinates
+!! second derivatives with respect to physical coordinates. The gradient
+!! correction for curved cells (`K` from `mesh%hessian`) is not included and
+!! must be applied by the caller, eg. `val - MATMUL(g2op,MATMUL(K,grad))`.
 !------------------------------------------------------------------------------
 subroutine oft_h1_d2eval(self,cell,dof,f,val,g2op)
 class(oft_fem_type), intent(in) :: self !< H^1 type for evaluation
 integer(i4), intent(in) :: cell !< Cell for evaluation
 integer(i4), intent(in) :: dof !< Element to evaluate
 real(r8), intent(in) :: f(:) !< Position in cell in logical space
-real(r8), intent(out) :: val(6) !< Gradient of H^1 element (dof) at point (f) [3]
-real(r8), intent(in) :: g2op(6,10) !< Grid Hessian at point (f) [6,10] ([6,6] for hexahedral meshes)
+REAL(r8), INTENT(out) :: val(6) !< Second derivatives of H^1 element (dof) at point (f) (xx,xy,xz,yy,yz,zz) [6]
+REAL(r8), INTENT(in) :: g2op(6,10) !< Grid Hessian at point (f) from `mesh%hessian` [6,10] (only columns
+!! 1:6 are used on hexahedral meshes, but a [6,10] array must still be passed)
 real(r8) :: grad(2),cofs(10)
 integer(i4) :: ed,etmp(2),fc,ftmp(3),i
 IF(self%mesh%type==3)THEN
@@ -1280,48 +1283,48 @@ end subroutine oft_h1_d2eval
 !! (`K` from `mesh%hessian`) is not included and must be applied by the caller,
 !! eg. `val - MATMUL(g2op,MATMUL(K,grad))`.
 !------------------------------------------------------------------------------
-subroutine oft_h1_d2eval_hex(self,cell,dof,f,val,g2op)
-class(oft_fem_type), intent(in) :: self !< H^1 type for evaluation
-integer(i4), intent(in) :: cell !< Cell for evaluation
-integer(i4), intent(in) :: dof !< Element to evaluate
-real(r8), intent(in) :: f(:) !< Position in cell in logical space [3]
-real(r8), intent(out) :: val(6) !< Second derivatives of function (xx,xy,xz,yy,yz,zz) [6]
-real(r8), intent(in) :: g2op(6,10) !< Grid Hessian at point (f) (only [6,6] is used)
-integer(i4) :: i,j,k,m,n,nfac,etmp(2),fhtmp(4),fk(6),fn(6),ax(6)
-integer(i4), parameter :: dmap(2,6) = RESHAPE((/1,1, 1,2, 1,3, 2,2, 2,3, 3,3/), (/2,6/))
-real(r8) :: fhex(6),pv(6),dpv(6),d2pv(6),sg(6),d2log(3,3),dtmp
+SUBROUTINE oft_h1_d2eval_hex(self,cell,dof,f,val,g2op)
+CLASS(oft_fem_type), INTENT(in) :: self !< H^1 type for evaluation
+INTEGER(i4), INTENT(in) :: cell !< Cell for evaluation
+INTEGER(i4), INTENT(in) :: dof !< Element to evaluate
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical space [3]
+REAL(r8), INTENT(out) :: val(6) !< Second derivatives of H^1 element (dof) at point (f) (xx,xy,xz,yy,yz,zz) [6]
+REAL(r8), INTENT(in) :: g2op(6,10) !< Grid Hessian at point (f) from `mesh%hessian` [6,10] (only columns 1:6 are used)
+INTEGER(i4) :: i,j,k,m,n,nfac,etmp(2),fhtmp(4),fk(6),fn(6),ax(6)
+INTEGER(i4), PARAMETER :: dmap(2,6) = RESHAPE((/1,1, 1,2, 1,3, 2,2, 2,3, 3,3/), (/2,6/))
+REAL(r8) :: fhex(6),pv(6),dpv(6),d2pv(6),sg(6),d2log(3,3),dtmp
 fhex=hex_get_bary(f)
 !---Build list of 1D factors (barycentric coordinate, polynomial index)
 ! A linear factor is represented by polynomial index 1 (hpoly_bary(1,x) = x)
 SELECT TYPE(self)
 CLASS IS(oft_h1_fem)
-  select case(self%cmap(dof)%type)
-    case(1)
+  SELECT CASE(self%cmap(dof)%type)
+    CASE(1)
       nfac=3
       fk(1:3)=hex_bary_pfcoords(:,self%cmap(dof)%el)
       fn(1:3)=1
-    case(2)
+    CASE(2)
       nfac=4
       etmp=hex_bary_ecoords(:,self%cmap(dof)%el)
-      call orient_list2(self%mesh%lce(self%cmap(dof)%el,cell), etmp)
+      CALL orient_list2(self%mesh%lce(self%cmap(dof)%el,cell), etmp)
       fk(1:4)=(/etmp(1),etmp(2),hex_bary_efcoords(:,self%cmap(dof)%el)/)
       fn(1:4)=(/self%cmap(dof)%ind,1,1,1/)
-    case(3)
+    CASE(3)
       nfac=5
       fhtmp=hex_bary_fcoords(:,self%cmap(dof)%el)
       IF(self%mesh%lcfo(self%cmap(dof)%el,cell)<0)fhtmp=fhtmp((/2,3,4,1/))
-      call orient_listn(self%mesh%lcfo(self%cmap(dof)%el,cell), fhtmp, 4_i4)
+      CALL orient_listn(self%mesh%lcfo(self%cmap(dof)%el,cell), fhtmp, 4_i4)
       fk(1:5)=(/fhtmp(1),fhtmp(2),self%cmap(dof)%el,fhtmp(3),fhtmp(4)/)
       fn(1:5)=(/self%indsf(:,self%cmap(dof)%ind),1,1,1/)
-    case(4)
+    CASE(4)
       nfac=6
       fk=(/1,2,3,4,5,6/)
       fn=(/self%indsc(:,self%cmap(dof)%ind),1,1,1/)
-    case default
-      call oft_abort("Invalid dof type","oft_h1_d2eval_hex",__FILE__)
-  end select
+    CASE DEFAULT
+      CALL oft_abort("Invalid dof type","oft_h1_d2eval_hex",__FILE__)
+  END SELECT
 CLASS DEFAULT
-  call oft_abort("Incorrect FE type","oft_h1_d2eval_hex",__FILE__)
+  CALL oft_abort("Incorrect FE type","oft_h1_d2eval_hex",__FILE__)
 END SELECT
 !---Evaluate factors and their derivatives
 DO m=1,nfac
@@ -1329,7 +1332,7 @@ DO m=1,nfac
   dpv(m)=dhpoly_bary(fn(m),fhex(fk(m)))
   d2pv(m)=d2hpoly_bary(fn(m),fhex(fk(m)))
   ax(m)=ABS(hex_bary_map(fk(m)))
-  sg(m)=SIGN(1.d0,REAL(hex_bary_map(fk(m)),8))
+  sg(m)=SIGN(1.d0,REAL(hex_bary_map(fk(m)),r8))
 END DO
 !---Second derivatives in orthogonal logical coordinates
 d2log=0.d0
@@ -1356,7 +1359,7 @@ DO k=1,6
   i=dmap(1,k); j=dmap(2,k)
   val=val+g2op(:,k)*d2log(i,j)
 END DO
-end subroutine oft_h1_d2eval_hex
+END SUBROUTINE oft_h1_d2eval_hex
 !------------------------------------------------------------------------------
 !> @brief Evaluate edge based gradient functions
 !------------------------------------------------------------------------------
