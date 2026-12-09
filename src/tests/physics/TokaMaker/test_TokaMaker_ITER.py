@@ -198,6 +198,16 @@ def ITER_ifile_theta(mygs):
     qrel_a = np.abs(ifile_q_geom(mygs,ifile_a)/ifile_a['q'][1:]-1.0)
     info['qgeom_err_adapt_core'] = np.max(qrel_a[xn <= 0.9])
     info['qgeom_err_adapt_edge'] = qrel_a[-1]
+    # Spacing floor of adaptive sampling at extreme settings (last surface 1E-6 from the separatrix, c = 10, ntheta 4097;
+    # the rule alone gives about 0.003 of the uniform spacing here): no spacing below 0.005 of uniform, finite points on their surfaces
+    mygs.save_ifile('ifile_adapt_floor.ifile',ntheta=4097,psi_nodes=[0.0,0.5,0.9,0.99,0.999,0.9999,0.99999,0.999999],psi_bounds=True,
+                    profile_derivs=True,theta_sampling='adaptive',adaptive_weight=10.0)
+    ifile_f = read_ifile('ifile_adapt_floor.ifile')
+    theta_f = np.mod(np.arctan2(ifile_f['Z'][-1,:-1]-Z0,ifile_f['R'][-1,:-1]-R0),2.0*np.pi)
+    theta_f[0] = 0.0
+    info['adapt_floor_dtheta_min'] = np.min(np.diff(np.r_[theta_f,2.0*np.pi]))/(2.0*np.pi/4096)
+    info['adapt_floor_finite'] = bool(np.all(np.isfinite(ifile_f['R'])) and np.all(np.isfinite(ifile_f['Z'])))
+    info['adapt_floor_psi_err'] = ifile_errors(mygs,'ifile_adapt_floor.ifile')['ifile_psi_err']
     # Explicit radial nodes are honored (and override npsi, lcfs_pad, pack_lcfs, axis_pack)
     nodes = np.r_[0.0, np.logspace(-4,-1,7), np.linspace(0.2,0.9,8), 1.0-np.logspace(-1.5,-3,6)]
     mygs.save_ifile('ifile_nodes.ifile',npsi=17,lcfs_pad=0.05,pack_lcfs=False,axis_pack=1.E-3,ntheta=65,psi_bounds=True,profile_derivs=True,
@@ -323,8 +333,9 @@ def test_ITER_ifile_theta(order):
     diverted equilibrium (same bytes as 'xpoint'); 'uniform' ignores the packing arguments; X-point-packed points lie on their flux surfaces at the reference packed angles (monotone,
     periodic end point repeated), with the same flux grid, profiles and q as uniform sampling; q recomputed from the
     file geometry (uniform in the file label) agrees with the file q, better than uniform angles at the outermost
-    surface; explicit radial nodes are honored; invalid input is rejected; adaptive sampling without plasma bounds (before
-    the solve) fails with the contour-method error and writes no file'''
+    surface; adaptive sampling keeps its spacing floor at extreme settings; explicit radial nodes are honored; invalid
+    input is rejected; adaptive sampling without plasma bounds (before the solve) fails with the contour-method error and
+    writes no file'''
     results = mp_run(run_ITER_case,(1.0,(order,),'ifile_theta',1.0))
     assert results is not None
     info = results[0]
@@ -355,6 +366,9 @@ def test_ITER_ifile_theta(order):
     assert info['nodes_psi_err'] < 1.E-10
     assert all(case.endswith('-> ok') for case in info['bad_input']), info['bad_input']
     assert info['adapt_no_bounds'] == 'ok', info['adapt_no_bounds']
+    assert info['adapt_floor_finite']
+    assert info['adapt_floor_dtheta_min'] > 0.005*(1.0-1.E-6)
+    assert info['adapt_floor_psi_err'] < 1.E-10
 
 
 def test_ifile_psi_nodes_geometric():

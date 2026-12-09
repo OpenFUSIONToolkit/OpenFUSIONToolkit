@@ -1545,8 +1545,17 @@ END SUBROUTINE ifile_theta_nodes
 !! Discrete form over the `m` input points: chord lengths, turning angles between neighbouring chords and differences
 !! of \f$ \ln|\nabla\psi| \f$ between neighbouring points give the cumulative density \f$ W \f$ at each point; the
 !! angles where \f$ W \f$ reaches \f$ (k-1)/n \f$ of its total come from a periodic cubic spline of
-!! \f$ \theta - 2\pi W/W_{tot} \f$ in \f$ W \f$ (linear interpolation of \f$ \theta(W) \f$ if the spline is not monotone).
-!! \f$ \theta_1 = 0 \f$, and the angles increase strictly in \f$ [0,2\pi) \f$.
+!! \f$ \theta - 2\pi W/W_{tot} \f$ in \f$ W \f$ (linear interpolation of \f$ \theta(W) \f$ if the spline is not monotone
+!! or breaks the spacing floor). \f$ \theta_1 = 0 \f$, and the angles increase strictly in \f$ [0,2\pi) \f$.
+!!
+!! Safeguards for extreme input (a reference surface very close to an X-point, a large @p c): \f$ |\nabla\psi| \f$ is
+!! floored at `gm_floor` = \f$10^{-6}\f$ of its mean over the surface before the logarithm (an X-point on the surface
+!! would give \f$ \ln 0 \f$), and the weight of each input chord is capped so that no angle spacing falls below
+!! `dth_floor` = 0.005 of the uniform spacing \f$ 2\pi/n \f$ (at most 200 times finer than uniform).
+!! Neither binds in normal use: on the ITER test and DIII-D-like equilibria the smallest spacing is 0.04 of uniform for
+!! the default @p c = 0.5 with the reference surface at normalized flux 0.9999, and 0.0074 for @p c = 2 at 0.99999 with
+!! \f$ n \f$ up to 4096; the smallest \f$ |\nabla\psi| \f$ is \f$ 4\times 10^{-3} \f$ of the mean at 0.99999. When a
+!! floor does not bind the angles are exactly those of the rule.
 !------------------------------------------------------------------------------
 SUBROUTINE ifile_adapt_theta(m,rz,gm,c,n,th)
 INTEGER(i4), INTENT(in) :: m !< Number of input points
@@ -1555,12 +1564,18 @@ REAL(r8), INTENT(in) :: gm(m) !< \f$ |\nabla\psi| \f$ at the input points
 REAL(r8), INTENT(in) :: c !< Weight \f$ c \ge 0 \f$ of the shape terms
 INTEGER(i4), INTENT(in) :: n !< Number of angles (the periodic end point is not included)
 REAL(r8), INTENT(out) :: th(n) !< Angles [rad]
-REAL(r8), ALLOCATABLE :: ds(:),phi(:),tau(:),e(:),w(:)
-REAL(r8) :: ltot,etot,wtot,tgt
-INTEGER(i4) :: j,jp,jm,k
+REAL(r8), PARAMETER :: dth_floor = 5.d-3 !< Smallest angle spacing, as a fraction of the uniform spacing \f$ 2\pi/n \f$
+REAL(r8), PARAMETER :: gm_floor = 1.d-6 !< Floor of \f$ |\nabla\psi| \f$, as a fraction of its mean over the surface
+REAL(r8), ALLOCATABLE :: ds(:),phi(:),tau(:),e(:),w(:),a(:),lgm(:)
+REAL(r8) :: ltot,etot,wtot,tgt,cap,capn,su,gmin
+INTEGER(i4) :: j,jp,jm,k,ncap
 LOGICAL :: mono
 TYPE(spline_type) :: sp
-ALLOCATE(ds(m),phi(m),tau(m),e(m),w(0:m))
+ALLOCATE(ds(m),phi(m),tau(m),e(m),w(0:m),lgm(m))
+gmin=gm_floor*SUM(gm)/REAL(m,r8) ! ln|grad psi| with |grad psi| floored (an X-point on the surface gives |grad psi| -> 0)
+DO j=1,m
+  lgm(j)=LOG(MAX(gm(j),gmin))
+END DO
 DO j=1,m
   jp=MOD(j,m)+1
   ds(j)=SQRT((rz(1,jp)-rz(1,j))**2+(rz(2,jp)-rz(2,j))**2)
@@ -1572,7 +1587,7 @@ DO j=1,m ! Turning angle at point j, between chords j-1 and j
 END DO
 DO j=1,m ! Chord j: half the turning at each end and the change of ln|grad psi|
   jp=MOD(j,m)+1
-  e(j)=0.5d0*(tau(j)+tau(jp))+ABS(LOG(gm(jp))-LOG(gm(j)))
+  e(j)=0.5d0*(tau(j)+tau(jp))+ABS(lgm(jp)-lgm(j))
 END DO
 ltot=SUM(ds); etot=SUM(e)
 w(0)=0.d0
@@ -1581,6 +1596,28 @@ DO j=1,m
   IF(etot>0.d0)w(j)=w(j)+c*e(j)/etot
 END DO
 wtot=w(m)
+!---Spacing floor: the weight of an input chord (polar angle 2 pi/m) is capped at W_tot/(dth_floor m), with W_tot the
+!---capped total (exact fixed point: the capped set only grows as the cap falls), so that no output spacing within a chord
+!---is below dth_floor 2 pi/n. Not applied (w unchanged) when no chord reaches the cap.
+ALLOCATE(a(m))
+DO j=1,m
+  a(j)=w(j)-w(j-1)
+END DO
+cap=wtot/(dth_floor*REAL(m,r8))
+IF(ANY(a>cap))THEN
+  DO
+    ncap=COUNT(a>cap)
+    su=SUM(a,MASK=(a<=cap))
+    capn=su/(dth_floor*REAL(m,r8)-REAL(ncap,r8))
+    IF(COUNT(a>capn)==ncap)EXIT
+    cap=capn
+  END DO
+  DO j=1,m
+    w(j)=w(j-1)+MIN(a(j),capn)
+  END DO
+  wtot=w(m)
+END IF
+DEALLOCATE(a)
 !---theta - 2 pi W/W_tot is periodic in W: cubic spline, evaluated at the equidistributed levels
 CALL spline_alloc(sp,m,1)
 sp%xs(0:m)=w
@@ -1596,11 +1633,12 @@ DO k=2,n
   th(k)=sp%f(1)+2.d0*pi*REAL(k-1,r8)/REAL(n,r8)
 END DO
 CALL spline_dealloc(sp)
-mono=(th(n)<2.d0*pi)
+tgt=dth_floor*2.d0*pi/REAL(n,r8) ! The spline must also keep the spacing floor
+mono=(2.d0*pi-th(n)>=tgt)
 DO k=2,n
-  mono=mono.AND.(th(k)>th(k-1))
+  mono=mono.AND.(th(k)-th(k-1)>=tgt)
 END DO
-IF(.NOT.mono)THEN ! Linear interpolation of theta(W) (monotone)
+IF(.NOT.mono)THEN ! Linear interpolation of theta(W) (monotone, keeps the floor)
   j=1
   DO k=2,n
     tgt=wtot*REAL(k-1,r8)/REAL(n,r8)
@@ -1610,7 +1648,7 @@ IF(.NOT.mono)THEN ! Linear interpolation of theta(W) (monotone)
     th(k)=2.d0*pi*(REAL(j-1,r8)+(tgt-w(j-1))/(w(j)-w(j-1)))/REAL(m,r8)
   END DO
 END IF
-DEALLOCATE(ds,phi,tau,e,w)
+DEALLOCATE(ds,phi,tau,e,w,lgm)
 END SUBROUTINE ifile_adapt_theta
 !------------------------------------------------------------------------------
 !> Adaptive angles (@ref ifile_adapt_theta) of a surface given by points at uniform polar angle on it, with

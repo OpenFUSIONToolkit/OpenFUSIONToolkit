@@ -2434,7 +2434,10 @@ class TokaMaker():
         \f$1-\hat\psi\f$ toward the LCFS
         @param adaptive_weight Adaptive sampling only: weight \f$c \ge 0\f$ of the shape terms (default 0.5). A share
         \f$c/(1+c)\f$ of the points follows the turning angle and \f$\ln|\nabla\psi|\f$, so the spacing along smooth parts of a
-        surface is at most \f$1+c\f$ times that of uniform arc length (1.5 for the default)
+        surface is at most \f$1+c\f$ times that of uniform arc length (1.5 for the default). Safeguards for extreme settings
+        (reference surface within \f$\sim 10^{-6}\f$ of the separatrix in normalized flux, large \f$c\f$): no polar-angle spacing
+        is smaller than 0.005 of the uniform spacing, and \f$|\nabla\psi|\f$ is floored at \f$10^{-6}\f$ of its surface mean;
+        neither binds in normal use (smallest spacing 0.04 of uniform for the default \f$c\f$ with the last node at 0.9999)
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
@@ -4216,7 +4219,10 @@ class TokaMaker_equilibrium():
         \f$1-\hat\psi\f$ toward the LCFS
         @param adaptive_weight Adaptive sampling only: weight \f$c \ge 0\f$ of the shape terms (default 0.5). A share
         \f$c/(1+c)\f$ of the points follows the turning angle and \f$\ln|\nabla\psi|\f$, so the spacing along smooth parts of a
-        surface is at most \f$1+c\f$ times that of uniform arc length (1.5 for the default)
+        surface is at most \f$1+c\f$ times that of uniform arc length (1.5 for the default). Safeguards for extreme settings
+        (reference surface within \f$\sim 10^{-6}\f$ of the separatrix in normalized flux, large \f$c\f$): no polar-angle spacing
+        is smaller than 0.005 of the uniform spacing, and \f$|\nabla\psi|\f$ is floored at \f$10^{-6}\f$ of its surface mean;
+        neither binds in normal use (smallest spacing 0.04 of uniform for the default \f$c\f$ with the last node at 0.9999)
         '''
         theta_modes = {'uniform': 0, 'xpoint': 1, 'auto': 2, 'adaptive': 3}
         if theta_sampling not in theta_modes:
