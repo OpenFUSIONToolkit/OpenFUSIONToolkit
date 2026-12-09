@@ -116,15 +116,18 @@ def fetch_with_retry(url, file, nretry=2):
         break
 
 
-def fetch_github_archive_git(url, file, build_dir):
+def fetch_github_archive_git(url, file, build_dir=None):
     # Recreate a GitHub tag archive ("https://github.com/<owner>/<repo>/archive/refs/tags/<tag>.tar.gz")
     # from a shallow git clone, for networks that allow git access but block archive downloads.
+    # Without "build_dir", the top-level directory follows GitHub's naming ("<repo>-<tag without leading v>").
     # Returns False if the URL is not a GitHub tag archive or git is unavailable.
-    match = re.match(r'^https://github\.com/([^/]+/[^/]+)/archive/refs/tags/(.+)\.tar\.gz$', url)
-    if (match is None) or (build_dir is None) or (shutil.which('git') is None):
+    match = re.match(r'^https://github\.com/([^/]+)/([^/]+)/archive/refs/tags/(.+)\.tar\.gz$', url)
+    if (match is None) or (shutil.which('git') is None):
         return False
-    repo_url = 'https://github.com/{0}.git'.format(match.group(1))
-    tag = match.group(2)
+    repo_url = 'https://github.com/{0}/{1}.git'.format(match.group(1), match.group(2))
+    tag = match.group(3)
+    if build_dir is None:
+        build_dir = '{0}-{1}'.format(match.group(2), re.sub(r'^v(?=[0-9])', '', tag))
     print('  Download failed, retrying with git: {0} (tag {1})'.format(repo_url, tag))
     clone_dir = os.path.abspath('{0}_git_tmp'.format(build_dir))
     if os.path.isdir(clone_dir):
@@ -143,6 +146,15 @@ def fetch_github_archive_git(url, file, build_dir):
         if os.path.isdir(clone_dir):
             shutil.rmtree(clone_dir)
     return True
+
+
+def fetch_with_fallback(url, file, build_dir=None, nretry=2):
+    # Download file, falling back to git for GitHub tag archives if the download fails
+    try:
+        fetch_with_retry(url, file, nretry)
+    except (urllib.error.URLError, http.client.HTTPException, OSError):
+        if not fetch_github_archive_git(url, file, build_dir):
+            raise
 
 
 def extract_archive(file):
@@ -628,7 +640,6 @@ class package:
     root_build_path = None
     skip = False
     build_timeout = 15
-    alt_urls = []
     extra_fetch = []
     patch_files = []
     install_chk_files = []
@@ -735,17 +746,7 @@ class package:
         if self.skip:
             return
         if (not os.path.isfile(self.file)) or force:
-            sources = [self.url] + self.alt_urls
-            for j, url in enumerate(sources):
-                try:
-                    fetch_with_retry(url, self.file, nretry)
-                except (urllib.error.URLError, http.client.HTTPException, OSError):
-                    if j < len(sources)-1:
-                        print('Warning: Download failed, trying alternate source')
-                        continue
-                    if not fetch_github_archive_git(url, self.file, self.build_dir):
-                        raise
-                break
+            fetch_with_fallback(self.url, self.file, self.build_dir, nretry)
         else:
             print("  Using existing file: {0}".format(self.file))
         for args in self.extra_fetch:
@@ -757,17 +758,7 @@ class package:
             else:
                 error_exit('Invalid "extra_fetch" object!')
             if (not os.path.isfile(tmp_file)) or force:
-                for i in range(nretry+1):
-                    try:
-                        fetch_file(url, tmp_file)
-                    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
-                        if i == nretry:
-                            raise
-                        else:
-                            print(repr(e))
-                            print('Warning: Retrying download ({0}/{1})'.format(i+1,nretry+1))
-                            continue
-                    break
+                fetch_with_fallback(url, tmp_file, None, nretry)
             else:
                 print("  Using existing file: {0}".format(tmp_file))
 
@@ -890,11 +881,14 @@ class CMAKE(package):
 class METIS(package):
     def __init__(self, comp_wrapper=False):
         self.name = "METIS"
-        self.url = "https://karypis.github.io/glaros/files/sw/metis/metis-5.1.0.tar.gz"
-        # Same source tree (GKlib included); used if the primary URL fails, e.g. as it
-        # redirects to plain HTTP, which some HTTPS-only proxies cannot follow (xz-compressed,
-        # but saved under the primary file name; extract_archive detects the compression)
-        self.alt_urls = ["https://archive.ubuntu.com/ubuntu/pool/universe/m/metis/metis_5.1.0.dfsg.orig.tar.xz"]
+        self.url = "https://github.com/KarypisLab/METIS/archive/refs/tags/v5.2.1.tar.gz"
+        self.build_dir = "METIS-5.2.1"
+        self.install_dir = "metis-5_2_1"
+        # METIS >= 5.2 no longer bundles GKlib; it is built and installed alongside METIS
+        self.gklib_url = "https://github.com/KarypisLab/GKlib/archive/refs/tags/v0.0.1.tar.gz"
+        self.gklib_file = "GKlib-v0.0.1.tar.gz"
+        self.gklib_dir = "GKlib-0.0.1"
+        self.extra_fetch = [(self.gklib_url, self.gklib_file)]
         self.comp_wrapper = comp_wrapper
 
     def detect_sizes(self):
@@ -929,32 +923,58 @@ class METIS(package):
         if self.skip:
             return self.config_dict
         self.setup_root_struct()
-        self.config_dict['METIS_LIBS'] = "-lmetis"
+        self.config_dict['METIS_LIBS'] = "-lmetis -lGKlib"
+        self.config_dict['METIS_LIB_PATHS'] = ";".join([os.path.join(self.config_dict['METIS_LIB'], 'libmetis.a'),
+                                                        os.path.join(self.config_dict['METIS_LIB'], 'libGKlib.a')])
         # Installation check files
-        self.install_chk_files = [os.path.join(self.config_dict['METIS_LIB'], 'libmetis.a')]
+        self.install_chk_files = self.config_dict['METIS_LIB_PATHS'].split(";")
         #
         return self.config_dict
 
     def setup_build(self):
-        build_dir = os.getcwd()
-        cmake_options = [
+        # Remove host-specific tuning flags, so libraries are portable to other machines, and
+        # "-Werror", so new compiler warnings do not fail the build (both opt-in in later METIS)
+        gkbuild_file = os.path.join('conf', 'gkbuild.cmake')
+        with open(gkbuild_file, 'r') as fid:
+            contents = fid.read()
+        for flag in (' -march=native', ' -xHost', ' -Werror'):
+            contents = contents.replace(flag, '')
+        with open(gkbuild_file, 'w') as fid:
+            fid.write(contents)
+        common_options = [
             '-DCMAKE_INSTALL_PREFIX={METIS_ROOT}',
             '-DCMAKE_C_COMPILER={CC}',
-            '-DCMAKE_CXX_COMPILER={CXX}',
             '-DCMAKE_POSITION_INDEPENDENT_CODE:BOOL=ON',
-            '-DGKRAND:BOOL=ON',
-            '-DGKLIB_PATH=$GKLIB_PATH'
+            '-DGKRAND:BOOL=ON'
         ]
-        if ver_gt(self.config_dict.get("CMAKE_VERSION","0.0"), "3.99"):
-            cmake_options.append("-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
         if 'MACOS_SDK_PATH' in self.config_dict:
-            cmake_options.append('-DCMAKE_OSX_SYSROOT={0}'.format(self.config_dict['MACOS_SDK_PATH']))
+            common_options.append('-DCMAKE_OSX_SYSROOT={0}'.format(self.config_dict['MACOS_SDK_PATH']))
+        gklib_options = common_options + [
+            '-DCMAKE_INSTALL_LIBDIR=lib',
+            '-DGKLIB_BUILD_APPS:BOOL=OFF'
+        ]
+        metis_options = common_options + ['-DGKLIB_PATH={METIS_ROOT}']
+        if ver_gt(self.config_dict.get("CMAKE_VERSION","0.0"), "3.99"):
+            metis_options.append("-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
         build_lines = [
-            "GKLIB_PATH={0}".format(os.path.join(build_dir,"GKlib")),
+            # GKlib
+            "rm -rf {0} build_gklib".format(self.gklib_dir),
+            "tar xzf {0}".format(os.path.join(self.root_build_path, self.gklib_file)),
+            "mkdir -p build_gklib",
+            "cd build_gklib",
+            "{CMAKE} " + " ".join(gklib_options) + " ../{0}".format(self.gklib_dir),
+            "make -j{MAKE_THREADS}",
+            "make install",
+            "cd ..",
+            # METIS (header with type widths generated as by METIS' "make config")
             "rm -rf build",
-            "mkdir -p build",
+            "mkdir -p build/xinclude",
+            "echo '#define IDXTYPEWIDTH 32' > build/xinclude/metis.h",
+            "echo '#define REALTYPEWIDTH 32' >> build/xinclude/metis.h",
+            "cat include/metis.h >> build/xinclude/metis.h",
+            "cp include/CMakeLists.txt build/xinclude/",
             "cd build",
-            "{CMAKE} " + " ".join(cmake_options) + " .. ",
+            "{CMAKE} " + " ".join(metis_options) + " ..",
             "make -j{MAKE_THREADS}",
             "make install"
         ]
@@ -2029,6 +2049,8 @@ class STRUMPACK(package):
             ]
         if "METIS_ROOT" in self.config_dict:
             cmake_options.append("-DTPL_METIS_PREFIX:PATH={METIS_ROOT}")
+            if "METIS_LIB_PATHS" in self.config_dict:
+                cmake_options.append('-DTPL_METIS_LIBRARIES="{METIS_LIB_PATHS}"')
         if "BLAS_LIB_PATH" in self.config_dict:
             cmake_options += [
                 "-DTPL_BLAS_LIBRARIES:PATH={BLAS_LIB_PATH}",
