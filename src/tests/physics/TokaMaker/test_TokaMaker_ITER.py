@@ -48,6 +48,10 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                 mp_q.put([{'Tau_w': eig_vals[:5]}])
             oftpy_dump_cov()
             return
+        no_bounds = None
+        if test_type == 'ifile_theta':
+            # Before the solve there are no plasma bounds, so adaptive sampling (contour method only) must refuse
+            no_bounds = ifile_adaptive_unsolved(mygs)
         set_ITER_constraints(mygs)
         try:
             EQ_obj, nl_its = solve_ITER_eq(mygs)
@@ -81,7 +85,9 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
             oftpy_dump_cov()
             return
         if test_type == 'ifile_theta':
-            mp_q.put([ITER_ifile_theta(mygs)])
+            info = ITER_ifile_theta(mygs)
+            info['adapt_no_bounds'] = no_bounds
+            mp_q.put([info])
             oftpy_dump_cov()
             return
         mygs.save_eqdsk('test.eqdsk',lcfs_pressure=6.E4)
@@ -114,6 +120,21 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
     eq_info['ifile_psi_err_axis'] = ifile_errors(mygs,'tokamaker_axis.ifile')['ifile_psi_err']
     mp_q.put([eq_info])
     oftpy_dump_cov()
+
+
+def ifile_adaptive_unsolved(mygs):
+    """save_ifile(theta_sampling='adaptive') on an equilibrium without plasma bounds (not solved): 'ok' if it raises the
+    contour-method error and writes no file, else what happened"""
+    if os.path.exists('ifile_nobounds.ifile'):
+        os.remove('ifile_nobounds.ifile')
+    try:
+        mygs.save_ifile('ifile_nobounds.ifile',npsi=16,ntheta=33,theta_sampling='adaptive')
+        result = 'no error'
+    except Exception as e:
+        result = '{0}: {1}'.format(type(e).__name__,e)
+        if ("theta_sampling='adaptive' requires the contour method" in str(e)) and (not os.path.exists('ifile_nobounds.ifile')):
+            result = 'ok'
+    return result
 
 
 def ITER_ifile_theta(mygs):
@@ -302,7 +323,8 @@ def test_ITER_ifile_theta(order):
     diverted equilibrium (same bytes as 'xpoint'); 'uniform' ignores the packing arguments; X-point-packed points lie on their flux surfaces at the reference packed angles (monotone,
     periodic end point repeated), with the same flux grid, profiles and q as uniform sampling; q recomputed from the
     file geometry (uniform in the file label) agrees with the file q, better than uniform angles at the outermost
-    surface; explicit radial nodes are honored; invalid input is rejected'''
+    surface; explicit radial nodes are honored; invalid input is rejected; adaptive sampling without plasma bounds (before
+    the solve) fails with the contour-method error and writes no file'''
     results = mp_run(run_ITER_case,(1.0,(order,),'ifile_theta',1.0))
     assert results is not None
     info = results[0]
@@ -332,6 +354,7 @@ def test_ITER_ifile_theta(order):
     assert info['nodes_err'] < 1.E-12
     assert info['nodes_psi_err'] < 1.E-10
     assert all(case.endswith('-> ok') for case in info['bad_input']), info['bad_input']
+    assert info['adapt_no_bounds'] == 'ok', info['adapt_no_bounds']
 
 
 def test_ifile_psi_nodes_geometric():

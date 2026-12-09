@@ -967,7 +967,9 @@ end subroutine gs_load_tokamaker
 !! along it (weight @p adapt_wt). Their polar angles are then used on every surface, as for X-point packing, so that
 !! the lines of constant poloidal index are rays from the O-point and vary smoothly from surface to surface (angles
 !! chosen surface by surface do not, and spoil codes that interpolate across surfaces). Since the outermost surface is
-!! the one closest to any X-point, it sets the packing the whole file needs.
+!! the one closest to any X-point, it sets the packing the whole file needs. The reference surface comes from the
+!! contour method only (there is no field-line tracer path): with `qprof_backend` /= 0 or without the plasma bounds of a
+!! solved equilibrium the call fails before anything is written.
 !---------------------------------------------------------------------------
 subroutine gs_save_ifile(gseq,filename,npsi,ntheta,psi_pad,lcfs_press,pack_lcfs,single_prec,profile_derivs,psi_bounds,error_str, &
   axis_pack,theta_mode,xpt_amp,xpt_width,psi_nodes,adapt_wt)
@@ -1041,6 +1043,9 @@ ELSE IF((tmode==3).AND.(.NOT.(awt>=0.d0)))THEN
   err_msg="adaptive sampling needs adapt_wt >= 0"
 ELSE IF((tmode==3).AND.(ntheta<3))THEN
   err_msg="adaptive sampling needs ntheta >= 3"
+ELSE IF((tmode==3).AND.((qprof_backend/=0).OR.(.NOT.(gseq%plasma_bounds(1)>-1.d98))))THEN
+  err_msg="theta_sampling='adaptive' requires the contour method (qprof_backend=0) and the plasma bounds of a " &
+    //"solved equilibrium; it has no field-line tracer path"
 ELSE IF(PRESENT(psi_nodes))THEN
   IF(npsi<3)THEN
     err_msg="psi_nodes needs at least 3 nodes"
@@ -1164,7 +1169,8 @@ IF(tmode==3)THEN
   IF(i1==0)THEN
     CALL psi_int%delete()
     DEALLOCATE(un)
-    err_msg="adaptive sampling (theta_mode=3) found no outer surface with the contour method"
+    err_msg="theta_sampling='adaptive' found no reference surface: the contour method accepted none of the outermost " &
+      //"surfaces (no field-line tracer path)"
     IF(PRESENT(error_str))THEN
       error_str=err_msg
       CALL oft_decrease_indent

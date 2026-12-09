@@ -2415,7 +2415,8 @@ class TokaMaker():
         codes that fit a spline in (\f$\psi\f$, label) across surfaces need (e.g. GPEC's bicubic spline; angles chosen
         surface by surface spoil it and are not offered). It needs no X-point or shape information, so it applies unchanged
         to diverted, double-null and limited plasmas). Points lie on their flux surfaces in every mode and the first point stays at
-        \f$\theta=0\f$ (outboard midplane). `'xpoint'` needs a diverted equilibrium (an error is raised for a limited one); in a
+        \f$\theta=0\f$ (outboard midplane). `'xpoint'` needs a diverted equilibrium (an error is raised for a limited one); `'adaptive'` needs the contour
+        surface method and a solved equilibrium (it has no field-line tracer path; an error is raised otherwise); in a
         double null the second X-point gets a bump when its normalized flux is within 0.01 of the LCFS. For codes that integrate
         along the file's poloidal label (e.g. GPEC), `ntheta` \f$\approx\f$ 513 with `'xpoint'` resolves \f$q\f$ near the separatrix
         that uniform angles need \f$\gtrsim\f$ 2049 points for. **The default changed**: earlier versions always wrote uniform
@@ -4196,7 +4197,8 @@ class TokaMaker_equilibrium():
         codes that fit a spline in (\f$\psi\f$, label) across surfaces need (e.g. GPEC's bicubic spline; angles chosen
         surface by surface spoil it and are not offered). It needs no X-point or shape information, so it applies unchanged
         to diverted, double-null and limited plasmas). Points lie on their flux surfaces in every mode and the first point stays at
-        \f$\theta=0\f$ (outboard midplane). `'xpoint'` needs a diverted equilibrium (an error is raised for a limited one); in a
+        \f$\theta=0\f$ (outboard midplane). `'xpoint'` needs a diverted equilibrium (an error is raised for a limited one); `'adaptive'` needs the contour
+        surface method and a solved equilibrium (it has no field-line tracer path; an error is raised otherwise); in a
         double null the second X-point gets a bump when its normalized flux is within 0.01 of the LCFS. For codes that integrate
         along the file's poloidal label (e.g. GPEC), `ntheta` \f$\approx\f$ 513 with `'xpoint'` resolves \f$q\f$ near the separatrix
         that uniform angles need \f$\gtrsim\f$ 2049 points for. **The default changed**: earlier versions always wrote uniform
