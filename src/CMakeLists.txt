@@ -466,6 +466,26 @@ if( OFT_SUPERLU_FOUND )
     include_directories( ${OFT_SUPERLU_INCLUDE_DIRS} )
     set( EXT_LIBS ${OFT_SUPERLU_LIBRARIES} ${EXT_LIBS} )
   endif()
+  if( EXISTS "${OFT_SUPERLU_INCLUDE_DIRS}/slu_sdefs.h" )
+    include( CheckCSourceCompiles )
+    set( CMAKE_REQUIRED_INCLUDES ${OFT_SUPERLU_INCLUDE_DIRS} )
+    set( CMAKE_REQUIRED_LIBRARIES ${OFT_SUPERLU_LIBRARIES} ${EXT_LIBS} )
+    check_c_source_compiles( "
+      #include \"slu_sdefs.h\"
+      int main(void) {
+        volatile void *p1 = (void *)sgstrf;
+        volatile void *p2 = (void *)sgstrs;
+        volatile void *p3 = (void *)sCreate_CompCol_Matrix;
+        return (p1 && p2 && p3) ? 0 : 1;
+      }
+    " OFT_SUPERLU_SINGLE )
+    unset( CMAKE_REQUIRED_INCLUDES )
+    unset( CMAKE_REQUIRED_LIBRARIES )
+    if( OFT_SUPERLU_SINGLE )
+      add_definitions( -DHAVE_SUPERLU_SINGLE )
+      message( STATUS "SuperLU single precision (FP32) enabled" )
+    endif()
+  endif()
 endif()
 # SuperLU-DIST
 if( OFT_SUPERLU_DIST_FOUND )
@@ -473,6 +493,36 @@ if( OFT_SUPERLU_DIST_FOUND )
   if( NOT OFT_PETSc_FOUND )
     include_directories( ${OFT_SUPERLU_DIST_INCLUDE_DIRS} )
     set( EXT_LIBS ${OFT_SUPERLU_DIST_LIBRARIES} ${EXT_LIBS} )
+  endif()
+  if( EXISTS "${OFT_SUPERLU_DIST_INCLUDE_DIRS}/superlu_sdefs.h" )
+    include( CheckCSourceCompiles )
+    set( CMAKE_REQUIRED_INCLUDES ${OFT_SUPERLU_DIST_INCLUDE_DIRS} )
+    if( OFT_PETSc_FOUND )
+      list( APPEND CMAKE_REQUIRED_INCLUDES ${OFT_PETSc_INCLUDE_DIRS} )
+    endif()
+    if( OFT_USE_MPI )
+      list( APPEND CMAKE_REQUIRED_INCLUDES ${MPI_C_INCLUDE_DIRS} )
+    endif()
+    set( CMAKE_REQUIRED_LIBRARIES ${OFT_SUPERLU_DIST_LIBRARIES} ${EXT_LIBS} )
+    if( OFT_USE_MPI )
+      list( APPEND CMAKE_REQUIRED_LIBRARIES ${MPI_C_LIBRARIES} )
+    endif()
+    check_c_source_compiles( "
+      #include \"superlu_sdefs.h\"
+      int main(void) {
+        volatile void *p1 = (void *)psgssvx;
+        volatile void *p2 = (void *)psgssvx_ABglobal;
+        volatile void *p3 = (void *)sScalePermstructInit;
+        volatile void *p4 = (void *)sLUstructInit;
+        return (p1 && p2 && p3 && p4) ? 0 : 1;
+      }
+    " OFT_SUPERLU_DIST_SINGLE )
+    unset( CMAKE_REQUIRED_INCLUDES )
+    unset( CMAKE_REQUIRED_LIBRARIES )
+    if( OFT_SUPERLU_DIST_SINGLE )
+      add_definitions( -DHAVE_SUPERLU_DIST_SINGLE )
+      message( STATUS "SuperLU-DIST single precision (FP32) enabled" )
+    endif()
   endif()
 endif()
 # UMFPACK

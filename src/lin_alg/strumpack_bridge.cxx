@@ -27,11 +27,12 @@ struct options_t {
     int max_rank;
     int min_sep_size;
     int verbose;
+    int matching;
     double rel_tol;
     double abs_tol;
     bool operator==(const options_t& o) const {
         return comp_type == o.comp_type && leaf_size == o.leaf_size && max_rank == o.max_rank
-            && min_sep_size == o.min_sep_size && verbose == o.verbose
+            && min_sep_size == o.min_sep_size && verbose == o.verbose && matching == o.matching
             && rel_tol == o.rel_tol && abs_tol == o.abs_tol;
     }
 };
@@ -70,6 +71,8 @@ static void apply_options(SPOptions<double>& opts, const options_t& o, Compressi
         opts.BLR_options().set_max_rank(o.max_rank);
     }
     if ( o.min_sep_size > 0 ) opts.set_compression_min_sep_size(o.min_sep_size);
+    /* Disable row permutation (and scaling) from MC64 matching if requested */
+    if ( o.matching == 0 ) opts.set_matching(MatchingJob::NONE);
     /* Single application of the (approximate) factorization, no outer iterative solver */
     opts.set_Krylov_solver(KrylovSolver::DIRECT);
 }
@@ -120,7 +123,7 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
                        factors_t **f_factors,
                        int comp_type, double rel_tol, double abs_tol,
                        int leaf_size, int max_rank, int min_sep_size,
-                       int verbose, int *info)
+                       int verbose, int matching, int *info)
 /*
 * This routine can be called from Fortran.
 *
@@ -143,6 +146,10 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
 * rel_tol, abs_tol, leaf_size, max_rank, min_sep_size (input)
 *      Compression options, values <= 0 select the STRUMPACK default
 *
+* matching (input) int
+*      Row permutation from MC64 matching before factorization: 0 -> none,
+*      otherwise STRUMPACK default (maximum diagonal product with scaling)
+*
 * f_factors (input/output) ptr*
 *      If iopt == 1, it is an output and contains the pointer pointing to
 *                    the structure of the factored matrices.
@@ -150,7 +157,7 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
 *
 */
 {
-    const options_t o = {comp_type, leaf_size, max_rank, min_sep_size, verbose, rel_tol, abs_tol};
+    const options_t o = {comp_type, leaf_size, max_rank, min_sep_size, verbose, matching, rel_tol, abs_tol};
     *info = 0;
     try {
         if ( iopt == 1 || iopt == 3 ) { /* LU decomposition */
@@ -243,7 +250,7 @@ oft_strumpack_dist_c(int iopt, int n, int nnz_loc, int m_loc,
                      factors_dist_t **f_factors,
                      int comp_type, double rel_tol, double abs_tol,
                      int leaf_size, int max_rank, int min_sep_size,
-                     int verbose, int *info)
+                     int verbose, int matching, int *info)
 /*
 * Distributed (row-block) factorization of the full system using STRUMPACK's
 * SparseSolverMPIDist. This routine can be called from Fortran and must be
@@ -275,11 +282,11 @@ oft_strumpack_dist_c(int iopt, int n, int nnz_loc, int m_loc,
 *
 * f_comm (input) Fortran MPI communicator handle (used when iopt = 1)
 *
-* comp_type, rel_tol, abs_tol, leaf_size, max_rank, min_sep_size (input)
+* comp_type, rel_tol, abs_tol, leaf_size, max_rank, min_sep_size, matching (input)
 *      See oft_strumpack_sparse_c
 */
 {
-    const options_t o = {comp_type, leaf_size, max_rank, min_sep_size, verbose, rel_tol, abs_tol};
+    const options_t o = {comp_type, leaf_size, max_rank, min_sep_size, verbose, matching, rel_tol, abs_tol};
     *info = 0;
     try {
         if ( iopt == 1 || iopt == 3 ) { /* LU decomposition */
