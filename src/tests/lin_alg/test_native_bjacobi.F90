@@ -6,7 +6,11 @@
 !> @file test_native_bjacobi.F90
 !
 !> Regression tests for native Block-Jacobi solver. Tests are performed
-!! on a unit cube at different polynomial orders using several LU packages.
+!! on a unit cube at different polynomial orders using direct (`use_ilu=F`)
+!! or incomplete (`use_ilu=T`) LU sub-solvers from the package selected by
+!! `sol_type` (LU: 1 SuperLU, 2 SuperLU-DIST, 3 MUMPS, 4 UMFPACK, 5 MKL,
+!! 6 STRUMPACK, 7 LAPACK; ILU: 0 native ILU(0), 1 SuperLU ILUTP with default
+!! options, 5 MKL ILU(0)), in double or single (`single_prec`) precision.
 !!
 !! The current test cases are:
 !! - Solve the Poisson equation \f$ \nabla \cdot \nabla T = 1 \f$
@@ -52,8 +56,10 @@ INTEGER(i4) :: sol_type = 1
 LOGICAL :: use_ilu = .FALSE.
 LOGICAL :: dist_lu = .FALSE.
 LOGICAL :: direct_pre = .FALSE. ! Use LU/ILU solver directly as preconditioner (implied by `dist_lu`)
+LOGICAL :: single_prec = .FALSE. ! Factor and solve in single precision (FP32)
+LOGICAL :: row_perm = .TRUE. ! Permute rows before LU factorization (packages that support it)
 INTEGER(i4) :: grnd_dir = 0 ! Direction of grounding reference point (0 -> mesh default)
-NAMELIST/test_bj_options/nlocal,sol_type,use_ilu,dist_lu,direct_pre,grnd_dir
+NAMELIST/test_bj_options/nlocal,sol_type,use_ilu,dist_lu,direct_pre,single_prec,row_perm,grnd_dir
 IF(use_petsc)THEN
   WRITE(*,*)'SKIP TEST'
   STOP
@@ -72,10 +78,20 @@ IF(sol_type==1)THEN
   WRITE(*,*)'SKIP TEST: 1'
   CALL oft_finalize
 END IF
+#elif !defined( HAVE_SUPERLU_SINGLE )
+IF((sol_type==1).AND.single_prec)THEN
+  WRITE(*,*)'SKIP TEST: 1 (single_prec)'
+  CALL oft_finalize
+END IF
 #endif
 #if !defined( HAVE_SUPERLU_DIST )
 IF(sol_type==2)THEN
   WRITE(*,*)'SKIP TEST: 2'
+  CALL oft_finalize
+END IF
+#elif !defined( HAVE_SUPERLU_DIST_SINGLE )
+IF((sol_type==2).AND.single_prec)THEN
+  WRITE(*,*)'SKIP TEST: 2 (single_prec)'
   CALL oft_finalize
 END IF
 #endif
@@ -138,13 +154,15 @@ TYPE(oft_bjprecond), TARGET :: linv_pre
 TYPE(oft_lusolver), TARGET :: linv_pre_lu
 TYPE(oft_ilusolver), TARGET :: linv_pre_ilu
 !---Local variables
-INTEGER(i4) :: i,j,ierr
-REAL(r8) :: uu
+INTEGER(i4) :: i,j,ierr,cits_save
+REAL(r8) :: uu,uu_scaled
+REAL(r8), PARAMETER :: mat_tiny_scale = 2.d0**(-166)
 CLASS(oft_vector), POINTER :: u,v
-CLASS(oft_native_matrix), POINTER :: lop_native
+CLASS(oft_native_matrix), POINTER :: lop_native,lop_scale
 CLASS(oft_matrix), POINTER :: lop => NULL()
 CLASS(oft_matrix), POINTER :: mop => NULL()
 CLASS(oft_matrix), POINTER :: lop2 => NULL()
+CLASS(oft_matrix), POINTER :: lop_cur => NULL()
 CLASS(oft_fem_type), POINTER :: lag_rep
 TYPE(oft_graph_ptr) :: graphs(1,1)
 !---Create solver fields
@@ -188,11 +206,12 @@ ELSE
 END IF
 IF(use_ilu)THEN
   linv_pre%pre=>linv_pre_ilu
+  linv_pre_ilu%single_prec=single_prec
   SELECT CASE(sol_type)
     CASE(0)
       linv_pre_ilu%package='native'
-    ! CASE(1)
-    !   linv_pre_ilu%package='super'
+    CASE(1)
+      linv_pre_ilu%package='super'
     CASE(5)
       linv_pre_ilu%package='mkl'
     CASE DEFAULT
@@ -201,6 +220,8 @@ IF(use_ilu)THEN
 ELSE
   linv_pre%pre=>linv_pre_lu
   linv_pre_lu%distributed=dist_lu
+  linv_pre_lu%single_prec=single_prec
+  linv_pre_lu%row_perm=row_perm
   !---Distributed factorization must perform full setup even if not requested
   IF(dist_lu.AND.(oft_env%nprocs>1))CALL linv_pre_lu%update(.FALSE.)
   SELECT CASE(sol_type)
@@ -216,6 +237,8 @@ ELSE
       linv_pre_lu%package='mkl'
     CASE(6)
       linv_pre_lu%package='strumpack'
+    CASE(7)
+      linv_pre_lu%package='lapack'
     CASE DEFAULT
       CALL oft_abort("Unknown LU solver package","test_lap",__FILE__)
   END SELECT
@@ -226,7 +249,23 @@ CALL mop%apply(u,v)
 CALL lag_zerob%apply(v)
 CALL u%set(0.d0)
 CALL linv%apply(u,v)
+cits_save=linv%cits
 uu=SQRT(u%dot(u))
+!---Verify matrix scaling prevents FP32 underflow in native ILU(0) and SuperLU ILUTP
+IF(use_ilu.AND.single_prec.AND.((sol_type==0).OR.(sol_type==1)).AND.(nlocal==1).AND.(.NOT.direct_pre))THEN
+  DO i=1,lop_native%nnz
+    lop_native%M(i)=mat_tiny_scale*lop_native%M(i)
+  END DO
+  CALL linv_pre%update(.FALSE.)
+  CALL u%set(1.d0)
+  CALL mop%apply(u,v)
+  CALL lag_zerob%apply(v)
+  CALL u%set(0.d0)
+  CALL linv%apply(u,v)
+  uu_scaled=SQRT(u%dot(u))*mat_tiny_scale
+  IF(ABS(uu_scaled-uu)>1.d-6*uu)CALL oft_abort("Tiny-matrix FP32 ILU solve did not match", &
+    "test_lap",__FILE__)
+END IF
 !---Check refactorization against a fresh factorization of the same matrix
 IF(dist_lu)THEN
   CALL u%set(1.d0)
@@ -235,13 +274,17 @@ IF(dist_lu)THEN
   !---Same pattern: slightly change a symmetric subset of off-diagonal entries
   CALL scale_entries(lag_rep,lop_native,11,1.05d0)
   CALL linv_pre_lu%update(.FALSE.)
-  CALL check_lu(linv_pre_lu,lop,v)
+  CALL check_lu(linv_pre_lu,lop,v,check_tiny=.TRUE.)
   !---Same pattern: amplify a symmetric subset of off-diagonal entries to change pivoting
   !---(STRUMPACK reuses its matching/scaling for same-pattern refactors, so large value
-  !---changes require a full factorization)
-  CALL scale_entries(lag_rep,lop_native,7,20.d0)
-  CALL linv_pre_lu%update(sol_type==6)
-  CALL check_lu(linv_pre_lu,lop,v)
+  !---changes require a full factorization). Only checked with row permutation, as the
+  !---resulting matrix is not diagonally dominant and factorizations without pivoting
+  !---(eg. SuperLU-DIST static pivoting without MC64) are unstable.
+  IF(row_perm)THEN
+    CALL scale_entries(lag_rep,lop_native,7,20.d0)
+    CALL linv_pre_lu%update(sol_type==6)
+    CALL check_lu(linv_pre_lu,lop,v)
+  END IF
   !---Full refactorization requested (serial only), which reinitializes the solver package
   !---state (and the locally-owned submatrix on periodic grids)
   IF(oft_env%nprocs==1)THEN
@@ -257,10 +300,29 @@ IF(dist_lu)THEN
     CALL linv_pre_lu%update(.FALSE.)
     CALL check_lu(linv_pre_lu,lop2,v)
   END IF
+  !---Verify matrix scaling prevents FP32 underflow for very small matrix entries
+  IF(single_prec)THEN
+    IF(oft_env%nprocs>1)THEN
+      lop_cur=>lop2
+    ELSE
+      lop_cur=>lop
+    END IF
+    SELECT TYPE(this=>lop_cur)
+      CLASS IS(oft_native_matrix)
+        lop_scale=>this
+      CLASS DEFAULT
+        CALL oft_abort("Incorrect matrix type","test_lap",__FILE__)
+    END SELECT
+    DO i=1,lop_scale%nnz
+      lop_scale%M(i)=mat_tiny_scale*lop_scale%M(i)
+    END DO
+    CALL linv_pre_lu%update(.FALSE.)
+    CALL check_lu(linv_pre_lu,lop_cur,v)
+  END IF
 END IF
 IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit,FILE='bjacobi.results')
-  WRITE(io_unit,*)linv%cits
+  WRITE(io_unit,*)cits_save
   WRITE(io_unit,*)uu
   CLOSE(io_unit)
 END IF
@@ -355,21 +417,63 @@ END SUBROUTINE drop_entries
 !---------------------------------------------------------------------------------
 ! Check the solution from a (re)factored LU solver against a fresh factorization
 !---------------------------------------------------------------------------------
-SUBROUTINE check_lu(lu,A,b)
-CLASS(oft_lusolver), INTENT(inout) :: lu
+SUBROUTINE check_lu(lu,A,b,check_tiny)
+CLASS(oft_lusolver), TARGET, INTENT(inout) :: lu
 CLASS(oft_matrix), POINTER, INTENT(in) :: A
 CLASS(oft_vector), INTENT(inout) :: b
+LOGICAL, OPTIONAL, INTENT(in) :: check_tiny
 TYPE(oft_lusolver) :: lu_ref
-CLASS(oft_vector), POINTER :: x,x_ref
+TYPE(oft_native_gmres_solver) :: gmres_ir
+CLASS(oft_vector), POINTER :: x,x_ref,r,b_tiny
+LOGICAL :: do_tiny
 REAL(r8) :: err,xnorm
+REAL(r8), PARAMETER :: tiny_scale = 2.d0**(-166)
+do_tiny=.FALSE.
+IF(PRESENT(check_tiny))do_tiny=check_tiny
 CALL b%new(x)
 CALL b%new(x_ref)
 CALL lu%apply(x,b)
 lu_ref%A=>A
 lu_ref%package=lu%package
 lu_ref%distributed=lu%distributed
+lu_ref%row_perm=lu%row_perm
 CALL lu_ref%apply(x_ref,b)
 xnorm=SQRT(x_ref%dot(x_ref))
+IF(lu%single_prec)THEN
+  CALL b%new(r)
+  !---Verify RHS normalization prevents FP32 underflow for very small RHS norms.
+  !---Checked on well-conditioned matrices: on strongly indefinite perturbed matrices,
+  !---non-deterministic OpenMP reduction order in parallel FP32 triangular solves
+  !---(e.g. SuperLU-DIST psgstrs with OpenMP) can amplify 1-ULP differences by kappa(L,U).
+  IF(do_tiny)THEN
+    CALL b%new(b_tiny)
+    CALL b_tiny%copy(b)
+    CALL b_tiny%scale(tiny_scale)
+    CALL lu%apply(r,b_tiny)
+    CALL r%add(1.d0/tiny_scale,-1.d0,x)
+    err=SQRT(r%dot(r))
+    IF(oft_env%head_proc)WRITE(*,'(A,ES11.3)')'Tiny-RHS FP32 relative diff    = ',err/xnorm
+    IF(err>1.d-5*xnorm)CALL oft_abort("Tiny-RHS FP32 solve did not match scaled solve","check_lu",__FILE__)
+    CALL b_tiny%delete
+    DEALLOCATE(b_tiny)
+  END IF
+  !---Verify FP32 factorization recovers FP64 accuracy via GMRES iterative refinement
+  gmres_ir%A=>A
+  gmres_ir%pre=>lu
+  gmres_ir%its=20
+  gmres_ir%nrits=20
+  gmres_ir%rtol=1.d-11
+  gmres_ir%pm=.FALSE.
+  CALL r%copy(b)
+  CALL gmres_ir%apply(x,r)
+  IF(gmres_ir%cits>15)CALL oft_abort("FP32 GMRES iterative refinement did not converge quickly", &
+    "check_lu",__FILE__)
+  NULLIFY(gmres_ir%pre)
+  CALL gmres_ir%delete
+  CALL r%delete
+  DEALLOCATE(r)
+END IF
+!---Compare refactored solve against fresh FP64 factorization
 CALL x%add(1.d0,-1.d0,x_ref)
 err=SQRT(x%dot(x))
 IF(oft_env%head_proc)WRITE(*,'(A,ES11.3)')'Refactorization relative error = ',err/xnorm

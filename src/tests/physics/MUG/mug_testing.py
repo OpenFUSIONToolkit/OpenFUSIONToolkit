@@ -168,7 +168,7 @@ ALFVEN_TEMPLATE = """
  minlev={minlev}
  delta=1.e-3
  linear={linear}
-/
+{test_options}/
 
 &xmhd_options
  xmhd_jcb=T
@@ -178,15 +178,15 @@ ALFVEN_TEMPLATE = """
  xmhd_adv_den=F
 {rep_options} vbc='all'
  dt={dt}
- eta=1.e-3
+ eta={eta}
  nsteps={nsteps}
  rst_freq={rst_freq}
  lin_tol={lin_tol}
  nl_tol=1.E-5
  nu_xmhd={nu_mhd}
- nclean=5000
+ nclean={nclean}
  rst_ind={rst_ind}
- maxextrap=2
+ maxextrap={maxextrap}
  ittarget=100
  xmhd_mfnk={mfnk}
 /
@@ -225,7 +225,7 @@ def mug_command(exe, nlevels, order, minlev, petsc=False, xml=None):
     if petsc:
         return exe
     if xml is not None:
-        return "{0} oft.in {1}".format(exe, xml)
+        return "{0} oft.in {1}".format(exe, xml) if xml else exe
     if nlevels + order - 1 > minlev:
         return "{0} oft.in oft_in_xmhd_mg.xml".format(exe)
     return "{0} oft.in oft_in_xmhd.xml".format(exe)
@@ -276,6 +276,7 @@ def validate_sound(nerr_exp,terr_exp,verr_exp,steps_exp=11,linear=False,two_temp
 
 def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,
                  bdf2=True,vel_scale=None,temp_scale=None,lin_tol=None,nsteps=125,rst_ind=0,rst_freq=125,plot_t0='.9e-5',
+                 escale=None,eta='1.e-3',nu_visc='1.E-3',nclean=5000,maxextrap=2,xml=None,
                  monitor_div=False,return_stdout=False):
     '''Write the input for a traveling shear Alfven wave and run test_alfven (`representation` 'hcurl') or
     test_alfven_lag ('lagrange')
@@ -283,13 +284,18 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
     `nu_mhd` gives the multigrid smoother iterations per level; `mf` selects the matrix-free Newton-Krylov solver
     (nonlinear runs only); `bdf2=False` uses first-order backward Euler steps (linear runs only); `vel_scale` and
     `temp_scale` set the optional scaling namelist options (`-1` for automatic balanced scaling); `lin_tol` overrides
-    the default linear solver tolerance. Order 4 needs a tighter linear tolerance to reach the expected error,
+    the default linear solver tolerance; `escale` enables energy rescaling in `xmhd_lin_run`; `eta`, `nu_visc`,
+    `nclean`, `maxextrap`, and `xml` override the resistivity, viscosity, divergence-cleaning cadence, extrapolation
+    order, and XML solver configuration. Order 4 needs a tighter linear tolerance to reach the expected error,
     otherwise MPI runs (with a different multigrid layout) do not reproduce the serial errors. `monitor_div` enables
     the divergence error monitor (`xmhd_monitor_div`, 'hcurl' only) and `return_stdout` also returns the run's
     standard output.
     '''
-    exe, rep_options, timeout = {'hcurl': ('./test_alfven', " bbc='bc'\n nu_visc=1.E-3\n", 4000),
-                                 'lagrange': ('./test_alfven_lag', " bbc='bc'\n nu_visc=1.E-3\n k_db=1.\n", 2000)}[representation]
+    exe, rep_options, timeout = {'hcurl': ('./test_alfven', " bbc='bc'\n nu_visc={0}\n".format(nu_visc), 4000),
+                                 'lagrange': ('./test_alfven_lag', " bbc='bc'\n nu_visc={0}\n k_db=1.\n".format(nu_visc), 2000)}[representation]
+    test_options = ''
+    if escale is not None:
+        test_options = " escale={0}\n".format(escale)
     # Start linear BDF2 runs with a backward Euler step, or use backward Euler throughout
     if linear:
         if bdf2:
@@ -314,12 +320,14 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
     os.chdir(test_dir)
     with open('oft.in','w+') as fid:
         fid.write(ALFVEN_TEMPLATE.format(nbase=nbase, nlevels=nlevels, order=order, minlev=minlev, nu_mhd=nu_mhd,
-                                         linear=namelist_flag(linear), dt='8.E-7', nsteps=str(nsteps),
+                                         linear=namelist_flag(linear), dt='8.E-7', eta=str(eta), nsteps=str(nsteps),
                                          rst_freq=str(rst_freq), rst_ind=str(rst_ind), lin_tol=lin_tol,
+                                         nclean=str(nclean), maxextrap=str(maxextrap),
                                          mfnk=namelist_flag(mfnk), petsc=namelist_flag(petsc),
-                                         mesh_type=(2 if hex_mesh else 1), rep_options=rep_options,
+                                         mesh_type=(2 if hex_mesh else 1), test_options=test_options,
+                                         rep_options=rep_options,
                                          plot_t0=plot_t0, rst_start=str(rst_ind), rst_end=str(rst_ind + nsteps)))
-    return run_OFT(mug_command(exe, nlevels, order, minlev, petsc), mpi_ranks(nbase, nlevels), timeout,
+    return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), mpi_ranks(nbase, nlevels), timeout,
                    return_stdout=return_stdout)
 
 
