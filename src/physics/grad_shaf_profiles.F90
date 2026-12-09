@@ -147,6 +147,7 @@ type, extends(flux_func) :: linterp_flux_func
   real(8), pointer, dimension(:) :: x => NULL() !< Needs docs
   real(8), pointer, dimension(:) :: yp => NULL() !< Needs docs
   real(8), pointer, dimension(:) :: y => NULL() !< Needs docs
+  LOGICAL :: x_sorted = .FALSE. !< `x` strictly increasing (set by `set_cofs`); bisection interval search if so
   class(flux_func), pointer :: phi_wrapper => NULL() !< Enclosing @ref phi_flux_wrapper if `x` is on \f$ \hat{\Phi} \f$
 contains
   !> Delete profile
@@ -277,6 +278,8 @@ END TYPE phi_flux_wrapper
 PRIVATE :: sort_unique, quad_interp, fd_deriv, tmap_find, tmap_index, tmap_lookup, &
   phi_wrap_map, phi_wrap_norm, phi_wrap_int, phi_wrap_int_cof, phi_wrap_int_f, &
   phi_wrap_build_fint
+!---Linear interpolator internals
+PRIVATE :: linterp_find
 contains
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -1121,6 +1124,7 @@ SELECT TYPE(new)
     new%x=self%x
     new%yp=self%yp
     new%y=self%y
+    new%x_sorted=self%x_sorted
 END SELECT
 end subroutine linterp_copy
 !------------------------------------------------------------------------------
@@ -1155,13 +1159,11 @@ if(psihat<=self%x(1))then
 else if(psihat>=self%x(self%npsi))then
   b=self%y(self%npsi)+self%yp(self%npsi)*(psihat-self%x(self%npsi))
 else
-  do i=2,self%npsi
-    if(psihat>self%x(i-1).AND.psihat<=self%x(i))then
+  i=linterp_find(self%x,self%npsi,psihat,self%x_sorted)
+  IF(i>0)THEN
       b = self%y(i-1) + psihat*(.5d0*psihat - self%x(i-1))/(self%x(i) - self%x(i-1))* &
           (self%yp(i) - self%yp(i-1)) + psihat*self%yp(i-1)
-      exit
-    end if
-  end do
+  END IF
 end if
 IF(self%plasma_bounds(1)>-1.d97)THEN
   b=b*(self%plasma_bounds(2)-self%plasma_bounds(1))
@@ -1189,13 +1191,11 @@ if(psihat<=self%x(1))then
 else if(psihat>=self%x(self%npsi))then
   b=self%yp(self%npsi)
 else
-  do i=2,self%npsi
-    if(psihat>self%x(i-1).AND.psihat<=self%x(i))then
+  i=linterp_find(self%x,self%npsi,psihat,self%x_sorted)
+  IF(i>0)THEN
       x=(psihat-self%x(i-1))/(self%x(i)-self%x(i-1))
       b = self%yp(i-1) + (self%yp(i)-self%yp(i-1))*x
-      exit
-    end if
-  end do
+  END IF
 end if
 end function linterp_fp
 !------------------------------------------------------------------------------
@@ -1220,15 +1220,51 @@ if(psihat<=self%x(1))then
 else if(psihat>=self%x(self%npsi))then
   b  = 0.d0
 else
-  do i=2,self%npsi
-    if(psihat>self%x(i-1).AND.psihat<=self%x(i))then
+  i=linterp_find(self%x,self%npsi,psihat,self%x_sorted)
+  IF(i>0)THEN
       x=1.d0/(self%plasma_bounds(2)-self%plasma_bounds(1))/(self%x(i)-self%x(i-1))
       b = (self%yp(i)-self%yp(i-1))*x
-      exit
-    end if
-  end do
+  END IF
 end if
 end function linterp_fpp
+!------------------------------------------------------------------------------
+!> Find the knot interval of a linear interpolator for `psihat`
+!!
+!! Returns the smallest `i` in [2,n] with `x(i-1) < psihat <= x(i)`, the interval the
+!! linear scan of @ref linterp_f selects, or 0 if there is none (e.g. `psihat` is NaN).
+!! Uses bisection when `x` is strictly increasing (the interval is then unique), otherwise
+!! the linear scan, so the result is the same for any `x`. No state is kept (thread-safe).
+!!
+!! @param[in] x Knot locations [n]
+!! @param[in] n Number of knots
+!! @param[in] psihat Evaluation point
+!! @param[in] sorted `x` is strictly increasing?
+!! @result Interval index `i`, or 0 if no interval contains `psihat`
+!------------------------------------------------------------------------------
+PURE FUNCTION linterp_find(x,n,psihat,sorted) RESULT(i)
+REAL(r8), INTENT(in) :: x(:)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: psihat
+LOGICAL, INTENT(in) :: sorted
+INTEGER(i4) :: i,lo,k
+IF(sorted.AND.n>=2)THEN
+  lo=1; i=n
+  DO WHILE(i-lo>1)
+    k=(lo+i)/2
+    IF(psihat<=x(k))THEN
+      i=k
+    ELSE
+      lo=k
+    END IF
+  END DO
+  IF(.NOT.(psihat>x(i-1).AND.psihat<=x(i)))i=0
+ELSE
+  DO i=2,n
+    IF(psihat>x(i-1).AND.psihat<=x(i))RETURN
+  END DO
+  i=0
+END IF
+END FUNCTION linterp_find
 !------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------
@@ -1252,6 +1288,7 @@ IF(self%ndofs==self%npsi-1)offset=1
 DO i=1,self%ndofs
   self%yp(i+offset)=c(i)
 END DO
+self%x_sorted=ALL(self%x(2:self%npsi)>self%x(1:self%npsi-1))
 !---
 DO i=1,self%npsi
   x=self%x(i)
@@ -1426,6 +1463,7 @@ SELECT TYPE(new)
     new%x=self%x
     new%yp=self%yp
     new%y=self%y
+    new%x_sorted=self%x_sorted
     new%nbasis=self%nbasis
     ALLOCATE(new%weights(new%nbasis-1),new%yp_basis(new%npsi+1,new%nbasis))
     new%weights=self%weights
@@ -1473,6 +1511,7 @@ DO i=2,self%nbasis
 END DO
 ! WRITE(*,*)'mLinterp set: ',self%y0
 ! WRITE(*,*)'  yp: ',self%yp
+self%x_sorted=ALL(self%x(2:self%npsi)>self%x(1:self%npsi-1))
 !---
 DO i=1,self%npsi
   x=self%x(i)
