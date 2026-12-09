@@ -257,7 +257,7 @@ cross junctions (for example the long way around a torus divided into sectors, w
 unknowns is checked against the number of cycles of the graph.
 
 \subsubsection doc_tw_main_junctions_def Defining junction meshes
- - Give each sheet its own region, e.g. a gmsh physical surface converted with `OFT_convert_gmsh` (each physical group becomes a region by default).
+ - Give each sheet its own region, e.g. a gmsh physical surface converted with `OFT_convert_gmsh --physical_regions`.
  - Run `OFT_ThinCurr_holes` (\ref thincurr_holes_tool) on the mesh. If it finds junctions (or sheets of different
    regions touching at a point) it writes the split mesh with a `thincurr/junctions` group (junction table, hole
    elements, vertex map and \f$ \textbf{P} \f$). Add `--split_regions` to also split the mesh at every edge where two

@@ -159,32 +159,124 @@ def test_expanded_map(mesh):
     assert abs(B @ out['P'] - out['M']).max() < 1.0E-12
 
 
-def test_gmsh_physical_regions(tmp_path):
-    '''The GMSH reader returns one region per physical group (numbered in order of physical tag and named from
-    $PhysicalNames) by default, or a single region on request'''
+def write_msh2(path, elements, physical_names=None, version='2.2 0 8'):
+    '''Write a GMSH (MSH2) unit square with 4 nodes and the given element lines'''
+    lines = ['$MeshFormat', version, '$EndMeshFormat']
+    if physical_names is not None:
+        lines += ['$PhysicalNames', str(len(physical_names))] + physical_names + ['$EndPhysicalNames']
+    lines += ['$Nodes', '4', '1 0 0 0', '2 1 0 0', '3 1 1 0', '4 0 1 0', '$EndNodes']
+    lines += ['$Elements', str(len(elements))] + elements + ['$EndElements', '']
+    path.write_text('\n'.join(lines))
+
+
+def test_gmsh_physical_regions(tmp_path, capsys):
+    '''The GMSH reader returns a single region by default (warning that physical groups will be used in the future),
+    or one region per physical group, numbered in order of physical tag and named from $PhysicalNames, on request'''
     msh = tmp_path / 'two.msh'
-    msh.write_text('\n'.join(['$MeshFormat', '2.2 0 8', '$EndMeshFormat', '$PhysicalNames', '3', '1 4 "EDGE"',
-                              '2 9 "UPPER SHEET"', '2 7 "LOWER"', '$EndPhysicalNames', '$Nodes', '4', '1 0 0 0',
-                              '2 1 0 0', '3 1 1 0', '4 0 1 0', '$EndNodes', '$Elements', '4', '1 1 2 4 1 1 2',
-                              '2 2 2 9 1 1 3 4', '3 2 2 7 1 1 2 3', '4 2 3 9 2 0 1 3 4', '$EndElements', '']))
+    names = ['1 4 "EDGE"', '2 9 "UPPER SHEET"', '2 7 "LOWER"']
+    write_msh2(msh, ['1 1 2 4 1 1 2', '2 2 2 9 1 1 3 4', '3 2 2 7 1 1 2 3'], names)
+    out = read_mesh(str(msh))
+    assert list(out[3]) == [1, 1]
+    assert out[5] is None
+    assert 'future version' in capsys.readouterr().out
     out = read_mesh(str(msh), physical_regions=False)
-    assert list(out[3]) == [1, 1, 1]
-    assert out[5] is None
-    out = read_mesh(str(msh))
-    assert list(out[3]) == [2, 1, 2]
+    assert list(out[3]) == [1, 1]
+    assert 'future version' not in capsys.readouterr().out
+    out = read_mesh(str(msh), physical_regions=True)
+    assert list(out[3]) == [2, 1]
     assert out[5] == ['LOWER', 'UPPER SHEET']
-    # Without names
-    lines = msh.read_text().split('\n')
-    msh.write_text('\n'.join(lines[:3] + lines[9:]))
-    out = read_mesh(str(msh))
-    assert list(out[3]) == [2, 1, 2]
+    assert 'renumbered' in capsys.readouterr().out
+    # Contiguous tags without names
+    write_msh2(msh, ['1 2 2 2 1 1 3 4', '2 2 2 1 1 1 2 3'])
+    out = read_mesh(str(msh), physical_regions=True)
+    assert list(out[3]) == [2, 1]
     assert out[5] is None
+    assert 'renumbered' not in capsys.readouterr().out
     # Without physical groups (all cells tagged 0)
-    msh.write_text('\n'.join(lines[:3] + lines[9:]).replace(' 2 9 ', ' 2 0 ').replace(' 2 7 ', ' 2 0 ')
-                   .replace(' 3 9 ', ' 3 0 '))
+    write_msh2(msh, ['1 2 2 0 1 1 3 4', '2 2 2 0 1 1 2 3'])
     out = read_mesh(str(msh))
-    assert list(out[3]) == [1, 1, 1]
-    assert out[5] is None
+    assert list(out[3]) == [1, 1]
+    assert 'future version' not in capsys.readouterr().out
+    assert list(read_mesh(str(msh), physical_regions=True)[3]) == [1, 1]
+    # Only some cells in a physical group
+    write_msh2(msh, ['1 2 2 9 1 1 3 4', '2 2 2 0 1 1 2 3'])
+    out = read_mesh(str(msh), physical_regions=True)
+    assert list(out[3]) == [1, 1]
+    assert 'do not belong to a physical group' in capsys.readouterr().out
+
+
+def test_gmsh_duplicate_cells(tmp_path, capsys):
+    '''Cells written once per physical group are kept once, and are an error with physical regions if the groups
+    differ'''
+    msh = tmp_path / 'dup.msh'
+    names = ['2 7 "A"', '2 9 "B"', '2 20 "ALL"']
+    write_msh2(msh, ['1 2 2 7 1 1 2 3', '2 2 2 20 1 1 2 3', '3 2 2 9 2 1 3 4', '4 2 2 20 2 3 4 1'], names)
+    out = read_mesh(str(msh))
+    assert out[2].shape[0] == 2
+    assert list(out[3]) == [1, 1]
+    assert 'duplicate' in capsys.readouterr().out
+    with pytest.raises(ValueError, match='more than one physical group'):
+        read_mesh(str(msh), physical_regions=True)
+    # Duplicates in the same physical group
+    write_msh2(msh, ['1 2 2 7 1 1 2 3', '2 2 2 7 1 2 3 1', '3 2 2 9 2 1 3 4'], names)
+    out = read_mesh(str(msh), physical_regions=True)
+    assert out[2].shape[0] == 2
+    assert list(out[3]) == [1, 2]
+    assert out[5] == ['A', 'B']
+
+
+def test_gmsh_msh3(tmp_path):
+    '''Physical groups of MSH3 files are read from the geometric entities'''
+    def write_msh3(path, surf_phys):
+        lines = ['$MeshFormat', '3 0 8', '$EndMeshFormat',
+                 '$PhysicalNames', '3', '2 5 "LEFT"', '2 8 "RIGHT"', '2 20 "ALL"', '$EndPhysicalNames',
+                 '$Entities', '4 4 2 0', '1 0', '2 0', '3 0', '4 0', '1 2 1 2 0', '2 2 2 3 0', '3 2 3 4 0', '4 2 4 1 0',
+                 '1 3 1 2 -5 ' + surf_phys[0], '2 3 5 3 4 ' + surf_phys[1], '$EndEntities',
+                 '$Nodes', '4', '1 0 0 0 0', '2 1 0 0 0', '3 1 1 0 0', '4 0 1 0 0', '$EndNodes',
+                 '$Elements', '3', '1 1 2 2 2 3', '2 2 1 3 1 2 3', '3 2 2 3 1 3 4', '$EndElements', '']
+        path.write_text('\n'.join(lines))
+    msh = tmp_path / 'v3.msh'
+    write_msh3(msh, ('1 5', '1 8'))
+    out = read_mesh(str(msh), physical_regions=True)
+    assert out[0] == 'TRI_P1'
+    assert list(out[3]) == [1, 2]
+    assert out[5] == ['LEFT', 'RIGHT']
+    write_msh3(msh, ('2 5 20', '2 8 20'))
+    assert list(read_mesh(str(msh))[3]) == [1, 1]
+    with pytest.raises(ValueError, match='more than one physical group'):
+        read_mesh(str(msh), physical_regions=True)
+    # MSH4 is not supported
+    write_msh2(msh, ['1 2 2 0 1 1 2 3'], version='4.1 0 8')
+    with pytest.raises(ValueError, match='Unsupported GMSH format'):
+        read_mesh(str(msh))
+
+
+def test_gmsh_invalid_physical_names(tmp_path):
+    '''A $PhysicalNames entry without a name is an error'''
+    msh = tmp_path / 'bad.msh'
+    write_msh2(msh, ['1 2 2 9 1 1 2 3'], ['2 9'])
+    with pytest.raises(ValueError, match='Invalid \\$PhysicalNames entry'):
+        read_mesh(str(msh))
+
+
+def test_gmsh_convert_cli(tmp_path, monkeypatch):
+    '''The command line converter writes region numbers and names to the native mesh file'''
+    import sys
+    from OpenFUSIONToolkit._gmsh_cli import script_entry
+    from OpenFUSIONToolkit.meshing import read_native_mesh
+    msh = tmp_path / 'two.msh'
+    write_msh2(msh, ['1 2 2 9 1 1 3 4', '2 2 2 7 1 1 2 3'], ['2 9 "UPPER"', '2 7 "LOWER"'])
+    for flag, reg, reg_names in (('--physical_regions', [2, 1], ['LOWER', 'UPPER']), ('--single_region', [1, 1], None),
+                                 (None, [1, 1], None)):
+        out_file = tmp_path / 'two.h5'
+        argv = ['OFT_convert_gmsh', '--in_file={0}'.format(msh), '--out_file={0}'.format(out_file)]
+        if flag is not None:
+            argv.append(flag)
+        monkeypatch.setattr(sys, 'argv', argv)
+        script_entry()
+        mesh = read_native_mesh(str(out_file))
+        assert list(mesh['reg']) == reg
+        assert mesh.get('reg_names') == reg_names
 
 
 def test_insulate_file(tmp_path):
