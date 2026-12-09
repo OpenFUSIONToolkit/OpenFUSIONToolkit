@@ -544,9 +544,17 @@ END PROGRAM MUG_cyl_pinch
 !! as the preconditioner instead. As the case is linear and the time step is fixed, the factorization is only computed once
 !! (`xmhd_prefreq` is larger than `nsteps`) and each time step requires a single GMRES iteration.
 !!
-!! \note This example requires OFT to be built with SuperLU-DIST (eg. `--build_superlu_dist=1` with `build_libs.py`).
-!! Using 2 MPI processes (with `OMP_NUM_THREADS=1`), the simulation requires approximately 15 GB of memory and takes
-!! approximately 10 minutes, including approximately 2 minutes for the factorization.
+!! As the factorization is only used as a preconditioner, its accuracy can be reduced to save memory and time without
+!! changing the result. The row permutation step that places large entries on the diagonal (MC64) is disabled
+!! (`row_perm=F`) and the factors are computed and applied in single precision (`single_prec=T`). Compared to the default
+!! settings this reduces the peak memory from 15 GB to 8.6 GB and the factorization time from 97 s to 29 s, while each
+!! time step still requires a single GMRES iteration and the growth rate is unchanged. Using single precision alone, with
+!! the row permutation, is not recommended for this case as it increases the number of GMRES iterations to 3-30 per step.
+!!
+!! \note This example requires OFT to be built with SuperLU-DIST (eg. `--build_superlu_dist=1` with `build_libs.py`),
+!! with single precision support for `single_prec` (otherwise remove `single_prec` from `oft_in.xml`, which increases the
+!! peak memory to approximately 12 GB). Using 2 MPI processes (with `OMP_NUM_THREADS=1`), the simulation requires
+!! approximately 9 GB of memory and takes approximately 7 minutes, including approximately 30 s for the factorization.
 !!
 !! The simulation can be run by specifying both the FORTRAN input and XML input files to the executable as below.
 !!

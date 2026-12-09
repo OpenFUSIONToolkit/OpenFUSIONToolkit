@@ -6,6 +6,9 @@
     <pre type="lu">
       <package>superd</package>
       <distributed>T</distributed>
+      <!-- No MC64 row permutation and single precision (FP32) factors: less memory and faster factorization -->
+      <row_perm>F</row_perm>
+      <single_prec>T</single_prec>
     </pre>
   </xmhd>
 </oft>
