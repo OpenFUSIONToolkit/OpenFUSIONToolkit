@@ -11,6 +11,12 @@
 !! This example demonstrates the use of \ref doc_mhd_main "MUG" to compute the linear growth rate of
 !! an ideal external kink mode in a periodic screw pinch ("straight tokamak") surrounded by a conducting wall.
 !!
+!! The simulation is performed using \ref xmhd::xmhd_lin_run "xmhd_lin_run", which advances a small perturbation
+!! using the MHD equations linearized about a fixed equilibrium. As a result, the equilibrium must be in force balance,
+!! which is why the temperature profile is computed from radial force balance (see \ref doc_mug_cyl_kink_eq). The
+!! initial perturbation is not the eigenmode of the system, so after a start-up transient the fastest growing mode
+!! dominates and the growth rate is measured from the exponential growth of the perturbation energy.
+!!
 !!\section doc_mug_cyl_kink_theory Background
 !!
 !! The plasma column, with radius \f$ a \f$, carries a uniform (flat) axial current density in a uniform
@@ -21,25 +27,30 @@
 !!
 !! [Shafranov](https://ui.adsabs.harvard.edu/abs/1970SPTP...15..175S/abstract) showed that, for large aspect ratio
 !! (\f$ a/R_0 \ll 1 \f$) and low \f$ \beta \f$, external kink modes with poloidal mode number \f$ m \ge 2 \f$
-!! are unstable for \f$ m - 1 + (a/b)^{2m} < n q_a < m \f$ with growth rate
+!! are unstable for \f$ m - 1 + (a/b)^{2m} < n q_a < m \f$, where the upper bound is where the resonant surface
+!! \f$ q = m/n \f$ moves from the vacuum region into the plasma and the lower bound is set by the stabilizing effect of
+!! the wall, with growth rate
 !!
 !! \f[ (\gamma \tau_A)^2 = \frac{2}{q_a^2} (m - n q_a) \left[ 1 - \frac{m - n q_a}{1 - (a/b)^{2m}} \right] \f]
 !!
 !! where \f$ \tau_A = R_0 / V_A \f$ and \f$ V_A = B_z / \sqrt{\mu_0 \rho} \f$. This result is also derived in
-!! J. P. Freidberg, *Ideal MHD* (Cambridge University Press, 2014) and is used as a verification test for
+!! J. P. Freidberg, *Ideal MHD* (Cambridge University Press, 2014), Chapter 11 (Stability: one-dimensional
+!! configurations), and is used as a verification test for
 !! other 3D MHD codes, for example the SpeCyl code in
 !! [Galeazzi et al. (2026)](https://arxiv.org/abs/2610.13428).
 !!
 !! In this example we use \f$ a = 0.1 \f$ m, \f$ b = 2 a \f$, \f$ R_0 = 0.5 \f$ m (\f$ a/R_0 = 0.2 \f$), \f$ B_z = 0.8 \f$ T,
 !! a deuterium density of \f$ 10^{20} \f$ m\f$ ^{-3} \f$ and \f$ q_a = 1.6 \f$. For these parameters the \f$ m/n = 2/1 \f$
-!! mode is unstable, with \f$ \gamma \tau_A = 0.423 \f$ (\f$ \gamma = 1.04 \times 10^6 \f$ s\f$ ^{-1} \f$), even with the wall present.
+!! mode is unstable, with \f$ \gamma \tau_A = 0.423 \f$ (\f$ \gamma = 1.04 \times 10^6 \f$ s\f$ ^{-1} \f$), even with the wall present,
+!! where \f$ V_A = 1.23 \times 10^6 \f$ m/s and \f$ \tau_A = 0.405 \f$ \f$ \mu \f$s.
 !!
 !! As \f$ k a = 0.2 \f$ and \f$ \beta \approx 3\% \f$ are small but finite, the reference growth rate used in this example is instead
-!! computed for the same flat-current model without the large aspect ratio and low \f$ \beta \f$ approximations, by solving the
-!! linearized ideal MHD equation of motion for the plasma displacement numerically (Chebyshev collocation) with the vacuum
-!! and wall represented using modified Bessel functions (`kink_exact.py`). This gives
+!! computed for the same flat-current model without the large aspect ratio and low \f$ \beta \f$ approximations using the
+!! python script `kink_exact.py` (see the header of the script for the numerical method). This gives
 !! \f$ \gamma \tau_A = 0.431 \f$ (\f$ \gamma = 1.063 \times 10^6 \f$ s\f$ ^{-1} \f$), 1.8% above Shafranov's result, and
-!! reduces to Shafranov's result as \f$ k a \rightarrow 0 \f$.
+!! reduces to Shafranov's result as \f$ k a \rightarrow 0 \f$. The perturbed pressure in this calculation uses an
+!! effective adiabatic index of \f$ 2/3 \f$ (\f$ = \Gamma - 1 \f$, with \f$ \Gamma = 5/3 \f$), which matches the simulation
+!! as the temperature is advanced while the density is held fixed (`xmhd_adv_den=F`, see \ref doc_mug_cyl_kink_input).
 !!
 !!\section doc_mug_cyl_kink_code Code Walk Through
 !!
@@ -73,8 +84,9 @@ IMPLICIT NONE
 ! The equilibrium is read from a file with the number of points on the first line (any following values,
 ! such as the reference growth rate written by create_eq.py, are ignored),
 ! followed by one line per radial point containing r [m], B_theta [T],
-! B_z [T], n [m^-3] and T [eV]. The perturbation is the curl-free field of a
-! helical (m,n) current sheet at the plasma edge with zero normal field at the wall.
+! B_z [T], n [m^-3] and T [eV]. The perturbation is the divergence-free field
+! curl(z_hat psi) of a helical (m,n) current sheet at the plasma edge with zero
+! normal field at the wall, which is curl-free outside the sheet only for k -> 0.
 !------------------------------------------------------------------------------
 TYPE, EXTENDS(fem_interp) :: cyl_pinch_init
   CHARACTER(LEN=80) :: filename = 'none' ! Equilibrium profile file
@@ -116,8 +128,9 @@ CONTAINS
 SUBROUTINE cyl_pinch_setup(self,mesh)
 CLASS(cyl_pinch_init), INTENT(inout) :: self
 CLASS(oft_mesh), TARGET, INTENT(in) :: mesh ! Mesh
-INTEGER(i4) :: i,io_unit
+INTEGER(i4) :: i,io_unit,ierr
 REAL(r8) :: zmin,zmax
+CHARACTER(LEN=10) :: line_str
 self%mesh=>mesh
 !---Get periodic length and wall radius from mesh
 zmin=-oft_mpi_max(-MINVAL(mesh%r(3,:)))
@@ -128,10 +141,17 @@ self%L=zmax-zmin
 IF(.NOT.oft_file_exist(TRIM(self%filename)))CALL oft_abort('Equilibrium file "'//TRIM(self%filename)//'" not found', &
   'cyl_pinch_setup',__FILE__)
 OPEN(NEWUNIT=io_unit,FILE=TRIM(self%filename),STATUS='OLD')
-READ(io_unit,*)self%npts
+READ(io_unit,*,IOSTAT=ierr)self%npts
+IF(ierr/=0)CALL oft_abort('Error reading line 1 of equilibrium file "'//TRIM(self%filename)//'"', &
+  'cyl_pinch_setup',__FILE__)
 ALLOCATE(self%vals(5,self%npts))
 DO i=1,self%npts
-  READ(io_unit,*)self%vals(:,i)
+  READ(io_unit,*,IOSTAT=ierr)self%vals(:,i)
+  IF(ierr/=0)THEN
+    WRITE(line_str,'(I10)')i+1
+    CALL oft_abort('Error reading line '//TRIM(ADJUSTL(line_str))//' of equilibrium file "' &
+      //TRIM(self%filename)//'"','cyl_pinch_setup',__FILE__)
+  END IF
 END DO
 CLOSE(io_unit)
 IF(oft_env%head_proc)THEN
@@ -328,6 +348,7 @@ r_plasma=a
 ! Setup grid
 !------------------------------------------------------------------------------
 CALL multigrid_construct(mg_mesh,[0.d0,1.d0,0.d0])
+!---xMHD does not support transfer between base (non-distributed) levels with MPI, so minlev must be > nbase
 IF((minlev/=-1).AND.(oft_env%nprocs>1).AND.(minlev<=mg_mesh%nbase))CALL oft_abort( &
   "Base transfer not supported for xMHD (minlev must be > nbase with MPI)","main",__FILE__)
 !------------------------------------------------------------------------------
@@ -372,6 +393,11 @@ END IF
 !! `cyl_pinch_init` and are mapped onto the finite element spaces by \f$ L_2 \f$ projection,
 !! which requires the solution of a mass matrix system for each field. The initial fields are also
 !! saved to the plot file for visualization.
+!!
+!! The perturbation is the divergence-free field \f$ \nabla \times (\hat{z} \psi) \f$ of a helical \f$ m/n \f$ current
+!! sheet at the plasma edge, with \f$ \psi \propto (r/a)^m \f$ inside the plasma, \f$ B_r = 0 \f$ at the wall and
+!! a peak amplitude of `db`. This field is not the eigenmode of the system, which leads to the initial transient seen in
+!! \ref doc_mug_cyl_kink_post_growth.
 CALL plot_file%setup("cyl_pinch")
 CALL mg_mesh%mesh%setup_io(plot_file,order)
 !---------------------------------------------------------------------------
@@ -423,6 +449,7 @@ CALL xmhd_ML_hcurl_grad%vec_create(v)
 !---Equilibrium field
 init_field%field='b'
 CALL oft_hcurl_grad_project(xmhd_ML_hcurl_grad%current_level,init_field,v)
+!---Zero vertex Grad(H^1) DOFs in RHS, which duplicate lowest-order H(Curl) DOFs and are eliminated by mass matrix
 CALL hcurl_grad_gzerop%apply(v)
 CALL u%set(0.d0)
 CALL minv%apply(u,v)
@@ -431,6 +458,7 @@ CALL ic_fields%B%add(0.d0,1.d0,u)
 !---Perturbation field
 init_field%field='d'
 CALL oft_hcurl_grad_project(xmhd_ML_hcurl_grad%current_level,init_field,v)
+!---Zero vertex Grad(H^1) DOFs in RHS (see above)
 CALL hcurl_grad_gzerop%apply(v)
 CALL u%set(0.d0)
 CALL minv%apply(u,v)
@@ -489,11 +517,20 @@ DEALLOCATE(minv)
 !! solver the vacuum resistivity profile is set by associating the `res_shaping` function pointer in the \ref xmhd "xmhd"
 !! module with `vac_diff_shape`.
 !!
-!! The vacuum region between the plasma and the wall is modeled in two parts. Just outside the plasma, a
-!! low-density fluid region with a resistivity enhanced by `eta_vac` allows the plasma boundary to move freely
-!! and the vacuum field to diffuse rapidly compared to the growth time of the mode. Outside this layer, mesh
-!! region 2 is treated as a solid region (see \ref doc_mug_cyl_kink_input_solver), where no flow is allowed and
-!! the same enhanced resistivity is applied.
+!! The vacuum region between the plasma and the wall is modeled in two parts, so the mesh contains the following layers:
+!!  - The plasma, \f$ r < a = 0.1 \f$ m (mesh region 1).
+!!  - A low-density fluid layer, \f$ 0.1 < r < 0.125 \f$ m (mesh region 1), which allows the plasma boundary to move freely.
+!!    In this layer the resistivity is multiplied by `res_shaping` (see \ref doc_mug_xmhd_eqns_ind), which increases
+!!    linearly from 1 at \f$ r = a + \f$ `vac_start` to `eta_vac` at \f$ r = a + \f$ `vac_start` + `vac_width`
+!!    (0.105 to 0.115 m), giving a vacuum resistivity of \f$ 5 \times 10^4 \f$ m\f$ ^2 \f$/s.
+!!  - A solid region, \f$ 0.125 < r < 0.2 \f$ m (mesh region 2, see \ref doc_mug_xmhd_eqns_solid and
+!!    \ref doc_mug_cyl_kink_input_solver), where no flow is allowed and the same vacuum resistivity is applied.
+!!  - The ideal wall at \f$ r = b = 0.2 \f$ m, which is the outer boundary of the mesh, where the perfectly conducting
+!!    boundary condition is applied (`bbc='bc'`).
+!!
+!! The resistive diffusion times across the fluid layer (\f$ \approx 10 \f$ ns) and the solid region
+!! (\f$ \approx 0.1 ~\mu \f$s) are short compared to the growth time of the mode (\f$ 1/\gamma \approx 1.1 ~\mu \f$s),
+!! so the field outside the plasma remains close to the vacuum solution.
 !!
 !! If `escale` is positive, it is passed to \ref xmhd::xmhd_lin_run "xmhd_lin_run", which rescales the perturbation
 !! at the start of each time step so its total (kinetic plus magnetic) energy is equal to `escale`. This keeps the
@@ -505,7 +542,7 @@ CALL xmhd_ML_vlagrange%vec_create(pert_fields%V)
 CALL xmhd_ML_lagrange%vec_create(pert_fields%Ne)
 CALL xmhd_ML_lagrange%vec_create(pert_fields%Ti)
 xmhd_minlev=minlev
-xmhd_taxis=3
+xmhd_taxis=3 ! Use z as the axis for the toroidal flux and current diagnostics in xmhd.hist
 res_shaping=>vac_diff_shape
 oft_env%pm=pm
 IF(escale>0.d0)THEN
@@ -522,7 +559,11 @@ END PROGRAM MUG_cyl_pinch
 !!
 !! Below is an input file which can be used with this example in a parallel environment.
 !! Some annotation of the options is provided inline below, for more information on the
-!! available options in the \c xmhd_options group see \ref xmhd::xmhd_lin_run "xmhd_lin_run".
+!! available options in the \c xmhd_options group see \ref xmhd::xmhd_read_settings "xmhd_read_settings", which also
+!! lists the options that only apply to linear runs (eg. `xmhd_lin_bdf2`, which selects BDF2 time integration and is
+!! enabled by default). The mesh options (`nlevels`, `nbase`) are described in \ref doc_input_mesh, where
+!! `nlevels > nbase` is required to distribute the mesh for MPI, and the native mesh options (`reflect`, `ref_periodic`
+!! and `cyl_mesh`) are described in \ref doc_mesh_native.
 !! The temperature is advanced (`xmhd_adv_temp=T`) so that the perturbed pressure includes the response to the
 !! equilibrium pressure gradient, which is required to correctly linearize the equilibrium force balance
 !! \f$ \nabla p = \textbf{J} \times \textbf{B} \f$ as it is not small compared to the drive for this instability. As
@@ -530,12 +571,20 @@ END PROGRAM MUG_cyl_pinch
 !! density is not advanced (`xmhd_adv_den=F`). Extrapolation of the initial guess for each time step is also disabled
 !! (`maxextrap=1`).
 !!
+!! Although the simulation includes resistivity and viscosity, they are small on the time scale of the mode, so the
+!! results can be compared with ideal MHD theory. With \f$ \eta = 5 \f$ m\f$ ^2 \f$/s the resistive time is
+!! \f$ \tau_R = a^2/\eta = 2 \f$ ms, giving a Lundquist number of \f$ S = \tau_R/\tau_A \approx 5 \times 10^3 \f$ and
+!! \f$ \gamma \tau_R \approx 1.9 \times 10^3 \f$. The viscosity (\f$ \nu = 5 \f$ m\f$ ^2 \f$/s) is equal to the resistivity,
+!! giving a magnetic Prandtl number of 1.
+!!
 ! OFT_DOC_INCLUDE: oft.in
 !!
 !!\subsection doc_mug_cyl_kink_input_solver Solver and region specification
 !!
 !! The `oft_in.xml` file below defines mesh region 2 as a solid region (`type=2`) with the same base resistivity
-!! as the plasma, and specifies the preconditioner for the time-dependent solve.
+!! as the plasma, and specifies the preconditioner for the time-dependent solve. For solid regions `<eta>` is an
+!! absolute resistivity, not a factor on `eta` (see \ref doc_mug_xmhd_eqns_solid), so it must be changed together with
+!! `eta` in `oft.in` to keep the two equal.
 !!
 !! The time step used here (\f$ \Delta t \approx \tau_A / 4 \f$) is much larger than the fast magnetosonic
 !! CFL limit, especially in the low-density vacuum region, which couples the solution strongly over long distances along the
@@ -544,17 +593,24 @@ END PROGRAM MUG_cyl_pinch
 !! as the preconditioner instead. As the case is linear and the time step is fixed, the factorization is only computed once
 !! (`xmhd_prefreq` is larger than `nsteps`) and each time step requires a single GMRES iteration.
 !!
-!! As the factorization is only used as a preconditioner, its accuracy can be reduced to save memory and time without
-!! changing the result. The row permutation step that places large entries on the diagonal (MC64) is disabled
-!! (`row_perm=F`) and the factors are computed and applied in single precision (`single_prec=T`). Compared to the default
-!! settings this reduces the peak memory from 15 GB to 8.6 GB and the factorization time from 97 s to 29 s, while each
-!! time step still requires a single GMRES iteration and the growth rate is unchanged. Using single precision alone, with
-!! the row permutation, is not recommended for this case as it increases the number of GMRES iterations to 3-30 per step.
+!! As the factorization is only used as a preconditioner, the row permutation is disabled (`row_perm=F`) and the factors
+!! are computed and applied in single precision (`single_prec=T`), which reduces the memory and setup time while each time
+!! step still requires a single GMRES iteration (see \ref doc_solvers_basic_lu for these options, including the
+!! effect of disabling the row permutation with SuperLU-DIST).
 !!
-!! \note This example requires OFT to be built with SuperLU-DIST (eg. `--build_superlu_dist=1` with `build_libs.py`),
-!! with single precision support for `single_prec` (otherwise remove `single_prec` from `oft_in.xml`, which increases the
-!! peak memory to approximately 12 GB). Using 2 MPI processes (with `OMP_NUM_THREADS=1`), the simulation requires
+!! \note This example requires OFT to be built with SuperLU-DIST (eg. `--build_superlu_dist=1` with `build_libs.py`).
+!! Single precision support in SuperLU-DIST is detected by CMake when OFT is configured, which prints
+!! `SuperLU-DIST single precision (FP32) enabled` if it is available. Otherwise the run aborts with
+!! "Single-precision (FP32) not available in compiled SuperLU-DIST" and `single_prec` should be removed from
+!! `oft_in.xml`, which increases the peak memory to approximately 12 GB. Using 2 MPI processes (with `OMP_NUM_THREADS=1`), the simulation requires
 !! approximately 9 GB of memory and takes approximately 7 minutes, including approximately 30 s for the factorization.
+!!
+!! The complete workflow for this example is:
+!!  1. (Optional) Create the equilibrium with `create_eq.py` (see \ref doc_mug_cyl_kink_eq).
+!!  2. Run the simulation with `mpirun` (see below).
+!!  3. Compute the growth rate with `plot_growth.py` (see \ref doc_mug_cyl_kink_post_growth).
+!!  4. Set `plot_run=T` in `oft.in` and run again to create plot files and probe signals (see \ref doc_mug_cyl_kink_post_plot).
+!!  5. Plot the mode structure with `plot_mode.py`.
 !!
 !! The simulation can be run by specifying both the FORTRAN input and XML input files to the executable as below.
 !!
@@ -586,6 +642,9 @@ END PROGRAM MUG_cyl_pinch
 !!
 !!\section doc_mug_cyl_kink_post Post-Processing options
 !!
+!! \note The python scripts used below require the python packages `numpy`, `scipy` and `matplotlib`, as well as path
+!! access to the `OpenFUSIONToolkit` python package provided in the `python` directory of an installation.
+!!
 !!\subsection doc_mug_cyl_kink_post_growth Growth rate
 !!
 !! During the simulation the evolution of some global quantities, including the kinetic and perturbed magnetic energies,
@@ -601,10 +660,13 @@ END PROGRAM MUG_cyl_pinch
 !!
 !! After a short initial transient the perturbation grows exponentially with
 !! \f$ \gamma = 9.26 \times 10^5 \f$ s\f$ ^{-1} \f$ (\f$ \gamma \tau_A = 0.375 \f$), which is 13% below the reference growth rate.
-!! The remaining difference is expected, as the MUG model includes physics and numerical choices that are not part of the
-!! flat-current model, most notably a smoothed current edge (widening the edge from 4 mm to 12 mm reduces the growth rate by
-!! approximately 30%) and a resistive, finite-density vacuum region in place of a true vacuum (increasing the vacuum density
-!! from 1% to 5% of the plasma density reduces the growth rate by approximately 8%).
+!! The time step is well resolved (\f$ \gamma \Delta t \approx 0.09 \f$ with BDF2), and halving it changes the growth rate
+!! by only 0.2%. Convergence with respect to the mesh (24 cells around the circumference with \f$ 2^{nd} \f$ order elements)
+!! was not checked. The remaining difference is expected, as the MUG model includes physics and numerical choices that are
+!! not part of the flat-current model. Parameter scans performed while developing this example show that the most important
+!! are the smoothed current edge (widening the edge from 4 mm to 12 mm reduces the growth rate by approximately 30%) and the
+!! resistive, finite-density vacuum region in place of a true vacuum (increasing the vacuum density from 1% to 5% of the
+!! plasma density reduces the growth rate by approximately 8%).
 !!
 !! \image html MUG_cyl_kink_ex-Growth.png "Time evolution of kinetic and perturbed magnetic energy, reconstructed from the rescaled history (top), and instantaneous growth rate (bottom), compared to the reference ideal MHD growth rate for the flat-current model."
 !!
@@ -620,7 +682,7 @@ END PROGRAM MUG_cyl_pinch
 !!~$ mpirun -np 2 ./MUG_cyl_pinch oft.in oft_in.xml
 !!\endverbatim
 !!
-!! Once the post-processing run is complete `bin/OFT_build_xdmf.py` can be used to generate `*.xmf` files that can be loaded by
+!! Once the post-processing run is complete `OFT_build_xdmf.py`, located in the `python` directory of an installation, can be used to generate `*.xmf` files that can be loaded by
 !! [VisIt](https://visit-dav.github.io/visit-website/index.html), [ParaView](https://www.paraview.org/), or other visualization programs.
 !! The python script `plot_mode.py` uses the plot files and probe signals to show the structure of the mode in the
 !! \f$ z = 0 \f$ plane and around the plasma edge, which has the expected \f$ m = 2 \f$ structure.
@@ -639,7 +701,7 @@ END PROGRAM MUG_cyl_pinch
 ! OFT_DOC_INCLUDE: cyl_pinch.jou
 !!
 !! Once complete, the mesh should be converted into the native mesh format using the `OFT_convert_cubit.py` script as
-!! below. The script is located in `bin` following installation or `src/utilities` in the base repo.
+!! below (see \ref doc_mesh_native_conv_cubit).
 !!
 !!\verbatim
 !!~$ python OFT_convert_cubit.py --in_file=MUG-cyl_pinch.g --periodic_nodeset=1
@@ -648,4 +710,4 @@ END PROGRAM MUG_cyl_pinch
 !! \note The option `--periodic_nodeset=1` indicates that the surface corresponding to the first, and only, nodeset
 !! should be treated as periodic following reflection. The full periodic mesh is created when the mesh is loaded
 !! by reflecting this mesh across the \f$ z = 0 \f$ plane (`reflect=T` and `ref_periodic=T` in the
-!! `native_mesh_options` group).
+!! `native_mesh_options` group, see \ref doc_mesh_native).

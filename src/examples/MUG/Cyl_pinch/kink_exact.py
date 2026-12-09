@@ -132,7 +132,7 @@ if __name__ == '__main__':
     g2_shaf = shafranov_norm(args.qa, args.m, args.n, args.b/args.a)
     g2 = growth_rate_norm(args.qa, ka, args.m, args.n, args.b/args.a, args.gamma_ad, args.N)
     print("Flat-current external kink (m={0}, n={1}, q_a={2:.3f}, b/a={3:.3f})".format(args.m, args.n, args.qa, args.b/args.a))
-    print("  k*a = {0:.4f}, beta(0) = {1:.4f}, tau_A = {2:.4E} [s]".format(ka, 2*(ka/args.qa)**2, tau_A))
+    print("  k*a = {0:.4f}, beta(0) = {1:.4f}, tau_A = {2:.4E} [s]".format(ka, 2*(ka/(args.n*args.qa))**2, tau_A))
     if g2_shaf > 0.0:
         print("  Shafranov (k*a << 1, low beta): gamma*tau_A = {0:.4f}, gamma = {1:.4E} [1/s]".format(
             np.sqrt(g2_shaf), np.sqrt(g2_shaf)/tau_A))

@@ -20,7 +20,7 @@
 
 &cyl_pinch_options
  order=2                   ! FE order
- minlev=3                  ! Lowest FE level (single level, no multigrid)
+ minlev=3                  ! Lowest FE level (2 mesh levels + 1 for order=2: 3 = finest level only, no multigrid)
  eq_file='kink_eq.dat'     ! Equilibrium profile file (from create_eq.py)
  a=0.1                     ! Plasma radius [m]
  mm=2                      ! Poloidal mode number of perturbation
