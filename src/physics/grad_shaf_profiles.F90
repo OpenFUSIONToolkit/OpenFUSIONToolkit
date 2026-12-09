@@ -12,7 +12,7 @@
 !! @ingroup doxy_oft_physics
 !------------------------------------------------------------------------------
 module oft_gs_profiles
-USE oft_io, ONLY: hdf5_read, hdf5_write, hdf5_field_exist
+USE oft_io, ONLY: hdf5_read, hdf5_write, hdf5_field_exist, hdf5_file
 USE oft_base
 USE spline_mod
 USE oft_gs, ONLY: flux_func, gs_equil, gs_torflux_map, oft_indent, oft_increase_indent, &
@@ -281,11 +281,12 @@ contains
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine zero_save_hdf5(self,filename,path)
+subroutine zero_save_hdf5(self,filename,path,handle)
 class(zero_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('zero',filename,path//'/TYPE')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('zero',filename,path//'/TYPE',handle=handle)
 end subroutine zero_save_hdf5
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -298,11 +299,12 @@ end subroutine zero_save_txt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine zero_load_hdf5(self,filename,path,success)
+subroutine zero_load_hdf5(self,filename,path,success,handle)
 class(zero_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
 logical, intent(out) :: success
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 self%ndofs=0
 success=.TRUE.
 end subroutine zero_load_hdf5
@@ -376,11 +378,12 @@ end subroutine zero_cofs_get
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine flat_save_hdf5(self,filename,path)
+subroutine flat_save_hdf5(self,filename,path,handle)
 class(flat_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('flat',filename,path//'/TYPE')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('flat',filename,path//'/TYPE',handle=handle)
 end subroutine flat_save_hdf5
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -393,11 +396,12 @@ end subroutine flat_save_txt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine flat_load_hdf5(self,filename,path,success)
+subroutine flat_load_hdf5(self,filename,path,success,handle)
 class(flat_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
 logical, intent(out) :: success
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 self%ndofs=0
 success=.TRUE.
 end subroutine flat_load_hdf5
@@ -504,14 +508,15 @@ end subroutine flat_cofs_get
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine poly_save_hdf5(self,filename,path)
+subroutine poly_save_hdf5(self,filename,path,handle)
 class(poly_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('poly',filename,path//'/TYPE')
-CALL hdf5_write(self%ndofs,filename,path//'/NCOFS')
-CALL hdf5_write(self%cofs,filename,path//'/COFS')
-CALL hdf5_write(self%zero_grad,filename,path//'/ZERO_GRAD')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('poly',filename,path//'/TYPE',handle=handle)
+CALL hdf5_write(self%ndofs,filename,path//'/NCOFS',handle=handle)
+CALL hdf5_write(self%cofs,filename,path//'/COFS',handle=handle)
+CALL hdf5_write(self%zero_grad,filename,path//'/ZERO_GRAD',handle=handle)
 end subroutine poly_save_hdf5
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -531,17 +536,18 @@ end subroutine poly_save_txt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine poly_load_hdf5(self,filename,path,success)
+subroutine poly_load_hdf5(self,filename,path,success,handle)
 class(poly_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
 logical, intent(out) :: success
-CALL hdf5_read(self%ndofs,filename,path//'/NCOFS',success=success)
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+CALL hdf5_read(self%ndofs,filename,path//'/NCOFS',success=success,handle=handle)
 IF(.NOT.success)RETURN
 ALLOCATE(self%cofs(self%ndofs))
-CALL hdf5_read(self%cofs,filename,path//'/COFS',success=success)
+CALL hdf5_read(self%cofs,filename,path//'/COFS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(self%zero_grad,filename,path//'/ZERO_GRAD',success=success)
+CALL hdf5_read(self%zero_grad,filename,path//'/ZERO_GRAD',success=success,handle=handle)
 IF(.NOT.success)RETURN
 end subroutine poly_load_hdf5
 !------------------------------------------------------------------------------
@@ -743,14 +749,15 @@ end subroutine poly_cofs_get
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine spline_save_hdf5(self,filename,path)
+subroutine spline_save_hdf5(self,filename,path,handle)
 class(spline_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('spline',filename,path//'/TYPE')
-CALL hdf5_write(self%npsi,filename,path//'/NPSI')
-CALL hdf5_write(self%func%xs(0:self%npsi-1),filename,path//'/XVALS')
-CALL hdf5_write(self%func%fs(0:self%npsi-1,1),filename,path//'/YVALS')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('spline',filename,path//'/TYPE',handle=handle)
+CALL hdf5_write(self%npsi,filename,path//'/NPSI',handle=handle)
+CALL hdf5_write(self%func%xs(0:self%npsi-1),filename,path//'/XVALS',handle=handle)
+CALL hdf5_write(self%func%fs(0:self%npsi-1,1),filename,path//'/YVALS',handle=handle)
 end subroutine spline_save_hdf5
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -766,19 +773,20 @@ end subroutine spline_save_txt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine spline_load_hdf5(self,filename,path,success)
+subroutine spline_load_hdf5(self,filename,path,success,handle)
 class(spline_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
 logical, intent(out) :: success
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 integer(i4) :: npsi
 real(r8), allocatable :: xvals(:),yvals(:)
-CALL hdf5_read(npsi,filename,path//'/NPSI',success=success)
+CALL hdf5_read(npsi,filename,path//'/NPSI',success=success,handle=handle)
 IF(.NOT.success)RETURN
 ALLOCATE(xvals(npsi),yvals(npsi))
-CALL hdf5_read(xvals,filename,path//'/XVALS',success=success)
+CALL hdf5_read(xvals,filename,path//'/XVALS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(yvals,filename,path//'/YVALS',success=success)
+CALL hdf5_read(yvals,filename,path//'/YVALS',success=success,handle=handle)
 IF(.NOT.success)RETURN
 CALL create_spline_ff(self,npsi,xvals,yvals)
 DEALLOCATE(xvals,yvals)
@@ -995,15 +1003,16 @@ end subroutine spline_cofs_get
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine linterp_save_hdf5(self,filename,path)
+subroutine linterp_save_hdf5(self,filename,path,handle)
 class(linterp_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('linterp',filename,path//'/TYPE')
-CALL hdf5_write(self%npsi,filename,path//'/NPSI')
-CALL hdf5_write(self%x,filename,path//'/XVALS')
-CALL hdf5_write(self%yp,filename,path//'/YVALS')
-CALL hdf5_write(self%y0,filename,path//'/Y0')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('linterp',filename,path//'/TYPE',handle=handle)
+CALL hdf5_write(self%npsi,filename,path//'/NPSI',handle=handle)
+CALL hdf5_write(self%x,filename,path//'/XVALS',handle=handle)
+CALL hdf5_write(self%yp,filename,path//'/YVALS',handle=handle)
+CALL hdf5_write(self%y0,filename,path//'/Y0',handle=handle)
 end subroutine linterp_save_hdf5
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -1019,22 +1028,23 @@ end subroutine linterp_save_txt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine linterp_load_hdf5(self,filename,path,success)
+subroutine linterp_load_hdf5(self,filename,path,success,handle)
 class(linterp_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
 logical, intent(out) :: success
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 integer(i4) :: npsi
 real(r8) :: y0
 real(r8), allocatable :: xvals(:),yvals(:)
-CALL hdf5_read(npsi,filename,path//'/NPSI',success=success)
+CALL hdf5_read(npsi,filename,path//'/NPSI',success=success,handle=handle)
 IF(.NOT.success)RETURN
 ALLOCATE(xvals(npsi),yvals(npsi))
-CALL hdf5_read(xvals,filename,path//'/XVALS',success=success)
+CALL hdf5_read(xvals,filename,path//'/XVALS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(yvals,filename,path//'/YVALS',success=success)
+CALL hdf5_read(yvals,filename,path//'/YVALS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(y0,filename,path//'/Y0',success=success)
+CALL hdf5_read(y0,filename,path//'/Y0',success=success,handle=handle)
 IF(.NOT.success)RETURN
 CALL create_linterp_ff(self,npsi,xvals,yvals,y0)
 DEALLOCATE(xvals,yvals)
@@ -1284,16 +1294,17 @@ end subroutine linterp_cofs_get
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine mlinterp_save_hdf5(self,filename,path)
+subroutine mlinterp_save_hdf5(self,filename,path,handle)
 class(mlinterp_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('mlinterp',filename,path//'/TYPE')
-CALL hdf5_write(self%nbasis,filename,path//'/NBASIS')
-CALL hdf5_write(self%weights,filename,path//'/WEIGHTS')
-CALL hdf5_write(self%npsi,filename,path//'/NPSI')
-CALL hdf5_write(self%x,filename,path//'/XVALS')
-CALL hdf5_write(self%yp_basis,filename,path//'/YVALS_BASIS')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('mlinterp',filename,path//'/TYPE',handle=handle)
+CALL hdf5_write(self%nbasis,filename,path//'/NBASIS',handle=handle)
+CALL hdf5_write(self%weights,filename,path//'/WEIGHTS',handle=handle)
+CALL hdf5_write(self%npsi,filename,path//'/NPSI',handle=handle)
+CALL hdf5_write(self%x,filename,path//'/XVALS',handle=handle)
+CALL hdf5_write(self%yp_basis,filename,path//'/YVALS_BASIS',handle=handle)
 end subroutine mlinterp_save_hdf5
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -1314,24 +1325,25 @@ end subroutine mlinterp_save_txt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine mlinterp_load_hdf5(self,filename,path,success)
+subroutine mlinterp_load_hdf5(self,filename,path,success,handle)
 class(mlinterp_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
 logical, intent(out) :: success
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 integer(i4) :: npsi,nbasis
 real(r8), allocatable :: xvals(:),weights(:)
 real(r8), allocatable :: yvals(:,:)
-CALL hdf5_read(npsi,filename,path//'/NPSI',success=success)
+CALL hdf5_read(npsi,filename,path//'/NPSI',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(nbasis,filename,path//'/NBASIS',success=success)
+CALL hdf5_read(nbasis,filename,path//'/NBASIS',success=success,handle=handle)
 IF(.NOT.success)RETURN
 ALLOCATE(xvals(npsi),yvals(npsi+1,nbasis),weights(nbasis-1))
-CALL hdf5_read(xvals,filename,path//'/XVALS',success=success)
+CALL hdf5_read(xvals,filename,path//'/XVALS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(yvals,filename,path//'/YVALS_BASIS',success=success)
+CALL hdf5_read(yvals,filename,path//'/YVALS_BASIS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(weights,filename,path//'/WEIGHTS',success=success)
+CALL hdf5_read(weights,filename,path//'/WEIGHTS',success=success,handle=handle)
 IF(.NOT.success)RETURN
 CALL create_mlinterp_ff(self,npsi,xvals,nbasis,yvals,weights)
 DEALLOCATE(xvals,yvals,weights)
@@ -1496,13 +1508,14 @@ end subroutine mlinterp_cofs_get
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine wesson_save_hdf5(self,filename,path)
+subroutine wesson_save_hdf5(self,filename,path,handle)
 class(wesson_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
-IF(.NOT.hdf5_field_exist(filename,path//'/TYPE'))CALL hdf5_write('wesson',filename,path//'/TYPE')
-CALL hdf5_write(self%ndofs,filename,path//'/NCOFS')
-CALL hdf5_write(self%gamma,filename,path//'/GAMMA')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+IF(.NOT.hdf5_field_exist(filename,path//'/TYPE',handle=handle))CALL hdf5_write('wesson',filename,path//'/TYPE',handle=handle)
+CALL hdf5_write(self%ndofs,filename,path//'/NCOFS',handle=handle)
+CALL hdf5_write(self%gamma,filename,path//'/GAMMA',handle=handle)
 end subroutine wesson_save_hdf5
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -1517,14 +1530,15 @@ end subroutine wesson_save_txt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
-subroutine wesson_load_hdf5(self,filename,path,success)
+subroutine wesson_load_hdf5(self,filename,path,success,handle)
 class(wesson_flux_func), intent(inout) :: self
 character(LEN=*), intent(in) :: filename
 character(LEN=*), intent(in) :: path
 logical, intent(out) :: success
-CALL hdf5_read(self%ndofs,filename,path//'/NCOFS',success=success)
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+CALL hdf5_read(self%ndofs,filename,path//'/NCOFS',success=success,handle=handle)
 IF(.NOT.success)RETURN
-CALL hdf5_read(self%gamma,filename,path//'/GAMMA',success=success)
+CALL hdf5_read(self%gamma,filename,path//'/GAMMA',success=success,handle=handle)
 IF(.NOT.success)RETURN
 end subroutine wesson_load_hdf5
 !------------------------------------------------------------------------------
@@ -1999,12 +2013,13 @@ END SUBROUTINE phi_wrap_copy
 !------------------------------------------------------------------------------
 !> Save `phi_rep` and its coordinate to HDF5
 !------------------------------------------------------------------------------
-SUBROUTINE phi_wrap_save_hdf5(self,filename,path)
+SUBROUTINE phi_wrap_save_hdf5(self,filename,path,handle)
 CLASS(phi_flux_wrapper), INTENT(inout) :: self
 CHARACTER(LEN=*), INTENT(in) :: filename
 CHARACTER(LEN=*), INTENT(in) :: path
-CALL self%phi_rep%save(filename,path)
-CALL hdf5_write(self%coord(),filename,path//'/COORD')
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+CALL self%phi_rep%save(filename,path,handle=handle)
+CALL hdf5_write(self%coord(),filename,path//'/COORD',handle=handle)
 END SUBROUTINE phi_wrap_save_hdf5
 !------------------------------------------------------------------------------
 !> Save `phi_rep` to a text file, with its coordinate after the type on the first line
@@ -2032,12 +2047,13 @@ END SUBROUTINE phi_wrap_save_txt
 !------------------------------------------------------------------------------
 !> Load `phi_rep` from HDF5 (allocate it first; normally loaded unwrapped, see @ref torflux_wrap)
 !------------------------------------------------------------------------------
-SUBROUTINE phi_wrap_load_hdf5(self,filename,path,success)
+SUBROUTINE phi_wrap_load_hdf5(self,filename,path,success,handle)
 CLASS(phi_flux_wrapper), INTENT(inout) :: self
 CHARACTER(LEN=*), INTENT(in) :: filename
 CHARACTER(LEN=*), INTENT(in) :: path
 LOGICAL, INTENT(out) :: success
-CALL self%phi_rep%load(filename,path,success)
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
+CALL self%phi_rep%load(filename,path,success,handle=handle)
 self%ndofs=self%phi_rep%ndofs
 END SUBROUTINE phi_wrap_load_hdf5
 !------------------------------------------------------------------------------

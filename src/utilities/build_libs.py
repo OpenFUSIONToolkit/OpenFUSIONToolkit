@@ -1943,7 +1943,14 @@ class STRUMPACK(package):
             "-DTPL_ENABLE_SZ3:BOOL=OFF",
             "-DTPL_ENABLE_MAGMA:BOOL=OFF",
             "-DTPL_ENABLE_KBLAS:BOOL=OFF",
-            "-DTPL_ENABLE_MATLAB:BOOL=OFF"
+            "-DTPL_ENABLE_MATLAB:BOOL=OFF",
+            # STRUMPACK's bundled (Fortran) minimum degree ordering defines genmmd_, which SuperLU also defines
+            # with a different argument list. When both are linked, SuperLU's MMD column orderings
+            # (ColPerm = MMD_ATA, MMD_AT_PLUS_A) can call STRUMPACK's genmmd_ and crash. Rename it, and its
+            # helpers mmdint_, mmdelm_, mmdupd_ and mmdnum_ (generic names, slu_-prefixed in SuperLU), in
+            # STRUMPACK's preprocessed sources, with names of the same length to keep fixed-form lines within
+            # 72 columns. STRUMPACK itself only calls their driver ordmmd_.
+            '-DCMAKE_Fortran_FLAGS:STRING="-Dgenmmd=spgmmd -Dmmdint=spmint -Dmmdelm=spmelm -Dmmdupd=spmupd -Dmmdnum=spmnum"'
         ]
         if self.build_openmp:
             cmake_options.append("-DSTRUMPACK_USE_OPENMP:BOOL=ON")
