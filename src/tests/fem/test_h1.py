@@ -96,6 +96,16 @@ def multi_level(nlevels,order,exp_its,exp_error,grid_type=1,petsc=False,hmg=Fals
     assert h1_setup(2, nlevels+1, order, grid_type, mg=True, df=df_string, nu=nu_string, petsc=petsc, mg_minlev=mg_minlev)
     assert validate_result(exp_its, exp_error)
 
+
+def mpi_mg_mesh(grid_type):
+    '''Mesh levels (nbase, nlevels, mg_minlev) for MPI tests of the top geometric level
+
+    The hex cube base mesh is a single cell, so it is refined once more before being split over two ranks.
+    '''
+    if grid_type == 2:
+        return 2, 4, 3
+    return 1, 3, 2
+
 #============================================================================
 # Test runners for NP=1
 def test_r2_p1(petsc_flag=False):
@@ -251,7 +261,8 @@ def test_hex_r4_p2_hmg_serial(petsc_flag=False):
 def test_mg_interp(grid_type, mpi):
     '''Interpolate a coarse field to the next geometric level and check the fine field matches it pointwise in every child cell (tet and hex, serial and MPI).'''
     if mpi:
-        assert h1_setup(1, 3, 1, grid_type, mg_minlev=2, interp=True)
+        nbase, nlev, minlev = mpi_mg_mesh(grid_type)
+        assert h1_setup(nbase, nlev, 1, grid_type, mg_minlev=minlev, interp=True)
     else:
         assert h1_setup(3, 3, 1, grid_type, mg_minlev=1, interp=True)
     assert validate_interp('h1.results')
