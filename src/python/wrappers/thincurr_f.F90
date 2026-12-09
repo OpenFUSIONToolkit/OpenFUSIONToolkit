@@ -18,7 +18,7 @@ USE iso_c_binding, ONLY: c_int, c_double, c_char, c_loc, c_null_char, c_ptr, &
 USE oft_base
 USE spline_mod
 USE oft_io, ONLY: hdf5_field_get_sizes, hdf5_read, hdf5_field_exist, &
-  xdmf_plot_file
+  xdmf_plot_file, hdf5_file, hdf5_open_file, hdf5_close_file
 !--Grid
 USE oft_trimesh_type, ONLY: oft_trimesh
 USE oft_mesh_native, ONLY: r_mem, lc_mem, reg_mem, native_read_nodesets, native_read_sidesets
@@ -91,6 +91,7 @@ TYPE(oft_1d_int), POINTER, DIMENSION(:) :: mesh_nsets => NULL()
 TYPE(oft_1d_int), POINTER, DIMENSION(:) :: mesh_ssets => NULL()
 TYPE(oft_1d_int), POINTER, DIMENSION(:) :: hole_nsets => NULL()
 TYPE(xml_node), POINTER :: thincurr_node
+TYPE(hdf5_file) :: fh
 CALL copy_string('',error_str)
 CALL copy_string_rev(mesh_file,filename)
 NULLIFY(mesh_nsets,hole_nsets,mesh_ssets)
@@ -128,17 +129,25 @@ ELSE
   ALLOCATE(tw_obj)
   ALLOCATE(oft_trimesh::tw_obj%mesh)
   CALL tw_obj%mesh%setup(-1,.FALSE.)
-  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/R",ndims,dim_sizes)
+  ! Open file once on all ranks (collective, rank 0 reads and broadcasts)
+  CALL hdf5_open_file(fh,TRIM(filename),readonly=.TRUE.,local=.FALSE.,success=success)
+  IF(.NOT.success)THEN
+    CALL copy_string('Unable to open mesh file',error_str)
+    RETURN
+  END IF
+  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/R",ndims,dim_sizes,handle=fh)
   IF(ndims<0)THEN
     CALL copy_string('Point list ("mesh/R") not present in mesh file',error_str)
+    CALL hdf5_close_file(fh)
     RETURN
   END IF
   tw_obj%mesh%np=dim_sizes(2)
   is_2d=(dim_sizes(1)==2)
   DEALLOCATE(dim_sizes)
-  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/LC",ndims,dim_sizes)
+  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/LC",ndims,dim_sizes,handle=fh)
   IF(ndims<0)THEN
     CALL copy_string('Cell list ("mesh/LC") not present in mesh file',error_str)
+    CALL hdf5_close_file(fh)
     RETURN
   END IF
   tw_obj%mesh%nc=dim_sizes(2)
@@ -147,31 +156,35 @@ ELSE
   IF(is_2d)THEN
     tw_obj%mesh%r=0.d0
     ALLOCATE(r_tmp(2,tw_obj%mesh%np))
-    CALL hdf5_read(r_tmp,TRIM(filename),"mesh/R",success)
+    CALL hdf5_read(r_tmp,TRIM(filename),"mesh/R",success,handle=fh)
     IF(.NOT.success)THEN
       CALL copy_string('Error reading point list from mesh file',error_str)
+      CALL hdf5_close_file(fh)
       RETURN
     END IF
     tw_obj%mesh%r(1:2,:)=r_tmp
     DEALLOCATE(r_tmp)
   ELSE
-    CALL hdf5_read(tw_obj%mesh%r,TRIM(filename),"mesh/R",success)
+    CALL hdf5_read(tw_obj%mesh%r,TRIM(filename),"mesh/R",success,handle=fh)
     IF(.NOT.success)THEN
       CALL copy_string('Error reading point list from mesh file',error_str)
+      CALL hdf5_close_file(fh)
       RETURN
     END IF
   END IF
   ALLOCATE(tw_obj%mesh%lc(3,tw_obj%mesh%nc))
-  CALL hdf5_read(tw_obj%mesh%lc,TRIM(filename),"mesh/LC",success)
+  CALL hdf5_read(tw_obj%mesh%lc,TRIM(filename),"mesh/LC",success,handle=fh)
   IF(.NOT.success)THEN
     CALL copy_string('Error reading cell list from mesh file',error_str)
+    CALL hdf5_close_file(fh)
     RETURN
   END IF
   ALLOCATE(tw_obj%mesh%reg(tw_obj%mesh%nc))
-  IF(hdf5_field_exist(TRIM(filename),'mesh/REG'))THEN
-    CALL hdf5_read(tw_obj%mesh%reg,TRIM(filename),"mesh/REG",success)
+  IF(hdf5_field_exist(TRIM(filename),'mesh/REG',handle=fh))THEN
+    CALL hdf5_read(tw_obj%mesh%reg,TRIM(filename),"mesh/REG",success,handle=fh)
     IF(.NOT.success)THEN
       CALL copy_string('Error reading region ID from mesh file',error_str)
+      CALL hdf5_close_file(fh)
       RETURN
     END IF
   ELSE
@@ -181,12 +194,13 @@ ELSE
   tw_obj%mesh%nreg=oft_mpi_max(i)
   !---
   NULLIFY(hole_nsets)
-  CALL native_read_nodesets(mesh_nsets,native_filename=TRIM(filename))
+  CALL native_read_nodesets(mesh_nsets,native_filename=TRIM(filename),handle=fh)
   jumper_start=jumper_start_in
   IF(jumper_start/=0)THEN
     ndims=SIZE(mesh_nsets)
     IF(ABS(jumper_start)>ndims)THEN
       CALL copy_string('"jumper_start" exceeds number of nodesets in file',error_str)
+      CALL hdf5_close_file(fh)
       RETURN
     END IF
     IF(jumper_start<0)jumper_start=ndims+1+jumper_start
@@ -201,7 +215,8 @@ ELSE
     hole_nsets=>mesh_nsets
   END IF
   !---
-  CALL native_read_sidesets(mesh_ssets,native_filename=TRIM(filename))
+  CALL native_read_sidesets(mesh_ssets,native_filename=TRIM(filename),handle=fh)
+  CALL hdf5_close_file(fh)
   IF(ASSOCIATED(mesh_ssets))THEN
     IF(mesh_ssets(1)%n>0)THEN
       tw_obj%nclosures=mesh_ssets(1)%n

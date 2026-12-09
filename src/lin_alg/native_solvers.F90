@@ -46,7 +46,7 @@ USE oft_native_overlap_mod, ONLY: oft_native_overlap, native_overlap_setup, nati
   native_overlap_gather, native_overlap_scatter, native_overlap_delete, native_overlap_setup_dofs, &
   native_overlap_index, native_overlap_pu_setup
 USE oft_native_kernels, ONLY: nk_jacobi_start, nk_jacobi_sweep, nk_jacobi_restart, nk_copy, nk_axpby
-USE oft_lu, ONLY: lapack_matinv
+USE oft_lu, ONLY: lapack_matinv, oft_lusolver, oft_ilusolver
 USE oft_solver_base, ONLY: oft_solver, oft_solver_bc, oft_solver_ptr, &
   oft_csolver, oft_csolver_bc, oft_eigsolver, solver_setup, csolver_setup, &
   eigsolver_setup, solver_delete, csolver_delete
@@ -2208,6 +2208,8 @@ IF(.NOT.self%initialized)THEN
     END IF
     ALLOCATE(self%solvers(1)%s, source=pretmp)
     IF(ASSOCIATED(pretmp%pre))ALLOCATE(self%solvers(1)%s%pre, source=pretmp%pre)
+    !---Sub-solver is given the distributed matrix, so factor its full local matrix
+    IF(self%boundary_overlap)CALL bjprecond_set_full_local(self%solvers(1)%s)
   ELSE
     DEALLOCATE(self%alocals)
     ALLOCATE(self%alocals(0:ABS(self%nlocal)))
@@ -2231,7 +2233,7 @@ IF(.NOT.self%initialized)THEN
         !---Use slice partitioning
         self%nlocal=ABS(self%nlocal)
         IF(color_avail)THEN
-          ngroups=MAXVAL(self%slice_group(1:self%A%ni))
+          ngroups=self%nlocal/ncolors
           j=0
           DO i=1,self%A%ni
             DO k=1,self%A%i_map(i)%n
@@ -2285,7 +2287,7 @@ IF(.NOT.self%initialized)THEN
         !---Use slice partitioning
         self%nlocal=ABS(self%nlocal)
         IF(color_avail)THEN
-          ngroups=MAXVAL(self%slice_group(1:self%A%ni))
+          ngroups=self%nlocal/ncolors
           DO i=1,self%A%ni
             DO k=1,self%A%i_map(i)%nslice
               j=self%A%i_map(i)%offset+self%A%i_map(i)%slice(k)
@@ -2351,6 +2353,7 @@ IF(.NOT.self%initialized)THEN
       allowed=(part>=0)
       !$omp parallel do private(bset)
       DO i=1,self%nlocal
+        IF(self%parts(i)%n==0)CYCLE
         CALL index_set_create(bset,self%parts(i)%n,self%parts(i)%v)
         CALL index_set_grow(bset,A_native%nr,A_native%kr,A_native%lc,nlev,allowed=allowed,same=sflag)
         DEALLOCATE(self%parts(i)%v)
@@ -2368,7 +2371,7 @@ IF(.NOT.self%initialized)THEN
     !---Create local sub-matrices
     !$omp parallel do
     DO i=1,self%nlocal
-      CALL self%alocals(i)%setup(A_native,uloc,part=self%parts(i)%v)
+      IF(self%parts(i)%n>0)CALL self%alocals(i)%setup(A_native,uloc,part=self%parts(i)%v)
       ALLOCATE(self%solvers(i)%s, source=pretmp)
       IF(ASSOCIATED(pretmp%pre))ALLOCATE(self%solvers(i)%s%pre, source=pretmp%pre)
     END DO
@@ -2377,6 +2380,7 @@ IF(.NOT.self%initialized)THEN
     IF(nlev>0.AND.self%nlocal>1.AND.(.NOT.self%additive))THEN
       !$omp parallel do private(j,wt)
       DO i=1,self%nlocal
+        IF(self%parts(i)%n==0)CYCLE
         ALLOCATE(wt(self%parts(i)%n))
         DO j=1,self%parts(i)%n
           wt(j)=MERGE(1.d0,0.d0,part(self%parts(i)%v(j))==i)
@@ -2395,6 +2399,7 @@ IF(.NOT.self%initialized)THEN
       END DO
       !$omp parallel do private(j,wt)
       DO i=1,self%nlocal
+        IF(self%parts(i)%n==0)CYCLE
         ALLOCATE(wt(self%parts(i)%n))
         DO j=1,self%parts(i)%n
           wt(j)=1.d0/REAL(nblk(self%parts(i)%v(j)),r8)
@@ -2405,6 +2410,7 @@ IF(.NOT.self%initialized)THEN
       DEALLOCATE(nblk)
     ELSE
       DO i=1,self%nlocal
+        IF(self%parts(i)%n==0)CYCLE
         CALL scatter_plan_setup_local(self%bplans(i),self%parts(i)%n,self%parts(i)%v)
       END DO
     END IF
@@ -2445,7 +2451,7 @@ IF(self%nlocal>1)THEN
     CALL A_native%update_slice
     !$omp parallel do
     DO i=1,self%nlocal
-      CALL self%alocals(i)%update_slice
+      IF(self%parts(i)%n>0)CALL self%alocals(i)%update_slice
     END DO
   END IF
   !---Borrow local values (no copy for native vectors)
@@ -2485,6 +2491,7 @@ IF(self%nlocal>1)THEN
       uvals(self%lunion(j))=0.d0
     END DO
     DO i=1,self%nlocal
+      IF(self%parts(i)%n==0)CYCLE
       CALL scatter_local(self%bplans(i),self%ulocs(i)%v,uvals,OFT_SCATTER_ADD,reverse=.TRUE.)
     END DO
   END IF
@@ -2540,6 +2547,7 @@ CONTAINS
 !------------------------------------------------------------------------------
 RECURSIVE SUBROUTINE apply_block(ii)
 INTEGER(i4), INTENT(in) :: ii !< Index of block to solve
+IF(self%parts(ii)%n==0)RETURN
 !---Get local slice for solve
 CALL scatter_local(self%bplans(ii),gvals,self%glocs(ii)%v,OFT_SCATTER_INSERT)
 CALL scatter_local(self%bplans(ii),uinit,self%ulocs(ii)%v,OFT_SCATTER_INSERT)
@@ -2551,6 +2559,25 @@ CALL self%solvers(ii)%s%apply(self%ulocs(ii),self%glocs(ii))
 IF(.NOT.self%additive)CALL scatter_local(self%bplans(ii),self%ulocs(ii)%v,uvals,OFT_SCATTER_INSERT,reverse=.TRUE.)
 END SUBROUTINE apply_block
 END SUBROUTINE bjprecond_apply
+!------------------------------------------------------------------------------
+!> Have the (I)LU solvers of a block-Jacobi sub-solver factor the full local matrix
+!!
+!! Used when the sub-solver is given the parent distributed matrix (one block with
+!! `boundary_overlap`). Follows the chain of preconditioners of the sub-solver,
+!! stopping at nested block-Jacobi preconditioners.
+!------------------------------------------------------------------------------
+RECURSIVE SUBROUTINE bjprecond_set_full_local(solver)
+CLASS(oft_solver), INTENT(inout) :: solver !< Sub-solver
+SELECT TYPE(solver)
+  CLASS IS(oft_ilusolver)
+    solver%full_local=.TRUE.
+  CLASS IS(oft_lusolver)
+    solver%full_local=.TRUE.
+  CLASS IS(oft_bjprecond)
+    RETURN
+END SELECT
+IF(ASSOCIATED(solver%pre))CALL bjprecond_set_full_local(solver%pre)
+END SUBROUTINE bjprecond_set_full_local
 !------------------------------------------------------------------------------
 !> Setup a persistent local vector for @ref oft_bjprecond, (re)allocating if needed
 !------------------------------------------------------------------------------
@@ -2615,9 +2642,10 @@ IF(ierr==0)THEN
   END IF
 END IF
 IF(self%nlocal<-1)THEN
-  !---Read-in desired number of subdomains
+  !---Read-in desired field groupings
   CALL xml_get_element(solver_node,"groups",current_node,ierr)
   IF(ierr==0)THEN
+    NULLIFY(read_tmp)
     CALL xml_read_content(current_node,read_tmp,iostat=ierr)
     IF(ierr/=0)CALL oft_xml_abort("Error reading `groups` node","bjprecond_setup_xml",__FILE__)
     IF(ASSOCIATED(read_tmp))THEN

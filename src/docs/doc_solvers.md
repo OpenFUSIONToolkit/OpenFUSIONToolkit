@@ -43,10 +43,13 @@ By default the native solver performs local solves (ie as a sub-solver to Block 
 `superd`, `mumps`, and `strumpack` packages, the full distributed system can instead be factored across
 all MPI tasks by setting `distributed` to true and using the solver directly on the global system (not
 as a sub-solver to Block Jacobi). This option has no effect in serial runs or for local systems.
+Without it, a system distributed across MPI tasks cannot be factored directly (the solver aborts and asks
+for Block Jacobi or Additive Schwarz), except on periodic grids, where the locally-owned rows and columns
+are factored, as by Block Jacobi with one block per task.
 Distributed factorization with `strumpack` requires STRUMPACK built with MPI support (`--strumpack_mpi=1`
 with `build_libs.py`), in which case the STRUMPACK options below also apply.
 
-**XML Spec:** `<solver type="lu">` (or `<solver type="ilu">` for ILU(0))
+**XML Spec:** `<solver type="lu">` (or `<solver type="ilu">` for incomplete LU, see \ref doc_solvers_basic_ilu)
 
 | Group      | Description | Type      | List |
 |------------|-------------|-----------|------|
@@ -54,9 +57,16 @@ with `build_libs.py`), in which case the STRUMPACK options below also apply.
 
 Native only options
 
-| Group      | Description | Type      | List |
-|------------|-------------|-----------|------|
+| Group         | Description | Type      | List |
+|---------------|-------------|-----------|------|
 | `distributed` | Factor full distributed system across all MPI tasks (`superd`, `mumps`, and `strumpack` only) | bool | No |
+| `single_prec` | Factor and solve in single precision (FP32) with FP64 conversion (`lapack`, `super`, and `superd` when built with single precision; also supported for native `<solver type="ilu">` / `<pre type="ilu">` with `<package>native</package>` or `<package>super</package>`, see \ref doc_solvers_basic_ilu) | bool | No |
+| `row_perm`    | Permute rows to place large entries on the diagonal before factorization (default: true): MC64 for `superd`, MC64 matching and scaling for `strumpack`, weighted matching and scaling (`iparm(13)` and `iparm(11)`) for `mkl`, and `ICNTL(6)` for `mumps` (local factorizations only, MUMPS does not apply it to distributed matrices). Other packages pivot during factorization and ignore this option | bool | No |
+
+\note Disabling the row permutation (`<row_perm>F</row_perm>`) is often advantageous when the LU solver is
+used as a preconditioner (eg. Block Jacobi sub-solver), as it reduces setup cost and keeps the factorization
+closer to the original matrix ordering. SuperLU-DIST uses static pivoting, so without the row permutation no
+pivoting is performed and the factorization may be inaccurate for matrices that are not diagonally dominant.
 
 Native STRUMPACK options, in a `<strumpack>` group (values of `-1` or omitted use the STRUMPACK defaults)
 
@@ -77,6 +87,87 @@ last full factorization (local and distributed solves). STRUMPACK only pivots wi
 changes in matrix values the solution can be inaccurate unless a full factorization is requested
 (`update(.TRUE.)`, as for a change in the non-zero pattern), even though the pattern has not changed.
 
+\subsection doc_solvers_basic_ilu Incomplete LU Factorization
+
+This method is supported through the native backend through \ref oft_lu::oft_ilusolver "oft_ilusolver"
+(with the PETSc backend the same XML selects PETSc's ILU instead, and the options below do not apply).
+Three native packages are available:
+- `native`: ILU(0) (no fill outside the non-zero pattern of the matrix) with native kernels, with an
+  OpenMP threaded (level-scheduled) solve, in double or single precision (`single_prec`); the default
+  unless OFT is built with MKL.
+- `mkl`: ILU(0) from MKL; the default when OFT is built with MKL.
+- `super`: threshold-based ILU with partial pivoting (ILUTP) from SuperLU (`dgsitrf`, as used by its
+  `dgsisx` driver, without the driver's equilibration and MC64 row permutation), in double or single
+  precision (`single_prec`, with `sgsitrf`). Requires OFT to be built with SuperLU, and for single
+  precision a SuperLU library with its single-precision routines (detected at configure time). Fill
+  is controlled by a drop tolerance and a fill bound, so the factors are more accurate (and more
+  expensive) than ILU(0).
+
+The symbolic setup is redone automatically when the non-zero pattern or size of the matrix changes,
+and the factorization after the solver is updated. For `super`, a refactorization with an unchanged
+pattern reuses the column permutation and elimination tree, which gives the same factors as a new
+factorization.
+
+With `single_prec` (`native` and `super`; `mkl` aborts, as does `super` without the single-precision
+SuperLU routines) the matrix is divided by its largest magnitude and the factors are computed and
+applied in single precision (FP32), with each right hand side scaled the same way and the solution
+scaled back in double precision, which halves the memory and bandwidth of the factors and keeps the
+factorization within the FP32 range for matrices of any scale. The precision cannot be changed while
+the solver is in use (delete it first). The `native` pivot threshold and the `super` tolerances
+(`drop_tol`, `fill_tol`) are relative to the magnitudes of the matrix rows or columns, so they do not
+depend on the scaling, and FP32 ILUTP drops essentially the same entries as FP64 ILUTP. A `drop_tol`
+near or below FP32 round-off (about 1.E-7) keeps entries that are round-off noise, so single precision
+is best combined with moderate drop tolerances (eg. the default 1.E-3), where the preconditioner is far
+less accurate than FP32 anyway. Matrix entries smaller than about 1.E-38 times the largest one
+underflow to zero in FP32, which can turn a small pivot into a replaced zero pivot (`fill_tol`). The
+threaded solve gives the same results as the serial one up to rounding (eg. from fused multiply-add
+contraction) in both precisions, with the same operations in the same order for each row; it is used when
+more than one thread is available, the solver is not applied inside a parallel region (eg. Block
+Jacobi with several blocks per task), and the level structure of the matrix makes it worthwhile.
+
+The `super` defaults keep a moderate amount of fill. On the Lagrange Laplacian (quadratic and cubic
+elements, 1-30k rows, one process) `drop_tol=1.E-3` gives factors with 3.5-5 times the non-zeros
+of the matrix and 4-7 times fewer GMRES iterations than ILU(0), while the factorization is 10-50
+times slower than ILU(0) and each application 3-5 times slower. Smaller drop tolerances need a
+larger `fill_factor`: once the fill bound is reached entries are dropped by size alone, which can
+weaken the preconditioner considerably (`drop_tol=1.E-4` with the default bound needed more
+iterations than ILU(0) on the larger cases). The MILU variants needed more iterations than standard
+ILU on these operators. ILUTP therefore pays off when a factorization is reused for many solves, or
+when ILU(0) converges slowly or not at all. The `native` options (`pivot_tol`, `diag_shift`,
+`threaded`) do not apply to `mkl` or `super`, and the `super` options do not apply to the ILU(0)
+packages. As the default package is `mkl` in builds with MKL, give `<package>native</package>`
+explicitly when relying on the `native` options or on single precision.
+
+\warning The native solver only supports local solves: as a sub-solver to Block Jacobi or Additive
+Schwarz, or directly in serial runs. Applied directly to a system distributed across MPI tasks it aborts,
+except on periodic grids, where (as for the LU solver) the locally-owned rows and columns are factored.
+
+**XML Spec:** `<pre type="ilu">`
+
+| Group      | Description | Type      | List |
+|------------|-------------|-----------|------|
+| `package`  | Solver package to use {native, mkl, super} | str | No |
+| `single_prec` | Factor and solve in single precision (FP32) with matrix and right hand side scaling (`native` and `super`; default: false) | bool | No |
+
+`native` only options
+
+| Group      | Description | Type      | List |
+|------------|-------------|-----------|------|
+| `pivot_tol`  | Relative small-pivot threshold: pivots smaller in magnitude than `pivot_tol` times the largest magnitude in their row are replaced (default: 1.E-12) | real | No |
+| `diag_shift` | Relative diagonal shift \f$ \alpha \f$: factor \f$ A + \alpha \mathrm{diag}(A) \f$ (default: 0) | real | No |
+| `threaded`   | Use the level-scheduled threaded solve (default: true) | bool | No |
+
+`super` only options
+
+| Group      | Description | Type      | List |
+|------------|-------------|-----------|------|
+| `drop_tol`     | Drop tolerance (SuperLU `ILU_DropTol`): factor entries smaller than this in relative magnitude are dropped (default: 1.E-3; SuperLU default: 1.E-4) | real | No |
+| `fill_factor`  | Bound on the fill of the factors relative to the matrix (SuperLU `ILU_FillFactor`, default: 10) | real | No |
+| `milu`         | Modified ILU variant (SuperLU `ILU_MILU`): 0 standard ILU, 1-3 SMILU_1-3 (dropped entries added to the diagonal; default: 0) | int | No |
+| `col_perm`     | Column permutation: -1 default (COLAMD), 0 natural, 1 minimum degree on \f$ A^T A \f$, 2 minimum degree on \f$ A^T + A \f$, 3 COLAMD (default: -1) | int | No |
+| `fill_tol`     | Zero pivot replacement threshold (SuperLU `ILU_FillTol`, default: 1.E-2) | real | No |
+| `pivot_thresh` | Diagonal pivoting threshold (SuperLU `DiagPivotThresh`): 0 always keeps the diagonal pivot when it is non-zero, 1 is partial pivoting (default: 0.1) | real | No |
+
 \subsection doc_solvers_basic_bjacobi Block Jacobi
 
 This method is supported through both the native and PETSc backends through
@@ -87,7 +178,7 @@ This method is supported through both the native and PETSc backends through
 
 | Group      | Description | Type      | List |
 |------------|-------------|-----------|------|
-| `nlocal`   | Number of local blocks (-1 for field based) | int | Yes |
+| `nlocal`   | Number of local blocks (-1 for field based, `-n` for `n` field groups; empty groups are skipped) | int | Yes |
 | `groups`   | Group index for each field in multi-field vector [n], in `1..-nlocal` and required for every field with `nlocal<-1` (native) | int | Yes |
 | `boverlap` | Overlap boundary rows (native only) | bool | false |
 
