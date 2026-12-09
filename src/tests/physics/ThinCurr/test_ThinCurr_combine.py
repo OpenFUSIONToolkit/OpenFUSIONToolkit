@@ -23,6 +23,7 @@ def _sheet(n1, n2, mapping):
     return r, np.array(lc, dtype=np.int32)
 
 
+@pytest.mark.coverage
 def test_combine_merge_points(tmp_path):
     '''Combining sheets that share an edge joins them only with --merge_points'''
     from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh, read_ThinCurr_mesh
@@ -63,6 +64,7 @@ def test_combine_merge_points(tmp_path):
         combine_meshes(files, merge_points=True, merge_tol=0.2)
 
 
+@pytest.mark.coverage
 def test_combine_regions(tmp_path):
     '''Inputs with several regions: only points of different inputs merge, and excluded regions stay separate'''
     from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
@@ -87,6 +89,7 @@ def test_combine_regions(tmp_path):
     assert excluded.np == 4*45
 
 
+@pytest.mark.coverage
 def test_combine_stitch_edge_on_face(tmp_path):
     '''A plate's hole edge lying across a tube that passes through it is joined to the tube (T connection)'''
     from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
@@ -120,6 +123,7 @@ def test_combine_stitch_edge_on_face(tmp_path):
     assert all(c == 3 for e, c in edges.items() if hole[list(e)].all())
 
 
+@pytest.mark.coverage
 def test_combine_stitch_two_seams(tmp_path):
     '''A sheet with two seams (joined on both sides to sheets of another input) is stitched along both'''
     from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
@@ -143,6 +147,7 @@ def test_combine_stitch_two_seams(tmp_path):
     assert max(edges.values()) == 2
 
 
+@pytest.mark.coverage
 def test_combine_stitch(tmp_path):
     '''Sheets whose vertices do not line up along a shared edge are stitched to a common set of seam vertices'''
     from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
@@ -184,6 +189,7 @@ def test_combine_stitch(tmp_path):
     assert len(on_seam) == 9 and all(edges[e] == 3 for e in on_seam)
 
 
+@pytest.mark.coverage
 def test_combine_stitch_partial(tmp_path):
     '''A sheet along part of a shared edge (a stem on half of a plate seam) is stitched into it'''
     from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
@@ -209,6 +215,7 @@ def test_combine_stitch_partial(tmp_path):
     assert max(edges.values()) == 3
 
 
+@pytest.mark.coverage
 def test_combine_stitch_aligned_graded(tmp_path):
     '''Stitching leaves seams whose vertices already coincide unchanged, and keeps a grading common to the inputs'''
     from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
@@ -238,11 +245,16 @@ def test_combine_stitch_aligned_graded(tmp_path):
     # Same grading, different counts (6, 9, 7): the 7-segment seam keeps the grading
     files = write('graded', [np.linspace(0.0, 1.0, n + 1)**1.8 for n in (6, 9, 7)])
     stitched = combine_meshes(files, stitch=True)
+    # No zero-area cells along the seam (a shared seam end must not fan over the new seam vertices)
+    area = np.linalg.norm(np.cross(stitched.r[stitched.lc[:, 1]] - stitched.r[stitched.lc[:, 0]],
+                                   stitched.r[stitched.lc[:, 2]] - stitched.r[stitched.lc[:, 0]]), axis=1)
+    assert area.min() > 1.E-6
     ys = np.sort([p[1] for p in stitched.r if abs(p[0]) < 1.E-12 and abs(p[2]) < 1.E-12])
     assert ys.size == 8
     assert np.allclose(np.diff(ys), np.diff(np.linspace(0.0, 1.0, 8)**1.8), atol=0.01)
 
 
+@pytest.mark.coverage
 def test_combine_close_gaps(tmp_path):
     '''Sheets stopping short of a shared edge are extended to where their surfaces meet, then stitched'''
     from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
@@ -276,3 +288,116 @@ def test_combine_close_gaps(tmp_path):
     assert max(counts.values()) == 2
 
 
+
+
+def _edge_counts(lc):
+    edges = {}
+    for cell in lc:
+        for k in range(3):
+            e = tuple(sorted((int(cell[k]), int(cell[(k + 1) % 3]))))
+            edges[e] = edges.get(e, 0) + 1
+    return edges
+
+
+def _plate_and_tube():
+    # Plate z = 0 on [-1, 1]^2 with a square hole [-0.2, 0.2]^2, and a square tube through the hole with no ring of
+    # vertices at z = 0
+    r, lc = _sheet(10, 10, lambda u, v: np.c_[2*u - 1, 2*v - 1, 0*u])
+    lc = lc[np.max(np.abs(r[lc][:, :, :2].mean(axis=1)), axis=1) > 0.2]
+    n, nz = 12, 7
+    s = np.arange(n)*1.6/n
+    side, t = (s//0.4).astype(int), s % 0.4 - 0.2
+    xy = np.c_[np.select([side == 0, side == 1, side == 2], [t, 0*t + 0.2, -t], 0*t - 0.2),
+               np.select([side == 0, side == 1, side == 2], [0*t - 0.2, t, 0*t + 0.2], -t)]
+    rt = np.vstack([np.c_[xy, np.full(n, z)] for z in np.linspace(-0.5, 0.5, nz + 1)])
+    lct = [[k*n + i, k*n + (i + 1) % n, (k + 1)*n + (i + 1) % n] for k in range(nz) for i in range(n)]
+    lct += [[k*n + i, (k + 1)*n + (i + 1) % n, (k + 1)*n + i] for k in range(nz) for i in range(n)]
+    return (r, lc), (rt, np.array(lct, dtype=np.int32))
+
+
+@pytest.mark.coverage
+def test_combine_stitch_edge_on_face_excluded(tmp_path):
+    '''An edge-on-face cut with --no_stitch_regions: the cut mesh's excluded vertices follow the cut'''
+    from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
+    from OpenFUSIONToolkit.ThinCurr._mesh_cli import combine_meshes
+    (r, lc), (rt, lct) = _plate_and_tube()
+    # An insulated sheet far from everything in each input (regions 2 and 4 of the combined mesh)
+    rf, lcf = _sheet(3, 3, lambda u, v: np.c_[u, v, 5.0 + 0*u])
+    files = [str(tmp_path / 'plate.h5'), str(tmp_path / 'tube.h5')]
+    for fn, (rm, lcm) in zip(files, ((r, lc), (rt, lct))):
+        write_ThinCurr_mesh(fn, np.vstack((rm, rf + [0.0, 0.0, 1.0 if fn == files[1] else 0.0])),
+                            np.vstack((lcm, lcf + rm.shape[0])),
+                            np.repeat(np.array([1, 2], dtype=np.int32), [lcm.shape[0], lcf.shape[0]]))
+    joined = combine_meshes(files, stitch=True, no_stitch_regions=[2, 4])
+    edges = _edge_counts(joined.lc)
+    hole = np.isclose(np.abs(joined.r[:, :2]).max(axis=1), 0.2) & np.isclose(joined.r[:, 2], 0.0)
+    assert max(edges.values()) == 3 and all(c == 3 for e, c in edges.items() if hole[list(e)].all())
+    # The insulated sheets keep all their points
+    assert np.sum(joined.r[:, 2] > 4.0) == 2*16
+
+
+@pytest.mark.coverage
+def test_combine_merge_points_same_input(tmp_path):
+    '''Coincident points of one input are never joined through a point of another input'''
+    from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
+    from OpenFUSIONToolkit.ThinCurr._mesh_cli import combine_meshes
+    # Input 0: two sheets meeting along x = z = 0 with separate, coincident points (an intended break)
+    # Input 1: a stem meeting the same line
+    parts = [_sheet(4, 8, lambda u, v: np.c_[-0.5*u, v, 0*u]), _sheet(4, 8, lambda u, v: np.c_[0.5*u, v, 0*u])]
+    rs, lcs = _sheet(4, 8, lambda u, v: np.c_[0*u, v, 0.5*u])
+    files = [str(tmp_path / 'pair.h5'), str(tmp_path / 'stem.h5')]
+    write_ThinCurr_mesh(files[0], np.vstack((parts[0][0], parts[1][0])),
+                        np.vstack((parts[0][1], parts[1][1] + parts[0][0].shape[0])),
+                        np.repeat(np.array([1, 2], dtype=np.int32), [parts[0][1].shape[0], parts[1][1].shape[0]]))
+    write_ThinCurr_mesh(files[1], rs, lcs, np.ones(lcs.shape[0], dtype=np.int32))
+    with pytest.raises(ValueError, match='same input'):
+        combine_meshes(files, merge_points=True)
+    # Insulating one sheet of the pair leaves a merge that keeps the break
+    joined = combine_meshes(files, merge_points=True, no_stitch_regions=[2])
+    assert joined.np == 3*45 - 9 and max(_edge_counts(joined.lc).values()) == 2
+
+
+@pytest.mark.coverage
+def test_combine_stitch_in_stages(tmp_path):
+    '''A combined mesh with a three-way junction can itself be stitched to another input'''
+    from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
+    from OpenFUSIONToolkit.ThinCurr._mesh_cli import combine_meshes
+    sheets = (lambda u, v: np.c_[-0.5*u, v, 0*u], lambda u, v: np.c_[0.5*u, v, 0*u], lambda u, v: np.c_[0*u, v, 0.5*u])
+    files = []
+    for k, mapping in enumerate(sheets):
+        r, lc = _sheet(4, 8, mapping)
+        files.append(str(tmp_path / 'sheet{0}.h5'.format(k)))
+        write_ThinCurr_mesh(files[-1], r, lc, np.ones(lc.shape[0], dtype=np.int32))
+    stage1 = str(tmp_path / 'stage1.h5')
+    tee = combine_meshes(files, merge_points=True)
+    write_ThinCurr_mesh(stage1, tee.r, tee.lc, tee.reg)
+    # Stage 2: a sheet on y = 0 below the first sheet, meeting its edge (which ends at the junction) with 5 segments
+    r, lc = _sheet(5, 3, lambda u, v: np.c_[-0.5*u, 0*u, -0.5*v])
+    write_ThinCurr_mesh(str(tmp_path / 'flap.h5'), r, lc, np.ones(lc.shape[0], dtype=np.int32))
+    for extra in ({'stitch': True}, {'close_gaps_tol': 0.01}):
+        joined = combine_meshes([stage1, str(tmp_path / 'flap.h5')], **extra)
+        edges = _edge_counts(joined.lc)
+        seam = [e for e in edges if np.allclose(joined.r[list(e)][:, 1:], 0.0) and np.all(joined.r[list(e), 0] <= 1.E-12)]
+        assert len(seam) > 0 and all(edges[e] == 2 for e in seam)
+        junction = [e for e, c in edges.items() if c == 3]
+        assert len(junction) == 8 and np.allclose(joined.r[np.unique(junction)][:, [0, 2]], 0.0)
+
+
+@pytest.mark.coverage
+def test_combine_checks(tmp_path):
+    '''Invalid --stitch_keep indices, uncategorized nodesets and overlapping inputs are rejected'''
+    from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh
+    from OpenFUSIONToolkit.ThinCurr._mesh_cli import combine_meshes, ThinCurrMesh
+    r, lc = _sheet(4, 8, lambda u, v: np.c_[u, v, 0*u])
+    files = []
+    for k in range(2):
+        files.append(str(tmp_path / 'sheet{0}.h5'.format(k)))
+        write_ThinCurr_mesh(files[-1], r + [k, 0.0, 0.0], lc, np.ones(lc.shape[0], dtype=np.int32))
+    for keep in (-1, 2):
+        with pytest.raises(ValueError, match='stitch_keep'):
+            combine_meshes(files, stitch=True, stitch_keep=keep)
+    with pytest.raises(ValueError, match='nodesets'):
+        ThinCurrMesh(r, lc, np.ones(lc.shape[0]), nodesets=[np.arange(3)]).merge_points()
+    write_ThinCurr_mesh(files[1], r, lc, np.ones(lc.shape[0], dtype=np.int32))
+    with pytest.raises(ValueError, match='duplicate cells'):
+        combine_meshes(files, merge_points=True)

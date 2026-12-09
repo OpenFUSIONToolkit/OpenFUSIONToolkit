@@ -430,10 +430,14 @@ class ThinCurrMesh:
 
         @param tol Distance below which points are merged (default: 1E-8 times the bounding-box diagonal)
         @param groups Group of each point [np] (optional); only points of different groups are merged, so
-            coincident points within a group (e.g. an intended break between sheets of one input) are kept
+            coincident points within a group (e.g. an intended break between sheets of one input) are kept. A merge
+            that would join two points of one group through a point of another group raises an error
         @param frozen Points that are never merged [np] (bool, optional)
         @result Number of points removed
         '''
+        if self.nodesets is not None:
+            raise ValueError("merging points does not support uncategorized nodesets; convert them into "
+                             "holes/jumpers first")
         if tol is None:
             tol = 1.E-8*np.linalg.norm(self.r.max(axis=0) - self.r.min(axis=0))
         pairs = scipy.spatial.cKDTree(self.r).query_pairs(tol, output_type='ndarray')
@@ -458,6 +462,17 @@ class ThinCurrMesh:
         lc = new_of_old[self.lc]
         if np.any((lc[:, 0] == lc[:, 1]) | (lc[:, 1] == lc[:, 2]) | (lc[:, 0] == lc[:, 2])):
             raise ValueError("merging points within {0:.3E} collapses cells; use a smaller tolerance".format(tol))
+        if groups is not None:
+            # Each merged point may take at most one point of each group: pairs only link different groups, but a
+            # chain of pairs (A-B, B-C) can still join two points of one group (A, C) through another (B)
+            merged = np.unique(pairs.reshape(-1))
+            keys = np.unique(np.c_[label[merged], groups[merged]], axis=0)
+            if keys.shape[0] < merged.size:
+                raise ValueError("merging points within {0:.3E} would join coincident points of the same input "
+                                 "through a point of another input; keep the sheets of that input apart with "
+                                 "no_stitch_regions, or join them in the input itself".format(tol))
+        if np.unique(np.sort(lc, axis=1), axis=0).shape[0] < lc.shape[0]:
+            raise ValueError("merging points within {0:.3E} creates duplicate cells; the meshes overlap".format(tol))
         nremoved = self.np - ncomp
         self.r = self.r[first[order], :]
         self.lc = lc.astype(np.int32)
@@ -521,6 +536,10 @@ def resolve_jumper_indices(nnodesets, explicit=None, index_range=None):
 def _boundary_chains(lc):
     """! Ordered boundary chains of a triangle mesh
 
+    The boundary is split at branching vertices (more than two boundary edges, e.g. the ends of a three-way junction
+    or sheets touching at a corner): chains between branching vertices are open, with a branching vertex at each end,
+    and loops without one are closed.
+
     @param lc Cell list [nc,3]
     @result List of (vertex list, closed) for each boundary chain
     """
@@ -534,33 +553,73 @@ def _boundary_chains(lc):
         if n == 1:
             adj.setdefault(a, []).append(b)
             adj.setdefault(b, []).append(a)
-    if any(len(n) != 2 for n in adj.values()):
-        raise ValueError("stitching requires boundaries that are simple loops")
-    chains, seen = [], set()
-    for start in sorted(adj):
-        if start in seen:
-            continue
-        chain = [start]
-        seen.add(start)
-        prev, cur = None, start
-        while True:
-            nxt = [w for w in adj[cur] if w != prev][0]
-            if nxt == start:
-                break
-            chain.append(nxt)
-            seen.add(nxt)
+    for v in adj:
+        adj[v].sort()
+    used = set()
+
+    def walk(start, first):
+        # Follow boundary edges from start through first until a branching vertex or back to start
+        chain, prev, cur = [start], start, first
+        used.add((min(start, first), max(start, first)))
+        while cur != start and len(adj[cur]) == 2:
+            chain.append(cur)
+            nxt = adj[cur][0] if adj[cur][0] != prev else adj[cur][1]
+            used.add((min(cur, nxt), max(cur, nxt)))
             prev, cur = cur, nxt
-        chains.append(chain)
+        if cur == start:
+            return chain, True
+        chain.append(cur)
+        return chain, False
+    chains = []
+    for start in sorted(v for v in adj if len(adj[v]) != 2):
+        for first in adj[start]:
+            if (min(start, first), max(start, first)) not in used:
+                chains.append(walk(start, first))
+    for start in sorted(adj):
+        if (min(start, adj[start][0]), max(start, adj[start][0])) not in used:
+            chains.append(walk(start, adj[start][0]))
     return chains
 
 
+def _chain_lengths(pts, closed):
+    """! Segment lengths and local edge lengths of a vertex chain
+
+    @param pts Chain vertex positions [n,3]
+    @param closed True if the chain is a closed loop
+    @result `(seg, h)`: length of each segment ([n] if closed, else [n-1]) and the mean length of the segments at each
+    vertex [n]
+    """
+    if closed:
+        seg = np.linalg.norm(pts - np.roll(pts, -1, axis=0), axis=1)
+        return seg, 0.5*(seg + np.roll(seg, 1))
+    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    h = np.empty(pts.shape[0])
+    h[0], h[-1] = seg[0], seg[-1]
+    h[1:-1] = 0.5*(seg[:-1] + seg[1:])
+    return seg, h
+
+
 def _boxes_overlap(lo1, hi1, lo2, hi2, margin):
-    """! True if two axis-aligned bounding boxes overlap when widened by margin"""
+    """! Check whether two axis-aligned bounding boxes overlap when widened by a margin
+
+    @param lo1 Lower corner of the first box [3]
+    @param hi1 Upper corner of the first box [3]
+    @param lo2 Lower corner of the second box [3]
+    @param hi2 Upper corner of the second box [3]
+    @param margin Distance by which the boxes are widened
+    @result True if the widened boxes overlap
+    """
     return bool(np.all(lo1 - margin <= hi2) and np.all(lo2 - margin <= hi1))
 
 
 def _polyline_distance(pts, poly, closed):
-    """! Distance from each point to a polyline"""
+    """! Distance from each point to a polyline
+
+    @param pts Points [n,3]
+    @param poly Polyline vertices [m,3]
+    @param closed True if the polyline is a closed loop (last vertex joined to the first)
+    @result Distance from each point to the polyline [n]
+    """
     a = poly
     b = np.roll(poly, -1, axis=0) if closed else poly[1:]
     a = a if closed else poly[:-1]
@@ -571,16 +630,6 @@ def _polyline_distance(pts, poly, closed):
     return np.sqrt(np.einsum('psk,psk->ps', d, d)).min(axis=1)
 
 
-def _arc_points(poly, closed, n):
-    """! n segments evenly spaced in arc length along a polyline (n+1 points if open, n if closed)"""
-    pts = np.vstack((poly, poly[:1])) if closed else poly
-    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-    s = np.concatenate(([0.0], np.cumsum(seg)))
-    targets = np.linspace(0.0, s[-1], n + 1)
-    out = np.array([np.interp(targets, s, pts[:, k]) for k in range(3)]).T
-    return out[:-1] if closed else out
-
-
 def _zip_strip(P, Q, r):
     """! Triangulate the strip between two vertex chains joined at both ends (advancing on the shorter diagonal)
 
@@ -588,11 +637,23 @@ def _zip_strip(P, Q, r):
     @param Q Second chain, with Q[0] joined to P[0] and Q[-1] joined to P[-1]
     @param r Vertex positions
     @result Triangles [n,3] (degenerate triangles at shared end vertices are skipped)
+
+    When the chains share their end vertices (an open seam, Q being the seam), a shared end vertex is never the apex
+    of triangles over Q: every such triangle would have all three vertices on the seam (zero area). P therefore
+    leaves the first shared vertex at once, and reaches the last one only after Q has.
     """
     tris = []
     i, j, m, n = 0, 0, len(P) - 1, len(Q) - 1
+    shared = (P[0] == Q[0]) and (P[-1] == Q[-1])
     while (i < m) or (j < n):
-        if (i < m) and ((j == n) or (np.linalg.norm(r[P[i + 1]] - r[Q[j]]) <= np.linalg.norm(r[P[i]] - r[Q[j + 1]]))):
+        if shared and (i == m - 1) and (j < n - 1):
+            advance_p = False
+        elif shared and (i == 0):
+            advance_p = True
+        else:
+            advance_p = (i < m) and ((j == n) or (np.linalg.norm(r[P[i + 1]] - r[Q[j]])
+                                                  <= np.linalg.norm(r[P[i]] - r[Q[j + 1]])))
+        if advance_p:
             tri = (P[i], P[i + 1], Q[j])
             i += 1
         else:
@@ -607,7 +668,14 @@ _SIDE = 1 << 20  # region offset marking the second side of a cut (removed again
 
 
 def _point_tri_distance(p, a, b, c):
-    """! Distance from points p to triangles (a, b, c), pairwise [n,3] each"""
+    """! Distance from points to triangles, pairwise
+
+    @param p Points [n,3]
+    @param a First vertex of each triangle [n,3]
+    @param b Second vertex of each triangle [n,3]
+    @param c Third vertex of each triangle [n,3]
+    @result Distance from each point to its triangle [n]
+    """
     ab, ac = b - a, c - a
     nrm = np.cross(ab, ac)
     nn = np.maximum(np.einsum('ij,ij->i', nrm, nrm), 1.E-300)
@@ -629,7 +697,15 @@ def _point_tri_distance(p, a, b, c):
 
 
 def _surface_distance(mesh, tree, vcells, pts, k=8):
-    """! Distance from points to a mesh surface (cells around the k nearest vertices)"""
+    """! Distance from points to a mesh surface (searching the cells around the k nearest vertices)
+
+    @param mesh @ref ThinCurrMesh
+    @param tree KD-tree of the mesh vertices
+    @param vcells Cells around each vertex of the mesh (dict or defaultdict of lists)
+    @param pts Points [n,3]
+    @param k Number of nearest vertices whose cells are searched
+    @result Distance from each point to the mesh surface [n]
+    """
     _, near = tree.query(pts, k=min(k, mesh.np))
     near = np.atleast_2d(near)
     pi, ci = [], []
@@ -653,6 +729,11 @@ def _imprint_loop(mesh, loop, h):
     its vertices are moved onto the polyline. The path vertices are then duplicated: the cells on one side of the
     path (marked by adding _SIDE to their region) get the copies, so the mesh has a boundary loop on each side of
     the polyline, to be stitched to it like any other seam.
+
+    @param mesh @ref ThinCurrMesh to cut (modified in place)
+    @param loop Closed polyline lying on the surface of the mesh [n,3]
+    @param h Typical edge length of the mesh near the polyline
+    @result Path vertices; their copies are appended to the vertex list in this order
     """
     r = mesh.r
     ploop = np.vstack((loop, loop[:1]))
@@ -677,7 +758,7 @@ def _imprint_loop(mesh, loop, h):
     smap[band] = spos
     inband = np.isfinite(dmap)
     bnd = np.zeros(mesh.np, dtype=bool)
-    for ch in _boundary_chains(mesh.lc):
+    for ch, _ in _boundary_chains(mesh.lc):
         bnd[ch] = True
     def shortest(src, dst, allowed):
         ok = allowed[edges[:, 0]] & allowed[edges[:, 1]]
@@ -761,7 +842,7 @@ def _imprint_loop(mesh, loop, h):
         print("  Note: dropping holes and closures of a mesh cut for an edge-on-face connection")
         mesh.holes = None
         mesh.closures = None
-    return len(path)
+    return path
 
 
 def imprint_meshes(meshes, rel_tol=0.1, exclude=None):
@@ -775,11 +856,13 @@ def imprint_meshes(meshes, rel_tol=0.1, exclude=None):
 
     @param meshes List of @ref ThinCurrMesh (modified in place)
     @param rel_tol Matching tolerance relative to the local edge length of the loop
-    @param exclude Vertices of each mesh that are never imprinted or imprinted on (list of boolean arrays, optional)
+    @param exclude Vertices of each mesh that are never imprinted or imprinted on (list of boolean arrays, optional;
+    the array of a cut mesh is replaced by one extended to its new vertices, which inherit their originals' flags)
     @result Number of loops imprinted
     """
     nimprint = 0
     cache = {}
+
     def info(jm):
         # Search structures of a mesh (rebuilt after it is cut)
         if jm not in cache:
@@ -789,17 +872,16 @@ def imprint_meshes(meshes, rel_tol=0.1, exclude=None):
                 for v in cell:
                     vcells[int(v)].append(c)
             cache[jm] = {'tree': scipy.spatial.cKDTree(mj.r), 'vcells': vcells,
-                         'bchains': [mj.r[ch] for ch in _boundary_chains(mj.lc)],
+                         'bchains': [(mj.r[ch], closed) for ch, closed in _boundary_chains(mj.lc)],
                          'lo': mj.r.min(axis=0), 'hi': mj.r.max(axis=0)}
         return cache[jm]
     for im, mi in enumerate(meshes):
-        for chain in _boundary_chains(mi.lc):
+        for chain, closed in _boundary_chains(mi.lc):
             if (exclude is not None) and np.any(exclude[im][chain]):
                 continue
             pts = mi.r[chain]
-            seg = np.linalg.norm(pts - np.roll(pts, -1, axis=0), axis=1)
-            h = 0.5*(seg + np.roll(seg, 1))
-            mids = 0.5*(pts + np.roll(pts, -1, axis=0))
+            seg, h = _chain_lengths(pts, closed)
+            mids = 0.5*(pts + np.roll(pts, -1, axis=0)) if closed else 0.5*(pts[:-1] + pts[1:])
             lo, hi = pts.min(axis=0), pts.max(axis=0)
             for jm, mj in enumerate(meshes):
                 if jm == im:
@@ -812,32 +894,35 @@ def imprint_meshes(meshes, rel_tol=0.1, exclude=None):
                 dv, _ = tree.query(pts)
                 if np.all(dv <= 1.E-9*max(np.linalg.norm(hi - lo), 1.E-300)):
                     continue
-                on = (_surface_distance(mj, tree, vcells, pts) < rel_tol*h) & \
-                     (_surface_distance(mj, tree, vcells, mids) < rel_tol*seg)
+                # Vertex k and the segment that follows it are both on the surface (one fewer segment if open)
+                on = _surface_distance(mj, tree, vcells, pts) < rel_tol*h
+                on[:seg.size] &= _surface_distance(mj, tree, vcells, mids) < rel_tol*seg
                 if not on.any():
                     continue
                 # On the other mesh's boundary: an ordinary seam
                 bdist = np.full(len(chain), np.inf)
-                for bp in inf['bchains']:
+                for bp, bclosed in inf['bchains']:
                     if _boxes_overlap(lo, hi, bp.min(axis=0), bp.max(axis=0), rel_tol*h.max()):
-                        bdist = np.minimum(bdist, _polyline_distance(pts, bp, True))
+                        bdist = np.minimum(bdist, _polyline_distance(pts, bp, bclosed))
                 on &= bdist >= rel_tol*h
                 if not on.any():
                     continue
-                if not on.all():
-                    print("  Warning: an edge of input {0} lies partly across the surface of input {1}; only closed "
-                          "loops are joined edge-on-face, this one is left unconnected".format(im, jm))
+                if not (closed and on.all()):
+                    print("  Warning: an edge of input {0} lies across the surface of input {1} but is not a closed "
+                          "loop; only closed loops are joined edge-on-face, this one is left unconnected".format(im, jm))
                     continue
                 if exclude is not None:
                     near = set().union(*tree.query_ball_point(pts, 2.0*h.max()))
                     if np.any(exclude[jm][list(near)]):
                         continue
                 hj = np.median(np.linalg.norm(mj.r[mj.lc[:, 0]] - mj.r[mj.lc[:, 1]], axis=1))
-                npath = _imprint_loop(mj, pts, hj)
+                path = _imprint_loop(mj, pts, hj)
+                if exclude is not None:
+                    exclude[jm] = np.concatenate((exclude[jm], exclude[jm][path]))
                 cache.pop(jm, None)
                 nimprint += 1
                 print("  Imprinted a boundary loop of input {0} ({1} points) on input {2} ({3} path points)".format(
-                    im, len(chain), jm, npath))
+                    im, len(chain), jm, len(path)))
                 break
     return nimprint
 
@@ -864,14 +949,16 @@ def stitch_meshes(meshes, rel_tol=0.1, keep=None, exclude=None):
     @param exclude Vertices of each mesh that are never part of a seam (list of boolean arrays, optional)
     @result Number of seams stitched
     """
+    if (keep is not None) and not (0 <= keep < len(meshes)):
+        raise ValueError("stitch_keep index {0} is out of range for {1} inputs".format(keep, len(meshes)))
     # Boundary chains and their local edge lengths
     chains = []
     for im, mesh in enumerate(meshes):
-        for chain in _boundary_chains(mesh.lc):
+        for chain, closed in _boundary_chains(mesh.lc):
             pts = mesh.r[chain]
-            seg = np.linalg.norm(pts - np.roll(pts, -1, axis=0), axis=1)
-            h = 0.5*(seg + np.roll(seg, 1))
-            chains.append({'mesh': im, 'v': chain, 'pts': pts, 'h': h, 'lo': pts.min(axis=0), 'hi': pts.max(axis=0)})
+            _, h = _chain_lengths(pts, closed)
+            chains.append({'mesh': im, 'v': chain, 'closed': closed, 'pts': pts, 'h': h,
+                           'lo': pts.min(axis=0), 'hi': pts.max(axis=0)})
     # Seam runs: consecutive chain vertices on another mesh's boundary
     runs = []
     for c in chains:
@@ -879,19 +966,22 @@ def stitch_meshes(meshes, rel_tol=0.1, keep=None, exclude=None):
         margin = rel_tol*c['h'].max()
         for d in chains:
             if (d['mesh'] != c['mesh']) and _boxes_overlap(c['lo'], c['hi'], d['lo'], d['hi'], margin):
-                on |= _polyline_distance(c['pts'], d['pts'], True) < rel_tol*c['h']
+                on |= _polyline_distance(c['pts'], d['pts'], d['closed']) < rel_tol*c['h']
         if exclude is not None:
             on &= ~exclude[c['mesh']][c['v']]
         if on.all():
-            runs.append({'mesh': c['mesh'], 'v': list(c['v']), 'closed': True})
+            runs.append({'mesh': c['mesh'], 'v': list(c['v']), 'closed': c['closed']})
             continue
         if not on.any():
             continue
-        k0 = int(np.argmin(on))  # start scanning just after an off-seam vertex
-        order = [(k0 + k) % len(on) for k in range(len(on))]
+        if c['closed']:
+            k0 = int(np.argmin(on))  # start scanning just after an off-seam vertex, and end on it
+            order = [(k0 + k) % len(on) for k in range(len(on))] + [k0]
+        else:
+            order = list(range(len(on))) + [-1]  # -1: past the end (off the seam)
         cur = []
-        for k in order + [k0]:
-            if on[k]:
+        for k in order:
+            if k >= 0 and on[k]:
                 cur.append(c['v'][k])
             else:
                 if len(cur) >= 2:
@@ -979,10 +1069,16 @@ def stitch_meshes(meshes, rel_tol=0.1, keep=None, exclude=None):
             return int(np.argmin(d))
         # Breakpoints: the ends of the base (if open) and of every open run (on a kept vertex inside a kept seam)
         brk = [0.0, length] if not closed else []
-        brk += [s for g in group if g['span'] is not None for s in g['span']]
-        brk = [sk[nearest_kept(b % length if closed else b)] if (len(kept) > 0 and in_kept(b % length if closed else b))
-               else b for b in brk]
-        brk = np.unique(np.round(np.array(brk) % length if closed else np.array(brk), 12))
+        for g in group:
+            if g['span'] is not None:
+                brk += list(g['span'])
+        for i, b in enumerate(brk):
+            if closed:
+                b = b % length
+            if len(kept) > 0 and in_kept(b):
+                b = sk[nearest_kept(b)]
+            brk[i] = b
+        brk = np.unique(np.round(np.array(brk), 12))
         if closed and brk.size == 0:
             brk = np.array([sk[0]]) if len(kept) > 0 else np.array([0.0])
         ends = np.append(brk[1:], brk[0] + length) if closed else brk[1:]
@@ -1060,7 +1156,13 @@ def stitch_meshes(meshes, rel_tol=0.1, keep=None, exclude=None):
 
 
 def _project_s(pts, poly, s):
-    """! Arc-length position of the closest point on a polyline (given with its cumulative lengths s)"""
+    """! Arc-length position of the closest point on a polyline
+
+    @param pts Points to project [n,3]
+    @param poly Polyline vertices, with the first vertex repeated at the end if it is closed [m,3]
+    @param s Cumulative arc length at each polyline vertex [m]
+    @result Arc-length position of the closest point on the polyline to each point (list of n floats)
+    """
     a, b = poly[:-1], poly[1:]
     ab = b - a
     out = []
@@ -1073,7 +1175,13 @@ def _project_s(pts, poly, s):
 
 
 def _project_point(p, poly, closed):
-    """! Closest point on a polyline"""
+    """! Closest point on a polyline
+
+    @param p Point [3]
+    @param poly Polyline vertices [m,3]
+    @param closed True if the polyline is a closed loop (last vertex joined to the first)
+    @result Closest point on the polyline [3]
+    """
     a = poly
     b = np.roll(poly, -1, axis=0) if closed else poly[1:]
     a = a if closed else poly[:-1]
@@ -1084,7 +1192,14 @@ def _project_point(p, poly, closed):
 
 
 def _covers(span, sm, length, closed):
-    """! True if an arc-length span (None: the whole seam) contains position sm"""
+    """! Check whether an arc-length span along a seam contains a position
+
+    @param span `(start, end)` arc-length positions, or None for the whole seam
+    @param sm Arc-length position to test
+    @param length Length of the seam
+    @param closed True if the seam is a closed loop (a span may then wrap past the end)
+    @result True if the span contains `sm`
+    """
     if span is None:
         return True
     sa, sb = span
@@ -1096,6 +1211,12 @@ def _covers(span, sm, length, closed):
 def _restitch(mesh, seam, closed, new_pts, rel_tol, end_tol=0.0):
     """! Replace the seam of one mesh by new seam points, re-triangulating its row of cells along the seam
 
+    @param mesh @ref ThinCurrMesh to reconnect (modified in place)
+    @param seam Seam vertices of the mesh, in order along the seam
+    @param closed True if the seam is a closed loop
+    @param new_pts New seam vertex positions, in order along the seam (including both end points if open) [n,3]
+    @param rel_tol Tolerance for matching the end points of an open seam, relative to its mean edge length
+    @param end_tol Absolute tolerance for matching the end points (the larger of the two is used)
     @result New index of each vertex of the mesh before the call (-1: dropped old seam vertex)
     """
     r = mesh.r
@@ -1215,9 +1336,10 @@ def close_gaps(meshes, gap_tol, exclude=None):
     # Boundary segments of each chain: start, end, normal of the cell on the edge, excluded flag
     for jm, other in enumerate(meshes):
         segs = []
-        for ochain in info[jm]['chains']:
+        for ochain, oclosed in info[jm]['chains']:
+            nxt = np.roll(ochain, -1) if oclosed else np.array(ochain[1:])
+            ochain = np.array(ochain) if oclosed else np.array(ochain[:-1])
             a = other.r[ochain]
-            nxt = np.roll(ochain, -1)
             nrm = np.array([info[jm]['normals'][info[jm]['ecell'][(min(u, w), max(u, w))]]
                             for u, w in zip(ochain, nxt)])
             ex = np.zeros(len(ochain), dtype=bool)
@@ -1227,7 +1349,7 @@ def close_gaps(meshes, gap_tol, exclude=None):
         info[jm]['segs'] = segs
     moves = []
     for im, mesh in enumerate(meshes):
-        for chain in info[im]['chains']:
+        for chain, closed in info[im]['chains']:
             pts = mesh.r[chain]
             best = np.full(len(chain), np.inf)
             target = [None]*len(chain)
@@ -1259,11 +1381,14 @@ def close_gaps(meshes, gap_tol, exclude=None):
             for iv in range(n):
                 if not near[iv] or best[iv] < 1.E-12*gap_tol:
                     continue
-                if not (near[(iv - 1) % n] or near[(iv + 1) % n]):
+                if not closed and iv in (0, n - 1):
+                    continue  # Branching vertex (joins several sheets): not moved
+                # Neighbours along the chain that are also near the other mesh
+                nbr = [chain[(iv + s) % n] for s in (-1, 1) if near[(iv + s) % n]]
+                if not nbr:
                     continue
                 v = chain[iv]
                 # Edge tangent along the gap and outward direction within the surface
-                nbr = [chain[(iv + s) % n] for s in (-1, 1) if near[(iv + s) % n]]
                 tan = mesh.r[nbr[-1]] - mesh.r[nbr[0]] if len(nbr) == 2 else mesh.r[nbr[0]] - mesh.r[v]
                 cells = info[im]['vcells'][v]
                 nrm = info[im]['normals'][cells].mean(axis=0)
