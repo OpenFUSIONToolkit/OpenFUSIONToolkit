@@ -476,7 +476,7 @@ class WallModeCircuit:
      - `M_coil` Mutual inductance between each mode and coil set [nmodes,ncoils] (H)
      - `J_cell` Cell-averaged current density of each mode at unit amplitude [nmodes,nc] (A/m^2)
 
-    @note Requires an equilibrium (eg. from a vacuum solve), and no Vcoils or non-continuous conductors.
+    @note Requires an equilibrium (eg. from a vacuum solve), and no Vcoils, non-continuous conductors or mirror mode.
     Construction clears any eddy-current term set with `set_psi_dt`.
     '''
     def __init__(self,tMaker_obj,nmodes=40,pm=False):
@@ -486,6 +486,8 @@ class WallModeCircuit:
         @param nmodes Number of modes
         @param pm Print eigenvalue solver statistics?
         '''
+        if tMaker_obj.settings.mirror_mode:
+            raise ValueError('Mirror mode not supported')
         self._gs = tMaker_obj
         eta_reg = {}
         for name, cond in tMaker_obj._cond_dict.items():
