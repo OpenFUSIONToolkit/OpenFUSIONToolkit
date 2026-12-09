@@ -396,8 +396,36 @@ def test_combine_checks(tmp_path):
     for keep in (-1, 2):
         with pytest.raises(ValueError, match='stitch_keep'):
             combine_meshes(files, stitch=True, stitch_keep=keep)
+    # Without stitching, stitch_keep would be silently ignored: rejected, in range or not
+    for keep in (0, 5):
+        with pytest.raises(ValueError, match='stitch_keep'):
+            combine_meshes(files, merge_points=True, stitch_keep=keep)
     with pytest.raises(ValueError, match='nodesets'):
         ThinCurrMesh(r, lc, np.ones(lc.shape[0]), nodesets=[np.arange(3)]).merge_points()
     write_ThinCurr_mesh(files[1], r, lc, np.ones(lc.shape[0], dtype=np.int32))
     with pytest.raises(ValueError, match='duplicate cells'):
         combine_meshes(files, merge_points=True)
+
+
+@pytest.mark.coverage
+def test_combine_corner_touch():
+    '''Two sheets of one input touching at a single corner: the corner ends open boundary chains and is never moved'''
+    from OpenFUSIONToolkit.ThinCurr._mesh_cli import ThinCurrMesh, _boundary_chains, close_gaps
+    # Sheet A on [-1, 0]^2 and sheet B on [0, 1]^2 (z = 0), sharing only the corner vertex 0 at the origin
+    ra, lca = _sheet(4, 4, lambda u, v: np.c_[-u, -v, 0*u])
+    rb, lcb = _sheet(4, 4, lambda u, v: np.c_[u, v, 0*u])
+    lcb = np.where(lcb == 0, 0, lcb - 1 + ra.shape[0])
+    r, lc = np.vstack((ra, rb[1:])), np.vstack((lca, lcb))
+    chains = _boundary_chains(lc)
+    through = [(ch, closed) for ch, closed in chains if 0 in ch]
+    assert len(through) == 2
+    assert all((not closed) and ch[0] == 0 and ch[-1] == 0 and 0 not in ch[1:-1] for ch, closed in through)
+    # A wall whose lower edge runs 0.01 above the sheets' shared line y = 0: gap closing extends sheet A's edge to
+    # it but leaves the shared corner (and so sheet B) in place
+    rw, lcw = _sheet(8, 2, lambda u, v: np.c_[2*u - 1, 0.01 + 0*u, 0.5*v])
+    sheets = ThinCurrMesh(r.copy(), lc, np.ones(lc.shape[0]))  # the mesh keeps (and gap closing moves) its array
+    wall = ThinCurrMesh(rw, lcw, np.ones(lcw.shape[0]))
+    assert close_gaps([sheets, wall], 0.05) > 0
+    assert np.allclose(sheets.r[0], 0.0)
+    moved = np.flatnonzero(np.linalg.norm(sheets.r - r, axis=1) > 1.E-12)
+    assert len(moved) > 0 and np.all(r[moved, 0] < 0.0) and np.allclose(sheets.r[moved, 1], 0.01)

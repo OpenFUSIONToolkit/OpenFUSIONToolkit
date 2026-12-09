@@ -566,8 +566,10 @@ def _boundary_chains(lc):
             nxt = adj[cur][0] if adj[cur][0] != prev else adj[cur][1]
             used.add((min(cur, nxt), max(cur, nxt)))
             prev, cur = cur, nxt
-        if cur == start:
+        if cur == start and len(adj[start]) == 2:
             return chain, True
+        # Ended on a branching vertex -- possibly the start itself, for a loop through it (e.g. two sheets
+        # touching at a corner): open, with the branching vertex at both ends
         chain.append(cur)
         return chain, False
     chains = []
@@ -1345,7 +1347,9 @@ def close_gaps(meshes, gap_tol, exclude=None):
             ex = np.zeros(len(ochain), dtype=bool)
             if exclude is not None:
                 ex = exclude[jm][ochain] | exclude[jm][nxt]
-            segs.append({'a': a, 'b': other.r[nxt], 'n': nrm, 'ex': ex, 'lo': a.min(axis=0), 'hi': a.max(axis=0)})
+            pts_all = np.vstack((a, other.r[nxt]))  # both segment ends, so an open chain's last vertex is in the box
+            segs.append({'a': a, 'b': other.r[nxt], 'n': nrm, 'ex': ex, 'lo': pts_all.min(axis=0),
+                         'hi': pts_all.max(axis=0)})
         info[jm]['segs'] = segs
     moves = []
     for im, mesh in enumerate(meshes):
@@ -1448,6 +1452,11 @@ def combine_meshes(filenames, distinct_regions=True, merge_points=False, merge_t
                 "uncategorized nodesets. Run 'modify' on it first to convert them "
                 "into ThinCurr holes/jumpers.".format(fn))
         meshes.append(mesh)
+    if stitch_keep is not None:
+        if not (stitch or close_gaps_tol is not None):
+            raise ValueError("stitch_keep has no effect without stitching (--stitch or --close_gaps)")
+        if not (0 <= stitch_keep < len(meshes)):
+            raise ValueError("stitch_keep index {0} is out of range for {1} inputs".format(stitch_keep, len(meshes)))
     offsets = np.cumsum([0] + [mesh.nregions for mesh in meshes[:-1]]) if distinct_regions else np.zeros(len(meshes))
     # Vertices of regions that must not be stitched or merged (regions numbered as in the combined mesh)
     def excluded_vertices():
