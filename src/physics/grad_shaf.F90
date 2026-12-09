@@ -2923,8 +2923,11 @@ IF(ASSOCIATED(saddle_save))THEN
   END IF
 END IF
 equil%skip_targets=.FALSE.
-!---If solving on full domain, update bounds regularly to allow tracing and other operations.
-IF(self%full_domain)THEN
+!---If solving on full domain, locate the separatrix after a successful solve to allow tracing and
+!   other post-processing (eg. Solov'ev benchmarks). This is a post-processing convenience only: flux
+!   functions are not updated, and integrals using the plasma bounds (eg. Ip) only include the region
+!   inside the separatrix, even though the solve applies the source across the full domain.
+IF(self%full_domain.AND.(error_flag==0))THEN
   self%full_domain=.FALSE.
   CALL gs_update_bounds(equil)
   self%full_domain=.TRUE.
