@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # Compute the growth rate of the external kink from the history file of a
-# MUG_cyl_pinch run and compare it to the flat-current model.
+# MUG_cyl_pinch run and compare it to the ideal MHD growth rate of the flat-current model.
 #
 # The growth rate is fit to the kinetic energy, which grows as exp(2*gamma*t),
 # over the last part of the run (after the initial transient has decayed). If the
@@ -67,8 +67,8 @@ gamma = fit[0]/2.0
 # Instantaneous growth rate
 gamma_inst = 0.5*np.gradient(np.log(ven), time)
 
-print('Growth rate (MUG)         = {0:.4E} [1/s] (gamma*tau_A = {1:.4f})'.format(gamma, gamma*args.tau_A))
-print('Growth rate (flat-current) = {0:.4E} [1/s] (gamma*tau_A = {1:.4f})'.format(args.gamma_ref, args.gamma_ref*args.tau_A))
+print('Growth rate (MUG)          = {0:.4E} [1/s] (gamma*tau_A = {1:.4f})'.format(gamma, gamma*args.tau_A))
+print('Growth rate (reference)    = {0:.4E} [1/s] (gamma*tau_A = {1:.4f})'.format(args.gamma_ref, args.gamma_ref*args.tau_A))
 print('Relative difference        = {0:.2f}%'.format((gamma/args.gamma_ref-1.0)*100.0))
 
 t_us = time*1.E6
@@ -79,7 +79,7 @@ ax[0].semilogy(t_us[fit_mask], np.exp(np.polyval(fit, time[fit_mask])), 'k--', l
 ax[0].set_ylabel('Energy [arb.]')
 ax[0].legend(loc='lower right')
 ax[1].plot(t_us, gamma_inst*args.tau_A, label='MUG')
-ax[1].axhline(args.gamma_ref*args.tau_A, color='k', linestyle='--', label='Flat-current model')
+ax[1].axhline(args.gamma_ref*args.tau_A, color='k', linestyle='--', label='Ideal MHD (flat current)')
 ax[1].set_ylim(0.0, 2.0*args.gamma_ref*args.tau_A)
 ax[1].set_ylabel(r'$\gamma \tau_A$')
 ax[1].set_xlabel(r'Time [$\mu$s]')

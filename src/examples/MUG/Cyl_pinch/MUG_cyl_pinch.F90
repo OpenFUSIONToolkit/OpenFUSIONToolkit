@@ -34,6 +34,13 @@
 !! a deuterium density of \f$ 10^{20} \f$ m\f$ ^{-3} \f$ and \f$ q_a = 1.6 \f$. For these parameters the \f$ m/n = 2/1 \f$
 !! mode is unstable, with \f$ \gamma \tau_A = 0.423 \f$ (\f$ \gamma = 1.04 \times 10^6 \f$ s\f$ ^{-1} \f$), even with the wall present.
 !!
+!! As \f$ k a = 0.2 \f$ and \f$ \beta \approx 3\% \f$ are small but finite, the reference growth rate used in this example is instead
+!! computed for the same flat-current model without the large aspect ratio and low \f$ \beta \f$ approximations, by solving the
+!! linearized ideal MHD equation of motion for the plasma displacement numerically (Chebyshev collocation) with the vacuum
+!! and wall represented using modified Bessel functions (`kink_exact.py`). This gives
+!! \f$ \gamma \tau_A = 0.431 \f$ (\f$ \gamma = 1.063 \times 10^6 \f$ s\f$ ^{-1} \f$), 1.8% above Shafranov's result, and
+!! reduces to Shafranov's result as \f$ k a \rightarrow 0 \f$.
+!!
 !!\section doc_mug_cyl_kink_code Code Walk Through
 !!
 !! The code consists of a helper module, which defines the initial conditions, diagnostics and vacuum
@@ -552,7 +559,8 @@ END PROGRAM MUG_cyl_pinch
 !!\section doc_mug_cyl_kink_eq Equilibrium Creation
 !!
 !! The equilibrium profile file `kink_eq.dat` is provided with this example and was created using the python script
-!! `create_eq.py`, which also prints the growth rate predicted by the flat-current model for the same parameters.
+!! `create_eq.py`, which also prints the growth rates predicted by the flat-current model for the same parameters
+!! (Shafranov's result and the reference result from `kink_exact.py`).
 !! The current and density profiles are flat inside the plasma and smoothed at the edge with a
 !! \f$ \tanh \f$ of width 4 mm. The density outside the plasma is 1% of the plasma density. The total current is chosen to give
 !! the desired \f$ q_a \f$, so the field outside the plasma matches the flat-current model. The temperature profile
@@ -561,7 +569,7 @@ END PROGRAM MUG_cyl_pinch
 !! Equilibria for other parameters can be generated using the command line options of the script (see `--help`).
 !! Only `--qa`, `--Bz`, `--n0`, `--nvac`, `--Tvac` and `--w` can be changed with the provided mesh, as the plasma radius
 !! (\f$ a \f$), wall radius (\f$ b \f$) and periodic length (\f$ L = 2 \pi R_0 \f$) are set by the mesh and `a` in `oft.in`.
-!! The script also writes the flat-current growth rate and \f$ \tau_A \f$ to the first line of the profile file, after the
+!! The script also writes the reference growth rate and \f$ \tau_A \f$ to the first line of the profile file, after the
 !! number of points, where they are read by `plot_growth.py`.
 !!
 !!\verbatim
@@ -577,19 +585,20 @@ END PROGRAM MUG_cyl_pinch
 !! `escale` and the growth over each step is given by the ratio of the recorded total energy to `escale`. The python
 !! script `plot_growth.py` reads this file, reconstructs the unscaled energies from these ratios, fits the growth rate
 !! of the kinetic energy (\f$ E_K \propto e^{2 \gamma t} \f$) over the second half of the simulation and compares it to the
-!! growth rate from the flat-current model.
+!! reference growth rate.
 !!
 !!\verbatim
 !!~$ python plot_growth.py --hist_file=xmhd.hist
 !!\endverbatim
 !!
 !! After a short initial transient the perturbation grows exponentially with
-!! \f$ \gamma = 9.26 \times 10^5 \f$ s\f$ ^{-1} \f$ (\f$ \gamma \tau_A = 0.375 \f$), which is 11% below the flat-current model.
+!! \f$ \gamma = 9.26 \times 10^5 \f$ s\f$ ^{-1} \f$ (\f$ \gamma \tau_A = 0.375 \f$), which is 13% below the reference growth rate.
 !! The remaining difference is expected, as the MUG model includes physics and numerical choices that are not part of the
-!! flat-current model, most notably a resistive, finite-density vacuum region in place of a true vacuum (increasing the vacuum density
-!! from 1% to 5% of the plasma density reduces the growth rate by approximately 8%), a smoothed current edge and finite aspect ratio.
+!! flat-current model, most notably a smoothed current edge (widening the edge from 4 mm to 12 mm reduces the growth rate by
+!! approximately 30%) and a resistive, finite-density vacuum region in place of a true vacuum (increasing the vacuum density
+!! from 1% to 5% of the plasma density reduces the growth rate by approximately 8%).
 !!
-!! \image html MUG_cyl_kink_ex-Growth.png "Time evolution of kinetic and perturbed magnetic energy, reconstructed from the rescaled history (top), and instantaneous growth rate (bottom), compared to the flat-current model."
+!! \image html MUG_cyl_kink_ex-Growth.png "Time evolution of kinetic and perturbed magnetic energy, reconstructed from the rescaled history (top), and instantaneous growth rate (bottom), compared to the reference ideal MHD growth rate for the flat-current model."
 !!
 !!\subsection doc_mug_cyl_kink_post_plot Creating plot files
 !!

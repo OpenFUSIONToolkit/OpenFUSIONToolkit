@@ -5,7 +5,10 @@
 #------------------------------------------------------------------------------
 # Create the screw pinch ("straight tokamak") equilibrium used by the MUG
 # cylindrical external kink example (MUG_cyl_pinch) and print the growth rate
-# predicted by Shafranov's flat-current model for the same parameters.
+# predicted for the flat-current model with the same parameters, both from
+# Shafranov's large aspect ratio, low beta result and from an ideal MHD
+# calculation without these approximations (kink_exact.py), which is used as
+# the reference.
 #
 # The equilibrium has a uniform axial field, a flat current density and a flat
 # density inside the plasma radius "a", both smoothed with a tanh of width "w".
@@ -20,7 +23,7 @@
 # without also creating a new mesh.
 #
 # Output file format (MUG_cyl_pinch "eq_file"): the first line holds the number
-# of points, followed by the flat-current growth rate [1/s] and Alfven time [s]
+# of points, followed by the reference growth rate [1/s] and Alfven time [s]
 # (used by plot_growth.py and ignored by MUG_cyl_pinch), and then one line per
 # point with
 #   r [m], B_theta [T], B_z [T], n [m^-3], T [eV]
@@ -28,6 +31,7 @@
 import argparse
 import numpy as np
 from scipy import integrate
+from kink_exact import growth_rate_norm
 
 mu0 = np.pi*4.E-7
 proton_mass = 1.672621777E-27
@@ -89,6 +93,9 @@ tau_A = args.R0/V_A
 alpha = np.power(args.a/args.b, 2*args.m)
 delta = args.m - args.n*args.qa
 gam_norm2 = 2.0*delta*(1.0 - delta/(1.0-alpha))/(args.qa**2)
+# Ideal MHD growth rate without these approximations (normalized to V_A/a)
+ka = args.n*args.a/args.R0
+gam_exact2 = growth_rate_norm(args.qa, ka, args.m, args.n, args.b/args.a)
 print("Equilibrium parameters")
 print("  a/R0      = {0:.4f}  (k*a = {1:.4f})".format(args.a/args.R0, args.n*args.a/args.R0))
 print("  q(0), q(a) = {0:.4f}, {1:.4f}".format(q[0], np.interp(args.a, r, q)))
@@ -99,13 +106,18 @@ print("  V_A       = {0:.4E} [m/s]".format(V_A))
 print("  tau_A     = {0:.4E} [s]".format(tau_A))
 print("Flat-current model (m={0}, n={1}, b/a={2:.3f})".format(args.m, args.n, args.b/args.a))
 print("  Unstable for {0:.4f} < q_a < {1:.4f}".format((args.m-1+alpha)/args.n, args.m/args.n))
-gam_ref = 0.0
 if gam_norm2 > 0.0:
-    gam_ref = np.sqrt(gam_norm2)/tau_A
-    print("  gamma*tau_A = {0:.4E}".format(gam_ref*tau_A))
-    print("  gamma       = {0:.4E} [1/s]".format(gam_ref))
+    print("  Shafranov (k*a << 1, low beta): gamma*tau_A = {0:.4f}, gamma = {1:.4E} [1/s]".format(
+        np.sqrt(gam_norm2), np.sqrt(gam_norm2)/tau_A))
 else:
-    print("  Mode is stable")
+    print("  Shafranov (k*a << 1, low beta): mode is stable")
+gam_ref = 0.0
+if gam_exact2 > 0.0:
+    gam_ref = args.n*np.sqrt(gam_exact2)/(ka*tau_A)
+    print("  Ideal MHD (reference):          gamma*tau_A = {0:.4f}, gamma = {1:.4E} [1/s]".format(
+        gam_ref*tau_A, gam_ref))
+else:
+    print("  Ideal MHD (reference):          mode is stable")
 
 with open(args.out_file, 'w+') as fid:
     fid.write('{0} {1:.6E} {2:.6E}\n'.format(args.npts, gam_ref, tau_A))
