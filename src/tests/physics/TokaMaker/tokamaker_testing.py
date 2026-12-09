@@ -146,12 +146,17 @@ def ifile_errors(mygs,filename):
     }
 
 
-def ifile_q_geom(mygs,ifile):
+def ifile_q_geom(mygs,ifile,grad_floor=1.E-6):
     r"""q of each i-file surface (axis excluded) recomputed from its geometry, uniform in the file's poloidal label
 
     \f$ q = \frac{F}{2\pi} \oint \frac{dl}{R |\nabla\psi|} \f$ by the periodic trapezoid rule over the file points
     (\f$ m_\theta = n_\theta - 1 \f$), with \f$ dl/ds \f$ from a periodic cubic spline of (R,Z) in the point index and
     \f$ |\nabla\psi| \f$ from the equilibrium at the points.
+
+    Points where \f$ |\nabla\psi| \f$ is below `grad_floor` times its mean over the surface (default \f$10^{-6}\f$) are
+    left out of the sum, so that a point at or next to an X-point cannot dominate the result with a near-infinite
+    integrand. On the surfaces of the test files (normalized flux \f$\le 0.999\f$) the smallest ratio is far above this
+    (about 0.05 next to the ITER X-point, 0.4 for LTX), so no point is left out and the sum is the plain trapezoid rule.
     """
     from scipy.interpolate import CubicSpline
     dpsi = mygs.get_field_eval('dPSI')
@@ -162,7 +167,9 @@ def ifile_q_geom(mygs,ifile):
         dR = CubicSpline(s,R,bc_type='periodic')(s[:-1],1)
         dZ = CubicSpline(s,Z,bc_type='periodic')(s[:-1],1)
         grad = dpsi.eval(np.column_stack([R[:-1],Z[:-1]]))
-        q[j-1] = ifile['f'][j]*np.sum(np.hypot(dR,dZ)/(R[:-1]*np.hypot(grad[:,0],grad[:,1])))/(2.0*np.pi)
+        gmag = np.hypot(grad[:,0],grad[:,1])
+        keep = gmag > grad_floor*np.mean(gmag)
+        q[j-1] = ifile['f'][j]*np.sum(np.hypot(dR,dZ)[keep]/(R[:-1][keep]*gmag[keep]))/(2.0*np.pi)
     return q
 
 
