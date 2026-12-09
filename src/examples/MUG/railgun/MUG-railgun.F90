@@ -410,10 +410,10 @@ END PROGRAM MUG_railgun
 !! (\ref doc_mug_xmhd_eqns_conv); the value of 25 m^2/s used here is close to the Spitzer value at 6 eV (about
 !! 28 m^2/s). Ohmic and viscous heating are disabled, so the plasma is
 !! heated only by compression. The run covers 10.5 \f$ \mu s \f$, which ends shortly before the shock ahead of the
-!! sheet reaches the end wall of the channel. With the tetrahedral meshes provided, each case takes roughly 15
+!! sheet reaches the end wall of the channel. With the tetrahedral meshes provided, each case takes roughly 10
 !! (parallel plate) to 25 (coaxial) minutes on 3 MPI processes. The hexahedral meshes describe the same geometry
 !! and also run with these inputs (set `filename` in `native_mesh_options`), but with the preconditioner below
-!! each time step is about 5-15 times more expensive.
+!! each time step is roughly an order of magnitude more expensive.
 !!
 ! OFT_DOC_INCLUDE: oft_slab.in
 !!
@@ -441,13 +441,12 @@ END PROGRAM MUG_railgun
 !! building your own geometry, keep this nodeset order or adjust the XML entries to match.
 !!
 !! The nonlinear system is solved matrix-free (`xmhd_mfnk=T`), so the assembled Jacobian is used only to build
-!! the preconditioner (see the introduction of \ref doc_mug_xmhd_eqns). The preconditioner for the parallel-plate
-!! case is block Jacobi (\ref doc_solvers_basic_bjacobi), with the matrix on each process split into
-!! `xmhd_nparts` partitions (divided across processes) that are each factored with LU
-!! (\ref doc_solvers_basic_lu). The coaxial case (`oft_coax.xml`) wraps the same preconditioner in a short
-!! GMRES iteration (\ref doc_solvers_krylov_gmres), which halves the number of outer iterations per time step and
-!! reduces the cost of each step by about 20%. The parallel-plate case shows a similar gain with this wrapper, so
-!! `oft_coax.xml` can also be used for it.
+!! the preconditioner (see the introduction of \ref doc_mug_xmhd_eqns). Both cases use the same preconditioner
+!! (`oft_slab.xml` and `oft_coax.xml` differ only in name): block Jacobi (\ref doc_solvers_basic_bjacobi), with the
+!! matrix on each process split into `xmhd_nparts` partitions (divided across processes) that are each factored
+!! with LU (\ref doc_solvers_basic_lu), wrapped in a short GMRES iteration (\ref doc_solvers_krylov_gmres). Compared
+!! with block Jacobi alone, the GMRES wrapper halves the number of outer iterations per time step and reduces the
+!! cost of each step by 20-30%.
 !!
 ! OFT_DOC_INCLUDE: oft_slab.xml
 !!
