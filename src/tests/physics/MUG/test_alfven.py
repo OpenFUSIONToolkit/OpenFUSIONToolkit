@@ -238,15 +238,20 @@ def test_hex_nl_r1_p2_mpi(mf,petsc_flag):
 
 
 #============================================================================
-# Divergence error monitor (xmhd_monitor_div), which must not change the solution
+# Divergence error monitor (xmhd_monitor_div), which must not change the solution. On the tetrahedral mesh the jump
+# error grows physically over the run (to ~3.4E-5) and is checked against its recorded final value, while the
+# divergence of the (nearly zero) Grad(H^1) component stays at ~2E-12. On the hexahedral cube mesh the wave is
+# represented exactly, so both errors stay at round-off and are bounded instead; an error in the face mapping or
+# geometry would give jump errors of order 1E-2.
 def test_nl_r1_p2_monitor_div():
     '''Nonlinear Alfven wave, quadratic elements on a tetrahedral mesh, serial, with the divergence monitor.'''
     berr_exp = 4.2660712289547556E-002
     verr_exp = 2.124825E-02
     result, std_out = alfven_setup(1,1,2,2,monitor_div=True,return_stdout=True)
     assert result
-    assert validate_div_monitor(std_out)
+    assert validate_div_monitor(std_out, max_div=1.E-10, exp_jump=3.418401E-05)
     assert validate_alfven(berr_exp,verr_exp)
+@pytest.mark.coverage
 def test_hex_nl_r1_p2_monitor_div():
     '''Nonlinear Alfven wave, quadratic elements on a hexahedral mesh, serial, with the divergence monitor
     (previously aborted on hexahedral meshes).'''
@@ -254,7 +259,7 @@ def test_hex_nl_r1_p2_monitor_div():
     verr_exp = 1.818676E-02
     result, std_out = alfven_setup(1,1,2,2,hex_mesh=True,monitor_div=True,return_stdout=True)
     assert result
-    assert validate_div_monitor(std_out)
+    assert validate_div_monitor(std_out, max_div=1.E-20, max_jump=1.E-10)
     assert validate_alfven(berr_exp,verr_exp)
 @pytest.mark.mpi
 def test_hex_nl_r1_p2_monitor_div_mpi():
@@ -264,7 +269,7 @@ def test_hex_nl_r1_p2_monitor_div_mpi():
     verr_exp = 1.818676E-02
     result, std_out = alfven_setup(1,2,2,3,hex_mesh=True,monitor_div=True,return_stdout=True)
     assert result
-    assert validate_div_monitor(std_out)
+    assert validate_div_monitor(std_out, max_div=1.E-20, max_jump=1.E-10)
     assert validate_alfven(berr_exp,verr_exp)
 
 #============================================================================

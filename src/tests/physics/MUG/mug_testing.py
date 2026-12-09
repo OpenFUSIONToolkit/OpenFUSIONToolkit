@@ -12,6 +12,7 @@ import h5py
 test_dir = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(os.path.abspath(os.path.join(test_dir, '..', '..')))
 from oft_testing import run_OFT
+from OpenFUSIONToolkit.io import histfile
 
 
 def validate_errors(results_file, expected, factor):
@@ -331,16 +332,17 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
                    return_stdout=return_stdout)
 
 
-def validate_div_monitor(std_out, max_div=None, max_jump=None):
+def validate_div_monitor(std_out, max_div=None, max_jump=None, exp_jump=None, rtol=0.05):
     '''Check the divergence and jump errors reported by the xMHD divergence monitor (`xmhd_monitor_div`)
 
-    The run header must report both errors (`Div Error  = <div> <jump>`), they must be finite and non-negative
-    (disabled monitors report -1), and, if given, below `max_div` and `max_jump`.
+    The run header must report both errors (`Div Error  = <div> <jump>`), and the per-step values in `xmhd.hist`
+    (`derr` and `jerr`) must be finite and non-negative (disabled monitors report -1). If given, every step must
+    stay below `max_div` and `max_jump`, and the jump error at the final step must match `exp_jump` within `rtol`.
     '''
     for line in std_out.splitlines():
         if line.strip().startswith('Div Error'):
             try:
-                div_err, jump_err = (float(val) for val in line.split('=')[1].split())
+                div_hdr, jump_hdr = (float(val) for val in line.split('=')[1].split())
             except ValueError:
                 print('FAILED: could not parse divergence monitor output: "{0}"'.format(line))
                 return False
@@ -348,16 +350,24 @@ def validate_div_monitor(std_out, max_div=None, max_jump=None):
     else:
         print('FAILED: divergence monitor output not found')
         return False
+    hist = histfile('xmhd.hist')
+    div_vals = [div_hdr] + [float(val) for val in hist['derr']]
+    jump_vals = [jump_hdr] + [float(val) for val in hist['jerr']]
     retval = True
-    for name, val, max_val in (('Divergence', div_err, max_div), ('Jump', jump_err, max_jump)):
-        if not math.isfinite(val) or val < 0.0:
-            print('FAILED: invalid {0} error = {1}'.format(name, val))
+    for name, vals, max_val in (('Divergence', div_vals, max_div), ('Jump', jump_vals, max_jump)):
+        if not all(math.isfinite(val) and val >= 0.0 for val in vals):
+            print('FAILED: invalid {0} error found'.format(name))
             retval = False
-        elif (max_val is not None) and (val > max_val):
+        elif (max_val is not None) and (max(vals) > max_val):
             print('FAILED: {0} error too high!'.format(name))
             print('  Maximum = {0:.8E}'.format(max_val))
-            print('  Actual =  {0:.8E}'.format(val))
+            print('  Actual =  {0:.8E}'.format(max(vals)))
             retval = False
+    if (exp_jump is not None) and not (abs(jump_vals[-1]-exp_jump) <= rtol*exp_jump):
+        print('FAILED: Final jump error incorrect!')
+        print('  Expected = {0:.8E}'.format(exp_jump))
+        print('  Actual =   {0:.8E}'.format(jump_vals[-1]))
+        retval = False
     return retval
 
 
