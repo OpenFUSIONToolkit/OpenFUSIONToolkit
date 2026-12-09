@@ -100,6 +100,51 @@ def fetch_file(url, file, headers={'User-Agent' : "Magic Browser"}):
             handle.write(full_buf)
 
 
+def fetch_with_retry(url, file, nretry=2):
+    # Download file, retrying on errors that may be transient
+    for i in range(nretry+1):
+        try:
+            fetch_file(url, file)
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            # Client errors (eg. 403/404) will not resolve on retry
+            permanent = isinstance(e, urllib.error.HTTPError) and (400 <= e.code < 500)
+            if permanent or (i == nretry):
+                raise
+            print(repr(e))
+            print('Warning: Retrying download ({0}/{1})'.format(i+1,nretry+1))
+            continue
+        break
+
+
+def fetch_github_archive_git(url, file, build_dir):
+    # Recreate a GitHub tag archive ("https://github.com/<owner>/<repo>/archive/refs/tags/<tag>.tar.gz")
+    # from a shallow git clone, for networks that allow git access but block archive downloads.
+    # Returns False if the URL is not a GitHub tag archive or git is unavailable.
+    match = re.match(r'^https://github\.com/([^/]+/[^/]+)/archive/refs/tags/(.+)\.tar\.gz$', url)
+    if (match is None) or (build_dir is None) or (shutil.which('git') is None):
+        return False
+    repo_url = 'https://github.com/{0}.git'.format(match.group(1))
+    tag = match.group(2)
+    print('  Download failed, retrying with git: {0} (tag {1})'.format(repo_url, tag))
+    clone_dir = os.path.abspath('{0}_git_tmp'.format(build_dir))
+    if os.path.isdir(clone_dir):
+        shutil.rmtree(clone_dir)
+    try:
+        subprocess.run(['git', '-c', 'advice.detachedHead=false', 'clone', '-q', '--depth', '1',
+                        '--branch', tag, repo_url, clone_dir], check=True)
+        # Same layout as the GitHub archive: everything under "<build_dir>/"
+        subprocess.run(['git', '-C', clone_dir, 'archive', '--format=tar.gz',
+                        '--prefix={0}/'.format(build_dir), '-o', os.path.abspath(file), 'HEAD'], check=True)
+    except subprocess.CalledProcessError as e:
+        if os.path.isfile(file):
+            os.remove(file)
+        error_exit('Failed to fetch "{0}" with git'.format(url), exception=e)
+    finally:
+        if os.path.isdir(clone_dir):
+            shutil.rmtree(clone_dir)
+    return True
+
+
 def extract_archive(file):
     # Extract tarball
     try:
@@ -583,6 +628,7 @@ class package:
     root_build_path = None
     skip = False
     build_timeout = 15
+    alt_urls = []
     extra_fetch = []
     patch_files = []
     install_chk_files = []
@@ -689,16 +735,16 @@ class package:
         if self.skip:
             return
         if (not os.path.isfile(self.file)) or force:
-            for i in range(nretry+1):
+            sources = [self.url] + self.alt_urls
+            for j, url in enumerate(sources):
                 try:
-                    fetch_file(self.url, self.file)
-                except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
-                    if i == nretry:
-                        raise
-                    else:
-                        print(repr(e))
-                        print('Warning: Retrying download ({0}/{1})'.format(i+1,nretry+1))
+                    fetch_with_retry(url, self.file, nretry)
+                except (urllib.error.URLError, http.client.HTTPException, OSError):
+                    if j < len(sources)-1:
+                        print('Warning: Download failed, trying alternate source')
                         continue
+                    if not fetch_github_archive_git(url, self.file, self.build_dir):
+                        raise
                 break
         else:
             print("  Using existing file: {0}".format(self.file))
@@ -845,6 +891,10 @@ class METIS(package):
     def __init__(self, comp_wrapper=False):
         self.name = "METIS"
         self.url = "https://karypis.github.io/glaros/files/sw/metis/metis-5.1.0.tar.gz"
+        # Same source tree (GKlib included); used if the primary URL fails, e.g. as it
+        # redirects to plain HTTP, which some HTTPS-only proxies cannot follow (xz-compressed,
+        # but saved under the primary file name; extract_archive detects the compression)
+        self.alt_urls = ["https://archive.ubuntu.com/ubuntu/pool/universe/m/metis/metis_5.1.0.dfsg.orig.tar.xz"]
         self.comp_wrapper = comp_wrapper
 
     def detect_sizes(self):
@@ -1245,7 +1295,7 @@ class HDF5(package):
 class OpenBLAS(package):
     def __init__(self, build_threaded=False, dynamic_arch=False, no_avx=False, shared_libs=False):
         self.name = "OpenBLAS"
-        self.url = "https://github.com/xianyi/OpenBLAS/archive/refs/tags/v0.3.33.tar.gz"
+        self.url = "https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.33/OpenBLAS-0.3.33.tar.gz"
         self.build_dir = "OpenBLAS-0.3.33"
         self.install_dir = "OpenBLAS-0_3_33"
         self.threaded = build_threaded
