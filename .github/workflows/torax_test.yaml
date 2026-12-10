@@ -1,0 +1,122 @@
+name: TokaMaker+TORAX
+
+# Runs the TokaMaker+TORAX pulse design test (physics/TokaMaker/test_TokaMaker_pulse_design.py)
+# with the TORAX stack pinned in the example requirements file. The main CI matrix does not
+# install TORAX and skips tests marked "slow", so this test is not run there.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/torax_test.yaml'
+      - 'src/python/OpenFUSIONToolkit/TokaMaker/**'
+      - 'src/python/wrappers/tokamaker_f.F90'
+      - 'src/physics/grad_shaf*'
+      - 'src/tests/physics/TokaMaker/test_TokaMaker_pulse_design.py'
+      - 'src/tests/physics/TokaMaker/tokamaker_testing.py'
+      - 'src/examples/TokaMaker/AdvancedWorkflows/Pulse_Design/TokaMaker_TORAX/**'
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - '.github/workflows/torax_test.yaml'
+      - 'src/python/OpenFUSIONToolkit/TokaMaker/**'
+      - 'src/python/wrappers/tokamaker_f.F90'
+      - 'src/physics/grad_shaf*'
+      - 'src/tests/physics/TokaMaker/test_TokaMaker_pulse_design.py'
+      - 'src/tests/physics/TokaMaker/tokamaker_testing.py'
+      - 'src/examples/TokaMaker/AdvancedWorkflows/Pulse_Design/TokaMaker_TORAX/**'
+  workflow_dispatch:
+
+concurrency:
+  group: torax-${{ github.ref }}
+  cancel-in-progress: ${{ contains(github.ref, 'pull/')}}
+
+jobs:
+  pulse_design:
+    if: github.repository == 'OpenFUSIONToolkit/OpenFUSIONToolkit'
+    name: Pulse design (Ubuntu 24.04 GCC 14, openmp)
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc-14
+      CXX: g++-14
+      FC: gfortran-14
+      OMP_NUM_THREADS: 2
+
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v5
+
+    - name: Install prerequisites
+      run: |
+        python3 -m venv ${{ github.workspace }}/oft_venv
+        echo "source ${{ github.workspace }}/oft_venv/bin/activate" > ${{ github.workspace }}/setup_env.sh
+        source ${{ github.workspace }}/setup_env.sh
+        python -m pip install pytest numpy scipy h5py netcdf4 matplotlib \
+          -r src/examples/TokaMaker/AdvancedWorkflows/Pulse_Design/TokaMaker_TORAX/requirements_TokaMaker_TORAX.txt
+        python -m pip list
+
+    - name: Check compilers
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        $CC --version | head -1 > compiler_id.txt
+        $CXX --version | head -1 >> compiler_id.txt
+        $FC --version | head -1 >> compiler_id.txt
+        cat compiler_id.txt
+
+    # Same key and build flags as the matching CI Build job, so its cached libraries are reused
+    - name: Cache external libraries
+      id: cache-ext-libs
+      uses: actions/cache@v5
+      with:
+        path: builds
+        key: ubuntu-24.04-gcc-14-openmp-${{ hashFiles('src/utilities/build_libs.py', 'compiler_id.txt') }}
+
+    - name: Create build dir
+      if: ${{ steps.cache-ext-libs.outputs.cache-hit != 'true' }}
+      run: mkdir builds
+
+    - name: Build external
+      shell: bash
+      timeout-minutes: 45
+      working-directory: builds
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        python ../src/utilities/build_libs.py --nthread=4 --oblas_dynamic_arch --build_umfpack=1 --build_superlu=1 --build_strumpack=1 --no_dl_progress --build_arpack=1 --oft_build_tests=1
+
+    - name: Configure OFT
+      shell: bash
+      working-directory: builds
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        bash config_cmake.sh
+
+    - name: Build OFT
+      shell: bash
+      working-directory: builds/build_release
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        make -j4
+
+    # Fails if pulse_design cannot be imported with the pinned TORAX (the test would otherwise skip)
+    - name: Check pulse_design import
+      shell: bash
+      working-directory: builds/build_release
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        PYTHONPATH=python python -c "from OpenFUSIONToolkit.TokaMaker import pulse_design; import torax; print('torax', torax.__version__)"
+
+    - name: Test pulse_design
+      shell: bash
+      timeout-minutes: 30
+      working-directory: builds/build_release/tests
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        ./run_test.sh -rs physics/TokaMaker/test_TokaMaker_pulse_design.py
+
+    - name: Fixup cache
+      shell: bash
+      working-directory: builds
+      run: |
+        rm -rf build
+        rm -rf petsc*
