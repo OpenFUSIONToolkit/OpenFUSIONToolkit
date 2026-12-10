@@ -18,6 +18,7 @@ USE oft_base
 USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, cell_is_curved
 USE oft_mesh_local, ONLY: mesh_local_partition
+USE oft_mesh_local_util, ONLY: oriented_cell
 USE oft_stitching, ONLY: oft_global_stitch
 USE oft_la_base, ONLY: oft_matrix
 USE fem_base, ONLY: oft_afem_type, oft_fem_type, oft_bfem_type
@@ -644,4 +645,73 @@ DO i=1,fem_obj%nbe
   IF(flag(j))vecout(j)=vecin(j)
 END DO
 end subroutine fem_dirichlet_vec
+!------------------------------------------------------------------------------
+!> Compute the maximum difference between a FE field on a geometrically refined
+!! mesh and the same field on its parent mesh
+!!
+!! Intended to verify geometric multigrid interpolation. Fine level cell `i` must be
+!! a child of coarse level cell `(i-1)/8+1`, as produced by uniform refinement. Fields
+!! are compared at quadrature points in each fine cell, with the corresponding
+!! logical position in the parent cell found by Newton iteration.
+!!
+!! @note The cached cell orientation used for basis evaluation on tetrahedral meshes
+!! (`oriented_cell`) is reset before each evaluation, as it is shared by all meshes.
+!!
+!! @returns Maximum absolute difference over all points, components and processors (`HUGE` if
+!! either field is NaN at any point)
+!------------------------------------------------------------------------------
+FUNCTION fem_mg_interp_error(fine_field,cors_field,fmesh,cmesh,nvals,order) RESULT(err)
+USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_NAN
+CLASS(fem_interp), INTENT(inout) :: fine_field !< Field on fine mesh
+CLASS(fem_interp), INTENT(inout) :: cors_field !< Field on coarse mesh
+CLASS(oft_mesh), INTENT(inout) :: fmesh !< Fine mesh
+CLASS(oft_mesh), INTENT(inout) :: cmesh !< Coarse (parent) mesh
+INTEGER(i4), INTENT(in) :: nvals !< Number of field components
+INTEGER(i4), OPTIONAL, INTENT(in) :: order !< Order of quadrature rule for sample points (default: 3)
+REAL(r8) :: err
+INTEGER(i4) :: i,k,m,pcell,nlog,qorder
+REAL(r8) :: f(4),fc(4),pt(3),dx(3),gop(3,4),gopc(3,4),v
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: vf,vc
+TYPE(oft_quad_type) :: quad
+DEBUG_STACK_PUSH
+qorder=3
+IF(PRESENT(order))qorder=order
+nlog=4
+IF(cmesh%type==3)nlog=3
+CALL fmesh%quad_rule(qorder,quad)
+ALLOCATE(vf(nvals),vc(nvals))
+err=0.d0
+DO i=1,fmesh%nc
+  pcell=(i-1)/8+1
+  DO m=1,quad%np
+    f=0.d0
+    f(1:SIZE(quad%pts,1))=quad%pts(:,m)
+    CALL fmesh%jacobian(i,f,gop,v)
+    pt=fmesh%log2phys(i,f)
+    !---Locate point in parent cell
+    fc=0.d0
+    CALL cmesh%phys2log(pcell,pt,fc)
+    DO k=1,4
+      CALL cmesh%jacobian(pcell,fc,gopc,v)
+      dx=pt-cmesh%log2phys(pcell,fc)
+      fc(1:nlog)=fc(1:nlog)+MATMUL(dx,gopc(:,1:nlog))
+    END DO
+    CALL cmesh%jacobian(pcell,fc,gopc,v)
+    !---Compare fields (reset cached cell orientation, which is not specific to a mesh)
+    oriented_cell=-1
+    CALL fine_field%interp(i,f,gop,vf)
+    oriented_cell=-1
+    CALL cors_field%interp(pcell,fc,gopc,vc)
+    IF(ANY(IEEE_IS_NAN(vf)).OR.ANY(IEEE_IS_NAN(vc)))THEN
+      err=HUGE(err)
+    ELSE
+      err=MAX(err,MAXVAL(ABS(vf-vc)))
+    END IF
+  END DO
+END DO
+DEALLOCATE(vf,vc)
+CALL quad%delete
+err=oft_mpi_max(err)
+DEBUG_STACK_POP
+END FUNCTION fem_mg_interp_error
 end module fem_utils
