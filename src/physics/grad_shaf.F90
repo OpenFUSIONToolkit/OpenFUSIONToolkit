@@ -45,7 +45,8 @@ USE oft_blag_operators, ONLY: oft_blag_project, oft_lag_brinterp, oft_lag_bginte
 USE fem_utils, ONLY: fem_interp
 USE mhd_utils, ONLY: mu0
 USE axi_green, ONLY: axi_coil_set, green
-USE tracing_2d, ONLY: active_tracer, tracinginv_fs, set_tracer, cylinv_interp
+USE tracing_2d, ONLY: active_tracer, tracinginv_fs, tracing_fs, tracing_region_bisect, set_tracer, &
+  cylinv_interp
 IMPLICIT NONE
 #include "local.h"
 INTEGER(4), PARAMETER :: max_xpoints = 20
@@ -383,6 +384,8 @@ end type gs_prof_interp
 !------------------------------------------------------------------------------
 type, extends(gs_prof_interp) :: gs_b_interp
   LOGICAL :: normalized = .FALSE.
+  LOGICAL :: trace_layout = .FALSE. !< Return \f$ [B_R, B_Z] \f$ [2] instead of \f$ [B_R, B_{\phi}, B_Z] \f$ [3],
+  !! for field-line tracing in pseudo-time with \f$ B \f$ as the velocity
 contains
   !> Evaluate magnetic field
   procedure :: interp => gs_b_interp_apply
@@ -5000,6 +5003,127 @@ CALL field%delete()
 CALL psi_int%delete
 end subroutine gs_trace_surf
 !------------------------------------------------------------------------------
+!> Trace a field line in physical coordinates until it leaves the plasma region (region 1)
+!!
+!! The field line is traced in pseudo-time, with \f$ d\mathbf{x}/d\tau = \mathbf{B} \f$ (see
+!! `trace_layout` in @ref gs_b_interp), and is intended for open field lines outside the LCFS, which
+!! end on the boundary of the plasma region. The trace starts from `pt`, or, if `pt(1)<0`, from the
+!! first point on the outboard midplane (\f$ Z = Z_{axis} \f$, moving outward from the O-point) where
+!! the normalized flux equals `psi_start`. On output `psi_start` and `pt` both describe the starting
+!! point used.
+!!
+!! Status on exit:
+!! - `1`: Trace left the plasma region (success)
+!! - `-1`: Maximum number of steps reached
+!! - `-2`: Trace left the mesh, or stalled, away from the boundary of the plasma region
+!! - `-3`: Starting point is not in the plasma region
+!! - `-4`: Starting point is inside the LCFS
+!! - `-5`: No plasma present (`psi_start` cannot be mapped to a point)
+!! - `-6`: `psi_start` not found on the outboard midplane within the plasma region
+!------------------------------------------------------------------------------
+SUBROUTINE gs_trace_fl(gseq,psi_start,pt,direction,maxsteps,points,npoints,status)
+CLASS(gs_equil), TARGET, INTENT(inout) :: gseq !< G-S object
+REAL(r8), INTENT(inout) :: psi_start !< Normalized flux of the starting point (1 at the O-point, 0 at
+!! the LCFS, <0 outside the LCFS; unnormalized if no plasma is present)
+REAL(r8), INTENT(inout) :: pt(2) !< Starting point (`pt(1)<0` to start from `psi_start`) [2]
+INTEGER(i4), INTENT(in) :: direction !< Direction of tracing (`1`: along \f$ B \f$, `-1`: against \f$ B \f$)
+INTEGER(i4), INTENT(in) :: maxsteps !< Maximum number of steps
+REAL(r8), INTENT(inout) :: points(:,:) !< Pseudo-time, R and Z at each point [3,maxsteps+2]
+INTEGER(i4), INTENT(out) :: npoints !< Number of points in trace
+INTEGER(i4), INTENT(out) :: status !< Status of trace (see above)
+TYPE(gs_b_interp), TARGET :: field
+TYPE(oft_lag_brinterp) :: psi_int
+CLASS(oft_bmesh), POINTER :: smesh
+INTEGER(i4) :: i,cell,nscan
+REAL(r8) :: f(3),gop(3,3),psi_tmp(1),x1,x2,psi_surf,pt_tmp(2),pt_last(2),psi_last,hchar
+REAL(r8), PARAMETER :: tol=1.d-8
+LOGICAL :: at_bound
+npoints=0
+gop=0.d0
+psi_int%u=>gseq%psi
+CALL psi_int%setup(gseq%device%fe_rep)
+x1=0.d0; x2=1.d0
+IF(gseq%plasma_bounds(1)>-1.d98)THEN
+  x1=gseq%plasma_bounds(1); x2=gseq%plasma_bounds(2)
+END IF
+!---Map the starting flux to a point on the outboard midplane
+IF(pt(1)<0.d0)THEN
+  IF((gseq%plasma_bounds(1)<=-1.d98).OR.(gseq%o_point(1)<=0.d0))THEN
+    status=-5
+    CALL psi_int%delete
+    RETURN
+  END IF
+  psi_surf=x1+(x2-x1)*psi_start
+  !---Bracket the first crossing moving outward within the plasma region (sampling at most once
+  !---per characteristic mesh length, with the last sample on the region boundary), then refine
+  smesh=>gseq%device%fe_rep%mesh
+  hchar=SQRT(SQRT(SUM(smesh%ca**2)/REAL(smesh%nc,8)))
+  nscan=MAX(1,FLOOR((gseq%device%rmax-gseq%o_point(1))/hchar))
+  status=-6
+  cell=0
+  pt_last=gseq%o_point
+  psi_last=x2
+  DO i=1,nscan
+    pt_tmp=[gseq%o_point(1)+(gseq%device%rmax-gseq%o_point(1))*i/REAL(nscan,8),gseq%o_point(2)]
+    CALL bmesh_findcell(smesh,cell,pt_tmp,f)
+    at_bound=(cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol)
+    IF(.NOT.at_bound)at_bound=(smesh%reg(cell)/=1)
+    IF(at_bound)THEN
+      pt_tmp=pt_last+tracing_region_bisect(smesh,pt_last,pt_tmp,1)*(pt_tmp-pt_last)
+      cell=0
+      CALL bmesh_findcell(smesh,cell,pt_tmp,f)
+      IF(cell==0)EXIT
+    END IF
+    CALL psi_int%interp(cell,f,gop,psi_tmp)
+    IF((psi_tmp(1)-psi_surf)*(psi_last-psi_surf)<=0.d0)THEN
+      pt=pt_last+(pt_tmp-pt_last)*(psi_last-psi_surf)/(psi_last-psi_tmp(1))
+      CALL gs_psi2r(gseq,psi_surf,pt,psi_int)
+      status=0
+      EXIT
+    END IF
+    IF(at_bound)EXIT
+    pt_last=pt_tmp
+    psi_last=psi_tmp(1)
+  END DO
+  IF(status/=0)THEN
+    CALL psi_int%delete
+    RETURN
+  END IF
+END IF
+!---Check the starting point
+cell=0
+CALL bmesh_findcell(gseq%device%fe_rep%mesh,cell,pt,f)
+IF((cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol))THEN
+  status=-3
+  CALL psi_int%delete
+  RETURN
+END IF
+CALL psi_int%interp(cell,f,gop,psi_tmp)
+CALL psi_int%delete
+psi_start=(psi_tmp(1)-x1)/(x2-x1)
+IF(gseq%device%fe_rep%mesh%reg(cell)/=1)THEN
+  status=-3
+  RETURN
+END IF
+!---Field lines inside the LCFS are closed
+IF((gseq%plasma_bounds(1)>-1.d98).AND.gs_test_bounds(gseq,pt).AND.(psi_tmp(1)>gseq%plasma_bounds(1)))THEN
+  status=-4
+  RETURN
+END IF
+!---Trace
+CALL set_tracer(gseq%device%trace_type)
+field%trace_layout=.TRUE.
+CALL field%setup(gseq)
+active_tracer%neq=2
+active_tracer%B=>field
+active_tracer%maxsteps=maxsteps
+active_tracer%tol=gs_trace_tol(gseq%device,1.d-8,1.d-10)
+CALL tracing_fs(gseq%device%fe_rep%mesh,pt,1,direction,points,npoints)
+status=active_tracer%status
+CALL active_tracer%delete
+CALL field%delete()
+END SUBROUTINE gs_trace_fl
+!------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
 subroutine gs_prof_interp_setup(self,gs)
@@ -5104,8 +5228,8 @@ class(gs_b_interp), intent(inout) :: self !< Interpolation object
 integer(4), intent(in) :: cell !< Cell for interpolation
 real(8), intent(in) :: f(:) !< Position in cell in logical coord [3]
 real(8), intent(in) :: gop(3,3) !< Logical gradient vectors at f [3,3]
-real(8), intent(out) :: val(:) !< Reconstructed field at f [3]
-real(8) :: psitmp(1),gpsitmp(3),pt(3)
+real(8), intent(out) :: val(:) !< Reconstructed field at f [3] (or [2], see `trace_layout`)
+real(8) :: psitmp(1),gpsitmp(3),pt(3),btmp(3)
 logical :: in_plasma
 pt=self%equil%device%fe_rep%mesh%log2phys(cell,f)
 in_plasma=.TRUE.
@@ -5118,18 +5242,23 @@ END IF
 CALL self%psi_eval%interp(cell,f,gop,psitmp)
 CALL self%psi_geval%interp(cell,f,gop,gpsitmp)
 ! Evaluate B-field
-val(1)=-self%equil%psiscale*gpsitmp(2)/(pt(1)+gs_epsilon)
-val(3)=self%equil%psiscale*gpsitmp(1)/(pt(1)+gs_epsilon)
+btmp(1)=-self%equil%psiscale*gpsitmp(2)/(pt(1)+gs_epsilon)
+btmp(3)=self%equil%psiscale*gpsitmp(1)/(pt(1)+gs_epsilon)
 IF(in_plasma.AND.(psitmp(1)>self%equil%plasma_bounds(1)))THEN
   IF(self%equil%mode==0)THEN
-    val(2)=self%equil%psiscale*(self%equil%ffp_scale*self%equil%I%f(psitmp(1))+self%equil%I%f_offset)/(pt(1)+gs_epsilon)
+    btmp(2)=self%equil%psiscale*(self%equil%ffp_scale*self%equil%I%f(psitmp(1))+self%equil%I%f_offset)/(pt(1)+gs_epsilon)
   ELSE
-    val(2)=self%equil%psiscale*SIGN(1.d0,self%equil%I%f_offset)*SQRT(self%equil%ffp_scale*self%equil%I%f(psitmp(1)) + self%equil%I%f_offset**2)/(pt(1)+gs_epsilon)
+    btmp(2)=self%equil%psiscale*SIGN(1.d0,self%equil%I%f_offset)*SQRT(self%equil%ffp_scale*self%equil%I%f(psitmp(1)) + self%equil%I%f_offset**2)/(pt(1)+gs_epsilon)
   END IF
 ELSE
-  val(2)=self%equil%psiscale*self%equil%I%f_offset/(pt(1)+gs_epsilon)
+  btmp(2)=self%equil%psiscale*self%equil%I%f_offset/(pt(1)+gs_epsilon)
 END IF
-IF(self%normalized)val(1:3)=val(1:3)/(magnitude(val(1:3))+1.d-10)
+IF(self%normalized)btmp(1:3)=btmp(1:3)/(magnitude(btmp(1:3))+1.d-10)
+IF(self%trace_layout)THEN
+  val(1:2)=[btmp(1),btmp(3)]
+ELSE
+  val(1:3)=btmp
+END IF
 end subroutine gs_b_interp_apply
 !------------------------------------------------------------------------------
 !> Needs Docs

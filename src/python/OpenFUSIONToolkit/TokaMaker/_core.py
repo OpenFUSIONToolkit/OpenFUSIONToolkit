@@ -1723,6 +1723,15 @@ class TokaMaker():
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.trace_surf(psi,nresample)
 
+    def trace_open_surf(self,psi=None,pt=None,direction='both',maxsteps=100000,full_output=False):
+        r'''! Trace a field line outside the LCFS until it leaves the plasma region (region 1)
+
+        See @ref TokaMaker.TokaMaker_equilibrium.trace_open_surf "trace_open_surf"
+        '''
+        if self._tMaker_equil is None:
+            raise ValueError("Equilibrium object is `None`")
+        return self._tMaker_equil.trace_open_surf(psi,pt,direction,maxsteps,full_output)
+
     def get_q(self,psi=None,psi_pad=0.02,npsi=50,compute_geo=False):
         r'''! Get q-profile at specified or uniformly spaced points
 
@@ -3658,6 +3667,79 @@ class TokaMaker_equilibrium():
             return pts
         else:
             return None
+
+    def trace_open_surf(self,psi=None,pt=None,direction='both',maxsteps=100000,full_output=False):
+        r'''! Trace a field line outside the LCFS until it leaves the plasma region (region 1)
+
+        The field line is integrated in physical coordinates from a starting point until it reaches the
+        boundary of the plasma region (eg. a limiter or divertor target), which is included as the last
+        point of the trace. Field lines inside the LCFS are closed and cannot be traced with this method
+        (see @ref trace_surf).
+
+        @param psi Starting flux surface \f$\hat{\psi}\f$ (outside the LCFS); the starting point is the
+        first location on the outboard midplane (\f$ Z = Z_{axis} \f$) moving outward from the O-point where
+        this value is reached
+        @param pt Starting point [R,Z] (used instead of `psi`)
+        @param direction Direction of tracing: 'forward' (along \f$ B \f$), 'backward' (against \f$ B \f$),
+        or 'both' (both directions joined at the starting point, ordered from the backward end to the forward end)
+        @param maxsteps Maximum number of tracer steps in each direction
+        @param full_output Also return a dictionary with the starting point ('psi': \f$\hat{\psi}\f$, 'pt': [R,Z])
+        @result Points on the field line [:,2] (None if the trace failed), dictionary (if `full_output`)
+        '''
+        if (psi is None) == (pt is None):
+            raise ValueError('Exactly one of "psi" or "pt" must be specified')
+        directions = {'forward': (1,), 'backward': (-1,), 'both': (-1, 1)}
+        if direction not in directions:
+            raise ValueError('Invalid "direction", must be one of "forward", "backward", or "both"')
+        maxsteps = int(maxsteps)
+        if maxsteps <= 0:
+            raise ValueError('"maxsteps" must be positive')
+        if psi is not None:
+            if self.psi_convention == 0:
+                psi = 1.0-psi
+            if psi >= 0.0:
+                raise ValueError('Requested flux surface is inside the LCFS')
+            psi_start = c_double(psi)
+            pt_start = numpy.array([-1.0, 0.0], dtype=numpy.float64)
+        else:
+            psi_start = c_double(0.0)
+            pt_start = numpy.array(pt, dtype=numpy.float64)
+            if pt_start.shape != (2,):
+                raise ValueError('"pt" must be a two element array [R,Z]')
+        status_messages = {
+            -1: 'maximum number of steps reached',
+            -2: 'trace left the mesh or stalled away from the plasma region boundary',
+            -3: 'starting point is not in the plasma region',
+            -4: 'starting point is inside the LCFS'
+        }
+        error_string = self._oft_env.get_c_errorbuff()
+        traces = {}
+        for dir_val in directions[direction]:
+            # The first trace maps "psi" to a starting point, which later traces reuse
+            points = numpy.zeros((maxsteps+2,3), dtype=numpy.float64)
+            npoints = c_int()
+            status = c_int()
+            tokamaker_trace_fl(self._equil_ptr,ctypes.byref(psi_start),pt_start,c_int(dir_val),c_int(maxsteps),points,
+                               ctypes.byref(npoints),ctypes.byref(status),error_string)
+            if error_string.value != b'':
+                raise ValueError(error_string.value.decode())
+            if status.value != 1:
+                dir_name = 'forward' if dir_val > 0 else 'backward'
+                reason = status_messages.get(status.value, 'unknown error ({0})'.format(status.value))
+                warn('Field line trace ({0}) failed: {1}'.format(dir_name, reason))
+                return None
+            traces[dir_val] = points[:npoints.value,1:]
+        if direction == 'both':
+            pts = numpy.vstack((traces[-1][:0:-1,:], traces[1]))
+        else:
+            pts = numpy.ascontiguousarray(traces[directions[direction][0]])
+        if full_output:
+            psi_out = psi_start.value
+            if self.psi_convention == 0:
+                psi_out = 1.0-psi_out
+            info = {'psi': psi_out, 'pt': pt_start.copy()}
+            return pts, info
+        return pts
 
     def get_xpoints(self):
         '''! Get X-points

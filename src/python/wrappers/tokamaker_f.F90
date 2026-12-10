@@ -31,7 +31,7 @@ USE oft_blag_operators, ONLY: oft_lag_brinterp, oft_lag_bginterp, oft_blag_proje
 USE mhd_utils, ONLY: mu0
 USE axi_green, ONLY: green
 USE oft_gs, ONLY: gs_factory, gs_equil, gs_save_fields, gs_setup_walls, build_dels, flux_func, &
-  gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_b_interp, gs_j_interp, gs_prof_interp, &
+  gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_trace_fl, gs_b_interp, gs_j_interp, gs_prof_interp, &
   gs_plasma_mutual, gs_source, gs_err_reason, gs_coil_source, gs_coil_source_distributed, gs_vacuum_solve, &
   gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds
 USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_profile_load, gs_profile_save, &
@@ -1604,6 +1604,40 @@ ELSE
   points = C_NULL_PTR
 END IF
 END SUBROUTINE tokamaker_trace_surf
+!---------------------------------------------------------------------------------
+!> Trace a field line in physical coordinates from a point, or a flux surface on the outboard
+!! midplane, until it leaves the plasma region
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_trace_fl(tMaker_equil_ptr,psi_start,pt,direction,maxsteps,points,npoints,status,error_str) BIND(C,NAME="tokamaker_trace_fl")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
+REAL(c_double), INTENT(inout) :: psi_start !< Normalized flux of the starting point (eg. 0 for LCFS, <0 outside the LCFS)
+REAL(c_double), INTENT(inout) :: pt(2) !< Starting point (`pt(1)<0` to start from `psi_start` on the outboard midplane) [2]
+INTEGER(c_int), VALUE, INTENT(in) :: direction !< Direction of tracing (`1`: along B, `-1`: against B)
+INTEGER(c_int), VALUE, INTENT(in) :: maxsteps !< Maximum number of steps
+REAL(c_double), INTENT(inout) :: points(3,maxsteps+2) !< Pseudo-time, R and Z at each point [3,maxsteps+2]
+INTEGER(c_int), INTENT(out) :: npoints !< Number of points in trace
+INTEGER(c_int), INTENT(out) :: status !< Status of trace (see @ref oft_gs::gs_trace_fl "gs_trace_fl")
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+TYPE(gs_equil), POINTER :: tMaker_equil_obj
+npoints=0
+status=0
+IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(ABS(direction)/=1)THEN
+  CALL copy_string('Invalid "direction", must be 1 or -1',error_str)
+  RETURN
+END IF
+IF(maxsteps<=0)THEN
+  CALL copy_string('Invalid "maxsteps", must be positive',error_str)
+  RETURN
+END IF
+CALL gs_trace_fl(tMaker_equil_obj,psi_start,pt,direction,maxsteps,points,npoints,status)
+SELECT CASE(status)
+  CASE(-5)
+    CALL copy_string('No plasma present, normalized flux is undefined (specify "pt" instead)',error_str)
+  CASE(-6)
+    CALL copy_string('Flux surface not found on the outboard midplane within the plasma region',error_str)
+END SELECT
+END SUBROUTINE tokamaker_trace_fl
 !---------------------------------------------------------------------------------
 !> Compute q profile and related quantities
 !---------------------------------------------------------------------------------

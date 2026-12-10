@@ -43,6 +43,10 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
         except ValueError:
             mp_q.put(None)
             return
+        if test_type == 'trace_open':
+            mp_q.put([trace_open_checks(mygs)])
+            oftpy_dump_cov()
+            return
         if test_type.startswith('stab'):
             if test_type == 'stab_dep':
                 eig_vals, eig_modes = mygs.eig_td(-1.E2,10,False)
@@ -98,6 +102,67 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
     eq_info['ifile_psi_err_axis'] = ifile_errors(mygs,'tokamaker_axis.ifile')['ifile_psi_err']
     mp_q.put([eq_info])
     oftpy_dump_cov()
+
+
+def region_boundary_distance(mygs,pt):
+    # Distance from a point to the nearest edge of the plasma region (region 1) boundary
+    edges = {}
+    for cell in range(mygs.lc.shape[0]):
+        for i in range(3):
+            edge = tuple(sorted((mygs.lc[cell,i],mygs.lc[cell,(i+1)%3])))
+            edges.setdefault(edge,[]).append(mygs.reg[cell] == 1)
+    dmin = 1.E99
+    for edge, in_plasma in edges.items():
+        if sum(in_plasma) != 1:
+            continue
+        a = mygs.r[edge[0],:2]
+        b = mygs.r[edge[1],:2]
+        frac = np.clip(np.dot(pt-a,b-a)/np.dot(b-a,b-a),0.0,1.0)
+        dmin = min(dmin,np.linalg.norm(pt-(a+frac*(b-a))))
+    return dmin
+
+
+def trace_open_checks(mygs):
+    # Open field lines outside the LCFS traced to the boundary of the plasma region (see test_ITER_trace_open)
+    import warnings
+    results = {}
+    psi_eval = mygs.get_field_eval('PSI')
+    psi_lcfs, psi_axis = mygs.psi_bounds
+    psi_target = psi_axis + 1.03*(psi_lcfs-psi_axis)
+    pts_f, info_f = mygs.trace_open_surf(psi=1.03,direction='forward',full_output=True)
+    pts_b = mygs.trace_open_surf(psi=1.03,direction='backward')
+    pts = mygs.trace_open_surf(psi=1.03,direction='both')
+    # Start on the outboard midplane on the requested surface, with the flux constant along the field line
+    results['start_err'] = [abs(pts_f[0,1]-mygs.o_point[1]), abs(psi_eval.eval(pts_f[0])[0]-psi_target)/abs(psi_axis-psi_lcfs),
+                            np.linalg.norm(info_f['pt']-pts_f[0]), abs(info_f['psi']-1.03)]
+    results['outboard'] = bool(pts_f[0,0] > mygs.o_point[0])
+    results['psi_spread'] = max(abs(psi_eval.eval(pt)[0]-psi_target) for pt in pts)/abs(psi_axis-psi_lcfs)
+    # Both ends lie on the boundary of the plasma region
+    results['end_dist'] = [region_boundary_distance(mygs,pts[0]), region_boundary_distance(mygs,pts[-1])]
+    # "both" joins the backward and forward traces at the starting point
+    results['both_consistent'] = bool(np.array_equal(pts,np.vstack((pts_b[:0:-1],pts_f))))
+    # Starting from the same point given as [R,Z] traces the same field line and returns its flux
+    pts_pt, info_pt = mygs.trace_open_surf(pt=pts_f[0],direction='forward',full_output=True)
+    results['pt_consistent'] = bool(np.array_equal(pts_pt,pts_f) and np.array_equal(info_pt['pt'],pts_f[0])
+                                    and abs(info_pt['psi']-1.03) < 1.E-8)
+    results['ends'] = [pts[0,0], pts[0,1], pts[-1,0], pts[-1,1]]
+    # Poloidal arc length of the backward and forward traces
+    results['l_pol'] = [-np.sum(np.linalg.norm(np.diff(pts_b,axis=0),axis=1)),
+                        np.sum(np.linalg.norm(np.diff(pts_f,axis=0),axis=1))]
+    # Invalid starting locations
+    errors = []
+    with warnings.catch_warnings(record=True) as warn_list:
+        warnings.simplefilter('always')
+        errors.append(mygs.trace_open_surf(pt=mygs.o_point+[0.5,0.0]) is None) # Inside the LCFS
+        errors.append(mygs.trace_open_surf(pt=[1.0,0.0]) is None) # Outside the plasma region
+    errors.append(len(warn_list) == 2)
+    try:
+        mygs.trace_open_surf(psi=0.9)
+        errors.append(False)
+    except ValueError:
+        errors.append(True)
+    results['errors'] = all(errors)
+    return results
 
 
 def ITER_eq_dict_helicity(helicity):
@@ -195,6 +260,32 @@ def test_ITER_eq_io(order,helicity):
     eq_dict['nl_its'] = 1
     results = mp_run(run_ITER_case,(1.0,(order,),'io',helicity))
     assert validate_dict(results,eq_dict)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3))
+def test_ITER_trace_open(order):
+    '''Open field lines outside the LCFS of the ITER equilibrium (psi_N = 1.03 on the outboard midplane), traced
+    in each direction to the boundary of the plasma region: the flux is constant along the trace, the ends lie on
+    the region boundary, and the end points and poloidal lengths match reference values'''
+    exp_dict = [
+        {
+            'ends': [4.401986490, -3.422618715, 5.748305379, -3.456074631],
+            'l_pol': [-13.4936626, 4.8878696]
+        },
+        {
+            'ends': [4.401897566, -3.422822128, 5.748516839, -3.455888532],
+            'l_pol': [-13.4938793, 4.8875454]
+        }
+    ][order-2]
+    results = mp_run(run_ITER_case,(1.0,(order,),'trace_open',1.0))
+    assert validate_dict(results,exp_dict,{key: 1.E-4 for key in exp_dict})
+    result = results[0]
+    assert result['outboard'] and result['both_consistent'] and result['pt_consistent']
+    assert result['errors']
+    assert max(result['start_err']) < 1.E-8
+    assert result['psi_spread'] < 1.E-6
+    assert max(result['end_dist']) < 1.E-8
 
 
 def test_ITER_concurrent():
