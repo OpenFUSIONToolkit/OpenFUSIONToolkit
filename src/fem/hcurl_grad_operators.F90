@@ -2103,16 +2103,22 @@ DEALLOCATE(ml_int,levels,df,nu)
 DEBUG_STACK_POP
 END SUBROUTINE hcurl_grad_getmop_pre
 !------------------------------------------------------------------------------
-!> Evaluate the jump error in a field over internal faces
+!> Evaluate the jump error in the normal component of a field over internal faces
+!!
+!! The error is \f$ \sqrt{ \sum_f \int_f [B \cdot n]^2 dA / \sum_f \int_f
+!! \overline{|B|^2} dA } \f$, where \f$ [B \cdot n] \f$ is the sum of the outward normal
+!! components from the two cells sharing each face and \f$ \overline{|B|^2} \f$ is the
+!! average of the squared field from the two cells.
 !!
 !! Supports both tetrahedral and hexahedral meshes. Quadrature points on each
-!! face are defined using the face's global vertex ordering and mapped into the
-!! logical coordinates of each neighboring cell by matching face corners. The
-!! face normal and surface area element are computed from the volume Jacobian of
-!! the first cell, so curved (high-order) cells are handled consistently.
-!!
-!! @note Currently faces on domain boundaries are skipped, this is due to the
-!! fact that evaluting the error would require communication that may be costly.
+!! face are defined using a canonical ordering of the face vertices (by global
+!! index) and mapped into the logical coordinates of each neighboring cell by
+!! matching face corners. The face normal and surface area element are computed
+!! from the volume Jacobian of each cell, so curved (high-order) cells are handled
+!! consistently. Faces shared between processors (and periodic faces) are included
+!! by summing the contributions from each side with the face seam (`mesh%fstitch`),
+!! after which the owning processor adds the face to the error, so the result is
+!! independent of the domain decomposition.
 !!
 !! @return Jump error metric
 !------------------------------------------------------------------------------
@@ -2121,11 +2127,9 @@ CLASS(oft_fem_comp_type), INTENT(inout) :: hcurl_grad_fe
 CLASS(oft_vector), INTENT(inout) :: u !< H(Curl) + Grad(H^1) vector field to evaluate
 INTEGER(i4), INTENT(in) :: quad_order !< Desired quadrature order for integration
 REAL(r8) :: error,reg_jump,reg_energy,area_fac
-REAL(r8) :: gop(3,4),vol,val(3),f(4),norm(3),s,t,wcorner(4)
-REAL(r8), ALLOCATABLE :: Bn(:,:),dA(:),fcorner(:,:,:),norms(:,:),rop_curl(:,:),rop_grad(:,:)
+REAL(r8), ALLOCATABLE :: side(:,:,:),seam(:,:,:),tmp(:),rop_curl(:,:),rop_grad(:,:)
 REAL(r8), POINTER :: curl_vals(:),grad_vals(:)
-INTEGER(i4) :: i,j,k,l,m,jc,fnp,nlog,inorm
-INTEGER(i4) :: cell(2)
+INTEGER(i4) :: i,j,k,m,fnp,nlog
 INTEGER(i4), ALLOCATABLE :: j_hcurl(:),j_hgrad(:)
 TYPE(oft_quad_type) :: quad
 CLASS(oft_bmesh), POINTER :: mesh_tmp
@@ -2159,89 +2163,148 @@ DEALLOCATE(mesh_tmp)
 NULLIFY(curl_vals,grad_vals)
 CALL u%get_local(curl_vals,1)
 CALL u%get_local(grad_vals,2)
-!---Evalute integral
-reg_jump=0.d0; reg_energy=0.d0
-ALLOCATE(Bn(2,quad%np),dA(quad%np),norms(3,quad%np))
-ALLOCATE(fcorner(4,fnp,2))
+ALLOCATE(side(3,quad%np,2))
 ALLOCATE(j_hcurl(curl_rep%nce),j_hgrad(grad_rep%nce))
 ALLOCATE(rop_curl(3,curl_rep%nce),rop_grad(3,grad_rep%nce))
+reg_jump=0.d0; reg_energy=0.d0
+!---Internal faces
 DO i=1,mesh%nf
   IF(mesh%lfc(2,i)==0)CYCLE
-  !---Get border cells
-  cell=mesh%lfc(:,i)
-  !---Get logical coordinates of face corners (in global face ordering) in each cell
-  fcorner=0.d0
   DO j=1,2
-    DO k=1,fnp
-      DO l=1,mesh%cell_np
-        IF(mesh%lc(l,cell(j))==mesh%lf(k,i))EXIT
-      END DO
-      IF(l>mesh%cell_np)CALL oft_abort("Face vertex not found in cell","hcurl_grad_jump_error",__FILE__)
-      CALL mesh%vlog(l,fcorner(1:nlog,k,j))
-    END DO
+    CALL face_side(i,mesh%lfc(j,i),side(:,:,j))
   END DO
-  !---Logical coordinate that is constant on the face (normal direction) in first cell
-  inorm=0
-  DO l=1,nlog
-    IF(ALL(ABS(fcorner(l,2:fnp,1)-fcorner(l,1,1))<1.d-8))THEN
-      inorm=l
-      EXIT
-    END IF
-  END DO
-  IF(inorm==0)CALL oft_abort("Could not identify face normal","hcurl_grad_jump_error",__FILE__)
-  DO j=1,2
-    !---Get curl and grad DOFs
-    CALL curl_rep%ncdofs(cell(j),j_hcurl)
-    CALL grad_rep%ncdofs(cell(j),j_hgrad)
-    DO m=1,quad%np ! Loop over quadrature points
-      !---Map face quadrature point to cell logical coordinates
-      IF(fnp==3)THEN
-        wcorner(1:3)=quad%pts(1:3,m)
-      ELSE
-        s=quad%pts(1,m); t=quad%pts(2,m)
-        wcorner=(/(1.d0-s)*(1.d0-t), s*(1.d0-t), s*t, (1.d0-s)*t/)
-      END IF
-      f=0.d0
-      DO k=1,fnp
-        f(1:nlog)=f(1:nlog)+wcorner(k)*fcorner(1:nlog,k,j)
-      END DO
-      CALL mesh%jacobian(cell(j),f,gop,vol)
-      !---Compute face normal and area element from first cell
-      IF(j==1)THEN
-        norm=gop(:,inorm)
-        dA(m)=area_fac*ABS(vol)*SQRT(SUM(norm**2))*quad%wts(m)
-        norms(:,m)=norm/SQRT(SUM(norm**2))
-      END IF
-      !---Reconstruct field
-      val=0.d0
-      CALL oft_hcurl_eval_all(curl_rep,cell(j),f,rop_curl,gop)
-      CALL oft_h1_geval_all(grad_rep,cell(j),f,rop_grad,gop)
-      DO jc=1,curl_rep%nce
-        val=val+curl_vals(j_hcurl(jc))*rop_curl(:,jc)
-      END DO
-      DO jc=1,grad_rep%nce
-        val=val+grad_vals(j_hgrad(jc))*rop_grad(:,jc)
-      END DO
-      !---Normal component (opposite sign on second cell gives the jump)
-      IF(j==1)THEN
-        Bn(j,m)=DOT_PRODUCT(val,norms(:,m))
-      ELSE
-        Bn(j,m)=-DOT_PRODUCT(val,norms(:,m))
-        reg_jump = reg_jump + (SUM(Bn(:,m))**2)*dA(m)
-        reg_energy = reg_energy + SUM(val**2)*dA(m)
-      END IF
-    END DO
+  DO m=1,quad%np
+    reg_jump = reg_jump + ((side(1,m,1)+side(1,m,2))**2)*(side(3,m,1)+side(3,m,2))/2.d0
+    reg_energy = reg_energy + (side(2,m,1)+side(2,m,2))/2.d0
   END DO
 END DO
-DEALLOCATE(Bn,dA,norms,fcorner,j_hcurl,j_hgrad)
+!---Faces on processor (and periodic) boundaries
+IF(.NOT.(mesh%fullmesh.AND.mesh%periodic%nper==0))THEN
+  ALLOCATE(seam(3,quad%np,mesh%nbf),tmp(mesh%nf))
+  seam=0.d0
+  DO k=1,mesh%nbf
+    i=mesh%lbf(k)
+    IF(mesh%global%gbf(i))CYCLE
+    CALL face_side(i,mesh%lfc(1,i),seam(:,:,k))
+  END DO
+  !---Sum contributions from each side of shared faces
+  DO m=1,quad%np
+    DO j=1,3
+      tmp=0.d0
+      tmp(mesh%lbf)=seam(j,m,:)
+      CALL oft_global_stitch(mesh%fstitch,tmp,1)
+      seam(j,m,:)=tmp(mesh%lbf)
+    END DO
+  END DO
+  !---Add owned faces
+  DO k=1,mesh%nbf
+    IF(mesh%global%gbf(mesh%lbf(k)).OR.(.NOT.mesh%fstitch%leo(k)))CYCLE
+    DO m=1,quad%np
+      reg_jump = reg_jump + (seam(1,m,k)**2)*seam(3,m,k)/2.d0
+      reg_energy = reg_energy + seam(2,m,k)/2.d0
+    END DO
+  END DO
+  DEALLOCATE(seam,tmp)
+END IF
+DEALLOCATE(side,j_hcurl,j_hgrad)
 DEALLOCATE(rop_curl,rop_grad)
 DEALLOCATE(curl_vals,grad_vals)
 !---Reduction over processors
 reg_jump=oft_mpi_sum(reg_jump)
 reg_energy=oft_mpi_sum(reg_energy)
-error=SQRT(reg_jump/reg_energy)
+error=0.d0
+IF(reg_energy>0.d0)error=SQRT(reg_jump/reg_energy) ! No internal faces (or zero field)
 !---Delete quadrature object
 CALL quad%delete
 DEBUG_STACK_POP
+CONTAINS
+!------------------------------------------------------------------------------
+!> Evaluate the outward normal component of the field (1), the squared field times
+!! the area element (2), and the area element (3) at each quadrature point on one
+!! side of a face
+!------------------------------------------------------------------------------
+SUBROUTINE face_side(face,cell,vals)
+INTEGER(i4), INTENT(in) :: face !< Face index
+INTEGER(i4), INTENT(in) :: cell !< Cell on the side of the face to evaluate
+REAL(r8), INTENT(out) :: vals(:,:) !< Values at each quadrature point [3,np]
+INTEGER(i4) :: ii,jj,kk,inorm,forder(4)
+INTEGER(8) :: gid(4)
+REAL(r8) :: gop(3,4),vol,val(3),f(4),norm(3),nmag,s,t,wcorner(4),fcorner(4,4)
+!---Canonical ordering of face vertices (by global index)
+DO kk=1,fnp
+  gid(kk)=mesh%global%lp(mesh%lf(kk,face))
+  forder(kk)=kk
+END DO
+IF(fnp==3)THEN
+  DO ii=2,3
+    kk=forder(ii)
+    DO jj=ii-1,1,-1
+      IF(gid(forder(jj))<=gid(kk))EXIT
+      forder(jj+1)=forder(jj)
+    END DO
+    forder(jj+1)=kk
+  END DO
+ELSE
+  ! Start at lowest index and proceed towards the lower indexed neighbor
+  kk=MINLOC(gid(1:4),DIM=1)
+  IF(gid(MOD(kk,4)+1)<gid(MOD(kk+2,4)+1))THEN
+    forder=(/kk,MOD(kk,4)+1,MOD(kk+1,4)+1,MOD(kk+2,4)+1/)
+  ELSE
+    forder=(/kk,MOD(kk+2,4)+1,MOD(kk+1,4)+1,MOD(kk,4)+1/)
+  END IF
+END IF
+!---Logical coordinates of face corners in cell
+fcorner=0.d0
+DO kk=1,fnp
+  DO ii=1,mesh%cell_np
+    IF(mesh%lc(ii,cell)==mesh%lf(forder(kk),face))EXIT
+  END DO
+  IF(ii>mesh%cell_np)CALL oft_abort("Face vertex not found in cell","hcurl_grad_jump_error",__FILE__)
+  CALL mesh%vlog(ii,fcorner(1:nlog,kk))
+END DO
+!---Logical coordinate that is constant on the face (normal direction)
+inorm=0
+DO ii=1,nlog
+  IF(ALL(ABS(fcorner(ii,2:fnp)-fcorner(ii,1))<1.d-8))THEN
+    inorm=ii
+    EXIT
+  END IF
+END DO
+IF(inorm==0)CALL oft_abort("Could not identify face normal","hcurl_grad_jump_error",__FILE__)
+!---Get curl and grad DOFs
+CALL curl_rep%ncdofs(cell,j_hcurl)
+CALL grad_rep%ncdofs(cell,j_hgrad)
+DO ii=1,quad%np ! Loop over quadrature points
+  !---Map face quadrature point to cell logical coordinates
+  IF(fnp==3)THEN
+    wcorner(1:3)=quad%pts(1:3,ii)
+  ELSE
+    s=quad%pts(1,ii); t=quad%pts(2,ii)
+    wcorner=(/(1.d0-s)*(1.d0-t), s*(1.d0-t), s*t, (1.d0-s)*t/)
+  END IF
+  f=0.d0
+  DO kk=1,fnp
+    f(1:nlog)=f(1:nlog)+wcorner(kk)*fcorner(1:nlog,kk)
+  END DO
+  CALL mesh%jacobian(cell,f,gop,vol)
+  !---Outward normal (the logical coordinate increases into the cell from a face where it is 0)
+  nmag=SQRT(SUM(gop(:,inorm)**2))
+  norm=gop(:,inorm)/nmag
+  IF(fcorner(inorm,1)<0.5d0)norm=-norm
+  vals(3,ii)=area_fac*ABS(vol)*nmag*quad%wts(ii)
+  !---Reconstruct field
+  val=0.d0
+  CALL oft_hcurl_eval_all(curl_rep,cell,f,rop_curl,gop)
+  CALL oft_h1_geval_all(grad_rep,cell,f,rop_grad,gop)
+  DO jj=1,curl_rep%nce
+    val=val+curl_vals(j_hcurl(jj))*rop_curl(:,jj)
+  END DO
+  DO jj=1,grad_rep%nce
+    val=val+grad_vals(j_hgrad(jj))*rop_grad(:,jj)
+  END DO
+  vals(1,ii)=DOT_PRODUCT(val,norm)
+  vals(2,ii)=SUM(val**2)*vals(3,ii)
+END DO
+END SUBROUTINE face_side
 END FUNCTION hcurl_grad_jump_error
 end module oft_hcurl_grad_operators
