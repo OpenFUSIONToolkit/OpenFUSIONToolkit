@@ -696,6 +696,8 @@ class reconstruction():
             ax[2].errorbar(j,error_mat[i,2], yerr=saddle.err, color='r', capsize=2)
             ax[2].plot(j,error_mat[i,1], 'bx')
             i += 1
+        if len(self._saddles) == 0:
+                    ax[2].remove()
         ax[3].set_title('Pressure Constraints')
         ax[3].set_xlabel('Constraint Index')
         ax[3].set_ylabel('Signal [Pa]')
@@ -703,6 +705,8 @@ class reconstruction():
             ax[3].errorbar(j,error_mat[i,2], yerr=press_con.err, color='r', capsize=2)
             ax[3].plot(j,error_mat[i,1], 'bx')
             i += 1
+        if len(self._pressure_cons) == 0:
+            ax[3].remove()
         # Plot coil signals
         if (coil_ax is not None) and (len(self._coil_current_cons) > 0):
             ind_to_name = {self._tMaker_obj.coil_sets[coil_set]['id']: coil_set for coil_set in self._tMaker_obj.coil_sets}
@@ -918,7 +922,8 @@ class reconstruction():
         @param ftol Stopping condition: termination occurs when both the actual and predicted relative reductions in the sum of squares are at most `ftol`
         @param xtol Stopping condition: termination occurs when the relative error between two consecutive iterates is at most `xtol`
         @param gtol Stopping condition: termination occurs when the cosine of the angle between fvec and any column of the jacobian is at most `gtol` in absolute value
-        @result Error flag
+        @result Error flag (0: success; -1: `fitR0` and `fit_Pscale` requested together; -2: initial equilibrium solve failed;
+        -3: no free parameters, or fewer constraints than free parameters; -4: invalid inputs to fitting routine)
         '''
         # Check for possibly conflicting constraints
         if self._tMaker_obj._tMaker_equil.Isoflux_constraints is not None:

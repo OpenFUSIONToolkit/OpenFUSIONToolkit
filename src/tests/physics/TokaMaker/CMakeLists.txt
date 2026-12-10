@@ -29,3 +29,8 @@ configure_file( eqdsk_gfile_expected.json ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( eqdsk_gfile_tol.json ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( eqdsk_pfile_expected.json ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( isoflux_xpts_expected.json ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+
+configure_file( test_TokaMaker_sol.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_strike_pt.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( ${CMAKE_SOURCE_DIR}/examples/TokaMaker/DIIID/DIIID_mesh.h5 ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( ${CMAKE_SOURCE_DIR}/examples/TokaMaker/DIIID/g192185.02440 ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
