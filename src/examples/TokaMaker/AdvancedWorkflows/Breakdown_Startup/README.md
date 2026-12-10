@@ -1,6 +1,6 @@
 # Breakdown and Start-up
 
-This folder contains a breakdown and start-up model built on TokaMaker. The model covers the passive structure as eddy-current segments, an exact circuit model, the breakdown criteria (Lloyd criterion, field-line tracing and the Townsend avalanche) and an early plasma channel. The folder uses the model in two ways, each with its own notebook:
+This folder contains a breakdown and start-up model built on TokaMaker. The model covers the passive structure as its $L/R$ eigenmodes (TokaMaker's `WallModeCircuit`), an exact circuit model, the breakdown criteria (Lloyd criterion, field-line tracing and the Townsend avalanche) and an early plasma channel. The folder uses the model in two ways, each with its own notebook:
 
 | category | notebook | what it does |
 |---|---|---|
@@ -13,8 +13,7 @@ Both notebooks use the same machine model, circuit model, breakdown checks and f
 
 ### Shared Python Modules
 - **startup_model.py**
-  - Segmentation of the passive structure into segments that TokaMaker treats as coils.
-  - The machine model: inductances, unit flux responses and coil limits from TokaMaker. Coil sets made of several elements, such as the DIII-D E coil, are supported.
+  - The machine model: inductances, unit flux responses and coil limits from TokaMaker, with the passive structure represented by its slowest $L/R$ eigenmodes (`WallModeCircuit` in `OpenFUSIONToolkit.TokaMaker.util`). Coil sets made of several elements, such as the DIII-D E coil, are supported.
   - The circuit model with exact time stepping, and `feed_forward`, which drives the structure with given coil currents (used for validation).
   - The early plasma channel.
   - Field-line tracing and the Townsend criterion.
@@ -26,7 +25,7 @@ Both notebooks use the same machine model, circuit model, breakdown checks and f
   - Figures: machine, traces, breakdown maps, snapshots, the whole pulse and the start-up animation.
   - `STYLE` and `COLORS`, the shared figure style.
 - **startup_plasma.py**
-  A simplified 0D plasma initiation (burn-through) model after the published equations of the DYON model (Kim, PhD thesis 2013; Kim et al., Nucl. Fusion 60 (2020) 126049, 62 (2022) 126012, 66 (2026) 036043). The notebooks do not use it yet.
+  A simplified 0D plasma initiation (burn-through) model after published equations (Kim, PhD thesis 2013; Kim et al., Nucl. Fusion 60 (2020) 126049, 62 (2022) 126012, 66 (2026) 036043). The notebooks do not use it yet.
   - `AtomicSpecies`: ADAS ionization, recombination, charge-exchange and radiation rates per charge state.
   - `PlasmaModel`: energy and particle balance of electrons, ions and every impurity charge state, with neutral screening, transport, the plasma resistance and inductance.
   - `PlasmaCircuit`: the plasma current and the passive-structure currents driven by given coil currents.
@@ -38,7 +37,7 @@ Both notebooks use the same machine model, circuit model, breakdown checks and f
 ### optimization/
 - **ARC_breakdown_startup_ex.ipynb**
   Walks through the design step by step, explaining the code and the physics as it goes:
-  1. Machine model: the vacuum vessel and blanket are cut into segments, which TokaMaker treats as coils, so it computes every inductance and field map.
+  1. Machine model: the eddy currents in the vacuum vessel and blanket are expanded in their $L/R$ eigenmodes, computed by TokaMaker with every inductance and field map.
   2. Circuit model, integrated exactly between time steps.
   3. The start-up scenario: the breakdown criteria (toroidal electric field and the Lloyd field-line criterion); the early plasma channel, with its force balance and a limit on the stray field during burn-through; and the hardware limits (coil currents, supply voltages and slew rate).
   4. Stage 1, solved as one convex optimization problem: premagnetisation, breakdown and the current rise to 100 kA, maximising the flux at the plasma boundary at the hand-off.
@@ -85,5 +84,5 @@ These files support workflows for:
    - common scientific packages (`numpy`, `scipy`, `matplotlib`, `h5py`, etc.).
 2. For the optimization notebook, install the conic solver Clarabel: `pip install clarabel` (or `pip install -r requirements_Breakdown_Startup.txt`).
 3. Open a notebook in **JupyterLab** or **VS Code** and run it from its own folder, so that it can import the shared modules from `..`.
-   - `optimization/ARC_breakdown_startup_ex.ipynb` takes about 12 minutes on a laptop.
+   - `optimization/ARC_breakdown_startup_ex.ipynb` takes about 11 minutes on a laptop.
    - `validation/DIIID_breakdown_validation_ex.ipynb` takes about 30 seconds.
