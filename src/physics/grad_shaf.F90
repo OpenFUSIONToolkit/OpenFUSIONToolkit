@@ -3678,16 +3678,38 @@ INTEGER(i4), INTENT(out) :: npts !< Number of points (0 if the cell has no plasm
 REAL(r8), INTENT(inout) :: pts(:,:) !< Points in logical coordinates [3,:] (size from @ref gs_cut_cell_maxpts)
 REAL(r8), INTENT(inout) :: wts(:) !< Weights, as fractions of the cell (may be negative in cells cut by a half-plane)
 LOGICAL, INTENT(out) :: whole !< Whole cell is plasma: use the cell's standard rule
-INTEGER(i4) :: i,k,nplanes
-REAL(r8) :: dv(3),hv(3,max_xpoints+1),htmp(3)
+INTEGER(i4) :: nplanes,status
+REAL(r8) :: dv(3),hv(3,max_xpoints+1)
+npts=0
+CALL gs_plasma_cell_planes(self,cell,psi_verts,dv,nplanes,hv,status)
+whole=(status==1)
+IF(status/=0)RETURN
+CALL gs_cut_cell_rule(self%device%fe_rep%quad%np,self%device%fe_rep%quad%pts,self%device%fe_rep%quad%wts, &
+  dv,nplanes,hv,npts,pts,wts)
+END SUBROUTINE gs_plasma_cell_rule
+!------------------------------------------------------------------------------
+!> Functions bounding the plasma part of a plasma-region cell (see @ref gs_plasma_cell_rule)
+!!
+!! Returns the vertex values of \f$ \psi - \psi_{LCFS} \f$ and of the X-point half-plane functions that cross the
+!! cell, and whether the cell has no plasma (`status` = -1), is cut (0) or is wholly plasma (1).
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_cell_planes(self,cell,psi_verts,dv,nplanes,hv,status)
+CLASS(gs_equil), INTENT(in) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: cell !< Cell index (plasma region)
+REAL(r8), INTENT(in) :: psi_verts(3) !< \f$ \psi \f$ at the cell's vertices
+REAL(r8), INTENT(out) :: dv(3) !< \f$ \psi - \psi_{LCFS} \f$ at the cell's vertices
+INTEGER(i4), INTENT(out) :: nplanes !< Number of half-planes crossing the cell
+REAL(r8), INTENT(out) :: hv(3,max_xpoints+1) !< Half-plane function values at the cell's vertices [3,nplanes]
+INTEGER(i4), INTENT(out) :: status !< -1: no plasma, 0: cut cell, 1: whole cell is plasma
+INTEGER(i4) :: i,k
+REAL(r8) :: htmp(3)
 CLASS(oft_bmesh), POINTER :: smesh
 smesh=>self%device%fe_rep%mesh
-npts=0
-whole=.FALSE.
+status=-1
+nplanes=0
 dv=psi_verts-self%plasma_bounds(1)
 IF(ALL(dv<=0.d0))RETURN
 !---X-point half-planes crossing the cell
-nplanes=0
 DO i=1,self%nx_points
   DO k=1,3
     htmp(k)=DOT_PRODUCT(smesh%r(1:2,smesh%lc(k,cell))-self%x_points(:,i),self%x_vecs(:,i))
@@ -3708,13 +3730,78 @@ IF((self%nx_points>0).AND.ANY(self%x_cut/=0.d0))THEN
     hv(:,nplanes)=htmp
   END IF
 END IF
-IF(ALL(dv>0.d0).AND.(nplanes==0))THEN
-  whole=.TRUE.
-  RETURN
-END IF
-CALL gs_cut_cell_rule(self%device%fe_rep%quad%np,self%device%fe_rep%quad%pts,self%device%fe_rep%quad%wts, &
-  dv,nplanes,hv,npts,pts,wts)
-END SUBROUTINE gs_plasma_cell_rule
+status=0
+IF(ALL(dv>0.d0).AND.(nplanes==0))status=1
+END SUBROUTINE gs_plasma_cell_planes
+!------------------------------------------------------------------------------
+!> Quadrature rule on the LCFS inside a plasma-region cell, for the variation of the cut-cell integrals
+!!
+!! The LCFS of the cut-cell quadrature (@ref gs_plasma_cell_rule) is, in each cell it crosses, the segment where
+!! the linear interpolant \f$ L \f$ of \f$ \psi - \psi_{LCFS} \f$ on the cell's vertices vanishes, restricted to
+!! the plasma side of the X-point half-planes. The points and weights returned give
+!! \f$ \int_{L=0} f \, dl / |\nabla L| \approx \sum_m f(x_m) \, 2 v(x_m) \, w_m \f$, with \f$ v \f$ the Jacobian
+!! from `mesh%jacobian` at each point (co-area formula, the segment length and \f$ \nabla L \f$ both taken in
+!! the logical coordinates \f$ (\lambda_2,\lambda_3) \f$). The variation of the integral of \f$ f \f$ over the
+!! plasma part of the cell when the vertex values of \f$ \psi \f$ and \f$ \psi_{LCFS} \f$ change is then this
+!! contour integral with the change of \f$ L \f$ at each point (\f$ \sum_k \lambda_k \delta\psi_k -
+!! \delta\psi_{LCFS} \f$) as a factor. The motion of the X-point half-planes is not included.
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_cell_lcfs_quad(self,cell,psi_verts,quad_1d,npts,pts,wts)
+CLASS(gs_equil), INTENT(in) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: cell !< Cell index (plasma region)
+REAL(r8), INTENT(in) :: psi_verts(3) !< \f$ \psi \f$ at the cell's vertices
+TYPE(oft_quad_type), INTENT(in) :: quad_1d !< Line rule on [0,1] (weights summing to one)
+INTEGER(i4), INTENT(out) :: npts !< Number of points (0 if the LCFS does not cross the cell)
+REAL(r8), INTENT(inout) :: pts(:,:) !< Points in logical coordinates [3,quad_1d%np]
+REAL(r8), INTENT(inout) :: wts(:) !< Weights [quad_1d%np]
+INTEGER(i4) :: i,i2,k,nc,nplanes,status
+REAL(r8) :: dv(3),hv(3,max_xpoints+1),ends(3,2),a(3),b(3),t0,t1,ts,h1,h2,glen,slen
+npts=0
+CALL gs_plasma_cell_planes(self,cell,psi_verts,dv,nplanes,hv,status)
+IF(status/=0)RETURN
+!---Ends of the segment L = 0 (on the edges where L changes sign, as in the cut-cell rule)
+nc=0
+DO i=1,3
+  i2=MOD(i,3)+1
+  IF((dv(i)>0.d0).NEQV.(dv(i2)>0.d0))THEN
+    nc=nc+1
+    IF(nc>2)RETURN
+    ts=dv(i)/(dv(i)-dv(i2))
+    ends(:,nc)=0.d0
+    ends(i,nc)=1.d0-ts
+    ends(i2,nc)=ts
+  END IF
+END DO
+IF(nc/=2)RETURN ! Cell cut only by a half-plane
+!---Part of the segment on the plasma side of the half-planes
+t0=0.d0
+t1=1.d0
+DO k=1,nplanes
+  h1=DOT_PRODUCT(ends(:,1),hv(:,k))
+  h2=DOT_PRODUCT(ends(:,2),hv(:,k))
+  IF((h1<=0.d0).AND.(h2<=0.d0))RETURN
+  IF((h1>0.d0).AND.(h2>0.d0))CYCLE
+  ts=h1/(h1-h2)
+  IF(h1>0.d0)THEN
+    t1=MIN(t1,ts)
+  ELSE
+    t0=MAX(t0,ts)
+  END IF
+END DO
+IF(t1<=t0)RETURN
+a=ends(:,1)+t0*(ends(:,2)-ends(:,1))
+b=ends(:,1)+t1*(ends(:,2)-ends(:,1))
+!---Segment length over |grad L|, both in (lambda_2,lambda_3)
+glen=SQRT((dv(2)-dv(1))**2+(dv(3)-dv(1))**2)
+slen=SQRT((b(2)-a(2))**2+(b(3)-a(3))**2)
+IF((glen<=0.d0).OR.(slen<=0.d0))RETURN
+IF(SIZE(wts)<quad_1d%np)CALL oft_abort('Point arrays too small','gs_plasma_cell_lcfs_quad',__FILE__)
+DO i=1,quad_1d%np
+  npts=npts+1
+  pts(:,npts)=a+quad_1d%pts(1,i)*(b-a)
+  wts(npts)=quad_1d%wts(i)*slen/glen
+END DO
+END SUBROUTINE gs_plasma_cell_lcfs_quad
 !------------------------------------------------------------------------------
 !> Rule for the plasma integrals at the LCFS in effect (setting `lcfs_rule`) and what it needs
 !!

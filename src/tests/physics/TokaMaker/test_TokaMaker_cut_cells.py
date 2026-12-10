@@ -114,6 +114,26 @@ def run_ITER_eq_point_test(fe_order,mp_q):
     oftpy_dump_cov()
 
 
+def solve_ITER_edge_case(myOFT,mesh_file='ITER_mesh.h5'):
+    '''Set up and solve, with cut cells, the ITER case with a finite pressure gradient at the LCFS (P' = 1 - psi_N^4
+    + 0.3, as in pedestal profiles; shape and X-point targets moved up by 6 cm). Returns the TokaMaker object and
+    the number of nonlinear iterations (raises ValueError if the solve fails).'''
+    mygs = setup_ITER_gs(myOFT,2,mesh_file=mesh_file)
+    set_ITER_constraints(mygs)
+    shift = np.array([0.0, 0.06])
+    mygs.set_isoflux(np.vstack((ITER_isoflux_pts,ITER_x_point))+shift)
+    mygs.set_saddles(ITER_x_point+shift)
+    ffp_prof = create_power_flux_fun(40,1.5,2.0)
+    pp_prof = create_power_flux_fun(40,4.0,1.0)
+    pp_prof['y'] += 0.3
+    mygs.set_profiles(ffp_prof=ffp_prof,pp_prof=pp_prof)
+    mygs.settings.lcfs_rule = 1
+    mygs.update_settings()
+    mygs.init_psi(6.3, 0.56, 2.0, 1.4, 0.0)
+    _, nl_its = mygs.solve(return_its=True)
+    return mygs, nl_its
+
+
 def run_ITER_edge_case(mesh_resolution,mp_q):
     # Mesh refined by `mesh_resolution` in its own file, so the shared ITER_mesh.h5 keeps the default resolution
     mesh_file = 'ITER_mesh.h5' if mesh_resolution == 1.0 else 'ITER_mesh_r{0:g}.h5'.format(mesh_resolution)
@@ -124,22 +144,8 @@ def run_ITER_edge_case(mesh_resolution,mp_q):
         mp_q.put(None)
         return
     myOFT = OFT_env(nthreads=-1)
-    mygs = setup_ITER_gs(myOFT,2,mesh_file=mesh_file)
-    set_ITER_constraints(mygs)
-    # Shape and X-point targets moved up by 6 cm
-    shift = np.array([0.0, 0.06])
-    mygs.set_isoflux(np.vstack((ITER_isoflux_pts,ITER_x_point))+shift)
-    mygs.set_saddles(ITER_x_point+shift)
-    ffp_prof = create_power_flux_fun(40,1.5,2.0)
-    pp_prof = create_power_flux_fun(40,4.0,1.0)
-    # P' = 1 - psi_N^4 + 0.3: a finite pressure gradient at the LCFS, as in pedestal profiles
-    pp_prof['y'] += 0.3
-    mygs.set_profiles(ffp_prof=ffp_prof,pp_prof=pp_prof)
-    mygs.settings.lcfs_rule = 1
-    mygs.update_settings()
-    mygs.init_psi(6.3, 0.56, 2.0, 1.4, 0.0)
     try:
-        _, nl_its = mygs.solve(return_its=True)
+        mygs, nl_its = solve_ITER_edge_case(myOFT,mesh_file)
     except ValueError:
         mp_q.put(None)
         return
@@ -159,6 +165,85 @@ def run_ITER_edge_case(mesh_resolution,mp_q):
     steps = np.abs(np.diff(vol_vals))
     eq_info['vol_step_ratio'] = np.max(steps)/np.median(steps)
     mp_q.put([eq_info])
+    oftpy_dump_cov()
+
+
+def run_ITER_edge_td(op_rule,test_type,mp_q):
+    '''The edge case of `run_ITER_edge_case` (solved with cut cells), followed with `lcfs_rule = op_rule` by an
+    undriven time-dependent step (`test_type = 'td'`) or a linear stability analysis (`'stab'`)'''
+    try:
+        create_ITER_mesh()
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    try:
+        mygs, _ = solve_ITER_edge_case(myOFT)
+    except ValueError:
+        mp_q.put(None)
+        return
+    mygs.settings.lcfs_rule = op_rule
+    mygs.update_settings()
+    if test_type == 'stab':
+        growth_rates, _ = mygs.compute_linear_stability(1.E2,5,False)
+        mp_q.put([{'gamma': growth_rates}])
+        oftpy_dump_cov()
+        return
+    # One step with fixed coil currents and no shape targets (the plasma current target is kept)
+    psi0 = mygs.get_psi(False)
+    mygs.set_saddles(None)
+    mygs.set_isoflux(None)
+    mygs.setup_td(1.E-3,1.E-13,1.E-11)
+    _, _, nl_its, _, nretry = mygs.step_td(0.0,1.E-3)
+    dpsi = np.linalg.norm(mygs.get_psi(False)-psi0)/np.linalg.norm(psi0)
+    mp_q.put([{'dpsi': dpsi, 'nl_its': nl_its, 'nretry': nretry}])
+    oftpy_dump_cov()
+
+
+def run_ITER_growth(case,mp_q):
+    '''Growth rate of the vertical mode from the linearized operator with the bounding-flux terms, and from a
+    time-dependent run seeded with that mode (no plasma current target, so the profile scales are held fixed as in
+    the linearization), for the edge case of `run_ITER_edge_case` (`case = 'edge'`) or the ITER equilibrium of
+    test_ITER_eq (`'ref'`), both with cut cells'''
+    try:
+        create_ITER_mesh()
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    try:
+        if case == 'edge':
+            mygs, _ = solve_ITER_edge_case(myOFT)
+        else:
+            mygs = setup_ITER_gs(myOFT,2)
+            set_ITER_constraints(mygs)
+            solve_ITER_eq(mygs)
+    except ValueError:
+        mp_q.put(None)
+        return
+    growth_rates, eig_modes = mygs.compute_linear_stability(1.E2,5,True)
+    # Seed with 0.1% of the mode, its sign fixed by the largest amplitude above the magnetic axis
+    _, Z0 = mygs.o_point
+    psi0 = mygs.get_psi(False)
+    upper = mygs.r[:,1] > Z0
+    eig_sign = eig_modes[0,upper][abs(eig_modes[0,upper]).argmax()]
+    mygs.set_psi(psi0-1.E-3*eig_modes[0,:]*(mygs.psi_bounds[1]-mygs.psi_bounds[0])/eig_sign)
+    mygs.set_saddles(None)
+    mygs.set_isoflux(None)
+    mygs.set_targets()
+    dt = 4.E-3
+    mygs.setup_td(dt,1.E-13,1.E-11)
+    sim_time = 0.0
+    amp = [np.linalg.norm(mygs.get_psi(False)-psi0)]
+    for _ in range(60):
+        sim_time, _, _, _, _ = mygs.step_td(sim_time,dt)
+        amp.append(np.linalg.norm(mygs.get_psi(False)-psi0))
+    # Rate over the last 20 steps (still linear: the perturbation stays below 1% of psi); backward Euler
+    # amplifies a mode of rate gamma by 1/(1-gamma*dt) per step
+    gamma_be = np.log(amp[-1]/amp[-21])/(20*dt)
+    mp_q.put([{'gamma': growth_rates, 'gamma_td': (1.0-np.exp(-gamma_be*dt))/dt}])
     oftpy_dump_cov()
 
 
@@ -262,6 +347,54 @@ def test_ITER_edge_cut_cells_reference():
     assert validate_dict(results,ITER_edge_ref_dict)
     assert results[0]['vol_step_ratio'] < 3.0
     assert check_plasma_integrals(results[0])
+
+
+@pytest.mark.coverage
+def test_ITER_edge_td_balance():
+    '''The time-dependent operator must hold the equilibrium of the static solve in balance: an undriven step
+    (dt = 1 ms, fixed coil currents) from the cut-cell edge equilibrium of test_ITER_edge_cut_cells, with the
+    time-dependent operator on the same quadrature (`lcfs_rule = 1`), changes psi by 2.9e-7 relative in one Newton
+    iteration, the level of the point-test equilibrium of test_ITER_eq with point-test operators (5.9e-7). With
+    the point test in the operator (`lcfs_rule = 0`), as before the time-dependent operator used cut cells, the
+    same step changes psi by 9.0e-5 and takes 13 Newton iterations: a spurious transient from the mismatch, which
+    the second run checks this test can see.'''
+    results = mp_run(run_ITER_edge_td,(1,'td'),timeout=60)
+    assert results is not None
+    assert results[0]['nretry'] == 0
+    assert results[0]['nl_its'] <= 2
+    assert results[0]['dpsi'] < 3.E-6
+    results_pt = mp_run(run_ITER_edge_td,(0,'td'),timeout=60)
+    assert results_pt is not None
+    assert results_pt[0]['dpsi'] > 30.0*results[0]['dpsi']
+
+
+@pytest.mark.coverage
+def test_ITER_edge_stability():
+    '''Linearized axisymmetric stability (no vessel bounding-flux terms) of the cut-cell edge equilibrium of
+    test_ITER_edge_cut_cells, with the plasma terms of the linearized operator on the same quadrature
+    (`lcfs_rule = 1`). Without the bounding-flux terms psi_LCFS is held fixed, and so is the plasma part of each
+    cut cell (no LCFS term, see test_ITER_edge_lcfs_growth).'''
+    exp_dict = {'gamma': [5.23907, -2.12539, -3.48744, -5.20012, -6.70508]}
+    results = mp_run(run_ITER_edge_td,(1,'stab'),timeout=60)
+    assert validate_dict(results,exp_dict)
+
+
+@pytest.mark.coverage
+def test_ITER_edge_lcfs_growth():
+    '''With a finite source at the LCFS the linearized operator needs the motion of the LCFS with psi: a contour
+    integral of the source at the LCFS, which the bounding-flux terms (`include_bounds`) include for cut cells. The
+    vertical growth rate of the edge case of test_ITER_edge_cut_cells must then match that of a time-dependent run
+    seeded with the mode, as it does for the ITER equilibrium of test_ITER_eq, where the source vanishes at the LCFS:
+    linear over time-dependent rate 0.993 and 0.986. Without the LCFS term the edge case gives 0.54 (gamma 3.56
+    instead of 6.66, while the time-dependent rate stays near 6.6-6.7). The linear rate with the LCFS term changes by
+    0.4% on the mesh refined by two (6.69).'''
+    exp_dict = {'gamma': [6.66392, 0.812097, -3.33880, -3.33880, -5.11700]}
+    results_edge = mp_run(run_ITER_growth,('edge',),timeout=120)
+    assert validate_dict(results_edge,exp_dict)
+    assert abs(results_edge[0]['gamma'][0]/results_edge[0]['gamma_td']-1.0) < 0.1
+    results_ref = mp_run(run_ITER_growth,('ref',),timeout=120)
+    assert results_ref is not None
+    assert abs(results_ref[0]['gamma'][0]/results_ref[0]['gamma_td']-1.0) < 0.1
 
 
 @pytest.mark.coverage

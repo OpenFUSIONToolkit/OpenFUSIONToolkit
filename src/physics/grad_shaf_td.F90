@@ -35,7 +35,8 @@ USE oft_lag_basis, ONLY: oft_blag_geval, oft_blag_eval, oft_blag_npos, &
 USE oft_blag_operators, ONLY: oft_lag_brinterp
 USE axi_green, ONLY: green
 USE oft_gs, ONLY: gs_epsilon, flux_func, gs_factory, gs_equil, gs_update_bounds, &
-    gs_test_bounds, gs_mat_create, compute_bcmat, set_bcmat, build_dels
+    gs_test_bounds, gs_mat_create, compute_bcmat, set_bcmat, build_dels, &
+    gs_plasma_rule_setup, gs_plasma_cell_quad, gs_plasma_cell_lcfs_quad
 USE mhd_utils, ONLY: mu0
 IMPLICIT NONE
 #include "local.h"
@@ -684,6 +685,11 @@ real(r8), pointer, dimension(:) :: pol_vals,rhs_vals,alam_vals
 class(oft_vector), pointer :: ptmp
 type(oft_lag_brinterp) :: psi_interp
 logical :: curved,in_bounds
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
+INTEGER(i4) :: nq,ncut_max,rule
+LOGICAL :: clipped
 type(oft_timer) :: mytimer
 CLASS(oft_bmesh), POINTER :: mesh
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
@@ -720,11 +726,14 @@ alam_vals=0.d0
 ! Operator integration
 !------------------------------------------------------------------------------
 diag=0.d0
+!---Rule for the plasma integrals at the LCFS, as in the static source (gs_source)
+CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
 !$omp parallel private(j,vals_loc,rop,gop,det,curved,goptmp,m,vol,jr,jc,pt, &
-!$omp psi_tmp,dpsi_tmp,p_source,f_source,eta_source,in_bounds) &
+!$omp psi_tmp,dpsi_tmp,p_source,f_source,eta_source,in_bounds,cut_pts,cut_wts,qpts,qwts,nq) &
 !$omp reduction(+:diag)
 allocate(j(lag_rep%nce),vals_loc(lag_rep%nce,2)) ! Local DOF and matrix indices
 allocate(rop(lag_rep%nce),gop(3,lag_rep%nce)) ! Reconstructed gradient operator
+ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 !$omp do schedule(static)
 !ordered
 do i=1,mesh%nc
@@ -733,16 +742,18 @@ do i=1,mesh%nc
     call lag_rep%ncdofs(i,j)
     !---Get local reconstructed operators
     vals_loc=0.d0
-    do m=1,lag_rep%quad%np ! Loop over quadrature points
-        call mesh%jacobian(i,lag_rep%quad%pts(:,m),goptmp,vol)
-        det=vol*lag_rep%quad%wts(m)
-        pt=mesh%log2phys(i,lag_rep%quad%pts(:,m))
-        IF(.NOT.gs_test_bounds(self%gs_equil,pt))CYCLE
+    CALL gs_plasma_cell_quad(self%gs_equil,i,rule,pol_vals,cut_pts,cut_wts,nq,qpts,qwts)
+    do m=1,nq ! Loop over quadrature points
+        call mesh%jacobian(i,qpts(:,m),goptmp,vol)
+        det=vol*qwts(m)
+        pt=mesh%log2phys(i,qpts(:,m))
+        IF(.NOT.(clipped.OR.gs_test_bounds(self%gs_equil,pt)))CYCLE
         psi_tmp=0.d0!; dpsi_tmp=0.d0
         do jr=1,lag_rep%nce ! Loop over degrees of freedom
-            call oft_blag_eval(lag_rep,i,jr,lag_rep%quad%pts(:,m),rop(jr))
+            call oft_blag_eval(lag_rep,i,jr,qpts(:,m),rop(jr))
             psi_tmp = psi_tmp + pol_vals(j(jr))*rop(jr)
         end do
+        IF(clipped)psi_tmp=MAX(psi_tmp,self%gs_equil%plasma_bounds(1)) ! Linearized boundary (see gs_source)
         IF(psi_tmp<self%gs_equil%plasma_bounds(1))CYCLE
         !---Compute local matrix contributions
         p_source=self%p_scale*pt(1)*self%P%Fp(psi_tmp)
@@ -762,7 +773,7 @@ do i=1,mesh%nc
     end do
     !!$omp end ordered
 end do
-deallocate(j,vals_loc,rop,gop)
+deallocate(j,vals_loc,rop,gop,cut_pts,cut_wts)
 !$omp end parallel
 DO i=1,lag_rep%nbe
     rhs_vals(lag_rep%lbe(i))=0.d0
@@ -966,6 +977,11 @@ real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),lim_loc(:),ax_loc(:)
 real(r8), allocatable :: lim_weights(:),ax_weights(:)
 logical :: curved,in_bounds
 real(r8), pointer, dimension(:) :: pol_vals,rhs_vals
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
+INTEGER(i4) :: nq,ncut_max,rule
+LOGICAL :: clipped
 CLASS(oft_vector), POINTER :: oft_lag_vec
 type(oft_timer) :: mytimer
 CLASS(oft_bmesh), POINTER :: mesh
@@ -1034,14 +1050,17 @@ end do
 self%F%plasma_bounds=self%gs_equil%plasma_bounds
 self%P%plasma_bounds=self%gs_equil%plasma_bounds
 psi_norm=self%gs_equil%plasma_bounds(2)-self%gs_equil%plasma_bounds(1)
+!---Rule for the plasma integrals at the LCFS, as in the residual (apply_mfop)
+CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
 !------------------------------------------------------------------------------
 ! Operator integration
 !------------------------------------------------------------------------------
 !$omp parallel private(j,rop,gop,det,lop,curved,goptmp,m,vol,jc,jr,pt,psi_tmp, &
-!$omp in_bounds,eta_tmp,eta_source,gs_source,lim_loc,ax_loc)
+!$omp in_bounds,eta_tmp,eta_source,gs_source,lim_loc,ax_loc,cut_pts,cut_wts,qpts,qwts,nq)
 allocate(j(lag_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(lag_rep%nce),gop(3,lag_rep%nce)) ! Reconstructed gradient operator
 allocate(lop(lag_rep%nce,lag_rep%nce),lim_loc(lag_rep%nce),ax_loc(lag_rep%nce))
+ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 !$omp do schedule(static)
 !ordered
 do i=1,mesh%nc
@@ -1062,10 +1081,12 @@ do i=1,mesh%nc
         end do
         eta_source=0.d0; gs_source=0.d0
         IF(mesh%reg(i)==1)THEN
-            in_bounds=gs_test_bounds(self%gs_equil,pt).AND.(psi_tmp>self%gs_equil%plasma_bounds(1))
-            IF(in_bounds)THEN
-                gs_source=self%dt*(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
-                + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
+            IF(.NOT.clipped)THEN ! Point test (cut cells: source terms added below)
+                in_bounds=gs_test_bounds(self%gs_equil,pt).AND.(psi_tmp>self%gs_equil%plasma_bounds(1))
+                IF(in_bounds)THEN
+                    gs_source=self%dt*(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
+                    + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
+                END IF
             END IF
         ELSE IF(mesh%reg(i)>1.AND.(self%eta_reg(mesh%reg(i))>0.d0))THEN
             eta_source=1.d0/self%eta_reg(mesh%reg(i)) !eta_tmp
@@ -1082,6 +1103,33 @@ do i=1,mesh%nc
             end do
         end do
     end do
+    !---Plasma source terms with cut cells: points of the plasma part of the cell, flux functions held at
+    !   their LCFS values outside the linearized boundary (as in apply_mfop); quadrature weights held fixed
+    IF(clipped.AND.(mesh%reg(i)==1))THEN
+        CALL gs_plasma_cell_quad(self%gs_equil,i,rule,pol_vals,cut_pts,cut_wts,nq,qpts,qwts)
+        DO m=1,nq
+            CALL mesh%jacobian(i,qpts(:,m),goptmp,vol)
+            det=vol*qwts(m)
+            pt=mesh%log2phys(i,qpts(:,m))
+            psi_tmp=0.d0
+            DO jc=1,lag_rep%nce
+                CALL oft_blag_eval(lag_rep,i,jc,qpts(:,m),rop(jc))
+                psi_tmp=psi_tmp+pol_vals(j(jc))*rop(jc)
+            END DO
+            psi_tmp=MAX(psi_tmp,self%gs_equil%plasma_bounds(1))
+            gs_source=self%dt*(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
+              + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
+            DO jr=1,lag_rep%nce
+                ax_loc(jr) = ax_loc(jr) + &
+                  rop(jr)*gs_source*(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm*det/(pt(1)+gs_epsilon)
+                lim_loc(jr) = lim_loc(jr) + &
+                  rop(jr)*gs_source*(1.d0-(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm)*det/(pt(1)+gs_epsilon)
+                DO jc=1,lag_rep%nce
+                    lop(jr,jc) = lop(jr,jc) - rop(jr)*rop(jc)*gs_source*det/(pt(1)+gs_epsilon)
+                END DO
+            END DO
+        END DO
+    END IF
     !---Apply bc to local matrix
     DO jr=1,lag_rep%nce
         IF(lag_rep%be(j(jr)))THEN
@@ -1103,7 +1151,7 @@ do i=1,mesh%nc
     END DO
     !!$omp end ordered
 end do
-deallocate(j,rop,gop,lop,lim_loc,ax_loc)
+deallocate(j,rop,gop,lop,lim_loc,ax_loc,cut_pts,cut_wts)
 !$omp end parallel
 DEALLOCATE(pol_vals,lim_weights,ax_weights)
 CALL set_bcmat(self%gs_device,mat%mat)
@@ -1157,6 +1205,15 @@ integer(i4), allocatable, dimension(:) :: dense_flag
 real(r8), pointer, dimension(:) :: eta_vals,pol_vals,lim_vals,ax_vals,nonaxi_tmp
 real(r8), pointer, dimension(:,:) :: nonaxi_vals
 type(oft_1d_int), pointer, dimension(:) :: bc_nodes
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
+INTEGER(i4) :: nq,ncut_max,rule
+LOGICAL :: clipped
+TYPE(oft_quad_type) :: lcfs_quad
+REAL(r8), ALLOCATABLE :: lcfs_pts(:,:),lcfs_wts(:)
+REAL(r8) :: lcfs_src
+INTEGER(i4) :: nlcfs,kv,jv(3)
 CLASS(oft_vector), POINTER :: oft_lag_vec
 TYPE(oft_graph_ptr) :: graphs(1,1)
 TYPE(oft_graph), TARGET :: graph1,graph2
@@ -1289,13 +1346,21 @@ IF(nnonaxi>0)THEN
     ALLOCATE(nonaxi_vals(self%gs_device%region_info%block_max+1,nnonaxi))
     nonaxi_vals=0.d0
 END IF
+!---Rule for the plasma integrals at the LCFS, as in the equilibrium (gs_source)
+CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
+!---LCFS term (motion of the plasma part with psi - psi_LCFS) only with the bounding-flux terms: with psi_LCFS
+!   held fixed, the boundary of a diverted plasma would move through the X-point, where 1/|grad psi| diverges
+IF(clipped.AND.include_bounds)CALL set_quad_1d(lcfs_quad,lag_rep%order+2)
 !$omp parallel private(j,rop,gop,det,lhs_vals,rhs_vals,curved,goptmp,m,vol,jc,jr,pt,psi_tmp, &
-!$omp in_bounds,eta_source,gs_source,lim_loc,lim_source,ax_source,ax_loc,nonaxi_tmp)
+!$omp in_bounds,eta_source,gs_source,lim_loc,lim_source,ax_source,ax_loc,nonaxi_tmp, &
+!$omp cut_pts,cut_wts,qpts,qwts,nq,lcfs_pts,lcfs_wts,lcfs_src,nlcfs,kv,jv)
 allocate(j(lag_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(lag_rep%nce),gop(3,lag_rep%nce)) ! Reconstructed gradient operator
 allocate(lhs_vals(lag_rep%nce,lag_rep%nce),lim_loc(lag_rep%nce))
 allocate(rhs_vals(lag_rep%nce,lag_rep%nce),ax_loc(lag_rep%nce))
 IF(nnonaxi>0)allocate(nonaxi_tmp(lag_rep%nce))
+ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
+IF(clipped.AND.include_bounds)ALLOCATE(lcfs_pts(3,lcfs_quad%np),lcfs_wts(lcfs_quad%np))
 !$omp do schedule(static)
 !ordered
 do i=1,lag_rep%mesh%nc
@@ -1317,12 +1382,14 @@ do i=1,lag_rep%mesh%nc
         end do
         eta_source=0.d0; gs_source=0.d0; lim_source=0.d0; ax_source=0.d0
         IF(smesh%reg(i)==1)THEN
-            in_bounds=gs_test_bounds(self%gs_equil,pt).AND.(psi_tmp>self%gs_equil%plasma_bounds(1))
-            IF(in_bounds)THEN
-                gs_source=(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
-                    + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
-                lim_source=gs_source*(1.d0-(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm)
-                ax_source=gs_source*(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm
+            IF(.NOT.clipped)THEN ! Point test (cut cells: source terms added below)
+                in_bounds=gs_test_bounds(self%gs_equil,pt).AND.(psi_tmp>self%gs_equil%plasma_bounds(1))
+                IF(in_bounds)THEN
+                    gs_source=(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
+                        + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
+                    lim_source=gs_source*(1.d0-(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm)
+                    ax_source=gs_source*(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm
+                END IF
             END IF
             eta_source=sigma_plasma
         ELSE IF(smesh%reg(i)>1.AND.(self%eta_reg(smesh%reg(i))>0.d0))THEN
@@ -1347,6 +1414,67 @@ do i=1,lag_rep%mesh%nc
               nonaxi_vals(self%gs_device%region_info%block_max+1,self%gs_device%region_info%reg_map(smesh%reg(i))) + det
         END IF
     end do
+    !---Plasma source terms with cut cells: points of the plasma part of the cell, flux functions held at
+    !   their LCFS values outside the linearized boundary (as in gs_source); variation of the plasma part
+    !   itself in the LCFS term below
+    IF(clipped.AND.(smesh%reg(i)==1))THEN
+        CALL gs_plasma_cell_quad(self%gs_equil,i,rule,pol_vals,cut_pts,cut_wts,nq,qpts,qwts)
+        DO m=1,nq
+            CALL lag_rep%mesh%jacobian(i,qpts(:,m),goptmp,vol)
+            det=vol*qwts(m)
+            pt=smesh%log2phys(i,qpts(:,m))
+            psi_tmp=0.d0
+            DO jc=1,lag_rep%nce
+                CALL oft_blag_eval(lag_rep,i,jc,qpts(:,m),rop(jc))
+                psi_tmp=psi_tmp+pol_vals(j(jc))*rop(jc)
+            END DO
+            psi_tmp=MAX(psi_tmp,self%gs_equil%plasma_bounds(1))
+            gs_source=(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
+                + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
+            lim_source=gs_source*(1.d0-(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm)
+            ax_source=gs_source*(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm
+            DO jr=1,lag_rep%nce
+                lim_loc(jr) = lim_loc(jr) + rop(jr)*lim_source*det/(pt(1)+gs_epsilon)
+                ax_loc(jr) = ax_loc(jr) + rop(jr)*ax_source*det/(pt(1)+gs_epsilon)
+                DO jc=1,lag_rep%nce
+                    lhs_vals(jr,jc) = lhs_vals(jr,jc) - rop(jr)*rop(jc)*gs_source*det/(pt(1)+gs_epsilon)
+                END DO
+            END DO
+        END DO
+        !---LCFS term: the plasma part moves with psi - psi_LCFS (linear interpolant L of its vertex values), so
+        !   the source varies by the contour integral of (source at the LCFS)*dL/|grad L| along L = 0
+        !   (gs_plasma_cell_lcfs_quad). dL = sum_k lambda_k dpsi_k - dpsi_LCFS: vertex columns and limiter term.
+        nlcfs=0
+        IF(include_bounds)CALL gs_plasma_cell_lcfs_quad(self%gs_equil,i,pol_vals(smesh%lc(:,i)),lcfs_quad, &
+          nlcfs,lcfs_pts,lcfs_wts)
+        IF(nlcfs>0)THEN
+            DO kv=1,3 ! Local indices of the vertex DOFs
+                jv(kv)=0
+                DO jc=1,lag_rep%nce
+                    IF(j(jc)==smesh%lc(kv,i))jv(kv)=jc
+                END DO
+                IF(jv(kv)==0)CALL oft_abort('Vertex DOF not found','build_linearized',__FILE__)
+            END DO
+            DO m=1,nlcfs
+                CALL lag_rep%mesh%jacobian(i,lcfs_pts(:,m),goptmp,vol)
+                pt=smesh%log2phys(i,lcfs_pts(:,m))
+                psi_tmp=0.d0
+                DO jc=1,lag_rep%nce
+                    CALL oft_blag_eval(lag_rep,i,jc,lcfs_pts(:,m),rop(jc))
+                    psi_tmp=psi_tmp+pol_vals(j(jc))*rop(jc)
+                END DO
+                psi_tmp=MAX(psi_tmp,self%gs_equil%plasma_bounds(1))
+                lcfs_src=(self%p_scale*pt(1)*pt(1)*self%P%Fp(psi_tmp) &
+                    + self%f_scale*0.5d0*self%F%fp(psi_tmp))/(pt(1)+gs_epsilon)*2.d0*vol*lcfs_wts(m)
+                DO jr=1,lag_rep%nce
+                    DO kv=1,3
+                        lhs_vals(jr,jv(kv)) = lhs_vals(jr,jv(kv)) - rop(jr)*lcfs_pts(kv,m)*lcfs_src
+                    END DO
+                    lim_loc(jr) = lim_loc(jr) + rop(jr)*lcfs_src
+                END DO
+            END DO
+        END IF
+    END IF
     !---Apply bc to local matrix
     DO jr=1,lag_rep%nce
         IF(lag_rep%be(j(jr)))THEN
@@ -1409,9 +1537,11 @@ IF(nnonaxi>0)THEN
         !!$omp end ordered
     end do
 END IF
-deallocate(j,rop,gop,lhs_vals,lim_loc,ax_loc,rhs_vals)
+deallocate(j,rop,gop,lhs_vals,lim_loc,ax_loc,rhs_vals,cut_pts,cut_wts)
 IF(nnonaxi>0)deallocate(nonaxi_tmp)
+IF(clipped.AND.include_bounds)DEALLOCATE(lcfs_pts,lcfs_wts)
 !$omp end parallel
+IF(clipped.AND.include_bounds)CALL lcfs_quad%delete()
 DEALLOCATE(pol_vals)
 IF(nnonaxi>0)DEALLOCATE(nonaxi_vals)
 IF(include_bounds)THEN

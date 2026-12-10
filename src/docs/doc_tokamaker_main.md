@@ -90,15 +90,25 @@ and of the X-point locations. The half-planes are those of the point test: the c
 cut across the core axis of the active X-point, so both quadratures integrate over the same plasma region. The same
 quadrature is used for the right-hand side and the target rows of the solve,
 the reported global quantities (`get_stats`, `get_globals`), the plasma current and diamagnetic flux fit constraints,
-the `jphi-linterp` current normalization, the bootstrap current integrals, the plasma-coil mutual inductances and the
-loop voltage, so the reported plasma current equals the current of the solved source.
+the `jphi-linterp` current normalization, the bootstrap current integrals, the plasma-coil mutual inductances, the
+loop voltage, and the plasma terms of the time-dependent and linear-stability operators (`setup_td`, `step_td`,
+`compute_linear_stability`, and the toroidal-field coupling of time-dependent MUG runs), so the reported plasma
+current equals the current of the solved source and a time-dependent run or stability analysis starts from an
+equilibrium its own operator holds in balance. With the bounding-flux terms (`include_bounds=True`, the default of
+`compute_linear_stability`) the linearized stability operator also includes the motion of the LCFS with
+\f$ \psi \f$: a contour integral along the LCFS of the source there times
+\f$ (\delta\psi - \delta\psi_{LCFS})/|\nabla\psi| \f$, which matters when the pressure gradient or current density is
+finite at the LCFS (in one ITER test case it doubles the vertical growth rate, bringing it in line with a
+time-dependent run). The point test has no such term. Without the bounding-flux terms \f$ \psi_{LCFS} \f$ is held
+fixed and so is the plasma part of each cell (the boundary of a diverted plasma could otherwise only move through the
+X-point, where \f$ 1/|\nabla\psi| \f$ diverges); the Jacobian of the time-dependent solve (its preconditioner) also
+holds it fixed.
 
 The continuum problem is unchanged; only the integration over the cells crossed by the LCFS differs, by the mesh's own
 boundary discretization error. Converged results therefore differ slightly between the two rules (on the meshes
 tested 1e-5 to 1e-3 relative in stored energy and q; in q95 a median of 2e-4 and up to 5e-3); `lcfs_rule = 0`
-reproduces results of earlier versions. Not changed: the time-dependent and linear-stability operators (`setup_td`,
-`compute_linear_stability`), point evaluations of fields and profiles (`get_field_eval`, `get_jtor_plasma`) and the
-pointwise pressure fit constraint. Changes of the plasma topology remain discontinuous with either quadrature: an
+reproduces results of earlier versions. Not changed: point evaluations of fields and profiles (`get_field_eval`,
+`get_jtor_plasma`) and the pointwise pressure fit constraint. Changes of the plasma topology remain discontinuous with either quadrature: an
 X-point appearing or a change of the active X-point, a switch between diverted and limited plasmas, and the choice of
 the O-point between two maxima of nearly equal flux.
 
