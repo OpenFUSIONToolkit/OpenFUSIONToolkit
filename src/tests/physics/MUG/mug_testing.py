@@ -12,6 +12,7 @@ import h5py
 test_dir = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(os.path.abspath(os.path.join(test_dir, '..', '..')))
 from oft_testing import run_OFT
+from OpenFUSIONToolkit.io import histfile
 
 
 def validate_errors(results_file, expected, factor):
@@ -276,7 +277,8 @@ def validate_sound(nerr_exp,terr_exp,verr_exp,steps_exp=11,linear=False,two_temp
 
 def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,
                  bdf2=True,vel_scale=None,temp_scale=None,lin_tol=None,nsteps=125,rst_ind=0,rst_freq=125,plot_t0='.9e-5',
-                 escale=None,eta='1.e-3',nu_visc='1.E-3',nclean=5000,maxextrap=2,xml=None):
+                 escale=None,eta='1.e-3',nu_visc='1.E-3',nclean=5000,maxextrap=2,xml=None,
+                 monitor_div=False,return_stdout=False):
     '''Write the input for a traveling shear Alfven wave and run test_alfven (`representation` 'hcurl') or
     test_alfven_lag ('lagrange')
 
@@ -286,7 +288,9 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
     the default linear solver tolerance; `escale` enables energy rescaling in `xmhd_lin_run`; `eta`, `nu_visc`,
     `nclean`, `maxextrap`, and `xml` override the resistivity, viscosity, divergence-cleaning cadence, extrapolation
     order, and XML solver configuration. Order 4 needs a tighter linear tolerance to reach the expected error,
-    otherwise MPI runs (with a different multigrid layout) do not reproduce the serial errors.
+    otherwise MPI runs (with a different multigrid layout) do not reproduce the serial errors. `monitor_div` enables
+    the divergence error monitor (`xmhd_monitor_div`, 'hcurl' only) and `return_stdout` also returns the run's
+    standard output.
     '''
     exe, rep_options, timeout = {'hcurl': ('./test_alfven', " bbc='bc'\n nu_visc={0}\n".format(nu_visc), 4000),
                                  'lagrange': ('./test_alfven_lag', " bbc='bc'\n nu_visc={0}\n k_db=1.\n".format(nu_visc), 2000)}[representation]
@@ -303,6 +307,8 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
         rep_options += " vel_scale={0}\n".format(vel_scale)
     if temp_scale is not None:
         rep_options += " temp_scale={0}\n".format(temp_scale)
+    if monitor_div:
+        rep_options += " xmhd_monitor_div=T\n"
     # lin_tol is an absolute tolerance (solver%atol); automatic vel_scale reduces |dV/vel_scale| from ~1e-2 to
     # ~|dB| (~2e-6), so 1e-13 (1e-14 at order 4) corresponds to a ~5e-8 (~5e-9) relative residual
     if lin_tol is None:
@@ -322,7 +328,47 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
                                          mesh_type=(2 if hex_mesh else 1), test_options=test_options,
                                          rep_options=rep_options,
                                          plot_t0=plot_t0, rst_start=str(rst_ind), rst_end=str(rst_ind + nsteps)))
-    return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), mpi_ranks(nbase, nlevels), timeout)
+    return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), mpi_ranks(nbase, nlevels), timeout,
+                   return_stdout=return_stdout)
+
+
+def validate_div_monitor(std_out, max_div=None, max_jump=None, exp_jump=None, rtol=0.05):
+    '''Check the divergence and jump errors reported by the xMHD divergence monitor (`xmhd_monitor_div`)
+
+    The run header must report both errors (`Div Error  = <div> <jump>`), and the per-step values in `xmhd.hist`
+    (`derr` and `jerr`) must be finite and non-negative (disabled monitors report -1). If given, every step must
+    stay below `max_div` and `max_jump`, and the jump error at the final step must match `exp_jump` within `rtol`.
+    '''
+    for line in std_out.splitlines():
+        if line.strip().startswith('Div Error'):
+            try:
+                div_hdr, jump_hdr = (float(val) for val in line.split('=')[1].split())
+            except ValueError:
+                print('FAILED: could not parse divergence monitor output: "{0}"'.format(line))
+                return False
+            break
+    else:
+        print('FAILED: divergence monitor output not found')
+        return False
+    hist = histfile('xmhd.hist')
+    div_vals = [div_hdr] + [float(val) for val in hist['derr']]
+    jump_vals = [jump_hdr] + [float(val) for val in hist['jerr']]
+    retval = True
+    for name, vals, max_val in (('Divergence', div_vals, max_div), ('Jump', jump_vals, max_jump)):
+        if not all(math.isfinite(val) and val >= 0.0 for val in vals):
+            print('FAILED: invalid {0} error found'.format(name))
+            retval = False
+        elif (max_val is not None) and (max(vals) > max_val):
+            print('FAILED: {0} error too high!'.format(name))
+            print('  Maximum = {0:.8E}'.format(max_val))
+            print('  Actual =  {0:.8E}'.format(max(vals)))
+            retval = False
+    if (exp_jump is not None) and not (abs(jump_vals[-1]-exp_jump) <= rtol*exp_jump):
+        print('FAILED: Final jump error incorrect!')
+        print('  Expected = {0:.8E}'.format(exp_jump))
+        print('  Actual =   {0:.8E}'.format(jump_vals[-1]))
+        retval = False
+    return retval
 
 
 def validate_alfven(berr_exp,verr_exp,steps_exp=11,linear=False):

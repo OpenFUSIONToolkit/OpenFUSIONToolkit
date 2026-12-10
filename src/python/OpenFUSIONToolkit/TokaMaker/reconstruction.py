@@ -565,7 +565,7 @@ class reconstruction():
         @param val Value of saddle loop constraint
         @param err Error in constraint
         '''
-        self._saddles.append(saddle_con(p1=p1, p2=p2, width=width, val=val, err=err))
+        self._saddles.append(saddle_con(pt1=p1, pt2=p2, width=width, val=val, err=err))
 
     def add_pressure(self,loc,val,err):
         '''! Add plasma pressure constraint
