@@ -881,14 +881,10 @@ class CMAKE(package):
 class METIS(package):
     def __init__(self, comp_wrapper=False):
         self.name = "METIS"
-        self.url = "https://github.com/KarypisLab/METIS/archive/refs/tags/v5.2.1.tar.gz"
-        self.build_dir = "METIS-5.2.1"
-        self.install_dir = "metis-5_2_1"
-        # METIS >= 5.2 no longer bundles GKlib; it is built and installed alongside METIS
-        self.gklib_url = "https://github.com/KarypisLab/GKlib/archive/refs/tags/v0.0.1.tar.gz"
-        self.gklib_file = "GKlib-v0.0.1.tar.gz"
-        self.gklib_dir = "GKlib-0.0.1"
-        self.extra_fetch = [(self.gklib_url, self.gklib_file)]
+        # PETSc's patched METIS 5.1.0 (bundled GKlib, portable GKRAND), as used by PETSc's --download-metis
+        self.url = "https://bitbucket.org/petsc/pkg-metis/get/v5.1.0-p13.tar.gz"
+        self.build_dir = "petsc-pkg-metis-08c3082720ff"
+        self.install_dir = "metis-5_1_0-p13"
         self.comp_wrapper = comp_wrapper
 
     def detect_sizes(self):
@@ -923,58 +919,32 @@ class METIS(package):
         if self.skip:
             return self.config_dict
         self.setup_root_struct()
-        self.config_dict['METIS_LIBS'] = "-lmetis -lGKlib"
-        self.config_dict['METIS_LIB_PATHS'] = ";".join([os.path.join(self.config_dict['METIS_LIB'], 'libmetis.a'),
-                                                        os.path.join(self.config_dict['METIS_LIB'], 'libGKlib.a')])
+        self.config_dict['METIS_LIBS'] = "-lmetis"
         # Installation check files
-        self.install_chk_files = self.config_dict['METIS_LIB_PATHS'].split(";")
+        self.install_chk_files = [os.path.join(self.config_dict['METIS_LIB'], 'libmetis.a')]
         #
         return self.config_dict
 
     def setup_build(self):
-        # Remove host-specific tuning flags, so libraries are portable to other machines, and
-        # "-Werror", so new compiler warnings do not fail the build (both opt-in in later METIS)
-        gkbuild_file = os.path.join('conf', 'gkbuild.cmake')
-        with open(gkbuild_file, 'r') as fid:
-            contents = fid.read()
-        for flag in (' -march=native', ' -xHost', ' -Werror'):
-            contents = contents.replace(flag, '')
-        with open(gkbuild_file, 'w') as fid:
-            fid.write(contents)
-        common_options = [
+        build_dir = os.getcwd()
+        cmake_options = [
             '-DCMAKE_INSTALL_PREFIX={METIS_ROOT}',
             '-DCMAKE_C_COMPILER={CC}',
+            '-DCMAKE_CXX_COMPILER={CXX}',
+            '-DCMAKE_BUILD_TYPE=Release',
             '-DCMAKE_POSITION_INDEPENDENT_CODE:BOOL=ON',
-            '-DGKRAND:BOOL=ON'
+            '-DGKRAND:BOOL=ON',
+            '-DMATH_LIB=m',
+            '-DGKLIB_PATH=$GKLIB_PATH'
         ]
         if 'MACOS_SDK_PATH' in self.config_dict:
-            common_options.append('-DCMAKE_OSX_SYSROOT={0}'.format(self.config_dict['MACOS_SDK_PATH']))
-        gklib_options = common_options + [
-            '-DCMAKE_INSTALL_LIBDIR=lib',
-            '-DGKLIB_BUILD_APPS:BOOL=OFF'
-        ]
-        metis_options = common_options + ['-DGKLIB_PATH={METIS_ROOT}']
-        if ver_gt(self.config_dict.get("CMAKE_VERSION","0.0"), "3.99"):
-            metis_options.append("-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
+            cmake_options.append('-DCMAKE_OSX_SYSROOT={0}'.format(self.config_dict['MACOS_SDK_PATH']))
         build_lines = [
-            # GKlib
-            "rm -rf {0} build_gklib".format(self.gklib_dir),
-            "tar xzf {0}".format(os.path.join(self.root_build_path, self.gklib_file)),
-            "mkdir -p build_gklib",
-            "cd build_gklib",
-            "{CMAKE} " + " ".join(gklib_options) + " ../{0}".format(self.gklib_dir),
-            "make -j{MAKE_THREADS}",
-            "make install",
-            "cd ..",
-            # METIS (header with type widths generated as by METIS' "make config")
+            "GKLIB_PATH={0}".format(os.path.join(build_dir,"GKlib")),
             "rm -rf build",
-            "mkdir -p build/xinclude",
-            "echo '#define IDXTYPEWIDTH 32' > build/xinclude/metis.h",
-            "echo '#define REALTYPEWIDTH 32' >> build/xinclude/metis.h",
-            "cat include/metis.h >> build/xinclude/metis.h",
-            "cp include/CMakeLists.txt build/xinclude/",
+            "mkdir -p build",
             "cd build",
-            "{CMAKE} " + " ".join(metis_options) + " ..",
+            "{CMAKE} " + " ".join(cmake_options) + " .. ",
             "make -j{MAKE_THREADS}",
             "make install"
         ]
@@ -2049,8 +2019,6 @@ class STRUMPACK(package):
             ]
         if "METIS_ROOT" in self.config_dict:
             cmake_options.append("-DTPL_METIS_PREFIX:PATH={METIS_ROOT}")
-            if "METIS_LIB_PATHS" in self.config_dict:
-                cmake_options.append('-DTPL_METIS_LIBRARIES="{METIS_LIB_PATHS}"')
         if "BLAS_LIB_PATH" in self.config_dict:
             cmake_options += [
                 "-DTPL_BLAS_LIBRARIES:PATH={BLAS_LIB_PATH}",
