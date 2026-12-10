@@ -34,6 +34,9 @@ The following examples illustrate usage of ThinCurr to perform calculations usin
  - \subpage doc_tCurr_xml
  - \subpage doc_tCurr_junctions
  - \subpage doc_tCurr_junctions_td
+ - \subpage doc_tCurr_jamfit_one_filament
+ - \subpage doc_tCurr_jamfit_vde_create
+ - \subpage doc_tCurr_jamfit_vde_reconstruct
 
 \section doc_tw_main_settings ThinCurr settings groups
 
