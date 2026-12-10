@@ -1103,8 +1103,9 @@ do i=1,mesh%nc
             end do
         end do
     end do
-    !---Plasma source terms with cut cells: points of the plasma part of the cell, flux functions held at
-    !   their LCFS values outside the linearized boundary (as in apply_mfop); quadrature weights held fixed
+    !---Plasma source terms with cut cells: points of the plasma part of the cell; quadrature weights held fixed.
+    !   Where psi is at or below psi_LCFS the residual holds the flux functions at their LCFS values (apply_mfop),
+    !   so it does not vary with psi there and those points add nothing.
     IF(clipped.AND.(mesh%reg(i)==1))THEN
         CALL gs_plasma_cell_quad(self%gs_equil,i,rule,pol_vals,cut_pts,cut_wts,nq,qpts,qwts)
         DO m=1,nq
@@ -1116,7 +1117,7 @@ do i=1,mesh%nc
                 CALL oft_blag_eval(lag_rep,i,jc,qpts(:,m),rop(jc))
                 psi_tmp=psi_tmp+pol_vals(j(jc))*rop(jc)
             END DO
-            psi_tmp=MAX(psi_tmp,self%gs_equil%plasma_bounds(1))
+            IF(psi_tmp<=self%gs_equil%plasma_bounds(1))CYCLE
             gs_source=self%dt*(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
               + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
             DO jr=1,lag_rep%nce
@@ -1414,9 +1415,10 @@ do i=1,lag_rep%mesh%nc
               nonaxi_vals(self%gs_device%region_info%block_max+1,self%gs_device%region_info%reg_map(smesh%reg(i))) + det
         END IF
     end do
-    !---Plasma source terms with cut cells: points of the plasma part of the cell, flux functions held at
-    !   their LCFS values outside the linearized boundary (as in gs_source); variation of the plasma part
-    !   itself in the LCFS term below
+    !---Plasma source terms with cut cells: points of the plasma part of the cell. Where psi is at or below
+    !   psi_LCFS the source holds the flux functions at their LCFS values (gs_source), so it does not vary with
+    !   psi, psi_LCFS or psi_axis there and those points add nothing; the variation of the plasma part itself is
+    !   the LCFS term below
     IF(clipped.AND.(smesh%reg(i)==1))THEN
         CALL gs_plasma_cell_quad(self%gs_equil,i,rule,pol_vals,cut_pts,cut_wts,nq,qpts,qwts)
         DO m=1,nq
@@ -1428,7 +1430,7 @@ do i=1,lag_rep%mesh%nc
                 CALL oft_blag_eval(lag_rep,i,jc,qpts(:,m),rop(jc))
                 psi_tmp=psi_tmp+pol_vals(j(jc))*rop(jc)
             END DO
-            psi_tmp=MAX(psi_tmp,self%gs_equil%plasma_bounds(1))
+            IF(psi_tmp<=self%gs_equil%plasma_bounds(1))CYCLE
             gs_source=(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
                 + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
             lim_source=gs_source*(1.d0-(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm)
