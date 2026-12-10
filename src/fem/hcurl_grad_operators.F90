@@ -51,7 +51,7 @@ USE oft_lag_basis, ONLY: oft_lag_geval_all
 USE oft_h1_basis, ONLY: oft_h1_geval_all, oft_h1_d2eval, oft_h1_fem, &
   oft_3D_h1_cast
 USE oft_h1_operators, ONLY: oft_h1_zerob, oft_h1_zerogrnd, oft_h1_getlop, oft_h1_gop
-USE oft_hcurl_basis, ONLY: oft_hcurl_eval_all, &
+USE oft_hcurl_basis, ONLY: oft_hcurl_eval_all, oft_hcurl_deval_all, &
   oft_hcurl_ceval_all, oft_hcurl_get_cgops, oft_hcurl_fem, oft_3D_hcurl_cast
 USE oft_hcurl_operators, ONLY: oft_hcurl_rop, oft_hcurl_cop
 IMPLICIT NONE
@@ -433,16 +433,10 @@ end subroutine cinterp_apply
 !------------------------------------------------------------------------------
 !> Reconstruct \f$ \nabla \cdot \f$ of a H(Curl) + Grad(H^1) vector field
 !!
-!! The divergence is computed as the Laplacian of the Grad(H^1) potential,
-!! including the grid curvature correction for curved tetrahedra and
-!! non-parallelepiped hexahedra.
-!!
-!! @warning Only the Grad(H^1) component is included. The H(Curl) basis
-!! functions are not divergence-free for order >= 2 (eg. the quadratic face
-!! function \f$ \lambda_2 \lambda_3 \nabla \lambda_1 - \lambda_1 \lambda_3 \nabla \lambda_2 \f$
-!! has divergence \f$ \nabla \lambda_3 \cdot (\lambda_2 \nabla \lambda_1 - \lambda_1 \nabla \lambda_2) \f$),
-!! so the result is a lower bound on the divergence of the full field when its
-!! H(Curl) component is nonzero.
+!! The divergence is the sum of the divergence of the H(Curl) component (see
+!! @ref oft_hcurl_basis::oft_hcurl_deval "oft_hcurl_deval") and the Laplacian of the
+!! Grad(H^1) potential, both including the grid curvature correction for curved
+!! tetrahedra and non-parallelepiped hexahedra.
 !------------------------------------------------------------------------------
 subroutine dinterp_apply(self,cell,f,gop,val)
 class(oft_hcurl_grad_dinterp), intent(inout) :: self
@@ -453,7 +447,7 @@ real(r8), intent(out) :: val(:) !< Reconstructed field at f [1]
 integer(i4), allocatable :: j(:)
 integer(i4) :: jc
 REAL(r8) :: dop(6),g2op(6,10),Kmat(10,3),g2K(6,3),lapK(3)
-REAL(r8) :: hgrad_rop(3,self%hgrad_rep%nce)
+REAL(r8) :: hgrad_rop(3,self%hgrad_rep%nce),hcurl_dop(self%hcurl_rep%nce)
 LOGICAL :: curved
 REAL(r8), PARAMETER :: curv_tol = 1.d-12 !< Relative tolerance for detecting grid curvature
 DEBUG_STACK_PUSH
@@ -487,6 +481,16 @@ CALL self%hcurl_rep%mesh%hessian(cell,f,g2op,Kmat)
 g2K=MATMUL(g2op,Kmat)
 lapK=g2K(1,:)+g2K(4,:)+g2K(6,:)
 curved=(MAXVAL(ABS(lapK))>curv_tol*MAXVAL(ABS(gop(:,1:3))))
+!---H(Curl) component
+IF(curved)THEN
+  CALL oft_hcurl_deval_all(self%hcurl_rep,cell,f,gop,hcurl_dop,lapK)
+ELSE
+  CALL oft_hcurl_deval_all(self%hcurl_rep,cell,f,gop,hcurl_dop)
+END IF
+DO jc=1,self%hcurl_rep%nce
+  val=val+self%cache_curl(jc,oft_tid)*hcurl_dop(jc)
+END DO
+!---Grad(H^1) component
 IF(curved)CALL oft_h1_geval_all(self%hgrad_rep,cell,f,hgrad_rop,gop)
 DO jc=1,self%hgrad_rep%nce
   CALL oft_h1_d2eval(self%hgrad_rep,cell,jc,f,dop,g2op)

@@ -259,16 +259,32 @@ def test_mg_adjoint(mpi, petsc_flag):
 # finite and converge with refinement, which also requires the curvature correction (without it the divergence
 # error stays at ~0.3-0.5). `exp_jump=None` skips the jump error check, which is used for MPI runs as the jump
 # error skips faces on processor boundaries.
-def validate_div_result(exp_div, exp_jump):
+def validate_div_result(exp_div, exp_jump, exp_vdiv=None, exp_vjump=None):
+    """Check results of the divergence test
+
+    Expected values are the relative divergence and absolute jump errors of the gradient
+    field (`exp_div`, `exp_jump`) and the projected vector field with a nonzero H(Curl)
+    component (`exp_vdiv`, `exp_vjump`). `None` skips the corresponding check. The finite
+    difference check of the H(Curl) basis divergence is always performed.
+    """
     with open('hcurl_grad.results', 'r') as fid:
         its_test = int(fid.readline())
         div_test = float(fid.readline())
         jump_test = float(fid.readline())
+        vits_test = int(fid.readline())
+        vdiv_test = float(fid.readline())
+        vjump_test = float(fid.readline())
+        fd_test = float(fid.readline())
     retval = True
-    if its_test <= 0:
+    if its_test <= 0 or vits_test <= 0:
         print("FAILED: Projection solver did not converge!")
         retval = False
-    for name, val, exp_val in (("Divergence", div_test, exp_div), ("Jump", jump_test, exp_jump)):
+    if fd_test > 1.E-9:
+        print("FAILED: H(Curl) basis divergence does not match finite difference!")
+        print("  Relative error = {0}".format(fd_test))
+        retval = False
+    for name, val, exp_val in (("Divergence", div_test, exp_div), ("Jump", jump_test, exp_jump),
+                               ("Vector divergence", vdiv_test, exp_vdiv), ("Vector jump", vjump_test, exp_vjump)):
         if exp_val is None:
             continue
         # Exact cases only need to be at round-off/solver tolerance level
@@ -281,36 +297,42 @@ def validate_div_result(exp_div, exp_jump):
             print("  Expected = {0}".format(exp_val))
             print("  Actual =   {0}".format(val))
             retval = False
-    return retval, div_test, jump_test
+    return retval
 
 @pytest.mark.parametrize("mpi", (False, True))
 @pytest.mark.parametrize("grid_type", (1, 2))
-@pytest.mark.parametrize("order", (1, 2))
+@pytest.mark.parametrize("order", (1, 2, 3))
 def test_div_cube(order, grid_type, mpi):
-    """Divergence and jump errors are zero for an exactly represented gradient field on affine tet and hex cells."""
+    """Divergence and jump errors are zero for exactly represented gradient and vector fields on affine tet and hex cells."""
     nbase, nlev = single_level_mesh(2, mpi)
     assert hcurl_grad_setup(nbase, nlev, order, grid_type, div=True)
-    assert validate_div_result(0.0, 0.0)[0]
+    assert validate_div_result(0.0, 0.0, 0.0, 0.0)
 
 @pytest.mark.coverage
-@pytest.mark.parametrize("nlevels,order,grid_type,grid_order,exp_div,exp_jump", (
-    (2, 1, 1, 2, 1.761940E-01, 9.998385E-02),  # Curved tets
-    (3, 1, 1, 2, 7.244185E-02, 1.883735E-02),
-    (2, 2, 1, 2, 2.898409E-02, 1.361559E-02),
-    (2, 1, 2, 1, 0.0, 0.0),                    # Trilinear (non-affine) hexes
-    (3, 1, 2, 1, 0.0, 0.0),
-    (2, 1, 2, 2, 2.897193E-01, 1.734698E-01),  # Curved hexes
-    (3, 1, 2, 2, 8.994717E-02, 2.408136E-02),
+@pytest.mark.parametrize("nlevels,order,grid_type,grid_order,exp", (
+    (2, 1, 1, 2, (1.761940E-01, 9.998385E-02, 1.589763E-01, 6.582509E-02)),  # Curved tets
+    (3, 1, 1, 2, (7.244185E-02, 1.883735E-02, 7.137828E-02, 1.331403E-02)),
+    (2, 2, 1, 2, (2.898409E-02, 1.361559E-02, 3.663291E-02, 1.096541E-02)),
+    (2, 3, 1, 2, (0.0, 0.0, 3.831216E-03, 9.449246E-04)),
+    (2, 1, 2, 1, (0.0, 0.0, 4.129868E-02, 8.874498E-03)),                    # Trilinear (non-affine) hexes
+    (3, 1, 2, 1, (0.0, 0.0, 2.042931E-02, 3.448841E-03)),
+    (2, 2, 2, 1, (0.0, 0.0, 1.459734E-03, 5.450382E-04)),
+    (2, 1, 2, 2, (2.897193E-01, 1.734698E-01, 2.598901E-01, 7.932770E-02)),  # Curved hexes
+    (3, 1, 2, 2, (8.994717E-02, 2.408136E-02, 9.334404E-02, 1.394798E-02)),
 ))
-def test_div_sphere(nlevels, order, grid_type, grid_order, exp_div, exp_jump):
-    """Divergence and jump errors of an approximated gradient field on curved and non-affine sphere meshes."""
+def test_div_sphere(nlevels, order, grid_type, grid_order, exp):
+    """Divergence and jump errors of approximated gradient and vector fields on curved and non-affine sphere meshes."""
     assert hcurl_grad_setup(nlevels, nlevels, order, grid_type, div=True, sphere=True, grid_order=grid_order)
-    assert validate_div_result(exp_div, exp_jump)[0]
+    assert validate_div_result(*exp)
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("grid_type,grid_order,exp_div", ((1, 2, 1.761940E-01), (2, 1, 0.0), (2, 2, 2.897193E-01)))
-def test_div_sphere_mpi(grid_type, grid_order, exp_div):
+@pytest.mark.parametrize("grid_type,grid_order,exp_div,exp_vdiv", (
+    (1, 2, 1.761940E-01, 1.589763E-01),
+    (2, 1, 0.0, 4.129868E-02),
+    (2, 2, 2.897193E-01, 2.598901E-01)
+))
+def test_div_sphere_mpi(grid_type, grid_order, exp_div, exp_vdiv):
     """Same as test_div_sphere (linear elements) on two MPI processes, where the final mesh (nbase=1, nlevels=3)
-    matches the serial two-level case, so the divergence error must reproduce the serial value."""
+    matches the serial two-level case, so the divergence errors must reproduce the serial values."""
     assert hcurl_grad_setup(1, 3, 1, grid_type, div=True, sphere=True, grid_order=grid_order)
-    assert validate_div_result(exp_div, None)[0]
+    assert validate_div_result(exp_div, None, exp_vdiv, None)

@@ -556,7 +556,7 @@ real(r8), intent(in) :: x(2)
 real(r8) :: val
 integer(i4) :: i
 IF(k==m)THEN
-  i=2-MOD(k,2)
+  i=3-k ! Other coordinate
   val=d2hpoly_bary(inds(k),x(k))*hpoly_bary(inds(i),x(i))
 ELSE
   val=dhpoly_bary(inds(1),x(1))*dhpoly_bary(inds(2),x(2))

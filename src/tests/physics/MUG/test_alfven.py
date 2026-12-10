@@ -240,7 +240,7 @@ def test_hex_nl_r1_p2_mpi(mf,petsc_flag):
 #============================================================================
 # Divergence error monitor (xmhd_monitor_div), which must not change the solution. On the tetrahedral mesh the jump
 # error grows physically over the run (to ~3.4E-5) and is checked against its recorded final value, while the
-# divergence of the (nearly zero) Grad(H^1) component stays at ~2E-12. On the hexahedral cube mesh the wave is
+# divergence of the full field (H(Curl) + Grad(H^1) components) stays below ~1E-12. On the hexahedral cube mesh the wave is
 # represented exactly, so both errors stay at round-off and are bounded instead; an error in the face mapping or
 # geometry would give jump errors of order 1E-2.
 def test_nl_r1_p2_monitor_div():
@@ -249,7 +249,7 @@ def test_nl_r1_p2_monitor_div():
     verr_exp = 2.124825E-02
     result, std_out = alfven_setup(1,1,2,2,monitor_div=True,return_stdout=True)
     assert result
-    assert validate_div_monitor(std_out, max_div=1.E-10, exp_jump=3.418401E-05)
+    assert validate_div_monitor(std_out, max_div=1.E-11, exp_jump=3.418401E-05)
     assert validate_alfven(berr_exp,verr_exp)
 @pytest.mark.coverage
 def test_hex_nl_r1_p2_monitor_div():
