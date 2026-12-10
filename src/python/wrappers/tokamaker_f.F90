@@ -1985,6 +1985,10 @@ IF((settings%trace_type/=1).AND.(settings%trace_type/=3))THEN
   CALL copy_string('Invalid "trace_type", must be 1 (LSODE) or 3 (Runge-Kutta)',error_str)
   RETURN
 END IF
+IF((settings%lcfs_rule/=0).AND.(settings%lcfs_rule/=1))THEN
+  CALL copy_string('Invalid "lcfs_rule", must be 0 (point test) or 1 (cut-cell quadrature)',error_str)
+  RETURN
+END IF
 oft_env%pm=settings%pm
 tMaker_obj%device%free=settings%free_boundary
 tMaker_obj%device%target_weights(1)=settings%ffp_target_weight

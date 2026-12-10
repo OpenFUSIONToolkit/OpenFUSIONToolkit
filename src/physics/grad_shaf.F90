@@ -1857,12 +1857,14 @@ real(8), intent(out) :: itor !< Plasma toroidal current
 real(r8), pointer, dimension(:) :: btmp
 real(8) :: psitmp(1),goptmp(3,3),det,pt(3),v,t1,b_tmp,itor_loc,pani(2),bcross_kappa(1),gpsitmp(3)
 real(8), allocatable :: rhs_loc(:),cond_fac(:),rop(:)
-real(8), allocatable, target :: cut_pts(:,:),cut_wts(:)
-real(8), pointer, dimension(:,:) :: qpts
-real(8), pointer, dimension(:) :: qwts
-integer(4) :: j,m,l,k,nq,ncut_max,rule
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
+integer(4) :: j,m,l,k
+INTEGER(i4) :: nq,ncut_max,rule
 integer(4), allocatable :: j_lag(:)
-logical :: curved,clipped
+logical :: curved
+LOGICAL :: clipped
 type(oft_lag_brinterp), target :: psi_eval,bcross_kappa_fun
 type(oft_lag_bginterp), target :: psi_geval
 type(gs_factory), pointer :: device
@@ -3520,12 +3522,14 @@ REAL(8), INTENT(out) :: itor_ffp,itor_press,estore,dflux_ffp
 real(r8), pointer, dimension(:) :: atmp,btmp,b2tmp,b3tmp
 real(8) :: psitmp,gpsitmp(3),goptmp(3,3),det,pt(3),v,ffp(3),t1,gop(3),bcross_kappa(1),pani(2),fpsi(2),ppsi(2)
 real(8), allocatable :: rhs_loc(:,:),cond_fac(:),rop(:),vcache(:)
-real(8), allocatable, target :: cut_pts(:,:),cut_wts(:)
-real(8), pointer, dimension(:,:) :: qpts
-real(8), pointer, dimension(:) :: qwts
-integer(4) :: j,m,l,nq,ncut_max,rule
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
+integer(4) :: j,m,l
+INTEGER(i4) :: nq,ncut_max,rule
 integer(4), allocatable :: j_lag(:)
-logical :: curved,clipped,in_plasma
+logical :: curved
+LOGICAL :: clipped,in_plasma
 type(oft_lag_brinterp) :: bcross_kappa_fun
 type(gs_factory), pointer :: device
 t1=omp_get_wtime()
@@ -3959,16 +3963,17 @@ nout=0
 DO ii=1,n
   i2=MOD(ii,n)+1
   IF(fv(ii)>0.d0)THEN
+    IF(nout>=SIZE(pout,2))CALL oft_abort('Polygon size exceeded','gs_cut_cell_rule',__FILE__)
     nout=nout+1
     pout(:,nout)=p(:,ii)
   END IF
   IF((fv(ii)>0.d0).NEQV.(fv(i2)>0.d0))THEN
     s=fv(ii)/(fv(ii)-fv(i2))
+    IF(nout>=SIZE(pout,2))CALL oft_abort('Polygon size exceeded','gs_cut_cell_rule',__FILE__)
     nout=nout+1
     pout(:,nout)=p(:,ii)+s*(p(:,i2)-p(:,ii))
   END IF
 END DO
-IF(nout>=maxv)CALL oft_abort('Polygon size exceeded','gs_cut_cell_rule',__FILE__)
 END SUBROUTINE clip_poly
 !> Twice the signed area of a polygon in the first two logical coordinates (1 for the whole cell)
 FUNCTION poly_area(n,p) RESULT(a)
@@ -4134,11 +4139,12 @@ type(oft_lag_brinterp), target :: psi_eval,bcross_kappa_fun
 type(oft_lag_bginterp), target :: psi_geval
 real(8) :: itor_loc,goptmp(3,3),v,psitmp(1),bcross_kappa(1),H,ani_fac,pani(2)
 real(8) :: pt(3),curr_cent(2)
-real(8), allocatable, target :: cut_pts(:,:),cut_wts(:)
-real(8), pointer, dimension(:,:) :: qpts
-real(8), pointer, dimension(:) :: qwts
-integer(4) :: i,m,nq,rule
-logical :: clipped
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
+integer(4) :: i,m
+INTEGER(i4) :: nq,ncut_max,rule
+LOGICAL :: clipped
 type(gs_factory), pointer :: device
 IF(.NOT.self%has_plasma)THEN
   IF(PRESENT(centroid))centroid = 0.d0
@@ -4160,8 +4166,8 @@ END IF
 !---
 itor=0.d0
 curr_cent=0.d0
-CALL gs_plasma_rule_setup(self,rule,nq,clipped)
-ALLOCATE(cut_pts(3,nq),cut_wts(nq)) ! Empty without cut cells
+CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
+ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 do i=1,device%fe_rep%mesh%nc
   IF(device%fe_rep%mesh%reg(i)/=1)CYCLE
   CALL gs_plasma_cell_quad(self,i,rule,psi_eval%vals,cut_pts,cut_wts,nq,qpts,qwts)
@@ -4872,11 +4878,12 @@ real(8) :: dflux !< Toroidal flux increment due to plasma
 type(oft_lag_brinterp), target :: psi_eval
 real(8) :: goptmp(3,3),v,psitmp(1),pt(3)
 real(8) :: Btor
-real(8), allocatable, target :: cut_pts(:,:),cut_wts(:)
-real(8), pointer, dimension(:,:) :: qpts
-real(8), pointer, dimension(:) :: qwts
-integer(4) :: i,m,nq,ncut_max,rule
-logical :: clipped
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
+integer(4) :: i,m
+INTEGER(i4) :: nq,ncut_max,rule
+LOGICAL :: clipped
 type(gs_factory), pointer :: device
 device=>self%device
 !---

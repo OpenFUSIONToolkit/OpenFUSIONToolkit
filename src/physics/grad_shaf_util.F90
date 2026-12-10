@@ -224,11 +224,12 @@ type(oft_lag_brinterp) :: psi_eval,bcross_kappa_fun
 type(oft_lag_bginterp) :: psi_geval
 real(8) :: itor_loc,goptmp(3,3),v,psitmp(1),gpsitmp(3),fpsi
 real(8) :: pt(3),curr_cent(2),Btor,Bpol(2),pani(2),bcross_kappa(1)
-real(8), allocatable, target :: cut_pts(:,:),cut_wts(:)
-real(8), pointer, dimension(:,:) :: qpts
-real(8), pointer, dimension(:) :: qwts
-integer(4) :: i,m,nq,ncut_max,rule
-logical :: clipped
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
+integer(4) :: i,m
+INTEGER(i4) :: nq,ncut_max,rule
+LOGICAL :: clipped
 class(oft_bmesh), pointer :: smesh
 type(gs_factory), pointer :: device
 !---
@@ -343,11 +344,12 @@ real(8) :: goptmp(3,3)
 real(8) :: v ! volume
 real(8) :: pt(3) ! radial coordinate
 real(8) :: psitmp(1) ! magnetic flux coordinate
-real(8), allocatable, target :: cut_pts(:,:),cut_wts(:)
-real(8), pointer, dimension(:,:) :: qpts
-real(8), pointer, dimension(:) :: qwts
-integer(4) :: i,m,nq,rule
-logical :: clipped
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
+integer(4) :: i,m
+INTEGER(i4) :: nq,ncut_max,rule
+LOGICAL :: clipped
 class(oft_bmesh), pointer :: smesh
 type(gs_factory), pointer :: device
 !---
@@ -363,8 +365,8 @@ eta_jsq = 0.d0
 I_NI = 0.d0
 itor = 0.d0
 vloop = 0.d0
-CALL gs_plasma_rule_setup(self,rule,nq,clipped)
-ALLOCATE(cut_pts(3,nq),cut_wts(nq)) ! Empty without cut cells
+CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
+ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 !!$omp parallel do private(m,goptmp,v,psitmp,gpsitmp,pt,itor_loc) &
 !!$omp reduction(+:itor) reduction(+:vol) &
 do i=1,smesh%nc

@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # TokaMaker tests: cut-cell quadrature of the plasma integrals at the LCFS (setting `lcfs_rule`)
+import ctypes
 import pytest
 import numpy as np
 from tokamaker_testing import (mp_run, validate_dict, ITER_eq_dict, ITER_isoflux_pts, ITER_x_point,
@@ -12,6 +13,7 @@ from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
 from OpenFUSIONToolkit.TokaMaker._core import tokamaker_settings
+from OpenFUSIONToolkit.TokaMaker._interface import tokamaker_set_settings
 from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
 from OpenFUSIONToolkit.TokaMaker.util import create_power_flux_fun
 from OpenFUSIONToolkit.TokaMaker.reconstruction import reconstruction
@@ -170,7 +172,8 @@ def run_ITER_edge_case(mesh_resolution,mp_q):
 
 def run_ITER_edge_td(op_rule,test_type,mp_q):
     '''The edge case of `run_ITER_edge_case` (solved with cut cells), followed with `lcfs_rule = op_rule` by an
-    undriven time-dependent step (`test_type = 'td'`) or a linear stability analysis (`'stab'`)'''
+    undriven time-dependent step (`test_type = 'td'`), a linear stability analysis (`'stab'`) or the loop voltage
+    (`'vloop'`)'''
     try:
         create_ITER_mesh()
     except Exception as e:
@@ -185,6 +188,15 @@ def run_ITER_edge_td(op_rule,test_type,mp_q):
         return
     mygs.settings.lcfs_rule = op_rule
     mygs.update_settings()
+    if test_type == 'vloop':
+        # Loop voltage for a resistivity profile, then with the point test on the same psi
+        mygs.set_resistivity({'type': 'linterp', 'x': np.array([0.0,0.5,1.0]), 'y': np.array([1.E-8,2.E-8,1.E-7])})
+        vloop = mygs.calc_loopvoltage()
+        mygs.settings.lcfs_rule = 0
+        mygs.update_settings()
+        mp_q.put([{'vloop': vloop, 'vloop_point': vloop/mygs.calc_loopvoltage()-1.0}])
+        oftpy_dump_cov()
+        return
     if test_type == 'stab':
         growth_rates, _ = mygs.compute_linear_stability(1.E2,5,False)
         mp_q.put([{'gamma': growth_rates}])
@@ -247,6 +259,27 @@ def run_ITER_growth(case,mp_q):
     oftpy_dump_cov()
 
 
+def run_lcfs_rule_wrapper(mp_q):
+    '''Pass settings straight to the Fortran wrapper (`tokamaker_set_settings`), bypassing the Python check, with a
+    valid and an invalid `lcfs_rule`; returns the error strings'''
+    try:
+        create_ITER_mesh()
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2)
+    errors = {}
+    for rule in (1, 2):
+        c_settings = mygs.settings.get_c_struct(myOFT)
+        c_settings.lcfs_rule = rule
+        error_string = myOFT.get_c_errorbuff()
+        tokamaker_set_settings(mygs._tMaker_ptr,ctypes.byref(c_settings),error_string)
+        errors[rule] = error_string.value.decode()
+    mp_q.put([errors])
+
+
 def run_DIIID_xpoint_pair_cut_cells(mp_q):
     # The case of test_TokaMaker_xpoint_cut.py (DIII-D example mesh, a second lower X-point 9 cm from the active one,
     # which skews the active X-point's core axis), solved with cut cells
@@ -295,16 +328,26 @@ def run_DIIID_xpoint_pair_cut_cells(mp_q):
 
 
 def test_lcfs_rule_setting():
-    '''`lcfs_rule` defaults to the cut-cell quadrature (1); the point test (0) is the only other value'''
+    '''`lcfs_rule` defaults to the cut-cell quadrature (1); the point test (0) is the only other value, and it
+    must be an integer (NumPy integers included; floats and booleans raise ValueError)'''
     settings = tokamaker_settings()
     assert settings.lcfs_rule == 1
-    for rule in (0, 1):
+    for rule in (0, 1, np.int64(0), np.int32(1)):
         settings.lcfs_rule = rule
         assert settings.get_c_struct(None).lcfs_rule == rule
-    for rule in (-1, 2, True):
+    for rule in (-1, 2, True, np.True_, 1.0, 0.0, '1', None):
         settings.lcfs_rule = rule
         with pytest.raises(ValueError):
             settings.get_c_struct(None)
+
+
+def test_lcfs_rule_wrapper():
+    '''The Fortran wrapper rejects an invalid `lcfs_rule` with an error string (as for `trace_type`) instead of
+    reaching `oft_abort` at the first solve'''
+    results = mp_run(run_lcfs_rule_wrapper,(),timeout=60)
+    assert results is not None
+    assert results[0][1] == ''
+    assert 'lcfs_rule' in results[0][2]
 
 
 @pytest.mark.coverage
@@ -366,6 +409,16 @@ def test_ITER_edge_td_balance():
     results_pt = mp_run(run_ITER_edge_td,(0,'td'),timeout=60)
     assert results_pt is not None
     assert results_pt[0]['dpsi'] > 30.0*results[0]['dpsi']
+
+
+@pytest.mark.coverage
+def test_ITER_edge_loopvoltage():
+    '''Loop voltage (`calc_loopvoltage`, an integral over the plasma part of the cut cells) of the cut-cell edge
+    equilibrium of test_ITER_edge_cut_cells for a resistivity profile, against a reference value, and against the
+    point test on the same psi, which differs only by the boundary discretization (4.5e-6 relative)'''
+    results = mp_run(run_ITER_edge_td,(1,'vloop'),timeout=60)
+    assert validate_dict(results,{'vloop': 0.815275})
+    assert abs(results[0]['vloop_point']) < 1.E-4
 
 
 @pytest.mark.coverage
