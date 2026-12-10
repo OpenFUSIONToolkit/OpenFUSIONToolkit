@@ -211,6 +211,7 @@ def validate_interp(resfile, nvals=1, tol=1.E-12):
 
 #============================================================================
 # Geometric MG on hexahedral meshes
+@pytest.mark.coverage
 def test_hex_r3_p2_hmg(petsc_flag=False):
     '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
     multi_level(3, 2, 14, 2.4107779811264456E-005, grid_type=2, petsc=petsc_flag, hmg=True)

@@ -286,6 +286,7 @@ def test_hex_r4_p2_hmg_serial(petsc_flag=False):
 
 #============================================================================
 # Geometric MG interpolation reproduces coarse fields exactly (Grad(H^1) potential and full field)
+@pytest.mark.coverage
 @pytest.mark.parametrize("mpi", (False, True))
 @pytest.mark.parametrize("grid_type", (1, 2))
 def test_mg_interp(grid_type, mpi):
