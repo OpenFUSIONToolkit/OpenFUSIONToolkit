@@ -28,7 +28,7 @@ USE tracing_2d, ONLY: active_tracer, tracinginv_fs, set_tracer
 USE mhd_utils, ONLY: mu0
 USE oft_gs, ONLY: gs_factory, flux_func, gs_dflux, gs_itor_nl, gs_test_bounds, gs_b_interp, &
   gsinv_interp, gs_psi2r, gs_psi2pt, gs_epsilon, gs_update_bounds, gs_bcrosskappa, qprof_backend, gs_fpol, gs_ffprim_pprime, &
-  gs_trace_tol, max_xpoints
+  gs_trace_tol
 USE oft_gs_contour, ONLY: gs_rays_contour
 USE oft_gs_profiles
 USE grad_shaf_prof_phys, ONLY: jphi_flux_func
@@ -945,9 +945,7 @@ end subroutine gs_load_tokamaker
 !> Save an inverse-equilibrium (flux-coordinate) file, Fortran unformatted
 !!
 !! Surfaces at polar angles about the O-point from the contour quadrature (tracer as fallback): uniform
-!! (@p theta_mode = 0) or packed toward the X-point(s) (@p theta_mode = 1, see @ref ifile_theta_nodes). The default
-!! (@p theta_mode = 2) packs a diverted equilibrium and samples a limited one uniformly; this default changed from
-!! uniform angles, and @p theta_mode = 0 writes the earlier files exactly. Either way each point is found on its flux
+!! (@p theta_mode = 0, default) or adaptive (@p theta_mode = 1, see below). Either way each point is found on its flux
 !! surface of the FE solution. The last poloidal point repeats the first.
 !! Records (r8, or r4 if @p single_prec):
 !! 1. npsi, ntheta (i4)
@@ -957,14 +955,10 @@ end subroutine gs_load_tokamaker
 !! 10. [psi_axis, psi_LCFS], unpadded (only if @p psi_bounds)
 !! Flux points: see @ref ifile_psi_nodes, or @p psi_nodes if present.
 !!
-!! X-point packing needs a diverted equilibrium: it puts a bump at the active X-point and at any other tracked
-!! X-point whose normalized flux is within `xpt_dn_window` of the LCFS (double null). For a limited plasma
-!! @p theta_mode = 1 fails (error, no file written), while the default @p theta_mode = 2 uses uniform angles.
-!!
-!! Adaptive sampling (@p theta_mode = 3) needs no X-point and no shape information: the outermost surface of the file
+!! Adaptive sampling (@p theta_mode = 1) needs no X-point and no shape information: the outermost surface of the file
 !! is found at `MAX(4096,2(ntheta-1))` uniform polar angles and @ref ifile_adapt_theta places its points by
 !! equidistributing arc length plus the turning angle of the surface and the variation of \f$ \ln|\nabla\psi| \f$
-!! along it (weight @p adapt_wt). Their polar angles are then used on every surface, as for X-point packing, so that
+!! along it (weight @p adapt_wt). Their polar angles are then used on every surface, so that
 !! the lines of constant poloidal index are rays from the O-point and vary smoothly from surface to surface (angles
 !! chosen surface by surface do not, and spoil codes that interpolate across surfaces). Since the outermost surface is
 !! the one closest to any X-point, it sets the packing the whole file needs. The reference surface comes from the
@@ -972,7 +966,7 @@ end subroutine gs_load_tokamaker
 !! solved equilibrium the call fails before anything is written.
 !---------------------------------------------------------------------------
 subroutine gs_save_ifile(gseq,filename,npsi,ntheta,psi_pad,lcfs_press,pack_lcfs,single_prec,profile_derivs,psi_bounds,error_str, &
-  axis_pack,theta_mode,xpt_amp,xpt_width,psi_nodes,adapt_wt)
+  axis_pack,theta_mode,psi_nodes,adapt_wt)
 class(gs_equil), intent(inout) :: gseq !< G-S object
 CHARACTER(LEN=OFT_PATH_SLEN), intent(in) :: filename !< Output filename
 integer(4), intent(in) :: npsi !< Number of points in flux coordinate
@@ -985,15 +979,12 @@ LOGICAL, OPTIONAL, INTENT(in) :: profile_derivs !< Append F*dF/dpsi and dp/dpsi 
 LOGICAL, OPTIONAL, INTENT(in) :: psi_bounds !< Append the unpadded [psi_axis, psi_LCFS] record? (extends the format)
 CHARACTER(LEN=OFT_ERROR_SLEN), OPTIONAL, INTENT(out) :: error_str !< Error message (empty on success)
 REAL(8), OPTIONAL, INTENT(in) :: axis_pack !< Normalized flux of the innermost surface of a geometric axis zone (<= 0: none)
-INTEGER(4), OPTIONAL, INTENT(in) :: theta_mode !< Poloidal sampling: 0 uniform polar angle, 1 packed toward the X-point(s),
-!< 2 (default) packed if diverted, uniform if limited, 3 adaptive (see @ref ifile_adapt_theta)
-REAL(8), OPTIONAL, INTENT(in) :: xpt_amp !< X-point packing: relative point-density increase at the X-point (default 7)
-REAL(8), OPTIONAL, INTENT(in) :: xpt_width !< X-point packing: Gaussian width in polar angle [rad] (default 0.1)
+INTEGER(4), OPTIONAL, INTENT(in) :: theta_mode !< Poloidal sampling: 0 (default) uniform polar angle, 1 adaptive
+!< (see @ref ifile_adapt_theta)
 REAL(8), OPTIONAL, INTENT(in) :: psi_nodes(npsi) !< Explicit flux points in normalized flux (0 = axis first, strictly
 !< increasing, last < 1); overrides @p psi_pad, @p pack_lcfs and @p axis_pack
 REAL(8), OPTIONAL, INTENT(in) :: adapt_wt !< Adaptive sampling: weight \f$ c \ge 0 \f$ of the shape terms (default 0.5)
 INTEGER(4), PARAMETER :: adapt_nsurf = 8 !< Adaptive sampling: outermost surfaces tried for the reference surface
-REAL(8), PARAMETER :: xpt_dn_window = 1.d-2 !< Other X-points within this normalized flux of the LCFS also get a bump
 type(gsinv_interp), pointer :: field
 type(oft_lag_brinterp) :: psi_int
 type(oft_lag_bginterp) :: psi_geval
@@ -1002,9 +993,9 @@ real(8) :: raxis,zaxis,f(3),pt(3),rmax,x1,x2,xr,xa,bounds(2)
 real(8), allocatable :: ptout(:,:)
 real(8), allocatable :: rout(:,:),zout(:,:),cout(:,:),psi_q(:),rzc(:,:,:),qf(:),un(:),th(:)
 real(8), parameter :: tol=1.d-10
-real(8) :: pad,amp,wid,thx(max_xpoints),px,awt
+real(8) :: pad,awt
 real(8), allocatable :: rz1(:,:,:),qf1(:)
-integer(4) :: j,k,cell,io_unit,ierr,tmode,nxb,m1,i0,i1
+integer(4) :: j,k,cell,io_unit,ierr,tmode,m1,i0,i1
 LOGICAL :: do_pack,save_single,save_derivs,save_bounds,cc_done(npsi)
 LOGICAL, allocatable :: ok1(:)
 CHARACTER(LEN=OFT_ERROR_SLEN) :: err_msg
@@ -1023,27 +1014,19 @@ IF(PRESENT(pack_lcfs))do_pack=pack_lcfs
 IF(PRESENT(single_prec))save_single=single_prec
 IF(PRESENT(profile_derivs))save_derivs=profile_derivs
 IF(PRESENT(psi_bounds))save_bounds=psi_bounds
-tmode=2; amp=7.d0; wid=0.1d0; awt=0.5d0
+tmode=0; awt=0.5d0
 IF(PRESENT(theta_mode))tmode=theta_mode
 IF(PRESENT(adapt_wt))awt=adapt_wt
-IF(PRESENT(xpt_amp))amp=xpt_amp
-IF(PRESENT(xpt_width))wid=xpt_width
 pad=psi_pad
 !---Check options
 err_msg=""
-IF((tmode<0).OR.(tmode>3))THEN
-  err_msg="theta_mode must be 0 (uniform), 1 (X-point packed), 2 (auto) or 3 (adaptive)"
-ELSE IF(((tmode==1).OR.(tmode==2)).AND.(.NOT.(amp>=0.d0)))THEN
-  err_msg="X-point packing needs xpt_amp >= 0"
-ELSE IF(((tmode==1).OR.(tmode==2)).AND.(.NOT.((wid>0.d0).AND.(wid<=pi))))THEN
-  err_msg="X-point packing needs 0 < xpt_width <= pi"
-ELSE IF((tmode==1).AND.(ntheta<3))THEN
-  err_msg="X-point packing needs ntheta >= 3"
-ELSE IF((tmode==3).AND.(.NOT.(awt>=0.d0)))THEN
+IF((tmode<0).OR.(tmode>1))THEN
+  err_msg="theta_mode must be 0 (uniform) or 1 (adaptive)"
+ELSE IF((tmode==1).AND.(.NOT.(awt>=0.d0)))THEN
   err_msg="adaptive sampling needs adapt_wt >= 0"
-ELSE IF((tmode==3).AND.(ntheta<3))THEN
+ELSE IF((tmode==1).AND.(ntheta<3))THEN
   err_msg="adaptive sampling needs ntheta >= 3"
-ELSE IF((tmode==3).AND.((qprof_backend/=0).OR.(.NOT.(gseq%plasma_bounds(1)>-1.d98))))THEN
+ELSE IF((tmode==1).AND.((qprof_backend/=0).OR.(.NOT.(gseq%plasma_bounds(1)>-1.d98))))THEN
   err_msg="theta_sampling='adaptive' requires the contour method (qprof_backend=0) and the plasma bounds of a " &
     //"solved equilibrium; it has no field-line tracer path"
 ELSE IF(PRESENT(psi_nodes))THEN
@@ -1065,7 +1048,6 @@ IF(err_msg/="")THEN
   END IF
   CALL oft_abort(TRIM(err_msg),'gs_save_ifile',__FILE__)
 END IF
-IF((tmode==2).AND.(ntheta<3))tmode=0
 !---Flux points
 ALLOCATE(un(npsi))
 IF(PRESENT(psi_nodes))THEN
@@ -1102,49 +1084,9 @@ xr = (x2-x1)
 !
 psi_int%u=>gseq%psi
 CALL psi_int%setup(device%fe_rep)
-!---Poloidal angles packed toward the X-point(s) on the LCFS (auto: only if diverted)
-IF((tmode==1).OR.(tmode==2))THEN
-  nxb=0
-  IF(gseq%diverted.AND.(gseq%nx_points>0).AND.(gseq%plasma_bounds(1)>-1.d98))THEN
-    DO j=1,gseq%nx_points
-      IF(j<gseq%nx_points)THEN ! Active X-point is last; others only if near the LCFS in flux
-        cell=0
-        pt=[gseq%x_points(1,j),gseq%x_points(2,j),0.d0]
-        CALL bmesh_findcell(device%mesh,cell,pt,f)
-        IF( (MAXVAL(f)>1.d0+tol) .OR. (MINVAL(f)<-tol) )CYCLE
-        CALL psi_int%interp(cell,f,gop,psi_surf)
-        px=(gseq%plasma_bounds(2)-psi_surf(1))/(gseq%plasma_bounds(2)-gseq%plasma_bounds(1))
-        IF(ABS(px-1.d0)>xpt_dn_window)CYCLE
-      END IF
-      nxb=nxb+1
-      thx(nxb)=MODULO(ATAN2(gseq%x_points(2,j)-zaxis,gseq%x_points(1,j)-raxis),2.d0*pi)
-    END DO
-  END IF
-  IF((nxb==0).AND.(tmode==2))THEN
-    tmode=0 ! Limited: uniform angles
-  ELSE IF(nxb==0)THEN
-    CALL psi_int%delete()
-    DEALLOCATE(un)
-    err_msg="X-point packing (theta_mode=1) needs a diverted equilibrium; this one is limited"
-    IF(PRESENT(error_str))THEN
-      error_str=err_msg
-      CALL oft_decrease_indent
-      RETURN
-    END IF
-    CALL oft_abort(TRIM(err_msg),'gs_save_ifile',__FILE__)
-  END IF
-  IF(tmode>=1)THEN
-    tmode=1
-    ALLOCATE(th(ntheta-1))
-    CALL ifile_theta_nodes(ntheta-1,nxb,thx(1:nxb),amp,wid,th)
-    IF(oft_debug_print(1))THEN
-      WRITE(*,'(2A,I2,A,2ES11.3)')oft_indent,'X-point packing: ',nxb,' bump(s), amp, width = ',amp,wid
-    END IF
-  END IF
-END IF
 !---Adaptive sampling: angles from the outermost surface (first one the contour accepts, among the last adapt_nsurf),
-!---then used on every surface as for X-point packing
-IF(tmode==3)THEN
+!---then used on every surface
+IF(tmode==1)THEN
   m1=MAX(4096,2*(ntheta-1))
   i0=MAX(2,npsi-adapt_nsurf+1)
   ALLOCATE(psi_q(npsi-i0+1),rz1(2,m1,npsi-i0+1),qf1(npsi-i0+1),ok1(npsi-i0+1))
@@ -1163,7 +1105,6 @@ IF(tmode==3)THEN
     CALL ifile_adapt_surface(device%mesh,psi_geval,m1,rz1(:,:,i1),awt,ntheta-1,th)
     IF(oft_debug_print(1))WRITE(*,'(2A,ES11.3,A,F10.6)')oft_indent,'Adaptive sampling: weight = ',awt, &
       ', reference surface (contour flux coordinate) ',psi_q(i1)
-    tmode=1
   END IF
   DEALLOCATE(psi_q,rz1,qf1,ok1)
   IF(i1==0)THEN
@@ -1477,55 +1418,6 @@ f=s
 IF(pack)f=1.d0-(1.d0-s)**2
 END FUNCTION pfun
 END SUBROUTINE ifile_psi_nodes
-!------------------------------------------------------------------------------
-!> i-file polar angles about the O-point packed toward the X-point direction(s)
-!!
-!! Point density in polar angle \f$ \theta \f$ (from +R) proportional to
-!! \f$ w(\theta) = 1 + A \sum_i \exp[-\Delta_i^2/(2\sigma^2)] \f$, \f$ \Delta_i \f$ the periodic distance to
-!! \f$ \theta_{x,i} \f$: \f$ \theta_k \f$ solves \f$ W(\theta_k) = (k-1)\,W(2\pi)/n \f$, \f$ W(\theta)=\int_0^\theta w \f$
-!! (closed form with erf, Gaussian images to \f$ \pm 3 \f$ periods), so \f$ \theta_1 = 0 \f$ as for uniform angles and the
-!! angles increase strictly in \f$ [0,2\pi) \f$. \f$ A=0 \f$ gives uniform angles up to rounding.
-!------------------------------------------------------------------------------
-SUBROUTINE ifile_theta_nodes(n,nx,thx,amp,wid,th)
-INTEGER(i4), INTENT(in) :: n !< Number of angles (the periodic end point is not included)
-INTEGER(i4), INTENT(in) :: nx !< Number of X-point directions
-REAL(r8), INTENT(in) :: thx(nx) !< X-point polar angles [rad]
-REAL(r8), INTENT(in) :: amp !< Peak relative density increase \f$ A \ge 0 \f$
-REAL(r8), INTENT(in) :: wid !< Gaussian width \f$ \sigma \f$ [rad], in \f$ (0,\pi] \f$
-REAL(r8), INTENT(out) :: th(n) !< Angles [rad]
-REAL(r8) :: wtot,tgt,lo,hi,mid
-INTEGER(i4) :: k,it
-wtot=wcum(2.d0*pi)
-th(1)=0.d0
-DO k=2,n
-  tgt=wtot*REAL(k-1,r8)/REAL(n,r8)
-  lo=0.d0; hi=2.d0*pi
-  DO it=1,200
-    mid=0.5d0*(lo+hi)
-    IF((mid<=lo).OR.(mid>=hi))EXIT
-    IF(wcum(mid)<tgt)THEN
-      lo=mid
-    ELSE
-      hi=mid
-    END IF
-  END DO
-  th(k)=0.5d0*(lo+hi)
-END DO
-CONTAINS
-!> \f$ W(\theta) = \int_0^\theta w \f$
-PURE FUNCTION wcum(t) RESULT(w)
-REAL(r8), INTENT(in) :: t
-REAL(r8) :: w,c
-INTEGER(i4) :: i,m
-c=amp*wid*SQRT(pi/2.d0)
-w=t
-DO i=1,nx
-  DO m=-3,3
-    w=w+c*(ERF((t-thx(i)+2.d0*pi*m)/(SQRT(2.d0)*wid))-ERF((-thx(i)+2.d0*pi*m)/(SQRT(2.d0)*wid)))
-  END DO
-END DO
-END FUNCTION wcum
-END SUBROUTINE ifile_theta_nodes
 !------------------------------------------------------------------------------
 !> Adaptive i-file polar angles of one closed flux surface, from its points at uniform polar angle
 !!

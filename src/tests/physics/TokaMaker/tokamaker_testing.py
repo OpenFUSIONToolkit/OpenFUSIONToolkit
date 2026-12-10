@@ -173,28 +173,6 @@ def ifile_q_geom(mygs,ifile,grad_floor=1.E-6):
     return q
 
 
-def xpoint_theta(n,thx,amp,wid):
-    r"""Polar angles of X-point packing (reference for `save_ifile(theta_sampling='xpoint')`), n points from 0
-
-    Density \f$ \propto 1 + A \sum_i \exp[-\Delta_i^2/(2\sigma^2)] \f$ with periodic \f$ \Delta_i = \theta - \theta_{x,i} \f$.
-    """
-    from scipy.special import erf
-    def wcum(t):
-        w = t.copy()
-        for tx in thx:
-            for m in range(-3,4):
-                w += amp*wid*np.sqrt(np.pi/2.0)*(erf((t-tx+2*np.pi*m)/(np.sqrt(2.0)*wid))-erf((-tx+2*np.pi*m)/(np.sqrt(2.0)*wid)))
-        return w
-    tgt = wcum(np.r_[2.0*np.pi])[0]*np.arange(n)/n
-    lo, hi = np.zeros(n), 2.0*np.pi*np.ones(n)
-    for _ in range(80):
-        mid = 0.5*(lo+hi)
-        below = wcum(mid) < tgt
-        lo = np.where(below,mid,lo)
-        hi = np.where(below,hi,mid)
-    return 0.5*(lo+hi)
-
-
 def validate_ifile(ifile_test,ifile_ref,helicity=1.0):
     '''Compare an i-file against a reference (relative paths are in the TokaMaker test folder)'''
     from OpenFUSIONToolkit.TokaMaker.util import read_ifile
