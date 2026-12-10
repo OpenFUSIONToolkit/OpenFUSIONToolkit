@@ -362,7 +362,7 @@ class PlasmaCircuit:
                      dt                                     dt
 
     Coil currents I_coil [nt, nc] (per turn, linear between the times t_coil [s]); L_units [nu, nu] and
-    R_seg [ns] the machine's unit inductances (per turn) and structure-mode resistances; M_p [nu] the mutual
+    R_s [ns] the machine's unit inductances (per turn) and structure-mode resistances; M_p [nu] the mutual
     inductance of 1 A of plasma current with 1 A per turn in each unit. L_p, R_p come from the plasma model.
 
     The plasma's position is fixed (M_p constant) unless move() sets M_p(t) linear over an interval;
@@ -371,10 +371,10 @@ class PlasmaCircuit:
     and the structure (K22 eq. 7) is V_ext = -(M_pc dI_c/dt + M_ps dI_s/dt + dM_pc/dt I_c + dM_ps/dt I_s).
     """
 
-    def __init__(self, L_units, R_seg, nc, M_p, t_coil, I_coil):
-        self.nc, self.ns = nc, len(R_seg)
+    def __init__(self, L_units, R_s, nc, M_p, t_coil, I_coil):
+        self.nc, self.ns = nc, len(R_s)
         self.M_ss, self.M_sc = L_units[nc:, nc:], L_units[nc:, :nc]
-        self.R_s = np.asarray(R_seg, float)
+        self.R_s = np.asarray(R_s, float)
         self.t_coil, self.I_coil = np.asarray(t_coil, float), np.asarray(I_coil, float)
         self.dI_coil = np.diff(self.I_coil, axis=0) / np.diff(self.t_coil)[:, None]
         self.K_ss = np.linalg.inv(self.M_ss)
@@ -435,7 +435,7 @@ class PlasmaCircuit:
         return dIs, dIp, V_ext
 
     def vacuum(self, t0, t1, I_s0=None, rtol=1e-8):
-        """Segment currents [ns] at t1 with no plasma, starting from I_s0 (default 0) at t0."""
+        """Structure-mode currents [ns] at t1 with no plasma, starting from I_s0 (default 0) at t0."""
         def f(t, I_s):
             return self.K_ss @ (-self.M_sc @ self.coil_rate(t) - self.R_s * I_s)
         x0 = np.zeros(self.ns) if I_s0 is None else I_s0
