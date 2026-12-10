@@ -14,6 +14,7 @@ import tarfile
 import re
 import shlex
 import socket
+import ssl
 import argparse
 import math
 import hashlib
@@ -101,8 +102,10 @@ def fetch_file(url, file, headers={'User-Agent' : "Magic Browser"}):
             handle.write(full_buf)
 
 
-# Download errors from the network (local I/O errors, eg. a full disk, are not included)
-NETWORK_ERRORS = (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.timeout)
+# Download errors from the network (local I/O errors, eg. a full disk, are not included); TLS errors
+# while reading the response (eg. a dropped connection) are raised directly, not as URLError
+NETWORK_ERRORS = (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.timeout,
+                  ssl.SSLError)
 
 
 def fetch_with_retry(url, file, nretry=2):
