@@ -423,6 +423,37 @@ def eval_green(x,xc):
         return vals*mu0
 
 
+def eval_poloidal_field(tMaker_obj,psi,pts):
+    r'''! Evaluate poloidal flux and field of nodal flux vectors at arbitrary points
+
+    Uses the finite-element interpolation of each vector, with \f$ B_R = -(\partial \psi / \partial Z) / R \f$ and
+    \f$ B_Z = (\partial \psi / \partial R) / R \f$. Any flux can be evaluated, eg. that of a single coil, a wall mode or
+    the plasma alone, not only that of the present equilibrium.
+
+    @param tMaker_obj TokaMaker object
+    @param psi Poloidal flux [np] or [nvec,np] (Wb/rad)
+    @param pts Evaluation points [npts,2] (R, Z; m)
+    @result \f$ \psi \f$ (Wb/rad), \f$ B_R \f$ (T), \f$ B_Z \f$ (T), each [npts] or [nvec,npts] (as `psi`)
+    '''
+    if tMaker_obj.settings.mirror_mode:
+        raise ValueError('Mirror mode not supported')
+    psi = numpy.asarray(psi,dtype=numpy.float64)
+    psi_vecs = numpy.atleast_2d(psi)
+    pts = numpy.atleast_2d(numpy.asarray(pts,dtype=numpy.float64))
+    psi_out = numpy.zeros((psi_vecs.shape[0],pts.shape[0]))
+    br_out = numpy.zeros((psi_vecs.shape[0],pts.shape[0]))
+    bz_out = numpy.zeros((psi_vecs.shape[0],pts.shape[0]))
+    for i, psi_vec in enumerate(psi_vecs):
+        psi_vec = numpy.ascontiguousarray(psi_vec)
+        psi_out[i,:] = tMaker_obj.get_field_eval('eval',values=psi_vec).eval(pts)[:,0]
+        grad = tMaker_obj.get_field_eval('grad',values=psi_vec).eval(pts)
+        br_out[i,:] = -grad[:,1]/pts[:,0]
+        bz_out[i,:] = grad[:,0]/pts[:,0]
+    if psi.ndim == 1:
+        return psi_out[0], br_out[0], bz_out[0]
+    return psi_out, br_out, bz_out
+
+
 def compute_forces_components(tMaker_obj,psi,cell_centered=False):
     r'''! Compute terms needed for evaluating forces in passively conducting regions
 
@@ -503,8 +534,7 @@ class WallModeCircuit:
         # Quadrature: 3 interior points on every conductor cell
         cells = numpy.flatnonzero(numpy.isin(tMaker_obj.reg,list(eta_reg)))
         verts = tMaker_obj.r[tMaker_obj.lc[cells],:2]
-        v1, v2 = verts[:,1,:]-verts[:,0,:], verts[:,2,:]-verts[:,0,:]
-        area = 0.5*numpy.abs(v1[:,0]*v2[:,1]-v1[:,1]*v2[:,0])
+        area = tMaker_obj.get_cell_geometry()[0][cells]
         bary = numpy.array([[4.0,1.0,1.0],[1.0,4.0,1.0],[1.0,1.0,4.0]])/6.0
         self._pts = numpy.einsum('qv,cvd->cqd',bary,verts).reshape(-1,2)
         self._wts = numpy.repeat(area/3.0,3)

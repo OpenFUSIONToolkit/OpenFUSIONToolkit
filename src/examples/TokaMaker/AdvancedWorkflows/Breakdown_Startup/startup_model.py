@@ -20,7 +20,7 @@ voltage is -2 pi dpsi/dt, E_phi = -(dpsi/dt) / R, B_R = -(dpsi/dZ) / R and B_Z =
 import numpy as np
 from scipy.linalg import expm
 from matplotlib.path import Path
-from OpenFUSIONToolkit.TokaMaker.util import WallModeCircuit
+from OpenFUSIONToolkit.TokaMaker.util import WallModeCircuit, eval_poloidal_field
 
 MU0 = 4e-7 * np.pi      # vacuum permeability [H/m]
 # Coulomb logarithm, used for the Spitzer resistivity in both stages. Fixed, because the channel has a
@@ -32,23 +32,16 @@ LN_LAMBDA = 15.0
 
 # ============================================================================ geometry and fields
 def eval_fields(gs, psi_vecs, pts, second=False, h=5.0e-3):
-    """psi [Wb/rad], B_R and B_Z [T] of nodal flux vectors psi_vecs [n_vec, n_nodes] at points
-    pts [n_pts, 2] (R, Z) [m], by TokaMaker's finite-element interpolation. If second, also
-    dBz_dR [T/m] by a central difference of the gradient with step h [m].
-    Returns a dict of arrays [n_vec, n_pts]."""
+    """psi [Wb/rad], B_R and B_Z [T] of nodal flux vectors psi_vecs [n_vec, n_nodes] at points pts [n_pts, 2]
+    (R, Z) [m] (TokaMaker's eval_poloidal_field). If second, also dBz_dR [T/m] by a central difference with step
+    h [m]. Returns a dict of arrays [n_vec, n_pts]."""
     psi_vecs = np.atleast_2d(psi_vecs)
     pts = np.atleast_2d(np.asarray(pts, float))
-    R, dR = pts[:, 0], np.array([h, 0.0])
-    out = {k: np.zeros((len(psi_vecs), len(pts))) for k in ('psi', 'Br', 'Bz', 'dBz_dR')[:4 if second else 3]}
-    for i, psi_i in enumerate(psi_vecs):
-        psi_i = np.ascontiguousarray(psi_i)
-        out['psi'][i] = gs.get_field_eval('eval', values=psi_i).eval(pts)[:, 0]
-        f_grad = gs.get_field_eval('grad', values=psi_i)
-        grad = f_grad.eval(pts)                          # columns: dpsi/dR, dpsi/dZ
-        out['Br'][i], out['Bz'][i] = -grad[:, 1] / R, grad[:, 0] / R
-        if second:
-            out['dBz_dR'][i] = (f_grad.eval(pts + dR)[:, 0] / (R + h)
-                                - f_grad.eval(pts - dR)[:, 0] / (R - h)) / (2 * h)
+    out = dict(zip(('psi', 'Br', 'Bz'), eval_poloidal_field(gs, psi_vecs, pts)))
+    if second:
+        dR = np.array([h, 0.0])
+        out['dBz_dR'] = (eval_poloidal_field(gs, psi_vecs, pts + dR)[2]
+                         - eval_poloidal_field(gs, psi_vecs, pts - dR)[2]) / (2 * h)
     return out
 
 
@@ -79,12 +72,6 @@ def _disk_quadrature(Rc, Zc, a, n_r, n_t):
     return np.array(pts), w / w.sum()
 
 
-def cell_geometry(P, LC):
-    """(area [m^2] [n_cells], centroid [m] [n_cells, 2]) of the mesh triangles (nodes P, cells LC)."""
-    v1, v2 = P[LC[:, 1]] - P[LC[:, 0]], P[LC[:, 2]] - P[LC[:, 0]]
-    return 0.5 * np.abs(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0]), P[LC].mean(axis=1)
-
-
 # ============================================================================ machine model
 class MachineModel:
     """Driven coils and passive structure of a TokaMaker instance set up with its conductors (finite eta).
@@ -109,7 +96,7 @@ class MachineModel:
         self.coil_names = list(gs.coil_sets)             # in TokaMaker order (coil set id 0, 1, ...)
         self.nc, self.ns = len(self.coil_names), nmodes
         self.unit_names = self.coil_names + [f'mode{k}' for k in range(nmodes)]
-        area = cell_geometry(gs.r[:, :2], gs.lc)[0]
+        area = gs.get_cell_geometry()[0]
         self.nturns = np.array([gs.coil_sets[n]['net_turns'] for n in self.coil_names])
         self.coil_cells = []
         for n in self.coil_names:                        # every element (mesh region) of the coil set
@@ -286,7 +273,10 @@ class ChannelPlasma:
 
         psi_n = its own flux per ampere [Wb/rad/A] at the mesh nodes, from TokaMaker: init_psi with no
                 coil currents is a vacuum solve with a uniform current inside the circle, scaled to I_p = 1 A
-        M_u = 2 pi <psi_u>_channel              mutual inductance with every coil and structure mode [H]
+        M_u                                     mutual inductance with every coil and structure mode [H], by
+                                                reciprocity: the flux of the channel linked by each unit (coils:
+                                                2 pi sum_i n_i <psi_n>_i over each element of the set, with its
+                                                turns n_i spread uniformly; modes: WallModeCircuit.linkage)
         L_p = mu0 Rc (ln(8 Rc/a) - 2 + l_i/2)   self-inductance [H] (l_i a parameter, e.g. that of the
                                                 first equilibrium the channel hands over to)
         R_p = eta 2 pi Rc / (pi a^2)            resistance [Ohm], with the parallel Spitzer
@@ -297,8 +287,6 @@ class ChannelPlasma:
     def __init__(self, machine, Rc, Zc, a, li=0.5, Zeff=2.0, lnL=LN_LAMBDA):
         self.Rc, self.Zc, self.a, self.li, self.Zeff, self.lnL = Rc, Zc, a, li, Zeff, lnL
         self.gs = gs = machine.gs
-        self.qp, self.qw = _disk_quadrature(Rc, Zc, a, n_r=8, n_t=24)
-        self.M_u = 2 * np.pi * eval_fields(gs, machine.psi_u, self.qp)['psi'] @ self.qw
         self.L_p = MU0 * Rc * (np.log(8 * Rc / a) - 2 + li / 2)
         gs.set_coil_currents({})
         gs.set_targets(Ip=1.0)                           # init_psi scales its solution to the I_p target
@@ -307,6 +295,13 @@ class ChannelPlasma:
         cc, _ = gs.get_coil_currents()                   # zero (unless shape targets made init_psi fit coils)
         I_coil = np.array([cc[n] for n in machine.coil_names])
         self.psi_n = gs.get_psi(normalized=False) - machine.psi_u[:machine.nc].T @ I_coil
+        ones = np.ones(gs.np)
+        M_coil = np.zeros(machine.nc)
+        for i, name in enumerate(machine.coil_names):
+            for c in gs.coil_sets[name]['sub_coils']:
+                M_coil[i] += (2 * np.pi * c.get('nturns', 1.0) * gs.compute_area_integral(self.psi_n, c['reg_id'])
+                              / gs.compute_area_integral(ones, c['reg_id']))
+        self.M_u = np.concatenate([M_coil, machine.wall.linkage(self.psi_n)])
 
     def resistance(self, Te_eV):
         """Channel resistance [Ohm] at electron temperature Te_eV [eV] (floored at 0.1 eV)."""

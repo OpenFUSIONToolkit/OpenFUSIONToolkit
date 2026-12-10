@@ -16,12 +16,13 @@ docstrings. Units: SI (A, V, T, m, s, Ohm); psi in Wb/rad (TokaMaker's conventio
 2 pi psi); electron temperatures in eV.
 """
 import copy
+import os
 import time
 
 import numpy as np
 import scipy.sparse as sp
 
-from startup_model import (eval_fields, disk_points, cell_geometry, ChannelPlasma, Te_burnthrough,
+from startup_model import (eval_fields, disk_points, ChannelPlasma, Te_burnthrough,
                            _disk_quadrature, LN_LAMBDA, MU0)
 
 
@@ -547,6 +548,10 @@ class GSRamp:
                           R_p I_p) or 'current_weighted' (flux averaged with weights J_phi dA / I_p)
       Rp                  (default None) [[t, R_p], ...] [s, Ohm]; else Spitzer from
       Te, Zeff            [[t, T_e], ...] [s, eV] and Z_eff [-] (read only when Rp is None)
+      Rp_model            (default 'ellipse') Spitzer R_p over an elliptical cross-section of uniform current
+                          (R0, a, kappa of the slice's shape), or 'profile': a uniform Spitzer resistivity over
+                          each slice's TokaMaker current profile, R_p = eta 2 pi int j^2 R dA / I_p^2
+                          (calc_loopvoltage; larger for peaked profiles)
       ffp, pp             TokaMaker profiles create_power_flux_fun(40, *ffp) and (40, *pp)
       Ip_ratio            TokaMaker Ip_ratio target
       iso_weight          TokaMaker weight of the isoflux and saddle constraints
@@ -622,8 +627,11 @@ class GSRamp:
         self.ohm_scheme = rp.get('ohm_scheme', 'trapezoid')
         if self.ohm_scheme not in ('trapezoid', 'backward', 'current_weighted'):
             raise ValueError(f'unknown ohm_scheme {self.ohm_scheme!r}')
+        if rp.get('Rp_model', 'ellipse') not in ('ellipse', 'profile'):
+            raise ValueError(f"unknown Rp_model {rp['Rp_model']!r}")
+        self.Rp_profile = rp.get('Rp') is None and rp.get('Rp_model', 'ellipse') == 'profile'
         if self.ohm_scheme == 'current_weighted':        # plasma cells: TokaMaker region 1
-            area, cen = cell_geometry(gs.r[:, :2], gs.lc)
+            area, cen = gs.get_cell_geometry()
             cells = np.flatnonzero(gs.reg == 1)
             self.pl_pts, self.pl_area, self.wJ = cen[cells], area[cells], [None] * (n + 1)
             self.C_pl = om(eval_fields(gs, pu, self.pl_pts)['psi'].T)
@@ -660,6 +668,10 @@ class GSRamp:
         gs.set_coil_bounds({n: [-1e9, 1e9] for n in m.coil_names})
         gs.settings.maxits = 300
         gs.update_settings()
+        if self.Rp_profile:                              # eta = 1 Ohm m: calc_loopvoltage / I_p is R_p / eta [1/m]
+            gs.set_resistivity({'type': 'linterp', 'x': np.array([0.0, 1.0]), 'y': np.array([1.0, 1.0])})
+            if os.path.exists('tokamaker_eta.prof'):     # the profile file TokaMaker read
+                os.remove('tokamaker_eta.prof')
         nfail, prev_I, dpsi = 0, None, []
         for k in range(len(self.t)):
             self.stale[k] = True
@@ -724,6 +736,8 @@ class GSRamp:
                                'diverted': bool(gs.diverted),
                                'x_points': np.zeros((0, 2)) if xpts is None else np.array(xpts),
                                'lim_point': [float(v) for v in gs.lim_point]}
+            if self.Rp_profile:                          # 2 pi int eta j^2 R dA / I_p^2 per unit eta
+                self.tm_info[k]['Rp_eta'] = abs(gs.calc_loopvoltage() / float(st['Ip']))
             if self.ohm_scheme == 'current_weighted':    # weights J_phi dA / I_p over the plasma cells
                 jtor = np.ascontiguousarray(gs.calc_jtor_plasma())
                 J = gs.get_field_eval('eval', values=jtor).eval(self.pl_pts)[:, 0]
@@ -896,16 +910,19 @@ class GSRamp:
         return st
 
     def plasma_RL(self):
-        """Plasma resistance R_p [Ohm] per slice (R_p keyframes, else Spitzer from the T_e keyframes on an
-        elliptical cross-section R0, a, kappa of the slice's shape) and internal inductance
-        L_i = mu0 R l_i(3) / 2 [H] from each slice's TokaMaker equilibrium."""
+        """Plasma resistance R_p [Ohm] per slice (R_p keyframes, else Spitzer from the T_e keyframes: on an
+        elliptical cross-section R0, a, kappa of the slice's shape, or with Rp_model 'profile' over each slice's
+        TokaMaker current profile, R_p = eta 2 pi int j^2 R dA / I_p^2 from calc_loopvoltage) and internal
+        inductance L_i = mu0 R l_i(3) / 2 [H] from each slice's TokaMaker equilibrium."""
         rp = self.scen['ramp']
         Li = np.array([i['L_i'] for i in self.tm_info])
         if rp.get('Rp') is not None:
             return interp_keys(rp['Rp'], self.t).ravel(), Li
         Te = interp_keys(rp['Te'], self.t).ravel()
-        R0, a, kap = self.shape[:, 0], self.shape[:, 2], self.shape[:, 3]
         eta = 5.2e-5 * rp['Zeff'] * LN_LAMBDA / np.maximum(Te, 1.0) ** 1.5
+        if self.Rp_profile:
+            return eta * np.array([i['Rp_eta'] for i in self.tm_info]), Li
+        R0, a, kap = self.shape[:, 0], self.shape[:, 2], self.shape[:, 3]
         return eta * 2 * np.pi * R0 / (np.pi * a ** 2 * kap), Li
 
     def rel_change(self, dI, I_ref):
@@ -973,6 +990,8 @@ class GSRamp:
                 psi_bounds = [(1 - w) * x + w * y for x, y in zip(a['psi_bounds'], b['psi_bounds'])]
                 self.tm_info[k] = {**a, 'L_i': (1 - w) * a['L_i'] + w * b['L_i'], 'ext_dev_rel': np.inf,
                                    'psi_bounds': psi_bounds}
+                if 'Rp_eta' in a:
+                    self.tm_info[k]['Rp_eta'] = (1 - w) * a['Rp_eta'] + w * b['Rp_eta']
                 if self.ohm_scheme == 'current_weighted':
                     self.wJ[k] = (1 - w) * self.wJ[lo] + w * self.wJ[hi]
                 self.log(f'    TokaMaker slice {k} (t={self.t[k]:.2f} s): starting guess interpolated '

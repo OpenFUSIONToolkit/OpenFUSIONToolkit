@@ -16,7 +16,7 @@ from matplotlib.colors import LogNorm, Normalize, TwoSlopeNorm
 from matplotlib.figure import Figure
 from matplotlib.path import Path
 
-from startup_model import eval_fields, cell_geometry
+from startup_model import eval_fields
 
 
 class MeshGeometry:
@@ -42,7 +42,7 @@ class MeshGeometry:
         self.tri = mtri.Triangulation(self.R, self.Z, self.lc)
         self.tri_in = mtri.Triangulation(self.R, self.Z, self.lc, mask=~lim_path.contains_points(self.cell_centre))
 
-        P, centroid = gs.r[:, :2], cell_geometry(gs.r[:, :2], gs.lc)[1]
+        P, centroid = gs.r[:, :2], gs.get_cell_geometry()[1]
         self.coil_cells = model.coil_cells
         self.coil_centre = np.array([centroid[c].mean(axis=0) for c in self.coil_cells])
         self.coil_of_cell = np.repeat(np.arange(len(self.coil_cells)), [len(c) for c in self.coil_cells])
