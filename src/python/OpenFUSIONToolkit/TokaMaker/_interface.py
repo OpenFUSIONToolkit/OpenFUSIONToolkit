@@ -213,6 +213,10 @@ tokamaker_get_refs = ctypes_subroutine(oftpy_lib.tokamaker_get_refs,
 tokamaker_trace_surf = ctypes_subroutine(oftpy_lib.tokamaker_trace_surf,
     [c_void_p, c_double, c_double_ptr_ptr, c_int_ptr, c_char_p])
 
+# tokamaker_trace_fl(tMaker_equil_ptr,psi_start,pt,direction,maxsteps,points,npoints,status,error_str)
+tokamaker_trace_fl = ctypes_subroutine(oftpy_lib.tokamaker_trace_fl,
+    [c_void_p, c_double_ptr, ctypes_numpy_array(numpy.float64,1), c_int, c_int, ctypes_numpy_array(numpy.float64,2), c_int_ptr, c_int_ptr, c_char_p])
+
 # tokamaker_get_q(tMaker_equil_ptr,npsi,psi_q,qvals,ravgs,dl,rbounds,zbounds,error_str)
 tokamaker_get_q = ctypes_subroutine(oftpy_lib.tokamaker_get_q,
     [c_void_p, c_int,ctypes_numpy_array(numpy.float64,1), ctypes_numpy_array(numpy.float64,1), ctypes_numpy_array(numpy.float64,2),
