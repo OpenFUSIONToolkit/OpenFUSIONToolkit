@@ -350,6 +350,48 @@ def read_eqdsk(filename):
     return eqdsk_obj
 
 
+def ifile_psi_nodes_geometric(npsi,psi_break=0.9,pad=1.E-4,ncore=None):
+    r'''! Radial nodes for `save_ifile(psi_nodes=...)`: linear in normalized flux \f$\hat\psi\f$ from the axis to `psi_break`,
+    then geometric in \f$1-\hat\psi\f$ from \f$1-\f$`psi_break` down to `pad`
+
+    Near the LCFS the flux surfaces of a diverted plasma pass the X-point at a distance \f$\propto\sqrt{1-\hat\psi}\f$, so
+    surface quantities change on a scale that shrinks with \f$1-\hat\psi\f$; nodes geometric in \f$1-\hat\psi\f$ give the
+    same number of surfaces per decade of \f$1-\hat\psi\f$ (the default quadratic packing of `save_ifile` gives a number
+    per decade that falls like \f$\sqrt{1-\hat\psi}\f$). In a GPEC test on four diverted equilibria (ideal-wall
+    \f$n=1\f$ energy, `theta_sampling='adaptive'`, GPEC truncating at \f$\hat\psi = 0.9999\f$), 513 nodes from this
+    function with its defaults did the work of 1025 nodes of the default quadratic packing (same energy within the
+    scatter of the comparison; 513 quadratic nodes were clearly worse on one case).
+
+    @param npsi Total number of nodes (axis and last node included), at least 4
+    @param psi_break Normalized flux where the linear core part ends and the geometric part starts, in (0, 1)
+    @param pad Distance \f$1-\hat\psi\f$ of the last node from the LCFS, in (0, 1-`psi_break`)
+    @param ncore Number of nodes of the linear part including the axis and `psi_break` (default: chosen so that the first
+    geometric step matches the linear spacing as closely as possible)
+    @result Nodes in normalized flux (first 0, strictly increasing, last \f$1-\f$`pad`)
+    '''
+    if npsi < 4:
+        raise ValueError("npsi must be at least 4")
+    if not (0.0 < psi_break < 1.0):
+        raise ValueError("psi_break must be in (0, 1)")
+    if not (0.0 < pad < 1.0-psi_break):
+        raise ValueError("pad must be in (0, 1-psi_break)")
+    d0 = 1.0-psi_break
+    def nodes(nc):
+        ng = npsi-nc  # geometric steps after psi_break
+        return numpy.concatenate((numpy.linspace(0.0,psi_break,nc),1.0-d0*(pad/d0)**(numpy.arange(1,ng+1)/ng)))
+    if ncore is None:
+        best = None
+        for nc in range(2,npsi-1):
+            x = nodes(nc)
+            mismatch = abs(numpy.log((x[nc]-x[nc-1])/(x[nc-1]-x[nc-2])))
+            if (best is None) or (mismatch < best[0]):
+                best = (mismatch,nc)
+        ncore = best[1]
+    if not (2 <= ncore <= npsi-2):
+        raise ValueError("ncore must be in [2, npsi-2]")
+    return nodes(ncore)
+
+
 def read_ifile(filename):
     r'''! Read i-file inverse equilibrium file
 
