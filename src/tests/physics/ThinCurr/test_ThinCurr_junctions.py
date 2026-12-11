@@ -578,6 +578,9 @@ for use_hodlr in (False, True):
     fdriver[0, :] = Mc[0, :]
     out['fr_{0}'.format(use_hodlr)] = tw.compute_freq_response(fdriver=fdriver, freq=1.E3, direct=(not use_hodlr))
 np.savez(out_file, **out)
+# Write coverage data in coverage builds (no-op otherwise)
+from OpenFUSIONToolkit._interface import oftpy_dump_cov
+oftpy_dump_cov()
 '''
 
 
@@ -610,6 +613,7 @@ def run_junction_hodlr(tmp_path, ribs, pre_single=False, pre_coarse=False):
     return its, np.load(tmp_path / (tag + '.npz'))
 
 
+@pytest.mark.coverage
 @pytest.mark.parametrize('pre_single', (False, True))
 def test_hodlr_junction_preconditioner(tmp_path, pre_single):
     '''HODLR time-domain and frequency-response runs on nested tori joined by ribs (closed junction lines) match the
@@ -624,6 +628,7 @@ def test_hodlr_junction_preconditioner(tmp_path, pre_single):
         assert rel_err(out[key + '_True'], out[key + '_False']) < 1.E-2
 
 
+@pytest.mark.coverage
 def test_hodlr_junction_coarse(tmp_path):
     '''On nested tori joined by ribs, the two-level preconditioner (smoothed coarse space, balancing correction) needs
     far fewer CG iterations than block-Jacobi alone, and matches the dense direct solution'''

@@ -165,7 +165,7 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_tw_hodlr_rbjpre
   REAL(r8) :: coarse_alpha = 0.d0 !< `alpha` of the operator the coarse space was built for
   REAL(r8) :: coarse_beta = 0.d0 !< `beta` of the operator the coarse space was built for
   REAL(r8), POINTER, DIMENSION(:,:) :: z_glob => NULL() !< Global vectors to add to the coarse space [nelems,:] (optional, not owned)
-  REAL(r8), POINTER, DIMENSION(:,:) :: z => NULL() !< Coarse vectors, smoothed and orthonormal [nelems,nz]
+  REAL(r8), POINTER, DIMENSION(:,:) :: z => NULL() !< Coarse vectors, smoothed and orthonormal (first `nz` columns) [nelems,>=nz]
   REAL(r8), POINTER, DIMENSION(:,:) :: az => NULL() !< Products A Z of the coarse vectors [nelems,nz]
   REAL(r8), POINTER, DIMENSION(:,:) :: einv => NULL() !< \f$ (Z^T A Z)^{-1} \f$
   REAL(r8) :: alpha = 1.d0
@@ -1828,13 +1828,28 @@ INTEGER(4), INTENT(in) :: m !< Number of vectors
 REAL(8), CONTIGUOUS, INTENT(in) :: a(:,:) !< Input vectors [nelems,m]
 REAL(8), CONTIGUOUS, INTENT(out) :: b(:,:) !< Output vectors [nelems,m]
 INTEGER(4), PARAMETER :: chunk = 64
-INTEGER(4) :: i,j,k,c0,mc,ne,np,nh,ni,nj,iblock,jblock,level
+INTEGER(4) :: i,j,k,c0,mc,ne,np,nh,ni,nj,iblock,jblock,level,nbmax,kmax
 REAL(8), ALLOCATABLE :: av(:,:),bv(:,:),row_tmp(:,:),col_tmp(:,:),int_tmp1(:,:),int_tmp2(:,:)
 LOGICAL :: junc
 junc=ASSOCIATED(self%tw_obj%junc)
 ne=tw_nelems_exp(self%tw_obj)
 np=self%tw_obj%np_active
 nh=self%tw_obj%nholes+self%tw_obj%n_vcoils
+!---Work arrays for one block product are sized by the largest block and the largest ACA rank (only the per-thread
+!   result needs all rows)
+nbmax=1
+kmax=1
+DO j=1,self%nsparse
+  level=self%sparse_blocks(1,j)
+  nbmax=MAX(nbmax,self%levels(level)%blocks(self%sparse_blocks(2,j))%nelems, &
+    self%levels(level)%blocks(self%sparse_blocks(3,j))%nelems)
+  IF(.NOT.ASSOCIATED(self%aca_dense(j)%M))kmax=MAX(kmax,SIZE(self%aca_V_mats(j)%M,DIM=1))
+END DO
+DO j=1,self%ndense
+  level=self%dense_blocks(1,j)
+  nbmax=MAX(nbmax,self%levels(level)%blocks(self%dense_blocks(2,j))%nelems, &
+    self%levels(level)%blocks(self%dense_blocks(3,j))%nelems)
+END DO
 ALLOCATE(av(ne,MIN(m,chunk)),bv(ne,MIN(m,chunk)))
 DO c0=1,m,chunk
   mc=MIN(chunk,m-c0+1)
@@ -1847,7 +1862,7 @@ DO c0=1,m,chunk
   END IF
   bv(:,1:mc)=0.d0
   !$omp parallel private(i,j,k,ni,nj,iblock,jblock,level,row_tmp,col_tmp,int_tmp1,int_tmp2)
-  ALLOCATE(col_tmp(np,mc),row_tmp(np,mc),int_tmp1(np,mc),int_tmp2(np,mc))
+  ALLOCATE(col_tmp(nbmax,mc),row_tmp(nbmax,mc),int_tmp1(kmax,mc),int_tmp2(np,mc))
   int_tmp2=0.d0
   DO j=self%L_thread_ptr(1,oft_tid+1),self%L_thread_ptr(1,oft_tid+2)-1
     level=self%sparse_blocks(1,j)
@@ -1857,21 +1872,21 @@ DO c0=1,m,chunk
     nj=self%levels(level)%blocks(jblock)%nelems
     CALL gather(self%levels(level)%blocks(iblock)%ielem,ni,col_tmp)
     IF(ASSOCIATED(self%aca_dense(j)%M))THEN
-      CALL dgemm('N','N',nj,mc,ni,1.d0,self%aca_dense(j)%M,nj,col_tmp,np,0.d0,row_tmp,np)
+      CALL dgemm('N','N',nj,mc,ni,1.d0,self%aca_dense(j)%M,nj,col_tmp,nbmax,0.d0,row_tmp,nbmax)
     ELSE
       k=SIZE(self%aca_V_mats(j)%M,DIM=1)
-      CALL dgemm('N','N',k,mc,ni,1.d0,self%aca_V_mats(j)%M,k,col_tmp,np,0.d0,int_tmp1,np)
-      CALL dgemm('N','N',nj,mc,k,1.d0,self%aca_U_mats(j)%M,nj,int_tmp1,np,0.d0,row_tmp,np)
+      CALL dgemm('N','N',k,mc,ni,1.d0,self%aca_V_mats(j)%M,k,col_tmp,nbmax,0.d0,int_tmp1,kmax)
+      CALL dgemm('N','N',nj,mc,k,1.d0,self%aca_U_mats(j)%M,nj,int_tmp1,kmax,0.d0,row_tmp,nbmax)
     END IF
     CALL scatter(self%levels(level)%blocks(jblock)%ielem,nj,row_tmp,int_tmp2)
     !---Other side of the diagonal
     CALL gather(self%levels(level)%blocks(jblock)%ielem,nj,col_tmp)
     IF(ASSOCIATED(self%aca_dense(j)%M))THEN
-      CALL dgemm('T','N',ni,mc,nj,1.d0,self%aca_dense(j)%M,nj,col_tmp,np,0.d0,row_tmp,np)
+      CALL dgemm('T','N',ni,mc,nj,1.d0,self%aca_dense(j)%M,nj,col_tmp,nbmax,0.d0,row_tmp,nbmax)
     ELSE
       k=SIZE(self%aca_V_mats(j)%M,DIM=1)
-      CALL dgemm('T','N',k,mc,nj,1.d0,self%aca_U_mats(j)%M,nj,col_tmp,np,0.d0,int_tmp1,np)
-      CALL dgemm('T','N',ni,mc,k,1.d0,self%aca_V_mats(j)%M,k,int_tmp1,np,0.d0,row_tmp,np)
+      CALL dgemm('T','N',k,mc,nj,1.d0,self%aca_U_mats(j)%M,nj,col_tmp,nbmax,0.d0,int_tmp1,kmax)
+      CALL dgemm('T','N',ni,mc,k,1.d0,self%aca_V_mats(j)%M,k,int_tmp1,kmax,0.d0,row_tmp,nbmax)
     END IF
     CALL scatter(self%levels(level)%blocks(iblock)%ielem,ni,row_tmp,int_tmp2)
   END DO
@@ -1882,7 +1897,7 @@ DO c0=1,m,chunk
     ni=self%levels(level)%blocks(iblock)%nelems
     nj=self%levels(level)%blocks(jblock)%nelems
     CALL gather(self%levels(level)%blocks(iblock)%ielem,ni,col_tmp)
-    CALL dgemm('N','N',nj,mc,ni,1.d0,self%dense_mats(j)%M,nj,col_tmp,np,0.d0,row_tmp,np)
+    CALL dgemm('N','N',nj,mc,ni,1.d0,self%dense_mats(j)%M,nj,col_tmp,nbmax,0.d0,row_tmp,nbmax)
     CALL scatter(self%levels(level)%blocks(jblock)%ielem,nj,row_tmp,int_tmp2)
   END DO
   !$omp critical
@@ -1909,7 +1924,7 @@ CONTAINS
 SUBROUTINE gather(ielem,n,col)
 INTEGER(4), INTENT(in) :: ielem(:) !< Elements of the block
 INTEGER(4), INTENT(in) :: n !< Number of elements
-REAL(8), INTENT(inout) :: col(:,:) !< Gathered rows [np,mc] (thread private, so passed explicitly)
+REAL(8), INTENT(inout) :: col(:,:) !< Gathered rows [nbmax,mc] (thread private, so passed explicitly)
 INTEGER(4) :: ii,kk
 DO kk=1,mc
   DO ii=1,n
@@ -1921,7 +1936,7 @@ END SUBROUTINE gather
 SUBROUTINE scatter(ielem,n,row,acc)
 INTEGER(4), INTENT(in) :: ielem(:) !< Elements of the block
 INTEGER(4), INTENT(in) :: n !< Number of elements
-REAL(8), INTENT(in) :: row(:,:) !< Block product [np,mc]
+REAL(8), INTENT(in) :: row(:,:) !< Block product [nbmax,mc]
 REAL(8), INTENT(inout) :: acc(:,:) !< This thread's result [np,mc]
 INTEGER(4) :: ii,kk
 DO kk=1,mc
@@ -1931,6 +1946,30 @@ DO kk=1,mc
 END DO
 END SUBROUTINE scatter
 END SUBROUTINE tw_hodlr_Lapply_multi
+!---------------------------------------------------------------------------------
+!> Memory of the HODLR inductance matrix (dense diagonal blocks, compressed or dense off-diagonal blocks, and the
+!! hole/V-coil columns) [GB]
+!---------------------------------------------------------------------------------
+FUNCTION tw_hodlr_Lmat_gb(self) RESULT(gb)
+CLASS(oft_tw_hodlr_op), INTENT(in) :: self !< HODLR operator
+REAL(r8) :: gb
+INTEGER(8) :: nvals
+INTEGER(4) :: i
+nvals=0
+DO i=1,self%ndense
+  IF(ASSOCIATED(self%dense_mats(i)%M))nvals=nvals+SIZE(self%dense_mats(i)%M,KIND=8)
+END DO
+DO i=1,self%nsparse
+  IF(ASSOCIATED(self%aca_dense(i)%M))THEN
+    nvals=nvals+SIZE(self%aca_dense(i)%M,KIND=8)
+  ELSE
+    IF(ASSOCIATED(self%aca_U_mats(i)%M))nvals=nvals+SIZE(self%aca_U_mats(i)%M,KIND=8)
+    IF(ASSOCIATED(self%aca_V_mats(i)%M))nvals=nvals+SIZE(self%aca_V_mats(i)%M,KIND=8)
+  END IF
+END DO
+IF(ASSOCIATED(self%hole_Vcoil_mat%M))nvals=nvals+SIZE(self%hole_Vcoil_mat%M,KIND=8)
+gb=8.d0*REAL(nvals,r8)/1.d9
+END FUNCTION tw_hodlr_Lmat_gb
 !---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
@@ -4053,10 +4092,14 @@ END SUBROUTINE tw_dense_mv
 SUBROUTINE rbjprecond_coarse_setup(self)
 CLASS(oft_tw_hodlr_rbjpre), INTENT(inout) :: self !< Solver object
 INTEGER(4), PARAMETER :: nfun=10
-INTEGER(4) :: i,j,m,c,n,ne,nred,level,iblock,nmax,nunit,nglob,nz0,info,lwork
-REAL(r8) :: nrm,nrm0,cen(3),ext,elapsed
+INTEGER(4), PARAMETER :: chunk=64 !< Columns smoothed together
+INTEGER(4), PARAMETER :: row_chunk=4096 !< Rows orthonormalised together
+INTEGER(4) :: i,j,m,c,n,ne,nred,level,iblock,nmax,nunit,nglob,nz0,info,lwork,c0,kc
+REAL(r8) :: nrm,nrm0,cen(3),ext,elapsed,coarse_gb,lmat_gb
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: zexp,evals,work
-REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: zb,z0,w,v,gram
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: zb,w,v,gram
+CHARACTER(LEN=300) :: msg
+CHARACTER(LEN=12) :: num(2)
 TYPE(tw_type), POINTER :: tw
 TYPE(oft_timer) :: timer
 CALL timer%tick()
@@ -4074,7 +4117,20 @@ nmax=0
 DO i=1,self%mf_obj%ndense
   nmax=MAX(nmax,self%mf_obj%levels(self%mf_obj%dense_blocks(1,i))%blocks(self%mf_obj%dense_blocks(2,i))%nelems)
 END DO
-ALLOCATE(z0(nred,nfun*self%mf_obj%ndense+nunit+nglob),zb(nmax,nfun),zexp(ne))
+!---Memory of the coarse space: Z and A Z are dense [nelems,nz], so this grows as nelems^2/target_size
+nz0=nfun*self%mf_obj%ndense+nunit+nglob
+coarse_gb=2.d0*8.d0*REAL(nred,8)*REAL(nz0,8)/1.d9
+lmat_gb=tw_hodlr_Lmat_gb(self%mf_obj)
+IF(coarse_gb>lmat_gb)THEN
+  WRITE(num(1),'(F12.2)')coarse_gb
+  WRITE(num(2),'(F12.2)')lmat_gb
+  WRITE(msg,'(5A)')'Two-level preconditioner coarse space needs up to ',TRIM(ADJUSTL(num(1))), &
+    ' GB, more than the HODLR inductance matrix (',TRIM(ADJUSTL(num(2))),' GB); its memory and cost per '// &
+    'iteration grow as N^2/target_size (increase target_size, or use pre_coarse=F)'
+  CALL oft_warn(msg)
+END IF
+!---Initial vectors, stored in Z (smoothed and orthonormalised in place below)
+ALLOCATE(self%z(nred,nz0),zb(nmax,nfun),zexp(ne))
 c=0
 DO i=1,self%mf_obj%ndense
   level=self%mf_obj%dense_blocks(1,i)
@@ -4108,7 +4164,7 @@ DO i=1,self%mf_obj%ndense
       DO j=1,n
         zexp(self%mf_obj%levels(level)%blocks(iblock)%ielem(j))=zb(j,m)
       END DO
-      CALL to_model(zexp,z0(:,c))
+      CALL to_model(zexp,self%z(:,c))
     ELSE
       zb(1:n,m)=0.d0
     END IF
@@ -4118,25 +4174,30 @@ DO j=1,nunit
   c=c+1
   zexp=0.d0
   zexp(tw%np_active+j)=1.d0
-  CALL to_model(zexp,z0(:,c))
+  CALL to_model(zexp,self%z(:,c))
 END DO
 DO j=1,nglob
   c=c+1
-  z0(:,c)=self%z_glob(:,j)
+  self%z(:,c)=self%z_glob(:,j)
 END DO
 nz0=c
 DEALLOCATE(zb,zexp)
-!---Smoothing, Z <- Z - M A Z
-ALLOCATE(w(nred,nz0),v(nred,nz0))
-DO i=1,self%mf_obj%pre_smooth
-  CALL apply_a(z0(:,1:nz0),w)
-  CALL rbjprecond_solve_multi(self,nz0,w,v)
-  z0(:,1:nz0)=z0(:,1:nz0)-v
-END DO
-DEALLOCATE(v)
+!---Smoothing, Z <- Z - M A Z, in chunks of columns (each column is smoothed independently)
+IF(self%mf_obj%pre_smooth>0)THEN
+  ALLOCATE(w(nred,MIN(chunk,nz0)),v(nred,MIN(chunk,nz0)))
+  DO c0=1,nz0,chunk
+    kc=MIN(chunk,nz0-c0+1)
+    DO i=1,self%mf_obj%pre_smooth
+      CALL apply_a(self%z(:,c0:c0+kc-1),w(:,1:kc))
+      CALL rbjprecond_solve_multi(self,kc,w(:,1:kc),v(:,1:kc))
+      self%z(:,c0:c0+kc-1)=self%z(:,c0:c0+kc-1)-v(:,1:kc)
+    END DO
+  END DO
+  DEALLOCATE(w,v)
+END IF
 !---Orthonormalise with the eigendecomposition of the Gram matrix, dropping (nearly) dependent directions
 ALLOCATE(gram(nz0,nz0),evals(nz0),work(1))
-CALL dgemm('T','N',nz0,nz0,nred,1.d0,z0,nred,z0,nred,0.d0,gram,nz0)
+CALL dgemm('T','N',nz0,nz0,nred,1.d0,self%z,nred,self%z,nred,0.d0,gram,nz0)
 CALL dsyev('V','U',nz0,gram,nz0,evals,work,-1,info)
 lwork=INT(work(1),4)
 DEALLOCATE(work)
@@ -4152,11 +4213,12 @@ DO i=1,nz0
   END IF
 END DO
 self%nz=m
-ALLOCATE(self%z(nred,m),self%az(nred,m),self%einv(m,m))
-CALL dgemm('N','N',nred,m,nz0,1.d0,z0,nred,gram,nz0,0.d0,self%z,nred)
-DEALLOCATE(z0,w,gram,evals)
+!---Z <- Z G in place; the first m columns then hold the orthonormal coarse vectors
+IF(m>0)CALL rows_times(self%z,SIZE(self%z,2))
+DEALLOCATE(gram,evals)
 !---A Z and (Z^T A Z)^-1
-CALL apply_a(self%z,self%az)
+ALLOCATE(self%az(nred,m),self%einv(m,m))
+CALL apply_a(self%z(:,1:m),self%az)
 CALL dgemm('T','N',m,m,nred,1.d0,self%z,nred,self%az,nred,0.d0,self%einv,m)
 self%einv=(self%einv+TRANSPOSE(self%einv))/2.d0
 CALL lapack_cholesky(m,self%einv,info)
@@ -4164,9 +4226,28 @@ IF(info/=0)CALL oft_abort("Coarse factorization failed","rbjprecond_coarse_setup
 self%coarse_alpha=self%alpha
 self%coarse_beta=self%beta
 elapsed=timer%tock()
-WRITE(*,'(2A,I6,A,I3,A,F10.2,A)')oft_indent,'Two-level preconditioner: ',self%nz,' coarse vectors, ', &
-  self%mf_obj%pre_smooth,' smoothing steps (',elapsed,' s)'
+WRITE(*,'(2A,I6,A,I3,A,F10.2,A,F8.3,A)')oft_indent,'Two-level preconditioner: ',self%nz,' coarse vectors, ', &
+  self%mf_obj%pre_smooth,' smoothing steps (',elapsed,' s, ',2.d0*8.d0*REAL(nred,8)*REAL(nz0,8)/1.d9,' GB)'
 CONTAINS
+!> Z <- Z G (first m columns), by blocks of rows: each row of the result only needs the same row of Z, so no copy of
+!! Z is needed
+SUBROUTINE rows_times(zz,ncols)
+INTEGER(4), INTENT(in) :: ncols !< Allocated columns of Z
+REAL(r8), INTENT(inout) :: zz(nred,ncols) !< Coarse vectors
+INTEGER(4) :: rr0,nrr
+REAL(r8), ALLOCATABLE :: tmp(:,:)
+!$omp parallel private(rr0,nrr,tmp)
+ALLOCATE(tmp(row_chunk,m))
+!$omp do schedule(static)
+DO rr0=1,nred,row_chunk
+  nrr=MIN(row_chunk,nred-rr0+1)
+  CALL dgemm('N','N',nrr,m,nz0,1.d0,zz(rr0,1),nred,gram,nz0,0.d0,tmp,row_chunk)
+  zz(rr0:rr0+nrr-1,1:m)=tmp(1:nrr,1:m)
+END DO
+!$omp end do
+DEALLOCATE(tmp)
+!$omp end parallel
+END SUBROUTINE rows_times
 !> Vector on the model unknowns from an expanded vector (\f$ P^T \f$ for junction models)
 SUBROUTINE to_model(xe,x)
 REAL(r8), INTENT(in) :: xe(:) !< Expanded vector [nelems_exp]

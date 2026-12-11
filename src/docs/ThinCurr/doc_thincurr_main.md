@@ -367,6 +367,13 @@ products with \f$ \textrm{Z} \f$ and \f$ \textrm{A} \textrm{Z} \f$ to each itera
 savings on short runs of models that already converge quickly, so it is off by default. Fewer smoothing steps
 (`pre_smooth`) make the setup cheaper at the cost of more iterations.
 
+\f$ \textrm{Z} \f$ and \f$ \textrm{A} \textrm{Z} \f$ are stored as dense matrices with one row per unknown and about ten
+columns per diagonal block. As the number of blocks grows with the model size \f$ N \f$, their memory, and the cost of
+the dense products in each iteration, grow as \f$ N^2 / \f$ `target_size`: about 0.1 GB for 22,000 unknowns at the
+default `target_size`, but about 9 GB for 200,000 unknowns. The memory needed is printed when the coarse space is
+built, with a warning if it exceeds that of the HODLR \f$ \textrm{L} \f$ matrix. For large models, increase
+`target_size` (fewer, larger blocks) or leave `pre_coarse` off.
+
 With `pre_coarse=T`, setting `pre_neigs` to a positive value (`pre_neigs=N` in
 \ref OpenFUSIONToolkit.ThinCurr._core.ThinCurr.set_hodlr_options "set_hodlr_options") also adds the `pre_neigs`
 slowest \f$ \textrm{L}/\textrm{R} \f$ eigenmodes to the coarse space before smoothing. The eigenmodes are computed with
