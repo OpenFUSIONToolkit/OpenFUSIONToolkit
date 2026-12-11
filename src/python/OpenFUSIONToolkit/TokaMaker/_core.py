@@ -15,6 +15,7 @@ import ctypes
 from warnings import warn
 import numpy
 from ._interface import *
+from .cocos import _writer_plan, _rewrite_native_geqdsk
 from ..fe import Lagrange_2D_field_interpolator
 
 
@@ -2373,7 +2374,7 @@ class TokaMaker():
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.calc_vfixed()
 
-    def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7):
+    def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7, ip_sign=1, keep=None):
         r'''! Save current equilibrium to gEQDSK format
 
         @param filename Filename to save equilibrium to
@@ -2387,11 +2388,22 @@ class TokaMaker():
         @param truncate_eq Truncate equilibrium at `lcfs_pad`, if `False` \f$ q(\hat{\psi} > 1-pad) = q(1-pad) \f$
         @param limiter_file File containing limiter contour to use instead of TokaMaker limiter
         @param lcfs_pressure Plasma pressure on the LCFS (zero by default)
-        @param cocos COCOS version. (Only 2 or 7 supported. `cocos=7` is the default.)
+        @param cocos COCOS index of the file (1-8 or 11-18; default 7, TokaMaker's native convention). The native
+                     writer writes COCOS 7; any other index is converted from it in Python
+                     (`cocos.convert_geqdsk`)
+        @param ip_sign +1 (default), or -1 to write the mirror state with the plasma current reversed
+                       (`cocos.reverse_ip`, applied before the conversion), since the solver requires
+                       \f$I_p > 0\f$
+        @param keep Conversion rule when \f$\phi\f$ changes direction (`cocos.transform_factors`): `"lab"`
+                    keeps the physical directions of \f$I_p\f$ and \f$B_0\f$, `"numeric_signs"` keeps their
+                    numerical signs. `None` (default) means `"lab"`, except for `cocos=2` with `ip_sign=+1`,
+                    which keeps the earlier output of this option (\f$\psi\f$, \f$P'\f$ and \f$FF'\f$
+                    negated; \f$F\f$, \f$B_0\f$, \f$I_p\f$ and \f$q\f$ kept), identical to
+                    `keep="numeric_signs"`
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil.save_eqdsk(filename,nr,nz,rbounds,zbounds,run_info,lcfs_pad,rcentr,truncate_eq,limiter_file,lcfs_pressure,cocos)
+        self._tMaker_equil.save_eqdsk(filename,nr,nz,rbounds,zbounds,run_info,lcfs_pad,rcentr,truncate_eq,limiter_file,lcfs_pressure,cocos,ip_sign,keep)
 
     def save_ifile(self,filename,npsi=129,ntheta=257,lcfs_pad=0.01,lcfs_pressure=0.0,pack_lcfs=True,single_precision=False,profile_derivs=False,psi_bounds=False,axis_pack=0.0):
         r'''! Save current equilibrium to iFile format
@@ -4115,7 +4127,7 @@ class TokaMaker_equilibrium():
             raise Exception(error_string.value)
         return eig_vals[:,0], eig_vecs
 
-    def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7):
+    def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7, ip_sign=1, keep=None):
         r'''! Save current equilibrium to gEQDSK format
 
         @param filename Filename to save equilibrium to
@@ -4129,8 +4141,20 @@ class TokaMaker_equilibrium():
         @param truncate_eq Truncate equilibrium at `lcfs_pad`, if `False` \f$ q(\hat{\psi} > 1-pad) = q(1-pad) \f$
         @param limiter_file File containing limiter contour to use instead of TokaMaker limiter
         @param lcfs_pressure Plasma pressure on the LCFS (zero by default)
-        @param cocos COCOS version. (Only 2 or 7 supported. COCOS=7 is the default.)
+        @param cocos COCOS index of the file (1-8 or 11-18; default 7, TokaMaker's native convention). The native
+                     writer writes COCOS 7; any other index is converted from it in Python
+                     (`cocos.convert_geqdsk`)
+        @param ip_sign +1 (default), or -1 to write the mirror state with the plasma current reversed
+                       (`cocos.reverse_ip`, applied before the conversion), since the solver requires
+                       \f$I_p > 0\f$
+        @param keep Conversion rule when \f$\phi\f$ changes direction (`cocos.transform_factors`): `"lab"`
+                    keeps the physical directions of \f$I_p\f$ and \f$B_0\f$, `"numeric_signs"` keeps their
+                    numerical signs. `None` (default) means `"lab"`, except for `cocos=2` with `ip_sign=+1`,
+                    which keeps the earlier output of this option (\f$\psi\f$, \f$P'\f$ and \f$FF'\f$
+                    negated; \f$F\f$, \f$B_0\f$, \f$I_p\f$ and \f$q\f$ kept), identical to
+                    `keep="numeric_signs"`
         '''
+        fortran_cocos, convert_keep = _writer_plan(cocos, ip_sign, keep)
         cfilename = self._oft_env.path2c(filename)
         lim_filename = self._oft_env.path2c(limiter_file)
         if len(run_info) > 40:
@@ -4146,12 +4170,12 @@ class TokaMaker_equilibrium():
             zbounds += numpy.r_[-1.0,1.0]*dr*0.05
         if rcentr is None:
             rcentr = -1.0
-        if cocos not in [2, 7]:
-            raise Exception('Unsupported COCOS version. Only supported versions are 2 or 7.')
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_save_eqdsk(self._equil_ptr,cfilename,c_int(nr),c_int(nz),rbounds,zbounds,crun_info,c_double(lcfs_pad),c_double(rcentr),c_bool(truncate_eq),lim_filename,lcfs_pressure,cocos,error_string)
+        tokamaker_save_eqdsk(self._equil_ptr,cfilename,c_int(nr),c_int(nz),rbounds,zbounds,crun_info,c_double(lcfs_pad),c_double(rcentr),c_bool(truncate_eq),lim_filename,lcfs_pressure,fortran_cocos,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+        if convert_keep is not None:
+            _rewrite_native_geqdsk(filename,cocos,ip_sign,convert_keep)
 
     def save_ifile(self,filename,npsi=129,ntheta=257,lcfs_pad=0.01,lcfs_pressure=0.0,pack_lcfs=True,single_precision=False,profile_derivs=False,psi_bounds=False,axis_pack=0.0):
         r'''! Save current equilibrium to iFile format
