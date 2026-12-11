@@ -16,7 +16,8 @@ USE oft_base
 USE spline_mod
 USE oft_sort, ONLY: sort_matrix, sort_array
 USE oft_io, ONLY: hdf5_field_exist, hdf5_read, hdf5_write, &
-  xdmf_plot_file, hdf5_create_file, hdf5_create_group
+  xdmf_plot_file, hdf5_create_group, hdf5_file, hdf5_open_file, &
+  hdf5_close_file, oft_file_exist
 USE oft_quadrature, ONLY: oft_quad_type
 USE oft_gauss_quadrature, ONLY: set_quad_1d
 USE oft_tet_quadrature, ONLY: set_quad_2d
@@ -490,11 +491,12 @@ abstract interface
   !------------------------------------------------------------------------------
   !> Save flux function to HDF5 file
   !------------------------------------------------------------------------------
-  subroutine flux_save_hdf5(self,filename,path)
-    import flux_func
+  subroutine flux_save_hdf5(self,filename,path,handle)
+    import flux_func, hdf5_file
     class(flux_func), intent(inout) :: self
     character(LEN=*), intent(in) :: filename
     character(LEN=*), intent(in) :: path
+    TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
   end subroutine flux_save_hdf5
   !------------------------------------------------------------------------------
   !> Save flux function to text file
@@ -510,12 +512,13 @@ abstract interface
   !------------------------------------------------------------------------------
   !> Load flux function from HDF5 file
   !------------------------------------------------------------------------------
-  subroutine flux_load_hdf5(self,filename,path,success)
-    import flux_func
+  subroutine flux_load_hdf5(self,filename,path,success,handle)
+    import flux_func, hdf5_file
     class(flux_func), intent(inout) :: self
     character(LEN=*), intent(in) :: filename
     character(LEN=*), intent(in) :: path
     logical, intent(out) :: success
+    TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
   end subroutine flux_load_hdf5
   !------------------------------------------------------------------------------
   !> Load flux function from text file
@@ -679,7 +682,8 @@ INTEGER(4) :: i,j,k,l,m,nphi_3d,cell,nlim_tmp
 INTEGER(4), ALLOCATABLE :: eflag(:),j_lag(:),emark(:,:),pmark(:),regmark(:)
 REAL(8) :: f(3),rcenter(2),vol,gop(3,3),pt(3)
 REAL(8), ALLOCATABLE :: eigs(:)
-LOGICAL :: file_exists,do_load,do_plot
+LOGICAL :: file_exists,do_load,do_plot,rst_open
+TYPE(hdf5_file) :: rst_fh
 CHARACTER(LEN=2) :: num_str,num_str2
 CLASS(oft_bmesh), POINTER :: smesh
 do_load=.TRUE.
@@ -727,11 +731,18 @@ DO i=1,self%ncoil_regs
   END DO
 END DO
 !---
-IF(do_load.AND.hdf5_field_exist('wall_eig.rst', 'ngrid_3d'))THEN
-  CALL hdf5_read(vol,'wall_eig.rst','ngrid_3d')
-  nphi_3d=INT(vol,4)
-ELSE
-  nphi_3d=0
+nphi_3d=0
+IF(do_load)THEN
+  IF(oft_file_exist('wall_eig.rst'))THEN
+    CALL hdf5_open_file(rst_fh,'wall_eig.rst',readonly=.TRUE.,success=rst_open)
+    IF(rst_open)THEN
+      IF(hdf5_field_exist('wall_eig.rst','ngrid_3d',handle=rst_fh))THEN
+        CALL hdf5_read(vol,'wall_eig.rst','ngrid_3d',handle=rst_fh)
+        nphi_3d=INT(vol,4)
+      END IF
+      CALL hdf5_close_file(rst_fh)
+    END IF
+  END IF
 END IF
 self%ncond_eigs=0
 DO i=1,self%ncond_regs
@@ -5898,6 +5909,7 @@ type(gs_prof_interp) :: field
 integer(4) :: i,io_unit
 real(8), allocatable :: Fout(:,:)
 logical :: pm_save,write_legacy
+TYPE(hdf5_file) :: fh
 !---
 NULLIFY(vals_tmp)
 write_legacy=.FALSE.
@@ -5944,22 +5956,23 @@ IF(PRESENT(filename))THEN
     CLOSE(io_unit)
     DEALLOCATE(Fout)
   ELSE
-    CALL hdf5_create_file(filename)
-    CALL hdf5_create_group(filename,'mesh')
-    CALL hdf5_write(self%device%fe_rep%mesh%r,filename,'mesh/R')
-    CALL hdf5_write(self%device%fe_rep%mesh%lc,filename,'mesh/LC')
-    CALL hdf5_create_group(filename,'tokamaker')
-    CALL hdf5_write(self%device%fe_rep%order,filename,'tokamaker/FE_ORDER')
+    CALL hdf5_open_file(fh,filename,create=.TRUE.)
+    CALL hdf5_create_group(filename,'mesh',handle=fh)
+    CALL hdf5_write(self%device%fe_rep%mesh%r,filename,'mesh/R',handle=fh)
+    CALL hdf5_write(self%device%fe_rep%mesh%lc,filename,'mesh/LC',handle=fh)
+    CALL hdf5_create_group(filename,'tokamaker',handle=fh)
+    CALL hdf5_write(self%device%fe_rep%order,filename,'tokamaker/FE_ORDER',handle=fh)
     CALL br%get_local(vals_tmp)
-    CALL hdf5_write(vals_tmp,filename,'tokamaker/BR')
+    CALL hdf5_write(vals_tmp,filename,'tokamaker/BR',handle=fh)
     CALL bt%get_local(vals_tmp)
-    CALL hdf5_write(vals_tmp,filename,'tokamaker/BT')
+    CALL hdf5_write(vals_tmp,filename,'tokamaker/BT',handle=fh)
     CALL bz%get_local(vals_tmp)
-    CALL hdf5_write(vals_tmp,filename,'tokamaker/BZ')
+    CALL hdf5_write(vals_tmp,filename,'tokamaker/BZ',handle=fh)
     CALL press%get_local(vals_tmp)
-    CALL hdf5_write(vals_tmp,filename,'tokamaker/P')
+    CALL hdf5_write(vals_tmp,filename,'tokamaker/P',handle=fh)
     CALL self%psi%get_local(vals_tmp)
-    CALL hdf5_write(vals_tmp,filename,'tokamaker/PSI')
+    CALL hdf5_write(vals_tmp,filename,'tokamaker/PSI',handle=fh)
+    CALL hdf5_close_file(fh)
   END IF
 END IF
 !---Clean up

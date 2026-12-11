@@ -16,7 +16,7 @@ USE, INTRINSIC :: iso_c_binding, ONLY: C_LOC
 USE oft_base
 USE spline_mod
 USE oft_io, ONLY: hdf5_create_file, hdf5_create_group, hdf5_write, hdf5_read, &
-  hdf5_field_get_sizes, hdf5_field_exist
+  hdf5_field_get_sizes, hdf5_field_exist, hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_mesh_type, ONLY: oft_bmesh, bmesh_findcell
 USE oft_la_base, ONLY: oft_vector
 USE oft_solver_base, ONLY: oft_solver
@@ -71,13 +71,14 @@ END SUBROUTINE gs_profile_alloc
 !---------------------------------------------------------------------------------
 !> Wrap a loaded flux function if it was saved on toroidal flux (HDF5 `COORD`, default psi_n)
 !---------------------------------------------------------------------------------
-SUBROUTINE gs_profile_load_coord(F,filename,path)
+SUBROUTINE gs_profile_load_coord(F,filename,path,handle)
 CLASS(flux_func), POINTER, INTENT(inout) :: F !< Flux function object
 CHARACTER(LEN=*), INTENT(in) :: filename !< HDF5 file
 CHARACTER(LEN=*), INTENT(in) :: path !< Profile group path
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open handle for `filename` (optional)
 INTEGER(i4) :: coord
 coord=0
-IF(hdf5_field_exist(filename,path//'/COORD'))CALL hdf5_read(coord,filename,path//'/COORD')
+IF(hdf5_field_exist(filename,path//'/COORD',handle=handle))CALL hdf5_read(coord,filename,path//'/COORD',handle=handle)
 CALL torflux_wrap(F,coord)
 END SUBROUTINE gs_profile_load_coord
 !---------------------------------------------------------------------------------
@@ -411,98 +412,122 @@ character(LEN=*), intent(in) :: filename
 real(r8), pointer :: vals_tmp(:)
 integer(4) :: hash_tmp,io_unit
 logical :: pm_save
+TYPE(hdf5_file) :: fh
 IF(ASSOCIATED(self%P_ani))CALL oft_abort('Anisotropic pressure profiles not currently supported in tokamaker save.','gs_save_tokamaker',__FILE__)
-CALL hdf5_create_file(filename)
+!---Create file and write all data while open
+CALL hdf5_open_file(fh,filename,create=.TRUE.)
 ! CALL hdf5_create_group(filename,'mesh')
 ! CALL hdf5_write(self%device%fe_rep%mesh%r,filename,'mesh/R')
 ! CALL hdf5_write(self%device%fe_rep%mesh%lc,filename,'mesh/LC')
-CALL hdf5_create_group(filename,'tokamaker')
-CALL hdf5_write(self%device%fe_rep%order,filename,'tokamaker/FE_ORDER')
+CALL hdf5_create_group(filename,'tokamaker',handle=fh)
+CALL hdf5_write(self%device%fe_rep%order,filename,'tokamaker/FE_ORDER',handle=fh)
 hash_tmp = oft_simple_hash(C_LOC(self%device%mesh%lc),INT(4*3*self%device%mesh%nc,8))
-CALL hdf5_write(hash_tmp,filename,'tokamaker/LC_HASH')
+CALL hdf5_write(hash_tmp,filename,'tokamaker/LC_HASH',handle=fh)
 hash_tmp = oft_simple_hash(C_LOC(self%device%mesh%reg),INT(4*self%device%mesh%nc,8))
-CALL hdf5_write(hash_tmp,filename,'tokamaker/REG_HASH')
-CALL hdf5_write(self%device%ncoils,filename,'tokamaker/NCOILS')
+CALL hdf5_write(hash_tmp,filename,'tokamaker/REG_HASH',handle=fh)
+CALL hdf5_write(self%device%ncoils,filename,'tokamaker/NCOILS',handle=fh)
 !---
 NULLIFY(vals_tmp)
 CALL self%psi%get_local(vals_tmp)
-CALL hdf5_write(vals_tmp,filename,'tokamaker/PSI')
+CALL hdf5_write(vals_tmp,filename,'tokamaker/PSI',handle=fh)
 DEALLOCATE(vals_tmp)
-CALL hdf5_write(self%coil_currs,filename,'tokamaker/COIL_CURRENTS')
+CALL hdf5_write(self%coil_currs,filename,'tokamaker/COIL_CURRENTS',handle=fh)
 !---
-CALL hdf5_write(self%ffp_scale,filename,'tokamaker/FFP_SCALE')
-CALL hdf5_write(self%I%f_offset,filename,'tokamaker/F0')
-CALL hdf5_create_group(filename,'tokamaker/FFP_PROFILE')
-CALL self%I%save(filename,'tokamaker/FFP_PROFILE')
-CALL hdf5_write(self%p_scale,filename,'tokamaker/P_SCALE')
-CALL hdf5_create_group(filename,'tokamaker/PP_PROFILE')
-CALL self%P%save(filename,'tokamaker/PP_PROFILE')
+CALL hdf5_write(self%ffp_scale,filename,'tokamaker/FFP_SCALE',handle=fh)
+CALL hdf5_write(self%I%f_offset,filename,'tokamaker/F0',handle=fh)
+CALL hdf5_create_group(filename,'tokamaker/FFP_PROFILE',handle=fh)
+CALL self%I%save(filename,'tokamaker/FFP_PROFILE',handle=fh)
+CALL hdf5_write(self%p_scale,filename,'tokamaker/P_SCALE',handle=fh)
+CALL hdf5_create_group(filename,'tokamaker/PP_PROFILE',handle=fh)
+CALL self%P%save(filename,'tokamaker/PP_PROFILE',handle=fh)
 IF(ASSOCIATED(self%I_NI))THEN
-  CALL hdf5_create_group(filename,'tokamaker/NI_PROFILE')
-  CALL self%I_NI%save(filename,'tokamaker/NI_PROFILE')
+  CALL hdf5_create_group(filename,'tokamaker/NI_PROFILE',handle=fh)
+  CALL self%I_NI%save(filename,'tokamaker/NI_PROFILE',handle=fh)
 END IF
 IF(ASSOCIATED(self%eta))THEN
-  CALL hdf5_create_group(filename,'tokamaker/ETA_PROFILE')
-  CALL self%eta%save(filename,'tokamaker/ETA_PROFILE')
+  CALL hdf5_create_group(filename,'tokamaker/ETA_PROFILE',handle=fh)
+  CALL self%eta%save(filename,'tokamaker/ETA_PROFILE',handle=fh)
 END IF
 !---Save kinetic profiles (Te, Ti, ne, ni, Zeff, jphi_fixed, jphi_saw) if set
 IF(ASSOCIATED(self%Te))THEN
-  CALL hdf5_create_group(filename,'tokamaker/TE_PROFILE')
-  CALL self%Te%save(filename,'tokamaker/TE_PROFILE')
+  CALL hdf5_create_group(filename,'tokamaker/TE_PROFILE',handle=fh)
+  CALL self%Te%save(filename,'tokamaker/TE_PROFILE',handle=fh)
 END IF
 IF(ASSOCIATED(self%Ti))THEN
-  CALL hdf5_create_group(filename,'tokamaker/TI_PROFILE')
-  CALL self%Ti%save(filename,'tokamaker/TI_PROFILE')
+  CALL hdf5_create_group(filename,'tokamaker/TI_PROFILE',handle=fh)
+  CALL self%Ti%save(filename,'tokamaker/TI_PROFILE',handle=fh)
 END IF
 IF(ASSOCIATED(self%ne))THEN
-  CALL hdf5_create_group(filename,'tokamaker/NE_PROFILE')
-  CALL self%ne%save(filename,'tokamaker/NE_PROFILE')
+  CALL hdf5_create_group(filename,'tokamaker/NE_PROFILE',handle=fh)
+  CALL self%ne%save(filename,'tokamaker/NE_PROFILE',handle=fh)
 END IF
 IF(ASSOCIATED(self%ni))THEN
-  CALL hdf5_create_group(filename,'tokamaker/NI_DENS_PROFILE')
-  CALL self%ni%save(filename,'tokamaker/NI_DENS_PROFILE')
+  CALL hdf5_create_group(filename,'tokamaker/NI_DENS_PROFILE',handle=fh)
+  CALL self%ni%save(filename,'tokamaker/NI_DENS_PROFILE',handle=fh)
 END IF
 IF(ASSOCIATED(self%Zeff))THEN
-  CALL hdf5_create_group(filename,'tokamaker/ZEFF_PROFILE')
-  CALL self%Zeff%save(filename,'tokamaker/ZEFF_PROFILE')
+  CALL hdf5_create_group(filename,'tokamaker/ZEFF_PROFILE',handle=fh)
+  CALL self%Zeff%save(filename,'tokamaker/ZEFF_PROFILE',handle=fh)
 END IF
 IF(ASSOCIATED(self%jphi_fixed))THEN
-  CALL hdf5_create_group(filename,'tokamaker/JPHI_FIXED_PROFILE')
-  CALL self%jphi_fixed%save(filename,'tokamaker/JPHI_FIXED_PROFILE')
+  CALL hdf5_create_group(filename,'tokamaker/JPHI_FIXED_PROFILE',handle=fh)
+  CALL self%jphi_fixed%save(filename,'tokamaker/JPHI_FIXED_PROFILE',handle=fh)
 END IF
 IF(ASSOCIATED(self%jphi_saw))THEN
-  CALL hdf5_create_group(filename,'tokamaker/JPHI_SAW_PROFILE')
-  CALL self%jphi_saw%save(filename,'tokamaker/JPHI_SAW_PROFILE')
+  CALL hdf5_create_group(filename,'tokamaker/JPHI_SAW_PROFILE',handle=fh)
+  CALL self%jphi_saw%save(filename,'tokamaker/JPHI_SAW_PROFILE',handle=fh)
 END IF
 ! IF(ASSOCIATED(self%P_ani))THEN
 !   CALL hdf5_create_group(filename,'tokamaker/P_ANI')
 !   CALL self%P_ani%save(filename,'tokamaker/P_ANI')
 ! END IF
 !---
-CALL hdf5_write(self%plasma_bounds,filename,'tokamaker/PSI_BOUNDS')
-CALL hdf5_write(self%o_point,filename,'tokamaker/O_POINT')
-CALL hdf5_write(self%lim_point,filename,'tokamaker/LIM_POINT')
-CALL hdf5_write(self%diverted,filename,'tokamaker/DIVERTED')
+CALL hdf5_write(self%plasma_bounds,filename,'tokamaker/PSI_BOUNDS',handle=fh)
+CALL hdf5_write(self%o_point,filename,'tokamaker/O_POINT',handle=fh)
+CALL hdf5_write(self%lim_point,filename,'tokamaker/LIM_POINT',handle=fh)
+CALL hdf5_write(self%diverted,filename,'tokamaker/DIVERTED',handle=fh)
 !---
-IF(self%Ip_target>0.d0)CALL hdf5_write(self%Ip_target,filename,'tokamaker/IP_TARGET')
-IF(self%Ip_ratio_target>-1.d98)CALL hdf5_write(self%Ip_ratio_target,filename,'tokamaker/IP_RATIO_TARGET')
-IF(self%R0_target>0.d0)CALL hdf5_write(self%R0_target,filename,'tokamaker/R0_TARGET')
-IF(self%Z0_target>-1.d98)CALL hdf5_write(self%Z0_target,filename,'tokamaker/Z0_TARGET')
-IF(self%pax_target>0.d0)CALL hdf5_write(self%pax_target,filename,'tokamaker/PAX_TARGET')
-IF(self%estore_target>0.d0)CALL hdf5_write(self%estore_target,filename,'tokamaker/ESTORE_TARGET')
-IF(self%dflux_target>-1.d98)CALL hdf5_write(self%dflux_target,filename,'tokamaker/DFLUX_TARGET')
-IF(self%isoflux_ntargets>0)CALL hdf5_write(self%isoflux_targets,filename,'tokamaker/ISOFLUX_TARGETS')
-IF(self%flux_ntargets>0)CALL hdf5_write(self%flux_targets,filename,'tokamaker/FLUX_TARGETS')
-IF(self%saddle_ntargets>0)CALL hdf5_write(self%saddle_targets,filename,'tokamaker/SADDLE_TARGETS')
-IF(self%mirnov_ntargets>0)CALL hdf5_write(self%mirnov_targets,filename,'tokamaker/MIRNOV_TARGETS')
+IF(self%Ip_target>0.d0)CALL hdf5_write(self%Ip_target,filename,'tokamaker/IP_TARGET',handle=fh)
+IF(self%Ip_ratio_target>-1.d98)CALL hdf5_write(self%Ip_ratio_target,filename,'tokamaker/IP_RATIO_TARGET',handle=fh)
+IF(self%R0_target>0.d0)CALL hdf5_write(self%R0_target,filename,'tokamaker/R0_TARGET',handle=fh)
+IF(self%Z0_target>-1.d98)CALL hdf5_write(self%Z0_target,filename,'tokamaker/Z0_TARGET',handle=fh)
+IF(self%pax_target>0.d0)CALL hdf5_write(self%pax_target,filename,'tokamaker/PAX_TARGET',handle=fh)
+IF(self%estore_target>0.d0)CALL hdf5_write(self%estore_target,filename,'tokamaker/ESTORE_TARGET',handle=fh)
+IF(self%dflux_target>-1.d98)CALL hdf5_write(self%dflux_target,filename,'tokamaker/DFLUX_TARGET',handle=fh)
+IF(self%isoflux_ntargets>0)CALL hdf5_write(self%isoflux_targets,filename,'tokamaker/ISOFLUX_TARGETS',handle=fh)
+IF(self%flux_ntargets>0)CALL hdf5_write(self%flux_targets,filename,'tokamaker/FLUX_TARGETS',handle=fh)
+IF(self%saddle_ntargets>0)CALL hdf5_write(self%saddle_targets,filename,'tokamaker/SADDLE_TARGETS',handle=fh)
+IF(self%mirnov_ntargets>0)CALL hdf5_write(self%mirnov_targets,filename,'tokamaker/MIRNOV_TARGETS',handle=fh)
+CALL hdf5_close_file(fh)
 end subroutine gs_save_tokamaker
 !------------------------------------------------------------------------------
-!> Needs Docs
+!> Load TokaMaker equilibrium from a file created by \ref oft_gs_util::gs_save_tokamaker
+!!
+!! The file is opened once and all data is read through the same handle.
 !------------------------------------------------------------------------------
-subroutine gs_load_tokamaker(self,filename,error_string)
-class(gs_equil), intent(inout) :: self
-character(LEN=*), intent(in) :: filename
-CHARACTER(LEN=OFT_ERROR_SLEN), intent(out) :: error_string
+SUBROUTINE gs_load_tokamaker(self,filename,error_string)
+CLASS(gs_equil), INTENT(inout) :: self !< G-S object
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of file to load
+CHARACTER(LEN=OFT_ERROR_SLEN), INTENT(out) :: error_string !< Error message (empty on success)
+TYPE(hdf5_file) :: fh
+LOGICAL :: success
+error_string=''
+CALL hdf5_open_file(fh,filename,readonly=.TRUE.,success=success)
+IF(.NOT.success)THEN
+  error_string='Failed to open file.'
+  RETURN
+END IF
+CALL gs_load_tokamaker_fh(self,filename,error_string,fh)
+CALL hdf5_close_file(fh)
+END SUBROUTINE gs_load_tokamaker
+!------------------------------------------------------------------------------
+!> Load TokaMaker equilibrium using an open file handle (see \ref oft_gs_util::gs_load_tokamaker)
+!------------------------------------------------------------------------------
+SUBROUTINE gs_load_tokamaker_fh(self,filename,error_string,fh)
+CLASS(gs_equil), INTENT(inout) :: self !< G-S object
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of file to load
+CHARACTER(LEN=OFT_ERROR_SLEN), INTENT(out) :: error_string !< Error message (empty on success)
+TYPE(hdf5_file), INTENT(in) :: fh !< Open handle for `filename`
 integer(4) :: hash_tmp,hash_in,io_unit,int_tmp,ndims
 integer(i4), allocatable :: dim_sizes(:)
 REAL(r8) :: pt_tmp(2),scale_tmp,diff_val
@@ -514,7 +539,7 @@ error_string=''
 ! CALL hdf5_write(self%device%fe_rep%mesh%r,filename,'mesh/R')
 ! CALL hdf5_write(self%device%fe_rep%mesh%lc,filename,'mesh/LC')
 !---Check compatibility of mesh and FE representation
-CALL hdf5_read(int_tmp,filename,'tokamaker/FE_ORDER',success=success)
+CALL hdf5_read(int_tmp,filename,'tokamaker/FE_ORDER',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read FE order.'
   RETURN
@@ -524,7 +549,7 @@ IF(int_tmp/=self%device%fe_rep%order)THEN
   RETURN
 END IF
 hash_tmp = oft_simple_hash(C_LOC(self%device%mesh%lc),INT(4*3*self%device%mesh%nc,8))
-CALL hdf5_read(hash_in,filename,'tokamaker/LC_HASH',success=success)
+CALL hdf5_read(hash_in,filename,'tokamaker/LC_HASH',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read cell list hash.'
   RETURN
@@ -534,7 +559,7 @@ IF(hash_tmp/=hash_in)THEN
   RETURN
 END IF
 hash_tmp = oft_simple_hash(C_LOC(self%device%mesh%reg),INT(4*self%device%mesh%nc,8))
-CALL hdf5_read(hash_in,filename,'tokamaker/REG_HASH',success=success)
+CALL hdf5_read(hash_in,filename,'tokamaker/REG_HASH',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read region hash.'
   RETURN
@@ -543,7 +568,7 @@ IF(hash_tmp/=hash_in)THEN
   error_string='Region hash for equilibrium does not match current device.'
   RETURN
 END IF
-CALL hdf5_read(int_tmp,filename,'tokamaker/NCOILS',success=success)
+CALL hdf5_read(int_tmp,filename,'tokamaker/NCOILS',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read number of coils.'
   RETURN
@@ -555,14 +580,14 @@ END IF
 !---Load psi and update bounds
 NULLIFY(vals_tmp)
 CALL self%psi%get_local(vals_tmp)
-CALL hdf5_read(vals_tmp,filename,'tokamaker/PSI',success=success)
+CALL hdf5_read(vals_tmp,filename,'tokamaker/PSI',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read PSI values.'
   RETURN
 END IF
 CALL self%psi%restore_local(vals_tmp)
 DEALLOCATE(vals_tmp)
-CALL hdf5_read(self%coil_currs,filename,'tokamaker/COIL_CURRENTS',success=success)
+CALL hdf5_read(self%coil_currs,filename,'tokamaker/COIL_CURRENTS',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read coil currents.'
   RETURN
@@ -570,8 +595,8 @@ END IF
 CALL gs_update_bounds(self)
 !---Load kinetic profiles (Te, Ti, ne, ni, Zeff, jphi_fixed, jphi_saw) before flux functions so they are
 !   available when flux function update() calls (e.g. jphi_bs_update) are made below
-IF(hdf5_field_exist(filename,'tokamaker/TE_PROFILE'))THEN
-  CALL hdf5_read(profType,filename,'tokamaker/TE_PROFILE/TYPE',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/TE_PROFILE',handle=fh))THEN
+  CALL hdf5_read(profType,filename,'tokamaker/TE_PROFILE/TYPE',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read Te profile type.'
     RETURN
@@ -582,15 +607,15 @@ IF(hdf5_field_exist(filename,'tokamaker/TE_PROFILE'))THEN
   END IF
   CALL gs_profile_alloc(profType,self%Te)
   DEALLOCATE(profType)
-  CALL self%Te%load(filename,'tokamaker/TE_PROFILE',success=success)
-  CALL gs_profile_load_coord(self%Te,filename,'tokamaker/TE_PROFILE')
+  CALL self%Te%load(filename,'tokamaker/TE_PROFILE',success=success,handle=fh)
+  CALL gs_profile_load_coord(self%Te,filename,'tokamaker/TE_PROFILE',handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to load Te profile.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/TI_PROFILE'))THEN
-  CALL hdf5_read(profType,filename,'tokamaker/TI_PROFILE/TYPE',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/TI_PROFILE',handle=fh))THEN
+  CALL hdf5_read(profType,filename,'tokamaker/TI_PROFILE/TYPE',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read Ti profile type.'
     RETURN
@@ -601,15 +626,15 @@ IF(hdf5_field_exist(filename,'tokamaker/TI_PROFILE'))THEN
   END IF
   CALL gs_profile_alloc(profType,self%Ti)
   DEALLOCATE(profType)
-  CALL self%Ti%load(filename,'tokamaker/TI_PROFILE',success=success)
-  CALL gs_profile_load_coord(self%Ti,filename,'tokamaker/TI_PROFILE')
+  CALL self%Ti%load(filename,'tokamaker/TI_PROFILE',success=success,handle=fh)
+  CALL gs_profile_load_coord(self%Ti,filename,'tokamaker/TI_PROFILE',handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to load Ti profile.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/NE_PROFILE'))THEN
-  CALL hdf5_read(profType,filename,'tokamaker/NE_PROFILE/TYPE',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/NE_PROFILE',handle=fh))THEN
+  CALL hdf5_read(profType,filename,'tokamaker/NE_PROFILE/TYPE',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read ne profile type.'
     RETURN
@@ -620,15 +645,15 @@ IF(hdf5_field_exist(filename,'tokamaker/NE_PROFILE'))THEN
   END IF
   CALL gs_profile_alloc(profType,self%ne)
   DEALLOCATE(profType)
-  CALL self%ne%load(filename,'tokamaker/NE_PROFILE',success=success)
-  CALL gs_profile_load_coord(self%ne,filename,'tokamaker/NE_PROFILE')
+  CALL self%ne%load(filename,'tokamaker/NE_PROFILE',success=success,handle=fh)
+  CALL gs_profile_load_coord(self%ne,filename,'tokamaker/NE_PROFILE',handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to load ne profile.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/NI_DENS_PROFILE'))THEN
-  CALL hdf5_read(profType,filename,'tokamaker/NI_DENS_PROFILE/TYPE',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/NI_DENS_PROFILE',handle=fh))THEN
+  CALL hdf5_read(profType,filename,'tokamaker/NI_DENS_PROFILE/TYPE',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read ni profile type.'
     RETURN
@@ -639,15 +664,15 @@ IF(hdf5_field_exist(filename,'tokamaker/NI_DENS_PROFILE'))THEN
   END IF
   CALL gs_profile_alloc(profType,self%ni)
   DEALLOCATE(profType)
-  CALL self%ni%load(filename,'tokamaker/NI_DENS_PROFILE',success=success)
-  CALL gs_profile_load_coord(self%ni,filename,'tokamaker/NI_DENS_PROFILE')
+  CALL self%ni%load(filename,'tokamaker/NI_DENS_PROFILE',success=success,handle=fh)
+  CALL gs_profile_load_coord(self%ni,filename,'tokamaker/NI_DENS_PROFILE',handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to load ni profile.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/ZEFF_PROFILE'))THEN
-  CALL hdf5_read(profType,filename,'tokamaker/ZEFF_PROFILE/TYPE',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/ZEFF_PROFILE',handle=fh))THEN
+  CALL hdf5_read(profType,filename,'tokamaker/ZEFF_PROFILE/TYPE',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read Zeff profile type.'
     RETURN
@@ -658,15 +683,15 @@ IF(hdf5_field_exist(filename,'tokamaker/ZEFF_PROFILE'))THEN
   END IF
   CALL gs_profile_alloc(profType,self%Zeff)
   DEALLOCATE(profType)
-  CALL self%Zeff%load(filename,'tokamaker/ZEFF_PROFILE',success=success)
-  CALL gs_profile_load_coord(self%Zeff,filename,'tokamaker/ZEFF_PROFILE')
+  CALL self%Zeff%load(filename,'tokamaker/ZEFF_PROFILE',success=success,handle=fh)
+  CALL gs_profile_load_coord(self%Zeff,filename,'tokamaker/ZEFF_PROFILE',handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to load Zeff profile.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/JPHI_FIXED_PROFILE'))THEN
-  CALL hdf5_read(profType,filename,'tokamaker/JPHI_FIXED_PROFILE/TYPE',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/JPHI_FIXED_PROFILE',handle=fh))THEN
+  CALL hdf5_read(profType,filename,'tokamaker/JPHI_FIXED_PROFILE/TYPE',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read jphi_fixed profile type.'
     RETURN
@@ -677,15 +702,15 @@ IF(hdf5_field_exist(filename,'tokamaker/JPHI_FIXED_PROFILE'))THEN
   END IF
   CALL gs_profile_alloc(profType,self%jphi_fixed)
   DEALLOCATE(profType)
-  CALL self%jphi_fixed%load(filename,'tokamaker/JPHI_FIXED_PROFILE',success=success)
-  CALL gs_profile_load_coord(self%jphi_fixed,filename,'tokamaker/JPHI_FIXED_PROFILE')
+  CALL self%jphi_fixed%load(filename,'tokamaker/JPHI_FIXED_PROFILE',success=success,handle=fh)
+  CALL gs_profile_load_coord(self%jphi_fixed,filename,'tokamaker/JPHI_FIXED_PROFILE',handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to load jphi_fixed profile.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/JPHI_SAW_PROFILE'))THEN
-  CALL hdf5_read(profType,filename,'tokamaker/JPHI_SAW_PROFILE/TYPE',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/JPHI_SAW_PROFILE',handle=fh))THEN
+  CALL hdf5_read(profType,filename,'tokamaker/JPHI_SAW_PROFILE/TYPE',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read jphi_saw profile type.'
     RETURN
@@ -696,20 +721,20 @@ IF(hdf5_field_exist(filename,'tokamaker/JPHI_SAW_PROFILE'))THEN
   END IF
   CALL gs_profile_alloc(profType,self%jphi_saw)
   DEALLOCATE(profType)
-  CALL self%jphi_saw%load(filename,'tokamaker/JPHI_SAW_PROFILE',success=success)
-  CALL gs_profile_load_coord(self%jphi_saw,filename,'tokamaker/JPHI_SAW_PROFILE')
+  CALL self%jphi_saw%load(filename,'tokamaker/JPHI_SAW_PROFILE',success=success,handle=fh)
+  CALL gs_profile_load_coord(self%jphi_saw,filename,'tokamaker/JPHI_SAW_PROFILE',handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to load jphi_saw profile.'
     RETURN
   END IF
 END IF
 !---Load flux functions
-CALL hdf5_read(self%ffp_scale,filename,'tokamaker/FFP_SCALE',success=success)
+CALL hdf5_read(self%ffp_scale,filename,'tokamaker/FFP_SCALE',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string="Failed to read F*F' scale."
   RETURN
 END IF
-CALL hdf5_read(profType,filename,'tokamaker/FFP_PROFILE/TYPE',success=success)
+CALL hdf5_read(profType,filename,'tokamaker/FFP_PROFILE/TYPE',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string="Failed to read F*F' profile type."
   RETURN
@@ -720,23 +745,23 @@ IF(ASSOCIATED(self%I))THEN
 END IF
 CALL gs_profile_alloc(profType,self%I)
 DEALLOCATE(profType)
-CALL self%I%load(filename,'tokamaker/FFP_PROFILE',success=success)
-CALL gs_profile_load_coord(self%I,filename,'tokamaker/FFP_PROFILE')
+CALL self%I%load(filename,'tokamaker/FFP_PROFILE',success=success,handle=fh)
+CALL gs_profile_load_coord(self%I,filename,'tokamaker/FFP_PROFILE',handle=fh)
 IF(.NOT.success)THEN
   error_string="Failed to load F*F' profile."
   RETURN
 END IF
-CALL hdf5_read(self%I%f_offset,filename,'tokamaker/F0',success=success)
+CALL hdf5_read(self%I%f_offset,filename,'tokamaker/F0',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read F0 values.'
   RETURN
 END IF
-CALL hdf5_read(self%p_scale,filename,'tokamaker/P_SCALE',success=success)
+CALL hdf5_read(self%p_scale,filename,'tokamaker/P_SCALE',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read P scale.'
   RETURN
 END IF
-CALL hdf5_read(profType,filename,'tokamaker/PP_PROFILE/TYPE',success=success)
+CALL hdf5_read(profType,filename,'tokamaker/PP_PROFILE/TYPE',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string="Failed to read P' profile type."
   RETURN
@@ -747,14 +772,14 @@ IF(ASSOCIATED(self%P))THEN
 END IF
 CALL gs_profile_alloc(profType,self%P)
 DEALLOCATE(profType)
-CALL self%P%load(filename,'tokamaker/PP_PROFILE',success=success)
-CALL gs_profile_load_coord(self%P,filename,'tokamaker/PP_PROFILE')
+CALL self%P%load(filename,'tokamaker/PP_PROFILE',success=success,handle=fh)
+CALL gs_profile_load_coord(self%P,filename,'tokamaker/PP_PROFILE',handle=fh)
 IF(.NOT.success)THEN
   error_string="Failed to load P' profile."
   RETURN
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/NI_PROFILE'))THEN
-  CALL hdf5_read(profType,filename,'tokamaker/NI_PROFILE/TYPE',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/NI_PROFILE',handle=fh))THEN
+  CALL hdf5_read(profType,filename,'tokamaker/NI_PROFILE/TYPE',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read non-inductive current profile type.'
     RETURN
@@ -765,15 +790,15 @@ IF(hdf5_field_exist(filename,'tokamaker/NI_PROFILE'))THEN
   END IF
   CALL gs_profile_alloc(profType,self%I_NI)
   DEALLOCATE(profType)
-  CALL self%I_NI%load(filename,'tokamaker/NI_PROFILE',success=success)
-  CALL gs_profile_load_coord(self%I_NI,filename,'tokamaker/NI_PROFILE')
+  CALL self%I_NI%load(filename,'tokamaker/NI_PROFILE',success=success,handle=fh)
+  CALL gs_profile_load_coord(self%I_NI,filename,'tokamaker/NI_PROFILE',handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to load non-inductive current profile.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/ETA_PROFILE'))THEN
-  CALL hdf5_read(profType,filename,'tokamaker/ETA_PROFILE/TYPE',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/ETA_PROFILE',handle=fh))THEN
+  CALL hdf5_read(profType,filename,'tokamaker/ETA_PROFILE/TYPE',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read ETA profile type.'
     RETURN
@@ -784,8 +809,8 @@ IF(hdf5_field_exist(filename,'tokamaker/ETA_PROFILE'))THEN
   END IF
   CALL gs_profile_alloc(profType,self%eta)
   DEALLOCATE(profType)
-  CALL self%eta%load(filename,'tokamaker/ETA_PROFILE',success=success)
-  CALL gs_profile_load_coord(self%eta,filename,'tokamaker/ETA_PROFILE')
+  CALL self%eta%load(filename,'tokamaker/ETA_PROFILE',success=success,handle=fh)
+  CALL gs_profile_load_coord(self%eta,filename,'tokamaker/ETA_PROFILE',handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to load ETA profile.'
     RETURN
@@ -805,7 +830,7 @@ END IF
 !   CALL self%P_ani%update(self)
 ! END IF
 !---Check consistency of values and warn if they differ beyond expected numerical differences
-CALL hdf5_read(pt_tmp,filename,'tokamaker/PSI_BOUNDS',success=success)
+CALL hdf5_read(pt_tmp,filename,'tokamaker/PSI_BOUNDS',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read PSI bounds.'
   RETURN
@@ -814,7 +839,7 @@ diff_val=ABS(pt_tmp(2)-pt_tmp(1))*1.d-2
 IF(ANY(ABS(pt_tmp-self%plasma_bounds)>diff_val))THEN
   CALL oft_warn('Plasma bounds in equilibrium file do not match recomputed values.')
 END IF
-CALL hdf5_read(pt_tmp,filename,'tokamaker/O_POINT',success=success)
+CALL hdf5_read(pt_tmp,filename,'tokamaker/O_POINT',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read O-point.'
   RETURN
@@ -823,7 +848,7 @@ diff_val=self%device%mesh%hrms
 IF(SQRT(SUM((pt_tmp-self%o_point)**2))>diff_val)THEN
   CALL oft_warn('O-point in equilibrium file does not match recomputed location.')
 END IF
-CALL hdf5_read(pt_tmp,filename,'tokamaker/LIM_POINT',success=success)
+CALL hdf5_read(pt_tmp,filename,'tokamaker/LIM_POINT',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read Limiting point.'
   RETURN
@@ -832,7 +857,7 @@ diff_val=self%device%mesh%hrms
 IF(SQRT(SUM((pt_tmp-self%lim_point)**2))>diff_val)THEN
   CALL oft_warn('Limiting point in equilibrium file does not match recomputed location.')
 END IF
-CALL hdf5_read(logical_tmp,filename,'tokamaker/DIVERTED',success=success)
+CALL hdf5_read(logical_tmp,filename,'tokamaker/DIVERTED',success=success,handle=fh)
 IF(.NOT.success)THEN
   error_string='Failed to read Diverted status.'
   RETURN
@@ -841,102 +866,102 @@ IF(logical_tmp.NEQV.self%diverted)THEN
   CALL oft_warn('Diverted status in equilibrium file does not match recomputed value.')
 END IF
 !---Load targets and coil currents
-IF(hdf5_field_exist(filename,'tokamaker/IP_TARGET'))THEN
-  CALL hdf5_read(self%Ip_target,filename,'tokamaker/IP_TARGET',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/IP_TARGET',handle=fh))THEN
+  CALL hdf5_read(self%Ip_target,filename,'tokamaker/IP_TARGET',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read Ip target.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/IP_RATIO_TARGET'))THEN
-  CALL hdf5_read(self%Ip_ratio_target,filename,'tokamaker/IP_RATIO_TARGET',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/IP_RATIO_TARGET',handle=fh))THEN
+  CALL hdf5_read(self%Ip_ratio_target,filename,'tokamaker/IP_RATIO_TARGET',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read Ip ratio target.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/R0_TARGET'))THEN
-  CALL hdf5_read(self%R0_target,filename,'tokamaker/R0_TARGET',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/R0_TARGET',handle=fh))THEN
+  CALL hdf5_read(self%R0_target,filename,'tokamaker/R0_TARGET',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read R0 target.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/Z0_TARGET'))THEN
-  CALL hdf5_read(self%Z0_target,filename,'tokamaker/Z0_TARGET',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/Z0_TARGET',handle=fh))THEN
+  CALL hdf5_read(self%Z0_target,filename,'tokamaker/Z0_TARGET',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read Z0 target.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/PAX_TARGET'))THEN
-  CALL hdf5_read(self%pax_target,filename,'tokamaker/PAX_TARGET',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/PAX_TARGET',handle=fh))THEN
+  CALL hdf5_read(self%pax_target,filename,'tokamaker/PAX_TARGET',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read P axis target.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/ESTORE_TARGET'))THEN
-  CALL hdf5_read(self%estore_target,filename,'tokamaker/ESTORE_TARGET',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/ESTORE_TARGET',handle=fh))THEN
+  CALL hdf5_read(self%estore_target,filename,'tokamaker/ESTORE_TARGET',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read stored energy target.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/DFLUX_TARGET'))THEN
-  CALL hdf5_read(self%dflux_target,filename,'tokamaker/DFLUX_TARGET',success=success)
+IF(hdf5_field_exist(filename,'tokamaker/DFLUX_TARGET',handle=fh))THEN
+  CALL hdf5_read(self%dflux_target,filename,'tokamaker/DFLUX_TARGET',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read dflux target.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/ISOFLUX_TARGETS'))THEN
-  CALL hdf5_field_get_sizes(filename,'tokamaker/ISOFLUX_TARGETS',ndims,dim_sizes)
+IF(hdf5_field_exist(filename,'tokamaker/ISOFLUX_TARGETS',handle=fh))THEN
+  CALL hdf5_field_get_sizes(filename,'tokamaker/ISOFLUX_TARGETS',ndims,dim_sizes,handle=fh)
   IF(dim_sizes(1)/=5)CALL oft_abort('Invalid first dimension for isoflux targets', 'gs_load_tokamaker', __FILE__)
   self%isoflux_ntargets=dim_sizes(2)
   IF(ASSOCIATED(self%isoflux_targets))DEALLOCATE(self%isoflux_targets)
   ALLOCATE(self%isoflux_targets(5,self%isoflux_ntargets))
   DEALLOCATE(dim_sizes)
-  CALL hdf5_read(self%isoflux_targets,filename,'tokamaker/ISOFLUX_TARGETS',success=success)
+  CALL hdf5_read(self%isoflux_targets,filename,'tokamaker/ISOFLUX_TARGETS',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read isoflux targets.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/FLUX_TARGETS'))THEN
-  CALL hdf5_field_get_sizes(filename,'tokamaker/FLUX_TARGETS',ndims,dim_sizes)
+IF(hdf5_field_exist(filename,'tokamaker/FLUX_TARGETS',handle=fh))THEN
+  CALL hdf5_field_get_sizes(filename,'tokamaker/FLUX_TARGETS',ndims,dim_sizes,handle=fh)
   IF(dim_sizes(1)/=4)CALL oft_abort('Invalid first dimension for flux targets', 'gs_load_tokamaker', __FILE__)
   self%flux_ntargets=dim_sizes(2)
   IF(ASSOCIATED(self%flux_targets))DEALLOCATE(self%flux_targets)
   ALLOCATE(self%flux_targets(4,self%flux_ntargets))
   DEALLOCATE(dim_sizes)
-  CALL hdf5_read(self%flux_targets,filename,'tokamaker/FLUX_TARGETS',success=success)
+  CALL hdf5_read(self%flux_targets,filename,'tokamaker/FLUX_TARGETS',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read flux targets.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/SADDLE_TARGETS'))THEN
-  CALL hdf5_field_get_sizes(filename,'tokamaker/SADDLE_TARGETS',ndims,dim_sizes)
+IF(hdf5_field_exist(filename,'tokamaker/SADDLE_TARGETS',handle=fh))THEN
+  CALL hdf5_field_get_sizes(filename,'tokamaker/SADDLE_TARGETS',ndims,dim_sizes,handle=fh)
   IF(dim_sizes(1)/=3)CALL oft_abort('Invalid first dimension for saddle targets', 'gs_load_tokamaker', __FILE__)
   self%saddle_ntargets=dim_sizes(2)
   IF(ASSOCIATED(self%saddle_targets))DEALLOCATE(self%saddle_targets)
   ALLOCATE(self%saddle_targets(3,self%saddle_ntargets))
   DEALLOCATE(dim_sizes)
-  CALL hdf5_read(self%saddle_targets,filename,'tokamaker/SADDLE_TARGETS',success=success)
+  CALL hdf5_read(self%saddle_targets,filename,'tokamaker/SADDLE_TARGETS',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read saddle targets.'
     RETURN
   END IF
 END IF
-IF(hdf5_field_exist(filename,'tokamaker/MIRNOV_TARGETS'))THEN
-  CALL hdf5_field_get_sizes(filename,'tokamaker/MIRNOV_TARGETS',ndims,dim_sizes)
+IF(hdf5_field_exist(filename,'tokamaker/MIRNOV_TARGETS',handle=fh))THEN
+  CALL hdf5_field_get_sizes(filename,'tokamaker/MIRNOV_TARGETS',ndims,dim_sizes,handle=fh)
   IF(dim_sizes(1)/=6)CALL oft_abort('Invalid first dimension for mirnov targets', 'gs_load_tokamaker', __FILE__)
   self%mirnov_ntargets=dim_sizes(2)
   IF(ASSOCIATED(self%mirnov_targets))DEALLOCATE(self%mirnov_targets)
   ALLOCATE(self%mirnov_targets(6,self%mirnov_ntargets))
   DEALLOCATE(dim_sizes)
-  CALL hdf5_read(self%mirnov_targets,filename,'tokamaker/MIRNOV_TARGETS',success=success)
+  CALL hdf5_read(self%mirnov_targets,filename,'tokamaker/MIRNOV_TARGETS',success=success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Failed to read mirnov targets.'
     RETURN
@@ -962,7 +987,7 @@ END IF
 CALL self%P%update(self)
 IF(ASSOCIATED(self%I_NI))CALL self%I_NI%update(self)
 IF(ASSOCIATED(self%eta))CALL self%eta%update(self)
-end subroutine gs_load_tokamaker
+END SUBROUTINE gs_load_tokamaker_fh
 !---------------------------------------------------------------------------
 !> Save an inverse-equilibrium (flux-coordinate) file, Fortran unformatted
 !!

@@ -1993,14 +1993,15 @@ class TokaMaker():
                     if colorbar is not None:
                         cax = colorbar.ax
                     colorbar = fig.colorbar(clf,ax=ax,cax=cax,label=coil_clabel)
-        else:
+        elif coil_color is not None:
             for _, coil_reg in self._coil_dict.items():
                 mask_tmp = (self.reg == coil_reg['reg_id'])
                 ax.tricontourf(r_plot, z_plot, self.lc[mask_tmp,:], mask_vals, colors=coil_color, alpha=1)
         # Shade conductors
-        for _, cond_reg in self._cond_dict.items():
-            mask_tmp = (self.reg == cond_reg['reg_id'])
-            ax.tricontourf(r_plot, z_plot, self.lc[mask_tmp,:], mask_vals, colors=cond_color, alpha=1)
+        if cond_color is not None:
+            for _, cond_reg in self._cond_dict.items():
+                mask_tmp = (self.reg == cond_reg['reg_id'])
+                ax.tricontourf(r_plot, z_plot, self.lc[mask_tmp,:], mask_vals, colors=cond_color, alpha=1)
         # Show limiter
         if limiter_color and (self.lim_contour is not None):
             for lim_contour in self.lim_contours:
@@ -2320,6 +2321,16 @@ class TokaMaker():
         ax.set_aspect('equal','box')
         return cb
 
+    def get_cell_geometry(self):
+        r'''! Get the area and centroid of every cell of the (tessellated) mesh `lc`
+
+        @result Cell areas [nc] (m^2), cell centroids [nc,2] (mesh coordinates, m)
+        '''
+        verts = self.r[self.lc,:2]
+        v1, v2 = verts[:,1,:]-verts[:,0,:], verts[:,2,:]-verts[:,0,:]
+        area = 0.5*numpy.abs(v1[:,0]*v2[:,1]-v1[:,1]*v2[:,0])
+        return area, verts.mean(axis=1)
+
     def get_conductor_currents(self,psi,cell_centered=False,include_Vcoils=False):
         r'''! Get toroidal current density in conducting regions for a given \f$ \psi \f$
 
@@ -2346,11 +2357,7 @@ class TokaMaker():
                 have_noncontinuous = True
                 break
         if have_noncontinuous:
-            area = numpy.zeros((self.lc.shape[0],))
-            for i in range(self.nc):
-                v1 = self.r[self.lc[i,1],:]-self.r[self.lc[i,0],:]
-                v2 = self.r[self.lc[i,2],:]-self.r[self.lc[i,0],:]
-                area[i] = numpy.linalg.norm(numpy.cross(v1,v2))/2.0
+            area, _ = self.get_cell_geometry()
         #
         mesh_currents = numpy.zeros((self.lc.shape[0],))
         # Loop over conducting regions and get mask/fields
@@ -3361,7 +3368,7 @@ class TokaMaker_equilibrium():
         '''
         eta_file = 'none'
         if eta_prof is not None:
-            eta_file = 'tokamaker_eta.prof'
+            eta_file = self._oft_env.unique_tmpfile('tokamaker_eta.prof')
             create_prof_file(self, eta_file, eta_prof, "eta")
         self.load_profiles(eta_file=eta_file)
 

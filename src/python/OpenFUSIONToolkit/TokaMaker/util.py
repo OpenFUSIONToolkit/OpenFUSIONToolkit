@@ -12,6 +12,7 @@
 import struct
 import numpy
 from collections import OrderedDict
+from warnings import warn
 from .._interface import *
 from ..util import read_fortran_namelist
 
@@ -239,6 +240,7 @@ def create_spline_flux_fun(npts,x,y,axis_bc=(1,0.0),edge_bc=(1,0.0),normalize=Tr
     @param y Value of flux function at spline "knots"
     @param axis_bc [SciPy BC specification](https://docs.scipy.org/doc/scipy/reference/generated/scipy.interpolate.CubicSpline.html) on axis (\f$ \hat{\psi} = 0 \f$)
     @param edge_bc [SciPy BC specification](https://docs.scipy.org/doc/scipy/reference/generated/scipy.interpolate.CubicSpline.html) on LCFS (\f$ \hat{\psi} = 1 \f$)
+    @param normalize Scale the profile to 1 on axis (to a maximum absolute value of 1 if the axis value is zero, ie. below 1e-8 of the maximum absolute value; unlike the axis case, this keeps the sign of the input profile)
     @result Flux function definition dictionary
     '''
     from scipy.interpolate import CubicSpline
@@ -250,7 +252,13 @@ def create_spline_flux_fun(npts,x,y,axis_bc=(1,0.0),edge_bc=(1,0.0),normalize=Tr
         'y': prof(x_sample)
     }
     if normalize:
-        prof['y'] /= prof['y'][0]
+        y_max = numpy.max(numpy.abs(prof['y']))
+        if abs(prof['y'][0]) > 1.e-8*y_max:
+            prof['y'] /= prof['y'][0]
+        elif y_max > 0.0:
+            prof['y'] /= y_max
+        else:
+            warn("Spline flux function is zero everywhere, profile was not normalized", RuntimeWarning, stacklevel=2)
     return prof
 
 
@@ -423,6 +431,37 @@ def eval_green(x,xc):
         return vals*mu0
 
 
+def eval_poloidal_field(tMaker_obj,psi,pts):
+    r'''! Evaluate poloidal flux and field of nodal flux vectors at arbitrary points
+
+    Uses the finite-element interpolation of each vector, with \f$ B_R = -(\partial \psi / \partial Z) / R \f$ and
+    \f$ B_Z = (\partial \psi / \partial R) / R \f$. Any flux can be evaluated, eg. that of a single coil, a wall mode or
+    the plasma alone, not only that of the present equilibrium.
+
+    @param tMaker_obj TokaMaker object
+    @param psi Poloidal flux [np] or [nvec,np] (Wb/rad)
+    @param pts Evaluation points [npts,2] (R, Z; m)
+    @result \f$ \psi \f$ (Wb/rad), \f$ B_R \f$ (T), \f$ B_Z \f$ (T), each [npts] or [nvec,npts] (as `psi`)
+    '''
+    if tMaker_obj.settings.mirror_mode:
+        raise ValueError('Mirror mode not supported')
+    psi = numpy.asarray(psi,dtype=numpy.float64)
+    psi_vecs = numpy.atleast_2d(psi)
+    pts = numpy.atleast_2d(numpy.asarray(pts,dtype=numpy.float64))
+    psi_out = numpy.zeros((psi_vecs.shape[0],pts.shape[0]))
+    br_out = numpy.zeros((psi_vecs.shape[0],pts.shape[0]))
+    bz_out = numpy.zeros((psi_vecs.shape[0],pts.shape[0]))
+    for i, psi_vec in enumerate(psi_vecs):
+        psi_vec = numpy.ascontiguousarray(psi_vec)
+        psi_out[i,:] = tMaker_obj.get_field_eval('eval',values=psi_vec).eval(pts)[:,0]
+        grad = tMaker_obj.get_field_eval('grad',values=psi_vec).eval(pts)
+        br_out[i,:] = -grad[:,1]/pts[:,0]
+        bz_out[i,:] = grad[:,0]/pts[:,0]
+    if psi.ndim == 1:
+        return psi_out[0], br_out[0], bz_out[0]
+    return psi_out, br_out, bz_out
+
+
 def compute_forces_components(tMaker_obj,psi,cell_centered=False):
     r'''! Compute terms needed for evaluating forces in passively conducting regions
 
@@ -453,6 +492,111 @@ def compute_forces_components(tMaker_obj,psi,cell_centered=False):
         return J_cond, Bv_cond, mask, rcc
     else:
         return J_cond, B_cond, mask, tMaker_obj.r
+
+
+class WallModeCircuit:
+    r'''! Lumped-circuit model of the passive conductors, built from their L/R eigenmodes
+
+    The conductor current density is expanded in the slowest `nmodes` wall modes of
+    @ref TokaMaker.TokaMaker.compute_wall_modes "compute_wall_modes",
+    \f$ J_\phi = \sum_k x_k j_k \f$ with \f$ j_k = \psi_k / (\eta R \tau_k) \f$, where \f$ \psi_k \f$ is the
+    poloidal flux of mode \f$ k \f$ and \f$ \tau_k \f$ its L/R time. Each mode is scaled to carry 1 A of
+    absolute current (\f$ \int |j_k| dA = 1 \f$ A), so the amplitudes \f$ x_k \f$ are in amperes. The modes
+    diagonalize the conductors' inductance and resistance, \f$ L_k = \tau_k R_k \f$, so the circuit equations
+    are \f$ L_k \dot{x}_k + R_k x_k + \sum_c M_{kc} \dot{I}_c + \dot{\Phi}_k = 0 \f$, with \f$ I_c \f$ the
+    coil-set currents and \f$ \Phi_k \f$ the flux linkage of any other source (eg. a plasma, from
+    @ref linkage).
+
+    Attributes:
+     - `tau` L/R time constants [nmodes] (s, slowest first)
+     - `psi` Poloidal flux of each mode at unit amplitude [nmodes,np] (Wb/rad)
+     - `L`, `R` Self-inductance [nmodes] (H) and resistance [nmodes] (Ohm) of each mode
+     - `coil_psi` Vacuum flux of unit current in each coil set [ncoils,np] (Wb/rad, by coil set id)
+     - `M_coil` Mutual inductance between each mode and coil set [nmodes,ncoils] (H)
+     - `J_cell` Cell-averaged current density of each mode at unit amplitude [nmodes,nc] (A/m^2)
+
+    @note Requires an equilibrium (eg. from a vacuum solve), and no Vcoils, non-continuous conductors or mirror mode.
+    Construction clears any eddy-current term set with `set_psi_dt`.
+    '''
+    def __init__(self,tMaker_obj,nmodes=40,pm=False):
+        r'''! Compute the wall modes and their circuit parameters
+
+        @param tMaker_obj TokaMaker object
+        @param nmodes Number of modes
+        @param pm Print eigenvalue solver statistics?
+        '''
+        if tMaker_obj.settings.mirror_mode:
+            raise ValueError('Mirror mode not supported')
+        self._gs = tMaker_obj
+        eta_reg = {}
+        for name, cond in tMaker_obj._cond_dict.items():
+            if cond.get('eta',-1.0) > 0.0:
+                if cond.get('noncontinuous',False):
+                    raise ValueError('Non-continuous conductor "{0}" not supported'.format(name))
+                eta_reg[cond['reg_id']] = cond['eta']
+        if len(eta_reg) == 0:
+            raise ValueError('No conducting regions')
+        tau, psi = tMaker_obj.compute_wall_modes(nmodes,pm=pm)
+        order = numpy.argsort(tau)[::-1]
+        self.tau = tau[order]
+        # Quadrature: 3 interior points on every conductor cell
+        cells = numpy.flatnonzero(numpy.isin(tMaker_obj.reg,list(eta_reg)))
+        verts = tMaker_obj.r[tMaker_obj.lc[cells],:2]
+        area = tMaker_obj.get_cell_geometry()[0][cells]
+        bary = numpy.array([[4.0,1.0,1.0],[1.0,4.0,1.0],[1.0,1.0,4.0]])/6.0
+        self._pts = numpy.einsum('qv,cvd->cqd',bary,verts).reshape(-1,2)
+        self._wts = numpy.repeat(area/3.0,3)
+        eta = numpy.repeat([eta_reg[reg] for reg in tMaker_obj.reg[cells]],3)
+        # Mode current densities at the quadrature points, scaled to 1 A of absolute current
+        psi_q = numpy.array([self._eval(vec) for vec in psi[order]])
+        self._j = psi_q/(eta*self._pts[:,0])[None,:]/self.tau[:,None]
+        scale = 1.0/numpy.dot(numpy.abs(self._j),self._wts)
+        self._j *= scale[:,None]
+        self.psi = psi[order]*scale[:,None]
+        self.R = 2.0*numpy.pi*numpy.dot(self._j**2,self._wts*eta*self._pts[:,0])
+        self.L = self.tau*self.R
+        self.J_cell = numpy.zeros((len(self.tau),tMaker_obj.nc))
+        cell_current = (self._j*self._wts[None,:]).reshape(len(self.tau),len(cells),3).sum(axis=2)
+        self.J_cell[:,cells] = cell_current/area[None,:]
+        # Coil-set fluxes (vacuum solves with unit current in each set, without an eddy-current term) and
+        # mode-coil mutual inductances
+        tMaker_obj.set_psi_dt(numpy.zeros((tMaker_obj.np,)),-1.0)
+        psi_save = tMaker_obj.get_psi(normalized=False)
+        currents_save, _ = tMaker_obj.get_coil_currents()
+        self.coil_psi = numpy.zeros((tMaker_obj.ncoils,tMaker_obj.np))
+        for name, coil_set in tMaker_obj.coil_sets.items():
+            tMaker_obj.set_coil_currents({name: 1.0})
+            self.coil_psi[coil_set['id'],:] = tMaker_obj.vac_solve().get_psi(normalized=False)
+        tMaker_obj.set_coil_currents(currents_save)
+        tMaker_obj.set_psi(psi_save)
+        self.M_coil = numpy.array([self.linkage(coil_psi) for coil_psi in self.coil_psi]).T
+
+    def _eval(self,psi):
+        return self._gs.get_field_eval('eval',values=numpy.ascontiguousarray(psi)).eval(self._pts)[:,0]
+
+    def linkage(self,psi):
+        r'''! Flux linkage of every mode with a poloidal flux, \f$ 2 \pi \int j_k \psi dA \f$
+
+        @param psi Poloidal flux [np] (Wb/rad), eg. that of a plasma alone
+        @result Flux linkage [nmodes] (Wb), the mutual inductance times the source current
+        '''
+        return 2.0*numpy.pi*numpy.dot(self._j,self._wts*self._eval(psi))
+
+    def set_currents(self,x,dt=None):
+        r'''! Hold the conductor currents at mode amplitudes `x` in subsequent TokaMaker solves
+
+        Sets the eddy-current reference flux (@ref TokaMaker.TokaMaker.set_psi_dt "set_psi_dt") to
+        \f$ \psi_0 = \sum_k x_k (1 + dt / \tau_k) \psi_k \f$: the implicit eddy-current step then drives
+        exactly \f$ J_\phi = \sum_k x_k j_k \f$, plus the response to other flux in the conductors, which is
+        of relative size \f$ \tau / dt \f$. Call `set_psi_dt` with `dt` <= 0 to remove.
+
+        @param x Mode amplitudes [nmodes] (A)
+        @param dt Time step of the eddy-current term (s; default \f$ 10^8 \sqrt{\tau_{max} \tau_{min}} \f$,
+        long enough to suppress that response without losing precision)
+        '''
+        if dt is None:
+            dt = 1.E8*numpy.sqrt(self.tau[0]*self.tau[-1])
+        self._gs.set_psi_dt(numpy.dot(numpy.asarray(x)*(1.0+dt/self.tau),self.psi),dt)
 
 
 def read_mhdin(path, e_coil_names=None, f_coil_names=None):

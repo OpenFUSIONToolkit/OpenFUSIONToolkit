@@ -32,6 +32,7 @@ USE oft_stitching, ONLY: oft_global_stitch, seam_build_own
 USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, cell_is_curved
 USE oft_trimesh_type, ONLY: oft_trimesh
+USE oft_quadmesh_type, ONLY: oft_quadmesh
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_matrix, oft_matrix_ptr, &
   oft_graph_ptr, oft_graph, &
   OFT_ACCESS_READ, OFT_ACCESS_WRITE, OFT_ACCESS_READWRITE, OFT_ACCESS_ACCUMULATE
@@ -45,12 +46,13 @@ USE oft_solver_utils, ONLY: create_mlpre, create_cg_solver, create_diag_pre, &
   create_native_pre
 USE fem_base, ONLY: oft_afem_type, oft_fem_type, fem_max_levels, oft_ml_fem_type
 USE fem_utils, ONLY: fem_interp
+USE oft_fem_hex_mg, ONLY: hex_mg_fit_interp
 USE fem_composite, ONLY: oft_ml_fem_comp_type, oft_fem_comp_type, oft_ml_fe_comp_vecspace
 USE oft_lag_basis, ONLY: oft_lag_geval_all
 USE oft_h1_basis, ONLY: oft_h1_geval_all, oft_h1_d2eval, oft_h1_fem, &
-  oft_3D_h1_cast
+  oft_3D_h1_cast, oft_h1_eval
 USE oft_h1_operators, ONLY: oft_h1_zerob, oft_h1_zerogrnd, oft_h1_getlop, oft_h1_gop
-USE oft_hcurl_basis, ONLY: oft_hcurl_eval_all, &
+USE oft_hcurl_basis, ONLY: oft_hcurl_eval_all, oft_hcurl_deval_all, &
   oft_hcurl_ceval_all, oft_hcurl_get_cgops, oft_hcurl_fem, oft_3D_hcurl_cast
 USE oft_hcurl_operators, ONLY: oft_hcurl_rop, oft_hcurl_cop
 IMPLICIT NONE
@@ -431,6 +433,11 @@ DEBUG_STACK_POP
 end subroutine cinterp_apply
 !------------------------------------------------------------------------------
 !> Reconstruct \f$ \nabla \cdot \f$ of a H(Curl) + Grad(H^1) vector field
+!!
+!! The divergence is the sum of the divergence of the H(Curl) component (see
+!! @ref oft_hcurl_basis::oft_hcurl_deval "oft_hcurl_deval") and the Laplacian of the
+!! Grad(H^1) potential, both including the grid curvature correction for curved
+!! tetrahedra and non-parallelepiped hexahedra.
 !------------------------------------------------------------------------------
 subroutine dinterp_apply(self,cell,f,gop,val)
 class(oft_hcurl_grad_dinterp), intent(inout) :: self
@@ -440,7 +447,10 @@ real(r8), intent(in) :: gop(3,4) !< Logical gradient vectors at f [3,4]
 real(r8), intent(out) :: val(:) !< Reconstructed field at f [1]
 integer(i4), allocatable :: j(:)
 integer(i4) :: jc
-real(r8) :: dop(6),g2op(6,10),Kmat(10,3)
+REAL(r8) :: dop(6),g2op(6,10),Kmat(10,3),g2K(6,3),lapK(3)
+REAL(r8) :: hgrad_rop(3,self%hgrad_rep%nce),hcurl_dop(self%hcurl_rep%nce)
+LOGICAL :: curved
+REAL(r8), PARAMETER :: curv_tol = 1.d-12 !< Relative tolerance for detecting grid curvature
 DEBUG_STACK_PUSH
 !---
 IF(.NOT.ASSOCIATED(self%grad_vals))CALL oft_abort('Setup has not been called!','dinterp_apply',__FILE__)
@@ -463,11 +473,31 @@ IF(self%cache_cell(oft_tid)/=cell)THEN
 END IF
 !---Reconstruct field
 val=0.d0
+! Zero first so unused entries are well defined (hexahedral meshes only set g2op(:,1:6) and Kmat(1:6,:))
+g2op=0.d0; Kmat=0.d0
 CALL self%hcurl_rep%mesh%hessian(cell,f,g2op,Kmat)
-do jc=1,self%hgrad_rep%nce
-  call oft_h1_d2eval(self%hgrad_rep,cell,jc,f,dop,g2op)
+!---Grid curvature correction to the Laplacian, -trace(g2op*K*grad), which is nonzero for curved
+! (high-order) tetrahedra and any non-parallelepiped hexahedron (including trilinear ones). lapK
+! has units of the logical gradients, so it is compared with gop to ignore round-off on affine cells
+g2K=MATMUL(g2op,Kmat)
+lapK=g2K(1,:)+g2K(4,:)+g2K(6,:)
+curved=(MAXVAL(ABS(lapK))>curv_tol*MAXVAL(ABS(gop(:,1:3))))
+!---H(Curl) component
+IF(curved)THEN
+  CALL oft_hcurl_deval_all(self%hcurl_rep,cell,f,gop,hcurl_dop,lapK)
+ELSE
+  CALL oft_hcurl_deval_all(self%hcurl_rep,cell,f,gop,hcurl_dop)
+END IF
+DO jc=1,self%hcurl_rep%nce
+  val=val+self%cache_curl(jc,oft_tid)*hcurl_dop(jc)
+END DO
+!---Grad(H^1) component
+IF(curved)CALL oft_h1_geval_all(self%hgrad_rep,cell,f,hgrad_rop,gop)
+DO jc=1,self%hgrad_rep%nce
+  CALL oft_h1_d2eval(self%hgrad_rep,cell,jc,f,dop,g2op)
   val=val+self%cache_grad(jc,oft_tid)*(dop(1)+dop(4)+dop(6))
-end do
+  IF(curved)val=val-self%cache_grad(jc,oft_tid)*DOT_PRODUCT(lapK,hgrad_rop(:,jc))
+END DO
 DEBUG_STACK_POP
 end subroutine dinterp_apply
 !------------------------------------------------------------------------------
@@ -1455,12 +1485,17 @@ type(oft_graph), pointer :: interp_graph
 if(ML_grad%ml_mesh%level<1)call oft_abort('Invalid mesh level','hgrad_ginterpmatrix',__FILE__)
 mesh=>ML_grad%ml_mesh%mesh
 cmesh=>ML_grad%ml_mesh%meshes(ML_grad%ml_mesh%level-1)
-if(cmesh%type/=1)CALL oft_abort("Only supported with tet meshes", &
-  "hgrad_ginterpmatrix", __FILE__)
 hgrad_fine=>ML_grad%levels(ML_grad%level)%fe
 if(hgrad_fine%order/=2)then
   call oft_abort('Attempted geometric interpolation for pd /= 2','hgrad_ginterpmatrix',__FILE__)
 end if
+!---Hexahedral meshes
+IF(cmesh%type==3)THEN
+  CALL hex_mg_fit_interp(ML_grad,h1_eval_wrapper,mat)
+  RETURN
+END IF
+IF(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
+  "hgrad_ginterpmatrix", __FILE__)
 !---
 hgrad_cors=>ML_grad%levels(ML_grad%level-1)%fe
 lede=>ML_grad%ml_mesh%inter(ML_grad%ml_mesh%level-1)%lede
@@ -1636,6 +1671,22 @@ DO i=1,cmesh%nc ! loop over coarse cells
 END DO
 END SUBROUTINE hgrad_ginterpmatrix
 END SUBROUTINE hcurl_grad_setup_interp
+!------------------------------------------------------------------------------
+!> Evaluate a H^1 basis function for local fitting on hexahedral meshes
+!------------------------------------------------------------------------------
+SUBROUTINE h1_eval_wrapper(fe,cell,dof,f,val)
+CLASS(oft_afem_type), INTENT(in) :: fe !< H^1 FE representation
+INTEGER(i4), INTENT(in) :: cell !< Cell for evaluation
+INTEGER(i4), INTENT(in) :: dof !< Local (cell) DOF to evaluate
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical coordinates [4]
+REAL(r8), INTENT(out) :: val !< Value of basis function at `f`
+SELECT TYPE(fe)
+  CLASS IS(oft_h1_fem)
+    CALL oft_h1_eval(fe,cell,dof,f,val)
+  CLASS DEFAULT
+    CALL oft_abort("Incorrect FE type","h1_eval_wrapper",__FILE__)
+END SELECT
+END SUBROUTINE h1_eval_wrapper
 !------------------------------------------------------------------------------
 !> Interpolate a coarse level Lagrange scalar field to the next finest level
 !!
@@ -2074,10 +2125,22 @@ DEALLOCATE(ml_int,levels,df,nu)
 DEBUG_STACK_POP
 END SUBROUTINE hcurl_grad_getmop_pre
 !------------------------------------------------------------------------------
-!> Evaluate the jump error in a field over internal faces
+!> Evaluate the jump error in the normal component of a field over internal faces
 !!
-!! @note Currently faces on domain boundaries are skipped, this is due to the
-!! fact that evaluting the error would require communication that may be costly.
+!! The error is \f$ \sqrt{ \sum_f \int_f [B \cdot n]^2 dA / \sum_f \int_f
+!! \overline{|B|^2} dA } \f$, where \f$ [B \cdot n] \f$ is the sum of the outward normal
+!! components from the two cells sharing each face and \f$ \overline{|B|^2} \f$ is the
+!! average of the squared field from the two cells.
+!!
+!! Supports both tetrahedral and hexahedral meshes. Quadrature points on each
+!! face are defined using a canonical ordering of the face vertices (by global
+!! index) and mapped into the logical coordinates of each neighboring cell by
+!! matching face corners. The face normal and surface area element are computed
+!! from the volume Jacobian of each cell, so curved (high-order) cells are handled
+!! consistently. Faces shared between processors (and periodic faces) are included
+!! by summing the contributions from each side with the face seam (`mesh%fstitch`),
+!! after which the owning processor adds the face to the error, so the result is
+!! independent of the domain decomposition.
 !!
 !! @return Jump error metric
 !------------------------------------------------------------------------------
@@ -2085,12 +2148,10 @@ FUNCTION hcurl_grad_jump_error(hcurl_grad_fe,u,quad_order) RESULT(error)
 CLASS(oft_fem_comp_type), INTENT(inout) :: hcurl_grad_fe
 CLASS(oft_vector), INTENT(inout) :: u !< H(Curl) + Grad(H^1) vector field to evaluate
 INTEGER(i4), INTENT(in) :: quad_order !< Desired quadrature order for integration
-REAL(r8) :: error,reg_jump,reg_energy,goptmp(3,3)
-REAL(r8) :: gop(3,4),vol,area,val(3),f(4),norm(3)
-REAL(r8), ALLOCATABLE :: Bn(:,:),rop_curl(:,:),rop_grad(:,:)
+REAL(r8) :: error,reg_jump,reg_energy,area_fac
+REAL(r8), ALLOCATABLE :: side(:,:,:),seam(:,:,:),tmp(:),rop_curl(:,:),rop_grad(:,:)
 REAL(r8), POINTER :: curl_vals(:),grad_vals(:)
-INTEGER(i4) :: i,j,m,cf,jc,ptmap(3)
-INTEGER(i4) :: cell(2),face(2)
+INTEGER(i4) :: i,j,k,m,fnp,nlog
 INTEGER(i4), ALLOCATABLE :: j_hcurl(:),j_hgrad(:)
 TYPE(oft_quad_type) :: quad
 CLASS(oft_bmesh), POINTER :: mesh_tmp
@@ -2100,86 +2161,172 @@ CLASS(oft_h1_fem), POINTER :: grad_rep
 DEBUG_STACK_PUSH
 IF(.NOT.oft_3D_hcurl_cast(curl_rep,hcurl_grad_fe%fields(1)%fe))CALL oft_abort("Incorrect Curl FE type","hcurl_grad_jump_error",__FILE__)
 IF(.NOT.oft_3D_h1_cast(grad_rep,hcurl_grad_fe%fields(2)%fe))CALL oft_abort("Incorrect Grad FE type","hcurl_grad_jump_error",__FILE__)
-!---Set quadrature order
-ALLOCATE(oft_trimesh::mesh_tmp)
+mesh=>curl_rep%mesh
+fnp=mesh%face_np
+!---Set face quadrature rule and geometry factors
+! area_fac relates the surface area element to |grad(xi)|*J, where xi is the
+! logical coordinate that is constant on the face and J is the volume Jacobian
+! returned by mesh%jacobian (normalized such that quadrature weights sum to 1)
+SELECT CASE(mesh%type)
+  CASE(1) ! Tetrahedra (J = det/6, reference face area = 1/2)
+    ALLOCATE(oft_trimesh::mesh_tmp)
+    nlog=4
+    area_fac=3.d0
+  CASE(3) ! Hexahedra (J = det, reference face area = 1)
+    ALLOCATE(oft_quadmesh::mesh_tmp)
+    nlog=3
+    area_fac=1.d0
+  CASE DEFAULT
+    CALL oft_abort("Unsupported mesh type","hcurl_grad_jump_error",__FILE__)
+END SELECT
 CALL mesh_tmp%quad_rule(quad_order, quad)
+DEALLOCATE(mesh_tmp)
 !---
 NULLIFY(curl_vals,grad_vals)
 CALL u%get_local(curl_vals,1)
 CALL u%get_local(grad_vals,2)
-!---Evalute integral
-reg_jump=0.d0; reg_energy=0.d0
-!!$omp parallel do private(curved,goptmp,v,pt,det,bcc) reduction(+:reg_jump) reduction(+:reg_energy)
-ALLOCATE(Bn(2,quad%np))
+ALLOCATE(side(3,quad%np,2))
 ALLOCATE(j_hcurl(curl_rep%nce),j_hgrad(grad_rep%nce))
 ALLOCATE(rop_curl(3,curl_rep%nce),rop_grad(3,grad_rep%nce))
-!---
-mesh=>curl_rep%mesh
-mesh_tmp%np=3
-mesh_tmp%nc=1
-ALLOCATE(mesh_tmp%lc(3,1),mesh_tmp%r(3,3))
-mesh_tmp%lc(:,1)=(/1,2,3/)
+reg_jump=0.d0; reg_energy=0.d0
+!---Internal faces
 DO i=1,mesh%nf
   IF(mesh%lfc(2,i)==0)CYCLE
-  !---Get border cells
-  cell=mesh%lfc(:,i)
   DO j=1,2
-    !---
-    IF(j==1)THEN
-      DO jc=1,3
-        mesh_tmp%r(:,jc)=mesh%r(:,mesh%lf(jc,i))
-      END DO
-      CALL mesh_tmp%jacobian(1,quad%pts(:,1),goptmp,area)
-      CALL mesh_tmp%norm(1,quad%pts(:,1),norm)
-    ELSE
-      norm=-norm
-    END IF
-    !---
-    DO cf=1,4
-      IF(ABS(mesh%lcf(cf,cell(j)))==i)EXIT
-    END DO
-    ptmap=(/1,2,3/)
-    CALL orient_listn_inv(mesh%lcfo(cf,cell(j)),ptmap,3_i4)
-    !---Get curl dofs
-    call curl_rep%ncdofs(cell(j),j_hcurl) ! get curl DOFs
-    call grad_rep%ncdofs(cell(j),j_hgrad) ! get grad DOFs
-    !---Get local reconstructed operators
-    DO m=1,quad%np ! Loop over quadrature points
-      !---
-      f=0.d0; f(mesh%cell_fc(:,cf))=quad%pts(ptmap,m)
-      CALL mesh%jacobian(cell(j),f,gop,vol)
-      !---
-      val=0.d0
-      CALL oft_hcurl_eval_all(curl_rep,cell(j),f,rop_curl,gop)
-      CALL oft_h1_geval_all(grad_rep,cell(j),f,rop_grad,gop)
-      DO jc=1,curl_rep%nce
-        val=val+curl_vals(j_hcurl(jc))*rop_curl(:,jc)
-      END DO
-      DO jc=1,grad_rep%nce
-        val=val+grad_vals(j_hgrad(jc))*rop_grad(:,jc)
-      END DO
-      !---
-      Bn(j,m)=DOT_PRODUCT(val,norm)
-      IF(j==2)THEN
-        reg_jump = reg_jump + (SUM(Bn(:,m))**2)*area*quad%wts(m)
-        reg_energy = reg_energy + SUM(val**2)*area*quad%wts(m)
-      END IF
-    END DO
+    CALL face_side(i,mesh%lfc(j,i),side(:,:,j))
+  END DO
+  DO m=1,quad%np
+    reg_jump = reg_jump + ((side(1,m,1)+side(1,m,2))**2)*(side(3,m,1)+side(3,m,2))/2.d0
+    reg_energy = reg_energy + (side(2,m,1)+side(2,m,2))/2.d0
   END DO
 END DO
-DEALLOCATE(Bn,j_hcurl,j_hgrad)
+!---Faces on processor (and periodic) boundaries
+IF(.NOT.(mesh%fullmesh.AND.mesh%periodic%nper==0))THEN
+  ALLOCATE(seam(3,quad%np,mesh%nbf),tmp(mesh%nf))
+  seam=0.d0
+  DO k=1,mesh%nbf
+    i=mesh%lbf(k)
+    IF(mesh%global%gbf(i))CYCLE
+    CALL face_side(i,mesh%lfc(1,i),seam(:,:,k))
+  END DO
+  !---Sum contributions from each side of shared faces
+  DO m=1,quad%np
+    DO j=1,3
+      tmp=0.d0
+      tmp(mesh%lbf)=seam(j,m,:)
+      CALL oft_global_stitch(mesh%fstitch,tmp,1)
+      seam(j,m,:)=tmp(mesh%lbf)
+    END DO
+  END DO
+  !---Add owned faces
+  DO k=1,mesh%nbf
+    IF(mesh%global%gbf(mesh%lbf(k)).OR.(.NOT.mesh%fstitch%leo(k)))CYCLE
+    DO m=1,quad%np
+      reg_jump = reg_jump + (seam(1,m,k)**2)*seam(3,m,k)/2.d0
+      reg_energy = reg_energy + seam(2,m,k)/2.d0
+    END DO
+  END DO
+  DEALLOCATE(seam,tmp)
+END IF
+DEALLOCATE(side,j_hcurl,j_hgrad)
 DEALLOCATE(rop_curl,rop_grad)
-DEALLOCATE(mesh_tmp%lc,mesh_tmp%r)
 DEALLOCATE(curl_vals,grad_vals)
 !---Reduction over processors
 reg_jump=oft_mpi_sum(reg_jump)
 reg_energy=oft_mpi_sum(reg_energy)
-error=SQRT(reg_jump/reg_energy)
+error=0.d0
+IF(reg_energy>0.d0)error=SQRT(reg_jump/reg_energy) ! No internal faces (or zero field)
 !---Delete quadrature object
 CALL quad%delete
-!---Delete temporary mesh
-CALL mesh_tmp%delete
-DEALLOCATE(mesh_tmp)
 DEBUG_STACK_POP
+CONTAINS
+!------------------------------------------------------------------------------
+!> Evaluate the outward normal component of the field (1), the squared field times
+!! the area element (2), and the area element (3) at each quadrature point on one
+!! side of a face
+!------------------------------------------------------------------------------
+SUBROUTINE face_side(face,cell,vals)
+INTEGER(i4), INTENT(in) :: face !< Face index
+INTEGER(i4), INTENT(in) :: cell !< Cell on the side of the face to evaluate
+REAL(r8), INTENT(out) :: vals(:,:) !< Values at each quadrature point [3,np]
+INTEGER(i4) :: ii,jj,kk,inorm,forder(4)
+INTEGER(8) :: gid(4)
+REAL(r8) :: gop(3,4),vol,val(3),f(4),norm(3),nmag,s,t,wcorner(4),fcorner(4,4)
+!---Canonical ordering of face vertices (by global index)
+DO kk=1,fnp
+  gid(kk)=mesh%global%lp(mesh%lf(kk,face))
+  forder(kk)=kk
+END DO
+IF(fnp==3)THEN
+  DO ii=2,3
+    kk=forder(ii)
+    DO jj=ii-1,1,-1
+      IF(gid(forder(jj))<=gid(kk))EXIT
+      forder(jj+1)=forder(jj)
+    END DO
+    forder(jj+1)=kk
+  END DO
+ELSE
+  ! Start at lowest index and proceed towards the lower indexed neighbor
+  kk=MINLOC(gid(1:4),DIM=1)
+  IF(gid(MOD(kk,4)+1)<gid(MOD(kk+2,4)+1))THEN
+    forder=(/kk,MOD(kk,4)+1,MOD(kk+1,4)+1,MOD(kk+2,4)+1/)
+  ELSE
+    forder=(/kk,MOD(kk+2,4)+1,MOD(kk+1,4)+1,MOD(kk,4)+1/)
+  END IF
+END IF
+!---Logical coordinates of face corners in cell
+fcorner=0.d0
+DO kk=1,fnp
+  DO ii=1,mesh%cell_np
+    IF(mesh%lc(ii,cell)==mesh%lf(forder(kk),face))EXIT
+  END DO
+  IF(ii>mesh%cell_np)CALL oft_abort("Face vertex not found in cell","hcurl_grad_jump_error",__FILE__)
+  CALL mesh%vlog(ii,fcorner(1:nlog,kk))
+END DO
+!---Logical coordinate that is constant on the face (normal direction)
+inorm=0
+DO ii=1,nlog
+  IF(ALL(ABS(fcorner(ii,2:fnp)-fcorner(ii,1))<1.d-8))THEN
+    inorm=ii
+    EXIT
+  END IF
+END DO
+IF(inorm==0)CALL oft_abort("Could not identify face normal","hcurl_grad_jump_error",__FILE__)
+!---Get curl and grad DOFs
+CALL curl_rep%ncdofs(cell,j_hcurl)
+CALL grad_rep%ncdofs(cell,j_hgrad)
+DO ii=1,quad%np ! Loop over quadrature points
+  !---Map face quadrature point to cell logical coordinates
+  IF(fnp==3)THEN
+    wcorner(1:3)=quad%pts(1:3,ii)
+  ELSE
+    s=quad%pts(1,ii); t=quad%pts(2,ii)
+    wcorner=(/(1.d0-s)*(1.d0-t), s*(1.d0-t), s*t, (1.d0-s)*t/)
+  END IF
+  f=0.d0
+  DO kk=1,fnp
+    f(1:nlog)=f(1:nlog)+wcorner(kk)*fcorner(1:nlog,kk)
+  END DO
+  CALL mesh%jacobian(cell,f,gop,vol)
+  !---Outward normal (the logical coordinate increases into the cell from a face where it is 0)
+  nmag=SQRT(SUM(gop(:,inorm)**2))
+  norm=gop(:,inorm)/nmag
+  IF(fcorner(inorm,1)<0.5d0)norm=-norm
+  vals(3,ii)=area_fac*ABS(vol)*nmag*quad%wts(ii)
+  !---Reconstruct field
+  val=0.d0
+  CALL oft_hcurl_eval_all(curl_rep,cell,f,rop_curl,gop)
+  CALL oft_h1_geval_all(grad_rep,cell,f,rop_grad,gop)
+  DO jj=1,curl_rep%nce
+    val=val+curl_vals(j_hcurl(jj))*rop_curl(:,jj)
+  END DO
+  DO jj=1,grad_rep%nce
+    val=val+grad_vals(j_hgrad(jj))*rop_grad(:,jj)
+  END DO
+  vals(1,ii)=DOT_PRODUCT(val,norm)
+  vals(2,ii)=SUM(val**2)*vals(3,ii)
+END DO
+END SUBROUTINE face_side
 END FUNCTION hcurl_grad_jump_error
 end module oft_hcurl_grad_operators

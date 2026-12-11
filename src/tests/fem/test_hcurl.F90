@@ -21,20 +21,23 @@ USE oft_mesh_cube, ONLY: mesh_cube_id
 USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct
 USE fem_base, ONLY: oft_ml_fem_type
+USE fem_utils, ONLY: fem_mg_interp_error
 USE oft_hcurl_basis, ONLY: oft_hcurl_setup
 USE oft_hcurl_operators, ONLY: oft_hcurl_getkop, oft_hcurl_getwop, oft_hcurl_zerob, &
-  hcurl_setup_interp, hcurl_mloptions, hcurl_getwop_pre
+  hcurl_setup_interp, hcurl_mloptions, hcurl_getwop_pre, oft_hcurl_rinterp
 USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr
 USE oft_solver_base, ONLY: oft_solver
 USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre
 IMPLICIT NONE
 INTEGER(i4) :: minlev
+INTEGER(i4) :: mg_minlev = -1
 INTEGER(i4) :: order,ierr,io_unit
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_hcurl
 TYPE(oft_hcurl_zerob), TARGET :: hcurl_zerob
 LOGICAL :: mg_test
-NAMELIST/test_hcurl_options/order,mg_test
+LOGICAL :: interp_test = .FALSE.
+NAMELIST/test_hcurl_options/order,mg_test,mg_minlev,interp_test
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
@@ -48,15 +51,18 @@ IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for
 minlev=2
 IF(oft_env%nprocs>1)minlev=mg_mesh%nbase+1
 IF(mg_mesh%mesh%type==3)minlev=mg_mesh%mgmax
+IF(mg_minlev>0)minlev=mg_minlev
 CALL oft_hcurl_setup(mg_mesh,order,ML_oft_hcurl,minlev=minlev)
 hcurl_zerob%ML_hcurl_rep=>ML_oft_hcurl
-IF(mg_test)THEN
+IF(mg_test.OR.interp_test)THEN
   CALL hcurl_setup_interp(ML_oft_hcurl)
-  CALL hcurl_mloptions(ML_oft_hcurl)
+  IF(mg_test)CALL hcurl_mloptions(ML_oft_hcurl)
 END IF
 !---Run tests
 oft_env%pm=.FALSE.
-IF(mg_test)THEN
+IF(interp_test)THEN
+  CALL test_interp
+ELSE IF(mg_test)THEN
   CALL test_wopmg
 ELSE
   CALL test_wop
@@ -179,4 +185,45 @@ DEALLOCATE(winv%pre)
 !---Destory solver
 CALL winv%delete
 END SUBROUTINE test_wopmg
+!---------------------------------------------------------------------------------
+!> Interpolate a coarse field to the finest geometric level and verify the fine
+!! field matches the coarse field throughout each cell
+!---------------------------------------------------------------------------------
+SUBROUTINE test_interp
+INTEGER(i4) :: i,lev
+REAL(r8) :: err
+REAL(r8), POINTER :: vals(:) => NULL()
+CLASS(oft_vector), POINTER :: uc,uf
+TYPE(oft_hcurl_rinterp) :: fine_field,cors_field
+lev=mg_mesh%mgdim
+!---Coarse field with values set from global DOF indices
+CALL ML_oft_hcurl%set_level(lev-1)
+CALL ML_oft_hcurl%vec_create(uc)
+CALL uc%get_local(vals)
+DO i=1,SIZE(vals)
+  vals(i)=SIN(REAL(ML_oft_hcurl%current_level%global%le(i),8)*0.37d0+0.1d0)
+END DO
+CALL uc%restore_local(vals)
+DEALLOCATE(vals)
+!---Interpolate to fine level
+CALL ML_oft_hcurl%set_level(lev)
+CALL ML_oft_hcurl%vec_create(uf)
+CALL ML_oft_hcurl%interp_matrices(lev)%m%apply(uc,uf)
+!---Compare fields
+cors_field%u=>uc
+CALL cors_field%setup(ML_oft_hcurl%levels(lev-1)%fe)
+fine_field%u=>uf
+CALL fine_field%setup(ML_oft_hcurl%levels(lev)%fe)
+err=fem_mg_interp_error(fine_field,cors_field,mg_mesh%meshes(lev),mg_mesh%meshes(lev-1),3)
+IF(oft_env%head_proc)THEN
+  OPEN(NEWUNIT=io_unit,FILE='hcurl.results')
+  WRITE(io_unit,*)err
+  CLOSE(io_unit)
+END IF
+CALL cors_field%delete
+CALL fine_field%delete
+CALL uc%delete
+CALL uf%delete
+DEALLOCATE(uc,uf)
+END SUBROUTINE test_interp
 end program test_hcurl
