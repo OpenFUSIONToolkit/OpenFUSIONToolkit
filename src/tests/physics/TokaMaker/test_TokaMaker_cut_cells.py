@@ -454,15 +454,16 @@ def test_ITER_edge_lcfs_growth():
 def test_DIIID_xpoint_pair_cut_cells():
     '''The X-point pair case of test_TokaMaker_xpoint_cut.py with cut cells. The second cut at the active
     X-point (across its core axis) removes a patch of private flux that the cut from the O-point alone lets into
-    the plasma region; the cut-cell quadrature must apply it too. With both cuts the cut-cell plasma volume and
-    area differ from those of the point test on the same psi by 8e-6 and 1.1e-5 (the boundary discretization on
-    this mesh); integrating the patch adds about 8e-5 and 1.4e-4, and dropping the cut from the O-point alone
-    adds 4e-5 and 8e-5.'''
+    the plasma region; the cut-cell quadrature must apply it too. On the DIII-D example mesh of #454, the plasma
+    area with both cuts differs from that of the point test on the same psi by -8.0e-6 (the boundary
+    discretization on this mesh); with the second cut not applied it differs by 1.6e-4, and with the cut from the
+    O-point dropped by 1.5e-5. The bound is pinned on this mesh and is not a mesh-independent statement. The
+    volume is not checked: on this mesh its boundary-discretization difference (-6.8e-5) is larger than either
+    fault's (4.5e-5 and -5.1e-5).'''
     results = mp_run(run_DIIID_xpoint_pair_cut_cells,(),timeout=60)
     assert results is not None
     results = results[0]
     assert results['nl_its'] > 0
     assert results['diverted'] and (results['nx_points'] > 1)
     assert check_plasma_integrals(results,('Ip_fit','dflux_fit','Ip_target'))
-    assert abs(results['vol_point']) < 4.E-5
-    assert abs(results['area_point']) < 4.E-5
+    assert abs(results['area_point']) < 1.2E-5
