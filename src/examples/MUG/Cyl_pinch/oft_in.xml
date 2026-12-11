@@ -1,0 +1,15 @@
+<oft>
+  <xmhd>
+    <!-- Region 2: solid (no flow) vacuum region outside the plasma
+         (eta is an absolute resistivity [m^2/s] here: keep it equal to eta in oft.in) -->
+    <region><id>2</id><eta>5.0</eta><type>2</type></region>
+    <!-- Distributed direct solve (requires SuperLU-DIST) -->
+    <pre type="lu">
+      <package>superd</package>
+      <distributed>T</distributed>
+      <!-- No MC64 row permutation and single precision (FP32) factors: less memory and faster factorization -->
+      <row_perm>F</row_perm>
+      <single_prec>T</single_prec>
+    </pre>
+  </xmhd>
+</oft>
