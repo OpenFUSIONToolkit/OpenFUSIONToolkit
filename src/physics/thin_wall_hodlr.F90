@@ -44,7 +44,7 @@ REAL(8), PARAMETER :: tw_hole_aca_tol = 1.d-6 !< Relative ACA tolerance for hole
 !! unknowns) numbered locally: first the interior unknowns, whose columns of P only have entries in this block, then
 !! the interface unknowns, whose columns span several blocks (e.g. along a junction line).
 !---------------------------------------------------------------------------------
-type :: tw_hodlr_jblock
+TYPE :: tw_hodlr_jblock
   INTEGER(4) :: nint = 0 !< Number of interior reduced unknowns
   INTEGER(4) :: nface = 0 !< Number of interface reduced unknowns
   INTEGER(4), ALLOCATABLE, DIMENSION(:) :: cols !< Reduced unknown of each local column, interior first [nint+nface]
@@ -52,7 +52,7 @@ type :: tw_hodlr_jblock
   INTEGER(4), ALLOCATABLE, DIMENSION(:) :: kr !< Row pointer of \f$ P_i \f$ (rows: elements of the block) [n+1]
   INTEGER(4), ALLOCATABLE, DIMENSION(:) :: lc !< Local column of each entry of \f$ P_i \f$
   REAL(r8), ALLOCATABLE, DIMENSION(:) :: val !< Value of each entry of \f$ P_i \f$
-end type tw_hodlr_jblock
+END TYPE tw_hodlr_jblock
 !---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
@@ -4230,18 +4230,20 @@ WRITE(*,'(2A,I6,A,I3,A,F10.2,A,F8.3,A)')oft_indent,'Two-level preconditioner: ',
   self%mf_obj%pre_smooth,' smoothing steps (',elapsed,' s, ',2.d0*8.d0*REAL(nred,8)*REAL(nz0,8)/1.d9,' GB)'
 CONTAINS
 !> Z <- Z G (first m columns), by blocks of rows: each row of the result only needs the same row of Z, so no copy of
-!! Z is needed
+!! Z is needed. Blocks hold at most `row_chunk` rows and at most an equal share of the rows per thread, so the
+!! per-thread scratch never exceeds Z.
 SUBROUTINE rows_times(zz,ncols)
 INTEGER(4), INTENT(in) :: ncols !< Allocated columns of Z
 REAL(r8), INTENT(inout) :: zz(nred,ncols) !< Coarse vectors
-INTEGER(4) :: rr0,nrr
+INTEGER(4) :: rr0,nrr,nrc
 REAL(r8), ALLOCATABLE :: tmp(:,:)
+nrc=MAX(1,MIN(row_chunk,(nred+oft_env%nthreads-1)/oft_env%nthreads))
 !$omp parallel private(rr0,nrr,tmp)
-ALLOCATE(tmp(row_chunk,m))
+ALLOCATE(tmp(nrc,m))
 !$omp do schedule(static)
-DO rr0=1,nred,row_chunk
-  nrr=MIN(row_chunk,nred-rr0+1)
-  CALL dgemm('N','N',nrr,m,nz0,1.d0,zz(rr0,1),nred,gram,nz0,0.d0,tmp,row_chunk)
+DO rr0=1,nred,nrc
+  nrr=MIN(nrc,nred-rr0+1)
+  CALL dgemm('N','N',nrr,m,nz0,1.d0,zz(rr0,1),nred,gram,nz0,0.d0,tmp,nrc)
   zz(rr0:rr0+nrr-1,1:m)=tmp(1:nrr,1:m)
 END DO
 !$omp end do
