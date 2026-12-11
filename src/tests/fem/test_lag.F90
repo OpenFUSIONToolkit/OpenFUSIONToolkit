@@ -24,14 +24,16 @@ USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct
 USE fem_base, ONLY: oft_ml_fem_type
 USE fem_composite, ONLY: oft_ml_fem_comp_type
+USE fem_utils, ONLY: fem_mg_interp_error
 USE oft_lag_basis, ONLY: oft_lag_setup
-USE oft_lag_operators, ONLY: lag_setup_interp, lag_mloptions, &
+USE oft_lag_operators, ONLY: lag_setup_interp, lag_mloptions, oft_lag_rinterp, &
   oft_lag_zerob, df_lop, nu_lop, oft_lag_getlop, oft_lag_getmop, lag_getlop_pre
 USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr
 USE oft_solver_base, ONLY: oft_solver
 USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre
 IMPLICIT NONE
 INTEGER(i4) :: minlev,ierr,io_unit
+INTEGER(i4) :: mg_minlev = -1
 REAL(r8) :: grnd_pt(3)
 TYPE(xdmf_plot_file) :: plot_file
 TYPE(multigrid_mesh) :: mg_mesh
@@ -41,7 +43,8 @@ TYPE(oft_lag_zerob), TARGET :: lag_zerob
 INTEGER(i4) :: order
 INTEGER(i4) :: grnd_dir = 1
 LOGICAL :: mg_test
-NAMELIST/test_lag_options/order,mg_test,grnd_dir
+LOGICAL :: interp_test = .FALSE.
+NAMELIST/test_lag_options/order,mg_test,grnd_dir,mg_minlev,interp_test
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
@@ -57,15 +60,18 @@ IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for
 minlev=2
 IF(oft_env%nprocs>1)minlev=mg_mesh%nbase+1
 IF(mg_mesh%mesh%type==3)minlev=mg_mesh%mgmax
+IF(mg_minlev>0)minlev=mg_minlev
 CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,minlev=minlev)
 lag_zerob%ML_lag_rep=>ML_oft_lagrange
-IF(mg_test)THEN
+IF(mg_test.OR.interp_test)THEN
   CALL lag_setup_interp(ML_oft_lagrange)
-  CALL lag_mloptions
+  IF(mg_test)CALL lag_mloptions
 END IF
 !---Run tests
 oft_env%pm=.FALSE.
-IF(mg_test)THEN
+IF(interp_test)THEN
+  CALL test_interp
+ELSE IF(mg_test)THEN
   CALL test_lapmg
 ELSE
   CALL plot_file%setup("Test")
@@ -191,4 +197,45 @@ DEALLOCATE(linv%pre)
 !---Destory solver
 CALL linv%delete
 END SUBROUTINE test_lapmg
+!---------------------------------------------------------------------------------
+!> Interpolate a coarse field to the finest geometric level and verify the fine
+!! field matches the coarse field throughout each cell
+!---------------------------------------------------------------------------------
+SUBROUTINE test_interp
+INTEGER(i4) :: i,lev
+REAL(r8) :: err
+REAL(r8), POINTER :: vals(:) => NULL()
+CLASS(oft_vector), POINTER :: uc,uf
+TYPE(oft_lag_rinterp) :: fine_field,cors_field
+lev=mg_mesh%mgdim
+!---Coarse field with values set from global DOF indices
+CALL ML_oft_lagrange%set_level(lev-1)
+CALL ML_oft_lagrange%vec_create(uc)
+CALL uc%get_local(vals)
+DO i=1,SIZE(vals)
+  vals(i)=SIN(REAL(ML_oft_lagrange%current_level%global%le(i),8)*0.37d0+0.1d0)
+END DO
+CALL uc%restore_local(vals)
+DEALLOCATE(vals)
+!---Interpolate to fine level
+CALL ML_oft_lagrange%set_level(lev)
+CALL ML_oft_lagrange%vec_create(uf)
+CALL ML_oft_lagrange%interp_matrices(lev)%m%apply(uc,uf)
+!---Compare fields
+cors_field%u=>uc
+CALL cors_field%setup(ML_oft_lagrange%levels(lev-1)%fe)
+fine_field%u=>uf
+CALL fine_field%setup(ML_oft_lagrange%levels(lev)%fe)
+err=fem_mg_interp_error(fine_field,cors_field,mg_mesh%meshes(lev),mg_mesh%meshes(lev-1),1)
+IF(oft_env%head_proc)THEN
+  OPEN(NEWUNIT=io_unit,FILE='lagrange.results')
+  WRITE(io_unit,*)err
+  CLOSE(io_unit)
+END IF
+CALL cors_field%delete
+CALL fine_field%delete
+CALL uc%delete
+CALL uf%delete
+DEALLOCATE(uc,uf)
+END SUBROUTINE test_interp
 END PROGRAM test_lag

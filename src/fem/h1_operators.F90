@@ -35,6 +35,7 @@ USE oft_arpack, ONLY: oft_irlm_eigsolver
 USE fem_base, ONLY: oft_afem_type, oft_fem_type, fem_max_levels, oft_ml_fem_type, &
   oft_ml_fe_vecspace
 USE fem_utils, ONLY: fem_interp
+USE oft_fem_hex_mg, ONLY: hex_mg_q1_interp
 USE oft_h1_basis, ONLY: oft_h1_eval_all, oft_h1_geval_all, &
   oft_h1_fem, oft_3D_h1_cast
 IMPLICIT NONE
@@ -606,12 +607,17 @@ if(ML_h1_rep%ml_mesh%level<1)then
   call oft_abort('Invalid mesh level','h1_setup_interp::build_ginterpmatrix',__FILE__)
 end if
 cmesh=>ML_h1_rep%ml_mesh%meshes(ML_h1_rep%ml_mesh%level-1)
-if(cmesh%type/=1)CALL oft_abort("Only supported with tet meshes", &
-  "h1_setup_interp::build_ginterpmatrix", __FILE__)
 h1_fine=>ML_h1_rep%levels(ML_h1_rep%level)%fe
 if(h1_fine%order/=1)then
   call oft_abort('Attempted geometric interpolation for pd > 1','h1_setup_interp::build_ginterpmatrix',__FILE__)
 end if
+!---Hexahedral meshes
+IF(cmesh%type==3)THEN
+  CALL hex_mg_q1_interp(ML_h1_rep,mat)
+  RETURN
+END IF
+IF(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
+  "h1_setup_interp::build_ginterpmatrix", __FILE__)
 h1_cors=>ML_h1_rep%levels(ML_h1_rep%level-1)%fe
 lede=>ML_h1_rep%ml_mesh%inter(ML_h1_rep%ml_mesh%level-1)%lede
 lfde=>ML_h1_rep%ml_mesh%inter(ML_h1_rep%ml_mesh%level-1)%lfde

@@ -288,6 +288,11 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_lusolver
   !! Ignored when the system is not distributed (eg. serial runs or local blocks). Changes to the
   !! matrix's sparsity pattern are detected automatically and trigger a full factorization.
   LOGICAL :: distributed = .FALSE.
+  !> Permute rows to place large entries on the diagonal before factorization ("superd" [MC64],
+  !! "strumpack" [MC64 matching and scaling], "mkl" [weighted matching and scaling, `iparm(11)` and `iparm(13)`],
+  !! and "mumps" [`ICNTL(6)`] only).
+  !! Disabling the row permutation is often advantageous when the solver is used as a preconditioner.
+  LOGICAL(kind=c_bool) :: row_perm = .TRUE.
   INTEGER(i4) :: nrhs = 1 !< Number of right hand sides
   INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: ipiv => NULL() !< Row pivot array ("lapack" only)
   REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: atmp => NULL() !< Local dense matrix ("lapack" only)
@@ -567,7 +572,7 @@ INTERFACE
 !> Interface to dgssv from SuperLU-DIST (local only)
 !------------------------------------------------------------------------------
   SUBROUTINE oft_superlu_dist_dgssv(iopt,n,nnz,nrhs,values,colind, &
-    rowptr,b,ldb,grid_handle,f_factors,col_perm,iter_refine,info) BIND(C,NAME="oft_superlu_dist_dgssv_c")
+    rowptr,b,ldb,grid_handle,f_factors,col_perm,iter_refine,row_perm,info) BIND(C,NAME="oft_superlu_dist_dgssv_c")
   IMPORT c_bool, c_int, c_double, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> performs LU decomposition for the
   !! first time, 2 -> performs triangular solve, 3 -> refactor matrix with the
@@ -586,6 +591,7 @@ INTERFACE
   INTEGER(c_int), VALUE, INTENT(in) :: col_perm !< Column permutation method (0 -> natural ordering,
   !! 1 -> min degree on A'*A, 2 -> min degree on A'+A, 3 -> approx min degree
   !! for unsymmetric matrices)
+  LOGICAL(c_bool), VALUE, INTENT(in) :: row_perm !< Permute rows (MC64) before factorization?
   INTEGER(c_int), INTENT(inout) :: info !< Solver return status (not currently used)
   END SUBROUTINE oft_superlu_dist_dgssv
 !------------------------------------------------------------------------------
@@ -611,7 +617,7 @@ INTERFACE
 !> Interface to pdgssvx from SuperLU-DIST (row-distributed matrix)
 !------------------------------------------------------------------------------
   SUBROUTINE oft_superlu_dist_pdgssvx(iopt,n,nnz_loc,m_loc,fst_row,nrhs,values,colind, &
-    rowptr,b,ldb,grid_handle,f_factors,iter_refine,info) BIND(C,NAME="oft_superlu_dist_pdgssvx_c")
+    rowptr,b,ldb,grid_handle,f_factors,iter_refine,row_perm,info) BIND(C,NAME="oft_superlu_dist_pdgssvx_c")
   IMPORT c_bool, c_int, c_double, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> performs LU decomposition with
   !! a new non-zero pattern, 2 -> performs triangular solve, 3 -> refactor matrix with the
@@ -629,6 +635,7 @@ INTERFACE
   TYPE(c_ptr), VALUE, INTENT(in) :: grid_handle !< Pointer to SuperLU-DIST processor grid
   TYPE(c_ptr), INTENT(inout) :: f_factors !< Pointer to SuperLU-DIST internal data storage
   LOGICAL(c_bool), VALUE, INTENT(in) :: iter_refine !< Perform iterative refinement?
+  LOGICAL(c_bool), VALUE, INTENT(in) :: row_perm !< Permute rows (MC64) before factorization?
   INTEGER(c_int), INTENT(out) :: info !< Solver return status
   END SUBROUTINE oft_superlu_dist_pdgssvx
 #ifdef HAVE_SUPERLU_DIST_SINGLE
@@ -636,7 +643,7 @@ INTERFACE
 !> Interface to single-precision sgssv from SuperLU-DIST (local only)
 !------------------------------------------------------------------------------
   SUBROUTINE oft_superlu_dist_sgssv(iopt,n,nnz,nrhs,values,colind, &
-    rowptr,b,ldb,grid_handle,f_factors,col_perm,iter_refine,info) BIND(C,NAME="oft_superlu_dist_sgssv_c")
+    rowptr,b,ldb,grid_handle,f_factors,col_perm,iter_refine,row_perm,info) BIND(C,NAME="oft_superlu_dist_sgssv_c")
   IMPORT c_bool, c_int, c_float, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> factor, 2 -> solve, 3 -> refactor, 4 -> free)
   INTEGER(c_int), VALUE, INTENT(in) :: n !< Number of rows
@@ -651,13 +658,14 @@ INTERFACE
   TYPE(c_ptr), INTENT(inout) :: f_factors !< Pointer to SuperLU-DIST internal data storage
   INTEGER(c_int), VALUE, INTENT(in) :: col_perm !< Column permutation method
   LOGICAL(c_bool), VALUE, INTENT(in) :: iter_refine !< Perform iterative refinement?
+  LOGICAL(c_bool), VALUE, INTENT(in) :: row_perm !< Permute rows (MC64) before factorization?
   INTEGER(c_int), INTENT(inout) :: info !< Solver return status
   END SUBROUTINE oft_superlu_dist_sgssv
 !------------------------------------------------------------------------------
 !> Interface to single-precision psgssvx from SuperLU-DIST (row-distributed matrix)
 !------------------------------------------------------------------------------
   SUBROUTINE oft_superlu_dist_psgssvx(iopt,n,nnz_loc,m_loc,fst_row,nrhs,values,a_scale,colind, &
-    rowptr,b,ldb,grid_handle,f_factors,iter_refine,info) BIND(C,NAME="oft_superlu_dist_psgssvx_c")
+    rowptr,b,ldb,grid_handle,f_factors,iter_refine,row_perm,info) BIND(C,NAME="oft_superlu_dist_psgssvx_c")
   IMPORT c_bool, c_int, c_float, c_double, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> factor, 2 -> solve, 3 -> refactor, 4 -> free)
   INTEGER(c_int), VALUE, INTENT(in) :: n !< Global number of rows
@@ -674,6 +682,7 @@ INTERFACE
   TYPE(c_ptr), VALUE, INTENT(in) :: grid_handle !< Pointer to SuperLU-DIST processor grid
   TYPE(c_ptr), INTENT(inout) :: f_factors !< Pointer to SuperLU-DIST internal data storage
   LOGICAL(c_bool), VALUE, INTENT(in) :: iter_refine !< Perform iterative refinement?
+  LOGICAL(c_bool), VALUE, INTENT(in) :: row_perm !< Permute rows (MC64) before factorization?
   INTEGER(c_int), INTENT(out) :: info !< Solver return status
   END SUBROUTINE oft_superlu_dist_psgssvx
 #endif
@@ -684,7 +693,7 @@ INTERFACE
 !------------------------------------------------------------------------------
   SUBROUTINE oft_strumpack_sparse(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb, &
     f_factors,comp_type,rel_tol,abs_tol,leaf_size,max_rank,min_sep_size, &
-    verbose,info) BIND(C,NAME="oft_strumpack_sparse_c")
+    verbose,matching,info) BIND(C,NAME="oft_strumpack_sparse_c")
   IMPORT c_int, c_double, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> performs LU decomposition for the
   !! first time, 2 -> performs solve, 3 -> refactor matrix with the
@@ -705,6 +714,7 @@ INTERFACE
   INTEGER(c_int), VALUE, INTENT(in) :: max_rank !< Maximum rank of compressed blocks (<=0 -> default)
   INTEGER(c_int), VALUE, INTENT(in) :: min_sep_size !< Minimum separator size for compression (<=0 -> default)
   INTEGER(c_int), VALUE, INTENT(in) :: verbose !< Print STRUMPACK information (0 -> no, 1 -> yes)
+  INTEGER(c_int), VALUE, INTENT(in) :: matching !< Row permutation from MC64 matching (0 -> none, 1 -> default)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
   END SUBROUTINE oft_strumpack_sparse
 #ifdef HAVE_STRUMPACK_MPI
@@ -715,7 +725,7 @@ INTERFACE
 !------------------------------------------------------------------------------
   SUBROUTINE oft_strumpack_dist(iopt,n,nnz_loc,m_loc,values,colind,rowptr,dist,b, &
     comm,f_factors,comp_type,rel_tol,abs_tol,leaf_size,max_rank,min_sep_size, &
-    verbose,info) BIND(C,NAME="oft_strumpack_dist_c")
+    verbose,matching,info) BIND(C,NAME="oft_strumpack_dist_c")
   IMPORT c_int, c_double, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> performs LU decomposition for the
   !! first time, 2 -> performs solve, 3 -> refactor matrix with the
@@ -737,6 +747,7 @@ INTERFACE
   INTEGER(c_int), VALUE, INTENT(in) :: max_rank !< Maximum rank of compressed blocks (<=0 -> default)
   INTEGER(c_int), VALUE, INTENT(in) :: min_sep_size !< Minimum separator size for compression (<=0 -> default)
   INTEGER(c_int), VALUE, INTENT(in) :: verbose !< Print STRUMPACK information (0 -> no, 1 -> yes)
+  INTEGER(c_int), VALUE, INTENT(in) :: matching !< Row permutation from MC64 matching (0 -> none, 1 -> default)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
   END SUBROUTINE oft_strumpack_dist
 #endif
@@ -1001,6 +1012,11 @@ IF(.NOT.self%initialized)THEN
       ALLOCATE(self%pardiso_struct%perm(A_native%nr))
       self%pardiso_struct%iparm(1)=1
       self%pardiso_struct%iparm(27)=1
+      IF(.NOT.self%row_perm)THEN
+        !---Disable weighted matching (row permutation) and the scaling computed with it
+        self%pardiso_struct%iparm(11)=0
+        self%pardiso_struct%iparm(13)=0
+      END IF
       CALL pardiso_set_graph(self%pardiso_struct,A_native)
 #else
       CALL oft_abort('OFT not compiled with MKL-PARDISO','lusolver_apply',__FILE__)
@@ -1021,6 +1037,7 @@ IF(.NOT.self%initialized)THEN
       self%mumps_struct%icntl((/5,18/))=0 ! Set centralized assembly
       self%mumps_struct%icntl((/20,21/))=0 ! Set centralized dense RHS
       self%mumps_struct%icntl(3:4)=-1 ! Surpress information messages
+      IF(.NOT.self%row_perm)self%mumps_struct%icntl(6)=0 ! Disable permutation to zero-free diagonal (MC64)
       self%mumps_struct%n=A_native%nr
       self%mumps_struct%nz=A_native%nnz
       self%mumps_struct%jcn=>A_native%lc
@@ -1201,7 +1218,7 @@ CASE("superd")
         CALL oft_superlu_dist_sgssv(mode,A_native%nr,A_native%nnz,nrhs, &
           self%superlu_struct%csc_vals_r4,self%superlu_struct%lc,self%superlu_struct%kr,vals_r4,ldb, &
           self%superlu_struct%grid_handle,self%superlu_struct%f_factors, &
-          self%superlu_struct%col_perm,self%iter_refine,ierr)
+          self%superlu_struct%col_perm,self%iter_refine,self%row_perm,ierr)
         IF(ierr/=0)CALL oft_abort('Factorization failed (SuperLU-DIST FP32)','lusolver_apply',__FILE__)
 #endif
       ELSE
@@ -1212,7 +1229,7 @@ CASE("superd")
         CALL oft_superlu_dist_dgssv(mode,A_native%nr,A_native%nnz,nrhs, &
           self%superlu_struct%csc_vals,self%superlu_struct%lc,self%superlu_struct%kr,vals,ldb, &
           self%superlu_struct%grid_handle,self%superlu_struct%f_factors, &
-          self%superlu_struct%col_perm,self%iter_refine,ierr)
+          self%superlu_struct%col_perm,self%iter_refine,self%row_perm,ierr)
         !!$omp end critical (superlu_solve)
         IF(ierr/=0)CALL oft_abort('Factorization failed (SuperLU-DIST)','lusolver_apply',__FILE__)
       END IF
@@ -1225,7 +1242,7 @@ CASE("superd")
       CALL oft_superlu_dist_sgssv(mode,A_native%nr,A_native%nnz,nrhs, &
         self%superlu_struct%csc_vals_r4,self%superlu_struct%lc,self%superlu_struct%kr,vals_r4,ldb, &
         self%superlu_struct%grid_handle,self%superlu_struct%f_factors, &
-        self%superlu_struct%col_perm,self%iter_refine,ierr)
+        self%superlu_struct%col_perm,self%iter_refine,self%row_perm,ierr)
       IF(ierr/=0)CALL oft_abort('Solve failed (SuperLU-DIST FP32)','lusolver_apply',__FILE__)
 #endif
     ELSE
@@ -1233,7 +1250,7 @@ CASE("superd")
       CALL oft_superlu_dist_dgssv(mode,A_native%nr,A_native%nnz,nrhs, &
         self%superlu_struct%csc_vals,self%superlu_struct%lc,self%superlu_struct%kr,vals,ldb, &
         self%superlu_struct%grid_handle,self%superlu_struct%f_factors, &
-        self%superlu_struct%col_perm,self%iter_refine,ierr)
+        self%superlu_struct%col_perm,self%iter_refine,self%row_perm,ierr)
       !!$omp end critical (superlu_solve)
       IF(ierr/=0)CALL oft_abort('Solve failed (SuperLU-DIST)','lusolver_apply',__FILE__)
     END IF
@@ -1273,14 +1290,14 @@ CASE("superd")
       mode=3
       IF(self%update_graph.OR.graph_changed)mode=1
       CALL strumpack_sparse_call(self%strumpack_struct,mode,A_native%nr,A_native%nnz,nrhs, &
-        mat_vals,vals,ldb,ierr)
+        mat_vals,vals,ldb,self%row_perm,ierr)
       IF(ierr/=0)CALL oft_abort('Factorization failed (STRUMPACK)','lusolver_apply',__FILE__)
       self%refactor=.FALSE.
       self%update_graph=.FALSE.
     END IF
     mode=2
     CALL strumpack_sparse_call(self%strumpack_struct,mode,A_native%nr,A_native%nnz,nrhs, &
-      mat_vals,vals,ldb,ierr)
+      mat_vals,vals,ldb,self%row_perm,ierr)
     IF(ierr/=0)CALL oft_abort('Solve failed (STRUMPACK)','lusolver_apply',__FILE__)
 #else
     CALL oft_abort('OFT not compiled with STRUMPACK','lusolver_apply',__FILE__)
@@ -1307,16 +1324,20 @@ CASE("superd")
         mat_vals,self%pardiso_struct%kr,self%pardiso_struct%lc,self%pardiso_struct%perm, &
         nrhs,self%pardiso_struct%iparm,self%pardiso_struct%msglvl,b,vals,ierr)
       IF(ierr/=0)CALL oft_abort('Factorization failed (MKL-PARDISO)','lusolver_apply',__FILE__)
-      self%pardiso_struct%iparm(1)=0
+      !---Only disable the matrix checker, user-supplied parameters (iparm(1)=1) must be kept for
+      !   all later phases as default parameters (iparm(1)=0) would override `row_perm` (iparm(13))
+      !   and `iter_refine` (iparm(8))
       self%pardiso_struct%iparm(27)=0
       self%refactor=.FALSE.
       self%update_graph=.FALSE.
     END IF
     mode=33
+    !---Maximum number of iterative refinement steps (0 -> only when perturbed pivots are
+    !   encountered during factorization, which cannot be disabled)
     IF(self%iter_refine)THEN
-      self%pardiso_struct%iparm(8)=0
+      self%pardiso_struct%iparm(8)=2
     ELSE
-      self%pardiso_struct%iparm(8)=1
+      self%pardiso_struct%iparm(8)=0
     END IF
     CALL pardiso(self%pardiso_struct%pt,1,1,self%pardiso_struct%mtype,mode,A_native%nr, &
       mat_vals,self%pardiso_struct%kr,self%pardiso_struct%lc,self%pardiso_struct%perm, &
@@ -1501,6 +1522,7 @@ TYPE(xml_node) :: current_node
 CHARACTER(LEN=:), ALLOCATABLE :: factor_package
 CHARACTER(LEN=3) :: fac_type
 INTEGER(i4) :: ierr
+LOGICAL :: row_perm
 DEBUG_STACK_PUSH
 !---
 CALL xml_get_element(solver_node,"package",current_node,ierr)
@@ -1522,6 +1544,12 @@ IF(ierr==0)THEN
   CALL xml_read_content(current_node,self%single_prec,iostat=ierr)
   IF(ierr/=0)CALL oft_xml_abort("Error reading `single_prec` node","lusolver_setup_xml",__FILE__)
 END IF
+CALL xml_get_element(solver_node,"row_perm",current_node,ierr)
+IF(ierr==0)THEN
+  CALL xml_read_content(current_node,row_perm,iostat=ierr)
+  IF(ierr/=0)CALL oft_xml_abort("Error reading `row_perm` node","lusolver_setup_xml",__FILE__)
+  self%row_perm=row_perm
+END IF
 #ifdef HAVE_STRUMPACK
 !---STRUMPACK options
 CALL xml_get_element(solver_node,"strumpack",current_node,ierr)
@@ -1532,6 +1560,7 @@ IF(oft_debug_print(1))THEN
   WRITE(*,'(2X,2A)')'- Package:  ',self%package
   WRITE(*,'(2X,A,L1)')'- Distributed:  ',self%distributed
   WRITE(*,'(2X,A,L1)')'- Single prec:  ',self%single_prec
+  WRITE(*,'(2X,A,L1)')'- Row perm:  ',LOGICAL(self%row_perm)
 #ifdef HAVE_STRUMPACK
   IF(TRIM(self%package)=='strumpack')THEN
     WRITE(*,'(2X,A,I4)')     '- Comp type:   ',self%strumpack_struct%comp_type
@@ -1634,7 +1663,7 @@ END SUBROUTINE strumpack_set_graph
 !------------------------------------------------------------------------------
 !> Call STRUMPACK sparse solver interface using stored graph and options
 !------------------------------------------------------------------------------
-SUBROUTINE strumpack_sparse_call(self,mode,n,nnz,nrhs,values,b,ldb,info)
+SUBROUTINE strumpack_sparse_call(self,mode,n,nnz,nrhs,values,b,ldb,row_perm,info)
 TYPE(strumpack_struc), INTENT(inout) :: self
 INTEGER(i4), INTENT(in) :: mode !< Operation (see @ref oft_strumpack_sparse)
 INTEGER(i4), INTENT(in) :: n !< Number of rows
@@ -1643,6 +1672,7 @@ INTEGER(i4), INTENT(in) :: nrhs !< Number of RHS
 REAL(r8), INTENT(in) :: values(nnz) !< Matrix values in CRS format [nnz]
 INTEGER(i4), INTENT(in) :: ldb !< Lowest dimension of `b`
 REAL(r8), INTENT(inout) :: b(ldb,nrhs) !< Right hand side -> overwritten with solution [ldb,nrhs]
+LOGICAL(c_bool), INTENT(in) :: row_perm !< Permute rows (MC64 matching) before factorization?
 INTEGER(i4), INTENT(out) :: info !< Solver return status (0 -> success)
 INTEGER(i4) :: idummy(1)
 DEBUG_STACK_PUSH
@@ -1650,11 +1680,11 @@ IF(mode==4)THEN
   idummy=0
   CALL oft_strumpack_sparse(mode,0,0,0,values,idummy,idummy,b,1,self%f_factors, &
     self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
-    self%min_sep_size,MERGE(1,0,self%verbose),info)
+    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
 ELSE
   CALL oft_strumpack_sparse(mode,n,nnz,nrhs,values,self%lc,self%kr,b,ldb,self%f_factors, &
     self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
-    self%min_sep_size,MERGE(1,0,self%verbose),info)
+    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
 END IF
 DEBUG_STACK_POP
 END SUBROUTINE strumpack_sparse_call
@@ -1739,11 +1769,11 @@ SELECT CASE(TRIM(self%init_package))
     IF(self%factor_single)THEN
 #ifdef HAVE_SUPERLU_DIST_SINGLE
       CALL oft_superlu_dist_sgssv(mode,nr,nrhs,nrhs,r4vals,ivals,ivals, &
-        r4vals,ldb,self%superlu_struct%grid_handle,self%superlu_struct%f_factors,nrhs,self%iter_refine,ierr)
+        r4vals,ldb,self%superlu_struct%grid_handle,self%superlu_struct%f_factors,nrhs,self%iter_refine,self%row_perm,ierr)
 #endif
     ELSE
       CALL oft_superlu_dist_dgssv(mode,nr,nrhs,nrhs,rvals,ivals,ivals, &
-        rvals,ldb,self%superlu_struct%grid_handle,self%superlu_struct%f_factors,nrhs,self%iter_refine,ierr)
+        rvals,ldb,self%superlu_struct%grid_handle,self%superlu_struct%f_factors,nrhs,self%iter_refine,self%row_perm,ierr)
     END IF
     self%superlu_struct%f_factors=C_NULL_PTR
     mode=2
@@ -1770,7 +1800,7 @@ SELECT CASE(TRIM(self%init_package))
 #ifdef HAVE_STRUMPACK
   CASE("strumpack")
     mode=4
-    CALL strumpack_sparse_call(self%strumpack_struct,mode,nrhs,nrhs,nrhs,rvals,rvals,1,ierr)
+    CALL strumpack_sparse_call(self%strumpack_struct,mode,nrhs,nrhs,nrhs,rvals,rvals,1,self%row_perm,ierr)
     IF(ASSOCIATED(self%strumpack_struct%kr))DEALLOCATE(self%strumpack_struct%kr,self%strumpack_struct%lc)
     self%strumpack_struct%f_factors=C_NULL_PTR
 #endif
@@ -2065,6 +2095,7 @@ IF(.NOT.self%initialized)THEN
       self%mumps_struct%icntl(18)=3 ! Distributed matrix entries
       self%mumps_struct%icntl(20)=10 ! Distributed dense RHS
       self%mumps_struct%icntl(21)=1 ! Distributed solution
+      !---No permutation to zero-free diagonal (ICNTL(6)) is applied by MUMPS to distributed matrices
 #else
       CALL oft_abort('OFT not compiled with MUMPS','lusolver_apply_dist',__FILE__)
 #endif
@@ -2106,13 +2137,13 @@ IF(self%refactor)THEN
         IF(self%a_scale==0.d0)self%a_scale=1.d0
         CALL oft_superlu_dist_psgssvx(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%offset, &
           nrhs,self%dist%vals,self%a_scale,self%dist%lc,self%dist%kr,r4dummy,ldb,self%superlu_struct%grid_handle, &
-          self%superlu_struct%f_factors,self%iter_refine,ierr)
+          self%superlu_struct%f_factors,self%iter_refine,self%row_perm,ierr)
         IF(ierr/=0)CALL oft_abort('Factorization failed (SuperLU-DIST FP32)','lusolver_apply_dist',__FILE__)
 #endif
       ELSE
         CALL oft_superlu_dist_pdgssvx(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%offset, &
           nrhs,self%dist%vals,self%dist%lc,self%dist%kr,rdummy,ldb,self%superlu_struct%grid_handle, &
-          self%superlu_struct%f_factors,self%iter_refine,ierr)
+          self%superlu_struct%f_factors,self%iter_refine,self%row_perm,ierr)
         IF(ierr/=0)CALL oft_abort('Factorization failed (SuperLU-DIST)','lusolver_apply_dist',__FILE__)
       END IF
 #endif
@@ -2177,7 +2208,7 @@ SELECT CASE(TRIM(self%package))
       END IF
       CALL oft_superlu_dist_psgssvx(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%offset, &
         nrhs,self%dist%vals,self%a_scale,self%dist%lc,self%dist%kr,bvals_r4,ldb,self%superlu_struct%grid_handle, &
-        self%superlu_struct%f_factors,self%iter_refine,ierr)
+        self%superlu_struct%f_factors,self%iter_refine,self%row_perm,ierr)
       IF(ierr/=0)CALL oft_abort('Solve failed (SuperLU-DIST FP32)','lusolver_apply_dist',__FILE__)
       IF(b_scale>0.d0)THEN
         sol_scale=b_scale/self%a_scale
@@ -2194,7 +2225,7 @@ SELECT CASE(TRIM(self%package))
     ELSE
       CALL oft_superlu_dist_pdgssvx(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%offset, &
         nrhs,self%dist%vals,self%dist%lc,self%dist%kr,bvals,ldb,self%superlu_struct%grid_handle, &
-        self%superlu_struct%f_factors,self%iter_refine,ierr)
+        self%superlu_struct%f_factors,self%iter_refine,self%row_perm,ierr)
       IF(ierr/=0)CALL oft_abort('Solve failed (SuperLU-DIST)','lusolver_apply_dist',__FILE__)
     END IF
 #endif
@@ -2251,11 +2282,11 @@ SELECT CASE(TRIM(self%init_package))
       IF(self%factor_single)THEN
 #ifdef HAVE_SUPERLU_DIST_SINGLE
         CALL oft_superlu_dist_psgssvx(mode,nrhs,nrhs,nrhs,nrhs,nrhs,rvals,1.d0,ivals,ivals,r4vals,ldb, &
-          self%superlu_struct%grid_handle,self%superlu_struct%f_factors,self%iter_refine,ierr)
+          self%superlu_struct%grid_handle,self%superlu_struct%f_factors,self%iter_refine,self%row_perm,ierr)
 #endif
       ELSE
         CALL oft_superlu_dist_pdgssvx(mode,nrhs,nrhs,nrhs,nrhs,nrhs,rvals,ivals,ivals,rvals,ldb, &
-          self%superlu_struct%grid_handle,self%superlu_struct%f_factors,self%iter_refine,ierr)
+          self%superlu_struct%grid_handle,self%superlu_struct%f_factors,self%iter_refine,self%row_perm,ierr)
       END IF
       self%superlu_struct%f_factors=C_NULL_PTR
     END IF
@@ -2315,19 +2346,19 @@ SELECT CASE(mode)
       self%dist%lc,self%dist%kr,dist_rows,b,fcomm, &
       self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
       self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
-      self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),info)
+      self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
     DEALLOCATE(dist_rows)
   CASE(2)
     CALL oft_strumpack_dist(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%vals, &
       self%dist%lc,self%dist%kr,idummy,b,fcomm, &
       self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
       self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
-      self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),info)
+      self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
   CASE DEFAULT
     CALL oft_strumpack_dist(mode,0,0,0,b,idummy,idummy,idummy,b,fcomm, &
       self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
       self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
-      self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),info)
+      self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
 END SELECT
 DEBUG_STACK_POP
 END SUBROUTINE strumpack_dist_call
