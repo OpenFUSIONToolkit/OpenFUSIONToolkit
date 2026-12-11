@@ -3896,10 +3896,12 @@ class TokaMaker_TORAX:
         r'''! Convex convolution between the current TORAX profile (alpha=0) and a reference
         profile (alpha=1).
 
-        Convolution is in normalized shape space (peak abs = 1) so the reference never adds
-        amplitude -- only smooths shape. The result is rescaled to the current profile's
-        amplitude and sign. The caller chooses which current/reference profiles to convolve
-        (FF', p', FF'_NI, or jphi) and the output @p out_type ('linterp' or 'jphi-linterp').
+        Convolution is in normalized shape space (peak abs = 1, dominant sign positive) so the
+        reference never adds amplitude or flips sign -- only smooths shape. The reference's sign
+        convention may differ from TORAX's (eg. the seed <j_phi> is negative for negative Ip).
+        The result is rescaled to the current profile's amplitude and sign. The caller chooses
+        which current/reference profiles to convolve (FF', p', FF'_NI, or jphi) and the output
+        @p out_type ('linterp' or 'jphi-linterp').
         '''
         y_cur = np.interp(self._psi_N, cur_prof['x'], cur_prof['y'])
         y_ref = np.interp(self._psi_N, ref_prof['x'], ref_prof['y'])
@@ -3910,8 +3912,9 @@ class TokaMaker_TORAX:
             scale = 1.0
 
         y_cur_norm = y_cur / (sign * scale)
+        ref_sign   = -1.0 if np.sum(y_ref < 0) > np.sum(y_ref > 0) else 1.0
         ref_peak   = np.max(np.abs(y_ref))
-        y_ref_norm = y_ref / (ref_peak if ref_peak > 0 else 1.0)
+        y_ref_norm = y_ref / (ref_sign * (ref_peak if ref_peak > 0 else 1.0))
 
         y_mix = sign * scale * ((1.0 - alpha) * y_cur_norm + alpha * y_ref_norm)
         return {'x': self._psi_N.copy(), 'y': y_mix, 'type': out_type}
@@ -4489,7 +4492,7 @@ class TokaMaker_TORAX:
         # -- Flattop detection --
         Ip_arr = np.array(self._state['Ip'])
         Ip_max = np.max(Ip_arr)
-        # Flattop spans the first to the last time Ip is within 1% of its maximum:.
+        # Flattop spans the first to the last time Ip is within 1% of its maximum.
         flattop_threshold = 0.99 * Ip_max
         above = Ip_arr >= flattop_threshold
         if np.any(above):
