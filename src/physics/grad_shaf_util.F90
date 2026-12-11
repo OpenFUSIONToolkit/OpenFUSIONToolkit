@@ -330,6 +330,49 @@ CALL psi_eval%delete
 CALL psi_geval%delete
 end subroutine gs_comp_globals
 !------------------------------------------------------------------------------
+!> Fraction of each cell's area counted by the plasma integrals (for testing and diagnostics)
+!!
+!! Uses the rule in effect (setting `lcfs_rule`, see @ref oft_gs::gs_plasma_rule_setup "gs_plasma_rule_setup"):
+!! with cut cells the sum of the cell's cut-cell weights (exactly the area fraction of its plasma part, as the
+!! weights of every clipped polygon sum to its area), with the point test the sum of the weights of the cell's
+!! quadrature points that pass @ref oft_gs::gs_test_bounds "gs_test_bounds" with \f$ \psi > \psi_{LCFS} \f$.
+!! Cells outside the plasma region get zero. Fractions are of the cell's area in logical coordinates.
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_cell_fraction(self,frac)
+CLASS(gs_equil), INTENT(inout) :: self !< G-S object
+REAL(r8), INTENT(out) :: frac(:) !< Plasma fraction of each cell [nc]
+TYPE(oft_lag_brinterp) :: psi_eval
+REAL(r8) :: goptmp(3,3),v,psitmp(1),pt(3)
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
+INTEGER(i4) :: i,m,nq,ncut_max,rule
+LOGICAL :: clipped
+CLASS(oft_bmesh), POINTER :: smesh
+smesh=>self%device%mesh
+IF(SIZE(frac)/=smesh%nc)CALL oft_abort('Wrong size of "frac"','gs_plasma_cell_fraction',__FILE__)
+psi_eval%u=>self%psi
+CALL psi_eval%setup(self%device%fe_rep)
+CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
+ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max))
+frac=0.d0
+DO i=1,smesh%nc
+  IF(smesh%reg(i)/=1)CYCLE
+  CALL gs_plasma_cell_quad(self,i,rule,psi_eval%vals,cut_pts,cut_wts,nq,qpts,qwts)
+  DO m=1,nq
+    IF(.NOT.clipped)THEN
+      CALL smesh%jacobian(i,qpts(:,m),goptmp,v)
+      CALL psi_eval%interp(i,qpts(:,m),goptmp,psitmp)
+      pt=smesh%log2phys(i,qpts(:,m))
+      IF((psitmp(1)<=self%plasma_bounds(1)).OR.(.NOT.gs_test_bounds(self,pt)))CYCLE
+    END IF
+    frac(i)=frac(i)+qwts(m)
+  END DO
+END DO
+DEALLOCATE(cut_pts,cut_wts)
+CALL psi_eval%delete
+END SUBROUTINE gs_plasma_cell_fraction
+!------------------------------------------------------------------------------
 !> Compute plasma loop voltage
 !------------------------------------------------------------------------------
 subroutine gs_calc_vloop(self,vloop)

@@ -13,7 +13,7 @@ from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
 from OpenFUSIONToolkit.TokaMaker._core import tokamaker_settings
-from OpenFUSIONToolkit.TokaMaker._interface import tokamaker_set_settings
+from OpenFUSIONToolkit.TokaMaker._interface import tokamaker_set_settings, tokamaker_plasma_cell_fraction
 from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
 from OpenFUSIONToolkit.TokaMaker.util import create_power_flux_fun
 from OpenFUSIONToolkit.TokaMaker.reconstruction import reconstruction
@@ -314,17 +314,71 @@ def run_DIIID_xpoint_pair_cut_cells(mp_q):
         return
     eq_info = {'nl_its': nl_its, 'diverted': mygs.diverted, 'nx_points': len(mygs.get_xpoints()[0])}
     eq_info.update(plasma_integral_checks(mygs,1.19E6,lcfs=False))
-    # Plasma volume and area on the same psi with the point test, which applies both X-point cuts
-    # (`gs_test_bounds`), against the cut-cell quadrature
-    area_fun = (np.array([0.0,1.0]),np.array([1.0,1.0]))
-    vol_cut, area_cut = mygs.get_globals()[2], mygs.compute_flux_integral(*area_fun)
-    mygs.settings.lcfs_rule = 0
-    mygs.update_settings()
-    vol_pt, area_pt = mygs.get_globals()[2], mygs.compute_flux_integral(*area_fun)
-    eq_info['vol_point'] = vol_cut/vol_pt-1.0
-    eq_info['area_point'] = area_cut/area_pt-1.0
+    eq_info.update(xpoint_cell_checks(mygs,mesh_pts,mesh_lc,mesh_reg))
     mp_q.put([eq_info])
     oftpy_dump_cov()
+
+
+def xpoint_cell_checks(mygs,mesh_pts,mesh_lc,mesh_reg,radius=0.15,nsub=40):
+    '''Cut-cell plasma fractions of the cells near the X-points, bounded by a densely sampled point test
+
+    For each plasma-region cell of the input mesh (`mesh_pts`, `mesh_lc`, `mesh_reg`) within `radius` of an
+    X-point and with a vertex inside the LCFS, the cut-cell fraction (`tokamaker_plasma_cell_fraction`) is the
+    area fraction of the part where the linear interpolant L of psi - psi_LCFS is positive, on the plasma side of
+    the X-point cuts. At the centroids of `nsub`**2 equal sub-triangles of the cell, the point test
+    (`gs_test_bounds` and psi > psi_LCFS, through the pressure interpolator, which is zero outside the plasma) gives
+    the cuts wherever the high-order psi is above psi_LCFS. So the cut-cell fraction lies between the fraction of
+    samples with L > 0 that pass the point test (`lower`) and that plus the fraction with L > 0 but the high-order
+    psi at or below psi_LCFS, where the cuts are not sampled (`sliver`), to within the sampling error. The bounds
+    are per cell and hold on any mesh. Returns the number of cells checked and the largest excursions above the
+    upper and below the lower bound.
+    '''
+    frac_cut = plasma_cell_fraction(mygs,mesh_lc.shape[0])
+    # The solver's first nodes are the input mesh's vertices, in the same order
+    npts = mesh_pts.shape[0]
+    if not np.allclose(mygs.r[:npts,:2],mesh_pts[:,:2]):
+        raise ValueError('Solver nodes do not start with the input mesh vertices')
+    psi_n_all = mygs.get_psi(True)
+    # Distance into the plasma in normalized flux (positive inside the LCFS), for either psi convention
+    sign = -1.0 if mygs._tMaker_equil.psi_convention == 0 else 1.0
+    depth_all = sign*(psi_n_all-(1.0 if sign < 0 else 0.0))
+    depth_v = depth_all[:npts]
+    verts = mesh_pts[mesh_lc,:2]
+    x_points = mygs.get_xpoints()[0]
+    dist_x = np.min(np.linalg.norm(verts.mean(axis=1)[:,None,:]-x_points[None,:,:],axis=2),axis=1)
+    sel = np.where((mesh_reg == 1) & np.any(depth_v[mesh_lc] > 0.0,axis=1) & (dist_x < radius))[0]
+    # Barycentric centroids of the nsub**2 sub-triangles of a uniform subdivision
+    bary = []
+    for i in range(nsub):
+        for j in range(nsub-i):
+            bary.append([i+1.0/3.0,j+1.0/3.0,nsub-i-j-2.0/3.0])
+            if i+j < nsub-1:
+                bary.append([i+2.0/3.0,j+2.0/3.0,nsub-i-j-4.0/3.0])
+    bary = np.array(bary)/nsub
+    pts = np.einsum('sk,ckd->csd',bary,verts[sel]).reshape(-1,2)
+    nsamp = bary.shape[0]
+    # Point test (X-point cuts and psi > psi_LCFS) and the high-order flux at the samples; the linear
+    # interpolant L of the vertex values, which bounds the cut-cell plasma part, at the samples
+    passed = (mygs.get_field_eval('P').eval(pts).reshape(len(sel),nsamp) > 0.0)
+    depth_ho = mygs.get_field_eval('eval',values=depth_all).eval(pts).reshape(len(sel),nsamp)
+    depth_lin = np.einsum('sk,ck->cs',bary,depth_v[mesh_lc[sel]])
+    in_lin = depth_lin > 0.0
+    lower = (in_lin & passed).mean(axis=1)               # inside L, inside psi_LCFS and past the cuts
+    sliver = (in_lin & (depth_ho <= 0.0)).mean(axis=1)   # inside L but outside psi_LCFS: cuts unknown there
+    over = frac_cut[sel]-(lower+sliver)
+    under = lower-frac_cut[sel]
+    return {'n_xcells': int(len(sel)), 'xcell_max_over': float(over.max()), 'xcell_max_under': float(under.max())}
+
+
+def plasma_cell_fraction(mygs,nc):
+    '''Fraction of the area of each of the `nc` cells of the input mesh that the plasma integrals count, with the
+    rule in effect (`lcfs_rule`)'''
+    frac = np.zeros((nc,))
+    error_string = mygs._oft_env.get_c_errorbuff()
+    tokamaker_plasma_cell_fraction(mygs._tMaker_equil.c_ptr,nc,frac,error_string)
+    if error_string.value != b'':
+        raise Exception(error_string.value)
+    return frac
 
 
 def test_lcfs_rule_setting():
@@ -454,16 +508,17 @@ def test_ITER_edge_lcfs_growth():
 def test_DIIID_xpoint_pair_cut_cells():
     '''The X-point pair case of test_TokaMaker_xpoint_cut.py with cut cells. The second cut at the active
     X-point (across its core axis) removes a patch of private flux that the cut from the O-point alone lets into
-    the plasma region; the cut-cell quadrature must apply it too. On the DIII-D example mesh of #454, the plasma
-    area with both cuts differs from that of the point test on the same psi by -8.0e-6 (the boundary
-    discretization on this mesh); with the second cut not applied it differs by 1.6e-4, and with the cut from the
-    O-point dropped by 1.5e-5. The bound is pinned on this mesh and is not a mesh-independent statement. The
-    volume is not checked: on this mesh its boundary-discretization difference (-6.8e-5) is larger than either
-    fault's (4.5e-5 and -5.1e-5).'''
+    the plasma region; the cut-cell quadrature must apply both cuts as the point test does. This is checked cell by
+    cell near the X-points (`xpoint_cell_checks`): each cut-cell fraction must lie within the bounds that a densely
+    sampled point test sets, to within the sampling error (tolerance 0.02 per cell at 1600 samples). The check does
+    not depend on the mesh: on the DIII-D example meshes before and after #454 the largest excursions are 2e-3 and
+    4e-3; with the second cut not applied they are 0.42, and with the cut from the O-point dropped 0.12.'''
     results = mp_run(run_DIIID_xpoint_pair_cut_cells,(),timeout=60)
     assert results is not None
     results = results[0]
     assert results['nl_its'] > 0
     assert results['diverted'] and (results['nx_points'] > 1)
     assert check_plasma_integrals(results,('Ip_fit','dflux_fit','Ip_target'))
-    assert abs(results['area_point']) < 1.2E-5
+    assert results['n_xcells'] > 0
+    assert results['xcell_max_over'] < 0.02
+    assert results['xcell_max_under'] < 0.02
