@@ -38,7 +38,7 @@ jobs:
 
     steps:
     - name: Checkout repo
-      uses: actions/checkout@v5
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0
 
@@ -77,7 +77,7 @@ jobs:
         python ../src/utilities/build_libs.py --no_dl_progress --nthread=4 --oblas_dynamic_arch --build_umfpack=1 --build_arpack=1 --oft_package --oft_package_release
 
     - name: Upload library failure log
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@v7
       if: failure()
       with:
         name: Library failure log
@@ -110,7 +110,7 @@ jobs:
         make package
 
     - name: Upload binary artifacts
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.config.name }}-${{ github.sha }}
         path: builds/build_release/OpenFUSIONToolkit_*
@@ -124,7 +124,7 @@ jobs:
         bash make_package.sh
 
     - name: Upload PYPI artifacts
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.config.name }}-wheel
         path: builds/install_release/python/dist/*.whl
@@ -169,7 +169,7 @@ jobs:
 
     steps:
     - name: Checkout repo
-      uses: actions/checkout@v5
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0
 
@@ -214,7 +214,7 @@ jobs:
         python ../src/utilities/build_libs.py --no_dl_progress --build_arpack=1 --oft_package --oft_package_release ${{ matrix.config.build_libs_flags }}
 
     - name: Upload library failure log
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@v7
       if: failure()
       with:
         name: Library failure log
@@ -247,7 +247,7 @@ jobs:
         make package
 
     - name: Upload binary artifacts
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.config.name }}-${{ github.sha }}
         path: builds/build_release/OpenFUSIONToolkit_*
@@ -261,7 +261,7 @@ jobs:
         bash make_package.sh
 
     - name: Upload PYPI artifacts
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.config.name }}-wheel
         path: builds/install_release/python/dist/*.whl
@@ -285,7 +285,7 @@ jobs:
 
     steps:
     - name: Download all the dists
-      uses: actions/download-artifact@v6
+      uses: actions/download-artifact@v8
       with:
         path: staging/
 
@@ -319,7 +319,7 @@ jobs:
 
     steps:
     - name: Download all the dists
-      uses: actions/download-artifact@v6
+      uses: actions/download-artifact@v8
       with:
         path: staging/
 
