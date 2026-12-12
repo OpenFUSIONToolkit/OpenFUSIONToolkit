@@ -151,11 +151,40 @@ configuration. After it runs, the environment has `gcc-14`/`g++-14`/`gfortran-14
 venv at `oft_venv/` (activated by `source setup_env.sh`), external libraries pre-built
 in `builds/`, and OFT installed in `builds/install_release/` — the flat layout.
 
+### Cloud environments without pre-built libraries
+
+A cloud environment's setup script may only install the toolchain and Python environment:
+`gcc-14`/`g++-14`/`gfortran-14`, and a venv at `oft_venv/` with a `setup_env.sh` that
+activates it and exports `CC=gcc-14 CXX=g++-14 FC=gfortran-14`. Building the external
+libraries takes too long for a setup script (about 20 minutes on 4 cores), so `builds/`
+does not exist. Build them only if the task needs a build, with the CI configuration
+(Stage 1 of section 4), in the background:
+
+```bash
+mkdir -p builds && cd builds
+source ../setup_env.sh
+python ../src/utilities/build_libs.py --build_umfpack=1 --build_superlu=1 \
+  --build_arpack=1 --build_mpich=1 --oft_build_tests=1 --nthread=4 \
+  --no_dl_progress > build_libs.log 2>&1
+bash config_cmake.sh && cd build_release && make -j$(getconf _NPROCESSORS_ONLN)
+```
+
+`build_libs.py` works behind proxies that block GitHub archive downloads: it falls back to
+a shallow `git clone` (`Download failed, retrying with git` in the log is expected). The
+only download host beyond GitHub, Bitbucket and package registries is `gitlab.gnome.org`
+(libxml2); if it is blocked, the environment's network settings must allow it. If there
+is not time for this build, use the system libraries below instead.
+
+With this configuration (GCC 14, MPICH), `lin_alg/test_native_bjacobi.py::test_ILU_mpi4[1]`
+and `test_ILU_mpi4_nlocal2[1]` have been seen to fail with 60 and 65 iterations against 57
+and 58 expected (December 2026). Treat these as environment differences unless your change
+touches `lin_alg`.
+
 ### Building against system libraries (Ubuntu 24.04)
 
-When no pre-built `builds/` directory exists (eg. a fresh cloud sandbox, or one where
-`build_libs.py` cannot download dependencies), building against distribution packages is
-much faster. This skips Stage 1 and writes `config_cmake.sh` by hand so the tree still
+When no pre-built `builds/` directory exists (eg. a fresh cloud sandbox) and there is not
+time to build the external libraries, building against distribution packages is much
+faster. This skips Stage 1 and writes `config_cmake.sh` by hand so the tree still
 matches the layout above. It uses the flat layout and creates the `oft_venv/` +
 `setup_env.sh` pair, so **do not use it in a user checkout without asking**. Treat the
 environment as ephemeral only if there is no `builds/` directory, you are in a
@@ -213,7 +242,7 @@ Notes for this configuration:
 - When running tests, always set `OMP_NUM_THREADS` (`1` on one or two cores, otherwise `2`), as described in the `oft-test` skill.
 - `config_cmake.sh` sources `setup_env.sh` itself, so re-running it later resolves `pytest` from the venv rather than whatever happens to be on `PATH`. It stops with an error if `setup_env.sh` is missing, instead of configuring against the wrong `pytest`.
 - Expected `make test` results for this configuration (October 2026; counts drift as tests are added): about 906 passed, 352 skipped, 2 failed, in roughly 50 minutes on 4 cores. The skips are about 266 `Not compiled with PETSc` (PETSc is not included), 60 `Configuration not supported` (`lin_alg/test_native_bjacobi.py` for the missing SuperLU-DIST/MUMPS/UMFPACK/STRUMPACK, and `lin_alg/test_strumpack.py`), and 26 bare `Skipped` (MUG physics tests); see "Skips" in the `oft-test` skill. The failures are the two below.
-- Exact solver iteration counts can differ from CI's bundled MPICH/METIS. `build_libs.py` builds METIS with its own random number generator (`-DGKRAND=ON`), while the Ubuntu package uses the C library's, so METIS partitions (eg. the blocks of block-Jacobi with `nlocal>1`) differ. On Ubuntu OpenMPI 4.1.6 with distro METIS, `lin_alg/test_native_bjacobi.py::test_ILU_mpi4_nlocal2[0]` and `test_ILU_mpi4_nlocal2_part[0]` have been seen to fail with 76–77 iterations against 73/70 expected, and the serial 4-block cases of `lin_alg/test_solver_xml.py` (`test_gmres_native_ilu_single_prec[block_jacobi-...]`, `test_gmres_native_lu_single_prec`, `test_gmres_ilut_single_prec[block_jacobi-*]`, `test_gmres_schwarz_ilut_options[col_perm]`) give 78, 62, 62 and 33 iterations against 92, 69, 69 and 26 expected. Treat these as environment differences unless your change touches `lin_alg`; to compare with CI, build METIS 5.1.0 with `-DGKRAND=ON` as `build_libs.py` does.
+- Exact solver iteration counts can differ from CI's bundled MPICH/METIS. `build_libs.py` builds METIS with its own random number generator (`-DGKRAND=ON`), while the Ubuntu package uses the C library's, so METIS partitions (eg. the blocks of block-Jacobi with `nlocal>1`) differ. On Ubuntu OpenMPI 4.1.6 with distro METIS, `lin_alg/test_native_bjacobi.py::test_ILU_mpi4_nlocal2[0]` and `test_ILU_mpi4_nlocal2_part[0]` have been seen to fail with 76–77 iterations against 73/70 expected, and the serial 4-block cases of `lin_alg/test_solver_xml.py` (`test_gmres_native_ilu_single_prec[block_jacobi-...]`, `test_gmres_native_lu_single_prec`, `test_gmres_ilut_single_prec[block_jacobi-*]`, `test_gmres_schwarz_ilut_options[col_perm]`) give 78, 62, 62 and 33 iterations against 92, 69, 69 and 26 expected. Treat these as environment differences unless your change touches `lin_alg`; to compare with CI, use `build_libs.py`, which builds PETSc's METIS 5.1.0 fork with `-DGKRAND=ON` (the same METIS as PETSc builds).
 
 ## 6. Python packaging
 
