@@ -2275,6 +2275,7 @@ END IF
 DEALLOCATE(err_mat,err_inv,rhs,currs,cells)
 CALL psi_eval%delete
 CALL psi_geval%delete
+CALL psi_geval2%delete
 end subroutine gs_fit_isoflux
 !------------------------------------------------------------------------------
 !> Compute Grad-Shafranov solution for current flux function definitions and targets
@@ -2915,9 +2916,11 @@ CALL psi_vcont%delete
 CALL psi_eddy%delete
 CALL psi_ffp%delete
 CALL psi_press%delete
+CALL tmp_vec%delete
 DEALLOCATE(rhs,psip,psiin)
 DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
-DEALLOCATE(vals_tmp,psi_eddy)
+DEALLOCATE(vals_tmp,psi_eddy,tmp_vec)
+CALL psi_geval%delete
 IF(self%dt>0.d0)THEN
   CALL psi_dt%delete
   IF(self%ncoils>0)THEN
@@ -3226,6 +3229,7 @@ CALL psi_press%delete
 DEALLOCATE(rhs,psip,psiin)
 DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
 DEALLOCATE(vals_tmp)
+CALL psi_geval%delete
 !---
 IF(self%compute_chi)CALL equil%get_chi
 self%ierr=error_flag
@@ -4115,6 +4119,7 @@ call dels_grnd%delete
 DEALLOCATE(rhs,psihat,dels_grnd)
 CALL solver%delete(.TRUE.)
 DEALLOCATE(solver)
+CALL psi_interp%delete
 end subroutine gs_get_chi
 !------------------------------------------------------------------------------
 !> Compute toroidal current for Grad-Shafranov equilibrium
@@ -4791,6 +4796,7 @@ DO i=1,npts
   WRITE(io_unit,'(7E18.10)')pts(:,i),B
 END DO
 CLOSE(io_unit)
+CALL psi_eval%delete
 end subroutine gs_save_fields
 !---------------------------------------------------------------------------------
 !> Needs docs
@@ -4931,6 +4937,7 @@ end do
 deallocate(cut_pts,cut_wts)
 !$omp end parallel
 dflux=dflux*self%psiscale
+CALL psi_eval%delete
 end function gs_dflux
 !------------------------------------------------------------------------------
 !> Poloidal current function \f$ F = R B_\phi \f$ at (unnormalized) \f$ \psi \f$
@@ -5015,6 +5022,9 @@ do i=1,device%fe_rep%mesh%nc
     ener = ener + DOT_PRODUCT(B,B)*v*device%fe_rep%quad%wts(m)*pt(1)
   end do
 end do
+CALL psi_eval%delete
+CALL gpsi_eval%delete
+CALL gchi_eval%delete
 end subroutine gs_helicity
 !---------------------------------------------------------------------------------
 !> Needs docs
