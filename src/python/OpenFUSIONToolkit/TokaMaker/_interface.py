@@ -21,6 +21,7 @@ class tokamaker_settings_cstruct(c_struct):
                 ("maxits", c_int),
                 ("mode", c_int),
                 ("trace_type", c_int),
+                ("lcfs_rule", c_int),
                 ("urf", c_double),
                 ("nl_tol", c_double),
                 ("rmin", c_double),
@@ -204,6 +205,10 @@ tokamaker_get_coil_currents = ctypes_subroutine(oftpy_lib.tokamaker_get_coil_cur
 # tokamaker_get_plasma_Lmat(tMaker_equil_ptr,Lmat,error_str)
 tokamaker_get_plasma_Lmat = ctypes_subroutine(oftpy_lib.tokamaker_get_plasma_Lmat,
     [c_void_p, ctypes_numpy_array(numpy.float64,1), c_char_p])
+
+# tokamaker_plasma_cell_fraction(tMaker_equil_ptr,nc,frac,error_str) (testing and diagnostics)
+tokamaker_plasma_cell_fraction = ctypes_subroutine(oftpy_lib.tokamaker_plasma_cell_fraction,
+    [c_void_p, c_int, ctypes_numpy_array(numpy.float64,1), c_char_p])
 
 # tokamaker_get_refs(tMaker_equil_ptr,o_point,lim_point,x_points,diverted,plasma_bounds,ffp_scale,p_scale,has_plasma,error_str)
 tokamaker_get_refs = ctypes_subroutine(oftpy_lib.tokamaker_get_refs,
