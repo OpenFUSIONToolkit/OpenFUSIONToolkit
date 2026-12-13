@@ -137,6 +137,7 @@ ALLOCATE(self%tkmr)
 IF(.NOT.ASSOCIATED(equil%device%dels_full)) &
     CALL build_dels(equil%device%dels_full, equil%device, "none")
 equil%device%ignore_rmask = mhd_flag !ignore regions where MHD will be used
+CALL equil%device%setup_axis_cons() !axis constraints only apply in the (non-ignored) TokaMaker regions
 
 self%tkmr%dt=dt
 CALL self%tkmr%setup(equil)
@@ -651,6 +652,7 @@ END IF
 !Compute TokaMaker RHS
 CALL apply_rhs(self%parent_sim%tkmr, tmp_in, tmp_out)
 CALL self%parent_sim%tkmr%gs_device%zerob_bc%apply(tmp_out) !Apply BCs
+CALL self%parent_sim%tkmr%gs_device%axis_fold_vec(tmp_out) !Condense Galerkin RHS onto axis masters
 
 !------------------------------------------------------
 ! Combine

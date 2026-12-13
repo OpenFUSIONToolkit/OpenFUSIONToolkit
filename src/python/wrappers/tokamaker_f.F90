@@ -1550,6 +1550,7 @@ IF(tMaker_equil_obj%has_plasma)THEN
   CALL tMaker_equil_obj%psi%new(vec2)
   CALL gs_source(tMaker_equil_obj,tMaker_equil_obj%psi,rhs,vec1,vec2,tmp1,tmp2,tmp3,tmp4)
   CALL vec1%set(0.d0)
+  CALL tMaker_equil_obj%device%axis_fold_vec(rhs)
   CALL tMaker_equil_obj%device%lu_solver%apply(vec1,rhs)
   CALL gs_plasma_mutual(tMaker_equil_obj,vec1,vals_tmp(tMaker_equil_obj%device%ncoils+1),itor)
   vals_tmp(tMaker_equil_obj%device%ncoils+1)=vals_tmp(tMaker_equil_obj%device%ncoils+1)/itor

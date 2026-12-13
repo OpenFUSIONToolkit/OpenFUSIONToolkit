@@ -71,7 +71,7 @@ def test_spheromak_h1(order):
 
     Reference: C. Hansen et al., Comput. Phys. Commun. 298, 109111 (2024), Sec. 4.1.1.
     '''
-    errs = [2.039674417912789e-05, 5.103597862537552e-07, 8.088772274705608e-09]
+    errs = [2.6615431916950246e-05, 5.103597862537552e-07, 8.088772274705608e-09]
     results = mp_run(run_sph_case,(0.05,order))
     assert validate_sph(results,errs[order-2])
 
@@ -79,7 +79,7 @@ def test_spheromak_h1(order):
 @pytest.mark.parametrize("order", (2,3,4))
 def test_spheromak_h2(order):
     '''Spheromak eigenmode with the mesh size halved, checking convergence with resolution and element order'''
-    errs = [2.5203856661960034e-06, 3.279268054674832e-08, 2.5185712724779513e-10]
+    errs = [2.918187962304755e-06, 3.279268054674832e-08, 2.5185712724779513e-10]
     results = mp_run(run_sph_case,(0.05/2.0,order))
     assert validate_sph(results,errs[order-2])
 
@@ -88,6 +88,6 @@ def test_spheromak_h2(order):
 @pytest.mark.parametrize("order", (2,3,4))
 def test_spheromak_h3(order):
     '''Spheromak eigenmode with the mesh size quartered, checking convergence with resolution and element order'''
-    errs = [3.257155111957006e-07, 2.090369020180253e-09, 8.601148342547016e-12]
+    errs = [3.489927746171701e-07, 2.090369020180253e-09, 8.601148342547016e-12]
     results = mp_run(run_sph_case,(0.05/4.0,order))
     assert validate_sph(results,errs[order-2])
