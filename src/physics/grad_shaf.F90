@@ -217,6 +217,8 @@ TYPE :: gs_factory
   REAL(r8) :: target_weights(3) = -1.d0 !< Weight for global targets when treated as soft constraints (negative for hard constraints)
   REAL(r8) :: isoflux_grad_wt_lim = -1.d0 !< Limit for isoflux inverse gradient weighting (negative to disable)
   LOGICAL, POINTER, DIMENSION(:) :: axis_flag => NULL() !< FE boundary flag for on-axis nodes
+  INTEGER(i4), POINTER, DIMENSION(:) :: axis_cell => NULL() !< Cell axis contact (0: none, 1: single vertex on axis, 2: edge on axis)
+  LOGICAL :: plasma_on_axis = .FALSE. !< Plasma region (`reg==1`) touches the geometric axis \f$ R=0 \f$
   LOGICAL, POINTER, DIMENSION(:) :: saddle_pmask => NULL() !< Point mask for saddle search
   LOGICAL, POINTER, DIMENSION(:) :: saddle_cmask => NULL() !< Cell mask for saddle search
   LOGICAL, POINTER, DIMENSION(:) :: saddle_rmask => NULL() !< Region mask for saddle search
@@ -280,6 +282,8 @@ CONTAINS
   PROCEDURE :: setup => gs_setup
   !> Build operators and allocate storage
   PROCEDURE :: init => gs_init
+  !> Compute axis ( \f$ R=0 \f$ ) geometry flags for the mesh
+  PROCEDURE :: setup_axis => gs_setup_axis
   !> Initialize \f$ \psi \f$ using simple definition
   PROCEDURE :: init_psi => gs_init_psi
   !> Load non-node limiter points
@@ -301,6 +305,8 @@ TYPE :: gs_equil
   LOGICAL :: has_plasma = .TRUE. !< Solve with plasma? (otherwise vacuum)
   LOGICAL :: skip_targets = .FALSE. !< Skip toroidal current target in non-linear solve?
   LOGICAL :: prof_failed = .FALSE. !< A flux function update failed (set by the profile, ends @ref gs_solve)
+  LOGICAL :: axis_f0_warned = .FALSE. !< Warning for nonzero `f_offset` with plasma on the geometric axis has been issued
+  LOGICAL :: axis_ffp_warned = .FALSE. !< Warning for nonzero FF' at \f$ \psi=0 \f$ with plasma on the geometric axis has been issued
   INTEGER(i4) :: mode = 0 !< F definition mode, sets the meaning of `self%I%fp` (0 -> F', 1 -> F*F')
   INTEGER(i4) :: nx_points = 0 !< Number of X-points in current solution
   INTEGER(i4) :: nregularize = 0 !< Number of regularization terms
@@ -377,6 +383,7 @@ type, extends(bfem_interp) :: gs_prof_interp
   class(gs_equil), pointer :: equil => NULL() !< Field for interpolation
   type(oft_lag_brinterp), pointer :: psi_eval => NULL() !< Needs docs
   type(oft_lag_bginterp), pointer :: psi_geval => NULL() !< Needs docs
+  type(oft_lag_bg2interp), pointer :: psi_g2eval => NULL() !< Hessian of psi (used for regular limits at R=0)
 contains
   !> Needs docs
   procedure :: setup => gs_prof_interp_setup
@@ -617,6 +624,7 @@ END TYPE
 TYPE(opt_targets) :: active_targets !< Active target values/ptrs for external function calls
 !$omp threadprivate(active_targets)
 real(r8), PARAMETER :: gs_epsilon = 1.d-12 !< Epsilon used for radial coordinate
+real(r8), PARAMETER :: gs_axis_tol = 1.d-8 !< Radial tolerance for a point to be considered on the geometric axis
 real(r8) :: qp_int_tol = 1.d-12
 contains
 !------------------------------------------------------------------------------
@@ -895,6 +903,46 @@ END IF
 end subroutine set_noncontinuous
 end subroutine gs_setup_walls
 !------------------------------------------------------------------------------
+!> Compute geometric axis ( \f$ R=0 \f$ ) flags: FE node flags (`axis_flag`), cell
+!! contact type (`axis_cell`) and whether the plasma region touches the axis (`plasma_on_axis`)
+!------------------------------------------------------------------------------
+subroutine gs_setup_axis(self)
+class(gs_factory), intent(inout) :: self !< G-S object
+integer(i4) :: i,j,nax
+logical, allocatable, dimension(:) :: vert_flag,edge_flag
+class(oft_bmesh), pointer :: smesh
+smesh=>self%fe_rep%mesh
+!---Vertex and edge flags
+ALLOCATE(vert_flag(smesh%np),edge_flag(smesh%ne))
+vert_flag=smesh%r(1,:)<gs_axis_tol
+edge_flag=.FALSE.
+DO i=1,smesh%ne
+  IF(vert_flag(smesh%le(1,i)).AND.vert_flag(smesh%le(2,i)))edge_flag(i)=.TRUE.
+END DO
+!---FE node flags
+IF(ASSOCIATED(self%axis_flag))DEALLOCATE(self%axis_flag)
+ALLOCATE(self%axis_flag(self%fe_rep%ne))
+CALL bfem_map_flag(self%fe_rep,vert_flag,edge_flag,self%axis_flag)
+!---Cell contact type
+IF(ASSOCIATED(self%axis_cell))DEALLOCATE(self%axis_cell)
+ALLOCATE(self%axis_cell(smesh%nc))
+self%axis_cell=0
+self%plasma_on_axis=.FALSE.
+DO i=1,smesh%nc
+  nax=0
+  DO j=1,3
+    IF(vert_flag(smesh%lc(j,i)))nax=nax+1
+  END DO
+  IF(nax>=2)THEN
+    self%axis_cell(i)=2
+  ELSE IF(nax==1)THEN
+    self%axis_cell(i)=1
+  END IF
+  IF((smesh%reg(i)==1).AND.(self%axis_cell(i)>0))self%plasma_on_axis=.TRUE.
+END DO
+DEALLOCATE(vert_flag,edge_flag)
+end subroutine gs_setup_axis
+!------------------------------------------------------------------------------
 !> Initialize Grad-Shafranov object by computing operators and allocating storage
 !------------------------------------------------------------------------------
 subroutine gs_init(self)
@@ -927,6 +975,7 @@ IF(.NOT.ASSOCIATED(self%ignore_rmask))THEN
   ALLOCATE(self%ignore_rmask(smesh%nreg))
   self%ignore_rmask=.FALSE.
 END IF
+CALL gs_setup_axis(self)
 IF(.NOT.ASSOCIATED(self%dels))THEN
   IF(self%free)THEN
     CALL compute_bcmat(self)
@@ -2311,6 +2360,11 @@ tmap_fails=0
 self%nl_its=0
 equil%skip_targets=.FALSE.
 equil%prof_failed=.FALSE.
+!---Warn if plasma touches the geometric axis with a singular toroidal field
+IF(self%plasma_on_axis.AND.equil%has_plasma.AND.(equil%I%f_offset/=0.d0).AND.(.NOT.equil%axis_f0_warned))THEN
+  equil%axis_f0_warned=.TRUE.
+  CALL oft_warn('Plasma region touches the geometric axis (R=0) with nonzero F0 (f_offset): B_t = F/R is singular at R=0')
+END IF
 IF(TRIM(self%lu_solver%package)=='none')THEN
   CALL oft_abort("LU solver required for GS solve","gs_solve",__FILE__)
 ELSE
@@ -2944,6 +2998,7 @@ equil%skip_targets=.FALSE.
 !---
 IF(self%compute_chi)CALL equil%get_chi
 self%ierr=error_flag
+IF((error_flag>=0).AND.equil%has_plasma)CALL check_axis_ffp()
 IF(PRESENT(ierr))THEN
   ierr=error_flag
 ELSE
@@ -2953,6 +3008,36 @@ ELSE
   END IF
 END IF
 CONTAINS
+!---Warn if FF' is nonzero on the geometric axis (psi=0) inside the plasma, making J_phi ~ FF'/R singular
+SUBROUTINE check_axis_ffp()
+INTEGER(i4) :: n
+REAL(r8) :: psi_ax,ffp_ax,ffp_max,psi_n
+IF(equil%axis_ffp_warned.OR.(.NOT.self%plasma_on_axis))RETURN
+IF(.NOT.(ALL(ieee_is_finite(equil%plasma_bounds))))RETURN
+psi_ax=0.d0
+!---psi=0 must lie inside the plasma (same test as gs_source)
+IF(.NOT.((psi_ax>equil%plasma_bounds(1)).AND.(psi_ax<=equil%plasma_bounds(2))))RETURN
+ffp_ax=gs_ffp_eval(psi_ax)
+ffp_max=0.d0
+DO n=0,50
+  psi_n=equil%plasma_bounds(1)+(equil%plasma_bounds(2)-equil%plasma_bounds(1))*REAL(n,r8)/50.d0
+  ffp_max=MAX(ffp_max,ABS(gs_ffp_eval(psi_n)))
+END DO
+IF(ABS(ffp_ax)>1.d-6*ffp_max)THEN
+  equil%axis_ffp_warned=.TRUE.
+  CALL oft_warn('Plasma region touches the geometric axis (R=0) where psi=0 is inside the plasma and FF'' is nonzero: J_phi ~ FF''/R is singular at R=0')
+END IF
+END SUBROUTINE check_axis_ffp
+!---FF' source term at a given flux value (same expressions as gs_source)
+FUNCTION gs_ffp_eval(psi_in) RESULT(ffp_out)
+REAL(r8), INTENT(in) :: psi_in
+REAL(r8) :: ffp_out
+IF(equil%mode==0)THEN
+  ffp_out=((equil%ffp_scale**2)*equil%I%f(psi_in)+equil%ffp_scale*equil%I%f_offset)*equil%I%fp(psi_in)
+ELSE
+  ffp_out=0.5d0*equil%ffp_scale*equil%I%fp(psi_in)
+END IF
+END FUNCTION gs_ffp_eval
 !---Track consecutive toroidal flux map failures
 SUBROUTINE count_tmap_fails
 IF(equil%torflux_ierr==0)THEN
@@ -4751,7 +4836,8 @@ real(8), intent(in) :: pts(2,npts) !< Sampling locations [2,npts]
 character(LEN=*), intent(in) :: filename !< Output file for field data
 type(oft_lag_brinterp), target :: psi_eval
 type(oft_lag_bginterp), target :: psi_geval
-real(8) :: v,psitmp(1),gpsitmp(3),f(3),goptmp(3,3),B(5),pttmp(3),pani(2)
+type(oft_lag_bg2interp), target :: psi_g2eval
+real(8) :: v,psitmp(1),gpsitmp(3),f(3),goptmp(3,3),B(5),pttmp(3),pani(2),d2psi(6)
 integer(4) :: i,cell,io_unit
 type(gs_factory), pointer :: device
 device=>self%device
@@ -4759,6 +4845,7 @@ device=>self%device
 psi_eval%u=>self%psi
 CALL psi_eval%setup(device%fe_rep)
 CALL psi_geval%shared_setup(psi_eval)
+CALL psi_g2eval%shared_setup(psi_eval)
 !---
 cell=0
 OPEN(NEWUNIT=io_unit,FILE=TRIM(filename))
@@ -4772,7 +4859,13 @@ DO i=1,npts
   CALL psi_eval%interp(cell,f,goptmp,psitmp)
   CALL psi_geval%interp(cell,f,goptmp,gpsitmp)
   !---
-  B([1,3])=[-gpsitmp(2),gpsitmp(1)]/pts(1,i)
+  IF(pts(1,i)<gs_axis_tol)THEN
+    ! Regular limit on the axis (psi=0 on axis)
+    CALL psi_g2eval%interp(cell,f,goptmp,d2psi)
+    B([1,3])=[-d2psi(2),d2psi(1)]
+  ELSE
+    B([1,3])=[-gpsitmp(2),gpsitmp(1)]/pts(1,i)
+  END IF
   IF(self%mode==0)THEN
     B(2)=(self%ffp_scale*self%I%f(psitmp(1))+self%I%f_offset)/pts(1,i)
   ELSE
@@ -5571,10 +5664,11 @@ class(gs_prof_interp), intent(inout) :: self
 class(gs_equil), target, intent(inout) :: gs
 self%equil=>gs
 self%mesh=>gs%device%mesh
-ALLOCATE(self%psi_eval,self%psi_geval)
+ALLOCATE(self%psi_eval,self%psi_geval,self%psi_g2eval)
 self%psi_eval%u=>self%equil%psi
 CALL self%psi_eval%setup(self%equil%device%fe_rep)
 CALL self%psi_geval%shared_setup(self%psi_eval)
+CALL self%psi_g2eval%shared_setup(self%psi_eval)
 end subroutine gs_prof_interp_setup
 !------------------------------------------------------------------------------
 !> Destroy temporary internal storage and nullify references
@@ -5583,7 +5677,8 @@ subroutine gs_prof_interp_delete(self)
 class(gs_prof_interp), intent(inout) :: self
 CALL self%psi_eval%delete()
 CALL self%psi_geval%delete()
-DEALLOCATE(self%psi_eval,self%psi_geval)
+CALL self%psi_g2eval%delete()
+DEALLOCATE(self%psi_eval,self%psi_geval,self%psi_g2eval)
 NULLIFY(self%equil,self%mesh)
 end subroutine gs_prof_interp_delete
 !------------------------------------------------------------------------------
@@ -5669,7 +5764,7 @@ integer(4), intent(in) :: cell !< Cell for interpolation
 real(8), intent(in) :: f(:) !< Position in cell in logical coord [3]
 real(8), intent(in) :: gop(3,3) !< Logical gradient vectors at f [3,3]
 real(8), intent(out) :: val(:) !< Reconstructed field at f [3]
-REAL(r8) :: psitmp(1),gpsitmp(3),pt(3),btmp(3)
+REAL(r8) :: psitmp(1),gpsitmp(3),pt(3),btmp(3),d2psi(6)
 logical :: in_plasma
 pt=self%equil%device%fe_rep%mesh%log2phys(cell,f)
 in_plasma=.TRUE.
@@ -5682,8 +5777,15 @@ END IF
 CALL self%psi_eval%interp(cell,f,gop,psitmp)
 CALL self%psi_geval%interp(cell,f,gop,gpsitmp)
 ! Evaluate B-field
-btmp(1)=-self%equil%psiscale*gpsitmp(2)/(pt(1)+gs_epsilon)
-btmp(3)=self%equil%psiscale*gpsitmp(1)/(pt(1)+gs_epsilon)
+IF(pt(1)<gs_axis_tol)THEN
+  ! Regular limit on the axis (psi=0 on axis): B_R = -d2psi/dRdZ, B_Z = d2psi/dR2
+  CALL self%psi_g2eval%interp(cell,f,gop,d2psi)
+  btmp(1)=-self%equil%psiscale*d2psi(2)
+  btmp(3)=self%equil%psiscale*d2psi(1)
+ELSE
+  btmp(1)=-self%equil%psiscale*gpsitmp(2)/(pt(1)+gs_epsilon)
+  btmp(3)=self%equil%psiscale*gpsitmp(1)/(pt(1)+gs_epsilon)
+END IF
 IF(in_plasma.AND.(psitmp(1)>self%equil%plasma_bounds(1)))THEN
   IF(self%equil%mode==0)THEN
     btmp(2)=self%equil%psiscale*(self%equil%ffp_scale*self%equil%I%f(psitmp(1))+self%equil%I%f_offset)/(pt(1)+gs_epsilon)
@@ -6711,6 +6813,7 @@ IF(ASSOCIATED(self%gs_zerob_bc))THEN
   DEALLOCATE(self%gs_zerob_bc)
 END IF
 IF(ASSOCIATED(self%axis_flag))DEALLOCATE(self%axis_flag)
+IF(ASSOCIATED(self%axis_cell))DEALLOCATE(self%axis_cell)
 !
 IF(ASSOCIATED(self%lim_con))DEALLOCATE(self%lim_con)
 IF(ASSOCIATED(self%lim_ptr))DEALLOCATE(self%lim_ptr)
@@ -6914,7 +7017,6 @@ logical :: file_exists
 integer(4) :: cell1,ed1,kk
 real(8) :: pts1(2,2),pts2(2,2),dl1(2),dl2(2),dl1_mag,dl2_mag,val,f1(3),f2(3),pt1(3)
 real(8) :: goptmp1(3,3),goptmp2(3,3),one_val(1,1),dn1(2),dn2(2),offset,grad_tmp(2)
-logical, allocatable, dimension(:) :: vert_flag,edge_flag
 type(oft_quad_type) :: quad,quad_hp,sing_quad
 CLASS(oft_bmesh), POINTER :: smesh
 !
@@ -7189,14 +7291,7 @@ IF(nfail>0)THEN
   CALL oft_warn("QUADPACK integration failed "//TRIM(nfail_str)//" times in vacuum BC calculation.")
 END IF
 !
-ALLOCATE(vert_flag(smesh%np),edge_flag(smesh%ne),self%axis_flag(self%fe_rep%ne))
-vert_flag=smesh%r(1,:)<1.d-8
-edge_flag=.FALSE.
-DO i=1,smesh%ne
-  IF(vert_flag(smesh%le(1,i)).AND.vert_flag(smesh%le(2,i)))edge_flag(i)=.TRUE.
-END DO
-CALL bfem_map_flag(self%fe_rep,vert_flag,edge_flag,self%axis_flag)
-DEALLOCATE(vert_flag,edge_flag)
+IF(.NOT.ASSOCIATED(self%axis_flag))CALL gs_setup_axis(self)
 !
 DO i=1,self%fe_rep%nbe
   IF(self%axis_flag(self%fe_rep%lbe(i)))THEN
