@@ -298,7 +298,10 @@ def test_ITER_trace_open(order):
         }
     ][order-2]
     results = mp_run(run_ITER_case,(1.0,(order,),'trace_open',1.0))
-    assert validate_dict(results,exp_dict,{key: 1.E-4 for key in exp_dict})
+    # The connection length is much more sensitive to small differences in the equilibrium (eg. between
+    # compilers) than the end points, as the backward trace passes close to the X-point where B_p is small
+    # (dL/dpsi_N ~ 2.6E3 m here)
+    assert validate_dict(results,exp_dict,{'ends': 1.E-4, 'l_pol': 1.E-4, 'L_par': 1.E-3})
     result = results[0]
     assert result['success'] and result['outboard'] and result['both_consistent'] and result['pt_consistent']
     assert result['l_par_monotonic'] and result['maxsteps']
