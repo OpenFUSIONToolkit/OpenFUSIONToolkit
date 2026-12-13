@@ -1,5 +1,30 @@
+/*
+ * OFT customizations layered on top of doxygen-awesome.css
+ *
+ * Keep doxygen-awesome.css an unmodified copy of an upstream release, so it can be
+ * updated by replacing the file, and put all local changes here. Any color set here
+ * must also be given a dark mode value, in both of the dark mode blocks below: the
+ * first follows the browser/OS setting, the second applies when the page is forced
+ * into dark mode by a "dark-mode" class on <html> (eg. by a dark mode toggle).
+ */
+
 html {
-    --toc-color: #F4F6FA;
+    /* Background of the table of contents box */
+    --toc-background: #F4F6FA;
+    /* Backdrop behind the tool logos, whose black text is drawn on a transparent background */
+    --oft-logo-background: transparent;
+}
+
+@media (prefers-color-scheme: dark) {
+    html:not(.light-mode) {
+        --toc-background: var(--side-nav-background);
+        --oft-logo-background: #E4E7EB;
+    }
+}
+
+html.dark-mode {
+    --toc-background: var(--side-nav-background);
+    --oft-logo-background: #E4E7EB;
 }
 
 .navpath li.navelem a:hover {
@@ -12,6 +37,31 @@ html {
     max-width: 80%;
 }
 
+div.image img[src$="_logo.png"] {
+    background-color: var(--oft-logo-background);
+    border-radius: var(--border-radius-large);
+    padding: var(--spacing-medium);
+}
+
+/* Member group (@name ... @{ @}) titles and descriptions, which doxygen.css styles with
+   fixed light-theme colors that doxygen-awesome.css does not override */
+div.groupHeader {
+    color: var(--primary-dark-color);
+    box-shadow: none;
+    border-bottom: 1px solid var(--separator-color);
+}
+
+td.ititle,
+tr.heading + tr td.ititle,
+tr.groupHeader + tr td.ititle {
+    border-color: var(--separator-color);
+}
+
+/* doxygen.css draws white side shadows on the footer rule */
+hr.footer {
+    box-shadow: none;
+}
+
 .caption {
     font-weight: normal;
     font-style: italic;
@@ -19,7 +69,7 @@ html {
 
 @media screen and (min-width: 999px) {
     div.contents .toc {
-        background-color: var(--toc-color);
+        background-color: var(--toc-background);
         border: 1px solid var(--separator-color);
         border-radius: var(--border-radius-small);
         z-index: 10;
