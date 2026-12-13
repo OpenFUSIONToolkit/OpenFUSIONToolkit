@@ -17,7 +17,8 @@ from scipy.linalg import expm
 def optimize_trajectories(mygs, lcfs, psi_lcfs,
                           resistances, density, dt=0.1,
                           we=1, wDe=.1, wD2e=.1,
-                          wu=1.E-2, wDu=1, wD2u=1):
+                          wu=1.E-2, wDu=1, wD2u=1,
+                          Imax = 5.0E3, Vmax = 300.0):
     #==============================================================================
     # Mesh geometry (TokaMaker's plotting triangulation: mygs.r, mygs.lc, mygs.reg)
     #==============================================================================
@@ -195,8 +196,6 @@ def optimize_trajectories(mygs, lcfs, psi_lcfs,
     H0 = Tup.T @ Hu @ Tup + Mq.T @ He @ Mq
 
     # Limits: |I_coil| <= Imax at every slice, |V| <= Vmax
-    Imax = 5.0E3
-    Vmax = 300.0
     Sel_coil = np.kron(np.eye(n_eq), np.hstack([np.eye(ncoils), np.zeros((ncoils, nmodes))]))
     Gc = Sel_coil @ np.hstack([Ebig, Fbig])           # coil currents at all slices per unit p (w added below)
     Gv = np.hstack([np.zeros((nu, ncoils)), np.eye(nu)])
