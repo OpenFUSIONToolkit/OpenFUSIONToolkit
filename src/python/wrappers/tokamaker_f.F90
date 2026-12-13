@@ -350,7 +350,7 @@ TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 !---Destroy GS solvers
 DO i=1, tMaker_obj%n_eq
-  IF(ALLOCATED(tMaker_obj%device%gs_solvers))THEN
+  IF(ASSOCIATED(tMaker_obj%device%gs_solvers))THEN
     CALL tMaker_obj%device%gs_solvers(i)%delete(tMaker_obj%device, tMaker_obj%gs_equils(i)%eq)
   END IF
 END DO
@@ -828,7 +828,6 @@ ELSE
   CALL tMaker_obj%device%init_psi(tMaker_obj%gs_equils(eq_idx)%eq,ierr,r0=[r0,z0],a=a,kappa=kappa,delta=delta)
 END IF
 IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
-
 CALL tMaker_obj%device%gs_solvers(eq_idx)%setup(tMaker_obj%device, tMaker_obj%gs_equils(eq_idx)%eq, setup_ierr)
 IF((ierr==0).AND.(setup_ierr/=0))CALL copy_string(gs_err_reason(setup_ierr),error_str)
 END SUBROUTINE tokamaker_init_psi
@@ -878,7 +877,7 @@ END SUBROUTINE tokamaker_solve
 
 SUBROUTINE tokamaker_multistep(tMaker_ptr, sim_converged, error_str) BIND(C,NAME="tokamaker_multistep")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
-LOGICAL, INTENT(out) :: sim_converged
+LOGICAL(c_bool), INTENT(out) :: sim_converged
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 INTEGER(i4) :: step_err
 INTEGER(i4) :: i

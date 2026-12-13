@@ -271,7 +271,7 @@ TYPE :: gs_factory
   TYPE(xdmf_plot_file) :: xdmf !< XDMF plotting object
   TYPE(oft_lusolver) :: lu_solver !< \f$ \frac{1}{R} \Delta^* \f$ inverse solver
   TYPE(oft_lusolver) :: lu_solver_dt !< LHS inverse solver with time dependence
-  TYPE(oft_gs_solver), ALLOCATABLE :: gs_solvers(:) !< GS solvers
+  TYPE(oft_gs_solver), POINTER, DIMENSION(:) :: gs_solvers => NULL() !< GS solvers
   TYPE(axi_coil_set), POINTER, DIMENSION(:) :: coils_ext => NULL() !< External coil definitions
   TYPE(coil_region), POINTER, DIMENSION(:) :: coil_regions => NULL() !< Meshed coil regions
   TYPE(oft_1d_real), POINTER, DIMENSION(:) :: dist_coil => NULL() !< Current distribution for each coil (if defined)
@@ -677,6 +677,7 @@ ALLOCATE(self%zerob_bc)
 self%zerob_bc%ML_lag_rep=>self%ML_fe_rep
 ALLOCATE(self%zerogrnd_bc)
 self%zerogrnd_bc%ML_lag_rep=>self%ML_fe_rep
+ALLOCATE(self%gs_solvers(self%n_eq))
 end subroutine gs_setup
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -2979,12 +2980,13 @@ logical :: converged = .FALSE.
 integer(i4) :: i
 CHARACTER(LEN=80) :: err_reason
 IF(PRESENT(ierr))ierr = 0
+step_err = 0
 
 IF(oft_env%pm)THEN
   WRITE(*,'(2A)')oft_indent,'Starting non-linear GS solver (update)'
   CALL oft_increase_indent
 END IF
-CALL self%gs_solvers(1)%setup(self, equil, step_err)
+! CALL self%gs_solvers(1)%setup(self, equil, step_err)
 IF(step_err/=0)THEN ! Solver was not set up (eg. non-finite initial flux), nothing to clean up
   IF(oft_env%pm)CALL oft_decrease_indent
   IF(PRESENT(ierr))THEN
@@ -2997,15 +2999,17 @@ IF(step_err/=0)THEN ! Solver was not set up (eg. non-finite initial flux), nothi
 END IF
 DO i=1,self%maxits
   CALL self%gs_solvers(1)%step(self, equil, i, converged, step_err)
-  WRITE(*,'(A,I4,6ES12.4)')oft_indent,i,equil%ffp_scale,equil%p_scale, &
-      SQRT(self%gs_solvers(1)%nl_res),equil%o_point(1),equil%o_point(2),equil%vcontrol_val/mu0
-  IF(PRESENT(ierr))THEN
-    IF(step_err /= 0)THEN
+  IF(oft_env%pm)THEN
+    WRITE(*,'(A,I4,6ES12.4)')oft_indent,i,equil%ffp_scale,equil%p_scale, &
+        SQRT(self%gs_solvers(1)%nl_res),equil%o_point(1),equil%o_point(2),equil%vcontrol_val/mu0
+  END IF
+  IF(step_err /= 0)THEN
+    IF(PRESENT(ierr))THEN
       ierr = step_err
       err_reason=gs_err_reason(step_err)
-      WRITE(*,'(3A)')oft_indent,'Equilibrium solve Failed: ',TRIM(err_reason)
-      EXIT
     END IF
+    IF(oft_env%pm)WRITE(*,'(3A)')oft_indent,'Equilibrium solve Failed: ',TRIM(err_reason)
+    EXIT
   END IF
   IF(converged)THEN
     !---Output
@@ -3051,7 +3055,7 @@ IF(i>self%maxits)THEN
   WRITE(*,'(3A)')oft_indent,'Equilibrium solve Failed: ',TRIM(err_reason)
 END IF
 IF(equil%x_cut_skipped)CALL oft_warn('X-point core axis more than 60 degrees from O - X, second cut skipped')
-CALL self%gs_solvers(1)%delete(self, equil)
+! CALL self%gs_solvers(1)%delete(self, equil)
 end subroutine gs_solve
 !------------------------------------------------------------------------------
 !> Compute solution to linearized Grad-Shafranov without updating \f$ \psi \f$ for RHS
