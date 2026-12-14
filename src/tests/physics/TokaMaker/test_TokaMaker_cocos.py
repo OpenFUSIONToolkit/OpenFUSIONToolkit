@@ -389,6 +389,65 @@ def test_cocos_identify_and_check():
         GEQDSKEquilibrium.from_raw(g7, cocos='seven')
 
 
+def _bad_for_check(case):
+    '''A COCOS 7 analytic dict on which check_cocos cannot run'''
+    from OpenFUSIONToolkit.TokaMaker.cocos import convert_geqdsk
+    g = convert_geqdsk(_solovev_cocos1(1, 1), 1, 7)
+    if case == 'nan_scalar':
+        g['SIMAG'] = np.nan
+    elif case == 'unequal_lengths':
+        g['PPRIME'] = g['PPRIME'][:-1]  # as from a truncated file
+    elif case == 'one_point':
+        for key in ('FPOL', 'PRES', 'FFPRIM', 'PPRIME', 'QPSI'):
+            g[key] = g[key][:1]
+    return g
+
+
+@pytest.mark.parametrize('case', ('nan_scalar', 'unequal_lengths', 'one_point'))
+def test_cocos_reader_check_only_warns(tmp_path, case):
+    '''The reader's COCOS check never stops a read: when check_cocos cannot run (a NaN scalar, profiles of unequal
+    length, fewer than 2 points) the reader warns that the check could not run and returns the object, from a
+    dict and (NaN scalar) from a file'''
+    from OpenFUSIONToolkit.TokaMaker.cocos import check_cocos
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium, read_geqdsk, write_geqdsk
+    g = _bad_for_check(case)
+    with pytest.raises(ValueError):
+        check_cocos(g, 7)
+    with pytest.warns(UserWarning, match='could not be checked against COCOS 7'):
+        eq = GEQDSKEquilibrium.from_raw(g, cocos=7)
+    assert eq.cocos == 7
+    if case == 'nan_scalar':
+        path = str(tmp_path / 'nan.geqdsk')
+        write_geqdsk(g, path)
+        with pytest.warns(UserWarning, match='could not be checked against COCOS 7'):
+            eq = read_geqdsk(path, cocos=7)
+        assert eq.cocos == 7 and np.isnan(eq._raw['SIMAG'])
+
+
+def test_cocos_reader_warning_names_caller():
+    '''The reader's COCOS warnings name the caller's line, for every public entry point'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium, read_geqdsk, _read_geqdsk
+    src = os.path.join(test_dir, 'ITER_test.eqdsk')  # native COCOS 7: contradicts COCOS 1
+    with open(src, 'rb') as fid:
+        raw_bytes = fid.read()
+    raw = _read_geqdsk(src)
+    calls = {
+        'read_geqdsk': (lambda: read_geqdsk(src, cocos=1), 'contradict COCOS 1'),
+        'constructor': (lambda: GEQDSKEquilibrium(src, cocos=1), 'contradict COCOS 1'),
+        'from_bytes': (lambda: GEQDSKEquilibrium.from_bytes(raw_bytes, cocos=1), 'contradict COCOS 1'),
+        'from_raw': (lambda: GEQDSKEquilibrium.from_raw(raw, cocos=1), 'contradict COCOS 1'),
+        'from_raw, check not run': (lambda: GEQDSKEquilibrium.from_raw(_bad_for_check('nan_scalar'), cocos=7),
+                                    'could not be checked'),
+    }
+    for name, (call, match) in calls.items():
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter('always')
+            call()
+        hits = [w for w in rec if match in str(w.message)]
+        assert len(hits) == 1, name
+        assert os.path.abspath(hits[0].filename) == os.path.abspath(__file__), (name, hits[0].filename)
+
+
 # ---------------------------------------------------------------------------
 # Writer: text conversion of a native (COCOS 7) file
 # ---------------------------------------------------------------------------

@@ -19,6 +19,7 @@ Dependencies: numpy, scipy, contourpy (ships with matplotlib).
 import io
 import os
 import re
+import sys
 import tempfile
 import warnings
 from collections import OrderedDict
@@ -61,17 +62,43 @@ def _resolve_cocos(raw, cocos, odd_phi, psi_per_radian):
         return identify_cocos(raw, odd_phi=bool(odd_phi), psi_per_radian=bool(psi_per_radian))
     _cocos_params(cocos)
     cocos = int(cocos)
+    # The check only warns: whatever the data, it never stops a read
     try:
         problems = check_cocos(raw, cocos)
     except KeyError:
         problems = []  # a partial dict (from_raw) is not checked
+    except Exception as err:  # e.g. NaN scalars, profiles of unequal length or with fewer than 2 points
+        warnings.warn(
+            f"the g-file signs could not be checked against COCOS {cocos} ({type(err).__name__}: {err}). "
+            "The stated COCOS is used as given.",
+            stacklevel=_caller_stacklevel(),
+        )
+        return cocos
     if problems:
         warnings.warn(
             f"g-file signs contradict COCOS {cocos}: " + "; ".join(problems)
             + ". The stated COCOS is used as given.",
-            stacklevel=3,
+            stacklevel=_caller_stacklevel(),
         )
     return cocos
+
+
+def _caller_stacklevel():
+    r'''! `stacklevel` for a warning raised in a function of this module that points at the first caller outside it
+
+    Counts the frames of this module above the function that calls `warnings.warn`, so the warning names the
+    user's line for every public entry point (`read_geqdsk`, `GEQDSKEquilibrium(...)`, `from_bytes`,
+    `from_raw`), however many internal calls lie between.
+
+    @result `stacklevel` to pass to `warnings.warn` from the calling function
+    '''
+    this_file = _caller_stacklevel.__code__.co_filename
+    frame = sys._getframe(1)  # the function that will call warnings.warn
+    level = 1
+    while frame is not None and frame.f_code.co_filename == this_file:
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 # ---------------------------------------------------------------------------
