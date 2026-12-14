@@ -13,6 +13,8 @@ import subprocess
 import tarfile
 import re
 import shlex
+import socket
+import ssl
 import argparse
 import math
 import hashlib
@@ -98,6 +100,73 @@ def fetch_file(url, file, headers={'User-Agent' : "Magic Browser"}):
         # Save to disk
         with open(file, "wb") as handle:
             handle.write(full_buf)
+
+
+# Download errors from the network (local I/O errors, eg. a full disk, are not included); TLS errors
+# while reading the response (eg. a dropped connection) are raised directly, not as URLError
+NETWORK_ERRORS = (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.timeout,
+                  ssl.SSLError)
+
+
+def fetch_with_retry(url, file, nretry=2):
+    # Download file, retrying on errors that may be transient
+    for i in range(nretry+1):
+        try:
+            fetch_file(url, file)
+        except NETWORK_ERRORS as e:
+            # Client errors (eg. 403/404) will not resolve on retry, except request timeout and rate limiting
+            permanent = isinstance(e, urllib.error.HTTPError) and (400 <= e.code < 500) and (e.code not in (408, 429))
+            if permanent or (i == nretry):
+                raise
+            print(repr(e))
+            print('Warning: Retrying download ({0}/{1})'.format(i+1,nretry+1))
+            time.sleep(5*(i+1))
+            continue
+        break
+
+
+def fetch_github_archive_git(url, file, build_dir=None):
+    # Recreate a GitHub tag archive ("https://github.com/<owner>/<repo>/archive/refs/tags/<tag>.tar.gz")
+    # from a shallow git clone, for networks that allow git access but block archive downloads.
+    # Without "build_dir", the top-level directory follows GitHub's naming ("<repo>-<tag without leading v>").
+    # Returns False if the URL is not a GitHub tag archive or git is unavailable.
+    match = re.match(r'^https://github\.com/([^/]+)/([^/]+)/archive/refs/tags/(.+)\.tar\.gz$', url)
+    if (match is None) or (shutil.which('git') is None):
+        return False
+    repo_url = 'https://github.com/{0}/{1}.git'.format(match.group(1), match.group(2))
+    tag = match.group(3)
+    if build_dir is None:
+        build_dir = '{0}-{1}'.format(match.group(2), re.sub(r'^v(?=[0-9])', '', tag))
+    print('  Download failed, retrying with git: {0} (tag {1})'.format(repo_url, tag))
+    clone_dir = os.path.abspath('{0}_git_tmp'.format(build_dir))
+    # Fail instead of prompting for credentials (eg. if the repository was renamed or removed)
+    git_env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+    if os.path.isdir(clone_dir):
+        shutil.rmtree(clone_dir)
+    try:
+        subprocess.run(['git', '-c', 'advice.detachedHead=false', 'clone', '-q', '--depth', '1',
+                        '--branch', tag, repo_url, clone_dir], check=True, env=git_env, stdin=subprocess.DEVNULL)
+        # Same layout as the GitHub archive: everything under "<build_dir>/"
+        subprocess.run(['git', '-C', clone_dir, 'archive', '--format=tar.gz',
+                        '--prefix={0}/'.format(build_dir), '-o', os.path.abspath(file), 'HEAD'], check=True,
+                       env=git_env, stdin=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as e:
+        if os.path.isfile(file):
+            os.remove(file)
+        error_exit('Failed to fetch "{0}" with git'.format(url), exception=e)
+    finally:
+        if os.path.isdir(clone_dir):
+            shutil.rmtree(clone_dir)
+    return True
+
+
+def fetch_with_fallback(url, file, build_dir=None, nretry=2):
+    # Download file, falling back to git for GitHub tag archives if the download fails
+    try:
+        fetch_with_retry(url, file, nretry)
+    except NETWORK_ERRORS:
+        if not fetch_github_archive_git(url, file, build_dir):
+            raise
 
 
 def extract_archive(file):
@@ -607,7 +676,8 @@ class package:
         #
         if self.url is not None:
             # error_exit("No download URL specified for package: " + self.name)
-            self.file = self.url.split("/")[-1]
+            if self.file is None:
+                self.file = self.url.split("/")[-1]
             if self.build_dir is None:
                 self.build_dir = os.path.splitext(self.file)[0]
                 if os.path.splitext(self.build_dir)[-1] == '.tar':
@@ -689,17 +759,7 @@ class package:
         if self.skip:
             return
         if (not os.path.isfile(self.file)) or force:
-            for i in range(nretry+1):
-                try:
-                    fetch_file(self.url, self.file)
-                except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
-                    if i == nretry:
-                        raise
-                    else:
-                        print(repr(e))
-                        print('Warning: Retrying download ({0}/{1})'.format(i+1,nretry+1))
-                        continue
-                break
+            fetch_with_fallback(self.url, self.file, self.build_dir, nretry)
         else:
             print("  Using existing file: {0}".format(self.file))
         for args in self.extra_fetch:
@@ -711,17 +771,7 @@ class package:
             else:
                 error_exit('Invalid "extra_fetch" object!')
             if (not os.path.isfile(tmp_file)) or force:
-                for i in range(nretry+1):
-                    try:
-                        fetch_file(url, tmp_file)
-                    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
-                        if i == nretry:
-                            raise
-                        else:
-                            print(repr(e))
-                            print('Warning: Retrying download ({0}/{1})'.format(i+1,nretry+1))
-                            continue
-                    break
+                fetch_with_fallback(url, tmp_file, None, nretry)
             else:
                 print("  Using existing file: {0}".format(tmp_file))
 
@@ -844,7 +894,12 @@ class CMAKE(package):
 class METIS(package):
     def __init__(self, comp_wrapper=False):
         self.name = "METIS"
-        self.url = "https://karypis.github.io/glaros/files/sw/metis/metis-5.1.0.tar.gz"
+        # PETSc's patched METIS 5.1.0 (bundled GKlib, portable GKRAND), as used by PETSc's --download-metis
+        # Pinned by commit (tag v5.1.0-p13), which also fixes the archive's top-level directory name
+        self.url = "https://bitbucket.org/petsc/pkg-metis/get/08c3082720ff.tar.gz"
+        self.file = "petsc-pkg-metis-v5.1.0-p13.tar.gz"
+        self.build_dir = "petsc-pkg-metis-08c3082720ff"
+        self.install_dir = "metis-5_1_0-p13"
         self.comp_wrapper = comp_wrapper
 
     def detect_sizes(self):
@@ -891,12 +946,12 @@ class METIS(package):
             '-DCMAKE_INSTALL_PREFIX={METIS_ROOT}',
             '-DCMAKE_C_COMPILER={CC}',
             '-DCMAKE_CXX_COMPILER={CXX}',
+            '-DCMAKE_BUILD_TYPE=Release',
             '-DCMAKE_POSITION_INDEPENDENT_CODE:BOOL=ON',
             '-DGKRAND:BOOL=ON',
+            '-DMATH_LIB=m',
             '-DGKLIB_PATH=$GKLIB_PATH'
         ]
-        if ver_gt(self.config_dict.get("CMAKE_VERSION","0.0"), "3.99"):
-            cmake_options.append("-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
         if 'MACOS_SDK_PATH' in self.config_dict:
             cmake_options.append('-DCMAKE_OSX_SYSROOT={0}'.format(self.config_dict['MACOS_SDK_PATH']))
         build_lines = [
@@ -1245,7 +1300,7 @@ class HDF5(package):
 class OpenBLAS(package):
     def __init__(self, build_threaded=False, dynamic_arch=False, no_avx=False, shared_libs=False):
         self.name = "OpenBLAS"
-        self.url = "https://github.com/xianyi/OpenBLAS/archive/refs/tags/v0.3.33.tar.gz"
+        self.url = "https://github.com/OpenMathLib/OpenBLAS/archive/refs/tags/v0.3.33.tar.gz"
         self.build_dir = "OpenBLAS-0.3.33"
         self.install_dir = "OpenBLAS-0_3_33"
         self.threaded = build_threaded
