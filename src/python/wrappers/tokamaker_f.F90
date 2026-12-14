@@ -55,6 +55,7 @@ TYPE, BIND(C) :: tokamaker_settings_type
   LOGICAL(KIND=c_bool) :: limited_only = .FALSE. !< Do not search for X-points when determining LCFS?
   LOGICAL(KIND=c_bool) :: dipole_mode = .FALSE. !< Use dipole mode (only toroidal current, no pressure gradient)
   LOGICAL(KIND=c_bool) :: mirror_mode = .FALSE. !< Use mirror mode (symmetry about z=0 plane, only upper half of mesh used)
+  LOGICAL(KIND=c_bool) :: axis_regularity = .TRUE. !< Enforce regularity of psi at the geometric axis R=0 (must be set before setup)
   INTEGER(KIND=c_int) :: maxits = 40 !< Maximum NL iteration count for G-S solver
   INTEGER(KIND=c_int) :: mode = 1 !< Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$)
   INTEGER(KIND=c_int) :: trace_type = 3 !< Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta)
@@ -2064,6 +2065,12 @@ IF((.NOT.tMaker_obj%device%dipole_mode).AND.settings%dipole_mode)CALL oft_warn("
 tMaker_obj%device%dipole_mode=settings%dipole_mode
 IF((.NOT.tMaker_obj%device%mirror_mode).AND.settings%mirror_mode)CALL oft_warn("TokaMaker's mirror functionality is experimental, use with caution and report bugs")
 tMaker_obj%device%mirror_mode=settings%mirror_mode
+IF(ASSOCIATED(tMaker_obj%device%axis_flag))THEN
+  IF(LOGICAL(settings%axis_regularity).NEQV.tMaker_obj%device%axis_regularity) &
+    CALL oft_warn("'axis_regularity' only takes effect when set before setup_model(); ignoring change")
+ELSE
+  tMaker_obj%device%axis_regularity=settings%axis_regularity
+END IF
 IF(c_associated(settings%limiter_file))THEN
   CALL c_f_pointer(settings%limiter_file,limfile_c,[OFT_PATH_SLEN])
   CALL copy_string_rev(limfile_c,tMaker_obj%device%limiter_file)

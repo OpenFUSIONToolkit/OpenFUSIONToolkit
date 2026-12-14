@@ -52,6 +52,14 @@ new meshes, see \ref doc_gs_main_mesh_ex.
 ### Mirror Equilibria
  - \subpage doc_tMaker_wham_ex2
 
+### Geometric axis regularity
+When the mesh touches the geometric axis (\f$ R=0 \f$), TokaMaker enforces regularity of \f$ \psi \f$ (\f$ \psi \sim R^2 \f$)
+with exact linear constraints in the cells touching the axis. This is controlled by `settings.axis_regularity`
+(default `True`), which must be set before `setup_model()`; changes afterwards have no effect. For order 2 elements
+the constraint reduces axis cells to \f$ \psi = c R^2 \f$ (no \f$ Z \f$ variation), which degrades near-axis
+\f$ B_R \f$ over the first few cells; use order >= 3 when the plasma touches the axis and near-axis fields matter
+with `axis_regularity` enabled (a warning is issued for order 2, and when the plasma touches the axis with `axis_regularity` disabled).
+
 ### Other workflows/examples
  - \subpage doc_tMaker_ITER_ex5
  - \subpage doc_tMaker_HBT_ex3

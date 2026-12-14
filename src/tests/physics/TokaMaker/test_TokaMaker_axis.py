@@ -13,7 +13,7 @@ import numpy as np
 from scipy.integrate import dblquad
 from scipy.spatial import cKDTree
 from scipy.special import jv, jn_zeros
-from tokamaker_testing import mp_run
+from tokamaker_testing import mp_run, validate_errors
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
@@ -22,6 +22,8 @@ from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
 test_dir = os.path.abspath(os.path.dirname(__file__))
 MU0 = 4.E-7*np.pi
 AXIS_F0_WARNING = 'Plasma region touches the geometric axis (R=0) with nonzero F0'
+AXIS_P2_WARNING = 'Plasma region touches the geometric axis (R=0) with order 2 elements'
+AXIS_OFF_WARNING = 'axis_regularity is disabled'
 AXIS_ORDER1_WARNING = 'Regularity of psi at the geometric axis (R=0) is not enforced for order 1'
 
 
@@ -43,7 +45,7 @@ def run_in_subprocess(kind,timeout=60):
     return output
 
 
-def build_sph_solver(fe_order,F0=0.0,mesh_resolution=0.05):
+def build_sph_solver(fe_order,F0=0.0,mesh_resolution=0.05,axis_regularity=True):
     '''Fixed-boundary force-free spheromak in the unit cylinder (mesh touches R=0), set up as in the spheromak tests'''
     gs_mesh = gs_Domain()
     gs_mesh.define_region('plasma',mesh_resolution,'plasma')
@@ -52,6 +54,7 @@ def build_sph_solver(fe_order,F0=0.0,mesh_resolution=0.05):
     myOFT = OFT_env(nthreads=-1)
     mygs = TokaMaker(myOFT)
     mygs.settings.free_boundary = False
+    mygs.settings.axis_regularity = axis_regularity
     mygs.setup_model(mesh_pts, mesh_lc, order=fe_order, F0=F0)
     mygs.p_scale = 0.0
     mygs.set_profiles(ffp_prof={'type': 'linterp','x': [0.0,1.0],'y': [1.0,0.0]},pp_prof={'type': 'flat'})
@@ -122,8 +125,8 @@ def test_axis_spheromak_field(order):
         assert np.max(np.abs(bz0-bz1)/bz_an) <= {3: 2.E-3, 4: 2.E-4}[order]
 
 
-def run_axis_constraint(mp_q):
-    mygs, mesh_pts, mesh_lc = build_sph_solver(2)
+def run_axis_constraint(axis_regularity,mp_q):
+    mygs, mesh_pts, mesh_lc = build_sph_solver(2,axis_regularity=axis_regularity)
     mygs.solve()
     psi = mygs.get_psi(False)
     # Vertices come first in the node list, edge midpoints follow
@@ -152,13 +155,24 @@ def run_axis_constraint(mp_q):
     oftpy_dump_cov()
 
 
+def run_sph_noreg_case(mp_q):
+    '''Order 2 spheromak error against the analytic mode with `axis_regularity=False` (as in `test_TokaMaker_spheromak`)'''
+    mygs, _, _ = build_sph_solver(2,axis_regularity=False)
+    mygs.solve()
+    psi = mygs.get_psi(False)
+    psi_eig = sph_mode(mygs.r[:,0],mygs.r[:,1])
+    psi /= psi.dot(psi_eig)/psi_eig.dot(psi_eig)
+    mp_q.put([np.linalg.norm(psi-psi_eig)/np.linalg.norm(psi_eig)])
+    oftpy_dump_cov()
+
+
 @pytest.mark.coverage
 def test_axis_constraint_p2():
     '''Gradient constraint on the axis for order 2: after a solve on a mesh touching R=0, the midpoint DoF of every
     interior edge with exactly one axis endpoint must equal psi_B/4 (psi_B = flux at the off-axis endpoint) to
     round-off, and psi evaluated near the axis must scale as R^2 (psi/R -> 0 linearly, as required for regular B).
     '''
-    results = mp_run(run_axis_constraint,())
+    results = mp_run(run_axis_constraint,(True,))
     assert results is not None
     vertex_err, nedge, mid_err, ratio = results
     print("vertex ordering error {0:.3E}, {1} edges, max midpoint error {2:.3E}, ratio {3}".format(vertex_err,nedge,mid_err,ratio))
@@ -167,6 +181,19 @@ def test_axis_constraint_p2():
     assert mid_err <= 1.E-10
     # psi(1e-3)/psi(1e-6) = 1e6 for psi ~ R^2
     assert np.allclose(ratio,1.0,rtol=1.E-3)
+
+
+def test_axis_regularity_off_p2():
+    '''With `axis_regularity=False` the order 2 constraint psi_mid = psi_B/4 is not imposed, and the spheromak flux
+    error returns to its value before axis regularity was introduced (recorded 2.04E-5, factor 1.1 tolerance).
+    '''
+    results = mp_run(run_axis_constraint,(False,))
+    assert results is not None
+    _, nedge, mid_err, _ = results
+    print("{0} edges, max midpoint error {1:.3E}".format(nedge,mid_err))
+    assert nedge > 20
+    assert mid_err > 1.E-4
+    assert validate_errors(mp_run(run_sph_noreg_case,()),(2.039674417912789e-05,),('psi',))
 
 
 def run_coil_axis_field(fe_order,mp_q):
@@ -226,8 +253,9 @@ def test_axis_coil_field(order):
 
 def run_warning_case(kind):
     '''Build and solve the case `kind` (executed in a child process by `run_in_subprocess`)'''
-    if kind in ('sph_F0','sph_noF0','order1'):
-        mygs, _, _ = build_sph_solver(1 if kind == 'order1' else 2,F0=1.0 if kind == 'sph_F0' else 0.0)
+    if kind in ('sph_F0','sph_noF0','order1','sph_p3','sph_noreg'):
+        mygs, _, _ = build_sph_solver(1 if kind == 'order1' else 3 if kind == 'sph_p3' else 2,
+                                      F0=1.0 if kind == 'sph_F0' else 0.0,axis_regularity=(kind != 'sph_noreg'))
         mygs.solve()
         return
     # Plasma region away from the axis with nonzero F0 (fixed boundary)
@@ -260,6 +288,19 @@ def test_axis_warning_off_axis_plasma():
     geometric-axis warning.
     '''
     assert AXIS_F0_WARNING not in run_in_subprocess('off_axis')
+
+
+def test_axis_warning_order2():
+    '''The order 2 geometric-axis warning is printed when the plasma touches R=0 (with or without the axis
+    regularity constraints), and not for order 3 or for a plasma region away from the axis.
+    '''
+    assert AXIS_P2_WARNING in run_in_subprocess('sph_noF0')
+    out = run_in_subprocess('sph_noreg')
+    assert AXIS_P2_WARNING in out
+    assert AXIS_OFF_WARNING in out
+    assert AXIS_OFF_WARNING not in run_in_subprocess('sph_noF0')
+    assert AXIS_P2_WARNING not in run_in_subprocess('sph_p3')
+    assert AXIS_P2_WARNING not in run_in_subprocess('off_axis')
 
 
 def test_axis_order1_smoke():

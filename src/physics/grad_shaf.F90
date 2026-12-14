@@ -219,6 +219,8 @@ TYPE :: gs_factory
   LOGICAL, POINTER, DIMENSION(:) :: axis_flag => NULL() !< FE boundary flag for on-axis nodes
   INTEGER(i4), POINTER, DIMENSION(:) :: axis_cell => NULL() !< Cell axis contact (0: none, 1: single vertex on axis, 2: edge on axis)
   LOGICAL :: plasma_on_axis = .FALSE. !< Plasma region (`reg==1`) touches the geometric axis \f$ R=0 \f$
+  LOGICAL :: axis_p2_warned = .FALSE. !< Warning for order 2 elements with plasma on the geometric axis has been issued
+  LOGICAL :: axis_off_warned = .FALSE. !< Warning for disabled axis regularity with plasma on the geometric axis has been issued
   INTEGER(i4) :: axis_ncons = 0 !< Number of axis regularity constraints (\f$ \nabla \psi = 0 \f$ at \f$ R=0 \f$)
   INTEGER(i4), POINTER, DIMENSION(:) :: axis_cons_dof => NULL() !< Slave DoF owned by each axis constraint [axis_ncons]
   INTEGER(i4), POINTER, DIMENSION(:) :: axis_cons_kr => NULL() !< Constraint matrix row pointer (CSR) [axis_ncons+1]
@@ -258,6 +260,7 @@ TYPE :: gs_factory
   LOGICAL :: full_domain = .FALSE. !< Solve across full domain (for Solov'ev test cases)
   LOGICAL :: dipole_mode = .FALSE. !< Include modifications for Dipole geometry
   LOGICAL :: mirror_mode = .FALSE. !< Include modifications for Mirror/FRC geometry
+  LOGICAL :: axis_regularity = .TRUE. !< Enforce regularity of \f$ \psi \f$ at the geometric axis (\f$ R=0 \f$) with linear constraints
   LOGICAL :: save_visit = .TRUE. !< Save information for plotting?
   CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = 'none' !< File containing coil definitions
   CHARACTER(LEN=OFT_PATH_SLEN) :: limiter_file = 'none' !< File non-node limiter points
@@ -967,6 +970,18 @@ DO i=1,smesh%nc
   IF((smesh%reg(i)==1).AND.(self%axis_cell(i)>0))self%plasma_on_axis=.TRUE.
 END DO
 DEALLOCATE(vert_flag,edge_flag)
+IF(self%plasma_on_axis.AND.(.NOT.self%axis_p2_warned))THEN
+  IF(self%fe_rep%order==2)THEN
+    self%axis_p2_warned=.TRUE.
+    CALL oft_warn('Plasma region touches the geometric axis (R=0) with order 2 elements: near-axis fields (especially B_R) '// &
+      'are poorly resolved in the first few cells; use order >= 3 with axis_regularity enabled for these cases')
+  END IF
+END IF
+IF(self%plasma_on_axis.AND.(.NOT.self%axis_regularity).AND.(.NOT.self%axis_off_warned))THEN
+  self%axis_off_warned=.TRUE.
+  CALL oft_warn('Plasma region touches the geometric axis (R=0) but axis_regularity is disabled: '// &
+    'regularity of psi is not enforced, enable axis_regularity for these cases')
+END IF
 end subroutine gs_setup_axis
 !------------------------------------------------------------------------------
 !> Build linear constraints enforcing regularity of \f$ \psi \f$ at the geometric axis
@@ -1017,10 +1032,11 @@ self%axis_slave_row=0
 self%axis_slave=.FALSE.
 self%axis_ncons=0
 nmax=3*COUNT(self%axis_cell>0)
-IF(order>=3)nmax=nmax+(order-2)*COUNT(self%axis_cell==2)
+IF(.NOT.self%axis_regularity)nmax=0
+IF((order>=3).AND.self%axis_regularity)nmax=nmax+(order-2)*COUNT(self%axis_cell==2)
 IF(order==1)THEN
   nmax=0
-  IF(ANY(self%axis_cell>0))CALL oft_warn('Regularity of psi at the geometric axis (R=0) is not enforced for order 1 elements')
+  IF(ANY(self%axis_cell>0).AND.self%axis_regularity)CALL oft_warn('Regularity of psi at the geometric axis (R=0) is not enforced for order 1 elements')
 END IF
 IF(order>4)CALL oft_abort('Axis regularity constraints only implemented for order <= 4','gs_setup_axis_cons',__FILE__)
 ALLOCATE(tmp_kr(nmax+1),tmp_dof(nmax),tmp_lc(nmax*nce+1),tmp_val(nmax*nce+1))
@@ -1419,6 +1435,7 @@ type(oft_lag_brinterp), target :: psi_eval
 type(oft_lag_bg2interp), target :: psi_g2eval
 class(oft_bmesh), pointer :: smesh
 IF(.NOT.ASSOCIATED(self%axis_cell))RETURN
+IF(.NOT.self%axis_regularity)RETURN
 IF((self%fe_rep%order<2).OR.(.NOT.ANY(self%axis_cell==2)))RETURN
 smesh=>self%fe_rep%mesh
 nce=self%fe_rep%nce

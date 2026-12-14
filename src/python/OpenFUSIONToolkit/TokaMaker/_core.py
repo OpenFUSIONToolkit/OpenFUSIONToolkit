@@ -226,6 +226,11 @@ class tokamaker_settings:
         self.dipole_mode = False
         ## Use mirror mode (symmetry about z=0 plane, only upper half of mesh used)
         self.mirror_mode = False
+        ## Enforce regularity of \f$\psi\f$ at the geometric axis \f$R=0\f$ (\f$\psi \sim R^2\f$) with exact linear constraints
+        ## in cells touching the axis. Must be set before `setup_model()`, later changes have no effect.
+        ## Note: for order 2 elements this reduces axis cells to \f$\psi=cR^2\f$, which degrades near-axis \f$B_R\f$ over
+        ## the first few cells; use order >= 3 with this enabled when the plasma touches the axis and near-axis fields matter.
+        self.axis_regularity = True
         ## Maximum NL iteration count for G-S solver
         self.maxits = 40
         ## Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$)
@@ -278,6 +283,7 @@ class tokamaker_settings:
         c_struct_instance.limited_only = self.limited_only
         c_struct_instance.dipole_mode = self.dipole_mode
         c_struct_instance.mirror_mode = self.mirror_mode
+        c_struct_instance.axis_regularity = self.axis_regularity
         c_struct_instance.maxits = self.maxits
         c_struct_instance.mode = self.mode
         c_struct_instance.trace_type = self.trace_type
