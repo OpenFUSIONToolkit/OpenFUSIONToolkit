@@ -48,12 +48,12 @@ nfiles = len(options.hist_files)
 if nfiles > 0:
     files = options.hist_files
 else:
-    parser.error(-1, 'No history files specified')
+    parser.error('No history files specified')
 if options.lin_nskip < 0:
-    parser.error(-1, 'Invalid --lin_nskip value: {0}'.format(options.lin_nskip))
+    parser.error('Invalid --lin_nskip value: {0}'.format(options.lin_nskip))
 if options.growth_fit_window is not None:
     if options.growth_fit_window < 4:
-        parser.error(-1, 'Invalid --growth_fit_window value: {0} (must be at least 4)'.format(options.growth_fit_window))
+        parser.error('Invalid --growth_fit_window value: {0} (must be at least 4)'.format(options.growth_fit_window))
 #
 plot_id = 0
 num_plots = []
