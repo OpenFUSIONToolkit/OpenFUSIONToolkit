@@ -251,19 +251,33 @@ class tokamaker_settings:
         self.opoint_target_weight = -1.0
         ## File containing additional limiter points not included in mesh (default: 'none')
         self.limiter_file = None
-        ## Plot with Z on the horizontal axis (Python plotting only, set automatically when `mirror_mode=True`)
-        self.rotate_plots = False
+        # Explicit value for `rotate_plots` (`None` to follow `mirror_mode`)
+        self._rotate_plots = None
         # Must be added last
         self._initialized = True
 
     def __setattr__(self, name, value):
         # Check if the attribute is being created for the first time after initialization
-        if (name not in self.__dict__) and hasattr(self, '_initialized'):
+        if (name not in self.__dict__) and (not isinstance(getattr(type(self), name, None), property)) and hasattr(self, '_initialized'):
             raise AttributeError(f"Cannot add new attribute '{name}' to tokamaker_settings")
         super().__setattr__(name, value)
-        # Mirror mode always uses rotated plots
-        if (name == 'mirror_mode') and value:
-            super().__setattr__('rotate_plots', True)
+
+    @property
+    def rotate_plots(self):
+        r'''! Plot with Z on the horizontal axis? (Python plotting only)
+
+        Follows `mirror_mode` unless set explicitly; set to `None` to restore this default.
+        '''
+        if self._rotate_plots is None:
+            return bool(self.mirror_mode)
+        return self._rotate_plots
+
+    @rotate_plots.setter
+    def rotate_plots(self, value):
+        if value is None:
+            self._rotate_plots = None
+        else:
+            self._rotate_plots = bool(value)
 
     def get_c_struct(self,oft_env):
         r'''! Get C struct representation of settings for passing to TokaMaker Fortran API'''

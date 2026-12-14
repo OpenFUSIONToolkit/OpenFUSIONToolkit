@@ -8048,7 +8048,7 @@ def plot_lcfs_evolution(tt, save_path=None, display=True, one_plot=False):
         phases = [('Pulse', np.ones(len(times), dtype=bool))]
 
     lim_contours = getattr(tt._tm, 'lim_contours', None) or []
-    rotate_plots = getattr(getattr(tt._tm, 'settings', None), 'rotate_plots', False)
+    rotate_plots = tt._tm.settings.rotate_plots
 
     cmap = cm.plasma
 
@@ -8069,11 +8069,7 @@ def plot_lcfs_evolution(tt, save_path=None, display=True, one_plot=False):
             fig.suptitle(f'LCFS Evolution \u2014 {phase_name} (loop {tt._current_loop})', fontsize=TITLE_FS)
 
         for lc in lim_contours:
-            lc = np.asarray(lc)
-            if rotate_plots:
-                ax.plot(lc[:, 1], lc[:, 0], color='k', linewidth=1.5, zorder=5)
-            else:
-                ax.plot(lc[:, 0], lc[:, 1], color='k', linewidth=1.5, zorder=5)
+            ax.plot(*tt._tm._get_plot_coords(lc), color='k', linewidth=1.5, zorder=5)
 
         for i in indices:
             lcfs = lcfs_tm_data.get(i)
@@ -8092,12 +8088,15 @@ def plot_lcfs_evolution(tt, save_path=None, display=True, one_plot=False):
                     continue
             if lcfs is None or len(lcfs) == 0:
                 continue
-            lcfs = np.asarray(lcfs)
             color = cmap(norm(times[i]))
-            ax.plot(lcfs[:, 0], lcfs[:, 1], color=color, linewidth=1.0, alpha=0.85)
+            ax.plot(*tt._tm._get_plot_coords(lcfs), color=color, linewidth=1.0, alpha=0.85)
 
-        ax.set_xlabel('R [m]', fontsize=LABEL_FS)
-        ax.set_ylabel('Z [m]', fontsize=LABEL_FS)
+        if rotate_plots:
+            ax.set_xlabel('Z [m]', fontsize=LABEL_FS)
+            ax.set_ylabel('R [m]', fontsize=LABEL_FS)
+        else:
+            ax.set_xlabel('R [m]', fontsize=LABEL_FS)
+            ax.set_ylabel('Z [m]', fontsize=LABEL_FS)
         ax.set_aspect('equal')
         _style(ax)
 
@@ -8216,10 +8215,7 @@ def _render_equil_frames(tt, loop, equil_dir):
         cell_nturns = reg_nturns[tm.reg - 1]
         mask = cell_nturns != 0.0
         cell_I_kA = region_currents[tm.reg[mask] - 1] / cell_nturns[mask] * 1e-3   # A-turns -> kA/turn
-        if tm.settings.mirror_mode:
-            r_plot, z_plot = tm.r[:, 1], tm.r[:, 0]
-        else:
-            r_plot, z_plot = tm.r[:, 0], tm.r[:, 1]
+        r_plot, z_plot = tm._get_plot_coords(tm.r)
         min_bound, max_bound = _coil_aperturn_clim(tt)
         clf = ax.tripcolor(r_plot, z_plot, tm.lc[mask, :], cell_I_kA, cmap='seismic',
                            vmin=min_bound * 1e-3, vmax=max_bound * 1e-3)
