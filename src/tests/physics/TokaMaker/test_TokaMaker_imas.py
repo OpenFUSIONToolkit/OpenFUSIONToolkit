@@ -17,6 +17,22 @@ imas = pytest.importorskip("imas", reason="imas-python not installed")
 from OpenFUSIONToolkit.TokaMaker import imas_io  # noqa: E402
 
 
+def _read_ifile(filename):
+    '''Records of a double precision i-file written with `profile_derivs` and `psi_bounds`'''
+    with open(filename, 'rb') as fid:
+        raw = fid.read()
+    recs = []
+    i = 0
+    while i < len(raw):
+        nbytes = int(np.frombuffer(raw[i:i+4], '<i4')[0])
+        recs.append(raw[i+4:i+4+nbytes])
+        i += nbytes+8
+    npsi, ntheta = np.frombuffer(recs[0], '<i4')
+    vals = [np.frombuffer(rec, '<f8') for rec in recs[1:]]
+    return {'psi': vals[0], 'F': vals[1], 'P': vals[2], 'q': vals[3], 'R': vals[4].reshape(npsi, ntheta),
+            'Z': vals[5].reshape(npsi, ntheta), 'FFprime': vals[6], 'Pprime': vals[7], 'psi_bounds': vals[8]}
+
+
 def _trace_averages(mygs, psi_n):
     '''Area, volume, surface area, flux-surface averages, B_min and B_max of a surface from a dense resampling of `trace_surf`'''
     pts = mygs.trace_surf(psi_n)
@@ -133,14 +149,14 @@ def run_output_case(fe_order, mp_q):
     results['geqdsk_grid_err'] = max(abs(r_grid[0]-gfile['rleft']), abs(r_grid[-1]-r_grid[0]-gfile['rdim']),
                                      abs(z_grid[-1]-z_grid[0]-gfile['zdim']), abs(0.5*(z_grid[0]+z_grid[-1])-gfile['zmid']))
     results['geqdsk_psi_err'] = np.max(np.abs(np.asarray(p2.psi)/(2.0*np.pi)-np.asarray(gfile['psirz']).T))/abs(gfile['psimag'])
-    # Safety factor against the gEQDSK file's (traced separately, on uniform psi_N to the same padded boundary):
-    # interpolated with a spline in sqrt(psi_N), the coordinate of the IDS grid, inside psi_N = 0.9 (q diverges
-    # logarithmically towards the separatrix), and exactly at the boundary
+    # Safety factor against the gEQDSK file's (traced separately, on uniform psi_N to the same padded boundary),
+    # interpolated with a spline in psi_N on the IDS surfaces from the second one out (they are packed towards the
+    # LCFS, as in the i-file, so the first interval from the extrapolated axis value is coarse)
     psi_n_g = np.linspace(0.0, psi_n[-1], gfile['qpsi'].shape[0])
     q_g = np.asarray(gfile['qpsi'])
-    core = (psi_n_g > 0.0) & (psi_n_g <= 0.9)
-    q_interp = CubicSpline(np.sqrt(psi_n), q_ids)(np.sqrt(psi_n_g[core]))
-    results['geqdsk_q_err'] = np.max(np.abs(q_interp-q_g[core])/np.abs(q_g[core]))
+    outer = psi_n_g >= psi_n[2]
+    q_interp = CubicSpline(psi_n, q_ids)(psi_n_g[outer])
+    results['geqdsk_q_err'] = np.max(np.abs(q_interp-q_g[outer])/np.abs(q_g[outer]))
     results['geqdsk_q_edge_err'] = abs(q_ids[-1]-q_g[-1])/abs(q_g[-1])
     # Positive Ip: COCOS 17 flux decreases from the axis, so the O-point is a maximum
     results['psi_decreasing'] = bool(gq.psi_axis > gq.psi_boundary)
@@ -159,10 +175,36 @@ def run_output_case(fe_order, mp_q):
     results['inv_orientation'] = bool((r_inv[-1, 0] > r_ax) and (abs(z_inv[-1, 0]-z_ax) < 1.E-6)
                                       and (z_inv[-1, quarter] < z_ax))
     results['inv_axis'] = bool(np.allclose(r_inv[0], r_ax) and np.allclose(z_inv[0], z_ax))
+    # Parity with save_ifile (same default options): identical surfaces and profiles, with the angle reversed to the
+    # Data Dictionary orientation and the repeated periodic point dropped
+    mygs.save_ifile('imas_test.ifile', profile_derivs=True, psi_bounds=True)
+    ifile = _read_ifile('imas_test.ifile')
+    nth = ifile['R'].shape[1]-1
+    order = np.mod(-np.arange(nth), nth)
+    psi_lcfs_ifile = ifile['psi_bounds'][1]
+    results['ifile_parity'] = {
+        'psi': np.array_equal(np.asarray(p1.psi), 2.0*np.pi*ifile['psi']),
+        'f': np.array_equal(np.asarray(p1.f), ifile['F']),
+        'pressure': np.array_equal(np.asarray(p1.pressure), ifile['P']),
+        'q': np.array_equal(np.asarray(p1.q), ifile['q']),
+        'f_df_dpsi': np.array_equal(np.asarray(p1.f_df_dpsi), ifile['FFprime']/(2.0*np.pi)),
+        'dpressure_dpsi': np.array_equal(np.asarray(p1.dpressure_dpsi), ifile['Pprime']/(2.0*np.pi)),
+        'r': np.array_equal(r_inv, ifile['R'][:, order]),
+        'z': np.array_equal(z_inv, ifile['Z'][:, order]),
+        'lcfs': abs(2.0*np.pi*psi_lcfs_ifile-(float(gq.psi_axis)+(float(gq.psi_boundary)-float(gq.psi_axis))
+                                             / float(ts.boundary.psi_norm))) < 1.E-10*abs(float(gq.psi_axis)),
+    }
+    # Packed towards the LCFS: the outermost surfaces are much closer together than the innermost ones
+    results['edge_packed'] = bool((psi_n[-1]-psi_n[-2]) < 0.01*(psi_n[2]-psi_n[1]))
     results['psi_boundary_err'] = abs(float(gq.psi_boundary)-float(ts.boundary.psi))
     results['psi_mag_axis_err'] = abs(float(gq.psi_magnetic_axis)-float(gq.psi_axis))
     results['o_point_type'] = int(ts.contour_tree.node[0].critical_type.value)
     results['n_xpoints'] = len(ts.contour_tree.node)-1
+    # Primary X-point first (node 1): the one on the LCFS, at the lowest normalized flux
+    psi_lcfs_ids = float(gq.psi_axis)+(float(gq.psi_boundary)-float(gq.psi_axis))/float(ts.boundary.psi_norm)
+    xpt_psin = [(float(node.psi)-float(gq.psi_axis))/(psi_lcfs_ids-float(gq.psi_axis)) for node in list(ts.contour_tree.node)[1:]]
+    results['xpt_primary_err'] = abs(xpt_psin[0]-1.0)
+    results['xpt_sorted'] = bool(np.all(np.diff(xpt_psin) >= 0.0))
     # Coil currents
     currents, _ = EQ_obj.get_coil_currents()
     results['coil_err'] = max(abs(float(coil.current.data[0])-currents[str(coil.name)]) for coil in pf_ids.coil)/max(
@@ -212,8 +254,12 @@ def test_imas_output(fe_order):
     assert res['inv_psi_field_err'] < 1.E-12
     assert res['inv_orientation']
     assert res['inv_axis']
+    assert all(res['ifile_parity'].values()), res['ifile_parity']
+    assert res['edge_packed']
     assert res['o_point_type'] == 2
     assert res['n_xpoints'] >= 1
+    assert res['xpt_primary_err'] < 1.E-6
+    assert res['xpt_sorted']
 
 
 def run_profiles_case(mp_q):

@@ -250,51 +250,20 @@ def _midplane_radii(equil, psi_n):
     return out[0], out[1]
 
 
-def _inverse_grid(equil, psi_n, ntheta):
-    r'''! Flux surfaces at uniform polar angle: R, Z [npsi, ntheta] and the angles \f$ \theta \f$ [ntheta]
-
-    \f$ \theta = -\mathrm{atan2}(Z-Z_{axis}, R-R_{axis}) \f$ about the O-point (the Data Dictionary
-    convention, with \f$ (\nabla\rho, \nabla\theta, \nabla\phi) \f$ right-handed), from 0 on the
-    outboard midplane. Each surface is traced exactly on the finite element solution and its distance
-    from the O-point interpolated periodically in angle.
-    '''
-    r_axis, z_axis = equil.o_point
-    theta = numpy.linspace(0.0, _TWO_PI, ntheta, endpoint=False)
-    alpha = numpy.mod(-theta, _TWO_PI)  # Counter-clockwise angle in the (R,Z) plane
-    r2d = numpy.full((psi_n.shape[0], ntheta), r_axis)
-    z2d = numpy.full((psi_n.shape[0], ntheta), z_axis)
-    for i, psi in enumerate(psi_n):
-        if psi <= 0.0:
-            continue
-        pts = equil.trace_surf(psi)
-        if pts is None:
-            raise ValueError('Could not trace the surface at psi_N = {0:.4g} for the inverse grid'.format(psi))
-        ang = numpy.mod(numpy.arctan2(pts[:, 1]-z_axis, pts[:, 0]-r_axis), _TWO_PI)
-        dist = numpy.hypot(pts[:, 0]-r_axis, pts[:, 1]-z_axis)
-        order = numpy.argsort(ang)
-        ang, dist = ang[order], dist[order]
-        keep = numpy.r_[True, numpy.diff(ang) > 1.E-12]
-        ang, dist = ang[keep], dist[keep]
-        spline = CubicSpline(numpy.r_[ang, ang[0]+_TWO_PI], numpy.r_[dist, dist[0]], bc_type='periodic')
-        d = spline(numpy.where(alpha < ang[0], alpha+_TWO_PI, alpha))
-        r2d[i, :] = r_axis+d*numpy.cos(alpha)
-        z2d[i, :] = z_axis+d*numpy.sin(alpha)
-    return r2d, z2d, theta
-
-
-def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, lcfs_pad, ntheta):
+def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, pack_lcfs, axis_pack):
     '''! Fill one `equilibrium.time_slice` from a TokaMaker equilibrium'''
     psi_lcfs, psi_axis = equil.psi_bounds
     r_axis, z_axis = equil.o_point
     Ip, centroid, vol, pvol, _, _, _ = equil.get_globals()
     stats = equil.get_stats(li_normalization='iter')
     psi_b = 1.0-lcfs_pad
-    # Uniform in sqrt(psi_N) (~rho), which resolves the axis region for transport codes
-    psi_n = numpy.linspace(0.0, numpy.sqrt(psi_b), npsi)**2
+    surf = equil.get_ifile_surfaces(npsi, ntheta, lcfs_pad, pack_lcfs, axis_pack)
     dpsi_dpsin = psi_lcfs-psi_axis  # d(psi_TM)/d(psi_N)
+    psi_n = (surf['psi']-psi_axis)/dpsi_dpsin
+    psi_n[0] = 0.0
+    f, p, ffp, pp, q = surf['F'], surf['P'], surf['FFprime'], surf['Pprime'], surf['q']
     # Flux-surface averages (the axis is filled by its limit or by extrapolation)
     fsa = equil.get_fsa(psi=psi_n[1:])
-    _, f, fp, p, pp = equil.get_profiles(psi=psi_n)
     _, fc, _, _ = equil.calc_sauter_fc(psi=psi_n[1:])
 
     def with_axis(key, axis_val=None):
@@ -304,7 +273,6 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, lcfs_pad, ntheta):
             axis_val = _extrapolate_axis(psi_n[1:], vals)
         return numpy.r_[axis_val, vals]
 
-    q = with_axis('q')
     r_avg = with_axis('<R>', r_axis)
     inv_r = with_axis('<1/R>', 1.0/r_axis)
     inv_r2 = with_axis('<1/R^2>', 1.0/r_axis**2)
@@ -353,14 +321,14 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, lcfs_pad, ntheta):
         vals[0] = _extrapolate_axis(psi_n[1:], vals[1:])
     r_in, r_out = _midplane_radii(equil, psi_n)
     # Current densities: IMAS j_phi = <j_phi/R>/<1/R> and j_parallel = <J.B>/B0
-    j_phi = (pp+inv_r2*f*fp/mu0)/inv_r
-    j_par = (f*pp+fp*b2/mu0)/b0
+    j_phi = (pp+inv_r2*ffp/mu0)/inv_r
+    j_par = (f*pp+ffp/f*b2/mu0)/b0
 
     # Boundary: the surface at psi_N = psi_b (the separatrix itself if lcfs_pad = 0)
     outline = equil.trace_surf(psi_b)
     shape = _outline_shape(outline)
     dl = numpy.linalg.norm(numpy.diff(numpy.vstack((outline, outline[:1])), axis=0), axis=1).sum()
-    psi_bnd = _TWO_PI*(psi_axis+psi_b*dpsi_dpsin)
+    psi_bnd = _TWO_PI*surf['psi'][-1]
     bnd = ts.boundary
     bnd.type = 1 if equil.diverted else 0
     bnd.outline.r = outline[:, 0]
@@ -407,13 +375,15 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, lcfs_pad, ntheta):
     gq.li_3 = stats['l_i']
     gq.rho_tor_boundary = rho_tor[-1]
 
-    # Critical points of the flux map: O-point and X-points
+    # Critical points of the flux map: the O-point, then the X-points by ascending normalized flux, so the
+    # primary X-point (the one nearest the plasma in flux) is node 1.
+    # This is required by the IMAS data dictionary.
     xpts, _ = equil.get_xpoints()
     nodes = [(2 if psi_axis > psi_lcfs else 0, r_axis, z_axis, psi_axis)]
     if xpts is not None:
         psi_eval = equil.get_field_eval('PSI')
-        for pt in xpts:
-            nodes.append((1, pt[0], pt[1], float(numpy.asarray(psi_eval.eval(pt)).reshape(-1)[0])))
+        xnodes = [(1, pt[0], pt[1], float(numpy.asarray(psi_eval.eval(pt)).reshape(-1)[0])) for pt in xpts]
+        nodes += sorted(xnodes, key=lambda node: (node[3]-psi_axis)/(psi_lcfs-psi_axis))
     ts.contour_tree.node.resize(len(nodes))
     for node, (ctype, rn, zn, psin_abs) in zip(ts.contour_tree.node, nodes):
         node.critical_type = ctype
@@ -423,7 +393,7 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, lcfs_pad, ntheta):
 
     # 1D profiles (psi_norm is normalized to the LCFS, as in the Data Dictionary)
     p1 = ts.profiles_1d
-    p1.psi = _TWO_PI*(psi_axis+psi_n*dpsi_dpsin)
+    p1.psi = _TWO_PI*surf['psi']
     p1.psi_norm = psi_n
     p1.phi = phi
     p1.rho_tor = rho_tor
@@ -433,7 +403,7 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, lcfs_pad, ntheta):
     dpsi_drho[0] = 0.0
     p1.dpsi_drho_tor = dpsi_drho
     p1.f = f
-    p1.f_df_dpsi = f*fp/_TWO_PI
+    p1.f_df_dpsi = ffp/_TWO_PI
     p1.pressure = p
     p1.dpressure_dpsi = pp/_TWO_PI
     p1.q = q
@@ -500,46 +470,55 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, lcfs_pad, ntheta):
     p2.b_field_phi = b2d[:, :, 1]
     p2.b_field_z = b2d[:, :, 2]
 
-    # Inverse (flux-surface) grid on the 1D profile surfaces, rho_pol = sqrt(psi_N) by polar angle
-    if ntheta > 0:
-        r_inv, z_inv, theta = _inverse_grid(equil, psi_n, ntheta)
-        pts = numpy.column_stack((r_inv.reshape(-1), z_inv.reshape(-1)))
-        b_inv = numpy.asarray(equil.get_field_eval('B').eval(pts)).reshape(npsi, ntheta, 3)
-        ts.profiles_2d.resize(2, keep=True)
-        p2 = ts.profiles_2d[1]
-        p2.type.index = 0
-        p2.type.name = 'total'
-        p2.grid_type.index = 23
-        p2.grid_type.name = 'inverse_rhopolnorm_polar'
-        p2.grid_type.description = 'Flux surface type with radial label sqrt[(psi-psi_axis)/(psi_edge-psi_axis)] (dim1) and the polar poloidal angle (dim2)'
-        p2.grid.dim1 = numpy.sqrt(psi_n)
-        p2.grid.dim2 = theta
-        p2.r = r_inv
-        p2.z = z_inv
-        p2.theta = numpy.broadcast_to(theta, (npsi, ntheta)).copy()
-        p2.psi = numpy.broadcast_to(_TWO_PI*(psi_axis+psi_n*dpsi_dpsin)[:, None], (npsi, ntheta)).copy()
-        p2.b_field_r = b_inv[:, :, 0]
-        p2.b_field_phi = b_inv[:, :, 1]
-        p2.b_field_z = b_inv[:, :, 2]
+    # Inverse grid: the i-file surfaces (the 1D profile surfaces, rho_pol = sqrt(psi_N)) at uniform polar
+    # angle. The i-file runs counter-clockwise from +R and repeats the periodic point; the Data Dictionary
+    # angle runs clockwise, theta = -atan2(Z-Z_axis, R-R_axis), so column k is i-file point (n-k) mod n
+    nth = ntheta-1
+    order = numpy.mod(-numpy.arange(nth), nth)
+    r_inv = surf['R'][:, order]
+    z_inv = surf['Z'][:, order]
+    theta = numpy.linspace(0.0, _TWO_PI, nth, endpoint=False)
+    pts = numpy.column_stack((r_inv.reshape(-1), z_inv.reshape(-1)))
+    b_inv = numpy.asarray(equil.get_field_eval('B').eval(pts)).reshape(npsi, nth, 3)
+    ts.profiles_2d.resize(2, keep=True)
+    p2 = ts.profiles_2d[1]
+    p2.type.index = 0
+    p2.type.name = 'total'
+    p2.grid_type.index = 23
+    p2.grid_type.name = 'inverse_rhopolnorm_polar'
+    p2.grid_type.description = 'Flux surface type with radial label sqrt[(psi-psi_axis)/(psi_edge-psi_axis)] (dim1) and the polar poloidal angle (dim2)'
+    p2.grid.dim1 = numpy.sqrt(psi_n)
+    p2.grid.dim2 = theta
+    p2.r = r_inv
+    p2.z = z_inv
+    p2.theta = numpy.broadcast_to(theta, (npsi, nth)).copy()
+    p2.psi = numpy.broadcast_to(_TWO_PI*surf['psi'][:, None], (npsi, nth)).copy()
+    p2.b_field_r = b_inv[:, :, 0]
+    p2.b_field_phi = b_inv[:, :, 1]
+    p2.b_field_z = b_inv[:, :, 2]
 
 
-def equilibrium_to_imas(eqs, times, npsi=129, nr=129, nz=129, ntheta=256, lcfs_pad=0.01, r0=None, dd_version=None):
+def equilibrium_to_imas(eqs, times, npsi=129, nr=129, nz=129, ntheta=257, lcfs_pad=0.01, pack_lcfs=True, axis_pack=0.0,
+                        r0=None, dd_version=None):
     r'''! Write TokaMaker equilibria to a new `equilibrium` IDS (Data Dictionary 4.x, COCOS 17)
 
     One time slice is written per equilibrium (tokamak equilibria with a vacuum field only). The
-    boundary is the surface at \f$ \hat{\psi} = 1 - \f$ `lcfs_pad` (as in `save_eqdsk`), and 1D
-    profiles are sampled uniformly in \f$ \sqrt{\hat{\psi}} \f$ from the axis to that surface.
-    `profiles_2d[0]` is a rectangular R,Z grid (the gEQDSK content) and `profiles_2d[1]` an inverse grid
-    of the same flux surfaces by polar angle (the i-file content). See @ref doc_tokamaker_imas for the
-    fields written and definitions that differ from `get_stats`.
+    boundary is the surface at \f$ \hat{\psi} = 1 - \f$ `lcfs_pad` (as in `save_eqdsk`).
+    `profiles_2d[0]` is a rectangular R,Z grid (the gEQDSK content, as `save_eqdsk` with `nr`, `nz`) and
+    `profiles_2d[1]` an inverse grid (the i-file content, as `save_ifile` with `npsi`, `ntheta`,
+    `lcfs_pad`, `pack_lcfs` and `axis_pack`): the 1D profiles are on the same surfaces, from the axis to
+    the boundary. See @ref doc_tokamaker_imas for the fields written and definitions that differ from `get_stats`.
 
     @param eqs TokaMaker or TokaMaker_equilibrium object, or a list of them (same TokaMaker object)
     @param times Time of each equilibrium [s] (scalar or list)
-    @param npsi Number of 1D profile points (at least 4)
-    @param nr Number of radial points in the 2D grid
-    @param nz Number of vertical points in the 2D grid
-    @param ntheta Number of poloidal angles in the inverse grid `profiles_2d[1]` (0: no inverse grid)
+    @param npsi Number of flux surfaces of the 1D profiles and inverse grid (at least 4)
+    @param nr Number of radial points in the rectangular grid
+    @param nz Number of vertical points in the rectangular grid
+    @param ntheta Number of poloidal points of the i-file surfaces, including the repeated periodic point (the inverse
+    grid has `ntheta`-1 angles)
     @param lcfs_pad Padding in normalized flux at the LCFS for 1D profiles and the boundary
+    @param pack_lcfs Pack the flux surfaces towards the LCFS (quadratic sampling, as `save_ifile`)?
+    @param axis_pack Normalized flux of the innermost surface of a geometric axis zone (\f$\le 0\f$: off), as `save_ifile`
     @param r0 Reference major radius for `vacuum_toroidal_field` (default: geometric axis of the first equilibrium)
     @param dd_version Data Dictionary version (default: imas-python default, must be 4.x)
     @result `equilibrium` IDS
@@ -548,8 +527,8 @@ def equilibrium_to_imas(eqs, times, npsi=129, nr=129, nz=129, ntheta=256, lcfs_p
         raise ValueError('npsi must be at least 4 (the axis values are extrapolated from the first three surfaces)')
     if (nr < 2) or (nz < 2):
         raise ValueError('nr and nz must be at least 2')
-    if (ntheta != 0) and (ntheta < 4):
-        raise ValueError('ntheta must be 0 (no inverse grid) or at least 4')
+    if ntheta < 5:
+        raise ValueError('ntheta must be at least 5 (4 poloidal angles and the repeated periodic point)')
     eqs, times = _equilibria_and_times(eqs, times)
     for eq in eqs:
         _check_supported(eq)
@@ -564,7 +543,7 @@ def equilibrium_to_imas(eqs, times, npsi=129, nr=129, nz=129, ntheta=256, lcfs_p
     for i, eq in enumerate(eqs):
         ts = ids.time_slice[i]
         ts.time = times[i]
-        _fill_equilibrium_slice(ts, eq, b0[i], r0, npsi, nr, nz, lcfs_pad, ntheta)
+        _fill_equilibrium_slice(ts, eq, b0[i], r0, npsi, nr, nz, ntheta, lcfs_pad, pack_lcfs, axis_pack)
     return ids
 
 

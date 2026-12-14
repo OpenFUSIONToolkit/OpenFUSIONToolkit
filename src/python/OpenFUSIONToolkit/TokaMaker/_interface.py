@@ -328,6 +328,11 @@ tokamaker_save_eqdsk = ctypes_subroutine(oftpy_lib.tokamaker_save_eqdsk,
 tokamaker_save_ifile = ctypes_subroutine(oftpy_lib.tokamaker_save_ifile,
     [c_void_p, c_char_p, c_int, c_int, c_double, c_double, c_bool, c_bool, c_bool, c_bool, c_double, c_char_p])
 
+# tokamaker_get_ifile_surfaces(tMaker_equil_ptr,npsi,ntheta,psi_pad,pack_lcfs,axis_pack,cout,rout,zout,bounds,error_str)
+tokamaker_get_ifile_surfaces = ctypes_subroutine(oftpy_lib.tokamaker_get_ifile_surfaces,
+    [c_void_p, c_int, c_int, c_double, c_bool, c_double, ctypes_numpy_array(numpy.float64,2),
+     ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,1), c_char_p])
+
 # tokamaker_save_mug(tMaker_equil_ptr,filename,error_str)
 tokamaker_save_mug = ctypes_subroutine(oftpy_lib.tokamaker_save_mug,
     [c_void_p, c_char_p, c_char_p])

@@ -2406,6 +2406,24 @@ class TokaMaker():
             raise ValueError("Equilibrium object is `None`")
         self._tMaker_equil.save_ifile(filename,npsi,ntheta,lcfs_pad,lcfs_pressure,pack_lcfs,single_precision,profile_derivs,psi_bounds,axis_pack)
 
+    def get_ifile_surfaces(self,npsi=129,ntheta=257,lcfs_pad=0.01,pack_lcfs=True,axis_pack=0.0):
+        r'''! Get the flux surfaces and profiles that @ref TokaMaker.save_ifile "save_ifile" writes
+
+        @param npsi Number of radial sampling points
+        @param ntheta Number of poloidal sampling points (including the repeated periodic point)
+        @param lcfs_pad Padding in normalized flux at LCFS
+        @param pack_lcfs Pack toward LCFS with quadratic sampling?
+        @param axis_pack Normalized flux of the innermost surface of a geometric axis zone (\f$\le 0\f$: off), as in
+        @ref TokaMaker.save_ifile "save_ifile"
+        @result Dictionary with `psi` [Wb/rad], `F` [T m], `P` [Pa], `q`, `FFprime` and `Pprime` (per Wb/rad) on the
+        `npsi` surfaces (the first is the O-point), `R` and `Z` [npsi,ntheta] at polar angles
+        \f$ 2\pi k/(n_\theta-1) \f$ counter-clockwise from +R about the O-point, and `psi_bounds`
+        \f$ [\psi_{axis}, \psi_{LCFS}] \f$ (unpadded)
+        '''
+        if self._tMaker_equil is None:
+            raise ValueError("Equilibrium object is `None`")
+        return self._tMaker_equil.get_ifile_surfaces(npsi,ntheta,lcfs_pad,pack_lcfs,axis_pack)
+
     def save_mug(self,filename):
         r'''! Save current equilibrium to MUG transfer format
 
@@ -2424,7 +2442,7 @@ class TokaMaker():
 
         @param uri IMAS data entry URI or `.nc` file path
         @param time Time of the equilibrium [s]
-        @param kwargs Options passed to @ref TokaMaker.imas_io.equilibrium_to_imas "equilibrium_to_imas" (eg. `npsi`, `nr`, `nz`, `ntheta`)
+        @param kwargs Options passed to @ref TokaMaker.imas_io.equilibrium_to_imas "equilibrium_to_imas" (eg. `npsi`, `ntheta`, `pack_lcfs`, `nr`, `nz`)
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
@@ -4175,6 +4193,31 @@ class TokaMaker_equilibrium():
         if error_string.value != b'':
             raise Exception(error_string.value)
 
+    def get_ifile_surfaces(self,npsi=129,ntheta=257,lcfs_pad=0.01,pack_lcfs=True,axis_pack=0.0):
+        r'''! Get the flux surfaces and profiles that @ref TokaMaker.save_ifile "save_ifile" writes
+
+        @param npsi Number of radial sampling points
+        @param ntheta Number of poloidal sampling points (including the repeated periodic point)
+        @param lcfs_pad Padding in normalized flux at LCFS
+        @param pack_lcfs Pack toward LCFS with quadratic sampling?
+        @param axis_pack Normalized flux of the innermost surface of a geometric axis zone (\f$\le 0\f$: off), as in
+        @ref TokaMaker.save_ifile "save_ifile"
+        @result Dictionary with `psi` [Wb/rad], `F` [T m], `P` [Pa], `q`, `FFprime` and `Pprime` (per Wb/rad) on the
+        `npsi` surfaces (the first is the O-point), `R` and `Z` [npsi,ntheta] at polar angles
+        \f$ 2\pi k/(n_\theta-1) \f$ counter-clockwise from +R about the O-point, and `psi_bounds`
+        \f$ [\psi_{axis}, \psi_{LCFS}] \f$ (unpadded)
+        '''
+        cout = numpy.zeros((6,npsi), dtype=numpy.float64)
+        rout = numpy.zeros((npsi,ntheta), dtype=numpy.float64)
+        zout = numpy.zeros((npsi,ntheta), dtype=numpy.float64)
+        bounds = numpy.zeros((2,), dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_get_ifile_surfaces(self._equil_ptr,npsi,ntheta,lcfs_pad,pack_lcfs,axis_pack,cout,rout,zout,bounds,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        return {'psi': cout[0], 'F': cout[1], 'P': cout[2], 'q': cout[3], 'FFprime': cout[4], 'Pprime': cout[5],
+                'R': rout, 'Z': zout, 'psi_bounds': bounds}
+
     def save_mug(self,filename):
         r'''! Save current equilibrium to MUG transfer format
 
@@ -4195,7 +4238,7 @@ class TokaMaker_equilibrium():
 
         @param uri IMAS data entry URI or `.nc` file path
         @param time Time of the equilibrium [s]
-        @param kwargs Options passed to @ref TokaMaker.imas_io.equilibrium_to_imas "equilibrium_to_imas" (eg. `npsi`, `nr`, `nz`, `ntheta`)
+        @param kwargs Options passed to @ref TokaMaker.imas_io.equilibrium_to_imas "equilibrium_to_imas" (eg. `npsi`, `ntheta`, `pack_lcfs`, `nr`, `nz`)
         '''
         from . import imas_io
         eq_ids = imas_io.equilibrium_to_imas(self,time,**kwargs)

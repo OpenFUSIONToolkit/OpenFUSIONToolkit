@@ -63,17 +63,27 @@ mygs.save_equilibrium('equilibrium.nc', time=0.0)
   file, on the same grid as `save_eqdsk`: the limiter box padded by 5%; first, as codes such as JETTO
   read only `profiles_2d[0]`). Points outside the mesh, eg. around a fixed-boundary plasma, are
   extrapolated from the nearest cell and have no physical meaning
-- `profiles_2d[1]` (unless `ntheta=0`): the inverse grid (the content of an i-file), `grid_type` 23
+- `profiles_2d[1]`: the inverse grid (the content of an i-file), `grid_type` 23
   (`inverse_rhopolnorm_polar`): `dim1` is \f$ \rho_{pol} = \sqrt{\hat{\psi}} \f$ on exactly the
   `profiles_1d` surfaces (so `f`, `pressure`, `q`, ... line up with it), `dim2` the polar angle
   \f$ \theta = -\mathrm{atan2}(Z-Z_{axis}, R-R_{axis}) \f$ about the O-point (0 on the outboard midplane,
   increasing clockwise in the poloidal plane, as the DD orients \f$ \theta \f$), with `r`, `z`,
   `theta`, `psi` and `b_field_r/phi/z` of each surface point. The first surface is the magnetic axis.
 
-1D profiles are sampled uniformly in \f$ \sqrt{\hat{\psi}} \f$ from the axis to \f$ \hat{\psi} = 1 - \f$ `lcfs_pad`,
-the surface also used for `boundary` (as in `save_eqdsk`); `profiles_1d.psi_norm` is normalized to the
-LCFS, and `boundary.psi_norm` is \f$ 1 - \f$ `lcfs_pad`. Axis values that cannot be traced are filled
-with their limits or by extrapolation. The flux-surface averages come from
+The flux surfaces of `profiles_1d` and the inverse grid are those of
+\ref OpenFUSIONToolkit.TokaMaker.TokaMaker_equilibrium.save_ifile "save_ifile" with the same `npsi`,
+`ntheta`, `lcfs_pad`, `pack_lcfs` and `axis_pack` (both use
+\ref OpenFUSIONToolkit.TokaMaker.TokaMaker_equilibrium.get_ifile_surfaces "get_ifile_surfaces"):
+by default 129 surfaces from the axis to \f$ \hat{\psi} = 1 - \f$ `lcfs_pad` packed towards the LCFS,
+each exactly on the finite element solution. Their `psi`, `f`, `pressure`, `q`, `f_df_dpsi`,
+`dpressure_dpsi`, `r` and `z` equal the i-file's (times or over \f$ 2\pi \f$ for COCOS 17). The
+i-file runs counter-clockwise from +R and repeats the periodic point (`ntheta` points); the inverse
+grid runs clockwise without it (`ntheta`-1 angles), so column \f$ k \f$ is i-file point
+\f$ (n-k) \bmod n \f$, \f$ n \f$ = `ntheta`-1. The boundary is the same surface (as in `save_eqdsk`);
+`profiles_1d.psi_norm` is normalized to the LCFS, and `boundary.psi_norm` is \f$ 1 - \f$ `lcfs_pad`,
+so the LCFS flux is \f$ \psi_{axis} + (\psi_{boundary}-\psi_{axis})/ \f$ `boundary.psi_norm`
+(the i-file's `psi_bounds` record). Axis values of flux-surface averages are filled with their limits
+or by extrapolation. The averages come from
 \ref OpenFUSIONToolkit.TokaMaker.TokaMaker_equilibrium.get_fsa "get_fsa", so they share one quadrature.
 
 Some definitions differ from \ref OpenFUSIONToolkit.TokaMaker.TokaMaker_equilibrium.get_stats "get_stats":
@@ -123,15 +133,29 @@ mygs.set_coil_currents(imas_io.coil_currents_from_imas(imas_io.load_imas('equili
 
 ## JINTRAC
 JINTRAC builds against Data Dictionary 3 (COCOS 11). Coupling therefore converts at the boundary, eg.
-`imas.convert_ids(eq_ids, "3.42.0")` for JETTO's input and `imas.convert_ids(ids, "4.1.1")` for
+`imas.convert_ids(eq_ids, "3.41.0")` for JETTO's input and `imas.convert_ids(ids, "4.1.1")` for
 TokaMaker's; imas-python applies the COCOS 17 / 11 sign changes. TokaMaker writes the axis flux to both
 `psi_axis` and `psi_magnetic_axis` (DD >= 4.1), as imas-python maps DD 3 `psi_axis` to the latter.
-imas-python (2.1 to 2.3) does not map the `_phi` fields back to their DD 3 `_tor` names (`j_phi` to
-`j_tor` in `profiles_1d` and `profiles_2d`, and `profiles_2d` `b_field_phi` to `b_field_tor`); copy
-them in the coupling where needed, eg. `j_tor` if JETTO reads it (`IDSEQUILIN_Q=2`).
+Convert to DD 3.41 (or earlier) rather than 3.42: DD 3.42 already uses some `_phi` names (eg.
+`magnetic_axis.b_field_phi`), and imas-python (2.1 to 2.3) does not map `profiles_1d.j_phi` and
+`profiles_2d.b_field_phi` back to `j_tor` and `b_field_tor` for it, while it does for 3.41.
 JETTO reads `global_quantities.ip`, `vacuum_toroidal_field`, `boundary.outline` (at most 2500 points;
 TokaMaker writes 1000), `profiles_1d.q` or `j_tor` on `rho_tor_norm`, and the rectangular
 `profiles_2d[0]` with `psi_axis`, `psi_boundary` and the magnetic axis.
+
+## GPEC
+GPEC (Julia) reads an `IMASdd.dd` in DD 3 and COCOS 11 (`eq_type = "imas"`, `imas_cocos = 11`). The
+IMAS Access Layer HDF5 backend, written by imas-python through `imas_core`, is a format IMASdd reads:
+~~~{.py}
+import imas
+eq3 = imas.convert_ids(imas_io.load_imas('equilibrium.nc', 'equilibrium'), "3.41.0")
+with imas.DBEntry("imas:hdf5?path=gpec_input", "w", dd_version="3.41.0") as db:
+    db.put(eq3)
+~~~
+and in Julia `dd = IMASdd.dd(); IMASdd.h5i2imas("gpec_input/equilibrium.h5", dd)`. Both 2D grids are
+kept: GPEC uses the rectangular `profiles_2d[0]` (as a gEQDSK file), and the inverse `profiles_2d[1]`
+holds the i-file surfaces. DD 3 does not state the orientation of \f$ \theta \f$; the values are those of
+DD 4 (clockwise), the reverse of the i-file's. IMASdd does not read imas-python's netCDF files or DD 4.
 
 ## TORAX
 The equilibrium IDS contains the quantities read by TORAX's IMAS geometry loader (`geometry_type='imas'`,
