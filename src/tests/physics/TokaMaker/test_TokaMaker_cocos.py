@@ -580,6 +580,63 @@ def test_cocos_native_text_conversion(tmp_path, ip_sign, keep):
     assert _native_text_signs(7, 1, keep) == _transform_signs(7, 7, keep)
 
 
+def test_cocos_native_text_large_nz(tmp_path):
+    '''The text conversion reads the grid size from the fixed header columns, so a file with nz >= 1000 (header
+    numbers run together, here nr=65, nz=1000) is converted completely'''
+    from OpenFUSIONToolkit.TokaMaker.cocos import _rewrite_native_geqdsk, _gfile_layout, convert_geqdsk
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import _read_geqdsk, write_geqdsk
+    g = convert_geqdsk(_solovev_cocos1(1, 1), 1, 7)
+    nh = 1000
+    R = np.linspace(_SOL['RLEFT'], _SOL['RLEFT'] + _SOL['RDIM'], _SOL['NW'])
+    Z = np.linspace(_SOL['ZMID'] - _SOL['ZDIM'] / 2, _SOL['ZMID'] + _SOL['ZDIM'] / 2, nh)
+    RR, ZZ = np.meshgrid(R, Z)
+    g['NH'] = nh
+    g['PSIRZ'] = -_solovev_psi(RR, ZZ)  # COCOS 7, Ip > 0: psi = -psi(COCOS 1)
+    src = str(tmp_path / 'native_nz1000.geqdsk')
+    write_geqdsk(g, src)
+    with open(src) as fid:
+        header = fid.readline()
+    assert header[48:].split() == ['0', f'65{nh}']  # nr and nz run together
+    assert _gfile_layout([header.rstrip('\n')])['PSIRZ'][1] == 65 * nh
+    native = _read_geqdsk(src)
+    assert native['PSIRZ'].shape == (nh, 65)
+    for c in (1, 2, 11):
+        path = str(tmp_path / f'cocos{c}.geqdsk')
+        shutil.copyfile(src, path)
+        _rewrite_native_geqdsk(path, c, 1, 'lab')
+        out = _read_geqdsk(path)
+        expected = convert_geqdsk(native, 7, c)
+        for key in expected:
+            x, y = np.asarray(out[key]), np.asarray(expected[key])
+            if c > 10 and key in ('SIMAG', 'SIBRY', 'PSIRZ', 'PPRIME', 'FFPRIM'):
+                assert np.all(np.abs(x - y) <= 5.0e-9 * np.abs(y)), f'COCOS {c} {key}'
+            else:
+                assert np.array_equal(x, y), f'COCOS {c} {key}'
+
+
+def test_cocos_native_text_failed_check_keeps_file(tmp_path, monkeypatch):
+    '''If the read-back check of a converted file fails, the target file is left byte for byte as it was and no
+    temporary file is left behind; a passing conversion leaves no temporary file either'''
+    from OpenFUSIONToolkit.TokaMaker import cocos as cc
+    src = os.path.join(test_dir, 'ITER_test.eqdsk')
+    path = str(tmp_path / 'target.eqdsk')
+    shutil.copyfile(src, path)
+    with open(path, 'rb') as fid:
+        before = fid.read()
+    # A broken text conversion (no edit at all), which the check must catch for COCOS 1 (psi changes sign)
+    monkeypatch.setattr(cc, '_convert_text', lambda text, signs: text)
+    with pytest.raises(RuntimeError, match='read-back check failed'):
+        cc._rewrite_native_geqdsk(path, 1, 1, 'lab')
+    with open(path, 'rb') as fid:
+        assert fid.read() == before
+    assert sorted(os.listdir(tmp_path)) == ['target.eqdsk']
+    monkeypatch.undo()
+    cc._rewrite_native_geqdsk(path, 1, 1, 'lab')
+    assert sorted(os.listdir(tmp_path)) == ['target.eqdsk']
+    with open(path, 'rb') as fid:
+        assert fid.read() != before
+
+
 # ---------------------------------------------------------------------------
 # 5. Writer on a TokaMaker solve (ITER test mesh and case)
 # ---------------------------------------------------------------------------

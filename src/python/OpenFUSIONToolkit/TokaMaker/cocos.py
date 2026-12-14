@@ -21,7 +21,10 @@ Dependencies: numpy.
 @ingroup doxy_oft_python
 '''
 
+import os
 import re
+import stat
+import tempfile
 
 import numpy as np
 
@@ -524,8 +527,12 @@ def _gfile_layout(lines):
     @result Dict of (first line, number of values) for `SCALARS`, `FPOL`, `PRES`, `FFPRIM`, `PPRIME`, `PSIRZ`
             and `QPSI`
     '''
-    tokens = lines[0][48:].split()
-    nw, nh = int(tokens[-2]), int(tokens[-1])
+    # Fixed columns of the (a48,3i4) header: with nz >= 1000 the numbers run together (nr=65 and nz=1000 give
+    # '  65' and '1000' as one token)
+    try:
+        nw, nh = int(lines[0][52:56]), int(lines[0][56:60])
+    except ValueError:
+        raise ValueError(f"g-file header {lines[0]!r} does not have the (a48,3i4) layout") from None
     nl_nw = -(-nw // 5)
     start = 1
     layout = {"SCALARS": (start, 20)}
@@ -620,7 +627,9 @@ def _rewrite_native_geqdsk(filename, cocos, ip_sign=1, keep="lab"):
     the same conversion of the dict of the native file: equal for sign changes, and within half a unit of the
     last written digit where a \f$2\pi\f$ factor was applied.
 
-    @param filename Path of the native g-file; rewritten in place
+    @param filename Path of the native g-file; replaced by the converted file only if the check passes (the
+                    converted text is written to a temporary file in the same directory, checked, and moved onto
+                    `filename`); if the check fails, `RuntimeError` is raised and `filename` is left unchanged
     @param cocos COCOS index of the result
     @param ip_sign +1, or -1 for the state with \f$I_p\f$ reversed
     @param keep `"lab"` or `"numeric_signs"`, see `transform_factors`
@@ -632,13 +641,32 @@ def _rewrite_native_geqdsk(filename, cocos, ip_sign=1, keep="lab"):
     native = _read_geqdsk(filename)
     signs = _native_text_signs(cocos, ip_sign, keep)
     new_text = _convert_text(text, signs)
-    with open(filename, "w") as fid:
-        fid.write(new_text)
+    # Write next to the target, check, and only then replace the target (the same file system, so atomic)
+    fd, tmp_path = tempfile.mkstemp(prefix=".cocos_", suffix=".tmp", dir=os.path.dirname(os.path.abspath(filename)))
+    try:
+        with os.fdopen(fd, "w") as fid:
+            fid.write(new_text)
+        expected = reverse_ip(native) if ip_sign == -1 else native
+        _check_read_back(_read_geqdsk(tmp_path), convert_geqdsk(expected, NATIVE_COCOS, cocos, keep=keep),
+                         signs["exp_Bp"], cocos)
+        os.chmod(tmp_path, stat.S_IMODE(os.stat(filename).st_mode))
+        os.replace(tmp_path, filename)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
-    expected = reverse_ip(native) if ip_sign == -1 else native
-    expected = convert_geqdsk(expected, NATIVE_COCOS, cocos, keep=keep)
-    result = _read_geqdsk(filename)
-    exp = signs["exp_Bp"]
+
+def _check_read_back(result, expected, exp, cocos):
+    r'''! Check a converted g-file, read back, against the conversion of the native dict
+
+    @param result Dict read back from the converted file
+    @param expected `convert_geqdsk` of the native dict (after `reverse_ip` if requested)
+    @param exp Exponent of the \f$2\pi\f$ factor applied to \f$\psi\f$
+    @param cocos COCOS index of the result (for the message)
+    '''
     for key in expected:
         a, b = np.asarray(result[key]), np.asarray(expected[key])
         cls = _KEY_CLASS.get(key)
