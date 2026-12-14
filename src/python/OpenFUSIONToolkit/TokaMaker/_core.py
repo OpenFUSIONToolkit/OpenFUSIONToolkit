@@ -2404,11 +2404,12 @@ class TokaMaker():
                        (`cocos.reverse_ip`, applied before the conversion), since the solver requires
                        \f$I_p > 0\f$
         @param keep Conversion rule when \f$\phi\f$ changes direction (`cocos.transform_factors`): `"lab"`
-                    keeps the physical directions of \f$I_p\f$ and \f$B_0\f$, `"numeric_signs"` keeps their
-                    numerical signs. `None` (default) means `"lab"`, except for `cocos=2` with `ip_sign=+1`,
-                    which keeps the earlier output of this option (\f$\psi\f$, \f$P'\f$ and \f$FF'\f$
-                    negated; \f$F\f$, \f$B_0\f$, \f$I_p\f$ and \f$q\f$ kept), identical to
-                    `keep="numeric_signs"`
+                    (or `None`, the default) keeps the physical directions of \f$I_p\f$ and \f$B_0\f$, so the
+                    file describes the solved state (with \f$I_p\f$ reversed if `ip_sign=-1`);
+                    `"numeric_signs"` keeps their numerical signs, which for an even COCOS describes the state
+                    mirrored in \f$\phi\f$. `cocos=2, keep="numeric_signs"` gives the file of this option in
+                    earlier versions (\f$\psi\f$, \f$P'\f$ and \f$FF'\f$ negated; \f$F\f$, \f$B_0\f$,
+                    \f$I_p\f$ and \f$q\f$ kept)
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
@@ -4157,11 +4158,12 @@ class TokaMaker_equilibrium():
                        (`cocos.reverse_ip`, applied before the conversion), since the solver requires
                        \f$I_p > 0\f$
         @param keep Conversion rule when \f$\phi\f$ changes direction (`cocos.transform_factors`): `"lab"`
-                    keeps the physical directions of \f$I_p\f$ and \f$B_0\f$, `"numeric_signs"` keeps their
-                    numerical signs. `None` (default) means `"lab"`, except for `cocos=2` with `ip_sign=+1`,
-                    which keeps the earlier output of this option (\f$\psi\f$, \f$P'\f$ and \f$FF'\f$
-                    negated; \f$F\f$, \f$B_0\f$, \f$I_p\f$ and \f$q\f$ kept), identical to
-                    `keep="numeric_signs"`
+                    (or `None`, the default) keeps the physical directions of \f$I_p\f$ and \f$B_0\f$, so the
+                    file describes the solved state (with \f$I_p\f$ reversed if `ip_sign=-1`);
+                    `"numeric_signs"` keeps their numerical signs, which for an even COCOS describes the state
+                    mirrored in \f$\phi\f$. `cocos=2, keep="numeric_signs"` gives the file of this option in
+                    earlier versions (\f$\psi\f$, \f$P'\f$ and \f$FF'\f$ negated; \f$F\f$, \f$B_0\f$,
+                    \f$I_p\f$ and \f$q\f$ kept)
         '''
         fortran_cocos, convert_keep = _writer_plan(cocos, ip_sign, keep)
         cfilename = self._oft_env.path2c(filename)
@@ -4184,7 +4186,7 @@ class TokaMaker_equilibrium():
         if error_string.value != b'':
             raise Exception(error_string.value)
         if convert_keep is not None:
-            _rewrite_native_geqdsk(filename,cocos,ip_sign,convert_keep)
+            _rewrite_native_geqdsk(filename,int(cocos),ip_sign,convert_keep)
 
     def save_ifile(self,filename,npsi=129,ntheta=257,lcfs_pad=0.01,lcfs_pressure=0.0,pack_lcfs=True,single_precision=False,profile_derivs=False,psi_bounds=False,axis_pack=0.0):
         r'''! Save current equilibrium to iFile format

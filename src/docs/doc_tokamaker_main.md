@@ -78,8 +78,11 @@ requires \f$ I_p > 0 \f$. All COCOS rules for g-files are in the \ref OpenFUSION
  * Writing: \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.save_eqdsk "save_eqdsk()" writes COCOS 7 by default, unchanged from
    earlier versions. `cocos=k` (1-8 or 11-18) converts the native file to COCOS k in Python, and `ip_sign=-1` writes the mirror
    state with the plasma current reversed. `keep="lab"` keeps the physical directions of \f$ I_p \f$ and \f$ B_0 \f$ when
-   \f$ \phi \f$ changes direction; `keep="numeric_signs"` keeps their numerical signs. With the default `keep`, `cocos=2` gives the
-   same file as before (\f$ \psi \f$, \f$ P' \f$ and \f$ FF' \f$ negated; \f$ F \f$, \f$ B_0 \f$, \f$ I_p \f$ and \f$ q \f$ kept).
+   \f$ \phi \f$ changes direction (the default), so the file describes the solved state; `keep="numeric_signs"` keeps their
+   numerical signs, which for an even COCOS describes the state mirrored in \f$ \phi \f$. `cocos=2, keep="numeric_signs"` gives the
+   file that `cocos=2` gave in earlier versions (\f$ \psi \f$, \f$ P' \f$ and \f$ FF' \f$ negated; \f$ F \f$, \f$ B_0 \f$, \f$ I_p \f$
+   and \f$ q \f$ kept); with the default `keep`, `cocos=2` now gives the same state in COCOS 2 (\f$ F \f$, \f$ B_0 \f$ and
+   \f$ I_p \f$ negated; \f$ \psi \f$, \f$ P' \f$, \f$ FF' \f$ and \f$ q \f$ kept).
  * Reading: \ref OpenFUSIONToolkit.TokaMaker.eqdsk.read_geqdsk "read_geqdsk()" takes the file's COCOS index (default 1), or
    `cocos="identify"` with `odd_phi` and `psi_per_radian`, which cannot be read from a file. A stated index that the file's signs
    contradict is used as given, with a warning.

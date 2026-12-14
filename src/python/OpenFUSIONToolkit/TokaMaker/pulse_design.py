@@ -2673,8 +2673,9 @@ class TokaMaker_TORAX:
             path = os.path.join(self._out_dir, f'{lp:03d}.{i:03d}.eqdsk')
             try:
                 with self._quiet_tm():
+                    # keep='numeric_signs': the cocos=2 file read back by this module (psi, P', FF' negated)
                     equil.save_eqdsk(path, lcfs_pad=1 - self._last_surface_factor,
-                                     run_info='TokaMaker EQDSK', cocos=self._cocos,
+                                     run_info='TokaMaker EQDSK', cocos=self._cocos, keep='numeric_signs',
                                      nr=EQDSK_SAVE_NR_NZ, nz=EQDSK_SAVE_NR_NZ,
                                      truncate_eq=self._truncate_eq)
             except Exception as exc:
@@ -5248,6 +5249,7 @@ class TokaMaker_TORAX:
                     lcfs_pad=1.0 - self._last_surface_factor,
                     run_info='TokaMaker EQDSK (TokaMaker_TORAX final timepoint)',
                     cocos=self._cocos,
+                    keep='numeric_signs',
                     nr=EQDSK_SAVE_NR_NZ,
                     nz=EQDSK_SAVE_NR_NZ,
                     truncate_eq=self._truncate_eq,
