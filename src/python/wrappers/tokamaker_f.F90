@@ -1296,6 +1296,7 @@ minv%A=>tMaker_equil_obj%device%mop
 minv%its=-2
 CALL create_diag_pre(minv%pre) ! Setup Preconditioner
 CALL tMaker_equil_obj%device%dels_full%apply(u,v)
+CALL tMaker_equil_obj%device%axis_bterm(u,v) ! Add axis boundary term dropped by the "none" BC operator
 CALL u%set(0.d0)
 CALL minv%apply(u,v)
 CALL u%get_local(vals_tmp)

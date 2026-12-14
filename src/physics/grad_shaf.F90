@@ -300,6 +300,8 @@ CONTAINS
   PROCEDURE :: axis_constrain_mat => gs_axis_constrain_mat
   !> Zero slave entries of a \f$ \psi \f$-space vector
   PROCEDURE :: axis_zero_slaves => gs_axis_zero_slaves
+  !> Add the axis boundary term of \f$ \Delta^* \psi \f$ to a Galerkin vector from the "none" BC operator
+  PROCEDURE :: axis_bterm => gs_axis_bterm
   !> Fold slave entries of a Galerkin vector (vector object) into their masters
   PROCEDURE :: axis_fold_vec => gs_axis_fold_vec
   !> Fold slave entries of a Galerkin vector (array) into their masters
@@ -1391,6 +1393,79 @@ DO i=1,self%axis_ncons
 END DO
 CALL vec%release_local(vloc,OFT_ACCESS_READWRITE,sync=.FALSE.)
 end subroutine gs_axis_zero_slaves
+!------------------------------------------------------------------------------
+!> Add the axis boundary term of \f$ \Delta^* \psi \f$ to a Galerkin vector
+!!
+!! The "none" BC operator gives \f$ \int (1/R) \nabla \psi \cdot \nabla v dA = \int v \mu_0 J dA
+!! + \oint v (1/R) \partial \psi / \partial n dl \f$ and the boundary term is dropped by the weak form
+!! (and by the projection \f$ M^{-1} \Delta^* \psi \f$). On the axis \f$ n = -\hat{R} \f$ so the term is
+!! \f$ -\int v \psi_R / R dZ \f$, which for regular \f$ \psi \f$ has the finite limit
+!! \f$ -\int v \psi_{RR} dZ \f$. This routine adds \f$ +\int_{axis} v \psi_{RR} dZ \f$ to `v` so that a
+!! projection of the result is free of the axis artifact (spike in \f$ J_\phi \f$ at \f$ R=0 \f$).
+!!
+!! @note No-op for order 1 (Hessian of \f$ \psi \f$ is zero) or if the mesh does not touch the axis
+!------------------------------------------------------------------------------
+subroutine gs_axis_bterm(self,psi_vec,v)
+class(gs_factory), intent(inout) :: self !< G-S object
+class(oft_vector), target, intent(inout) :: psi_vec !< \f$ \psi \f$ (Galerkin FE vector)
+class(oft_vector), intent(inout) :: v !< Galerkin vector to modify (result of the "none" BC operator)
+integer(i4) :: ic,le,jc,m,la,lb,ia,ib,nce
+integer(i4), allocatable, dimension(:) :: cdofs
+real(r8) :: f(3),goptmp(3,3),vol,d2psi(6),rop,dl
+real(r8), allocatable, dimension(:) :: loc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vloc
+type(oft_quad_type) :: quad
+type(oft_lag_brinterp), target :: psi_eval
+type(oft_lag_bg2interp), target :: psi_g2eval
+class(oft_bmesh), pointer :: smesh
+IF(.NOT.ASSOCIATED(self%axis_cell))RETURN
+IF((self%fe_rep%order<2).OR.(.NOT.ANY(self%axis_cell==2)))RETURN
+smesh=>self%fe_rep%mesh
+nce=self%fe_rep%nce
+CALL set_quad_1d(quad,2*self%fe_rep%order+2)
+psi_eval%u=>psi_vec
+CALL psi_eval%setup(self%fe_rep)
+CALL psi_g2eval%shared_setup(psi_eval)
+ALLOCATE(cdofs(nce),loc(nce))
+NULLIFY(vloc)
+CALL v%borrow_local(vloc,OFT_ACCESS_READWRITE)
+DO ic=1,smesh%nc
+  IF(self%axis_cell(ic)/=2)CYCLE
+  !---Find axis edge
+  la=0
+  DO le=1,3
+    ia=smesh%cell_ed(1,le)
+    ib=smesh%cell_ed(2,le)
+    IF((smesh%r(1,smesh%lc(ia,ic))<gs_axis_tol).AND.(smesh%r(1,smesh%lc(ib,ic))<gs_axis_tol))THEN
+      la=ia
+      lb=ib
+      EXIT
+    END IF
+  END DO
+  IF(la==0)CYCLE
+  dl=ABS(smesh%r(2,smesh%lc(lb,ic))-smesh%r(2,smesh%lc(la,ic)))
+  CALL self%fe_rep%ncdofs(ic,cdofs)
+  loc=0.d0
+  DO m=1,quad%np
+    f=0.d0
+    f(la)=1.d0-quad%pts(1,m)
+    f(lb)=quad%pts(1,m)
+    CALL smesh%jacobian(ic,f,goptmp,vol)
+    CALL psi_g2eval%interp(ic,f,goptmp,d2psi)
+    DO jc=1,nce
+      CALL oft_blag_eval(self%fe_rep,ic,jc,f,rop)
+      loc(jc)=loc(jc)+rop*d2psi(1)*quad%wts(m)*dl
+    END DO
+  END DO
+  DO jc=1,nce
+    vloc(cdofs(jc))=vloc(cdofs(jc))+loc(jc)
+  END DO
+END DO
+CALL v%release_local(vloc,OFT_ACCESS_READWRITE,sync=.FALSE.)
+DEALLOCATE(cdofs,loc)
+CALL psi_g2eval%delete()
+CALL psi_eval%delete()
+end subroutine gs_axis_bterm
 !------------------------------------------------------------------------------
 !> Initialize Grad-Shafranov object by computing operators and allocating storage
 !------------------------------------------------------------------------------
