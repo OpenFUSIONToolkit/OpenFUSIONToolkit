@@ -38,7 +38,7 @@ from scipy import constants, integrate, interpolate
 # ---------------------------------------------------------------------------
 
 from .cocos import cocos_params as _cocos_params
-from .cocos import check_cocos, convert_geqdsk, identify_cocos
+from .cocos import check_cocos, convert_geqdsk, identify_cocos, reverse_bt, reverse_ip
 
 
 def _resolve_cocos(raw, cocos, odd_phi, psi_per_radian):
@@ -1012,25 +1012,16 @@ class GEQDSKEquilibrium:
     def flip_Bt_Ip(self, copy=False):
         r'''! Reverse the signs of \f$B_t\f$ and \f$I_p\f$ in the raw g-file data
 
-        Negates `BCENTR`, `FPOL`, `CURRENT`, `PSIRZ`, `SIMAG`, `SIBRY`, `PPRIME`,
-        and `FFPRIM` -- equivalent to flipping the direction of both the toroidal
-        field and the plasma current while keeping the COCOS index unchanged.
+        Equivalent to flipping the direction of both the toroidal field and the plasma current while keeping the
+        COCOS index unchanged: `cocos.reverse_bt(cocos.reverse_ip(...))`, which negates `BCENTR`, `FPOL`,
+        `CURRENT`, `PSIRZ`, `SIMAG`, `SIBRY` and the \f$\psi\f$ derivatives `PPRIME`, `FFPRIM` and (if present)
+        `PWPRIM`; `QPSI` keeps its sign.
 
         @param copy If `True`, return a new object; otherwise modify in place
         @result Modified `GEQDSKEquilibrium` object
         '''
         target = self._copy_for_mutation() if copy else self
-        g = target._raw
-
-        g["BCENTR"] *= -1
-        g["FPOL"] = g["FPOL"] * -1
-        g["CURRENT"] *= -1
-        g["SIMAG"] *= -1
-        g["SIBRY"] *= -1
-        g["PSIRZ"] = g["PSIRZ"] * -1
-        g["PPRIME"] = g["PPRIME"] * -1
-        g["FFPRIM"] = g["FFPRIM"] * -1
-
+        target._raw = reverse_bt(reverse_ip(target._raw))
         target._cache.clear()
         return target
 

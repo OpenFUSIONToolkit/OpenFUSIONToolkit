@@ -155,11 +155,15 @@ def _solovev_cocos1(s_ip, s_b0):
         'RBBBS': p['R0'] + rb * np.cos(theta), 'ZBBBS': rb * np.sin(theta),
         'RLIM': np.array([1.05, 2.35, 2.35, 1.05, 1.05]), 'ZLIM': np.array([-0.55, -0.55, 0.55, 0.55, -0.55]),
         'RHOVN': np.sqrt(np.linspace(0, 1, NW)),
+        # Rotation pressure (KVTOR > 0): PWPRIM is a psi derivative like PPRIME
+        'KVTOR': 1, 'RVTOR': p['R0'], 'NMASS': 0,
+        'PRESSW': 0.1 * pprime * (psi_1d - p['psib']),
+        'PWPRIM': s_ip * np.full(NW, 0.1 * pprime),
     }
     return g
 
 
-_CONVERTED = ('SIMAG', 'SIBRY', 'PSIRZ', 'PPRIME', 'FFPRIM', 'FPOL', 'BCENTR', 'CURRENT', 'QPSI')
+_CONVERTED = ('SIMAG', 'SIBRY', 'PSIRZ', 'PPRIME', 'FFPRIM', 'PWPRIM', 'FPOL', 'BCENTR', 'CURRENT', 'QPSI')
 
 
 def _assert_dicts_equal(a, b, label=''):
@@ -299,7 +303,7 @@ def test_cocos_roundtrip_and_composition(sign_class):
 def test_cocos_reverse_ip_bt():
     '''reverse_ip and reverse_bt of the (+Ip, +B0) analytic file equal the files written directly for the other
     sign classes, bit for bit, in every COCOS; each is its own inverse; GEQDSKEquilibrium.flip_Bt_Ip equals
-    reverse_ip followed by reverse_bt'''
+    reverse_ip followed by reverse_bt, the rotation-pressure derivative PWPRIM included'''
     from OpenFUSIONToolkit.TokaMaker.cocos import convert_geqdsk, reverse_ip, reverse_bt
     from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
     for c in _COCOS_VALID:
@@ -313,6 +317,12 @@ def test_cocos_reverse_ip_bt():
             warnings.simplefilter('error')
             eq = GEQDSKEquilibrium.from_raw(pp, cocos=c).flip_Bt_Ip()
         _assert_dicts_equal(eq._raw, mm, f'flip_Bt_Ip {c}')
+        assert np.array_equal(eq._raw['PWPRIM'], -pp['PWPRIM']) and np.any(pp['PWPRIM'] != 0.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            orig = GEQDSKEquilibrium.from_raw(pp, cocos=c)
+        _assert_dicts_equal(orig.flip_Bt_Ip(copy=True)._raw, mm, f'flip_Bt_Ip copy {c}')
+        _assert_dicts_equal(orig._raw, pp, f'flip_Bt_Ip copy leaves the original {c}')
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +596,8 @@ def test_cocos_native_text_large_nz(tmp_path):
     from OpenFUSIONToolkit.TokaMaker.cocos import _rewrite_native_geqdsk, _gfile_layout, convert_geqdsk
     from OpenFUSIONToolkit.TokaMaker.eqdsk import _read_geqdsk, write_geqdsk
     g = convert_geqdsk(_solovev_cocos1(1, 1), 1, 7)
+    for key in ('KVTOR', 'RVTOR', 'NMASS', 'PRESSW', 'PWPRIM'):
+        del g[key]  # the native writer writes no rotation block
     nh = 1000
     R = np.linspace(_SOL['RLEFT'], _SOL['RLEFT'] + _SOL['RDIM'], _SOL['NW'])
     Z = np.linspace(_SOL['ZMID'] - _SOL['ZDIM'] / 2, _SOL['ZMID'] + _SOL['ZDIM'] / 2, nh)
