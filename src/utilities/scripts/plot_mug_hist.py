@@ -24,7 +24,10 @@ def get_gr(time, kin_energy, mag_energy, hist_file):
         if line.find('E0 =') > 0:
             scal_fac = float(line.split('=')[1])
             print("  Scale factor = {0}".format(scal_fac))
-    if is_linear and (len(time) > 1):
+    if is_linear:
+        if len(time) < 2:
+            print("  Warning: Not enough data points for growth rate calculation, must be at least `--lin_nskip + 2`")
+            return None
         dt = time[1] - time[0]
         total_energy = mag_energy + kin_energy
         if scal_fac is None:
@@ -181,7 +184,7 @@ for (i, file) in enumerate(files):
             fit_window = options.growth_fit_window
             if fit_window > len(gr_data[1]):
                 print("  Warning: Not enough data points for growth rate fitting (fit window = {0}, data points = {1})".format(fit_window, len(gr_data[1])))
-                gr_plot.add_plot(numpy.r_[0.0, 0.0], numpy.r_[0.0, 0.0], xlabel='Time [ms]', ylabel='Fit growth rate [1/s]', subplot=2) # Dummy plot to keep colors consistent
+                gr_plot.add_plot(numpy.r_[[]], numpy.r_[[]], xlabel='Time [ms]', ylabel='Fit growth rate [1/s]', subplot=2) # Dummy plot to keep colors consistent
             else:
                 gr_fit = numpy.zeros(gr_data[1].shape)
                 gr_err = numpy.zeros(gr_data[1].shape)
