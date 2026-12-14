@@ -9,11 +9,15 @@
 # independent unknowns, mapped through the junction map P (eg. L = P^T L_x P). Mesh files are written to the test
 # folder and passed to the solver by name, relative to the folder mp_run() runs in.
 import os
+import re
+import sys
 import copy
+import warnings
+import subprocess
 import numpy as np
 import scipy.sparse
 import pytest
-from thincurr_testing import mp_run, test_dir
+from thincurr_testing import mp_run, test_dir, oft_testing
 from OpenFUSIONToolkit.ThinCurr.junctions import (split_junctions, junction_table, find_junction_holes,
                                                   current_loop_count, has_junctions)
 from OpenFUSIONToolkit.ThinCurr.meshing import write_ThinCurr_mesh, read_ThinCurr_mesh
@@ -108,7 +112,8 @@ def test_torus_sectors():
     '''Region boundaries without shared edges are not junctions'''
     r, lc, reg = torus()
     assert not has_junctions(lc)
-    out = find_junction_holes(r, lc, reg)
+    out = find_junction_holes(r, lc, reg, split_regions=True)
+    assert len(out['jedges']) == 3*8
     assert out['n_unknowns'] == out['n_loops']
 
 
@@ -152,19 +157,129 @@ def test_expanded_map(mesh):
     '''The junction map P composed with the corner map of the expanded mesh reproduces the corner map M of the
     junction unknowns'''
     r, lc, reg = MESHES[mesh]()
-    out = find_junction_holes(r, lc, reg)
+    out = find_junction_holes(r, lc, reg, split_regions=True)
     B = corner_map(out['lc'], out['pmap'], out['holes'], out['P'].shape[0])
     assert abs(B @ out['P'] - out['M']).max() < 1.0E-12
 
 
-def test_gmsh_physical_regions(tmp_path):
-    '''The GMSH reader returns geometric entities as regions by default, or physical groups on request'''
+def write_msh2(path, elements, physical_names=None, version='2.2 0 8'):
+    '''Write a GMSH (MSH2) unit square with 4 nodes and the given element lines'''
+    lines = ['$MeshFormat', version, '$EndMeshFormat']
+    if physical_names is not None:
+        lines += ['$PhysicalNames', str(len(physical_names))] + physical_names + ['$EndPhysicalNames']
+    lines += ['$Nodes', '4', '1 0 0 0', '2 1 0 0', '3 1 1 0', '4 0 1 0', '$EndNodes']
+    lines += ['$Elements', str(len(elements))] + elements + ['$EndElements', '']
+    path.write_text('\n'.join(lines))
+
+
+def test_gmsh_physical_regions(tmp_path, capsys):
+    '''The GMSH reader returns a single region by default (warning that physical groups will be used in the future),
+    or one region per physical group, numbered in order of physical tag and named from $PhysicalNames, on request'''
     msh = tmp_path / 'two.msh'
-    msh.write_text('\n'.join(['$MeshFormat', '2.2 0 8', '$EndMeshFormat', '$Nodes', '4', '1 0 0 0', '2 1 0 0',
-                              '3 1 1 0', '4 0 1 0', '$EndNodes', '$Elements', '2', '1 2 2 7 1 1 2 3',
-                              '2 2 3 9 2 0 1 3 4', '$EndElements', '']))
+    names = ['1 4 "EDGE"', '2 9 "UPPER SHEET"', '2 7 "LOWER"']
+    write_msh2(msh, ['1 1 2 4 1 1 2', '2 2 2 9 1 1 3 4', '3 2 2 7 1 1 2 3'], names)
+    out = read_mesh(str(msh))
+    assert list(out[3]) == [1, 1]
+    assert out[5] is None
+    assert 'future version' in capsys.readouterr().out
+    out = read_mesh(str(msh), physical_regions=False)
+    assert list(out[3]) == [1, 1]
+    assert 'future version' not in capsys.readouterr().out
+    out = read_mesh(str(msh), physical_regions=True)
+    assert list(out[3]) == [2, 1]
+    assert out[5] == ['LOWER', 'UPPER SHEET']
+    assert 'renumbered' in capsys.readouterr().out
+    # Contiguous tags without names
+    write_msh2(msh, ['1 2 2 2 1 1 3 4', '2 2 2 1 1 1 2 3'])
+    out = read_mesh(str(msh), physical_regions=True)
+    assert list(out[3]) == [2, 1]
+    assert out[5] is None
+    assert 'renumbered' not in capsys.readouterr().out
+    # Without physical groups (all cells tagged 0)
+    write_msh2(msh, ['1 2 2 0 1 1 3 4', '2 2 2 0 1 1 2 3'])
+    out = read_mesh(str(msh))
+    assert list(out[3]) == [1, 1]
+    assert 'future version' not in capsys.readouterr().out
+    assert list(read_mesh(str(msh), physical_regions=True)[3]) == [1, 1]
+    # Only some cells in a physical group
+    write_msh2(msh, ['1 2 2 9 1 1 3 4', '2 2 2 0 1 1 2 3'])
+    out = read_mesh(str(msh), physical_regions=True)
+    assert list(out[3]) == [1, 1]
+    assert 'do not belong to a physical group' in capsys.readouterr().out
+
+
+def test_gmsh_duplicate_cells(tmp_path, capsys):
+    '''Cells written once per physical group are kept once, and are an error with physical regions if the groups
+    differ'''
+    msh = tmp_path / 'dup.msh'
+    names = ['2 7 "A"', '2 9 "B"', '2 20 "ALL"']
+    write_msh2(msh, ['1 2 2 7 1 1 2 3', '2 2 2 20 1 1 2 3', '3 2 2 9 2 1 3 4', '4 2 2 20 2 3 4 1'], names)
+    out = read_mesh(str(msh))
+    assert out[2].shape[0] == 2
+    assert list(out[3]) == [1, 1]
+    assert 'duplicate' in capsys.readouterr().out
+    with pytest.raises(ValueError, match='more than one physical group'):
+        read_mesh(str(msh), physical_regions=True)
+    # Duplicates in the same physical group
+    write_msh2(msh, ['1 2 2 7 1 1 2 3', '2 2 2 7 1 2 3 1', '3 2 2 9 2 1 3 4'], names)
+    out = read_mesh(str(msh), physical_regions=True)
+    assert out[2].shape[0] == 2
+    assert list(out[3]) == [1, 2]
+    assert out[5] == ['A', 'B']
+
+
+def test_gmsh_msh3(tmp_path):
+    '''Physical groups of MSH3 files are read from the geometric entities'''
+    def write_msh3(path, surf_phys):
+        lines = ['$MeshFormat', '3 0 8', '$EndMeshFormat',
+                 '$PhysicalNames', '3', '2 5 "LEFT"', '2 8 "RIGHT"', '2 20 "ALL"', '$EndPhysicalNames',
+                 '$Entities', '4 4 2 0', '1 0', '2 0', '3 0', '4 0', '1 2 1 2 0', '2 2 2 3 0', '3 2 3 4 0', '4 2 4 1 0',
+                 '1 3 1 2 -5 ' + surf_phys[0], '2 3 5 3 4 ' + surf_phys[1], '$EndEntities',
+                 '$Nodes', '4', '1 0 0 0 0', '2 1 0 0 0', '3 1 1 0 0', '4 0 1 0 0', '$EndNodes',
+                 '$Elements', '3', '1 1 2 2 2 3', '2 2 1 3 1 2 3', '3 2 2 3 1 3 4', '$EndElements', '']
+        path.write_text('\n'.join(lines))
+    msh = tmp_path / 'v3.msh'
+    write_msh3(msh, ('1 5', '1 8'))
+    out = read_mesh(str(msh), physical_regions=True)
+    assert out[0] == 'TRI_P1'
+    assert list(out[3]) == [1, 2]
+    assert out[5] == ['LEFT', 'RIGHT']
+    write_msh3(msh, ('2 5 20', '2 8 20'))
     assert list(read_mesh(str(msh))[3]) == [1, 1]
-    assert list(read_mesh(str(msh), physical_regions=True)[3]) == [7, 9]
+    with pytest.raises(ValueError, match='more than one physical group'):
+        read_mesh(str(msh), physical_regions=True)
+    # MSH4 is not supported
+    write_msh2(msh, ['1 2 2 0 1 1 2 3'], version='4.1 0 8')
+    with pytest.raises(ValueError, match='Unsupported GMSH format'):
+        read_mesh(str(msh))
+
+
+def test_gmsh_invalid_physical_names(tmp_path):
+    '''A $PhysicalNames entry without a name is an error'''
+    msh = tmp_path / 'bad.msh'
+    write_msh2(msh, ['1 2 2 9 1 1 2 3'], ['2 9'])
+    with pytest.raises(ValueError, match='Invalid \\$PhysicalNames entry'):
+        read_mesh(str(msh))
+
+
+def test_gmsh_convert_cli(tmp_path, monkeypatch):
+    '''The command line converter writes region numbers and names to the native mesh file'''
+    import sys
+    from OpenFUSIONToolkit._gmsh_cli import script_entry
+    from OpenFUSIONToolkit.meshing import read_native_mesh
+    msh = tmp_path / 'two.msh'
+    write_msh2(msh, ['1 2 2 9 1 1 3 4', '2 2 2 7 1 1 2 3'], ['2 9 "UPPER"', '2 7 "LOWER"'])
+    for flag, reg, reg_names in (('--physical_regions', [2, 1], ['LOWER', 'UPPER']), ('--single_region', [1, 1], None),
+                                 (None, [1, 1], None)):
+        out_file = tmp_path / 'two.h5'
+        argv = ['OFT_convert_gmsh', '--in_file={0}'.format(msh), '--out_file={0}'.format(out_file)]
+        if flag is not None:
+            argv.append(flag)
+        monkeypatch.setattr(sys, 'argv', argv)
+        script_entry()
+        mesh = read_native_mesh(str(out_file))
+        assert list(mesh['reg']) == reg
+        assert mesh.get('reg_names') == reg_names
 
 
 def test_insulate_file(tmp_path):
@@ -189,11 +304,11 @@ def test_insulate_file(tmp_path):
         compute_homology(str(tmp_path / 'ring-gap.h5'), verify_only=True)
 
 
-def write_pair(r, lc, reg, prefix, insulated=(), vcoil=False):
+def write_pair(r, lc, reg, prefix, insulated=(), vcoil=False, split_regions=True):
     """Junction mesh file with its map P and the same mesh with P = identity (expanded reference), with an I-coil
-    (and a V-coil if `vcoil`)."""
+    (and a V-coil if `vcoil`). The mesh is split at region interfaces too unless `split_regions` is False."""
     from OpenFUSIONToolkit.ThinCurr.coils import ThinCurr_Icoil, ThinCurr_Vcoil
-    out = find_junction_holes(r, lc, reg, insulated=insulated)
+    out = find_junction_holes(r, lc, reg, insulated=insulated, split_regions=split_regions)
     ident = copy.copy(out)
     ident['P'] = scipy.sparse.identity(out['P'].shape[0], format='csr')
     coil = ThinCurr_Icoil('IC')
@@ -522,6 +637,119 @@ def test_hodlr_coarse():
     assert np.allclose(out, ref, rtol=0.0, atol=1.E-5*np.max(np.abs(ref)))
 
 
+def nested_tori(ribs=True, nphi=24, ntheta=12):
+    '''Two concentric tori (major radius 1, minor radii 0.5 and 0.55, regions 1 and 2), joined by toroidal ribs at
+    poloidal angles 0, 90, 180 and 270 degrees (regions 3-6) if `ribs`: eight closed junction lines'''
+    def toroidal(a, theta):
+        '''Points at minor radius `a` and poloidal angle `theta`, toroidal angle 2 pi u'''
+        def mapping(u, v):
+            R = 1.0 + a(v)*np.cos(theta(v))
+            return np.c_[R*np.cos(2*np.pi*u), R*np.sin(2*np.pi*u), a(v)*np.sin(theta(v))]
+        return mapping
+    sheets = [sheet(nphi, ntheta, toroidal(lambda v, a=a: a, lambda v: 2*np.pi*v), region)
+              for region, a in ((1, 0.5), (2, 0.55))]
+    if ribs:
+        for k in range(4):
+            sheets.append(sheet(nphi, 2, toroidal(lambda v: 0.5 + 0.05*v, lambda v, k=k: 0.5*np.pi*k + 0*v), 3 + k))
+    return merge(*sheets)
+
+
+# Runs a time-domain simulation and a frequency response with dense L (direct) and HODLR L (iterative) in a fresh
+# Python process, so that Fortran output is unbuffered (GFORTRAN_UNBUFFERED_ALL) and the CG iteration counts printed
+# for each time step can be read. Arguments: mesh file, pre_single (0/1), output file, pre_coarse (0/1).
+JUNCTION_HODLR_DRIVER = '''
+import sys
+import numpy as np
+import h5py
+from OpenFUSIONToolkit import OFT_env
+from OpenFUSIONToolkit.ThinCurr import ThinCurr
+mesh_file, pre_single, out_file, pre_coarse = sys.argv[1], sys.argv[2] == '1', sys.argv[3], sys.argv[4] == '1'
+myOFT = OFT_env(nthreads=-1)
+out = {}
+for use_hodlr in (False, True):
+    tw = ThinCurr(myOFT)
+    tw.setup_model(mesh_file=mesh_file)
+    basepath = 'hodlr_{0}/'.format(use_hodlr)
+    tw.setup_io(basepath=basepath)
+    if use_hodlr:
+        tw.set_hodlr_options(target_size=100, pre_single=pre_single, pre_coarse=pre_coarse)
+    Mc = tw.compute_Mcoil()
+    tw.compute_Lmat(use_hodlr=use_hodlr)
+    tw.compute_Rmat()
+    if use_hodlr:
+        print('HODLR_TD_START', flush=True)
+    tw.run_td(2.E-4, 8, direct=(not use_hodlr), coil_currs=np.array([[0.0, 1.E6], [4.E-3, 0.0], [1.0, 0.0]]),
+              status_freq=1, plot_freq=8, lin_tol=1.E-10, lin_rtol=1.E-7)
+    if use_hodlr:
+        print('HODLR_TD_END', flush=True)
+    with h5py.File(basepath + 'pThinCurr_0008.rst', 'r') as fid:
+        out['U_{0}'.format(use_hodlr)] = np.array(fid['U'])
+    fdriver = np.zeros((2, tw.nelems))
+    fdriver[0, :] = Mc[0, :]
+    out['fr_{0}'.format(use_hodlr)] = tw.compute_freq_response(fdriver=fdriver, freq=1.E3, direct=(not use_hodlr))
+np.savez(out_file, **out)
+# Write coverage data in coverage builds (no-op otherwise)
+from OpenFUSIONToolkit._interface import oftpy_dump_cov
+oftpy_dump_cov()
+'''
+
+
+def run_junction_hodlr(tmp_path, ribs, pre_single=False, pre_coarse=False):
+    '''Nested tori with or without ribs: CG iterations of each HODLR time step, and the HODLR and direct results'''
+    from OpenFUSIONToolkit.ThinCurr.coils import ThinCurr_Icoil
+    tag = 'nested_{0}_{1}_{2}'.format('ribs' if ribs else 'noribs', int(pre_single), int(pre_coarse))
+    r, lc, reg = nested_tori(ribs)
+    coil = ThinCurr_Icoil('IC')
+    coil.add_circular_subcoil([1.1, 0.0])
+    write_ThinCurr_mesh(str(tmp_path / (tag + '.h5')), r, lc, reg, eta_surf=1.257E-5*np.ones(reg.max()),
+                        coil_sets=[coil])
+    compute_homology(str(tmp_path / (tag + '.h5')))
+    (tmp_path / 'driver.py').write_text(JUNCTION_HODLR_DRIVER)
+    import OpenFUSIONToolkit
+    # The package location (set up by the test harness through sys.path, not the environment)
+    pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(OpenFUSIONToolkit.__file__)))
+    python_path = os.pathsep.join([pkg_dir] + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p])
+    env = dict(os.environ, GFORTRAN_UNBUFFERED_ALL='1', PYTHONPATH=python_path)
+    timeout = 240*(4 if oft_testing.env_flag('OFT_DEBUG_TEST') else 1)
+    # Relative file names: OFT rejects long paths
+    proc = subprocess.run([sys.executable, 'driver.py', tag + '-homology.h5', str(int(pre_single)), tag + '.npz',
+                           str(int(pre_coarse))],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=timeout)
+    print(proc.stdout[-5000:], proc.stderr[-5000:])
+    assert proc.returncode == 0
+    td_out = proc.stdout.split('HODLR_TD_START')[1].split('HODLR_TD_END')[0]
+    its = [int(m) for m in re.findall(r'^\s*\d+\s+\S+E[-+]\d+\s+\S+E[-+]\d+\s+(\d+)\s+\S+\s*$', td_out, re.MULTILINE)]
+    assert len(its) == 8
+    return its, np.load(tmp_path / (tag + '.npz'))
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize('pre_single', (False, True))
+def test_hodlr_junction_preconditioner(tmp_path, pre_single):
+    '''HODLR time-domain and frequency-response runs on nested tori joined by ribs (closed junction lines) match the
+    dense direct solution, and the block preconditioner (the inverse of the projected blocks, (P^T B P)^-1) converges
+    in a number of CG iterations comparable to the same tori without ribs (applying P^T B^-1 P took over 10x more)'''
+    its_ref, _ = run_junction_hodlr(tmp_path, False, pre_single)
+    its, out = run_junction_hodlr(tmp_path, True, pre_single)
+    print('CG iterations: ribs {0}, no ribs {1}'.format(its, its_ref))
+    assert max(its) <= 2*max(its_ref)
+    # HODLR approximation of L (hole columns in particular) limits agreement on this ill-conditioned system
+    for key in ('U', 'fr'):
+        assert rel_err(out[key + '_True'], out[key + '_False']) < 1.E-2
+
+
+@pytest.mark.coverage
+def test_hodlr_junction_coarse(tmp_path):
+    '''On nested tori joined by ribs, the two-level preconditioner (smoothed coarse space, balancing correction) needs
+    far fewer CG iterations than block-Jacobi alone, and matches the dense direct solution'''
+    its_ref, _ = run_junction_hodlr(tmp_path, True)
+    its, out = run_junction_hodlr(tmp_path, True, pre_coarse=True)
+    print('CG iterations: two-level {0}, block-Jacobi {1}'.format(its, its_ref))
+    assert sum(its) <= 0.4*sum(its_ref)
+    for key in ('U', 'fr'):
+        assert rel_err(out[key + '_True'], out[key + '_False']) < 1.E-2
+
+
 def test_jumpers(tmp_path):
     '''Jumpers on a junction mesh survive the homology tool, and the currents through two jumpers that together
     cut the T-plate are equal and opposite in a time-dependent run'''
@@ -576,8 +804,8 @@ def test_torus_insulation(insulated):
     '''Insulating whole sectors or individual sector-to-sector boundaries of the sectored torus keeps the current
     unknowns equal to the independent loops'''
     r, lc, reg = torus()
-    out = find_junction_holes(r, lc, reg, insulated=insulated)
-    assert out['n_unknowns'] == out['n_loops'] == current_loop_count(lc, reg, insulated=insulated)
+    out = find_junction_holes(r, lc, reg, insulated=insulated, split_regions=True)
+    assert out['n_unknowns'] == out['n_loops'] == current_loop_count(lc, reg, insulated=insulated, split_regions=True)
 
 
 def test_split_regions_file(tmp_path):
@@ -587,8 +815,10 @@ def test_split_regions_file(tmp_path):
     write_ThinCurr_mesh(in_file, r, lc, reg)
     compute_homology(in_file, split_regions=True)
     junc = read_ThinCurr_mesh(str(tmp_path / 'torus-homology.h5'))['thincurr']['junctions']
-    assert junc['P'].shape[1] == current_loop_count(lc, reg)
+    assert junc['P'].shape[1] == current_loop_count(lc, reg, split_regions=True)
     assert len(junc['kje']) - 1 == 3*8
+    assert junc['split_regions']
+    compute_homology(str(tmp_path / 'torus-homology.h5'), verify_only=True)
 
 
 def test_runtime_pair_insulation():
@@ -638,6 +868,171 @@ def test_torus_with_rib():
     assert has_junctions(lc, reg)
     out = find_junction_holes(r, lc, reg)
     assert out['n_unknowns'] == out['n_loops']
+
+
+def torus_with_rib():
+    '''Torus in three sectors (regions 1-3) with a rib (region 4) standing on it away from the sector interfaces'''
+    rib = sheet(2, 8, lambda u, v: np.c_[(1.0 + (0.3 + 0.15*u)*np.cos(2*np.pi*v))*np.cos(np.pi/3),
+                                         (1.0 + (0.3 + 0.15*u)*np.cos(2*np.pi*v))*np.sin(np.pi/3),
+                                         (0.3 + 0.15*u)*np.sin(2*np.pi*v)], 4)
+    return merge(*[torus_sector_sheet(k) for k in range(3)], rib)
+
+
+def test_split_regions_with_junctions():
+    '''A mesh with junctions is only split at its junction edges unless region interfaces are also requested'''
+    r, lc, reg = torus_with_rib()
+    assert has_junctions(lc, reg)
+    out = find_junction_holes(r, lc, reg)
+    assert not out['split_regions']
+    assert len(out['jedges']) == 8 and all(len(cells) == 3 for cells in out['jedges'].values())
+    assert out['n_unknowns'] == out['n_loops'] == current_loop_count(lc, reg)
+    full = find_junction_holes(r, lc, reg, split_regions=True)
+    assert full['split_regions']
+    assert len(full['jedges']) == 8 + 3*8
+    assert full['n_unknowns'] == full['n_loops'] == out['n_loops']
+    # Sectors can only be insulated from each other if the mesh is split at their interfaces
+    with pytest.raises(ValueError, match='split_regions'):
+        find_junction_holes(r, lc, reg, insulated=[(1, 2)])
+    gap = find_junction_holes(r, lc, reg, insulated=[(1, 2)], split_regions=True)
+    assert gap['n_unknowns'] == gap['n_loops'] == current_loop_count(lc, reg, insulated=[(1, 2)], split_regions=True)
+    assert gap['n_unknowns'] < full['n_unknowns']
+    # Insulation that cannot take effect is rejected even when the mesh is split at region interfaces: sector 2 and
+    # the rib (on sector 1) never meet
+    with pytest.raises(ValueError, match='already split') as err:
+        find_junction_holes(r, lc, reg, insulated=[(2, 4)], split_regions=True)
+    assert '--split_regions' not in str(err.value)
+    # Without the split, regions that never meet (or do not exist) get no "--split_regions" hint either
+    for insulated, msg in (([(2, 4)], 'do not meet along an edge'), ([9], 'region 9 is not in the mesh'),
+                           ([(1, 9)], 'region 9 is not in the mesh')):
+        with pytest.raises(ValueError, match=msg) as err:
+            find_junction_holes(r, lc, reg, insulated=insulated)
+        assert '--split_regions' not in str(err.value)
+
+
+@pytest.mark.parametrize("insulated", ([1], [1, 4]))
+def test_partial_insulation_warns(insulated):
+    '''Without "split_regions", insulation that also leaves a region joined across unsplit two-cell edges warns'''
+    r, lc, reg = torus_with_rib()
+    with pytest.warns(UserWarning, match='only partial.*--split_regions'):
+        part = find_junction_holes(r, lc, reg, insulated=insulated)
+    assert part['n_unknowns'] == part['n_loops'] == current_loop_count(lc, reg, insulated=insulated)
+    # Insulation at the junction alone does not warn, and splitting at region interfaces insulates fully
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        find_junction_holes(r, lc, reg, insulated=[(1, 4)])
+        full = find_junction_holes(r, lc, reg, insulated=insulated, split_regions=True)
+    assert full['n_unknowns'] < part['n_unknowns']
+
+
+@pytest.mark.parametrize("split_regions", (False, True))
+def test_split_regions_with_junctions_file(tmp_path, split_regions):
+    '''The hole tool honours "split_regions" for meshes with junctions, and the file records it for verification
+    and insulation'''
+    from OpenFUSIONToolkit.ThinCurr.junctions import insulate_junction_file
+    r, lc, reg = torus_with_rib()
+    in_file = str(tmp_path / 'rib.h5')
+    out_file = str(tmp_path / 'rib-homology.h5')
+    write_ThinCurr_mesh(in_file, r, lc, reg)
+    compute_homology(in_file, split_regions=split_regions)
+    junc = read_ThinCurr_mesh(out_file)['thincurr']['junctions']
+    assert junc['split_regions'] == split_regions
+    assert len(junc['kje']) - 1 == (8 + 3*8 if split_regions else 8)
+    compute_homology(out_file, verify_only=True)
+    insulated = [(1, 2)]
+    if not split_regions:
+        # The sectors only meet on two-cell edges, which are not split, so they cannot be insulated
+        with pytest.raises(ValueError, match='split_regions'):
+            insulate_junction_file(out_file, insulated, str(tmp_path / 'rib-gap.h5'))
+        return
+    out = insulate_junction_file(out_file, insulated, str(tmp_path / 'rib-gap.h5'))
+    assert out['split_regions']
+    assert out['n_unknowns'] == current_loop_count(lc, reg, insulated=insulated, split_regions=True)
+    compute_homology(str(tmp_path / 'rib-gap.h5'), verify_only=True)
+
+
+def test_split_regions_verify_note(tmp_path, capsys):
+    '''Verifying a mesh that is already split notes that a "split_regions" request does not match the file'''
+    r, lc, reg = torus_with_rib()
+    in_file = str(tmp_path / 'rib.h5')
+    write_ThinCurr_mesh(in_file, r, lc, reg)
+    compute_homology(in_file)
+    capsys.readouterr()
+    compute_homology(str(tmp_path / 'rib-homology.h5'), verify_only=True, split_regions=True)
+    assert 'not split at region interfaces' in capsys.readouterr().out
+
+
+def test_mesh_tool_rejects_split(tmp_path):
+    '''The mesh tool rejects meshes that are already split at junctions, alone or combined with an unsplit mesh'''
+    from OpenFUSIONToolkit.ThinCurr._mesh_cli import ThinCurrMesh, combine_meshes
+    r, lc, reg = tplate()
+    in_file = str(tmp_path / 'tplate.h5')
+    write_ThinCurr_mesh(in_file, r, lc, reg)
+    compute_homology(in_file)
+    split_file = str(tmp_path / 'tplate-homology.h5')
+    with pytest.raises(ValueError, match='split at junctions'):
+        ThinCurrMesh.load(split_file)
+    with pytest.raises(ValueError, match='split at junctions'):
+        combine_meshes([in_file, split_file])
+
+
+def fin_plate():
+    '''Plate (region 1) with a fin (region 2) standing on a single interior edge: both ends of the junction edge lie
+    on the fin's only boundary'''
+    plate = sheet(4, 4, lambda u, v: np.c_[u, v, 0*u], 1)
+    fin = sheet(2, 1, lambda u, v: np.c_[0.5 + 0*u, 0.5 + 0.25*v, 0.3*u], 2)
+    return merge(plate, fin)
+
+
+def test_boundary_coefficients_summed():
+    '''Junction constraint coefficients of split vertices on the same sheet boundary are summed (here to zero), so the
+    fin's boundary is a reference and not a spurious constrained hole element with an empty row in P'''
+    out = find_junction_holes(*fin_plate())
+    assert out['n_unknowns'] == out['n_loops']
+    assert len(out['holes']) == 0
+    assert len(out['info']['references']) == 2
+    assert np.all(np.diff(out['P'].tocsr().indptr) > 0)
+
+
+def strip(n, twist):
+    '''Closed strip of 2n cells, a cylinder or (with `twist`) a Mobius strip'''
+    th = 2.0*np.pi*np.arange(n)/n
+    r = np.vstack([np.c_[(1.0 + w*np.cos(th/2))*np.cos(th), (1.0 + w*np.cos(th/2))*np.sin(th), w*np.sin(th/2)]
+                   if twist else np.c_[np.cos(th), np.sin(th), w + 0*th] for w in (-0.2, 0.2)])
+    def vert(i, j):
+        if j == n:
+            j, i = 0, (1 - i if twist else i)
+        return i*n + j
+    lc = [[vert(0, j), vert(1, j), vert(1, j + 1)] for j in range(n)] + [[vert(0, j), vert(1, j + 1), vert(0, j + 1)] for j in range(n)]
+    return r, np.array(lc, dtype=np.int32)
+
+
+def test_orient_nonorientable():
+    '''Cell orientation is consistent on an orientable sheet, and a non-orientable sheet is rejected'''
+    from OpenFUSIONToolkit.ThinCurr.junctions import orient_cells, _edge_table
+    _, lc = strip(12, False)
+    lco = orient_cells(lc)
+    tab = _edge_table(lco)
+    two = np.flatnonzero(tab['count'] == 2)
+    flat = lco.ravel()
+    # Consistently oriented neighbours traverse their shared edge in opposite directions
+    assert np.all(flat[tab['corners'][tab['ptr'][two]]] != flat[tab['corners'][tab['ptr'][two] + 1]])
+    _, lc = strip(12, True)
+    with pytest.raises(ValueError, match='not orientable'):
+        orient_cells(lc)
+
+
+def test_legacy_rejected(tmp_path):
+    '''The legacy hole method does not support junctions: it is an error, not a fallback to the junction split'''
+    r, lc, reg = torus_with_rib()
+    in_file = str(tmp_path / 'rib.h5')
+    write_ThinCurr_mesh(in_file, r, lc, reg)
+    with pytest.raises(ValueError, match='legacy'):
+        compute_homology(in_file, use_legacy=True)
+    r, lc, reg = torus()
+    in_file = str(tmp_path / 'torus.h5')
+    write_ThinCurr_mesh(in_file, r, lc, reg)
+    with pytest.raises(ValueError, match='legacy'):
+        compute_homology(in_file, use_legacy=True, split_regions=True)
 
 
 def periodic_torus_file(path, nfp=3, nphi=7, ntheta=12):
