@@ -49,7 +49,7 @@ def io_setup(test_id, parallel = False):
 
 # Test runner for base test case
 @pytest.mark.coverage
-@pytest.mark.parametrize("test_id", (1,2,3,4,5))
+@pytest.mark.parametrize("test_id", (1,2,3,4,5,6,7))
 @pytest.mark.parametrize("parallel", (False,True))
 def test_base(test_id,parallel):
     assert io_setup(test_id,parallel)

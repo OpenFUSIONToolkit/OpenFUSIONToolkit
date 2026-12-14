@@ -17,7 +17,8 @@ USE, INTRINSIC :: iso_c_binding, only: c_loc
 USE oft_base
 USE oft_sort, ONLY: sort_array, search_array
 USE oft_io, ONLY: xdmf_plot_file, hdf5_field_exist, hdf5_rst, hdf5_write, hdf5_read, &
-  hdf5_rst_destroy, hdf5_create_file, hdf5_field_get_sizes, hdf5_create_group
+  hdf5_rst_destroy, hdf5_create_file, hdf5_field_get_sizes, hdf5_create_group, hdf5_file, &
+  hdf5_open_file, hdf5_close_file, oft_file_exist
 USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_bmesh
 USE oft_mesh_local, ONLY: bmesh_local_init
@@ -3775,30 +3776,34 @@ END SUBROUTINE add_col
 !> Load the operators from the cache file if its key matches the model
 FUNCTION load_from_file() RESULT(exists)
 INTEGER(4) :: hash_tmp(4),file_counts(4),jhash(1)
-LOGICAL :: exists
+LOGICAL :: exists,opened
+TYPE(hdf5_file) :: fh
 IF(TRIM(save_file)/='none')THEN
   INQUIRE(FILE=TRIM(save_file),EXIST=exists)
   IF(exists)THEN
     CALL cache_key(hash_tmp)
     WRITE(*,'(3A)')oft_indent,'Loading B-field operator from file: ',TRIM(save_file)
-    CALL hdf5_read(file_counts,TRIM(save_file),'MODEL_hash',success=exists)
+    CALL hdf5_open_file(fh,TRIM(save_file),readonly=.TRUE.,success=opened)
+    exists=opened
+    IF(exists)CALL hdf5_read(file_counts,TRIM(save_file),'MODEL_hash',success=exists,handle=fh)
     IF(exists)exists=ALL(file_counts==hash_tmp)
     IF(exists.AND.ASSOCIATED(self%junc))THEN
-      CALL hdf5_read(jhash,TRIM(save_file),'JUNCTION_hash',success=exists)
+      CALL hdf5_read(jhash,TRIM(save_file),'JUNCTION_hash',success=exists,handle=fh)
       IF(exists)exists=(jhash(1)==tw_junction_hash(self))
     END IF
     IF(exists)THEN
       ALLOCATE(self%Bel(self%mesh%np,self%nelems,3))
-      CALL hdf5_read(self%Bel(:,:,1),TRIM(save_file),'Bel_X',success=exists)
-      IF(exists)CALL hdf5_read(self%Bel(:,:,2),TRIM(save_file),'Bel_Y',success=exists)
-      IF(exists)CALL hdf5_read(self%Bel(:,:,3),TRIM(save_file),'Bel_Z',success=exists)
+      CALL hdf5_read(self%Bel(:,:,1),TRIM(save_file),'Bel_X',success=exists,handle=fh)
+      IF(exists)CALL hdf5_read(self%Bel(:,:,2),TRIM(save_file),'Bel_Y',success=exists,handle=fh)
+      IF(exists)CALL hdf5_read(self%Bel(:,:,3),TRIM(save_file),'Bel_Z',success=exists,handle=fh)
       IF(exists)THEN
         ALLOCATE(self%Bdr(self%mesh%np,self%n_icoils,3))
-        CALL hdf5_read(self%Bdr(:,:,1),TRIM(save_file),'Bdr_X',success=exists)
-        IF(exists)CALL hdf5_read(self%Bdr(:,:,2),TRIM(save_file),'Bdr_Y',success=exists)
-        IF(exists)CALL hdf5_read(self%Bdr(:,:,3),TRIM(save_file),'Bdr_Z',success=exists)
+        CALL hdf5_read(self%Bdr(:,:,1),TRIM(save_file),'Bdr_X',success=exists,handle=fh)
+        IF(exists)CALL hdf5_read(self%Bdr(:,:,2),TRIM(save_file),'Bdr_Y',success=exists,handle=fh)
+        IF(exists)CALL hdf5_read(self%Bdr(:,:,3),TRIM(save_file),'Bdr_Z',success=exists,handle=fh)
       END IF
     END IF
+    IF(opened)CALL hdf5_close_file(fh)
     IF(exists)RETURN
     IF(ASSOCIATED(self%Bel))DEALLOCATE(self%Bel)
     IF(ASSOCIATED(self%Bdr))DEALLOCATE(self%Bdr)
@@ -3811,18 +3816,20 @@ END FUNCTION load_from_file
 !> Save the operators to the cache file
 SUBROUTINE save_to_file()
 INTEGER(4) :: hash_tmp(4)
+TYPE(hdf5_file) :: fh
 IF(TRIM(save_file)/='none')THEN
   CALL cache_key(hash_tmp)
   WRITE(*,'(2A)')oft_indent,'Saving B-field operator to file: ',TRIM(save_file)
-  CALL hdf5_create_file(TRIM(save_file))
-  CALL hdf5_write(hash_tmp,TRIM(save_file),'MODEL_hash')
-  IF(ASSOCIATED(self%junc))CALL hdf5_write([tw_junction_hash(self)],TRIM(save_file),'JUNCTION_hash')
-  CALL hdf5_write(self%Bel(:,:,1),TRIM(save_file),'Bel_X')
-  CALL hdf5_write(self%Bel(:,:,2),TRIM(save_file),'Bel_Y')
-  CALL hdf5_write(self%Bel(:,:,3),TRIM(save_file),'Bel_Z')
-  CALL hdf5_write(self%Bdr(:,:,1),TRIM(save_file),'Bdr_X')
-  CALL hdf5_write(self%Bdr(:,:,2),TRIM(save_file),'Bdr_Y')
-  CALL hdf5_write(self%Bdr(:,:,3),TRIM(save_file),'Bdr_Z')
+  CALL hdf5_open_file(fh,TRIM(save_file),create=.TRUE.)
+  CALL hdf5_write(hash_tmp,TRIM(save_file),'MODEL_hash',handle=fh)
+  IF(ASSOCIATED(self%junc))CALL hdf5_write([tw_junction_hash(self)],TRIM(save_file),'JUNCTION_hash',handle=fh)
+  CALL hdf5_write(self%Bel(:,:,1),TRIM(save_file),'Bel_X',handle=fh)
+  CALL hdf5_write(self%Bel(:,:,2),TRIM(save_file),'Bel_Y',handle=fh)
+  CALL hdf5_write(self%Bel(:,:,3),TRIM(save_file),'Bel_Z',handle=fh)
+  CALL hdf5_write(self%Bdr(:,:,1),TRIM(save_file),'Bdr_X',handle=fh)
+  CALL hdf5_write(self%Bdr(:,:,2),TRIM(save_file),'Bdr_Y',handle=fh)
+  CALL hdf5_write(self%Bdr(:,:,3),TRIM(save_file),'Bdr_Z',handle=fh)
+  CALL hdf5_close_file(fh)
 END IF
 END SUBROUTINE save_to_file
 !> Cache key: element count and mesh hashes, with the count negated for a model with junctions (whose
@@ -3962,11 +3969,36 @@ END SUBROUTINE tw_setup_hole
 !------------------------------------------------------------------------------
 !> Read coil sets for HDF5 mesh file
 !------------------------------------------------------------------------------
-subroutine tw_load_hdf5(self,filepath,hole_ns,error_string)
+SUBROUTINE tw_load_hdf5(self,filepath,hole_ns,error_string)
 TYPE(tw_type), INTENT(inout) :: self !< ThinCurr object
 CHARACTER(LEN=*), INTENT(in) :: filepath !< Path to mesh file
-TYPE(oft_1d_int), POINTER, INTENT(inout) :: hole_ns(:)
-CHARACTER(LEN=:), ALLOCATABLE, INTENT(out) :: error_string
+TYPE(oft_1d_int), POINTER, INTENT(inout) :: hole_ns(:) !< Hole nodesets (from mesh file if present)
+CHARACTER(LEN=:), ALLOCATABLE, INTENT(out) :: error_string !< Error message (allocated on failure)
+TYPE(hdf5_file) :: fh
+LOGICAL :: success
+!---Without a mesh file there is nothing to read, but defaults (eg. `sens_mask`) are still set up
+IF(.NOT.oft_mpi_and(oft_file_exist(TRIM(filepath))))THEN
+  CALL tw_load_hdf5_fh(self,filepath,hole_ns,error_string)
+  RETURN
+END IF
+!---Open file once on all ranks (collective, rank 0 reads and broadcasts)
+CALL hdf5_open_file(fh,TRIM(filepath),readonly=.TRUE.,local=.FALSE.,success=success)
+IF(.NOT.success)THEN
+  error_string='Unable to open mesh file'
+  RETURN
+END IF
+CALL tw_load_hdf5_fh(self,filepath,hole_ns,error_string,fh)
+CALL hdf5_close_file(fh)
+END SUBROUTINE tw_load_hdf5
+!------------------------------------------------------------------------------
+!> Load ThinCurr model information from an open mesh file (see \ref thin_wall::tw_load_hdf5)
+!------------------------------------------------------------------------------
+SUBROUTINE tw_load_hdf5_fh(self,filepath,hole_ns,error_string,fh)
+TYPE(tw_type), INTENT(inout) :: self !< ThinCurr object
+CHARACTER(LEN=*), INTENT(in) :: filepath !< Path to mesh file
+TYPE(oft_1d_int), POINTER, INTENT(inout) :: hole_ns(:) !< Hole nodesets (from mesh file if present)
+CHARACTER(LEN=:), ALLOCATABLE, INTENT(out) :: error_string !< Error message (allocated on failure)
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: fh !< Open handle for mesh file (absent if the file does not exist)
 integer(4) :: ncoils,ncoil_sets,nread,coil_type,nmasked
 LOGICAL :: success
 INTEGER(4) :: i,j,k,io_unit,ierr,id,cell,ipath,ndims,n_jumpers,npts_tmp
@@ -3982,9 +4014,9 @@ TYPE(tw_coil_set), POINTER :: coil_tmp
 nmasked=0
 CALL oft_increase_indent
 !---Count coil sets
-IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils'))THEN
+IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils',handle=fh))THEN
   WRITE(*,'(2A)')oft_indent,'Loading driver coils from mesh file'
-  CALL hdf5_read(ncoil_sets,TRIM(filepath),'thincurr/coils/NCOILSETS',success=success)
+  CALL hdf5_read(ncoil_sets,TRIM(filepath),'thincurr/coils/NCOILSETS',success=success,handle=fh)
   self%n_coils=ncoil_sets
   ALLOCATE(self%coils(self%n_coils))
   self%n_icoils=0
@@ -3992,7 +4024,7 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils'))THEN
   DO i=1,ncoil_sets
     WRITE(blknum,'(I4.4)')i
     !
-    CALL hdf5_read(ncoils,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/NCOILS',success=success)
+    CALL hdf5_read(ncoils,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/NCOILS',success=success,handle=fh)
     IF(.NOT.success)CALL oft_abort('Failed to read coils for coilset '//blknum,'tw_load_coils_hdf5',__FILE__)
     coil_tmp=>self%coils(i)
     coil_tmp%ncoils=ncoils
@@ -4005,8 +4037,8 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils'))THEN
     coil_tmp%radius=-1.d0
     coil_tmp%Rself=0.d0
     !
-    IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/NAME'))THEN
-      CALL hdf5_read(str_tmp,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/NAME',success)
+    IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/NAME',handle=fh))THEN
+      CALL hdf5_read(str_tmp,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/NAME',success,handle=fh)
       IF(.NOT.success)CALL oft_abort('Failed to read name for coilset '//blknum,'tw_load_coils_hdf5',__FILE__)
       IF(LEN(str_tmp)>LEN(coil_tmp%name))THEN
         WRITE(*,'(3A)')oft_indent,'Coil set name "',str_tmp,'" too long for coil set truncating'
@@ -4017,20 +4049,20 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils'))THEN
     ELSE
       coil_tmp%name='COIL_'//blknum
     END IF
-    IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/RADIUS'))THEN
-      CALL hdf5_read(coil_tmp%radius,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/RADIUS',success)
+    IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/RADIUS',handle=fh))THEN
+      CALL hdf5_read(coil_tmp%radius,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/RADIUS',success,handle=fh)
       IF(.NOT.success)CALL oft_abort('Failed to read radius for coilset '//blknum,'tw_load_coils_hdf5',__FILE__)
     END IF
-    IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/RES_PER_LEN'))THEN
-      CALL hdf5_read(coil_tmp%res_per_len,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/RES_PER_LEN',success)
+    IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/RES_PER_LEN',handle=fh))THEN
+      CALL hdf5_read(coil_tmp%res_per_len,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/RES_PER_LEN',success,handle=fh)
       IF(.NOT.success)CALL oft_abort('Failed to read res_per_len for coilset '//blknum,'tw_load_coils_hdf5',__FILE__)
     END IF
-    IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/SCALES'))THEN
-      CALL hdf5_read(coil_tmp%scales,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/SCALES',success)
+    IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/SCALES',handle=fh))THEN
+      CALL hdf5_read(coil_tmp%scales,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/SCALES',success,handle=fh)
       IF(.NOT.success)CALL oft_abort('Failed to read scales for coilset '//blknum,'tw_load_coils_hdf5',__FILE__)
     END IF
-    IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/SENS_MASK'))THEN
-      CALL hdf5_read(coil_tmp%sens_mask,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/SENS_MASK',success)
+    IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/SENS_MASK',handle=fh))THEN
+      CALL hdf5_read(coil_tmp%sens_mask,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/SENS_MASK',success,handle=fh)
       IF(.NOT.success)CALL oft_abort('Failed to read sens_mask for coilset '//blknum,'tw_load_coils_hdf5',__FILE__)
       IF(coil_tmp%sens_mask)THEN
         nmasked=nmasked+1
@@ -4042,11 +4074,11 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils'))THEN
       WRITE(blknum2,'(I4.4)')j
       coil_path='thincurr/coils/coilset'//blknum//'/coil'//blknum2
       !---Circular coil: radius and height (and optionally the number of polygon points)
-      IF(hdf5_field_exist(TRIM(filepath),TRIM(coil_path)//'/RZ'))THEN
-        CALL hdf5_read(rz_tmp,TRIM(filepath),TRIM(coil_path)//'/RZ',success=success)
+      IF(hdf5_field_exist(TRIM(filepath),TRIM(coil_path)//'/RZ',handle=fh))THEN
+        CALL hdf5_read(rz_tmp,TRIM(filepath),TRIM(coil_path)//'/RZ',success=success,handle=fh)
         npts_tmp=0
-        IF(success.AND.hdf5_field_exist(TRIM(filepath),TRIM(coil_path)//'/NPTS'))THEN
-          CALL hdf5_read(npts_tmp,TRIM(filepath),TRIM(coil_path)//'/NPTS',success=success)
+        IF(success.AND.hdf5_field_exist(TRIM(filepath),TRIM(coil_path)//'/NPTS',handle=fh))THEN
+          CALL hdf5_read(npts_tmp,TRIM(filepath),TRIM(coil_path)//'/NPTS',success=success,handle=fh)
         END IF
         IF(.NOT.success)THEN
           WRITE(coil_ind,'(I6,2X,I6)')i,j
@@ -4055,11 +4087,11 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/coils'))THEN
         CALL tw_coil_set_ring(coil_tmp%coils(j),rz_tmp,npts_tmp)
         CYCLE
       END IF
-      CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/coil'//blknum2//'/PTS',ndims,dim_sizes)
+      CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/coils/coilset'//blknum//'/coil'//blknum2//'/PTS',ndims,dim_sizes,handle=fh)
       IF(ndims==2)THEN
         coil_tmp%coils(j)%npts=dim_sizes(2)
         ALLOCATE(coil_tmp%coils(j)%pts(3,coil_tmp%coils(j)%npts))
-        CALL hdf5_read(coil_tmp%coils(j)%pts,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/coil'//blknum2//'/PTS',success)
+        CALL hdf5_read(coil_tmp%coils(j)%pts,TRIM(filepath),'thincurr/coils/coilset'//blknum//'/coil'//blknum2//'/PTS',success,handle=fh)
         IF(.NOT.success)ndims=-1
       END IF
       IF(ndims/=2)THEN
@@ -4123,12 +4155,12 @@ CALL oft_decrease_indent
 ALLOCATE(self%sens_mask(self%mesh%nreg))
 self%sens_mask=.FALSE.
 !---Read periodicity information
-IF(hdf5_field_exist(TRIM(filepath),'thincurr/periodicity/PMAP'))THEN
+IF(hdf5_field_exist(TRIM(filepath),'thincurr/periodicity/PMAP',handle=fh))THEN
   IF(ASSOCIATED(self%pmap))THEN
     CALL oft_warn("Point map specified directly and in mesh file, ignoring mesh file definition")
   ELSE
     ALLOCATE(self%pmap(self%mesh%np))
-    CALL hdf5_read(self%pmap,TRIM(filepath),'thincurr/periodicity/PMAP',success)
+    CALL hdf5_read(self%pmap,TRIM(filepath),'thincurr/periodicity/PMAP',success,handle=fh)
     IF(.NOT.success)THEN
       error_string='Error reading periodicity information from mesh file'
       RETURN
@@ -4136,9 +4168,9 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/periodicity/PMAP'))THEN
   END IF
 END IF
 !---Read surface resistivity
-IF(hdf5_field_exist(TRIM(filepath),'thincurr/ETA_SURF'))THEN
+IF(hdf5_field_exist(TRIM(filepath),'thincurr/ETA_SURF',handle=fh))THEN
   ALLOCATE(self%Eta_surf(self%mesh%nreg))
-  CALL hdf5_read(self%Eta_surf,TRIM(filepath),'thincurr/ETA_SURF',success)
+  CALL hdf5_read(self%Eta_surf,TRIM(filepath),'thincurr/ETA_SURF',success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Error reading surface resistivity from mesh file'
     RETURN
@@ -4146,13 +4178,13 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/ETA_SURF'))THEN
   self%Eta_surf=self%Eta_surf/mu0
 END IF
 !---Read volume resistivity
-IF(hdf5_field_exist(TRIM(filepath),'thincurr/ETA_VOL'))THEN
+IF(hdf5_field_exist(TRIM(filepath),'thincurr/ETA_VOL',handle=fh))THEN
   IF(ASSOCIATED(self%Eta_surf))THEN
     error_string='Volume resistivity and surface resistivity cannot both be present in mesh file'
     RETURN
   END IF
   ALLOCATE(self%Eta_vol(self%mesh%nreg))
-  CALL hdf5_read(self%Eta_vol,TRIM(filepath),'thincurr/ETA_VOL',success)
+  CALL hdf5_read(self%Eta_vol,TRIM(filepath),'thincurr/ETA_VOL',success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Error reading volume resistivity from mesh file'
     RETURN
@@ -4160,9 +4192,9 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/ETA_VOL'))THEN
   self%Eta_vol=self%Eta_vol/mu0
 END IF
 !---Read thickness
-IF(hdf5_field_exist(TRIM(filepath),'thincurr/THICKNESS'))THEN
+IF(hdf5_field_exist(TRIM(filepath),'thincurr/THICKNESS',handle=fh))THEN
   ALLOCATE(self%thickness(self%mesh%nreg))
-  CALL hdf5_read(self%thickness,TRIM(filepath),'thincurr/THICKNESS',success)
+  CALL hdf5_read(self%thickness,TRIM(filepath),'thincurr/THICKNESS',success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Error reading thickness from mesh file'
     RETURN
@@ -4178,7 +4210,7 @@ ELSE
   END IF
 END IF
 !---
-IF(hdf5_field_exist(TRIM(filepath),'thincurr/holes'))THEN
+IF(hdf5_field_exist(TRIM(filepath),'thincurr/holes',handle=fh))THEN
   IF(ASSOCIATED(hole_ns))THEN
     CALL oft_warn("Holes specified in mesh and XML files, ignoring XML definitions")
     DO i=1,SIZE(hole_ns)
@@ -4186,7 +4218,7 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/holes'))THEN
     END DO
     DEALLOCATE(hole_ns)
   END IF
-  CALL hdf5_read(self%nholes,TRIM(filepath),'thincurr/holes/NHOLES',success)
+  CALL hdf5_read(self%nholes,TRIM(filepath),'thincurr/holes/NHOLES',success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Error reading number of holes from mesh file'
     RETURN
@@ -4194,11 +4226,11 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/holes'))THEN
   ALLOCATE(hole_ns(self%nholes))
   DO i=1,self%nholes
     WRITE(blknum,'(I4.4)')i
-    CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/holes/HOLE'//blknum,ndims,dim_sizes)
+    CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/holes/HOLE'//blknum,ndims,dim_sizes,handle=fh)
     IF(ndims==1)THEN
       hole_ns(i)%n=dim_sizes(1)
       ALLOCATE(hole_ns(i)%v(hole_ns(i)%n))
-      CALL hdf5_read(hole_ns(i)%v,TRIM(filepath),'thincurr/holes/HOLE'//blknum,success)
+      CALL hdf5_read(hole_ns(i)%v,TRIM(filepath),'thincurr/holes/HOLE'//blknum,success,handle=fh)
       IF(.NOT.success)ndims=-1
     ELSE
       ndims=-1
@@ -4210,25 +4242,25 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/holes'))THEN
   END DO
 END IF
 !---Junctions
-IF(hdf5_field_exist(TRIM(filepath),'thincurr/junctions'))THEN
+IF(hdf5_field_exist(TRIM(filepath),'thincurr/junctions',handle=fh))THEN
   ALLOCATE(self%junc)
   IF(ASSOCIATED(self%pmap))THEN
     error_string='Periodic point maps ("pmap") are not supported for meshes split at junctions'
     RETURN
   END IF
   ALLOCATE(self%pmap(self%mesh%np))
-  CALL hdf5_read(self%pmap,TRIM(filepath),'thincurr/junctions/PMAP',success)
+  CALL hdf5_read(self%pmap,TRIM(filepath),'thincurr/junctions/PMAP',success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Error reading junction point map from mesh file'
     RETURN
   END IF
-  CALL hdf5_read(self%junc%nholes,TRIM(filepath),'thincurr/junctions/NHOLES',success)
+  CALL hdf5_read(self%junc%nholes,TRIM(filepath),'thincurr/junctions/NHOLES',success,handle=fh)
   ALLOCATE(self%junc%holes(self%junc%nholes))
   DO i=1,self%junc%nholes
     WRITE(blknum,'(I4.4)')i
-    CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/junctions/HOLE'//blknum,ndims,dim_sizes)
+    CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/junctions/HOLE'//blknum,ndims,dim_sizes,handle=fh)
     ALLOCATE(itmp2(dim_sizes(1),dim_sizes(2)))
-    CALL hdf5_read(itmp2,TRIM(filepath),'thincurr/junctions/HOLE'//blknum,success)
+    CALL hdf5_read(itmp2,TRIM(filepath),'thincurr/junctions/HOLE'//blknum,success,handle=fh)
     IF(.NOT.success)THEN
       error_string='Error reading junction hole from mesh file'
       RETURN
@@ -4242,23 +4274,23 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/junctions'))THEN
     self%junc%holes(i)%v=RESHAPE(itmp2,[3*self%junc%holes(i)%n])
     DEALLOCATE(itmp2)
   END DO
-  CALL hdf5_read(psize,TRIM(filepath),'thincurr/junctions/P_SIZE',success)
+  CALL hdf5_read(psize,TRIM(filepath),'thincurr/junctions/P_SIZE',success,handle=fh)
   self%junc%nred=psize(2)
   ALLOCATE(self%junc%p_kr(psize(1)+1))
-  CALL hdf5_read(self%junc%p_kr,TRIM(filepath),'thincurr/junctions/P_KR',success)
+  CALL hdf5_read(self%junc%p_kr,TRIM(filepath),'thincurr/junctions/P_KR',success,handle=fh)
   ALLOCATE(self%junc%p_lc(self%junc%p_kr(psize(1)+1)-1),self%junc%p_val(self%junc%p_kr(psize(1)+1)-1))
-  CALL hdf5_read(self%junc%p_lc,TRIM(filepath),'thincurr/junctions/P_LC',success)
-  CALL hdf5_read(self%junc%p_val,TRIM(filepath),'thincurr/junctions/P_VAL',success)
-  CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/junctions/LJE',ndims,dim_sizes)
+  CALL hdf5_read(self%junc%p_lc,TRIM(filepath),'thincurr/junctions/P_LC',success,handle=fh)
+  CALL hdf5_read(self%junc%p_val,TRIM(filepath),'thincurr/junctions/P_VAL',success,handle=fh)
+  CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/junctions/LJE',ndims,dim_sizes,handle=fh)
   ALLOCATE(self%junc%table(dim_sizes(1),dim_sizes(2)))
-  CALL hdf5_read(self%junc%table,TRIM(filepath),'thincurr/junctions/LJE',success)
+  CALL hdf5_read(self%junc%table,TRIM(filepath),'thincurr/junctions/LJE',success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Error reading junction map from mesh file'
     RETURN
   END IF
 END IF
 !---
-IF(hdf5_field_exist(TRIM(filepath),'thincurr/jumpers'))THEN
+IF(hdf5_field_exist(TRIM(filepath),'thincurr/jumpers',handle=fh))THEN
   IF(ASSOCIATED(self%jumper_nsets))THEN
     CALL oft_warn("Jumpers specified in mesh and XML files, ignoring XML definitions")
     DO i=1,SIZE(self%jumper_nsets)
@@ -4266,7 +4298,7 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/jumpers'))THEN
     END DO
     DEALLOCATE(self%jumper_nsets)
   END IF
-  CALL hdf5_read(n_jumpers,TRIM(filepath),'thincurr/jumpers/NJUMPERS',success)
+  CALL hdf5_read(n_jumpers,TRIM(filepath),'thincurr/jumpers/NJUMPERS',success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Error reading number of jumpers from mesh file'
     RETURN
@@ -4274,11 +4306,11 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/jumpers'))THEN
   ALLOCATE(self%jumper_nsets(n_jumpers))
   DO i=1,n_jumpers
     WRITE(blknum,'(I4.4)')i
-    CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/jumpers/JUMPER'//blknum,ndims,dim_sizes)
+    CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/jumpers/JUMPER'//blknum,ndims,dim_sizes,handle=fh)
     IF(ndims==1)THEN
       self%jumper_nsets(i)%n=dim_sizes(1)
       ALLOCATE(self%jumper_nsets(i)%v(self%jumper_nsets(i)%n))
-      CALL hdf5_read(self%jumper_nsets(i)%v,TRIM(filepath),'thincurr/jumpers/JUMPER'//blknum,success)
+      CALL hdf5_read(self%jumper_nsets(i)%v,TRIM(filepath),'thincurr/jumpers/JUMPER'//blknum,success,handle=fh)
       IF(.NOT.success)ndims=-1
     ELSE
       ndims=-1
@@ -4290,16 +4322,16 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/jumpers'))THEN
   END DO
 END IF
 !---Read hole construction version
-IF(hdf5_field_exist(TRIM(filepath),'thincurr/HOLES_VERSION'))THEN
-  CALL hdf5_read(self%holes_version,TRIM(filepath),'thincurr/HOLES_VERSION',success)
+IF(hdf5_field_exist(TRIM(filepath),'thincurr/HOLES_VERSION',handle=fh))THEN
+  CALL hdf5_read(self%holes_version,TRIM(filepath),'thincurr/HOLES_VERSION',success,handle=fh)
   IF(.NOT.success)THEN
     error_string='Error reading hole version from mesh file'
     RETURN
   END IF
 END IF
 !---Read closures
-IF(hdf5_field_exist(TRIM(filepath),'thincurr/CLOSURES'))THEN
-  CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/CLOSURES',ndims,dim_sizes)
+IF(hdf5_field_exist(TRIM(filepath),'thincurr/CLOSURES',handle=fh))THEN
+  CALL hdf5_field_get_sizes(TRIM(filepath),'thincurr/CLOSURES',ndims,dim_sizes,handle=fh)
   IF(ndims==1)THEN
     IF(ASSOCIATED(self%closures))THEN
       CALL oft_warn("Closures specified in mesh and XML files, ignoring XML definitions")
@@ -4307,7 +4339,7 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/CLOSURES'))THEN
     END IF
     self%nclosures=dim_sizes(1)
     ALLOCATE(self%closures(self%nclosures))
-    CALL hdf5_read(self%closures,TRIM(filepath),'thincurr/CLOSURES',success)
+    CALL hdf5_read(self%closures,TRIM(filepath),'thincurr/CLOSURES',success,handle=fh)
     IF(.NOT.success)ndims=-1
   ELSE
     ndims=-1
@@ -4317,7 +4349,7 @@ IF(hdf5_field_exist(TRIM(filepath),'thincurr/CLOSURES'))THEN
     RETURN
   END IF
 END IF
-end subroutine tw_load_hdf5
+END SUBROUTINE tw_load_hdf5_fh
 !------------------------------------------------------------------------------
 !> Read coil sets for "oft_in.xml" file
 !------------------------------------------------------------------------------
@@ -4341,6 +4373,7 @@ CHARACTER(LEN=16) :: coil_ind
 CHARACTER(LEN=OFT_PATH_SLEN) :: coil_path
 CHARACTER(LEN=:), ALLOCATABLE :: str_tmp
 TYPE(tw_coil_set), POINTER :: coil_tmp
+TYPE(hdf5_file) :: coil_fh
 !---Count coil sets
 ncoils=0
 CALL xml_get_element(group_node,"coil_set",coil_sets,ierr)
@@ -4426,7 +4459,9 @@ DO i=1,ncoils
         WRITE(coil_ind,'(I6,2X,I6)')i,j
         CALL oft_abort('Misformatted "path" attribute in coil '//coil_ind,'tw_load_coils_xml',__FILE__)
       END IF
-      CALL hdf5_field_get_sizes(str_tmp(1:ipath-1),str_tmp(ipath+1:),ndims,dim_sizes)
+      CALL hdf5_open_file(coil_fh,str_tmp(1:ipath-1),readonly=.TRUE.,success=success)
+      ndims=-1
+      IF(success)CALL hdf5_field_get_sizes(str_tmp(1:ipath-1),str_tmp(ipath+1:),ndims,dim_sizes,handle=coil_fh)
       IF(ndims<0)THEN
         WRITE(coil_ind,'(I6,2X,I6)')i,j
         CALL oft_abort('Failed to read HDF5 data sizes for coil '//coil_ind,'tw_load_coils_xml',__FILE__)
@@ -4438,7 +4473,8 @@ DO i=1,ncoils
       coil_tmp%coils(j)%npts=dim_sizes(2)
       DEALLOCATE(dim_sizes)
       ALLOCATE(coil_tmp%coils(j)%pts(3,coil_tmp%coils(j)%npts))
-      CALL hdf5_read(coil_tmp%coils(j)%pts,str_tmp(1:ipath-1),str_tmp(ipath+1:),success=success)
+      CALL hdf5_read(coil_tmp%coils(j)%pts,str_tmp(1:ipath-1),str_tmp(ipath+1:),success=success,handle=coil_fh)
+      CALL hdf5_close_file(coil_fh)
       IF(.NOT.success)THEN
         WRITE(coil_ind,'(I6,2X,I6)')i,j
         CALL oft_abort('Failed to read HDF5 data for coil '//coil_ind,'tw_load_coils_xml',__FILE__)
@@ -5038,28 +5074,46 @@ DEALLOCATE(cellvec)
 END SUBROUTINE tw_save_hole_debug
 !------------------------------------------------------------------------------
 !> Save Thin-wall solution vector to a restart file
+!!
+!! If `handle` is present it is used for all writes, otherwise the file is opened (or
+!! created) once with a global handle. Collective in either case.
 !------------------------------------------------------------------------------
-subroutine tw_rst_save(self,u,filename,path,append)
-class(tw_type), intent(in) :: self !< Thin-wall model object
-class(oft_vector), pointer, intent(inout) :: u !< Solution to save
-character(LEN=*), intent(in) :: filename !< Name of restart file
-character(LEN=*), intent(in) :: path !< Path to store solution vector in file
-logical, optional, intent(in) :: append !< Append to file? (optional)
-integer(8) :: i
-integer(8), allocatable, dimension(:) :: global_le
-real(8), allocatable :: pcoil_vals(:)
-class(oft_native_vector), pointer :: outvec
-type(hdf5_rst) :: rst_info
-logical :: do_append
+SUBROUTINE tw_rst_save(self,u,filename,path,append,handle)
+CLASS(tw_type), INTENT(in) :: self !< Thin-wall model object
+CLASS(oft_vector), POINTER, INTENT(inout) :: u !< Solution to save
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of restart file
+CHARACTER(LEN=*), INTENT(in) :: path !< Path to store solution vector in file
+LOGICAL, OPTIONAL, INTENT(in) :: append !< Append to file? (optional, ignored if `handle` is present)
+!> Open file handle (optional, must be opened with `local=.FALSE.`)
+TYPE(hdf5_file), OPTIONAL, INTENT(inout) :: handle
+TYPE(hdf5_file) :: fh
+LOGICAL :: do_append
 DEBUG_STACK_PUSH
-do_append=.FALSE.
-IF(PRESENT(append))do_append=append
-IF(.NOT.do_append)THEN
-  IF(oft_env%head_proc)THEN
-    CALL hdf5_create_file(filename)
-    CALL hdf5_write(tw_idx_ver,filename,tw_idx_path)
+IF(PRESENT(handle))THEN
+  CALL rst_save_fh(handle,.NOT.hdf5_field_exist(filename,tw_idx_path,handle=handle))
+ELSE
+  do_append=.FALSE.
+  IF(PRESENT(append))do_append=append
+  IF(do_append)THEN
+    CALL hdf5_open_file(fh,filename,local=.FALSE.)
+  ELSE
+    CALL hdf5_open_file(fh,filename,create=.TRUE.,local=.FALSE.)
   END IF
+  CALL rst_save_fh(fh,.NOT.do_append)
+  CALL hdf5_close_file(fh)
 END IF
+DEBUG_STACK_POP
+CONTAINS
+!> Write solution vector to open file
+SUBROUTINE rst_save_fh(file,write_idx)
+TYPE(hdf5_file), INTENT(inout) :: file !< Open file handle
+LOGICAL, INTENT(in) :: write_idx !< Write file format version?
+INTEGER(8) :: i
+INTEGER(8), ALLOCATABLE, DIMENSION(:) :: global_le
+REAL(8), ALLOCATABLE :: pcoil_vals(:)
+CLASS(oft_native_vector), POINTER :: outvec
+TYPE(hdf5_rst) :: rst_info
+IF(write_idx)CALL hdf5_write(tw_idx_ver,filename,tw_idx_path,handle=file)
 !---
 IF(oft_env%head_proc.AND.oft_env%pm)WRITE(*,'(6A)')oft_indent,'Writing "',TRIM(path), &
   '" to restart file "',TRIM(filename),'"'
@@ -5071,28 +5125,30 @@ DO i=1,u%n
   global_le(i) = i
 END DO
 CALL native_vector_slice_push(outvec,global_le,rst_info)
-CALL hdf5_write(rst_info,filename,path)
+CALL hdf5_write(rst_info,filename,path,handle=file)
 IF(self%n_vcoils>0)THEN
   allocate(pcoil_vals(self%n_vcoils))
   pcoil_vals=outvec%v(self%nelems-self%n_vcoils+1:self%nelems)
-  CALL hdf5_write(pcoil_vals,filename,path//"_Vcoils")
+  CALL hdf5_write(pcoil_vals,filename,path//"_Vcoils",handle=file)
   deallocate(pcoil_vals)
 END IF
 CALL hdf5_rst_destroy(rst_info)
 DEALLOCATE(global_le)
-DEBUG_STACK_POP
-end subroutine tw_rst_save
+END SUBROUTINE rst_save_fh
+END SUBROUTINE tw_rst_save
 !------------------------------------------------------------------------------
 !> Load Thin-wall solution vector from a restart file
 !------------------------------------------------------------------------------
-subroutine tw_rst_load(u,filename,path)
-class(oft_vector), target, intent(inout) :: u !< Solution to load
-character(LEN=*), intent(in) :: filename !< Name of restart file
-character(LEN=*), intent(in) :: path !< Path to load solution vector in file
-integer(8) :: i
-integer(8), allocatable, dimension(:) :: global_le
-class(oft_native_vector), pointer :: invec
-type(hdf5_rst) :: rst_info
+SUBROUTINE tw_rst_load(u,filename,path,handle)
+CLASS(oft_vector), TARGET, INTENT(inout) :: u !< Solution to load
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of restart file
+CHARACTER(LEN=*), INTENT(in) :: path !< Path to load solution vector in file
+!> Open file handle (optional, must be opened with `local=.FALSE.`)
+TYPE(hdf5_file), OPTIONAL, INTENT(inout) :: handle
+INTEGER(8) :: i
+INTEGER(8), ALLOCATABLE, DIMENSION(:) :: global_le
+CLASS(oft_native_vector), POINTER :: invec
+TYPE(hdf5_rst) :: rst_info
 DEBUG_STACK_PUSH
 IF(oft_env%head_proc.AND.oft_env%pm)WRITE(*,*)'Reading "',TRIM(path), &
   '" from restart file "',TRIM(filename),'"'
@@ -5105,13 +5161,13 @@ DO i=1,u%n
 END DO
 !---
 CALL native_vector_slice_push(invec,global_le,rst_info,alloc_only=.TRUE.)
-CALL hdf5_read(rst_info,filename,path)
+CALL hdf5_read(rst_info,filename,path,handle=handle)
 CALL native_vector_slice_pop(invec,global_le,rst_info)
 !---
 CALL hdf5_rst_destroy(rst_info)
 DEALLOCATE(global_le)
 DEBUG_STACK_POP
-end subroutine tw_rst_load
+END SUBROUTINE tw_rst_load
 !---------------------------------------------------------------------------------
 !> Set up an explicit hole from its (cell, vertex, sign) triples (value sign at that corner of the cell)
 !---------------------------------------------------------------------------------
