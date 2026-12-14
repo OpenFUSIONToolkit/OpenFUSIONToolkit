@@ -27,6 +27,30 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
         mygs_last = mygs
         # Negative helicity reverses the toroidal field
         mygs = setup_ITER_gs(myOFT,fe_order,F0=helicity*5.3*6.2)
+        if test_type == 'wall_circuit':
+            from OpenFUSIONToolkit.TokaMaker.util import WallModeCircuit, eval_poloidal_field
+            wall = WallModeCircuit(mygs,10)
+            # The modes diagonalize the conductors' inductance: largest off-diagonal linkage relative to the diagonal
+            Lmat = np.array([wall.linkage(psi) for psi in wall.psi])
+            offdiag = abs(Lmat-np.diag(np.diag(Lmat))).max()/np.diag(Lmat).max()
+            # Mode currents held in a vacuum solve with the coils off reproduce the modes' own flux (MA-scale
+            # currents: the vacuum solve leaves an absolute flux error of about 1E-5 Wb/rad)
+            x = 1.E6*np.linspace(1.0,-1.0,10)
+            mygs.set_coil_currents({})
+            wall.set_currents(x)
+            mygs.solve(vacuum=True)
+            psi_err = np.linalg.norm(mygs.get_psi(False)-np.dot(x,wall.psi))/np.linalg.norm(np.dot(x,wall.psi))
+            # Cell areas against TokaMaker's area integral; poloidal field of the solved flux against its B evaluator
+            area_err = abs(mygs.get_cell_geometry()[0].sum()/mygs.compute_area_integral(np.ones(mygs.np))-1.0)
+            pts = np.array([[4.0,0.0],[6.2,0.5],[8.0,-1.0],[5.5,3.0]])
+            _, Br, Bz = eval_poloidal_field(mygs,mygs.get_psi(False),pts)
+            field = mygs.get_field_eval('B')
+            B_ref = np.array([field.eval(pt) for pt in pts])
+            B_err = np.hypot(Br-B_ref[:,0],Bz-B_ref[:,2]).max()/np.hypot(B_ref[:,0],B_ref[:,2]).max()
+            mp_q.put([{'Tau_w': wall.tau[:5], 'LR_err': abs(wall.L/wall.R/wall.tau-1.0).max(),
+                       'offdiag': offdiag, 'psi_err': psi_err, 'area_err': area_err, 'B_err': B_err}])
+            oftpy_dump_cov()
+            return
         if test_type.startswith('eig'):
             if test_type == 'eig_dep':
                 # Deprecated interface returns 1/tau as (real, imaginary) pairs
@@ -125,6 +149,24 @@ def test_ITER_eig(order):
     assert validate_dict(results,exp_dict)
     results = mp_run(run_ITER_case,(1.0,(order,),'eig_dep',1.0))
     assert validate_dict(results,exp_dict)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3))
+def test_ITER_wall_circuit(order):
+    '''Lumped circuit of the ITER vacuum vessel from its wall modes (WallModeCircuit): mode time constants against
+    the wall-mode reference values, diagonal mode inductance, L = tau R, and mode currents held in a vacuum solve;
+    also the cell geometry and poloidal-field evaluation helpers'''
+    exp_dict = {
+        'Tau_w': [6.619977E-01, 3.479492E-01, 2.554444E-01, 1.910381E-01, 1.782464E-01]
+    }
+    results = mp_run(run_ITER_case,(1.0,(order,),'wall_circuit',1.0))
+    assert validate_dict(results,exp_dict)
+    assert results[0]['LR_err'] < 1.E-10
+    assert results[0]['offdiag'] < 1.E-3
+    assert results[0]['psi_err'] < 1.E-4
+    assert results[0]['area_err'] < 1.E-10
+    assert results[0]['B_err'] < 1.E-6
 
 
 @pytest.mark.coverage

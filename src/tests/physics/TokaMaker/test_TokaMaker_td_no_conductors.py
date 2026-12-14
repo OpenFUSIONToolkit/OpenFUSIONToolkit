@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-# TokaMaker tests: time-dependent setup for a mesh with coils but no conducting regions
+# TokaMaker tests: time-dependent setup and wall-mode circuits for a mesh with coils but no conducting regions
 import pytest
 from tokamaker_testing import mp_run
 from OpenFUSIONToolkit import OFT_env
@@ -12,7 +12,7 @@ from OpenFUSIONToolkit.TokaMaker import TokaMaker
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
 
 
-def run_td_noconductor_case(use_vcoil,mp_q):
+def run_td_noconductor_case(case,mp_q):
     # Build mesh with coils but no conducting regions
     gs_mesh = gs_Domain(rextent=1.0,zextents=[0.0,1.0])
     gs_mesh.define_region('air',0.1,'boundary')
@@ -30,12 +30,17 @@ def run_td_noconductor_case(use_vcoil,mp_q):
     mygs.setup_model(mesh_pts, mesh_lc, reg=mesh_reg, cond_dict=cond_dict, coil_dict=coil_dict, order=2)
     mygs.set_coil_currents({'COIL1': 1.E3})
     mygs.vac_solve()
-    if use_vcoil:
+    if case == 'vcoil':
         mygs.set_vcoils({'COIL2': 1.E-3})
     try:
-        mygs.setup_td(1.E-3,1.E-13,1.E-11)
-        if use_vcoil:
-            mygs.step_td(0.0,1.E-3)
+        if case.startswith('wall'):
+            from OpenFUSIONToolkit.TokaMaker.util import WallModeCircuit
+            mygs.settings.mirror_mode = (case == 'wall_mirror')
+            WallModeCircuit(mygs,2)
+        else:
+            mygs.setup_td(1.E-3,1.E-13,1.E-11)
+            if case == 'vcoil':
+                mygs.step_td(0.0,1.E-3)
     except Exception as e:
         mp_q.put(str(e))
         oftpy_dump_cov()
@@ -48,7 +53,7 @@ def run_td_noconductor_case(use_vcoil,mp_q):
 def test_td_no_conductors():
     '''Time-dependent setup on a mesh with coils but no conducting regions or voltage-driven coils raises a clear
     error'''
-    result = mp_run(run_td_noconductor_case,(False,))
+    result = mp_run(run_td_noconductor_case,('td',))
     assert result is not None
     assert 'requires at least one conducting region' in result
 
@@ -56,5 +61,14 @@ def test_td_no_conductors():
 @pytest.mark.coverage
 def test_td_vcoil_only():
     '''A voltage-driven coil is enough conducting structure for time-dependent setup and a time step to succeed'''
-    result = mp_run(run_td_noconductor_case,(True,))
+    result = mp_run(run_td_noconductor_case,('vcoil',))
     assert result == ''
+
+
+@pytest.mark.coverage
+def test_wall_circuit_unsupported():
+    '''A wall-mode circuit (WallModeCircuit) needs conducting regions and is not available in mirror mode'''
+    result = mp_run(run_td_noconductor_case,('wall',))
+    assert result == 'No conducting regions'
+    result = mp_run(run_td_noconductor_case,('wall_mirror',))
+    assert result == 'Mirror mode not supported'
