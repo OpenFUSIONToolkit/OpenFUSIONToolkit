@@ -12,6 +12,9 @@ import time
 import subprocess
 import tarfile
 import re
+import shlex
+import socket
+import ssl
 import argparse
 import math
 import hashlib
@@ -97,6 +100,73 @@ def fetch_file(url, file, headers={'User-Agent' : "Magic Browser"}):
         # Save to disk
         with open(file, "wb") as handle:
             handle.write(full_buf)
+
+
+# Download errors from the network (local I/O errors, eg. a full disk, are not included); TLS errors
+# while reading the response (eg. a dropped connection) are raised directly, not as URLError
+NETWORK_ERRORS = (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.timeout,
+                  ssl.SSLError)
+
+
+def fetch_with_retry(url, file, nretry=2):
+    # Download file, retrying on errors that may be transient
+    for i in range(nretry+1):
+        try:
+            fetch_file(url, file)
+        except NETWORK_ERRORS as e:
+            # Client errors (eg. 403/404) will not resolve on retry, except request timeout and rate limiting
+            permanent = isinstance(e, urllib.error.HTTPError) and (400 <= e.code < 500) and (e.code not in (408, 429))
+            if permanent or (i == nretry):
+                raise
+            print(repr(e))
+            print('Warning: Retrying download ({0}/{1})'.format(i+1,nretry+1))
+            time.sleep(5*(i+1))
+            continue
+        break
+
+
+def fetch_github_archive_git(url, file, build_dir=None):
+    # Recreate a GitHub tag archive ("https://github.com/<owner>/<repo>/archive/refs/tags/<tag>.tar.gz")
+    # from a shallow git clone, for networks that allow git access but block archive downloads.
+    # Without "build_dir", the top-level directory follows GitHub's naming ("<repo>-<tag without leading v>").
+    # Returns False if the URL is not a GitHub tag archive or git is unavailable.
+    match = re.match(r'^https://github\.com/([^/]+)/([^/]+)/archive/refs/tags/(.+)\.tar\.gz$', url)
+    if (match is None) or (shutil.which('git') is None):
+        return False
+    repo_url = 'https://github.com/{0}/{1}.git'.format(match.group(1), match.group(2))
+    tag = match.group(3)
+    if build_dir is None:
+        build_dir = '{0}-{1}'.format(match.group(2), re.sub(r'^v(?=[0-9])', '', tag))
+    print('  Download failed, retrying with git: {0} (tag {1})'.format(repo_url, tag))
+    clone_dir = os.path.abspath('{0}_git_tmp'.format(build_dir))
+    # Fail instead of prompting for credentials (eg. if the repository was renamed or removed)
+    git_env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+    if os.path.isdir(clone_dir):
+        shutil.rmtree(clone_dir)
+    try:
+        subprocess.run(['git', '-c', 'advice.detachedHead=false', 'clone', '-q', '--depth', '1',
+                        '--branch', tag, repo_url, clone_dir], check=True, env=git_env, stdin=subprocess.DEVNULL)
+        # Same layout as the GitHub archive: everything under "<build_dir>/"
+        subprocess.run(['git', '-C', clone_dir, 'archive', '--format=tar.gz',
+                        '--prefix={0}/'.format(build_dir), '-o', os.path.abspath(file), 'HEAD'], check=True,
+                       env=git_env, stdin=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as e:
+        if os.path.isfile(file):
+            os.remove(file)
+        error_exit('Failed to fetch "{0}" with git'.format(url), exception=e)
+    finally:
+        if os.path.isdir(clone_dir):
+            shutil.rmtree(clone_dir)
+    return True
+
+
+def fetch_with_fallback(url, file, build_dir=None, nretry=2):
+    # Download file, falling back to git for GitHub tag archives if the download fails
+    try:
+        fetch_with_retry(url, file, nretry)
+    except NETWORK_ERRORS:
+        if not fetch_github_archive_git(url, file, build_dir):
+            raise
 
 
 def extract_archive(file):
@@ -500,6 +570,8 @@ def build_cmake_script(mydict,build_debug=False,use_openmp=False,build_python=Fa
         cmake_lines.append("-DBLA_VENDOR:STRING={0}".format(mydict["BLAS_VENDOR"]))
     elif "MKL_FLAGS" in mydict:
         cmake_lines.append("-DBLA_VENDOR:STRING={0}".format(mydict["BLAS_VENDOR"]))
+    elif mydict.get("BLAS_ACCELERATE",False):
+        cmake_lines.append("-DOFT_LAPACK_LIBRARIES:STRING={0}".format(mydict["LAPACK_LIB_PATH"]))
     if "ARPACK_ROOT" in mydict:
         cmake_lines.append("-DOFT_ARPACK_ROOT:PATH={0}".format(mydict["ARPACK_ROOT"]))
     if "LIBXML2_ROOT" in mydict:
@@ -517,6 +589,8 @@ def build_cmake_script(mydict,build_debug=False,use_openmp=False,build_python=Fa
             cmake_lines.append("-DOFT_SUPERLU_DIST_ROOT:PATH={0}".format(mydict["SUPERLU_DIST_ROOT"]))
         if "UMFPACK_ROOT" in mydict:
             cmake_lines.append("-DOFT_UMFPACK_ROOT:PATH={0}".format(mydict["UMFPACK_ROOT"]))
+            if mydict.get("UMFPACK_LONG",False):
+                cmake_lines.append("-DOFT_UMFPACK_LONG:BOOL=TRUE")
     if "STRUMPACK_ROOT" in mydict:
         cmake_lines.append("-DOFT_STRUMPACK_ROOT:PATH={0}".format(mydict["STRUMPACK_ROOT"]))
         if "SCALAPACK_ROOT" in mydict:
@@ -602,7 +676,8 @@ class package:
         #
         if self.url is not None:
             # error_exit("No download URL specified for package: " + self.name)
-            self.file = self.url.split("/")[-1]
+            if self.file is None:
+                self.file = self.url.split("/")[-1]
             if self.build_dir is None:
                 self.build_dir = os.path.splitext(self.file)[0]
                 if os.path.splitext(self.build_dir)[-1] == '.tar':
@@ -684,17 +759,7 @@ class package:
         if self.skip:
             return
         if (not os.path.isfile(self.file)) or force:
-            for i in range(nretry+1):
-                try:
-                    fetch_file(self.url, self.file)
-                except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
-                    if i == nretry:
-                        raise
-                    else:
-                        print(repr(e))
-                        print('Warning: Retrying download ({0}/{1})'.format(i+1,nretry+1))
-                        continue
-                break
+            fetch_with_fallback(self.url, self.file, self.build_dir, nretry)
         else:
             print("  Using existing file: {0}".format(self.file))
         for args in self.extra_fetch:
@@ -706,17 +771,7 @@ class package:
             else:
                 error_exit('Invalid "extra_fetch" object!')
             if (not os.path.isfile(tmp_file)) or force:
-                for i in range(nretry+1):
-                    try:
-                        fetch_file(url, tmp_file)
-                    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
-                        if i == nretry:
-                            raise
-                        else:
-                            print(repr(e))
-                            print('Warning: Retrying download ({0}/{1})'.format(i+1,nretry+1))
-                            continue
-                    break
+                fetch_with_fallback(url, tmp_file, None, nretry)
             else:
                 print("  Using existing file: {0}".format(tmp_file))
 
@@ -839,7 +894,12 @@ class CMAKE(package):
 class METIS(package):
     def __init__(self, comp_wrapper=False):
         self.name = "METIS"
-        self.url = "https://karypis.github.io/glaros/files/sw/metis/metis-5.1.0.tar.gz"
+        # PETSc's patched METIS 5.1.0 (bundled GKlib, portable GKRAND), as used by PETSc's --download-metis
+        # Pinned by commit (tag v5.1.0-p13), which also fixes the archive's top-level directory name
+        self.url = "https://bitbucket.org/petsc/pkg-metis/get/08c3082720ff.tar.gz"
+        self.file = "petsc-pkg-metis-v5.1.0-p13.tar.gz"
+        self.build_dir = "petsc-pkg-metis-08c3082720ff"
+        self.install_dir = "metis-5_1_0-p13"
         self.comp_wrapper = comp_wrapper
 
     def detect_sizes(self):
@@ -886,12 +946,12 @@ class METIS(package):
             '-DCMAKE_INSTALL_PREFIX={METIS_ROOT}',
             '-DCMAKE_C_COMPILER={CC}',
             '-DCMAKE_CXX_COMPILER={CXX}',
+            '-DCMAKE_BUILD_TYPE=Release',
             '-DCMAKE_POSITION_INDEPENDENT_CODE:BOOL=ON',
             '-DGKRAND:BOOL=ON',
+            '-DMATH_LIB=m',
             '-DGKLIB_PATH=$GKLIB_PATH'
         ]
-        if ver_gt(self.config_dict.get("CMAKE_VERSION","0.0"), "3.99"):
-            cmake_options.append("-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
         if 'MACOS_SDK_PATH' in self.config_dict:
             cmake_options.append('-DCMAKE_OSX_SYSROOT={0}'.format(self.config_dict['MACOS_SDK_PATH']))
         build_lines = [
@@ -958,6 +1018,13 @@ class MPICH(package):
             "--without-hip",
             "--without-cuda"
         ]
+        if self.config_dict['OS_TYPE'] == 'Darwin' and self.config_dict['CC_VENDOR'] == 'llvm':
+            # Libtool cannot build shared Fortran libraries with LLVM Flang on macOS (silently falls back
+            # to static), so request static libraries explicitly to ensure dependencies (eg. hwloc) are
+            # included in the compiler wrappers
+            if self.shared_libs:
+                print("  Warning: Shared MPICH libraries are not supported with LLVM on macOS, building static libraries instead")
+            self.shared_libs = False
         if self.shared_libs:
             config_options += [
                 "--enable-shared=yes",
@@ -1233,7 +1300,7 @@ class HDF5(package):
 class OpenBLAS(package):
     def __init__(self, build_threaded=False, dynamic_arch=False, no_avx=False, shared_libs=False):
         self.name = "OpenBLAS"
-        self.url = "https://github.com/xianyi/OpenBLAS/archive/refs/tags/v0.3.33.tar.gz"
+        self.url = "https://github.com/OpenMathLib/OpenBLAS/archive/refs/tags/v0.3.33.tar.gz"
         self.build_dir = "OpenBLAS-0.3.33"
         self.install_dir = "OpenBLAS-0_3_33"
         self.threaded = build_threaded
@@ -1348,6 +1415,76 @@ class MKL(package):
             print("  MKL libraries    = {0}".format(" ".join(mkl_libs)))
         self.config_dict['MKL_ROOT'] = self.mkl_root
         return self.config_dict
+
+
+class ACCELERATE(package):
+    """! BLAS/LAPACK from the macOS Accelerate framework
+
+    Accelerate's legacy Fortran interface (eg. "dgemm_") is not compatible with gfortran, so a small
+    shim library mapping the standard Fortran symbols to Accelerate's modern "$NEWLAPACK" interface is
+    generated and built by "accelerate_shim.py" from the routines listed in "accelerate_symbols.txt"
+    (see that script for details).
+    """
+
+    def __init__(self):
+        self.name = "ACCELERATE"
+        self.display_name = "Accelerate (BLAS/LAPACK shim)"
+        self.build_dir = "accelerate_shim"
+        self.install_dir = "accelerate_shim"
+
+    def install(self, config_dict, keep_build_dirs=False, force=False):
+        # Nothing to download, so set paths that would normally be set from the URL
+        self.root_path = config_dict['base_dir']
+        self.root_build_path = config_dict['build_dir']
+        return super().install(config_dict, keep_build_dirs, force)
+
+    def fetch(self, force=False, nretry=2):
+        return
+
+    def extract(self):
+        if not os.path.isdir(self.build_dir):
+            os.mkdir(self.build_dir)
+
+    def setup(self, config_dict):
+        self.config_dict = config_dict.copy()
+        if self.config_dict['OS_TYPE'] != 'Darwin':
+            error_exit('Accelerate BLAS/LAPACK is only available on macOS')
+        if ver_lt(self.config_dict['OS_VER'], '14.0'):
+            error_exit('Accelerate BLAS/LAPACK requires macOS >= 14.0 (found {0})'.format(self.config_dict['OS_VER']))
+        if ver_lt(self.config_dict.get('MACOSX_DEPLOYMENT_TARGET', '14.0'), '14.0'):
+            error_exit('Accelerate BLAS/LAPACK requires MACOSX_DEPLOYMENT_TARGET >= 14.0')
+        if self.config_dict['TARGET_ARCH'] not in ('arm64', 'x86_64'):
+            error_exit('Unsupported architecture for Accelerate BLAS/LAPACK: {0}'.format(self.config_dict['TARGET_ARCH']))
+        self.setup_root_struct()
+        # BLAS_VENDOR is intentionally not set: FindBLAS's "Apple" vendor links Accelerate's legacy
+        # (f2c) interface directly, so packages must use the shim through BLAS_LIB_PATH/LAPACK_LIB_PATH
+        self.config_dict['BLAS_ACCELERATE'] = True
+        self.config_dict['LAPACK_LIB'] = self.config_dict['ACCELERATE_LIB']
+        self.config_dict['LAPACK_LIBS'] = "-loftaccelerate"
+        self.config_dict['BLAS_LIB_PATH'] = os.path.join(self.config_dict['LAPACK_LIB'], 'liboftaccelerate.a')
+        self.config_dict['LAPACK_LIB_PATH'] = self.config_dict['BLAS_LIB_PATH']
+        # Installation check files
+        self.install_chk_files = [self.config_dict['BLAS_LIB_PATH']]
+        return self.config_dict
+
+    def setup_build(self):
+        # Shim is generated by a helper script from a fixed symbol list; hash of both forces a rebuild if either changes
+        shim_script = os.path.join(script_dir, 'accelerate_shim.py')
+        hasher = hashlib.sha256()
+        for shim_file in (shim_script, os.path.join(script_dir, 'accelerate_symbols.txt')):
+            with open(shim_file, 'rb') as fid:
+                hasher.update(fid.read())
+        script_hash = hasher.hexdigest()
+        shim_cmd = [sys.executable, shim_script, '--output', self.config_dict['BLAS_LIB_PATH'],
+                    '--cc', self.config_dict['CC'], '--arch', self.config_dict['TARGET_ARCH']]
+        if 'MACOS_SDK_PATH' in self.config_dict:
+            shim_cmd += ['--sdk_path', self.config_dict['MACOS_SDK_PATH']]
+        build_lines = [
+            'export OFT_ACCELERATE_SHIM_HASH={0}'.format(script_hash),
+            # Command is quoted and escaped here, as it is not a format string
+            ' '.join(shlex.quote(arg) for arg in shim_cmd).replace('{', '{{').replace('}', '}}')
+        ]
+        self.setup_build_script(build_lines, self.config_dict)
 
 
 class BLAS_LAPACK(package):
@@ -1655,8 +1792,9 @@ class SUPERLU_DIST(package):
 
 
 class UMFPACK(package):
-    def __init__(self, comp_wrapper=False, shared_libs=False):
+    def __init__(self, use_long=False, comp_wrapper=False, shared_libs=False):
         self.name = "UMFPACK"
+        self.use_long = use_long
         self.url = "https://github.com/DrTimothyAldenDavis/SuiteSparse/archive/refs/tags/v7.10.1.tar.gz"
         self.build_dir = "SuiteSparse-7.10.1"
         self.install_dir = "UMFPACK-6_3_5"
@@ -1671,6 +1809,8 @@ class UMFPACK(package):
             return self.config_dict
         self.setup_root_struct()
         self.config_dict['UMFPACK_LIBS'] = "-lumfpack -lamd -lsuitesparseconfig"
+        if self.use_long:
+            self.config_dict['UMFPACK_LONG'] = True
         # Installation check files
         if self.shared_libs:
             self.install_chk_files = [os.path.join(self.config_dict['UMFPACK_LIB'], 'libumfpack'+self.config_dict['DYN_EXT'])]
@@ -1706,6 +1846,11 @@ class UMFPACK(package):
             config_CMAKE_options = AMD_CMAKE_options.copy() + [
                 "-DBLAS_ROOT:PATH={BLAS_ROOT}",
                 "-DBLA_VENDOR:STRING={BLAS_VENDOR}"
+            ]
+        elif self.config_dict.get('BLAS_ACCELERATE',False):
+            config_CMAKE_options = AMD_CMAKE_options.copy() + [
+                "-DBLAS_LIBRARIES:FILEPATH={BLAS_LIB_PATH}",
+                "-DLAPACK_LIBRARIES:FILEPATH={LAPACK_LIB_PATH}"
             ]
         else:
             config_CMAKE_options = AMD_CMAKE_options.copy()
@@ -1853,7 +1998,14 @@ class STRUMPACK(package):
             "-DTPL_ENABLE_SZ3:BOOL=OFF",
             "-DTPL_ENABLE_MAGMA:BOOL=OFF",
             "-DTPL_ENABLE_KBLAS:BOOL=OFF",
-            "-DTPL_ENABLE_MATLAB:BOOL=OFF"
+            "-DTPL_ENABLE_MATLAB:BOOL=OFF",
+            # STRUMPACK's bundled (Fortran) minimum degree ordering defines genmmd_, which SuperLU also defines
+            # with a different argument list. When both are linked, SuperLU's MMD column orderings
+            # (ColPerm = MMD_ATA, MMD_AT_PLUS_A) can call STRUMPACK's genmmd_ and crash. Rename it, and its
+            # helpers mmdint_, mmdelm_, mmdupd_ and mmdnum_ (generic names, slu_-prefixed in SuperLU), in
+            # STRUMPACK's preprocessed sources, with names of the same length to keep fixed-form lines within
+            # 72 columns. STRUMPACK itself only calls their driver ordmmd_.
+            '-DCMAKE_Fortran_FLAGS:STRING="-Dgenmmd=spgmmd -Dmmdint=spmint -Dmmdelm=spmelm -Dmmdupd=spmupd -Dmmdnum=spmnum"'
         ]
         if self.build_openmp:
             cmake_options.append("-DSTRUMPACK_USE_OPENMP:BOOL=ON")
@@ -1982,6 +2134,8 @@ class PETSC(package):
         self.comp_wrapper = comp_wrapper
         self.shared_libs = shared_libs
         self.mpi_f08 = mpi_f08
+        # Building PETSc with external solvers (eg. MUMPS, SuperLU-DIST) can exceed the default timeout
+        self.build_timeout = 30
 
     def detect_version(self):
         print("  Testing PETSc version")
@@ -2096,6 +2250,10 @@ class PETSC(package):
             options += ['--download-suitesparse']
         if self.with_mumps:
             options += ['--download-mumps', '--download-scalapack', '--download-blacs']
+            if config_dict['CC_VENDOR'] == 'llvm':
+                # ScaLAPACK detection of Fortran name mangling fails with LLVM Flang (STOP message is captured)
+                print('  Warning: Setting ScaLAPACK Fortran name mangling to "Add_" for LLVM, as automatic detection fails with LLVM Flang')
+                options += ['--download-scalapack-cmake-arguments="-DCDEFS=Add_"']
         #
         if 'MKL_ROOT' in self.config_dict:
             options += ['--with-blas-lapack-dir={MKL_ROOT}']
@@ -2113,7 +2271,11 @@ class PETSC(package):
         else:
             options += ['--with-debugging=no']
             if config_dict['CC_VENDOR'] == 'gnu':
-                options += ['--COPTFLAGS=-O2', '--FOPTFLAGS=-O2']
+                # GCC 15+ defaults to C23, which breaks K&R-style declarations in some PETSc dependencies (eg. SuperLU-DIST)
+                if int(config_dict['CC_VERSION'].split(".")[0]) >= 15:
+                    options += ['--COPTFLAGS="-O2 -std=gnu17"', '--FOPTFLAGS=-O2']
+                else:
+                    options += ['--COPTFLAGS=-O2', '--FOPTFLAGS=-O2']
             elif config_dict['CC_VENDOR'] == 'intel':
                 options += ['--COPTFLAGS=""', '--FOPTFLAGS=""']
         if need_cxx:
@@ -2194,6 +2356,7 @@ group.add_argument("--ref_blas", action="store_true", default=False, help="Use r
 group.add_argument("--blas_lapack_wrapper", action="store_true", default=False, help="BLAS/LAPACK included in compilers")
 group.add_argument("--use_mkl", action="store_true", default=False, help="Use MKL BLAS/LAPACK instead of OpenBLAS")
 group.add_argument("--mkl_root", default=None, type=str, help="MKL root directory path (required for MKL)")
+group.add_argument("--use_accelerate", action="store_true", default=False, help="Use macOS Accelerate BLAS/LAPACK instead of OpenBLAS (macOS >= 14.0)")
 group.add_argument("--blas_lib_path", default=None, type=str, help="Path to pre-built BLAS library")
 group.add_argument("--lapack_lib_path", default=None, type=str, help="Path to pre-built LAPACK library")
 #
@@ -2219,6 +2382,7 @@ group.add_argument("--superlu_dist_threads", action="store_true", default=False,
 #
 group = parser.add_argument_group("UMFPACK", "UMFPACK package options")
 group.add_argument("--build_umfpack", default=0, type=int, choices=(0,1), help="Build UMFPACK library? (default: 0)")
+group.add_argument("--umfpack_long", action="store_true", default=False, help="Use 64-bit integer UMFPACK interface (umfpack_dl), needed for factors larger than ~16 GB")
 # Disabled: no install root is passed to CMake, so the library is never enabled
 # group.add_argument("--umfpack_wrapper", action="store_true", default=False, help="UMFPACK included in compilers")
 #
@@ -2299,8 +2463,15 @@ packages = []
 if options.build_cmake == 1:
     packages.append(CMAKE())
 # BLAS/LAPACK
+if options.use_accelerate:
+    if options.use_mkl or options.ref_blas or options.blas_lapack_wrapper:
+        parser.exit(-1, '"--use_accelerate" cannot be combined with "--use_mkl", "--ref_blas", or "--blas_lapack_wrapper"\n')
+    if (options.blas_lib_path is not None) or (options.lapack_lib_path is not None):
+        parser.exit(-1, '"--use_accelerate" cannot be combined with "--blas_lib_path" or "--lapack_lib_path"\n')
 if options.use_mkl:
     packages.append(MKL(options.mkl_root))
+elif options.use_accelerate:
+    packages.append(ACCELERATE())
 else:
     if (options.blas_lib_path is not None) or (options.lapack_lib_path is not None):
         if (options.blas_lib_path is None) or (options.lapack_lib_path is None):
@@ -2339,6 +2510,12 @@ packages.append(LIBXML2(not options.libxml2_shared))
 # Are we building ARPACK?
 if options.build_arpack == 1:
     packages.append(ARPACK(parallel=use_mpi, link_omp=options.oblas_threads))
+# The 64-bit UMFPACK interface needs UMFPACK built here (not through PETSc)
+if options.umfpack_long:
+    if options.build_petsc == 1:
+        parser.exit(-1, '--umfpack_long is not supported with PETSc\n')
+    if options.build_umfpack != 1:
+        parser.exit(-1, '--umfpack_long requires --build_umfpack=1\n')
 # Are we building PETSc?
 if options.build_petsc == 1:
     if options.build_strumpack == 1:
@@ -2356,7 +2533,7 @@ else:
             parser.exit(-1, 'SuperLU-DIST requires MPI\n')
         packages.append(SUPERLU_DIST(options.superlu_dist_threads))
     if options.build_umfpack == 1:
-        packages.append(UMFPACK())
+        packages.append(UMFPACK(options.umfpack_long))
     if options.build_strumpack == 1:
         if options.strumpack_mpi == 1:
             if not use_mpi:

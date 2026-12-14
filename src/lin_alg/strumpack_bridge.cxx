@@ -10,6 +10,9 @@
 #include <iostream>
 #include <memory>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "StrumpackSparseSolver.hpp"
 #ifdef HAVE_STRUMPACK_MPI
 #include "StrumpackSparseSolverMPIDist.hpp"
@@ -24,11 +27,12 @@ struct options_t {
     int max_rank;
     int min_sep_size;
     int verbose;
+    int matching;
     double rel_tol;
     double abs_tol;
     bool operator==(const options_t& o) const {
         return comp_type == o.comp_type && leaf_size == o.leaf_size && max_rank == o.max_rank
-            && min_sep_size == o.min_sep_size && verbose == o.verbose
+            && min_sep_size == o.min_sep_size && verbose == o.verbose && matching == o.matching
             && rel_tol == o.rel_tol && abs_tol == o.abs_tol;
     }
 };
@@ -67,6 +71,8 @@ static void apply_options(SPOptions<double>& opts, const options_t& o, Compressi
         opts.BLR_options().set_max_rank(o.max_rank);
     }
     if ( o.min_sep_size > 0 ) opts.set_compression_min_sep_size(o.min_sep_size);
+    /* Disable row permutation (and scaling) from MC64 matching if requested */
+    if ( o.matching == 0 ) opts.set_matching(MatchingJob::NONE);
     /* Single application of the (approximate) factorization, no outer iterative solver */
     opts.set_Krylov_solver(KrylovSolver::DIRECT);
 }
@@ -81,6 +87,35 @@ static bool setup_solver(factors_t *f, const options_t& o) {
     return true;
 }
 
+/*
+* Compute matching, scaling and fill-reducing ordering for a new matrix.
+*
+* STRUMPACK pads the (matching-permuted) matrix to a symmetric non-zero pattern by
+* appending the missing entries inside an OpenMP critical section, so with multiple
+* threads the order of each row depends on thread scheduling. The graph passed to
+* METIS then differs between runs, giving a different ordering and pivot sequence on
+* every factorization. For indefinite matrices that need off-diagonal pivoting this
+* occasionally yields a much less accurate factorization. This step is (almost) all
+* serial, so run it with a single thread to keep the ordering deterministic.
+*/
+static ReturnCode reorder_serial(SparseSolver<double,int>& sp) {
+#ifdef _OPENMP
+    const int nthreads = omp_get_max_threads();
+    omp_set_num_threads(1);
+    ReturnCode ierr;
+    try {
+        ierr = sp.reorder();
+    } catch (...) {
+        omp_set_num_threads(nthreads);
+        throw;
+    }
+    omp_set_num_threads(nthreads);
+    return ierr;
+#else
+    return sp.reorder();
+#endif
+}
+
 extern "C" void
 oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
                        double *values, int *colind, int *rowptr,
@@ -88,7 +123,7 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
                        factors_t **f_factors,
                        int comp_type, double rel_tol, double abs_tol,
                        int leaf_size, int max_rank, int min_sep_size,
-                       int verbose, int *info)
+                       int verbose, int matching, int *info)
 /*
 * This routine can be called from Fortran.
 *
@@ -111,6 +146,10 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
 * rel_tol, abs_tol, leaf_size, max_rank, min_sep_size (input)
 *      Compression options, values <= 0 select the STRUMPACK default
 *
+* matching (input) int
+*      Row permutation from MC64 matching before factorization: 0 -> none,
+*      otherwise STRUMPACK default (maximum diagonal product with scaling)
+*
 * f_factors (input/output) ptr*
 *      If iopt == 1, it is an output and contains the pointer pointing to
 *                    the structure of the factored matrices.
@@ -118,7 +157,7 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
 *
 */
 {
-    const options_t o = {comp_type, leaf_size, max_rank, min_sep_size, verbose, rel_tol, abs_tol};
+    const options_t o = {comp_type, leaf_size, max_rank, min_sep_size, verbose, matching, rel_tol, abs_tol};
     *info = 0;
     try {
         if ( iopt == 1 || iopt == 3 ) { /* LU decomposition */
@@ -134,6 +173,13 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
                 f->sp->set_csr_matrix(n, rowptr, colind, values, false);
                 f->n = n;
                 f->nnz = nnz;
+                ReturnCode ierr = reorder_serial(*f->sp);
+                if ( ierr != ReturnCode::SUCCESS ) {
+                    std::cerr << "STRUMPACK reordering failed: " << ierr << std::endl;
+                    f->sp.reset();
+                    *info = 1;
+                    return;
+                }
             } else {
                 /* STRUMPACK does not report a changed non-zero pattern, so check size here */
                 if ( n != f->n || nnz != f->nnz ) {
@@ -204,7 +250,7 @@ oft_strumpack_dist_c(int iopt, int n, int nnz_loc, int m_loc,
                      factors_dist_t **f_factors,
                      int comp_type, double rel_tol, double abs_tol,
                      int leaf_size, int max_rank, int min_sep_size,
-                     int verbose, int *info)
+                     int verbose, int matching, int *info)
 /*
 * Distributed (row-block) factorization of the full system using STRUMPACK's
 * SparseSolverMPIDist. This routine can be called from Fortran and must be
@@ -236,11 +282,11 @@ oft_strumpack_dist_c(int iopt, int n, int nnz_loc, int m_loc,
 *
 * f_comm (input) Fortran MPI communicator handle (used when iopt = 1)
 *
-* comp_type, rel_tol, abs_tol, leaf_size, max_rank, min_sep_size (input)
+* comp_type, rel_tol, abs_tol, leaf_size, max_rank, min_sep_size, matching (input)
 *      See oft_strumpack_sparse_c
 */
 {
-    const options_t o = {comp_type, leaf_size, max_rank, min_sep_size, verbose, rel_tol, abs_tol};
+    const options_t o = {comp_type, leaf_size, max_rank, min_sep_size, verbose, matching, rel_tol, abs_tol};
     *info = 0;
     try {
         if ( iopt == 1 || iopt == 3 ) { /* LU decomposition */

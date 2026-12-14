@@ -93,6 +93,33 @@ INTERFACE oft_mpi_max
 END INTERFACE oft_mpi_max
 PRIVATE oft_mpi_maxr, oft_mpi_maxra, oft_mpi_maxi, oft_mpi_maxia
 !------------------------------------------------------------------------------
+!> Broadcast values from rank 0 to all processors
+!------------------------------------------------------------------------------
+INTERFACE oft_mpi_bcast
+  MODULE PROCEDURE oft_mpi_bcastl
+  MODULE PROCEDURE oft_mpi_bcasti4a
+  MODULE PROCEDURE oft_mpi_bcasti8a
+  MODULE PROCEDURE oft_mpi_bcastra
+  MODULE PROCEDURE oft_mpi_bcastsa
+END INTERFACE oft_mpi_bcast
+PRIVATE oft_mpi_bcastl, oft_mpi_bcasti4a, oft_mpi_bcasti8a, oft_mpi_bcastra, oft_mpi_bcastsa
+!------------------------------------------------------------------------------
+!> Blocking point-to-point send to another processor
+!------------------------------------------------------------------------------
+INTERFACE oft_mpi_send
+  MODULE PROCEDURE oft_mpi_sendi8a
+  MODULE PROCEDURE oft_mpi_sendra
+END INTERFACE oft_mpi_send
+PRIVATE oft_mpi_sendi8a, oft_mpi_sendra
+!------------------------------------------------------------------------------
+!> Blocking point-to-point receive from another processor
+!------------------------------------------------------------------------------
+INTERFACE oft_mpi_recv
+  MODULE PROCEDURE oft_mpi_recvi8a
+  MODULE PROCEDURE oft_mpi_recvra
+END INTERFACE oft_mpi_recv
+PRIVATE oft_mpi_recvi8a, oft_mpi_recvra
+!------------------------------------------------------------------------------
 !> Need docs
 !------------------------------------------------------------------------------
 INTERFACE oft_random_number
@@ -985,6 +1012,166 @@ DEBUG_STACK_POP
 b=a
 #endif
 END FUNCTION oft_mpi_maxi8a
+!---------------------------------------------------------------------------------
+!> logical scalar implementation of \ref oft_base::oft_mpi_bcast
+!!
+!! Values on rank 0 are copied to all other processors (no-op without MPI)
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_mpi_bcastl(a)
+LOGICAL, INTENT(inout) :: a !< Value (input on rank 0, output elsewhere)
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+IF(oft_env%nprocs==1)RETURN
+DEBUG_STACK_PUSH
+CALL MPI_BCAST(a,1,OFT_MPI_LOGICAL,0,oft_env%COMM,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_BCAST','oft_mpi_bcastl',__FILE__)
+DEBUG_STACK_POP
+#endif
+END SUBROUTINE oft_mpi_bcastl
+!---------------------------------------------------------------------------------
+!> integer(i4) array implementation of \ref oft_base::oft_mpi_bcast
+!!
+!! Values on rank 0 are copied to all other processors (no-op without MPI)
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_mpi_bcasti4a(a,n)
+INTEGER(i4), INTENT(in) :: n !< Number of values
+INTEGER(i4), INTENT(inout) :: a(n) !< Values (input on rank 0, output elsewhere) [n]
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+IF(oft_env%nprocs==1.OR.n<=0)RETURN
+DEBUG_STACK_PUSH
+CALL MPI_BCAST(a,n,OFT_MPI_I4,0,oft_env%COMM,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_BCAST','oft_mpi_bcasti4a',__FILE__)
+DEBUG_STACK_POP
+#endif
+END SUBROUTINE oft_mpi_bcasti4a
+!---------------------------------------------------------------------------------
+!> integer(i8) array implementation of \ref oft_base::oft_mpi_bcast
+!!
+!! Values on rank 0 are copied to all other processors (no-op without MPI)
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_mpi_bcasti8a(a,n)
+INTEGER(i4), INTENT(in) :: n !< Number of values
+INTEGER(i8), INTENT(inout) :: a(n) !< Values (input on rank 0, output elsewhere) [n]
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+IF(oft_env%nprocs==1.OR.n<=0)RETURN
+DEBUG_STACK_PUSH
+CALL MPI_BCAST(a,n,OFT_MPI_I8,0,oft_env%COMM,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_BCAST','oft_mpi_bcasti8a',__FILE__)
+DEBUG_STACK_POP
+#endif
+END SUBROUTINE oft_mpi_bcasti8a
+!---------------------------------------------------------------------------------
+!> real(r8) array implementation of \ref oft_base::oft_mpi_bcast
+!!
+!! Values on rank 0 are copied to all other processors (no-op without MPI)
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_mpi_bcastra(a,n)
+INTEGER(i4), INTENT(in) :: n !< Number of values
+REAL(r8), INTENT(inout) :: a(n) !< Values (input on rank 0, output elsewhere) [n]
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+IF(oft_env%nprocs==1.OR.n<=0)RETURN
+DEBUG_STACK_PUSH
+CALL MPI_BCAST(a,n,OFT_MPI_R8,0,oft_env%COMM,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_BCAST','oft_mpi_bcastra',__FILE__)
+DEBUG_STACK_POP
+#endif
+END SUBROUTINE oft_mpi_bcastra
+!---------------------------------------------------------------------------------
+!> character array implementation of \ref oft_base::oft_mpi_bcast
+!!
+!! Values on rank 0 are copied to all other processors (no-op without MPI)
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_mpi_bcastsa(a,n)
+INTEGER(i4), INTENT(in) :: n !< Number of values
+CHARACTER(LEN=*), INTENT(inout) :: a(n) !< Strings (input on rank 0, output elsewhere) [n]
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+IF(oft_env%nprocs==1.OR.n*LEN(a)<=0)RETURN
+DEBUG_STACK_PUSH
+CALL MPI_BCAST(a,n*LEN(a),OFT_MPI_CHAR,0,oft_env%COMM,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_BCAST','oft_mpi_bcastsa',__FILE__)
+DEBUG_STACK_POP
+#endif
+END SUBROUTINE oft_mpi_bcastsa
+!---------------------------------------------------------------------------------
+!> integer(i8) array implementation of \ref oft_base::oft_mpi_send
+!!
+!! Blocking send to processor `dest` (no-op without MPI)
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_mpi_sendi8a(a,n,dest,tag)
+INTEGER(i4), INTENT(in) :: n !< Number of values
+INTEGER(i8), INTENT(in) :: a(n) !< Values to send [n]
+INTEGER(i4), INTENT(in) :: dest !< Destination rank
+INTEGER(i4), INTENT(in) :: tag !< Message tag
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+IF(n<=0)RETURN
+DEBUG_STACK_PUSH
+CALL MPI_SEND(a,n,OFT_MPI_I8,dest,tag,oft_env%COMM,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_SEND','oft_mpi_sendi8a',__FILE__)
+DEBUG_STACK_POP
+#endif
+END SUBROUTINE oft_mpi_sendi8a
+!---------------------------------------------------------------------------------
+!> real(r8) array implementation of \ref oft_base::oft_mpi_send
+!!
+!! Blocking send to processor `dest` (no-op without MPI)
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_mpi_sendra(a,n,dest,tag)
+INTEGER(i4), INTENT(in) :: n !< Number of values
+REAL(r8), INTENT(in) :: a(n) !< Values to send [n]
+INTEGER(i4), INTENT(in) :: dest !< Destination rank
+INTEGER(i4), INTENT(in) :: tag !< Message tag
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+IF(n<=0)RETURN
+DEBUG_STACK_PUSH
+CALL MPI_SEND(a,n,OFT_MPI_R8,dest,tag,oft_env%COMM,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_SEND','oft_mpi_sendra',__FILE__)
+DEBUG_STACK_POP
+#endif
+END SUBROUTINE oft_mpi_sendra
+!---------------------------------------------------------------------------------
+!> integer(i8) array implementation of \ref oft_base::oft_mpi_recv
+!!
+!! Blocking receive from processor `src` (no-op without MPI)
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_mpi_recvi8a(a,n,src,tag)
+INTEGER(i4), INTENT(in) :: n !< Number of values
+INTEGER(i8), INTENT(inout) :: a(n) !< Received values [n]
+INTEGER(i4), INTENT(in) :: src !< Source rank
+INTEGER(i4), INTENT(in) :: tag !< Message tag
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+IF(n<=0)RETURN
+DEBUG_STACK_PUSH
+CALL MPI_RECV(a,n,OFT_MPI_I8,src,tag,oft_env%COMM,MPI_STATUS_IGNORE,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_RECV','oft_mpi_recvi8a',__FILE__)
+DEBUG_STACK_POP
+#endif
+END SUBROUTINE oft_mpi_recvi8a
+!---------------------------------------------------------------------------------
+!> real(r8) array implementation of \ref oft_base::oft_mpi_recv
+!!
+!! Blocking receive from processor `src` (no-op without MPI)
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_mpi_recvra(a,n,src,tag)
+INTEGER(i4), INTENT(in) :: n !< Number of values
+REAL(r8), INTENT(inout) :: a(n) !< Received values [n]
+INTEGER(i4), INTENT(in) :: src !< Source rank
+INTEGER(i4), INTENT(in) :: tag !< Message tag
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+IF(n<=0)RETURN
+DEBUG_STACK_PUSH
+CALL MPI_RECV(a,n,OFT_MPI_R8,src,tag,oft_env%COMM,MPI_STATUS_IGNORE,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_RECV','oft_mpi_recvra',__FILE__)
+DEBUG_STACK_POP
+#endif
+END SUBROUTINE oft_mpi_recvra
 !---------------------------------------------------------------------------------
 !> Real implementation of toolkit random_number function
 !---------------------------------------------------------------------------------

@@ -12,6 +12,7 @@
 import copy
 import collections
 import ctypes
+import numbers
 from warnings import warn
 import numpy
 from ._interface import *
@@ -230,6 +231,10 @@ class tokamaker_settings:
         self.mode = 1
         ## Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta with steps limited at cell boundaries)
         self.trace_type = 3
+        ## Rule for the plasma source and the plasma integrals in cells crossed by the LCFS (1 -> cut-cell quadrature:
+        ## integrate over the part of each cell inside the LCFS, continuous in \f$ \psi \f$; 0 -> test each
+        ## quadrature point, the rule before cut cells)
+        self.lcfs_rule = 1
         ## Under-relaxation factor for NL fixed-point iteration
         self.urf = 0.2
         ## Convergence tolerance for NL solver
@@ -263,6 +268,9 @@ class tokamaker_settings:
             raise ValueError("If `opoint_target_weight` is positive, both `ffp_target_weight` and `pp_target_weight` must be positive as well (soft constraint)")
         if self.trace_type not in (1, 3):
             raise ValueError("`trace_type` must be 1 (LSODE) or 3 (Runge-Kutta)")
+        if (not isinstance(self.lcfs_rule, numbers.Integral)) or isinstance(self.lcfs_rule, (bool, numpy.bool_)) \
+                or (self.lcfs_rule not in (0, 1)):
+            raise ValueError("`lcfs_rule` must be 0 (point test) or 1 (cut-cell quadrature)")
         c_struct_instance = tokamaker_settings_cstruct()
         c_struct_instance.pm = self.pm
         c_struct_instance.free_boundary = self.free_boundary
@@ -272,6 +280,7 @@ class tokamaker_settings:
         c_struct_instance.maxits = self.maxits
         c_struct_instance.mode = self.mode
         c_struct_instance.trace_type = self.trace_type
+        c_struct_instance.lcfs_rule = int(self.lcfs_rule)
         c_struct_instance.urf = self.urf
         c_struct_instance.nl_tol = self.nl_tol
         c_struct_instance.rmin = self.rmin
@@ -1185,7 +1194,7 @@ class TokaMaker():
         in [Jackson et al.](https://dx.doi.org/10.1088/0029-5515/48/12/125002)
 
         @param lcfs_pad Padding at LCFS for boundary calculations (default: 1.0 for limited; 0.99 for diverted)
-        @param li_normalization Form of normalized \f$ l_i \f$ ('std', 'ITER')
+        @param li_normalization Form of normalized \f$ l_i \f$ returned as `l_i` ('std', 'ITER'); both forms are also returned as `l_i_std` and `l_i_iter`
         @param geom_type Method for computing geometric major/minor radius ('max': Use LCFS extrema, 'mid': Use axis plane extrema)
         @param beta_Ip Override \f$ I_p \f$ used for beta calculations
         @result Dictionary of equilibrium parameters
@@ -1198,7 +1207,7 @@ class TokaMaker():
         r'''! Print information (Ip, q, etc.) about current G-S equilbirium
 
         @param lcfs_pad Padding at LCFS for boundary calculations (default: 1.0 for limited; 0.99 for diverted)
-        @param li_normalization Form of normalized \f$ l_i \f$ ('std', 'ITER')
+        @param li_normalization Form of normalized \f$ l_i \f$ to print ('std', 'ITER', or 'all' for both)
         @param geom_type Method for computing geometric major/minor radius ('max': Use LCFS extrema, 'mid': Use axis plane extrema)
         @param beta_Ip Override \f$ I_p \f$ used for beta calculations
         '''
@@ -1984,14 +1993,15 @@ class TokaMaker():
                     if colorbar is not None:
                         cax = colorbar.ax
                     colorbar = fig.colorbar(clf,ax=ax,cax=cax,label=coil_clabel)
-        else:
+        elif coil_color is not None:
             for _, coil_reg in self._coil_dict.items():
                 mask_tmp = (self.reg == coil_reg['reg_id'])
                 ax.tricontourf(r_plot, z_plot, self.lc[mask_tmp,:], mask_vals, colors=coil_color, alpha=1)
         # Shade conductors
-        for _, cond_reg in self._cond_dict.items():
-            mask_tmp = (self.reg == cond_reg['reg_id'])
-            ax.tricontourf(r_plot, z_plot, self.lc[mask_tmp,:], mask_vals, colors=cond_color, alpha=1)
+        if cond_color is not None:
+            for _, cond_reg in self._cond_dict.items():
+                mask_tmp = (self.reg == cond_reg['reg_id'])
+                ax.tricontourf(r_plot, z_plot, self.lc[mask_tmp,:], mask_vals, colors=cond_color, alpha=1)
         # Show limiter
         if limiter_color and (self.lim_contour is not None):
             for lim_contour in self.lim_contours:
@@ -2311,6 +2321,16 @@ class TokaMaker():
         ax.set_aspect('equal','box')
         return cb
 
+    def get_cell_geometry(self):
+        r'''! Get the area and centroid of every cell of the (tessellated) mesh `lc`
+
+        @result Cell areas [nc] (m^2), cell centroids [nc,2] (mesh coordinates, m)
+        '''
+        verts = self.r[self.lc,:2]
+        v1, v2 = verts[:,1,:]-verts[:,0,:], verts[:,2,:]-verts[:,0,:]
+        area = 0.5*numpy.abs(v1[:,0]*v2[:,1]-v1[:,1]*v2[:,0])
+        return area, verts.mean(axis=1)
+
     def get_conductor_currents(self,psi,cell_centered=False,include_Vcoils=False):
         r'''! Get toroidal current density in conducting regions for a given \f$ \psi \f$
 
@@ -2337,11 +2357,7 @@ class TokaMaker():
                 have_noncontinuous = True
                 break
         if have_noncontinuous:
-            area = numpy.zeros((self.lc.shape[0],))
-            for i in range(self.nc):
-                v1 = self.r[self.lc[i,1],:]-self.r[self.lc[i,0],:]
-                v2 = self.r[self.lc[i,2],:]-self.r[self.lc[i,0],:]
-                area[i] = numpy.linalg.norm(numpy.cross(v1,v2))/2.0
+            area, _ = self.get_cell_geometry()
         #
         mesh_currents = numpy.zeros((self.lc.shape[0],))
         # Loop over conducting regions and get mask/fields
@@ -3381,7 +3397,7 @@ class TokaMaker_equilibrium():
         '''
         eta_file = 'none'
         if eta_prof is not None:
-            eta_file = 'tokamaker_eta.prof'
+            eta_file = self._oft_env.unique_tmpfile('tokamaker_eta.prof')
             create_prof_file(self, eta_file, eta_prof, "eta")
         self.load_profiles(eta_file=eta_file)
 
@@ -3732,7 +3748,7 @@ class TokaMaker_equilibrium():
         in [Jackson et al.](https://dx.doi.org/10.1088/0029-5515/48/12/125002)
 
         @param lcfs_pad Padding at LCFS for boundary calculations (default: 1.0 for limited; 0.99 for diverted)
-        @param li_normalization Form of normalized \f$ l_i \f$ ('std', 'ITER')
+        @param li_normalization Form of normalized \f$ l_i \f$ returned as `l_i` ('std', 'ITER'); both forms are also returned as `l_i_std` and `l_i_iter`
         @param geom_type Method for computing geometric major/minor radius ('max': Use LCFS extrema, 'mid': Use axis plane extrema)
         @param beta_Ip Override \f$ I_p \f$ used for beta calculations
         @result Dictionary of equilibrium parameters
@@ -3780,11 +3796,12 @@ class TokaMaker_equilibrium():
                         zbounds[0,:] = x_points[-(i+1),:]
                         break
         # Compute normalized inductance
-        if li_normalization.lower() == 'std':
-            li = (Bp_vol/vol)/numpy.power(mu0*Ip/dl,2)
-        elif li_normalization.lower() == 'iter':
-            li = 2.0*Bp_vol/(numpy.power(mu0*Ip,2)*self.o_point[0])
-        else:
+        li = {
+            'std': (Bp_vol/vol)/numpy.power(mu0*Ip/dl,2),
+            'iter': 2.0*Bp_vol/(numpy.power(mu0*Ip,2)*self.o_point[0])
+        }
+        li_norm = li_normalization.lower()
+        if li_norm not in li:
             raise ValueError('Invalid "li_normalization"')
         # Compute geometric major/minor radius
         if geom_type == 'mid':
@@ -3820,7 +3837,9 @@ class TokaMaker_equilibrium():
             'beta_pol': 100.0*(2.0*pvol*mu0/vol)/numpy.power(Ip*mu0/dl,2),
             'dflux': dflux,
             'tflux': tflux,
-            'l_i': li
+            'l_i': li[li_norm],
+            'l_i_std': li['std'],
+            'l_i_iter': li['iter']
         }
         if abs(self._F0) > 0.0:
             F0_abs = abs(self._F0)
@@ -3832,11 +3851,15 @@ class TokaMaker_equilibrium():
         r'''! Print information (Ip, q, etc.) about current G-S equilbirium
 
         @param lcfs_pad Padding at LCFS for boundary calculations (default: 1.0 for limited; 0.99 for diverted)
-        @param li_normalization Form of normalized \f$ l_i \f$ ('std', 'ITER')
+        @param li_normalization Form of normalized \f$ l_i \f$ to print ('std', 'ITER', or 'all' for both)
         @param geom_type Method for computing geometric major/minor radius ('max': Use LCFS extrema, 'mid': Use axis plane extrema)
         @param beta_Ip Override \f$ I_p \f$ used for beta calculations
         '''
-        eq_stats = self.get_stats(lcfs_pad=lcfs_pad,axis_pad=axis_pad,li_normalization=li_normalization,geom_type=geom_type,beta_Ip=beta_Ip)
+        li_norm = li_normalization.lower()
+        stats_norm = li_normalization
+        if li_norm == 'all':
+            stats_norm = 'std'
+        eq_stats = self.get_stats(lcfs_pad=lcfs_pad,axis_pad=axis_pad,li_normalization=stats_norm,geom_type=geom_type,beta_Ip=beta_Ip)
         print("Equilibrium Statistics:")
         if self.diverted:
             print("  Topology                =   Diverted")
@@ -3864,7 +3887,13 @@ class TokaMaker_equilibrium():
         print("  <Beta_n>   [%]          =   {0:7.4F}".format(eq_stats['beta_n'])) if 'beta_n' in eq_stats else None
         print("  Diamagnetic flux [Wb]   =   {0:11.4E}".format(eq_stats['dflux'])) if 'dflux' in eq_stats else None
         print("  Toroidal flux [Wb]      =   {0:11.4E}".format(eq_stats['tflux'])) if 'tflux' in eq_stats else None
-        print("  l_i                     =   {0:7.4F}".format(eq_stats['l_i'])) if 'l_i' in eq_stats else None
+        if 'l_i' in eq_stats:
+            if li_norm == 'all':
+                li_keys = [key for key in eq_stats if key.startswith('l_i_')]
+            else:
+                li_keys = ['l_i_'+li_norm]
+            for key in li_keys:
+                print("  {0:24}=   {1:7.4F}".format(key,eq_stats[key]))
 
     def calc_loopvoltage(self):
         r'''! Get plasma loop voltage

@@ -14,6 +14,7 @@ option(OFT_BUILD_EXAMPLES "Build Examples?" OFF)
 option(OFT_USE_MPI "Build with MPI support?" OFF)
 option(OFT_MPI_HEADER "Use MPI header interface instead of F08?" OFF)
 option(OFT_HDF5_HL "Search for and link with HDF5 HL interface?" OFF)
+option(OFT_UMFPACK_LONG "Use 64-bit integer (umfpack_dl_*) UMFPACK interface?" OFF)
 option(OFT_USE_OpenMP "Build with OpenMP support?" ON)
 option(OFT_USE_LTO "Build with link time optimization (Release builds only)?" ON)
 option(OFT_DEBUG_STACK "Build with internal debugging stack?" OFF)
@@ -35,6 +36,7 @@ set(OFT_MPI_PLEN "4" CACHE STRING "Size of strings for MPI processor index")
 set(OFT_PATH_SLEN "200" CACHE STRING "Size of path strings")
 set(OFT_ERROR_SLEN "200" CACHE STRING "Size of error strings")
 set(OFT_SLEN "80" CACHE STRING "General string length")
+set(OFT_LAPACK_LIBRARIES "" CACHE STRING "BLAS/LAPACK libraries to link (skips search with FindLAPACK if set)")
 set(OFT_HDF5_WAIT "30" CACHE STRING "Wait time (s) for HDF5 file creation")
 
 # Internal variables
@@ -268,6 +270,10 @@ endif()
 if( OFT_DEBUG_STACK )
   add_definitions( -DOFT_STACK )
 endif()
+# Internal consistency checks (Debug builds only, eg. shared vector values after release_local)
+if( CMAKE_BUILD_TYPE STREQUAL "Debug" )
+  add_definitions( -DOFT_DEBUG )
+endif()
 # OpenMP
 find_package( OpenMP )
 # set( EXT_LIBS "${OpenMP_Fortran_LIBRARIES}")
@@ -297,7 +303,13 @@ if( OFT_USE_MPI )
   add_definitions( -DHAVE_MPI )
 endif()
 # BLAS/LAPACK
-find_package( LAPACK REQUIRED )
+if( OFT_LAPACK_LIBRARIES )
+  # Explicitly specified libraries (eg. macOS Accelerate shim from build_libs.py)
+  set( LAPACK_LIBRARIES ${OFT_LAPACK_LIBRARIES} )
+  message( STATUS "Using specified BLAS/LAPACK libraries: ${LAPACK_LIBRARIES}" )
+else()
+  find_package( LAPACK REQUIRED )
+endif()
 list(REMOVE_DUPLICATES LAPACK_LIBRARIES) # Sometimes BLAS and LAPACK are in the same library
 set( EXT_LIBS ${LAPACK_LIBRARIES} ${EXT_LIBS} )
 if( BLA_VENDOR MATCHES "^Intel" )
@@ -454,6 +466,26 @@ if( OFT_SUPERLU_FOUND )
     include_directories( ${OFT_SUPERLU_INCLUDE_DIRS} )
     set( EXT_LIBS ${OFT_SUPERLU_LIBRARIES} ${EXT_LIBS} )
   endif()
+  if( EXISTS "${OFT_SUPERLU_INCLUDE_DIRS}/slu_sdefs.h" )
+    include( CheckCSourceCompiles )
+    set( CMAKE_REQUIRED_INCLUDES ${OFT_SUPERLU_INCLUDE_DIRS} )
+    set( CMAKE_REQUIRED_LIBRARIES ${OFT_SUPERLU_LIBRARIES} ${EXT_LIBS} )
+    check_c_source_compiles( "
+      #include \"slu_sdefs.h\"
+      int main(void) {
+        volatile void *p1 = (void *)sgstrf;
+        volatile void *p2 = (void *)sgstrs;
+        volatile void *p3 = (void *)sCreate_CompCol_Matrix;
+        return (p1 && p2 && p3) ? 0 : 1;
+      }
+    " OFT_SUPERLU_SINGLE )
+    unset( CMAKE_REQUIRED_INCLUDES )
+    unset( CMAKE_REQUIRED_LIBRARIES )
+    if( OFT_SUPERLU_SINGLE )
+      add_definitions( -DHAVE_SUPERLU_SINGLE )
+      message( STATUS "SuperLU single precision (FP32) enabled" )
+    endif()
+  endif()
 endif()
 # SuperLU-DIST
 if( OFT_SUPERLU_DIST_FOUND )
@@ -462,12 +494,47 @@ if( OFT_SUPERLU_DIST_FOUND )
     include_directories( ${OFT_SUPERLU_DIST_INCLUDE_DIRS} )
     set( EXT_LIBS ${OFT_SUPERLU_DIST_LIBRARIES} ${EXT_LIBS} )
   endif()
+  if( EXISTS "${OFT_SUPERLU_DIST_INCLUDE_DIRS}/superlu_sdefs.h" )
+    include( CheckCSourceCompiles )
+    set( CMAKE_REQUIRED_INCLUDES ${OFT_SUPERLU_DIST_INCLUDE_DIRS} )
+    if( OFT_PETSc_FOUND )
+      list( APPEND CMAKE_REQUIRED_INCLUDES ${OFT_PETSc_INCLUDE_DIRS} )
+    endif()
+    if( OFT_USE_MPI )
+      list( APPEND CMAKE_REQUIRED_INCLUDES ${MPI_C_INCLUDE_DIRS} )
+    endif()
+    set( CMAKE_REQUIRED_LIBRARIES ${OFT_SUPERLU_DIST_LIBRARIES} ${EXT_LIBS} )
+    if( OFT_USE_MPI )
+      list( APPEND CMAKE_REQUIRED_LIBRARIES ${MPI_C_LIBRARIES} )
+    endif()
+    check_c_source_compiles( "
+      #include \"superlu_sdefs.h\"
+      int main(void) {
+        volatile void *p1 = (void *)psgssvx;
+        volatile void *p2 = (void *)psgssvx_ABglobal;
+        volatile void *p3 = (void *)sScalePermstructInit;
+        volatile void *p4 = (void *)sLUstructInit;
+        return (p1 && p2 && p3 && p4) ? 0 : 1;
+      }
+    " OFT_SUPERLU_DIST_SINGLE )
+    unset( CMAKE_REQUIRED_INCLUDES )
+    unset( CMAKE_REQUIRED_LIBRARIES )
+    if( OFT_SUPERLU_DIST_SINGLE )
+      add_definitions( -DHAVE_SUPERLU_DIST_SINGLE )
+      message( STATUS "SuperLU-DIST single precision (FP32) enabled" )
+    endif()
+  endif()
 endif()
 # UMFPACK
 if( OFT_UMFPACK_FOUND )
   add_definitions( -DHAVE_UMFPACK )
+  if( OFT_UMFPACK_LONG )
+    add_definitions( -DOFT_UMFPACK_LONG )
+    message( STATUS "Using 64-bit integer UMFPACK interface (umfpack_dl)" )
+  endif()
+  # Always needed, as PETSc may install SuiteSparse headers in a subdirectory (eg. "include/suitesparse")
+  include_directories( ${OFT_UMFPACK_INCLUDE_DIRS} )
   if( NOT OFT_PETSc_FOUND )
-    include_directories( ${OFT_UMFPACK_INCLUDE_DIRS} )
     set( EXT_LIBS ${OFT_UMFPACK_LIBRARIES} ${EXT_LIBS} )
   endif()
 endif()
