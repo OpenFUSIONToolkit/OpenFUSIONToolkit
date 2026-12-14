@@ -1032,55 +1032,40 @@ IF(ASSOCIATED(self%I_NI))CALL self%I_NI%update(self)
 IF(ASSOCIATED(self%eta))CALL self%eta%update(self)
 END SUBROUTINE gs_load_tokamaker_fh
 !---------------------------------------------------------------------------
-!> Save an inverse-equilibrium (flux-coordinate) file, Fortran unformatted
+!> Flux surfaces and profiles of an inverse equilibrium, as written by @ref gs_save_ifile
 !!
-!! Surfaces at uniform polar angle about the O-point from the contour quadrature (tracer as fallback).
-!! Records (r8, or r4 if @p single_prec):
-!! 1. npsi, ntheta (i4)
-!! 2-5. psi, F, p, q on the npsi flux points
-!! 6-7. R(ntheta,npsi), Z(ntheta,npsi)
-!! 8-9. F*dF/dpsi, dp/dpsi (only if @p profile_derivs)
-!! 10. [psi_axis, psi_LCFS], unpadded (only if @p psi_bounds)
-!! Flux points: see @ref ifile_psi_nodes.
+!! Surfaces at uniform polar angle \f$ 2\pi(k-1)/(n_\theta-1) \f$ about the O-point, counter-clockwise from
+!! +R, with the periodic point repeated (`k=ntheta`), from the contour quadrature (tracer as fallback).
+!! The first flux point is the O-point. Flux points: see @ref ifile_psi_nodes.
 !---------------------------------------------------------------------------
-subroutine gs_save_ifile(gseq,filename,npsi,ntheta,psi_pad,lcfs_press,pack_lcfs,single_prec,profile_derivs,psi_bounds,error_str, &
-  axis_pack)
+subroutine gs_ifile_surfaces(gseq,npsi,ntheta,psi_pad,cout,rout,zout,bounds,pack_lcfs,axis_pack,error_str)
 class(gs_equil), intent(inout) :: gseq !< G-S object
-CHARACTER(LEN=OFT_PATH_SLEN), intent(in) :: filename !< Output filename
 integer(4), intent(in) :: npsi !< Number of points in flux coordinate
-integer(4), intent(in) :: ntheta !< Number of points in poloidal coordinate
+integer(4), intent(in) :: ntheta !< Number of points in poloidal coordinate (including the periodic point)
 REAL(8), intent(in) :: psi_pad !< Padding at LCFS in normalized units
-REAL(8), optional, intent(in) :: lcfs_press !< LCFS pressure
+REAL(8), intent(out) :: cout(npsi,6) !< psi, F, p, q, F*dF/dpsi and dp/dpsi on the flux points
+REAL(8), intent(out) :: rout(ntheta,npsi) !< R of each surface at each angle
+REAL(8), intent(out) :: zout(ntheta,npsi) !< Z of each surface at each angle
+REAL(8), intent(out) :: bounds(2) !< [psi_axis, psi_LCFS], unpadded
 LOGICAL, OPTIONAL, INTENT(in) :: pack_lcfs !< Use quadratic packing toward LCFS?
-LOGICAL, OPTIONAL, INTENT(in) :: single_prec !< Save file with single precision fields?
-LOGICAL, OPTIONAL, INTENT(in) :: profile_derivs !< Append F*dF/dpsi and dp/dpsi records? (extends the format)
-LOGICAL, OPTIONAL, INTENT(in) :: psi_bounds !< Append the unpadded [psi_axis, psi_LCFS] record? (extends the format)
-CHARACTER(LEN=OFT_ERROR_SLEN), OPTIONAL, INTENT(out) :: error_str !< Error message (empty on success)
 REAL(8), OPTIONAL, INTENT(in) :: axis_pack !< Normalized flux of the innermost surface of a geometric axis zone (<= 0: none)
+CHARACTER(LEN=OFT_ERROR_SLEN), OPTIONAL, INTENT(out) :: error_str !< Error message (empty on success)
 type(gsinv_interp), pointer :: field
 type(oft_lag_brinterp) :: psi_int
 real(8) :: gop(3,3),psi_surf(1),pt_last(3)
-real(8) :: raxis,zaxis,f(3),pt(3),rmax,x1,x2,xr,xa,bounds(2)
+real(8) :: raxis,zaxis,f(3),pt(3),rmax,x1,x2,xr,xa
 real(8), allocatable :: ptout(:,:)
-real(8), allocatable :: rout(:,:),zout(:,:),cout(:,:),psi_q(:),rzc(:,:,:),qf(:),un(:)
+real(8), allocatable :: psi_q(:),rzc(:,:,:),qf(:),un(:)
 real(8), parameter :: tol=1.d-10
-integer(4) :: j,k,cell,io_unit,ierr
-LOGICAL :: do_pack,save_single,save_derivs,save_bounds,cc_done(npsi)
+integer(4) :: j,k,cell,ierr
+LOGICAL :: do_pack,cc_done(npsi)
 TYPE(spline_type) :: rz
 type(gs_factory), pointer :: device
 device=>gseq%device
 !---
 IF(PRESENT(error_str))error_str=""
-WRITE(*,'(3A)')oft_indent,'Saving iFile: ',TRIM(filename)
-CALL oft_increase_indent
 do_pack=.FALSE.
-save_single=.FALSE.
-save_derivs=.FALSE.
-save_bounds=.FALSE.
 IF(PRESENT(pack_lcfs))do_pack=pack_lcfs
-IF(PRESENT(single_prec))save_single=single_prec
-IF(PRESENT(profile_derivs))save_derivs=profile_derivs
-IF(PRESENT(psi_bounds))save_bounds=psi_bounds
 !---Flux points
 xa=0.d0
 IF(PRESENT(axis_pack))xa=axis_pack/(1.d0-psi_pad)
@@ -1090,10 +1075,9 @@ IF(ierr/=0)THEN
   DEALLOCATE(un)
   IF(PRESENT(error_str))THEN
     error_str="axis_pack must be below the LCFS and leave npsi room for the axis zone"
-    CALL oft_decrease_indent
     RETURN
   END IF
-  CALL oft_abort('Invalid axis_pack','gs_save_ifile',__FILE__)
+  CALL oft_abort('Invalid axis_pack','gs_ifile_surfaces',__FILE__)
 END IF
 !---
 raxis=gseq%o_point(1)
@@ -1139,9 +1123,6 @@ IF(oft_debug_print(1))THEN
   WRITE(*,'(2A,ES11.3)')oft_indent,'Rmax = ',rmax
   CALL oft_decrease_indent
 END IF
-ALLOCATE(cout(npsi,6))
-ALLOCATE(rout(ntheta,npsi))
-ALLOCATE(zout(ntheta,npsi))
 !---Surface flux, F, pressure and their derivatives
 do j=2,npsi
   cout(j,1) = xr*un(j) + x1
@@ -1208,7 +1189,7 @@ do j=2,npsi
       !$omp end critical
       CYCLE
     ELSE
-      call oft_abort('Trace did not complete.','gs_save_decon',__FILE__)
+      call oft_abort('Trace did not complete.','gs_ifile_surfaces',__FILE__)
     END IF
   END IF
   !---------------------------------------------------------------------------
@@ -1238,10 +1219,7 @@ DEALLOCATE(ptout,field)
 END IF
 CALL psi_int%delete()
 IF(PRESENT(error_str))THEN
-  IF(error_str/="")THEN
-    DEALLOCATE(cout,rout,zout)
-    RETURN
-  END IF
+  IF(error_str/="")RETURN
 END IF
 !---Information for O-point
 rout(:,1)=raxis
@@ -1251,6 +1229,58 @@ cout(1,2)=gs_fpol(gseq,x2)
 cout(1,3)=gseq%p_scale*gseq%P%f(x2)/mu0
 cout(1,5:6)=gs_ffprim_pprime(gseq,x2)
 cout(1,4)=(cout(3,4)-cout(2,4))*(x2-cout(2,1))/(cout(3,1)-cout(2,1)) + cout(2,4)
+end subroutine gs_ifile_surfaces
+!---------------------------------------------------------------------------
+!> Save an inverse-equilibrium (flux-coordinate) file, Fortran unformatted
+!!
+!! Surfaces and profiles from @ref gs_ifile_surfaces. Records (r8, or r4 if @p single_prec):
+!! 1. npsi, ntheta (i4)
+!! 2-5. psi, F, p, q on the npsi flux points
+!! 6-7. R(ntheta,npsi), Z(ntheta,npsi)
+!! 8-9. F*dF/dpsi, dp/dpsi (only if @p profile_derivs)
+!! 10. [psi_axis, psi_LCFS], unpadded (only if @p psi_bounds)
+!! Flux points: see @ref ifile_psi_nodes.
+!---------------------------------------------------------------------------
+subroutine gs_save_ifile(gseq,filename,npsi,ntheta,psi_pad,lcfs_press,pack_lcfs,single_prec,profile_derivs,psi_bounds,error_str, &
+  axis_pack)
+class(gs_equil), intent(inout) :: gseq !< G-S object
+CHARACTER(LEN=OFT_PATH_SLEN), intent(in) :: filename !< Output filename
+integer(4), intent(in) :: npsi !< Number of points in flux coordinate
+integer(4), intent(in) :: ntheta !< Number of points in poloidal coordinate
+REAL(8), intent(in) :: psi_pad !< Padding at LCFS in normalized units
+REAL(8), optional, intent(in) :: lcfs_press !< LCFS pressure
+LOGICAL, OPTIONAL, INTENT(in) :: pack_lcfs !< Use quadratic packing toward LCFS?
+LOGICAL, OPTIONAL, INTENT(in) :: single_prec !< Save file with single precision fields?
+LOGICAL, OPTIONAL, INTENT(in) :: profile_derivs !< Append F*dF/dpsi and dp/dpsi records? (extends the format)
+LOGICAL, OPTIONAL, INTENT(in) :: psi_bounds !< Append the unpadded [psi_axis, psi_LCFS] record? (extends the format)
+CHARACTER(LEN=OFT_ERROR_SLEN), OPTIONAL, INTENT(out) :: error_str !< Error message (empty on success)
+REAL(8), OPTIONAL, INTENT(in) :: axis_pack !< Normalized flux of the innermost surface of a geometric axis zone (<= 0: none)
+real(8) :: bounds(2)
+real(8), allocatable :: rout(:,:),zout(:,:),cout(:,:)
+integer(4) :: j,io_unit
+LOGICAL :: save_single,save_derivs,save_bounds
+!---
+IF(PRESENT(error_str))error_str=""
+WRITE(*,'(3A)')oft_indent,'Saving iFile: ',TRIM(filename)
+CALL oft_increase_indent
+save_single=.FALSE.
+save_derivs=.FALSE.
+save_bounds=.FALSE.
+IF(PRESENT(single_prec))save_single=single_prec
+IF(PRESENT(profile_derivs))save_derivs=profile_derivs
+IF(PRESENT(psi_bounds))save_bounds=psi_bounds
+ALLOCATE(cout(npsi,6))
+ALLOCATE(rout(ntheta,npsi))
+ALLOCATE(zout(ntheta,npsi))
+CALL gs_ifile_surfaces(gseq,npsi,ntheta,psi_pad,cout,rout,zout,bounds,pack_lcfs=pack_lcfs,axis_pack=axis_pack, &
+  error_str=error_str)
+IF(PRESENT(error_str))THEN
+  IF(error_str/="")THEN
+    DEALLOCATE(cout,rout,zout)
+    CALL oft_decrease_indent
+    RETURN
+  END IF
+END IF
 !---Add LCFS pressure if specified
 IF(PRESENT(lcfs_press))cout(:,3)=cout(:,3)+lcfs_press
 !---------------------------------------------------------------------------
@@ -1318,7 +1348,7 @@ END IF
 CLOSE(io_unit)
 !---
 IF(oft_debug_print(1))THEN
-  WRITE(*,'(2A,2ES11.3)')oft_indent,'Psi  = ',x1,x2
+  WRITE(*,'(2A,2ES11.3)')oft_indent,'Psi  = ',cout(npsi,1),cout(1,1)
   WRITE(*,'(2A,F7.2)')oft_indent,'Qmin = ',MINVAL(cout(:,4))
   WRITE(*,'(2A,F7.2)')oft_indent,'Qmax = ',MAXVAL(cout(:,4))
   ! WRITE(*,'(2A)')oft_indent,'Done'

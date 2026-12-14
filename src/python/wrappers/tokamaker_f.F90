@@ -34,7 +34,7 @@ USE oft_gs, ONLY: gs_factory, gs_equil, gs_save_fields, gs_setup_walls, build_de
   gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_b_interp, gs_j_interp, gs_prof_interp, &
   gs_plasma_mutual, gs_source, gs_err_reason, gs_coil_source, gs_coil_source_distributed, gs_vacuum_solve, &
   gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds
-USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_profile_load, gs_profile_save, &
+USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_ifile_surfaces, gs_profile_load, gs_profile_save, &
   gs_calc_vloop, gs_save_tokamaker, gs_load_tokamaker, gs_plasma_cell_fraction
 USE oft_gs_profiles, ONLY: torflux_map, torflux_setup, torflux_attach, torflux_unwrap
 USE oft_gs_fit, ONLY: fit_gs, fit_gs_error, fit_gs_setup, fit_gs_destroy, fit_constraint_ptr, fit_pm
@@ -1673,7 +1673,8 @@ INTEGER(c_int), VALUE, INTENT(in) :: npsi !< Number of evaluation points
 REAL(c_double), INTENT(in) :: psi_q(npsi) !< \f$ \psi \f$ values to compute averages at
 REAL(c_double), INTENT(out) :: qvals(npsi) !< q values
 REAL(c_double), INTENT(out) :: ravgs(npsi,4) !< <R>, <1/R>, <1/R^2>, and dV/dPsi
-REAL(c_double), INTENT(out) :: fsa_avgs(npsi,4) !< <|grad(psi)|>, <|grad(psi)|^2>, <B_p^2>, <1/B^2>
+REAL(c_double), INTENT(out) :: fsa_avgs(npsi,9) !< <|grad(psi)|>, <|grad(psi)|^2>, <B_p^2>, <1/B^2>, <|grad(psi)|^2/B^2>,
+!! surface area, cross-section area, B_min, B_max
 REAL(c_double), INTENT(out) :: shape_geo(npsi,6) !< R_min, R_max, Z_min, Z_max, R(Z_min), R(Z_max)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
@@ -2383,6 +2384,29 @@ CALL gs_save_ifile(tMaker_equil_obj,filename_tmp,npsi,ntheta,psi_pad,lcfs_press=
   psi_bounds=LOGICAL(psi_bounds),error_str=error_flag,axis_pack=axis_pack)
 CALL copy_string(TRIM(error_flag),error_str)
 END SUBROUTINE tokamaker_save_ifile
+!------------------------------------------------------------------------------
+!> Get the flux surfaces and profiles of an iFile (see @ref oft_gs_util::gs_ifile_surfaces)
+!------------------------------------------------------------------------------
+SUBROUTINE tokamaker_get_ifile_surfaces(tMaker_equil_ptr,npsi,ntheta,psi_pad,pack_lcfs,axis_pack,cout,rout,zout,bounds, &
+  error_str) BIND(C,NAME="tokamaker_get_ifile_surfaces")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< TokaMaker equilibrium instance
+INTEGER(c_int), VALUE, INTENT(in) :: npsi !< Number of radial sampling points
+INTEGER(c_int), VALUE, INTENT(in) :: ntheta !< Number of poloidal sampling points (including the periodic point)
+REAL(c_double), VALUE, INTENT(in) :: psi_pad !< Padding in normalized flux at LCFS
+LOGICAL(c_bool), VALUE, INTENT(in) :: pack_lcfs !< Pack toward LCFS with quadratic sampling?
+REAL(c_double), VALUE, INTENT(in) :: axis_pack !< Normalized flux of the innermost surface of a geometric axis zone (0: none)
+REAL(c_double), INTENT(out) :: cout(npsi,6) !< psi, F, p, q, F*dF/dpsi and dp/dpsi on the flux points
+REAL(c_double), INTENT(out) :: rout(ntheta,npsi) !< R of each surface at each angle
+REAL(c_double), INTENT(out) :: zout(ntheta,npsi) !< Z of each surface at each angle
+REAL(c_double), INTENT(out) :: bounds(2) !< [psi_axis, psi_LCFS], unpadded
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+CHARACTER(LEN=OFT_ERROR_SLEN) :: error_flag
+TYPE(gs_equil), POINTER :: tMaker_equil_obj
+IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+CALL gs_ifile_surfaces(tMaker_equil_obj,npsi,ntheta,psi_pad,cout,rout,zout,bounds,pack_lcfs=LOGICAL(pack_lcfs), &
+  axis_pack=axis_pack,error_str=error_flag)
+CALL copy_string(TRIM(error_flag),error_str)
+END SUBROUTINE tokamaker_get_ifile_surfaces
 !------------------------------------------------------------------------------
 !> Save current equilibrium in MUG transfer format
 !------------------------------------------------------------------------------

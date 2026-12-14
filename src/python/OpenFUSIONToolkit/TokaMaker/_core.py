@@ -2422,6 +2422,24 @@ class TokaMaker():
             raise ValueError("Equilibrium object is `None`")
         self._tMaker_equil.save_ifile(filename,npsi,ntheta,lcfs_pad,lcfs_pressure,pack_lcfs,single_precision,profile_derivs,psi_bounds,axis_pack)
 
+    def get_ifile_surfaces(self,npsi=129,ntheta=257,lcfs_pad=0.01,pack_lcfs=True,axis_pack=0.0):
+        r'''! Get the flux surfaces and profiles that @ref TokaMaker.save_ifile "save_ifile" writes
+
+        @param npsi Number of radial sampling points
+        @param ntheta Number of poloidal sampling points (including the repeated periodic point)
+        @param lcfs_pad Padding in normalized flux at LCFS
+        @param pack_lcfs Pack toward LCFS with quadratic sampling?
+        @param axis_pack Normalized flux of the innermost surface of a geometric axis zone (\f$\le 0\f$: off), as in
+        @ref TokaMaker.save_ifile "save_ifile"
+        @result Dictionary with `psi` [Wb/rad], `F` [T m], `P` [Pa], `q`, `FFprime` and `Pprime` (per Wb/rad) on the
+        `npsi` surfaces (the first is the O-point), `R` and `Z` [npsi,ntheta] at polar angles
+        \f$ 2\pi k/(n_\theta-1) \f$ counter-clockwise from +R about the O-point, and `psi_bounds`
+        \f$ [\psi_{axis}, \psi_{LCFS}] \f$ (unpadded)
+        '''
+        if self._tMaker_equil is None:
+            raise ValueError("Equilibrium object is `None`")
+        return self._tMaker_equil.get_ifile_surfaces(npsi,ntheta,lcfs_pad,pack_lcfs,axis_pack)
+
     def save_mug(self,filename):
         r'''! Save current equilibrium to MUG transfer format
 
@@ -2430,6 +2448,21 @@ class TokaMaker():
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         self._tMaker_equil.save_mug(filename)
+
+    def save_equilibrium(self,uri,time=0.0,**kwargs):
+        r'''! Save current equilibrium and coil currents to IMAS (Data Dictionary 4.x)
+
+        Writes one `equilibrium` IDS with both the rectangular R,Z grid of a gEQDSK file (`profiles_2d[0]`)
+        and the flux-surface (inverse) grid of an i-file (`profiles_2d[1]`), with the 1D profiles and
+        global quantities, and a `pf_active` IDS with the coil currents. Requires imas-python.
+
+        @param uri IMAS data entry URI or `.nc` file path
+        @param time Time of the equilibrium [s]
+        @param kwargs Options passed to @ref TokaMaker.imas_io.equilibrium_to_imas "equilibrium_to_imas" (eg. `npsi`, `ntheta`, `pack_lcfs`, `nr`, `nz`)
+        '''
+        if self._tMaker_equil is None:
+            raise ValueError("Equilibrium object is `None`")
+        self._tMaker_equil.save_equilibrium(uri,time,**kwargs)
 
     def set_coil_current_dist(self,coil_name,curr_dist=None,normalize=False):
         '''! Overwrite coil with non-uniform current distribution.
@@ -3586,6 +3619,10 @@ class TokaMaker_equilibrium():
         Poloidal flux is returned in TokaMaker's convention (Wb/rad), where
         \f$ B_p = \left| \nabla \psi \right| / R \f$.
 
+        Besides the averages, each surface's area \f$ 2 \pi \oint R dl \f$ ('surface'), the
+        poloidal cross-section area it encloses ('area'), and the minimum and maximum of
+        \f$ |B| \f$ on it ('B_min', 'B_max') are returned.
+
         @param psi Explicit sampling locations in \f$\hat{\psi}\f$
         @param psi_pad End padding (axis and edge) for uniform sampling (ignored if `psi` is not None)
         @param npsi Number of points for uniform sampling (ignored if `psi` is not None)
@@ -3605,7 +3642,7 @@ class TokaMaker_equilibrium():
             psi_save = psi
         qvals = numpy.zeros((psi.shape[0],), dtype=numpy.float64)
         ravgs = numpy.zeros((4,psi.shape[0]), dtype=numpy.float64)
-        fsa_avgs = numpy.zeros((4,psi.shape[0]), dtype=numpy.float64)
+        fsa_avgs = numpy.zeros((9,psi.shape[0]), dtype=numpy.float64)
         shape_geo = numpy.zeros((6,psi.shape[0]), dtype=numpy.float64)
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_get_fsa(self._equil_ptr,psi.shape[0],psi,qvals,ravgs,fsa_avgs,shape_geo,error_string)
@@ -3632,6 +3669,11 @@ class TokaMaker_equilibrium():
             '<|grad psi|^2>': fsa_avgs[1,:],
             '<Bp^2>': fsa_avgs[2,:],
             '<1/B^2>': fsa_avgs[3,:],
+            '<|grad psi|^2/B^2>': fsa_avgs[4,:],
+            'surface': fsa_avgs[5,:],
+            'area': fsa_avgs[6,:],
+            'B_min': fsa_avgs[7,:],
+            'B_max': fsa_avgs[8,:],
             'R_min': shape_geo[0,:],
             'R_max': shape_geo[1,:],
             'Z_min': shape_geo[2,:],
@@ -4184,6 +4226,31 @@ class TokaMaker_equilibrium():
         if error_string.value != b'':
             raise Exception(error_string.value)
 
+    def get_ifile_surfaces(self,npsi=129,ntheta=257,lcfs_pad=0.01,pack_lcfs=True,axis_pack=0.0):
+        r'''! Get the flux surfaces and profiles that @ref TokaMaker.save_ifile "save_ifile" writes
+
+        @param npsi Number of radial sampling points
+        @param ntheta Number of poloidal sampling points (including the repeated periodic point)
+        @param lcfs_pad Padding in normalized flux at LCFS
+        @param pack_lcfs Pack toward LCFS with quadratic sampling?
+        @param axis_pack Normalized flux of the innermost surface of a geometric axis zone (\f$\le 0\f$: off), as in
+        @ref TokaMaker.save_ifile "save_ifile"
+        @result Dictionary with `psi` [Wb/rad], `F` [T m], `P` [Pa], `q`, `FFprime` and `Pprime` (per Wb/rad) on the
+        `npsi` surfaces (the first is the O-point), `R` and `Z` [npsi,ntheta] at polar angles
+        \f$ 2\pi k/(n_\theta-1) \f$ counter-clockwise from +R about the O-point, and `psi_bounds`
+        \f$ [\psi_{axis}, \psi_{LCFS}] \f$ (unpadded)
+        '''
+        cout = numpy.zeros((6,npsi), dtype=numpy.float64)
+        rout = numpy.zeros((npsi,ntheta), dtype=numpy.float64)
+        zout = numpy.zeros((npsi,ntheta), dtype=numpy.float64)
+        bounds = numpy.zeros((2,), dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_get_ifile_surfaces(self._equil_ptr,npsi,ntheta,lcfs_pad,pack_lcfs,axis_pack,cout,rout,zout,bounds,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        return {'psi': cout[0], 'F': cout[1], 'P': cout[2], 'q': cout[3], 'FFprime': cout[4], 'Pprime': cout[5],
+                'R': rout, 'Z': zout, 'psi_bounds': bounds}
+
     def save_mug(self,filename):
         r'''! Save current equilibrium to MUG transfer format
 
@@ -4194,6 +4261,22 @@ class TokaMaker_equilibrium():
         tokamaker_save_mug(self._equil_ptr,cfilename,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+
+    def save_equilibrium(self,uri,time=0.0,**kwargs):
+        r'''! Save equilibrium and coil currents to IMAS (Data Dictionary 4.x)
+
+        Writes one `equilibrium` IDS with both the rectangular R,Z grid of a gEQDSK file (`profiles_2d[0]`)
+        and the flux-surface (inverse) grid of an i-file (`profiles_2d[1]`), with the 1D profiles and
+        global quantities, and a `pf_active` IDS with the coil currents. Requires imas-python.
+
+        @param uri IMAS data entry URI or `.nc` file path
+        @param time Time of the equilibrium [s]
+        @param kwargs Options passed to @ref TokaMaker.imas_io.equilibrium_to_imas "equilibrium_to_imas" (eg. `npsi`, `ntheta`, `pack_lcfs`, `nr`, `nz`)
+        '''
+        from . import imas_io
+        eq_ids = imas_io.equilibrium_to_imas(self,time,**kwargs)
+        pf_ids = imas_io.pf_active_to_imas(self,time,dd_version=imas_io._dd_version(eq_ids))
+        imas_io.save_imas(uri,[eq_ids,pf_ids])
 
     def save_TokaMaker(self,filename):
         r'''! Save current equilibrium to an HDF5 file for later use with TokaMaker
