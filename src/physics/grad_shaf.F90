@@ -3711,6 +3711,7 @@ DEALLOCATE(rhs,psihat,dels_grnd)
 CALL solver%delete(.TRUE.)
 DEALLOCATE(solver)
 CALL psi_interp%delete
+DEALLOCATE(vals_tmp)
 end subroutine gs_get_chi
 !------------------------------------------------------------------------------
 !> Compute toroidal current for Grad-Shafranov equilibrium
@@ -4378,6 +4379,7 @@ DO i=1,npts
 END DO
 CLOSE(io_unit)
 CALL psi_eval%delete
+CALL psi_geval%delete
 end subroutine gs_save_fields
 !---------------------------------------------------------------------------------
 !> Needs docs
