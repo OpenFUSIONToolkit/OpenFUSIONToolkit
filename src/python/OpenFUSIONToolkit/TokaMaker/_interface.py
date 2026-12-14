@@ -170,6 +170,10 @@ tokamaker_get_mesh = ctypes_subroutine(oftpy_lib.tokamaker_get_mesh,
 tokamaker_get_limiter = ctypes_subroutine(oftpy_lib.tokamaker_get_limiter,
     [c_void_p, c_int_ptr, c_double_ptr_ptr, c_int_ptr, c_int_ptr_ptr, c_char_p])
 
+# tokamaker_set_limiter_pts(tMaker_ptr,npts,pts,error_str)
+tokamaker_set_limiter_pts = ctypes_subroutine(oftpy_lib.tokamaker_set_limiter_pts,
+    [c_void_p, c_int, ctypes_numpy_array(numpy.float64,2), c_char_p])
+
 # tokamaker_get_psi(tMaker_equil_ptr,psi_vals,psi_lim,psi_max,error_str)
 tokamaker_get_psi = ctypes_subroutine(oftpy_lib.tokamaker_get_psi,
     [c_void_p, ctypes_numpy_array(numpy.float64,1), c_double_ptr, c_double_ptr, c_char_p])

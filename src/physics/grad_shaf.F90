@@ -244,6 +244,7 @@ TYPE :: gs_factory
   LOGICAL :: full_domain = .FALSE. !< Solve across full domain (for Solov'ev test cases)
   LOGICAL :: dipole_mode = .FALSE. !< Include modifications for Dipole geometry
   LOGICAL :: mirror_mode = .FALSE. !< Include modifications for Mirror/FRC geometry
+  !! (mesh-based limiters are disabled, so at least one non-node limiter point is required)
   LOGICAL :: save_visit = .TRUE. !< Save information for plotting?
   CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = 'none' !< File containing coil definitions
   CHARACTER(LEN=OFT_PATH_SLEN) :: limiter_file = 'none' !< File non-node limiter points
@@ -801,12 +802,9 @@ DO i=1,self%fe_rep%ne
   IF(emark(1,i)==1.AND.self%fe_rep%be(i))eflag(i)=1
 END DO
 DEALLOCATE(emark)
-IF(self%mirror_mode)THEN
-  eflag=0 ! No mesh-based limiters in mirror mode!
-  self%nlimiter_pts=1
-  ALLOCATE(self%limiter_pts(2,self%nlimiter_pts))
-  self%limiter_pts(:,1)=[0.03425d0,-0.761d0]
-END IF
+!---No mesh-based limiters in mirror mode, limiting is set only by non-node limiter points
+!---("limiter_file" or "tokamaker_set_limiter_pts"), at least one is required (see gs_update_bounds)
+IF(self%mirror_mode)eflag=0
 !---
 self%nlimiter_nds=SUM(ABS(eflag))
 nlim_tmp=self%nlimiter_nds
@@ -4248,6 +4246,8 @@ CALL self%psi%get_local(psi_vals)
 
 ! t1=omp_get_wtime()
 IF(device%mirror_mode)THEN
+  IF(device%nlimiter_pts==0)CALL oft_abort("Mirror mode requires at least one non-node limiter point", &
+    "gs_update_bounds",__FILE__)
   self%o_point=[0.05d0,0.d0] ! TODO: Handle this better!
   self%plasma_bounds(2)=0.d0
   x_point(1,:)=-1.d0

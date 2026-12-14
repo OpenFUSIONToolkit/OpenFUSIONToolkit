@@ -243,6 +243,23 @@ END IF
 success=.TRUE.
 END FUNCTION tokamaker_require_td
 !---------------------------------------------------------------------------------
+!> Require at least one non-node limiter point when mirror mode is used
+!!
+!! Mesh-based limiters are disabled in mirror mode, so the limiting flux surface is set
+!! only by points from @ref tokamaker_set_limiter_pts or the `limiter_file` setting.
+!---------------------------------------------------------------------------------
+FUNCTION tokamaker_require_mirror_lim(device,error_str) RESULT(success)
+TYPE(gs_factory), INTENT(in) :: device !< G-S device object
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+LOGICAL :: success
+success=.TRUE.
+IF(device%mirror_mode.AND.(device%nlimiter_pts==0))THEN
+  CALL copy_string('Mirror mode requires at least one limiter point, set with "set_limiter_points()" or the ' &
+    //'"limiter_file" setting',error_str)
+  success=.FALSE.
+END IF
+END FUNCTION tokamaker_require_mirror_lim
+!---------------------------------------------------------------------------------
 !> Evaluate Green's function for axisymmetric toroidal current loop
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_eval_green(n,r,z,rc,zc,vals) BIND(C,NAME="tokamaker_eval_green")
@@ -792,6 +809,7 @@ REAL(8), POINTER, DIMENSION(:) :: rhs_tmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 IF(c_associated(rhs_source))THEN
   CALL c_f_pointer(rhs_source, rhs_tmp, [tMaker_obj%gs_equil%psi%n])
   CALL tMaker_obj%device%init_psi(tMaker_obj%gs_equil,ierr,curr_source=rhs_tmp)
@@ -814,6 +832,7 @@ CHARACTER(LEN=256) :: missing
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 !---Inputs the bootstrap profile needs (missing ones would abort inside the solve; a vacuum solve updates it too)
 IF(ASSOCIATED(tMaker_obj%gs_equil%I))THEN
   SELECT TYPE(I=>torflux_unwrap(tMaker_obj%gs_equil%I))
@@ -1092,6 +1111,7 @@ LOGICAL :: has_dynamics
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 !---Masked regions are only used by coupled workflows and would bypass the conductor check below
 IF(ANY(tMaker_obj%device%ignore_rmask))CALL oft_abort("Time-dependent solve not supported with masked regions", &
   "tokamaker_setup_td",__FILE__)
@@ -1192,6 +1212,49 @@ END DO
 nloops=tMaker_obj%device%lim_nloops
 loop_ptr=C_LOC(tMaker_obj%device%lim_ptr)
 END SUBROUTINE tokamaker_get_limiter
+!---------------------------------------------------------------------------------
+!> Set non-node limiter points, replacing any existing points (eg. from `limiter_file`)
+!!
+!! Requires a completed model setup (see @ref tokamaker_setup). All points must lie
+!! within the mesh; if any point does not, an error is returned and the existing
+!! points are left unchanged. Passing `npts=0` removes all non-node limiter points.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_set_limiter_pts(tMaker_ptr,npts,pts,error_str) BIND(C,NAME="tokamaker_set_limiter_pts")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+INTEGER(c_int), VALUE, INTENT(in) :: npts !< Number of limiter points (0 to remove all points)
+REAL(c_double), INTENT(in) :: pts(2,MAX(npts,1)) !< Limiter point locations (R,Z) [2,npts]
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: i,cell
+REAL(r8) :: f(3)
+REAL(r8), PARAMETER :: tol=1.d-8 ! Same barycentric tolerance as limiter search in gs_update_bounds
+CHARACTER(LEN=OFT_ERROR_SLEN) :: err_tmp
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.ASSOCIATED(tMaker_obj%device%fe_rep))THEN
+  CALL copy_string('Limiter points can only be set after model setup ("setup_model")',error_str)
+  RETURN
+END IF
+IF(npts<0)THEN
+  CALL copy_string('Number of limiter points must be >= 0',error_str)
+  RETURN
+END IF
+!---Check all points before modifying existing limiter points
+DO i=1,npts
+  cell=0
+  CALL bmesh_findcell(tMaker_obj%device%mesh,cell,pts(:,i),f)
+  IF((cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol))THEN
+    WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',pts(1,i),',',pts(2,i),') is outside the mesh'
+    CALL copy_string(TRIM(err_tmp),error_str)
+    RETURN
+  END IF
+END DO
+IF(ASSOCIATED(tMaker_obj%device%limiter_pts))DEALLOCATE(tMaker_obj%device%limiter_pts)
+tMaker_obj%device%nlimiter_pts=npts
+IF(npts>0)THEN
+  ALLOCATE(tMaker_obj%device%limiter_pts(2,npts))
+  tMaker_obj%device%limiter_pts=pts(:,1:npts)
+END IF
+END SUBROUTINE tokamaker_set_limiter_pts
 !---------------------------------------------------------------------------------
 !> Get \f$ \psi \f$ values for equilibrium
 !---------------------------------------------------------------------------------
@@ -1949,6 +2012,9 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 REAL(8), POINTER, DIMENSION(:) :: vals_tmp
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(update_bounds)THEN
+  IF(.NOT.tokamaker_require_mirror_lim(tMaker_equil_obj%device,error_str))RETURN
+END IF
 CALL c_f_pointer(psi_vals, vals_tmp, [tMaker_equil_obj%psi%n])
 CALL tMaker_equil_obj%psi%restore_local(vals_tmp)
 IF(update_bounds)CALL gs_update_bounds(tMaker_equil_obj)
@@ -2422,6 +2488,7 @@ CHARACTER(LEN=OFT_PATH_SLEN) :: filename_tmp
 CHARACTER(LEN=OFT_ERROR_SLEN) :: error_flag
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_equil_obj%device,error_str))RETURN
 CALL copy_string_rev(filename,filename_tmp)
 CALL gs_load_tokamaker(tMaker_equil_obj,filename_tmp,error_flag)
 CALL copy_string(TRIM(error_flag),error_str)

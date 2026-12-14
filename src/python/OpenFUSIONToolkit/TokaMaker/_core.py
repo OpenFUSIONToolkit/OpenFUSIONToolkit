@@ -223,7 +223,9 @@ class tokamaker_settings:
         self.limited_only = False
         ## Use dipole mode (only toroidal current, no pressure gradient)
         self.dipole_mode = False
-        ## Use mirror mode (symmetry about z=0 plane, only upper half of mesh used)
+        ## Use mirror mode (symmetry about z=0 plane, only upper half of mesh used). Mesh-based limiters are
+        ## disabled in this mode, so limiter points must be set with
+        ## \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()" (or `limiter_file`)
         self.mirror_mode = False
         ## Maximum NL iteration count for G-S solver
         self.maxits = 40
@@ -249,7 +251,8 @@ class tokamaker_settings:
         self.pp_target_weight = -1.0
         ## Weight for global O-point targets when treated as soft constraints (negative for hard constraints)
         self.opoint_target_weight = -1.0
-        ## File containing additional limiter points not included in mesh (default: 'none')
+        ## File containing additional limiter points not included in mesh (default: 'none'). These points
+        ## can be replaced after setup using \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()"
         self.limiter_file = None
         # Must be added last
         self._initialized = True
@@ -1851,6 +1854,43 @@ class TokaMaker():
         tokamaker_set_dipole_a(self._tMaker_ptr,a_exp,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+
+    def set_limiter_points(self,lim_pts):
+        r'''! Set limiter points that are not part of the mesh
+
+        The plasma boundary is set by the limiting point (largest \f$ \psi \f$) found over these points and
+        the mesh-based limiters (eg. the boundary of the plasma region), unless the plasma is diverted.
+        In mirror mode (`settings.mirror_mode = True`) mesh-based limiters are disabled, so at least one
+        point must be set before initializing, solving for, or loading an equilibrium.
+
+        Each call replaces any points set previously, including those loaded from `settings.limiter_file`.
+        Points can be changed between solves.
+
+        @note Must be called after \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.setup_model "setup_model()"
+        and again after any \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.reset "reset()".
+
+        @param lim_pts Limiter point locations as (R,Z) pairs [n,2] (a single point may be given as [2]),
+        each must lie within the mesh; pass `None` or an empty array to remove all points
+        '''
+        if self.np == -1:
+            raise ValueError('Model not setup, "set_limiter_points" must be called after "setup_model"')
+        if lim_pts is None:
+            lim_pts = numpy.zeros((0,2))
+        lim_pts = numpy.array(lim_pts, dtype=numpy.float64)
+        if lim_pts.size == 0:
+            lim_pts = numpy.zeros((0,2))
+        lim_pts = numpy.ascontiguousarray(numpy.atleast_2d(lim_pts))
+        if (lim_pts.ndim != 2) or (lim_pts.shape[1] != 2):
+            raise IndexError('Incorrect shape of "lim_pts", should be [n,2]')
+        if not numpy.all(numpy.isfinite(lim_pts)):
+            raise ValueError('Limiter points must be finite')
+        npts = lim_pts.shape[0]
+        if npts == 0:
+            lim_pts = numpy.zeros((1,2)) # Placeholder, not used by Fortran when npts=0
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_set_limiter_pts(self._tMaker_ptr,npts,lim_pts,error_string)
+        if error_string.value != b'':
+            raise ValueError(error_string.value.decode())
 
     def set_mirror_slosh(self,n_exp=None,b_turn=None,z_throat=None):
         r'''! Update anisotropy exponent `a` when dipole mode is used, calling with no arguments
