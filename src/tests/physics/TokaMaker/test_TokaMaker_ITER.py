@@ -187,6 +187,13 @@ def trace_open_checks(mygs):
     errors.append(raises_value_error(psi=1.03)) # LSODE tracer
     mygs.settings.trace_type = 3
     mygs.update_settings()
+    # With zero flux the plasma bounds are equal (finite) and not usable: "psi" raises an exception, the flux of a
+    # "pt" start is undefined, and the trace stalls as there is no poloidal field
+    mygs.set_psi(np.zeros_like(mygs.get_psi(False)),update_bounds=True)
+    errors.append(mygs.psi_bounds[0] == mygs.psi_bounds[1])
+    errors.append(raises_value_error(psi=1.03))
+    pts_e, _, err_e, info_e = mygs.trace_open_surf(pt=pts_f[0],full_output=True)
+    errors.append(pts_e is None and err_e == -3 and info_e['psi'] is None)
     results['errors'] = errors
     return results
 

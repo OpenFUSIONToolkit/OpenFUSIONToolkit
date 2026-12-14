@@ -3883,7 +3883,7 @@ IF(self%o_point(1)<0.d0)THEN
   self%plasma_bounds(1)=MAXVAL(psi_vals) !MINVAL(psiv%v)
   self%plasma_bounds(2)=MAXVAL(psi_vals)
   self%nx_points=0
-  self%o_point=[0.5d0, 0.d0]
+  self%o_point=[(device%rmin+device%rmax)/2.d0, 0.d0]
   DEALLOCATE(psi_vals)
   RETURN
 END IF
@@ -5026,7 +5026,7 @@ end subroutine gs_trace_surf
 !! - `-5`: Starting point is not in the plasma region
 !! - `-6`: Starting point is inside the LCFS
 !! - `-7`: `psi_start` not found on the outboard midplane within the plasma region
-!! - `-8`: Plasma bounds are not available (`psi_start` cannot be used)
+!! - `-8`: Plasma bounds are not available, eg. no O-point (`psi_start` cannot be used)
 !! - `-9`: Tracer type is not the Runge-Kutta tracer (`trace_type=3`)
 !------------------------------------------------------------------------------
 SUBROUTINE gs_trace_fl(gseq,psi_start,pt,direction,maxsteps,points,npoints,status)
@@ -5054,7 +5054,8 @@ IF(gseq%device%trace_type/=3)THEN
 END IF
 gop=0.d0
 smesh=>gseq%device%fe_rep%mesh
-have_bounds=ALL(ABS(gseq%plasma_bounds)<=1.d98)
+!---Bounds are equal (finite) if no O-point was found
+have_bounds=ALL(ABS(gseq%plasma_bounds)<=1.d98).AND.(gseq%plasma_bounds(2)>gseq%plasma_bounds(1))
 x1=gseq%plasma_bounds(1); x2=gseq%plasma_bounds(2)
 psi_int%u=>gseq%psi
 CALL psi_int%setup(gseq%device%fe_rep)

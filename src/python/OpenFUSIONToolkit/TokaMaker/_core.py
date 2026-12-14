@@ -3690,6 +3690,11 @@ class TokaMaker_equilibrium():
          - `-6`: The starting point is inside the LCFS
          - `-7`: `psi` was not found on the outboard midplane within the plasma region
 
+        Invalid arguments raise `ValueError` instead of returning a negative flag: both or neither of `psi` and
+        `pt`, `psi` inside the LCFS, `pt` with R <= 0, `maxsteps` below 100, or an unknown `direction`. This also
+        applies if a tracer other than Runge-Kutta is selected (`settings.trace_type`), or if `psi` is given when the
+        plasma bounds are not available (eg. no O-point was found, as in a vacuum solution).
+
         @param psi Starting flux surface \f$\hat{\psi}\f$ (outside the LCFS); the starting point is the
         first location on the outboard midplane (\f$ Z = Z_{axis} \f$) moving outward from the O-point where
         this value is reached
