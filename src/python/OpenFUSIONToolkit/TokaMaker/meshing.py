@@ -534,6 +534,42 @@ class gs_Domain:
                 vac_id += 1
         return cond_list
 
+    def _get_boundary_contour(self,merge_thresh):
+        '''! Get the contour of the automatically generated boundary region
+
+        The contour is the rectangle [0,rextent] x [zextents[0],zextents[1]], with an extra point wherever
+        another region has a point on one of its edges (eg. where the plasma meets the axis, R = 0). This way
+        any region edge that lies along the rectangle shares its end points with it and is merged when meshing.
+
+        @param merge_thresh Distance threshold for treating points as on an edge and as distinct from each other
+        @result Contour points, counter-clockwise from (0,zextents[0]) [n,2]
+        '''
+        corners = numpy.asarray([
+            [0.0,          self.zextents[0]],
+            [self.rextent, self.zextents[0]],
+            [self.rextent, self.zextents[1]],
+            [0.0,          self.zextents[1]]
+        ])
+        contour = []
+        for i in range(4):
+            start = corners[i,:]
+            end = corners[(i+1) % 4,:]
+            length = numpy.linalg.norm(end-start)
+            that = (end-start)/length
+            edge_pts = []
+            for region in self.regions:
+                for pt in region._points:
+                    dist_along = numpy.dot(pt-start,that)
+                    dist_normal = abs(that[0]*(pt[1]-start[1]) - that[1]*(pt[0]-start[0]))
+                    if (dist_normal < merge_thresh) and (dist_along > merge_thresh) and (dist_along < length-merge_thresh):
+                        edge_pts.append([dist_along, pt[0], pt[1]])
+            edge_pts.sort()
+            contour.append([start[0], start[1]])
+            for j, edge_pt in enumerate(edge_pts):
+                if (j == 0) or (edge_pt[0]-edge_pts[j-1][0] > merge_thresh):
+                    contour.append(edge_pt[1:])
+        return numpy.asarray(contour)
+
     def build_mesh(self,debug=False,merge_thresh=1.E-4,require_boundary=True,setup_only=False,cubit_path=None,cubit_gradation=1.05):
         '''! Build mesh for specified domains
 
@@ -568,13 +604,15 @@ class gs_Domain:
                     vac_dx = self.region_info[self.boundary_reg]['dx']
                     if vac_dx is None:
                         raise ValueError('Resolution for region "vacuum" not defined')
-                    vac_contour = numpy.asarray([
-                        [0.0,           self.zextents[0]],
-                        [self.rextent, self.zextents[0]],
-                        [self.rextent, self.zextents[1]],
-                        [0.0,           self.zextents[1]]
-                    ])
-                    self.regions.append(Region(vac_contour,vac_dx,vac_dx,id=self.region_info[self.boundary_reg]['id']))
+                    vac_contour = self._get_boundary_contour(merge_thresh)
+                    nvac = vac_contour.shape[0]
+                    self.regions.append(Region(None,load_dict={
+                        'points': vac_contour,
+                        'segments': [[i, (i+1) % nvac] for i in range(nvac)],
+                        'id': self.region_info[self.boundary_reg]['id'],
+                        'dx_curve': vac_dx,
+                        'dx_vol': vac_dx
+                    }))
                     self.region_info[self.boundary_reg]['count'] += 1
         # Check for undefined regions
         for key in self.region_info:

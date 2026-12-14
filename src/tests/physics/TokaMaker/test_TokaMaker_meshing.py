@@ -6,6 +6,7 @@
 # TokaMaker tests: pure-Python mesh domain setup (extents, region definitions, JSON round-trip)
 import numpy as np
 import pytest
+from tokamaker_testing import mp_run  # Also adds the OFT python package to the path
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
 
 
@@ -76,3 +77,58 @@ def test_json_roundtrip(tmp_path):
     assert np.isclose(gs_load.rextent, gs_ref.rextent)
     assert np.allclose(gs_load.mesh._reg_defs, gs_ref.mesh._reg_defs)
     assert [region._small_thresh for region in gs_load.regions] == [region._small_thresh for region in gs_ref.regions]
+
+
+def polygon_area(pts):
+    '''Area of a closed polygon given by its vertices [n,2] (shoelace formula)'''
+    return 0.5*abs(np.dot(pts[:,0],np.roll(pts[:,1],-1)) - np.dot(pts[:,1],np.roll(pts[:,0],-1)))
+
+
+# Plasma region touching the axis (R = 0) along a straight edge, as in a mirror or FRC
+axis_plasma = np.array([[0.0,-0.6],[0.2,-0.6],[0.3,-0.5],[0.3,0.5],[0.2,0.6],[0.0,0.6]])
+
+
+def run_axis_mesh(extents,coil_rect,mp_q):
+    '''Mesh the axis-touching plasma and a coil (rc, zc, w, h) with an automatic boundary and report
+    the number of unassigned cells and the area of each region'''
+    gs_mesh = gs_Domain(**extents)
+    gs_mesh.define_region('air',0.1,'boundary')
+    gs_mesh.define_region('plasma',0.05,'plasma')
+    gs_mesh.define_region('coil',0.05,'coil')
+    gs_mesh.add_polygon(axis_plasma,'plasma',parent_name='air')
+    gs_mesh.add_rectangle(*coil_rect,'coil',parent_name='air')
+    mesh_pts, mesh_lc, mesh_reg = gs_mesh.build_mesh()
+    verts = mesh_pts[mesh_lc,:]
+    cell_area = 0.5*np.abs((verts[:,1,0]-verts[:,0,0])*(verts[:,2,1]-verts[:,0,1])
+        - (verts[:,2,0]-verts[:,0,0])*(verts[:,1,1]-verts[:,0,1]))
+    mp_q.put({
+        'unassigned': int(np.sum(mesh_reg <= 0)),
+        'areas': {name: float(np.sum(cell_area[mesh_reg == gs_mesh.region_info[name]['id']])) for name in ('AIR','PLASMA','COIL')},
+        'box_area': float(gs_mesh.rextent*(gs_mesh.zextents[1]-gs_mesh.zextents[0]))
+    })
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize('extents,coil_rect', (
+    ({}, (0.45,0.0,0.1,0.2)),
+    ({'rextent': 0.8, 'zextents': [-1.0, 1.0]}, (0.45,0.0,0.1,0.2)),
+    ({'rextent': 0.8, 'zextents': [-1.0, 1.0]}, (0.75,0.9,0.1,0.2))
+), ids=('default','explicit','explicit_outer_corner'))
+def test_axis_region_auto_boundary(extents,coil_rect):
+    '''A region touching R = 0 must not leave the automatic boundary region unassigned, with default or
+    explicit extents, including with a coil in the outer corner of the domain (touching both R = rextent
+    and Z = zextents[1]).
+
+    Previously the automatic boundary's edges were not split where other regions meet them, so overlapping
+    edges (eg. the plasma's and the boundary's on the axis) were resampled separately. With explicit extents
+    their points coincided, which placed the boundary region's seed point on the domain edge and left the air
+    region unassigned or crashed Triangle.
+    '''
+    result = mp_run(run_axis_mesh,(extents,coil_rect))
+    assert result is not None
+    assert result['unassigned'] == 0
+    plasma_area = polygon_area(axis_plasma)
+    assert result['areas']['PLASMA'] == pytest.approx(plasma_area, rel=1.E-10)
+    coil_area = coil_rect[2]*coil_rect[3]
+    assert result['areas']['COIL'] == pytest.approx(coil_area, rel=1.E-10)
+    assert result['areas']['AIR'] == pytest.approx(result['box_area']-plasma_area-coil_area, rel=1.E-10)
