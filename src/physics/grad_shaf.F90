@@ -207,6 +207,7 @@ TYPE :: gs_factory
   REAL(r8) :: spatial_bounds(2,2) = RESHAPE([-1.d99,1.d99,-1.d99,1.d99],[2,2]) !< Maximum R,Z extents of plasma
   REAL(r8) :: lim_zmax = 1.d99 !< Vertical position cutoff for limiter points
   REAL(r8) :: lim_area = -1.d0 !< Area inside the limiter
+  REAL(r8) :: plasma_hrms = -1.d0 !< Characteristic cell size in the plasma region (square root of the RMS cell area)
   REAL(r8) :: timing(4) = 0.d0 !< Timing for each phase of solve
   REAL(r8) :: target_weights(3) = -1.d0 !< Weight for global targets when treated as soft constraints (negative for hard constraints)
   REAL(r8) :: isoflux_grad_wt_lim = -1.d0 !< Limit for isoflux inverse gradient weighting (negative to disable)
@@ -987,6 +988,7 @@ self%lim_area=0.d0
 DO i=1,smesh%nc
   IF(smesh%reg(i)==1)self%lim_area=self%lim_area+smesh%ca(i)
 END DO
+self%plasma_hrms=SQRT(SQRT(SUM(smesh%ca**2,MASK=(smesh%reg==1))/REAL(MAX(1,COUNT(smesh%reg==1)),8)))
 !
 NULLIFY(tmp_vec,psi_vals)
 CALL self%fe_rep%vec_create(tmp_vec)
@@ -5008,26 +5010,29 @@ end subroutine gs_trace_surf
 !!
 !! The field line is traced in pseudo-time, with \f$ d\mathbf{x}/d\tau = \mathbf{B} \f$ (see
 !! `trace_layout` in @ref gs_b_interp), along with the length along the field line
-!! \f$ L = \int |B| d\tau \f$ (connection length). It is intended for open field lines outside the LCFS,
-!! which end on the boundary of the plasma region. If the maximum number of steps is reached the trace up
-!! to that point is still returned. The trace starts from `pt`, or, if `pt(1)<0`, from the
-!! first point on the outboard midplane (\f$ Z = Z_{axis} \f$, moving outward from the O-point) where
-!! the normalized flux equals `psi_start`. On output `psi_start` and `pt` both describe the starting
-!! point used.
+!! \f$ L = \int |B| d\tau \f$ (connection length), using the Runge-Kutta tracer (`trace_type=3`). It is
+!! intended for open field lines outside the LCFS, which end on the boundary of the plasma region. If the
+!! maximum number of steps is reached the trace up to that point is still returned. The trace starts from
+!! `pt`, or, if `pt(1)<0`, from the first point on the outboard midplane (\f$ Z = Z_{axis} \f$, moving
+!! outward from the O-point) where the normalized flux equals `psi_start`. On output `psi_start` and `pt`
+!! both describe the starting point used.
 !!
 !! Status on exit:
 !! - `1`: Trace left the plasma region (success)
 !! - `-1`: Maximum number of steps reached
-!! - `-2`: Trace left the mesh, or stalled, away from the boundary of the plasma region
-!! - `-3`: Starting point is not in the plasma region
-!! - `-4`: Starting point is inside the LCFS
-!! - `-5`: No plasma present (`psi_start` cannot be mapped to a point)
-!! - `-6`: `psi_start` not found on the outboard midplane within the plasma region
+!! - `-2`: A step failed away from the boundary of the plasma region
+!! - `-3`: Trace stalled away from the boundary of the plasma region
+!! - `-4`: Solution is no longer finite
+!! - `-5`: Starting point is not in the plasma region
+!! - `-6`: Starting point is inside the LCFS
+!! - `-7`: `psi_start` not found on the outboard midplane within the plasma region
+!! - `-8`: Plasma bounds are not available (`psi_start` cannot be used)
+!! - `-9`: Tracer type is not the Runge-Kutta tracer (`trace_type=3`)
 !------------------------------------------------------------------------------
 SUBROUTINE gs_trace_fl(gseq,psi_start,pt,direction,maxsteps,points,npoints,status)
 CLASS(gs_equil), TARGET, INTENT(inout) :: gseq !< G-S object
 REAL(r8), INTENT(inout) :: psi_start !< Normalized flux of the starting point (1 at the O-point, 0 at
-!! the LCFS, <0 outside the LCFS; unnormalized if no plasma is present)
+!! the LCFS, <0 outside the LCFS; `1.E99` on output if the plasma bounds are not available)
 REAL(r8), INTENT(inout) :: pt(2) !< Starting point (`pt(1)<0` to start from `psi_start`) [2]
 INTEGER(i4), INTENT(in) :: direction !< Direction of tracing (`1`: along \f$ B \f$, `-1`: against \f$ B \f$)
 INTEGER(i4), INTENT(in) :: maxsteps !< Maximum number of steps
@@ -5039,31 +5044,33 @@ TYPE(gs_b_interp), TARGET :: field
 TYPE(oft_lag_brinterp) :: psi_int
 CLASS(oft_bmesh), POINTER :: smesh
 INTEGER(i4) :: i,cell,nscan
-REAL(r8) :: f(3),gop(3,3),psi_tmp(1),x1,x2,psi_surf,pt_tmp(2),pt_last(2),psi_last,hchar
+REAL(r8) :: f(3),gop(3,3),psi_tmp(1),x1,x2,psi_surf,pt_tmp(2),pt_last(2),psi_last
 REAL(r8), PARAMETER :: tol=1.d-8
-LOGICAL :: at_bound
+LOGICAL :: at_bound,have_bounds
 npoints=0
+IF(gseq%device%trace_type/=3)THEN
+  status=-9
+  RETURN
+END IF
 gop=0.d0
+smesh=>gseq%device%fe_rep%mesh
+have_bounds=ALL(ABS(gseq%plasma_bounds)<=1.d98)
+x1=gseq%plasma_bounds(1); x2=gseq%plasma_bounds(2)
 psi_int%u=>gseq%psi
 CALL psi_int%setup(gseq%device%fe_rep)
-x1=0.d0; x2=1.d0
-IF(gseq%plasma_bounds(1)>-1.d98)THEN
-  x1=gseq%plasma_bounds(1); x2=gseq%plasma_bounds(2)
-END IF
 !---Map the starting flux to a point on the outboard midplane
 IF(pt(1)<0.d0)THEN
-  IF((gseq%plasma_bounds(1)<=-1.d98).OR.(gseq%o_point(1)<=0.d0))THEN
-    status=-5
+  IF(.NOT.have_bounds)THEN
+    status=-8
     CALL psi_int%delete
     RETURN
   END IF
   psi_surf=x1+(x2-x1)*psi_start
   !---Bracket the first crossing moving outward within the plasma region (sampling at most once
-  !---per characteristic mesh length, with the last sample on the region boundary), then refine
-  smesh=>gseq%device%fe_rep%mesh
-  hchar=SQRT(SQRT(SUM(smesh%ca**2)/REAL(smesh%nc,8)))
-  nscan=MAX(1,FLOOR((gseq%device%rmax-gseq%o_point(1))/hchar))
-  status=-6
+  !---per characteristic cell size in the plasma region, with the last sample on the region
+  !---boundary), then refine
+  nscan=MAX(1,FLOOR((gseq%device%rmax-gseq%o_point(1))/gseq%device%plasma_hrms))
+  status=-7
   cell=0
   pt_last=gseq%o_point
   psi_last=x2
@@ -5096,22 +5103,26 @@ IF(pt(1)<0.d0)THEN
 END IF
 !---Check the starting point
 cell=0
-CALL bmesh_findcell(gseq%device%fe_rep%mesh,cell,pt,f)
+CALL bmesh_findcell(smesh,cell,pt,f)
 IF((cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol))THEN
-  status=-3
+  status=-5
   CALL psi_int%delete
   RETURN
 END IF
 CALL psi_int%interp(cell,f,gop,psi_tmp)
 CALL psi_int%delete
-psi_start=(psi_tmp(1)-x1)/(x2-x1)
-IF(gseq%device%fe_rep%mesh%reg(cell)/=1)THEN
-  status=-3
+IF(have_bounds)THEN
+  psi_start=(psi_tmp(1)-x1)/(x2-x1)
+ELSE
+  psi_start=1.d99
+END IF
+IF(smesh%reg(cell)/=1)THEN
+  status=-5
   RETURN
 END IF
 !---Field lines inside the LCFS are closed
-IF((gseq%plasma_bounds(1)>-1.d98).AND.gs_test_bounds(gseq,pt).AND.(psi_tmp(1)>gseq%plasma_bounds(1)))THEN
-  status=-4
+IF(have_bounds.AND.gs_test_bounds(gseq,pt).AND.(psi_tmp(1)>x1))THEN
+  status=-6
   RETURN
 END IF
 !---Trace
@@ -5122,7 +5133,7 @@ active_tracer%neq=3
 active_tracer%B=>field
 active_tracer%maxsteps=maxsteps
 active_tracer%tol=gs_trace_tol(gseq%device,1.d-8,1.d-10)
-CALL tracing_fs(gseq%device%fe_rep%mesh,pt,1,direction,points,npoints)
+CALL tracing_fs(smesh,pt,1,direction,points,npoints)
 status=active_tracer%status
 CALL active_tracer%delete
 CALL field%delete()
@@ -5233,7 +5244,7 @@ integer(4), intent(in) :: cell !< Cell for interpolation
 real(8), intent(in) :: f(:) !< Position in cell in logical coord [3]
 real(8), intent(in) :: gop(3,3) !< Logical gradient vectors at f [3,3]
 real(8), intent(out) :: val(:) !< Reconstructed field at f [3]
-real(8) :: psitmp(1),gpsitmp(3),pt(3),btmp(3)
+REAL(r8) :: psitmp(1),gpsitmp(3),pt(3),btmp(3)
 logical :: in_plasma
 pt=self%equil%device%fe_rep%mesh%log2phys(cell,f)
 in_plasma=.TRUE.

@@ -25,7 +25,7 @@ type, abstract :: tracer
   integer :: neq = 2 !< Number of ODE equations to advance
   logical :: initialized = .FALSE. !< Has tracer been initialized
   logical :: inv = .FALSE. !< Perform tracing in inverse coordinates?
-  real(r8) :: dir = 1.d0 !< Sign applied to the ODE right-hand side (`1`: forward, `-1`: backward; physical coordinates only)
+  REAL(r8) :: dir = 1.d0 !< Sign applied to the ODE right-hand side (`1`: forward, `-1`: backward; physical coordinates only)
   integer(i4) :: maxsteps = 1e6 !< Maximum number of timesteps
   integer(i4) :: nsteps = 0 !< Number of timesteps taken
   integer(i4) :: cell = 0 !< Current cell containing tracer
@@ -222,21 +222,22 @@ end subroutine tracinginv_fs
 !! Starting from `pt`, which must lie in a cell of region `reg`, the ODE defined by the
 !! active tracer's interpolator is advanced in physical coordinates (`inv=.FALSE.`), where
 !! the first two components of the right-hand side give the rate of change of the
-!! position. The trace ends successfully when it leaves region `reg`, either into a cell of
-!! another region or across the boundary of the mesh. The exit point is found by bisection
-!! on a straight line between the last point in the region and the first point outside it,
-!! and is stored as the last point of the trace. Other ODE components at the exit point are
-!! linearly interpolated. If a step fails (eg. the solver steps over the boundary of the mesh)
-!! or the trace stalls, the trace ends at the boundary if a short straight-line extension of
-!! the last point leaves the region; otherwise the solver is restarted from the last point,
-!! which approaches the boundary with a small initial step.
+!! position. The active tracer must be of type @ref tracer_rk, which limits each step to the
+!! current cell so that thin regions are not stepped over. The trace ends successfully when
+!! it leaves region `reg`, either into a cell of another region or across the boundary of
+!! the mesh. The exit point is found by bisection on a straight line between the last point
+!! in the region and the first point outside it, and is stored as the last point of the
+!! trace. Other ODE components at the exit point are linearly interpolated. Steps that fail,
+!! or a trace that stalls, at the boundary of the mesh are detected with a short
+!! straight-line extension of the last point; otherwise the trace stops with an error status.
 !!
 !! Status on exit (`active_tracer%status`):
 !! - `1`: Trace left region `reg` (success)
 !! - `-1`: Maximum number of steps (`active_tracer%maxsteps`) reached
-!! - `-2`: Trace left the mesh, or stalled, away from the boundary of region `reg` (or the solution
-!! is no longer finite)
-!! - `-3`: Starting point is not in region `reg`
+!! - `-2`: A step failed away from the boundary of region `reg`
+!! - `-3`: Trace stalled (no progress over several steps) away from the boundary of region `reg`
+!! - `-4`: Solution is no longer finite (eg. due to a vanishing field)
+!! - `-5`: Starting point is not in region `reg`
 !------------------------------------------------------------------------------
 SUBROUTINE tracing_fs(mesh,pt,reg,direction,ptout,npts)
 CLASS(oft_bmesh), TARGET, INTENT(in) :: mesh !< Mesh for tracing
@@ -246,12 +247,16 @@ INTEGER(i4), INTENT(in) :: direction !< Direction of tracing (`1`: along the fie
 REAL(r8), OPTIONAL, INTENT(inout) :: ptout(:,:) !< Path parameter and ODE solution at each point [1+neq,maxsteps+2]
 !! (only the leading `SIZE(ptout,1)-1` components of the solution are stored)
 INTEGER(i4), OPTIONAL, INTENT(out) :: npts !< Number of points stored in `ptout`
-INTEGER(i4) :: i,np,nv,nstall,nrestart,nsteps,cell,celltmp
-INTEGER(i4), PARAMETER :: maxrestart=50 !< Maximum number of solver restarts after failed steps
+INTEGER(i4) :: i,np,nv,nstall,cell,celltmp
+INTEGER(i4), PARAMETER :: maxstall=10 !< Number of consecutive steps without progress treated as a stall
 REAL(r8) :: tp,frac,hcell,dist,ynew(2),yprobe(2)
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: vp,dvp
-LOGICAL :: step_ok,inside
 !---
+SELECT TYPE(this=>active_tracer)
+CLASS IS(tracer_rk)
+CLASS DEFAULT
+  CALL oft_abort('Active tracer must be of type "tracer_rk"','tracing_fs',__FILE__)
+END SELECT
 np=0
 nv=0
 IF(PRESENT(ptout))THEN
@@ -262,7 +267,7 @@ END IF
 !---Check starting point
 cell=0
 IF(.NOT.tracing_in_region(mesh,cell,pt,reg))THEN
-  active_tracer%status=-3
+  active_tracer%status=-5
   IF(PRESENT(npts))npts=0
   RETURN
 END IF
@@ -277,28 +282,22 @@ ALLOCATE(vp(active_tracer%neq),dvp(active_tracer%neq))
 IF(PRESENT(ptout))CALL store_point(active_tracer%t,active_tracer%v)
 !---Trace until the field line leaves the region
 nstall=0
-nrestart=0
 DO WHILE(active_tracer%nsteps<active_tracer%maxsteps)
   vp=active_tracer%v
   dvp=active_tracer%dv
   tp=active_tracer%t
   CALL active_tracer%step
-  !---Stop if the solution is no longer finite (eg. a vanishing field)
+  !---Stop if the solution is no longer finite
   IF((.NOT.(ABS(active_tracer%t)<HUGE(1.d0))).OR.(.NOT.ALL(ABS(active_tracer%v)<HUGE(1.d0))))THEN
-    active_tracer%status=-2
+    active_tracer%status=-4
     EXIT
   END IF
-  step_ok=(active_tracer%status>=0).AND.(active_tracer%cell/=0)
-  IF(step_ok)THEN
-    !---Check if the trace has left the region
+  IF(active_tracer%status>=0)THEN
+    !---Check if the trace has left the region (the RK tracer evaluates the field, and locates the
+    !---cell, at the end of each accepted step)
     ynew=active_tracer%v(1:2)
     celltmp=active_tracer%cell
-    IF(ALL(active_tracer%y==ynew))THEN ! Cell is known if the field was last evaluated at the new point
-      inside=tracing_in_region(mesh,celltmp,ynew,reg,active_tracer%f)
-    ELSE
-      inside=tracing_in_region(mesh,celltmp,ynew,reg)
-    END IF
-    IF(.NOT.inside)THEN
+    IF(.NOT.tracing_in_region(mesh,celltmp,ynew,reg,active_tracer%f))THEN
       frac=tracing_region_bisect(mesh,vp(1:2),ynew,reg)
       active_tracer%t=tp+frac*(active_tracer%t-tp)
       active_tracer%v=vp+frac*(active_tracer%v-vp)
@@ -308,20 +307,20 @@ DO WHILE(active_tracer%nsteps<active_tracer%maxsteps)
     END IF
     IF(PRESENT(ptout))CALL store_point(active_tracer%t,active_tracer%v)
     !---Single short steps are allowed, as steps limited at cell boundaries can be very short
-    !---where the trace passes close to a vertex (or in space, where the field vanishes)
+    !---where the trace passes close to a vertex
     IF((active_tracer%t-tp<active_tracer%tol*1.d-4).OR.(ALL(ynew==vp(1:2))))THEN
       nstall=nstall+1
     ELSE
       nstall=0
     END IF
-    IF(nstall<10)CYCLE
-    !---Trace stalled, handle as a failed step from the current point
+    IF(nstall<maxstall)CYCLE
+    !---Trace stalled, check for the boundary of the mesh from the current point
     vp=active_tracer%v
     dvp=active_tracer%dv
     tp=active_tracer%t
   END IF
-  !---Step failed (eg. left the mesh) or stalled: check if the last point lies on the boundary
-  !---of the region, with the trace heading out of it
+  !---Step failed or trace stalled: the trace has left the mesh if a short straight-line
+  !---extension of the last point leaves the region
   IF(SUM(dvp(1:2)**2)>0.d0)THEN
     celltmp=0
     CALL bmesh_findcell(mesh,celltmp,vp(1:2))
@@ -343,24 +342,7 @@ DO WHILE(active_tracer%nsteps<active_tracer%maxsteps)
       EXIT
     END IF
   END IF
-  !---Not at the boundary: restart the ODE solver from the last point, which takes a small
-  !---initial step (approaches the boundary of the mesh if the solver steps over it)
-  IF(nrestart<maxrestart)THEN
-    nrestart=nrestart+1
-    nsteps=active_tracer%nsteps
-    celltmp=0
-    IF(.NOT.tracing_in_region(mesh,celltmp,vp(1:2),reg))celltmp=0
-    CALL active_tracer%setup(vp(1:2),celltmp)
-    active_tracer%tmax=1.d30
-    active_tracer%t=tp
-    active_tracer%v=vp
-    active_tracer%dv=dvp
-    active_tracer%nsteps=nsteps
-    active_tracer%status=0
-    nstall=0
-    CYCLE
-  END IF
-  active_tracer%status=-2
+  active_tracer%status=MERGE(-3,-2,nstall>=maxstall)
   EXIT
 END DO
 IF((active_tracer%status==0).AND.(active_tracer%nsteps>=active_tracer%maxsteps))active_tracer%status=-1

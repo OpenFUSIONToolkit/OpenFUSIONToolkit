@@ -1610,7 +1610,7 @@ END SUBROUTINE tokamaker_trace_surf
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_trace_fl(tMaker_equil_ptr,psi_start,pt,direction,maxsteps,points,npoints,status,error_str) BIND(C,NAME="tokamaker_trace_fl")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
-REAL(c_double), INTENT(inout) :: psi_start !< Normalized flux of the starting point (eg. 0 for LCFS, <0 outside the LCFS)
+REAL(c_double), INTENT(inout) :: psi_start !< Normalized flux of the starting point (eg. 0 for LCFS, <0 outside the LCFS; `1.E99` on output if the plasma bounds are not available)
 REAL(c_double), INTENT(inout) :: pt(2) !< Starting point (`pt(1)<0` to start from `psi_start` on the outboard midplane) [2]
 INTEGER(c_int), VALUE, INTENT(in) :: direction !< Direction of tracing (`1`: along B, `-1`: against B)
 INTEGER(c_int), VALUE, INTENT(in) :: maxsteps !< Maximum number of steps
@@ -1631,6 +1631,12 @@ IF(maxsteps<=0)THEN
   RETURN
 END IF
 CALL gs_trace_fl(tMaker_equil_obj,psi_start,pt,direction,maxsteps,points,npoints,status)
+SELECT CASE(status)
+  CASE(-8)
+    CALL copy_string('"psi" can only be used when the plasma bounds (LCFS) are available (specify "pt" instead)',error_str)
+  CASE(-9)
+    CALL copy_string('Open field-line tracing requires the Runge-Kutta tracer ("trace_type=3")',error_str)
+END SELECT
 END SUBROUTINE tokamaker_trace_fl
 !---------------------------------------------------------------------------------
 !> Compute q profile and related quantities

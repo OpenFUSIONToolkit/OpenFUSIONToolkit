@@ -160,23 +160,33 @@ def trace_open_checks(mygs):
     results['l_pol'] = [-np.sum(np.linalg.norm(np.diff(pts_b,axis=0),axis=1)),
                         np.sum(np.linalg.norm(np.diff(pts_f,axis=0),axis=1))]
     # Traces reaching the maximum number of steps return the partial trace, flagged by its number of steps
-    pts_m, l_m, err_m = mygs.trace_open_surf(psi=1.03,direction='forward',maxsteps=10)
-    pts_mb, _, err_mb = mygs.trace_open_surf(psi=1.03,direction='both',maxsteps=10)
-    results['maxsteps'] = bool(err_m == 10 and pts_m.shape == (11,2) and l_m.shape == (11,)
-                               and np.array_equal(pts_m,pts_f[:11]) and np.array_equal(l_m,l_f[:11])
-                               and err_mb == 20 and pts_mb.shape == (21,2))
-    # Invalid starting locations
+    pts_m, l_m, err_m = mygs.trace_open_surf(psi=1.03,direction='backward',maxsteps=100)
+    pts_mb, _, err_mb = mygs.trace_open_surf(psi=1.03,direction='both',maxsteps=100)
+    results['maxsteps'] = bool(pts_b.shape[0] > 101 and err_m == 100 and pts_m.shape == (101,2) and l_m.shape == (101,)
+                               and np.array_equal(pts_m,pts_b[:101]) and np.array_equal(l_m,l_b[:101])
+                               and err_mb >= 100 and err_mb == pts_mb.shape[0]-1)
+    # Invalid starting locations return negative error flags
     errors = []
-    for kwargs, err_exp in (({'pt': mygs.o_point+[0.5,0.0]}, -4), # Inside the LCFS
-                            ({'pt': [1.0,0.0]}, -3), # Outside the plasma region
-                            ({'psi': 1.2}, -6)): # Beyond the wall on the outboard midplane
+    for kwargs, err_exp in (({'pt': mygs.o_point+[0.5,0.0]}, -6), # Inside the LCFS
+                            ({'pt': [1.0,0.0]}, -5), # Outside the plasma region
+                            ({'psi': 1.2}, -7)): # Beyond the wall on the outboard midplane
         pts_e, l_e, err_e = mygs.trace_open_surf(**kwargs)
         errors.append(pts_e is None and l_e is None and err_e == err_exp)
-    try:
-        mygs.trace_open_surf(psi=0.9)
-        errors.append(False)
-    except ValueError:
-        errors.append(True)
+    # Invalid arguments and tracer type raise an exception
+    def raises_value_error(**kwargs):
+        try:
+            mygs.trace_open_surf(**kwargs)
+        except ValueError:
+            return True
+        return False
+    errors.append(raises_value_error(psi=0.9)) # Inside the LCFS
+    errors.append(raises_value_error(pt=[-1.0,0.0])) # Negative R
+    errors.append(raises_value_error(psi=1.03,maxsteps=99)) # Too few steps
+    mygs.settings.trace_type = 1
+    mygs.update_settings()
+    errors.append(raises_value_error(psi=1.03)) # LSODE tracer
+    mygs.settings.trace_type = 3
+    mygs.update_settings()
     results['errors'] = errors
     return results
 
@@ -284,7 +294,8 @@ def test_ITER_trace_open(order):
     '''Open field lines outside the LCFS of the ITER equilibrium (psi_N = 1.03 on the outboard midplane), traced
     in each direction to the boundary of the plasma region: the flux is constant along the trace, the ends lie on
     the region boundary, the end points, poloidal lengths, and lengths along the field line match reference values,
-    traces reaching the maximum number of steps are returned, and invalid starts return the expected error flags'''
+    traces reaching the maximum number of steps are returned, invalid starts return the expected error flags, and
+    invalid arguments (or a tracer other than Runge-Kutta) raise ValueError'''
     exp_dict = [
         {
             'ends': [4.401986412, -3.422618892, 5.748305317, -3.456074686],

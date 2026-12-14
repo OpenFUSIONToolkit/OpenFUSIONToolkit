@@ -3675,18 +3675,20 @@ class TokaMaker_equilibrium():
         boundary of the plasma region (eg. a limiter or divertor target), which is included as the last
         point of the trace. The length along the field line (connection length) from the starting point is
         computed during the trace. Field lines inside the LCFS are closed and cannot be traced with this
-        method (see @ref trace_surf).
+        method (see @ref trace_surf). Tracing requires the Runge-Kutta tracer (`settings.trace_type=3`, the
+        default).
 
         The returned error flag is:
          - `0`: Success, the trace left the plasma region
          - `>0`: The maximum number of steps was reached in at least one direction before the trace left
            the plasma region; the (incomplete) trace is still returned and the flag is the number of steps
            in the returned trace
-         - `-2`: The trace left the mesh, or stalled, away from the boundary of the plasma region
-         - `-3`: The starting point is not in the plasma region
-         - `-4`: The starting point is inside the LCFS
-         - `-5`: No plasma is present, so `psi` cannot be mapped to a starting point (use `pt` instead)
-         - `-6`: `psi` was not found on the outboard midplane within the plasma region
+         - `-2`: A step failed away from the boundary of the plasma region
+         - `-3`: The trace stalled (no progress over several steps) away from the boundary of the plasma region
+         - `-4`: The solution is no longer finite (eg. due to a vanishing field)
+         - `-5`: The starting point is not in the plasma region
+         - `-6`: The starting point is inside the LCFS
+         - `-7`: `psi` was not found on the outboard midplane within the plasma region
 
         @param psi Starting flux surface \f$\hat{\psi}\f$ (outside the LCFS); the starting point is the
         first location on the outboard midplane (\f$ Z = Z_{axis} \f$) moving outward from the O-point where
@@ -3694,8 +3696,9 @@ class TokaMaker_equilibrium():
         @param pt Starting point [R,Z] (used instead of `psi`)
         @param direction Direction of tracing: 'forward' (along \f$ B \f$), 'backward' (against \f$ B \f$),
         or 'both' (both directions joined at the starting point, ordered from the backward end to the forward end)
-        @param maxsteps Maximum number of tracer steps in each direction
-        @param full_output Also return a dictionary with the starting point used ('psi': \f$\hat{\psi}\f$, 'pt': [R,Z])
+        @param maxsteps Maximum number of tracer steps in each direction (at least 100)
+        @param full_output Also return a dictionary with the starting point used ('psi': \f$\hat{\psi}\f$, or None if
+        the plasma bounds are not available, 'pt': [R,Z])
         @result Points on the field line [:,2], length along the field line from the starting point [:] (negative
         in the backward direction) [m], error flag (see above), dictionary (if `full_output`); the points and
         lengths are `None` if the error flag is negative
@@ -3706,8 +3709,8 @@ class TokaMaker_equilibrium():
         if direction not in directions:
             raise ValueError('Invalid "direction", must be one of "forward", "backward", or "both"')
         maxsteps = int(maxsteps)
-        if maxsteps <= 0:
-            raise ValueError('"maxsteps" must be positive')
+        if maxsteps < 100:
+            raise ValueError('"maxsteps" must be at least 100')
         if psi is not None:
             if self.psi_convention == 0:
                 psi = 1.0-psi
@@ -3720,6 +3723,8 @@ class TokaMaker_equilibrium():
             pt_start = numpy.array(pt, dtype=numpy.float64)
             if pt_start.shape != (2,):
                 raise ValueError('"pt" must be a two element array [R,Z]')
+            if pt_start[0] <= 0.0:
+                raise ValueError('"pt" must have R > 0')
         error_string = self._oft_env.get_c_errorbuff()
         traces = {}
         hit_maxsteps = False
@@ -3753,7 +3758,9 @@ class TokaMaker_equilibrium():
                 error_flag = pts.shape[0]-1
         if full_output:
             psi_out = psi_start.value
-            if self.psi_convention == 0:
+            if abs(psi_out) > 1.E98: # Plasma bounds not available
+                psi_out = None
+            elif self.psi_convention == 0:
                 psi_out = 1.0-psi_out
             info = {'psi': psi_out, 'pt': pt_start.copy()}
             return pts, l_par, error_flag, info
