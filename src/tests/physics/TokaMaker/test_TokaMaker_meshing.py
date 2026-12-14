@@ -4,8 +4,12 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # TokaMaker tests: pure-Python mesh domain setup (extents, region definitions, JSON round-trip)
+import os
+import sys
 import numpy as np
 import pytest
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
+import oft_testing # noqa: F401 (adds the build-tree python directory to sys.path)
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
 
 
@@ -76,3 +80,61 @@ def test_json_roundtrip(tmp_path):
     assert np.isclose(gs_load.rextent, gs_ref.rextent)
     assert np.allclose(gs_load.mesh._reg_defs, gs_ref.mesh._reg_defs)
     assert [region._small_thresh for region in gs_load.regions] == [region._small_thresh for region in gs_ref.regions]
+
+
+# Pairs of regions whose boundaries share only part of a curve segment (between corners)
+SHARED_SEGMENT_CASES = {
+    # B's foot lies on A's straight top edge: B's segment is contained in A's
+    'contained': {
+        'A': [[1.0,-0.5],[1.4,-0.5],[1.4,0.0],[1.25,0.0],[1.15,0.0],[1.0,0.0]],
+        'B': [[1.15,0.0],[1.25,0.0],[1.25,0.1],[1.15,0.1]]
+    },
+    # Collinear edges that overlap on [1.3,1.4], each extending beyond the overlap on opposite sides
+    'staggered': {
+        'A': [[1.0,-0.5],[1.4,-0.5],[1.4,0.0],[1.3,0.0],[1.0,0.0]],
+        'B': [[1.3,0.0],[1.4,0.0],[1.6,0.0],[1.6,0.1],[1.3,0.1]]
+    },
+    # Curves sharing a middle stretch, both extending beyond it, with an enclosed vacuum pocket between them
+    'pocket': {
+        'A': [[1.0,0.0],[1.1,0.05],[1.2,0.0],[1.3,0.0],[1.3,0.1],[1.0,0.1]],
+        'B': [[1.0,0.0],[1.0,-0.3],[1.5,-0.3],[1.5,0.0],[1.3,0.0],[1.2,0.0]],
+        'pocket': [[1.0,0.0],[1.2,0.0],[1.1,0.05]]
+    }
+}
+
+
+def polygon_area(contour):
+    '''Area of a simple polygon (shoelace formula)'''
+    contour = np.asarray(contour)
+    return 0.5*abs(np.dot(contour[:,0],np.roll(contour[:,1],-1)) - np.dot(contour[:,1],np.roll(contour[:,0],-1)))
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize('case', SHARED_SEGMENT_CASES.keys())
+@pytest.mark.parametrize('reverse', (False, True))
+def test_partial_shared_segments(case, reverse):
+    '''Regions that share part of a boundary segment must each mesh to their own area, whichever is added first.
+
+    Previously a region whose segment only partly overlapped one already added lost the
+    non-shared pieces of its boundary, so its seed point could land outside it.
+    '''
+    geom = SHARED_SEGMENT_CASES[case]
+    order = ['A', 'B'][::-1] if reverse else ['A', 'B']
+    gs_mesh = gs_Domain(rextent=2.0, zextents=[-1.0, 1.0])
+    gs_mesh.define_region('air',0.1,'boundary')
+    gs_mesh.define_region('plasma',0.02,'plasma')
+    gs_mesh.define_region('A',0.02,'conductor',eta=1.E-6)
+    gs_mesh.define_region('B',0.02,'conductor',eta=1.E-6)
+    gs_mesh.add_rectangle(0.5,0.0,0.2,0.2,'plasma')
+    for name in order:
+        gs_mesh.add_polygon(geom[name],name)
+    if 'pocket' in geom:
+        gs_mesh.define_region('pocket',0.02,'vacuum')
+        gs_mesh.add_enclosed(np.mean(geom['pocket'],axis=0),'pocket')
+    mesh_pts, mesh_lc, mesh_reg = gs_mesh.build_mesh()
+    d1 = mesh_pts[mesh_lc[:,1],:] - mesh_pts[mesh_lc[:,0],:]
+    d2 = mesh_pts[mesh_lc[:,2],:] - mesh_pts[mesh_lc[:,0],:]
+    cell_area = 0.5*np.abs(d1[:,0]*d2[:,1] - d1[:,1]*d2[:,0])
+    for name, contour in geom.items():
+        reg_area = cell_area[mesh_reg == gs_mesh.region_info[name.upper()]['id']].sum()
+        assert np.isclose(reg_area, polygon_area(contour), rtol=1.E-8, atol=0.0), name

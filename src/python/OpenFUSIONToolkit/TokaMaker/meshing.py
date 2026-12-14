@@ -838,6 +838,16 @@ def load_gs_mesh(filename,use_hdf5=True):
         return pts, tris, regions, coil_dict, cond_dict
 
 
+def _edge_key(ipt,jpt):
+    '''! Get orientation-independent key for the boundary edge between two points
+
+    @param ipt Index of first point
+    @param jpt Index of second point
+    @result Key tuple (min index, max index)
+    '''
+    return (min(ipt,jpt), max(ipt,jpt))
+
+
 class Mesh:
     '''! Mesh builder class for triangle library'''
     def __init__(self,region_list,merge_thresh=1.E-4,debug=False,extra_reg_defs=None):
@@ -848,143 +858,94 @@ class Mesh:
         '''
         self._merge_thresh = merge_thresh
         self._unique_points = []
-        self._reg_seg_map = []
-        self._segments = []
         print('Assembling regions:')
-        # Build list of unique points
+        # Map region points to unique points, merging points closer than merge_thresh
+        reg_chains = []
+        for ireg, region in enumerate(region_list):
+            reg_pt_map = [-1 for _ in range(region._points.shape[0])]
+            chains = []
+            for tmp_pts in region._segments:
+                for reg_id in tmp_pts:
+                    if reg_pt_map[reg_id] >= 0:
+                        continue
+                    reg_pt = region._points[reg_id,:]
+                    for jpt, unique_pt in enumerate(self._unique_points):
+                        if numpy.linalg.norm(reg_pt-unique_pt) < merge_thresh:
+                            if debug:
+                                print('  Merging points:',ireg,reg_id,jpt,reg_pt,unique_pt)
+                            reg_pt_map[reg_id] = jpt
+                            break
+                    else:
+                        reg_pt_map[reg_id] = len(self._unique_points)
+                        self._unique_points.append(reg_pt)
+                # Drop repeated points left by merging
+                chain = [reg_pt_map[tmp_pts[0]],]
+                for reg_id in tmp_pts[1:]:
+                    if reg_pt_map[reg_id] != chain[-1]:
+                        chain.append(reg_pt_map[reg_id])
+                if len(chain) > 1:
+                    chains.append(chain)
+            reg_chains.append(chains)
+        # Record which region curve segments use each boundary edge
+        edge_owners = {}
+        for ireg, chains in enumerate(reg_chains):
+            for ichain, chain in enumerate(chains):
+                for i in range(len(chain)-1):
+                    owners = edge_owners.setdefault(_edge_key(chain[i],chain[i+1]), [])
+                    if (ireg,ichain) not in owners:
+                        owners.append((ireg,ichain))
+        # Split curves wherever the set of curves sharing an edge changes, so that each shared
+        # stretch of boundary becomes a single segment used by every region it bounds
+        vertex_edges = {}
+        for key in edge_owners:
+            vertex_edges.setdefault(key[0],[]).append(key)
+            vertex_edges.setdefault(key[1],[]).append(key)
+        break_pts = set()
+        for chains in reg_chains:
+            for chain in chains:
+                break_pts.add(chain[0])
+                break_pts.add(chain[-1])
+        for ipt, edges in vertex_edges.items():
+            if len(edges) != 2:
+                break_pts.add(ipt)
+            elif set(edge_owners[edges[0]]) != set(edge_owners[edges[1]]):
+                break_pts.add(ipt)
+        # Build unique segments and the (segment, reversed) boundary loop of each region
+        self._segments = []
+        self._reg_seg_map = []
+        edge_seg = {}
         for ireg, region in enumerate(region_list):
             local_seg_map = []
-            reg_pt_map = [i+len(self._unique_points) for i in range(region._points.shape[0])]
-            ilocal = len(self._unique_points)-1
-            seg_start = len(self._segments)
-            for reg_seg, tmp_pts in enumerate(region._segments):
-                tmp_pt_map = [reg_pt_map[i] for i in tmp_pts]
-                for ipt, reg_id in enumerate(tmp_pts):
-                    reg_pt = region._points[reg_id,:]
-                    if reg_pt_map[reg_id] > len(self._unique_points)-1:
-                        for jpt, unique_pt in enumerate(self._unique_points):
-                            if numpy.linalg.norm(reg_pt-unique_pt) < merge_thresh:
-                                if debug:
-                                    print('  Merging points:',ireg,reg_pt_map[reg_id],jpt,reg_pt,unique_pt)
-                                tmp_pt_map[ipt] = jpt
-                                reg_pt_map[reg_id] = jpt
-                                break
-                        else:
-                            ilocal += 1
-                            tmp_pt_map[ipt] = ilocal
-                            reg_pt_map[reg_id] = ilocal
-                            self._unique_points.append(reg_pt)
-                for iseg, segment in enumerate(self._segments):
-                    nOverlap = 0
-                    for i in range(len(segment[0])):
-                        test_pt = segment[0][i-1]
-                        matches = [j for j,x in enumerate(tmp_pt_map) if x==test_pt]
-                        if len(matches) > 0:
-                            test_pt2 = segment[0][i]
-                            for match in [j for j,x in enumerate(tmp_pt_map) if x==test_pt2]:
-                                if (match-1 in matches) or (match+1 in matches):
-                                    nOverlap += 1
-                    if (nOverlap == len(tmp_pts)-1) and (len(tmp_pts) == len(segment[0])): # Full overlap
-                        # Look forward
-                        for i,test_pt in enumerate(segment[0]):
-                            if tmp_pt_map[i] != test_pt:
-                                break
-                        else: # Matched segment
-                            if debug:
-                                print('  Merging curve segments:',ireg,iseg)
-                            segment[1] = min(segment[1],region._dx_curve)
-                            segment[2] = min(segment[2],region._small_thresh)
-                            local_seg_map.append(iseg)
-                            break
-                        # Look backward
-                        for i,test_pt in enumerate(segment[0]):
-                            if tmp_pt_map[-i-1] != test_pt:
-                                break
-                        else: # Matched segment
-                            if debug:
-                                print('  Merging curve segments:',ireg,iseg)
-                            segment[1] = min(segment[1],region._dx_curve)
-                            segment[2] = min(segment[2],region._small_thresh)
-                            local_seg_map.append(-iseg)
-                            break
-                    elif (nOverlap >= 1) and (iseg < seg_start): # Partial match (ignore if same region)
+            for chain in reg_chains[ireg]:
+                istart = 0
+                for i in range(1,len(chain)):
+                    if (i < len(chain)-1) and (chain[i] not in break_pts):
+                        continue
+                    piece = chain[istart:i+1]
+                    istart = i
+                    key = _edge_key(piece[0],piece[1])
+                    iseg = edge_seg.get(key, None)
+                    if iseg is None:
+                        owners = [region_list[jreg] for jreg, _ in edge_owners[key]]
+                        self._segments.append([
+                            piece,
+                            min([owner._dx_curve for owner in owners]),
+                            min([owner._small_thresh for owner in owners])
+                        ])
+                        iseg = len(self._segments)-1
+                        for j in range(len(piece)-1):
+                            edge_seg[_edge_key(piece[j],piece[j+1])] = iseg
+                        local_seg_map.append((iseg, False))
+                    else:
                         if debug:
-                            print('  Merging partially overlapping curve segments:',nOverlap,ireg,reg_seg,iseg)
-                        if len(tmp_pts) < len(segment[0]):
-                            overlap_start = len(segment[0])
-                            overlap_end = -1
-                            first_pt = -1
-                            for i, test_pt in enumerate(segment[0]):
-                                if test_pt in tmp_pt_map:
-                                    overlap_start = min(overlap_start,i)
-                                    overlap_end = max(overlap_end,i)
-                                    if first_pt < 0 :
-                                        first_pt = tmp_pt_map.index(test_pt)
-                            segment_split = [iseg, -1, -1]
-                            if overlap_start > 0:
-                                self._segments.append([segment[0][:overlap_start+1], segment[1], segment[2]])
-                                segment_split[1] = len(self._segments)-1
-                            if overlap_end < len(segment[0])-1:
-                                self._segments.append([segment[0][overlap_end:], segment[1], segment[2]])
-                                segment_split[2] = len(self._segments)-1
-                            segment[0] = segment[0][overlap_start:overlap_end+1]
-                            segment[1] = min(segment[1],region._dx_curve)
-                            segment[2] = min(segment[2],region._small_thresh)
-                            #
-                            for reg_seg_map in self._reg_seg_map:
-                                try:
-                                    ifound = reg_seg_map.index(iseg)
-                                    if segment_split[1] >= 0:
-                                        reg_seg_map.insert(ifound,segment_split[1])
-                                        ifound += 1
-                                    if segment_split[2] >= 0:
-                                        reg_seg_map.insert(ifound+1,segment_split[2])
-                                except ValueError:
-                                    ifound = -1
-                                    pass
-                                try:
-                                    ifound = reg_seg_map.index(-iseg)
-                                    if ifound >= 0:
-                                        if segment_split[2] >= 0:
-                                            reg_seg_map.insert(ifound,-segment_split[2])
-                                            ifound += 1
-                                        if segment_split[1] >= 0:
-                                            reg_seg_map.insert(ifound+1,-segment_split[1])
-                                except ValueError:
-                                    pass
-                            #
-                            if first_pt == overlap_start:
-                                local_seg_map.append(iseg)
-                                break
-                            else:
-                                local_seg_map.append(-iseg)
-                                break
+                            print('  Merging curve segments:',ireg,iseg)
+                        seg_pts = self._segments[iseg][0]
+                        if seg_pts == piece:
+                            local_seg_map.append((iseg, False))
+                        elif seg_pts[::-1] == piece:
+                            local_seg_map.append((iseg, True))
                         else:
-                            overlap_start = len(tmp_pts)
-                            overlap_end = -1
-                            first_pt = -1
-                            for i, test_pt in enumerate(tmp_pt_map):
-                                if test_pt in segment[0]:
-                                    overlap_start = min(overlap_start,i)
-                                    overlap_end = max(overlap_end,i)
-                                    if first_pt < 0 :
-                                        first_pt = segment[0].index(test_pt)
-                            if overlap_start > 0:
-                                self._segments.append([tmp_pt_map[:overlap_start+1], region._dx_curve, region._small_thresh])
-                            if overlap_end < len(segment[0])-1:
-                                self._segments.append([tmp_pt_map[overlap_end:], region._dx_curve, region._small_thresh])
-                            segment[1] = min(segment[1],region._dx_curve)
-                            segment[2] = min(segment[2],region._small_thresh)
-                            #
-                            if first_pt == overlap_start:
-                                local_seg_map.append(iseg)
-                                break
-                            else:
-                                local_seg_map.append(-iseg)
-                                break
-                else:
-                    self._segments.append([tmp_pt_map, region._dx_curve, region._small_thresh])
-                    local_seg_map.append(len(self._segments)-1)
+                            raise ValueError('Inconsistent shared boundary segment found while assembling region {0}'.format(ireg))
             self._reg_seg_map.append(local_seg_map)
         # Resample segments
         pts_out = self._unique_points
@@ -1035,11 +996,11 @@ class Mesh:
             dmin = 1.E99
             dmax = -1.0
             reg_points = []
-            for segment in self._reg_seg_map[ireg]:
-                if segment < 0:
-                    tmp_pt_map = [entry for entry in reversed(self._resampled_segments[-segment])]
+            for iseg, reverse in self._reg_seg_map[ireg]:
+                if reverse:
+                    tmp_pt_map = self._resampled_segments[iseg][::-1]
                 else:
-                    tmp_pt_map = self._resampled_segments[segment]
+                    tmp_pt_map = self._resampled_segments[iseg]
                 for ipt, unique_id in enumerate(tmp_pt_map):
                     if ipt == len(tmp_pt_map)-1:
                         continue
