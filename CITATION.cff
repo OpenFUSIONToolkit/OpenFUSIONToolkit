@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 title: Open FUSION Toolkit
-version: '26.9'
-date-released: '2026-09-08'
+version: '26.12'
+date-released: '2026-12-15'
 type: software
 message: >-
   If you use this software, please cite it using the
@@ -9,6 +9,9 @@ message: >-
   tool-specific publication(s) listed in the
   references section.
 authors:
+  - given-names: Chris
+    family-names: Hansen
+    orcid: "https://orcid.org/0000-0001-6928-5815"
   - given-names: Anson
     family-names: Braun
   - given-names: Daniel
@@ -17,8 +20,6 @@ authors:
     family-names: Freiberger
   - given-names: Sophia
     family-names: Guizzo
-  - given-names: Chris
-    family-names: Hansen
   - given-names: Joseph
     family-names: Jerkins
   - given-names: Julia
@@ -46,8 +47,8 @@ identifiers:
     value: 10.5281/zenodo.10306801
     description: Zenodo DOI for all versions
   - type: url
-    value: "https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/releases/tag/v26.9"
-    description: The GitHub release URL for this version (26.9)
+    value: "https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/releases/tag/v26.12"
+    description: The GitHub release URL for this version (26.12)
 repository-code: 'https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit'
 url: 'https://openfusiontoolkit.github.io/OpenFUSIONToolkit/'
 license: LGPL-3.0-only
