@@ -37,6 +37,8 @@ html.dark-mode {
     max-width: 80%;
 }
 
+/* Padding and radius apply in both modes (the backdrop is transparent in light mode),
+   so the logos keep the same size and spacing when the color scheme changes */
 div.image img[src$="_logo.png"] {
     background-color: var(--oft-logo-background);
     border-radius: var(--border-radius-large);

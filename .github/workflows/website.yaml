@@ -42,8 +42,12 @@ jobs:
           pip3 install jupyter nbconvert
       
       - name: Install Doxygen
+        env:
+          # SHA-256 digest of the release asset as published by GitHub (update with the version)
+          DOXYGEN_SHA256: 14fa81bdc34171edb5f1f02b1d60e74802f0439b77fa44e592565d517d72df90
         run: |
           wget https://github.com/doxygen/doxygen/releases/download/Release_1_18_0/doxygen-1.18.0.linux.bin.tar.gz
+          echo "${DOXYGEN_SHA256}  doxygen-1.18.0.linux.bin.tar.gz" | sha256sum -c -
           tar -xzf doxygen-1.18.0.linux.bin.tar.gz
           echo "$(pwd)/doxygen-1.18.0/bin" >> $GITHUB_PATH
 
