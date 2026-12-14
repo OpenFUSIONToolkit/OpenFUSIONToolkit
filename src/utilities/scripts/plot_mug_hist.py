@@ -17,7 +17,6 @@ def get_gr(time, kin_energy, mag_energy, hist_file, use_scale=True):
     # Get growth rate for linear run
     scal_fac = None
     is_linear = False
-    energy_type = 'mag+kin'
     for line in hist_file.header:
         if (line.count('linear') > 0) and (line.count('non-linear') == 0):
             is_linear = True
@@ -26,22 +25,13 @@ def get_gr(time, kin_energy, mag_energy, hist_file, use_scale=True):
             if line.find('E0 =') > 0:
                 scal_fac = float(line.split('=')[1])
                 print("  Scale factor = {0}".format(scal_fac))
-        if scal_fac is not None:
-            if line.find('E0 type:') > 0:
-                energy_type = line.split(':')[1].strip()
     if is_linear:
         dt = time[1] - time[0]
         if scal_fac is None:
             total_energy = mag_energy + kin_energy
             return time[1:], .5*numpy.log(total_energy[1:]/total_energy[:-1])/dt
         else:
-            if energy_type == 'mag+kin':
-                total_energy = mag_energy + kin_energy
-            elif energy_type == 'mag':
-                total_energy = mag_energy
-            elif energy_type == 'kin':
-                total_energy = kin_energy
-            print("  Scale type = {0}".format(energy_type))
+            total_energy = mag_energy + kin_energy
             return time[1:], .5*numpy.log(total_energy[1:]/scal_fac)/dt
     else:
         return None
