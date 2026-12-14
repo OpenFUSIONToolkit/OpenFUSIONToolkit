@@ -88,7 +88,13 @@ _KEEP_OPTIONS = ("lab", "numeric_signs")
 
 
 def _transform_signs(cocos_in, cocos_out, keep):
-    r'''! Signs and the \f$2\pi\f$ exponent of a COCOS transform (exact integers)'''
+    r'''! Signs and the \f$2\pi\f$ exponent of a COCOS transform (exact integers)
+
+    @param cocos_in COCOS index of the input
+    @param cocos_out COCOS index of the output
+    @param keep `"lab"` or `"numeric_signs"`, see `transform_factors`
+    @result Dict of integer signs with keys `PSI`, `dPSI`, `F`, `IP`, `Q`, `BP` and the exponent `exp_Bp`
+    '''
     if keep not in _KEEP_OPTIONS:
         raise ValueError(f"keep must be one of {_KEEP_OPTIONS}, got {keep!r}")
     cc_in = cocos_params(cocos_in)
@@ -174,6 +180,12 @@ _ALIASES = {
 
 
 def _get(fields, name):
+    r'''! Look up a g-file field under either key style
+
+    @param fields Dict of g-file fields (`_read_geqdsk` or `util.read_eqdsk` keys)
+    @param name Canonical (upper-case) field name, a key of `_ALIASES`
+    @result The field's value
+    '''
     for key in _ALIASES[name]:
         if key in fields:
             return fields[key]
@@ -181,7 +193,13 @@ def _get(fields, name):
 
 
 def _scale(value, sign, exp):
-    r'''! Multiply by `sign` * (2 pi)**exp with one rounding (exact when exp == 0)'''
+    r'''! Multiply by `sign` * (2 pi)**exp with one rounding (exact when exp == 0)
+
+    @param value Scalar or array (an array is copied, never modified)
+    @param sign +1 or -1
+    @param exp Exponent of \f$2\pi\f$: -1, 0 or 1
+    @result Scaled value
+    '''
     if isinstance(value, np.ndarray):
         value = value.copy()
     if exp == 0:
@@ -192,6 +210,11 @@ def _scale(value, sign, exp):
 
 
 def _copy_fields(fields):
+    r'''! Copy a dict of g-file fields (arrays are copied, scalars shared)
+
+    @param fields Dict of g-file fields
+    @result New dict
+    '''
     return {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in fields.items()}
 
 
@@ -225,6 +248,12 @@ def convert_geqdsk(fields, cocos_in, cocos_out, *, keep="lab"):
 
 
 def _reverse(fields, classes):
+    r'''! Negate every field of the given quantity classes
+
+    @param fields Dict of g-file fields; not modified
+    @param classes Quantity classes to negate (values of `_KEY_CLASS`, e.g. `("F", "Q")`)
+    @result New dict
+    '''
     out = _copy_fields(fields)
     for key, cls in _KEY_CLASS.items():
         if key in out and cls in classes:
@@ -260,6 +289,12 @@ def reverse_bt(fields):
 # ---------------------------------------------------------------------------
 
 def _nonzero_sign(value, name):
+    r'''! Sign of a scalar that must be nonzero
+
+    @param value Scalar
+    @param name Name used in the error message
+    @result +1 or -1; raises `ValueError` if `value` is zero (or NaN)
+    '''
     s = int(np.sign(value))
     if s == 0:
         raise ValueError(f"{name} is zero; its sign is needed")
@@ -267,6 +302,11 @@ def _nonzero_sign(value, name):
 
 
 def _q_sign(qpsi):
+    r'''! The single sign of the nonzero values of \f$q\f$
+
+    @param qpsi `QPSI` profile
+    @result +1 or -1; raises `ValueError` if the nonzero values do not share one sign
+    '''
     q = np.asarray(qpsi, dtype=float)
     signs = np.unique(np.sign(q[q != 0.0]))
     if len(signs) != 1:
@@ -275,6 +315,11 @@ def _q_sign(qpsi):
 
 
 def _b0_sign(fields):
+    r'''! Sign of the toroidal field: `BCENTR`, or `FPOL` at the boundary if `BCENTR` is zero
+
+    @param fields Dict of g-file fields
+    @result +1 or -1; raises `ValueError` if both are zero
+    '''
     b0 = float(_get(fields, "BCENTR"))
     if b0 != 0.0:
         return int(np.sign(b0))
@@ -311,7 +356,14 @@ def identify_cocos(fields, *, odd_phi, psi_per_radian):
 
 
 def _derivative_sign_problem(name, deriv, values, psi):
-    r'''! Sign check of a tabulated derivative against the numerical derivative of its profile'''
+    r'''! Sign check of a tabulated derivative against the numerical derivative of its profile
+
+    @param name Field name used in the message (`PPRIME` or `FFPRIM`)
+    @param deriv Tabulated derivative with respect to \f$\psi\f$
+    @param values Profile whose derivative `deriv` should be (same length as `psi`)
+    @param psi \f$\psi\f$ grid of the profiles
+    @result Message if the two have opposite signs on the whole (a negative dot product), else `None`
+    '''
     deriv = np.asarray(deriv, dtype=float)
     num = np.gradient(np.asarray(values, dtype=float), psi)
     if not (np.any(deriv) and np.any(num)):
@@ -407,7 +459,13 @@ def _writer_plan(cocos=NATIVE_COCOS, ip_sign=1, keep=None):
 
 
 def _format_like(template, value):
-    r'''! Format `value` in the fixed-width style of the field `template` (Fortran 0.ddd or C d.ddd)'''
+    r'''! Format `value` in the fixed-width style of the field `template` (Fortran 0.ddd or C d.ddd)
+
+    @param template A 16-character number field of the file, whose style (leading digit, number of digits,
+                    exponent character) is copied
+    @param value Value to format
+    @result 16-character field
+    '''
     m = _NUM_RE.match(template.strip())
     if m is None:
         raise ValueError(f"unrecognized g-file number {template!r}")
@@ -434,7 +492,11 @@ def _format_like(template, value):
 
 
 def _negate_text(field):
-    r'''! Negate a fixed-width number by editing its sign character (zero is left as it is)'''
+    r'''! Negate a fixed-width number by editing its sign character (zero is left as it is)
+
+    @param field A 16-character number field
+    @result The negated field, of the same width
+    '''
     stripped = field.strip()
     if float(stripped.replace("D", "E").replace("d", "e")) == 0.0:
         return field
@@ -449,7 +511,12 @@ def _negate_text(field):
 
 
 def _gfile_layout(lines):
-    r'''! Line positions of the converted blocks of a g-file with packed PSIRZ (as TokaMaker writes)'''
+    r'''! Line positions of the converted blocks of a g-file with packed PSIRZ (as TokaMaker writes)
+
+    @param lines Lines of the file, without line endings
+    @result Dict of (first line, number of values) for `SCALARS`, `FPOL`, `PRES`, `FFPRIM`, `PPRIME`, `PSIRZ`
+            and `QPSI`
+    '''
     tokens = lines[0][48:].split()
     nw, nh = int(tokens[-2]), int(tokens[-1])
     nl_nw = -(-nw // 5)
@@ -466,6 +533,13 @@ def _gfile_layout(lines):
 
 
 def _edit_fields(lines, start, count, edit):
+    r'''! Apply `edit` to each 16-character field of a block of five values per line, in place
+
+    @param lines Lines of the file, without line endings; modified in place
+    @param start Index of the block's first line
+    @param count Number of values in the block
+    @param edit Function (index in the block, field) returning the new field
+    '''
     for k in range(count):
         row = start + k // 5
         col = _WIDTH * (k % 5)
@@ -479,7 +553,12 @@ def _edit_fields(lines, start, count, edit):
 
 
 def _convert_text(text, signs):
-    r'''! Apply the class signs (and the 2 pi exponent) of `signs` to the text of a g-file'''
+    r'''! Apply the class signs (and the 2 pi exponent) of `signs` to the text of a g-file
+
+    @param text Text of a g-file with packed PSIRZ (as TokaMaker writes)
+    @param signs Dict of signs and `exp_Bp`, as from `_transform_signs`
+    @result Converted text; line endings and every unconverted byte are kept
+    '''
     lines = text.splitlines(keepends=True)
     body = [ln.rstrip("\r\n") for ln in lines]
     ends = [ln[len(b):] for ln, b in zip(lines, body)]
@@ -511,7 +590,14 @@ def _convert_text(text, signs):
 
 
 def _native_text_signs(cocos, ip_sign, keep):
-    s = _transform_signs(NATIVE_COCOS, cocos, keep)
+    r'''! Signs that take a native (COCOS 7) file to `cocos`, after `reverse_ip` when `ip_sign=-1`
+
+    @param cocos COCOS index of the result
+    @param ip_sign +1, or -1 for the state with \f$I_p\f$ reversed
+    @param keep `"lab"` or `"numeric_signs"`, see `transform_factors`
+    @result Dict of signs and `exp_Bp`, as from `_transform_signs`
+    '''
+    s =_transform_signs(NATIVE_COCOS, cocos, keep)
     if ip_sign == -1:
         for cls in ("PSI", "dPSI", "IP", "Q"):
             s[cls] = -s[cls]

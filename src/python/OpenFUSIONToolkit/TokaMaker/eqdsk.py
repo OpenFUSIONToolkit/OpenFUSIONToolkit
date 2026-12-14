@@ -776,7 +776,15 @@ class GEQDSKEquilibrium:
 
     @classmethod
     def _new_unchecked(cls, raw_dict, cocos, nlevels, resample, extrapolate_edge):
-        r'''! Construct from a raw dict and a COCOS index without checking the label (internal copies)'''
+        r'''! Construct from a raw dict and a COCOS index without checking the label (internal copies)
+
+        @param raw_dict Dict with standard GEQDSK keys; copied
+        @param cocos COCOS index of `raw_dict`, taken as given
+        @param nlevels Number of \f$\hat{\psi}\f$ levels
+        @param resample Contour resampling method (`"theta"` or `"arc_length"`)
+        @param extrapolate_edge Extrapolate \f$p'\f$ and \f$FF'\f$ at separatrix when forced to zero
+        @result New `GEQDSKEquilibrium` instance
+        '''
         obj = object.__new__(cls)
         obj._raw = {k: (v.copy() if isinstance(v, np.ndarray) else v)
                      for k, v in raw_dict.items()}
