@@ -41,6 +41,9 @@ class plot:
                 line, = curr_plot.semilogx(xdata, ydata, picker=4, label=label)
             elif type == 'semiy':
                 line, = curr_plot.semilogy(xdata, ydata, picker=4, label=label)
+            else:
+                raise ValueError("Invalid plot type: {0}".format(type))
+            # Add error bounds if provided
             if ybounds_data is not None:
                 curr_plot.fill_between(xdata, ybounds_data[0], ybounds_data[1], color=line.get_color(), alpha=0.25)
         # Force X=0 and Y=0 on plot
