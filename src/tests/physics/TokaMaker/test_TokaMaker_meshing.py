@@ -4,12 +4,9 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # TokaMaker tests: pure-Python mesh domain setup (extents, region definitions, JSON round-trip)
-import os
-import sys
 import numpy as np
 import pytest
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
-import oft_testing # noqa: F401 (adds the build-tree python directory to sys.path)
+import tokamaker_testing  # noqa: F401 (adds the OFT python package to the path)
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
 
 
