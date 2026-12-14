@@ -24,13 +24,12 @@ def get_gr(time, kin_energy, mag_energy, hist_file):
         if line.find('E0 =') > 0:
             scal_fac = float(line.split('=')[1])
             print("  Scale factor = {0}".format(scal_fac))
-    if is_linear:
+    if is_linear and (len(time) > 1):
         dt = time[1] - time[0]
+        total_energy = mag_energy + kin_energy
         if scal_fac is None:
-            total_energy = mag_energy + kin_energy
             return time[1:], .5*numpy.log(total_energy[1:]/total_energy[:-1])/dt
         else:
-            total_energy = mag_energy + kin_energy
             return time[1:], .5*numpy.log(total_energy[1:]/scal_fac)/dt
     else:
         return None
@@ -49,12 +48,12 @@ nfiles = len(options.hist_files)
 if nfiles > 0:
     files = options.hist_files
 else:
-    parser.exit(-1, 'No history files specified')
+    parser.error(-1, 'No history files specified')
 if options.lin_nskip < 0:
-    parser.exit(-1, 'Invalid --lin_nskip value: {0}'.format(options.lin_nskip))
+    parser.error(-1, 'Invalid --lin_nskip value: {0}'.format(options.lin_nskip))
 if options.growth_fit_window is not None:
     if options.growth_fit_window < 4:
-        parser.exit(-1, 'Invalid --growth_fit_window value: {0} (must be at least 4)'.format(options.growth_fit_window))
+        parser.error(-1, 'Invalid --growth_fit_window value: {0} (must be at least 4)'.format(options.growth_fit_window))
 #
 plot_id = 0
 num_plots = []
@@ -163,7 +162,7 @@ for (i, file) in enumerate(files):
         if derr_plot is None:
             plot_id += 1
             derr_plot = oft_mpl.plot(plot_id)
-        # Plot electron temperature
+        # Plot divergence error (if available)
         derr_plot.add_plot(time, div_err, xlabel='Time [ms]', ylabel='Divergence error', type='semiy')
     if gr_data is not None:
         if options.growth_fit_window is None:
@@ -179,7 +178,7 @@ for (i, file) in enumerate(files):
             # Plot growth rate
             gr_plot.add_plot(gr_data[0]*1.E3, gr_data[1], xlabel='Time [ms]', ylabel='Growth rate [1/s]', subplot=1)
             # Fit growth rate
-            fit_window = int(options.growth_fit_window)
+            fit_window = options.growth_fit_window
             if fit_window > len(gr_data[1]):
                 print("  Warning: Not enough data points for growth rate fitting (fit window = {0}, data points = {1})".format(fit_window, len(gr_data[1])))
             else:
@@ -187,10 +186,10 @@ for (i, file) in enumerate(files):
                 gr_err = numpy.zeros(gr_data[1].shape)
                 for j in range(fit_window, len(gr_data[1])+1):
                     coefficients, cov_matrix =numpy.polyfit(gr_data[0][j-fit_window:j], gr_data[1][j-fit_window:j], 0, cov=True)
-                    gr_fit[j] = coefficients[0]
-                    gr_err[j] = numpy.sqrt(numpy.diag(cov_matrix))[0]
+                    gr_fit[j-1] = coefficients[0]
+                    gr_err[j-1] = numpy.sqrt(numpy.diag(cov_matrix))[0]
                 # Plot fitted growth rate
-                gr_plot.add_plot(gr_data[0][fit_window:]*1.E3, gr_fit[fit_window:], xlabel='Time [ms]', ylabel='Fit growth rate [1/s]', subplot=2, ybounds_data=[gr_fit[fit_window:]-gr_err[fit_window:], gr_fit[fit_window:]+gr_err[fit_window:]])
+                gr_plot.add_plot(gr_data[0][fit_window-1:]*1.E3, gr_fit[fit_window-1:], xlabel='Time [ms]', ylabel='Fit growth rate [1/s]', subplot=2, ybounds_data=[gr_fit[fit_window:]-gr_err[fit_window:], gr_fit[fit_window:]+gr_err[fit_window:]])
                 print("  Final growth rate fit: {0:.2E} +/- {1:.2E} [1/s]".format(gr_fit[-1], gr_err[-1]))
     print()
 # Display plots
