@@ -53,7 +53,8 @@ mygs.save_equilibrium('equilibrium.nc', time=0.0)
   `energy_mhd`, `beta_pol`, `beta_tor`, `beta_tor_norm`, `li_3`, `rho_tor_boundary`
 - `boundary`: `type`, `outline`, `psi`, `psi_norm`, `geometric_axis`, `minor_radius`, `elongation`,
   `triangularity` (upper and lower), `phi`, `rho_tor` (DD >= 4.1)
-- `contour_tree.node`: the O-point and X-points
+- `contour_tree.node`: the O-point and X-points (by ascending normalized flux, so node 1 is the primary
+  X-point, on the separatrix)
 - `profiles_1d`: `psi`, `psi_norm`, `phi`, `rho_tor`, `rho_tor_norm`, `dpsi_drho_tor`, `f`, `f_df_dpsi`,
   `pressure`, `dpressure_dpsi`, `q`, `magnetic_shear`, `j_phi`, `j_parallel`, `volume`, `dvolume_dpsi`,
   `dvolume_drho_tor`, `rho_volume_norm`, `area`, `darea_dpsi`, `surface`, `gm1`-`gm9`, `b_field_min`,
@@ -80,9 +81,12 @@ each exactly on the finite element solution. Their `psi`, `f`, `pressure`, `q`, 
 i-file runs counter-clockwise from +R and repeats the periodic point (`ntheta` points); the inverse
 grid runs clockwise without it (`ntheta`-1 angles), so column \f$ k \f$ is i-file point
 \f$ (n-k) \bmod n \f$, \f$ n \f$ = `ntheta`-1. The boundary is the same surface (as in `save_eqdsk`);
-`profiles_1d.psi_norm` is normalized to the LCFS, and `boundary.psi_norm` is \f$ 1 - \f$ `lcfs_pad`,
-so the LCFS flux is \f$ \psi_{axis} + (\psi_{boundary}-\psi_{axis})/ \f$ `boundary.psi_norm`
-(the i-file's `psi_bounds` record). Axis values of flux-surface averages are filled with their limits
+as in the Data Dictionary, `profiles_1d.psi_norm` (and `dim1`) is normalized to the LCFS and
+`boundary.psi_norm` to the separatrix (the surface through the primary X-point). They agree when
+diverted, where `boundary.psi_norm` is \f$ 1 - \f$ `lcfs_pad`; a limited plasma lies inside its
+separatrix, and without an X-point `boundary.psi_norm` is not written. The LCFS flux (the i-file's
+`psi_bounds` record) is therefore \f$ \psi_{axis} + (\psi-\psi_{axis})/ \f$ `psi_norm` on any
+`profiles_1d` surface. Axis values of flux-surface averages are filled with their limits
 or by extrapolation. The averages come from
 \ref OpenFUSIONToolkit.TokaMaker.TokaMaker_equilibrium.get_fsa "get_fsa", so they share one quadrature.
 
@@ -115,8 +119,9 @@ together must come from the same TokaMaker object.
   \f$ \hat{\psi} \f$ of the LCFS; ones that stop at a padded boundary (as TokaMaker writes them) are
   extended linearly to the LCFS. The isoflux points are then on that padded surface, inside the LCFS,
   so for a diverted equilibrium the X-point belongs in `set_saddles`, not in the same isoflux group. Without
-  `profiles_1d.psi_norm`, the coordinate is recovered from `psi`, the global flux bounds and
-  `boundary.psi_norm`.
+  `profiles_1d.psi_norm`, the coordinate is recovered from `psi` and the global flux bounds: with
+  `boundary.psi_norm` when diverted (the separatrix is the LCFS), else taking the selected boundary as
+  the LCFS.
 - \ref OpenFUSIONToolkit.TokaMaker.imas_io.coil_currents_from_imas "coil_currents_from_imas" returns
   the current per turn of each TokaMaker coil set found in a `pf_active` IDS (matched by name, then
   upper-case name), for `set_coil_currents`.

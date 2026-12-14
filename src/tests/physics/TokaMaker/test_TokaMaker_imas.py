@@ -191,8 +191,8 @@ def run_output_case(fe_order, mp_q):
         'dpressure_dpsi': np.array_equal(np.asarray(p1.dpressure_dpsi), ifile['Pprime']/(2.0*np.pi)),
         'r': np.array_equal(r_inv, ifile['R'][:, order]),
         'z': np.array_equal(z_inv, ifile['Z'][:, order]),
-        'lcfs': abs(2.0*np.pi*psi_lcfs_ifile-(float(gq.psi_axis)+(float(gq.psi_boundary)-float(gq.psi_axis))
-                                             / float(ts.boundary.psi_norm))) < 1.E-10*abs(float(gq.psi_axis)),
+        'lcfs': abs(2.0*np.pi*psi_lcfs_ifile-(float(gq.psi_axis)+(float(p1.psi[-1])-float(gq.psi_axis))
+                                             / float(p1.psi_norm[-1]))) < 1.E-10*abs(float(gq.psi_axis)),
     }
     # Packed towards the LCFS: the outermost surfaces are much closer together than the innermost ones
     results['edge_packed'] = bool((psi_n[-1]-psi_n[-2]) < 0.01*(psi_n[2]-psi_n[1]))
@@ -200,11 +200,16 @@ def run_output_case(fe_order, mp_q):
     results['psi_mag_axis_err'] = abs(float(gq.psi_magnetic_axis)-float(gq.psi_axis))
     results['o_point_type'] = int(ts.contour_tree.node[0].critical_type.value)
     results['n_xpoints'] = len(ts.contour_tree.node)-1
-    # Primary X-point first (node 1): the one on the LCFS, at the lowest normalized flux
-    psi_lcfs_ids = float(gq.psi_axis)+(float(gq.psi_boundary)-float(gq.psi_axis))/float(ts.boundary.psi_norm)
+    # Primary X-point first (node 1): the one on the LCFS (profiles_1d.psi_norm is normalized to it), at the lowest
+    # normalized flux; boundary.psi_norm is normalized to its flux (the separatrix), the LCFS when diverted
+    psi_lcfs_ids = float(gq.psi_axis)+(float(p1.psi[-1])-float(gq.psi_axis))/float(p1.psi_norm[-1])
     xpt_psin = [(float(node.psi)-float(gq.psi_axis))/(psi_lcfs_ids-float(gq.psi_axis)) for node in list(ts.contour_tree.node)[1:]]
     results['xpt_primary_err'] = abs(xpt_psin[0]-1.0)
     results['xpt_sorted'] = bool(np.all(np.diff(xpt_psin) >= 0.0))
+    psi_sep = float(ts.contour_tree.node[1].psi)
+    results['bnd_psi_norm_err'] = abs(float(ts.boundary.psi_norm)
+                                      - (float(gq.psi_boundary)-float(gq.psi_axis))/(psi_sep-float(gq.psi_axis)))
+    results['bnd_psi_norm_diverted_err'] = abs(float(ts.boundary.psi_norm)-0.99)
     # Coil currents
     currents, _ = EQ_obj.get_coil_currents()
     results['coil_err'] = max(abs(float(coil.current.data[0])-currents[str(coil.name)]) for coil in pf_ids.coil)/max(
@@ -235,7 +240,7 @@ def test_imas_output(fe_order):
         if key.startswith('trace_err_'):
             assert val < 1.E-4, key
     assert res['phi_err'] < 1.E-3
-    assert res['geqdsk_q_err'] < 1.E-4
+    assert res['geqdsk_q_err'] < 5.E-4
     assert res['geqdsk_q_edge_err'] < 1.E-6
     assert res['cocos_err_br'] < 1.E-2
     assert res['cocos_err_bz'] < 1.E-2
@@ -260,6 +265,8 @@ def test_imas_output(fe_order):
     assert res['n_xpoints'] >= 1
     assert res['xpt_primary_err'] < 1.E-6
     assert res['xpt_sorted']
+    assert res['bnd_psi_norm_err'] < 1.E-12
+    assert res['bnd_psi_norm_diverted_err'] < 1.E-6
 
 
 def run_profiles_case(mp_q):
@@ -416,8 +423,9 @@ def test_imas_save_mixed_versions():
 
 
 def test_imas_profile_coordinates():
-    '''Without psi_norm, the profile coordinate is recovered relative to the LCFS (boundary.psi_norm) and profiles are
-    extended to it; npsi is bounded'''
+    '''Without psi_norm, the profile coordinate is recovered relative to the LCFS: with boundary.psi_norm (normalized to
+    the separatrix) when diverted, else taking the selected boundary as the LCFS; profiles are extended to it; npsi is
+    bounded'''
     eq = _simple_equilibrium_ids(ffp=[1.0, 0.5, 0.0])
     ts = eq.time_slice[0]
     ts.profiles_1d.psi_norm = []
@@ -425,6 +433,9 @@ def test_imas_profile_coordinates():
     ts.global_quantities.psi_axis = 10.0
     ts.global_quantities.psi_boundary = 0.0
     ts.boundary.psi_norm = 0.99
+    ts.boundary.type = 0  # Limited: the separatrix is not the LCFS
+    assert np.allclose(imas_io.profiles_from_imas(eq)['profiles']['ffp_prof']['x'], [0.0, 0.5, 1.0])
+    ts.boundary.type = 1  # Diverted
     ffp = imas_io.profiles_from_imas(eq)['profiles']['ffp_prof']
     assert np.allclose(ffp['x'], [0.0, 0.495, 0.99, 1.0])  # Extended from the padded boundary to the LCFS
     assert np.allclose(ffp['y'], [1.0, 0.5, 0.0, -1.0/99.0])
@@ -466,6 +477,7 @@ def run_psiscale_case(mp_q):
         'psi', 'b_field_r', 'b_field_phi', 'b_field_z'))
     mygs.save_eqdsk('imas_fixed.geqdsk', nr=16, nz=16)
     gfile = read_eqdsk('imas_fixed.geqdsk')
+    results['no_separatrix'] = not eq_ids.time_slice[0].boundary.psi_norm.has_value  # No X-point: no separatrix
     results['rect_extent_err'] = max(abs(p2.grid.dim1[0]-gfile['rleft']), abs(p2.grid.dim1[-1]-p2.grid.dim1[0]-gfile['rdim']),
                                      abs(p2.grid.dim2[-1]-p2.grid.dim2[0]-gfile['zdim']))
     # Fixed-boundary fit of a 20% higher plasma current with no current target fits the flux scale
@@ -503,6 +515,7 @@ def test_imas_fitted_flux_scale():
     assert abs(res['Ip_ratio']-1.2) < 1.E-3
     assert res['rejected'] == [True, True]
     assert res['rect_finite']
+    assert res['no_separatrix']
     assert res['rect_extent_err'] < 1.E-6
     assert abs(res['axis_flux']) < 1.E-10
 

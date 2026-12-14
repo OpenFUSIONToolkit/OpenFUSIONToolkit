@@ -324,7 +324,15 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     j_phi = (pp+inv_r2*ffp/mu0)/inv_r
     j_par = (f*pp+ffp/f*b2/mu0)/b0
 
-    # Boundary: the surface at psi_N = psi_b (the separatrix itself if lcfs_pad = 0)
+    # X-points by ascending normalized flux: the first is the primary X-point, on the separatrix
+    xpts, _ = equil.get_xpoints()
+    xnodes = []
+    if xpts is not None:
+        psi_eval = equil.get_field_eval('PSI')
+        xnodes = [(1, pt[0], pt[1], float(numpy.asarray(psi_eval.eval(pt)).reshape(-1)[0])) for pt in xpts]
+        xnodes.sort(key=lambda node: (node[3]-psi_axis)/(psi_lcfs-psi_axis))
+
+    # Boundary: the surface at psi_N = psi_b of the LCFS flux (the LCFS itself if lcfs_pad = 0)
     outline = equil.trace_surf(psi_b)
     shape = _outline_shape(outline)
     dl = numpy.linalg.norm(numpy.diff(numpy.vstack((outline, outline[:1])), axis=0), axis=1).sum()
@@ -333,7 +341,8 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     bnd.type = 1 if equil.diverted else 0
     bnd.outline.r = outline[:, 0]
     bnd.outline.z = outline[:, 1]
-    bnd.psi_norm = psi_b
+    if xnodes:  # Normalized to the separatrix flux (the LCFS flux only when diverted); unset without a separatrix
+        bnd.psi_norm = (surf['psi'][-1]-psi_axis)/(xnodes[0][3]-psi_axis)
     bnd.psi = psi_bnd
     bnd.geometric_axis.r = shape['r_geo']
     bnd.geometric_axis.z = shape['z_geo']
@@ -376,14 +385,8 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     gq.rho_tor_boundary = rho_tor[-1]
 
     # Critical points of the flux map: the O-point, then the X-points by ascending normalized flux, so the
-    # primary X-point (the one nearest the plasma in flux) is node 1.
-    # This is required by the IMAS data dictionary.
-    xpts, _ = equil.get_xpoints()
-    nodes = [(2 if psi_axis > psi_lcfs else 0, r_axis, z_axis, psi_axis)]
-    if xpts is not None:
-        psi_eval = equil.get_field_eval('PSI')
-        xnodes = [(1, pt[0], pt[1], float(numpy.asarray(psi_eval.eval(pt)).reshape(-1)[0])) for pt in xpts]
-        nodes += sorted(xnodes, key=lambda node: (node[3]-psi_axis)/(psi_lcfs-psi_axis))
+    # primary X-point (the one nearest the plasma in flux) is node 1, as the Data Dictionary requires
+    nodes = [(2 if psi_axis > psi_lcfs else 0, r_axis, z_axis, psi_axis)]+xnodes
     ts.contour_tree.node.resize(len(nodes))
     for node, (ctype, rn, zn, psin_abs) in zip(ts.contour_tree.node, nodes):
         node.critical_type = ctype
@@ -672,9 +675,8 @@ def profiles_from_imas(source, time=None):
       extended linearly to the LCFS
     - 'targets': `Ip` and `pax` for `set_targets`
     - 'F0': \f$ R B_\phi \f$ in vacuum, from `vacuum_toroidal_field`
-    - 'isoflux': boundary outline points (N,2) for `set_isoflux`. This is the surface at
-      `boundary.psi_norm`, inside the LCFS for a padded boundary, so it should not be combined with
-      X-points in one isoflux group
+    - 'isoflux': boundary outline points (N,2) for `set_isoflux`. This is the selected boundary, inside
+      the LCFS for a padded boundary, so it should not be combined with X-points in one isoflux group
 
     @param source `equilibrium` IDS (Data Dictionary 4.x, homogeneous or heterogeneous time)
     @param time Time [s] (default: first slice)
@@ -689,14 +691,16 @@ def profiles_from_imas(source, time=None):
     if len(p1.psi_norm) > 0:
         psi_n = numpy.asarray(p1.psi_norm)
     else:
-        # The boundary flux is at the selected boundary, which lies at boundary.psi_norm of the LCFS flux
+        # boundary.psi_norm is the boundary flux normalized to the separatrix flux, which is the LCFS flux only
+        # when diverted; otherwise the LCFS flux is unknown and the selected boundary is taken as the LCFS
         psi = numpy.asarray(p1.psi)
         gq = ts.global_quantities
         # DD >= 4.1 psi_magnetic_axis (which imas-python fills from DD 3 psi_axis), else psi_axis;
         # global psi_boundary (obsolescent in DD 4.1), else boundary.psi
         psi_ax = _first_value(it, ((gq, 'psi_magnetic_axis'), (gq, 'psi_axis')))
         psi_bnd = _first_value(it, ((gq, 'psi_boundary'), (ts.boundary, 'psi')))
-        bnd_norm = float(ts.boundary.psi_norm) if ts.boundary.psi_norm.has_value else 1.0
+        diverted = ts.boundary.type.has_value and (int(ts.boundary.type) == 1)
+        bnd_norm = float(ts.boundary.psi_norm) if (diverted and ts.boundary.psi_norm.has_value) else 1.0
         psi_n = bnd_norm*(psi-psi_ax)/(psi_bnd-psi_ax)
     for label, vals in (('f_df_dpsi', p1.f_df_dpsi), ('dpressure_dpsi', p1.dpressure_dpsi), ('pressure', p1.pressure)):
         vals = numpy.asarray(vals)
