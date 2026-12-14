@@ -1032,7 +1032,7 @@ DO m=1,bt%nb
   END DO
 END DO
 ALLOCATE(bt%vinv,SOURCE=v(1:bt%nb,1:bt%nb))
-CALL lapack_matinv(bt%nb,bt%vinv,ierr)
+CALL lapack_matinv(bt%nb,bt%vinv,ierr,pm=.FALSE.)
 IF(ierr/=0)CALL oft_abort('Bernstein table inversion failed','bern_build',__FILE__)
 !---Monomials u^a2 v^a3 on the uniform lattice
 DO m=1,bt%nb
@@ -1041,7 +1041,7 @@ DO m=1,bt%nb
   END DO
 END DO
 ALLOCATE(bt%mvinv,SOURCE=v(1:bt%nb,1:bt%nb))
-CALL lapack_matinv(bt%nb,bt%mvinv,ierr)
+CALL lapack_matinv(bt%nb,bt%mvinv,ierr,pm=.FALSE.)
 IF(ierr/=0)CALL oft_abort('Monomial table inversion failed','bern_build',__FILE__)
 bt%cbound=(MAXVAL(SUM(ABS(bt%vinv),DIM=2))-1.d0)/2.d0+1.d-12
 END SUBROUTINE bern_build
