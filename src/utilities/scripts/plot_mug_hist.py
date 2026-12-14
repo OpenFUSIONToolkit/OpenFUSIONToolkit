@@ -59,7 +59,7 @@ plot_id = 0
 num_plots = []
 for i in range(5):
     plot_id += 1
-    num_plots.append(oft_mpl.plot(plot_id))
+    num_plots.append(oft_mpl.plot(plot_id, use_scientific=False))
 energy_plots = []
 for i in range(3):
     plot_id += 1
@@ -181,6 +181,7 @@ for (i, file) in enumerate(files):
             fit_window = options.growth_fit_window
             if fit_window > len(gr_data[1]):
                 print("  Warning: Not enough data points for growth rate fitting (fit window = {0}, data points = {1})".format(fit_window, len(gr_data[1])))
+                gr_plot.add_plot(numpy.r_[0.0, 0.0], numpy.r_[0.0, 0.0], xlabel='Time [ms]', ylabel='Fit growth rate [1/s]', subplot=2) # Dummy plot to keep colors consistent
             else:
                 gr_fit = numpy.zeros(gr_data[1].shape)
                 gr_err = numpy.zeros(gr_data[1].shape)
@@ -189,8 +190,14 @@ for (i, file) in enumerate(files):
                     gr_fit[j-1] = coefficients[0]
                     gr_err[j-1] = numpy.sqrt(numpy.diag(cov_matrix))[0]
                 # Plot fitted growth rate
-                gr_plot.add_plot(gr_data[0][fit_window-1:]*1.E3, gr_fit[fit_window-1:], xlabel='Time [ms]', ylabel='Fit growth rate [1/s]', subplot=2, ybounds_data=[gr_fit[fit_window:]-gr_err[fit_window:], gr_fit[fit_window:]+gr_err[fit_window:]])
+                gr_plot.add_plot(gr_data[0][fit_window-1:]*1.E3, gr_fit[fit_window-1:], xlabel='Time [ms]', ylabel='Fit growth rate [1/s]', subplot=2, ybounds_data=[gr_fit[fit_window-1:]-gr_err[fit_window-1:], gr_fit[fit_window-1:]+gr_err[fit_window-1:]])
                 print("  Final growth rate fit: {0:.2E} +/- {1:.2E} [1/s]".format(gr_fit[-1], gr_err[-1]))
     print()
+
+# Format plots
+for plot in num_plots + energy_plots + [Tflux_plot, Tcurr_plot, Ti_plot, Ne_plot, Te_plot, derr_plot, gr_plot]:
+    if plot is not None:
+        plot.post_format()
+
 # Display plots
 plt.show()

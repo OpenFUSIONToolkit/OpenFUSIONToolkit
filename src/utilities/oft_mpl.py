@@ -19,12 +19,15 @@ def close_handler(event):
 #         print('pick: x = {0}, y = {1}'.format(xdata[mind], ydata[mind]))
 
 class plot:
-    def __init__(self, figure=1, subplots=None):
+    def __init__(self, figure=1, subplots=None, use_scientific=True):
         if subplots is None:
             self.fig, ax_tmp = plt.subplots(num=figure, tight_layout=True)
             self.ax = [ax_tmp]
         else:
             self.fig, self.ax = plt.subplots(subplots, 1, num=figure, sharex=True, tight_layout=True)
+        if use_scientific:
+            for ax in self.ax:
+                ax.ticklabel_format(style='sci', scilimits=(0, 0))
         self.cid = self.fig.canvas.mpl_connect('key_press_event', close_handler)
         # self.pid = self.fig.canvas.mpl_connect('pick_event', pick_handler)
 
@@ -67,3 +70,7 @@ class plot:
         else:
             for curr_plot in self.ax:
                 curr_plot.legend()
+
+    def post_format(self):
+        if len(self.ax) > 1:
+            self.fig.align_ylabels(self.ax)
