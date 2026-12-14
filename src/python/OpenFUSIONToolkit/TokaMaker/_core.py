@@ -227,10 +227,12 @@ class tokamaker_settings:
         ## Use mirror mode (symmetry about z=0 plane, only upper half of mesh used)
         self.mirror_mode = False
         ## Enforce regularity of \f$\psi\f$ at the geometric axis \f$R=0\f$ (\f$\psi \sim R^2\f$) with exact linear constraints
-        ## in cells touching the axis. Must be set before `setup_model()`, later changes have no effect.
+        ## in cells touching the axis. Off by default; enable it when precision near \f$R=0\f$ matters (plasmas or conductors
+        ## touching the axis whose near-axis fields or eddy currents are important). Must be set before `setup_model()`,
+        ## later changes have no effect.
         ## Note: for order 2 elements this reduces axis cells to \f$\psi=cR^2\f$, which degrades near-axis \f$B_R\f$ over
         ## the first few cells; use order >= 3 with this enabled when the plasma touches the axis and near-axis fields matter.
-        self.axis_regularity = True
+        self.axis_regularity = False
         ## Maximum NL iteration count for G-S solver
         self.maxits = 40
         ## Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$)

@@ -260,7 +260,7 @@ TYPE :: gs_factory
   LOGICAL :: full_domain = .FALSE. !< Solve across full domain (for Solov'ev test cases)
   LOGICAL :: dipole_mode = .FALSE. !< Include modifications for Dipole geometry
   LOGICAL :: mirror_mode = .FALSE. !< Include modifications for Mirror/FRC geometry
-  LOGICAL :: axis_regularity = .TRUE. !< Enforce regularity of \f$ \psi \f$ at the geometric axis (\f$ R=0 \f$) with linear constraints
+  LOGICAL :: axis_regularity = .FALSE. !< Enforce regularity of \f$ \psi \f$ at the geometric axis (\f$ R=0 \f$) with linear constraints
   LOGICAL :: save_visit = .TRUE. !< Save information for plotting?
   CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = 'none' !< File containing coil definitions
   CHARACTER(LEN=OFT_PATH_SLEN) :: limiter_file = 'none' !< File non-node limiter points

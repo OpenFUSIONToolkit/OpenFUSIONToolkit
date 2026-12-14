@@ -33,6 +33,7 @@ def run_axis_conductor_case(fe_order,mp_q):
     cond_dict = gs_mesh.get_conductors()
     myOFT = OFT_env(nthreads=-1)
     mygs = TokaMaker(myOFT)
+    mygs.settings.axis_regularity = True
     mygs.setup_model(mesh_pts,mesh_lc,reg=mesh_reg,cond_dict=cond_dict,coil_dict=coil_dict,order=fe_order)
     # Vacuum flux change at the plate from the coil
     mygs.set_coil_currents({'COIL': 1.E3})

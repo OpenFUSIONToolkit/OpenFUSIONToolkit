@@ -17,6 +17,7 @@ from tokamaker_testing import mp_run, validate_errors
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
+from OpenFUSIONToolkit.TokaMaker._core import tokamaker_settings
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
 
 test_dir = os.path.abspath(os.path.dirname(__file__))
@@ -46,6 +47,7 @@ def run_in_subprocess(kind,timeout=60):
 
 
 def build_sph_solver(fe_order,F0=0.0,mesh_resolution=0.05,axis_regularity=True):
+    # axis_regularity: True/False set explicitly, None leaves the default (off)
     '''Fixed-boundary force-free spheromak in the unit cylinder (mesh touches R=0), set up as in the spheromak tests'''
     gs_mesh = gs_Domain()
     gs_mesh.define_region('plasma',mesh_resolution,'plasma')
@@ -54,7 +56,8 @@ def build_sph_solver(fe_order,F0=0.0,mesh_resolution=0.05,axis_regularity=True):
     myOFT = OFT_env(nthreads=-1)
     mygs = TokaMaker(myOFT)
     mygs.settings.free_boundary = False
-    mygs.settings.axis_regularity = axis_regularity
+    if axis_regularity is not None:   # None -> leave the default
+        mygs.settings.axis_regularity = axis_regularity
     mygs.setup_model(mesh_pts, mesh_lc, order=fe_order, F0=F0)
     mygs.p_scale = 0.0
     mygs.set_profiles(ffp_prof={'type': 'linterp','x': [0.0,1.0],'y': [1.0,0.0]},pp_prof={'type': 'flat'})
@@ -155,9 +158,9 @@ def run_axis_constraint(axis_regularity,mp_q):
     oftpy_dump_cov()
 
 
-def run_sph_noreg_case(mp_q):
-    '''Order 2 spheromak error against the analytic mode with `axis_regularity=False` (as in `test_TokaMaker_spheromak`)'''
-    mygs, _, _ = build_sph_solver(2,axis_regularity=False)
+def run_sph_noreg_case(axis_regularity,mp_q):
+    '''Order 2 spheromak error against the analytic mode with `axis_regularity` False or default (as in `test_TokaMaker_spheromak`)'''
+    mygs, _, _ = build_sph_solver(2,axis_regularity=axis_regularity)
     mygs.solve()
     psi = mygs.get_psi(False)
     psi_eig = sph_mode(mygs.r[:,0],mygs.r[:,1])
@@ -187,13 +190,20 @@ def test_axis_regularity_off_p2():
     '''With `axis_regularity=False` the order 2 constraint psi_mid = psi_B/4 is not imposed, and the spheromak flux
     error returns to its value before axis regularity was introduced (recorded 2.04E-5, factor 1.1 tolerance).
     '''
-    results = mp_run(run_axis_constraint,(False,))
-    assert results is not None
-    _, nedge, mid_err, _ = results
-    print("{0} edges, max midpoint error {1:.3E}".format(nedge,mid_err))
-    assert nedge > 20
-    assert mid_err > 1.E-4
-    assert validate_errors(mp_run(run_sph_noreg_case,()),(2.039674417912789e-05,),('psi',))
+    # False set explicitly, and the default (None); the default must be off
+    for setting in (False,None):
+        results = mp_run(run_axis_constraint,(setting,))
+        assert results is not None
+        _, nedge, mid_err, _ = results
+        print("{0} edges, max midpoint error {1:.3E}".format(nedge,mid_err))
+        assert nedge > 20
+        assert mid_err > 1.E-4
+        assert validate_errors(mp_run(run_sph_noreg_case,(setting,)),(2.039674417912789e-05,),('psi',))
+
+
+def test_axis_regularity_default_off():
+    '''`axis_regularity` is off by default in the Python settings and in the C settings structure'''
+    assert tokamaker_settings().axis_regularity is False
 
 
 def run_coil_axis_field(fe_order,mp_q):
@@ -211,6 +221,7 @@ def run_coil_axis_field(fe_order,mp_q):
     cond_dict = gs_mesh.get_conductors()
     myOFT = OFT_env(nthreads=-1)
     mygs = TokaMaker(myOFT)
+    mygs.settings.axis_regularity = True
     mygs.setup_model(mesh_pts, mesh_lc, reg=mesh_reg, cond_dict=cond_dict, coil_dict=coil_dict, order=fe_order)
     # Total current equal to the coil area, so the current density is unity
     mygs.set_coil_currents({'COIL1': cdx*cdy})
@@ -253,9 +264,11 @@ def test_axis_coil_field(order):
 
 def run_warning_case(kind):
     '''Build and solve the case `kind` (executed in a child process by `run_in_subprocess`)'''
-    if kind in ('sph_F0','sph_noF0','order1','sph_p3','sph_noreg'):
+    if kind in ('sph_F0','sph_noF0','order1','sph_p3','sph_noreg','sph_default'):
+        # 'sph_default' leaves the default setting (off); 'sph_noreg' sets it False explicitly
+        reg = None if kind == 'sph_default' else (kind != 'sph_noreg')
         mygs, _, _ = build_sph_solver(1 if kind == 'order1' else 3 if kind == 'sph_p3' else 2,
-                                      F0=1.0 if kind == 'sph_F0' else 0.0,axis_regularity=(kind != 'sph_noreg'))
+                                      F0=1.0 if kind == 'sph_F0' else 0.0,axis_regularity=reg)
         mygs.solve()
         return
     # Plasma region away from the axis with nonzero F0 (fixed boundary)
@@ -299,6 +312,10 @@ def test_axis_warning_order2():
     assert AXIS_P2_WARNING in out
     assert AXIS_OFF_WARNING in out
     assert AXIS_OFF_WARNING not in run_in_subprocess('sph_noF0')
+    # Default setting is off, so the disabled warning appears without setting anything
+    out = run_in_subprocess('sph_default')
+    assert AXIS_P2_WARNING in out
+    assert AXIS_OFF_WARNING in out
     assert AXIS_P2_WARNING not in run_in_subprocess('sph_p3')
     assert AXIS_P2_WARNING not in run_in_subprocess('off_axis')
 
