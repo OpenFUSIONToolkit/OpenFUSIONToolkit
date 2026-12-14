@@ -2416,7 +2416,9 @@ class TokaMaker():
         \f$\theta=0\f$ (outboard midplane). `'adaptive'` needs the contour surface method and a solved equilibrium (it has no
         field-line tracer path; an error is raised otherwise). For codes that integrate along the file's poloidal label (e.g.
         GPEC), `ntheta` \f$\approx\f$ 513 with `'adaptive'` resolves \f$q\f$ near the separatrix that uniform angles need
-        \f$\gtrsim\f$ 2049 points for
+        \f$\gtrsim\f$ 2049 points for. On a DIII-D-like equilibrium the relative error of \f$q\f$ computed from the file's points at
+        normalized flux 0.9999 with `'adaptive'` levels off near \f$10^{-6}\f$ from `ntheta` \f$\approx\f$ 257 instead of
+        falling further (cause not yet understood)
         @param psi_nodes Explicit radial nodes in normalized flux (0 at the axis, first node 0, strictly increasing, last node
         \f$< 1\f$; keep a small pad below 1, as for `lcfs_pad`). Overrides `npsi`, `lcfs_pad`, `pack_lcfs` and `axis_pack`;
         see @ref OpenFUSIONToolkit.TokaMaker.util.ifile_psi_nodes_geometric "ifile_psi_nodes_geometric" for nodes geometric in
@@ -4190,7 +4192,9 @@ class TokaMaker_equilibrium():
         \f$\theta=0\f$ (outboard midplane). `'adaptive'` needs the contour surface method and a solved equilibrium (it has no
         field-line tracer path; an error is raised otherwise). For codes that integrate along the file's poloidal label (e.g.
         GPEC), `ntheta` \f$\approx\f$ 513 with `'adaptive'` resolves \f$q\f$ near the separatrix that uniform angles need
-        \f$\gtrsim\f$ 2049 points for
+        \f$\gtrsim\f$ 2049 points for. On a DIII-D-like equilibrium the relative error of \f$q\f$ computed from the file's points at
+        normalized flux 0.9999 with `'adaptive'` levels off near \f$10^{-6}\f$ from `ntheta` \f$\approx\f$ 257 instead of
+        falling further (cause not yet understood)
         @param psi_nodes Explicit radial nodes in normalized flux (0 at the axis, first node 0, strictly increasing, last node
         \f$< 1\f$; keep a small pad below 1, as for `lcfs_pad`). Overrides `npsi`, `lcfs_pad`, `pack_lcfs` and `axis_pack`;
         see @ref OpenFUSIONToolkit.TokaMaker.util.ifile_psi_nodes_geometric "ifile_psi_nodes_geometric" for nodes geometric in

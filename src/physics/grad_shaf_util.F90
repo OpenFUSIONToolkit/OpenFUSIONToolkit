@@ -979,25 +979,25 @@ LOGICAL, OPTIONAL, INTENT(in) :: profile_derivs !< Append F*dF/dpsi and dp/dpsi 
 LOGICAL, OPTIONAL, INTENT(in) :: psi_bounds !< Append the unpadded [psi_axis, psi_LCFS] record? (extends the format)
 CHARACTER(LEN=OFT_ERROR_SLEN), OPTIONAL, INTENT(out) :: error_str !< Error message (empty on success)
 REAL(8), OPTIONAL, INTENT(in) :: axis_pack !< Normalized flux of the innermost surface of a geometric axis zone (<= 0: none)
-INTEGER(4), OPTIONAL, INTENT(in) :: theta_mode !< Poloidal sampling: 0 (default) uniform polar angle, 1 adaptive
+INTEGER(i4), OPTIONAL, INTENT(in) :: theta_mode !< Poloidal sampling: 0 (default) uniform polar angle, 1 adaptive
 !< (see @ref ifile_adapt_theta)
-REAL(8), OPTIONAL, INTENT(in) :: psi_nodes(npsi) !< Explicit flux points in normalized flux (0 = axis first, strictly
+REAL(r8), OPTIONAL, INTENT(in) :: psi_nodes(npsi) !< Explicit flux points in normalized flux (0 = axis first, strictly
 !< increasing, last < 1); overrides @p psi_pad, @p pack_lcfs and @p axis_pack
-REAL(8), OPTIONAL, INTENT(in) :: adapt_wt !< Adaptive sampling: weight \f$ c \ge 0 \f$ of the shape terms (default 0.5)
-INTEGER(4), PARAMETER :: adapt_nsurf = 8 !< Adaptive sampling: outermost surfaces tried for the reference surface
+REAL(r8), OPTIONAL, INTENT(in) :: adapt_wt !< Adaptive sampling: weight \f$ c \ge 0 \f$ of the shape terms (default 0.5)
+INTEGER(i4), PARAMETER :: adapt_nsurf = 8 !< Adaptive sampling: outermost surfaces tried for the reference surface
 type(gsinv_interp), pointer :: field
 type(oft_lag_brinterp) :: psi_int
-type(oft_lag_bginterp) :: psi_geval
+TYPE(oft_lag_bginterp) :: psi_geval
 real(8) :: gop(3,3),psi_surf(1),pt_last(3)
 real(8) :: raxis,zaxis,f(3),pt(3),rmax,x1,x2,xr,xa,bounds(2)
 real(8), allocatable :: ptout(:,:)
-real(8), allocatable :: rout(:,:),zout(:,:),cout(:,:),psi_q(:),rzc(:,:,:),qf(:),un(:),th(:)
+REAL(r8), ALLOCATABLE :: rout(:,:),zout(:,:),cout(:,:),psi_q(:),rzc(:,:,:),qf(:),un(:),th(:)
 real(8), parameter :: tol=1.d-10
-real(8) :: pad,awt
-real(8), allocatable :: rz1(:,:,:),qf1(:)
-integer(4) :: j,k,cell,io_unit,ierr,tmode,m1,i0,i1
+REAL(r8) :: pad,awt
+REAL(r8), ALLOCATABLE :: rz1(:,:,:),qf1(:)
+INTEGER(i4) :: j,k,cell,io_unit,ierr,tmode,m1,i0,i1
 LOGICAL :: do_pack,save_single,save_derivs,save_bounds,cc_done(npsi)
-LOGICAL, allocatable :: ok1(:)
+LOGICAL, ALLOCATABLE :: ok1(:)
 CHARACTER(LEN=OFT_ERROR_SLEN) :: err_msg
 TYPE(spline_type) :: rz
 type(gs_factory), pointer :: device
@@ -1103,6 +1103,7 @@ IF(tmode==1)THEN
     CALL psi_geval%shared_setup(psi_int)
     ALLOCATE(th(ntheta-1))
     CALL ifile_adapt_surface(device%mesh,psi_geval,m1,rz1(:,:,i1),awt,ntheta-1,th)
+    CALL psi_geval%delete()
     IF(oft_debug_print(1))WRITE(*,'(2A,ES11.3,A,F10.6)')oft_indent,'Adaptive sampling: weight = ',awt, &
       ', reference surface (contour flux coordinate) ',psi_q(i1)
   END IF
