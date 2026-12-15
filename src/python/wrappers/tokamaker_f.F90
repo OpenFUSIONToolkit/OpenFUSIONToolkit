@@ -1224,8 +1224,8 @@ END SUBROUTINE tokamaker_get_limiter
 !> Set non-node limiter points, replacing any existing points (eg. from `limiter_file`)
 !!
 !! Requires a completed model setup (see @ref tokamaker_setup). All points must lie
-!! in the plasma region (region 1) or on its boundary; if any point does not, an error
-!! is returned and the existing points are left unchanged. Passing `npts=0` removes all
+!! within the plasma region (region 1); if any point does not, an error is returned
+!! and the existing points are left unchanged. Passing `npts=0` removes all
 !! non-node limiter points.
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_set_limiter_pts(tMaker_ptr,npts,pts,error_str) BIND(C,NAME="tokamaker_set_limiter_pts")
@@ -1236,7 +1236,6 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 INTEGER(i4) :: i,j,k,cell
 REAL(r8) :: f(3),pt(3)
 REAL(r8), PARAMETER :: tol=1.d-8 ! Same barycentric tolerance as limiter search in gs_update_bounds
-REAL(r8), PARAMETER :: bnd_tol=1.d-2 ! Barycentric tolerance for points on the plasma region boundary
 LOGICAL :: in_plasma
 CHARACTER(LEN=OFT_ERROR_SLEN) :: err_tmp
 CLASS(oft_bmesh), POINTER :: smesh
@@ -1260,8 +1259,7 @@ DO i=1,npts
     CALL copy_string(TRIM(err_tmp),error_str)
     RETURN
   END IF
-  !---Point must be in the plasma region, or on its boundary to within "bnd_tol" of a neighboring plasma cell
-  !---(eg. a point on a curved wall that is just outside the polygonal mesh boundary)
+  !---Point must be in the plasma region (a point on the edge of a plasma cell may be found in the neighboring cell)
   in_plasma=(smesh%reg(cell)==1)
   IF(.NOT.in_plasma)THEN
     pt=[pts(1,i),pts(2,i),0.d0]
@@ -1269,7 +1267,7 @@ DO i=1,npts
       DO k=smesh%kpc(smesh%lc(j,cell)),smesh%kpc(smesh%lc(j,cell)+1)-1
         IF(smesh%reg(smesh%lpc(k))/=1)CYCLE
         CALL smesh%phys2log(smesh%lpc(k),pt,f)
-        IF(MINVAL(f)>-bnd_tol)in_plasma=.TRUE.
+        IF(MINVAL(f)>-tol)in_plasma=.TRUE.
       END DO
     END DO
   END IF

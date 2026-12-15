@@ -4,13 +4,20 @@ TokaMaker model options     {#doc_tokamaker_model_options}
 [TOC]
 
 Some of the \ref OpenFUSIONToolkit.TokaMaker._core.tokamaker_settings "TokaMaker settings" change the model that is solved,
-rather than how the solver behaves. This page describes those options. Settings are attributes of `mygs.settings`. Values set
-before \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.setup_model "setup_model()" are applied during setup; later changes
-take effect after a call to \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.update_settings "update_settings()".
+rather than how the solver behaves. This page describes those options. Settings are attributes of `mygs.settings`, and
+values set before \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.setup_model "setup_model()" are applied during setup.
 ```
 mygs.settings.mirror_mode = True
 mygs.setup_model(mesh_pts, mesh_lc, mesh_reg, cond_dict=cond_dict, coil_dict=coil_dict)
 ```
+
+Several of these options are used only to build the model during setup, so they **must be set before `setup_model()`**:
+`free_boundary` (the boundary condition of the operators), `lim_zmax`, `limiter_file`, `dipole_mode` and `mirror_mode`
+(the mesh and inner limiters, and the points read from `limiter_file`). Changing them after setup does not rebuild the model
+and can leave it inconsistent. The other options on this page (`mode`, `lcfs_rule` and `rmin`) can also be changed after
+setup, taking effect after a call to
+\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.update_settings "update_settings()". Limiter points can be changed at
+any time after setup with \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()".
 
 \section doc_tokamaker_model_options_bc Free- and fixed-boundary equilibria
 `free_boundary` (default: `True`) selects the boundary condition on the outer boundary of the mesh. With a free boundary,
@@ -32,7 +39,7 @@ The last closed flux surface (LCFS) is set either by an X-point or by the limiti
  - **Limiter points:** additional points that are not nodes of the mesh. They can be loaded from a file at setup with
    `limiter_file`, or set (and later replaced or removed) after setup with
    \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()". Points passed to
-   `set_limiter_points()` must lie in the plasma region or on its boundary.
+   `set_limiter_points()` must lie within the plasma region.
 
 `lcfs_rule` selects how the plasma integrals treat the cells crossed by the LCFS (see \ref doc_gs_main_lcfs).
 

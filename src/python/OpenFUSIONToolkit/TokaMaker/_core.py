@@ -1872,7 +1872,7 @@ class TokaMaker():
         and again after any \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.reset "reset()".
 
         @param lim_pts Limiter point locations as (R,Z) pairs [n,2] (a single point may be given as [2]),
-        each must lie in the plasma region or on its boundary; pass `None` or an empty array to remove all points
+        each must lie within the plasma region (region 1); pass `None` or an empty array to remove all points
         '''
         if self.np == -1:
             raise ValueError('Model not setup, "set_limiter_points" must be called after "setup_model"')
