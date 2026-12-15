@@ -49,7 +49,7 @@ oft_triangulate = ctypes_subroutine(oft_triangle_lib.triangulate,
     [c_char_p, ctypes.POINTER(triangle_struct), ctypes.POINTER(triangle_struct), ctypes.POINTER(triangle_struct)], c_int)
 ## @endcond
 
-def run_triangle(alpha):
+def run_triangle(alpha,switches='pqaAzQ'):
     # # Old version using Python "triangle" package
     # try:
     #     import triangle as tr
@@ -71,14 +71,20 @@ def run_triangle(alpha):
     in_struct.numberofregions = regions.shape[0]
     out_struct = triangle_struct()
     vor_struct = triangle_struct()
-    setting_string = c_char_p(b'pqaAzQ')
+    setting_string = c_char_p(switches.encode())
     errval = oft_triangulate(setting_string, ctypes.byref(in_struct), ctypes.byref(out_struct), ctypes.byref(vor_struct))
     if errval != 0:
         raise ValueError("Meshing failed!")
     vertices = numpy.ctypeslib.as_array(out_struct.pointlist,shape=(out_struct.numberofpoints,2))
     triangles = numpy.ctypeslib.as_array(out_struct.trianglelist,shape=(out_struct.numberoftriangles,3))
-    triangle_attributes = numpy.ctypeslib.as_array(out_struct.triangleattributelist,shape=(out_struct.numberoftriangles,))
-    return {'vertices': vertices, 'triangles': triangles, 'triangle_attributes': triangle_attributes}
+    result = {'vertices': vertices, 'triangles': triangles}
+    if out_struct.numberoftriangleattributes > 0:
+        result['triangle_attributes'] = numpy.ctypeslib.as_array(out_struct.triangleattributelist,shape=(out_struct.numberoftriangles,))
+    if 'n' in switches:
+        result['neighbors'] = numpy.ctypeslib.as_array(out_struct.neighborlist,shape=(out_struct.numberoftriangles,3))
+    if 'p' in switches:
+        result['segments'] = numpy.ctypeslib.as_array(out_struct.segmentlist,shape=(out_struct.numberofsegments,2))
+    return result
 
 
 def run_cubit(cubit_path):
@@ -565,9 +571,11 @@ class gs_Domain:
                         edge_pts.append([dist_along, pt[0], pt[1]])
             edge_pts.sort()
             contour.append([start[0], start[1]])
-            for j, edge_pt in enumerate(edge_pts):
-                if (j == 0) or (edge_pt[0]-edge_pts[j-1][0] > merge_thresh):
+            last_kept = None
+            for edge_pt in edge_pts:
+                if (last_kept is None) or (edge_pt[0]-last_kept > merge_thresh):
                     contour.append(edge_pt[1:])
+                    last_kept = edge_pt[0]
         return numpy.asarray(contour)
 
     def build_mesh(self,debug=False,merge_thresh=1.E-4,require_boundary=True,setup_only=False,cubit_path=None,cubit_gradation=1.05):
@@ -876,6 +884,44 @@ def load_gs_mesh(filename,use_hdf5=True):
         return pts, tris, regions, coil_dict, cond_dict
 
 
+def _point_in_edges(edge_pts,pt):
+    '''! Check if a point is inside the closed curve(s) formed by a set of edges (even-odd rule)
+
+    The edges may be in any order and direction.
+
+    @param edge_pts Edge end points [n,2,2]
+    @param pt Point to check [2]
+    @result Is `pt` inside?
+    '''
+    pts = edge_pts[:,0,:]
+    pts_next = edge_pts[:,1,:]
+    crosses = (pts[:,1] > pt[1]) != (pts_next[:,1] > pt[1])
+    with numpy.errstate(divide='ignore', invalid='ignore'):
+        r_cross = pts[:,0] + (pt[1]-pts[:,1])*(pts_next[:,0]-pts[:,0])/(pts_next[:,1]-pts[:,1])
+    return (numpy.count_nonzero(crosses & (pt[0] < r_cross)) % 2) == 1
+
+
+def _find_triangle(tri_pts,pt):
+    '''! Find a triangle containing a point
+
+    @param tri_pts Triangle vertices [nc,3,2]
+    @param pt Point to locate [2]
+    @result Index of a triangle containing `pt` (-1 if none does)
+    '''
+    v0 = tri_pts[:,1,:] - tri_pts[:,0,:]
+    v1 = tri_pts[:,2,:] - tri_pts[:,0,:]
+    v2 = numpy.asarray(pt) - tri_pts[:,0,:]
+    det = v0[:,0]*v1[:,1] - v0[:,1]*v1[:,0]
+    with numpy.errstate(divide='ignore', invalid='ignore'):
+        b1 = (v2[:,0]*v1[:,1] - v2[:,1]*v1[:,0])/det
+        b2 = (v0[:,0]*v2[:,1] - v0[:,1]*v2[:,0])/det
+    tol = -1.E-12
+    inside = numpy.nonzero((b1 >= tol) & (b2 >= tol) & (b1+b2 <= 1.0-tol))[0]
+    if len(inside) == 0:
+        return -1
+    return inside[0]
+
+
 class Mesh:
     '''! Mesh builder class for triangle library'''
     def __init__(self,region_list,merge_thresh=1.E-4,debug=False,extra_reg_defs=None):
@@ -1007,19 +1053,27 @@ class Mesh:
                                     overlap_end = max(overlap_end,i)
                                     if first_pt < 0 :
                                         first_pt = segment[0].index(test_pt)
+                            # Add the non-overlapping parts as new segments of this region
+                            seg_head = -1
+                            seg_tail = -1
                             if overlap_start > 0:
                                 self._segments.append([tmp_pt_map[:overlap_start+1], region._dx_curve, region._small_thresh])
-                            if overlap_end < len(segment[0])-1:
+                                seg_head = len(self._segments)-1
+                            if overlap_end < len(tmp_pt_map)-1:
                                 self._segments.append([tmp_pt_map[overlap_end:], region._dx_curve, region._small_thresh])
+                                seg_tail = len(self._segments)-1
                             segment[1] = min(segment[1],region._dx_curve)
                             segment[2] = min(segment[2],region._small_thresh)
                             #
+                            if seg_head >= 0:
+                                local_seg_map.append(seg_head)
                             if first_pt == overlap_start:
                                 local_seg_map.append(iseg)
-                                break
                             else:
                                 local_seg_map.append(-iseg)
-                                break
+                            if seg_tail >= 0:
+                                local_seg_map.append(seg_tail)
+                            break
                 else:
                     self._segments.append([tmp_pt_map, region._dx_curve, region._small_thresh])
                     local_seg_map.append(len(self._segments)-1)
@@ -1068,33 +1122,96 @@ class Mesh:
         print('  # of unique segments  = {0}'.format(len(self._segments)))
         # Build list of region definitions
         self._reg_defs = [] if extra_reg_defs is None else list(extra_reg_defs)
-        for ireg, region in enumerate(region_list):
-            imin = -1
-            dmin = 1.E99
-            dmax = -1.0
-            reg_points = []
-            for segment in self._reg_seg_map[ireg]:
-                if segment < 0:
-                    tmp_pt_map = [entry for entry in reversed(self._resampled_segments[-segment])]
-                else:
-                    tmp_pt_map = self._resampled_segments[segment]
-                for ipt, unique_id in enumerate(tmp_pt_map):
-                    if ipt == len(tmp_pt_map)-1:
+        self._reg_defs += self._get_face_markers(region_list,self._reg_defs)
+
+    def _get_face_markers(self,region_list,point_defs):
+        '''! Get one region marker point for every face of the domain not already marked
+
+        The segments are triangulated once without refinement and the triangles are grouped into faces,
+        the connected areas not separated by a segment. A face that contains one of `point_defs`
+        (eg. from `gs_Domain.add_enclosed()`) is left to that point. Every other face
+        belongs to the innermost region contour that encloses it, the one enclosing the smallest area, and
+        is marked at the centroid of its largest triangle, which is always strictly inside the face.
+        Containment is tested against each region's resampled segments, so it matches the mesh exactly.
+
+        @param region_list List of `Region` objects that define the mesh
+        @param point_defs Existing region definitions [x, y, id, area] to leave in place
+        @result List of region definitions [x, y, id, area], one per unmarked face
+        '''
+        resampled_flat = []
+        for segment in self._resampled_segments:
+            resampled_flat += [[segment[i], segment[i+1]] for i in range(len(segment)-1)]
+        beta = run_triangle(dict(vertices=self._resampled_points, segments=resampled_flat, regions=numpy.zeros((0,4))),'pznQ')
+        pts = beta['vertices']
+        tris = beta['triangles']
+        neighbors = beta['neighbors']
+        seg_edges = set()
+        for seg in beta['segments']:
+            seg_edges.add((min(seg), max(seg)))
+        # Group triangles into faces bounded by segments
+        face = -numpy.ones((tris.shape[0],), dtype=numpy.int32)
+        nfaces = 0
+        for i in range(tris.shape[0]):
+            if face[i] >= 0:
+                continue
+            face[i] = nfaces
+            stack = [i]
+            while len(stack) > 0:
+                j = stack.pop()
+                for k in range(3):
+                    jn = neighbors[j,k]
+                    if (jn < 0) or (face[jn] >= 0):
                         continue
-                    reg_pt = self._resampled_points[unique_id]
-                    reg_points.append(reg_pt)
-                    dmin_loc = 1.E99
-                    for jpt, unique_pt in enumerate(self._resampled_points):
-                        if unique_id == jpt:
-                            continue
-                        dmin_loc = min(dmin_loc,numpy.linalg.norm(reg_pt-unique_pt))
-                    dmin = min(dmin,dmin_loc)
-                    if (dmin_loc > dmax):
-                        dmax = dmin_loc
-                        imin = len(reg_points)-1
-            region._resampled_points = numpy.asarray(reg_points)
-            in_pt = region.get_in_point(imin,dmin)
-            self._reg_defs.append([in_pt[0], in_pt[1], region._id, region._dx_vol*region._dx_vol/2.0])
+                    edge = (tris[j,(k+1) % 3], tris[j,(k+2) % 3])
+                    if (min(edge), max(edge)) in seg_edges:
+                        continue
+                    face[jn] = nfaces
+                    stack.append(jn)
+            nfaces += 1
+        # Find the largest triangle in each face
+        tri_pts = pts[tris,:]
+        tri_area = 0.5*numpy.abs((tri_pts[:,1,0]-tri_pts[:,0,0])*(tri_pts[:,2,1]-tri_pts[:,0,1])
+            - (tri_pts[:,2,0]-tri_pts[:,0,0])*(tri_pts[:,1,1]-tri_pts[:,0,1]))
+        face_tri = -numpy.ones((nfaces,), dtype=numpy.int32)
+        for i in range(tris.shape[0]):
+            if (face_tri[face[i]] < 0) or (tri_area[i] > tri_area[face_tri[face[i]]]):
+                face_tri[face[i]] = i
+        # Skip faces that already contain a region definition point
+        face_marked = numpy.zeros((nfaces,), dtype=bool)
+        for point_def in point_defs:
+            itri = _find_triangle(tri_pts,point_def[:2])
+            if itri >= 0:
+                face_marked[face[itri]] = True
+        # Find the faces enclosed by each region's resampled contour and the area it encloses
+        face_area = numpy.zeros((nfaces,))
+        numpy.add.at(face_area,face,tri_area)
+        face_pts = tri_pts[face_tri,:,:].mean(axis=1)
+        face_in_region = numpy.zeros((len(region_list),nfaces), dtype=bool)
+        for ireg in range(len(region_list)):
+            edges = []
+            for iseg in self._reg_seg_map[ireg]:
+                seg_pts = self._resampled_segments[abs(iseg)]
+                edges += [[seg_pts[i], seg_pts[i+1]] for i in range(len(seg_pts)-1)]
+            edge_pts = self._resampled_points[numpy.asarray(edges),:]
+            for iface in range(nfaces):
+                face_in_region[ireg,iface] = _point_in_edges(edge_pts,face_pts[iface,:])
+        region_areas = numpy.dot(face_in_region,face_area)
+        # Assign remaining faces to their innermost enclosing region contour
+        reg_defs = []
+        for iface in range(nfaces):
+            if face_marked[iface]:
+                continue
+            pt = face_pts[iface,:]
+            owner = None
+            for ireg in range(len(region_list)):
+                if face_in_region[ireg,iface]:
+                    if (owner is None) or (region_areas[ireg] < region_areas[owner]):
+                        owner = ireg
+            if owner is None:
+                continue
+            region = region_list[owner]
+            reg_defs.append([pt[0], pt[1], region._id, region._dx_vol*region._dx_vol/2.0])
+        return reg_defs
 
     def get_mesh(self):
         '''! Generate mesh using triangle

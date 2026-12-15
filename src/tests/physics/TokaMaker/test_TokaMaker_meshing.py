@@ -3,7 +3,8 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-# TokaMaker tests: pure-Python mesh domain setup (extents, region definitions, JSON round-trip)
+# TokaMaker tests: mesh domain setup (extents, region definitions, JSON round-trip) and region assignment
+# when meshing (runs Triangle through the compiled OFT library, so a built liboft_triangle is required)
 import numpy as np
 import pytest
 from tokamaker_testing import mp_run  # Also adds the OFT python package to the path
@@ -88,47 +89,91 @@ def polygon_area(pts):
 axis_plasma = np.array([[0.0,-0.6],[0.2,-0.6],[0.3,-0.5],[0.3,0.5],[0.2,0.6],[0.0,0.6]])
 
 
-def run_axis_mesh(extents,coil_rect,mp_q):
-    '''Mesh the axis-touching plasma and a coil (rc, zc, w, h) with an automatic boundary and report
-    the number of unassigned cells and the area of each region'''
-    gs_mesh = gs_Domain(**extents)
-    gs_mesh.define_region('air',0.1,'boundary')
-    gs_mesh.define_region('plasma',0.05,'plasma')
-    gs_mesh.define_region('coil',0.05,'coil')
-    gs_mesh.add_polygon(axis_plasma,'plasma',parent_name='air')
-    gs_mesh.add_rectangle(*coil_rect,'coil',parent_name='air')
+def mesh_region_areas(gs_mesh):
+    '''Mesh a domain and return the number of unassigned cells and the area of each region'''
     mesh_pts, mesh_lc, mesh_reg = gs_mesh.build_mesh()
     verts = mesh_pts[mesh_lc,:]
     cell_area = 0.5*np.abs((verts[:,1,0]-verts[:,0,0])*(verts[:,2,1]-verts[:,0,1])
         - (verts[:,2,0]-verts[:,0,0])*(verts[:,1,1]-verts[:,0,1]))
-    mp_q.put({
+    return {
         'unassigned': int(np.sum(mesh_reg <= 0)),
-        'areas': {name: float(np.sum(cell_area[mesh_reg == gs_mesh.region_info[name]['id']])) for name in ('AIR','PLASMA','COIL')},
+        'areas': {name: float(np.sum(cell_area[mesh_reg == info['id']])) for name, info in gs_mesh.region_info.items()},
         'box_area': float(gs_mesh.rextent*(gs_mesh.zextents[1]-gs_mesh.zextents[0]))
-    })
+    }
+
+
+def run_axis_mesh(extents,plasma_dx,air_dx,coil_rect,coil_dx,mp_q):
+    '''Mesh the axis-touching plasma and a coil (rc, zc, w, h) with an automatic boundary'''
+    gs_mesh = gs_Domain(**extents)
+    gs_mesh.define_region('air',air_dx,'boundary')
+    gs_mesh.define_region('plasma',plasma_dx,'plasma')
+    gs_mesh.define_region('coil',coil_dx,'coil')
+    gs_mesh.add_polygon(axis_plasma,'plasma',parent_name='air')
+    gs_mesh.add_rectangle(*coil_rect,'coil',parent_name='air')
+    mp_q.put(mesh_region_areas(gs_mesh))
+
+
+explicit_extents = {'rextent': 0.8, 'zextents': [-1.0, 1.0]}
 
 
 @pytest.mark.coverage
-@pytest.mark.parametrize('extents,coil_rect', (
-    ({}, (0.45,0.0,0.1,0.2)),
-    ({'rextent': 0.8, 'zextents': [-1.0, 1.0]}, (0.45,0.0,0.1,0.2)),
-    ({'rextent': 0.8, 'zextents': [-1.0, 1.0]}, (0.75,0.9,0.1,0.2))
-), ids=('default','explicit','explicit_outer_corner'))
-def test_axis_region_auto_boundary(extents,coil_rect):
+@pytest.mark.parametrize('extents,plasma_dx,air_dx,coil_rect,coil_dx', (
+    ({}, 0.05, 0.1, (0.45,0.0,0.1,0.2), 0.05),
+    (explicit_extents, 0.05, 0.1, (0.45,0.0,0.1,0.2), 0.05),
+    (explicit_extents, 0.1, 0.1, (0.45,0.0,0.1,0.2), 0.1),
+    (explicit_extents, 0.3, 0.05, (0.45,0.0,0.1,0.2), 0.05),
+    (explicit_extents, 0.1, 0.1, (0.5,0.9,0.25,0.2), 0.1),
+    (explicit_extents, 0.1, 0.05, (0.75,0.0,0.1,0.3), 0.1),
+    (explicit_extents, 0.05, 0.1, (0.75,0.9,0.1,0.2), 0.05)
+), ids=('default','explicit','explicit_equal_dx','explicit_coarse_plasma','explicit_top_wall','explicit_outer_wall','explicit_outer_corner'))
+def test_axis_region_auto_boundary(extents,plasma_dx,air_dx,coil_rect,coil_dx):
     '''A region touching R = 0 must not leave the automatic boundary region unassigned, with default or
-    explicit extents, including with a coil in the outer corner of the domain (touching both R = rextent
-    and Z = zextents[1]).
+    explicit extents, for plasma resolutions finer and coarser than the boundary's, and with a coil
+    touching the top wall, the outer wall or both.
 
     Previously the automatic boundary's edges were not split where other regions meet them, so overlapping
-    edges (eg. the plasma's and the boundary's on the axis) were resampled separately. With explicit extents
-    their points coincided, which placed the boundary region's seed point on the domain edge and left the air
-    region unassigned or crashed Triangle.
+    edges were resampled separately and could produce coincident points. The boundary's marker point also
+    came from a resolution-based heuristic that could place it on the domain edge or inside a region touching
+    the boundary. Either way the air region was left unassigned or Triangle crashed.
     '''
-    result = mp_run(run_axis_mesh,(extents,coil_rect))
+    result = mp_run(run_axis_mesh,(extents,plasma_dx,air_dx,coil_rect,coil_dx))
     assert result is not None
     assert result['unassigned'] == 0
     plasma_area = polygon_area(axis_plasma)
-    assert result['areas']['PLASMA'] == pytest.approx(plasma_area, rel=1.E-10)
     coil_area = coil_rect[2]*coil_rect[3]
+    assert result['areas']['PLASMA'] == pytest.approx(plasma_area, rel=1.E-10)
     assert result['areas']['COIL'] == pytest.approx(coil_area, rel=1.E-10)
     assert result['areas']['AIR'] == pytest.approx(result['box_area']-plasma_area-coil_area, rel=1.E-10)
+
+
+def run_split_mesh(mp_q):
+    '''Mesh a domain where a wall from the axis to the outer boundary splits the air in two, and the
+    plasma is the area enclosed by a C-shaped conductor and the axis, defined with `add_enclosed()`'''
+    gs_mesh = gs_Domain(**explicit_extents)
+    gs_mesh.define_region('air',0.1,'boundary')
+    gs_mesh.define_region('plasma',0.05,'plasma')
+    gs_mesh.define_region('vv',0.05,'conductor',eta=1.E-6)
+    gs_mesh.define_region('wall',0.05,'conductor',eta=1.E-6)
+    gs_mesh.add_polygon(split_wall,'wall',parent_name='air')
+    gs_mesh.add_polygon(split_vv,'vv',parent_name='air')
+    gs_mesh.add_enclosed([0.2,0.0],'plasma')
+    mp_q.put(mesh_region_areas(gs_mesh))
+
+
+split_wall = np.array([[0.0,0.7],[0.8,0.7],[0.8,0.75],[0.0,0.75]])
+split_vv = np.array([[0.0,-0.4],[0.5,-0.4],[0.5,0.4],[0.0,0.4],[0.0,0.35],[0.45,0.35],[0.45,-0.35],[0.0,-0.35]])
+
+
+@pytest.mark.coverage
+def test_split_region_auto_boundary():
+    '''Every separate area of a region must be assigned, and an area defined with `add_enclosed()` must not
+    be claimed by the boundary region enclosing it.'''
+    result = mp_run(run_split_mesh,())
+    assert result is not None
+    assert result['unassigned'] == 0
+    plasma_area = 0.45*0.7
+    assert result['areas']['PLASMA'] == pytest.approx(plasma_area, rel=1.E-10)
+    assert result['areas']['VV'] == pytest.approx(polygon_area(split_vv), rel=1.E-10)
+    assert result['areas']['WALL'] == pytest.approx(polygon_area(split_wall), rel=1.E-10)
+    assert result['areas']['AIR'] == pytest.approx(
+        result['box_area']-plasma_area-polygon_area(split_vv)-polygon_area(split_wall), rel=1.E-10)
