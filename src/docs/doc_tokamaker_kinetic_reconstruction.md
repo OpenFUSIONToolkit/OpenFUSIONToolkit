@@ -92,6 +92,23 @@ converted to the plain surface average \f$ \langle j_\phi \rangle \f$ by the Gra
 - Core: by default the time-averaged state with a resistive q floor at 1 (where the steady state's \f$ q \f$ on
   axis falls below the floor, the resistivity in a central region is flattened until \f$ q \ge 1 \f$). What the
   floor did is recorded.
+- Ramp-up term (`FitSettings.ramp_rule`, default `"auto"`): while the plasma current rises, the ohmic current is
+  not yet relaxed; it is peaked toward the edge. The term models this as the self-similar response of an
+  inductive current growing as \f$ e^{s t} \f$ with the conductivity and geometry frozen
+  (`kinetic.current_model.ramp_term`): the ohmic current of the model's steady state times
+  \f$ f_s / \langle f_s \rangle - 1 \f$, with \f$ f_s \f$ the loop-voltage shape of that growth, solved in the
+  diffusion solver's own finite-volume form. It carries zero net current, so \f$ I_p \f$ and the steady loop
+  voltage are unchanged, and it is added after the q floor like the corrections. The rate is not fitted: at the
+  first center the fit forms \f$ s_{meas} = (d|I_p|/dt) / I_{ind} \f$ from the measured rate of change of the
+  plasma current at the slice (`FitSettings.ramp_measure`, supplied by a front end; the DIII-D front end takes the
+  central difference of the EFIT run's measured \f$ I_p \f$ over the neighboring stored times) and the inductive
+  current of the model, and holds it for the whole reconstruction (moves of the anchor target included). Under
+  `"auto"` the term is on (the `"held"` fit) when \f$ s_{meas} \f$ exceeds `RAMP_AUTO_MIN_RATE` = 0.3/s, and off
+  otherwise: for a flat, falling or slowly rising current, and when no measured rate is available, the fit is the
+  `"off"` fit bit for bit, with the reason recorded. `ramp_rule="off"` never uses the term; `"held"` always uses it at
+  the measured rate. `record["ramp"]` states the rule, \f$ s_{meas} \f$, the threshold,
+  the choice and its reason, and a lagged rate over the measured history as a record only. Without a front end
+  that supplies `ramp_measure` (for example the generic entry point), `"auto"` gives the `"off"` fit.
 - Bootstrap current: Redl 2021, evaluated by TokaMaker's own bootstrap evaluation, multiplier \f$ s_{bs} \f$.
 - Driven current and fast-ion pressure: the fit takes them as arrays (`kinetic.current_model.SourceProfiles`) and
   does not compute them itself. They come from a transport code or from the built-in neutral-beam model of
@@ -169,10 +186,14 @@ without it except when an earlier kept fit's final Jacobian would fail while a l
 states. When no move is kept, the first fit is returned with its own status; a stalled first fit then stays
 `stalled_no_significant_descent`, after the solves of the moves tried. The record `anchor_follow['first_fit']` states
 the first fit's status, whether the moves could start and how many were tried. A fit whose first fit converges is the
-same for every value of `anchor_follow_after`.
+same for every value of `anchor_follow_after`. Each step of `anchor_follow['steps']`, the first fit included and
+whether the move was kept or not, also carries `fit_brief`: the fit's status, its noise measurement, the stopping
+tests that ended it and, per iteration, the stopping tests in brief and every Levenberg-Marquardt trial (damping,
+predicted and realized \f$ \chi^2 \f$ change, step size in posterior sigma). It is a record only and steers nothing.
 
 **Stated assumptions.**
-- Steady state: the ohmic current is the relaxed (steady-state) response; the slice carries no current history.
+- Steady state: the ohmic current is the relaxed (steady-state) response; the slice carries no current history,
+  apart from the ramp-up term above (a rising current's self-similar response at the measured rate).
 - The kinetic profiles, \f$ Z_{eff} \f$ and the supplied sources are inputs, not fitted (only their multipliers).
 - Fixed axisymmetric equilibrium, isotropic pressure (the fast-ion pressure enters as \f$ (p_\parallel + 2 p_\perp)/3 \f$).
 - Either direction of the plasma current and of the toroidal field (see "Current and field directions" under
@@ -893,8 +914,13 @@ pressure with the fit's separatrix pressure, the facility sign convention of the
 solver set-up, the hand-off (table sizes, targets, separatrix rays, start), the solve (`converged`, `error`,
 `iterations`, `final_residual`, residual history, `solve_wall_s`), `wall_s`, the fit's and the export's Ip, axis
 pressure, W, l_i, q_0, q_95 and outboard-midplane separatrix and their differences (`export_minus_fit`), and for each
-written file the mesh and order it came from (`files`). The data chi^2 is not scored on the export equilibrium (that
-needs the measurement rows built on the export mesh). A solve that does not converge is never repeated with other
+written file the mesh and order it came from (`files`). After a converged export solve, the fit's own data rows
+(its fit groups, channels, weights and conventions) are evaluated on the export equilibrium
+(`fit.record['export']['rescore']`): the \f$ \chi^2 \f$ by group and in total beside the fit's own values, the same
+rows re-evaluated on the fit-mesh state as a self-check, and \f$ l_i \f$, \f$ q_0 \f$, \f$ q_{min} \f$, the
+edge-current peak and the outboard-midplane separatrix of both states side by side. This re-score is a record only:
+no result, status, file or verdict depends on it. It is on by default; `fit_kinetic_slice(..., export_rescore=False)`
+leaves it out (about one minute per fit) and the record says so. A solve that does not converge is never repeated with other
 settings. The example notebook uses `DIIID_mesh_export.h5` (about 126,000 cells), stored next to it. Validated only
 for order-3 fits on `DIIID_mesh_fine.h5` followed by an order-3 export on `DIIID_mesh_export.h5`: on seven validation
 slices the export converged in 2-4 iterations (5-9 s), its edge-current peak was within 0.1 % of a full consistent
