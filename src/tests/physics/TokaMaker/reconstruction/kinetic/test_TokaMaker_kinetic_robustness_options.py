@@ -28,7 +28,12 @@ Fit (``fit.reconstruct`` on the linear mock of ``test_fit_unit.py``):
 * ``stall_diagnostics=True`` (record only): on a quadratic model whose forward-difference columns are biased and
   whose trials are all rejected (a stall), the fit is the default's stall in every value; the record says that the
   stopping tests on central-difference columns would hold there (test a) and carries the noise re-measured at the
-  center; on a LINEAR model the central columns equal the forward ones.
+  center; on a LINEAR model the central columns equal the forward ones;
+* ``stall_central_columns=True`` (a remedy at a stall): on the same quadratic model the stall becomes a converged
+  fit through the SAME stopping test (a) made on central columns, at the MAP point, with one backward solve per
+  parameter as its only extra solves before the final step; on a LINEAR model (central = forward) the fit is still a
+  stall after the steps are retried once with the central columns; a fit that does not stall is unchanged (same
+  solves, same values); the option is off by default, validated, and absent from the default settings record.
 """
 from types import SimpleNamespace
 
@@ -413,3 +418,91 @@ def test_stall_diagnostics_on_a_linear_model(monkeypatch):
     # forward differences of a linear model are exact: the central columns equal them
     assert sd["central_columns"][0]["rel_change"] == pytest.approx(0.0, abs=1e-12)
     assert sd["stopping_tests_central"]["converged"] is False
+
+
+def test_stall_central_columns_is_off_validated_and_absent_from_the_default_record():
+    fs = FIT.FitSettings()
+    assert fs.stall_central_columns is False and "stall_central_columns" not in fs.as_dict()
+    assert FIT.FitSettings(stall_central_columns=True).as_dict()["stall_central_columns"] is True
+    with pytest.raises(ValueError, match="stall_central_columns"):
+        FIT.FitSettings(stall_central_columns=1)
+
+
+def test_stall_central_columns_converges_a_stall_on_biased_forward_columns(monkeypatch):
+    """The default stalls at the MAP point (the forward columns carry a spurious gradient); with the option the same
+    test (a), same threshold, holds on central columns and the fit converges there."""
+    mu, sig = FIT.PARAMETERS["s_bs"]["prior"]
+    th0 = _map_point(mu, sig)
+    out, labels = {}, {}
+    for opt in (False, True):
+        fm = FitFM()
+        labels[opt] = _install_fit(monkeypatch, fm, _quadratic, reject_trials=True)
+        out[opt] = _fit(fm, _fs(free=("s_bs",), stall_central_columns=opt), th0)
+    d, c = out[False], out[True]
+    assert d.status == "stalled_no_significant_descent"
+    assert "stall_central" not in d.record["iterations"][0] and "robustness" not in d.record
+    assert c.status == "converged", c.status
+    e = c.record["iterations"][0]
+    sc = e["stall_central"]
+    # the forward tests are those of the default; the central tests are the fit's stopping tests at that center
+    assert sc["stopping_tests_forward"] == d.record["iterations"][0]["stopping_tests"]
+    assert sc["stopping_tests_forward"]["converged"] is False
+    assert sc["stopping_tests_central"] == e["stopping_tests"] and e["stopping_tests"]["test"] == "a"
+    assert e["stopping_tests"]["grad_floor"] == sc["stopping_tests_forward"]["grad_floor"]
+    assert c.record["stopping_summary"]["test"] == "a"
+    assert sc["complete"] is True and sc["columns"][0]["central"] is True
+    # converged at the MAP point
+    assert abs(c.theta[0] - th0) < 1e-6
+    # extra solves: one backward column (labeled), then the final Gauss-Newton step; the solves before are the default's
+    cen = [lab for lab in labels[True] if ":central" in lab]
+    assert len(cen) == 1
+    k = labels[True].index(cen[0])
+    assert labels[True][:k] == labels[False][:k]
+    rb = c.record["robustness"]
+    assert rb["stall_central_columns"] is True
+    assert rb["stall_central_columns_made"][0]["test_central"] == "a"
+    assert rb["stall_central_columns_made"][0]["test_forward"] is None
+
+
+def test_stall_central_columns_on_a_linear_model_is_still_a_stall(monkeypatch):
+    lin = lambda th: A * (th - TRUE) + B  # noqa: E731
+    fm = FitFM()
+    labels = _install_fit(monkeypatch, fm, lin, reject_trials=True)
+    c = _fit(fm, _fs(free=("s_bs",), stall_central_columns=True), 0.5)
+    assert c.status == "stalled_no_significant_descent"
+    e = c.record["iterations"][0]
+    assert e["stall_central"]["columns"][0]["rel_change"] == pytest.approx(0.0, abs=1e-12)
+    assert e["stall_central"]["stopping_tests_central"]["converged"] is False
+    # the steps were retried once with the central columns (trials labeled as such), then the stall was declared
+    assert any(t["columns"] == "central" for t in e["trials"])
+    assert any(t["columns"] == "consistent" for t in e["trials"])
+    assert len([lab for lab in labels if ":central" in lab]) == 1
+
+
+def test_stall_central_columns_changes_nothing_without_a_stall(monkeypatch):
+    out, labels = {}, {}
+    for opt in (False, True):
+        fm = FitFM()
+        labels[opt] = _install_fit(monkeypatch, fm, _quadratic)
+        out[opt] = _fit(fm, _fs(free=("s_bs",), stall_central_columns=opt), 0.5)
+    d, c = out[False], out[True]
+    assert d.status in ("converged", "converged_within_noise")
+    assert c.status == d.status and labels[True] == labels[False]
+    assert np.array_equal(d.theta, c.theta) and d.chi2["objective"] == c.chi2["objective"]
+    assert not any("stall_central" in e for e in c.record["iterations"])
+
+
+def test_stall_central_columns_keeps_the_forward_column_when_a_backward_solve_fails(monkeypatch):
+    """A failed backward solve keeps that parameter's forward column (as a column outside the bounds does): the
+    tests on the columns are then the forward tests, the steps are retried once, and the fit is still a stall."""
+    mu, sig = FIT.PARAMETERS["s_bs"]["prior"]
+    th0 = _map_point(mu, sig)
+    fm = FitFM()
+    labels = _install_fit(monkeypatch, fm, _quadratic, fail=lambda lab: ":central:" in lab, reject_trials=True)
+    c = _fit(fm, _fs(free=("s_bs",), stall_central_columns=True), th0)
+    assert c.status == "stalled_no_significant_descent"
+    sc = c.record["iterations"][0]["stall_central"]
+    assert sc["complete"] is True and sc["n_forward_kept"] == 1
+    assert sc["columns"][0]["central"] is False and sc["columns"][0]["reason"].endswith("forward column kept")
+    assert sc["stopping_tests_central"]["newton_decrement"] == sc["stopping_tests_forward"]["newton_decrement"]
+    assert len([lab for lab in labels if ":central:" in lab]) == 1

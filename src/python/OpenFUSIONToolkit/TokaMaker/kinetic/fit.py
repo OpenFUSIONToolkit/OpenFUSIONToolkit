@@ -212,6 +212,17 @@ pass-loop option is :class:`.current_model.CurrentModelSettings`'s EXPERIMENTAL 
   the stopping tests on the forward columns read with that noise.  The stall stays a stall; no value recorded
   here is read by the fit.  Cost: one consistent solve per parameter plus one noise re-solve, at a stall only.
 
+* ``stall_central_columns = True``: a REMEDY at a stall, not a record.  When a stall is about to be declared on the
+  consistent forward-difference columns of a center, the columns are made central once at that center (each forward
+  column averaged with a backward column at the opposite of its own final signed step, a consistent solve each; a
+  column whose opposite step leaves the bounds, or whose backward solve fails, keeps its forward column), and the SAME
+  stopping tests (same thresholds, same measured noise) are made on them; when they hold the fit ends as converged
+  through them (the final Gauss-Newton step and the covariance follow as for any converged fit), else the LM steps
+  are retried once with the central columns before the stall is declared.  The stopping tests, their floors, the acceptance test and
+  the noise are unchanged; only the derivative estimate at that one center is second-order instead of first-order
+  (the forward columns' truncation error is O(step), and near an optimum it can carry a gradient that is not
+  there).  Cost: one consistent solve per parameter, at a stall only.  Nothing changes in a fit that does not stall.
+
 ``record["robustness"]`` (present only when an option is set) says which options were in effect and what they did.
 
 @authors Daniel Burgess
@@ -323,6 +334,7 @@ class FitSettings:
     # NON-DEFAULT robustness options (module docstring, "Robustness options"):
     noise_retries: int = 0               # 1: a failed noise re-solve is repeated once from a stated other state
     stall_diagnostics: bool = False      # True: at a stall, RECORD central-column tests and the noise at the center
+    stall_central_columns: bool = False  # True: at a stall, the same stopping tests and steps on central columns once
     # Moving anchor target (:func:`reconstruct`, "anchor_follow"), ON by default:
     anchor_follow: bool = True           # True (default): after the fit, move the anchor target toward the solved boundary and
     #                                      refit, while the fitted groups' chi^2 falls (the weight never changes)
@@ -369,6 +381,8 @@ class FitSettings:
             raise ValueError(f"noise_retries must be a whole number from 0 to {len(NOISE_RETRY_STEPS)}")
         if not isinstance(self.stall_diagnostics, bool):
             raise ValueError("stall_diagnostics must be True or False")
+        if not isinstance(self.stall_central_columns, bool):
+            raise ValueError("stall_central_columns must be True or False")
         if self.ip_target not in IP_TARGETS:
             raise ValueError(f"ip_target must be one of {IP_TARGETS}")
         if not isinstance(self.anchor_follow, bool):
@@ -404,7 +418,11 @@ class FitSettings:
                 raise ValueError(f"{n} must be a positive number")
 
     def as_dict(self):
-        return asdict(self)
+        d = asdict(self)
+        # the options below are recorded only when in use, so the default record is as before they existed
+        if not self.stall_central_columns:
+            d.pop("stall_central_columns", None)
+        return d
 
 
 def _expand(free, cfg):
@@ -2013,7 +2031,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         if extra:
             rec.update(extra)
         p_rlx = getattr(cfg, "pass_relaxation", None)
-        if settings.noise_retries or settings.stall_diagnostics or p_rlx is not None:
+        if settings.noise_retries or settings.stall_diagnostics or settings.stall_central_columns or p_rlx is not None:
             # NON-DEFAULT robustness options in effect and what they did (a record only; absent when all are off)
             sd = [e["stall_diagnostics"] for e in log if e.get("stall_diagnostics")]
             rec["robustness"] = dict(
@@ -2025,6 +2043,17 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                     noise_chi2_at_center=(d.get("noise_at_center") or {}).get("chi2"),
                     test_with_noise_at_center=(d.get("stopping_tests_with_noise_at_center") or {}).get("test"))
                     for d in sd])
+            if settings.stall_central_columns:
+                rec["robustness"]["stall_central_columns"] = True
+                rec["robustness"]["stall_central_columns_made"] = [dict(
+                    it=e["it"], complete=e["stall_central"]["complete"],
+                    test_forward=(e["stall_central"].get("stopping_tests_forward") or {}).get("test"),
+                    test_central=(e["stall_central"].get("stopping_tests_central") or {}).get("test"),
+                    newton_decrement_forward=(e["stall_central"].get("stopping_tests_forward") or {}).get(
+                        "newton_decrement"),
+                    newton_decrement_central=(e["stall_central"].get("stopping_tests_central") or {}).get(
+                        "newton_decrement"),
+                    accepted_after=bool(e.get("accepted"))) for e in log if e.get("stall_central")]
         rec["ip_fit"] = ip_record(center["all_tab"] if center is not None else None, ms,
                                   center["params"] if center is not None else model.to_params(th, names, base),
                                   "ip_rel" in names)
@@ -2349,29 +2378,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         at the opposite of that column's own final signed step) and the stopping tests on them; (2) the noise of a
         consistent re-solve of this center from the first backward column's state, and the stopping tests on the
         forward columns read with that noise instead of the first measurement."""
-        Jc = np.array(Jf, dtype=float, copy=True)
-        cols, first_state, ok = [], None, True
-        for j, n in enumerate(names):
-            col = (jf_info.get("columns") or [{}] * len(names))[j]
-            hs = col.get("final_h")
-            row = dict(name=n, forward_step=hs)
-            if hs is None or not lo[j] <= c["theta"][j] - hs <= hi[j]:
-                cols.append(dict(row, central=False, reason="no forward step or opposite step outside the bounds"))
-                continue
-            tj = c["theta"].copy()
-            tj[j] -= hs
-            rj, why, es = column_solve(c, tj, f"{lab}:col{j}:back")
-            if rj is None:
-                cols.append(dict(row, central=False, reason=f"backward solve failed: {why}"))
-                ok = False
-                break
-            if first_state is None:
-                first_state = es[0]
-            jb = (rj - c["r_data"]) / (-hs)
-            Jc[:, j] = 0.5 * (Jf[:, j] + jb)
-            nf = float(np.linalg.norm(Jf[:, j]))
-            cols.append(dict(row, central=True, rel_change=(float(np.linalg.norm(Jc[:, j] - Jf[:, j])) / nf
-                                                             if nf > 0 else None)))
+        Jc, cols, ok, first_state = central_columns(c, Jf, jf_info, lab)
         out = dict(note="record only (stall_diagnostics): nothing here steers the fit", central_columns=cols,
                    column_kind="central differences of consistent solves: the forward columns of this center averaged "
                                "with backward columns at the opposite step")
@@ -2386,6 +2393,41 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 A_f, g_f = normal_eq(Jf)
                 out["stopping_tests_with_noise_at_center"] = stopping_tests(A_f, g_f, settings, m["chi2"], rel_hist)
         return out
+
+    def central_columns(c, Jf, jf_info, lab, keep_forward_on_failure=False):
+        """Central-difference columns at the center ``c`` from its consistent forward columns ``Jf``: each forward
+        column averaged with a backward column, a consistent solve at the opposite of that column's own final signed
+        step; a column whose opposite step leaves the bounds keeps its forward column.  Returns ``(Jc, columns,
+        complete, first_backward_state)``; ``complete`` is False when a backward solve failed (the loop stops
+        there), except with ``keep_forward_on_failure`` (``stall_central_columns``), where that column keeps its
+        forward column, as one outside the bounds does, and the other columns are still made central."""
+        Jc = np.array(Jf, dtype=float, copy=True)
+        cols, first_state, ok = [], None, True
+        for j, n in enumerate(names):
+            col = (jf_info.get("columns") or [{}] * len(names))[j]
+            hs = col.get("final_h")
+            row = dict(name=n, forward_step=hs)
+            if hs is None or not lo[j] <= c["theta"][j] - hs <= hi[j]:
+                cols.append(dict(row, central=False, reason="no forward step or opposite step outside the bounds"))
+                continue
+            tj = c["theta"].copy()
+            tj[j] -= hs
+            rj, why, es = column_solve(c, tj, f"{lab}:col{j}:back")
+            if rj is None:
+                if keep_forward_on_failure:
+                    cols.append(dict(row, central=False, reason=f"backward solve failed: {why}; forward column kept"))
+                    continue
+                cols.append(dict(row, central=False, reason=f"backward solve failed: {why}"))
+                ok = False
+                break
+            if first_state is None:
+                first_state = es[0]
+            jb = (rj - c["r_data"]) / (-hs)
+            Jc[:, j] = 0.5 * (Jf[:, j] + jb)
+            nf = float(np.linalg.norm(Jf[:, j]))
+            cols.append(dict(row, central=True, rel_change=(float(np.linalg.norm(Jc[:, j] - Jf[:, j])) / nf
+                                                             if nf > 0 else None)))
+        return Jc, cols, ok, first_state
 
     lam = settings.lm_lambda0
     fails = 0
@@ -2498,7 +2540,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             converged_now = bool(stop.get("converged"))
         else:
             entry["jacobian"] = jinfo
-        for attempt in range(2):
+        for attempt in range(3 if settings.stall_central_columns else 2):
             if converged_now:
                 break
             accepted = False
@@ -2524,7 +2566,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 tr = dict(lam=lam, delta=step.tolist(), capped=bool(capped), predicted_dchi2=pred,
                           status=(tres.status if trial is None else "consistent"), passes=tres.passes,
                           chi2=(None if trial is None else trial["chi2"]["objective"]), wall_s=tres.wall_s,
-                          columns="consistent" if J_consistent else ("broyden" if broyden else "lagged"))
+                          columns=(("central" if jinfo and jinfo.get("central") else "consistent") if J_consistent
+                                   else ("broyden" if broyden else "lagged")))
                 entry.setdefault("trials", []).append(tr)
                 if broyden and trial is not None:
                     broyden_secant(center, trial)
@@ -2557,6 +2600,29 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             if not accepted and J_consistent and settings.stall_diagnostics and "stall_diagnostics" not in entry:
                 # NON-DEFAULT diagnostic, record only: the stall is about to be declared; nothing here changes that
                 entry["stall_diagnostics"] = stall_diagnostics(center, J, jinfo, f"{label}:it{it}:stall_diag")
+            if not accepted and J_consistent and settings.stall_central_columns and "stall_central" not in entry:
+                # NON-DEFAULT remedy (stall_central_columns): before the stall is declared, the same stopping tests
+                # and, when they do not hold, the steps once more, on central columns of this center
+                Jc, ccols, cok, _ = central_columns(center, J, jinfo, f"{label}:it{it}:central",
+                                                    keep_forward_on_failure=True)
+                entry["stall_central"] = dict(complete=bool(cok), columns=ccols, stopping_tests_forward=stop,
+                                              n_forward_kept=sum(1 for x in ccols if not x.get("central")))
+                if cok:
+                    J = Jc
+                    jinfo = dict(central=True, columns=ccols, forward_columns=jinfo,
+                                 noise_norm=noise["norm"], noise_chi2=noise["chi2"],
+                                 column_kind="central differences of consistent solves (stall_central_columns): the "
+                                             "forward columns of this center averaged with backward columns at the "
+                                             "opposite step")
+                    if broyden:
+                        broyden_fresh(J)
+                    A, g = normal_eq(J)
+                    stop = stopping_tests(A, g, settings, noise["chi2"] or 0.0, rel_hist)
+                    entry["stopping_tests"] = stop
+                    entry["stall_central"]["stopping_tests_central"] = stop
+                    converged_now = bool(stop.get("converged"))
+                    lam = settings.lm_lambda0
+                    continue
             if accepted or J_consistent:
                 break
             # no lagged step descended: before a stall is declared, the consistent columns decide (stopping
