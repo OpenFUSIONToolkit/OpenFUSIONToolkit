@@ -441,14 +441,15 @@ _NUM_RE = re.compile(r"^([-+]?)(\d)\.(\d+)([EeDd])([-+]\d+)$")
 def _writer_plan(cocos=NATIVE_COCOS, ip_sign=1, keep=None):
     r'''! How `save_eqdsk` produces a file in `cocos` (checks the arguments)
 
-    The native writer's file is final for COCOS 7 with \f$I_p > 0\f$, and for `cocos=2`,
-    `keep="numeric_signs"` with \f$I_p > 0\f$ (the native writer's own `cocos=2` option, which negates
+    The native writer's file is final for COCOS 7 with \f$I_p > 0\f$, and for `cocos=2` with \f$I_p > 0\f$
+    and `keep` either `None` or `"numeric_signs"` (the native writer's own `cocos=2` option, which negates
     \f$\psi\f$, \f$P'\f$ and \f$FF'\f$ and nothing else). Every other request is converted from the native COCOS 7
     file in Python.
 
     @param cocos Requested COCOS index (an integral float such as `2.0` is accepted)
     @param ip_sign +1, or -1 for the mirror state with \f$I_p < 0\f$ (`reverse_ip`)
-    @param keep `None` (same as `"lab"`), `"lab"` or `"numeric_signs"`, see `transform_factors`
+    @param keep `None`, `"lab"` or `"numeric_signs"` (see `transform_factors`); `None` means `"lab"`, except
+                for `cocos=2` with `ip_sign=+1`, which keeps the output of the native writer's `cocos=2` option
     @result (`fortran_cocos`, `keep`): the COCOS index (an `int`) for the native writer, and the conversion
             rule for the Python step, `None` when the native writer's file is final
     '''
@@ -456,16 +457,14 @@ def _writer_plan(cocos=NATIVE_COCOS, ip_sign=1, keep=None):
     cocos = int(cocos)
     if ip_sign not in (1, -1):
         raise ValueError(f"ip_sign must be +1 or -1, got {ip_sign!r}")
-    if keep is None:
-        keep = "lab"
-    elif keep not in _KEEP_OPTIONS:
+    if keep is not None and keep not in _KEEP_OPTIONS:
         raise ValueError(f"keep must be None or one of {_KEEP_OPTIONS}, got {keep!r}")
     if ip_sign == 1:
         if cocos == NATIVE_COCOS:
             return NATIVE_COCOS, None
-        if cocos == 2 and keep == "numeric_signs":
+        if cocos == 2 and keep in (None, "numeric_signs"):
             return 2, None
-    return NATIVE_COCOS, keep
+    return NATIVE_COCOS, ("lab" if keep is None else keep)
 
 
 def _format_like(template, value):

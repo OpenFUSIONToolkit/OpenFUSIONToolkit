@@ -464,14 +464,15 @@ def test_cocos_reader_warning_names_caller():
 
 def test_cocos_writer_plan():
     '''save_eqdsk's routing: the native writer's file is final for COCOS 7 with Ip > 0, and for COCOS 2 with
-    keep="numeric_signs" and Ip > 0 (the native writer's own cocos=2 option); every other request, the default
-    cocos=2 included, is converted from the native COCOS 7 file, with keep=None meaning "lab"'''
+    Ip > 0 and the default keep or keep="numeric_signs" (the native writer's own cocos=2 option, its earlier
+    output); every other request is converted from the native COCOS 7 file, with keep=None meaning "lab", so
+    cocos=2 with ip_sign=-1 keeps the lab directions as documented'''
     from OpenFUSIONToolkit.TokaMaker.cocos import _writer_plan
     assert _writer_plan() == (7, None)
     assert _writer_plan(7, 1, 'lab') == (7, None)
     assert _writer_plan(7, 1, 'numeric_signs') == (7, None)
     assert _writer_plan(7, -1) == (7, 'lab')
-    assert _writer_plan(2) == (7, 'lab')
+    assert _writer_plan(2) == (2, None)
     assert _writer_plan(2, -1) == (7, 'lab')
     assert _writer_plan(2, 1, 'lab') == (7, 'lab')
     assert _writer_plan(2, -1, 'lab') == (7, 'lab')
@@ -479,7 +480,7 @@ def test_cocos_writer_plan():
     assert _writer_plan(2, -1, 'numeric_signs') == (7, 'numeric_signs')
     for c in _COCOS_VALID:
         if c != 7:
-            assert _writer_plan(c) == (7, 'lab')
+            assert _writer_plan(c) == ((2, None) if c == 2 else (7, 'lab'))
             assert _writer_plan(c, -1) == (7, 'lab')
     for args in ((9,), (2.5,), (7, 0), (7, 2), (7, 1, 'other')):
         with pytest.raises(ValueError):
@@ -515,11 +516,12 @@ def _lab_signs_cocos2(g):
 @pytest.mark.parametrize('ip_sign', (1, -1))
 def test_cocos_writer_cocos2_signs(tmp_path, ip_sign):
     '''save_eqdsk(cocos=2, ip_sign=...) on a native file (the shipped ITER file, TokaMaker's COCOS 7 with Ip > 0
-    and B0 > 0, converted as save_eqdsk converts it): with the default keep the file describes the solved state
+    and B0 > 0, converted as save_eqdsk converts it): with keep="lab" the file describes the solved state
     (lab Ip counter-clockwise from above for ip_sign=+1, clockwise for -1; lab B0 unchanged), so CURRENT has the sign
     -ip_sign, BCENTR and FPOL are negative, psi rises outward iff CURRENT > 0 (sigma_Bp = +1) and
     sign(q) = sign(CURRENT * BCENTR) (sigma_rhothetaphi = +1). keep="numeric_signs" gives the state mirrored in
-    phi: CURRENT has the sign +ip_sign and BCENTR > 0.'''
+    phi: CURRENT has the sign +ip_sign and BCENTR > 0. The default keep is "lab" for ip_sign=-1 (lab directions,
+    CURRENT > 0) and the earlier cocos=2 file, the same as keep="numeric_signs", for ip_sign=+1.'''
     from OpenFUSIONToolkit.TokaMaker.cocos import _writer_plan, _rewrite_native_geqdsk
     from OpenFUSIONToolkit.TokaMaker.eqdsk import _read_geqdsk
     src = os.path.join(test_dir, 'ITER_test.eqdsk')
@@ -528,24 +530,29 @@ def test_cocos_writer_cocos2_signs(tmp_path, ip_sign):
     assert native['CURRENT'] > 0 and native['BCENTR'] > 0 and np.all(native['FPOL'] > 0)
     assert native['SIBRY'] < native['SIMAG'] and np.all(native['QPSI'] > 0)
     expected = {
-        None: dict(CURRENT=-ip_sign, BCENTR=-1, FPOL={-1}, psi_out=-ip_sign, QPSI={ip_sign},
-                   lab_Ip=ip_sign, lab_B0=+1),
+        'lab': dict(CURRENT=-ip_sign, BCENTR=-1, FPOL={-1}, psi_out=-ip_sign, QPSI={ip_sign},
+                    lab_Ip=ip_sign, lab_B0=+1),
         'numeric_signs': dict(CURRENT=ip_sign, BCENTR=+1, FPOL={+1}, psi_out=ip_sign, QPSI={ip_sign},
                               lab_Ip=-ip_sign, lab_B0=-1),
     }
-    # The default keep is "lab"; cocos=2, keep="numeric_signs", ip_sign=+1 goes to the native writer's own
-    # cocos=2 option, which the Python conversion reproduces byte for byte (test_cocos_writer_solve)
-    assert _writer_plan(2, ip_sign) == (7, 'lab')
+    # The default keep: the native writer's own cocos=2 option for ip_sign=+1, which the Python conversion with
+    # keep="numeric_signs" reproduces byte for byte (test_cocos_writer_solve), and "lab" for ip_sign=-1
+    default_keep = 'numeric_signs' if ip_sign == 1 else 'lab'
+    assert _writer_plan(2, ip_sign) == ((2, None) if ip_sign == 1 else (7, 'lab'))
+    expected[None] = expected[default_keep]
     for keep, want in expected.items():
         path = str(tmp_path / f'cocos2_{keep}.eqdsk')
         shutil.copyfile(src, path)
-        _rewrite_native_geqdsk(path, 2, ip_sign, 'lab' if keep is None else keep)
+        _rewrite_native_geqdsk(path, 2, ip_sign, default_keep if keep is None else keep)
         g = _read_geqdsk(path)
         got = _lab_signs_cocos2(g)
         assert got == want, (keep, got)
-        # psi itself: unchanged for the default keep with ip_sign=+1 (lab 7 -> 2 keeps psi)
-        if keep is None and ip_sign == 1:
+        # psi itself: unchanged for keep="lab" with ip_sign=+1 (lab 7 -> 2 keeps psi)
+        if keep == 'lab' and ip_sign == 1:
             assert np.array_equal(g['PSIRZ'], native['PSIRZ'])
+    # The documented case: cocos=2, ip_sign=-1 with the default keep has CURRENT > 0 and F, B0 negated
+    if ip_sign == -1:
+        assert expected[None]['CURRENT'] == 1 and expected[None]['BCENTR'] == -1
 
 
 @pytest.mark.parametrize('ip_sign', (1, -1))
@@ -695,10 +702,11 @@ def _run_writer_case(mp_q):
 @pytest.mark.slow
 def test_cocos_writer_solve():
     '''save_eqdsk on the ITER test solve: the default file is byte-identical to the native writer's COCOS 7
-    output; cocos=2 with keep="numeric_signs" (also given as 2.0) is byte-identical to the native writer's COCOS 2
-    output, which the Python conversion of the native file reproduces byte for byte; for every index and both
-    signs of Ip the file equals the conversion of the native file (keep="lab" by default) and is identified as
-    the requested index; the default cocos=2 files carry the lab signs of the solved state'''
+    output; cocos=2 with the default keep or keep="numeric_signs" (also given as 2.0) is byte-identical to the
+    native writer's COCOS 2 output, which the Python conversion of the native file reproduces byte for byte; for
+    every index and both signs of Ip the file equals the conversion of the native file (keep="lab", or
+    "numeric_signs" for cocos=2 with Ip > 0 and the default keep) and is identified as the requested index; the
+    default cocos=2 file with ip_sign=-1 carries the lab directions (CURRENT > 0, F and B0 negated)'''
     from tokamaker_testing import mp_run
     from OpenFUSIONToolkit.TokaMaker.cocos import (convert_geqdsk, reverse_ip, identify_cocos, check_cocos,
                                                    cocos_params, _rewrite_native_geqdsk)
@@ -710,15 +718,16 @@ def test_cocos_writer_solve():
         with open(os.path.join(test_dir, name), 'rb') as fid:
             return fid.read()
     assert read_bytes('writer_default.eqdsk') == read_bytes('writer_fortran7.eqdsk')
+    assert read_bytes('writer_default2.eqdsk') == read_bytes('writer_fortran2.eqdsk')
     assert read_bytes('writer_numeric2.eqdsk') == read_bytes('writer_fortran2.eqdsk')
     assert read_bytes('writer_numeric2_float.eqdsk') == read_bytes('writer_fortran2.eqdsk')
     shutil.copyfile(os.path.join(test_dir, 'writer_fortran7.eqdsk'), os.path.join(test_dir, 'writer_py2.eqdsk'))
     _rewrite_native_geqdsk(os.path.join(test_dir, 'writer_py2.eqdsk'), 2, 1, 'numeric_signs')
     assert read_bytes('writer_py2.eqdsk') == read_bytes('writer_fortran2.eqdsk')
     assert read_bytes('writer_default2.eqdsk') == read_bytes('writer_c2_ip1.eqdsk')
-    assert read_bytes('writer_lab2_ip1.eqdsk') == read_bytes('writer_c2_ip1.eqdsk')
     native = _read_geqdsk(os.path.join(test_dir, 'writer_fortran7.eqdsk'))
-    cases = [(c, ip_sign, f'writer_c{c}_ip{ip_sign}.eqdsk', 'lab') for c in _COCOS_VALID for ip_sign in (1, -1)]
+    cases = [(c, ip_sign, f'writer_c{c}_ip{ip_sign}.eqdsk', 'numeric_signs' if (c == 2 and ip_sign == 1) else 'lab')
+             for c in _COCOS_VALID for ip_sign in (1, -1)]
     cases += [(2, ip_sign, f'writer_lab2_ip{ip_sign}.eqdsk', 'lab') for ip_sign in (1, -1)]
     for c, ip_sign, name, keep in cases:
         cc = cocos_params(c)
@@ -732,11 +741,12 @@ def test_cocos_writer_solve():
                 assert np.array_equal(x, y), f'COCOS {c} Ip sign {ip_sign} {key}'
         assert identify_cocos(g, odd_phi=cc['sigma_RpZ'] > 0, psi_per_radian=cc['exp_Bp'] == 0) == c
         assert check_cocos(g, c) == []
-        assert np.sign(g['CURRENT']) == ip_sign * cc['sigma_RpZ']
-    # The default cocos=2 files, written for both signs of Ip: lab Ip counter-clockwise from above for ip_sign=+1
-    # and clockwise for -1, lab B0 that of the solve
+        assert np.sign(g['CURRENT']) == ip_sign * (cc['sigma_RpZ'] if keep == 'lab' else 1)
+    # The cocos=2 files with keep="lab", and the default cocos=2 file with ip_sign=-1: lab Ip counter-clockwise from
+    # above for ip_sign=+1 and clockwise for -1, lab B0 that of the solve
     s_b0 = int(np.sign(native['BCENTR']))
-    for ip_sign in (1, -1):
-        got = _lab_signs_cocos2(_read_geqdsk(os.path.join(test_dir, f'writer_c2_ip{ip_sign}.eqdsk')))
+    for ip_sign, name in ((1, 'writer_lab2_ip1.eqdsk'), (-1, 'writer_lab2_ip-1.eqdsk'), (-1, 'writer_c2_ip-1.eqdsk')):
+        got = _lab_signs_cocos2(_read_geqdsk(os.path.join(test_dir, name)))
         assert got == dict(CURRENT=-ip_sign, BCENTR=-s_b0, FPOL={-s_b0}, psi_out=-ip_sign, QPSI={ip_sign * s_b0},
-                           lab_Ip=ip_sign, lab_B0=s_b0), (ip_sign, got)
+                           lab_Ip=ip_sign, lab_B0=s_b0), (name, got)
+    assert read_bytes('writer_c2_ip-1.eqdsk') == read_bytes('writer_lab2_ip-1.eqdsk')
