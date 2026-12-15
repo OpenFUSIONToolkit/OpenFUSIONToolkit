@@ -58,6 +58,17 @@ N(0, 0.02 Ip) is a prior on that moved current, the same width for all three dip
 amplitude (``a_corr_<k>``) instead of the family; an amplitude not named is held at its starting value (a
 diagnostic option; the default frees all three).
 
+Ramp-up term (:attr:`FitSettings.ramp_rule`, :data:`RAMP_RULES`): the current model's non-uniform loop voltage of a
+current ramp (:func:`.current_model.ramp_term`, rate ``s_ramp`` in 1/s).  The measured rate
+``s_meas = (d|Ip|/dt) / I_ind`` is formed at the first center from :attr:`FitSettings.ramp_measure` (a front end
+supplies the measured d|Ip|/dt) and held for the whole reconstruction; the first center is then re-evaluated with the
+term on (:data:`RAMP_MEASURE_RULE`).  "held": ``s_ramp = s_meas``, no fitted parameter.  "auto" (the default,
+:data:`RAMP_AUTO_RULE`): s_meas is formed at the first center from the state already solved (no solve of its own);
+above :data:`RAMP_AUTO_MIN_RATE` the fit is the "held" fit, otherwise (falling, flat or slow current, or no measured
+rate) the "off" fit, bit for bit.  "off": no term.  The record carries ``ramp`` (the rule, s_meas, the inductive
+current, the measure and its window, the lagged rate :data:`RAMP_LAGGED_RULE` as a record only, and the term at the
+first and the returned center; under "auto" also the threshold, the choice and its reason); with "off" nothing of it is
+present.
 
 The plasma current is fitted, not pinned (``FitSettings.ip_target = "fitted"``, default): whenever the
 Ip measurement row is one of the fit groups, ``ip_rel`` joins the parameters (also when it is not named
@@ -267,6 +278,31 @@ TEMPERATURE_FACTOR_SIGMA = 0.10
 PRESSURE_FACTOR_SIGMA = 0.10
 
 
+#: The ramp-up term's rules (:func:`.current_model.ramp_term`; :attr:`FitSettings.ramp_rule`): "auto" (default;
+#: :data:`RAMP_AUTO_RULE`), "off" (no term) or "held" (the rate s_ramp held at the measured value s_meas; no new
+#: fitted parameter).
+RAMP_RULES = ("auto", "off", "held")
+#: The rate above which the "auto" rule switches the term on [1/s] (a chosen threshold: 0.3/s).
+RAMP_AUTO_MIN_RATE = 0.3
+#: How the measured ramp rate is formed (recorded with the rule).
+RAMP_MEASURE_RULE = (
+    "s_meas = (d|Ip|/dt) / I_ind: d|Ip|/dt the measured plasma current's rate of change at the slice (ramp_measure, "
+    "supplied by the front end with its window and trace), I_ind = the ohmic + correction current of the model at the "
+    "FIRST center (before the term is switched on), held for the whole reconstruction (moves included); the first "
+    "center is then re-evaluated with the term on.  'held': s_ramp = s_meas")
+#: The "auto" rule (recorded with the choice).
+RAMP_AUTO_RULE = (
+    "s_meas is formed by RAMP_MEASURE_RULE at the first center, from the state already solved (no solve of its own); "
+    "s_meas > RAMP_AUTO_MIN_RATE: the fit is the 'held' fit; otherwise (falling or flat current, a rate at or below the "
+    "threshold, or no measured rate or no positive inductive current) the 'off' fit, bit for bit; one-sided (rising "
+    "current only); decided once per reconstruction (the moves keep the first fit's choice)")
+#: The lagged ramp rate (a record only; it steers nothing).
+RAMP_LAGGED_RULE = (
+    "s_lag = (1 / I_ind) int (d|Ip|/dt)(t') exp(-(t - t')/tau_1) dt' / tau_1 over the measured history up to the slice "
+    "(piecewise-linear |Ip| between stored samples, integrated exactly), tau_1 = 1 / lambda_1 of the slice's own "
+    "diffusion operator at the first center with the term on; history before the first stored sample is not "
+    "included (coverage = 1 - exp(-(t - t_first)/tau_1))")
+
 #: Parameter specifications: prior (mean, sigma; sigma None = no prior row), bounds, initial step.
 PARAMETERS = {
     "s_pfast": dict(prior=(1.0, FAST_ION_PRESSURE_SCALE_SIGMA), bounds=(0.2, 3.0), step0=0.05, unit="1",
@@ -364,6 +400,16 @@ class FitSettings:
     anchor_move_cap_mm: float = 20.0
     anchor_xpoint_points: str = "move"
     anchor_xpoint_radius_mm: float = 50.0
+    # ramp-up term (current_model.ramp_term; RAMP_RULES): "auto" (default, RAMP_AUTO_RULE: the "held" fit above
+    # RAMP_AUTO_MIN_RATE, else the "off" fit bit for bit), "off" (no term; the tree before the option, byte for byte)
+    # or "held" (s_ramp = s_meas, no new fitted parameter; RAMP_MEASURE_RULE).  ramp_measure: the measured d|Ip|/dt at
+    # the slice, a dict with "dip_dt_A_per_s" (and optionally "t_s", "history" = {"t_s": [...], "ip_abs_A": [...]}
+    # for the lagged rate's record, and "record", the trace and window); supplied by a front end (machines.d3d does,
+    # from the EFIT run's measured Ip); under "auto" it may instead be {"unavailable": <reason>} (the front end found
+    # no measured rate: the "off" fit, with the reason recorded).  The rule is always recorded in the settings, the
+    # measure only under "held" (under "auto" the record's ramp block states the measure and the choice).
+    ramp_rule: str = "auto"
+    ramp_measure: Any = None
 
     def __post_init__(self):
         for what, given in (("priors", self.priors), ("bounds", self.bounds), ("max_step", self.max_step)):
@@ -416,17 +462,113 @@ class FitSettings:
             v = getattr(self, n)
             if isinstance(v, bool) or not np.isfinite(float(v)) or float(v) <= 0.0:
                 raise ValueError(f"{n} must be a positive number")
+        if self.ramp_rule not in RAMP_RULES:
+            raise ValueError(f"ramp_rule must be one of {RAMP_RULES}")
+        if self.ramp_measure is not None and not _ramp_unavailable(self.ramp_measure):
+            _ramp_dipdt(self.ramp_measure)
 
     def as_dict(self):
         d = asdict(self)
         # the options below are recorded only when in use, so the default record is as before they existed
         if not self.stall_central_columns:
             d.pop("stall_central_columns", None)
+        if self.ramp_rule != "held":
+            # "off" and the default "auto": the rule is stated, the measure is not (under "auto" the fit record's
+            # ramp block states the measure and the choice)
+            d.pop("ramp_measure", None)
         return d
 
 
-def _expand(free, cfg):
-    """Free parameter names expanded (``a_corr`` -> one entry per correction center)."""
+def _ramp_dipdt(measure):
+    """The measured d|Ip|/dt [A/s] of a :attr:`FitSettings.ramp_measure` (checked: a dict with a finite
+    ``dip_dt_A_per_s``)."""
+    if not isinstance(measure, dict) or "dip_dt_A_per_s" not in measure:
+        raise ValueError("ramp_measure must be a dict with 'dip_dt_A_per_s' (the measured d|Ip|/dt [A/s])")
+    v = measure["dip_dt_A_per_s"]
+    if isinstance(v, (bool, np.bool_, str, bytes)) or v is None or not np.isfinite(float(v)):
+        raise ValueError(f"ramp_measure['dip_dt_A_per_s'] must be a finite number, got {v!r}")
+    return float(v)
+
+
+def _ramp_unavailable(measure):
+    """The reason a front end found no measured rate (``{"unavailable": <reason>}``), or None."""
+    if isinstance(measure, dict) and "dip_dt_A_per_s" not in measure and isinstance(measure.get("unavailable"), str):
+        return measure["unavailable"]
+    return None
+
+
+def ramp_auto_choice(measure, assembly):
+    """The "auto" rule's choice (:data:`RAMP_AUTO_RULE`) from the measure (:attr:`FitSettings.ramp_measure`) and the
+    first center's assembly (its ``currents_A``; no solve): ``(choice, reason, dip_dt [A/s] or None, I_ind [A] or
+    None, s_meas [1/s] or None)``, choice "held" or "off".  Never raises for a missing or unusable measure: the choice
+    is then "off" with the reason."""
+    if measure is None:
+        return "off", "no measured rate: no ramp_measure was supplied", None, None, None
+    why = _ramp_unavailable(measure)
+    if why is not None:
+        return "off", f"no measured rate: {why}", None, None, None
+    dip = _ramp_dipdt(measure)
+    try:
+        cur = assembly["currents_A"]
+        i_ind = float(cur["ohmic"]) + float(cur["correction"])
+    except (KeyError, TypeError, ValueError) as exc:
+        return "off", f"no inductive current at the first center ({type(exc).__name__}: {exc})"[:300], dip, None, None
+    if not (np.isfinite(i_ind) and i_ind > 0.0):
+        return "off", f"the first center's inductive current is not positive ({i_ind!r} A)", dip, i_ind, None
+    s_meas = dip / i_ind
+    if s_meas > RAMP_AUTO_MIN_RATE:
+        return "held", f"rising current above the threshold (s_meas {s_meas:.6g}/s > {RAMP_AUTO_MIN_RATE:g}/s)", \
+            dip, i_ind, s_meas
+    if s_meas < 0.0:
+        why = "falling current"
+    elif s_meas == 0.0:
+        why = "flat current"
+    else:
+        why = "rate at or below the threshold"
+    return "off", f"{why} (s_meas {s_meas:.6g}/s, threshold {RAMP_AUTO_MIN_RATE:g}/s)", dip, i_ind, s_meas
+
+
+def _ramp_after_first_fit(base, fr):
+    """Settings of the fits after the first of a reconstruction (the moves): under "auto", a first fit that chose
+    "off" makes the later fits "off" (they start from parameters that carry no rate, so they would decide again from
+    another state); a "held" choice is carried by the parameters (``ramp_s_meas``).  Returns ``(settings, the first
+    fit's ramp block or None)``."""
+    if base.ramp_rule != "auto":
+        return base, None
+    r0 = (fr.record or {}).get("ramp") if isinstance(getattr(fr, "record", None), dict) else None
+    if isinstance(r0, dict) and r0.get("choice") == "off":
+        return replace(base, ramp_rule="off"), r0
+    return base, r0
+
+
+def _ramp_final_record(fr, r0):
+    """The returned fit's ramp block under "auto": the first fit's decision (a record only)."""
+    if r0 is None or not isinstance(getattr(fr, "record", None), dict):
+        return
+    if r0.get("choice") == "off":
+        fr.record["ramp"] = r0
+    elif isinstance(fr.record.get("ramp"), dict):
+        fr.record["ramp"].update({k: r0[k] for k in ("rule", "choice", "reason", "threshold", "auto_rule", "s_meas")
+                                  if k in r0})
+
+
+def ramp_lagged_rate(history, t, tau, i_ind):
+    """The lagged ramp rate (:data:`RAMP_LAGGED_RULE`, a record only): ``(s_lag [1/s], coverage, n_samples)`` from the
+    measured history ``{"t_s": [...], "ip_abs_A": [...]}`` up to the slice time ``t`` [s], the diffusion time ``tau``
+    [s] and the inductive current ``i_ind`` [A]."""
+    ts = np.asarray(history["t_s"], dtype=float)
+    ip = np.asarray(history["ip_abs_A"], dtype=float)
+    keep = np.isfinite(ts) & np.isfinite(ip) & (ts <= float(t) + 1e-9)
+    ts, ip = ts[keep], ip[keep]
+    order = np.argsort(ts)
+    ts, ip = ts[order], ip[order]
+    if ts.size < 2:
+        return float("nan"), 0.0, int(ts.size)
+    rate = np.diff(ip) / np.diff(ts)
+    wgt = np.exp(-(float(t) - ts[1:]) / tau) - np.exp(-(float(t) - ts[:-1]) / tau)
+    return (float(np.sum(rate * wgt)) / float(i_ind), float(1.0 - np.exp(-(float(t) - ts[0]) / tau)), int(ts.size))
+
+
 def _expand(free):
     """Free parameter names expanded (``a_corr`` -> one entry per correction dipole).  A single amplitude may be named
     (``a_corr_<k>``): the amplitudes not named are then held at their starting values (``params0``, else 0)."""
@@ -1718,6 +1860,7 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
     fr = _reconstruct_checked(fm, kin, src, cfg, settings=base, params0=params0, start=start,
                               initial_profiles=initial_profiles, label=label, speed=speed, start_box_out=box,
                               defer_box=dbox, record_settings=st, **jkw)
+    base, ramp0 = _ramp_after_first_fit(base, fr)     # the "auto" ramp rule: decided once, by the first fit
 
     def data_chi2(r):
         return float((r.chi2 or {}).get("data", float("nan")))
@@ -1844,6 +1987,7 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         _anchor_dof_and_note(fr, steps, sigrec)
     if isinstance(getattr(fr, "record", None), dict):
         fr.record["anchor_follow"] = rec
+    _ramp_final_record(fr, ramp0)
     return fr
 
 
@@ -2202,8 +2346,16 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                         if col.get("noise_limited"):
                             info_flags[col["name"]] = "no information: column at the noise floor after the step growths"
                     rec["covariance_column_flags"] = info_flags
-        par = _to_params(center["theta"] if center is not None else th, names, base)
         par = model.to_params(center["theta"] if center is not None else th, names, base)
+        if rec.get("ramp") is not None and rec["ramp"].get("choice") != "off":
+            # the ramp-up term at the returned center (a record)
+            fin = dict(s_ramp=par.get("s_ramp"))
+            sm = rec["ramp"].get("s_meas")
+            if fin["s_ramp"] is not None and sm:
+                fin["s_over_s_meas"] = float(fin["s_ramp"]) / float(sm)
+            if center is not None and center["res"].assembly is not None:
+                fin["term"] = {k: v for k, v in (center["res"].assembly.get("ramp") or {}).items() if k != "rule"}
+            rec["ramp"]["final"] = fin
         return FitResult(status=status, params=par,
                          free=names, theta=(center["theta"] if center is not None else th).copy(), sigma=sig,
                          covariance=cov, chi2=chi, record=rec)
@@ -2277,6 +2429,76 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     if center is None:
         return finish("failed_initial_consistency", None)
     ref_index = center["index"]
+    ramp_on = settings.ramp_rule == "held"
+    auto = None
+    if settings.ramp_rule == "auto":
+        # the "auto" rule (RAMP_AUTO_RULE): decided from the state already solved (no solve, no change of state); a fit
+        # started from the parameters of an earlier fit that chose "held" (a move) keeps that choice and its s_meas
+        auto = dict(rule="auto", threshold=RAMP_AUTO_MIN_RATE, auto_rule=RAMP_AUTO_RULE,
+                    measure_rule=RAMP_MEASURE_RULE)
+        if base.get("ramp_s_meas") is not None:
+            auto.update(choice="held", s_meas=float(base["ramp_s_meas"]),
+                        reason="held from the starting parameters (an earlier fit of this reconstruction chose "
+                               "'held')")
+        else:
+            meas = settings.ramp_measure
+            choice, why, dip_a, i_ind_a, s_a = ramp_auto_choice(meas, center["res"].assembly)
+            auto.update(choice=choice, s_meas=s_a, reason=why, dip_dt_A_per_s=dip_a, i_ind_A=i_ind_a)
+            if isinstance(meas, dict):
+                auto["measure"] = {k: v for k, v in meas.items() if k != "history"}
+        ramp_on = auto["choice"] == "held"
+        if not ramp_on:
+            rec["ramp"] = auto
+    if ramp_on:
+        # the ramp-up term (RAMP_MEASURE_RULE): s_meas from the measured d|Ip|/dt and the first center's inductive
+        # current, held for the whole reconstruction; a fit started from an earlier fit's parameters (a move) keeps
+        # that fit's s_meas
+        rrec = dict(rule=settings.ramp_rule, measure_rule=RAMP_MEASURE_RULE, term_rule=_cm.RAMP_TERM_RULE)
+        if auto is not None:
+            rrec.update({k: auto[k] for k in ("choice", "reason", "threshold", "auto_rule")})
+        if base.get("ramp_s_meas") is None:
+            meas = settings.ramp_measure
+            if meas is None:
+                raise ValueError(f"ramp_rule={settings.ramp_rule!r} needs ramp_measure, the measured d|Ip|/dt at the "
+                                 "slice (a front end supplies it); the fit is refused")
+            dip = _ramp_dipdt(meas)
+            cur = center["res"].assembly["currents_A"]
+            i_ind = float(cur["ohmic"]) + float(cur["correction"])
+            if not (np.isfinite(i_ind) and i_ind > 0.0):
+                raise ValueError(f"ramp-up term: the first center's inductive current is not positive ({i_ind!r} A); "
+                                 "the fit is refused")
+            s_meas = dip / i_ind
+            base["ramp_s_meas"] = s_meas
+            base["ramp_i_ind_A"] = i_ind
+            base["s_ramp"] = s_meas
+            # the first center again, with the term on (from the first center's state)
+            c_r, res_r = evaluate(center["theta"], center["snap"], f"{label}:center0_ramp")
+            rrec["center0_ramp"] = dict(status=res_r.status, passes=res_r.passes, wall_s=res_r.wall_s,
+                                        reason=res_r.record.get("reason"))
+            if c_r is None:
+                rec["ramp"] = rrec
+                return finish("failed_initial_consistency", None)
+            center, res0 = c_r, res_r
+            ref_index = center["index"]
+            if start_box is not None:
+                start_box["params"] = model.to_params(th, names, base)
+            asm_r = (center["res"].assembly or {}).get("ramp") or {}
+            tau = asm_r.get("tau_1_s")
+            lag_rec = dict(rule=RAMP_LAGGED_RULE, computed=False)
+            hist, t_meas = meas.get("history"), meas.get("t_s")
+            if hist is not None and t_meas is not None and tau is not None:
+                s_lag, cov_, n_h = ramp_lagged_rate(hist, float(t_meas), float(tau), i_ind)
+                lag_rec.update(computed=True, s_lag=s_lag, coverage=cov_, n_samples=n_h, tau_1_s=float(tau),
+                               s_lag_over_s_meas=(s_lag / s_meas if s_meas != 0.0 else None))
+            else:
+                lag_rec["reason"] = "no history, slice time or tau_1 available"
+            rrec.update(source="first center", dip_dt_A_per_s=dip, i_ind_A=i_ind, s_meas=s_meas,
+                        measure={k: v for k, v in meas.items() if k != "history"}, lagged=lag_rec,
+                        first_center_term={k: v for k, v in asm_r.items() if k not in ("rule", "profile")})
+        else:
+            rrec.update(source="held from the starting parameters (an earlier fit of this reconstruction)",
+                        s_meas=float(base["ramp_s_meas"]), i_ind_A=base.get("ramp_i_ind_A"))
+        rec["ramp"] = rrec
 
     def restore_center(c):
         fm.restore(c["snap"])
@@ -2834,7 +3056,10 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                      fit_brief=fit_brief(status, log, rec.get("noise"), stop),
                                      # the measured noise, read by the significance keep rule of the moving target
                                      **({"noise": rec["noise"]} if settings.anchor_keep_rule == "significance"
-                                        and "noise" in rec else {})))
+                                        and "noise" in rec else {}),
+                                     # the "auto" ramp rule's choice, read by the moving target (decided once)
+                                     **({"ramp": rec["ramp"]} if settings.ramp_rule == "auto"
+                                        and "ramp" in rec else {})))
     else:
         Jf, jf_info = jacobian(center, f"{label}:final")
         if broyden and Jf is not None:
