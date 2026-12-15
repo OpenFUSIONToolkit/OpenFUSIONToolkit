@@ -81,6 +81,13 @@ dip next to the axis; the full rise of (i) where a strong off-axis source carrie
 snapped to a grid face (the first face whose steady state meets the floor) and the region always starting at the
 axis.
 
+In a time series (:mod:`.series`) the region is decided per diffusion step (:class:`ResistiveFloor` with
+``rho_inv=None``): on every step the region is the single-slice region of that step's model sources at the step's
+start time (the region a single-slice fit would use for those sources), so the core current relaxes toward the
+single-slice floored state of the same sources; q is not held at the floor.  The region does not depend on the
+evolving state (which is read only for the refusal at the domain edge and the record), so it does not switch on and
+off from step to step (FUSE's rule, from the previous step's q, does).
+
 The floor needs no sawtooth parameter, crash time or amplitude.  It is a time-averaged model of a sawtoothing core,
 not a clamp.  A state whose q is below the floor at the domain edge is refused (:class:`QFloorRefused`; FUSE has no
 such refusal).  Further differences from FUSE's actor (none adds a number): the grid is this diffusion grid
@@ -226,24 +233,84 @@ def _overlap_weights(faces, r_in, r_out):
 
 
 class ResistiveFloor:
-    r"""Resistivity modifier of the resistive q floor (module docstring, eq. F1): inside the fixed flattening region
-    ``[rho_inner, rho_inv]`` the conductivity is the solver's conductivity AT the region's outer edge ``rho_inv``; a
-    cell cut by an edge of the region takes the overlap-weighted conductivity.
+    r"""Resistivity modifier of the resistive q floor (module docstring, eq. F1): inside the flattening region the
+    conductivity is the solver's conductivity AT the region's outer edge ``rho_inv``; a cell cut by an edge of the
+    region takes the overlap-weighted conductivity.
 
     For :class:`~.diffusion.CurrentDiffusion` (``resistivity_modifier``; :meth:`with_solver` attaches it to a copy
-    of a solver), as :func:`resistive_floor_steady` uses it.  ``rho_faces``: the grid's faces.  The outer layer is
-    never touched (the diffusion's ``resistivity_modifier`` acts on the domain cells only).
+    of a solver).  The region is either fixed (``rho_inv=...`` with ``rho_inner``, default 0: the steady state,
+    :func:`resistive_floor_steady`) or, with ``rho_inv=None``, decided per diffusion step at the time of the state
+    the diffusion passes in (the state at the start of the step; :meth:`region_info`; module docstring, "In a time
+    series"): the single-slice region of the solver's sources at that time (:func:`resistive_floor_steady`, rule
+    ``"continuous"``; no change in its ``"off_axis"`` and ``"none"`` branches).  A state with q below the floor at the
+    domain edge is refused (:class:`QFloorRefused`).  The outer layer is never touched (the diffusion's
+    ``resistivity_modifier`` acts on the domain cells only).  ``rho_faces``: the grid's faces where no state is passed
+    (the steady state); otherwise the state's own.
+
+    ``last`` holds the region of the latest state examined (:meth:`region_info`).
     """
 
-    def __init__(self, solver, q_floor, rho_inv, rho_faces, rho_inner=0.0):
+    def __init__(self, solver, q_floor, rho_inv=None, rho_faces=None, rho_inner=0.0):
         self.solver = solver
         self.q_floor = _check_q_floor(q_floor)
-        self.rho_inv = float(rho_inv)
+        self.rho_inv = None if rho_inv is None else float(rho_inv)
         self.rho_inner = float(rho_inner)
-        self.rho_faces = np.asarray(rho_faces, float)
+        self.rho_faces = None if rho_faces is None else np.asarray(rho_faces, float)
+        if self.rho_inv is not None and self.rho_faces is None:
+            raise ValueError("a fixed region (rho_inv given) needs rho_faces")
+        self.rule = "continuous"
+        self._seen = None
+        self.last = None
+
+    def region_info(self, state):
+        """The region at the time of ``state`` under the time-dependent rule: ``dict(k, rho_inv, rho_inner, branch,
+        q, ...)`` with ``k`` the number of cells whose resistivity is changed (cut cells included; 0 when none),
+        ``rho_inv`` the outer edge (None when ``k`` is 0), ``rho_inner`` the inner edge (0) and ``branch`` one of
+        :data:`FLOOR_BRANCHES`.
+
+        The region is the SINGLE-SLICE region of the solver's sources at the state's time -- :func:`resistive_floor_steady`
+        of ``self.solver`` (the sources without the floor) at ``t = state.time`` on the state's faces -- so ``branch``
+        and ``rho_inv`` are those of the steady rule; the state itself is read only for the refusal at the domain edge
+        and for the record (``state_branch``, its own :func:`floor_region` branch).  Also recorded:
+        ``q_axis_model_steady`` and ``q_min_model_steady`` (the plain steady state's axis q and minimum),
+        ``q_floor_met_steady`` (the floored steady state meets the floor) and ``n_steady_states`` (the steady states
+        the search formed)."""
+        if self._seen is not None and self._seen[0] is state:
+            return self._seen[1]
+        q = face_q(state, self.solver.geometry_at(state.time).phi_b)
+        rf = np.asarray(state.rho_faces, float)
+        # the state's own q: the refusal at the domain edge and its branch, for the record only
+        reg = floor_region(rf, q, self.q_floor)
+        # the region: the single-slice region of the step's sources at this time (module docstring)
+        _, rs, _ = resistive_floor_steady(self.solver, rf, self.q_floor, t=state.time)
+        common = dict(state_branch=reg["branch"], q_axis_model_steady=rs["q_axis_before"],
+                      q_min_model_steady=rs["q_min_before"], q_floor_met_steady=rs["q_floor_met"],
+                      n_steady_states=rs["n_steady_states"], q=q)
+        if rs["acted"]:
+            w = _overlap_weights(rf, 0.0, rs["rho_floor"])
+            out = dict(k=int(np.count_nonzero(w > 0.0)), rho_inv=float(rs["rho_floor"]), rho_inner=0.0,
+                       branch=rs["floor_branch"], **common)
+        else:
+            out = dict(k=0, rho_inv=None, rho_inner=None, branch=rs["floor_branch"], **common)
+        self._seen = (state, out)
+        self.last = out
+        return out
+
+    def region(self, state):
+        """``(k, rho_inv)`` of :meth:`region_info`."""
+        info = self.region_info(state)
+        return info["k"], info["rho_inv"]
 
     def __call__(self, t, rho_cells, eta, state):
-        r_in, r_out = self.rho_inner, self.rho_inv
+        if self.rho_inv is not None:
+            r_in, r_out = self.rho_inner, self.rho_inv
+        else:
+            if state is None:
+                raise ValueError("the time-dependent q floor needs the state at the start of the step")
+            info = self.region_info(state)
+            if info["rho_inv"] is None:
+                return eta
+            r_in, r_out = info["rho_inner"], info["rho_inv"]
         faces = np.asarray(state.rho_faces, float) if state is not None else self.rho_faces
         w = _overlap_weights(faces, r_in, r_out)
         if not np.any(w > 0.0):

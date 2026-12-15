@@ -53,6 +53,18 @@ def test_signs_helicity_and_maps_by_hand(sip, sbt):
     assert OR.Orientation.from_record(rec) == OR.Orientation(sip, sbt, "values")
 
 
+@pytest.mark.parametrize("sip,sbt", SIGNS)
+def test_loop_voltage_to_the_lab(sip, sbt):
+    """The loop voltage of the positive-current solve in the lab: times sign(Ip) (the toroidal field plays no part),
+    an exact copy for Ip > 0 (a new array), an exact negation otherwise, and its own inverse."""
+    o = OR.Orientation(sip, sbt)
+    x = np.array([0.25, -1.5, 0.0, -0.0, 3.0e-310, np.inf, np.nan])
+    y = OR.loop_voltage_to_lab(x, o)
+    assert _same(y, x if sip == 1.0 else -x) and not np.shares_memory(x, y)
+    assert _same(OR.loop_voltage_to_lab(y, o), x)
+    assert OR.loop_voltage_to_lab(-0.731, o) == -0.731 * sip
+
+
 def test_identity_is_an_exact_copy():
     """For Ip > 0 every map returns the input's bytes (new arrays): the default path cannot change by a bit."""
     o = OR.Orientation(1.0, -1.0)
