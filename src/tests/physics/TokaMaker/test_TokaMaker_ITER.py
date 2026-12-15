@@ -79,6 +79,10 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
         except ValueError:
             mp_q.put(None)
             return
+        if test_type == 'trace_open':
+            mp_q.put([trace_open_checks(mygs)])
+            oftpy_dump_cov()
+            return
         if test_type.startswith('stab'):
             if test_type == 'stab_dep':
                 eig_vals, eig_modes = mygs.eig_td(-1.E2,10,False)
@@ -140,6 +144,100 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
     eq_info['ifile_psi_err_axis'] = ifile_errors(mygs,'tokamaker_axis.ifile')['ifile_psi_err']
     mp_q.put([eq_info])
     oftpy_dump_cov()
+
+
+def region_boundary_distance(mygs,pt):
+    # Distance from a point to the nearest edge of the plasma region (region 1) boundary
+    edges = {}
+    for cell in range(mygs.lc.shape[0]):
+        for i in range(3):
+            edge = tuple(sorted((mygs.lc[cell,i],mygs.lc[cell,(i+1)%3])))
+            edges.setdefault(edge,[]).append(mygs.reg[cell] == 1)
+    dmin = 1.E99
+    for edge, in_plasma in edges.items():
+        if sum(in_plasma) != 1:
+            continue
+        a = mygs.r[edge[0],:2]
+        b = mygs.r[edge[1],:2]
+        frac = np.clip(np.dot(pt-a,b-a)/np.dot(b-a,b-a),0.0,1.0)
+        dmin = min(dmin,np.linalg.norm(pt-(a+frac*(b-a))))
+    return dmin
+
+
+def trace_open_checks(mygs):
+    # Open field lines outside the LCFS traced to the boundary of the plasma region (see test_ITER_trace_open)
+    results = {}
+    psi_eval = mygs.get_field_eval('PSI')
+    B_eval = mygs.get_field_eval('B')
+    psi_lcfs, psi_axis = mygs.psi_bounds
+    psi_target = psi_axis + 1.03*(psi_lcfs-psi_axis)
+    pts_f, l_f, err_f, info_f = mygs.trace_open_surf(psi=1.03,direction='forward',full_output=True)
+    pts_b, l_b, err_b = mygs.trace_open_surf(psi=1.03,direction='backward')
+    pts, l_par, err = mygs.trace_open_surf(psi=1.03,direction='both')
+    results['success'] = bool(err_f == 0 and err_b == 0 and err == 0)
+    # Start on the outboard midplane on the requested surface, with the flux constant along the field line
+    results['start_err'] = [abs(pts_f[0,1]-mygs.o_point[1]), abs(psi_eval.eval(pts_f[0])[0]-psi_target)/abs(psi_axis-psi_lcfs),
+                            np.linalg.norm(info_f['pt']-pts_f[0]), abs(info_f['psi']-1.03)]
+    results['outboard'] = bool(pts_f[0,0] > mygs.o_point[0])
+    results['psi_spread'] = max(abs(psi_eval.eval(pt)[0]-psi_target) for pt in pts)/abs(psi_axis-psi_lcfs)
+    # Both ends lie on the boundary of the plasma region
+    results['end_dist'] = [region_boundary_distance(mygs,pts[0]), region_boundary_distance(mygs,pts[-1])]
+    # "both" joins the backward and forward traces at the starting point, with the length along the field line
+    # increasing from the backward end to the forward end and zero at the starting point
+    results['both_consistent'] = bool(np.array_equal(pts,np.vstack((pts_b[:0:-1],pts_f)))
+                                      and np.array_equal(l_par,np.r_[l_b[:0:-1],l_f]))
+    results['l_par_monotonic'] = bool(np.all(np.diff(l_par) > 0.0) and l_f[0] == 0.0 and l_b[0] == 0.0)
+    # Length along the field line agrees with dL = |B|/|B_p| dl_pol integrated along the traced points
+    B_mid = np.array([B_eval.eval((pts[i]+pts[i+1])/2.0) for i in range(pts.shape[0]-1)])
+    dl_pol = np.linalg.norm(np.diff(pts,axis=0),axis=1)
+    l_par_pts = np.sum(np.linalg.norm(B_mid,axis=1)/np.sqrt(B_mid[:,0]**2+B_mid[:,2]**2)*dl_pol)
+    results['l_par_err'] = abs(l_par_pts-(l_par[-1]-l_par[0]))/(l_par[-1]-l_par[0])
+    # Starting from the same point given as [R,Z] traces the same field line and returns its flux
+    pts_pt, l_pt, _, info_pt = mygs.trace_open_surf(pt=pts_f[0],direction='forward',full_output=True)
+    results['pt_consistent'] = bool(np.array_equal(pts_pt,pts_f) and np.array_equal(l_pt,l_f)
+                                    and np.array_equal(info_pt['pt'],pts_f[0]) and abs(info_pt['psi']-1.03) < 1.E-8)
+    results['ends'] = [pts[0,0], pts[0,1], pts[-1,0], pts[-1,1]]
+    results['L_par'] = [l_par[0], l_par[-1]]
+    # Poloidal arc length of the backward and forward traces
+    results['l_pol'] = [-np.sum(np.linalg.norm(np.diff(pts_b,axis=0),axis=1)),
+                        np.sum(np.linalg.norm(np.diff(pts_f,axis=0),axis=1))]
+    # Traces reaching the maximum number of steps return the partial trace, flagged by its number of steps
+    pts_m, l_m, err_m = mygs.trace_open_surf(psi=1.03,direction='backward',maxsteps=100)
+    pts_mb, _, err_mb = mygs.trace_open_surf(psi=1.03,direction='both',maxsteps=100)
+    results['maxsteps'] = bool(pts_b.shape[0] > 101 and err_m == 100 and pts_m.shape == (101,2) and l_m.shape == (101,)
+                               and np.array_equal(pts_m,pts_b[:101]) and np.array_equal(l_m,l_b[:101])
+                               and err_mb >= 100 and err_mb == pts_mb.shape[0]-1)
+    # Invalid starting locations return negative error flags
+    errors = []
+    for kwargs, err_exp in (({'pt': mygs.o_point+[0.5,0.0]}, -6), # Inside the LCFS
+                            ({'pt': [1.0,0.0]}, -5), # Outside the plasma region
+                            ({'psi': 1.2}, -7)): # Beyond the wall on the outboard midplane
+        pts_e, l_e, err_e = mygs.trace_open_surf(**kwargs)
+        errors.append(pts_e is None and l_e is None and err_e == err_exp)
+    # Invalid arguments and tracer type raise an exception
+    def raises_value_error(**kwargs):
+        try:
+            mygs.trace_open_surf(**kwargs)
+        except ValueError:
+            return True
+        return False
+    errors.append(raises_value_error(psi=0.9)) # Inside the LCFS
+    errors.append(raises_value_error(pt=[-1.0,0.0])) # Negative R
+    errors.append(raises_value_error(psi=1.03,maxsteps=99)) # Too few steps
+    mygs.settings.trace_type = 1
+    mygs.update_settings()
+    errors.append(raises_value_error(psi=1.03)) # LSODE tracer
+    mygs.settings.trace_type = 3
+    mygs.update_settings()
+    # With zero flux the plasma bounds are equal (finite) and not usable: "psi" raises an exception, the flux of a
+    # "pt" start is undefined, and the trace stalls as there is no poloidal field
+    mygs.set_psi(np.zeros_like(mygs.get_psi(False)),update_bounds=True)
+    errors.append(mygs.psi_bounds[0] == mygs.psi_bounds[1])
+    errors.append(raises_value_error(psi=1.03))
+    pts_e, _, err_e, info_e = mygs.trace_open_surf(pt=pts_f[0],full_output=True)
+    errors.append(pts_e is None and err_e == -3 and info_e['psi'] is None)
+    results['errors'] = errors
+    return results
 
 
 def ifile_adaptive_unsolved(mygs):
@@ -435,6 +533,41 @@ def test_ITER_eq_io(order,helicity):
     eq_dict['nl_its'] = 1
     results = mp_run(run_ITER_case,(1.0,(order,),'io',helicity))
     assert validate_dict(results,eq_dict)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3))
+def test_ITER_trace_open(order):
+    '''Open field lines outside the LCFS of the ITER equilibrium (psi_N = 1.03 on the outboard midplane), traced
+    in each direction to the boundary of the plasma region: the flux is constant along the trace, the ends lie on
+    the region boundary, the end points, poloidal lengths, and lengths along the field line match reference values,
+    traces reaching the maximum number of steps are returned, invalid starts return the expected error flags, and
+    invalid arguments (or a tracer other than Runge-Kutta) raise ValueError'''
+    exp_dict = [
+        {
+            'ends': [4.401986412, -3.422618892, 5.748305317, -3.456074686],
+            'l_pol': [-13.4936622, 4.8878700],
+            'L_par': [-133.1731739, 28.0512893]
+        },
+        {
+            'ends': [4.401898492, -3.422820010, 5.748516979, -3.455888409],
+            'l_pol': [-13.4938755, 4.8875447],
+            'L_par': [-133.1951991, 28.0440953]
+        }
+    ][order-2]
+    results = mp_run(run_ITER_case,(1.0,(order,),'trace_open',1.0))
+    # The connection length is much more sensitive to small differences in the equilibrium (eg. between
+    # compilers) than the end points, as the backward trace passes close to the X-point where B_p is small
+    # (dL/dpsi_N ~ 2.6E3 m here)
+    assert validate_dict(results,exp_dict,{'ends': 1.E-4, 'l_pol': 1.E-4, 'L_par': 1.E-3})
+    result = results[0]
+    assert result['success'] and result['outboard'] and result['both_consistent'] and result['pt_consistent']
+    assert result['l_par_monotonic'] and result['maxsteps']
+    assert all(result['errors'])
+    assert result['l_par_err'] < 1.E-4
+    assert max(result['start_err']) < 1.E-8
+    assert result['psi_spread'] < 1.E-6
+    assert max(result['end_dist']) < 1.E-8
 
 
 def test_ITER_concurrent():

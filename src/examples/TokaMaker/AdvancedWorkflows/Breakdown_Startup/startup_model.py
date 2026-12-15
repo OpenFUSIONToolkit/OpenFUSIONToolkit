@@ -19,7 +19,6 @@ voltage is -2 pi dpsi/dt, E_phi = -(dpsi/dt) / R, B_R = -(dpsi/dZ) / R and B_Z =
 """
 import numpy as np
 from scipy.linalg import expm
-from matplotlib.path import Path
 from OpenFUSIONToolkit.TokaMaker.util import WallModeCircuit, eval_poloidal_field
 
 MU0 = 4e-7 * np.pi      # vacuum permeability [H/m]
@@ -335,49 +334,41 @@ TOWNSEND_B = 1.25e4     # V/(m Torr)
 
 class FieldTracer:
     """Traces field lines of nodal flux psi_nodal [Wb/rad] plus B_phi = |F0|/R (F0 [T m]) from a
-    point until they leave the wall polygon [n, >=2] (R, Z) [m]. Bp_min [T] floors B_pol so the
-    step stays finite near nulls."""
+    point until they leave the plasma region (region 1, bounded by the limiter), with TokaMaker's
+    trace_open_surf on a copy of gs's equilibrium that holds psi_nodal and no plasma."""
 
-    def __init__(self, gs, psi_nodal, F0, wall, Bp_min=1e-6):
-        self.fg = gs.get_field_eval('grad', values=np.ascontiguousarray(psi_nodal))
-        self.F0, self.wall, self.Bp_min = abs(F0), Path(wall[:, :2]), Bp_min
+    def __init__(self, gs, psi_nodal, F0, maxsteps=20000):
+        self.eq = gs.copy_eq(skip_targets=True, skip_constraints=True)
+        self.eq.set_profiles(foffset=abs(F0))
+        self.eq.ffp_scale = 0.0                          # B_phi = |F0|/R everywhere
+        self.eq.p_scale = 0.0
+        self.eq.set_psi(np.ascontiguousarray(psi_nodal))
+        self.eq.psi_bounds[:] = [-1.e99, 1.e99]          # no LCFS: any start point in region 1 is traced
+        self.maxsteps = maxsteps
 
-    def _rk4(self, x, sgn, dl):
-        """One RK4 step of poloidal length dl [m] along sgn * B_pol: (new position, length along B [m])."""
-        k, w = [], []
-        for c in (0.0, 0.5, 0.5, 1.0):
-            y = x + c * dl * k[-1] if k else x
-            g = self.fg.eval(y)[:2]
-            br, bz, bt = -g[1] / y[0], g[0] / y[0], self.F0 / y[0]
-            bp = max(np.hypot(br, bz), self.Bp_min)
-            k.append(np.array([sgn * br / bp, sgn * bz / bp]))
-            w.append(np.sqrt(bp ** 2 + bt ** 2) / bp)    # dL / dl_pol = |B| / B_pol
-        return x + dl / 6 * (k[0] + 2 * k[1] + 2 * k[2] + k[3]), dl / 6 * (w[0] + 2 * w[1] + 2 * w[2] + w[3])
-
-    def trace(self, x0, sgn, dl=0.01, L_max=1e5, n_max=2000):
-        """Length [m] along B from x0 to the wall in direction sgn (+1/-1), poloidal step dl [m];
-        L_max if longer or not out after n_max steps."""
-        x, L = np.array(x0, float), 0.0
-        for _ in range(n_max):
-            x_new, dL = self._rk4(x, sgn, dl)
-            if not self.wall.contains_point(x_new):      # bisect the wall-crossing step
-                lo, hi = 0.0, dl
-                for _ in range(20):
-                    mid = 0.5 * (lo + hi)
-                    if self.wall.contains_point(self._rk4(x, sgn, mid)[0]):
-                        lo = mid
-                    else:
-                        hi = mid
-                return min(L + self._rk4(x, sgn, lo)[1], L_max)
-            L += dL
-            if L > L_max:
-                return L_max
-            x = x_new
-        return L_max
+    def trace(self, x0, sgn, L_max=1e5):
+        """Length [m] along B from x0 to the wall in direction sgn (+1/-1); L_max if longer, if the
+        trace does not leave the region within maxsteps steps, or if it stalls at a field null;
+        None if the tracer fails (a step failed away from the wall)."""
+        _, l_par, err = self.eq.trace_open_surf(pt=np.array(x0, float), direction='forward' if sgn > 0 else 'backward',
+                                                maxsteps=self.maxsteps)
+        if err == -5:
+            raise ValueError(f'start point ({x0[0]:.3f}, {x0[1]:.3f}) is not in the plasma region')
+        if err == -2:
+            return None
+        if err != 0:
+            return L_max
+        return min(abs(l_par[-1]), L_max)
 
     def connection_length(self, x0, **kw):
-        """Connection length [m] through x0: traces in both directions."""
-        return self.trace(x0, +1, **kw) + self.trace(x0, -1, **kw)
+        """Connection length [m] through x0: traces in both directions; None if either trace fails."""
+        L_fwd = self.trace(x0, +1, **kw)
+        if L_fwd is None:
+            return None
+        L_bwd = self.trace(x0, -1, **kw)
+        if L_bwd is None:
+            return None
+        return L_fwd + L_bwd
 
 
 def townsend_window(E, L, A=TOWNSEND_A, B=TOWNSEND_B):
