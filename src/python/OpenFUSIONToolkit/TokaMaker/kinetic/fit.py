@@ -1042,6 +1042,108 @@ def stopping_summary(status, stop, log):
                 final_gn_step=fgn)
 
 
+def _posterior_sigma(A):
+    """sqrt(diag(A^-1)) of the normal matrix ``A`` of the stopping tests (``None`` when it is singular): the posterior
+    sigmas in which the stopping tests measure the Gauss-Newton step, used by the records only."""
+    try:
+        return np.sqrt(np.maximum(np.diag(np.linalg.inv(A)), 0.0))
+    except np.linalg.LinAlgError:
+        return None
+
+
+def _step_sigma_max(step, post):
+    """Largest |step_j| / posterior sigma_j of a trial step (a record only; ``None`` without posterior sigmas)."""
+    if post is None:
+        return None
+    s = np.abs(np.asarray(step, float)) / np.where(post > 0, post, np.inf)
+    return float(np.max(s)) if s.size else None
+
+
+def _tests_brief(st):
+    """The stopping tests of one consistent (or step-) Jacobian in brief: the test that held, the Newton decrement
+    against its floor, and the largest undamped Gauss-Newton step in posterior sigma."""
+    if not st:
+        return None
+    gs = st.get("gn_step_sigma")
+    out = dict(test=st.get("test") if st.get("converged") else None, newton_decrement=st.get("newton_decrement"),
+               grad_floor=st.get("grad_floor"), gn_step_sigma_max=(float(max(gs)) if gs else None))
+    if st.get("reason"):
+        out["reason"] = st["reason"]
+    return out
+
+
+#: What :func:`fit_brief` keeps (recorded with it).
+FIT_BRIEF_NOTE = ("record only, steers nothing: per iteration the center's chi^2 objective, the Jacobian used for the "
+                  "steps (consistent / step Jacobian with the refresh reason), the stopping tests in brief (test held, "
+                  "Newton decrement, its floor max(grad_tol_chi2, noise_factor x noise), largest undamped Gauss-Newton "
+                  "step in posterior sigma), every LM trial (lambda, predicted and realized chi^2 change, largest step "
+                  "in posterior sigma, solve status when not consistent), whether a trial was accepted, the final "
+                  "Gauss-Newton step and a stall")
+
+
+def fit_brief(status, log, noise, stop):
+    """A compact record of one fit of :func:`reconstruct` (a record that steers nothing), kept for every fit of the
+    moving anchor target -- the first fit and every move's refit, kept or not -- in
+    ``record["anchor_follow"]["steps"][k]["fit_brief"]``: the fit's status, its noise measurement (status, chi^2,
+    residual norm), the stopping tests that ended it (:func:`_tests_brief`) and per iteration the summary of
+    :data:`FIT_BRIEF_NOTE`.  ``log``: the fit's iteration record; ``noise``: its ``record["noise"]``; ``stop``: the
+    last stopping tests made on consistent columns.  No state arrays (parameters, residuals, columns) are kept."""
+    nz = noise or {}
+    its = []
+    for e in log or []:
+        row = dict(it=e.get("it"), chi2=e.get("chi2"))
+        if e.get("jacobian_refresh"):
+            row["jacobian"] = "consistent: " + str(e["jacobian_refresh"])
+        elif e.get("jacobian_broyden"):
+            row["jacobian"] = "step Jacobian"
+        elif e.get("jacobian_lagged") is not None and e.get("stopping_tests") is None:
+            row["jacobian"] = "lagged"
+        else:
+            row["jacobian"] = "consistent"
+        if e.get("stopping_tests_broyden"):
+            row["tests_step_jacobian"] = _tests_brief(e["stopping_tests_broyden"])
+        if e.get("stopping_tests"):
+            row["tests"] = _tests_brief(e["stopping_tests"])
+        tr = []
+        for t in e.get("trials") or []:
+            b = dict(lam=t.get("lam"), predicted=t.get("predicted_dchi2"), realized=t.get("realized_dchi2"),
+                     step_sigma_max=t.get("step_sigma_max"), columns=t.get("columns"))
+            if t.get("status") != "consistent":
+                b["status"] = t.get("status")
+            tr.append(b)
+        row["trials"] = tr
+        row["accepted"] = bool(e.get("accepted"))
+        if e.get("accepted"):
+            row["dchi2"] = e.get("dchi2")
+        fin = e.get("final_gn_step")
+        if fin is not None:
+            row["final_gn"] = dict(accepted=fin.get("accepted"), chi2_change=fin.get("chi2_change"))
+        sc = e.get("stall_central")
+        if sc is not None:
+            row["stall_central"] = dict(complete=sc.get("complete"), by=sc.get("by", "stall_central_columns"),
+                                        tests_forward=_tests_brief(sc.get("stopping_tests_forward")),
+                                        tests_central=_tests_brief(sc.get("stopping_tests_central")))
+        if e.get("note"):
+            row["stalled"] = True
+        if e.get("status"):
+            row["status"] = e["status"]
+        its.append(row)
+    return dict(status=status, noise=dict(status=nz.get("status"), chi2=nz.get("chi2"), norm=nz.get("norm")),
+                stopping=_tests_brief(stop), n_iterations=len(its), iterations=its, note=FIT_BRIEF_NOTE)
+
+
+def _fit_brief_of(r):
+    """:func:`fit_brief` of a fit's result: the brief a deferred fit carries, else made from its full record."""
+    rec = r.record if isinstance(getattr(r, "record", None), dict) else {}
+    if "fit_brief" in rec:
+        return rec["fit_brief"]
+    its = rec.get("iterations") or []
+    stop = rec.get("final_stopping_tests")
+    if stop is None:
+        stop = next((e.get("stopping_tests") for e in reversed(its) if e.get("stopping_tests")), None)
+    return fit_brief(getattr(r, "status", rec.get("status")), its, rec.get("noise"), stop)
+
+
 def convergence_label(stop, final_gn=None):
     """Status of a fit that stopped through a stopping test (module docstring): ``"converged"``, or
     ``"converged_within_noise"`` when the stop rests on the measured noise -- test (b) held only through
@@ -1109,7 +1211,11 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     (:func:`_fit_summary`: l_i, |q_95|, closed-form axis |q| ``q_0``, |q| at psi_N = 0.02, pressure factor, free
     parameters, chi^2 of the fitted groups and by group) and, for a move, the anchor target's points before and after
     it and the solved boundary points it went toward (m, rounded to 0.01 mm; about 3 x 2 x the number of target
-    points numbers per move).
+    points numbers per move).  Every step also carries ``fit_brief`` (:func:`fit_brief`, a record that steers
+    nothing): that fit's status, noise measurement, final stopping tests and per-iteration summary (stopping tests
+    with the Newton decrement and its floor, every trial's predicted and realized chi^2 change and step in posterior
+    sigma), for the first fit and for every refit, kept or not -- the full iteration record exists only for the
+    returned fit.
 
     Keep rule of a move (``settings.anchor_keep_rule``): ``"significance"`` (default,
     :data:`ANCHOR_SIGNIFICANCE_RULE`) keeps a move only if the fall of ``chi2["data"]`` exceeds the fit's measured
@@ -1617,6 +1723,7 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         return float((r.chi2 or {}).get("data", float("nan")))
 
     steps = [dict(step=0, status=fr.status, chi2_data=data_chi2(fr), kept=True)]
+    briefs = [_fit_brief_of(fr)]        # every fit's iterations in brief (fit_brief; a record that steers nothing)
     # per-move diagnostics (:func:`reconstruct`, "Per-move diagnostics"): a record beside the steps
     diags = [dict(step=0, fit_n_solves=fm.n_solves - n0, fit_wall_s=round(time.perf_counter() - t0, 2),
                   fit_summary=_fit_summary(fm, fr))]
@@ -1685,6 +1792,7 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
                                    record_settings=st, **jkw)
         diags.append(dict(step=k, **_move_diagnostics(keep_target, target_after, move, fm.n_solves - n_r,
                                                       time.perf_counter() - t_r), fit_summary=_fit_summary(fm, new)))
+        briefs.append(_fit_brief_of(new))
         c_old, c_new = data_chi2(fr), data_chi2(new)
         if not sig:
             kept = bool(new.status in CONVERGED_STATUSES and c_new < c_old)
@@ -1727,6 +1835,11 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
     for d in diags:
         d["kept"] = kept_at.get(d["step"], False)        # a move dropped by a failed deferred final Jacobian: False
     rec["move_diagnostics"] = diags
+    for x in steps:
+        # the brief of every fit made, kept or not (a step dropped by a failed deferred final Jacobian keeps its own)
+        if x["step"] < len(briefs):
+            # the status as the step states it (a deferred final Jacobian that failed changes it, as by default)
+            x["fit_brief"] = dict(briefs[x["step"]], status=x["status"])
     if sig:
         _anchor_dof_and_note(fr, steps, sigrec)
     if isinstance(getattr(fr, "record", None), dict):
@@ -2568,6 +2681,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                           chi2=(None if trial is None else trial["chi2"]["objective"]), wall_s=tres.wall_s,
                           columns=(("central" if jinfo and jinfo.get("central") else "consistent") if J_consistent
                                    else ("broyden" if broyden else "lagged")))
+                # record only: the trial step's largest component in posterior sigma of this A (fit_brief)
+                tr["step_sigma_max"] = _step_sigma_max(step, _posterior_sigma(A))
                 entry.setdefault("trials", []).append(tr)
                 if broyden and trial is not None:
                     broyden_secant(center, trial)
@@ -2714,6 +2829,9 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                          record=dict(center=center, label=label, status=status,
                                      final_jacobian=dict(deferred=True, note="computed only if this fit is returned "
                                                                              "(anchor_follow_defer_final_jacobian)"),
+                                     # the fit's iterations in brief, kept by the moving target for every fit (a
+                                     # record only: the full record of a fit that is not returned is never made)
+                                     fit_brief=fit_brief(status, log, rec.get("noise"), stop),
                                      # the measured noise, read by the significance keep rule of the moving target
                                      **({"noise": rec["noise"]} if settings.anchor_keep_rule == "significance"
                                         and "noise" in rec else {})))

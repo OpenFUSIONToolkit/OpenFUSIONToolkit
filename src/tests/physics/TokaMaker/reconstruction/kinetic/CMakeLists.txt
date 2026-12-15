@@ -49,6 +49,7 @@ configure_file( test_TokaMaker_kinetic_probe_finite_length.py ${CMAKE_CURRENT_BI
 configure_file( test_TokaMaker_kinetic_q_floor_fit.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_records_coil_radial.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_robustness_options.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_fit_brief.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_score_solver.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_solver_maxits.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_speed_defaults.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
