@@ -78,3 +78,7 @@ configure_file( ${CMAKE_SOURCE_DIR}/examples/TokaMaker/DIIID/DIIID_geom.json ${C
 configure_file( test_TokaMaker_kinetic_source_points.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_pfile.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_plotting.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_anchor_follow_after.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_merge_hold.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_move_solver_drop.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_ramp_auto.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
