@@ -161,6 +161,16 @@ Because ``g_k`` is a polynomial in ``rho_tor,norm^2`` (~ ``psi_N`` near the magn
 vanish identically on the magnetic axis.  Every fit records what its corrections did to the core
 (:func:`correction_core_effect`).
 
+OPTIONAL ramp-up current term (:func:`ramp_term`, parameter ``s_ramp`` in 1/s; absent unless given, a prototype):
+during a current ramp the loop voltage is not uniform.  With ``s`` the growth rate of the inductive current, the
+self-similar loop-voltage shape ``f_s`` solves ``(k f_s')' = s a f_s`` (``k f_s'(0) = 0``; ``a``, ``k`` of the flux
+diffusion equation, :mod:`.diffusion` eq. 6, with the model's own conductivity, floored where the floor acts); ``s = 0``
+gives a uniform loop voltage (the steady state).  The term ``j_ramp = j_ohm,model (f_s / <f_s>_a - 1)`` redistributes
+the model's ohmic current with zero net current (:data:`RAMP_TERM_RULE`) and is added after the floor as a source of
+the corrections' steady response.  The solver gets it as an exact function of its own rho (its values on the cells).
+Every assembly that carries ``s_ramp`` (0 included) records the term (``assembly["ramp"]``: the slowest diffusion
+time ``tau_1`` of the Neumann eigenproblem ``-(k phi')' = lambda a phi``, ``s tau_1``, the shape at the axis and at
+rho_tor,norm 0.9, the current it moves and its least-squares equivalent in the three dipoles).
 
 :func:`lagged_solve` (geometry-dependent inputs lagged from a center) is kept for callers that
 want it; the fit (:mod:`.fit`) now takes its Jacobian columns from consistent solves.
@@ -197,6 +207,19 @@ from .pressure import pressure_gradient
 
 # numpy's trapezoid-rule integrator: numpy.trapezoid (numpy 2) or numpy.trapz (numpy 1), the same function
 _trapezoid = getattr(np, "trapezoid", None) or np.trapz
+
+#: The OPTIONAL ramp-up current term (:func:`ramp_term`, parameter ``s_ramp``; absent unless given): its rule, recorded
+#: with every assembly that carries it.
+RAMP_TERM_RULE = (
+    "j_ramp = j_ohm,model (f_s / <f_s>_a - 1) on the diffusion cells: j_ohm,model = sigma V0 F <1/R^2> / 2 pi, the "
+    "ohmic <J.B> of the model's own steady state (sigma the model's conductivity, floored where the q floor acts; V0 "
+    "its uniform loop voltage); f_s the self-similar loop-voltage shape of an inductive current growing as exp(s t) "
+    "with sigma and geometry frozen, (k f_s')' = s a f_s with k f_s'(0) = 0 (a, k the coefficients of the flux "
+    "diffusion equation; the solver's own finite-volume discretization, marched outward from f = 1 on the axis cell); "
+    "<.>_a the a-weighted (= current-weighted) mean over the cells.  Zero net current on the solver's own quadrature "
+    "(to round-off), so Ip and V0 are unchanged; zero in the outer layer (psi_N > c); s = 0 gives exactly no term.  "
+    "Added after the q floor as a zero-net source of the corrections' steady response, like the corrections")
+
 
 #: The previous default knots (129 uniform in psi_N), kept by name: ``knot_settings=KnotSettings(
 #: rule="psin_uniform")`` reproduces them up to the domain-edge rule; ``knots=DEFAULT_KNOTS``
@@ -573,7 +596,16 @@ def full_params(params):
     p.update(params or {})
     p["a_corr"] = tuple(float(v) for v in p["a_corr"])
     p["ip_rel"] = float(p["ip_rel"] if p.get("ip_rel") is not None else 0.0)
+    # the OPTIONAL ramp-up term (ramp_term): present only when given
+    if "s_ramp" in p:
+        p["s_ramp"] = float(p["s_ramp"] if p["s_ramp"] is not None else 0.0)
     return p
+
+
+def ramp_rate(p):
+    """The ramp-up term's rate ``s_ramp`` [1/s] of the (full) parameters ``p``; None when the option is not in use."""
+    v = p.get("s_ramp")
+    return None if v is None else float(v)
 
 
 def ip_target(base_ip, params):
@@ -826,8 +858,112 @@ def correction_shapes(lag, cfg, ip):
     return out
 
 
+def ramp_profile(k_f, m_c, rc, s):
+    '''! Self-similar loop-voltage shape f_s of the OPTIONAL ramp-up term on the diffusion cells
+
+    Solves ``(k f')' = s a f`` with ``k f'(0) = 0`` in the flux-diffusion solver's own finite-volume form (cell
+    balance ``Gamma_{i+1/2} - Gamma_{i-1/2} = s m_i f_i``, face flux ``Gamma_{i+1/2} = k_{i+1/2} (f_{i+1} - f_i) /
+    (rc_{i+1} - rc_i)``, ``Gamma_{1/2} = 0``), marched outward from ``f = 1`` on the axis cell.  ``s = 0`` gives
+    ``f = 1`` exactly.
+
+    @param k_f Face coefficients ``k = V' g2 / (2 pi mu0 F)`` on the faces (``CurrentDiffusion.coefficients().k_f``)
+    @param m_c Cell integrals of ``a = V' <1/R^2> sigma / (2 pi F)`` (``coefficients().m_c``)
+    @param rc Cell midpoints (the domain's rho, 0..1)
+    @param s Growth rate of the inductive current [1/s]
+    @result numpy array of f_s on the cells (``f[0] = 1``)
+    '''
+    k_f, m_c, rc = (np.asarray(v, dtype=float) for v in (k_f, m_c, rc))
+    n = m_c.size
+    f = np.empty(n)
+    f[0] = 1.0
+    s = float(s)
+    gam = 0.0
+    for i in range(n - 1):
+        gam += s * m_c[i] * f[i]
+        f[i + 1] = f[i] + gam * (rc[i + 1] - rc[i]) / k_f[i + 1]
+    return f
 
 
+def ramp_eigenvalue(k_f, m_c, rc):
+    '''! Slowest decay rate lambda_1 [1/s] of the flux-diffusion operator: the smallest non-zero eigenvalue of the
+    Neumann problem ``-(k phi')' = lambda a phi`` (``k phi' = 0`` on the axis and at the domain edge), in the solver's
+    finite-volume form (the operator of :func:`ramp_profile`); ``tau_1 = 1 / lambda_1``.'''
+    from scipy.linalg import eigh_tridiagonal
+    k_f, m_c, rc = (np.asarray(v, dtype=float) for v in (k_f, m_c, rc))
+    c = k_f[1:-1] / np.diff(rc)                       # interior face conductances
+    d = np.zeros(m_c.size)
+    d[:-1] += c
+    d[1:] += c
+    w = 1.0 / np.sqrt(m_c)
+    lam = eigh_tridiagonal(d * w * w, -c * w[:-1] * w[1:], eigvals_only=True, select="i", select_range=(0, 1))
+    return float(lam[1])
+
+
+def ramp_term(solver, state, rho_faces, s, lag, cfg, ip):
+    '''! The OPTIONAL ramp-up current term (:data:`RAMP_TERM_RULE`) on the diffusion cells and its record
+
+    @param solver The diffusion solver whose conductivity is the model's (the floored one where the q floor acts)
+    @param state Its steady state (uniform loop voltage ``V0 = state.meta["v_loop"]``)
+    @param rho_faces Faces of the diffusion cells (the assembly's)
+    @param s Ramp rate ``s_ramp`` [1/s]
+    @param lag Lagged geometry dictionary from evaluate_geometry()
+    @param cfg CurrentModelSettings instance
+    @param ip Target plasma current magnitude [A]
+    @result dict: ``jdotb`` (<J.B> of the term on the cells [A T/m^2]), ``fn`` (the term as a function of the domain's
+            rho, exact on the cells; None when ``s = 0``) and ``record``
+    '''
+    rf = np.asarray(rho_faces, dtype=float)
+    rc = 0.5 * (rf[1:] + rf[:-1])
+    c = solver.coefficients(state.time, rf, state)
+    lam1 = ramp_eigenvalue(c.k_f, c.m_c, rc)
+    tau1 = 1.0 / lam1
+    s = float(s)
+    f = ramp_profile(c.k_f, c.m_c, rc, s)
+    if not (np.all(np.isfinite(f)) and np.all(f > 0.0)):
+        raise ModelFailure(f"ramp-up term: the loop-voltage shape f_s is not positive on every cell at s = {s:.6g}/s "
+                           f"(a decaying current this fast reverses the loop voltage at the edge; lambda_1 = "
+                           f"{lam1:.6g}/s)")
+    fbar = float(np.sum(c.m_c * f) / np.sum(c.m_c))
+    fr = f / fbar
+    v0 = float(state.meta["v_loop"])
+    gc = c.geo_c
+    j_ohm = c.sigma_c * v0 * gc["fpol"] * gc["avg_inv_r2"] / (2.0 * np.pi)
+    jr = j_ohm * (fr - 1.0)
+    if s == 0.0:
+        jr = np.zeros_like(jr)
+    ipv = abs(float(ip))
+    rmap = lag["rho_map"]
+    h = np.diff(rf)
+    w = gc["dvol_drho"] / (2.0 * np.pi * gc["fpol"] ** 2) * h
+    f_lcfs = float(lag["layer"].fpol_lcfs)
+    net = f_lcfs * float(np.sum(w * jr))
+    moved = 0.5 * f_lcfs * float(np.sum(w * np.abs(jr)))
+    rho_std = rc * rmap.rho_edge
+    rec = dict(s_ramp=s, rule=RAMP_TERM_RULE, lambda_1=lam1, tau_1_s=tau1, s_tau_1=s * tau1,
+               frame=("the model's conductivity, floored by the q floor" if getattr(solver, "resistivity_modifier", None)
+                      is not None else "the model's conductivity (the floor does not act, or core_relaxation 'none')"),
+               v_loop_model=v0, f_over_mean_axis=float(fr[0]), f_over_mean_rho_0p9=float(np.interp(0.9, rho_std, fr)),
+               f_over_mean_edge_cell=float(fr[-1]), current_moved_over_ip=moved / ipv,
+               net_current_over_moved=(net / moved if moved > 0.0 else 0.0),
+               outer_layer="zero in the outer layer (psi_N > c)",
+               profile=dict(rho=rho_std, f_over_mean=fr))
+    if s != 0.0:
+        # its least-squares equivalent in the three dipoles (current-weighted, on the cells): a record only
+        ge = lag["phys"]["psi_n"]
+        xc = np.clip(lag["to_psin"](rc), ge[0], None)
+        G = np.column_stack([_interp(ge, g, xc) for g in correction_shapes(lag, cfg, ipv)])
+        sw = np.sqrt(w)
+        a_eq, *_ = np.linalg.lstsq(G * sw[:, None], jr * sw, rcond=None)
+        res = jr - G @ a_eq
+        nrm = float(np.sum(w * jr ** 2))
+        rec["a_corr_equivalent"] = dict(a_corr=[float(v) for v in a_eq],
+                                        unexplained_fraction=(float(np.sum(w * res ** 2)) / nrm if nrm > 0 else 0.0),
+                                        rule="least squares over the diffusion cells, weight V'/(2 pi F^2) drho")
+    fn = None
+    if s != 0.0:
+        def fn(rho_dom, _rc=rc, _j=jr):
+            return np.interp(np.asarray(rho_dom, dtype=float), _rc, _j)
+    return dict(jdotb=jr, fn=fn, record=rec)
 
 
 def _domain_arrays(lag, values_ge, log=False):
@@ -841,16 +977,24 @@ def _domain_arrays(lag, values_ge, log=False):
     return vg, vl
 
 
-def build_solver(lag, jni_ge, ip, sigma=None):
+def build_solver(lag, jni_ge, ip, sigma=None, extra_jni=None):
     """Steady (static-geometry) :class:`.diffusion.CurrentDiffusion` on the lagged geometry with
     the conductivity of ``lag`` (or ``sigma`` on the physics grid), ``<J_NI.B>`` = ``jni_ge`` on the
-    physics grid, Ip boundary ``ip`` and the lumped outer layer."""
+    physics grid, Ip boundary ``ip`` and the lumped outer layer.  ``extra_jni`` (optional, the ramp-up
+    term): a function of the domain's rho added exactly to the domain's ``<J_NI.B>`` (zero in the outer
+    layer)."""
     sig_ge = lag["sigma"] if sigma is None else sigma
     sig_g, sig_l = _domain_arrays(lag, sig_ge, log=True)
     jni_g, jni_l = _domain_arrays(lag, jni_ge)
     rho_g = lag["geom"].rho
     lx = lag["layer"].psi_n
-    return CurrentDiffusion(lag["geom"], (rho_g, sig_g), IpBoundary(abs(float(ip))), j_ni=(rho_g, jni_g),
+    jni = (rho_g, jni_g)
+    if extra_jni is not None:
+        table = _dif.as_profile_function((rho_g, jni_g), name="<J_NI.B> table")
+
+        def jni(t, rho, _table=table, _extra=extra_jni):
+            return _table(t, rho) + _extra(rho)
+    return CurrentDiffusion(lag["geom"], (rho_g, sig_g), IpBoundary(abs(float(ip))), j_ni=jni,
                             outer_layer=OuterLayer.from_profiles(lag["layer"], (lx, sig_l), (lx, jni_l)))
 
 
@@ -893,10 +1037,28 @@ def assemble(lag, kin, src, params, cfg, ip):
                 amplitude_fraction_of_ip=a,
             ))
     jni_ge = jbs + jcd + jcorr
-    sol = build_solver(lag, jni_ge, ipv)
+    rf = CurrentState.uniform_faces(cfg.n_cells)
+    s_ramp = ramp_rate(p)
+    ramp = pre_floor = None
+    if s_ramp is not None:
+        # the OPTIONAL ramp-up term (ramp_term): made from the MODEL's steady state (bootstrap + driven current, with
+        # the q floor where it acts), then given to the solver among the corrections' sources (after the floor)
+        sol_m = build_solver(lag, jbs + jcd, ipv)
+        st_m = sol_m.steady_state(rf)
+        if cfg.core_relaxation == "q_floor":
+            st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor)
+            pre_floor = (sol_m, st_m, st_f, floor_rec, sol_f_used)
+            ramp = ramp_term(sol_f_used, st_f, rf, s_ramp, lag, cfg, ipv)
+        else:
+            ramp = ramp_term(sol_m, st_m, rf, s_ramp, lag, cfg, ipv)
+    ramp_fn = None if ramp is None else ramp["fn"]
+    if ramp_fn is not None:
+        has_corr = True
+        sol = build_solver(lag, jni_ge, ipv, extra_jni=ramp_fn)
+    else:
+        sol = build_solver(lag, jni_ge, ipv)
     lx = layer.psi_n
     sig_l = _interp(ge, lag["sigma"], lx, log=True)
-    rf = CurrentState.uniform_faces(cfg.n_cells)
     saw = dict(active=False)
     sol_prof = sol
     if cfg.core_relaxation == "q_floor":
@@ -904,11 +1066,14 @@ def assemble(lag, kin, src, params, cfg, ip):
         # then the corrections' steady response -- the steady state with them among the sources minus the one
         # without, plain resistivity -- added, so the floor never cancels a correction; where the floor does not
         # act this is the steady state with the corrections among the sources, to the bit
-        sol_m = build_solver(lag, jbs + jcd, ipv)
-        st_m = sol_m.steady_state(rf)
-        st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor)
+        if pre_floor is not None:
+            sol_m, st_m, st_f, floor_rec, sol_f_used = pre_floor
+        else:
+            sol_m = build_solver(lag, jbs + jcd, ipv)
+            st_m = sol_m.steady_state(rf)
+            st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor)
         state = st_f
-        if any(a != 0.0 for a in p["a_corr"]):
+        if has_corr:
             st_c = sol.steady_state(rf)
             state = CurrentState(rf, st_c.psi + (st_f.psi - st_m.psi),
                                  st_c.psi_boundary + (st_f.psi_boundary - st_m.psi_boundary), st_c.time,
@@ -981,9 +1146,13 @@ def assemble(lag, kin, src, params, cfg, ip):
     w = gc["dvol_drho"] / (2 * np.pi * gc["fpol"] ** 2) * h
     xc = np.clip(xs_c, ge[0], None)
     parts_c = dict(bootstrap=_interp(ge, jbs, xc), driven=_interp(ge, jcd, xc), correction=_interp(ge, jcorr, xc))
+    if ramp_fn is not None:
+        parts_c["ramp"] = np.asarray(ramp["jdotb"], dtype=float)       # the ramp-up term, exact on the cells
     parts_c["ohmic"] = prof["jdotb"] - sum(parts_c.values())
     parts_l = dict(bootstrap=_interp(ge, jbs, lx), driven=_interp(ge, jcd, lx), correction=_interp(ge, jcorr, lx),
                    ohmic=sig_l * rate_layer * layer.fpol * layer.avg_inv_r2)
+    if ramp_fn is not None:
+        parts_l["ramp"] = np.zeros_like(lx)                            # zero in the outer layer
     cur = {kk: float(layer.fpol_lcfs * (np.sum(w * parts_c[kk]) + layer.integral(layer.source_density(parts_l[kk]))))
            for kk in parts_c}
     tot = sum(cur.values())
@@ -1005,6 +1174,9 @@ def assemble(lag, kin, src, params, cfg, ip):
                p_kinetic=pk / float(p["s_press"]), pressure_factor=pressure_factor_record(p["s_press"]))
     if "physics_grid" in lag:
         out["physics_grid"] = lag["physics_grid"]
+    if ramp is not None:
+        # the OPTIONAL ramp-up term's record (present whenever s_ramp is given, 0 included)
+        out["ramp"] = ramp["record"]
     _log_assembly(core)          # the floor's branch, to the open branch log: a record only
     return out
 
