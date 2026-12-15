@@ -372,3 +372,114 @@ def test_series_refused_at_the_first_slice_writes_the_series_record_then_raises(
     with pytest.raises(NotImplementedError, match="another refusal"):
         d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "s2"), label="L", **ins)
     assert not (tmp_path / "s2" / "series_record.json").exists()
+
+
+# ------------------------------------------------------------------------------- slice times from the profile file
+def _ida_at(path, times_ms, drop_time=False):
+    '''The synthetic IDA-lite file (kf.ida_file) with its stored times replaced by ``times_ms`` (every profile the
+    file's first stored row; the averaging windows +-12.5 ms); ``drop_time``: a file with no ``time`` variable'''
+    import h5py
+    src = kf.ida_file(str(path) + ".src")
+    n = len(times_ms)
+    with h5py.File(src, "r") as f, h5py.File(path, "w") as g:
+        for name, ds in f.items():
+            a = ds[...]
+            if name == "time":
+                if drop_time:
+                    continue
+                a = np.asarray(times_ms, np.int64)
+            elif name in ("time_win_start", "time_win_end"):
+                a = np.asarray(times_ms, float) * 1e-3 + (0.0125 if name.endswith("end") else -0.0125)
+            elif a.ndim == 2:
+                a = np.repeat(a[:1], n, axis=0)
+            g[name] = a
+            for k, v in ds.attrs.items():
+                g[name].attrs[k] = v
+    return str(path)
+
+
+WINDOW_IDA_MS = (2485, 2500, 2512, 2525, 2560)          # stored profile times; the EFIT times are 2480 ... 2520 ms
+
+
+def test_series_times_from_the_profile_window(tmp_path, device, monkeypatch):
+    '''profile_window: the slice times are the IDA-lite file's own times inside the window (ends inclusive); each
+    slice takes its measurements at the nearest stored EFIT time, at the profile time, and its profiles at the
+    profile time itself; the series is the one given by the same times and input_times explicitly (same slice inputs
+    bit for bit, same times handed to the front end); the series record holds the window, the profile times used,
+    each slice's measurement time and offset.  A series given by times holds no profile_window record.'''
+    path = kf.fetch(tmp_path, device, times=[2.50, 2.51, 2.52])[0]
+    ins = dict(kf.inputs(tmp_path), ida_lite=_ida_at(tmp_path / "ida_w.cdf", WINDOW_IDA_MS))
+    cap = _fake_series(monkeypatch)
+    fs = d3d.fit_kinetic_series(path, profile_window=(2.500, 2.525), out_dir=str(tmp_path / "w"), label="L", **ins)
+    prof, meas = [2.500, 2.512, 2.525], [2.50, 2.51, 2.52]
+    assert fs.record["times_s"] == pytest.approx(prof, abs=1e-12)
+    assert fs.record["input_times_s"] == pytest.approx(meas, abs=1e-12)
+    w = fs.record["profile_window"]
+    assert w["window_s"] == [2.500, 2.525] and w["rule"] == d3d.kinetic_fit.PROFILE_WINDOW_RULE
+    assert w["profile_times_in_window_s"] == w["profile_times_used_s"] == fs.record["times_s"]
+    assert w["left_out"] == [] and [s["index"] for s in w["slices"]] == [0, 1, 2]
+    assert [s["offset_s"] for s in w["slices"]] == pytest.approx([0.0, -0.002, -0.005], abs=1e-12)
+    for s in w["slices"]:
+        assert s["offset_s"] == s["measurement_time_s"] - s["profile_time_s"] and s["tie"] is False
+    assert "MTIME" in w["measurement_time_base"]
+    for e, p in zip(fs.slices, fs.record["times_s"]):           # profiles at the profile time itself
+        assert e["setup"].record["kinetics"]["ida_lite"]["time_choice"]["stored_time_s"] == p
+    assert [d.time for d in cap["data"]] == cap["times"] == fs.record["times_s"]
+    rec = json.load(open(fs.paths["series_record"]))
+    assert rec["profile_window"]["slices"][2]["measurement_time_s"] == pytest.approx(2.52, abs=1e-12)
+    got = list(cap["data"])
+    ref = d3d.fit_kinetic_series(path, fs.record["times_s"], input_times=fs.record["input_times_s"],
+                                 out_dir=str(tmp_path / "x"), label="L", **ins)
+    assert "profile_window" not in ref.record and cap["times"] == fs.record["times_s"]
+    for a, b in zip(got, cap["data"]):
+        _same_inputs(a, b)
+        assert a.time == b.time
+    # a tie between two EFIT times goes to the earlier one (2515 ms: 2510 and 2520)
+    ins_t = dict(ins, ida_lite=_ida_at(tmp_path / "ida_t.cdf", (2500, 2515)))
+    ft = d3d.fit_kinetic_series(path, profile_window=(2.50, 2.515), setup_only=True, **ins_t)
+    s1 = ft.record["profile_window"]["slices"][1]
+    assert s1["measurement_time_s"] == pytest.approx(2.51, abs=1e-12) and s1["tie"] is True
+
+
+def test_series_profile_window_leaves_out_a_profile_time_picked_away(tmp_path, device):
+    '''A profile time whose IDA-lite pick at its measurement time is another profile time (2504 ms: nearest EFIT time
+    2500 ms, where the pick is 2500 ms) is left out and recorded, the rest are the slices.'''
+    path = kf.fetch(tmp_path, device, times=[2.50, 2.51, 2.52])[0]
+    ins = dict(kf.inputs(tmp_path), ida_lite=_ida_at(tmp_path / "ida_l.cdf", (2500, 2504, 2512)))
+    fs = d3d.fit_kinetic_series(path, profile_window=(2.50, 2.52), setup_only=True, **ins)
+    w = fs.record["profile_window"]
+    assert fs.status == "setup_only" and fs.record["times_s"] == pytest.approx([2.500, 2.512], abs=1e-12)
+    assert w["profile_times_in_window_s"] == pytest.approx([2.500, 2.504, 2.512], abs=1e-12)
+    assert len(w["left_out"]) == 1
+    lo = w["left_out"][0]
+    assert lo["profile_time_s"] == pytest.approx(2.504, abs=1e-12)
+    assert lo["measurement_time_s"] == pytest.approx(2.50, abs=1e-12)
+    assert lo["profile_pick_at_measurement_time_s"] == pytest.approx(2.50, abs=1e-12) and lo["reason"]
+
+
+def test_series_profile_window_refusals(tmp_path, device, monkeypatch):
+    '''Refused before any slice is assembled: a window together with times or input_times; neither times nor a
+    window; a window that is not (start < end); a profile source other than the IDA-lite file; an IDA-lite file with
+    no time axis; a window with fewer than two profile times; a window whose profile times are all but one left
+    out.'''
+    path = kf.fetch(tmp_path, device, times=[2.50, 2.51, 2.52])[0]
+    ins = dict(kf.inputs(tmp_path), ida_lite=_ida_at(tmp_path / "ida_w.cdf", WINDOW_IDA_MS))
+
+    def no_slice(*a, **k):
+        raise AssertionError("a slice was assembled")
+    monkeypatch.setattr(d3d.kinetic_fit, "fit_kinetic_slice", no_slice)
+    no_time = _ida_at(tmp_path / "ida_nt.cdf", WINDOW_IDA_MS, drop_time=True)
+    picked = _ida_at(tmp_path / "ida_p.cdf", (2500, 2504))
+    for kw, msg in ((dict(times=TIMES, profile_window=(2.50, 2.52)), "both given"),
+                    (dict(input_times=TIMES, profile_window=(2.50, 2.52)), "both given"),
+                    (dict(), "give the slice times"),
+                    (dict(profile_window=(2.52, 2.50)), "start < end"),
+                    (dict(profile_window=2.5), "start, end"),
+                    (dict(profile_window=(2.50, 2.52), profile_source="profile_fits", ida_lite=None),
+                     "no profile file with a time axis"),
+                    (dict(profile_window=(2.50, 2.52), ida_lite=no_time), "no time axis"),
+                    (dict(profile_window=(2.50, 2.51)), "holds 1 stored time"),
+                    (dict(profile_window=(2.53, 2.55)), "holds 0 stored time"),
+                    (dict(profile_window=(2.50, 2.51), ida_lite=picked), "1 profile time.*left out")):
+        with pytest.raises(d3d.KineticOverrideRefused, match=msg):
+            d3d.fit_kinetic_series(path, setup_only=True, **dict(ins, **kw))

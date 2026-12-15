@@ -2481,11 +2481,97 @@ def _series_env(oft_env, K):
     return env
 
 
-def fit_kinetic_series(discharge_file, times, *, mesh, export_mesh=None, beam_description=None, ida_lite=None,
+#: How :func:`fit_kinetic_series` takes its slice times from ``profile_window``.
+PROFILE_WINDOW_RULE = ("slice times = the IDA-lite file's own stored times inside the window (ends inclusive, within "
+                       "the round-off TIE_ROUNDOFF_S); each slice's magnetics, coil currents and MSE come from the "
+                       "EFIT run's stored measurement time (MTIME) nearest the slice time, a tie to the earlier time "
+                       "(nearest_stored_time), taken at the slice time.  A profile time whose own nearest-time pick "
+                       "of the IDA-lite file at its measurement time is another profile time (the slice would take "
+                       "another time's profiles, or repeat another slice's inputs) is left out and recorded.  No "
+                       "limit on the offset is applied here; the profile pick at the measurement time keeps the "
+                       "single-slice limit profile_max_offset_s")
+
+
+def _profile_file_times(path, time_unit):
+    '''The stored times [s] of an IDA-lite profile file (its ``time`` variable in ``time_unit``), as
+    :func:`.profiles.ida_lite_profiles` reads them; ``(times, reason)`` with ``times`` None when the file has no
+    usable time axis.'''
+    tkey = str(time_unit).replace(" ", "").lower()
+    if tkey not in sf.TIME_UNITS:
+        raise KineticOverrideRefused(f"ida_lite_time_unit {time_unit!r} is not one of {sorted(sf.TIME_UNITS)}")
+    with sf._h5py().File(str(path), "r") as f:
+        if "time" not in f:
+            return None, "the file has no 'time' variable"
+        times = np.asarray(f["time"][...], float).ravel() * sf.TIME_UNITS[tkey]
+    if times.size == 0 or not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0):
+        return None, "its 'time' variable is empty, not finite or not strictly increasing"
+    return times, None
+
+
+def _times_from_profile_window(dfile, window, profile_source, ida_lite, time_unit, efit_tree):
+    '''``(times, input_times, record)`` of a series given by ``profile_window`` (:data:`PROFILE_WINDOW_RULE`);
+    refused (KineticOverrideRefused) before any slice is assembled when the window or the profile source cannot give
+    two or more slice times.'''
+    from .fit_inputs import TIE_ROUNDOFF_S, nearest_stored_time
+    try:
+        a, b = (float(x) for x in window)
+    except (TypeError, ValueError):
+        raise KineticOverrideRefused(f"profile_window: (start, end) in seconds, not {window!r}") from None
+    if not (np.isfinite(a) and np.isfinite(b) and a < b):
+        raise KineticOverrideRefused(f"profile_window: start < end, both finite [s], not {window!r}")
+    if profile_source != "ida_lite":
+        raise KineticOverrideRefused(f"profile_window takes the slice times from the IDA-lite file's time axis; the "
+                                     f"profile source {profile_source!r} has no profile file with a time axis (its "
+                                     "profiles are taken in time between the stored fits): give the times instead")
+    if ida_lite is None or not os.path.isfile(str(ida_lite)):
+        raise KineticOverrideRefused(f"profile_window: ida_lite {ida_lite!r} is not a file; the window takes the "
+                                     "slice times from the IDA-lite file's time axis")
+    ptimes, why = _profile_file_times(ida_lite, time_unit)
+    if ptimes is None:
+        raise KineticOverrideRefused(f"profile_window: the IDA-lite file {os.path.basename(str(ida_lite))} has no time "
+                                     f"axis to take the slice times from ({why}): give the times instead")
+    inside = ptimes[(ptimes >= a - TIE_ROUNDOFF_S) & (ptimes <= b + TIE_ROUNDOFF_S)]
+    rec = dict(window_s=[a, b], rule=PROFILE_WINDOW_RULE, profile_file=os.path.basename(str(ida_lite)),
+               profile_time_unit=str(time_unit), profile_times_in_window_s=[float(t) for t in inside])
+    if inside.size < 2:
+        raise KineticOverrideRefused(f"profile_window [{a:.6g}, {b:.6g}] s holds {inside.size} stored time(s) of the "
+                                     f"IDA-lite file {rec['profile_file']} ({rec['profile_times_in_window_s']} s); a "
+                                     "series takes two or more")
+    data = sf.read_shot_file(dfile)
+    tree = sf._name(efit_tree, "efit_tree")
+    node = ((_efit_tree(data, tree).get("measurements") or {}).get("SILOPT") or {})
+    mt, how = sf.time_base(node, data) if node.get("status") == "fetched" else (None, "no SILOPT in the file")
+    if mt is None:
+        raise KineticOverrideRefused(f"profile_window: the EFIT run {tree!r} has no usable measurement time base "
+                                     f"(MTIME): {how}")
+    mt = np.sort(np.asarray(mt, float))
+    slices, left_out = [], []
+    for p in inside:
+        k, _, tie = nearest_stored_time(mt, float(p))
+        e = float(mt[k])
+        kb, _, _ = nearest_stored_time(ptimes, e)
+        if float(ptimes[kb]) != float(p):
+            left_out.append(dict(profile_time_s=float(p), measurement_time_s=e,
+                                 profile_pick_at_measurement_time_s=float(ptimes[kb]),
+                                 reason="the IDA-lite pick at the slice's measurement time is another profile time "
+                                        "(the slice would take another time's profiles)"))
+            continue
+        slices.append(dict(profile_time_s=float(p), measurement_time_s=e, offset_s=e - float(p), tie=bool(tie)))
+    rec.update(measurement_time_base=f"EFIT run {tree} measurements: {how}", slices=slices, left_out=left_out,
+               profile_times_used_s=[s["profile_time_s"] for s in slices])
+    if len(slices) < 2:
+        raise KineticOverrideRefused(f"profile_window [{a:.6g}, {b:.6g}] s: {len(slices)} profile time(s) can be "
+                                     f"slices ({len(left_out)} left out: {left_out}); a series takes two or more")
+    for k, s in enumerate(slices):
+        s["index"] = k
+    return [s["profile_time_s"] for s in slices], [s["measurement_time_s"] for s in slices], rec
+
+
+def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, beam_description=None, ida_lite=None,
                        profile_source="ida_lite", profile_tree=None, fast_ion_source="classical_slowing_down",
                        out_dir=None, setup_only=False, write_gfile="converged", fit_settings=None,
                        series_settings=None, beam_time_axis=None, ida_lite_time_unit="ms", label=None, oft_env=None,
-                       input_times=None, callback=None, **overrides):
+                       input_times=None, callback=None, profile_window=None, **overrides):
     '''Time series of kinetic reconstructions over the slices ``times`` of a discharge file
     (:func:`OpenFUSIONToolkit.TokaMaker.kinetic.series.run_series` through the front end's ``mode='series'``), with
     the same stated defaults :data:`.kinetic_defaults.KINETIC_DEFAULTS` as :func:`fit_kinetic_slice`.
@@ -2514,10 +2600,18 @@ def fit_kinetic_series(discharge_file, times, *, mesh, export_mesh=None, beam_de
 
     @param discharge_file The discharge file, or a :class:`KineticCase` (its file and beam description, as
     :func:`fit_kinetic_slice`; ``out_dir`` then defaults to ``series_t<ms first>_t<ms last>`` in the case directory)
-    @param times Slice times [s], strictly increasing (stored EFIT times), two or more
+    @param times Slice times [s], strictly increasing (stored EFIT times), two or more (None only with
+    ``profile_window``)
     @param input_times Stored times whose inputs the slices take (None: ``times``).  A different time makes the slice
     take the inputs of ``input_times[k]`` at the series time ``times[k]`` (for example the inputs of one time
     repeated at several times, a series that should stand still); both are recorded per slice
+    @param profile_window ``(start, end)`` [s] in place of ``times`` (None: ``times`` are given): the slice times are
+    the IDA-lite file's own stored times inside the window, ends inclusive, and each slice takes its magnetics, coil
+    currents and MSE from the nearest stored EFIT measurement time (:data:`PROFILE_WINDOW_RULE`).  Recorded in the
+    series record as ``profile_window`` (the window, the profile times in it and those used, each slice's
+    measurement time and its offset from the profile time, the times left out and why).  Refused before any slice is
+    assembled: together with ``times`` or ``input_times``; with a profile source other than the IDA-lite file, or an
+    IDA-lite file with no usable time axis; a window with fewer than two profile times that can be slices
     @param series_settings :class:`OpenFUSIONToolkit.TokaMaker.kinetic.series.SeriesSettings` (None: its defaults,
     with ``fit_settings`` as the first-slice fit's settings).  Refused together with ``fit_settings``: the first-slice
     fit's settings are then ``series_settings.initial_fit``
@@ -2531,6 +2625,18 @@ def fit_kinetic_series(discharge_file, times, *, mesh, export_mesh=None, beam_de
     from OpenFUSIONToolkit.TokaMaker.kinetic import series as kinetic_series
     if write_gfile not in WRITE_GFILE:
         raise KineticOverrideRefused(f"write_gfile must be one of {WRITE_GFILE}")
+    window_rec = None
+    if profile_window is not None:
+        if times is not None or input_times is not None:
+            raise KineticOverrideRefused("profile_window and times (or input_times) are both given: the window takes "
+                                         "the slice times from the IDA-lite file; give one or the other")
+        efit_tree = overrides.get("efit_tree", KINETIC_DEFAULTS["efit_tree"]["value"])
+        times, input_times, window_rec = _times_from_profile_window(
+            discharge_file.discharge_file if isinstance(discharge_file, KineticCase) else discharge_file,
+            profile_window, profile_source, ida_lite, ida_lite_time_unit, efit_tree)
+    elif times is None:
+        raise KineticOverrideRefused("times: give the slice times, or a profile_window to take them from the IDA-lite "
+                                     "file")
     times = [float(t) for t in times]
     if len(times) < 2 or any(b <= a for a, b in zip(times[:-1], times[1:])):
         raise KineticOverrideRefused("times: two or more slice times, strictly increasing")
@@ -2565,12 +2671,13 @@ def fit_kinetic_series(discharge_file, times, *, mesh, export_mesh=None, beam_de
             mesh=mesh, export_mesh=export_mesh, beam_description=beam_description, ida_lite=ida_lite,
             profile_source=profile_source, profile_tree=profile_tree, fast_ion_source=fast_ion_source,
             fit_settings=fit_settings, beam_time_axis=beam_time_axis, ida_lite_time_unit=ida_lite_time_unit),
-            overrides, setup_only, write_gfile, series_settings, label, oft_env, callback)
+            overrides, setup_only, write_gfile, series_settings, label, oft_env, callback, window_rec=window_rec)
 
 
 def _run_series(discharge_file, case, times, input_times, root, keep, K, fe_rec, kw, overrides, setup_only,
-                write_gfile, s, label, oft_env, callback):
-    ''':func:`fit_kinetic_series` once its arguments are checked (``root``: the series directory)'''
+                write_gfile, s, label, oft_env, callback, window_rec=None):
+    ''':func:`fit_kinetic_series` once its arguments are checked (``root``: the series directory; ``window_rec``:
+    the record of ``profile_window``, stored as the series record's ``profile_window`` when given)'''
     import time as _time
     from OpenFUSIONToolkit.TokaMaker.kinetic.fit import q_axis_record
     from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_reconstruction, kinetic_slice_data, kinetic_slice_result
@@ -2581,6 +2688,8 @@ def _run_series(discharge_file, case, times, input_times, root, keep, K, fe_rec,
            "times_s": list(times), "input_times_s": list(input_times),
            "mesh": dict(path=os.path.abspath(str(mesh)), sha256=_sha256(mesh)), "order": int(K["order"]),
            "slices": []}
+    if window_rec is not None:
+        rec["profile_window"] = window_rec
     paths = {"series_record": os.path.join(root, "series_record.json")} if keep else {}
 
     def finish(status, **more):
