@@ -825,12 +825,15 @@ keeps the profile file's own points through to the solver: every file point in [
 toroidal rho for the profile fits) is a point of the input profile grid with the file's own value, and the file
 points with psi_N from 0.9 to the domain edge (0.995) are points of the current model's physics grid and solver knots
 in every pass (placed by rho through the pass's equilibrium for the profile fits). A uniform point closer than the
-knot rule's `min_gap` (1e-6) to a file point is the one removed, the grid's ends 0 and 1 included: a file whose
-first point is 3.6e-24 starts the grid there (an end kept beside it would hold the same value one point apart and
-zero the PCHIP slope at the axis; `ends_yielded` in the record). No file point is dropped or moved, and two close
-file points are both kept. The solver knots keep 0 and 1 exactly and refuse a source point closer than `min_gap` to
-0 without being 0 (none can be with the default window from 0.9). N (`npsi`, or the grids' own counts)
-keeps its meaning: the uniform part of each grid.
+knot rule's `min_gap` (1e-6) to a file point is the one removed, except the grid's ends 0 and 1, which always stay
+where they are: a file point closer than `min_gap` to an end without being equal to it (a file whose first point is
+3.6e-24, or whose last point below 1 is 7.7e-7 below it) is not a point of the grid, and the end stands for it (both
+together would hold the same value one point apart and zero the PCHIP slope there; `points_at_ends` in the record).
+Such a point is a knot position, not a measurement: its value still shapes the resample at the end, so no file
+value is dropped. No other file point is left out or moved, and two close file points are both kept.
+The solver knots keep 0 and 1 exactly and refuse a source point closer than `min_gap` to 0 without being 0 (none
+can be with the default window from 0.9). N (`npsi`, or the grids' own counts) keeps its meaning: the uniform part
+of each grid.
 Within one consistent solve (one call of the pass-consistency loop, `current_model.consistent_solve`) the merge
 decides once which uniform points it removes. The uniform points move with each pass's equilibrium and the file
 points do not, so a uniform point lying about `min_gap` from a file point would otherwise be removed on one pass and
