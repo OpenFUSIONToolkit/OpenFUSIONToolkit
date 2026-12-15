@@ -16,7 +16,11 @@ The hand-off (:func:`capture_export_state`, all at full precision, never through
   ``<j_phi>`` table of the ``"jphi-linterp"`` current profile, the P' table, F0 and the targets Ip and pax;
 * the fit's separatrix: :data:`N_SEPARATRIX_POINTS` points with psi_N = 1 found by bisection along rays from the
   O-point with the fit solver's own finite-element interpolation of psi; they are the isoflux points of the export
-  solve, with the fit's own anchor weight;
+  solve, with the fit's own anchor weight.  When a ray finds no crossing (it runs through an X-point within solver
+  precision and turns into the private-flux region without reaching psi_N = 1), the whole ray set is taken ONCE
+  more rotated by half a ray spacing; if a ray of the rotated set fails too, the state is refused.  The record of
+  the separatrix then names the failed rays and their angles (``retry``); a state whose rays all succeed takes
+  exactly the path it took before (no retry, no ``retry`` entry);
 * the fit's coil rows (coefficients, weights) with the target of every single-coil row set to that coil's fitted
   current (the vertical-stability-coil gauge row keeps its target), the coil bounds, the fitted coil currents and
   the vertical-stability-coil gains;
@@ -125,15 +129,23 @@ def _psi_interpolator(gs):
     return psin, p_axis, p_lcfs, pint
 
 
-def separatrix_points(gs, n=N_SEPARATRIX_POINTS):
+def ray_angles(n=N_SEPARATRIX_POINTS, rotated=False):
+    '''The ray angles [rad] of :func:`separatrix_points`: ``n`` equal angles from 0 (along +R), or with
+    ``rotated`` the same set turned by half a ray spacing (pi / n).'''
+    a = np.linspace(0.0, 2.0 * np.pi, int(n), endpoint=False)
+    return a + np.pi / int(n) if rotated else a
+
+
+def separatrix_points(gs, n=N_SEPARATRIX_POINTS, rotated=False):
     '''``(points (n, 2), record)``: psi_N = 1 on ``n`` rays from the solver's O-point at equal angles (the first
-    along +R at the O-point's height), each located by sampling the ray and bisecting the first crossing with the
-    solver's own interpolation of psi.  A ray without a crossing gives NaN (counted in the record).'''
+    along +R at the O-point's height; with ``rotated`` the set is turned by half a ray spacing,
+    :func:`ray_angles`), each located by sampling the ray and bisecting the first crossing with the solver's own
+    interpolation of psi.  A ray without a crossing gives NaN (counted in the record).'''
     psin, p_axis, p_lcfs, _ = _psi_interpolator(gs)
     o = np.array([float(v) for v in gs.o_point])
     s = np.arange(*_RAY_SAMPLES)
     out = np.full((int(n), 2), np.nan)
-    for i, a in enumerate(np.linspace(0.0, 2.0 * np.pi, int(n), endpoint=False)):
+    for i, a in enumerate(ray_angles(n, rotated)):
         d = np.array([np.cos(a), np.sin(a)])
         v = psin(o + s[:, None] * d)
         k = np.nonzero(v >= 1.0)[0]
@@ -163,6 +175,29 @@ def _coil_rows(fm):
     return regs, bounds
 
 
+def _failed_rays(sep, rotated):
+    a = ray_angles(len(sep), rotated)
+    return [dict(ray=int(i), angle_deg=float(np.degrees(a[i]))) for i in np.nonzero(~np.isfinite(sep[:, 0]))[0]]
+
+
+def _rotated_separatrix(gs, sep, sep_rec):
+    '''The ONE retry of the separatrix with the ray set rotated by half a ray spacing (module docstring); refuses
+    when a ray of the rotated set fails too.  Returns the rotated points and their record with ``retry`` (the failed
+    rays of the first set, with angles, and the rule).'''
+    first = _failed_rays(sep, False)
+    sep2, rec2 = separatrix_points(gs, n=sep_rec["n"], rotated=True)
+    if rec2["n_failed"]:
+        raise ExportSolveRefused(f"{sep_rec['n_failed']} of {sep_rec['n']} rays from the O-point found no "
+                                 "separatrix crossing: no isoflux points for the export solve (the ray set rotated "
+                                 f"by half a spacing failed too: {rec2['n_failed']} rays, "
+                                 f"{_failed_rays(sep2, True)}; first set: {first})")
+    rec2["retry"] = dict(used_rotated_set=True, rotation_deg=float(np.degrees(np.pi / sep_rec["n"])),
+                         failed_rays_first_set=first,
+                         rule="a ray of the first set found no crossing; the whole set was taken once more rotated "
+                              "by half a ray spacing, and every ray of the rotated set found its crossing")
+    return sep2, rec2
+
+
 def capture_export_state(fm, snap, export_nodes):
     '''The hand-off of the fit's final state to the export solve (module docstring), at full precision.
 
@@ -180,8 +215,7 @@ def capture_export_state(fm, snap, export_nodes):
     gs = fm.gs
     sep, sep_rec = separatrix_points(gs)
     if sep_rec["n_failed"]:
-        raise ExportSolveRefused(f"{sep_rec['n_failed']} of {sep_rec['n']} rays from the O-point found no "
-                                 "separatrix crossing: no isoflux points for the export solve")
+        sep, sep_rec = _rotated_separatrix(gs, sep, sep_rec)
     psin, _, _, pint = _psi_interpolator(gs)
     nodes = np.ascontiguousarray(np.asarray(export_nodes, float)[:, :2])
     psi0 = np.asarray(pint.eval(nodes)[:, 0], float).copy()

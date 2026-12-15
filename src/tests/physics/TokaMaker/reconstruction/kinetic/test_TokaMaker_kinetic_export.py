@@ -7,6 +7,8 @@
 
 Without the solver: the export state written to a file and read back is the same bit for bit; a snapshot without
 solve inputs, a state of another layout version and the summary differences; the pin rows of the coils that have no
+row and no bounds in the fit, as built and as handed to a stand-in export solver, and their record; the one retry
+of the separatrix rays with the set rotated by half a spacing when a ray finds no crossing.
 
 With the solver (slow; one child interpreter per run, ``OFT_env`` being a per-process singleton): the in-code
 synthetic L-mode slice of ``kinetic_fit_testing`` solved once by the forward model in generation mode on a coarse
@@ -120,6 +122,62 @@ def test_export_pin_rows_hold_every_coil_without_row_or_bounds():
     m["coil_regs"] = m["coil_regs"] + [dict(coffs={"F1A": 1.0}, target=0.0, weight=1.0),
                                        dict(coffs={"F9A": 1.0, "#VSC": 1.0}, target=0.0, weight=1.0)]
     assert X.export_pin_rows(m) == []
+
+
+def test_ray_angles_rotated_by_half_a_spacing():
+    '''ray_angles: the unrotated set is the equal-angle set from 0 exactly as before; the rotated set is it plus pi/n.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
+    a = X.ray_angles(X.N_SEPARATRIX_POINTS)
+    assert np.array_equal(a, np.linspace(0.0, 2.0 * np.pi, X.N_SEPARATRIX_POINTS, endpoint=False))
+    b = X.ray_angles(X.N_SEPARATRIX_POINTS, rotated=True)
+    assert np.allclose(b - a, np.pi / X.N_SEPARATRIX_POINTS, rtol=0, atol=1e-15)
+
+
+def _capture_mocks(monkeypatch, fail_first, fail_rotated):
+    '''capture_export_state on stand-ins: separatrix_points returns NaN on the given rays of the first / rotated set;
+    the calls (rotated or not) are collected.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
+    calls = []
+
+    def sep(gs, n=X.N_SEPARATRIX_POINTS, rotated=False):
+        calls.append(rotated)
+        pts = np.ones((n, 2))
+        for i in (fail_rotated if rotated else fail_first):
+            pts[i] = np.nan
+        nf = int(np.sum(~np.isfinite(pts[:, 0])))
+        return pts, dict(n=n, n_failed=nf, rule="r", psi_axis=1.0, psi_lcfs=0.0)
+
+    class Pint:
+        def eval(self, p):
+            return np.full((len(p), 1), 0.5)
+    monkeypatch.setattr(X, "separatrix_points", sep)
+    monkeypatch.setattr(X, "_psi_interpolator", lambda gs: (None, 1.0, 0.0, Pint()))
+    monkeypatch.setattr(X._fw, "solve_inputs", lambda snap: dict(foffset=1.0, Ip=1.0, pax=1.0, jphi_x=[0, 1],
+                                                                    jphi_y=[1, 0], pprime_x=[0, 1], pprime_y=[1, 0]))
+    gs = SimpleNamespace(get_coil_currents=lambda: ({"F1A": 1.0}, None))
+    fm = SimpleNamespace(restore=lambda s: None, gs=gs, _coils=dict(regs=[], bounds={}), F0=1.0,
+                         settings=SimpleNamespace(vsc={}, lcfs_cut_cells="off", solver_maxits=None),
+                         _iso=dict(weight=1.0), expected_settings=dict(nl_tol=1e-6), cut_cells={})
+    return X, calls, (fm, object(), np.zeros((3, 2)))
+
+
+def test_capture_retries_the_rotated_ray_set_once(monkeypatch):
+    '''capture_export_state: all rays found -> one call, no retry entry (the path of before); a failed ray -> ONE
+    retry with the rotated set, whose points are taken, and the record names the failed ray and its angle; a failed
+    ray in the rotated set too -> refused as before.'''
+    X, calls, args = _capture_mocks(monkeypatch, [], [])
+    s = X.capture_export_state(*args)
+    assert calls == [False] and "retry" not in s["meta"]["separatrix"]
+    X, calls, args = _capture_mocks(monkeypatch, [90], [])
+    s = X.capture_export_state(*args)
+    assert calls == [False, True] and np.isfinite(s["separatrix"]).all()
+    r = s["meta"]["separatrix"]["retry"]
+    assert r["used_rotated_set"] and r["failed_rays_first_set"] == [dict(ray=90, angle_deg=253.125)]
+    assert r["rotation_deg"] == pytest.approx(180.0 / X.N_SEPARATRIX_POINTS, rel=1e-12)
+    X, calls, args = _capture_mocks(monkeypatch, [90], [17])
+    with pytest.raises(X.ExportSolveRefused, match="1 of 128 rays from the O-point found no separatrix crossing"):
+        X.capture_export_state(*args)
+    assert calls == [False, True]
 
 
 class _MockExportSolver:
