@@ -66,6 +66,11 @@ new meshes, see \ref doc_gs_main_mesh_ex.
 ### Deprecated workflows
  - \subpage doc_tMaker_ITER_ex4-legacy
 
+\section doc_gs_main_opts Model options
+Settings that change the model being solved (eg. free- or fixed-boundary, limiters, dipole and mirror configurations)
+are described in:
+ - \subpage doc_tokamaker_model_options
+
 \section doc_gs_main_conv Conventions
  - \subpage doc_tokamaker_current_conventions
 

@@ -51,22 +51,22 @@ IMPLICIT NONE
 !---------------------------------------------------------------------------------
 TYPE, BIND(C) :: tokamaker_settings_type
   LOGICAL(KIND=c_bool) :: pm = .FALSE. !< Print 'performance' information (eg. iteration count) during run?
-  LOGICAL(KIND=c_bool) :: free_boundary = .FALSE. !< Perform free-boundary calculation?
+  LOGICAL(KIND=c_bool) :: free_boundary = .FALSE. !< Perform free-boundary calculation? (see \ref doc_tokamaker_model_options_bc)
   LOGICAL(KIND=c_bool) :: limited_only = .FALSE. !< Do not search for X-points when determining LCFS?
-  LOGICAL(KIND=c_bool) :: dipole_mode = .FALSE. !< Use dipole mode (only toroidal current, no pressure gradient)
-  LOGICAL(KIND=c_bool) :: mirror_mode = .FALSE. !< Use mirror mode (symmetry about z=0 plane, only upper half of mesh used)
+  LOGICAL(KIND=c_bool) :: dipole_mode = .FALSE. !< Use dipole mode (see \ref doc_tokamaker_model_options_dipole)
+  LOGICAL(KIND=c_bool) :: mirror_mode = .FALSE. !< Use mirror mode (see \ref doc_tokamaker_model_options_mirror)
   INTEGER(KIND=c_int) :: maxits = 40 !< Maximum NL iteration count for G-S solver
-  INTEGER(KIND=c_int) :: mode = 1 !< Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$)
+  INTEGER(KIND=c_int) :: mode = 1 !< Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$; see \ref doc_tokamaker_model_options_source)
   INTEGER(KIND=c_int) :: trace_type = 3 !< Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta)
   INTEGER(KIND=c_int) :: lcfs_rule = 1 !< Rule for the plasma integrals at the LCFS (0 -> point test, 1 -> cut-cell quadrature)
   REAL(KIND=c_double) :: urf = 0.3d0 !< Under-relaxation factor for NL fixed-point iteration
   REAL(KIND=c_double) :: nl_tol = 1.d-6 !< Convergence tolerance for NL solver
-  REAL(KIND=c_double) :: rmin = 0.d0 !< Minimum magnetic axis major radius, used to catch 'lost' equilibria
-  REAL(KIND=c_double) :: lim_zmax = 1.d99 !< Maximum vertical range for limiter points, can be used to exclude complex diverter regions
+  REAL(KIND=c_double) :: rmin = 0.d0 !< Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
+  REAL(KIND=c_double) :: lim_zmax = 1.d99 !< Maximum vertical range for limiter points, can be used to exclude complex diverter regions (see \ref doc_tokamaker_model_options_lim)
   REAL(KIND=c_double) :: ffp_target_weight = -1.d0 !< Weight for global F*F' targets when treated as soft constraints (negative for hard constraints)
   REAL(KIND=c_double) :: pp_target_weight = -1.d0 !< Weight for global P' targets when treated as soft constraints (negative for hard constraints)
   REAL(KIND=c_double) :: opoint_target_weight = -1.d0 !< Weight for global O-point targets when treated as soft constraints (negative for hard constraints)
-  TYPE(c_ptr) :: limiter_file !< File containing additional limiter points not included in mesh (default: 'none')
+  TYPE(c_ptr) :: limiter_file !< File containing additional limiter points not included in mesh (default: 'none'; see \ref doc_tokamaker_model_options_lim)
 END TYPE tokamaker_settings_type
 !---------------------------------------------------------------------------------
 !> TokaMaker reconstruction settings structure for passing settings between Python to Fortran
@@ -252,6 +252,7 @@ FUNCTION tokamaker_require_mirror_lim(device,error_str) RESULT(success)
 TYPE(gs_factory), INTENT(in) :: device !< G-S device object
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 LOGICAL :: success
+CALL copy_string('',error_str)
 success=.TRUE.
 IF(device%mirror_mode.AND.(device%nlimiter_pts==0))THEN
   CALL copy_string('Mirror mode requires at least one limiter point, set with "set_limiter_points()" or the ' &
@@ -920,6 +921,10 @@ IF(.NOT.tokamaker_require_equil(tMaker_obj))THEN
   error_flag=-101
   RETURN
 END IF
+IF(tMaker_obj%device%mirror_mode.AND.(tMaker_obj%device%nlimiter_pts==0))THEN
+  error_flag=-103 ! Mirror mode requires at least one limiter point (see tokamaker_require_mirror_lim)
+  RETURN
+END IF
 error_flag=0
 vac_save=tMaker_obj%gs_equil%has_plasma
 IF(vacuum)tMaker_obj%gs_equil%has_plasma=.FALSE.
@@ -1046,6 +1051,7 @@ LOGICAL :: pm_save
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 #ifdef HAVE_ARPACK
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_equil_obj%device,error_str))RETURN
 IF(ANY(tMaker_equil_obj%device%Rcoils>0.d0))THEN
   CALL copy_string('Eigenvalue solve not supported with Vcoils',error_str)
   RETURN
@@ -1079,6 +1085,7 @@ TYPE(tokamaker_instance), POINTER :: tMaker_obj
 #ifdef HAVE_ARPACK
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 IF(ANY(tMaker_obj%device%Rcoils>0.d0))THEN
   CALL copy_string('Eigenvalue solve not supported with Vcoils',error_str)
   RETURN
@@ -1146,6 +1153,7 @@ REAL(8), ALLOCATABLE, DIMENSION(:) :: coil_currents,coil_voltages
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_td(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 ALLOCATE(coil_currents(tMaker_obj%device%ncoils),coil_voltages(tMaker_obj%device%ncoils))
 CALL c_f_pointer(curr_ptr, vals_tmp, [tMaker_obj%device%ncoils])
 coil_currents=vals_tmp*mu0
@@ -1216,18 +1224,22 @@ END SUBROUTINE tokamaker_get_limiter
 !> Set non-node limiter points, replacing any existing points (eg. from `limiter_file`)
 !!
 !! Requires a completed model setup (see @ref tokamaker_setup). All points must lie
-!! within the mesh; if any point does not, an error is returned and the existing
-!! points are left unchanged. Passing `npts=0` removes all non-node limiter points.
+!! in the plasma region (region 1) or on its boundary; if any point does not, an error
+!! is returned and the existing points are left unchanged. Passing `npts=0` removes all
+!! non-node limiter points.
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_set_limiter_pts(tMaker_ptr,npts,pts,error_str) BIND(C,NAME="tokamaker_set_limiter_pts")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
 INTEGER(c_int), VALUE, INTENT(in) :: npts !< Number of limiter points (0 to remove all points)
 REAL(c_double), INTENT(in) :: pts(2,MAX(npts,1)) !< Limiter point locations (R,Z) [2,npts]
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-INTEGER(i4) :: i,cell
-REAL(r8) :: f(3)
+INTEGER(i4) :: i,j,k,cell
+REAL(r8) :: f(3),pt(3)
 REAL(r8), PARAMETER :: tol=1.d-8 ! Same barycentric tolerance as limiter search in gs_update_bounds
+REAL(r8), PARAMETER :: bnd_tol=1.d-2 ! Barycentric tolerance for points on the plasma region boundary
+LOGICAL :: in_plasma
 CHARACTER(LEN=OFT_ERROR_SLEN) :: err_tmp
+CLASS(oft_bmesh), POINTER :: smesh
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.ASSOCIATED(tMaker_obj%device%fe_rep))THEN
@@ -1239,11 +1251,30 @@ IF(npts<0)THEN
   RETURN
 END IF
 !---Check all points before modifying existing limiter points
+smesh=>tMaker_obj%device%mesh
 DO i=1,npts
   cell=0
-  CALL bmesh_findcell(tMaker_obj%device%mesh,cell,pts(:,i),f)
+  CALL bmesh_findcell(smesh,cell,pts(:,i),f)
   IF((cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol))THEN
     WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',pts(1,i),',',pts(2,i),') is outside the mesh'
+    CALL copy_string(TRIM(err_tmp),error_str)
+    RETURN
+  END IF
+  !---Point must be in the plasma region, or on its boundary to within "bnd_tol" of a neighboring plasma cell
+  !---(eg. a point on a curved wall that is just outside the polygonal mesh boundary)
+  in_plasma=(smesh%reg(cell)==1)
+  IF(.NOT.in_plasma)THEN
+    pt=[pts(1,i),pts(2,i),0.d0]
+    DO j=1,3
+      DO k=smesh%kpc(smesh%lc(j,cell)),smesh%kpc(smesh%lc(j,cell)+1)-1
+        IF(smesh%reg(smesh%lpc(k))/=1)CYCLE
+        CALL smesh%phys2log(smesh%lpc(k),pt,f)
+        IF(MINVAL(f)>-bnd_tol)in_plasma=.TRUE.
+      END DO
+    END DO
+  END IF
+  IF(.NOT.in_plasma)THEN
+    WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',pts(1,i),',',pts(2,i),') is not in the plasma region'
     CALL copy_string(TRIM(err_tmp),error_str)
     RETURN
   END IF

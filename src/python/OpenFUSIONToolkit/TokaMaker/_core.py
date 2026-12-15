@@ -217,33 +217,33 @@ class tokamaker_settings:
     def __init__(self):
         ## Print 'performance' information (eg. iteration count) during run?
         self.pm = True
-        ## Perform free-boundary calculation?
+        ## Perform free-boundary calculation? (see \ref doc_tokamaker_model_options_bc)
         self.free_boundary = True
         ## Do not search for X-points when determining LCFS?
         self.limited_only = False
-        ## Use dipole mode (only toroidal current, no pressure gradient)
+        ## Use dipole mode (see \ref doc_tokamaker_model_options_dipole)
         self.dipole_mode = False
-        ## Use mirror mode (symmetry about z=0 plane, only upper half of mesh used). Mesh-based limiters are
-        ## disabled in this mode, so limiter points must be set with
-        ## \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()" (or `limiter_file`)
+        ## Use mirror mode, which requires limiter points (see \ref doc_tokamaker_model_options_mirror)
         self.mirror_mode = False
         ## Maximum NL iteration count for G-S solver
         self.maxits = 40
-        ## Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$)
+        ## Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$;
+        ## see \ref doc_tokamaker_model_options_source)
         self.mode = 1
         ## Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta with steps limited at cell boundaries)
         self.trace_type = 3
         ## Rule for the plasma source and the plasma integrals in cells crossed by the LCFS (1 -> cut-cell quadrature:
         ## integrate over the part of each cell inside the LCFS, continuous in \f$ \psi \f$; 0 -> test each
-        ## quadrature point, the rule before cut cells)
+        ## quadrature point, the rule before cut cells; see \ref doc_gs_main_lcfs)
         self.lcfs_rule = 1
         ## Under-relaxation factor for NL fixed-point iteration
         self.urf = 0.2
         ## Convergence tolerance for NL solver
         self.nl_tol = 1.E-6
-        ## Minimum magnetic axis major radius, used to catch 'lost' equilibria
+        ## Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
         self.rmin = 0.0
         ## Maximum vertical range for limiter points, can be used to exclude complex diverter regions
+        ## (see \ref doc_tokamaker_model_options_lim)
         self.lim_zmax = 1.E99
         ## Weight for global F*F' targets when treated as soft constraints (negative for hard constraints)
         self.ffp_target_weight = -1.0
@@ -253,6 +253,7 @@ class tokamaker_settings:
         self.opoint_target_weight = -1.0
         ## File containing additional limiter points not included in mesh (default: 'none'). These points
         ## can be replaced after setup using \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()"
+        ## (see \ref doc_tokamaker_model_options_lim)
         self.limiter_file = None
         # Must be added last
         self._initialized = True
@@ -1861,7 +1862,8 @@ class TokaMaker():
         The plasma boundary is set by the limiting point (largest \f$ \psi \f$) found over these points and
         the mesh-based limiters (eg. the boundary of the plasma region), unless the plasma is diverted.
         In mirror mode (`settings.mirror_mode = True`) mesh-based limiters are disabled, so at least one
-        point must be set before initializing, solving for, or loading an equilibrium.
+        point must be set before initializing, solving for, or loading an equilibrium
+        (see \ref doc_tokamaker_model_options_mirror).
 
         Each call replaces any points set previously, including those loaded from `settings.limiter_file`.
         Points can be changed between solves.
@@ -1870,7 +1872,7 @@ class TokaMaker():
         and again after any \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.reset "reset()".
 
         @param lim_pts Limiter point locations as (R,Z) pairs [n,2] (a single point may be given as [2]),
-        each must lie within the mesh; pass `None` or an empty array to remove all points
+        each must lie in the plasma region or on its boundary; pass `None` or an empty array to remove all points
         '''
         if self.np == -1:
             raise ValueError('Model not setup, "set_limiter_points" must be called after "setup_model"')
