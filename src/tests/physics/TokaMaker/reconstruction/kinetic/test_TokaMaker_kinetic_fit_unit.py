@@ -832,6 +832,32 @@ def _install_sig(monkeypatch, fm):
     return calls
 
 
+def _steps_diff(a, b, path="", exact=False):
+    """The entries in which two records differ, each with its place and both values (empty: the same fit).  Statuses,
+    flags, counts, strings and structure are compared exactly; a float is equal to 1e-9 relative (two identical calls
+    of a linear-algebra library can differ in the last digit, by where the arrays lie in memory), or exactly with
+    ``exact``."""
+    if hasattr(a, "tolist") and hasattr(b, "tolist"):
+        a, b = a.tolist(), b.tolist()
+    if isinstance(a, dict) and isinstance(b, dict):
+        if a.keys() != b.keys():
+            return ["%s: keys %r != %r" % (path, sorted(a, key=str), sorted(b, key=str))]
+        return [d for k in a for d in _steps_diff(a[k], b[k], "%s[%r]" % (path, k), exact)]
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            return ["%s: length %d != %d" % (path, len(a), len(b))]
+        return [d for i, (x, y) in enumerate(zip(a, b)) for d in _steps_diff(x, y, "%s[%d]" % (path, i), exact)]
+    if isinstance(a, float) and isinstance(b, float):
+        same = repr(float(a)) == repr(float(b)) or (not exact and math.isclose(a, b, rel_tol=1e-9, abs_tol=0.0))
+        return [] if same else ["%s: %r != %r" % (path, a, b)]
+    same = type(a) is type(b) and repr(a) == repr(b)
+    return [] if same else ["%s: %s %r != %s %r" % (path, type(a).__name__, a, type(b).__name__, b)]
+
+
+def _same_steps(a, b):
+    return not _steps_diff(a, b)
+
+
 def _sig_fit(fm, **kw):
     kin, src = _kin()
     cfg = CM.CurrentModelSettings(r0=1.0)
@@ -868,7 +894,9 @@ def test_significance_rule_keeps_only_moves_above_noise_and_their_freedom(monkey
     fmd = FakeFMSig(scale)                                   # the default is the significance rule: the same fit
     _install_sig(monkeypatch, fmd)
     dflt = _sig_fit(fmd, anchor_follow_max_steps=4)
-    assert repr(dflt.record["anchor_follow"]["steps"]) == repr(st) and repr(dflt.chi2) == repr(out.chi2)
+    dst = dflt.record["anchor_follow"]["steps"]
+    assert _same_steps(dst, st), _steps_diff(dst, st)
+    assert repr(dflt.chi2) == repr(out.chi2), _steps_diff(dflt.chi2, out.chi2, "chi2", exact=True)
     assert rec["final_jacobian_deferred"]["on"] is True
     assert all(np.isfinite(x["noise_threshold"]) and np.isfinite(x["threshold"]) for x in st[1:])
     assert rec["significance"]["t_iso"] == 4.0 and "Q(1 - alpha; k)" in rec["rule"]
@@ -925,8 +953,11 @@ def test_move_diagnostics_are_recorded_per_fit_and_steer_nothing(monkeypatch):
     _install_sig(monkeypatch, fm2)
     monkeypatch.setattr(FIT, "_fit_summary", lambda fm_, fr_: {})
     off = _sig_fit(fm2, anchor_follow_max_steps=4)
-    assert repr(off.record["anchor_follow"]["steps"]) == repr(st)
-    assert repr(off.theta) == repr(out.theta) and repr(off.chi2) == repr(out.chi2) and fm2.target == fm.target
+    ost = off.record["anchor_follow"]["steps"]
+    assert _same_steps(ost, st), _steps_diff(ost, st)
+    assert repr(off.theta) == repr(out.theta), _steps_diff(off.theta, out.theta, "theta", exact=True)
+    assert repr(off.chi2) == repr(out.chi2), _steps_diff(off.chi2, out.chi2, "chi2", exact=True)
+    assert fm2.target == fm.target
 
 
 def test_significance_rule_keeps_nothing_without_the_hat_matrix_trace(monkeypatch):
