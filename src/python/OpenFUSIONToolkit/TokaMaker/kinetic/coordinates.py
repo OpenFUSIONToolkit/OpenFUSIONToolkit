@@ -58,14 +58,19 @@ Source points.  The kinetic inputs may carry the producer's own points (``source
 :class:`.kinetics.KineticInputs`: the points of the file the profiles were given on).  Given their psi_N
 in ``[psi_n_min, c]`` (``source_psin``), :func:`solver_knots` merges them into the knots as fixed psi_N
 points, the way the edge knot and the layer knots are merged (:func:`merge_points`): every source point
-is a knot, a knot of the core rule closer than ``min_gap`` to a source point is the one removed, and two
+is a knot (one closer than ``min_gap`` to the last knot 1 without being 1 excepted: "Ends" below; one that close
+to 0 is refused, below), a knot of the core rule closer than ``min_gap`` to a source point is the one removed, and two
 source points closer than ``min_gap`` to each other are both kept.  Without source points the knots are
 those of the rule alone, as before.  The knots start at exactly 0, so a source point closer than ``min_gap``
 to 0 without being 0 is refused (a knot pair that close would carry equal inputs and zero the PCHIP
 slope at the axis); with the default window ``psi_n_min`` = 0.9 none can be.
 
-:func:`merge_points` itself protects no point by default: an end of the base grid closer than ``min_gap``
-to a merged point yields to it like any other base point, so that point becomes the grid's end.
+Ends.  :func:`merge_points` keeps both ends of the base grid exactly where they are (0 and 1 for a full grid), so
+a merged grid covers the same range as its base.  A point closer than ``min_gap`` to an end without being equal to
+it is therefore not inserted: the end stands for it (the pair would hold two inputs at one place).  It is a knot
+position, not a measurement: a caller that resamples a file's values onto the grid still has that point's value
+in its interpolant.  The record lists such points (``points_at_ends``).  Other base points closer than ``min_gap``
+to a merged point yield to it as before.
 
 Held merge decision.  The rule's points move with each pass's equilibrium (``rho_tor_uniform``) and the source points
 on psi_N do not, so a rule point lying about ``min_gap`` from a source point can be removed on one pass and kept on the
@@ -304,15 +309,17 @@ def _distance_to_points(base, pts):
 def merge_points(base, points, min_gap, protect=None, remove=None):
     """The grid ``base`` merged with the points ``points`` (module docstring, "Source points").
 
-    Every point of ``points`` is in the result exactly; a point of ``base`` closer than ``min_gap`` to one of them
-    is removed, unless ``protect`` (a boolean mask on ``base``; default: none) keeps it.  The ends of ``base`` are
-    no exception: an end that close to a point yields to it, and that point is then the end of the grid (a grid
-    starting [0, 3.6e-24, ...] would hold two inputs at one place).  Points closer than ``min_gap`` to each other
-    are all kept; the result increases strictly.  ``remove`` (a boolean mask on ``base``; default None: the rule)
-    gives the points of ``base`` to remove instead of the rule, a decision held by :class:`MergeHold`; protected
-    points are never removed.  Returns ``(grid, record)``, the record with the counts:
-    ``n_points`` (distinct points merged), ``n_base``, ``n_base_removed``, ``n``, ``min_gap``, ``min_spacing`` and
-    ``ends_yielded`` ([first, last]: whether that end of ``base`` was removed)."""
+    Every point of ``points`` is in the result exactly, except a point closer than ``min_gap`` to an end of
+    ``base`` without being equal to it; a point of ``base`` closer than ``min_gap`` to one of them is removed,
+    unless ``protect`` (a boolean mask on ``base``; default: none) keeps it.  The ends of ``base`` are always
+    kept (module docstring, "Ends"): the result starts and ends where ``base`` does, and a point that close to an
+    end is not inserted (a grid starting [0, 3.6e-24, ...] would hold two inputs at one place), so the end stands
+    for it.  Points closer than ``min_gap`` to each other are all kept; the result increases strictly.  ``remove``
+    (a boolean mask on ``base``; default None: the rule) gives the points of ``base`` to remove instead of the
+    rule, a decision held by :class:`MergeHold`; protected points and the ends are never removed.  Returns
+    ``(grid, record)``, the record with the counts: ``n_points`` (distinct points given), ``n_base``,
+    ``n_base_removed``, ``n``, ``min_gap``, ``min_spacing``, ``n_points_at_ends`` and ``points_at_ends`` (the
+    points not inserted because they lie closer than ``min_gap`` to an end without being equal to it)."""
     base = np.asarray(base, dtype=float)
     pts = np.unique(np.asarray(points, dtype=float))
     if base.ndim != 1 or base.size < 2 or np.any(np.diff(base) <= 0) or not np.all(np.isfinite(base)):
@@ -327,6 +334,10 @@ def merge_points(base, points, min_gap, protect=None, remove=None):
     protect = np.asarray(protect, dtype=bool)
     if protect.shape != base.shape:
         raise ValueError("merge_points: protect must be a mask on the base grid")
+    protect = _with_ends(protect)
+    at_end = _at_ends(base, pts, gap)
+    pts_at_ends = pts[at_end]
+    pts = pts[~at_end]
     if remove is not None:
         remove = np.asarray(remove, dtype=bool)
         if remove.shape != base.shape:
@@ -339,10 +350,25 @@ def merge_points(base, points, min_gap, protect=None, remove=None):
     grid = np.unique(np.concatenate((base[~remove], pts)))
     if not np.all(np.isin(pts, grid)) or np.any(np.diff(grid) <= 0):
         raise RuntimeError("merge_points produced an invalid grid")
-    rec = dict(n_points=int(pts.size), n_base=int(base.size), n_base_removed=int(np.count_nonzero(remove)),
-               n=int(grid.size), min_gap=gap, min_spacing=float(np.min(np.diff(grid))),
-               ends_yielded=[bool(remove[0]), bool(remove[-1])])
+    rec = dict(n_points=int(pts.size + pts_at_ends.size), n_base=int(base.size),
+               n_base_removed=int(np.count_nonzero(remove)), n=int(grid.size), min_gap=gap,
+               min_spacing=float(np.min(np.diff(grid))), n_points_at_ends=int(pts_at_ends.size),
+               points_at_ends=[float(v) for v in pts_at_ends])
     return grid, rec
+
+
+def _with_ends(protect):
+    """The mask ``protect`` with both ends of its grid set (the ends are never removed; module docstring, "Ends")."""
+    out = np.array(protect, dtype=bool)
+    out[0] = out[-1] = True
+    return out
+
+
+def _at_ends(base, pts, gap):
+    """Which of the sorted points ``pts`` lie closer than ``gap`` to an end of ``base`` without being equal to it
+    (not inserted by :func:`merge_points`; module docstring, "Ends")."""
+    lo, hi = base[0], base[-1]
+    return (((np.abs(pts - lo) < gap) & (pts != lo)) | ((np.abs(pts - hi) < gap) & (pts != hi)))
 
 
 HOLD_RULE = ("the first merge of a grid in a consistent solve decides which rule points are removed (a rule point "
@@ -384,8 +410,8 @@ class MergeHold:
         if rule_index.shape != base.shape:
             raise ValueError("MergeHold.merge: rule_index must be given for every base point")
         pts = np.unique(np.asarray(points, dtype=float))
-        prot = np.zeros(base.size, dtype=bool) if protect is None else np.asarray(protect, dtype=bool)
-        dist = _distance_to_points(base, pts)
+        prot = _with_ends(np.zeros(base.size, dtype=bool) if protect is None else np.asarray(protect, dtype=bool))
+        dist = _distance_to_points(base, pts[~_at_ends(base, pts, float(min_gap))])
         plain = (dist < float(min_gap)) & ~prot
         is_rule = rule_index >= 0
         guard = np.zeros(base.size, dtype=bool)
@@ -509,7 +535,7 @@ def _knots_with_source_points(rho_map, s, c, source_psin, hold=None):
                source_points=dict(n_merged=int(sp.size), n_rule_points_removed=mrec["n_base_removed"],
                                   n_rule_points=int(inner.size), on_knots=int(np.count_nonzero(on)),
                                   psi_n_range=None if not sp.size else [float(sp[0]), float(sp[-1])],
-                                  min_gap=float(s.min_gap),
+                                  min_gap=float(s.min_gap), n_points_at_ends=mrec["n_points_at_ends"],
                                   max_spacing_psin_0p95_to_c=(float(np.max(np.diff(x[edge]))) if
                                                               np.count_nonzero(edge) > 1 else None),
                                   rule="every source point is a knot; a rule point closer than min_gap to one is "

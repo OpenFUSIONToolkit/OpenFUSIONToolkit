@@ -7,9 +7,10 @@
 merged into the physics grid and the solver knots (no solver; synthetic inputs and stub geometry).
 
 Checked: the merge rule (every source point kept exactly, the uniform neighbor removed, two close source points both
-kept, an end of the base grid yields to a point closer than min_gap: a file starting at 3.6e-24 or ending
-1e-13 below 1 is the grid's end and the PCHIP slope there is not zeroed, a file starting at exactly 0 gives the same
-grid as before); the knots with source points (each one a knot, the rule's points near them removed, the edge
+kept; the ends of the base grid always stay: a point closer than min_gap to an end without being equal to it is not
+inserted and is recorded, so a file starting at 3.6e-24 or ending 7.7e-7 below 1 gives a grid on exactly [0, 1] that
+the kinetic inputs accept and whose PCHIP slope there is not zeroed, a point exactly at an end or just outside
+min_gap of it is merged as any other, a file starting at exactly 0 gives the same grid as before); the knots with source points (each one a knot, the rule's points near them removed, the edge
 and layer knots unchanged) and without them (the earlier knots, bit for bit); the physics grid with source points on
 psi_N and on rho_tor,norm and without them; the assembly's knots; the inputs' own checks.
 """
@@ -48,20 +49,57 @@ def test_merge_keeps_every_point_and_removes_the_uniform_neighbor():
     assert 0.4 in g2 and r2["n_base_removed"] == 0
 
 
-def test_merge_keeps_two_close_points_and_the_ends_yield():
+def test_merge_keeps_two_close_points_and_the_ends_stay():
     base = np.linspace(0.0, 1.0, 11)
     pts = np.array([0.5, 0.5 + 0.1 * GAP, 1.0 - 0.5 * GAP, 0.2 * GAP])
     grid, rec = CO.merge_points(base, pts, GAP)
-    assert np.all(np.isin(pts, grid)) and np.all(np.diff(grid) > 0)
-    assert grid[0] == 0.2 * GAP and grid[-1] == 1.0 - 0.5 * GAP          # the ends yield to the points
-    assert rec["ends_yielded"] == [True, True]
-    assert rec["min_spacing"] < GAP and rec["n_base_removed"] == 3        # 0.5 (equal to a point) and both ends
+    assert np.all(np.isin(pts[:2], grid)) and np.all(np.diff(grid) > 0)
+    assert grid[0] == 0.0 and grid[-1] == 1.0                              # the ends stay
+    assert not np.isin(pts[2:], grid).any()                                # the points beside them are not inserted
+    assert rec["n_points_at_ends"] == 2 and rec["points_at_ends"] == [0.2 * GAP, 1.0 - 0.5 * GAP]
+    assert rec["min_spacing"] < GAP and rec["n_base_removed"] == 1        # 0.5 (equal to a point) only
+    assert rec["n_points"] == 4 and "ends_yielded" not in rec
     kept, rk = CO.merge_points(base, pts, GAP, protect=np.isin(base, [0.0, 1.0]))   # a caller's own protection
-    assert kept[0] == 0.0 and kept[-1] == 1.0 and rk["ends_yielded"] == [False, False]
+    assert np.array_equal(kept, grid) and rk == rec
     with pytest.raises(ValueError, match="min_gap"):
         CO.merge_points(base, pts, 0.0)
     g0, r0 = CO.merge_points(base, [], GAP)
-    assert np.array_equal(g0, base) and r0["n_base_removed"] == 0
+    assert np.array_equal(g0, base) and r0["n_base_removed"] == 0 and r0["n_points_at_ends"] == 0
+
+
+@pytest.mark.parametrize("end", ["lower", "upper"])
+@pytest.mark.parametrize("case", ["within", "at", "outside"])
+def test_merge_end_rule(end, case):
+    """A point within min_gap of an end (not equal to it) is not inserted and the end stays; a point exactly at
+    the end is the end; a point just outside min_gap of the end is merged as any other point (the end stays too)."""
+    base = np.linspace(0.0, 1.0, 201)
+    d = dict(within=0.77 * GAP, at=0.0, outside=1.5 * GAP)[case]
+    p = d if end == "lower" else 1.0 - d
+    grid, rec = CO.merge_points(base, [p, 0.5 + 0.3 * GAP], GAP)
+    assert grid[0] == 0.0 and grid[-1] == 1.0 and np.all(np.diff(grid) > 0)
+    assert 0.5 not in grid and (0.5 + 0.3 * GAP) in grid and rec["n_points"] == 2
+    if case == "within":
+        assert p not in grid and rec["n_points_at_ends"] == 1 and rec["points_at_ends"] == [p]
+        assert rec["n_base_removed"] == 1 and grid.size == 201
+    elif case == "at":
+        assert p in grid and rec["n_points_at_ends"] == 0 and rec["n_base_removed"] == 1 and grid.size == 201
+    else:
+        assert p in grid and rec["n_points_at_ends"] == 0 and rec["n_base_removed"] == 1 and grid.size == 202
+    # the same under a held decision (MergeHold): the ends are never removed, the decision is the rule's
+    h = CO.MergeHold()
+    for _ in range(2):
+        hg, hr, hh, _ = h.merge("g", base, np.arange(base.size), [p, 0.5 + 0.3 * GAP], GAP)
+        np.testing.assert_array_equal(hg, grid)
+        assert hr == rec and hh["n_rule_points_removed"] == 1 and hh["n_differ"] == 0
+
+
+def test_merge_hold_never_removes_an_end():
+    """A held decision that names an end of the base grid (a remove mask from outside) leaves the end in place."""
+    base = np.linspace(0.0, 1.0, 11)
+    remove = np.zeros(base.size, dtype=bool)
+    remove[[0, 5, -1]] = True
+    grid, rec = CO.merge_points(base, [0.5], GAP, remove=remove)
+    assert grid[0] == 0.0 and grid[-1] == 1.0 and rec["n_base_removed"] == 1
 
 
 def _resampled(grid, fx, f):
@@ -71,26 +109,27 @@ def _resampled(grid, fx, f):
 
 
 @pytest.mark.parametrize("end", ["first", "last"])
-def test_end_yields_to_a_file_point_next_to_it(end):
-    """A file whose first point is 3.6e-24 (last point 1 - 1e-13): the grid starts (ends) at that file point, not at
-    the uniform 0 (1) beside it, and the PCHIP slope of a smooth profile there is the profile's own, not 0."""
+def test_end_stays_beside_a_file_point_next_to_it(end):
+    """A file whose first point is 3.6e-24 (last point 1 - 7.7e-7): the grid starts (ends) at the uniform 0 (1), the
+    file point beside it is not a grid point, the kinetic inputs accept the grid (it covers [0, 1]) and the PCHIP
+    slope of a smooth profile there is the profile's own, not 0."""
     f = lambda x: 2.0 - x - 0.5 * x ** 2                                   # slope -1 at 0, -2 at 1
     fx = np.linspace(0.0, 1.0, 37)
     if end == "first":
         fx[0] = 3.6e-24
     else:
-        fx[-1] = 1.0 - 1e-13
+        fx[-1] = 1.0 - 7.7e-7
     base = np.linspace(0.0, 1.0, 201)
     grid, rec = CO.merge_points(base, fx, GAP)
     i, want = (0, -1.0) if end == "first" else (-1, -2.0)
-    assert grid[i] == fx[i] and np.all(np.isin(fx, grid))
-    assert rec["ends_yielded"] == [True, True]                    # one end met by a file point at it, one beside it
-    assert rec["n_base_removed"] == 5 and grid.size == 201 - 5 + 37   # 0, 0.25, 0.5, 0.75, 1 (file points there)
+    assert grid[i] == base[i] and fx[i] not in grid
+    assert np.all(np.isin(np.delete(fx, i), grid))
+    assert rec["n_points_at_ends"] == 1 and rec["points_at_ends"] == [fx[i]]
+    # removed: 0.25, 0.5, 0.75 (file points there); the file's other end is the grid's other end
+    assert rec["n_base_removed"] == 3 and grid.size == 201 - 3 + 36 - 1
     slope = PchipInterpolator(grid, _resampled(grid, fx, f)).derivative()(grid[i])
     assert abs(slope - want) < 0.01 * abs(want)
-    old, _ = CO.merge_points(base, fx, GAP, protect=np.isin(base, [0.0, 1.0]))      # the earlier rule: ends kept
-    assert PchipInterpolator(old, _resampled(old, fx, f)).derivative()(old[i]) == 0.0   # the defect it had
-    # the kinetic inputs on that grid: accepted, and psi_N = 0 / 1 read at the grid's end
+    # the kinetic inputs on that grid: accepted (it covers [0, 1]), and psi_N = 0 / 1 read at the grid's end
     ne = 5e19 * _resampled(grid, fx, f)
     te = 3e3 * (1.05 - grid ** 2) + 50
     k = KI.assemble_kinetic_inputs(grid, ne, te, te, zeff_candidates={"vb": ("zeff", np.full(grid.size, 1.8))},
@@ -98,17 +137,18 @@ def test_end_yields_to_a_file_point_next_to_it(end):
                                    ti_coverage=TI_COV, source_points=fx)
     at = k.profiles_at(psi_n=np.array([0.0, 1.0]))["ne"]
     assert at[0] == ne[0] and abs(at[1] / ne[-1] - 1.0) < 1e-14     # the last node through PCHIP's last interval
+    assert k.record["source_points"]["n"] == 37 and k.record["source_points"]["on_x"] == 36
 
 
 def test_file_starting_at_zero_gives_the_same_grid():
     """A file starting at exactly 0 and ending at exactly 1: the grid is the one of the earlier rule (ends kept),
-    bit for bit; only the record says the ends were met by file points."""
+    bit for bit; the points at the ends are the ends."""
     fx = np.concatenate(([0.0], np.sort(np.random.default_rng(3).uniform(0.0, 1.0, 40)), [1.0]))
     base = np.linspace(0.0, 1.0, 201)
     grid, rec = CO.merge_points(base, fx, GAP)
     old, rold = CO.merge_points(base, fx, GAP, protect=np.isin(base, [0.0, 1.0]))
     assert np.array_equal(grid, old) and grid[0] == 0.0 and grid[-1] == 1.0
-    assert rec["ends_yielded"] == [True, True] and rec["n_base_removed"] == rold["n_base_removed"] + 2
+    assert rec == rold and rec["n_points_at_ends"] == 0
 
 
 # ------------------------------------------------------------------------------------------------ solver knots
@@ -233,6 +273,17 @@ def test_physics_grid_places_rho_source_points_through_the_map(monkeypatch):
     lag2 = CM.evaluate_geometry(gs, _kin("rho_tor_norm", sp), CM.CurrentModelSettings(r0=1.0,
                                                                                        source_points_psin_min=0.0))
     assert np.isin(0.2 ** 2, lag2["phys"]["psi_n"]) and lag2["physics_grid"]["n_in_window"] == 4
+
+
+def test_physics_grid_keeps_its_end_beside_a_source_point(monkeypatch):
+    """With the window opened to 0, a source point 3.6e-24 from the physics grid's first point is not inserted
+    (recorded), and the grid is built (no "lost a source point")."""
+    gs = _patch_geometry(monkeypatch)
+    sp = np.array([3.6e-24, 0.95])
+    lag = CM.evaluate_geometry(gs, _kin(source_points=sp, add=False), CM.CurrentModelSettings(r0=1.0,
+                                                                                 source_points_psin_min=0.0))
+    assert 0.95 in lag["phys"]["psi_n"] and 3.6e-24 not in lag["phys"]["psi_n"]
+    assert lag["physics_grid"]["n_points_at_ends"] == 1 and lag["physics_grid"]["n_merged"] == 2
 
 
 def test_source_point_inputs_are_checked():

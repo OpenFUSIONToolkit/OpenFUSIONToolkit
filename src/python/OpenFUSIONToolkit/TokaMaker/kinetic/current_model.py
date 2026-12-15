@@ -74,9 +74,11 @@ coordinate; a profile file's points) have those with psi_N in ``[source_points_p
 0.995 by default; points given on rho_tor,norm are placed through the current pass's map) merged
 into the physics grid and into the solver knots as fixed points (:func:`.coordinates.merge_points`):
 every such point is on both, a rule point closer than ``knot_settings.min_gap`` to one is the one
-removed (an end of the physics grid's rule points included; the knots keep 0 exactly and refuse a source
-point closer than ``min_gap`` to it), and close source points are all kept.  The counts are recorded (assembly ``knots
-["source_points"]`` and ``physics_grid``).  Inputs without source points: the grids of the rules alone.
+removed, and close source points are all kept.  The ends of both grids stay where their rules put them (0 and 1;
+:mod:`.coordinates`, "Ends"): a source point closer than ``min_gap`` to an end without being equal to it is not
+inserted (recorded; the end stands for it), except that the knots refuse one that close to 0.  The counts are
+recorded (assembly ``knots["source_points"]`` and ``physics_grid``).  Inputs without source points: the grids of
+the rules alone.
 
 Pass-consistency loop (:func:`consistent_solve`): evaluate (1)-(4) on the current equilibrium,
 solve (:class:`.forward.ForwardModel`), repeat, until
@@ -651,8 +653,8 @@ def evaluate_geometry(gs, kin, cfg, hold=None):
         ge = ge[np.concatenate(([True], np.diff(ge) > NEAR_DUPLICATE_GAP))]
     else:
         # the rule's points (uniform in rho) and the layer samples, then the source points merged (module docstring,
-        # "Source points"): the rho-uniform points are the ones removed (its ends too: an end that close to a source
-        # point yields to it), the layer samples stay
+        # "Source points"): the rho-uniform points are the ones removed, the layer samples and the grid's ends stay (a
+        # source point closer than min_gap to an end is not inserted: coordinates, "Ends")
         uni = rmap.psin_of_rho(np.linspace(0.0, 1.0, int(cfg.n_model_rho)))
         base = np.unique(np.concatenate((uni, layer.psi_n)))
         protect = ~np.isin(base, uni)
@@ -668,11 +670,12 @@ def evaluate_geometry(gs, kin, cfg, hold=None):
         ge = np.unique(ge)
         # drop near-duplicates created by the clipping (gap < 1e-9 in psi_N); a source point is never dropped
         ge = ge[np.concatenate(([True], np.diff(ge) > NEAR_DUPLICATE_GAP)) | np.isin(ge, sp)]
-        if not np.all(np.isin(sp, ge)):
+        if not np.all(np.isin(sp[~np.isin(sp, mrec["points_at_ends"])], ge)):
             raise ModelFailure("the physics grid lost a source point")
         edge = (ge >= 0.95) & (ge <= c)
         grec.update(n=int(ge.size), n_merged=mrec["n_points"], n_rule_points=int(uni.size),
                     n_rule_points_removed=mrec["n_base_removed"], min_gap=mrec["min_gap"],
+                    n_points_at_ends=mrec["n_points_at_ends"],
                     max_spacing_psin_0p95_to_c=(float(np.max(np.diff(ge[edge]))) if np.count_nonzero(edge) > 1
                                                 else None))
         if hrec is not None:
