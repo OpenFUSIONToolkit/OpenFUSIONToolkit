@@ -4,3 +4,4 @@
 configure_file( conftest.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 add_subdirectory( constraints )
 add_subdirectory( bootstrap )
+add_subdirectory( kinetic )
