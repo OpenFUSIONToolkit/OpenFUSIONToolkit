@@ -263,6 +263,42 @@ def test_parameter_expansion_and_unknown():
     assert p["s_bs"] == 1.0 and p["a_corr"] == (0.0, 0.01, 0.0)
 
 
+def test_one_correction_amplitude_held_while_the_others_are_free(monkeypatch):
+    """``free`` may name single amplitudes: ``a_corr_0`` not named is held at its starting value (``params0``) in every
+    solve and in the result, gets no prior row and no column; the default expansion is unchanged; a twice-named or
+    unknown amplitude is refused."""
+    assert FIT._expand(("a_corr_1", "a_corr_2", "s_press")) == ["a_corr_1", "a_corr_2", "s_press"]
+    assert FIT._expand(FIT.FitSettings().free) == ["a_corr_0", "a_corr_1", "a_corr_2", "s_press"]
+    for bad in (("a_corr", "a_corr_0"), ("a_corr_1", "a_corr_1")):
+        with pytest.raises(ValueError, match="named twice"):
+            FIT._expand(bad)
+    with pytest.raises(ValueError, match="unknown parameter"):
+        FIT._expand(("a_corr_3",))
+    fm = FakeFM()
+    _install(monkeypatch, fm)
+    seen = []
+    inner = FIT._consistent
+
+    def consistent(fm_, kin, src, params, cfg, start, label, initial_profiles=None):
+        seen.append(tuple(params["a_corr"]))
+        return inner(fm_, kin, src, params, cfg, start, label, initial_profiles)
+
+    monkeypatch.setattr(FIT, "_consistent", consistent)
+    kin, src = _kin()
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    held = 0.03
+    out = FIT.reconstruct(fm, kin, src, cfg, _fs(free=("s_bs", "a_corr_1", "a_corr_2")),
+                          params0=dict(s_bs=0.5, a_corr=(held, 0.0, 0.0)))
+    assert out.status == "converged", out.status
+    assert list(out.free) == ["s_bs", "a_corr_1", "a_corr_2"] and len(out.theta) == 3
+    assert out.params["a_corr"][0] == held
+    assert seen and all(a[0] == held for a in seen)
+    assert "a_corr_0" not in out.record["specs"]
+    # the model does not depend on the amplitudes, so s_bs reaches the same MAP point as with all three free
+    th, _ = _expected(FIT.PARAMETERS["s_bs"]["prior"][1])
+    assert abs(out.theta[0] - th[0]) < 1e-6
+
+
 def test_default_step_cap_of_the_correction_amplitudes():
     """The default trust cap of one LM step in each correction amplitude is 0.04 of Ip; the other caps are as before,
     and a step larger than the cap is shrunk as a whole to it."""

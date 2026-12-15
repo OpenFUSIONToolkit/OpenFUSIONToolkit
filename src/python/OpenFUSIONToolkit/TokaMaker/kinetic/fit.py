@@ -54,6 +54,9 @@ name               meaning                                     default prior / b
 
 The current corrections are three zero-net-current dipoles (:func:`.current_model.correction_shapes`); each
 amplitude ``a_corr_k`` is the fraction of Ip that dipole moves inward between its two lobes, and its prior
+N(0, 0.02 Ip) is a prior on that moved current, the same width for all three dipoles.  ``free`` may name one
+amplitude (``a_corr_<k>``) instead of the family; an amplitude not named is held at its starting value (a
+diagnostic option; the default frees all three).
 
 
 The plasma current is fitted, not pinned (``FitSettings.ip_target = "fitted"``, default): whenever the
@@ -407,12 +410,19 @@ class FitSettings:
 def _expand(free, cfg):
     """Free parameter names expanded (``a_corr`` -> one entry per correction center)."""
 def _expand(free):
+    """Free parameter names expanded (``a_corr`` -> one entry per correction dipole).  A single amplitude may be named
+    (``a_corr_<k>``): the amplitudes not named are then held at their starting values (``params0``, else 0)."""
+    single = [f"a_corr_{k}" for k in range(_cm.N_CORRECTIONS)]
     out = []
     for name in free:
         if name == "a_corr":
+            out += single
+        elif name in PARAMETERS or name in single:
             out.append(name)
         else:
-            raise ValueError(f"unknown parameter {name!r}; known: {sorted(PARAMETERS)}")
+            raise ValueError(f"unknown parameter {name!r}; known: {sorted(PARAMETERS)} and {single}")
+    if len(set(out)) != len(out):
+        raise ValueError(f"a parameter is named twice in free {tuple(free)!r} ('a_corr' names every amplitude)")
     return out
 
 
