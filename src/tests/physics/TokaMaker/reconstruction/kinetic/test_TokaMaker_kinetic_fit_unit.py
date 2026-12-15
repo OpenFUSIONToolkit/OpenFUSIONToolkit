@@ -256,10 +256,9 @@ def test_stopping_summary_records_which_test_fired(monkeypatch):
 
 
 def test_parameter_expansion_and_unknown():
-    cfg = CM.CurrentModelSettings(r0=1.0)
-    assert FIT._expand(("s_bs", "a_corr"), cfg) == ["s_bs", "a_corr_0", "a_corr_1", "a_corr_2"]
+    assert FIT._expand(("s_bs", "a_corr")) == ["s_bs", "a_corr_0", "a_corr_1", "a_corr_2"]
     with pytest.raises(ValueError):
-        FIT._expand(("nope",), cfg)
+        FIT._expand(("nope",))
     p = FIT._to_params([1.0, 0.01], ["s_bs", "a_corr_1"], {})
     assert p["s_bs"] == 1.0 and p["a_corr"] == (0.0, 0.01, 0.0)
 
@@ -1203,7 +1202,7 @@ def test_prior_and_bound_overrides_use_the_family_names_and_unknown_names_are_re
         assert sp["prior"] == (0.0, 0.05) and sp["bounds"] == (-0.1, 0.1)
     assert FIT._spec("s_press", st)["prior"] == (1.0, 0.2)
     assert FIT._spec("s_press", FIT.FitSettings())["prior"] == FIT.PARAMETERS["s_press"]["prior"]
-    assert FIT.correction_prior_sigmas(CM.CurrentModelSettings(r0=1.0), st) == [0.05, 0.05, 0.05]
+    assert FIT.correction_prior_sigmas(st) == [0.05, 0.05, 0.05]
     for kw in (dict(priors={"a_corr_0": (0.0, 0.05)}), dict(bounds={"s_pres": (0.5, 2.0)}),
                dict(max_step={"a_corr_1": 0.01})):
         with pytest.raises(ValueError, match="unknown parameter name"):

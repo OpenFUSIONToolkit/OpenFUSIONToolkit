@@ -99,30 +99,30 @@ converted to the plain surface average \f$ \langle j_\phi \rangle \f$ by the Gra
   driven current as not validated: `sources.to_source_profiles` passes a flagged driven current only with a stated
   reason (`acknowledge=...`, otherwise it raises), and the flag and the reason travel with the arrays
   (`SourceProfiles.convention["not_validated_acknowledged"]` and `["acknowledgement"]`).
-- Corrections: Gaussians \f$ g_k \f$ in \f$ \rho_{tor,norm} \f$ (centers 0.2, 0.5, 0.8 by default) with amplitudes
-  \f$ a_k \f$ in fractions of \f$ I_p \f$, a model-discrepancy term with a prior width of 0.02. Every result
-  records the amplitudes' prior chi-squared \f$ \sum_k (a_k / \sigma_k)^2 \f$, the largest \f$ |a_k| / \sigma_k \f$
-  and a diagnostic flag when the chi-squared exceeds `CurrentModelSettings.corr_prior_flag_level` (default 50,
-  provisional) in `record["correction_core_effect"]["prior_flag"]`: corrections far outside their priors mean the
-  model does not represent the measured current profile (for example one that has not yet relaxed early in a
-  discharge). The flag steers nothing and is not an acceptance criterion.
-  By default
-  (`CurrentModelSettings.corr_inner_shape='shelf_positive'`) the innermost correction keeps the plain Gaussian for a
-  zero or negative amplitude, and for a positive amplitude is held at its peak value from its center in to the axis
-  (a flat inner side), blended in smoothly over the amplitudes 0 to `corr_inner_shape_blend` (default 0.02): a
-  positive correction with the plain shape would add a current ring at \f$ \rho \f$ 0.2 that no measurement asks
-  for. The flat side keeps the plain Gaussian's normalization, so for a positive amplitude the amplitude is no
-  longer exactly the fraction of \f$ I_p \f$ carried (about 1.09 per unit amplitude for the default center and
-  width; recorded per correction as `inner_shape_current_ratio`). `corr_inner_shape='gaussian'` gives the plain
-  Gaussian for every amplitude. Inside the blend (\f$ 0 < a < \f$ `corr_inner_shape_blend`) the shape is curved in
-  its own amplitude, so a forward difference is not an accurate derivative there, least of all when its step
-  reaches across the end of the blend; an inaccurate column can predict a descent that no trial finds, and the fit
-  then stalls. While the center's innermost amplitude lies inside the blend, its Jacobian column is therefore a
-  central difference: the mean of the forward column and a backward one at the opposite of the same step (one more
-  consistent solve per Jacobian). The steps, the noise measurement and the stopping tests are those of every other
-  column, and every other column, as this one outside the blend or with `corr_inner_shape='gaussian'`, stays a
-  forward difference. The record says per column (`blend_central_column`) and per Jacobian
-  (`blend_central_column_used`) whether the central column was used.
+- Corrections: three smooth (\f$ C^\infty \f$ across the poloidal plane) zero-net-current adjacent zone-transfer
+  dipoles \f$ g_k \f$ (\f$ k = 0, 1, 2 \f$) constructed from the first four degree-4 Bernstein polynomials in
+  \f$ u = \rho_{tor,norm}^2 \f$, \f$ B_{m,4}(u) = \binom{4}{m} u^m (1 - u)^{4 - m} \f$ (\f$ m = 0, 1, 2, 3 \f$, peaks
+  at \f$ \rho_{tor,norm} \in \{0,\, 0.5,\, \sqrt{0.5},\, \sqrt{0.75}\} \f$, all vanishing at \f$ u = 1 \f$).
+  Vanishing at the separatrix does not keep the outer dipole out of the pedestal: \f$ B_{3,4} = 4 u^3 (1 - u) \f$
+  goes to zero only linearly in \f$ 1 - u \f$ (68 % of its peak at \f$ \rho_{tor,norm} = 0.95 \f$), so the outer
+  dipole (\f$ k = 2 \f$) changes the current in the pedestal region and can change the height of the edge
+  bootstrap-current peak of the fitted \f$ \langle j_\phi \rangle \f$ (by a few percent per prior sigma on the
+  validation slices; its position barely moves). Each dipole \f$ g_k \f$ transfers current between lobe
+  \f$ k + 1 \f$ and lobe \f$ k \f$ and is normalized to zero net current (\f$ \mathcal{I}[g_k] = 0 \f$) and unit
+  moved current \f$ \frac{1}{2}\mathcal{I}[|g_k|] = |I_p| \f$ on the cell midpoints and outer-layer samples of the
+  diffusion grid, so each amplitude \f$ a_k \f$ is the signed fraction of \f$ I_p \f$ moved inward from lobe
+  \f$ k + 1 \f$ into lobe \f$ k \f$ (linear in \f$ a_k \f$). The solver interpolates the shapes onto its own cells,
+  so the net current it sees is small but not zero (at most \f$ 3 \times 10^{-5} \f$ of the moved current on the
+  package's test geometry); to that accuracy a dipole leaves the steady loop voltage and the ohmic background
+  current unchanged. The prior is \f$ N(0,\, 0.02\, I_p) \f$ on each dipole's moved current, the same width for
+  all three dipoles. Because \f$ g_k \f$ is a polynomial in \f$ \rho_{tor,norm}^2 \f$, its radial derivative
+  vanishes on the magnetic axis (\f$ dg_k / d\psi_N \f$ finite at \f$ \psi_N = 0 \f$) for both signs of \f$ a_k \f$, and
+  \f$ g_1(0) = g_2(0) = 0 \f$. Every result records the amplitudes' prior chi-squared
+  \f$ \sum_k (a_k / \sigma_k)^2 \f$, the largest \f$ |a_k| / \sigma_k \f$ and a diagnostic flag when the chi-squared
+  exceeds `CurrentModelSettings.corr_prior_flag_level` (default 50, provisional) in
+  `record["correction_core_effect"]["prior_flag"]`: corrections far outside their priors mean the model does not
+  represent the measured current profile (for example one that has not yet relaxed early in a discharge). The flag
+  steers nothing and is not an acceptance criterion.
 
 | Parameter | Meaning | Prior (mean, sigma) |
 |---|---|---|

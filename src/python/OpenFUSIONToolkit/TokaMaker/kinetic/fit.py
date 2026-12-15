@@ -45,12 +45,16 @@ name               meaning                                     default prior / b
                    balance = s_press x the kinetic pressure;   in a single-slice fit.  The kinetic profiles,
                    recorded with every result                  bootstrap and conductivity do NOT follow it.
 ``s_bs``           bootstrap multiplier                        N(1, 0.5); bounds 0..3
-``a_corr_k``       current-correction amplitude k (fraction    N(0, 0.02) (fraction of Ip); +-0.2
-                   of Ip; Gaussians on rho_tor,norm,
-                   ``current_model.correction_shapes``)
+``a_corr_k``       current-correction amplitude k (moved       N(0, 0.02) (fraction of Ip); +-0.2
+                   fraction of Ip; Bernstein dipoles on
+                   rho_tor,norm^2, ``correction_shapes``)
 ``ip_rel``         plasma-current target relative to the       no prior row (its datum is the Ip
                    measured Ip: target = Ip_meas (1 + ip_rel)  measurement row); +-0.2
 =================  ==========================================  ======================================
+
+The current corrections are three zero-net-current dipoles (:func:`.current_model.correction_shapes`); each
+amplitude ``a_corr_k`` is the fraction of Ip that dipole moves inward between its two lobes, and its prior
+
 
 The plasma current is fitted, not pinned (``FitSettings.ip_target = "fitted"``, default): whenever the
 Ip measurement row is one of the fit groups, ``ip_rel`` joins the parameters (also when it is not named
@@ -74,8 +78,7 @@ Every result also records what its current corrections did to the core (``record
 :func:`.current_model.correction_core_effect`; a record only): each amplitude against its prior sigma, and the
 change of the current inside rho_tor,norm 0.3, of the axis current density and of q at the axis and at rho 0.2
 between the final center and the same center with the amplitudes set to zero (the current model re-evaluated on the
-center's geometry).  Where the corrections' current returns in the steady form is a model setting
-(:attr:`.current_model.CurrentModelSettings.corr_return`).
+center's geometry).
 
 Every result with a final center also records, as records that steer nothing, the solver's vertical-stability coil
 current and each of its coils' own current and total (``record["coil_currents"]``,
@@ -118,12 +121,7 @@ lambda is multiplied by the fixed factors ``lm_down`` after an accepted step (no
    ever evaluated outside its bounds).  A column whose solve fails is retried once with the opposite step; when a
    grown step fails after a smaller step gave a column, that smaller column is kept (flagged "no information",
    ``kept_smaller_step`` in the column record); a column with no successful solve stops the fit as
-   ``jacobian_failed``.  One exception to forward differences: the column of the innermost correction's amplitude
-   while it lies inside the blend of its flat inner side (``corr_inner_shape="shelf_positive"``,
-   ``0 < a < corr_inner_shape_blend``) is the mean of that forward column and a backward one at the opposite of
-   its final step (a central difference; the shape is curved in the amplitude there,
-   :func:`blend_central_column_applies`), recorded as ``blend_central_column`` in the column record and
-   ``blend_central_column_used`` in the Jacobian's;
+   ``jacobian_failed``;
 3. stopping tests at the center, with that fresh Jacobian (:func:`stopping_tests`): converged when
    (a) the UNDAMPED Gauss-Newton step is below ``step_tol_sigma`` posterior sigmas in every
    parameter, or (b) the Newton decrement ``g^T A^-1 g`` (the predicted chi^2 decrease of that step)
@@ -273,7 +271,7 @@ PARAMETERS = {
                  note="driven-current scale (prior width: sources.priors)"),
     "s_bs": dict(prior=(1.0, 0.5), bounds=(0.0, 3.0), step0=0.05, unit="1", note="bootstrap multiplier"),
     "a_corr": dict(prior=(0.0, 0.02), bounds=(-0.2, 0.2), step0=0.005, unit="fraction of Ip",
-                   note="model-discrepancy current amplitudes (one per center)"),
+                   note="model-discrepancy current amplitudes (one per zone-transfer dipole)"),
     "ip_rel": dict(prior=(None, None), bounds=(-0.2, 0.2), step0=0.002, unit="fraction of the measured Ip",
                    note="plasma-current target relative to the measured Ip; no prior row: the Ip measurement row "
                         "(its own sigma) is its datum"),
@@ -408,11 +406,10 @@ class FitSettings:
 
 def _expand(free, cfg):
     """Free parameter names expanded (``a_corr`` -> one entry per correction center)."""
+def _expand(free):
     out = []
     for name in free:
         if name == "a_corr":
-            out += [f"a_corr_{k}" for k in range(len(cfg.corr_centers_rho))]
-        elif name in PARAMETERS:
             out.append(name)
         else:
             raise ValueError(f"unknown parameter {name!r}; known: {sorted(PARAMETERS)}")
@@ -427,6 +424,12 @@ def _spec(name, settings):
     prior = settings.priors.get(family, base["prior"])
     bounds = settings.bounds.get(family, base["bounds"])
     return dict(prior=tuple(prior), bounds=tuple(bounds), step0=base["step0"], unit=base["unit"], note=base["note"])
+
+
+def _step_cap(name, settings):
+    """The trust cap of one LM step in parameter ``name`` (keys as ``max_step``)."""
+    key = "a_corr" if name.startswith("a_corr_") else name
+    return settings.max_step.get(key, FitSettings().max_step[key])
 
 
 def _to_params(theta, names, base):
@@ -673,6 +676,195 @@ def _consistent(fm, kin, src, params, cfg, start, label, initial_profiles=None, 
     kw = {} if start_geometry is None else dict(start_geometry=start_geometry)
     return _cm.consistent_solve(fm, kin, src, params, cfg, start=start, label=label,
                                 initial_profiles=initial_profiles, **kw)
+
+
+# ============================================================== the profile model
+class ProfileModel:
+    """What the fit asks of a profile model: its parameters and their priors, and a consistent equilibrium at a
+    parameter vector.  The fit (:func:`_reconstruct`) reaches the model only through these methods; the model is
+    constructed bound to its own inputs.  :class:`KineticProfileModel` is the implementation in use.
+
+    * ``parameter_names(free)``: the free list of the settings expanded to one entry per fitted number;
+    * ``family(name)``: the family of an entry, the key of :attr:`FitSettings.priors`, ``bounds`` and ``max_step``;
+    * ``spec(name, settings)``: ``prior`` (mean, sigma; sigma None: no prior row), ``bounds``, ``step0``, ``unit``,
+      ``note`` of an entry under the settings' overrides;
+    * ``step_cap(name, settings)``: the trust cap of one LM step in an entry (default: ``settings.max_step`` of its
+      family);
+    * ``base_params(given)``, ``to_params(theta, names, base)``, ``from_params(params, names)``: the model's
+      parameter dictionary and the fit's vector;
+    * ``start_value(name, given, base, settings)``: the starting value of an entry;
+    * ``prior_rows(theta, names, settings)`` -> (rows, labels) and ``prior_jac(names, settings)`` -> their
+      Jacobian: the prior part of the objective (any rows with their Jacobian);
+    * ``evaluate(fm, params, start, label, initial_profiles=None, start_geometry=None)``: the consistent
+      equilibrium on ``fm`` (a :class:`.current_model.ConsistentResult`);
+    * ``lagged_evaluate(fm, lag, params, label)``: one forward solve with a center's lagged inputs
+      (``jacobian_steps="lagged"``), as :func:`.current_model.lagged_solve` returns it;
+    * ``geometry_of(result, snapshot)``: the start-geometry hand-off of a solve that starts from ``snapshot``;
+    * ``records(center, settings, branch_jacobians)``: the model's records of the final center (a dict, in order).
+    """
+
+    def parameter_names(self, free):
+        raise NotImplementedError
+
+    def family(self, name):
+        raise NotImplementedError
+
+    def spec(self, name, settings):
+        raise NotImplementedError
+
+    def step_cap(self, name, settings):
+        key = self.family(name)
+        return settings.max_step.get(key, FitSettings().max_step[key])
+
+    def base_params(self, given):
+        raise NotImplementedError
+
+    def to_params(self, theta, names, base):
+        raise NotImplementedError
+
+    def from_params(self, params, names):
+        raise NotImplementedError
+
+    def start_value(self, name, given, base, settings):
+        raise NotImplementedError
+
+    def prior_rows(self, theta, names, settings):
+        raise NotImplementedError
+
+    def prior_jac(self, names, settings):
+        raise NotImplementedError
+
+    def evaluate(self, fm, params, start, label, initial_profiles=None, start_geometry=None):
+        raise NotImplementedError
+
+    def lagged_evaluate(self, fm, lag, params, label):
+        raise NotImplementedError
+
+    def geometry_of(self, result, snapshot):
+        raise NotImplementedError
+
+    def records(self, center, settings, branch_jacobians):
+        raise NotImplementedError
+
+
+class KineticProfileModel(ProfileModel):
+    """The kinetic profile model: :mod:`.current_model` iterated to consistency with the forward solve
+    (:func:`.current_model.consistent_solve`) over the kinetic inputs ``kin``, the sources ``src`` and the
+    settings ``cfg``; parameters :data:`PARAMETERS` (``a_corr``: one amplitude per correction dipole)."""
+
+    def __init__(self, kin, src, cfg):
+        self.kin, self.src, self.cfg = kin, src, cfg
+
+    def parameter_names(self, free):
+        return _expand(free)
+
+    def family(self, name):
+        return "a_corr" if name.startswith("a_corr_") else name
+
+    def spec(self, name, settings):
+        return _spec(name, settings)
+
+    def step_cap(self, name, settings):
+        return _step_cap(name, settings)
+
+    def base_params(self, given):
+        return _cm.full_params(given)
+
+    def to_params(self, theta, names, base):
+        return _to_params(theta, names, base)
+
+    def from_params(self, params, names):
+        return _from_params(params, names)
+
+    def start_value(self, name, given, base, settings):
+        """The prior mean, or the given value (``a_corr``: the given amplitudes, else the prior mean or 0)."""
+        mu = self.spec(name, settings)["prior"][0]
+        if name.startswith("a_corr_"):
+            return base["a_corr"][int(name.split("_")[-1])] if "a_corr" in given else (mu or 0.0)
+        if name in given and given[name] is not None:
+            return float(given[name])
+        if mu is not None:
+            return mu
+        if base.get(name) is not None:
+            return float(base[name])
+        raise ValueError(f"no starting value for {name}")
+
+    def prior_rows(self, theta, names, settings):
+        return _prior_rows(theta, names, settings)
+
+    def prior_jac(self, names, settings):
+        return _prior_jac(names, settings)
+
+    def evaluate(self, fm, params, start, label, initial_profiles=None, start_geometry=None):
+        kw = {} if start_geometry is None else dict(start_geometry=start_geometry)
+        return _consistent(fm, self.kin, self.src, params, self.cfg, start, label, initial_profiles, **kw)
+
+    def lagged_evaluate(self, fm, lag, params, label):
+        return _cm.lagged_solve(fm, lag, self.kin, self.src, params, self.cfg, label=label)
+
+    def geometry_of(self, result, snapshot):
+        return _cm.final_geometry_of(result, snapshot)
+
+    def records(self, center, settings, branch_jacobians):
+        """The correction's steady core effect, the core treatment of the final center and what the q floor did
+        (records only, nothing reads them)."""
+        cfg = self.cfg
+        out = {}
+        out["correction_core_effect"] = _correction_effect_record(center, self.kin, self.src, cfg, settings)
+        # the core treatment of the final center: core_relaxation, q_floor, whether the floor acted, the floor radius
+        out["core"] = ((center["res"].assembly or {}).get("core") if center is not None and center["res"].assembly
+                       else dict(core_relaxation=cfg.core_relaxation, q_floor=float(cfg.q_floor),
+                                 note="no consistent center"))
+        # whether the data pull the core below the floor: a record only, nothing reads it
+        out["core_vs_floor"] = _cm.core_vs_floor_record(out["core"], out["correction_core_effect"])
+        # what the q floor did (achieved q0 / q_min, region, loop voltage, l_i(1), current moved): a record only
+        res_c = center["res"] if center is not None else None
+        q_chk = (getattr(res_c, "record", None) or {}).get("q_check")
+        lag_c = getattr(res_c, "lag", None)
+        phys_c = lag_c.get("phys") if isinstance(lag_c, dict) else None
+        q_eq = None if phys_c is None else phys_c.get("q")
+        q_tr = None if phys_c is None else phys_c.get("q_axis")
+        q_s0 = (getattr(getattr(res_c, "solve", None), "stats", None) or {}).get("q_0")
+        out["floor_effect"] = _cm.floor_effect_record(out["core"], q_chk, q_eq, q_tr, q_s0)
+        # whether the floor's branch changed between the assemblies of this fit: a record only, nothing reads it
+        out["floor_branch_record"] = _cm.branch_flip_record(_cm.current_branch_log(), branch_jacobians, out["core"])
+        return out
+
+
+@dataclass
+class FitProblem:
+    """The free parameters, fit groups, starting vector, bounds and trust caps of one fit (:func:`fit_problem`)."""
+    names: list
+    groups: list
+    excluded: Dict[str, Any]
+    ip_note: Dict[str, Any]
+    given: Dict[str, Any]
+    base: Dict[str, Any]
+    theta0: np.ndarray
+    lo: np.ndarray
+    hi: np.ndarray
+    cap: np.ndarray
+    settings: Any = None        # the settings in effect
+
+
+def fit_problem(model, ms, settings, params0=None):
+    """The one place that builds a fit's free parameters (the model's, with ``ip_rel`` when the Ip target is
+    fitted), its fit groups, the starting vector (clipped to the bounds), the bounds and the trust caps of one LM
+    step, from the settings and the profile model."""
+    names = model.parameter_names(settings.free)
+    groups, excluded = fit_groups(ms, settings)
+    ip_note = _ip_parameter(names, groups, ms, settings)
+    given = dict(params0 or {})
+    base = model.base_params(given)
+    th = np.zeros(len(names))
+    for j, n in enumerate(names):
+        th[j] = model.start_value(n, given, base, settings)
+    lo = np.array([model.spec(n, settings)["bounds"][0] for n in names])
+    hi = np.array([model.spec(n, settings)["bounds"][1] for n in names])
+    th = np.clip(th, lo, hi)
+    cap = np.array([model.step_cap(n, settings) for n in names])
+    return FitProblem(names=names, groups=groups, excluded=excluded, ip_note=ip_note, given=given, base=base,
+                      theta0=th, lo=lo, hi=hi, cap=cap, settings=settings)
 
 
 def _same_index(a, b):
@@ -1161,7 +1353,7 @@ def fit_flags(record, settings=None):
              "converged refits only); per move the refit's status, chi^2 of the fitted groups, its fall, the keep "
              "threshold as for a converged refit and whether the fall exceeded it "
              "(anchor_follow['steps'][k]['solver_drop'])", steps=drops)
-    out["note"] = "record only: no flag changes the fit, its status or its uncertainties"
+    out["note"] ="record only: no flag changes the fit, its status or its uncertainties"
     return out
 
 
@@ -1704,51 +1896,6 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
     return out
 
 
-def blend_central_column_applies(cfg, name, a):
-    """True when the Jacobian column of parameter ``name`` at the center value ``a`` is made by central differences:
-    the inner side of the innermost correction is ``corr_inner_shape="shelf_positive"`` with a positive
-    ``corr_inner_shape_blend``, ``name`` is that correction's amplitude (``a_corr_k``, ``k`` the innermost center) and
-    ``0 < a < corr_inner_shape_blend`` (inside the blend of the plain and the flat inner side).
-
-    Inside the blend the correction's shape is curved in its own amplitude (the weight
-    :func:`.current_model.shelf_blend_weight` is a quintic in ``a / blend``), so a forward difference carries an
-    error of first order in its step, worst when the step reaches across the end of the blend, where the shape stops
-    changing.  An inaccurate column can predict a descent that no trial finds (the fit then stalls short of the
-    minimum).  A central difference cancels the first-order error term.  Every other
-    column, and this one outside the zone or with ``corr_inner_shape="gaussian"`` (a plain shape, linear in its
-    amplitude), stays a forward difference."""
-    if getattr(cfg, "corr_inner_shape", None) != "shelf_positive":
-        return False
-    k_in = _cm.inner_shelf_weight(cfg)[0]
-    if name != f"a_corr_{k_in}":
-        return False
-    blend = float(cfg.corr_inner_shape_blend)
-    return blend > 0.0 and 0.0 < a < blend
-
-
-def blend_central_column(cfg, name, theta, j, h, bounds, col, r_ref, solve_back):
-    """The central-difference column of parameter ``j`` when :func:`blend_central_column_applies` holds at the center
-    ``theta``; ``(col, record)``.
-
-    ``h`` is the signed step of the forward column ``col`` (``(r(theta + h e_j) - r_ref) / h``); the backward point
-    is ``theta - h e_j``, solved by ``solve_back(theta_back)`` -> ``(residuals or None, why)``, and the column returned
-    is the mean of the forward and the backward column.  The step is not changed, grown or re-tested against the noise.
-    When the rule does not apply the column is returned unchanged with ``record = None``; when the backward point is
-    outside the parameter ``bounds`` ``(lo, hi)`` or its solve fails, the forward column is kept and the record says
-    so (``used=False``)."""
-    if not blend_central_column_applies(cfg, name, theta[j]):
-        return col, None
-    tb = theta.copy()
-    tb[j] -= h
-    rec = dict(back=float(tb[j]), forward=float(theta[j] + h))
-    if not bounds[0] <= tb[j] <= bounds[1]:
-        return col, dict(rec, used=False, reason="backward point outside the parameter bounds: forward column kept")
-    rb, why = solve_back(tb)
-    if rb is None:
-        return col, dict(rec, used=False, reason=f"backward solve failed: {why}; forward column kept")
-    return 0.5 * (col + (rb - r_ref) / (-h)), dict(rec, used=True)
-
-
 def _note_jacobian(jacobians, log, i0, c, lab):
     """Record the floor branches of one Jacobian's assemblies (``log[i0:]``) and of its center ``c``."""
     if log is None or i0 is None:
@@ -1761,10 +1908,12 @@ def _note_jacobian(jacobians, log, i0, c, lab):
 
 
 def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None, label="fit",
-                 speed=None, start_box=None, defer_box=None, record_settings=None, jacobian_box=None):
+                 speed=None, start_box=None, defer_box=None, record_settings=None, jacobian_box=None,
+                 profile_model=None):
     """:func:`reconstruct` with its branch log open (``start_box`` receives the starting parameters; ``defer_box`` and
     ``jacobian_box``: see :func:`_reconstruct_checked`; ``record_settings``: the caller's settings, recorded as ``settings`` when this
-    fit runs under internal ones -- the fits of the moving anchor target, :func:`_follow_anchor`)."""
+    fit runs under internal ones -- the fits of the moving anchor target, :func:`_follow_anchor`; ``profile_model``:
+    a :class:`ProfileModel`, None: :class:`KineticProfileModel` over ``kin``, ``src``, ``cfg``)."""
     t_all = time.perf_counter()
     speed_given = speed
     speed = _speed.check_speed(speed, fm)
@@ -1773,39 +1922,24 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     # jacobian_steps="broyden" (module docstring): the step Jacobian and its counters; None in the other modes
     bro = (dict(J=None, age=0, handed_over=False, n_fresh=0, n_approx=0, n_updates=0, pre=None)
            if settings.jacobian_steps == "broyden" else None)
-    names = _expand(settings.free, cfg)
+    # the profile model (default: the kinetic model over kin, src, cfg) and the one place that builds the free
+    # parameters, fit groups, starting vector, bounds and trust caps (fit_problem)
+    model = profile_model if profile_model is not None else KineticProfileModel(kin, src, cfg)
     ms = fm.ms
     coil_roles = {n: v["role"] for n, v in fm.rows_record["coils"]["per_coil"].items()}
-    groups, excluded = fit_groups(ms, settings)
-    ip_note = _ip_parameter(names, groups, ms, settings)
-    given = dict(params0 or {})
-    base = _cm.full_params(given)
-    th = np.zeros(len(names))
-    for j, n in enumerate(names):
-        mu = _spec(n, settings)["prior"][0]
-        if n.startswith("a_corr_"):
-            th[j] = base["a_corr"][int(n.split("_")[-1])] if "a_corr" in given else (mu or 0.0)
-        elif n in given and given[n] is not None:
-            th[j] = float(given[n])
-        elif mu is not None:
-            th[j] = mu
-        elif base.get(n) is not None:
-            th[j] = float(base[n])
-        else:
-            raise ValueError(f"no starting value for {n}")
-    lo = np.array([_spec(n, settings)["bounds"][0] for n in names])
-    hi = np.array([_spec(n, settings)["bounds"][1] for n in names])
-    th = np.clip(th, lo, hi)
+    settings_rec = settings
+    prob = fit_problem(model, ms, settings, params0)
+    names, groups, excluded, ip_note = prob.names, prob.groups, prob.excluded, prob.ip_note
+    base, th, lo, hi, cap = prob.base, prob.theta0, prob.lo, prob.hi, prob.cap
+    settings = prob.settings
+
     if start_box is not None:
-        start_box["params"] = _to_params(th, names, base)
-    cap = np.array([settings.max_step.get("a_corr" if n.startswith("a_corr_") else n,
-                                          FitSettings().max_step["a_corr" if n.startswith("a_corr_") else n])
-                    for n in names])
+        start_box["params"] = model.to_params(th, names, base)
     n0 = fm.n_solves
     i0 = len(getattr(fm, "iteration_log", None) or [])
     log = []
-    rec = dict(label=label, free=names, specs={n: _spec(n, settings) for n in names},
-               settings=(record_settings or settings).as_dict(),
+    rec = dict(label=label, free=names, specs={n: model.spec(n, settings) for n in names},
+               settings=(record_settings or settings_rec).as_dict(),
                model_settings=cfg.as_dict(), fit_groups=groups, excluded_groups=excluded, iterations=log,
                forward=None, kinetics_source=getattr(kin, "source", ""), sources_source=src.source,
                sources_convention=dict(src.convention),
@@ -1857,29 +1991,14 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                     test_with_noise_at_center=(d.get("stopping_tests_with_noise_at_center") or {}).get("test"))
                     for d in sd])
         rec["ip_fit"] = ip_record(center["all_tab"] if center is not None else None, ms,
-                                  center["params"] if center is not None else _to_params(th, names, base),
+                                  center["params"] if center is not None else model.to_params(th, names, base),
                                   "ip_rel" in names)
         rec["q"] = q_record(getattr(getattr(center["res"], "solve", None), "stats", None) if center is not None
                             else None, getattr(fm, "orientation", None), rec.get("q_axis"))
         rec["coil_residuals"] = coil_residual_record(center["all_tab"] if center is not None else None, ms, coil_roles)
-        rec["correction_core_effect"] = _correction_effect_record(center, kin, src, cfg, settings)
-        # the core treatment of the final center: core_relaxation, q_floor, whether the floor acted, the floor radius
-        rec["core"] = ((center["res"].assembly or {}).get("core") if center is not None and center["res"].assembly
-                       else dict(core_relaxation=cfg.core_relaxation, q_floor=float(cfg.q_floor),
-                                 note="no consistent center"))
-        # whether the data pull the core below the floor: a record only, nothing reads it
-        rec["core_vs_floor"] = _cm.core_vs_floor_record(rec["core"], rec["correction_core_effect"])
-        # what the q floor did (achieved q0 / q_min, region, loop voltage, l_i(1), current moved): a record only
-        res_c = center["res"] if center is not None else None
-        q_chk = (getattr(res_c, "record", None) or {}).get("q_check")
-        lag_c = getattr(res_c, "lag", None)
-        phys_c = lag_c.get("phys") if isinstance(lag_c, dict) else None
-        q_eq = None if phys_c is None else phys_c.get("q")
-        q_tr = None if phys_c is None else phys_c.get("q_axis")
-        q_s0 = (getattr(getattr(res_c, "solve", None), "stats", None) or {}).get("q_0")
-        rec["floor_effect"] = _cm.floor_effect_record(rec["core"], q_chk, q_eq, q_tr, q_s0)
-        # whether the floor's branch changed between the assemblies of this fit: a record only, nothing reads it
-        rec["floor_branch_record"] = _cm.branch_flip_record(_cm.current_branch_log(), branch_jacobians, rec["core"])
+        # the profile model's records of the final center (kinetic: the correction's core effect, the core
+        # treatment, what the q floor did, the floor's branch record)
+        rec.update(model.records(center, settings, branch_jacobians))
         if bro is not None:
             # jacobian_steps="broyden": what the step Jacobian did (a record only; absent in the other modes)
             rec["broyden"] = dict(
@@ -1894,7 +2013,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         if center is not None:
             chi = center["chi2"]
             if J is not None and len(names):
-                Ja = np.vstack((J, _prior_jac(names, settings)))
+                Ja = np.vstack((J, model.prior_jac(names, settings)))
                 try:
                     cov = np.linalg.inv(Ja.T @ Ja)
                     sig = np.sqrt(np.diag(cov))
@@ -1907,14 +2026,14 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                             info_flags[col["name"]] = "no information: column at the noise floor after the step growths"
                     rec["covariance_column_flags"] = info_flags
         par = _to_params(center["theta"] if center is not None else th, names, base)
+        par = model.to_params(center["theta"] if center is not None else th, names, base)
         return FitResult(status=status, params=par,
                          free=names, theta=(center["theta"] if center is not None else th).copy(), sigma=sig,
                          covariance=cov, chi2=chi, record=rec)
 
     def evaluate(theta, start_state, lab, init_prof=None, ref_index=None, start_geometry=None):
-        p = _to_params(theta, names, base)
-        kw = {} if start_geometry is None else dict(start_geometry=start_geometry)
-        res = _consistent(fm, kin, src, p, cfg, start_state, lab, init_prof, **kw)
+        p = model.to_params(theta, names, base)
+        res = model.evaluate(fm, p, start_state, lab, init_prof, start_geometry=start_geometry)
         if not res.converged:
             return None, res
         r, idx, tab = residual_vector(fm, ms, groups, settings, coil_roles)
@@ -1923,7 +2042,12 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                        dict(res.record, reason="a fit channel became unmodelable (the channel set "
                                                                "is fixed at the first center)"), res.wall_s)
             return None, res
-        rp, lp = _prior_rows(theta, names, settings)
+        return pack(theta, p, res, r, idx, tab), res
+
+    def pack(theta, p, res, r, idx, tab):
+        # the center dict of a consistent state that is the solver's present state (evaluate; the optional core
+        # correction re-packs its first center under the free names / prior settled there, no new solve)
+        rp, lp = model.prior_rows(theta, names, settings)
         full = np.concatenate((r, rp))
         all_groups = [g for g in ms.groups if g in settings.fit_groups]      # the scored set, in the set's order
         all_tab = score(fm.gs, ms, groups=all_groups, orientation=_score_map(fm))
@@ -1959,8 +2083,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                  tab=tab, all_tab=all_tab, snap=fm.snapshot(), probe_correction=fm.probe_correction.copy())
         # the geometry hand-off of a solve that starts from this snapshot (current_model.consistent_solve; used only
         # with the memo on and only when such a solve starts from exactly c["snap"]; not part of any record)
-        c["geometry"] = _cm.final_geometry_of(res, c["snap"])
-        return c, res
+        c["geometry"] = model.geometry_of(res, c["snap"])
+        return c
 
     if isinstance(start, np.ndarray):
         fm.set_psi(start)
@@ -2003,9 +2127,9 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     def lagged_column_solve(c, theta, lab):
         """ONE forward solve at theta with the center's geometry-dependent inputs; data residuals or None."""
         restore_center(c)
-        p = _to_params(theta, names, base)
+        p = model.to_params(theta, names, base)
         lag = c["res"].lag
-        sres, _, why = _cm.lagged_solve(fm, lag, kin, src, p, cfg, label=lab)
+        sres, _, why = model.lagged_evaluate(fm, lag, p, lab)
         if sres is None or not sres.converged:
             restore_center(c)
             return None, (why if sres is None else sres.status), None
@@ -2077,7 +2201,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         """The loop body of column ``j`` (step, opposite-step retry, step growth against the noise).  Writes
         ``J[:, j]``; returns ``(info, early)`` where ``early`` is the Jacobian's return value when the noise
         measurement failed."""
-        h = _spec(n, settings)["step0"]
+        h = model.spec(n, settings)["step0"]
         info = dict(name=n, attempts=[])
         kept = None             # the signed step of the column in J[:, j] (None: no column yet)
         for gi in range(settings.max_step_growths + 1):
@@ -2140,14 +2264,6 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 break
             h *= settings.step_growth
         last = info["attempts"][-1]
-        if kept is not None and not last.get("status"):
-            # the innermost correction's amplitude inside the blend of its flat inner side: central difference
-            # (blend_central_column_applies says why); same step, nothing else of the column changes
-            J[:, j], central = blend_central_column(
-                cfg, n, c["theta"], j, kept, (lo[j], hi[j]), J[:, j], r_ref,
-                lambda tb: solve_col(c, tb, f"{lab}:col{j}:blend_back")[:2])
-            if central is not None:
-                info["blend_central_column"] = central
         if last.get("status") and kept is not None:
             # a grown step failed after a smaller step gave a column (below the noise): that column is kept
             info["kept_smaller_step"] = dict(h=kept, failed_h=last.get("h"), failed_status=last["status"])
@@ -2187,8 +2303,6 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                   column_kind="lagged" if lagged else "consistent")
         out = dict(noise_norm=noise["norm"], noise_chi2=noise["chi2"],
                    noise_source="consistent re-solve (measured once)", columns=cols,
-                   blend_central_column_used=any((ci.get("blend_central_column") or {}).get("used", False)
-                                                 for ci in cols),
                    column_kind=("lagged single solves (geometry-dependent inputs of the center)" if lagged
                                 else "consistent solves (no lagged inputs)"))
         return J, out
@@ -2248,10 +2362,10 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     stop = None
     lagged_steps = settings.jacobian_steps == "lagged"
     broyden = bro is not None
-    step_scale = np.array([_spec(n, settings)["step0"] for n in names]) if broyden else None
+    step_scale = np.array([model.spec(n, settings)["step0"] for n in names]) if broyden else None
 
     def normal_eq(Jm):
-        Ja = np.vstack((Jm, _prior_jac(names, settings)))
+        Ja = np.vstack((Jm, model.prior_jac(names, settings)))
         return Ja.T @ Ja, Ja.T @ center["r"]
 
     def broyden_fresh(Jm):
@@ -2494,7 +2608,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
 
         defer_box["complete"] = complete
         nan_cov = np.full((len(names), len(names)), np.nan)
-        return FitResult(status=status, params=_to_params(center["theta"], names, base), free=names, theta=center["theta"].copy(),
+        return FitResult(status=status, params=model.to_params(center["theta"], names, base), free=names, theta=center["theta"].copy(),
                          sigma=np.full(len(names), np.nan), covariance=nan_cov, chi2=center["chi2"],
                          record=dict(center=center, label=label, status=status,
                                      final_jacobian=dict(deferred=True, note="computed only if this fit is returned "
@@ -2536,9 +2650,9 @@ def _ip_parameter(names, groups, ms, settings):
                 sigma_model=g.meta.get("sigma_model_id", g.meta.get("sigma_model")))
 
 
-def correction_prior_sigmas(cfg, settings):
+def correction_prior_sigmas(settings):
     """The prior sigma of each current-correction amplitude under ``settings`` (None where there is no prior row)."""
-    return [_spec(f"a_corr_{k}", settings)["prior"][1] for k in range(len(cfg.corr_centers_rho))]
+    return [_spec(f"a_corr_{k}", settings)["prior"][1] for k in range(_cm.N_CORRECTIONS)]
 
 
 def _correction_effect_record(center, kin, src, cfg, settings):
@@ -2550,7 +2664,7 @@ def _correction_effect_record(center, kin, src, cfg, settings):
         return dict(computed=False, reason="the center's assembly carries no parameters or Ip target")
     try:
         return _cm.steady_correction_effect(center["res"].lag, center["res"].assembly, kin, src, cfg,
-                                            correction_prior_sigmas(cfg, settings))
+                                            correction_prior_sigmas(settings))
     except RECORD_ERRORS as exc:          # a numerical failure of the steady re-evaluation; other errors raise
         return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
 

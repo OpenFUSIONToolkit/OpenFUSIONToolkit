@@ -7,7 +7,7 @@
 parameter set, with a truth that the fit cannot reproduce exactly.
 
 Free parameters: those of ``kinetic.fit.FitSettings()`` unchanged, i.e. the three current-correction amplitudes
-``a_corr_0..2`` (Gaussians at rho_tor,norm 0.2, 0.5, 0.8) and the pressure factor ``s_press``, plus the
+``a_corr_0..2`` (zero-net-current Bernstein dipoles in rho_tor,norm^2) and the pressure factor ``s_press``, plus the
 plasma-current target ``ip_rel``, which the fit adds by default (``ip_target="fitted"``).  Every other setting is
 the helper package's default (current model with the resistive q-floor core, bootstrap multiplier 1, moving anchor
 target on), except the device data the case needs (vertical-stability coil gains, reference major radius).
