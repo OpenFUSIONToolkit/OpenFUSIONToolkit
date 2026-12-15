@@ -348,18 +348,27 @@ class FieldTracer:
 
     def trace(self, x0, sgn, L_max=1e5):
         """Length [m] along B from x0 to the wall in direction sgn (+1/-1); L_max if longer, if the
-        trace does not leave the region within maxsteps steps, or if it stalls at a field null."""
+        trace does not leave the region within maxsteps steps, or if it stalls at a field null;
+        None if the tracer fails (a step failed away from the wall)."""
         _, l_par, err = self.eq.trace_open_surf(pt=np.array(x0, float), direction='forward' if sgn > 0 else 'backward',
                                                 maxsteps=self.maxsteps)
         if err == -5:
             raise ValueError(f'start point ({x0[0]:.3f}, {x0[1]:.3f}) is not in the plasma region')
+        if err == -2:
+            return None
         if err != 0:
             return L_max
         return min(abs(l_par[-1]), L_max)
 
     def connection_length(self, x0, **kw):
-        """Connection length [m] through x0: traces in both directions."""
-        return self.trace(x0, +1, **kw) + self.trace(x0, -1, **kw)
+        """Connection length [m] through x0: traces in both directions; None if either trace fails."""
+        L_fwd = self.trace(x0, +1, **kw)
+        if L_fwd is None:
+            return None
+        L_bwd = self.trace(x0, -1, **kw)
+        if L_bwd is None:
+            return None
+        return L_fwd + L_bwd
 
 
 def townsend_window(E, L, A=TOWNSEND_A, B=TOWNSEND_B):
