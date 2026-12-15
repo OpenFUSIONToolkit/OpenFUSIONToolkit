@@ -165,6 +165,49 @@ def _nearest(tb, t, tol, what):
     return i
 
 
+#: How the measured plasma current's rate of change at a slice is formed for the OPTIONAL ramp-up term of the kinetic
+#: fit (:func:`ip_ramp_measure`; ``kinetic.fit.FitSettings.ramp_rule``).
+IP_RAMP_RULE = ("d|Ip|/dt at the slice = the central difference of |PLASMA| (the EFIT run's measured plasma current, "
+                "its measurement block) over the stored times just before and just after the slice's stored time "
+                "(MTIME); the window is those two times.  |Ip|: a ramp-up has d|Ip|/dt > 0 in every Ip / B_T sign "
+                "combination.  The history (every stored time up to the slice) is kept for the lagged rate's record")
+
+
+def ip_ramp_measure(data, t, *, source, time_tol_s=1e-6):
+    '''! The measured d|Ip|/dt at a slice for the OPTIONAL ramp-up term (:data:`IP_RAMP_RULE`)
+
+    @param data Loaded discharge file (:func:`.shot_file.read_shot_file`)
+    @param t Slice time [s] (a stored time of the run, within ``time_tol_s``)
+    @param source EFIT run (tree) whose measurement block holds PLASMA
+    @result dict for ``kinetic.fit.FitSettings.ramp_measure``: ``dip_dt_A_per_s``, ``t_s``, ``history``
+            (``t_s``, ``ip_abs_A`` at the stored times up to the slice) and ``record`` (rule, window, samples, trace)
+    '''
+    run = (data.get("efit") or {}).get(source) or {}
+    node = (run.get("measurements") or {}).get("PLASMA")
+    if not isinstance(node, dict) or node.get("status") != "fetched":
+        raise ValueError(f"the discharge file holds no measured plasma current (PLASMA) of the EFIT run {source!r}")
+    tb, how = sf.time_base(node, data)
+    if tb is None:
+        raise ValueError(f"the measured plasma current's time base is not usable: {how}")
+    ip = np.abs(np.ravel(np.asarray(node["data"], float)))
+    if ip.size != tb.size:
+        raise ValueError(f"PLASMA has {ip.size} values on a time base of {tb.size} times; refused")
+    order = np.argsort(tb)
+    tb, ip = tb[order], ip[order]
+    i = _nearest(tb, t, time_tol_s, "EFIT (MTIME)")
+    if i == 0 or i == tb.size - 1 or not np.all(np.isfinite(ip[i - 1:i + 2])):
+        raise ValueError(f"d|Ip|/dt at t = {t} s needs finite stored plasma-current samples on both sides of the slice "
+                         f"(index {i} of {tb.size}); refused")
+    dip = float((ip[i + 1] - ip[i - 1]) / (tb[i + 1] - tb[i - 1]))
+    hk = np.isfinite(ip[:i + 1])
+    return dict(dip_dt_A_per_s=dip, t_s=float(tb[i]),
+                history=dict(t_s=[float(x) for x in tb[:i + 1][hk]], ip_abs_A=[float(x) for x in ip[:i + 1][hk]]),
+                record=dict(rule=IP_RAMP_RULE, source=f"EFIT run {source}: measurement block PLASMA (|Ip|)",
+                            time_base=how, window_s=[float(tb[i - 1]), float(tb[i + 1])],
+                            samples_A=[float(x) for x in ip[i - 1:i + 2]], ip_abs_A=float(ip[i]),
+                            trace_data_sha256=node.get("data_sha256"), expression=node.get("expression")))
+
+
 def _f0_at(run, data, t, tol):
     '''``(F0 = BCENTR x RZERO at t, source)`` from the run's g-file block, or ``(None, reason)``'''
     geq = run.get("geqdsk", {})

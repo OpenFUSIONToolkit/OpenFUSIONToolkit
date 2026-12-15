@@ -2083,6 +2083,22 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
         if ((run.get(group) or {}).get(node) or {}).get("status") != "fetched":
             raise KineticInputMissing(f"the discharge file holds no {item} item of {tree}: fetch it ({item}=True; "
                                       "fetch_kinetic does)")
+    from OpenFUSIONToolkit.TokaMaker.kinetic.fit import FitSettings as _FitSettings
+    _fs = _FitSettings() if fit_settings is None else fit_settings
+    if _fs.ramp_rule != "off" and _fs.ramp_measure is None:
+        # the ramp-up term of the fit (the default "auto" rule and "held"): the measured d|Ip|/dt at the slice from
+        # this EFIT run's measured Ip.  Under "auto" a missing or unusable trace is not an error: the fit is then the
+        # "off" fit, with the reason in its record
+        from dataclasses import replace as _replace
+        from .fit_inputs import ip_ramp_measure
+        if _fs.ramp_rule == "auto":
+            try:
+                meas = ip_ramp_measure(data, t, source=tree)
+            except ValueError as exc:
+                meas = dict(unavailable=f"the front end found no measured d|Ip|/dt: {exc}"[:500])
+        else:
+            meas = ip_ramp_measure(data, t, source=tree)
+        fit_settings = _replace(_fs, ramp_measure=meas)
     window, wrec = _time_window(data, t, tree, K["time_window_rule"])
     storage, psiref, srec = _flux_storage(data, run, t, K["flux_storage_rule"])
     coil_turns = load_gs_mesh(mesh)[3]
