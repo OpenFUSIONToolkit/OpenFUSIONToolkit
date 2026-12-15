@@ -34,6 +34,10 @@ independent instances (each holds its own mesh, finite-element space, settings a
 process-wide solver setting is the print switch ``settings.pm``, which every TokaMaker object leaves on by default
 (:func:`.forward.check_solver_output`).  The hand-off can also be written to and read from a file
 (:func:`save_export_state`, :func:`load_export_state`; bit for bit).
+
+Records of the exported state (steer nothing): :func:`state_record` (l_i, q0, q_min, the edge-current peak of
+:func:`edge_current_peak`, the outboard-midplane separatrix) for the fit-mesh and export states side by side; the
+front end re-scores the export equilibrium against the fit's own data rows (:func:`.fit.score_state`).
 '''
 import json
 import time
@@ -278,6 +282,79 @@ def equilibrium_summary(gs):
     return dict(Ip=float(st["Ip"]), P_ax=float(st["P_ax"]), W_MHD=float(st["W_MHD"]), l_i=float(st["l_i"]),
                 q_95=float(st["q_95"]), q_0=(None if q.get("q0") is None else float(q["q0"])),
                 R_sep_outboard_midplane=float(sep[0, 0]))
+
+
+#: The outboard-midplane ray of :func:`edge_current_peak`: from the O-point along +R at its height [m]: from, to, step.
+_EDGE_RAY = (0.01, 1.6, 1e-4)
+#: psi_N window of the edge-current peak and psi_N window of the sign calibration (:func:`edge_current_peak`).
+EDGE_PEAK_PSIN = (0.80, 1.0)
+EDGE_SIGN_PSIN = (0.2, 0.8)
+#: Rule of :func:`edge_current_peak` (stated in the record).
+EDGE_PEAK_RULE = ("the solver's toroidal current density of its source terms on its nodes (calc_jtor_plasma), "
+                  "interpolated with the solver's finite elements along the outboard-midplane ray from the O-point "
+                  "(+R at the O-point's height, 0.1 mm steps) up to the first psi_N >= 1; signed so that its median "
+                  "over psi_N 0.2-0.8 is positive; the peak is the maximum over psi_N 0.80-1.0: value [A/m^2], "
+                  "psi_N and R [m] of the sample")
+
+
+def edge_current_peak(gs):
+    """RECORD that steers nothing: the edge-current peak of the solver's present state on the outboard midplane
+    (:data:`EDGE_PEAK_RULE`).  Returns ``value`` [A/m^2], ``psi_n``, ``R`` [m] and the rule; a failure is stated
+    (``error``), never raised."""
+    try:
+        psin, _, _, _ = _psi_interpolator(gs)
+        jt = np.ascontiguousarray(np.asarray(gs.calc_jtor_plasma(), float))
+        jint = gs.get_field_eval("eval", values=jt)
+        o = np.array([float(v) for v in gs.o_point])
+        s = np.arange(*_EDGE_RAY)
+        pts = o + s[:, None] * np.array([1.0, 0.0])
+        x = psin(pts)
+        k = np.nonzero(x >= 1.0)[0]
+        n = int(k[0]) if k.size else x.size
+        pts, x = pts[:n], x[:n]
+        j = np.asarray(jint.eval(np.ascontiguousarray(pts))[:, 0], float)
+        cal = (x > EDGE_SIGN_PSIN[0]) & (x < EDGE_SIGN_PSIN[1])
+        sgn = float(np.sign(np.median(j[cal]))) if cal.any() else 1.0
+        j = j * (sgn if sgn != 0.0 else 1.0)
+        m = (x >= EDGE_PEAK_PSIN[0]) & (x <= EDGE_PEAK_PSIN[1])
+        if not m.any():
+            return dict(value=None, psi_n=None, R=None, rule=EDGE_PEAK_RULE, error="no sample in the psi_N window")
+        i = int(np.argmax(np.where(m, j, -np.inf)))
+        return dict(value=float(j[i]), psi_n=float(x[i]), R=float(pts[i, 0]), rule=EDGE_PEAK_RULE,
+                    n_samples=int(x.size), last_psi_n=float(x[-1]))
+    except Exception as exc:  # noqa: BLE001 -- a record: any failure is stated, never raised
+        return dict(value=None, psi_n=None, R=None, rule=EDGE_PEAK_RULE, error=f"{type(exc).__name__}: {exc}"[:300])
+
+
+def state_record(gs):
+    """RECORD that steers nothing: the quantities of a solved state that the export re-score sets side by side for
+    the fit-mesh and the export states: l_i ('iter' normalization), q0 (closed form, :func:`.fit.q_axis_record`),
+    q_min and its psi_N over that record's profile (q0 at psi_N = 0 and the traced |q| to psi_N 0.995), the edge-
+    current peak (:func:`edge_current_peak`) and the outboard-midplane separatrix radius."""
+    from .fit import q_axis_record
+    out = {}
+    try:
+        st = gs.get_stats(li_normalization="iter")
+        out.update(l_i=float(st["l_i"]), W_MHD=float(st["W_MHD"]), q_95=float(abs(st["q_95"])))
+    except Exception as exc:  # noqa: BLE001
+        out["stats_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    q = q_axis_record(gs)
+    out["q0"] = None if q.get("q0") is None or not np.isfinite(q.get("q0")) else float(q["q0"])
+    prof = q.get("profile") or {}
+    if "q" in prof:
+        qq, xx = np.asarray(prof["q"], float), np.asarray(prof["psi_n"], float)
+        ok = np.isfinite(qq)
+        if ok.any():
+            i = int(np.argmin(np.where(ok, qq, np.inf)))
+            out.update(q_min=float(qq[i]), q_min_psi_n=float(xx[i]),
+                       q_min_rule="minimum over psi_N = 0 (closed-form q0) and the traced |q| at psi_N 0.01-0.995")
+    out["edge_current_peak"] = edge_current_peak(gs)
+    try:
+        sep, _ = separatrix_points(gs, n=4)
+        out["R_sep_outboard_midplane"] = float(sep[0, 0])
+    except Exception as exc:  # noqa: BLE001
+        out["R_sep_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    return out
 
 
 def summary_differences(fit, export):

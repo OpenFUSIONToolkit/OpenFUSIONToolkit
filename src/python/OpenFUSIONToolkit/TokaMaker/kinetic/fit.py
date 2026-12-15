@@ -594,9 +594,11 @@ def stats_record(stats):
     return out
 
 
-def residual_vector(fm, ms, groups, settings, coil_roles):
-    """Normalized residuals of the fit groups on the solver's current state, plus the score table."""
-    tab = score(fm.gs, ms, groups=groups, orientation=_score_map(fm))
+def residual_vector(fm, ms, groups, settings, coil_roles, gs=None):
+    """Normalized residuals of the fit groups on the solver's current state, plus the score table.  ``gs``: another
+    solved TokaMaker object of the same discharge scored in place of the forward model's own (the export re-score,
+    :func:`score_state`); the forward model's orientation map is used for it (None: the forward model's solver)."""
+    tab = score(fm.gs if gs is None else gs, ms, groups=groups, orientation=_score_map(fm))
     parts, index = [], []
     for g in groups:
         r = np.asarray(tab.residual(g), dtype=float)
@@ -620,6 +622,29 @@ def residual_vector(fm, ms, groups, settings, coil_roles):
         parts.append(np.array([(float(off["offset"]) - c0) / s0]))
         index.append(("flux_offset_prior", "offset"))
     return (np.concatenate(parts) if parts else np.zeros(0)), index, tab
+
+
+#: Rule of :func:`score_state` (the record of the export re-score states it).
+SCORE_STATE_RULE = ("the fit's own data rows evaluated on a solved state: the residuals of residual_vector (the fit "
+                    "groups, the channels and weights of the measurement set, fitted coils only for pf_current, the "
+                    "loop offset's prior row when present) with the forward model's orientation map; chi^2 by group "
+                    "as the fit's chi2['fit_groups'] and chi2['data'] = sum of the squared data rows; no prior rows")
+
+
+def score_state(fm, settings, groups, gs=None):
+    """RECORD that steers nothing: the fit's data rows on a solved state (:data:`SCORE_STATE_RULE`).  ``gs`` None
+    scores the forward model's own solver as it stands; another TokaMaker object (the export solve's) is scored with
+    the same rows, weights and conventions.  Returns ``by_group`` (as ``chi2["fit_groups"]``), ``data``, ``n_data``,
+    ``index`` (the (group, channel) rows), ``excluded`` (valid channels the state could not model) and ``notes``."""
+    coil_roles = {n: v["role"] for n, v in fm.rows_record["coils"]["per_coil"].items()}
+    r, idx, tab = residual_vector(fm, fm.ms, list(groups), settings, coil_roles, gs=gs)
+    by = {g: float(np.sum(r[[i for i, (gg, _) in enumerate(idx) if gg == g]] ** 2)) for g in groups}
+    off_rows = [i for i, (gg, _) in enumerate(idx) if gg == "flux_offset_prior"]
+    if off_rows:
+        by["flux_offset_prior"] = float(np.sum(r[off_rows] ** 2))
+    return dict(by_group=by, data=float(r @ r), n_data=int(r.size), index=[[str(a), str(b)] for a, b in idx],
+                excluded={k: [list(map(str, e)) for e in v] for k, v in tab.excluded.items()},
+                notes=list(tab.notes))
 
 
 def _offset_params(tab, groups):

@@ -93,6 +93,35 @@ def test_summary_differences():
     d = X.summary_differences(a, b)
     assert d["Ip"] == 1.0 and d["q_0"] is None and d["P_ax"] == 0.0
     assert d["R_sep_outboard_midplane_mm"] == pytest.approx(0.1, rel=1e-9)
+def test_score_state_scores_the_given_solver(monkeypatch):
+    '''score_state (the export re-score's evaluation): the fit's residual_vector on the forward model's own solver
+    (gs None) or on another solver, with the forward model's orientation map; chi^2 by group and in total as the fit
+    forms them (the loop offset's prior row kept apart).'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import fit as F
+    seen = []
+
+    class Tab:
+        excluded, notes = {}, ["n"]
+
+        def residual(self, g):
+            return {"ip": np.array([2.0]), "mse": np.array([1.0, -1.0, 3.0])}[g]
+
+        def used(self, g):
+            return np.ones(1 if g == "ip" else 3, bool)
+
+    def score(eq, ms, groups=None, orientation=None):
+        seen.append((eq, tuple(groups), orientation))
+        return Tab()
+    monkeypatch.setattr(F, "score", score)
+    monkeypatch.setattr(F, "flux_offset_record", lambda tab: None)
+    grp = SimpleNamespace(labels=["a", "b", "c"])
+    fm = SimpleNamespace(gs="fitgs", ms=SimpleNamespace(groups={"mse": grp, "ip": SimpleNamespace(labels=["ip"])}),
+                         rows_record={"coils": {"per_coil": {}}}, score_map=lambda: {"sign_ip": -1.0})
+    a = F.score_state(fm, F.FitSettings(), ["ip", "mse"])
+    b = F.score_state(fm, F.FitSettings(), ["ip", "mse"], gs="exportgs")
+    assert [s[0] for s in seen] == ["fitgs", "exportgs"] and all(s[2] == {"sign_ip": -1.0} for s in seen)
+    assert a["by_group"] == {"ip": 4.0, "mse": 11.0} and a["data"] == 15.0 and a["n_data"] == 4
+    assert a["index"] == [["ip", "ip"], ["mse", "a"], ["mse", "b"], ["mse", "c"]] and a == b
 
 
 # ------------------------------------------------------------------------------------------------ live (child)
