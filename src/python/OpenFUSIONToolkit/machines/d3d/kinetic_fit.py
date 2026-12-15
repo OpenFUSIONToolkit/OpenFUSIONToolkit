@@ -1344,7 +1344,7 @@ def _export_record_start(export_mesh, K):
             "order": int(K["export_order"]), "order_setting": "export_order"}
 
 
-def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mesh_gfile, mesh):
+def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mesh_gfile, mesh, rescore=True):
     '''The export solve of a converged fit (``fit_kinetic_slice(..., export_mesh=...)``) in this process, on a second
     TokaMaker object (:mod:`OpenFUSIONToolkit.TokaMaker.kinetic.export`); fills ``xrec`` (``record["export"]``).
     Returns the export g-file (None when not converged or not written; then :class:`ExportSolveWarning`).'''
@@ -1392,8 +1392,8 @@ def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mes
     exp_sum = X.equilibrium_summary(gs_x)
     xrec.update(status="converged", fit=fit_sum, export=exp_sum, export_minus_fit=X.summary_differences(fit_sum,
                                                                                                        exp_sum),
-                data_chi2="not scored: scoring the export equilibrium needs the measurement rows built on the export "
-                          "mesh (a forward model of its own); not done here")
+                data_chi2="see record['export']['rescore'] (the fit's own data rows on the export equilibrium, a "
+                          "record only)")
     gfile = None
     if out_dir is not None:
         gfile = os.path.join(out_dir, "fit.geqdsk")
@@ -1409,8 +1409,58 @@ def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mes
         xrec["files"]["fit.geqdsk"] = dict(solve="export", mesh_sha256=xrec["mesh"]["sha256"],
                                            order=int(K["export_order"]))
         paths["export_gfile"] = gfile
+    xrec["rescore"] = (_export_rescore(res, fm, gs_x) if rescore else
+                       dict(on=False, setting="export_rescore", note="export re-score not made (export_rescore=False)"))
     xrec["wall_s"] = round(time.perf_counter() - t0, 3)
     return gfile
+
+
+#: Rule of the export re-score (``record["export"]["rescore"]``, :func:`_export_rescore`).
+EXPORT_RESCORE_RULE = ("RECORD that steers nothing: after the export solve converged and its g-file was written, the "
+                       "fit's own data rows (kinetic.fit.score_state: the fit groups, channels, weights and "
+                       "conventions of the fit's chi2['fit_groups']) evaluated on the export equilibrium, beside the "
+                       "fit's own values and the same rows re-evaluated on the fit-mesh state (a self-check, equal to "
+                       "the fit's own to round-off); export minus fit by group and in total; and l_i, q0, q_min, the "
+                       "edge-current peak and the outboard-midplane separatrix of the fit-mesh and export states side "
+                       "by side (kinetic.export.state_record).  No result, status, file or verdict depends on it")
+
+
+def _export_rescore(res, fm, gs_x):
+    '''RECORD that steers nothing (:data:`EXPORT_RESCORE_RULE`): the fit's data rows on the export equilibrium
+    ``gs_x`` and the side-by-side states.  A failure of any part is stated in the record, never raised.'''
+    import time
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
+    from OpenFUSIONToolkit.TokaMaker.kinetic import fit as F
+    t0 = time.perf_counter()
+    out = dict(rule=EXPORT_RESCORE_RULE, score_rule=F.SCORE_STATE_RULE)
+    try:
+        R = res.record or {}
+        groups = list(R.get("fit_groups") or [])
+        st = F.FitSettings(fit_groups=tuple(groups))
+        own = res.chi2 or {}
+        fo = {k: float(v) for k, v in (own.get("fit_groups") or {}).items()}
+        out.update(fit_groups=groups, fit_own=dict(by_group=fo, data=own.get("data"), n_data=own.get("n_data")))
+        fit_s = F.score_state(fm, st, groups)
+        exp_s = F.score_state(fm, st, groups, gs=gs_x)
+        out["fit_mesh_rescored"] = {k: fit_s[k] for k in ("by_group", "data", "n_data", "excluded")}
+        out["export"] = {k: exp_s[k] for k in ("by_group", "data", "n_data", "excluded", "notes")}
+        out["same_rows"] = exp_s["index"] == fit_s["index"]
+        dd = [abs(fit_s["by_group"].get(k, float("nan")) - v) for k, v in fo.items()]
+        if own.get("data") is not None:
+            dd.append(abs(fit_s["data"] - float(own["data"])))
+        out["self_check_max_abs"] = max(dd) if dd else None
+        out["export_minus_fit"] = dict(
+            by_group={k: exp_s["by_group"][k] - fo[k] for k in fo if k in exp_s["by_group"]},
+            data=(exp_s["data"] - float(own["data"])) if own.get("data") is not None else None)
+    except Exception as exc:  # noqa: BLE001 -- a record: any failure is stated, never raised
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:1000]}"
+        out["traceback"] = traceback.format_exc()[-3000:]
+    try:
+        out["states"] = dict(fit_mesh=X.state_record(fm.gs), export=X.state_record(gs_x))
+    except Exception as exc:  # noqa: BLE001
+        out["states_error"] = f"{type(exc).__name__}: {str(exc)[:1000]}"
+    out["wall_s"] = round(time.perf_counter() - t0, 3)
+    return out
 
 
 #: The rule of the p-file (``record["pfile"]["rule"]``, :func:`_write_fit_pfile`).
@@ -1780,7 +1830,7 @@ def _check_oft_env(oft_env, nthreads):
 def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_description=None, ida_lite=None, profile_source="ida_lite",
                       profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
-                      label=None, oft_env=None, **overrides):
+                      label=None, oft_env=None, export_rescore=True, **overrides):
     '''Kinetic reconstruction of the slice ``t`` of a discharge file, with the stated defaults
     :data:`.kinetic_defaults.KINETIC_DEFAULTS` (any of them replaced by a keyword of the same name).
 
@@ -1828,7 +1878,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     currents, psi of the fit as the start; :mod:`OpenFUSIONToolkit.TokaMaker.kinetic.export`), at the fit's own
     solver settings; no consistency passes.  The export solve's equilibrium is then the written g-file
     ``fit.geqdsk`` (``KineticSliceFit.gfile``) and the fit's own solution is written as ``fit_mesh.geqdsk``
-    (``KineticSliceFit.fit_mesh_gfile``); ``record["export"]`` holds the solve and the export-minus-fit differences.
+    (``KineticSliceFit.fit_mesh_gfile``); ``record["export"]`` holds the solve and the export-minus-fit differences,
+    and ``record["export"]["rescore"]`` the fit's own data rows re-scored on the export equilibrium (chi^2 by group
+    and its difference from the fit's own; l_i, q0, q_min and the edge-current peak of both states), a record only.
     An export solve that does not converge writes no export g-file: ``gfile`` is None, ``fit_mesh.geqdsk`` is still
     written, the record says why and :class:`ExportSolveWarning` is issued; the fit's status is unchanged.  The
     export mesh must hold the fit mesh's coils (checked before the fit).  ``False``: no export solve, the fit's own
@@ -1852,6 +1904,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     @param fast_ion_source :data:`.fit_inputs.FAST_ION_SOURCES`: ``"classical_slowing_down"`` (default, the built-in
     model) or ``"transport_code"`` (explicit only; ``transport_tree=`` and the other ``transport_*`` keys of
     KINETIC_DEFAULTS apply only then)
+    @param export_rescore Default True (on): with ``export_mesh``, the record-only re-score of the export
+    equilibrium against the fit's own data rows (``record["export"]["rescore"]``, :data:`EXPORT_RESCORE_RULE`;
+    about one minute per fit); False leaves it out (the record states that it was not made).  Steers nothing.
     @param out_dir Directory for ``record.json``, ``efit.geqdsk`` (the anchor), ``fit.geqdsk`` and, with an export
     mesh, ``fit_mesh.geqdsk`` and ``export_state.npz`` (the hand-off to the export solve, :func:`.export.
     load_export_state`) (None: nothing is written, the anchor goes to a temporary directory); every written g-file
@@ -1922,6 +1977,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
             raise KineticInputMissing(f"{what}: {p!r} is not a file: pass {what}=<path> (required, no default)"
                                       + more_text)
     export_on = _check_export_mesh(export_mesh, mesh)
+    if not isinstance(export_rescore, (bool, np.bool_)):
+        raise KineticOverrideRefused(f"export_rescore: {export_rescore!r}: True (the default) or False")
     if profile_source == "ida_lite":
         if ida_lite is None or not os.path.isfile(str(ida_lite)):
             raise KineticInputMissing(
@@ -1983,7 +2040,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
                 paths["anchor_gfile"] = gpath
             out = _run(discharge_file, t, mesh, ida_lite, beam_description, vals, rec, stage, gpath, setup_only,
                        fit_settings, beam_time_axis, ida_lite_time_unit, label, out_dir, write_gfile, paths,
-                       profile_source, profile_tree, fast_ion_source, export_mesh if export_on else None, oft_env)
+                       profile_source, profile_tree, fast_ion_source, export_mesh if export_on else None, oft_env,
+                       bool(export_rescore))
             return finish(**out)
     except ValueError as exc:
         rec["refusal"] = {"class": type(exc).__name__, "message": str(exc), "stage": stage[0]}
@@ -2002,7 +2060,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
 
 def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_settings, beam_time_axis,
          ida_time_unit, label, out_dir, write_gfile, paths, profile_source, profile_tree, fast_ion_source,
-         export_mesh, oft_env=None):
+         export_mesh, oft_env=None, export_rescore=True):
     from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
     from OpenFUSIONToolkit.TokaMaker.kinetic import zeff_sources
     from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import CurrentModelSettings
@@ -2309,7 +2367,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
         stage[0] = "export"
         if converged and snap is not None:
             export_gfile = _export(env, recon, res, snap, export_mesh, K, rec["export"], out_dir, paths,
-                                   fit_mesh_gfile, mesh)
+                                   fit_mesh_gfile, mesh, rescore=export_rescore)
         else:
             rec["export"].update(attempted=False, reason=f"the fit's status is {res.status!r} (the export solve "
                                                          f"follows a converged fit only: {list(CONVERGED_STATUSES)})")

@@ -1754,6 +1754,63 @@ def test_export_failure_writes_no_export_file(tmp_path, device, fake_fit, fake_e
         assert not any(c[0] == "write" for c in fake_export["calls"])
 
 
+@pytest.fixture
+def fake_rescore(monkeypatch):
+    '''The re-score's evaluations replaced by fakes (no solver): the fit's data rows give chi^2 7.0 (mse) on the
+    fit-mesh state and 9.5 on the export state; the side-by-side states give l_i 1.0 and 1.1.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
+    from OpenFUSIONToolkit.TokaMaker.kinetic import fit as F
+    calls = []
+
+    def score_state(fm, settings, groups, gs=None):
+        calls.append((tuple(groups), "export" if gs is not None else "fit"))
+        v = 7.0 if gs is None else 9.5
+        return dict(by_group={"mse": v}, data=v, n_data=3, index=[["mse", "a"]], excluded={}, notes=[])
+
+    def state_record(gs):
+        return {"l_i": 1.1 if getattr(gs, "tag", "") == "export" else 1.0}
+    monkeypatch.setattr(F, "score_state", score_state)
+    monkeypatch.setattr(X, "state_record", state_record)
+    return calls
+
+
+def _files(d):
+    return {f: open(os.path.join(d, f), "rb").read() for f in sorted(os.listdir(d)) if f != "record.json"}
+
+
+def test_export_rescore_is_record_only(tmp_path, device, fake_fit, fake_export, fake_rescore, monkeypatch):
+    '''The export re-score (record["export"]["rescore"]) steers nothing: with the re-score replaced by an empty record
+    every written file is byte-identical and the records differ only in that entry.  Its content: the fit's own
+    chi^2 by group, the same rows on the fit-mesh state (self-check) and on the export state, export minus fit, the
+    states side by side; both evaluations use the fit's groups; a failing evaluation is recorded, never raised.'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+    ins["export_mesh"] = mesh_file(tmp_path / "export_mesh.h5")
+    on = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "on"), **ins)
+    r = on.record["export"]["rescore"]
+    fo = on.result.chi2["fit_groups"]["mse"]
+    assert {c[1] for c in fake_rescore} == {"fit", "export"} and all(c[0] == tuple(r["fit_groups"]) for c in fake_rescore)
+    assert r["fit_own"]["by_group"]["mse"] == fo and r["export"]["by_group"]["mse"] == 9.5
+    assert r["fit_mesh_rescored"]["by_group"]["mse"] == 7.0 and r["self_check_max_abs"] == abs(7.0 - fo)
+    assert r["export_minus_fit"]["by_group"]["mse"] == 9.5 - fo and r["same_rows"] is True
+    assert r["states"] == {"fit_mesh": {"l_i": 1.0}, "export": {"l_i": 1.1}} and "error" not in r
+    assert json.load(open(tmp_path / "on" / "record.json"))["export"]["rescore"]["export"]["by_group"]["mse"] == 9.5
+    orig = d3d.kinetic_fit._export_rescore
+    monkeypatch.setattr(d3d.kinetic_fit, "_export_rescore", lambda res, fm, gs_x: {})
+    off = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "off"), **ins)
+    assert _files(tmp_path / "on") == _files(tmp_path / "off")
+    keys = ("export.rescore", "export.wall_s")
+    assert _without(on.record, keys, tmp_path / "on") == _without(off.record, keys, tmp_path / "off")
+    monkeypatch.setattr(d3d.kinetic_fit, "_export_rescore", orig)
+
+    def boom(*a, **k):
+        raise RuntimeError("no rows")
+    from OpenFUSIONToolkit.TokaMaker.kinetic import fit as F
+    monkeypatch.setattr(F, "score_state", boom)
+    fb = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "boom"), **ins)
+    assert fb.status == "converged" and "no rows" in fb.record["export"]["rescore"]["error"]
+
+
 def test_pfile_beside_the_gfile(tmp_path, device, fake_fit):
     '''write_pfile (default True): fit.peqdsk beside fit.geqdsk on the g-file's psi_N column (nr points; the row x is
     the solver's surface x (1 - output_lcfs_pad)), the profiles the fit used in the p-file's units, the species block
