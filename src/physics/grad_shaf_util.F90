@@ -16,7 +16,8 @@ USE, INTRINSIC :: iso_c_binding, ONLY: C_LOC
 USE oft_base
 USE spline_mod
 USE oft_io, ONLY: hdf5_create_file, hdf5_create_group, hdf5_write, hdf5_read, &
-  hdf5_field_get_sizes, hdf5_field_exist, hdf5_file, hdf5_open_file, hdf5_close_file
+  hdf5_field_get_sizes, hdf5_field_exist, hdf5_file, hdf5_open_file, hdf5_close_file, &
+  hdf5_write_build_info
 USE oft_mesh_type, ONLY: oft_bmesh, bmesh_findcell
 USE oft_la_base, ONLY: oft_vector
 USE oft_solver_base, ONLY: oft_solver
@@ -459,6 +460,7 @@ TYPE(hdf5_file) :: fh
 IF(ASSOCIATED(self%P_ani))CALL oft_abort('Anisotropic pressure profiles not currently supported in tokamaker save.','gs_save_tokamaker',__FILE__)
 !---Create file and write all data while open
 CALL hdf5_open_file(fh,filename,create=.TRUE.)
+CALL hdf5_write_build_info(filename,'/',handle=fh)
 ! CALL hdf5_create_group(filename,'mesh')
 ! CALL hdf5_write(self%device%fe_rep%mesh%r,filename,'mesh/R')
 ! CALL hdf5_write(self%device%fe_rep%mesh%lc,filename,'mesh/LC')

@@ -36,6 +36,15 @@ void oft_print_git() {
 #endif
 }
 
+// Get build information (OFT version, git commit hash, and dirty state of the source tree)
+// Strings are null-terminated and truncated to fit buffers of length `buff_len`;
+// `dirty` is 1 (uncommitted changes), 0 (clean), or -1 (unknown)
+void oft_get_build_info_c(char *version, char *hash, int buff_len, int *dirty) {
+  snprintf(version,buff_len,"%s",OFT_VERSION_STR);
+  snprintf(hash,buff_len,"%s",OFT_GIT_HASH);
+  *dirty = OFT_GIT_DIRTY;
+}
+
 // Define the function to be called when ctrl-c (SIGINT) signal is sent to process
 void oft_signal_handler(int signum)
 {
