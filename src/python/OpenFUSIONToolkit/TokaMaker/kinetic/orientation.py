@@ -24,7 +24,8 @@ Inputs (the lab frame, as a measurement set holds them):
 
 Outputs:
 
-* coil and vertical-stability-coil currents are returned to the lab frame (:func:`to_lab`);
+* coil and vertical-stability-coil currents are returned to the lab frame (:func:`to_lab`), and so is the loop
+  voltage of a time series (:func:`loop_voltage_to_lab`);
 * q is recorded as ``|q|`` with the helicity signs beside it (:meth:`Orientation.helicity`);
 * a g-file is written by default in the convention of a facility's own reconstruction files
   (:func:`gfile_text_to_facility`): ``CURRENT``, ``BCENTR`` and ``FPOL`` signed in the lab, psi increasing outward for
@@ -183,6 +184,11 @@ def to_lab(values, o):
     """A poloidal-field quantity of the positive-current solve in the lab (coil and vertical-stability-coil
     currents): times ``sign(Ip)``, the inverse of :func:`to_solve_frame`."""
     return _times(values, o.sign_ip)
+
+
+def loop_voltage_to_lab(value, o):
+    """Loop voltage back to the lab: positive along the solved (positive) current, so times ``sign(Ip)``."""
+    return _times(value, o.sign_ip)
 
 
 def ip_to_solve_frame(ip, o):

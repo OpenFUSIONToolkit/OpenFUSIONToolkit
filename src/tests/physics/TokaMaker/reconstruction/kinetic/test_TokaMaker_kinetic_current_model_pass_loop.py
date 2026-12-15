@@ -158,3 +158,44 @@ def test_reference_radius_is_checked():
     with pytest.raises(ValueError, match="r0"):
         CM.consistent_solve(fm, None, None, {}, CM.CurrentModelSettings(), ip=1.0)
     assert fm.n_solves == 0
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_supplied_state_reaches_every_pass_and_leaves_the_loop_unchanged(monkeypatch, marked):
+    """A state function is called once per pass on that pass's geometry (with the parameters when it applies the
+    state depends on them, ``takes_parameters``) and its state is what the pass assembles with; with an assembly
+    that does not read the state, the loop is the loop without a state function, pass for pass."""
+    runs = []
+    for with_state in (False, True):
+        fm = FakeFM()
+        _install(monkeypatch, fm)
+        plain = CM.assemble
+        seen = []
+
+        def assemble(lag, kin, src, params, cfg, ip, state=None, plain=plain, seen=seen):
+            seen.append(state)
+            return plain(lag, kin, src, params, cfg, ip)
+
+        monkeypatch.setattr(CM, "assemble", assemble)
+        calls = []
+        params = dict(s_bs=1.0)
+        if marked:
+            def state_fn(lag, p=None):
+                calls.append((lag["wall_s"], p))
+                return ("state", len(calls))
+            state_fn.takes_parameters = True
+        else:
+            def state_fn(lag):
+                calls.append((lag["wall_s"], None))
+                return ("state", len(calls))
+        cfg = CM.CurrentModelSettings(r0=1.0, max_passes=200)
+        res = CM.consistent_solve(fm, None, None, params, cfg, ip=1.0, state_fn=state_fn if with_state else None)
+        assert res.converged
+        if with_state:
+            assert len(calls) == len(seen) == len(res.record["passes"])
+            assert seen == [("state", k + 1) for k in range(len(seen))]
+            assert all(p == params for _, p in calls) if marked else all(p is None for _, p in calls)
+        else:
+            assert calls == [] and all(s is None for s in seen)
+        runs.append([pr.get("dj") for pr in res.record["passes"]])
+    assert runs[0] == runs[1]

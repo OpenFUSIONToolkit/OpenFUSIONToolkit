@@ -1347,13 +1347,31 @@ def _export_record_start(export_mesh, K):
             "order": int(K["export_order"]), "order_setting": "export_order"}
 
 
-def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mesh_gfile, mesh, rescore=True):
-    '''The export solve of a converged fit (``fit_kinetic_slice(..., export_mesh=...)``) in this process, on a second
-    TokaMaker object (:mod:`OpenFUSIONToolkit.TokaMaker.kinetic.export`); fills ``xrec`` (``record["export"]``).
-    Returns the export g-file (None when not converged or not written; then :class:`ExportSolveWarning`).'''
-    import time
+def _export_solver(env, export_mesh, K, fm, held=None):
+    '''The export solver of one export solve (:func:`OpenFUSIONToolkit.TokaMaker.kinetic.export.setup_export_solver`)
+    and its set-up record.  ``held`` (a dict; a time series): one solver per series
+    (:func:`OpenFUSIONToolkit.TokaMaker.kinetic.export.held_export_solver`).  None: a new solver (a single slice).'''
     from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
     from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
+    args = (K["export_order"], dict(fm.settings.vsc), fm.settings.lcfs_cut_cells, fm.settings.solver_maxits)
+
+    def setup():
+        return X.setup_export_solver(env, load_gs_mesh(export_mesh), args[0], fm.F0, *args[1:])
+
+    if held is None:
+        return setup()
+    return X.held_export_solver(held, (os.path.abspath(str(export_mesh)), repr(args)), setup)
+
+
+def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mesh_gfile, mesh, rescore=True,
+            rescore_off=None, export_solver=None):
+    '''The export solve of a converged fit (``fit_kinetic_slice(..., export_mesh=...)``) in this process, on a second
+    TokaMaker object (:mod:`OpenFUSIONToolkit.TokaMaker.kinetic.export`); fills ``xrec`` (``record["export"]``).
+    Returns the export g-file (None when not converged or not written; then :class:`ExportSolveWarning`).
+    ``rescore_off``: the record stored as ``xrec["rescore"]`` when ``rescore`` is False (None: the setting's own).
+    ``export_solver``: :func:`_export_solver`'s ``held`` (a time series: one export solver per series).'''
+    import time
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
     t0 = time.perf_counter()
     fm = recon.forward_model
     xrec.update(attempted=True, route="in process: a second TokaMaker object on the export mesh (same OFT "
@@ -1362,9 +1380,7 @@ def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mes
                      {os.path.basename(fit_mesh_gfile): dict(solve="fit", mesh_sha256=_sha256(mesh),
                                                              order=int(K["order"]))})
     try:
-        gs_x, srec = X.setup_export_solver(env, load_gs_mesh(export_mesh), K["export_order"], fm.F0,
-                                           dict(fm.settings.vsc), fm.settings.lcfs_cut_cells,
-                                           fm.settings.solver_maxits)
+        gs_x, srec = _export_solver(env, export_mesh, K, fm, export_solver)
         xrec["solver_setup"] = srec
         state = X.capture_export_state(fm, snap, np.asarray(gs_x.r)[:, :2])
         meta = state["meta"]
@@ -1413,11 +1429,16 @@ def _export(env, recon, res, snap, export_mesh, K, xrec, out_dir, paths, fit_mes
                                            order=int(K["export_order"]))
         paths["export_gfile"] = gfile
     xrec["rescore"] = (_export_rescore(res, fm, gs_x) if rescore else
-                       dict(on=False, setting="export_rescore", note="export re-score not made (export_rescore=False)"))
+                       dict(rescore_off or dict(on=False, setting="export_rescore",
+                                                note="export re-score not made (export_rescore=False)")))
     xrec["wall_s"] = round(time.perf_counter() - t0, 3)
     return gfile
 
 
+#: Why the export re-score is not made for a slice of a series (``record["export"]["rescore"]`` of the slice).
+SERIES_EXPORT_RESCORE_NOTE = ("export re-score not made in a series: a series slice's result carries no fit groups or "
+                              "chi^2 of a fit of its own to re-score (the slice's fit, where it has one, is in the "
+                              "slice's series record)")
 #: Rule of the export re-score (``record["export"]["rescore"]``, :func:`_export_rescore`).
 EXPORT_RESCORE_RULE = ("RECORD that steers nothing: after the export solve converged and its g-file was written, the "
                        "fit's own data rows (kinetic.fit.score_state: the fit groups, channels, weights and "
@@ -2403,3 +2424,479 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                                     "no g-file of the fit was written (the p-file follows the g-file)"))
     return dict(status=res.status, result=res, inputs=inputs, gfile=gfile, mesh_check=mesh_check,
                 fit_mesh_gfile=fit_mesh_gfile, export_gfile=export_gfile, pfile=pfile)
+
+
+# =====================================================================================================
+# The time series
+# =====================================================================================================
+@dataclass
+class KineticSeriesFit:
+    '''Result of :func:`fit_kinetic_series`.
+
+    ``status``: the series' status (``"completed"``, ``"failed_at_slice_<k>"``, ``"failed_initial"``,
+    ``"refused_..."`` of :func:`OpenFUSIONToolkit.TokaMaker.kinetic.series.run_series`), ``"setup_only"`` or
+    ``"refused_inputs"``; ``record``: JSON-ready series record (``series``: the record of ``run_series``, one entry per
+    slice in ``series["slices"]``); ``result``: the ``kinetic_series_result`` (None when no series ran); ``slices``:
+    per slice, in time order, a dict with ``time_s``, ``input_time_s``, ``dir``, ``setup`` (the
+    :class:`KineticSliceFit` of the slice's set-up) and the files written for it (``gfile``, ``fit_mesh_gfile``,
+    ``export_gfile``, ``pfile``, ``record``); ``paths``: files written for the series.'''
+    status: str
+    record: dict
+    result: object = None
+    slices: list = dataclasses.field(default_factory=list)
+    paths: dict = dataclasses.field(default_factory=dict)
+
+
+#: How the series takes its Z_eff source (``record["zeff_series_choice"]``, :func:`fit_kinetic_series`).
+ZEFF_SERIES_RULE = ("the source the checked-source rule chose on every slice, when that choice is the same on all of "
+                    "them; otherwise the series is refused with the per-slice table (name the source or the intervals "
+                    "in series_settings: zeff_series_source / zeff_source_schedule); slices with a named candidate "
+                    "and no checked rule take it unchanged")
+
+
+def _zeff_series_choice(kins, s, times):
+    '''``series_settings`` with the series' Z_eff source (:data:`ZEFF_SERIES_RULE`) and the record of the choice'''
+    if s.zeff_series_source is not None or s.zeff_source_schedule is not None:
+        return s, dict(rule="given in series_settings", source=s.zeff_series_source,
+                       schedule=None if s.zeff_source_schedule is None else list(s.zeff_source_schedule))
+    rules = [(getattr(k, "record", None) or {}).get("zeff_rule") for k in kins]
+    if all(r is None for r in rules):
+        return s, dict(rule="no checked-source rule on the slices: the named candidate of each slice is checked by "
+                            "the series (one candidate per series)", source=None)
+    srcs = [None if r is None else (r.get("decision") or {}).get("source") for r in rules]
+    table = {f"{t:.6g}": src for t, src in zip(times, srcs)}
+    if len(set(srcs)) != 1 or srcs[0] is None:
+        raise KineticFitRefused(f"Z_eff: the checked-source rule chose different sources on the slices of the series "
+                                f"({table}); a series takes one source: name it (series_settings.zeff_series_source) "
+                                "or declare the intervals (zeff_source_schedule)")
+    return dataclasses.replace(s, zeff_series_source=srcs[0]), dict(rule=ZEFF_SERIES_RULE, source=srcs[0],
+                                                                     per_slice=table)
+
+
+def _series_env(oft_env, K):
+    '''The OFT environment of a series (as the single-slice fit makes it: given, kept, or created once)'''
+    from OpenFUSIONToolkit import OFT_env
+    global _OFT_ENV
+    env = oft_env if oft_env is not None else _OFT_ENV
+    if env is None:
+        env = OFT_env(nthreads=int(K["nthreads"]))
+        _OFT_ENV = env
+    return env
+
+
+#: How :func:`fit_kinetic_series` takes its slice times from ``profile_window``.
+PROFILE_WINDOW_RULE = ("slice times = the IDA-lite file's own stored times inside the window (ends inclusive, within "
+                       "the round-off TIE_ROUNDOFF_S); each slice's magnetics, coil currents and MSE come from the "
+                       "EFIT run's stored time nearest the slice time among the times on both its measurement time "
+                       "base (MTIME) and its a-file result time base (ATIME; a measurement time without a result is "
+                       "not taken), a tie to the earlier time (nearest_stored_time), taken at the slice time.  A profile time whose own nearest-time pick "
+                       "of the IDA-lite file at its measurement time is another profile time (the slice would take "
+                       "another time's profiles, or repeat another slice's inputs) is left out and recorded.  No "
+                       "limit on the offset is applied here; the profile pick at the measurement time keeps the "
+                       "single-slice limit profile_max_offset_s")
+
+
+def _profile_file_times(path, time_unit):
+    '''The stored times [s] of an IDA-lite profile file (its ``time`` variable in ``time_unit``), as
+    :func:`.profiles.ida_lite_profiles` reads them; ``(times, reason)`` with ``times`` None when the file has no
+    usable time axis.'''
+    tkey = str(time_unit).replace(" ", "").lower()
+    if tkey not in sf.TIME_UNITS:
+        raise KineticOverrideRefused(f"ida_lite_time_unit {time_unit!r} is not one of {sorted(sf.TIME_UNITS)}")
+    with sf._h5py().File(str(path), "r") as f:
+        if "time" not in f:
+            return None, "the file has no 'time' variable"
+        times = np.asarray(f["time"][...], float).ravel() * sf.TIME_UNITS[tkey]
+    if times.size == 0 or not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0):
+        return None, "its 'time' variable is empty, not finite or not strictly increasing"
+    return times, None
+
+
+def _times_from_profile_window(dfile, window, profile_source, ida_lite, time_unit, efit_tree):
+    '''``(times, input_times, record)`` of a series given by ``profile_window`` (:data:`PROFILE_WINDOW_RULE`);
+    refused (KineticOverrideRefused) before any slice is assembled when the window or the profile source cannot give
+    two or more slice times.'''
+    from .fit_inputs import TIE_ROUNDOFF_S, nearest_stored_time
+    try:
+        a, b = (float(x) for x in window)
+    except (TypeError, ValueError):
+        raise KineticOverrideRefused(f"profile_window: (start, end) in seconds, not {window!r}") from None
+    if not (np.isfinite(a) and np.isfinite(b) and a < b):
+        raise KineticOverrideRefused(f"profile_window: start < end, both finite [s], not {window!r}")
+    if profile_source != "ida_lite":
+        raise KineticOverrideRefused(f"profile_window takes the slice times from the IDA-lite file's time axis; the "
+                                     f"profile source {profile_source!r} has no profile file with a time axis (its "
+                                     "profiles are taken in time between the stored fits): give the times instead")
+    if ida_lite is None or not os.path.isfile(str(ida_lite)):
+        raise KineticOverrideRefused(f"profile_window: ida_lite {ida_lite!r} is not a file; the window takes the "
+                                     "slice times from the IDA-lite file's time axis")
+    ptimes, why = _profile_file_times(ida_lite, time_unit)
+    if ptimes is None:
+        raise KineticOverrideRefused(f"profile_window: the IDA-lite file {os.path.basename(str(ida_lite))} has no time "
+                                     f"axis to take the slice times from ({why}): give the times instead")
+    inside = ptimes[(ptimes >= a - TIE_ROUNDOFF_S) & (ptimes <= b + TIE_ROUNDOFF_S)]
+    rec = dict(window_s=[a, b], rule=PROFILE_WINDOW_RULE, profile_file=os.path.basename(str(ida_lite)),
+               profile_time_unit=str(time_unit), profile_times_in_window_s=[float(t) for t in inside])
+    if inside.size < 2:
+        raise KineticOverrideRefused(f"profile_window [{a:.6g}, {b:.6g}] s holds {inside.size} stored time(s) of the "
+                                     f"IDA-lite file {rec['profile_file']} ({rec['profile_times_in_window_s']} s); a "
+                                     "series takes two or more")
+    data = sf.read_shot_file(dfile)
+    tree = sf._name(efit_tree, "efit_tree")
+    from .fit_inputs import EFIT_TIME_MATCH_RTOL
+    run = _efit_tree(data, tree)
+    node = ((run.get("measurements") or {}).get("SILOPT") or {})
+    mt, how = sf.time_base(node, data) if node.get("status") == "fetched" else (None, "no SILOPT in the file")
+    if mt is None:
+        raise KineticOverrideRefused(f"profile_window: the EFIT run {tree!r} has no usable measurement time base "
+                                     f"(MTIME): {how}")
+    anode = ((run.get("aeqdsk") or {}).get("ATIME") or {})
+    at, ahow = sf.time_base(anode, data) if anode.get("status") == "fetched" else (None, "no ATIME in the file")
+    mt = np.sort(np.asarray(mt, float))
+    if at is None:
+        common = mt[:0]
+    else:
+        at = np.asarray(at, float)
+        common = mt[[bool(np.any(np.abs(at - t) <= EFIT_TIME_MATCH_RTOL * abs(t))) for t in mt]]
+    if common.size == 0:
+        raise KineticOverrideRefused(f"profile_window: the EFIT run {tree!r} has no stored time on both its "
+                                     f"measurement time base (MTIME: {how}) and its a-file result time base (ATIME: "
+                                     f"{ahow}); the measurement time of a slice is taken from the common times")
+    excluded = int(mt.size - common.size)
+    how = (f"times on both the EFIT run {tree} measurement time base (MTIME: {how}) and its a-file result time base "
+           f"(ATIME: {ahow}), exact time match (EFIT_TIME_MATCH_RTOL)")
+    mt = common
+    slices, left_out = [], []
+    for p in inside:
+        k, _, tie = nearest_stored_time(mt, float(p))
+        e = float(mt[k])
+        kb, _, _ = nearest_stored_time(ptimes, e)
+        if float(ptimes[kb]) != float(p):
+            left_out.append(dict(profile_time_s=float(p), measurement_time_s=e,
+                                 profile_pick_at_measurement_time_s=float(ptimes[kb]),
+                                 reason="the IDA-lite pick at the slice's measurement time is another profile time "
+                                        "(the slice would take another time's profiles)"))
+            continue
+        slices.append(dict(profile_time_s=float(p), measurement_time_s=e, offset_s=e - float(p), tie=bool(tie)))
+    rec.update(measurement_time_base=how, n_measurement_times_without_result=excluded, slices=slices,
+               left_out=left_out,
+               profile_times_used_s=[s["profile_time_s"] for s in slices])
+    if len(slices) < 2:
+        raise KineticOverrideRefused(f"profile_window [{a:.6g}, {b:.6g}] s: {len(slices)} profile time(s) can be "
+                                     f"slices ({len(left_out)} left out: {left_out}); a series takes two or more")
+    for k, s in enumerate(slices):
+        s["index"] = k
+    return [s["profile_time_s"] for s in slices], [s["measurement_time_s"] for s in slices], rec
+
+
+def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, beam_description=None, ida_lite=None,
+                       profile_source="ida_lite", profile_tree=None, fast_ion_source="classical_slowing_down",
+                       out_dir=None, setup_only=False, write_gfile="converged", fit_settings=None,
+                       series_settings=None, beam_time_axis=None, ida_lite_time_unit="ms", label=None, oft_env=None,
+                       input_times=None, callback=None, profile_window=None, **overrides):
+    '''Time series of kinetic reconstructions over the slices ``times`` of a discharge file
+    (:func:`OpenFUSIONToolkit.TokaMaker.kinetic.series.run_series` through the front end's ``mode='series'``), with
+    the same stated defaults :data:`.kinetic_defaults.KINETIC_DEFAULTS` as :func:`fit_kinetic_slice`.
+
+    Every slice's inputs are assembled exactly as :func:`fit_kinetic_slice` assembles them (it is called with
+    ``setup_only=True`` per slice, with the same arguments): measurements, anchor boundary, F0, kinetic profiles,
+    beams and sources at that slice's time.  The first slice's starting flux and current start the solver; the series
+    then evolves the current from slice to slice (first-slice fit, then each slice evolved and, with
+    ``series_settings.filter``, fitted on the evolved state).  The fit mesh, its order and every solver setting are
+    the single-slice ones; the device description and the settings must agree on all slices (refused otherwise).
+    Z_eff: :data:`ZEFF_SERIES_RULE`.
+
+    After every solved slice (with the solver at the slice's scored equilibrium) its outputs are written into the
+    slice's directory as :func:`fit_kinetic_slice` writes them: ``fit_mesh.geqdsk`` (the slice's own solution) and,
+    with ``export_mesh``, the export solve on the export mesh as ``fit.geqdsk`` with ``export_state.npz`` (without an
+    export mesh the slice's own solution is ``fit.geqdsk``), the p-file ``fit.peqdsk`` beside the g-file
+    (``write_pfile``), ``efit.geqdsk`` (the anchor) and ``record.json`` (the slice's set-up record with the slice's
+    series record in ``series``, the settings of the fit made at the slice in ``settings_in["fit"]`` with
+    ``settings_in["fit_role"]``, its q profile, ``stats``, the export and the p-file).  The g-files follow the slice's
+    consistency (``write_gfile="converged"``: only a consistent slice; ``"always"``: also ``fit.<status>.geqdsk`` of
+    the fit mesh for any other slice that has a solve).  ``series_record.json`` in ``out_dir`` holds the series record.
+    A first slice whose ramp-up rule chooses "held" is refused after its fit (NotImplementedError,
+    :data:`OpenFUSIONToolkit.TokaMaker.kinetic.series.RAMP_FIRST_SLICE_REFUSAL`): the series record is written first,
+    with status ``"refused_first_slice_ramp_held"``, the first-slice fit's own record, the first slice's files that
+    exist (``slices[0]["files"]``, sha256) and the refusal (``refusal``).
+
+    @param discharge_file The discharge file, or a :class:`KineticCase` (its file and beam description, as
+    :func:`fit_kinetic_slice`; ``out_dir`` then defaults to ``series_t<ms first>_t<ms last>`` in the case directory)
+    @param times Slice times [s], strictly increasing (stored EFIT times), two or more (None only with
+    ``profile_window``)
+    @param input_times Stored times whose inputs the slices take (None: ``times``).  A different time makes the slice
+    take the inputs of ``input_times[k]`` at the series time ``times[k]`` (for example the inputs of one time
+    repeated at several times, a series that should stand still); both are recorded per slice
+    @param profile_window ``(start, end)`` [s] in place of ``times`` (None: ``times`` are given): the slice times are
+    the IDA-lite file's own stored times inside the window, ends inclusive, and each slice takes its magnetics, coil
+    currents and MSE from the nearest stored EFIT time that is on both the measurement time base (MTIME) and the
+    a-file result time base (ATIME) (:data:`PROFILE_WINDOW_RULE`).  Recorded in the series record as
+    ``profile_window`` (the window, the profile times in it and those used, each slice's measurement time and its
+    offset from the profile time, the times left out and why, the time base used and the number of measurement times
+    without a result).  Refused before any slice is
+    assembled: together with ``times`` or ``input_times``; with a profile source other than the IDA-lite file, or an
+    IDA-lite file with no usable time axis; an EFIT run with no time on both time bases; a window with fewer than two
+    profile times that can be slices
+    @param series_settings :class:`OpenFUSIONToolkit.TokaMaker.kinetic.series.SeriesSettings` (None: its defaults,
+    with ``fit_settings`` as the first-slice fit's settings).  Refused together with ``fit_settings``: the first-slice
+    fit's settings are then ``series_settings.initial_fit``
+    @param callback Called with each slice's series record after the slice
+    @param out_dir Directory of the series: one directory per slice ``t<ms of the series time, 5 digits>`` (None:
+    nothing is kept)
+    Every other argument and the overrides (keys of KINETIC_DEFAULTS) as :func:`fit_kinetic_slice`, applied to every
+    slice.
+    @result :class:`KineticSeriesFit`
+    '''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import series as kinetic_series
+    if write_gfile not in WRITE_GFILE:
+        raise KineticOverrideRefused(f"write_gfile must be one of {WRITE_GFILE}")
+    window_rec = None
+    if profile_window is not None:
+        if times is not None or input_times is not None:
+            raise KineticOverrideRefused("profile_window and times (or input_times) are both given: the window takes "
+                                         "the slice times from the IDA-lite file; give one or the other")
+        efit_tree = overrides.get("efit_tree", KINETIC_DEFAULTS["efit_tree"]["value"])
+        times, input_times, window_rec = _times_from_profile_window(
+            discharge_file.discharge_file if isinstance(discharge_file, KineticCase) else discharge_file,
+            profile_window, profile_source, ida_lite, ida_lite_time_unit, efit_tree)
+    elif times is None:
+        raise KineticOverrideRefused("times: give the slice times, or a profile_window to take them from the IDA-lite "
+                                     "file")
+    times = [float(t) for t in times]
+    if len(times) < 2 or any(b <= a for a, b in zip(times[:-1], times[1:])):
+        raise KineticOverrideRefused("times: two or more slice times, strictly increasing")
+    input_times = list(times) if input_times is None else [float(t) for t in input_times]
+    if len(input_times) != len(times):
+        raise KineticOverrideRefused(f"input_times: {len(input_times)} times for {len(times)} slices")
+    if series_settings is None:
+        from OpenFUSIONToolkit.TokaMaker.kinetic.fit import FitSettings
+        series_settings = kinetic_series.SeriesSettings(initial_fit=fit_settings if fit_settings is not None
+                                                        else FitSettings())
+    elif not isinstance(series_settings, kinetic_series.SeriesSettings):
+        raise KineticOverrideRefused(f"series_settings: a SeriesSettings, not {type(series_settings).__name__}")
+    elif fit_settings is not None:
+        raise KineticOverrideRefused("fit_settings and series_settings are both given: with series_settings the "
+                                     "first-slice fit's settings are series_settings.initial_fit; put the first-slice "
+                                     "settings there and leave fit_settings out")
+    case = discharge_file if isinstance(discharge_file, KineticCase) else None
+    if case is not None and out_dir is None:
+        out_dir = os.path.join(case.directory, f"series_t{int(round(times[0] * 1e3)):05d}_"
+                                               f"t{int(round(times[-1] * 1e3)):05d}")
+    vals, fe_rec = resolve_settings(overrides)
+    if not setup_only and not os.environ.get("GFORTRAN_UNBUFFERED_PRECONNECTED"):
+        raise SolverOutputBuffered("set GFORTRAN_UNBUFFERED_PRECONNECTED=y in the shell before Python starts (the "
+                                   "fit record reads the vertical stability coil current and the residual history "
+                                   "from the solver's printed output), or use setup_only=True")
+    if not setup_only:
+        _check_oft_env(oft_env, int(vals["nthreads"]))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = out_dir if out_dir is not None else tmp
+        os.makedirs(root, exist_ok=True)
+        return _run_series(discharge_file, case, times, input_times, root, out_dir is not None, vals, fe_rec, dict(
+            mesh=mesh, export_mesh=export_mesh, beam_description=beam_description, ida_lite=ida_lite,
+            profile_source=profile_source, profile_tree=profile_tree, fast_ion_source=fast_ion_source,
+            fit_settings=fit_settings, beam_time_axis=beam_time_axis, ida_lite_time_unit=ida_lite_time_unit),
+            overrides, setup_only, write_gfile, series_settings, label, oft_env, callback, window_rec=window_rec)
+
+
+def _run_series(discharge_file, case, times, input_times, root, keep, K, fe_rec, kw, overrides, setup_only,
+                write_gfile, s, label, oft_env, callback, window_rec=None):
+    ''':func:`fit_kinetic_series` once its arguments are checked (``root``: the series directory; ``window_rec``:
+    the record of ``profile_window``, stored as the series record's ``profile_window`` when given)'''
+    import time as _time
+    from OpenFUSIONToolkit.TokaMaker.kinetic.fit import q_axis_record
+    from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_reconstruction, kinetic_slice_data, kinetic_slice_result
+    dfile = case.discharge_file if case is not None else discharge_file
+    mesh = kw["mesh"]
+    rec = {"front_end": dict(fe_rec, values=jsonable(K), setup_only=bool(setup_only), mode="series"),
+           "discharge_file": dict(path=os.path.abspath(str(dfile)), sha256=_sha256(dfile)),
+           "times_s": list(times), "input_times_s": list(input_times),
+           "mesh": dict(path=os.path.abspath(str(mesh)), sha256=_sha256(mesh)), "order": int(K["order"]),
+           "slices": []}
+    if window_rec is not None:
+        rec["profile_window"] = window_rec
+    paths = {"series_record": os.path.join(root, "series_record.json")} if keep else {}
+
+    def finish(status, **more):
+        rec["status"] = status
+        if keep:
+            with open(paths["series_record"], "w") as fh:
+                json.dump(jsonable(rec), fh)
+        return KineticSeriesFit(status=status, record=rec, paths=paths, **more)
+
+    # ---- every slice's inputs, as the single-slice front end assembles them
+    lab = label or f"{sf.read_shot_file(dfile)['meta'].get('discharge')}"
+    setups, entries = [], []
+    for k, (t, ti) in enumerate(zip(times, input_times)):
+        sdir = os.path.join(root, f"t{int(round(t * 1e3)):05d}")
+        if os.path.isdir(sdir) and any(e.endswith(".geqdsk") for e in os.listdir(sdir)) and keep:
+            raise KineticOverrideRefused(f"the slice directory {sdir} already holds g-files: use a new out_dir")
+        fs = fit_kinetic_slice(case if case is not None else dfile, ti, out_dir=sdir, setup_only=True,
+                               on_refusal="record", label=f"{lab}@{t * 1e3:.0f}", **kw, **overrides)
+        entries.append(dict(index=k, time_s=t, input_time_s=ti, dir=sdir if keep else None, status=fs.status,
+                            refusal=fs.record.get("refusal")))
+        setups.append(fs)
+    rec["slices"] = entries
+    refused = [e for e in entries if e["status"] != "setup_only"]
+    if refused:
+        rec["refusal"] = dict(message="a slice's inputs were refused: the series is not run (remove the slice's time "
+                                      "or supply its inputs)", slices=refused)
+        return finish("refused_inputs", slices=entries)
+    ins = [fs.inputs for fs in setups]
+    machine, fwd = ins[0]["machine"], ins[0]["forward_settings"]
+    recon0 = ins[0]["reconstruction"]
+    for k, i in enumerate(ins[1:], 1):
+        diff = [n for n, a, b in (("machine", machine, i["machine"]),
+                                  ("forward_settings", fwd.as_dict(), i["forward_settings"].as_dict()),
+                                  ("model_settings", recon0.model_settings.as_dict(),
+                                   i["reconstruction"].model_settings.as_dict())) if jsonable(a) != jsonable(b)]
+        if diff:
+            raise KineticFitRefused(f"slice {k} (t = {times[k]} s): {diff} differ from the first slice's; a series "
+                                    "takes one device description and one set of settings")
+    s, rec["zeff_series_choice"] = _zeff_series_choice([i["kinetics"] for i in ins], s, times)
+    fs0 = recon0.fit_settings
+    if s.initial_fit.ramp_rule != "off" and s.initial_fit.ramp_measure is None and fs0 is not None \
+            and getattr(fs0, "ramp_measure", None) is not None:
+        # the first slice follows the single-slice ramp-up rule: the measured d|Ip|/dt at its input time, as the
+        # single-slice front end forms it (a later slice never applies the rule: series.RAMP_LATER_SLICES)
+        s = dataclasses.replace(s, initial_fit=dataclasses.replace(s.initial_fit, ramp_measure=fs0.ramp_measure))
+    rec["series_settings"] = s.as_dict()
+    data = []
+    for t, ti, i in zip(times, input_times, ins):
+        d = i["slice_data"]
+        if t != ti:     # the inputs of another stored time at this series time (recorded per slice)
+            d = kinetic_slice_data(dataclasses.replace(d.measurements, time=t), d.kinetics, d.sources, d.boundary,
+                                   d.F0, d.start, coil_roles=d.coil_roles, reference_points=d.reference_points,
+                                   initial_profiles=d.initial_profiles, params0=d.params0)
+        data.append(d)
+    if setup_only:
+        return finish("setup_only", slices=[dict(e, setup=fs) for e, fs in zip(entries, setups)])
+    env = _series_env(oft_env, K)
+    # the reconstruction states the first-slice fit's settings in effect (series_settings.initial_fit, with the first
+    # slice's measured rate where the ramp-up rule takes it); the series run takes them from series_settings
+    recon = kinetic_reconstruction(env, str(mesh), machine, forward_settings=fwd, fit_settings=s.initial_fit,
+                                   model_settings=recon0.model_settings)
+    rec["settings_in"] = dict(forward=recon.forward_settings.as_dict(), fit=recon.fit_settings.as_dict(),
+                              model=recon.model_settings.as_dict(), machine=machine)
+    outs = [dict(e, setup=fs) for e, fs in zip(entries, setups)]
+
+    xsolver = {}            # one export solver per series (_export_solver)
+
+    def hook(k, srec, res, sl):
+        return _series_slice_outputs(k, srec, res, recon, env, outs[k], ins[k], K, kw, write_gfile, keep,
+                                     q_axis_record, kinetic_slice_result, export_solver=xsolver)
+
+    t0 = _time.perf_counter()
+    try:
+        out = recon.run(data, times, mode="series", label=f"{lab}@{times[0] * 1e3:.0f}-{times[-1] * 1e3:.0f}",
+                        series_settings=s, callback=callback, slice_hook=hook)
+    except NotImplementedError as exc:
+        part = getattr(exc, "series_record", None)
+        if not isinstance(part, dict):
+            raise
+        # a refusal after the first-slice fit (its ramp-up rule chose "held"): the series record is written with the
+        # first-slice fit's own record, the files of the first slice that exist, and the refusal; then it is raised
+        rec["series"] = part
+        rec["wall_s"] = round(_time.perf_counter() - t0, 2)
+        rec["refusal"] = dict(message=str(exc), exception=type(exc).__name__, slice=0)
+        rec["slices"] = [{k: v for k, v in o.items() if k != "setup"} for o in outs]
+        d0 = outs[0]["dir"]
+        if keep and d0 is not None and os.path.isdir(d0):
+            rec["slices"][0]["files"] = {f: _sha256(os.path.join(d0, f)) for f in sorted(os.listdir(d0))
+                                         if os.path.isfile(os.path.join(d0, f))}
+        finish(part.get("status") or "refused")
+        raise
+    rec["series"] = out.record
+    rec["wall_s"] = round(_time.perf_counter() - t0, 2)
+    rec["slices"] = [{k: v for k, v in o.items() if k != "setup"} for o in outs]
+    return finish(out.status, result=out, slices=outs)
+
+
+def _series_slice_fit_settings(srec):
+    '''The fit settings a series slice's ``record.json`` states (``settings_in``): those of the fit made at the slice,
+    as that fit's own record states them -- the first-slice fit's at the first slice, the filter fit's at a filtered
+    slice -- with ``fit_role`` saying which; None at a slice with no fit (in place of the single-slice set-up's).'''
+    fit0, filt = srec.get("fit"), srec.get("filter")
+    if isinstance(fit0, dict):
+        return dict(fit=fit0.get("settings"), fit_role="first-slice fit of a time series (series_settings.initial_fit)")
+    if isinstance(filt, dict):
+        return dict(fit=filt.get("settings"),
+                    fit_role=("filter fit of a time series at this slice (series_settings.filter_fit as used at the "
+                              "slice; " + ("absorbed" if filt.get("absorbed") else "not absorbed: the slice is the "
+                                           "evolved, unfitted equilibrium") + ")"))
+    return dict(fit=None, fit_role="no fit at this slice of a time series (the evolved, unfitted equilibrium)")
+
+
+def _series_slice_outputs(k, srec, res, recon, env, o, inp, K, kw, write_gfile, keep, q_axis_record,
+                          kinetic_slice_result, export_solver=None):
+    '''The written outputs of slice ``k`` of a series (:func:`fit_kinetic_series`), made while the solver holds the
+    slice's scored equilibrium (the series restores the solver afterwards): q profile, stats, g-files, export solve,
+    p-file and the slice's ``record.json``.  Returns the summary stored as the slice record's ``slice_output``.
+    ``export_solver``: the series' one export solver (:func:`_export_solver`).'''
+    import copy
+    import time as _time
+    from types import SimpleNamespace
+    t0 = _time.perf_counter()
+    fm = recon.forward_model
+    gs = recon.gs
+    sdir = o["dir"]
+    rs = copy.deepcopy(o["setup"].record)
+    rs.pop("status", None)
+    rs["series"] = dict(index=k, time_s=o["time_s"], input_time_s=o["input_time_s"], record=srec)
+    rs["settings_in"] = dict(rs.get("settings_in") or {}, **_series_slice_fit_settings(srec))
+    converged = bool(res is not None and res.converged)
+    status = srec.get("status")
+    snap = fm.snapshot()
+    shim = kinetic_slice_result(o["time_s"], SimpleNamespace(
+        status=status, record=dict(center=dict(res=res, snap=snap),
+                                   forward=dict(rows=dict(orientation=copy.deepcopy(fm.rows_record["orientation"]))))))
+    paths, summary = {}, dict(dir=sdir, converged=converged)
+    rs["export"] = dict(o["setup"].record.get("export") or {})
+    gfile = fit_mesh_gfile = export_gfile = None
+    if converged:
+        qa = q_axis_record(gs)
+        rs["q_axis"] = qa
+        rs["q_profile"] = q_profile_record(gs, qa, _output_grid(K)[0], _output_edge(K)["lcfs_pad"])
+        rs["boundary_solved"] = np.asarray(gs.trace_surf(0.999), float)
+        rs["stats"] = gs.get_stats(li_normalization="iter")
+        summary["stats"] = {n: rs["stats"].get(n) for n in ("q_0", "q_95", "l_i", "beta_n", "Ip")}
+    if keep and (converged or (write_gfile == "always" and res is not None and res.solve is not None)):
+        name = "fit.geqdsk" if converged else f"fit.{status}.geqdsk"
+        if converged and kw["export_mesh"] is not None and kw["export_mesh"] is not False:
+            name = FIT_MESH_GFILE
+        gfile = fit_mesh_gfile = os.path.join(sdir, name)
+        nr, nz = _output_grid(K)
+        rs["eqdsk"] = dict(shim.save_geqdsk(gfile, convention="facility", nr=nr, nz=nz, **_output_edge(K)),
+                           path=gfile, sha256=_sha256(gfile), grid=dict(nr=nr, nz=nz, setting="nr, nz"))
+        paths["fit_gfile"] = gfile
+    if kw["export_mesh"] is not None and kw["export_mesh"] is not False:
+        if converged:
+            export_gfile = _export(env, recon, shim, snap, kw["export_mesh"], K, rs["export"], sdir if keep else None,
+                                   paths, fit_mesh_gfile, kw["mesh"], rescore=False,
+                                   rescore_off=dict(on=False, note=SERIES_EXPORT_RESCORE_NOTE),
+                                   export_solver=export_solver)
+            gfile = export_gfile
+        else:
+            rs["export"].update(attempted=False, reason=f"the slice is not consistent (status {status!r}): the "
+                                                        "export solve follows a consistent slice only")
+    summary["export"] = rs["export"].get("status")
+    pfile = None
+    if gfile is not None and K["write_pfile"]:
+        pfile = _write_fit_pfile(gfile, shim, inp["kinetics"], inp["sources"], inp["beams"], K, rs, paths,
+                                 "the export solve's (export mesh)" if gfile == export_gfile else
+                                 "the slice's own (fit mesh)")
+    else:
+        rs["pfile"] = dict(written=False, setting="write_pfile", rule=PFILE_RULE,
+                           reason=("write_pfile is False" if not K["write_pfile"] else
+                                   "no g-file of the slice was written (the p-file follows the g-file)"))
+    rs["status"] = status
+    rs["outputs_wall_s"] = round(_time.perf_counter() - t0, 3)
+    if keep:
+        paths["record"] = os.path.join(sdir, "record.json")
+        with open(paths["record"], "w") as fh:
+            json.dump(jsonable(rs), fh)
+    o.update(gfile=gfile, fit_mesh_gfile=fit_mesh_gfile, export_gfile=export_gfile, pfile=pfile,
+             record=paths.get("record"), status=status)
+    summary.update(gfile=None if gfile is None else os.path.basename(gfile),
+                   pfile=None if pfile is None else os.path.basename(pfile), wall_s=rs["outputs_wall_s"])
+    return summary

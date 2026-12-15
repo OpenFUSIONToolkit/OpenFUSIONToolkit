@@ -34,7 +34,17 @@ Checked, against the slice with Ip > 0 and B_T > 0:
     BCENTR and every FPOL of sign(B_T), SIMAG < SIBRY, QPSI > 0; TokaMaker's own file (``convention='native'``) has
     CURRENT > 0, SIMAG > SIBRY and QPSI of sign(B_T).
 
-``OFT_env`` is a per-process singleton, so each slice runs in its own child interpreter that writes JSON.  The values
+The same slice repeated at three times (:data:`SERIES_TIMES`, same measured values) is also run as a time series
+(``run(..., mode='series')``, series defaults: first-slice fit, a filter fit at every later slice, the steady-state
+check at every slice) with each of the four sign combinations, measurements present at every slice.  Checked: (d) every
+series completes, every slice is scored and its steady-state check scored the MSE chords; (e) per slice the status,
+passes, solves, chi^2, |q| on axis, carried state, first-slice and filter fits and steady-state check are the same, bit
+for bit, as with Ip > 0 and B_T > 0 (the steady-state check's q_0 as |q_0|); (f) the measured and fitted Ip and the
+lab loop voltage carry sign(Ip), and the steady-state check's q_0, the solver's signed q, carries sign(B_T).  A series
+that scores the solver's (positive-current) equilibrium without the forward model's orientation map ends after the
+first slice for Ip < 0.
+
+``OFT_env`` is a per-process singleton, so each slice (each series) runs in its own child interpreter that writes JSON.  The values
 are regression and symmetry checks of a synthetic case on a coarse mesh, not physics results.
 """
 import hashlib
@@ -55,6 +65,8 @@ _TRUTH = dict(s_bs=1.0, s_press=1.06)
 _P0 = dict(s_bs=1.15, s_press=1.0)
 _FREE = ("s_bs", "s_press")
 SIGNS = ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0))
+#: Times [s] of the short series (the same slice repeated; the first one is the slice of the slice test).
+SERIES_TIMES = (1.0, 1.02, 1.04)
 
 
 def _hex(o):
@@ -76,16 +88,15 @@ def _sha(a):
     return hashlib.sha256(np.ascontiguousarray(np.asarray(a, dtype=float)).tobytes()).hexdigest()
 
 
-def child(out, sip, sbt):
+def _mirror_slice(sip, sbt):
+    """The truth and the measured slice of the module docstring for the signs ``(sip, sbt)``.  Returns ``(rec, inp)``:
+    the record so far (signs, truth) and the slice's inputs (None when the truth did not converge)."""
     from OpenFUSIONToolkit import OFT_env
     from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
     from OpenFUSIONToolkit.TokaMaker.kinetic import diagnostics as D
-    from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
     from OpenFUSIONToolkit.TokaMaker.kinetic import forward as FW
     from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import ConstraintGroup, MeasurementSet
     from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
-    from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_reconstruction, kinetic_slice_data
-    from OpenFUSIONToolkit.TokaMaker.util import read_eqdsk
     sip, sbt = float(sip), float(sbt)
     rec = dict(signs=[sip, sbt])
     env = OFT_env(nthreads=1)
@@ -108,9 +119,7 @@ def child(out, sip, sbt):
     tr = CM.consistent_solve(fm_t, kin, src, dict(_TRUTH), cfg, label="truth", initial_profiles=init)
     rec["truth"] = dict(status=tr.status, psi_sha=_sha(fm_t.gs.get_psi(False)))
     if not tr.converged:
-        with open(out, "w") as fh:
-            json.dump(rec, fh)
-        return
+        return rec, None
     gs = fm_t.gs
     geo = B._sensors(gs)
     n = len(geo["mse"]["r"])
@@ -147,6 +156,20 @@ def child(out, sip, sbt):
     ms = MeasurementSet("synthetic", 1.0, 0.01, groups, meta={"discharge_orientation": {"ip_sign": sip, "bt_sign": sbt}})
     bnd = np.asarray(gs.trace_surf(0.999), float)
     psi0 = np.array(gs.get_psi(False))
+    return rec, dict(env=env, mesh=mesh, F0=F0, kin=kin, src=src, init=init, ms=ms, roles=roles, bnd=bnd, psi0=psi0)
+
+
+def child(out, sip, sbt):
+    from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
+    from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_reconstruction, kinetic_slice_data
+    from OpenFUSIONToolkit.TokaMaker.util import read_eqdsk
+    rec, inp = _mirror_slice(sip, sbt)
+    if inp is None:
+        with open(out, "w") as fh:
+            json.dump(rec, fh)
+        return
+    env, mesh, F0, kin, src, init, ms, roles, bnd, psi0 = (inp[k] for k in ("env", "mesh", "F0", "kin", "src", "init",
+                                                                             "ms", "roles", "bnd", "psi0"))
     recon = kinetic_reconstruction(env, mesh, machine={"name": "DIII-D-like test case", "vsc": dict(_VSC), "r0": B.R0},
                                    fit_settings=FIT.FitSettings(free=_FREE))
     data = kinetic_slice_data(ms, kin, src, bnd, F0, start=psi0, coil_roles=roles, initial_profiles=init,
@@ -187,6 +210,55 @@ def child(out, sip, sbt):
                         sign_checks=({k: v["pass"] for k, v in grec["facility"]["sign_checks"].items()}
                                      if conv == "facility" else None))
     rec["gfile"] = gf
+    with open(out, "w") as fh:
+        json.dump(rec, fh, indent=1)
+
+
+def _drop_wall(o):
+    """``o`` without its wall-clock entries (keys containing ``wall``)."""
+    if isinstance(o, dict):
+        return {k: _drop_wall(v) for k, v in o.items() if "wall" not in str(k)}
+    if isinstance(o, (list, tuple)):
+        return [_drop_wall(v) for v in o]
+    return o
+
+
+def series_child(out, sip, sbt):
+    """The series of :data:`SERIES_TIMES`: the slice of :func:`_mirror_slice` repeated at each time (same measured
+    values), run through ``kinetic_reconstruction.run(..., mode='series')`` with the series defaults (first-slice fit
+    with the free set of the slice test, a filter fit at every later slice, the steady-state check at every slice)."""
+    import dataclasses
+    from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
+    from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_reconstruction, kinetic_slice_data
+    rec, inp = _mirror_slice(sip, sbt)
+    if inp is not None:
+        recon = kinetic_reconstruction(inp["env"], inp["mesh"],
+                                       machine={"name": "DIII-D-like test case", "vsc": dict(_VSC), "r0": B.R0},
+                                       fit_settings=FIT.FitSettings(free=_FREE))
+        data = [kinetic_slice_data(dataclasses.replace(inp["ms"], time=t), inp["kin"], inp["src"], inp["bnd"], inp["F0"],
+                                   start=inp["psi0"], coil_roles=inp["roles"], initial_profiles=inp["init"])
+                for t in SERIES_TIMES]
+        res = recon.run(data, list(SERIES_TIMES), mode="series", label="mirror")
+        slices = []
+        for r in res.slices:
+            fit = r.get("fit") or {}
+            filt = r.get("filter") or {}
+            ssc = dict(r.get("steady_state_check") or {})
+            q0_ssc = ssc.get("q_0")          # the solver's signed q (sign of B_T in the solver's frame): lab part
+            ssc["q_0"] = None if q0_ssc is None else abs(q0_ssc)
+            slices.append(dict(
+                invariant=_hex(_drop_wall(dict(
+                    status=r.get("status"), passes=r.get("passes"), n_solves=r.get("n_solves"), chi2=r.get("chi2"),
+                    q0_axis=r.get("q0_axis"), state_psi=r.get("state_psi"),
+                    fit={k: fit.get(k) for k in ("status", "free", "theta", "sigma", "chi2")},
+                    filter={k: filt.get(k) for k in ("status", "absorbed", "free", "theta", "sigma")},
+                    steady_state_check={k: ssc.get(k) for k in ("computed", "reason", "status", "own", "steady_state",
+                                                                "l_i", "q_0", "n_solves")}))),
+                lab=_hex(dict(ip_measured_A=(r.get("ip_fit") or {}).get("measured_A"),
+                              ip_fitted_A=(r.get("ip_fit") or {}).get("fitted_A"),
+                              v_loop=r.get("v_loop"), v_loop_lab=r.get("v_loop_lab"),
+                              steady_state_check_q_0=q0_ssc))))
+        rec["series"] = dict(status=res.status, reason=res.record.get("reason"), slices=slices)
     with open(out, "w") as fh:
         json.dump(rec, fh, indent=1)
 
@@ -262,5 +334,63 @@ def test_gfile_read_back_in_the_facility_convention(results, signs):
     assert n["ip"] > 0 and n["psimag"] > n["psibry"] and n["qpsi_signs"] == [sbt] and n["fpol_signs"] == [sbt]
 
 
+# ============================================================== the same slice as a short time series
+@pytest.fixture(scope="module")
+def series_results(tmp_path_factory):
+    out = {}
+    for sip, sbt in SIGNS:
+        d = tmp_path_factory.mktemp(f"kinetic_orientation_series_{int(sip):+d}_{int(sbt):+d}")
+        try:
+            out[(sip, sbt)] = B.run_child(__file__, d, args=(sip, sbt, "series"), timeout=7200)
+        except RuntimeError as exc:
+            pytest.fail(str(exc))
+    return out
+
+
+@pytest.mark.parametrize("signs", SIGNS)
+def test_series_completes_and_scores_every_slice(series_results, signs):
+    """Every sign combination runs the whole series with measurements present: each slice is scored (headline
+    chi^2) and its steady-state check scored the MSE chords (a refused score there would be recorded, not raised)."""
+    r = series_results[signs]
+    assert "series" in r, r["truth"]           # absent only when the truth did not converge
+    sr = r["series"]
+    assert sr["status"] == "completed", (signs, sr["status"], sr["reason"])
+    assert len(sr["slices"]) == len(SERIES_TIMES)
+    for k, sl in enumerate(sr["slices"]):
+        inv = sl["invariant"]
+        assert inv["chi2"] is not None and inv["state_psi"] is not None, (signs, k)
+        ssc = inv["steady_state_check"]
+        assert ssc["computed"] is True, (signs, k, ssc["reason"])
+        assert ssc["own"]["all"]["n"] > 0, (signs, k)
+    assert sr["slices"][0]["invariant"]["fit"]["status"] in ("converged", "converged_within_noise")
+
+
+@pytest.mark.parametrize("signs", SIGNS[1:])
+def test_series_invariant_quantities_identical(series_results, signs):
+    """The mirror images give the same series, bit for bit: per slice the status, passes, solves, chi^2, |q| on axis,
+    the carried state, the first-slice and filter fits and the steady-state check (its q_0 as |q_0|)."""
+    r, b = series_results[signs], series_results[(1.0, 1.0)]
+    assert r["truth"] == b["truth"], (signs, r["truth"], b["truth"])
+    assert r["series"]["status"] == b["series"]["status"]
+    for k, (x, y) in enumerate(zip(r["series"]["slices"], b["series"]["slices"])):
+        for key in y["invariant"]:
+            assert x["invariant"][key] == y["invariant"][key], (signs, k, key)
+
+
+@pytest.mark.parametrize("signs", SIGNS)
+def test_series_lab_outputs_carry_the_discharge_signs(series_results, signs):
+    """The measured and fitted Ip and the lab loop voltage of every slice carry sign(Ip); the solved-frame loop
+    voltage does not; the steady-state check's q_0 (the solver's signed q) carries sign(B_T)."""
+    sip = signs[0]
+    for x, y in zip(series_results[signs]["series"]["slices"], series_results[(1.0, 1.0)]["series"]["slices"]):
+        lx, ly = ({k: float.fromhex(v) for k, v in d["lab"].items()} for d in (x, y))
+        assert lx["ip_measured_A"] == sip * ly["ip_measured_A"] and sip * lx["ip_measured_A"] > 0
+        assert lx["ip_fitted_A"] == sip * ly["ip_fitted_A"] and sip * lx["ip_fitted_A"] > 0
+        assert lx["v_loop_lab"] == sip * ly["v_loop_lab"] and lx["v_loop"] == ly["v_loop"]
+        # the steady-state check states the solver's signed q_0 (sign of B_T); its magnitude is compared above
+        q0, q0b = lx["steady_state_check_q_0"], ly["steady_state_check_q_0"]
+        assert q0 == signs[1] * q0b and np.sign(q0) == signs[1]
+
+
 if __name__ == "__main__":
-    child(*sys.argv[1:])
+    (series_child if sys.argv[4:5] == ["series"] else child)(*sys.argv[1:4])

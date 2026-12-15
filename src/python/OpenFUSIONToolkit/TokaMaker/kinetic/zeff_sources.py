@@ -76,7 +76,7 @@ the validity screen restricted to the plasma
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -89,7 +89,7 @@ __all__ = [
     "ZeffRuleThresholds", "MeasurementPoints", "ZeffSourceRefused", "ZeffSourceWarning",
     "impurity_tests", "line_tests", "tension", "decide",
     "zeff_source_record", "core_median", "validity_inside_boundary",
-    "rho_map_from_q", "checked_warning", "refusal_message",
+    "rho_map_from_q", "checked_warning", "refusal_message", "series_source",
 ]
 
 #: Candidate names used in the record.
@@ -1217,3 +1217,52 @@ def refusal_message(record):
     """Why a ``"checked"`` read is refused (the decision's reason)."""
     return record["decision"]["reason"]
 
+
+# ---------------------------------------------------------------------------
+#  time series
+# ---------------------------------------------------------------------------
+def series_source(records: Sequence[dict], source: Optional[str] = None):
+    """One source for a whole time series, named by the user; failing and
+    unverified slices flagged.
+
+    ``records``: one rule record per slice (:func:`zeff_source_record`).  ``source`` (``IMPURITY`` or ``LINE``) is
+    the user's name for the series' source; it is used on every slice, and
+    the slices on which it fails its tests, or is unverified, are flagged
+    (never switched).  Without a name the series is refused, with the
+    per-slice outcomes listed so the user can name one: the rule never picks
+    a series source itself, even when every slice agrees.
+
+    Returns ``{"source", "named", "times", "per_slice", "failing_slices",
+    "unverified_slices"}``.
+    """
+    per = []
+    for r in records:
+        c = r["candidates"]
+        d = r["decision"]
+        per.append(dict(time=r.get("time"), rule_source=d["rule_source"],
+                        impurity_state=c[IMPURITY].get("state"),
+                        line_state=c[LINE].get("state"),
+                        impurity_failed=c[IMPURITY].get("failed"),
+                        line_failed=c[LINE].get("failed")))
+    if source is None:
+        desc = "; ".join(
+            f"{p['time']}: rule -> {p['rule_source']} (impurity "
+            f"{p['impurity_state']}, line-integrated {p['line_state']})"
+            for p in per)
+        raise ZeffSourceRefused(
+            "a time series needs one Z_eff source named by the user; name it "
+            f"({IMPURITY!r} or {LINE!r}).  Per-slice outcomes of the rule: "
+            f"{desc}.  The series is never switched between sources, and "
+            "independent per-slice reads do not enforce this")
+    if source not in (IMPURITY, LINE):
+        raise ValueError(f"source must be {IMPURITY!r} or {LINE!r}")
+    key = "impurity" if source == IMPURITY else "line"
+    for p in per:
+        if p[f"{key}_state"] in (None, ABSENT):
+            raise ZeffSourceRefused(
+                f"the {source} source is absent at slice {p['time']}")
+    failing = [p["time"] for p in per if p[f"{key}_state"] == FAILED]
+    unver = [p["time"] for p in per if p[f"{key}_state"] == UNVERIFIED]
+    return dict(source=source, named=True,
+                times=[p["time"] for p in per], per_slice=per,
+                failing_slices=failing, unverified_slices=unver)

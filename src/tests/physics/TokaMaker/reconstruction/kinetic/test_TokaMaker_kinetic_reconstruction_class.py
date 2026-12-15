@@ -360,9 +360,11 @@ def test_mode_required_and_other_modes_refused():
     r = _recon()
     with pytest.raises(TypeError):
         r.run({}, 1.0)
-    for mode in ("slices", "series", "auto"):
+    for mode in ("slices", "auto"):
         with pytest.raises(ValueError, match="mode must be one of"):
             r.run({}, 1.0, mode=mode)
+    with pytest.raises(ValueError, match="two or more"):      # 'series' is a mode: it takes several times
+        r.run({}, 1.0, mode="series")
 
 
 def test_slice_selected_by_time_without_tolerance():
