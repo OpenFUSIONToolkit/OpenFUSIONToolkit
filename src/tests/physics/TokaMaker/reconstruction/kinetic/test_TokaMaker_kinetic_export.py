@@ -124,6 +124,34 @@ def test_export_pin_rows_hold_every_coil_without_row_or_bounds():
     assert X.export_pin_rows(m) == []
 
 
+def test_held_export_solver_sets_up_once_and_puts_the_set_up_equilibrium_back():
+    '''held_export_solver: the first export sets the solver up and keeps its equilibrium as set up; every later one
+    gets the same solver with that equilibrium put back; a different set-up is refused.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
+    log = []
+
+    class GS:
+        def copy_eq(self):
+            log.append("copy")
+            return "eq0"
+
+        def replace_eq(self, eq):
+            log.append(("replace", eq))
+
+    def setup():
+        log.append("setup")
+        return GS(), dict(order=3)
+
+    held = {}
+    got = [X.held_export_solver(held, ("m", "a"), setup) for _ in range(3)]
+    assert log == ["setup", "copy", ("replace", "eq0"), ("replace", "eq0")]
+    assert got[0][0] is got[1][0] is got[2][0]
+    assert [g[1]["series_solver"]["built_at_this_export"] for g in got] == [True, False, False]
+    assert [g[1]["series_solver"]["export_number"] for g in got] == [1, 2, 3] and got[0][1]["order"] == 3
+    with pytest.raises(ValueError, match="set-up differs"):
+        X.held_export_solver(held, ("m", "b"), setup)
+
+
 def test_ray_angles_rotated_by_half_a_spacing():
     '''ray_angles: the unrotated set is the equal-angle set from 0 exactly as before; the rotated set is it plus pi/n.'''
     from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
@@ -326,6 +354,26 @@ def child_fit(out):
             r["export"] = _summary_json(X.equilibrium_summary(gs_x))
         runs[tag] = r
     rec["runs"] = runs
+    # one export solver for several export solves (a time series, held_export_solver): the state, another state (Ip
+    # target 0.2 % higher), the state again on the held solver; the other state also on a newly set-up solver
+    def setup():
+        return X.setup_export_solver(env, load_gs_mesh(B.MESH), 3, fm.F0, _VSC, fm.settings.lcfs_cut_cells,
+                                     fm.settings.solver_maxits)
+
+    def run(gs_h, st):
+        sol = X.run_export_solve(gs_h, st)
+        return dict(converged=sol["converged"], iterations=sol["iterations"],
+                    final_residual=None if sol["final_residual"] is None else float(sol["final_residual"]).hex(),
+                    psi_sha=_sha(gs_h.get_psi(False)) if sol["converged"] else None)
+
+    held = {}
+    gs_h, _ = X.held_export_solver(held, "test_mesh_o3", setup)
+    state = X.capture_export_state(fm, snap, np.asarray(gs_h.r)[:, :2])
+    other = dict(state, meta=dict(state["meta"], Ip=1.002 * state["meta"]["Ip"]))
+    seq = [run(gs_h, state)]
+    for st in (other, state):
+        seq.append(run(X.held_export_solver(held, "test_mesh_o3", setup)[0], st))
+    rec["held"] = dict(sequence=seq, other_new_solver=run(setup()[0], other))
     with open(out, "w") as fh:
         json.dump(rec, fh, indent=1)
 
@@ -383,6 +431,20 @@ def test_export_in_a_new_process_is_the_same_bit_for_bit(live):
     assert replay["converged"] and replay["n_nodes"] == r["n_nodes"]
     assert (replay["psi_sha"], replay["iterations"], replay["final_residual"]) == \
         (r["psi_sha"], r["iterations"], r["final_residual"])
+
+
+@pytest.mark.slow
+def test_held_export_solver_is_the_newly_set_up_solver_bit_for_bit(live):
+    '''One export solver for several export solves (held_export_solver): each solve is bit for bit the solve on a
+    newly set-up solver -- the first (the fresh export above), another state after it, and the first state again.'''
+    fit, _ = live
+    h, r = fit["held"], fit["runs"]["test_mesh_o3"]
+    keys = ("converged", "iterations", "final_residual", "psi_sha")
+    first, other, again = h["sequence"]
+    assert first["converged"] and other["converged"]
+    assert [first[k] for k in keys[1:]] == [r[k] for k in keys[1:]]
+    assert again == first
+    assert other == h["other_new_solver"] and other["psi_sha"] != first["psi_sha"]
 
 
 @pytest.mark.slow

@@ -85,3 +85,43 @@ def test_fit_through_a_supplied_model_is_the_default_fit(monkeypatch):
     assert a.status == b.status and a.free == b.free and counts[0] == counts[1]
     assert np.array_equal(a.theta, b.theta) and np.array_equal(a.covariance, b.covariance)
     assert a.chi2["objective"] == b.chi2["objective"]
+
+
+def test_kinetic_model_passes_a_supplied_state_through(monkeypatch):
+    """Without a state function the model calls the consistent and the lagged solve exactly as before (no state
+    argument); with one, both receive the supplied state scaled to the evaluation's Ip target."""
+    from OpenFUSIONToolkit.TokaMaker.kinetic.diffusion import CurrentState
+    got = []
+    monkeypatch.setattr(CM, "consistent_solve", lambda *a, **k: got.append(("consistent", k)) or "res")
+    monkeypatch.setattr(CM, "lagged_solve", lambda *a, **k: got.append(("lagged", k)) or "lag")
+    fm = type("FM", (), dict(ip_measured=-2.0e6))()
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    km = FIT.KineticProfileModel(None, None, cfg)
+    assert km.state_fn is None
+    km.evaluate(fm, {}, None, "x")
+    km.lagged_evaluate(fm, "LAG", {}, "y")
+    assert "state_fn" not in got[0][1] and "state" not in got[1][1]
+    rf = CurrentState.uniform_faces(4)
+    st = CurrentState(rf, np.array([0.0, 1.0, 2.0, 3.0]), 4.0, 0.0, dict(ip_A=1.0e6))
+    seen = []
+
+    def state_fn(lag, params):
+        seen.append((lag, params))
+        return st
+
+    state_fn.takes_parameters = True
+    km = FIT.KineticProfileModel(None, None, cfg, state_fn=state_fn)
+    params = dict(ip_rel=0.5)
+    got.clear()
+    km.evaluate(fm, params, None, "x")
+    fn = got[0][1]["state_fn"]
+    assert fn.takes_parameters is True
+    s1 = fn("LAG")
+    assert seen[-1] == ("LAG", params) and s1.meta["ip_A"] == 3.0e6
+    np.testing.assert_array_equal(s1.psi, 4.0 + 3.0 * (st.psi - 4.0))
+    km.lagged_evaluate(fm, "LAG2", params, "y")
+    s2 = got[1][1]["state"]
+    assert seen[-1] == ("LAG2", params) and np.array_equal(s2.psi, s1.psi) and s2.meta["ip_A"] == 3.0e6
+    # a state that already carries the evaluation's Ip target is used as it is
+    st.meta["ip_A"] = 3.0e6
+    assert fn("LAG") is st

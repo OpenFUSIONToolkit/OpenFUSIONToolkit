@@ -347,3 +347,101 @@ def test_bootstrap_multiplier_scales_the_bootstrap_source():
         np.testing.assert_array_equal(a["state"].psi, ref["state"].psi)
         np.testing.assert_array_equal(a["jphi"], ref["jphi"])
         assert np.max(np.abs(a["state"].psi - base["state"].psi)) > 0.0
+
+
+# ---------------------------------------------------------------- the supplied-state path (time-dependent)
+def _copy_state(st, meta):
+    return CurrentState(st.rho_faces, np.array(st.psi, float), float(st.psi_boundary), 0.0, meta)
+
+
+@pytest.mark.parametrize("core", ["q_floor", "none"])
+def test_supplied_steady_state_reproduces_the_assembly(core):
+    """A supplied state equal to the state the default assembly made gives the same profiles, bit for bit: the
+    supplied-state path changes which state is used, nothing else."""
+    lag, kin, src = _fixture_inputs()
+    cfg = CM.CurrentModelSettings(r0=GEO.R0, core_relaxation=core)
+    ref = CM.assemble(lag, kin, src, {}, cfg, IP0)
+    st = _copy_state(ref["state"], {})
+    a = CM.assemble(lag, kin, src, {}, cfg, IP0, state=st)
+    assert a["state"] is st and a["sawtooth"]["mode"] == "supplied state (time-dependent path)"
+    assert a["correction_form"] is None and a["corrections"] == []
+    for k in ("jphi", "p", "jdotb", "jdotb_ni", "jphi_cmp"):
+        assert np.array_equal(a[k], ref[k]), k
+    assert a["fractions"] == ref["fractions"] and a["v_loop"] == ref["v_loop"]
+
+
+def test_supplied_state_books_the_amplitudes_it_records():
+    """A state that holds the corrections' response itself (``meta["standing_correction_source"]``, the time series):
+    nothing is added to the state, the non-inductive profile books the state's amplitudes on the dipole shapes, and
+    parameters with the same amplitudes or with zero amplitudes give the same profiles."""
+    lag, kin, src = _fixture_inputs()
+    cfg = CM.CurrentModelSettings(r0=GEO.R0, core_relaxation="none")
+    ref = CM.assemble(lag, kin, src, {}, cfg, IP0)
+    amps = (0.03, -0.02, 0.01)
+    st = _copy_state(ref["state"], dict(standing_correction_source=amps))
+    a = CM.assemble(lag, kin, src, dict(a_corr=amps), cfg, IP0, state=st)
+    b = CM.assemble(lag, kin, src, dict(a_corr=(0.0, 0.0, 0.0)), cfg, IP0, state=st)
+    assert a["state"] is st and np.array_equal(st.psi, ref["state"].psi)
+    assert a["correction_form"].startswith("steady response held in the supplied state")
+    assert [c["amplitude_fraction_of_ip"] for c in a["corrections"]] == list(amps)
+    assert [c["kind"] for c in a["corrections"]] == ["standing"] * 3
+    for k in ("jphi", "jdotb_ni", "jphi_cmp"):
+        assert np.array_equal(a[k], b[k]), k
+    assert not np.array_equal(a["jdotb_ni"], ref["jdotb_ni"])
+    # the correction part is the state's amplitudes on the dipole shapes
+    g = CM.correction_shapes(lag, cfg, IP0)
+    z = CM.assemble(lag, kin, src, {}, cfg, IP0,
+                    state=_copy_state(ref["state"], dict(standing_correction_source=(0.0,) * 3)))
+    assert z["correction_form"] is None and z["corrections"] == []
+    lag2, _, _ = _fixture_inputs()
+    lag2["jbs"] = lag2["jbs"] + sum(sa * gk for sa, gk in zip(amps, g))
+    c = CM.assemble(lag2, kin, src, {}, cfg, IP0, state=_copy_state(ref["state"], {}))
+    assert np.array_equal(a["jdotb_ni"], c["jdotb_ni"])
+
+
+def test_supplied_state_refusals():
+    lag, kin, src = _fixture_inputs()
+    cfg = CM.CurrentModelSettings(r0=GEO.R0, core_relaxation="none")
+    ref = CM.assemble(lag, kin, src, {}, cfg, IP0)
+    with pytest.raises(ValueError, match="standing_correction_source"):
+        CM.assemble(lag, kin, src, dict(a_corr=(0.01, 0.0, 0.0)), cfg, IP0, state=_copy_state(ref["state"], {}))
+    with pytest.raises(ValueError, match="standing_correction_source"):
+        CM.assemble(lag, kin, src, dict(a_corr=(0.01, 0.0, 0.0)), cfg, IP0,
+                    state=_copy_state(ref["state"], dict(standing_correction_source=(0.02, 0.0, 0.0))))
+    short = CurrentState(CurrentState.uniform_faces(cfg.n_cells - 1), np.zeros(cfg.n_cells - 1), 0.0, 0.0, {})
+    with pytest.raises(ValueError, match="n_cells"):
+        CM.assemble(lag, kin, src, {}, cfg, IP0, state=short)
+
+
+def test_scale_state_and_call_state_fn():
+    rf = CurrentState.uniform_faces(8)
+    psi = np.linspace(1.0, 2.0, 8)
+    st = CurrentState(rf, psi, 2.5, 0.1, dict(ip_A=1.0e6))
+    s2 = CM.scale_state(st, 1.5)
+    assert s2.psi_boundary == 2.5 and np.array_equal(s2.psi, 2.5 + 1.5 * (psi - 2.5)) and s2.time == 0.1
+    assert s2.meta["ip_A"] == 1.5e6 and s2.meta["current_scale"] == 1.5 and st.meta == dict(ip_A=1.0e6)
+    assert CM.scale_state(st, 1.5, ip_A=7.0).meta["ip_A"] == 7.0
+    seen = []
+
+    def plain(lag):
+        seen.append(("plain", lag))
+        return st
+
+    def marked(lag, params):
+        seen.append(("marked", lag, params))
+        return st
+
+    marked.takes_parameters = True
+    assert CM.call_state_fn(plain, "L", dict(a=1)) is st and CM.call_state_fn(marked, "L", dict(a=1)) is st
+    assert seen == [("plain", "L"), ("marked", "L", dict(a=1))]
+
+
+def test_state_from_jdotb_is_linear_in_the_current():
+    lag, _, _ = _fixture_inputs()
+    j = lag["jbs"] + 1.0e5
+    a = CM.state_from_jdotb(lag, j, IP0, 16)
+    b = CM.state_from_jdotb(lag, 2.0 * j, IP0, 16)
+    assert a.psi.size == 16 and a.psi[0] == 0.0 and a.meta["from_jdotb"]
+    np.testing.assert_allclose(b.psi, 2.0 * a.psi, rtol=1e-12, atol=0.0)
+    assert b.meta["enclosed_current_domain_edge"] == pytest.approx(2.0 * a.meta["enclosed_current_domain_edge"],
+                                                                   rel=1e-12)

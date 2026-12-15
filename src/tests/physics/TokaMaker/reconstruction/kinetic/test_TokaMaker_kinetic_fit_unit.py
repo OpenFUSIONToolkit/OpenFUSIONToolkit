@@ -1441,3 +1441,133 @@ def test_broyden_refits_of_the_moving_target_start_from_the_step_jacobian(monkey
     assert out.record["final_jacobian"]["column_kind"].startswith("consistent")
     assert abs(out.theta[0] - ref.theta[0]) < 0.1 * ref.sigma[0]
     assert out.covariance[0, 0] == pytest.approx(ref.covariance[0, 0], rel=1e-9)
+
+
+# ---------------------------------------------------------------- a supplied state function (filter fit of a series)
+def _install_anchor_state(monkeypatch, fm):
+    """:func:`_install_anchor`, its consistent solve also taking the supplied state (ignored by the stand-in model);
+    returns the list of whether each solve was handed one."""
+    _install_anchor(monkeypatch, fm)
+    inner, handed = FIT._consistent, []
+
+    def with_state(fm_, kin, src, params, cfg, start, label, initial_profiles=None, start_geometry=None,
+                   state_fn=None):
+        handed.append(state_fn is not None)
+        return inner(fm_, kin, src, params, cfg, start, label, initial_profiles=initial_profiles)
+
+    monkeypatch.setattr(FIT, "_consistent", with_state)
+    return handed
+
+
+def test_anchor_follow_also_follows_with_a_supplied_state(monkeypatch):
+    """A filter fit of a series slice (``state_fn`` given) follows by the same rule as a single-slice fit."""
+    fm = FakeFMAnchor([1.0, 0.5, 0.7])
+    handed = _install_anchor_state(monkeypatch, fm)
+    kin, src = _kin()
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    out = FIT.reconstruct(fm, kin, src, cfg, FIT.FitSettings(free=SAW_FREE, anchor_follow=True, **ANY_DECREASE),
+                          params0=dict(s_bs=0.5), state_fn=lambda lag, params=None: None)
+    rec = out.record["anchor_follow"]
+    assert rec["applied"] and rec["n_moves_kept"] == 1 and fm.target == 1
+    assert "steady_state_check" not in out.record
+    assert handed and all(handed)                         # every solve of the fit was handed the state
+
+
+def _pair_state(monkeypatch, scale, final_fail_targets=(), **kw):
+    """The same moving-target fit with a supplied state (a series filter fit), the deferral option off and on:
+    (result, model) for each."""
+    out = []
+    for on in (False, True):
+        fm = FakeFMAnchor(scale)
+        _install_final_fail(monkeypatch, fm, final_fail_targets)
+        inner = FIT._consistent
+
+        def with_state(fm_, kin, src, params, cfg, start, label, initial_profiles=None, start_geometry=None,
+                       state_fn=None, inner=inner):
+            assert state_fn is not None
+            return inner(fm_, kin, src, params, cfg, start, label, initial_profiles=initial_profiles)
+
+        monkeypatch.setattr(FIT, "_consistent", with_state)
+        kin, src = _kin()
+        cfg = CM.CurrentModelSettings(r0=1.0)
+        r = FIT.reconstruct(fm, kin, src, cfg, FIT.FitSettings(free=SAW_FREE, anchor_follow=True,
+                                                               anchor_follow_defer_final_jacobian=on,
+                                                               **{**ANY_DECREASE, **kw}),
+                            params0=dict(s_bs=0.5), state_fn=lambda lag, params=None: None)
+        out.append((r, fm))
+    return out
+
+
+@pytest.mark.parametrize("scale,fail,kw", [([1.0, 0.5, 0.25, 0.6, 0.1], (), {}),                 # a move not kept
+                                           ([1.0, 0.8, 0.6, 0.4, 0.2], (), dict(anchor_follow_max_steps=2)),  # cap
+                                           ([1.0, 1.5], (), {}),                                  # first move not kept
+                                           ([1.0, 0.5, 0.25, 0.6], (0,), {}),                     # first fit's fails
+                                           ([1.0, 0.5, 0.25, 0.6], (1,), {}),                     # an earlier kept one
+                                           ([1.0, 0.5, 0.25, 0.6], (2,), {})])                    # the last kept one
+def test_supplied_state_deferral_returns_the_default_fit_and_skips_only_not_kept_refits(monkeypatch, scale, fail, kw):
+    """With a supplied state the option takes its supplied-state form: the first fit and every kept refit make their
+    final Jacobian at once, so the returned fit, every step and the solver's end state are those of the option off
+    -- also where a final Jacobian fails, unlike the single-slice deferral -- and only a refit whose move is not kept
+    skips its final Jacobian (fewer solves, listed in the record)."""
+    off, on = _pair_state(monkeypatch, scale, fail, **kw)
+    _same_returned_fit(off, on)
+    d = on[0].record["anchor_follow"]["final_jacobian_deferred"]
+    assert d["on"] and d["form"] == "supplied state" and d["rule"] == FIT.SUPPLIED_STATE_DEFERRAL_RULE
+    assert "final_jacobian_deferred" not in off[0].record["anchor_follow"]
+    steps = off[0].record["anchor_follow"]["steps"]
+    not_kept = [x["step"] for x in steps[1:] if not x["kept"] and x["status"] in FIT.CONVERGED_STATUSES]
+    assert d["not_computed_at_steps"] == not_kept
+    assert (on[1].n_solves < off[1].n_solves) if not_kept else (on[1].n_solves == off[1].n_solves)
+    assert on[0].record["settings"]["anchor_follow_defer_final_jacobian"] is True
+
+
+def test_supplied_state_deferral_states_its_one_record_difference(monkeypatch):
+    """A refit whose move is not kept and whose final Jacobian would fail: the option off records the refit as
+    converged_no_final_jacobian (a solver drop), the option on never makes that Jacobian and records it converged and
+    not kept on the data.  The returned fit is the same."""
+    off, on = _pair_state(monkeypatch, [1.0, 0.5, 0.25, 0.6], (3,))
+    a, b = off[0].record["anchor_follow"]["steps"], on[0].record["anchor_follow"]["steps"]
+    assert a[3]["status"] == "converged_no_final_jacobian" and "solver_drop" in a[3]
+    assert b[3]["status"] == "converged" and not b[3]["kept"] and "solver_drop" not in b[3]
+    assert repr(a[:3]) == repr(b[:3])
+    (ra, fa), (rb, fb) = off, on
+    assert ra.status == rb.status and np.array_equal(ra.theta, rb.theta) and repr(ra.chi2) == repr(rb.chi2)
+    assert np.array_equal(ra.covariance, rb.covariance, equal_nan=True) and fa.target == fb.target == 2
+    assert "would have failed" in FIT.SUPPLIED_STATE_DEFERRAL_RULE
+
+
+def test_defer_box_completes_to_the_fit_made_without_it(monkeypatch):
+    """``reconstruct(..., defer_box=)`` (the series re-test's reference fit: a supplied state, no moves): the fit comes
+    back without its final Jacobian, and its completion is the fit the call without the box returns, records
+    included; the box is refused elsewhere."""
+    kin, src = _kin()
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    st = FIT.FitSettings(free=SAW_FREE, anchor_follow=False)
+    got = []
+    for box in (None, {}):
+        fm = FakeFMAnchor([1.0])
+        _install_anchor_state(monkeypatch, fm)
+        r = FIT.reconstruct(fm, kin, src, cfg, st, params0=dict(s_bs=0.5), state_fn=lambda lag, params=None: None,
+                            **({} if box is None else dict(defer_box=box)))
+        if box is not None:
+            assert "complete" in box and np.isnan(r.sigma).all() and r.record["final_jacobian"]["deferred"]
+            n_before = fm.n_solves
+            r = box.pop("complete")()
+            assert fm.n_solves > n_before
+        got.append((r, fm))
+    (a, fa), (b, fb) = got
+    assert a.status == b.status and np.array_equal(a.theta, b.theta) and np.array_equal(a.sigma, b.sigma)
+    assert np.array_equal(a.covariance, b.covariance) and repr(a.chi2) == repr(b.chi2)
+    assert fa.n_solves == fb.n_solves and fa.theta_state == fb.theta_state
+    for key in ("n_solves", "iterations", "final_stopping_tests", "stopping_summary", "flags", "ramp", "placement",
+                "settings", "final_jacobian"):
+        assert repr(a.record.get(key)) == repr(b.record.get(key)), key
+    fn = lambda lag, params=None: None                                     # noqa: E731
+    for st_bad, fn_bad in ((FIT.FitSettings(free=SAW_FREE, anchor_follow=False), None),
+                           (FIT.FitSettings(free=SAW_FREE, anchor_follow=True), fn),
+                           (FIT.FitSettings(free=SAW_FREE, anchor_follow=False,
+                                            anchor_follow_defer_final_jacobian=False), fn)):
+        fm = FakeFMAnchor([1.0])
+        _install_anchor_state(monkeypatch, fm)
+        with pytest.raises(ValueError, match="defer_box"):
+            FIT.reconstruct(fm, kin, src, cfg, st_bad, params0=dict(s_bs=0.5), state_fn=fn_bad, defer_box={})

@@ -290,6 +290,37 @@ def setup_export_solver(env, mesh, order, F0, vsc, lcfs_cut_cells, solver_maxits
     return gs, dict(order=order, n_nodes=int(gs.np), cut_cells=cut, solver_maxits=maxits)
 
 
+#: How a time series holds its export solver (:func:`held_export_solver`; ``series_solver`` of the set-up record).
+HELD_EXPORT_SOLVER_RULE = ("one export solver for the export solves of a time series: the TokaMaker object on the "
+                           "export mesh is set up at the first export and its equilibrium as set up is kept; every "
+                           "later export puts that equilibrium back (replace_eq) before its own calls, so each export "
+                           "solve starts from the state of a newly set-up solver (F0 enters with each solve's "
+                           "profiles, as in every export)")
+
+
+def held_export_solver(held, key, setup):
+    '''One export solver for several export solves (a time series, :data:`HELD_EXPORT_SOLVER_RULE`).
+
+    @param held A dict kept by the caller over the exports (empty at the first)
+    @param key The set-up's arguments (mesh, order, VSC gains, cut cells, iteration limit); a different key on a later
+    export is refused (ValueError)
+    @param setup Called once, at the first export: returns ``(gs, record)`` (:func:`setup_export_solver`)
+    @result ``(gs, record)``: the solver, its equilibrium as set up (put back on every later export), and the set-up
+    record with ``series_solver`` (built at this export or not, the export's number, the rule)
+    '''
+    built = "gs" not in held
+    if built:
+        gs, rec = setup()
+        held.update(key=key, gs=gs, record=rec, eq0=gs.copy_eq(), n=0)
+    elif held["key"] != key:
+        raise ValueError("held export solver: the set-up differs from the one the solver was built with")
+    else:
+        held["gs"].replace_eq(held["eq0"])
+    held["n"] += 1
+    return held["gs"], dict(held["record"], series_solver=dict(built_at_this_export=built, export_number=held["n"],
+                                                               rule=HELD_EXPORT_SOLVER_RULE))
+
+
 def _settings(gs):
     g = gs.settings
     return dict(nl_tol=float(g.nl_tol), urf=float(g.urf), maxits=int(g.maxits))
