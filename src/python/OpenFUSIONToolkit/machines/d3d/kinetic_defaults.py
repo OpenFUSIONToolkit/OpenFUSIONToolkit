@@ -78,8 +78,9 @@ KINETIC_DEFAULTS = {
                                                     "all of them in 0..1 merged into the profile grid with their own "
                                                     "values, and those with psi_N in 0.9..0.995 into the physics grid "
                                                     "and the solver knots (a uniform point within the knot rule's "
-                                                    "min_gap of a file point is the one removed; no file point is "
-                                                    "dropped); False: the uniform grids alone (the earlier grids)"),
+                                                    "min_gap of a file point is the one removed, the ends 0 and 1 "
+                                                    "stay; no file value is dropped); False: the uniform grids "
+                                                    "alone (the earlier grids)"),
     "profile_fit_time_axis": dict(value=(1, "ms"), source="the profile fits' time dimension and its unit when the "
                                                           "file states none (OMAS d3d core-profiles mapping: "
                                                           "dim_of(node, 1) in ms)"),
