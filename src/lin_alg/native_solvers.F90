@@ -3372,7 +3372,7 @@ DO i=1,self%nlocal
       self%blocks(i)%inv(j,k)=Amat(ABS(self%blocks(i)%ind(j)),ABS(self%blocks(i)%ind(k)))
     END DO
   END DO
-  CALL lapack_matinv(n,self%blocks(i)%inv,info)
+  CALL lapack_matinv(n,self%blocks(i)%inv,info,pm=.FALSE.)
   IF(info/=0)nfail=nfail+1
 END DO
 IF(nfail>0)CALL oft_abort('Block inversion failed','dense_cbjprecond_setup',__FILE__)
