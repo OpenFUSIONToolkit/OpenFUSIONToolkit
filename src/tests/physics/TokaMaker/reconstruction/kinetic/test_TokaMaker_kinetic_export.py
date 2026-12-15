@@ -6,7 +6,7 @@
 """TokaMaker tests: the export solve of a kinetic fit's final state on a second mesh (``TokaMaker.kinetic.export``).
 
 Without the solver: the export state written to a file and read back is the same bit for bit; a snapshot without
-solve inputs, a state of another layout version and the summary differences.
+solve inputs, a state of another layout version and the summary differences; the pin rows of the coils that have no
 
 With the solver (slow; one child interpreter per run, ``OFT_env`` being a per-process singleton): the in-code
 synthetic L-mode slice of ``kinetic_fit_testing`` solved once by the forward model in generation mode on a coarse
@@ -93,6 +93,98 @@ def test_summary_differences():
     d = X.summary_differences(a, b)
     assert d["Ip"] == 1.0 and d["q_0"] is None and d["P_ax"] == 0.0
     assert d["R_sep_outboard_midplane_mm"] == pytest.approx(0.1, rel=1e-9)
+
+
+def _pin_meta():
+    '''Coil metadata of an export state: E1 has a fitted row, H1 hard bounds, F1A and F9A (a coil of the
+    vertical-stability coil) neither; plus the VSC gauge row.'''
+    return dict(coil_currents={"E1": -1.8e4, "F1A": 2.5e5, "F9A": -1.0e5 / 3.0, "H1": 7.0},
+                coil_regs=[dict(coffs={"E1": 1.0}, target=-1.79e4, weight=1.4e3),
+                           dict(coffs={"#VSC": 1.0}, target=0.0, weight=1.0e2)],
+                coil_bounds={"H1": [7.0 - 1e-3, 7.0 + 1e-3]}, vsc=dict(_VSC))
+
+
+def test_export_pin_rows_hold_every_coil_without_row_or_bounds():
+    '''export_pin_rows: one row per coil that has neither a single-coil row nor bounds, target = its fitted (total)
+    current, weight 1/(mu0 EXPORT_PIN_SIGMA_A) (1 per ampere), the VSC gain as the #VSC coefficient of a coil of the
+    vertical-stability coil; no row when every coil has a row or bounds.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
+    m = _pin_meta()
+    rows = X.export_pin_rows(m)
+    assert [r["coil"] for r in rows] == ["F1A", "F9A"]
+    w = 1.0 / (4.0e-7 * np.pi * X.EXPORT_PIN_SIGMA_A)
+    assert all(r["weight"] == pytest.approx(w, rel=1e-15) for r in rows)
+    assert rows[0]["coffs"] == {"F1A": 1.0} and rows[0]["target"] == 2.5e5
+    assert rows[1]["coffs"] == {"F9A": 1.0, "#VSC": 1.0} and rows[1]["target"] == -1.0e5 / 3.0
+    assert rows[0]["weight"] * 4.0e-7 * np.pi * 1.0 == pytest.approx(1.0 / X.EXPORT_PIN_SIGMA_A, rel=1e-15)
+    m["coil_regs"] = m["coil_regs"] + [dict(coffs={"F1A": 1.0}, target=0.0, weight=1.0),
+                                       dict(coffs={"F9A": 1.0, "#VSC": 1.0}, target=0.0, weight=1.0)]
+    assert X.export_pin_rows(m) == []
+
+
+class _MockExportSolver:
+    '''Stand-in for the export solver: records the coil rows handed to it; the solve leaves coil currents shifted
+    by ``shift`` [A].'''
+
+    def __init__(self, names, shift):
+        self.settings = SimpleNamespace(nl_tol=1e-6, urf=0.2, maxits=40)
+        self.coil_sets = {n: {} for n in names}
+        self.shift, self.terms, self.calls = dict(shift), None, []
+
+    def coil_reg_term(self, coffs, target=0.0, weight=1.0):
+        return SimpleNamespace(coffs=dict(coffs), target=float(target), weight=float(weight))
+
+    def set_coil_reg(self, reg_terms=None):
+        self.terms = list(reg_terms)
+
+    def set_coil_currents(self, cur):
+        self.cur = dict(cur)
+
+    def get_coil_currents(self):
+        return {k: v + self.shift.get(k, 0.0) for k, v in self.cur.items()}, None
+
+    def solve(self, return_its=False):
+        return 0, 3
+
+    def __getattr__(self, name):          # set_targets, set_profiles, set_isoflux_constraints, set_coil_bounds, set_psi
+        if name.startswith("set_"):
+            return lambda *a, **k: self.calls.append(name)
+        raise AttributeError(name)
+
+
+def test_run_export_solve_adds_the_pin_rows_and_records_them(monkeypatch):
+    '''run_export_solve: the fit's rows first, unchanged except single-coil targets = fitted currents, then the pin
+    rows of export_pin_rows; the record names the pinned coils, the rule and weight, every coil's export minus fitted
+    current and the pinned coils' largest departure.  With every coil covered by a row or bounds, the rows handed to
+    the solver are exactly the fit's rows (no pin row).'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
+    monkeypatch.setattr(X._fw, "parse_history",
+                        lambda text: dict(ok=True, residuals=[1e-7], n=3, n_blocks=1))
+    s = _state(np.random.default_rng(517))
+    s["meta"].update(_pin_meta())
+    gs = _MockExportSolver(s["meta"]["coil_currents"], shift={"F1A": 0.25, "E1": -3.0, "F9A": -0.5})
+    rec = X.run_export_solve(gs, s)
+    assert rec["converged"] and rec["iterations"] == 3
+    t = gs.terms
+    assert len(t) == 4 and t[0].coffs == {"E1": 1.0} and t[0].target == -1.8e4 and t[0].weight == 1.4e3
+    assert t[1].coffs == {"#VSC": 1.0} and t[1].target == 0.0 and t[1].weight == 1.0e2
+    pins = X.export_pin_rows(s["meta"])
+    assert [(x.coffs, x.target, x.weight) for x in t[2:]] == [(p["coffs"], p["target"], p["weight"]) for p in pins]
+    cp = rec["coil_pins"]
+    assert cp["pinned"] == ["F1A", "F9A"] and cp["vsc_aware"] == ["F9A"] and cp["rule"] == X.EXPORT_PIN_RULE
+    assert cp["equivalent_sigma_A"] == X.EXPORT_PIN_SIGMA_A and cp["weight"] == pins[0]["weight"]
+    assert cp["max_abs_change_A"] == pytest.approx(0.5, abs=1e-9)
+    ch = rec["coil_change_A"]
+    assert ch["by_coil"]["E1"] == pytest.approx(-3.0, abs=1e-9) and ch["max_abs"] == pytest.approx(3.0, abs=1e-9)
+    # every coil covered: the rows are the fit's rows, nothing added
+    s["meta"]["coil_regs"] = s["meta"]["coil_regs"] + [dict(coffs={"F1A": 1.0}, target=0.0, weight=2.0),
+                                                       dict(coffs={"F9A": 1.0, "#VSC": 1.0}, target=0.0, weight=3.0)]
+    gs2 = _MockExportSolver(s["meta"]["coil_currents"], shift={})
+    rec2 = X.run_export_solve(gs2, s)
+    assert [(x.coffs, x.weight) for x in gs2.terms] == [(r["coffs"], r["weight"]) for r in s["meta"]["coil_regs"]]
+    assert rec2["coil_pins"]["pinned"] == [] and rec2["coil_pins"]["max_abs_change_A"] is None
+
+
 def test_score_state_scores_the_given_solver(monkeypatch):
     '''score_state (the export re-score's evaluation): the fit's residual_vector on the forward model's own solver
     (gs None) or on another solver, with the forward model's orientation map; chi^2 by group and in total as the fit

@@ -29,6 +29,13 @@ nonlinear tolerance, relaxation and iteration limit checked equal to those of th
 rows, bounds and currents, the starting psi, and ONE ``solve``.  Converged means converged as TokaMaker reports it;
 a solve that is not converged is reported with the solver's message and is never repeated with other settings.
 
+Every coil is held at its fitted current in the export (nothing is fitted again): a coil with a single-coil row in
+the fit keeps that row (target = its fitted current), a coil with hard bounds in the fit keeps them, and every other
+coil (role ``"free"`` in the fit: no row, no bounds) gets a pin row at its fitted current (:func:`export_pin_rows`,
+:data:`EXPORT_PIN_SIGMA_A`).  Without the pin rows the separatrix isoflux rows, which are flux differences, leave such
+coils free along directions that add a nearly uniform flux; a small isoflux residual from the change of mesh then
+moves them by kA and shifts the flux of the whole export.
+
 The export solve runs in the same process as the fit, on a second TokaMaker object: the TokaMaker objects are
 independent instances (each holds its own mesh, finite-element space, settings and equilibrium); the one
 process-wide solver setting is the print switch ``settings.pm``, which every TokaMaker object leaves on by default
@@ -57,6 +64,45 @@ _N_BISECT = 40
 _RAY_SAMPLES = (0.01, 1.6, 1e-3)
 #: The array entries of an export state (the rest is JSON-ready metadata).
 STATE_ARRAYS = ("jphi_x", "jphi_y", "pprime_x", "pprime_y", "separatrix", "psi_start")
+#: Equivalent sigma [A] of the export's pin rows (:func:`export_pin_rows`): weight = 1 / (mu0 sigma), the form of the
+#: fit's measurement rows of "fitted" coils (``lambda / (mu0 sigma)``), so a pin row contributes 1 per ampere of
+#: departure from the fitted current.  Grounds: (1) stiff against the rest of the coil solve: the fit's E-coil rows
+#: (sigma of several hundred A) contribute about 2e-3 per ampere and the largest singular value of the separatrix
+#: isoflux rows was measured at about 1.4e-2 per ampere on a free-F-coil slice, so a pinned coil is about 70 times
+#: stiffer than anything else in the solve and the isoflux residual of a mesh change is taken up by the coils with
+#: measurement rows; (2) conditioning: a pin row at about this stiffness (1.26 per ampere) brought the condition
+#: number of the coil solve on that slice from 5.1e4 (pinned coils free) to 2.3e3, while a pin as stiff as the 1 mA
+#: bounds of "held" coils (sigma 1 mA) would raise it about a thousandfold in the unregularized normal equations of
+#: the solve.  The departure of each coil from its fitted current is recorded after the solve.
+EXPORT_PIN_SIGMA_A = 1.0
+#: Rule of the pin rows (stated in the record).
+EXPORT_PIN_RULE = ("every coil with no single-coil row and no bounds in the fit's coil solve gets a row at its fitted "
+                   "(total) current, weight 1/(mu0 EXPORT_PIN_SIGMA_A); the row acts on the coil's total current "
+                   "including its share of the vertical-stability coil (coefficient = its gain), as the fit's rows of "
+                   "fitted coils do")
+
+
+def export_pin_rows(meta):
+    '''The pin rows of the export solve (module docstring): ``[{"coil", "coffs", "target", "weight"}]`` for every coil
+    of ``meta["coil_currents"]`` that no single-coil row of ``meta["coil_regs"]`` names and ``meta["coil_bounds"]``
+    does not bound, in sorted coil order; target = the coil's fitted current, weight = 1/(mu0
+    :data:`EXPORT_PIN_SIGMA_A`), coefficients ``{coil: 1}`` plus ``{"#VSC": gain}`` for a coil of the
+    vertical-stability coil (``meta["vsc"]``).'''
+    named = set()
+    for r in meta["coil_regs"]:
+        named.update(k for k in r["coffs"] if k != "#VSC")
+    held = set(meta.get("coil_bounds") or {})
+    vsc = {str(k): float(v) for k, v in dict(meta.get("vsc") or {}).items()}
+    w = 1.0 / (_fw.MU0 * EXPORT_PIN_SIGMA_A)
+    rows = []
+    for n in sorted(str(k) for k in meta["coil_currents"]):
+        if n in named or n in held:
+            continue
+        coffs = {n: 1.0}
+        if vsc.get(n, 0.0) != 0.0:
+            coffs["#VSC"] = vsc[n]
+        rows.append(dict(coil=n, coffs=coffs, target=float(meta["coil_currents"][n]), weight=w))
+    return rows
 
 
 class ExportSolveRefused(ValueError):
@@ -219,7 +265,9 @@ def run_export_solve(gs, state):
     '''ONE solve of the export state on the export solver ``gs`` (:func:`setup_export_solver`), in the fit's profile
     form (module docstring).  Returns the record: ``converged`` (as TokaMaker reports it), ``error`` (the solver's
     message, None when converged), ``iterations``, ``final_residual`` and the residual history summary (from the
-    solver's printed output), ``solver_settings`` (checked equal to the fit's), ``solve_wall_s``.'''
+    solver's printed output), ``solver_settings`` (checked equal to the fit's), ``solve_wall_s``, ``coil_pins`` (the
+    pin rows of :func:`export_pin_rows`: rule, weight, pinned coils, their largest departure from the fitted current
+    after the solve) and ``coil_change_A`` (every coil's export minus fitted current; records only).'''
     meta = state["meta"]
     now = _settings(gs)
     want = {k: (int(v) if k == "maxits" else float(v)) for k, v in meta["solver_settings"].items()}
@@ -243,6 +291,9 @@ def run_export_solve(gs, state):
             raise ExportSolveRefused(f"a coil row names more than one coil ({nm}): no fitted target for it")
         tgt = float(tot[nm[0]]) if nm else float(r["target"])
         regs.append(gs.coil_reg_term(dict(r["coffs"]), target=tgt, weight=float(r["weight"])))
+    pins = export_pin_rows(meta)
+    for p in pins:
+        regs.append(gs.coil_reg_term(dict(p["coffs"]), target=p["target"], weight=p["weight"]))
     gs.set_coil_reg(reg_terms=regs)
     gs.set_coil_bounds(dict(meta["coil_bounds"]) or None)
     gs.set_coil_currents({k: float(v) for k, v in tot.items()})
@@ -265,10 +316,32 @@ def run_export_solve(gs, state):
                solver_settings=now, solve_wall_s=round(wall, 4),
                calls="set_targets(Ip, pax); set_profiles(ffp jphi-linterp, pp linterp, foffset); "
                      "set_isoflux_constraints(separatrix, fit's anchor weight); set_coil_reg(fit's rows, single-coil "
-                     "targets = fitted currents); set_coil_bounds; set_coil_currents(fitted); set_psi(start); solve")
+                     "targets = fitted currents; pin rows of the coils without row or bounds); set_coil_bounds; "
+                     "set_coil_currents(fitted); set_psi(start); solve")
+    rec["coil_pins"] = dict(rule=EXPORT_PIN_RULE, equivalent_sigma_A=EXPORT_PIN_SIGMA_A,
+                            weight=(pins[0]["weight"] if pins else 1.0 / (_fw.MU0 * EXPORT_PIN_SIGMA_A)),
+                            pinned=[p["coil"] for p in pins],
+                            vsc_aware=[p["coil"] for p in pins if "#VSC" in p["coffs"]])
+    rec["coil_change_A"] = _coil_change(gs, tot) if err is None else None
+    if rec["coil_change_A"] is not None and "error" not in rec["coil_change_A"]:
+        ch = rec["coil_change_A"]["by_coil"]
+        rec["coil_pins"]["max_abs_change_A"] = (max(abs(ch[n]) for n in rec["coil_pins"]["pinned"])
+                                                if pins else None)
     if err is not None:
         rec["output_tail"] = cap.text[-3000:]
     return rec
+
+
+def _coil_change(gs, fitted):
+    '''RECORD that steers nothing: each coil's (total) current after the export solve minus its fitted current [A],
+    and the largest absolute change; a failure is stated, never raised.'''
+    try:
+        cur, _ = gs.get_coil_currents()
+        d = {str(k): float(v) - float(fitted[str(k)]) for k, v in dict(cur).items() if str(k) in fitted}
+        return dict(by_coil=d, max_abs=(max(abs(v) for v in d.values()) if d else None),
+                    rule="export (total) coil current minus the fitted current, A")
+    except Exception as exc:  # noqa: BLE001 -- a record
+        return dict(error=f"{type(exc).__name__}: {str(exc)[:300]}")
 
 
 def equilibrium_summary(gs):
