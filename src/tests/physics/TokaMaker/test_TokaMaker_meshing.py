@@ -177,3 +177,94 @@ def test_split_region_auto_boundary():
     assert result['areas']['WALL'] == pytest.approx(polygon_area(split_wall), rel=1.E-10)
     assert result['areas']['AIR'] == pytest.approx(
         result['box_area']-plasma_area-polygon_area(split_vv)-polygon_area(split_wall), rel=1.E-10)
+
+
+def run_conductor_mesh(extents,conductors,plasma_rect,mp_q):
+    '''Mesh conductor polygons, added in the order given as (name, points), and a plasma rectangle
+    (rc, zc, w, h) with an automatic boundary'''
+    gs_mesh = gs_Domain(**extents)
+    gs_mesh.define_region('air',0.2,'boundary')
+    gs_mesh.define_region('plasma',0.1,'plasma')
+    for name, _ in conductors:
+        if name.upper() not in gs_mesh.region_info:
+            gs_mesh.define_region(name,0.05,'conductor',eta=1.E-6)
+    for name, pts in conductors:
+        gs_mesh.add_polygon(pts,name,parent_name='air')
+    gs_mesh.add_rectangle(*plasma_rect,'plasma',parent_name='air')
+    mp_q.put(mesh_region_areas(gs_mesh))
+
+
+# Conductor whose first segment (its right edge) is partly shared with a second, shorter conductor
+seg0_a = np.array([[1.0,0.0],[1.0,0.5],[1.0,1.0],[1.0,1.5],[0.5,1.5],[0.5,0.0]])
+seg0_b = np.array([[1.0,1.5],[1.0,1.0],[1.5,1.0],[1.5,1.5]])
+# Conductors sharing part of a straight edge, where each also extends past the other along it
+overhang_a = np.array([[1.0,0.0],[1.5,0.0],[2.0,0.0],[2.5,0.0],[2.5,1.0],[1.0,1.0]])
+overhang_b = np.array([[3.0,0.0],[2.5,0.0],[2.0,0.0],[2.0,-0.5],[3.0,-0.5]])
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize('extents,conductors,plasma_rect', (
+    ({'rextent': 3.0, 'zextents': [-1.0, 3.0]}, (('a',seg0_a),('b',seg0_b)), (2.2,-0.3,0.4,0.6)),
+    ({'rextent': 4.0, 'zextents': [-1.0, 2.0]}, (('a',overhang_a),('b',overhang_b)), (0.5,1.5,0.4,0.4)),
+    ({'rextent': 4.0, 'zextents': [-1.0, 2.0]}, (('b',overhang_b),('a',overhang_a)), (0.5,1.5,0.4,0.4))
+), ids=('split_first_segment','overhang','overhang_reversed'))
+def test_partially_shared_edges(extents,conductors,plasma_rect):
+    '''Regions sharing part of an edge must each keep their full area.
+
+    Previously splitting segment 0 added its pieces to a region twice (as 0 and -0), a new segment's part
+    beyond a longer shared segment was dropped, and a corner partway along another region's segment could be
+    duplicated by resampling. Either a region was left open and merged with its neighbour, or Triangle crashed.
+    '''
+    result = mp_run(run_conductor_mesh,(extents,conductors,plasma_rect))
+    assert result is not None
+    assert result['unassigned'] == 0
+    plasma_area = plasma_rect[2]*plasma_rect[3]
+    assert result['areas']['PLASMA'] == pytest.approx(plasma_area, rel=1.E-10)
+    cond_area = 0.0
+    for name, pts in conductors:
+        assert result['areas'][name.upper()] == pytest.approx(polygon_area(pts), rel=1.E-10)
+        cond_area += polygon_area(pts)
+    assert result['areas']['AIR'] == pytest.approx(result['box_area']-plasma_area-cond_area, rel=1.E-10)
+
+
+def run_gap_mesh(define_gap,mp_q):
+    '''Mesh a plasma inside a vessel made of two halves, with or without a region for the gap between them'''
+    gs_mesh = gs_Domain(rextent=2.5,zextents=[-1.5,1.5])
+    gs_mesh.define_region('air',0.2,'boundary')
+    gs_mesh.define_region('plasma',0.05,'plasma')
+    gs_mesh.define_region('vv',0.05,'conductor',eta=1.E-6)
+    gs_mesh.add_polygon(gap_vv,'vv',parent_name='air')
+    gs_mesh.add_polygon(gap_vv[::-1,:]*[1.0,-1.0],'vv',parent_name='air')
+    gs_mesh.add_rectangle(1.25,0.0,0.6,1.0,'plasma',parent_name='air')
+    if define_gap:
+        gs_mesh.define_region('vac',0.1,'vacuum')
+        gs_mesh.add_enclosed([0.8,0.0],'vac')
+    try:
+        mp_q.put(mesh_region_areas(gs_mesh))
+    except ValueError as err:
+        mp_q.put({'error': str(err)})
+
+
+# Upper half of a vessel; the lower half is its mirror image
+gap_vv = np.array([[0.5,0.0],[0.6,0.0],[0.6,0.9],[1.9,0.9],[1.9,0.0],[2.0,0.0],[2.0,1.0],[0.5,1.0]])
+
+
+@pytest.mark.coverage
+def test_undefined_region_error():
+    '''An area with no region defined for it must raise an error, not be filled by the region enclosing it.
+
+    The gap between the plasma and the vessel is enclosed only by the boundary region, but is cut off from it
+    by the vessel, so it must be left unassigned unless a region is defined for it.
+    '''
+    result = mp_run(run_gap_mesh,(False,))
+    assert result is not None
+    assert 'unclaimed region' in result.get('error','')
+    result = mp_run(run_gap_mesh,(True,))
+    assert result is not None
+    assert result['unassigned'] == 0
+    vv_area = 2.0*polygon_area(gap_vv)
+    gap_area = 1.3*1.8 - 0.6
+    assert result['areas']['PLASMA'] == pytest.approx(0.6, rel=1.E-10)
+    assert result['areas']['VV'] == pytest.approx(vv_area, rel=1.E-10)
+    assert result['areas']['VAC'] == pytest.approx(gap_area, rel=1.E-10)
+    assert result['areas']['AIR'] == pytest.approx(result['box_area']-0.6-vv_area-gap_area, rel=1.E-10)
