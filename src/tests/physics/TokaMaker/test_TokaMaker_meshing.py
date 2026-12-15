@@ -3,10 +3,12 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-# TokaMaker tests: pure-Python mesh domain setup (extents, region definitions, JSON round-trip)
+# TokaMaker tests: mesh domain setup (extents, region definitions, JSON round-trip) and meshing of regions
+# that share part of a boundary segment
 import numpy as np
 import pytest
-import tokamaker_testing  # noqa: F401 (adds the OFT python package to the path)
+from tokamaker_testing import mp_run
+from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
 
 
@@ -106,15 +108,8 @@ def polygon_area(contour):
     return 0.5*abs(np.dot(contour[:,0],np.roll(contour[:,1],-1)) - np.dot(contour[:,1],np.roll(contour[:,0],-1)))
 
 
-@pytest.mark.coverage
-@pytest.mark.parametrize('case', SHARED_SEGMENT_CASES.keys())
-@pytest.mark.parametrize('reverse', (False, True))
-def test_partial_shared_segments(case, reverse):
-    '''Regions that share part of a boundary segment must each mesh to their own area, whichever is added first.
-
-    Previously a region whose segment only partly overlapped one already added lost the
-    non-shared pieces of its boundary, so its seed point could land outside it.
-    '''
+def run_shared_segment_case(case,reverse,mp_q):
+    # Mesh the case and return the meshed and exact area of each region
     geom = SHARED_SEGMENT_CASES[case]
     order = ['A', 'B'][::-1] if reverse else ['A', 'B']
     gs_mesh = gs_Domain(rextent=2.0, zextents=[-1.0, 1.0])
@@ -132,6 +127,25 @@ def test_partial_shared_segments(case, reverse):
     d1 = mesh_pts[mesh_lc[:,1],:] - mesh_pts[mesh_lc[:,0],:]
     d2 = mesh_pts[mesh_lc[:,2],:] - mesh_pts[mesh_lc[:,0],:]
     cell_area = 0.5*np.abs(d1[:,0]*d2[:,1] - d1[:,1]*d2[:,0])
+    areas = {}
     for name, contour in geom.items():
         reg_area = cell_area[mesh_reg == gs_mesh.region_info[name.upper()]['id']].sum()
-        assert np.isclose(reg_area, polygon_area(contour), rtol=1.E-8, atol=0.0), name
+        areas[name] = (reg_area, polygon_area(contour))
+    mp_q.put(areas)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize('case', SHARED_SEGMENT_CASES.keys())
+@pytest.mark.parametrize('reverse', (False, True))
+def test_partial_shared_segments(case, reverse):
+    '''Regions that share part of a boundary segment must each mesh to their own area, whichever is added first.
+
+    Previously a region whose segment only partly overlapped one already added lost the
+    non-shared pieces of its boundary, so its seed point could land outside it. Meshing runs in
+    a child process so that a crash in the Triangle library fails only this test.
+    '''
+    areas = mp_run(run_shared_segment_case,(case,reverse))
+    assert areas is not None, 'Meshing failed or crashed'
+    for name, (reg_area, exact_area) in areas.items():
+        assert np.isclose(reg_area, exact_area, rtol=1.E-8, atol=0.0), name
