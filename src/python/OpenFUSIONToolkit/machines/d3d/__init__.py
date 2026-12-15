@@ -162,6 +162,7 @@ __all__ = [
     # one-call route
     "fetch_kinetic", "fit_kinetic_slice", "kinetic_case", "KineticCase", "KineticSliceFit", "KineticFitRefused",
     "KineticInputMissing", "KineticOverrideRefused", "SolverOutputBuffered",
+     "ExportSolveWarning", "PfileWriteWarning", "FIT_MESH_GFILE", "EXPORT_STATE_FILE",
     "KfileGenerationError", "TreeNotFound", "compose_kfile_generation", "compose_tree_check", "edit_snap_namelist", "kfile_name", "device_for_discharge",
     "resolve_settings", "EFIT_SETUP_DEFAULT", "EFIT_EXECUTABLE_DEFAULT", "EFIT_GRID_DEFAULT", "MSE_USECER_DEFAULT",
     "MSE_CERTREE_DEFAULT", "PROFILE_SOURCES", "KFILE_KINDS",
