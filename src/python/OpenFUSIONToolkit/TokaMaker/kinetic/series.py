@@ -884,7 +884,7 @@ def _slice_record(fm, res, sl, label, extra=None):
     summ = None
     if ms is not None and res.converged:
         groups = [g for g in ("flux_loop", "bpol_probe", "ip", "pf_current", "mse") if g in ms.groups]
-        tab = score(fm.gs, ms, groups=groups)
+        tab = score(fm.gs, ms, groups=groups, orientation=_fit._score_map(fm))
         # headline scores without the coils the source left free (reported apart), and the degrees of freedom with
         # the coil solve's effective parameter count (forward.ForwardModel.inner_dof) on these channels
         roles = {n: v.get("role") for n, v in (getattr(fm, "rows_record", {}) or {}).get("coils", {})
@@ -1933,7 +1933,7 @@ def _standing_change_record(amps, amps0, n_absorbed, sigmas):
 def mse_by_radius(fm, ms):
     """chi^2/N of the MSE chords of the solver's present equilibrium by ``|R - R_axis|`` class
     (:data:`MSE_RADIAL_CLASSES_M`)."""
-    tab = score(fm.gs, ms, groups=["mse"])
+    tab = score(fm.gs, ms, groups=["mse"], orientation=_fit._score_map(fm))
     g = ms.groups["mse"]
     use = np.asarray(tab.used("mse"), bool)
     res = np.asarray(tab.residual("mse"), float)

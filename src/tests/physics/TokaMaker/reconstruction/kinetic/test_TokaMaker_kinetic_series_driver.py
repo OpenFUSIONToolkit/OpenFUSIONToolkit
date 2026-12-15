@@ -381,7 +381,8 @@ def test_series_slice_counts_the_parameters_of_the_fit_it_scores(monkeypatch):
     unfitted slice.  The scorer is stubbed (the mocked forward model has no equilibrium to score); the count passed
     to ``chi2_report`` is what is checked."""
     seen = []
-    monkeypatch.setattr(SE, "score", lambda gs, ms, groups=None: SimpleNamespace(model={}, excluded={}, notes=[]))
+    monkeypatch.setattr(SE, "score", lambda gs, ms, groups=None, orientation=None:
+                        SimpleNamespace(model={}, excluded={}, notes=[]))
     monkeypatch.setattr(SE._fit, "headline_summary", lambda tab, ms, roles: {})
     monkeypatch.setattr(SE._fit, "ip_record", lambda *a, **k: None)
     monkeypatch.setattr(SE, "flux_offset_record", lambda tab: None)
@@ -938,7 +939,8 @@ def _auto_start(monkeypatch, groups, initial="auto", status="converged"):
     fm = FakeFM(dict(pred=lag))
     st0 = _steady(lag, IP0)
     _install(monkeypatch, fm, st0, lambda f: f.lags["pred"])
-    monkeypatch.setattr(SE, "score", lambda gs, ms, groups=None: SimpleNamespace(model={}, excluded={}, notes=[]))
+    monkeypatch.setattr(SE, "score", lambda gs, ms, groups=None, orientation=None:
+                        SimpleNamespace(model={}, excluded={}, notes=[]))
     monkeypatch.setattr(SE._fit, "headline_summary", lambda tab, ms, roles: {})
     monkeypatch.setattr(SE._fit, "ip_record", lambda *a, **k: None)
     monkeypatch.setattr(SE, "flux_offset_record", lambda tab: None)
@@ -1280,3 +1282,53 @@ def test_first_slice_fit_frees_the_pressure_factor_by_default(monkeypatch):
         assert r["pressure_factor_fit"]["fitted"] is False and r["pressure_factor_fit"]["sigma"] is None
     assert [t["fitted"] for t in out["pressure_factor_trace"]] == [True, False, False]
     assert [t["time"] for t in out["pressure_factor_trace"]] == [0.0, 0.02, 0.04]
+
+
+# ---------------------------------------------------------------- scoring in the discharge's orientation
+class _Scored(Exception):
+    """Raised by the score stand-in once the orientation check has passed (nothing after the score is under test)."""
+
+
+def _sign_measurements(ip_sign):
+    """A measurement set whose only group is the measured plasma current, of sign ``ip_sign``."""
+    from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import ConstraintGroup, MeasurementSet
+    ipg = ConstraintGroup(name="ip", labels=["ip"], measured=np.array([ip_sign * IP0]), sigma=np.array([1e3]),
+                          valid=np.array([True]), geometry={}, meta=dict(sigma_model="synthetic_test"))
+    return MeasurementSet("synthetic", 0.0, 0.01, {"ip": ipg})
+
+
+@pytest.mark.parametrize("ip_sign,f0_sign", [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)])
+def test_series_scores_in_the_forward_models_orientation(monkeypatch, ip_sign, f0_sign):
+    """The series scores the solver's equilibrium (solved with Ip > 0) with the forward model's orientation map, as
+    the single-slice fit does: the slice record and the MSE-by-radius record of the steady-state check reach the
+    score with the map, and the score's orientation check (the measured Ip's sign against the equilibrium's sign
+    times the map) passes for all four sign combinations.  Without the map a slice with Ip < 0 is refused there.
+    For Ip > 0 the map is None (the score's identity), so nothing changes for such a discharge."""
+    from OpenFUSIONToolkit.TokaMaker.kinetic import score as SC
+    fm = FakeFM({}, F0=f0_sign * GEO.F0)
+    fm.orientation = OR.Orientation.from_values(ip_sign * IP0, fm.F0, source="test stand-in")
+    fm.score_map = lambda: None if fm.orientation.is_identity else fm.orientation.score_map()
+    fm.get_globals = lambda: (IP0,)          # the solved equilibrium: positive current
+    seen = []
+
+    def score(eq, ms, groups=None, orientation=None, **kw):
+        seen.append(orientation)
+        raise _Scored(SC.resolve_orientation(eq, ms, orientation))
+
+    monkeypatch.setattr(SE, "score", score)
+    ms = _sign_measurements(ip_sign)
+    sl = SE.SliceData(time=0.0, measurements=ms, reference_boundary=np.zeros((8, 2)), kinetics=None, sources=_src(),
+                      label="s0", meta=dict(ip=ip_sign * IP0))
+    res = SimpleNamespace(converged=True)
+    with pytest.raises(_Scored) as rec:
+        SE._slice_record(fm, res, sl, "s0")
+    with pytest.raises(_Scored) as mse:
+        SE.mse_by_radius(fm, ms)
+    want = None if ip_sign > 0 else {"sign_ip": -1.0, "sign_bt": 1.0}
+    assert seen == [want, want]
+    for frame in (rec.value.args[0], mse.value.args[0]):
+        assert frame["sign_ip"] == ip_sign and frame["discharge_signs"]["ip"] == ip_sign
+    # discrimination: the identity map is refused for Ip < 0 by the same check
+    if ip_sign < 0:
+        with pytest.raises(ValueError, match="orientation mismatch"):
+            SC.resolve_orientation(fm, ms, None)
