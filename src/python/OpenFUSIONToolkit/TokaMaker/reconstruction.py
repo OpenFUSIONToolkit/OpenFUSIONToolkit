@@ -1304,8 +1304,8 @@ class reconstruction():
 #------------------------------------------------------------------------------
 # Kinetic equilibrium reconstruction of one time slice
 #------------------------------------------------------------------------------
-## Modes of @ref kinetic_reconstruction.run "kinetic_reconstruction.run()"
-KINETIC_MODES = ('slice',)
+## Modes of @ref kinetic_reconstruction.run "kinetic_reconstruction.run()": one slice, or a time series of slices
+KINETIC_MODES = ('slice', 'series')
 ## Keys of the device description `machine` of @ref kinetic_reconstruction (`vsc` required)
 KINETIC_MACHINE_KEYS = ('name', 'vsc', 'r0')
 
@@ -1483,6 +1483,34 @@ class kinetic_slice_result():
                                                    **kwargs)
 
 
+class kinetic_series_result():
+    '''! Result of a time series of kinetic reconstructions (@ref kinetic_reconstruction.run "run(..., mode='series')")
+
+    Holds the record of `kinetic.series.run_series` unchanged (`record`): the series settings, one record per slice
+    (`slices`, in time order) and the totals; see `kinetic.series` for the model and the meaning of each entry.
+    '''
+    def __init__(self, times, record):
+        '''! Wrap a series record
+
+        @param times Times of the slices [s]
+        @param record Record returned by `kinetic.series.run_series`
+        '''
+        ## Times of the slices [s]
+        self.times = list(times)
+        ## The record of `kinetic.series.run_series`, unchanged
+        self.record = record
+
+    @property
+    def status(self):
+        '''! Status of the series (`completed`, `failed_at_slice_<k>`, `failed_initial`, `refused_...`)'''
+        return self.record.get('status')
+
+    @property
+    def slices(self):
+        '''! One record per solved slice (list of dicts, in time order)'''
+        return self.record.get('slices', [])
+
+
 class kinetic_reconstruction():
     '''! Kinetic equilibrium reconstruction with TokaMaker
 
@@ -1492,7 +1520,9 @@ class kinetic_reconstruction():
     from a mesh file and a device description, passes the settings objects of the helper package through unchanged and
     adds no computation. See \\ref doc_tokamaker_kinetic_reconstruction.
 
-    Only single slices are implemented (`run(..., mode='slice')`).
+    Two modes (`run(..., mode=)`): `'slice'`, one slice fitted on its own, and `'series'`, a time series of slices in
+    which the current is evolved from slice to slice by flux diffusion (`kinetic.series`: a first-slice fit, then every
+    later slice evolved and, with the filter on, fitted on the evolved state).
     '''
     def __init__(self, oft_env, mesh_file, machine, forward_settings=None, fit_settings=None, model_settings=None, speed=None):
         '''! Create a kinetic reconstruction
@@ -1601,18 +1631,32 @@ class kinetic_reconstruction():
                                  reference_points=data.reference_points)
         return self._fm
 
-    def run(self, data, time, *, mode, label='fit'):
+    def run(self, data, time, *, mode, label='fit', series_settings=None, callback=None, slice_hook=None):
         '''! Reconstruct
 
-        @param data Inputs (@ref kinetic_slice_data "kinetic_slice_data", or a dict of them keyed by time)
-        @param time Time of the slice [s]; must equal the measurement time of the inputs
-        @param mode `'slice'` (one slice, the only mode). Required: the mode is never inferred from `time`
+        @param data Inputs (@ref kinetic_slice_data "kinetic_slice_data", or a dict of them keyed by time; for a series
+        also a list of them in the order of `time`)
+        @param time Time of the slice [s], or with `mode='series'` the increasing times of the slices [s]; each must
+        equal the measurement time of its inputs
+        @param mode `'slice'` (one slice) or `'series'` (a time series, `kinetic.series.run_series`). Required: the mode
+        is never inferred from `time`
         @param label Label of the fit and of the forward model's case in the record
-        @result @ref kinetic_slice_result "kinetic_slice_result"
+        @param series_settings `kinetic.series.SeriesSettings` (series only; None: its defaults with this
+        reconstruction's `fit_settings` as the first-slice fit's settings)
+        @param callback Called with each slice's record after the slice (series only; `kinetic.series.run_series`)
+        @param slice_hook Called after every solved slice with (index, record, result, slice inputs) while the solver
+        holds the slice's equilibrium; the solver's state is restored after it (series only;
+        `kinetic.series.run_series`)
+        @result @ref kinetic_slice_result "kinetic_slice_result", or with `mode='series'`
+        @ref kinetic_series_result "kinetic_series_result"
         '''
         from .kinetic import fit as kinetic_fit
         if mode not in KINETIC_MODES:
             raise ValueError('mode must be one of {0}'.format(list(KINETIC_MODES)))
+        if mode == 'series':
+            return self._run_series(data, time, label, series_settings, callback, slice_hook)
+        if series_settings is not None or callback is not None or slice_hook is not None:
+            raise ValueError("series_settings, callback and slice_hook apply only with mode='series'")
         d = self._select(data, time)
         fm = self._forward_model_for(d, label)
         start = d.start
@@ -1622,3 +1666,50 @@ class kinetic_reconstruction():
                                      params0=d.params0, start=start, initial_profiles=d.initial_profiles, label=label,
                                      speed=self.speed)
         return kinetic_slice_result(time, fr)
+
+    def _run_series(self, data, times, label, series_settings, callback, slice_hook):
+        '''! The series mode of @ref kinetic_reconstruction.run "run()": the inputs of every slice handed to
+        `kinetic.series.run_series` unchanged (their boundary as the slice's anchor, F0, coil roles and reference points);
+        the first slice's `start` and `initial_profiles` start the solver; `start` and `initial_profiles` of later
+        slices are not used (each later slice starts from the previous slice's state)'''
+        from .kinetic import series as kinetic_series
+        if numpy.ndim(times) != 1 or len(times) < 2:
+            raise ValueError("mode='series' takes the times of two or more slices (a sequence)")
+        times = [float(t) for t in times]
+        if any(b <= a for a, b in zip(times[:-1], times[1:])):
+            raise ValueError('the times of a series must increase strictly')
+        if isinstance(data, (list, tuple)):
+            if len(data) != len(times):
+                raise ValueError('{0} inputs for {1} times'.format(len(data), len(times)))
+            data = {t: d for t, d in zip(times, data)}
+        ds = [self._select(data, t) for t in times]
+        if ds[0].params0 is not None:
+            raise ValueError("params0 is not taken by a series (the first-slice fit starts from the prior means)")
+        if series_settings is None:
+            series_settings = kinetic_series.SeriesSettings(initial_fit=self.fit_settings)
+        elif not isinstance(series_settings, kinetic_series.SeriesSettings):
+            raise TypeError('series_settings must be a SeriesSettings, got {0}'.format(type(series_settings).__name__))
+        slices = []
+        for t, d in zip(times, ds):
+            meta = {}
+            if d.coil_roles is not None:
+                meta['coil_roles'] = dict(d.coil_roles)
+            if d.reference_points is not None:
+                meta['reference_points'] = d.reference_points
+            slices.append(kinetic_series.SliceData(time=t, measurements=d.measurements,
+                                                   reference_boundary=numpy.asarray(d.boundary, dtype=numpy.float64),
+                                                   kinetics=d.kinetics, sources=d.sources, label='{0}@{1}'.format(label, t),
+                                                   meta=meta, F0=float(d.F0)))
+        fm = self._forward_model_for(ds[0], label)
+        start = ds[0].start
+        if callable(start):
+            start = numpy.asarray(start(numpy.asarray(fm.gs.r)[:, :2].copy()), dtype=numpy.float64)
+        start_psi = None
+        if isinstance(start, numpy.ndarray):
+            start_psi = start
+        elif start is not None:
+            fm.restore(start)
+        out = kinetic_series.run_series(fm, slices, self.model_settings, settings=series_settings, start_psi=start_psi,
+                                        initial_profiles=ds[0].initial_profiles, callback=callback, speed=self.speed,
+                                        slice_hook=slice_hook)
+        return kinetic_series_result(times, out)
