@@ -229,14 +229,17 @@ def test_single_slice_default_floors_the_model_state_then_adds_the_corrections()
     assert core["rho_floor_domain"] == frec["rho_floor"]
     assert core["q_min_model"] == pytest.approx(frec["q_min_after"], rel=1e-12)
     assert core["q_axis_model_minus_floor"] == pytest.approx(core["q_axis_model"] - 1.0, rel=1e-15)
+    # derived cell profiles use the flattened core conductivity consistently (uniform steady loop voltage)
+    np.testing.assert_allclose(a0["profiles_rho"]["v_loop"], a0["v_loop"], rtol=1e-11, atol=0.0)
     # (2) the corrections are added AFTER the floor: their steady response is not floored away
-    amps = (-0.03, 0.0, 0.0)             # a core correction that lowers q further
+    amps = (0.03, 0.0, 0.0)              # an inward core-dipole transfer that pulls q below the floor
     a1 = CM.assemble(lag, kin, src, dict(a_corr=amps), cfg, IP_LOW_Q)
     shapes = CM.correction_shapes(lag, cfg, IP_LOW_Q)
     sol_c = CM.build_solver(lag, lag["jbs"] + sum(a * g for a, g in zip(amps, shapes)), IP_LOW_Q)
     resp = sol_c.steady_state(rf).psi - sol.steady_state(rf).psi
     np.testing.assert_allclose(a1["state"].psi - a0["state"].psi, resp, rtol=1e-12, atol=1e-12 * np.ptp(resp))
     assert a1["core"]["q_min_model"] != pytest.approx(a0["core"]["q_min_model"], rel=1e-6)
+    assert a1["core"]["q_min_model"] < a0["core"]["q_min_model"]
     # (3) where the floor does not act the default is the plain steady state with the corrections, to the bit
     amps = (0.03, 0.02, 0.01)
     none = CM.CurrentModelSettings(r0=GEO.R0, core_relaxation="none")
