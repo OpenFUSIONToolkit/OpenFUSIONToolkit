@@ -22,20 +22,13 @@ of the plasma current (:data:`.fit_inputs.GFILE_COCOS_BY_IP_SIGN`).
 #: Version of :data:`KINETIC_DEFAULTS` (changes when any value or key changes).  11: keys renamed to TokaMaker's
 #: own argument names (fe_order -> order, export_fe_order -> export_order, profile_points -> npsi, output_grid ->
 #: nr and nz); no value changed.  12: order 2 -> 3 (the validated recipe).  13: write_pfile added (the Osborne p-file
-#: beside the fit's g-file); no other value changed.  14: pprime_source added (at its default the fit is unchanged).
-#: 14 (also): no value or key changed; bumped because the fit's current-correction basis changed (three
+#: beside the fit's g-file); no other value changed.  14: the fit's current-correction basis changed (three
 #: zero-net-current Bernstein dipoles, prior N(0, 0.02 Ip) on each dipole's moved current, replace the three Gaussian
-#: corrections), which changes every fit result.  15: the integration of the boundary joint fit, the export
-#: re-score and polish, and the core-confined correction.  No value or key of this dictionary changed; bumped
-#: because (i) the default fit record changed: the export re-score is on by default (record only,
-#: record["export"]["rescore"]) and (ii) the fit accepts new options (joint fit of the boundary, core-confined
-#: correction and its rules, a per-amplitude hold, the record-only Jacobian hook, the export polish), all off by
-#: default, so one number names the tree that carries all of them; and (iii) the 14 left pending when the
-#: dipole basis and the fixed-point boundary scheme were merged (both parents set 14) is settled here.  16: the keys
-#: pprime_source, profile_representation and rule_knot_spacing removed with the options they set (all three were
-#: off at their defaults; the fit at the defaults is unchanged), and the off-by-default prototypes removed from the
-#: fit (joint fit of the boundary, fixed-point boundary scheme, core-confined correction and its rules, the
-#: record-only Jacobian hook, the export polish).
+#: corrections), which changes every fit result.  15: no value or key of this dictionary changed; bumped because the
+#: default fit record changed (the export re-score is on by default, record only: record["export"]["rescore"]) and
+#: the fit accepts a per-amplitude hold (one amplitude named in ``free``), off by default.  16: three keys of
+#: options that are not part of this fit removed (each was off at its default); the fit at the defaults is
+#: unchanged.
 KINETIC_DEFAULTS_VERSION = 16
 
 _VALIDATION = "set on the DIII-D validation suite"
