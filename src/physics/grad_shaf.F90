@@ -1976,7 +1976,6 @@ integer(4), allocatable :: cells(:)
 real(r8) :: itor,curr,f(3),goptmp(3,4),pol_val(1),v,pt(2),theta,gpsi(3),wt_max,wt_min
 real(r8), allocatable :: err_mat(:,:),rhs(:),err_inv(:,:),currs(:),wt_tmp(:)
 real(r8), allocatable :: err_mat_old(:,:),coil_rhs(:),coil_op_inv(:,:)
-logical :: pm_save
 type(gs_factory), pointer :: device
 !
 device=>self%device
@@ -2250,9 +2249,7 @@ IF(ASSOCIATED(device%coil_bounds))THEN
   END BLOCK
 ELSE
   err_inv=MATMUL(TRANSPOSE(err_mat),err_mat)
-  pm_save=oft_env%pm; oft_env%pm=.FALSE.
-  CALL lapack_matinv(nDof,err_inv,ierr)
-  oft_env%pm=pm_save
+  CALL lapack_matinv(nDof,err_inv,ierr,pm=.FALSE.)
   currs=MATMUL(err_inv,MATMUL(TRANSPOSE(err_mat),rhs))
 END IF
 !---Add coil/conductor fields to IC
@@ -2636,9 +2633,7 @@ DO i=1,self%maxits
   CALL equil%psi%set(0.d0)
   IF(ALL(self%target_weights<=0.d0))THEN
     ! Solve for parameters
-    pm_save=oft_env%pm; oft_env%pm=.FALSE.
-    CALL lapack_matinv(3,param_mat,ierr_loc)
-    oft_env%pm=pm_save
+    CALL lapack_matinv(3,param_mat,ierr_loc,pm=.FALSE.)
     IF(ierr_loc/=0)THEN
       error_flag=-6
       EXIT
@@ -2985,7 +2980,6 @@ REAL(8) :: psimax,ffp_scale_in,ffp_scale_prev,pnorm0,R0_hist(2),gpsi0(3),gpsi1(3
 REAL(8) :: param_mat(3,3),param_vec(3),param_rhs(3)
 integer(4) :: ii,j,k,error_flag,cell,ierr_loc
 CHARACTER(LEN=80) :: err_reason
-logical :: pm_save
 t0=omp_get_wtime()
 !---
 error_flag=0
@@ -3099,9 +3093,7 @@ ELSE
 END IF
 
 ! Solve for parameters
-pm_save=oft_env%pm; oft_env%pm=.FALSE.
-CALL lapack_matinv(3,param_mat,ierr_loc)
-oft_env%pm=pm_save
+CALL lapack_matinv(3,param_mat,ierr_loc,pm=.FALSE.)
 param_vec=MATMUL(param_mat,param_rhs)
 equil%ffp_scale=param_vec(1)
 equil%p_scale=param_vec(2)
