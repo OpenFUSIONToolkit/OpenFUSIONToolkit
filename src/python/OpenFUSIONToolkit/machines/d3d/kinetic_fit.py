@@ -2484,8 +2484,9 @@ def _series_env(oft_env, K):
 #: How :func:`fit_kinetic_series` takes its slice times from ``profile_window``.
 PROFILE_WINDOW_RULE = ("slice times = the IDA-lite file's own stored times inside the window (ends inclusive, within "
                        "the round-off TIE_ROUNDOFF_S); each slice's magnetics, coil currents and MSE come from the "
-                       "EFIT run's stored measurement time (MTIME) nearest the slice time, a tie to the earlier time "
-                       "(nearest_stored_time), taken at the slice time.  A profile time whose own nearest-time pick "
+                       "EFIT run's stored time nearest the slice time among the times on both its measurement time "
+                       "base (MTIME) and its a-file result time base (ATIME; a measurement time without a result is "
+                       "not taken), a tie to the earlier time (nearest_stored_time), taken at the slice time.  A profile time whose own nearest-time pick "
                        "of the IDA-lite file at its measurement time is another profile time (the slice would take "
                        "another time's profiles, or repeat another slice's inputs) is left out and recorded.  No "
                        "limit on the offset is applied here; the profile pick at the measurement time keeps the "
@@ -2539,12 +2540,29 @@ def _times_from_profile_window(dfile, window, profile_source, ida_lite, time_uni
                                      "series takes two or more")
     data = sf.read_shot_file(dfile)
     tree = sf._name(efit_tree, "efit_tree")
-    node = ((_efit_tree(data, tree).get("measurements") or {}).get("SILOPT") or {})
+    from .fit_inputs import EFIT_TIME_MATCH_RTOL
+    run = _efit_tree(data, tree)
+    node = ((run.get("measurements") or {}).get("SILOPT") or {})
     mt, how = sf.time_base(node, data) if node.get("status") == "fetched" else (None, "no SILOPT in the file")
     if mt is None:
         raise KineticOverrideRefused(f"profile_window: the EFIT run {tree!r} has no usable measurement time base "
                                      f"(MTIME): {how}")
+    anode = ((run.get("aeqdsk") or {}).get("ATIME") or {})
+    at, ahow = sf.time_base(anode, data) if anode.get("status") == "fetched" else (None, "no ATIME in the file")
     mt = np.sort(np.asarray(mt, float))
+    if at is None:
+        common = mt[:0]
+    else:
+        at = np.asarray(at, float)
+        common = mt[[bool(np.any(np.abs(at - t) <= EFIT_TIME_MATCH_RTOL * abs(t))) for t in mt]]
+    if common.size == 0:
+        raise KineticOverrideRefused(f"profile_window: the EFIT run {tree!r} has no stored time on both its "
+                                     f"measurement time base (MTIME: {how}) and its a-file result time base (ATIME: "
+                                     f"{ahow}); the measurement time of a slice is taken from the common times")
+    excluded = int(mt.size - common.size)
+    how = (f"times on both the EFIT run {tree} measurement time base (MTIME: {how}) and its a-file result time base "
+           f"(ATIME: {ahow}), exact time match (EFIT_TIME_MATCH_RTOL)")
+    mt = common
     slices, left_out = [], []
     for p in inside:
         k, _, tie = nearest_stored_time(mt, float(p))
@@ -2557,7 +2575,8 @@ def _times_from_profile_window(dfile, window, profile_source, ida_lite, time_uni
                                         "(the slice would take another time's profiles)"))
             continue
         slices.append(dict(profile_time_s=float(p), measurement_time_s=e, offset_s=e - float(p), tie=bool(tie)))
-    rec.update(measurement_time_base=f"EFIT run {tree} measurements: {how}", slices=slices, left_out=left_out,
+    rec.update(measurement_time_base=how, n_measurement_times_without_result=excluded, slices=slices,
+               left_out=left_out,
                profile_times_used_s=[s["profile_time_s"] for s in slices])
     if len(slices) < 2:
         raise KineticOverrideRefused(f"profile_window [{a:.6g}, {b:.6g}] s: {len(slices)} profile time(s) can be "
@@ -2607,11 +2626,14 @@ def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, be
     repeated at several times, a series that should stand still); both are recorded per slice
     @param profile_window ``(start, end)`` [s] in place of ``times`` (None: ``times`` are given): the slice times are
     the IDA-lite file's own stored times inside the window, ends inclusive, and each slice takes its magnetics, coil
-    currents and MSE from the nearest stored EFIT measurement time (:data:`PROFILE_WINDOW_RULE`).  Recorded in the
-    series record as ``profile_window`` (the window, the profile times in it and those used, each slice's
-    measurement time and its offset from the profile time, the times left out and why).  Refused before any slice is
+    currents and MSE from the nearest stored EFIT time that is on both the measurement time base (MTIME) and the
+    a-file result time base (ATIME) (:data:`PROFILE_WINDOW_RULE`).  Recorded in the series record as
+    ``profile_window`` (the window, the profile times in it and those used, each slice's measurement time and its
+    offset from the profile time, the times left out and why, the time base used and the number of measurement times
+    without a result).  Refused before any slice is
     assembled: together with ``times`` or ``input_times``; with a profile source other than the IDA-lite file, or an
-    IDA-lite file with no usable time axis; a window with fewer than two profile times that can be slices
+    IDA-lite file with no usable time axis; an EFIT run with no time on both time bases; a window with fewer than two
+    profile times that can be slices
     @param series_settings :class:`OpenFUSIONToolkit.TokaMaker.kinetic.series.SeriesSettings` (None: its defaults,
     with ``fit_settings`` as the first-slice fit's settings).  Refused together with ``fit_settings``: the first-slice
     fit's settings are then ``series_settings.initial_fit``

@@ -483,3 +483,35 @@ def test_series_profile_window_refusals(tmp_path, device, monkeypatch):
                     (dict(profile_window=(2.50, 2.51), ida_lite=picked), "1 profile time.*left out")):
         with pytest.raises(d3d.KineticOverrideRefused, match=msg):
             d3d.fit_kinetic_series(path, setup_only=True, **dict(ins, **kw))
+
+
+def test_series_profile_window_takes_measurement_times_with_a_result_only(tmp_path, device, monkeypatch):
+    '''A measurement time with no a-file result (2510 ms: on MTIME, not on ATIME) is not picked: the profile time
+    2512 ms takes the nearest common time 2520 ms, where the IDA-lite pick is 2525 ms, so 2512 ms is left out by the
+    leave-out rule; 2500 and 2525 ms are the slices.  The record names the common time base and counts the one
+    excluded measurement time.  An EFIT run with no common time is refused before any slice is assembled.'''
+    import test_TokaMaker_machines_d3d_shot_file as sfile
+    real = sfile.efit_server
+    monkeypatch.setattr(sfile, "efit_server", lambda **kw: real(**dict(kw, a_times=[0, 1, 2, 4])))
+    path = kf.fetch(tmp_path, device, times=[2.50, 2.52])[0]
+    monkeypatch.setattr(sfile, "efit_server", real)
+    ins = dict(kf.inputs(tmp_path), ida_lite=_ida_at(tmp_path / "ida_r.cdf", (2500, 2512, 2525)))
+    fs = d3d.fit_kinetic_series(path, profile_window=(2.50, 2.525), setup_only=True, **ins)
+    w = fs.record["profile_window"]
+    assert fs.status == "setup_only" and fs.record["times_s"] == pytest.approx([2.500, 2.525], abs=1e-12)
+    assert fs.record["input_times_s"] == pytest.approx([2.50, 2.52], abs=1e-12)
+    assert w["n_measurement_times_without_result"] == 1
+    assert "MTIME" in w["measurement_time_base"] and "ATIME" in w["measurement_time_base"]
+    assert len(w["left_out"]) == 1
+    lo = w["left_out"][0]
+    assert lo["profile_time_s"] == pytest.approx(2.512, abs=1e-12)
+    assert lo["measurement_time_s"] == pytest.approx(2.52, abs=1e-12)
+    assert lo["profile_pick_at_measurement_time_s"] == pytest.approx(2.525, abs=1e-12)
+    import h5py
+    with h5py.File(path, "a") as f:                     # no a-file result time at all: no common time
+        hits = []
+        f.visit(lambda n: hits.append(n) if n.endswith("aeqdsk/ATIME") else None)
+        assert len(hits) == 1
+        del f[hits[0]]
+    with pytest.raises(d3d.KineticOverrideRefused, match="no stored time on both"):
+        d3d.fit_kinetic_series(path, profile_window=(2.50, 2.525), setup_only=True, **ins)
