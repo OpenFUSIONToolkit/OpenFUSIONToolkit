@@ -31,7 +31,7 @@ USE oft_blag_operators, ONLY: oft_lag_brinterp, oft_lag_bginterp, oft_blag_proje
 USE mhd_utils, ONLY: mu0
 USE axi_green, ONLY: green
 USE oft_gs, ONLY: gs_factory, gs_equil, gs_save_fields, gs_setup_walls, build_dels, flux_func, &
-  gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_b_interp, gs_j_interp, gs_prof_interp, &
+  gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_trace_fl, gs_b_interp, gs_j_interp, gs_prof_interp, &
   gs_plasma_mutual, gs_source, gs_err_reason, gs_coil_source, gs_coil_source_distributed, gs_vacuum_solve, &
   gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds
 USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_profile_load, gs_profile_save, &
@@ -1606,6 +1606,40 @@ ELSE
 END IF
 END SUBROUTINE tokamaker_trace_surf
 !---------------------------------------------------------------------------------
+!> Trace a field line in physical coordinates from a point, or a flux surface on the outboard
+!! midplane, until it leaves the plasma region
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_trace_fl(tMaker_equil_ptr,psi_start,pt,direction,maxsteps,points,npoints,status,error_str) BIND(C,NAME="tokamaker_trace_fl")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
+REAL(c_double), INTENT(inout) :: psi_start !< Normalized flux of the starting point (eg. 0 for LCFS, <0 outside the LCFS; `1.E99` on output if the plasma bounds are not available)
+REAL(c_double), INTENT(inout) :: pt(2) !< Starting point (`pt(1)<0` to start from `psi_start` on the outboard midplane) [2]
+INTEGER(c_int), VALUE, INTENT(in) :: direction !< Direction of tracing (`1`: along B, `-1`: against B)
+INTEGER(c_int), VALUE, INTENT(in) :: maxsteps !< Maximum number of steps
+REAL(c_double), INTENT(inout) :: points(4,maxsteps+2) !< Pseudo-time, R, Z and length along the field line at each point [4,maxsteps+2]
+INTEGER(c_int), INTENT(out) :: npoints !< Number of points in trace
+INTEGER(c_int), INTENT(out) :: status !< Status of trace (see @ref oft_gs::gs_trace_fl "gs_trace_fl")
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+TYPE(gs_equil), POINTER :: tMaker_equil_obj
+npoints=0
+status=0
+IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(ABS(direction)/=1)THEN
+  CALL copy_string('Invalid "direction", must be 1 or -1',error_str)
+  RETURN
+END IF
+IF(maxsteps<=0)THEN
+  CALL copy_string('Invalid "maxsteps", must be positive',error_str)
+  RETURN
+END IF
+CALL gs_trace_fl(tMaker_equil_obj,psi_start,pt,direction,maxsteps,points,npoints,status)
+SELECT CASE(status)
+  CASE(-8)
+    CALL copy_string('"psi" can only be used when the plasma bounds (LCFS) are available (specify "pt" instead)',error_str)
+  CASE(-9)
+    CALL copy_string('Open field-line tracing requires the Runge-Kutta tracer ("trace_type=3")',error_str)
+END SELECT
+END SUBROUTINE tokamaker_trace_fl
+!---------------------------------------------------------------------------------
 !> Compute q profile and related quantities
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_get_q(tMaker_equil_ptr,npsi,psi_q,qvals,ravgs,dl,rbounds,zbounds,error_str) BIND(C,NAME="tokamaker_get_q")
@@ -2360,7 +2394,7 @@ END SUBROUTINE tokamaker_save_eqdsk
 !> Save current equilibrium to iFile format
 !------------------------------------------------------------------------------
 SUBROUTINE tokamaker_save_ifile(tMaker_equil_ptr,filename,npsi,ntheta,psi_pad,lcfs_press,pack_lcfs,single_prec,profile_derivs, &
-  psi_bounds,axis_pack,error_str) BIND(C,NAME="tokamaker_save_ifile")
+  psi_bounds,axis_pack,theta_mode,adapt_wt,npsi_nodes,psi_nodes,error_str) BIND(C,NAME="tokamaker_save_ifile")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< TokaMaker equilibrium instance
 CHARACTER(KIND=c_char), INTENT(in) :: filename(OFT_PATH_SLEN) !< Filename to save equilibrium to
 INTEGER(c_int), VALUE, INTENT(in) :: npsi !< Number of radial sampling points
@@ -2372,15 +2406,27 @@ LOGICAL(c_bool), VALUE, INTENT(in) :: single_prec !< Save single precision file?
 LOGICAL(c_bool), VALUE, INTENT(in) :: profile_derivs !< Append F*F' and P' records?
 LOGICAL(c_bool), VALUE, INTENT(in) :: psi_bounds !< Append the unpadded [psi_axis, psi_LCFS] record?
 REAL(c_double), VALUE, INTENT(in) :: axis_pack !< Normalized flux of the innermost surface of a geometric axis zone (0: none)
+INTEGER(c_int), VALUE, INTENT(in) :: theta_mode !< Poloidal sampling: 0 uniform polar angle, 1 adaptive
+REAL(c_double), VALUE, INTENT(in) :: adapt_wt !< Adaptive sampling weight
+INTEGER(c_int), VALUE, INTENT(in) :: npsi_nodes !< Number of explicit flux points (0: use npsi, psi_pad, pack_lcfs, axis_pack)
+REAL(c_double), INTENT(in) :: psi_nodes(*) !< Explicit flux points in normalized flux [npsi_nodes]
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 CHARACTER(LEN=OFT_PATH_SLEN) :: filename_tmp
 CHARACTER(LEN=OFT_ERROR_SLEN) :: error_flag
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
 CALL copy_string_rev(filename,filename_tmp)
-CALL gs_save_ifile(tMaker_equil_obj,filename_tmp,npsi,ntheta,psi_pad,lcfs_press=lcfs_press, &
-  pack_lcfs=LOGICAL(pack_lcfs),single_prec=LOGICAL(single_prec),profile_derivs=LOGICAL(profile_derivs), &
-  psi_bounds=LOGICAL(psi_bounds),error_str=error_flag,axis_pack=axis_pack)
+IF(npsi_nodes>0)THEN
+  CALL gs_save_ifile(tMaker_equil_obj,filename_tmp,npsi_nodes,ntheta,psi_pad,lcfs_press=lcfs_press, &
+    pack_lcfs=LOGICAL(pack_lcfs),single_prec=LOGICAL(single_prec),profile_derivs=LOGICAL(profile_derivs), &
+    psi_bounds=LOGICAL(psi_bounds),error_str=error_flag,axis_pack=axis_pack,theta_mode=theta_mode, &
+    psi_nodes=psi_nodes(1:npsi_nodes),adapt_wt=adapt_wt)
+ELSE
+  CALL gs_save_ifile(tMaker_equil_obj,filename_tmp,npsi,ntheta,psi_pad,lcfs_press=lcfs_press, &
+    pack_lcfs=LOGICAL(pack_lcfs),single_prec=LOGICAL(single_prec),profile_derivs=LOGICAL(profile_derivs), &
+    psi_bounds=LOGICAL(psi_bounds),error_str=error_flag,axis_pack=axis_pack,theta_mode=theta_mode, &
+    adapt_wt=adapt_wt)
+END IF
 CALL copy_string(TRIM(error_flag),error_str)
 END SUBROUTINE tokamaker_save_ifile
 !------------------------------------------------------------------------------

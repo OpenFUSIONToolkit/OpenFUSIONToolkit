@@ -3318,7 +3318,7 @@ IF(ni>0)THEN
       self%inverse_mats(ib)%M(jj,kk)=gmat(jj,kk)
     END DO
   END DO
-  CALL lapack_matinv(ni,self%inverse_mats(ib)%M,error)
+  CALL lapack_matinv(ni,self%inverse_mats(ib)%M,error,pm=.FALSE.)
   IF(error/=0)CALL oft_abort("Block inversion failed","bjprecond_apply",__FILE__)
 END IF
 IF(nf>0)THEN
@@ -3411,11 +3411,11 @@ IF(self%mf_obj%pre_single)THEN
     END DO
   END DO
   DEALLOCATE(mat%M)
-  CALL lapack_matinv(nrows,mat%M4,error)
+  CALL lapack_matinv(nrows,mat%M4,error,pm=.FALSE.)
   IF(error/=0)CALL oft_abort("Single precision block inversion failed, block may be ill-conditioned (try pre_single=F)", &
     "bjprecond_apply",__FILE__)
 ELSE
-  CALL lapack_matinv(nrows,mat%M,error)
+  CALL lapack_matinv(nrows,mat%M,error,pm=.FALSE.)
   IF(error/=0)CALL oft_abort("Block inversion failed","bjprecond_apply",__FILE__)
 END IF
 END SUBROUTINE invert_block

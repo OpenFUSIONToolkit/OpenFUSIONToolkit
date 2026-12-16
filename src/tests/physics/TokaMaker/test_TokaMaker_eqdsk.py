@@ -130,19 +130,60 @@ def test_eqdsk_pfile():
 # COCOS indices 1-8 and 11-18 (O. Sauter and S. Yu. Medvedev, Comput. Phys. Commun. 184, 293 (2013))
 _COCOS_VALID = tuple(list(range(1, 9)) + list(range(11, 19)))
 
+# Published values, written out row by row and not derived from eqdsk.py: O. Sauter and S. Yu. Medvedev,
+# Comput. Phys. Commun. 184, 293 (2013), Table I (cross-checked against OMAS `define_cocos`).
+# index: (sigma_Bp, sigma_RphiZ, sigma_rhothetaphi, exp_Bp)
+_COCOS_TABLE_I = {
+    1:  (+1, +1, +1, 0),  # (R,phi,Z), (rho,theta,phi), psi increasing
+    2:  (+1, -1, +1, 0),  # (R,Z,phi), (rho,theta,phi), psi increasing
+    3:  (-1, +1, -1, 0),  # (R,phi,Z), (rho,phi,theta), psi decreasing
+    4:  (-1, -1, -1, 0),  # (R,Z,phi), (rho,phi,theta), psi decreasing
+    5:  (+1, +1, -1, 0),  # (R,phi,Z), (rho,phi,theta), psi increasing
+    6:  (+1, -1, -1, 0),  # (R,Z,phi), (rho,phi,theta), psi increasing
+    7:  (-1, +1, +1, 0),  # (R,phi,Z), (rho,theta,phi), psi decreasing
+    8:  (-1, -1, +1, 0),  # (R,Z,phi), (rho,theta,phi), psi decreasing
+    11: (+1, +1, +1, 1),  # as 1, psi in Wb (full turn)
+    12: (+1, -1, +1, 1),  # as 2, psi in Wb
+    13: (-1, +1, -1, 1),  # as 3, psi in Wb
+    14: (-1, -1, -1, 1),  # as 4, psi in Wb
+    15: (+1, +1, -1, 1),  # as 5, psi in Wb
+    16: (+1, -1, -1, 1),  # as 6, psi in Wb
+    17: (-1, +1, +1, 1),  # as 7, psi in Wb
+    18: (-1, -1, +1, 1),  # as 8, psi in Wb
+}
+
 
 def _cocos_params_reference(cocos_index):
-    '''Sign conventions for a COCOS index (Sauter and Medvedev), written independently of eqdsk.py'''
-    if cocos_index < 1 or cocos_index > 18 or cocos_index in (9, 10):
-        raise ValueError(f'Invalid COCOS index: {cocos_index}')
-    exp_Bp = 0 if cocos_index < 10 else 1
-    base = cocos_index if cocos_index < 10 else cocos_index - 10
-    return dict(
-        sigma_Bp    = +1 if base in (1, 2, 5, 6) else -1,
-        sigma_RpZ   = +1 if base in (1, 2, 7, 8) else -1,
-        sigma_rhotp = +1 if base in (1, 3, 5, 7) else -1,
-        exp_Bp      = exp_Bp,
-    )
+    '''Sign conventions for a COCOS index, looked up in the published table above'''
+    sigma_Bp, sigma_RpZ, sigma_rhotp, exp_Bp = _COCOS_TABLE_I[cocos_index]
+    return dict(sigma_Bp=sigma_Bp, sigma_RpZ=sigma_RpZ, sigma_rhotp=sigma_rhotp, exp_Bp=exp_Bp)
+
+
+@pytest.mark.parametrize('cocos', _COCOS_VALID)
+def test_eqdsk_cocos_table(cocos):
+    '''The COCOS sign and exponent table in TokaMaker.eqdsk matches Table I of Sauter and Medvedev (2013)'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import _cocos_params
+    assert _cocos_params(cocos) == _cocos_params_reference(cocos)
+
+
+@pytest.mark.parametrize('cocos_out, f_psi, f_tor, f_q', [
+    (7, -1, +1, +1),  # sigma_Bp flips only
+    (2, -1, -1, +1),  # sigma_RphiZ flips only
+    (5, +1, +1, -1),  # sigma_rhothetaphi flips only
+])
+def test_eqdsk_cocos_per_sigma(cocos_out, f_psi, f_tor, f_q):
+    '''Converting COCOS 1 to an index that differs in one sign only scales psi (and P', FF'), the toroidal field
+    and current (F, B0, Ip) and q by the factors that follow from Table I, and converting back is exact'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import read_geqdsk
+    eq_ref = read_geqdsk(os.path.join(test_dir, 'ITER_test.eqdsk'), cocos=1)
+    factors = {'SIMAG': f_psi, 'SIBRY': f_psi, 'PSIRZ': f_psi, 'PPRIME': f_psi, 'FFPRIM': f_psi,
+               'FPOL': f_tor, 'BCENTR': f_tor, 'CURRENT': f_tor, 'QPSI': f_q}
+    eq_n  = eq_ref.cocosify(cocos_out, copy=True)
+    eq_rt = eq_n.cocosify(1, copy=True)
+    for key, factor in factors.items():
+        assert np.array_equal(eq_n._raw[key], factor * np.asarray(eq_ref._raw[key])), (
+            f'{key} expected scale {factor:+d} at COCOS {cocos_out}')
+        assert np.array_equal(eq_rt._raw[key], eq_ref._raw[key]), f'{key} not restored from COCOS {cocos_out}'
 
 
 def _expected_cocos_factors(cocos_in, cocos_out):
