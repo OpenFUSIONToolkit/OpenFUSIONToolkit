@@ -646,17 +646,21 @@ remove the E_r effect itself, as an explicit step (`mse_er` of `d3d.kinetic_inpu
 tables built with `er_corrected=False`):
 - E_r at the outboard midplane as a table `{'psi_n', 'e_r', 'dpsin_dr'}` on psi_N: the IDA-lite file's
   (`d3d.ida_lite_mse_er`), or your own.
-- At each chord, `E_R = E_r,mid(psi_N) (d psi_N/dR)(chord) / (d psi_N/dR)_mid(psi_N)` (E_r is a flux function times
-  `grad psi`), and the field `(B_R, B_phi, B_Z)` of the equilibrium at the chord (`d3d.mse_er_on_chords`; B. W. Rice
-  et al., Phys. Rev. Lett. 79, 2694 (1997)). Chords outside the E_r table or the plasma are dropped up to
-  `max_dropped` (stated, no default); more are refused.
+- At each chord, `E_R = E_r,mid(psi_N) (d psi_N/dR)(chord) / (d psi_N/dR)_mid(psi_N)` and
+  `E_Z = E_r,mid(psi_N) (d psi_N/dZ)(chord) / (d psi_N/dR)_mid(psi_N)` (the electric field is a flux function times
+  `grad psi`; E_Z positive upward), and the field `(B_R, B_phi, B_Z)` of the equilibrium at the chord
+  (`d3d.mse_er_on_chords`; B. W. Rice et al., Phys. Rev. Lett. 79, 2694 (1997)). Chords outside the E_r table or the
+  plasma are dropped up to `max_dropped` (stated, no default); more are refused.
 - The flux function `E_r,mid / (d psi_N/dR)_mid = -dPhi/dpsi_N` is formed at the table's nodes and interpolated
   itself (`d3d.er_ratio_table`): interpolating the two factors separately would put a pole where the interpolated
   `d psi_N/dR` crosses zero. At the axis node (first node, psi_N < 1e-6) both factors vanish and the node's values do
   not give the ratio: it takes the next node's ratio (recorded, with the node's own values; the table is not
   changed). A node off the axis with `d psi_N/dR <= 0` is refused.
-- The correction itself is the kinetic package's `diagnostics.mse_er_correction` (above); the corrected table states
-  `er_corrected=True`, keeps the uncorrected angles and records `E_R`, the field and the dropped chords. With the
+- The correction itself is the kinetic package's `diagnostics.mse_er_correction` (above) with both components (E_Z
+  through the A6 coefficient of the denominator); the corrected table states `er_corrected=True`, keeps the
+  uncorrected angles and records `E_R`, `E_Z`, the field and the dropped chords. The correction is evaluated once, on
+  the geometry given (the anchor g-file), before the fit; the fit scores the stored corrected angles. An `e_r` or
+  `e_z` given to `score` for a group declared E_r-corrected is refused. With the
   equilibrium part of `d3d.kinetic_inputs`, its g-file geometry gives `psi_N(R, Z)` and the field. Without an E_r table the step refuses;
   uncorrected MSE can still be scored by stating `er_corrected=False`, and the fit then does not fit it.
 

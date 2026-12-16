@@ -472,7 +472,7 @@ def test_setup_only_in_the_four_directions(tmp_path, device, ip_sign, bt_sign):
     assert fit.inputs["reconstruction"].forward_settings.order == 3
     rec = json.load(open(out / "record.json"))
     assert rec["status"] == "setup_only" and rec["front_end"]["overrides"] == {"efit_tree": TREE}
-    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 16
+    assert rec["front_end"]["defaults_version"] == d3d.KINETIC_DEFAULTS_VERSION == 17
     tc = rec["kinetics"]["ida_lite"]["time_choice"]                    # the nearest stored IDA-lite time, recorded
     assert tc["stored_time_s"] == 2.5 and tc["offset_s"] == pytest.approx(-0.01) and tc["tie"] is False
     assert "a tie (distances equal within 1e-09 s) to the earlier time" in tc["rule"] and tc["max_offset_s"] == 0.03
@@ -573,6 +573,9 @@ def test_mirror_image_gives_the_same_positive_frame_setup(tmp_path, device, bt_s
     ep, en = (np.asarray(f.record["mse_er_correction"]["E_R"], float) for f in (p, n))
     ok = np.isfinite(ep)
     assert np.any(ep[ok] != 0) and _same_bits(np.negative(ep[ok]), en[ok])           # E_R at the chords mirrored
+    zp, zn = (np.asarray(f.record["mse_er_correction"]["E_Z"], float) for f in (p, n))
+    assert _same_bits(np.isfinite(zp), ok)
+    assert _same_bits(np.negative(zp[ok]), zn[ok])                                   # E_Z at the chords mirrored
     tn = n.inputs["kinetic_inputs"]["slice_tables"].tables["mse"]
     assert np.any(np.asarray(tn.measured) != np.asarray(tn.meta["tan_gamma_uncorrected"]))   # a correction applied
     assert sp.measurements.meta["discharge_orientation"]["ip_sign"] == 1.0
@@ -1390,7 +1393,7 @@ def test_classical_slowing_down_is_the_default_route(tmp_path, device):
     K = d3d.KINETIC_DEFAULTS
     assert (K["transport_tree"]["value"], K["transport_max_offset_s"]["value"], K["transport_driven_current"]["value"],
             K["transport_psi_rho_max_diff"]["value"]) == ("AOT", 0.010, "NBI:J_NBCD", 0.02)
-    assert d3d.KINETIC_DEFAULTS_VERSION == 16
+    assert d3d.KINETIC_DEFAULTS_VERSION == 17
 
 
 @pytest.mark.parametrize("route", ["ida_lite", "profile_fits"])

@@ -1014,18 +1014,23 @@ def er_ratio_table(er):
 
 
 def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped, dr=1.0e-4):
-    r'''The radial electric field ``E_R`` and the magnetic field at the MSE chords.
+    r'''The electric field ``(E_R, E_Z)`` and the magnetic field at the MSE chords.
 
-    ``E_r`` is a flux function times ``grad psi`` (``E = -dPhi/dpsi grad psi``), so its R component at a chord at
-    flux ``psi_N`` is the outboard-midplane value at the same flux scaled by the ratio of the radial derivatives of
-    ``psi_N``::
+    The electric field is a flux function times ``grad psi`` (``E = -dPhi/dpsi grad psi``), so its R and Z components
+    at a chord at flux ``psi_N`` are the outboard-midplane value ``E_r,mid`` at the same flux scaled by the
+    derivatives of ``psi_N``::
 
         E_R(chord) = E_r,mid(psi_N) (d psi_N/dR)(chord) / (d psi_N/dR)_mid(psi_N)
+        E_Z(chord) = E_r,mid(psi_N) (d psi_N/dZ)(chord) / (d psi_N/dR)_mid(psi_N)
+
+    ``psi_N`` increases outward whatever the sign of the flux, and ``E_r,mid`` is the lab field at the outboard
+    midplane, so neither component depends on the directions of the current and the toroidal field.  ``E_R`` is
+    positive outward along R and ``E_Z`` positive upward (the frame of the MSE coefficients).
 
     (B. W. Rice et al., Phys. Rev. Lett. 79, 2694 (1997)).  The flux function ``E_r,mid / (d psi_N/dR)_mid`` is
     interpolated linearly in ``psi_N`` from its values at the table's nodes, with the axis-node rule of
-    :func:`er_ratio_table` (recorded as ``"ratio"``).  ``(d psi_N / dR)`` at the chord is the central difference of
-    ``psi_n_of_rz`` with step ``dr`` [m].
+    :func:`er_ratio_table` (recorded as ``"ratio"``).  ``(d psi_N / dR)`` and ``(d psi_N / dZ)`` at the chord are
+    central differences of ``psi_n_of_rz`` with step ``dr`` [m].
 
     @param r, z Chord positions [m]; ``active``: the chords to evaluate (valid and weighted)
     @param er ``{"psi_n", "e_r", "dpsin_dr"}``: ``E_r`` [V/m] at the outboard midplane and ``d psi_N / dR`` [1/m]
@@ -1035,7 +1040,7 @@ def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped,
     ``psi_n_of_rz`` and ``field``, ``TokaMaker.kinetic.gfile_geometry``)
     @param max_dropped Most active chords that may lie outside the ``E_r`` table or the plasma (``psi_N`` outside
     ``[psi_n[0], min(psi_n[-1], 1)]``): those are dropped, and more than this refuses (stated: no default)
-    @result ``{"E_R", "B": (n, 3), "psi_n", "dropped": [indices], "evaluated": [indices], "ratio": record of
+    @result ``{"E_R", "E_Z", "B": (n, 3), "psi_n", "dropped": [indices], "evaluated": [indices], "ratio": record of
     :func:`er_ratio_table`}``
     '''
     r, z = np.asarray(r, float), np.asarray(z, float)
@@ -1045,33 +1050,42 @@ def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped,
         raise ValueError("max_dropped must be a whole number >= 0")
     pn = np.full(r.shape, np.nan)
     dpdr = np.full(r.shape, np.nan)
+    dpdz = np.full(r.shape, np.nan)
     if np.any(active):
-        pn[active] = np.asarray(psi_n_of_rz(r[active], z[active]), float)
-        dpdr[active] = (np.asarray(psi_n_of_rz(r[active] + dr, z[active]), float)
-                        - np.asarray(psi_n_of_rz(r[active] - dr, z[active]), float)) / (2.0 * dr)
-    inside = active & np.isfinite(pn) & np.isfinite(dpdr) & (pn >= x[0]) & (pn <= min(x[-1], 1.0))
+        ra, za = r[active], z[active]
+        pn[active] = np.asarray(psi_n_of_rz(ra, za), float)
+        dpdr[active] = (np.asarray(psi_n_of_rz(ra + dr, za), float)
+                        - np.asarray(psi_n_of_rz(ra - dr, za), float)) / (2.0 * dr)
+        dpdz[active] = (np.asarray(psi_n_of_rz(ra, za + dr), float)
+                        - np.asarray(psi_n_of_rz(ra, za - dr), float)) / (2.0 * dr)
+    inside = (active & np.isfinite(pn) & np.isfinite(dpdr) & np.isfinite(dpdz) & (pn >= x[0])
+              & (pn <= min(x[-1], 1.0)))
     dropped = np.flatnonzero(active & ~inside)
     if dropped.size > max_dropped:
         raise ValueError(f"MSE E_r correction: {dropped.size} active chords lie outside the E_r table or the plasma "
                          f"(psi_N {[None if not np.isfinite(v) else round(float(v), 4) for v in pn[dropped]]}; table "
                          f"{x[0]:.4g}..{min(x[-1], 1.0):.4g}), more than max_dropped = {max_dropped}; refused")
-    E = np.full(r.shape, np.nan)
+    E, EZ = np.full(r.shape, np.nan), np.full(r.shape, np.nan)
     B = np.full(r.shape + (3,), np.nan)
-    E[inside] = np.interp(pn[inside], x, ratio) * dpdr[inside]
+    f = np.interp(pn[inside], x, ratio)
+    E[inside], EZ[inside] = f * dpdr[inside], f * dpdz[inside]
     if np.any(inside):
         B[inside] = np.asarray(field_of_rz(r[inside], z[inside]), float).reshape(-1, 3)
-    return {"E_R": E, "B": B, "psi_n": pn, "dropped": [int(i) for i in dropped],
+    return {"E_R": E, "E_Z": EZ, "B": B, "psi_n": pn, "dropped": [int(i) for i in dropped],
             "evaluated": [int(i) for i in np.flatnonzero(inside)], "ratio": rrec}
 
 
 def er_correct_mse(slice_tables, er, *, psi_n_of_rz, field_of_rz, max_dropped, dr=1.0e-4, er_source=""):
-    '''The slice's MSE angles with the E_r effect removed, as a new :class:`.tables.SliceTables` whose MSE table
-    states ``er_corrected=True`` (the input is not changed).
+    '''The slice's MSE angles with the electric-field effect removed, as a new :class:`.tables.SliceTables` whose
+    MSE table states ``er_corrected=True`` (the input is not changed).
 
-    ``E_R`` and the field at the active chords come from :func:`mse_er_on_chords`; the correction itself is the
-    kinetic package's ``kinetic.diagnostics.mse_er_correction`` (``E_Z = 0``) on the chords' ``tan(gamma)`` and IMAS
-    coefficients.  Chords dropped by the ``max_dropped`` rule get weight 0 (named in the record).  The table
-    must state ``er_corrected=False``: data already corrected are refused.
+    ``E_R``, ``E_Z`` and the field at the active chords come from :func:`mse_er_on_chords`; the correction itself is
+    the kinetic package's ``kinetic.diagnostics.mse_er_correction`` with both components (``E_R`` through ``c3`` and
+    ``c7``, ``E_Z`` through ``c8``, the EFIT ``A6``) on the chords' ``tan(gamma)`` and IMAS coefficients.  The
+    correction is evaluated once, on the geometry and field given here (the anchor g-file in
+    :func:`.fit_inputs.kinetic_inputs`), and stored: a fit scores these corrected angles and does not evaluate the
+    correction again on its own equilibrium.  Chords dropped by the ``max_dropped`` rule get weight 0 (named in the
+    record).  The table must state ``er_corrected=False``: data already corrected are refused.
 
     @param er_source Where ``er`` came from (recorded)
     @result :class:`.tables.SliceTables`; ``tables["mse"].meta["er_correction"]`` is the record
@@ -1093,10 +1107,12 @@ def er_correct_mse(slice_tables, er, *, psi_n_of_rz, field_of_rz, max_dropped, d
     meas = tan_raw.copy()
     coef = np.asarray(t.geometry["coefficients"], float)
     from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_er_correction
-    nofield = ev[~(np.isfinite(ch["E_R"][ev]) & np.all(np.isfinite(ch["B"][ev]), axis=1))]
+    nofield = ev[~(np.isfinite(ch["E_R"][ev]) & np.isfinite(ch["E_Z"][ev]) & np.all(np.isfinite(ch["B"][ev]), axis=1))]
     if nofield.size:
-        raise ValueError(f"MSE E_r correction: non-finite E_R or field at chords {[t.labels[i] for i in nofield]}")
-    meas[ev] = mse_er_correction(tan_raw[ev], coef[ev], ch["B"][ev], ch["E_R"][ev], quantity="tan_polarisation_angle")
+        raise ValueError(f"MSE E_r correction: non-finite E_R, E_Z or field at chords "
+                         f"{[t.labels[i] for i in nofield]}")
+    meas[ev] = mse_er_correction(tan_raw[ev], coef[ev], ch["B"][ev], ch["E_R"][ev], ch["E_Z"][ev],
+                                 quantity="tan_polarisation_angle")
     if np.any(~np.isfinite(meas[ev])):
         bad = [t.labels[i] for i in ev[~np.isfinite(meas[ev])]]
         raise ValueError(f"MSE E_r correction: no corrected angle for chords {bad} (a zero denominator of the "
@@ -1106,7 +1122,12 @@ def er_correct_mse(slice_tables, er, *, psi_n_of_rz, field_of_rz, max_dropped, d
     t.measured, t.valid, t.weight = meas, valid, weight
     t.meta.update(er_corrected=True, tan_gamma_uncorrected=tan_raw, er_correction={
         "applied_to": [t.labels[i] for i in ev], "dropped": [t.labels[i] for i in ch["dropped"]],
-        "max_dropped": int(max_dropped), "E_R": ch["E_R"], "B": ch["B"], "psi_n": ch["psi_n"],
-        "er_source": er_source, "correction": "kinetic.diagnostics.mse_er_correction (E_Z = 0)",
-        "rule": "E_R(chord) = E_r,mid(psi_N) (dpsi_N/dR)(chord) / (dpsi_N/dR)_mid(psi_N)", "ratio": ch["ratio"]})
+        "max_dropped": int(max_dropped), "E_R": ch["E_R"], "E_Z": ch["E_Z"], "B": ch["B"], "psi_n": ch["psi_n"],
+        "er_source": er_source, "correction": "kinetic.diagnostics.mse_er_correction (E_R and E_Z)",
+        "rule": ("E_R(chord) = E_r,mid(psi_N) (dpsi_N/dR)(chord) / (dpsi_N/dR)_mid(psi_N), "
+                 "E_Z(chord) = E_r,mid(psi_N) (dpsi_N/dZ)(chord) / (dpsi_N/dR)_mid(psi_N)"),
+        "ratio": ch["ratio"],
+        "evaluated_once": ("on the geometry and field given to er_correct_mse (psi_n_of_rz, field_of_rz), before "
+                           "the fit; the fit scores the stored corrected angles and does not re-evaluate the "
+                           "correction on its own equilibrium")})
     return st

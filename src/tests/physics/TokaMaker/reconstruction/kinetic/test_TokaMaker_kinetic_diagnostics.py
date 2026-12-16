@@ -239,8 +239,14 @@ def test_score_skips_and_explicit_requests():
     with pytest.raises(NotImplementedError):
         score(eq, ms, kinetics={"n_e": prof}, groups=["q"])
     ms.groups["mse"].meta["er_corrected"] = True
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="an E_r was supplied"):
         score(eq, ms, kinetics={"e_r": np.ones(12)}, groups=["mse"])
+    # the correction removes E_Z too: an E_z on a corrected group would count it twice
+    with pytest.raises(ValueError, match="already E_r-corrected .*removes E_R and E_Z.* an E_z was supplied"):
+        score(eq, ms, kinetics={"e_z": np.ones(12)}, groups=["mse"])
+    ms.groups["mse"].meta["er_corrected"] = False
+    tab = score(eq, ms, kinetics={"e_z": np.ones(12)}, groups=["mse"])
+    assert any("E_Z from kinetics['e_z'] applied through c8" in n for n in tab.notes)
 
 
 def test_score_noise_closure_fake():
