@@ -19,6 +19,7 @@ Dependencies: numpy, scipy, contourpy (ships with matplotlib).
 import io
 import os
 import re
+import sys
 import tempfile
 import warnings
 from collections import OrderedDict
@@ -33,31 +34,71 @@ from scipy import constants, integrate, interpolate
 
 
 # ---------------------------------------------------------------------------
-# COCOS parameter table
+# COCOS (all rules live in TokaMaker.cocos)
 # ---------------------------------------------------------------------------
 
-def _cocos_params(cocos_index):
-    r'''! Return COCOS sign/exponent parameters for a given COCOS index
+from .cocos import cocos_params as _cocos_params
+from .cocos import check_cocos, convert_geqdsk, identify_cocos, reverse_bt, reverse_ip
 
-    @param cocos_index COCOS convention index (1-8 or 11-18)
-    @result Dict with keys: `sigma_Bp`, `sigma_RpZ`, `sigma_rhotp`, `exp_Bp`
+
+def _resolve_cocos(raw, cocos, odd_phi, psi_per_radian):
+    r'''! COCOS index for a g-file read with label *cocos*
+
+    With `cocos="identify"` the index is identified from the file's signs (`cocos.identify_cocos`), with the
+    handedness of \f$\phi\f$ and the \f$2\pi\f$ factor stated by `odd_phi` and `psi_per_radian`. With an
+    index, the file's signs are checked against it (`cocos.check_cocos`) and a warning lists any contradiction.
+
+    @param raw Raw g-file dict
+    @param cocos COCOS index (1-8 or 11-18) or `"identify"`
+    @param odd_phi Required with `"identify"`: `True` if \f$\phi\f$ is counter-clockwise seen from above
+    @param psi_per_radian Required with `"identify"`: `True` if \f$\psi\f$ is per radian
+    @result COCOS index
     '''
-    if cocos_index < 1 or cocos_index > 18 or cocos_index in (9, 10):
-        raise ValueError(f"Invalid COCOS index: {cocos_index}")
+    if isinstance(cocos, str):
+        if cocos != "identify":
+            raise ValueError(f"cocos must be an index or 'identify', got {cocos!r}")
+        if odd_phi is None or psi_per_radian is None:
+            raise ValueError("cocos='identify' needs odd_phi and psi_per_radian")
+        return identify_cocos(raw, odd_phi=bool(odd_phi), psi_per_radian=bool(psi_per_radian))
+    _cocos_params(cocos)
+    cocos = int(cocos)
+    # The check only warns: whatever the data, it never stops a read
+    try:
+        problems = check_cocos(raw, cocos)
+    except KeyError:
+        problems = []  # a partial dict (from_raw) is not checked
+    except Exception as err:  # e.g. NaN scalars, profiles of unequal length or with fewer than 2 points
+        warnings.warn(
+            f"the g-file signs could not be checked against COCOS {cocos} ({type(err).__name__}: {err}). "
+            "The stated COCOS is used as given.",
+            stacklevel=_caller_stacklevel(),
+        )
+        return cocos
+    if problems:
+        warnings.warn(
+            f"g-file signs contradict COCOS {cocos}: " + "; ".join(problems)
+            + ". The stated COCOS is used as given.",
+            stacklevel=_caller_stacklevel(),
+        )
+    return cocos
 
-    exp_Bp = 0 if cocos_index < 10 else 1
-    base = cocos_index if cocos_index < 10 else cocos_index - 10
 
-    sigma_Bp = +1 if base in (1, 2, 5, 6) else -1
-    sigma_RpZ = +1 if base in (1, 2, 7, 8) else -1
-    sigma_rhotp = +1 if base in (1, 3, 5, 7) else -1
+def _caller_stacklevel():
+    r'''! `stacklevel` for a warning raised in a function of this module that points at the first caller outside it
 
-    return {
-        "sigma_Bp": sigma_Bp,
-        "sigma_RpZ": sigma_RpZ,
-        "sigma_rhotp": sigma_rhotp,
-        "exp_Bp": exp_Bp,
-    }
+    Counts the frames of this module above the function that calls `warnings.warn`, so the warning names the
+    user's line for every public entry point (`read_geqdsk`, `GEQDSKEquilibrium(...)`, `from_bytes`,
+    `from_raw`), however many internal calls lie between.
+
+    @result `stacklevel` to pass to `warnings.warn` from the calling function
+    '''
+    this_file = _caller_stacklevel.__code__.co_filename
+    frame = sys._getframe(1)  # the function that will call warnings.warn
+    level = 1
+    while frame is not None and frame.f_code.co_filename == this_file:
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 # ---------------------------------------------------------------------------
@@ -678,11 +719,13 @@ class GEQDSKEquilibrium:
     '''
 
     def __init__(self, filename, cocos=1, nlevels=None, resample="theta",
-                 extrapolate_edge=True):
+                 extrapolate_edge=True, odd_phi=None, psi_per_radian=None):
         r'''! Initialize GEQDSKEquilibrium by reading a g-file from disk
 
         @param filename Path to the g-file
-        @param cocos COCOS convention index (default 1, standard EFIT)
+        @param cocos COCOS convention index (default 1, standard EFIT), or `"identify"` to identify it from the
+                     file's signs (needs `odd_phi` and `psi_per_radian`). A stated index that the file's signs
+                     contradict is used as given, with a warning (see `cocos.check_cocos`).
         @param nlevels Number of normalised-\f$\psi\f$ levels for flux-surface
                        analysis (defaults to `NW` from the g-file)
         @param resample Contour resampling method for near-separatrix surfaces
@@ -690,9 +733,14 @@ class GEQDSKEquilibrium:
         @param extrapolate_edge If `True` (default), extrapolate \f$p'\f$ and
                                 \f$FF'\f$ at the separatrix when the g-file has
                                 them forced to zero
+        @param odd_phi With `cocos="identify"`: `True` if \f$\phi\f$ is counter-clockwise seen from above
+                       (odd COCOS), `False` if clockwise (even COCOS)
+        @param psi_per_radian With `cocos="identify"`: `True` if \f$\psi\f$ is per radian (COCOS 1-8), `False`
+                              if per full turn (COCOS 11-18)
         '''
         self._raw = _read_geqdsk(filename)
-        self._cocos_index = int(cocos)
+        cocos = _resolve_cocos(self._raw, cocos, odd_phi, psi_per_radian)
+        self._cocos_index = cocos
         self._cocos = _cocos_params(cocos)
         self._nlevels = nlevels if nlevels is not None else int(self._raw["NW"])
         if resample not in ("theta", "arc_length"):
@@ -705,15 +753,17 @@ class GEQDSKEquilibrium:
 
     @classmethod
     def from_bytes(cls, raw_bytes, cocos=1, nlevels=None, resample="theta",
-                   extrapolate_edge=True):
+                   extrapolate_edge=True, odd_phi=None, psi_per_radian=None):
         r'''! Construct from in-memory bytes (e.g. from HDF5 storage)
 
         @param raw_bytes Raw content of a g-file
-        @param cocos COCOS convention index
+        @param cocos COCOS convention index, or `"identify"` (as for the constructor)
         @param nlevels Number of \f$\hat{\psi}\f$ levels
         @param resample Contour resampling method (`"theta"` or `"arc_length"`)
         @param extrapolate_edge Extrapolate \f$p'\f$ and \f$FF'\f$ at separatrix
                                 when forced to zero
+        @param odd_phi With `cocos="identify"`, as for the constructor
+        @param psi_per_radian With `cocos="identify"`, as for the constructor
         @result New `GEQDSKEquilibrium` instance
         '''
         with tempfile.NamedTemporaryFile(mode="wb", suffix=".geqdsk",
@@ -722,7 +772,8 @@ class GEQDSKEquilibrium:
             tmp_path = tmp.name
         try:
             return cls(tmp_path, cocos=cocos, nlevels=nlevels, resample=resample,
-                       extrapolate_edge=extrapolate_edge)
+                       extrapolate_edge=extrapolate_edge, odd_phi=odd_phi,
+                       psi_per_radian=psi_per_radian)
         finally:
             try:
                 os.remove(tmp_path)
@@ -731,15 +782,34 @@ class GEQDSKEquilibrium:
 
     @classmethod
     def from_raw(cls, raw_dict, cocos=1, nlevels=None, resample="theta",
-                 extrapolate_edge=True):
+                 extrapolate_edge=True, odd_phi=None, psi_per_radian=None):
         r'''! Construct directly from a raw g-file dict (no file I/O)
 
         @param raw_dict Dict with standard GEQDSK keys (as returned by `_read_geqdsk`)
-        @param cocos COCOS convention index
+        @param cocos COCOS convention index, or `"identify"` (as for the constructor)
         @param nlevels Number of \f$\hat{\psi}\f$ levels
         @param resample Contour resampling method (`"theta"` or `"arc_length"`)
         @param extrapolate_edge Extrapolate \f$p'\f$ and \f$FF'\f$ at separatrix
                                 when forced to zero
+        @param odd_phi With `cocos="identify"`, as for the constructor
+        @param psi_per_radian With `cocos="identify"`, as for the constructor
+        @result New `GEQDSKEquilibrium` instance
+        '''
+        obj = cls._new_unchecked(raw_dict, 1, nlevels, resample, extrapolate_edge)
+        cocos = _resolve_cocos(obj._raw, cocos, odd_phi, psi_per_radian)
+        obj._cocos_index = cocos
+        obj._cocos = _cocos_params(cocos)
+        return obj
+
+    @classmethod
+    def _new_unchecked(cls, raw_dict, cocos, nlevels, resample, extrapolate_edge):
+        r'''! Construct from a raw dict and a COCOS index without checking the label (internal copies)
+
+        @param raw_dict Dict with standard GEQDSK keys; copied
+        @param cocos COCOS index of `raw_dict`, taken as given
+        @param nlevels Number of \f$\hat{\psi}\f$ levels
+        @param resample Contour resampling method (`"theta"` or `"arc_length"`)
+        @param extrapolate_edge Extrapolate \f$p'\f$ and \f$FF'\f$ at separatrix when forced to zero
         @result New `GEQDSKEquilibrium` instance
         '''
         obj = object.__new__(cls)
@@ -920,7 +990,8 @@ class GEQDSKEquilibrium:
 
         Applies the multiplicative sign / \f$2\pi\f$ factors to every relevant
         field following Sauter & Medvedev, Comput. Phys. Commun. 184 (2013) 293,
-        Eq. 14/23.
+        Eq. 14/23, with the physical directions of \f$I_p\f$ and \f$B_0\f$ kept
+        (`cocos.convert_geqdsk` with `keep="lab"`).
 
         @param cocos_out Target COCOS convention index (1-8 or 11-18)
         @param copy If `True`, return a new `GEQDSKEquilibrium` with converted
@@ -928,35 +999,11 @@ class GEQDSKEquilibrium:
                     convert in place and return `self`.
         @result Converted object (`self` when *copy=False*)
         '''
-        cc_in = _cocos_params(self._cocos_index)
         cc_out = _cocos_params(cocos_out)
-
-        sigma_Bp_eff = cc_out["sigma_Bp"] * cc_in["sigma_Bp"]
-        sigma_RpZ_eff = cc_out["sigma_RpZ"] * cc_in["sigma_RpZ"]
-        sigma_rhotp_eff = cc_out["sigma_rhotp"] * cc_in["sigma_rhotp"]
-        exp_Bp_eff = cc_out["exp_Bp"] - cc_in["exp_Bp"]
-
-        twopi_exp = (2.0 * np.pi) ** exp_Bp_eff
-
-        psi_factor = sigma_RpZ_eff * sigma_Bp_eff * twopi_exp
-        dpsi_factor = sigma_RpZ_eff * sigma_Bp_eff / twopi_exp
-        bt_factor = sigma_RpZ_eff
-        ip_factor = sigma_RpZ_eff
-        q_factor = sigma_rhotp_eff
+        converted = convert_geqdsk(self._raw, self._cocos_index, cocos_out, keep="lab")
 
         target = self._copy_for_mutation() if copy else self
-
-        g = target._raw
-        for key in ("SIMAG", "SIBRY"):
-            g[key] *= psi_factor
-        g["PSIRZ"] = g["PSIRZ"] * psi_factor
-        g["PPRIME"] = g["PPRIME"] * dpsi_factor
-        g["FFPRIM"] = g["FFPRIM"] * dpsi_factor
-        g["FPOL"] = g["FPOL"] * bt_factor
-        g["BCENTR"] *= bt_factor
-        g["CURRENT"] *= ip_factor
-        g["QPSI"] = g["QPSI"] * q_factor
-
+        target._raw = converted
         target._cocos_index = int(cocos_out)
         target._cocos = cc_out
         target._cache.clear()
@@ -965,33 +1012,23 @@ class GEQDSKEquilibrium:
     def flip_Bt_Ip(self, copy=False):
         r'''! Reverse the signs of \f$B_t\f$ and \f$I_p\f$ in the raw g-file data
 
-        Negates `BCENTR`, `FPOL`, `CURRENT`, `PSIRZ`, `SIMAG`, `SIBRY`, `PPRIME`,
-        and `FFPRIM` -- equivalent to flipping the direction of both the toroidal
-        field and the plasma current while keeping the COCOS index unchanged.
+        Equivalent to flipping the direction of both the toroidal field and the plasma current while keeping the
+        COCOS index unchanged: `cocos.reverse_bt(cocos.reverse_ip(...))`, which negates `BCENTR`, `FPOL`,
+        `CURRENT`, `PSIRZ`, `SIMAG`, `SIBRY` and the \f$\psi\f$ derivatives `PPRIME`, `FFPRIM` and (if present)
+        `PWPRIM`; `QPSI` keeps its sign.
 
         @param copy If `True`, return a new object; otherwise modify in place
         @result Modified `GEQDSKEquilibrium` object
         '''
         target = self._copy_for_mutation() if copy else self
-        g = target._raw
-
-        g["BCENTR"] *= -1
-        g["FPOL"] = g["FPOL"] * -1
-        g["CURRENT"] *= -1
-        g["SIMAG"] *= -1
-        g["SIBRY"] *= -1
-        g["PSIRZ"] = g["PSIRZ"] * -1
-        g["PPRIME"] = g["PPRIME"] * -1
-        g["FFPRIM"] = g["FFPRIM"] * -1
-
+        target._raw = reverse_bt(reverse_ip(target._raw))
         target._cache.clear()
         return target
 
     def _copy_for_mutation(self):
-        return GEQDSKEquilibrium.from_raw(
-            self._raw, cocos=self._cocos_index,
-            nlevels=self._nlevels, resample=self._resample_method,
-            extrapolate_edge=self._extrapolate_edge,
+        return GEQDSKEquilibrium._new_unchecked(
+            self._raw, self._cocos_index, self._nlevels,
+            self._resample_method, self._extrapolate_edge,
         )
 
     # --- Save / serialise ---
@@ -2428,21 +2465,25 @@ class PFile:
 # ===========================================================================
 
 def read_geqdsk(filename, cocos=1, nlevels=None, resample="theta",
-                extrapolate_edge=True):
+                extrapolate_edge=True, odd_phi=None, psi_per_radian=None):
     r'''! Read a GEQDSK file and return a `GEQDSKEquilibrium` object
 
     @param filename Path to the g-file
-    @param cocos COCOS convention index (default 1)
+    @param cocos COCOS convention index (default 1), or `"identify"` (needs `odd_phi` and `psi_per_radian`); a
+                 stated index that the file's signs contradict is used as given, with a warning
     @param nlevels Number of \f$\hat{\psi}\f$ levels for flux-surface analysis
     @param resample Contour resampling method (`"theta"` or `"arc_length"`)
     @param extrapolate_edge If `True` (default), extrapolate \f$p'\f$ and
                             \f$FF'\f$ at the separatrix when the g-file has
                             them forced to zero
+    @param odd_phi With `cocos="identify"`: `True` if \f$\phi\f$ is counter-clockwise seen from above
+    @param psi_per_radian With `cocos="identify"`: `True` if \f$\psi\f$ is per radian
     @result `GEQDSKEquilibrium` instance
     '''
     return GEQDSKEquilibrium(
         filename, cocos=cocos, nlevels=nlevels, resample=resample,
-        extrapolate_edge=extrapolate_edge,
+        extrapolate_edge=extrapolate_edge, odd_phi=odd_phi,
+        psi_per_radian=psi_per_radian,
     )
 
 

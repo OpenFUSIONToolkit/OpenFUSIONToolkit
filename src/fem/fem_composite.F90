@@ -14,8 +14,8 @@
 MODULE fem_composite
 USE oft_base
 USE oft_stitching, ONLY: oft_seam, seam_list, destory_seam
-USE oft_io, ONLY: hdf5_rst, hdf5_write, hdf5_read, hdf5_rst_destroy, hdf5_create_file, &
-  hdf5_field_exist, hdf5_file
+USE oft_io, ONLY: hdf5_rst, hdf5_write, hdf5_read, hdf5_rst_destroy, &
+  hdf5_field_exist, hdf5_file, hdf5_open_file, hdf5_close_file
 !---
 USE oft_la_base, ONLY: oft_vector, oft_map, map_list, oft_graph_ptr, &
   oft_matrix, oft_matrix_ptr, oft_local_mat, oft_ml_vecspace
@@ -212,22 +212,28 @@ class(oft_vector), pointer :: outfield
 class(oft_native_vector), pointer :: outvec
 type(hdf5_rst) :: rst_info
 logical :: do_append
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 do_append=.FALSE.
 IF(PRESENT(append))do_append=append
 IF(PRESENT(handle))THEN
   IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
     'File handle must be global (opened with local=.FALSE.)','fem_vec_save',__FILE__)
-  IF(.NOT.hdf5_field_exist(filename,fem_idx_path,handle=handle)) &
-    CALL hdf5_write(fem_idx_ver,filename,fem_idx_path,handle=handle)
-ELSE IF(oft_env%head_proc)THEN
-  IF(do_append)THEN
-    IF(.NOT.hdf5_field_exist(filename,fem_idx_path))CALL hdf5_write(fem_idx_ver,filename,fem_idx_path)
-  ELSE
-    CALL hdf5_create_file(filename)
-    CALL hdf5_write(fem_idx_ver,filename,fem_idx_path)
-  END IF
+  CALL vec_save_fh(handle)
+ELSE
+  CALL hdf5_open_file(fh,filename,create=(.NOT.do_append),local=.FALSE.)
+  CALL vec_save_fh(fh)
+  CALL hdf5_close_file(fh)
 END IF
+DEBUG_STACK_POP
+CONTAINS
+!------------------------------------------------------------------------------
+!> Write field to an open global file handle
+!------------------------------------------------------------------------------
+SUBROUTINE vec_save_fh(file)
+TYPE(hdf5_file), INTENT(inout) :: file !< Open global file handle
+IF(.NOT.hdf5_field_exist(filename,fem_idx_path,handle=file)) &
+  CALL hdf5_write(fem_idx_ver,filename,fem_idx_path,handle=file)
 NULLIFY(valtmp)
 !---
 IF(oft_debug_print(1))WRITE(*,'(6A)')oft_indent,'Writing "',TRIM(path), &
@@ -243,13 +249,13 @@ DO i=1,self%nfields
   CALL source%get_local(valtmp,i)
   CALL outfield%restore_local(valtmp)
   CALL native_vector_slice_push(outvec,self%fields(i)%fe%global%le,rst_info)
-  CALL hdf5_write(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),handle=handle)
+  CALL hdf5_write(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),handle=file)
   CALL hdf5_rst_destroy(rst_info)
   !---
   CALL outfield%delete
   DEALLOCATE(outfield,valtmp)
 END DO
-DEBUG_STACK_POP
+END SUBROUTINE vec_save_fh
 end subroutine fem_vec_save
 !------------------------------------------------------------------------------
 !> Load a Lagrange scalar field from a HDF5 restart file
@@ -269,16 +275,34 @@ class(oft_vector), pointer :: infield
 class(oft_native_vector), pointer :: invec
 type(hdf5_rst) :: rst_info
 logical :: success
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 IF(PRESENT(handle))THEN
   IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
     'File handle must be global (opened with local=.FALSE.)','fem_vec_load',__FILE__)
+  CALL vec_load_fh(handle)
+ELSE
+  CALL hdf5_open_file(fh,filename,readonly=.TRUE.,local=.FALSE.,success=success)
+  IF(success)THEN
+    CALL vec_load_fh(fh)
+    CALL hdf5_close_file(fh)
+  ELSE IF(PRESENT(err_flag))THEN
+    err_flag=2
+  ELSE
+    CALL oft_abort("OFT_idx_Version not found, legacy files not supported","fem_vec_load",__FILE__)
+  END IF
 END IF
-CALL hdf5_read(version,filename,fem_idx_path,success,handle=handle)
+DEBUG_STACK_POP
+CONTAINS
+!------------------------------------------------------------------------------
+!> Read field from an open global file handle
+!------------------------------------------------------------------------------
+SUBROUTINE vec_load_fh(file)
+TYPE(hdf5_file), INTENT(inout) :: file !< Open global file handle
+CALL hdf5_read(version,filename,fem_idx_path,success,handle=file)
 IF(.NOT.success)THEN
   IF(PRESENT(err_flag))THEN
     err_flag=2
-    DEBUG_STACK_POP
     RETURN
   ELSE
     CALL oft_abort("OFT_idx_Version not found, legacy files not supported","fem_vec_load",__FILE__)
@@ -298,7 +322,7 @@ DO i=1,self%nfields
   !---
   CALL native_vector_slice_push(invec,lge,rst_info,alloc_only=.TRUE.)
   IF(PRESENT(err_flag))THEN
-    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),success=success,handle=handle)
+    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),success=success,handle=file)
     IF(.NOT.success)THEN
       err_flag=-i
       CALL infield%delete
@@ -308,7 +332,7 @@ DO i=1,self%nfields
       EXIT
     END IF
   ELSE
-    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),handle=handle)
+    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),handle=file)
   END IF
   CALL native_vector_slice_pop(invec,lge,rst_info)
   CALL infield%get_local(valtmp)
@@ -319,7 +343,7 @@ DO i=1,self%nfields
   DEALLOCATE(infield,valtmp)
 END DO
 NULLIFY(lge)
-DEBUG_STACK_POP
+END SUBROUTINE vec_load_fh
 end subroutine fem_vec_load
 
 !------------------------------------------------------------------------------
