@@ -1332,3 +1332,38 @@ def test_series_scores_in_the_forward_models_orientation(monkeypatch, ip_sign, f
     if ip_sign < 0:
         with pytest.raises(ValueError, match="orientation mismatch"):
             SC.resolve_orientation(fm, ms, None)
+
+
+def _probe_fm(valid, correction=None):
+    '''A stand-in forward model after ``reconfigure``: four probes P1..P4, of which ``valid`` are in the solve (the
+    probe mask), and the probe correction of those probes.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import ConstraintGroup, MeasurementSet
+    labels = ["P1", "P2", "P3", "P4"]
+    mask = np.array([lab in valid for lab in labels])
+    grp = ConstraintGroup("bpol_probe", labels, np.zeros(4), np.ones(4), np.ones(4, bool))
+    fm = SimpleNamespace(ms=MeasurementSet("toy", 0.0, 0.0, {"bpol_probe": grp}), _probe=dict(mask=mask),
+                         probe_correction=np.zeros(int(mask.sum())))
+    if correction is not None:
+        fm.probe_correction = np.asarray(correction, float)
+    return fm
+
+
+def test_probe_correction_is_carried_by_probe_name():
+    '''The previous slice's probe correction follows the probes by name when the set of probes in the solve changes
+    between slices (before, the previous array was copied as it was: a shape error when the count changed, and
+    corrections on the wrong probes when only the members changed); a probe new to the slice starts at 0 (the value
+    of a first pass), a probe left out is dropped; the same probes give the previous array unchanged.'''
+    prev = _probe_fm(("P1", "P2", "P3"), [0.1, 0.2, 0.3])
+    labels_prev = SE._probe_labels(prev)
+    assert labels_prev == ["P1", "P2", "P3"]
+    for valid, want in ((("P1", "P3", "P4"), [0.1, 0.3, 0.0]),        # same count, other members
+                        (("P2", "P3"), [0.2, 0.3]),                    # fewer probes
+                        (("P1", "P2", "P3", "P4"), [0.1, 0.2, 0.3, 0.0])):   # more probes
+        fm = _probe_fm(valid)
+        got = SE._carry_probe_correction(fm, prev.probe_correction, labels_prev)
+        assert got.shape == fm.probe_correction.shape and np.array_equal(got, want), (valid, got)
+    same = SE._carry_probe_correction(_probe_fm(("P1", "P2", "P3")), prev.probe_correction, labels_prev)
+    assert np.array_equal(same, prev.probe_correction) and same is not prev.probe_correction
+    # a stand-in without a probe mask keeps the previous array as it is
+    bare = SimpleNamespace(ms=None, probe_correction=np.zeros(3))
+    assert np.array_equal(SE._carry_probe_correction(bare, prev.probe_correction, labels_prev), [0.1, 0.2, 0.3])

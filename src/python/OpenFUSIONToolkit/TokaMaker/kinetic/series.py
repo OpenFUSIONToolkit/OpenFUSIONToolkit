@@ -877,6 +877,34 @@ def _carry_anchor(fm, offset):
         return dict(carried=False, reason=f"{type(exc).__name__}: {exc}"[:300])
 
 
+def _probe_labels(fm):
+    """Labels of the poloidal-field probes in the forward model's solve (its probe mask over the measurement set's
+    ``bpol_probe`` group), in the order of ``fm.probe_correction``; ``None`` when the model states no such mask."""
+    p = getattr(fm, "_probe", None) or {}
+    ms = getattr(fm, "ms", None)
+    if ms is None or "mask" not in p or "bpol_probe" not in ms.groups:
+        return None
+    labels = ms.groups["bpol_probe"].labels
+    return [str(labels[i]) for i in np.nonzero(np.asarray(p["mask"], bool))[0]]
+
+
+def _carry_probe_correction(fm, pc_prev, labels_prev):
+    """The previous slice's probe correction on this slice's probes, by name: a probe in the solve of both slices
+    takes its previous value; a probe new to this slice starts at 0, the value every slice's first pass starts from
+    (the pass loop then computes it on this slice's state, :meth:`.forward.ForwardModel.update_probe_correction`);
+    a probe no longer in the solve is dropped.  With the same probes in the same order this is the previous array
+    itself.  Without probe labels on either side (a stand-in model), the previous array is kept as it is."""
+    labels = _probe_labels(fm)
+    pc_prev = np.asarray(pc_prev, float)
+    if labels is None or labels_prev is None or list(labels) == list(labels_prev):
+        return pc_prev.copy()
+    if len(set(labels)) != len(labels) or len(set(labels_prev)) != len(labels_prev):
+        raise ValueError("series: the poloidal-field probe labels are not unique, so the probe correction cannot "
+                         "be carried to the next slice by name")
+    prev = dict(zip(labels_prev, pc_prev))
+    return np.array([prev.get(lab, 0.0) for lab in labels], dtype=float)
+
+
 def _slice_record(fm, res, sl, label, extra=None):
     """Distilled record of one solved slice (no measured values)."""
     ms = sl.measurements
@@ -1234,6 +1262,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
     ip_off = float(ip_carried / _slice_ip(sl0) - 1.0)
     snap_prev = fm.snapshot()
     pc_prev = fm.probe_correction.copy()
+    pl_prev = _probe_labels(fm)         # the probes of pc_prev (the correction is carried by probe name)
     off_prev = _anchor_offset(fm)       # a moved anchor target (FitSettings.anchor_follow) is carried slice to slice
     anchor_box = dict(moves=anchor_moves0, carried=False)      # kept moves along the carried chain
     status = "completed"
@@ -1255,7 +1284,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                 roles = {n: v["role"] for n, v in fm.rows_record.get("coils", {}).get("per_coil", {}).items()}
             fm.reconfigure(sl.measurements, sl.reference_boundary, coil_roles=roles, case_id=case_id,
                            **_reference_points_kw(sl))
-            fm.probe_correction = pc_prev.copy()
+            fm.probe_correction = _carry_probe_correction(fm, pc_prev, pl_prev)
             anchor_rec = _carry_anchor(fm, off_prev)
         ip0, ip1 = ip_carried, _slice_ip(sl) * (1.0 + ip_off)
         holder = {}
@@ -1424,6 +1453,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
         jni_prev = nxt["jni1"]
         snap_prev = fm.snapshot()
         pc_prev = fm.probe_correction.copy()
+        pl_prev = _probe_labels(fm)
         off_prev = _anchor_offset(fm)
     out["pressure_factor_trace"] = _pressure_factor_trace(out["slices"])
     out["boundary_displacement"] = boundary_displacement_history(out["slices"])
