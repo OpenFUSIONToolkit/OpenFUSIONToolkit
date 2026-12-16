@@ -258,6 +258,8 @@ def test_solver_rows_refuse_an_e_r_for_e_r_corrected_mse():
     ms.groups["mse"].meta["er_corrected"] = True
     with pytest.raises(ValueError, match="already E_r-corrected"):
         solver_rows.build_specs(None, ms, ["mse"], {"e_r": np.ones(12)}, dict(mse_signs=(1.0, 1.0)), None)
+    with pytest.raises(ValueError, match="already E_r-corrected .*removes E_R and E_Z.* an E_z was supplied"):
+        solver_rows.build_specs(None, ms, ["mse"], {"e_z": np.ones(12)}, dict(mse_signs=(1.0, 1.0)), None)
     ms.groups["mse"].meta["er_corrected"] = False
     with pytest.raises(Exception) as info:            # the guard passes; the stand-in equilibrium then fails
         solver_rows.build_specs(None, ms, ["mse"], {"e_r": np.ones(12)}, dict(mse_signs=(1.0, 1.0)), None)

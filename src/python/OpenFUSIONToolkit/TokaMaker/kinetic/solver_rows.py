@@ -180,10 +180,14 @@ def build_specs(eq, measurements, names, kinetics, frame, flux_reference):
                 raise KeyError(f"pf_current: coil sets not in the equilibrium: {missing}")
             specs[name], reasons[name] = dict(coils=names_c), np.full(len(names_c), "", dtype=object)
         elif name == "mse":
-            if bool(group.meta.get("er_corrected", False)) and kinetics.get("e_r") is not None:
-                # as score: data with the E_r term already removed take E_R = 0; an E_r would be counted twice
-                raise ValueError("solver_rows: the MSE group is already E_r-corrected (meta['er_corrected']=True) "
-                                 "and an E_r was supplied; applying it would count E_r twice")
+            if bool(group.meta.get("er_corrected", False)) and (kinetics.get("e_r") is not None
+                                                                or kinetics.get("e_z") is not None):
+                # as score: data with the electric-field terms already removed take E_R = E_Z = 0; a supplied
+                # field would be counted twice
+                raise ValueError("solver_rows: the MSE group is already E_r-corrected (meta['er_corrected']=True; "
+                                 "the correction removes E_R and E_Z) and an "
+                                 + ("E_r" if kinetics.get("e_r") is not None else "E_z")
+                                 + " was supplied; applying it would count the electric field twice")
             pts = _diag._points(geo)
             n = pts.shape[0]
             r = _point_reasons(eq, pts)
