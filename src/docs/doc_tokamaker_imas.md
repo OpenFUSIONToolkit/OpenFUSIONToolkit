@@ -19,7 +19,8 @@ OpenFUSIONToolkit package). It is only imported when the IMAS functions are used
 Only Data Dictionary (DD) 4.x is supported. Every IDS read is checked, and older ones are rejected
 (convert them first, eg. with `imas.convert_ids(ids, "4.1.1")`). New IDSs use imas-python's default
 DD version unless `dd_version` is given; `save_imas` writes the entry with the version of its IDSs,
-which must all match. DD 4.0 lacks `boundary.phi` and `boundary.rho_tor`, which are not written there.
+which must all match, or converts them to its `dd_version` (eg. DD 3 for JINTRAC and GPEC, below).
+DD 4.0 lacks `boundary.phi` and `boundary.rho_tor`, which are not written there.
 
 Output IDSs are always new and use homogeneous time (`homogeneous_time = 1`). Inputs accept
 homogeneous (1) or heterogeneous (0) time; slices and signals are taken at the time nearest the one
@@ -137,9 +138,10 @@ mygs.set_coil_currents(imas_io.coil_currents_from_imas(imas_io.load_imas('equili
 ~~~
 
 ## JINTRAC
-JINTRAC builds against Data Dictionary 3 (COCOS 11). Coupling therefore converts at the boundary, eg.
-`imas.convert_ids(eq_ids, "3.41.0")` for JETTO's input and `imas.convert_ids(ids, "4.1.1")` for
-TokaMaker's; imas-python applies the COCOS 17 / 11 sign changes. TokaMaker writes the axis flux to both
+JINTRAC builds against Data Dictionary 3 (COCOS 11). Coupling therefore converts at the boundary:
+`save_imas(uri, ids, dd_version="3.41.0")` (or `save_equilibrium(uri, dd_version="3.41.0")`) writes
+JETTO's input, and `imas.convert_ids(ids, "4.1.1")` converts its output for TokaMaker; imas-python
+applies the COCOS 17 / 11 sign changes. TokaMaker writes the axis flux to both
 `psi_axis` and `psi_magnetic_axis` (DD >= 4.1), as imas-python maps DD 3 `psi_axis` to the latter.
 Convert to DD 3.41 (or earlier) rather than 3.42: DD 3.42 already uses some `_phi` names (eg.
 `magnetic_axis.b_field_phi`), and imas-python (2.1 to 2.3) does not map `profiles_1d.j_phi` and
@@ -152,14 +154,11 @@ TokaMaker writes 1000), `profiles_1d.q` or `j_tor` on `rho_tor_norm`, and the re
 GPEC (Julia) reads an `IMASdd.dd` in DD 3 and COCOS 11 (`eq_type = "imas"`, `imas_cocos = 11`). The
 IMAS Access Layer HDF5 backend, written by imas-python through `imas_core`, is a format IMASdd reads:
 ~~~{.py}
-import imas
-eq3 = imas.convert_ids(imas_io.load_imas('equilibrium.nc', 'equilibrium'), "3.41.0")
-with imas.DBEntry("imas:hdf5?path=gpec_input", "w", dd_version="3.41.0") as db:
-    db.put(eq3)
+mygs.save_equilibrium("imas:hdf5?path=gpec_input", dd_version="3.41.0")
 ~~~
-and in Julia `dd = IMASdd.dd(); IMASdd.h5i2imas("gpec_input/equilibrium.h5", dd)`. Both 2D grids are
-kept: GPEC uses the rectangular `profiles_2d[0]` (as a gEQDSK file), and the inverse `profiles_2d[1]`
-holds the i-file surfaces. DD 3 does not state the orientation of \f$ \theta \f$; the values are those of
+and in Julia `dd = IMASdd.dd(); IMASdd.h5i2imas("gpec_input/equilibrium.h5", dd)`. GPEC builds the
+equilibrium from the inverse `profiles_2d[1]` (as from an i-file) and keeps the rectangular
+`profiles_2d[0]` (as a gEQDSK file) for the separatrix and the field outside the plasma. DD 3 does not state the orientation of \f$ \theta \f$; the values are those of
 DD 4 (clockwise), the reverse of the i-file's. IMASdd does not read imas-python's netCDF files or DD 4.
 
 ## TORAX

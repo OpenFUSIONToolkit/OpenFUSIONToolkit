@@ -84,23 +84,28 @@ def _new_ids(name, dd_version=None):
     return ids
 
 
-def save_imas(uri, ids_list, mode='w'):
+def save_imas(uri, ids_list, mode='w', dd_version=None):
     r'''! Write IDSs to an IMAS data entry
 
     A path ending in `.nc` writes a netCDF file, which needs no IMAS Access Layer; any other
-    imas-python URI (eg. `imas:hdf5?path=...`) needs `imas_core`. The entry is opened with the Data
-    Dictionary version of the IDSs, which must all use the same version.
+    imas-python URI (eg. `imas:hdf5?path=...`) needs `imas_core`. The IDSs (Data Dictionary 4.x) must
+    all use the same version. The entry is written with that version, or converted with
+    `imas.convert_ids` to `dd_version` when given (eg. "3.41.0" for codes that read DD 3, such as
+    JINTRAC and GPEC; imas-python applies the COCOS 17 / 11 sign changes). The IDSs themselves are not changed.
 
     @param uri Data entry URI or `.nc` file path
     @param ids_list IDS object or list of IDS objects
     @param mode Data entry open mode ('w' to create or overwrite, 'a' to append)
+    @param dd_version Data Dictionary version to write (default: that of the IDSs)
     '''
     imas = _imas()
     ids_list = _as_list(ids_list)
     versions = sorted(set(_dd_version(check_dd4(ids)) for ids in ids_list))
     if len(versions) != 1:
         raise ValueError('All IDSs must use the same Data Dictionary version (got {0})'.format(', '.join(versions)))
-    with imas.DBEntry(uri, mode, dd_version=versions[0]) as entry:
+    if dd_version is not None and dd_version != versions[0]:
+        ids_list = [imas.convert_ids(ids, dd_version) for ids in ids_list]
+    with imas.DBEntry(uri, mode, dd_version=dd_version or versions[0]) as entry:
         for ids in ids_list:
             entry.put(ids)
 

@@ -2449,7 +2449,7 @@ class TokaMaker():
             raise ValueError("Equilibrium object is `None`")
         self._tMaker_equil.save_mug(filename)
 
-    def save_equilibrium(self,uri,time=0.0,**kwargs):
+    def save_equilibrium(self,uri,time=0.0,dd_version=None,**kwargs):
         r'''! Save current equilibrium and coil currents to IMAS (Data Dictionary 4.x)
 
         Writes one `equilibrium` IDS with both the rectangular R,Z grid of a gEQDSK file (`profiles_2d[0]`)
@@ -2458,11 +2458,12 @@ class TokaMaker():
 
         @param uri IMAS data entry URI or `.nc` file path
         @param time Time of the equilibrium [s]
+        @param dd_version Data Dictionary version to write (default: imas-python's default); a DD 3 version (eg. "3.41.0", for GPEC and JINTRAC) is converted from DD 4 on writing
         @param kwargs Options passed to @ref TokaMaker.imas_io.equilibrium_to_imas "equilibrium_to_imas" (eg. `npsi`, `ntheta`, `pack_lcfs`, `nr`, `nz`)
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil.save_equilibrium(uri,time,**kwargs)
+        self._tMaker_equil.save_equilibrium(uri,time,dd_version=dd_version,**kwargs)
 
     def set_coil_current_dist(self,coil_name,curr_dist=None,normalize=False):
         '''! Overwrite coil with non-uniform current distribution.
@@ -4262,7 +4263,7 @@ class TokaMaker_equilibrium():
         if error_string.value != b'':
             raise Exception(error_string.value)
 
-    def save_equilibrium(self,uri,time=0.0,**kwargs):
+    def save_equilibrium(self,uri,time=0.0,dd_version=None,**kwargs):
         r'''! Save equilibrium and coil currents to IMAS (Data Dictionary 4.x)
 
         Writes one `equilibrium` IDS with both the rectangular R,Z grid of a gEQDSK file (`profiles_2d[0]`)
@@ -4271,12 +4272,14 @@ class TokaMaker_equilibrium():
 
         @param uri IMAS data entry URI or `.nc` file path
         @param time Time of the equilibrium [s]
+        @param dd_version Data Dictionary version to write (default: imas-python's default); a DD 3 version (eg. "3.41.0", for GPEC and JINTRAC) is converted from DD 4 on writing
         @param kwargs Options passed to @ref TokaMaker.imas_io.equilibrium_to_imas "equilibrium_to_imas" (eg. `npsi`, `ntheta`, `pack_lcfs`, `nr`, `nz`)
         '''
         from . import imas_io
-        eq_ids = imas_io.equilibrium_to_imas(self,time,**kwargs)
+        build_version = dd_version if (dd_version is not None and dd_version.split('.')[0] == '4') else None
+        eq_ids = imas_io.equilibrium_to_imas(self,time,dd_version=build_version,**kwargs)
         pf_ids = imas_io.pf_active_to_imas(self,time,dd_version=imas_io._dd_version(eq_ids))
-        imas_io.save_imas(uri,[eq_ids,pf_ids])
+        imas_io.save_imas(uri,[eq_ids,pf_ids],dd_version=dd_version)
 
     def save_TokaMaker(self,filename):
         r'''! Save current equilibrium to an HDF5 file for later use with TokaMaker

@@ -82,6 +82,26 @@ def run_output_case(fe_order, mp_q):
     eq_ids.validate()
     pf_ids.validate()
     imas_io.save_imas('imas_test.nc', [eq_ids, pf_ids])
+    # Written as DD 3.41 (for GPEC and JINTRAC): converted on writing to COCOS 11, the IDSs themselves unchanged
+    imas_io.save_imas('imas_test_dd341.nc', [eq_ids, pf_ids], dd_version='3.41.0')
+    mygs.save_equilibrium('imas_test_method_dd341.nc', 1.5, dd_version='3.41.0')
+    eq341 = {}
+    for name in ('imas_test_dd341.nc', 'imas_test_method_dd341.nc'):
+        with imas.DBEntry(name, 'r', dd_version='3.41.0') as entry:
+            eq341[name] = entry.get('equilibrium', autoconvert=False)
+    ts4, ts3 = eq_ids.time_slice[0], eq341['imas_test_dd341.nc'].time_slice[0]
+    results['dd341_versions'] = [imas.util.get_data_dictionary_version(ids) for ids in (eq_ids, *eq341.values())]
+    flipped = [(ts3.global_quantities.psi_axis, ts4.global_quantities.psi_axis),
+               (ts3.global_quantities.psi_boundary, ts4.global_quantities.psi_boundary),
+               (ts3.profiles_1d.psi, ts4.profiles_1d.psi),
+               (ts3.profiles_1d.dpressure_dpsi, ts4.profiles_1d.dpressure_dpsi),
+               (ts3.profiles_2d[0].psi, ts4.profiles_2d[0].psi),
+               (ts3.profiles_2d[1].psi, ts4.profiles_2d[1].psi)]
+    results['dd341_psi_err'] = max(np.max(np.abs(np.asarray(a)+np.asarray(b))) for a, b in flipped)
+    results['dd341_renamed_err'] = max(np.max(np.abs(np.asarray(ts3.profiles_1d.j_tor)-np.asarray(ts4.profiles_1d.j_phi))),
+                                       np.max(np.abs(np.asarray(ts3.profiles_2d[0].b_field_tor)-np.asarray(ts4.profiles_2d[0].b_field_phi))))
+    results['dd341_method_ip_err'] = abs(float(eq341['imas_test_method_dd341.nc'].time_slice[0].global_quantities.ip)
+                                         - float(ts3.global_quantities.ip))
     eq_ids = imas_io.load_imas('imas_test.nc', 'equilibrium')
     pf_ids = imas_io.load_imas('imas_test.nc', 'pf_active')
     # Older DD 4 version: fields new in 4.1 are skipped, and the file is written with that version
@@ -247,6 +267,10 @@ def test_imas_output(fe_order):
     assert res['all_finite']
     assert res['method_ip_err'] == 0.0
     assert res['dd40_version'] == '4.0.0'
+    assert res['dd341_versions'][0][0] == '4' and res['dd341_versions'][1:] == ['3.41.0', '3.41.0']
+    assert res['dd341_psi_err'] == 0.0
+    assert res['dd341_renamed_err'] == 0.0
+    assert res['dd341_method_ip_err'] == 0.0
     assert res['b0_err'] < 1.E-10
     assert res['psi_boundary_err'] == 0.0
     assert res['psi_mag_axis_err'] == 0.0
