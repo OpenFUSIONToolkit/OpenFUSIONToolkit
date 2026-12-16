@@ -650,6 +650,11 @@ tables built with `er_corrected=False`):
   `grad psi`), and the field `(B_R, B_phi, B_Z)` of the equilibrium at the chord (`d3d.mse_er_on_chords`; B. W. Rice
   et al., Phys. Rev. Lett. 79, 2694 (1997)). Chords outside the E_r table or the plasma are dropped up to
   `max_dropped` (stated, no default); more are refused.
+- The flux function `E_r,mid / (d psi_N/dR)_mid = -dPhi/dpsi_N` is formed at the table's nodes and interpolated
+  itself (`d3d.er_ratio_table`): interpolating the two factors separately would put a pole where the interpolated
+  `d psi_N/dR` crosses zero. At the axis node (first node, psi_N < 1e-6) both factors vanish and the node's values do
+  not give the ratio: it takes the next node's ratio (recorded, with the node's own values; the table is not
+  changed). A node off the axis with `d psi_N/dR <= 0` is refused.
 - The correction itself is the kinetic package's `diagnostics.mse_er_correction` (above); the corrected table states
   `er_corrected=True`, keeps the uncorrected angles and records `E_R`, the field and the dropped chords. With the
   equilibrium part of `d3d.kinetic_inputs`, its g-file geometry gives `psi_N(R, Z)` and the field. Without an E_r table the step refuses;

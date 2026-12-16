@@ -215,6 +215,63 @@ def test_er_on_the_mse_chords_by_hand():
         d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, field_of_rz=field_map, max_dropped=0)
 
 
+def _axis_defect_table():
+    '''An E_r table whose ratio E_r/(d psi_N/dR) = -dPhi/dpsi_N = 2e4 (1 - psi_N) is smooth, with the first-node
+    pattern of the IDA-lite files: the axis node holds a small negative d psi_N/dR and a nonzero E_r.'''
+    x = np.linspace(0.0, 1.0, 41)                                   # first interval [0, 0.025]
+    d = 4.0 * np.sqrt(x)
+    e = 2e4 * (1.0 - x) * d
+    d[0], e[0] = -0.02, -300.0                                      # the artifact at the axis node
+    return {"psi_n": x, "e_r": e, "dpsin_dr": d}
+
+
+def test_er_ratio_has_no_pole_beside_the_axis():
+    '''The two factors interpolated separately and divided put a pole inside the first interval (at psi_N =
+    0.025 x 0.02 / (0.02 + 4 sqrt(0.025)) = 7.67e-4); the ratio interpolated itself has none: on [0, 0.025] it is the
+    next node's ratio 2e4 (1 - 0.025) = 19500 V (the axis-node rule), so E_R = 19500 d psi_N/dR at every chord there.
+    The table is not changed and the rule is recorded with the axis node's own values.'''
+    er = _axis_defect_table()
+    keep = {k: v.copy() for k, v in er.items()}
+    pole = 0.025 * 0.02 / (0.02 + 4.0 * np.sqrt(0.025))
+    pn = np.array([1e-5, 2e-4, pole * (1 - 1e-6), pole * (1 + 1e-6), 2e-3, 0.02])
+    r = 1.7 + np.sqrt(0.25 * pn)                                    # outboard midplane chords of psi_n_map
+    z = np.zeros_like(r)
+    out = d3d.mse_er_on_chords(r, z, np.ones(r.size, bool), er, psi_n_of_rz=psi_n_map, field_of_rz=field_map,
+                               max_dropped=0)
+    assert np.allclose(out["psi_n"], pn, rtol=1e-9, atol=1e-15)
+    dpdr = 8.0 * (r - 1.7)
+    assert np.allclose(out["E_R"], 19500.0 * dpdr, rtol=1e-6)
+    sep = np.interp(pn, er["psi_n"], er["e_r"]) / np.interp(pn, er["psi_n"], er["dpsin_dr"])
+    assert np.max(np.abs(sep)) > 1e6 and np.sign(sep[2]) != np.sign(sep[3])            # the separate rule's pole
+    rec = out["ratio"]
+    assert rec["n_axis_nodes"] == 1 and rec["rule"] == d3d.ER_AXIS_RULE
+    assert rec["axis_node"] == {"psi_n": 0.0, "e_r": -300.0, "dpsin_dr": -0.02, "ratio_used": 19500.0}
+    assert all(np.array_equal(er[k], keep[k]) for k in er)                               # the input is not changed
+    x, ratio, _ = d3d.er_ratio_table(er)
+    assert ratio[0] == ratio[1] == 19500.0 and np.allclose(ratio[1:], 2e4 * (1.0 - x[1:]), rtol=1e-12)
+
+
+def test_er_ratio_axis_rule_and_refusals():
+    '''A table starting off the axis takes no rule; a float32 near-zero first node is the axis node; a node off
+    the axis with d psi_N/dR <= 0 is refused (no ratio exists there), wherever it is.'''
+    er = _axis_defect_table()
+    off = {k: v[1:] for k, v in er.items()}
+    assert d3d.er_ratio_table(off)[2]["n_axis_nodes"] == 0 and d3d.er_ratio_table(off)[2]["axis_node"] is None
+    near = {k: v.copy() for k, v in er.items()}
+    near["psi_n"][0] = float(np.float32(2.4e-24))
+    assert d3d.er_ratio_table(near)[2]["n_axis_nodes"] == 1
+    bad = {k: v.copy() for k, v in er.items()}
+    bad["dpsin_dr"][7] = 0.0
+    with pytest.raises(ValueError, match=r"must be > 0 off the magnetic axis; 1 node\(s\) are not .*refused"):
+        d3d.er_ratio_table(bad)
+    neg = {k: v[1:].copy() for k, v in er.items()}
+    neg["dpsin_dr"][0] = -1e-3
+    with pytest.raises(ValueError, match="must be > 0 off the magnetic axis"):
+        d3d.er_ratio_table(neg)
+    with pytest.raises(ValueError, match="must be finite"):
+        d3d.er_ratio_table(dict(er, e_r=np.where(np.arange(41) == 3, np.nan, er["e_r"])))
+
+
 def test_profile_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
     '''Profile fits whose time dimension carries no stored unit: refused, naming time_axis; with the unit stated
     by time_axis the profiles equal those of the same fits stored with the unit; a stated unit that contradicts a
@@ -286,6 +343,10 @@ def test_er_correction_of_the_mse_angles(tmp_path, device):
     assert out.meta["er_correction"]["E_R"][0] == pytest.approx(e_r, rel=1e-6)
     ref = mse_from_field(B, coef, 0.0, 0.0, quantity="tan_polarisation_angle")
     assert abs(tab.measured[0] - ref[0]) > 1e-3 and out.measured[0] == pytest.approx(ref[0], rel=1e-9)
+    # no field at a chord: refused, naming the field (not a zero denominator)
+    nan_field = dict(kw, field_of_rz=lambda R, Z: np.full((np.size(R), 3), np.nan))
+    with pytest.raises(ValueError, match=r"non-finite E_R or field at chords \['mse_000'\]"):
+        d3d.er_correct_mse(unc, er, **nan_field)
 
 
 # ------------------------------------------------------------------------------------------------ the one call

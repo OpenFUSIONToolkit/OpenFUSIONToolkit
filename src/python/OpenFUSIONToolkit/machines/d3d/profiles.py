@@ -966,6 +966,53 @@ class IdaLiteNotCovered(ValueError):
 # =====================================================================================================
 # Radial electric field and the E_r correction of the MSE angles
 # =====================================================================================================
+#: A table's first node lies at the magnetic axis when its psi_N is below this (the files put the axis at 0 or at a
+#: float32 near-zero).
+ER_AXIS_PSI_N = 1.0e-6
+#: The rule of :func:`er_ratio_table` for the axis node (recorded with every E_r correction).
+ER_AXIS_RULE = ("axis node (psi_N[0] < 1e-6): the ratio E_r,mid / (dpsi_N/dR)_mid = -dPhi/dpsi_N is not formed from "
+                "its own values (both vanish at the magnetic axis, where grad psi = 0); it takes the ratio of the "
+                "next node (constant over the first interval); the table values are not changed")
+
+
+def er_ratio_table(er):
+    r'''The flux function ``-dPhi/dpsi_N = E_r,mid / (d psi_N/dR)_mid`` on the nodes of an ``E_r`` table, and the
+    record of the axis-node rule.
+
+    ``E_r`` and ``(d psi_N/dR)_mid`` both vanish at the magnetic axis, so their ratio is smooth but neither factor
+    alone is: interpolating the two factors separately and dividing puts a pole wherever the interpolated denominator
+    crosses zero (inside the first interval when the axis node holds a small negative ``d psi_N/dR``).  The ratio is
+    therefore formed at the nodes and interpolated itself.  At the axis node (the first node, when its ``psi_N`` is
+    below :data:`ER_AXIS_PSI_N`) the ratio is the limit of a 0/0 and the node's own values do not give it: it takes
+    the ratio of the next node (:data:`ER_AXIS_RULE`).  Every other node needs ``d psi_N/dR > 0`` (``psi_N``
+    increases outward along the outboard midplane); a node without it is refused, not repaired.
+
+    @param er ``{"psi_n", "e_r", "dpsin_dr"}`` on strictly increasing ``psi_n`` (at least two nodes)
+    @result ``(psi_n, ratio, record)``: the ratio [V] on the table's nodes and ``{"rule", "n_axis_nodes",
+    "axis_node": {"psi_n", "e_r", "dpsin_dr", "ratio_used"} or None}``
+    '''
+    x, e, d = (np.asarray(er[k], float) for k in ("psi_n", "e_r", "dpsin_dr"))
+    if x.ndim != 1 or x.size < 2 or np.any(np.diff(x) <= 0) or e.shape != x.shape or d.shape != x.shape:
+        raise ValueError("er: psi_n strictly increasing, e_r and dpsin_dr on it")
+    if not (np.all(np.isfinite(x)) and np.all(np.isfinite(e)) and np.all(np.isfinite(d))):
+        raise ValueError("er: psi_n, e_r and dpsin_dr must be finite")
+    axis = bool(x[0] < ER_AXIS_PSI_N)
+    k0 = 1 if axis else 0
+    bad = np.flatnonzero(d[k0:] <= 0.0) + k0
+    if bad.size:
+        raise ValueError(f"er: d psi_N/dR at the outboard midplane must be > 0 off the magnetic axis; "
+                         f"{bad.size} node(s) are not (psi_N {[round(float(v), 6) for v in x[bad]]}, "
+                         f"d psi_N/dR {[float(v) for v in d[bad]]}): no E_r ratio there; refused")
+    ratio = np.empty_like(x)
+    ratio[k0:] = e[k0:] / d[k0:]
+    node = None
+    if axis:
+        ratio[0] = ratio[1]
+        node = {"psi_n": float(x[0]), "e_r": float(e[0]), "dpsin_dr": float(d[0]), "ratio_used": float(ratio[1])}
+    return x, ratio, {"rule": ER_AXIS_RULE, "n_axis_nodes": int(axis), "axis_node": node,
+                      "interpolated": "the ratio E_r,mid / (dpsi_N/dR)_mid, linear in psi_N"}
+
+
 def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped, dr=1.0e-4):
     r'''The radial electric field ``E_R`` and the magnetic field at the MSE chords.
 
@@ -975,8 +1022,10 @@ def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped,
 
         E_R(chord) = E_r,mid(psi_N) (d psi_N/dR)(chord) / (d psi_N/dR)_mid(psi_N)
 
-    (B. W. Rice et al., Phys. Rev. Lett. 79, 2694 (1997)).  ``(d psi_N / dR)`` at the chord is the central difference
-    of ``psi_n_of_rz`` with step ``dr`` [m].
+    (B. W. Rice et al., Phys. Rev. Lett. 79, 2694 (1997)).  The flux function ``E_r,mid / (d psi_N/dR)_mid`` is
+    interpolated linearly in ``psi_N`` from its values at the table's nodes, with the axis-node rule of
+    :func:`er_ratio_table` (recorded as ``"ratio"``).  ``(d psi_N / dR)`` at the chord is the central difference of
+    ``psi_n_of_rz`` with step ``dr`` [m].
 
     @param r, z Chord positions [m]; ``active``: the chords to evaluate (valid and weighted)
     @param er ``{"psi_n", "e_r", "dpsin_dr"}``: ``E_r`` [V/m] at the outboard midplane and ``d psi_N / dR`` [1/m]
@@ -986,13 +1035,12 @@ def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped,
     ``psi_n_of_rz`` and ``field``, ``TokaMaker.kinetic.gfile_geometry``)
     @param max_dropped Most active chords that may lie outside the ``E_r`` table or the plasma (``psi_N`` outside
     ``[psi_n[0], min(psi_n[-1], 1)]``): those are dropped, and more than this refuses (stated: no default)
-    @result ``{"E_R", "B": (n, 3), "psi_n", "dropped": [indices], "evaluated": [indices]}``
+    @result ``{"E_R", "B": (n, 3), "psi_n", "dropped": [indices], "evaluated": [indices], "ratio": record of
+    :func:`er_ratio_table`}``
     '''
     r, z = np.asarray(r, float), np.asarray(z, float)
     active = np.asarray(active, bool)
-    x, e, d = (np.asarray(er[k], float) for k in ("psi_n", "e_r", "dpsin_dr"))
-    if x.ndim != 1 or x.size < 2 or np.any(np.diff(x) <= 0) or e.shape != x.shape or d.shape != x.shape:
-        raise ValueError("er: psi_n strictly increasing, e_r and dpsin_dr on it")
+    x, ratio, rrec = er_ratio_table(er)
     if int(max_dropped) != max_dropped or max_dropped < 0:
         raise ValueError("max_dropped must be a whole number >= 0")
     pn = np.full(r.shape, np.nan)
@@ -1009,11 +1057,11 @@ def mse_er_on_chords(r, z, active, er, *, psi_n_of_rz, field_of_rz, max_dropped,
                          f"{x[0]:.4g}..{min(x[-1], 1.0):.4g}), more than max_dropped = {max_dropped}; refused")
     E = np.full(r.shape, np.nan)
     B = np.full(r.shape + (3,), np.nan)
-    E[inside] = np.interp(pn[inside], x, e) * dpdr[inside] / np.interp(pn[inside], x, d)
+    E[inside] = np.interp(pn[inside], x, ratio) * dpdr[inside]
     if np.any(inside):
         B[inside] = np.asarray(field_of_rz(r[inside], z[inside]), float).reshape(-1, 3)
     return {"E_R": E, "B": B, "psi_n": pn, "dropped": [int(i) for i in dropped],
-            "evaluated": [int(i) for i in np.flatnonzero(inside)]}
+            "evaluated": [int(i) for i in np.flatnonzero(inside)], "ratio": rrec}
 
 
 def er_correct_mse(slice_tables, er, *, psi_n_of_rz, field_of_rz, max_dropped, dr=1.0e-4, er_source=""):
@@ -1045,10 +1093,14 @@ def er_correct_mse(slice_tables, er, *, psi_n_of_rz, field_of_rz, max_dropped, d
     meas = tan_raw.copy()
     coef = np.asarray(t.geometry["coefficients"], float)
     from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_er_correction
+    nofield = ev[~(np.isfinite(ch["E_R"][ev]) & np.all(np.isfinite(ch["B"][ev]), axis=1))]
+    if nofield.size:
+        raise ValueError(f"MSE E_r correction: non-finite E_R or field at chords {[t.labels[i] for i in nofield]}")
     meas[ev] = mse_er_correction(tan_raw[ev], coef[ev], ch["B"][ev], ch["E_R"][ev], quantity="tan_polarisation_angle")
     if np.any(~np.isfinite(meas[ev])):
         bad = [t.labels[i] for i in ev[~np.isfinite(meas[ev])]]
-        raise ValueError(f"MSE E_r correction: no corrected angle for chords {bad} (zero denominator)")
+        raise ValueError(f"MSE E_r correction: no corrected angle for chords {bad} (a zero denominator of the "
+                         "correction, c0 - c4 tan(gamma) or the corrected one)")
     valid, weight = np.asarray(t.valid, bool).copy(), np.asarray(t.weight, float).copy()
     valid[ch["dropped"]], weight[ch["dropped"]] = False, 0.0
     t.measured, t.valid, t.weight = meas, valid, weight
@@ -1056,5 +1108,5 @@ def er_correct_mse(slice_tables, er, *, psi_n_of_rz, field_of_rz, max_dropped, d
         "applied_to": [t.labels[i] for i in ev], "dropped": [t.labels[i] for i in ch["dropped"]],
         "max_dropped": int(max_dropped), "E_R": ch["E_R"], "B": ch["B"], "psi_n": ch["psi_n"],
         "er_source": er_source, "correction": "kinetic.diagnostics.mse_er_correction (E_Z = 0)",
-        "rule": "E_R(chord) = E_r,mid(psi_N) (dpsi_N/dR)(chord) / (dpsi_N/dR)_mid(psi_N)"})
+        "rule": "E_R(chord) = E_r,mid(psi_N) (dpsi_N/dR)(chord) / (dpsi_N/dR)_mid(psi_N)", "ratio": ch["ratio"]})
     return st
