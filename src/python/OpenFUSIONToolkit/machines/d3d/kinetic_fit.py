@@ -1321,9 +1321,19 @@ FIT_MESH_GFILE = "fit_mesh.geqdsk"
 EXPORT_STATE_FILE = "export_state.npz"
 
 
+def _mesh_coils(mesh):
+    '''The coils of a mesh file as the solver builds its coil sets from them (``TokaMaker.setup_model``):
+    ``{coil name: (coil set, turns)}``, the coil set defaulting to the coil's own name and the turns to 1'''
+    from OpenFUSIONToolkit.TokaMaker.meshing import load_gs_mesh
+    return {str(k): (str(v.get("coil_set", k)), float(v.get("nturns", 1.0)))
+            for k, v in dict(load_gs_mesh(mesh)[3]).items()}
+
+
 def _check_export_mesh(export_mesh, mesh):
     '''``export_mesh`` checked before anything is read: ``False`` (no export solve) or a mesh file holding the fit
-    mesh's coils; None (not given) is refused, naming both choices.  Returns True when the export is on.'''
+    mesh's coils, each in the same coil set with the same turns (the export pins the fitted per-turn currents of the
+    coil sets, so other turns or another grouping would change the coil currents); None (not given) is refused,
+    naming both choices.  Returns True when the export is on.'''
     if export_mesh is False:
         return False
     if export_mesh is None or isinstance(export_mesh, (bool, np.bool_)) or not os.path.isfile(str(export_mesh)):
@@ -1335,6 +1345,12 @@ def _check_export_mesh(export_mesh, mesh):
     a, b = mesh_coil_names(mesh), mesh_coil_names(export_mesh)
     if a != b:
         raise KineticOverrideRefused(f"export_mesh: its coils {b} are not the fit mesh's {a}")
+    ca, cb = _mesh_coils(mesh), _mesh_coils(export_mesh)
+    differ = {k: dict(fit_mesh=dict(coil_set=ca[k][0], nturns=ca[k][1]),
+                      export_mesh=dict(coil_set=cb[k][0], nturns=cb[k][1])) for k in a if ca[k] != cb[k]}
+    if differ:
+        raise KineticOverrideRefused(f"export_mesh: {len(differ)} coil(s) differ from the fit mesh's in coil set or "
+                                     f"turns (the export pins the fitted per-turn coil-set currents): {differ}")
     return True
 
 

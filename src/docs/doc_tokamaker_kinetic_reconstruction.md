@@ -12,7 +12,7 @@ constraint types are described in \ref doc_tokamaker_recon_constraints) and is a
 current model, the anchored forward solve and the fit. The class adds no computation of its own: a fit through it
 gives exactly the result of calling `kinetic.fit.reconstruct` with the same inputs.
 
-An example on a synthetic DIII-D-like case is \ref doc_tMaker_DIIID_ex5.
+An example on a synthetic DIII-D-like case is \ref doc_tMaker_DIIID_ex7.
 
 **What the example does and does not demonstrate.** The example makes its own slice: the "measurements" are
 evaluated, with Gaussian noise of their stated uncertainties, on an equilibrium computed by the same current model
@@ -199,9 +199,8 @@ predicted and realized \f$ \chi^2 \f$ change, step size in posterior sigma). It 
 - Either direction of the plasma current and of the toroidal field (see "Current and field directions" under
   Conventions).
 
-**Opt-in items, not validated.** The experimental under-relaxation of the consistency loop (`pass_relaxation`),
-lagged Jacobian columns (`jacobian_steps="lagged"`), the noise retry and stall diagnostics of the fit, a
-finite-element order of 3 or 4 (`ForwardSettings.order`, default 2), one point count for every profile grid
+**Opt-in items, not validated.** Lagged Jacobian columns (`jacobian_steps="lagged"`), the noise retry and stall
+diagnostics of the fit, a finite-element order of 3 or 4 (`ForwardSettings.order`, default 2), one point count for every profile grid
 (`CurrentModelSettings.profile_points`, default None: each grid its own value), and any driven current from a
 built-in source model. Each is off by default and recorded when on.
 

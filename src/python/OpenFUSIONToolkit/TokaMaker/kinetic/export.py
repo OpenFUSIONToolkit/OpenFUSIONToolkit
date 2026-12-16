@@ -64,8 +64,9 @@ EXPORT_STATE_VERSION = 1
 N_SEPARATRIX_POINTS = 128
 #: Bisection steps of the separatrix search (along a ray, after the first sampled crossing).
 _N_BISECT = 40
-#: Sampling of a ray from the O-point [m]: from, to, step.
-_RAY_SAMPLES = (0.01, 1.6, 1e-3)
+#: Sampling of a ray from the O-point [m]: from and step; the ray ends one step beyond the farthest limiter point
+#: from the O-point (:func:`_ray_end`), so a crossing anywhere inside the limiter is sampled on any device.
+_RAY_SAMPLES = (0.01, 1e-3)
 #: The array entries of an export state (the rest is JSON-ready metadata).
 STATE_ARRAYS = ("jphi_x", "jphi_y", "pprime_x", "pprime_y", "separatrix", "psi_start")
 #: Equivalent sigma [A] of the export's pin rows (:func:`export_pin_rows`): weight = 1 / (mu0 sigma), the form of the
@@ -129,6 +130,15 @@ def _psi_interpolator(gs):
     return psin, p_axis, p_lcfs, pint
 
 
+def _ray_end(gs, o, step):
+    '''End [m] of a ray from the point ``o``: one ``step`` beyond the farthest point of the solver's limiter
+    contours (``lim_contours``; the mesh nodes when it has none).  psi_N = 1 lies inside the limiter, so every
+    crossing a ray can have is sampled, whatever the size of the device.'''
+    contours = [np.asarray(c, float)[:, :2] for c in (getattr(gs, "lim_contours", None) or []) if len(c)]
+    pts = np.vstack(contours) if contours else np.asarray(gs.r, float)[:, :2]
+    return float(np.max(np.hypot(pts[:, 0] - o[0], pts[:, 1] - o[1]))) + step
+
+
 def ray_angles(n=N_SEPARATRIX_POINTS, rotated=False):
     '''The ray angles [rad] of :func:`separatrix_points`: ``n`` equal angles from 0 (along +R), or with
     ``rotated`` the same set turned by half a ray spacing (pi / n).'''
@@ -143,7 +153,7 @@ def separatrix_points(gs, n=N_SEPARATRIX_POINTS, rotated=False):
     interpolation of psi.  A ray without a crossing gives NaN (counted in the record).'''
     psin, p_axis, p_lcfs, _ = _psi_interpolator(gs)
     o = np.array([float(v) for v in gs.o_point])
-    s = np.arange(*_RAY_SAMPLES)
+    s = np.arange(_RAY_SAMPLES[0], _ray_end(gs, o, _RAY_SAMPLES[1]), _RAY_SAMPLES[1])
     out = np.full((int(n), 2), np.nan)
     for i, a in enumerate(ray_angles(n, rotated)):
         d = np.array([np.cos(a), np.sin(a)])
@@ -422,8 +432,9 @@ def equilibrium_summary(gs):
                 R_sep_outboard_midplane=float(sep[0, 0]))
 
 
-#: The outboard-midplane ray of :func:`edge_current_peak`: from the O-point along +R at its height [m]: from, to, step.
-_EDGE_RAY = (0.01, 1.6, 1e-4)
+#: The outboard-midplane ray of :func:`edge_current_peak`: from the O-point along +R at its height [m]: from and step
+#: (the end as for the separatrix rays, :func:`_ray_end`).
+_EDGE_RAY = (0.01, 1e-4)
 #: psi_N window of the edge-current peak and psi_N window of the sign calibration (:func:`edge_current_peak`).
 EDGE_PEAK_PSIN = (0.80, 1.0)
 EDGE_SIGN_PSIN = (0.2, 0.8)
@@ -444,7 +455,7 @@ def edge_current_peak(gs):
         jt = np.ascontiguousarray(np.asarray(gs.calc_jtor_plasma(), float))
         jint = gs.get_field_eval("eval", values=jt)
         o = np.array([float(v) for v in gs.o_point])
-        s = np.arange(*_EDGE_RAY)
+        s = np.arange(_EDGE_RAY[0], _ray_end(gs, o, _EDGE_RAY[1]), _EDGE_RAY[1])
         pts = o + s[:, None] * np.array([1.0, 0.0])
         x = psin(pts)
         k = np.nonzero(x >= 1.0)[0]

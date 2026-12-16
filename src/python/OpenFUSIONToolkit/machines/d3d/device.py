@@ -93,9 +93,10 @@ _FALSE = (".FALSE.", ".F.", "F", "FALSE")
 def _read_namelist(path):
     '''A namelist file as ``{NAME: value}`` with upper-cased names, read by ``read_fortran_namelist``.
 
-    That reader merges all groups (a name set in an earlier group keeps that value), returns a subscripted
-    assignment ``A(3) = ...`` under the literal key ``A(3)``, gives NaN for a null value and the text for
-    logicals.  A subscripted assignment, or two spellings of one name, is refused here.
+    That reader merges all groups (a name assigned again takes the later value), applies a numeric element
+    assignment ``A(3) = ...`` to the array ``A`` (creating or extending it, with NaN at the elements the file does
+    not set), returns one it cannot apply (text) under the literal key ``A(3)``, gives NaN for a null value and the
+    text for logicals.  A subscripted key left by the reader, or two spellings of one name, is refused here.
     '''
     from OpenFUSIONToolkit.util import read_fortran_namelist
     raw = read_fortran_namelist(str(path))

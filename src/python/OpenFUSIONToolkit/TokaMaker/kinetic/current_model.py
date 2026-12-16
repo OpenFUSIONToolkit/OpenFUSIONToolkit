@@ -105,26 +105,9 @@ cosine between this pass's residual and the previous one on the comparison grid 
 on every pass is the signature of an oscillating pass map).
 
 The q-consistency check of pass k compares the equilibrium solved at pass k-1 with the model q of the assembly
-made at pass k-1 (``asm``); when that pass solved a mixed (Anderson) or under-relaxed input rather than the
-assembled profile, the solved state belongs to that input, not exactly to that assembly (the difference is the
-mixing or damping correction, of the size of the pass residual).
-
-Robustness option of the loop (NON-DEFAULT, EXPERIMENTAL; off by default, and with it off the loop is the one
-described above).  It changes how the next input is chosen, never the criterion or the budget:
-
-* ``pass_relaxation = beta`` (0 < beta < 1): every pass is under-relaxed from the first -- a plain step
-  takes ``x + beta (G(x) - x)`` and an Anderson step the mixing form with the same factor,
-  ``x + beta f - (dX + beta dF) gamma`` (the mixing-parameter form of Anderson acceleration, H. F. Walker and
-  P. Ni, SIAM J. Numer. Anal. 49, 1715 (2011)), where ``f = G(x) - x`` is the pass residual on the comparison grid.
-  **This option does NOT pass the package's factor-of-two test** (:data:`PASS_RELAXATION_NOTE`): with 0.5 and 0.75
-  it closed loops that the default does not, but with 0.25 it lost fits that converge by default (heavy damping
-  slows the non-oscillating modes until other loops exhaust the same pass budget), and it moves every converged
-  fit within its resolution.  The loop record says so (``robustness.pass_relaxation_note``).
-
-An under-relaxed pass leaves the fixed point unchanged (``G(x) = x``) and the convergence measure ``dj`` is the
-same pass residual, now of the damped input that was solved, so closure is not loosened.  The loop's state tests
-(axis, l_i(1), q0, Ip between successive solves), however, then compare successive DAMPED solves, whose changes are
-about ``beta`` times those of undamped passes.
+made at pass k-1 (``asm``); when that pass solved a mixed (Anderson) input rather than the assembled profile, the
+solved state belongs to that input, not exactly to that assembly (the difference is the mixing correction, of the
+size of the pass residual).
 
 A supplied current state (``state_fn``; the time-dependent path of a time-series reconstruction) replaces the
 steady state: the profiles are then those of that state on the current geometry, and the state's own core record
@@ -304,11 +287,6 @@ CORRECTION_PRIOR_FLAG_LEVEL = 50.0
 #: ``"q_floor"`` (default; time-averaged, q held at ``q_floor``) and ``"none"``.
 CORE_RELAXATIONS = ("q_floor", "none")
 
-#: What the record says about the EXPERIMENTAL ``pass_relaxation`` option (module docstring).
-PASS_RELAXATION_NOTE = ("EXPERIMENTAL: does NOT pass the package's factor-of-two test -- at 0.25 it lost fits that "
-                        "converge by default (slow modes exhaust the pass budget); 0.5 and 0.75 did not")
-
-
 class ModelFailure(RuntimeError):
     """A model evaluation that cannot produce a profile."""
 
@@ -482,9 +460,6 @@ class CurrentModelSettings:
     bootstrap_ln_lambda_model: str = "sauter"   # bootstrap Coulomb logarithms: "sauter" (S99 18d-e) or "nrl" (earlier)
     pass_acceleration: str = "anderson"      # "anderson" (depth anderson_depth) or "none"
     anderson_depth: int = 3
-    # NON-DEFAULT robustness options of the pass loop (module docstring, "Robustness options"); None = off
-    pass_relaxation: Optional[float] = None         # EXPERIMENTAL under-relaxation of every pass (0 < beta < 1);
-    #                                                 does NOT pass the factor-of-two test (PASS_RELAXATION_NOTE)
     core_relaxation: str = "q_floor"         # CORE_RELAXATIONS: the core treatment (module docstring)
     q_floor: float = _saw.DEFAULT_Q_FLOOR    # floor of the "q_floor" treatment (FUSE ActorQED qmin_desired default)
     corr_prior_flag_level: float = CORRECTION_PRIOR_FLAG_LEVEL   # diagnostic flag level of the corrections' prior
@@ -511,9 +486,6 @@ class CurrentModelSettings:
         lv = self.corr_prior_flag_level
         if isinstance(lv, (bool, np.bool_)) or not (np.isfinite(float(lv)) and float(lv) > 0.0):
             raise ValueError("corr_prior_flag_level must be a finite number > 0")
-        v = self.pass_relaxation
-        if v is not None and (isinstance(v, bool) or not (np.isfinite(float(v)) and 0.0 < float(v) < 1.0)):
-            raise ValueError("pass_relaxation must be None (off) or a number strictly between 0 and 1")
         v = self.source_points_psin_min
         if isinstance(v, (bool, np.bool_, str, bytes)) or not (np.isfinite(float(v)) and 0.0 <= float(v) < 1.0):
             raise ValueError("source_points_psin_min must be a number in [0, 1)")
@@ -1808,15 +1780,7 @@ def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profi
     x_prev = None
     prev_mixed = False       # whether the input of the previous pass was an Anderson mixture
     qrec = None
-    # robustness option (module docstring; off by default): the under-relaxation factor in effect (None = none)
-    beta = None if getattr(cfg, "pass_relaxation", None) is None else float(cfg.pass_relaxation)
     last_f = None            # the previous pass residual (for residual_cos)
-
-    def _opts():
-        """The loop record of the robustness option (nothing when it is off)."""
-        if beta is None:
-            return {}
-        return dict(robustness=dict(pass_relaxation=beta, pass_relaxation_note=PASS_RELAXATION_NOTE))
     t_h = time.perf_counter()
     handed = None if initial_profiles is not None else _handed_geometry(start, start_geometry, kin, cfg)
     if handed is not None:
@@ -1842,7 +1806,7 @@ def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profi
                 asm_k = assemble(lag_k, kin, src, params, cfg, ipv, state=call_state_fn(state_fn, lag_k, params))
         except (ModelFailure, ValueError, RuntimeError) as exc:
             return ConsistentResult(False, "model_failure", k, asm, lag, res,
-                                    dict(passes=passes, reason=f"{type(exc).__name__}: {exc}", q_check=qrec, **_opts()),
+                                    dict(passes=passes, reason=f"{type(exc).__name__}: {exc}", q_check=qrec),
                                     round(time.perf_counter() - t0, 3))
         rec = dict(k=k, geometry_wall_s=lag_k["wall_s"], assembly_wall_s=asm_k["wall_s"],
                    fractions=asm_k["fractions"], sawtooth_active=asm_k["sawtooth"].get("active"),
@@ -1870,18 +1834,17 @@ def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profi
                 q_ok = bool(qrec and qrec.get("passed"))
                 if cfg.q_check.required and not q_ok:
                     return ConsistentResult(False, "q_inconsistent", k, used, lag, res,
-                                            dict(passes=passes, criterion=crit, q_check=qrec, **_opts(),
+                                            dict(passes=passes, criterion=crit, q_check=qrec,
                                                  reason=f"profiles consistent but q check failed: "
                                                         f"{(qrec or {}).get('max_rel', (qrec or {}).get('reason'))}"),
                                             round(time.perf_counter() - t0, 3))
                 fin_geo = dict(lag=lag_k, kin=kin, cfg=cfg, cfg_values=_settings_values(cfg))
                 return ConsistentResult(True, "consistent", k, used, lag, res,
                                         dict(passes=passes, criterion=crit, q_check=qrec,
-                                             assembly_on_final_state=dict(dj=dj), **_opts()),
+                                             assembly_on_final_state=dict(dj=dj)),
                                         round(time.perf_counter() - t0, 3), final_geometry=fin_geo)
         prev_stats = None if res is None else res.stats
         x_in, mixed = asm_k["jphi_cmp"], False
-        relaxed = False          # robustness options: the input is an under-relaxed (damped) step
         if x_prev is not None:
             f_k = asm_k["jphi_cmp"] - x_prev
             if last_f is not None:
@@ -1901,24 +1864,17 @@ def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profi
                 dF = np.column_stack([hf[i + 1] - hf[i] for i in range(len(hf) - 1)])
                 dX = np.column_stack([hx[i + 1] - hx[i] for i in range(len(hx) - 1)])
                 gam = np.linalg.lstsq(dF, hf[-1], rcond=None)[0]
-                if beta is None:
-                    cand = hx[-1] + hf[-1] - (dX + dF) @ gam
-                else:
-                    cand = hx[-1] + beta * hf[-1] - (dX + beta * dF) @ gam
+                cand = hx[-1] + hf[-1] - (dX + dF) @ gam
                 if np.all(np.isfinite(cand)):
                     x_in, mixed = cand, True
-            if beta is not None and not mixed:
-                x_in, relaxed = x_prev + beta * hf[-1], True
-            if beta is not None:
-                rec["relaxation"] = beta
-        moved = mixed or relaxed     # the input is not the assembled profile
+        moved = mixed                # the input is not the assembled profile
         snap_k = fm.snapshot() if moved else None
         jk = _knot_input(asm_k, x_in) if moved else asm_k["jphi"]
         res = fm.solve((asm_k["x"], jk), (asm_k["x"], asm_k["p"]), ipv, init="keep", label=f"{label}:pass{k}")
         if moved and not res.converged:
-            rec["anderson_fallback" if mixed else "relaxation_fallback"] = res.status
+            rec["anderson_fallback"] = res.status
             fm.restore(snap_k)
-            x_in, mixed, relaxed, moved = asm_k["jphi_cmp"], False, False, False
+            x_in, mixed, moved = asm_k["jphi_cmp"], False, False
             jk = asm_k["jphi"]
             hx.clear()
             hf.clear()
@@ -1926,26 +1882,23 @@ def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profi
                            label=f"{label}:pass{k}:plain")
         rec.update(solve_status=res.status, its=res.record["attempts"][-1].get("its"), solve_wall_s=res.wall_s,
                    anderson_mixed=mixed)
-        if relaxed:
-            rec["relaxed_plain_step"] = True
         passes.append(rec)
         if not res.converged:
             return ConsistentResult(False, "solve_failed", k, asm_k, lag_k, res,
-                                    dict(passes=passes, reason=res.status, q_check=qrec, **_opts()),
+                                    dict(passes=passes, reason=res.status, q_check=qrec),
                                     round(time.perf_counter() - t0, 3))
         try:
             last_probe_change = fm.update_probe_correction()
         except RuntimeError as exc:
             return ConsistentResult(False, "probe_correction_failed", k, asm_k, lag_k, res,
-                                    dict(passes=passes, reason=str(exc), **_opts()), round(time.perf_counter() - t0, 3))
+                                    dict(passes=passes, reason=str(exc)), round(time.perf_counter() - t0, 3))
         prev_j = x_in
         x_prev = x_in
         prev_mixed = mixed
         used = dict(asm_k, jphi=jk, jphi_assembled=asm_k["jphi"], jphi_cmp_used=x_in) if moved else asm_k
         lag, asm = lag_k, asm_k
     return ConsistentResult(False, "max_passes", int(cfg.max_passes), used, lag, res,
-                            dict(passes=passes, reason=f"not consistent within {cfg.max_passes} passes", q_check=qrec,
-                                 **_opts()),
+                            dict(passes=passes, reason=f"not consistent within {cfg.max_passes} passes", q_check=qrec),
                             round(time.perf_counter() - t0, 3))
 
 
