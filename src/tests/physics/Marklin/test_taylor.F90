@@ -28,7 +28,8 @@ INTEGER(i4) :: order=1,nm=1,ierr,io_unit
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_taylor_hmodes) :: taylor_states
 LOGICAL :: mg_test=.FALSE.
-NAMELIST/test_taylor_options/order,nm,mg_test
+INTEGER(i4) :: mg_minlev=-1
+NAMELIST/test_taylor_options/order,nm,mg_test,mg_minlev
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
@@ -42,6 +43,7 @@ IF(mg_test)THEN
   taylor_states%minlev=2
   IF(oft_env%nprocs>1)taylor_states%minlev=mg_mesh%nbase+1
   IF(mg_mesh%mesh%type==3)taylor_states%minlev=mg_mesh%mgmax
+  IF(mg_minlev>0)taylor_states%minlev=mg_minlev
 ELSE
   taylor_states%minlev=mg_mesh%mgmax+order-1
 END IF

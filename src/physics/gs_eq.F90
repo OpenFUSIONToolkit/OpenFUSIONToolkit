@@ -13,7 +13,7 @@
 !------------------------------------------------------------------------------
 MODULE gs_eq
 USE oft_base
-USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes
+USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes, hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_mesh_type, ONLY: oft_mesh, bmesh_findcell
 USE oft_mesh_local, ONLY: bmesh_local_init
 USE oft_mesh_global, ONLY: smesh_global_init
@@ -65,7 +65,9 @@ SUBROUTINE gs_setup(self,mesh)
 CLASS(oft_gs_eq), INTENT(inout) :: self
 class(oft_mesh), target, intent(inout) :: mesh
 INTEGER(i4) :: i,io_unit
+LOGICAL :: success
 REAL(r8), POINTER :: vals_tmp(:)
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 self%mesh=>mesh
 IF(TRIM(self%eq_file)/='none')THEN
@@ -78,17 +80,21 @@ IF(TRIM(self%eq_file)/='none')THEN
   call bmesh_global_orient(self%tmesh)
   ! CALL bmesh_local_init(self%tmesh)
   !---Load GS fields
-  CALL hdf5_read(self%order,TRIM(self%eq_file),'tokamaker/FE_ORDER')
+  CALL hdf5_open_file(fh,TRIM(self%eq_file),readonly=.TRUE.,success=success)
+  IF(.NOT.success)CALL oft_abort('Unable to open equilibrium file "'//TRIM(self%eq_file)//'"', &
+    'gs_setup',__FILE__)
+  CALL hdf5_read(self%order,TRIM(self%eq_file),'tokamaker/FE_ORDER',handle=fh)
   CALL oft_lag_setup_bmesh(self%lagrange,self%tmesh,self%order)
   ALLOCATE(self%Bvals(3,self%lagrange%ne),self%Pvals(self%lagrange%ne))
   vals_tmp=>self%Bvals(1,:)
-  CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/BR')
+  CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/BR',handle=fh)
   vals_tmp=>self%Bvals(2,:)
-  CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/BT')
+  CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/BT',handle=fh)
   vals_tmp=>self%Bvals(3,:)
-  CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/BZ')
+  CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/BZ',handle=fh)
   vals_tmp=>self%Pvals
-  CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/P')
+  CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/P',handle=fh)
+  CALL hdf5_close_file(fh)
 ELSE
   !---Load GS grid
   CALL self%tmesh%load_from_file(TRIM(self%grid_file),ascii=.TRUE.)

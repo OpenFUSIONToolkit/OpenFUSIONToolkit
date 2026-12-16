@@ -467,6 +467,7 @@ integer(i4) :: nproj,maxproj,iproj
 real(r8), pointer, dimension(:) :: pvals
 real(r8), allocatable, target, dimension(:,:) :: proj_x,proj_ax,proj_q,proj_aq
 CLASS(oft_vector), POINTER :: vtmp,vtmp2
+TYPE(hdf5_file) :: rst_fh
 WRITE(*,*)
 WRITE(*,'(2A)')oft_indent,'Starting time-domain simulation'
 CALL oft_increase_indent
@@ -606,9 +607,11 @@ END IF
 !---
 WRITE(pltnum,'(I4.4)')0
 rst_file=TRIM(self%rst_prefix)//'pThinCurr_'//pltnum//'.rst'
-CALL tw_rst_save(self,u,TRIM(rst_file),'U')
-CALL hdf5_write(t,TRIM(rst_file),'time')
-CALL hdf5_write(icoil_curr,TRIM(rst_file),'coil_currents')
+CALL hdf5_open_file(rst_fh,TRIM(rst_file),create=.TRUE.,local=.FALSE.)
+CALL tw_rst_save(self,u,TRIM(rst_file),'U',handle=rst_fh)
+CALL hdf5_write(t,TRIM(rst_file),'time',handle=rst_fh)
+CALL hdf5_write(icoil_curr,TRIM(rst_file),'coil_currents',handle=rst_fh)
+CALL hdf5_close_file(rst_fh)
 !---Save sensor data for t=0
 CALL u%get_local(vals)
 IF(sensors%nfloops>0)THEN
@@ -820,9 +823,11 @@ DO i=1,nsteps
   IF(MOD(i,nplot)==0)THEN
     WRITE(pltnum,'(I4.4)')i
     rst_file=TRIM(self%rst_prefix)//'pThinCurr_'//pltnum//'.rst'
-    CALL tw_rst_save(self,u,TRIM(rst_file),'U')
-    CALL hdf5_write(t,TRIM(rst_file),'time')
-    CALL hdf5_write(icoil_curr,TRIM(rst_file),'coil_currents')
+    CALL hdf5_open_file(rst_fh,TRIM(rst_file),create=.TRUE.,local=.FALSE.)
+    CALL tw_rst_save(self,u,TRIM(rst_file),'U',handle=rst_fh)
+    CALL hdf5_write(t,TRIM(rst_file),'time',handle=rst_fh)
+    CALL hdf5_write(icoil_curr,TRIM(rst_file),'coil_currents',handle=rst_fh)
+    CALL hdf5_close_file(rst_fh)
   END IF
   IF(ntimes_curr>0)THEN
     DO j=1,self%n_icoils
@@ -952,6 +957,7 @@ TYPE(oft_bin_file) :: floop_hist,jumper_hist
 LOGICAL :: exists
 CHARACTER(LEN=4) :: pltnum
 CHARACTER(LEN=OFT_SLEN) :: hole_jumper_name,rst_file
+TYPE(hdf5_file) :: rst_fh
 WRITE(*,*)
 WRITE(*,'(2A)')oft_indent,'Post-processing time-domain simulation'
 CALL oft_increase_indent
@@ -1017,9 +1023,11 @@ DO i=0,nsteps
   !
   WRITE(pltnum,'(I4.4)')i
   rst_file=TRIM(self%rst_prefix)//'pThinCurr_'//pltnum//'.rst'
-  CALL tw_rst_load(u,TRIM(rst_file),'U')
-  CALL hdf5_read(t,TRIM(rst_file),'time')
-  IF(self%n_icoils>0)CALL hdf5_read(coil_vec,TRIM(rst_file),'coil_currents')
+  CALL hdf5_open_file(rst_fh,TRIM(rst_file),readonly=.TRUE.,local=.FALSE.)
+  CALL tw_rst_load(u,TRIM(rst_file),'U',handle=rst_fh)
+  CALL hdf5_read(t,TRIM(rst_file),'time',handle=rst_fh)
+  IF(self%n_icoils>0)CALL hdf5_read(coil_vec,TRIM(rst_file),'coil_currents',handle=rst_fh)
+  CALL hdf5_close_file(rst_fh)
   !
   CALL self%xdmf%add_timestep(t)
   CALL u%get_local(vals)
@@ -1127,8 +1135,10 @@ REAL(8), ALLOCATABLE, DIMENSION(:,:) :: Mattmp,Mat_red,Bxtmp,Bytmp,Bztmp
 CHARACTER(LEN=4) :: sub_coil_id
 CLASS(oft_vector), POINTER :: atmp,btmp,Bx,By,Bz
 character(LEN=80), dimension(1) :: description
-CALL hdf5_create_file(TRIM(filename))
-CALL hdf5_write(tw_idx_ver,TRIM(filename),tw_idx_path)
+TYPE(hdf5_file) :: fh
+!---Create file and write all data while open
+CALL hdf5_open_file(fh,TRIM(filename),create=.TRUE.)
+CALL hdf5_write(tw_idx_ver,TRIM(filename),tw_idx_path,handle=fh)
 !---Setup temporaries
 NULLIFY(vals)
 CALL self%Uloc%new(atmp)
@@ -1136,9 +1146,9 @@ CALL self%Uloc%new(btmp)
 CALL atmp%get_local(vals)
 ALLOCATE(Mat_red(neigs,neigs),Mattmp(self%nelems,neigs))
 !---Save reduction vectors
-CALL hdf5_write(eig_vec,TRIM(filename),'Basis')
+CALL hdf5_write(eig_vec,TRIM(filename),'Basis',handle=fh)
 description=["Basis set used for model reduction"]
-CALL hdf5_add_string_attribute(TRIM(filename),'Basis','description',description)
+CALL hdf5_add_string_attribute(TRIM(filename),'Basis','description',description,handle=fh)
 !---Reduce L matrix
 IF(PRESENT(hodlr_op))THEN
   DO i=1,neigs
@@ -1155,9 +1165,9 @@ ELSE
 END IF
 CALL dgemm('T','N',neigs,neigs,self%nelems,1.d0,eig_vec, &
   self%nelems,Mattmp,self%nelems,0.d0,Mat_red,neigs)
-CALL hdf5_write(Mat_red,TRIM(filename),'L')
+CALL hdf5_write(Mat_red,TRIM(filename),'L',handle=fh)
 description=["Self-inductance matrix for reduced model"]
-CALL hdf5_add_string_attribute(TRIM(filename),'L','description',description)
+CALL hdf5_add_string_attribute(TRIM(filename),'L','description',description,handle=fh)
 !---Reduce R matrix
 DO i=1,neigs
   vals=eig_vec(:,i)
@@ -1169,67 +1179,67 @@ DO i=1,neigs
 END DO
 CALL dgemm('T','N',neigs,neigs,self%nelems,1.d0, &
   eig_vec,self%nelems,Mattmp,self%nelems,0.d0,Mat_red,neigs)
-CALL hdf5_write(Mat_red,TRIM(filename),'R')
+CALL hdf5_write(Mat_red,TRIM(filename),'R',handle=fh)
 description=["Resistance matrix for reduced model"]
-CALL hdf5_add_string_attribute(TRIM(filename),'R','description',description)
+CALL hdf5_add_string_attribute(TRIM(filename),'R','description',description,handle=fh)
 CALL btmp%delete()
 DEALLOCATE(Mat_red,Mattmp,btmp)
 !---Reduce sensor coupling matrix
 IF(sensors%nfloops>0)THEN
   ! Save sensor names and indexes
-  CALL hdf5_create_group(TRIM(filename),'SENSORS')
+  CALL hdf5_create_group(TRIM(filename),'SENSORS',handle=fh)
   DO i=1,sensors%nfloops
     CALL hdf5_create_group(TRIM(filename), &
-      'SENSORS/'//TRIM(sensors%floops(i)%name))
+      'SENSORS/'//TRIM(sensors%floops(i)%name),handle=fh)
     CALL hdf5_write(i,TRIM(filename), &
-      'SENSORS/'//TRIM(sensors%floops(i)%name)//'/index')
+      'SENSORS/'//TRIM(sensors%floops(i)%name)//'/index',handle=fh)
     CALL hdf5_write(sensors%floops(i)%scale_fac,TRIM(filename), &
-      'SENSORS/'//TRIM(sensors%floops(i)%name)//'/scale')
+      'SENSORS/'//TRIM(sensors%floops(i)%name)//'/scale',handle=fh)
     CALL hdf5_write(sensors%floops(i)%r,TRIM(filename), &
-      'SENSORS/'//TRIM(sensors%floops(i)%name)//'/pts')
+      'SENSORS/'//TRIM(sensors%floops(i)%name)//'/pts',handle=fh)
   END DO
   ! Save mutual coupling matrix
   ALLOCATE(Mat_red(sensors%nfloops,neigs))
   CALL dgemm('N','N',sensors%nfloops,neigs,self%nelems,1.d0, &
     self%Ael2sen,sensors%nfloops,eig_vec,self%nelems,0.d0,Mat_red,sensors%nfloops)
-  CALL hdf5_write(Mat_red,TRIM(filename),'Ms')
+  CALL hdf5_write(Mat_red,TRIM(filename),'Ms',handle=fh)
   description=["Model to sensor mutual inductance matrix"]
-  CALL hdf5_add_string_attribute(TRIM(filename),'Ms','description',description)
+  CALL hdf5_add_string_attribute(TRIM(filename),'Ms','description',description,handle=fh)
   DEALLOCATE(Mat_red)
 END IF
 !---Reduce coil coupling matrix
 IF(self%n_icoils>0)THEN
   ! Save coil names and indexes
-  CALL hdf5_create_group(TRIM(filename),'COILS')
+  CALL hdf5_create_group(TRIM(filename),'COILS',handle=fh)
   DO i=1,self%n_icoils
     CALL hdf5_create_group(TRIM(filename), &
-      'COILS/'//TRIM(self%icoils(i)%name))
+      'COILS/'//TRIM(self%icoils(i)%name),handle=fh)
     CALL hdf5_write(i,TRIM(filename), &
-      'COILS/'//TRIM(self%icoils(i)%name)//'/index')
+      'COILS/'//TRIM(self%icoils(i)%name)//'/index',handle=fh)
     CALL hdf5_create_group(TRIM(filename), &
-      'COILS/'//TRIM(self%icoils(i)%name)//'/SUB_COILS')
+      'COILS/'//TRIM(self%icoils(i)%name)//'/SUB_COILS',handle=fh)
     DO j=1,self%icoils(i)%ncoils
       WRITE(sub_coil_id,'(I4.4)')j
       CALL hdf5_create_group(TRIM(filename), &
-        'COILS/'//TRIM(self%icoils(i)%name)//'/SUB_COILS/'//sub_coil_id)
+        'COILS/'//TRIM(self%icoils(i)%name)//'/SUB_COILS/'//sub_coil_id,handle=fh)
       CALL hdf5_write(self%icoils(i)%scales(j),TRIM(filename), &
-        'COILS/'//TRIM(self%icoils(i)%name)//'/SUB_COILS/'//sub_coil_id//'/scale')
+        'COILS/'//TRIM(self%icoils(i)%name)//'/SUB_COILS/'//sub_coil_id//'/scale',handle=fh)
       CALL hdf5_write(self%icoils(i)%coils(j)%pts,TRIM(filename), &
-        'COILS/'//TRIM(self%icoils(i)%name)//'/SUB_COILS/'//sub_coil_id//'/pts')
+        'COILS/'//TRIM(self%icoils(i)%name)//'/SUB_COILS/'//sub_coil_id//'/pts',handle=fh)
     END DO
   END DO
   ! Save mutual coupling matrix
   ALLOCATE(Mat_red(neigs,self%n_icoils))
   CALL dgemm('T','N',neigs,self%n_icoils,self%nelems,1.d0, &
     eig_vec,self%nelems,self%Ael2dr,self%nelems,0.d0,Mat_red,neigs)
-  CALL hdf5_write(Mat_red,TRIM(filename),'Mc')
+  CALL hdf5_write(Mat_red,TRIM(filename),'Mc',handle=fh)
   description=["Model to coil mutual inductance matrix"]
-  CALL hdf5_add_string_attribute(TRIM(filename),'Mc','description',description)
+  CALL hdf5_add_string_attribute(TRIM(filename),'Mc','description',description,handle=fh)
   DEALLOCATE(Mat_red)
   IF(sensors%nfloops>0)THEN
-    CALL hdf5_write(self%Adr2sen,TRIM(filename),'Msc')
+    CALL hdf5_write(self%Adr2sen,TRIM(filename),'Msc',handle=fh)
     description=["Coil to sensor mutual inductance matrix"]
-    CALL hdf5_add_string_attribute(TRIM(filename),'Msc','description',description)
+    CALL hdf5_add_string_attribute(TRIM(filename),'Msc','description',description,handle=fh)
   END IF
 END IF
 !---Reduce B matrix
@@ -1263,32 +1273,33 @@ IF(compute_B)THEN
     CALL dgemm('N','N',self%mesh%np,neigs,self%nelems,1.d0, &
       self%Bel(:,:,3),self%mesh%np,eig_vec,self%nelems,0.d0,Bztmp,self%mesh%np)
   END IF
-  CALL hdf5_write(Bxtmp,TRIM(filename),'Bx')
+  CALL hdf5_write(Bxtmp,TRIM(filename),'Bx',handle=fh)
   description=["X-component of B reconstruction matrix for model"]
-  CALL hdf5_add_string_attribute(TRIM(filename),'Bx','description',description)
-  CALL hdf5_write(Bytmp,TRIM(filename),'By')
+  CALL hdf5_add_string_attribute(TRIM(filename),'Bx','description',description,handle=fh)
+  CALL hdf5_write(Bytmp,TRIM(filename),'By',handle=fh)
   description=["Y-component of B reconstruction matrix for model"]
-  CALL hdf5_add_string_attribute(TRIM(filename),'By','description',description)
-  CALL hdf5_write(Bztmp,TRIM(filename),'Bz')
+  CALL hdf5_add_string_attribute(TRIM(filename),'By','description',description,handle=fh)
+  CALL hdf5_write(Bztmp,TRIM(filename),'Bz',handle=fh)
   description=["Z-component of B reconstruction matrix for model"]
-  CALL hdf5_add_string_attribute(TRIM(filename),'Bz','description',description)
+  CALL hdf5_add_string_attribute(TRIM(filename),'Bz','description',description,handle=fh)
   DEALLOCATE(Bxtmp,Bytmp,Bztmp)
   CALL Bx%delete()
   CALL By%delete()
   CALL Bz%delete()
   DEALLOCATE(Bx,By,Bz)
   IF(self%n_icoils>0)THEN
-    CALL hdf5_write(self%Bdr(:,:,1),TRIM(filename),'Bx_c')
+    CALL hdf5_write(self%Bdr(:,:,1),TRIM(filename),'Bx_c',handle=fh)
     description=["X-component of B reconstruction matrix for coils"]
-    CALL hdf5_add_string_attribute(TRIM(filename),'Bx_c','description',description)
-    CALL hdf5_write(self%Bdr(:,:,2),TRIM(filename),'By_c')
+    CALL hdf5_add_string_attribute(TRIM(filename),'Bx_c','description',description,handle=fh)
+    CALL hdf5_write(self%Bdr(:,:,2),TRIM(filename),'By_c',handle=fh)
     description=["Y-component of B reconstruction matrix for coils"]
-    CALL hdf5_add_string_attribute(TRIM(filename),'By_c','description',description)
-    CALL hdf5_write(self%Bdr(:,:,3),TRIM(filename),'Bz_c')
+    CALL hdf5_add_string_attribute(TRIM(filename),'By_c','description',description,handle=fh)
+    CALL hdf5_write(self%Bdr(:,:,3),TRIM(filename),'Bz_c',handle=fh)
     description=["Z-component of B reconstruction matrix for coils"]
-    CALL hdf5_add_string_attribute(TRIM(filename),'Bz_c','description',description)
+    CALL hdf5_add_string_attribute(TRIM(filename),'Bz_c','description',description,handle=fh)
   END IF
 END IF
+CALL hdf5_close_file(fh)
 CALL atmp%delete()
 DEALLOCATE(vals,atmp)
 END SUBROUTINE tw_reduce_model
