@@ -34,12 +34,15 @@ oft_in_template = """
 &test_hcurl_options
  order={2}
  mg_test={4}
+ mg_minlev={8}
+ interp_test={9}
 /
 """
 
 # Common setup function and process handling
-def hcurl_setup(nbase, nlevels, order, grid_type, mg=False, df='', nu='', petsc=False):
+def hcurl_setup(nbase, nlevels, order, grid_type, mg=False, df='', nu='', petsc=False, mg_minlev=-1, interp=False):
     petsc_flag=('T' if petsc else 'F')
+    interp_flag=('T' if interp else 'F')
     mg_flag=('T' if mg else 'F')
     nproc = 1
     if nbase != nlevels:
@@ -47,7 +50,7 @@ def hcurl_setup(nbase, nlevels, order, grid_type, mg=False, df='', nu='', petsc=
     #
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
-        fid.write(oft_in_template.format(nbase, nlevels, order, grid_type, mg_flag, df, nu, petsc_flag))
+        fid.write(oft_in_template.format(nbase, nlevels, order, grid_type, mg_flag, df, nu, petsc_flag, mg_minlev, interp_flag))
     return run_OFT("./test_hcurl", nproc, 120)
 
 def validate_result(iteration_count,converged_error):
@@ -76,15 +79,31 @@ def single_level(nlevels,order,exp_its,exp_error,grid_type=1,mpi=False, petsc=Fa
     assert hcurl_setup(nbase, nlev, order, grid_type, petsc=petsc)
     assert validate_result(exp_its, exp_error)
 # Multi-level test function
-def multi_level(nlevels,order,exp_its,exp_error,grid_type=1, petsc=False):
+def multi_level(nlevels,order,exp_its,exp_error,grid_type=1,petsc=False,hmg=False):
+    '''Multigrid solve on two MPI ranks; `hmg` adds geometric levels on hexahedral meshes (default is p-MG only)'''
+    mg_minlev = -1
     if grid_type==1:
         df_string='0.0, 0.0, 0.65, 0.65, 0.37, 0.32, 0.29'
         nu_string='0, 0, 64, 8, 4, 2, 1'
+    elif hmg:
+        df_string='0.0, 0.0, 0.75, 0.75, 0.56, 0.56, 0.56'
+        nu_string='0, 0, 64, 8, 8, 4, 2, 1'
+        mg_minlev = 3
     else:
         df_string='0.0, 0.0, 0.0, 0.74, 0.56, 0.56, 0.56'
         nu_string='0, 0 ,0, 32, 8, 4, 2, 1'
-    assert hcurl_setup(2, nlevels+1, order, grid_type, mg=True, df=df_string, nu=nu_string, petsc=petsc)
+    assert hcurl_setup(2, nlevels+1, order, grid_type, mg=True, df=df_string, nu=nu_string, petsc=petsc, mg_minlev=mg_minlev)
     assert validate_result(exp_its, exp_error)
+
+
+def mpi_mg_mesh(grid_type):
+    '''Mesh levels (nbase, nlevels, mg_minlev) for MPI tests of the top geometric level
+
+    The hex cube base mesh is a single cell, so it is refined once more before being split over two ranks.
+    '''
+    if grid_type == 2:
+        return 2, 4, 3
+    return 1, 3, 2
 
 #============================================================================
 # Test runners for NP=1
@@ -140,8 +159,9 @@ def test_hex_r2_p1(petsc_flag=False):
 @pytest.mark.parametrize("petsc_flag", (True, False))
 def test_hex_r3_p1(mpi, petsc_flag):
     single_level(3, 1, 1, 3.9439369402228879E-036, grid_type=2, mpi=mpi, petsc=petsc_flag)
-# def test_hex_r3_p1_mg(petsc_flag=False):
-#     multi_level(3, 1, 1, 3.9439369402228879E-036, grid_type=2, petsc=petsc_flag)
+def test_hex_r3_p1_mg(petsc_flag=False):
+    '''Order-1 elements on a refined hex cube with geometric MG levels on two MPI ranks; checked against the single-level solution.'''
+    multi_level(3, 1, 1, 0.0, grid_type=2, petsc=petsc_flag, hmg=True)
 
 #============================================================================
 # Test runners for NP=2
@@ -177,3 +197,46 @@ def test_hex_r3_p4(mpi, petsc_flag):
 @pytest.mark.parametrize("petsc_flag", (True, False))
 def test_hex_r3_p4_mg(petsc_flag):
     multi_level(3, 4, 64, -1.6139281906695047E-004, grid_type=2, petsc=petsc_flag)
+
+def validate_interp(resfile, nvals=1, tol=1.E-12):
+    '''Check maximum difference between coarse and interpolated fine fields is at round-off'''
+    with open(resfile,'r') as fid:
+        for _ in range(nvals):
+            err = float(fid.readline())
+            if not (err <= tol): # Also catches NaN
+                print("FAILED: Interpolated field does not match coarse field!")
+                print("  Max difference = {0}".format(err))
+                return False
+    return True
+
+#============================================================================
+# Geometric MG on hexahedral meshes
+@pytest.mark.coverage
+def test_hex_r3_p2_hmg(petsc_flag=False):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
+    multi_level(3, 2, 14, 2.4107779811264456E-005, grid_type=2, petsc=petsc_flag, hmg=True)
+def test_hex_r3_p3_hmg(petsc_flag=False):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
+    multi_level(3, 3, 30, -1.1574898861854135E-004, grid_type=2, petsc=petsc_flag, hmg=True)
+@pytest.mark.parametrize("petsc_flag", (True, False))
+def test_hex_r3_p4_hmg(petsc_flag):
+    '''Geometric plus polynomial MG on a refined hex cube on two MPI ranks; iterations and solution checked against regression values (solution matches p-MG).'''
+    multi_level(3, 4, 64, -1.6139281906695047E-004, grid_type=2, petsc=petsc_flag, hmg=True)
+def test_hex_r4_p2_hmg_serial(petsc_flag=False):
+    '''Serial geometric MG over three refinements (levels 2-4) followed by a polynomial level'''
+    assert hcurl_setup(4, 4, 2, 2, mg=True, df='0.0, 0.75, 0.75, 0.64, 0.49', nu='0, 64, 8, 4, 2',
+                       petsc=petsc_flag, mg_minlev=2)
+    assert validate_result(37, 4.5793196435825695E-005)
+
+#============================================================================
+# Geometric MG interpolation reproduces coarse fields exactly
+@pytest.mark.parametrize("mpi", (False, True))
+@pytest.mark.parametrize("grid_type", (1, 2))
+def test_mg_interp(grid_type, mpi):
+    '''Interpolate a coarse field to the next geometric level and check the fine field matches it pointwise in every child cell (tet and hex, serial and MPI).'''
+    if mpi:
+        nbase, nlev, minlev = mpi_mg_mesh(grid_type)
+        assert hcurl_setup(nbase, nlev, 1, grid_type, mg_minlev=minlev, interp=True)
+    else:
+        assert hcurl_setup(3, 3, 1, grid_type, mg_minlev=1, interp=True)
+    assert validate_interp('hcurl.results')

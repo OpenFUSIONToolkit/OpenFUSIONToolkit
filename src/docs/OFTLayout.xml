@@ -5,7 +5,7 @@
     <!-- tab type="user" url="https://openfusiontoolkit.github.io/OpenFUSIONToolkit/" title="Project Home" -->
     <tab type="mainpage" visible="yes" title="Doc Home"/>
     <tab type="pages" visible="yes" title="Pages" intro=""/>
-    <tab type="modules" visible="yes" title="Groups" intro=""/>
+    <tab type="topics" visible="yes" title="Groups" intro=""/>
     <tab type="classindex" visible="no" title="Index"/>
     <tab type="namespaces" visible="yes" title="Modules">
       <tab type="namespacelist" visible="no" title="" intro=""/>
