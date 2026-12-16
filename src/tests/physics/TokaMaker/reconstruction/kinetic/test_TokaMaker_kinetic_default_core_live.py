@@ -1,0 +1,87 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
+"""Live-solver test of the DEFAULT core treatment (``pytest -m slow``): the resistive q floor of
+``current_model.CurrentModelSettings()`` on the public synthetic fixture.
+
+Fixture of ``kinetic_fit_testing`` (its truth: the default model's consistent state at the default parameters, and
+its noisy synthetic measurements): the relaxed consistent solve under the default settings (q floor 1, the default
+pass budget and acceleration) reaches ``"consistent"``, the floor acts on this case (q0 below 1 in the plain steady
+state), its q check passes, and Ip is the target.  No setting, tolerance or pass budget is changed for this test.
+The default fit is tested live in ``test_TokaMaker_kinetic_closure_default.py`` and
+``test_TokaMaker_kinetic_zero_noise_default.py``.
+
+``OFT_env`` is a per-process singleton, so the live work runs in one child interpreter that writes JSON.
+
+Its fixture (a synthetic g-file and profile file on a coarser mesh) is built in code (``kinetic_fit_testing``); the
+live tests carry the slow marker and the child runs with ``kinetic_fit_testing.child_env(1)``.
+"""
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+import kinetic_fit_testing as B
+
+pytestmark = pytest.mark.slow
+
+
+def child(out):
+    from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
+    rec = {}
+    fm, kin, src, cfg_truth, init, ip = B._setup()
+    tr = CM.consistent_solve(fm, kin, src, {}, cfg_truth, label="truth", initial_profiles=init)
+    rec["truth"] = dict(status=tr.status)
+    if not tr.converged:
+        json.dump(B._jsonable(rec), open(out, "w"))
+        return
+    snap = fm.snapshot()
+    gs = fm.gs
+    roles = {n: ("held" if n.startswith("E") else ("free" if n in ("F8A", "F8B") else "fitted")) for n in gs.coil_sets}
+    noisy = B._measurements(gs, B._sensors(gs), roles, ip, np.random.default_rng(B._SEED))
+    fm.reconfigure(noisy, np.asarray(gs.trace_surf(0.999), float), roles, case_id="noisy")
+    cfg = CM.CurrentModelSettings(r0=cfg_truth.r0)
+    rec["cfg"] = dict(core_relaxation=cfg.core_relaxation, q_floor=cfg.q_floor,
+                      max_passes=cfg.max_passes, pass_tol=cfg.pass_tol, pass_acceleration=cfg.pass_acceleration)
+    r0 = CM.consistent_solve(fm, kin, src, {}, cfg, start=snap, label="default")
+    rec["relaxed"] = dict(status=r0.status, passes=r0.passes, reason=r0.record.get("reason"),
+                          core=(r0.assembly or {}).get("core"), q_check=r0.record.get("q_check"),
+                          ip=r0.solve.stats.get("Ip") if r0.converged else None, ip_target=float(fm.ip_measured),
+                          dj=[p.get("dj") for p in r0.record.get("passes", [])])
+    with open(out, "w") as fh:
+        json.dump(B._jsonable(rec), fh, indent=1)
+
+
+@pytest.fixture(scope="module")
+def result(tmp_path_factory):
+    d = tmp_path_factory.mktemp("kinetic_default_core")
+    out = str(d / "result.json")
+    env = B.child_env(1)
+    proc = subprocess.run([sys.executable, os.path.abspath(__file__), out], cwd=str(d), env=env,
+                          capture_output=True, text=True, timeout=5400)
+    if proc.returncode != 0 or not os.path.isfile(out):
+        pytest.fail(f"child failed ({proc.returncode}):\n{proc.stderr[-4000:]}")
+    with open(out) as fh:
+        return json.load(fh)
+
+
+def test_default_relaxed_solve_is_consistent(result):
+    assert result["truth"]["status"] == "consistent", result["truth"]
+    assert result["cfg"] == dict(core_relaxation="q_floor", q_floor=1.0, max_passes=15,
+                                 pass_tol=1e-5, pass_acceleration="anderson")
+    r = result["relaxed"]
+    assert r["status"] == "consistent", r
+    core = r["core"]
+    assert core["core_relaxation"] == "q_floor"
+    assert core["acted"] and core["q_min_before"] < 1.0 and core["n_cells_flattened"] >= 1
+    assert r["q_check"]["passed"] is True
+    assert r["ip"] == pytest.approx(r["ip_target"], rel=1e-3)
+
+
+if __name__ == "__main__":
+    child(sys.argv[1])

@@ -45,6 +45,8 @@ new meshes, see \ref doc_gs_main_mesh_ex.
 
 ### Equilibrium Reconstruction
  - \subpage doc_tMaker_ITER_ex4
+ - \subpage doc_tMaker_DIIID_ex7
+ - \subpage doc_tMaker_DIIID_ex6
 
 ### Dipole Equilibria
  - \subpage doc_tMaker_dipole_ex2
@@ -67,8 +69,12 @@ new meshes, see \ref doc_gs_main_mesh_ex.
 ### Deprecated workflows
  - \subpage doc_tMaker_ITER_ex4-legacy
 
+\section doc_gs_main_kinetic Kinetic equilibrium reconstruction
+ - \subpage doc_tokamaker_kinetic_reconstruction
+
 \section doc_gs_main_conv Conventions
  - \subpage doc_tokamaker_current_conventions
+ - \subpage doc_tokamaker_recon_constraints
 
 \section doc_gs_main_geqdsk gEQDSK files and COCOS
 TokaMaker writes gEQDSK files natively in COCOS 7 (O. Sauter and S. Yu. Medvedev, Comput. Phys. Commun. **184**, 293 (2013)):
