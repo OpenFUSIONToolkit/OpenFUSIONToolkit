@@ -504,9 +504,14 @@ def pencil_beam_deposition(beam, rho_of_rz, rho, dvol_drho, ne, te_ev, hydrogeni
     binned, _ = _bin(rho, np.asarray(dvol_drho, float), rmid[pts],
                      np.concatenate([Wp, Wp * xp, Wp * 0.5 * (3 * xp ** 2 - 1)]), smoothing_width)
     births, xw, p2w = binned[0:3], binned[3:6], binned[6:9]
+    if smoothing_width and smoothing_width > 0:
+        # as in beamlet_deposition: the smoothing keeps a profile >= 0 (exp(-tau M^-1 K) has no negative entry), so a
+        # negative cell far from the births is round-off of the operator
+        births = np.maximum(births, 0.0)
     with np.errstate(invalid="ignore", divide="ignore"):
-        xi0 = np.where(births > 0, xw / births, 0.0)
-        p2 = np.where(births > 0, p2w / births, 0.0)
+        # a round-off sized birth density gives a round-off ratio: the averages are held to their ranges
+        xi0 = np.clip(np.where(births > 0, xw / births, 0.0), -1.0, 1.0)
+        p2 = np.clip(np.where(births > 0, p2w / births, 0.0), -0.5, 1.0)
     out = BeamDeposition(births=births, xi0=xi0, p2_xi0=p2, shine_through=shine,
                          path={"R": R, "Z": Z, "rho": rr, "s": s})
     if classifier is not None:

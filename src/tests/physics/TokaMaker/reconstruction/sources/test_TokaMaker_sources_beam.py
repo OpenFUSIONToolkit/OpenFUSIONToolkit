@@ -134,6 +134,37 @@ def test_particle_conservation_and_pitch():
         assert np.all(dep.xi0[0][live] >= 1.2 / (R0 + A) - 1e-9) and np.all(dep.xi0[0][live] <= 1 + 1e-12)
 
 
+@pytest.mark.parametrize("n_rho, rt", [(101, 2.1), (201, 2.25)])
+def test_smoothed_pencil_births_of_an_edge_grazing_beam(n_rho, rt):
+    """An edge-grazing pencil beam with smoothing gives births and pitch moments in range, as the beamlet route does.
+
+    The smoothing operator exp(-tau M^-1 K) has no negative entry, so a smoothed birth profile is >= 0 and
+    |xi0| <= 1, -1/2 <= P2(xi0) <= 1 hold in exact arithmetic; round-off of the operator leaves cells about 1e-15
+    of the peak below zero, or a ratio of two round-off sized numbers out of range, far from the births.  The pencil
+    route holds them as the beamlet route does (births >= 0 after smoothing, the averages clipped to their ranges),
+    so the model computes instead of refusing its own output.  Checked: births, xi0 and P2 in range; births
+    conserved to the same 1e-9 as the unsmoothed test; and SimpleBeamModel.compute runs.
+    """
+    rho = np.linspace(0.0, 1.0, n_rho)
+    dv = 4 * np.pi ** 2 * R0 * A ** 2 * rho
+    ne, te = 5e19 * (1 - 0.8 * rho ** 2), 3000.0 * (1 - 0.9 * rho ** 2) + 50
+    nc = 0.015 * ne
+    ions = [IonSpecies("D", 2.0, 1.0, ne - 6 * nc), IonSpecies("C", 12.0, 6.0, nc)]
+    zeff = (ions[0].n + 36 * nc) / ne
+    b = _beam(tangency_radius=rt)
+    dep = bm.pencil_beam_deposition(b, rho_of_rz, rho, dv, ne, te, [(ions[0].n, 1.0)], [(ions[1].n, 6.0)],
+                                    smoothing_width=0.05)
+    assert np.all(dep.births >= 0)
+    assert np.all(np.abs(dep.xi0) <= 1) and np.all((dep.p2_xi0 >= -0.5) & (dep.p2_xi0 <= 1))
+    for k in range(3):
+        born = bm.volume_integral(rho, dv, dep.births[k])
+        assert abs(born + dep.shine_through[k] * b.particle_rates[k] - b.particle_rates[k]) \
+            < 1e-9 * b.particle_rates[k]
+    SimpleBeamModel([b], smoothing_width=0.05).compute(rho, time=1.0, ne=ne, te_ev=te, ions=ions, zeff=zeff,
+                                                       ft=1.46 * np.sqrt(A * rho / R0), B0=2.0, R0=R0,
+                                                       dvol_drho=dv, rho_of_rz=rho_of_rz)
+
+
 @pytest.mark.parametrize("side", [-1.0, 1.0])
 def test_vertical_angle_is_positive_upward(side):
     """A beam launched from below (above) the midplane with a positive (negative) vertical angle reaches the axis.
