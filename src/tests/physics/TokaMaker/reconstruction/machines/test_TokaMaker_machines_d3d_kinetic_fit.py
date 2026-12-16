@@ -236,15 +236,17 @@ def ida_file(path, er_sign=1.0):
     return str(path)
 
 
-def mesh_file(path, turns=None):
+def mesh_file(path, turns=None, coil_sets=None):
     '''A mesh file with the description's F-coil turns (one triangle: only the coil table is read without a
-    solve)'''
+    solve); ``coil_sets``: ``{coil: coil set}`` for the coils given (others: no coil_set entry, their own set)'''
     turns = dict(base.MESH_TURNS if turns is None else turns)
+    sets = dict(coil_sets or {})
     with h5py.File(path, "w") as f:
         f["mesh/r"] = np.array([[1.0, 0.0], [2.0, 0.0], [1.5, 1.0]])
         f["mesh/lc"] = np.array([[0, 1, 2]])
         f["mesh/reg"] = np.array([1])
-        f["mesh/coil_dict"] = json.dumps({k: {"reg_id": i + 2, "coil_id": i, "nturns": v}
+        f["mesh/coil_dict"] = json.dumps({k: dict({"reg_id": i + 2, "coil_id": i, "nturns": v},
+                                                  **({"coil_set": sets[k]} if k in sets else {}))
                                           for i, (k, v) in enumerate(turns.items())})
         f["mesh/cond_dict"] = json.dumps({})
     return str(path)
@@ -1671,6 +1673,24 @@ def test_export_mesh_must_be_given_or_switched_off(tmp_path, device, fake_fit):
     for bad in (1, 5, "3", True, None):
         with pytest.raises(d3d.KineticOverrideRefused, match="export_order: the export order must be one of"):
             d3d.fit_kinetic_slice(path, T, setup_only=True, export_mesh=False, export_order=bad, **ins)
+
+
+def test_export_mesh_with_other_turns_or_coil_sets_is_refused(tmp_path):
+    '''An export mesh with the fit mesh's coil names but another turn count, or another coil-set grouping, is refused
+    before anything is read (the export pins the fitted per-turn coil-set currents); the same coils are accepted,
+    also with the coil sets stated explicitly as the coils' own names.'''
+    fit_mesh = mesh_file(tmp_path / "fit.h5")
+    names = sorted(base.MESH_TURNS)
+    check = d3d.kinetic_fit._check_export_mesh
+    assert check(mesh_file(tmp_path / "same.h5"), fit_mesh) is True
+    assert check(mesh_file(tmp_path / "own_sets.h5", coil_sets={k: k for k in names}), fit_mesh) is True
+    turns = dict(base.MESH_TURNS)
+    turns[names[0]] = 58.0 * turns[names[0]]
+    with pytest.raises(d3d.KineticOverrideRefused, match="differ from the fit mesh's in coil set or turns.*"
+                                                         + names[0] + ".*nturns"):
+        check(mesh_file(tmp_path / "turns.h5", turns=turns), fit_mesh)
+    with pytest.raises(d3d.KineticOverrideRefused, match="coil set or turns.*" + names[1]):
+        check(mesh_file(tmp_path / "grouped.h5", coil_sets={names[1]: names[0]}), fit_mesh)
 
 
 def test_export_off_writes_the_fit_mesh_file_as_before(tmp_path, device, fake_fit, fake_export):
