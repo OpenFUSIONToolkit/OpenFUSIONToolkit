@@ -133,6 +133,42 @@ def test_ray_angles_rotated_by_half_a_spacing():
     assert np.allclose(b - a, np.pi / X.N_SEPARATRIX_POINTS, rtol=0, atol=1e-15)
 
 
+def _large_device(a=2.5, wall=2.8, o=(6.2, 0.5)):
+    '''A stand-in solver of a large device: psi = |x - o|^2 (O-point o, psi_N = 1 on a circle of radius a around it)
+    inside a circular limiter of radius ``wall``; the toroidal current density is 1 - psi_N.'''
+    o = np.asarray(o, float)
+
+    class Eval:
+        def __init__(self, f):
+            self.f = f
+
+        def eval(self, p):
+            return self.f(np.asarray(p, float))[:, None]
+
+    def field(kind, values=None):
+        if values is psi:
+            return Eval(lambda p: np.sum((p - o) ** 2, axis=1))
+        return Eval(lambda p: 1.0 - np.sum((p - o) ** 2, axis=1) / a ** 2)
+    t = np.linspace(0.0, 2.0 * np.pi, 400)
+    psi = np.zeros(3)
+    return SimpleNamespace(o_point=o, psi_bounds=(0.0, a ** 2), get_psi=lambda normalized=False: psi,
+                           get_field_eval=field, calc_jtor_plasma=lambda: np.zeros(3),
+                           lim_contours=[np.c_[o[0] + wall * np.cos(t), o[1] + wall * np.sin(t)]])
+
+
+def test_rays_reach_the_separatrix_of_a_large_device():
+    '''The separatrix rays and the outboard-midplane ray run to the limiter, not to a fixed length: on a device whose
+    separatrix lies 2.5 m from the O-point every ray finds its crossing (to the bisection's precision), and the
+    edge-current samples run up to it.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import export as X
+    gs = _large_device()
+    sep, rec = X.separatrix_points(gs)
+    assert rec["n_failed"] == 0
+    assert np.allclose(np.hypot(sep[:, 0] - 6.2, sep[:, 1] - 0.5), 2.5, rtol=0, atol=1e-9)
+    e = X.edge_current_peak(gs)
+    assert e.get("error") is None and e["last_psi_n"] >= 1.0 - 1e-3 and e["R"] > 6.2 + 2.0
+
+
 def _capture_mocks(monkeypatch, fail_first, fail_rotated):
     '''capture_export_state on stand-ins: separatrix_points returns NaN on the given rays of the first / rotated set;
     the calls (rotated or not) are collected.'''
