@@ -69,10 +69,12 @@ _NML_STRING = r"'(?:[^'\n]|'')*'|\"(?:[^\"\n]|\"\")*\""
 _NML_STRING_OR_COMMENT = re.compile(_NML_STRING + r"|!.*")
 # Value tokens: a quoted string with an optional repeat count, a separator, or a bare token
 _NML_TOKEN = re.compile(r"(?:\d+\*)?(?:" + _NML_STRING + r")|,|[^\s,]+")
-# Assignment target NAME or NAME(subscripts), not preceded by part of a value
-_NML_KEY = re.compile(r"(?<![\w.'\"])([A-Za-z_]\w*(?:\s*\([^()=]*\))?)\s*=")
-# Element or section of a one-dimensional array: NAME(i) or NAME(i:j), 1-based
-_NML_ELEMENT = re.compile(r"([A-Za-z_]\w*)\s*\(\s*(\d+)\s*(?::\s*(\d+)\s*)?\)")
+# Assignment target NAME or NAME(subscripts), also a derived-type member (NAME%PART, each part with optional
+# subscripts), not preceded by part of a value
+_NML_PART = r"[A-Za-z_]\w*(?:\s*\([^()=]*\))?"
+_NML_KEY = re.compile(r"(?<![\w.%'\"])(" + _NML_PART + r"(?:%" + _NML_PART + r")*)\s*=")
+# Element or section of a one-dimensional array: NAME(i) or NAME(i:j), 1-based (NAME may be a member A%B)
+_NML_ELEMENT = re.compile(r"([A-Za-z_]\w*(?:%[A-Za-z_]\w*)*)\s*\(\s*(\d+)\s*(?::\s*(\d+)\s*)?\)")
 # Group start (&NAME, $NAME) and group end (/, &END, $END, or a bare & or $)
 _NML_START = re.compile(r"[&$](?!END\b)([A-Za-z_]\w*)", re.IGNORECASE)
 _NML_END = re.compile(r"/|[&$]END\b|[&$](?![A-Za-z_])", re.IGNORECASE)
@@ -119,8 +121,9 @@ def _namelist_value(text, as_array=False):
     Numbers give an `int` or `float` for one value and a `float` array for several values or an `r*v` repeat;
     a null value (`a, , b`, `r*`), which Fortran leaves unchanged, is NaN in its position. A single string
     gives the string without its quotes, and a single other token (a logical, a name) gives its text. Several
-    entries that are not all numbers give their text joined by blanks, with single-quoted strings kept in
-    quotes and double quotes removed, and nulls left out.
+    entries that are not all numbers give their text joined by blanks, with nulls left out and every quoted
+    string written in single quotes (a double-quoted string is rewritten in single quotes, a single quote inside
+    it doubled), so that names with blanks stay together in either quoting.
 
     @param text Text after the `=` up to the next assignment or the end of the group, without comments
     @param as_array Return numbers as an array even for a single value, and text as written
@@ -154,35 +157,60 @@ def _namelist_value(text, as_array=False):
             return _namelist_scalar(entries[0])
         except ValueError:
             return entries[0]
-    return ' '.join(entry[1:-1] if entry[0] == '"' else entry for entry in entries if entry is not None)
+    return ' '.join(_namelist_single_quoted(entry) for entry in entries if entry is not None)
+
+
+def _namelist_single_quoted(entry):
+    r'''! A double-quoted string token rewritten in single quotes (doubled quotes as Fortran writes them); any
+    other token unchanged'''
+    if len(entry) >= 2 and entry[0] == '"' and entry[-1] == '"':
+        return "'" + entry[1:-1].replace('""', '"').replace("'", "''") + "'"
+    return entry
 
 
 def _namelist_set_elements(data_dict, name, subscript, value):
-    r'''! Apply an assignment to an element or section of an array read earlier, as Fortran does
+    r'''! Apply an assignment to an element or section of a numeric array, as Fortran does
 
-    Values fill the elements from the first subscript on; a null leaves its element unchanged.
+    Values fill the elements from the first subscript on; a null leaves its element unchanged. An array not read
+    earlier is created, and one read earlier (or a single number read earlier) is extended when the elements lie
+    beyond its end; elements the file does not set are NaN, as for a null (the program keeps its own value
+    there).
 
     @param data_dict Values read so far
     @param name Key of the array in `data_dict`, or `None` if it has not been read
     @param subscript Match of `_NML_ELEMENT` for the target
     @param value Value read for the target (`_namelist_value` with `as_array=True`)
-    @result `True` if applied; `False` if the array is not known, the value is not numeric, or the elements
-    lie outside the array
+    @result Key of the array in `data_dict` if applied; `None` if the value or the earlier value is not numeric,
+    or a section holds more values than its subscripts give
     '''
-    if (name is None) or (not isinstance(data_dict[name], numpy.ndarray)) or (not isinstance(value, numpy.ndarray)):
-        return False
-    array = numpy.array(data_dict[name], dtype=float)
+    if not isinstance(value, numpy.ndarray):
+        return None
+    if name is None:
+        name = subscript.group(1)
+        array = numpy.zeros((0,))
+    else:
+        earlier = data_dict[name]
+        if isinstance(earlier, numpy.ndarray):
+            array = numpy.array(earlier, dtype=float)
+        elif isinstance(earlier, (int, float)) and not isinstance(earlier, bool):
+            array = numpy.array([earlier], dtype=float)
+        else:
+            return None
     first = int(subscript.group(2)) - 1
-    last = first + value.size - 1
-    if subscript.group(3) is not None and first + value.size > int(subscript.group(3)):
-        return False
-    if (first < 0) or (last >= array.size):
-        return False
+    size = first + value.size
+    if subscript.group(3) is not None:
+        if size > int(subscript.group(3)):
+            return None
+        size = int(subscript.group(3))
+    if first < 0:
+        return None
+    if size > array.size:
+        array = numpy.concatenate((array, numpy.full(size - array.size, numpy.nan)))
     for i, entry in enumerate(value):
         if not numpy.isnan(entry):
             array[first+i] = entry
     data_dict[name] = array
-    return True
+    return name
 
 
 def _namelist_bottom_array(rows, data_dict, nml_keys):
@@ -192,6 +220,13 @@ def _namelist_bottom_array(rows, data_dict, nml_keys):
     @param data_dict Namelist values; the table (`b_arr`) and coil/vessel arrays derived from it are added
     @param nml_keys Keys read from the namelist itself
     '''
+    # Names are case-insensitive: look the namelist arrays up by their upper-case names
+    keys = {str(k).upper(): k for k in data_dict}
+    nml_keys = {str(k).upper() for k in nml_keys}
+
+    def get(name):
+        return data_dict[keys[name]]
+
     b_arr_len = len(rows)
     data_dict['b_arr'] = numpy.zeros((b_arr_len,6))
 
@@ -223,7 +258,7 @@ def _namelist_bottom_array(rows, data_dict, nml_keys):
 
     if 'RF' not in nml_keys:
         try:
-            n_f = len(data_dict['TURNFC'])
+            n_f = len(get('TURNFC'))
             data_dict['RF'] = data_dict['b_arr'][0:n_f,0]
             data_dict['ZF'] = data_dict['b_arr'][0:n_f,1]
             data_dict['WF'] = data_dict['b_arr'][0:n_f,2]
@@ -236,7 +271,7 @@ def _namelist_bottom_array(rows, data_dict, nml_keys):
     RVS_in_barr = False
     if 'RVS' not in nml_keys:
         try:
-            VS_idx_start = len(data_dict['b_arr'])-len(data_dict['RSISVS'])
+            VS_idx_start = len(data_dict['b_arr'])-len(get('RSISVS'))
             VS_idx_end = len(data_dict['b_arr'])
 
             data_dict['RVS'] = data_dict['b_arr'][VS_idx_start:VS_idx_end,0]
@@ -250,10 +285,10 @@ def _namelist_bottom_array(rows, data_dict, nml_keys):
         except (KeyError, TypeError):
             oft_warning('Vessel geometry not set from the table (RSISVS missing or not an array)')
 
-    if ('RE' not in nml_keys) and numpy.all(data_dict.get('IECOIL', 0) == 1):
+    if ('RE' not in nml_keys) and numpy.all((get('IECOIL') if 'IECOIL' in keys else 0) == 1):
         try:
             if 'RF' in data_dict.keys():
-                EC_idx_start = len(data_dict['TURNFC'])
+                EC_idx_start = len(get('TURNFC'))
             else:
                 EC_idx_start = 0
 
@@ -281,8 +316,10 @@ def read_fortran_namelist(file0, silent=True, b_arr=False):
 
     All groups (`&NAME ... /`, also ended by `&END`, `$END`, or a bare `&` or `$`) are merged into one
     dictionary. Names are case-insensitive, as in Fortran: a name is keyed by its spelling at its first
-    assignment, and an assignment to an element or section of an array read earlier (`NAME(i) = ...`,
-    `NAME(i:j) = ...`) sets those elements; one that cannot be applied is kept under its own key, as written. A
+    assignment; a derived-type member (`NAME%PART = ...`) is a name of its own. A numeric assignment to an element
+    or section of an array (`NAME(i) = ...`, `NAME(i:j) = ...`) sets those elements, creating the array, or
+    extending one read earlier, when needed; elements the file does not set are NaN, as for a null. One that
+    cannot be applied (text values, or a text value read earlier) is kept under its own key, as written. A
     name assigned again, in the same group or in a later one, takes the later value, as a Fortran program reading
     the groups in order would. Several assignments may share a line; comments (`!` outside
     quoted strings) and text outside the groups are ignored, but an assignment after the end of a group and
@@ -385,7 +422,9 @@ def read_fortran_namelist(file0, silent=True, b_arr=False):
         name = key.split('(')[0].strip().upper()
         if element is not None:
             value = _namelist_value(value_text, True)
-            if _namelist_set_elements(data_dict, spelling.get(name), element, value):
+            applied = _namelist_set_elements(data_dict, spelling.get(name), element, value)
+            if applied is not None:
+                spelling.setdefault(name, applied)
                 continue
         # The last assignment of the file is always returned as an array (former behavior)
         as_array = (i == len(assignments)-1) and (not b_arr)
