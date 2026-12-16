@@ -1847,7 +1847,13 @@ class TokaMaker():
             raise Exception(error_string.value)
 
     def update_settings(self):
-        '''! Update settings after changes to values in python'''
+        '''! Update settings after changes to values in python
+
+        @note Setup-only settings (`free_boundary`, `lim_zmax`, `limiter_file`, `dipole_mode` and `mirror_mode`)
+        cannot be changed after \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.setup_model "setup_model()". If any
+        of them differs from its value at setup an exception is raised and no settings are updated (see
+        \ref doc_tokamaker_model_options).
+        '''
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_set_settings(self._tMaker_ptr,ctypes.byref(self.settings.get_c_struct(self._oft_env)),error_string)
         if error_string.value != b'':

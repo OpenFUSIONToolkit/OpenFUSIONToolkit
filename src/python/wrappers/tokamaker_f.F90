@@ -2120,12 +2120,18 @@ END IF
 END SUBROUTINE tokamaker_set_psi_dt
 !---------------------------------------------------------------------------------
 !> Update TokaMaker settings
+!!
+!! Settings used only to build the model (`free_boundary`, `lim_zmax`, `limiter_file`,
+!! `dipole_mode` and `mirror_mode`) cannot be changed once the model is set up. If any
+!! differs from its stored value after setup an error is returned and no settings are updated.
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_set_settings(tMaker_ptr,settings,error_str) BIND(C,NAME="tokamaker_set_settings")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< TokaMaker instance
 TYPE(tokamaker_settings_type), INTENT(in) :: settings !< Settings object
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 CHARACTER(KIND=c_char), POINTER, DIMENSION(:) :: limfile_c
+CHARACTER(LEN=OFT_PATH_SLEN) :: limfile_new
+CHARACTER(LEN=:), ALLOCATABLE :: changed,error_msg
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF((settings%trace_type/=1).AND.(settings%trace_type/=3))THEN
@@ -2135,6 +2141,27 @@ END IF
 IF((settings%lcfs_rule/=0).AND.(settings%lcfs_rule/=1))THEN
   CALL copy_string('Invalid "lcfs_rule", must be 0 (point test) or 1 (cut-cell quadrature)',error_str)
   RETURN
+END IF
+IF(c_associated(settings%limiter_file))THEN
+  CALL c_f_pointer(settings%limiter_file,limfile_c,[OFT_PATH_SLEN])
+  CALL copy_string_rev(limfile_c,limfile_new)
+ELSE
+  limfile_new="none"
+END IF
+!---Settings used only to build the model cannot change once it is set up
+IF(ASSOCIATED(tMaker_obj%device%fe_rep))THEN
+  changed=''
+  IF(tMaker_obj%device%free.NEQV.LOGICAL(settings%free_boundary))changed=changed//', "free_boundary"'
+  IF(tMaker_obj%device%lim_zmax/=settings%lim_zmax)changed=changed//', "lim_zmax"'
+  IF(TRIM(tMaker_obj%device%limiter_file)/=TRIM(limfile_new))changed=changed//', "limiter_file"'
+  IF(tMaker_obj%device%dipole_mode.NEQV.LOGICAL(settings%dipole_mode))changed=changed//', "dipole_mode"'
+  IF(tMaker_obj%device%mirror_mode.NEQV.LOGICAL(settings%mirror_mode))changed=changed//', "mirror_mode"'
+  IF(LEN(changed)>0)THEN
+    error_msg='Setting(s) '//changed(3:)//' cannot be changed after setup_model(); set before setup ' &
+      //'(call reset() to rebuild the model)'
+    CALL copy_string(error_msg(1:MIN(LEN(error_msg),OFT_ERROR_SLEN-1)),error_str)
+    RETURN
+  END IF
 END IF
 oft_env%pm=settings%pm
 tMaker_obj%device%free=settings%free_boundary
@@ -2154,12 +2181,7 @@ IF((.NOT.tMaker_obj%device%dipole_mode).AND.settings%dipole_mode)CALL oft_warn("
 tMaker_obj%device%dipole_mode=settings%dipole_mode
 IF((.NOT.tMaker_obj%device%mirror_mode).AND.settings%mirror_mode)CALL oft_warn("TokaMaker's mirror functionality is experimental, use with caution and report bugs")
 tMaker_obj%device%mirror_mode=settings%mirror_mode
-IF(c_associated(settings%limiter_file))THEN
-  CALL c_f_pointer(settings%limiter_file,limfile_c,[OFT_PATH_SLEN])
-  CALL copy_string_rev(limfile_c,tMaker_obj%device%limiter_file)
-ELSE
-  tMaker_obj%device%limiter_file="none"
-END IF
+tMaker_obj%device%limiter_file=limfile_new
 END SUBROUTINE tokamaker_set_settings
 !---------------------------------------------------------------------------------
 !> Set parameters for dipole anisotropic pressure profile

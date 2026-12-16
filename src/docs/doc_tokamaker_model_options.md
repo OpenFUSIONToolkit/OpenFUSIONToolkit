@@ -13,9 +13,12 @@ mygs.setup_model(mesh_pts, mesh_lc, mesh_reg, cond_dict=cond_dict, coil_dict=coi
 
 Several of these options are used only to build the model during setup, so they **must be set before `setup_model()`**:
 `free_boundary` (the boundary condition of the operators), `lim_zmax`, `limiter_file`, `dipole_mode` and `mirror_mode`
-(the mesh and inner limiters, and the points read from `limiter_file`). Changing them after setup does not rebuild the model
-and can leave it inconsistent. The other options on this page (`mode`, `lcfs_rule` and `rmin`) can also be changed after
-setup, taking effect after a call to
+(the mesh and inner limiters, and the points read from `limiter_file`). Changing them later would not rebuild the model, so
+once it is set up \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.update_settings "update_settings()" raises an exception naming any of them
+that differ from the values used during setup, and applies none of the settings passed in that call. Restore the original
+values to continue with the current model, or call \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.reset "reset()"
+(which also restores all settings to their defaults) and set them again before calling `setup_model()`.
+The other options on this page (`mode`, `lcfs_rule` and `rmin`) can also be changed after setup, taking effect after a call to
 \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.update_settings "update_settings()". Limiter points can be changed at
 any time after setup with \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()".
 
