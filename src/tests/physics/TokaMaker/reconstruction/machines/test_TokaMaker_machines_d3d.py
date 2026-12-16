@@ -145,9 +145,18 @@ def test_device_from_mhdin(tmp_path, device):
 
 
 def test_namelist_reading_refusals(tmp_path, device):
-    # a subscripted assignment is not read
+    # an element assignment is read as Fortran reads it: a later whole assignment replaces it; an element of an
+    # array never assigned whole leaves the other entries null (NaN), refused as a short or null array; a text
+    # element the reader cannot apply is a subscripted key, refused
     p = tmp_path / "k_sub"
     p.write_text(kfile_text(_in1()).replace("&IN1\n", "&IN1\n  COILS(2) = 0.5\n"))
+    st = d3d.kfile_tables(str(p), device, groups=["flux_loop"], **KW)
+    ref = d3d.kfile_tables(_kfile(tmp_path, _in1()), device, groups=["flux_loop"], **KW)
+    assert np.array_equal(st.tables["flux_loop"].measured, ref.tables["flux_loop"].measured)
+    p.write_text(kfile_text(_in1(PSIBIT=None)).replace("&IN1\n", "&IN1\n  PSIBIT(2) = 0.0001\n"))
+    with pytest.raises(ValueError, match="PSIBIT has 2 entries for 3"):
+        d3d.kfile_tables(str(p), device, groups=["flux_loop"], **KW)
+    p.write_text(kfile_text(_in1()).replace("&IN1\n", "&IN1\n  LABEL(2) = 'x'\n"))
     with pytest.raises(ValueError, match="subscripted"):
         d3d.kfile_tables(str(p), device, groups=["flux_loop"], **KW)
     # short digitizer-bit arrays are refused, not padded (3 loops, 2 entries; 2 probes, 1 entry)
