@@ -243,6 +243,21 @@ def test_score_skips_and_explicit_requests():
         score(eq, ms, kinetics={"e_r": np.ones(12)}, groups=["mse"])
 
 
+def test_solver_rows_refuse_an_e_r_for_e_r_corrected_mse():
+    """The solver's MSE rows take the same guard as score: data declared E_r-corrected with an E_r supplied are
+    refused (the E_r would be counted twice), before any geometry is evaluated; without the declaration the guard
+    does not apply."""
+    from OpenFUSIONToolkit.TokaMaker.kinetic import solver_rows
+    ms, _ = _measurement_set(FakeEq())
+    ms.groups["mse"].meta["er_corrected"] = True
+    with pytest.raises(ValueError, match="already E_r-corrected"):
+        solver_rows.build_specs(None, ms, ["mse"], {"e_r": np.ones(12)}, dict(mse_signs=(1.0, 1.0)), None)
+    ms.groups["mse"].meta["er_corrected"] = False
+    with pytest.raises(Exception) as info:            # the guard passes; the stand-in equilibrium then fails
+        solver_rows.build_specs(None, ms, ["mse"], {"e_r": np.ones(12)}, dict(mse_signs=(1.0, 1.0)), None)
+    assert "already E_r-corrected" not in str(info.value)
+
+
 def test_score_noise_closure_fake():
     eq = FakeEq()
     rng = np.random.default_rng(20261110)

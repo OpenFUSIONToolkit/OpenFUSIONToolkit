@@ -206,8 +206,7 @@ solves, wall time, every trial (predicted and realized chi^2 change, gain ratio)
 of test (b)'s floor and whether its noise-scaled branch set it, and whether the final Gauss-Newton
 step was kept with a chi^2 increase (and by how much).
 
-Robustness options (NON-DEFAULT; off by default, and with them off the fit is the one described above; the
-pass-loop option is :class:`.current_model.CurrentModelSettings`'s EXPERIMENTAL ``pass_relaxation``):
+Robustness options (NON-DEFAULT; off by default, and with them off the fit is the one described above):
 
 * ``noise_retries = 1`` (0 by default; 0 or 1): the noise re-solve of step 2 is a single consistent solve; when it
   fails (it did not converge or verify), the default fit stops as ``jacobian_failed``.  With the option it is
@@ -2287,13 +2286,11 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                         get_its(segments=((i0, segments[0][1]), (segments[1][1], None))))
         if extra:
             rec.update(extra)
-        p_rlx = getattr(cfg, "pass_relaxation", None)
-        if settings.noise_retries or settings.stall_diagnostics or settings.stall_central_columns or p_rlx is not None:
+        if settings.noise_retries or settings.stall_diagnostics or settings.stall_central_columns:
             # NON-DEFAULT robustness options in effect and what they did (a record only; absent when all are off)
             sd = [e["stall_diagnostics"] for e in log if e.get("stall_diagnostics")]
             rec["robustness"] = dict(
                 noise_retries=int(settings.noise_retries), stall_diagnostics=bool(settings.stall_diagnostics),
-                pass_relaxation=p_rlx, pass_relaxation_note=(_cm.PASS_RELAXATION_NOTE if p_rlx is not None else None),
                 noise_retried=bool((rec.get("noise") or {}).get("retries")),
                 stall_diagnostics_made=[dict(
                     central_test=(d.get("stopping_tests_central") or {}).get("test"),

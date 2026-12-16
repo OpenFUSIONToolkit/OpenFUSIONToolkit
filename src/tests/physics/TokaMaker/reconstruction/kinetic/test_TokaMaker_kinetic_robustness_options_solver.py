@@ -6,12 +6,10 @@
 """Live-solver test of the NON-DEFAULT robustness options (``pytest -m slow``) on the public synthetic fixture.
 
 Fixture as ``test_default_core_live.py`` (the truth of ``kinetic_fit_testing`` and its noisy synthetic measurements).
-From the same starting state, the default consistent solve (q floor, default budget and acceleration) and the same
-solve with the EXPERIMENTAL ``pass_relaxation=0.5`` both reach ``"consistent"`` by the unchanged criterion, and
-they reach the same state to within the loop's own state tests (axis within ``state_axis_m``, l_i, q0 and Ip within
-``state_rel``); the option is recorded only where set, with its factor-of-two note.  One fit with
-``pass_relaxation=0.5`` and the fit options ``noise_retries=1`` and ``stall_diagnostics=True`` stops by a stopping
-test and records the options.  No setting, tolerance or budget of the package is changed by this test.
+From the same starting state, the default consistent solve (q floor, default budget and acceleration) reaches
+``"consistent"`` and records no robustness option.  One fit with the fit options ``noise_retries=1`` and
+``stall_diagnostics=True`` stops by a stopping test and records the options.  No setting, tolerance or budget of the
+package is changed by this test.
 
 ``OFT_env`` is a per-process singleton, so the live work runs in one child interpreter that writes JSON.
 
@@ -30,7 +28,7 @@ import kinetic_fit_testing as B
 
 pytestmark = pytest.mark.slow
 
-ARMS = (("default", {}), ("relaxation", dict(pass_relaxation=0.5)))
+ARMS = (("default", {}),)
 
 
 def child(out):
@@ -66,8 +64,7 @@ def child(out):
     fm.restore(snap)
     fm.probe_correction = pc0.copy()
     fs = FIT.FitSettings(anchor_follow=False, noise_retries=1, stall_diagnostics=True)
-    fr = FIT.reconstruct(fm, kin, src, dataclasses.replace(base, pass_relaxation=0.5), fs, start=snap,
-                         label="options_fit")
+    fr = FIT.reconstruct(fm, kin, src, base, fs, start=snap, label="options_fit")
     rec["fit"] = dict(status=fr.status, stopping_summary=fr.record.get("stopping_summary"),
                       robustness=fr.record.get("robustness"), settings=fr.record.get("settings"),
                       model_settings=fr.record.get("model_settings"))
@@ -88,24 +85,13 @@ def result(tmp_path_factory):
         return json.load(fh)
 
 
-def test_loop_options_reach_the_default_state(result):
+def test_default_loop_records_no_option(result):
     assert result["truth"]["status"] == "consistent", result["truth"]
     crit = result["criteria"]
     assert crit == dict(state_axis_m=5.0e-4, state_rel=1.0e-3, pass_tol=1.0e-5, max_passes=15)
     d = result["default"]
     assert d["status"] == "consistent", d
     assert d["robustness"] is None and not any(d["relaxation"])
-    for name in ("relaxation",):
-        r = result[name]
-        assert r["status"] == "consistent", (name, r)
-        assert r["robustness"] is not None
-        ax = float(np.hypot(r["stats"]["R_axis"] - d["stats"]["R_axis"], r["stats"]["Z_axis"] - d["stats"]["Z_axis"]))
-        assert ax < crit["state_axis_m"], (name, ax)
-        for k in ("l_i", "q_0", "Ip"):
-            assert abs(r["stats"][k] - d["stats"][k]) / abs(d["stats"][k]) < crit["state_rel"], (name, k)
-    assert result["relaxation"]["robustness"]["pass_relaxation"] == 0.5
-    assert all(v == 0.5 for v in result["relaxation"]["relaxation"][1:-1])
-    assert "factor-of-two" in result["relaxation"]["robustness"]["pass_relaxation_note"]
 
 
 def test_fit_with_options_stops_by_a_stopping_test(result):
@@ -113,8 +99,8 @@ def test_fit_with_options_stops_by_a_stopping_test(result):
     assert f["status"] in ("converged", "converged_within_noise"), f["status"]
     assert f["stopping_summary"]["test"] in ("a", "b", "c")
     rb = f["robustness"]
-    assert rb["noise_retries"] == 1 and rb["stall_diagnostics"] is True and rb["pass_relaxation"] == 0.5
-    assert f["settings"]["noise_retries"] == 1 and f["model_settings"]["pass_relaxation"] == 0.5
+    assert rb["noise_retries"] == 1 and rb["stall_diagnostics"] is True and "pass_relaxation" not in rb
+    assert f["settings"]["noise_retries"] == 1 and "pass_relaxation" not in f["model_settings"]
 
 
 if __name__ == "__main__":

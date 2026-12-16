@@ -153,13 +153,55 @@ def test_namelist_conventions(tmp_path):
 
 
 def test_namelist_element_assignments(tmp_path):
-    '''An assignment to an element or section of an array read earlier sets those elements (a null leaves its
-    element unchanged); one that cannot be applied is kept under its own key'''
+    '''An assignment to an element or section of an array sets those elements (a null leaves its element
+    unchanged); an element beyond the array read earlier extends it, an element of an array not read earlier
+    creates it, and the elements the file does not set are NaN, as for a null; a text element that cannot be
+    applied is kept under its own key'''
     path = write_text(tmp_path, "&IN1\n FWTSI = 4*1.0\n fwtsi(2) = 0.0\n FWTSI(3:4) = , 5.0\n"
-                                " OTHER(2) = 3.0\n FWTSI(9) = 1.0\n LAST = 0\n/\n")
+                                " OTHER(2) = 3.0\n FWTSI(9) = 1.0\n NAME = 'A'\n NAME(2) = 'B'\n LAST = 0\n/\n")
     nml = read_fortran_namelist(path)
-    assert np.array_equal(nml['FWTSI'], [1.0, 0.0, 1.0, 5.0])
-    assert nml['OTHER(2)'] == 3.0 and nml['FWTSI(9)'] == 1.0
+    assert np.array_equal(nml['FWTSI'], [1.0, 0.0, 1.0, 5.0] + 4*[np.nan] + [1.0], equal_nan=True)
+    assert np.array_equal(nml['OTHER'], [np.nan, 3.0], equal_nan=True)
+    assert 'OTHER(2)' not in nml and 'FWTSI(9)' not in nml
+    assert nml['NAME'] == 'A' and nml['NAME(2)'] == 'B'
+
+
+def test_namelist_element_assignment_without_a_base(tmp_path):
+    '''An element assignment to an array the file never assigns whole creates the array (sized by the subscripts,
+    unset elements NaN) instead of leaving the value under the literal key "NAME(i)"; a single number read earlier
+    is extended like an array, and a section with an upper bound sizes the array to that bound'''
+    path = write_text(tmp_path, "&IN1\n RCOIL(1) = 1.2\n FWTSI(2) = 1.0, 1.0\n ZC = 0.0\n ZC(2) = 1.2\n"
+                                " WC(2:4) = 7.0\n LAST = 0\n/\n")
+    nml = read_fortran_namelist(path)
+    assert np.array_equal(nml['RCOIL'], [1.2])
+    assert np.array_equal(nml['FWTSI'], [np.nan, 1.0, 1.0], equal_nan=True)
+    assert np.array_equal(nml['ZC'], [0.0, 1.2])
+    assert np.array_equal(nml['WC'], [np.nan, 7.0, np.nan, np.nan], equal_nan=True)
+    assert not any('(' in key for key in nml)
+
+
+def test_namelist_derived_type_members(tmp_path):
+    '''A derived-type member (NAME%PART) is a name of its own: it neither ends the previous value nor loses its
+    first part, and an element of a member array is applied to that member'''
+    path = write_text(tmp_path, "&IN1\n A = 1.0\n OPT%TOL = 2.0\n B = 3\n OPT%ARR = 1.0, 2.0\n OPT%ARR(2) = 5.0\n"
+                                " LAST = 0\n/\n")
+    nml = read_fortran_namelist(path)
+    assert nml['A'] == 1.0 and nml['B'] == 3
+    assert nml['OPT%TOL'] == 2.0 and 'TOL' not in nml
+    assert np.array_equal(nml['OPT%ARR'], [1.0, 5.0])
+
+
+def test_namelist_double_quoted_strings_with_blanks(tmp_path):
+    '''String arrays in double quotes keep names with blanks together: the joined text writes every quoted string
+    in single quotes, so read_mhdin returns the same names for either quoting'''
+    path = write_text(tmp_path, "&IN1\n N2 = \"PRB 1\", \"PRB 2\"\n Q = \"it's\", 'x y'\n LAST = 0\n/\n")
+    nml = read_fortran_namelist(path)
+    assert nml['N2'] == "'PRB 1' 'PRB 2'"
+    assert nml['Q'] == "'it''s' 'x y'"
+    from OpenFUSIONToolkit.TokaMaker.util import read_mhdin
+    text = MHDIN_SEVERAL_PER_LINE.replace("'PRB1', 'PRB2'", '"PRB 1", "PRB 2"')
+    machine, _ = read_mhdin(write_text(tmp_path, text, 'mhdin.dat'))
+    assert machine['MPNAM2'] == ['PRB 1', 'PRB 2']
 
 
 def test_namelist_comment_marker(tmp_path):
@@ -210,6 +252,16 @@ def test_namelist_bottom_table(tmp_path):
     assert nml['b_arr'].shape == (3, 6)
     assert np.array_equal(nml['RF'], [1.0, 1.1]) and np.array_equal(nml['ZF'], [0.5, -0.5])
     assert np.array_equal(nml['RVS'], [2.0]) and np.array_equal(nml['HVS'], [0.05])
+
+
+def test_namelist_bottom_table_lowercase_names(tmp_path):
+    '''With b_arr=True the table is split by the namelist arrays whatever their case (names are case-insensitive)'''
+    path = write_text(tmp_path, "&IN3\n turnfc = 1., 1.\n rsisvs = 1*0.\n iecoil = 0\n/\n"
+                                " 1.0 0.5 0.1 0.2 0.0 0.0\n 1.1 -0.5 0.1 0.2 0.0 0.0\n 2.0 0.0 0.05 0.05 0.0 0.0\n")
+    nml = read_fortran_namelist(path, b_arr=True)
+    assert np.array_equal(nml['RF'], [1.0, 1.1]) and np.array_equal(nml['ZF'], [0.5, -0.5])
+    assert np.array_equal(nml['RVS'], [2.0]) and np.array_equal(nml['HVS'], [0.05])
+    assert 'RE' not in nml
 
 
 def test_namelist_bottom_table_terminator_on_last_line(tmp_path):

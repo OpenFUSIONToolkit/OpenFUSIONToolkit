@@ -3,20 +3,14 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""The NON-DEFAULT robustness options of the pass loop and of the fit, on mocked models (no OFT).
+"""The NON-DEFAULT robustness options of the fit, and the pass loop's record, on mocked models (no OFT).
 
 Pass loop (``current_model.consistent_solve``; the mock of ``test_TokaMaker_kinetic_current_model_pass_loop.py``: the solve stores its
 input, the next assembly returns ``G`` of it, so the loop is a fixed-point iteration with a known map):
 
-* defaults: the option is off, the loop record carries no ``robustness`` entry and no pass is relaxed, and
-  ``residual_cos`` (a record only) is the cosine of consecutive pass residuals;
-* a synthetic PLATEAU (an oscillating mode with eigenvalue -0.93: the plain loop closes far too slowly for the
-  budget): the EXPERIMENTAL under-relaxation closes it within the unchanged budget; the fixed point is the same, and
-  the record carries the note that the option does not pass the factor-of-two test;
-* the Anderson step under relaxation is the mixing-parameter form ``x + beta f - (dX + beta dF) gamma`` (checked
-  against an independent evaluation on a map with unequal modes), and the plain relaxed step ``x + beta f``;
-* the returned assembly of a relaxed pass names the input actually solved;
-* an under-relaxed input that does not solve falls back to the plain input (as a mixed one does).
+* the loop has no robustness option (the experimental under-relaxation, which did not pass the package's
+  factor-of-two test, was removed): the settings refuse it, the loop record carries no ``robustness`` entry and no
+  pass is relaxed, and ``residual_cos`` (a record only) is the cosine of consecutive pass residuals.
 
 Fit (``fit.reconstruct`` on the linear mock of ``test_fit_unit.py``):
 
@@ -51,20 +45,16 @@ MODE = np.sin(3.0 * RHO)
 
 
 class LoopFM:
-    def __init__(self, start=None, fail_moved=False):
+    def __init__(self, start=None):
         self.state = XSTAR + 0.3 * MODE if start is None else start.copy()
         self.inputs = []
         self.gs = None
         self.n_solves = 0
-        self.fail_moved = fail_moved
         self.last_assembled = None
 
     def solve(self, j, p, ip, init="keep", label=""):
         x = np.asarray(j[1], float).copy()
         self.n_solves += 1
-        if self.fail_moved and self.last_assembled is not None and not np.array_equal(x, self.last_assembled):
-            return SimpleNamespace(converged=False, status="failed", record={"attempts": [{"its": 1}]}, wall_s=0.0,
-                                   stats={})
         self.state = x
         self.inputs.append(x.copy())
         return SimpleNamespace(converged=True, status="converged", record={"attempts": [{"its": 1}]}, wall_s=0.0,
@@ -98,32 +88,21 @@ def plateau(x):
     return XSTAR - 0.93 * (x - XSTAR)
 
 
-LAMS = np.linspace(-0.9, 0.6, N)
-
-
-def unequal(x):
-    """A linear map with unequal eigenvalues (-0.9 .. 0.6, one per point): a one-difference Anderson step is not
-    exact on it, so the plain and the mixing-parameter forms of the step differ."""
-    return XSTAR + LAMS * (x - XSTAR)
-
-
 def test_defaults_are_off_and_validated():
     cfg = CM.CurrentModelSettings(r0=1.0)
-    assert cfg.pass_relaxation is None
+    assert not hasattr(cfg, "pass_relaxation") and not hasattr(CM, "PASS_RELAXATION_NOTE")
+    with pytest.raises(TypeError):
+        CM.CurrentModelSettings(r0=1.0, pass_relaxation=0.5)
     assert not hasattr(cfg, "pass_cycle_relaxation") and not hasattr(cfg, "pass_cycle_window")
     fs = FIT.FitSettings()
     assert fs.noise_retries == 0 and fs.stall_diagnostics is False
     assert FIT.NOISE_RETRY_STEPS == (-1.0,)
-    for bad in (0.0, 1.0, -0.5, 1.5, float("nan"), True):
-        with pytest.raises(ValueError):
-            CM.CurrentModelSettings(r0=1.0, pass_relaxation=bad)
     for bad in (-1, 1.5, True, 2):
         with pytest.raises(ValueError):
             FIT.FitSettings(noise_retries=bad)
     assert FIT.FitSettings(noise_retries=1).noise_retries == 1
     with pytest.raises(ValueError):
         FIT.FitSettings(stall_diagnostics="central")
-    assert "factor-of-two" in CM.PASS_RELAXATION_NOTE and "NOT" in CM.PASS_RELAXATION_NOTE
 
 
 @pytest.mark.parametrize("accel", ["anderson", "none"])
@@ -140,74 +119,6 @@ def test_default_loop_records_the_residual_cosine_and_no_option(monkeypatch, acc
         a, b = resid[k - 1], resid[k - 2]
         assert recs[k]["residual_cos"] == pytest.approx(float(a @ b / np.linalg.norm(a) / np.linalg.norm(b)),
                                                         rel=1e-9, abs=1e-12)
-
-
-def test_relaxed_steps_have_the_stated_form(monkeypatch):
-    """Pass 1 is the plain relaxed step x + beta f; pass 2 (two history entries, no restart possible yet) is the
-    mixing-parameter Anderson step x + beta f - (dX + beta dF) gamma, gamma = lstsq(dF, f)."""
-    beta = 0.5
-    fm = LoopFM()
-    _install_loop(monkeypatch, fm, unequal)
-    cfg = CM.CurrentModelSettings(r0=1.0, pass_relaxation=beta, max_passes=4)
-    res = CM.consistent_solve(fm, None, None, {}, cfg, ip=1.0)
-    x0, x1, x2 = fm.inputs[0], fm.inputs[1], fm.inputs[2]
-    f0, f1 = unequal(x0) - x0, unequal(x1) - x1
-    np.testing.assert_allclose(x1, x0 + beta * f0, rtol=0, atol=1e-13)
-    dF, dX = (f1 - f0)[:, None], (x1 - x0)[:, None]
-    gam = np.linalg.lstsq(dF, f1, rcond=None)[0]
-    want = x1 + beta * f1 - (dX + beta * dF) @ gam
-    np.testing.assert_allclose(x2, want, rtol=0, atol=1e-12)
-    # the undamped form differs on this map by far more than the tolerance (so the check above has teeth)
-    plain = x1 + f1 - (dX + dF) @ gam
-    assert np.max(np.abs(plain - want)) > 1e-6
-    recs = res.record["passes"]
-    assert recs[1].get("relaxed_plain_step") and recs[2].get("anderson_mixed") and recs[2].get("relaxation") == beta
-    assert res.record["robustness"] == dict(pass_relaxation=beta, pass_relaxation_note=CM.PASS_RELAXATION_NOTE)
-
-
-def test_returned_assembly_names_the_relaxed_input(monkeypatch):
-    """A loop that closes after relaxed passes returns the assembly with the input actually solved."""
-    fm = LoopFM()
-    _install_loop(monkeypatch, fm, plateau)
-    cfg = CM.CurrentModelSettings(r0=1.0, pass_acceleration="none", pass_relaxation=0.5)
-    res = CM.consistent_solve(fm, None, None, {}, cfg, ip=1.0)
-    assert res.converged
-    used = res.assembly
-    assert "jphi_cmp_used" in used and np.array_equal(used["jphi"], fm.inputs[-1])
-    assert not np.array_equal(used["jphi"], used["jphi_assembled"])
-
-
-@pytest.mark.parametrize("accel", ["anderson", "none"])
-def test_plateau_closes_with_under_relaxation(monkeypatch, accel):
-    out = {}
-    for opt in (None, 0.5):
-        fm = LoopFM()
-        _install_loop(monkeypatch, fm, plateau)
-        cfg = CM.CurrentModelSettings(r0=1.0, pass_acceleration=accel, pass_relaxation=opt)
-        out[opt] = (CM.consistent_solve(fm, None, None, {}, cfg, ip=1.0), fm, cfg)
-    res0 = out[None][0]
-    if accel == "none":
-        # plain passes shrink the residual by only 0.93 per pass: not within the budget of 15
-        assert res0.status == "max_passes"
-        dj = [r["dj"] for r in res0.record["passes"] if r.get("dj") is not None]
-        assert dj[-1] > 10 * out[None][2].pass_tol
-    res, fm, cfg = out[0.5]
-    assert res.converged and res.status == "consistent" and res.passes <= cfg.max_passes
-    assert res.record["passes"][-1]["dj"] < cfg.pass_tol
-    np.testing.assert_allclose(fm.state, XSTAR, rtol=0, atol=1e-4)
-    assert res.record["robustness"]["pass_relaxation"] == 0.5
-    assert all(r.get("relaxation") == 0.5 for r in res.record["passes"][1:-1])
-
-
-def test_relaxed_input_that_fails_falls_back_to_the_plain_input(monkeypatch):
-    fm = LoopFM(fail_moved=True)
-    _install_loop(monkeypatch, fm, plateau)
-    cfg = CM.CurrentModelSettings(r0=1.0, pass_acceleration="none", pass_relaxation=0.5, max_passes=4)
-    res = CM.consistent_solve(fm, None, None, {}, cfg, ip=1.0)
-    recs = res.record["passes"]
-    assert recs[1]["relaxation_fallback"] == "failed" and not recs[1].get("relaxed_plain_step")
-    # every solved input is the assembled (plain) profile
-    assert all(np.array_equal(x, plateau(xp)) for xp, x in zip(fm.inputs[:-1], fm.inputs[1:]))
 
 
 # ---------------------------------------------------------------------------------------------- fit options
