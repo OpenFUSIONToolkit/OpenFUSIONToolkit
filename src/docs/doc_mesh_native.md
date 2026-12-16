@@ -58,8 +58,13 @@ format with the same name, but `*.h5` extension, in the current working director
 
 \note Currently only Tet/Tri meshes are supported in both linear and quadratic variants.
 
-\note Both the version 1 (`$NOD`/`$ELM`) and version 2 (`$Nodes`/`$Elements`) MSH formats are supported, as is
-the MEDIT format written by Gmsh's `-format mesh` option.
+\note The version 1 (`$NOD`/`$ELM`), and version 2 and 3 (`$Nodes`/`$Elements`) ASCII MSH formats are supported, as
+is the MEDIT format written by Gmsh's `-format mesh` option.
+
+By default all cells are placed in region 1. Use `--physical_regions` to make each physical group of the cells its own
+region, numbered contiguously from 1 in order of physical tag and named after the physical group (see \ref convert_gmsh).
+This will become the default in a future version, so a warning is printed if the cells belong to physical groups and
+neither `--physical_regions` nor `--single_region` is given.
 
 \verbatim
 ~$ python /path/to/oft/bin/OFT_convert_gmsh.py --in_file=/path/to/gmsh_mesh.msh

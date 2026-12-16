@@ -171,7 +171,7 @@ INTEGER(i4), PRIVATE, PARAMETER :: hdf5_chunk_tag=7140 !< MPI tag for serial HDF
 PRIVATE hdf5_err_state, hdf5_quiet_begin, hdf5_quiet_end, &
   hdf5_handle_begin, hdf5_handle_end, hdf5_remove_existing, hdf5_path_exists, hdf5_dset_sizes, &
   hdf5_dset_create, hdf5_dset_finish_write, hdf5_write_rst_fh, hdf5_read_rst_fh, hdf5_rst_dset_open, &
-  hdf5_slab_rw
+  hdf5_slab_rw, xdmf_open
 #ifdef HAVE_PHDF5
 PRIVATE hdf5_mpio_fapl
 #endif
@@ -386,6 +386,7 @@ CHARACTER(LEN=*), intent(in) :: group_name !< Path to mesh in HDF5 file
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: basepath
 LOGICAL, OPTIONAL, INTENT(in) :: persistent_space_tracking
 integer :: error
+TYPE(hdf5_file) :: fh
 IF(PRESENT(basepath))THEN
   call execute_command_line('mkdir -p '//TRIM(basepath), exitstat=error)
   IF(error/=0)CALL oft_abort('Failed to create output directory: '//TRIM(basepath), &
@@ -396,8 +397,9 @@ ELSE
 END IF
 self%group_name=TRIM(group_name)
 CALL string_to_lower(self%group_name)
-CALL hdf5_create_file(TRIM(self%file_path),persistent_space_tracking)
-CALL hdf5_create_group(TRIM(self%file_path),TRIM(self%group_name))
+CALL hdf5_open_file(fh,TRIM(self%file_path),create=.TRUE.,persistent_space_tracking=persistent_space_tracking)
+CALL hdf5_create_group(TRIM(self%file_path),TRIM(self%group_name),handle=fh)
+CALL hdf5_close_file(fh)
 end subroutine xmdf_setup
 !------------------------------------------------------------------------------
 !> Needs docs
@@ -411,6 +413,7 @@ CHARACTER(LEN=*), intent(in) :: grid_name !< Path to mesh in HDF5 file
 CHARACTER(LEN=OFT_PATH_SLEN) :: pathprefix,filename
 CHARACTER(LEN=200) :: hdf5_path
 integer(i4) :: i,ntrans(4),ierr,io_unit
+TYPE(hdf5_file) :: fh
 #ifdef HAVE_MPI
 #ifdef OFT_MPI_F08
 type(mpi_status) :: mpi_stat
@@ -422,18 +425,18 @@ DEBUG_STACK_PUSH
 self%n_grids=self%n_grids+1
 self%grid_names(self%n_grids)=TRIM(grid_name)
 CALL string_to_lower(self%grid_names(self%n_grids))
-IF(.NOT.oft_file_exist(TRIM(self%file_path)))CALL oft_abort("File does not exist", &
-  "xdmf_add_mesh",__FILE__)
+CALL xdmf_open(self,fh,"xdmf_add_mesh")
 hdf5_path=TRIM(self%group_name)//"/"//TRIM(self%grid_names(self%n_grids))
-CALL hdf5_create_group(TRIM(self%file_path),TRIM(hdf5_path))
-CALL hdf5_write(mesh_type,TRIM(self%file_path),TRIM(hdf5_path)//"/TYPE")
-CALL hdf5_write(pt_list,TRIM(self%file_path),TRIM(hdf5_path)//"/R",single_prec=.TRUE.)
-CALL hdf5_write(cell_list,TRIM(self%file_path),TRIM(hdf5_path)//"/LC")
+CALL hdf5_create_group(TRIM(self%file_path),TRIM(hdf5_path),handle=fh)
+CALL hdf5_write(mesh_type,TRIM(self%file_path),TRIM(hdf5_path)//"/TYPE",handle=fh)
+CALL hdf5_write(pt_list,TRIM(self%file_path),TRIM(hdf5_path)//"/R",single_prec=.TRUE.,handle=fh)
+CALL hdf5_write(cell_list,TRIM(self%file_path),TRIM(hdf5_path)//"/LC",handle=fh)
 #ifdef HAVE_MPI
-CALL hdf5_write(oft_env%nprocs,TRIM(self%file_path),TRIM(hdf5_path)//"/NBLOCKS")
+CALL hdf5_write(oft_env%nprocs,TRIM(self%file_path),TRIM(hdf5_path)//"/NBLOCKS",handle=fh)
 #endif
 !---Create static storage
-CALL hdf5_create_group(TRIM(self%file_path),TRIM(hdf5_path)//"/"//hdf5_ts_str(0))
+CALL hdf5_create_group(TRIM(self%file_path),TRIM(hdf5_path)//"/"//hdf5_ts_str(0),handle=fh)
+CALL hdf5_close_file(fh)
 DEBUG_STACK_POP
 end subroutine xdmf_add_mesh
 !------------------------------------------------------------------------------
@@ -447,16 +450,17 @@ class(xdmf_plot_file), intent(inout) :: self
 real(r8), intent(in) :: t !< Time value
 integer(i4) :: i
 CHARACTER(LEN=200) :: hdf5_path
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 if(oft_debug_print(1))write(*,'(2A,ES11.4)')oft_indent,'Creating plot time: ',t
-IF(.NOT.oft_file_exist(TRIM(self%file_path)))CALL oft_abort("File does not exist", &
-  "xdmf_add_timestep",__FILE__)
+CALL xdmf_open(self,fh,"xdmf_add_timestep")
 self%n_ts=self%n_ts+1
 DO i=1,self%n_grids
   hdf5_path=TRIM(self%group_name)//"/"//TRIM(self%grid_names(i))//"/"//TRIM(hdf5_ts_str(self%n_ts))
-  CALL hdf5_create_group(TRIM(self%file_path),TRIM(hdf5_path))
-  CALL hdf5_write(t,TRIM(self%file_path),TRIM(hdf5_path)//"/TIME")
+  CALL hdf5_create_group(TRIM(self%file_path),TRIM(hdf5_path),handle=fh)
+  CALL hdf5_write(t,TRIM(self%file_path),TRIM(hdf5_path)//"/TIME",handle=fh)
 END DO
+CALL hdf5_close_file(fh)
 DEBUG_STACK_POP
 end subroutine xdmf_add_timestep
 !------------------------------------------------------------------------------
@@ -468,27 +472,28 @@ logical, optional, intent(in) :: clear_static !< Clear static fields as well?
 integer(i4) :: j,i,istart
 CHARACTER(LEN=200) :: hdf5_path
 integer(HSSIZE_T) :: file_sizes(2)
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 istart=1
 IF(PRESENT(clear_static))THEN
   IF(clear_static)istart=0
 END IF
 if(oft_debug_print(1))write(*,'(2A,I6,A)')oft_indent,'Clearing ',self%n_ts+(1-istart),' existing timesteps'
-IF(.NOT.oft_file_exist(TRIM(self%file_path)))CALL oft_abort("File does not exist", &
-  "xdmf_clear_timesteps",__FILE__)
+CALL xdmf_open(self,fh,"xdmf_clear_timesteps")
 DO i=istart,self%n_ts
   DO j=1,self%n_grids
     hdf5_path=TRIM(self%group_name)//"/"//TRIM(self%grid_names(j))//"/"//TRIM(hdf5_ts_str(i))
-    CALL hdf5_delete_obj(TRIM(self%file_path),TRIM(hdf5_path))
+    CALL hdf5_delete_obj(TRIM(self%file_path),TRIM(hdf5_path),handle=fh)
   END DO
 END DO
 self%n_ts=0
 IF(istart==0)THEN
   DO j=1,self%n_grids
     hdf5_path=TRIM(self%group_name)//"/"//TRIM(self%grid_names(j))
-    CALL hdf5_create_group(TRIM(self%file_path),TRIM(hdf5_path)//"/"//hdf5_ts_str(0))
+    CALL hdf5_create_group(TRIM(self%file_path),TRIM(hdf5_path)//"/"//hdf5_ts_str(0),handle=fh)
   END DO
 END IF
+CALL hdf5_close_file(fh)
 if(oft_debug_print(2))THEN
   file_sizes = hdf5_file_size(TRIM(self%file_path))
   write(*,'(2A,ES14.6,A,ES14.6,A)')oft_indent,'Freed ',REAL(file_sizes(2),8)/1.d6,' of ',REAL(file_sizes(1),8)/1.d6,' [MB]'
@@ -506,28 +511,28 @@ character(LEN=*), intent(in) :: path !< Name of the output field
 integer(i4), intent(in) :: centering !< Centering of data (1-> vertex; 2-> cell)
 logical, optional, intent(in) :: single_prec !< Save as single precision?
 CHARACTER(LEN=OFT_PATH_SLEN) :: hdf5_path,grid_lower
-CHARACTER(LEN=80) :: attr_data
-IF(.NOT.oft_file_exist(TRIM(self%file_path)))CALL oft_abort("File does not exist", &
-  "xdmf_write_scalar",__FILE__)
-grid_lower = TRIM(grid_name)
-CALL string_to_lower(grid_lower)
-hdf5_path=TRIM(self%group_name)//"/"//TRIM(grid_lower)//"/"//TRIM(hdf5_ts_str(self%n_ts))
-IF(.NOT.hdf5_field_exist(TRIM(self%file_path),TRIM(hdf5_path)))CALL oft_abort("Timestep does not exist", &
-  "xdmf_write_scalar",__FILE__)
-hdf5_path=TRIM(hdf5_path)//"/"//TRIM(path)
-CALL hdf5_write(data,TRIM(self%file_path),TRIM(hdf5_path),single_prec)
-attr_data='Scalar'
-CALL hdf5_add_string_attribute(TRIM(self%file_path),TRIM(hdf5_path),'TYPE',[attr_data])
+CHARACTER(LEN=80) :: attr_data,cent_data
+TYPE(hdf5_file) :: fh
 SELECT CASE(centering)
   CASE(1)
-    attr_data='Node'
-    CALL hdf5_add_string_attribute(TRIM(self%file_path),TRIM(hdf5_path),'CENTERING',[attr_data])
+    cent_data='Node'
   CASE(2)
-    attr_data='Cell'
-    CALL hdf5_add_string_attribute(TRIM(self%file_path),TRIM(hdf5_path),'CENTERING',[attr_data])
+    cent_data='Cell'
   CASE DEFAULT
     CALL oft_abort('Unknown field centering','xdmf_write_scalar',__FILE__)
 END SELECT
+grid_lower = TRIM(grid_name)
+CALL string_to_lower(grid_lower)
+hdf5_path=TRIM(self%group_name)//"/"//TRIM(grid_lower)//"/"//TRIM(hdf5_ts_str(self%n_ts))
+CALL xdmf_open(self,fh,"xdmf_write_scalar")
+IF(.NOT.hdf5_field_exist(TRIM(self%file_path),TRIM(hdf5_path),handle=fh))CALL oft_abort("Timestep does not exist", &
+  "xdmf_write_scalar",__FILE__)
+hdf5_path=TRIM(hdf5_path)//"/"//TRIM(path)
+CALL hdf5_write(data,TRIM(self%file_path),TRIM(hdf5_path),single_prec,handle=fh)
+attr_data='Scalar'
+CALL hdf5_add_string_attribute(TRIM(self%file_path),TRIM(hdf5_path),'TYPE',[attr_data],handle=fh)
+CALL hdf5_add_string_attribute(TRIM(self%file_path),TRIM(hdf5_path),'CENTERING',[cent_data],handle=fh)
+CALL hdf5_close_file(fh)
 end subroutine xdmf_write_scalar
 !------------------------------------------------------------------------------
 !> Write vector field to plot file
@@ -540,29 +545,44 @@ character(LEN=*), intent(in) :: path !< Name of the output field
 integer(i4), intent(in) :: centering !< Centering of data (1-> vertex; 2-> cell)
 logical, optional, intent(in) :: single_prec !< Save as single precision?
 CHARACTER(LEN=OFT_PATH_SLEN) :: hdf5_path,grid_lower
-CHARACTER(LEN=80) :: attr_data
-IF(.NOT.oft_file_exist(TRIM(self%file_path)))CALL oft_abort("File does not exist", &
-  "xdmf_write_vector",__FILE__)
-grid_lower = TRIM(grid_name)
-CALL string_to_lower(grid_lower)
-hdf5_path=TRIM(self%group_name)//"/"//TRIM(grid_lower)//"/"//TRIM(hdf5_ts_str(self%n_ts))
-IF(.NOT.hdf5_field_exist(TRIM(self%file_path),TRIM(hdf5_path)))CALL oft_abort("Timestep does not exist", &
-  "xdmf_write_vector",__FILE__)
-hdf5_path=TRIM(hdf5_path)//"/"//TRIM(path)
-CALL hdf5_write(data,TRIM(self%file_path),TRIM(hdf5_path),single_prec)
-attr_data='Vector'
-CALL hdf5_add_string_attribute(TRIM(self%file_path),TRIM(hdf5_path),'TYPE',[attr_data])
+CHARACTER(LEN=80) :: attr_data,cent_data
+TYPE(hdf5_file) :: fh
 SELECT CASE(centering)
   CASE(1)
-    attr_data='Node'
-    CALL hdf5_add_string_attribute(TRIM(self%file_path),TRIM(hdf5_path),'CENTERING',[attr_data])
+    cent_data='Node'
   CASE(2)
-    attr_data='Cell'
-    CALL hdf5_add_string_attribute(TRIM(self%file_path),TRIM(hdf5_path),'CENTERING',[attr_data])
+    cent_data='Cell'
   CASE DEFAULT
     CALL oft_abort('Unknown field centering','xdmf_write_vector',__FILE__)
 END SELECT
+grid_lower = TRIM(grid_name)
+CALL string_to_lower(grid_lower)
+hdf5_path=TRIM(self%group_name)//"/"//TRIM(grid_lower)//"/"//TRIM(hdf5_ts_str(self%n_ts))
+CALL xdmf_open(self,fh,"xdmf_write_vector")
+IF(.NOT.hdf5_field_exist(TRIM(self%file_path),TRIM(hdf5_path),handle=fh))CALL oft_abort("Timestep does not exist", &
+  "xdmf_write_vector",__FILE__)
+hdf5_path=TRIM(hdf5_path)//"/"//TRIM(path)
+CALL hdf5_write(data,TRIM(self%file_path),TRIM(hdf5_path),single_prec,handle=fh)
+attr_data='Vector'
+CALL hdf5_add_string_attribute(TRIM(self%file_path),TRIM(hdf5_path),'TYPE',[attr_data],handle=fh)
+CALL hdf5_add_string_attribute(TRIM(self%file_path),TRIM(hdf5_path),'CENTERING',[cent_data],handle=fh)
+CALL hdf5_close_file(fh)
 end subroutine xdmf_write_vector
+!------------------------------------------------------------------------------
+!> Open the (per-rank) plot file of an \ref oft_io::xdmf_plot_file with a local handle
+!!
+!! Aborts if the file does not exist. The handle must be closed with
+!! \ref oft_io::hdf5_close_file.
+!------------------------------------------------------------------------------
+SUBROUTINE xdmf_open(self,fh,routine)
+CLASS(xdmf_plot_file), INTENT(in) :: self !< Plot file object
+TYPE(hdf5_file), INTENT(inout) :: fh !< Handle for plot file
+CHARACTER(LEN=*), INTENT(in) :: routine !< Name of calling routine (for errors)
+LOGICAL :: success
+IF(.NOT.oft_file_exist(TRIM(self%file_path)))CALL oft_abort("File does not exist",routine,__FILE__)
+CALL hdf5_open_file(fh,TRIM(self%file_path),success=success)
+IF(.NOT.success)CALL oft_abort("Error opening plot file: "//TRIM(self%file_path),routine,__FILE__)
+END SUBROUTINE xdmf_open
 !------------------------------------------------------------------------------
 !> Get processor rank as string for HDF5 I/O
 !------------------------------------------------------------------------------

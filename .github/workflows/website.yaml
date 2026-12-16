@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
       
       - name: Fetch release tags (deploy)
         if: github.ref == 'refs/heads/gh-pages'
@@ -42,10 +42,17 @@ jobs:
           pip3 install jupyter nbconvert
       
       - name: Install Doxygen
+        env:
+          # To upgrade, change both: the version and the SHA-256 digest that GitHub
+          # publishes for that release's doxygen-<version>.linux.bin.tar.gz asset
+          DOXYGEN_VERSION: 1.18.0
+          DOXYGEN_SHA256: 14fa81bdc34171edb5f1f02b1d60e74802f0439b77fa44e592565d517d72df90
         run: |
-          wget https://github.com/doxygen/doxygen/releases/download/Release_1_17_0/doxygen-1.17.0.linux.bin.tar.gz
-          tar -xzf doxygen-1.17.0.linux.bin.tar.gz
-          echo "$(pwd)/doxygen-1.17.0/bin" >> $GITHUB_PATH
+          DOXYGEN_TARBALL="doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
+          wget "https://github.com/doxygen/doxygen/releases/download/Release_${DOXYGEN_VERSION//./_}/${DOXYGEN_TARBALL}"
+          echo "${DOXYGEN_SHA256}  ${DOXYGEN_TARBALL}" | sha256sum -c -
+          tar -xzf "${DOXYGEN_TARBALL}"
+          echo "$(pwd)/doxygen-${DOXYGEN_VERSION}/bin" >> $GITHUB_PATH
 
       - name: Setup Pages
         id: pages
@@ -81,7 +88,7 @@ jobs:
         
       - name: Upload actions artifact (pull request)
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: pull_${{ github.event.pull_request.number }}-website
           path: _site/
@@ -89,7 +96,7 @@ jobs:
       
       - name: Upload actions artifact (nightly)
         if: github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: commit_${{ github.sha }}-website
           path: _site/

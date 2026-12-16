@@ -165,7 +165,7 @@ END TYPE native_diag_index
 !!
 !! Holds everything that depends only on the location of the non-zeros: the CRS
 !! structure (`kr`, `lc`), the block maps, the 2-byte column list, the transposed
-!! (CSC) index, the diagonal locations and the seam and redundant-row data used to
+!! (CSC) index, the diagonal locations, the ILU(0) level schedules and the seam and redundant-row data used to
 !! assemble full local matrices (@ref native_matrix_setup_full). Matrices with the
 !! same structure (eg. several operators on one FE space) can share one pattern, each
 !! holding only its own values.
@@ -184,7 +184,7 @@ END TYPE native_diag_index
 !!   different threads (eg. block matrices created in a parallel loop). Only the
 !!   thread releasing the last reference frees the pattern.
 !! - A pattern must not be modified once created; derived data (2-byte column list,
-!!   CSC index, diagonal locations, linkage) is built on first use and is valid for
+!!   CSC index, diagonal locations, ILU(0) level schedules, linkage) is built on first use and is valid for
 !!   the lifetime of the pattern.
 !!
 !! `kr`, `lc`, `map`, `linkage`, `redind`, `nred` and `nnz` of a matrix are aliases of
@@ -192,6 +192,7 @@ END TYPE native_diag_index
 !---------------------------------------------------------------------------------
 TYPE, PUBLIC :: oft_native_pattern
   INTEGER(i4) :: refcount = 0 !< Number of references held (matrices and other holders)
+  INTEGER(i8) :: id = 0 !< Unique identifier, never reused within a run (set by @ref native_pattern_create)
   INTEGER(i4) :: nr = 0 !< Number of rows
   INTEGER(i4) :: nc = 0 !< Number of columns
   INTEGER(i4) :: nnz = 0 !< Number of non-zero entries
@@ -206,6 +207,7 @@ TYPE, PUBLIC :: oft_native_pattern
   TYPE(oft_seam), POINTER :: linkage => NULL() !< Seam for full local matrices (built by @ref native_matrix_setup_full)
   TYPE(native_csc_index), PRIVATE :: csc !< Transposed index (built by transpose products)
   TYPE(native_diag_index), PRIVATE :: diag_index !< Diagonal locations (built by assembly)
+  TYPE(native_ilu_sched), POINTER, PRIVATE :: ilu_sched => NULL() !< ILU(0) level schedules (see @ref native_pattern_ilu_sched)
   TYPE(native_extraction), POINTER :: extracts => NULL() !< Cached submatrix extractions (see @ref native_extraction_get)
 END TYPE oft_native_pattern
 !---------------------------------------------------------------------------------
@@ -412,6 +414,8 @@ INTERFACE native_put_vals
 END INTERFACE native_put_vals
 !> Number of native CRS patterns currently allocated (for diagnostics and testing)
 INTEGER(i4), PUBLIC, PROTECTED :: native_pattern_live = 0
+!> Number of native CRS patterns created so far (source of @ref oft_native_pattern::id)
+INTEGER(i8), PRIVATE :: native_pattern_count = 0
 !---------------------------------------------------------------------------------
 !> Use a non-zero pattern for a native CRS matrix (real or complex)
 !---------------------------------------------------------------------------------
@@ -439,7 +443,7 @@ public partition_graph, native_matrix_setup_full
 public native_vector_slice_push, native_vector_slice_pop
 PUBLIC native_pattern_create, native_pattern_retain, native_pattern_release
 PUBLIC native_matrix_set_pattern, native_matrix_adopt_pattern, native_matrix_share
-PUBLIC native_extraction_get
+PUBLIC native_extraction_get, native_pattern_diag, native_pattern_ilu_sched
 contains
 !---------------------------------------------------------------------------------
 !> Cast an abstract vector object to @ref oft_native_vector
@@ -2270,6 +2274,10 @@ IF(.NOT.ASSOCIATED(kr))CALL oft_abort('Row pointer not allocated','native_patter
 IF(SIZE(kr)/=nr+1)CALL oft_abort('Row pointer size does not match number of rows', &
   'native_pattern_create',__FILE__)
 ALLOCATE(pattern)
+!$omp atomic capture
+native_pattern_count=native_pattern_count+1
+pattern%id=native_pattern_count
+!$omp end atomic
 pattern%nr=nr
 pattern%nc=nc
 pattern%nnz=kr(nr+1)-1
@@ -2325,6 +2333,10 @@ IF(nleft<=0)THEN
   END DO
   CALL native_csc_delete(pattern%csc)
   CALL native_diag_delete(pattern%diag_index)
+  IF(ASSOCIATED(pattern%ilu_sched))THEN
+    CALL native_ilu_sched_free(pattern%ilu_sched)
+    DEALLOCATE(pattern%ilu_sched)
+  END IF
   IF(ASSOCIATED(pattern%map))THEN
     DO i=1,SIZE(pattern%map,DIM=1)
       DO j=1,SIZE(pattern%map,DIM=2)
@@ -2612,6 +2624,49 @@ DO i=1,nr
   dind%loc(i)=jr
 END DO
 END SUBROUTINE native_diag_build
+!---------------------------------------------------------------------------------
+!> Get the location of the diagonal entry in each row of a native CRS pattern
+!!
+!! The index is built on first use (serialized with matrix assembly) and is owned by
+!! the pattern, so the result is valid for the lifetime of the pattern and must not be
+!! modified or deallocated.
+!!
+!! @result Location of the diagonal in each row's entries (0 for rows without one) [nr]
+!---------------------------------------------------------------------------------
+FUNCTION native_pattern_diag(pattern) RESULT(loc)
+TYPE(oft_native_pattern), POINTER, INTENT(in) :: pattern !< Pattern
+INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: loc
+IF(.NOT.ASSOCIATED(pattern))CALL oft_abort('Pattern not associated','native_pattern_diag',__FILE__)
+!$omp critical (oft_native_diag_build)
+CALL native_diag_build(pattern%diag_index,pattern%kr,pattern%lc,pattern%nr)
+!$omp end critical (oft_native_diag_build)
+loc=>pattern%diag_index%loc
+END FUNCTION native_pattern_diag
+!---------------------------------------------------------------------------------
+!> Get the ILU(0) level schedules of a square native CRS pattern
+!!
+!! The schedules (see @ref oft_native_kernels_base::native_ilu_sched_build
+!! "native_ilu_sched_build") are built on first use, serialized between threads, and
+!! owned by the pattern, so all matrices and solvers using the pattern share them.
+!! The result is valid for the lifetime of the pattern and must not be modified or
+!! deallocated.
+!!
+!! @result Level schedules for the pattern
+!---------------------------------------------------------------------------------
+FUNCTION native_pattern_ilu_sched(pattern) RESULT(sched)
+TYPE(oft_native_pattern), POINTER, INTENT(in) :: pattern !< Pattern
+TYPE(native_ilu_sched), POINTER :: sched
+IF(.NOT.ASSOCIATED(pattern))CALL oft_abort('Pattern not associated','native_pattern_ilu_sched',__FILE__)
+IF(pattern%nr/=pattern%nc)CALL oft_abort('Square pattern required','native_pattern_ilu_sched',__FILE__)
+!$omp critical (oft_native_ilu_sched_build)
+IF(.NOT.ASSOCIATED(pattern%ilu_sched))THEN
+  ALLOCATE(sched)
+  CALL native_ilu_sched_build(pattern%nr,pattern%kr,pattern%lc,sched)
+  pattern%ilu_sched=>sched
+END IF
+sched=>pattern%ilu_sched
+!$omp end critical (oft_native_ilu_sched_build)
+END FUNCTION native_pattern_ilu_sched
 !---------------------------------------------------------------------------------
 !> Release index of diagonal entry locations
 !---------------------------------------------------------------------------------
@@ -2917,6 +2972,7 @@ INTEGER, INTENT(IN), OPTIONAL :: nfields
 integer(i4), dimension(:), allocatable :: bit_flags
 integer(i4) :: i, j
 INTEGER(i8), ALLOCATABLE, DIMENSION(:) :: lg !< global index of each element
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 IF(oft_env%nprocs>1)CALL oft_abort('Not supported for nprocs>1','mat_save',__FILE__)
 ALLOCATE(lg(self%nr))
@@ -2931,19 +2987,20 @@ DO i=1,self%ni
   END DO
 END DO
 !---
-CALL hdf5_create_file(filename)
+CALL hdf5_open_file(fh,filename,create=.TRUE.)
 !---Save matrix
-CALL hdf5_create_group(filename, path)
-CALL hdf5_write(self%nr,filename,TRIM(path)//'/nr')
-CALL hdf5_write(self%nc,filename,TRIM(path)//'/nc')
-CALL hdf5_write(self%kr,filename,TRIM(path)//'/kr')
-CALL hdf5_write(self%lc,filename,TRIM(path)//'/lc')
-CALL hdf5_write(self%nrg,filename,TRIM(path)//'/nrg')
-CALL hdf5_write(self%ncg,filename,TRIM(path)//'/ncg')
-CALL hdf5_write(self%M,filename,TRIM(path)//'/M')
-CALL hdf5_write(lg,filename,TRIM(path)//'/lg')
-If(PRESENT(bc_flags))CALL hdf5_write(bit_flags,filename,TRIM(path)//'/bc_flags')
-IF(PRESENT(nfields))CALL hdf5_write(nfields,filename,TRIM(path)//'/nfields')
+CALL hdf5_create_group(filename, path,handle=fh)
+CALL hdf5_write(self%nr,filename,TRIM(path)//'/nr',handle=fh)
+CALL hdf5_write(self%nc,filename,TRIM(path)//'/nc',handle=fh)
+CALL hdf5_write(self%kr,filename,TRIM(path)//'/kr',handle=fh)
+CALL hdf5_write(self%lc,filename,TRIM(path)//'/lc',handle=fh)
+CALL hdf5_write(self%nrg,filename,TRIM(path)//'/nrg',handle=fh)
+CALL hdf5_write(self%ncg,filename,TRIM(path)//'/ncg',handle=fh)
+CALL hdf5_write(self%M,filename,TRIM(path)//'/M',handle=fh)
+CALL hdf5_write(lg,filename,TRIM(path)//'/lg',handle=fh)
+If(PRESENT(bc_flags))CALL hdf5_write(bit_flags,filename,TRIM(path)//'/bc_flags',handle=fh)
+IF(PRESENT(nfields))CALL hdf5_write(nfields,filename,TRIM(path)//'/nfields',handle=fh)
+CALL hdf5_close_file(fh)
 DEALLOCATE(lg)
 DEBUG_STACK_POP
 end subroutine mat_save
