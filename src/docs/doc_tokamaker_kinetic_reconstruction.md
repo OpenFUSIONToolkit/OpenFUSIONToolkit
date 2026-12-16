@@ -199,9 +199,8 @@ predicted and realized \f$ \chi^2 \f$ change, step size in posterior sigma). It 
 - Either direction of the plasma current and of the toroidal field (see "Current and field directions" under
   Conventions).
 
-**Opt-in items, not validated.** The experimental under-relaxation of the consistency loop (`pass_relaxation`),
-lagged Jacobian columns (`jacobian_steps="lagged"`), the noise retry and stall diagnostics of the fit, a
-finite-element order of 3 or 4 (`ForwardSettings.order`, default 2), one point count for every profile grid
+**Opt-in items, not validated.** Lagged Jacobian columns (`jacobian_steps="lagged"`), the noise retry and stall
+diagnostics of the fit, a finite-element order of 3 or 4 (`ForwardSettings.order`, default 2), one point count for every profile grid
 (`CurrentModelSettings.profile_points`, default None: each grid its own value), and any driven current from a
 built-in source model. Each is off by default and recorded when on.
 
