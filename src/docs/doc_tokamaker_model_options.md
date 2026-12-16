@@ -38,8 +38,9 @@ The last closed flux surface (LCFS) is set either by an X-point or by the limiti
    divertor regions.
  - **Limiter points:** additional points that are not nodes of the mesh. They can be loaded from a file at setup with
    `limiter_file`, or set (and later replaced or removed) after setup with
-   \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()". Points passed to
-   `set_limiter_points()` must lie within the plasma region.
+   \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()". Points from either
+   source must lie within the plasma region; `set_limiter_points()` and `setup_model()` (for points from `limiter_file`)
+   raise an error for a point that does not.
 
 `lcfs_rule` selects how the plasma integrals treat the cells crossed by the LCFS (see \ref doc_gs_main_lcfs).
 

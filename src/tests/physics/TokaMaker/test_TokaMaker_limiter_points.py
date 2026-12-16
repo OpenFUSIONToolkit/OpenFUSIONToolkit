@@ -69,6 +69,51 @@ def run_WHAM_limiter_case(mp_q):
     oftpy_dump_cov()
 
 
+def run_WHAM_limiter_file_case(lim_pt,mp_q):
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    results = {}
+    mesh_pts,mesh_lc,mesh_reg,coil_dict,cond_dict = load_gs_mesh('WHAM_mesh.h5')
+    with open('WHAM_limiter_test.txt','w') as fid:
+        fid.write('1\n{0:.8E} {1:.8E}\n'.format(*lim_pt))
+    mygs.settings.mirror_mode = True
+    mygs.settings.limiter_file = 'WHAM_limiter_test.txt'
+    # Points from "limiter_file" are checked during setup
+    def setup():
+        mygs.setup_model(mesh_pts, mesh_lc, mesh_reg, cond_dict=cond_dict, coil_dict=coil_dict, order=2)
+    capture_error(results,'setup',setup)
+    if results['setup'] is None:
+        mygs.set_coil_currents({'mirror': -1.0, 'central': 0.0})
+        mygs.set_profiles(pp_prof=create_power_flux_fun(40,4.0,1.0))
+        mygs.set_targets(Ip=1.E-6)
+        mygs.init_psi()
+        mygs.alam = 0.0
+        mygs.settings.nl_tol = 1.E-7
+        mygs.update_settings()
+        mygs.set_targets(pax=3.2E3)
+        mygs.solve()
+        results['lim_point'] = mygs.lim_point.tolist()
+        results['Itor'] = mygs.get_stats()['Ip']
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_limiter_file_mirror():
+    '''Points from limiter_file must also be in the plasma region, and are used like set_limiter_points'''
+    # Just outside the wall (about 6 um), rejected at setup
+    results = mp_run(run_WHAM_limiter_file_case,([0.03425,-0.761],),timeout=120)
+    assert results is not None
+    assert results['setup'] is not None
+    assert 'from "limiter_file" is not in the plasma region' in results['setup'][1]
+    # Same point as the WHAM example, matching the result with set_limiter_points
+    results = mp_run(run_WHAM_limiter_file_case,(WHAM_LIM_PT[0].tolist(),),timeout=120)
+    assert results is not None
+    assert results['setup'] is None
+    assert np.allclose(results['lim_point'],WHAM_LIM_PT[0])
+    assert abs(results['Itor']-2.5259E4)/2.5259E4 < 1.E-3
+
+
 @pytest.mark.coverage
 def test_limiter_points_mirror():
     '''set_limiter_points sets the only limiters in mirror mode, with clear errors for misuse or missing points'''

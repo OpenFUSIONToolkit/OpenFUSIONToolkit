@@ -282,6 +282,8 @@ CONTAINS
   PROCEDURE :: init_psi => gs_init_psi
   !> Load non-node limiter points
   PROCEDURE :: load_limiters => gs_load_limiters
+  !> Check that a non-node limiter point lies within the plasma region
+  PROCEDURE :: check_limiter_pt => gs_check_limiter_pt
   !> Solve nonlinear G-S system
   PROCEDURE :: solve => gs_solve
   !> Solve linearized version of G-S system (fixed RHS)
@@ -672,6 +674,43 @@ CLOSE(io_unit)
 IF(oft_debug_print(1))WRITE(*,'(2A,2X,I4,A)')oft_indent,'Found ', &
   self%nlimiter_pts,' limiter points'
 end subroutine gs_load_limiters
+!------------------------------------------------------------------------------
+!> Check that a non-node limiter point lies within the plasma region (region 1)
+!!
+!! A point on the edge of a plasma cell is accepted (to round-off), even when the
+!! cell search returns the neighboring cell of another region.
+!!
+!! @result 0 if the point is in the plasma region, 1 if it is outside the mesh,
+!! or 2 if it is in the mesh but outside the plasma region
+!------------------------------------------------------------------------------
+FUNCTION gs_check_limiter_pt(self,pt) RESULT(status)
+CLASS(gs_factory), INTENT(in) :: self !< G-S object
+REAL(r8), INTENT(in) :: pt(2) !< Point location (R,Z)
+INTEGER(i4) :: status
+INTEGER(i4) :: j,k,cell
+REAL(r8) :: f(3),pt3(3)
+REAL(r8), PARAMETER :: tol=1.d-8 ! Same barycentric tolerance as limiter search in gs_update_bounds
+CLASS(oft_bmesh), POINTER :: smesh
+smesh=>self%fe_rep%mesh
+cell=0
+CALL bmesh_findcell(smesh,cell,pt,f)
+IF((cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol))THEN
+  status=1
+  RETURN
+END IF
+status=0
+IF(smesh%reg(cell)==1)RETURN
+!---A point on the edge of a plasma cell may be found in the neighboring cell
+pt3=[pt(1),pt(2),0.d0]
+DO j=1,3
+  DO k=smesh%kpc(smesh%lc(j,cell)),smesh%kpc(smesh%lc(j,cell)+1)-1
+    IF(smesh%reg(smesh%lpc(k))/=1)CYCLE
+    CALL smesh%phys2log(smesh%lpc(k),pt3,f)
+    IF(MINVAL(f)>-tol)RETURN
+  END DO
+END DO
+status=2
+END FUNCTION gs_check_limiter_pt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
@@ -4420,6 +4459,9 @@ END IF
 DEALLOCATE(psi_vals)
 ! t2=omp_get_wtime()
 ! WRITE(*,*)'Limiter',t2-t1
+!---In mirror mode the plasma boundary is set only by limiter points, so at least one must be used
+IF(device%mirror_mode.AND.(v<-1.d98))CALL oft_abort("Mirror mode requires at least one limiter point "// &
+  "in the plasma region","gs_update_bounds",__FILE__)
 
 IF(v>self%plasma_bounds(1).OR.self%nx_points==0)THEN
   self%plasma_bounds(1)=v

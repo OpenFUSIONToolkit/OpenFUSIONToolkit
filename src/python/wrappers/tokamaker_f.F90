@@ -408,6 +408,7 @@ INTEGER(4) :: i,ierr,io_unit,npts,iostat
 REAL(8) :: theta
 LOGICAL :: file_exists
 real(r8), POINTER :: vals_tmp(:)
+CHARACTER(LEN=OFT_ERROR_SLEN) :: err_tmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 fe_ptr=C_NULL_PTR
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
@@ -449,6 +450,21 @@ tMaker_obj%device%save_visit=.FALSE.
 tMaker_obj%device%full_domain=full_domain
 CALL gs_setup_walls(tMaker_obj%device)
 CALL tMaker_obj%device%load_limiters
+!---Points from "limiter_file" must be in the plasma region, as for tokamaker_set_limiter_pts
+DO i=1,tMaker_obj%device%nlimiter_pts
+  SELECT CASE(tMaker_obj%device%check_limiter_pt(tMaker_obj%device%limiter_pts(:,i)))
+  CASE(1)
+    WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',tMaker_obj%device%limiter_pts(1,i),',', &
+      tMaker_obj%device%limiter_pts(2,i),') from "limiter_file" is outside the mesh'
+  CASE(2)
+    WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',tMaker_obj%device%limiter_pts(1,i),',', &
+      tMaker_obj%device%limiter_pts(2,i),') from "limiter_file" is not in the plasma region'
+  CASE DEFAULT
+    CYCLE
+  END SELECT
+  CALL copy_string(TRIM(err_tmp),error_str)
+  RETURN
+END DO
 CALL tMaker_obj%device%init()
 ! ALLOCATE(tMaker_obj%gs_equil)
 ! tMaker_obj%gs_equil%mode=tMaker_obj%mode
@@ -1233,12 +1249,8 @@ TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
 INTEGER(c_int), VALUE, INTENT(in) :: npts !< Number of limiter points (0 to remove all points)
 REAL(c_double), INTENT(in) :: pts(2,MAX(npts,1)) !< Limiter point locations (R,Z) [2,npts]
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-INTEGER(i4) :: i,j,k,cell
-REAL(r8) :: f(3),pt(3)
-REAL(r8), PARAMETER :: tol=1.d-8 ! Same barycentric tolerance as limiter search in gs_update_bounds
-LOGICAL :: in_plasma
+INTEGER(i4) :: i
 CHARACTER(LEN=OFT_ERROR_SLEN) :: err_tmp
-CLASS(oft_bmesh), POINTER :: smesh
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.ASSOCIATED(tMaker_obj%device%fe_rep))THEN
@@ -1250,32 +1262,17 @@ IF(npts<0)THEN
   RETURN
 END IF
 !---Check all points before modifying existing limiter points
-smesh=>tMaker_obj%device%mesh
 DO i=1,npts
-  cell=0
-  CALL bmesh_findcell(smesh,cell,pts(:,i),f)
-  IF((cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol))THEN
+  SELECT CASE(tMaker_obj%device%check_limiter_pt(pts(:,i)))
+  CASE(1)
     WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',pts(1,i),',',pts(2,i),') is outside the mesh'
-    CALL copy_string(TRIM(err_tmp),error_str)
-    RETURN
-  END IF
-  !---Point must be in the plasma region (a point on the edge of a plasma cell may be found in the neighboring cell)
-  in_plasma=(smesh%reg(cell)==1)
-  IF(.NOT.in_plasma)THEN
-    pt=[pts(1,i),pts(2,i),0.d0]
-    DO j=1,3
-      DO k=smesh%kpc(smesh%lc(j,cell)),smesh%kpc(smesh%lc(j,cell)+1)-1
-        IF(smesh%reg(smesh%lpc(k))/=1)CYCLE
-        CALL smesh%phys2log(smesh%lpc(k),pt,f)
-        IF(MINVAL(f)>-tol)in_plasma=.TRUE.
-      END DO
-    END DO
-  END IF
-  IF(.NOT.in_plasma)THEN
+  CASE(2)
     WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',pts(1,i),',',pts(2,i),') is not in the plasma region'
-    CALL copy_string(TRIM(err_tmp),error_str)
-    RETURN
-  END IF
+  CASE DEFAULT
+    CYCLE
+  END SELECT
+  CALL copy_string(TRIM(err_tmp),error_str)
+  RETURN
 END DO
 IF(ASSOCIATED(tMaker_obj%device%limiter_pts))DEALLOCATE(tMaker_obj%device%limiter_pts)
 tMaker_obj%device%nlimiter_pts=npts
