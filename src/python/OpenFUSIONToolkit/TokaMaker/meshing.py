@@ -922,6 +922,32 @@ def _find_triangle(tri_pts,pt):
     return inside[0]
 
 
+def _get_shared_run(seg_pts,new_pts):
+    '''! Find the first run of consecutive edges of one segment that are also consecutive edges of another
+
+    @param seg_pts Point indices of the first segment
+    @param new_pts Point indices of the second segment
+    @result `(seg_start, seg_end, new_start, new_end, forward)`, the first and last point of the run in each
+    segment and whether both segments run the same way along it, or `None` if they share no edge
+    '''
+    new_edges = {}
+    for j in range(len(new_pts)-1):
+        new_edges.setdefault((new_pts[j], new_pts[j+1]), (j, 1))
+        new_edges.setdefault((new_pts[j+1], new_pts[j]), (j+1, -1))
+    for i in range(len(seg_pts)-1):
+        if (seg_pts[i], seg_pts[i+1]) in new_edges:
+            break
+    else:
+        return None
+    seg_start = i
+    new_first, step = new_edges[(seg_pts[i], seg_pts[i+1])]
+    j = new_first
+    while (i < len(seg_pts)-1) and (0 <= j+step < len(new_pts)) and (new_pts[j+step] == seg_pts[i+1]):
+        i += 1
+        j += step
+    return seg_start, i, min(new_first,j), max(new_first,j), (step > 0)
+
+
 class Mesh:
     '''! Mesh builder class for triangle library'''
     def __init__(self,region_list,merge_thresh=1.E-4,debug=False,extra_reg_defs=None):
@@ -958,77 +984,75 @@ class Mesh:
                             tmp_pt_map[ipt] = ilocal
                             reg_pt_map[reg_id] = ilocal
                             self._unique_points.append(reg_pt)
-                for iseg, segment in enumerate(self._segments):
-                    nOverlap = 0
-                    for i in range(len(segment[0])):
-                        test_pt = segment[0][i-1]
-                        matches = [j for j,x in enumerate(tmp_pt_map) if x==test_pt]
-                        if len(matches) > 0:
-                            test_pt2 = segment[0][i]
-                            for match in [j for j,x in enumerate(tmp_pt_map) if x==test_pt2]:
-                                if (match-1 in matches) or (match+1 in matches):
-                                    nOverlap += 1
-                    if (nOverlap == len(tmp_pts)-1) and (len(tmp_pts) == len(segment[0])): # Full overlap
-                        # Look forward
-                        for i,test_pt in enumerate(segment[0]):
-                            if tmp_pt_map[i] != test_pt:
+                # Match the segment, and any parts of it left over after a partial match, to existing segments
+                new_pieces = [tmp_pt_map]
+                while len(new_pieces) > 0:
+                    tmp_pt_map = new_pieces.pop()
+                    for iseg, segment in enumerate(self._segments):
+                        nOverlap = 0
+                        for i in range(len(segment[0])):
+                            test_pt = segment[0][i-1]
+                            matches = [j for j,x in enumerate(tmp_pt_map) if x==test_pt]
+                            if len(matches) > 0:
+                                test_pt2 = segment[0][i]
+                                for match in [j for j,x in enumerate(tmp_pt_map) if x==test_pt2]:
+                                    if (match-1 in matches) or (match+1 in matches):
+                                        nOverlap += 1
+                        if (nOverlap == len(tmp_pt_map)-1) and (len(tmp_pt_map) == len(segment[0])): # Full overlap
+                            # Look forward
+                            for i,test_pt in enumerate(segment[0]):
+                                if tmp_pt_map[i] != test_pt:
+                                    break
+                            else: # Matched segment
+                                if debug:
+                                    print('  Merging curve segments:',ireg,iseg)
+                                segment[1] = min(segment[1],region._dx_curve)
+                                segment[2] = min(segment[2],region._small_thresh)
+                                local_seg_map.append(iseg)
                                 break
-                        else: # Matched segment
+                            # Look backward
+                            for i,test_pt in enumerate(segment[0]):
+                                if tmp_pt_map[-i-1] != test_pt:
+                                    break
+                            else: # Matched segment
+                                if debug:
+                                    print('  Merging curve segments:',ireg,iseg)
+                                segment[1] = min(segment[1],region._dx_curve)
+                                segment[2] = min(segment[2],region._small_thresh)
+                                local_seg_map.append(-iseg)
+                                break
+                        elif (nOverlap >= 1) and (iseg not in own_segs): # Partial match (ignore if same region)
+                            shared_run = _get_shared_run(segment[0],tmp_pt_map)
+                            if shared_run is None:
+                                continue
                             if debug:
-                                print('  Merging curve segments:',ireg,iseg)
+                                print('  Merging partially overlapping curve segments:',nOverlap,ireg,reg_seg,iseg)
+                            seg_start, seg_end, new_start, new_end, forward = shared_run
+                            # Split off the parts of the existing segment outside the shared run
+                            pieces = []
+                            if seg_start > 0:
+                                self._segments.append([segment[0][:seg_start+1], segment[1], segment[2]])
+                                pieces.append(len(self._segments)-1)
+                            pieces.append(iseg)
+                            if seg_end < len(segment[0])-1:
+                                self._segments.append([segment[0][seg_end:], segment[1], segment[2]])
+                                pieces.append(len(self._segments)-1)
+                            if len(pieces) > 1:
+                                self._split_segment_maps(iseg,pieces,[local_seg_map])
+                            segment[0] = segment[0][seg_start:seg_end+1]
                             segment[1] = min(segment[1],region._dx_curve)
                             segment[2] = min(segment[2],region._small_thresh)
-                            local_seg_map.append(iseg)
+                            local_seg_map.append(iseg if forward else -iseg)
+                            # Match the parts of the new segment outside the shared run in turn
+                            if new_start > 0:
+                                new_pieces.append(tmp_pt_map[:new_start+1])
+                            if new_end < len(tmp_pt_map)-1:
+                                new_pieces.append(tmp_pt_map[new_end:])
                             break
-                        # Look backward
-                        for i,test_pt in enumerate(segment[0]):
-                            if tmp_pt_map[-i-1] != test_pt:
-                                break
-                        else: # Matched segment
-                            if debug:
-                                print('  Merging curve segments:',ireg,iseg)
-                            segment[1] = min(segment[1],region._dx_curve)
-                            segment[2] = min(segment[2],region._small_thresh)
-                            local_seg_map.append(-iseg)
-                            break
-                    elif (nOverlap >= 1) and (iseg not in own_segs): # Partial match (ignore if same region)
-                        if debug:
-                            print('  Merging partially overlapping curve segments:',nOverlap,ireg,reg_seg,iseg)
-                        # Find the overlapping range in each segment
-                        seg_overlap = [i for i, test_pt in enumerate(segment[0]) if test_pt in tmp_pt_map]
-                        new_overlap = [i for i, test_pt in enumerate(tmp_pt_map) if test_pt in segment[0]]
-                        overlap_start = min(seg_overlap)
-                        overlap_end = max(seg_overlap)
-                        forward = tmp_pt_map.index(segment[0][overlap_start]) <= tmp_pt_map.index(segment[0][overlap_end])
-                        # Split off the parts of the existing segment outside the overlap
-                        pieces = []
-                        if overlap_start > 0:
-                            self._segments.append([segment[0][:overlap_start+1], segment[1], segment[2]])
-                            pieces.append(len(self._segments)-1)
-                        pieces.append(iseg)
-                        if overlap_end < len(segment[0])-1:
-                            self._segments.append([segment[0][overlap_end:], segment[1], segment[2]])
-                            pieces.append(len(self._segments)-1)
-                        if len(pieces) > 1:
-                            self._split_segment_maps(iseg,pieces,[local_seg_map])
-                        segment[0] = segment[0][overlap_start:overlap_end+1]
-                        segment[1] = min(segment[1],region._dx_curve)
-                        segment[2] = min(segment[2],region._small_thresh)
-                        # Add the parts of the new segment outside the overlap as new segments of this region
-                        if min(new_overlap) > 0:
-                            self._segments.append([tmp_pt_map[:min(new_overlap)+1], region._dx_curve, region._small_thresh])
-                            own_segs.add(len(self._segments)-1)
-                            local_seg_map.append(len(self._segments)-1)
-                        local_seg_map.append(iseg if forward else -iseg)
-                        if max(new_overlap) < len(tmp_pt_map)-1:
-                            self._segments.append([tmp_pt_map[max(new_overlap):], region._dx_curve, region._small_thresh])
-                            own_segs.add(len(self._segments)-1)
-                            local_seg_map.append(len(self._segments)-1)
-                        break
-                else:
-                    self._segments.append([tmp_pt_map, region._dx_curve, region._small_thresh])
-                    own_segs.add(len(self._segments)-1)
-                    local_seg_map.append(len(self._segments)-1)
+                    else:
+                        self._segments.append([tmp_pt_map, region._dx_curve, region._small_thresh])
+                        own_segs.add(len(self._segments)-1)
+                        local_seg_map.append(len(self._segments)-1)
             self._reg_seg_map.append(local_seg_map)
         # Split segments at interior points that other segments also use, so resampling keeps them
         pt_use = {}

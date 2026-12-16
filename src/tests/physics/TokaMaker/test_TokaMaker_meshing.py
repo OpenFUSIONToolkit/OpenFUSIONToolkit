@@ -179,9 +179,9 @@ def test_split_region_auto_boundary():
         result['box_area']-plasma_area-polygon_area(split_vv)-polygon_area(split_wall), rel=1.E-10)
 
 
-def run_conductor_mesh(extents,conductors,plasma_rect,mp_q):
+def run_conductor_mesh(extents,conductors,plasma_rect,gap_point,mp_q):
     '''Mesh conductor polygons, added in the order given as (name, points), and a plasma rectangle
-    (rc, zc, w, h) with an automatic boundary'''
+    (rc, zc, w, h) with an automatic boundary, plus a vacuum region at `gap_point` unless it is None'''
     gs_mesh = gs_Domain(**extents)
     gs_mesh.define_region('air',0.2,'boundary')
     gs_mesh.define_region('plasma',0.1,'plasma')
@@ -191,7 +191,13 @@ def run_conductor_mesh(extents,conductors,plasma_rect,mp_q):
     for name, pts in conductors:
         gs_mesh.add_polygon(pts,name,parent_name='air')
     gs_mesh.add_rectangle(*plasma_rect,'plasma',parent_name='air')
-    mp_q.put(mesh_region_areas(gs_mesh))
+    if gap_point is not None:
+        gs_mesh.define_region('gap',0.05,'vacuum')
+        gs_mesh.add_enclosed(gap_point,'gap')
+    try:
+        mp_q.put(mesh_region_areas(gs_mesh))
+    except ValueError as err:
+        mp_q.put({'error': str(err)})
 
 
 # Conductor whose first segment (its right edge) is partly shared with a second, shorter conductor
@@ -215,7 +221,7 @@ def test_partially_shared_edges(extents,conductors,plasma_rect):
     beyond a longer shared segment was dropped, and a corner partway along another region's segment could be
     duplicated by resampling. Either a region was left open and merged with its neighbour, or Triangle crashed.
     '''
-    result = mp_run(run_conductor_mesh,(extents,conductors,plasma_rect))
+    result = mp_run(run_conductor_mesh,(extents,conductors,plasma_rect,None))
     assert result is not None
     assert result['unassigned'] == 0
     plasma_area = plasma_rect[2]*plasma_rect[3]
@@ -268,3 +274,41 @@ def test_undefined_region_error():
     assert result['areas']['VV'] == pytest.approx(vv_area, rel=1.E-10)
     assert result['areas']['VAC'] == pytest.approx(gap_area, rel=1.E-10)
     assert result['areas']['AIR'] == pytest.approx(result['box_area']-0.6-vv_area-gap_area, rel=1.E-10)
+
+
+# Conductors sharing separate stretches of an edge, with a gap between them where the edges part
+rejoin_r1 = np.array([[0.0,0.0],[1.0,0.0],[2.0,0.0],[3.0,0.0],[3.0,-1.0],[0.0,-1.0]])
+rejoin_r2 = np.array([[0.0,0.0],[1.0,0.0],[2.0,0.2],[3.0,0.0],[3.0,1.0],[0.0,1.0]])
+rejoin_r2_runs = np.array([[0.0,0.0],[1.0,0.0],[1.5,0.2],[2.0,0.0],[3.0,0.0],[3.0,1.0],[0.0,1.0]])
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize('conductors,gap_point,gap_area', (
+    ((('r1',rejoin_r1),('r2',rejoin_r2)), (2.0,0.1), 0.2),
+    ((('r2',rejoin_r2),('r1',rejoin_r1)), (2.0,0.1), 0.2),
+    ((('r1',rejoin_r1),('r2',rejoin_r2_runs)), (1.5,0.1), 0.1),
+    ((('r2',rejoin_r2_runs),('r1',rejoin_r1)), (1.5,0.1), 0.1)
+), ids=('rejoin','rejoin_reversed','two_runs','two_runs_reversed'))
+def test_rejoining_shared_edges(conductors,gap_point,gap_area):
+    '''Edges that are shared, part and meet again must keep the geometry between the shared stretches.
+
+    Previously every point two segments had in common was treated as one shared stretch, so the points of
+    the new segment between them were replaced by the existing segment and the gap was meshed as part of a
+    conductor. Without a region for the gap, meshing must report it as unclaimed.
+    '''
+    extents = {'rextent': 4.0, 'zextents': [-1.5, 2.0]}
+    plasma_rect = (3.5,1.5,0.4,0.4)
+    result = mp_run(run_conductor_mesh,(extents,conductors,plasma_rect,None))
+    assert result is not None
+    assert 'unclaimed region' in result.get('error','')
+    result = mp_run(run_conductor_mesh,(extents,conductors,plasma_rect,gap_point))
+    assert result is not None
+    assert result['unassigned'] == 0
+    plasma_area = plasma_rect[2]*plasma_rect[3]
+    assert result['areas']['PLASMA'] == pytest.approx(plasma_area, rel=1.E-10)
+    assert result['areas']['GAP'] == pytest.approx(gap_area, rel=1.E-10)
+    cond_area = 0.0
+    for name, pts in conductors:
+        assert result['areas'][name.upper()] == pytest.approx(polygon_area(pts), rel=1.E-10)
+        cond_area += polygon_area(pts)
+    assert result['areas']['AIR'] == pytest.approx(result['box_area']-plasma_area-gap_area-cond_area, rel=1.E-10)
