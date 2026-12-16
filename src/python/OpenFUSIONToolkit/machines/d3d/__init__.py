@@ -36,7 +36,7 @@ order of use:
   profile fits are an explicit alternative, used only when the caller names them), neutral beams
   (:func:`neutral_beams`, or :func:`beams_from_nbi_ids` and :func:`beam_optics_from_nbi_ids` with the beam lines of an
   IMAS ``nbi`` description) and the
-  E_r correction of the MSE angles (:func:`mse_er_on_chords`, :func:`er_correct_mse`);
+  E_r correction of the MSE angles (:func:`er_ratio_table`, :func:`mse_er_on_chords`, :func:`er_correct_mse`);
 * :mod:`.equilibrium` -- the EFIT run's g-file of a slice, written with TokaMaker's writer (:func:`write_gfile`);
 * :mod:`.kinetic_defaults` -- :data:`KINETIC_DEFAULTS`, the stated defaults of a kinetic fit of one slice, each with
   its source;
@@ -117,7 +117,8 @@ from .kinetic_fit import (EFIT_EXECUTABLE_DEFAULT, EFIT_GRID_DEFAULT, EFIT_SETUP
                           BeamDescriptionError, beam_description_coverage, beam_description_path, beam_trim_window,
                           compose_beam_description)
 from .profiles import (IDA_LITE_QUANTITIES, IDA_LITE_RAW_POINTS, IDA_LITE_VARIABLES, BeamSplitOutsideWindow,
-                       IdaLiteNotCovered, beam_optics_from_nbi_ids, beams_from_nbi_ids, er_correct_mse,
+                       ER_AXIS_PSI_N, ER_AXIS_RULE, IdaLiteNotCovered, beam_optics_from_nbi_ids, beams_from_nbi_ids,
+                       er_correct_mse, er_ratio_table,
                        ida_lite_midplane_radius, ida_lite_mse_er, ida_lite_profiles, ida_lite_zeff_inputs,
                        mse_er_on_chords, neutral_beams,
                        profile_fit_points_at, profile_on_grid, profiles_at)
@@ -153,7 +154,7 @@ __all__ = [
     "mse_sigma_rescore",
     # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file
     "KINETIC_PARTS", "profiles_at", "profile_fit_points_at", "ida_lite_profiles", "IDA_LITE_VARIABLES", "IdaLiteNotCovered",
-    "neutral_beams", "mse_er_on_chords",
+    "neutral_beams", "mse_er_on_chords", "er_ratio_table", "ER_AXIS_PSI_N", "ER_AXIS_RULE",
     "er_correct_mse", "gfile_arrays", "write_gfile", "IDA_LITE_QUANTITIES", "IDA_LITE_RAW_POINTS",
     "profile_on_grid", "ida_lite_zeff_inputs", "ida_lite_mse_er", "ida_lite_midplane_radius", "beams_from_nbi_ids",
     "beam_optics_from_nbi_ids", "BeamSplitOutsideWindow",

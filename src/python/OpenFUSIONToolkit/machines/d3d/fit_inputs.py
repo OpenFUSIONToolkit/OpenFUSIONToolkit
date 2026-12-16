@@ -839,10 +839,15 @@ def kinetic_inputs(data, t, *, measurements, mse_er=None, profiles=None, beams=N
             raise ValueError("mse_er: give 'er' ({'psi_n', 'e_r', 'dpsin_dr'}, with 'er_source')")
         if geo is None and not ("psi_n_of_rz" in e and "field_of_rz" in e):
             raise ValueError("mse_er: give psi_n_of_rz and field_of_rz, or the equilibrium part for its geometry")
+        own = "psi_n_of_rz" in e and "field_of_rz" in e
         e.setdefault("psi_n_of_rz", None if geo is None else geo.psi_n_of_rz)
         e.setdefault("field_of_rz", None if geo is None else geo.field)
         er, src = e.pop("er"), e.pop("er_source", "the caller")
         st = pr.er_correct_mse(st, er, er_source=src, **e)
+        st.tables["mse"].meta["er_correction"]["geometry"] = (
+            "the caller's psi_n_of_rz and field_of_rz" if own else
+            "the anchor: the g-file geometry of the equilibrium part (the EFIT run's g-file at the slice), evaluated "
+            "once before the fit")
         present("mse_er_correction", st.tables["mse"].meta["er_correction"])
     else:
         absent("mse_er_correction", "not requested" + (" (MSE stated E_r-corrected)" if st.tables.get("mse") is not

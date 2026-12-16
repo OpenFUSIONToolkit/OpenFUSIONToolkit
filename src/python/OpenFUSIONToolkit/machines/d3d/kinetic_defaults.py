@@ -28,8 +28,11 @@ of the plasma current (:data:`.fit_inputs.GFILE_COCOS_BY_IP_SIGN`).
 #: default fit record changed (the export re-score is on by default, record only: record["export"]["rescore"]) and
 #: the fit accepts a per-amplitude hold (one amplitude named in ``free``), off by default.  16: three keys of
 #: options that are not part of this fit removed (each was off at its default); the fit at the defaults is
-#: unchanged.
-KINETIC_DEFAULTS_VERSION = 16
+#: unchanged.  17: no value or key of this dictionary changed; bumped because the E_r correction of the MSE angles
+#: changed, which changes every fit with MSE corrected by this module: the ratio E_r,mid / (dpsi_N/dR)_mid is
+#: interpolated itself, with a stated axis-node rule (no pole beside the axis), and the vertical component E_Z is
+#: removed with E_R.
+KINETIC_DEFAULTS_VERSION = 17
 
 _VALIDATION = "set on the DIII-D validation suite"
 

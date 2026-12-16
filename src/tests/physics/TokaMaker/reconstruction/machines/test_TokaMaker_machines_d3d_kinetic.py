@@ -210,9 +210,107 @@ def test_er_on_the_mse_chords_by_hand():
     out = d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, field_of_rz=field_map, max_dropped=1)
     assert out["dropped"] == [1] and out["evaluated"] == [0]                   # chord 2: psi_N = 1.96 > 1
     assert out["E_R"][0] == pytest.approx(4000.0 * 2.4 / (4.0 * np.sqrt(0.4)), rel=1e-6)
+    # E_Z: d psi_N/dZ = Z / 0.5 = 0.4 at the chord
+    assert out["E_Z"][0] == pytest.approx(4000.0 * 0.4 / (4.0 * np.sqrt(0.4)), rel=1e-6) and np.isnan(out["E_Z"][2])
     assert np.allclose(out["B"][0], [0.1, -1.7, -0.3]) and np.isnan(out["E_R"][2]) and np.all(np.isnan(out["B"][1]))
     with pytest.raises(ValueError, match=r"1 active chords lie outside .* more than max_dropped = 0; refused"):
         d3d.mse_er_on_chords(r, z, act, er, psi_n_of_rz=psi_n_map, field_of_rz=field_map, max_dropped=0)
+
+
+def _axis_defect_table():
+    '''An E_r table whose ratio E_r/(d psi_N/dR) = -dPhi/dpsi_N = 2e4 (1 - psi_N) is smooth, with the first-node
+    pattern of the IDA-lite files: the axis node holds a small negative d psi_N/dR and a nonzero E_r.'''
+    x = np.linspace(0.0, 1.0, 41)                                   # first interval [0, 0.025]
+    d = 4.0 * np.sqrt(x)
+    e = 2e4 * (1.0 - x) * d
+    d[0], e[0] = -0.02, -300.0                                      # the artifact at the axis node
+    return {"psi_n": x, "e_r": e, "dpsin_dr": d}
+
+
+def test_er_ratio_has_no_pole_beside_the_axis():
+    '''The two factors interpolated separately and divided put a pole inside the first interval (at psi_N =
+    0.025 x 0.02 / (0.02 + 4 sqrt(0.025)) = 7.67e-4); the ratio interpolated itself has none: on [0, 0.025] it is the
+    next node's ratio 2e4 (1 - 0.025) = 19500 V (the axis-node rule), so E_R = 19500 d psi_N/dR at every chord there.
+    The table is not changed and the rule is recorded with the axis node's own values.'''
+    er = _axis_defect_table()
+    keep = {k: v.copy() for k, v in er.items()}
+    pole = 0.025 * 0.02 / (0.02 + 4.0 * np.sqrt(0.025))
+    pn = np.array([1e-5, 2e-4, pole * (1 - 1e-6), pole * (1 + 1e-6), 2e-3, 0.02])
+    r = 1.7 + np.sqrt(0.25 * pn)                                    # outboard midplane chords of psi_n_map
+    z = np.zeros_like(r)
+    out = d3d.mse_er_on_chords(r, z, np.ones(r.size, bool), er, psi_n_of_rz=psi_n_map, field_of_rz=field_map,
+                               max_dropped=0)
+    assert np.allclose(out["psi_n"], pn, rtol=1e-9, atol=1e-15)
+    dpdr = 8.0 * (r - 1.7)
+    assert np.allclose(out["E_R"], 19500.0 * dpdr, rtol=1e-6)
+    sep = np.interp(pn, er["psi_n"], er["e_r"]) / np.interp(pn, er["psi_n"], er["dpsin_dr"])
+    assert np.max(np.abs(sep)) > 1e6 and np.sign(sep[2]) != np.sign(sep[3])            # the separate rule's pole
+    rec = out["ratio"]
+    assert rec["n_axis_nodes"] == 1 and rec["rule"] == d3d.ER_AXIS_RULE
+    assert rec["axis_node"] == {"psi_n": 0.0, "e_r": -300.0, "dpsin_dr": -0.02, "ratio_used": 19500.0}
+    assert all(np.array_equal(er[k], keep[k]) for k in er)                               # the input is not changed
+    x, ratio, _ = d3d.er_ratio_table(er)
+    assert ratio[0] == ratio[1] == 19500.0 and np.allclose(ratio[1:], 2e4 * (1.0 - x[1:]), rtol=1e-12)
+
+
+@pytest.mark.parametrize("sign_ip, sign_bt", [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)])
+def test_er_and_ez_correction_under_all_four_directions(sign_ip, sign_bt):
+    '''An analytic equilibrium with flux sign_ip psi0 psi_N(R, Z) (psi_N of psi_n_map, psi0 = 0.5 Wb/rad) and
+    toroidal field sign_bt 3.4 / R, and the potential with -dPhi/dpsi_N = 2e4 (1 - psi_N): E = 2e4 (1 - psi_N)
+    grad psi_N, the same for every direction of the current and the field.  Angles made by the full MSE model (EFIT
+    form, A5 and A6 set) at chords above and below the midplane, inboard and outboard, are corrected to the angles
+    without the electric field, for all four directions; E_R and E_Z at the chords are the analytic ones and do not
+    depend on the directions; with E_Z left out (or its sign reversed) the correction misses by far more.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_er_correction, mse_from_field
+    from OpenFUSIONToolkit.TokaMaker.kinetic.measurements import efit_to_imas_coefficients
+    psi0 = 0.5
+
+    def field(R, Z):
+        R, Z = np.asarray(R, float), np.asarray(Z, float)
+        dpdr, dpdz = 8.0 * (R - 1.7), 2.0 * Z
+        return np.column_stack((-sign_ip * psi0 * dpdz / R, sign_bt * 3.4 / R, sign_ip * psi0 * dpdr / R))
+    er = _axis_defect_table()
+    r = np.array([1.95, 1.95, 1.50, 1.78, 2.05])            # psi_N 0.34, 0.31, 0.2, 0.028, 0.49
+    z = np.array([0.30, -0.25, 0.20, -0.05, 0.00])
+    out = d3d.mse_er_on_chords(r, z, np.ones(r.size, bool), er, psi_n_of_rz=psi_n_map, field_of_rz=field,
+                               max_dropped=0)
+    pn = psi_n_map(r, z)
+    g = 2e4 * (1.0 - pn)
+    assert np.allclose(out["E_R"], g * 8.0 * (r - 1.7), rtol=1e-6)
+    assert np.allclose(out["E_Z"], g * 2.0 * z, rtol=1e-6, atol=1e-9) and out["E_Z"][4] == 0.0
+    assert np.all(np.sign(out["E_Z"][:4]) == np.sign(z[:4]))                  # E along +grad psi_N: up above
+    n = r.size
+    coef = efit_to_imas_coefficients(np.full(n, 0.8), np.full(n, -0.6), np.full(n, 0.05), np.full(n, 0.1),
+                                     np.full(n, -3.0e-7 * 3.4), np.full(n, -3.0e-7 * 3.4), np.full(n, 5e-9))
+    B = field(r, z)
+    meas = mse_from_field(B, coef, out["E_R"], out["E_Z"], quantity="tan_polarisation_angle")
+    ref = mse_from_field(B, coef, 0.0, 0.0, quantity="tan_polarisation_angle")
+    got = mse_er_correction(meas, coef, out["B"], out["E_R"], out["E_Z"], quantity="tan_polarisation_angle")
+    assert np.allclose(got, ref, rtol=1e-10, atol=1e-13)
+    for wrong in (0.0, -out["E_Z"]):
+        miss = mse_er_correction(meas, coef, out["B"], out["E_R"], wrong, quantity="tan_polarisation_angle")
+        assert np.max(np.abs(miss[:4] - ref[:4])) > 1e4 * np.max(np.abs(got - ref)) + 1e-8
+
+
+def test_er_ratio_axis_rule_and_refusals():
+    '''A table starting off the axis takes no rule; a float32 near-zero first node is the axis node; a node off
+    the axis with d psi_N/dR <= 0 is refused (no ratio exists there), wherever it is.'''
+    er = _axis_defect_table()
+    off = {k: v[1:] for k, v in er.items()}
+    assert d3d.er_ratio_table(off)[2]["n_axis_nodes"] == 0 and d3d.er_ratio_table(off)[2]["axis_node"] is None
+    near = {k: v.copy() for k, v in er.items()}
+    near["psi_n"][0] = float(np.float32(2.4e-24))
+    assert d3d.er_ratio_table(near)[2]["n_axis_nodes"] == 1
+    bad = {k: v.copy() for k, v in er.items()}
+    bad["dpsin_dr"][7] = 0.0
+    with pytest.raises(ValueError, match=r"must be > 0 off the magnetic axis; 1 node\(s\) are not .*refused"):
+        d3d.er_ratio_table(bad)
+    neg = {k: v[1:].copy() for k, v in er.items()}
+    neg["dpsin_dr"][0] = -1e-3
+    with pytest.raises(ValueError, match="must be > 0 off the magnetic axis"):
+        d3d.er_ratio_table(neg)
+    with pytest.raises(ValueError, match="must be finite"):
+        d3d.er_ratio_table(dict(er, e_r=np.where(np.arange(41) == 3, np.nan, er["e_r"])))
 
 
 def test_profile_time_axis_without_a_stored_unit_is_stated(tmp_path, device):
@@ -286,6 +384,34 @@ def test_er_correction_of_the_mse_angles(tmp_path, device):
     assert out.meta["er_correction"]["E_R"][0] == pytest.approx(e_r, rel=1e-6)
     ref = mse_from_field(B, coef, 0.0, 0.0, quantity="tan_polarisation_angle")
     assert abs(tab.measured[0] - ref[0]) > 1e-3 and out.measured[0] == pytest.approx(ref[0], rel=1e-9)
+    # no field at a chord: refused, naming the field (not a zero denominator)
+    nan_field = dict(kw, field_of_rz=lambda R, Z: np.full((np.size(R), 3), np.nan))
+    with pytest.raises(ValueError, match=r"non-finite E_R, E_Z or field at chords \['mse_000'\]"):
+        d3d.er_correct_mse(unc, er, **nan_field)
+    # off the midplane with an A6 coefficient: chord 0 at (1.8, 0.1), psi_N = (0.01 + 0.0025) / 0.25 = 0.05,
+    # d psi_N/dR = 0.8, d psi_N/dZ = 0.2; E_r,mid / (d psi_N/dR)_mid = 1e4 psi_N / (4 sqrt(psi_N)) = 2500 sqrt(0.05)
+    zz = np.asarray(sfile.arrays_at(2)["ZZGAM"], float).copy()
+    zz[0] = 0.1
+    arr = dict(sfile.arrays_at(2), A5GAM=np.array([0.05, 0.05]), A6GAM=np.array([0.04, 0.04]), ZZGAM=zz)
+    unc = d3d.efit_array_tables(arr, device, groups=["mse"], er_corrected=False, **ARR)
+    tab = unc.tables["mse"]
+    f = 2500.0 * np.sqrt(0.05)
+    e_r, e_z = f * 0.8, f * 0.2
+    B = field_map(tab.geometry["r"], tab.geometry["z"])
+    coef = np.asarray(tab.geometry["coefficients"], float)
+    assert coef[0, 8] == 0.04                                                   # A6 is the E_Z coefficient c8
+    tab.measured = np.where(tab.valid, mse_from_field(B, coef, e_r, e_z, quantity="tan_polarisation_angle"),
+                            tab.measured)
+    out = d3d.er_correct_mse(unc, er, er_source="synthetic", **kw).tables["mse"]
+    rec = out.meta["er_correction"]
+    assert rec["E_R"][0] == pytest.approx(e_r, rel=1e-6) and rec["E_Z"][0] == pytest.approx(e_z, rel=1e-6)
+    assert rec["correction"] == "kinetic.diagnostics.mse_er_correction (E_R and E_Z)"
+    assert "does not re-evaluate" in rec["evaluated_once"] and rec["ratio"]["n_axis_nodes"] == 1
+    ref = mse_from_field(B, coef, 0.0, 0.0, quantity="tan_polarisation_angle")
+    assert out.measured[0] == pytest.approx(ref[0], rel=1e-9)
+    from OpenFUSIONToolkit.TokaMaker.kinetic.diagnostics import mse_er_correction
+    no_ez = mse_er_correction(tab.measured[:1], coef[:1], B[:1], rec["E_R"][:1], 0.0, quantity="tan_polarisation_angle")
+    assert abs(no_ez[0] - ref[0]) > 1e3 * abs(out.measured[0] - ref[0]) + 1e-6           # E_Z omitted: not recovered
 
 
 # ------------------------------------------------------------------------------------------------ the one call

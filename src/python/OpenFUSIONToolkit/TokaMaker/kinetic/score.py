@@ -259,10 +259,13 @@ def _mse_orientation(group, kinetics, notes, frame):
     e_r = kinetics.get("e_r")
     e_z = kinetics.get("e_z")
     corrected = bool(group.meta.get("er_corrected", False))
-    if corrected and e_r is not None:
+    if corrected and (e_r is not None or e_z is not None):
         raise ValueError("score: the MSE group is already E_r-corrected "
-                         "(meta['er_corrected']=True) and an E_r was supplied; "
-                         "applying it would count E_r twice")
+                         "(meta['er_corrected']=True; the correction removes E_R "
+                         "and E_Z) and an "
+                         + ("E_r" if e_r is not None else "E_z") +
+                         " was supplied; applying it would count the electric "
+                         "field twice")
     if e_r is None:
         notes.append("mse: E_R = 0 in the model"
                      + (" (data declared E_r-corrected)" if corrected else
@@ -270,6 +273,8 @@ def _mse_orientation(group, kinetics, notes, frame):
                         "if E_r is not small"))
     else:
         notes.append("mse: E_R from kinetics['e_r'] applied through c3 and c7")
+    if e_z is not None:
+        notes.append("mse: E_Z from kinetics['e_z'] applied through c8")
     sp, st = group.meta.get("field_orientation", (1.0, 1.0))
     if frame is not None and (frame["sign_ip"], frame["sign_bt"]) != (1.0, 1.0):
         if "field_orientation" in group.meta and (float(sp), float(st)) != (frame["sign_ip"], frame["sign_bt"]):
@@ -305,7 +310,9 @@ def score(equilibrium, measurements, kinetics=None, groups=None, orientation=Non
     reference loop; the model is then relative to it); probe ``probe_model``
     (``'finite_length'`` [default: length-averaged where the geometry carries
     ``length``] or ``'point'``) and ``probe_n_avg`` (default 25, EFIT
-    ``NSMP2``); MSE ``er_corrected`` (bool), ``quantity``
+    ``NSMP2``); MSE ``er_corrected`` (bool; True means both E_R and E_Z
+    were removed from the data, so ``kinetics['e_r']`` and ``['e_z']`` are
+    refused for that group), ``quantity``
     (``'polarisation_angle'`` [rad, default] or ``'tan_polarisation_angle'``)
     and ``field_orientation`` (``(sign_pol, sign_tor)``, a stated convention,
     default ``(1, 1)``).
