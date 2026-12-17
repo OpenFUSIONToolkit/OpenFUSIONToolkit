@@ -5,6 +5,7 @@
 #------------------------------------------------------------------------------
 # TokaMaker tests: ITER free-boundary equilibrium, wall modes, linear stability, and equilibrium I/O
 import os
+import warnings
 import pytest
 import numpy as np
 from tokamaker_testing import (mp_run, validate_dict, validate_eqdsk, validate_ifile, ifile_errors, ITER_eq_dict, test_dir,
@@ -87,17 +88,24 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
             # Normal-displacement plasma inertia, with the flux constraint (default with inertia) and without it:
             # at a realistic ITER density (DT at 1E20 m^-3) the wall-limited spectrum matches the massless one
             # with the same constraint, while an unphysically large density slows the vertical mode
-            gamma_real, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7)
-            gamma_uncon, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7,flux_constraint=False)
-            gamma_massless, _ = mygs.compute_linear_stability(1.E2,5,False,flux_constraint=True)
-            gamma_ib, _ = mygs.compute_linear_stability(1.E2,5,True,flux_constraint=True)
-            gamma_heavy, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=1.E2)
-            gamma_prof, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=np.array([[0.0,1.E2],[0.5,1.E2],[1.0,1.E2]]))
+            with warnings.catch_warnings(record=True) as warn_list:
+                warnings.simplefilter('always')
+                gamma_real, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7)
+                gamma_uncon, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7,flux_constraint=False)
+                gamma_massless, _ = mygs.compute_linear_stability(1.E2,5,False,flux_constraint=True)
+                gamma_ib, _ = mygs.compute_linear_stability(1.E2,5,True,flux_constraint=True)
+                gamma_heavy, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=1.E2)
+                gamma_prof, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=np.array([[0.0,1.E2],[0.5,1.E2],[1.0,1.E2]]))
+                n_warn_vert = len(warn_list)
+                # A search at fast Alfvenic rates finds unphysical modes at the X-point, which raise a warning
+                gamma_xpt, _ = mygs.compute_linear_stability(5.E6,2,False,mass_density=4.2E-5)
+                xpt_warned = (gamma_xpt[0].real > 1.E5) and any('X-point' in str(w.message) for w in warn_list[n_warn_vert:])
             mp_q.put([{'gamma': gamma_real.real, 'gamma_unconstrained': gamma_uncon.real, 'gamma_ib': gamma_ib,
                        'gamma_heavy': gamma_heavy.real[:1],
                        'massless_diff': abs(gamma_massless-gamma_real.real).max()/abs(gamma_massless).max(),
                        'prof_diff': abs(gamma_prof-gamma_heavy).max()/abs(gamma_heavy).max(),
-                       'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy)}])
+                       'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy),
+                       'n_warn_vert': n_warn_vert, 'xpt_warned': xpt_warned}])
             oftpy_dump_cov()
             return
         if test_type.startswith('stab'):
@@ -424,7 +432,7 @@ def test_ITER_stability_inertia(order):
     '''Linearized axisymmetric stability of the ITER equilibrium with plasma inertia from motion normal to the
     flux surfaces and the plasma-averaged flux constraint: a realistic density with and without the constraint,
     the massless system with the constraint (with and without the bounding-flux terms), a large uniform density,
-    and the same density given as a profile'''
+    and the same density given as a profile; an Alfvenic search must warn about the X-point mode'''
     exp_dict = {
         'gamma': [12.352, -1.3082, -3.2102, -5.1198, -5.6185],
         'gamma_unconstrained': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
@@ -435,6 +443,8 @@ def test_ITER_stability_inertia(order):
     assert validate_dict(results,exp_dict)
     assert results[0]['complex']
     assert results[0]['massless_diff'] < 1.E-4
+    assert results[0]['n_warn_vert'] == 0
+    assert results[0]['xpt_warned']
     assert results[0]['prof_diff'] < 1.E-6
 
 

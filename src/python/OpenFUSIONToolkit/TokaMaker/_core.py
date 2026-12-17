@@ -4343,7 +4343,9 @@ class TokaMaker_equilibrium():
         @warning With inertia, an unstable mode localized at the X-point can also appear on Alfvenic time scales. It
         comes from the floor on \f$ |\nabla \psi_0| \f$ (its growth rate depends on `grad_floor`), is not removed
         by the flux constraint, and is not physical: search near the conductor time scales of interest with
-        `omega`, and check the structure of any Alfvenic mode.
+        `omega`, and check the structure of any Alfvenic mode. A warning is issued for each unstable mode with
+        more than 30% of \f$ \int |\delta\psi| / R \, dA \f$ over the plasma region within 10% of the square root
+        of the plasma cross-section of an X-point.
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
@@ -4389,7 +4391,52 @@ class TokaMaker_equilibrium():
             raise Exception(error_string.value)
         if mass_density is None:
             return eig_vals[:,0], eig_vecs
+        # Unstable modes concentrated at an X-point come from the floor on |grad(psi)| in the inertia term. On the
+        # ITER test case these hold 46-59% of the plasma-region |dpsi| near the X-point, and other modes under 15%
+        xpt_frac = self._xpoint_fraction(eig_vecs)
+        if xpt_frac is not None:
+            for i in range(nmodes):
+                if (eig_vals[i,0] > 0.0) and (xpt_frac[0][i] > 0.3):
+                    warn("Unstable mode {0} (growth rate {1:.3E} /s) is concentrated at an X-point ({2:.0f}% of |dpsi| "
+                         "within {3:.2f} m); modes like this come from the floor on |grad(psi)| in the inertia term "
+                         "(see `grad_floor`) and are not physical".format(i,eig_vals[i,0],100.0*xpt_frac[0][i],xpt_frac[1]))
         return eig_vals[:,0] + 1j*eig_vals[:,1], eig_vecs
+
+    def _xpoint_fraction(self,eig_vecs,radius_scale=0.1):
+        r'''! Fraction of each mode near the X-points of the equilibrium
+
+        The fraction of \f$ \int |\delta\psi| / R \, dA \f$ over the plasma region that lies within `radius_scale`
+        times the square root of the plasma cross-section of an X-point.
+
+        @param eig_vecs Flux eigenvectors [nmodes,self._tMaker.np]
+        @param radius_scale Radius around the X-points, relative to the square root of the plasma cross-section
+        @result Fractions [nmodes] and radius [m], or `None` without X-points
+        '''
+        x_points, _ = self.get_xpoints()
+        if x_points is None:
+            return None
+        r = self._tMaker.r
+        lc = self._tMaker.lc
+        plasma_reg = (self._tMaker.reg == 1)
+        rc = r[lc,0]
+        zc = r[lc,1]
+        area = 0.5*numpy.abs((rc[:,1]-rc[:,0])*(zc[:,2]-zc[:,0]) - (rc[:,2]-rc[:,0])*(zc[:,1]-zc[:,0]))
+        rc = rc.mean(axis=1)
+        zc = zc.mean(axis=1)
+        psi_hat = self.get_psi(True)[lc].mean(axis=1)
+        inside = plasma_reg & (psi_hat >= 0.0) & (psi_hat <= 1.0)
+        radius = radius_scale*numpy.sqrt(area[inside].sum())
+        near = numpy.zeros(lc.shape[0],dtype=bool)
+        for x_point in x_points:
+            near |= (numpy.hypot(rc-x_point[0],zc-x_point[1]) < radius)
+        weights = area/rc*plasma_reg
+        fracs = numpy.zeros(eig_vecs.shape[0])
+        for i in range(eig_vecs.shape[0]):
+            mode_abs = weights*numpy.abs(eig_vecs[i,lc]).mean(axis=1)
+            total = mode_abs.sum()
+            if total > 0.0:
+                fracs[i] = mode_abs[near].sum()/total
+        return fracs, radius
 
     def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7, ip_sign=1, keep=None):
         r'''! Save current equilibrium to gEQDSK format
