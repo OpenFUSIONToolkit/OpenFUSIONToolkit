@@ -2638,6 +2638,7 @@ class TokaMaker():
         @param include_bounds Include bounding flux terms for constant normalized profiles?
         @param pm Print solver statistics and raw eigenvalues?
         @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
+                             Plasma inertia (`mass_density`) limits the growth rate without a free parameter
         @param mass_density Plasma mass density for inertia inside the LCFS: `None` (massless, default), a uniform
                             value [kg/m^3], or a piecewise linear profile [:,2] of (\f$ \hat{\psi} \f$, \f$ \rho \f$)
         @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
@@ -4320,14 +4321,30 @@ class TokaMaker_equilibrium():
         Without `mass_density` the plasma is massless and the system is \f$ K x = -\gamma M_{\sigma} x \f$, where
         \f$ K \f$ is the linearized G-S operator and \f$ M_{\sigma} \f$ holds the conductivities.
 
+        In the massless model the growth rate of a mode is set by the conductors alone, so as a mode approaches
+        the ideal-wall limit its growth rate grows without bound, and past that limit the mode no longer appears
+        in the spectrum. Plasma inertia (`mass_density`) keeps such modes in the spectrum with a finite growth rate
+        on Alfvenic time scales. This serves the same purpose as `damping_scale` (a plasma resistivity that limits
+        the growth rate), but does not depend on a choice of resistivity or on `omega`.
+
         With `mass_density`, plasma inertia inside the LCFS is included through the kinetic energy of the motion
         normal to the flux surfaces, \f$ \xi_n = -\delta \psi / |\nabla \psi_0| \f$, and the quadratic problem
         \f$ (K + \gamma M_{\sigma} + \gamma^2 M_{\rho}) x = 0 \f$ is solved, with
-        \f$ M_{\rho} = \mu_0 \int_{P} \rho R \phi_i \phi_j / |\nabla \psi_0|^2 dA \f$. Motion along the flux
-        surfaces carries no mass in this model, so the inertia of rigid displacements is underestimated (by about
-        \f$ 1/(1+\kappa) \f$ for a vertical shift). \f$ |\nabla \psi_0| \f$, which vanishes at the magnetic axis
-        and X-points, is limited below by `grad_floor` times its maximum in the plasma. Stable modes can then
-        oscillate, so the growth rates are returned as complex values and the eigenvectors are their real parts.
+        \f$ M_{\rho} = \mu_0 \int_{P} \rho R \phi_i \phi_j / |\nabla \psi_0|^2 dA \f$. \f$ |\nabla \psi_0| \f$,
+        which vanishes at the magnetic axis and X-points, is limited below by `grad_floor` times its maximum in the
+        plasma. Stable modes can then oscillate, so the growth rates are returned as complex values and the
+        eigenvectors are their real parts.
+
+        Growth rates on conductor time scales are not changed by realistic densities. Growth rates on Alfvenic
+        time scales are approximate and should be read as an upper bound, not a prediction:
+        - Motion along the flux surfaces, including parallel flow, carries no mass, so the inertia is
+          underestimated (for a rigid vertical shift only about \f$ 1/(1+\kappa) \f$ of the mass is included, so
+          the ideal growth rate is about \f$ \sqrt{1+\kappa} \f$ too large).
+        - There is no compressional (pressure) energy, which is stabilizing.
+        - The result depends on `grad_floor` (by a few percent for a vertical mode on the ITER test case).
+
+        Once a mode grows much faster than the conductor time scales it can no longer be controlled, so in
+        practice only the fact that it is on the Alfvenic branch matters, not its exact growth rate.
 
         The flux-function profiles do not hold the ideal-MHD constraints inside the plasma, so \f$ K \f$ also has
         unstable directions that change the flux of every surface in the same sense. Ideal MHD forbids these: in an
@@ -4347,11 +4364,21 @@ class TokaMaker_equilibrium():
         more than 30% of \f$ \int |\delta\psi| / R \, dA \f$ over the plasma region within 10% of the square root
         of the plasma cross-section of an X-point.
 
+        @note With inertia, the spectrum near Alfvenic rates also has many closely spaced stable oscillations, so a
+        search with `omega` there may not converge. Modes that do not converge are returned with a growth rate of
+        -1E99 and a zero eigenvector, and which modes converge can change between calls. Searching near the
+        conductor time scales converges reliably, and can also find a mode that has moved to the Alfvenic branch.
+        The modes returned are those closest to `omega` in the complex plane, though, and without conductor modes
+        nearby the stable Alfvenic oscillations are about as close as the unstable mode: request enough modes
+        (`nmodes`) to reach past them. On the ITER test case without a wall, the unstable vertical mode is found
+        from `omega=1.E2` with 8 modes but not with 4.
+
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
         @param include_bounds Include bounding flux terms for constant normalized profiles?
         @param pm Print solver statistics and raw eigenvalues?
         @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
+                             Plasma inertia (`mass_density`) limits the growth rate without a free parameter
         @param mass_density Plasma mass density for inertia inside the LCFS: `None` (massless, default), a uniform
                             value [kg/m^3], or a piecewise linear profile [:,2] of (\f$ \hat{\psi} \f$, \f$ \rho \f$)
                             with \f$ \hat{\psi} \f$ increasing from 0 (axis) to 1 (LCFS)
