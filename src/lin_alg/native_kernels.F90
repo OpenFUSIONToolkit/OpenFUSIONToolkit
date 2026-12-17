@@ -62,7 +62,7 @@ IMPLICIT NONE
 PRIVATE
 !> Offset used to store column indices in 2 bytes (`lc_small = lc - lc_offset`)
 INTEGER(i4), PUBLIC, PARAMETER :: lc_offset = HUGE(INT(1,2))
-!> Number of rows processed together by multi-vector kernels (`maxpy`, `mdot`), chosen
+!> Number of rows processed together by multi-vector kernels (`maxpy`), chosen
 !! so that one row block of every vector involved stays in cache
 INTEGER(i4), PUBLIC, PARAMETER :: native_vec_chunk = 512
 !---------------------------------------------------------------------------------

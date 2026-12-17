@@ -1970,7 +1970,7 @@ real(8), intent(out) :: mutual !< Mutual inductance \f$ \int J_p \psi dV / I_p \
 real(8), intent(out) :: itor !< Plasma toroidal current
 real(r8), pointer, dimension(:) :: btmp
 real(8) :: psitmp(1),goptmp(3,3),det,pt(3),v,t1,b_tmp,itor_loc,pani(2),bcross_kappa(1),gpsitmp(3)
-real(8) :: mutual_b,itor_b
+REAL(r8) :: mutual_b,itor_b
 real(8), allocatable :: rhs_loc(:),cond_fac(:),rop(:),sums_blk(:,:)
 REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
 REAL(r8), POINTER, DIMENSION(:,:) :: qpts
@@ -5137,7 +5137,7 @@ real(8), intent(out) :: helic !< Total magnetic helicity
 type(oft_lag_brinterp), target :: psi_eval
 type(oft_lag_bginterp), target :: gpsi_eval,gchi_eval
 real(8) :: goptmp(3,3),v,psitmp(1),gchitmp(3),gpsitmp(3),B(3),A(3),pt(3),ener_b,helic_b
-real(8), allocatable :: sums_blk(:,:)
+REAL(r8), ALLOCATABLE :: sums_blk(:,:)
 integer(4) :: i,m,ib,nblk
 logical :: pm_save
 type(gs_factory), pointer :: device

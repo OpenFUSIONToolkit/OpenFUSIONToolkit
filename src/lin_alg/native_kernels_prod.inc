@@ -113,8 +113,7 @@ END FUNCTION k_owned_dot
 !! over chunks of @ref oft_local::oft_red_chunk "oft_red_chunk" entries, so each chunk
 !! of `a` is loaded once for all `m` products. As in @ref k_owned_dot, a partial is
 !! computed for each chunk and the partials are added in chunk order, so the results
-!! do not depend on the number of threads and each `c(k)` equals the corresponding
-!! single dot product bit for bit. See @ref k_owned_dot for the ownership weights.
+!! do not depend on the number of threads. See @ref k_owned_dot for the ownership weights.
 !---------------------------------------------------------------------------------
 SUBROUTINE k_owned_mdot(n,m,a,x,nw,w,c)
 INTEGER(i4), INTENT(in) :: n !< Number of entries
