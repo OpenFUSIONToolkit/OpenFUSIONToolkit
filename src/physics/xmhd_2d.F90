@@ -26,7 +26,7 @@ USE oft_base
 USE oft_io, ONLY: hdf5_read, hdf5_write, oft_file_exist, &
   hdf5_field_exist, oft_bin_file, xdmf_plot_file, hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_quadrature
-USE oft_mesh_type, ONLY: oft_bmesh, cell_is_curved
+USE oft_mesh_type, ONLY: oft_bmesh, cell_is_curved, oft_asm_plan, mesh_asm_plan
 USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct_surf
 !
@@ -659,10 +659,12 @@ type(oft_quad_type), pointer :: quad
 LOGICAL :: incomp, linear
 INTEGER(i4) :: i
 REAL(r8) :: diag_vals(5)
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: diag_blk
 REAL(r8), POINTER, DIMENSION(:) :: n_weights,T_weights,psi_weights,by_weights,psi_vac_weights
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: T_res,n_res,psi_res,by_res,velx_res,vely_res,velz_res
 REAL(r8), POINTER, DIMENSION(:,:) :: vel_weights
 REAL(r8), POINTER, DIMENSION(:) :: n0_weights
+TYPE(oft_asm_plan), POINTER :: plan
 quad=>oft_blagrange%quad
 NULLIFY(n_res, velx_res, vely_res, velz_res, T_res, psi_res, by_res, n0_weights)
 
@@ -688,22 +690,30 @@ CALL b%borrow_local(psi_res,OFT_ACCESS_ACCUMULATE,6)
 CALL b%borrow_local(by_res,OFT_ACCESS_ACCUMULATE,7)
 diag_vals=0.d0
 
+!---Cells are processed in a conflict-free order (see oft_asm_plan) and diagnostics are
+!---summed by plan block, so that the result does not depend on the number of threads
+plan=>mesh_asm_plan(mesh)
+ALLOCATE(diag_blk(5,plan%nblocks))
+diag_blk=0.d0
 BLOCK
-INTEGER(i4) :: m, jr
+INTEGER(i4) :: m, jr, ic, ib, ii
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: cell_dofs
 LOGICAL :: curved
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: basis_vals,T_loc,n_loc,psi_loc,by_loc
 REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: vel_loc,basis_grads,res_loc
 REAL(r8) :: jac_det,jac_mat(3,4),coords(3),int_factor,rmul,rden,n_ke
 TYPE(xmhd_2d_qpt) :: pt
-!$omp parallel private(m,jr,cell_dofs,curved,basis_vals,T_loc,n_loc,psi_loc,by_loc,vel_loc, &
-!$omp basis_grads,res_loc,jac_det,jac_mat,coords,int_factor,rmul,rden,n_ke,pt) reduction(+:diag_vals)
+!$omp parallel private(i,m,jr,ic,ib,ii,cell_dofs,curved,basis_vals,T_loc,n_loc,psi_loc,by_loc,vel_loc, &
+!$omp basis_grads,res_loc,jac_det,jac_mat,coords,int_factor,rmul,rden,n_ke,pt)
 ALLOCATE(basis_vals(oft_blagrange%nce),basis_grads(3,oft_blagrange%nce))
 ALLOCATE(T_loc(oft_blagrange%nce),n_loc(oft_blagrange%nce),psi_loc(oft_blagrange%nce), &
   by_loc(oft_blagrange%nce),vel_loc(3,oft_blagrange%nce))
 ALLOCATE(cell_dofs(oft_blagrange%nce),res_loc(oft_blagrange%nce,7))
-!$omp do ordered
-DO i=1,mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   IF(self%parent_sim%ignore_rmask(mesh%reg(i)))CYCLE ! Skip cells in ignored regions
   curved=cell_is_curved(mesh,i) ! Straight cell test
   call oft_blagrange%ncdofs(i,cell_dofs) ! Get global index of local DOFs
@@ -744,11 +754,11 @@ DO i=1,mesh%nc
     !---In linear runs a holds the perturbation, so the magnetic energy excludes the uniform B_0
     !   (psi_vac is part of the equilibrium and is not added above)
     IF(linear)pt%btmp = pt%btmp - self%parent_sim%B_0
-    diag_vals(1) = diag_vals(1) + DOT_PRODUCT(pt%btmp,pt%btmp)*int_factor*rmul
-    diag_vals(2) = diag_vals(2) + 0.5d0*pt%m_i*n_ke*DOT_PRODUCT(pt%vel,pt%vel)*int_factor*rmul
-    diag_vals(3) = diag_vals(3) + pt%n*int_factor*rmul
-    diag_vals(4) = diag_vals(4) + pt%T*int_factor*rmul
-    diag_vals(5) = diag_vals(5) + int_factor*rmul !total volume
+    diag_blk(1,ib) = diag_blk(1,ib) + DOT_PRODUCT(pt%btmp,pt%btmp)*int_factor*rmul
+    diag_blk(2,ib) = diag_blk(2,ib) + 0.5d0*pt%m_i*n_ke*DOT_PRODUCT(pt%vel,pt%vel)*int_factor*rmul
+    diag_blk(3,ib) = diag_blk(3,ib) + pt%n*int_factor*rmul
+    diag_blk(4,ib) = diag_blk(4,ib) + pt%T*int_factor*rmul
+    diag_blk(5,ib) = diag_blk(5,ib) + int_factor*rmul !total volume
     !---Compute local function contributions
     DO jr=1,oft_blagrange%nce
       !---Diffusion
@@ -767,32 +777,30 @@ DO i=1,mesh%nc
       + basis_vals(jr)*pt%by*int_factor/rden
     END DO
   END DO
-  !---Add local values to full vector
-  !$omp ordered
+  !---Add local values to full vector (no other thread writes these entries)
   DO jr=1,oft_blagrange%nce
-    !$omp atomic
     n_res(cell_dofs(jr)) = n_res(cell_dofs(jr)) + res_loc(jr,1)/self%parent_sim%den_scale
-    !$omp atomic
     velx_res(cell_dofs(jr)) = velx_res(cell_dofs(jr)) + res_loc(jr,2)
-    !$omp atomic
     vely_res(cell_dofs(jr)) = vely_res(cell_dofs(jr)) + res_loc(jr,3)
-    !$omp atomic
     velz_res(cell_dofs(jr)) = velz_res(cell_dofs(jr)) + res_loc(jr,4)
     IF(.NOT.incomp)THEN !---Skip field 5 (pressure)for incompressible
-      !$omp atomic
       T_res(cell_dofs(jr)) = T_res(cell_dofs(jr)) + res_loc(jr,5)
     END IF
-    !$omp atomic
     psi_res(cell_dofs(jr)) = psi_res(cell_dofs(jr)) + res_loc(jr,6)
-    !$omp atomic
     by_res(cell_dofs(jr)) = by_res(cell_dofs(jr)) + res_loc(jr,7)
   END DO
-  !$omp end ordered
+END DO
+END DO
+!$omp end do
 END DO
 !---Cleanup thread-local storage
 DEALLOCATE(basis_vals,basis_grads,n_loc,T_loc,vel_loc,psi_loc,by_loc,cell_dofs,res_loc)
 !$omp end parallel
 END BLOCK
+DO i=1,plan%nblocks
+  diag_vals=diag_vals+diag_blk(:,i)
+END DO
+DEALLOCATE(diag_blk)
 IF(oft_debug_print(2))write(*,'(4X,A)')'Applying BCs'
 CALL fem_dirichlet_vec(oft_blagrange,n_weights,n_res,self%parent_sim%n_bc)
 CALL fem_dirichlet_vec(oft_blagrange,vel_weights(1, :),velx_res,self%parent_sim%velx_bc)
@@ -836,9 +844,11 @@ LOGICAL :: cyl_flag, incomp
 INTEGER(i4) :: i
 REAL(r8) :: m_i=proton_mass
 REAL(r8) :: chi, eta(2), nu, D_diff, gamma, diag_vals(5), B_0(3), g_accel
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: diag_blk
 REAL(r8), POINTER, DIMENSION(:) :: n_weights,T_weights,psi_weights,by_weights,psi_vac_weights
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: T_res,n_res,psi_res,by_res,velx_res,vely_res,velz_res
 REAL(r8), POINTER, DIMENSION(:,:) :: vel_weights
+TYPE(oft_asm_plan), POINTER :: plan
 quad=>oft_blagrange%quad
 NULLIFY(n_res, velx_res, vely_res, velz_res, T_res, psi_res, by_res)
 
@@ -869,27 +879,35 @@ CALL b%borrow_local(T_res,OFT_ACCESS_ACCUMULATE,5)
 CALL b%borrow_local(psi_res,OFT_ACCESS_ACCUMULATE,6)
 CALL b%borrow_local(by_res,OFT_ACCESS_ACCUMULATE,7)
 diag_vals=0.d0
+!---Cells are processed in a conflict-free order (see oft_asm_plan) and diagnostics are
+!---summed by plan block, so that the result does not depend on the number of threads
+plan=>mesh_asm_plan(mesh)
+ALLOCATE(diag_blk(5,plan%nblocks))
+diag_blk=0.d0
 
 BLOCK
 LOGICAL :: curved
-INTEGER(i4) :: k,m,jr
+INTEGER(i4) :: k,m,jr,ic,ib,ii
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: cell_dofs, cell_dofs_T
 REAL(r8) :: n,vel(3),T,psi,by,dT(3),dn(3),dpsi(3),dpsi_0(3),dby(3),dp_h(3),rmul,rden
 REAL(r8) :: dvel(3,3),div_vel,jac_mat(3,4),jac_det,int_factor,btmp(3),tmp1(3),coords(3)
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: basis_vals,basis_vals_T,T_loc,n_loc,psi_loc,by_loc
 REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: vel_loc,basis_grads,basis_grads_T,res_loc
 TYPE(xmhd_2d_qpt) :: pt
-!$omp parallel private(k,m,jr,curved,coords,cell_dofs,cell_dofs_T,basis_vals,basis_grads,basis_vals_T, &
+!$omp parallel private(i,k,m,jr,ic,ib,ii,curved,coords,cell_dofs,cell_dofs_T,basis_vals,basis_grads,basis_vals_T, &
 !$omp basis_grads_T,T_loc,n_loc,psi_loc,by_loc,vel_loc,res_loc,jac_mat,jac_det,int_factor,pt, &
 !$omp T,n,psi,by,vel,dT,dn,dpsi,dpsi_0,dby,dp_h,dvel,div_vel,btmp,tmp1,rmul,rden, &
-!$omp chi, m_i, eta, nu, gamma, D_diff) reduction(+:diag_vals)
+!$omp chi, m_i, eta, nu, gamma, D_diff)
 ALLOCATE(basis_vals(oft_blagrange%nce),basis_grads(3,oft_blagrange%nce))
 ALLOCATE(basis_vals_T(T_fe%nce),basis_grads_T(3,T_fe%nce))
 ALLOCATE(n_loc(oft_blagrange%nce),psi_loc(oft_blagrange%nce),by_loc(oft_blagrange%nce), &
   vel_loc(3,oft_blagrange%nce),T_loc(T_fe%nce))
 ALLOCATE(cell_dofs(oft_blagrange%nce),cell_dofs_T(T_fe%nce),res_loc(oft_blagrange%nce,7))
-!$omp do ordered
-DO i=1,mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   curved=cell_is_curved(mesh,i) ! Straight cell test
   IF(self%parent_sim%ignore_rmask(mesh%reg(i)))CYCLE ! Skip cells in ignored regions
   call oft_blagrange%ncdofs(i,cell_dofs) ! Get global index of local DOFs
@@ -941,11 +959,11 @@ DO i=1,mesh%nc
     DO jr=1,oft_blagrange%nce
       dpsi_0 = dpsi_0 + psi_weights(cell_dofs(jr))*basis_grads(:,jr)
     END DO
-    diag_vals(1) = diag_vals(1) + DOT_PRODUCT(btmp,btmp)*int_factor*rmul
-    diag_vals(2) = diag_vals(2) + 0.5d0*m_i*n*DOT_PRODUCT(vel,vel)*int_factor*rmul
-    diag_vals(3) = diag_vals(3) + n*int_factor*rmul
-    diag_vals(4) = diag_vals(4) + T*int_factor*rmul
-    diag_vals(5) = diag_vals(5) + int_factor*rmul !total volume
+    diag_blk(1,ib) = diag_blk(1,ib) + DOT_PRODUCT(btmp,btmp)*int_factor*rmul
+    diag_blk(2,ib) = diag_blk(2,ib) + 0.5d0*m_i*n*DOT_PRODUCT(vel,vel)*int_factor*rmul
+    diag_blk(3,ib) = diag_blk(3,ib) + n*int_factor*rmul
+    diag_blk(4,ib) = diag_blk(4,ib) + T*int_factor*rmul
+    diag_blk(5,ib) = diag_blk(5,ib) + int_factor*rmul !total volume
     !---Compute local function contributions
     IF (incomp) THEN
       ! The divergence constraint is algebraic, so it is only applied at the new time level
@@ -1094,35 +1112,31 @@ DO i=1,mesh%nc
       END IF
     END DO
   END DO
-  !---Add local values to full vector
-  !$omp ordered
+  !---Add local values to full vector (no other thread writes these entries)
   DO jr=1,T_fe%nce
-    !$omp atomic
     T_res(cell_dofs_T(jr)) = T_res(cell_dofs_T(jr)) + res_loc(jr,5)
   END DO
-  !$omp end ordered
-  !$omp ordered
   DO jr=1,oft_blagrange%nce
-    !$omp atomic
     n_res(cell_dofs(jr)) = n_res(cell_dofs(jr)) + res_loc(jr,1)/self%parent_sim%den_scale
-    !$omp atomic
     velx_res(cell_dofs(jr)) = velx_res(cell_dofs(jr)) + res_loc(jr,2)
-    !$omp atomic
     vely_res(cell_dofs(jr)) = vely_res(cell_dofs(jr)) + res_loc(jr,3)
-    !$omp atomic
     velz_res(cell_dofs(jr)) = velz_res(cell_dofs(jr)) + res_loc(jr,4)
-    !$omp atomic
     psi_res(cell_dofs(jr)) = psi_res(cell_dofs(jr)) + res_loc(jr,6)
-    !$omp atomic
     by_res(cell_dofs(jr)) = by_res(cell_dofs(jr)) + res_loc(jr,7)
   END DO
-  !$omp end ordered
+END DO
+END DO
+!$omp end do
 END DO
 !---Cleanup thread-local storage
 DEALLOCATE(basis_vals,basis_grads,basis_vals_T,basis_grads_T,n_loc,T_loc,vel_loc,psi_loc,by_loc, &
   cell_dofs,cell_dofs_T,res_loc)
 !$omp end parallel
 END BLOCK
+DO i=1,plan%nblocks
+  diag_vals=diag_vals+diag_blk(:,i)
+END DO
+DEALLOCATE(diag_blk)
 IF(oft_debug_print(2))write(*,'(4X,A)')'Applying BCs'
 CALL fem_dirichlet_vec(T_fe,T_weights,T_res,self%parent_sim%T_bc)
 CALL fem_dirichlet_vec(oft_blagrange,vel_weights(1, :),velx_res,self%parent_sim%velx_bc)
@@ -1186,20 +1200,18 @@ INTEGER(i4) :: i
 REAL(r8) :: dt_fac
 REAL(r8), POINTER, DIMENSION(:) :: n_weights,T_weights,psi_weights,by_weights,psi_vac_weights
 REAL(r8), POINTER, DIMENSION(:,:) :: vel_weights
-INTEGER(KIND=omp_lock_kind), ALLOCATABLE, DIMENSION(:) :: tlocks
 TYPE(oft_quad_type), POINTER :: quad
+TYPE(oft_asm_plan), POINTER :: plan
 quad=>oft_blagrange%quad
 CALL self%jacobian%zero
 CALL get_field_weights(self,a,n_weights,vel_weights,T_weights,psi_weights,by_weights,psi_vac_weights)
 dt_fac=self%jac_dt
-!---Setup thread locks
-ALLOCATE(tlocks(self%fe_rep%nfields))
-DO i=1,self%fe_rep%nfields
-  CALL omp_init_lock(tlocks(i))
-END DO
+!---Cells are processed in a conflict-free order (see oft_asm_plan), so that the result
+!---does not depend on the number of threads and no locks are needed
+plan=>mesh_asm_plan(mesh)
 BLOCK
 LOGICAL :: curved
-INTEGER(i4) :: jr,m
+INTEGER(i4) :: jr,m,ic,ib,ii
 INTEGER(i4), POINTER, DIMENSION(:) :: cell_dofs,cell_dofs_T
 REAL(r8) :: jac_mat(3,4),jac_det,coords(3)
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: basis_vals,basis_vals_T,n_loc,T_loc,psi_loc,by_loc
@@ -1207,7 +1219,7 @@ REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: basis_grads,basis_grads_T,vel_loc
 TYPE(xmhd_2d_qpt) :: pt
 TYPE(oft_1d_int), ALLOCATABLE, DIMENSION(:) :: iloc
 TYPE(oft_local_mat), ALLOCATABLE, DIMENSION(:,:) :: jac_loc
-!$omp parallel private(jr,m,curved,cell_dofs,cell_dofs_T,jac_mat,jac_det,coords,basis_vals,basis_grads, &
+!$omp parallel private(i,jr,m,ic,ib,ii,curved,cell_dofs,cell_dofs_T,jac_mat,jac_det,coords,basis_vals,basis_grads, &
 !$omp basis_vals_T,basis_grads_T,n_loc,vel_loc,T_loc,psi_loc,by_loc,pt,iloc,jac_loc)
 ALLOCATE(basis_vals(oft_blagrange%nce),basis_grads(3,oft_blagrange%nce))
 ALLOCATE(basis_vals_T(T_fe%nce),basis_grads_T(3,T_fe%nce))
@@ -1220,8 +1232,11 @@ DO jr=1,self%fe_rep%nfields
 END DO
 iloc(5)%v=>cell_dofs_T
 CALL self%fe_rep%mat_setup_local(jac_loc)
-!$omp do ordered
-DO i=1,mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   IF(self%ignore_rmask(mesh%reg(i)))CYCLE ! Skip cells in ignored regions
   curved=cell_is_curved(mesh,i) ! Straight cell test
   CALL oft_blagrange%ncdofs(i,cell_dofs) ! Get global index of local DOFs
@@ -1265,10 +1280,11 @@ DO i=1,mesh%nc
     END IF
   END DO
   CALL jac_finish_local(self,jac_loc,cell_dofs,cell_dofs_T)
-  !---Add local contributions to matrix
-  !$omp ordered
-  CALL self%fe_rep%mat_add_local(self%jacobian,jac_loc,iloc,tlocks)
-  !$omp end ordered
+  !---Add local contributions to matrix (no other thread writes these rows)
+  CALL self%fe_rep%mat_add_local(self%jacobian,jac_loc,iloc)
+END DO
+END DO
+!$omp end do
 END DO
 !---Cleanup thread-local storage
 CALL self%fe_rep%mat_destroy_local(jac_loc)
@@ -1276,11 +1292,6 @@ DEALLOCATE(basis_vals,basis_grads,basis_vals_T,basis_grads_T,n_loc,vel_loc,T_loc
   cell_dofs,cell_dofs_T,jac_loc,iloc)
 !$omp end parallel
 END BLOCK
-!---Destroy thread locks
-DO i=1,self%fe_rep%nfields
-  CALL omp_destroy_lock(tlocks(i))
-END DO
-DEALLOCATE(tlocks)
 CALL jac_finalize(self,T_fe)
 DEALLOCATE(n_weights,vel_weights,T_weights,psi_weights,by_weights,psi_vac_weights)
 END SUBROUTINE build_approx_jacobian

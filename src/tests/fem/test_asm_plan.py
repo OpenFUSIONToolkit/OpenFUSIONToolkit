@@ -1,0 +1,58 @@
+import os
+import sys
+import pytest
+test_dir = os.path.abspath(os.path.dirname(__file__))
+sys.path.append(os.path.abspath(os.path.join(test_dir, '..')))
+from oft_testing import run_OFT
+
+# Basic template for input file
+oft_in_template = """
+&runtime_options
+ ppn=1
+ omp_nthreads={3}
+ debug=0
+ test_run=T
+/
+
+&mesh_options
+ meshname='cube'
+ cad_type=92
+ nlevels={1}
+ nbase={1}
+ grid_order=1
+/
+
+&cube_options
+ mesh_type={0}
+ ni=4,4,4
+/
+
+&test_asm_plan_options
+ order={2}
+/
+"""
+
+def run_plan(mesh_type, nlevels, order, nthreads):
+    '''Run test case and return (valid flags, plan sizes, operator hashes)'''
+    os.chdir(test_dir)
+    with open('oft.in', 'w+') as fid:
+        fid.write(oft_in_template.format(mesh_type, nlevels, order, nthreads))
+    assert run_OFT("./test_asm_plan", 1, 120)
+    with open('asm_plan.results', 'r') as fid:
+        valid = fid.readline().split()
+        sizes = [int(val) for val in fid.readline().split()]
+        hashes = [fid.readline().strip() for _ in range(5)]
+    return valid, sizes, hashes
+
+@pytest.mark.parametrize("mesh_type", (1, 2))
+@pytest.mark.parametrize("order", (1, 3))
+def test_asm_plan(mesh_type, order):
+    '''Plans are valid and assembled operators are bitwise identical for any number of threads'''
+    results = [run_plan(mesh_type, 2, order, nthreads) for nthreads in (1, 2, 4, 4)]
+    for valid, sizes, _ in results:
+        assert valid == ['T', 'T']
+        assert sizes[0] > 1
+        assert sizes[1] > sizes[0]
+    for result in results[1:]:
+        assert result[1] == results[0][1]
+        assert result[2] == results[0][2]

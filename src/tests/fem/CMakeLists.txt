@@ -11,6 +11,10 @@ if( OFT_BUILD_TESTS )
   oft_add_test( test_lag_2d.F90 )
   configure_file( test_lag_2d.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 
+  # Threaded assembly plan tests
+  oft_add_test( test_asm_plan.F90 )
+  configure_file( test_asm_plan.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+
   # Conforming FE sequence tests
   oft_add_test( test_h1.F90 )
   configure_file( test_h1.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )

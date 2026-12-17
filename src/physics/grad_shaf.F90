@@ -21,7 +21,7 @@ USE oft_io, ONLY: hdf5_field_exist, hdf5_read, hdf5_write, &
 USE oft_quadrature, ONLY: oft_quad_type
 USE oft_gauss_quadrature, ONLY: set_quad_1d
 USE oft_tet_quadrature, ONLY: set_quad_2d
-USE oft_mesh_type, ONLY: oft_bmesh, bmesh_findcell, cell_is_curved
+USE oft_mesh_type, ONLY: oft_bmesh, bmesh_findcell, cell_is_curved, oft_asm_plan, mesh_asm_plan
 USE oft_mesh_local_util, ONLY: mesh_local_findedge
 USE oft_stitching, ONLY: oft_seam, seam_list, destory_seam
 !---
@@ -6305,7 +6305,7 @@ class(gs_factory), intent(inout) :: self !< G-S object
 character(LEN=*), intent(in) :: bc !< Boundary condition
 real(8), optional, intent(in) :: dt !< Timestep size for time-dependent version
 real(8), optional, intent(in) :: scale !< Global scale factor
-integer(i4) :: i,m,jr,jc,bc_flag
+integer(i4) :: i,m,jr,jc,bc_flag,ic,ib,ii
 integer(i4), allocatable :: j(:),j2(:)
 real(r8) :: vol,det,goptmp(3,4),elapsed_time,pt(3),dt_in,main_scale
 real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),eta_reg(:)
@@ -6314,6 +6314,8 @@ integer(i4) :: nnonaxi
 integer(i4), allocatable :: dense_flag(:)
 real(r8), pointer, dimension(:) :: nonaxi_tmp
 real(r8), pointer, dimension(:,:) :: nonaxi_vals
+real(r8), allocatable, dimension(:,:) :: nonaxi_area
+TYPE(oft_asm_plan), POINTER :: plan
 type(oft_1d_int), pointer, dimension(:) :: bc_nodes
 CLASS(oft_vector), POINTER :: oft_lag_vec
 TYPE(oft_graph_ptr), pointer, dimension(:,:) :: graphs
@@ -6426,17 +6428,25 @@ END IF
 !------------------------------------------------------------------------------
 ! Operator integration
 !------------------------------------------------------------------------------
+!---Cells are processed in a conflict-free order (see oft_asm_plan), so that the result
+!---does not depend on the number of threads
+plan=>mesh_asm_plan(smesh)
 IF(nnonaxi>0)THEN
   ALLOCATE(nonaxi_vals(self%region_info%block_max+1,self%region_info%nnonaxi))
   nonaxi_vals=0.d0
+  ALLOCATE(nonaxi_area(self%region_info%nnonaxi,plan%nblocks)) ! Region areas by plan block
+  nonaxi_area=0.d0
 END IF
-!$omp parallel private(j,rop,gop,det,lop,curved,goptmp,m,vol,jc,jr,pt,nonaxi_tmp)
+!$omp parallel private(i,j,rop,gop,det,lop,curved,goptmp,m,vol,jc,jr,pt,nonaxi_tmp,ic,ib,ii)
 allocate(j(self%fe_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(self%fe_rep%nce),gop(3,self%fe_rep%nce)) ! Reconstructed gradient operator
 allocate(lop(self%fe_rep%nce,self%fe_rep%nce)) ! Local laplacian matrix
 IF(nnonaxi>0)allocate(nonaxi_tmp(self%fe_rep%nce))
-!$omp do schedule(dynamic,1) ordered
-do i=1,self%fe_rep%mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   !---Skip cell if in 'ignore' region
   IF(self%ignore_rmask(self%fe_rep%mesh%reg(i))) CYCLE
   !---Get local reconstructed operators
@@ -6467,9 +6477,8 @@ do i=1,self%fe_rep%mesh%nc
       end do
     END IF
     IF(nnonaxi>0.AND.self%region_info%reg_map(smesh%reg(i))>0)THEN
-      !$omp atomic
-      nonaxi_vals(self%region_info%block_max+1,self%region_info%reg_map(smesh%reg(i))) = &
-        nonaxi_vals(self%region_info%block_max+1,self%region_info%reg_map(smesh%reg(i))) + det
+      nonaxi_area(self%region_info%reg_map(smesh%reg(i)),ib) = &
+        nonaxi_area(self%region_info%reg_map(smesh%reg(i)),ib) + det
     END IF
   end do
   !---Get local to global DOF mapping
@@ -6485,23 +6494,32 @@ do i=1,self%fe_rep%mesh%nc
         IF(self%fe_rep%be(j(jr)))lop(jr,:)=0.d0
       END DO
   END SELECT
-  !---Add local values to global matrix
+  !---Add local values to global matrix (no other thread writes these rows)
   lop=lop*main_scale
-  !$omp ordered
-  call mat%atomic_add_values(j,j,lop,self%fe_rep%nce,self%fe_rep%nce)
+  CALL mat%add_values(j,j,lop,self%fe_rep%nce,self%fe_rep%nce)
   IF(nnonaxi>0.AND.self%region_info%reg_map(smesh%reg(i))>0)THEN
     DO jr=1,self%fe_rep%nce
-      !$omp atomic
       nonaxi_vals(self%region_info%node_mark(smesh%reg(i),j(jr)),self%region_info%reg_map(smesh%reg(i))) = &
         nonaxi_vals(self%region_info%node_mark(smesh%reg(i),j(jr)),self%region_info%reg_map(smesh%reg(i))) &
         + nonaxi_tmp(jr)
     END DO
   END IF
-  !$omp end ordered
-end do
+END DO
+END DO
+!$omp end do
+END DO
 IF(nnonaxi>0)THEN
-  !$omp do schedule(dynamic,1) ordered
-  do i=1,self%fe_rep%mesh%nc
+  !---Sum region areas in block order
+  !$omp single
+  DO ib=1,plan%nblocks
+    nonaxi_vals(self%region_info%block_max+1,:)=nonaxi_vals(self%region_info%block_max+1,:)+nonaxi_area(:,ib)
+  END DO
+  !$omp end single
+  DO ic=1,plan%ncolors
+  !$omp do schedule(dynamic,1)
+  DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+  DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+    i=plan%lcell(ii)
     IF(self%region_info%reg_map(smesh%reg(i))==0)CYCLE
     !---Get local to global DOF mapping
     call self%fe_rep%ncdofs(i,j)
@@ -6519,17 +6537,19 @@ IF(nnonaxi>0)THEN
     m=self%region_info%reg_map(smesh%reg(i))
     lop(:,1)=-lop(:,1)/nonaxi_vals(self%region_info%block_max+1,m)
     lop(:,1)=lop(:,1)*main_scale
-    !$omp ordered
     do jc=1,self%fe_rep%nce
-      call mat%atomic_add_values(j(jc:jc),self%region_info%noaxi_nodes(m)%v, &
+      CALL mat%add_values(j(jc:jc),self%region_info%noaxi_nodes(m)%v, &
         lop(jc,1)*nonaxi_vals(:,m),1,self%region_info%noaxi_nodes(m)%n)
     end do
-    !$omp end ordered
-  end do
+  END DO
+  END DO
+  !$omp end do
+  END DO
 END IF
 deallocate(j,rop,gop,lop)
 IF(nnonaxi>0)deallocate(nonaxi_tmp)
 !$omp end parallel
+IF(nnonaxi>0)DEALLOCATE(nonaxi_area)
 ALLOCATE(lop(1,1),j(1))
 IF(nnonaxi>0)THEN
   IF(.NOT.ASSOCIATED(self%region_info%nonaxi_vals))ALLOCATE(self%region_info%nonaxi_vals(self%fe_rep%ne,smesh%nreg))
