@@ -30,6 +30,9 @@ def run_sph_case(mesh_resolution,fe_order,mp_q):
     myOFT = OFT_env(nthreads=-1)
     mygs = TokaMaker(myOFT)
     mygs.settings.free_boundary = False
+    # Enforce axis regularity for order >= 3, order 2 keeps the default (off)
+    if fe_order >= 3:
+        mygs.settings.axis_regularity = True
     mygs.setup_model(mesh_pts, mesh_lc, order=fe_order)
     # Force-free with FF' linear in psi, so the equilibrium is an eigenmode of Delta*
     mygs.p_scale=0.0
@@ -71,7 +74,7 @@ def test_spheromak_h1(order):
 
     Reference: C. Hansen et al., Comput. Phys. Commun. 298, 109111 (2024), Sec. 4.1.1.
     '''
-    errs = [2.039674417912789e-05, 5.103597862537552e-07, 8.088772274705608e-09]
+    errs = [2.039674417912789e-05, 5.32099481241787e-07, 8.182981545622264e-09]
     results = mp_run(run_sph_case,(0.05,order))
     assert validate_sph(results,errs[order-2])
 
@@ -79,7 +82,7 @@ def test_spheromak_h1(order):
 @pytest.mark.parametrize("order", (2,3,4))
 def test_spheromak_h2(order):
     '''Spheromak eigenmode with the mesh size halved, checking convergence with resolution and element order'''
-    errs = [2.5203856661960034e-06, 3.279268054674832e-08, 2.5185712724779513e-10]
+    errs = [2.5203856661960034e-06, 3.4358808093333226e-08, 2.54615902174623e-10]
     results = mp_run(run_sph_case,(0.05/2.0,order))
     assert validate_sph(results,errs[order-2])
 
@@ -88,6 +91,6 @@ def test_spheromak_h2(order):
 @pytest.mark.parametrize("order", (2,3,4))
 def test_spheromak_h3(order):
     '''Spheromak eigenmode with the mesh size quartered, checking convergence with resolution and element order'''
-    errs = [3.257155111957006e-07, 2.090369020180253e-09, 8.601148342547016e-12]
+    errs = [3.257155111957006e-07, 2.1403647889575244e-09, 8.489003679191966e-12]
     results = mp_run(run_sph_case,(0.05/4.0,order))
     assert validate_sph(results,errs[order-2])

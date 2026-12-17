@@ -336,6 +336,7 @@ DO j=1,4
     ! CALL vector_extrapolate(extrapt,extrap_fields,nextrap,time_val+self%dt,psi_sol)
     !---Apply BCs
     CALL self%mfop%gs_device%zerob_bc%apply(self%rhs)
+    CALL self%mfop%gs_device%axis_fold_vec(self%rhs)
     IF(self%mfop%gs_device%ncoils>0)THEN
         ! Set Icoil BCs and add voltage to RHS
         CALL self%rhs%get_local(currs_tmp,2)
@@ -364,6 +365,7 @@ DO j=1,4
         CALL self%vac_pre%update(.TRUE.)
         CALL apply_rhs(self%mfop,self%psi_sol,self%rhs)
         CALL self%mfop%gs_device%zerob_bc%apply(self%rhs) ! TODO: Is this needed?
+        CALL self%mfop%gs_device%axis_fold_vec(self%rhs)
         CYCLE
     ELSE
         EXIT
@@ -779,6 +781,9 @@ DO i=1,lag_rep%nbe
     rhs_vals(lag_rep%lbe(i))=0.d0
     alam_vals(lag_rep%lbe(i))=0.d0
 END DO
+!---Condense Galerkin sources onto axis masters (slave rows of the vacuum operator hold the constraints)
+CALL self%gs_device%axis_fold_arr(rhs_vals)
+CALL self%gs_device%axis_fold_arr(alam_vals)
 IF(self%ip_target>0.d0.AND.diag(1)>1.d-8)THEN
     IF(self%ip_ratio_target>-1.d98)THEN
         f_source = self%ip_target/diag(1)/(1.d0+1.d0/self%ip_ratio_target)
@@ -1131,6 +1136,10 @@ do i=1,mesh%nc
             END DO
         END DO
     END IF
+    !---Condense axis slave DoFs (Galerkin elimination), before boundary conditions
+    CALL self%gs_device%axis_cell_mat(j,lop)
+    CALL self%gs_device%axis_cell_rowvec(j,lim_loc)
+    CALL self%gs_device%axis_cell_rowvec(j,ax_loc)
     !---Apply bc to local matrix
     DO jr=1,lag_rep%nce
         IF(lag_rep%be(j(jr)))THEN
@@ -1156,6 +1165,12 @@ deallocate(j,rop,gop,lop,lim_loc,ax_loc,cut_pts,cut_wts)
 !$omp end parallel
 DEALLOCATE(pol_vals,lim_weights,ax_weights)
 CALL set_bcmat(self%gs_device,mat%mat)
+!---Replace axis slave rows with regularity constraints
+IF(self%gs_device%axis_ncons>0)THEN
+    CALL self%gs_device%axis_constrain_mat(mat%mat)
+    mat%lim_vals(self%gs_device%axis_cons_dof,:)=0.d0
+    mat%ax_vals(self%gs_device%axis_cons_dof,:)=0.d0
+END IF
 ! !---Set diagonal entries for dirichlet rows
 ! ALLOCATE(lop(1,1),j(1))
 ! lop(1,1)=1.d0
@@ -1477,6 +1492,11 @@ do i=1,lag_rep%mesh%nc
             END DO
         END IF
     END IF
+    !---Condense axis slave DoFs (Galerkin elimination), before boundary conditions
+    CALL self%gs_device%axis_cell_mat(j,lhs_vals)
+    CALL self%gs_device%axis_cell_mat(j,rhs_vals)
+    CALL self%gs_device%axis_cell_rowvec(j,lim_loc)
+    CALL self%gs_device%axis_cell_rowvec(j,ax_loc)
     !---Apply bc to local matrix
     DO jr=1,lag_rep%nce
         IF(lag_rep%be(j(jr)))THEN
@@ -1527,6 +1547,7 @@ IF(nnonaxi>0)THEN
             end do
         end do
         lim_loc=-lim_loc/nonaxi_vals(self%gs_device%region_info%block_max+1,self%gs_device%region_info%reg_map(smesh%reg(i)))
+        CALL self%gs_device%axis_cell_rowvec(j,lim_loc)
         !---Add local values to global matrix
         m=self%gs_device%region_info%reg_map(smesh%reg(i))
         !!$omp ordered
@@ -1567,6 +1588,11 @@ END IF
 DEALLOCATE(bnd_nodes,lim_weights,ax_weights)
 DEALLOCATE(lim_vals,ax_vals)
 CALL set_bcmat(self%gs_device,lhs_mat)
+!---Replace axis slave rows with regularity constraints (LHS) and zero them (RHS)
+IF(self%gs_device%axis_ncons>0)THEN
+    CALL self%gs_device%axis_constrain_mat(lhs_mat)
+    CALL rhs_mat%zero_rows(self%gs_device%axis_ncons,self%gs_device%axis_cons_dof)
+END IF
 !---Assemble matrix
 CALL lag_rep%vec_create(oft_lag_vec)
 CALL rhs_mat%assemble(oft_lag_vec)

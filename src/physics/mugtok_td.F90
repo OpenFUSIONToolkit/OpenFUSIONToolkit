@@ -136,6 +136,14 @@ ALLOCATE(self%tkmr)
 !  masking the MHD regions below
 IF(.NOT.ASSOCIATED(equil%device%dels_full)) &
     CALL build_dels(equil%device%dels_full, equil%device, "none")
+!--Axis regularity constraints are fixed at TokaMaker setup, so MHD regions cannot touch R=0 when they are active
+IF(equil%device%axis_ncons>0)THEN
+    DO i=1,mesh%nc
+        IF((equil%device%axis_cell(i)>0).AND.mhd_flag(mesh%reg(i))) &
+            CALL oft_abort("MHD regions touching the geometric axis (R=0) are not supported with axis_regularity enabled", &
+                           "setup_mugtok_td", __FILE__)
+    END DO
+END IF
 equil%device%ignore_rmask = mhd_flag !ignore regions where MHD will be used
 
 self%tkmr%dt=dt
@@ -651,6 +659,7 @@ END IF
 !Compute TokaMaker RHS
 CALL apply_rhs(self%parent_sim%tkmr, tmp_in, tmp_out)
 CALL self%parent_sim%tkmr%gs_device%zerob_bc%apply(tmp_out) !Apply BCs
+CALL self%parent_sim%tkmr%gs_device%axis_fold_vec(tmp_out) !Condense Galerkin RHS onto axis masters
 
 !------------------------------------------------------
 ! Combine

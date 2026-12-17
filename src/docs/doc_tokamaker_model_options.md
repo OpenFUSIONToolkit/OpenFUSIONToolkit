@@ -13,7 +13,8 @@ mygs.setup_model(mesh_pts, mesh_lc, mesh_reg, cond_dict=cond_dict, coil_dict=coi
 
 Several of these options are used only to build the model during setup, so they **must be set before `setup_model()`**:
 `free_boundary` (the boundary condition of the operators), `lim_zmax`, `limiter_file`, `dipole_mode` and `mirror_mode`
-(the mesh and inner limiters, and the points read from `limiter_file`). Changing them later would not rebuild the model, so
+(the mesh and inner limiters, and the points read from `limiter_file`), and `axis_regularity` (constraints in the
+operators). Changing them later would not rebuild the model, so
 once it is set up \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.update_settings "update_settings()" raises an exception naming any of them
 that differ from the values used during setup, and applies none of the settings passed in that call. Restore the original
 values to continue with the current model, or call \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.reset "reset()"
@@ -78,3 +79,31 @@ symmetry axis (\f$ R = 0 \f$):
    \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_mirror_slosh "set_mirror_slosh()".
 
 See \ref doc_tMaker_wham_ex2 for an example.
+
+\section doc_tokamaker_model_options_axis Geometric axis regularity
+When the mesh reaches the geometric axis (\f$ R = 0 \f$), a smooth axisymmetric field requires
+\f$ \psi \sim R^2 \f$ there, so that \f$ \psi \f$ and \f$ \nabla \psi \f$ vanish on the axis. By default this is not
+enforced: \f$ \psi = 0 \f$ is imposed on the axis and integrals use quadrature points with \f$ R > 0 \f$.
+`axis_regularity = True` (default: `False`, setup-only) enforces it with exact linear constraints on the degrees of freedom
+of the cells touching the axis (\f$ \nabla \psi = 0 \f$ at the axis nodes, and \f$ \partial \psi / \partial R = 0 \f$
+along the axis edges for order \f$ \geq 3 \f$), with no additional length scale.
+
+When enabled:
+ - \f$ \vec{B} \f$ evaluated exactly at \f$ R = 0 \f$ (field evaluation and saved fields) uses its regular limit,
+   \f$ B_R = -\partial^2 \psi / \partial R \partial Z \f$ and \f$ B_Z = \partial^2 \psi / \partial R^2 \f$. Without the
+   constraint, \f$ \vec{B} \f$ is not well defined exactly on the axis and should not be evaluated there.
+ - The toroidal current density from \f$ \Delta^* \psi \f$ (for example
+   \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.get_conductor_currents "get_conductor_currents()" and
+   \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.plot_eddy "plot_eddy()") includes the boundary term on the axis. Without
+   the constraint this term is singular, which shows up as a spike in the current density at \f$ R = 0 \f$ in plasma or
+   conductor regions that touch the axis (for example the vacuum vessel in \ref doc_tMaker_dipole_ex2).
+
+The constraint is **not** a general improvement in accuracy near the axis. For smooth solutions with order \f$ \geq 3 \f$
+elements the unconstrained solution is already close to regular, and near-axis errors in \f$ \psi \f$ and \f$ \vec{B} \f$
+are similar with and without it (the constrained solution can be slightly less accurate at the axis nodes, as the
+constraint reduces the polynomial order available in the axis cells by one). With order 2 elements the constraint
+reduces cells with an edge on the axis to \f$ \psi = c R^2 \f$ (no variation in \f$ Z \f$), which degrades \f$ B_R \f$
+over the first few cells. Use it when on-axis fields or current densities are needed, with order \f$ \geq 3 \f$ elements.
+A warning is printed when the plasma region touches the axis with order 2 elements, or with `axis_regularity` disabled.
+The constraint is not applied for order 1 elements, and MHD regions coupled to TokaMaker that touch the axis are not
+supported with it enabled.

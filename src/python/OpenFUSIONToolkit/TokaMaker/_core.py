@@ -226,6 +226,10 @@ class tokamaker_settings:
         self.dipole_mode = False
         ## Use mirror mode, which requires limiter points (see \ref doc_tokamaker_model_options_mirror)
         self.mirror_mode = False
+        ## Enforce regularity of \f$\psi\f$ at the geometric axis \f$R=0\f$ (\f$\psi \sim R^2\f$) with exact constraints in
+        ## cells touching the axis; needed for fields exactly at \f$R=0\f$ and for current densities in regions touching the
+        ## axis, use with order >= 3 (setup-only; see \ref doc_tokamaker_model_options_axis)
+        self.axis_regularity = False
         ## Maximum NL iteration count for G-S solver
         self.maxits = 40
         ## Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$;
@@ -282,6 +286,7 @@ class tokamaker_settings:
         c_struct_instance.limited_only = self.limited_only
         c_struct_instance.dipole_mode = self.dipole_mode
         c_struct_instance.mirror_mode = self.mirror_mode
+        c_struct_instance.axis_regularity = self.axis_regularity
         c_struct_instance.maxits = self.maxits
         c_struct_instance.mode = self.mode
         c_struct_instance.trace_type = self.trace_type
@@ -1849,7 +1854,8 @@ class TokaMaker():
     def update_settings(self):
         '''! Update settings after changes to values in python
 
-        @note Setup-only settings (`free_boundary`, `lim_zmax`, `limiter_file`, `dipole_mode` and `mirror_mode`)
+        @note Setup-only settings (`free_boundary`, `lim_zmax`, `limiter_file`, `dipole_mode`, `mirror_mode` and
+        `axis_regularity`)
         cannot be changed after \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.setup_model "setup_model()". If any
         of them differs from its value at setup an exception is raised and no settings are updated (see
         \ref doc_tokamaker_model_options).

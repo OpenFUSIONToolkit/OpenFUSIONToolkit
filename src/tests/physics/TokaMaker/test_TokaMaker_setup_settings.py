@@ -24,6 +24,7 @@ SETUP_ONLY = {
     'limiter_file': LIM_FILE,
     'dipole_mode': True,
     'mirror_mode': True,
+    'axis_regularity': True,
 }
 
 
