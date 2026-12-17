@@ -1052,7 +1052,8 @@ END SUBROUTINE tokamaker_recon_err
 !---------------------------------------------------------------------------------
 !> Compute eigenvalues/eigenvectors of linearized plasma-conductor system
 !---------------------------------------------------------------------------------
-SUBROUTINE tokamaker_eig_td(tMaker_equil_ptr,omega,neigs,eigs,eig_vecs,include_bounds,eta_plasma,pm,error_str) BIND(C,NAME="tokamaker_eig_td")
+SUBROUTINE tokamaker_eig_td(tMaker_equil_ptr,omega,neigs,eigs,eig_vecs,include_bounds,eta_plasma,nrho,rho_prof, &
+  grad_floor,pm,error_str) BIND(C,NAME="tokamaker_eig_td")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
 REAL(c_double), VALUE, INTENT(in) :: omega !< Shift parameter for eigenvalue solve
 INTEGER(c_int), VALUE, INTENT(in) :: neigs !< Number of eigenvalues to compute
@@ -1060,9 +1061,12 @@ TYPE(c_ptr), VALUE, INTENT(in) :: eigs !< Eigenvalues array
 TYPE(c_ptr), VALUE, INTENT(in) :: eig_vecs !< Eigenvectors array
 LOGICAL(c_bool), VALUE, INTENT(in) :: include_bounds !< Include boundary conditions
 REAL(c_double), VALUE, INTENT(in) :: eta_plasma !< Plasma resistivity
+INTEGER(c_int), VALUE, INTENT(in) :: nrho !< Number of points in mass density profile (0 for no plasma inertia)
+TYPE(c_ptr), VALUE, INTENT(in) :: rho_prof !< Mass density profile [2,nrho] (normalized flux, density [kg/m^3])
+REAL(c_double), VALUE, INTENT(in) :: grad_floor !< Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its plasma maximum
 LOGICAL(c_bool), VALUE, INTENT(in) :: pm !< Report solver progress?
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-REAL(8), POINTER :: eigs_tmp(:,:),eig_vecs_tmp(:,:)
+REAL(8), POINTER :: eigs_tmp(:,:),eig_vecs_tmp(:,:),rho_tmp(:,:)
 LOGICAL :: pm_save
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 #ifdef HAVE_ARPACK
@@ -1075,11 +1079,17 @@ END IF
 CALL c_f_pointer(eigs, eigs_tmp, [2,neigs])
 CALL c_f_pointer(eig_vecs, eig_vecs_tmp, [tMaker_equil_obj%psi%n,neigs])
 pm_save=oft_env%pm; oft_env%pm=pm
-CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma)
+IF(nrho>0)THEN
+  CALL c_f_pointer(rho_prof, rho_tmp, [2,nrho])
+  CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma, &
+    rho_prof=rho_tmp,grad_floor=grad_floor)
+ELSE
+  CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma)
+END IF
 oft_env%pm=pm_save
 IF((eigs_tmp(1,1)<-1.d98).AND.(eigs_tmp(2,1)<-1.d98))CALL copy_string('Error in eigenvalue solve',error_str)
 !---Convert eigenvalues from decay rates to growth rates
-eigs_tmp=-eigs_tmp ! Applied to real and imaginary parts, but imaginary part should be zero
+eigs_tmp=-eigs_tmp ! Applied to real and imaginary parts (imaginary parts are zero without inertia)
 #else
 CALL copy_string('Eigenvalue solve requires ARPACK',error_str)
 #endif

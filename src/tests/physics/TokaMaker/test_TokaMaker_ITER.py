@@ -83,6 +83,18 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
             mp_q.put([trace_open_checks(mygs)])
             oftpy_dump_cov()
             return
+        if test_type == 'stab_inertia':
+            # Normal-displacement plasma inertia: a realistic ITER density (DT at 1E20 m^-3) leaves the
+            # wall-limited spectrum unchanged, while an unphysically large density slows the vertical mode
+            # (second value) and exposes the even-parity mode of the fixed-profile operator (first value)
+            gamma_real, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7)
+            gamma_heavy, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=1.E2)
+            gamma_prof, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=np.array([[0.0,1.E2],[0.5,1.E2],[1.0,1.E2]]))
+            mp_q.put([{'gamma': gamma_real.real, 'gamma_heavy': gamma_heavy.real[:2],
+                       'prof_diff': abs(gamma_prof-gamma_heavy).max()/abs(gamma_heavy).max(),
+                       'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy)}])
+            oftpy_dump_cov()
+            return
         if test_type.startswith('stab'):
             if test_type == 'stab_dep':
                 eig_vals, eig_modes = mygs.eig_td(-1.E2,10,False)
@@ -399,6 +411,22 @@ def test_ITER_stability(order):
     assert validate_dict(results,exp_dict)
     results = mp_run(run_ITER_case,(1.0,(order,),'stab_dep',1.0),timeout=90)
     assert validate_dict(results,exp_dict)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3))
+def test_ITER_stability_inertia(order):
+    '''Linearized axisymmetric stability of the ITER equilibrium with plasma inertia from motion normal to the
+    flux surfaces, for a realistic density (spectrum unchanged from the massless one), a large uniform density, and
+    the same density given as a profile'''
+    exp_dict = {
+        'gamma': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
+        'gamma_heavy': [46.70, 9.450]
+    }
+    results = mp_run(run_ITER_case,(1.0,(order,),'stab_inertia',1.0),timeout=90)
+    assert validate_dict(results,exp_dict)
+    assert results[0]['complex']
+    assert results[0]['prof_diff'] < 1.E-6
 
 
 @pytest.mark.coverage
