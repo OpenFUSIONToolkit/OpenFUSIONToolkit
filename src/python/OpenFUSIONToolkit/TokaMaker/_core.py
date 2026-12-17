@@ -2621,16 +2621,17 @@ class TokaMaker():
         damp_coeff = abs(omega)*damping_scale
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_eig_td(self._tMaker_equil.c_ptr,c_double(-omega),c_int(neigs),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),
-                         c_int(0),numpy.zeros((1,2),dtype=numpy.float64),c_double(-1.0),pm,error_string)
+                         c_int(0),numpy.zeros((1,2),dtype=numpy.float64),c_double(-1.0),False,pm,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
         eig_vals[:,0] *= -1.0
         return eig_vals, eig_vecs
 
-    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0,mass_density=None,grad_floor=1.E-2):
+    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
 
-        See `TokaMaker_equil.compute_linear_stability` for the plasma inertia model enabled by `mass_density`.
+        See `TokaMaker_equil.compute_linear_stability` for the plasma inertia model enabled by `mass_density` and the
+        flux constraint.
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
@@ -2640,11 +2641,14 @@ class TokaMaker():
         @param mass_density Plasma mass density for inertia inside the LCFS: `None` (massless, default), a uniform
                             value [kg/m^3], or a piecewise linear profile [:,2] of (\f$ \hat{\psi} \f$, \f$ \rho \f$)
         @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
+        @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
+                               `mass_density`)
         @result \f$ \gamma \f$ [nmodes] (complex if `mass_density` is set), eigenvectors [nmodes,self.np]
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.compute_linear_stability(omega,nmodes,include_bounds,pm,damping_scale,mass_density,grad_floor)
+        return self._tMaker_equil.compute_linear_stability(omega,nmodes,include_bounds,pm,damping_scale,mass_density,grad_floor,
+                                                           flux_constraint)
 
     def setup_td(self,dt,lin_tol,nl_tol,pre_plasma=False):
         '''! Setup the time-dependent G-S solver
@@ -4310,7 +4314,7 @@ class TokaMaker_equilibrium():
             raise Exception(error_string.value)
         return result.value
 
-    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0,mass_density=None,grad_floor=1.E-2):
+    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
 
         Without `mass_density` the plasma is massless and the system is \f$ K x = -\gamma M_{\sigma} x \f$, where
@@ -4325,12 +4329,21 @@ class TokaMaker_equilibrium():
         and X-points, is limited below by `grad_floor` times its maximum in the plasma. Stable modes can then
         oscillate, so the growth rates are returned as complex values and the eigenvectors are their real parts.
 
-        @warning The flux-function profiles do not hold the ideal-MHD constraints inside the plasma, so once the
-        plasma has inertia the linearized operator can also have unstable modes on Alfvenic time scales that the
-        massless model does not show (for example an even-parity mode that raises \f$ \psi \f$ throughout the
-        plasma), which the missing compressional energy leaves unopposed. These are artifacts of the model: search
-        near the conductor time scales of interest with `omega`, and check the mode structure of any Alfvenic
-        growth rate.
+        The flux-function profiles do not hold the ideal-MHD constraints inside the plasma, so \f$ K \f$ also has
+        unstable directions that change the flux of every surface in the same sense. Ideal MHD forbids these: in an
+        ideal plasma \f$ \delta\psi \f$ averages to zero on each flux surface. Without inertia they mix into the
+        modes when `include_bounds=True`; with inertia they appear as unstable modes on Alfvenic time scales (an
+        even-parity mode that raises \f$ \psi \f$ throughout the plasma). With `flux_constraint` (the default when
+        `mass_density` is set) the eigenvectors are constrained by the plasma-wide average of that condition,
+        \f$ \int_P \delta\psi / R \, dA = 0 \f$, through a Lagrange multiplier, which removes these modes. It
+        changes the wall-limited vertical growth rate by only about 0.2% with `include_bounds=False`, but it also
+        changes the stable modes, so the massless limit of the inertia model differs from the massless model unless
+        the constraint is applied to both. The constraint can also be applied without `mass_density`.
+
+        @warning With inertia, an unstable mode localized at the X-point can also appear on Alfvenic time scales. It
+        comes from the floor on \f$ |\nabla \psi_0| \f$ (its growth rate depends on `grad_floor`), is not removed
+        by the flux constraint, and is not physical: search near the conductor time scales of interest with
+        `omega`, and check the structure of any Alfvenic mode.
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
@@ -4341,10 +4354,14 @@ class TokaMaker_equilibrium():
                             value [kg/m^3], or a piecewise linear profile [:,2] of (\f$ \hat{\psi} \f$, \f$ \rho \f$)
                             with \f$ \hat{\psi} \f$ increasing from 0 (axis) to 1 (LCFS)
         @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
+        @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
+                               `mass_density`)
         @result \f$ \gamma \f$ [nmodes] (complex if `mass_density` is set), eigenvectors [nmodes,self._tMaker.np]
         '''
         if omega < 0.0:
             raise ValueError("Omega should be positive to search for unstable modes (positive growth rates)")
+        if flux_constraint is None:
+            flux_constraint = mass_density is not None
         if mass_density is None:
             rho_prof = numpy.zeros((1,2),dtype=numpy.float64)
             nrho = 0
@@ -4367,7 +4384,7 @@ class TokaMaker_equilibrium():
         damp_coeff = abs(omega)*damping_scale
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_eig_td(self._equil_ptr,c_double(omega),c_int(nmodes),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),
-                         c_int(nrho),rho_prof,c_double(grad_floor),pm,error_string)
+                         c_int(nrho),rho_prof,c_double(grad_floor),c_bool(flux_constraint),pm,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
         if mass_density is None:

@@ -1053,7 +1053,7 @@ END SUBROUTINE tokamaker_recon_err
 !> Compute eigenvalues/eigenvectors of linearized plasma-conductor system
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_eig_td(tMaker_equil_ptr,omega,neigs,eigs,eig_vecs,include_bounds,eta_plasma,nrho,rho_prof, &
-  grad_floor,pm,error_str) BIND(C,NAME="tokamaker_eig_td")
+  grad_floor,flux_constraint,pm,error_str) BIND(C,NAME="tokamaker_eig_td")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
 REAL(c_double), VALUE, INTENT(in) :: omega !< Shift parameter for eigenvalue solve
 INTEGER(c_int), VALUE, INTENT(in) :: neigs !< Number of eigenvalues to compute
@@ -1064,6 +1064,7 @@ REAL(c_double), VALUE, INTENT(in) :: eta_plasma !< Plasma resistivity
 INTEGER(c_int), VALUE, INTENT(in) :: nrho !< Number of points in mass density profile (0 for no plasma inertia)
 TYPE(c_ptr), VALUE, INTENT(in) :: rho_prof !< Mass density profile [2,nrho] (normalized flux, density [kg/m^3])
 REAL(c_double), VALUE, INTENT(in) :: grad_floor !< Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its plasma maximum
+LOGICAL(c_bool), VALUE, INTENT(in) :: flux_constraint !< Constrain \f$ \int_P \delta\psi / R dA = 0 \f$ over the plasma?
 LOGICAL(c_bool), VALUE, INTENT(in) :: pm !< Report solver progress?
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 REAL(8), POINTER :: eigs_tmp(:,:),eig_vecs_tmp(:,:),rho_tmp(:,:)
@@ -1082,9 +1083,10 @@ pm_save=oft_env%pm; oft_env%pm=pm
 IF(nrho>0)THEN
   CALL c_f_pointer(rho_prof, rho_tmp, [2,nrho])
   CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma, &
-    rho_prof=rho_tmp,grad_floor=grad_floor)
+    rho_prof=rho_tmp,grad_floor=grad_floor,flux_constraint=LOGICAL(flux_constraint))
 ELSE
-  CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma)
+  CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma, &
+    flux_constraint=LOGICAL(flux_constraint))
 END IF
 oft_env%pm=pm_save
 IF((eigs_tmp(1,1)<-1.d98).AND.(eigs_tmp(2,1)<-1.d98))CALL copy_string('Error in eigenvalue solve',error_str)

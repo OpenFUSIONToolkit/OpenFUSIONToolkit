@@ -84,13 +84,18 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
             oftpy_dump_cov()
             return
         if test_type == 'stab_inertia':
-            # Normal-displacement plasma inertia: a realistic ITER density (DT at 1E20 m^-3) leaves the
-            # wall-limited spectrum unchanged, while an unphysically large density slows the vertical mode
-            # (second value) and exposes the even-parity mode of the fixed-profile operator (first value)
+            # Normal-displacement plasma inertia, with the flux constraint (default with inertia) and without it:
+            # at a realistic ITER density (DT at 1E20 m^-3) the wall-limited spectrum matches the massless one
+            # with the same constraint, while an unphysically large density slows the vertical mode
             gamma_real, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7)
+            gamma_uncon, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7,flux_constraint=False)
+            gamma_massless, _ = mygs.compute_linear_stability(1.E2,5,False,flux_constraint=True)
+            gamma_ib, _ = mygs.compute_linear_stability(1.E2,5,True,flux_constraint=True)
             gamma_heavy, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=1.E2)
             gamma_prof, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=np.array([[0.0,1.E2],[0.5,1.E2],[1.0,1.E2]]))
-            mp_q.put([{'gamma': gamma_real.real, 'gamma_heavy': gamma_heavy.real[:2],
+            mp_q.put([{'gamma': gamma_real.real, 'gamma_unconstrained': gamma_uncon.real, 'gamma_ib': gamma_ib,
+                       'gamma_heavy': gamma_heavy.real[:1],
+                       'massless_diff': abs(gamma_massless-gamma_real.real).max()/abs(gamma_massless).max(),
                        'prof_diff': abs(gamma_prof-gamma_heavy).max()/abs(gamma_heavy).max(),
                        'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy)}])
             oftpy_dump_cov()
@@ -417,15 +422,19 @@ def test_ITER_stability(order):
 @pytest.mark.parametrize("order", (2,3))
 def test_ITER_stability_inertia(order):
     '''Linearized axisymmetric stability of the ITER equilibrium with plasma inertia from motion normal to the
-    flux surfaces, for a realistic density (spectrum unchanged from the massless one), a large uniform density, and
-    the same density given as a profile'''
+    flux surfaces and the plasma-averaged flux constraint: a realistic density with and without the constraint,
+    the massless system with the constraint (with and without the bounding-flux terms), a large uniform density,
+    and the same density given as a profile'''
     exp_dict = {
-        'gamma': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
-        'gamma_heavy': [46.70, 9.450]
+        'gamma': [12.352, -1.3082, -3.2102, -5.1198, -5.6185],
+        'gamma_unconstrained': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
+        'gamma_ib': [11.815, -1.3330, -3.5173, -5.1190, -5.6323],
+        'gamma_heavy': [9.457]
     }
-    results = mp_run(run_ITER_case,(1.0,(order,),'stab_inertia',1.0),timeout=90)
+    results = mp_run(run_ITER_case,(1.0,(order,),'stab_inertia',1.0),timeout=120)
     assert validate_dict(results,exp_dict)
     assert results[0]['complex']
+    assert results[0]['massless_diff'] < 1.E-4
     assert results[0]['prof_diff'] < 1.E-6
 
 

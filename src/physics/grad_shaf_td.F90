@@ -87,11 +87,17 @@ contains
     procedure :: delete => delete_gs_mat
 end type tMaker_td_mat
 !---------------------------------------------------------------------------------
-!> Needs docs
+!> Shift-invert operator for the linearized system without plasma inertia
+!!
+!! Applies \f$ (K - \sigma M_{\sigma})^{-1} M_{\sigma} \f$, optionally projected onto the flux constraint
+!! \f$ w^T x = 0 \f$ (see eig_gs_td)
 !---------------------------------------------------------------------------------
 type, extends(oft_noop_matrix) :: eig_wrapper
-    class(oft_matrix), pointer :: rhs_mat => NULL() !< Needs Docs
-    class(oft_solver), pointer :: lhs_inv => NULL() !< Needs Docs
+    class(oft_matrix), pointer :: rhs_mat => NULL() !< Conductor matrix \f$ M_{\sigma} \f$
+    class(oft_solver), pointer :: lhs_inv => NULL() !< Solver for \f$ K - \sigma M_{\sigma} \f$
+    class(oft_vector), pointer :: con_vec => NULL() !< Flux constraint \f$ w_i = \int_P \phi_i / R dA \f$ (if used)
+    class(oft_vector), pointer :: con_sol => NULL() !< \f$ L^{-1} w \f$ for the flux constraint
+    real(r8) :: con_denom = 0.d0 !< \f$ w^T L^{-1} w \f$
 contains
     !> Apply the operator
     procedure :: apply_real => apply_wrap
@@ -111,6 +117,9 @@ type, extends(oft_noop_matrix) :: eig_wrapper_inertia
     class(oft_matrix), pointer :: mass_mat => NULL() !< Plasma inertia matrix \f$ M_{\rho} \f$
     class(oft_solver), pointer :: lhs_inv => NULL() !< Solver for \f$ K - \sigma M_{\sigma} + \sigma^2 M_{\rho} \f$
     class(oft_vector), pointer :: fe_vec => NULL() !< Template vector for the flux block
+    class(oft_vector), pointer :: con_vec => NULL() !< Flux constraint \f$ w_i = \int_P \phi_i / R dA \f$ (if used)
+    class(oft_vector), pointer :: con_sol => NULL() !< \f$ L^{-1} w \f$ for the flux constraint
+    real(r8) :: con_denom = 0.d0 !< \f$ w^T L^{-1} w \f$
 contains
     !> Apply the operator
     procedure :: apply_real => apply_wrap_inertia
@@ -434,7 +443,7 @@ end subroutine step_gs_td
 !! (see eig_wrapper_inertia). In both cases \f$ \mu = -\gamma \f$ is the decay rate, and the
 !! eigenvalues closest to the shift `omega` are returned, sorted by increasing real part.
 !------------------------------------------------------------------------------
-subroutine eig_gs_td(eq_in,neigs,eigs,eig_vecs,omega,include_bounds,eta_plasma,rho_prof,grad_floor)
+subroutine eig_gs_td(eq_in,neigs,eigs,eig_vecs,omega,include_bounds,eta_plasma,rho_prof,grad_floor,flux_constraint)
 TYPE(gs_equil), TARGET, INTENT(inout) :: eq_in !< Equilibrium to linearize about
 INTEGER(4), INTENT(in) :: neigs !< Number of eigenvalues to compute
 REAL(r8), INTENT(out) :: eigs(:,:) !< Decay rates [2,neigs] (real, imaginary)
@@ -444,6 +453,7 @@ LOGICAL, INTENT(in) :: include_bounds !< Include bounding flux terms for constan
 REAL(r8), INTENT(in) :: eta_plasma !< Plasma resistivity for damping term (negative to disable)
 REAL(r8), OPTIONAL, INTENT(in) :: rho_prof(:,:) !< Mass density profile [2,n] (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3])
 REAL(r8), OPTIONAL, INTENT(in) :: grad_floor !< Floor for \f$ |\nabla \psi| \f$, relative to its plasma maximum
+LOGICAL, OPTIONAL, INTENT(in) :: flux_constraint !< Constrain \f$ \int_P \delta\psi / R dA = 0 \f$ over the plasma? (default: false)
 #ifdef HAVE_ARPACK
 CLASS(oft_matrix), POINTER :: lhs_mat,rhs_mat,mass_mat
 CLASS(oft_vector), POINTER :: eig_vec
@@ -459,22 +469,35 @@ REAL(8) :: lam0,sigma_plasma,denom,gfloor
 REAL(8), ALLOCATABLE, DIMENSION(:) :: eig_tmp
 REAL(8), ALLOCATABLE, DIMENSION(:,:) :: mu_vals
 REAL(8), POINTER, DIMENSION(:) :: vals
-LOGICAL :: do_mass
+REAL(8), ALLOCATABLE, TARGET, DIMENSION(:) :: con_vals
+CLASS(oft_vector), POINTER :: con_tmp,con_vec,con_sol
+LOGICAL :: do_mass,do_con
 type(oft_tmaker_td_mfop) :: eig_mfop !< NL operator object
 !
 do_mass=.FALSE.
 IF(PRESENT(rho_prof))do_mass=(SIZE(rho_prof,DIM=2)>0)
 gfloor=1.d-2
 IF(PRESENT(grad_floor))gfloor=grad_floor
+do_con=.FALSE.
+IF(PRESENT(flux_constraint))do_con=flux_constraint
 CALL eig_mfop%setup(eq_in)
 
 !---Build linearized opertors
-NULLIFY(lhs_mat,rhs_mat,mass_mat,eig_vec,vals)
+NULLIFY(lhs_mat,rhs_mat,mass_mat,eig_vec,vals,con_vec,con_sol)
+IF(do_con)THEN
+  ALLOCATE(con_vals(eq_in%device%fe_rep%ne))
+  con_vals=0.d0
+END IF
 sigma_plasma=0.d0
 IF(eta_plasma>0.d0)sigma_plasma=1.d0/eta_plasma
 IF(do_mass)THEN
-  CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
-    mass_mat=mass_mat,rho_prof=rho_prof,grad_floor=gfloor)
+  IF(do_con)THEN
+    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
+      mass_mat=mass_mat,rho_prof=rho_prof,grad_floor=gfloor,con_vals=con_vals)
+  ELSE
+    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
+      mass_mat=mass_mat,rho_prof=rho_prof,grad_floor=gfloor)
+  END IF
   wrap_inertia%sigma=omega
   wrap_inertia%rhs_mat=>rhs_mat
   wrap_inertia%mass_mat=>mass_mat
@@ -490,13 +513,42 @@ IF(do_mass)THEN
   DEALLOCATE(stitch_tmp,map_tmp)
   arsolver%A=>wrap_inertia
 ELSE
-  CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma)
+  IF(do_con)THEN
+    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
+      con_vals=con_vals)
+  ELSE
+    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma)
+  END IF
   wrap_mat%rhs_mat=>rhs_mat
   wrap_mat%lhs_inv=>adv_pre
   CALL eq_in%device%fe_rep%vec_create(eig_vec)
   arsolver%A=>wrap_mat
 END IF
 adv_pre%A=>lhs_mat
+!---Flux constraint w^T x = 0, with w_i = int_P phi_i/R dA (a Lagrange multiplier on the flux block): each
+!   solve L u = r becomes u = L^{-1} r - (w^T L^{-1} r / w^T L^{-1} w) L^{-1} w, so L^{-1} w is precomputed
+IF(do_con)THEN
+  CALL eq_in%device%fe_rep%vec_create(con_vec)
+  CALL eq_in%device%fe_rep%vec_create(con_sol)
+  CALL eq_in%device%fe_rep%vec_create(con_tmp)
+  vals=>con_vals
+  CALL con_vec%restore_local(vals)
+  CALL con_tmp%restore_local(vals)
+  NULLIFY(vals)
+  CALL con_sol%set(0.d0)
+  CALL adv_pre%apply(con_sol,con_tmp)
+  IF(do_mass)THEN
+    wrap_inertia%con_vec=>con_vec
+    wrap_inertia%con_sol=>con_sol
+    wrap_inertia%con_denom=con_vec%dot(con_sol)
+  ELSE
+    wrap_mat%con_vec=>con_vec
+    wrap_mat%con_sol=>con_sol
+    wrap_mat%con_denom=con_vec%dot(con_sol)
+  END IF
+  CALL con_tmp%delete()
+  DEALLOCATE(con_tmp,con_vals)
+END IF
 
 !---Setup Arnoldi eig value solver
 arsolver%mode=1
@@ -567,6 +619,11 @@ IF(do_mass)THEN
   CALL mass_mat%delete
   CALL wrap_inertia%fe_vec%delete
   DEALLOCATE(mass_mat,wrap_inertia%fe_vec)
+END IF
+IF(do_con)THEN
+  CALL con_vec%delete
+  CALL con_sol%delete
+  DEALLOCATE(con_vec,con_sol)
 END IF
 CALL eig_mfop%delete()
 #else
@@ -1289,7 +1346,7 @@ end subroutine build_vac_op
 !! \f$ M_{\rho} = \mu_0 \int_{P} \rho R \phi_i \phi_j / max(|\nabla \psi_0|^2, \epsilon^2) dA \f$
 !! is also built over the plasma region \f$ P \f$ and \f$ \sigma^2 M_{\rho} \f$ is added to the LHS.
 !------------------------------------------------------------------------------
-subroutine build_linearized(self,lhs_mat,rhs_mat,a,sigma,include_bounds,sigma_plasma,mass_mat,rho_prof,grad_floor)
+subroutine build_linearized(self,lhs_mat,rhs_mat,a,sigma,include_bounds,sigma_plasma,mass_mat,rho_prof,grad_floor,con_vals)
 class(oft_tmaker_td_mfop), intent(inout) :: self !< Time-dependent operator holding the equilibrium
 class(oft_matrix), pointer, intent(inout) :: rhs_mat !< Conductivity matrix \f$ M_{\sigma} \f$ (must be unallocated)
 class(oft_matrix), pointer, intent(inout) :: lhs_mat !< Shifted operator (must be unallocated)
@@ -1300,6 +1357,7 @@ real(8), intent(in) :: sigma_plasma !< Plasma conductivity for damping term
 class(oft_matrix), pointer, optional, intent(inout) :: mass_mat !< Inertia matrix \f$ M_{\rho} \f$ (must be unallocated)
 real(8), optional, intent(in) :: rho_prof(:,:) !< Mass density profile [2,n] (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3])
 real(8), optional, intent(in) :: grad_floor !< Floor for \f$ |\nabla \psi_0| \f$, relative to its maximum in the plasma
+real(8), optional, intent(inout) :: con_vals(:) !< Flux constraint \f$ \int_P \phi_i / R dA \f$ (zeroed on input)
 integer(i4) :: i,m,jr,jc,rowtmp(1),lim_node,ax_node,cell,nnonaxi
 integer(i4), allocatable :: j(:),bnd_nodes(:)
 real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),eta_source,gs_source,ax_tmp,ftmp(3)
@@ -1324,9 +1382,9 @@ CLASS(oft_vector), POINTER :: oft_lag_vec
 TYPE(oft_graph_ptr) :: graphs(1,1)
 TYPE(oft_graph), TARGET :: graph1,graph2
 TYPE(oft_native_pattern), POINTER :: pattern
-LOGICAL :: same_graph,do_mass
-REAL(r8) :: gp2_floor,mass_source,dpsi(2)
-REAL(r8), ALLOCATABLE :: mass_vals(:,:)
+LOGICAL :: same_graph,do_mass,do_con
+REAL(r8) :: gp2_floor,mass_source,dpsi(2),con_source
+REAL(r8), ALLOCATABLE :: mass_vals(:,:),con_loc(:)
 type(oft_timer) :: mytimer
 CLASS(oft_bmesh), POINTER :: smesh
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
@@ -1339,6 +1397,7 @@ IF(oft_debug_print(1))THEN
 END IF
 do_mass=.FALSE.
 IF(PRESENT(mass_mat))do_mass=PRESENT(rho_prof).AND.PRESENT(grad_floor)
+do_con=PRESENT(con_vals)
 NULLIFY(pol_vals,eta_vals)
 ! CALL eta_vec%get_local(eta_vals)
 CALL a%get_local(pol_vals)
@@ -1470,12 +1529,12 @@ END IF
 IF(clipped.AND.include_bounds)CALL set_quad_1d(lcfs_quad,lag_rep%order+2)
 !$omp parallel private(j,rop,gop,det,lhs_vals,rhs_vals,curved,goptmp,m,vol,jc,jr,pt,psi_tmp, &
 !$omp in_bounds,eta_source,gs_source,lim_loc,lim_source,ax_source,ax_loc,nonaxi_tmp, &
-!$omp cut_pts,cut_wts,qpts,qwts,nq,lcfs_pts,lcfs_wts,lcfs_src,nlcfs,kv,jv,mass_vals,mass_source,dpsi)
+!$omp cut_pts,cut_wts,qpts,qwts,nq,lcfs_pts,lcfs_wts,lcfs_src,nlcfs,kv,jv,mass_vals,mass_source,dpsi,con_loc,con_source)
 allocate(j(lag_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(lag_rep%nce),gop(3,lag_rep%nce)) ! Reconstructed gradient operator
 allocate(lhs_vals(lag_rep%nce,lag_rep%nce),lim_loc(lag_rep%nce))
 allocate(rhs_vals(lag_rep%nce,lag_rep%nce),ax_loc(lag_rep%nce))
-allocate(mass_vals(lag_rep%nce,lag_rep%nce))
+allocate(mass_vals(lag_rep%nce,lag_rep%nce),con_loc(lag_rep%nce))
 IF(nnonaxi>0)allocate(nonaxi_tmp(lag_rep%nce))
 ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 IF(clipped.AND.include_bounds)ALLOCATE(lcfs_pts(3,lcfs_quad%np),lcfs_wts(lcfs_quad%np))
@@ -1486,7 +1545,7 @@ do i=1,lag_rep%mesh%nc
     !---Get local to global DOF mapping
     call lag_rep%ncdofs(i,j)
     !---Get local reconstructed operators
-    lhs_vals=0.d0; lim_loc=0.d0; ax_loc=0.d0; rhs_vals=0.d0; mass_vals=0.d0
+    lhs_vals=0.d0; lim_loc=0.d0; ax_loc=0.d0; rhs_vals=0.d0; mass_vals=0.d0; con_loc=0.d0
     IF(nnonaxi>0)nonaxi_tmp=0.d0
     do m=1,lag_rep%quad%np ! Loop over quadrature points
         call lag_rep%mesh%jacobian(i,lag_rep%quad%pts(:,m),goptmp,vol)
@@ -1499,7 +1558,7 @@ do i=1,lag_rep%mesh%nc
             psi_tmp=psi_tmp+pol_vals(j(jc))*rop(jc)
             dpsi=dpsi+pol_vals(j(jc))*gop(1:2,jc)
         end do
-        eta_source=0.d0; gs_source=0.d0; lim_source=0.d0; ax_source=0.d0; mass_source=0.d0
+        eta_source=0.d0; gs_source=0.d0; lim_source=0.d0; ax_source=0.d0; mass_source=0.d0; con_source=0.d0
         IF(smesh%reg(i)==1)THEN
             IF(.NOT.clipped)THEN ! Point test (cut cells: source terms added below)
                 in_bounds=gs_test_bounds(self%gs_equil,pt).AND.(psi_tmp>self%gs_equil%plasma_bounds(1))
@@ -1510,6 +1569,7 @@ do i=1,lag_rep%mesh%nc
                     ax_source=gs_source*(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm
                     IF(do_mass)mass_source=mu0*pt(1)*rho_prof_eval(rho_prof, &
                       1.d0-(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm)/MAX(SUM(dpsi**2),gp2_floor)
+                    IF(do_con)con_source=1.d0
                 END IF
             END IF
             eta_source=sigma_plasma
@@ -1520,6 +1580,7 @@ do i=1,lag_rep%mesh%nc
         do jr=1,lag_rep%nce
             lim_loc(jr) = lim_loc(jr) + rop(jr)*lim_source*det/(pt(1)+gs_epsilon)
             ax_loc(jr) = ax_loc(jr) + rop(jr)*ax_source*det/(pt(1)+gs_epsilon)
+            con_loc(jr) = con_loc(jr) + rop(jr)*con_source*det/(pt(1)+gs_epsilon)
             do jc=1,lag_rep%nce
                 lhs_vals(jr,jc) = lhs_vals(jr,jc) + (DOT_PRODUCT(gop(1:2,jr),gop(1:2,jc)) &
                     - rop(jr)*rop(jc)*gs_source)*det/(pt(1)+gs_epsilon)
@@ -1566,6 +1627,7 @@ do i=1,lag_rep%mesh%nc
             DO jr=1,lag_rep%nce
                 lim_loc(jr) = lim_loc(jr) + rop(jr)*lim_source*det/(pt(1)+gs_epsilon)
                 ax_loc(jr) = ax_loc(jr) + rop(jr)*ax_source*det/(pt(1)+gs_epsilon)
+                IF(do_con)con_loc(jr) = con_loc(jr) + rop(jr)*det/(pt(1)+gs_epsilon)
                 DO jc=1,lag_rep%nce
                     lhs_vals(jr,jc) = lhs_vals(jr,jc) - rop(jr)*rop(jc)*gs_source*det/(pt(1)+gs_epsilon)
                     mass_vals(jr,jc) = mass_vals(jr,jc) + rop(jr)*rop(jc)*mass_source*det
@@ -1613,6 +1675,7 @@ do i=1,lag_rep%mesh%nc
             rhs_vals(:,jr)=0.d0
             mass_vals(jr,:)=0.d0
             mass_vals(:,jr)=0.d0
+            con_loc(jr)=0.d0
             lhs_vals(jr,:)=0.d0
             ! lhs_vals(:,jr)=0.d0
             lim_loc(jr)=0.d0
@@ -1631,6 +1694,10 @@ do i=1,lag_rep%mesh%nc
         lim_vals(j(jr))=lim_vals(j(jr))+lim_loc(jr)
         !$omp atomic
         ax_vals(j(jr))=ax_vals(j(jr))+ax_loc(jr)
+        IF(do_con)THEN
+            !$omp atomic
+            con_vals(j(jr))=con_vals(j(jr))+con_loc(jr)
+        END IF
     END DO
     IF(nnonaxi>0.AND.self%gs_device%region_info%reg_map(smesh%reg(i))>0)THEN
         DO jr=1,lag_rep%nce
@@ -1672,7 +1739,7 @@ IF(nnonaxi>0)THEN
         !!$omp end ordered
     end do
 END IF
-deallocate(j,rop,gop,lhs_vals,lim_loc,ax_loc,rhs_vals,mass_vals,cut_pts,cut_wts)
+deallocate(j,rop,gop,lhs_vals,lim_loc,ax_loc,rhs_vals,mass_vals,con_loc,cut_pts,cut_wts)
 IF(nnonaxi>0)deallocate(nonaxi_tmp)
 IF(clipped.AND.include_bounds)DEALLOCATE(lcfs_pts,lcfs_wts)
 !$omp end parallel
@@ -1725,6 +1792,8 @@ class(oft_vector), pointer :: tmp_vec
 CALL a%new(tmp_vec)
 CALL self%rhs_mat%apply(a,tmp_vec)
 CALL self%lhs_inv%apply(b,tmp_vec)
+!---Flux constraint: project onto w^T b = 0 (Lagrange multiplier on the flux block)
+IF(ASSOCIATED(self%con_vec))CALL b%add(1.d0,-self%con_vec%dot(b)/self%con_denom,self%con_sol)
 CALL tmp_vec%delete()
 DEALLOCATE(tmp_vec)
 DEBUG_STACK_POP
@@ -1758,6 +1827,8 @@ CALL self%mass_mat%apply(y,t2)
 CALL t1%add(1.d0,-1.d0,t2)
 CALL t2%set(0.d0)
 CALL self%lhs_inv%apply(t2,t1)
+!---Flux constraint: project onto w^T w1 = 0 (Lagrange multiplier on the flux block)
+IF(ASSOCIATED(self%con_vec))CALL t2%add(1.d0,-self%con_vec%dot(t2)/self%con_denom,self%con_sol)
 CALL t2%get_local(vals)
 CALL b%restore_local(vals,1)
 !---Velocity block: x + sigma*w
