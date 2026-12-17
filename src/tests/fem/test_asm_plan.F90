@@ -5,8 +5,8 @@
 !---------------------------------------------------------------------------------
 ! Regression tests for threaded assembly plans (\ref oft_mesh_type::oft_asm_plan "oft_asm_plan")
 ! - Check that the plans of the volume and boundary meshes of a unit cube are valid
-! - Hash the bits of boundary Lagrange operators assembled with the plan, which must
-!   not change with the number of threads
+! - Hash the bits of boundary (2D) and volume (3D) Lagrange operators and projections
+!   assembled with the plan, which must not change with the number of threads
 !------------------------------------------------------------------------------
 PROGRAM test_asm_plan
 USE oft_base
@@ -17,20 +17,29 @@ USE fem_base, ONLY: oft_ml_fem_type
 USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_blag_operators, ONLY: oft_blag_getmop, oft_blag_project, oft_blag_vproject, &
   oft_lag_brinterp, oft_lag_bginterp
+USE oft_lag_operators, ONLY: oft_lag_getmop, oft_lag_getlop, oft_lag_getpdop, oft_lag_vgetmop, &
+  oft_lag_project, oft_lag_project_div, oft_lag_vproject, oft_lag_rinterp, oft_lag_ginterp
+USE fem_composite, ONLY: oft_ml_fem_comp_type
 USE oft_la_base, ONLY: oft_vector, oft_matrix
 USE oft_native_la, ONLY: oft_native_matrix
 IMPLICIT NONE
 INTEGER(i4) :: ierr,io_unit,i,order
-INTEGER(i8) :: hashes(5)
+INTEGER(i4), PARAMETER :: nhashes=14
+INTEGER(i8) :: hashes(nhashes)
 LOGICAL :: valid(2)
 REAL(r8), POINTER, DIMENSION(:) :: vals => NULL()
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange,ML_oft_blagrange
+TYPE(oft_ml_fem_comp_type), TARGET :: ML_oft_vlagrange
+TYPE(oft_lag_rinterp) :: field3d
+TYPE(oft_lag_ginterp) :: gfield3d
+CLASS(oft_vector), POINTER :: u3,x3,v3,w3
 TYPE(oft_asm_plan), POINTER :: plan
 TYPE(oft_lag_brinterp) :: field
 TYPE(oft_lag_bginterp) :: gfield
 CLASS(oft_vector), POINTER :: u,x,y,z
 CLASS(oft_matrix), POINTER :: mop => NULL()
+CLASS(oft_matrix), POINTER :: lop3 => NULL()
 NAMELIST/test_asm_plan_options/order
 !---Initialize enviroment
 CALL oft_init
@@ -40,7 +49,7 @@ READ(io_unit,test_asm_plan_options,IOSTAT=ierr)
 CLOSE(io_unit)
 !---Setup grid and FE spaces
 CALL multigrid_construct(mg_mesh)
-CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,ML_blag_obj=ML_oft_blagrange,minlev=-1)
+CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,ML_blag_obj=ML_oft_blagrange,ML_vlag_obj=ML_oft_vlagrange,minlev=-1)
 CALL ML_oft_lagrange%set_level(ML_oft_lagrange%nlevels)
 CALL ML_oft_blagrange%set_level(ML_oft_blagrange%nlevels)
 !---Check plans
@@ -80,12 +89,56 @@ CALL y%get_local(vals)
 hashes(4)=hash_vals(vals)
 CALL z%get_local(vals)
 hashes(5)=hash_vals(vals)
+!---Volume (3D) operators, hashed through their action on a non-trivial field
+CALL ML_oft_lagrange%vec_create(u3)
+CALL ML_oft_lagrange%vec_create(x3)
+DEALLOCATE(vals) ! Different length than the boundary vectors
+CALL u3%get_local(vals)
+DO i=1,SIZE(vals)
+  vals(i)=SIN(0.7d0*i)+1.d0/REAL(i,8)
+END DO
+CALL u3%restore_local(vals)
+CALL oft_lag_getmop(ML_oft_lagrange%current_level,lop3,'none')
+hashes(6)=hash_apply(lop3,u3,x3)
+CALL lop3%delete
+DEALLOCATE(lop3)
+CALL oft_lag_getlop(ML_oft_lagrange%current_level,lop3,'zerob')
+hashes(7)=hash_apply(lop3,u3,x3)
+CALL lop3%delete
+DEALLOCATE(lop3)
+gfield3d%u=>u3
+CALL gfield3d%setup(ML_oft_lagrange%current_level)
+CALL oft_lag_getpdop(ML_oft_lagrange%current_level,lop3,gfield3d,'zerob',perp=0.1d0)
+hashes(8)=hash_apply(lop3,u3,x3)
+CALL lop3%delete
+DEALLOCATE(lop3)
+field3d%u=>u3
+CALL field3d%setup(ML_oft_lagrange%current_level)
+CALL oft_lag_project(ML_oft_lagrange%current_level,field3d,x3)
+hashes(9)=hash_vec(x3)
+CALL oft_lag_project_div(ML_oft_lagrange%current_level,gfield3d,x3)
+hashes(10)=hash_vec(x3)
+CALL ML_oft_vlagrange%vec_create(v3)
+CALL ML_oft_vlagrange%vec_create(w3)
+CALL oft_lag_vproject(ML_oft_lagrange%current_level,gfield3d,v3)
+hashes(11)=hash_vec(v3)
+CALL oft_lag_vgetmop(ML_oft_vlagrange%current_level,lop3,'none')
+hashes(12)=hash_apply(lop3,v3,w3)
+CALL lop3%delete
+DEALLOCATE(lop3)
+CALL oft_lag_vgetmop(ML_oft_vlagrange%current_level,lop3,'norm')
+hashes(13)=hash_apply(lop3,v3,w3)
+CALL lop3%delete
+DEALLOCATE(lop3)
+plan=>mesh_asm_plan(mg_mesh%mesh)
+hashes(14)=INT(plan%ncolors,8)*1000000_i8+INT(plan%nblocks,8)
+plan=>mesh_asm_plan(mg_mesh%smesh)
 !---Output results
 IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit,FILE='asm_plan.results')
   WRITE(io_unit,*)valid
   WRITE(io_unit,*)plan%ncolors,plan%nblocks
-  DO i=1,5
+  DO i=1,nhashes
     WRITE(io_unit,'(Z16.16)')hashes(i)
   END DO
   CLOSE(io_unit)
@@ -103,4 +156,22 @@ DO k=1,SIZE(a)
   h=IEOR(ISHFTC(h,7),TRANSFER(a(k),h))
 END DO
 END FUNCTION hash_vals
+! Hash the local values of a vector
+FUNCTION hash_vec(x) RESULT(h)
+CLASS(oft_vector), INTENT(inout) :: x
+INTEGER(i8) :: h
+REAL(r8), POINTER, DIMENSION(:) :: xvals
+NULLIFY(xvals)
+CALL x%get_local(xvals)
+h=hash_vals(xvals)
+DEALLOCATE(xvals)
+END FUNCTION hash_vec
+! Hash the product of a matrix with a vector
+FUNCTION hash_apply(mat,x,y) RESULT(h)
+CLASS(oft_matrix), INTENT(inout) :: mat
+CLASS(oft_vector), INTENT(inout) :: x,y
+INTEGER(i8) :: h
+CALL mat%apply(x,y)
+h=hash_vec(y)
+END FUNCTION hash_apply
 END PROGRAM test_asm_plan

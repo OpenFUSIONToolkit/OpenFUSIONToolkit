@@ -25,6 +25,7 @@ oft_in_template = """
 &cube_options
  mesh_type={0}
  ni=4,4,4
+ ref_per={4},{4},{4}
 /
 
 &test_asm_plan_options
@@ -32,16 +33,16 @@ oft_in_template = """
 /
 """
 
-def run_plan(mesh_type, nlevels, order, nthreads):
+def run_plan(mesh_type, nlevels, order, nthreads, periodic=False):
     '''Run test case and return (valid flags, plan sizes, operator hashes)'''
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
-        fid.write(oft_in_template.format(mesh_type, nlevels, order, nthreads))
+        fid.write(oft_in_template.format(mesh_type, nlevels, order, nthreads, 'T' if periodic else 'F'))
     assert run_OFT("./test_asm_plan", 1, 120)
     with open('asm_plan.results', 'r') as fid:
         valid = fid.readline().split()
         sizes = [int(val) for val in fid.readline().split()]
-        hashes = [fid.readline().strip() for _ in range(5)]
+        hashes = [fid.readline().strip() for _ in range(14)]
     return valid, sizes, hashes
 
 @pytest.mark.parametrize("mesh_type", (1, 2))
@@ -53,6 +54,17 @@ def test_asm_plan(mesh_type, order):
         assert valid == ['T', 'T']
         assert sizes[0] > 1
         assert sizes[1] > sizes[0]
+    for result in results[1:]:
+        assert result[1] == results[0][1]
+        assert result[2] == results[0][2]
+
+
+@pytest.mark.parametrize("mesh_type", (1, 2))
+def test_asm_plan_periodic(mesh_type):
+    '''Assembly on a fully periodic cube is bitwise identical for any number of threads'''
+    results = [run_plan(mesh_type, 2, 2, nthreads, periodic=True) for nthreads in (1, 2, 4, 4)]
+    for valid, _, _ in results:
+        assert valid == ['T', 'T']
     for result in results[1:]:
         assert result[1] == results[0][1]
         assert result[2] == results[0][2]
