@@ -949,4 +949,6 @@ class reconstruction():
         # Run reconstruction
         error_flag = c_int()
         tokamaker_recon_run(self._tMaker_obj._tMaker_ptr,c_bool(vacuum),ctypes.byref(self.settings.get_c_struct(self._tMaker_obj._oft_env)),ctypes.byref(error_flag))
+        if error_flag.value == -103:
+            raise ValueError('Mirror mode requires at least one limiter point, set with "set_limiter_points()" or the "limiter_file" setting')
         return error_flag.value

@@ -203,14 +203,14 @@ TYPE :: gs_factory
   INTEGER(i4) :: bc_nrhs = 0 !< Number of terms in free-boundary BC
   INTEGER(i4) :: nlim_con = 0 !< Number of node points in limiter contour list
   INTEGER(i4) :: lim_nloops = 0 !< Number of limiter loops
-  REAL(r8) :: rmin = 0.d0 !< Minimum radial coordinate in model
+  REAL(r8) :: rmin = 0.d0 !< Minimum radial coordinate in model (see \ref doc_tokamaker_model_options_lim)
   REAL(r8) :: rmax = 0.d0 !< Maximum radial coordinate in model
   REAL(r8) :: urf = .2d0 !< Under-relaxation factor for Picard iteration
   REAL(r8) :: dt = -1.d0 !< Timestep size for time-dependent and quasi-static solves
   REAL(r8) :: dt_last = -1.d0 !< Timestep size for current LHS matrix
   REAL(r8) :: nl_tol = 1.d-8 !< Tolerance for nonlinear solve
   REAL(r8) :: spatial_bounds(2,2) = RESHAPE([-1.d99,1.d99,-1.d99,1.d99],[2,2]) !< Maximum R,Z extents of plasma
-  REAL(r8) :: lim_zmax = 1.d99 !< Vertical position cutoff for limiter points
+  REAL(r8) :: lim_zmax = 1.d99 !< Vertical position cutoff for limiter points (see \ref doc_tokamaker_model_options_lim)
   REAL(r8) :: lim_area = -1.d0 !< Area inside the limiter
   REAL(r8) :: plasma_hrms = -1.d0 !< Characteristic cell size in the plasma region (square root of the RMS cell area)
   REAL(r8) :: timing(4) = 0.d0 !< Timing for each phase of solve
@@ -246,24 +246,24 @@ TYPE :: gs_factory
   REAL(r8), POINTER, DIMENSION(:) :: coils_dt => NULL() !< Coil currents at start of step for quasi-static calculations
   REAL(r8), POINTER, DIMENSION(:) :: coils_volt => NULL() !< Coil voltages for (valid for Vcoils only)
   REAL(r8), POINTER, DIMENSION(:,:) :: rlimiter_nds => NULL() !< Location of limiter nodes
-  REAL(r8), POINTER, DIMENSION(:,:) :: limiter_pts => NULL() !< Location of non-node limiter points
+  REAL(r8), POINTER, DIMENSION(:,:) :: limiter_pts => NULL() !< Location of non-node limiter points (see \ref doc_tokamaker_model_options_lim)
   REAL(r8), POINTER, DIMENSION(:,:) :: bc_lmat => NULL() !< First part of free-boundary BC matrix
   REAL(r8), POINTER, DIMENSION(:,:) :: bc_bmat => NULL() !< Second part of free-boundary BC matrix
   REAL(r8), POINTER, DIMENSION(:,:) :: coil_bounds => NULL() !< Coil current bounds
   REAL(r8), POINTER, DIMENSION(:,:) :: coil_nturns => NULL() !< Number of turns for each coil in each region
   REAL(r8), POINTER, DIMENSION(:,:) :: Lcoils => NULL() !< Coil mutual inductance matrix
   REAL(r8), POINTER, DIMENSION(:,:) :: Lcoils_asym => NULL() !< Lcoils minus the one-directional coil mutuals
-  LOGICAL :: free = .FALSE. !< Computing free-boundary equilibrium?
+  LOGICAL :: free = .FALSE. !< Computing free-boundary equilibrium? (see \ref doc_tokamaker_model_options_bc)
   LOGICAL :: compute_chi = .FALSE. !< Compute toroidal field potential?
   LOGICAL :: plot_step = .TRUE. !< Save solver steps for plotting
   LOGICAL :: plot_final = .TRUE. !< Save solver result for plotting
   LOGICAL :: full_domain = .FALSE. !< Solve across full domain (for Solov'ev test cases)
-  LOGICAL :: dipole_mode = .FALSE. !< Include modifications for Dipole geometry
-  LOGICAL :: mirror_mode = .FALSE. !< Include modifications for Mirror/FRC geometry
+  LOGICAL :: dipole_mode = .FALSE. !< Include modifications for Dipole geometry (see \ref doc_tokamaker_model_options_dipole)
+  LOGICAL :: mirror_mode = .FALSE. !< Include modifications for Mirror/FRC geometry (see \ref doc_tokamaker_model_options_mirror)
   LOGICAL :: axis_regularity = .FALSE. !< Enforce regularity of \f$ \psi \f$ at the geometric axis (\f$ R=0 \f$) with linear constraints
   LOGICAL :: save_visit = .TRUE. !< Save information for plotting?
   CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = 'none' !< File containing coil definitions
-  CHARACTER(LEN=OFT_PATH_SLEN) :: limiter_file = 'none' !< File non-node limiter points
+  CHARACTER(LEN=OFT_PATH_SLEN) :: limiter_file = 'none' !< File non-node limiter points (see \ref doc_tokamaker_model_options_lim)
   TYPE(xdmf_plot_file) :: xdmf !< XDMF plotting object
   TYPE(oft_lusolver) :: lu_solver !< \f$ \frac{1}{R} \Delta^* \f$ inverse solver
   TYPE(oft_lusolver) :: lu_solver_dt !< LHS inverse solver with time dependence
@@ -317,6 +317,8 @@ CONTAINS
   PROCEDURE :: init_psi => gs_init_psi
   !> Load non-node limiter points
   PROCEDURE :: load_limiters => gs_load_limiters
+  !> Check that a non-node limiter point lies within the plasma region
+  PROCEDURE :: check_limiter_pt => gs_check_limiter_pt
   !> Solve nonlinear G-S system
   PROCEDURE :: solve => gs_solve
   !> Solve linearized version of G-S system (fixed RHS)
@@ -715,6 +717,43 @@ IF(oft_debug_print(1))WRITE(*,'(2A,2X,I4,A)')oft_indent,'Found ', &
   self%nlimiter_pts,' limiter points'
 end subroutine gs_load_limiters
 !------------------------------------------------------------------------------
+!> Check that a non-node limiter point lies within the plasma region (region 1)
+!!
+!! A point on the edge of a plasma cell is accepted (to round-off), even when the
+!! cell search returns the neighboring cell of another region.
+!!
+!! @result 0 if the point is in the plasma region, 1 if it is outside the mesh,
+!! or 2 if it is in the mesh but outside the plasma region
+!------------------------------------------------------------------------------
+FUNCTION gs_check_limiter_pt(self,pt) RESULT(status)
+CLASS(gs_factory), INTENT(in) :: self !< G-S object
+REAL(r8), INTENT(in) :: pt(2) !< Point location (R,Z)
+INTEGER(i4) :: status
+INTEGER(i4) :: j,k,cell
+REAL(r8) :: f(3),pt3(3)
+REAL(r8), PARAMETER :: tol=1.d-8 ! Same barycentric tolerance as limiter search in gs_update_bounds
+CLASS(oft_bmesh), POINTER :: smesh
+smesh=>self%fe_rep%mesh
+cell=0
+CALL bmesh_findcell(smesh,cell,pt,f)
+IF((cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol))THEN
+  status=1
+  RETURN
+END IF
+status=0
+IF(smesh%reg(cell)==1)RETURN
+!---A point on the edge of a plasma cell may be found in the neighboring cell
+pt3=[pt(1),pt(2),0.d0]
+DO j=1,3
+  DO k=smesh%kpc(smesh%lc(j,cell)),smesh%kpc(smesh%lc(j,cell)+1)-1
+    IF(smesh%reg(smesh%lpc(k))/=1)CYCLE
+    CALL smesh%phys2log(smesh%lpc(k),pt3,f)
+    IF(MINVAL(f)>-tol)RETURN
+  END DO
+END DO
+status=2
+END FUNCTION gs_check_limiter_pt
+!------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
 subroutine gs_setup_walls(self,skip_load,make_plot)
@@ -843,12 +882,9 @@ DO i=1,self%fe_rep%ne
   IF(emark(1,i)==1.AND.self%fe_rep%be(i))eflag(i)=1
 END DO
 DEALLOCATE(emark)
-IF(self%mirror_mode)THEN
-  eflag=0 ! No mesh-based limiters in mirror mode!
-  self%nlimiter_pts=1
-  ALLOCATE(self%limiter_pts(2,self%nlimiter_pts))
-  self%limiter_pts(:,1)=[0.03425d0,-0.761d0]
-END IF
+!---No mesh-based limiters in mirror mode, limiting is set only by non-node limiter points
+!---("limiter_file" or "tokamaker_set_limiter_pts"), at least one is required (see gs_update_bounds)
+IF(self%mirror_mode)eflag=0
 !---
 self%nlimiter_nds=SUM(ABS(eflag))
 nlim_tmp=self%nlimiter_nds
@@ -4899,6 +4935,8 @@ CALL self%psi%get_local(psi_vals)
 
 ! t1=omp_get_wtime()
 IF(device%mirror_mode)THEN
+  IF(device%nlimiter_pts==0)CALL oft_abort("Mirror mode requires at least one non-node limiter point", &
+    "gs_update_bounds",__FILE__)
   self%o_point=[0.05d0,0.d0] ! TODO: Handle this better!
   self%plasma_bounds(2)=0.d0
   x_point(1,:)=-1.d0
@@ -5072,6 +5110,9 @@ END IF
 DEALLOCATE(psi_vals)
 ! t2=omp_get_wtime()
 ! WRITE(*,*)'Limiter',t2-t1
+!---In mirror mode the plasma boundary is set only by limiter points, so at least one must be used
+IF(device%mirror_mode.AND.(v<-1.d98))CALL oft_abort("Mirror mode requires at least one limiter point "// &
+  "in the plasma region","gs_update_bounds",__FILE__)
 
 IF(v>self%plasma_bounds(1).OR.self%nx_points==0)THEN
   self%plasma_bounds(1)=v

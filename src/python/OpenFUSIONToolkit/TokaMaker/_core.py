@@ -218,38 +218,37 @@ class tokamaker_settings:
     def __init__(self):
         ## Print 'performance' information (eg. iteration count) during run?
         self.pm = True
-        ## Perform free-boundary calculation?
+        ## Perform free-boundary calculation? (see \ref doc_tokamaker_model_options_bc)
         self.free_boundary = True
         ## Do not search for X-points when determining LCFS?
         self.limited_only = False
-        ## Use dipole mode (only toroidal current, no pressure gradient)
+        ## Use dipole mode (see \ref doc_tokamaker_model_options_dipole)
         self.dipole_mode = False
-        ## Use mirror mode (symmetry about z=0 plane, only upper half of mesh used)
+        ## Use mirror mode, which requires limiter points (see \ref doc_tokamaker_model_options_mirror)
         self.mirror_mode = False
-        ## Enforce regularity of \f$\psi\f$ at the geometric axis \f$R=0\f$ (\f$\psi \sim R^2\f$) with exact linear constraints
-        ## in cells touching the axis. Off by default; enable it when precision near \f$R=0\f$ matters (plasmas or conductors
-        ## touching the axis whose near-axis fields or eddy currents are important). Must be set before `setup_model()`,
-        ## later changes have no effect.
-        ## Note: for order 2 elements this reduces axis cells to \f$\psi=cR^2\f$, which degrades near-axis \f$B_R\f$ over
-        ## the first few cells; use order >= 3 with this enabled when the plasma touches the axis and near-axis fields matter.
+        ## Enforce regularity of \f$\psi\f$ at the geometric axis \f$R=0\f$ (\f$\psi \sim R^2\f$) with exact constraints in
+        ## cells touching the axis; needed for fields exactly at \f$R=0\f$ and for current densities in regions touching the
+        ## axis, use with order >= 3 (setup-only; see \ref doc_tokamaker_model_options_axis)
         self.axis_regularity = False
         ## Maximum NL iteration count for G-S solver
         self.maxits = 40
-        ## Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$)
+        ## Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$;
+        ## see \ref doc_tokamaker_model_options_source)
         self.mode = 1
         ## Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta with steps limited at cell boundaries)
         self.trace_type = 3
         ## Rule for the plasma source and the plasma integrals in cells crossed by the LCFS (1 -> cut-cell quadrature:
         ## integrate over the part of each cell inside the LCFS, continuous in \f$ \psi \f$; 0 -> test each
-        ## quadrature point, the rule before cut cells)
+        ## quadrature point, the rule before cut cells; see \ref doc_gs_main_lcfs)
         self.lcfs_rule = 1
         ## Under-relaxation factor for NL fixed-point iteration
         self.urf = 0.2
         ## Convergence tolerance for NL solver
         self.nl_tol = 1.E-6
-        ## Minimum magnetic axis major radius, used to catch 'lost' equilibria
+        ## Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
         self.rmin = 0.0
         ## Maximum vertical range for limiter points, can be used to exclude complex diverter regions
+        ## (see \ref doc_tokamaker_model_options_lim)
         self.lim_zmax = 1.E99
         ## Weight for global F*F' targets when treated as soft constraints (negative for hard constraints)
         self.ffp_target_weight = -1.0
@@ -257,7 +256,9 @@ class tokamaker_settings:
         self.pp_target_weight = -1.0
         ## Weight for global O-point targets when treated as soft constraints (negative for hard constraints)
         self.opoint_target_weight = -1.0
-        ## File containing additional limiter points not included in mesh (default: 'none')
+        ## File containing additional limiter points not included in mesh (default: 'none'). These points
+        ## can be replaced after setup using \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()"
+        ## (see \ref doc_tokamaker_model_options_lim)
         self.limiter_file = None
         # Must be added last
         self._initialized = True
@@ -1851,7 +1852,14 @@ class TokaMaker():
             raise Exception(error_string.value)
 
     def update_settings(self):
-        '''! Update settings after changes to values in python'''
+        '''! Update settings after changes to values in python
+
+        @note Setup-only settings (`free_boundary`, `lim_zmax`, `limiter_file`, `dipole_mode`, `mirror_mode` and
+        `axis_regularity`)
+        cannot be changed after \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.setup_model "setup_model()". If any
+        of them differs from its value at setup an exception is raised and no settings are updated (see
+        \ref doc_tokamaker_model_options).
+        '''
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_set_settings(self._tMaker_ptr,ctypes.byref(self.settings.get_c_struct(self._oft_env)),error_string)
         if error_string.value != b'':
@@ -1869,6 +1877,44 @@ class TokaMaker():
         tokamaker_set_dipole_a(self._tMaker_ptr,a_exp,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+
+    def set_limiter_points(self,lim_pts):
+        r'''! Set limiter points that are not part of the mesh
+
+        The plasma boundary is set by the limiting point (largest \f$ \psi \f$) found over these points and
+        the mesh-based limiters (eg. the boundary of the plasma region), unless the plasma is diverted.
+        In mirror mode (`settings.mirror_mode = True`) mesh-based limiters are disabled, so at least one
+        point must be set before initializing, solving for, or loading an equilibrium
+        (see \ref doc_tokamaker_model_options_mirror).
+
+        Each call replaces any points set previously, including those loaded from `settings.limiter_file`.
+        Points can be changed between solves.
+
+        @note Must be called after \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.setup_model "setup_model()"
+        and again after any \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.reset "reset()".
+
+        @param lim_pts Limiter point locations as (R,Z) pairs [n,2] (a single point may be given as [2]),
+        each must lie within the plasma region (region 1); pass `None` or an empty array to remove all points
+        '''
+        if self.np == -1:
+            raise ValueError('Model not setup, "set_limiter_points" must be called after "setup_model"')
+        if lim_pts is None:
+            lim_pts = numpy.zeros((0,2))
+        lim_pts = numpy.array(lim_pts, dtype=numpy.float64)
+        if lim_pts.size == 0:
+            lim_pts = numpy.zeros((0,2))
+        lim_pts = numpy.ascontiguousarray(numpy.atleast_2d(lim_pts))
+        if (lim_pts.ndim != 2) or (lim_pts.shape[1] != 2):
+            raise IndexError('Incorrect shape of "lim_pts", should be [n,2]')
+        if not numpy.all(numpy.isfinite(lim_pts)):
+            raise ValueError('Limiter points must be finite')
+        npts = lim_pts.shape[0]
+        if npts == 0:
+            lim_pts = numpy.zeros((1,2)) # Placeholder, not used by Fortran when npts=0
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_set_limiter_pts(self._tMaker_ptr,npts,lim_pts,error_string)
+        if error_string.value != b'':
+            raise ValueError(error_string.value.decode())
 
     def set_mirror_slosh(self,n_exp=None,b_turn=None,z_throat=None):
         r'''! Update anisotropy exponent `a` when dipole mode is used, calling with no arguments

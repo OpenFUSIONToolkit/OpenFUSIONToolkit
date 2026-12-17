@@ -52,16 +52,6 @@ new meshes, see \ref doc_gs_main_mesh_ex.
 ### Mirror Equilibria
  - \subpage doc_tMaker_wham_ex2
 
-### Geometric axis regularity
-When the mesh touches the geometric axis (\f$ R=0 \f$), TokaMaker enforces regularity of \f$ \psi \f$ (\f$ \psi \sim R^2 \f$)
-with exact linear constraints in the cells touching the axis. This is controlled by `settings.axis_regularity`,
-which is off by default and should be enabled when precision near \f$ R=0 \f$ is needed: plasmas touching the axis, or
-conductors touching the axis whose eddy currents near the axis matter (e.g. the Dipole example vessel). It must be set
-before `setup_model()`; changes afterwards have no effect. For order 2 elements the constraint reduces axis cells to
-\f$ \psi = c R^2 \f$ (no \f$ Z \f$ variation), which degrades near-axis \f$ B_R \f$ over the first few cells; use
-order >= 3 with `axis_regularity` enabled (a warning is issued for order 2, and when the plasma touches the axis with
-`axis_regularity` disabled).
-
 ### Other workflows/examples
  - \subpage doc_tMaker_ITER_ex5
  - \subpage doc_tMaker_HBT_ex3
@@ -76,6 +66,11 @@ order >= 3 with `axis_regularity` enabled (a warning is issued for order 2, and 
 
 ### Deprecated workflows
  - \subpage doc_tMaker_ITER_ex4-legacy
+
+\section doc_gs_main_opts Model options
+Settings that change the model being solved (eg. free- or fixed-boundary, limiters, dipole and mirror configurations)
+are described in:
+ - \subpage doc_tokamaker_model_options
 
 \section doc_gs_main_conv Conventions
  - \subpage doc_tokamaker_current_conventions
