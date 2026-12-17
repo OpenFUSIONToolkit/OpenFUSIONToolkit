@@ -25,9 +25,10 @@ import numpy
 from scipy.interpolate import CubicSpline
 from scipy.optimize import brentq
 from .._interface import mu0
+from .cocos import NATIVE_COCOS, transform_factors
 
 ## @cond
-_TWO_PI = 2.0*numpy.pi
+_PSI = transform_factors(NATIVE_COCOS, 17)['PSI']
 ## @endcond
 
 
@@ -294,7 +295,7 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     b_max = with_axis('B_max', b_axis)
     b2 = bp2+f**2*inv_r2
     # Toroidal flux and volume by spline integration in psi_N
-    dpsi_full = _TWO_PI*dpsi_dpsin  # d(psi_IMAS)/d(psi_N)
+    dpsi_full = _PSI*dpsi_dpsin  # d(psi_IMAS)/d(psi_N)
     phi = numpy.sign(b0)*numpy.abs(CubicSpline(psi_n, q*dpsi_full).antiderivative()(psi_n))
     volume = CubicSpline(psi_n, dvdpsi*dpsi_dpsin).antiderivative()(psi_n)
     rho_tor = numpy.sqrt(numpy.abs(phi)/(numpy.pi*abs(b0)))
@@ -341,7 +342,7 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     outline = equil.trace_surf(psi_b)
     shape = _outline_shape(outline)
     dl = numpy.linalg.norm(numpy.diff(numpy.vstack((outline, outline[:1])), axis=0), axis=1).sum()
-    psi_bnd = _TWO_PI*surf['psi'][-1]
+    psi_bnd = _PSI*surf['psi'][-1]
     bnd = ts.boundary
     bnd.type = 1 if equil.diverted else 0
     bnd.outline.r = outline[:, 0]
@@ -364,9 +365,9 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     # plasma (inside the LCFS). LCFS area and surface are not written as only the padded surface is traced.
     gq = ts.global_quantities
     gq.ip = Ip
-    gq.psi_axis = _TWO_PI*psi_axis
+    gq.psi_axis = _PSI*psi_axis
     if _has_node(gq, 'psi_magnetic_axis'):  # DD >= 4.1; the field imas-python maps to DD 3 psi_axis
-        gq.psi_magnetic_axis = _TWO_PI*psi_axis
+        gq.psi_magnetic_axis = _PSI*psi_axis
     gq.psi_boundary = psi_bnd
     gq.magnetic_axis.r = r_axis
     gq.magnetic_axis.z = z_axis
@@ -378,7 +379,7 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     i_qmin = numpy.nanargmin(numpy.abs(q))
     gq.q_min.value = q[i_qmin]
     gq.q_min.psi_norm = psi_n[i_qmin]
-    gq.q_min.psi = _TWO_PI*(psi_axis+psi_n[i_qmin]*dpsi_dpsin)
+    gq.q_min.psi = _PSI*(psi_axis+psi_n[i_qmin]*dpsi_dpsin)
     gq.q_min.rho_tor_norm = rho_tor[i_qmin]/rho_tor[-1]
     gq.volume = vol
     gq.length_pol = dl
@@ -397,23 +398,23 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
         node.critical_type = ctype
         node.r = rn
         node.z = zn
-        node.psi = _TWO_PI*psin_abs
+        node.psi = _PSI*psin_abs
 
     # 1D profiles (psi_norm is normalized to the LCFS, as in the Data Dictionary)
     p1 = ts.profiles_1d
-    p1.psi = _TWO_PI*surf['psi']
+    p1.psi = _PSI*surf['psi']
     p1.psi_norm = psi_n
     p1.phi = phi
     p1.rho_tor = rho_tor
     p1.rho_tor_norm = rho_tor/rho_tor[-1]
     with numpy.errstate(divide='ignore', invalid='ignore'):
-        dpsi_drho = _TWO_PI/drho_dpsi  # d(psi_IMAS)/d(rho) = 2 pi / (d rho/d psi_TM)
+        dpsi_drho = _PSI/drho_dpsi  # d(psi_IMAS)/d(rho) = 2 pi / (d rho/d psi_TM)
     dpsi_drho[0] = 0.0
     p1.dpsi_drho_tor = dpsi_drho
     p1.f = f
-    p1.f_df_dpsi = ffp/_TWO_PI
+    p1.f_df_dpsi = ffp/_PSI
     p1.pressure = p
-    p1.dpressure_dpsi = pp/_TWO_PI
+    p1.dpressure_dpsi = pp/_PSI
     p1.q = q
     with numpy.errstate(divide='ignore', invalid='ignore'):
         shear = rho_tor/q*numpy.gradient(q, rho_tor)
@@ -422,9 +423,9 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     p1.j_phi = j_phi
     p1.j_parallel = j_par
     p1.volume = volume
-    p1.dvolume_dpsi = dvdpsi/_TWO_PI
+    p1.dvolume_dpsi = dvdpsi/_PSI
     p1.rho_volume_norm = numpy.sqrt(volume/volume[-1])
-    p1.dvolume_drho_tor = dvdpsi*dpsi_drho/_TWO_PI
+    p1.dvolume_drho_tor = dvdpsi*dpsi_drho/_PSI
     p1.area = area
     p1.darea_dpsi = CubicSpline(psi_n, area).derivative()(psi_n)/dpsi_full
     p1.surface = surface
@@ -473,7 +474,7 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     p2.grid_type.description = 'Cylindrical R,Z ala eqdsk'
     p2.grid.dim1 = rg
     p2.grid.dim2 = zg  # r and z are redundant for a rectangular grid (DD), so not written
-    p2.psi = _TWO_PI*psi2d
+    p2.psi = _PSI*psi2d
     p2.b_field_r = b2d[:, :, 0]
     p2.b_field_phi = b2d[:, :, 1]
     p2.b_field_z = b2d[:, :, 2]
@@ -485,7 +486,7 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     order = numpy.mod(-numpy.arange(nth), nth)
     r_inv = surf['R'][:, order]
     z_inv = surf['Z'][:, order]
-    theta = numpy.linspace(0.0, _TWO_PI, nth, endpoint=False)
+    theta = numpy.linspace(0.0, 2.0*numpy.pi, nth, endpoint=False)
     pts = numpy.column_stack((r_inv.reshape(-1), z_inv.reshape(-1)))
     b_inv = numpy.asarray(equil.get_field_eval('B').eval(pts)).reshape(npsi, nth, 3)
     ts.profiles_2d.resize(2, keep=True)
@@ -500,7 +501,7 @@ def _fill_equilibrium_slice(ts, equil, b0, r0, npsi, nr, nz, ntheta, lcfs_pad, p
     p2.r = r_inv
     p2.z = z_inv
     p2.theta = numpy.broadcast_to(theta, (npsi, nth)).copy()
-    p2.psi = numpy.broadcast_to(_TWO_PI*surf['psi'][:, None], (npsi, nth)).copy()
+    p2.psi = numpy.broadcast_to(_PSI*surf['psi'][:, None], (npsi, nth)).copy()
     p2.b_field_r = b_inv[:, :, 0]
     p2.b_field_phi = b_inv[:, :, 1]
     p2.b_field_z = b_inv[:, :, 2]
@@ -727,11 +728,11 @@ def profiles_from_imas(source, time=None):
         ib = 0
     else:
         ib = _nearest(source.time, float(ts.time))
-    # COCOS 17 -> 7: d/dpsi gains a factor 2 pi (the normalization removes it again, and the overall scale
+    # COCOS 17 -> 7: d/dpsi gains a factor 2 pi (_PSI) (the normalization removes it again, and the overall scale
     # is set by the targets)
     profiles = {}
     for key, vals in (('ffp_prof', p1.f_df_dpsi), ('pp_prof', p1.dpressure_dpsi)):
-        x, y = _to_edge(psi_n, _normalized(_TWO_PI*numpy.asarray(vals)))
+        x, y = _to_edge(psi_n, _normalized(_PSI*numpy.asarray(vals)))
         profiles[key] = {'type': 'linterp', 'x': x, 'y': y}
     out = {
         'profiles': profiles,
