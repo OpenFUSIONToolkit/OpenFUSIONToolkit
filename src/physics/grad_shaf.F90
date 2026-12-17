@@ -3626,6 +3626,10 @@ NULLIFY(atmp,btmp,b2tmp,b3tmp,qpts,qwts)
 call b%set(0.d0)
 call b2%set(0.d0)
 call b3%set(0.d0)
+itor_ffp=0.d0
+itor_press=0.d0
+estore=0.d0
+dflux_ffp=0.d0
 IF(.NOT.self%has_plasma)RETURN
 device=>self%device
 CALL b%get_local(btmp)
@@ -3639,11 +3643,6 @@ IF(ASSOCIATED(self%P_ani))THEN
 ELSE
   NULLIFY(bcross_kappa_fun%u)
 END IF
-!---
-itor_ffp=0.d0
-itor_press=0.d0
-estore=0.d0
-dflux_ffp=0.d0
 !---Rule for the plasma integrals at the LCFS (see gs_plasma_rule_setup)
 CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
 !---Cells are processed in a conflict-free order (see oft_asm_plan) and the integrals are

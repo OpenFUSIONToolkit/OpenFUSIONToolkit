@@ -1038,6 +1038,8 @@ IF(.NOT.ASSOCIATED(mat%mat))THEN
     CALL gs_mat_create(self%gs_device%fe_rep,mat%mat)
     ALLOCATE(mat%lim_nodes(lag_rep%nce),mat%lim_vals(a%n,lag_rep%nce))
     ALLOCATE(mat%ax_nodes(lag_rep%nce),mat%ax_vals(a%n,lag_rep%nce))
+    mat%lim_vals=0.d0
+    mat%ax_vals=0.d0
 ELSE
     CALL mat%mat%zero
     mat%lim_vals=0.d0
