@@ -145,6 +145,7 @@ integer(i4), intent(in) :: cell !< Cell for interpolation
 real(r8), intent(in) :: f(:) !< Position in cell in logical coord [4]
 real(r8), intent(in) :: gop(3,4) !< Logical gradient vectors at f [3,4]
 real(r8), intent(out) :: val(:) !< Reconstructed field at f [1]
+real(r8), parameter :: gs_eq_axis_tol=1.d-8 !< Tolerance for points considered on the R=0 axis
 real(r8) :: rz(2),f_tri(3),goptmp(3,3),pt(3),b_axi(3),rhat(2),that(2)
 DEBUG_STACK_PUSH
 !---
@@ -155,15 +156,21 @@ pt=self%mesh%log2phys(cell,f)
 IF(self%cyl_axis==1)THEN
   rz(1)=SQRT(SUM(pt([2,3])**2))
   rz(2)=pt(1)
-  rhat=pt([2,3])/rz(1)
+  rhat=pt([2,3])
 ELSE IF(self%cyl_axis==2)THEN
   rz(1)=SQRT(SUM(pt([1,3])**2))
   rz(2)=pt(2)
-  rhat=pt([1,3])/rz(1)
+  rhat=pt([1,3])
 ELSE IF(self%cyl_axis==3)THEN
   rz(1)=SQRT(SUM(pt([1,2])**2))
   rz(2)=pt(3)
-  rhat=pt([1,2])/rz(1)
+  rhat=pt([1,2])
+END IF
+!---Radial unit vector; on the axis (R=0) the horizontal field vanishes (regular limit)
+IF(rz(1)>gs_eq_axis_tol)THEN
+  rhat=rhat/rz(1)
+ELSE
+  rhat=0.d0
 END IF
 that=[-rhat(2),rhat(1)]
 !---Get logical position on TRI-MESH
