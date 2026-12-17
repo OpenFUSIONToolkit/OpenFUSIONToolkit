@@ -23,7 +23,7 @@ def run_axis_conductor_case(fe_order,mp_q):
     gs_mesh = gs_Domain(rextent=1.2,zextents=[-0.8,0.8])
     gs_mesh.define_region('air',0.15,'boundary')
     gs_mesh.define_region('plasma',0.1,'plasma')
-    gs_mesh.define_region('plate',0.04,'conductor',eta=1.E-5)
+    gs_mesh.define_region('plate',0.02,'conductor',eta=1.E-5)  # resolution gives >= 2 edges on the axis
     gs_mesh.define_region('coil',0.05,'coil',nTurns=10)
     gs_mesh.add_rectangle(0.5,0.0,0.6,0.4,'plasma')
     gs_mesh.add_rectangle(0.5,0.45,1.0,0.05,'plate')   # R in [0,1.0], Z in [0.425,0.475]; touches R=0
