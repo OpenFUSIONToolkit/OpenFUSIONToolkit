@@ -1054,7 +1054,6 @@ IF(nmax>0)THEN
   !---Edge slope constraints
   DO ic=1,smesh%nc
     IF(self%axis_cell(ic)==0)CYCLE
-    IF(self%ignore_rmask(smesh%reg(ic)))CYCLE
     CALL self%fe_rep%ncdofs(ic,cdofs)
     DO le=1,3
       ed=ABS(smesh%lce(le,ic))
@@ -1104,7 +1103,6 @@ IF(nmax>0)THEN
     nr=order-2
     DO ic=1,smesh%nc
       IF(self%axis_cell(ic)/=2)CYCLE
-      IF(self%ignore_rmask(smesh%reg(ic)))CYCLE
       CALL self%fe_rep%ncdofs(ic,cdofs)
       !---Find axis edge
       la=0
@@ -5423,8 +5421,8 @@ DO i=1,npts
   CALL psi_eval%interp(cell,f,goptmp,psitmp)
   CALL psi_geval%interp(cell,f,goptmp,gpsitmp)
   !---
-  IF(pts(1,i)<gs_axis_tol)THEN
-    ! Regular limit on the axis (psi=0 on axis)
+  IF((pts(1,i)<gs_axis_tol).AND.(device%axis_ncons>0))THEN
+    ! Regular limit on the axis when regularity constraints are active (psi=0 on axis)
     CALL psi_g2eval%interp(cell,f,goptmp,d2psi)
     B([1,3])=[-d2psi(2),d2psi(1)]
   ELSE
@@ -6341,8 +6339,8 @@ END IF
 CALL self%psi_eval%interp(cell,f,gop,psitmp)
 CALL self%psi_geval%interp(cell,f,gop,gpsitmp)
 ! Evaluate B-field
-IF(pt(1)<gs_axis_tol)THEN
-  ! Regular limit on the axis (psi=0 on axis): B_R = -d2psi/dRdZ, B_Z = d2psi/dR2
+IF((pt(1)<gs_axis_tol).AND.(self%equil%device%axis_ncons>0))THEN
+  ! Regular limit on the axis when regularity constraints are active (psi=0 on axis): B_R = -d2psi/dRdZ, B_Z = d2psi/dR2
   CALL self%psi_g2eval%interp(cell,f,gop,d2psi)
   btmp(1)=-self%equil%psiscale*d2psi(2)
   btmp(3)=self%equil%psiscale*d2psi(1)
@@ -7503,6 +7501,11 @@ END IF
 IF(ASSOCIATED(self%mop_axis))THEN
   CALL self%mop_axis%delete()
   DEALLOCATE(self%mop_axis)
+END IF
+IF(ASSOCIATED(self%dels_full))THEN
+  CALL self%dels_full%delete()
+  DEALLOCATE(self%dels_full)
+  NULLIFY(self%dels_full)
 END IF
 end subroutine factory_destroy
 !------------------------------------------------------------------------------

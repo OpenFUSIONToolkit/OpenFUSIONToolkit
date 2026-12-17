@@ -41,9 +41,11 @@ def run_axis_conductor_case(fe_order,mp_q):
     fe = eq_vac.get_field_eval('dPSI')
     plate = mygs._cond_dict['PLATE']['reg_id']
     plate_cells = mygs.reg == plate
-    plate_verts = np.unique(mygs.lc[plate_cells,:])
+    # `mygs.r`/`mygs.lc` are the tessellation of the mesh at the FE order, so `r` holds every FE node (vertex, edge and
+    # interior) in FE-node order and `lc` is the sub-triangulation connecting all of them; `reg` is per sub-triangle.
+    plate_nodes = np.unique(mygs.lc[plate_cells,:])
     dpsi = np.zeros((mygs.r.shape[0],))
-    for i in plate_verts:
+    for i in plate_nodes:
         if mygs.r[i,0] > 1.E-6:
             dpsi[i] = fe.eval(mygs.r[i,:2])[1]
     # Eddy currents
@@ -72,8 +74,7 @@ def run_axis_conductor_case(fe_order,mp_q):
             nedge += 1
             edge_err = max(edge_err,abs(psi_eval.eval(mid)[0]-psi[ib]/4.0)/max(abs(psi[ib]),1.E-30))
     # Axial field on the axis versus the first off-axis point (must be finite and continuous)
-    axis_pts = np.unique(mygs.lc[plate_cells,:])
-    axis_pts = axis_pts[mygs.r[axis_pts,0] < 1.E-9]
+    axis_pts = plate_nodes[mygs.r[plate_nodes,0] < 1.E-9]
     bz_err = 0.0
     for i in axis_pts:
         b0 = B_eval.eval(mygs.r[i,:2])
@@ -81,7 +82,7 @@ def run_axis_conductor_case(fe_order,mp_q):
         bz_err = max(bz_err,abs(b0[2]-b1[2])/max(abs(b1[2]),1.E-30))
     # Eddy current density: the value on the axis must not spike relative to the rest of the plate
     _, jtor = mygs.get_conductor_currents(psi)
-    off_axis = plate_verts[mygs.r[plate_verts,0] > 1.E-9]
+    off_axis = plate_nodes[mygs.r[plate_nodes,0] > 1.E-9]
     j_ratio = np.abs(jtor[axis_pts]).max()/np.abs(jtor[off_axis]).max()
     mp_q.put([edge_err,bz_err,j_ratio,nedge,axis_pts.shape[0]])
     oftpy_dump_cov()
