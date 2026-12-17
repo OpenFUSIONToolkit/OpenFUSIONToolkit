@@ -8,9 +8,17 @@ import os
 import pytest
 import numpy as np
 from tokamaker_testing import (mp_run, validate_dict, validate_eqdsk, validate_ifile, ifile_errors, ITER_eq_dict, test_dir,
-                               create_ITER_mesh, setup_ITER_gs, set_ITER_constraints, solve_ITER_eq)
+                               create_ITER_mesh, setup_ITER_gs, set_ITER_constraints, solve_ITER_eq, ifile_q_geom)
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
+
+# Relative error of q recomputed from adaptive i-file geometry (theta_sampling='adaptive', default weight, ntheta=129)
+# against the file q, for surfaces with normalized flux <= 0.9 (5.5E-5 order 2, 1.4E-6 order 3) and the outermost surface
+# (lcfs_pad=0.001; 5.6E-5 order 2, 1.5E-5 order 3, bound about 2.7x the larger), where uniform angles give 8E-3; the
+# max/min polar-angle spacing of the shared angles was 14.4 (both orders), bound 10
+QGEOM_CORE_TOL = 2.E-4
+ADAPT_QGEOM_EDGE_TOL = 1.5E-4
+ADAPT_DTHETA_RATIO_MIN = 10.0
 
 
 def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
@@ -61,11 +69,19 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                 mp_q.put([{'Tau_w': eig_vals[:5]}])
             oftpy_dump_cov()
             return
+        no_bounds = None
+        if test_type == 'ifile_theta':
+            # Before the solve there are no plasma bounds, so adaptive sampling (contour method only) must refuse
+            no_bounds = ifile_adaptive_unsolved(mygs)
         set_ITER_constraints(mygs)
         try:
             EQ_obj, nl_its = solve_ITER_eq(mygs)
         except ValueError:
             mp_q.put(None)
+            return
+        if test_type == 'trace_open':
+            mp_q.put([trace_open_checks(mygs)])
+            oftpy_dump_cov()
             return
         if test_type.startswith('stab'):
             if test_type == 'stab_dep':
@@ -91,6 +107,12 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                 sim_time, _, _, _, _ = mygs.step_td(sim_time,dt)
             psi1 = mygs.get_psi(False)
             mp_q.put([{'gamma': growth_rates[:5], 'nl_change': np.linalg.norm(psi1-psi0)}])
+            oftpy_dump_cov()
+            return
+        if test_type == 'ifile_theta':
+            info = ITER_ifile_theta(mygs)
+            info['adapt_no_bounds'] = no_bounds
+            mp_q.put([info])
             oftpy_dump_cov()
             return
         mygs.save_eqdsk('test.eqdsk',lcfs_pressure=6.E4)
@@ -123,6 +145,200 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
     eq_info['ifile_psi_err_axis'] = ifile_errors(mygs,'tokamaker_axis.ifile')['ifile_psi_err']
     mp_q.put([eq_info])
     oftpy_dump_cov()
+
+
+def region_boundary_distance(mygs,pt):
+    # Distance from a point to the nearest edge of the plasma region (region 1) boundary
+    edges = {}
+    for cell in range(mygs.lc.shape[0]):
+        for i in range(3):
+            edge = tuple(sorted((mygs.lc[cell,i],mygs.lc[cell,(i+1)%3])))
+            edges.setdefault(edge,[]).append(mygs.reg[cell] == 1)
+    dmin = 1.E99
+    for edge, in_plasma in edges.items():
+        if sum(in_plasma) != 1:
+            continue
+        a = mygs.r[edge[0],:2]
+        b = mygs.r[edge[1],:2]
+        frac = np.clip(np.dot(pt-a,b-a)/np.dot(b-a,b-a),0.0,1.0)
+        dmin = min(dmin,np.linalg.norm(pt-(a+frac*(b-a))))
+    return dmin
+
+
+def trace_open_checks(mygs):
+    # Open field lines outside the LCFS traced to the boundary of the plasma region (see test_ITER_trace_open)
+    results = {}
+    psi_eval = mygs.get_field_eval('PSI')
+    B_eval = mygs.get_field_eval('B')
+    psi_lcfs, psi_axis = mygs.psi_bounds
+    psi_target = psi_axis + 1.03*(psi_lcfs-psi_axis)
+    pts_f, l_f, err_f, info_f = mygs.trace_open_surf(psi=1.03,direction='forward',full_output=True)
+    pts_b, l_b, err_b = mygs.trace_open_surf(psi=1.03,direction='backward')
+    pts, l_par, err = mygs.trace_open_surf(psi=1.03,direction='both')
+    results['success'] = bool(err_f == 0 and err_b == 0 and err == 0)
+    # Start on the outboard midplane on the requested surface, with the flux constant along the field line
+    results['start_err'] = [abs(pts_f[0,1]-mygs.o_point[1]), abs(psi_eval.eval(pts_f[0])[0]-psi_target)/abs(psi_axis-psi_lcfs),
+                            np.linalg.norm(info_f['pt']-pts_f[0]), abs(info_f['psi']-1.03)]
+    results['outboard'] = bool(pts_f[0,0] > mygs.o_point[0])
+    results['psi_spread'] = max(abs(psi_eval.eval(pt)[0]-psi_target) for pt in pts)/abs(psi_axis-psi_lcfs)
+    # Both ends lie on the boundary of the plasma region
+    results['end_dist'] = [region_boundary_distance(mygs,pts[0]), region_boundary_distance(mygs,pts[-1])]
+    # "both" joins the backward and forward traces at the starting point, with the length along the field line
+    # increasing from the backward end to the forward end and zero at the starting point
+    results['both_consistent'] = bool(np.array_equal(pts,np.vstack((pts_b[:0:-1],pts_f)))
+                                      and np.array_equal(l_par,np.r_[l_b[:0:-1],l_f]))
+    results['l_par_monotonic'] = bool(np.all(np.diff(l_par) > 0.0) and l_f[0] == 0.0 and l_b[0] == 0.0)
+    # Length along the field line agrees with dL = |B|/|B_p| dl_pol integrated along the traced points
+    B_mid = np.array([B_eval.eval((pts[i]+pts[i+1])/2.0) for i in range(pts.shape[0]-1)])
+    dl_pol = np.linalg.norm(np.diff(pts,axis=0),axis=1)
+    l_par_pts = np.sum(np.linalg.norm(B_mid,axis=1)/np.sqrt(B_mid[:,0]**2+B_mid[:,2]**2)*dl_pol)
+    results['l_par_err'] = abs(l_par_pts-(l_par[-1]-l_par[0]))/(l_par[-1]-l_par[0])
+    # Starting from the same point given as [R,Z] traces the same field line and returns its flux
+    pts_pt, l_pt, _, info_pt = mygs.trace_open_surf(pt=pts_f[0],direction='forward',full_output=True)
+    results['pt_consistent'] = bool(np.array_equal(pts_pt,pts_f) and np.array_equal(l_pt,l_f)
+                                    and np.array_equal(info_pt['pt'],pts_f[0]) and abs(info_pt['psi']-1.03) < 1.E-8)
+    results['ends'] = [pts[0,0], pts[0,1], pts[-1,0], pts[-1,1]]
+    results['L_par'] = [l_par[0], l_par[-1]]
+    # Poloidal arc length of the backward and forward traces
+    results['l_pol'] = [-np.sum(np.linalg.norm(np.diff(pts_b,axis=0),axis=1)),
+                        np.sum(np.linalg.norm(np.diff(pts_f,axis=0),axis=1))]
+    # Traces reaching the maximum number of steps return the partial trace, flagged by its number of steps
+    pts_m, l_m, err_m = mygs.trace_open_surf(psi=1.03,direction='backward',maxsteps=100)
+    pts_mb, _, err_mb = mygs.trace_open_surf(psi=1.03,direction='both',maxsteps=100)
+    results['maxsteps'] = bool(pts_b.shape[0] > 101 and err_m == 100 and pts_m.shape == (101,2) and l_m.shape == (101,)
+                               and np.array_equal(pts_m,pts_b[:101]) and np.array_equal(l_m,l_b[:101])
+                               and err_mb >= 100 and err_mb == pts_mb.shape[0]-1)
+    # Invalid starting locations return negative error flags
+    errors = []
+    for kwargs, err_exp in (({'pt': mygs.o_point+[0.5,0.0]}, -6), # Inside the LCFS
+                            ({'pt': [1.0,0.0]}, -5), # Outside the plasma region
+                            ({'psi': 1.2}, -7)): # Beyond the wall on the outboard midplane
+        pts_e, l_e, err_e = mygs.trace_open_surf(**kwargs)
+        errors.append(pts_e is None and l_e is None and err_e == err_exp)
+    # Invalid arguments and tracer type raise an exception
+    def raises_value_error(**kwargs):
+        try:
+            mygs.trace_open_surf(**kwargs)
+        except ValueError:
+            return True
+        return False
+    errors.append(raises_value_error(psi=0.9)) # Inside the LCFS
+    errors.append(raises_value_error(pt=[-1.0,0.0])) # Negative R
+    errors.append(raises_value_error(psi=1.03,maxsteps=99)) # Too few steps
+    mygs.settings.trace_type = 1
+    mygs.update_settings()
+    errors.append(raises_value_error(psi=1.03)) # LSODE tracer
+    mygs.settings.trace_type = 3
+    mygs.update_settings()
+    # With zero flux the plasma bounds are equal (finite) and not usable: "psi" raises an exception, the flux of a
+    # "pt" start is undefined, and the trace stalls as there is no poloidal field
+    mygs.set_psi(np.zeros_like(mygs.get_psi(False)),update_bounds=True)
+    errors.append(mygs.psi_bounds[0] == mygs.psi_bounds[1])
+    errors.append(raises_value_error(psi=1.03))
+    pts_e, _, err_e, info_e = mygs.trace_open_surf(pt=pts_f[0],full_output=True)
+    errors.append(pts_e is None and err_e == -3 and info_e['psi'] is None)
+    results['errors'] = errors
+    return results
+
+
+def ifile_adaptive_unsolved(mygs):
+    """save_ifile(theta_sampling='adaptive') on an equilibrium without plasma bounds (not solved): 'ok' if it raises the
+    contour-method error and writes no file, else what happened"""
+    if os.path.exists('ifile_nobounds.ifile'):
+        os.remove('ifile_nobounds.ifile')
+    try:
+        mygs.save_ifile('ifile_nobounds.ifile',npsi=16,ntheta=33,theta_sampling='adaptive')
+        result = 'no error'
+    except Exception as e:
+        result = '{0}: {1}'.format(type(e).__name__,e)
+        if ("theta_sampling='adaptive' requires the contour method" in str(e)) and (not os.path.exists('ifile_nobounds.ifile')):
+            result = 'ok'
+    return result
+
+
+def ITER_ifile_theta(mygs):
+    """i-files with uniform and adaptive poloidal angles and explicit radial nodes, and their checks"""
+    from OpenFUSIONToolkit.TokaMaker.util import read_ifile
+    info = {}
+    def same_bytes(file1,file2):
+        with open(file1,'rb') as fid1, open(file2,'rb') as fid2:
+            return fid1.read() == fid2.read()
+    # The default is uniform angles: same bytes as explicit 'uniform', which ignores the adaptive weight
+    mygs.save_ifile('ifile_default.ifile',npsi=64,ntheta=129,lcfs_pad=0.001,psi_bounds=True,profile_derivs=True)
+    mygs.save_ifile('ifile_uniform.ifile',npsi=64,ntheta=129,lcfs_pad=0.001,psi_bounds=True,profile_derivs=True,theta_sampling='uniform')
+    mygs.save_ifile('ifile_uniform2.ifile',npsi=64,ntheta=129,lcfs_pad=0.001,psi_bounds=True,profile_derivs=True,
+                    theta_sampling='uniform',adaptive_weight=2.0)
+    info['default_is_uniform'] = same_bytes('ifile_default.ifile','ifile_uniform.ifile')
+    info['uniform_same_bytes'] = same_bytes('ifile_uniform.ifile','ifile_uniform2.ifile')
+    _, diverted = mygs.get_xpoints()
+    info['diverted'] = bool(diverted)
+    # q recomputed from the file geometry, uniform in the file label, against the file q
+    ifile_u = read_ifile('ifile_uniform.ifile')
+    R0, Z0 = ifile_u['R'][0,0], ifile_u['Z'][0,0]
+    qrel_u = np.abs(ifile_q_geom(mygs,ifile_u)/ifile_u['q'][1:]-1.0)
+    xn = (ifile_u['psi'][1:]-ifile_u['psi_bounds'][0])/(ifile_u['psi_bounds'][1]-ifile_u['psi_bounds'][0])
+    info['qgeom_err_uniform_edge'] = qrel_u[-1]
+    # Adaptive sampling: polar angles set on the outermost surface (no X-point information), the same on every surface
+    mygs.save_ifile('ifile_adapt.ifile',npsi=64,ntheta=129,lcfs_pad=0.001,psi_bounds=True,profile_derivs=True,theta_sampling='adaptive')
+    ifile_a = read_ifile('ifile_adapt.ifile')
+    info['adapt_psi_err'] = ifile_errors(mygs,'ifile_adapt.ifile')['ifile_psi_err']
+    theta_a = np.mod(np.arctan2(ifile_a['Z'][1:,:-1]-Z0,ifile_a['R'][1:,:-1]-R0),2.0*np.pi)
+    info['adapt_theta0'] = np.max(np.abs(np.arctan2(ifile_a['Z'][1:,0]-Z0,ifile_a['R'][1:,0]-R0)))
+    theta_a[:,0] = 0.0
+    info['adapt_theta_shared'] = np.max(np.abs(theta_a-theta_a[-1:,:]))
+    info['adapt_theta_monotone'] = bool(np.all(np.diff(theta_a,axis=1) > 0.0))
+    info['adapt_periodic'] = bool(np.array_equal(ifile_a['R'][:,0],ifile_a['R'][:,-1]) and np.array_equal(ifile_a['Z'][:,0],ifile_a['Z'][:,-1]))
+    info['adapt_same_profiles'] = bool(all(np.array_equal(ifile_u[key],ifile_a[key]) for key in ('psi','f','p','ffp','pp','psi_bounds')))
+    info['adapt_q_diff'] = np.max(np.abs(ifile_a['q']-ifile_u['q'])/np.abs(ifile_u['q']))
+    dtheta = np.diff(np.r_[theta_a[-1],2.0*np.pi])
+    info['adapt_dtheta_ratio'] = np.max(dtheta)/np.min(dtheta)
+    qrel_a = np.abs(ifile_q_geom(mygs,ifile_a)/ifile_a['q'][1:]-1.0)
+    info['qgeom_err_adapt_core'] = np.max(qrel_a[xn <= 0.9])
+    info['qgeom_err_adapt_edge'] = qrel_a[-1]
+    # Spacing floor of adaptive sampling at extreme settings (last surface 1E-6 from the separatrix, c = 10, ntheta 4097;
+    # the rule alone gives about 0.003 of the uniform spacing here): no spacing below 0.005 of uniform, finite points on their surfaces
+    mygs.save_ifile('ifile_adapt_floor.ifile',ntheta=4097,psi_nodes=[0.0,0.5,0.9,0.99,0.999,0.9999,0.99999,0.999999],psi_bounds=True,
+                    profile_derivs=True,theta_sampling='adaptive',adaptive_weight=10.0)
+    ifile_f = read_ifile('ifile_adapt_floor.ifile')
+    theta_f = np.mod(np.arctan2(ifile_f['Z'][-1,:-1]-Z0,ifile_f['R'][-1,:-1]-R0),2.0*np.pi)
+    theta_f[0] = 0.0
+    info['adapt_floor_dtheta_min'] = np.min(np.diff(np.r_[theta_f,2.0*np.pi]))/(2.0*np.pi/4096)
+    info['adapt_floor_finite'] = bool(np.all(np.isfinite(ifile_f['R'])) and np.all(np.isfinite(ifile_f['Z'])))
+    info['adapt_floor_psi_err'] = ifile_errors(mygs,'ifile_adapt_floor.ifile')['ifile_psi_err']
+    # Explicit radial nodes are honored (and override npsi, lcfs_pad, pack_lcfs, axis_pack)
+    nodes = np.r_[0.0, np.logspace(-4,-1,7), np.linspace(0.2,0.9,8), 1.0-np.logspace(-1.5,-3,6)]
+    mygs.save_ifile('ifile_nodes.ifile',npsi=17,lcfs_pad=0.05,pack_lcfs=False,axis_pack=1.E-3,ntheta=65,psi_bounds=True,profile_derivs=True,
+                    psi_nodes=nodes)
+    ifile_n = read_ifile('ifile_nodes.ifile')
+    xn = (ifile_n['psi']-ifile_n['psi_bounds'][0])/(ifile_n['psi_bounds'][1]-ifile_n['psi_bounds'][0])
+    info['nodes_npsi'] = int(ifile_n['npsi'])
+    info['nodes_err'] = np.max(np.abs(xn-nodes))
+    info['nodes_psi_err'] = ifile_errors(mygs,'ifile_nodes.ifile')['ifile_psi_err']
+    # Invalid input is rejected with the error of the check it fails, and no file is written. Arguments checked in Python
+    # raise ValueError (the removed options 'auto' and 'xpoint' included); the adaptive weight is checked by the Fortran
+    # writer, whose message comes back as Exception.
+    # Each case is a separate check (own message), so a crash, a tracing failure or a ctypes error does not pass.
+    info['bad_input'] = []
+    for kwargs, err_type, err_text in (
+            ({'theta_sampling': 'polar'}, ValueError, "theta_sampling must be 'uniform' or 'adaptive'"),
+            ({'theta_sampling': 'auto'}, ValueError, "theta_sampling must be 'uniform' or 'adaptive'"),
+            ({'theta_sampling': 'xpoint'}, ValueError, "theta_sampling must be 'uniform' or 'adaptive'"),
+            ({'psi_nodes': [0.0, 0.5]}, ValueError, 'at least 3 values'),
+            ({'psi_nodes': [0.1, 0.5, 0.9]}, ValueError, 'psi_nodes[0] must be 0'),
+            ({'psi_nodes': [0.0, 0.5, 0.5, 0.9]}, ValueError, 'strictly increasing'),
+            ({'psi_nodes': [0.0, 0.5, 1.0]}, ValueError, 'inside the LCFS'),
+            ({'theta_sampling': 'adaptive', 'adaptive_weight': -1.0}, Exception, 'adapt_wt')):
+        if os.path.exists('ifile_bad.ifile'):
+            os.remove('ifile_bad.ifile')
+        try:
+            mygs.save_ifile('ifile_bad.ifile',npsi=16,ntheta=33,**kwargs)
+            result = 'no error'
+        except Exception as e:
+            result = '{0}: {1}'.format(type(e).__name__,e)
+            if (type(e) is err_type) and (err_text in str(e)) and (not os.path.exists('ifile_bad.ifile')):
+                result = 'ok'
+        info['bad_input'].append('{0} -> {1}'.format(kwargs,result))
+    return info
 
 
 def ITER_eq_dict_helicity(helicity):
@@ -201,6 +417,23 @@ def test_ITER_eq(order,helicity):
     results = mp_run(run_ITER_case,(1.0,(order,),'',helicity))
     assert validate_dict(results,eq_dict)
     assert validate_eqdsk('tokamaker.eqdsk','ITER_test.eqdsk',helicity)
+    # The native file is COCOS 7. Read in that convention, and after conversion to indices that differ from it
+    # in each sign of Table I of Sauter and Medvedev (2013) and in the 2 pi factor, the q column has the sign
+    # sigma_rhotp*sign(Ip*B0), the traced q has the sign of the q column and the enclosed current has the sign
+    # of Ip; converting back to COCOS 7 restores the native data exactly where only signs change
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import read_geqdsk
+    eq7 = read_geqdsk(os.path.join(test_dir,'tokamaker.eqdsk'),cocos=7)
+    sigma_rhotp = {7: 1, 1: 1, 2: 1, 3: -1, 8: 1, 17: 1} # Table I
+    for cocos in (7,1,2,3,8,17):
+        eq = eq7 if cocos == 7 else eq7.cocosify(cocos,copy=True)
+        assert np.all(np.sign(eq._raw['QPSI']) == sigma_rhotp[cocos]
+                      *np.sign(eq._raw['CURRENT']*eq._raw['BCENTR'])), cocos
+        assert np.all(np.sign(eq.q_profile[1:-1]) == np.sign(eq._raw['QPSI'][0])), cocos
+        assert np.sign(eq.averages['ip'][-1]) == np.sign(eq._raw['CURRENT']), cocos
+        if cocos < 10:
+            eq_rt = eq.cocosify(7,copy=True)
+            for key in ('SIMAG','SIBRY','PSIRZ','PPRIME','FFPRIM','FPOL','BCENTR','CURRENT','QPSI'):
+                assert np.array_equal(eq_rt._raw[key],eq7._raw[key]), (cocos,key)
     assert validate_ifile('tokamaker.ifile','ITER_test.ifile',helicity)
     # Optional records are written only on request and leave the others unchanged
     ifile = read_ifile(os.path.join(test_dir,'tokamaker.ifile'))
@@ -230,6 +463,69 @@ def test_ITER_eq(order,helicity):
 
 @pytest.mark.coverage
 @pytest.mark.parametrize("order", (2,3))
+def test_ITER_ifile_theta(order):
+    '''i-file poloidal sampling and explicit radial nodes on the ITER equilibrium: the default writes the same bytes as
+    'uniform', which ignores the adaptive weight; adaptive points lie on their flux surfaces at angles shared by all
+    surfaces (monotone, periodic end point repeated), with the same flux grid, profiles and q as uniform sampling; q
+    recomputed from the file geometry (uniform in the file label) agrees with the file q, better than uniform angles at
+    the outermost surface; adaptive sampling keeps its spacing floor at extreme settings; explicit radial nodes are
+    honored; invalid input (including the removed options 'auto' and 'xpoint') is rejected; adaptive sampling without
+    plasma bounds (before the solve) fails with the contour-method error and writes no file'''
+    results = mp_run(run_ITER_case,(1.0,(order,),'ifile_theta',1.0))
+    assert results is not None
+    info = results[0]
+    assert info['default_is_uniform']
+    assert info['uniform_same_bytes']
+    assert info['diverted']
+    assert info['adapt_psi_err'] < 1.E-10
+    assert info['adapt_theta0'] < 1.E-12
+    assert info['adapt_theta_shared'] < 1.E-9
+    assert info['adapt_theta_monotone'] and info['adapt_periodic']
+    assert info['adapt_same_profiles']
+    assert info['adapt_q_diff'] < 1.E-12
+    assert info['adapt_dtheta_ratio'] > ADAPT_DTHETA_RATIO_MIN
+    assert info['qgeom_err_adapt_core'] < QGEOM_CORE_TOL
+    assert info['qgeom_err_adapt_edge'] < ADAPT_QGEOM_EDGE_TOL
+    assert info['qgeom_err_adapt_edge'] < 0.1*info['qgeom_err_uniform_edge']
+    assert info['nodes_npsi'] == 22
+    assert info['nodes_err'] < 1.E-12
+    assert info['nodes_psi_err'] < 1.E-10
+    assert all(case.endswith('-> ok') for case in info['bad_input']), info['bad_input']
+    assert info['adapt_no_bounds'] == 'ok', info['adapt_no_bounds']
+    assert info['adapt_floor_finite']
+    assert info['adapt_floor_dtheta_min'] > 0.005*(1.0-1.E-6)
+    assert info['adapt_floor_psi_err'] < 1.E-10
+
+
+def test_ifile_psi_nodes_geometric():
+    '''Radial node helper for save_ifile(psi_nodes=...): node count, endpoints, strictly increasing, linear core ending
+    at psi_break, constant ratio of 1-psi in the geometric part, continuous spacing at the break by default, explicit
+    ncore honored, invalid input rejected'''
+    from OpenFUSIONToolkit.TokaMaker.util import ifile_psi_nodes_geometric
+    for npsi, psi_break, pad in ((513,0.9,1.E-4), (129,0.9,1.E-4), (65,0.8,1.E-3)):
+        x = ifile_psi_nodes_geometric(npsi,psi_break=psi_break,pad=pad)
+        assert len(x) == npsi
+        assert x[0] == 0.0
+        assert abs((1.0-x[-1])/pad-1.0) < 1.E-10
+        assert np.all(np.diff(x) > 0.0)
+        ncore = np.flatnonzero(np.abs(x-psi_break) < 1.E-14)
+        assert len(ncore) == 1
+        ncore = ncore[0]+1
+        assert np.max(np.abs(np.diff(np.diff(x[:ncore])))) < 1.E-12
+        lgeo = np.diff(np.log(1.0-x[ncore-1:]))
+        assert np.max(np.abs(lgeo/lgeo[0]-1.0)) < 1.E-8
+        dx = np.diff(x)
+        assert abs(dx[ncore-1]/dx[ncore-2]-1.0) < 0.05
+    x = ifile_psi_nodes_geometric(33,ncore=10)
+    assert len(x) == 33 and x[9] == 0.9
+    assert len(ifile_psi_nodes_geometric(4)) == 4
+    for kwargs in ({'npsi': 3}, {'npsi': 33, 'psi_break': 1.0}, {'npsi': 33, 'pad': 0.2}, {'npsi': 33, 'ncore': 32}):
+        with pytest.raises(ValueError):
+            ifile_psi_nodes_geometric(**kwargs)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3))
 @pytest.mark.parametrize("helicity", (1.0,-1.0))
 def test_ITER_eq_io(order,helicity):
     '''ITER equilibrium saved to a TokaMaker file and loaded back with replace_eq: the reloaded state matches the
@@ -238,6 +534,41 @@ def test_ITER_eq_io(order,helicity):
     eq_dict['nl_its'] = 1
     results = mp_run(run_ITER_case,(1.0,(order,),'io',helicity))
     assert validate_dict(results,eq_dict)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3))
+def test_ITER_trace_open(order):
+    '''Open field lines outside the LCFS of the ITER equilibrium (psi_N = 1.03 on the outboard midplane), traced
+    in each direction to the boundary of the plasma region: the flux is constant along the trace, the ends lie on
+    the region boundary, the end points, poloidal lengths, and lengths along the field line match reference values,
+    traces reaching the maximum number of steps are returned, invalid starts return the expected error flags, and
+    invalid arguments (or a tracer other than Runge-Kutta) raise ValueError'''
+    exp_dict = [
+        {
+            'ends': [4.401986412, -3.422618892, 5.748305317, -3.456074686],
+            'l_pol': [-13.4936622, 4.8878700],
+            'L_par': [-133.1731739, 28.0512893]
+        },
+        {
+            'ends': [4.401898492, -3.422820010, 5.748516979, -3.455888409],
+            'l_pol': [-13.4938755, 4.8875447],
+            'L_par': [-133.1951991, 28.0440953]
+        }
+    ][order-2]
+    results = mp_run(run_ITER_case,(1.0,(order,),'trace_open',1.0))
+    # The connection length is much more sensitive to small differences in the equilibrium (eg. between
+    # compilers) than the end points, as the backward trace passes close to the X-point where B_p is small
+    # (dL/dpsi_N ~ 2.6E3 m here)
+    assert validate_dict(results,exp_dict,{'ends': 1.E-4, 'l_pol': 1.E-4, 'L_par': 1.E-3})
+    result = results[0]
+    assert result['success'] and result['outboard'] and result['both_consistent'] and result['pt_consistent']
+    assert result['l_par_monotonic'] and result['maxsteps']
+    assert all(result['errors'])
+    assert result['l_par_err'] < 1.E-4
+    assert max(result['start_err']) < 1.E-8
+    assert result['psi_spread'] < 1.E-6
+    assert max(result['end_dist']) < 1.E-8
 
 
 def test_ITER_concurrent():

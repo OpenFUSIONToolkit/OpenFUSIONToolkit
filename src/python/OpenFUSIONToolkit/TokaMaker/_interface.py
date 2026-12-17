@@ -218,6 +218,10 @@ tokamaker_get_refs = ctypes_subroutine(oftpy_lib.tokamaker_get_refs,
 tokamaker_trace_surf = ctypes_subroutine(oftpy_lib.tokamaker_trace_surf,
     [c_void_p, c_double, c_double_ptr_ptr, c_int_ptr, c_char_p])
 
+# tokamaker_trace_fl(tMaker_equil_ptr,psi_start,pt,direction,maxsteps,points,npoints,status,error_str)
+tokamaker_trace_fl = ctypes_subroutine(oftpy_lib.tokamaker_trace_fl,
+    [c_void_p, c_double_ptr, ctypes_numpy_array(numpy.float64,1), c_int, c_int, ctypes_numpy_array(numpy.float64,2), c_int_ptr, c_int_ptr, c_char_p])
+
 # tokamaker_get_q(tMaker_equil_ptr,npsi,psi_q,qvals,ravgs,dl,rbounds,zbounds,error_str)
 tokamaker_get_q = ctypes_subroutine(oftpy_lib.tokamaker_get_q,
     [c_void_p, c_int,ctypes_numpy_array(numpy.float64,1), ctypes_numpy_array(numpy.float64,1), ctypes_numpy_array(numpy.float64,2),
@@ -329,13 +333,17 @@ tokamaker_save_eqdsk = ctypes_subroutine(oftpy_lib.tokamaker_save_eqdsk,
     [c_void_p, c_char_p, c_int, c_int, ctypes_numpy_array(numpy.float64,1), ctypes_numpy_array(numpy.float64,1), c_char_p,
      c_double, c_double, c_bool, c_char_p, c_double, c_int, c_char_p])
 
-# tokamaker_save_ifile(tMaker_equil_ptr,filename,npsi,ntheta,psi_pad,lcfs_press,pack_lcfs,single_prec,profile_derivs,psi_bounds,axis_pack,error_str)
+# tokamaker_save_ifile(tMaker_equil_ptr,filename,npsi,ntheta,psi_pad,lcfs_press,pack_lcfs,single_prec,profile_derivs,psi_bounds,axis_pack,
+#                      theta_mode,adapt_wt,npsi_nodes,psi_nodes,error_str)
 tokamaker_save_ifile = ctypes_subroutine(oftpy_lib.tokamaker_save_ifile,
-    [c_void_p, c_char_p, c_int, c_int, c_double, c_double, c_bool, c_bool, c_bool, c_bool, c_double, c_char_p])
+    [c_void_p, c_char_p, c_int, c_int, c_double, c_double, c_bool, c_bool, c_bool, c_bool, c_double,
+     c_int, c_double, c_int, ctypes_numpy_array(numpy.float64,1), c_char_p])
 
-# tokamaker_get_ifile_surfaces(tMaker_equil_ptr,npsi,ntheta,psi_pad,pack_lcfs,axis_pack,cout,rout,zout,bounds,error_str)
+# tokamaker_get_ifile_surfaces(tMaker_equil_ptr,npsi,ntheta,psi_pad,pack_lcfs,axis_pack,theta_mode,adapt_wt,use_nodes,psi_nodes,
+#                              cout,rout,zout,bounds,error_str)
 tokamaker_get_ifile_surfaces = ctypes_subroutine(oftpy_lib.tokamaker_get_ifile_surfaces,
-    [c_void_p, c_int, c_int, c_double, c_bool, c_double, ctypes_numpy_array(numpy.float64,2),
+    [c_void_p, c_int, c_int, c_double, c_bool, c_double, c_int, c_double, c_bool, ctypes_numpy_array(numpy.float64,1),
+     ctypes_numpy_array(numpy.float64,2),
      ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,1), c_char_p])
 
 # tokamaker_save_mug(tMaker_equil_ptr,filename,error_str)

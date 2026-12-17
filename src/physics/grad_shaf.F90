@@ -45,7 +45,8 @@ USE oft_blag_operators, ONLY: oft_blag_project, oft_lag_brinterp, oft_lag_bginte
 USE fem_utils, ONLY: fem_interp
 USE mhd_utils, ONLY: mu0
 USE axi_green, ONLY: axi_coil_set, green
-USE tracing_2d, ONLY: active_tracer, tracinginv_fs, set_tracer, cylinv_interp
+USE tracing_2d, ONLY: active_tracer, tracinginv_fs, tracing_fs, tracing_region_bisect, set_tracer, &
+  cylinv_interp
 IMPLICIT NONE
 #include "local.h"
 INTEGER(4), PARAMETER :: max_xpoints = 20
@@ -211,6 +212,7 @@ TYPE :: gs_factory
   REAL(r8) :: spatial_bounds(2,2) = RESHAPE([-1.d99,1.d99,-1.d99,1.d99],[2,2]) !< Maximum R,Z extents of plasma
   REAL(r8) :: lim_zmax = 1.d99 !< Vertical position cutoff for limiter points
   REAL(r8) :: lim_area = -1.d0 !< Area inside the limiter
+  REAL(r8) :: plasma_hrms = -1.d0 !< Characteristic cell size in the plasma region (square root of the RMS cell area)
   REAL(r8) :: timing(4) = 0.d0 !< Timing for each phase of solve
   REAL(r8) :: target_weights(3) = -1.d0 !< Weight for global targets when treated as soft constraints (negative for hard constraints)
   REAL(r8) :: isoflux_grad_wt_lim = -1.d0 !< Limit for isoflux inverse gradient weighting (negative to disable)
@@ -388,6 +390,9 @@ end type gs_prof_interp
 !------------------------------------------------------------------------------
 type, extends(gs_prof_interp) :: gs_b_interp
   LOGICAL :: normalized = .FALSE.
+  LOGICAL :: trace_layout = .FALSE. !< Return \f$ [B_R, B_Z, |B|] \f$ instead of \f$ [B_R, B_{\phi}, B_Z] \f$, for
+  !! field-line tracing in pseudo-time with \f$ B \f$ as the velocity (the third component then gives the
+  !! length along the field line)
 contains
   !> Evaluate magnetic field
   procedure :: interp => gs_b_interp_apply
@@ -989,6 +994,7 @@ self%lim_area=0.d0
 DO i=1,smesh%nc
   IF(smesh%reg(i)==1)self%lim_area=self%lim_area+smesh%ca(i)
 END DO
+self%plasma_hrms=SQRT(SQRT(SUM(smesh%ca**2,MASK=(smesh%reg==1))/REAL(MAX(1,COUNT(smesh%reg==1)),8)))
 !
 NULLIFY(tmp_vec,psi_vals)
 CALL self%fe_rep%vec_create(tmp_vec)
@@ -1971,7 +1977,6 @@ integer(4), allocatable :: cells(:)
 real(r8) :: itor,curr,f(3),goptmp(3,4),pol_val(1),v,pt(2),theta,gpsi(3),wt_max,wt_min
 real(r8), allocatable :: err_mat(:,:),rhs(:),err_inv(:,:),currs(:),wt_tmp(:)
 real(r8), allocatable :: err_mat_old(:,:),coil_rhs(:),coil_op_inv(:,:)
-logical :: pm_save
 type(gs_factory), pointer :: device
 !
 device=>self%device
@@ -2245,9 +2250,7 @@ IF(ASSOCIATED(device%coil_bounds))THEN
   END BLOCK
 ELSE
   err_inv=MATMUL(TRANSPOSE(err_mat),err_mat)
-  pm_save=oft_env%pm; oft_env%pm=.FALSE.
-  CALL lapack_matinv(nDof,err_inv,ierr)
-  oft_env%pm=pm_save
+  CALL lapack_matinv(nDof,err_inv,ierr,pm=.FALSE.)
   currs=MATMUL(err_inv,MATMUL(TRANSPOSE(err_mat),rhs))
 END IF
 !---Add coil/conductor fields to IC
@@ -2276,6 +2279,7 @@ END IF
 DEALLOCATE(err_mat,err_inv,rhs,currs,cells)
 CALL psi_eval%delete
 CALL psi_geval%delete
+CALL psi_geval2%delete
 end subroutine gs_fit_isoflux
 !------------------------------------------------------------------------------
 !> Compute Grad-Shafranov solution for current flux function definitions and targets
@@ -2630,9 +2634,7 @@ DO i=1,self%maxits
   CALL equil%psi%set(0.d0)
   IF(ALL(self%target_weights<=0.d0))THEN
     ! Solve for parameters
-    pm_save=oft_env%pm; oft_env%pm=.FALSE.
-    CALL lapack_matinv(3,param_mat,ierr_loc)
-    oft_env%pm=pm_save
+    CALL lapack_matinv(3,param_mat,ierr_loc,pm=.FALSE.)
     IF(ierr_loc/=0)THEN
       error_flag=-6
       EXIT
@@ -2916,9 +2918,11 @@ CALL psi_vcont%delete
 CALL psi_eddy%delete
 CALL psi_ffp%delete
 CALL psi_press%delete
+CALL tmp_vec%delete
 DEALLOCATE(rhs,psip,psiin)
 DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
-DEALLOCATE(vals_tmp,psi_eddy)
+DEALLOCATE(vals_tmp,psi_eddy,tmp_vec)
+CALL psi_geval%delete
 IF(self%dt>0.d0)THEN
   CALL psi_dt%delete
   IF(self%ncoils>0)THEN
@@ -2977,7 +2981,6 @@ REAL(8) :: psimax,ffp_scale_in,ffp_scale_prev,pnorm0,R0_hist(2),gpsi0(3),gpsi1(3
 REAL(8) :: param_mat(3,3),param_vec(3),param_rhs(3)
 integer(4) :: ii,j,k,error_flag,cell,ierr_loc
 CHARACTER(LEN=80) :: err_reason
-logical :: pm_save
 t0=omp_get_wtime()
 !---
 error_flag=0
@@ -3091,9 +3094,7 @@ ELSE
 END IF
 
 ! Solve for parameters
-pm_save=oft_env%pm; oft_env%pm=.FALSE.
-CALL lapack_matinv(3,param_mat,ierr_loc)
-oft_env%pm=pm_save
+CALL lapack_matinv(3,param_mat,ierr_loc,pm=.FALSE.)
 param_vec=MATMUL(param_mat,param_rhs)
 equil%ffp_scale=param_vec(1)
 equil%p_scale=param_vec(2)
@@ -3227,6 +3228,7 @@ CALL psi_press%delete
 DEALLOCATE(rhs,psip,psiin)
 DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
 DEALLOCATE(vals_tmp)
+CALL psi_geval%delete
 !---
 IF(self%compute_chi)CALL equil%get_chi
 self%ierr=error_flag
@@ -4116,6 +4118,8 @@ call dels_grnd%delete
 DEALLOCATE(rhs,psihat,dels_grnd)
 CALL solver%delete(.TRUE.)
 DEALLOCATE(solver)
+CALL psi_interp%delete
+DEALLOCATE(vals_tmp)
 end subroutine gs_get_chi
 !------------------------------------------------------------------------------
 !> Compute toroidal current for Grad-Shafranov equilibrium
@@ -4286,7 +4290,7 @@ IF(self%o_point(1)<0.d0)THEN
   self%plasma_bounds(1)=MAXVAL(psi_vals) !MINVAL(psiv%v)
   self%plasma_bounds(2)=MAXVAL(psi_vals)
   self%nx_points=0
-  self%o_point=[0.5d0, 0.d0]
+  self%o_point=[(device%rmin+device%rmax)/2.d0, 0.d0]
   DEALLOCATE(psi_vals)
   RETURN
 END IF
@@ -4792,6 +4796,8 @@ DO i=1,npts
   WRITE(io_unit,'(7E18.10)')pts(:,i),B
 END DO
 CLOSE(io_unit)
+CALL psi_eval%delete
+CALL psi_geval%delete
 end subroutine gs_save_fields
 !---------------------------------------------------------------------------------
 !> Needs docs
@@ -4932,6 +4938,7 @@ end do
 deallocate(cut_pts,cut_wts)
 !$omp end parallel
 dflux=dflux*self%psiscale
+CALL psi_eval%delete
 end function gs_dflux
 !------------------------------------------------------------------------------
 !> Poloidal current function \f$ F = R B_\phi \f$ at (unnormalized) \f$ \psi \f$
@@ -5016,6 +5023,9 @@ do i=1,device%fe_rep%mesh%nc
     ener = ener + DOT_PRODUCT(B,B)*v*device%fe_rep%quad%wts(m)*pt(1)
   end do
 end do
+CALL psi_eval%delete
+CALL gpsi_eval%delete
+CALL gchi_eval%delete
 end subroutine gs_helicity
 !---------------------------------------------------------------------------------
 !> Needs docs
@@ -5451,6 +5461,140 @@ CALL field%delete()
 CALL psi_int%delete
 end subroutine gs_trace_surf
 !------------------------------------------------------------------------------
+!> Trace a field line in physical coordinates until it leaves the plasma region (region 1)
+!!
+!! The field line is traced in pseudo-time, with \f$ d\mathbf{x}/d\tau = \mathbf{B} \f$ (see
+!! `trace_layout` in @ref gs_b_interp), along with the length along the field line
+!! \f$ L = \int |B| d\tau \f$ (connection length), using the Runge-Kutta tracer (`trace_type=3`). It is
+!! intended for open field lines outside the LCFS, which end on the boundary of the plasma region. If the
+!! maximum number of steps is reached the trace up to that point is still returned. The trace starts from
+!! `pt`, or, if `pt(1)<0`, from the first point on the outboard midplane (\f$ Z = Z_{axis} \f$, moving
+!! outward from the O-point) where the normalized flux equals `psi_start`. On output `psi_start` and `pt`
+!! both describe the starting point used.
+!!
+!! Status on exit:
+!! - `1`: Trace left the plasma region (success)
+!! - `-1`: Maximum number of steps reached
+!! - `-2`: A step failed away from the boundary of the plasma region
+!! - `-3`: Trace stalled away from the boundary of the plasma region
+!! - `-4`: Solution is no longer finite
+!! - `-5`: Starting point is not in the plasma region
+!! - `-6`: Starting point is inside the LCFS
+!! - `-7`: `psi_start` not found on the outboard midplane within the plasma region
+!! - `-8`: Plasma bounds are not available, eg. no O-point (`psi_start` cannot be used)
+!! - `-9`: Tracer type is not the Runge-Kutta tracer (`trace_type=3`)
+!------------------------------------------------------------------------------
+SUBROUTINE gs_trace_fl(gseq,psi_start,pt,direction,maxsteps,points,npoints,status)
+CLASS(gs_equil), TARGET, INTENT(inout) :: gseq !< G-S object
+REAL(r8), INTENT(inout) :: psi_start !< Normalized flux of the starting point (1 at the O-point, 0 at
+!! the LCFS, <0 outside the LCFS; `1.E99` on output if the plasma bounds are not available)
+REAL(r8), INTENT(inout) :: pt(2) !< Starting point (`pt(1)<0` to start from `psi_start`) [2]
+INTEGER(i4), INTENT(in) :: direction !< Direction of tracing (`1`: along \f$ B \f$, `-1`: against \f$ B \f$)
+INTEGER(i4), INTENT(in) :: maxsteps !< Maximum number of steps
+REAL(r8), INTENT(inout) :: points(:,:) !< Pseudo-time, R, Z and length along the field line (negative
+!! when `direction=-1`) at each point [4,maxsteps+2]
+INTEGER(i4), INTENT(out) :: npoints !< Number of points in trace
+INTEGER(i4), INTENT(out) :: status !< Status of trace (see above)
+TYPE(gs_b_interp), TARGET :: field
+TYPE(oft_lag_brinterp) :: psi_int
+CLASS(oft_bmesh), POINTER :: smesh
+INTEGER(i4) :: i,cell,nscan
+REAL(r8) :: f(3),gop(3,3),psi_tmp(1),x1,x2,psi_surf,pt_tmp(2),pt_last(2),psi_last
+REAL(r8), PARAMETER :: tol=1.d-8
+LOGICAL :: at_bound,have_bounds
+npoints=0
+IF(gseq%device%trace_type/=3)THEN
+  status=-9
+  RETURN
+END IF
+gop=0.d0
+smesh=>gseq%device%fe_rep%mesh
+!---Bounds are equal (finite) if no O-point was found
+have_bounds=ALL(ABS(gseq%plasma_bounds)<=1.d98).AND.(gseq%plasma_bounds(2)>gseq%plasma_bounds(1))
+x1=gseq%plasma_bounds(1); x2=gseq%plasma_bounds(2)
+psi_int%u=>gseq%psi
+CALL psi_int%setup(gseq%device%fe_rep)
+!---Map the starting flux to a point on the outboard midplane
+IF(pt(1)<0.d0)THEN
+  IF(.NOT.have_bounds)THEN
+    status=-8
+    CALL psi_int%delete
+    RETURN
+  END IF
+  psi_surf=x1+(x2-x1)*psi_start
+  !---Bracket the first crossing moving outward within the plasma region (sampling at most once
+  !---per characteristic cell size in the plasma region, with the last sample on the region
+  !---boundary), then refine
+  nscan=MAX(1,FLOOR((gseq%device%rmax-gseq%o_point(1))/gseq%device%plasma_hrms))
+  status=-7
+  cell=0
+  pt_last=gseq%o_point
+  psi_last=x2
+  DO i=1,nscan
+    pt_tmp=[gseq%o_point(1)+(gseq%device%rmax-gseq%o_point(1))*i/REAL(nscan,8),gseq%o_point(2)]
+    CALL bmesh_findcell(smesh,cell,pt_tmp,f)
+    at_bound=(cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol)
+    IF(.NOT.at_bound)at_bound=(smesh%reg(cell)/=1)
+    IF(at_bound)THEN
+      pt_tmp=pt_last+tracing_region_bisect(smesh,pt_last,pt_tmp,1)*(pt_tmp-pt_last)
+      cell=0
+      CALL bmesh_findcell(smesh,cell,pt_tmp,f)
+      IF(cell==0)EXIT
+    END IF
+    CALL psi_int%interp(cell,f,gop,psi_tmp)
+    IF((psi_tmp(1)-psi_surf)*(psi_last-psi_surf)<=0.d0)THEN
+      pt=pt_last+(pt_tmp-pt_last)*(psi_last-psi_surf)/(psi_last-psi_tmp(1))
+      CALL gs_psi2r(gseq,psi_surf,pt,psi_int)
+      status=0
+      EXIT
+    END IF
+    IF(at_bound)EXIT
+    pt_last=pt_tmp
+    psi_last=psi_tmp(1)
+  END DO
+  IF(status/=0)THEN
+    CALL psi_int%delete
+    RETURN
+  END IF
+END IF
+!---Check the starting point
+cell=0
+CALL bmesh_findcell(smesh,cell,pt,f)
+IF((cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol))THEN
+  status=-5
+  CALL psi_int%delete
+  RETURN
+END IF
+CALL psi_int%interp(cell,f,gop,psi_tmp)
+CALL psi_int%delete
+IF(have_bounds)THEN
+  psi_start=(psi_tmp(1)-x1)/(x2-x1)
+ELSE
+  psi_start=1.d99
+END IF
+IF(smesh%reg(cell)/=1)THEN
+  status=-5
+  RETURN
+END IF
+!---Field lines inside the LCFS are closed
+IF(have_bounds.AND.gs_test_bounds(gseq,pt).AND.(psi_tmp(1)>x1))THEN
+  status=-6
+  RETURN
+END IF
+!---Trace
+CALL set_tracer(gseq%device%trace_type)
+field%trace_layout=.TRUE.
+CALL field%setup(gseq)
+active_tracer%neq=3
+active_tracer%B=>field
+active_tracer%maxsteps=maxsteps
+active_tracer%tol=gs_trace_tol(gseq%device,1.d-8,1.d-10)
+CALL tracing_fs(smesh,pt,1,direction,points,npoints)
+status=active_tracer%status
+CALL active_tracer%delete
+CALL field%delete()
+END SUBROUTINE gs_trace_fl
+!------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
 subroutine gs_prof_interp_setup(self,gs)
@@ -5556,7 +5700,7 @@ integer(4), intent(in) :: cell !< Cell for interpolation
 real(8), intent(in) :: f(:) !< Position in cell in logical coord [3]
 real(8), intent(in) :: gop(3,3) !< Logical gradient vectors at f [3,3]
 real(8), intent(out) :: val(:) !< Reconstructed field at f [3]
-real(8) :: psitmp(1),gpsitmp(3),pt(3)
+REAL(r8) :: psitmp(1),gpsitmp(3),pt(3),btmp(3)
 logical :: in_plasma
 pt=self%equil%device%fe_rep%mesh%log2phys(cell,f)
 in_plasma=.TRUE.
@@ -5569,18 +5713,23 @@ END IF
 CALL self%psi_eval%interp(cell,f,gop,psitmp)
 CALL self%psi_geval%interp(cell,f,gop,gpsitmp)
 ! Evaluate B-field
-val(1)=-self%equil%psiscale*gpsitmp(2)/(pt(1)+gs_epsilon)
-val(3)=self%equil%psiscale*gpsitmp(1)/(pt(1)+gs_epsilon)
+btmp(1)=-self%equil%psiscale*gpsitmp(2)/(pt(1)+gs_epsilon)
+btmp(3)=self%equil%psiscale*gpsitmp(1)/(pt(1)+gs_epsilon)
 IF(in_plasma.AND.(psitmp(1)>self%equil%plasma_bounds(1)))THEN
   IF(self%equil%mode==0)THEN
-    val(2)=self%equil%psiscale*(self%equil%ffp_scale*self%equil%I%f(psitmp(1))+self%equil%I%f_offset)/(pt(1)+gs_epsilon)
+    btmp(2)=self%equil%psiscale*(self%equil%ffp_scale*self%equil%I%f(psitmp(1))+self%equil%I%f_offset)/(pt(1)+gs_epsilon)
   ELSE
-    val(2)=self%equil%psiscale*SIGN(1.d0,self%equil%I%f_offset)*SQRT(self%equil%ffp_scale*self%equil%I%f(psitmp(1)) + self%equil%I%f_offset**2)/(pt(1)+gs_epsilon)
+    btmp(2)=self%equil%psiscale*SIGN(1.d0,self%equil%I%f_offset)*SQRT(self%equil%ffp_scale*self%equil%I%f(psitmp(1)) + self%equil%I%f_offset**2)/(pt(1)+gs_epsilon)
   END IF
 ELSE
-  val(2)=self%equil%psiscale*self%equil%I%f_offset/(pt(1)+gs_epsilon)
+  btmp(2)=self%equil%psiscale*self%equil%I%f_offset/(pt(1)+gs_epsilon)
 END IF
-IF(self%normalized)val(1:3)=val(1:3)/(magnitude(val(1:3))+1.d-10)
+IF(self%normalized)btmp(1:3)=btmp(1:3)/(magnitude(btmp(1:3))+1.d-10)
+IF(self%trace_layout)THEN
+  val(1:3)=[btmp(1),btmp(3),magnitude(btmp)]
+ELSE
+  val(1:3)=btmp
+END IF
 end subroutine gs_b_interp_apply
 !------------------------------------------------------------------------------
 !> Needs Docs
