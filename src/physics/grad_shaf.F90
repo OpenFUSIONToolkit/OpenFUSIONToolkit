@@ -5302,8 +5302,8 @@ do j=1,nr
     END IF
     !---LCFS length and spatial bounds
     IF(PRESENT(dl).AND.(j==1))THEN
-      !---Extrapolate to real LCFS if diverted
-      IF(gseq%diverted.AND.(psi_q(1)<0.05d0))THEN
+      !---Extrapolate to real LCFS if traced inside it (eg. diverted or fixed-boundary `lcfs_pad`)
+      IF((psi_q(1)>0.d0).AND.(psi_q(1)<0.05d0))THEN
         DO i=1,active_tracer%nsteps
           pt(1:2)=ptout(2:3,i)
           pt_proj(1:2)=pt(1:2)-gseq%o_point
