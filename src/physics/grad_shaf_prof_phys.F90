@@ -22,7 +22,7 @@ USE oft_blag_operators, only: oft_lag_brinterp, oft_lag_bginterp
 use oft_gs, only: gs_equil, flux_func, gs_psi2r, oft_indent, &
   oft_increase_indent, oft_decrease_indent, gsinv_interp, gs_prof_interp, &
   gs_get_qprof, gs_ani_press, gs_epsilon, qprof_backend, gs_fpol, gs_trace_tol, gs_plasma_cell_quad, &
-  gs_plasma_rule_setup
+  gs_plasma_rule_setup, gs_blk_cells
 use oft_gs_contour, only: gs_fsa_contour
 use tracing_2d, only: set_tracer, active_tracer, tracinginv_fs
 use oft_gs_profiles, only: spline_flux_func, linterp_flux_func, linterp_copy, &
@@ -611,8 +611,9 @@ REAL(r8), INTENT(in) :: field_tmp(:) !< Flux function on @p psi_tmp
 INTEGER(i4), INTENT(in) :: nvals !< Number of nodes
 REAL(r8), INTENT(out) :: result !< Integral over the plasma cross-section
 INTEGER(i4), OPTIONAL, INTENT(in) :: extrap !< Beyond the last node: 0 skip (default), 1 hold its value (see linterp)
-INTEGER(i4) :: i,m,extrap_loc,nq,ncut_max,rule
-REAL(r8) :: area,psitmp(1),sgop(3,3)
+INTEGER(i4) :: i,m,extrap_loc,nq,ncut_max,rule,ib,nblk
+REAL(r8) :: area,psitmp(1),sgop(3,3),result_b
+REAL(r8), ALLOCATABLE :: result_blk(:)
 REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
 REAL(r8), POINTER, DIMENSION(:,:) :: qpts
 REAL(r8), POINTER, DIMENSION(:) :: qwts
@@ -622,14 +623,18 @@ TYPE(gs_prof_interp) :: prof_interp_obj
 !---Setup
 extrap_loc=0
 IF(PRESENT(extrap))extrap_loc=extrap
-result=0.d0
 prof_interp_obj%mode=4
 CALL prof_interp_obj%setup(self)
 CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
-!$omp parallel private(m,psitmp,sgop,area,cut_pts,cut_wts,qpts,qwts,nq) reduction(+:result)
+!---Sum over blocks of cells, then over blocks in order (independent of thread count)
+nblk=(self%device%mesh%nc+gs_blk_cells-1)/gs_blk_cells
+ALLOCATE(result_blk(nblk))
+!$omp parallel private(i,m,psitmp,sgop,area,cut_pts,cut_wts,qpts,qwts,nq,result_b)
 ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
-!$omp do
-do i=1,self%device%mesh%nc
+!$omp do schedule(dynamic,1)
+DO ib=1,nblk
+result_b=0.d0
+do i=(ib-1)*gs_blk_cells+1,MIN(ib*gs_blk_cells,self%device%mesh%nc)
   IF(self%device%mesh%reg(i)/=1)CYCLE
   CALL gs_plasma_cell_quad(self,i,rule,prof_interp_obj%psi_eval%vals,cut_pts,cut_wts,nq,qpts,qwts)
   !---Loop over quadrature points
@@ -643,11 +648,18 @@ do i=1,self%device%mesh%nc
       IF(psitmp(1)<=0.d0)CYCLE ! Outside the plasma (mode 4 gives 0 outside the LCFS or gs_test_bounds)
     END IF
     psitmp(1)=linterp(psi_tmp,field_tmp,nvals,psitmp(1),extrap_loc)
-    IF(psitmp(1)>-1.d98)result = result + psitmp(1)*area*qwts(m)
+    IF(psitmp(1)>-1.d98)result_b = result_b + psitmp(1)*area*qwts(m)
   end do
 end do
+result_blk(ib)=result_b
+END DO
 DEALLOCATE(cut_pts,cut_wts)
 !$omp end parallel
+result=0.d0
+DO ib=1,nblk
+  result=result+result_blk(ib)
+END DO
+DEALLOCATE(result_blk)
 !---Global reduction and cleanup
 result=oft_mpi_sum(result)
 CALL prof_interp_obj%delete()
@@ -665,7 +677,6 @@ REAL(r8), INTENT(in) :: psi_tmp(nvals) !< Nodes in normalized psi (0 at LCFS, 1 
 REAL(r8), INTENT(in) :: fields(nvals,nf) !< Fields on the nodes
 REAL(r8), INTENT(out) :: cum(nvals,nf) !< Integral over psi >= psi_tmp(k) of each field
 INTEGER(i4), OPTIONAL, INTENT(in) :: extrap !< Beyond the last node: 0 skip (default), 1 hold its value (see linterp)
-INTEGER(i4), PARAMETER :: nblk_cells=64 !< Cells per block (fixed-order sums, independent of the thread count)
 INTEGER(i4) :: i,m,k,ib,nblk,inds(2),extrap_loc,nq,ncut_max,rule
 REAL(r8) :: area,psitmp(1),sgop(3,3),facs(2)
 REAL(r8), ALLOCATABLE :: bins(:,:),bblk(:,:,:)
@@ -676,7 +687,7 @@ LOGICAL :: clipped
 TYPE(gs_prof_interp) :: prof_interp_obj
 extrap_loc=0
 IF(PRESENT(extrap))extrap_loc=extrap
-nblk=(self%device%mesh%nc+nblk_cells-1)/nblk_cells
+nblk=(self%device%mesh%nc+gs_blk_cells-1)/gs_blk_cells
 ALLOCATE(bins(nvals,nf),bblk(nvals,nf,nblk))
 bblk=0.d0
 prof_interp_obj%mode=4
@@ -686,7 +697,7 @@ CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
 ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 !$omp do schedule(dynamic,1)
 DO ib=1,nblk
-  DO i=(ib-1)*nblk_cells+1,MIN(ib*nblk_cells,self%device%mesh%nc)
+  DO i=(ib-1)*gs_blk_cells+1,MIN(ib*gs_blk_cells,self%device%mesh%nc)
     IF(self%device%mesh%reg(i)/=1)CYCLE
     CALL gs_plasma_cell_quad(self,i,rule,prof_interp_obj%psi_eval%vals,cut_pts,cut_wts,nq,qpts,qwts)
     DO m=1,nq

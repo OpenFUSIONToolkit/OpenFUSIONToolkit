@@ -59,6 +59,11 @@ INTEGER(i4), PARAMETER :: qprof_backend = 0
 !> Rules for the plasma integrals at the LCFS (setting `lcfs_rule`, see @ref gs_plasma_rule_setup)
 INTEGER(i4), PARAMETER :: gs_lcfs_point_test = 0 !< Test each point of the cell's standard rule
 INTEGER(i4), PARAMETER :: gs_lcfs_cut_cells = 1 !< Cut-cell quadrature (see @ref gs_plasma_cell_rule)
+!> Cells per block in threaded cell integrals
+!!
+!! Integrals are summed over blocks of `gs_blk_cells` consecutive cells and the block
+!! sums are then added in block order, so results do not depend on the number of threads.
+INTEGER(i4), PARAMETER :: gs_blk_cells = 64
 !------------------------------------------------------------------------------
 !> Interpolation class for uniform source with simple tokamak representation
 !------------------------------------------------------------------------------
@@ -1821,21 +1826,24 @@ integer(4), intent(in) :: iCoil !< Coil index
 CLASS(oft_vector), intent(inout) :: b !< \f$ \psi \f$ for mutual calculation
 real(8), intent(out) :: mutual !< Mutual inductance \f$ \int I_C \psi dV / I_C \f$
 real(r8), pointer, dimension(:) :: btmp
-real(8) :: goptmp(3,3),det,v,t1,psi_tmp,nturns
-real(8), allocatable :: rhs_loc(:),cond_fac(:),rop(:)
-integer(4) :: j,m,l,k
+real(8) :: goptmp(3,3),det,v,t1,psi_tmp,nturns,mutual_b
+real(8), allocatable :: rhs_loc(:),cond_fac(:),rop(:),mutual_blk(:)
+integer(4) :: j,m,l,k,ib,nblk
 integer(4), allocatable :: j_lag(:)
 logical :: curved
 !---
 NULLIFY(btmp)
 CALL b%get_local(btmp)
-!---
-mutual=0.d0
-!$omp parallel private(j,j_lag,curved,goptmp,v,m,det,psi_tmp,l,rop,nturns) reduction(+:mutual)
+!---Sum over blocks of cells, then over blocks in order (independent of thread count)
+nblk=(self%fe_rep%mesh%nc+gs_blk_cells-1)/gs_blk_cells
+ALLOCATE(mutual_blk(nblk))
+!$omp parallel private(j,j_lag,curved,goptmp,v,m,det,psi_tmp,l,rop,nturns,mutual_b)
 allocate(rop(self%fe_rep%nce))
 allocate(j_lag(self%fe_rep%nce))
-!$omp do schedule(static)
-DO j=1,self%fe_rep%mesh%nc
+!$omp do schedule(dynamic,1)
+DO ib=1,nblk
+mutual_b=0.d0
+DO j=(ib-1)*gs_blk_cells+1,MIN(ib*gs_blk_cells,self%fe_rep%mesh%nc)
   nturns=self%coil_nturns(self%fe_rep%mesh%reg(j),iCoil)
   IF(ABS(nturns)<1.d-10)CYCLE
   call self%fe_rep%ncdofs(j,j_lag)
@@ -1848,11 +1856,18 @@ DO j=1,self%fe_rep%mesh%nc
       CALL oft_blag_eval(self%fe_rep,j,l,self%fe_rep%quad%pts(:,m),rop(l))
       psi_tmp=psi_tmp+btmp(j_lag(l))*rop(l)
     END DO
-    mutual = mutual + psi_tmp*det*nturns
+    mutual_b = mutual_b + psi_tmp*det*nturns
   end do
 end do
+mutual_blk(ib)=mutual_b
+END DO
 deallocate(j_lag,rop)
 !$omp end parallel
+mutual=0.d0
+DO ib=1,nblk
+  mutual=mutual+mutual_blk(ib)
+END DO
+DEALLOCATE(mutual_blk)
 mutual=mu0*2.d0*pi*mutual
 DEALLOCATE(btmp)
 end subroutine gs_coil_mutual
@@ -1897,9 +1912,9 @@ CLASS(oft_vector), intent(inout) :: b !< \f$ \psi \f$ for mutual calculation
 REAL(8), POINTER, DIMENSION(:), intent(in) :: curr_dist !< Relative current density
 real(8), intent(out) :: mutual !< Mutual inductance \f$ \int I_C \psi dV / I_C \f$
 real(r8), pointer, dimension(:) :: btmp
-real(8) :: goptmp(3,3),det,v,t1,psi_tmp,nturns,j_phi
-real(8), allocatable :: rhs_loc(:),cond_fac(:),rop(:)
-integer(4) :: j,m,l,k
+real(8) :: goptmp(3,3),det,v,t1,psi_tmp,nturns,j_phi,mutual_b
+real(8), allocatable :: rhs_loc(:),cond_fac(:),rop(:),mutual_blk(:)
+integer(4) :: j,m,l,k,ib,nblk
 integer(4), allocatable :: j_lag(:)
 logical :: curved
 class(oft_bmesh), pointer :: smesh
@@ -1907,13 +1922,16 @@ smesh=>self%fe_rep%mesh
 !---
 NULLIFY(btmp)
 CALL b%get_local(btmp)
-!---
-mutual=0.d0
-!$omp parallel private(j,j_lag,curved,goptmp,v,m,det,l,rop,nturns,j_phi,psi_tmp) reduction(+:mutual)
+!---Sum over blocks of cells, then over blocks in order (independent of thread count)
+nblk=(smesh%nc+gs_blk_cells-1)/gs_blk_cells
+ALLOCATE(mutual_blk(nblk))
+!$omp parallel private(j,j_lag,curved,goptmp,v,m,det,l,rop,nturns,j_phi,psi_tmp,mutual_b)
 allocate(rop(self%fe_rep%nce))
 allocate(j_lag(self%fe_rep%nce))
-!$omp do schedule(static)
-DO j=1,smesh%nc
+!$omp do schedule(dynamic,1)
+DO ib=1,nblk
+mutual_b=0.d0
+DO j=(ib-1)*gs_blk_cells+1,MIN(ib*gs_blk_cells,smesh%nc)
   nturns=self%coil_nturns(smesh%reg(j),iCoil)
   IF(ABS(nturns)<1.d-10)CYCLE
   call self%fe_rep%ncdofs(j,j_lag)
@@ -1927,11 +1945,18 @@ DO j=1,smesh%nc
       psi_tmp=psi_tmp+btmp(j_lag(l))*rop(l)
       j_phi=j_phi+curr_dist(j_lag(l))*rop(l)
     END DO
-    mutual = mutual + psi_tmp*det*nturns*j_phi
+    mutual_b = mutual_b + psi_tmp*det*nturns*j_phi
   end do
 end do
+mutual_blk(ib)=mutual_b
+END DO
 deallocate(j_lag,rop)
 !$omp end parallel
+mutual=0.d0
+DO ib=1,nblk
+  mutual=mutual+mutual_blk(ib)
+END DO
+DEALLOCATE(mutual_blk)
 mutual=mu0*2.d0*pi*mutual
 DEALLOCATE(btmp)
 end subroutine gs_coil_mutual_distributed
@@ -1945,11 +1970,12 @@ real(8), intent(out) :: mutual !< Mutual inductance \f$ \int J_p \psi dV / I_p \
 real(8), intent(out) :: itor !< Plasma toroidal current
 real(r8), pointer, dimension(:) :: btmp
 real(8) :: psitmp(1),goptmp(3,3),det,pt(3),v,t1,b_tmp,itor_loc,pani(2),bcross_kappa(1),gpsitmp(3)
-real(8), allocatable :: rhs_loc(:),cond_fac(:),rop(:)
+real(8) :: mutual_b,itor_b
+real(8), allocatable :: rhs_loc(:),cond_fac(:),rop(:),sums_blk(:,:)
 REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
 REAL(r8), POINTER, DIMENSION(:,:) :: qpts
 REAL(r8), POINTER, DIMENSION(:) :: qwts
-integer(4) :: j,m,l,k
+integer(4) :: j,m,l,k,ib,nblk
 INTEGER(i4) :: nq,ncut_max,rule
 integer(4), allocatable :: j_lag(:)
 logical :: curved
@@ -1973,16 +1999,19 @@ ELSE
   NULLIFY(bcross_kappa_fun%u)
 END IF
 !---
-mutual=0.d0
-itor=0.d0
 CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
-!$omp parallel private(j,j_lag,curved,goptmp,v,m,det,pt,psitmp,b_tmp,l,rop,itor_loc,pani,bcross_kappa,gpsitmp) reduction(+:mutual) &
-!$omp private(cut_pts,cut_wts,qpts,qwts,nq) reduction(+:itor)
+!---Sum over blocks of cells, then over blocks in order (independent of thread count)
+nblk=(device%fe_rep%mesh%nc+gs_blk_cells-1)/gs_blk_cells
+ALLOCATE(sums_blk(2,nblk))
+!$omp parallel private(j,j_lag,curved,goptmp,v,m,det,pt,psitmp,b_tmp,l,rop,itor_loc,pani,bcross_kappa,gpsitmp) &
+!$omp private(cut_pts,cut_wts,qpts,qwts,nq,mutual_b,itor_b)
 allocate(rop(device%fe_rep%nce))
 allocate(j_lag(device%fe_rep%nce))
 allocate(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
-!$omp do schedule(static)
-DO j=1,device%fe_rep%mesh%nc
+!$omp do schedule(dynamic,1)
+DO ib=1,nblk
+mutual_b=0.d0; itor_b=0.d0
+DO j=(ib-1)*gs_blk_cells+1,MIN(ib*gs_blk_cells,device%fe_rep%mesh%nc)
   IF(device%fe_rep%mesh%reg(j)/=1)CYCLE
   call device%fe_rep%ncdofs(j,j_lag)
   curved=cell_is_curved(device%fe_rep%mesh,j)
@@ -2013,13 +2042,22 @@ DO j=1,device%fe_rep%mesh%nc
         b_tmp=b_tmp+btmp(j_lag(l))*rop(l)
       END DO
       det = v*qwts(m)
-      itor = itor + itor_loc*det
-      mutual = mutual + b_tmp*itor_loc*det
+      itor_b = itor_b + itor_loc*det
+      mutual_b = mutual_b + b_tmp*itor_loc*det
     END IF
   end do
 end do
+sums_blk(:,ib)=[mutual_b,itor_b]
+END DO
 deallocate(j_lag,rop,cut_pts,cut_wts)
 !$omp end parallel
+mutual=0.d0
+itor=0.d0
+DO ib=1,nblk
+  mutual=mutual+sums_blk(1,ib)
+  itor=itor+sums_blk(2,ib)
+END DO
+DEALLOCATE(sums_blk)
 mutual=mu0*2.d0*pi*mutual/itor
 IF(ASSOCIATED(bcross_kappa_fun%u))THEN
   CALL bcross_kappa_fun%u%delete
@@ -4998,24 +5036,29 @@ class(gs_equil), intent(inout) :: self !< G-S object
 real(8) :: dflux !< Toroidal flux increment due to plasma
 type(oft_lag_brinterp), target :: psi_eval
 real(8) :: goptmp(3,3),v,psitmp(1),pt(3)
-real(8) :: Btor
+real(8) :: Btor,dflux_b
+REAL(r8), ALLOCATABLE :: dflux_blk(:)
 REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
 REAL(r8), POINTER, DIMENSION(:,:) :: qpts
 REAL(r8), POINTER, DIMENSION(:) :: qwts
 integer(4) :: i,m
-INTEGER(i4) :: nq,ncut_max,rule
+INTEGER(i4) :: nq,ncut_max,rule,ib,nblk
 LOGICAL :: clipped
 type(gs_factory), pointer :: device
 device=>self%device
 !---
 psi_eval%u=>self%psi
 CALL psi_eval%setup(device%fe_rep)
-dflux=0.d0
 CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
-!$omp parallel private(m,pt,goptmp,v,psitmp,Btor,cut_pts,cut_wts,qpts,qwts,nq) reduction(+:dflux)
+!---Sum over blocks of cells, then over blocks in order (independent of thread count)
+nblk=(device%fe_rep%mesh%nc+gs_blk_cells-1)/gs_blk_cells
+ALLOCATE(dflux_blk(nblk))
+!$omp parallel private(i,m,pt,goptmp,v,psitmp,Btor,cut_pts,cut_wts,qpts,qwts,nq,dflux_b)
 allocate(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
-!$omp do
-do i=1,device%fe_rep%mesh%nc
+!$omp do schedule(dynamic,1)
+DO ib=1,nblk
+dflux_b=0.d0
+do i=(ib-1)*gs_blk_cells+1,MIN(ib*gs_blk_cells,device%fe_rep%mesh%nc)
   IF(device%fe_rep%mesh%reg(i)/=1)CYCLE
   CALL gs_plasma_cell_quad(self,i,rule,psi_eval%vals,cut_pts,cut_wts,nq,qpts,qwts)
   do m=1,nq
@@ -5034,12 +5077,19 @@ do i=1,device%fe_rep%mesh%nc
         - self%I%f_offset)/pt(1)
       END IF
       !---Update integrand
-      dflux = dflux + Btor*v*qwts(m)
+      dflux_b = dflux_b + Btor*v*qwts(m)
     END IF
   end do
 end do
+dflux_blk(ib)=dflux_b
+END DO
 deallocate(cut_pts,cut_wts)
 !$omp end parallel
+dflux=0.d0
+DO ib=1,nblk
+  dflux=dflux+dflux_blk(ib)
+END DO
+DEALLOCATE(dflux_blk)
 dflux=dflux*self%psiscale
 CALL psi_eval%delete
 end function gs_dflux
@@ -5086,8 +5136,9 @@ real(8), intent(out) :: ener !< Total magnetic energy
 real(8), intent(out) :: helic !< Total magnetic helicity
 type(oft_lag_brinterp), target :: psi_eval
 type(oft_lag_bginterp), target :: gpsi_eval,gchi_eval
-real(8) :: goptmp(3,3),v,psitmp(1),gchitmp(3),gpsitmp(3),B(3),A(3),pt(3)
-integer(4) :: i,m
+real(8) :: goptmp(3,3),v,psitmp(1),gchitmp(3),gpsitmp(3),B(3),A(3),pt(3),ener_b,helic_b
+real(8), allocatable :: sums_blk(:,:)
+integer(4) :: i,m,ib,nblk
 logical :: pm_save
 type(gs_factory), pointer :: device
 device=>self%device
@@ -5103,10 +5154,13 @@ CALL gpsi_eval%setup(device%fe_rep)
 gchi_eval%u=>self%chi
 CALL gchi_eval%setup(device%fe_rep)
 !---
-ener=0.d0
-helic=0.d0
-!$omp parallel do private(m,goptmp,v,psitmp,gpsitmp,gchitmp,pt,A,B) reduction(+:ener) reduction(+:helic)
-do i=1,device%fe_rep%mesh%nc
+!---Sum over blocks of cells, then over blocks in order (independent of thread count)
+nblk=(device%fe_rep%mesh%nc+gs_blk_cells-1)/gs_blk_cells
+ALLOCATE(sums_blk(2,nblk))
+!$omp parallel do private(i,m,goptmp,v,psitmp,gpsitmp,gchitmp,pt,A,B,ener_b,helic_b) schedule(dynamic,1)
+DO ib=1,nblk
+ener_b=0.d0; helic_b=0.d0
+do i=(ib-1)*gs_blk_cells+1,MIN(ib*gs_blk_cells,device%fe_rep%mesh%nc)
   do m=1,device%fe_rep%quad%np
     call device%fe_rep%mesh%jacobian(i,device%fe_rep%quad%pts(:,m),goptmp,v)
     call psi_eval%interp(i,device%fe_rep%quad%pts(:,m),goptmp,psitmp)
@@ -5122,10 +5176,19 @@ do i=1,device%fe_rep%mesh%nc
     B(2) = gpsitmp(1)/(pt(1)+gs_epsilon)
     B(3) = self%ffp_scale*self%I%F(psitmp(1))/(pt(1)+gs_epsilon)
     !---Update integrand
-    helic = helic + DOT_PRODUCT(A,B)*v*device%fe_rep%quad%wts(m)*pt(1)
-    ener = ener + DOT_PRODUCT(B,B)*v*device%fe_rep%quad%wts(m)*pt(1)
+    helic_b = helic_b + DOT_PRODUCT(A,B)*v*device%fe_rep%quad%wts(m)*pt(1)
+    ener_b = ener_b + DOT_PRODUCT(B,B)*v*device%fe_rep%quad%wts(m)*pt(1)
   end do
 end do
+sums_blk(:,ib)=[ener_b,helic_b]
+END DO
+ener=0.d0
+helic=0.d0
+DO ib=1,nblk
+  ener=ener+sums_blk(1,ib)
+  helic=helic+sums_blk(2,ib)
+END DO
+DEALLOCATE(sums_blk)
 CALL psi_eval%delete
 CALL gpsi_eval%delete
 CALL gchi_eval%delete

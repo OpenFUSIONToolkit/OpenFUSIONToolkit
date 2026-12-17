@@ -29,6 +29,16 @@ INTEGER, PARAMETER :: r10=SELECTED_REAL_KIND(18,4900)   !< Extended precision fl
 INTEGER, PARAMETER :: c4=r4                             !< Single precision complex spec (4 Bytes)
 INTEGER, PARAMETER :: c8=r8                             !< Double precision complex spec (8 Bytes)
 REAL(r8), PARAMETER :: pi=3.141592653589793238462643_r8 !< \f$ \pi \f$
+!> Number of entries per chunk in deterministic threaded vector reductions (dot products, sums, norms)
+!!
+!! A partial result is computed for each chunk of `oft_red_chunk` consecutive entries,
+!! whichever thread handles it, and the partials are then added in chunk order. The result
+!! is therefore bitwise identical for any number of threads, and equal to the serial result.
+!! Must not depend on the number of threads.
+INTEGER(i4), PARAMETER :: oft_red_chunk=2048
+!> Number of chunk partials held in a fixed-size local buffer by deterministic reductions
+!! (longer arrays allocate their partials)
+INTEGER(i4), PARAMETER :: oft_red_nbuf=64
 !---------------------------------------------------------------------------------
 ! Define PETSc address type
 ! - This is the integer value of the C memory pointer to a given object
