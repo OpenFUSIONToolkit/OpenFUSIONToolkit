@@ -12,12 +12,22 @@ authors:
   - given-names: Chris
     family-names: Hansen
     orcid: "https://orcid.org/0000-0001-6928-5815"
+  - given-names: Eleanor
+    family-names: Adams
+  - given-names: Matt
+    family-names: Adams
+  - given-names: Talia
+    family-names: Angles
+  - given-names: Stuart
+    family-names: Benjamin
   - given-names: Anson
     family-names: Braun
   - given-names: Daniel
     family-names: Burgess
   - given-names: Samuel
     family-names: Freiberger
+  - given-names: Adriana
+    family-names: Ghiozzi
   - given-names: Sophia
     family-names: Guizzo
   - given-names: Joseph
@@ -34,10 +44,14 @@ authors:
     family-names: Parsons
   - given-names: Matthew
     family-names: Pharr
+  - given-names: Kevin
+    family-names: Rajan
   - given-names: Jeremy
     family-names: Salm
   - given-names: Benjy
     family-names: Smith
+  - given-names: Ian
+    family-names: Stewart
   - given-names: Thomas
     family-names: Wang
   - given-names: Yunfei
