@@ -145,38 +145,60 @@ mygs.update_settings()
 \section doc_gs_main_anderson Anderson acceleration of the nonlinear iteration
 The nonlinear Grad-Shafranov solve is a fixed-point (Picard) iteration: each iteration computes the plasma source from
 the current flux, solves the linear problem for the new flux (fitting coil currents, scale factors and eddy currents
-to the targets and constraints) and under-relaxes the result (`urf`, the weight kept on the previous flux). With
-`aa_depth > 0` (\ref OpenFUSIONToolkit.TokaMaker._core.tokamaker_settings "TokaMaker settings") the under-relaxed
-update is replaced by Anderson acceleration (type-II, Walker and Ni 2011): the next iterate is the combination of the
-last `aa_depth` + 1 Picard updates that minimizes the norm of the fixed-point residual, extrapolating where plain
-Picard iteration converges slowly. Anderson acceleration is used by default (`aa_depth = 5`); with `aa_depth = 0`
-the plain under-relaxed iteration is used.
+to the targets and constraints) and under-relaxes the result. By default this iteration is accelerated with
+Anderson acceleration (type-II, Walker and Ni 2011): instead of taking only the newest Picard update, the next iterate
+is the combination of the last `aa_depth` + 1 Picard updates that minimizes the norm of the fixed-point residual,
+which extrapolates where plain Picard iteration converges slowly. The converged equilibrium is the same, only the
+path to it changes (see \ref doc_gs_main_anderson_results "below" for the effect of the tolerance).
 
- - The first two iterations are plain Picard steps, and the change from the initial guess is not used, as the initial
-   guess is generally not consistent with the targets (eg. coil currents are refit in the first iteration).
- - Fields from the previous iteration that the next update depends on (the wall eddy flux when shape targets are used
-   with time dependence, and the vacuum flux when O-point targets are used) are accelerated together with the flux.
- - The history is discarded while O-point targets are ramped (`nR0_ramp`), while the toroidal flux map is stale and
-   while a profile is iterated from its own state of the previous iteration (eg. the sawtooth reset of the bootstrap
-   current profile, until it is frozen).
- - Fixed-boundary solves without an F offset (`F0 = 0`) are eigenvalue problems: the flux is normalized every
-   iteration, with the eigenvalue carried by the \f$FF'\f$ scale, and the plain iteration is always used for them.
- - The converged solution does not depend on the iteration used, only the path to it and so the solution within the
-   tolerance `nl_tol`. As `nl_tol` is an absolute tolerance on the residual, the change can be noticeable when it is
-   loose compared to the flux scale; tightening `nl_tol` reduces it, at a much smaller cost than with Picard iteration.
+\note Anderson acceleration is on by default (`aa_depth = 5`). Earlier versions of TokaMaker used the plain
+under-relaxed Picard iteration.
 
-Over the TokaMaker examples (about 360 solves of free- and fixed-boundary, time-dependent, reconstruction,
-pulse-design and bootstrap workflows), `aa_depth = 5` reduced the total number of nonlinear iterations by about 40%
-(cold-start solves typically by a factor of 2), with no solve failing that converged with Picard iteration and the
-same results within the tolerance. The benefit is largest for slowly converging solves: with `nl_tol = 1E-10` the
-HBT example needs 12-22 iterations instead of 208-282. Each iteration adds only a few vector operations, so the cost
-per iteration is unchanged. Larger depths give little further improvement.
-
-To use the plain Picard iteration:
+To use the plain iteration, for example to reproduce earlier results exactly:
 ```
 mygs.settings.aa_depth = 0
 mygs.update_settings()
 ```
+
+\subsection doc_gs_main_anderson_settings Settings
+The relevant \ref OpenFUSIONToolkit.TokaMaker._core.tokamaker_settings "TokaMaker settings" can be changed at any time,
+taking effect after a call to \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.update_settings "update_settings()".
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `aa_depth` | 5 | Number of previous iterations combined (non-negative integer); 0 uses the plain under-relaxed Picard iteration. Larger depths give little further improvement |
+| `urf` | 0.2 | Under-relaxation factor: weight kept on the previous flux in a plain Picard step. With acceleration it sets the mixing of the newest Picard update (weight \f$ 1 - \f$ `urf`), and it is used as before for the first iterations and wherever acceleration is not used |
+| `nl_tol` | \f$ 10^{-6} \f$ | Absolute tolerance on the residual of the nonlinear solve, unchanged |
+| `maxits` | 40 | Maximum number of nonlinear iterations, unchanged |
+
+\subsection doc_gs_main_anderson_details When acceleration is used
+ - The first two iterations of each solve are plain (under-relaxed) Picard steps, and the change from the initial
+   guess is not used, as the initial guess is generally not consistent with the targets (eg. coil currents are refit
+   in the first iteration).
+ - Fields from the previous iteration that the next update depends on (the wall eddy flux when shape targets are used
+   with time dependence, and the vacuum flux when O-point targets are used) are accelerated together with the flux.
+ - Plain Picard steps are taken, and the history is discarded, while O-point targets are ramped (`nR0_ramp`), while the
+   toroidal flux map is stale and while a profile is iterated from its own state of the previous iteration (eg. the
+   sawtooth reset of the bootstrap current profile in
+   \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.solve_bootstrap "solve_bootstrap()", until it is frozen).
+ - Fixed-boundary solves without an F offset (`F0 = 0`) are eigenvalue problems: the flux is normalized every
+   iteration and the eigenvalue is carried by the \f$ FF' \f$ scale. The plain Picard iteration is always used for them.
+
+\subsection doc_gs_main_anderson_results Effect on results and performance
+As `nl_tol` is an absolute tolerance on the residual, a solve stops at a point within the tolerance of the converged
+equilibrium, and which point depends on the iteration used. Results therefore differ slightly from those of the plain
+iteration (and of earlier versions); the difference is noticeable only when `nl_tol` is loose compared to the flux
+scale of the problem. Tightening `nl_tol` reduces it, at a much smaller cost than with the plain iteration.
+
+Over the TokaMaker examples (about 360 solves of free- and fixed-boundary, time-dependent, reconstruction,
+pulse-design and bootstrap workflows), `aa_depth = 5` reduced the total number of nonlinear iterations by about 40%
+(cold-start solves typically by a factor of 2) and the time spent in the nonlinear solves by about 35%, with no solve
+failing that converged with the plain iteration. The benefit is largest for slowly converging solves: with
+`nl_tol = 1E-10` the HBT example needs 12-22 iterations instead of 208-282. Each iteration adds only a few vector
+operations, so the cost per iteration is unchanged.
+
+Reference: H. F. Walker and P. Ni, "Anderson acceleration for fixed-point iterations", SIAM J. Numer. Anal. 49,
+1715 (2011).
 
 \section doc_gs_main_mesh Building meshes using gs_Domain
 TokaMaker includes built-in meshing functionality through the \ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain "gs_Domain" class,

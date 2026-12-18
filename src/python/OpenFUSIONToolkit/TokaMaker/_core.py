@@ -237,10 +237,11 @@ class tokamaker_settings:
         ## integrate over the part of each cell inside the LCFS, continuous in \f$ \psi \f$; 0 -> test each
         ## quadrature point, the rule before cut cells; see \ref doc_gs_main_lcfs)
         self.lcfs_rule = 1
-        ## Under-relaxation factor for NL fixed-point iteration
+        ## Under-relaxation factor for NL fixed-point iteration: weight kept on the previous flux in a plain Picard step
+        ## (see \ref doc_gs_main_anderson_settings)
         self.urf = 0.2
-        ## Depth of Anderson acceleration for NL fixed-point iteration (0 -> disabled, plain under-relaxed Picard iteration;
-        ## see \ref doc_gs_main_anderson)
+        ## Depth of Anderson acceleration for NL fixed-point iteration (default 5; 0 -> disabled, plain under-relaxed
+        ## Picard iteration as in earlier versions; see \ref doc_gs_main_anderson)
         self.aa_depth = 5
         ## Convergence tolerance for NL solver
         self.nl_tol = 1.E-6

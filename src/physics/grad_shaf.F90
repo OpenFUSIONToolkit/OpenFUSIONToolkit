@@ -245,7 +245,8 @@ TYPE :: gs_factory
   REAL(r8) :: rmin = 0.d0 !< Minimum radial coordinate in model (see \ref doc_tokamaker_model_options_lim)
   REAL(r8) :: rmax = 0.d0 !< Maximum radial coordinate in model
   REAL(r8) :: urf = .2d0 !< Under-relaxation factor for Picard iteration
-  INTEGER(i4) :: aa_depth = 0 !< Depth of Anderson acceleration for Picard iteration (0 to disable)
+  INTEGER(i4) :: aa_depth = 0 !< Depth of Anderson acceleration for Picard iteration (0 to disable; the Python interface
+  !! sets 5 by default, see \ref doc_gs_main_anderson)
   INTEGER(i4) :: aa_start = 3 !< First iteration with an Anderson-accelerated update (differences from earlier iterations, including the initial guess, are discarded)
   REAL(r8) :: aa_rcond = 1.d-10 !< Relative eigenvalue cutoff for Anderson least-squares problem
   REAL(r8) :: dt = -1.d0 !< Timestep size for time-dependent and quasi-static solves
