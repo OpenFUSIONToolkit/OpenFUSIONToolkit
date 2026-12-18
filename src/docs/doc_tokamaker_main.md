@@ -149,7 +149,8 @@ to the targets and constraints) and under-relaxes the result (`urf`, the weight 
 `aa_depth > 0` (\ref OpenFUSIONToolkit.TokaMaker._core.tokamaker_settings "TokaMaker settings") the under-relaxed
 update is replaced by Anderson acceleration (type-II, Walker and Ni 2011): the next iterate is the combination of the
 last `aa_depth` + 1 Picard updates that minimizes the norm of the fixed-point residual, extrapolating where plain
-Picard iteration converges slowly. With `aa_depth = 0` (the default) the plain under-relaxed iteration is used.
+Picard iteration converges slowly. Anderson acceleration is used by default (`aa_depth = 5`); with `aa_depth = 0`
+the plain under-relaxed iteration is used.
 
  - The first two iterations are plain Picard steps, and the change from the initial guess is not used, as the initial
    guess is generally not consistent with the targets (eg. coil currents are refit in the first iteration).
@@ -171,9 +172,9 @@ same results within the tolerance. The benefit is largest for slowly converging 
 HBT example needs 12-22 iterations instead of 208-282. Each iteration adds only a few vector operations, so the cost
 per iteration is unchanged. Larger depths give little further improvement.
 
-To enable Anderson acceleration:
+To use the plain Picard iteration:
 ```
-mygs.settings.aa_depth = 5
+mygs.settings.aa_depth = 0
 mygs.update_settings()
 ```
 

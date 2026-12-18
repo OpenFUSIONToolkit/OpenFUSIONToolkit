@@ -241,7 +241,7 @@ class tokamaker_settings:
         self.urf = 0.2
         ## Depth of Anderson acceleration for NL fixed-point iteration (0 -> disabled, plain under-relaxed Picard iteration;
         ## see \ref doc_gs_main_anderson)
-        self.aa_depth = 0
+        self.aa_depth = 5
         ## Convergence tolerance for NL solver
         self.nl_tol = 1.E-6
         ## Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
