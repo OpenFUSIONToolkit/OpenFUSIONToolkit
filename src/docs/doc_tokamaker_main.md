@@ -166,7 +166,7 @@ taking effect after a call to \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.u
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `aa_depth` | 5 | Number of previous iterations combined (non-negative integer); 0 uses the plain under-relaxed Picard iteration. Larger depths give little further improvement |
+| `aa_depth` | 5 | Number of previous iterations combined (non-negative integer); 0 uses the plain under-relaxed Picard iteration. Larger depths give little further improvement, and depths beyond `maxits` - 3 (the most iterations a solve can combine) are not stored |
 | `urf` | 0.2 | Under-relaxation factor: weight kept on the previous flux in a plain Picard step. With acceleration it sets the mixing of the newest Picard update (weight \f$ 1 - \f$ `urf`), and it is used as before for the first iterations and wherever acceleration is not used |
 | `nl_tol` | \f$ 10^{-6} \f$ | Absolute tolerance on the residual of the nonlinear solve, unchanged |
 | `maxits` | 40 | Maximum number of nonlinear iterations, unchanged |
@@ -177,12 +177,16 @@ taking effect after a call to \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.u
    in the first iteration).
  - Fields from the previous iteration that the next update depends on (the wall eddy flux when shape targets are used
    with time dependence, and the vacuum flux when O-point targets are used) are accelerated together with the flux.
+   The accelerated values are used only in the fit of the next iteration: the convergence check and the outputs use
+   the fields of the current coil and eddy currents, so the returned flux is consistent with the returned currents.
  - Plain Picard steps are taken, and the history is discarded, while O-point targets are ramped (`nR0_ramp`), while the
    toroidal flux map is stale and while a profile is iterated from its own state of the previous iteration (eg. the
    sawtooth reset of the bootstrap current profile in
    \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.solve_bootstrap "solve_bootstrap()", until it is frozen).
  - Fixed-boundary solves without an F offset (`F0 = 0`) are eigenvalue problems: the flux is normalized every
    iteration and the eigenvalue is carried by the \f$ FF' \f$ scale. The plain Picard iteration is always used for them.
+ - If an accelerated update is not finite (an overflowing extrapolation), the history is discarded and the plain
+   Picard step is taken instead.
 
 \subsection doc_gs_main_anderson_results Effect on results and performance
 As `nl_tol` is an absolute tolerance on the residual, a solve stops at a point within the tolerance of the converged

@@ -2,6 +2,10 @@
 oft_add_test( test_gs_cut_cell.F90 )
 configure_file( test_gs_cut_cell.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 
+# TokaMaker Anderson acceleration test
+oft_add_test( test_gs_anderson.F90 )
+configure_file( test_gs_anderson.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+
 # TokaMaker tests
 configure_file( tokamaker_testing.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_solovev.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )

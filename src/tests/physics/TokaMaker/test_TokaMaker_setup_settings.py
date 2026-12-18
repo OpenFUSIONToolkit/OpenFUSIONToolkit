@@ -71,7 +71,7 @@ def run_setup_settings_case(mp_q):
     try_settings(mygs,results,'changeable',{'mode': 1, 'lcfs_rule': 1, 'rmin': 0.01, 'nl_tol': 1.E-7, 'maxits': 50,
                                             'aa_depth': 5})
     # Anderson acceleration depth must be a non-negative integer
-    for val in (-1, 2.5, True):
+    for val in (-1, 2.5, True, 2**31):
         try_settings(mygs,results,'aa_depth_{0}'.format(val),{'aa_depth': val})
     # After reset() a new setup uses new values (mirror mode with the limiter point from a file)
     mygs.reset()
@@ -120,7 +120,7 @@ def test_setup_only_settings():
     # Settings that are not setup-only can be changed
     assert results['changeable'] is None
     assert results['changeable_restored'] is None
-    for val in (-1, 2.5, True):
+    for val in (-1, 2.5, True, 2**31):
         key = 'aa_depth_{0}'.format(val)
         assert results[key] is not None, key
         assert results[key][0] == 'ValueError', key

@@ -195,12 +195,14 @@ END TYPE gs_torflux_map
 !! may have different mixing parameters (\f$ \beta \f$ is then diagonal).
 !! Columns are normalized by \f$ \| \Delta f_i \| \f$ and the least-squares problem is solved through the
 !! eigendecomposition of the Gram matrix, discarding directions with eigenvalues below `rcond` times the largest.
+!! If the accelerated update is not finite the history is discarded and the relaxed update is used instead.
 !------------------------------------------------------------------------------
 TYPE :: gs_anderson
   INTEGER(i4) :: depth = 0 !< Maximum number of stored differences
   INTEGER(i4) :: nvec = 0 !< Number of vectors in iterate
   INTEGER(i4) :: nhist = 0 !< Number of stored differences
   INTEGER(i4) :: newest = 0 !< Slot of most recent difference
+  INTEGER(i4) :: nfallback = 0 !< Number of non-finite accelerated updates replaced by the relaxed update
   LOGICAL :: have_prev = .FALSE. !< Previous iterate and residual are stored?
   REAL(r8), POINTER, DIMENSION(:) :: beta => NULL() !< Mixing parameter for each vector
   REAL(r8) :: rcond = 1.d-10 !< Relative eigenvalue cutoff for the Gram matrix
@@ -2384,8 +2386,8 @@ INTEGER(i4), PARAMETER :: tmap_fail_max = 3 !< Consecutive toroidal flux map fai
 LOGICAL :: aa_on,aa_hold,aa_hold_prev
 TYPE(gs_anderson) :: aa
 TYPE(oft_vector_ptr) :: aa_x(3),aa_g(3)
-CLASS(oft_vector), POINTER :: aa_eddy_in,aa_vac_in
-INTEGER(i4) :: aa_nvec
+CLASS(oft_vector), POINTER :: aa_eddy_in,aa_vac_in,aa_eddy_acc,aa_vac_acc,eddy_fit,vac_fit
+INTEGER(i4) :: aa_nvec,aa_mdepth
 REAL(r8) :: aa_beta(3)
 integer(4), save :: eq_count = 0
 CHARACTER(LEN=80) :: err_reason
@@ -2556,33 +2558,46 @@ IF(oft_env%pm)THEN
   WRITE(*,'(2A)')oft_indent,'Starting non-linear GS solver'
   CALL oft_increase_indent
 END IF
-NULLIFY(aa_eddy_in,aa_vac_in)
+NULLIFY(aa_eddy_in,aa_vac_in,aa_eddy_acc,aa_vac_acc)
+!---Fields from the previous iteration used in the target fit (accelerated copies with Anderson acceleration)
+eddy_fit=>psi_eddy
+vac_fit=>psi_vac
 aa_nvec=0
+!---History depth: at most the number of differences a solve can produce (none from the first accelerated update)
+aa_mdepth=MIN(self%aa_depth,self%maxits-MAX(self%aa_start,1))
 !---Not used for fixed-boundary solves without an F offset: these are eigenvalue (power) iterations, where the flux
 !---is normalized every iteration and the eigenvalue is carried by the F*F' scale (not part of the iterate)
-aa_on=(self%aa_depth>0).AND.(self%free.OR.(equil%I%f_offset/=0.d0))
+aa_on=(aa_mdepth>0).AND.(self%free.OR.(equil%I%f_offset/=0.d0))
 IF(aa_on)THEN
   aa_nvec=1
   aa_x(1)%f=>psip
   aa_g(1)%f=>equil%psi
   !---Fields from the previous iteration that the next Picard update uses are also part of the iterate:
-  !---wall eddy flux (coil fit with time dependence) and vacuum flux (O-point target rows)
+  !---wall eddy flux (coil fit with time dependence) and vacuum flux (O-point target rows). The accelerated
+  !---values are kept apart (`aa_*_acc`) and used only in the target fit, so that `psi_eddy` and `psi_vac`
+  !---(convergence check and output) always correspond to the current coil and eddy currents.
   IF((self%dt>0.d0).AND.(equil%isoflux_ntargets+equil%flux_ntargets+equil%saddle_ntargets>0))THEN
     aa_nvec=aa_nvec+1
     CALL equil%psi%new(aa_eddy_in)
+    CALL equil%psi%new(aa_eddy_acc)
+    CALL aa_eddy_acc%add(0.d0,1.d0,psi_eddy)
     aa_x(aa_nvec)%f=>aa_eddy_in
-    aa_g(aa_nvec)%f=>psi_eddy
+    aa_g(aa_nvec)%f=>aa_eddy_acc
+    eddy_fit=>aa_eddy_in
   END IF
   IF(((equil%R0_target>0.d0).OR.(equil%Z0_target>-1.d98)).AND.(.NOT.ALL(self%target_weights>0.d0)))THEN
     aa_nvec=aa_nvec+1
     CALL equil%psi%new(aa_vac_in)
+    CALL equil%psi%new(aa_vac_acc)
+    CALL aa_vac_acc%add(0.d0,1.d0,psi_vac)
     aa_x(aa_nvec)%f=>aa_vac_in
-    aa_g(aa_nvec)%f=>psi_vac
+    aa_g(aa_nvec)%f=>aa_vac_acc
+    vac_fit=>aa_vac_in
   END IF
   !---Only the flux is under-relaxed (as in the Picard update)
   aa_beta=1.d0
   aa_beta(1)=1.d0-self%urf
-  CALL aa%setup(aa_g(1:aa_nvec),self%aa_depth,aa_beta(1:aa_nvec),self%aa_rcond)
+  CALL aa%setup(aa_g(1:aa_nvec),aa_mdepth,aa_beta(1:aa_nvec),self%aa_rcond)
 END IF
 aa_hold_prev=.FALSE.
 DO i=1,self%maxits
@@ -2601,8 +2616,8 @@ DO i=1,self%maxits
   IF(i>self%nR0_ramp)Z0_tmp=equil%Z0_target
   !---
   CALL psip%add(0.d0,1.d0,equil%psi)
-  IF(ASSOCIATED(aa_eddy_in))CALL aa_eddy_in%add(0.d0,1.d0,psi_eddy)
-  IF(ASSOCIATED(aa_vac_in))CALL aa_vac_in%add(0.d0,1.d0,psi_vac)
+  IF(ASSOCIATED(aa_eddy_in))CALL aa_eddy_in%add(0.d0,1.d0,aa_eddy_acc)
+  IF(ASSOCIATED(aa_vac_in))CALL aa_vac_in%add(0.d0,1.d0,aa_vac_acc)
 
   !---Compute toroidal flux contribution
   CALL rhs%add(0.d0,1.d0,psi_ffp)
@@ -2681,7 +2696,7 @@ DO i=1,self%maxits
           equil%saddle_targets(1:2,equil%saddle_ntargets)=pt
         ELSE
           !
-          psi_geval%u=>psi_vac
+          psi_geval%u=>vac_fit
           CALL psi_geval%setup(self%fe_rep)
           CALL psi_geval%interp(cell,f,goptmp,gpsi0)
           param_rhs(2)=-gpsi0(1)
@@ -2724,7 +2739,7 @@ DO i=1,self%maxits
       !
       CALL bmesh_findcell(self%fe_rep%mesh,cell,pt,f)
       CALL self%fe_rep%mesh%jacobian(cell,f,goptmp,v)
-      psi_geval%u=>psi_vac
+      psi_geval%u=>vac_fit
       CALL psi_geval%setup(self%fe_rep)
       CALL psi_geval%interp(cell,f,goptmp,gpsi0)
       param_rhs(3)=-gpsi0(2)
@@ -2765,7 +2780,7 @@ DO i=1,self%maxits
 
   ! Fit coils if operating in isoflux mode
   IF(equil%isoflux_ntargets+equil%flux_ntargets+equil%saddle_ntargets>0)THEN
-    CALL equil%psi%add(1.d0,1.d0,psi_eddy)
+    CALL equil%psi%add(1.d0,1.d0,eddy_fit)
     CALL equil%psi%add(1.d0,1.d0,psi_bc)
     IF(ALL(self%target_weights(1:2)>0.d0))THEN
       param_psi(1)%f=>psi_ffp
@@ -2785,7 +2800,7 @@ DO i=1,self%maxits
         EXIT
       END IF
     END IF
-    CALL equil%psi%add(1.d0,-1.d0,psi_eddy)
+    CALL equil%psi%add(1.d0,-1.d0,eddy_fit)
     CALL equil%psi%add(1.d0,-1.d0,psi_bc)
   END IF
   !---Update vacuum field part
@@ -2908,7 +2923,17 @@ DO i=1,self%maxits
     IF((equil%Z0_target>-1.d98).AND.(ABS(Z0_tmp-equil%Z0_target)>1.d-8))aa_hold=.TRUE.
     IF((i<self%aa_start).OR.aa_hold.OR.aa_hold_prev)CALL aa%reset
     aa_hold_prev=aa_hold
+    IF(ASSOCIATED(aa_eddy_acc))CALL aa_eddy_acc%add(0.d0,1.d0,psi_eddy)
+    IF(ASSOCIATED(aa_vac_acc))CALL aa_vac_acc%add(0.d0,1.d0,psi_vac)
     CALL aa%mix(aa_x(1:aa_nvec),aa_g(1:aa_nvec))
+    !---The mixer falls back to the relaxed update for a non-finite extrapolation, so this only catches
+    !---non-finite inputs that reached the update
+    IF(.NOT.ieee_is_finite(equil%psi%norm(1)))THEN
+      WRITE(err_reason,'(I6)')i
+      CALL oft_warn('gs_solve: non-finite flux after Anderson update at iteration '//TRIM(ADJUSTL(err_reason)))
+      error_flag=-10
+      EXIT
+    END IF
   ELSE
     CALL equil%psi%add(1.d0-self%urf,self%urf,psip)
   END IF
@@ -3001,11 +3026,13 @@ IF(aa_on)THEN
   CALL aa%delete
   IF(ASSOCIATED(aa_eddy_in))THEN
     CALL aa_eddy_in%delete
-    DEALLOCATE(aa_eddy_in)
+    CALL aa_eddy_acc%delete
+    DEALLOCATE(aa_eddy_in,aa_eddy_acc)
   END IF
   IF(ASSOCIATED(aa_vac_in))THEN
     CALL aa_vac_in%delete
-    DEALLOCATE(aa_vac_in)
+    CALL aa_vac_acc%delete
+    DEALLOCATE(aa_vac_in,aa_vac_acc)
   END IF
 END IF
 IF(i>self%maxits)THEN
@@ -3117,6 +3144,7 @@ self%nvec=SIZE(templates)
 ALLOCATE(self%beta(self%nvec))
 self%beta=beta
 self%rcond=rcond
+self%nfallback=0
 ALLOCATE(self%f(self%nvec),self%f_prev(self%nvec),self%x_prev(self%nvec))
 ALLOCATE(self%df(depth,self%nvec),self%dg(depth,self%nvec))
 DO j=1,self%nvec
@@ -3145,11 +3173,12 @@ END SUBROUTINE gs_anderson_reset
 !! On input `g` is the Picard update \f$ G(x) \f$ of iterate `x`, on output it is the next iterate.
 !------------------------------------------------------------------------------
 SUBROUTINE gs_anderson_mix(self,x,g)
+USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_finite
 CLASS(gs_anderson), INTENT(inout) :: self !< Anderson acceleration object
 TYPE(oft_vector_ptr), INTENT(in) :: x(:) !< Current iterate
 TYPE(oft_vector_ptr), INTENT(in) :: g(:) !< Picard update (input), next iterate (output)
 INTEGER(i4) :: i,j,k,m,info,lwork
-REAL(r8) :: dfnorm,emax
+REAL(r8) :: dfnorm,emax,gnorm
 REAL(r8), ALLOCATABLE :: gram(:,:),evals(:),work(:),rhs(:),gam(:)
 !---Residual of current iterate
 DO k=1,self%nvec
@@ -3220,12 +3249,22 @@ DO i=1,m
   gam=gam+gram(:,i)*DOT_PRODUCT(gram(:,i),rhs)/evals(i)
 END DO
 !---Accelerated update
+gnorm=0.d0
 DO k=1,self%nvec
   DO i=1,m
     CALL g(k)%f%add(1.d0,-gam(i),self%dg(i,k)%f)
   END DO
+  gnorm=gnorm+g(k)%f%norm(1) ! 1-norm: NaN or Inf in any entry, without overflow of squares
 END DO
 DEALLOCATE(gram,evals,rhs,gam)
+!---Non-finite extrapolation (overflow): discard the history and use the relaxed update
+IF(.NOT.ieee_is_finite(gnorm))THEN
+  DO k=1,self%nvec
+    CALL g(k)%f%add(0.d0,1.d0,x(k)%f,self%beta(k),self%f(k)%f)
+  END DO
+  CALL self%reset
+  self%nfallback=self%nfallback+1
+END IF
 END SUBROUTINE gs_anderson_mix
 !------------------------------------------------------------------------------
 !> Free storage for Anderson acceleration
