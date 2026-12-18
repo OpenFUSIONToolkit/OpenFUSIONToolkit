@@ -726,6 +726,8 @@ IF(saw_on)self%jphi_saw_last = jphi_saw
 !--- 5. Total current, profiles (A/m^2), F*F' knots
 jphi_total = alpha * jphi_ind + jphi_bs + jphi_fixed + jphi_saw
 IF(saw_on)self%jphi_total_last = jphi_total
+!   Until it is frozen the sawtooth current is iterated from its last value (lagged state)
+self%lagged_state = saw_on .AND. (.NOT.self%freeze_saw)
 self%boot_profs%psi_n = psi_n
 self%boot_profs%jphi_total = jphi_total/mu0
 self%boot_profs%jphi_bs = (jphi_bs - jphi_pd)/mu0

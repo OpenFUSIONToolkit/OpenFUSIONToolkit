@@ -79,6 +79,8 @@ TYPE, ABSTRACT :: flux_func
   REAL(r8) :: f_offset = 0.d0 !< Offset value
   REAL(r8) :: plasma_bounds(2) = [-1.d99,1.d99] !< Current plasma bounds (for normalization)
   LOGICAL :: update_on_load = .TRUE.
+  LOGICAL :: lagged_state = .FALSE. !< Last update used internal state carried over from earlier updates, not only
+  !! the current equilibrium (Anderson acceleration of the nonlinear iteration is held while set)
 CONTAINS
   !> Delete profile
   PROCEDURE(flux_func_delete), DEFERRED :: delete
@@ -2378,7 +2380,7 @@ REAL(r8), POINTER :: saddle_save(:,:)
 integer(4) :: i,ii,j,k,error_flag,cell,ierr_loc
 INTEGER(i4) :: tmap_fails
 INTEGER(i4), PARAMETER :: tmap_fail_max = 3 !< Consecutive toroidal flux map failures before the solve fails
-LOGICAL :: aa_hold,aa_hold_prev
+LOGICAL :: aa_on,aa_hold,aa_hold_prev
 TYPE(gs_anderson) :: aa
 TYPE(oft_vector_ptr) :: aa_x(3),aa_g(3)
 CLASS(oft_vector), POINTER :: aa_eddy_in,aa_vac_in
@@ -2555,7 +2557,10 @@ IF(oft_env%pm)THEN
 END IF
 NULLIFY(aa_eddy_in,aa_vac_in)
 aa_nvec=0
-IF(self%aa_depth>0)THEN
+!---Not used for fixed-boundary solves without an F offset: these are eigenvalue (power) iterations, where the flux
+!---is normalized every iteration and the eigenvalue is carried by the F*F' scale (not part of the iterate)
+aa_on=(self%aa_depth>0).AND.(self%free.OR.(equil%I%f_offset/=0.d0))
+IF(aa_on)THEN
   aa_nvec=1
   aa_x(1)%f=>psip
   aa_g(1)%f=>equil%psi
@@ -2894,10 +2899,10 @@ DO i=1,self%maxits
     EXIT
   END IF
   !---Under-relax solution (Picard), or Anderson-accelerated update
-  IF(self%aa_depth>0)THEN
+  IF(aa_on)THEN
     !---Discard history from early iterations and while (or just after) the map changes
-    !---(O-point targets being ramped) or the toroidal flux map is stale
-    aa_hold=(tmap_fails>0)
+    !---(O-point targets being ramped), the toroidal flux map is stale or a profile carries lagged state
+    aa_hold=(tmap_fails>0).OR.equil%I%lagged_state.OR.equil%P%lagged_state
     IF((equil%R0_target>0.d0).AND.(ABS(R0_tmp-equil%R0_target)>1.d-8))aa_hold=.TRUE.
     IF((equil%Z0_target>-1.d98).AND.(ABS(Z0_tmp-equil%Z0_target)>1.d-8))aa_hold=.TRUE.
     IF((i<self%aa_start).OR.aa_hold.OR.aa_hold_prev)CALL aa%reset
@@ -2991,7 +2996,7 @@ DO i=1,self%maxits
   IF(SQRT(nl_res)<self%nl_tol)EXIT
 end do
 IF(oft_env%pm)CALL oft_decrease_indent
-IF(self%aa_depth>0)THEN
+IF(aa_on)THEN
   CALL aa%delete
   IF(ASSOCIATED(aa_eddy_in))THEN
     CALL aa_eddy_in%delete

@@ -155,7 +155,11 @@ Picard iteration converges slowly. With `aa_depth = 0` (the default) the plain u
    guess is generally not consistent with the targets (eg. coil currents are refit in the first iteration).
  - Fields from the previous iteration that the next update depends on (the wall eddy flux when shape targets are used
    with time dependence, and the vacuum flux when O-point targets are used) are accelerated together with the flux.
- - The history is discarded while O-point targets are ramped (`nR0_ramp`) and while the toroidal flux map is stale.
+ - The history is discarded while O-point targets are ramped (`nR0_ramp`), while the toroidal flux map is stale and
+   while a profile is iterated from its own state of the previous iteration (eg. the sawtooth reset of the bootstrap
+   current profile, until it is frozen).
+ - Fixed-boundary solves without an F offset (`F0 = 0`) are eigenvalue problems: the flux is normalized every
+   iteration, with the eigenvalue carried by the \f$FF'\f$ scale, and the plain iteration is always used for them.
  - The converged solution does not depend on the iteration used, only the path to it and so the solution within the
    tolerance `nl_tol`. As `nl_tol` is an absolute tolerance on the residual, the change can be noticeable when it is
    loose compared to the flux scale; tightening `nl_tol` reduces it, at a much smaller cost than with Picard iteration.
