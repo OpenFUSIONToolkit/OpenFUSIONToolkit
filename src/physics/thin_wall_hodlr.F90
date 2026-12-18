@@ -62,6 +62,22 @@ type oft_tw_level
   TYPE(oft_tw_block), POINTER, DIMENSION(:) :: blocks => NULL()
 end type oft_tw_level
 !---------------------------------------------------------------------------------
+!> Fixed-order sum of HODLR block products into an output vector
+!!
+!! Each block product (segment) is written to its own part of a buffer, and each output entry then sums the
+!! buffer entries that map to it in segment order, so the result does not depend on the number of threads or
+!! on how blocks are distributed between them.
+!---------------------------------------------------------------------------------
+TYPE :: tw_hodlr_gather
+  INTEGER(4) :: nseg = 0 !< Number of segments
+  INTEGER(4) :: nbuf = 0 !< Total length of all segments
+  INTEGER(4) :: nout = 0 !< Length of the output
+  INTEGER(4), ALLOCATABLE, DIMENSION(:) :: off !< Start of each segment in the buffer, 0-based [nseg+1]
+  INTEGER(4), ALLOCATABLE, DIMENSION(:) :: gk !< Entries of output `e` are `gl(gk(e):gk(e+1)-1)` [nout+1]
+  INTEGER(4), ALLOCATABLE, DIMENSION(:) :: gl !< Buffer position of each entry, in segment order [nbuf]
+  REAL(8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: buf => NULL() !< Segment buffer for single-vector products, kept between applications [nbuf,:]
+END TYPE tw_hodlr_gather
+!---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
 type, extends(oft_noop_matrix) :: oft_tw_hodlr_op
@@ -88,6 +104,8 @@ type, extends(oft_noop_matrix) :: oft_tw_hodlr_op
   INTEGER(4), POINTER, DIMENSION(:,:) :: sparse_blocks => NULL() !< Indices of compressed off-diagonal interactions
   INTEGER(4), POINTER, DIMENSION(:,:) :: L_thread_ptr => NULL()
   INTEGER(4), POINTER, DIMENSION(:,:) :: B_thread_ptr => NULL()
+  TYPE(tw_hodlr_gather) :: L_gather !< Fixed-order sum of the inductance block products (see @ref tw_hodlr_L_gather)
+  TYPE(tw_hodlr_gather) :: B_gather !< Fixed-order sum of the B-field block products (see @ref tw_hodlr_B_gather)
   TYPE(oft_native_dense_matrix), POINTER, DIMENSION(:) :: aca_U_mats => NULL() !< U matrices for compressed off-diagonal interactions (L)
   TYPE(oft_native_dense_matrix), POINTER, DIMENSION(:) :: aca_V_mats => NULL() !< V matrices for compressed off-diagonal interactions (L)
   TYPE(oft_native_dense_matrix), POINTER, DIMENSION(:) :: aca_dense => NULL() !< Fallback dense matrices for compressed off-diagonal interactions (L)
@@ -128,6 +146,8 @@ TYPE :: cmat_container
   COMPLEX(c8), POINTER, DIMENSION(:,:) :: M => NULL() !< Double precision matrix
   COMPLEX(c4), POINTER, DIMENSION(:,:) :: M4 => NULL() !< Single precision matrix
   COMPLEX(c8), POINTER, DIMENSION(:,:) :: W => NULL() !< Interior-interface coupling \f$ G_{II}^{-1} G_{IF} \f$ (junction models)
+  COMPLEX(c8), POINTER, DIMENSION(:,:) :: S => NULL() !< Block contribution to the interface Schur complement, added in block order (junction models)
+  COMPLEX(c8), POINTER, DIMENSION(:) :: F => NULL() !< Block contribution to the interface residual, added in block order (junction models)
 END TYPE
 !------------------------------------------------------------------------------
 !> Complex block-Jacobi preconditioner for ThinCurr HODLR matrices
@@ -154,6 +174,8 @@ TYPE :: rmat_container
   REAL(r8), POINTER, DIMENSION(:,:) :: M => NULL() !< Double precision matrix
   REAL(r4), POINTER, DIMENSION(:,:) :: M4 => NULL() !< Single precision matrix
   REAL(r8), POINTER, DIMENSION(:,:) :: W => NULL() !< Interior-interface coupling \f$ G_{II}^{-1} G_{IF} \f$ (junction models)
+  REAL(r8), POINTER, DIMENSION(:,:) :: S => NULL() !< Block contribution to the interface Schur complement, added in block order (junction models)
+  REAL(r8), POINTER, DIMENSION(:) :: F => NULL() !< Block contribution to the interface residual, added in block order (junction models)
 END TYPE
 !------------------------------------------------------------------------------
 !> Real block-Jacobi preconditioner for ThinCurr HODLR matrices
@@ -1229,11 +1251,10 @@ full_size = INT(M,8)*INT(N,8)
 max_iter = MIN(self%leaf_target*2,INT(full_size/INT(M+N,8),4)-1)
 size_out=-1
 ALLOCATE(src%buf(MAX(M,N),1))
-! Choose our starting random reference row and column.
-CALL random_number(tmp)
-Iref = INT(tmp*(N-1),4)+1
-CALL random_number(tmp)
-Jref = INT(tmp*(M-1),4)+1
+! Choose our starting pseudo-random reference row and column (a fixed function of the block, so the result
+! does not depend on the number of threads or on which thread builds the block)
+Iref = tw_aca_start_index(isparse,1,N)
+Jref = tw_aca_start_index(isparse,2,M)
 !---Rows: elements of iblock, columns: elements of jblock; stored as M ~ U_ACA V_ACA (columns: iblock)
 CALL tw_aca_plus(src,N,M,tol,self%aca_min_its,max_iter,Iref,Jref,U,V,nterms)
 IF(nterms>0)THEN
@@ -1681,10 +1702,8 @@ src%ilevel=ilevel
 src%iblock=iblock
 src%jblock=jblock
 !---Random reference element (row) and stacked point column
-CALL random_number(tmp)
-Iref = INT(tmp*(N-1),4)+1
-CALL random_number(tmp)
-Jref = INT(tmp*(M3-1),4)+1
+Iref = tw_aca_start_index(isparse,1,N) ! Fixed function of the block (see aca_approx)
+Jref = tw_aca_start_index(isparse,2,M3)
 CALL tw_aca_plus(src,N,M3,tol,self%aca_min_its,max_iter,Iref,Jref,U,V,nterms)
 IF(nterms>0)THEN
   !---Split per direction: B_d ~ BU_d BV, with BU_d = V(:,direction d)^T and the shared BV = U^T
@@ -1704,12 +1723,153 @@ END SUBROUTINE tw_hodlr_Bcompute
 !---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
+!> Pseudo-random index in [1,n] that depends only on a block identifier and a stream
+!!
+!! Used to choose the starting row and column of ACA+ in place of `RANDOM_NUMBER`, whose per-thread state
+!! makes the choice depend on which thread builds a block.
+!---------------------------------------------------------------------------------
+PURE FUNCTION tw_aca_start_index(key,stream,n) RESULT(ind)
+INTEGER(4), INTENT(in) :: key !< Block identifier
+INTEGER(4), INTENT(in) :: stream !< Stream (eg. 1 for the row, 2 for the column)
+INTEGER(4), INTENT(in) :: n !< Upper bound
+INTEGER(4) :: ind
+INTEGER(8) :: h
+!---SplitMix64-style mixing, done in 32-bit pieces to avoid signed overflow
+h=IAND(INT(key,8)*2654435761_8+INT(stream,8)*40503_8,4294967295_8)
+h=IAND(IEOR(h,ISHFT(h,-15))*2246822519_8,4294967295_8)
+h=IAND(IEOR(h,ISHFT(h,-13))*3266489917_8,4294967295_8)
+h=IEOR(h,ISHFT(h,-16))
+ind=INT(MOD(h,INT(MAX(n-1,1),8)),4)+1
+END FUNCTION tw_aca_start_index
+!---------------------------------------------------------------------------------
+!> Build a fixed-order gather from the output indices of each segment
+!---------------------------------------------------------------------------------
+SUBROUTINE tw_hodlr_gather_build(g,nout,nseg,segn,segi,nbcol)
+TYPE(tw_hodlr_gather), INTENT(inout) :: g !< Gather object
+INTEGER(4), INTENT(in) :: nout !< Length of the output
+INTEGER(4), INTENT(in) :: nseg !< Number of segments
+INTEGER(4), INTENT(in) :: segn(nseg) !< Length of each segment
+INTEGER(4), INTENT(in) :: segi(:) !< Output index of each segment entry, segments concatenated in order
+INTEGER(4), INTENT(in) :: nbcol !< Number of columns of the segment buffer
+INTEGER(4) :: i,e
+INTEGER(4), ALLOCATABLE :: fill(:)
+IF(ALLOCATED(g%off))DEALLOCATE(g%off,g%gk,g%gl)
+IF(ASSOCIATED(g%buf))DEALLOCATE(g%buf)
+g%nseg=nseg
+g%nout=nout
+ALLOCATE(g%off(nseg+1))
+g%off(1)=0
+DO i=1,nseg
+  g%off(i+1)=g%off(i)+segn(i)
+END DO
+g%nbuf=g%off(nseg+1)
+ALLOCATE(g%gk(nout+1),g%gl(g%nbuf),fill(nout))
+g%gk=0
+DO i=1,g%nbuf
+  g%gk(segi(i)+1)=g%gk(segi(i)+1)+1
+END DO
+g%gk(1)=1
+DO e=1,nout
+  g%gk(e+1)=g%gk(e+1)+g%gk(e)
+END DO
+fill=g%gk(1:nout)
+DO i=1,g%nbuf
+  e=segi(i)
+  g%gl(fill(e))=i
+  fill(e)=fill(e)+1
+END DO
+DEALLOCATE(fill)
+ALLOCATE(g%buf(g%nbuf,nbcol))
+g%buf=0.d0
+END SUBROUTINE tw_hodlr_gather_build
+!---------------------------------------------------------------------------------
+!> Gather for the inductance operator: for each off-diagonal block the products into the rows of its
+!! third and second block indices, then for each diagonal block the product into its rows (built on first use)
+!---------------------------------------------------------------------------------
+SUBROUTINE tw_hodlr_L_gather(self)
+CLASS(oft_tw_hodlr_op), INTENT(inout) :: self !< HODLR operator
+INTEGER(4) :: j,n,nseg,level
+INTEGER(4), ALLOCATABLE :: segn(:),segi(:)
+nseg=2*self%nsparse+self%ndense
+IF(self%L_gather%nseg==nseg.AND.self%L_gather%nout==self%tw_obj%np_active)RETURN
+ALLOCATE(segn(nseg))
+DO j=1,self%nsparse
+  level=self%sparse_blocks(1,j)
+  segn(2*j-1)=self%levels(level)%blocks(self%sparse_blocks(3,j))%nelems
+  segn(2*j)=self%levels(level)%blocks(self%sparse_blocks(2,j))%nelems
+END DO
+DO j=1,self%ndense
+  segn(2*self%nsparse+j)=self%levels(self%dense_blocks(1,j))%blocks(self%dense_blocks(3,j))%nelems
+END DO
+ALLOCATE(segi(SUM(segn)))
+n=0
+DO j=1,self%nsparse
+  level=self%sparse_blocks(1,j)
+  CALL add_seg(self%levels(level)%blocks(self%sparse_blocks(3,j))%ielem,segn(2*j-1))
+  CALL add_seg(self%levels(level)%blocks(self%sparse_blocks(2,j))%ielem,segn(2*j))
+END DO
+DO j=1,self%ndense
+  CALL add_seg(self%levels(self%dense_blocks(1,j))%blocks(self%dense_blocks(3,j))%ielem,segn(2*self%nsparse+j))
+END DO
+CALL tw_hodlr_gather_build(self%L_gather,self%tw_obj%np_active,nseg,segn,segi,1)
+DEALLOCATE(segn,segi)
+CONTAINS
+SUBROUTINE add_seg(idx,nn)
+INTEGER(4), INTENT(in) :: idx(:)
+INTEGER(4), INTENT(in) :: nn
+segi(n+1:n+nn)=idx(1:nn)
+n=n+nn
+END SUBROUTINE add_seg
+END SUBROUTINE tw_hodlr_L_gather
+!---------------------------------------------------------------------------------
+!> Gather for the B-field operator: for each off-diagonal block the products into the points of its third and
+!! second block indices, then for each diagonal block the product into its points (built on first use)
+!---------------------------------------------------------------------------------
+SUBROUTINE tw_hodlr_B_gather(self)
+CLASS(oft_tw_hodlr_op), INTENT(inout) :: self !< HODLR operator
+INTEGER(4) :: j,n,nseg,level
+INTEGER(4), ALLOCATABLE :: segn(:),segi(:)
+nseg=2*self%nsparse+self%ndense
+IF(self%B_gather%nseg==nseg.AND.self%B_gather%nout==self%tw_obj%mesh%np)RETURN
+ALLOCATE(segn(nseg))
+DO j=1,self%nsparse
+  level=self%sparse_blocks(1,j)
+  segn(2*j-1)=self%levels(level)%blocks(self%sparse_blocks(3,j))%np
+  segn(2*j)=self%levels(level)%blocks(self%sparse_blocks(2,j))%np
+END DO
+DO j=1,self%ndense
+  segn(2*self%nsparse+j)=self%levels(self%dense_blocks(1,j))%blocks(self%dense_blocks(3,j))%np
+END DO
+ALLOCATE(segi(SUM(segn)))
+n=0
+DO j=1,self%nsparse
+  level=self%sparse_blocks(1,j)
+  CALL add_seg(self%levels(level)%blocks(self%sparse_blocks(3,j))%ipts,segn(2*j-1))
+  CALL add_seg(self%levels(level)%blocks(self%sparse_blocks(2,j))%ipts,segn(2*j))
+END DO
+DO j=1,self%ndense
+  CALL add_seg(self%levels(self%dense_blocks(1,j))%blocks(self%dense_blocks(3,j))%ipts,segn(2*self%nsparse+j))
+END DO
+CALL tw_hodlr_gather_build(self%B_gather,self%tw_obj%mesh%np,nseg,segn,segi,3)
+DEALLOCATE(segn,segi)
+CONTAINS
+SUBROUTINE add_seg(idx,nn)
+INTEGER(4), INTENT(in) :: idx(:)
+INTEGER(4), INTENT(in) :: nn
+segi(n+1:n+nn)=idx(1:nn)
+n=n+nn
+END SUBROUTINE add_seg
+END SUBROUTINE tw_hodlr_B_gather
+!---------------------------------------------------------------------------------
 subroutine tw_hodlr_Lapply(self,a,b)
 class(oft_tw_hodlr_op), intent(inout) :: self
 class(oft_vector), target, intent(inout) :: a
 class(oft_vector), intent(inout) :: b
 integer(4) :: i,j,k,iblock,jblock,level
-real(8), allocatable :: row_tmp(:),col_tmp(:),int_tmp1(:),int_tmp2(:)
+real(8), allocatable :: row_tmp(:),col_tmp(:),int_tmp1(:)
+real(8), pointer, contiguous :: sbuf(:)
+real(8) :: ssum
+integer(4) :: off
 REAL(8), POINTER :: avals(:),bvals(:),ared(:),bred(:)
 NULLIFY(avals,bvals,ared,bred)
 CALL a%get_local(ared)
@@ -1724,11 +1884,14 @@ ELSE
   avals=>ared
   bvals=>bred
 END IF
-!$omp parallel private(j,k,iblock,jblock,level,row_tmp,col_tmp,int_tmp1,int_tmp2)
+!---Block products into their own buffer segments, then summed into each entry in a fixed order (see
+!---tw_hodlr_gather), so the result does not depend on the number of threads
+CALL tw_hodlr_L_gather(self)
+sbuf=>self%L_gather%buf(:,1)
+!$omp parallel private(j,k,iblock,jblock,level,row_tmp,col_tmp,int_tmp1,off,ssum)
 ALLOCATE(col_tmp(self%tw_obj%np_active),row_tmp(self%tw_obj%np_active))
-ALLOCATE(int_tmp1(self%tw_obj%np_active),int_tmp2(self%tw_obj%np_active))
-int_tmp2=0.d0
-! !$omp do schedule(dynamic,4)
+ALLOCATE(int_tmp1(self%tw_obj%np_active))
+!---Static partition of the blocks (built with the operator): it does not change the result
 DO j=self%L_thread_ptr(1,oft_tid+1),self%L_thread_ptr(1,oft_tid+2)-1
   level = self%sparse_blocks(1,j)
   iblock = self%sparse_blocks(2,j)
@@ -1740,10 +1903,8 @@ DO j=self%L_thread_ptr(1,oft_tid+1),self%L_thread_ptr(1,oft_tid+2)-1
     END DO
     CALL dgemv('N',self%levels(level)%blocks(jblock)%nelems,self%levels(level)%blocks(iblock)%nelems,1.d0,self%aca_dense(j)%M, &
       self%levels(level)%blocks(jblock)%nelems,col_tmp,1,0.d0,row_tmp,1)
-    !$omp simd
-    DO k=1,self%levels(level)%blocks(jblock)%nelems
-      int_tmp2(self%levels(level)%blocks(jblock)%ielem(k))=int_tmp2(self%levels(level)%blocks(jblock)%ielem(k))  + row_tmp(k)
-    END DO
+    off=self%L_gather%off(2*j-1)
+    sbuf(off+1:off+self%levels(level)%blocks(jblock)%nelems)=row_tmp(1:self%levels(level)%blocks(jblock)%nelems)
     !
     !$omp simd
     DO k=1,self%levels(level)%blocks(jblock)%nelems
@@ -1751,10 +1912,8 @@ DO j=self%L_thread_ptr(1,oft_tid+1),self%L_thread_ptr(1,oft_tid+2)-1
     END DO
     CALL dgemv('T',self%levels(level)%blocks(jblock)%nelems,self%levels(level)%blocks(iblock)%nelems,1.d0,self%aca_dense(j)%M, &
       self%levels(level)%blocks(jblock)%nelems,col_tmp,1,0.d0,row_tmp,1)
-    !$omp simd
-    DO k=1,self%levels(level)%blocks(iblock)%nelems
-      int_tmp2(self%levels(level)%blocks(iblock)%ielem(k))=int_tmp2(self%levels(level)%blocks(iblock)%ielem(k)) + row_tmp(k)
-    END DO
+    off=self%L_gather%off(2*j)
+    sbuf(off+1:off+self%levels(level)%blocks(iblock)%nelems)=row_tmp(1:self%levels(level)%blocks(iblock)%nelems)
   ELSE
     !---Upper side
     !$omp simd
@@ -1766,10 +1925,8 @@ DO j=self%L_thread_ptr(1,oft_tid+1),self%L_thread_ptr(1,oft_tid+2)-1
       k,col_tmp,1,0.d0,int_tmp1,1)
     CALL dgemv('N',self%levels(level)%blocks(jblock)%nelems,k,1.d0,self%aca_U_mats(j)%M, &
       self%levels(level)%blocks(jblock)%nelems,int_tmp1,1,0.d0,row_tmp,1)
-    !$omp simd
-    DO k=1,self%levels(level)%blocks(jblock)%nelems
-      int_tmp2(self%levels(level)%blocks(jblock)%ielem(k))=int_tmp2(self%levels(level)%blocks(jblock)%ielem(k))+row_tmp(k)
-    END DO
+    off=self%L_gather%off(2*j-1)
+    sbuf(off+1:off+self%levels(level)%blocks(jblock)%nelems)=row_tmp(1:self%levels(level)%blocks(jblock)%nelems)
     !---Apply other side of diagonal
     !$omp simd
     DO k=1,self%levels(level)%blocks(jblock)%nelems
@@ -1780,14 +1937,10 @@ DO j=self%L_thread_ptr(1,oft_tid+1),self%L_thread_ptr(1,oft_tid+2)-1
       self%levels(level)%blocks(jblock)%nelems,col_tmp,1,0.d0,int_tmp1,1)
     CALL dgemv('T',k,self%levels(level)%blocks(iblock)%nelems,1.d0,self%aca_V_mats(j)%M, &
       k,int_tmp1,1,0.d0,row_tmp,1)
-    !$omp simd
-    DO k=1,self%levels(level)%blocks(iblock)%nelems
-      int_tmp2(self%levels(level)%blocks(iblock)%ielem(k))=int_tmp2(self%levels(level)%blocks(iblock)%ielem(k))+row_tmp(k)
-    END DO
+    off=self%L_gather%off(2*j)
+    sbuf(off+1:off+self%levels(level)%blocks(iblock)%nelems)=row_tmp(1:self%levels(level)%blocks(iblock)%nelems)
   END IF
 END DO
-!!$omp end do nowait
-! !$omp do schedule(dynamic,1)
 DO j=self%L_thread_ptr(2,oft_tid+1),self%L_thread_ptr(2,oft_tid+2)-1
   level = self%dense_blocks(1,j)
   iblock = self%dense_blocks(2,j)
@@ -1798,16 +1951,20 @@ DO j=self%L_thread_ptr(2,oft_tid+1),self%L_thread_ptr(2,oft_tid+2)-1
   END DO
   CALL dgemv('N',self%levels(level)%blocks(jblock)%nelems,self%levels(level)%blocks(iblock)%nelems,1.d0,self%dense_mats(j)%M, &
     self%levels(level)%blocks(jblock)%nelems,col_tmp,1,0.d0,row_tmp,1)
-  !$omp simd
-  DO k=1,self%levels(level)%blocks(jblock)%nelems
-    int_tmp2(self%levels(level)%blocks(jblock)%ielem(k))=int_tmp2(self%levels(level)%blocks(jblock)%ielem(k))+row_tmp(k)
-  END DO
+  off=self%L_gather%off(2*self%nsparse+j)
+  sbuf(off+1:off+self%levels(level)%blocks(jblock)%nelems)=row_tmp(1:self%levels(level)%blocks(jblock)%nelems)
 END DO
-!!$omp end do nowait
-!$omp critical
-bvals(1:self%tw_obj%np_active)=bvals(1:self%tw_obj%np_active)+int_tmp2
-!$omp end critical
-DEALLOCATE(col_tmp,row_tmp,int_tmp1,int_tmp2)
+!$omp barrier
+!$omp do schedule(static)
+DO j=1,self%tw_obj%np_active
+  ssum=0.d0
+  DO k=self%L_gather%gk(j),self%L_gather%gk(j+1)-1
+    ssum=ssum+sbuf(self%L_gather%gl(k))
+  END DO
+  bvals(j)=bvals(j)+ssum
+END DO
+!$omp end do
+DEALLOCATE(col_tmp,row_tmp,int_tmp1)
 !$omp end parallel
 IF(self%tw_obj%nholes+self%tw_obj%n_vcoils>0)THEN
   CALL dgemv('N',tw_nelems_exp(self%tw_obj),self%tw_obj%nholes+self%tw_obj%n_vcoils,1.d0,self%hole_Vcoil_mat%M, &
@@ -1839,7 +1996,9 @@ REAL(8), CONTIGUOUS, INTENT(in) :: a(:,:) !< Input vectors [nelems,m]
 REAL(8), CONTIGUOUS, INTENT(out) :: b(:,:) !< Output vectors [nelems,m]
 INTEGER(4), PARAMETER :: chunk = 64
 INTEGER(4) :: i,j,k,c0,mc,ne,np,nh,ni,nj,iblock,jblock,level,nbmax,kmax
-REAL(8), ALLOCATABLE :: av(:,:),bv(:,:),row_tmp(:,:),col_tmp(:,:),int_tmp1(:,:),int_tmp2(:,:)
+REAL(8), ALLOCATABLE :: av(:,:),bv(:,:),row_tmp(:,:),col_tmp(:,:),int_tmp1(:,:),sbuf(:,:)
+INTEGER(4) :: off,kk
+REAL(8) :: ssum
 LOGICAL :: junc
 junc=ASSOCIATED(self%tw_obj%junc)
 ne=tw_nelems_exp(self%tw_obj)
@@ -1861,6 +2020,9 @@ DO j=1,self%ndense
     self%levels(level)%blocks(self%dense_blocks(3,j))%nelems)
 END DO
 ALLOCATE(av(ne,MIN(m,chunk)),bv(ne,MIN(m,chunk)))
+!---Block products into their own buffer segments, then summed in a fixed order (see tw_hodlr_gather)
+CALL tw_hodlr_L_gather(self)
+ALLOCATE(sbuf(self%L_gather%nbuf,MIN(m,chunk)))
 DO c0=1,m,chunk
   mc=MIN(chunk,m-c0+1)
   IF(junc)THEN
@@ -1871,10 +2033,10 @@ DO c0=1,m,chunk
     av(:,1:mc)=a(:,c0:c0+mc-1)
   END IF
   bv(:,1:mc)=0.d0
-  !$omp parallel private(i,j,k,ni,nj,iblock,jblock,level,row_tmp,col_tmp,int_tmp1,int_tmp2)
-  ALLOCATE(col_tmp(nbmax,mc),row_tmp(nbmax,mc),int_tmp1(kmax,mc),int_tmp2(np,mc))
-  int_tmp2=0.d0
-  DO j=self%L_thread_ptr(1,oft_tid+1),self%L_thread_ptr(1,oft_tid+2)-1
+  !$omp parallel private(i,j,k,ni,nj,iblock,jblock,level,row_tmp,col_tmp,int_tmp1,off,kk,ssum)
+  ALLOCATE(col_tmp(nbmax,mc),row_tmp(nbmax,mc),int_tmp1(kmax,mc))
+  !$omp do schedule(dynamic,1)
+  DO j=1,self%nsparse
     level=self%sparse_blocks(1,j)
     iblock=self%sparse_blocks(2,j)
     jblock=self%sparse_blocks(3,j)
@@ -1888,7 +2050,7 @@ DO c0=1,m,chunk
       CALL dgemm('N','N',k,mc,ni,1.d0,self%aca_V_mats(j)%M,k,col_tmp,nbmax,0.d0,int_tmp1,kmax)
       CALL dgemm('N','N',nj,mc,k,1.d0,self%aca_U_mats(j)%M,nj,int_tmp1,kmax,0.d0,row_tmp,nbmax)
     END IF
-    CALL scatter(self%levels(level)%blocks(jblock)%ielem,nj,row_tmp,int_tmp2)
+    CALL put(2*j-1,nj,row_tmp)
     !---Other side of the diagonal
     CALL gather(self%levels(level)%blocks(jblock)%ielem,nj,col_tmp)
     IF(ASSOCIATED(self%aca_dense(j)%M))THEN
@@ -1898,9 +2060,11 @@ DO c0=1,m,chunk
       CALL dgemm('T','N',k,mc,nj,1.d0,self%aca_U_mats(j)%M,nj,col_tmp,nbmax,0.d0,int_tmp1,kmax)
       CALL dgemm('T','N',ni,mc,k,1.d0,self%aca_V_mats(j)%M,k,int_tmp1,kmax,0.d0,row_tmp,nbmax)
     END IF
-    CALL scatter(self%levels(level)%blocks(iblock)%ielem,ni,row_tmp,int_tmp2)
+    CALL put(2*j,ni,row_tmp)
   END DO
-  DO j=self%L_thread_ptr(2,oft_tid+1),self%L_thread_ptr(2,oft_tid+2)-1
+  !$omp end do nowait
+  !$omp do schedule(dynamic,1)
+  DO j=1,self%ndense
     level=self%dense_blocks(1,j)
     iblock=self%dense_blocks(2,j)
     jblock=self%dense_blocks(3,j)
@@ -1908,12 +2072,21 @@ DO c0=1,m,chunk
     nj=self%levels(level)%blocks(jblock)%nelems
     CALL gather(self%levels(level)%blocks(iblock)%ielem,ni,col_tmp)
     CALL dgemm('N','N',nj,mc,ni,1.d0,self%dense_mats(j)%M,nj,col_tmp,nbmax,0.d0,row_tmp,nbmax)
-    CALL scatter(self%levels(level)%blocks(jblock)%ielem,nj,row_tmp,int_tmp2)
+    CALL put(2*self%nsparse+j,nj,row_tmp)
   END DO
-  !$omp critical
-  bv(1:np,1:mc)=bv(1:np,1:mc)+int_tmp2
-  !$omp end critical
-  DEALLOCATE(col_tmp,row_tmp,int_tmp1,int_tmp2)
+  !$omp end do
+  !$omp do schedule(static)
+  DO j=1,np
+    DO kk=1,mc
+      ssum=0.d0
+      DO k=self%L_gather%gk(j),self%L_gather%gk(j+1)-1
+        ssum=ssum+sbuf(self%L_gather%gl(k),kk)
+      END DO
+      bv(j,kk)=bv(j,kk)+ssum
+    END DO
+  END DO
+  !$omp end do
+  DEALLOCATE(col_tmp,row_tmp,int_tmp1)
   !$omp end parallel
   IF(nh>0)THEN
     CALL dgemm('N','N',ne,mc,nh,1.d0,self%hole_Vcoil_mat%M,ne,av(np+1,1),ne,1.d0,bv,ne)
@@ -1928,7 +2101,7 @@ DO c0=1,m,chunk
     b(:,c0:c0+mc-1)=bv(:,1:mc)
   END IF
 END DO
-DEALLOCATE(av,bv)
+DEALLOCATE(av,bv,sbuf)
 CONTAINS
 !> Gather the rows of a block from the input chunk
 SUBROUTINE gather(ielem,n,col)
@@ -1942,19 +2115,19 @@ DO kk=1,mc
   END DO
 END DO
 END SUBROUTINE gather
-!> Add the rows of a block product to this thread's result
-SUBROUTINE scatter(ielem,n,row,acc)
-INTEGER(4), INTENT(in) :: ielem(:) !< Elements of the block
+!> Store a block product in its buffer segment
+SUBROUTINE put(iseg,n,row)
+INTEGER(4), INTENT(in) :: iseg !< Segment (see tw_hodlr_L_gather)
 INTEGER(4), INTENT(in) :: n !< Number of elements
-REAL(8), INTENT(in) :: row(:,:) !< Block product [nbmax,mc]
-REAL(8), INTENT(inout) :: acc(:,:) !< This thread's result [np,mc]
-INTEGER(4) :: ii,kk
+REAL(8), INTENT(in) :: row(:,:) !< Block product [nbmax,mc] (thread private, so passed explicitly)
+INTEGER(4) :: ii,kk,o
+o=self%L_gather%off(iseg)
 DO kk=1,mc
   DO ii=1,n
-    acc(ielem(ii),kk)=acc(ielem(ii),kk)+row(ii,kk)
+    sbuf(o+ii,kk)=row(ii,kk)
   END DO
 END DO
-END SUBROUTINE scatter
+END SUBROUTINE put
 END SUBROUTINE tw_hodlr_Lapply_multi
 !---------------------------------------------------------------------------------
 !> Memory of the HODLR inductance matrix (dense diagonal blocks, compressed or dense off-diagonal blocks, and the
@@ -1988,7 +2161,10 @@ class(oft_tw_hodlr_op), intent(inout) :: self
 class(oft_vector), target, intent(inout) :: a
 class(oft_vector), intent(inout) :: bx,by,bz
 integer(4) :: i,j,jj,k,dim,iblock,jblock,level,flip
-real(8), allocatable :: row_tmp(:),col_tmp(:),int_tmp1(:),int_tmp2(:,:)
+real(8), allocatable :: row_tmp(:),col_tmp(:),int_tmp1(:)
+real(8), pointer, contiguous :: sbuf(:,:)
+real(8) :: ssum
+integer(4) :: off,np_j
 REAL(8), POINTER :: avals(:),bvals(:,:),btmp(:),ared(:)
 NULLIFY(avals,bvals,ared)
 CALL a%get_local(ared)
@@ -2009,11 +2185,14 @@ btmp=>bvals(:,2)
 CALL by%get_local(btmp)
 btmp=>bvals(:,3)
 CALL bz%get_local(btmp)
-!$omp parallel private(j,k,dim,jj,flip,iblock,jblock,level,row_tmp,col_tmp,int_tmp1,int_tmp2)
+!---Block products into their own buffer segments, then summed into each point in a fixed order (see
+!---tw_hodlr_gather), so the result does not depend on the number of threads
+CALL tw_hodlr_B_gather(self)
+sbuf=>self%B_gather%buf
+!$omp parallel private(j,k,dim,jj,flip,iblock,jblock,level,row_tmp,col_tmp,int_tmp1,off,np_j,ssum)
 ALLOCATE(col_tmp(self%tw_obj%np_active),row_tmp(self%tw_obj%mesh%np))
-ALLOCATE(int_tmp1(self%tw_obj%mesh%np),int_tmp2(self%tw_obj%mesh%np,3))
-int_tmp2=0.d0
-!!$omp do schedule(dynamic,1)
+ALLOCATE(int_tmp1(self%tw_obj%mesh%np))
+!---Static partition of the blocks (built with the operator): it does not change the result
 DO j=self%B_thread_ptr(1,oft_tid+1),self%B_thread_ptr(1,oft_tid+2)-1
   level = self%sparse_blocks(1,j)
   iblock = self%sparse_blocks(2,j)
@@ -2032,10 +2211,9 @@ DO j=self%B_thread_ptr(1,oft_tid+1),self%B_thread_ptr(1,oft_tid+2)-1
         END DO
         CALL dgemv('N',self%levels(level)%blocks(jblock)%np,self%levels(level)%blocks(iblock)%nelems,1.d0,self%aca_B_dense(jj,dim)%M, &
           self%levels(level)%blocks(jblock)%np,col_tmp,1,0.d0,row_tmp,1)
-        !$omp simd
-        DO k=1,self%levels(level)%blocks(jblock)%np
-          int_tmp2(self%levels(level)%blocks(jblock)%ipts(k),dim)=int_tmp2(self%levels(level)%blocks(jblock)%ipts(k),dim)  + row_tmp(k)
-        END DO
+        off=self%B_gather%off(2*(j-1)+flip)
+        np_j=self%levels(level)%blocks(jblock)%np
+        sbuf(off+1:off+np_j,dim)=row_tmp(1:np_j)
       ELSE
         !$omp simd
         DO k=1,self%levels(level)%blocks(iblock)%nelems
@@ -2046,16 +2224,13 @@ DO j=self%B_thread_ptr(1,oft_tid+1),self%B_thread_ptr(1,oft_tid+2)-1
           k,col_tmp,1,0.d0,int_tmp1,1)
         CALL dgemv('N',self%levels(level)%blocks(jblock)%np,k,1.d0,self%aca_BU_mats(jj,dim)%M, &
           self%levels(level)%blocks(jblock)%np,int_tmp1,1,0.d0,row_tmp,1)
-        !$omp simd
-        DO k=1,self%levels(level)%blocks(jblock)%np
-          int_tmp2(self%levels(level)%blocks(jblock)%ipts(k),dim)=int_tmp2(self%levels(level)%blocks(jblock)%ipts(k),dim)+row_tmp(k)
-        END DO
+        off=self%B_gather%off(2*(j-1)+flip)
+        np_j=self%levels(level)%blocks(jblock)%np
+        sbuf(off+1:off+np_j,dim)=row_tmp(1:np_j)
       END IF
     END DO
   END DO
 END DO
-! !$omp end do nowait
-!!$omp do schedule(static)
 DO j=self%B_thread_ptr(2,oft_tid+1),self%B_thread_ptr(2,oft_tid+2)-1
   level = self%dense_blocks(1,j)
   iblock = self%dense_blocks(2,j)
@@ -2067,18 +2242,24 @@ DO j=self%B_thread_ptr(2,oft_tid+1),self%B_thread_ptr(2,oft_tid+2)-1
   DO dim=1,3
     CALL dgemv('N',self%levels(level)%blocks(jblock)%np,self%levels(level)%blocks(iblock)%nelems,1.d0,self%dense_B_mats(j,dim)%M, &
       self%levels(level)%blocks(jblock)%np,col_tmp,1,0.d0,row_tmp,1)
-    !$omp simd
-    DO k=1,self%levels(level)%blocks(jblock)%np
-      int_tmp2(self%levels(level)%blocks(jblock)%ipts(k),dim)=int_tmp2(self%levels(level)%blocks(jblock)%ipts(k),dim)+row_tmp(k)
-    END DO
+    off=self%B_gather%off(2*self%nsparse+j)
+    np_j=self%levels(level)%blocks(jblock)%np
+    sbuf(off+1:off+np_j,dim)=row_tmp(1:np_j)
   END DO
 END DO
-!$omp critical
-DO dim=1,3
-  bvals(1:self%tw_obj%mesh%np,dim)=bvals(1:self%tw_obj%mesh%np,dim)+int_tmp2(:,dim)
+!$omp barrier
+!$omp do schedule(static)
+DO j=1,self%tw_obj%mesh%np
+  DO dim=1,3
+    ssum=0.d0
+    DO k=self%B_gather%gk(j),self%B_gather%gk(j+1)-1
+      ssum=ssum+sbuf(self%B_gather%gl(k),dim)
+    END DO
+    bvals(j,dim)=bvals(j,dim)+ssum
+  END DO
 END DO
-!$omp end critical
-DEALLOCATE(col_tmp,row_tmp,int_tmp1,int_tmp2)
+!$omp end do
+DEALLOCATE(col_tmp,row_tmp,int_tmp1)
 !$omp end parallel
 IF((self%tw_obj%nholes+self%tw_obj%n_vcoils)>0)THEN
   DO dim=1,3
@@ -3198,8 +3379,18 @@ IF(self%refactor)THEN
     END IF
   END IF
   DEALLOCATE(imap)
-  !---Interface Schur complement (junction models)
+  !---Interface Schur complement (junction models): block contributions added in block order
   IF(nface>0)THEN
+    DO i=1,self%mf_obj%ndense+1
+      IF(.NOT.ASSOCIATED(self%inverse_mats(i)%S))CYCLE
+      DO k=1,SIZE(self%inverse_mats(i)%S,2)
+        DO j=1,SIZE(self%inverse_mats(i)%S,1)
+          self%sinv(self%mf_obj%jblocks(i)%fidx(j),self%mf_obj%jblocks(i)%fidx(k)) = &
+            self%sinv(self%mf_obj%jblocks(i)%fidx(j),self%mf_obj%jblocks(i)%fidx(k)) + self%inverse_mats(i)%S(j,k)
+        END DO
+      END DO
+      DEALLOCATE(self%inverse_mats(i)%S)
+    END DO
     CALL lapack_matinv(nface,self%sinv,info)
     IF(info/=0)CALL oft_abort("Junction interface inversion failed","bjprecond_apply",__FILE__)
   END IF
@@ -3252,18 +3443,22 @@ ELSE
   IF(n>0)CALL apply_block(self%inverse_mats(nb),n,hole_inds,vloc,vloc4)
 END IF
 !$omp end single
-IF(nface>0)THEN
-  !$omp critical (bjprecond_face)
-  gface=gface+gface_loc
-  !$omp end critical (bjprecond_face)
-  DEALLOCATE(gface_loc)
-END IF
+IF(nface>0)DEALLOCATE(gface_loc)
 IF(self%mf_obj%pre_single)THEN
   DEALLOCATE(vloc4)
 ELSE
   DEALLOCATE(vloc)
 END IF
 !$omp end parallel
+!---Interface residual: block contributions added in block order (independent of the number of threads)
+IF(nface>0)THEN
+  DO i=1,nb
+    IF(self%mf_obj%jblocks(i)%nint==0)CYCLE
+    DO j=1,self%mf_obj%jblocks(i)%nface
+      gface(self%mf_obj%jblocks(i)%fidx(j))=gface(self%mf_obj%jblocks(i)%fidx(j))+self%inverse_mats(i)%F(j)
+    END DO
+  END DO
+END IF
 !---Interface unknowns, then their contribution to the interior unknowns of each block (junction models)
 IF(nface>0)THEN
   ALLOCATE(zface(nface))
@@ -3334,14 +3529,12 @@ IF(nf>0)THEN
       self%inverse_mats(ib)%W,ni)
     CALL zgemm('T','N',nf,nf,ni,(-1.d0,0.d0),gmat(1,ni+1),m,self%inverse_mats(ib)%W,ni,(1.d0,0.d0),sloc,nf)
   END IF
-  !$omp critical (bjprecond_schur)
-  DO kk=1,nf
-    DO jj=1,nf
-      self%sinv(self%mf_obj%jblocks(ib)%fidx(jj),self%mf_obj%jblocks(ib)%fidx(kk)) = &
-        self%sinv(self%mf_obj%jblocks(ib)%fidx(jj),self%mf_obj%jblocks(ib)%fidx(kk)) + sloc(jj,kk)
-    END DO
-  END DO
-  !$omp end critical (bjprecond_schur)
+  !---Kept per block and added to the Schur complement in block order (independent of the number of threads)
+  IF(ASSOCIATED(self%inverse_mats(ib)%S))DEALLOCATE(self%inverse_mats(ib)%S)
+  ALLOCATE(self%inverse_mats(ib)%S(nf,nf))
+  self%inverse_mats(ib)%S=sloc
+  IF(ASSOCIATED(self%inverse_mats(ib)%F))DEALLOCATE(self%inverse_mats(ib)%F)
+  ALLOCATE(self%inverse_mats(ib)%F(nf))
   DEALLOCATE(sloc)
 END IF
 DEALLOCATE(gmat)
@@ -3377,7 +3570,7 @@ DO kk=1,self%mf_obj%jblocks(ib)%nface
   DO jj=1,ni
     tmp=tmp+self%inverse_mats(ib)%W(jj,kk)*gtmp(self%mf_obj%jblocks(ib)%cols(jj))
   END DO
-  gfl(self%mf_obj%jblocks(ib)%fidx(kk))=gfl(self%mf_obj%jblocks(ib)%fidx(kk))-tmp
+  self%inverse_mats(ib)%F(kk)=-tmp ! Added to the interface residual in block order after the parallel region
 END DO
 END SUBROUTINE apply_jblock
 !------------------------------------------------------------------------------
@@ -3603,8 +3796,18 @@ IF(self%refactor)THEN
     END IF
   END IF
   DEALLOCATE(imap)
-  !---Interface Schur complement (junction models)
+  !---Interface Schur complement (junction models): block contributions added in block order
   IF(nface>0)THEN
+    DO i=1,self%mf_obj%ndense+1
+      IF(.NOT.ASSOCIATED(self%inverse_mats(i)%S))CYCLE
+      DO k=1,SIZE(self%inverse_mats(i)%S,2)
+        DO j=1,SIZE(self%inverse_mats(i)%S,1)
+          self%sinv(self%mf_obj%jblocks(i)%fidx(j),self%mf_obj%jblocks(i)%fidx(k)) = &
+            self%sinv(self%mf_obj%jblocks(i)%fidx(j),self%mf_obj%jblocks(i)%fidx(k)) + self%inverse_mats(i)%S(j,k)
+        END DO
+      END DO
+      DEALLOCATE(self%inverse_mats(i)%S)
+    END DO
     CALL lapack_cholesky(nface,self%sinv,info)
     IF(info/=0)CALL oft_abort("Junction interface factorization failed","rbjprecond_apply",__FILE__)
   END IF
@@ -3675,18 +3878,22 @@ ELSE
   IF(n>0)CALL apply_block(self%inverse_mats(nb),n,hole_inds,vloc,vloc4)
 END IF
 !$omp end single
-IF(nface>0)THEN
-  !$omp critical (rbjprecond_face)
-  gface=gface+gface_loc
-  !$omp end critical (rbjprecond_face)
-  DEALLOCATE(gface_loc)
-END IF
+IF(nface>0)DEALLOCATE(gface_loc)
 IF(self%mf_obj%pre_single)THEN
   DEALLOCATE(vloc4)
 ELSE
   DEALLOCATE(vloc)
 END IF
 !$omp end parallel
+!---Interface residual: block contributions added in block order (independent of the number of threads)
+IF(nface>0)THEN
+  DO i=1,nb
+    IF(self%mf_obj%jblocks(i)%nint==0)CYCLE
+    DO j=1,self%mf_obj%jblocks(i)%nface
+      gface(self%mf_obj%jblocks(i)%fidx(j))=gface(self%mf_obj%jblocks(i)%fidx(j))+self%inverse_mats(i)%F(j)
+    END DO
+  END DO
+END IF
 !---Interface unknowns, then their contribution to the interior unknowns of each block (junction models)
 IF(nface>0)THEN
   ALLOCATE(zface(nface))
@@ -3764,14 +3971,12 @@ IF(nf>0)THEN
     CALL dgemm('N','N',ni,nf,ni,1.d0,self%inverse_mats(ib)%M,ni,gmat(1,ni+1),m,0.d0,self%inverse_mats(ib)%W,ni)
     CALL dgemm('T','N',nf,nf,ni,-1.d0,gmat(1,ni+1),m,self%inverse_mats(ib)%W,ni,1.d0,sloc,nf)
   END IF
-  !$omp critical (rbjprecond_schur)
-  DO kk=1,nf
-    DO jj=1,nf
-      self%sinv(self%mf_obj%jblocks(ib)%fidx(jj),self%mf_obj%jblocks(ib)%fidx(kk)) = &
-        self%sinv(self%mf_obj%jblocks(ib)%fidx(jj),self%mf_obj%jblocks(ib)%fidx(kk)) + sloc(jj,kk)
-    END DO
-  END DO
-  !$omp end critical (rbjprecond_schur)
+  !---Kept per block and added to the Schur complement in block order (independent of the number of threads)
+  IF(ASSOCIATED(self%inverse_mats(ib)%S))DEALLOCATE(self%inverse_mats(ib)%S)
+  ALLOCATE(self%inverse_mats(ib)%S(nf,nf))
+  self%inverse_mats(ib)%S=sloc
+  IF(ASSOCIATED(self%inverse_mats(ib)%F))DEALLOCATE(self%inverse_mats(ib)%F)
+  ALLOCATE(self%inverse_mats(ib)%F(nf))
   DEALLOCATE(sloc)
 END IF
 DEALLOCATE(gmat)
@@ -3807,7 +4012,7 @@ DO kk=1,self%mf_obj%jblocks(ib)%nface
   DO jj=1,ni
     tmp=tmp+self%inverse_mats(ib)%W(jj,kk)*gb(self%mf_obj%jblocks(ib)%cols(jj))
   END DO
-  gfl(self%mf_obj%jblocks(ib)%fidx(kk))=gfl(self%mf_obj%jblocks(ib)%fidx(kk))-tmp
+  self%inverse_mats(ib)%F(kk)=-tmp ! Added to the interface residual in block order after the parallel region
 END DO
 END SUBROUTINE apply_jblock
 !------------------------------------------------------------------------------
@@ -3898,7 +4103,8 @@ REAL(8), CONTIGUOUS, INTENT(in) :: g(:,:) !< Right-hand sides [nelems,m]
 REAL(8), CONTIGUOUS, INTENT(out) :: u(:,:) !< Preconditioned vectors [nelems,m]
 INTEGER(4) :: i,j,n,ni,nf,nb,nface,nh,level,iblock
 INTEGER(4), ALLOCATABLE, DIMENSION(:) :: hole_inds
-REAL(8), ALLOCATABLE, DIMENSION(:,:) :: gl,ul,fl,gface,gfl,zface
+REAL(8), ALLOCATABLE, DIMENSION(:,:) :: gl,ul,fl,gface,gfl,zface,fbuf
+INTEGER(4), ALLOCATABLE, DIMENSION(:) :: foff
 LOGICAL :: junc
 junc=ASSOCIATED(self%mf_obj%tw_obj%junc)
 nb=self%mf_obj%ndense+1
@@ -3910,9 +4116,16 @@ IF(junc)THEN
   DO j=1,nface
     gface(j,:)=g(self%mf_obj%jface(j),:)
   END DO
-  !$omp parallel private(i,j,ni,nf,gl,ul,fl,gfl)
-  ALLOCATE(gl(self%max_block_size,m),ul(self%max_block_size,m),fl(MAX(nface,1),m),gfl(nface,m))
-  gfl=0.d0
+  !---Interface contributions of each block kept in its own rows of fbuf, added in block order after the loop
+  ALLOCATE(foff(nb+1))
+  foff(1)=0
+  DO i=1,nb
+    foff(i+1)=foff(i)
+    IF(self%mf_obj%jblocks(i)%nint>0)foff(i+1)=foff(i)+self%mf_obj%jblocks(i)%nface
+  END DO
+  ALLOCATE(fbuf(MAX(foff(nb+1),1),m))
+  !$omp parallel private(i,j,ni,nf,gl,ul,fl)
+  ALLOCATE(gl(self%max_block_size,m),ul(self%max_block_size,m),fl(MAX(nface,1),m))
   !$omp do schedule(dynamic,1)
   DO i=1,nb
     ni=self%mf_obj%jblocks(i)%nint
@@ -3929,16 +4142,19 @@ IF(junc)THEN
     IF(nf>0)THEN
       CALL dgemm('T','N',nf,m,ni,1.d0,self%inverse_mats(i)%W,ni,gl,SIZE(gl,1),0.d0,fl,SIZE(fl,1))
       DO j=1,nf
-        gfl(self%mf_obj%jblocks(i)%fidx(j),:)=gfl(self%mf_obj%jblocks(i)%fidx(j),:)-fl(j,:)
+        fbuf(foff(i)+j,:)=-fl(j,:)
       END DO
     END IF
   END DO
   !$omp end do
-  !$omp critical (rbjprecond_multi_face)
-  gface=gface+gfl
-  !$omp end critical (rbjprecond_multi_face)
-  DEALLOCATE(gl,ul,fl,gfl)
+  DEALLOCATE(gl,ul,fl)
   !$omp end parallel
+  DO i=1,nb
+    DO j=1,foff(i+1)-foff(i)
+      gface(self%mf_obj%jblocks(i)%fidx(j),:)=gface(self%mf_obj%jblocks(i)%fidx(j),:)+fbuf(foff(i)+j,:)
+    END DO
+  END DO
+  DEALLOCATE(fbuf,foff)
   IF(nface>0)THEN
     ALLOCATE(zface(nface,m))
     CALL dgemm('N','N',nface,m,nface,1.d0,self%sinv,nface,gface,nface,0.d0,zface,nface)
@@ -4044,21 +4260,24 @@ INTEGER(4), INTENT(in) :: k !< Number of columns
 REAL(r8), INTENT(in) :: a(n,k) !< Matrix
 REAL(r8), INTENT(in) :: x(n) !< Vector
 REAL(r8), INTENT(out) :: y(k) !< Result
-INTEGER(4) :: i0,i1
-REAL(r8), ALLOCATABLE :: yloc(:)
+INTEGER(4), PARAMETER :: row_chunk=2048 !< Rows per chunk (results do not depend on the number of threads)
+INTEGER(4) :: i0,i1,ic,nch
+REAL(r8), ALLOCATABLE :: ypart(:,:)
 y=0.d0
-!$omp parallel private(i0,i1,yloc)
-i0=INT(INT(n,8)*oft_tid/oft_env%nthreads,4)+1
-i1=INT(INT(n,8)*(oft_tid+1)/oft_env%nthreads,4)
-IF(i1>=i0)THEN
-  ALLOCATE(yloc(k))
-  CALL dgemv('T',i1-i0+1,k,1.d0,a(i0,1),n,x(i0),1,0.d0,yloc,1)
-  !$omp critical (tw_dense_tmv_sum)
-  y=y+yloc
-  !$omp end critical (tw_dense_tmv_sum)
-  DEALLOCATE(yloc)
-END IF
-!$omp end parallel
+IF(n<1)RETURN
+!---Partial products over fixed chunks of rows, then added in chunk order
+nch=(n-1)/row_chunk+1
+ALLOCATE(ypart(k,nch))
+!$omp parallel do private(i0,i1) schedule(static)
+DO ic=1,nch
+  i0=(ic-1)*row_chunk+1
+  i1=MIN(n,ic*row_chunk)
+  CALL dgemv('T',i1-i0+1,k,1.d0,a(i0,1),n,x(i0),1,0.d0,ypart(1,ic),1)
+END DO
+DO ic=1,nch
+  y=y+ypart(:,ic)
+END DO
+DEALLOCATE(ypart)
 END SUBROUTINE tw_dense_tmv
 !------------------------------------------------------------------------------
 !> Product with a tall dense matrix, y = y + alpha A x, split over threads by rows (see @ref tw_dense_tmv)
@@ -4070,12 +4289,14 @@ REAL(r8), INTENT(in) :: a(n,k) !< Matrix
 REAL(r8), INTENT(in) :: x(k) !< Vector
 REAL(r8), INTENT(in) :: alpha !< Scale factor
 REAL(r8), INTENT(inout) :: y(n) !< Result
-INTEGER(4) :: i0,i1
-!$omp parallel private(i0,i1)
-i0=INT(INT(n,8)*oft_tid/oft_env%nthreads,4)+1
-i1=INT(INT(n,8)*(oft_tid+1)/oft_env%nthreads,4)
-IF(i1>=i0)CALL dgemv('N',i1-i0+1,k,alpha,a(i0,1),n,x,1,1.d0,y(i0),1)
-!$omp end parallel
+INTEGER(4), PARAMETER :: row_chunk=2048 !< Rows per chunk (fixed, so BLAS block shapes and results do not depend on the number of threads)
+INTEGER(4) :: i0,i1,ic
+!$omp parallel do private(i0,i1) schedule(static)
+DO ic=1,(n+row_chunk-1)/row_chunk
+  i0=(ic-1)*row_chunk+1
+  i1=MIN(n,ic*row_chunk)
+  CALL dgemv('N',i1-i0+1,k,alpha,a(i0,1),n,x,1,1.d0,y(i0),1)
+END DO
 END SUBROUTINE tw_dense_mv
 !------------------------------------------------------------------------------
 !> Build the coarse space of the two-level preconditioner
@@ -4240,14 +4461,14 @@ WRITE(*,'(2A,I6,A,I3,A,F10.2,A,F8.3,A)')oft_indent,'Two-level preconditioner: ',
   self%mf_obj%pre_smooth,' smoothing steps (',elapsed,' s, ',2.d0*8.d0*REAL(nred,8)*REAL(nz0,8)/1.d9,' GB)'
 CONTAINS
 !> Z <- Z G (first m columns), by blocks of rows: each row of the result only needs the same row of Z, so no copy of
-!! Z is needed. Blocks hold at most `row_chunk` rows and at most an equal share of the rows per thread, so the
-!! per-thread scratch never exceeds Z.
+!! Z is needed. Blocks hold at most 512 rows (independent of the number of threads), so the per-thread scratch
+!! is small.
 SUBROUTINE rows_times(zz,ncols)
 INTEGER(4), INTENT(in) :: ncols !< Allocated columns of Z
 REAL(r8), INTENT(inout) :: zz(nred,ncols) !< Coarse vectors
 INTEGER(4) :: rr0,nrr,nrc
 REAL(r8), ALLOCATABLE :: tmp(:,:)
-nrc=MAX(1,MIN(row_chunk,(nred+oft_env%nthreads-1)/oft_env%nthreads))
+nrc=MAX(1,MIN(512,nred)) ! Fixed block size, so BLAS block shapes and results do not depend on the number of threads
 !$omp parallel private(rr0,nrr,tmp)
 ALLOCATE(tmp(nrc,m))
 !$omp do schedule(static)

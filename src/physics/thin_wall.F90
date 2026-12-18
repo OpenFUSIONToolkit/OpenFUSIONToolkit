@@ -20,7 +20,7 @@ USE oft_io, ONLY: xdmf_plot_file, hdf5_field_exist, hdf5_rst, hdf5_write, hdf5_r
   hdf5_rst_destroy, hdf5_create_file, hdf5_field_get_sizes, hdf5_create_group, hdf5_file, &
   hdf5_open_file, hdf5_close_file, oft_file_exist
 USE oft_quadrature
-USE oft_mesh_type, ONLY: oft_bmesh
+USE oft_mesh_type, ONLY: oft_bmesh, oft_asm_plan, mesh_asm_plan
 USE oft_mesh_local, ONLY: bmesh_local_init
 USE oft_mesh_local_util, ONLY: mesh_local_findedge
 USE oft_mesh_global_util, ONLY: mesh_global_resolution
@@ -105,6 +105,37 @@ TYPE :: tw_junctions
   TYPE(oft_1d_int), POINTER, DIMENSION(:) :: holes => NULL() !< Explicit junction holes, (cell, corner) pairs
   TYPE(oft_native_matrix), POINTER :: Rmat_exp => NULL() !< Resistance matrix before the junction reduction
 END TYPE tw_junctions
+!---------------------------------------------------------------------------------
+!> Entries added out of plan order by one block of a deterministic scatter (see @ref tw_det_scatter)
+!---------------------------------------------------------------------------------
+TYPE :: tw_det_list
+  INTEGER(i4) :: n = 0 !< Number of entries
+  INTEGER(i4), ALLOCATABLE, DIMENSION(:,:) :: ind !< Row, column and third index of each entry [3,:]
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: val !< Value of each entry [:]
+END TYPE tw_det_list
+!---------------------------------------------------------------------------------
+!> Deterministic threaded scatter of cell contributions into the columns of a dense array
+!!
+!! Used by loops over the cells of a model that add each cell's contribution to the columns of the
+!! cell's elements in an array `A(n1,ncols,n3)`. Cells are processed in the conflict-free order of the
+!! mesh assembly plan (@ref oft_mesh_type::oft_asm_plan "oft_asm_plan"), so blocks of the same color
+!! share no vertex and never write the same vertex column. Columns that cells without a common vertex
+!! can write (holes, and reduced elements shared through the junction map) are instead added to a
+!! buffer of the block, and the buffers are added to `A` in block order after the loop
+!! (@ref tw_det_commit). Entries that do not belong to a column of the cell (the mirrored entries of
+!! symmetric junction scatters) are kept in a list per block and also added in block order. The
+!! result does not depend on the number of threads.
+!---------------------------------------------------------------------------------
+TYPE :: tw_det_scatter
+  INTEGER(i4) :: n1 = 0 !< First dimension of the array
+  INTEGER(i4) :: n3 = 1 !< Third dimension of the array
+  TYPE(oft_asm_plan), POINTER :: plan => NULL() !< Assembly plan of the mesh
+  LOGICAL, ALLOCATABLE, DIMENSION(:) :: shared !< Column can be written by cells without a common vertex [ncols]
+  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: kb !< Buffer slots of block `ib` are `kb(ib):kb(ib+1)-1` [nblocks+1]
+  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: lcol !< Column of each buffer slot [nslots]
+  REAL(r8), ALLOCATABLE, DIMENSION(:,:,:) :: buf !< Buffered columns [n1,n3,nslots]
+  TYPE(tw_det_list), ALLOCATABLE, DIMENSION(:) :: extra !< Other entries of each block [nblocks]
+END TYPE tw_det_scatter
 !---------------------------------------------------------------------------------
 !> Structure containing filament coil definition
 !---------------------------------------------------------------------------------
@@ -1362,6 +1393,7 @@ INTEGER(i4) :: i,j,k,c,g,nch,s,m,nseg,ic,ng
 INTEGER(i4), ALLOCATABLE :: ch(:,:)
 REAL(r8) :: dl_min,val,u(3),pts_c(3,3)
 REAL(r8), ALLOCATABLE :: gcen(:,:),gext(:),ccen(:,:),cext(:),Vg(:,:,:)
+REAL(r8), ALLOCATABLE :: Vall(:,:,:)
 CLASS(oft_bmesh), POINTER :: mesh
 mesh=>tw_obj%mesh
 !---Cell groups: centre and extent
@@ -1403,7 +1435,9 @@ DO j=1,ncoils_tot
   END DO
 END DO
 nch=c
-!---Blocks, one cell group per thread (groups do not share cells): sums for the group's cells, then scattered
+!---Blocks, one cell group per thread (groups do not share cells): sums for the group's cells, kept per cell
+!---and scattered to the element rows in group order after the loop (independent of the number of threads)
+ALLOCATE(Vall(3,SIZE(glist),npset))
 !$omp parallel private(g,i,c,ic,ng,j,k,s,val,dl_min,u,pts_c,Vg)
 ALLOCATE(Vg(3,MAXVAL(gptr(2:ngroup+1)-gptr(1:ngroup)),npset))
 !$omp do schedule(dynamic,1)
@@ -1431,14 +1465,18 @@ DO g=1,ngroup
       END DO
     END DO
   END DO
-  CALL scatter_group(g,ng,Vg)
+  Vall(:,gptr(g):gptr(g+1)-1,:)=Vg(:,1:ng,:)
 END DO
 !$omp end do
 DEALLOCATE(Vg)
 !$omp end parallel
+DO g=1,ngroup
+  CALL scatter_group(g,gptr(g+1)-gptr(g),Vall(:,gptr(g):gptr(g+1)-1,:))
+END DO
+DEALLOCATE(Vall)
 DEALLOCATE(gcen,gext,ch,ccen,cext)
 CONTAINS
-!---Couplings of the group's cells (V dotted with the cell basis) added to the element and hole rows
+!---Couplings of the group's cells (V dotted with the cell basis) added to the element and hole rows (serial)
 SUBROUTINE scatter_group(gg,nn,Vgg)
 INTEGER(i4), INTENT(in) :: gg,nn
 REAL(r8), INTENT(in) :: Vgg(:,:,:)
@@ -1452,13 +1490,11 @@ DO ii=1,nn
       ik=tw_obj%pmap(mesh%lc(jj,ci))
       IF(ik==0)CYCLE
       t=DOT_PRODUCT(tw_obj%qbasis(:,jj,ci),Vgg(:,ii,pidx(jset)))
-      !$omp atomic
       A(ik,jset)=A(ik,jset)+t
     END DO
     DO ih=tw_obj%kfh(ci),tw_obj%kfh(ci+1)-1
       ik=ABS(tw_obj%lfh(1,ih))+tw_obj%np_active
       t=SIGN(1,tw_obj%lfh(1,ih))*DOT_PRODUCT(tw_obj%qbasis(:,tw_obj%lfh(2,ih),ci),Vgg(:,ii,pidx(jset)))
-      !$omp atomic
       A(ik,jset)=A(ik,jset)+t
     END DO
   END DO
@@ -1617,6 +1653,7 @@ INTEGER(i4) :: i,j,k,g,c,p,ii,nring,nchunk
 INTEGER(i4), ALLOCATABLE :: rlist(:),rptr(:),rset(:),rfil(:)
 REAL(r8) :: rho
 REAL(r8), ALLOCATABLE :: rcen(:,:),grz(:,:),gext(:),crz(:,:),cext(:)
+REAL(r8), ALLOCATABLE :: Bcell(:,:,:)
 CLASS(oft_bmesh), POINTER :: mesh
 mesh=>tw_obj%mesh
 !---Cell groups: (R,Z) centre and extent
@@ -1662,12 +1699,29 @@ DO c=1,nchunk
   END DO
 END DO
 !---Blocks
-!$omp parallel do schedule(dynamic,1) private(c,g)
-DO p=1,nchunk*ngroup
-  c=(p-1)/ngroup+1
-  g=MOD(p-1,ngroup)+1
-  CALL ring_block(c,g)
+!---One cell group per thread, ring chunks in order: couplings kept per cell (groups do not share cells) and
+!---scattered to the element rows in group order after the loop (independent of the number of threads)
+ALLOCATE(Bcell(3,SIZE(glist),ncoils_tot))
+Bcell=0.d0
+!$omp parallel do schedule(dynamic,1) private(c)
+DO g=1,ngroup
+  DO c=1,nchunk
+    CALL ring_block(c,g)
+  END DO
 END DO
+DO ii=1,SIZE(glist)
+  i=glist(ii)
+  DO k=1,3
+    p=tw_obj%pmap(mesh%lc(k,i))
+    IF(p==0)CYCLE
+    A(p,:)=A(p,:)+Bcell(k,ii,:)
+  END DO
+  DO j=tw_obj%kfh(i),tw_obj%kfh(i+1)-1
+    p=ABS(tw_obj%lfh(1,j))+tw_obj%np_active
+    A(p,:)=A(p,:)+SIGN(1,tw_obj%lfh(1,j))*Bcell(tw_obj%lfh(2,j),ii,:)
+  END DO
+END DO
+DEALLOCATE(Bcell)
 DEALLOCATE(grz,gext,rset,rfil,rcen,rlist,rptr,crz,cext)
 CONTAINS
 !---Kernel triple of cell glist(ic) and ring filament rlist(ir)
@@ -1725,22 +1779,8 @@ IF(.NOT.done)THEN
 END IF
 !---Scatter to the element and hole rows
 DO ic=1,m
-  ci=glist(gptr(gg)+ic-1)
-  DO jj=1,3
-    ik=tw_obj%pmap(mesh%lc(jj,ci))
-    IF(ik==0)CYCLE
-    DO ir=1,nsl
-      !$omp atomic
-      A(ik,sglob(ir))=A(ik,sglob(ir))+B(3*(ic-1)+jj,ir)
-    END DO
-  END DO
-  DO ii2=tw_obj%kfh(ci),tw_obj%kfh(ci+1)-1
-    ik=ABS(tw_obj%lfh(1,ii2))+tw_obj%np_active
-    DO ir=1,nsl
-      t3(1)=SIGN(1,tw_obj%lfh(1,ii2))*B(3*(ic-1)+tw_obj%lfh(2,ii2),ir)
-      !$omp atomic
-      A(ik,sglob(ir))=A(ik,sglob(ir))+t3(1)
-    END DO
+  DO ir=1,nsl
+    Bcell(:,gptr(gg)+ic-1,sglob(ir))=Bcell(:,gptr(gg)+ic-1,sglob(ir))+B(3*ic-2:3*ic,ir)
   END DO
 END DO
 DEALLOCATE(lset,sglob,B,S)
@@ -1967,6 +2007,9 @@ CLASS(oft_bmesh), POINTER :: bmesh
 INTEGER(4) :: ncoils_tot
 TYPE(tw_coil_set), POINTER, DIMENSION(:) :: coils_tot
 type(oft_timer) :: mytimer
+INTEGER(4), PARAMETER :: fil_chunk=16 ! Filaments per chunk of the coil-coil sum
+INTEGER(4) :: fc,nfch
+REAL(8), ALLOCATABLE :: apart(:,:,:)
 DEBUG_STACK_PUSH
 !
 !---Build temporary coil set from all filaments in model
@@ -2015,11 +2058,15 @@ IF((tw_obj%n_vcoils>0).AND.(ncoils_tot>0))THEN
       nfil=nfil+1; fil(:,nfil)=[l,i]
     END DO
   END DO
-  !$omp parallel private(f,l,i,ii,j,k,kk,tmp,atmp,coil_thickness)
+  !---Sum over fixed chunks of filaments, then over chunks in order (independent of thread count)
+  nfch=(nfil+fil_chunk-1)/fil_chunk
+  ALLOCATE(apart(tw_obj%n_vcoils,ncoils_tot,nfch))
+  !$omp parallel private(f,fc,l,i,ii,j,k,kk,tmp,atmp,coil_thickness)
   ALLOCATE(atmp(tw_obj%n_vcoils,ncoils_tot))
-  atmp=0.d0
   !$omp do schedule(dynamic,1)
-  DO f=1,nfil
+  DO fc=1,nfch
+  atmp=0.d0
+  DO f=(fc-1)*fil_chunk+1,MIN(fc*fil_chunk,nfil)
     l=fil(1,f); i=fil(2,f)
     DO j=1,ncoils_tot
       DO k=1,coils_tot(j)%ncoils
@@ -2061,11 +2108,14 @@ IF((tw_obj%n_vcoils>0).AND.(ncoils_tot>0))THEN
       END DO
     END DO
   END DO
-  !$omp critical
-  Acoil2coil_tmp=Acoil2coil_tmp+atmp
-  !$omp end critical
+  apart(:,:,fc)=atmp
+  END DO
   DEALLOCATE(atmp)
   !$omp end parallel
+  DO fc=1,nfch
+    Acoil2coil_tmp=Acoil2coil_tmp+apart(:,:,fc)
+  END DO
+  DEALLOCATE(apart)
   elapsed_time=mytimer%tock()
   WRITE(*,'(3A)')oft_indent,'Time = ',time_to_string(elapsed_time)
 END IF
@@ -2121,6 +2171,8 @@ LOGICAL :: exists,Lself,jscatter
 CLASS(oft_bmesh), POINTER :: rmesh,cmesh
 TYPE(tw_type), POINTER :: row_obj,col_obj
 type(oft_timer) :: mytimer
+INTEGER(4) :: ic,ib,ii2
+TYPE(tw_det_scatter) :: ds
 DEBUG_STACK_PUSH
 row_obj=>row_model
 IF(PRESENT(col_model))THEN
@@ -2263,12 +2315,17 @@ cmesh=>col_obj%mesh
 !---
 counts=0
 f=1.d0/3.d0
+!---Row cells in conflict-free order; hole and junction columns are buffered per block (see tw_det_scatter)
+CALL tw_det_setup(ds,row_obj,SIZE(Lmat,1),1,SIZE(Lmat,2),jscatter)
 !$omp parallel private(ii,j,jj,ik,jk,pts_i,pts_j,tmp, &
 !$omp evec_i,evec_j,dl_min,i,jmax,imin, &
-!$omp area_i,area_j,k,nbuf,ebuf,vbuf) reduction(+:counts)
+!$omp area_i,area_j,k,nbuf,ebuf,vbuf,ic,ib,ii2) reduction(+:counts)
 ALLOCATE(ebuf(2,nbuf_max),vbuf(nbuf_max))
-!$omp do schedule(dynamic,100)
-DO i=1,rmesh%nc
+DO ic=1,ds%plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=ds%plan%kcolor(ic),ds%plan%kcolor(ic+1)-1
+DO ii2=ds%plan%kblock(ib),ds%plan%kblock(ib+1)-1
+i=ds%plan%lcell(ii2)
   ! CALL rmesh%jacobian(i,f,rgop,area_i)
   ! CALL rmesh%norm(i,f,norm_i)
   area_i=rmesh%ca(i)
@@ -2350,17 +2407,25 @@ DO i=1,rmesh%nc
     END DO
     !---Add this cell pair's contributions, through the junction maps if present
     IF(jscatter)THEN
-      CALL tw_junction_scatter_add(Lmat,ckr,clc,cval,rkr,rlc,rval,nbuf,ebuf,vbuf,Lself)
+      CALL tw_junction_scatter_add(Lmat,ckr,clc,cval,rkr,rlc,rval,nbuf,ebuf,vbuf,Lself,ds,ib)
     ELSE
       DO k=1,nbuf
-        !$omp atomic
-        Lmat(ebuf(1,k),ebuf(2,k)) = Lmat(ebuf(1,k),ebuf(2,k)) + vbuf(k)
+        IF(ds%shared(ebuf(2,k)))THEN
+          CALL tw_det_buf(ds,ib,ebuf(1,k),ebuf(2,k),1,vbuf(k))
+        ELSE
+          Lmat(ebuf(1,k),ebuf(2,k)) = Lmat(ebuf(1,k),ebuf(2,k)) + vbuf(k)
+        END IF
       END DO
     END IF
   END DO
 END DO
-!$omp end do nowait
+END DO
+!$omp end do
+END DO
 DEALLOCATE(ebuf,vbuf)
+!$omp end parallel
+CALL tw_det_commit(ds,Lmat,SIZE(Lmat,1),SIZE(Lmat,2),1)
+!$omp parallel private(i,ii,j,jj)
 IF(Lself)THEN
   !---Add passive coils to model
   nsurf=row_obj%nelems-row_obj%n_vcoils
@@ -2421,9 +2486,11 @@ TYPE(tw_type), INTENT(in) :: col_obj !< Thin-wall model object for columns
 INTEGER(4), INTENT(in) :: nrhs
 REAL(8), CONTIGUOUS, POINTER, INTENT(in) :: a(:,:) !< Mutual inductance matrix
 REAL(8), CONTIGUOUS, POINTER, INTENT(inout) :: b(:,:) !< Mutual inductance matrix
-INTEGER(4) :: i,ii,j,jj,ik,jk,imin,jmax,irhs
+INTEGER(4) :: i,ii,j,jj,ik,jk,imin,jmax,irhs,ic,ib,jj2,nloc_max
 INTEGER(8) :: counts(4)
 REAL(8) :: tmp,dl_min,dl_max,f(3),elapsed_time
+REAL(8), ALLOCATABLE, DIMENSION(:,:) :: bloc
+TYPE(tw_det_scatter) :: ds
 REAL(8) :: pt_i(3),rgop(3,3),area_i,norm_i(3),evec_i(3,3),pts_i(3,3)
 REAL(8) :: pt_j(3),cgop(3,3),area_j,norm_j(3),evec_j(3,3),pts_j(3,3)
 LOGICAL :: vvclose_flag, close_flag
@@ -2444,28 +2511,40 @@ CALL oft_increase_indent
 b=0.d0
 counts=0
 f=1.d0/3.d0
+!---Column cells in conflict-free order: each cell sums its columns over all row cells, then adds them to b
+!---(hole columns are buffered per block, see tw_det_scatter)
+nloc_max=3
+DO j=1,cmesh%nc
+  nloc_max=MAX(nloc_max,3+col_obj%kfh(j+1)-col_obj%kfh(j))
+END DO
+CALL tw_det_setup(ds,col_obj,1,nrhs,SIZE(b,1),.FALSE.)
 !$omp parallel private(ii,j,jj,ik,jk,pts_i,pts_j,tmp,irhs, &
 !$omp pt_i,pt_j,evec_i,evec_j,dl_min,dl_max,i,jmax,imin, &
-!$omp rgop,area_i,norm_i,cgop,area_j,norm_j,close_flag,vvclose_flag) reduction(+:counts)
-!$omp do schedule(dynamic,100)
-DO i=1,rmesh%nc
-  ! CALL rmesh%jacobian(i,f,rgop,area_i)
-  ! CALL rmesh%norm(i,f,norm_i)
-  area_i=rmesh%ca(i)
-  DO ii=1,3
-    pts_i(:,ii)=rmesh%r(:,rmesh%lc(ii,i))
-    ! evec_i(:,ii)=cross_product(rgop(:,ii),norm_i)
-    evec_i(:,ii)=row_obj%qbasis(:,ii,i)
+!$omp rgop,area_i,norm_i,cgop,area_j,norm_j,close_flag,vvclose_flag,bloc,ic,ib,jj2) reduction(+:counts)
+ALLOCATE(bloc(nloc_max,nrhs))
+DO ic=1,ds%plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=ds%plan%kcolor(ic),ds%plan%kcolor(ic+1)-1
+DO jj2=ds%plan%kblock(ib),ds%plan%kblock(ib+1)-1
+j=ds%plan%lcell(jj2)
+  ! CALL cmesh%jacobian(j,f,cgop,area_j)
+  ! CALL cmesh%norm(j,f,norm_j)
+  area_j=cmesh%ca(j)
+  DO jj=1,3
+    pts_j(:,jj)=cmesh%r(:,cmesh%lc(jj,j))
+    ! evec_j(:,jj)=cross_product(cgop(:,jj),norm_j)
+    evec_j(:,jj)=col_obj%qbasis(:,jj,j)
   END DO
+  bloc=0.d0
   !---Compute inter-edge inductances
-  DO j=1,cmesh%nc
-    ! CALL cmesh%jacobian(j,f,cgop,area_j)
-    ! CALL cmesh%norm(j,f,norm_j)
-    area_j=cmesh%ca(j)
-    DO jj=1,3
-      pts_j(:,jj)=cmesh%r(:,cmesh%lc(jj,j))
-      ! evec_j(:,jj)=cross_product(cgop(:,jj),norm_j)
-      evec_j(:,jj)=col_obj%qbasis(:,jj,j)
+  DO i=1,rmesh%nc
+    ! CALL rmesh%jacobian(i,f,rgop,area_i)
+    ! CALL rmesh%norm(i,f,norm_i)
+    area_i=rmesh%ca(i)
+    DO ii=1,3
+      pts_i(:,ii)=rmesh%r(:,rmesh%lc(ii,i))
+      ! evec_i(:,ii)=cross_product(rgop(:,ii),norm_i)
+      evec_i(:,ii)=row_obj%qbasis(:,ii,i)
     END DO
     !---Compute minimum separation
     close_flag=.FALSE.
@@ -2568,51 +2647,59 @@ DO i=1,rmesh%nc
       ik=row_obj%pmap(rmesh%lc(ii,i))
       IF(ik==0)CYCLE
       DO jj=1,3
-        jk=col_obj%pmap(cmesh%lc(jj,j))
-        ! IF((row_obj%nelems==col_obj%nelems).AND.jk<ik.OR.jk<=0)CYCLE
-        IF(jk==0)CYCLE
         dl_min = DOT_PRODUCT(evec_i(:,ii),evec_j(:,jj))*tmp
         DO irhs=1,nrhs
-          !$omp atomic
-          b(jk,irhs) = b(jk,irhs) + dl_min*a(ik,irhs)
+          bloc(jj,irhs) = bloc(jj,irhs) + dl_min*a(ik,irhs)
         END DO
       END DO
       DO jj=col_obj%kfh(j),col_obj%kfh(j+1)-1
-        jk=ABS(col_obj%lfh(1,jj))+col_obj%np_active
         dl_min = SIGN(1,col_obj%lfh(1,jj))* &
           DOT_PRODUCT(evec_i(:,ii),evec_j(:,col_obj%lfh(2,jj)))*tmp
         DO irhs=1,nrhs
-          !$omp atomic
-          b(jk,irhs) = b(jk,irhs) + dl_min*a(ik,irhs)
+          bloc(4+jj-col_obj%kfh(j),irhs) = bloc(4+jj-col_obj%kfh(j),irhs) + dl_min*a(ik,irhs)
         END DO
       END DO
     END DO
     DO ii=row_obj%kfh(i),row_obj%kfh(i+1)-1
       ik=ABS(row_obj%lfh(1,ii))+row_obj%np_active
       DO jj=1,3
-        jk=col_obj%pmap(cmesh%lc(jj,j))
-        ! IF((row_obj%nelems==col_obj%nelems).AND.jk<ik.OR.jk<=0)CYCLE
-        IF(jk==0)CYCLE
         dl_min = SIGN(1,row_obj%lfh(1,ii))*DOT_PRODUCT(evec_i(:,row_obj%lfh(2,ii)),evec_j(:,jj))*tmp
         DO irhs=1,nrhs
-          !$omp atomic
-          b(jk,irhs) = b(jk,irhs) + dl_min*a(ik,irhs)
+          bloc(jj,irhs) = bloc(jj,irhs) + dl_min*a(ik,irhs)
         END DO
       END DO
       DO jj=col_obj%kfh(j),col_obj%kfh(j+1)-1
-        jk=ABS(col_obj%lfh(1,jj))+col_obj%np_active
-        ! IF((row_obj%nelems==col_obj%nelems).AND.jk<ik.OR.jk<=0)CYCLE
         dl_min = SIGN(1,row_obj%lfh(1,ii))*SIGN(1,col_obj%lfh(1,jj))* &
           DOT_PRODUCT(evec_i(:,row_obj%lfh(2,ii)),evec_j(:,col_obj%lfh(2,jj)))*tmp
         DO irhs=1,nrhs
-          !$omp atomic
-          b(jk,irhs) = b(jk,irhs) + dl_min*a(ik,irhs)
+          bloc(4+jj-col_obj%kfh(j),irhs) = bloc(4+jj-col_obj%kfh(j),irhs) + dl_min*a(ik,irhs)
         END DO
       END DO
     END DO
   END DO
+  !---Add the cell's columns
+  DO jj=1,3+col_obj%kfh(j+1)-col_obj%kfh(j)
+    IF(jj<=3)THEN
+      jk=col_obj%pmap(cmesh%lc(jj,j))
+    ELSE
+      jk=ABS(col_obj%lfh(1,col_obj%kfh(j)+jj-4))+col_obj%np_active
+    END IF
+    IF(jk==0)CYCLE
+    IF(ds%shared(jk))THEN
+      DO irhs=1,nrhs
+        CALL tw_det_buf(ds,ib,1,jk,irhs,bloc(jj,irhs))
+      END DO
+    ELSE
+      b(jk,:) = b(jk,:) + bloc(jj,:)
+    END IF
+  END DO
 END DO
-!$omp end do nowait
+END DO
+!$omp end do
+END DO
+DEALLOCATE(bloc)
+!$omp end parallel
+CALL tw_det_commit(ds,b,1,SIZE(b,1),nrhs)
 IF((col_obj%n_vcoils>0).OR.(row_obj%n_vcoils>0))CALL oft_warn("V-coil contributions were not computed.")
 ! !---Add passive coils to model
 ! !$omp do
@@ -2631,7 +2718,6 @@ IF((col_obj%n_vcoils>0).OR.(row_obj%n_vcoils>0))CALL oft_warn("V-coil contributi
 !     b(ii,:) = b(ii,:) + row_obj%Acoil2coil(j,i)*a(jj,:)
 !   END DO
 ! END DO
-!$omp end parallel
 b = b/(4.d0*pi)
 CALL quad%delete()
 CALL quad2%delete()
@@ -2661,6 +2747,8 @@ CLASS(oft_bmesh), POINTER :: bmesh
 INTEGER(4) :: ncoils_tot
 TYPE(tw_coil_set), POINTER, DIMENSION(:) :: coils_tot
 type(oft_timer) :: mytimer
+INTEGER(4) :: ic,ib,ii2
+TYPE(tw_det_scatter) :: ds
 DEBUG_STACK_PUSH
 !
 !---Key for cached matrices: mesh, coils, sensors and cache version
@@ -2729,11 +2817,16 @@ ALLOCATE(tw_obj%Ael2sen(nsensors,tw_nelems_exp(tw_obj)))
 tw_obj%Ael2sen=0.d0
 IF(nsensors>0)THEN
   CALL mytimer%tick()
+  !---Cells in conflict-free order; hole columns are buffered per block (see tw_det_scatter)
+  CALL tw_det_setup(ds,tw_obj,nsensors,1,tw_nelems_exp(tw_obj),.FALSE.)
   !$omp parallel private(ii,j,jj,ik,pts_i,tmp,pt_i,evec_i,rvec_j, &
-  !$omp atmp,i,area_i,norm_i,dl_min,bpt,dl)
+  !$omp atmp,i,area_i,norm_i,dl_min,bpt,dl,ic,ib,ii2)
   ALLOCATE(atmp(3,nsensors))
-  !$omp do
-  DO i=1,bmesh%nc
+DO ic=1,ds%plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=ds%plan%kcolor(ic),ds%plan%kcolor(ic+1)-1
+DO ii2=ds%plan%kblock(ib),ds%plan%kblock(ib+1)-1
+i=ds%plan%lcell(ii2)
     IF(tw_obj%sens_mask(bmesh%reg(i)))CYCLE
     ! CALL bmesh%norm(i,f,norm_i)
     area_i=bmesh%ca(i)
@@ -2767,21 +2860,31 @@ IF(nsensors>0)THEN
       ik=tw_obj%pmap(bmesh%lc(ii,i))
       IF(ik==0)CYCLE
       DO j=1,nsensors
-        !$omp atomic
-        tw_obj%Ael2sen(j,ik)=tw_obj%Ael2sen(j,ik)+atmp(ii,j)
+        IF(ds%shared(ik))THEN
+          CALL tw_det_buf(ds,ib,j,ik,1,atmp(ii,j))
+        ELSE
+          tw_obj%Ael2sen(j,ik)=tw_obj%Ael2sen(j,ik)+atmp(ii,j)
+        END IF
       END DO
     END DO
     DO ii=tw_obj%kfh(i),tw_obj%kfh(i+1)-1
       ik=ABS(tw_obj%lfh(1,ii))+tw_obj%np_active
       DO j=1,nsensors
         tmp=SIGN(1,tw_obj%lfh(1,ii))*atmp(tw_obj%lfh(2,ii),j)
-        !$omp atomic
-        tw_obj%Ael2sen(j,ik)=tw_obj%Ael2sen(j,ik)+tmp
+        IF(ds%shared(ik))THEN
+          CALL tw_det_buf(ds,ib,j,ik,1,tmp)
+        ELSE
+          tw_obj%Ael2sen(j,ik)=tw_obj%Ael2sen(j,ik)+tmp
+        END IF
       END DO
     END DO
   END DO
+  END DO
+  !$omp end do
+  END DO
   DEALLOCATE(atmp)
   !$omp end parallel
+  CALL tw_det_commit(ds,tw_obj%Ael2sen,nsensors,tw_nelems_exp(tw_obj),1)
   DO j=1,nsensors
     tw_obj%Ael2sen(j,:)=tw_obj%Ael2sen(j,:)*sensors(j)%scale_fac
   END DO
@@ -3637,6 +3740,8 @@ REAL(r8), ALLOCATABLE :: atmp(:,:,:)
 INTEGER(4) :: i,ii,j,jj,ik,k,kk,nsurf
 LOGICAL :: load_success
 CLASS(oft_bmesh), POINTER :: bmesh
+INTEGER(4) :: ic,ib,ii2
+TYPE(tw_det_scatter) :: ds
 IF(PRESENT(save_file))THEN
   load_success=load_from_file()
   IF(load_success)RETURN
@@ -3647,11 +3752,16 @@ ALLOCATE(self%Bel(bmesh%np,self%nelems,3))
 self%Bel=0.d0
 f=1.d0/3.d0
 WRITE(*,'(2A)')oft_indent,'Building element->element magnetic reconstruction operator'
+!---Cells in conflict-free order; hole and junction columns are buffered per block (see tw_det_scatter)
+CALL tw_det_setup(ds,self,bmesh%np,3,self%nelems,.TRUE.)
 !$omp parallel private(ii,j,jj,ik,pts_i,tmp,pt_j,evec_i, &
-!$omp atmp,i,area_i,norm_j,diffvec)
+!$omp atmp,i,area_i,norm_j,diffvec,ic,ib,ii2)
 ALLOCATE(atmp(3,3,bmesh%np))
-!$omp do schedule(dynamic,100)
-DO i=1,bmesh%nc
+DO ic=1,ds%plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=ds%plan%kcolor(ic),ds%plan%kcolor(ic+1)-1
+DO ii2=ds%plan%kblock(ib),ds%plan%kblock(ib+1)-1
+i=ds%plan%lcell(ii2)
   ! CALL bmesh%jacobian(i,f,rgop,area_i)
   ! CALL bmesh%norm(i,f,norm_i)
   area_i=bmesh%ca(i)
@@ -3670,15 +3780,19 @@ DO i=1,bmesh%nc
   DO ii=1,3
     ik=self%pmap(bmesh%lc(ii,i))
     IF(ik==0)CYCLE
-    CALL add_elem(atmp,ii,ik,1.d0)
+    CALL add_elem(atmp,ii,ik,1.d0,ib)
   END DO
   DO ii=self%kfh(i),self%kfh(i+1)-1
     ik=ABS(self%lfh(1,ii))+self%np_active
-    CALL add_elem(atmp,self%lfh(2,ii),ik,REAL(SIGN(1,self%lfh(1,ii)),r8))
+    CALL add_elem(atmp,self%lfh(2,ii),ik,REAL(SIGN(1,self%lfh(1,ii)),r8),ib)
   END DO
+END DO
+END DO
+!$omp end do
 END DO
 DEALLOCATE(atmp)
 !$omp end parallel
+CALL tw_det_commit(ds,self%Bel,bmesh%np,self%nelems,3)
 !
 WRITE(*,'(2A)')oft_indent,'Building vcoil->element magnetic reconstruction operator'
 nsurf=self%nelems-self%n_vcoils ! V-coil rows of the junction map are the identity
@@ -3743,33 +3857,38 @@ CALL oft_decrease_indent
 CONTAINS
 !> Add the field of one basis function of a cell to the operator of an element, scattered through the junction
 !! map if present
-SUBROUTINE add_elem(atmp,ib,ik,s)
+SUBROUTINE add_elem(atmp,ib,ik,s,iblk)
 REAL(r8), INTENT(in) :: atmp(:,:,:) !< Field of the cell's basis functions at each vertex [3,3,np]
 INTEGER(4), INTENT(in) :: ib !< Basis function of the cell
 INTEGER(4), INTENT(in) :: ik !< Element (expanded if the model has junctions)
 REAL(r8), INTENT(in) :: s !< Sign of the element's basis function
+INTEGER(4), INTENT(in) :: iblk !< Plan block of the cell
 INTEGER(4) :: k
 IF(ASSOCIATED(self%junc))THEN
   DO k=self%junc%p_kr(ik),self%junc%p_kr(ik+1)-1
-    CALL add_col(atmp,ib,self%junc%p_lc(k),s*self%junc%p_val(k))
+    CALL add_col(atmp,ib,self%junc%p_lc(k),s*self%junc%p_val(k),iblk)
   END DO
 ELSE
-  CALL add_col(atmp,ib,ik,s)
+  CALL add_col(atmp,ib,ik,s,iblk)
 END IF
 END SUBROUTINE add_elem
 !> Add a scaled basis function field to one column of the operator
-SUBROUTINE add_col(atmp,ib,l,w)
+SUBROUTINE add_col(atmp,ib,l,w,iblk)
 REAL(r8), INTENT(in) :: atmp(:,:,:) !< Field of the cell's basis functions at each vertex [3,3,np]
 INTEGER(4), INTENT(in) :: ib !< Basis function of the cell
 INTEGER(4), INTENT(in) :: l !< Column (element) of the operator
 REAL(r8), INTENT(in) :: w !< Weight
+INTEGER(4), INTENT(in) :: iblk !< Plan block of the cell
 INTEGER(4) :: j,jj
 REAL(r8) :: tmp
 DO jj=1,3
   DO j=1,SIZE(atmp,DIM=3)
     tmp=w*atmp(jj,ib,j)
-    !$omp atomic
-    self%Bel(j,l,jj) = self%Bel(j,l,jj) + tmp
+    IF(ds%shared(l))THEN
+      CALL tw_det_buf(ds,iblk,j,l,jj,tmp)
+    ELSE
+      self%Bel(j,l,jj) = self%Bel(j,l,jj) + tmp
+    END IF
   END DO
 END DO
 END SUBROUTINE add_col
@@ -5304,6 +5423,195 @@ ELSE
 END IF
 END SUBROUTINE tw_junction_map
 !---------------------------------------------------------------------------------
+!> Set up a deterministic scatter (see @ref tw_det_scatter) for the cells of a model
+!!
+!! Columns are the model's elements, or with `mapped` its reduced elements (through the junction map, if
+!! the model has one). Each block of the plan gets a buffer slot for every shared column its cells write.
+!---------------------------------------------------------------------------------
+SUBROUTINE tw_det_setup(ds,self,n1,n3,ncols,mapped)
+TYPE(tw_det_scatter), INTENT(inout) :: ds !< Scatter object
+CLASS(tw_type), INTENT(in) :: self !< Thin-wall model whose cells are scattered
+INTEGER(i4), INTENT(in) :: n1 !< First dimension of the array
+INTEGER(i4), INTENT(in) :: n3 !< Third dimension of the array
+INTEGER(i4), INTENT(in) :: ncols !< Number of columns of the array
+LOGICAL, INTENT(in) :: mapped !< Columns are reduced elements (map elements through the junction map)?
+INTEGER(i4) :: ib,ii,i,k,e,l,nslot,nloc
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: nsrc,cols,stamp
+DEBUG_STACK_PUSH
+ds%n1=n1
+ds%n3=n3
+ds%plan=>mesh_asm_plan(self%mesh)
+ALLOCATE(ds%shared(ncols))
+ds%shared=.FALSE.
+!---Shared columns: holes, and reduced elements with more than one expanded source
+IF(mapped.AND.ASSOCIATED(self%junc))THEN
+  ALLOCATE(nsrc(ncols))
+  nsrc=0
+  DO e=1,self%junc%nelems_exp
+    DO k=self%junc%p_kr(e),self%junc%p_kr(e+1)-1
+      l=self%junc%p_lc(k)
+      IF(l<1.OR.l>ncols)CYCLE
+      nsrc(l)=nsrc(l)+1
+      IF(e>self%np_active)ds%shared(l)=.TRUE.
+    END DO
+  END DO
+  ds%shared=ds%shared.OR.(nsrc>1)
+  DEALLOCATE(nsrc)
+ELSE
+  DO l=self%np_active+1,ncols
+    ds%shared(l)=.TRUE.
+  END DO
+END IF
+!---Shared columns written by each block
+ALLOCATE(ds%kb(ds%plan%nblocks+1),stamp(ncols),cols(ncols))
+stamp=0
+nslot=0
+ds%kb(1)=1
+DO ib=1,ds%plan%nblocks
+  nloc=0
+  DO ii=ds%plan%kblock(ib),ds%plan%kblock(ib+1)-1
+    i=ds%plan%lcell(ii)
+    DO k=1,3
+      CALL add_elem(self%pmap(self%mesh%lc(k,i)))
+    END DO
+    DO k=self%kfh(i),self%kfh(i+1)-1
+      CALL add_elem(ABS(self%lfh(1,k))+self%np_active)
+    END DO
+  END DO
+  nslot=nslot+nloc
+  ds%kb(ib+1)=nslot+1
+END DO
+ALLOCATE(ds%lcol(nslot))
+!---Second pass to fill the slot columns (in order of first use within the block)
+stamp=0
+nslot=0
+DO ib=1,ds%plan%nblocks
+  nloc=0
+  DO ii=ds%plan%kblock(ib),ds%plan%kblock(ib+1)-1
+    i=ds%plan%lcell(ii)
+    DO k=1,3
+      CALL add_elem(self%pmap(self%mesh%lc(k,i)))
+    END DO
+    DO k=self%kfh(i),self%kfh(i+1)-1
+      CALL add_elem(ABS(self%lfh(1,k))+self%np_active)
+    END DO
+  END DO
+  ds%lcol(nslot+1:nslot+nloc)=cols(1:nloc)
+  nslot=nslot+nloc
+END DO
+DEALLOCATE(stamp,cols)
+ALLOCATE(ds%buf(n1,n3,nslot))
+ds%buf=0.d0
+ALLOCATE(ds%extra(ds%plan%nblocks))
+DEBUG_STACK_POP
+CONTAINS
+!> Record the shared columns of one element of a cell
+SUBROUTINE add_elem(ee)
+INTEGER(i4), INTENT(in) :: ee
+INTEGER(i4) :: kk
+IF(ee<=0)RETURN
+IF(mapped.AND.ASSOCIATED(self%junc))THEN
+  DO kk=self%junc%p_kr(ee),self%junc%p_kr(ee+1)-1
+    CALL add_col(self%junc%p_lc(kk))
+  END DO
+ELSE
+  CALL add_col(ee)
+END IF
+END SUBROUTINE add_elem
+!> Record a column if it is shared and not already recorded for this block
+SUBROUTINE add_col(ll)
+INTEGER(i4), INTENT(in) :: ll
+IF(ll<1.OR.ll>ncols)RETURN
+IF(.NOT.ds%shared(ll))RETURN
+IF(stamp(ll)==ib)RETURN
+stamp(ll)=ib
+nloc=nloc+1
+cols(nloc)=ll
+END SUBROUTINE add_col
+END SUBROUTINE tw_det_setup
+!---------------------------------------------------------------------------------
+!> Add a value for shared column `l` of a cell of plan block `ib` to the block's buffer (see @ref tw_det_scatter)
+!!
+!! Callers add to the array directly when `ds%shared(l)` is false, and call this otherwise. Column `l` must be
+!! a column of the cell (one of its elements); other entries must use @ref tw_det_add_extra.
+!---------------------------------------------------------------------------------
+SUBROUTINE tw_det_buf(ds,ib,i1,l,i3,w)
+TYPE(tw_det_scatter), INTENT(inout) :: ds !< Scatter object
+INTEGER(i4), INTENT(in) :: ib !< Plan block of the cell
+INTEGER(i4), INTENT(in) :: i1 !< First index
+INTEGER(i4), INTENT(in) :: l !< Column
+INTEGER(i4), INTENT(in) :: i3 !< Third index
+REAL(r8), INTENT(in) :: w !< Value to add
+INTEGER(i4) :: k
+DO k=ds%kb(ib),ds%kb(ib+1)-1
+  IF(ds%lcol(k)==l)THEN
+    ds%buf(i1,i3,k)=ds%buf(i1,i3,k)+w
+    RETURN
+  END IF
+END DO
+CALL oft_abort('Shared column not found in block','tw_det_buf',__FILE__)
+END SUBROUTINE tw_det_buf
+!---------------------------------------------------------------------------------
+!> Add a value that is not in a column of the cell to the list of plan block `ib` (see @ref tw_det_scatter)
+!---------------------------------------------------------------------------------
+SUBROUTINE tw_det_add_extra(ds,ib,i1,l,i3,w)
+TYPE(tw_det_scatter), INTENT(inout) :: ds !< Scatter object
+INTEGER(i4), INTENT(in) :: ib !< Plan block of the cell
+INTEGER(i4), INTENT(in) :: i1 !< First index
+INTEGER(i4), INTENT(in) :: l !< Column
+INTEGER(i4), INTENT(in) :: i3 !< Third index
+REAL(r8), INTENT(in) :: w !< Value to add
+INTEGER(i4), ALLOCATABLE, DIMENSION(:,:) :: itmp
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: vtmp
+INTEGER(i4) :: n
+n=ds%extra(ib)%n
+IF(.NOT.ALLOCATED(ds%extra(ib)%val))THEN
+  ALLOCATE(ds%extra(ib)%ind(3,64),ds%extra(ib)%val(64))
+ELSE IF(n==SIZE(ds%extra(ib)%val))THEN
+  ALLOCATE(itmp(3,2*n),vtmp(2*n))
+  itmp(:,1:n)=ds%extra(ib)%ind
+  vtmp(1:n)=ds%extra(ib)%val
+  CALL MOVE_ALLOC(itmp,ds%extra(ib)%ind)
+  CALL MOVE_ALLOC(vtmp,ds%extra(ib)%val)
+END IF
+n=n+1
+ds%extra(ib)%ind(:,n)=[i1,l,i3]
+ds%extra(ib)%val(n)=w
+ds%extra(ib)%n=n
+END SUBROUTINE tw_det_add_extra
+!---------------------------------------------------------------------------------
+!> Add the buffered columns and entries of all blocks to `A` in block order and free the buffers
+!! (see @ref tw_det_scatter); must be called outside of a parallel region
+!---------------------------------------------------------------------------------
+SUBROUTINE tw_det_commit(ds,A,n1,ncols,n3)
+TYPE(tw_det_scatter), INTENT(inout) :: ds !< Scatter object
+INTEGER(i4), INTENT(in) :: n1 !< First dimension of `A`
+INTEGER(i4), INTENT(in) :: ncols !< Second dimension (columns) of `A`
+INTEGER(i4), INTENT(in) :: n3 !< Third dimension of `A`
+REAL(r8), INTENT(inout) :: A(n1,ncols,n3) !< Array
+INTEGER(i4) :: i1,i3,k,ib
+DEBUG_STACK_PUSH
+!---Buffered columns: each entry receives the slots of its column in block order
+!$omp parallel do private(i3,k) collapse(2) if(n1*n3>OFT_OMP_VTHRESH)
+DO i1=1,n1
+  DO i3=1,n3
+    DO k=1,SIZE(ds%lcol)
+      A(i1,ds%lcol(k),i3)=A(i1,ds%lcol(k),i3)+ds%buf(i1,i3,k)
+    END DO
+  END DO
+END DO
+!---Other entries, in block order
+DO ib=1,SIZE(ds%extra)
+  DO k=1,ds%extra(ib)%n
+    A(ds%extra(ib)%ind(1,k),ds%extra(ib)%ind(2,k),ds%extra(ib)%ind(3,k)) = &
+      A(ds%extra(ib)%ind(1,k),ds%extra(ib)%ind(2,k),ds%extra(ib)%ind(3,k)) + ds%extra(ib)%val(k)
+  END DO
+END DO
+DEALLOCATE(ds%shared,ds%kb,ds%lcol,ds%buf,ds%extra)
+NULLIFY(ds%plan)
+DEBUG_STACK_POP
+END SUBROUTINE tw_det_commit
+!---------------------------------------------------------------------------------
 !> Add the contributions of a list of expanded element pairs to a reduced inductance matrix
 !!
 !! For each pair (`e_c`,`e_r`) with value `v`, adds \f$ P_c(e_c,a) P_r(e_r,b) v \f$ to `A(a,b)` for each entry
@@ -5312,9 +5620,11 @@ END SUBROUTINE tw_junction_map
 !! and the lower triangle of `A` is accumulated. The diagonal of `A` then receives the mirror pair's
 !! contribution too, while reduced pairs from a diagonal expanded entry are only added once.
 !!
-!! @note Updates are atomic, so this may be called from within an OpenMP parallel region
+!! @note Without `ds` updates are atomic, so this may be called from within an OpenMP parallel region. With `ds`
+!! (a deterministic scatter over the row model's cells, see @ref tw_det_scatter) entries in a column of the row
+!! cell are added directly or buffered, and mirrored entries are kept for @ref tw_det_commit.
 !---------------------------------------------------------------------------------
-SUBROUTINE tw_junction_scatter_add(A,ckr,clc,cval,rkr,rlc,rval,n,epairs,v,lsym)
+SUBROUTINE tw_junction_scatter_add(A,ckr,clc,cval,rkr,rlc,rval,n,epairs,v,lsym,ds,iblk)
 REAL(8), INTENT(inout) :: A(:,:) !< Reduced matrix [nelems_c,nelems_r]
 INTEGER(4), INTENT(in) :: ckr(:) !< Column model map row pointer
 INTEGER(4), INTENT(in) :: clc(:) !< Column model map column indices
@@ -5326,8 +5636,11 @@ INTEGER(4), INTENT(in) :: n !< Number of expanded element pairs
 INTEGER(4), INTENT(in) :: epairs(:,:) !< Expanded elements (`e_c`,`e_r`) of each pair [2,n]
 REAL(8), INTENT(in) :: v(:) !< Contribution of each pair over expanded elements [n]
 LOGICAL, INTENT(in) :: lsym !< Accumulate the lower triangle of a symmetric matrix?
+TYPE(tw_det_scatter), OPTIONAL, INTENT(inout) :: ds !< Deterministic scatter (rows of A from the row model's cell)
+INTEGER(4), OPTIONAL, INTENT(in) :: iblk !< Plan block of the row model's cell (required with `ds`)
 INTEGER(4) :: i,k,l,ec,er,ia,ib
 REAL(8) :: w
+LOGICAL :: swapped
 DO i=1,n
   ec=epairs(1,i)
   er=epairs(2,i)
@@ -5336,6 +5649,7 @@ DO i=1,n
       w=cval(k)*rval(l)*v(i)
       ia=clc(k)
       ib=rlc(l)
+      swapped=.FALSE.
       IF(lsym)THEN
         IF(ec==er)THEN
           IF(ia<ib)CYCLE
@@ -5345,10 +5659,22 @@ DO i=1,n
         IF(ia<ib)THEN
           ia=rlc(l)
           ib=clc(k)
+          swapped=.TRUE.
         END IF
       END IF
-      !$omp atomic
-      A(ia,ib) = A(ia,ib) + w
+      IF(PRESENT(ds))THEN
+        !---Column ib is the row cell's element unless the entry was mirrored
+        IF(swapped)THEN
+          CALL tw_det_add_extra(ds,iblk,ia,ib,1,w)
+        ELSE IF(ds%shared(ib))THEN
+          CALL tw_det_buf(ds,iblk,ia,ib,1,w)
+        ELSE
+          A(ia,ib) = A(ia,ib) + w
+        END IF
+      ELSE
+        !$omp atomic
+        A(ia,ib) = A(ia,ib) + w
+      END IF
     END DO
   END DO
 END DO

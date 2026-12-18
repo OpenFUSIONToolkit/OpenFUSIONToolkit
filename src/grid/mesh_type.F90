@@ -830,17 +830,32 @@ REAL(r8) :: vol
 INTEGER(i4) :: i,j,ierr
 REAL(r8) :: gop(3,4),vtmp
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8) :: bsum
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Integerate over the volume
 vol = 0.d0
 CALL self%quad_rule(self%order*2, quad)
-!$omp parallel do private(gop,vtmp) reduction(+:vol)
-do i=1,self%nc ! Loop over cells
-  DO j=1,quad%np ! Loop over quadrature points
-    CALL self%jacobian(i,quad%pts(:,j),gop,vtmp)
-    vol = vol + vtmp*quad%wts(j)
+!---Sum over blocks of 64 cells, then over blocks in order (independent of thread count)
+nblk=(self%nc+64-1)/64
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do private(i,j,bsum,gop,vtmp) schedule(dynamic,1)
+DO ib=1,nblk
+  bsum=0.d0
+  DO i=(ib-1)*64+1,MIN(ib*64,self%nc) ! Loop over cells
+    DO j=1,quad%np ! Loop over quadrature points
+      CALL self%jacobian(i,quad%pts(:,j),gop,vtmp)
+      bsum = bsum + vtmp*quad%wts(j)
+    END DO
   END DO
-end do
+  blk_sums(ib)=bsum
+END DO
+vol=0.d0
+DO ib=1,nblk
+  vol=vol+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 IF(.NOT.self%fullmesh)vol=oft_mpi_sum(vol)
 CALL quad%delete()
 DEBUG_STACK_POP
@@ -1151,17 +1166,32 @@ REAL(r8) :: area
 INTEGER(i4) :: i,j,ierr
 REAL(r8) :: gop(3,3),vtmp
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8) :: bsum
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Integerate over the surface
 area = 0.d0
 CALL self%quad_rule(self%order*2, quad)
-!$omp parallel do private(gop,vtmp) reduction(+:area)
-do i=1,self%nc
-  DO j=1,quad%np
-    call self%jacobian(i,quad%pts(:,j),gop,vtmp)
-    area = area + vtmp*quad%wts(j)
+!---Sum over blocks of 64 cells, then over blocks in order (independent of thread count)
+nblk=(self%nc+64-1)/64
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do private(i,j,bsum,gop,vtmp) schedule(dynamic,1)
+DO ib=1,nblk
+  bsum=0.d0
+  DO i=(ib-1)*64+1,MIN(ib*64,self%nc)
+    DO j=1,quad%np
+      CALL self%jacobian(i,quad%pts(:,j),gop,vtmp)
+      bsum = bsum + vtmp*quad%wts(j)
+    END DO
   END DO
-end do
+  blk_sums(ib)=bsum
+END DO
+area=0.d0
+DO ib=1,nblk
+  area=area+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 IF(.NOT.self%fullmesh)area=oft_mpi_sum(area)
 CALL quad%delete()
 DEBUG_STACK_POP
