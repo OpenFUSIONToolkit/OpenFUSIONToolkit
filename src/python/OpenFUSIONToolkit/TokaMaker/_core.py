@@ -241,7 +241,8 @@ class tokamaker_settings:
         ## (see \ref doc_gs_main_anderson_settings)
         self.urf = 0.2
         ## Depth of Anderson acceleration for NL fixed-point iteration (default 5; 0 -> disabled, plain under-relaxed
-        ## Picard iteration as in earlier versions; at most the largest C int; see \ref doc_gs_main_anderson)
+        ## Picard iteration as in earlier versions; at most 10, `gs_aa_max_depth` in grad_shaf.F90; see
+        ## \ref doc_gs_main_anderson)
         self.aa_depth = 5
         ## Convergence tolerance for NL solver
         self.nl_tol = 1.E-6
@@ -280,9 +281,13 @@ class tokamaker_settings:
         if (not isinstance(self.lcfs_rule, numbers.Integral)) or isinstance(self.lcfs_rule, (bool, numpy.bool_)) \
                 or (self.lcfs_rule not in (0, 1)):
             raise ValueError("`lcfs_rule` must be 0 (point test) or 1 (cut-cell quadrature)")
+        # The upper limit (`gs_aa_max_depth`) is checked by the compiled library; values past the C int range are
+        # rejected here, before they would wrap around in the settings structure
         if (not isinstance(self.aa_depth, numbers.Integral)) or isinstance(self.aa_depth, (bool, numpy.bool_)) \
-                or (self.aa_depth < 0) or (self.aa_depth > numpy.iinfo(numpy.intc).max):
-            raise ValueError("`aa_depth` must be a non-negative integer that fits in a C int")
+                or (self.aa_depth < 0):
+            raise ValueError("`aa_depth` must be a non-negative integer")
+        if self.aa_depth > numpy.iinfo(numpy.intc).max:
+            raise ValueError("`aa_depth` is larger than the maximum depth (`gs_aa_max_depth` in grad_shaf.F90)")
         c_struct_instance = tokamaker_settings_cstruct()
         c_struct_instance.pm = self.pm
         c_struct_instance.free_boundary = self.free_boundary

@@ -166,7 +166,7 @@ taking effect after a call to \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.u
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `aa_depth` | 5 | Number of previous iterations combined (non-negative integer); 0 uses the plain under-relaxed Picard iteration. Larger depths give little further improvement, and depths beyond `maxits` - 3 (the most iterations a solve can combine) are not stored |
+| `aa_depth` | 5 | Number of previous iterations combined (integer from 0 to 10); 0 uses the plain under-relaxed Picard iteration. Larger depths give little further improvement. The maximum is the parameter `gs_aa_max_depth` in `grad_shaf.F90`, which can be changed before compiling. Depths beyond `maxits` - 3 (the most iterations a solve can combine) are not stored |
 | `urf` | 0.2 | Under-relaxation factor: weight kept on the previous flux in a plain Picard step. With acceleration it sets the mixing of the newest Picard update (weight \f$ 1 - \f$ `urf`), and it is used as before for the first iterations and wherever acceleration is not used |
 | `nl_tol` | \f$ 10^{-6} \f$ | Absolute tolerance on the residual of the nonlinear solve, unchanged |
 | `maxits` | 40 | Maximum number of nonlinear iterations, unchanged |

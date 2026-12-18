@@ -173,8 +173,8 @@ def run_ITER_anderson(fe_order,mp_q):
     for key in ('Ip', 'W_MHD', 'q_0', 'q_95', 'l_i', 'kappa', 'beta_pol'):
         results['rel_diff_' + key] = abs(stats[5][key]-stats[0][key])/abs(stats[0][key])
     results.update(stats[5])
-    # The largest depth the C settings take: the history is limited to what `maxits` iterations can use
-    mygs.settings.aa_depth = int(np.iinfo(np.intc).max)
+    # The largest depth allowed (`gs_aa_max_depth`)
+    mygs.settings.aa_depth = 10
     mygs.update_settings()
     try:
         _, results['nl_its_aa_max'] = solve_ITER_eq(mygs)

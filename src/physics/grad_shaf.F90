@@ -59,6 +59,9 @@ INTEGER(i4), PARAMETER :: qprof_backend = 0
 !> Rules for the plasma integrals at the LCFS (setting `lcfs_rule`, see @ref gs_plasma_rule_setup)
 INTEGER(i4), PARAMETER :: gs_lcfs_point_test = 0 !< Test each point of the cell's standard rule
 INTEGER(i4), PARAMETER :: gs_lcfs_cut_cells = 1 !< Cut-cell quadrature (see @ref gs_plasma_cell_rule)
+!> Largest Anderson acceleration depth (`aa_depth`, see @ref doc_gs_main_anderson): larger values are rejected by the
+!! Python interface and limited to this value in @ref gs_solve; change and recompile to allow deeper histories
+INTEGER(i4), PARAMETER :: gs_aa_max_depth = 10
 !------------------------------------------------------------------------------
 !> Interpolation class for uniform source with simple tokamak representation
 !------------------------------------------------------------------------------
@@ -247,8 +250,8 @@ TYPE :: gs_factory
   REAL(r8) :: rmin = 0.d0 !< Minimum radial coordinate in model (see \ref doc_tokamaker_model_options_lim)
   REAL(r8) :: rmax = 0.d0 !< Maximum radial coordinate in model
   REAL(r8) :: urf = .2d0 !< Under-relaxation factor for Picard iteration
-  INTEGER(i4) :: aa_depth = 0 !< Depth of Anderson acceleration for Picard iteration (0 to disable; the Python interface
-  !! sets 5 by default, see \ref doc_gs_main_anderson)
+  INTEGER(i4) :: aa_depth = 0 !< Depth of Anderson acceleration for Picard iteration (0 to disable, at most
+  !! @ref gs_aa_max_depth; the Python interface sets 5 by default, see \ref doc_gs_main_anderson)
   INTEGER(i4) :: aa_start = 3 !< First iteration with an Anderson-accelerated update (differences from earlier iterations, including the initial guess, are discarded)
   REAL(r8) :: aa_rcond = 1.d-10 !< Relative eigenvalue cutoff for Anderson least-squares problem
   REAL(r8) :: dt = -1.d0 !< Timestep size for time-dependent and quasi-static solves
@@ -2563,8 +2566,9 @@ NULLIFY(aa_eddy_in,aa_vac_in,aa_eddy_acc,aa_vac_acc)
 eddy_fit=>psi_eddy
 vac_fit=>psi_vac
 aa_nvec=0
-!---History depth: at most the number of differences a solve can produce (none from the first accelerated update)
-aa_mdepth=MIN(self%aa_depth,self%maxits-MAX(self%aa_start,1))
+!---History depth: at most the compiled maximum and the number of differences a solve can produce (none from the
+!---first accelerated update)
+aa_mdepth=MIN(self%aa_depth,gs_aa_max_depth,self%maxits-MAX(self%aa_start,1))
 !---Not used for fixed-boundary solves without an F offset: these are eigenvalue (power) iterations, where the flux
 !---is normalized every iteration and the eigenvalue is carried by the F*F' scale (not part of the iterate)
 aa_on=(aa_mdepth>0).AND.(self%free.OR.(equil%I%f_offset/=0.d0))

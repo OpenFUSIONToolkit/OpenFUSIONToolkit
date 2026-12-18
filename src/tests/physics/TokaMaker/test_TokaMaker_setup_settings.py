@@ -70,8 +70,9 @@ def run_setup_settings_case(mp_q):
     # Other settings can still be changed after setup
     try_settings(mygs,results,'changeable',{'mode': 1, 'lcfs_rule': 1, 'rmin': 0.01, 'nl_tol': 1.E-7, 'maxits': 50,
                                             'aa_depth': 5})
-    # Anderson acceleration depth must be a non-negative integer
-    for val in (-1, 2.5, True, 2**31):
+    # Anderson acceleration depth must be an integer from 0 to the compiled maximum (10)
+    try_settings(mygs,results,'aa_depth_max',{'aa_depth': 10})
+    for val in (-1, 2.5, True, 11, 2**31):
         try_settings(mygs,results,'aa_depth_{0}'.format(val),{'aa_depth': val})
     # After reset() a new setup uses new values (mirror mode with the limiter point from a file)
     mygs.reset()
@@ -120,12 +121,17 @@ def test_setup_only_settings():
     # Settings that are not setup-only can be changed
     assert results['changeable'] is None
     assert results['changeable_restored'] is None
+    assert results['aa_depth_max'] is None
     for val in (-1, 2.5, True, 2**31):
         key = 'aa_depth_{0}'.format(val)
         assert results[key] is not None, key
         assert results[key][0] == 'ValueError', key
         assert 'aa_depth' in results[key][1], key
         assert results[key+'_restored'] is None, key
+    # Depths past the compiled maximum are rejected by the library (like other errors from update_settings())
+    assert results['aa_depth_11'] is not None
+    assert 'must be between 0 and 10' in results['aa_depth_11'][1]
+    assert results['aa_depth_11_restored'] is None
     # The new setup after reset() used mirror mode (no mesh limiters) and the point from the limiter file,
     # matching the WHAM limiter point test
     assert np.allclose(results['lim_point'],WHAM_LIM_PT[0])
