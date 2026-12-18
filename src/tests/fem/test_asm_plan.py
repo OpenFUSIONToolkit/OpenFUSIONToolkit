@@ -42,7 +42,7 @@ def run_plan(mesh_type, nlevels, order, nthreads, periodic=False):
     with open('asm_plan.results', 'r') as fid:
         valid = fid.readline().split()
         sizes = [int(val) for val in fid.readline().split()]
-        hashes = [fid.readline().strip() for _ in range(14)]
+        hashes = [fid.readline().strip() for _ in range(31)]
     return valid, sizes, hashes
 
 @pytest.mark.parametrize("mesh_type", (1, 2))

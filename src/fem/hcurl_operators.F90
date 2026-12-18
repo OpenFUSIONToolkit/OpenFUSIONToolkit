@@ -29,7 +29,7 @@
 module oft_hcurl_operators
 USE oft_base
 USE oft_sort, ONLY: sort_array
-USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, cell_is_curved
+USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, cell_is_curved, oft_asm_plan, mesh_asm_plan, mesh_bface_cells
 !---
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_matrix, oft_matrix_ptr, &
   oft_graph_ptr, oft_graph, &
@@ -285,6 +285,8 @@ logical :: curved
 real(r8), allocatable :: rop_curl(:,:),rop_grad(:,:),btmp(:)
 CLASS(oft_scalar_fem), POINTER :: lag_rep
 CLASS(oft_hcurl_fem), POINTER :: hcurl_rep
+INTEGER(i4) :: ic,ib,ii
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 IF(.NOT.oft_3D_lagrange_cast(lag_rep,lag_fe))CALL oft_abort("Incorrect Lagrange FE type","hcurl_div",__FILE__)
 IF(.NOT.oft_3D_hcurl_cast(hcurl_rep,hcurl_fe))CALL oft_abort("Incorrect HCurl FE type","hcurl_div",__FILE__)
@@ -301,14 +303,18 @@ CALL b%borrow_local(bloc,OFT_ACCESS_ACCUMULATE)
 !
 !------------------------------------------------------------------------------
 !---Operator integration loop
-!$omp parallel private(j_curl,j_grad,rop_curl,rop_grad,det,btmp,curved,goptmp,m,v,jc,jr,f)
+plan=>mesh_asm_plan(hcurl_rep%mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+!$omp parallel private(i,ic,ib,ii,j_curl,j_grad,rop_curl,rop_grad,det,btmp,curved,goptmp,m,v,jc,jr,f)
 allocate(j_curl(hcurl_rep%nce)) ! Local DOF and matrix indices
 allocate(j_grad(lag_rep%nce)) ! Local DOF and matrix indices
 allocate(rop_grad(3,lag_rep%nce)) ! Reconstructed gradient operator
 allocate(rop_curl(3,hcurl_rep%nce)) ! Reconstructed gradient operator
 allocate(btmp(lag_rep%nce)) ! Local laplacian matrix
-!$omp do schedule(guided)
-do i=1,hcurl_rep%mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   !---Get local to global DOF mapping
   call hcurl_rep%ncdofs(i,j_curl)
   call lag_rep%ncdofs(i,j_grad)
@@ -329,10 +335,12 @@ do i=1,hcurl_rep%mesh%nc
   end do
   !---Add local values to global vector
   do jr=1,lag_rep%nce
-    !$omp atomic
     bloc(j_grad(jr))=bloc(j_grad(jr))+btmp(jr)
   end do
 end do
+END DO
+!$omp end do
+END DO
 deallocate(j_curl,j_grad)
 deallocate(rop_curl,rop_grad,btmp)
 !$omp end parallel
@@ -463,6 +471,8 @@ logical :: curved
 CLASS(oft_vector), POINTER :: oft_hcurl_vec
 type(oft_timer) :: mytimer
 CLASS(oft_hcurl_fem), POINTER :: hcurl_rep
+INTEGER(i4) :: ic,ib,ii
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))THEN
   WRITE(*,'(2X,A)')'Constructing H(Curl)::MOP'
@@ -487,12 +497,16 @@ END SELECT
 !
 !------------------------------------------------------------------------------
 !---Operator integration loop
-!$omp parallel private(j,rop,det,mop,curved,goptmp,m,vol,jc,jr)
+plan=>mesh_asm_plan(hcurl_rep%mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+!$omp parallel private(i,ic,ib,ii,j,rop,det,mop,curved,goptmp,m,vol,jc,jr)
 allocate(j(hcurl_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(3,hcurl_rep%nce)) ! Reconstructed gradient operator
 allocate(mop(hcurl_rep%nce,hcurl_rep%nce)) ! Local laplacian matrix
-!$omp do schedule(guided)
-do i=1,hcurl_rep%mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   curved=cell_is_curved(hcurl_rep%mesh,i) ! Straight cell test
   !---Get local reconstructed operators
   mop=0.d0
@@ -519,10 +533,11 @@ do i=1,hcurl_rep%mesh%nc
       END DO
   END SELECT
   !---Add local values to global matrix
-  ! !$omp critical
-  call mat%atomic_add_values(j,j,mop,hcurl_rep%nce,hcurl_rep%nce)
-  ! !$omp end critical
+  call mat%add_values(j,j,mop,hcurl_rep%nce,hcurl_rep%nce)
 end do
+END DO
+!$omp end do
+END DO
 deallocate(j,rop,mop)
 !$omp end parallel
 ALLOCATE(mop(1,1),j(1))
@@ -568,6 +583,8 @@ logical :: curved
 CLASS(oft_vector), POINTER :: oft_hcurl_vec
 type(oft_timer) :: mytimer
 CLASS(oft_hcurl_fem), POINTER :: hcurl_rep
+INTEGER(i4) :: ic,ib,ii
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))THEN
   WRITE(*,'(2X,A)')'Constructing H(Curl)::KOP'
@@ -592,13 +609,17 @@ END SELECT
 !
 !------------------------------------------------------------------------------
 !---Operator integration loop
-!$omp parallel private(j,rop,cop,det,kop,curved,goptmp,cgop,m,vol,jc,jr)
+plan=>mesh_asm_plan(hcurl_rep%mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+!$omp parallel private(i,ic,ib,ii,j,rop,cop,det,kop,curved,goptmp,cgop,m,vol,jc,jr)
 allocate(j(hcurl_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(3,hcurl_rep%nce)) ! Reconstructed gradient operator
 allocate(cop(3,hcurl_rep%nce)) ! Reconstructed gradient operator
 allocate(kop(hcurl_rep%nce,hcurl_rep%nce)) ! Local laplacian matrix
-!$omp do schedule(guided)
-do i=1,hcurl_rep%mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   curved=cell_is_curved(hcurl_rep%mesh,i) ! Straight cell test
   !---Get local reconstructed operators
   kop=0.d0
@@ -627,10 +648,11 @@ do i=1,hcurl_rep%mesh%nc
       END DO
   END SELECT
   !---Add local values to global matrix
-  ! !$omp critical
-  call mat%atomic_add_values(j,j,kop,hcurl_rep%nce,hcurl_rep%nce)
-  ! !$omp end critical
+  call mat%add_values(j,j,kop,hcurl_rep%nce,hcurl_rep%nce)
 end do
+END DO
+!$omp end do
+END DO
 deallocate(j,rop,cop,kop)
 !$omp end parallel
 ALLOCATE(kop(1,1),j(1))
@@ -676,6 +698,8 @@ logical :: curved
 CLASS(oft_vector), POINTER :: oft_hcurl_vec
 type(oft_timer) :: mytimer
 CLASS(oft_hcurl_fem), POINTER :: hcurl_rep
+INTEGER(i4) :: ic,ib,ii
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))THEN
   WRITE(*,'(2X,A)')'Constructing H(Curl)::WOP'
@@ -700,12 +724,16 @@ END SELECT
 !
 !------------------------------------------------------------------------------
 !---Operator integration loop
-!$omp parallel private(j,cop,det,wop,curved,goptmp,cgop,m,vol,jc,jr)
+plan=>mesh_asm_plan(hcurl_rep%mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+!$omp parallel private(i,ic,ib,ii,j,cop,det,wop,curved,goptmp,cgop,m,vol,jc,jr)
 allocate(j(hcurl_rep%nce)) ! Local DOF and matrix indices
 allocate(cop(3,hcurl_rep%nce)) ! Reconstructed gradient operator
 allocate(wop(hcurl_rep%nce,hcurl_rep%nce)) ! Local laplacian matrix
-!$omp do schedule(guided)
-do i=1,hcurl_rep%mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   curved=cell_is_curved(hcurl_rep%mesh,i) ! Straight cell test
   !---Get local reconstructed operators
   wop=0.d0
@@ -733,10 +761,11 @@ do i=1,hcurl_rep%mesh%nc
       END DO
   END SELECT
   !---Add local values to global matrix
-  ! !$omp critical
-  call mat%atomic_add_values(j,j,wop,hcurl_rep%nce,hcurl_rep%nce)
-  ! !$omp end critical
+  call mat%add_values(j,j,wop,hcurl_rep%nce,hcurl_rep%nce)
 end do
+END DO
+!$omp end do
+END DO
 deallocate(j,cop,wop)
 !$omp end parallel
 ALLOCATE(wop(1,1),j(1))
@@ -783,6 +812,9 @@ logical :: curved
 CLASS(oft_vector), POINTER :: oft_hcurl_vec
 type(oft_timer) :: mytimer
 CLASS(oft_hcurl_fem), POINTER :: hcurl_rep
+INTEGER(i4) :: ic,ib,ii
+REAL(r8) :: alam_loc
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))THEN
   WRITE(*,'(2X,A)')'Constructing H(Curl)::JMLB'
@@ -807,13 +839,18 @@ END SELECT
 !
 !------------------------------------------------------------------------------
 !---Operator integration loop
-!$omp parallel private(j,rop,cop,det,wop,curved,goptmp,cgop,m,vol,jc,jr)
+alam_loc=alam ! Private copy, so it is not reloaded in the inner loop
+plan=>mesh_asm_plan(hcurl_rep%mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+!$omp parallel firstprivate(alam_loc) private(i,ic,ib,ii,j,rop,cop,det,wop,curved,goptmp,cgop,m,vol,jc,jr)
 allocate(j(hcurl_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(3,hcurl_rep%nce)) ! Reconstructed gradient operator
 allocate(cop(3,hcurl_rep%nce)) ! Reconstructed gradient operator
 allocate(wop(hcurl_rep%nce,hcurl_rep%nce)) ! Local laplacian matrix
-!$omp do schedule(guided)
-do i=1,hcurl_rep%mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   curved=cell_is_curved(hcurl_rep%mesh,i) ! Straight cell test
   !---Get local reconstructed operators
   wop=0.d0
@@ -828,7 +865,7 @@ do i=1,hcurl_rep%mesh%nc
     !---Compute local matrix contributions
     do jr=1,hcurl_rep%nce
       do jc=1,hcurl_rep%nce
-        wop(jr,jc) = wop(jr,jc) + (DOT_PRODUCT(cop(:,jr),cop(:,jc))-alam*DOT_PRODUCT(rop(:,jr),cop(:,jc)))*det
+        wop(jr,jc) = wop(jr,jc) + (DOT_PRODUCT(cop(:,jr),cop(:,jc))-alam_loc*DOT_PRODUCT(rop(:,jr),cop(:,jc)))*det
       end do
     end do
   end do
@@ -842,10 +879,11 @@ do i=1,hcurl_rep%mesh%nc
       END DO
   END SELECT
   !---Add local values to global matrix
-  ! !$omp critical
-  call mat%atomic_add_values(j,j,wop,hcurl_rep%nce,hcurl_rep%nce)
-  ! !$omp end critical
+  call mat%add_values(j,j,wop,hcurl_rep%nce,hcurl_rep%nce)
 end do
+END DO
+!$omp end do
+END DO
 deallocate(j,rop,cop,wop)
 !$omp end parallel
 ALLOCATE(wop(1,1),j(1))
@@ -891,6 +929,8 @@ REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: xloc
 real(r8), allocatable, dimension(:,:) :: rop
 logical :: curved
 CLASS(oft_hcurl_fem), POINTER :: hcurl_rep
+INTEGER(i4) :: ic,ib,ii
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 IF(.NOT.oft_3D_hcurl_cast(hcurl_rep,fe_rep))CALL oft_abort("Incorrect FE type","oft_hcurl_project",__FILE__)
 !---Initialize vectors to zero
@@ -898,10 +938,14 @@ NULLIFY(xloc)
 call x%set(0.d0)
 CALL x%borrow_local(xloc,OFT_ACCESS_ACCUMULATE)
 !---Integerate over the volume
-!$omp parallel default(firstprivate) shared(xloc,field) private(curved,det)
+plan=>mesh_asm_plan(hcurl_rep%mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+!$omp parallel default(firstprivate) shared(plan,xloc,field) private(i,ic,ib,ii,curved,det)
 allocate(j(hcurl_rep%nce),rop(3,hcurl_rep%nce))
-!$omp do schedule(guided)
-do i=1,hcurl_rep%mesh%nc ! Loop over cells
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   call hcurl_rep%ncdofs(i,j) ! Get DOFs
   curved=cell_is_curved(hcurl_rep%mesh,i) ! Straight cell test
   do m=1,hcurl_rep%quad%np
@@ -910,11 +954,13 @@ do i=1,hcurl_rep%mesh%nc ! Loop over cells
     call field%interp(i,hcurl_rep%quad%pts(:,m),goptmp,bcc)
     call oft_hcurl_eval_all(hcurl_rep,i,hcurl_rep%quad%pts(:,m),rop,goptmp)
     do jc=1,hcurl_rep%nce
-      !$omp atomic
       xloc(j(jc))=xloc(j(jc))+DOT_PRODUCT(rop(:,jc),bcc)*det
     end do
   end do
 end do
+END DO
+!$omp end do
+END DO
 deallocate(j,rop)
 !$omp end parallel
 CALL x%release_local(xloc,OFT_ACCESS_ACCUMULATE,.TRUE.)
@@ -939,6 +985,10 @@ CLASS(oft_hcurl_fem), POINTER :: hcurl_rep
 CLASS(oft_hcurl_bfem), POINTER :: bhcurl_rep
 CLASS(oft_mesh), POINTER :: mesh
 CLASS(oft_bmesh), POINTER :: smesh
+INTEGER(i4) :: ic,ib,ii
+TYPE(oft_asm_plan), POINTER :: plan
+INTEGER(i4) :: kf
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: kface,lface
 DEBUG_STACK_PUSH
 IF(.NOT.oft_3D_hcurl_cast(hcurl_rep,fe_rep))CALL oft_abort("Incorrect 3D FE type","oft_hcurl_project",__FILE__)
 IF(.NOT.oft_2D_hcurl_cast(bhcurl_rep,bfe_rep))CALL oft_abort("Incorrect 2D FE type","oft_hcurl_project",__FILE__)
@@ -950,10 +1000,16 @@ call x%set(0.d0)
 CALL x%borrow_local(xloc,OFT_ACCESS_ACCUMULATE)
 !---Operator integration loop
 det=0.d0
-!$omp parallel private(j,rop,m,vol,sgop,vgop,norm,cell,ptmap,flog,etmp,det)
+plan=>mesh_asm_plan(mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+CALL mesh_bface_cells(mesh,smesh%nc,kface,lface) ! Boundary faces by parent cell
+!$omp parallel private(i,ic,ib,ii,kf,j,rop,m,vol,sgop,vgop,norm,cell,ptmap,flog,etmp,det)
 allocate(j(hcurl_rep%nce),rop(3,hcurl_rep%nce))
-!$omp do schedule(guided)
-do i=1,smesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+DO kf=kface(plan%lcell(ii)),kface(plan%lcell(ii)+1)-1
+  i=lface(kf) ! Boundary faces of cell plan%lcell(ii), in order
   CALL mesh%get_surf_map(i,cell,ptmap) ! Find parent cell and logical coordinate mapping
   call hcurl_rep%ncdofs(cell,j) ! Get local to global DOF mapping
   !---Loop over quadrature points
@@ -968,13 +1024,17 @@ do i=1,smesh%nc
     !---Project on to HCurl basis
     call oft_hcurl_eval_all(hcurl_rep,cell,flog,rop,vgop)
     do jc=1,hcurl_rep%nce
-      !$omp atomic
       xloc(j(jc))=xloc(j(jc)) + DOT_PRODUCT(cross_product(rop(:,jc),etmp),norm)*det
     end do
   end do
 end do
+END DO
+END DO
+!$omp end do
+END DO
 deallocate(j,rop)
 !$omp end parallel
+DEALLOCATE(kface,lface)
 CALL x%release_local(xloc,OFT_ACCESS_ACCUMULATE,.TRUE.)
 DEBUG_STACK_POP
 END SUBROUTINE oft_hcurl_bcurl

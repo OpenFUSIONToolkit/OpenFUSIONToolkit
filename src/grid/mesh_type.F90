@@ -35,7 +35,7 @@ IMPLICIT NONE
 #include "local.h"
 PRIVATE
 PUBLIC cell_is_curved, oft_init_seam, mesh_findcell, mesh_findcell2, bmesh_findcell
-PUBLIC mesh_destroy, bmesh_destroy, mesh_asm_plan, mesh_asm_plan_check
+PUBLIC mesh_destroy, bmesh_destroy, mesh_asm_plan, mesh_asm_plan_check, mesh_bface_cells
 !---------------------------------------------------------------------------------
 !> Deterministic conflict-free ordering of mesh cells for threaded assembly
 !!
@@ -1628,4 +1628,40 @@ IF(valid)THEN
 END IF
 DEBUG_STACK_POP
 END FUNCTION mesh_asm_plan_check
+!---------------------------------------------------------------------------------
+!> Boundary faces grouped by the volume cell that contains them
+!!
+!! The boundary faces in cell `i` are `lface(kface(i):kface(i+1)-1)`, in increasing
+!! order. Boundary integrals that add to the unknowns of the parent cell can use this
+!! to visit faces in the conflict-free order of the volume mesh's assembly plan
+!! (@ref oft_asm_plan). The plan of the boundary mesh is not sufficient for this, as
+!! the parent cells of two faces may share a vertex that is not on the boundary.
+!---------------------------------------------------------------------------------
+SUBROUTINE mesh_bface_cells(self,nbf,kface,lface)
+CLASS(oft_mesh), INTENT(in) :: self !< Volume mesh
+INTEGER(i4), INTENT(in) :: nbf !< Number of boundary faces (cells of the boundary mesh)
+INTEGER(i4), ALLOCATABLE, DIMENSION(:), INTENT(out) :: kface !< Start of each cell's faces in `lface` [nc+1]
+INTEGER(i4), ALLOCATABLE, DIMENSION(:), INTENT(out) :: lface !< Boundary faces ordered by parent cell [nbf]
+INTEGER(i4) :: i,cell,lmap(3)
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: fcell,fill
+DEBUG_STACK_PUSH
+ALLOCATE(kface(self%nc+1),lface(nbf),fcell(nbf),fill(self%nc))
+kface=0
+DO i=1,nbf
+  CALL self%get_surf_map(i,cell,lmap)
+  fcell(i)=cell
+  kface(cell+1)=kface(cell+1)+1
+END DO
+kface(1)=1
+DO i=1,self%nc
+  kface(i+1)=kface(i+1)+kface(i)
+END DO
+fill=kface(1:self%nc)
+DO i=1,nbf
+  lface(fill(fcell(i)))=i
+  fill(fcell(i))=fill(fcell(i))+1
+END DO
+DEALLOCATE(fcell,fill)
+DEBUG_STACK_POP
+END SUBROUTINE mesh_bface_cells
 END MODULE oft_mesh_type
