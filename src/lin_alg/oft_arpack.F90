@@ -29,6 +29,7 @@ TYPE, PUBLIC, EXTENDS(oft_eigsolver) :: oft_iram_eigsolver
   INTEGER(i4) :: nev = 1 !< Number of eigenvalues to compute
   INTEGER(i4) :: ncv = 0 !< Size of Ritz space (determined in call to `apply`)
   INTEGER(i4) :: info = 0 !< Solver status/return code
+  INTEGER(i4) :: nconv = 0 !< Number of converged eigenpairs stored by `apply` (at most `nev`)
   REAL(r8) :: tol = 1.E-10_r8 !< Solver tolerance
   REAL(r8), POINTER, DIMENSION(:,:) :: eig_val => NULL() !< Eigenvalues
   REAL(r8), POINTER, DIMENSION(:,:) :: eig_vec => NULL() !< Eigenvectors
@@ -52,6 +53,7 @@ TYPE, PUBLIC, EXTENDS(oft_eigsolver) :: oft_irlm_eigsolver
   INTEGER(i4) :: nev = 1 !< Number of eigenvalues to compute
   INTEGER(i4) :: ncv = 0 !< Size of Ritz space (determined in call to `apply`)
   INTEGER(i4) :: info = 0 !< Solver status/return code
+  INTEGER(i4) :: nconv = 0 !< Number of converged eigenpairs stored by `apply` (at most `nev`)
   REAL(r8) :: tol = 1.E-10_r8 !< Solver tolerance
   REAL(r8), POINTER, DIMENSION(:,:) :: eig_val => NULL() !< Eigenvalues
   REAL(r8), POINTER, DIMENSION(:,:) :: eig_vec => NULL() !< Eigenvectors
@@ -388,6 +390,7 @@ comm = oft_env%comm
 #endif
 i=0
 self%info=0
+self%nconv=0
 DO
   !---Call APRACK driver
   IF(u%ng==u%nslice)THEN
@@ -456,28 +459,42 @@ DO
     self%info=info
     IF(oft_env%head_proc)WRITE(*,*)'Error in EV solve ',info
     EXIT
-  ELSE ! Solver has converged
+  ELSE ! Solver has finished (info = 1 if the maximum number of iterations was reached)
     self%info=info
     IF(oft_env%head_proc.AND.oft_env%pm)WRITE(*,*)'Fetching EVs',info
-    !---Retrieve eigenvalue and eigenvector
-    IF(u%ng==u%nslice)THEN
-      CALL dneupd(rvec,'A',select,dr,di,v,ldv, &
-                  sigmar,sigmai,workev,bmat,nslice,self%which,self%nev,self%tol, &
-                  resid,self%ncv,v,ldv,iparam,ipntr,workd, &
-                  workl,lworkl,info)
-    ELSE
+    !---Retrieve the converged eigenvalues and eigenvectors (dneupd resets info and only sets the first
+    !   iparam(5) entries, so the iteration status and the count are kept here)
+    self%nconv=iparam(5)
+    dr=0.d0; di=0.d0
+    IF(self%nconv>0)THEN
+      IF(u%ng==u%nslice)THEN
+        CALL dneupd(rvec,'A',select,dr,di,v,ldv, &
+                    sigmar,sigmai,workev,bmat,nslice,self%which,self%nev,self%tol, &
+                    resid,self%ncv,v,ldv,iparam,ipntr,workd, &
+                    workl,lworkl,info)
+      ELSE
 #ifdef HAVE_MPI
-      CALL pdneupd(comm,rvec,'A',select,dr,di,v,ldv, &
-                   sigmar,sigmai,workev,bmat,nslice,self%which,self%nev,self%tol, &
-                   resid,self%ncv,v,ldv,iparam,ipntr,workd, &
-                   workl,lworkl,info)
+        CALL pdneupd(comm,rvec,'A',select,dr,di,v,ldv, &
+                     sigmar,sigmai,workev,bmat,nslice,self%which,self%nev,self%tol, &
+                     resid,self%ncv,v,ldv,iparam,ipntr,workd, &
+                     workl,lworkl,info)
 #endif
+      END IF
+      IF(info/=0)THEN ! Error in extraction
+        IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
+        self%info=info
+        self%nconv=0
+      ELSE
+        self%nconv=MIN(iparam(5),self%nev)
+      END IF
     END IF
-    !---Zero non-converged eigenvalues
-    IF(info==1)THEN
-      IF(oft_env%head_proc)WRITE(*,*)'Only ',iparam(5),' of ',self%nev,' eigenvalues converged in IRAM solve'
-      self%info=iparam(5)
-      DO i=self%info+1,self%nev
+    !---Zero non-converged eigenvalues and eigenvectors
+    IF(self%nconv<self%nev)THEN
+      IF(self%info>=0)THEN
+        IF(oft_env%head_proc)WRITE(*,*)'Only ',self%nconv,' of ',self%nev,' eigenvalues converged in IRAM solve'
+        self%info=self%nconv
+      END IF
+      DO i=self%nconv+1,self%nev
         dr(i)=0.d0
         di(i)=0.d0
         v(:,i)=0.d0
@@ -653,17 +670,27 @@ DO i=1,4000
     EXIT
   ELSE ! Solver has converged
     self%info=info
-    !---Retrieve eigenvalues
-    IF(u%ng==u%nslice)THEN
-      CALL dneupd(rvec,'A',select,dr,di,v,ldv, &
-      sigmar,sigmai,workev,bmat,nslice,which,nev,self%tol, &
-      resid,ncv,v,ldv,iparam,ipntr,workd,workl,lworkl,info)
-    ELSE
-#ifdef HAVE_MPI
-      CALL pdneupd(comm,rvec,'A',select,dr,di,v,ldv, &
+    !---Retrieve eigenvalues (none if nothing converged)
+    dr=0.d0; di=0.d0
+    IF(iparam(5)>0)THEN
+      IF(u%ng==u%nslice)THEN
+        CALL dneupd(rvec,'A',select,dr,di,v,ldv, &
         sigmar,sigmai,workev,bmat,nslice,which,nev,self%tol, &
         resid,ncv,v,ldv,iparam,ipntr,workd,workl,lworkl,info)
+      ELSE
+#ifdef HAVE_MPI
+        CALL pdneupd(comm,rvec,'A',select,dr,di,v,ldv, &
+          sigmar,sigmai,workev,bmat,nslice,which,nev,self%tol, &
+          resid,ncv,v,ldv,iparam,ipntr,workd,workl,lworkl,info)
 #endif
+      END IF
+      IF(info/=0)THEN
+        IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
+        self%info=info
+        dr=0.d0
+      END IF
+    ELSE
+      IF(oft_env%head_proc)WRITE(*,*)'No eigenvalues converged in IRAM solve'
     END IF
     !---Ouput solution
     alam=dr(1)
@@ -784,6 +811,7 @@ comm = oft_env%comm
 #endif
 i=0
 self%info=0
+self%nconv=0
 DO
   !---Call APRACK driver
   IF(u%ng==u%nslice)THEN
@@ -854,23 +882,37 @@ DO
   ELSE ! Solver has converged
     self%info=info
     IF(oft_env%head_proc.AND.oft_env%pm)WRITE(*,*)'Fetching EVs'
-    !---Retrieve eigenvalue and eigenvector
-    IF(u%ng==u%nslice)THEN
-      CALL dseupd(rvec,'A',select,d,v,ldv, &
-        sigma,bmat,nslice,self%which,self%nev,self%tol, &
-        resid,self%ncv,v,ldv,iparam,ipntr,workd,workl,lworkl,info)
-    ELSE
+    !---Retrieve the converged eigenvalues and eigenvectors (dseupd resets info and only sets the first
+    !   iparam(5) entries, so the iteration status and the count are kept here)
+    self%nconv=iparam(5)
+    d=0.d0
+    IF(self%nconv>0)THEN
+      IF(u%ng==u%nslice)THEN
+        CALL dseupd(rvec,'A',select,d,v,ldv, &
+          sigma,bmat,nslice,self%which,self%nev,self%tol, &
+          resid,self%ncv,v,ldv,iparam,ipntr,workd,workl,lworkl,info)
+      ELSE
 #ifdef HAVE_MPI
-      CALL pdseupd(comm,rvec,'A',select,d,v,ldv, &
-        sigma,bmat,nslice,self%which,self%nev,self%tol, &
-        resid,self%ncv,v,ldv,iparam,ipntr,workd,workl,lworkl,info)
+        CALL pdseupd(comm,rvec,'A',select,d,v,ldv, &
+          sigma,bmat,nslice,self%which,self%nev,self%tol, &
+          resid,self%ncv,v,ldv,iparam,ipntr,workd,workl,lworkl,info)
 #endif
+      END IF
+      IF(info/=0)THEN ! Error in extraction
+        IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
+        self%info=info
+        self%nconv=0
+      ELSE
+        self%nconv=MIN(iparam(5),self%nev)
+      END IF
     END IF
-    !---Zero non-converged eigenvalues
-    IF(info==1)THEN
-      IF(oft_env%head_proc)WRITE(*,*)'Only ',iparam(5),' of ',self%nev,' eigenvalues converged in IRLM solve'
-      self%info=iparam(5)
-      DO i=self%info+1,self%nev
+    !---Zero non-converged eigenvalues and eigenvectors
+    IF(self%nconv<self%nev)THEN
+      IF(self%info>=0)THEN
+        IF(oft_env%head_proc)WRITE(*,*)'Only ',self%nconv,' of ',self%nev,' eigenvalues converged in IRLM solve'
+        self%info=self%nconv
+      END IF
+      DO i=self%nconv+1,self%nev
         d(i)=0.d0
         v(:,i)=0.d0
       END DO
@@ -1055,17 +1097,27 @@ DO
     IF(info==1)THEN
       IF(oft_env%head_proc)WRITE(*,*)'Maximum number of Iterations reached'
     END IF
-    !---Retrieve eigenvalues
-    IF(u%ng==u%nslice)THEN
-      CALL dseupd(rvec,'A',select,d,v(:,1:nev),ldv, &
-        sigma,bmat,nslice,which,nev,self%tol,resid,ncv,v,ldv, &
-        iparam,ipntr,workd,workl,lworkl,info)
-    ELSE
+    !---Retrieve eigenvalues (none if nothing converged)
+    d=0.d0
+    IF(iparam(5)>0)THEN
+      IF(u%ng==u%nslice)THEN
+        CALL dseupd(rvec,'A',select,d,v(:,1:nev),ldv, &
+          sigma,bmat,nslice,which,nev,self%tol,resid,ncv,v,ldv, &
+          iparam,ipntr,workd,workl,lworkl,info)
+      ELSE
 #ifdef HAVE_MPI
-      CALL pdseupd(comm,rvec,'A',select,d,v(:,1:nev),ldv, &
-        sigma,bmat,nslice,which,nev,self%tol,resid,ncv,v,ldv, &
-        iparam,ipntr,workd,workl,lworkl,info)
+        CALL pdseupd(comm,rvec,'A',select,d,v(:,1:nev),ldv, &
+          sigma,bmat,nslice,which,nev,self%tol,resid,ncv,v,ldv, &
+          iparam,ipntr,workd,workl,lworkl,info)
 #endif
+      END IF
+      IF(info/=0)THEN
+        IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
+        self%info=info
+        d=0.d0
+      END IF
+    ELSE
+      IF(oft_env%head_proc)WRITE(*,*)'No eigenvalues converged in IRLM solve'
     END IF
     !---Ouput solution
     alam=d(1)

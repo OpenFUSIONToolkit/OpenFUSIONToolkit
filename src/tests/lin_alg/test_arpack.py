@@ -65,15 +65,32 @@ def validate_result(expected_lams):
     return True
 
 #============================================================================
+def validate_partial():
+    # Both solvers stopped after one iteration: fewer than the requested eigenpairs converge, the converged count
+    # is non-negative, and the unconverged slots are zero
+    with open('arpack_partial.results','r') as fid:
+        for name in ('IRLM', 'IRAM'):
+            vals = fid.readline().split()
+            nconv, nev, resid, info = int(vals[0]), int(vals[1]), float(vals[2]), int(vals[3])
+            if (nconv < 0) or (nconv >= nev) or (info != nconv):
+                print("FAILED: Unexpected convergence count from {0} solver: {1} of {2} (info = {3})".format(name, nconv, nev, info))
+                return False
+            if resid != 0.0:
+                print("FAILED: Unconverged eigenpairs not zeroed by {0} solver ({1})".format(name, resid))
+                return False
+    return True
+
 expected_lams = (1.7109941816427034, 2.1784222152553760, 2.7901970304756087, 3.6590583531008862)
 # Test runner for base test case
 @pytest.mark.coverage
 def test_base():
     assert arpack_setup(4)
     assert validate_result(expected_lams)
+    assert validate_partial()
 
 # Test runner for MPI test case
 @pytest.mark.coverage
 def test_mpi():
     assert arpack_setup(4,True)
     assert validate_result(expected_lams)
+    assert validate_partial()
