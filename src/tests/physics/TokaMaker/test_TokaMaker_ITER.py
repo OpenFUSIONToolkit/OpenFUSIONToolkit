@@ -22,6 +22,22 @@ ADAPT_QGEOM_EDGE_TOL = 1.5E-4
 ADAPT_DTHETA_RATIO_MIN = 10.0
 
 
+def _flux_net_fraction(mygs,eig_vecs):
+    '''Net plasma-averaged flux change of each mode, |int dpsi/R dA| / int |dpsi|/R dA over the plasma'''
+    lc = mygs.lc
+    rc = mygs.r[lc,0]
+    zc = mygs.r[lc,1]
+    area = 0.5*abs((rc[:,1]-rc[:,0])*(zc[:,2]-zc[:,0]) - (rc[:,2]-rc[:,0])*(zc[:,1]-zc[:,0]))
+    psi_n = mygs.get_psi(True)[lc].mean(axis=1)
+    x_points, _ = mygs.get_xpoints()
+    plasma = (mygs.reg == 1) & (psi_n >= 0.0) & (psi_n <= 1.0) & (zc.mean(axis=1) > x_points[:,1].min())
+    weight = area/rc.mean(axis=1)*plasma
+    net = np.zeros((eig_vecs.shape[0],))
+    for i in range(eig_vecs.shape[0]):
+        net[i] = abs(np.sum(weight*eig_vecs[i,lc].mean(axis=1)))/np.sum(weight*abs(eig_vecs[i,lc]).mean(axis=1))
+    return net
+
+
 def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
     try:
         create_ITER_mesh(mesh_resolution)
@@ -90,22 +106,43 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
             # with the same constraint, while an unphysically large density slows the vertical mode
             with warnings.catch_warnings(record=True) as warn_list:
                 warnings.simplefilter('always')
-                gamma_real, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7)
+                gamma_real, vec_real = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7)
                 gamma_uncon, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7,flux_constraint=False)
-                gamma_massless, _ = mygs.compute_linear_stability(1.E2,5,False,flux_constraint=True)
-                gamma_ib, _ = mygs.compute_linear_stability(1.E2,5,True,flux_constraint=True)
+                gamma_massless, vec_massless = mygs.compute_linear_stability(1.E2,5,False,flux_constraint=True)
+                gamma_ib, vec_ib = mygs.compute_linear_stability(1.E2,5,True,flux_constraint=True)
                 gamma_heavy, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=1.E2)
                 gamma_prof, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=np.array([[0.0,1.E2],[0.5,1.E2],[1.0,1.E2]]))
+                gamma_varprof, _ = mygs.compute_linear_stability(1.E2,3,False,mass_density=np.array([[0.0,2.E3],[0.5,1.E3],[1.0,1.E2]]))
                 n_warn_vert = len(warn_list)
-                # A search at fast Alfvenic rates finds unphysical modes at the X-point, which raise a warning
-                gamma_xpt, _ = mygs.compute_linear_stability(5.E6,2,False,mass_density=4.2E-5)
-                xpt_warned = (gamma_xpt[0].real > 1.E5) and any('X-point' in str(w.message) for w in warn_list[n_warn_vert:])
+            # Net change in the plasma-averaged flux relative to its absolute value, for the constrained modes
+            # of the inertia (eig_wrapper_inertia) and massless (eig_wrapper) paths
+            flux_net = max(_flux_net_fraction(mygs,vecs).max() for vecs in (vec_real,vec_massless,vec_ib))
+            # X-point warning on synthetic modes: a bump at the lower X-point (unstable and stable) and the
+            # vertical mode
+            x_points, _ = mygs.get_xpoints()
+            rx = np.sqrt((mygs.r[:,0]-x_points[0,0])**2 + (mygs.r[:,1]-x_points[0,1])**2)
+            bump = np.exp(-(rx/0.2)**2)
+            test_vecs = np.vstack((bump,bump,vec_real[0,:]))
+            with warnings.catch_warnings(record=True) as warn_list:
+                warnings.simplefilter('always')
+                xpt_flagged = mygs._tMaker_equil._warn_xpoint_modes(np.array([1.E6,-1.E6,gamma_real[0].real]),test_vecs)
+                xpt_nwarn = len(warn_list)
+            # Non-finite inputs are rejected before the solve
+            bad_inputs = 0
+            for kwargs in ({'mass_density': np.nan}, {'mass_density': np.array([[0.0,1.0],[1.0,np.inf]])},
+                           {'mass_density': np.array([[0.0,1.0],[np.nan,1.0]])}, {'mass_density': 1.0, 'grad_floor': np.inf}):
+                try:
+                    mygs.compute_linear_stability(1.E2,2,False,**kwargs)
+                except ValueError:
+                    bad_inputs += 1
             mp_q.put([{'gamma': gamma_real.real, 'gamma_unconstrained': gamma_uncon.real, 'gamma_ib': gamma_ib,
-                       'gamma_heavy': gamma_heavy.real[:1],
+                       'gamma_heavy': gamma_heavy.real[:1], 'heavy_freq': abs(gamma_heavy.imag[1:3]),
+                       'gamma_varprof': gamma_varprof.real[:1],
                        'massless_diff': abs(gamma_massless-gamma_real.real).max()/abs(gamma_massless).max(),
                        'prof_diff': abs(gamma_prof-gamma_heavy).max()/abs(gamma_heavy).max(),
                        'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy),
-                       'n_warn_vert': n_warn_vert, 'xpt_warned': xpt_warned}])
+                       'n_warn_vert': n_warn_vert, 'flux_net': flux_net, 'xpt_flagged': xpt_flagged,
+                       'xpt_nwarn': xpt_nwarn, 'bad_inputs': bad_inputs}])
             oftpy_dump_cov()
             return
         if test_type.startswith('stab'):
@@ -431,21 +468,31 @@ def test_ITER_stability(order):
 def test_ITER_stability_inertia(order):
     '''Linearized axisymmetric stability of the ITER equilibrium with plasma inertia from motion normal to the
     flux surfaces and the plasma-averaged flux constraint: a realistic density with and without the constraint,
-    the massless system with the constraint (with and without the bounding-flux terms), a large uniform density,
-    and the same density given as a profile; an Alfvenic search must warn about the X-point mode'''
+    the massless system with the constraint (with and without the bounding-flux terms), a large uniform density
+    (with an oscillating pair), the same density given as a profile, and a nonuniform profile. Also checks the
+    flux constraint on the eigenvectors, the X-point warning on synthetic modes and that non-finite inputs are
+    rejected'''
     exp_dict = {
         'gamma': [12.352, -1.3082, -3.2102, -5.1198, -5.6185],
         'gamma_unconstrained': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
         'gamma_ib': [11.815, -1.3330, -3.5173, -5.1190, -5.6323],
-        'gamma_heavy': [9.457]
+        'gamma_heavy': [9.457],
+        'gamma_varprof': [6.337]
     }
+    if order == 2:
+        exp_dict['heavy_freq'] = [29.371, 29.371]
+    else:
+        exp_dict['heavy_freq'] = [28.698, 28.698]
     results = mp_run(run_ITER_case,(1.0,(order,),'stab_inertia',1.0),timeout=120)
     assert validate_dict(results,exp_dict)
     assert results[0]['complex']
     assert results[0]['massless_diff'] < 1.E-4
     assert results[0]['n_warn_vert'] == 0
-    assert results[0]['xpt_warned']
     assert results[0]['prof_diff'] < 1.E-6
+    assert results[0]['flux_net'] < 1.E-2
+    assert results[0]['xpt_flagged'] == [0]
+    assert results[0]['xpt_nwarn'] == 1
+    assert results[0]['bad_inputs'] == 4
 
 
 @pytest.mark.coverage

@@ -1068,6 +1068,7 @@ LOGICAL(c_bool), VALUE, INTENT(in) :: flux_constraint !< Constrain \f$ \int_P \d
 LOGICAL(c_bool), VALUE, INTENT(in) :: pm !< Report solver progress?
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 REAL(8), POINTER :: eigs_tmp(:,:),eig_vecs_tmp(:,:),rho_tmp(:,:)
+INTEGER(4) :: ierr
 LOGICAL :: pm_save
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 #ifdef HAVE_ARPACK
@@ -1083,13 +1084,20 @@ pm_save=oft_env%pm; oft_env%pm=pm
 IF(nrho>0)THEN
   CALL c_f_pointer(rho_prof, rho_tmp, [2,nrho])
   CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma, &
-    rho_prof=rho_tmp,grad_floor=grad_floor,flux_constraint=LOGICAL(flux_constraint))
+    rho_prof=rho_tmp,grad_floor=grad_floor,flux_constraint=LOGICAL(flux_constraint),ierr=ierr)
 ELSE
   CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma, &
-    flux_constraint=LOGICAL(flux_constraint))
+    flux_constraint=LOGICAL(flux_constraint),ierr=ierr)
 END IF
 oft_env%pm=pm_save
-IF((eigs_tmp(1,1)<-1.d98).AND.(eigs_tmp(2,1)<-1.d98))CALL copy_string('Error in eigenvalue solve',error_str)
+SELECT CASE(ierr)
+  CASE(1)
+    CALL copy_string('Error in eigenvalue solve',error_str)
+  CASE(2)
+    CALL copy_string('Flux constraint requires a plasma (no plasma region inside the LCFS)',error_str)
+  CASE(3)
+    CALL copy_string('Flux constraint is singular at this shift (omega is at an eigenvalue of the constrained system): change omega slightly',error_str)
+END SELECT
 !---Convert eigenvalues from decay rates to growth rates
 eigs_tmp=-eigs_tmp ! Applied to real and imaginary parts (imaginary parts are zero without inertia)
 #else

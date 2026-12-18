@@ -441,9 +441,13 @@ end subroutine step_gs_td
 !! profile is given, plasma inertia from the motion normal to the flux surfaces (inside the LCFS) is
 !! included and the quadratic problem \f$ K x = \mu M_{\sigma} x - \mu^2 M_{\rho} x \f$ is solved instead
 !! (see eig_wrapper_inertia). In both cases \f$ \mu = -\gamma \f$ is the decay rate, and the
-!! eigenvalues closest to the shift `omega` are returned, sorted by increasing real part.
+!! eigenvalues closest to the shift `omega` are returned, sorted by increasing real part. Modes that did
+!! not converge are returned last, with a decay rate of 1E99 and a zero eigenvector.
+!!
+!! With `flux_constraint` the eigenvectors are also constrained by \f$ w^T x = 0 \f$, with
+!! \f$ w_i = \int_P \phi_i / R \, dA \f$ over the plasma, through a Lagrange multiplier.
 !------------------------------------------------------------------------------
-subroutine eig_gs_td(eq_in,neigs,eigs,eig_vecs,omega,include_bounds,eta_plasma,rho_prof,grad_floor,flux_constraint)
+subroutine eig_gs_td(eq_in,neigs,eigs,eig_vecs,omega,include_bounds,eta_plasma,rho_prof,grad_floor,flux_constraint,ierr)
 TYPE(gs_equil), TARGET, INTENT(inout) :: eq_in !< Equilibrium to linearize about
 INTEGER(4), INTENT(in) :: neigs !< Number of eigenvalues to compute
 REAL(r8), INTENT(out) :: eigs(:,:) !< Decay rates [2,neigs] (real, imaginary)
@@ -454,6 +458,7 @@ REAL(r8), INTENT(in) :: eta_plasma !< Plasma resistivity for damping term (negat
 REAL(r8), OPTIONAL, INTENT(in) :: rho_prof(:,:) !< Mass density profile [2,n] (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3])
 REAL(r8), OPTIONAL, INTENT(in) :: grad_floor !< Floor for \f$ |\nabla \psi| \f$, relative to its plasma maximum
 LOGICAL, OPTIONAL, INTENT(in) :: flux_constraint !< Constrain \f$ \int_P \delta\psi / R dA = 0 \f$ over the plasma? (default: false)
+INTEGER(i4), OPTIONAL, INTENT(out) :: ierr !< Error flag (0: success, 1: eigensolver error, 2: no plasma for the flux constraint, 3: flux constraint singular at this shift)
 #ifdef HAVE_ARPACK
 CLASS(oft_matrix), POINTER :: lhs_mat,rhs_mat,mass_mat
 CLASS(oft_vector), POINTER :: eig_vec
@@ -463,9 +468,9 @@ TYPE(eig_wrapper), TARGET :: wrap_mat
 TYPE(eig_wrapper_inertia), TARGET :: wrap_inertia
 TYPE(seam_list), POINTER, DIMENSION(:) :: stitch_tmp
 TYPE(map_list), POINTER, DIMENSION(:) :: map_tmp
-INTEGER(4) :: i,j,col,nev_out
+INTEGER(4) :: i,j,col,nev_out,ierr_loc
 INTEGER(4), ALLOCATABLE, DIMENSION(:) :: sort_tmp
-REAL(8) :: lam0,sigma_plasma,denom,gfloor
+REAL(8) :: lam0,sigma_plasma,denom,gfloor,con_norm
 REAL(8), ALLOCATABLE, DIMENSION(:) :: eig_tmp
 REAL(8), ALLOCATABLE, DIMENSION(:,:) :: mu_vals
 REAL(8), POINTER, DIMENSION(:) :: vals
@@ -474,6 +479,7 @@ CLASS(oft_vector), POINTER :: con_tmp,con_vec,con_sol
 LOGICAL :: do_mass,do_con
 type(oft_tmaker_td_mfop) :: eig_mfop !< NL operator object
 !
+ierr_loc=0
 do_mass=.FALSE.
 IF(PRESENT(rho_prof))do_mass=(SIZE(rho_prof,DIM=2)>0)
 gfloor=1.d-2
@@ -536,15 +542,30 @@ IF(do_con)THEN
   CALL con_tmp%restore_local(vals)
   NULLIFY(vals)
   CALL con_sol%set(0.d0)
-  CALL adv_pre%apply(con_sol,con_tmp)
+  !---The projection needs w /= 0 (a plasma) and w^T L^{-1} w /= 0. The latter vanishes only when the shift is
+  !   an eigenvalue of the constrained system (the bordered matrix [[L, w], [w^T, 0]] is then singular), just
+  !   as L is singular at an eigenvalue of the unconstrained one
+  con_norm=SQRT(con_vec%dot(con_vec))
+  IF(con_norm<=0.d0)THEN
+    ierr_loc=2
+  ELSE
+    CALL adv_pre%apply(con_sol,con_tmp)
+    denom=con_vec%dot(con_sol)
+    con_norm=con_norm*SQRT(con_sol%dot(con_sol))
+    IF((.NOT.(ABS(denom)<=HUGE(denom))).OR.(.NOT.(con_norm<=HUGE(con_norm))))THEN ! NaN or Inf
+      ierr_loc=3
+    ELSE IF(ABS(denom)<=1.d-12*con_norm)THEN
+      ierr_loc=3
+    END IF
+  END IF
   IF(do_mass)THEN
     wrap_inertia%con_vec=>con_vec
     wrap_inertia%con_sol=>con_sol
-    wrap_inertia%con_denom=con_vec%dot(con_sol)
+    wrap_inertia%con_denom=denom
   ELSE
     wrap_mat%con_vec=>con_vec
     wrap_mat%con_sol=>con_sol
-    wrap_mat%con_denom=con_vec%dot(con_sol)
+    wrap_mat%con_denom=denom
   END IF
   CALL con_tmp%delete()
   DEALLOCATE(con_tmp,con_vals)
@@ -555,20 +576,24 @@ arsolver%mode=1
 arsolver%tol=1.E-8_r8
 arsolver%nev=neigs
 arsolver%which='LM'
-IF(do_mass)THEN ! Alfvenic and conductor time scales: use a larger subspace and more iterations
+arsolver%its=MAX(50*neigs,300) ! The default (10*neigs) is too few for small neigs
+IF(do_mass)THEN ! Alfvenic and conductor time scales: use a larger subspace
   arsolver%ncv=MIN(MAX(4*neigs,20),eig_vec%ng)
-  arsolver%its=MAX(50*neigs,300)
 END IF
-CALL arsolver%apply(eig_vec,lam0)
+IF(ierr_loc==0)THEN
+  CALL arsolver%apply(eig_vec,lam0)
+  IF(arsolver%info<0)ierr_loc=1
+END IF
 
-IF(arsolver%info>=0)THEN
+IF(ierr_loc==0)THEN
   !---Map eigenvalues of the shift-invert operator, 1/(mu-omega), back to mu. ARPACK may increase nev by one
-  !   to keep a complex pair together, but only the requested number of eigenpairs is stored
+  !   to keep a complex pair together, but only the requested number of eigenpairs is stored, and only the
+  !   first arsolver%nconv of them converged
   nev_out=SIZE(arsolver%eig_val,DIM=2)
   ALLOCATE(sort_tmp(nev_out),eig_tmp(nev_out),mu_vals(2,nev_out))
   DO i=1,nev_out
     denom=arsolver%eig_val(1,i)**2+arsolver%eig_val(2,i)**2
-    IF(denom>0.d0)THEN
+    IF((i<=arsolver%nconv).AND.(denom>0.d0))THEN
       mu_vals(1,i)=arsolver%eig_val(1,i)/denom+omega
       mu_vals(2,i)=-arsolver%eig_val(2,i)/denom
     ELSE ! Not converged
@@ -607,6 +632,7 @@ ELSE
     eigs=-1.d99
     eig_vecs=0.d0
 END IF
+IF(PRESENT(ierr))ierr=ierr_loc
 
 !---Cleanup
 CALL adv_pre%delete
@@ -629,6 +655,7 @@ CALL eig_mfop%delete()
 #else
 eigs=0.d0
 eig_vecs=0.d0
+IF(PRESENT(ierr))ierr=1
 #endif
 end subroutine eig_gs_td
 !------------------------------------------------------------------------------

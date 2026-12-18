@@ -4355,7 +4355,9 @@ class TokaMaker_equilibrium():
         \f$ \int_P \delta\psi / R \, dA = 0 \f$, through a Lagrange multiplier, which removes these modes. It
         changes the wall-limited vertical growth rate by only about 0.2% with `include_bounds=False`, but it also
         changes the stable modes, so the massless limit of the inertia model differs from the massless model unless
-        the constraint is applied to both. The constraint can also be applied without `mass_density`.
+        the constraint is applied to both. The constraint can also be applied without `mass_density`. If `omega` is
+        exactly an eigenvalue of the constrained system the constraint is singular (as the shifted operator is at an
+        eigenvalue of the unconstrained one) and an error is raised: change `omega` slightly.
 
         @warning With inertia, an unstable mode localized at the X-point can also appear on Alfvenic time scales. It
         comes from the floor on \f$ |\nabla \psi_0| \f$ (its growth rate depends on `grad_floor`), is not removed
@@ -4365,8 +4367,8 @@ class TokaMaker_equilibrium():
         of the plasma cross-section of an X-point.
 
         @note With inertia, the spectrum near Alfvenic rates also has many closely spaced stable oscillations, so a
-        search with `omega` there may not converge. Modes that do not converge are returned with a growth rate of
-        -1E99 and a zero eigenvector, and which modes converge can change between calls. Searching near the
+        search with `omega` there may not converge. Modes that do not converge are returned last, with a growth rate
+        of -1E99 and a zero eigenvector, and which modes converge can change between calls. Searching near the
         conductor time scales converges reliably, and can also find a mode that has moved to the Alfvenic branch.
         The modes returned are those closest to `omega` in the complex plane, though, and without conductor modes
         nearby the stable Alfvenic oscillations are about as close as the unstable mode: request enough modes
@@ -4389,6 +4391,8 @@ class TokaMaker_equilibrium():
         '''
         if omega < 0.0:
             raise ValueError("Omega should be positive to search for unstable modes (positive growth rates)")
+        if not numpy.isfinite(omega):
+            raise ValueError("Omega must be finite")
         if flux_constraint is None:
             flux_constraint = mass_density is not None
         if mass_density is None:
@@ -4401,12 +4405,15 @@ class TokaMaker_equilibrium():
                 rho_prof = numpy.ascontiguousarray(mass_density,dtype=numpy.float64)
                 if (rho_prof.ndim != 2) or (rho_prof.shape[1] != 2) or (rho_prof.shape[0] < 2):
                     raise ValueError("Mass density profile must have shape [n,2] with n >= 2")
+            if not numpy.all(numpy.isfinite(rho_prof)):
+                raise ValueError("Mass density values (and profile locations) must be finite")
+            if numpy.ndim(mass_density) != 0:
                 if numpy.any(numpy.diff(rho_prof[:,0]) <= 0.0):
                     raise ValueError("Normalized flux values of the mass density profile must be increasing")
             if numpy.any(rho_prof[:,1] < 0.0) or (rho_prof[:,1].max() <= 0.0):
                 raise ValueError("Mass density must be non-negative and positive somewhere")
-            if grad_floor <= 0.0:
-                raise ValueError("grad_floor must be positive")
+            if not (numpy.isfinite(grad_floor) and (grad_floor > 0.0)):
+                raise ValueError("grad_floor must be positive and finite")
             nrho = rho_prof.shape[0]
         eig_vals = numpy.zeros((nmodes,2),dtype=numpy.float64)
         eig_vecs = numpy.zeros((nmodes,self._tMaker.np),dtype=numpy.float64)
@@ -4418,16 +4425,32 @@ class TokaMaker_equilibrium():
             raise Exception(error_string.value)
         if mass_density is None:
             return eig_vals[:,0], eig_vecs
-        # Unstable modes concentrated at an X-point come from the floor on |grad(psi)| in the inertia term. On the
-        # ITER test case these hold 46-59% of the plasma-region |dpsi| near the X-point, and other modes under 15%
-        xpt_frac = self._xpoint_fraction(eig_vecs)
-        if xpt_frac is not None:
-            for i in range(nmodes):
-                if (eig_vals[i,0] > 0.0) and (xpt_frac[0][i] > 0.3):
-                    warn("Unstable mode {0} (growth rate {1:.3E} /s) is concentrated at an X-point ({2:.0f}% of |dpsi| "
-                         "within {3:.2f} m); modes like this come from the floor on |grad(psi)| in the inertia term "
-                         "(see `grad_floor`) and are not physical".format(i,eig_vals[i,0],100.0*xpt_frac[0][i],xpt_frac[1]))
+        self._warn_xpoint_modes(eig_vals[:,0],eig_vecs)
         return eig_vals[:,0] + 1j*eig_vals[:,1], eig_vecs
+
+    def _warn_xpoint_modes(self,growth_rates,eig_vecs,threshold=0.3):
+        r'''! Warn about unstable modes concentrated at an X-point
+
+        Unstable modes concentrated at an X-point come from the floor on \f$ |\nabla \psi| \f$ in the inertia term.
+        On the ITER test case these hold 46-66% of the plasma-region \f$ |\delta\psi| \f$ near the X-point (see
+        `_xpoint_fraction`), and all other modes at most 14%.
+
+        @param growth_rates Real parts of the growth rates [nmodes]
+        @param eig_vecs Flux eigenvectors [nmodes,self._tMaker.np]
+        @param threshold Fraction above which an unstable mode is reported
+        @result Indices of the reported modes
+        '''
+        xpt_frac = self._xpoint_fraction(eig_vecs)
+        if xpt_frac is None:
+            return []
+        flagged = []
+        for i in range(eig_vecs.shape[0]):
+            if (growth_rates[i] > 0.0) and (xpt_frac[0][i] > threshold):
+                warn("Unstable mode {0} (growth rate {1:.3E} /s) is concentrated at an X-point ({2:.0f}% of |dpsi| "
+                     "within {3:.2f} m); modes like this come from the floor on |grad(psi)| in the inertia term "
+                     "(see `grad_floor`) and are not physical".format(i,growth_rates[i],100.0*xpt_frac[0][i],xpt_frac[1]))
+                flagged.append(i)
+        return flagged
 
     def _xpoint_fraction(self,eig_vecs,radius_scale=0.1):
         r'''! Fraction of each mode near the X-points of the equilibrium
