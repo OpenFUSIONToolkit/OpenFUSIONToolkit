@@ -82,7 +82,7 @@ def run_output_case(fe_order, mp_q):
     eq_ids.validate()
     pf_ids.validate()
     imas_io.save_imas('imas_test.nc', [eq_ids, pf_ids])
-    # Written as DD 3.41 (for GPEC and JINTRAC): converted on writing to COCOS 11, the IDSs themselves unchanged
+    # Written as DD 3.41 (for codes that read DD 3, eg. GPEC): converted on writing to COCOS 11, the IDSs themselves unchanged
     imas_io.save_imas('imas_test_dd341.nc', [eq_ids, pf_ids], dd_version='3.41.0')
     mygs.save_equilibrium('imas_test_method_dd341.nc', 1.5, dd_version='3.41.0')
     eq341 = {}

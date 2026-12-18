@@ -19,7 +19,7 @@ OpenFUSIONToolkit package). It is only imported when the IMAS functions are used
 Only Data Dictionary (DD) 4.x is supported. Every IDS read is checked, and older ones are rejected
 (convert them first, eg. with `imas.convert_ids(ids, "4.1.1")`). New IDSs use imas-python's default
 DD version unless `dd_version` is given; `save_imas` writes the entry with the version of its IDSs,
-which must all match, or converts them to its `dd_version` (eg. DD 3 for JINTRAC and GPEC, below).
+which must all match, or converts them to its `dd_version` (eg. DD 3 for GPEC, below).
 DD 4.0 lacks `boundary.phi` and `boundary.rho_tor`, which are not written there.
 
 Output IDSs are always new and use homogeneous time (`homogeneous_time = 1`). Inputs accept
@@ -62,8 +62,8 @@ mygs.save_equilibrium('equilibrium.nc', time=0.0)
   `b_field_max`, `trapped_fraction`, `r_inboard`, `r_outboard`, `geometric_axis`, `elongation`,
   `triangularity_upper`, `triangularity_lower`
 - `profiles_2d[0]`: `psi` and `b_field_r/phi/z` on a rectangular R,Z grid (the content of a gEQDSK
-  file, on the same grid as `save_eqdsk`: the limiter box padded by 5%; first, as codes such as JETTO
-  read only `profiles_2d[0]`). Points outside the mesh, eg. around a fixed-boundary plasma, are
+  file, on the same grid as `save_eqdsk`: the limiter box padded by 5%; first, for codes that read only
+  `profiles_2d[0]`). Points outside the mesh, eg. around a fixed-boundary plasma, are
   extrapolated from the nearest cell and have no physical meaning
 - `profiles_2d[1]`: the inverse grid (the content of an i-file), `grid_type` 23
   (`inverse_rhopolnorm_polar`): `dim1` is \f$ \rho_{pol} = \sqrt{\hat{\psi}} \f$ on exactly the
@@ -137,18 +137,13 @@ mygs.set_isoflux(inputs['isoflux'])
 mygs.set_coil_currents(imas_io.coil_currents_from_imas(imas_io.load_imas('equilibrium.nc', 'pf_active'), mygs))
 ~~~
 
-## JINTRAC
-JINTRAC builds against Data Dictionary 3 (COCOS 11). Coupling therefore converts at the boundary:
-`save_imas(uri, ids, dd_version="3.41.0")` (or `save_equilibrium(uri, dd_version="3.41.0")`) writes
-JETTO's input, and `imas.convert_ids(ids, "4.1.1")` converts its output for TokaMaker; imas-python
-applies the COCOS 17 / 11 sign changes. TokaMaker writes the axis flux to both
-`psi_axis` and `psi_magnetic_axis` (DD >= 4.1), as imas-python maps DD 3 `psi_axis` to the latter.
-Convert to DD 3.41 (or earlier) rather than 3.42: DD 3.42 already uses some `_phi` names (eg.
-`magnetic_axis.b_field_phi`), and imas-python (2.1 to 2.3) does not map `profiles_1d.j_phi` and
+## Data Dictionary 3
+Codes built against Data Dictionary 3 (COCOS 11) read a converted copy: `save_imas(uri, ids, dd_version="3.41.0")`
+or `save_equilibrium(uri, dd_version="3.41.0")` writes one, and imas-python applies the COCOS 17 / 11 sign changes.
+TokaMaker writes the axis flux to both `psi_axis` and `psi_magnetic_axis` (DD >= 4.1), as imas-python maps DD 3
+`psi_axis` to the latter. Convert to DD 3.41 (or earlier) rather than 3.42: DD 3.42 already uses some `_phi` names
+(eg. `magnetic_axis.b_field_phi`), and imas-python (2.1 to 2.3) does not map `profiles_1d.j_phi` and
 `profiles_2d.b_field_phi` back to `j_tor` and `b_field_tor` for it, while it does for 3.41.
-JETTO reads `global_quantities.ip`, `vacuum_toroidal_field`, `boundary.outline` (at most 2500 points;
-TokaMaker writes 1000), `profiles_1d.q` or `j_tor` on `rho_tor_norm`, and the rectangular
-`profiles_2d[0]` with `psi_axis`, `psi_boundary` and the magnetic axis.
 
 ## GPEC
 GPEC (Julia) reads an `IMASdd.dd` in DD 3 and COCOS 11 (`eq_type = "imas"`, `imas_cocos = 11`). The

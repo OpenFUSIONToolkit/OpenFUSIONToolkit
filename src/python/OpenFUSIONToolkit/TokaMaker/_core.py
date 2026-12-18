@@ -2501,7 +2501,7 @@ class TokaMaker():
 
         @param uri IMAS data entry URI or `.nc` file path
         @param time Time of the equilibrium [s]
-        @param dd_version Data Dictionary version to write (default: imas-python's default); a DD 3 version (eg. "3.41.0", for GPEC and JINTRAC) is converted from DD 4 on writing
+        @param dd_version Data Dictionary version to write (default: imas-python's default); a DD 3 version (eg. "3.41.0", for GPEC) is converted from DD 4 on writing
         @param kwargs Options passed to @ref TokaMaker.imas_io.equilibrium_to_imas "equilibrium_to_imas" (eg. `npsi`, `ntheta`, `pack_lcfs`, `nr`, `nz`)
         '''
         if self._tMaker_equil is None:
@@ -4489,7 +4489,7 @@ class TokaMaker_equilibrium():
 
         @param uri IMAS data entry URI or `.nc` file path
         @param time Time of the equilibrium [s]
-        @param dd_version Data Dictionary version to write (default: imas-python's default); a DD 3 version (eg. "3.41.0", for GPEC and JINTRAC) is converted from DD 4 on writing
+        @param dd_version Data Dictionary version to write (default: imas-python's default); a DD 3 version (eg. "3.41.0", for GPEC) is converted from DD 4 on writing
         @param kwargs Options passed to @ref TokaMaker.imas_io.equilibrium_to_imas "equilibrium_to_imas" (eg. `npsi`, `ntheta`, `pack_lcfs`, `nr`, `nz`)
         '''
         from . import imas_io

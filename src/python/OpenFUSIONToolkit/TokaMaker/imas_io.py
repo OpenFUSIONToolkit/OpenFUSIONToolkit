@@ -92,7 +92,7 @@ def save_imas(uri, ids_list, mode='w', dd_version=None):
     imas-python URI (eg. `imas:hdf5?path=...`) needs `imas_core`. The IDSs (Data Dictionary 4.x) must
     all use the same version. The entry is written with that version, or converted with
     `imas.convert_ids` to `dd_version` when given (eg. "3.41.0" for codes that read DD 3, such as
-    JINTRAC and GPEC; imas-python applies the COCOS 17 / 11 sign changes). The IDSs themselves are not changed.
+    GPEC; imas-python applies the COCOS 17 / 11 sign changes). The IDSs themselves are not changed.
 
     @param uri Data entry URI or `.nc` file path
     @param ids_list IDS object or list of IDS objects
