@@ -80,7 +80,8 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
     @param grad_eval \f$ \nabla \psi \f$ interpolator from `equil.get_field_eval('dPSI')` (created if None)
     @param pp_scale Scale factor for \f$ p' \f$ at fixed surface geometry and \f$ dq/d\psi \f$ (\f$ F' \f$ is adjusted to hold
     \f$ dq/d\psi \f$, as in Greene and Chance's local equilibrium variation), eg. to find the marginal pressure gradient
-    @result Dictionary of coefficients over one turn, \f$ |q| \f$ and \f$ d|q|/d\psi \f$ (unnormalized \f$ \psi \f$)
+    @result Dictionary of coefficients over one turn, \f$ |q| \f$, \f$ d|q|/d\psi \f$ (unnormalized \f$ \psi \f$) and `psi_N`
+    (raises ValueError if any coefficient is non-finite)
     '''
     if grad_eval is None:
         grad_eval = equil.get_field_eval('dPSI')
@@ -122,7 +123,7 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
     kappa_n = -(Bp**2*kappa_s + F**2*nR/R**3)/B2
     kappa_g = F/(R*B2)*_periodic_deriv(numpy.sqrt(B2), kmax=bp_kmax)/lu
     q = numpy.mean(lu*F/(R**2*Bp)) # Sign follows F
-    return {
+    coeffs = {
         'u': u, 'R': R, 'Z': Z,
         'Lambda': Lam, 'Lambda_s': Lam_s,
         'P0': 1.0/(R**2*Bp*lu), 'P2': R**2*Bp**3/(B2*lu),
@@ -130,6 +131,14 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
         'Q0': 2.0*mu0*Pp*lu*kappa_n/(R*Bp**2), 'Q1': -2.0*mu0*Pp*lu*R*kappa_g/numpy.sqrt(B2),
         'q': abs(q), 'dqdpsi': numpy.sign(q)*Lam_s,
     }
+    # One bad sample (eg. a point off the mesh, where the interpolator returns NaN) spreads through the spectral operations
+    bad = [key for key, val in coeffs.items() if not numpy.all(numpy.isfinite(val))]
+    if bad:
+        raise ValueError('Non-finite ballooning coefficients ({0}) on surface psi_N = {1}: {2} non-finite grad(psi) '
+            'samples, min(B_p) = {3:.3E} (surface off the mesh, or B_p = 0?)'.format(', '.join(bad), psi_N,
+            numpy.count_nonzero(~numpy.isfinite(grad_psi).all(axis=1)), numpy.nanmin(Bp)))
+    coeffs['psi_N'] = psi_N
+    return coeffs
 
 
 def _ballooning_matrix(coeffs, nturns, theta_k, mass=True):
@@ -141,13 +150,17 @@ def _ballooning_matrix(coeffs, nturns, theta_k, mass=True):
         return coeffs[name][numpy.mod(ind, nt)]
     def lam(ind):
         return tile('Lambda', ind) + coeffs['Lambda_s']*(ind*h - theta_k)
-    # P at half points from averaged neighboring nodes
-    Pn = tile('P0', m) + tile('P2', m)*lam(m)**2
-    P = 0.5*(Pn[:-1] + Pn[1:])
     mi = m[1:-1]
-    diag = (P[:-1] + P[1:])/h**2 - tile('Q0', mi) - tile('Q1', mi)*lam(mi)
-    off = -P[1:-1]/h**2
-    M = tile('M0', mi) + tile('M2', mi)*lam(mi)**2 if mass else None
+    with numpy.errstate(invalid='ignore', over='ignore'): # Non-finite results are caught below
+        # P at half points from averaged neighboring nodes
+        Pn = tile('P0', m) + tile('P2', m)*lam(m)**2
+        P = 0.5*(Pn[:-1] + Pn[1:])
+        diag = (P[:-1] + P[1:])/h**2 - tile('Q0', mi) - tile('Q1', mi)*lam(mi)
+        off = -P[1:-1]/h**2
+        M = tile('M0', mi) + tile('M2', mi)*lam(mi)**2 if mass else None
+    # LAPACK's dpttrf can succeed on non-finite input, so never factor or solve without this check
+    if not (numpy.all(numpy.isfinite(diag)) and numpy.all(numpy.isfinite(off)) and (M is None or numpy.all(numpy.isfinite(M)))):
+        raise ValueError('Non-finite ballooning matrix (psi_N = {0}, theta_k = {1})'.format(coeffs.get('psi_N', 'unknown'), theta_k))
     return diag, off, M, m*h
 
 
@@ -183,7 +196,7 @@ def ballooning_stable(coeffs, nturns=10, theta_k=0.0):
     @param coeffs Surface coefficients from @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_surface "ballooning_surface"
     @param nturns Number of poloidal turns on each side of \f$ u = 0 \f$
     @param theta_k Ballooning angle \f$ \theta_k \f$ (shifts \f$ \Lambda \rightarrow \Lambda - \Lambda_s \theta_k \f$)
-    @result True if stable
+    @result True if stable (raises ValueError if the matrix is non-finite)
     '''
     diag, off, _, _ = _ballooning_matrix(coeffs, nturns, theta_k, mass=False)
     return dpttrf(diag, off)[2] == 0
@@ -211,6 +224,8 @@ def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=
         psi = numpy.linspace(psi_pad, 1.0-psi_pad, npsi)
     psi = numpy.atleast_1d(numpy.asarray(psi, dtype=numpy.float64))
     theta_k = numpy.atleast_1d(numpy.asarray(theta_k, dtype=numpy.float64))
+    if theta_k.ndim != 1 or theta_k.shape[0] == 0 or not numpy.all(numpy.isfinite(theta_k)):
+        raise ValueError('"theta_k" must be a non-empty 1D set of finite angles')
     grad_eval = equil.get_field_eval('dPSI')
     q = numpy.zeros(psi.shape)
     dqdpsi = numpy.zeros(psi.shape)
