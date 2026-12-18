@@ -146,6 +146,55 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
     oftpy_dump_cov()
 
 
+def run_ITER_anderson(fe_order,mp_q):
+    # Solve the reference equilibrium from the same initial guess with plain Picard iteration and with
+    # Anderson acceleration, returning both iteration counts and the relative differences of global quantities
+    try:
+        create_ITER_mesh(1.0)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,fe_order)
+    set_ITER_constraints(mygs)
+    nl_its = {}
+    stats = {}
+    for aa_depth in (0, 5):
+        mygs.settings.aa_depth = aa_depth
+        mygs.update_settings()
+        try:
+            EQ_obj, nl_its[aa_depth] = solve_ITER_eq(mygs)
+        except ValueError:
+            mp_q.put(None)
+            return
+        stats[aa_depth] = EQ_obj.get_stats(li_normalization='ITER')
+    results = {'nl_its_picard': nl_its[0], 'nl_its_aa': nl_its[5]}
+    for key in ('Ip', 'W_MHD', 'q_0', 'q_95', 'l_i', 'kappa', 'beta_pol'):
+        results['rel_diff_' + key] = abs(stats[5][key]-stats[0][key])/abs(stats[0][key])
+    results.update(stats[5])
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3))
+def test_ITER_anderson(order):
+    '''Anderson acceleration of the Picard iteration (`aa_depth`): the ITER equilibrium converges in fewer iterations
+    to the same solution as plain Picard iteration (global quantities within the nonlinear tolerance) and matches the
+    reference values'''
+    results = mp_run(run_ITER_anderson,(order,),timeout=90)
+    assert results is not None
+    assert results[0]['nl_its_aa'] > 0
+    assert results[0]['nl_its_aa'] < results[0]['nl_its_picard']
+    for key in ('Ip', 'W_MHD', 'q_0', 'q_95', 'l_i', 'kappa', 'beta_pol'):
+        assert results[0]['rel_diff_' + key] < 1.E-4, key
+    # Global quantities from get_stats() (the reference also holds inductances and flux-surface averages)
+    exp_dict = {key: val for key, val in ITER_eq_dict.items() if key in results[0]}
+    assert len(exp_dict) >= 15
+    assert validate_dict(results,exp_dict)
+
+
 def region_boundary_distance(mygs,pt):
     # Distance from a point to the nearest edge of the plasma region (region 1) boundary
     edges = {}

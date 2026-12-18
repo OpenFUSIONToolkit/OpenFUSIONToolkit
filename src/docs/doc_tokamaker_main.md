@@ -142,6 +142,37 @@ mygs.settings.lcfs_rule = 0
 mygs.update_settings()
 ```
 
+\section doc_gs_main_anderson Anderson acceleration of the nonlinear iteration
+The nonlinear Grad-Shafranov solve is a fixed-point (Picard) iteration: each iteration computes the plasma source from
+the current flux, solves the linear problem for the new flux (fitting coil currents, scale factors and eddy currents
+to the targets and constraints) and under-relaxes the result (`urf`, the weight kept on the previous flux). With
+`aa_depth > 0` (\ref OpenFUSIONToolkit.TokaMaker._core.tokamaker_settings "TokaMaker settings") the under-relaxed
+update is replaced by Anderson acceleration (type-II, Walker and Ni 2011): the next iterate is the combination of the
+last `aa_depth` + 1 Picard updates that minimizes the norm of the fixed-point residual, extrapolating where plain
+Picard iteration converges slowly. With `aa_depth = 0` (the default) the plain under-relaxed iteration is used.
+
+ - The first two iterations are plain Picard steps, and the change from the initial guess is not used, as the initial
+   guess is generally not consistent with the targets (eg. coil currents are refit in the first iteration).
+ - Fields from the previous iteration that the next update depends on (the wall eddy flux when shape targets are used
+   with time dependence, and the vacuum flux when O-point targets are used) are accelerated together with the flux.
+ - The history is discarded while O-point targets are ramped (`nR0_ramp`) and while the toroidal flux map is stale.
+ - The converged solution does not depend on the iteration used, only the path to it and so the solution within the
+   tolerance `nl_tol`. As `nl_tol` is an absolute tolerance on the residual, the change can be noticeable when it is
+   loose compared to the flux scale; tightening `nl_tol` reduces it, at a much smaller cost than with Picard iteration.
+
+Over the TokaMaker examples (about 360 solves of free- and fixed-boundary, time-dependent, reconstruction,
+pulse-design and bootstrap workflows), `aa_depth = 5` reduced the total number of nonlinear iterations by about 40%
+(cold-start solves typically by a factor of 2), with no solve failing that converged with Picard iteration and the
+same results within the tolerance. The benefit is largest for slowly converging solves: with `nl_tol = 1E-10` the
+HBT example needs 12-22 iterations instead of 208-282. Each iteration adds only a few vector operations, so the cost
+per iteration is unchanged. Larger depths give little further improvement.
+
+To enable Anderson acceleration:
+```
+mygs.settings.aa_depth = 5
+mygs.update_settings()
+```
+
 \section doc_gs_main_mesh Building meshes using gs_Domain
 TokaMaker includes built-in meshing functionality through the \ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain "gs_Domain" class,
 which leverages the [triangle](https://pypi.org/project/triangle/) python package to generated unstructured triangular grids.

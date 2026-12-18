@@ -68,7 +68,11 @@ def run_setup_settings_case(mp_q):
     # Several at once are all named, and other settings in the same call are not applied
     try_settings(mygs,results,'multiple',{'mirror_mode': True, 'lim_zmax': 0.5, 'nl_tol': 1.E-8})
     # Other settings can still be changed after setup
-    try_settings(mygs,results,'changeable',{'mode': 1, 'lcfs_rule': 1, 'rmin': 0.01, 'nl_tol': 1.E-7, 'maxits': 50})
+    try_settings(mygs,results,'changeable',{'mode': 1, 'lcfs_rule': 1, 'rmin': 0.01, 'nl_tol': 1.E-7, 'maxits': 50,
+                                            'aa_depth': 5})
+    # Anderson acceleration depth must be a non-negative integer
+    for val in (-1, 2.5, True):
+        try_settings(mygs,results,'aa_depth_{0}'.format(val),{'aa_depth': val})
     # After reset() a new setup uses new values (mirror mode with the limiter point from a file)
     mygs.reset()
     mygs.settings.mirror_mode = True
@@ -116,6 +120,12 @@ def test_setup_only_settings():
     # Settings that are not setup-only can be changed
     assert results['changeable'] is None
     assert results['changeable_restored'] is None
+    for val in (-1, 2.5, True):
+        key = 'aa_depth_{0}'.format(val)
+        assert results[key] is not None, key
+        assert results[key][0] == 'ValueError', key
+        assert 'aa_depth' in results[key][1], key
+        assert results[key+'_restored'] is None, key
     # The new setup after reset() used mirror mode (no mesh limiters) and the point from the limiter file,
     # matching the WHAM limiter point test
     assert np.allclose(results['lim_point'],WHAM_LIM_PT[0])

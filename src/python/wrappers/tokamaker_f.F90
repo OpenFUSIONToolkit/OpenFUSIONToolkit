@@ -59,6 +59,7 @@ TYPE, BIND(C) :: tokamaker_settings_type
   INTEGER(KIND=c_int) :: mode = 1 !< Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$; see \ref doc_tokamaker_model_options_source)
   INTEGER(KIND=c_int) :: trace_type = 3 !< Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta)
   INTEGER(KIND=c_int) :: lcfs_rule = 1 !< Rule for the plasma integrals at the LCFS (0 -> point test, 1 -> cut-cell quadrature)
+  INTEGER(KIND=c_int) :: aa_depth = 0 !< Depth of Anderson acceleration for NL fixed-point iteration (0 -> disabled)
   REAL(KIND=c_double) :: urf = 0.3d0 !< Under-relaxation factor for NL fixed-point iteration
   REAL(KIND=c_double) :: nl_tol = 1.d-6 !< Convergence tolerance for NL solver
   REAL(KIND=c_double) :: rmin = 0.d0 !< Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
@@ -2142,6 +2143,10 @@ IF((settings%lcfs_rule/=0).AND.(settings%lcfs_rule/=1))THEN
   CALL copy_string('Invalid "lcfs_rule", must be 0 (point test) or 1 (cut-cell quadrature)',error_str)
   RETURN
 END IF
+IF(settings%aa_depth<0)THEN
+  CALL copy_string('Invalid "aa_depth", must be non-negative',error_str)
+  RETURN
+END IF
 IF(c_associated(settings%limiter_file))THEN
   CALL c_f_pointer(settings%limiter_file,limfile_c,[OFT_PATH_SLEN])
   CALL copy_string_rev(limfile_c,limfile_new)
@@ -2171,6 +2176,7 @@ tMaker_obj%device%target_weights(3)=settings%opoint_target_weight
 tMaker_obj%device%lim_zmax=settings%lim_zmax
 tMaker_obj%device%rmin=settings%rmin
 tMaker_obj%device%urf=settings%urf
+tMaker_obj%device%aa_depth=settings%aa_depth
 tMaker_obj%device%maxits=settings%maxits
 tMaker_obj%device%nl_tol=settings%nl_tol
 tMaker_obj%device%trace_type=settings%trace_type
