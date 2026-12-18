@@ -5428,8 +5428,8 @@ do j=1,nr
     END IF
     !---LCFS length and spatial bounds
     IF(PRESENT(dl).AND.(j==1))THEN
-      !---Extrapolate to real LCFS if diverted
-      IF(gseq%diverted.AND.(psi_q(1)<0.05d0))THEN
+      !---Extrapolate to real LCFS if traced inside it (diverted or fixed-boundary `lcfs_pad`)
+      IF(gs_lcfs_proj(gseq,psi_q(1)))THEN
         DO i=1,active_tracer%nsteps
           pt(1:2)=ptout(2:3,i)
           pt_proj(1:2)=pt(1:2)-gseq%o_point
@@ -5481,6 +5481,22 @@ DEALLOCATE(field)
 !$omp end parallel
 CALL psi_int%delete()
 end subroutine gs_get_qprof
+!------------------------------------------------------------------------------
+!> Project the LCFS outputs of @ref gs_get_qprof (`dl`, `rbounds`, `zbounds`) from surface `psi_q(1)` onto the LCFS?
+!!
+!! Only when the surface was traced just inside the LCFS (\f$ 0 < \f$ `psi_q(1)` \f$ < 0.05 \f$) of a diverted plasma
+!! or of a standard fixed-boundary plasma (eg. the `lcfs_pad` of `get_stats`), whose LCFS the projection along rays
+!! from the O-point reaches. Limited free-boundary plasmas are traced at the requested surface, and full-domain,
+!! mirror and dipole equilibria are never projected (their plasma bounds or O-point do not define these rays).
+!------------------------------------------------------------------------------
+PURE FUNCTION gs_lcfs_proj(gseq,psi_lcfs) RESULT(proj)
+CLASS(gs_equil), INTENT(in) :: gseq !< G-S object
+REAL(r8), INTENT(in) :: psi_lcfs !< Normalized flux of the traced surface, `psi_q(1)` (0 at the LCFS)
+LOGICAL :: proj !< Project the traced points onto the LCFS?
+LOGICAL :: fixed_std
+fixed_std=.NOT.(gseq%device%free.OR.gseq%device%full_domain.OR.gseq%device%mirror_mode.OR.gseq%device%dipole_mode)
+proj=(gseq%diverted.OR.fixed_std).AND.(psi_lcfs>0.d0).AND.(psi_lcfs<0.05d0)
+END FUNCTION gs_lcfs_proj
 !------------------------------------------------------------------------------
 !> Get the tolerance for flux surface tracing with the selected field-line tracer
 !!
