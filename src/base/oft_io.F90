@@ -1230,6 +1230,33 @@ IF((error/=0).AND.hdf5_is_root(fh))CALL oft_warn('Error writing attribute "'//TR
 DEBUG_STACK_POP
 END SUBROUTINE hdf5_add_string_attribute
 !------------------------------------------------------------------------------
+!> Record the build of the Open FUSION Toolkit that wrote a file as attributes of an object
+!!
+!! Adds string attributes `OFT_VERSION`, `OFT_GIT_HASH`, and `OFT_GIT_DIRTY` (`true`, `false`,
+!! or `unknown`) to an existing group or dataset; see \ref oft_base::oft_get_build_info
+!------------------------------------------------------------------------------
+SUBROUTINE hdf5_write_build_info(filename,objname,handle)
+CHARACTER(LEN=*), INTENT(in) :: filename !< Name of HDF5 file
+CHARACTER(LEN=*), INTENT(in) :: objname !< Name of object (eg. `/` for the root group)
+TYPE(hdf5_file), OPTIONAL, INTENT(in) :: handle !< Open file handle (optional)
+CHARACTER(LEN=80) :: version,git_hash,dirty_str
+INTEGER(i4) :: git_dirty
+DEBUG_STACK_PUSH
+CALL oft_get_build_info(version,git_hash,git_dirty)
+SELECT CASE(git_dirty)
+  CASE(0)
+    dirty_str='false'
+  CASE(1)
+    dirty_str='true'
+  CASE DEFAULT
+    dirty_str='unknown'
+END SELECT
+CALL hdf5_add_string_attribute(filename,objname,'OFT_VERSION',[version],handle=handle)
+CALL hdf5_add_string_attribute(filename,objname,'OFT_GIT_HASH',[git_hash],handle=handle)
+CALL hdf5_add_string_attribute(filename,objname,'OFT_GIT_DIRTY',[dirty_str],handle=handle)
+DEBUG_STACK_POP
+END SUBROUTINE hdf5_write_build_info
+!------------------------------------------------------------------------------
 !> String implementation of \ref oft_io::hdf5_write
 !------------------------------------------------------------------------------
 SUBROUTINE hdf5_write_string(string,filename,path,handle)
