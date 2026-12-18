@@ -34,7 +34,7 @@ USE oft_base
 USE oft_io, ONLY: hdf5_read, hdf5_write, oft_file_exist, &
   hdf5_field_exist, oft_bin_file, xdmf_plot_file, hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_quadrature
-USE oft_mesh_type, ONLY: oft_mesh, cell_is_curved
+USE oft_mesh_type, ONLY: oft_mesh, cell_is_curved, oft_asm_plan, mesh_asm_plan
 USE multigrid, ONLY: multigrid_mesh, multigrid_level, multigrid_base_pushcc
 !---
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, map_list, vector_extrapolate, &
@@ -1718,7 +1718,6 @@ type(oft_1d_int), allocatable, dimension(:) :: iloc
 integer(i4) :: ii,i,ip,j,m,n,jr,jc,jp,nrows,jtmp(1),vi,vj,vl,vm,vk,vlc
 integer(i4), allocatable, target :: j_lag(:),j_hgrad(:),j_hcurl(:)
 integer(i4), parameter :: lev_cevita(3,6)=RESHAPE([1,2,3, 1,3,2, 2,3,1, 2,1,3, 3,1,2, 3,2,1],[3,6])
-integer(KIND=omp_lock_kind), allocatable, dimension(:) :: tlocks
 real(r8) :: f,diff,chi_temp(4),bmag,det,uvec(3),umat(3,3),nu_tmp(2),ten1(3,3)
 real(r8), allocatable, target :: lag_rop(:),lag_gop(:,:),hgrad_rop(:,:)
 real(r8), allocatable, target :: hcurl_rop(:,:),hcurl_cop(:,:)
@@ -1732,6 +1731,8 @@ logical :: curved
 class(oft_matrix), pointer :: Jac
 type(oft_quad_type), pointer :: quad
 type(xmhd_loc_values) :: u0
+INTEGER(i4) :: ic,ib
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 IF(oft_debug_print(2))write(*,'(4X,A,I4)')'Building xMHD Jacobian: ',xmhd_level
 !---
@@ -1742,15 +1743,11 @@ tgam_fac=temp_gamma - 1.d0
 ! Reset matrices
 !------------------------------------------------------------------------------
 CALL Jac%zero
-!--Setup thread locks
-ALLOCATE(tlocks(xmhd_rep%nfields))
-DO i=1,xmhd_rep%nfields
-  call omp_init_lock(tlocks(i))
-END DO
 !------------------------------------------------------------------------------
 ! Construct matrix
 !------------------------------------------------------------------------------
-!$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,lag_gop,hgrad_rop,hcurl_rop, &
+plan=>mesh_asm_plan(mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+!$omp parallel private(ic,ib,det,j_lag,j_hgrad,j_hcurl,lag_rop,lag_gop,hgrad_rop,hcurl_rop, &
 !$omp hcurl_cop,curved,goptmp,vol,j,m,jr,jc,bhat,he,v0_mag,dvT,eta_curr,u,uvec,umat, &
 !$omp mtmp,mtmp_solid,chi_temp,bmag,c1,c2,c3,c4,divv,nu_tmp,ten1,cgop,fulltmp,lag_gopt,pt,diff_tmp, &
 !$omp hgrad_ropt,hcurl_ropt,hcurl_copt,uten,i,ii,iloc,u0,c_gyro,krok_delta,vi,vj,vl,vm,vk,vlc)
@@ -1785,10 +1782,11 @@ END IF
 !------------------------------------------------------------------------------
 ! Integration loop
 !------------------------------------------------------------------------------
-!$omp do schedule(static)
-DO ip=1,mesh%nparts
-do ii=1,mesh%tloc_c(ip)%n
-  i=mesh%tloc_c(ip)%v(ii)
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+do ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   curved=cell_is_curved(mesh,i) ! Straight cell test
   he = xmhd_elem_size(i) ! Cell node spacing
   !---Get local to global DOF mapping
@@ -2640,11 +2638,13 @@ do ii=1,mesh%tloc_c(ip)%n
 ! Add local contribution to full matrix
 !------------------------------------------------------------------------------
   IF(reg_solid(mesh%reg(i)))THEN
-    CALL xmhd_rep%mat_add_local(Jac,mtmp_solid,iloc,tlocks)
+    CALL xmhd_rep%mat_add_local(Jac,mtmp_solid,iloc)
   ELSE
-    CALL xmhd_rep%mat_add_local(Jac,mtmp,iloc,tlocks)
+    CALL xmhd_rep%mat_add_local(Jac,mtmp,iloc)
   END IF
 end do
+END DO
+!$omp end do
 END DO
 !---Delete temporary matrices
 deallocate(j_lag,j_hgrad,j_hcurl)
@@ -2656,11 +2656,6 @@ NULLIFY(xmhd_lag_rop,xmhd_lag_gop,xmhd_hgrad_rop,xmhd_hcurl_rop,xmhd_hcurl_cop)
 CALL xmhd_rep%mat_destroy_local(mtmp)
 deallocate(mtmp,mtmp_solid,iloc)
 !$omp end parallel
-!--Destroy thread locks
-DO i=1,xmhd_rep%nfields
-  CALL omp_destroy_lock(tlocks(i))
-END DO
-DEALLOCATE(tlocks)
 !------------------------------------------------------------------------------
 ! Set BC diagnoals
 !------------------------------------------------------------------------------
@@ -3268,6 +3263,9 @@ logical :: curved,back_step
 type(oft_quad_type), pointer :: quad
 TYPE(xmhd_interp) :: full_interp
 type(xmhd_loc_values) :: u0
+INTEGER(i4) :: ic,ib
+TYPE(oft_asm_plan), POINTER :: plan
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: diag_blk
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))write(*,'(2X,A)')'Apply xMHD non-linear function'
 quad=>oft_hcurl%quad
@@ -3320,11 +3318,13 @@ IF(xmhd_taxis==2)ptind(2)=3
 !------------------------------------------------------------------------------
 ! Apply metric function
 !------------------------------------------------------------------------------
-!$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,lag_gop,hgrad_rop,hcurl_rop, &
+plan=>mesh_asm_plan(mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+ALLOCATE(diag_blk(SIZE(diag_vals),plan%nblocks)) ! Diagnostic integrals by plan block
+!$omp parallel private(ic,ib,det,j_lag,j_hgrad,j_hcurl,lag_rop,lag_gop,hgrad_rop,hcurl_rop, &
 !$omp hcurl_cop,curved,goptmp,vol,j,m,jr,bhat,jp0q,vad,vad_mag,he,c1,cgop,divv,diff_tmp, &
 !$omp np0q,eta_curr,u,bc_loc,bg_loc,lag_loc,pt_r,vpin_loc,jpin_loc,chi_temp,te_loc, &
 !$omp j2_loc,n2_loc,bmag,uvec,umat,pt,nu_tmp,ten1,ten2,ten3,i,ii,floor_tmp,u0,fulltmp) &
-!$omp reduction(+:neg_vols) reduction(+:diag_vals)
+!$omp reduction(+:neg_vols) private(diag_vals)
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
 allocate(lag_rop(oft_lagrange%nce),lag_gop(3,oft_lagrange%nce))
 allocate(hgrad_rop(3,oft_hgrad%nce))
@@ -3342,10 +3342,12 @@ xmhd_hgrad_rop=>hgrad_rop
 xmhd_hcurl_rop=>hcurl_rop
 xmhd_hcurl_cop=>hcurl_cop
 !---Loop over cells
-!$omp do schedule(static)
-DO ip=1,mesh%nparts
-do ii=1,mesh%tloc_c(ip)%n
-  i=mesh%tloc_c(ip)%v(ii)
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+diag_vals=0.d0
+do ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   curved=cell_is_curved(mesh,i) ! Straight cell test
   he = xmhd_elem_size(i) ! Cell node spacing
   call oft_lagrange%ncdofs(i,j_lag)
@@ -3778,7 +3780,6 @@ do ii=1,mesh%tloc_c(ip)%n
 !------------------------------------------------------------------------------
 ! Add local contributions
 !------------------------------------------------------------------------------
-  !$omp critical(xmhderr_red)
   !---B rows
   IF(xmhd_adv_b)THEN
     do jr=1,oft_hcurl%nce
@@ -3801,9 +3802,11 @@ do ii=1,mesh%tloc_c(ip)%n
       IF(n2_ind>0)n2out(j_lag(jr)) = n2out(j_lag(jr)) + n2_loc(jr)/n2_scale
     END DO
   END IF
-  !$omp end critical(xmhderr_red)
 end do
-end do
+diag_blk(:,ib)=diag_vals
+END DO
+!$omp end do
+END DO
 !---Delete temporary matrices
 deallocate(j_lag,j_hgrad,j_hcurl)
 deallocate(lag_rop,lag_gop,hgrad_rop)
@@ -3815,6 +3818,12 @@ IF(j2_ind>0)DEALLOCATE(j2_loc)
 IF(back_step)deallocate(vpin_loc,jpin_loc)
 NULLIFY(xmhd_lag_rop,xmhd_lag_gop,xmhd_hgrad_rop,xmhd_hcurl_rop,xmhd_hcurl_cop)
 !$omp end parallel
+!---Sum diagnostic integrals in block order
+diag_vals=0.d0
+DO ib=1,plan%nblocks
+  diag_vals=diag_vals+diag_blk(:,ib)
+END DO
+DEALLOCATE(diag_blk)
 !------------------------------------------------------------------------------
 ! Boundary conditions
 !------------------------------------------------------------------------------
@@ -3901,6 +3910,9 @@ logical :: curved,neq_present
 type(oft_quad_type), pointer :: quad
 TYPE(xmhd_interp) :: full_interp
 type(xmhd_loc_values) :: u0
+INTEGER(i4) :: ic,ib
+TYPE(oft_asm_plan), POINTER :: plan
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: diag_blk
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))write(*,'(2X,A)')'Apply xMHD mass matrix'
 quad=>oft_hcurl%quad
@@ -3937,9 +3949,11 @@ IF(xmhd_taxis==2)ptind(2)=3
 !------------------------------------------------------------------------------
 ! Apply metric function
 !------------------------------------------------------------------------------
-!$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,hgrad_rop,hcurl_rop, &
+plan=>mesh_asm_plan(mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+ALLOCATE(diag_blk(SIZE(diag_vals),plan%nblocks)) ! Diagnostic integrals by plan block
+!$omp parallel private(ic,ib,det,j_lag,j_hgrad,j_hcurl,lag_rop,hgrad_rop,hcurl_rop, &
 !$omp hcurl_cop,u0,curved,goptmp,vol,j,m,jr,neq,pt,pt_r,cgop,bc_loc,bg_loc,te_loc, &
-!$omp lag_loc,i,ii,fulltmp) reduction(+:diag_vals)
+!$omp lag_loc,i,ii,fulltmp) private(diag_vals)
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
 allocate(lag_rop(oft_lagrange%nce),hgrad_rop(3,oft_hgrad%nce),hcurl_rop(3,oft_hcurl%nce))
 allocate(hcurl_cop(3,oft_hcurl%nce))
@@ -3954,10 +3968,12 @@ xmhd_hgrad_rop=>hgrad_rop
 xmhd_hcurl_rop=>hcurl_rop
 xmhd_hcurl_cop=>hcurl_cop
 !---Loop over cells
-!$omp do schedule(static)
-DO ip=1,mesh%nparts
-do ii=1,mesh%tloc_c(ip)%n
-  i=mesh%tloc_c(ip)%v(ii)
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+diag_vals=0.d0
+do ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   curved=cell_is_curved(mesh,i) ! Straight cell test
   !---Get local to global DOF mapping
   call oft_lagrange%ncdofs(i,j_lag)
@@ -4038,7 +4054,6 @@ do ii=1,mesh%tloc_c(ip)%n
 ! End quadrature loop
 !------------------------------------------------------------------------------
   end do
-  !$omp critical(xmhderr_red)
 !------------------------------------------------------------------------------
 ! Add local contributions
 !------------------------------------------------------------------------------
@@ -4056,9 +4071,11 @@ do ii=1,mesh%tloc_c(ip)%n
     IF(xmhd_adv_temp)tout(j_lag(jr)) = tout(j_lag(jr)) + lag_loc(jr,5)/temp_scale
     IF(xmhd_two_temp)teout(j_lag(jr)) = teout(j_lag(jr)) + te_loc(jr)/temp_scale
   end do
-  !$omp end critical(xmhderr_red)
 end do
-end do
+diag_blk(:,ib)=diag_vals
+END DO
+!$omp end do
+END DO
 !---Delete temporary matrices
 deallocate(j_lag,j_hgrad,j_hcurl)
 deallocate(lag_rop,hgrad_rop,hcurl_rop,hcurl_cop)
@@ -4067,6 +4084,12 @@ IF(xmhd_two_temp)deallocate(te_loc)
 DEALLOCATE(xmhd_lag_gop)
 NULLIFY(xmhd_lag_rop,xmhd_hgrad_rop,xmhd_hcurl_rop,xmhd_hcurl_cop)
 !$omp end parallel
+!---Sum diagnostic integrals in block order
+diag_vals=0.d0
+DO ib=1,plan%nblocks
+  diag_vals=diag_vals+diag_blk(:,ib)
+END DO
+DEALLOCATE(diag_blk)
 !------------------------------------------------------------------------------
 ! Boundary conditions
 !------------------------------------------------------------------------------
@@ -4142,6 +4165,9 @@ logical :: curved,neq_present
 type(oft_quad_type), pointer :: quad
 TYPE(xmhd_interp) :: full_interp
 type(xmhd_loc_values) :: u0
+INTEGER(i4) :: ic,ib
+TYPE(oft_asm_plan), POINTER :: plan
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: diag_blk
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))write(*,'(2X,A)')'Apply xMHD mass matrix'
 quad=>oft_hcurl%quad
@@ -4165,9 +4191,11 @@ IF(xmhd_taxis==2)ptind(2)=3
 !------------------------------------------------------------------------------
 ! Apply metric function
 !------------------------------------------------------------------------------
-!$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,hgrad_rop,hcurl_rop, &
+plan=>mesh_asm_plan(mesh) ! Conflict-free cell ordering (see oft_asm_plan)
+ALLOCATE(diag_blk(SIZE(diag_vals),plan%nblocks)) ! Diagnostic integrals by plan block
+!$omp parallel private(ic,ib,det,j_lag,j_hgrad,j_hcurl,lag_rop,hgrad_rop,hcurl_rop, &
 !$omp hcurl_cop,curved,goptmp,vol,j,m,jr,neq,pt,pt_r,cgop,u0,i,ii,fulltmp,mloc) &
-!$omp reduction(+:diag_vals)
+!$omp private(diag_vals)
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
 allocate(lag_rop(oft_lagrange%nce),hgrad_rop(3,oft_hgrad%nce),hcurl_rop(3,oft_hcurl%nce))
 allocate(hcurl_cop(3,oft_hcurl%nce))
@@ -4179,10 +4207,12 @@ xmhd_hgrad_rop=>hgrad_rop
 xmhd_hcurl_rop=>hcurl_rop
 xmhd_hcurl_cop=>hcurl_cop
 !---Loop over cells
-!$omp do schedule(static)
-DO ip=1,mesh%nparts
-do ii=1,mesh%tloc_c(ip)%n
-  i=mesh%tloc_c(ip)%v(ii)
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+diag_vals=0.d0
+do ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   curved=cell_is_curved(mesh,i) ! Straight cell test
   !---Get local to global DOF mapping
   call oft_lagrange%ncdofs(i,j_lag)
@@ -4232,13 +4262,22 @@ do ii=1,mesh%tloc_c(ip)%n
     diag_vals(7) = diag_vals(7) + u0%Te*det
   END DO
 end do
-end do
+diag_blk(:,ib)=diag_vals
+END DO
+!$omp end do
+END DO
 !---Delete temporary matrices
 deallocate(j_lag,j_hgrad,j_hcurl)
 deallocate(lag_rop,hgrad_rop,hcurl_rop,hcurl_cop)
 DEALLOCATE(xmhd_lag_gop)
 NULLIFY(xmhd_lag_rop,xmhd_hgrad_rop,xmhd_hcurl_rop,xmhd_hcurl_cop)
 !$omp end parallel
+!---Sum diagnostic integrals in block order
+diag_vals=0.d0
+DO ib=1,plan%nblocks
+  diag_vals=diag_vals+diag_blk(:,ib)
+END DO
+DEALLOCATE(diag_blk)
 !---Pack diagnostics
 diag_vals(2)=diag_vals(2)
 diag_vals(3:4)=diag_vals(3:4)/(2*pi)

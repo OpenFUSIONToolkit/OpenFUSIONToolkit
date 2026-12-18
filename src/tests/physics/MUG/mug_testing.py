@@ -267,6 +267,44 @@ def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fal
     return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), nprocs, timeout)
 
 
+
+def sound_thread_check(representation):
+    '''Run the serial nonlinear sound wave (quadratic elements) with 1 and 4 OpenMP threads and return whether the
+    final solution and the errors are bitwise identical
+
+    OpenBLAS is limited to one thread for both runs: the LU preconditioner calls BLAS, and threaded BLAS builds (eg.
+    the Ubuntu OpenBLAS package) may change their results with the number of threads.
+    '''
+    env_save = {key: os.environ.get(key) for key in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS')}
+    results = []
+    try:
+        os.environ['OPENBLAS_NUM_THREADS'] = '1'
+        for nthreads in (1, 4):
+            os.environ['OMP_NUM_THREADS'] = str(nthreads)
+            if not sound_setup(representation, 1, 1, 2, 2):
+                return False
+            with h5py.File('xMHD_00100.rst', 'r') as fid:
+                fields = {key: fid[key][()] for key in fid if key.startswith('U_')}
+            with open('sound.results', 'r') as fid:
+                errors = fid.read()
+            results.append((fields, errors))
+    finally:
+        for key, value in env_save.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    (fields1, errors1), (fields4, errors4) = results
+    if errors1 != errors4:
+        print("FAILED: Errors differ between 1 and 4 threads")
+        return False
+    for key, value in fields1.items():
+        if value.tobytes() != fields4[key].tobytes():
+            print("FAILED: Field {0} differs between 1 and 4 threads".format(key))
+            return False
+    return True
+
+
 def validate_sound(nerr_exp,terr_exp,verr_exp,steps_exp=11,linear=False,two_temp=False):
     '''Density, temperature and velocity errors of a sound wave run, and its plot output; the errors are regression
     values from a reference run and each may exceed its stored value by up to 1%'''

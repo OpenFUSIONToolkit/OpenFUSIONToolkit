@@ -21,6 +21,11 @@ USE oft_io, ONLY: oft_bin_file
 USE fem_utils, ONLY: fem_interp, bfem_interp
 IMPLICIT NONE
 #include "local.h"
+!> Cells per block in threaded integrals
+!!
+!! Integrals are summed over blocks of `diag_blk_cells` consecutive cells and the block
+!! sums are then added in block order, so results do not depend on the number of threads.
+INTEGER(i4), PARAMETER :: diag_blk_cells = 64
 !---------------------------------------------------------------------------------
 !> Synthetic field diagnostic
 !!
@@ -443,6 +448,8 @@ LOGICAL :: curved
 INTEGER(i4) :: i,m,raxis,ptind(2)
 REAL(r8) :: goptmp(3,4),vol,det,pt(3),bcc(3),rop(3)
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---
 ptind=(/1,2/)
@@ -453,8 +460,13 @@ IF(raxis==2)ptind(2)=3
 !---Set quadrature order
 CALL mesh%quad_rule(quad_order,quad)
 tflux=0.d0
-!$omp parallel do default(firstprivate) shared(mesh,field,quad,raxis,ptind) private(curved) reduction(+:tflux)
-DO i=1,mesh%nc
+!---Sum over blocks of diag_blk_cells cells, then over blocks in order (independent of thread count)
+nblk=(mesh%nc+diag_blk_cells-1)/diag_blk_cells
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do default(firstprivate) shared(blk_sums,mesh,field,quad,raxis,ptind) private(i,tflux,curved) schedule(dynamic,1)
+DO ib=1,nblk
+tflux=0.d0
+DO i=(ib-1)*diag_blk_cells+1,MIN(ib*diag_blk_cells,mesh%nc)
   curved=cell_is_curved(mesh,i)
   DO m=1,quad%np
     IF(curved.OR.(m==1))CALL mesh%jacobian(i,quad%pts(:,m),goptmp,vol)
@@ -464,6 +476,13 @@ DO i=1,mesh%nc
     tflux = tflux + bcc(raxis)/SUM(pt(ptind)**2)*vol*quad%wts(m)
   END DO
 END DO
+blk_sums(ib)=tflux
+END DO
+tflux=0.d0
+DO ib=1,nblk
+  tflux=tflux+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 !---Global reduction and cleanup
 tflux=oft_mpi_sum(tflux)/(2*pi)
 CALL quad%delete
@@ -481,12 +500,19 @@ LOGICAL :: curved
 INTEGER(i4) :: i,m
 REAL(r8) :: goptmp(3,4),vol,bcc(1)
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(mesh,field,quad) private(curved) reduction(+:energy)
-DO i=1,mesh%nc
+!---Sum over blocks of diag_blk_cells cells, then over blocks in order (independent of thread count)
+nblk=(mesh%nc+diag_blk_cells-1)/diag_blk_cells
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do default(firstprivate) shared(blk_sums,mesh,field,quad) private(i,energy,curved) schedule(dynamic,1)
+DO ib=1,nblk
+energy=0.d0
+DO i=(ib-1)*diag_blk_cells+1,MIN(ib*diag_blk_cells,mesh%nc)
   curved=cell_is_curved(mesh,i)
   DO m=1,quad%np
     IF(curved.OR.(m==1))CALL mesh%jacobian(i,quad%pts(:,m),goptmp,vol)
@@ -494,6 +520,13 @@ DO i=1,mesh%nc
     energy=energy+bcc(1)*vol*quad%wts(m)
   END DO
 END DO
+blk_sums(ib)=energy
+END DO
+energy=0.d0
+DO ib=1,nblk
+  energy=energy+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 !---Global reduction and cleanup
 energy=oft_mpi_sum(energy)
 CALL quad%delete
@@ -511,12 +544,19 @@ REAL(r8) :: goptmp(3,4),vol,bcc(1)
 INTEGER(i4) :: i,m
 LOGICAL :: curved
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(mesh,field,quad) private(curved) reduction(+:energy)
-DO i=1,mesh%nc
+!---Sum over blocks of diag_blk_cells cells, then over blocks in order (independent of thread count)
+nblk=(mesh%nc+diag_blk_cells-1)/diag_blk_cells
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do default(firstprivate) shared(blk_sums,mesh,field,quad) private(i,energy,curved) schedule(dynamic,1)
+DO ib=1,nblk
+energy=0.d0
+DO i=(ib-1)*diag_blk_cells+1,MIN(ib*diag_blk_cells,mesh%nc)
   curved=cell_is_curved(mesh,i)
   DO m=1,quad%np
     IF(curved.OR.(m==1))CALL mesh%jacobian(i,quad%pts(:,m),goptmp,vol)
@@ -524,6 +564,13 @@ DO i=1,mesh%nc
     energy = energy + (bcc(1)**2)*vol*quad%wts(m)
   END DO
 END DO
+blk_sums(ib)=energy
+END DO
+energy=0.d0
+DO ib=1,nblk
+  energy=energy+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 !---Global reduction and cleanup
 energy=oft_mpi_sum(energy)
 CALL quad%delete
@@ -540,19 +587,33 @@ REAL(r8) :: energy !< \f$ \int u^2 dS \f$
 INTEGER(i4) :: i,m,cell
 REAL(r8) :: area,etmp(1),sgop(3,3)
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(mesh,field,quad) reduction(+:energy)
-do i=1,mesh%nc
+!---Sum over blocks of diag_blk_cells cells, then over blocks in order (independent of thread count)
+nblk=(mesh%nc+diag_blk_cells-1)/diag_blk_cells
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do default(firstprivate) shared(blk_sums,mesh,field,quad) private(i,energy) schedule(dynamic,1)
+DO ib=1,nblk
+energy=0.d0
+DO i=(ib-1)*diag_blk_cells+1,MIN(ib*diag_blk_cells,mesh%nc)
   !---Loop over quadrature points
   do m=1,quad%np
     call mesh%jacobian(i,quad%pts(:,m),sgop,area)
     call field%interp(i,quad%pts(:,m),sgop,etmp)
     energy = energy + (etmp(1)**2)*area*quad%wts(m)
   end do
-end do
+END DO
+blk_sums(ib)=energy
+END DO
+energy=0.d0
+DO ib=1,nblk
+  energy=energy+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 !---Global reduction and cleanup
 energy=oft_mpi_sum(energy)
 CALL quad%delete
@@ -570,12 +631,19 @@ REAL(r8) :: goptmp(3,4),vol,bcc(3)
 INTEGER(i4) :: i,m
 LOGICAL :: curved
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(mesh,field,quad) private(curved) reduction(+:energy)
-DO i=1,mesh%nc
+!---Sum over blocks of diag_blk_cells cells, then over blocks in order (independent of thread count)
+nblk=(mesh%nc+diag_blk_cells-1)/diag_blk_cells
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do default(firstprivate) shared(blk_sums,mesh,field,quad) private(i,energy,curved) schedule(dynamic,1)
+DO ib=1,nblk
+energy=0.d0
+DO i=(ib-1)*diag_blk_cells+1,MIN(ib*diag_blk_cells,mesh%nc)
   curved=cell_is_curved(mesh,i)
   DO m=1,quad%np
     IF(curved.OR.(m==1))CALL mesh%jacobian(i,quad%pts(:,m),goptmp,vol)
@@ -583,6 +651,13 @@ DO i=1,mesh%nc
     energy = energy + SUM(bcc**2)*vol*quad%wts(m)
   END DO
 END DO
+blk_sums(ib)=energy
+END DO
+energy=0.d0
+DO ib=1,nblk
+  energy=energy+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 !---Global reduction and cleanup
 energy=oft_mpi_sum(energy)
 CALL quad%delete
@@ -601,12 +676,19 @@ REAL(r8) :: goptmp(3,4),vol,bcc(3),wcc(1)
 INTEGER(i4) :: i,m
 LOGICAL :: curved
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do  default(firstprivate) shared(mesh,field,weight,quad) private(curved) reduction(+:energy)
-DO i=1,mesh%nc
+!---Sum over blocks of diag_blk_cells cells, then over blocks in order (independent of thread count)
+nblk=(mesh%nc+diag_blk_cells-1)/diag_blk_cells
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do  default(firstprivate) shared(blk_sums,mesh,field,weight,quad) private(i,energy,curved) schedule(dynamic,1)
+DO ib=1,nblk
+energy=0.d0
+DO i=(ib-1)*diag_blk_cells+1,MIN(ib*diag_blk_cells,mesh%nc)
   curved=cell_is_curved(mesh,i)
   DO m=1,quad%np
     IF(curved.OR.(m==1))CALL mesh%jacobian(i,quad%pts(:,m),goptmp,vol)
@@ -615,6 +697,13 @@ DO i=1,mesh%nc
     energy = energy + wcc(1)*SUM(bcc**2)*vol*quad%wts(m)
   END DO
 END DO
+blk_sums(ib)=energy
+END DO
+energy=0.d0
+DO ib=1,nblk
+  energy=energy+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 !---Global reduction and cleanup
 energy=oft_mpi_sum(energy)
 CALL quad%delete
@@ -631,12 +720,19 @@ REAL(r8) :: energy !< \f$ \int u dS \f$
 INTEGER(i4) :: i,m,j,face,cell,ptmap(3)
 REAL(r8) :: vol,area,flog(4),etmp(1),sgop(3,3),vgop(3,4)
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%bmesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(mesh,field,quad) reduction(+:energy)
-do i=1,mesh%bmesh%nc
+!---Sum over blocks of diag_blk_cells cells, then over blocks in order (independent of thread count)
+nblk=(mesh%bmesh%nc+diag_blk_cells-1)/diag_blk_cells
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do default(firstprivate) shared(blk_sums,mesh,field,quad) private(i,energy) schedule(dynamic,1)
+DO ib=1,nblk
+energy=0.d0
+DO i=(ib-1)*diag_blk_cells+1,MIN(ib*diag_blk_cells,mesh%bmesh%nc)
   CALL mesh%get_surf_map(i,cell,ptmap) ! Find parent cell and logical coordinate mapping
   !---Loop over quadrature points
   do m=1,quad%np
@@ -647,7 +743,14 @@ do i=1,mesh%bmesh%nc
     call field%interp(cell,flog,vgop,etmp)
     energy = energy + etmp(1)*area*quad%wts(m)
   end do
-end do
+END DO
+blk_sums(ib)=energy
+END DO
+energy=0.d0
+DO ib=1,nblk
+  energy=energy+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 !---Global reduction and cleanup
 energy=oft_mpi_sum(energy)
 CALL quad%delete
@@ -665,12 +768,19 @@ REAL(r8) :: energy !< \f$ \int u dS \f$
 INTEGER(i4) :: i,m,cell
 REAL(r8) :: area,etmp(1),sgop(3,3)
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(mesh,field,quad,reg_mask) reduction(+:energy)
-do i=1,mesh%nc
+!---Sum over blocks of diag_blk_cells cells, then over blocks in order (independent of thread count)
+nblk=(mesh%nc+diag_blk_cells-1)/diag_blk_cells
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do default(firstprivate) shared(blk_sums,mesh,field,quad,reg_mask) private(i,energy) schedule(dynamic,1)
+DO ib=1,nblk
+energy=0.d0
+DO i=(ib-1)*diag_blk_cells+1,MIN(ib*diag_blk_cells,mesh%nc)
   IF(PRESENT(reg_mask))THEN
     IF(mesh%reg(i)/=reg_mask)CYCLE
   END IF
@@ -680,7 +790,14 @@ do i=1,mesh%nc
     call field%interp(i,quad%pts(:,m),sgop,etmp)
     energy = energy + etmp(1)*area*quad%wts(m)
   end do
-end do
+END DO
+blk_sums(ib)=energy
+END DO
+energy=0.d0
+DO ib=1,nblk
+  energy=energy+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 !---Global reduction and cleanup
 energy=oft_mpi_sum(energy)
 CALL quad%delete
@@ -697,12 +814,19 @@ REAL(r8) :: energy !< \f$ \int \textbf{u} \cdot \textbf{dS} \f$
 INTEGER(i4) :: i,m,j,face,cell,ptmap(3)
 REAL(r8) :: vol,area,flog(4),norm(3),etmp(3),sgop(3,3),vgop(3,4)
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Setup
 CALL mesh%bmesh%quad_rule(quad_order,quad)
 energy=0.d0
-!$omp parallel do default(firstprivate) shared(mesh,field,quad) reduction(+:energy)
-do i=1,mesh%bmesh%nc
+!---Sum over blocks of diag_blk_cells cells, then over blocks in order (independent of thread count)
+nblk=(mesh%bmesh%nc+diag_blk_cells-1)/diag_blk_cells
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do default(firstprivate) shared(blk_sums,mesh,field,quad) private(i,energy) schedule(dynamic,1)
+DO ib=1,nblk
+energy=0.d0
+DO i=(ib-1)*diag_blk_cells+1,MIN(ib*diag_blk_cells,mesh%bmesh%nc)
   CALL mesh%get_surf_map(i,cell,ptmap) ! Find parent cell and logical coordinate mapping
   !---Loop over quadrature points
   do m=1,quad%np
@@ -714,7 +838,14 @@ do i=1,mesh%bmesh%nc
     call field%interp(cell,flog,vgop,etmp)
     energy = energy + DOT_PRODUCT(etmp,norm)*area*quad%wts(m)
   end do
-end do
+END DO
+blk_sums(ib)=energy
+END DO
+energy=0.d0
+DO ib=1,nblk
+  energy=energy+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 !---Global reduction and cleanup
 energy=oft_mpi_sum(energy)
 CALL quad%delete
