@@ -46,8 +46,8 @@ def run_in_subprocess(kind,timeout=60):
     return output
 
 
-def build_sph_solver(fe_order,F0=0.0,mesh_resolution=0.05,axis_regularity=True):
-    # axis_regularity: True/False set explicitly, None leaves the default (off)
+def build_sph_solver(fe_order,F0=0.0,mesh_resolution=0.05,axis_regularity=True,mode=None,nl_tol=1.E-12):
+    # axis_regularity: True/False set explicitly, None leaves the default (off); mode: parallel current formulation (None -> default)
     '''Fixed-boundary force-free spheromak in the unit cylinder (mesh touches R=0), set up as in the spheromak tests'''
     gs_mesh = gs_Domain()
     gs_mesh.define_region('plasma',mesh_resolution,'plasma')
@@ -58,10 +58,12 @@ def build_sph_solver(fe_order,F0=0.0,mesh_resolution=0.05,axis_regularity=True):
     mygs.settings.free_boundary = False
     if axis_regularity is not None:   # None -> leave the default
         mygs.settings.axis_regularity = axis_regularity
+    if mode is not None:
+        mygs.settings.mode = mode
     mygs.setup_model(mesh_pts, mesh_lc, order=fe_order, F0=F0)
     mygs.p_scale = 0.0
     mygs.set_profiles(ffp_prof={'type': 'linterp','x': [0.0,1.0],'y': [1.0,0.0]},pp_prof={'type': 'flat'})
-    mygs.settings.nl_tol = 1.E-12
+    mygs.settings.nl_tol = nl_tol
     mygs.settings.maxits = 100
     mygs.urf = 0.0
     mygs.update_settings()
@@ -128,6 +130,37 @@ def test_axis_spheromak_field(order):
         assert np.max(np.abs(bz0-bz1)/bz_an) <= {3: 2.E-3, 4: 2.E-4}[order]
 
 
+def run_sph_axis_bphi(mode,mp_q):
+    mygs, _, _ = build_sph_solver(3,mode=mode,nl_tol=1.E-8)
+    mygs.solve()
+    b_eval = mygs.get_field_eval('B')
+    zs = (0.1,0.3,0.5,0.8,0.95)
+    b_axis = np.array([b_eval.eval([0.0,z]) for z in zs])
+    b_near = np.array([b_eval.eval([1.E-6,z]) for z in zs])
+    mp_q.put([b_axis,b_near])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("mode", (0,1))
+def test_axis_bphi_zero_F0(mode):
+    '''Toroidal field of a spheromak (F0=0) whose plasma touches R=0, for both profile formulations (mode 0: F'
+    defined, mode 1: F*F' defined): the field evaluator at R=0 (B_phi = F/(R+eps), as in the on-axis Hessian limit of
+    B_R and B_Z) must give finite components with B_phi = 0 (F vanishes on the axis, so there is no 0/0), and B_phi just
+    off the axis must stay small compared to the poloidal field.
+    '''
+    results = mp_run(run_sph_axis_bphi,(mode,))
+    assert results is not None
+    b_axis, b_near = results
+    print("mode {0}: B(R=0) = {1}".format(mode,b_axis))
+    assert np.isfinite(b_axis).all() and np.isfinite(b_near).all()
+    bmax = np.max(np.abs(b_axis))
+    assert bmax > 1.0
+    assert np.max(np.abs(b_axis[:,1])) <= 1.E-12*bmax
+    assert np.max(np.abs(b_axis[:,0])) <= 1.E-12*bmax
+    assert np.max(np.abs(b_near[:,1])) <= 1.E-4*bmax
+
+
 def run_axis_constraint(axis_regularity,mp_q):
     mygs, mesh_pts, mesh_lc = build_sph_solver(2,axis_regularity=axis_regularity)
     mygs.solve()
@@ -140,7 +173,7 @@ def run_axis_constraint(axis_regularity,mp_q):
             edge_count[tuple(sorted((cell[i],cell[(i+1)%3])))] += 1
     node_tree = cKDTree(mygs.r[:,:2])
     nedge = 0
-    mid_err = 0.0
+    mid_errs = []
     for (ia,ib), count in edge_count.items():
         # Edges with one endpoint on the axis, excluding domain boundary edges whose midpoint is a boundary DoF
         if count != 1 and ((mesh_pts[ia,0] == 0.0) != (mesh_pts[ib,0] == 0.0)):
@@ -148,7 +181,10 @@ def run_axis_constraint(axis_regularity,mp_q):
             dist, imid = node_tree.query(0.5*(mesh_pts[iax]+mesh_pts[ioff]))
             assert dist < 1.E-12
             nedge += 1
-            mid_err = max(mid_err,abs(psi[imid]-psi[ioff]/4.0)/abs(psi[ioff]))
+            mid_errs.append(abs(psi[imid]-psi[ioff]/4.0)/abs(psi[ioff]))
+    # np.max propagates NaN (builtin max would silently drop it)
+    assert np.isfinite(mid_errs).all()
+    mid_err = np.max(mid_errs)
     # Quadratic approach to the axis: psi ~ R^2, so psi(R)/R scales with R
     psi_eval = mygs.get_field_eval('PSI')
     ratio = []
@@ -237,6 +273,22 @@ def run_coil_axis_field(fe_order,mp_q):
     for R in (0.0,1.E-6):
         b_pts = np.array([b_eval.eval([R,z]) for z in zs])
         out[R] = (np.max(np.abs(b_pts[:,2]-bz_an)/bz_an), np.max(np.abs(b_pts[:,0]))/np.max(bz_an))
+    # Corners where the exterior boundary meets R=0 ((0,0) and (0,1)): the exterior boundary edges leaving the
+    # axis (Z=0 and Z=1) must also have zero slope in R, as for the interior edges, so that the Hessian limit of
+    # B at R=0 is valid in the corner cells. Slopes are normalized by B_Z*h (psi ~ B_Z R^2/2 -> psi_R ~ B_Z R).
+    h_air = 0.1
+    psi_eval = vac_Eq.get_field_eval('psi')
+    grad_eval = mygs.get_field_eval('grad',values=vac_Eq.get_psi(False))
+    corner = []
+    for z0 in (0.0,1.0):
+        b_axis = b_eval.eval([0.0,z0])
+        b_near = b_eval.eval([1.E-6,z0])
+        scale = abs(b_axis[2])*h_air
+        slope = (psi_eval.eval([1.E-6,z0])[0]-psi_eval.eval([0.0,z0])[0])/1.E-6
+        grad_r = grad_eval.eval([1.E-6,z0])[0]
+        corner.append([abs(slope)/scale,abs(grad_r)/scale,abs(b_axis[2]-b_near[2])/abs(b_near[2]),abs(b_axis[0])/abs(b_axis[2]),
+                       np.isfinite(b_axis).all() and np.isfinite(b_near).all()])
+    out['corner'] = np.array(corner,dtype=float)
     mp_q.put(out)
     oftpy_dump_cov()
 
@@ -253,6 +305,8 @@ def test_axis_coil_field(order):
     err_axis = {2: 0.10, 3: 1.9E-3, 4: 1.0E-4}
     err_near = {2: 1.3E-2, 3: 1.65E-3, 4: 1.1E-5}
     br_near = {2: 3.1E-2, 3: 1.9E-4, 4: 7.3E-6}
+    # Recorded relative B_Z difference between R=0 and R=1e-6 at the corners (0,0) and (0,1)
+    corner_bz = {2: 0.25, 3: 1.5E-2, 4: 7.E-4}
     results = mp_run(run_coil_axis_field,(order,))
     assert results is not None
     for R, err_max in ((0.0,err_axis[order]),(1.E-6,err_near[order])):
@@ -260,6 +314,19 @@ def test_axis_coil_field(order):
         print("order {0}, R={1}: B_Z error {2:.4E}, |B_R|/B_Z {3:.4E}".format(order,R,err,br))
         assert err <= err_max
         assert br <= (1.E-12 if R == 0.0 else br_near[order])
+    # Corner checks on the exterior boundary edges leaving the axis, rows are (Z=0, Z=1) and columns are the
+    # psi slope at R=1e-6, the evaluated grad psi_R at R=1e-6 (both normalized by B_Z*h), the relative B_Z
+    # difference between R=0 and R=1e-6, |B_R|/B_Z at R=0 and a finiteness flag
+    corner = results['corner']
+    print("order {0}: corner checks (rows Z=0,1):\n{1}".format(order,corner))
+    assert np.all(corner[:,4] == 1.0)
+    # Without the constraint on boundary edges (recorded before the fix: slope 5E-8-1E-2, grad 5E-6-1E-2 and a
+    # relative B_Z difference of 0.8-1.0 at R=1e-6 for every order) a linear term in R remains; with it only the
+    # true psi_RR*R = B_Z*1e-6 remains (5E-6 of the scale for the slope, 1E-5 for the gradient)
+    assert np.max(corner[:,0]) <= 2.E-5
+    assert np.max(corner[:,1]) <= 3.E-5
+    assert np.max(corner[:,2]) <= corner_bz[order]
+    assert np.max(corner[:,3]) <= 1.E-12
 
 
 def run_warning_case(kind):

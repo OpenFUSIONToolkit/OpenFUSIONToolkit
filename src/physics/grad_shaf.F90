@@ -1127,8 +1127,11 @@ IF(nmax>0)THEN
         END IF
       END DO
       IF(slv==0)CYCLE
-      !---Boundary DoFs hold boundary conditions and cannot be slaves
-      IF(self%fe_rep%be(cols(slv)))CYCLE
+      !---Boundary DoFs are allowed to be slaves. At corners where the exterior boundary meets R=0 the
+      ! boundary edge leaving the axis must also have zero slope at the axis, otherwise psi keeps a linear
+      ! term in R there (invalid on-axis field limits). The masters of such a slave are boundary DoFs of the
+      ! same edge, so the condensed (volume) row is dropped by the boundary row zeroing, and the constraint
+      ! row replaces the Dirichlet/Green's function row of the slave (see gs_axis_constrain_mat).
       vals(1:nn)=vals(1:nn)/vals(slv)
       tmp_val(nnz+1:nnz+nn)=vals(1:nn)
       CALL push_row(cols(slv),nn,cols)
@@ -1516,6 +1519,7 @@ CALL v%release_local(vloc,OFT_ACCESS_READWRITE,sync=.FALSE.)
 DEALLOCATE(cdofs,loc)
 CALL psi_g2eval%delete()
 CALL psi_eval%delete()
+CALL quad%delete()
 end subroutine gs_axis_bterm
 !------------------------------------------------------------------------------
 !> Initialize Grad-Shafranov object by computing operators and allocating storage
@@ -5441,9 +5445,12 @@ type(oft_lag_brinterp), target :: psi_eval
 type(oft_lag_bginterp), target :: psi_geval
 type(oft_lag_bg2interp), target :: psi_g2eval
 real(8) :: v,psitmp(1),gpsitmp(3),f(3),goptmp(3,3),B(5),pttmp(3),pani(2),d2psi(6)
+real(8) :: ftor
+logical :: axis_warned
 integer(4) :: i,cell,io_unit
 type(gs_factory), pointer :: device
 device=>self%device
+axis_warned=.FALSE.
 !---
 psi_eval%u=>self%psi
 CALL psi_eval%setup(device%fe_rep)
@@ -5470,9 +5477,19 @@ DO i=1,npts
     B([1,3])=[-gpsitmp(2),gpsitmp(1)]/pts(1,i)
   END IF
   IF(self%mode==0)THEN
-    B(2)=(self%ffp_scale*self%I%f(psitmp(1))+self%I%f_offset)/pts(1,i)
+    ftor=self%ffp_scale*self%I%f(psitmp(1))+self%I%f_offset
   ELSE
-    B(2)=SIGN(1.d0,self%I%f_offset)*SQRT(self%ffp_scale*self%I%f(psitmp(1)) + self%I%f_offset**2)/pts(1,i)
+    ftor=SIGN(1.d0,self%I%f_offset)*SQRT(self%ffp_scale*self%I%f(psitmp(1)) + self%I%f_offset**2)
+  END IF
+  IF(pts(1,i)<gs_axis_tol)THEN
+    ! On the axis use the same regularized form as the field evaluator (gs_b_interp_apply)
+    IF((ABS(ftor)>1.d-8*MAX(ABS(self%I%f_offset),1.d0)).AND.(.NOT.axis_warned))THEN
+      axis_warned=.TRUE.
+      CALL oft_warn('gs_save_fields: B_phi is singular on the geometric axis (R=0), F /= 0 at sample point(s) with R=0')
+    END IF
+    B(2)=ftor/(pts(1,i)+gs_epsilon)
+  ELSE
+    B(2)=ftor/pts(1,i)
   END IF
   B=B*self%psiscale
   ! Handle anisotropic pressure
@@ -5493,6 +5510,7 @@ END DO
 CLOSE(io_unit)
 CALL psi_eval%delete
 CALL psi_geval%delete
+CALL psi_g2eval%delete
 end subroutine gs_save_fields
 !---------------------------------------------------------------------------------
 !> Needs docs
