@@ -2359,7 +2359,7 @@ real(r8), pointer, DIMENSION(:) :: vals_tmp
 type(oft_lag_bginterp), target :: psi_geval
 real(8) :: goptmp(3,3),pt(2),v,pmax,pmin,dpnorm,curr
 real(8) :: opoint(2),R0_in,f(3),Z0_in,Z0_tmp,estored
-REAL(8) :: nl_res,psimax,ffp_scale_in,ffp_scale_prev,itor,pnorm0,pnormp,itor_ffp,itor_press,dflux_ffp
+REAL(8) :: nl_res,psimax,ffp_scale_in,ffp_scale_prev,itor,pnorm0,pnormp,itor_ffp,itor_press,dflux_ffp,dflux_dffp
 REAL(8) :: R0_tmp,R0_hist(2),gpsi0(3),gpsi1(3),gpsi2(3),t0,t1
 REAL(8) :: param_mat(3,3),mat_save(2,2),param_vec(3),param_rhs(3)
 REAL(r8), POINTER :: saddle_save(:,:)
@@ -2390,7 +2390,7 @@ ELSE
     ALLOCATE(self%lu_solver%sec_rhs(equil%psi%n,2))
   END IF
 END IF
-!---Prevent NaNs with Dflux target and zero initial FFP scale
+!---Start from a nonzero FFP scale with a Dflux target (the FF' load, and so its response, scale with it)
 IF(equil%dflux_target>-1.d98.AND.ABS(equil%ffp_scale)<1.d-8)equil%ffp_scale=1.d0
 !---
 ALLOCATE(vals_tmp(equil%psi%n))
@@ -2447,7 +2447,7 @@ CALL equil%p%update(equil)
 IF(ASSOCIATED(equil%P_ani))CALL equil%P_ani%update(equil)
 CALL count_tmap_fails
 !---Get J_phi source term
-CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp)
+CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp,dflux_dffp)
 IF(self%dt>0.d0)THEN
   CALL equil%psi%new(psi_dt)
   IF(self%ncoils>0)THEN
@@ -2656,8 +2656,9 @@ DO i=1,nits
           param_mat(2,:)=[gpsi1(1),gpsi2(1),gpsi0(1)]
         END IF
       ELSE IF(equil%dflux_target>-1.d98)THEN
-        param_rhs(2)=SIGN(equil%dflux_target**2,equil%dflux_target)
-        param_mat(2,:)=[SIGN(dflux_ffp**2,dflux_ffp)/equil%ffp_scale,0.d0,0.d0]
+        ! Diamagnetic flux linearized in ffp_scale at fixed psi: dflux + d(dflux)/d(ffp_scale)*(ffp_scale_new-ffp_scale) = target
+        param_rhs(2)=equil%dflux_target-dflux_ffp+dflux_dffp*equil%ffp_scale
+        param_mat(2,:)=[dflux_dffp,0.d0,0.d0]
       ELSE IF(equil%estore_target>0.d0)THEN
         param_rhs(2)=equil%estore_target
         param_mat(2,2)=estored*3.d0/2.d0
@@ -2924,7 +2925,7 @@ DO i=1,nits
     EXIT
   END IF
   !---Update vacuum field part
-  CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp)
+  CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp,dflux_dffp)
   !---Compute error in NL function
   CALL tmp_vec%set(0.d0)
   CALL tmp_vec%add(0.d0,1.d0,equil%psi,-1.d0,psi_vac)
@@ -3329,15 +3330,17 @@ end subroutine gs_fixed_vflux
 !------------------------------------------------------------------------------
 !> Compute plasma component of RHS source for Grad-Shafranov equation
 !------------------------------------------------------------------------------
-subroutine gs_source(self,a,b,b2,b3,itor_ffp,itor_press,estore,dflux_ffp)
+subroutine gs_source(self,a,b,b2,b3,itor_ffp,itor_press,estore,dflux_ffp,dflux_dffp)
 class(gs_equil), intent(inout) :: self !< G-S object
 class(oft_vector), TARGET, intent(inout) :: a !< \f$ \psi \f$
 CLASS(oft_vector), intent(inout) :: b !< Full RHS source
 CLASS(oft_vector), intent(inout) :: b2 !< F*F' component of source (including `ffp_scale`)
 CLASS(oft_vector), intent(inout) :: b3 !< P' component of source (without `p_scale`)
 REAL(8), INTENT(out) :: itor_ffp,itor_press,estore,dflux_ffp
+REAL(8), OPTIONAL, INTENT(out) :: dflux_dffp !< Derivative of `dflux_ffp` with respect to `ffp_scale` at fixed \f$ \psi \f$
 real(r8), pointer, dimension(:) :: atmp,btmp,b2tmp,b3tmp
 real(8) :: psitmp,gpsitmp(3),goptmp(3,3),det,pt(3),v,ffp(3),t1,gop(3),bcross_kappa(1),pani(2),fpsi(2),ppsi(2)
+real(8) :: dflux_d,ftmp
 real(8), allocatable :: rhs_loc(:,:),cond_fac(:),rop(:),vcache(:)
 REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
 REAL(r8), POINTER, DIMENSION(:,:) :: qpts
@@ -3352,6 +3355,7 @@ type(gs_factory), pointer :: device
 t1=omp_get_wtime()
 !---
 NULLIFY(atmp,btmp,b2tmp,b3tmp,qpts,qwts)
+IF(PRESENT(dflux_dffp))dflux_dffp=0.d0
 call b%set(0.d0)
 call b2%set(0.d0)
 call b3%set(0.d0)
@@ -3373,11 +3377,12 @@ itor_ffp=0.d0
 itor_press=0.d0
 estore=0.d0
 dflux_ffp=0.d0
+dflux_d=0.d0
 !---Rule for the plasma integrals at the LCFS (see gs_plasma_rule_setup)
 CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
 !$omp parallel private(rhs_loc,j_lag,ffp,curved,goptmp,v,m,det,pt,psitmp,l,rop,gop,vcache,bcross_kappa,pani,gpsitmp,fpsi,ppsi) &
-!$omp private(cut_pts,cut_wts,qpts,qwts,nq,in_plasma) &
-!$omp reduction(+:itor_ffp) reduction(+:itor_press) reduction(+:estore) reduction(+:dflux_ffp)
+!$omp private(cut_pts,cut_wts,qpts,qwts,nq,in_plasma,ftmp) &
+!$omp reduction(+:itor_ffp) reduction(+:itor_press) reduction(+:estore) reduction(+:dflux_ffp) reduction(+:dflux_d)
 allocate(rhs_loc(device%fe_rep%nce,3))
 allocate(rop(device%fe_rep%nce),vcache(device%fe_rep%nce))
 allocate(j_lag(device%fe_rep%nce))
@@ -3424,11 +3429,13 @@ do j=1,device%fe_rep%mesh%nc
           ffp(1:2)=((self%ffp_scale**2)*fpsi(1)+self%ffp_scale*self%I%f_offset)*fpsi(2)
           itor_ffp = itor_ffp + fpsi(2)*(fpsi(1)+self%I%f_offset)/(pt(1)+gs_epsilon)*v*qwts(m)
           dflux_ffp = dflux_ffp + (self%ffp_scale*fpsi(1))/(pt(1)+gs_epsilon)*v*qwts(m)
+          dflux_d = dflux_d + fpsi(1)/(pt(1)+gs_epsilon)*v*qwts(m)
         ELSE
           ffp(1:2)=0.5d0*self%ffp_scale*fpsi(2)
           itor_ffp = itor_ffp + 0.5d0*fpsi(2)/(pt(1)+gs_epsilon)*v*qwts(m)
-          dflux_ffp = dflux_ffp + (SIGN(1.d0,self%I%f_offset)*SQRT(self%ffp_scale*fpsi(1) + self%I%f_offset**2) &
-            - self%I%f_offset)/(pt(1)+gs_epsilon)*v*qwts(m)
+          ftmp = SQRT(self%ffp_scale*fpsi(1) + self%I%f_offset**2) ! |F|, with F^2 = F0^2 + ffp_scale*f
+          dflux_ffp = dflux_ffp + (SIGN(1.d0,self%I%f_offset)*ftmp - self%I%f_offset)/(pt(1)+gs_epsilon)*v*qwts(m)
+          IF(ftmp>0.d0)dflux_d = dflux_d + SIGN(1.d0,self%I%f_offset)*fpsi(1)/(2.d0*ftmp*(pt(1)+gs_epsilon))*v*qwts(m)
         END IF
         ! Handle anisotropic pressure
         IF(ASSOCIATED(self%P_ani))THEN
@@ -3476,6 +3483,7 @@ estore = estore*2.d0*pi*self%psiscale
 itor_ffp = itor_ffp*self%psiscale
 itor_press = itor_press*self%psiscale
 dflux_ffp = dflux_ffp*self%psiscale
+IF(PRESENT(dflux_dffp))dflux_dffp = dflux_d*self%psiscale
 device%timing(2)=device%timing(2)+(omp_get_wtime()-t1)
 end subroutine gs_source
 !------------------------------------------------------------------------------

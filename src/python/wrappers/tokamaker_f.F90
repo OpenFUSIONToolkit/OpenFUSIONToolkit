@@ -836,18 +836,17 @@ END IF
 IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
 END SUBROUTINE tokamaker_init_psi
 !---------------------------------------------------------------------------------
-!> Perform nonlinear solve to find equilibrium solution for given profiles, targets, etc.
+!> Check that an equilibrium solve (@ref tokamaker_solve or @ref tokamaker_lin_solve) can start
+!!
+!! @returns `.TRUE.` if the solve can proceed, otherwise `.FALSE.` with the reason in `error_str`
 !---------------------------------------------------------------------------------
-SUBROUTINE tokamaker_solve(tMaker_ptr,vacuum,nl_its,error_str) BIND(C,NAME="tokamaker_solve")
-TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
-LOGICAL(c_bool), VALUE, INTENT(in) :: vacuum !< Perform vacuum solve?
-INTEGER(c_int), INTENT(out) :: nl_its !< Number of nonlinear iterations
-CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-INTEGER(i4) :: ntargets,ierr
-LOGICAL :: vac_save
+FUNCTION tokamaker_solve_ready(tMaker_obj,error_str) RESULT(ready)
+TYPE(tokamaker_instance), INTENT(inout) :: tMaker_obj !< TokaMaker object
+CHARACTER(KIND=c_char), INTENT(inout) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if ready)
+LOGICAL :: ready
+INTEGER(i4) :: ntargets
 CHARACTER(LEN=256) :: missing
-TYPE(tokamaker_instance), POINTER :: tMaker_obj
-IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+ready=.FALSE.
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 !---Inputs the bootstrap profile needs (missing ones would abort inside the solve; a vacuum solve updates it too)
@@ -868,6 +867,21 @@ IF(ANY(tMaker_obj%device%rcoils>0.d0).AND.(tMaker_obj%device%dt>0.d0))THEN
     RETURN
   END IF
 END IF
+ready=.TRUE.
+END FUNCTION tokamaker_solve_ready
+!---------------------------------------------------------------------------------
+!> Perform nonlinear solve to find equilibrium solution for given profiles, targets, etc.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_solve(tMaker_ptr,vacuum,nl_its,error_str) BIND(C,NAME="tokamaker_solve")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+LOGICAL(c_bool), VALUE, INTENT(in) :: vacuum !< Perform vacuum solve?
+INTEGER(c_int), INTENT(out) :: nl_its !< Number of nonlinear iterations
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: ierr
+LOGICAL :: vac_save
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_solve_ready(tMaker_obj,error_str))RETURN
 IF(vacuum)THEN
   vac_save=tMaker_obj%gs_equil%has_plasma
   tMaker_obj%gs_equil%has_plasma=.FALSE.
@@ -878,6 +892,23 @@ IF(vacuum)tMaker_obj%gs_equil%has_plasma=vac_save
 IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
 nl_its=tMaker_obj%device%nl_its
 END SUBROUTINE tokamaker_solve
+!---------------------------------------------------------------------------------
+!> Take one frozen-source step of the nonlinear solve from the current equilibrium
+!!
+!! See @ref grad_shaf::gs_lin_solve. From a converged equilibrium the step returns that equilibrium, and its
+!! change under perturbed profiles, scales, targets or coil currents is the frozen-source linearization.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_lin_solve(tMaker_ptr,error_str) BIND(C,NAME="tokamaker_lin_solve")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: ierr
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_solve_ready(tMaker_obj,error_str))RETURN
+tMaker_obj%device%timing=0.d0
+CALL tMaker_obj%device%lin_solve(tMaker_obj%gs_equil,ierr)
+IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
+END SUBROUTINE tokamaker_lin_solve
 !---------------------------------------------------------------------------------
 !> Perform linear solve to find vacuum solution for given BCs and current sources
 !---------------------------------------------------------------------------------

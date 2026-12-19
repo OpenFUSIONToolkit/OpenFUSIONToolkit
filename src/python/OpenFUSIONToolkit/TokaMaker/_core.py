@@ -1162,6 +1162,28 @@ class TokaMaker():
         else:
             return self.copy_eq()
 
+    def lin_solve(self):
+        r'''! Take one frozen-source step of the nonlinear G-S solve from the current equilibrium
+
+        The plasma source (\f$ F F' \f$ and \f$ P' \f$ terms) is evaluated once from the current \f$ \psi \f$,
+        profiles, scale factors and coil currents. The step then applies every target and constraint as one
+        iteration of @ref solve does, but without under-relaxation or the \f$ R_0 \f$/\f$ Z_0 \f$ target
+        ramp, and updates the plasma bounds and flux functions from the new \f$ \psi \f$.
+
+        Starting from a converged equilibrium with unchanged inputs the step returns the same equilibrium (to
+        the nonlinear tolerance). Its change when profiles, scale factors, targets or coil currents are
+        perturbed is the frozen-source linearization of the solve, which is cheaper than a full solve for
+        derivatives such as reconstruction Jacobians. It is not the exact derivative of the converged
+        equilibrium, as the plasma source is held fixed.
+
+        @result Equilibrium object
+        '''
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_lin_solve(self._tMaker_ptr,error_string)
+        if error_string.value != b'':
+            raise ValueError("Error in lin_solve: {0}".format(error_string.value.decode()))
+        return self.copy_eq()
+
     def vac_solve(self,psi=None,rhs_source=None):
         '''! Solve for vacuum solution (no plasma), with present coil currents
         and optional other currents

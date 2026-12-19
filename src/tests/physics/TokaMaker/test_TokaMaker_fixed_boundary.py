@@ -11,7 +11,8 @@ from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
-from OpenFUSIONToolkit.TokaMaker.util import create_isoflux
+from OpenFUSIONToolkit.TokaMaker.util import create_isoflux, create_power_flux_fun
+from OpenFUSIONToolkit.TokaMaker.reconstruction import reconstruction
 
 
 def boundary_loop(mesh_pts,mesh_lc):
@@ -86,3 +87,76 @@ def test_fixed_boundary_lcfs_shape(order):
     assert abs(kappa/kappa_b-1.0) < 1.E-3
     assert abs(delta-delta_b) < 5.E-3
     assert abs(dl/length_b-1.0) < 1.E-3
+
+
+def run_fixed_recon_case(case,linearized,mp_q):
+    LCFS_contour = create_isoflux(80,0.42,0.0,0.15,1.4,0.4)
+    gs_mesh = gs_Domain()
+    gs_mesh.define_region('plasma',0.015,'plasma')
+    gs_mesh.add_polygon(LCFS_contour,'plasma')
+    mesh_pts, mesh_lc, _ = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.settings.free_boundary = False
+    mygs.settings.nl_tol = 1.E-9
+    F0 = 0.10752
+    mygs.setup_model(mesh_pts, mesh_lc, order=2, F0=F0)
+    ffp_prof = create_power_flux_fun(40,1.5,2.0)
+    pp_prof = create_power_flux_fun(40,2.0,1.5)
+    # Synthetic measurements from the reference equilibrium: Ip, diamagnetic flux and four pressure probes
+    mygs.set_profiles(ffp_prof=ffp_prof,foffset=F0,pp_prof=pp_prof)
+    mygs.set_targets(Ip=120.E3,Ip_ratio=1.0)
+    mygs.init_psi()
+    try:
+        mygs.solve()
+    except ValueError:
+        mp_q.put(None)
+        return
+    probes = [[0.40,0.0],[0.44,0.0],[0.47,0.05],[0.38,-0.05]]
+    Ip_ref, _, _, _, dflux_ref, _, _ = mygs.get_globals()
+    W_ref = mygs.get_stats()['W_MHD']
+    myrecon = reconstruction(mygs)
+    for pt in probes:
+        myrecon.add_pressure(pt,1.0,1.0)
+    myrecon.setup_constraints()
+    p_ref = myrecon.eval_error()[:,1].copy()  # Model values of the constraints
+    myrecon.reset_constraints()
+    # Start 5% off in Ip (10% off in stored energy for the estore case), with F0 3% off for the F0 case
+    mygs.set_profiles(ffp_prof=ffp_prof,foffset=F0*(1.03 if case == 'F0' else 1.0),pp_prof=pp_prof)
+    if case == 'estore':
+        mygs.set_targets(Ip=0.95*Ip_ref,estore=0.9*W_ref)
+    else:
+        mygs.set_targets(Ip=0.95*Ip_ref,Ip_ratio=1.0)
+    mygs.solve()
+    myrecon.set_Ip(Ip_ref,0.01*Ip_ref)
+    myrecon.set_DFlux(dflux_ref,0.01*abs(dflux_ref))
+    for pt, p in zip(probes,p_ref):
+        myrecon.add_pressure(pt,p,0.01*p)
+    myrecon.settings.fitF = False
+    myrecon.settings.fitP = False
+    myrecon.settings.fit_Pscale = True  # With an estore target the driver fits the target instead
+    myrecon.settings.fitF0 = (case == 'F0')
+    myrecon.reconstruct(linearized_fit=linearized,maxits=40)
+    Ip, _, _, _, _, _, _ = mygs.get_globals()
+    _, F, _, _, _ = mygs.get_profiles(psi=np.r_[1.0])
+    mp_q.put([Ip/Ip_ref, abs(F[0])/F0, mygs.get_stats()['W_MHD']/W_ref])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("linearized", (False,True))
+@pytest.mark.parametrize("case", ('Ip','F0','estore'))
+def test_fixed_boundary_recon(case,linearized):
+    '''Fixed-boundary reconstruction with the Fortran fit driver (`reconstruct`) from synthetic Ip, diamagnetic
+    flux and pressure measurements. The fit adjusts the Ip target and either the pressure scale, F0 as well, or a
+    stored energy target in place of the pressure scale, starting 3-10% away from the reference equilibrium, with
+    Jacobian columns from full solves or from single frozen-source steps (`linearized_fit`). The fitted Ip,
+    F0 and stored energy must return close to the reference values.'''
+    results = mp_run(run_fixed_recon_case,(case,linearized))
+    assert results is not None, "FAILED: error in solve!"
+    Ip_ratio, F0_ratio, W_ratio = results
+    print("Ip/Ip_ref = {0:.6F}, F0/F0_ref = {1:.6F}, W/W_ref = {2:.6F}".format(Ip_ratio,F0_ratio,W_ratio))
+    assert abs(Ip_ratio-1.0) < 5.E-3
+    assert abs(F0_ratio-1.0) < 1.E-2
+    if case == 'estore':
+        assert abs(W_ratio-1.0) < 5.E-3
