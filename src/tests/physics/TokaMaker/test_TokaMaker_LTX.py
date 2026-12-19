@@ -8,7 +8,7 @@ import os
 import json
 import pytest
 import numpy as np
-from tokamaker_testing import mp_run, validate_dict
+from tokamaker_testing import mp_run, validate_dict, ifile_errors, ifile_q_geom
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
@@ -96,6 +96,36 @@ def run_LTX_case(fe_order,test_type,mp_q):
     mygs.settings.pm=True
     mygs.update_settings()
     mygs.solve()
+    if test_type == 'ifile_limited':
+        # The default writes uniform angles (same bytes as explicit 'uniform')
+        _, diverted = mygs.get_xpoints()
+        info = {'diverted': bool(diverted)}
+        mygs.save_ifile('ltx_default.ifile',npsi=32,ntheta=65)
+        mygs.save_ifile('ltx_uniform.ifile',npsi=32,ntheta=65,theta_sampling='uniform')
+        with open('ltx_default.ifile','rb') as fid1, open('ltx_uniform.ifile','rb') as fid2:
+            info['default_is_uniform'] = (fid1.read() == fid2.read())
+        # Adaptive sampling needs no X-point: points on their surfaces, the same increasing angles on every surface
+        from OpenFUSIONToolkit.TokaMaker.util import read_ifile
+        mygs.save_ifile('ltx_adapt.ifile',npsi=32,ntheta=65,psi_bounds=True,profile_derivs=True,theta_sampling='adaptive')
+        ifile_a = read_ifile('ltx_adapt.ifile')
+        info['adapt_psi_err'] = ifile_errors(mygs,'ltx_adapt.ifile')['ifile_psi_err']
+        R0, Z0 = ifile_a['R'][0,0], ifile_a['Z'][0,0]
+        theta = np.mod(np.arctan2(ifile_a['Z'][1:,:-1]-Z0,ifile_a['R'][1:,:-1]-R0),2.0*np.pi)
+        theta[:,0] = 0.0
+        info['adapt_theta_monotone'] = bool(np.all(np.diff(theta,axis=1) > 0.0))
+        info['adapt_theta_shared'] = np.max(np.abs(theta-theta[-1:,:]))
+        dtheta = np.diff(np.r_[theta[-1],2.0*np.pi])
+        info['adapt_dtheta_ratio'] = np.max(dtheta)/np.min(dtheta)
+        info['adapt_qgeom_err'] = np.max(np.abs(ifile_q_geom(mygs,ifile_a)/ifile_a['q'][1:]-1.0))
+        # A limited plasma is not projected onto the LCFS: the length is that of the requested psi_hat=0.99 surface
+        _, _, _, dl_99, _, _ = mygs.get_q(np.r_[0.99],compute_geo=True)
+        _, _, _, dl_lcfs, _, _ = mygs.get_q(np.r_[1.0],compute_geo=True)
+        surf_99 = mygs.trace_surf(0.99)
+        info['dl_99_surf_err'] = abs(dl_99/np.sum(np.linalg.norm(surf_99-np.roll(surf_99,1,axis=0),axis=1))-1.0)
+        info['dl_99_lcfs_ratio'] = dl_99/dl_lcfs
+        mp_q.put([info])
+        oftpy_dump_cov()
+        return
     if test_type == 'stab':
         eig_vals, _ = mygs.compute_linear_stability(1.E3,10,False)
         mp_q.put([{'gamma': eig_vals[:5]}])
@@ -157,6 +187,31 @@ LTX_eq_dict = {
     'beta_tor': 1.9276444168027145,
     'beta_n': 1.3972402635015146
 }
+
+# Adaptive i-file sampling of the limited LTX equilibrium (npsi=32, ntheta=65, order 2): the max/min polar-angle spacing
+# was 2.77 (bound 4, i.e. mild packing without an X-point) and the largest relative error of q recomputed from the file
+# geometry over all surfaces 1.25E-4 (bound about 3x)
+LTX_ADAPT_DTHETA_RATIO_MAX = 4.0
+LTX_ADAPT_QGEOM_TOL = 4.E-4
+
+
+def test_LTX_ifile_limited():
+    '''i-file of the limited LTX equilibrium: the default writes the same bytes as uniform angles; adaptive sampling
+    works without an X-point (points on their surfaces, increasing angles shared by all surfaces, mild packing, q agrees);
+    get_q LCFS outputs of a surface inside the LCFS of a limited plasma describe that surface (no projection)'''
+    results = mp_run(run_LTX_case,(2,'ifile_limited'))
+    assert results is not None
+    assert not results[0]['diverted']
+    assert results[0]['default_is_uniform']
+    assert results[0]['adapt_psi_err'] < 1.E-10
+    assert results[0]['adapt_theta_monotone']
+    assert results[0]['adapt_theta_shared'] < 1.E-9
+    assert results[0]['adapt_dtheta_ratio'] < LTX_ADAPT_DTHETA_RATIO_MAX
+    assert results[0]['adapt_qgeom_err'] < LTX_ADAPT_QGEOM_TOL
+    # Not projected onto the LCFS (ratio 0.988 at order 2)
+    assert results[0]['dl_99_surf_err'] < 1.E-10
+    assert results[0]['dl_99_lcfs_ratio'] < 0.995
+
 
 @pytest.mark.coverage
 @pytest.mark.parametrize("order", (2,3))

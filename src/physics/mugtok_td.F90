@@ -1,6 +1,6 @@
 MODULE mugtok_td
 USE oft_base
-USE oft_io, ONLY: hdf5_read, xdmf_plot_file, oft_file_exist
+USE oft_io, ONLY: xdmf_plot_file, oft_file_exist
 USE oft_quadrature, ONLY: oft_quad_type
 USE oft_mesh_type, ONLY: oft_bmesh, cell_is_curved
 USE multigrid, ONLY: multigrid_mesh
@@ -20,10 +20,11 @@ USE fem_utils, ONLY: fem_dirichlet_diag, fem_dirichlet_vec
 USE oft_lag_basis, ONLY: oft_scalar_bfem, oft_blag_eval, oft_blag_geval
 USE oft_blag_operators, ONLY: oft_blag_vproject, oft_blag_getmop, oft_lag_bginterp
 USE mhd_utils, ONLY: mu0
-USE oft_gs, ONLY: gs_epsilon, gs_equil, gs_factory, gs_update_bounds, gs_test_bounds, flux_func, build_dels
+USE oft_gs, ONLY: gs_epsilon, gs_equil, gs_factory, gs_update_bounds, gs_test_bounds, flux_func, build_dels, &
+  gs_plasma_rule_setup, gs_plasma_cell_quad
 USE oft_gs_td, ONLY: oft_tmaker_td_mfop, build_vac_op, apply_rhs
 USE oft_mesh_local_util, ONLY: mesh_local_findedge
-USE xmhd_2d, ONLY: oft_xmhd_2d_sim, build_approx_jacobian
+USE xmhd_2d, ONLY: oft_xmhd_2d_sim, build_approx_jacobian_incomp
 USE oft_stitching, ONLY: seam_list
 IMPLICIT NONE
 #include "local.h"
@@ -474,7 +475,7 @@ subroutine step_mugtok_td(self,coil_currents,time,dt,nl_its,lin_its,nretry)
 CLASS(oft_mugtok_td), target, intent(inout) :: self !< Simulation object
 REAL(r8), INTENT(in) :: coil_currents(:) !< Prescribed I-coil currents for this step (size ncoils)
 REAL(8), INTENT(inout) :: time,dt !< Current time and desired timestep size [s]
-INTEGER(4), INTENT(out) :: nl_its,lin_its,nretry !< Number of nonlinear and linear iterations, and number of retries
+INTEGER(4), INTENT(out) :: nl_its,lin_its,nretry !< Number of nonlinear and linear iterations, and number of retries (-4 if the step failed, in which case time, dt and the solution are unchanged)
 INTEGER(4) :: i,j
 REAL(r8), pointer :: tmp_arr(:), currs_tmp(:)
 CLASS(oft_vector), pointer :: tmp_vec
@@ -523,23 +524,39 @@ DO j = 1,4
     END IF
     !Run the nonlinear solver
     CALL self%nksolver%apply(self%u,self%rhs)
-    IF(self%nksolver%cits<0)THEN
-        CALL self%u%add(0.d0,1.d0,self%tmp)
-        self%nlfun%dt=self%nlfun%dt/2.d0
-        CALL build_mugtok_td_jacobian(self, self%nlfun%jac_op, self%u, update_vac = .TRUE.)
-        CALL self%pre%update(.TRUE.)
-        CALL apply_rhs_mugtok(self%nlfun,self%u,self%rhs)
-        CYCLE
-    ELSE
-        EXIT
-    END IF
+    IF(self%nksolver%cits>=0)EXIT
+    !---Failed: restore the starting state, then retry with half the timestep
+    CALL self%u%add(0.d0,1.d0,self%tmp)
+    IF(j==4)CYCLE ! Out of retries, so do not reduce the timestep again
+    self%nlfun%dt=self%nlfun%dt/2.d0
+    !---Keep every sub-operator on the reduced timestep (TokaMaker LHS/vacuum operator use tkmr%dt)
+    self%mug%dt = self%nlfun%dt
+    self%tkmr%dt = self%nlfun%dt
+    CALL build_mugtok_td_jacobian(self, self%nlfun%jac_op, self%u, update_vac = .TRUE.)
+    CALL self%pre%update(.TRUE.)
+    CALL apply_rhs_mugtok(self%nlfun,self%u,self%rhs)
 END DO
-
-!Advance time and return iteration counts
-time=time+self%nlfun%dt
-dt=self%nlfun%dt
 nl_its=self%nksolver%nlits
 lin_its=self%nksolver%lits
+
+!---Every attempt failed: leave time, the solution and the equilibrium unchanged, and put
+!   all sub-operators back on the requested timestep so the next call starts from a clean state
+IF(j>4)THEN
+    nretry=-4
+    self%nlfun%dt = dt
+    self%mug%dt = dt
+    self%tkmr%dt = dt
+    CALL build_vac_op(self%tkmr,self%tkmr%vac_op) ! the next call only rebuilds it if dt changes
+    IF(ASSOCIATED(currs_tmp))DEALLOCATE(currs_tmp)
+    RETURN
+END IF
+
+!---Number of timestep reductions
+nretry=j-1
+
+!Advance time and return the timestep actually taken
+time=time+self%nlfun%dt
+dt=self%nlfun%dt
 
 !Update equilibrium object to use the coil currents (field 8) 
 !and psi (field 6 + coil vaccum flux) from the converged solution vector 
@@ -827,9 +844,12 @@ TYPE(oft_quad_type) :: quad_1d
 REAL(r8), ALLOCATABLE :: by_res_plasma(:), psi_weights_loc(:), basis_vals_2(:), &
                          basis_vals(:), basis_grads(:,:), by_weights_loc(:), ff(:)
 REAL(r8), POINTER, DIMENSION(:) :: psi_weights, pvac, eqpsi
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:), cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
 INTEGER(i4), ALLOCATABLE :: cell_dofs_2(:), cell_b_dofs(:), elist(:,:)
-INTEGER(i4) :: i, m, jr, k, je, cell, ed, nlim, F0
-LOGICAL :: curved
+INTEGER(i4) :: i, m, jr, k, je, cell, ed, nlim, F0, nq, ncut_max, rule
+LOGICAL :: curved, clipped
 REAL(r8) :: F0_res, psi, coords(3), jac_mat(3,4), jac_det, x1, y1, x2, y2, signed_area
 REAL(r8) :: pts(2,2), dl(2), dn(3), dby(3), eta_p_loc
 eq => self%parent_sim%tkmr%gs_equil
@@ -862,14 +882,16 @@ NULLIFY(eqpsi)
 CALL eq%psi%get_local(eqpsi)
 eqpsi = psi_weights + pvac
 CALL eq%psi%restore_local(eqpsi)
-DEALLOCATE(eqpsi)
 CALL gs_update_bounds(eq, track_opoint=.TRUE.)
 ffp%plasma_bounds = eq%plasma_bounds
 F0_res = 0.d0
+!---Rule for the plasma integrals at the LCFS, as in the TokaMaker operators
+CALL gs_plasma_rule_setup(eq, rule, ncut_max, clipped)
 !---Integrate toroidal flux over the plasma region (region 1)
 !$omp parallel private(m,jr,curved,cell_dofs_2,psi_weights_loc,basis_vals_2, &
-!$omp   jac_mat,jac_det,coords,psi) reduction(+:F0_res)
+!$omp   jac_mat,jac_det,coords,psi,cut_pts,cut_wts,qpts,qwts,nq) reduction(+:F0_res)
 ALLOCATE(basis_vals_2(lag_rep%nce), psi_weights_loc(lag_rep%nce), cell_dofs_2(lag_rep%nce))
+ALLOCATE(cut_pts(3,ncut_max), cut_wts(ncut_max)) ! Empty without cut cells
 !$omp do
 DO i=1,mesh%nc
   IF(mesh%reg(i) /= 1)CYCLE ! plasma region only
@@ -886,18 +908,36 @@ DO i=1,mesh%nc
     DO jr=1,lag_rep%nce
       psi = psi + psi_weights_loc(jr)*basis_vals_2(jr)
     END DO
-    IF(gs_test_bounds(eq,coords(1:2),i) .AND. psi > eq%plasma_bounds(1))THEN
+    IF((.NOT.clipped) .AND. gs_test_bounds(eq,coords(1:2),i) .AND. psi > eq%plasma_bounds(1))THEN
       ! inside the plasma: F = sqrt(f_scale*F*F'(psi) + F0^2)
       F0_res = F0_res + SQRT(f_scale_use*ffp%f(psi) + by_weights(F0)**2) &
                *jac_det*quad%wts(m)/(coords(1)+gs_epsilon)
     ELSE
-      ! in-region but outside the plasma:  F = F0
+      ! in-region but outside the plasma (cut cells: whole cell, plasma part corrected below):  F = F0
       F0_res = F0_res + by_weights(F0)*jac_det*quad%wts(m)/(coords(1)+gs_epsilon)
     END IF
   END DO
+  !---Cut cells: F0 -> plasma value over the plasma part of the cell, with the flux function held at its
+  !   LCFS value outside the linearized boundary (as in gs_source)
+  IF(clipped)THEN
+    CALL gs_plasma_cell_quad(eq, i, rule, eqpsi, cut_pts, cut_wts, nq, qpts, qwts)
+    DO m=1,nq
+      CALL mesh%jacobian(i,qpts(:,m),jac_mat,jac_det)
+      coords = mesh%log2phys(i,qpts(:,m))
+      psi = 0.d0
+      DO jr=1,lag_rep%nce
+        CALL oft_blag_eval(lag_rep,i,jr,qpts(:,m),basis_vals_2(jr))
+        psi = psi + psi_weights_loc(jr)*basis_vals_2(jr)
+      END DO
+      psi = MAX(psi, eq%plasma_bounds(1))
+      F0_res = F0_res + (SQRT(f_scale_use*ffp%f(psi) + by_weights(F0)**2) - by_weights(F0)) &
+               *jac_det*qwts(m)/(coords(1)+gs_epsilon)
+    END DO
+  END IF
 END DO
-DEALLOCATE(basis_vals_2, psi_weights_loc, cell_dofs_2)
+DEALLOCATE(basis_vals_2, psi_weights_loc, cell_dofs_2, cut_pts, cut_wts)
 !$omp end parallel
+DEALLOCATE(eqpsi)
 
 !---Voltage integral around the limiter contour
 nlim = dev%nlim_con
@@ -1153,7 +1193,8 @@ end select
 
 !Populate MUG and TokaMaker Jacobian matrices
 self%mug%jac_dt = self%nlfun%dt
-CALL build_approx_jacobian(self%mug, a)
+! MUGTok only supports incompressible flow (enforced in setup_mugtok_td)
+CALL build_approx_jacobian_incomp(self%mug, a)
 IF (PRESENT(update_vac)) THEN
     IF (update_vac) CALL build_vac_op(self%tkmr,self%tkmr%vac_op)
 ELSE
@@ -1399,11 +1440,10 @@ DO
   IF((io_stat/=0).OR.(rst_tmp/=rst_cur)) &
     CALL oft_abort("Step count exceeds format width","mugtok_td_plot",__FILE__)
   file_tmp='mugtok_'//rst_char//'.rst'
-  rst_exist=oft_file_exist(TRIM(file_tmp))
   CALL oft_mpi_barrier(ierr)
+  rst_exist=oft_mpi_and(oft_file_exist(TRIM(file_tmp)))
   IF(.NOT.rst_exist) EXIT ! reached the end of the saved restart files
-  CALL hdf5_read(t,TRIM(file_tmp),'t')
-  CALL self%mug%rst_load(u,TRIM(file_tmp),'U')
+  CALL self%mug%rst_load(u,TRIM(file_tmp),'U',t=t)
   CALL xdmf_plot%add_timestep(t)
   nplotted=nplotted+1
   !---Density
@@ -1469,11 +1509,10 @@ IF(self%mug%incomp)THEN
     IF(rst_cur > rst_end) EXIT
     WRITE(rst_char,110)rst_cur
     file_tmp='mugtok_'//rst_char//'.rst'
-    rst_exist=oft_file_exist(TRIM(file_tmp))
     CALL oft_mpi_barrier(ierr)
+    rst_exist=oft_mpi_and(oft_file_exist(TRIM(file_tmp)))
     IF(.NOT.rst_exist) EXIT
-    CALL hdf5_read(t,TRIM(file_tmp),'t')
-    CALL self%mug%rst_load(u,TRIM(file_tmp),'U')
+    CALL self%mug%rst_load(u,TRIM(file_tmp),'U',t=t)
     CALL xdmf_plot_p%add_timestep(t)
     NULLIFY(plot_vals)
     CALL u%get_local(plot_vals,5)
