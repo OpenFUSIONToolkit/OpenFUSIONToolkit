@@ -311,23 +311,8 @@ fixed_centering = .FALSE.
 IF(PRESENT(fixedCentering))fixed_centering=fixedCentering
 IF(fit_Pscale.AND.fit_R0)CALL oft_abort('R0 or p_scale fitting cannot be used together', &
 'fit_gs',__FILE__)
-IF(fit_Pscale.AND.gs%R0_target>0.d0)THEN
-  gs%R0_target=-1.d0
-  CALL oft_warn('P_norm adjustment requested, disabling R0 target')
-END IF
-IF(fit_Pscale.AND.gs%pax_target>0.d0)THEN
-  gs%pax_target=-1.d0
-  CALL oft_warn('P_norm adjustment requested, disabling P_ax target')
-END IF
-!---Other P' scale targets set p_scale in the solve, overriding the fitted value
-IF(fit_Pscale.AND.gs%Ip_ratio_target>-1.d98)THEN
-  gs%Ip_ratio_target=-1.d99
-  CALL oft_warn('P_norm adjustment requested, disabling Ip_ratio target')
-END IF
-IF(fit_Pscale.AND.gs%dflux_target>-1.d98)THEN
-  gs%dflux_target=-1.d99
-  CALL oft_warn('P_norm adjustment requested, disabling Dflux target')
-END IF
+!---Resolve conflicting P' scale targets in the solver's priority (see gs_solve) before fitted quantities
+!---disable the targets that would override them; a target the solve ignores would freeze its coefficient
 !---The solve ignores an R0 target in favor of the other P' scale targets, which would freeze the fitted R0
 IF(fit_R0.AND.((gs%estore_target>0.d0).OR.(gs%dflux_target>-1.d98).OR.(gs%pax_target>0.d0) &
   .OR.(gs%Ip_ratio_target>-1.d98)))THEN
@@ -337,15 +322,32 @@ IF(fit_R0.AND.((gs%estore_target>0.d0).OR.(gs%dflux_target>-1.d98).OR.(gs%pax_ta
   gs%Ip_ratio_target=-1.d99
   CALL oft_warn('R0 fitting requested, disabling stored energy, Dflux, P_ax and Ip_ratio targets')
 END IF
-!---A stored energy target is fitted as a coefficient, so drop it here if the solve would ignore it for
-!---a conflicting P' scale target (see gs_solve); otherwise its Jacobian column would always be zero
+!---A stored energy target is ignored by the solve for a Dflux, P_ax or Ip_ratio target
 IF(gs%estore_target>0.d0.AND.((gs%dflux_target>-1.d98).OR.(gs%pax_target>0.d0).OR.(gs%Ip_ratio_target>-1.d98)))THEN
   gs%estore_target=-1.d0
   CALL oft_warn('Conflicting pressure targets specified, ignoring stored energy target')
 END IF
+!---A stored energy target is fitted as a coefficient in place of p_scale
 IF(fit_Pscale.AND.gs%estore_target>0.d0)THEN
   fit_Pscale=.FALSE.
   CALL oft_warn('P_norm adjustment requested with a stored energy target, fitting the target instead')
+END IF
+!---Other P' scale targets set p_scale in the solve, overriding the fitted value
+IF(fit_Pscale.AND.gs%R0_target>0.d0)THEN
+  gs%R0_target=-1.d0
+  CALL oft_warn('P_norm adjustment requested, disabling R0 target')
+END IF
+IF(fit_Pscale.AND.gs%pax_target>0.d0)THEN
+  gs%pax_target=-1.d0
+  CALL oft_warn('P_norm adjustment requested, disabling P_ax target')
+END IF
+IF(fit_Pscale.AND.gs%Ip_ratio_target>-1.d98)THEN
+  gs%Ip_ratio_target=-1.d99
+  CALL oft_warn('P_norm adjustment requested, disabling Ip_ratio target')
+END IF
+IF(fit_Pscale.AND.gs%dflux_target>-1.d98)THEN
+  gs%dflux_target=-1.d99
+  CALL oft_warn('P_norm adjustment requested, disabling Dflux target')
 END IF
 !---Coefficient slots for targets, fixed for the whole fit
 fit_Ip_target=(gs%Ip_target>0.d0)
@@ -386,11 +388,13 @@ IF(gs%device%free)THEN
   ELSE IF(fit_Ip_target)THEN
     offset=1
     cofs(1)=gs_active%Ip_target
+    cofs_scale(1)=1.d0/gs_active%Ip_target ! Relative steps (fit_Ip_target: Ip_target > 0)
   END IF
 ELSE
   offset=1
   IF(fit_Ip_target)THEN
     cofs(1)=gs_active%Ip_target
+    cofs_scale(1)=1.d0/gs_active%Ip_target ! Relative steps (fit_Ip_target: Ip_target > 0)
   ELSE
     cofs(1)=gs_active%psiscale
     cofs_scale(1)=1.d0/ABS(gs_active%psiscale)
@@ -655,8 +659,8 @@ integer(4), intent(in) :: m !< Needs docs
 integer(4), intent(in) :: n !< Needs docs
 integer(4), intent(in) :: ldjac_mat !< Needs docs
 real(8), intent(in) :: cofs(n) !< Needs docs
-real(8), intent(out) :: err(m) !< Needs docs
-real(8), intent(out) :: jac_mat(ldjac_mat,n) !< Needs docs
+real(8), intent(inout) :: err(m) !< Errors (output for iflag=1, center errors input for iflag=2)
+real(8), intent(inout) :: jac_mat(ldjac_mat,n) !< Jacobian (output for iflag=2, unchanged for iflag=1)
 integer(4), intent(in) :: iflag !< Needs docs
 logical :: plot_save
 integer(4) :: i,j,js,je,offset,ierr
@@ -681,8 +685,7 @@ IF(.NOT.ASSOCIATED(psi_center))THEN
 END IF
 !---
 ALLOCATE(cof_tmp(n),err_tmp(m))
-jac_mat=0.d0
-!---
+!---lmder keeps its QR factor in jac_mat across function evaluations, so only set it for iflag=2
 IF(iflag==1)THEN
   feval_count=feval_count+1
   IF(oft_env%pm)THEN
@@ -913,6 +916,7 @@ ELSE
   END IF
   CALL oft_increase_indent
   plot_save=gs_active%device%plot_final; gs_active%device%plot_final=.FALSE.
+  jac_mat=0.d0
   !---
   offset=0
   dxi = 1.d-2

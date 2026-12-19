@@ -125,9 +125,14 @@ def run_fixed_recon_case(case,linearized,mp_q):
     mygs.set_profiles(ffp_prof=ffp_prof,foffset=F0*(1.03 if case == 'F0' else 1.0),pp_prof=pp_prof)
     if case == 'estore':
         mygs.set_targets(Ip=0.95*Ip_ref,estore=0.9*W_ref)
+    elif case == 'conflict':
+        # Conflicting stored energy and Ip_ratio targets, left for the fit driver to resolve (a solve would drop
+        # the stored energy target itself)
+        mygs.set_targets(Ip=0.95*Ip_ref,Ip_ratio=1.0,estore=0.9*W_ref)
     else:
         mygs.set_targets(Ip=0.95*Ip_ref,Ip_ratio=1.0)
-    mygs.solve()
+    if case != 'conflict':
+        mygs.solve()
     myrecon.set_Ip(Ip_ref,0.01*Ip_ref)
     myrecon.set_DFlux(dflux_ref,0.01*abs(dflux_ref))
     for pt, p in zip(probes,p_ref):
@@ -141,30 +146,34 @@ def run_fixed_recon_case(case,linearized,mp_q):
     _, F, _, _, _ = mygs.get_profiles(psi=np.r_[1.0])
     # Targets after the fit: the fitted Ip target, and no Ip_ratio target (it would override the fitted p_scale)
     targets = mygs.get_targets()
-    mp_q.put([Ip/Ip_ref, abs(F[0])/F0, mygs.get_stats()['W_MHD']/W_ref, targets['Ip']/Ip, 'Ip_ratio' in targets])
+    mp_q.put([Ip/Ip_ref, abs(F[0])/F0, mygs.get_stats()['W_MHD']/W_ref, targets['Ip']/Ip, 'Ip_ratio' in targets,
+              'estore' in targets])
     oftpy_dump_cov()
 
 
 @pytest.mark.coverage
 @pytest.mark.parametrize("linearized", (False,True))
-@pytest.mark.parametrize("case", ('Ip','F0','estore'))
+@pytest.mark.parametrize("case", ('Ip','F0','estore','conflict'))
 def test_fixed_boundary_recon(case,linearized):
     '''Fixed-boundary reconstruction with the Fortran fit driver (`reconstruct`) from synthetic Ip, diamagnetic
     flux and pressure measurements. The fit adjusts the Ip target and either the pressure scale, F0 as well, or a
     stored energy target in place of the pressure scale, starting 3-10% away from the reference equilibrium, with
     Jacobian columns from full solves or from single frozen-source steps (`linearized_fit`). The fitted Ip,
-    F0 and stored energy must return close to the reference values, and the Python targets must match the fit
-    (fitted Ip target, Ip_ratio target disabled for the fitted pressure scale).'''
+    F0 and stored energy must return to the reference values within 1E-4, and the Python targets must match the fit
+    (fitted Ip target, Ip_ratio target disabled for the fitted pressure scale). With conflicting Ip_ratio and
+    stored energy targets ('conflict') the driver follows the solver, which ignores the stored energy target, so
+    it fits the pressure scale and disables both targets.'''
     results = mp_run(run_fixed_recon_case,(case,linearized))
     assert results is not None, "FAILED: error in solve!"
-    Ip_ratio, F0_ratio, W_ratio, Ip_target_ratio, has_Ip_ratio = results
+    Ip_ratio, F0_ratio, W_ratio, Ip_target_ratio, has_Ip_ratio, has_estore = results
     assert abs(Ip_target_ratio-1.0) < 1.E-6
     assert not has_Ip_ratio
+    assert has_estore == (case == 'estore')
     print("Ip/Ip_ref = {0:.6F}, F0/F0_ref = {1:.6F}, W/W_ref = {2:.6F}".format(Ip_ratio,F0_ratio,W_ratio))
-    assert abs(Ip_ratio-1.0) < 5.E-3
-    assert abs(F0_ratio-1.0) < 1.E-2
-    if case == 'estore':
-        assert abs(W_ratio-1.0) < 5.E-3
+    # Synthetic data from the reference equilibrium, so a converged fit recovers it closely
+    assert abs(Ip_ratio-1.0) < 1.E-4
+    assert abs(F0_ratio-1.0) < 1.E-4
+    assert abs(W_ratio-1.0) < 1.E-4
 
 
 def setup_fixed_reference():
