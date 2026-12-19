@@ -1062,7 +1062,7 @@ LOGICAL :: pm_save
 ffp_scalein=gs_active%ffp_scale
 pm_save=oft_env%pm; oft_env%pm=fit_pm
 IF(linear)THEN
-  call gs_active%device%lin_solve(gs_active,.TRUE.,ierr)
+  call gs_active%device%lin_solve(gs_active,ierr)
 ELSE
   call gs_active%device%solve(gs_active,ierr)
 END IF

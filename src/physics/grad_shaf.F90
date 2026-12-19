@@ -288,7 +288,7 @@ CONTAINS
   PROCEDURE :: check_limiter_pt => gs_check_limiter_pt
   !> Solve nonlinear G-S system
   PROCEDURE :: solve => gs_solve
-  !> Solve linearized version of G-S system (fixed RHS)
+  !> Take one frozen-source step of the nonlinear G-S solve (fixed RHS, all targets applied)
   PROCEDURE :: lin_solve => gs_lin_solve
   !> Solve vacuum field for given \f$ J_{\phi} \f$
   PROCEDURE :: vac_solve => gs_vac_solve
@@ -2320,9 +2320,37 @@ end subroutine gs_fit_isoflux
 !> Compute Grad-Shafranov solution for current flux function definitions and targets
 !------------------------------------------------------------------------------
 subroutine gs_solve(self,equil,ierr)
+class(gs_factory), intent(inout) :: self !< G-S factory/device object
+class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
+integer(4), optional, intent(out) :: ierr !< Error flag
+CALL gs_picard_solve(self,equil,.FALSE.,ierr)
+end subroutine gs_solve
+!------------------------------------------------------------------------------
+!> Compute one frozen-source step of the nonlinear Grad-Shafranov solve
+!!
+!! The source terms are evaluated once from the current \f$ \psi \f$ (and the current profiles, scale
+!! factors, targets and coil currents), and the step then imposes every global and coil target exactly as
+!! one iteration of @ref gs_solve, without under-relaxation or the \f$ R_0 \f$/\f$ Z_0 \f$ target ramp.
+!! Plasma bounds and flux functions are updated from the new \f$ \psi \f$. Starting from a converged
+!! equilibrium with unchanged inputs the step returns the same equilibrium (to the nonlinear tolerance),
+!! and its change under perturbed inputs is the frozen-source linearization used by the reconstruction
+!! Jacobian (see `linearized_fit`).
+!------------------------------------------------------------------------------
+subroutine gs_lin_solve(self,equil,ierr)
+class(gs_factory), intent(inout) :: self !< G-S factory/device object
+class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
+integer(4), optional, intent(out) :: ierr !< Error flag
+CALL gs_picard_solve(self,equil,.TRUE.,ierr)
+end subroutine gs_lin_solve
+!------------------------------------------------------------------------------
+!> Picard iteration for the nonlinear Grad-Shafranov solve (@ref gs_solve), or a single frozen-source
+!! step of it (@ref gs_lin_solve)
+!------------------------------------------------------------------------------
+subroutine gs_picard_solve(self,equil,lin_step,ierr)
 USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_finite
 class(gs_factory), intent(inout) :: self !< G-S factory/device object
 class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
+logical, intent(in) :: lin_step !< Take a single frozen-source step (no under-relaxation, ramp or convergence check)?
 integer(4), optional, intent(out) :: ierr !< Error flag
 class(oft_vector), pointer :: rhs,rhs_bc,psip,psiin,psi_bc,psi_eddy,psi_dt
 class(oft_vector), pointer :: tmp_vec,psi_ffp,psi_press,psi_vac,psi_vcont,psi_aug,tmp_aug
@@ -2335,15 +2363,22 @@ REAL(8) :: nl_res,psimax,ffp_scale_in,ffp_scale_prev,itor,pnorm0,pnormp,itor_ffp
 REAL(8) :: R0_tmp,R0_hist(2),gpsi0(3),gpsi1(3),gpsi2(3),t0,t1
 REAL(8) :: param_mat(3,3),mat_save(2,2),param_vec(3),param_rhs(3)
 REAL(r8), POINTER :: saddle_save(:,:)
-integer(4) :: i,ii,j,k,error_flag,cell,ierr_loc
+integer(4) :: i,ii,j,k,error_flag,cell,ierr_loc,nits
 INTEGER(i4) :: tmap_fails
 INTEGER(i4), PARAMETER :: tmap_fail_max = 3 !< Consecutive toroidal flux map failures before the solve fails
 integer(4), save :: eq_count = 0
 CHARACTER(LEN=80) :: err_reason
-logical :: pm_save,fail_test
+logical :: pm_save,fail_test,plot_out
 !---
 error_flag=0
 tmap_fails=0
+!---A frozen-source step is one iteration from the current state, without relaxation or output
+nits=self%maxits
+plot_out=self%save_visit
+IF(lin_step)THEN
+  nits=1
+  plot_out=.FALSE.
+END IF
 self%nl_its=0
 equil%skip_targets=.FALSE.
 equil%prof_failed=.FALSE.
@@ -2441,7 +2476,7 @@ DO j=1,self%ncoils
   CALL psi_vcont%add(1.d0,self%coil_vcont(j),self%psi_coil(j)%f)
 END DO
 !---Save input solution
-IF(self%save_visit.AND.self%plot_final.AND.(eq_count==0))THEN
+IF(plot_out.AND.self%plot_final.AND.(eq_count==0))THEN
   CALL self%xdmf%add_timestep(REAL(eq_count,8))
   CALL equil%psi%get_local(vals_tmp)
   IF(equil%plasma_bounds(1)<-1.d98)THEN
@@ -2503,10 +2538,14 @@ IF(((equil%R0_target>0.d0).OR.(equil%Z0_target>-1.d98)).AND.ALL(self%target_weig
 END IF
 !---
 IF(oft_env%pm)THEN
-  WRITE(*,'(2A)')oft_indent,'Starting non-linear GS solver'
+  IF(lin_step)THEN
+    WRITE(*,'(2A)')oft_indent,'Starting frozen-source GS step'
+  ELSE
+    WRITE(*,'(2A)')oft_indent,'Starting non-linear GS solver'
+  END IF
   CALL oft_increase_indent
 END IF
-DO i=1,self%maxits
+DO i=1,nits
   IF(tmap_fails>=tmap_fail_max)THEN
     error_flag=-9
     EXIT
@@ -2518,8 +2557,8 @@ DO i=1,self%maxits
   !---Ramp R0 target
   R0_tmp=(i-1)*(equil%R0_target-R0_in)/REAL(self%nR0_ramp,8) + R0_in
   Z0_tmp=(i-1)*(equil%Z0_target-Z0_in)/REAL(self%nR0_ramp,8) + Z0_in
-  IF(i>self%nR0_ramp)R0_tmp=equil%R0_target
-  IF(i>self%nR0_ramp)Z0_tmp=equil%Z0_target
+  IF((i>self%nR0_ramp).OR.lin_step)R0_tmp=equil%R0_target
+  IF((i>self%nR0_ramp).OR.lin_step)Z0_tmp=equil%Z0_target
   !---
   CALL psip%add(0.d0,1.d0,equil%psi)
 
@@ -2819,7 +2858,7 @@ DO i=1,self%maxits
     EXIT
   END IF
   !---Under-relax solution
-  CALL equil%psi%add(1.d0-self%urf,self%urf,psip)
+  IF(.NOT.lin_step)CALL equil%psi%add(1.d0-self%urf,self%urf,psip)
   !---Update flux scale for free and fixed boundary
   IF(.NOT.self%free)THEN
     CALL equil%psi%add(1.d0,-1.d0,psi_vac)
@@ -2859,7 +2898,7 @@ DO i=1,self%maxits
   IF(ASSOCIATED(equil%P_ani))CALL equil%P_ani%update(equil)
   CALL count_tmap_fails
   !---Output
-  IF(self%save_visit.AND.self%plot_step)THEN
+  IF(plot_out.AND.self%plot_step)THEN
     eq_count=eq_count+1
     CALL self%xdmf%add_timestep(REAL(eq_count,8))
     CALL equil%psi%get_local(vals_tmp)
@@ -2875,6 +2914,14 @@ DO i=1,self%maxits
     CALL psi_vcont%get_local(vals_tmp)
     vals_tmp=vals_tmp*equil%vcontrol_val
     CALL self%fe_rep%mesh%save_vertex_scalar(vals_tmp,self%xdmf,'Psi_vcont')
+  END IF
+  !---A frozen-source step ends here: no new source or residual
+  IF(lin_step)THEN
+    IF(oft_env%pm)WRITE(*,'(A,I4,2ES12.4,12X,3ES12.4)')oft_indent,i,equil%ffp_scale,equil%p_scale, &
+      equil%o_point(1),equil%o_point(2),equil%vcontrol_val/mu0
+    IF(tmap_fails>0)error_flag=-9 ! Toroidal flux map of the new state failed
+    IF(equil%prof_failed)error_flag=-10 ! Flux function update of the new state failed
+    EXIT
   END IF
   !---Update vacuum field part
   CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp)
@@ -2905,7 +2952,7 @@ DO i=1,self%maxits
   IF(SQRT(nl_res)<self%nl_tol)EXIT
 end do
 IF(oft_env%pm)CALL oft_decrease_indent
-IF(i>self%maxits)THEN
+IF(i>nits)THEN
   error_flag=-1
   IF(tmap_fails>0)error_flag=-9 ! Ran out of iterations on a stale toroidal flux map
   IF(equil%prof_failed)error_flag=-10
@@ -2917,7 +2964,7 @@ ELSE
   self%nl_its=-i
 END IF
 !---Output
-IF(self%save_visit.AND.self%plot_final)THEN
+IF(plot_out.AND.self%plot_final)THEN
   eq_count=eq_count+1
   CALL self%xdmf%add_timestep(REAL(eq_count,8))
   CALL equil%psi%get_local(vals_tmp)
@@ -2997,286 +3044,7 @@ ELSE
   tmap_fails=tmap_fails+1
 END IF
 END SUBROUTINE count_tmap_fails
-end subroutine gs_solve
-!------------------------------------------------------------------------------
-!> Compute solution to linearized Grad-Shafranov without updating \f$ \psi \f$ for RHS
-!------------------------------------------------------------------------------
-subroutine gs_lin_solve(self,equil,adjust_r0,ierr)
-class(gs_factory), intent(inout) :: self !< G-S factory/device object
-class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
-logical, intent(in) :: adjust_r0 !< Needs docs
-integer(4), optional, intent(out) :: ierr !< Error flag
-class(oft_vector), pointer :: rhs,rhs_bc,psip,psiin,psi_bc,psi_ffp,psi_press
-class(oft_vector), pointer :: psi_vac,psi_vcont
-real(r8), pointer, dimension(:) :: vals_tmp
-type(oft_lag_bginterp), target :: psi_geval
-real(8) :: goptmp(3,3),pt(2),v,pmax,pmin,dpnorm
-real(8) :: opoint(2),f(3),t0,t1,curr,itor_ffp,itor_press,estored,dflux_ffp
-REAL(8) :: psimax,ffp_scale_in,ffp_scale_prev,pnorm0,R0_hist(2),gpsi0(3),gpsi1(3),gpsi2(3)
-REAL(8) :: param_mat(3,3),param_vec(3),param_rhs(3)
-integer(4) :: ii,j,k,error_flag,cell,ierr_loc
-CHARACTER(LEN=80) :: err_reason
-t0=omp_get_wtime()
-!---
-error_flag=0
-!---
-ALLOCATE(vals_tmp(equil%psi%n))
-CALL equil%psi%new(psip)
-CALL equil%psi%new(psiin)
-CALL psiin%add(0.d0,1.d0,equil%psi)
-CALL psip%add(0.d0,1.d0,equil%psi)
-ffp_scale_in=equil%ffp_scale
-ffp_scale_prev=equil%ffp_scale
-!---
-CALL equil%psi%new(rhs)
-CALL equil%psi%new(rhs_bc)
-CALL equil%psi%new(psi_bc)
-CALL equil%psi%new(psi_vac)
-CALL equil%psi%new(psi_vcont)
-CALL equil%psi%new(psi_ffp)
-CALL equil%psi%new(psi_press)
-IF(oft_env%pm)THEN
-  WRITE(*,'(2A)')oft_indent,'Starting Linearized GS solver'
-  CALL oft_increase_indent
-END IF
-!---Update flux functions
-CALL gs_update_bounds(equil)
-IF(ASSOCIATED(equil%torflux))CALL equil%torflux%update(equil)
-CALL equil%I%update(equil)
-CALL equil%p%update(equil)
-IF(ASSOCIATED(equil%P_ani))CALL equil%P_ani%update(equil)
-!---Get J_phi source term
-CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp)
-IF(ABS(equil%ffp_scale)>TINY(equil%ffp_scale)*1.d2)CALL psi_ffp%scale(1.d0/equil%ffp_scale)
-!---Update vacuum field part
-CALL psi_vac%set(0.d0)
-DO j=1,self%ncoils
-  ! curr = self%coil_regions(j)%curr
-  CALL psi_vac%add(1.d0,equil%coil_currs(j),self%psi_coil(j)%f)
-END DO
-CALL psi_vcont%set(0.d0)
-DO j=1,self%ncoils
-  ! curr = self%coil_regions(j)%vcont_gain
-  CALL psi_vcont%add(1.d0,self%coil_vcont(j),self%psi_coil(j)%f)
-END DO
-
-param_mat=0.d0
-param_rhs=0.d0
-IF(equil%Ip_target>0.d0)THEN
-  itor_ffp=equil%itor(psi_ffp)
-  itor_press=equil%itor(psi_press)
-  param_mat(1,:)=[itor_ffp,itor_press,0.d0]
-  param_rhs(1)=equil%Ip_target
-ELSE
-  param_mat(1,1)=1.d0
-  param_rhs(1)=equil%ffp_scale
-END IF
-
-!---Get desired O-point location for linear fit
-cell=0
-pt=equil%o_point
-IF(equil%R0_target>0.d0)pt(1)=equil%R0_target
-IF(equil%Z0_target>-1.d98)pt(2)=equil%Z0_target
-CALL bmesh_findcell(self%fe_rep%mesh,cell,pt,f)
-CALL self%fe_rep%mesh%jacobian(cell,f,goptmp,v)
-
-!---Add row for radial control (beta)
-IF((equil%R0_target>0.d0).AND.adjust_r0)THEN
-  !
-  psi_geval%u=>psi_vac
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi0)
-  param_rhs(2)=-gpsi0(1)
-  !
-  psi_geval%u=>psi_vcont
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi0)
-  psi_geval%u=>psi_ffp
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi1)
-  psi_geval%u=>psi_press
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi2)
-  param_mat(2,:)=[gpsi1(1),gpsi2(1),gpsi0(1)]
-ELSE
-  param_mat(2,2)=1.d0
-  param_rhs(2)=equil%p_scale
-END IF
-
-!---Add row for vertical control
-IF((equil%Z0_target>-1.d98).AND.adjust_r0)THEN
-  !
-  CALL bmesh_findcell(self%fe_rep%mesh,cell,pt,f)
-  CALL self%fe_rep%mesh%jacobian(cell,f,goptmp,v)
-  psi_geval%u=>psi_vac
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi0)
-  param_rhs(3)=-gpsi0(2)
-  !
-  psi_geval%u=>psi_vcont
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi0)
-  psi_geval%u=>psi_ffp
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi1)
-  psi_geval%u=>psi_press
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi2)
-  param_mat(3,:)=[gpsi1(2),gpsi2(2),gpsi0(2)]
-ELSE
-  param_mat(3,3)=1.d0
-  param_rhs(3)=0.d0
-END IF
-
-! Solve for parameters
-CALL lapack_matinv(3,param_mat,ierr_loc,pm=.FALSE.)
-param_vec=MATMUL(param_mat,param_rhs)
-equil%ffp_scale=param_vec(1)
-equil%p_scale=param_vec(2)
-equil%vcontrol_val=param_vec(3)
-
-! Create plasma poloidal flux
-CALL equil%psi%set(0.d0)
-CALL equil%psi%add(0.d0,equil%ffp_scale,psi_ffp,equil%p_scale,psi_press)
-CALL equil%psi%add(1.d0,1.d0,psi_vac)
-CALL equil%psi%add(1.d0,equil%vcontrol_val,psi_vcont)
-
-
-! !---Compute initial guess based on zeroing r-gradient
-! IF(equil%R0_target>0.d0.AND.adjust_r0)THEN
-!   !---Compute toroidal flux contribution
-!   CALL rhs%add(0.d0,1.d0,psi_ffp)
-!   IF(equil%free)THEN ! Set BC for dirichlet flux
-!     CALL psi_bc%set(0.d0)
-!     CALL gs_set_bc(self,self%u_hom,psi_bc)
-!     CALL self%zerob_bc%apply(rhs)
-!     CALL rhs%add(1.d0,1.d0,psi_bc)
-!   ELSE
-!     CALL self%zerob_bc%apply(rhs)
-!   END IF
-!   !---Solve linear system
-!   CALL rhs%get_local(vals_tmp)
-!   self%lu_solver%sec_rhs(:,1) = vals_tmp
-!   !---Compute pressure contribution
-!   CALL rhs%add(0.d0,1.d0,psi_press)
-!   CALL self%zerob_bc%apply(rhs)
-!   pm_save=oft_env%pm; oft_env%pm=.FALSE.
-!   t1=omp_get_wtime()
-!   self%lu_solver%nrhs=2
-!   CALL self%lu_solver%apply(psi_press,rhs)
-!   CALL psi_ffp%restore_local(self%lu_solver%sec_rhs(:,1))
-!   self%lu_solver%nrhs=1
-!   self%timing(3)=self%timing(3)+(omp_get_wtime()-t1)
-!   oft_env%pm=pm_save
-!   !---Update pressure with fixed R0 using bissection
-!   pmin=-1.d99
-!   pmax=-1.d99
-!   pnorm0=self%p_scale
-!   dpnorm=.1d0
-!   R0_hist=0.d0
-!   R0_tmp=self%R0_target
-!   opoint=self%o_point
-!   DO j=1,30
-!     !---Compute initial guess based on zeroing r-gradient
-!     IF(j==1)THEN
-!       pt=[R0_tmp,self%o_point(2)]
-!       cell=0
-!       CALL bmesh_findcell(self%fe_rep%mesh,cell,pt,f)
-!       CALL self%fe_rep%mesh%jacobian(cell,f,goptmp,v)
-!       !
-!       psi_geval%u=>psi_ffp
-!       CALL psi_geval%setup(self%fe_rep)
-!       CALL psi_geval%interp(cell,f,goptmp,gpsi1)
-!       psi_geval%u=>psi_press
-!       CALL psi_geval%setup(self%fe_rep)
-!       CALL psi_geval%interp(cell,f,goptmp,gpsi2)
-!       IF(gpsi2(1)/=0.d0)self%p_scale=-gpsi1(1)/gpsi2(1)
-!       opoint=pt
-!     END IF
-!     !
-!     CALL self%psi%set(0.d0)
-!     CALL self%psi%add(0.d0,1.d0,psi_ffp,self%p_scale,psi_press)
-!     IF(self%R0_target<0.d0)EXIT
-!     !---Compute R0
-!     CALL gs_psimax(self,psimax,opoint(1),opoint(2))
-!     IF(ABS(opoint(1)-R0_tmp)<1.d-4)EXIT
-!     !---Compute next guess for pnorm
-!     IF(opoint(1)>R0_tmp)THEN
-!       R0_hist(2)=opoint(1)
-!       pmax=self%p_scale
-!     END IF
-!     IF(opoint(1)<R0_tmp)THEN
-!       R0_hist(1)=opoint(1)
-!       pmin=self%p_scale
-!     END IF
-!     IF(pmin>-1.d98.AND.pmax>-1.d98)THEN
-!       self%p_scale = (R0_tmp-R0_hist(1))*(pmax-pmin)/(R0_hist(2)-R0_hist(1)) + pmin
-!       CYCLE
-!     END IF
-!     IF(opoint(1)>R0_tmp)self%p_scale = self%p_scale - dpnorm
-!     IF(opoint(1)<R0_tmp)self%p_scale = self%p_scale + dpnorm
-!   END DO
-! ELSE
-!   !---Compute full contribution
-!   CALL rhs%add(0.d0,1.d0,psi_ffp,self%p_scale,psi_press)
-!   IF(self%free)THEN ! Set BC for dirichlet flux
-!     CALL psi_bc%set(0.d0)
-!     CALL gs_set_bc(self,self%u_hom,psi_bc)
-!     IF(self%use_lu)THEN
-!       CALL self%zerob_bc%apply(rhs)
-!       CALL rhs%add(1.d0,1.d0,psi_bc)
-!     ! ELSE
-!     !   CALL self%solver%a%apply(psi_bc,rhs_bc)
-!     !   CALL rhs%add(1.d0,-1.d0,rhs_bc)
-!     END IF
-!   ELSE
-!     CALL self%zerob_bc%apply(rhs)
-!   END IF
-!   !---Solve linear system
-!   t1=omp_get_wtime()
-!   IF(self%use_lu)THEN
-!     CALL self%lu_solver%apply(self%psi,rhs)
-!   ! ELSE
-!   !   pm_save=oft_env%pm; oft_env%pm=.FALSE.
-!   !   CALL self%psi%add(0.d0,1.d0,psi_bc)
-!   !   CALL self%solver%apply(self%psi,rhs)
-!   !   oft_env%pm=pm_save
-!   END IF
-!   self%timing(3)=self%timing(3)+(omp_get_wtime()-t1)
-! END IF
-IF(oft_env%pm)CALL oft_decrease_indent
-! !---Update flux functions
-! CALL gs_update_bounds(self)
-! CALL self%I%update(self)
-! CALL self%p%update(self)
-! IF(ASSOCIATED(self%P_ani))CALL self%P_ani%update(self) ! Is this needed?
-!---
-CALL rhs%delete
-CALL psip%delete
-CALL psiin%delete
-CALL rhs_bc%delete
-CALL psi_bc%delete
-CALL psi_vac%delete
-CALL psi_vcont%delete
-CALL psi_ffp%delete
-CALL psi_press%delete
-DEALLOCATE(rhs,psip,psiin)
-DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
-DEALLOCATE(vals_tmp)
-CALL psi_geval%delete
-!---
-IF(self%compute_chi)CALL equil%get_chi
-self%ierr=error_flag
-self%timing(1)=self%timing(1)+(omp_get_wtime()-t0)
-IF(PRESENT(ierr))THEN
-  ierr=error_flag
-ELSE
-  IF(error_flag<0)THEN
-    err_reason=gs_err_reason(error_flag)
-    WRITE(*,'(3A)')oft_indent,'Equilibrium solve Failed: ',TRIM(err_reason)
-  END IF
-END IF
-end subroutine gs_lin_solve
+end subroutine gs_picard_solve
 !------------------------------------------------------------------------------
 !> Compute Grad-Shafranov solution for vacuum (no plasma)
 !------------------------------------------------------------------------------

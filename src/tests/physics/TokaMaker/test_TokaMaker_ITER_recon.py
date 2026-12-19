@@ -85,7 +85,7 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
     mygs.init_psi(R0, Z0, a, kappa, delta)
     if test_type == 'recon':
         mygs.settings.maxits=300
-    elif test_type == 'recon_legacy':
+    elif test_type in ('recon_legacy', 'recon_legacy_lin'):
         mygs.settings.maxits=100
     mygs.update_settings()
     mygs.solve()
@@ -111,7 +111,7 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
         least_squares(myrecon.opt_error, x0_nl, jac=myrecon.opt_error_jacobian, method='lm', ftol=1.E-3, args=(myrecon,False))
         mygs.settings.pm = True
         mygs.update_settings()
-    elif test_type == 'recon_legacy':
+    elif test_type in ('recon_legacy', 'recon_legacy_lin'):
         # Fortran reconstruction driver, fitting the magnetic axis radius and coil currents
         mygs.set_isoflux(None)
         mygs.set_flux(None,None)
@@ -121,7 +121,7 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
         myrecon.settings.fitR0 = True
         myrecon.settings.fitCoils = True
         myrecon.settings.pm = False
-        _ = myrecon.reconstruct()
+        _ = myrecon.reconstruct(linearized_fit=(test_type == 'recon_legacy_lin'))
     eq_info = mygs.get_stats(li_normalization='ITER')
     eq_info['LCS1'] = Lmat[mygs.coil_sets['CS1U']['id'],mygs.coil_sets['CS1U']['id']]
     eq_info['MCS1_plasma'] = Lmat[mygs.coil_sets['CS1U']['id'],-1]
@@ -170,4 +170,31 @@ def test_ITER_recon_legacy():
     ITER_recon_dict['beta_tor'] = 1.934024
     ITER_recon_dict['beta_n'] = 1.294385
     results = mp_run(run_ITER_recon_case,(1.0,2,'recon_legacy'))
+    assert validate_dict(results,ITER_recon_dict)
+
+
+@pytest.mark.coverage
+def test_ITER_recon_legacy_linearized():
+    '''Reconstruction with the Fortran driver as in test_ITER_recon_legacy, but with the coil-current Jacobian
+    columns from a single frozen-source step of the nonlinear solve (`linearized_fit=True`) instead of a full
+    solve. The driver stops after its first Levenberg-Marquardt step in both cases, so the result depends on the
+    Jacobian; it stays within 1.5% of test_ITER_recon_legacy'''
+    ITER_recon_dict = ITER_recon_dict_base()
+    ITER_recon_dict['Ip'] = 1.545350E7
+    ITER_recon_dict['Ip_centroid'] = [6.214301, 0.5243786]
+    ITER_recon_dict['kappa'] = 1.861145
+    ITER_recon_dict['kappaU'] = 1.745845
+    ITER_recon_dict['a_geo'] = 1.969590
+    ITER_recon_dict['vol'] = 8.059787E2
+    ITER_recon_dict['q_0'] = 0.8297267
+    ITER_recon_dict['q_95'] = 2.710832
+    ITER_recon_dict['P_ax'] = 6.605991E5
+    ITER_recon_dict['W_MHD'] = 2.569524E8
+    ITER_recon_dict['beta_pol'] = 45.49124
+    ITER_recon_dict['dflux'] = 1.443941
+    ITER_recon_dict['tflux'] = 1.192198E2
+    ITER_recon_dict['l_i'] = 0.8916616
+    ITER_recon_dict['beta_tor'] = 1.919691
+    ITER_recon_dict['beta_n'] = 1.290635
+    results = mp_run(run_ITER_recon_case,(1.0,2,'recon_legacy_lin'))
     assert validate_dict(results,ITER_recon_dict)
