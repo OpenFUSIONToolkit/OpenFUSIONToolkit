@@ -74,6 +74,7 @@ are described in:
 
 \section doc_gs_main_conv Conventions
  - \subpage doc_tokamaker_current_conventions
+ - \subpage doc_tokamaker_recon_constraints
 
 \section doc_gs_main_geqdsk gEQDSK files and COCOS
 TokaMaker writes gEQDSK files natively in COCOS 7 (O. Sauter and S. Yu. Medvedev, Comput. Phys. Commun. **184**, 293 (2013)):
