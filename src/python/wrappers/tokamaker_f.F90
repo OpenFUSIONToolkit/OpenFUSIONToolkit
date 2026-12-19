@@ -1192,6 +1192,8 @@ SELECT CASE(ierr)
     CALL copy_string('Flux constraint requires a plasma (no plasma region inside the LCFS)',error_str)
   CASE(3)
     CALL copy_string('Flux constraint is singular at this shift (omega is at an eigenvalue of the constrained system): change omega slightly',error_str)
+  CASE(4)
+    CALL copy_string('Bounding flux terms are singular at this shift (omega is at an eigenvalue): change omega slightly',error_str)
 END SELECT
 !---Convert eigenvalues from decay rates to growth rates
 eigs_tmp=-eigs_tmp ! Applied to real and imaginary parts (imaginary parts are zero without inertia)

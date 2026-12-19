@@ -121,6 +121,24 @@ TYPE :: gs_lin_bounds
   REAL(r8), ALLOCATABLE, DIMENSION(:) :: ax_vals !< Operator column for \f$ \psi_{axis} \f$ [ne]
 END TYPE gs_lin_bounds
 !---------------------------------------------------------------------------------
+!> Solver for \f$ A = A_0 + U V^T \f$ from a solver for \f$ A_0 \f$ (`pre`) and the rank-2 bound terms
+!! (see @ref gs_lin_bounds), by the Woodbury identity
+!!
+!! \f$ A^{-1} b = x_0 - Y C^{-1} V^T x_0 \f$, with \f$ x_0 = A_0^{-1} b \f$, \f$ Y = A_0^{-1} U \f$ and
+!! \f$ C = I + V^T Y \f$. \f$ Y \f$ and \f$ C^{-1} \f$ are computed by @ref gs_woodbury_setup, so each
+!! solve needs one solve with \f$ A_0 \f$ and two vector updates.
+!---------------------------------------------------------------------------------
+TYPE, EXTENDS(oft_solver) :: gs_woodbury_solver
+  REAL(r8) :: cinv(2,2) = 0.d0 !< Inverse of the capacitance matrix \f$ C = I + V^T Y \f$
+  TYPE(oft_vector_ptr) :: v(2) !< Columns of \f$ V \f$ (interpolation weights of \f$ \psi_{LCFS} \f$ and \f$ \psi_{axis} \f$)
+  TYPE(oft_vector_ptr) :: y(2) !< Columns of \f$ Y = A_0^{-1} U \f$
+CONTAINS
+  !> Solve \f$ A u = g \f$
+  PROCEDURE :: apply => gs_woodbury_apply
+  !> Destroy the solver (and `pre` if requested)
+  PROCEDURE :: delete => gs_woodbury_delete
+END TYPE gs_woodbury_solver
+!---------------------------------------------------------------------------------
 !> Shift-invert operator for the linearized system with plasma inertia
 !!
 !! The quadratic eigenvalue problem \f$ K x = \mu M_{\sigma} x - \mu^2 M_{\rho} x \f$, with
@@ -478,11 +496,15 @@ REAL(r8), INTENT(in) :: eta_plasma !< Plasma resistivity for damping term (negat
 REAL(r8), OPTIONAL, INTENT(in) :: rho_prof(:,:) !< Mass density profile [2,n] (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3])
 REAL(r8), OPTIONAL, INTENT(in) :: grad_floor !< Floor for \f$ |\nabla \psi| \f$, relative to its plasma maximum
 LOGICAL, OPTIONAL, INTENT(in) :: flux_constraint !< Constrain \f$ \int_P \delta\psi / R dA = 0 \f$ over the plasma? (default: false)
-INTEGER(i4), OPTIONAL, INTENT(out) :: ierr !< Error flag (0: success, 1: eigensolver error, 2: no plasma for the flux constraint, 3: flux constraint singular at this shift)
+INTEGER(i4), OPTIONAL, INTENT(out) :: ierr !< Error flag (0: success, 1: eigensolver error, 2: no plasma for the flux constraint, 3: flux constraint singular at this shift, 4: bound terms singular at this shift)
 #ifdef HAVE_ARPACK
 CLASS(oft_matrix), POINTER :: lhs_mat,rhs_mat,mass_mat
-CLASS(oft_vector), POINTER :: eig_vec
+CLASS(oft_vector), POINTER :: eig_vec,fe_tmp
+CLASS(oft_solver), POINTER :: lhs_inv
 TYPE(oft_lusolver), TARGET :: adv_pre
+TYPE(gs_woodbury_solver), TARGET :: wood_inv
+TYPE(gs_lin_bounds) :: bnd
+TYPE(oft_vector_ptr) :: uv(2,2)
 TYPE(oft_iram_eigsolver) :: arsolver
 TYPE(eig_wrapper), TARGET :: wrap_mat
 TYPE(eig_wrapper_inertia), TARGET :: wrap_inertia
@@ -490,13 +512,13 @@ TYPE(seam_list), POINTER, DIMENSION(:) :: stitch_tmp
 TYPE(map_list), POINTER, DIMENSION(:) :: map_tmp
 INTEGER(4) :: i,j,col,nev_out,ierr_loc
 INTEGER(4), ALLOCATABLE, DIMENSION(:) :: sort_tmp
-REAL(8) :: lam0,sigma_plasma,denom,gfloor,con_norm
+REAL(8) :: lam0,sigma_plasma,denom,gfloor,con_norm,t0,t_build,t_setup
 REAL(8), ALLOCATABLE, DIMENSION(:) :: eig_tmp
 REAL(8), ALLOCATABLE, DIMENSION(:,:) :: mu_vals
 REAL(8), POINTER, DIMENSION(:) :: vals
 REAL(8), ALLOCATABLE, TARGET, DIMENSION(:) :: con_vals
 CLASS(oft_vector), POINTER :: con_tmp,con_vec,con_sol
-LOGICAL :: do_mass,do_con
+LOGICAL :: do_mass,do_con,use_wood
 type(oft_tmaker_td_mfop) :: eig_mfop !< NL operator object
 !
 ierr_loc=0
@@ -507,27 +529,32 @@ IF(PRESENT(grad_floor))gfloor=grad_floor
 do_con=.FALSE.
 IF(PRESENT(flux_constraint))do_con=flux_constraint
 CALL eig_mfop%setup(eq_in)
+use_wood=include_bounds
 
 !---Build linearized opertors
-NULLIFY(lhs_mat,rhs_mat,mass_mat,eig_vec,vals,con_vec,con_sol)
+t0=omp_get_wtime()
+NULLIFY(lhs_mat,rhs_mat,mass_mat,eig_vec,vals,con_vec,con_sol,fe_tmp)
 IF(do_con)THEN
   ALLOCATE(con_vals(eq_in%device%fe_rep%ne))
   con_vals=0.d0
 END IF
 sigma_plasma=0.d0
 IF(eta_plasma>0.d0)sigma_plasma=1.d0/eta_plasma
+!---With include_bounds the bound terms are returned as a rank-2 update of the sparse operator (applied by a
+!   Woodbury solver below) instead of dense columns, which would make its factorization much more expensive
+IF(use_wood)THEN
+  CALL build_ops(bnd)
+  lhs_inv=>wood_inv
+ELSE
+  CALL build_ops()
+  lhs_inv=>adv_pre
+END IF
+t_build=omp_get_wtime()-t0
 IF(do_mass)THEN
-  IF(do_con)THEN
-    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
-      mass_mat=mass_mat,rho_prof=rho_prof,grad_floor=gfloor,con_vals=con_vals)
-  ELSE
-    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
-      mass_mat=mass_mat,rho_prof=rho_prof,grad_floor=gfloor)
-  END IF
   wrap_inertia%sigma=omega
   wrap_inertia%rhs_mat=>rhs_mat
   wrap_inertia%mass_mat=>mass_mat
-  wrap_inertia%lhs_inv=>adv_pre
+  wrap_inertia%lhs_inv=>lhs_inv
   CALL eq_in%device%fe_rep%vec_create(wrap_inertia%fe_vec)
   !---State vector [x, mu*x]
   ALLOCATE(stitch_tmp(2),map_tmp(2))
@@ -539,18 +566,29 @@ IF(do_mass)THEN
   DEALLOCATE(stitch_tmp,map_tmp)
   arsolver%A=>wrap_inertia
 ELSE
-  IF(do_con)THEN
-    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
-      con_vals=con_vals)
-  ELSE
-    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma)
-  END IF
   wrap_mat%rhs_mat=>rhs_mat
-  wrap_mat%lhs_inv=>adv_pre
+  wrap_mat%lhs_inv=>lhs_inv
   CALL eq_in%device%fe_rep%vec_create(eig_vec)
   arsolver%A=>wrap_mat
 END IF
+!---Factor the sparse operator (on its first solve) and set up the bound-term correction
+t0=omp_get_wtime()
 adv_pre%A=>lhs_mat
+IF(use_wood)THEN
+  wood_inv%pre=>adv_pre
+  CALL eq_in%device%fe_rep%vec_create(fe_tmp)
+  CALL gs_bounds_vecs(bnd,fe_tmp,uv(:,1),uv(:,2))
+  CALL gs_woodbury_setup(wood_inv,uv(:,1),uv(:,2),ierr_loc)
+  IF(ierr_loc/=0)ierr_loc=4
+  CALL fe_tmp%delete()
+  DEALLOCATE(fe_tmp)
+  DO i=1,2
+    DO j=1,2
+      CALL uv(i,j)%f%delete()
+      DEALLOCATE(uv(i,j)%f)
+    END DO
+  END DO
+END IF
 !---Flux constraint w^T x = 0, with w_i = int_P phi_i/R dA (a Lagrange multiplier on the flux block): each
 !   solve L u = r becomes u = L^{-1} r - (w^T L^{-1} r / w^T L^{-1} w) L^{-1} w, so L^{-1} w is precomputed
 IF(do_con)THEN
@@ -566,10 +604,12 @@ IF(do_con)THEN
   !   an eigenvalue of the constrained system (the bordered matrix [[L, w], [w^T, 0]] is then singular), just
   !   as L is singular at an eigenvalue of the unconstrained one
   con_norm=SQRT(con_vec%dot(con_vec))
-  IF(con_norm<=0.d0)THEN
+  IF(ierr_loc/=0)THEN
+    CONTINUE ! Bound-term correction failed
+  ELSE IF(con_norm<=0.d0)THEN
     ierr_loc=2
   ELSE
-    CALL adv_pre%apply(con_sol,con_tmp)
+    CALL lhs_inv%apply(con_sol,con_tmp)
     denom=con_vec%dot(con_sol)
     con_norm=con_norm*SQRT(con_sol%dot(con_sol))
     IF((.NOT.(ABS(denom)<=HUGE(denom))).OR.(.NOT.(con_norm<=HUGE(con_norm))))THEN ! NaN or Inf
@@ -601,8 +641,22 @@ IF(do_mass)THEN ! Alfvenic and conductor time scales: use a larger subspace
   arsolver%ncv=MIN(MAX(4*neigs,20),eig_vec%ng)
 END IF
 IF(ierr_loc==0)THEN
+  IF(.NOT.use_wood)THEN ! Factor here (otherwise done by the first solve), so it is timed as setup
+    CALL eq_in%device%fe_rep%vec_create(fe_tmp)
+    CALL eq_in%device%fe_rep%vec_create(con_tmp)
+    CALL con_tmp%set(0.d0)
+    CALL adv_pre%apply(fe_tmp,con_tmp)
+    CALL fe_tmp%delete()
+    CALL con_tmp%delete()
+    DEALLOCATE(fe_tmp,con_tmp)
+  END IF
+  t_setup=omp_get_wtime()-t0
+  t0=omp_get_wtime()
   CALL arsolver%apply(eig_vec,lam0)
   IF(arsolver%info<0)ierr_loc=1
+  IF(oft_env%pm.AND.oft_env%head_proc)THEN
+    WRITE(*,'(2X,A,3ES11.3)')'Stability timing (build, factor, Arnoldi) [s] = ',t_build,t_setup,omp_get_wtime()-t0
+  END IF
 END IF
 
 IF(ierr_loc==0)THEN
@@ -655,6 +709,7 @@ END IF
 IF(PRESENT(ierr))ierr=ierr_loc
 
 !---Cleanup
+IF(use_wood)CALL wood_inv%delete
 CALL adv_pre%delete
 CALL arsolver%delete
 CALL lhs_mat%delete
@@ -676,6 +731,30 @@ CALL eig_mfop%delete()
 eigs=0.d0
 eig_vecs=0.d0
 IF(PRESENT(ierr))ierr=1
+#endif
+#ifdef HAVE_ARPACK
+CONTAINS
+!---Build the linearized operators, with the bound terms returned in `b` if present
+SUBROUTINE build_ops(b)
+TYPE(gs_lin_bounds), OPTIONAL, INTENT(out) :: b
+IF(do_mass)THEN
+  IF(do_con)THEN
+    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
+      mass_mat=mass_mat,rho_prof=rho_prof,grad_floor=gfloor,con_vals=con_vals,bounds=b)
+  ELSE
+    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
+      mass_mat=mass_mat,rho_prof=rho_prof,grad_floor=gfloor,bounds=b)
+  END IF
+ELSE
+  IF(do_con)THEN
+    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
+      con_vals=con_vals,bounds=b)
+  ELSE
+    CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
+      bounds=b)
+  END IF
+END IF
+END SUBROUTINE build_ops
 #endif
 end subroutine eig_gs_td
 !------------------------------------------------------------------------------
@@ -1923,6 +2002,126 @@ CALL t2%delete()
 DEALLOCATE(x,y,t1,t2)
 DEBUG_STACK_POP
 end subroutine apply_wrap_inertia
+!------------------------------------------------------------------------------
+!> Set up a Woodbury solver for \f$ A_0 + U V^T \f$ (rank 2)
+!!
+!! `self%pre` must already be a solver for \f$ A_0 \f$ (eg. its LU factorization, which is then computed by the
+!! two solves for \f$ Y = A_0^{-1} U \f$). The columns of \f$ V \f$ are copied.
+!------------------------------------------------------------------------------
+SUBROUTINE gs_woodbury_setup(self,u,v,ierr)
+CLASS(gs_woodbury_solver), INTENT(inout) :: self !< Solver object
+TYPE(oft_vector_ptr), INTENT(inout) :: u(2) !< Columns of \f$ U \f$
+TYPE(oft_vector_ptr), INTENT(inout) :: v(2) !< Columns of \f$ V \f$
+INTEGER(i4), INTENT(out) :: ierr !< Error flag (0 on success, 1 if \f$ C \f$ is singular)
+INTEGER(i4) :: i,k
+REAL(r8) :: cmat(2,2),det
+DEBUG_STACK_PUSH
+ierr=0
+DO k=1,2
+  IF(.NOT.ASSOCIATED(self%v(k)%f))CALL v(k)%f%new(self%v(k)%f)
+  IF(.NOT.ASSOCIATED(self%y(k)%f))CALL u(k)%f%new(self%y(k)%f)
+  CALL self%v(k)%f%add(0.d0,1.d0,v(k)%f)
+  !---Columns of Y = A0^-1 U
+  CALL self%y(k)%f%set(0.d0)
+  CALL self%pre%apply(self%y(k)%f,u(k)%f)
+END DO
+!---Capacitance matrix C = I + V^T Y and its inverse
+DO k=1,2
+  DO i=1,2
+    cmat(i,k)=self%v(i)%f%dot(self%y(k)%f)
+  END DO
+  cmat(k,k)=cmat(k,k)+1.d0
+END DO
+det=cmat(1,1)*cmat(2,2)-cmat(1,2)*cmat(2,1)
+IF((.NOT.(ABS(det)<=HUGE(det))).OR.(ABS(det)<=1.d-14*MAXVAL(ABS(cmat))**2))THEN
+  ierr=1
+  self%cinv=0.d0
+ELSE
+  self%cinv(1,1)=cmat(2,2)/det
+  self%cinv(2,2)=cmat(1,1)/det
+  self%cinv(1,2)=-cmat(1,2)/det
+  self%cinv(2,1)=-cmat(2,1)/det
+END IF
+self%initialized=.TRUE.
+DEBUG_STACK_POP
+END SUBROUTINE gs_woodbury_setup
+!------------------------------------------------------------------------------
+!> Columns of \f$ U \f$ and \f$ V \f$ of the bound terms (see @ref gs_lin_bounds) as FE vectors
+!------------------------------------------------------------------------------
+SUBROUTINE gs_bounds_vecs(bounds,template,u,v)
+TYPE(gs_lin_bounds), INTENT(in) :: bounds !< Bound terms
+CLASS(oft_vector), INTENT(inout) :: template !< Template vector of the FE space
+TYPE(oft_vector_ptr), INTENT(inout) :: u(2) !< Columns of \f$ U \f$ (created)
+TYPE(oft_vector_ptr), INTENT(inout) :: v(2) !< Columns of \f$ V \f$ (created)
+INTEGER(i4) :: i,k
+REAL(r8), POINTER, DIMENSION(:) :: vals
+DEBUG_STACK_PUSH
+DO k=1,2
+  CALL template%new(u(k)%f)
+  CALL template%new(v(k)%f)
+END DO
+ALLOCATE(vals(template%n))
+vals=bounds%lim_vals
+CALL u(1)%f%restore_local(vals)
+vals=bounds%ax_vals
+CALL u(2)%f%restore_local(vals)
+vals=0.d0
+DO i=1,SIZE(bounds%lim_nodes)
+  vals(bounds%lim_nodes(i))=vals(bounds%lim_nodes(i))+bounds%lim_wts(i)
+END DO
+CALL v(1)%f%restore_local(vals)
+vals=0.d0
+DO i=1,SIZE(bounds%ax_nodes)
+  vals(bounds%ax_nodes(i))=vals(bounds%ax_nodes(i))+bounds%ax_wts(i)
+END DO
+CALL v(2)%f%restore_local(vals)
+DEALLOCATE(vals)
+DEBUG_STACK_POP
+END SUBROUTINE gs_bounds_vecs
+!------------------------------------------------------------------------------
+!> Solve \f$ (A_0 + U V^T) u = g \f$ by the Woodbury identity
+!------------------------------------------------------------------------------
+SUBROUTINE gs_woodbury_apply(self,u,g)
+CLASS(gs_woodbury_solver), INTENT(inout) :: self !< Solver object
+CLASS(oft_vector), INTENT(inout) :: u !< Solution
+CLASS(oft_vector), INTENT(inout) :: g !< Right-hand side
+REAL(r8) :: t(2)
+DEBUG_STACK_PUSH
+CALL self%pre%apply(u,g)
+t=MATMUL(self%cinv,[self%v(1)%f%dot(u),self%v(2)%f%dot(u)])
+CALL u%add(1.d0,-t(1),self%y(1)%f)
+CALL u%add(1.d0,-t(2),self%y(2)%f)
+DEBUG_STACK_POP
+END SUBROUTINE gs_woodbury_apply
+!------------------------------------------------------------------------------
+!> Destroy a Woodbury solver (its solver for \f$ A_0 \f$, `pre`, only if `propogate` is true)
+!------------------------------------------------------------------------------
+SUBROUTINE gs_woodbury_delete(self,propogate)
+CLASS(gs_woodbury_solver), INTENT(inout) :: self !< Solver object
+LOGICAL, OPTIONAL, INTENT(in) :: propogate !< Also delete and deallocate `pre`?
+INTEGER(i4) :: k
+DEBUG_STACK_PUSH
+IF(PRESENT(propogate))THEN
+  IF(propogate.AND.ASSOCIATED(self%pre))THEN
+    CALL self%pre%delete(propogate)
+    DEALLOCATE(self%pre)
+  END IF
+END IF
+DO k=1,2
+  IF(ASSOCIATED(self%v(k)%f))THEN
+    CALL self%v(k)%f%delete()
+    DEALLOCATE(self%v(k)%f)
+  END IF
+  IF(ASSOCIATED(self%y(k)%f))THEN
+    CALL self%y(k)%f%delete()
+    DEALLOCATE(self%y(k)%f)
+  END IF
+END DO
+self%cinv=0.d0
+NULLIFY(self%pre)
+self%initialized=.FALSE.
+DEBUG_STACK_POP
+END SUBROUTINE gs_woodbury_delete
 !------------------------------------------------------------------------------
 !> Evaluate a piecewise-linear mass density profile (constant beyond its end points)
 !------------------------------------------------------------------------------
