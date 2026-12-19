@@ -215,6 +215,39 @@ def test_fixed_boundary_dflux_diamagnetic(dflux_factor):
     assert abs(results[0]-1.0) < 1.E-6
 
 
+def run_fixed_dflux_met_case(mp_q):
+    _, mygs = setup_fixed_reference()
+    Ip, _, _, _, _, _, _ = mygs.get_globals()
+    # Strongly diamagnetic equilibrium: F^2 falls below (F0/10)^2, the floor of the limited diamagnetic flux update
+    mygs.set_targets(Ip=Ip,Ip_ratio=-0.505)
+    mygs.solve()
+    _, F, _, _, _ = mygs.get_profiles(npsi=200)
+    F2_min = (F**2).min()/0.10752**2
+    _, _, _, _, dflux, _, _ = mygs.get_globals()
+    mygs.set_targets(Ip=Ip,Dflux=dflux)
+    try:
+        mygs.solve()
+    except ValueError:
+        mp_q.put([F2_min, None])
+        return
+    _, _, _, _, dflux_new, _, _ = mygs.get_globals()
+    mp_q.put([F2_min, dflux_new/dflux])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_fixed_boundary_dflux_met_below_floor():
+    '''Nonlinear solve with a diamagnetic flux target equal to the flux of the starting equilibrium, where F^2 is
+    already below the floor of the limited update somewhere in the plasma: round-off updates must not count as
+    limited, so the solve must converge (to the same flux) rather than fail on "maxits".'''
+    results = mp_run(run_fixed_dflux_met_case,())
+    assert results is not None, "FAILED: error in solve!"
+    F2_min, dflux_ratio = results
+    assert F2_min < 1.E-2  # Starting state below the floor
+    assert dflux_ratio is not None, "FAILED: solve with met Dflux target"
+    assert abs(dflux_ratio-1.0) < 1.E-6
+
+
 @pytest.mark.coverage
 def test_fixed_boundary_dflux_unreachable():
     '''Nonlinear solve with a diamagnetic flux target that would need F^2 < 0 in the plasma (four times the
@@ -223,7 +256,7 @@ def test_fixed_boundary_dflux_unreachable():
     assert results is None
 
 
-def run_fixed_jacobian_fallback_case(mp_q):
+def run_fixed_jacobian_fallback_case(fail_at,mp_q):
     import io
     import contextlib
     _, mygs = setup_fixed_reference()
@@ -239,25 +272,33 @@ def run_fixed_jacobian_fallback_case(mp_q):
     myrecon.setup_constraints()
     x0, _ = myrecon.setup_get_opt()
     jac_full = reconstruction.opt_error_jacobian(x0,myrecon,False)
-    # Force every frozen-source step to fail, starting with the one at the Jacobian center
+    # Force frozen-source steps to fail: every one ('center'), or all but the one at the Jacobian center ('columns')
+    lin_solve = mygs.lin_solve
+    ncalls = [0]
     def failed_lin_solve():
+        ncalls[0] += 1
+        if (fail_at == 'columns') and (ncalls[0] == 1):
+            return lin_solve()
         raise ValueError('Forced frozen-source step failure')
     mygs.lin_solve = failed_lin_solve
     myrecon.settings.linearized_jacobian = True
     out = io.StringIO()  # oft_warning prints the warning
     with contextlib.redirect_stdout(out):
         jac_lin = reconstruction.opt_error_jacobian(x0,myrecon,False)
-    warned = 'Frozen-source step failed' in out.getvalue()
+    warned = ('Frozen-source step failed at the Jacobian center' if fail_at == 'center'
+              else 'Frozen-source step failed for Jacobian column') in out.getvalue()
     mp_q.put([warned, abs(jac_lin-jac_full).max()/abs(jac_full).max()])
     oftpy_dump_cov()
 
 
 @pytest.mark.coverage
-def test_fixed_boundary_jacobian_fallback():
+@pytest.mark.parametrize("fail_at", ('center','columns'))
+def test_fixed_boundary_jacobian_fallback(fail_at):
     '''Python reconstruction Jacobian (`opt_error_jacobian`) with `settings.linearized_jacobian` when the
-    frozen-source step at the Jacobian center fails: differences against the failure error would be meaningless,
-    so the Jacobian must fall back to full solves (with a warning) and match the full-solve Jacobian.'''
-    results = mp_run(run_fixed_jacobian_fallback_case,())
+    frozen-source step at the Jacobian center fails, or the steps of its columns fail: differences against the
+    failure error would be meaningless, so the Jacobian must fall back to full solves (with a warning) and match
+    the full-solve Jacobian.'''
+    results = mp_run(run_fixed_jacobian_fallback_case,(fail_at,))
     assert results is not None, "FAILED: error in solve!"
     warned, jac_diff = results
     assert warned

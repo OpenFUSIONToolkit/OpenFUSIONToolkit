@@ -2360,7 +2360,7 @@ type(oft_lag_bginterp), target :: psi_geval
 real(8) :: goptmp(3,3),pt(2),v,pmax,pmin,dpnorm,curr
 real(8) :: opoint(2),R0_in,f(3),Z0_in,Z0_tmp,estored
 REAL(8) :: nl_res,psimax,ffp_scale_in,ffp_scale_prev,itor,pnorm0,pnormp,itor_ffp,itor_press,dflux_ffp,dflux_dffp
-REAL(8) :: ffp_step,fsamp,f2samp,f2drop
+REAL(8) :: ffp_step,ffp_step0,fsamp,f2samp,f2drop
 REAL(8) :: R0_tmp,R0_hist(2),gpsi0(3),gpsi1(3),gpsi2(3),t0,t1
 REAL(8) :: param_mat(3,3),mat_save(2,2),param_vec(3),param_rhs(3)
 REAL(r8), POINTER :: saddle_save(:,:)
@@ -2668,19 +2668,20 @@ DO i=1,nits
           ! dflux varies with |F| = SQRT(F0^2 + ffp_scale*f), so the linear step can overshoot and drive F^2
           ! negative: limit it so F^2 falls by at most 75% at any flux on [psi_LCFS,psi_axis], and not below
           ! (F0/10)^2. A target that needs a smaller F^2 keeps the step limited, which blocks convergence (the
-          ! solve fails on "maxits")
+          ! solve fails on "maxits"); a limit that costs less than 1E-6 of dflux (round-off steps of a met
+          ! target, from a state already below the floor) does not
           IF(equil%mode==1)THEN
+            ffp_step0=ffp_step
             DO j=0,100
               fsamp=equil%I%f(equil%plasma_bounds(1)+(equil%plasma_bounds(2)-equil%plasma_bounds(1))*REAL(j,8)/1.d2)
               f2samp=equil%ffp_scale*fsamp+equil%I%f_offset**2
               IF(ffp_step*fsamp<0.d0)THEN
                 f2drop=MAX(0.d0,f2samp-MAX(0.25d0*f2samp,1.d-2*equil%I%f_offset**2)) ! Largest allowed decrease
-                IF(ABS(ffp_step*fsamp)>f2drop)THEN
-                  ffp_step=SIGN(f2drop/ABS(fsamp),ffp_step)
-                  dflux_limited=.TRUE.
-                END IF
+                IF(ABS(ffp_step*fsamp)>f2drop)ffp_step=SIGN(f2drop/ABS(fsamp),ffp_step)
               END IF
             END DO
+            IF(ABS(dflux_dffp*(ffp_step0-ffp_step))>1.d-6*MAX(ABS(equil%dflux_target),ABS(dflux_ffp),TINY(1.d0))) &
+              dflux_limited=.TRUE.
           END IF
           param_rhs(2)=dflux_dffp*(equil%ffp_scale+ffp_step)
           param_mat(2,:)=[dflux_dffp,0.d0,0.d0]

@@ -939,6 +939,12 @@ class reconstruction():
             cof_diff = max(recon_obj.settings.dx_min,recon_obj.settings.dx*abs(cof_val))
             cof_tmp[i] += cof_diff
             pert_err = reconstruction._opt_eval(cof_tmp,recon_obj,True,linear)
+            if linear and (pert_err is recon_obj._fail_error):
+                # A difference against the failure error would be meaningless, so use a full solve for this column
+                oft_warning('Frozen-source step failed for Jacobian column {0}, using a full solve'.format(i))
+                recon_obj._tMaker_obj.replace_eq(center_EQ)
+                pert_err = reconstruction._opt_eval(cof_tmp,recon_obj,True,False)
+                linear = False
             jac[:,i] = (pert_err-(center_err_lin if linear else center_err))/cof_diff
             recon_obj._tMaker_obj.replace_eq(center_EQ)
         return jac
