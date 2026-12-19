@@ -160,3 +160,100 @@ def test_fixed_boundary_recon(case,linearized):
     assert abs(F0_ratio-1.0) < 1.E-2
     if case == 'estore':
         assert abs(W_ratio-1.0) < 5.E-3
+
+
+def setup_fixed_reference():
+    '''Fixed-boundary model of `run_fixed_recon_case`, solved with Ip and Ip_ratio targets'''
+    LCFS_contour = create_isoflux(80,0.42,0.0,0.15,1.4,0.4)
+    gs_mesh = gs_Domain()
+    gs_mesh.define_region('plasma',0.015,'plasma')
+    gs_mesh.add_polygon(LCFS_contour,'plasma')
+    mesh_pts, mesh_lc, _ = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.settings.free_boundary = False
+    mygs.settings.nl_tol = 1.E-9
+    F0 = 0.10752
+    mygs.setup_model(mesh_pts, mesh_lc, order=2, F0=F0)
+    mygs.set_profiles(ffp_prof=create_power_flux_fun(40,1.5,2.0),foffset=F0,pp_prof=create_power_flux_fun(40,2.0,1.5))
+    mygs.set_targets(Ip=120.E3,Ip_ratio=1.0)
+    mygs.init_psi()
+    mygs.solve()
+    return myOFT, mygs
+
+
+def run_fixed_dflux_case(dflux_factor,mp_q):
+    _, mygs = setup_fixed_reference()
+    Ip, _, _, _, dflux_ref, _, _ = mygs.get_globals()
+    dflux_target = dflux_factor*dflux_ref
+    mygs.set_targets(Ip=Ip,Dflux=dflux_target)
+    try:
+        mygs.solve()
+    except ValueError:
+        mp_q.put(None)
+        return
+    _, _, _, _, dflux, _, _ = mygs.get_globals()
+    mp_q.put([dflux/dflux_target])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("dflux_factor", (-2.0,-2.25))
+def test_fixed_boundary_dflux_diamagnetic(dflux_factor):
+    '''Nonlinear solve with Ip and diamagnetic flux targets, where the target reverses the paramagnetic flux of
+    the reference equilibrium. The diamagnetic flux varies as |F| = (F0^2 + ffp_scale*f)^(1/2), so an unlimited
+    linear update of ffp_scale overshoots the target and drives F^2 negative (non-finite source); the limited
+    update must converge to the target, including one close to the largest reachable (about -2.3 times the
+    reference).'''
+    results = mp_run(run_fixed_dflux_case,(dflux_factor,))
+    assert results is not None, "FAILED: error in solve!"
+    assert abs(results[0]-1.0) < 1.E-6
+
+
+@pytest.mark.coverage
+def test_fixed_boundary_dflux_unreachable():
+    '''Nonlinear solve with a diamagnetic flux target that would need F^2 < 0 in the plasma (four times the
+    reference flux, reversed): the limited update must not converge to a different flux, so the solve fails.'''
+    results = mp_run(run_fixed_dflux_case,(-4.0,))
+    assert results is None
+
+
+def run_fixed_jacobian_fallback_case(mp_q):
+    import io
+    import contextlib
+    _, mygs = setup_fixed_reference()
+    mygs.set_targets(Ip=120.E3)  # Leave p_scale free (an Ip_ratio target would set it in the solve)
+    mygs.solve()
+    myrecon = reconstruction(mygs)
+    myrecon.set_Ip(120.E3,1.2E3)
+    for pt in [[0.40,0.0],[0.44,0.0]]:
+        myrecon.add_pressure(pt,1.0,0.01)
+    myrecon.settings.fitF = False
+    myrecon.settings.fitP = False
+    myrecon.settings.fit_Pscale = True
+    myrecon.setup_constraints()
+    x0, _ = myrecon.setup_get_opt()
+    jac_full = reconstruction.opt_error_jacobian(x0,myrecon,False)
+    # Force every frozen-source step to fail, starting with the one at the Jacobian center
+    def failed_lin_solve():
+        raise ValueError('Forced frozen-source step failure')
+    mygs.lin_solve = failed_lin_solve
+    myrecon.settings.linearized_jacobian = True
+    out = io.StringIO()  # oft_warning prints the warning
+    with contextlib.redirect_stdout(out):
+        jac_lin = reconstruction.opt_error_jacobian(x0,myrecon,False)
+    warned = 'Frozen-source step failed' in out.getvalue()
+    mp_q.put([warned, abs(jac_lin-jac_full).max()/abs(jac_full).max()])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_fixed_boundary_jacobian_fallback():
+    '''Python reconstruction Jacobian (`opt_error_jacobian`) with `settings.linearized_jacobian` when the
+    frozen-source step at the Jacobian center fails: differences against the failure error would be meaningless,
+    so the Jacobian must fall back to full solves (with a warning) and match the full-solve Jacobian.'''
+    results = mp_run(run_fixed_jacobian_fallback_case,())
+    assert results is not None, "FAILED: error in solve!"
+    warned, jac_diff = results
+    assert warned
+    assert jac_diff < 1.E-8

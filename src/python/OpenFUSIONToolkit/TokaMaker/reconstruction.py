@@ -923,13 +923,18 @@ class reconstruction():
         center_err = reconstruction.opt_error(cofs,recon_obj,True)
         # R0 and Z0 targets lead the DoF vector (see `opt_get_dofs`)
         n_nonlinear = int(recon_obj.settings.fitR0) + int(recon_obj.settings.fitZ0)
-        if recon_obj.settings.linearized_jacobian and (len(cofs) > n_nonlinear):
+        use_linear = recon_obj.settings.linearized_jacobian and (len(cofs) > n_nonlinear)
+        if use_linear:
             # Center for linearized columns: one frozen-source step from the converged center (a fixed point to the solver tolerance)
             recon_obj._tMaker_obj.replace_eq(center_EQ)
             center_err_lin = reconstruction._opt_eval(cofs,recon_obj,True,True)
             recon_obj._tMaker_obj.replace_eq(center_EQ)
+            if center_err_lin is recon_obj._fail_error:
+                # Differences against the failure error would be meaningless, so use full solves for every column
+                oft_warning('Frozen-source step failed at the Jacobian center, using full solves for this Jacobian')
+                use_linear = False
         for i, cof_val in enumerate(cofs):
-            linear = recon_obj.settings.linearized_jacobian and (i >= n_nonlinear)
+            linear = use_linear and (i >= n_nonlinear)
             cof_tmp = cofs.copy()
             cof_diff = max(recon_obj.settings.dx_min,recon_obj.settings.dx*abs(cof_val))
             cof_tmp[i] += cof_diff

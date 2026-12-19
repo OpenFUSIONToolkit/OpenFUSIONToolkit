@@ -318,10 +318,6 @@ IF(fit_Pscale.AND.gs%pax_target>0.d0)THEN
   CALL oft_warn('P_norm adjustment requested, disabling P_ax target')
 END IF
 !---Other P' scale targets set p_scale in the solve, overriding the fitted value
-IF(fit_Pscale.AND.gs%estore_target>0.d0)THEN
-  fit_Pscale=.FALSE.
-  CALL oft_warn('P_norm adjustment requested with a stored energy target, fitting the target instead')
-END IF
 IF(fit_Pscale.AND.gs%Ip_ratio_target>-1.d98)THEN
   gs%Ip_ratio_target=-1.d99
   CALL oft_warn('P_norm adjustment requested, disabling Ip_ratio target')
@@ -329,6 +325,25 @@ END IF
 IF(fit_Pscale.AND.gs%dflux_target>-1.d98)THEN
   gs%dflux_target=-1.d99
   CALL oft_warn('P_norm adjustment requested, disabling Dflux target')
+END IF
+!---The solve ignores an R0 target in favor of the other P' scale targets, which would freeze the fitted R0
+IF(fit_R0.AND.((gs%estore_target>0.d0).OR.(gs%dflux_target>-1.d98).OR.(gs%pax_target>0.d0) &
+  .OR.(gs%Ip_ratio_target>-1.d98)))THEN
+  gs%estore_target=-1.d0
+  gs%dflux_target=-1.d99
+  gs%pax_target=-1.d0
+  gs%Ip_ratio_target=-1.d99
+  CALL oft_warn('R0 fitting requested, disabling stored energy, Dflux, P_ax and Ip_ratio targets')
+END IF
+!---A stored energy target is fitted as a coefficient, so drop it here if the solve would ignore it for
+!---a conflicting P' scale target (see gs_solve); otherwise its Jacobian column would always be zero
+IF(gs%estore_target>0.d0.AND.((gs%dflux_target>-1.d98).OR.(gs%pax_target>0.d0).OR.(gs%Ip_ratio_target>-1.d98)))THEN
+  gs%estore_target=-1.d0
+  CALL oft_warn('Conflicting pressure targets specified, ignoring stored energy target')
+END IF
+IF(fit_Pscale.AND.gs%estore_target>0.d0)THEN
+  fit_Pscale=.FALSE.
+  CALL oft_warn('P_norm adjustment requested with a stored energy target, fitting the target instead')
 END IF
 !---Load constraints
 gs_active=>gs
@@ -418,7 +433,7 @@ IF(fit_coils)THEN
 END IF
 IF(fit_F0)THEN
   cofs(offset+1) = gs_active%I%f_offset
-  cofs_scale(offset+1) = 1.0/ABS(gs_active%I%f_offset)
+  cofs_scale(offset+1) = 1.d0/MAX(ABS(gs_active%I%f_offset),1.d-2) ! Floor: F0 may start at zero
   offset = offset+1
 END IF
 !---Count constraints
