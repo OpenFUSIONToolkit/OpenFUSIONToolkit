@@ -139,7 +139,9 @@ def run_fixed_recon_case(case,linearized,mp_q):
     myrecon.reconstruct(linearized_fit=linearized,maxits=40)
     Ip, _, _, _, _, _, _ = mygs.get_globals()
     _, F, _, _, _ = mygs.get_profiles(psi=np.r_[1.0])
-    mp_q.put([Ip/Ip_ref, abs(F[0])/F0, mygs.get_stats()['W_MHD']/W_ref])
+    # Targets after the fit: the fitted Ip target, and no Ip_ratio target (it would override the fitted p_scale)
+    targets = mygs.get_targets()
+    mp_q.put([Ip/Ip_ref, abs(F[0])/F0, mygs.get_stats()['W_MHD']/W_ref, targets['Ip']/Ip, 'Ip_ratio' in targets])
     oftpy_dump_cov()
 
 
@@ -151,10 +153,13 @@ def test_fixed_boundary_recon(case,linearized):
     flux and pressure measurements. The fit adjusts the Ip target and either the pressure scale, F0 as well, or a
     stored energy target in place of the pressure scale, starting 3-10% away from the reference equilibrium, with
     Jacobian columns from full solves or from single frozen-source steps (`linearized_fit`). The fitted Ip,
-    F0 and stored energy must return close to the reference values.'''
+    F0 and stored energy must return close to the reference values, and the Python targets must match the fit
+    (fitted Ip target, Ip_ratio target disabled for the fitted pressure scale).'''
     results = mp_run(run_fixed_recon_case,(case,linearized))
     assert results is not None, "FAILED: error in solve!"
-    Ip_ratio, F0_ratio, W_ratio = results
+    Ip_ratio, F0_ratio, W_ratio, Ip_target_ratio, has_Ip_ratio = results
+    assert abs(Ip_target_ratio-1.0) < 1.E-6
+    assert not has_Ip_ratio
     print("Ip/Ip_ref = {0:.6F}, F0/F0_ref = {1:.6F}, W/W_ref = {2:.6F}".format(Ip_ratio,F0_ratio,W_ratio))
     assert abs(Ip_ratio-1.0) < 5.E-3
     assert abs(F0_ratio-1.0) < 1.E-2

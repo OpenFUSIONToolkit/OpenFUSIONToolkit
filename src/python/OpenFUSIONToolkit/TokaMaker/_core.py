@@ -1509,6 +1509,23 @@ class TokaMaker():
         if error_string.value != b'':
             raise Exception(error_string.value)
 
+    def _sync_targets(self):
+        r'''! Update the cached global targets from the Fortran object
+
+        The reconstruction fit changes targets on the Fortran side (fitted values, and targets disabled when
+        they conflict with fitted quantities), so the cache is refreshed afterwards to keep `get_targets`,
+        `set_targets(...,retain_previous=True)` and equilibrium copies consistent with the solver.
+        '''
+        targets = numpy.zeros((7,), dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_get_targets(self._tMaker_ptr,targets,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        values = [None if val < -1.E98 else float(val) for val in targets]
+        (self._tMaker_equil._Ip_target, self._tMaker_equil._Ip_ratio_target, self._tMaker_equil._pax_target,
+         self._tMaker_equil._estored_target, self._tMaker_equil._dflux_target, self._tMaker_equil._R0_target,
+         self._tMaker_equil._Z0_target) = values
+
     def get_targets(self):
         r'''! Get global target values
 
@@ -3188,12 +3205,12 @@ class TokaMaker_equilibrium():
     @property
     def R0_target(self):
         r'''! Magnetic axis radial position target'''
-        return self._R0_target.value if self._R0_target is not None else None
+        return self._R0_target
 
     @property
     def Z0_target(self):
         r'''! Magnetic axis vertical position target'''
-        return self._Z0_target.value if self._Z0_target is not None else None
+        return self._Z0_target
 
     @property
     def Isoflux_constraints(self):

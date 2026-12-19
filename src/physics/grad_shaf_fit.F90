@@ -198,6 +198,8 @@ LOGICAL, PRIVATE :: fit_I = .TRUE. !< Needs docs
 LOGICAL, PRIVATE :: fit_P = .TRUE. !< Needs docs
 LOGICAL, PRIVATE :: fit_Pscale = .TRUE. !< Needs docs
 LOGICAL, PRIVATE :: fit_FFPscale = .FALSE. !< Needs docs
+LOGICAL, PRIVATE :: fit_Ip_target = .FALSE. !< Fit the plasma current target (set once per fit, as trial values can disable it)?
+LOGICAL, PRIVATE :: fit_estore_target = .FALSE. !< Fit the stored energy target (set once per fit, as trial values can disable it)?
 LOGICAL, PRIVATE :: fit_R0 = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fit_Z0 = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fit_coils = .FALSE. !< Needs docs
@@ -345,6 +347,9 @@ IF(fit_Pscale.AND.gs%estore_target>0.d0)THEN
   fit_Pscale=.FALSE.
   CALL oft_warn('P_norm adjustment requested with a stored energy target, fitting the target instead')
 END IF
+!---Coefficient slots for targets, fixed for the whole fit
+fit_Ip_target=(gs%Ip_target>0.d0)
+fit_estore_target=(gs%estore_target>0.d0).AND.(.NOT.(fit_R0.OR.fit_Pscale))
 !---Load constraints
 gs_active=>gs
 WRITE(*,*)
@@ -353,7 +358,7 @@ CALL fit_load(inpath,conlist)
 !---Count coefficients
 ncofs=0
 IF(gs%device%free)THEN
-  IF(fit_FFPscale.OR.(gs_active%Ip_target>0.d0))ncofs = ncofs+1
+  IF(fit_FFPscale.OR.fit_Ip_target)ncofs = ncofs+1
 ELSE
   ncofs=ncofs+1
   IF(fit_FFPscale)CALL oft_abort('Lambda cannot be fit in fixed boundary mode.', &
@@ -362,7 +367,7 @@ END IF
 IF(gs_active%I%ndofs>0.AND.fit_I)THEN
   ncofs = ncofs+gs_active%I%ndofs
 END IF
-IF(fit_Pscale.OR.fit_R0.OR.(gs_active%estore_target>0.d0))ncofs = ncofs+1
+IF(fit_Pscale.OR.fit_R0.OR.fit_estore_target)ncofs = ncofs+1
 IF(fit_Z0)ncofs = ncofs + 1
 IF(gs_active%P%ndofs>0.AND.fit_P)THEN
   ncofs = ncofs+gs_active%P%ndofs
@@ -378,13 +383,13 @@ IF(gs%device%free)THEN
   IF(fit_FFPscale)THEN
     offset=1
     cofs(1)=gs_active%ffp_scale
-  ELSE IF(gs_active%Ip_target>0.d0)THEN
+  ELSE IF(fit_Ip_target)THEN
     offset=1
     cofs(1)=gs_active%Ip_target
   END IF
 ELSE
   offset=1
-  IF(gs_active%Ip_target>0.d0)THEN
+  IF(fit_Ip_target)THEN
     cofs(1)=gs_active%Ip_target
   ELSE
     cofs(1)=gs_active%psiscale
@@ -406,7 +411,7 @@ ELSE IF(fit_Pscale)THEN
   cofs(offset+1)=gs_active%p_scale
   cofs_scale(offset+1)=1.d0/MAX(gs_active%p_scale,1.d-2)
   offset=offset+1
-ELSE IF(gs_active%estore_target>0.d0)THEN
+ELSE IF(fit_estore_target)THEN
   cofs(offset+1)=gs_active%estore_target
   cofs_scale(offset+1)=1.d0/MAX(gs_active%estore_target,1.d-2)
   offset=offset+1
@@ -699,13 +704,13 @@ IF(iflag==1)THEN
     IF(fit_FFPscale)THEN
       offset=1
       gs_active%ffp_scale=cofs(1)
-    ELSE IF(gs_active%Ip_target>0.d0)THEN
+    ELSE IF(fit_Ip_target)THEN
       offset=1
       gs_active%Ip_target=cofs(1)
     END IF
   ELSE
     offset=1
-    IF(gs_active%Ip_target>0.d0)THEN
+    IF(fit_Ip_target)THEN
       gs_active%Ip_target=cofs(1)
     ELSE
       gs_active%psiscale=cofs(1)
@@ -735,7 +740,7 @@ IF(iflag==1)THEN
   ELSE IF(fit_Pscale)THEN
     gs_active%p_scale=cofs(offset+1)
     offset=offset+1
-  ELSE IF(gs_active%estore_target>0.d0)THEN
+  ELSE IF(fit_estore_target)THEN
     gs_active%estore_target=cofs(offset+1)
     offset=offset+1
   END IF
@@ -831,12 +836,12 @@ IF(iflag==1)THEN
     IF(gs_active%device%free)THEN
       IF(fit_FFPscale)THEN
         offset=offset+1
-      ELSE IF(gs_active%Ip_target>0.d0)THEN
+      ELSE IF(fit_Ip_target)THEN
         WRITE(*,'(2A,ES11.3)')oft_indent,'Ip_target       =',gs_active%Ip_target/mu0
         offset=offset+1
       END IF
     ELSE
-      IF(gs_active%Ip_target>0.d0)THEN
+      IF(fit_Ip_target)THEN
         WRITE(*,'(2A,ES11.3)')oft_indent,'Ip_target       =',gs_active%Ip_target/mu0
       ELSE
         WRITE(*,'(2A,ES11.3)')oft_indent,'Psi_scale         =',gs_active%psiscale
@@ -852,7 +857,7 @@ IF(iflag==1)THEN
       WRITE(*,*)
       offset = je
     END IF
-    IF(fit_Pscale.OR.fit_R0.OR.(gs_active%estore_target>0.d0))offset=offset+1
+    IF(fit_Pscale.OR.fit_R0.OR.fit_estore_target)offset=offset+1
     IF(fit_Z0)offset=offset+1
     IF(gs_active%P%ndofs>0.AND.fit_P)THEN
       js = offset; je = offset+gs_active%P%ndofs
@@ -920,7 +925,7 @@ ELSE
       jac_mat(:,offset+1)=(jac_mat(:,offset+1)-err)/dx
       gs_active%ffp_scale=cofs(offset+1)
       offset=1
-    ELSE IF(gs_active%Ip_target>0.d0)THEN
+    ELSE IF(fit_Ip_target)THEN
       CALL reset_eq
       dx = dxi/cofs_scale(offset+1)
       gs_active%Ip_target=cofs(offset+1) + dx
@@ -930,7 +935,7 @@ ELSE
       offset=1
     END IF
   ELSE
-    IF(gs_active%Ip_target>0.d0)THEN
+    IF(fit_Ip_target)THEN
       CALL reset_eq
       dx = dxi/cofs_scale(offset+1)
       gs_active%Ip_target=cofs(offset+1) + dx
@@ -992,7 +997,7 @@ ELSE
     jac_mat(:,offset+1)=(jac_mat(:,offset+1)-err)/dx
     gs_active%p_scale=cofs(offset+1)
     offset=offset+1
-  ELSE IF(gs_active%estore_target>0.d0)THEN
+  ELSE IF(fit_estore_target)THEN
     CALL reset_eq
     dx = dxi/cofs_scale(offset+1)
     gs_active%estore_target=cofs(offset+1) + dx
@@ -1090,13 +1095,35 @@ INTEGER(4), INTENT(in) :: m
 REAL(8), INTENT(inout) :: err(m)
 INTEGER(4), INTENT(out) :: ierr
 INTEGER(4) :: i
-REAL(8) :: ffp_scalein
+REAL(8) :: ffp_scalein,state_save(3),bounds_save(2)
+REAL(8), ALLOCATABLE :: currs_save(:)
 LOGICAL :: pm_save
+CLASS(oft_vector), POINTER :: psi_save
 !---
 ffp_scalein=gs_active%ffp_scale
 pm_save=oft_env%pm; oft_env%pm=fit_pm
 IF(linear)THEN
+  !---Save the starting state, so a failed frozen-source step can be retried with a full solve
+  NULLIFY(psi_save)
+  CALL gs_active%psi%new(psi_save)
+  CALL psi_save%add(0.d0,1.d0,gs_active%psi)
+  state_save=[gs_active%ffp_scale,gs_active%p_scale,gs_active%vcontrol_val]
+  bounds_save=gs_active%plasma_bounds
+  ALLOCATE(currs_save(gs_active%device%ncoils))
+  currs_save=gs_active%coil_currs(1:gs_active%device%ncoils)
   call gs_active%device%lin_solve(gs_active,ierr)
+  IF(ierr<0)THEN
+    CALL oft_warn('Linearized step failed ('//TRIM(gs_err_reason(ierr))//'), using a full solve for this Jacobian column')
+    CALL gs_active%psi%add(0.d0,1.d0,psi_save)
+    gs_active%ffp_scale=state_save(1)
+    gs_active%p_scale=state_save(2)
+    gs_active%vcontrol_val=state_save(3)
+    gs_active%plasma_bounds=bounds_save
+    gs_active%coil_currs(1:gs_active%device%ncoils)=currs_save
+    call gs_active%device%solve(gs_active,ierr)
+  END IF
+  CALL psi_save%delete
+  DEALLOCATE(psi_save,currs_save)
 ELSE
   call gs_active%device%solve(gs_active,ierr)
 END IF

@@ -2309,6 +2309,30 @@ tMaker_obj%gs_equil%ip_target=ip_target*mu0
 tMaker_obj%gs_equil%ip_ratio_target=ip_ratio_target
 END SUBROUTINE tokamaker_set_targets
 !---------------------------------------------------------------------------------
+!> Gets the global targets of a TokaMaker instance (`-1.E99` for each disabled target)
+!!
+!! Targets are in the units of @ref tokamaker_set_targets. Reconstructions change some of them (fitted and
+!! conflicting targets), so they are read back afterwards.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_get_targets(tMaker_ptr,targets,error_str) BIND(C,NAME="tokamaker_get_targets")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< TokaMaker instance
+REAL(c_double), INTENT(out) :: targets(7) !< Ip, Ip_ratio, pax, estore, dflux, R0, Z0 targets
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+targets=-1.d99
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+ASSOCIATE(eq=>tMaker_obj%gs_equil)
+IF(eq%Ip_target>0.d0)targets(1)=eq%Ip_target/mu0
+IF(eq%Ip_ratio_target>-1.d98)targets(2)=eq%Ip_ratio_target
+IF(eq%pax_target>0.d0)targets(3)=eq%pax_target/mu0
+IF(eq%estore_target>0.d0)targets(4)=eq%estore_target/mu0
+IF(eq%dflux_target>-1.d98)targets(5)=eq%dflux_target
+IF(eq%R0_target>0.d0)targets(6)=eq%R0_target
+IF(eq%Z0_target>-1.d98)targets(7)=eq%Z0_target
+END ASSOCIATE
+END SUBROUTINE tokamaker_get_targets
+!---------------------------------------------------------------------------------
 !> Sets isoflux targets for a TokaMaker instance
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_set_isoflux(tMaker_ptr,targets,ref_points,weights,ntargets,grad_wt_lim,error_str) BIND(C,NAME="tokamaker_set_isoflux")
