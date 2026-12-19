@@ -79,6 +79,8 @@ type, extends(oft_noop_matrix) :: tMaker_td_mat
     integer(4), pointer, dimension(:) :: ax_nodes => NULL() !< List of nodes defining O-point flux
     real(8), pointer, dimension(:,:) :: lim_vals => NULL() !< Basis function values for limiter nodes
     real(8), pointer, dimension(:,:) :: ax_vals => NULL() !< Basis function values for O-point nodes
+    real(8), pointer, dimension(:) :: lim_wts => NULL() !< Interpolation weights of \f$ \psi_{LCFS} \f$ at `lim_nodes`
+    real(8), pointer, dimension(:) :: ax_wts => NULL() !< Interpolation weights of \f$ \psi_{axis} \f$ at `ax_nodes`
     class(oft_matrix), pointer :: mat => NULL() !< Plasma contribution to the Jacobian (FE space only)
     type(oft_tmaker_td_mfop), pointer :: mfop => NULL() !< Time-advance operator (provides vacuum operator and coils)
 contains
@@ -139,6 +141,23 @@ CONTAINS
   PROCEDURE :: delete => gs_woodbury_delete
 END TYPE gs_woodbury_solver
 !---------------------------------------------------------------------------------
+!> Direct preconditioner for the time-advance Jacobian (@ref tMaker_td_mat)
+!!
+!! The vacuum/conductor/coil operator and the sparse plasma Jacobian (with its coil columns) are assembled in
+!! the pattern of the vacuum operator and factored, and the bound terms are applied by a Woodbury correction,
+!! so this is the exact inverse of the operator applied by @ref apply_gs_mat.
+!---------------------------------------------------------------------------------
+TYPE, EXTENDS(oft_solver) :: tMaker_td_dpre
+  CLASS(oft_matrix), POINTER :: jac => NULL() !< Assembled operator (without the bound terms)
+  TYPE(oft_lusolver) :: lu !< Factorization of `jac`
+  TYPE(gs_woodbury_solver) :: wood !< Woodbury correction for the bound terms
+CONTAINS
+  !> Apply the preconditioner
+  PROCEDURE :: apply => td_dpre_apply
+  !> Destroy the preconditioner
+  PROCEDURE :: delete => td_dpre_delete
+END TYPE tMaker_td_dpre
+!---------------------------------------------------------------------------------
 !> Shift-invert operator for the linearized system with plasma inertia
 !!
 !! The quadratic eigenvalue problem \f$ K x = \mu M_{\sigma} x - \mu^2 M_{\rho} x \f$, with
@@ -172,8 +191,8 @@ type :: oft_tmaker_td
     TYPE(oft_mf_matrix), POINTER :: mfmat => NULL() !< Matrix free Jacobian operator
     TYPE(tMaker_td_mat), POINTER :: adv_op => NULL() !< Preconditioner operator
     type(oft_native_gmres_solver), POINTER :: mf_solver => NULL() !< Outer linear solver
-    type(oft_native_gmres_solver), POINTER :: pre_solver => NULL() !< Full preconditioner
     TYPE(oft_lusolver), POINTER :: vac_pre => NULL() !< Preconditioner using vacuum operator
+    TYPE(tMaker_td_dpre), POINTER :: dpre => NULL() !< Direct preconditioner with plasma terms
     type(oft_nksolver) :: nksolver !< Newton-Krylov solver for time-advance
     integer(i4) :: nextrap !< Needs Docs
     real(r8), allocatable, dimension(:) :: extrapt !< Needs Docs
@@ -199,7 +218,7 @@ TYPE(gs_equil), TARGET, INTENT(inout) :: eq_in !< Needs Docs
 REAL(8), INTENT(in) :: dt !< Needs Docs
 REAL(8), INTENT(in) :: lin_tol !< Needs Docs
 REAL(8), INTENT(in) :: nl_tol !< Needs Docs
-LOGICAL, INTENT(in) :: pre_plasma !< Needs Docs
+LOGICAL, INTENT(in) :: pre_plasma !< Include the plasma in the preconditioner (direct solve of the linearized operator at setup)?
 INTEGER(4) :: i,j,k,ierr,io_unit,npts,iostat
 LOGICAL :: file_exists
 LOGICAL, ALLOCATABLE, DIMENSION(:) :: vel_bc
@@ -284,16 +303,13 @@ self%mf_solver%pm=oft_env%pm
 ! Setup preconditioner
 ! CALL create_diag_pre(self%mf_solver%pre)
 ! self%mf_solver%pre%A=>dels
+!---With plasma terms: direct solve of the linearized operator at setup (@ref tMaker_td_dpre)
 IF(pre_plasma.AND.(self%mfop%gs_device%region_info%nnonaxi<=0))THEN
     ALLOCATE(self%adv_op)
     CALL build_jop(self%mfop,self%adv_op,self%psi_sol)
-    ALLOCATE(self%pre_solver)
-    self%pre_solver%A=>self%adv_op
-    self%pre_solver%its=5
-    self%pre_solver%nrits=5
-    self%pre_solver%pre=>self%vac_pre
-    !
-    self%mf_solver%pre=>self%pre_solver
+    ALLOCATE(self%dpre)
+    CALL td_dpre_build(self%dpre,self%adv_op,self%psi_sol)
+    self%mf_solver%pre=>self%dpre
 ELSE
     self%mf_solver%pre=>self%vac_pre
 END IF
@@ -348,9 +364,9 @@ IF(ASSOCIATED(self%rhs))THEN
     CALL self%vac_pre%delete()
     CALL self%mf_solver%delete()
     DEALLOCATE(self%mf_solver,self%vac_pre)
-    IF(ASSOCIATED(self%pre_solver))THEN
-        CALL self%pre_solver%delete()
-        DEALLOCATE(self%pre_solver)
+    IF(ASSOCIATED(self%dpre))THEN
+        CALL self%dpre%delete()
+        DEALLOCATE(self%dpre)
     END IF
     !
     CALL self%nksolver%delete()
@@ -380,6 +396,7 @@ IF(dt/=self%mfop%dt)THEN
     self%mfop%dt=dt
     CALL build_vac_op(self%mfop,self%mfop%vac_op)
     IF(ASSOCIATED(self%adv_op))CALL build_jop(self%mfop,self%adv_op,self%psi_sol)
+    IF(ASSOCIATED(self%dpre))CALL td_dpre_build(self%dpre,self%adv_op,self%psi_sol)
     CALL self%vac_pre%update(.TRUE.)
 END IF
 !
@@ -426,6 +443,7 @@ DO j=1,4
         self%mfop%dt=self%mfop%dt/2.d0
         CALL build_vac_op(self%mfop,self%mfop%vac_op)
         IF(ASSOCIATED(self%adv_op))CALL build_jop(self%mfop,self%adv_op,self%psi_sol)
+        IF(ASSOCIATED(self%dpre))CALL td_dpre_build(self%dpre,self%adv_op,self%psi_sol)
         CALL self%vac_pre%update(.TRUE.)
         CALL apply_rhs(self%mfop,self%psi_sol,self%rhs)
         CALL self%mfop%gs_device%zerob_bc%apply(self%rhs) ! TODO: Is this needed?
@@ -1149,6 +1167,8 @@ IF(ASSOCIATED(self%lim_nodes))DEALLOCATE(self%lim_nodes)
 IF(ASSOCIATED(self%lim_vals))DEALLOCATE(self%lim_vals)
 IF(ASSOCIATED(self%ax_nodes))DEALLOCATE(self%ax_nodes)
 IF(ASSOCIATED(self%ax_vals))DEALLOCATE(self%ax_vals)
+IF(ASSOCIATED(self%lim_wts))DEALLOCATE(self%lim_wts)
+IF(ASSOCIATED(self%ax_wts))DEALLOCATE(self%ax_wts)
 end subroutine delete_gs_mat
 ! !------------------------------------------------------------------------------
 ! !> Needs docs
@@ -1296,6 +1316,7 @@ END IF
 !------------------------------------------------------------------------------
 IF(.NOT.ASSOCIATED(mat%mat))THEN
     CALL gs_mat_create(self%gs_device%fe_rep,mat%mat)
+    ALLOCATE(mat%lim_wts(lag_rep%nce),mat%ax_wts(lag_rep%nce))
     ALLOCATE(mat%lim_nodes(lag_rep%nce),mat%lim_vals(lag_rep%ne,lag_rep%nce))
     ALLOCATE(mat%ax_nodes(lag_rep%nce),mat%ax_vals(lag_rep%ne,lag_rep%nce))
     mat%lim_vals=0.d0
@@ -1449,6 +1470,8 @@ do i=1,mesh%nc
 end do
 deallocate(j,rop,lop,lim_loc,ax_loc,cut_pts,cut_wts)
 !$omp end parallel
+mat%lim_wts=lim_weights
+mat%ax_wts=ax_weights
 DEALLOCATE(pol_vals,lim_weights,ax_weights)
 ! !---Set diagonal entries for dirichlet rows
 ! ALLOCATE(lop(1,1),j(1))
@@ -2122,6 +2145,145 @@ NULLIFY(self%pre)
 self%initialized=.FALSE.
 DEBUG_STACK_POP
 END SUBROUTINE gs_woodbury_delete
+!------------------------------------------------------------------------------
+!> Build (or rebuild) the direct preconditioner from the plasma Jacobian of @ref build_jop
+!------------------------------------------------------------------------------
+SUBROUTINE td_dpre_build(self,adv_op,template)
+CLASS(tMaker_td_dpre), TARGET, INTENT(inout) :: self !< Preconditioner object
+TYPE(tMaker_td_mat), INTENT(inout) :: adv_op !< Time-advance Jacobian (plasma terms from @ref build_jop)
+CLASS(oft_vector), INTENT(inout) :: template !< Template vector of the solution space
+INTEGER(i4) :: i,k,n,ne,ncoils,ierr,ii(1),jj(1)
+REAL(r8) :: vk,t0
+REAL(r8), POINTER, DIMENSION(:) :: vals,cvals
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: rvals
+TYPE(oft_vector_ptr) :: u(2),v(2)
+CLASS(oft_vector), POINTER :: fe_a,fe_b
+TYPE(gs_factory), POINTER :: device
+DEBUG_STACK_PUSH
+t0=omp_get_wtime()
+device=>adv_op%mfop%gs_device
+ne=device%fe_rep%ne
+ncoils=0
+IF(template%n>ne)ncoils=device%ncoils
+!---Vacuum/conductor/coil operator
+IF(ASSOCIATED(self%jac))THEN
+  CALL self%wood%delete()
+  CALL self%lu%delete()
+  CALL self%jac%delete()
+  DEALLOCATE(self%jac)
+END IF
+CALL build_dels(self%jac,device,'free',adv_op%mfop%dt,adv_op%mfop%dt)
+!---Sparse plasma Jacobian (FE block)
+SELECT TYPE(pmat=>adv_op%mat)
+CLASS IS(oft_native_matrix)
+  DO i=1,pmat%nr
+    n=pmat%kr(i+1)-pmat%kr(i)
+    IF(n<=0)CYCLE
+    ALLOCATE(rvals(1,n))
+    rvals(1,:)=pmat%M(pmat%kr(i):pmat%kr(i+1)-1)
+    ii=i
+    CALL self%jac%add_values(ii,pmat%lc(pmat%kr(i):pmat%kr(i+1)-1),rvals,1,n)
+    DEALLOCATE(rvals)
+  END DO
+CLASS DEFAULT
+  CALL oft_abort('Native matrix required','td_dpre_build',__FILE__)
+END SELECT
+!---Coil columns of the plasma Jacobian (the plasma sees the total flux, including the coils)
+NULLIFY(vals,cvals,fe_a,fe_b)
+CALL device%fe_rep%vec_create(fe_a)
+CALL device%fe_rep%vec_create(fe_b)
+ALLOCATE(rvals(1,1))
+DO k=1,ncoils
+  CALL adv_op%mat%apply(device%psi_coil(k)%f,fe_b)
+  CALL fe_b%get_local(vals)
+  jj=ne+k
+  DO i=1,ne
+    IF(vals(i)==0.d0)CYCLE
+    ii=i
+    rvals=vals(i)
+    CALL self%jac%add_values(ii,jj,rvals,1,1)
+  END DO
+END DO
+DEALLOCATE(rvals)
+CALL template%new(u(1)%f) ! Scratch for the diagonal (assemble overwrites its argument)
+CALL self%jac%assemble(u(1)%f)
+CALL u(1)%f%delete()
+DEALLOCATE(u(1)%f)
+self%lu%A=>self%jac
+!---Bound terms: U = [u; 0], V = [v; v^T psi_coil_k] (the bound fluxes are interpolated from the total flux)
+DO k=1,2
+  CALL template%new(u(k)%f)
+  CALL template%new(v(k)%f)
+END DO
+ALLOCATE(cvals(template%n))
+DO k=1,2
+  cvals=0.d0
+  IF(k==1)THEN
+    cvals(1:ne)=SUM(adv_op%lim_vals,DIM=2) ! Partition of unity: sum of the weights is one
+  ELSE
+    cvals(1:ne)=SUM(adv_op%ax_vals,DIM=2)
+  END IF
+  CALL u(k)%f%restore_local(cvals)
+  cvals=0.d0
+  IF(k==1)THEN
+    DO i=1,SIZE(adv_op%lim_nodes)
+      cvals(adv_op%lim_nodes(i))=cvals(adv_op%lim_nodes(i))+adv_op%lim_wts(i)
+    END DO
+  ELSE
+    DO i=1,SIZE(adv_op%ax_nodes)
+      cvals(adv_op%ax_nodes(i))=cvals(adv_op%ax_nodes(i))+adv_op%ax_wts(i)
+    END DO
+  END IF
+  CALL fe_a%restore_local(cvals(1:ne))
+  DO i=1,ncoils
+    cvals(ne+i)=fe_a%dot(device%psi_coil(i)%f)
+  END DO
+  CALL v(k)%f%restore_local(cvals)
+END DO
+DEALLOCATE(cvals)
+IF(ASSOCIATED(vals))DEALLOCATE(vals)
+self%wood%pre=>self%lu
+CALL gs_woodbury_setup(self%wood,u,v,ierr)
+IF(ierr/=0)CALL oft_warn('Singular bound-term correction in TD preconditioner: bound terms ignored')
+DO k=1,2
+  CALL u(k)%f%delete()
+  CALL v(k)%f%delete()
+  DEALLOCATE(u(k)%f,v(k)%f)
+END DO
+CALL fe_a%delete()
+CALL fe_b%delete()
+DEALLOCATE(fe_a,fe_b)
+self%initialized=.TRUE.
+IF(oft_env%pm.AND.oft_env%head_proc)WRITE(*,'(2X,A,ES11.3)')'Direct TD preconditioner setup [s] = ',omp_get_wtime()-t0
+DEBUG_STACK_POP
+END SUBROUTINE td_dpre_build
+!------------------------------------------------------------------------------
+!> Apply the direct preconditioner
+!------------------------------------------------------------------------------
+SUBROUTINE td_dpre_apply(self,u,g)
+CLASS(tMaker_td_dpre), INTENT(inout) :: self !< Preconditioner object
+CLASS(oft_vector), INTENT(inout) :: u !< Solution
+CLASS(oft_vector), INTENT(inout) :: g !< Right-hand side
+DEBUG_STACK_PUSH
+CALL self%wood%apply(u,g)
+DEBUG_STACK_POP
+END SUBROUTINE td_dpre_apply
+!------------------------------------------------------------------------------
+!> Destroy the direct preconditioner
+!------------------------------------------------------------------------------
+SUBROUTINE td_dpre_delete(self,propogate)
+CLASS(tMaker_td_dpre), INTENT(inout) :: self !< Preconditioner object
+LOGICAL, OPTIONAL, INTENT(in) :: propogate !< Unused
+DEBUG_STACK_PUSH
+CALL self%wood%delete()
+CALL self%lu%delete()
+IF(ASSOCIATED(self%jac))THEN
+  CALL self%jac%delete()
+  DEALLOCATE(self%jac)
+END IF
+self%initialized=.FALSE.
+DEBUG_STACK_POP
+END SUBROUTINE td_dpre_delete
 !------------------------------------------------------------------------------
 !> Evaluate a piecewise-linear mass density profile (constant beyond its end points)
 !------------------------------------------------------------------------------

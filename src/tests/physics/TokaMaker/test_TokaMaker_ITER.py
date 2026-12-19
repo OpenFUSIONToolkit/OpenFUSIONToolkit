@@ -162,13 +162,19 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
             mygs.set_saddles(None)
             mygs.set_isoflux(None)
             # Ten steps per e-folding time of the instability, run for one e-folding time
+            # (with 'stab_pre', the plasma is included in the preconditioner)
             dt = 0.1/abs(growth_rates[0])
-            mygs.setup_td(dt,1.E-13,1.E-11)
+            mygs.setup_td(dt,1.E-13,1.E-11,pre_plasma=(test_type == 'stab_pre'))
             sim_time = 0.0
+            lin_its_total = 0
+            max_retry = 0
             for i in range(10):
-                sim_time, _, _, _, _ = mygs.step_td(sim_time,dt)
+                sim_time, _, _, lin_its, nretry = mygs.step_td(sim_time,dt)
+                lin_its_total += lin_its
+                max_retry = max(max_retry,abs(nretry))
             psi1 = mygs.get_psi(False)
-            mp_q.put([{'gamma': growth_rates[:5], 'nl_change': np.linalg.norm(psi1-psi0)}])
+            mp_q.put([{'gamma': growth_rates[:5], 'nl_change': np.linalg.norm(psi1-psi0),
+                       'lin_its': lin_its_total, 'max_retry': max_retry}])
             oftpy_dump_cov()
             return
         if test_type == 'ifile_theta':
@@ -511,6 +517,20 @@ def test_ITER_stability(order):
     assert validate_dict(results,exp_dict)
     results = mp_run(run_ITER_case,(1.0,(order,),'stab_dep',1.0),timeout=90)
     assert validate_dict(results,exp_dict)
+
+
+@pytest.mark.parametrize("order", (2,3))
+def test_ITER_td_pre_plasma(order):
+    '''Short time-dependent run seeded with the unstable vertical mode (as in test_ITER_stability), with the plasma
+    in the preconditioner: same flux change, and about half the linear iterations of the vacuum preconditioner
+    (about 200 over the 10 steps)'''
+    exp_dict = {
+        'nl_change': [18.421737542246518, 27.49498837155886][order-2]
+    }
+    results = mp_run(run_ITER_case,(1.0,(order,),'stab_pre',1.0),timeout=90)
+    assert validate_dict(results,exp_dict)
+    assert results[0]['max_retry'] == 0
+    assert results[0]['lin_its'] <= 130
 
 
 @pytest.mark.coverage

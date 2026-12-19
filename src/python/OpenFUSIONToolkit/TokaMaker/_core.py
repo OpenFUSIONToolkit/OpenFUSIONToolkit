@@ -2729,7 +2729,9 @@ class TokaMaker():
         @param dt Starting time step
         @param lin_tol Tolerance for linear solver
         @param nl_tol Tolerance for non-linear solver
-        @param pre_plasma Use plasma contributions in preconditioner (default: False)
+        @param pre_plasma Use plasma contributions in preconditioner (default: False). The linearized operator at setup
+                          (and after time step changes) is factored, which costs about one extra factorization but
+                          usually halves the linear iterations of each step
         '''
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_setup_td(self._tMaker_ptr,c_double(dt),c_double(lin_tol),c_double(nl_tol),c_bool(pre_plasma),error_string)
