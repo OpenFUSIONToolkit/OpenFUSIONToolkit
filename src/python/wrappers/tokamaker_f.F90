@@ -1898,6 +1898,9 @@ IF(tMaker_equil_obj%plasma_bounds(1)>-1.d98)THEN
 END IF
 DO i=1,npsi
   r=psi_in(i)*(x2-x1) + x1
+  !---Evaluate at the LCFS as the limit from inside the plasma, as several profile types (eg. flat, poly)
+  !---are zero at exactly psi = psi_a even when finite inside it
+  IF((psi_in(i)>=0.d0).AND.(r==x1).AND.(tMaker_equil_obj%plasma_bounds(1)>-1.d98).AND.(x2/=x1))r=NEAREST(x1,x2-x1)
   IF(tMaker_equil_obj%mode==0)THEN
     fp(i)=tMaker_equil_obj%ffp_scale*tMaker_equil_obj%I%fp(r)
     f(i)=tMaker_equil_obj%psiscale*tMaker_equil_obj%ffp_scale*tMaker_equil_obj%I%f(r) + tMaker_equil_obj%I%f_offset
