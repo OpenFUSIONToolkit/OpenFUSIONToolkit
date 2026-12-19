@@ -3746,7 +3746,8 @@ END SUBROUTINE gs_plasma_cell_rule
 !> Functions bounding the plasma part of a plasma-region cell (see @ref gs_plasma_cell_rule)
 !!
 !! Returns the vertex values of \f$ \psi - \psi_{LCFS} \f$ and of the X-point half-plane functions that cross the
-!! cell, and whether the cell has no plasma (`status` = -1), is cut (0) or is wholly plasma (1).
+!! cell, and whether the cell has no plasma (`status` = -1, also if it is not connected to the O-point, see
+!! @ref gs_core_cells), is cut (0) or is wholly plasma (1).
 !------------------------------------------------------------------------------
 SUBROUTINE gs_plasma_cell_planes(self,cell,psi_verts,dv,nplanes,hv,status)
 CLASS(gs_equil), INTENT(in) :: self !< G-S object
@@ -3764,6 +3765,9 @@ status=-1
 nplanes=0
 dv=psi_verts-self%plasma_bounds(1)
 IF(ALL(dv<=0.d0))RETURN
+IF(ASSOCIATED(self%core_cells))THEN
+  IF(.NOT.self%core_cells(cell))RETURN ! Not connected to the O-point
+END IF
 !---X-point half-planes crossing the cell
 DO i=1,self%nx_points
   DO k=1,3
@@ -3892,7 +3896,7 @@ END SUBROUTINE gs_plasma_rule_setup
 !!
 !! With the point test these are the cell's standard rule; with cut cells they are those of
 !! @ref gs_plasma_cell_rule (the standard rule for cells wholly inside). Cells not connected to the O-point
-!! (@ref gs_core_cells) have none.
+!! (@ref gs_core_cells) have none under either rule.
 !------------------------------------------------------------------------------
 SUBROUTINE gs_plasma_cell_quad(self,cell,rule,psi_vals,cut_pts,cut_wts,nq,qpts,qwts)
 CLASS(gs_equil), INTENT(inout) :: self !< G-S object
@@ -3908,13 +3912,11 @@ LOGICAL :: whole
 nq=self%device%fe_rep%quad%np
 qpts=>self%device%fe_rep%quad%pts
 qwts=>self%device%fe_rep%quad%wts
-IF(ASSOCIATED(self%core_cells))THEN
-  IF(.NOT.self%core_cells(cell))THEN
-    nq=0
-    RETURN
-  END IF
-END IF
 SELECT CASE(rule)
+CASE(gs_lcfs_point_test)
+  IF(ASSOCIATED(self%core_cells))THEN
+    IF(.NOT.self%core_cells(cell))nq=0
+  END IF
 CASE(gs_lcfs_cut_cells)
   CALL gs_plasma_cell_rule(self,cell,psi_vals(self%device%fe_rep%mesh%lc(:,cell)),nq,cut_pts,cut_wts,whole)
   IF(whole)THEN
