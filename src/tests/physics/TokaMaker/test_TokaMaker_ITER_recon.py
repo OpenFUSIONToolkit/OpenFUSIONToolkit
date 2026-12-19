@@ -65,7 +65,7 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
     mygs.set_isoflux(None)
     mygs.set_saddles(None)
     mygs.set_targets(Ip=Ip_noised,Ip_ratio=2.0)
-    if test_type in ('recon', 'recon_lin'):
+    if test_type in ('recon', 'recon_lin', 'recon_lin_frozen'):
         mygs.settings.ffp_target_weight=1.0/((0.05*abs(Ip_noised))*mu0)
         mygs.settings.pp_target_weight=1.0
         mygs.update_settings()
@@ -83,13 +83,13 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
     kappa = 1.0
     delta = 0.0
     mygs.init_psi(R0, Z0, a, kappa, delta)
-    if test_type in ('recon', 'recon_lin'):
+    if test_type in ('recon', 'recon_lin', 'recon_lin_frozen'):
         mygs.settings.maxits=300
-    elif test_type in ('recon_legacy', 'recon_legacy_lin'):
+    elif test_type in ('recon_legacy', 'recon_legacy_lin', 'recon_legacy_lin_frozen'):
         mygs.settings.maxits=100
     mygs.update_settings()
     mygs.solve()
-    if test_type in ('recon', 'recon_lin'):
+    if test_type in ('recon', 'recon_lin', 'recon_lin_frozen'):
         mygs.settings.pm = False
         mygs.update_settings()
         mygs.set_isoflux(None)
@@ -106,13 +106,13 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
         myrecon.settings.fitZ0 = False
         myrecon.settings.fixedCentering = False
         myrecon.settings.dx = 1.E-2
-        myrecon.settings.linearized_jacobian = (test_type == 'recon_lin')
+        myrecon.settings.linearized_jacobian = {'recon': False, 'recon_lin': True, 'recon_lin_frozen': 'frozen'}[test_type]
         x0_nl, _ = myrecon.setup_get_opt()
         from scipy.optimize import least_squares
         least_squares(myrecon.opt_error, x0_nl, jac=myrecon.opt_error_jacobian, method='lm', ftol=1.E-3, args=(myrecon,False))
         mygs.settings.pm = True
         mygs.update_settings()
-    elif test_type in ('recon_legacy', 'recon_legacy_lin'):
+    elif test_type in ('recon_legacy', 'recon_legacy_lin', 'recon_legacy_lin_frozen'):
         # Fortran reconstruction driver, fitting the magnetic axis radius and coil currents
         mygs.set_isoflux(None)
         mygs.set_flux(None,None)
@@ -122,7 +122,8 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
         myrecon.settings.fitR0 = True
         myrecon.settings.fitCoils = True
         myrecon.settings.pm = False
-        _ = myrecon.reconstruct(linearized_fit=(test_type == 'recon_legacy_lin'))
+        linearized_fit = {'recon_legacy': False, 'recon_legacy_lin': True, 'recon_legacy_lin_frozen': 'frozen'}[test_type]
+        _ = myrecon.reconstruct(linearized_fit=linearized_fit)
     eq_info = mygs.get_stats(li_normalization='ITER')
     eq_info['LCS1'] = Lmat[mygs.coil_sets['CS1U']['id'],mygs.coil_sets['CS1U']['id']]
     eq_info['MCS1_plasma'] = Lmat[mygs.coil_sets['CS1U']['id'],-1]
@@ -164,9 +165,19 @@ def test_ITER_recon():
 @pytest.mark.coverage
 def test_ITER_recon_linearized_jacobian():
     '''Python least-squares reconstruction of test_ITER_recon with the Jacobian of `opt_error_jacobian` taken from
-    single frozen-source steps (`settings.linearized_jacobian`, using `TokaMaker.lin_solve`) instead of full
-    nonlinear solves; the driver reaches the same reconstruction, so the reference values of test_ITER_recon apply'''
+    Newton steps (`settings.linearized_jacobian`, using `TokaMaker.newton_setup` and `TokaMaker.newton_step`)
+    instead of full nonlinear solves; the driver reaches the same reconstruction, so the reference values of
+    test_ITER_recon apply'''
     results = mp_run(run_ITER_recon_case,(1.0,2,'recon_lin'))
+    assert validate_dict(results,ITER_recon_python_dict())
+
+
+@pytest.mark.coverage
+def test_ITER_recon_linearized_jacobian_frozen():
+    '''Python least-squares reconstruction of test_ITER_recon with the Jacobian taken from single frozen-source
+    steps (`settings.linearized_jacobian = 'frozen'`, using `TokaMaker.lin_solve`); the driver reaches the same
+    reconstruction, so the reference values of test_ITER_recon apply'''
+    results = mp_run(run_ITER_recon_case,(1.0,2,'recon_lin_frozen'))
     assert validate_dict(results,ITER_recon_python_dict())
 
 
@@ -201,9 +212,104 @@ def test_ITER_lin_solve():
     assert abs(dpnorm) < 1.E-7
 
 
+def _newton_columns(mygs,perturbations,h=1.E-4):
+    '''Relative errors of Newton and frozen-source Jacobian columns against symmetric finite differences of full
+    solves, for each `(setter, value)` input perturbation, and the change of a Newton step with unchanged inputs'''
+    def state():
+        return np.r_[mygs.get_psi(normalized=False), mygs.alam, mygs.pnorm]
+    mygs.solve()
+    center = mygs.copy_eq()
+    s0 = state()
+    mygs.newton_setup()
+    mygs.newton_step()
+    fixed_point = np.linalg.norm(state()-s0)/np.linalg.norm(s0)
+    errs = []
+    for setter, v0 in perturbations:
+        dv = h*abs(v0)
+        cols = []
+        for step in (mygs.solve, mygs.newton_step, mygs.lin_solve):
+            vals = []
+            for v in ((v0+dv, v0-dv) if step is mygs.solve else (v0+dv, v0)):
+                mygs.replace_eq(center)
+                setter(v)
+                step()
+                vals.append(state())
+            cols.append((vals[0]-vals[1])/((2.0 if step is mygs.solve else 1.0)*dv))
+        mygs.replace_eq(center)
+        setter(v0)
+        jfd = cols[0][:-2]
+        errs.append([np.linalg.norm(col[:-2]-jfd)/np.linalg.norm(jfd) for col in cols[1:]])
+    mygs.newton_clear()
+    return fixed_point, errs
+
+
+def run_ITER_newton_jacobian(mp_q):
+    mygs, _ = solve_ITER_reference(1.0,2)
+    if mygs is None:
+        mp_q.put(None)
+        return
+    mygs.settings.nl_tol = 1.E-11
+    mygs.settings.maxits = 200
+    mygs.update_settings()
+    targets = mygs.get_targets()
+    Ip0, pax0 = targets['Ip'], targets['pax']
+
+    def set_pp_dof(val):
+        dofs = mygs.get_profile_dofs('pp').copy()
+        dofs[10] = val
+        mygs.set_profile_dofs('pp',dofs)
+    pp0 = mygs.get_profile_dofs('pp')[10]
+    # Isoflux and X-point targets with hard Ip and P_ax targets (coil currents fit)
+    fp_iso, errs_iso = _newton_columns(mygs,[
+        (lambda v: mygs.set_targets(Ip=v,pax=pax0), Ip0),
+        (set_pp_dof, pp0)
+    ])
+    # Fixed coil currents with Ip, stored energy and Z0 targets
+    coils, _ = mygs.get_coil_currents()
+    W0 = mygs.get_stats()['W_MHD']
+    Z0 = mygs.o_point[1]
+    mygs.set_isoflux(None)
+    mygs.set_saddles(None)
+    mygs.set_targets(Ip=Ip0,estore=W0,Z0=Z0)
+    name = sorted(coils)[3]
+
+    def set_coil(val):
+        currents, _ = mygs.get_coil_currents()
+        currents[name] = val
+        mygs.set_coil_currents(currents)
+    fp_fixed, errs_fixed = _newton_columns(mygs,[
+        (set_coil, coils[name]),
+        (lambda v: mygs.set_targets(Ip=Ip0,estore=v,Z0=Z0), W0)
+    ])
+    mp_q.put([fp_iso, errs_iso, fp_fixed, errs_fixed])
+    oftpy_dump_cov()
+
+
 @pytest.mark.coverage
-def test_ITER_recon_legacy():
-    '''Reconstruction of the same synthetic ITER measurements with the Fortran reconstruction driver'''
+def test_ITER_newton_jacobian():
+    '''Newton linearization (`TokaMaker.newton_setup` and `TokaMaker.newton_step`) of the ITER reference
+    equilibrium: a step with unchanged inputs returns the equilibrium, and Jacobian columns (changes of a step
+    under perturbed targets, profiles and coil currents) agree with symmetric finite differences of full solves,
+    with isoflux coil fits and with fixed coil currents, where frozen-source steps are tens of percent off'''
+    results = mp_run(run_ITER_newton_jacobian,(),timeout=120)
+    assert results is not None, "FAILED: error in solve!"
+    fp_iso, errs_iso, fp_fixed, errs_fixed = results
+    print("Fixed point: {0:.3E} (isoflux), {1:.3E} (fixed coils)".format(fp_iso,fp_fixed))
+    for label, errs in (('isoflux', errs_iso), ('fixed coils', errs_fixed)):
+        for err_newton, err_frozen in errs:
+            print("{0}: Newton {1:.3E}, frozen {2:.3E}".format(label,err_newton,err_frozen))
+    assert fp_iso < 1.E-9
+    assert fp_fixed < 1.E-9
+    for err_newton, err_frozen in errs_iso:
+        assert err_newton < 2.E-4
+        assert err_frozen > 0.1
+    for err_newton, err_frozen in errs_fixed:
+        assert err_newton < 2.E-3
+        assert err_frozen > 0.1
+
+
+def ITER_recon_legacy_dict():
+    '''Reference values for the Fortran reconstruction driver cases'''
     ITER_recon_dict = ITER_recon_dict_base()
     ITER_recon_dict['vol'] = 8.119402E2
     ITER_recon_dict['q_95'] = 2.718779
@@ -215,14 +321,30 @@ def test_ITER_recon_legacy():
     ITER_recon_dict['l_i'] = 0.8906732
     ITER_recon_dict['beta_tor'] = 1.934024
     ITER_recon_dict['beta_n'] = 1.294385
+    return ITER_recon_dict
+
+
+@pytest.mark.coverage
+def test_ITER_recon_legacy():
+    '''Reconstruction of the same synthetic ITER measurements with the Fortran reconstruction driver'''
     results = mp_run(run_ITER_recon_case,(1.0,2,'recon_legacy'))
-    assert validate_dict(results,ITER_recon_dict)
+    assert validate_dict(results,ITER_recon_legacy_dict())
 
 
 @pytest.mark.coverage
 def test_ITER_recon_legacy_linearized():
     '''Reconstruction with the Fortran driver as in test_ITER_recon_legacy, but with the coil-current Jacobian
-    columns from a single frozen-source step of the nonlinear solve (`linearized_fit=True`) instead of a full
+    columns from Newton steps (`linearized_fit=True`) instead of full solves. The driver stops after its first
+    Levenberg-Marquardt step, so the result depends on the Jacobian; with the exact first-order columns it matches
+    test_ITER_recon_legacy'''
+    results = mp_run(run_ITER_recon_case,(1.0,2,'recon_legacy_lin'))
+    assert validate_dict(results,ITER_recon_legacy_dict())
+
+
+@pytest.mark.coverage
+def test_ITER_recon_legacy_linearized_frozen():
+    '''Reconstruction with the Fortran driver as in test_ITER_recon_legacy, but with the coil-current Jacobian
+    columns from a single frozen-source step of the nonlinear solve (`linearized_fit='frozen'`) instead of a full
     solve. The driver stops after its first Levenberg-Marquardt step in both cases, so the result depends on the
     Jacobian; it stays within 1.5% of test_ITER_recon_legacy'''
     ITER_recon_dict = ITER_recon_dict_base()
@@ -242,5 +364,5 @@ def test_ITER_recon_legacy_linearized():
     ITER_recon_dict['l_i'] = 0.8916616
     ITER_recon_dict['beta_tor'] = 1.919691
     ITER_recon_dict['beta_n'] = 1.290635
-    results = mp_run(run_ITER_recon_case,(1.0,2,'recon_legacy_lin'))
+    results = mp_run(run_ITER_recon_case,(1.0,2,'recon_legacy_lin_frozen'))
     assert validate_dict(results,ITER_recon_dict)

@@ -22,6 +22,7 @@ use oft_lu, only: lapack_matinv
 !---
 use oft_lag_basis, only: oft_blag_d2eval, oft_blag_geval
 use oft_blag_operators, only: oft_lag_brinterp, oft_lag_bginterp
+use oft_gs_newton, only: gs_newton
 use oft_gs, only: gs_equil, gs_dflux, gs_itor_nl, gs_psi2r, &
   gs_err_reason, gs_test_bounds, gs_get_qprof, gs_epsilon
 ! use oft_gs_profiles, only: twolam_flux_func
@@ -203,7 +204,10 @@ LOGICAL, PRIVATE :: fit_Z0 = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fit_coils = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fit_F0 = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fixed_centering = .FALSE. !< Needs docs
-LOGICAL, PRIVATE :: linearized_fit = .FALSE. !< Needs docs
+LOGICAL, PRIVATE :: linearized_fit = .FALSE. !< Take Jacobian columns of suitable terms from linearized steps instead of full solves
+LOGICAL, PRIVATE :: linearized_frozen = .FALSE. !< Use frozen-source steps (`gs_lin_solve`) instead of Newton steps for `linearized_fit`
+LOGICAL, PRIVATE :: newton_active = .FALSE. !< Newton linearization of the present gradient evaluation set up?
+TYPE(gs_newton), PRIVATE :: fit_newton !< Newton linearization at the center of the present gradient evaluation
 TYPE(fit_constraint_ptr), POINTER, DIMENSION(:) :: conlist => NULL() !< Needs docs
 !---
 PUBLIC fit_constraint, field_constraint, itor_constraint, fit_pm
@@ -287,7 +291,7 @@ real(8) :: ftol,xtol,gtol,epsfcn,factor
 integer(4) :: maxfev,mode,nprint,info,nfev,njev,ldfjac,i,j,js,je,offset,ierr,io_unit
 integer(4), allocatable :: ipvt(:)
 logical :: file_exists,comp_var
-NAMELIST/gs_fit_options/ftol,xtol,gtol,maxfev,epsfcn,factor,comp_var,linearized_fit
+NAMELIST/gs_fit_options/ftol,xtol,gtol,maxfev,epsfcn,factor,comp_var,linearized_fit,linearized_frozen
 !---
 fit_I = .TRUE.
 IF(PRESENT(fitI))fit_I=fitI
@@ -450,6 +454,7 @@ nprint = 0
 ldfjac = ncons
 comp_var = .FALSE.
 linearized_fit = .FALSE.
+linearized_frozen = .FALSE.
 !------------------------------------------------------------------------------
 ! Load settings
 !------------------------------------------------------------------------------
@@ -893,6 +898,20 @@ ELSE
   END IF
   CALL oft_increase_indent
   plot_save=gs_active%device%plot_final; gs_active%device%plot_final=.FALSE.
+  !---Linearize once about the center (Newton steps), falling back to frozen-source steps if not supported
+  IF(linearized_fit.AND.(.NOT.linearized_frozen))THEN
+    CALL reset_eq
+    CALL fit_newton%setup(gs_active,ierr)
+    newton_active=(ierr==0)
+    IF(.NOT.newton_active)THEN
+      IF(ierr==-11)THEN
+        CALL oft_warn('Newton linearization not supported ('//TRIM(fit_newton%err_msg)//'), using frozen-source steps')
+      ELSE
+        CALL oft_warn('Newton linearization failed ('//TRIM(gs_err_reason(ierr))//'), using frozen-source steps')
+      END IF
+      CALL fit_newton%delete
+    END IF
+  END IF
   !---
   offset=0
   dxi = 1.d-2
@@ -1046,6 +1065,10 @@ ELSE
     offset = offset+1
   END IF
   gs_active%device%plot_final=plot_save
+  IF(newton_active)THEN
+    CALL fit_newton%delete
+    newton_active=.FALSE.
+  END IF
   CALL oft_decrease_indent
   IF(ANY(ieee_is_nan(jac_mat)))THEN
     CALL oft_abort("Gradient failed: NaN detected", "fit_error_grad", __FILE__)
@@ -1080,7 +1103,9 @@ LOGICAL :: pm_save
 !---
 ffp_scalein=gs_active%ffp_scale
 pm_save=oft_env%pm; oft_env%pm=fit_pm
-IF(linear)THEN
+IF(linear.AND.newton_active)THEN
+  CALL fit_newton%step(gs_active,ierr)
+ELSE IF(linear)THEN
   call gs_active%device%lin_solve(gs_active,ierr)
 ELSE
   call gs_active%device%solve(gs_active,ierr)

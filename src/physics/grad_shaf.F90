@@ -3268,6 +3268,8 @@ SELECT CASE(ierr)
     err_reason='Toroidal flux map update failed'
   CASE(-10)
     err_reason='Non-finite state or failed flux function update'
+  CASE(-11)
+    err_reason='Configuration not supported by the Newton linearization'
   CASE DEFAULT
     err_reason='Unknown reason'
 END SELECT
