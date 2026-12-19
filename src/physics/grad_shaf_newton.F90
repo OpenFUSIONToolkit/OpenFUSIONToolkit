@@ -699,10 +699,14 @@ IF((equil%R0_target>0.d0).AND.(.NOT.self%soft))THEN
   IF(self%fit_coils)rows%ca(2,ig)=-DOT_PRODUCT(rows%g(:,2),self%psi_vcont)
 ELSE IF(equil%R0_target>0.d0)THEN
   CONTINUE ! Soft R0 target: saddle row below, zero global row
-ELSE IF(equil%dflux_target>-1.d98)THEN
+ELSE IF((equil%dflux_target>-1.d98).AND.(src%dflux_d/=0.d0))THEN
+  ! The Picard row limits its step in ffp_scale, but the limit is inactive at a converged equilibrium
   rows%ca(2,ia)=src%dflux_d
   rows%g(:,2)=self%grads(:,g_dflux)
   rows%c0(2)=src%dflux-src%dflux_d*src%alpha-equil%dflux_target
+ELSE IF(equil%dflux_target>-1.d98)THEN ! No F*F' source: the Picard row holds ffp_scale
+  rows%ca(2,ia)=1.d0
+  rows%c0(2)=-equil%ffp_scale
 ELSE IF(equil%estore_target>0.d0)THEN
   rows%ca(2,ib)=1.5d0*src%estore
   rows%g(:,2)=1.5d0*self%beta0*self%grads(:,g_estore)

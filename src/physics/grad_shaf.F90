@@ -2360,6 +2360,7 @@ type(oft_lag_bginterp), target :: psi_geval
 real(8) :: goptmp(3,3),pt(2),v,pmax,pmin,dpnorm,curr
 real(8) :: opoint(2),R0_in,f(3),Z0_in,Z0_tmp,estored
 REAL(8) :: nl_res,psimax,ffp_scale_in,ffp_scale_prev,itor,pnorm0,pnormp,itor_ffp,itor_press,dflux_ffp,dflux_dffp
+REAL(8) :: ffp_step,fsamp,f2samp,f2drop
 REAL(8) :: R0_tmp,R0_hist(2),gpsi0(3),gpsi1(3),gpsi2(3),t0,t1
 REAL(8) :: param_mat(3,3),mat_save(2,2),param_vec(3),param_rhs(3)
 REAL(r8), POINTER :: saddle_save(:,:)
@@ -2368,7 +2369,7 @@ INTEGER(i4) :: tmap_fails
 INTEGER(i4), PARAMETER :: tmap_fail_max = 3 !< Consecutive toroidal flux map failures before the solve fails
 integer(4), save :: eq_count = 0
 CHARACTER(LEN=80) :: err_reason
-logical :: pm_save,fail_test,plot_out
+logical :: pm_save,fail_test,plot_out,dflux_limited
 !---
 error_flag=0
 tmap_fails=0
@@ -2494,6 +2495,7 @@ IF(plot_out.AND.self%plot_final.AND.(eq_count==0))THEN
 END IF
 !---
 nl_res=1.d99
+dflux_limited=.FALSE.
 pnorm0 = equil%p_scale
 pnormp = equil%p_scale
 R0_in = equil%o_point(1)
@@ -2584,11 +2586,12 @@ DO i=1,nits
 
   param_mat=0.d0
   param_rhs=0.d0
+  dflux_limited=.FALSE.
   IF(self%dipole_mode.OR.self%mirror_mode)THEN
     param_mat(1,1)=1.d0
     param_rhs(1)=0.d0
   ELSE
-    IF(equil%skip_targets)THEN
+    IF(equil%skip_targets.OR.(.NOT.equil%has_plasma))THEN ! Plasma targets do not apply to a vacuum solve
       param_mat(1,1)=1.d0
       param_rhs(1)=equil%ffp_scale
     ELSE
@@ -2655,10 +2658,37 @@ DO i=1,nits
           CALL psi_geval%interp(cell,f,goptmp,gpsi2)
           param_mat(2,:)=[gpsi1(1),gpsi2(1),gpsi0(1)]
         END IF
+      ELSE IF(.NOT.equil%has_plasma)THEN ! Plasma targets do not apply to a vacuum solve
+        param_mat(2,2)=1.d0
+        param_rhs(2)=equil%p_scale
       ELSE IF(equil%dflux_target>-1.d98)THEN
-        ! Diamagnetic flux linearized in ffp_scale at fixed psi: dflux + d(dflux)/d(ffp_scale)*(ffp_scale_new-ffp_scale) = target
-        param_rhs(2)=equil%dflux_target-dflux_ffp+dflux_dffp*equil%ffp_scale
-        param_mat(2,:)=[dflux_dffp,0.d0,0.d0]
+        IF(dflux_dffp/=0.d0)THEN
+          ! Diamagnetic flux linearized in ffp_scale at fixed psi: dflux + d(dflux)/d(ffp_scale)*(ffp_scale_new-ffp_scale) = target
+          ffp_step=(equil%dflux_target-dflux_ffp)/dflux_dffp
+          ! dflux varies with |F| = SQRT(F0^2 + ffp_scale*f), so the linear step can overshoot and drive F^2
+          ! negative: limit it so F^2 falls by at most 75% at any flux on [psi_LCFS,psi_axis], and not below
+          ! (F0/10)^2. A target that needs a smaller F^2 keeps the step limited, which blocks convergence (the
+          ! solve fails on "maxits")
+          IF(equil%mode==1)THEN
+            DO j=0,100
+              fsamp=equil%I%f(equil%plasma_bounds(1)+(equil%plasma_bounds(2)-equil%plasma_bounds(1))*REAL(j,8)/1.d2)
+              f2samp=equil%ffp_scale*fsamp+equil%I%f_offset**2
+              IF(ffp_step*fsamp<0.d0)THEN
+                f2drop=MAX(0.d0,f2samp-MAX(0.25d0*f2samp,1.d-2*equil%I%f_offset**2)) ! Largest allowed decrease
+                IF(ABS(ffp_step*fsamp)>f2drop)THEN
+                  ffp_step=SIGN(f2drop/ABS(fsamp),ffp_step)
+                  dflux_limited=.TRUE.
+                END IF
+              END IF
+            END DO
+          END IF
+          param_rhs(2)=dflux_dffp*(equil%ffp_scale+ffp_step)
+          param_mat(2,:)=[dflux_dffp,0.d0,0.d0]
+        ELSE
+          ! Diamagnetic flux does not depend on ffp_scale (no F*F' source): hold ffp_scale
+          param_mat(2,1)=1.d0
+          param_rhs(2)=equil%ffp_scale
+        END IF
       ELSE IF(equil%estore_target>0.d0)THEN
         param_rhs(2)=equil%estore_target
         param_mat(2,2)=estored*3.d0/2.d0
@@ -2950,11 +2980,13 @@ DO i=1,nits
   ! IF((equil%R0_target>0.d0).AND.(i<self%nR0_ramp))CYCLE
   IF(tmap_fails>0)CYCLE ! Do not converge on a stale toroidal flux map
   IF(equil%prof_failed)CYCLE ! Nor on a failed flux function update (ends the solve above)
+  IF(dflux_limited)CYCLE ! Nor while the diamagnetic flux step is limited (target not reached)
   IF(SQRT(nl_res)<self%nl_tol)EXIT
 end do
 IF(oft_env%pm)CALL oft_decrease_indent
 IF(i>nits)THEN
   error_flag=-1
+  IF(dflux_limited)CALL oft_warn('gs_solve: diamagnetic flux target not reached, it may require F^2 < 0 in the plasma')
   IF(tmap_fails>0)error_flag=-9 ! Ran out of iterations on a stale toroidal flux map
   IF(equil%prof_failed)error_flag=-10
 END IF
@@ -3357,6 +3389,10 @@ type(gs_factory), pointer :: device
 t1=omp_get_wtime()
 !---
 NULLIFY(atmp,btmp,b2tmp,b3tmp,qpts,qwts)
+itor_ffp=0.d0
+itor_press=0.d0
+estore=0.d0
+dflux_ffp=0.d0
 IF(PRESENT(dflux_dffp))dflux_dffp=0.d0
 call b%set(0.d0)
 call b2%set(0.d0)
@@ -3375,10 +3411,6 @@ ELSE
   NULLIFY(bcross_kappa_fun%u)
 END IF
 !---
-itor_ffp=0.d0
-itor_press=0.d0
-estore=0.d0
-dflux_ffp=0.d0
 dflux_d=0.d0
 !---Rule for the plasma integrals at the LCFS (see gs_plasma_rule_setup)
 CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)

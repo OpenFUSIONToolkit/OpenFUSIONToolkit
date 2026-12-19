@@ -943,17 +943,26 @@ class reconstruction():
         # R0 and Z0 targets lead the DoF vector (see `opt_get_dofs`)
         n_nonlinear = int(recon_obj.settings.fitR0) + int(recon_obj.settings.fitZ0)
         lin_mode = _linearization_mode(recon_obj.settings.linearized_jacobian)
-        if (lin_mode is not None) and (len(cofs) > n_nonlinear):
+        if len(cofs) <= n_nonlinear:
+            lin_mode = None
+        newton_active = False
+        if lin_mode is not None:
             recon_obj._tMaker_obj.replace_eq(center_EQ)
             if lin_mode == 'newton':
                 try:
                     recon_obj._tMaker_obj.newton_setup()
+                    newton_active = True
                 except ValueError as err:
                     oft_warning('{0}; using frozen-source steps for the Jacobian'.format(err))
                     lin_mode = 'frozen'
             # Center for linearized columns: one step from the converged center (a fixed point to the solver tolerance)
             center_err_lin = reconstruction._opt_eval(cofs,recon_obj,True,lin_mode)
             recon_obj._tMaker_obj.replace_eq(center_EQ)
+            if center_err_lin is recon_obj._fail_error:
+                # Differences against the failure error would be meaningless, so use full solves for every column
+                step_name = 'Newton' if lin_mode == 'newton' else 'Frozen-source'
+                oft_warning('{0} step failed at the Jacobian center, using full solves for this Jacobian'.format(step_name))
+                lin_mode = None
         for i, cof_val in enumerate(cofs):
             linear = lin_mode if (i >= n_nonlinear) else None
             cof_tmp = cofs.copy()
@@ -962,7 +971,7 @@ class reconstruction():
             pert_err = reconstruction._opt_eval(cof_tmp,recon_obj,True,linear)
             jac[:,i] = (pert_err-(center_err if linear is None else center_err_lin))/cof_diff
             recon_obj._tMaker_obj.replace_eq(center_EQ)
-        if lin_mode == 'newton':
+        if newton_active:
             recon_obj._tMaker_obj.newton_clear()
         return jac
 
