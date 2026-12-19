@@ -1679,7 +1679,7 @@ REAL(8), optional, intent(in) :: lcfs_press !< LCFS pressure
 INTEGER, OPTIONAL, INTENT(in) :: cocos
 CHARACTER(LEN=OFT_ERROR_SLEN), OPTIONAL, INTENT(out) :: error_str
 !
-real(8) :: psi_surf,rmax,x1,x2,raxis,zaxis,xr,psi_trace,psi_prof
+real(8) :: psi_surf,rmax,x1,x2,raxis,zaxis,xr,psi_trace
 real(8) :: pt(3),pt_last(3),f(3),psi_tmp(1),gop(3,3)
 type(oft_lag_brinterp) :: psi_int
 real(8), pointer :: ptout(:,:),rout(:),zout(:)
@@ -1763,14 +1763,10 @@ do j=1,nr
   IF((.NOT.do_truncate).AND.((psi_trace-x1)/xr<psi_pad))psi_trace = x1 + xr*psi_pad
   psi_q(j)=psi_trace
   ftrace(j)=gs_fpol(gseq,psi_trace)
-  !---Untruncated LCFS point: evaluate the profiles as the limit from inside the plasma, as several
-  !---profile types (eg. flat, poly) are zero at exactly psi = psi_a even when finite inside it
-  psi_prof = psi_surf
-  IF((.NOT.do_truncate).AND.(j==nr).AND.(gseq%plasma_bounds(1)>-1.d98).AND.(x2/=x1))psi_prof = NEAREST(x1,x2-x1)
-  fpol(j)=gs_fpol(gseq,psi_prof)
-  fpp=gs_ffprim_pprime(gseq,psi_prof)
+  fpol(j)=gs_fpol(gseq,psi_surf)
+  fpp=gs_ffprim_pprime(gseq,psi_surf)
   ffprim(j)=fpp(1); pprime(j)=fpp(2)
-  pres(j)=gseq%p_scale*gseq%P%f(psi_prof)/mu0
+  pres(j)=gseq%p_scale*gseq%P%f(psi_surf)/mu0
 end do
 !---q and the boundary contour (uniform polar angle) from the contour quadrature (exact on the
 !---FE surface); the field-line tracer below is the deprecated method and the fallback for the
