@@ -2690,25 +2690,36 @@ class TokaMaker():
         eig_vecs = numpy.zeros((neigs,self.np),dtype=numpy.float64)
         damp_coeff = abs(omega)*damping_scale
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_eig_td(self._tMaker_equil.c_ptr,c_double(-omega),c_int(neigs),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),pm,error_string)
+        tokamaker_eig_td(self._tMaker_equil.c_ptr,c_double(-omega),c_int(neigs),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),
+                         c_int(0),numpy.zeros((1,2),dtype=numpy.float64),c_double(-1.0),False,pm,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
         eig_vals[:,0] *= -1.0
         return eig_vals, eig_vecs
 
-    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0):
+    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
+
+        See `TokaMaker_equil.compute_linear_stability` for the plasma inertia model enabled by `mass_density` and the
+        flux constraint.
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
         @param include_bounds Include bounding flux terms for constant normalized profiles?
         @param pm Print solver statistics and raw eigenvalues?
         @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
-        @result \f$ \gamma \f$ [nmodes], eigenvectors [nmodes,self.np]
+                             Plasma inertia (`mass_density`) limits the growth rate without a free parameter
+        @param mass_density Plasma mass density for inertia inside the LCFS: `None` (massless, default), a uniform
+                            value [kg/m^3], or a piecewise linear profile [:,2] of (\f$ \hat{\psi} \f$, \f$ \rho \f$)
+        @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
+        @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
+                               `mass_density`)
+        @result \f$ \gamma \f$ [nmodes] (complex if `mass_density` is set), eigenvectors [nmodes,self.np]
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.compute_linear_stability(omega,nmodes,include_bounds,pm,damping_scale)
+        return self._tMaker_equil.compute_linear_stability(omega,nmodes,include_bounds,pm,damping_scale,mass_density,grad_floor,
+                                                           flux_constraint)
 
     def setup_td(self,dt,lin_tol,nl_tol,pre_plasma=False):
         '''! Setup the time-dependent G-S solver
@@ -4374,26 +4385,178 @@ class TokaMaker_equilibrium():
             raise Exception(error_string.value)
         return result.value
 
-    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0):
+    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
+
+        Without `mass_density` the plasma is massless and the system is \f$ K x = -\gamma M_{\sigma} x \f$, where
+        \f$ K \f$ is the linearized G-S operator and \f$ M_{\sigma} \f$ holds the conductivities.
+
+        In the massless model the growth rate of a mode is set by the conductors alone, so as a mode approaches
+        the ideal-wall limit its growth rate grows without bound, and past that limit the mode no longer appears
+        in the spectrum. Plasma inertia (`mass_density`) keeps such modes in the spectrum with a finite growth rate
+        on Alfvenic time scales. This serves the same purpose as `damping_scale` (a plasma resistivity that limits
+        the growth rate), but does not depend on a choice of resistivity or on `omega`.
+
+        With `mass_density`, plasma inertia inside the LCFS is included through the kinetic energy of the motion
+        normal to the flux surfaces, \f$ \xi_n = -\delta \psi / |\nabla \psi_0| \f$, and the quadratic problem
+        \f$ (K + \gamma M_{\sigma} + \gamma^2 M_{\rho}) x = 0 \f$ is solved, with
+        \f$ M_{\rho} = \mu_0 \int_{P} \rho R \phi_i \phi_j / |\nabla \psi_0|^2 dA \f$. \f$ |\nabla \psi_0| \f$,
+        which vanishes at the magnetic axis and X-points, is limited below by `grad_floor` times its maximum in the
+        plasma. Stable modes can then oscillate, so the growth rates are returned as complex values and the
+        eigenvectors are their real parts.
+
+        Growth rates on conductor time scales are not changed by realistic densities. Growth rates on Alfvenic
+        time scales are approximate and should be read as an upper bound, not a prediction:
+        - Motion along the flux surfaces, including parallel flow, carries no mass, so the inertia is
+          underestimated (for a rigid vertical shift only about \f$ 1/(1+\kappa) \f$ of the mass is included, so
+          the ideal growth rate is about \f$ \sqrt{1+\kappa} \f$ too large).
+        - There is no compressional (pressure) energy, which is stabilizing.
+        - The result depends on `grad_floor` (by a few percent for a vertical mode on the ITER test case).
+
+        Once a mode grows much faster than the conductor time scales it can no longer be controlled, so in
+        practice only the fact that it is on the Alfvenic branch matters, not its exact growth rate.
+
+        The flux-function profiles do not hold the ideal-MHD constraints inside the plasma, so \f$ K \f$ also has
+        unstable directions that change the flux of every surface in the same sense. Ideal MHD forbids these: in an
+        ideal plasma \f$ \delta\psi \f$ averages to zero on each flux surface. Without inertia they mix into the
+        modes when `include_bounds=True`; with inertia they appear as unstable modes on Alfvenic time scales (an
+        even-parity mode that raises \f$ \psi \f$ throughout the plasma). With `flux_constraint` (the default when
+        `mass_density` is set) the eigenvectors are constrained by the plasma-wide average of that condition,
+        \f$ \int_P \delta\psi / R \, dA = 0 \f$, through a Lagrange multiplier, which removes these modes. It
+        changes the wall-limited vertical growth rate by only about 0.2% with `include_bounds=False`, but it also
+        changes the stable modes, so the massless limit of the inertia model differs from the massless model unless
+        the constraint is applied to both. The constraint can also be applied without `mass_density`. If `omega` is
+        exactly an eigenvalue of the constrained system the constraint is singular (as the shifted operator is at an
+        eigenvalue of the unconstrained one) and an error is raised: change `omega` slightly.
+
+        @warning With inertia, an unstable mode localized at the X-point can also appear on Alfvenic time scales. It
+        comes from the floor on \f$ |\nabla \psi_0| \f$ (its growth rate depends on `grad_floor`), is not removed
+        by the flux constraint, and is not physical: search near the conductor time scales of interest with
+        `omega`, and check the structure of any Alfvenic mode. A warning is issued for each unstable mode with
+        more than 30% of \f$ \int |\delta\psi| / R \, dA \f$ over the plasma region within 10% of the square root
+        of the plasma cross-section of an X-point.
+
+        @note With inertia, the spectrum near Alfvenic rates also has many closely spaced stable oscillations, so a
+        search with `omega` there may not converge. Modes that do not converge are returned last, with a growth rate
+        of -1E99 and a zero eigenvector, and which modes converge can change between calls. Searching near the
+        conductor time scales converges reliably, and can also find a mode that has moved to the Alfvenic branch.
+        The modes returned are those closest to `omega` in the complex plane, though, and without conductor modes
+        nearby the stable Alfvenic oscillations are about as close as the unstable mode: request enough modes
+        (`nmodes`) to reach past them. On the ITER test case without a wall, the unstable vertical mode is found
+        from `omega=1.E2` with 8 modes but not with 4.
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
         @param include_bounds Include bounding flux terms for constant normalized profiles?
         @param pm Print solver statistics and raw eigenvalues?
         @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
-        @result \f$ \gamma \f$ [nmodes], eigenvectors [nmodes,self._tMaker.np]
+                             Plasma inertia (`mass_density`) limits the growth rate without a free parameter
+        @param mass_density Plasma mass density for inertia inside the LCFS: `None` (massless, default), a uniform
+                            value [kg/m^3], or a piecewise linear profile [:,2] of (\f$ \hat{\psi} \f$, \f$ \rho \f$)
+                            with \f$ \hat{\psi} \f$ increasing from 0 (axis) to 1 (LCFS)
+        @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
+        @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
+                               `mass_density`)
+        @result \f$ \gamma \f$ [nmodes] (complex if `mass_density` is set), eigenvectors [nmodes,self._tMaker.np]
         '''
         if omega < 0.0:
             raise ValueError("Omega should be positive to search for unstable modes (positive growth rates)")
+        if not numpy.isfinite(omega):
+            raise ValueError("Omega must be finite")
+        if flux_constraint is None:
+            flux_constraint = mass_density is not None
+        if mass_density is None:
+            rho_prof = numpy.zeros((1,2),dtype=numpy.float64)
+            nrho = 0
+        else:
+            if numpy.ndim(mass_density) == 0:
+                rho_prof = numpy.array([[0.0, mass_density], [1.0, mass_density]],dtype=numpy.float64)
+            else:
+                rho_prof = numpy.ascontiguousarray(mass_density,dtype=numpy.float64)
+                if (rho_prof.ndim != 2) or (rho_prof.shape[1] != 2) or (rho_prof.shape[0] < 2):
+                    raise ValueError("Mass density profile must have shape [n,2] with n >= 2")
+            if not numpy.all(numpy.isfinite(rho_prof)):
+                raise ValueError("Mass density values (and profile locations) must be finite")
+            if numpy.ndim(mass_density) != 0:
+                if numpy.any(numpy.diff(rho_prof[:,0]) <= 0.0):
+                    raise ValueError("Normalized flux values of the mass density profile must be increasing")
+            if numpy.any(rho_prof[:,1] < 0.0) or (rho_prof[:,1].max() <= 0.0):
+                raise ValueError("Mass density must be non-negative and positive somewhere")
+            if not (numpy.isfinite(grad_floor) and (grad_floor > 0.0)):
+                raise ValueError("grad_floor must be positive and finite")
+            nrho = rho_prof.shape[0]
         eig_vals = numpy.zeros((nmodes,2),dtype=numpy.float64)
         eig_vecs = numpy.zeros((nmodes,self._tMaker.np),dtype=numpy.float64)
         damp_coeff = abs(omega)*damping_scale
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_eig_td(self._equil_ptr,c_double(omega),c_int(nmodes),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),pm,error_string)
+        tokamaker_eig_td(self._equil_ptr,c_double(omega),c_int(nmodes),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),
+                         c_int(nrho),rho_prof,c_double(grad_floor),c_bool(flux_constraint),pm,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        return eig_vals[:,0], eig_vecs
+        if mass_density is None:
+            return eig_vals[:,0], eig_vecs
+        self._warn_xpoint_modes(eig_vals[:,0],eig_vecs)
+        return eig_vals[:,0] + 1j*eig_vals[:,1], eig_vecs
+
+    def _warn_xpoint_modes(self,growth_rates,eig_vecs,threshold=0.3):
+        r'''! Warn about unstable modes concentrated at an X-point
+
+        Unstable modes concentrated at an X-point come from the floor on \f$ |\nabla \psi| \f$ in the inertia term.
+        On the ITER test case these hold 46-66% of the plasma-region \f$ |\delta\psi| \f$ near the X-point (see
+        `_xpoint_fraction`), and all other modes at most 14%.
+
+        @param growth_rates Real parts of the growth rates [nmodes]
+        @param eig_vecs Flux eigenvectors [nmodes,self._tMaker.np]
+        @param threshold Fraction above which an unstable mode is reported
+        @result Indices of the reported modes
+        '''
+        xpt_frac = self._xpoint_fraction(eig_vecs)
+        if xpt_frac is None:
+            return []
+        flagged = []
+        for i in range(eig_vecs.shape[0]):
+            if (growth_rates[i] > 0.0) and (xpt_frac[0][i] > threshold):
+                warn("Unstable mode {0} (growth rate {1:.3E} /s) is concentrated at an X-point ({2:.0f}% of |dpsi| "
+                     "within {3:.2f} m); modes like this come from the floor on |grad(psi)| in the inertia term "
+                     "(see `grad_floor`) and are not physical".format(i,growth_rates[i],100.0*xpt_frac[0][i],xpt_frac[1]))
+                flagged.append(i)
+        return flagged
+
+    def _xpoint_fraction(self,eig_vecs,radius_scale=0.1):
+        r'''! Fraction of each mode near the X-points of the equilibrium
+
+        The fraction of \f$ \int |\delta\psi| / R \, dA \f$ over the plasma region that lies within `radius_scale`
+        times the square root of the plasma cross-section of an X-point.
+
+        @param eig_vecs Flux eigenvectors [nmodes,self._tMaker.np]
+        @param radius_scale Radius around the X-points, relative to the square root of the plasma cross-section
+        @result Fractions [nmodes] and radius [m], or `None` without X-points
+        '''
+        x_points, _ = self.get_xpoints()
+        if x_points is None:
+            return None
+        r = self._tMaker.r
+        lc = self._tMaker.lc
+        plasma_reg = (self._tMaker.reg == 1)
+        rc = r[lc,0]
+        zc = r[lc,1]
+        area = 0.5*numpy.abs((rc[:,1]-rc[:,0])*(zc[:,2]-zc[:,0]) - (rc[:,2]-rc[:,0])*(zc[:,1]-zc[:,0]))
+        rc = rc.mean(axis=1)
+        zc = zc.mean(axis=1)
+        psi_hat = self.get_psi(True)[lc].mean(axis=1)
+        inside = plasma_reg & (psi_hat >= 0.0) & (psi_hat <= 1.0)
+        radius = radius_scale*numpy.sqrt(area[inside].sum())
+        near = numpy.zeros(lc.shape[0],dtype=bool)
+        for x_point in x_points:
+            near |= (numpy.hypot(rc-x_point[0],zc-x_point[1]) < radius)
+        weights = area/rc*plasma_reg
+        fracs = numpy.zeros(eig_vecs.shape[0])
+        for i in range(eig_vecs.shape[0]):
+            mode_abs = weights*numpy.abs(eig_vecs[i,lc]).mean(axis=1)
+            total = mode_abs.sum()
+            if total > 0.0:
+                fracs[i] = mode_abs[near].sum()/total
+        return fracs, radius
 
     def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7, ip_sign=1, keep=None):
         r'''! Save current equilibrium to gEQDSK format
