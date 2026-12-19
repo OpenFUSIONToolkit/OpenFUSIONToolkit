@@ -59,11 +59,12 @@ def run_all(dummy,mp_q):
         mygs.set_profiles(ffp_prof=ffp_prof,pp_prof={'type': 'flat'})
         mygs.settings.nl_tol = 1.E-12
         mygs.settings.maxits = 100
-        mygs.urf = 0.0
+        mygs.settings.urf = 0.0
         mygs.update_settings()
         mygs.init_psi()
         mygs.solve()
-        results[2] = mygs.ffp_scale
+        # Eigenvalue lambda^2 = ffp_scale/(2*psi_0), with psi_0 the flux on the magnetic axis
+        results[2] = mygs.ffp_scale/(2.0*(mygs.psi_bounds[1]-mygs.psi_bounds[0]))
     except Exception:
         traceback.print_exc()
     mp_q.put(results)
@@ -100,6 +101,7 @@ def test_packages_serial():
   </thincurr>
 </oft>
 """)
-    expected = [4.95800457, 9.735667E-3, 49.131116]
+    # TokaMaker reference is the analytic spheromak eigenvalue chi_{1,1}^2 + pi^2
+    expected = [4.95800457, 9.735667E-3, 24.551575043]
     results = mp_run(run_all,(None,),test_dir)
     assert validate_all(results, expected)
