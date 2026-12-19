@@ -25,6 +25,7 @@ configure_file( test_TokaMaker_reconstruction_io.py ${CMAKE_CURRENT_BINARY_DIR} 
 configure_file( test_TokaMaker_mirnov.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_pulse_design.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_meshing.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_namelist.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_profiles.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_limiter_points.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_setup_settings.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
