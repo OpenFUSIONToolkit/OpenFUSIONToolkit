@@ -22,6 +22,7 @@ use oft_lu, only: lapack_matinv
 !---
 use oft_lag_basis, only: oft_blag_d2eval, oft_blag_geval
 use oft_blag_operators, only: oft_lag_brinterp, oft_lag_bginterp
+use oft_gs_newton, only: gs_newton
 use oft_gs, only: gs_equil, gs_dflux, gs_itor_nl, gs_psi2r, &
   gs_err_reason, gs_test_bounds, gs_get_qprof, gs_epsilon
 ! use oft_gs_profiles, only: twolam_flux_func
@@ -205,7 +206,10 @@ LOGICAL, PRIVATE :: fit_Z0 = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fit_coils = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fit_F0 = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fixed_centering = .FALSE. !< Needs docs
-LOGICAL, PRIVATE :: linearized_fit = .FALSE. !< Needs docs
+LOGICAL, PRIVATE :: linearized_fit = .FALSE. !< Take Jacobian columns of suitable terms from linearized steps instead of full solves
+LOGICAL, PRIVATE :: linearized_frozen = .FALSE. !< Use frozen-source steps (`gs_lin_solve`) instead of Newton steps for `linearized_fit`
+LOGICAL, PRIVATE :: newton_active = .FALSE. !< Newton linearization of the present gradient evaluation set up?
+TYPE(gs_newton), PRIVATE :: fit_newton !< Newton linearization at the center of the present gradient evaluation
 TYPE(fit_constraint_ptr), POINTER, DIMENSION(:) :: conlist => NULL() !< Needs docs
 !---
 PUBLIC fit_constraint, field_constraint, itor_constraint, fit_pm
@@ -289,7 +293,7 @@ real(8) :: ftol,xtol,gtol,epsfcn,factor
 integer(4) :: maxfev,mode,nprint,info,nfev,njev,ldfjac,i,j,js,je,offset,ierr,io_unit
 integer(4), allocatable :: ipvt(:)
 logical :: file_exists,comp_var
-NAMELIST/gs_fit_options/ftol,xtol,gtol,maxfev,epsfcn,factor,comp_var,linearized_fit
+NAMELIST/gs_fit_options/ftol,xtol,gtol,maxfev,epsfcn,factor,comp_var,linearized_fit,linearized_frozen
 !---
 fit_I = .TRUE.
 IF(PRESENT(fitI))fit_I=fitI
@@ -474,6 +478,7 @@ nprint = 0
 ldfjac = ncons
 comp_var = .FALSE.
 linearized_fit = .FALSE.
+linearized_frozen = .FALSE.
 !------------------------------------------------------------------------------
 ! Load settings
 !------------------------------------------------------------------------------
@@ -918,7 +923,21 @@ ELSE
   CALL oft_increase_indent
   plot_save=gs_active%device%plot_final; gs_active%device%plot_final=.FALSE.
   jac_mat=0.d0
-  !---Frozen-source step at the unperturbed coefficients, the reference for linearized columns, since a
+  !---Linearize once about the center (Newton steps), falling back to frozen-source steps if not supported
+  IF(linearized_fit.AND.(.NOT.linearized_frozen))THEN
+    CALL reset_eq
+    CALL fit_newton%setup(gs_active,ierr)
+    newton_active=(ierr==0)
+    IF(.NOT.newton_active)THEN
+      IF(ierr==-11)THEN
+        CALL oft_warn('Newton linearization not supported ('//TRIM(fit_newton%err_msg)//'), using frozen-source steps')
+      ELSE
+        CALL oft_warn('Newton linearization failed ('//TRIM(gs_err_reason(ierr))//'), using frozen-source steps')
+      END IF
+      CALL fit_newton%delete
+    END IF
+  END IF
+  !---Linearized step at the unperturbed coefficients, the reference for linearized columns, since a
   !---converged equilibrium is a fixed point of the step only to within the solver tolerance
   use_lin=linearized_fit
   IF(use_lin)THEN
@@ -1069,6 +1088,10 @@ ELSE
     offset = offset+1
   END IF
   gs_active%device%plot_final=plot_save
+  IF(newton_active)THEN
+    CALL fit_newton%delete
+    newton_active=.FALSE.
+  END IF
   CALL oft_decrease_indent
   IF(ANY(ieee_is_nan(jac_mat)))THEN
     CALL oft_abort("Gradient failed: NaN detected", "fit_error_grad", __FILE__)
@@ -1080,7 +1103,7 @@ CALL reset_eq
 DEALLOCATE(cof_tmp,err_lin)
 CONTAINS
 !
-!> Evaluate Jacobian column k by a finite difference of size dx, from a frozen-source step if linear is
+!> Evaluate Jacobian column k by a finite difference of size dx, from a linearized (Newton or frozen-source) step if linear is
 !! set (and the step at the center succeeded) or a full solve otherwise
 SUBROUTINE jac_column(linear,k,dx)
 LOGICAL, INTENT(in) :: linear
@@ -1088,7 +1111,7 @@ INTEGER(4), INTENT(in) :: k
 REAL(8), INTENT(in) :: dx
 LOGICAL :: lin_used
 CALL run_err(linear.AND.use_lin,jac_mat(:,k),m,ierr,lin_used)
-!---Difference a frozen-source step against the step at the center, and a full solve against the solution
+!---Difference a linearized step against the step at the center, and a full solve against the solution
 IF(lin_used)THEN
   jac_mat(:,k)=(jac_mat(:,k)-err_lin)/dx
 ELSE
@@ -1113,7 +1136,7 @@ LOGICAL, INTENT(in) :: linear
 INTEGER(4), INTENT(in) :: m
 REAL(8), INTENT(inout) :: err(m)
 INTEGER(4), INTENT(out) :: ierr
-LOGICAL, OPTIONAL, INTENT(out) :: lin_used !< Result is from a frozen-source step (not a full solve)
+LOGICAL, OPTIONAL, INTENT(out) :: lin_used !< Result is from a linearized step (not a full solve)
 INTEGER(4) :: i
 REAL(8) :: ffp_scalein,state_save(3),bounds_save(2)
 REAL(8), ALLOCATABLE :: currs_save(:)
@@ -1124,7 +1147,7 @@ ffp_scalein=gs_active%ffp_scale
 pm_save=oft_env%pm; oft_env%pm=fit_pm
 IF(PRESENT(lin_used))lin_used=.FALSE.
 IF(linear)THEN
-  !---Save the starting state, so a failed frozen-source step can be retried with a full solve
+  !---Save the starting state, so a failed linearized step can be retried with a full solve
   NULLIFY(psi_save)
   CALL gs_active%psi%new(psi_save)
   CALL psi_save%add(0.d0,1.d0,gs_active%psi)
@@ -1132,7 +1155,11 @@ IF(linear)THEN
   bounds_save=gs_active%plasma_bounds
   ALLOCATE(currs_save(gs_active%device%ncoils))
   currs_save=gs_active%coil_currs(1:gs_active%device%ncoils)
-  call gs_active%device%lin_solve(gs_active,ierr)
+  IF(newton_active)THEN
+    CALL fit_newton%step(gs_active,ierr)
+  ELSE
+    CALL gs_active%device%lin_solve(gs_active,ierr)
+  END IF
   IF(ierr>=0.AND.PRESENT(lin_used))lin_used=.TRUE.
   IF(ierr<0)THEN
     CALL oft_warn('Linearized step failed ('//TRIM(gs_err_reason(ierr))//'), using a full solve')

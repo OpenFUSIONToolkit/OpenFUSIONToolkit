@@ -39,6 +39,7 @@ USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_profile
 USE oft_gs_profiles, ONLY: torflux_map, torflux_setup, torflux_attach, torflux_unwrap
 USE oft_gs_fit, ONLY: fit_gs, fit_gs_error, fit_gs_setup, fit_gs_destroy, fit_constraint_ptr, fit_pm
 USE oft_gs_td, ONLY: oft_tmaker_td, eig_gs_td
+USE oft_gs_newton, ONLY: gs_newton
 USE grad_shaf_prof_phys, ONLY: create_dipole_b0_prof, dipole_ani_press, mirror_ani_slosh, gs_flux_int
 USE grad_shaf_bootstrap, ONLY: jphi_bs_flux_func, sauter_fc, saw_reset_1d, boot_prof_access, jphi_bs_carry_ffp, &
   jphi_bs_missing_inputs
@@ -117,6 +118,7 @@ TYPE :: tokamaker_instance
   TYPE(gs_equil), POINTER :: gs_equil => NULL() !< Active G-S equilibrium object
   TYPE(fit_constraint_ptr), POINTER, DIMENSION(:) :: recon_constraints => NULL() !< Constraints for equilibrium reconstruction
   TYPE(oft_tmaker_td), POINTER :: gs_td => NULL() !< Time-dependent G-S object
+  TYPE(gs_newton), POINTER :: newton => NULL() !< Newton linearization of the G-S solve (see @ref tokamaker_newton_setup)
 END TYPE tokamaker_instance
 CONTAINS
 !---------------------------------------------------------------------------------
@@ -365,6 +367,10 @@ IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(ASSOCIATED(tMaker_obj%r_plot))DEALLOCATE(tMaker_obj%r_plot)
 IF(ASSOCIATED(tMaker_obj%lc_plot))DEALLOCATE(tMaker_obj%lc_plot)
 IF(ASSOCIATED(tMaker_obj%reg_plot))DEALLOCATE(tMaker_obj%reg_plot)
+IF(ASSOCIATED(tMaker_obj%newton))THEN
+  CALL tMaker_obj%newton%delete()
+  DEALLOCATE(tMaker_obj%newton)
+END IF
 IF(ASSOCIATED(tMaker_obj%device))THEN
   CALL tMaker_obj%device%delete()
   DEALLOCATE(tMaker_obj%device)
@@ -909,6 +915,64 @@ tMaker_obj%device%timing=0.d0
 CALL tMaker_obj%device%lin_solve(tMaker_obj%gs_equil,ierr)
 IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
 END SUBROUTINE tokamaker_lin_solve
+!---------------------------------------------------------------------------------
+!> Set up the Newton linearization of the nonlinear solve about the current (converged) equilibrium
+!!
+!! See @ref oft_gs_newton::gs_newton_setup "gs_newton_setup". Assembles and factors the linearized operator
+!! once; @ref tokamaker_newton_step then takes Newton steps from this equilibrium. A previous linearization is
+!! replaced.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_newton_setup(tMaker_ptr,setup_time,error_str) BIND(C,NAME="tokamaker_newton_setup")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+REAL(c_double), INTENT(out) :: setup_time !< Time taken by the setup [s]
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: ierr
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+setup_time=0.d0
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_solve_ready(tMaker_obj,error_str))RETURN
+IF(.NOT.ASSOCIATED(tMaker_obj%newton))ALLOCATE(tMaker_obj%newton)
+CALL tMaker_obj%newton%setup(tMaker_obj%gs_equil,ierr)
+setup_time=tMaker_obj%newton%t_setup
+IF(ierr==-11)THEN
+  CALL copy_string('Newton linearization not supported: '//TRIM(tMaker_obj%newton%err_msg),error_str)
+ELSE IF(ierr/=0)THEN
+  CALL copy_string(gs_err_reason(ierr),error_str)
+END IF
+IF(ierr/=0)CALL tMaker_obj%newton%delete()
+END SUBROUTINE tokamaker_newton_setup
+!---------------------------------------------------------------------------------
+!> Take one Newton step from the linearization point of @ref tokamaker_newton_setup with the present inputs
+!!
+!! See @ref oft_gs_newton::gs_newton_step "gs_newton_step". The step changes the equilibrium as a solve does.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_newton_step(tMaker_ptr,error_str) BIND(C,NAME="tokamaker_newton_step")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: ierr
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.ASSOCIATED(tMaker_obj%newton))THEN
+  CALL copy_string('Newton linearization not set up (call "newton_setup" first)',error_str)
+  RETURN
+END IF
+IF(.NOT.tMaker_obj%newton%initialized)THEN
+  CALL copy_string('Newton linearization not set up (call "newton_setup" first)',error_str)
+  RETURN
+END IF
+CALL tMaker_obj%newton%step(tMaker_obj%gs_equil,ierr)
+IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
+END SUBROUTINE tokamaker_newton_step
+!---------------------------------------------------------------------------------
+!> Free the Newton linearization of @ref tokamaker_newton_setup
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_newton_delete(tMaker_ptr,error_str) BIND(C,NAME="tokamaker_newton_delete")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(ASSOCIATED(tMaker_obj%newton))CALL tMaker_obj%newton%delete()
+END SUBROUTINE tokamaker_newton_delete
 !---------------------------------------------------------------------------------
 !> Perform linear solve to find vacuum solution for given BCs and current sources
 !---------------------------------------------------------------------------------

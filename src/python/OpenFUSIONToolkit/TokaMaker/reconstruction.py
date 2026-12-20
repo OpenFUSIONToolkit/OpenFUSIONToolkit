@@ -363,6 +363,17 @@ con_map = {
 }
 
 
+def _linearization_mode(setting):
+    '''Linearization mode (`None`, `'newton'` or `'frozen'`) of a `linearized_jacobian`/`linearized_fit` setting'''
+    if (setting is False) or (setting is None):
+        return None
+    if (setting is True) or (setting == 'newton'):
+        return 'newton'
+    if setting == 'frozen':
+        return 'frozen'
+    raise ValueError('Invalid linearization "{0}", must be False, True, "newton" or "frozen"'.format(setting))
+
+
 class tokamaker_recon_settings:
     r'''! TokaMaker reconstruction settings class'''
     def __init__(self):
@@ -388,8 +399,10 @@ class tokamaker_recon_settings:
         self.dx = 1.E-2
         ## Minimum absolute step size for finite difference Jacobian calculation
         self.dx_min = 1.E-8
-        ## Difference single frozen-source steps (`TokaMaker.lin_solve`) instead of full nonlinear solves in
-        ## `opt_error_jacobian`? \f$ R_0 \f$ and \f$ Z_0 \f$ columns always use full solves.
+        ## Take `opt_error_jacobian` columns from linearized steps instead of full nonlinear solves:
+        ## `False`, `True` or `'newton'` (Newton steps, `TokaMaker.newton_step`, exact first-order derivatives)
+        ## or `'frozen'` (frozen-source steps, `TokaMaker.lin_solve`). \f$ R_0 \f$ and \f$ Z_0 \f$ columns
+        ## always use full solves.
         self.linearized_jacobian = False
         ## Show detailed progress output?
         self.pm = False
@@ -487,7 +500,8 @@ class reconstruction():
             'epsfcn': '1.E-3',
             'factor': '1.0',
             'comp_var': 'F',
-            'linearized_fit': 'F'
+            'linearized_fit': 'F',
+            'linearized_frozen': 'F'
         }
         self._tMaker_obj._oft_env.update_oft_in()
 
@@ -842,7 +856,7 @@ class reconstruction():
         @param in_jac Flag indicating whether this function is being called from a Jacobian calculation to make print statements during finite differencing
         @returns Weighted error vector for current DoFs
         '''
-        return reconstruction._opt_eval(cofs,recon_obj,in_jac,False)
+        return reconstruction._opt_eval(cofs,recon_obj,in_jac,None)
 
     @staticmethod
     def _opt_eval(cofs,recon_obj,in_jac,linear):
@@ -851,7 +865,8 @@ class reconstruction():
         @param cofs DoF vector
         @param recon_obj `TokaMaker.reconstruction.reconstruction` object to be used
         @param in_jac Flag indicating whether this function is being called from a Jacobian calculation
-        @param linear Take a single frozen-source step (`TokaMaker.lin_solve`) instead of a full nonlinear solve?
+        @param linear Linearized step instead of a full nonlinear solve: `None` (full solve), `'newton'`
+        (`TokaMaker.newton_step`, needs `TokaMaker.newton_setup`) or `'frozen'` (`TokaMaker.lin_solve`)
         @returns Weighted error vector for current DoFs
         '''
         offset = 0
@@ -879,7 +894,9 @@ class reconstruction():
 
         # Re-solve
         try:
-            if linear:
+            if linear == 'newton':
+                recon_obj._tMaker_obj.newton_step()
+            elif linear == 'frozen':
                 recon_obj._tMaker_obj.lin_solve()
             else:
                 recon_obj._tMaker_obj.solve()
@@ -906,9 +923,11 @@ class reconstruction():
     def opt_error_jacobian(cofs,recon_obj,in_jac):
         r'''! Compute Jacobian matrix corresponding by differencing `opt_error` for given DoF vector `cofs` and reconstruction object `recon_obj`.
 
-        With `settings.linearized_jacobian` the perturbed errors come from a single frozen-source step
-        (`TokaMaker.lin_solve`) from the converged center equilibrium instead of a full nonlinear solve,
-        except for the \f$ R_0 \f$ and \f$ Z_0 \f$ targets, which always use full solves.
+        With `settings.linearized_jacobian` the perturbed errors come from a single linearized step from the
+        converged center equilibrium instead of a full nonlinear solve, except for the \f$ R_0 \f$ and
+        \f$ Z_0 \f$ targets, which always use full solves. Newton steps (the default) linearize the solve once
+        about the center (`TokaMaker.newton_setup`) and give exact first-order columns; where the equilibrium is
+        not supported by the Newton linearization, frozen-source steps (`TokaMaker.lin_solve`) are used instead.
 
         @param cofs DoF vector
         @param recon_obj `TokaMaker.reconstruction.reconstruction` object to be used
@@ -923,37 +942,54 @@ class reconstruction():
         center_err = reconstruction.opt_error(cofs,recon_obj,True)
         # R0 and Z0 targets lead the DoF vector (see `opt_get_dofs`)
         n_nonlinear = int(recon_obj.settings.fitR0) + int(recon_obj.settings.fitZ0)
-        use_linear = recon_obj.settings.linearized_jacobian and (len(cofs) > n_nonlinear)
-        if use_linear:
-            # Center for linearized columns: one frozen-source step from the converged center (a fixed point to the solver tolerance)
+        lin_mode = _linearization_mode(recon_obj.settings.linearized_jacobian)
+        if len(cofs) <= n_nonlinear:
+            lin_mode = None
+        newton_active = False
+        if lin_mode is not None:
             recon_obj._tMaker_obj.replace_eq(center_EQ)
-            center_err_lin = reconstruction._opt_eval(cofs,recon_obj,True,True)
+            if lin_mode == 'newton':
+                try:
+                    recon_obj._tMaker_obj.newton_setup()
+                    newton_active = True
+                except ValueError as err:
+                    oft_warning('{0}; using frozen-source steps for the Jacobian'.format(err))
+                    lin_mode = 'frozen'
+            # Center for linearized columns: one step from the converged center (a fixed point to the solver tolerance)
+            center_err_lin = reconstruction._opt_eval(cofs,recon_obj,True,lin_mode)
             recon_obj._tMaker_obj.replace_eq(center_EQ)
             if center_err_lin is recon_obj._fail_error:
                 # Differences against the failure error would be meaningless, so use full solves for every column
-                oft_warning('Frozen-source step failed at the Jacobian center, using full solves for this Jacobian')
-                use_linear = False
+                step_name = 'Newton' if lin_mode == 'newton' else 'Frozen-source'
+                oft_warning('{0} step failed at the Jacobian center, using full solves for this Jacobian'.format(step_name))
+                lin_mode = None
         for i, cof_val in enumerate(cofs):
-            linear = use_linear and (i >= n_nonlinear)
+            linear = lin_mode if (i >= n_nonlinear) else None
             cof_tmp = cofs.copy()
             cof_diff = max(recon_obj.settings.dx_min,recon_obj.settings.dx*abs(cof_val))
             cof_tmp[i] += cof_diff
             pert_err = reconstruction._opt_eval(cof_tmp,recon_obj,True,linear)
-            if linear and (pert_err is recon_obj._fail_error):
+            if (linear is not None) and (pert_err is recon_obj._fail_error):
                 # A difference against the failure error would be meaningless, so use a full solve for this column
-                oft_warning('Frozen-source step failed for Jacobian column {0}, using a full solve'.format(i))
+                step_name = 'Newton' if linear == 'newton' else 'Frozen-source'
+                oft_warning('{0} step failed for Jacobian column {1}, using a full solve'.format(step_name,i))
                 recon_obj._tMaker_obj.replace_eq(center_EQ)
-                pert_err = reconstruction._opt_eval(cof_tmp,recon_obj,True,False)
-                linear = False
-            jac[:,i] = (pert_err-(center_err_lin if linear else center_err))/cof_diff
+                pert_err = reconstruction._opt_eval(cof_tmp,recon_obj,True,None)
+                linear = None
+            jac[:,i] = (pert_err-(center_err if linear is None else center_err_lin))/cof_diff
             recon_obj._tMaker_obj.replace_eq(center_EQ)
+        if newton_active:
+            recon_obj._tMaker_obj.newton_clear()
         return jac
 
     def reconstruct(self, vacuum=False, linearized_fit=False, maxits=100, eps=1.E-3, ftol=1.E-3, xtol=1.E-3, gtol=1.E-3):
         '''! Reconstruct G-S equation with specified fitting constraints, profiles, etc.
 
         @param vacuum Perform vacuum reconstruction
-        @param linearized_fit Use linearized solve for suitable terms
+        @param linearized_fit Take Jacobian columns of suitable terms from linearized steps instead of full
+        solves: `True` or `'newton'` for Newton steps (exact first-order derivatives, see
+        @ref TokaMaker.TokaMaker.newton_setup "newton_setup"; frozen-source steps where not supported), `'frozen'`
+        for frozen-source steps (@ref TokaMaker.TokaMaker.lin_solve "lin_solve")
         @param maxits Maximum number of iterations
         @param eps Epsilong factor for finite difference derivative calculations
         @param ftol Stopping condition: termination occurs when both the actual and predicted relative reductions in the sum of squares are at most `ftol`
@@ -980,7 +1016,9 @@ class reconstruction():
             self._tMaker_obj.update_settings()
         # Modify input file
         self.write_fit_in()
-        self._tMaker_obj._oft_env.oft_in_groups['gs_fit_options']['linearized_fit'] = 'T' if linearized_fit else 'F'
+        lin_mode = _linearization_mode(linearized_fit)
+        self._tMaker_obj._oft_env.oft_in_groups['gs_fit_options']['linearized_fit'] = 'F' if lin_mode is None else 'T'
+        self._tMaker_obj._oft_env.oft_in_groups['gs_fit_options']['linearized_frozen'] = 'T' if lin_mode == 'frozen' else 'F'
         self._tMaker_obj._oft_env.oft_in_groups['gs_fit_options']['maxfev'] = '{0:d}'.format(maxits)
         self._tMaker_obj._oft_env.oft_in_groups['gs_fit_options']['epsfcn'] = '{0:.5E}'.format(eps)
         self._tMaker_obj._oft_env.oft_in_groups['gs_fit_options']['ftol'] = '{0:.5E}'.format(ftol)

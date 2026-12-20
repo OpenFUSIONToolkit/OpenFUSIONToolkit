@@ -97,6 +97,23 @@ contains
     procedure :: apply_real => apply_wrap
 end type eig_wrapper
 !---------------------------------------------------------------------------------
+!> Plasma bound terms of the linearized G-S operator, returned by @ref build_linearized
+!!
+!! The source depends on \f$ \psi_{LCFS} \f$ and \f$ \psi_{axis} \f$ through the normalized flux, and they
+!! are interpolations of \f$ \psi \f$ at `lim_point` and `o_point`. The full operator is then
+!! \f$ A = A_0 + U V^T \f$, where \f$ A_0 \f$ is the assembled sparse matrix, the columns of \f$ U \f$ are
+!! `lim_vals` and `ax_vals` and the columns of \f$ V \f$ hold `lim_wts` at `lim_nodes` and `ax_wts` at
+!! `ax_nodes` (zero elsewhere).
+!---------------------------------------------------------------------------------
+TYPE :: gs_lin_bounds
+  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: lim_nodes !< DOFs of the cell holding `lim_point` [nce]
+  INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: ax_nodes !< DOFs of the cell holding `o_point` [nce]
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: lim_wts !< Basis function values at `lim_point` [nce]
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: ax_wts !< Basis function values at `o_point` [nce]
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: lim_vals !< Operator column for \f$ \psi_{LCFS} \f$ [ne]
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: ax_vals !< Operator column for \f$ \psi_{axis} \f$ [ne]
+END TYPE gs_lin_bounds
+!---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
 type :: oft_tmaker_td
@@ -1205,15 +1222,23 @@ class(oft_matrix), pointer, intent(inout) :: mat
 CALL build_dels(mat,self%gs_device,'free',self%dt,self%dt)
 end subroutine build_vac_op
 !------------------------------------------------------------------------------
-!> Needs docs
+!> Build the linearized G-S operator \f$ (\nabla \cdot \nabla - S')/R - \sigma M \f$ (LHS) and the conductor
+!! mass matrix \f$ M \f$ (RHS) about \f$ \psi \f$ = `a`
+!!
+!! With `include_bounds` the dependence of the source on \f$ \psi_{LCFS} \f$ and \f$ \psi_{axis} \f$ is
+!! added to the LHS as dense columns, along with the motion of the cut-cell LCFS. If `bounds` is present the
+!! LCFS motion is added to the LHS (its sparse vertex terms), but the bound terms are returned in `bounds` as a
+!! rank-2 update instead of dense columns, whatever `include_bounds` is (see @ref gs_lin_bounds).
 !------------------------------------------------------------------------------
-subroutine build_linearized(self,lhs_mat,rhs_mat,a,sigma,include_bounds,sigma_plasma)
-class(oft_tmaker_td_mfop), intent(inout) :: self
-class(oft_matrix), pointer, intent(inout) :: rhs_mat,lhs_mat
-class(oft_vector), target, intent(inout) :: a
-real(8), intent(in) :: sigma
-LOGICAL, INTENT(in) :: include_bounds
-real(8), intent(in) :: sigma_plasma
+subroutine build_linearized(self,lhs_mat,rhs_mat,a,sigma,include_bounds,sigma_plasma,bounds)
+class(oft_tmaker_td_mfop), intent(inout) :: self !< Time-advance operator (profiles, scales and device)
+class(oft_matrix), pointer, intent(inout) :: rhs_mat !< Conductor mass matrix (must be unallocated)
+class(oft_matrix), pointer, intent(inout) :: lhs_mat !< Linearized operator (must be unallocated)
+class(oft_vector), target, intent(inout) :: a !< \f$ \psi \f$ to linearize about
+real(8), intent(in) :: sigma !< Shift of the LHS by the conductor mass matrix
+LOGICAL, INTENT(in) :: include_bounds !< Include the plasma bound terms (dense columns unless `bounds` is present)?
+real(8), intent(in) :: sigma_plasma !< Conductivity of the plasma region
+TYPE(gs_lin_bounds), OPTIONAL, INTENT(out) :: bounds !< Plasma bound terms, returned instead of dense columns
 integer(i4) :: i,m,jr,jc,rowtmp(1),lim_node,ax_node,cell,nnonaxi
 integer(i4), allocatable :: j(:),bnd_nodes(:)
 real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),eta_source,gs_source,ax_tmp,ftmp(3)
@@ -1238,7 +1263,7 @@ CLASS(oft_vector), POINTER :: oft_lag_vec
 TYPE(oft_graph_ptr) :: graphs(1,1)
 TYPE(oft_graph), TARGET :: graph1,graph2
 TYPE(oft_native_pattern), POINTER :: pattern
-LOGICAL :: same_graph
+LOGICAL :: same_graph,lcfs_terms,dense_cols
 type(oft_timer) :: mytimer
 CLASS(oft_bmesh), POINTER :: smesh
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
@@ -1256,8 +1281,11 @@ CALL a%get_local(pol_vals)
 self%gs_equil%psi=>a
 ! CALL self%gs_equil%psi%restore_local(pol_vals(1:self%gs_equil%psi%n))
 CALL gs_update_bounds(self%gs_equil,track_opoint=.TRUE.)
+!---Bound terms (and the cut-cell LCFS motion) with include_bounds or when returned; dense columns only if not returned
+lcfs_terms=include_bounds.OR.PRESENT(bounds)
+dense_cols=include_bounds.AND.(.NOT.PRESENT(bounds))
 allocate(bnd_nodes(2*lag_rep%nce),lim_weights(lag_rep%nce),ax_weights(lag_rep%nce))
-IF(include_bounds)THEN
+IF(lcfs_terms)THEN
     cell=0
     CALL bmesh_findcell(smesh,cell,self%gs_equil%lim_point,ftmp)
     call lag_rep%ncdofs(cell,bnd_nodes(1:lag_rep%nce))
@@ -1304,7 +1332,7 @@ IF(.NOT.ASSOCIATED(lhs_mat))THEN
     !---Create matrix (keeping its pattern for the LHS if the graph is not augmented)
     graphs(1,1)%g=>graph1
     NULLIFY(pattern)
-    same_graph=(.NOT.self%gs_device%free).AND.(.NOT.include_bounds)
+    same_graph=(.NOT.self%gs_device%free).AND.(.NOT.dense_cols)
     IF(same_graph)THEN
       CALL create_matrix(rhs_mat,graphs,oft_lag_vec,oft_lag_vec,pattern=pattern)
     ELSE
@@ -1328,7 +1356,7 @@ IF(.NOT.ASSOCIATED(lhs_mat))THEN
         DEALLOCATE(dense_flag)
     END IF
     !---Add dense blocks
-    IF(include_bounds)THEN
+    IF(dense_cols)THEN
         CALL graph_add_full_col(graph1,graph2,2*lag_rep%nce,bnd_nodes)
         NULLIFY(graph1%kr,graph1%lc)
         graph1%nnz=graph2%nnz
@@ -1370,7 +1398,7 @@ END IF
 CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
 !---LCFS term (motion of the plasma part with psi - psi_LCFS) only with the bounding-flux terms: with psi_LCFS
 !   held fixed, the boundary of a diverted plasma would move through the X-point, where 1/|grad psi| diverges
-IF(clipped.AND.include_bounds)CALL set_quad_1d(lcfs_quad,lag_rep%order+2)
+IF(clipped.AND.lcfs_terms)CALL set_quad_1d(lcfs_quad,lag_rep%order+2)
 !$omp parallel private(j,rop,gop,det,lhs_vals,rhs_vals,curved,goptmp,m,vol,jc,jr,pt,psi_tmp, &
 !$omp in_bounds,eta_source,gs_source,lim_loc,lim_source,ax_source,ax_loc,nonaxi_tmp, &
 !$omp cut_pts,cut_wts,qpts,qwts,nq,lcfs_pts,lcfs_wts,lcfs_src,nlcfs,kv,jv)
@@ -1380,7 +1408,7 @@ allocate(lhs_vals(lag_rep%nce,lag_rep%nce),lim_loc(lag_rep%nce))
 allocate(rhs_vals(lag_rep%nce,lag_rep%nce),ax_loc(lag_rep%nce))
 IF(nnonaxi>0)allocate(nonaxi_tmp(lag_rep%nce))
 ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
-IF(clipped.AND.include_bounds)ALLOCATE(lcfs_pts(3,lcfs_quad%np),lcfs_wts(lcfs_quad%np))
+IF(clipped.AND.lcfs_terms)ALLOCATE(lcfs_pts(3,lcfs_quad%np),lcfs_wts(lcfs_quad%np))
 !$omp do schedule(static)
 !ordered
 do i=1,lag_rep%mesh%nc
@@ -1466,7 +1494,7 @@ do i=1,lag_rep%mesh%nc
         !   the source varies by the contour integral of (source at the LCFS)*dL/|grad L| along L = 0
         !   (gs_plasma_cell_lcfs_quad). dL = sum_k lambda_k dpsi_k - dpsi_LCFS: vertex columns and limiter term.
         nlcfs=0
-        IF(include_bounds)CALL gs_plasma_cell_lcfs_quad(self%gs_equil,i,pol_vals(smesh%lc(:,i)),lcfs_quad, &
+        IF(lcfs_terms)CALL gs_plasma_cell_lcfs_quad(self%gs_equil,i,pol_vals(smesh%lc(:,i)),lcfs_quad, &
           nlcfs,lcfs_pts,lcfs_wts)
         IF(nlcfs>0)THEN
             DO kv=1,3 ! Local indices of the vertex DOFs
@@ -1560,12 +1588,12 @@ IF(nnonaxi>0)THEN
 END IF
 deallocate(j,rop,gop,lhs_vals,lim_loc,ax_loc,rhs_vals,cut_pts,cut_wts)
 IF(nnonaxi>0)deallocate(nonaxi_tmp)
-IF(clipped.AND.include_bounds)DEALLOCATE(lcfs_pts,lcfs_wts)
+IF(clipped.AND.lcfs_terms)DEALLOCATE(lcfs_pts,lcfs_wts)
 !$omp end parallel
-IF(clipped.AND.include_bounds)CALL lcfs_quad%delete()
+IF(clipped.AND.lcfs_terms)CALL lcfs_quad%delete()
 DEALLOCATE(pol_vals)
 IF(nnonaxi>0)DEALLOCATE(nonaxi_vals)
-IF(include_bounds)THEN
+IF(dense_cols)THEN
   ALLOCATE(j(1),lhs_vals(1,1))
   DO jr=1,lag_rep%nce
     j=bnd_nodes(jr)
@@ -1582,6 +1610,14 @@ IF(include_bounds)THEN
     END DO
   END DO
   DEALLOCATE(j,lhs_vals)
+END IF
+IF(PRESENT(bounds))THEN
+  bounds%lim_nodes=bnd_nodes(1:lag_rep%nce)
+  bounds%ax_nodes=bnd_nodes(lag_rep%nce+1:2*lag_rep%nce)
+  bounds%lim_wts=lim_weights
+  bounds%ax_wts=ax_weights
+  bounds%lim_vals=lim_vals
+  bounds%ax_vals=ax_vals
 END IF
 DEALLOCATE(bnd_nodes,lim_weights,ax_weights)
 DEALLOCATE(lim_vals,ax_vals)
