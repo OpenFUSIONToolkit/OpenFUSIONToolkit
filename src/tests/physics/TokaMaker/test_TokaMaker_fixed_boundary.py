@@ -3,7 +3,8 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-# TokaMaker tests: LCFS shape and length reported for a shaped fixed-boundary equilibrium
+# TokaMaker tests: shaped fixed-boundary equilibrium (LCFS shape and length, profiles at the LCFS, reconstruction
+# and diamagnetic flux targets)
 import pytest
 import numpy as np
 from tokamaker_testing import mp_run
@@ -11,7 +12,8 @@ from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
-from OpenFUSIONToolkit.TokaMaker.util import create_isoflux
+from OpenFUSIONToolkit.TokaMaker.util import create_isoflux, create_power_flux_fun, read_eqdsk
+from OpenFUSIONToolkit.TokaMaker.reconstruction import reconstruction
 
 
 def boundary_loop(mesh_pts,mesh_lc):
@@ -86,3 +88,318 @@ def test_fixed_boundary_lcfs_shape(order):
     assert abs(kappa/kappa_b-1.0) < 1.E-3
     assert abs(delta-delta_b) < 5.E-3
     assert abs(dl/length_b-1.0) < 1.E-3
+
+
+def run_fixed_recon_case(case,linearized,mp_q):
+    LCFS_contour = create_isoflux(80,0.42,0.0,0.15,1.4,0.4)
+    gs_mesh = gs_Domain()
+    gs_mesh.define_region('plasma',0.015,'plasma')
+    gs_mesh.add_polygon(LCFS_contour,'plasma')
+    mesh_pts, mesh_lc, _ = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.settings.free_boundary = False
+    mygs.settings.nl_tol = 1.E-9
+    F0 = 0.10752
+    mygs.setup_model(mesh_pts, mesh_lc, order=2, F0=F0)
+    ffp_prof = create_power_flux_fun(40,1.5,2.0)
+    pp_prof = create_power_flux_fun(40,2.0,1.5)
+    # Synthetic measurements from the reference equilibrium: Ip, diamagnetic flux and four pressure probes
+    mygs.set_profiles(ffp_prof=ffp_prof,foffset=F0,pp_prof=pp_prof)
+    mygs.set_targets(Ip=120.E3,Ip_ratio=1.0)
+    mygs.init_psi()
+    try:
+        mygs.solve()
+    except ValueError:
+        mp_q.put(None)
+        return
+    probes = [[0.40,0.0],[0.44,0.0],[0.47,0.05],[0.38,-0.05]]
+    Ip_ref, _, _, _, dflux_ref, _, _ = mygs.get_globals()
+    W_ref = mygs.get_stats()['W_MHD']
+    myrecon = reconstruction(mygs)
+    for pt in probes:
+        myrecon.add_pressure(pt,1.0,1.0)
+    myrecon.setup_constraints()
+    p_ref = myrecon.eval_error()[:,1].copy()  # Model values of the constraints
+    myrecon.reset_constraints()
+    # Start 5% off in Ip (10% off in stored energy for the estore case), with F0 3% off for the F0 case
+    mygs.set_profiles(ffp_prof=ffp_prof,foffset=F0*(1.03 if case == 'F0' else 1.0),pp_prof=pp_prof)
+    if case == 'estore':
+        mygs.set_targets(Ip=0.95*Ip_ref,estore=0.9*W_ref)
+    elif case == 'conflict':
+        # Conflicting stored energy and Ip_ratio targets, left for the fit driver to resolve (a solve would drop
+        # the stored energy target itself)
+        mygs.set_targets(Ip=0.95*Ip_ref,Ip_ratio=1.0,estore=0.9*W_ref)
+    else:
+        mygs.set_targets(Ip=0.95*Ip_ref,Ip_ratio=1.0)
+    if case != 'conflict':
+        mygs.solve()
+    myrecon.set_Ip(Ip_ref,0.01*Ip_ref)
+    myrecon.set_DFlux(dflux_ref,0.01*abs(dflux_ref))
+    for pt, p in zip(probes,p_ref):
+        myrecon.add_pressure(pt,p,0.01*p)
+    myrecon.settings.fitF = False
+    myrecon.settings.fitP = False
+    myrecon.settings.fit_Pscale = True  # With an estore target the driver fits the target instead
+    myrecon.settings.fitF0 = (case == 'F0')
+    myrecon.reconstruct(linearized_fit=linearized,maxits=40)
+    Ip, _, _, _, _, _, _ = mygs.get_globals()
+    _, F, _, _, _ = mygs.get_profiles(psi=np.r_[1.0])
+    # Targets after the fit: the fitted Ip target, and no Ip_ratio target (it would override the fitted p_scale)
+    targets = mygs.get_targets()
+    mp_q.put([Ip/Ip_ref, abs(F[0])/F0, mygs.get_stats()['W_MHD']/W_ref, targets['Ip']/Ip, 'Ip_ratio' in targets,
+              'estore' in targets])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("linearized", (False,True))
+@pytest.mark.parametrize("case", ('Ip','F0','estore','conflict'))
+def test_fixed_boundary_recon(case,linearized):
+    '''Fixed-boundary reconstruction with the Fortran fit driver (`reconstruct`) from synthetic Ip, diamagnetic
+    flux and pressure measurements. The fit adjusts the Ip target and either the pressure scale, F0 as well, or a
+    stored energy target in place of the pressure scale, starting 3-10% away from the reference equilibrium, with
+    Jacobian columns from full solves or from single frozen-source steps (`linearized_fit`). The fitted Ip,
+    F0 and stored energy must return to the reference values within 1E-4, and the Python targets must match the fit
+    (fitted Ip target, Ip_ratio target disabled for the fitted pressure scale). With conflicting Ip_ratio and
+    stored energy targets ('conflict') the driver follows the solver, which ignores the stored energy target, so
+    it fits the pressure scale and disables both targets.'''
+    results = mp_run(run_fixed_recon_case,(case,linearized))
+    assert results is not None, "FAILED: error in solve!"
+    Ip_ratio, F0_ratio, W_ratio, Ip_target_ratio, has_Ip_ratio, has_estore = results
+    assert abs(Ip_target_ratio-1.0) < 1.E-6
+    assert not has_Ip_ratio
+    assert has_estore == (case == 'estore')
+    print("Ip/Ip_ref = {0:.6F}, F0/F0_ref = {1:.6F}, W/W_ref = {2:.6F}".format(Ip_ratio,F0_ratio,W_ratio))
+    # Synthetic data from the reference equilibrium, so a converged fit recovers it closely
+    assert abs(Ip_ratio-1.0) < 1.E-4
+    assert abs(F0_ratio-1.0) < 1.E-4
+    assert abs(W_ratio-1.0) < 1.E-4
+
+
+def setup_fixed_reference():
+    '''Fixed-boundary model of `run_fixed_recon_case`, solved with Ip and Ip_ratio targets'''
+    LCFS_contour = create_isoflux(80,0.42,0.0,0.15,1.4,0.4)
+    gs_mesh = gs_Domain()
+    gs_mesh.define_region('plasma',0.015,'plasma')
+    gs_mesh.add_polygon(LCFS_contour,'plasma')
+    mesh_pts, mesh_lc, _ = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.settings.free_boundary = False
+    mygs.settings.nl_tol = 1.E-9
+    F0 = 0.10752
+    mygs.setup_model(mesh_pts, mesh_lc, order=2, F0=F0)
+    mygs.set_profiles(ffp_prof=create_power_flux_fun(40,1.5,2.0),foffset=F0,pp_prof=create_power_flux_fun(40,2.0,1.5))
+    mygs.set_targets(Ip=120.E3,Ip_ratio=1.0)
+    mygs.init_psi()
+    mygs.solve()
+    return myOFT, mygs
+
+
+def run_fixed_dflux_case(dflux_factor,mp_q):
+    _, mygs = setup_fixed_reference()
+    Ip, _, _, _, dflux_ref, _, _ = mygs.get_globals()
+    dflux_target = dflux_factor*dflux_ref
+    mygs.set_targets(Ip=Ip,Dflux=dflux_target)
+    try:
+        mygs.solve()
+    except ValueError:
+        mp_q.put(None)
+        return
+    _, _, _, _, dflux, _, _ = mygs.get_globals()
+    mp_q.put([dflux/dflux_target])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("dflux_factor", (-2.0,-2.25))
+def test_fixed_boundary_dflux_diamagnetic(dflux_factor):
+    '''Nonlinear solve with Ip and diamagnetic flux targets, where the target reverses the paramagnetic flux of
+    the reference equilibrium. The diamagnetic flux varies as |F| = (F0^2 + ffp_scale*f)^(1/2), so an unlimited
+    linear update of ffp_scale overshoots the target and drives F^2 negative (non-finite source); the limited
+    update must converge to the target, including one close to the largest reachable (about -2.3 times the
+    reference).'''
+    results = mp_run(run_fixed_dflux_case,(dflux_factor,))
+    assert results is not None, "FAILED: error in solve!"
+    assert abs(results[0]-1.0) < 1.E-6
+
+
+def run_fixed_dflux_met_case(mp_q):
+    _, mygs = setup_fixed_reference()
+    Ip, _, _, _, _, _, _ = mygs.get_globals()
+    # Strongly diamagnetic equilibrium: F^2 falls below (F0/10)^2, the floor of the limited diamagnetic flux update
+    mygs.set_targets(Ip=Ip,Ip_ratio=-0.505)
+    mygs.solve()
+    _, F, _, _, _ = mygs.get_profiles(npsi=200)
+    F2_min = (F**2).min()/0.10752**2
+    _, _, _, _, dflux, _, _ = mygs.get_globals()
+    mygs.set_targets(Ip=Ip,Dflux=dflux)
+    try:
+        mygs.solve()
+    except ValueError:
+        mp_q.put([F2_min, None])
+        return
+    _, _, _, _, dflux_new, _, _ = mygs.get_globals()
+    mp_q.put([F2_min, dflux_new/dflux])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_fixed_boundary_dflux_met_below_floor():
+    '''Nonlinear solve with a diamagnetic flux target equal to the flux of the starting equilibrium, where F^2 is
+    already below the floor of the limited update somewhere in the plasma: round-off updates must not count as
+    limited, so the solve must converge (to the same flux) rather than fail on "maxits".'''
+    results = mp_run(run_fixed_dflux_met_case,())
+    assert results is not None, "FAILED: error in solve!"
+    F2_min, dflux_ratio = results
+    assert F2_min < 1.E-2  # Starting state below the floor
+    assert dflux_ratio is not None, "FAILED: solve with met Dflux target"
+    assert abs(dflux_ratio-1.0) < 1.E-6
+
+
+def run_fixed_dflux_zero_ffp_case(case,mp_q):
+    _, mygs = setup_fixed_reference()
+    Ip, _, _, _, dflux_ref, _, _ = mygs.get_globals()
+    # No F*F' source (F = F0 everywhere), so the diamagnetic flux is zero for any ffp_scale
+    mygs.set_profiles(ffp_prof={'type': 'linterp', 'x': np.array([0.0,1.0]), 'y': np.zeros(2)},foffset=0.10752,
+                      pp_prof=create_power_flux_fun(40,2.0,1.5))
+    dflux_target = dflux_ref if case.endswith('unmet') else 0.0
+    if case.startswith('Ip'):
+        mygs.set_targets(Ip=Ip,Dflux=dflux_target)
+    else:
+        mygs.set_targets(Dflux=dflux_target)
+    try:
+        mygs.solve()
+    except ValueError:
+        mp_q.put([None])
+        return
+    Ip_new, _, _, _, dflux, _, _ = mygs.get_globals()
+    mp_q.put([dflux, Ip_new/Ip])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("case", ('Ip_met','Ip_unmet','noIp_met','noIp_unmet'))
+def test_fixed_boundary_dflux_zero_ffp(case):
+    '''Nonlinear solve with a zero F*F' profile, where the diamagnetic flux does not depend on the scale factors,
+    and a diamagnetic flux target that is met (zero) or not (the reference flux), with or without a plasma current
+    target. A met target must solve (holding the scale factor the current target leaves free) and an unmet one
+    must fail rather than converge to zero flux.'''
+    results = mp_run(run_fixed_dflux_zero_ffp_case,(case,))
+    assert results is not None, "FAILED: error in setup!"
+    if case.endswith('unmet'):
+        assert results[0] is None
+    else:
+        assert results[0] is not None, "FAILED: solve with met Dflux target"
+        dflux, Ip_ratio = results
+        assert dflux == 0.0
+        if case.startswith('Ip'):
+            assert abs(Ip_ratio-1.0) < 1.E-6
+
+
+@pytest.mark.coverage
+def test_fixed_boundary_dflux_unreachable():
+    '''Nonlinear solve with a diamagnetic flux target that would need F^2 < 0 in the plasma (four times the
+    reference flux, reversed): the limited update must not converge to a different flux, so the solve fails.'''
+    results = mp_run(run_fixed_dflux_case,(-4.0,))
+    assert results is None
+
+
+def run_fixed_jacobian_fallback_case(fail_at,mp_q):
+    import io
+    import contextlib
+    _, mygs = setup_fixed_reference()
+    mygs.set_targets(Ip=120.E3)  # Leave p_scale free (an Ip_ratio target would set it in the solve)
+    mygs.solve()
+    myrecon = reconstruction(mygs)
+    myrecon.set_Ip(120.E3,1.2E3)
+    for pt in [[0.40,0.0],[0.44,0.0]]:
+        myrecon.add_pressure(pt,1.0,0.01)
+    myrecon.settings.fitF = False
+    myrecon.settings.fitP = False
+    myrecon.settings.fit_Pscale = True
+    myrecon.setup_constraints()
+    x0, _ = myrecon.setup_get_opt()
+    jac_full = reconstruction.opt_error_jacobian(x0,myrecon,False)
+    # Force frozen-source steps to fail: every one ('center'), or all but the one at the Jacobian center ('columns')
+    lin_solve = mygs.lin_solve
+    ncalls = [0]
+    def failed_lin_solve():
+        ncalls[0] += 1
+        if (fail_at == 'columns') and (ncalls[0] == 1):
+            return lin_solve()
+        raise ValueError('Forced frozen-source step failure')
+    mygs.lin_solve = failed_lin_solve
+    myrecon.settings.linearized_jacobian = True
+    out = io.StringIO()  # oft_warning prints the warning
+    with contextlib.redirect_stdout(out):
+        jac_lin = reconstruction.opt_error_jacobian(x0,myrecon,False)
+    warned = ('Frozen-source step failed at the Jacobian center' if fail_at == 'center'
+              else 'Frozen-source step failed for Jacobian column') in out.getvalue()
+    mp_q.put([warned, abs(jac_lin-jac_full).max()/abs(jac_full).max()])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("fail_at", ('center','columns'))
+def test_fixed_boundary_jacobian_fallback(fail_at):
+    '''Python reconstruction Jacobian (`opt_error_jacobian`) with `settings.linearized_jacobian` when the
+    frozen-source step at the Jacobian center fails, or the steps of its columns fail: differences against the
+    failure error would be meaningless, so the Jacobian must fall back to full solves (with a warning) and match
+    the full-solve Jacobian.'''
+    results = mp_run(run_fixed_jacobian_fallback_case,(fail_at,))
+    assert results is not None, "FAILED: error in solve!"
+    warned, jac_diff = results
+    assert warned
+    assert jac_diff < 1.E-8
+
+
+def run_fixed_flat_eqdsk_case(mp_q):
+    LCFS_contour = create_isoflux(80,0.42,0.0,0.15,1.4,0.4)
+    gs_mesh = gs_Domain()
+    gs_mesh.define_region('plasma',0.015,'plasma')
+    gs_mesh.add_polygon(LCFS_contour,'plasma')
+    mesh_pts, mesh_lc, _ = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.settings.free_boundary = False
+    mygs.setup_model(mesh_pts, mesh_lc, order=2, F0=0.10752)
+    mygs.set_profiles(ffp_prof={'type': 'flat'},pp_prof={'type': 'flat'})
+    mygs.set_targets(Ip=120.E3,Ip_ratio=1.0)
+    mygs.init_psi()
+    try:
+        mygs.solve()
+    except ValueError:
+        mp_q.put(None)
+        return
+    mygs.save_eqdsk('fixed_flat.eqdsk',nr=33,nz=33,truncate_eq=False)
+    eqdsk = read_eqdsk('fixed_flat.eqdsk')
+    # psi_hat = 1 is the LCFS in the default tokamak convention
+    _, _, fp, _, pp = mygs.get_profiles(psi=np.r_[0.98,0.99,1.0])
+    mp_q.put([eqdsk['ffprim'], eqdsk['pprime'], eqdsk['psimag'], eqdsk['psibry'], fp, pp])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_fixed_boundary_flat_eqdsk_lcfs():
+    '''Flat FF' and P' profiles are finite up to the LCFS, so the last points of an untruncated g-file and
+    get_profiles() at psi_hat=1 must hold the limit from inside the plasma, not 0. The fixed boundary has
+    psi_a = 0, so the last g-file point x2-(x2-x1) is psi_a exactly, where flat profiles evaluate to 0.'''
+    results = mp_run(run_fixed_flat_eqdsk_case,())
+    assert results is not None, "FAILED: error in solve!"
+    ffprim, pprime, psimag, psibry, fp, pp = results
+    print("psimag = {0:.6E}, psibry = {1:.6E}".format(psimag,psibry))
+    print("FF' = {0}".format(ffprim[-3:]))
+    print("P'  = {0}".format(pprime[-3:]))
+    print("get_profiles: F' = {0}, P' = {1}".format(fp,pp))
+    # P' is uniform; FF' = F*F' varies only through F, so compare with the linear extrapolation
+    assert pprime[-1] != 0.0
+    assert abs(pprime[-1]/pprime[-2]-1.0) < 1.E-8
+    ffprim_lin = 2.0*ffprim[-2]-ffprim[-3]
+    assert ffprim[-1] != 0.0
+    assert abs(ffprim[-1]/ffprim_lin-1.0) < 1.E-4
+    # F' = FF'/F varies with F near the edge, so compare with the linear extrapolation as for FF'
+    for prof in (fp, pp):
+        assert prof[-1] != 0.0
+        assert abs(prof[-1]/(2.0*prof[-2]-prof[-3])-1.0) < 1.E-4

@@ -620,6 +620,56 @@ def test_ITER_wall_circuit(order):
     assert results[0]['B_err'] < 1.E-6
 
 
+def run_ITER_vacuum_targets(mp_q):
+    try:
+        create_ITER_mesh(1.0)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2)
+    set_ITER_constraints(mygs)
+    try:
+        solve_ITER_eq(mygs)
+    except ValueError:
+        mp_q.put(None)
+        return
+    # Hold the coil currents of the reference equilibrium (with no plasma, shape targets are met by zero currents)
+    mygs.set_isoflux(None)
+    mygs.set_saddles(None)
+    scales = (mygs.ffp_scale, mygs.p_scale)
+    psi_vac = {}
+    for name, targets in (('none', {}), ('Ip', {'Ip': 15.6E6}), ('Ip_pax', {'Ip': 15.6E6, 'pax': 6.2E5}),
+                          ('Ip_Dflux', {'Ip': 15.6E6, 'Dflux': -1.0}), ('Ip_estore', {'Ip': 15.6E6, 'estore': 3.E8})):
+        mygs.set_targets(**targets)
+        try:
+            mygs.solve(vacuum=True)
+        except ValueError:
+            mp_q.put(None)
+            return
+        psi_vac[name] = mygs.get_psi(False)
+        # Scale factors are only set by plasma targets
+        if (mygs.ffp_scale, mygs.p_scale) != scales:
+            mp_q.put(None)
+            return
+    psi_ref = psi_vac.pop('none')
+    mp_q.put([{name: np.linalg.norm(psi-psi_ref)/np.linalg.norm(psi_ref) for name, psi in psi_vac.items()}])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_ITER_vacuum_targets():
+    '''Vacuum solves (`solve(vacuum=True)`) with the coil currents of the ITER reference equilibrium and plasma
+    current, axis pressure, diamagnetic flux, or stored energy targets set; plasma targets do not apply without
+    plasma, so each must solve, leave the scale factors unchanged, and give the flux of the solve with no global
+    targets (to the nonlinear tolerance: each solve starts from the previous one)'''
+    results = mp_run(run_ITER_vacuum_targets,())
+    assert results is not None, "FAILED: error in solve!"
+    for name, psi_err in results[0].items():
+        assert psi_err < 1.E-5, name
+
+
 @pytest.mark.coverage
 @pytest.mark.parametrize("order", (2,3))
 def test_ITER_stability(order):
@@ -803,6 +853,77 @@ def test_ITER_trace_open(order):
     assert max(result['start_err']) < 1.E-8
     assert result['psi_spread'] < 1.E-6
     assert max(result['end_dist']) < 1.E-8
+
+
+def run_ITER_eqdsk_lcfs(fe_order,mp_q):
+    '''Untruncated g-files of ITER equilibria with FF' and P' linear in psi_N and finite at the LCFS. The CS coils'
+    regularization target shifts the flux so that psi_a < 0 < psi_0: psi_0 - psi_a is then rounded, and the last point
+    of the flux grid, psi_0 - (psi_0 - psi_a) as the writer forms it, can land just outside the plasma (with psi_a and
+    psi_0 of one sign within a factor of two, as in the reference ITER case, it is exactly psi_a). The plasma current
+    is lowered in small steps until such a case is found (at most 100 solves); the first case and that case are
+    written. Per written case: whether the point rounds outside, and the errors of the last FF' and P' points against
+    the linear extrapolation of the two before them (relative to the largest value)'''
+    from OpenFUSIONToolkit.TokaMaker.util import read_eqdsk
+    try:
+        create_ITER_mesh(1.0)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,fe_order)
+    set_ITER_constraints(mygs)
+    regularization_terms = []
+    for name in mygs.coil_sets:
+        if name.startswith('CS'):
+            regularization_terms.append(mygs.coil_reg_term({name: 1.0},target=-15.E6,weight=1.E-2))
+        else:
+            regularization_terms.append(mygs.coil_reg_term({name: 1.0},target=0.0,weight=1.E-2))
+    regularization_terms.append(mygs.coil_reg_term({'#VSC': 1.0},target=0.0,weight=1.E2))
+    mygs.set_coil_reg(reg_terms=regularization_terms)
+    psi_N = np.linspace(0.0,1.0,5)
+    mygs.set_profiles(ffp_prof={'type': 'linterp', 'x': psi_N, 'y': 1.0-0.5*psi_N},
+                      pp_prof={'type': 'linterp', 'x': psi_N, 'y': 1.0-0.5*psi_N})
+    mygs.init_psi(6.3, 0.5, 2.0, 1.4, 0.0)
+    cases = []
+    for i in range(100):
+        mygs.set_targets(Ip=(15.6-0.01*i)*1.E6, pax=6.2E5)
+        try:
+            mygs.solve()
+        except ValueError:
+            mp_q.put(None)
+            return
+        psi_a, psi_0 = mygs.psi_bounds
+        outside = bool(psi_0-(psi_0-psi_a) < psi_a)
+        if (i > 0) and (not outside):
+            continue
+        mygs.save_eqdsk('tokamaker_lcfs.eqdsk',nr=65,nz=65,truncate_eq=False)
+        gfile = read_eqdsk('tokamaker_lcfs.eqdsk')
+        case = {'outside': outside, 'opposite_signs': bool(psi_a*psi_0 < 0.0), 'n_solves': i+1}
+        for key in ('ffprim','pprime'):
+            vals = gfile[key]
+            case[key] = abs(vals[-1]-(2.0*vals[-2]-vals[-3]))/np.max(np.abs(vals))
+        cases.append(case)
+        if outside:
+            break
+    mp_q.put([cases])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_ITER_eqdsk_lcfs_point():
+    '''Untruncated g-file (truncate_eq=False): the last FF' and P' points lie on the LCFS and equal the profiles there,
+    including when the last point of the flux grid, formed from the axis, rounds outside the plasma (where the
+    profiles are zero); the sweep must reach such a case'''
+    results = mp_run(run_ITER_eqdsk_lcfs,(2,),timeout=180)
+    assert results is not None
+    cases = results[0]
+    print(cases)
+    assert all(case['opposite_signs'] for case in cases)
+    assert cases[-1]['outside'], 'No plasma current in the sweep rounds the last flux-grid point outside the plasma'
+    for case in cases:
+        assert case['ffprim'] < 1.E-6, case
+        assert case['pprime'] < 1.E-6, case
 
 
 def test_ITER_concurrent():
