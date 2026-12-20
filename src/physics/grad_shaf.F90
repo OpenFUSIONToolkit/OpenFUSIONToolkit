@@ -92,6 +92,8 @@ CONTAINS
   PROCEDURE :: fpp => dummy_fpp
   !> Coordinate of the profile (0 "psi_n", 1 "phi_n_deriv", 2 "phi_n_val")
   PROCEDURE :: coord => flux_func_coord
+  !> Flux values where the profile's derivative may change slope (eg. interpolation knots)
+  PROCEDURE :: knots => flux_func_knots
   !> Update function to match new equilibrium solution
   PROCEDURE(flux_func_update), DEFERRED :: update
   !> Update function with new parameterization
@@ -638,6 +640,15 @@ CLASS(flux_func), INTENT(in) :: self
 INTEGER(i4) :: coord
 coord=0
 END FUNCTION flux_func_coord
+!------------------------------------------------------------------------------
+!> Flux values where the profile's derivative may change slope, used as extra samples when locating the
+!! extrema of the profile (none by default: the profile is treated as smooth)
+!------------------------------------------------------------------------------
+SUBROUTINE flux_func_knots(self,psi)
+CLASS(flux_func), INTENT(inout) :: self
+REAL(r8), ALLOCATABLE, INTENT(out) :: psi(:) !< Knot locations in \f$ \psi \f$
+ALLOCATE(psi(0))
+END SUBROUTINE flux_func_knots
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
@@ -2360,11 +2371,13 @@ type(oft_lag_bginterp), target :: psi_geval
 real(8) :: goptmp(3,3),pt(2),v,pmax,pmin,dpnorm,curr
 real(8) :: opoint(2),R0_in,f(3),Z0_in,Z0_tmp,estored
 REAL(8) :: nl_res,psimax,ffp_scale_in,ffp_scale_prev,itor,pnorm0,pnormp,itor_ffp,itor_press,dflux_ffp,dflux_dffp
-REAL(8) :: ffp_step,ffp_step0,fsamp,f2samp,f2drop
+REAL(8) :: ffp_step,ffp_step0,fsamp,f2samp,f2drop,fpsamp,fp_prev,f_quad(2),f_range(2),psi_lo,psi_hi,psi_mid
+REAL(8), ALLOCATABLE :: psi_samp(:),psi_knots(:)
+INTEGER(4), ALLOCATABLE :: samp_ind(:)
 REAL(8) :: R0_tmp,R0_hist(2),gpsi0(3),gpsi1(3),gpsi2(3),t0,t1
 REAL(8) :: param_mat(3,3),mat_save(2,2),param_vec(3),param_rhs(3)
 REAL(r8), POINTER :: saddle_save(:,:)
-integer(4) :: i,ii,j,k,error_flag,cell,ierr_loc,nits
+integer(4) :: i,ii,j,k,ibis,nsamp,error_flag,cell,ierr_loc,nits
 INTEGER(i4) :: tmap_fails
 INTEGER(i4), PARAMETER :: tmap_fail_max = 3 !< Consecutive toroidal flux map failures before the solve fails
 integer(4), save :: eq_count = 0
@@ -2448,7 +2461,7 @@ CALL equil%p%update(equil)
 IF(ASSOCIATED(equil%P_ani))CALL equil%P_ani%update(equil)
 CALL count_tmap_fails
 !---Get J_phi source term
-CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp,dflux_dffp)
+CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp,dflux_dffp,f_quad)
 IF(self%dt>0.d0)THEN
   CALL equil%psi%new(psi_dt)
   IF(self%ncoils>0)THEN
@@ -2615,7 +2628,7 @@ DO i=1,nits
 
   !---Add row for radial control (beta)
   IF(self%dipole_mode)THEN
-    IF(equil%pax_target>0.d0)THEN
+    IF(equil%pax_target>0.d0.AND.equil%has_plasma)THEN ! Plasma targets do not apply to a vacuum solve
       param_mat(2,2)=-1.d99
       param_rhs(2)=equil%plasma_bounds(2)
       DO j=1,101
@@ -2672,8 +2685,48 @@ DO i=1,nits
           ! target, from a state already below the floor) does not
           IF(equil%mode==1)THEN
             ffp_step0=ffp_step
+            ! The limit depends on psi only through f and is concave in f, so it holds at every flux if it holds
+            ! at the smallest and largest f. Find them from 101 flux samples and the profile's knots (where f'
+            ! may change slope), the stationary points of f between them (by bisection on f'), and the
+            ! quadrature points where the source evaluates F^2. This is exact for piecewise-linear F*F'
+            CALL equil%I%knots(psi_knots)
+            ALLOCATE(psi_samp(101+SIZE(psi_knots)),samp_ind(101+SIZE(psi_knots)))
             DO j=0,100
-              fsamp=equil%I%f(equil%plasma_bounds(1)+(equil%plasma_bounds(2)-equil%plasma_bounds(1))*REAL(j,8)/1.d2)
+              psi_samp(j+1)=equil%plasma_bounds(1)+(equil%plasma_bounds(2)-equil%plasma_bounds(1))*REAL(j,8)/1.d2
+            END DO
+            nsamp=101
+            DO j=1,SIZE(psi_knots)
+              IF((psi_knots(j)-equil%plasma_bounds(1))*(psi_knots(j)-equil%plasma_bounds(2))<0.d0)THEN
+                nsamp=nsamp+1
+                psi_samp(nsamp)=psi_knots(j)
+              END IF
+            END DO
+            samp_ind=0
+            CALL sort_array(psi_samp,samp_ind,nsamp)
+            f_range=f_quad
+            fp_prev=equil%I%fp(psi_samp(1))
+            DO j=1,nsamp
+              fsamp=equil%I%f(psi_samp(j))
+              f_range=[MIN(f_range(1),fsamp),MAX(f_range(2),fsamp)]
+              fpsamp=equil%I%fp(psi_samp(j))
+              IF(fpsamp*fp_prev<0.d0)THEN
+                psi_lo=psi_samp(j-1); psi_hi=psi_samp(j)
+                DO ibis=1,50
+                  psi_mid=(psi_lo+psi_hi)/2.d0
+                  IF(equil%I%fp(psi_mid)*fp_prev<0.d0)THEN
+                    psi_hi=psi_mid
+                  ELSE
+                    psi_lo=psi_mid
+                  END IF
+                END DO
+                fsamp=equil%I%f((psi_lo+psi_hi)/2.d0)
+                f_range=[MIN(f_range(1),fsamp),MAX(f_range(2),fsamp)]
+              END IF
+              fp_prev=fpsamp
+            END DO
+            DEALLOCATE(psi_samp,samp_ind,psi_knots)
+            DO j=1,2
+              fsamp=f_range(j)
               f2samp=equil%ffp_scale*fsamp+equil%I%f_offset**2
               IF(ffp_step*fsamp<0.d0)THEN
                 f2drop=MAX(0.d0,f2samp-MAX(0.25d0*f2samp,1.d-2*equil%I%f_offset**2)) ! Largest allowed decrease
@@ -2686,9 +2739,18 @@ DO i=1,nits
           param_rhs(2)=dflux_dffp*(equil%ffp_scale+ffp_step)
           param_mat(2,:)=[dflux_dffp,0.d0,0.d0]
         ELSE
-          ! Diamagnetic flux does not depend on ffp_scale (no F*F' source): hold ffp_scale
-          param_mat(2,1)=1.d0
-          param_rhs(2)=equil%ffp_scale
+          ! Diamagnetic flux does not depend on ffp_scale (no F*F' source), so an unmet target cannot be reached
+          ! and blocks convergence. Hold the scale factor row 1 leaves free: ffp_scale when row 1 sets Ip
+          ! (through p_scale if F*F' is zero), otherwise p_scale (row 1 already holds ffp_scale)
+          IF(ABS(equil%dflux_target-dflux_ffp)>1.d-6*MAX(ABS(equil%dflux_target),ABS(dflux_ffp),TINY(1.d0))) &
+            dflux_limited=.TRUE.
+          IF(equil%Ip_target>0.d0)THEN
+            param_mat(2,1)=1.d0
+            param_rhs(2)=equil%ffp_scale
+          ELSE
+            param_mat(2,2)=1.d0
+            param_rhs(2)=equil%p_scale
+          END IF
         END IF
       ELSE IF(equil%estore_target>0.d0)THEN
         param_rhs(2)=equil%estore_target
@@ -2956,7 +3018,7 @@ DO i=1,nits
     EXIT
   END IF
   !---Update vacuum field part
-  CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp,dflux_dffp)
+  CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp,dflux_dffp,f_quad)
   !---Compute error in NL function
   CALL tmp_vec%set(0.d0)
   CALL tmp_vec%add(0.d0,1.d0,equil%psi,-1.d0,psi_vac)
@@ -2987,7 +3049,8 @@ end do
 IF(oft_env%pm)CALL oft_decrease_indent
 IF(i>nits)THEN
   error_flag=-1
-  IF(dflux_limited)CALL oft_warn('gs_solve: diamagnetic flux target not reached, it may require F^2 < 0 in the plasma')
+  IF(dflux_limited)CALL oft_warn("gs_solve: diamagnetic flux target not reached, it may require F^2 < 0 in the "// &
+    "plasma or depend on a zero F*F' profile")
   IF(tmap_fails>0)error_flag=-9 ! Ran out of iterations on a stale toroidal flux map
   IF(equil%prof_failed)error_flag=-10
 END IF
@@ -3363,7 +3426,7 @@ end subroutine gs_fixed_vflux
 !------------------------------------------------------------------------------
 !> Compute plasma component of RHS source for Grad-Shafranov equation
 !------------------------------------------------------------------------------
-subroutine gs_source(self,a,b,b2,b3,itor_ffp,itor_press,estore,dflux_ffp,dflux_dffp)
+subroutine gs_source(self,a,b,b2,b3,itor_ffp,itor_press,estore,dflux_ffp,dflux_dffp,f_range)
 class(gs_equil), intent(inout) :: self !< G-S object
 class(oft_vector), TARGET, intent(inout) :: a !< \f$ \psi \f$
 CLASS(oft_vector), intent(inout) :: b !< Full RHS source
@@ -3371,9 +3434,10 @@ CLASS(oft_vector), intent(inout) :: b2 !< F*F' component of source (including `f
 CLASS(oft_vector), intent(inout) :: b3 !< P' component of source (without `p_scale`)
 REAL(8), INTENT(out) :: itor_ffp,itor_press,estore,dflux_ffp
 REAL(8), OPTIONAL, INTENT(out) :: dflux_dffp !< Derivative of `dflux_ffp` with respect to `ffp_scale` at fixed \f$ \psi \f$
+REAL(8), OPTIONAL, INTENT(out) :: f_range(2) !< Smallest and largest `I%f` at the plasma quadrature points ([HUGE,-HUGE] if none)
 real(r8), pointer, dimension(:) :: atmp,btmp,b2tmp,b3tmp
 real(8) :: psitmp,gpsitmp(3),goptmp(3,3),det,pt(3),v,ffp(3),t1,gop(3),bcross_kappa(1),pani(2),fpsi(2),ppsi(2)
-real(8) :: dflux_d,ftmp
+real(8) :: dflux_d,ftmp,fq_min,fq_max
 real(8), allocatable :: rhs_loc(:,:),cond_fac(:),rop(:),vcache(:)
 REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
 REAL(r8), POINTER, DIMENSION(:,:) :: qpts
@@ -3393,6 +3457,8 @@ itor_press=0.d0
 estore=0.d0
 dflux_ffp=0.d0
 IF(PRESENT(dflux_dffp))dflux_dffp=0.d0
+fq_min=HUGE(1.d0); fq_max=-HUGE(1.d0)
+IF(PRESENT(f_range))f_range=[fq_min,fq_max]
 call b%set(0.d0)
 call b2%set(0.d0)
 call b3%set(0.d0)
@@ -3415,7 +3481,8 @@ dflux_d=0.d0
 CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
 !$omp parallel private(rhs_loc,j_lag,ffp,curved,goptmp,v,m,det,pt,psitmp,l,rop,gop,vcache,bcross_kappa,pani,gpsitmp,fpsi,ppsi) &
 !$omp private(cut_pts,cut_wts,qpts,qwts,nq,in_plasma,ftmp) &
-!$omp reduction(+:itor_ffp) reduction(+:itor_press) reduction(+:estore) reduction(+:dflux_ffp) reduction(+:dflux_d)
+!$omp reduction(+:itor_ffp) reduction(+:itor_press) reduction(+:estore) reduction(+:dflux_ffp) reduction(+:dflux_d) &
+!$omp reduction(min:fq_min) reduction(max:fq_max)
 allocate(rhs_loc(device%fe_rep%nce,3))
 allocate(rop(device%fe_rep%nce),vcache(device%fe_rep%nce))
 allocate(j_lag(device%fe_rep%nce))
@@ -3458,6 +3525,7 @@ do j=1,device%fe_rep%mesh%nc
       IF(in_plasma)THEN
         fpsi=[self%I%f(psitmp),self%I%fp(psitmp)]
         ppsi=[self%P%f(psitmp),self%P%fp(psitmp)]
+        fq_min=MIN(fq_min,fpsi(1)); fq_max=MAX(fq_max,fpsi(1))
         IF(self%mode==0)THEN
           ffp(1:2)=((self%ffp_scale**2)*fpsi(1)+self%ffp_scale*self%I%f_offset)*fpsi(2)
           itor_ffp = itor_ffp + fpsi(2)*(fpsi(1)+self%I%f_offset)/(pt(1)+gs_epsilon)*v*qwts(m)
@@ -3517,6 +3585,7 @@ itor_ffp = itor_ffp*self%psiscale
 itor_press = itor_press*self%psiscale
 dflux_ffp = dflux_ffp*self%psiscale
 IF(PRESENT(dflux_dffp))dflux_dffp = dflux_d*self%psiscale
+IF(PRESENT(f_range))f_range=[fq_min,fq_max]
 device%timing(2)=device%timing(2)+(omp_get_wtime()-t1)
 end subroutine gs_source
 !------------------------------------------------------------------------------

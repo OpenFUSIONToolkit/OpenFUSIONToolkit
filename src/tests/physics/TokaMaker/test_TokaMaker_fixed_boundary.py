@@ -257,6 +257,46 @@ def test_fixed_boundary_dflux_met_below_floor():
     assert abs(dflux_ratio-1.0) < 1.E-6
 
 
+def run_fixed_dflux_zero_ffp_case(case,mp_q):
+    _, mygs = setup_fixed_reference()
+    Ip, _, _, _, dflux_ref, _, _ = mygs.get_globals()
+    # No F*F' source (F = F0 everywhere), so the diamagnetic flux is zero for any ffp_scale
+    mygs.set_profiles(ffp_prof={'type': 'linterp', 'x': np.array([0.0,1.0]), 'y': np.zeros(2)},foffset=0.10752,
+                      pp_prof=create_power_flux_fun(40,2.0,1.5))
+    dflux_target = dflux_ref if case.endswith('unmet') else 0.0
+    if case.startswith('Ip'):
+        mygs.set_targets(Ip=Ip,Dflux=dflux_target)
+    else:
+        mygs.set_targets(Dflux=dflux_target)
+    try:
+        mygs.solve()
+    except ValueError:
+        mp_q.put([None])
+        return
+    Ip_new, _, _, _, dflux, _, _ = mygs.get_globals()
+    mp_q.put([dflux, Ip_new/Ip])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("case", ('Ip_met','Ip_unmet','noIp_met','noIp_unmet'))
+def test_fixed_boundary_dflux_zero_ffp(case):
+    '''Nonlinear solve with a zero F*F' profile, where the diamagnetic flux does not depend on the scale factors,
+    and a diamagnetic flux target that is met (zero) or not (the reference flux), with or without a plasma current
+    target. A met target must solve (holding the scale factor the current target leaves free) and an unmet one
+    must fail rather than converge to zero flux.'''
+    results = mp_run(run_fixed_dflux_zero_ffp_case,(case,))
+    assert results is not None, "FAILED: error in setup!"
+    if case.endswith('unmet'):
+        assert results[0] is None
+    else:
+        assert results[0] is not None, "FAILED: solve with met Dflux target"
+        dflux, Ip_ratio = results
+        assert dflux == 0.0
+        if case.startswith('Ip'):
+            assert abs(Ip_ratio-1.0) < 1.E-6
+
+
 @pytest.mark.coverage
 def test_fixed_boundary_dflux_unreachable():
     '''Nonlinear solve with a diamagnetic flux target that would need F^2 < 0 in the plasma (four times the
