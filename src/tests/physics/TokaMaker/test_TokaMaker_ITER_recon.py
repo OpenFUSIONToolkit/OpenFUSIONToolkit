@@ -183,7 +183,18 @@ def run_ITER_lin_solve(mp_q):
     alam0, pnorm0 = mygs.alam, mygs.pnorm
     mygs.lin_solve()
     psi1 = mygs.get_psi(normalized=False)
-    mp_q.put([np.linalg.norm(psi1-psi0)/np.linalg.norm(psi0), mygs.alam/alam0-1.0, mygs.pnorm/pnorm0-1.0])
+    step_changes = [np.linalg.norm(psi1-psi0)/np.linalg.norm(psi0), mygs.alam/alam0-1.0, mygs.pnorm/pnorm0-1.0]
+    # Reversed plasma current at fixed coil currents (no targets or constraints): the step has no magnetic axis
+    mygs.set_isoflux(None)
+    mygs.set_saddles(None)
+    mygs.set_targets()
+    mygs.alam, mygs.pnorm = -mygs.alam, -mygs.pnorm
+    try:
+        mygs.lin_solve()
+        lost_axis_err = None
+    except ValueError as err:
+        lost_axis_err = str(err)
+    mp_q.put(step_changes+[lost_axis_err])
     oftpy_dump_cov()
 
 
@@ -191,10 +202,12 @@ def run_ITER_lin_solve(mp_q):
 def test_ITER_lin_solve():
     '''A frozen-source step (`TokaMaker.lin_solve`) from the converged ITER reference equilibrium, with its Ip and
     axis pressure targets and isoflux and X-point constraints, must return the same equilibrium: the step applies
-    every target and constraint as one iteration of `solve` does'''
+    every target and constraint as one iteration of `solve` does. A step with the plasma current reversed has no
+    magnetic axis and must fail (closed flux volume lost) rather than return a state without one.'''
     results = mp_run(run_ITER_lin_solve,())
     assert results is not None, "FAILED: error in solve!"
-    dpsi, dalam, dpnorm = results
+    dpsi, dalam, dpnorm, lost_axis_err = results
+    assert lost_axis_err is not None and 'Closed flux volume lost' in lost_axis_err
     print("|dpsi|/|psi| = {0:.3E}, dalam = {1:.3E}, dpnorm = {2:.3E}".format(dpsi,dalam,dpnorm))
     assert dpsi < 1.E-7
     assert abs(dalam) < 1.E-7

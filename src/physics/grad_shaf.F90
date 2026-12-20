@@ -2561,7 +2561,8 @@ IF(oft_env%pm)THEN
   CALL oft_increase_indent
 END IF
 DO i=1,nits
-  IF(tmap_fails>=tmap_fail_max)THEN
+  !---A frozen-source step has a single source evaluation, so it must not use a stale toroidal flux map
+  IF((tmap_fails>=tmap_fail_max).OR.(lin_step.AND.(tmap_fails>0)))THEN
     error_flag=-9
     EXIT
   END IF
@@ -2689,6 +2690,9 @@ DO i=1,nits
             ! at the smallest and largest f. Find them from 101 flux samples and the profile's knots (where f'
             ! may change slope), the stationary points of f between them (by bisection on f'), and the
             ! quadrature points where the source evaluates F^2. This is exact for piecewise-linear F*F'
+            !---full_domain (Solov'ev test cases) sets the plasma bounds to sentinels, which are not flux values
+            IF(self%full_domain)CALL oft_abort('Diamagnetic flux target not supported with "full_domain"', &
+              'gs_solve',__FILE__)
             CALL equil%I%knots(psi_knots)
             ALLOCATE(psi_samp(101+SIZE(psi_knots)),samp_ind(101+SIZE(psi_knots)))
             DO j=0,100
@@ -2985,6 +2989,18 @@ DO i=1,nits
     CALL oft_warn('gs_solve: non-finite plasma bounds or O-point at iteration '//TRIM(ADJUSTL(err_reason)))
     error_flag=-10
     EXIT
+  END IF
+  !---Reject a new state without closed flux surfaces before it is used (gs_update_bounds collapses the bounds
+  !---when no O-point is found), as a frozen-source step returns it without another source evaluation
+  IF(equil%has_plasma.AND.(.NOT.(self%full_domain.OR.self%dipole_mode.OR.self%mirror_mode)))THEN
+    IF(equil%plasma_bounds(2)<=equil%plasma_bounds(1))THEN
+      error_flag=-3
+      EXIT
+    END IF
+    IF(equil%o_point(1)<self%rmin)THEN
+      error_flag=-4
+      EXIT
+    END IF
   END IF
   IF(ASSOCIATED(equil%torflux))CALL equil%torflux%update(equil)
   CALL equil%I%update(equil)
