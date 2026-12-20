@@ -2325,8 +2325,8 @@ class TokaMaker():
             p0, p1, p2 = self._refine_triangles(p0, p1, p2, n_refine_coils)
             area_j = 0.5 * numpy.abs((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
             centroid_j = (p0 + p1 + p2) / 3.0
-            R_c_list.append(centroid_j[:, 0]); Z_c_list.append(centroid_j[:, 1])
-
+            R_c_list.append(centroid_j[:, 0])
+            Z_c_list.append(centroid_j[:, 1])
             w_j = area_j / numpy.sum(area_j)
             n_j = len(w_j)
             coil_expand_rows.append(numpy.arange(sub_idx, sub_idx + n_j))
@@ -3377,9 +3377,8 @@ class TokaMaker_equilibrium():
             raise NotImplementedError("return_gradient is only supported with use_filament=True")
 
         geom = self._tMaker._compute_vertical_stability_geometry(n_refine_vessel=n_refine_vessel, proximity_frac=proximity_frac)
-        R_s, Z_s, M_ss_lu, area_grid, dM_grid_s, d2M_grid_c = (
-            geom['R_s'], geom['Z_s'], geom['M_ss_lu'], geom['area_grid'],
-            geom['dM_grid_s'], geom['d2M_grid_c']
+        M_ss_lu, area_grid, dM_grid_s, d2M_grid_c = (
+            geom['M_ss_lu'], geom['area_grid'], geom['dM_grid_s'], geom['d2M_grid_c']
         )
         lc = self._tMaker.lc
 

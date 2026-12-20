@@ -8247,23 +8247,24 @@ def compute_disruptivity_limits(tt):
     tm = np.asarray(tt._tm_times, dtype=float)
     all_limits_units = {}
 
-    def add_limit_units(name, label, value, limit_curve, units, worst='max'):
+    def add_limit_units(name, label, value, limit_curve, units, worst='max', shade=True):
         r'''! Store one limit: plasma quantity, threshold (curve, or scalar broadcast over time),
-        y-axis units, and the worst value; worst='max' if high values are dangerous, 'min' if low.
+        y-axis units, and the worst value, worst='max' if high values are dangerous, 'min' if low.
+        shade determines if the unsafe side of a threshold is shaded.
         '''
         value = np.asarray(value, dtype=float)
         limit_curve = np.broadcast_to(limit_curve, value.shape)
         i_peak = int(np.nanargmin(value)) if worst == 'min' else int(np.nanargmax(value))
         all_limits_units[name] = {'label': label, 'value': value, 'limit_curve': limit_curve, 'units': units,
-                                  'worst': worst, 'peak': float(value[i_peak]), 'peak_time': float(tm[i_peak])}
-
+                                  'worst': worst, 'shade': shade, 'peak': float(value[i_peak]), 'peak_time': float(tm[i_peak])}
+ 
     add_limit_units('n_e_line', 'n_e (line avg)', s['n_e_line_avg'] * 1e-20, s['n_GW'] * 1e-20, '1e20 m^-3')
     add_limit_units('n_e_vol', 'n_e (vol avg)', s['n_e_vol_avg'] * 1e-20, s['n_GW'] * 1e-20, '1e20 m^-3')
     add_limit_units('LDL25', 'LDL25', s['LDL25'], np.nan, '-')
     add_limit_units('HDL25', 'HDL25', s['HDL25'], np.nan, '-')
     add_limit_units('troyon', 'beta_N', s['beta_N_tm'], s['beta_N_troyon'], '%')
     add_limit_units('q95', 'q95', s['q95_tm'], 2.0, '-', worst='min')
-    add_limit_units('q0', 'q0', s['q0_tm'], 1.0, '-', worst='min')
+    add_limit_units('q0', 'q0', s['q0_tm'], 1.0, '-', worst='min', shade=False)
     add_limit_units('vde', "-F'_z", s['vs_margin'], 0.0, 'N/m', worst='min')
 
     return {'tm_times': tm, 'all_limits_units': all_limits_units, 'in_h_mode': np.asarray(s['confinement_mode'])}
@@ -8353,6 +8354,21 @@ def print_disruptivity_limits(tt, limits=None):
     return _print_limits_units(limits or compute_disruptivity_limits(tt))
 
 #### Plotting helpers for the limits with units, actual value vs threshold ####
+def shade_limit_region(ax, tm_times, entry):
+    r'''! Shade the unsafe side of a limit's threshold curve on an existing axis.
+
+    @param ax Matplotlib axis to shade with data already plotted.
+    @param tm_times Times matching the threshold curve.
+    @param entry One limits['all_limits_units'] entry from compute_disruptivity_limits().
+    '''
+    limit_curve = entry['limit_curve']
+    if not entry['shade'] or np.all(np.isnan(limit_curve)):
+        return
+    ylim = ax.get_ylim()
+    bad_edge = ylim[0] if entry['worst'] == 'min' else ylim[1]
+    ax.fill_between(tm_times, limit_curve, bad_edge, color='red', alpha=0.1)
+    ax.set_ylim(ylim)
+
 def _plot_on_units(limits, ax, keys, yscale, title):
     r'''! Plot a subset of limits with units on a given axis, each key's actual value
     overplotted against its own threshold curve, shading the unsafe side of the threshold.
@@ -8365,14 +8381,12 @@ def _plot_on_units(limits, ax, keys, yscale, title):
     '''
     units = None
     limit_curve = None
-    worst = None
     for key in keys:
         entry = limits['all_limits_units'][key]
         ax.plot(limits['tm_times'], entry['value'], 'o-', markersize=3, label=entry['label'])
         assert units is None or units == entry['units'], f"mixed units in group {keys}: {units} vs {entry['units']}"
         units = entry['units']
         limit_curve = entry['limit_curve']
-        worst = entry['worst']
 
     ax.set_yscale(yscale)
     ax.set_xlabel('time [s]')
@@ -8382,11 +8396,7 @@ def _plot_on_units(limits, ax, keys, yscale, title):
 
     if not np.all(np.isnan(limit_curve)):
         ax.plot(limits['tm_times'], limit_curve, 'r--', label='limit')
-        ylim = ax.get_ylim()
-        bad_edge = ylim[0] if worst == 'min' else ylim[1]
-        ax.fill_between(limits['tm_times'], limit_curve, bad_edge, color='red', alpha=0.1)
-        ax.set_ylim(ylim)
-
+        shade_limit_region(ax, limits['tm_times'], entry)
     ax.legend(fontsize=8)
 
 def _plot_subset_units(limits, keys, title, scale='linear', save_path=None, display=True):
