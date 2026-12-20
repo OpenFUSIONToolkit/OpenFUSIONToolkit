@@ -458,7 +458,7 @@ IF(self%plasma_bounds(1)<-1.d98)THEN
 END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1)))THEN ! Include psi_a, unless the bounds are equal (no plasma)
   b=(psi-x1)
 ELSE
   b=0.d0
@@ -477,7 +477,7 @@ IF(self%plasma_bounds(1)<-1.d98)THEN
 END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1)))THEN ! Include psi_a, unless the bounds are equal (no plasma)
   b=1.d0
 ELSE
   b=0.d0
@@ -658,7 +658,7 @@ IF(self%plasma_bounds(1)<-1.d98)THEN
 END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1)))THEN ! Include psi_a, unless the bounds are equal (no plasma)
   IF(self%zero_grad)THEN
     b = (psi*(psi-2.d0*x1) + x1**2)/REAL(2.d0*(x2-x1),8)
     offset=1
@@ -697,7 +697,7 @@ IF(self%plasma_bounds(1)<-1.d98)THEN
 END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1)))THEN ! Include psi_a, unless the bounds are equal (no plasma)
   IF(self%zero_grad)THEN
     b = (psi-x1)/(x2-x1)
     offset=1
@@ -1619,7 +1619,7 @@ END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
 psihat=(psi-x1)/(x2-x1)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1)))THEN ! Include psi_a, unless the bounds are equal (no plasma)
   b = (psihat**self%gamma)*(x2-x1)/self%gamma
 ELSE
   b = 0.d0
@@ -1639,7 +1639,7 @@ END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
 psihat=(psi-x1)/(x2-x1)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1).AND.(self%gamma>=1.d0)))THEN ! Edge value is infinite for gamma<1
   b = psihat**(self%gamma-1.d0)
 ELSE
   b = 0.d0
