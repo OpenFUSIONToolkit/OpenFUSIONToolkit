@@ -65,7 +65,7 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
     mygs.set_isoflux(None)
     mygs.set_saddles(None)
     mygs.set_targets(Ip=Ip_noised,Ip_ratio=2.0)
-    if test_type == 'recon':
+    if test_type in ('recon', 'recon_lin'):
         mygs.settings.ffp_target_weight=1.0/((0.05*abs(Ip_noised))*mu0)
         mygs.settings.pp_target_weight=1.0
         mygs.update_settings()
@@ -83,13 +83,13 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
     kappa = 1.0
     delta = 0.0
     mygs.init_psi(R0, Z0, a, kappa, delta)
-    if test_type == 'recon':
+    if test_type in ('recon', 'recon_lin'):
         mygs.settings.maxits=300
-    elif test_type == 'recon_legacy':
+    elif test_type in ('recon_legacy', 'recon_legacy_lin'):
         mygs.settings.maxits=100
     mygs.update_settings()
     mygs.solve()
-    if test_type == 'recon':
+    if test_type in ('recon', 'recon_lin'):
         mygs.settings.pm = False
         mygs.update_settings()
         mygs.set_isoflux(None)
@@ -106,12 +106,13 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
         myrecon.settings.fitZ0 = False
         myrecon.settings.fixedCentering = False
         myrecon.settings.dx = 1.E-2
+        myrecon.settings.linearized_jacobian = (test_type == 'recon_lin')
         x0_nl, _ = myrecon.setup_get_opt()
         from scipy.optimize import least_squares
         least_squares(myrecon.opt_error, x0_nl, jac=myrecon.opt_error_jacobian, method='lm', ftol=1.E-3, args=(myrecon,False))
         mygs.settings.pm = True
         mygs.update_settings()
-    elif test_type == 'recon_legacy':
+    elif test_type in ('recon_legacy', 'recon_legacy_lin'):
         # Fortran reconstruction driver, fitting the magnetic axis radius and coil currents
         mygs.set_isoflux(None)
         mygs.set_flux(None,None)
@@ -121,7 +122,7 @@ def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
         myrecon.settings.fitR0 = True
         myrecon.settings.fitCoils = True
         myrecon.settings.pm = False
-        _ = myrecon.reconstruct()
+        _ = myrecon.reconstruct(linearized_fit=(test_type == 'recon_legacy_lin'))
     eq_info = mygs.get_stats(li_normalization='ITER')
     eq_info['LCS1'] = Lmat[mygs.coil_sets['CS1U']['id'],mygs.coil_sets['CS1U']['id']]
     eq_info['MCS1_plasma'] = Lmat[mygs.coil_sets['CS1U']['id'],-1]
@@ -137,11 +138,8 @@ def ITER_recon_dict_base():
     return {key: val for key, val in ITER_eq_dict.items() if not key.startswith('fsa_')}
 
 
-@pytest.mark.coverage
-def test_ITER_recon():
-    '''Equilibrium reconstruction of the ITER reference equilibrium from noisy synthetic plasma current, flux loop,
-    Mirnov, and coil current measurements with the Python least-squares driver; the reconstructed equilibrium is
-    compared to reference values, which stay close to the true equilibrium'''
+def ITER_recon_python_dict():
+    '''Reference values for the Python least-squares driver cases'''
     ITER_recon_dict = ITER_recon_dict_base()
     ITER_recon_dict['q_0'] = 0.8417344
     ITER_recon_dict['P_ax'] = 6.575446E5
@@ -151,8 +149,69 @@ def test_ITER_recon():
     ITER_recon_dict['l_i'] = 0.8872565
     ITER_recon_dict['beta_tor'] = 1.906180
     ITER_recon_dict['beta_n'] = 1.284312
+    return ITER_recon_dict
+
+
+@pytest.mark.coverage
+def test_ITER_recon():
+    '''Equilibrium reconstruction of the ITER reference equilibrium from noisy synthetic plasma current, flux loop,
+    Mirnov, and coil current measurements with the Python least-squares driver; the reconstructed equilibrium is
+    compared to reference values, which stay close to the true equilibrium'''
     results = mp_run(run_ITER_recon_case,(1.0,2,'recon'))
-    assert validate_dict(results,ITER_recon_dict)
+    assert validate_dict(results,ITER_recon_python_dict())
+
+
+@pytest.mark.coverage
+def test_ITER_recon_linearized_jacobian():
+    '''Python least-squares reconstruction of test_ITER_recon with the Jacobian of `opt_error_jacobian` taken from
+    single frozen-source steps (`settings.linearized_jacobian`, using `TokaMaker.lin_solve`) instead of full
+    nonlinear solves; the driver reaches the same reconstruction, so the reference values of test_ITER_recon apply'''
+    results = mp_run(run_ITER_recon_case,(1.0,2,'recon_lin'))
+    assert validate_dict(results,ITER_recon_python_dict())
+
+
+def run_ITER_lin_solve(mp_q):
+    mygs, _ = solve_ITER_reference(1.0,2)
+    if mygs is None:
+        mp_q.put(None)
+        return
+    # Reconverge tightly, so the frozen-source step from it moves the solution only by the remaining residual
+    mygs.settings.nl_tol = 1.E-9
+    mygs.update_settings()
+    mygs.solve()
+    psi0 = mygs.get_psi(normalized=False)
+    alam0, pnorm0 = mygs.alam, mygs.pnorm
+    mygs.lin_solve()
+    psi1 = mygs.get_psi(normalized=False)
+    step_changes = [np.linalg.norm(psi1-psi0)/np.linalg.norm(psi0), mygs.alam/alam0-1.0, mygs.pnorm/pnorm0-1.0]
+    # Reversed plasma current at fixed coil currents (no targets or constraints): the step has no magnetic axis
+    mygs.set_isoflux(None)
+    mygs.set_saddles(None)
+    mygs.set_targets()
+    mygs.alam, mygs.pnorm = -mygs.alam, -mygs.pnorm
+    try:
+        mygs.lin_solve()
+        lost_axis_err = None
+    except ValueError as err:
+        lost_axis_err = str(err)
+    mp_q.put(step_changes+[lost_axis_err])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_ITER_lin_solve():
+    '''A frozen-source step (`TokaMaker.lin_solve`) from the converged ITER reference equilibrium, with its Ip and
+    axis pressure targets and isoflux and X-point constraints, must return the same equilibrium: the step applies
+    every target and constraint as one iteration of `solve` does. A step with the plasma current reversed has no
+    magnetic axis and must fail (closed flux volume lost) rather than return a state without one.'''
+    results = mp_run(run_ITER_lin_solve,())
+    assert results is not None, "FAILED: error in solve!"
+    dpsi, dalam, dpnorm, lost_axis_err = results
+    assert lost_axis_err is not None and 'Closed flux volume lost' in lost_axis_err
+    print("|dpsi|/|psi| = {0:.3E}, dalam = {1:.3E}, dpnorm = {2:.3E}".format(dpsi,dalam,dpnorm))
+    assert dpsi < 1.E-7
+    assert abs(dalam) < 1.E-7
+    assert abs(dpnorm) < 1.E-7
 
 
 @pytest.mark.coverage
@@ -170,4 +229,31 @@ def test_ITER_recon_legacy():
     ITER_recon_dict['beta_tor'] = 1.934024
     ITER_recon_dict['beta_n'] = 1.294385
     results = mp_run(run_ITER_recon_case,(1.0,2,'recon_legacy'))
+    assert validate_dict(results,ITER_recon_dict)
+
+
+@pytest.mark.coverage
+def test_ITER_recon_legacy_linearized():
+    '''Reconstruction with the Fortran driver as in test_ITER_recon_legacy, but with the coil-current Jacobian
+    columns from a single frozen-source step of the nonlinear solve (`linearized_fit=True`) instead of a full
+    solve. The driver stops after its first Levenberg-Marquardt step in both cases, so the result depends on the
+    Jacobian; it stays within 1.5% of test_ITER_recon_legacy'''
+    ITER_recon_dict = ITER_recon_dict_base()
+    ITER_recon_dict['Ip'] = 1.545350E7
+    ITER_recon_dict['Ip_centroid'] = [6.214301, 0.5243786]
+    ITER_recon_dict['kappa'] = 1.861145
+    ITER_recon_dict['kappaU'] = 1.745845
+    ITER_recon_dict['a_geo'] = 1.969590
+    ITER_recon_dict['vol'] = 8.059787E2
+    ITER_recon_dict['q_0'] = 0.8297267
+    ITER_recon_dict['q_95'] = 2.710832
+    ITER_recon_dict['P_ax'] = 6.605991E5
+    ITER_recon_dict['W_MHD'] = 2.569524E8
+    ITER_recon_dict['beta_pol'] = 45.49124
+    ITER_recon_dict['dflux'] = 1.443941
+    ITER_recon_dict['tflux'] = 1.192198E2
+    ITER_recon_dict['l_i'] = 0.8916616
+    ITER_recon_dict['beta_tor'] = 1.919691
+    ITER_recon_dict['beta_n'] = 1.290635
+    results = mp_run(run_ITER_recon_case,(1.0,2,'recon_legacy_lin'))
     assert validate_dict(results,ITER_recon_dict)

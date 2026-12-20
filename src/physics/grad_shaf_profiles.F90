@@ -159,6 +159,8 @@ contains
   procedure :: fp => linterp_fp
   !> Needs docs
   procedure :: fpp => linterp_fpp
+  !> Interpolation knots in \f$ \psi \f$
+  procedure :: knots => linterp_knots
   !> Needs docs
   procedure :: update => linterp_update
   !> Needs docs
@@ -1167,6 +1169,19 @@ IF(self%plasma_bounds(1)>-1.d97)THEN
   b=b*(self%plasma_bounds(2)-self%plasma_bounds(1))
 END IF
 end function linterp_f
+!------------------------------------------------------------------------------
+!> Interpolation knots in \f$ \psi \f$, where the derivative of the profile changes slope
+!------------------------------------------------------------------------------
+subroutine linterp_knots(self,psi)
+class(linterp_flux_func), intent(inout) :: self
+real(8), allocatable, intent(out) :: psi(:) !< Knot locations in \f$ \psi \f$
+allocate(psi(self%npsi))
+IF(self%plasma_bounds(1)<-1.d98)THEN
+  psi=self%x(1:self%npsi)
+ELSE
+  psi=self%plasma_bounds(1)+self%x(1:self%npsi)*(self%plasma_bounds(2)-self%plasma_bounds(1))
+END IF
+end subroutine linterp_knots
 !------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------

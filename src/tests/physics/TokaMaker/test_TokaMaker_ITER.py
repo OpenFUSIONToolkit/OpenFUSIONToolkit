@@ -385,6 +385,56 @@ def test_ITER_wall_circuit(order):
     assert results[0]['B_err'] < 1.E-6
 
 
+def run_ITER_vacuum_targets(mp_q):
+    try:
+        create_ITER_mesh(1.0)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2)
+    set_ITER_constraints(mygs)
+    try:
+        solve_ITER_eq(mygs)
+    except ValueError:
+        mp_q.put(None)
+        return
+    # Hold the coil currents of the reference equilibrium (with no plasma, shape targets are met by zero currents)
+    mygs.set_isoflux(None)
+    mygs.set_saddles(None)
+    scales = (mygs.ffp_scale, mygs.p_scale)
+    psi_vac = {}
+    for name, targets in (('none', {}), ('Ip', {'Ip': 15.6E6}), ('Ip_pax', {'Ip': 15.6E6, 'pax': 6.2E5}),
+                          ('Ip_Dflux', {'Ip': 15.6E6, 'Dflux': -1.0}), ('Ip_estore', {'Ip': 15.6E6, 'estore': 3.E8})):
+        mygs.set_targets(**targets)
+        try:
+            mygs.solve(vacuum=True)
+        except ValueError:
+            mp_q.put(None)
+            return
+        psi_vac[name] = mygs.get_psi(False)
+        # Scale factors are only set by plasma targets
+        if (mygs.ffp_scale, mygs.p_scale) != scales:
+            mp_q.put(None)
+            return
+    psi_ref = psi_vac.pop('none')
+    mp_q.put([{name: np.linalg.norm(psi-psi_ref)/np.linalg.norm(psi_ref) for name, psi in psi_vac.items()}])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_ITER_vacuum_targets():
+    '''Vacuum solves (`solve(vacuum=True)`) with the coil currents of the ITER reference equilibrium and plasma
+    current, axis pressure, diamagnetic flux, or stored energy targets set; plasma targets do not apply without
+    plasma, so each must solve, leave the scale factors unchanged, and give the flux of the solve with no global
+    targets (to the nonlinear tolerance: each solve starts from the previous one)'''
+    results = mp_run(run_ITER_vacuum_targets,())
+    assert results is not None, "FAILED: error in solve!"
+    for name, psi_err in results[0].items():
+        assert psi_err < 1.E-5, name
+
+
 @pytest.mark.coverage
 @pytest.mark.parametrize("order", (2,3))
 def test_ITER_stability(order):
