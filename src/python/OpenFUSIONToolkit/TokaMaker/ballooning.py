@@ -43,6 +43,12 @@ from scipy.linalg.lapack import dpttrf
 from ..util import mu0
 
 
+def _check_int(name, val, min_val):
+    '''Raise ValueError unless `val` is an integer of at least `min_val`'''
+    if not isinstance(val, (int, numpy.integer)) or val < min_val:
+        raise ValueError('"{0}" must be an integer >= {1} (got {2})'.format(name, min_val, val))
+
+
 def _periodic_deriv(f, kmax=None):
     '''Spectral derivative of a periodic function sampled uniformly on [0, 2*pi), optionally low-pass filtered'''
     fk = numpy.fft.rfft(f)
@@ -76,7 +82,7 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
 
     @param equil TokaMaker equilibrium (or @ref TokaMaker.TokaMaker "TokaMaker" object)
     @param psi_N Flux surface \f$ \hat{\psi} \f$
-    @param ntheta Number of poloidal points
+    @param ntheta Number of poloidal points (at least 8, so the default `bp_kmax` keeps a harmonic)
     @param bp_kmax Highest poloidal harmonic kept in \f$ dB/du \f$ (default: `ntheta//8`)
     @param grad_eval \f$ \nabla \psi \f$ interpolator from `equil.get_field_eval('dPSI')` (created if None)
     @param pp_scale Scale factor for \f$ p' \f$ at fixed surface geometry and \f$ dq/d\psi \f$ (\f$ F' \f$ is adjusted to hold
@@ -84,6 +90,7 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
     @result Dictionary of coefficients over one turn, \f$ |q| \f$, \f$ d|q|/d\psi \f$ (unnormalized \f$ \psi \f$) and `psi_N`
     (raises ValueError if any coefficient is non-finite)
     '''
+    _check_int('ntheta', ntheta, 8)
     if grad_eval is None:
         grad_eval = equil.get_field_eval('dPSI')
     if bp_kmax is None:
@@ -152,6 +159,7 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
 
 def _ballooning_matrix(coeffs, nturns, theta_k, mass=True):
     '''Tridiagonal stiffness matrix (diagonal, off-diagonal) on interior nodes of the covering grid, and the lumped mass'''
+    _check_int('nturns', nturns, 1)
     nt = coeffs['u'].shape[0]
     h = 2.0*numpy.pi/nt
     m = numpy.arange(-nturns*nt, nturns*nt+1)
@@ -218,7 +226,7 @@ def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=
     @param psi Explicit sampling locations in \f$ \hat{\psi} \f$
     @param npsi Number of points for uniform sampling (ignored if `psi` is not None)
     @param psi_pad End padding (axis and edge) for uniform sampling (ignored if `psi` is not None)
-    @param ntheta Number of poloidal points per turn
+    @param ntheta Number of poloidal points per turn (at least 8)
     @param nturns Number of poloidal turns on each side of the outboard midplane
     @param theta_k Ballooning angles to scan (the minimum eigenvalue over all angles is returned)
     @param rho Mass density [kg/m^3], scalar or callable of \f$ \hat{\psi} \f$, to convert eigenvalues to growth rates
@@ -230,6 +238,9 @@ def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=
     (and `eigenvalues`), `gamma` [1/s] (0 for stable surfaces). Surfaces that could not be evaluated (eg. failed trace) give
     a warning and have `valid` and `stable` False and all other values NaN, so unstable surfaces are `valid & ~stable`
     '''
+    # Check settings here, as errors raised for individual surfaces below only mark them as failed
+    _check_int('ntheta', ntheta, 8)
+    _check_int('nturns', nturns, 1)
     if psi is None:
         psi = numpy.linspace(psi_pad, 1.0-psi_pad, npsi)
     psi = numpy.atleast_1d(numpy.asarray(psi, dtype=numpy.float64))

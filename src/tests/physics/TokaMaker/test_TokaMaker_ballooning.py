@@ -104,6 +104,22 @@ def test_ballooning_bad_theta_k(theta_k, eigenvalues):
         compute_ballooning_stability(UntouchableEquilibrium(), psi=[0.5], theta_k=theta_k, eigenvalues=eigenvalues)
 
 
+@pytest.mark.parametrize("name, bad", [("nturns", val) for val in (-1, 0, 2.5, np.nan)] +
+                                      [("ntheta", val) for val in (-4, 0, 7, 100.5, np.nan)])
+def test_ballooning_bad_resolution(name, bad):
+    '''Invalid resolution settings fail the call, instead of marking every surface as failed'''
+    for eigenvalues in (True, False):
+        with pytest.raises(ValueError, match='"{0}" must be an integer'.format(name)):
+            compute_ballooning_stability(UntouchableEquilibrium(), psi=[0.5], eigenvalues=eigenvalues, **{name: bad})
+    if name == 'ntheta':
+        with pytest.raises(ValueError, match='"ntheta" must be an integer'):
+            ballooning_surface(UntouchableEquilibrium(), 0.5, ntheta=bad)
+    else:
+        for solver in (ballooning_eigenvalue, ballooning_stable):
+            with pytest.raises(ValueError, match='"nturns" must be an integer'):
+                solver(salpha_coeffs(1.0, 0.5), nturns=bad)
+
+
 def run_ballooning_case(mp_q):
     gs_mesh = gs_Domain()
     gs_mesh.define_region('plasma', 0.015, 'plasma')
