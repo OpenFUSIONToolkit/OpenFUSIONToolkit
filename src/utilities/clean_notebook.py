@@ -14,8 +14,12 @@
 #     normalized (generic "python3" kernel, no Python version)
 #   - Cells: all keys except non-empty "tags"
 #
+# Consecutive stream outputs with the same name (eg. stdout) are merged into
+# one output, as Jupyter frontends do when displaying them. Headless execution
+# saves each stream message from the kernel as a separate output.
+#
 # Outputs (including output metadata, such as image sizes) and cell IDs are
-# kept. Executing the notebook (--execute) replaces all outputs and execution
+# otherwise kept. Executing the notebook (--execute) replaces all outputs and execution
 # counts. The notebook is only overwritten if execution completes without
 # errors.
 #
@@ -62,6 +66,28 @@ def clean_notebook(nb):
     return nb
 
 
+def merge_streams(nb):
+    '''Merge consecutive stream outputs with the same name in place'''
+    for cell in nb.cells:
+        outputs = cell.get('outputs', None)
+        if not outputs:
+            continue
+        merged = []
+        for output in outputs:
+            if output['output_type'] == 'stream':
+                text = output['text']
+                if isinstance(text, list):
+                    text = ''.join(text)
+                prev = merged[-1] if merged else None
+                if (prev is not None) and (prev['output_type'] == 'stream') and (prev['name'] == output['name']):
+                    prev['text'] += text
+                    continue
+                output['text'] = text
+            merged.append(output)
+        cell['outputs'] = merged
+    return nb
+
+
 def execute_notebook(nb, path, kernel_name, timeout):
     '''Execute all cells of a notebook in the given working directory'''
     from nbclient import NotebookClient
@@ -96,6 +122,7 @@ def main(argv=None):
             print('Execution failed, notebook not written: {0}'.format(nb_path), file=sys.stderr)
             print(err, file=sys.stderr)
             return 1
+    merge_streams(nb)
     clean_notebook(nb)
     nbformat.validate(nb)
     out_path = nb_path if args.output is None else os.path.abspath(args.output)
