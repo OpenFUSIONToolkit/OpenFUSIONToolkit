@@ -198,6 +198,8 @@ LOGICAL, PRIVATE :: fit_I = .TRUE. !< Needs docs
 LOGICAL, PRIVATE :: fit_P = .TRUE. !< Needs docs
 LOGICAL, PRIVATE :: fit_Pscale = .TRUE. !< Needs docs
 LOGICAL, PRIVATE :: fit_FFPscale = .FALSE. !< Needs docs
+LOGICAL, PRIVATE :: fit_Ip_target = .FALSE. !< Fit the plasma current target (set once per fit, as trial values can disable it)?
+LOGICAL, PRIVATE :: fit_estore_target = .FALSE. !< Fit the stored energy target (set once per fit, as trial values can disable it)?
 LOGICAL, PRIVATE :: fit_R0 = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fit_Z0 = .FALSE. !< Needs docs
 LOGICAL, PRIVATE :: fit_coils = .FALSE. !< Needs docs
@@ -309,6 +311,28 @@ fixed_centering = .FALSE.
 IF(PRESENT(fixedCentering))fixed_centering=fixedCentering
 IF(fit_Pscale.AND.fit_R0)CALL oft_abort('R0 or p_scale fitting cannot be used together', &
 'fit_gs',__FILE__)
+!---Resolve conflicting P' scale targets in the solver's priority (see gs_solve) before fitted quantities
+!---disable the targets that would override them; a target the solve ignores would freeze its coefficient
+!---The solve ignores an R0 target in favor of the other P' scale targets, which would freeze the fitted R0
+IF(fit_R0.AND.((gs%estore_target>0.d0).OR.(gs%dflux_target>-1.d98).OR.(gs%pax_target>0.d0) &
+  .OR.(gs%Ip_ratio_target>-1.d98)))THEN
+  gs%estore_target=-1.d0
+  gs%dflux_target=-1.d99
+  gs%pax_target=-1.d0
+  gs%Ip_ratio_target=-1.d99
+  CALL oft_warn('R0 fitting requested, disabling stored energy, Dflux, P_ax and Ip_ratio targets')
+END IF
+!---A stored energy target is ignored by the solve for a Dflux, P_ax or Ip_ratio target
+IF(gs%estore_target>0.d0.AND.((gs%dflux_target>-1.d98).OR.(gs%pax_target>0.d0).OR.(gs%Ip_ratio_target>-1.d98)))THEN
+  gs%estore_target=-1.d0
+  CALL oft_warn('Conflicting pressure targets specified, ignoring stored energy target')
+END IF
+!---A stored energy target is fitted as a coefficient in place of p_scale
+IF(fit_Pscale.AND.gs%estore_target>0.d0)THEN
+  fit_Pscale=.FALSE.
+  CALL oft_warn('P_norm adjustment requested with a stored energy target, fitting the target instead')
+END IF
+!---Other P' scale targets set p_scale in the solve, overriding the fitted value
 IF(fit_Pscale.AND.gs%R0_target>0.d0)THEN
   gs%R0_target=-1.d0
   CALL oft_warn('P_norm adjustment requested, disabling R0 target')
@@ -317,6 +341,17 @@ IF(fit_Pscale.AND.gs%pax_target>0.d0)THEN
   gs%pax_target=-1.d0
   CALL oft_warn('P_norm adjustment requested, disabling P_ax target')
 END IF
+IF(fit_Pscale.AND.gs%Ip_ratio_target>-1.d98)THEN
+  gs%Ip_ratio_target=-1.d99
+  CALL oft_warn('P_norm adjustment requested, disabling Ip_ratio target')
+END IF
+IF(fit_Pscale.AND.gs%dflux_target>-1.d98)THEN
+  gs%dflux_target=-1.d99
+  CALL oft_warn('P_norm adjustment requested, disabling Dflux target')
+END IF
+!---Coefficient slots for targets, fixed for the whole fit
+fit_Ip_target=(gs%Ip_target>0.d0)
+fit_estore_target=(gs%estore_target>0.d0).AND.(.NOT.(fit_R0.OR.fit_Pscale))
 !---Load constraints
 gs_active=>gs
 WRITE(*,*)
@@ -325,7 +360,7 @@ CALL fit_load(inpath,conlist)
 !---Count coefficients
 ncofs=0
 IF(gs%device%free)THEN
-  IF(fit_FFPscale.OR.(gs_active%Ip_target>0.d0))ncofs = ncofs+1
+  IF(fit_FFPscale.OR.fit_Ip_target)ncofs = ncofs+1
 ELSE
   ncofs=ncofs+1
   IF(fit_FFPscale)CALL oft_abort('Lambda cannot be fit in fixed boundary mode.', &
@@ -334,7 +369,7 @@ END IF
 IF(gs_active%I%ndofs>0.AND.fit_I)THEN
   ncofs = ncofs+gs_active%I%ndofs
 END IF
-IF(fit_Pscale.OR.fit_R0)ncofs = ncofs+1
+IF(fit_Pscale.OR.fit_R0.OR.fit_estore_target)ncofs = ncofs+1
 IF(fit_Z0)ncofs = ncofs + 1
 IF(gs_active%P%ndofs>0.AND.fit_P)THEN
   ncofs = ncofs+gs_active%P%ndofs
@@ -350,14 +385,16 @@ IF(gs%device%free)THEN
   IF(fit_FFPscale)THEN
     offset=1
     cofs(1)=gs_active%ffp_scale
-  ELSE IF(gs_active%Ip_target>0.d0)THEN
+  ELSE IF(fit_Ip_target)THEN
     offset=1
     cofs(1)=gs_active%Ip_target
+    cofs_scale(1)=1.d0/gs_active%Ip_target ! Relative steps (fit_Ip_target: Ip_target > 0)
   END IF
 ELSE
   offset=1
-  IF(gs_active%Ip_target>0.d0)THEN
+  IF(fit_Ip_target)THEN
     cofs(1)=gs_active%Ip_target
+    cofs_scale(1)=1.d0/gs_active%Ip_target ! Relative steps (fit_Ip_target: Ip_target > 0)
   ELSE
     cofs(1)=gs_active%psiscale
     cofs_scale(1)=1.d0/ABS(gs_active%psiscale)
@@ -378,7 +415,7 @@ ELSE IF(fit_Pscale)THEN
   cofs(offset+1)=gs_active%p_scale
   cofs_scale(offset+1)=1.d0/MAX(gs_active%p_scale,1.d-2)
   offset=offset+1
-ELSE IF(gs_active%estore_target>0.d0)THEN
+ELSE IF(fit_estore_target)THEN
   cofs(offset+1)=gs_active%estore_target
   cofs_scale(offset+1)=1.d0/MAX(gs_active%estore_target,1.d-2)
   offset=offset+1
@@ -405,7 +442,8 @@ IF(fit_coils)THEN
 END IF
 IF(fit_F0)THEN
   cofs(offset+1) = gs_active%I%f_offset
-  cofs_scale(js+1:je) = 1.0/ABS(gs_active%I%f_offset)
+  cofs_scale(offset+1) = 1.d0/MAX(ABS(gs_active%I%f_offset),1.d-2) ! Floor: F0 may start at zero
+  offset = offset+1
 END IF
 !---Count constraints
 ncons=SIZE(conlist)
@@ -621,13 +659,14 @@ integer(4), intent(in) :: m !< Needs docs
 integer(4), intent(in) :: n !< Needs docs
 integer(4), intent(in) :: ldjac_mat !< Needs docs
 real(8), intent(in) :: cofs(n) !< Needs docs
-real(8), intent(out) :: err(m) !< Needs docs
-real(8), intent(out) :: jac_mat(ldjac_mat,n) !< Needs docs
+real(8), intent(inout) :: err(m) !< Errors (output for iflag=1, center errors input for iflag=2)
+real(8), intent(inout) :: jac_mat(ldjac_mat,n) !< Jacobian (output for iflag=2, unchanged for iflag=1)
 integer(4), intent(in) :: iflag !< Needs docs
 logical :: plot_save
 integer(4) :: i,j,js,je,offset,ierr
 real(8) :: rel_err(m),abs_err(m),dx,dxi
-real(8), allocatable :: cof_tmp(:),err_tmp(:)
+real(8), allocatable :: cof_tmp(:),err_lin(:)
+logical :: use_lin
 real(8), save :: ffp_scale_in,p_scale_in,bounds_in(2,2),vcont_in,ip_target_in,estore_target_in
 real(8), allocatable, save :: cofs_in(:)
 class(oft_vector), pointer, save :: psi_center => NULL()
@@ -646,9 +685,8 @@ IF(.NOT.ASSOCIATED(psi_center))THEN
   CALL psi_center%add(0.d0,1.d0,gs_active%psi)
 END IF
 !---
-ALLOCATE(cof_tmp(n),err_tmp(m))
-jac_mat=0.d0
-!---
+ALLOCATE(cof_tmp(n),err_lin(m))
+!---lmder keeps its QR factor in jac_mat across function evaluations, so only set it for iflag=2
 IF(iflag==1)THEN
   feval_count=feval_count+1
   IF(oft_env%pm)THEN
@@ -670,13 +708,13 @@ IF(iflag==1)THEN
     IF(fit_FFPscale)THEN
       offset=1
       gs_active%ffp_scale=cofs(1)
-    ELSE IF(gs_active%Ip_target>0.d0)THEN
+    ELSE IF(fit_Ip_target)THEN
       offset=1
       gs_active%Ip_target=cofs(1)
     END IF
   ELSE
     offset=1
-    IF(gs_active%Ip_target>0.d0)THEN
+    IF(fit_Ip_target)THEN
       gs_active%Ip_target=cofs(1)
     ELSE
       gs_active%psiscale=cofs(1)
@@ -706,7 +744,7 @@ IF(iflag==1)THEN
   ELSE IF(fit_Pscale)THEN
     gs_active%p_scale=cofs(offset+1)
     offset=offset+1
-  ELSE IF(gs_active%estore_target>0.d0)THEN
+  ELSE IF(fit_estore_target)THEN
     gs_active%estore_target=cofs(offset+1)
     offset=offset+1
   END IF
@@ -802,12 +840,12 @@ IF(iflag==1)THEN
     IF(gs_active%device%free)THEN
       IF(fit_FFPscale)THEN
         offset=offset+1
-      ELSE IF(gs_active%Ip_target>0.d0)THEN
+      ELSE IF(fit_Ip_target)THEN
         WRITE(*,'(2A,ES11.3)')oft_indent,'Ip_target       =',gs_active%Ip_target/mu0
         offset=offset+1
       END IF
     ELSE
-      IF(gs_active%Ip_target>0.d0)THEN
+      IF(fit_Ip_target)THEN
         WRITE(*,'(2A,ES11.3)')oft_indent,'Ip_target       =',gs_active%Ip_target/mu0
       ELSE
         WRITE(*,'(2A,ES11.3)')oft_indent,'Psi_scale         =',gs_active%psiscale
@@ -823,7 +861,7 @@ IF(iflag==1)THEN
       WRITE(*,*)
       offset = je
     END IF
-    IF(fit_Pscale.OR.fit_R0.OR.(gs_active%estore_target>0.d0))offset=offset+1
+    IF(fit_Pscale.OR.fit_R0.OR.fit_estore_target)offset=offset+1
     IF(fit_Z0)offset=offset+1
     IF(gs_active%P%ndofs>0.AND.fit_P)THEN
       js = offset; je = offset+gs_active%P%ndofs
@@ -879,6 +917,15 @@ ELSE
   END IF
   CALL oft_increase_indent
   plot_save=gs_active%device%plot_final; gs_active%device%plot_final=.FALSE.
+  jac_mat=0.d0
+  !---Frozen-source step at the unperturbed coefficients, the reference for linearized columns, since a
+  !---converged equilibrium is a fixed point of the step only to within the solver tolerance
+  use_lin=linearized_fit
+  IF(use_lin)THEN
+    CALL reset_eq
+    CALL run_err(.TRUE.,err_lin,m,ierr,use_lin)
+    IF(.NOT.use_lin)CALL oft_warn('Linearized step failed at the Jacobian center, using full solves for this Jacobian')
+  END IF
   !---
   offset=0
   dxi = 1.d-2
@@ -887,28 +934,29 @@ ELSE
       CALL reset_eq
       dx = dxi/cofs_scale(offset+1)
       gs_active%ffp_scale=cofs(offset+1) + dx
-      CALL run_err(.FALSE.,jac_mat(:,offset+1),m,ierr)
-      jac_mat(:,offset+1)=(jac_mat(:,offset+1)-err)/dx
+      CALL jac_column(.FALSE.,offset+1,dx)
       gs_active%ffp_scale=cofs(offset+1)
       offset=1
-    ELSE IF(gs_active%Ip_target>0.d0)THEN
+    ELSE IF(fit_Ip_target)THEN
       CALL reset_eq
       dx = dxi/cofs_scale(offset+1)
       gs_active%Ip_target=cofs(offset+1) + dx
-      CALL run_err(.FALSE.,jac_mat(:,offset+1),m,ierr)
-      jac_mat(:,offset+1)=(jac_mat(:,offset+1)-err)/dx
+      CALL jac_column(.FALSE.,offset+1,dx)
       gs_active%Ip_target=cofs(offset+1)
       offset=1
     END IF
   ELSE
-    IF(gs_active%Ip_target>0.d0)THEN
-      gs_active%Ip_target=cofs(1)
+    IF(fit_Ip_target)THEN
+      CALL reset_eq
+      dx = dxi/cofs_scale(offset+1)
+      gs_active%Ip_target=cofs(offset+1) + dx
+      CALL jac_column(.FALSE.,offset+1,dx)
+      gs_active%Ip_target=cofs(offset+1)
     ELSE
       CALL reset_eq
       dx = dxi/cofs_scale(offset+1)
       gs_active%psiscale=cofs(offset+1) + dx
-      CALL run_err(linearized_fit,jac_mat(:,offset+1),m,ierr)
-      jac_mat(:,offset+1)=(jac_mat(:,offset+1)-err)/dx
+      CALL jac_column(linearized_fit,offset+1,dx)
       gs_active%psiscale=cofs(offset+1)
     END IF
     offset=1
@@ -933,10 +981,10 @@ ELSE
         DO i=1,m
           jac_mat(i,js+j)=conlist(i)%con%val*conlist(i)%con%wt
         END DO
+        jac_mat(:,js+j)=(jac_mat(:,js+j)-err)/dx
       ELSE
-        CALL run_err(linearized_fit,jac_mat(:,js+j),m,ierr)
+        CALL jac_column(linearized_fit,js+j,dx)
       END IF
-      jac_mat(:,js+j)=(jac_mat(:,js+j)-err)/dx
     END DO
     cof_tmp(1:je-js)=cofs(js+1:je)
     ierr=gs_active%I%set_cofs(cof_tmp(1:je-js))
@@ -946,24 +994,21 @@ ELSE
     CALL reset_eq
     dx = 2.0*dxi/cofs_scale(offset+1)
     gs_active%R0_target=cofs(offset+1)+gs_active%device%rmin + dx
-    CALL run_err(.FALSE.,jac_mat(:,offset+1),m,ierr)
-    jac_mat(:,offset+1)=(jac_mat(:,offset+1)-err)/dx
+    CALL jac_column(.FALSE.,offset+1,dx)
     gs_active%R0_target=cofs(offset+1)+gs_active%device%rmin
     offset=offset+1
   ELSE IF(fit_Pscale)THEN
     CALL reset_eq
     dx = dxi/cofs_scale(offset+1)
     gs_active%p_scale=cofs(offset+1) + dx
-    CALL run_err(linearized_fit,jac_mat(:,offset+1),m,ierr)
-    jac_mat(:,offset+1)=(jac_mat(:,offset+1)-err)/dx
+    CALL jac_column(linearized_fit,offset+1,dx)
     gs_active%p_scale=cofs(offset+1)
     offset=offset+1
-  ELSE IF(gs_active%estore_target>0.d0)THEN
+  ELSE IF(fit_estore_target)THEN
     CALL reset_eq
     dx = dxi/cofs_scale(offset+1)
     gs_active%estore_target=cofs(offset+1) + dx
-    CALL run_err(linearized_fit,jac_mat(:,offset+1),m,ierr)
-    jac_mat(:,offset+1)=(jac_mat(:,offset+1)-err)/dx
+    CALL jac_column(linearized_fit,offset+1,dx)
     gs_active%estore_target=cofs(offset+1)
     offset=offset+1
   END IF
@@ -971,8 +1016,7 @@ ELSE
     CALL reset_eq
     dx = 50.0*dxi/cofs_scale(offset+1)
     gs_active%Z0_target=cofs(offset+1) + dx
-    CALL run_err(.FALSE.,jac_mat(:,offset+1),m,ierr)
-    jac_mat(:,offset+1)=(jac_mat(:,offset+1)-err)/dx
+    CALL jac_column(.FALSE.,offset+1,dx)
     gs_active%Z0_target=cofs(offset+1)
     offset=offset+1
   END IF
@@ -996,10 +1040,10 @@ ELSE
         DO i=1,m
           jac_mat(i,js+j)=conlist(i)%con%val*conlist(i)%con%wt
         END DO
+        jac_mat(:,js+j)=(jac_mat(:,js+j)-err)/dx
       ELSE
-        CALL run_err(linearized_fit,jac_mat(:,js+j),m,ierr)
+        CALL jac_column(linearized_fit,js+j,dx)
       END IF
-      jac_mat(:,js+j)=(jac_mat(:,js+j)-err)/dx
     END DO
     cof_tmp(1:je-js)=cofs(js+1:je)
     ierr=gs_active%P%set_cofs(cof_tmp(1:je-js))
@@ -1011,8 +1055,7 @@ ELSE
       CALL reset_eq
       dx = dxi/cofs_scale(js+j)
       gs_active%coil_currs(j)=cofs(js+j)+curr_in(j)+dx
-      CALL run_err(linearized_fit,jac_mat(:,js+j),m,ierr)
-      jac_mat(:,js+j)=(jac_mat(:,js+j)-err)/dx
+      CALL jac_column(linearized_fit,js+j,dx)
       gs_active%coil_currs(j)=cofs(js+j)+curr_in(j)
     END DO
     offset = je
@@ -1021,8 +1064,7 @@ ELSE
     CALL reset_eq
     dx = dxi/cofs_scale(offset+1)
     gs_active%I%f_offset = cofs(offset+1) + dx
-    CALL run_err(linearized_fit,jac_mat(:,offset+1),m,ierr)
-    jac_mat(:,offset+1)=(jac_mat(:,offset+1)-err)/dx
+    CALL jac_column(linearized_fit,offset+1,dx)
     gs_active%I%f_offset = cofs(offset+1)
     offset = offset+1
   END IF
@@ -1035,8 +1077,24 @@ ELSE
 END IF
 !---Centering
 CALL reset_eq
-DEALLOCATE(cof_tmp,err_tmp)
+DEALLOCATE(cof_tmp,err_lin)
 CONTAINS
+!
+!> Evaluate Jacobian column k by a finite difference of size dx, from a frozen-source step if linear is
+!! set (and the step at the center succeeded) or a full solve otherwise
+SUBROUTINE jac_column(linear,k,dx)
+LOGICAL, INTENT(in) :: linear
+INTEGER(4), INTENT(in) :: k
+REAL(8), INTENT(in) :: dx
+LOGICAL :: lin_used
+CALL run_err(linear.AND.use_lin,jac_mat(:,k),m,ierr,lin_used)
+!---Difference a frozen-source step against the step at the center, and a full solve against the solution
+IF(lin_used)THEN
+  jac_mat(:,k)=(jac_mat(:,k)-err_lin)/dx
+ELSE
+  jac_mat(:,k)=(jac_mat(:,k)-err)/dx
+END IF
+END SUBROUTINE jac_column
 !
 SUBROUTINE reset_eq
 gs_active%ffp_scale=ffp_scale_in
@@ -1050,19 +1108,44 @@ CALL gs_active%psi%add(0.d0,1.d0,psi_center)
 END SUBROUTINE reset_eq
 END SUBROUTINE fit_error_grad
 !
-SUBROUTINE run_err(linear,err,m,ierr)
+SUBROUTINE run_err(linear,err,m,ierr,lin_used)
 LOGICAL, INTENT(in) :: linear
 INTEGER(4), INTENT(in) :: m
 REAL(8), INTENT(inout) :: err(m)
 INTEGER(4), INTENT(out) :: ierr
+LOGICAL, OPTIONAL, INTENT(out) :: lin_used !< Result is from a frozen-source step (not a full solve)
 INTEGER(4) :: i
-REAL(8) :: ffp_scalein
+REAL(8) :: ffp_scalein,state_save(3),bounds_save(2)
+REAL(8), ALLOCATABLE :: currs_save(:)
 LOGICAL :: pm_save
+CLASS(oft_vector), POINTER :: psi_save
 !---
 ffp_scalein=gs_active%ffp_scale
 pm_save=oft_env%pm; oft_env%pm=fit_pm
+IF(PRESENT(lin_used))lin_used=.FALSE.
 IF(linear)THEN
-  call gs_active%device%lin_solve(gs_active,.TRUE.,ierr)
+  !---Save the starting state, so a failed frozen-source step can be retried with a full solve
+  NULLIFY(psi_save)
+  CALL gs_active%psi%new(psi_save)
+  CALL psi_save%add(0.d0,1.d0,gs_active%psi)
+  state_save=[gs_active%ffp_scale,gs_active%p_scale,gs_active%vcontrol_val]
+  bounds_save=gs_active%plasma_bounds
+  ALLOCATE(currs_save(gs_active%device%ncoils))
+  currs_save=gs_active%coil_currs(1:gs_active%device%ncoils)
+  call gs_active%device%lin_solve(gs_active,ierr)
+  IF(ierr>=0.AND.PRESENT(lin_used))lin_used=.TRUE.
+  IF(ierr<0)THEN
+    CALL oft_warn('Linearized step failed ('//TRIM(gs_err_reason(ierr))//'), using a full solve')
+    CALL gs_active%psi%add(0.d0,1.d0,psi_save)
+    gs_active%ffp_scale=state_save(1)
+    gs_active%p_scale=state_save(2)
+    gs_active%vcontrol_val=state_save(3)
+    gs_active%plasma_bounds=bounds_save
+    gs_active%coil_currs(1:gs_active%device%ncoils)=currs_save
+    call gs_active%device%solve(gs_active,ierr)
+  END IF
+  CALL psi_save%delete
+  DEALLOCATE(psi_save,currs_save)
 ELSE
   call gs_active%device%solve(gs_active,ierr)
 END IF

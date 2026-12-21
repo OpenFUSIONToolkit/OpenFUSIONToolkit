@@ -159,6 +159,8 @@ contains
   procedure :: fp => linterp_fp
   !> Needs docs
   procedure :: fpp => linterp_fpp
+  !> Interpolation knots in \f$ \psi \f$
+  procedure :: knots => linterp_knots
   !> Needs docs
   procedure :: update => linterp_update
   !> Needs docs
@@ -456,7 +458,7 @@ IF(self%plasma_bounds(1)<-1.d98)THEN
 END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1)))THEN ! Include psi_a, unless the bounds are equal (no plasma)
   b=(psi-x1)
 ELSE
   b=0.d0
@@ -475,7 +477,7 @@ IF(self%plasma_bounds(1)<-1.d98)THEN
 END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1)))THEN ! Include psi_a, unless the bounds are equal (no plasma)
   b=1.d0
 ELSE
   b=0.d0
@@ -656,7 +658,7 @@ IF(self%plasma_bounds(1)<-1.d98)THEN
 END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1)))THEN ! Include psi_a, unless the bounds are equal (no plasma)
   IF(self%zero_grad)THEN
     b = (psi*(psi-2.d0*x1) + x1**2)/REAL(2.d0*(x2-x1),8)
     offset=1
@@ -695,7 +697,7 @@ IF(self%plasma_bounds(1)<-1.d98)THEN
 END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1)))THEN ! Include psi_a, unless the bounds are equal (no plasma)
   IF(self%zero_grad)THEN
     b = (psi-x1)/(x2-x1)
     offset=1
@@ -1168,6 +1170,19 @@ IF(self%plasma_bounds(1)>-1.d97)THEN
 END IF
 end function linterp_f
 !------------------------------------------------------------------------------
+!> Interpolation knots in \f$ \psi \f$, where the derivative of the profile changes slope
+!------------------------------------------------------------------------------
+subroutine linterp_knots(self,psi)
+class(linterp_flux_func), intent(inout) :: self
+real(8), allocatable, intent(out) :: psi(:) !< Knot locations in \f$ \psi \f$
+allocate(psi(self%npsi))
+IF(self%plasma_bounds(1)<-1.d98)THEN
+  psi=self%x(1:self%npsi)
+ELSE
+  psi=self%plasma_bounds(1)+self%x(1:self%npsi)*(self%plasma_bounds(2)-self%plasma_bounds(1))
+END IF
+end subroutine linterp_knots
+!------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------
 function linterp_fp(self,psi) result(b)
@@ -1604,7 +1619,7 @@ END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
 psihat=(psi-x1)/(x2-x1)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1)))THEN ! Include psi_a, unless the bounds are equal (no plasma)
   b = (psihat**self%gamma)*(x2-x1)/self%gamma
 ELSE
   b = 0.d0
@@ -1624,7 +1639,7 @@ END IF
 x1=self%plasma_bounds(1)
 x2=self%plasma_bounds(2)
 psihat=(psi-x1)/(x2-x1)
-IF(psi>x1)THEN
+IF((psi>x1).OR.((psi==x1).AND.(x2>x1).AND.(self%gamma>=1.d0)))THEN ! Edge value is infinite for gamma<1
   b = psihat**(self%gamma-1.d0)
 ELSE
   b = 0.d0
