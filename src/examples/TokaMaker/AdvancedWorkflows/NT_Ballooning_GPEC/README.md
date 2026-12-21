@@ -1,6 +1,6 @@
 # NT_Ballooning_GPEC
 
-_Estimating the ballooning-limited pedestal height of a negative triangularity plasma with TokaMaker + GPEC_
+_Estimating the ballooning-limited pedestal height of a negative triangularity plasma with TokaMaker (and, optionally, GPEC)_
 
 ## Overview
 
@@ -8,10 +8,12 @@ This workflow predicts how large an edge pedestal a **negative triangularity** (
 support before it becomes unstable to ideal **infinite-n ballooning modes**.
 
 TokaMaker generates a family of bootstrap-consistent free-boundary equilibria that scan the
-pedestal height at fixed shape and plasma current, and
-[GPEC](https://github.com/OpenFUSIONToolkit/GPEC) evaluates the infinite-n ballooning stability
-boundary for each one. The pedestal at which the edge first crosses that boundary is the
-prediction. NT is the interesting case here because an NT edge has no access to the second
+pedestal height at fixed shape and plasma current, and evaluates the infinite-n ballooning
+stability boundary of each one with its built-in `OpenFUSIONToolkit.TokaMaker.ballooning`
+module. The pedestal at which the edge first crosses that boundary is the prediction.
+[GPEC](https://github.com/OpenFUSIONToolkit/GPEC) can optionally compute the same boundary from a
+gEQDSK of each equilibrium, as an independent check and as an example of coupling TokaMaker to
+GPEC. NT is the interesting case here because an NT edge has no access to the second
 stable region, so the first ballooning boundary is the operative pedestal limit.
 
 The example uses the same DIII-D NT discharge (shot 192185 at 2440 ms) and mesh as the other
@@ -22,11 +24,12 @@ DIII-D examples in `examples/TokaMaker/DIIID`, which it reads directly from that
 | File | Role |
 |---|---|
 | `DIIID_NT_ballooning_GPEC_ex.ipynb` | Main notebook — run top to bottom |
-| `compute_ballooning_boundary.jl` | Julia driver that calls GPEC for the ballooning boundary of each gEQDSK |
+| `compute_ballooning_boundary.jl` | Julia driver that calls GPEC for the ballooning boundary of each gEQDSK (optional GPEC step) |
 | `requirements_NT_Ballooning_GPEC.txt` | Python packages needed in addition to OFT |
 
 The notebook creates a `ballooning_scan/` directory at runtime holding the gEQDSK written for
-each equilibrium and the `ballooning_boundary_*.json` file GPEC writes back for it. These
+each equilibrium and, when GPEC is run, the `ballooning_boundary_*.json` file GPEC writes back
+for it. These
 outputs are not shipped with the example.
 
 ## Prerequisites
@@ -37,15 +40,20 @@ outputs are not shipped with the example.
   ```bash
   pip install -r requirements_NT_Ballooning_GPEC.txt
   ```
-- A build of OFT providing `OpenFUSIONToolkit.TokaMaker`, including the `bootstrap` and `util`
-  submodules. As in the other examples, set `OFT_ROOTPATH` to the OFT install root before
+- A build of OFT providing `OpenFUSIONToolkit.TokaMaker`, including the `ballooning`, `bootstrap`
+  and `util` submodules. As in the other examples, set `OFT_ROOTPATH` to the OFT install root before
   launching Jupyter, or have OFT on your `PYTHONPATH`.
 
-### 2. Julia and GPEC
+### 2. Julia and GPEC (optional, recommended)
 
 GPEC is developed alongside OFT but distributed as a separate Julia package, so it is treated
 here the way the TokaMaker+TORAX pulse design workflow treats TORAX: as an external module that
 you install yourself and point the notebook at.
+
+GPEC is optional. If the notebook cannot find GPEC or Julia, it prints these setup instructions,
+runs every step with TokaMaker alone, and warns at each step that would have used GPEC that the
+result has not been independently checked. To skip GPEC on purpose, even when it is installed,
+set `use_gpec = False` in the notebook's GPEC setup cell.
 
 1. Install [Julia](https://julialang.org/) and make sure `julia` is on your `PATH`.
 2. Obtain GPEC. Either add it to this repository as a submodule:
@@ -91,13 +99,14 @@ export GPEC_PROJECT=/path/to/GPEC
 
 ```bash
 export OFT_ROOTPATH=/path/to/OpenFUSIONToolkit   # or have OFT on PYTHONPATH
-export GPEC_PROJECT=/path/to/GPEC
+export GPEC_PROJECT=/path/to/GPEC                 # optional, see above
 jupyter lab DIIID_NT_ballooning_GPEC_ex.ipynb
 ```
 
-Run the cells top to bottom. The two cells that shell out to Julia are the slow steps: the first
-GPEC call pays Julia's JIT compilation cost (a few minutes), after which each equilibrium is
-much faster. The TokaMaker equilibrium solves take roughly ten seconds each.
+Run the cells top to bottom. The TokaMaker equilibrium solves take roughly ten seconds each, and
+the TokaMaker ballooning boundary of each equilibrium a few seconds more. When GPEC is used, the
+two cells that call Julia are the slow steps: the first GPEC call pays Julia's JIT compilation
+cost (a minute to a few minutes), after which each equilibrium takes about ten seconds.
 
 This example is not part of the automatically tested example suite (`test_examples.sh`), since
 it depends on external tools.
@@ -118,14 +127,29 @@ it depends on external tools.
    bootstrap current from the kinetic profiles and reconstructs $FF'$ self-consistently, so the
    pedestal bootstrap current — and the edge magnetic shear it produces — feeds into the
    stability calculation.
-5. **Ballooning boundary.** For each gEQDSK, GPEC's `LocalStability.ballooning_alpha_boundary`
-   returns the experimental pressure-gradient drive $\alpha(\psi_N)$ and the first critical
-   $\alpha_{crit}(\psi_N)$ at which the ballooning $\Delta'$ changes sign.
-6. **Marginal pedestal.** The scan is reduced to $\max(\alpha/\alpha_{crit})$ over
-   $\psi_N \geq 0.8$ per case, and interpolated to one to give the ballooning-limited pedestal
-   height. A final equilibrium is solved at that pedestal and checked against GPEC.
+5. **Ballooning boundary (TokaMaker).** On each surface with $\psi_N \geq 0.8$,
+   `ballooning_surface()` and `ballooning_stable()` test infinite-n ballooning stability while
+   `pp_scale` multiplies $p'$ at fixed $dq/d\psi$ (Greene and Chance's local equilibrium
+   variation). The smallest unstable scaling $s_{crit}$ gives $\alpha/\alpha_{crit} = 1/s_{crit}$,
+   independent of how $\alpha$ is normalized.
+6. **Ballooning boundary (GPEC, optional).** For each gEQDSK, GPEC's
+   `LocalStability.ballooning_alpha_boundary` returns the experimental pressure-gradient drive
+   $\alpha(\psi_N)$ and the first critical $\alpha_{crit}(\psi_N)$ at which the ballooning
+   $\Delta'$ changes sign, from the same scan of $p'$ at fixed shear. The gEQDSK is truncated at
+   TokaMaker's $\psi_N = 1 -$ `lcfs_pad`, so GPEC's $\psi_N$ is rescaled by $1 -$ `lcfs_pad`
+   before the two are compared.
+7. **Marginal pedestal.** The scan is reduced to $\max(\alpha/\alpha_{crit})$ over
+   $\psi_N \geq 0.8$ per case, and TokaMaker's ratio is interpolated to one to give the
+   ballooning-limited pedestal height. A final equilibrium is solved at that pedestal and checked
+   with TokaMaker and, when available, GPEC.
 
 ## Limitations
+
+- The two ballooning calculations use different methods: TokaMaker tests a finite-difference
+  matrix on a field line truncated at a fixed number of poloidal turns, while GPEC integrates the
+  ballooning equation for $\Delta'$. On this example they agree to within a few percent in
+  $\max(\alpha/\alpha_{crit})$ and in the marginal pedestal height, and by a few percent more on
+  individual surfaces. Only the ballooning angle $\theta_k = 0$ is used in both.
 
 - Only the **infinite-n** ballooning limit is imposed. A complete pedestal prediction (EPED-like)
   also needs the finite-n peeling-ballooning boundary and a pedestal width scaling; here the
