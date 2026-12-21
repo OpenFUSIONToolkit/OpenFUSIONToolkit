@@ -11,7 +11,7 @@ import math
 import h5py
 test_dir = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(os.path.abspath(os.path.join(test_dir, '..', '..')))
-from oft_testing import run_OFT
+from oft_testing import run_OFT, thread_repro_env, skip_if_threaded_lu
 from OpenFUSIONToolkit.io import histfile
 
 
@@ -272,22 +272,24 @@ def sound_thread_check(representation):
     '''Run the serial nonlinear sound wave (quadratic elements) with 1 and 4 OpenMP threads and return whether the
     final solution and the errors are bitwise identical
 
-    OpenBLAS is limited to one thread for both runs: the LU preconditioner calls BLAS, and threaded BLAS builds (eg.
-    the Ubuntu OpenBLAS package) may change their results with the number of threads.
+    BLAS and MKL are limited to one thread for both runs (see `thread_repro_env`): the LU preconditioner calls
+    BLAS, and threaded BLAS builds (eg. the Ubuntu OpenBLAS package) may change their results with the number of
+    threads. Skipped if the default LU solver is itself threaded (see `skip_if_threaded_lu`).
     '''
-    env_save = {key: os.environ.get(key) for key in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS')}
+    skip_if_threaded_lu()
+    env_save = {'OMP_NUM_THREADS': os.environ.get('OMP_NUM_THREADS')}
     results = []
     try:
-        os.environ['OPENBLAS_NUM_THREADS'] = '1'
-        for nthreads in (1, 4):
-            os.environ['OMP_NUM_THREADS'] = str(nthreads)
-            if not sound_setup(representation, 1, 1, 2, 2):
-                return False
-            with h5py.File('xMHD_00100.rst', 'r') as fid:
-                fields = {key: fid[key][()] for key in fid if key.startswith('U_')}
-            with open('sound.results', 'r') as fid:
-                errors = fid.read()
-            results.append((fields, errors))
+        with thread_repro_env():
+            for nthreads in (1, 4):
+                os.environ['OMP_NUM_THREADS'] = str(nthreads)
+                if not sound_setup(representation, 1, 1, 2, 2):
+                    return False
+                with h5py.File('xMHD_00100.rst', 'r') as fid:
+                    fields = {key: fid[key][()] for key in fid if key.startswith('U_')}
+                with open('sound.results', 'r') as fid:
+                    errors = fid.read()
+                results.append((fields, errors))
     finally:
         for key, value in env_save.items():
             if value is None:

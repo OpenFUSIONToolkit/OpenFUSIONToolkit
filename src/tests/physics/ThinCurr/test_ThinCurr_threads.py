@@ -81,8 +81,9 @@ def test_thread_repeatability(tmp_path):
     # The package location (set up by the test harness through sys.path, not the environment)
     pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(OpenFUSIONToolkit.__file__)))
     python_path = os.pathsep.join([pkg_dir] + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p])
-    # Threaded BLAS builds (eg. the Ubuntu OpenBLAS package) may change their results with the number of threads
-    env = dict(os.environ, PYTHONPATH=python_path, OPENBLAS_NUM_THREADS='1')
+    # Threaded BLAS builds (eg. the Ubuntu OpenBLAS package) and MKL may change their results with the number of
+    # threads (see oft_testing.THREAD_REPRO_ENV)
+    env = dict(os.environ, PYTHONPATH=python_path, **oft_testing.THREAD_REPRO_ENV)
     timeout = 240*(4 if oft_testing.env_flag('OFT_DEBUG_TEST') else 1)
     results = []
     for nthreads in (1, 2, 4):
