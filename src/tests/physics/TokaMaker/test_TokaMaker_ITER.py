@@ -208,12 +208,13 @@ def test_ITER_anderson(order):
 # was added (908e12c, Linux x86-64 build)
 ITER_picard_ref = {
     2: {'nl_its': 24, 'Ip': 15599997.575578501, 'W_MHD': 242986103.18114322, 'q_0': 0.8232155456262024,
-        'q_95': 2.760416433720309, 'l_i': 0.9053431180692244, 'kappa': 1.8728406536913054,
-        'psi_norm': 2185.343550649075},
+        'q_95': 2.760416433720309, 'l_i': 0.9053431180692244, 'kappa': 1.8728406536913054},
     3: {'nl_its': 23, 'Ip': 15599995.79616127, 'W_MHD': 242986560.68227932, 'q_0': 0.8232515896629431,
-        'q_95': 2.760289115437281, 'l_i': 0.9053567430951585, 'kappa': 1.8728145948003307,
-        'psi_norm': 3276.205238483088}
+        'q_95': 2.760289115437281, 'l_i': 0.9053567430951585, 'kappa': 1.8728145948003307}
 }
+# Relative tolerances, about 5x the largest difference from the reference found on 9 meshes made from ITER geometry
+# perturbed by up to 5E-15 (relative); the mesh itself changes with such perturbations, and so between platforms
+ITER_picard_tol = {'Ip': 1.E-8, 'W_MHD': 5.E-5, 'q_0': 1.E-3, 'q_95': 1.E-4, 'l_i': 2.E-4, 'kappa': 3.E-5}
 
 
 def run_ITER_picard_reference(fe_order,mp_q):
@@ -235,7 +236,6 @@ def run_ITER_picard_reference(fe_order,mp_q):
         return
     results = {key: EQ_obj.get_stats(li_normalization='ITER')[key] for key in ('Ip', 'W_MHD', 'q_0', 'q_95', 'l_i', 'kappa')}
     results['nl_its'] = nl_its
-    results['psi_norm'] = np.linalg.norm(mygs.get_psi(False))
     mp_q.put([results])
     oftpy_dump_cov()
 
@@ -246,17 +246,17 @@ def test_ITER_picard_reference(order):
     acceleration was added
 
     The iteration count identifies the iteration: the plain iteration takes 24 (order 2) and 23 (order 3) iterations,
-    the accelerated one (depths 3 to 7) 11 to 12. The values check that the equilibrium is the same, to the tolerance
-    used for the comparison with the accelerated iteration (`test_ITER_anderson`). They are not compared to round-off,
-    as rounding differs between platforms and is amplified by the nonlinear iteration (on macOS ARM `W_MHD` differs by
-    4E-6, more than the 5E-7 to 1E-6 between the plain and the accelerated iteration on this case).
+    the accelerated one (depths 3 to 7) 11 to 12. One iteration more or less is allowed, as the order 3 iteration stops
+    with a residual within 7% of the tolerance. The values only check that the equilibrium is the same. The ITER mesh
+    is generated for each run and changes with the last bits of its input (on macOS ARM it differs from the Linux x86-64
+    mesh), which moves the values by up to 3E-4 (`q_0`, order 2) between meshes while the iteration count is unchanged.
     '''
     results = mp_run(run_ITER_picard_reference,(order,),timeout=90)
     assert results is not None
     exp = ITER_picard_ref[order]
-    assert results[0]['nl_its'] == exp['nl_its']
+    assert abs(results[0]['nl_its']-exp['nl_its']) <= 1, results[0]['nl_its']
     errs = {key: abs(results[0][key]-val)/abs(val) for key, val in exp.items() if key != 'nl_its'}
-    assert all(err < 1.E-4 for err in errs.values()), errs
+    assert all(errs[key] < ITER_picard_tol[key] for key in errs), errs
 
 
 def ITER_consistency(mygs):
