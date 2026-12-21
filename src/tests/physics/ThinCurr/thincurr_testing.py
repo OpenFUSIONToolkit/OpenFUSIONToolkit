@@ -114,6 +114,20 @@ def run_td(meshfile,direct_flag,use_aca,floops,curr_waveform,volt_waveform,lin_t
                 result = False
             sensors, currents = tw_reduced.run_td(2.E-5,200,coil_currs=curr_waveform)
             tw_model.reconstruct_current(tw_reduced.reconstruct_potential(currents['curr'][10]),centering='vertex')
+            # Eigenvectors are checked with combinations of the modes as the basis, so that they are not simply unit vectors
+            tw_mixed = tw_model.build_reduced_model(np.cumsum(eig_vecs,axis=0), filename='tCurr_reduced_mixed.h5')
+            eig_vals_m, eig_vecs_m = tw_mixed.get_eigs()
+            R_vecs = np.dot(eig_vecs_m,tw_mixed.R)*eig_vals_m[:,np.newaxis]
+            eig_error = np.linalg.norm(np.dot(eig_vecs_m,tw_mixed.L)-R_vecs,axis=1)/np.linalg.norm(R_vecs,axis=1)
+            if eig_error.max() > 1.E-4:
+                print("Reduced model eigenvector error too high ",eig_error.max())
+                result = False
+            # The slowest mode is not degenerate, so it must match the full model up to a scale factor
+            mode_r = tw_mixed.reconstruct_potential(eig_vecs_m[0,:])
+            overlap = abs(np.dot(mode_r,eig_vecs[0,:]))/(np.linalg.norm(mode_r)*np.linalg.norm(eig_vecs[0,:]))
+            if abs(overlap-1.0) > 1.E-4:
+                print("Reduced model slowest mode does not match full model ",overlap)
+                result = False
     except BaseException as e:
         print(e)
         result = False

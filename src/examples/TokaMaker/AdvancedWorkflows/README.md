@@ -1,18 +1,18 @@
-# AdvancedWorkflows  
+# AdvancedWorkflows
 _Examples & reference implementations for advanced workflow scenarios utilizing TokaMaker_
 
-## Overview  
+## Overview
 This directory contains advanced example workflows built on top of the OpenFUSIONToolkit (OFT) framework within the `TokaMaker` example project. These workflows illustrate how to orchestrate multiple components, handle complex data flows, customize extension points, and integrate with external systems.
 
 Use them as reference templates for your own custom pipelines, or as a base for extending the toolkit into production-ready scenarios.
 
-## Prerequisites  
-Before running any workflow in this folder, ensure the following:  
-- OpenFUSIONToolkit is installed and the `OFT_ROOTPATH` environment variable (or `sys.path`) points to it, as for the other TokaMaker examples.  
-- Any additional Python packages listed in a workflow's `requirements_*.txt` file are installed.  
+## Prerequisites
+Before running any workflow in this folder, ensure the following:
+- OpenFUSIONToolkit is installed and the `OFT_ROOTPATH` environment variable (or `sys.path`) points to it, as for the other TokaMaker examples.
+- Any additional Python packages listed in a workflow's `requirements_*.txt` file are installed.
 - Any external codes required by a workflow (eg. TORAX, GPEC, Julia) are installed and configured, as described in the `README.md` file in that workflow's folder.
 
-## Folder Structure  
+## Folder Structure
 ```text
 AdvancedWorkflows/
 │

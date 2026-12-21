@@ -180,7 +180,7 @@ Doxygen's `INPUT` list in `src/docs/Doxyfile.in` covers `src/docs`, `base`, `gri
 `lin_alg`, `fem`, `physics`, `bin`, and `python`. Neither `src/tests/` nor
 `src/examples/` is scanned directly, but examples still reach the documentation
 indirectly: the `build_ex_docs` target runs `src/utilities/generate_doc.py`, which
-reads `examples/*.F90`, `examples/*/*/*.F90`, and `examples/*/*/*.ipynb` and writes
+reads `examples/*.F90`, `examples/*/*/*.F90`, and `examples/**/*.ipynb` (any depth) and writes
 `docs/generated/doc_*.md`, which Doxygen then picks up through its `docs` entry.
 
 - **Example sources are documentation pages.** `generate_doc.py` turns each Fortran example under `src/examples/` into a Doxygen page, much like the Markdown and code cells of a notebook. Every line that starts with `!!` (in the first column) is page text, and every other line goes into a code listing, so each `!!` block ends the listing before it.

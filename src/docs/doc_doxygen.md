@@ -53,7 +53,7 @@ the resulting pages to `src/docs/generated`.
  page title and label (eg. `!!API Example 1: Helmholtz solve {#doc_api_ex1}`). Doxygen source documentation markers
  (`!>`, `!<`) and commands such as `@param` should not be used in examples, as they will appear verbatim in the code
  listings. The directives `! START SOURCE`/`! STOP SOURCE` and `! OFT_DOC_INCLUDE: <file>` are also supported.
- - Jupyter notebooks (`src/examples/*/*/*.ipynb`): Markdown cells are treated as page text and code cells (and
+ - Jupyter notebooks (`src/examples/**/*.ipynb`, at any depth): Markdown cells are treated as page text and code cells (and
  their outputs) as code listings. Only notebooks whose first cell contains a page label (`{#doc_...}`) are converted.
 
 \section doc_doxygen_command Doxygen Commands
