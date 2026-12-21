@@ -322,6 +322,8 @@ class TokaMaker():
         self._vac_dict = {}
         ## Coil definition dictionary
         self._coil_dict = {}
+        ## Iron region definition dictionary
+        self._iron_dict = {}
         ## Coil set definitions, including sub-coils
         self.coil_sets = {}
         ## Virtual coils, if present (currently only `'#VSC'`)
@@ -384,6 +386,7 @@ class TokaMaker():
         self._cond_dict = {}
         self._vac_dict = {}
         self._coil_dict = {}
+        self._iron_dict = {}
         self._vcoils = {}
         self.coil_sets = {}
         self._virtual_coils = {'#VSC': {'id': -1 ,'facs': {}}}
@@ -573,23 +576,33 @@ class TokaMaker():
         xpoint_mask[0] = 1
         eta_vals = -2.0*numpy.ones((self.nregs,),dtype=numpy.float64)
         eta_vals[0] = -1.0
+        suscep_vals = -1.E99*numpy.ones((self.nregs,),dtype=numpy.float64)
         contig_flag = numpy.ones((self.nregs,),dtype=numpy.int32)
         # Process conductors and vacuum regions
         self._vac_dict = {}
+        self._iron_dict = {}
         for key in cond_dict:
             if 'vac_id' in cond_dict[key]:
                 self._vac_dict[key] = cond_dict[key]
             else:
-                eta_vals[cond_dict[key]['reg_id']-1] = cond_dict[key]['eta']/mu0
+                mag_suscep = cond_dict[key].get('magnetic_susceptibility')
+                if mag_suscep is not None:
+                    suscep_vals[cond_dict[key]['reg_id']-1] = mag_suscep
+                    eta_vals[cond_dict[key]['reg_id']-1] = 0.0
+                    self._iron_dict[key] = cond_dict[key]
+                else:
+                    eta_vals[cond_dict[key]['reg_id']-1] = cond_dict[key]['eta']/mu0
                 if cond_dict[key].get('noncontinuous',False):
                     contig_flag[cond_dict[key]['reg_id']-1] = 0
             xpoint_mask[cond_dict[key]['reg_id']-1] = int(cond_dict[key].get('allow_xpoints',False))
             if cond_dict[key].get('inner_limiter',False):
                 contig_flag[cond_dict[key]['reg_id']-1] = -1
-        # Remove vacuum regions
+        # Remove vacuum and iron regions
+        self._cond_dict = cond_dict.copy()
         for key in self._vac_dict:
-            del cond_dict[key]
-        self._cond_dict = cond_dict
+            del self._cond_dict[key]
+        for key in self._iron_dict:
+            del self._cond_dict[key]
         # Process coils
         nCoils = 0
         self.coil_sets = {}
@@ -608,7 +621,7 @@ class TokaMaker():
             self.coil_sets[coil_set]['sub_coils'].append(coil_dict[key])
             self.coil_sets[coil_set]['sub_coils'][-1]['name'] = key
             self.coil_sets[coil_set]['net_turns'] += coil_dict[key].get('nturns',1.0)
-        self._coil_dict = coil_dict
+        self._coil_dict = coil_dict.copy()
         # Mark vacuum regions
         self.nvac = 0
         for i in range(self.nregs):
@@ -623,7 +636,7 @@ class TokaMaker():
                 coil_nturns[self.coil_sets[key]['id'],sub_coil['reg_id']-1] = sub_coil.get('nturns',1.0)
         cstring = self._oft_env.path2c('none')
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_setup_regions(self._tMaker_ptr,cstring,eta_vals,contig_flag,xpoint_mask,coil_nturns,nCoils,error_string)
+        tokamaker_setup_regions(self._tMaker_ptr,cstring,eta_vals,suscep_vals,contig_flag,xpoint_mask,coil_nturns,nCoils,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
 
@@ -710,6 +723,72 @@ class TokaMaker():
         self.lc = numpy.ctypeslib.as_array(lc_loc,shape=(self.nc, 3))
         ## Mesh regions [nc]
         self.reg = numpy.ctypeslib.as_array(reg_loc,shape=(self.nc,))
+
+    def update_mu(self,damping=0.8,hybrid=False):
+        r'''! Update the relative permeability of iron regions from the present \f$ \psi \f$
+
+        The permeability of each iron region is relaxed towards the value from a fixed B-H curve for the
+        area-averaged poloidal field in that region, \f$ \mu^{new} = d \mu^{old} + (1-d) \mu(\psi) \f$, and the
+        vacuum operator and coil fluxes are rebuilt for the new permeability. @ref solve does not change the
+        permeability, so a self-consistent equilibrium requires alternating calls to this method and @ref solve
+        (see @ref solve_iron), or @ref solve_jfnk, which sets the permeability from \f$ \psi \f$ in each residual
+        evaluation.
+
+        In saturated iron the permeability falls steeply with the field, so the plain update overshoots and needs
+        strong damping. With `hybrid`, regions where the permeability decreases with the field instead use the value
+        on the B-H curve for \f$ H = |B_p|/\mu \f$, with the present permeability \f$ \mu \f$. This has the same
+        fixed points but converges without damping (`damping=0`), although slowly, which @ref solve_iron accelerates.
+
+        @param damping Fraction \f$ d \f$ of the previous permeability kept
+        @param hybrid Use the hybrid H/B update?
+        '''
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_update_mu(self._tMaker_ptr,c_double(damping),c_bool(hybrid),error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+
+    def get_mu(self,from_psi=False,hybrid=False):
+        r'''! Get the relative permeability of each mesh region
+
+        @param from_psi Return the value from the B-H curve for the present \f$ \psi \f$ (see @ref update_mu)
+        instead of the present permeability (not applied in either case)
+        @param hybrid With `from_psi`, return the value of the hybrid H/B update (see @ref update_mu)
+        @result Relative permeability of each region [nregs] (indexed by region number - 1)
+        '''
+        mode = 0
+        if from_psi:
+            mode = 2 if hybrid else 1
+        mu_reg = numpy.ones((self.nregs,),dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_iron_mu(self._tMaker_ptr,mu_reg,mode,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        return mu_reg
+
+    def get_iron_bpol(self):
+        r'''! Get the area-averaged poloidal field in each iron region, as used by @ref update_mu
+
+        @result Area-averaged \f$ |B_p| \f$ [T] in each region [nregs] (0 outside iron regions)
+        '''
+        bpol_reg = numpy.zeros((self.nregs,),dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_iron_mu(self._tMaker_ptr,bpol_reg,3,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        return bpol_reg
+
+    def set_mu(self,mu_reg):
+        r'''! Set the relative permeability of iron regions and rebuild the vacuum operator and coil fluxes
+
+        @param mu_reg Relative permeability of each region [nregs] (values for non-iron regions are ignored)
+        '''
+        mu_reg = numpy.ascontiguousarray(mu_reg,dtype=numpy.float64)
+        if mu_reg.shape[0] != self.nregs:
+            raise ValueError('Incorrect shape of "mu_reg", should be [nregs]')
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_iron_mu(self._tMaker_ptr,mu_reg,4,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
 
     @property
     def c_ptr(self):
@@ -1159,6 +1238,170 @@ class TokaMaker():
             raise ValueError("Error in solve: {0}".format(error_string.value.decode()))
         if return_its:
             return self.copy_eq(), nl_its.value
+        else:
+            return self.copy_eq()
+
+    def solve_iron(self, tol=1.E-6, max_its=100, nhistory=5, return_its=False):
+        r'''! Solve G-S equation with a self-consistent permeability in iron regions using an accelerated outer iteration
+
+        Each outer iteration sets the permeability of the iron regions, calls @ref solve (starting from the present
+        \f$ \psi \f$, so the targets, profiles and settings of @ref solve apply) and computes an updated
+        permeability from the result with the hybrid H/B update of @ref update_mu, which converges without damping.
+        The updates of \f$ \ln \mu \f$ are accelerated with Anderson mixing over the last `nhistory` iterations.
+        Steps are limited to a factor of \f$ e \f$ in \f$ \mu \f$, \f$ \mu \f$ is kept between 1 and the largest
+        value of the update so far, the mixing history is discarded when the residual grows by more than a factor of
+        2, and a failed @ref solve is retried halfway back to the last permeability for which it succeeded.
+
+        A converged solution is a fixed point of alternating @ref update_mu and @ref solve, and the same solution as
+        @ref solve_jfnk. The progress of the outer iteration is printed (instead of that of each @ref solve) if
+        `pm` is set in the settings.
+
+        @param tol Tolerance on the change of \f$ \ln \mu \f$ (relative change of the permeability) in any region
+        @param max_its Maximum number of outer iterations
+        @param nhistory Number of previous iterations used for Anderson mixing (0 for the unaccelerated iteration)
+        @param return_its Return the number of outer iterations and the total number of @ref solve iterations?
+        @result Equilibrium object
+        '''
+        if len(self._iron_dict) == 0:
+            raise ValueError("Error in solve_iron: No iron regions defined")
+        iron = numpy.array(sorted(self._iron_dict[key]['reg_id']-1 for key in self._iron_dict))
+        verbose = self.settings.pm
+        if verbose:
+            self.settings.pm = False
+            self.update_settings()
+        mu_full = self.get_mu()
+        x = numpy.log(mu_full[iron])
+        x_max = x.max()
+        X = []
+        F = []
+        f_best = None
+        x_good = None
+        nfail = 0
+        nl_total = 0
+        converged = False
+        try:
+            if verbose:
+                print('Iron permeability iteration (hybrid H/B update, Anderson mixing)')
+                print('    it   max(dln(mu))  solve its')
+            for i in range(max_its):
+                mu_full[iron] = numpy.exp(x)
+                self.set_mu(mu_full)
+                try:
+                    _, nl_its = self.solve(return_its=True)
+                except ValueError:
+                    if (x_good is None) or (nfail >= 3):
+                        raise
+                    if verbose:
+                        print('{0:6d}  solve failed, backing off'.format(i+1))
+                    nfail += 1
+                    X = []
+                    F = []
+                    f_best = None
+                    x = 0.5*(x+x_good)
+                    continue
+                nfail = 0
+                x_good = x.copy()
+                nl_total += nl_its
+                g = numpy.log(self.get_mu(from_psi=True,hybrid=True)[iron])
+                x_max = max(x_max,g.max())
+                f = g - x
+                f_norm = abs(f).max()
+                if verbose:
+                    print('{0:6d} {1:13.4E} {2:10d}'.format(i+1,f_norm,nl_its))
+                if f_norm < tol:
+                    converged = True
+                    break
+                # Anderson mixing, restarted if the residual grows
+                if (f_best is not None) and (f_norm > 2.0*f_best):
+                    X = []
+                    F = []
+                f_best = f_norm if f_best is None else min(f_best,f_norm)
+                X = (X + [x.copy()])[-(nhistory+1):]
+                F = (F + [f.copy()])[-(nhistory+1):]
+                dx = f.copy()
+                if len(F) > 1:
+                    dF = numpy.array([F[j+1]-F[j] for j in range(len(F)-1)]).T
+                    dX = numpy.array([X[j+1]-X[j] for j in range(len(X)-1)]).T
+                    gamma = numpy.linalg.lstsq(dF,f,rcond=1.E-10)[0]
+                    dx -= numpy.dot(dX+dF,gamma)
+                dx *= min(1.0,1.0/max(abs(dx).max(),1.E-30))
+                x = numpy.minimum(numpy.maximum(x+dx,0.0),x_max)
+        finally:
+            if verbose:
+                self.settings.pm = True
+                self.update_settings()
+        if not converged:
+            raise ValueError('Error in solve_iron: Exceeded "max_its"')
+        if return_its:
+            return self.copy_eq(), i+1, nl_total
+        else:
+            return self.copy_eq()
+
+    def solve_jfnk(self, lin_tol, nl_tol, pre_plasma=False, return_its=False, iron_warmup=1.E-1):
+        r'''! Solve G-S equation using the Jacobian-free Newton-Krylov (JFNK) solver from the time-dependent solver
+
+        Unlike @ref solve, which uses a Picard iteration, this uses Newton's method, so it can converge where the
+        Picard iteration does not (eg. driven equilibria above resonance). The solve is a single step of the
+        time-dependent solver (see @ref setup_td) without time-dependent components: as in @ref solve, conducting
+        regions carry no current and Vcoils are treated as coils with set currents. The present value of
+        \f$ \psi \f$ is used as the initial guess. In fixed-boundary mode the boundary values of \f$ \psi \f$ are
+        held fixed, as with @ref solve.
+
+        All targets of @ref solve are supported, with the same meaning and precedence: the global targets of
+        @ref set_targets (`Ip`, `Ip_ratio`, `pax`, `estore`, `Dflux`, `R0` and `Z0`), as hard or soft constraints
+        (see `ffp_target_weight` etc. in the settings), and isoflux, flux, saddle and Mirnov constraints. Each residual
+        evaluation sets the \f$ F*F' \f$ and \f$ P' \f$ scale factors and the coil currents from the present
+        \f$ \psi \f$ in the same way as one iteration of @ref solve, so a converged solution is a fixed point of
+        @ref solve. With isoflux, flux or saddle constraints the coil currents are set by the least-squares fit (with
+        coil regularization and bounds); otherwise they are held fixed, apart from the vertical stability coil current
+        set by a `Z0` target. Unlike @ref solve, the `R0` and `Z0` targets are not ramped from the initial axis
+        position. `Dflux` targets require an `Ip` target and hard constraints, and soft constraints require isoflux,
+        flux or saddle constraints, or `R0`/`Z0` targets with a positive `opoint_target_weight`.
+
+        Each residual evaluation costs more than an iteration of @ref solve (and two extra linear solves with `R0`,
+        `Z0` or soft targets), so @ref solve is usually faster where it converges.
+
+        With iron regions (`magnetic_susceptibility` in the mesh regions) the permeability of each iron region is
+        set from the present \f$ \psi \f$ by the B-H curve in each residual evaluation, without the relaxation of
+        @ref update_mu, so a converged solution is also a fixed point of alternating @ref update_mu and @ref solve
+        calls. On return the permeability, vacuum operator and coil fluxes are those for the final \f$ \psi \f$
+        (or unchanged if the solve fails). Each Newton iteration then also rebuilds the vacuum operator and coil
+        fluxes once per iron region (one matrix factorization and one linear solve per coil each).
+
+        The permeability of saturated iron can differ by orders of magnitude from its initial value, and a Newton
+        solve started far from the self-consistent permeability can lose the plasma or fail to converge (eg. from a
+        @ref solve result with unit permeability). So, with iron regions, the initial guess is first improved with
+        @ref solve_iron (hybrid permeability updates and @ref solve, with Anderson mixing) to a loose tolerance of
+        `iron_warmup` on the change of \f$ \ln \mu \f$ (at most 50 iterations). If this warm-up fails (eg. where
+        @ref solve does not converge), the initial equilibrium (see @ref copy_eq) and permeability are restored and
+        the Newton solve starts from them. Without iron regions, or with `iron_warmup=0` (or `None`), no warm-up is
+        done. The returned iteration counts do not include the warm-up.
+
+        @param lin_tol Tolerance for linear solver
+        @param nl_tol Tolerance for non-linear solver
+        @param pre_plasma Use plasma contributions in preconditioner (default: False)
+        @param return_its Return the number of nonlinear and linear iterations?
+        @param iron_warmup Tolerance of the @ref solve_iron warm-up before the Newton solve when iron regions are
+        present (0 or `None` to disable)
+        @result Equilibrium object (and # of NL iterations and # of linear iterations if `return_its=True`)
+        '''
+        if (len(self._iron_dict) > 0) and iron_warmup:
+            eq_prev = self.copy_eq()
+            mu_prev = self.get_mu()
+            try:
+                self.solve_iron(tol=iron_warmup,max_its=50)
+            except ValueError:
+                self.set_mu(mu_prev)
+                self.replace_eq(source_eq=eq_prev)
+        nl_its = c_int()
+        lin_its = c_int()
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_solve_jfnk(self._tMaker_ptr,c_double(lin_tol),c_double(nl_tol),c_bool(pre_plasma),
+                             ctypes.byref(nl_its),ctypes.byref(lin_its),error_string)
+        if error_string.value != b'':
+            raise ValueError("Error in solve: {0}".format(error_string.value.decode()))
+        if return_its:
+            return self.copy_eq(), nl_its.value, lin_its.value
         else:
             return self.copy_eq()
 
@@ -2031,7 +2274,8 @@ class TokaMaker():
         return self._tMaker_equil.compute_flux_integral(psi_vals,field_vals)
 
     def plot_machine(self,fig,ax,equilibrium=None,vacuum_color='whitesmoke',cond_color='gray',limiter_color='k',
-                     coil_color='gray',coil_colormap=None,coil_symmap=False,coil_scale=1.0,coil_clabel=r'$I_C$ [A]',colorbar=None):
+                     coil_color='gray',coil_colormap=None,coil_symmap=False,coil_scale=1.0,coil_clabel=r'$I_C$ [A]',
+                     colorbar=None,iron_color='orange'):
         '''! Plot machine geometry
 
         @param fig Figure to add to
@@ -2046,6 +2290,7 @@ class TokaMaker():
         @param coil_scale Scale for coil currents when plotting
         @param coil_clabel Label for coil current colorbar (`None` to disable colorbar)
         @param colorbar Colorbar instance to overwrite (`None` to add)
+        @param iron_color Color for iron regions (`None` to disable)
         @result Colorbar instance for coil colors or `None`
         '''
         # Get equilibrium object if not set
@@ -2063,6 +2308,13 @@ class TokaMaker():
             mask = numpy.logical_and(self.reg > 1, self.reg <= self.nvac+1)
             if mask.sum() > 0.0:
                 ax.tricontourf(r_plot, z_plot, self.lc[mask,:], mask_vals, colors=vacuum_color)
+        # Shade iron regions
+        if iron_color is not None:
+            mask = numpy.zeros((self.nc,), dtype=numpy.bool_)
+            for key in self._iron_dict:
+                mask[self.reg == self._iron_dict[key]['reg_id']] = True
+            if mask.sum() > 0.0:
+                ax.tricontourf(r_plot, z_plot, self.lc[mask,:], mask_vals, colors=iron_color)
         # Shade coils
         if coil_colormap is not None:
             _, region_currents = equilibrium.get_coil_currents()

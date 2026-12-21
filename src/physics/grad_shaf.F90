@@ -200,6 +200,7 @@ TYPE :: gs_factory
   INTEGER(i4) :: nlimiter_pts = 0 !< Number of non-node limiter points
   INTEGER(i4) :: nlimiter_nds = 0 !< Number of grid nodes used as limiter points
   INTEGER(i4) :: ninner_limiter_nds = 0 !< Needs docs
+  INTEGER(i4) :: niron_regs = 0 !< Number of iron regions
   INTEGER(i4) :: ncond_regs = 0 !< Number of conducting regions
   INTEGER(i4) :: ncond_eigs = 0 !< Number of total fixed-shape current modes for conducting regions
   INTEGER(i4) :: bc_nrhs = 0 !< Number of terms in free-boundary BC
@@ -229,6 +230,8 @@ TYPE :: gs_factory
   INTEGER(i4), POINTER, DIMENSION(:) :: lim_con => NULL() !< Limiter contour list (contains all limiters)
   INTEGER(i4), POINTER, DIMENSION(:) :: lim_ptr => NULL() !< Pointer to start of each
   REAL(r8), POINTER, DIMENSION(:) :: cond_weights => NULL() !< Needs docs
+  REAL(r8), POINTER, DIMENSION(:) :: mag_suscep => NULL() !< Magnetic susceptibility of each region (> -1.d98 marks iron regions, value is not used as the permeability follows a fixed B-H curve, see @ref gs_iron_mu)
+  REAL(r8), POINTER, DIMENSION(:) :: mu_cell => NULL() !< Relative permeability of each cell (1 outside iron regions, see @ref gs_update_mu)
   REAL(r8), POINTER, DIMENSION(:) :: coil_vcont => NULL() !< Virtual VSC definition as weighted sum of other coils
   REAL(r8), POINTER, DIMENSION(:) :: Rcoils => NULL() !< Lumped resistance [Ohms] of each coil (negative for Icoils)
   REAL(r8), POINTER, DIMENSION(:) :: coils_dt => NULL() !< Coil currents at start of step for quasi-static calculations
@@ -621,6 +624,12 @@ END TYPE
 TYPE(opt_targets) :: active_targets !< Active target values/ptrs for external function calls
 !$omp threadprivate(active_targets)
 real(r8), PARAMETER :: gs_epsilon = 1.d-12 !< Epsilon used for radial coordinate
+!> B-H curve for iron regions: poloidal field [T] (see @ref gs_iron_mu)
+real(r8), PARAMETER :: gs_iron_bvals(16) = [0.d0, 0.5d0, 0.7d0, 0.8d0, 0.88d0, 1.d0, 1.2d0, &
+  1.52d0, 1.76d0, 2.06d0, 2.25d0, 3.05d0, 4.05d0, 6.05d0, 98.2d0, 1.d5]
+!> B-H curve for iron regions: relative permeability (see @ref gs_iron_mu)
+real(r8), PARAMETER :: gs_iron_muvals(16) = [1.038d3, 1.038d3, 1.3989d3, 1.55d3, 1.64d3, 1.692d3, 1.522d3, &
+  4.889d2, 1.7577d2, 3.400d1, 1.0998d1, 3.000d0, 2.0295d0, 1.5149d0, 1.02137d0, 1.0d0]
 real(r8) :: qp_int_tol = 1.d-12
 contains
 !------------------------------------------------------------------------------
@@ -4961,6 +4970,168 @@ CALL psi_eval%delete
 CALL gpsi_eval%delete
 CALL gchi_eval%delete
 end subroutine gs_helicity
+!------------------------------------------------------------------------------
+!> Update the relative permeability in iron regions from the present flux
+!!
+!! The permeability of each iron region is relaxed towards the value set by the B-H curve for the present flux
+!! (see @ref gs_iron_mu), \f$ \mu^{new} = d \mu^{old} + (1-d) \mu(\psi) \f$, and the G-S operator, coil fluxes
+!! and coil inductances are rebuilt (see @ref gs_iron_rebuild). With `hybrid`, \f$ \mu(\psi) \f$ is the hybrid
+!! H/B update of @ref gs_iron_mu, which has the same fixed points but converges without damping.
+!------------------------------------------------------------------------------
+subroutine gs_update_mu(self,damping,hybrid)
+class(gs_equil), intent(inout) :: self !< G-S object
+real(r8), optional, intent(in) :: damping !< Fraction \f$ d \f$ of the previous permeability kept (default: 0.8)
+logical, optional, intent(in) :: hybrid !< Use the hybrid H/B update (default: .FALSE.)
+INTEGER(i4) :: i
+REAL(r8) :: d
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: mu_reg
+TYPE(gs_factory), POINTER :: device
+device=>self%device
+IF(.NOT.(ASSOCIATED(device%mag_suscep).AND.ASSOCIATED(device%mu_cell)))RETURN
+d=0.8d0
+IF(PRESENT(damping))d=damping
+ALLOCATE(mu_reg(device%fe_rep%mesh%nreg))
+CALL gs_iron_mu(device,self%psi,self%psiscale,mu_reg,hybrid=hybrid)
+DO i=1,device%fe_rep%mesh%nc
+  IF(device%mag_suscep(device%fe_rep%mesh%reg(i))<-1.d98)CYCLE
+  device%mu_cell(i)=d*device%mu_cell(i)+(1.d0-d)*mu_reg(device%fe_rep%mesh%reg(i))
+END DO
+DEALLOCATE(mu_reg)
+CALL gs_iron_rebuild(device)
+end subroutine gs_update_mu
+!------------------------------------------------------------------------------
+!> Relative permeability of each region set by the B-H curve for a given flux
+!!
+!! In each iron region the permeability is interpolated (linearly) from a fixed B-H curve at the area-averaged
+!! poloidal field \f$ |B_p| = |\nabla \psi|/R \f$ in that region, evaluated at cell centers. Other regions are
+!! set to 1.
+!!
+!! With `hybrid`, regions where the permeability decreases with \f$ |B_p| \f$ (saturation) instead use the value
+!! for the field \f$ H = |B_p|/\mu \f$ set by the present permeability \f$ \mu \f$ of the region (see
+!! @ref gs_iron_mu_h). Both give the same fixed points, \f$ \mu = \mu(|B_p|) \f$, but in saturation the iteration
+!! \f$ \mu \leftarrow \mu(|B_p|) \f$ overshoots (with a gain of order \f$ -d \ln \mu / d \ln B \gg 1 \f$ when
+!! the flux through a region changes little with its permeability), while \f$ \mu \leftarrow \mu(H) \f$
+!! contracts. Where the permeability increases with \f$ |B_p| \f$ the reverse holds, so the B-based value is kept.
+!------------------------------------------------------------------------------
+subroutine gs_iron_mu(self,psi,psiscale,mu_reg,bpol_reg,hybrid)
+class(gs_factory), intent(inout) :: self !< G-S device object
+class(oft_vector), target, intent(inout) :: psi !< Poloidal flux
+real(r8), intent(in) :: psiscale !< Scale factor for \f$ \psi \f$
+real(r8), intent(out) :: mu_reg(:) !< Relative permeability of each region [nreg]
+real(r8), optional, intent(out) :: bpol_reg(:) !< Area-averaged poloidal field in each region [nreg] (0 outside iron regions)
+logical, optional, intent(in) :: hybrid !< Use the hybrid H/B update (default: .FALSE.)
+INTEGER(i4) :: i,j,ireg
+LOGICAL :: use_h
+REAL(r8) :: goptmp(3,3),v,gpsi(3),pt(3),ftmp(3),bpol
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: reg_area,reg_bpol,reg_mu
+TYPE(oft_lag_bginterp) :: psi_geval
+CLASS(oft_bmesh), POINTER :: smesh
+smesh=>self%fe_rep%mesh
+mu_reg=1.d0
+IF(PRESENT(bpol_reg))bpol_reg=0.d0
+IF(.NOT.ASSOCIATED(self%mag_suscep))RETURN
+psi_geval%u=>psi
+CALL psi_geval%setup(self%fe_rep)
+ftmp=1.d0/3.d0
+ALLOCATE(reg_area(smesh%nreg),reg_bpol(smesh%nreg))
+reg_area=0.d0
+reg_bpol=0.d0
+DO i=1,smesh%nc
+  ireg=smesh%reg(i)
+  IF(self%mag_suscep(ireg)<-1.d98)CYCLE
+  CALL smesh%jacobian(i,ftmp,goptmp,v)
+  CALL psi_geval%interp(i,ftmp,goptmp,gpsi)
+  pt=smesh%log2phys(i,ftmp)
+  bpol=SQRT(SUM(gpsi(1:2)**2))*psiscale/(pt(1)+gs_epsilon)
+  reg_area(ireg)=reg_area(ireg)+v
+  reg_bpol(ireg)=reg_bpol(ireg)+bpol*v
+END DO
+CALL psi_geval%delete()
+use_h=.FALSE.
+IF(PRESENT(hybrid))use_h=hybrid.AND.ASSOCIATED(self%mu_cell)
+IF(use_h)THEN
+  ALLOCATE(reg_mu(smesh%nreg))
+  reg_mu=1.d0
+  DO i=1,smesh%nc
+    reg_mu(smesh%reg(i))=self%mu_cell(i)
+  END DO
+END IF
+DO i=1,smesh%nreg
+  IF(reg_area(i)<1.d-8)CYCLE
+  bpol=reg_bpol(i)/reg_area(i)
+  mu_reg(i)=linterp(gs_iron_bvals,gs_iron_muvals,16,bpol,1)
+  IF(PRESENT(bpol_reg))bpol_reg(i)=bpol
+  IF(use_h)THEN
+    DO j=1,14
+      IF(bpol<gs_iron_bvals(j+1))EXIT
+    END DO
+    IF(gs_iron_muvals(j+1)<gs_iron_muvals(j))mu_reg(i)=gs_iron_mu_h(bpol/reg_mu(i))
+  END IF
+END DO
+DEALLOCATE(reg_area,reg_bpol)
+IF(use_h)DEALLOCATE(reg_mu)
+end subroutine gs_iron_mu
+!------------------------------------------------------------------------------
+!> Relative permeability on the B-H curve of iron regions for a given field \f$ H = B/\mu \f$
+!!
+!! Exact inverse of \f$ H(B) = B/\mu(B) \f$ for the permeability interpolated linearly in \f$ B \f$ (see
+!! @ref gs_iron_mu): on each segment \f$ \mu = a + c B \f$, so \f$ B = a H/(1 - c H) \f$. \f$ H(B) \f$ is
+!! increasing for the tabulated curve, so the result is unique.
+!------------------------------------------------------------------------------
+function gs_iron_mu_h(h) result(mu)
+real(r8), intent(in) :: h !< Field \f$ H = B/\mu \f$ [T] (\f$ \mu_0 H \f$ in units of the relative permeability)
+real(r8) :: mu !< Relative permeability
+INTEGER(i4) :: j
+REAL(r8) :: a,c,b
+DO j=1,14
+  IF(h<gs_iron_bvals(j+1)/gs_iron_muvals(j+1))EXIT
+END DO
+c=(gs_iron_muvals(j+1)-gs_iron_muvals(j))/(gs_iron_bvals(j+1)-gs_iron_bvals(j))
+a=gs_iron_muvals(j)-c*gs_iron_bvals(j)
+b=a*MAX(h,0.d0)/(1.d0-c*MAX(h,0.d0))
+mu=a+c*b
+end function gs_iron_mu_h
+!------------------------------------------------------------------------------
+!> Rebuild the G-S operator, coil fluxes and coil inductances after a change of the permeability in iron regions
+!------------------------------------------------------------------------------
+subroutine gs_iron_rebuild(self)
+class(gs_factory), intent(inout) :: self !< G-S device object
+INTEGER(i4) :: i,j
+CLASS(oft_vector), POINTER :: tmp_vec
+IF(self%free)THEN
+  CALL build_dels(self%dels,self,"free")
+ELSE
+  CALL build_dels(self%dels,self,"zerob")
+END IF
+self%lu_solver%refactor=.TRUE.
+NULLIFY(tmp_vec)
+CALL self%fe_rep%vec_create(tmp_vec)
+DO i=1,self%ncoils
+  CALL gs_coil_source_set(self,i,tmp_vec)
+  CALL self%zerob_bc%apply(tmp_vec)
+  CALL gs_vacuum_solve(self,self%psi_coil(i)%f,tmp_vec)
+END DO
+DO i=1,self%ncoils
+  DO j=i,self%ncoils
+    CALL gs_coil_mutual_pair(self,i,j)
+  END DO
+END DO
+CALL tmp_vec%delete()
+DEALLOCATE(tmp_vec)
+end subroutine gs_iron_rebuild
+!------------------------------------------------------------------------------
+!> Source term for unit current in a coil with its present current distribution (uniform or distributed)
+!------------------------------------------------------------------------------
+subroutine gs_coil_source_set(self,iCoil,b)
+class(gs_factory), intent(inout) :: self !< G-S device object
+integer(i4), intent(in) :: iCoil !< Coil index
+class(oft_vector), intent(inout) :: b !< Resulting source field
+IF(ASSOCIATED(self%dist_coil(iCoil)%v))THEN
+  CALL gs_coil_source_distributed(self,iCoil,b,self%dist_coil(iCoil)%v)
+ELSE
+  CALL gs_coil_source(self,iCoil,b)
+END IF
+end subroutine gs_coil_source_set
 !---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
@@ -6217,7 +6388,7 @@ real(8), optional, intent(in) :: dt !< Timestep size for time-dependent version
 real(8), optional, intent(in) :: scale !< Global scale factor
 integer(i4) :: i,m,jr,jc,bc_flag
 integer(i4), allocatable :: j(:),j2(:)
-real(r8) :: vol,det,goptmp(3,4),elapsed_time,pt(3),dt_in,main_scale
+real(r8) :: vol,det,goptmp(3,4),elapsed_time,pt(3),dt_in,main_scale,mu_loc
 real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),eta_reg(:)
 logical :: curved
 integer(i4) :: nnonaxi
@@ -6340,7 +6511,7 @@ IF(nnonaxi>0)THEN
   ALLOCATE(nonaxi_vals(self%region_info%block_max+1,self%region_info%nnonaxi))
   nonaxi_vals=0.d0
 END IF
-!$omp parallel private(j,rop,gop,det,lop,curved,goptmp,m,vol,jc,jr,pt,nonaxi_tmp)
+!$omp parallel private(j,rop,gop,det,lop,curved,goptmp,m,vol,jc,jr,pt,nonaxi_tmp,mu_loc)
 allocate(j(self%fe_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(self%fe_rep%nce),gop(3,self%fe_rep%nce)) ! Reconstructed gradient operator
 allocate(lop(self%fe_rep%nce,self%fe_rep%nce)) ! Local laplacian matrix
@@ -6349,6 +6520,8 @@ IF(nnonaxi>0)allocate(nonaxi_tmp(self%fe_rep%nce))
 do i=1,self%fe_rep%mesh%nc
   !---Skip cell if in 'ignore' region
   IF(self%ignore_rmask(self%fe_rep%mesh%reg(i))) CYCLE
+  mu_loc=1.d0
+  IF(ASSOCIATED(self%mu_cell))mu_loc=self%mu_cell(i)
   !---Get local reconstructed operators
   lop=0.d0
   IF(nnonaxi>0)nonaxi_tmp=0.d0
@@ -6363,7 +6536,7 @@ do i=1,self%fe_rep%mesh%nc
     !---Compute local matrix contributions
     do jr=1,self%fe_rep%nce
       do jc=1,self%fe_rep%nce
-        lop(jr,jc) = lop(jr,jc) + DOT_PRODUCT(gop(1:2,jr),gop(1:2,jc))*det/(pt(1)+gs_epsilon)
+        lop(jr,jc) = lop(jr,jc) + DOT_PRODUCT(gop(1:2,jr),gop(1:2,jc))*det/(pt(1)+gs_epsilon)/mu_loc
       end do
     end do
     IF(dt_in>0.d0.AND.eta_reg(smesh%reg(i))>0.d0)THEN
@@ -6733,6 +6906,9 @@ IF(self%ncond_regs>0)THEN
   DEALLOCATE(self%cond_regions)
   self%ncond_regs=0
 END IF
+!---
+IF(ASSOCIATED(self%mag_suscep))DEALLOCATE(self%mag_suscep)
+IF(ASSOCIATED(self%mu_cell))DEALLOCATE(self%mu_cell)
 !---
 IF(ASSOCIATED(self%coil_vec))THEN
   CALL self%coil_vec%delete()
