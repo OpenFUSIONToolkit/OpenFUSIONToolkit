@@ -62,6 +62,32 @@ def _setup_model(meshfile,jumper_start,nsplit=0):
     return tw_model
 
 
+def check_reduced_eigs(tw_reduced,eig_vals,eig_vecs,slow_mode):
+    '''Check that the eigenmodes of a reduced model are finite, have unit length, satisfy L*v = lambda*R*v, and that the
+    slowest mode matches the full model potential in `slow_mode` up to a scale factor'''
+    # Nonfinite values must be rejected first, as comparisons with NaN are always false
+    if not (np.all(np.isfinite(eig_vals)) and np.all(np.isfinite(eig_vecs))):
+        print("Reduced model eigenvalues or eigenvectors are not finite")
+        return False
+    norm_error = abs(np.linalg.norm(eig_vecs,axis=1)-1.0).max()
+    if norm_error > 1.E-10:
+        print("Reduced model eigenvectors do not have unit length ",norm_error)
+        return False
+    result = True
+    R_vecs = np.dot(eig_vecs,tw_reduced.R)*eig_vals[:,np.newaxis]
+    eig_error = np.linalg.norm(np.dot(eig_vecs,tw_reduced.L)-R_vecs,axis=1)/np.linalg.norm(R_vecs,axis=1)
+    if (not np.all(np.isfinite(eig_error))) or (eig_error.max() > 1.E-4):
+        print("Reduced model eigenvector error too high ",eig_error.max())
+        result = False
+    # The slowest mode is not degenerate, so it can be compared directly
+    mode_r = tw_reduced.reconstruct_potential(eig_vecs[0,:])
+    overlap = abs(np.dot(mode_r,slow_mode))/(np.linalg.norm(mode_r)*np.linalg.norm(slow_mode))
+    if (not np.isfinite(overlap)) or (abs(overlap-1.0) > 1.E-4):
+        print("Reduced model slowest mode does not match full model ",overlap)
+        result = False
+    return result
+
+
 def run_td(meshfile,direct_flag,use_aca,floops,curr_waveform,volt_waveform,lin_tol,jumper_start,run_reduced,basepath,hodlr_opts,mp_q):
     '''Time-dependent run recording flux loop signals, optionally checking a reduced model and the output folder'''
     result = True
@@ -117,16 +143,7 @@ def run_td(meshfile,direct_flag,use_aca,floops,curr_waveform,volt_waveform,lin_t
             # Eigenvectors are checked with combinations of the modes as the basis, so that they are not simply unit vectors
             tw_mixed = tw_model.build_reduced_model(np.cumsum(eig_vecs,axis=0), filename='tCurr_reduced_mixed.h5')
             eig_vals_m, eig_vecs_m = tw_mixed.get_eigs()
-            R_vecs = np.dot(eig_vecs_m,tw_mixed.R)*eig_vals_m[:,np.newaxis]
-            eig_error = np.linalg.norm(np.dot(eig_vecs_m,tw_mixed.L)-R_vecs,axis=1)/np.linalg.norm(R_vecs,axis=1)
-            if eig_error.max() > 1.E-4:
-                print("Reduced model eigenvector error too high ",eig_error.max())
-                result = False
-            # The slowest mode is not degenerate, so it must match the full model up to a scale factor
-            mode_r = tw_mixed.reconstruct_potential(eig_vecs_m[0,:])
-            overlap = abs(np.dot(mode_r,eig_vecs[0,:]))/(np.linalg.norm(mode_r)*np.linalg.norm(eig_vecs[0,:]))
-            if abs(overlap-1.0) > 1.E-4:
-                print("Reduced model slowest mode does not match full model ",overlap)
+            if not check_reduced_eigs(tw_mixed,eig_vals_m,eig_vecs_m,eig_vecs[0,:]):
                 result = False
     except BaseException as e:
         print(e)
