@@ -35,6 +35,7 @@ stiffness matrix has a positive-definite \f$ L D L^T \f$ factorization. Truncati
 @date December 2026
 @ingroup doxy_oft_python
 '''
+from warnings import warn
 import numpy
 from scipy.interpolate import CubicSpline
 from scipy.linalg import eigh_tridiagonal
@@ -92,9 +93,17 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
     if pts is None:
         raise ValueError('Failed to trace surface at psi_N = {0}'.format(psi_N))
     R0, Z0 = equil.o_point
-    theta, inds = numpy.unique(numpy.mod(numpy.arctan2(pts[:,1]-Z0, pts[:,0]-R0), 2.0*numpy.pi), return_index=True)
-    pts = pts[inds,:]
-    spl = CubicSpline(numpy.r_[theta, theta[0]+2.0*numpy.pi], numpy.vstack((pts, pts[:1,:])), bc_type='periodic')
+    theta = numpy.arctan2(pts[:,1]-Z0, pts[:,0]-R0)
+    theta0 = theta[0]
+    theta = numpy.mod(theta-theta0, 2.0*numpy.pi)
+    # The field-line tracer (fallback in `trace_surf`) can end next to its first point. Drop such points, as tracer error
+    # between two nearly coincident knots makes the spline oscillate
+    dtheta = 0.1*2.0*numpy.pi/pts.shape[0]
+    keep = (theta > dtheta) & (theta < 2.0*numpy.pi-dtheta)
+    keep[0] = True
+    theta, inds = numpy.unique(theta[keep], return_index=True)
+    pts = pts[keep,:][inds,:]
+    spl = CubicSpline(theta0+numpy.r_[theta, 2.0*numpy.pi], numpy.vstack((pts, pts[:1,:])), bc_type='periodic')
     u = numpy.linspace(0.0, 2.0*numpy.pi, ntheta, endpoint=False)
     r = spl(u)
     R, Z = r[:,0], r[:,1]
@@ -217,8 +226,9 @@ def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=
     angle (@ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_stable "ballooning_stable"), returning `lambda` and `theta_k`
     as NaN and no `gamma`
     @result Dictionary with `psi_N`, `q`, `dq/dpsi`, `lambda` (\f$ -\mu_0 \rho \gamma^2 \f$),
-    `theta_k` (angle of the lowest eigenvalue, meaningful only where unstable), `stable` and, if `rho` is given (and
-    `eigenvalues`), `gamma` [1/s] (0 for stable surfaces)
+    `theta_k` (angle of the lowest eigenvalue, meaningful only where unstable), `stable`, `valid` and, if `rho` is given
+    (and `eigenvalues`), `gamma` [1/s] (0 for stable surfaces). Surfaces that could not be evaluated (eg. failed trace) give
+    a warning and have `valid` and `stable` False and all other values NaN, so unstable surfaces are `valid & ~stable`
     '''
     if psi is None:
         psi = numpy.linspace(psi_pad, 1.0-psi_pad, npsi)
@@ -227,27 +237,31 @@ def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=
     if theta_k.ndim != 1 or theta_k.shape[0] == 0 or not numpy.all(numpy.isfinite(theta_k)):
         raise ValueError('"theta_k" must be a non-empty 1D set of finite angles')
     grad_eval = equil.get_field_eval('dPSI')
-    q = numpy.zeros(psi.shape)
-    dqdpsi = numpy.zeros(psi.shape)
-    eigs = numpy.zeros(psi.shape)
-    thk = numpy.zeros(psi.shape)
+    q, dqdpsi, eigs, thk = numpy.full((4,)+psi.shape, numpy.nan)
     stable = numpy.zeros(psi.shape, dtype=bool)
+    valid = numpy.zeros(psi.shape, dtype=bool)
+    errors = []
     for i, psi_N in enumerate(psi):
-        coeffs = ballooning_surface(equil, psi_N, ntheta=ntheta, grad_eval=grad_eval)
+        try:
+            coeffs = ballooning_surface(equil, psi_N, ntheta=ntheta, grad_eval=grad_eval)
+            if eigenvalues:
+                vals = [ballooning_eigenvalue(coeffs, nturns=nturns, theta_k=th) for th in theta_k]
+                j = numpy.argmin(vals)
+                eigs[i] = vals[j]
+                thk[i] = theta_k[j]
+                stable[i] = vals[j] > 0.0
+            else:
+                stable[i] = all(ballooning_stable(coeffs, nturns=nturns, theta_k=th) for th in theta_k)
+        except ValueError as err: # Keep results for the other surfaces
+            errors.append('psi_N = {0}: {1}'.format(psi_N, err))
+            continue
         q[i] = coeffs['q']
         dqdpsi[i] = coeffs['dqdpsi']
-        if eigenvalues:
-            vals = [ballooning_eigenvalue(coeffs, nturns=nturns, theta_k=th) for th in theta_k]
-            j = numpy.argmin(vals)
-            eigs[i] = vals[j]
-            thk[i] = theta_k[j]
-            stable[i] = vals[j] > 0.0
-        else:
-            stable[i] = all(ballooning_stable(coeffs, nturns=nturns, theta_k=th) for th in theta_k)
-    if not eigenvalues:
-        eigs.fill(numpy.nan)
-        thk.fill(numpy.nan)
-    results = {'psi_N': psi, 'q': q, 'dq/dpsi': dqdpsi, 'lambda': eigs, 'theta_k': thk, 'stable': stable}
+        valid[i] = True
+    if errors:
+        warn('Ballooning stability could not be evaluated on {0} of {1} surfaces:\n  {2}'.format(len(errors),
+            psi.shape[0], '\n  '.join(errors)))
+    results = {'psi_N': psi, 'q': q, 'dq/dpsi': dqdpsi, 'lambda': eigs, 'theta_k': thk, 'stable': stable, 'valid': valid}
     if rho is not None and eigenvalues:
         rho_vals = rho(psi) if callable(rho) else rho*numpy.ones(psi.shape)
         results['gamma'] = numpy.sqrt(numpy.maximum(-eigs, 0.0)/(mu0*rho_vals))

@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # TokaMaker tests: infinite-n ideal MHD ballooning stability
+import warnings
 import pytest
 import numpy as np
 from scipy.optimize import brentq
@@ -47,14 +48,31 @@ class UntouchableEquilibrium:
         raise AssertionError('Equilibrium accessed ("{0}") before input validation'.format(name))
 
 
-class NaNGradientEquilibrium:
-    '''Wraps an equilibrium so one grad(psi) sample per evaluation is NaN (as for a point off the mesh)'''
+class WrappedEquilibrium:
+    '''Passes everything through to an equilibrium, for overriding single methods'''
     def __init__(self, equil):
         self._equil = equil
 
     def __getattr__(self, name):
         return getattr(self._equil, name)
 
+
+class ClosedTraceEquilibrium(WrappedEquilibrium):
+    '''Adds a closing point to each traced surface, offset in angle and radius from the first point (as the field-line
+    tracer can)'''
+    def __init__(self, equil, dtheta, dr):
+        super().__init__(equil)
+        self._offset = (dtheta, dr)
+
+    def trace_surf(self, psi):
+        pts = self._equil.trace_surf(psi)
+        dtheta, dr = self._offset
+        minor_r = pts[0,0]-self._equil.o_point[0]
+        return np.vstack((pts, pts[0,:]+[dr, dtheta*minor_r]))
+
+
+class NaNGradientEquilibrium(WrappedEquilibrium):
+    '''Makes one grad(psi) sample per evaluation NaN (as for a point off the mesh)'''
     def get_field_eval(self, field_type):
         field_eval = self._equil.get_field_eval(field_type)
         class NaNEval:
@@ -117,14 +135,23 @@ def run_ballooning_case(mp_q):
     lam0 = ballooning_eigenvalue(coeffs)
     results['conv_ntheta'] = ballooning_eigenvalue(ballooning_surface(mygs, 0.55, ntheta=512))/lam0-1.0
     results['conv_nturns'] = ballooning_eigenvalue(coeffs, nturns=20)/lam0-1.0
-    # A non-finite grad(psi) sample must not give a result in either mode
-    results['nan_errors'] = []
-    for eigenvalues in (True, False):
-        try:
-            compute_ballooning_stability(NaNGradientEquilibrium(mygs), psi=[0.5], eigenvalues=eigenvalues)
-            results['nan_errors'].append(None)
-        except ValueError as err:
-            results['nan_errors'].append(str(err))
+    # A closing point next to the first one must not change the result
+    results['closed'] = [ballooning_eigenvalue(ballooning_surface(ClosedTraceEquilibrium(mygs, dtheta, dr), 0.55))/lam0-1.0
+        for dtheta in (-1.E-17, 0.0, 1.E-9, -1.E-9) for dr in (0.0, 1.E-6)]
+    # A non-finite grad(psi) sample must not give a result
+    try:
+        ballooning_surface(NaNGradientEquilibrium(mygs), 0.5)
+        results['nan_error'] = None
+    except ValueError as err:
+        results['nan_error'] = str(err)
+    # Failed surfaces (outside the plasma, or non-finite) are flagged without losing the others
+    results['partial'] = []
+    for equil, psi_test in ((mygs, [0.3, 1.05, 0.9]), (NaNGradientEquilibrium(mygs), [0.5])):
+        for eigenvalues in (True, False):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                partial = compute_ballooning_stability(equil, psi=psi_test, rho=1.E-7, eigenvalues=eigenvalues)
+            results['partial'].append((partial, [str(w.message) for w in caught]))
     # Reversed toroidal field
     mygs.reset()
     mygs.settings.free_boundary = False
@@ -141,8 +168,8 @@ def run_ballooning_case(mp_q):
 def test_ballooning_equilibrium():
     '''Ballooning stability of a shaped, high beta_p fixed-boundary equilibrium with q < 1: the core is
     (Mercier-like) unstable and the edge stable; q and dq/dpsi agree with the q-profile. Also checks nonzero
-    ballooning angles, convergence in ntheta and nturns, rejection of a non-finite grad(psi) sample, and invariance
-    under reversal of the toroidal field.
+    ballooning angles, convergence in ntheta and nturns, insensitivity to a closing point in the traced surface,
+    flagging of failed surfaces, and invariance under reversal of the toroidal field.
     '''
     results = mp_run(run_ballooning_case, ())
     assert results is not None
@@ -159,8 +186,21 @@ def test_ballooning_equilibrium():
     assert np.all(results['lambda'][:2] < lam_p)
     assert abs(results['conv_ntheta']) < 2.E-3
     assert abs(results['conv_nturns']) < 1.E-6
-    for err in results['nan_errors']:
-        assert err is not None and 'Non-finite' in err and 'psi_N = 0.5' in err
+    assert np.all(results['valid'])
+    assert np.allclose(results['closed'], 0.0, atol=1.E-6)
+    assert results['nan_error'] is not None and 'Non-finite' in results['nan_error'] and 'psi_N = 0.5' in results['nan_error']
+    # Surface outside the plasma: flagged and NaN, with the other surfaces unchanged
+    for eigenvalues, (partial, messages) in zip((True, False), results['partial'][:2]):
+        assert len(messages) == 1 and '1 of 3 surfaces' in messages[0] and 'psi_N = 1.05' in messages[0]
+        assert np.array_equal(partial['valid'], [True, False, True])
+        assert np.array_equal(partial['stable'], [False, False, True])
+        for key in ('q', 'dq/dpsi') + (('lambda', 'gamma') if eigenvalues else ()):
+            assert np.isnan(partial[key][1])
+            assert np.allclose(partial[key][[0,2]], results[key][[0,3]], rtol=1.E-10)
+    # Non-finite coefficients: no surface may be reported as stable
+    for partial, messages in results['partial'][2:]:
+        assert len(messages) == 1 and 'Non-finite' in messages[0]
+        assert not partial['valid'][0] and not partial['stable'][0] and np.isnan(partial['q'][0])
     for key in ('lambda', 'q', 'dq/dpsi'):
         assert np.allclose(results['reversed'][key], results[key], rtol=1.E-8)
     assert np.array_equal(results['reversed']['stable'], results['stable'])
