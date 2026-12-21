@@ -1,3 +1,10 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
+# Threaded assembly plan tests: plan validity, operators bitwise identical for any number of OpenMP
+# threads, and agreement with a serial assembly
 import os
 import sys
 import pytest

@@ -117,12 +117,22 @@ cd src && python utilities/generate_stack.py -l
 
 This checks that no generated debug stack markers (`#define DEBUG_STACK_*` / `#undef DEBUG_STACK_*` lines added by `generate_stack.py` for debug builds) have been committed to the Fortran sources, and exits non-zero if any are found. Run from the `src/` directory.
 
+### Non-ASCII check
+
+A custom lint checks tracked files under `src/` (excluding `src/utilities/` and `src/ext_libs/`) for non-ASCII characters:
+
+```bash
+cd src && python utilities/check_ascii.py
+```
+
+Non-ASCII characters in source files (Fortran, C/C++, and Python) are errors and cause a non-zero exit status. Markdown files under `src/docs/` are reported as warnings only; other files are not checked.
+
 ## CI Workflows (utilizing GitHub actions)
 
 | Workflow | File | Trigger | Purpose |
 |---|---|---|---|
 | **CI Build** | `ci_build.yaml` | push to main, ci_debug; PRs — only when `src/**` (excluding `src/docs/**`) or the workflow file changes | Full matrix build (GCC, Intel, macOS) x (OpenMP, MPICH, OpenMPI) |
-| **Lint** | `lint.yaml` | push to main, PRs | ruff check + Fortran stack check |
+| **Lint** | `lint.yaml` | push to main, PRs | ruff check + Fortran stack check + non-ASCII check |
 | **Coverage** | `cov_build.yaml` | push to main, cov_debug; PRs — only when `src/**` (excluding `src/docs/**`) or the codecov/workflow files change | Build with `--coverage`, upload to Codecov |
 | **CD Build and Deployment** | `cd_combined.yaml` | push to main, pypi_release; manual | Release and nightly package/PyPI builds (deploy from `pypi_release`) |
 | **Container CD Build and Deployment** | `container_cd.yaml` | push to container_release; manual | Container release builds (deploy from `container_release`) |
@@ -151,7 +161,7 @@ A representative build environment that can be used for creating a testing sandb
 - New functions/subroutines must have Doxygen documentation — this applies to code Doxygen actually processes; see "Test and example code" below
 - All fortran keywords, statements, and built-in functions should be in UPPERCASE 
 - New functions should use `RESULT` style definition instead of leading variable style
-- `INTEGER` and `REAL` definitions should explicitly provide the `KIND`/precision using one of `i4`/`i8` or `r4`/`r8` (defined in `src/base/local.F90`) respectively
+- `INTEGER` and `REAL` definitions should explicitly provide the `KIND`/precision using one of `i4`/`i8` or `r4`/`r8` (defined in `src/base/oft_local.F90`) respectively
 - Two space indentation should be used, with the exception of subroutine/function bodies
 
 ### Python
@@ -170,7 +180,7 @@ Doxygen's `INPUT` list in `src/docs/Doxyfile.in` covers `src/docs`, `base`, `gri
 `lin_alg`, `fem`, `physics`, `bin`, and `python`. Neither `src/tests/` nor
 `src/examples/` is scanned directly, but examples still reach the documentation
 indirectly: the `build_ex_docs` target runs `src/utilities/generate_doc.py`, which
-reads `examples/*.F90`, `examples/*/*/*.F90`, and `examples/*/*/*.ipynb` and writes
+reads `examples/*.F90`, `examples/*/*/*.F90`, and `examples/**/*.ipynb` (any depth) and writes
 `docs/generated/doc_*.md`, which Doxygen then picks up through its `docs` entry.
 
 - **Example sources are documentation pages.** `generate_doc.py` turns each Fortran example under `src/examples/` into a Doxygen page, much like the Markdown and code cells of a notebook. Every line that starts with `!!` (in the first column) is page text, and every other line goes into a code listing, so each `!!` block ends the listing before it.

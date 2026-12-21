@@ -1,3 +1,8 @@
+!---------------------------------------------------------------------------
+! Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+!
+! SPDX-License-Identifier: LGPL-3.0-only
+!---------------------------------------------------------------------------
 MODULE mugtok_td
 USE oft_base
 USE oft_io, ONLY: xdmf_plot_file, oft_file_exist
