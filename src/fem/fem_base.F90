@@ -24,13 +24,13 @@ USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, oft_init_seam
 USE multigrid, ONLY: multigrid_mesh, multigrid_level
 USE oft_stitching, ONLY: oft_seam, seam_list, oft_stitch_check, destory_seam
-USE oft_io, ONLY: hdf5_rst, hdf5_write, hdf5_read, hdf5_rst_destroy, hdf5_create_file, &
-  hdf5_field_exist
+USE oft_io, ONLY: hdf5_rst, hdf5_write, hdf5_read, hdf5_rst_destroy, &
+  hdf5_field_exist, hdf5_file, hdf5_open_file, hdf5_close_file
 !---
 USE oft_la_base, ONLY: oft_vector, oft_map, map_list, oft_graph, &
   oft_graph_ptr, oft_matrix, oft_matrix_ptr, oft_ml_vecspace
 USE oft_native_la, ONLY: oft_native_vector, native_vector_cast, &
-  native_vector_slice_push, native_vector_slice_pop
+  native_vector_slice_push, native_vector_slice_pop, oft_native_pattern, native_pattern_release
 USE oft_la_utils, ONLY: create_vector, create_matrix
 IMPLICIT NONE
 #include "local.h"
@@ -69,6 +69,9 @@ TYPE, ABSTRACT, PUBLIC :: oft_afem_type
   TYPE(fem_mpi_global), POINTER :: global => NULL() !< Global index information
   CLASS(oft_vector), POINTER :: cache_PETSc => NULL() !< PETSc vector cache
   CLASS(oft_vector), POINTER :: cache_native => NULL() !< Native vector cache
+  !> Non-zero pattern shared by all native matrices created with `mat_create` (one
+  !! reference is held until the representation is deleted)
+  TYPE(oft_native_pattern), POINTER :: mat_pattern => NULL()
 CONTAINS
   !> Setup FE representation
   PROCEDURE(afem_setup), DEFERRED :: setup
@@ -272,6 +275,7 @@ IF(ASSOCIATED(self%cache_native))THEN
   CALL self%cache_native%delete()
   DEALLOCATE(self%cache_native)
 END IF
+CALL native_pattern_release(self%mat_pattern)
 end subroutine afem_delete
 !------------------------------------------------------------------------------
 !> Compute element to element linkage for a FE representation
@@ -830,6 +834,10 @@ __FILE__)
 DO i=1,row%ne
   jp=new_graph%kr(i)
   jn=new_graph%kr(i+1)-1
+  IF(jn<jp)THEN
+    new_graph%kr(i)=0
+    CYCLE
+  END IF
   CALL sort_array(lrtmp(jp:jn),jn-jp+1)
   m=lrtmp(jp)
   new_graph%kr(i)=1
@@ -1262,7 +1270,6 @@ end do
 if(self%linkage%kle(0)/=1)call oft_abort('Bad element linkage count','fem_global_linkage',__FILE__)
 !---
 allocate(self%linkage%lle(2,self%linkage%nle))
-allocate(self%linkage%send(0:self%linkage%nproc_con),self%linkage%recv(0:self%linkage%nproc_con))
 !---
 !$omp parallel private(j,m,lsort,isort)
 ALLOCATE(lsort(MAXVAL(ncon)),isort(MAXVAL(ncon)))
@@ -1284,10 +1291,6 @@ do i=0,self%linkage%nproc_con
     self%linkage%lle(:,m+self%linkage%kle(i)) = &
     (/linktmp(2,isort(m+1),i),linktmp(1,isort(m+1),i)/)
   END DO
-  !---Allocate permanent stitching arrays
-  self%linkage%send(i)%n=j; self%linkage%recv(i)%n=j
-  allocate(self%linkage%send(i)%v(self%linkage%send(i)%n))
-  allocate(self%linkage%recv(i)%v(self%linkage%recv(i)%n))
 end do
 DEALLOCATE(lsort,isort)
 !$omp end parallel
@@ -1503,29 +1506,42 @@ end subroutine afem_vec_create
 !------------------------------------------------------------------------------
 !> Save a Lagrange scalar field to a HDF5 restart file
 !------------------------------------------------------------------------------
-subroutine afem_vec_save(self,source,filename,path,append)
+subroutine afem_vec_save(self,source,filename,path,append,handle)
 class(oft_afem_type), intent(inout) :: self
 class(oft_vector), target, intent(inout) :: source !< Source field
 character(*), intent(in) :: filename !< Name of destination file
 character(*), intent(in) :: path !< Field label in file
 logical, optional, intent(in) :: append !< Append to file instead of creating?
+!> Open file handle (optional). Must be opened with `local=.FALSE.`, all ranks must call,
+!! and `append` is ignored (the file is never created or truncated)
+type(hdf5_file), optional, intent(inout) :: handle
 real(r8), pointer, dimension(:) :: valtmp
 class(oft_vector), pointer :: outfield
 class(oft_native_vector), pointer :: outvec
 type(hdf5_rst) :: rst_info
 logical :: do_append
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 do_append=.FALSE.
 IF(PRESENT(append))do_append=append
-IF(oft_env%head_proc)THEN
-  IF(do_append)THEN
-    IF(.NOT.hdf5_field_exist(filename,fem_idx_path))CALL hdf5_write(fem_idx_ver,filename,fem_idx_path)
-  ELSE
-    CALL hdf5_create_file(filename)
-    CALL hdf5_write(fem_idx_ver,filename,fem_idx_path)
-  END IF
+IF(PRESENT(handle))THEN
+  IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
+    'File handle must be global (opened with local=.FALSE.)','afem_vec_save',__FILE__)
+  CALL vec_save_fh(handle)
+ELSE
+  CALL hdf5_open_file(fh,filename,create=(.NOT.do_append),local=.FALSE.)
+  CALL vec_save_fh(fh)
+  CALL hdf5_close_file(fh)
 END IF
-!---
+DEBUG_STACK_POP
+CONTAINS
+!------------------------------------------------------------------------------
+!> Write field to an open global file handle
+!------------------------------------------------------------------------------
+SUBROUTINE vec_save_fh(file)
+TYPE(hdf5_file), INTENT(inout) :: file !< Open global file handle
+IF(.NOT.hdf5_field_exist(filename,fem_idx_path,handle=file)) &
+  CALL hdf5_write(fem_idx_ver,filename,fem_idx_path,handle=file)
 NULLIFY(valtmp)
 IF(oft_debug_print(1))WRITE(*,'(6A)')oft_indent,'Writing "',TRIM(path), &
   '" to file "',TRIM(filename),'"'
@@ -1536,22 +1552,24 @@ IF(.NOT.native_vector_cast(outvec,outfield))CALL oft_abort('Failed to create "ou
 CALL source%get_local(valtmp,1)
 CALL outfield%restore_local(valtmp)
 CALL native_vector_slice_push(outvec,self%global%le,rst_info)
-CALL hdf5_write(rst_info,filename,path)
+CALL hdf5_write(rst_info,filename,path,handle=file)
 !---
 CALL outfield%delete
 DEALLOCATE(outfield,valtmp)
 CALL hdf5_rst_destroy(rst_info)
-DEBUG_STACK_POP
+END SUBROUTINE vec_save_fh
 end subroutine afem_vec_save
 !------------------------------------------------------------------------------
 !> Load a Lagrange scalar field from a HDF5 restart file
 !------------------------------------------------------------------------------
-subroutine afem_vec_load(self,source,filename,path,err_flag)
+subroutine afem_vec_load(self,source,filename,path,err_flag,handle)
 class(oft_afem_type), intent(inout) :: self
 class(oft_vector), target, intent(inout) :: source !< Destination vector
 character(*), intent(in) :: filename !< Name of source file
 character(*), intent(in) :: path !< Field path in file
 integer(i4), optional, intent(out) :: err_flag !< Error flag
+!> Open file handle (optional). Must be opened with `local=.FALSE.` and all ranks must call
+type(hdf5_file), optional, intent(inout) :: handle
 integer(i4) :: version
 integer(i8), pointer, dimension(:) :: lge
 real(r8), pointer, dimension(:) :: valtmp
@@ -1559,12 +1577,34 @@ class(oft_vector), pointer :: infield
 class(oft_native_vector), pointer :: invec
 type(hdf5_rst) :: rst_info
 logical :: success
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-CALL hdf5_read(version,filename,fem_idx_path,success=success)
+IF(PRESENT(handle))THEN
+  IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
+    'File handle must be global (opened with local=.FALSE.)','afem_vec_load',__FILE__)
+  CALL vec_load_fh(handle)
+ELSE
+  CALL hdf5_open_file(fh,filename,readonly=.TRUE.,local=.FALSE.,success=success)
+  IF(success)THEN
+    CALL vec_load_fh(fh)
+    CALL hdf5_close_file(fh)
+  ELSE IF(PRESENT(err_flag))THEN
+    err_flag=2
+  ELSE
+    CALL oft_abort("OFT_idx_Version not found, legacy files not supported","afem_vec_load",__FILE__)
+  END IF
+END IF
+DEBUG_STACK_POP
+CONTAINS
+!------------------------------------------------------------------------------
+!> Read field from an open global file handle
+!------------------------------------------------------------------------------
+SUBROUTINE vec_load_fh(file)
+TYPE(hdf5_file), INTENT(inout) :: file !< Open global file handle
+CALL hdf5_read(version,filename,fem_idx_path,success=success,handle=file)
 IF(.NOT.success)THEN
   IF(PRESENT(err_flag))THEN
     err_flag=2
-    DEBUG_STACK_POP
     RETURN
   ELSE
     CALL oft_abort("OFT_idx_Version not found, legacy files not supported","afem_vec_load",__FILE__)
@@ -1581,7 +1621,7 @@ IF(.NOT.native_vector_cast(invec,infield))CALL oft_abort('Failed to create "infi
 lge=>self%global%le
 CALL native_vector_slice_push(invec,lge,rst_info,alloc_only=.TRUE.)
 IF(PRESENT(err_flag))THEN
-  CALL hdf5_read(rst_info,filename,path,success=success)
+  CALL hdf5_read(rst_info,filename,path,success=success,handle=file)
   IF(success)THEN
     err_flag=0
   ELSE
@@ -1590,11 +1630,10 @@ IF(PRESENT(err_flag))THEN
     NULLIFY(lge)
     DEALLOCATE(infield)
     CALL hdf5_rst_destroy(rst_info)
-    DEBUG_STACK_POP
     RETURN
   END IF
 ELSE
-  CALL hdf5_read(rst_info,filename,path)
+  CALL hdf5_read(rst_info,filename,path,handle=file)
 END IF
 CALL native_vector_slice_pop(invec,lge,rst_info)
 CALL infield%get_local(valtmp)
@@ -1604,10 +1643,15 @@ CALL infield%delete
 NULLIFY(lge)
 DEALLOCATE(infield,valtmp)
 CALL hdf5_rst_destroy(rst_info)
-DEBUG_STACK_POP
+END SUBROUTINE vec_load_fh
 end subroutine afem_vec_load
 !------------------------------------------------------------------------------
 !> Create self-matrix for FE representation
+!!
+!! Native matrices created by this method share one non-zero pattern (see
+!! @ref oft_native_la::oft_native_pattern "oft_native_pattern"), which is cached on
+!! the representation, so the CRS structure, block maps and linkage for full local
+!! matrices are built once per representation.
 !------------------------------------------------------------------------------
 subroutine afem_mat_create(self,new)
 CLASS(oft_afem_type), INTENT(inout) :: self
@@ -1625,7 +1669,7 @@ graphs(1,1)%g%nnz=self%nee
 graphs(1,1)%g%kr=>self%kee
 graphs(1,1)%g%lc=>self%lee
 !---
-CALL create_matrix(new,graphs,tmp_vec,tmp_vec)
+CALL create_matrix(new,graphs,tmp_vec,tmp_vec,pattern=self%mat_pattern)
 CALL tmp_vec%delete
 DEALLOCATE(graphs(1,1)%g,tmp_vec)
 DEBUG_STACK_POP
@@ -2028,12 +2072,6 @@ CALL oft_abort("Distributed linkage requires MPI","bfem_global_linkage",__FILE__
   end do
   !---
   if(self%linkage%kle(0)/=1)call oft_abort('Bad element linkage count(skip)','bfem_global_linkage',__FILE__)
-  !---
-  allocate(self%linkage%send(0:self%linkage%nproc_con),self%linkage%recv(0:self%linkage%nproc_con))
-  do i=0,self%linkage%nproc_con
-    !---Allocate permanent stitching arrays
-    self%linkage%send(i)%n=0; self%linkage%recv(i)%n=0
-  end do
   IF(.NOT.mesh%fullmesh)THEN
 #ifdef HAVE_MPI
     CALL oft_mpi_waitall(self%linkage%nproc_con,self%linkage%send_reqs,ierr) ! Wait for all sends to complete
@@ -2245,7 +2283,6 @@ end do
 if(self%linkage%kle(0)/=1)call oft_abort('Bad element linkage count','bfem_global_linkage',__FILE__)
 !---
 allocate(self%linkage%lle(2,self%linkage%nle))
-allocate(self%linkage%send(0:self%linkage%nproc_con),self%linkage%recv(0:self%linkage%nproc_con))
 !---
 !$omp parallel private(j,m,lsort,isort)
 ALLOCATE(lsort(MAXVAL(ncon)),isort(MAXVAL(ncon)))
@@ -2267,10 +2304,6 @@ do i=0,self%linkage%nproc_con
     self%linkage%lle(:,m+self%linkage%kle(i)) = &
     (/linktmp(2,isort(m+1),i),linktmp(1,isort(m+1),i)/)
   END DO
-  !---Allocate permanent stitching arrays
-  self%linkage%send(i)%n=ncon(i); self%linkage%recv(i)%n=ncon(i)
-  allocate(self%linkage%send(i)%v(self%linkage%send(i)%n))
-  allocate(self%linkage%recv(i)%v(self%linkage%recv(i)%n))
 end do
 DEALLOCATE(lsort,isort)
 !$omp end parallel

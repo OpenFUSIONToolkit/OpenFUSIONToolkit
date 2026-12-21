@@ -14,13 +14,13 @@
 MODULE fem_composite
 USE oft_base
 USE oft_stitching, ONLY: oft_seam, seam_list, destory_seam
-USE oft_io, ONLY: hdf5_rst, hdf5_write, hdf5_read, hdf5_rst_destroy, hdf5_create_file, &
-  hdf5_field_exist
+USE oft_io, ONLY: hdf5_rst, hdf5_write, hdf5_read, hdf5_rst_destroy, &
+  hdf5_field_exist, hdf5_file, hdf5_open_file, hdf5_close_file
 !---
 USE oft_la_base, ONLY: oft_vector, oft_map, map_list, oft_graph_ptr, &
   oft_matrix, oft_matrix_ptr, oft_local_mat, oft_ml_vecspace
 USE oft_native_la, ONLY: oft_native_vector, native_vector_cast, &
-  native_vector_slice_push, native_vector_slice_pop
+  native_vector_slice_push, native_vector_slice_pop, oft_native_pattern, native_pattern_release
 USE oft_la_utils, ONLY: create_vector, combine_matrices, create_matrix, &
   create_identity_graph
 !---
@@ -39,6 +39,9 @@ TYPE, PUBLIC :: oft_fem_comp_type
   TYPE(oft_map), POINTER :: map(:) => NULL() !< Linear algebra mapping
   CLASS(oft_vector), POINTER :: cache_PETSc => NULL() !< PETSc vector cache
   CLASS(oft_vector), POINTER :: cache_native => NULL() !< Native vector cache
+  !> Non-zero pattern shared by all native matrices created with `mat_create` without
+  !! a mask or user graphs (one reference is held until the representation is deleted)
+  TYPE(oft_native_pattern), POINTER :: mat_pattern => NULL()
 CONTAINS
   !> Create vector for FE representation
   PROCEDURE :: vec_create => fem_vec_create
@@ -100,9 +103,9 @@ END TYPE oft_ml_fem_comp_type
 type, PUBLIC, extends(oft_ml_vecspace) :: oft_ml_fe_comp_vecspace
   class(oft_ml_fem_comp_type), pointer :: ML_FE_rep => NULL() !< ML FE representation
   !> Needs docs
-  PROCEDURE(ml_fe_base_pop), POINTER :: base_pop => NULL()
+  PROCEDURE(ml_fe_base_pop2), POINTER :: base_pop => NULL()
   !> Needs docs
-  PROCEDURE(ml_fe_base_push), POINTER :: base_push => NULL()
+  PROCEDURE(ml_fe_base_push2), POINTER :: base_push => NULL()
 contains
   !> Needs docs
   PROCEDURE :: vec_create => ml_fe_vecspace_create
@@ -115,21 +118,21 @@ ABSTRACT INTERFACE
 !------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------
-  SUBROUTINE ml_fe_base_push(self,afine,acors)
+  SUBROUTINE ml_fe_base_push2(self,afine,acors)
     IMPORT oft_ml_fe_comp_vecspace, oft_vector
     CLASS(oft_ml_fe_comp_vecspace), INTENT(inout) :: self
     CLASS(oft_vector), INTENT(inout) :: afine
     CLASS(oft_vector), INTENT(inout) :: acors
-  END SUBROUTINE ml_fe_base_push
+  END SUBROUTINE ml_fe_base_push2
 !------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------
-  SUBROUTINE ml_fe_base_pop(self,acors,afine)
+  SUBROUTINE ml_fe_base_pop2(self,acors,afine)
     IMPORT oft_ml_fe_comp_vecspace, oft_vector
     CLASS(oft_ml_fe_comp_vecspace), INTENT(inout) :: self
     CLASS(oft_vector), INTENT(inout) :: acors
     CLASS(oft_vector), INTENT(inout) :: afine
-  END SUBROUTINE ml_fe_base_pop
+  END SUBROUTINE ml_fe_base_pop2
 END INTERFACE
 CONTAINS
 !------------------------------------------------------------------------------
@@ -194,29 +197,43 @@ end subroutine fem_vec_create
 !------------------------------------------------------------------------------
 !> Save a Lagrange scalar field to a HDF5 restart file
 !------------------------------------------------------------------------------
-subroutine fem_vec_save(self,source,filename,path,append)
+subroutine fem_vec_save(self,source,filename,path,append,handle)
 class(oft_fem_comp_type), intent(inout) :: self
 class(oft_vector), target, intent(inout) :: source !< Source field
 character(LEN=*), intent(in) :: filename !< Name of destination file
 character(LEN=*), intent(in) :: path !< Field label in file
 logical, optional, intent(in) :: append !< Append to file instead of creating?
+!> Open file handle (optional). Must be opened with `local=.FALSE.`, all ranks must call,
+!! and `append` is ignored (the file is never created or truncated)
+type(hdf5_file), optional, intent(inout) :: handle
 INTEGER(i4) :: i
 real(r8), pointer, dimension(:) :: valtmp
 class(oft_vector), pointer :: outfield
 class(oft_native_vector), pointer :: outvec
 type(hdf5_rst) :: rst_info
 logical :: do_append
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
 do_append=.FALSE.
 IF(PRESENT(append))do_append=append
-IF(oft_env%head_proc)THEN
-  IF(do_append)THEN
-    IF(.NOT.hdf5_field_exist(filename,fem_idx_path))CALL hdf5_write(fem_idx_ver,filename,fem_idx_path)
-  ELSE
-    CALL hdf5_create_file(filename)
-    CALL hdf5_write(fem_idx_ver,filename,fem_idx_path)
-  END IF
+IF(PRESENT(handle))THEN
+  IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
+    'File handle must be global (opened with local=.FALSE.)','fem_vec_save',__FILE__)
+  CALL vec_save_fh(handle)
+ELSE
+  CALL hdf5_open_file(fh,filename,create=(.NOT.do_append),local=.FALSE.)
+  CALL vec_save_fh(fh)
+  CALL hdf5_close_file(fh)
 END IF
+DEBUG_STACK_POP
+CONTAINS
+!------------------------------------------------------------------------------
+!> Write field to an open global file handle
+!------------------------------------------------------------------------------
+SUBROUTINE vec_save_fh(file)
+TYPE(hdf5_file), INTENT(inout) :: file !< Open global file handle
+IF(.NOT.hdf5_field_exist(filename,fem_idx_path,handle=file)) &
+  CALL hdf5_write(fem_idx_ver,filename,fem_idx_path,handle=file)
 NULLIFY(valtmp)
 !---
 IF(oft_debug_print(1))WRITE(*,'(6A)')oft_indent,'Writing "',TRIM(path), &
@@ -232,23 +249,25 @@ DO i=1,self%nfields
   CALL source%get_local(valtmp,i)
   CALL outfield%restore_local(valtmp)
   CALL native_vector_slice_push(outvec,self%fields(i)%fe%global%le,rst_info)
-  CALL hdf5_write(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)))
+  CALL hdf5_write(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),handle=file)
   CALL hdf5_rst_destroy(rst_info)
   !---
   CALL outfield%delete
   DEALLOCATE(outfield,valtmp)
 END DO
-DEBUG_STACK_POP
+END SUBROUTINE vec_save_fh
 end subroutine fem_vec_save
 !------------------------------------------------------------------------------
 !> Load a Lagrange scalar field from a HDF5 restart file
 !------------------------------------------------------------------------------
-subroutine fem_vec_load(self,source,filename,path,err_flag)
+subroutine fem_vec_load(self,source,filename,path,err_flag,handle)
 class(oft_fem_comp_type), intent(inout) :: self
 class(oft_vector), target, intent(inout) :: source !< Destination field
 character(LEN=*), intent(in) :: filename !< Name of source file
 character(LEN=*), intent(in) :: path !< ield path in file
 integer(i4), optional, intent(out) :: err_flag !< Error flag
+!> Open file handle (optional). Must be opened with `local=.FALSE.` and all ranks must call
+type(hdf5_file), optional, intent(inout) :: handle
 INTEGER(i4) :: i,version
 integer(i8), pointer, dimension(:) :: lge
 real(r8), pointer, dimension(:) :: valtmp
@@ -256,12 +275,34 @@ class(oft_vector), pointer :: infield
 class(oft_native_vector), pointer :: invec
 type(hdf5_rst) :: rst_info
 logical :: success
+TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
-CALL hdf5_read(version,filename,fem_idx_path,success)
+IF(PRESENT(handle))THEN
+  IF(handle%local.AND.(oft_env%nprocs>1))CALL oft_abort( &
+    'File handle must be global (opened with local=.FALSE.)','fem_vec_load',__FILE__)
+  CALL vec_load_fh(handle)
+ELSE
+  CALL hdf5_open_file(fh,filename,readonly=.TRUE.,local=.FALSE.,success=success)
+  IF(success)THEN
+    CALL vec_load_fh(fh)
+    CALL hdf5_close_file(fh)
+  ELSE IF(PRESENT(err_flag))THEN
+    err_flag=2
+  ELSE
+    CALL oft_abort("OFT_idx_Version not found, legacy files not supported","fem_vec_load",__FILE__)
+  END IF
+END IF
+DEBUG_STACK_POP
+CONTAINS
+!------------------------------------------------------------------------------
+!> Read field from an open global file handle
+!------------------------------------------------------------------------------
+SUBROUTINE vec_load_fh(file)
+TYPE(hdf5_file), INTENT(inout) :: file !< Open global file handle
+CALL hdf5_read(version,filename,fem_idx_path,success,handle=file)
 IF(.NOT.success)THEN
   IF(PRESENT(err_flag))THEN
     err_flag=2
-    DEBUG_STACK_POP
     RETURN
   ELSE
     CALL oft_abort("OFT_idx_Version not found, legacy files not supported","fem_vec_load",__FILE__)
@@ -281,7 +322,7 @@ DO i=1,self%nfields
   !---
   CALL native_vector_slice_push(invec,lge,rst_info,alloc_only=.TRUE.)
   IF(PRESENT(err_flag))THEN
-    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),success=success)
+    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),success=success,handle=file)
     IF(.NOT.success)THEN
       err_flag=-i
       CALL infield%delete
@@ -291,7 +332,7 @@ DO i=1,self%nfields
       EXIT
     END IF
   ELSE
-    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)))
+    CALL hdf5_read(rst_info,filename,TRIM(path)//'_'//TRIM(self%field_tags(i)),handle=file)
   END IF
   CALL native_vector_slice_pop(invec,lge,rst_info)
   CALL infield%get_local(valtmp)
@@ -302,7 +343,7 @@ DO i=1,self%nfields
   DEALLOCATE(infield,valtmp)
 END DO
 NULLIFY(lge)
-DEBUG_STACK_POP
+END SUBROUTINE vec_load_fh
 end subroutine fem_vec_load
 
 !------------------------------------------------------------------------------
@@ -391,6 +432,9 @@ end subroutine fem_graph_create
 
 !------------------------------------------------------------------------------
 !> Generate composite FE matrix from user-provided (or default) graph structure
+!!
+!! Native matrices created with the default graph structure (no `mask` or
+!! `graphs_in`) share one non-zero pattern, which is cached on the representation.
 !------------------------------------------------------------------------------
 subroutine fem_mat_create(self,new,mask, graphs_in)
 CLASS(oft_fem_comp_type), INTENT(inout) :: self
@@ -411,7 +455,11 @@ ELSE
 END IF
 !---
 CALL self%vec_create(tmp_vec)
-CALL create_matrix(new,graphs,tmp_vec,tmp_vec)
+IF(PRESENT(mask).OR.PRESENT(graphs_in))THEN
+  CALL create_matrix(new,graphs,tmp_vec,tmp_vec)
+ELSE
+  CALL create_matrix(new,graphs,tmp_vec,tmp_vec,pattern=self%mat_pattern)
+END IF
 CALL tmp_vec%delete
 IF (.NOT. PRESENT(graphs_in)) THEN
   DO i=1,nknown_graphs
@@ -580,6 +628,7 @@ IF(ASSOCIATED(self%cache_native))THEN
   CALL self%cache_native%delete()
   DEALLOCATE(self%cache_native)
 END IF
+CALL native_pattern_release(self%mat_pattern)
 end subroutine fem_comp_delete
 !------------------------------------------------------------------------------
 !> Needs docs

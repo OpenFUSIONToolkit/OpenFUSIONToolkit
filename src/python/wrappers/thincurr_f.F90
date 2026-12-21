@@ -18,7 +18,7 @@ USE iso_c_binding, ONLY: c_int, c_double, c_char, c_loc, c_null_char, c_ptr, &
 USE oft_base
 USE spline_mod
 USE oft_io, ONLY: hdf5_field_get_sizes, hdf5_read, hdf5_field_exist, &
-  xdmf_plot_file
+  xdmf_plot_file, hdf5_file, hdf5_open_file, hdf5_close_file
 !--Grid
 USE oft_trimesh_type, ONLY: oft_trimesh
 USE oft_mesh_native, ONLY: r_mem, lc_mem, reg_mem, native_read_nodesets, native_read_sidesets
@@ -27,9 +27,9 @@ USE oft_la_base, ONLY: oft_vector
 USE oft_native_la, ONLY: oft_native_vector, oft_native_dense_matrix
 !---
 USE fem_utils, ONLY: fem_interp
-USE thin_wall, ONLY: tw_type, tw_save_pfield, tw_compute_LmatDirect, tw_compute_Rmat, &
+USE thin_wall, ONLY: tw_type, tw_save_pfield, tw_compute_LmatDirect, tw_compute_Rmat, tw_junction_reduce_cols, &
   tw_compute_Ael2dr, tw_sensors, tw_compute_mutuals, tw_load_sensors, tw_compute_Lmat_MF, &
-  tw_recon_curr, tw_compute_Bops, tw_copy_coil
+  tw_recon_curr, tw_compute_Bops, tw_copy_coil, tw_junction_vcoil_rows, tw_nelems_exp
 USE thin_wall_hodlr, ONLY: oft_tw_hodlr_op
 USE thin_wall_solvers, ONLY: lr_eigenmodes_arpack, lr_eigenmodes_direct, frequency_response, &
   tw_reduce_model, run_td_sim, plot_td_sim
@@ -91,6 +91,7 @@ TYPE(oft_1d_int), POINTER, DIMENSION(:) :: mesh_nsets => NULL()
 TYPE(oft_1d_int), POINTER, DIMENSION(:) :: mesh_ssets => NULL()
 TYPE(oft_1d_int), POINTER, DIMENSION(:) :: hole_nsets => NULL()
 TYPE(xml_node), POINTER :: thincurr_node
+TYPE(hdf5_file) :: fh
 CALL copy_string('',error_str)
 CALL copy_string_rev(mesh_file,filename)
 NULLIFY(mesh_nsets,hole_nsets,mesh_ssets)
@@ -128,17 +129,25 @@ ELSE
   ALLOCATE(tw_obj)
   ALLOCATE(oft_trimesh::tw_obj%mesh)
   CALL tw_obj%mesh%setup(-1,.FALSE.)
-  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/R",ndims,dim_sizes)
+  ! Open file once on all ranks (collective, rank 0 reads and broadcasts)
+  CALL hdf5_open_file(fh,TRIM(filename),readonly=.TRUE.,local=.FALSE.,success=success)
+  IF(.NOT.success)THEN
+    CALL copy_string('Unable to open mesh file',error_str)
+    RETURN
+  END IF
+  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/R",ndims,dim_sizes,handle=fh)
   IF(ndims<0)THEN
     CALL copy_string('Point list ("mesh/R") not present in mesh file',error_str)
+    CALL hdf5_close_file(fh)
     RETURN
   END IF
   tw_obj%mesh%np=dim_sizes(2)
   is_2d=(dim_sizes(1)==2)
   DEALLOCATE(dim_sizes)
-  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/LC",ndims,dim_sizes)
+  CALL hdf5_field_get_sizes(TRIM(filename),"mesh/LC",ndims,dim_sizes,handle=fh)
   IF(ndims<0)THEN
     CALL copy_string('Cell list ("mesh/LC") not present in mesh file',error_str)
+    CALL hdf5_close_file(fh)
     RETURN
   END IF
   tw_obj%mesh%nc=dim_sizes(2)
@@ -147,31 +156,35 @@ ELSE
   IF(is_2d)THEN
     tw_obj%mesh%r=0.d0
     ALLOCATE(r_tmp(2,tw_obj%mesh%np))
-    CALL hdf5_read(r_tmp,TRIM(filename),"mesh/R",success)
+    CALL hdf5_read(r_tmp,TRIM(filename),"mesh/R",success,handle=fh)
     IF(.NOT.success)THEN
       CALL copy_string('Error reading point list from mesh file',error_str)
+      CALL hdf5_close_file(fh)
       RETURN
     END IF
     tw_obj%mesh%r(1:2,:)=r_tmp
     DEALLOCATE(r_tmp)
   ELSE
-    CALL hdf5_read(tw_obj%mesh%r,TRIM(filename),"mesh/R",success)
+    CALL hdf5_read(tw_obj%mesh%r,TRIM(filename),"mesh/R",success,handle=fh)
     IF(.NOT.success)THEN
       CALL copy_string('Error reading point list from mesh file',error_str)
+      CALL hdf5_close_file(fh)
       RETURN
     END IF
   END IF
   ALLOCATE(tw_obj%mesh%lc(3,tw_obj%mesh%nc))
-  CALL hdf5_read(tw_obj%mesh%lc,TRIM(filename),"mesh/LC",success)
+  CALL hdf5_read(tw_obj%mesh%lc,TRIM(filename),"mesh/LC",success,handle=fh)
   IF(.NOT.success)THEN
     CALL copy_string('Error reading cell list from mesh file',error_str)
+    CALL hdf5_close_file(fh)
     RETURN
   END IF
   ALLOCATE(tw_obj%mesh%reg(tw_obj%mesh%nc))
-  IF(hdf5_field_exist(TRIM(filename),'mesh/REG'))THEN
-    CALL hdf5_read(tw_obj%mesh%reg,TRIM(filename),"mesh/REG",success)
+  IF(hdf5_field_exist(TRIM(filename),'mesh/REG',handle=fh))THEN
+    CALL hdf5_read(tw_obj%mesh%reg,TRIM(filename),"mesh/REG",success,handle=fh)
     IF(.NOT.success)THEN
       CALL copy_string('Error reading region ID from mesh file',error_str)
+      CALL hdf5_close_file(fh)
       RETURN
     END IF
   ELSE
@@ -181,12 +194,13 @@ ELSE
   tw_obj%mesh%nreg=oft_mpi_max(i)
   !---
   NULLIFY(hole_nsets)
-  CALL native_read_nodesets(mesh_nsets,native_filename=TRIM(filename))
+  CALL native_read_nodesets(mesh_nsets,native_filename=TRIM(filename),handle=fh)
   jumper_start=jumper_start_in
   IF(jumper_start/=0)THEN
     ndims=SIZE(mesh_nsets)
     IF(ABS(jumper_start)>ndims)THEN
       CALL copy_string('"jumper_start" exceeds number of nodesets in file',error_str)
+      CALL hdf5_close_file(fh)
       RETURN
     END IF
     IF(jumper_start<0)jumper_start=ndims+1+jumper_start
@@ -201,7 +215,8 @@ ELSE
     hole_nsets=>mesh_nsets
   END IF
   !---
-  CALL native_read_sidesets(mesh_ssets,native_filename=TRIM(filename))
+  CALL native_read_sidesets(mesh_ssets,native_filename=TRIM(filename),handle=fh)
+  CALL hdf5_close_file(fh)
   IF(ASSOCIATED(mesh_ssets))THEN
     IF(mesh_ssets(1)%n>0)THEN
       tw_obj%nclosures=mesh_ssets(1)%n
@@ -222,6 +237,12 @@ IF(c_associated(xml_ptr))THEN
     CALL copy_string('Error getting ThinCurr XML node',error_str)
     RETURN
   END IF
+END IF
+CALL c_f_pointer(pmap_loc, pmap_tmp, [1])
+IF(pmap_tmp(1)>=0)THEN
+  CALL c_f_pointer(pmap_loc, pmap_tmp, [tw_obj%mesh%np])
+  ALLOCATE(tw_obj%pmap(tw_obj%mesh%np))
+  tw_obj%pmap=pmap_tmp
 END IF
 IF(np>0)THEN
    CALL tw_obj%setup(hole_nsets, error_string)
@@ -390,8 +411,7 @@ TYPE(c_ptr), VALUE, INTENT(in) :: pot !< Pointer to current potential values
 TYPE(c_ptr), VALUE, INTENT(in) :: coils !< Pointer to Icoil values
 TYPE(c_ptr), VALUE, INTENT(in) :: field !< Pointer to output magnetic field values
 TYPE(c_ptr), VALUE, INTENT(in) :: hodlr_ptr !< Pointer to HODLR operator or null
-INTEGER(4) :: k,j,jj
-REAL(8) :: tmp
+INTEGER(4) :: jj
 REAL(8), POINTER, DIMENSION(:) :: pot_tmp,coils_tmp,vtmp
 REAL(8), POINTER, DIMENSION(:,:) :: field_tmp
 TYPE(tw_type), POINTER :: tw_obj
@@ -426,27 +446,15 @@ IF(c_associated(hodlr_ptr))THEN
   CALL Bz%delete()
   DEALLOCATE(u,Bx,By,Bz)
 ELSE
-  !$omp parallel do private(j,jj,tmp)
-  DO k=1,tw_obj%mesh%np
-    DO jj=1,3
-      tmp=0.d0
-      !$omp simd reduction(+:tmp)
-      DO j=1,tw_obj%nelems
-        tmp=tmp+pot_tmp(j)*tw_obj%Bel(j,k,jj)
-      END DO
-      field_tmp(jj,k)=tmp
-    END DO
+  DO jj=1,3
+    CALL dgemv('N',tw_obj%mesh%np,tw_obj%nelems,1.d0,tw_obj%Bel(:,:,jj),tw_obj%mesh%np, &
+      pot_tmp,1,0.d0,field_tmp(jj,1),3)
   END DO
 END IF
 IF(tw_obj%n_icoils>0)THEN
-  !$omp parallel do private(k,tmp) collapse(2)
-  DO j=1,tw_obj%n_icoils
-    DO jj=1,3
-      !$omp simd
-      DO k=1,tw_obj%mesh%np
-        field_tmp(jj,k)=field_tmp(jj,k)+coils_tmp(j)*tw_obj%Bdr(k,j,jj)
-      END DO
-    END DO
+  DO jj=1,3
+    CALL dgemv('N',tw_obj%mesh%np,tw_obj%n_icoils,1.d0,tw_obj%Bdr(:,:,jj),tw_obj%mesh%np, &
+      coils_tmp,1,1.d0,field_tmp(jj,1),3)
   END DO
 END IF
 DEBUG_STACK_POP
@@ -720,6 +728,10 @@ IF(ASSOCIATED(tw_obj%icoils))DEALLOCATE(tw_obj%icoils)
 tw_obj%n_vcoils=COUNT(flag_tmp==1)
 tw_obj%n_icoils=tw_obj%n_coils-tw_obj%n_vcoils
 tw_obj%nelems=tw_obj%np_active+tw_obj%nholes+tw_obj%n_vcoils
+IF(ASSOCIATED(tw_obj%junc))THEN
+  tw_obj%junc%nelems_exp=tw_obj%nelems
+  CALL tw_junction_vcoil_rows(tw_obj)
+END IF
 IF(tw_obj%n_vcoils>0)ALLOCATE(tw_obj%vcoils(tw_obj%n_vcoils))
 IF(tw_obj%n_icoils>0)ALLOCATE(tw_obj%icoils(tw_obj%n_icoils))
 tw_obj%n_icoils=0
@@ -854,7 +866,11 @@ TYPE(tw_type), POINTER :: tw_obj
 CALL copy_string('',error_str)
 CALL c_f_pointer(tw_ptr, tw_obj)
 CALL c_f_pointer(eta_ptr, res_tmp, [tw_obj%mesh%nreg])
-res_tmp=tw_obj%Eta_vol*mu0
+IF(ASSOCIATED(tw_obj%Eta_vol))THEN
+  res_tmp=tw_obj%Eta_vol*mu0
+ELSE
+  res_tmp=-1.d0 ! Not set (e.g. only surface resistivity in the mesh file)
+END IF
 END SUBROUTINE thincurr_get_eta_vol
 !---------------------------------------------------------------------------------
 !> Set resistivity and thickness values with automatic derivation of missing parameter.
@@ -1056,11 +1072,13 @@ TYPE(c_ptr), VALUE, INTENT(in) :: Rmat !< Pointer to regularization matrix
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error message
 INTEGER(4) :: i,j,k,jj,pt,ih,ihp,ihc
 REAL(8) :: rcurr(3),ftmp(3),gop(3,3),area,norm(3)
-REAL(8), POINTER, DIMENSION(:,:) :: Rmat_tmp
+REAL(8), POINTER, DIMENSION(:,:) :: Rmat_out
+REAL(8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: Rmat_tmp
 TYPE(tw_type), POINTER :: tw_obj
 CALL copy_string('',error_str)
 CALL c_f_pointer(tw_ptr, tw_obj)
-CALL c_f_pointer(Rmat, Rmat_tmp, [3*tw_obj%mesh%nc,tw_obj%nelems])
+CALL c_f_pointer(Rmat, Rmat_out, [3*tw_obj%mesh%nc,tw_obj%nelems])
+ALLOCATE(Rmat_tmp(3*tw_obj%mesh%nc,tw_nelems_exp(tw_obj)))
 !
 Rmat_tmp=0.d0
 !---Avg to cells
@@ -1096,6 +1114,9 @@ DO ihc=tw_obj%hmesh(ih)%kpc(ihp),tw_obj%hmesh(ih)%kpc(ihp+1)-1
 END DO
 END DO
 END DO
+IF(ASSOCIATED(tw_obj%junc))CALL tw_junction_reduce_cols(tw_obj,Rmat_tmp)
+Rmat_out=Rmat_tmp
+DEALLOCATE(Rmat_tmp)
 END SUBROUTINE thincurr_curr_regmat
 !---------------------------------------------------------------------------------
 !> Compute eigenmodes (L/R times and current structures) of a ThinCurr model

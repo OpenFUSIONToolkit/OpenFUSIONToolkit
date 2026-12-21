@@ -49,7 +49,7 @@ oft_triangulate = ctypes_subroutine(oft_triangle_lib.triangulate,
     [c_char_p, ctypes.POINTER(triangle_struct), ctypes.POINTER(triangle_struct), ctypes.POINTER(triangle_struct)], c_int)
 ## @endcond
 
-def run_triangle(alpha):
+def run_triangle(alpha,switches='pqaAzQ'):
     # # Old version using Python "triangle" package
     # try:
     #     import triangle as tr
@@ -71,14 +71,20 @@ def run_triangle(alpha):
     in_struct.numberofregions = regions.shape[0]
     out_struct = triangle_struct()
     vor_struct = triangle_struct()
-    setting_string = c_char_p(b'pqaAzQ')
+    setting_string = c_char_p(switches.encode())
     errval = oft_triangulate(setting_string, ctypes.byref(in_struct), ctypes.byref(out_struct), ctypes.byref(vor_struct))
     if errval != 0:
         raise ValueError("Meshing failed!")
     vertices = numpy.ctypeslib.as_array(out_struct.pointlist,shape=(out_struct.numberofpoints,2))
     triangles = numpy.ctypeslib.as_array(out_struct.trianglelist,shape=(out_struct.numberoftriangles,3))
-    triangle_attributes = numpy.ctypeslib.as_array(out_struct.triangleattributelist,shape=(out_struct.numberoftriangles,))
-    return {'vertices': vertices, 'triangles': triangles, 'triangle_attributes': triangle_attributes}
+    result = {'vertices': vertices, 'triangles': triangles}
+    if out_struct.numberoftriangleattributes > 0:
+        result['triangle_attributes'] = numpy.ctypeslib.as_array(out_struct.triangleattributelist,shape=(out_struct.numberoftriangles,))
+    if 'n' in switches:
+        result['neighbors'] = numpy.ctypeslib.as_array(out_struct.neighborlist,shape=(out_struct.numberoftriangles,3))
+    if 'p' in switches:
+        result['segments'] = numpy.ctypeslib.as_array(out_struct.segmentlist,shape=(out_struct.numberofsegments,2))
+    return result
 
 
 def run_cubit(cubit_path):
@@ -215,7 +221,7 @@ cubit.cmd('export Genesis "tMaker_cubit.g" overwrite block all')
 
 class gs_Domain:
     '''! Grad-Sharvanov domain definitions for TokaMaker with Triangle library meshing'''
-    def __init__(self,rextent=None,zextents=[None,None],rpad=1.2,zpad=[1.2,1.2],json_filename=None):
+    def __init__(self,rextent=None,zextents=(None,None),rpad=1.2,zpad=(1.2,1.2),json_filename=None):
         '''! Create a new Grad-Shafranov domain
 
         @param region_list List of @ref oftpy.Region objects that define mesh
@@ -239,10 +245,11 @@ class gs_Domain:
             self.region_info = input_dict['region_info']
             self.regions = []
             for region in input_dict['regions']:
-                region.append(Region(load_dict=region))
+                self.regions.append(Region(None,load_dict=region))
+            self._extra_reg_defs = input_dict.get('extra_reg_defs', [])
         else:
             self.rextent = rextent
-            self.zextents = zextents
+            self.zextents = list(zextents)
             self.rpad = None
             if self.rextent is None:
                 self.rpad = rpad
@@ -533,6 +540,44 @@ class gs_Domain:
                 vac_id += 1
         return cond_list
 
+    def _get_boundary_contour(self,merge_thresh):
+        '''! Get the contour of the automatically generated boundary region
+
+        The contour is the rectangle [0,rextent] x [zextents[0],zextents[1]], with an extra point wherever
+        another region has a point on one of its edges (eg. where the plasma meets the axis, R = 0). This way
+        any region edge that lies along the rectangle shares its end points with it and is merged when meshing.
+
+        @param merge_thresh Distance threshold for treating points as on an edge and as distinct from each other
+        @result Contour points, counter-clockwise from (0,zextents[0]) [n,2]
+        '''
+        corners = numpy.asarray([
+            [0.0,          self.zextents[0]],
+            [self.rextent, self.zextents[0]],
+            [self.rextent, self.zextents[1]],
+            [0.0,          self.zextents[1]]
+        ])
+        contour = []
+        for i in range(4):
+            start = corners[i,:]
+            end = corners[(i+1) % 4,:]
+            length = numpy.linalg.norm(end-start)
+            that = (end-start)/length
+            edge_pts = []
+            for region in self.regions:
+                for pt in region._points:
+                    dist_along = numpy.dot(pt-start,that)
+                    dist_normal = abs(that[0]*(pt[1]-start[1]) - that[1]*(pt[0]-start[0]))
+                    if (dist_normal < merge_thresh) and (dist_along > merge_thresh) and (dist_along < length-merge_thresh):
+                        edge_pts.append([dist_along, pt[0], pt[1]])
+            edge_pts.sort()
+            contour.append([start[0], start[1]])
+            last_kept = None
+            for edge_pt in edge_pts:
+                if (last_kept is None) or (edge_pt[0]-last_kept > merge_thresh):
+                    contour.append(edge_pt[1:])
+                    last_kept = edge_pt[0]
+        return numpy.asarray(contour)
+
     def build_mesh(self,debug=False,merge_thresh=1.E-4,require_boundary=True,setup_only=False,cubit_path=None,cubit_gradation=1.05):
         '''! Build mesh for specified domains
 
@@ -560,19 +605,22 @@ class gs_Domain:
                             raise ValueError('User specified "zextents[0]" does not enclose all regions')
                     if self.zextents[1] is None:
                         self.zextents[1] = self.zpad[1]*self.zmax
+                    else:
                         if self.zmax > self.zextents[1]:
                             raise ValueError('User specified "zextents[1]" does not enclose all regions')
                     # Create boundary region
                     vac_dx = self.region_info[self.boundary_reg]['dx']
                     if vac_dx is None:
                         raise ValueError('Resolution for region "vacuum" not defined')
-                    vac_contour = numpy.asarray([
-                        [0.0,           self.zextents[0]],
-                        [self.rextent, self.zextents[0]],
-                        [self.rextent, self.zextents[1]],
-                        [0.0,           self.zextents[1]]
-                    ])
-                    self.regions.append(Region(vac_contour,vac_dx,vac_dx,id=self.region_info[self.boundary_reg]['id']))
+                    vac_contour = self._get_boundary_contour(merge_thresh)
+                    nvac = vac_contour.shape[0]
+                    self.regions.append(Region(None,load_dict={
+                        'points': vac_contour,
+                        'segments': [[i, (i+1) % nvac] for i in range(nvac)],
+                        'id': self.region_info[self.boundary_reg]['id'],
+                        'dx_curve': vac_dx,
+                        'dx_vol': vac_dx
+                    }))
                     self.region_info[self.boundary_reg]['count'] += 1
         # Check for undefined regions
         for key in self.region_info:
@@ -635,11 +683,13 @@ class gs_Domain:
             'boundary_reg': self.boundary_reg,
             'reg_type_counts': self.reg_type_counts,
             'regions': [],
-            'region_info': self.region_info
-
+            'region_info': self.region_info,
+            'extra_reg_defs': [[float(val) for val in point_def[:2]] + [int(point_def[2]), float(point_def[3])] for point_def in self._extra_reg_defs]
         }
         for region in self.regions:
-            output_dict['regions'].append(region.get_dict())
+            region_dict = region.get_json()
+            region_dict['points'] = numpy.asarray(region_dict['points']).tolist()
+            output_dict['regions'].append(region_dict)
         with open(filename, 'w+') as fid:
             fid.write(json.dumps(output_dict))
 
@@ -834,9 +884,57 @@ def load_gs_mesh(filename,use_hdf5=True):
         return pts, tris, regions, coil_dict, cond_dict
 
 
+def _point_in_edges(edge_pts,pt):
+    '''! Check if a point is inside the closed curve(s) formed by a set of edges (even-odd rule)
+
+    The edges may be in any order and direction.
+
+    @param edge_pts Edge end points [n,2,2]
+    @param pt Point to check [2]
+    @result Is `pt` inside?
+    '''
+    pts = edge_pts[:,0,:]
+    pts_next = edge_pts[:,1,:]
+    crosses = (pts[:,1] > pt[1]) != (pts_next[:,1] > pt[1])
+    with numpy.errstate(divide='ignore', invalid='ignore'):
+        r_cross = pts[:,0] + (pt[1]-pts[:,1])*(pts_next[:,0]-pts[:,0])/(pts_next[:,1]-pts[:,1])
+    return (numpy.count_nonzero(crosses & (pt[0] < r_cross)) % 2) == 1
+
+
+def _find_triangle(tri_pts,pt):
+    '''! Find a triangle containing a point
+
+    @param tri_pts Triangle vertices [nc,3,2]
+    @param pt Point to locate [2]
+    @result Index of a triangle containing `pt` (-1 if none does)
+    '''
+    v0 = tri_pts[:,1,:] - tri_pts[:,0,:]
+    v1 = tri_pts[:,2,:] - tri_pts[:,0,:]
+    v2 = numpy.asarray(pt) - tri_pts[:,0,:]
+    det = v0[:,0]*v1[:,1] - v0[:,1]*v1[:,0]
+    with numpy.errstate(divide='ignore', invalid='ignore'):
+        b1 = (v2[:,0]*v1[:,1] - v2[:,1]*v1[:,0])/det
+        b2 = (v0[:,0]*v2[:,1] - v0[:,1]*v2[:,0])/det
+    tol = -1.E-12
+    inside = numpy.nonzero((b1 >= tol) & (b2 >= tol) & (b1+b2 <= 1.0-tol))[0]
+    if len(inside) == 0:
+        return -1
+    return inside[0]
+
+
+def _edge_key(ipt,jpt):
+    '''! Get orientation-independent key for the boundary edge between two points
+
+    @param ipt Index of first point
+    @param jpt Index of second point
+    @result Key tuple (min index, max index)
+    '''
+    return (min(ipt,jpt), max(ipt,jpt))
+
+
 class Mesh:
     '''! Mesh builder class for triangle library'''
-    def __init__(self,region_list,merge_thresh=1.E-4,debug=False,extra_reg_defs=[]):
+    def __init__(self,region_list,merge_thresh=1.E-4,debug=False,extra_reg_defs=None):
         '''! Initialize Mesh builder object
 
         @param region_list List of @ref oftpy.Region objects that define mesh
@@ -844,143 +942,94 @@ class Mesh:
         '''
         self._merge_thresh = merge_thresh
         self._unique_points = []
-        self._reg_seg_map = []
-        self._segments = []
         print('Assembling regions:')
-        # Build list of unique points
+        # Map region points to unique points, merging points closer than merge_thresh
+        reg_chains = []
+        for ireg, region in enumerate(region_list):
+            reg_pt_map = [-1 for _ in range(region._points.shape[0])]
+            chains = []
+            for tmp_pts in region._segments:
+                for reg_id in tmp_pts:
+                    if reg_pt_map[reg_id] >= 0:
+                        continue
+                    reg_pt = region._points[reg_id,:]
+                    for jpt, unique_pt in enumerate(self._unique_points):
+                        if numpy.linalg.norm(reg_pt-unique_pt) < merge_thresh:
+                            if debug:
+                                print('  Merging points:',ireg,reg_id,jpt,reg_pt,unique_pt)
+                            reg_pt_map[reg_id] = jpt
+                            break
+                    else:
+                        reg_pt_map[reg_id] = len(self._unique_points)
+                        self._unique_points.append(reg_pt)
+                # Drop repeated points left by merging
+                chain = [reg_pt_map[tmp_pts[0]],]
+                for reg_id in tmp_pts[1:]:
+                    if reg_pt_map[reg_id] != chain[-1]:
+                        chain.append(reg_pt_map[reg_id])
+                if len(chain) > 1:
+                    chains.append(chain)
+            reg_chains.append(chains)
+        # Record which region curve segments use each boundary edge
+        edge_owners = {}
+        for ireg, chains in enumerate(reg_chains):
+            for ichain, chain in enumerate(chains):
+                for i in range(len(chain)-1):
+                    owners = edge_owners.setdefault(_edge_key(chain[i],chain[i+1]), [])
+                    if (ireg,ichain) not in owners:
+                        owners.append((ireg,ichain))
+        # Split curves wherever the set of curves sharing an edge changes, so that each shared
+        # stretch of boundary becomes a single segment used by every region it bounds
+        vertex_edges = {}
+        for key in edge_owners:
+            vertex_edges.setdefault(key[0],[]).append(key)
+            vertex_edges.setdefault(key[1],[]).append(key)
+        break_pts = set()
+        for chains in reg_chains:
+            for chain in chains:
+                break_pts.add(chain[0])
+                break_pts.add(chain[-1])
+        for ipt, edges in vertex_edges.items():
+            if len(edges) != 2:
+                break_pts.add(ipt)
+            elif set(edge_owners[edges[0]]) != set(edge_owners[edges[1]]):
+                break_pts.add(ipt)
+        # Build unique segments and the (segment, reversed) boundary loop of each region
+        self._segments = []
+        self._reg_seg_map = []
+        edge_seg = {}
         for ireg, region in enumerate(region_list):
             local_seg_map = []
-            reg_pt_map = [i+len(self._unique_points) for i in range(region._points.shape[0])]
-            ilocal = len(self._unique_points)-1
-            seg_start = len(self._segments)
-            for reg_seg, tmp_pts in enumerate(region._segments):
-                tmp_pt_map = [reg_pt_map[i] for i in tmp_pts]
-                for ipt, reg_id in enumerate(tmp_pts):
-                    reg_pt = region._points[reg_id,:]
-                    if reg_pt_map[reg_id] > len(self._unique_points)-1:
-                        for jpt, unique_pt in enumerate(self._unique_points):
-                            if numpy.linalg.norm(reg_pt-unique_pt) < merge_thresh:
-                                if debug:
-                                    print('  Merging points:',ireg,reg_pt_map[reg_id],jpt,reg_pt,unique_pt)
-                                tmp_pt_map[ipt] = jpt
-                                reg_pt_map[reg_id] = jpt
-                                break
-                        else:
-                            ilocal += 1
-                            tmp_pt_map[ipt] = ilocal
-                            reg_pt_map[reg_id] = ilocal
-                            self._unique_points.append(reg_pt)
-                for iseg, segment in enumerate(self._segments):
-                    nOverlap = 0
-                    for i in range(len(segment[0])):
-                        test_pt = segment[0][i-1]
-                        matches = [j for j,x in enumerate(tmp_pt_map) if x==test_pt]
-                        if len(matches) > 0:
-                            test_pt2 = segment[0][i]
-                            for match in [j for j,x in enumerate(tmp_pt_map) if x==test_pt2]:
-                                if (match-1 in matches) or (match+1 in matches):
-                                    nOverlap += 1
-                    if (nOverlap == len(tmp_pts)-1) and (len(tmp_pts) == len(segment[0])): # Full overlap
-                        # Look forward
-                        for i,test_pt in enumerate(segment[0]):
-                            if tmp_pt_map[i] != test_pt:
-                                break
-                        else: # Matched segment
-                            if debug:
-                                print('  Merging curve segments:',ireg,iseg)
-                            segment[1] = min(segment[1],region._dx_curve)
-                            segment[2] = min(segment[2],region._small_thresh)
-                            local_seg_map.append(iseg)
-                            break
-                        # Look backward
-                        for i,test_pt in enumerate(segment[0]):
-                            if tmp_pt_map[-i-1] != test_pt:
-                                break
-                        else: # Matched segment
-                            if debug:
-                                print('  Merging curve segments:',ireg,iseg)
-                            segment[1] = min(segment[1],region._dx_curve)
-                            segment[2] = min(segment[2],region._small_thresh)
-                            local_seg_map.append(-iseg)
-                            break
-                    elif (nOverlap >= 1) and (iseg < seg_start): # Partial match (ignore if same region)
+            for chain in reg_chains[ireg]:
+                istart = 0
+                for i in range(1,len(chain)):
+                    if (i < len(chain)-1) and (chain[i] not in break_pts):
+                        continue
+                    piece = chain[istart:i+1]
+                    istart = i
+                    key = _edge_key(piece[0],piece[1])
+                    iseg = edge_seg.get(key, None)
+                    if iseg is None:
+                        owners = [region_list[jreg] for jreg, _ in edge_owners[key]]
+                        self._segments.append([
+                            piece,
+                            min([owner._dx_curve for owner in owners]),
+                            min([owner._small_thresh for owner in owners])
+                        ])
+                        iseg = len(self._segments)-1
+                        for j in range(len(piece)-1):
+                            edge_seg[_edge_key(piece[j],piece[j+1])] = iseg
+                        local_seg_map.append((iseg, False))
+                    else:
                         if debug:
-                            print('  Merging partially overlapping curve segments:',nOverlap,ireg,reg_seg,iseg)
-                        if len(tmp_pts) < len(segment[0]):
-                            overlap_start = len(segment[0])
-                            overlap_end = -1
-                            first_pt = -1
-                            for i, test_pt in enumerate(segment[0]):
-                                if test_pt in tmp_pt_map:
-                                    overlap_start = min(overlap_start,i)
-                                    overlap_end = max(overlap_end,i)
-                                    if first_pt < 0 :
-                                        first_pt = tmp_pt_map.index(test_pt)
-                            segment_split = [iseg, -1, -1]
-                            if overlap_start > 0:
-                                self._segments.append([segment[0][:overlap_start+1], segment[1], segment[2]])
-                                segment_split[1] = len(self._segments)-1
-                            if overlap_end < len(segment[0])-1:
-                                self._segments.append([segment[0][overlap_end:], segment[1], segment[2]])
-                                segment_split[2] = len(self._segments)-1
-                            segment[0] = segment[0][overlap_start:overlap_end+1]
-                            segment[1] = min(segment[1],region._dx_curve)
-                            segment[2] = min(segment[2],region._small_thresh)
-                            #
-                            for reg_seg_map in self._reg_seg_map:
-                                try:
-                                    ifound = reg_seg_map.index(iseg)
-                                    if segment_split[1] >= 0:
-                                        reg_seg_map.insert(ifound,segment_split[1])
-                                        ifound += 1
-                                    if segment_split[2] >= 0:
-                                        reg_seg_map.insert(ifound+1,segment_split[2])
-                                except ValueError:
-                                    ifound = -1
-                                    pass
-                                try:
-                                    ifound = reg_seg_map.index(-iseg)
-                                    if ifound >= 0:
-                                        if segment_split[2] >= 0:
-                                            reg_seg_map.insert(ifound,-segment_split[2])
-                                            ifound += 1
-                                        if segment_split[1] >= 0:
-                                            reg_seg_map.insert(ifound+1,-segment_split[1])
-                                except ValueError:
-                                    pass
-                            #
-                            if first_pt == overlap_start:
-                                local_seg_map.append(iseg)
-                                break
-                            else:
-                                local_seg_map.append(-iseg)
-                                break
+                            print('  Merging curve segments:',ireg,iseg)
+                        seg_pts = self._segments[iseg][0]
+                        if seg_pts == piece:
+                            local_seg_map.append((iseg, False))
+                        elif seg_pts[::-1] == piece:
+                            local_seg_map.append((iseg, True))
                         else:
-                            overlap_start = len(tmp_pts)
-                            overlap_end = -1
-                            first_pt = -1
-                            for i, test_pt in enumerate(tmp_pt_map):
-                                if test_pt in segment[0]:
-                                    overlap_start = min(overlap_start,i)
-                                    overlap_end = max(overlap_end,i)
-                                    if first_pt < 0 :
-                                        first_pt = segment[0].index(test_pt)
-                            if overlap_start > 0:
-                                self._segments.append([tmp_pt_map[:overlap_start+1], region._dx_curve, region._small_thresh])
-                            if overlap_end < len(segment[0])-1:
-                                self._segments.append([tmp_pt_map[overlap_end:], region._dx_curve, region._small_thresh])
-                            segment[1] = min(segment[1],region._dx_curve)
-                            segment[2] = min(segment[2],region._small_thresh)
-                            #
-                            if first_pt == overlap_start:
-                                local_seg_map.append(iseg)
-                                break
-                            else:
-                                local_seg_map.append(-iseg)
-                                break
-                else:
-                    self._segments.append([tmp_pt_map, region._dx_curve, region._small_thresh])
-                    local_seg_map.append(len(self._segments)-1)
+                            raise ValueError('Inconsistent shared boundary segment found while assembling region {0}'.format(ireg))
             self._reg_seg_map.append(local_seg_map)
         # Resample segments
         pts_out = self._unique_points
@@ -1025,34 +1074,108 @@ class Mesh:
         print('  # of unique points    = {0}'.format(self._resampled_points.shape[0]))
         print('  # of unique segments  = {0}'.format(len(self._segments)))
         # Build list of region definitions
-        self._reg_defs = extra_reg_defs
-        for ireg, region in enumerate(region_list):
-            imin = -1
-            dmin = 1.E99
-            dmax = -1.0
-            reg_points = []
-            for segment in self._reg_seg_map[ireg]:
-                if segment < 0:
-                    tmp_pt_map = [entry for entry in reversed(self._resampled_segments[-segment])]
-                else:
-                    tmp_pt_map = self._resampled_segments[segment]
-                for ipt, unique_id in enumerate(tmp_pt_map):
-                    if ipt == len(tmp_pt_map)-1:
+        self._reg_defs = [] if extra_reg_defs is None else list(extra_reg_defs)
+        self._reg_defs += self._get_face_markers(region_list,self._reg_defs)
+
+    def _get_face_markers(self,region_list,point_defs):
+        '''! Get one region marker point for every face of the domain not already marked
+
+        The segments are triangulated once without refinement and the triangles are grouped into faces,
+        the connected areas not separated by a segment. A face that contains one of `point_defs`
+        (eg. from `gs_Domain.add_enclosed()`) is left to that point. Every other face
+        belongs to the innermost region contour that encloses it, the one enclosing the smallest area, and
+        is marked at the centroid of its largest triangle, which is always strictly inside the face.
+        Containment is tested against each region's resampled segments, so it matches the mesh exactly.
+        A face is only given to that region if part of its boundary is the region's own contour. A face cut off
+        from it by other regions (eg. a gap left between the plasma and a vessel) is left unmarked, so meshing
+        reports an unclaimed region instead of filling the gap with the enclosing region.
+
+        @param region_list List of `Region` objects that define the mesh
+        @param point_defs Existing region definitions [x, y, id, area] to leave in place
+        @result List of region definitions [x, y, id, area], one per unmarked face
+        '''
+        resampled_flat = []
+        for segment in self._resampled_segments:
+            resampled_flat += [[segment[i], segment[i+1]] for i in range(len(segment)-1)]
+        beta = run_triangle(dict(vertices=self._resampled_points, segments=resampled_flat, regions=numpy.zeros((0,4))),'pznQ')
+        pts = beta['vertices']
+        tris = beta['triangles']
+        neighbors = beta['neighbors']
+        seg_edges = set()
+        for seg in beta['segments']:
+            seg_edges.add((min(seg), max(seg)))
+        # Group triangles into faces bounded by segments, keeping the segment edges around each face
+        face = -numpy.ones((tris.shape[0],), dtype=numpy.int32)
+        face_edges = []
+        nfaces = 0
+        for i in range(tris.shape[0]):
+            if face[i] >= 0:
+                continue
+            face[i] = nfaces
+            face_edges.append(set())
+            stack = [i]
+            while len(stack) > 0:
+                j = stack.pop()
+                for k in range(3):
+                    edge = (tris[j,(k+1) % 3], tris[j,(k+2) % 3])
+                    edge = (min(edge), max(edge))
+                    if edge in seg_edges:
+                        face_edges[nfaces].add(edge)
                         continue
-                    reg_pt = self._resampled_points[unique_id]
-                    reg_points.append(reg_pt)
-                    dmin_loc = 1.E99
-                    for jpt, unique_pt in enumerate(self._resampled_points):
-                        if unique_id == jpt:
-                            continue
-                        dmin_loc = min(dmin_loc,numpy.linalg.norm(reg_pt-unique_pt))
-                    dmin = min(dmin,dmin_loc)
-                    if (dmin_loc > dmax):
-                        dmax = dmin_loc
-                        imin = len(reg_points)-1
-            region._resampled_points = numpy.asarray(reg_points)
-            in_pt = region.get_in_point(imin,dmin)
-            self._reg_defs.append([in_pt[0], in_pt[1], region._id, region._dx_vol*region._dx_vol/2.0])
+                    jn = neighbors[j,k]
+                    if (jn < 0) or (face[jn] >= 0):
+                        continue
+                    face[jn] = nfaces
+                    stack.append(jn)
+            nfaces += 1
+        # Find the largest triangle in each face
+        tri_pts = pts[tris,:]
+        tri_area = 0.5*numpy.abs((tri_pts[:,1,0]-tri_pts[:,0,0])*(tri_pts[:,2,1]-tri_pts[:,0,1])
+            - (tri_pts[:,2,0]-tri_pts[:,0,0])*(tri_pts[:,1,1]-tri_pts[:,0,1]))
+        face_tri = -numpy.ones((nfaces,), dtype=numpy.int32)
+        for i in range(tris.shape[0]):
+            if (face_tri[face[i]] < 0) or (tri_area[i] > tri_area[face_tri[face[i]]]):
+                face_tri[face[i]] = i
+        # Skip faces that already contain a region definition point
+        face_marked = numpy.zeros((nfaces,), dtype=bool)
+        for point_def in point_defs:
+            itri = _find_triangle(tri_pts,point_def[:2])
+            if itri >= 0:
+                face_marked[face[itri]] = True
+        # Find the faces enclosed by each region's resampled contour and the area it encloses
+        face_area = numpy.zeros((nfaces,))
+        numpy.add.at(face_area,face,tri_area)
+        face_pts = tri_pts[face_tri,:,:].mean(axis=1)
+        face_in_region = numpy.zeros((len(region_list),nfaces), dtype=bool)
+        face_on_region = numpy.zeros((len(region_list),nfaces), dtype=bool)
+        for ireg in range(len(region_list)):
+            edges = []
+            for iseg, _ in self._reg_seg_map[ireg]:
+                seg_pts = self._resampled_segments[iseg]
+                edges += [[seg_pts[i], seg_pts[i+1]] for i in range(len(seg_pts)-1)]
+            edge_pts = self._resampled_points[numpy.asarray(edges),:]
+            edge_set = set([(min(edge), max(edge)) for edge in edges])
+            for iface in range(nfaces):
+                face_in_region[ireg,iface] = _point_in_edges(edge_pts,face_pts[iface,:])
+                face_on_region[ireg,iface] = not edge_set.isdisjoint(face_edges[iface])
+        region_areas = numpy.dot(face_in_region,face_area)
+        # Assign remaining faces to their innermost enclosing region contour, if the face touches that contour
+        reg_defs = []
+        for iface in range(nfaces):
+            if face_marked[iface]:
+                continue
+            pt = face_pts[iface,:]
+            owner = None
+            for ireg in range(len(region_list)):
+                if face_in_region[ireg,iface]:
+                    if (owner is None) or (region_areas[ireg] < region_areas[owner]):
+                        owner = ireg
+            if (owner is None) or (not face_on_region[owner,iface]):
+                oft_warning("No region defined for the area around ({0:.4E}, {1:.4E})".format(*pt))
+                continue
+            region = region_list[owner]
+            reg_defs.append([pt[0], pt[1], region._id, region._dx_vol*region._dx_vol/2.0])
+        return reg_defs
 
     def get_mesh(self):
         '''! Generate mesh using triangle
@@ -1083,13 +1206,16 @@ class Region:
         @param sliver_tol Tolerance used for "sliver" region warnings
         @param small_thresh Tolerance used for "small" curve warnings (default: dx/2)
         @param id Region id number (default: 0)
+        @param load_dict Dictionary from `get_json()` to restore region from (optional, `points` is ignored when set)
         '''
         if load_dict is not None:
-            self._points = load_dict['points']
+            self._points = numpy.asarray(load_dict['points'])
             self._segments = load_dict['segments']
             self._id = load_dict['id']
             self._dx_curve = load_dict['dx_curve']
             self._dx_vol = load_dict['dx_vol']
+            if small_thresh is None:
+                small_thresh = load_dict.get('small_thresh')
         else:
             if numpy.any(points[:,0] < 0):
                 raise ValueError("Point with negative radial position detected!")
@@ -1179,6 +1305,7 @@ class Region:
         @param pt Point to check [2]
         @result Is pt inside the region?
         '''
+        self.get_resampled_points()
         ncuts = 0
         for j in range(self._resampled_points.shape[0]-1):
             if (pt[1]-self._resampled_points[j,1])*(pt[1]-self._resampled_points[j+1,1]) <= 0.0:
@@ -1198,31 +1325,6 @@ class Region:
             if pt[0] <= xInter:
                 ncuts +=1
         return (ncuts % 2 == 1)
-
-    def get_in_point(self,i,dx):
-        '''! Get a suitable point for defining the "inside" of the region for triangle
-
-        @param i Index of desired nearest boundary point
-        @param dx Offset distance from bounding curve
-        @result Point used to define region [2]
-        '''
-        dx = min(dx,self._dx_curve)/4.0
-        if i==self._resampled_points.shape[0]-1:
-            that2 = self._resampled_points[0,:] - self._resampled_points[i,:]
-        else:
-            that2 = self._resampled_points[i+1,:] - self._resampled_points[i,:]
-        that1 = self._resampled_points[i,:] - self._resampled_points[i-1,:]
-        that1 /= numpy.linalg.norm(that1)
-        that2 /= numpy.linalg.norm(that2)
-        # nhat = dx*numpy.r_[-that1[1], that1[0]]
-        # dx2 = dx-(nhat[1]*that2[0]-nhat[0]*that2[1])
-        # nhat += dx2*numpy.r_[-that2[1],that2[0]]
-        nhat = dx*(numpy.r_[-that1[1], that1[0]] + numpy.r_[-that2[1], that2[0]])
-        pt_out = self._resampled_points[i,:] + nhat
-        # Check if inside contour
-        if not self.check_in_poly(pt_out):
-            pt_out = self._resampled_points[i,:] - nhat
-        return pt_out
 
     def get_segments(self):
         segments = []
@@ -1249,5 +1351,6 @@ class Region:
             'segments': self._segments,
             'id': self._id,
             'dx_curve': self._dx_curve,
-            'dx_vol': self._dx_vol
+            'dx_vol': self._dx_vol,
+            'small_thresh': self._small_thresh
         }

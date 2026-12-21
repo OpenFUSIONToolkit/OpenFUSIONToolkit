@@ -2,6 +2,8 @@ FROM ubuntu:24.04 AS builder
 
 ARG GITBRANCH
 ARG GITVERSION
+ARG GITTAG
+ARG IS_RELEASE
 
 # Install build dependencies
 RUN apt-get update \
@@ -25,7 +27,7 @@ RUN $CC --version
 RUN $FC --version
 RUN bash config_cmake.sh
 WORKDIR /usr/local/OFT/build_release
-RUN make -j3
+RUN make -j3 oftpy
 RUN make install
 
 ## Stage II

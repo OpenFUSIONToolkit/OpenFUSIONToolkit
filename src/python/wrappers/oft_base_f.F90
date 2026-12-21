@@ -74,6 +74,15 @@ IF(c_associated(abort_fun))CALL c_f_procpointer(abort_fun,oft_abort_cb)
 slens_tmp=[OFT_MPI_PLEN,OFT_SLEN,OFT_PATH_SLEN,OFT_ERROR_SLEN]
 END SUBROUTINE oftpy_init
 !---------------------------------------------------------------------------------
+!> Get string lengths used by the compiled library (does not require initialization)
+!---------------------------------------------------------------------------------
+SUBROUTINE oftpy_get_slens(slens) BIND(C,NAME="oftpy_get_slens")
+TYPE(c_ptr), VALUE, INTENT(in) :: slens !< String lengths [OFT_MPI_PLEN,OFT_SLEN,OFT_PATH_SLEN,OFT_ERROR_SLEN] (4)
+INTEGER(i4), POINTER, DIMENSION(:) :: slens_tmp
+CALL c_f_pointer(slens, slens_tmp, [4])
+slens_tmp=[OFT_MPI_PLEN,OFT_SLEN,OFT_PATH_SLEN,OFT_ERROR_SLEN]
+END SUBROUTINE oftpy_get_slens
+!---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
 SUBROUTINE oftpy_load_xml(xml_file,oft_node_ptr) BIND(C,NAME="oftpy_load_xml")
@@ -338,6 +347,7 @@ CALL c_f_pointer(field_ptr, field, [dim,npts])
 !$omp parallel do private(cell,f,goptmp,vol,fmin,fmax) if(npts>1000)
 DO i=1,npts
   cell=0
+  f=0.d0 ! bmesh_findcell sets only f(1:3)
   IF((int_type>200).AND.(int_type<300))THEN
     call bmesh_findcell(smesh,cell,pts(:,i),f)
   ELSE IF((int_type>300).AND.(int_type<400))THEN
