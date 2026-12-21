@@ -388,6 +388,9 @@ class tokamaker_recon_settings:
         self.dx = 1.E-2
         ## Minimum absolute step size for finite difference Jacobian calculation
         self.dx_min = 1.E-8
+        ## Difference single frozen-source steps (`TokaMaker.lin_solve`) instead of full nonlinear solves in
+        ## `opt_error_jacobian`? \f$ R_0 \f$ and \f$ Z_0 \f$ columns always use full solves.
+        self.linearized_jacobian = False
         ## Show detailed progress output?
         self.pm = False
         ## File containing constraint definitions
@@ -839,6 +842,18 @@ class reconstruction():
         @param in_jac Flag indicating whether this function is being called from a Jacobian calculation to make print statements during finite differencing
         @returns Weighted error vector for current DoFs
         '''
+        return reconstruction._opt_eval(cofs,recon_obj,in_jac,False)
+
+    @staticmethod
+    def _opt_eval(cofs,recon_obj,in_jac,linear):
+        r'''! Set DoFs from `cofs`, update the equilibrium and compute the weighted constraint error
+
+        @param cofs DoF vector
+        @param recon_obj `TokaMaker.reconstruction.reconstruction` object to be used
+        @param in_jac Flag indicating whether this function is being called from a Jacobian calculation
+        @param linear Take a single frozen-source step (`TokaMaker.lin_solve`) instead of a full nonlinear solve?
+        @returns Weighted error vector for current DoFs
+        '''
         offset = 0
         if recon_obj.settings.fitR0:
             recon_obj._tMaker_obj.set_targets(R0=cofs[offset],retain_previous=True)
@@ -864,7 +879,10 @@ class reconstruction():
 
         # Re-solve
         try:
-            recon_obj._tMaker_obj.solve()
+            if linear:
+                recon_obj._tMaker_obj.lin_solve()
+            else:
+                recon_obj._tMaker_obj.solve()
             if recon_obj._tMaker_obj.alam == 0.0:
                 recon_obj._tMaker_obj.replace_eq(recon_obj._EQ_center)
                 return recon_obj._fail_error
@@ -888,6 +906,10 @@ class reconstruction():
     def opt_error_jacobian(cofs,recon_obj,in_jac):
         r'''! Compute Jacobian matrix corresponding by differencing `opt_error` for given DoF vector `cofs` and reconstruction object `recon_obj`.
 
+        With `settings.linearized_jacobian` the perturbed errors come from a single frozen-source step
+        (`TokaMaker.lin_solve`) from the converged center equilibrium instead of a full nonlinear solve,
+        except for the \f$ R_0 \f$ and \f$ Z_0 \f$ targets, which always use full solves.
+
         @param cofs DoF vector
         @param recon_obj `TokaMaker.reconstruction.reconstruction` object to be used
         @param in_jac Ignored flag just to match signature with `opt_error`
@@ -899,12 +921,31 @@ class reconstruction():
         center_EQ = recon_obj._tMaker_obj.copy_eq()
         # Resolve for center point to capture "one more step" converged result as achieved in small diffs below
         center_err = reconstruction.opt_error(cofs,recon_obj,True)
+        # R0 and Z0 targets lead the DoF vector (see `opt_get_dofs`)
+        n_nonlinear = int(recon_obj.settings.fitR0) + int(recon_obj.settings.fitZ0)
+        use_linear = recon_obj.settings.linearized_jacobian and (len(cofs) > n_nonlinear)
+        if use_linear:
+            # Center for linearized columns: one frozen-source step from the converged center (a fixed point to the solver tolerance)
+            recon_obj._tMaker_obj.replace_eq(center_EQ)
+            center_err_lin = reconstruction._opt_eval(cofs,recon_obj,True,True)
+            recon_obj._tMaker_obj.replace_eq(center_EQ)
+            if center_err_lin is recon_obj._fail_error:
+                # Differences against the failure error would be meaningless, so use full solves for every column
+                oft_warning('Frozen-source step failed at the Jacobian center, using full solves for this Jacobian')
+                use_linear = False
         for i, cof_val in enumerate(cofs):
+            linear = use_linear and (i >= n_nonlinear)
             cof_tmp = cofs.copy()
             cof_diff = max(recon_obj.settings.dx_min,recon_obj.settings.dx*abs(cof_val))
             cof_tmp[i] += cof_diff
-            pert_err = reconstruction.opt_error(cof_tmp,recon_obj,True)
-            jac[:,i] = (pert_err-center_err)/cof_diff
+            pert_err = reconstruction._opt_eval(cof_tmp,recon_obj,True,linear)
+            if linear and (pert_err is recon_obj._fail_error):
+                # A difference against the failure error would be meaningless, so use a full solve for this column
+                oft_warning('Frozen-source step failed for Jacobian column {0}, using a full solve'.format(i))
+                recon_obj._tMaker_obj.replace_eq(center_EQ)
+                pert_err = reconstruction._opt_eval(cof_tmp,recon_obj,True,False)
+                linear = False
+            jac[:,i] = (pert_err-(center_err_lin if linear else center_err))/cof_diff
             recon_obj._tMaker_obj.replace_eq(center_EQ)
         return jac
 
@@ -949,4 +990,8 @@ class reconstruction():
         # Run reconstruction
         error_flag = c_int()
         tokamaker_recon_run(self._tMaker_obj._tMaker_ptr,c_bool(vacuum),ctypes.byref(self.settings.get_c_struct(self._tMaker_obj._oft_env)),ctypes.byref(error_flag))
+        # The fit changes fitted targets and disables conflicting ones in the Fortran object
+        self._tMaker_obj._sync_targets()
+        if error_flag.value == -103:
+            raise ValueError('Mirror mode requires at least one limiter point, set with "set_limiter_points()" or the "limiter_file" setting')
         return error_flag.value

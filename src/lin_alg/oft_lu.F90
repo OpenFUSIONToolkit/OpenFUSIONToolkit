@@ -3765,18 +3765,22 @@ end subroutine ilusolver_delete
 !---------------------------------------------------------------------------------
 !> Invert a general real matrix in place using LAPACK (double precision)
 !---------------------------------------------------------------------------------
-SUBROUTINE lapack_matinv_real(nrows,Amat,error)
+SUBROUTINE lapack_matinv_real(nrows,Amat,error,pm)
 INTEGER(4), INTENT(in) :: nrows !< Number of rows/columns
 REAL(8), INTENT(inout) :: Amat(nrows,nrows) !< Matrix to invert
 INTEGER(4), INTENT(out) :: error !< Error flag
+LOGICAL, OPTIONAL, INTENT(in) :: pm !< Print progress messages? (default: `oft_env%pm`)
 !---
 INTEGER(4) :: N,LWORK,info
 REAL(8) :: elapsed_time
 INTEGER(4), ALLOCATABLE, DIMENSION(:) :: ipiv
 REAL(8), ALLOCATABLE, DIMENSION(:) :: rwork
+LOGICAL :: pm_loc
 TYPE(oft_timer) :: stimer
+pm_loc=oft_env%pm
+IF(PRESENT(pm))pm_loc=pm
 !---Invert Mmat
-IF(oft_env%pm)THEN
+IF(pm_loc)THEN
   WRITE(*,*)'Inverting real matrix'
   CALL stimer%tick
 END IF
@@ -3798,14 +3802,14 @@ IF(info/=0)THEN
   RETURN
 END IF
 lwork=MAX(INT(rwork(1),4),N)
-IF(oft_debug_print(1).AND.oft_env%pm)WRITE(*,*)'  Block size = ',lwork/N
+IF(oft_debug_print(1).AND.pm_loc)WRITE(*,*)'  Block size = ',lwork/N
 DEALLOCATE(rwork)
 ALLOCATE(rwork(lwork))
 CALL dgetri(N,Amat,N,ipiv,rwork,lwork,info)
 error=info
 IF(info/=0)WRITE(*,*)'DGETRI',info
 DEALLOCATE(ipiv,rwork)
-IF(oft_env%pm)THEN
+IF(pm_loc)THEN
   elapsed_time=stimer%tock()
   WRITE(*,*)'  Time = ',elapsed_time
 END IF
@@ -3813,18 +3817,22 @@ END SUBROUTINE lapack_matinv_real
 !---------------------------------------------------------------------------------
 !> Invert a general complex matrix in place using LAPACK (double precision)
 !---------------------------------------------------------------------------------
-SUBROUTINE lapack_matinv_complex(nrows,Amat,error)
+SUBROUTINE lapack_matinv_complex(nrows,Amat,error,pm)
 INTEGER(i4), INTENT(in) :: nrows !< Number of rows/columns
 DOUBLE COMPLEX, INTENT(inout) :: Amat(nrows,nrows) !< Matrix to invert
 INTEGER(4), INTENT(out) :: error !< Error flag
+LOGICAL, OPTIONAL, INTENT(in) :: pm !< Print progress messages? (default: `oft_env%pm`)
 !---
 INTEGER(i4) :: N,LWORK,info
 REAL(r8) :: elapsed_timer
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: ipiv
 DOUBLE COMPLEX, ALLOCATABLE, DIMENSION(:) :: rwork
+LOGICAL :: pm_loc
 TYPE(oft_timer) :: stimer
+pm_loc=oft_env%pm
+IF(PRESENT(pm))pm_loc=pm
 !---Invert Mmat
-IF(oft_env%pm)THEN
+IF(pm_loc)THEN
   WRITE(*,*)'Inverting complex matrix'
   CALL stimer%tick
 END IF
@@ -3846,14 +3854,14 @@ IF(info/=0)THEN
   RETURN
 END IF
 lwork=MAX(INT(REAL(rwork(1),r8),4),N)
-IF(oft_debug_print(1).AND.oft_env%pm)WRITE(*,*)'  Block size = ',lwork/N
+IF(oft_debug_print(1).AND.pm_loc)WRITE(*,*)'  Block size = ',lwork/N
 DEALLOCATE(rwork)
 ALLOCATE(rwork(lwork))
 CALL zgetri(N,Amat,N,ipiv,rwork,lwork,info)
 error=info
 IF(info/=0)WRITE(*,*)'ZGETRI',info
 DEALLOCATE(ipiv,rwork)
-IF(oft_env%pm)THEN
+IF(pm_loc)THEN
   elapsed_timer=stimer%tock()
   WRITE(*,*)'  Time = ',elapsed_timer
 END IF
@@ -3861,18 +3869,22 @@ END SUBROUTINE lapack_matinv_complex
 !---------------------------------------------------------------------------------
 !> Invert a general complex matrix in place using LAPACK (single precision)
 !---------------------------------------------------------------------------------
-SUBROUTINE lapack_matinv_complex4(nrows,Amat,error)
+SUBROUTINE lapack_matinv_complex4(nrows,Amat,error,pm)
 INTEGER(i4), INTENT(in) :: nrows !< Number of rows/columns
 COMPLEX(c4), INTENT(inout) :: Amat(nrows,nrows) !< Matrix to invert
 INTEGER(4), INTENT(out) :: error !< Error flag
+LOGICAL, OPTIONAL, INTENT(in) :: pm !< Print progress messages? (default: `oft_env%pm`)
 !---
 INTEGER(i4) :: N,LWORK,info
 REAL(r8) :: elapsed_timer
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: ipiv
 COMPLEX(c4), ALLOCATABLE, DIMENSION(:) :: rwork
+LOGICAL :: pm_loc
 TYPE(oft_timer) :: stimer
+pm_loc=oft_env%pm
+IF(PRESENT(pm))pm_loc=pm
 !---Invert Mmat
-IF(oft_env%pm)THEN
+IF(pm_loc)THEN
   WRITE(*,*)'Inverting complex matrix (single precision)'
   CALL stimer%tick
 END IF
@@ -3894,14 +3906,14 @@ IF(info/=0)THEN
   RETURN
 END IF
 lwork=MAX(INT(REAL(rwork(1),r4),4),N)
-IF(oft_debug_print(1).AND.oft_env%pm)WRITE(*,*)'  Block size = ',lwork/N
+IF(oft_debug_print(1).AND.pm_loc)WRITE(*,*)'  Block size = ',lwork/N
 DEALLOCATE(rwork)
 ALLOCATE(rwork(lwork))
 CALL cgetri(N,Amat,N,ipiv,rwork,lwork,info)
 error=info
 IF(info/=0)WRITE(*,*)'CGETRI',info
 DEALLOCATE(ipiv,rwork)
-IF(oft_env%pm)THEN
+IF(pm_loc)THEN
   elapsed_timer=stimer%tock()
   WRITE(*,*)'  Time = ',elapsed_timer
 END IF

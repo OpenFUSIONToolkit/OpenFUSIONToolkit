@@ -16,6 +16,7 @@ import numbers
 from warnings import warn
 import numpy
 from ._interface import *
+from .cocos import _writer_plan, _rewrite_native_geqdsk
 from ..fe import Lagrange_2D_field_interpolator
 
 
@@ -217,31 +218,33 @@ class tokamaker_settings:
     def __init__(self):
         ## Print 'performance' information (eg. iteration count) during run?
         self.pm = True
-        ## Perform free-boundary calculation?
+        ## Perform free-boundary calculation? (see \ref doc_tokamaker_model_options_bc)
         self.free_boundary = True
         ## Do not search for X-points when determining LCFS?
         self.limited_only = False
-        ## Use dipole mode (only toroidal current, no pressure gradient)
+        ## Use dipole mode (see \ref doc_tokamaker_model_options_dipole)
         self.dipole_mode = False
-        ## Use mirror mode (symmetry about z=0 plane, only upper half of mesh used)
+        ## Use mirror mode, which requires limiter points (see \ref doc_tokamaker_model_options_mirror)
         self.mirror_mode = False
         ## Maximum NL iteration count for G-S solver
         self.maxits = 40
-        ## Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$)
+        ## Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$;
+        ## see \ref doc_tokamaker_model_options_source)
         self.mode = 1
         ## Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta with steps limited at cell boundaries)
         self.trace_type = 3
         ## Rule for the plasma source and the plasma integrals in cells crossed by the LCFS (1 -> cut-cell quadrature:
         ## integrate over the part of each cell inside the LCFS, continuous in \f$ \psi \f$; 0 -> test each
-        ## quadrature point, the rule before cut cells)
+        ## quadrature point, the rule before cut cells; see \ref doc_gs_main_lcfs)
         self.lcfs_rule = 1
         ## Under-relaxation factor for NL fixed-point iteration
         self.urf = 0.2
         ## Convergence tolerance for NL solver
         self.nl_tol = 1.E-6
-        ## Minimum magnetic axis major radius, used to catch 'lost' equilibria
+        ## Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
         self.rmin = 0.0
         ## Maximum vertical range for limiter points, can be used to exclude complex diverter regions
+        ## (see \ref doc_tokamaker_model_options_lim)
         self.lim_zmax = 1.E99
         ## Weight for global F*F' targets when treated as soft constraints (negative for hard constraints)
         self.ffp_target_weight = -1.0
@@ -249,7 +252,9 @@ class tokamaker_settings:
         self.pp_target_weight = -1.0
         ## Weight for global O-point targets when treated as soft constraints (negative for hard constraints)
         self.opoint_target_weight = -1.0
-        ## File containing additional limiter points not included in mesh (default: 'none')
+        ## File containing additional limiter points not included in mesh (default: 'none'). These points
+        ## can be replaced after setup using \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_limiter_points "set_limiter_points()"
+        ## (see \ref doc_tokamaker_model_options_lim)
         self.limiter_file = None
         # Must be added last
         self._initialized = True
@@ -1157,6 +1162,28 @@ class TokaMaker():
         else:
             return self.copy_eq()
 
+    def lin_solve(self):
+        r'''! Take one frozen-source step of the nonlinear G-S solve from the current equilibrium
+
+        The plasma source (\f$ F F' \f$ and \f$ P' \f$ terms) is evaluated once from the current \f$ \psi \f$,
+        profiles, scale factors and coil currents. The step then applies every target and constraint as one
+        iteration of @ref solve does, but without under-relaxation or the \f$ R_0 \f$/\f$ Z_0 \f$ target
+        ramp, and updates the plasma bounds and flux functions from the new \f$ \psi \f$.
+
+        Starting from a converged equilibrium with unchanged inputs the step returns the same equilibrium (to
+        the nonlinear tolerance). Its change when profiles, scale factors, targets or coil currents are
+        perturbed is the frozen-source linearization of the solve, which is cheaper than a full solve for
+        derivatives such as reconstruction Jacobians. It is not the exact derivative of the converged
+        equilibrium, as the plasma source is held fixed.
+
+        @result Equilibrium object
+        '''
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_lin_solve(self._tMaker_ptr,error_string)
+        if error_string.value != b'':
+            raise ValueError("Error in lin_solve: {0}".format(error_string.value.decode()))
+        return self.copy_eq()
+
     def vac_solve(self,psi=None,rhs_source=None):
         '''! Solve for vacuum solution (no plasma), with present coil currents
         and optional other currents
@@ -1482,6 +1509,23 @@ class TokaMaker():
         if error_string.value != b'':
             raise Exception(error_string.value)
 
+    def _sync_targets(self):
+        r'''! Update the cached global targets from the Fortran object
+
+        The reconstruction fit changes targets on the Fortran side (fitted values, and targets disabled when
+        they conflict with fitted quantities), so the cache is refreshed afterwards to keep `get_targets`,
+        `set_targets(...,retain_previous=True)` and equilibrium copies consistent with the solver.
+        '''
+        targets = numpy.zeros((7,), dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_get_targets(self._tMaker_ptr,targets,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        values = [None if val < -1.E98 else float(val) for val in targets]
+        (self._tMaker_equil._Ip_target, self._tMaker_equil._Ip_ratio_target, self._tMaker_equil._pax_target,
+         self._tMaker_equil._estored_target, self._tMaker_equil._dflux_target, self._tMaker_equil._R0_target,
+         self._tMaker_equil._Z0_target) = values
+
     def get_targets(self):
         r'''! Get global target values
 
@@ -1732,6 +1776,15 @@ class TokaMaker():
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.trace_surf(psi,nresample)
 
+    def trace_open_surf(self,psi=None,pt=None,direction='both',maxsteps=100000,full_output=False):
+        r'''! Trace a field line outside the LCFS until it leaves the plasma region (region 1)
+
+        See @ref TokaMaker.TokaMaker_equilibrium.trace_open_surf "trace_open_surf"
+        '''
+        if self._tMaker_equil is None:
+            raise ValueError("Equilibrium object is `None`")
+        return self._tMaker_equil.trace_open_surf(psi,pt,direction,maxsteps,full_output)
+
     def get_q(self,psi=None,psi_pad=0.02,npsi=50,compute_geo=False):
         r'''! Get q-profile at specified or uniformly spaced points
 
@@ -1833,7 +1886,13 @@ class TokaMaker():
             raise Exception(error_string.value)
 
     def update_settings(self):
-        '''! Update settings after changes to values in python'''
+        '''! Update settings after changes to values in python
+
+        @note Setup-only settings (`free_boundary`, `lim_zmax`, `limiter_file`, `dipole_mode` and `mirror_mode`)
+        cannot be changed after \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.setup_model "setup_model()". If any
+        of them differs from its value at setup an exception is raised and no settings are updated (see
+        \ref doc_tokamaker_model_options).
+        '''
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_set_settings(self._tMaker_ptr,ctypes.byref(self.settings.get_c_struct(self._oft_env)),error_string)
         if error_string.value != b'':
@@ -1851,6 +1910,44 @@ class TokaMaker():
         tokamaker_set_dipole_a(self._tMaker_ptr,a_exp,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+
+    def set_limiter_points(self,lim_pts):
+        r'''! Set limiter points that are not part of the mesh
+
+        The plasma boundary is set by the limiting point (largest \f$ \psi \f$) found over these points and
+        the mesh-based limiters (eg. the boundary of the plasma region), unless the plasma is diverted.
+        In mirror mode (`settings.mirror_mode = True`) mesh-based limiters are disabled, so at least one
+        point must be set before initializing, solving for, or loading an equilibrium
+        (see \ref doc_tokamaker_model_options_mirror).
+
+        Each call replaces any points set previously, including those loaded from `settings.limiter_file`.
+        Points can be changed between solves.
+
+        @note Must be called after \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.setup_model "setup_model()"
+        and again after any \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.reset "reset()".
+
+        @param lim_pts Limiter point locations as (R,Z) pairs [n,2] (a single point may be given as [2]),
+        each must lie within the plasma region (region 1); pass `None` or an empty array to remove all points
+        '''
+        if self.np == -1:
+            raise ValueError('Model not setup, "set_limiter_points" must be called after "setup_model"')
+        if lim_pts is None:
+            lim_pts = numpy.zeros((0,2))
+        lim_pts = numpy.array(lim_pts, dtype=numpy.float64)
+        if lim_pts.size == 0:
+            lim_pts = numpy.zeros((0,2))
+        lim_pts = numpy.ascontiguousarray(numpy.atleast_2d(lim_pts))
+        if (lim_pts.ndim != 2) or (lim_pts.shape[1] != 2):
+            raise IndexError('Incorrect shape of "lim_pts", should be [n,2]')
+        if not numpy.all(numpy.isfinite(lim_pts)):
+            raise ValueError('Limiter points must be finite')
+        npts = lim_pts.shape[0]
+        if npts == 0:
+            lim_pts = numpy.zeros((1,2)) # Placeholder, not used by Fortran when npts=0
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_set_limiter_pts(self._tMaker_ptr,npts,lim_pts,error_string)
+        if error_string.value != b'':
+            raise ValueError(error_string.value.decode())
 
     def set_mirror_slosh(self,n_exp=None,b_turn=None,z_throat=None):
         r'''! Update anisotropy exponent `a` when dipole mode is used, calling with no arguments
@@ -2382,7 +2479,7 @@ class TokaMaker():
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.calc_vfixed()
 
-    def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7):
+    def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7, ip_sign=1, keep=None):
         r'''! Save current equilibrium to gEQDSK format
 
         @param filename Filename to save equilibrium to
@@ -2396,13 +2493,25 @@ class TokaMaker():
         @param truncate_eq Truncate equilibrium at `lcfs_pad`, if `False` \f$ q(\hat{\psi} > 1-pad) = q(1-pad) \f$
         @param limiter_file File containing limiter contour to use instead of TokaMaker limiter
         @param lcfs_pressure Plasma pressure on the LCFS (zero by default)
-        @param cocos COCOS version. (Only 2 or 7 supported. `cocos=7` is the default.)
+        @param cocos COCOS index of the file (1-8 or 11-18; default 7, TokaMaker's native convention). The native
+                     writer writes COCOS 7; any other index is converted from it in Python
+                     (`cocos.convert_geqdsk`)
+        @param ip_sign +1 (default), or -1 to write the mirror state with the plasma current reversed
+                       (`cocos.reverse_ip`, applied before the conversion), since the solver requires
+                       \f$I_p > 0\f$
+        @param keep Conversion rule when \f$\phi\f$ changes direction (`cocos.transform_factors`): `"lab"`
+                    keeps the physical directions of \f$I_p\f$ and \f$B_0\f$, `"numeric_signs"` keeps their
+                    numerical signs. `None` (default) means `"lab"`, except for `cocos=2` with `ip_sign=+1`,
+                    which keeps the earlier output of this option (\f$\psi\f$, \f$P'\f$ and \f$FF'\f$
+                    negated; \f$F\f$, \f$B_0\f$, \f$I_p\f$ and \f$q\f$ kept), identical to
+                    `keep="numeric_signs"`
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil.save_eqdsk(filename,nr,nz,rbounds,zbounds,run_info,lcfs_pad,rcentr,truncate_eq,limiter_file,lcfs_pressure,cocos)
+        self._tMaker_equil.save_eqdsk(filename,nr,nz,rbounds,zbounds,run_info,lcfs_pad,rcentr,truncate_eq,limiter_file,lcfs_pressure,cocos,ip_sign,keep)
 
-    def save_ifile(self,filename,npsi=129,ntheta=257,lcfs_pad=0.01,lcfs_pressure=0.0,pack_lcfs=True,single_precision=False,profile_derivs=False,psi_bounds=False,axis_pack=0.0):
+    def save_ifile(self,filename,npsi=129,ntheta=257,lcfs_pad=0.01,lcfs_pressure=0.0,pack_lcfs=True,single_precision=False,profile_derivs=False,psi_bounds=False,axis_pack=0.0,
+                   theta_sampling='uniform',psi_nodes=None,adaptive_weight=0.5):
         r'''! Save current equilibrium to iFile format
 
         @param filename Filename to save equilibrium to
@@ -2417,10 +2526,38 @@ class TokaMaker():
         @param axis_pack Normalized flux of the innermost surface, with the spacing growing by about 1.5 per surface away from
         the axis (\f$\le 0\f$: off); this uses about \f$\log_{1.5}(f_1/\mathrm{axis\_pack})\f$ of the `npsi` surfaces, with
         \f$f_1 = 2/(n_\psi-1)\f$ if `pack_lcfs` and \f$1/(n_\psi-1)\f$ otherwise
+        @param theta_sampling Poloidal sampling of each surface: `'uniform'` (default: uniform polar angle about the magnetic
+        axis, as in earlier versions) or `'adaptive'` (point density per unit arc length of the outermost surface
+        \f$\propto 1/L + c\,(|\kappa| + |d\ln|\nabla\psi|/dl|)/(\Theta + \Lambda)\f$, i.e. arc length equidistributed together
+        with the turning angle of the surface, \f$\Theta = \oint|\kappa|dl\f$, and the variation of \f$\ln|\nabla\psi|\f$,
+        \f$\Lambda = \oint|d\ln|\nabla\psi||\f$, the two quantities the integrand of \f$q\f$ varies with; near an X-point this
+        grades the points like \f$\delta\sinh u\f$ about the point closest to it, \f$\delta\f$ the distance of the surface from
+        the X-point; the polar angles found on the outermost surface, the one closest to any X-point, are used on every
+        surface, so lines of constant poloidal index stay rays from the axis and vary smoothly from surface to surface, which
+        codes that fit a spline in (\f$\psi\f$, label) across surfaces need (e.g. GPEC's bicubic spline; angles chosen
+        surface by surface spoil it and are not offered). It needs no X-point or shape information, so it applies unchanged
+        to diverted, double-null and limited plasmas). Points lie on their flux surfaces in both modes and the first point stays at
+        \f$\theta=0\f$ (outboard midplane). `'adaptive'` needs the contour surface method and a solved equilibrium (it has no
+        field-line tracer path; an error is raised otherwise). For codes that integrate along the file's poloidal label (e.g.
+        GPEC), `ntheta` \f$\approx\f$ 513 with `'adaptive'` resolves \f$q\f$ near the separatrix that uniform angles need
+        \f$\gtrsim\f$ 2049 points for. On a DIII-D-like equilibrium the relative error of \f$q\f$ computed from the file's points at
+        normalized flux 0.9999 with `'adaptive'` levels off near \f$10^{-6}\f$ from `ntheta` \f$\approx\f$ 257 instead of
+        falling further (cause not yet understood)
+        @param psi_nodes Explicit radial nodes in normalized flux (0 at the axis, first node 0, strictly increasing, last node
+        \f$< 1\f$; keep a small pad below 1, as for `lcfs_pad`). Overrides `npsi`, `lcfs_pad`, `pack_lcfs` and `axis_pack`;
+        see @ref OpenFUSIONToolkit.TokaMaker.util.ifile_psi_nodes_geometric "ifile_psi_nodes_geometric" for nodes geometric in
+        \f$1-\hat\psi\f$ toward the LCFS
+        @param adaptive_weight Adaptive sampling only: weight \f$c \ge 0\f$ of the shape terms (default 0.5). A share
+        \f$c/(1+c)\f$ of the points follows the turning angle and \f$\ln|\nabla\psi|\f$, so the spacing along smooth parts of a
+        surface is at most \f$1+c\f$ times that of uniform arc length (1.5 for the default). Safeguards for extreme settings
+        (reference surface within \f$\sim 10^{-6}\f$ of the separatrix in normalized flux, large \f$c\f$): no polar-angle spacing
+        is smaller than 0.005 of the uniform spacing, and \f$|\nabla\psi|\f$ is floored at \f$10^{-6}\f$ of its surface mean;
+        neither binds in normal use (smallest spacing 0.04 of uniform for the default \f$c\f$ with the last node at 0.9999)
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil.save_ifile(filename,npsi,ntheta,lcfs_pad,lcfs_pressure,pack_lcfs,single_precision,profile_derivs,psi_bounds,axis_pack)
+        self._tMaker_equil.save_ifile(filename,npsi,ntheta,lcfs_pad,lcfs_pressure,pack_lcfs,single_precision,profile_derivs,psi_bounds,axis_pack,
+                                      theta_sampling,psi_nodes,adaptive_weight)
 
     def save_mug(self,filename):
         r'''! Save current equilibrium to MUG transfer format
@@ -3068,12 +3205,12 @@ class TokaMaker_equilibrium():
     @property
     def R0_target(self):
         r'''! Magnetic axis radial position target'''
-        return self._R0_target.value if self._R0_target is not None else None
+        return self._R0_target
 
     @property
     def Z0_target(self):
         r'''! Magnetic axis vertical position target'''
-        return self._Z0_target.value if self._Z0_target is not None else None
+        return self._Z0_target
 
     @property
     def Isoflux_constraints(self):
@@ -3675,6 +3812,109 @@ class TokaMaker_equilibrium():
         else:
             return None
 
+    def trace_open_surf(self,psi=None,pt=None,direction='both',maxsteps=100000,full_output=False):
+        r'''! Trace a field line outside the LCFS until it leaves the plasma region (region 1)
+
+        The field line is integrated in physical coordinates from a starting point until it reaches the
+        boundary of the plasma region (eg. a limiter or divertor target), which is included as the last
+        point of the trace. The length along the field line (connection length) from the starting point is
+        computed during the trace. Field lines inside the LCFS are closed and cannot be traced with this
+        method (see @ref trace_surf). Tracing requires the Runge-Kutta tracer (`settings.trace_type=3`, the
+        default).
+
+        The returned error flag is:
+         - `0`: Success, the trace left the plasma region
+         - `>0`: The maximum number of steps was reached in at least one direction before the trace left
+           the plasma region; the (incomplete) trace is still returned and the flag is the number of steps
+           in the returned trace
+         - `-2`: A step failed away from the boundary of the plasma region
+         - `-3`: The trace stalled (no progress over several steps) away from the boundary of the plasma region
+         - `-4`: The solution is no longer finite (eg. due to a vanishing field)
+         - `-5`: The starting point is not in the plasma region
+         - `-6`: The starting point is inside the LCFS
+         - `-7`: `psi` was not found on the outboard midplane within the plasma region
+
+        Invalid arguments raise `ValueError` instead of returning a negative flag: both or neither of `psi` and
+        `pt`, `psi` inside the LCFS, `pt` with R <= 0, `maxsteps` below 100, or an unknown `direction`. This also
+        applies if a tracer other than Runge-Kutta is selected (`settings.trace_type`), or if `psi` is given when the
+        plasma bounds are not available (eg. no O-point was found, as in a vacuum solution).
+
+        @param psi Starting flux surface \f$\hat{\psi}\f$ (outside the LCFS); the starting point is the
+        first location on the outboard midplane (\f$ Z = Z_{axis} \f$) moving outward from the O-point where
+        this value is reached
+        @param pt Starting point [R,Z] (used instead of `psi`)
+        @param direction Direction of tracing: 'forward' (along \f$ B \f$), 'backward' (against \f$ B \f$),
+        or 'both' (both directions joined at the starting point, ordered from the backward end to the forward end)
+        @param maxsteps Maximum number of tracer steps in each direction (at least 100)
+        @param full_output Also return a dictionary with the starting point used ('psi': \f$\hat{\psi}\f$, or None if
+        the plasma bounds are not available, 'pt': [R,Z])
+        @result Points on the field line [:,2], length along the field line from the starting point [:] (negative
+        in the backward direction) [m], error flag (see above), dictionary (if `full_output`); the points and
+        lengths are `None` if the error flag is negative
+        '''
+        if (psi is None) == (pt is None):
+            raise ValueError('Exactly one of "psi" or "pt" must be specified')
+        directions = {'forward': (1,), 'backward': (-1,), 'both': (-1, 1)}
+        if direction not in directions:
+            raise ValueError('Invalid "direction", must be one of "forward", "backward", or "both"')
+        maxsteps = int(maxsteps)
+        if maxsteps < 100:
+            raise ValueError('"maxsteps" must be at least 100')
+        if psi is not None:
+            if self.psi_convention == 0:
+                psi = 1.0-psi
+            if psi >= 0.0:
+                raise ValueError('Requested flux surface is inside the LCFS')
+            psi_start = c_double(psi)
+            pt_start = numpy.array([-1.0, 0.0], dtype=numpy.float64)
+        else:
+            psi_start = c_double(0.0)
+            pt_start = numpy.array(pt, dtype=numpy.float64)
+            if pt_start.shape != (2,):
+                raise ValueError('"pt" must be a two element array [R,Z]')
+            if pt_start[0] <= 0.0:
+                raise ValueError('"pt" must have R > 0')
+        error_string = self._oft_env.get_c_errorbuff()
+        traces = {}
+        hit_maxsteps = False
+        error_flag = 0
+        for dir_val in directions[direction]:
+            # The first trace maps "psi" to a starting point, which later traces reuse
+            points = numpy.zeros((maxsteps+2,4), dtype=numpy.float64)
+            npoints = c_int()
+            status = c_int()
+            tokamaker_trace_fl(self._equil_ptr,ctypes.byref(psi_start),pt_start,c_int(dir_val),c_int(maxsteps),points,
+                               ctypes.byref(npoints),ctypes.byref(status),error_string)
+            if error_string.value != b'':
+                raise ValueError(error_string.value.decode())
+            if status.value == -1:
+                hit_maxsteps = True
+            elif status.value != 1:
+                error_flag = status.value
+                break
+            traces[dir_val] = points[:npoints.value,1:]
+        if error_flag < 0:
+            pts = None
+            l_par = None
+        else:
+            if direction == 'both':
+                result = numpy.vstack((traces[-1][:0:-1,:], traces[1]))
+            else:
+                result = traces[directions[direction][0]]
+            pts = numpy.ascontiguousarray(result[:,:2])
+            l_par = numpy.ascontiguousarray(result[:,2])
+            if hit_maxsteps:
+                error_flag = pts.shape[0]-1
+        if full_output:
+            psi_out = psi_start.value
+            if abs(psi_out) > 1.E98: # Plasma bounds not available
+                psi_out = None
+            elif self.psi_convention == 0:
+                psi_out = 1.0-psi_out
+            info = {'psi': psi_out, 'pt': pt_start.copy()}
+            return pts, l_par, error_flag, info
+        return pts, l_par, error_flag
+
     def get_xpoints(self):
         '''! Get X-points
 
@@ -4124,7 +4364,7 @@ class TokaMaker_equilibrium():
             raise Exception(error_string.value)
         return eig_vals[:,0], eig_vecs
 
-    def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7):
+    def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7, ip_sign=1, keep=None):
         r'''! Save current equilibrium to gEQDSK format
 
         @param filename Filename to save equilibrium to
@@ -4138,8 +4378,20 @@ class TokaMaker_equilibrium():
         @param truncate_eq Truncate equilibrium at `lcfs_pad`, if `False` \f$ q(\hat{\psi} > 1-pad) = q(1-pad) \f$
         @param limiter_file File containing limiter contour to use instead of TokaMaker limiter
         @param lcfs_pressure Plasma pressure on the LCFS (zero by default)
-        @param cocos COCOS version. (Only 2 or 7 supported. COCOS=7 is the default.)
+        @param cocos COCOS index of the file (1-8 or 11-18; default 7, TokaMaker's native convention). The native
+                     writer writes COCOS 7; any other index is converted from it in Python
+                     (`cocos.convert_geqdsk`)
+        @param ip_sign +1 (default), or -1 to write the mirror state with the plasma current reversed
+                       (`cocos.reverse_ip`, applied before the conversion), since the solver requires
+                       \f$I_p > 0\f$
+        @param keep Conversion rule when \f$\phi\f$ changes direction (`cocos.transform_factors`): `"lab"`
+                    keeps the physical directions of \f$I_p\f$ and \f$B_0\f$, `"numeric_signs"` keeps their
+                    numerical signs. `None` (default) means `"lab"`, except for `cocos=2` with `ip_sign=+1`,
+                    which keeps the earlier output of this option (\f$\psi\f$, \f$P'\f$ and \f$FF'\f$
+                    negated; \f$F\f$, \f$B_0\f$, \f$I_p\f$ and \f$q\f$ kept), identical to
+                    `keep="numeric_signs"`
         '''
+        fortran_cocos, convert_keep = _writer_plan(cocos, ip_sign, keep)
         cfilename = self._oft_env.path2c(filename)
         lim_filename = self._oft_env.path2c(limiter_file)
         if len(run_info) > 40:
@@ -4155,14 +4407,15 @@ class TokaMaker_equilibrium():
             zbounds += numpy.r_[-1.0,1.0]*dr*0.05
         if rcentr is None:
             rcentr = -1.0
-        if cocos not in [2, 7]:
-            raise Exception('Unsupported COCOS version. Only supported versions are 2 or 7.')
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_save_eqdsk(self._equil_ptr,cfilename,c_int(nr),c_int(nz),rbounds,zbounds,crun_info,c_double(lcfs_pad),c_double(rcentr),c_bool(truncate_eq),lim_filename,lcfs_pressure,cocos,error_string)
+        tokamaker_save_eqdsk(self._equil_ptr,cfilename,c_int(nr),c_int(nz),rbounds,zbounds,crun_info,c_double(lcfs_pad),c_double(rcentr),c_bool(truncate_eq),lim_filename,lcfs_pressure,fortran_cocos,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+        if convert_keep is not None:
+            _rewrite_native_geqdsk(filename,int(cocos),ip_sign,convert_keep)
 
-    def save_ifile(self,filename,npsi=129,ntheta=257,lcfs_pad=0.01,lcfs_pressure=0.0,pack_lcfs=True,single_precision=False,profile_derivs=False,psi_bounds=False,axis_pack=0.0):
+    def save_ifile(self,filename,npsi=129,ntheta=257,lcfs_pad=0.01,lcfs_pressure=0.0,pack_lcfs=True,single_precision=False,profile_derivs=False,psi_bounds=False,axis_pack=0.0,
+                   theta_sampling='uniform',psi_nodes=None,adaptive_weight=0.5):
         r'''! Save current equilibrium to iFile format
 
         @param filename Filename to save equilibrium to
@@ -4177,10 +4430,55 @@ class TokaMaker_equilibrium():
         @param axis_pack Normalized flux of the innermost surface, with the spacing growing by about 1.5 per surface away from
         the axis (\f$\le 0\f$: off); this uses about \f$\log_{1.5}(f_1/\mathrm{axis\_pack})\f$ of the `npsi` surfaces, with
         \f$f_1 = 2/(n_\psi-1)\f$ if `pack_lcfs` and \f$1/(n_\psi-1)\f$ otherwise
+        @param theta_sampling Poloidal sampling of each surface: `'uniform'` (default: uniform polar angle about the magnetic
+        axis, as in earlier versions) or `'adaptive'` (point density per unit arc length of the outermost surface
+        \f$\propto 1/L + c\,(|\kappa| + |d\ln|\nabla\psi|/dl|)/(\Theta + \Lambda)\f$, i.e. arc length equidistributed together
+        with the turning angle of the surface, \f$\Theta = \oint|\kappa|dl\f$, and the variation of \f$\ln|\nabla\psi|\f$,
+        \f$\Lambda = \oint|d\ln|\nabla\psi||\f$, the two quantities the integrand of \f$q\f$ varies with; near an X-point this
+        grades the points like \f$\delta\sinh u\f$ about the point closest to it, \f$\delta\f$ the distance of the surface from
+        the X-point; the polar angles found on the outermost surface, the one closest to any X-point, are used on every
+        surface, so lines of constant poloidal index stay rays from the axis and vary smoothly from surface to surface, which
+        codes that fit a spline in (\f$\psi\f$, label) across surfaces need (e.g. GPEC's bicubic spline; angles chosen
+        surface by surface spoil it and are not offered). It needs no X-point or shape information, so it applies unchanged
+        to diverted, double-null and limited plasmas). Points lie on their flux surfaces in both modes and the first point stays at
+        \f$\theta=0\f$ (outboard midplane). `'adaptive'` needs the contour surface method and a solved equilibrium (it has no
+        field-line tracer path; an error is raised otherwise). For codes that integrate along the file's poloidal label (e.g.
+        GPEC), `ntheta` \f$\approx\f$ 513 with `'adaptive'` resolves \f$q\f$ near the separatrix that uniform angles need
+        \f$\gtrsim\f$ 2049 points for. On a DIII-D-like equilibrium the relative error of \f$q\f$ computed from the file's points at
+        normalized flux 0.9999 with `'adaptive'` levels off near \f$10^{-6}\f$ from `ntheta` \f$\approx\f$ 257 instead of
+        falling further (cause not yet understood)
+        @param psi_nodes Explicit radial nodes in normalized flux (0 at the axis, first node 0, strictly increasing, last node
+        \f$< 1\f$; keep a small pad below 1, as for `lcfs_pad`). Overrides `npsi`, `lcfs_pad`, `pack_lcfs` and `axis_pack`;
+        see @ref OpenFUSIONToolkit.TokaMaker.util.ifile_psi_nodes_geometric "ifile_psi_nodes_geometric" for nodes geometric in
+        \f$1-\hat\psi\f$ toward the LCFS
+        @param adaptive_weight Adaptive sampling only: weight \f$c \ge 0\f$ of the shape terms (default 0.5). A share
+        \f$c/(1+c)\f$ of the points follows the turning angle and \f$\ln|\nabla\psi|\f$, so the spacing along smooth parts of a
+        surface is at most \f$1+c\f$ times that of uniform arc length (1.5 for the default). Safeguards for extreme settings
+        (reference surface within \f$\sim 10^{-6}\f$ of the separatrix in normalized flux, large \f$c\f$): no polar-angle spacing
+        is smaller than 0.005 of the uniform spacing, and \f$|\nabla\psi|\f$ is floored at \f$10^{-6}\f$ of its surface mean;
+        neither binds in normal use (smallest spacing 0.04 of uniform for the default \f$c\f$ with the last node at 0.9999)
         '''
+        theta_modes = {'uniform': 0, 'adaptive': 1}
+        if theta_sampling not in theta_modes:
+            raise ValueError("theta_sampling must be 'uniform' or 'adaptive' (got {0!r})".format(theta_sampling))
+        if psi_nodes is None:
+            nodes = numpy.zeros((1,), dtype=numpy.float64)
+            npsi_nodes = 0
+        else:
+            nodes = numpy.ascontiguousarray(psi_nodes, dtype=numpy.float64)
+            if nodes.ndim != 1 or nodes.shape[0] < 3:
+                raise ValueError("psi_nodes must be a 1D array of at least 3 values")
+            if nodes[0] != 0.0:
+                raise ValueError("psi_nodes[0] must be 0 (the magnetic axis)")
+            if not numpy.all(numpy.diff(nodes) > 0.0):
+                raise ValueError("psi_nodes must be strictly increasing")
+            if not nodes[-1] < 1.0:
+                raise ValueError("psi_nodes must end inside the LCFS (last node < 1)")
+            npsi_nodes = nodes.shape[0]
         cfilename = self._oft_env.path2c(filename)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_save_ifile(self._equil_ptr,cfilename,npsi,ntheta,lcfs_pad,lcfs_pressure,pack_lcfs,single_precision,profile_derivs,psi_bounds,axis_pack,error_string)
+        tokamaker_save_ifile(self._equil_ptr,cfilename,npsi,ntheta,lcfs_pad,lcfs_pressure,pack_lcfs,single_precision,profile_derivs,psi_bounds,axis_pack,
+                             theta_modes[theta_sampling],adaptive_weight,npsi_nodes,nodes,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
 
