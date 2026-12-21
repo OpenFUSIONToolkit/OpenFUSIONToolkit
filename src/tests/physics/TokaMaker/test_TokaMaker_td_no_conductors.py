@@ -30,7 +30,7 @@ def run_td_noconductor_case(case,mp_q):
     mygs.setup_model(mesh_pts, mesh_lc, reg=mesh_reg, cond_dict=cond_dict, coil_dict=coil_dict, order=2)
     mygs.set_coil_currents({'COIL1': 1.E3})
     mygs.vac_solve()
-    if case == 'vcoil':
+    if case.startswith('vcoil'):
         mygs.set_vcoils({'COIL2': 1.E-3})
     try:
         if case.startswith('wall'):
@@ -38,8 +38,11 @@ def run_td_noconductor_case(case,mp_q):
             mygs.settings.mirror_mode = (case == 'wall_mirror')
             WallModeCircuit(mygs,2)
         else:
-            mygs.setup_td(1.E-3,1.E-13,1.E-11)
-            if case == 'vcoil':
+            # 'vcoil_pre': plasma terms in the preconditioner, set up twice to also replace (delete) its operator
+            pre_plasma = (case == 'vcoil_pre')
+            for _ in range(1+pre_plasma):
+                mygs.setup_td(1.E-3,1.E-13,1.E-11,pre_plasma=pre_plasma)
+            if case.startswith('vcoil'):
                 mygs.step_td(0.0,1.E-3)
     except Exception as e:
         mp_q.put(str(e))
@@ -59,9 +62,11 @@ def test_td_no_conductors():
 
 
 @pytest.mark.coverage
-def test_td_vcoil_only():
-    '''A voltage-driven coil is enough conducting structure for time-dependent setup and a time step to succeed'''
-    result = mp_run(run_td_noconductor_case,('vcoil',))
+@pytest.mark.parametrize('pre_plasma', (False, True))
+def test_td_vcoil_only(pre_plasma):
+    '''A voltage-driven coil is enough conducting structure for time-dependent setup and a time step to succeed, with
+    and without plasma terms in the preconditioner'''
+    result = mp_run(run_td_noconductor_case,('vcoil_pre' if pre_plasma else 'vcoil',))
     assert result == ''
 
 

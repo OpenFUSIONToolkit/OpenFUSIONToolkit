@@ -950,8 +950,8 @@ class(oft_scalar_fem), intent(in) :: self !< Lagrange type for evaluation
 integer(i4), intent(in) :: cell !< Cell for evaluation
 integer(i4), intent(in) :: dof !< Element to evaluate
 real(r8), intent(in) :: f(:) !< Position in cell in logical space
-real(r8), intent(in) :: gop(:,:) !< Gradient of lagrange element (dof) at point (f) [3]
-real(r8), intent(out) :: val(3) !< Cell Jacobian matrix at point (f) [3,4]
+real(r8), intent(in) :: gop(:,:) !< Cell Jacobian matrix at point (f) [3,4]
+real(r8), intent(out) :: val(3) !< Gradient of lagrange element (dof) at point (f) [3]
 real(r8) :: cofs(4),vtmp(3)
 integer(i4) :: ed,etmp(2),fc,ftmp(3),i,ind,finds(16)
 DEBUG_STACK_PUSH

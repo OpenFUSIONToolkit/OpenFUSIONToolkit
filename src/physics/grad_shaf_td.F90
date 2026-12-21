@@ -78,7 +78,8 @@ type, extends(oft_noop_matrix) :: tMaker_td_mat
     integer(4), pointer, dimension(:) :: ax_nodes => NULL() !< List of nodes defining O-point flux
     real(8), pointer, dimension(:,:) :: lim_vals => NULL() !< Basis function values for limiter nodes
     real(8), pointer, dimension(:,:) :: ax_vals => NULL() !< Basis function values for O-point nodes
-    class(oft_matrix), pointer :: mat => NULL() !< Matrix storage
+    class(oft_matrix), pointer :: mat => NULL() !< Plasma contribution to the Jacobian (FE space only)
+    type(oft_tmaker_td_mfop), pointer :: mfop => NULL() !< Time-advance operator (provides vacuum operator and coils)
 contains
     !> Apply the operator
     procedure :: apply_real => apply_gs_mat
@@ -382,15 +383,17 @@ nretry=j-1
 NULLIFY(vals_out)
 CALL self%psi_sol%get_local(vals_out,1)
 CALL self%mfop%gs_equil%psi%restore_local(vals_out)
-CALL self%psi_sol%get_local(vals_out,2)
-! self%mfop%gs_equil%vcontrol_val=vals_out(self%mfop%gs_device%ncoils+1)
-! WRITE(*,'(A,I4,2ES14.6)')'vCHK',0,self%mfop%gs_equil%vcontrol_val/mu0,vals_out(self%mfop%gs_device%ncoils+1)/mu0
-DO i=1,self%mfop%gs_device%ncoils
-    ! WRITE(*,'(A,I4,2ES14.6)')'CHK',i,self%mfop%gs_equil%coil_currs(i)/mu0,vals_out(i)/mu0
-  self%mfop%gs_equil%coil_currs(i)=vals_out(i)
-  CALL self%mfop%gs_equil%psi%add(1.d0,self%mfop%gs_equil%coil_currs(i),self%mfop%gs_device%psi_coil(i)%f)
-  ! +self%mfop%gs_equil%vcontrol_val*self%mfop%gs_device%coil_vcont(i)
-END DO
+IF(self%mfop%gs_device%ncoils>0)THEN ! Coil block only exists in the augmented space
+  CALL self%psi_sol%get_local(vals_out,2)
+  ! self%mfop%gs_equil%vcontrol_val=vals_out(self%mfop%gs_device%ncoils+1)
+  ! WRITE(*,'(A,I4,2ES14.6)')'vCHK',0,self%mfop%gs_equil%vcontrol_val/mu0,vals_out(self%mfop%gs_device%ncoils+1)/mu0
+  DO i=1,self%mfop%gs_device%ncoils
+      ! WRITE(*,'(A,I4,2ES14.6)')'CHK',i,self%mfop%gs_equil%coil_currs(i)/mu0,vals_out(i)/mu0
+    self%mfop%gs_equil%coil_currs(i)=vals_out(i)
+    CALL self%mfop%gs_equil%psi%add(1.d0,self%mfop%gs_equil%coil_currs(i),self%mfop%gs_device%psi_coil(i)%f)
+    ! +self%mfop%gs_equil%vcontrol_val*self%mfop%gs_device%coil_vcont(i)
+  END DO
+END IF
 DEALLOCATE(vals_out)
 !
 IF(j>4)THEN
@@ -829,20 +832,37 @@ subroutine apply_gs_mat(self,a,b)
 class(tMaker_td_mat), intent(inout) :: self !< NL operator object
 class(oft_vector), target, intent(inout) :: a !< Source field
 class(oft_vector), intent(inout) :: b !< Result of metric function
-integer(4) :: i,n
-real(8), pointer, dimension(:) :: avals,bvals
-CALL self%mat%apply(a,b)
-NULLIFY(avals,bvals)
+integer(4) :: i,n,ne
+real(8), pointer, dimension(:) :: avals,bvals,cvals
+class(oft_vector), pointer :: fe_a,fe_b
+DEBUG_STACK_PUSH
+!---Vacuum, conductor, coil, and boundary terms (augmented space if coils are present)
+CALL self%mfop%vac_op%apply(a,b)
+!---Total poloidal flux in the FE space, including coil contributions (as in apply_mfop)
+ne=self%mfop%gs_device%fe_rep%ne
+NULLIFY(avals,bvals,cvals,fe_a,fe_b)
 CALL a%get_local(avals)
-CALL b%get_local(bvals)
-! bvals=bvals+self%lim_vals*avals(self%lim_node)
+DO i=1,self%mfop%gs_device%ncoils
+    CALL self%mfop%gs_device%psi_coil(i)%f%get_local(cvals)
+    avals(1:ne)=avals(1:ne)+avals(ne+i)*cvals
+END DO
+!---Plasma contribution
+CALL self%mfop%gs_device%fe_rep%vec_create(fe_a)
+CALL self%mfop%gs_device%fe_rep%vec_create(fe_b)
+CALL fe_a%restore_local(avals(1:ne))
+CALL self%mat%apply(fe_a,fe_b)
+CALL fe_b%get_local(cvals)
 n=SIZE(self%lim_vals,DIM=2)
 DO i=1,n
-    bvals=bvals+self%lim_vals(:,i)*avals(self%lim_nodes(i))
-    bvals=bvals+self%ax_vals(:,i)*avals(self%ax_nodes(i))
+    cvals=cvals+self%lim_vals(:,i)*avals(self%lim_nodes(i))
+    cvals=cvals+self%ax_vals(:,i)*avals(self%ax_nodes(i))
 END DO
+CALL b%get_local(bvals)
+bvals(1:ne)=bvals(1:ne)+cvals
 CALL b%restore_local(bvals)
-DEALLOCATE(avals,bvals)
+CALL fe_a%delete()
+CALL fe_b%delete()
+DEALLOCATE(avals,bvals,cvals,fe_a,fe_b)
 DEBUG_STACK_POP
 end subroutine apply_gs_mat
 !------------------------------------------------------------------------------
@@ -851,9 +871,10 @@ end subroutine apply_gs_mat
 subroutine delete_gs_mat(self)
 class(tMaker_td_mat), intent(inout) :: self !< NL operator object
 IF(ASSOCIATED(self%mat))THEN
-    CALL self%delete()
+    CALL self%mat%delete()
     DEALLOCATE(self%mat)
 END IF
+NULLIFY(self%mfop)
 IF(ASSOCIATED(self%lim_nodes))DEALLOCATE(self%lim_nodes)
 IF(ASSOCIATED(self%lim_vals))DEALLOCATE(self%lim_vals)
 IF(ASSOCIATED(self%ax_nodes))DEALLOCATE(self%ax_nodes)
@@ -971,14 +992,14 @@ END SUBROUTINE tMaker_td_mfnk_update
 !> Needs docs
 !------------------------------------------------------------------------------
 subroutine build_jop(self,mat,a)
-class(oft_tmaker_td_mfop), intent(inout) :: self
+class(oft_tmaker_td_mfop), target, intent(inout) :: self
 class(tMaker_td_mat), intent(inout) :: mat
 class(oft_vector), target, intent(inout) :: a
 integer(i4) :: i,m,jr,jc,cell
 integer(i4), allocatable :: j(:)
-real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),eta_tmp,eta_source,gs_source,ftmp(3)
+real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),gs_source,ftmp(3)
 real(r8) :: psi_lim,psi_max,psi_tmp,max_tmp,lim_tmp,psi_norm,vcont_val
-real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),lim_loc(:),ax_loc(:)
+real(r8), allocatable :: rop(:),lop(:,:),lim_loc(:),ax_loc(:)
 real(r8), allocatable :: lim_weights(:),ax_weights(:)
 logical :: curved,in_bounds
 real(r8), pointer, dimension(:) :: pol_vals,rhs_vals
@@ -1005,13 +1026,16 @@ END IF
 !------------------------------------------------------------------------------
 IF(.NOT.ASSOCIATED(mat%mat))THEN
     CALL gs_mat_create(self%gs_device%fe_rep,mat%mat)
-    ALLOCATE(mat%lim_nodes(lag_rep%nce),mat%lim_vals(a%n,lag_rep%nce))
-    ALLOCATE(mat%ax_nodes(lag_rep%nce),mat%ax_vals(a%n,lag_rep%nce))
+    ALLOCATE(mat%lim_nodes(lag_rep%nce),mat%lim_vals(lag_rep%ne,lag_rep%nce))
+    ALLOCATE(mat%ax_nodes(lag_rep%nce),mat%ax_vals(lag_rep%ne,lag_rep%nce))
+    mat%lim_vals=0.d0
+    mat%ax_vals=0.d0
 ELSE
     CALL mat%mat%zero
     mat%lim_vals=0.d0
     mat%ax_vals=0.d0
 END IF
+mat%mfop=>self
 NULLIFY(pol_vals)
 CALL a%get_local(pol_vals)
 !---Update plasma boundary
@@ -1060,16 +1084,16 @@ CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
 !------------------------------------------------------------------------------
 ! Operator integration
 !------------------------------------------------------------------------------
-!$omp parallel private(j,rop,gop,det,lop,curved,goptmp,m,vol,jc,jr,pt,psi_tmp, &
-!$omp in_bounds,eta_tmp,eta_source,gs_source,lim_loc,ax_loc,cut_pts,cut_wts,qpts,qwts,nq)
+!$omp parallel private(j,rop,det,lop,curved,goptmp,m,vol,jc,jr,pt,psi_tmp, &
+!$omp in_bounds,gs_source,lim_loc,ax_loc,cut_pts,cut_wts,qpts,qwts,nq)
 allocate(j(lag_rep%nce)) ! Local DOF and matrix indices
-allocate(rop(lag_rep%nce),gop(3,lag_rep%nce)) ! Reconstructed gradient operator
+allocate(rop(lag_rep%nce))
 allocate(lop(lag_rep%nce,lag_rep%nce),lim_loc(lag_rep%nce),ax_loc(lag_rep%nce))
 ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 !$omp do schedule(static)
 !ordered
 do i=1,mesh%nc
-    ! IF(mesh%reg(i)==1)CYCLE
+    IF(mesh%reg(i)/=1)CYCLE ! Plasma terms only (vacuum and conductor terms are in vac_op)
     !---Get local to global DOF mapping
     call lag_rep%ncdofs(i,j)
     !---Get local reconstructed operators
@@ -1078,24 +1102,20 @@ do i=1,mesh%nc
         call mesh%jacobian(i,lag_rep%quad%pts(:,m),goptmp,vol)
         det=vol*lag_rep%quad%wts(m)
         pt=mesh%log2phys(i,lag_rep%quad%pts(:,m))
-        eta_tmp=0.d0; psi_tmp=0.d0
+        psi_tmp=0.d0
         do jc=1,lag_rep%nce ! Loop over degrees of freedom
             call oft_blag_eval(lag_rep,i,jc,lag_rep%quad%pts(:,m),rop(jc))
-            call oft_blag_geval(lag_rep,i,jc,lag_rep%quad%pts(:,m),gop(:,jc),goptmp)
             psi_tmp=psi_tmp+pol_vals(j(jc))*rop(jc)
         end do
-        eta_source=0.d0; gs_source=0.d0
-        IF(mesh%reg(i)==1)THEN
-            IF(.NOT.clipped)THEN ! Point test (cut cells: source terms added below)
-                in_bounds=gs_test_bounds(self%gs_equil,pt).AND.(psi_tmp>self%gs_equil%plasma_bounds(1))
-                IF(in_bounds)THEN
-                    gs_source=self%dt*(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
-                    + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
-                END IF
+        gs_source=0.d0
+        IF(.NOT.clipped)THEN ! Point test (cut cells: source terms added below)
+            in_bounds=gs_test_bounds(self%gs_equil,pt).AND.(psi_tmp>self%gs_equil%plasma_bounds(1))
+            IF(in_bounds)THEN
+                gs_source=self%dt*(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
+                + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
             END IF
-        ELSE IF(mesh%reg(i)>1.AND.(self%eta_reg(mesh%reg(i))>0.d0))THEN
-            eta_source=1.d0/self%eta_reg(mesh%reg(i)) !eta_tmp
         END IF
+        IF(gs_source==0.d0)CYCLE ! No plasma here (psi_norm may be zero without a plasma)
         !---Compute local matrix contributions
         do jr=1,lag_rep%nce
             ax_loc(jr) = ax_loc(jr) + &
@@ -1103,15 +1123,14 @@ do i=1,mesh%nc
             lim_loc(jr) = lim_loc(jr) + &
               rop(jr)*gs_source*(1.d0-(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm)*det/(pt(1)+gs_epsilon)
             do jc=1,lag_rep%nce
-            lop(jr,jc) = lop(jr,jc) + (self%dt*DOT_PRODUCT(gop(1:2,jr),gop(1:2,jc)) &
-                + rop(jr)*rop(jc)*(eta_source-gs_source))*det/(pt(1)+gs_epsilon)
+            lop(jr,jc) = lop(jr,jc) - rop(jr)*rop(jc)*gs_source*det/(pt(1)+gs_epsilon)
             end do
         end do
     end do
     !---Plasma source terms with cut cells: points of the plasma part of the cell; quadrature weights held fixed.
     !   Where psi is at or below psi_LCFS the residual holds the flux functions at their LCFS values (apply_mfop),
     !   so it does not vary with psi there and those points add nothing.
-    IF(clipped.AND.(mesh%reg(i)==1))THEN
+    IF(clipped)THEN
         CALL gs_plasma_cell_quad(self%gs_equil,i,rule,pol_vals,cut_pts,cut_wts,nq,qpts,qwts)
         DO m=1,nq
             CALL mesh%jacobian(i,qpts(:,m),goptmp,vol)
@@ -1125,6 +1144,7 @@ do i=1,mesh%nc
             IF(psi_tmp<=self%gs_equil%plasma_bounds(1))CYCLE
             gs_source=self%dt*(self%p_scale*pt(1)*pt(1)*self%P%Fpp(psi_tmp) &
               + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
+            IF(gs_source==0.d0)CYCLE
             DO jr=1,lag_rep%nce
                 ax_loc(jr) = ax_loc(jr) + &
                   rop(jr)*gs_source*(psi_tmp-self%gs_equil%plasma_bounds(1))/psi_norm*det/(pt(1)+gs_epsilon)
@@ -1161,16 +1181,10 @@ do i=1,mesh%nc
     END DO
     !!$omp end ordered
 end do
-deallocate(j,rop,gop,lop,lim_loc,ax_loc,cut_pts,cut_wts)
+deallocate(j,rop,lop,lim_loc,ax_loc,cut_pts,cut_wts)
 !$omp end parallel
 DEALLOCATE(pol_vals,lim_weights,ax_weights)
-CALL set_bcmat(self%gs_device,mat%mat)
-!---Replace axis slave rows with regularity constraints
-IF(self%gs_device%axis_ncons>0)THEN
-    CALL self%gs_device%axis_constrain_mat(mat%mat)
-    mat%lim_vals(self%gs_device%axis_cons_dof,:)=0.d0
-    mat%ax_vals(self%gs_device%axis_cons_dof,:)=0.d0
-END IF
+!---Axis slave rows of the plasma terms are zero (condensed above): the constraint rows come from vac_op
 ! !---Set diagonal entries for dirichlet rows
 ! ALLOCATE(lop(1,1),j(1))
 ! lop(1,1)=1.d0
@@ -1181,7 +1195,7 @@ END IF
 ! END DO
 ! DEALLOCATE(j,lop)
 !---Assemble matrix
-CALL a%new(oft_lag_vec)
+CALL lag_rep%vec_create(oft_lag_vec)
 CALL mat%mat%assemble(oft_lag_vec)
 CALL oft_lag_vec%delete
 DEALLOCATE(oft_lag_vec)

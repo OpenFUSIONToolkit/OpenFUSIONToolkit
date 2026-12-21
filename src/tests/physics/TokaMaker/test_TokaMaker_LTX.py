@@ -117,6 +117,12 @@ def run_LTX_case(fe_order,test_type,mp_q):
         dtheta = np.diff(np.r_[theta[-1],2.0*np.pi])
         info['adapt_dtheta_ratio'] = np.max(dtheta)/np.min(dtheta)
         info['adapt_qgeom_err'] = np.max(np.abs(ifile_q_geom(mygs,ifile_a)/ifile_a['q'][1:]-1.0))
+        # A limited plasma is not projected onto the LCFS: the length is that of the requested psi_hat=0.99 surface
+        _, _, _, dl_99, _, _ = mygs.get_q(np.r_[0.99],compute_geo=True)
+        _, _, _, dl_lcfs, _, _ = mygs.get_q(np.r_[1.0],compute_geo=True)
+        surf_99 = mygs.trace_surf(0.99)
+        info['dl_99_surf_err'] = abs(dl_99/np.sum(np.linalg.norm(surf_99-np.roll(surf_99,1,axis=0),axis=1))-1.0)
+        info['dl_99_lcfs_ratio'] = dl_99/dl_lcfs
         mp_q.put([info])
         oftpy_dump_cov()
         return
@@ -191,7 +197,8 @@ LTX_ADAPT_QGEOM_TOL = 4.E-4
 
 def test_LTX_ifile_limited():
     '''i-file of the limited LTX equilibrium: the default writes the same bytes as uniform angles; adaptive sampling
-    works without an X-point (points on their surfaces, increasing angles shared by all surfaces, mild packing, q agrees)'''
+    works without an X-point (points on their surfaces, increasing angles shared by all surfaces, mild packing, q agrees);
+    get_q LCFS outputs of a surface inside the LCFS of a limited plasma describe that surface (no projection)'''
     results = mp_run(run_LTX_case,(2,'ifile_limited'))
     assert results is not None
     assert not results[0]['diverted']
@@ -201,6 +208,9 @@ def test_LTX_ifile_limited():
     assert results[0]['adapt_theta_shared'] < 1.E-9
     assert results[0]['adapt_dtheta_ratio'] < LTX_ADAPT_DTHETA_RATIO_MAX
     assert results[0]['adapt_qgeom_err'] < LTX_ADAPT_QGEOM_TOL
+    # Not projected onto the LCFS (ratio 0.988 at order 2)
+    assert results[0]['dl_99_surf_err'] < 1.E-10
+    assert results[0]['dl_99_lcfs_ratio'] < 0.995
 
 
 @pytest.mark.coverage
