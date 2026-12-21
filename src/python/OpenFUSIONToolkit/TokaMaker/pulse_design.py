@@ -5466,14 +5466,14 @@ class TokaMaker_TORAX:
         return plot_PLH_components(self, save_path=save_path, display=display)
 
     def plot_disruptivity_limits(self, scale='linear', save_path=None, display=True, limits=None):
-        r'''! Plot disruptivity-proxy limits (Greenwald density, Maris density/radiation
+        r'''! Plot disruptivity-proxy limits (Greenwald density, Maris density
         limit, Troyon beta, q95, q0, Tobin Vertical Stability) for the current run, real-units 2x3 grid.
         @param scale 'linear' or 'log' y-axis scale, applied to every subplot.
         '''
         return plot_disruptivity_limits(self, scale=scale, save_path=save_path, display=display, limits=limits)
 
     def plot_disruptivity_limits_subset(self, keys, title, scale='linear', save_path=None, display=True, limits=None):
-        r'''! Plot a subset of disruptivity-proxy limits (Greenwald density, Maris density/radiation 
+        r'''! Plot a subset of disruptivity-proxy limits (Greenwald density, Maris density 
         limit, Troyon beta, q95, q0, Tobin Vertical Stability) for the current run, real-units
         @param scale 'linear' or 'log' y-axis scale, applied to every subplot.
         @param save_path Path to save the plot, if None the plot is not saved.
@@ -5482,7 +5482,7 @@ class TokaMaker_TORAX:
         return plot_disruptivity_limits_subset(self, keys, title, scale=scale, save_path=save_path, display=display, limits=limits)
 
     def print_disruptivity_limits(self, limits=None):
-        r'''! Print disruptivity-proxy limits (Greenwald density, Maris density/radiation 
+        r'''! Print disruptivity-proxy limits (Greenwald density, Maris density 
         limit, Troyon beta, q95, q0, Tobin Vertical Stability) for the current run, real-units.
         '''
         return print_disruptivity_limits(self, limits=limits)
@@ -7928,7 +7928,6 @@ def compute_disruptivity_limits(tt):
                                   'worst': worst, 'shade': shade, 'peak': float(value[i_peak]), 'peak_time': float(tm[i_peak])}
  
     add_limit_units('n_e_line', 'n_e (line avg)', s['n_e_line_avg'] * 1e-20, s['n_GW'] * 1e-20, '1e20 m^-3')
-    add_limit_units('n_e_vol', 'n_e (vol avg)', s['n_e_vol_avg'] * 1e-20, s['n_GW'] * 1e-20, '1e20 m^-3')
     add_limit_units('LDL25', 'LDL25', s['LDL25'], np.nan, '-')
     add_limit_units('HDL25', 'HDL25', s['HDL25'], np.nan, '-')
     add_limit_units('troyon', 'beta_N', s['beta_N_tm'], s['beta_N_troyon'], '%')
@@ -7936,12 +7935,20 @@ def compute_disruptivity_limits(tt):
     add_limit_units('q0', 'q0', s['q0_tm'], 1.0, '-', worst='min', shade=False)
     add_limit_units('vde', "-F'_z", s['vs_margin'], 0.0, 'N/m', worst='min')
 
-    return {'tm_times': tm, 'all_limits_units': all_limits_units, 'in_h_mode': np.asarray(s['confinement_mode'])}
+    # H-mode flag at each tm_time from the TORAX confinement mode at the nearest step, so short
+    # L-mode dips inside H-mode select the L-mode metric
+    try:
+        mode = tt._data_tree['model_state/pedestal'].confinement_mode.sel(time=tm, method='nearest')
+        in_h_mode = np.isin(mode.values.astype(int), [int(ConfinementMode.H_MODE), int(ConfinementMode.TRANSITIONING_TO_H_MODE)])
+    except Exception:
+        in_h_mode = np.asarray(s['confinement_mode'])
+
+    return {'tm_times': tm, 'all_limits_units': all_limits_units, 'in_h_mode': in_h_mode}
 
 #### Helper functions to allow functions to be called with just the TokaMaker_TORAX instance ####
 def plot_disruptivity_limits(tt, scale='linear', save_path=None, display=True, limits=None):
     r'''! Compute and plot disruptivity-proxy limits (Greenwald density, Maris
-    density/radiation limit, Troyon beta, q95, q0, Tobin Vertical Stability) on a 2x3 grid.
+    density limit, Troyon beta, q95, q0, Tobin Vertical Stability) on a 2x3 grid.
 
     @param tt TokaMaker_TORAX instance.
     @param scale 'linear' or 'log' y-axis scale, applied to every subplot.
@@ -8107,7 +8114,7 @@ def _show_plots_units(limits, scale='linear', save_path=None, display=True):
     if scale not in ('linear', 'log'):
         raise ValueError("scale must be 'linear' or 'log'")
 
-    groups = [(['n_e_line', 'n_e_vol'], 'Greenwald density'), (['LDL25', 'HDL25'], 'Maris LDL/HDL metrics'),
+    groups = [(['n_e_line'], 'Greenwald density'), (['LDL25', 'HDL25'], 'Maris LDL/HDL metrics'),
               (['troyon'], 'Troyon beta limit'), (['q95'], 'q95'), (['q0'], 'q0'), (['vde'], 'Vertical stability')]
 
     fig, axes = plt.subplots(2, 3, figsize=(15, 8))

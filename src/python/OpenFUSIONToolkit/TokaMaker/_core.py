@@ -17,7 +17,7 @@ from warnings import warn
 import numpy
 from scipy.linalg import lu_factor, lu_solve
 from ._interface import *
-from .util import eval_green
+from .util import eval_green_matrix
 from scipy.spatial import cKDTree
 from .cocos import _writer_plan, _rewrite_native_geqdsk
 from ..fe import Lagrange_2D_field_interpolator
@@ -2856,7 +2856,7 @@ class TokaMaker():
 
     def _mutual_inductance(self, R1, Z1, R2, Z2):
         r'''! Mutual inductance between two coaxial circular filaments.
-        Use Green's-function evaluator (util.eval_green, Carlson elliptic integrals)
+        Use Green's-function evaluator (util.eval_green_matrix, Carlson elliptic integrals)
         
         @param R1, Z1 Major radius / vertical position of the first filament(s) [m], shape [n,1].
         @param R2, Z2 Major radius / vertical position of the second filament(s) [m], shape [1,m].
@@ -2867,9 +2867,9 @@ class TokaMaker():
         R2 = numpy.ravel(R2)
         Z2 = numpy.ravel(Z2)
         x1 = numpy.stack([R1, Z1], axis=1)
-        M = numpy.zeros((R1.shape[0], R2.shape[0]))
-        for j in range(R2.shape[0]):
-            M[:, j] = -2 * numpy.pi * eval_green(x1, numpy.array([R2[j], Z2[j]]))
+        x2 = numpy.stack([R2, Z2], axis=1)
+        M = eval_green_matrix(x1, x2)
+        M *= -2 * numpy.pi
         return M
 
     def _self_inductance_ring(self, R, area):
