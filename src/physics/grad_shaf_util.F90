@@ -1770,6 +1770,8 @@ ALLOCATE(zout(nr))
 ALLOCATE(ftrace(nr),psi_q(nr))
 do j=1,nr
   psi_surf = x2 - xr*((j-1)/REAL(nr-1,8))
+  ! x2 - xr can round to just outside x1, where profiles evaluate to zero
+  IF(j==nr)psi_surf = x1
   psi_trace = psi_surf
   IF((.NOT.do_truncate).AND.((psi_trace-x1)/xr<psi_pad))psi_trace = x1 + xr*psi_pad
   psi_q(j)=psi_trace
@@ -1817,6 +1819,7 @@ do j=1,nr
   ! Trace contour
   !------------------------------------------------------------------------------
   psi_surf = x2 - xr*((j-1)/REAL(nr-1,8))
+  IF(j==nr)psi_surf = x1
   psi_trace = psi_surf
   IF((.NOT.do_truncate).AND.((psi_trace-x1)/xr<psi_pad))psi_trace = x1 + xr*psi_pad
   IF((psi_trace-x1)/xr<0.02d0)THEN ! Use higher tracing tolerance near the LCFS
