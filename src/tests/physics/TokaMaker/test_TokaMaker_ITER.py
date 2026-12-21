@@ -200,12 +200,12 @@ def test_ITER_anderson(order):
     exp_dict = {key: val for key, val in ITER_eq_dict.items() if key in results[0]}
     assert len(exp_dict) >= 15
     assert validate_dict(results,exp_dict)
-    # A depth of INT_MAX (history storage bounded by `maxits`) converges
+    # The largest depth allowed (`gs_aa_max_depth`) converges
     assert 0 < results[0]['nl_its_aa_max'] < results[0]['nl_its_picard']
 
 
 # Plain Picard iteration (aa_depth = 0) on the ITER reference case, from upstream main before Anderson acceleration
-# was added (908e12c): iteration count and values must be reproduced to round-off
+# was added (908e12c, Linux x86-64 build)
 ITER_picard_ref = {
     2: {'nl_its': 24, 'Ip': 15599997.575578501, 'W_MHD': 242986103.18114322, 'q_0': 0.8232155456262024,
         'q_95': 2.760416433720309, 'l_i': 0.9053431180692244, 'kappa': 1.8728406536913054,
@@ -243,13 +243,20 @@ def run_ITER_picard_reference(fe_order,mp_q):
 @pytest.mark.parametrize("order", (2,3))
 def test_ITER_picard_reference(order):
     '''With `aa_depth = 0` the solver reproduces the plain under-relaxed Picard iteration used before Anderson
-    acceleration was added: same iteration count and the same equilibrium to round-off'''
+    acceleration was added
+
+    The iteration count identifies the iteration: the plain iteration takes 24 (order 2) and 23 (order 3) iterations,
+    the accelerated one (depths 3 to 7) 11 to 12. The values check that the equilibrium is the same, to the tolerance
+    used for the comparison with the accelerated iteration (`test_ITER_anderson`). They are not compared to round-off,
+    as rounding differs between platforms and is amplified by the nonlinear iteration (on macOS ARM `W_MHD` differs by
+    4E-6, more than the 5E-7 to 1E-6 between the plain and the accelerated iteration on this case).
+    '''
     results = mp_run(run_ITER_picard_reference,(order,),timeout=90)
     assert results is not None
     exp = ITER_picard_ref[order]
     assert results[0]['nl_its'] == exp['nl_its']
-    for key, val in exp.items():
-        assert abs(results[0][key]-val) <= 1.E-9*abs(val), key
+    errs = {key: abs(results[0][key]-val)/abs(val) for key, val in exp.items() if key != 'nl_its'}
+    assert all(err < 1.E-4 for err in errs.values()), errs
 
 
 def ITER_consistency(mygs):
