@@ -33,7 +33,7 @@ oft_in_template = """
 """
 
 def run_plan(mesh_type, nlevels, order, nthreads):
-    '''Run test case and return (valid flags, plan sizes, operator hashes)'''
+    '''Run test case and return (valid flags, plan sizes, operator hashes, team size, mass matrix error)'''
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
         fid.write(oft_in_template.format(mesh_type, nlevels, order, nthreads))
@@ -41,18 +41,25 @@ def run_plan(mesh_type, nlevels, order, nthreads):
     with open('asm_plan.results', 'r') as fid:
         valid = fid.readline().split()
         sizes = [int(val) for val in fid.readline().split()]
+        nteam = int(fid.readline())
+        mop_err = float(fid.readline())
         hashes = [fid.readline().strip() for _ in range(5)]
-    return valid, sizes, hashes
+    return valid, sizes, hashes, nteam, mop_err
 
 @pytest.mark.parametrize("mesh_type", (1, 2))
 @pytest.mark.parametrize("order", (1, 3))
 def test_asm_plan(mesh_type, order):
     '''Plans are valid and assembled operators are bitwise identical for any number of threads'''
-    results = [run_plan(mesh_type, 2, order, nthreads) for nthreads in (1, 2, 4, 4)]
-    for valid, sizes, _ in results:
+    thread_counts = (1, 2, 4, 4)
+    results = [run_plan(mesh_type, 2, order, nthreads) for nthreads in thread_counts]
+    for nthreads, (valid, sizes, _, nteam, mop_err) in zip(thread_counts, results):
         assert valid == ['T', 'T']
         assert sizes[0] > 1
         assert sizes[1] > sizes[0]
+        # The run must actually use the requested threads
+        assert nteam == nthreads
+        # Agrees with a serial assembly in cell order (summation order differs)
+        assert mop_err < 1.E-13
     for result in results[1:]:
         assert result[1] == results[0][1]
         assert result[2] == results[0][2]
