@@ -364,14 +364,14 @@ con_map = {
 
 
 def _linearization_mode(setting):
-    '''Linearization mode (`None`, `'newton'` or `'frozen'`) of a `linearized_jacobian`/`linearized_fit` setting'''
-    if (setting is False) or (setting is None):
-        return None
-    if (setting is True) or (setting == 'newton'):
-        return 'newton'
-    if setting == 'frozen':
-        return 'frozen'
-    raise ValueError('Invalid linearization "{0}", must be False, True, "newton" or "frozen"'.format(setting))
+    '''Linearization mode (`None`, `'newton'` or `'frozen'`) of a `linearized_jacobian`/`linearized_fit` setting
+
+    A string selects the mode by name; any other value by its truth value (`'newton'` if true).'''
+    if isinstance(setting, str):
+        if setting in ('newton', 'frozen'):
+            return setting
+        raise ValueError('Invalid linearization "{0}", must be "newton" or "frozen" (or a boolean)'.format(setting))
+    return 'newton' if setting else None
 
 
 class tokamaker_recon_settings:

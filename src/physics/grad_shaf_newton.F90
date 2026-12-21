@@ -715,12 +715,32 @@ ELSE
 END IF
 !---Row 2: pressure target (priority as in the Picard step)
 IF((equil%R0_target>0.d0).AND.(.NOT.self%soft))THEN
-  CALL add_point_grad(rows%g(:,2),pt,[1.d0,0.d0])
+  ! With coil fits the Picard row holds d(f)/dR = 0 for f = psi - vcontrol*psi_vcont + gp*psi_vcont, as the fit
+  ! replaces the provisional vcontrol gp of the 3x3 solve: gp = 0 without a Z0 target, otherwise gp is also set
+  ! by the Z0 row d(f)/dZ = 0. Eliminating gp from the two rows leaves the single row
+  ! psi_vcont_Z(pt)*d(f)/dR - psi_vcont_R(pt)*d(f)/dZ = 0 (the point is fixed with both targets)
+  IF(self%fit_coils.AND.(equil%Z0_target>-1.d98))THEN
+    gsum=0.d0
+    CALL add_point_grad(gsum,pt,[1.d0,0.d0])
+    gpsi(1)=DOT_PRODUCT(gsum,self%psi_vcont)
+    gsum=0.d0
+    CALL add_point_grad(gsum,pt,[0.d0,1.d0])
+    gpsi(2)=DOT_PRODUCT(gsum,self%psi_vcont)
+    CALL add_point_grad(rows%g(:,2),pt,[gpsi(2),-gpsi(1)])
+  ELSE
+    CALL add_point_grad(rows%g(:,2),pt,[1.d0,0.d0])
+  END IF
   rows%c0(2)=DOT_PRODUCT(rows%g(:,2),self%psi0)
-  ! Without a Z0 target the point follows the O-point vertically: d(psi_R)(pt) + psi_RZ(pt)*dZ_o
-  IF(equil%Z0_target<-1.d98)CALL add_opoint_motion(rows%g(:,2),2)
-  ! With coil fits the row ignores the vcontrol flux (zero in the Picard row, then set by the fit)
   IF(self%fit_coils)rows%ca(2,ig)=-DOT_PRODUCT(rows%g(:,2),self%psi_vcont)
+  ! Without a Z0 target the point follows the O-point (of the total psi) vertically:
+  ! d(f_R)(pt) + f_RZ(pt)*dZ_o, with f = psi - vcontrol*psi_vcont with coil fits
+  IF(equil%Z0_target<-1.d98)THEN
+    IF(self%fit_coils)THEN
+      CALL add_opoint_motion(rows%g(:,2),2,self%gamma0)
+    ELSE
+      CALL add_opoint_motion(rows%g(:,2),2)
+    END IF
+  END IF
 ELSE IF(equil%R0_target>0.d0)THEN
   CONTINUE ! Soft R0 target: saddle row below, zero global row
 ELSE IF((equil%dflux_target>-1.d98).AND.(src%dflux_d/=0.d0))THEN
@@ -840,12 +860,21 @@ DEALLOCATE(gsum)
 CONTAINS
 !---Add psi_RZ(pt) times the motion of O-point coordinate `comp` (1: R, 2: Z) to row v. At the O-point
 !---grad(psi) = 0, so dx_o = -H^-1 grad(dpsi)(x_o), with H the Hessian of psi
-SUBROUTINE add_opoint_motion(v,comp)
+SUBROUTINE add_opoint_motion(v,comp,vcont)
 REAL(r8), INTENT(inout) :: v(:)
 INTEGER(i4), INTENT(in) :: comp
-REAL(r8) :: d2o(6),d2p(6),hdet
-CALL psi_hessian(equil%o_point,d2o)
-CALL psi_hessian(pt,d2p)
+REAL(r8), OPTIONAL, INTENT(in) :: vcont !< Remove this multiple of the vcontrol flux from psi_RZ(pt)
+INTEGER(i4) :: k
+REAL(r8) :: d2o(6),d2p(6),d2v(6),hdet
+CALL psi_hessian(equil%psi,equil%o_point,d2o)
+CALL psi_hessian(equil%psi,pt,d2p)
+IF(PRESENT(vcont))THEN
+  DO k=1,self%ncoils
+    IF(device%coil_vcont(k)==0.d0)CYCLE
+    CALL psi_hessian(device%psi_coil(k)%f,pt,d2v)
+    d2p=d2p-vcont*device%coil_vcont(k)*d2v
+  END DO
+END IF
 hdet=d2o(1)*d2o(4)-d2o(2)**2
 IF(ABS(hdet)<=0.d0)RETURN
 IF(comp==1)THEN ! dR_o = -(psi_ZZ dpsi_R - psi_RZ dpsi_Z)/det
@@ -854,13 +883,14 @@ ELSE ! dZ_o = -(psi_RR dpsi_Z - psi_RZ dpsi_R)/det
   CALL add_point_grad(v,equil%o_point,d2p(2)*[d2o(2),-d2o(1)]/hdet)
 END IF
 END SUBROUTINE add_opoint_motion
-!---Hessian [RR, RZ, -, ZZ, -, -] of psi at point p
-SUBROUTINE psi_hessian(p,d2)
+!---Hessian [RR, RZ, -, ZZ, -, -] of the flux u at point p
+SUBROUTINE psi_hessian(u,p,d2)
+CLASS(oft_vector), TARGET, INTENT(inout) :: u
 REAL(r8), INTENT(in) :: p(2)
 REAL(r8), INTENT(out) :: d2(6)
 TYPE(oft_lag_bg2interp) :: psi_g2eval
 REAL(r8) :: f(3),goptmp(3,3),vol
-psi_g2eval%u=>equil%psi
+psi_g2eval%u=>u
 CALL psi_g2eval%setup(device%fe_rep)
 CALL bmesh_findcell(device%fe_rep%mesh,cell,p,f)
 CALL device%fe_rep%mesh%jacobian(cell,f,goptmp,vol)

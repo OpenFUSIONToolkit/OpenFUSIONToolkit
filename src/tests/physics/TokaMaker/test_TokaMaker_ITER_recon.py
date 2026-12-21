@@ -277,7 +277,7 @@ def run_ITER_newton_jacobian(cases,mp_q):
         mp_q.put(None)
         return
     mygs.settings.nl_tol = 1.E-11
-    mygs.settings.maxits = 200
+    mygs.settings.maxits = 400
     mygs.update_settings()
     targets = mygs.get_targets()
     Ip0, pax0 = targets['Ip'], targets['pax']
@@ -323,6 +323,21 @@ def run_ITER_newton_jacobian(cases,mp_q):
             mygs.settings.pp_target_weight = 1.0
             mygs.update_settings()
             perturbations = [(set_ffp, ffp0), (set_pp, pp0)]
+        elif case in ('R0', 'R0Z0'):
+            # Hard R0 (and Z0) targets with the X-point saddle targets as the only coil fit targets (isoflux and
+            # flux targets would drop a hard Z0 target), with the coils regularized toward their reference currents
+            mygs.set_targets(Ip=Ip0,pax=pax0)
+            mygs.solve()
+            coils, _ = mygs.get_coil_currents()
+            R0, Z0 = mygs.o_point
+            mygs.set_coil_reg(reg_terms=[mygs.coil_reg_term({name: 1.0},target=coils[name],weight=1.E-2) for name in coils]
+                              + [mygs.coil_reg_term({'#VSC': 1.0},target=0.0,weight=1.E-2)])
+            mygs.set_isoflux(None)
+            pos = {'R0': R0} if case == 'R0' else {'R0': R0, 'Z0': Z0}
+            mygs.set_targets(Ip=Ip0,**pos)
+            perturbations = [(lambda v, pos=pos: mygs.set_targets(Ip=v,**pos), Ip0),
+                             (lambda v, pos=pos: mygs.set_targets(Ip=Ip0,**{**pos, 'R0': v}), R0),
+                             (set_pp, pp0)]
         elif case == 'fixed':
             # Fixed coil currents with Ip, stored energy and Z0 targets
             mygs.set_targets(Ip=Ip0,pax=pax0)
@@ -349,18 +364,20 @@ def run_ITER_newton_jacobian(cases,mp_q):
 
 # Newton tolerances on the flux and coil-current columns (hard targets are exact to first order, soft targets
 # neglect the derivative of their test functions)
-NEWTON_TOL = {'isoflux': 1.E-4, 'dflux': 1.E-4, 'bounded': 1.E-4, 'soft': 1.E-3, 'fixed': 1.E-3}
+NEWTON_TOL = {'isoflux': 1.E-4, 'dflux': 1.E-4, 'bounded': 1.E-4, 'soft': 1.E-3, 'fixed': 1.E-3, 'R0': 4.E-3,
+              'R0Z0': 2.E-3}
 
 
 @pytest.mark.coverage
-@pytest.mark.parametrize("cases", (('isoflux','dflux','fixed'), ('bounded','soft')))
+@pytest.mark.parametrize("cases", (('isoflux','dflux','fixed'), ('bounded','soft'), ('R0','R0Z0')))
 def test_ITER_newton_jacobian(cases):
     '''Newton linearization (`TokaMaker.newton_setup` and `TokaMaker.newton_step`) of the ITER reference
     equilibrium: a step with unchanged inputs returns the equilibrium, and Jacobian columns (changes of a step
     under perturbed targets, profiles and coil currents) of the flux and the fit coil currents agree with symmetric
     finite differences of full solves, where frozen-source steps are tens of percent off. Covers isoflux coil fits
     with hard Ip with P_ax or diamagnetic flux targets, with coils held at active bounds (which must stay there),
-    with soft Ip and Ip ratio targets, and fixed coil currents with stored energy and Z0 targets.'''
+    with soft Ip and Ip ratio targets, with hard R0 (and Z0) targets and saddle-only coil fits, and fixed coil
+    currents with stored energy and Z0 targets.'''
     results = mp_run(run_ITER_newton_jacobian,(cases,),timeout=300)
     assert results is not None, "FAILED: error in solve!"
     for case in cases:
@@ -531,6 +548,19 @@ def test_ITER_newton_jacobian_fallback(fail_at):
     assert warned
     assert ncalls == (1 if fail_at == 'center' else 1+ncols)
     assert jac_diff < 1.E-8
+
+
+def test_linearization_mode():
+    '''Parsing of `settings.linearized_jacobian` and `reconstruct(linearized_fit=...)`: the strings 'newton' and
+    'frozen' select the mode by name, and any other value (eg. 0/1 or NumPy booleans) by its truth value'''
+    from OpenFUSIONToolkit.TokaMaker.reconstruction import _linearization_mode
+    for setting in (True, 1, np.bool_(True), 'newton'):
+        assert _linearization_mode(setting) == 'newton'
+    for setting in (False, 0, None, np.bool_(False)):
+        assert _linearization_mode(setting) is None
+    assert _linearization_mode('frozen') == 'frozen'
+    with pytest.raises(ValueError):
+        _linearization_mode('exact')
 
 
 def ITER_recon_legacy_dict():
