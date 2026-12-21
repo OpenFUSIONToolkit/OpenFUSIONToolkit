@@ -400,7 +400,7 @@ class tokamaker_recon_settings:
         ## Minimum absolute step size for finite difference Jacobian calculation
         self.dx_min = 1.E-8
         ## Take `opt_error_jacobian` columns from linearized steps instead of full nonlinear solves:
-        ## `False`, `True` or `'newton'` (Newton steps, `TokaMaker.newton_step`, exact first-order derivatives)
+        ## `False`, `True` or `'newton'` (Newton steps, `TokaMaker.newton_step`, first-order derivatives)
         ## or `'frozen'` (frozen-source steps, `TokaMaker.lin_solve`). \f$ R_0 \f$ and \f$ Z_0 \f$ columns
         ## always use full solves.
         self.linearized_jacobian = False
@@ -926,8 +926,9 @@ class reconstruction():
         With `settings.linearized_jacobian` the perturbed errors come from a single linearized step from the
         converged center equilibrium instead of a full nonlinear solve, except for the \f$ R_0 \f$ and
         \f$ Z_0 \f$ targets, which always use full solves. Newton steps (the default) linearize the solve once
-        about the center (`TokaMaker.newton_setup`) and give exact first-order columns; where the equilibrium is
-        not supported by the Newton linearization, frozen-source steps (`TokaMaker.lin_solve`) are used instead.
+        about the center (`TokaMaker.newton_setup`, which lists the few neglected terms) and give first-order
+        columns; where the equilibrium is not supported by the Newton linearization, frozen-source steps
+        (`TokaMaker.lin_solve`) are used instead.
 
         @param cofs DoF vector
         @param recon_obj `TokaMaker.reconstruction.reconstruction` object to be used
@@ -987,7 +988,7 @@ class reconstruction():
 
         @param vacuum Perform vacuum reconstruction
         @param linearized_fit Take Jacobian columns of suitable terms from linearized steps instead of full
-        solves: `True` or `'newton'` for Newton steps (exact first-order derivatives, see
+        solves: `True` or `'newton'` for Newton steps (first-order derivatives, see
         @ref TokaMaker.TokaMaker.newton_setup "newton_setup"; frozen-source steps where not supported), `'frozen'`
         for frozen-source steps (@ref TokaMaker.TokaMaker.lin_solve "lin_solve")
         @param maxits Maximum number of iterations

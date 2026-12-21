@@ -1190,8 +1190,12 @@ class TokaMaker():
         The equilibrium should be converged with @ref solve. The linearized operator of the solve is assembled and
         factored once, and @ref newton_step then takes Newton steps from this equilibrium with the present
         profiles, scale factors, targets and coil currents. A step with unchanged inputs returns this
-        equilibrium, and the change of a step under perturbed inputs is the exact first-order change of the
-        converged equilibrium (unlike @ref lin_solve, which holds the plasma source fixed). Each step costs one
+        equilibrium, and the change of a step under perturbed inputs is the first-order change of the converged
+        equilibrium (unlike @ref lin_solve, which holds the plasma source fixed). It is exact for hard global
+        targets; a few terms are neglected, which makes the change approximate (see @ref oft_gs_newton): the
+        derivatives of the isoflux gradient weights, of the X-point half-planes of the cut-cell LCFS, of the
+        test functions of soft targets (Gauss-Newton), and the O-point motion of a soft \f$ R_0 \f$ or
+        \f$ Z_0 \f$ target set without the other. Each step costs one
         source evaluation and a few back-solves, so this is much cheaper than full solves for derivatives such as
         reconstruction Jacobians with several degrees of freedom.
 

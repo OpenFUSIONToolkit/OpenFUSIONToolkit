@@ -250,10 +250,19 @@ self%device=>device
 !---Bounds and profiles of the present psi (as the Picard step starts)
 equil%o_point(1)=-1.d0
 CALL gs_update_bounds(equil)
-CALL equil%I%update(equil)
-CALL equil%P%update(equil)
 IF(.NOT.gs_newton_supported(equil,self%err_msg))THEN
   ierr=-11
+  RETURN
+END IF
+!---Reject a state without closed flux surfaces before the profiles are normalized (gs_update_bounds collapses
+!---the bounds when no O-point is found)
+ierr=check_bounds(equil)
+IF(ierr/=0)RETURN
+equil%prof_failed=.FALSE.
+CALL equil%I%update(equil)
+CALL equil%P%update(equil)
+IF(equil%prof_failed)THEN
+  ierr=-10
   RETURN
 END IF
 self%n=equil%psi%n
@@ -491,13 +500,9 @@ ELSE
     ierr=-2
   ELSE
     CALL gs_update_bounds(equil)
-    IF(.NOT.(ALL(ieee_is_finite(equil%plasma_bounds)).AND.ALL(ieee_is_finite(equil%o_point))))THEN
-      ierr=-10
-    ELSE IF(equil%plasma_bounds(2)<equil%plasma_bounds(1))THEN
-      ierr=-3
-    ELSE IF(equil%o_point(1)<device%rmin)THEN
-      ierr=-4
-    ELSE
+    ierr=check_bounds(equil)
+    IF(ierr==0)THEN
+      equil%prof_failed=.FALSE.
       CALL equil%I%update(equil)
       CALL equil%P%update(equil)
       IF(equil%prof_failed)ierr=-10
@@ -509,6 +514,25 @@ device%ierr=ierr
 DEALLOCATE(bvec,v0,db0,lin,mat,rhs,yv,src%bf,src%bp)
 CALL rows_delete(rows)
 END SUBROUTINE gs_newton_step
+!------------------------------------------------------------------------------
+!> Check the plasma bounds and O-point of a Newton state, as @ref oft_gs::gs_solve "gs_solve" does
+!!
+!! @returns 0 if valid, -10 if not finite, -3 if the closed flux volume is lost (bounds collapsed or reversed)
+!! or -4 if the O-point is inside `rmin`
+!------------------------------------------------------------------------------
+FUNCTION check_bounds(equil) RESULT(ierr)
+USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_finite
+CLASS(gs_equil), INTENT(in) :: equil !< Equilibrium
+INTEGER(i4) :: ierr
+ierr=0
+IF(.NOT.(ALL(ieee_is_finite(equil%plasma_bounds)).AND.ALL(ieee_is_finite(equil%o_point))))THEN
+  ierr=-10
+ELSE IF(equil%plasma_bounds(2)<=equil%plasma_bounds(1))THEN
+  ierr=-3
+ELSE IF(equil%o_point(1)<equil%device%rmin)THEN
+  ierr=-4
+END IF
+END FUNCTION check_bounds
 !------------------------------------------------------------------------------
 !> Destroy a Newton linearization
 !------------------------------------------------------------------------------
@@ -704,9 +728,16 @@ ELSE IF((equil%dflux_target>-1.d98).AND.(src%dflux_d/=0.d0))THEN
   rows%ca(2,ia)=src%dflux_d
   rows%g(:,2)=self%grads(:,g_dflux)
   rows%c0(2)=src%dflux-src%dflux_d*src%alpha-equil%dflux_target
-ELSE IF(equil%dflux_target>-1.d98)THEN ! No F*F' source: the Picard row holds ffp_scale
-  rows%ca(2,ia)=1.d0
-  rows%c0(2)=-equil%ffp_scale
+ELSE IF(equil%dflux_target>-1.d98)THEN
+  ! No F*F' source: hold the scale factor row 1 leaves free, as the Picard row does (ffp_scale when row 1
+  ! sets Ip, otherwise p_scale, as row 1 already holds ffp_scale)
+  IF(equil%Ip_target>0.d0)THEN
+    rows%ca(2,ia)=1.d0
+    rows%c0(2)=-equil%ffp_scale
+  ELSE
+    rows%ca(2,ib)=1.d0
+    rows%c0(2)=-equil%p_scale
+  END IF
 ELSE IF(equil%estore_target>0.d0)THEN
   rows%ca(2,ib)=1.5d0*src%estore
   rows%g(:,2)=1.5d0*self%beta0*self%grads(:,g_estore)
