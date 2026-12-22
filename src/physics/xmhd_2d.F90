@@ -419,7 +419,7 @@ DO i=1,self%nsteps
   IF(self%dt>dtin)self%dt=dtin
   IF(self%dt<1.d-3*dtin)CALL oft_abort('Time step dropped too low!','run_simulation',__FILE__)
 END DO
-CALL hist_file%close()
+IF(oft_env%head_proc)CALL hist_file%close()
 CALL nksolver%delete()
 CALL solver%delete()
 CALL u%delete()
@@ -614,7 +614,7 @@ DO i=1,self%nsteps
     !---
   END IF
 END DO
-CALL hist_file%close()
+IF(oft_env%head_proc)CALL hist_file%close()
 CALL solver%delete()
 CALL u%delete()
 CALL up%delete()

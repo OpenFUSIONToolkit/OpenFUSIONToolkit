@@ -134,9 +134,10 @@ def check_results(ref, test, tol=1.E-9):
 
 
 def check_output(output):
-    '''Check that copies of each DOF have the same BC flags'''
+    '''Check that copies of each DOF have the same BC flags, and that all ranks can still write errors'''
     mismatch = [int(val) for val in re.findall(r'BC_MISMATCH\s+\d+ =\s+(\d+)', output)]
     assert mismatch == [0]*7
+    assert 'STDERR_OPEN = T' in output
 
 
 def linear_iterations(output):
