@@ -41,46 +41,86 @@ oft_in_template = """
 """
 
 def run_plan(mesh_type, nlevels, order, nthreads, periodic=False):
-    '''Run test case and return (valid flags, plan sizes, operator hashes, team size, mass matrix error)'''
+    '''Run test case and return its results (dictionary)
+
+    Results are the plan validity flags (volume and boundary meshes), the plan sizes (colors and blocks),
+    whether the build uses OpenMP, the OpenMP team size, the relative error of the boundary mass matrix
+    against a serial assembly, and the operator hashes.
+    '''
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
         fid.write(oft_in_template.format(mesh_type, nlevels, order, nthreads, 'T' if periodic else 'F'))
     assert run_OFT("./test_asm_plan", 1, 120)
     with open('asm_plan.results', 'r') as fid:
-        valid = fid.readline().split()
-        sizes = [int(val) for val in fid.readline().split()]
-        nteam = int(fid.readline())
-        mop_err = float(fid.readline())
-        hashes = [fid.readline().strip() for _ in range(31)]
-    return valid, sizes, hashes, nteam, mop_err
+        result = {'valid': fid.readline().split()}
+        result['sizes'] = [int(val) for val in fid.readline().split()]
+        omp_flag, nteam = fid.readline().split()
+        result['have_omp'] = (omp_flag == 'T')
+        result['nteam'] = int(nteam)
+        result['mop_err'] = float(fid.readline())
+        result['hashes'] = [fid.readline().strip() for _ in range(31)]
+    return result
+
+
+def check_plan(result, periodic=False):
+    '''Plans are valid and the boundary mass matrix agrees with a serial assembly in cell order (the
+    summation order differs)
+
+    A fully periodic cube has no boundary, so only the plan validity is checked for it.
+    '''
+    assert result['valid'] == ['T', 'T']
+    if periodic:
+        return
+    assert result['sizes'][0] > 1
+    assert result['sizes'][1] > result['sizes'][0]
+    assert result['mop_err'] < 1.E-13
+
+
+def check_threads(mesh_type, order, periodic=False):
+    '''Assembled operators are bitwise identical for 1, 2, 4 and 4 (repeated) threads
+
+    Skipped in builds without OpenMP. Otherwise each run must use the requested number of threads.
+    '''
+    thread_counts = (1, 2, 4, 4)
+    results = [run_plan(mesh_type, 2, order, thread_counts[0], periodic=periodic)]
+    if not results[0]['have_omp']:
+        pytest.skip("Not compiled with OpenMP")
+    results += [run_plan(mesh_type, 2, order, nthreads, periodic=periodic) for nthreads in thread_counts[1:]]
+    for nthreads, result in zip(thread_counts, results):
+        assert result['have_omp']
+        # The run must actually use the requested threads
+        assert result['nteam'] == nthreads
+        check_plan(result, periodic=periodic)
+    for result in results[1:]:
+        assert result['sizes'] == results[0]['sizes']
+        assert result['hashes'] == results[0]['hashes']
+
 
 @pytest.mark.parametrize("mesh_type", (1, 2))
 @pytest.mark.parametrize("order", (1, 3))
 def test_asm_plan(mesh_type, order):
-    '''Plans are valid and assembled operators are bitwise identical for any number of threads'''
-    thread_counts = (1, 2, 4, 4)
-    results = [run_plan(mesh_type, 2, order, nthreads) for nthreads in thread_counts]
-    for nthreads, (valid, sizes, _, nteam, mop_err) in zip(thread_counts, results):
-        assert valid == ['T', 'T']
-        assert sizes[0] > 1
-        assert sizes[1] > sizes[0]
-        # The run must actually use the requested threads
-        assert nteam == nthreads
-        # Agrees with a serial assembly in cell order (summation order differs)
-        assert mop_err < 1.E-13
-    for result in results[1:]:
-        assert result[1] == results[0][1]
-        assert result[2] == results[0][2]
+    '''Plans are valid and the boundary mass matrix agrees with a serial assembly (any build)'''
+    result = run_plan(mesh_type, 2, order, 1)
+    assert result['nteam'] == 1
+    check_plan(result)
+
+
+@pytest.mark.parametrize("mesh_type", (1, 2))
+@pytest.mark.parametrize("order", (1, 3))
+def test_asm_plan_threads(mesh_type, order):
+    '''Assembled operators are bitwise identical for any number of threads (OpenMP builds)'''
+    check_threads(mesh_type, order)
 
 
 @pytest.mark.parametrize("mesh_type", (1, 2))
 def test_asm_plan_periodic(mesh_type):
-    '''Assembly on a fully periodic cube is bitwise identical for any number of threads'''
-    thread_counts = (1, 2, 4, 4)
-    results = [run_plan(mesh_type, 2, 2, nthreads, periodic=True) for nthreads in thread_counts]
-    for nthreads, (valid, _, _, nteam, _) in zip(thread_counts, results):
-        assert valid == ['T', 'T']
-        assert nteam == nthreads
-    for result in results[1:]:
-        assert result[1] == results[0][1]
-        assert result[2] == results[0][2]
+    '''Plans on a fully periodic cube are valid (any build)'''
+    result = run_plan(mesh_type, 2, 2, 1, periodic=True)
+    assert result['nteam'] == 1
+    check_plan(result, periodic=True)
+
+
+@pytest.mark.parametrize("mesh_type", (1, 2))
+def test_asm_plan_periodic_threads(mesh_type):
+    '''Assembly on a fully periodic cube is bitwise identical for any number of threads (OpenMP builds)'''
+    check_threads(mesh_type, 2, periodic=True)

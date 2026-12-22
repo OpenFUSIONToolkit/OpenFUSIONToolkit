@@ -9,7 +9,8 @@
 !   and of 3D H1, H(Curl) and H(Curl) + Grad(H^1) operators, projections and boundary
 !   integrals, assembled with the plan, which must not change with the number of threads
 ! - Compare the boundary mass matrix with an independent serial assembly (no plan)
-! - Record the OpenMP team size, so that a serial build cannot pass as a threaded run
+! - Record whether OpenMP is enabled and the team size, so that a serial build cannot pass as a
+!   threaded run
 !------------------------------------------------------------------------------
 PROGRAM test_asm_plan
 USE oft_base
@@ -34,6 +35,7 @@ USE oft_la_base, ONLY: oft_vector, oft_matrix
 USE oft_native_la, ONLY: oft_native_matrix
 IMPLICIT NONE
 INTEGER(i4) :: ierr,io_unit,i,order,nteam
+LOGICAL :: have_omp
 REAL(r8) :: mop_err
 INTEGER(i4), PARAMETER :: nhashes=31
 INTEGER(i8) :: hashes(nhashes)
@@ -75,13 +77,19 @@ CALL ML_oft_hcurl%set_level(ML_oft_hcurl%nlevels)
 CALL ML_oft_bhcurl%set_level(ML_oft_bhcurl%nlevels)
 CALL ML_hcurl_grad%set_level(ML_hcurl_grad%nlevels,propogate=.TRUE.)
 CALL ML_h1grad%set_level(ML_h1grad%nlevels)
-!---Actual OpenMP team size
+!---OpenMP support and actual team size
+#ifdef _OPENMP
+have_omp=.TRUE.
 nteam=1
 !$omp parallel
 !$omp single
 nteam=omp_get_num_threads()
 !$omp end single
 !$omp end parallel
+#else
+have_omp=.FALSE.
+nteam=1
+#endif
 !---Check plans
 valid(1)=mesh_asm_plan_check(mg_mesh%mesh)
 valid(2)=mesh_asm_plan_check(mg_mesh%smesh)
@@ -238,7 +246,7 @@ IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit,FILE='asm_plan.results')
   WRITE(io_unit,*)valid
   WRITE(io_unit,*)plan%ncolors,plan%nblocks
-  WRITE(io_unit,*)nteam
+  WRITE(io_unit,*)have_omp,nteam
   WRITE(io_unit,'(ES24.15)')mop_err
   DO i=1,nhashes
     WRITE(io_unit,'(Z16.16)')hashes(i)
