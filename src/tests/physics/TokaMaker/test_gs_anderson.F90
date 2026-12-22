@@ -12,12 +12,14 @@
 !! - Convergence to the fixed point in fewer iterations than the relaxed iteration
 !! - Nearly dependent history columns (scalar \f$ D \f$): finite updates and convergence
 !! - A non-finite extrapolation: the history is discarded, the relaxed update is used and acceleration resumes
+!! - The history depth of a solve (@ref oft_gs::gs_aa_depth_limit "gs_aa_depth_limit"): a short solve gives the same
+!!   updates as the first updates of a longer solve, and one less stored difference would change them
 !------------------------------------------------------------------------------
 PROGRAM test_gs_anderson
 USE oft_base
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr
 USE oft_native_la, ONLY: oft_native_vector
-USE oft_gs, ONLY: gs_anderson
+USE oft_gs, ONLY: gs_anderson, gs_aa_depth_limit, gs_aa_max_depth
 USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_value, ieee_positive_inf
 IMPLICIT NONE
 INTEGER(i4), PARAMETER :: n = 40
@@ -39,6 +41,7 @@ CALL set_problem(.TRUE.)
 its_dep=solve(5)
 CALL check(its_dep>0,'Anderson iteration converged with dependent history columns')
 CALL test_nonfinite()
+CALL test_depth_limit()
 IF(oft_env%head_proc)THEN
   WRITE(*,*)'Iterations (Picard, Anderson, Anderson dependent):',its_picard,its_aa,its_dep
   OPEN(NEWUNIT=io_unit,FILE='gs_anderson.results')
@@ -258,4 +261,79 @@ DO k=1,2
   DEALLOCATE(x(k)%f,g(k)%f)
 END DO
 END SUBROUTINE test_nonfinite
+!> Iterate after `nupd` updates from x = 0, with the history reset before the update of each iteration before
+!! `aa_start` (as in gs_picard_solve) and `depth` stored differences (0: relaxed iteration)
+SUBROUTINE iterate(depth,aa_start,nupd,xout)
+INTEGER(i4), INTENT(in) :: depth
+INTEGER(i4), INTENT(in) :: aa_start
+INTEGER(i4), INTENT(in) :: nupd
+REAL(r8), INTENT(out) :: xout(n,2)
+INTEGER(i4) :: i,k
+TYPE(gs_anderson) :: aa
+TYPE(oft_vector_ptr) :: x(2),g(2)
+DO k=1,2
+  CALL create_local_vec(x(k)%f)
+  CALL create_local_vec(g(k)%f)
+END DO
+IF(depth>0)CALL aa%setup(g,depth,beta,1.d-10)
+DO i=1,nupd
+  DO k=1,2
+    CALL setv(g(k)%f,d(:,k)*vals(x(k)%f)+b(:,k))
+  END DO
+  IF(depth>0)THEN
+    IF(i<aa_start)CALL aa%reset
+    CALL aa%mix(x,g)
+  ELSE
+    DO k=1,2
+      CALL g(k)%f%add(beta(k),1.d0-beta(k),x(k)%f)
+    END DO
+  END IF
+  DO k=1,2
+    CALL x(k)%f%add(0.d0,1.d0,g(k)%f)
+  END DO
+END DO
+DO k=1,2
+  xout(:,k)=vals(x(k)%f)
+END DO
+IF(depth>0)CALL aa%delete
+DO k=1,2
+  CALL x(k)%f%delete
+  CALL g(k)%f%delete
+  DEALLOCATE(x(k)%f,g(k)%f)
+END DO
+END SUBROUTINE iterate
+!> History depth of a solve with `maxits` updates: the updates equal the first `maxits` updates of a longer solve
+!! (requested depth stored), so no usable difference is dropped, and one less stored difference changes them, so no
+!! storage is unused
+SUBROUTINE test_depth_limit()
+INTEGER(i4), PARAMETER :: depths(3) = [1,2,5]
+INTEGER(i4) :: aa_start,maxits,j,mdepth,nsame,nminimal
+REAL(r8) :: x_long(n,2),x_short(n,2)
+CALL set_problem(.FALSE.)
+nsame=0
+nminimal=0
+DO aa_start=1,4
+  DO maxits=1,6
+    DO j=1,SIZE(depths)
+      mdepth=gs_aa_depth_limit(depths(j),maxits,aa_start)
+      CALL iterate(MIN(depths(j),gs_aa_max_depth),aa_start,maxits,x_long)
+      CALL iterate(MAX(mdepth,0),aa_start,maxits,x_short)
+      IF(MAXVAL(ABS(x_short-x_long))>1.d-10)THEN
+        WRITE(*,'(A,3I4)')'Short solve differs (aa_start, maxits, depth):',aa_start,maxits,depths(j)
+        nsame=nsame+1
+      END IF
+      IF(mdepth>0)THEN
+        CALL iterate(mdepth-1,aa_start,maxits,x_short)
+        IF(MAXVAL(ABS(x_short-x_long))<1.d-6)THEN
+          WRITE(*,'(A,3I4)')'Unused history storage (aa_start, maxits, depth):',aa_start,maxits,depths(j)
+          nminimal=nminimal+1
+        END IF
+      END IF
+    END DO
+  END DO
+END DO
+CALL check(gs_aa_depth_limit(5,3,3)==1,'One stored difference for 3 iterations (default start)')
+CALL check(nsame==0,'Short solve updates match the first updates of a longer solve')
+CALL check(nminimal==0,'Every stored difference is used')
+END SUBROUTINE test_depth_limit
 END PROGRAM test_gs_anderson

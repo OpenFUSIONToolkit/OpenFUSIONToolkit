@@ -2620,9 +2620,8 @@ NULLIFY(aa_eddy_in,aa_vac_in,aa_eddy_acc,aa_vac_acc)
 eddy_fit=>psi_eddy
 vac_fit=>psi_vac
 aa_nvec=0
-!---History depth: at most the compiled maximum and the number of differences a solve can produce (none from the
-!---first accelerated update)
-aa_mdepth=MIN(self%aa_depth,gs_aa_max_depth,self%maxits-MAX(self%aa_start,1))
+!---History depth: at most the compiled maximum and the number of differences a solve can produce
+aa_mdepth=gs_aa_depth_limit(self%aa_depth,self%maxits,self%aa_start)
 !---Not used for fixed-boundary solves without an F offset: these are eigenvalue (power) iterations, where the flux
 !---is normalized every iteration and the eigenvalue is carried by the F*F' scale (not part of the iterate), nor for
 !---a frozen-source step (a single unrelaxed update, with no history to combine)
@@ -3294,6 +3293,23 @@ ELSE
 END IF
 END SUBROUTINE count_tmap_fails
 end subroutine gs_picard_solve
+!------------------------------------------------------------------------------
+!> History depth used for Anderson acceleration in a solve
+!!
+!! The history is reset before the update of each iteration before `aa_start`, and the mixer stores that iteration's
+!! iterate and residual, so the first difference is formed at iteration `MAX(aa_start,2)` and the last of `maxits`
+!! updates can combine `maxits - MAX(aa_start-1,1)` differences (`maxits - 2` with the default `aa_start = 3`).
+!! Deeper storage would never be used.
+!!
+!! @result Depth to store (0 or less: acceleration is not used)
+!------------------------------------------------------------------------------
+PURE FUNCTION gs_aa_depth_limit(depth,maxits,aa_start) RESULT(mdepth)
+INTEGER(i4), INTENT(in) :: depth !< Requested depth (`aa_depth`)
+INTEGER(i4), INTENT(in) :: maxits !< Maximum number of iterations (updates) in the solve
+INTEGER(i4), INTENT(in) :: aa_start !< First iteration with an accelerated update
+INTEGER(i4) :: mdepth
+mdepth=MIN(depth,gs_aa_max_depth,maxits-MAX(aa_start-1,1))
+END FUNCTION gs_aa_depth_limit
 !------------------------------------------------------------------------------
 !> Allocate storage for Anderson acceleration
 !------------------------------------------------------------------------------

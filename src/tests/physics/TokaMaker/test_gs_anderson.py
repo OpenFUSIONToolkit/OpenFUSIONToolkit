@@ -29,7 +29,8 @@ oft_in = """
 def test_anderson_mixer():
     '''Anderson mixer (gs_anderson): relaxed update without history or after a reset, faster convergence than the
     relaxed iteration to the exact fixed point, finite updates with nearly dependent history columns, and a non-finite
-    extrapolation replaced by the relaxed update with the history discarded (then rebuilt)'''
+    extrapolation replaced by the relaxed update with the history discarded (then rebuilt), and a solve's history depth
+    (`gs_aa_depth_limit`): short solves give the same updates as the first updates of longer solves, using all storage'''
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
         fid.write(oft_in)
