@@ -57,12 +57,16 @@ USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, map_list, vector_extrapolate,
   OFT_ACCESS_ACCUMULATE, OFT_ACCESS_READ, OFT_ACCESS_WRITE
 USE oft_deriv_matrices, ONLY: oft_mf_matrix, oft_noop_matrix
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_vector
-USE oft_solver_base, ONLY: oft_solver
+USE oft_solver_base, ONLY: oft_solver, solver_delete
 USE oft_native_solvers, ONLY: oft_nksolver, oft_native_gmres_solver
 USE oft_la_utils, ONLY: create_vector, create_matrix, combine_matrices
 USE oft_solver_utils, ONLY: create_mlpre, create_solver_xml, &
   create_cg_solver, create_diag_pre, create_gmres_solver, create_bjacobi_pre, &
   create_ilu_pre
+#ifdef HAVE_PETSC
+USE oft_petsc_solvers, ONLY: oft_petsc_precond, petsc_precond_cast, &
+  oft_petsc_asprecond, oft_petsc_direct_solver
+#endif
 !---
 USE fem_base, ONLY: fem_max_levels, fem_common_linkage, oft_fem_type, oft_ml_fem_type
 USE fem_composite, ONLY: oft_fem_comp_type, oft_ml_fem_comp_type, oft_ml_fe_comp_vecspace
@@ -146,7 +150,7 @@ end type oft_xmhd_massmatrix
 !------------------------------------------------------------------------------
 !> xMHD operator container
 !------------------------------------------------------------------------------
-type :: xmhd_ops
+type, public :: xmhd_ops
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: n_bc => NULL() !< Density BC flag
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: t_bc => NULL() !< Temperature BC flag
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: solid_node => NULL() !< Solid region flag
@@ -293,9 +297,14 @@ END TYPE ml_xmhd_s_vecspace
 !!
 !! Separates the magnetic (Bx,By,Bz[+j2]), velocity (Vx,Vy,Vz), and optional
 !! scalar (n,T[,Te,n2]) blocks, applying independent sub-block solvers or
-!! h+p-MG to the magnetic block \f$ J_{BB} \f$, the SPD parabolized velocity
-!! Schur complement \f$ S_V \approx J_{VV} - J_{VB} J_{BB}^{-1} J_{BV} - J_{VS} J_{SS}^{-1} J_{SV} \f$,
-!! and the scalar block \f$ J_{SS} \f$.
+!! h+p-MG to the magnetic block \f$ J_{BB} \f$, the parabolized velocity
+!! Schur complement \f$ S_V = J_{VV} + c (\theta \Delta t)^2 W(B_0, p_0) \approx J_{VV} - J_{VB} J_{BB}^{-1} J_{BV} - J_{VS} J_{SS}^{-1} J_{SV} \f$,
+!! and the scalar block \f$ J_{SS} \f$. While the parabolized wave contribution
+!! \f$ W(B_0, p_0) \f$ is symmetric positive semidefinite for non-negative
+!! coefficients, the complete velocity operator \f$ S_V \f$ includes \f$ J_{VV} \f$
+!! (advection, velocity-gradient, and boundary row terms) and can be nonsymmetric;
+!! use GMRES for general flows and reserve CG for cases where both \f$ S_V \f$ and
+!! its preconditioner satisfy CG symmetry and positive-definiteness assumptions.
 !------------------------------------------------------------------------------
 TYPE, EXTENDS(oft_solver) :: oft_xmhd_schur_pre
   INTEGER(i4) :: schur_type = 1 !< Factorization type: 1=lower, 2=upper, 3=LDU, 4=diag
@@ -491,6 +500,8 @@ CLASS(oft_hcurl_fem), POINTER :: oft_hcurl => NULL()
 !------------------------------------------------------------------------------
 PUBLIC xmhd_run, oft_xmhd_push, oft_xmhd_pop, xmhd_driver_apply, xmhd_minlev
 PUBLIC xmhd_taxis, xmhd_plot, xmhd_probe_apply, xmhd_lin_run, xmhd_bnorm_force
+PUBLIC oft_xmhd_create, oft_xmhd_ops, xmhd_set_ops, jac_dt, xmhd_linear
+PUBLIC k_db, xmhd_k_db_eval, ML_xmhd_rep
 CONTAINS
 !------------------------------------------------------------------------------
 !> Read settings for extended MHD model from input files
@@ -516,9 +527,9 @@ CONTAINS
 !! | `xmhd_diss_centered=F` | Use time-centered dissipation terms for (V, Ti, Te) | bool |
 !! | `xmhd_lin_bdf2=T` | Linear runs only: use second-order BDF2 time integration (otherwise first-order backward Euler) | bool |
 !! | `xmhd_lin_euler_start=F` | Linear runs only: take one backward Euler step before BDF2, instead of using the initial condition for both BDF2 history levels (costs one extra preconditioner update) | bool |
-!! | `xmhd_si=0`        | Semi-implicit scale factor \f$ s \f$ for the magnetic velocity increment term \f$ s (\theta \Delta t)^2 W (V^{n+1}-V^n) \f$ (0 to disable). Pairs with `<pre type="block_schur">` for large-CFL robustness (see \ref doc_mug_xmhd_eqns_time) | real |
-!! | `xmhd_si_sound=0`  | Semi-implicit scale factor for the pressure (sound) part of the velocity increment term (requires `xmhd_adv_den` or `xmhd_adv_temp`; 0 to disable) | real |
-!! | `xmhd_si_full=F`   | Include sign-indefinite \f$ J_0 \times \f$ and \f$ \nabla p_0 \f$ terms in the semi-implicit operator (default keeps \f$ W \f$ positive semidefinite) | bool |
+!! | `xmhd_si=0`        | Semi-implicit scale factor \f$ s_A \f$ for the magnetic velocity stabilization term (0 to disable): adds \f$ K(V^{n+1}-V^n) \f$ in CN (\f$ \theta=1/2 \f$) and linear backward Euler (\f$ \theta=1 \f$), and \f$ K(V^{n+1}-(4V^n-V^{n-1})/3) \f$ in linear BDF2 (\f$ \theta=2/3 \f$), with \f$ K = (\theta\Delta t)^2 W_{\text{ref}} \f$ (see \ref doc_mug_xmhd_eqns_time) | real |
+!! | `xmhd_si_sound=0`  | Semi-implicit scale factor \f$ s_s \f$ for the pressure (sound) part of the velocity stabilization term (requires `xmhd_adv_den` or `xmhd_adv_temp`; 0 to disable) | real |
+!! | `xmhd_si_full=F`   | Include sign-indefinite \f$ J_0 \times \f$ and \f$ \nabla p_0 \f$ terms in the semi-implicit operator (with `xmhd_si_full=F` and non-negative effective coefficients, the added weak form \f$ W \f$ is symmetric positive semidefinite) | bool |
 !! | `bbc="bc"`         | Magnetic field boundary condition ("bc": fixed normal component, "ic": fixed tangential components) | str(2) |
 !! | `vbc="all"`        | Velocity boundary condition ("all", "norm", "tang", "xml": per surface from `<vel_bc>`; velocity is always fixed in solid regions) | str(4) |
 !! | `nbc="d"`          | Density boundary condition ("d", "n", "x": per surface from `<den_bc>`) | str(1) |
@@ -526,7 +537,7 @@ CONTAINS
 !! | `visc_type="kin"`  | Fluid viscosity type ("kin", "iso") | str(3) |
 !! | `dt=1`             | Initial time step | real |
 !! | `dt_max=dt`        | Maximum allowed time step (neg to use `dt`) | real |
-!! | `k_db=1`           | Magnetic divergence cleaning diffusivity floor (uses `MAX(k_db, eta_local)` when `k_db > 0`; `<= 0` disables cleaning), in diffusivity units | real |
+!! | `k_db=1`           | Magnetic divergence cleaning diffusivity floor in diffusivity units. Behavior note: previously applied as a uniform constant everywhere; now evaluated locally as `MAX(k_db, eta)` when `k_db > 0` (affecting runs where local resistivity `eta > k_db`, e.g., high-resistivity solid/vacuum regions), while `k_db <= 0` continues to disable cleaning. Independent of preconditioner choice | real |
 !! | `eta=1E-2`         | Plasma resistivity, in diffusivity units | real |
 !! | `eta_temp=-1`      | Base resistivity temperature (neg to disable) | real |
 !! | `eta_hyper=-1`     | Plasma hyper-resistivity, in diffusivity units (neg to disable) | real |
@@ -540,7 +551,7 @@ CONTAINS
 !! | `nsteps=2000`      | Number of time steps to take | int |
 !! | `rst_freq=10`      | Frequency of dump files | int |
 !! | `lin_tol=1E-9`     | Linear solver absolute tolerance | real |
-!! | `lin_rtol=1E-14`   | Linear solver relative tolerance vs initial residual `||r_0||` (also acts as a floor on adaptive forcing when `ew_forcing=T`) | real |
+!! | `lin_rtol=1E-14`   | Linear solver relative tolerance vs initial residual `||r_0||` (also acts as a floor on adaptive forcing when `ew_forcing=T`, requiring `lin_rtol <= ew_eta_max`) | real |
 !! | `nl_tol=1E-5`      | Non-Linear solver tolerance | real |
 !! | `ew_forcing=F`     | Use Eisenstat-Walker Choice 2 adaptive linear tolerance forcing in Newton solver (`xmhd_run` only) | bool |
 !! | `ew_gamma=0.9`     | Eisenstat-Walker forcing scaling factor \f$ \gamma \in (0, 1] \f$ | real |
@@ -567,6 +578,7 @@ CONTAINS
 !
 !------------------------------------------------------------------------------
 SUBROUTINE xmhd_read_settings(dt,lin_tol,nl_tol,rst_ind,nsteps,rst_freq,nclean,maxextrap,ittarget,nl_update)
+USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 REAL(r8), INTENT(OUT) :: dt !< Initial timestep
 real(r8), intent(out) :: lin_tol !< Linear solver tolerance
 real(r8), intent(out) :: nl_tol !< Nonlinear solver tolerance
@@ -686,16 +698,28 @@ IF(xmhd_si<0.d0)CALL oft_abort('"xmhd_si" must be non-negative', &
   'xmhd_read_settings',__FILE__)
 IF(xmhd_si_sound<0.d0)CALL oft_abort('"xmhd_si_sound" must be non-negative', &
   'xmhd_read_settings',__FILE__)
+IF(.NOT.IEEE_IS_FINITE(lin_rtol))CALL oft_abort('"lin_rtol" must be finite', &
+  'xmhd_read_settings',__FILE__)
 IF(lin_rtol<0.d0)CALL oft_abort('"lin_rtol" must be non-negative', &
   'xmhd_read_settings',__FILE__)
 IF(ew_forcing)THEN
+  IF(.NOT.IEEE_IS_FINITE(ew_gamma))CALL oft_abort('"ew_gamma" must be finite', &
+    'xmhd_read_settings',__FILE__)
   IF(ew_gamma<=0.d0.OR.ew_gamma>1.d0)CALL oft_abort('"ew_gamma" must be in (0, 1]', &
+    'xmhd_read_settings',__FILE__)
+  IF(.NOT.IEEE_IS_FINITE(ew_alpha))CALL oft_abort('"ew_alpha" must be finite', &
     'xmhd_read_settings',__FILE__)
   IF(ew_alpha<=1.d0.OR.ew_alpha>2.d0)CALL oft_abort('"ew_alpha" must be in (1, 2]', &
     'xmhd_read_settings',__FILE__)
+  IF(.NOT.IEEE_IS_FINITE(ew_eta0))CALL oft_abort('"ew_eta0" must be finite', &
+    'xmhd_read_settings',__FILE__)
   IF(ew_eta0<=0.d0.OR.ew_eta0>=1.d0)CALL oft_abort('"ew_eta0" must be in (0, 1)', &
     'xmhd_read_settings',__FILE__)
+  IF(.NOT.IEEE_IS_FINITE(ew_eta_max))CALL oft_abort('"ew_eta_max" must be finite', &
+    'xmhd_read_settings',__FILE__)
   IF(ew_eta_max<=0.d0.OR.ew_eta_max>=1.d0)CALL oft_abort('"ew_eta_max" must be in (0, 1)', &
+    'xmhd_read_settings',__FILE__)
+  IF(lin_rtol>ew_eta_max)CALL oft_abort('"lin_rtol" must not exceed "ew_eta_max" when EW forcing is enabled', &
     'xmhd_read_settings',__FILE__)
 END IF
 !---Check viscosity type
@@ -1263,7 +1287,8 @@ IF(ASSOCIATED(initial_fields%Ti))CALL initial_fields%Ti%scale(temp_scale)
 IF(xmhd_two_temp.AND.ASSOCIATED(initial_fields%Te))CALL initial_fields%Te%scale(temp_scale)
 !---Clear up memory
 CALL nksolver%delete
-CALL solver%delete
+NULLIFY(xmhd_pre)
+CALL solver%delete(.TRUE.)
 !--- solver fields
 NULLIFY(xmhd_si_ref)
 CALL u%delete
@@ -1729,7 +1754,8 @@ CALL pert_fields%Ne%scale(den_scale)
 IF(ASSOCIATED(pert_fields%Ti))CALL pert_fields%Ti%scale(temp_scale)
 IF(xmhd_two_temp.AND.ASSOCIATED(pert_fields%Te))CALL pert_fields%Te%scale(temp_scale)
 !---Clear up memory
-CALL solver%delete
+NULLIFY(xmhd_pre)
+CALL solver%delete(.TRUE.)
 !--- solver fields
 NULLIFY(xmhd_si_ref)
 CALL du%delete
@@ -3102,8 +3128,8 @@ END SUBROUTINE xmhd_si_coeffs
 !! \f[ c_a \left[ Q(\phi) \cdot Q(v) - \phi \cdot (J_0 \times Q(v)) \right]
 !!    + c_s (\nabla \cdot \phi) \left( \gamma_{\text{eff}} p_0 \nabla \cdot v + v \cdot \nabla p_0 \right) \f]
 !! with \f$ Q(v) = (B_0 \cdot \nabla) v - B_0 (\nabla \cdot v) \f$. The \f$ J_0 \f$ and
-!! \f$ \nabla p_0 \f$ terms are only included when `full` is true; otherwise the operator
-!! is symmetric positive semidefinite.
+!! \f$ \nabla p_0 \f$ terms are only included when `full` is true; otherwise, for non-negative
+!! coefficients, the added operator is symmetric positive semidefinite.
 !------------------------------------------------------------------------------
 SUBROUTINE xmhd_si_local(mloc,nce,rop,gop,B0,J0,gp0,dp0,ca,cs,full)
 TYPE(oft_local_mat), INTENT(inout) :: mloc(3,3) !< Local 3x3 velocity matrix blocks
@@ -6435,19 +6461,9 @@ IF(this%has_scalars)xmhd_ml_s_vs%ML_FE_rep=>ML_schur_S
 !---Setup magnetic (B) sub-block solver (coupled BJ(1, ILU) preserves curl-curl + grad-div coupling)
 CALL xml_get_element(pre_node,"b_pre",sub_group,ierr)
 IF(ierr==0)THEN
-  CALL setup_subblock_solver(this%B_solver,sub_group,ml_JBB,levels,nlevels,xmhd_ml_b_vs)
+  CALL setup_subblock_solver(this%B_solver,sub_group,ml_JBB,levels,nlevels,xmhd_ml_b_vs,"b_pre")
 ELSE
-  CALL create_gmres_solver(this%B_solver)
-  this%B_solver%its=4
-  SELECT TYPE(s=>this%B_solver)
-    TYPE IS(oft_native_gmres_solver)
-      s%nrits=4
-  END SELECT
-  CALL create_bjacobi_pre(this%B_solver%pre,1)
-  IF(ASSOCIATED(this%B_solver%pre%pre))THEN
-    DEALLOCATE(this%B_solver%pre%pre)
-    CALL create_ilu_pre(this%B_solver%pre%pre)
-  END IF
+  CALL setup_default_bjacobi_ilu(this%B_solver,4,1)
 END IF
 this%B_solver%A=>ml_JBB(nlevels)%m
 this%B_solver%full_residual=.FALSE.
@@ -6455,22 +6471,12 @@ IF(ASSOCIATED(this%B_solver%pre))this%B_solver%pre%A=>ml_JBB(nlevels)%m
 !---Setup velocity Schur (S_V) sub-block solver
 CALL xml_get_element(pre_node,"v_pre",sub_group,ierr)
 IF(ierr==0)THEN
-  CALL setup_subblock_solver(this%V_solver,sub_group,ml_SV,levels,nlevels,xmhd_ml_v_vs)
+  CALL setup_subblock_solver(this%V_solver,sub_group,ml_SV,levels,nlevels,xmhd_ml_v_vs,"v_pre")
 ELSE IF(nlevels>1)THEN
   CALL create_mlpre(this%V_solver,ml_SV,levels,nlevels=nlevels, &
     ml_vecspace=xmhd_ml_v_vs,stype=2,nu=nu_xmhd(xmhd_minlev:xmhd_nlevels))
 ELSE
-  CALL create_gmres_solver(this%V_solver)
-  this%V_solver%its=4
-  SELECT TYPE(s=>this%V_solver)
-    TYPE IS(oft_native_gmres_solver)
-      s%nrits=4
-  END SELECT
-  CALL create_bjacobi_pre(this%V_solver%pre,1)
-  IF(ASSOCIATED(this%V_solver%pre%pre))THEN
-    DEALLOCATE(this%V_solver%pre%pre)
-    CALL create_ilu_pre(this%V_solver%pre%pre)
-  END IF
+  CALL setup_default_bjacobi_ilu(this%V_solver,4,1)
 END IF
 this%V_solver%A=>ml_SV(nlevels)%m
 this%V_solver%full_residual=.FALSE.
@@ -6479,19 +6485,9 @@ IF(ASSOCIATED(this%V_solver%pre))this%V_solver%pre%A=>ml_SV(nlevels)%m
 IF(this%has_scalars)THEN
   CALL xml_get_element(pre_node,"s_pre",sub_group,ierr)
   IF(ierr==0)THEN
-    CALL setup_subblock_solver(this%S_solver,sub_group,ml_JSS,levels,nlevels,xmhd_ml_s_vs)
+    CALL setup_subblock_solver(this%S_solver,sub_group,ml_JSS,levels,nlevels,xmhd_ml_s_vs,"s_pre")
   ELSE
-    CALL create_gmres_solver(this%S_solver)
-    this%S_solver%its=2
-    SELECT TYPE(s=>this%S_solver)
-      TYPE IS(oft_native_gmres_solver)
-        s%nrits=2
-    END SELECT
-    CALL create_bjacobi_pre(this%S_solver%pre,-1)
-    IF(ASSOCIATED(this%S_solver%pre%pre))THEN
-      DEALLOCATE(this%S_solver%pre%pre)
-      CALL create_ilu_pre(this%S_solver%pre%pre)
-    END IF
+    CALL setup_default_bjacobi_ilu(this%S_solver,2,-1)
   END IF
   this%S_solver%A=>ml_JSS(nlevels)%m
   this%S_solver%full_residual=.FALSE.
@@ -6501,19 +6497,97 @@ DEALLOCATE(levels)
 IF(oft_env%head_proc.AND.oft_debug_print(1))THEN
   WRITE(*,'(2X,A,I2,A,ES10.2)')'Block-Schur preconditioner initialized: type=',this%schur_type, &
     ', sv_scale=',xmhd_schur_sv_scale
+#ifdef HAVE_PETSC
+  CALL report_subblock_petsc_factor('B',this%B_solver)
+  CALL report_subblock_petsc_factor('V',this%V_solver)
+  IF(this%has_scalars)CALL report_subblock_petsc_factor('S',this%S_solver)
+#endif
 END IF
 DEBUG_STACK_POP
 CONTAINS
-SUBROUTINE setup_subblock_solver(sub_sol,group_node,mats_ml,levs,nlevs,ml_vs)
-CLASS(oft_solver), POINTER, INTENT(out) :: sub_sol
-TYPE(xml_node), INTENT(in) :: group_node
-TYPE(oft_matrix_ptr), INTENT(in) :: mats_ml(:)
-INTEGER(i4), INTENT(in) :: levs(:),nlevs
-CLASS(oft_ml_fe_comp_vecspace), TARGET, INTENT(in) :: ml_vs
+!------------------------------------------------------------------------------
+!> Build default GMRES + block-Jacobi ILU sub-block solver for Block-Schur
+!------------------------------------------------------------------------------
+SUBROUTINE setup_default_bjacobi_ilu(sub_sol,its,nlocal)
+CLASS(oft_solver), POINTER, INTENT(out) :: sub_sol !< Sub-block solver object
+INTEGER(i4), INTENT(in) :: its !< GMRES iteration and restart count
+INTEGER(i4), INTENT(in) :: nlocal !< Local block count (-1 for field-split)
+CALL create_gmres_solver(sub_sol,nrits=its)
+sub_sol%its=its
+CALL create_bjacobi_pre(sub_sol%pre,nlocal)
+#ifdef HAVE_PETSC
+SELECT TYPE(bj=>sub_sol%pre)
+  CLASS IS(oft_petsc_asprecond)
+    bj%sub_factor%type='ilu'
+    bj%sub_factor%package='petsc'
+  CLASS DEFAULT
+    IF(ASSOCIATED(sub_sol%pre%pre))THEN
+      DEALLOCATE(sub_sol%pre%pre)
+      CALL create_ilu_pre(sub_sol%pre%pre)
+    END IF
+END SELECT
+#else
+IF(ASSOCIATED(sub_sol%pre%pre))THEN
+  DEALLOCATE(sub_sol%pre%pre)
+  CALL create_ilu_pre(sub_sol%pre%pre)
+END IF
+#endif
+END SUBROUTINE setup_default_bjacobi_ilu
+#ifdef HAVE_PETSC
+!------------------------------------------------------------------------------
+!> Report effective PETSc subdomain factor for a Block-Schur sub-block solver
+!------------------------------------------------------------------------------
+SUBROUTINE report_subblock_petsc_factor(label,sub_sol)
+CHARACTER(LEN=*), INTENT(in) :: label !< Block label ('B', 'V', or 'S')
+CLASS(oft_solver), POINTER, INTENT(in) :: sub_sol !< Sub-block solver object
+CLASS(oft_solver), POINTER :: bj_cand
+CHARACTER(LEN=16) :: ftype,fpack
+IF(.NOT.ASSOCIATED(sub_sol))RETURN
+bj_cand=>sub_sol
+SELECT TYPE(s=>sub_sol)
+  CLASS IS(oft_petsc_asprecond)
+    bj_cand=>sub_sol
+  CLASS DEFAULT
+    IF(.NOT.ASSOCIATED(sub_sol%pre))RETURN
+    bj_cand=>sub_sol%pre
+END SELECT
+SELECT TYPE(bj=>bj_cand)
+  CLASS IS(oft_petsc_asprecond)
+    ftype=TRIM(bj%sub_factor%type)
+    fpack=TRIM(bj%sub_factor%package)
+    IF(ASSOCIATED(bj%pre))THEN
+      SELECT TYPE(sub=>bj%pre)
+        CLASS IS(oft_petsc_direct_solver)
+          ftype=TRIM(sub%pre_factor%type)
+          fpack=TRIM(sub%pre_factor%package)
+        CLASS DEFAULT
+          ftype='custom'
+          fpack='petsc'
+      END SELECT
+    END IF
+    WRITE(*,'(4X,A,A,A,A,A,A)')'Block-Schur ',TRIM(label), &
+      ' PETSc subdomain factor: type=',TRIM(ftype),', package=',TRIM(fpack)
+END SELECT
+END SUBROUTINE report_subblock_petsc_factor
+#endif
+!------------------------------------------------------------------------------
+!> Construct a Block-Schur sub-block solver from XML (`b_pre`, `v_pre`, `s_pre`)
+!------------------------------------------------------------------------------
+SUBROUTINE setup_subblock_solver(sub_sol,group_node,mats_ml,levs,nlevs,ml_vs,block_name)
+CLASS(oft_solver), POINTER, INTENT(out) :: sub_sol !< Sub-block solver object
+TYPE(xml_node), INTENT(in) :: group_node !< Sub-block XML container node
+TYPE(oft_matrix_ptr), INTENT(in) :: mats_ml(:) !< Multilevel operator matrices
+INTEGER(i4), INTENT(in) :: levs(:),nlevs !< Level indices and count
+CLASS(oft_ml_fe_comp_vecspace), TARGET, INTENT(in) :: ml_vs !< Multilevel vector space
+CHARACTER(LEN=*), INTENT(in) :: block_name !< Sub-block XML element name (`b_pre`, `v_pre`, `s_pre`)
 TYPE(xml_node) :: child_node,inner_pre
+CLASS(oft_solver), POINTER :: mg_pre
+#ifdef HAVE_PETSC
+CLASS(oft_petsc_precond), POINTER :: petsc_pre
+#endif
 CHARACTER(LEN=:), ALLOCATABLE :: stype_str,pre_type_str
 INTEGER(i4) :: jerr
-LOGICAL :: is_mg,is_solver_mg,force_native
+LOGICAL :: is_mg,is_solver_mg,has_native,force_native
 is_mg=.FALSE.
 is_solver_mg=.FALSE.
 CALL xml_get_element(group_node,"pre",child_node,jerr)
@@ -6541,27 +6615,45 @@ IF(is_mg)THEN
 ELSE IF(is_solver_mg)THEN
   CALL xml_read_attribute(child_node,"type",stype_str,iostat=jerr)
   IF(jerr/=0)CALL oft_abort("Error reading solver type in block-Schur sub-block","xmhd_setup_schur_pre",__FILE__)
-  force_native=.FALSE.
-  IF(xml_hasAttribute(child_node,"native"))THEN
+  IF((TRIM(stype_str)/="gmres").AND.(TRIM(stype_str)/="cg"))THEN
+    CALL oft_abort("Nested <pre type=""mg""> in block-Schur requires gmres or cg outer solver", &
+      "xmhd_setup_schur_pre",__FILE__)
+  END IF
+  has_native=xml_hasAttribute(child_node,"native")
+  IF(has_native)THEN
     CALL xml_read_attribute(child_node,"native",force_native,iostat=jerr)
     IF(jerr/=0)CALL oft_abort("Error reading `native` attribute in block-Schur sub-block","xmhd_setup_schur_pre",__FILE__)
+  ELSE
+    force_native=.TRUE.
   END IF
+  NULLIFY(mg_pre)
+  CALL build_mg_or_fallback(mg_pre,inner_pre,mats_ml,levs,nlevs,ml_vs)
+#ifdef HAVE_PETSC
+  IF(use_petsc.AND.(.NOT.force_native))THEN
+    NULLIFY(petsc_pre)
+    IF(.NOT.petsc_precond_cast(petsc_pre,mg_pre))THEN
+      CALL oft_abort('PETSc Krylov wrapper (native="F") in "'//TRIM(block_name)// &
+        '" cannot wrap non-PETSc preconditioner from <pre type="mg">; omit `native` or set native="T"', &
+        "xmhd_setup_schur_pre",__FILE__)
+    END IF
+  END IF
+#endif
   SELECT CASE(TRIM(stype_str))
     CASE("gmres")
       CALL create_gmres_solver(sub_sol,force_native=force_native)
     CASE("cg")
       CALL create_cg_solver(sub_sol,force_native=force_native)
-    CASE DEFAULT
-      CALL oft_abort("Nested <pre type=""mg""> in block-Schur requires gmres or cg outer solver", &
-        "xmhd_setup_schur_pre",__FILE__)
   END SELECT
   DEALLOCATE(stype_str)
   CALL sub_sol%setup_from_xml(child_node)
-  CALL build_mg_or_fallback(sub_sol%pre,inner_pre,mats_ml,levs,nlevs,ml_vs)
+  sub_sol%pre=>mg_pre
 ELSE
   CALL create_solver_xml(sub_sol,child_node)
 END IF
 END SUBROUTINE setup_subblock_solver
+!------------------------------------------------------------------------------
+!> Build multilevel MG preconditioner or single-level smoother/coarse fallback
+!------------------------------------------------------------------------------
 SUBROUTINE build_mg_or_fallback(mg_sol,mg_node,mats_ml,levs,nlevs,ml_vs)
 CLASS(oft_solver), POINTER, INTENT(out) :: mg_sol
 TYPE(xml_node), INTENT(in) :: mg_node
@@ -6808,15 +6900,15 @@ CLASS(oft_xmhd_schur_pre), INTENT(inout) :: self !< Preconditioner object
 LOGICAL, OPTIONAL, INTENT(in) :: propogate !< Propagate delete to sub-solvers?
 DEBUG_STACK_PUSH
 IF(ASSOCIATED(self%B_solver))THEN
-  CALL self%B_solver%delete(propogate)
+  CALL self%B_solver%delete(.TRUE.)
   DEALLOCATE(self%B_solver)
 END IF
 IF(ASSOCIATED(self%V_solver))THEN
-  CALL self%V_solver%delete(propogate)
+  CALL self%V_solver%delete(.TRUE.)
   DEALLOCATE(self%V_solver)
 END IF
 IF(ASSOCIATED(self%S_solver))THEN
-  CALL self%S_solver%delete(propogate)
+  CALL self%S_solver%delete(.TRUE.)
   DEALLOCATE(self%S_solver)
 END IF
 NULLIFY(self%A,self%J_VB,self%J_VS,self%J_BV,self%J_SV)
@@ -6851,6 +6943,10 @@ IF(ASSOCIATED(self%dz_S))THEN
   CALL self%dz_S%delete; DEALLOCATE(self%dz_S)
 END IF
 self%initialized=.FALSE.
+CALL solver_delete(self,propogate)
+IF(oft_env%head_proc.AND.oft_debug_print(1))THEN
+  WRITE(*,'(2X,A)')'Block-Schur preconditioner destroyed'
+END IF
 DEBUG_STACK_POP
 END SUBROUTINE schur_pre_delete
 !------------------------------------------------------------------------------

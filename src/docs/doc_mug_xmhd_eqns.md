@@ -425,3 +425,12 @@ vector Lagrange elements (the same basis as \f$ V \f$). The differences are:
    velocity.
  - The hyper-resistivity terms (`eta_hyper>0`), which use an auxiliary H(Curl) field \f$ J_2 \f$ with the
    Lagrange magnetic field, have not been verified against \ref xmhd.
+
+\note **Divergence cleaning behavior change (`k_db`):** Earlier versions of \ref xmhd_lag applied `k_db` as
+a spatially uniform constant everywhere. When `k_db > 0`, \ref xmhd_lag now evaluates the local cleaning
+diffusivity as \f$ \kappa_{db} = \max(\mathrm{k\_db}, \eta) \f$. This affects runs with `k_db > 0` in
+regions where the local resistivity exceeds `k_db` (for example, high-resistivity solid/vacuum-like regions
+or low-temperature Spitzer layers), preventing curl-curl / grad-div conditioning degradation while leaving
+regions with \f$ \eta \le \mathrm{k\_db} \f$ unchanged. Setting `k_db <= 0` continues to disable divergence
+cleaning, and the effective coefficient is a property of the discrete equations independent of preconditioner
+choice.

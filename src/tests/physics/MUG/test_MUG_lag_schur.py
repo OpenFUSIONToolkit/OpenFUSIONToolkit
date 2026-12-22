@@ -7,6 +7,7 @@
 # semi-implicit velocity stabilization (xmhd_si, xmhd_si_sound, xmhd_si_full),
 # Eisenstat-Walker Choice 2 forcing (ew_forcing), and relative linear tolerance
 # (lin_rtol) for the 3-D Lagrange xMHD module (xmhd_lag.F90).
+import math
 import os
 import pytest
 from mug_testing import (
@@ -176,16 +177,52 @@ def test_lag_alfven_schur_mfnk_types_mpi(schur_type):
 
 
 @pytest.mark.coverage
-@pytest.mark.parametrize("order,minlev,nu_mhd,berr_exp,verr_exp", (
-    (2, 2, '-1', 3.279583E-02, 2.842441E-02),
-    (3, 2, '0,2,2', 4.559155E-03, 3.517496E-03),
+@pytest.mark.parametrize("order,minlev,nu_mhd,petsc_flag,berr_exp,verr_exp", (
+    (2, 2, '-1', False, 3.279583E-02, 2.842441E-02),
+    (3, 2, '0,2,2', False, 4.559155E-03, 3.517496E-03),
+    (2, 2, '-1', True, 3.279583E-02, 2.842441E-02),
+    (3, 2, '0,2,2', True, 4.559155E-03, 3.517496E-03),
 ))
-def test_lag_alfven_schur_defaults(order, minlev, nu_mhd, berr_exp, verr_exp):
+def test_lag_alfven_schur_defaults(order, minlev, nu_mhd, petsc_flag, berr_exp, verr_exp):
     '''Nonlinear Lagrange Alfven wave using <pre type="block_schur"> with built-in sub-block defaults
-    (coupled BJ(1, ILU) on J_BB, MG/BJ(1, ILU) on S_V).'''
+    (coupled BJ(1, ILU) on J_BB, MG/BJ(1, ILU) on S_V, native and PETSc).'''
     xml = write_lag_schur_xml('    <pre type="block_schur"></pre>')
-    assert alfven_setup('lagrange', 1, 1, order, minlev, nu_mhd=nu_mhd, xml=xml)
+    ok, std_out = alfven_setup('lagrange', 1, 1, order, minlev, nu_mhd=nu_mhd,
+                               petsc=petsc_flag, xml=xml, debug=1, return_stdout=True)
+    assert ok
     assert validate_alfven(berr_exp, verr_exp)
+    assert 'Block-Schur preconditioner destroyed' in std_out
+    if petsc_flag:
+        assert 'Block-Schur B PETSc subdomain factor: type=ilu, package=petsc' in std_out
+        if order == minlev:
+            assert 'Block-Schur V PETSc subdomain factor: type=ilu, package=petsc' in std_out
+        assert 'PETSc subdomain factor: type=lu' not in std_out
+
+
+@pytest.mark.coverage
+def test_lag_alfven_schur_petsc_lu_override():
+    '''Verify explicit PETSc <solver type="lu"> override still uses LU while omitted sub-blocks default to ILU.'''
+    body = """    <pre type="block_schur">
+      <b_pre>
+        <solver type="gmres">
+          <its>4</its>
+          <nrits>4</nrits>
+          <pre type="block_jacobi">
+            <nlocal>1</nlocal>
+            <solver type="lu"></solver>
+          </pre>
+        </solver>
+      </b_pre>
+    </pre>"""
+    xml = write_lag_schur_xml(body)
+    berr_exp = 3.279583E-02
+    verr_exp = 2.842441E-02
+    ok, std_out = alfven_setup('lagrange', 1, 1, 2, 2, petsc=True, xml=xml, debug=1, return_stdout=True)
+    assert ok
+    assert validate_alfven(berr_exp, verr_exp)
+    assert 'Block-Schur B PETSc subdomain factor: type=lu,' in std_out
+    assert 'Block-Schur V PETSc subdomain factor: type=ilu, package=petsc' in std_out
+    assert 'Block-Schur preconditioner destroyed' in std_out
 
 
 @pytest.mark.mpi
@@ -195,16 +232,99 @@ def test_lag_alfven_schur_defaults(order, minlev, nu_mhd, berr_exp, verr_exp):
     (True, False, False),
     (False, True, False),
     (False, False, True),
+    (False, True, True),
 ))
 def test_lag_alfven_schur_pmg_mpi(mf, petsc_flag, v_wrap_gmres):
     '''Nonlinear Lagrange Alfven wave with 2-level p-MG Block-Schur on 2 MPI ranks (analytic with B-MG,
-    MFNK, PETSc, and nested GMRES+MG on S_V).'''
+    MFNK, PETSc, and nested GMRES+MG on S_V under native and PETSc).'''
     use_b_mg = (not petsc_flag) and (not mf) and (not v_wrap_gmres)
     xml = write_lag_schur_xml(schur_lag_mg_xml(v_wrap_gmres=v_wrap_gmres, b_mg=use_b_mg))
     berr_exp = 3.279583E-02
     verr_exp = 2.842441E-02
     assert alfven_setup('lagrange', 1, 2, 2, 2, '0,2,2', mf=mf, petsc=petsc_flag, xml=xml)
     assert validate_alfven(berr_exp, verr_exp)
+
+
+@pytest.mark.coverage
+def test_lag_alfven_schur_wrap_gmres_single_level_petsc():
+    '''Single-level fallback for <solver type="gmres"><pre type="mg"> with PETSc enabled.'''
+    xml = write_lag_schur_xml(schur_lag_mg_xml(v_wrap_gmres=True))
+    berr_exp = 3.279583E-02
+    verr_exp = 2.842441E-02
+    assert alfven_setup('lagrange', 1, 1, 2, 2, petsc=True, xml=xml)
+    assert validate_alfven(berr_exp, verr_exp)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("petsc_flag", (False, True))
+def test_lag_alfven_schur_wrap_cg_mg(petsc_flag):
+    '''Nested <solver type="cg"><pre type="mg"> on symmetric/SPD-friendly Alfven S_V (native and PETSc).'''
+    body = """    <pre type="block_schur">
+      <schur_type>lower</schur_type>
+      <b_pre>
+        <solver type="gmres">
+          <its>2</its>
+          <nrits>2</nrits>
+          <pre type="block_jacobi">
+            <nlocal>1</nlocal>
+            <solver type="ilu"></solver>
+          </pre>
+        </solver>
+      </b_pre>
+      <v_pre>
+        <solver type="cg">
+          <its>4</its>
+          <pre type="mg">
+            <smoother direction="both">
+              <solver type="cg">
+                <its>2</its>
+                <pre type="jacobi"></pre>
+              </solver>
+            </smoother>
+            <coarse>
+              <solver type="cg">
+                <its>10</its>
+                <pre type="jacobi"></pre>
+              </solver>
+            </coarse>
+          </pre>
+        </solver>
+      </v_pre>
+    </pre>"""
+    xml = write_lag_schur_xml(body)
+    berr_exp = 3.279583E-02
+    verr_exp = 2.842441E-02
+    assert alfven_setup('lagrange', 1, 1, 2, 1, '2,2', petsc=petsc_flag, xml=xml)
+    assert validate_alfven(berr_exp, verr_exp)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("minlev", (1, 2))
+def test_lag_alfven_schur_wrap_native_false_abort_petsc(minlev):
+    '''Explicit native="F" PETSc Krylov wrapper around incompatible <pre type="mg"> aborts cleanly.'''
+    body = """    <pre type="block_schur">
+      <v_pre>
+        <solver type="gmres" native="F">
+          <its>2</its>
+          <nrits>2</nrits>
+          <pre type="mg">
+            <smoother direction="both">
+              <solver type="gmres">
+                <its>2</its>
+                <nrits>2</nrits>
+                <pre type="block_jacobi">
+                  <nlocal>1</nlocal>
+                  <solver type="ilu"></solver>
+                </pre>
+              </solver>
+            </smoother>
+          </pre>
+        </solver>
+      </v_pre>
+    </pre>"""
+    xml = write_lag_schur_xml(body)
+    expected = 'in "v_pre" cannot wrap non-PETSc preconditioner from <pre type="mg">; omit `native` or set native="T"'
+    assert alfven_setup('lagrange', 1, 1, 2, minlev, petsc=True, xml=xml, expect_abort=expected)
 
 
 @pytest.mark.coverage
@@ -226,8 +346,11 @@ def test_lag_alfven_schur_linear_mpi(petsc_flag):
     xml = write_lag_schur_xml(schur_lag_mg_xml())
     berr_exp = 4.2445515350299369E-002
     verr_exp = 4.1907987520465033E-002
-    assert alfven_setup('lagrange', 1, 2, 2, 3, linear=True, petsc=petsc_flag, xml=xml)
+    ok, std_out = alfven_setup('lagrange', 1, 2, 2, 3, linear=True, petsc=petsc_flag, xml=xml,
+                               debug=1, return_stdout=True)
+    assert ok
     assert validate_alfven(berr_exp, verr_exp, linear=True)
+    assert 'Block-Schur preconditioner destroyed' in std_out
 
 
 @pytest.mark.linear
@@ -352,6 +475,23 @@ def test_lag_alfven_schur_fp32_mpi():
     assert validate_alfven(berr_exp, verr_exp)
 
 
+@pytest.mark.coverage
+def test_lag_sound_schur_defaults_petsc():
+    '''Single-level Lagrange sound wave with PETSc Block-Schur defaults: verifies ILU on B, V, S and teardown.'''
+    xml = write_lag_schur_xml('    <pre type="block_schur"></pre>')
+    nerr_exp = 2.013377E-02
+    terr_exp = 2.011735E-02
+    verr_exp = 1.919536E-02
+    ok, std_out = sound_setup('lagrange', 1, 1, 2, 2, petsc=True, xml=xml, debug=1, return_stdout=True)
+    assert ok
+    assert validate_sound(nerr_exp, terr_exp, verr_exp)
+    assert 'Block-Schur B PETSc subdomain factor: type=ilu, package=petsc' in std_out
+    assert 'Block-Schur V PETSc subdomain factor: type=ilu, package=petsc' in std_out
+    assert 'Block-Schur S PETSc subdomain factor: type=ilu, package=petsc' in std_out
+    assert 'PETSc subdomain factor: type=lu' not in std_out
+    assert 'Block-Schur preconditioner destroyed' in std_out
+
+
 @pytest.mark.mpi
 @pytest.mark.coverage
 @pytest.mark.parametrize("two_temp,petsc_flag", (
@@ -397,6 +537,84 @@ def test_lag_sound_schur_coupling_mpi(schur_type, mf):
     verr_exp = 1.919536E-02
     assert sound_setup('lagrange', 1, 2, 2, 2, '0,2,2', mf=mf, xml=xml)
     assert validate_sound(nerr_exp, terr_exp, verr_exp)
+
+
+@pytest.mark.mpi
+@pytest.mark.coverage
+def test_lag_sound_schur_mfnk_ldu_nparts_mpi():
+    '''Native MFNK LDU Lagrange sound wave on 2 MPI ranks with multiple local partitions (nparts=2 per rank)
+    and repeated preconditioner updates across timesteps, exercising concurrent rectangular assembly and
+    full_current refresh under OpenMP.'''
+    body = """    <pre type="block_schur">
+      <schur_type>ldu</schur_type>
+      <b_pre>
+        <solver type="gmres">
+          <its>2</its>
+          <nrits>2</nrits>
+          <pre type="block_jacobi">
+            <nlocal>1</nlocal>
+            <solver type="ilu"></solver>
+          </pre>
+        </solver>
+      </b_pre>
+      <v_pre>
+        <pre type="mg">
+          <smoother direction="both">
+            <solver type="gmres">
+              <its>2</its>
+              <nrits>2</nrits>
+              <pre type="block_jacobi">
+                <nlocal>1</nlocal>
+                <solver type="ilu"></solver>
+              </pre>
+            </solver>
+          </smoother>
+          <coarse>
+            <solver type="gmres">
+              <its>2</its>
+              <nrits>2</nrits>
+              <pre type="block_jacobi">
+                <nlocal>1</nlocal>
+                <solver type="lu"></solver>
+              </pre>
+            </solver>
+          </coarse>
+        </pre>
+      </v_pre>
+      <s_pre>
+        <pre type="mg">
+          <smoother direction="both">
+            <solver type="gmres">
+              <its>2</its>
+              <nrits>2</nrits>
+              <pre type="block_jacobi">
+                <nlocal>-1</nlocal>
+                <solver type="ilu"></solver>
+              </pre>
+            </solver>
+          </smoother>
+          <coarse>
+            <solver type="gmres">
+              <its>2</its>
+              <nrits>2</nrits>
+              <pre type="block_jacobi">
+                <nlocal>1</nlocal>
+                <solver type="lu"></solver>
+              </pre>
+            </solver>
+          </coarse>
+        </pre>
+      </s_pre>
+    </pre>"""
+    xml = write_lag_schur_xml(body)
+    nerr_exp = 2.013377E-02
+    terr_exp = 2.011735E-02
+    verr_exp = 1.919536E-02
+    ok, std_out = sound_setup('lagrange', 1, 2, 2, 2, '0,2,2', mf=True, nparts=2, xml=xml,
+                              extra_options=' xmhd_prefreq=5\n nl_update=1\n', debug=1, return_stdout=True)
+    assert ok
+    assert validate_sound(nerr_exp, terr_exp, verr_exp)
+    assert std_out.count('Update xMHD Jacobians') >= 3
 
 
 @pytest.mark.coverage
@@ -448,7 +666,7 @@ def test_lag_solid_schur_mpi():
 def test_lag_solid_high_eta_kdb_floor_mpi():
     '''Verify MAX(k_db, eta_local) divergence cleaning across a sharp 1e4x plasma-to-solid resistivity
     jump (eta_plasma=10, eta_solid=1e5, k_db=1): both analytic and MFNK Block-Schur must converge cleanly
-    on 2 MPI ranks and agree on magnetic/kinetic/divergence histories (Jacobian-residual parity).'''
+    on 2 MPI ranks and agree across all recorded magnetic/kinetic/divergence history samples.'''
     os.chdir(test_dir)
     test_MUG_solid_lag.write_box_mesh('solid_box.h5')
     region_xml = (
@@ -472,15 +690,158 @@ def test_lag_solid_high_eta_kdb_floor_mpi():
         assert test_MUG_solid_lag.validate_result()
         hist = histfile('xmhd.hist')
         assert len(hist['lits']) == 4
-        hist_by_mode[mf] = (float(hist['men'][-1]), float(hist['ven'][-1]), float(hist['derr'][-1]))
-    for idx, name in enumerate(('men', 'ven', 'derr')):
-        va = hist_by_mode[False][idx]
-        vm = hist_by_mode[True][idx]
-        assert abs(vm - va) <= 1.e-5 * max(abs(va), 1.e-14), (
-            "Analytic vs MFNK {0} mismatch with MAX(k_db, eta_local): {1:.8E} vs {2:.8E}".format(
-                name, va, vm
+        hist_by_mode[mf] = {
+            name: [float(val) for val in hist[name]]
+            for name in ('men', 'ven', 'derr')
+        }
+    for name in ('men', 'ven', 'derr'):
+        vals_a = hist_by_mode[False][name]
+        vals_m = hist_by_mode[True][name]
+        assert len(vals_a) == len(vals_m) and len(vals_a) >= 4
+        for step_idx, (va, vm) in enumerate(zip(vals_a, vals_m)):
+            assert abs(vm - va) <= 1.e-5 * max(abs(va), 1.e-14), (
+                "Analytic vs MFNK {0} step {1} mismatch with MAX(k_db, eta_local): {2:.8E} vs {3:.8E}".format(
+                    name, step_idx, va, vm
+                )
             )
+
+
+@pytest.mark.mpi
+@pytest.mark.coverage
+def test_lag_solid_high_eta_precond_indep_mpi():
+    '''Verify the MAX(k_db, eta_local) cleaning physics on a high-resistivity solid case is independent of
+    preconditioner choice: monolithic block-Jacobi LU and Block-Schur at matching fixed dt and tight
+    tolerances produce identical recorded histories.'''
+    os.chdir(test_dir)
+    test_MUG_solid_lag.write_box_mesh('solid_box.h5')
+    region_xml = (
+        '    <region>\n'
+        '      <id>2</id>\n'
+        '      <eta>1.E5</eta>\n'
+        '      <type>2</type>\n'
+        '    </region>\n'
+    )
+    mono_body = """    <pre type="block_jacobi">
+      <nlocal>1</nlocal>
+      <solver type="lu"></solver>
+    </pre>"""
+    xml_mono = 'oft_in_xmhd_lag_mono_kdb_test.xml'
+    with open(xml_mono, 'w+') as fid:
+        fid.write('<oft>\n  <xmhd>\n{0}{1}\n  </xmhd>\n</oft>\n'.format(region_xml, mono_body))
+    xml_schur = write_lag_schur_xml(schur_lag_mg_xml(schur_type='lower', b_mg=True), extra_xmhd=region_xml)
+    hist_by_pre = {}
+    for label, xml_file in (('mono', xml_mono), ('schur', xml_schur)):
+        content = test_MUG_solid_lag.oft_in_template.format(vbc='norm', nbc='n', tbc='n', nlevels=2)
+        content = content.replace('eta=1.E-2', 'eta=1.E1\n k_db=1.\n xmhd_mfnk=F')
+        content = content.replace('lin_tol=1.E-9', 'lin_tol=1.E-13')
+        content = content.replace('nl_tol=1.E-6', 'nl_tol=1.E-11')
+        content = content.replace('ittarget=40', 'ittarget=1000')
+        content = content.replace('nsteps=10', 'nsteps=4')
+        with open('oft.in', 'w+') as fid:
+            fid.write(content)
+        if os.path.exists('solid.results'):
+            os.remove('solid.results')
+        assert run_OFT('./test_MUG_solid_lag oft.in {0}'.format(xml_file), 2, 300)
+        assert test_MUG_solid_lag.validate_result()
+        hist = histfile('xmhd.hist')
+        assert len(hist['lits']) == 4
+        hist_by_pre[label] = {
+            name: [float(val) for val in hist[name]]
+            for name in ('time', 'men', 'ven', 'derr')
+        }
+    for name in ('time', 'men', 'ven', 'derr'):
+        vals_mono = hist_by_pre['mono'][name]
+        vals_schur = hist_by_pre['schur'][name]
+        assert len(vals_mono) == len(vals_schur) and len(vals_mono) >= 4
+        for step_idx, (v0, v1) in enumerate(zip(vals_mono, vals_schur)):
+            assert abs(v1 - v0) <= 1.e-6 * max(abs(v0), 1.e-14), (
+                "Mono vs Block-Schur {0} step {1} mismatch: {2:.8E} vs {3:.8E}".format(
+                    name, step_idx, v0, v1
+                )
+            )
+
+
+KDB_VERIFY_TEMPLATE = """
+&runtime_options
+ ppn=1
+ debug=0
+ test_run=T
+ use_petsc=F
+/
+
+&mesh_options
+ meshname='solid'
+ cad_type=0
+ nlevels=1
+ nbase=1
+ grid_order=1
+/
+
+&native_mesh_options
+ filename='solid_box.h5'
+/
+
+&test_kdb_options
+ order=2
+ k_test={k_test}
+ eta_plasma={eta_plasma}
+ eta_solid={eta_solid}
+ dt_test=1.E-5
+/
+
+&xmhd_options
+ xmhd_jcb=F
+ xmhd_advec=F
+ xmhd_adv_den=F
+ xmhd_adv_temp=F
+ xmhd_hall=F
+ xmhd_upwind=F
+ bbc='bc'
+ vbc='all'
+ nbc='d'
+ tbc='d'
+ dt=1.E-5
+ eta={eta_plasma}
+ k_db={k_test}
+ nu_visc=1.E-2
+ d_dens=1.E-2
+ kappa_par=1.E-2,1.E-2
+ kappa_perp=1.E-2,1.E-2
+ nsteps=0
+ rst_freq=1000
+ lin_tol=1.E-10
+ nl_tol=1.E-6
+ xmhd_mfnk=F
+/
+"""
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("eta_plasma,eta_solid", (
+    (0.1, 1.E4),
+    (10.0, 1.E5),
+))
+def test_lag_kdb_floor_independent(eta_plasma, eta_solid):
+    '''Independent verification of xmhd_k_db_eval coefficient table and manufactured curl-free grad-div
+    cleaning operator in both residual and Jacobian across plasma and solid regions.'''
+    os.chdir(test_dir)
+    test_MUG_solid_lag.write_box_mesh('solid_box.h5')
+    xml_file = 'oft_in_xmhd_lag_kdb_verify.xml'
+    with open(xml_file, 'w+') as fid:
+        fid.write(
+            '<oft>\n  <xmhd>\n'
+            '    <region>\n'
+            '      <id>2</id>\n'
+            '      <eta>{0}</eta>\n'
+            '      <type>2</type>\n'
+            '    </region>\n'
+            '  </xmhd>\n</oft>\n'.format(eta_solid)
         )
+    with open('oft.in', 'w+') as fid:
+        fid.write(KDB_VERIFY_TEMPLATE.format(k_test='1.0', eta_plasma=eta_plasma, eta_solid=eta_solid))
+    ok, std_out = run_OFT('./test_MUG_lag_kdb oft.in {0}'.format(xml_file), 1, 120, return_stdout=True)
+    assert ok
+    assert 'LAG_KDB_VERIFY_PASS' in std_out
 
 
 #============================================================================
@@ -653,6 +1014,7 @@ def test_lag_si_negative_abort(opt_name):
             nclean='5000', maxextrap='2', ittarget='100',
             mfnk='F', petsc='F', mesh_type=1, test_options='',
             rep_options=rep_options, plot_t0='.9e-5', rst_start='0', rst_end='1',
+            debug=0,
         ))
     assert run_OFT('./test_alfven_lag oft.in', 1, 60, expect_abort='must be non-negative')
 
@@ -683,6 +1045,7 @@ def run_lag_nonlinear_sound_ew(mf=False, petsc=False, use_schur=True, ew_forcing
         linear='F', dt='4.E-6', nsteps=str(nsteps), lin_tol='1.E-13',
         mfnk=namelist_flag(mf), petsc=namelist_flag(petsc),
         mesh_type=1, two_temp='F', rep_options=rep_options, ref_per='F,F,F',
+        debug=0,
     )
     content = content.replace('delta=1.e-3', 'delta=0.15')
     content = content.replace('nl_tol=1.E-5', 'nl_tol=1.E-8')
@@ -691,6 +1054,8 @@ def run_lag_nonlinear_sound_ew(mf=False, petsc=False, use_schur=True, ew_forcing
         fid.write(content)
     assert run_OFT(mug_command('./test_sound_lag', nlevels, order, minlev, petsc, xml), 2, 300)
     errs = read_results('sound.results')
+    assert len(errs) == 3, "Expected density, temperature and velocity errors, got {!r}".format(errs)
+    assert all(math.isfinite(value) for value in errs), "Nonfinite sound errors {!r}".format(errs)
     hist = histfile('xmhd.hist')
     lits = [int(v) for v in hist['lits']]
     nlits = [int(v) for v in hist['nlits']]
@@ -733,9 +1098,16 @@ def test_lag_ew_forcing_mpi(mf, petsc_flag, use_schur):
     ("ew_forcing=T\n ew_eta0=0.0", '"ew_eta0" must be in (0, 1)'),
     ("ew_forcing=T\n ew_eta_max=1.0", '"ew_eta_max" must be in (0, 1)'),
     ("lin_rtol=-1.E-6", '"lin_rtol" must be non-negative'),
+    ("ew_forcing=T\n lin_rtol=0.2\n ew_eta_max=0.1",
+     '"lin_rtol" must not exceed "ew_eta_max" when EW forcing is enabled'),
+    ("lin_rtol=NaN", '"lin_rtol" must be finite'),
+    ("ew_forcing=T\n ew_gamma=NaN", '"ew_gamma" must be finite'),
+    ("ew_forcing=T\n ew_alpha=NaN", '"ew_alpha" must be finite'),
+    ("ew_forcing=T\n ew_eta0=NaN", '"ew_eta0" must be finite'),
+    ("ew_forcing=T\n ew_eta_max=Infinity", '"ew_eta_max" must be finite'),
 ))
 def test_lag_ew_invalid_abort(opt_line, expected_msg):
-    '''Invalid Eisenstat-Walker parameters or negative lin_rtol must abort in xmhd_lag xmhd_read_settings.'''
+    '''Invalid or nonfinite Eisenstat-Walker parameters or lin_rtol must abort in xmhd_lag xmhd_read_settings.'''
     os.chdir(test_dir)
     rep_options = " bbc='bc'\n nu_visc=1.E-3\n k_db=1.\n {0}\n".format(opt_line)
     with open('oft.in', 'w+') as fid:
@@ -746,5 +1118,27 @@ def test_lag_ew_invalid_abort(opt_line, expected_msg):
             nclean='5000', maxextrap='2', ittarget='100',
             mfnk='F', petsc='F', mesh_type=1, test_options='',
             rep_options=rep_options, plot_t0='.9e-5', rst_start='0', rst_end='1',
+            debug=0,
         ))
     assert run_OFT('./test_alfven_lag oft.in', 1, 60, expect_abort=expected_msg)
+
+
+@pytest.mark.parametrize("opt_line", (
+    "ew_forcing=T\n lin_rtol=0.2\n ew_eta_max=0.2",
+    "ew_forcing=F\n lin_rtol=0.9\n ew_eta_max=0.2",
+))
+def test_lag_ew_lin_rtol_edge_cases(opt_line):
+    '''Allow lin_rtol == ew_eta_max with EW forcing enabled, and lin_rtol > ew_eta_max when EW forcing is disabled.'''
+    os.chdir(test_dir)
+    rep_options = " bbc='bc'\n nu_visc=1.E-3\n k_db=1.\n {0}\n".format(opt_line)
+    with open('oft.in', 'w+') as fid:
+        fid.write(ALFVEN_TEMPLATE.format(
+            nbase=1, nlevels=1, order=2, minlev=2, nu_mhd='-1',
+            linear='F', dt='8.E-7', eta='1.e-3', nsteps='1',
+            rst_freq='1', rst_ind='0', lin_tol='1.E-13',
+            nclean='5000', maxextrap='2', ittarget='100',
+            mfnk='F', petsc='F', mesh_type=1, test_options='',
+            rep_options=rep_options, plot_t0='.9e-5', rst_start='0', rst_end='1',
+            debug=0,
+        ))
+    assert run_OFT('./test_alfven_lag oft.in oft_in_xmhd.xml', 1, 60)
