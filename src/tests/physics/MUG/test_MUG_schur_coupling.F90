@@ -97,30 +97,25 @@ USE multigrid_build, ONLY: multigrid_construct
 USE oft_mesh_type, ONLY: oft_mesh
 USE oft_la_base, ONLY: oft_vector, oft_matrix, OFT_ACCESS_READ, OFT_ACCESS_WRITE
 USE oft_native_la, ONLY: oft_native_vector
-USE oft_solver_base, ONLY: oft_solver
-USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre
 USE oft_lag_basis, ONLY: oft_lag_setup
-USE oft_lag_operators, ONLY: lag_setup_interp, oft_lag_vproject, oft_lag_vgetmop, &
-  oft_lag_getmop, oft_lag_project
+USE oft_lag_operators, ONLY: lag_setup_interp
 USE oft_h1_basis, ONLY: oft_h1_setup
 USE oft_h1_operators, ONLY: h1_setup_interp
 USE oft_hcurl_basis, ONLY: oft_hcurl_setup, oft_hcurl_grad_setup
 USE oft_hcurl_operators, ONLY: hcurl_setup_interp
-USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp, hcurl_grad_getmop, &
-  oft_hcurl_grad_project
+USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp
 USE xmhd, ONLY: xmhd_run, xmhd_minlev, xmhd_sub_fields, &
   xmhd_ML_hcurl, xmhd_ML_H1, xmhd_ML_hcurl_grad, xmhd_ML_H1grad, &
   xmhd_ML_lagrange, xmhd_ML_vlagrange, oft_xmhd_push, &
   oft_xmhd_create, oft_xmhd_ops, xmhd_set_ops, jac_dt, &
   ML_xmhd_rep, ML_schur_B, ML_schur_V, ML_schur_S, &
   vel_scale, den_scale, temp_scale
+USE test_phys_helpers, ONLY: project_hcurl_field, project_vlag_field, project_lag_field
 USE schur_coupling_fields, ONLY: coupling_smooth_field
 IMPLICIT NONE
 
 TYPE(multigrid_mesh) :: mg_mesh
 CLASS(oft_mesh), POINTER :: mesh => NULL()
-CLASS(oft_solver), POINTER :: minv => NULL()
-CLASS(oft_matrix), POINTER :: mop_fe => NULL()
 CLASS(oft_vector), POINTER :: b_vec,v_vec,n_vec,t_vec,te_vec
 CLASS(oft_vector), POINTER :: u_eval1,u_eval2,w_full,y_full,w_trial
 CLASS(oft_vector), POINTER :: z_B,z_V,z_S
@@ -170,16 +165,16 @@ CALL hcurl_grad_setup_interp(xmhd_ML_hcurl_grad,xmhd_ML_H1)
 xmhd_minlev = minlev
 
 ! Project initial smooth fields and run 0-step MFNK Block-Schur LDU setup
-CALL project_hcurl_field('b0',b0_amp,b_vec)
-CALL project_vlag_field('v0',v0_amp,v_vec)
-CALL project_lag_field('n0',n0_amp,n_vec)
-CALL project_lag_field('t0',t0_amp,t_vec)
+CALL proj_b('b0',b0_amp,b_vec)
+CALL proj_v('v0',v0_amp,v_vec)
+CALL proj_s('n0',n0_amp,n_vec)
+CALL proj_s('t0',t0_amp,t_vec)
 init_fields%B => b_vec
 init_fields%V => v_vec
 init_fields%Ne => n_vec
 init_fields%Ti => t_vec
 IF(two_temp)THEN
-  CALL project_lag_field('te0',t0_amp,te_vec)
+  CALL proj_s('te0',t0_amp,te_vec)
   init_fields%Te => te_vec
   ns = 3
   s_full_idx = (/6, 7, 8/)
@@ -217,11 +212,11 @@ IF(two_temp)THEN
   CALL te_vec%delete; DEALLOCATE(te_vec)
 END IF
 
-CALL project_hcurl_field('b1',b0_amp,b_vec)
-CALL project_vlag_field('v1',v0_amp,v_vec)
-CALL project_lag_field('n1',n0_amp,n_vec)
-CALL project_lag_field('t1',t0_amp,t_vec)
-IF(two_temp)CALL project_lag_field('te1',t0_amp,te_vec)
+CALL proj_b('b1',b0_amp,b_vec)
+CALL proj_v('v1',v0_amp,v_vec)
+CALL proj_s('n1',n0_amp,n_vec)
+CALL proj_s('t1',t0_amp,t_vec)
+IF(two_temp)CALL proj_s('te1',t0_amp,te_vec)
 CALL oft_xmhd_create(u_eval2)
 CALL pack_scaled_state(b_vec,v_vec,n_vec,t_vec,te_vec,u_eval2)
 CALL b_vec%delete; CALL v_vec%delete; CALL n_vec%delete; CALL t_vec%delete
@@ -231,11 +226,11 @@ IF(two_temp)THEN
 END IF
 
 ! Build smooth nonzero trial vectors (B, V, S) with nonzero boundary DOFs too
-CALL project_hcurl_field('zb',1.d0,b_vec)
-CALL project_vlag_field('zv',1.d0,v_vec)
-CALL project_lag_field('zn',1.d0,n_vec)
-CALL project_lag_field('zt',1.d0,t_vec)
-IF(two_temp)CALL project_lag_field('zte',1.d0,te_vec)
+CALL proj_b('zb',1.d0,b_vec)
+CALL proj_v('zv',1.d0,v_vec)
+CALL proj_s('zn',1.d0,n_vec)
+CALL proj_s('zt',1.d0,t_vec)
+IF(two_temp)CALL proj_s('zte',1.d0,te_vec)
 CALL oft_xmhd_create(w_trial)
 init_fields%B => b_vec
 init_fields%V => v_vec
@@ -430,76 +425,31 @@ ELSE
 END IF
 END SUBROUTINE copy_vec_blocks
 
-SUBROUTINE project_hcurl_field(kind,amp,out_vec)
+SUBROUTINE proj_b(kind,amp,out_vec)
 CHARACTER(LEN=*), INTENT(in) :: kind
 REAL(r8), INTENT(in) :: amp
 CLASS(oft_vector), POINTER, INTENT(out) :: out_vec
-CLASS(oft_vector), POINTER :: rhs
 TYPE(coupling_smooth_field) :: fld
-NULLIFY(mop_fe)
-CALL hcurl_grad_getmop(xmhd_ML_hcurl_grad%current_level,mop_fe,'none')
-CALL create_cg_solver(minv)
-minv%A => mop_fe
-minv%its = -3
-minv%atol = 1.d-12
-CALL create_diag_pre(minv%pre)
-CALL xmhd_ML_hcurl_grad%vec_create(out_vec)
-CALL xmhd_ML_hcurl_grad%vec_create(rhs)
 fld%mesh => mesh; fld%kind = kind; fld%amp = amp
-CALL oft_hcurl_grad_project(xmhd_ML_hcurl_grad%current_level,fld,rhs)
-CALL out_vec%set(0.d0)
-CALL minv%apply(out_vec,rhs)
-CALL rhs%delete; DEALLOCATE(rhs)
-CALL minv%pre%delete; CALL minv%delete; DEALLOCATE(minv)
-CALL mop_fe%delete; DEALLOCATE(mop_fe)
-END SUBROUTINE project_hcurl_field
+CALL project_hcurl_field(xmhd_ML_hcurl_grad,fld,out_vec)
+END SUBROUTINE proj_b
 
-SUBROUTINE project_vlag_field(kind,amp,out_vec)
+SUBROUTINE proj_v(kind,amp,out_vec)
 CHARACTER(LEN=*), INTENT(in) :: kind
 REAL(r8), INTENT(in) :: amp
 CLASS(oft_vector), POINTER, INTENT(out) :: out_vec
-CLASS(oft_vector), POINTER :: rhs
 TYPE(coupling_smooth_field) :: fld
-NULLIFY(mop_fe)
-CALL oft_lag_vgetmop(xmhd_ML_vlagrange%current_level,mop_fe,'none')
-CALL create_cg_solver(minv)
-minv%A => mop_fe
-minv%its = -3
-minv%atol = 1.d-12
-CALL create_diag_pre(minv%pre)
-CALL xmhd_ML_vlagrange%vec_create(out_vec)
-CALL xmhd_ML_vlagrange%vec_create(rhs)
 fld%mesh => mesh; fld%kind = kind; fld%amp = amp
-CALL oft_lag_vproject(xmhd_ML_lagrange%current_level,fld,rhs)
-CALL out_vec%set(0.d0)
-CALL minv%apply(out_vec,rhs)
-CALL rhs%delete; DEALLOCATE(rhs)
-CALL minv%pre%delete; CALL minv%delete; DEALLOCATE(minv)
-CALL mop_fe%delete; DEALLOCATE(mop_fe)
-END SUBROUTINE project_vlag_field
+CALL project_vlag_field(xmhd_ML_lagrange,xmhd_ML_vlagrange,fld,out_vec)
+END SUBROUTINE proj_v
 
-SUBROUTINE project_lag_field(kind,amp,out_vec)
+SUBROUTINE proj_s(kind,amp,out_vec)
 CHARACTER(LEN=*), INTENT(in) :: kind
 REAL(r8), INTENT(in) :: amp
 CLASS(oft_vector), POINTER, INTENT(out) :: out_vec
-CLASS(oft_vector), POINTER :: rhs
 TYPE(coupling_smooth_field) :: fld
-NULLIFY(mop_fe)
-CALL oft_lag_getmop(xmhd_ML_lagrange%current_level,mop_fe,'none')
-CALL create_cg_solver(minv)
-minv%A => mop_fe
-minv%its = -3
-minv%atol = 1.d-12
-CALL create_diag_pre(minv%pre)
-CALL xmhd_ML_lagrange%vec_create(out_vec)
-CALL xmhd_ML_lagrange%vec_create(rhs)
 fld%mesh => mesh; fld%kind = kind; fld%amp = amp
-CALL oft_lag_project(xmhd_ML_lagrange%current_level,fld,rhs)
-CALL out_vec%set(0.d0)
-CALL minv%apply(out_vec,rhs)
-CALL rhs%delete; DEALLOCATE(rhs)
-CALL minv%pre%delete; CALL minv%delete; DEALLOCATE(minv)
-CALL mop_fe%delete; DEALLOCATE(mop_fe)
-END SUBROUTINE project_lag_field
+CALL project_lag_field(xmhd_ML_lagrange,fld,out_vec)
+END SUBROUTINE proj_s
 
 END PROGRAM test_MUG_schur_coupling

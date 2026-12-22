@@ -8,16 +8,12 @@
 import math
 import os
 import pytest
-from mug_testing import test_dir, ALFVEN_TEMPLATE, SOUND_TEMPLATE, namelist_flag, mug_command
+from mug_testing import (
+    test_dir, ALFVEN_TEMPLATE, SOUND_TEMPLATE, namelist_flag, mug_command,
+    write_schur_xml, schur_mg_xml, read_results,
+)
 from oft_testing import run_OFT
 from OpenFUSIONToolkit.io import histfile
-from test_MUG_schur import write_schur_xml, schur_mg_xml
-
-
-def read_results(filename):
-    '''Read floating-point error values written one per line by a MUG wave test.'''
-    with open(filename, 'r') as fid:
-        return [float(line) for line in fid if line.strip()]
 
 
 def run_nonlinear_sound_ew(mf=False, petsc=False, use_schur=True, ew_forcing=False):
@@ -44,7 +40,7 @@ def run_nonlinear_sound_ew(mf=False, petsc=False, use_schur=True, ew_forcing=Fal
         linear='F', dt='4.E-6', nsteps=str(nsteps), lin_tol='1.E-13',
         mfnk=namelist_flag(mf), petsc=namelist_flag(petsc),
         mesh_type=1, two_temp='F', rep_options=rep_options, ref_per='F,F,F',
-        debug=0,
+        vbc='all', debug=0,
     )
     content = content.replace('delta=1.e-3', 'delta=0.15')
     content = content.replace('nl_tol=1.E-5', 'nl_tol=1.E-8')
@@ -63,11 +59,10 @@ def run_nonlinear_sound_ew(mf=False, petsc=False, use_schur=True, ew_forcing=Fal
 
 
 @pytest.mark.mpi
-@pytest.mark.coverage
 @pytest.mark.parametrize("mf,petsc_flag,use_schur", (
-    (False, False, True),
-    (True, False, True),
-    (False, True, True),
+    pytest.param(False, False, True, marks=pytest.mark.coverage),
+    pytest.param(True, False, True, marks=pytest.mark.coverage),
+    pytest.param(False, True, True, marks=pytest.mark.coverage),
     (False, False, False),
 ))
 def test_mug_ew_forcing_mpi(mf, petsc_flag, use_schur):
@@ -97,8 +92,9 @@ def test_mug_ew_forcing_mpi(mf, petsc_flag, use_schur):
     ("ew_forcing=T\n ew_eta0=0.0", '"ew_eta0" must be in (0, 1)'),
     ("ew_forcing=T\n ew_eta_max=1.0", '"ew_eta_max" must be in (0, 1)'),
     ("lin_rtol=-1.E-6", '"lin_rtol" must be non-negative'),
-    ("ew_forcing=T\n lin_rtol=0.5\n ew_eta_max=0.2",
-     '"lin_rtol" must not exceed "ew_eta_max" when EW forcing is enabled'),
+    pytest.param("ew_forcing=T\n lin_rtol=0.5\n ew_eta_max=0.2",
+                 '"lin_rtol" must not exceed "ew_eta_max" when EW forcing is enabled',
+                 marks=pytest.mark.coverage),
     ("lin_rtol=NaN", '"lin_rtol" must be finite'),
     ("ew_forcing=T\n ew_gamma=NaN", '"ew_gamma" must be finite'),
     ("ew_forcing=T\n ew_alpha=NaN", '"ew_alpha" must be finite'),
@@ -117,13 +113,13 @@ def test_mug_ew_invalid_abort(opt_line, expected_msg):
             nclean='5000', maxextrap='2', ittarget='100',
             mfnk='F', petsc='F', mesh_type=1, test_options='',
             rep_options=rep_options, plot_t0='.9e-5', rst_start='0', rst_end='1',
-            debug=0,
+            vbc='all', debug=0,
         ))
     assert run_OFT('./test_alfven oft.in', 1, 60, expect_abort=expected_msg)
 
 
 @pytest.mark.parametrize("opt_line", (
-    "ew_forcing=T\n lin_rtol=0.2\n ew_eta_max=0.2",
+    pytest.param("ew_forcing=T\n lin_rtol=0.2\n ew_eta_max=0.2", marks=pytest.mark.coverage),
     "ew_forcing=F\n lin_rtol=0.9\n ew_eta_max=0.2",
 ))
 def test_mug_ew_lin_rtol_edge_cases(opt_line):
@@ -138,6 +134,6 @@ def test_mug_ew_lin_rtol_edge_cases(opt_line):
             nclean='5000', maxextrap='2', ittarget='100',
             mfnk='F', petsc='F', mesh_type=1, test_options='',
             rep_options=rep_options, plot_t0='.9e-5', rst_start='0', rst_end='1',
-            debug=0,
+            vbc='all', debug=0,
         ))
     assert run_OFT('./test_alfven oft.in oft_in_xmhd.xml', 1, 60)

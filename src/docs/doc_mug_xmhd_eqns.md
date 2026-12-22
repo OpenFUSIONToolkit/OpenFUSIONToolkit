@@ -10,7 +10,8 @@ variant (\ref xmhd_lag) advances the same system, with the differences listed in
 system is defined by the nonlinear residual function \ref xmhd::xmhd_errmatrix_apply
 "xmhd_errmatrix_apply". The Jacobian built in \ref xmhd::xmhd_build_ops "xmhd_build_ops" is used only
 for preconditioning, so it contains only an approximate subset of the terms below and is not
-described here. The linearized model (\ref xmhd::xmhd_lin_run "xmhd_lin_run") is also not covered.
+described here. The linearized model (\ref xmhd::xmhd_lin_run "xmhd_lin_run") is not documented in
+full, except for its time-integration and semi-implicit options in \ref doc_mug_xmhd_eqns_time.
 
 Runtime options referenced below are set in the `xmhd_options` group of the input file (see
 \ref xmhd::xmhd_read_settings "xmhd_read_settings"), unless noted otherwise.
@@ -365,8 +366,12 @@ Additional details:
    assembled only for the implicit solve, and the right-hand side uses the auxiliary fields from the
    previous step.
  - **Opt-in semi-implicit velocity stabilization (`xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`):** When
-   `xmhd_si>0` or `xmhd_si_sound>0` (default `0`, disabled), a parabolized ideal-MHD velocity
-   operator \f$ K = (\theta \Delta t)^2 W_{\text{ref}} \f$ is added to the momentum equation.
+   `xmhd_si>0` or `xmhd_si_sound>0` (default `0`, disabled), an added \f$ O(\Delta t^2) \f$
+   parabolized ideal-MHD velocity-inertia operator \f$ K = (\theta \Delta t)^2 W_{\text{ref}} \f$
+   is inserted into the already unconditionally linearly stable implicit advance (Crank-Nicolson,
+   linear BDF2, or linear backward Euler) to improve linear-system conditioning at high Alfven CFL
+   numbers, particularly when paired with `<pre type="block_schur">` (see
+   \ref doc_solvers_basic_schur).
    For Crank-Nicolson (\ref xmhd::xmhd_run "xmhd_run", \ref xmhd_lag::xmhd_run "xmhd_lag::xmhd_run",
    \f$ \theta = 1/2 \f$) and linear backward Euler (\ref xmhd::xmhd_lin_run "xmhd_lin_run",
    \ref xmhd_lag::xmhd_lin_run "xmhd_lag::xmhd_lin_run" with `xmhd_lin_bdf2=F` or the startup step
@@ -380,27 +385,72 @@ Additional details:
    \f[ K \left( V^{n+1} - H^n \right), \quad K = \left(\frac{2 \Delta t}{3}\right)^2 W_{\text{eq}},
      \quad H^n = \frac{4 V^n - V^{n-1}}{3}, \f]
    with \f$ W_{\text{eq}} \f$ evaluated at the equilibrium state \f$ u_0 \f$. In all cases the weak
-   form of \f$ W_{\text{ref}} \f$ is
+   form of \f$ W_{\text{ref}} \f$ (implemented in \ref xmhd_si_ops::xmhd_si_local "xmhd_si_local") is
    \f[ \int \frac{s_A}{\mu_0 m_i n_{\text{ref}}} \left[ Q(\phi) \cdot Q(v) - \phi \cdot (J_{\mu,\text{ref}} \times Q(v)) \right]
      + \frac{s_s}{m_i n_{\text{ref}}} (\nabla \cdot \phi) \left( \gamma_{\text{eff}} p_{\text{ref}} \nabla \cdot v + v \cdot \nabla p_{\text{ref}} \right) dV, \f]
-   with \f$ Q(v) = (B_{\text{ref}} \cdot \nabla) v - B_{\text{ref}} (\nabla \cdot v) \f$, \f$ s_A = \f$ `xmhd_si`,
-   \f$ s_s = \f$ `xmhd_si_sound`, and \f$ \gamma_{\text{eff}} = 1 \f$ (density only), \f$ \gamma - 1 \f$
-   (temperature only), or \f$ \gamma \f$ (both). The sign-indefinite \f$ J_{\mu,\text{ref}} \f$ and
-   \f$ \nabla p_{\text{ref}} \f$ terms are omitted by default (`xmhd_si_full=F`). With
-   `xmhd_si_full=F` and non-negative effective coefficients, the added magnetic and acoustic weak
-   forms are symmetric positive semidefinite. The complete velocity block includes the momentum
-   Jacobian and can be nonsymmetric, particularly with advection enabled. Use GMRES unless the
-   complete operator and preconditioner satisfy the requirements for CG. Stabilization can reduce
-   outer iterations at high Alfven CFL numbers and can change wave phase accuracy.
+   with complete perturbed induction
+   \f[ Q(v) = (B_{\text{ref}} \cdot \nabla) v - B_{\text{ref}} (\nabla \cdot v) - (v \cdot \nabla) B_{\text{ref}}, \f]
+   where \f$ \nabla B_{\text{ref}} \f$ is evaluated from the \f$ L^2 \f$ projection of
+   \f$ B_{\text{ref}} \f$ onto the vector Lagrange space, \f$ s_A = \f$ `xmhd_si`,
+   \f$ s_s = \f$ `xmhd_si_sound`, and \f$ \gamma_{\text{eff}} = 1 \f$ (density only),
+   \f$ \gamma - 1 \f$ (temperature only), or \f$ \gamma \f$ (both).
+   The \f$ J_{\mu,\text{ref}} \f$ and \f$ \nabla p_{\text{ref}} \f$ terms are omitted by default
+   (`xmhd_si_full=F`). With `xmhd_si_full=F` and non-negative effective coefficients, the added
+   magnetic and acoustic weak forms are symmetric positive semidefinite. With complete \f$ Q(v) \f$
+   and `xmhd_si_full=T`, the full ideal-MHD force operator is self-adjoint about a static
+   force-free or force-balanced equilibrium, but can be indefinite on ideal-MHD-unstable equilibria.
+   The complete velocity block includes the momentum Jacobian and can be nonsymmetric, particularly
+   with advection enabled. Use GMRES unless the complete operator and preconditioner satisfy the
+   requirements for CG.
+
+   *Accuracy and modeling caveats:* Semi-implicit inertia improves iterative conditioning at the
+   expense of temporal accuracy; because MUG's time advance is already fully implicit, `xmhd_si = 1`
+   is not a required stability threshold and `<pre type="block_schur">` \f$ S_V \f$ should be
+   preferred as the default route to large steps. For Crank-Nicolson with \f$ s_A = 1 \f$, the
+   leading wave phase error increases from \f$ (\omega \Delta t)^2 / 12 \f$ to
+   \f$ 5 (\omega \Delta t)^2 / 24 \f$ (2.5x larger), slowing resolved wave phase speeds. Added
+   velocity inertia also suppresses linear growth rates of MHD instabilities; for quantitative
+   growth-rate studies keep \f$ \gamma \Delta t \lesssim 0.05 \f$, and ensure modes are
+   well-resolved along the equilibrium magnetic field so field-aligned flows satisfy
+   \f$ Q(\alpha B_{\text{ref}}) \approx 0 \f$. For linear runs about a static equilibrium,
+   `xmhd_si_full = T` preserves ideal eigenvectors while
+   \f$ \sqrt{2} \theta \Delta t \, \gamma_{\text{ideal}} < 1 \f$ (Lerbinger & Luciani 1991,
+   *J. Comput. Phys.* **97**, 444; Caramana 1991, *J. Comput. Phys.* **96**, 484). Use
+   `xmhd_si > 0` with caution (and note it is untested) alongside two-fluid Hall or gyroviscosity
+   terms, because added velocity inertia distorts rotating and diamagnetic modes (Lutjens & Luciani
+   2008, *J. Comput. Phys.* **227**, 6944; 2010, *J. Comput. Phys.* **229**, 8130). At large
+   \f$ \Delta t \f$, the frozen-reference \f$ O(\Delta t^2) \f$ term introduces \f$ O(\Delta t^2) \f$
+   momentum and energy non-conservation, and the weak form omits \f$ \nabla (1 / n_{\text{ref}}) \f$
+   factors and integration-by-parts surface terms on open (non-Dirichlet) velocity boundaries. See
+   Harned & Kerner (1985, *J. Comput. Phys.* **60**, 62), Harned & Schnack (1986,
+   *J. Comput. Phys.* **65**, 57), Sovinec et al. (2004, *J. Comput. Phys.* **195**, 355),
+   Sovinec & King (2010, *J. Comput. Phys.* **229**, 5803), and Chacon (2008, *Phys. Plasmas*
+   **15**, 056103) for background on semi-implicit MHD operators and parabolized Schur
+   preconditioning.
  - **Adaptive Newton forcing (`ew_forcing`) and relative linear tolerance (`lin_rtol`):** Nonlinear runs
    (\ref xmhd::xmhd_run "xmhd_run", \ref xmhd_lag::xmhd_run "xmhd_lag::xmhd_run") support opt-in
    Eisenstat-Walker Choice 2 adaptive forcing
-   (`ew_forcing=T`, `ew_gamma`, `ew_alpha`, `ew_eta0`, `ew_eta_max`) to relax the GMRES relative
-   tolerance on early Newton iterations while preserving full nonlinear convergence to `nl_tol`. Both
-   nonlinear and linear runs also accept an optional relative linear tolerance `lin_rtol` (default `1E-14`,
-   also acting as a lower floor when `ew_forcing=T`, where `lin_rtol <= ew_eta_max` is required), evaluated
-   relative to the initial linear residual (\f$ \|r\| / \|r_0\| < \mathrm{lin\_rtol} \f$). Note that on warm-started linear eigenmode runs where
-   \f$ \|r_0\| \ll \|u\| \f$, `lin_rtol` does not replace energy rescaling (`escale`).
+   (`ew_forcing=T`, `ew_gamma`, `ew_alpha`, `ew_eta0`, `ew_eta_max`; Eisenstat & Walker 1996,
+   *SIAM J. Sci. Comput.* **17**(1), 16-32, with defaults \f$ \gamma = 0.9 \f$, \f$ \alpha = 1.5 \f$,
+   \f$ \eta_{\max} = 0.8 \f$ following Chacon 2008, *Phys. Plasmas* **15**, 056103) to relax the
+   GMRES relative tolerance on early Newton iterations while preserving full nonlinear convergence to
+   `nl_tol`. Starting from \f$ \eta_0 = \min(\mathrm{ew\_eta0}, \eta_{\max}) \f$, Newton iteration
+   \f$ k \ge 1 \f$ computes
+   \f[ \eta_k^A = \gamma \left( \frac{\|F(u_k)\|}{\|F(u_{k-1})\|} \right)^\alpha, \quad
+     \eta_k^S = \gamma \eta_{k-1}^\alpha, \f]
+   uses the safeguard \f$ \eta_k = \max(\eta_k^A, \eta_k^S) \f$ whenever \f$ \eta_k^S > 0.1 \f$
+   (otherwise \f$ \eta_k^A \f$), applies an extra final-step oversolving floor
+   \f$ 0.5 \, \mathrm{tol}_{\text{target}} / \|F(u_k)\| \f$ and the lower floor `lin_rtol`, and caps
+   at `ew_eta_max`. When `ew_forcing=T`, the Newton solver sets `atol = 0` on the linear solver
+   (`lin_tol` is ignored during Newton solves; accuracy is governed by `nl_tol` and the adaptive
+   relative tolerance floored by `lin_rtol`). Because adaptive time-stepping scales `dt` with
+   `ittarget / lits`, lower linear iteration counts under `ew_forcing=T` can increase `dt` toward
+   `dt_max` (set `dt_max = dt` for fixed timesteps). Both nonlinear and linear runs also accept an
+   optional relative linear tolerance `lin_rtol` (default `1E-14`, also acting as a lower floor when
+   `ew_forcing=T`, where `lin_rtol <= ew_eta_max` is required), evaluated relative to the initial
+   linear residual (\f$ \|r\| / \|r_0\| < \mathrm{lin\_rtol} \f$). Note that on warm-started linear
+   eigenmode runs where \f$ \|r_0\| \ll \|u\| \f$, `lin_rtol` does not replace energy rescaling
+   (`escale`).
 
 \section doc_mug_xmhd_eqns_lag Lagrange-only variant
 

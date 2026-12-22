@@ -5,17 +5,14 @@
 #------------------------------------------------------------------------------
 # MUG tests: opt-in semi-implicit velocity stabilization (xmhd_si, xmhd_si_sound,
 # xmhd_si_full) for the 3-D mixed H(curl)+grad(H1) xMHD module (xmhd.F90).
-import math
 import os
-import h5py
 import pytest
 from mug_testing import (
     test_dir, ALFVEN_TEMPLATE, alfven_setup, validate_alfven,
-    sound_setup, validate_sound,
+    sound_setup, validate_sound, read_results, validate_high_cfl_run,
+    write_schur_xml, schur_mg_xml,
 )
 from oft_testing import run_OFT
-from OpenFUSIONToolkit.io import histfile
-from test_MUG_schur import write_schur_xml, schur_mg_xml
 
 
 SI_OPS_TEMPLATE = """
@@ -43,8 +40,8 @@ SI_OPS_TEMPLATE = """
 /
 
 &test_si_ops_options
- order=2
- minlev=2
+ order={order}
+ minlev={minlev}
  test_mode='{test_mode}'
  dt_test={dt_test}
 /
@@ -87,47 +84,12 @@ SI_OPS_TEMPLATE = """
 """
 
 
-def read_results(filename):
-    '''Read floating-point error values written one per line by a MUG wave test.'''
-    with open(filename, 'r') as fid:
-        return [float(line) for line in fid if line.strip()]
-
-
-def validate_high_cfl_run(dt_expected, nsteps, rst_file='xMHD_00005.rst', hist_file='xmhd.hist'):
-    '''Check finite fields, exact step count, final time, and zero hidden dt cuts; return mean lits.'''
-    berr, verr = read_results('alfven.results')
-    assert math.isfinite(berr) and math.isfinite(verr), "Non-finite Alfven wave errors"
-    hist = histfile(hist_file)
-    lits = hist['lits']
-    times = hist['time']
-    assert len(lits) == nsteps, "Expected {0} accepted steps, got {1}".format(nsteps, len(lits))
-    assert all(l > 0 for l in lits), "Non-converged linear solve recorded in history: {0}".format(lits)
-    for key in ('men', 'ven', 'tflux', 'tcurr'):
-        assert all(math.isfinite(float(val)) for val in hist[key]), "Non-finite {0} in history".format(key)
-    for step_idx, t_val in enumerate(times):
-        t_exp = step_idx * dt_expected
-        assert abs(float(t_val) - t_exp) <= 1.0e-5 * dt_expected + 1.0e-15, (
-            "Hidden dt change detected at step {0}: t={1:.6e} vs expected {2:.6e}".format(
-                step_idx, float(t_val), t_exp))
-    with h5py.File(rst_file, 'r') as h5f:
-        t_final = float(h5f['t'][()].item())
-        dt_final = float(h5f['dt'][()].item())
-    t_final_exp = nsteps * dt_expected
-    assert math.isfinite(t_final) and abs(t_final - t_final_exp) <= 1.0e-6 * t_final_exp, (
-        "Final time mismatch: {0:.8e} vs expected {1:.8e}".format(t_final, t_final_exp))
-    assert math.isfinite(dt_final) and abs(dt_final - dt_expected) <= 1.0e-6 * dt_expected, (
-        "Final dt mismatch (hidden timestep reduction): {0:.8e} vs expected {1:.8e}".format(
-            dt_final, dt_expected))
-    return float(sum(lits)) / float(len(lits))
-
-
 #============================================================================
 # Nonlinear Alfven wave: analytic, MFNK, SPD vs full, s=0.5 and s=1.0
-@pytest.mark.coverage
 @pytest.mark.parametrize("si_val,mf,si_full", (
     (0.5, False, False),
     (1.0, False, False),
-    (1.0, True, False),
+    pytest.param(1.0, True, False, marks=pytest.mark.coverage),
     (1.0, False, True),
 ))
 def test_alfven_si_nonlinear(si_val, mf, si_full):
@@ -142,11 +104,10 @@ def test_alfven_si_nonlinear(si_val, mf, si_full):
 
 
 @pytest.mark.mpi
-@pytest.mark.coverage
 @pytest.mark.parametrize("mf,petsc_flag", (
     (False, False),
     (True, False),
-    (False, True),
+    pytest.param(False, True, marks=pytest.mark.coverage),
 ))
 def test_alfven_si_mpi(mf, petsc_flag):
     '''Nonlinear Alfven wave with xmhd_si=1 and Block-Schur p-MG on 2 MPI ranks (native, MFNK, PETSc).'''
@@ -161,7 +122,6 @@ def test_alfven_si_mpi(mf, petsc_flag):
 #============================================================================
 # Linearized Alfven wave: BDF2 and backward Euler, serial and 2-rank MPI
 @pytest.mark.linear
-@pytest.mark.coverage
 @pytest.mark.parametrize("bdf2,mpi", (
     (True, False),
     (False, False),
@@ -174,8 +134,8 @@ def test_alfven_si_linear(bdf2, mpi):
         berr_exp = 4.30E-02
         verr_exp = 2.15E-02
     else:
-        berr_exp = 1.65E-01
-        verr_exp = 1.60E-01
+        berr_exp = 5.75E-02
+        verr_exp = 4.36E-02
     nlevels = 2 if mpi else 1
     minlev = 3 if mpi else 2
     assert alfven_setup('hcurl', 1, nlevels, 2, minlev, linear=True, bdf2=bdf2, xml=xml,
@@ -184,28 +144,33 @@ def test_alfven_si_linear(bdf2, mpi):
 
 
 #============================================================================
-# Sound wave: acoustic semi-implicit term (xmhd_si_sound), SPD/full, NL & linear
-@pytest.mark.coverage
-@pytest.mark.parametrize("linear,si_full", (
-    (False, False),
-    (False, True),
-    pytest.param(True, False, marks=pytest.mark.linear),
+# Sound wave: acoustic semi-implicit term (xmhd_si_sound), SPD/full, 1T/2T, NL & linear
+@pytest.mark.parametrize("linear,si_full,two_temp", (
+    (False, False, False),
+    (False, True, False),
+    pytest.param(False, False, True, marks=pytest.mark.coverage),
+    pytest.param(True, False, False, marks=pytest.mark.linear),
 ))
-def test_sound_si(linear, si_full):
+def test_sound_si(linear, si_full, two_temp):
     '''Traveling sound wave with acoustic semi-implicit stabilization (xmhd_si_sound=1).'''
     xml = write_schur_xml(schur_mg_xml(schur_type='ldu'))
     extra = ' xmhd_si_sound=1.0\n xmhd_si_full={0}\n'.format('T' if si_full else 'F')
-    # Sound wave has larger omega*dt so O(dt^2) phase shift slightly increases the wave error
-    nerr_exp = 2.60E-02
-    terr_exp = 2.60E-02
-    verr_exp = 2.50E-02
-    assert sound_setup('hcurl', 1, 1, 2, 2, linear=linear, xml=xml, extra_options=extra)
-    assert validate_sound(nerr_exp, terr_exp, verr_exp, linear=linear)
+    # Tight bounds around measured O(dt^2)-shifted sound-wave errors
+    if linear:
+        nerr_exp = 2.56E-02
+        terr_exp = 2.56E-02
+        verr_exp = 2.47E-02
+    else:
+        nerr_exp = 2.17E-02
+        terr_exp = 2.17E-02
+        verr_exp = 2.06E-02
+    assert sound_setup('hcurl', 1, 1, 2, 2, linear=linear, two_temp=two_temp, xml=xml, extra_options=extra)
+    assert validate_sound(nerr_exp, terr_exp, verr_exp, linear=linear, two_temp=two_temp)
 
 
 #============================================================================
-# O(dt^2) temporal consistency check
-@pytest.mark.coverage
+# O(dt^2) temporal consistency check (order=3)
+@pytest.mark.slow
 def test_alfven_si_dt2_consistency():
     '''Verify O(dt^2) temporal consistency: halving dt reduces xmhd_si deviation from s=0 by ~4x.'''
     xml = write_schur_xml(schur_mg_xml(schur_type='ldu'))
@@ -228,7 +193,6 @@ def test_alfven_si_dt2_consistency():
 #============================================================================
 # High-CFL outer iteration reduction vs s=0
 @pytest.mark.mpi
-@pytest.mark.coverage
 @pytest.mark.parametrize("linear", (
     pytest.param(True, marks=pytest.mark.linear),
     False,
@@ -291,15 +255,28 @@ def test_alfven_si_high_cfl_mpi(linear):
 
 
 #============================================================================
-# Operator-level verification: xmhd_si_full quadrature, residual/Jacobian FD,
-# and linear BDF2 history-state RHS check
+# Operator-level verification: xmhd_si_full quadrature (complete Q),
+# residual/Jacobian FD, curved-B0 nullspace + force-free symmetry, and BDF2 RHS
 @pytest.mark.coverage
 def test_si_full_and_fd_ops():
-    '''Verify xmhd_si_full J0/grad(p0) terms via independent quadrature and residual/Jacobian FD sweep.'''
+    '''Verify xmhd_si_full J0/grad(p0) terms (complete Q) via independent quadrature and residual/Jacobian FD.'''
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
         fid.write(SI_OPS_TEMPLATE.format(
-            ref_per='T,T,F', test_mode='ops', dt_test='2.E-5',
+            ref_per='T,T,F', order=2, minlev=2, test_mode='ops', dt_test='2.E-5',
+            nsteps='0', rst_freq='10', xmhd_si='0.0', xmhd_si_sound='0.0',
+        ))
+    ok, stdout = run_OFT('./test_MUG_si_ops oft.in', 1, 120, return_stdout=True)
+    assert ok and ('SI_OPS_PASS' in stdout)
+
+
+@pytest.mark.coverage
+def test_si_p1_curved_and_force_free():
+    '''Verify curved-B0 field-aligned flow nullspace K(alpha*B0)~0 and force-free K_full symmetry.'''
+    os.chdir(test_dir)
+    with open('oft.in', 'w+') as fid:
+        fid.write(SI_OPS_TEMPLATE.format(
+            ref_per='T,T,T', order=3, minlev=3, test_mode='p1', dt_test='2.E-5',
             nsteps='0', rst_freq='10', xmhd_si='0.0', xmhd_si_sound='0.0',
         ))
     ok, stdout = run_OFT('./test_MUG_si_ops oft.in', 1, 120, return_stdout=True)
@@ -313,7 +290,7 @@ def test_si_bdf2_history_rhs():
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
         fid.write(SI_OPS_TEMPLATE.format(
-            ref_per='T,T,T', test_mode='bdf2', dt_test='5.E-6',
+            ref_per='T,T,T', order=2, minlev=2, test_mode='bdf2', dt_test='5.E-6',
             nsteps='3', rst_freq='1', xmhd_si='1.0', xmhd_si_sound='0.5',
         ))
     ok, stdout = run_OFT('./test_MUG_si_ops oft.in oft_in_xmhd.xml', 1, 120, return_stdout=True)
@@ -321,19 +298,20 @@ def test_si_bdf2_history_rhs():
 
 
 #============================================================================
-# Input validation: negative xmhd_si / xmhd_si_sound must abort
+# Input validation: negative, NaN, and Infinity xmhd_si / xmhd_si_sound must abort
 @pytest.mark.parametrize("opt_name", ('xmhd_si', 'xmhd_si_sound'))
-def test_si_negative_abort(opt_name):
-    '''Negative xmhd_si or xmhd_si_sound must abort in xmhd_read_settings.'''
+@pytest.mark.parametrize("bad_val", ('-0.5', 'NaN', 'Infinity'))
+def test_si_invalid_abort(opt_name, bad_val):
+    '''Negative, NaN, or Infinity xmhd_si / xmhd_si_sound must abort in xmhd_read_settings.'''
     os.chdir(test_dir)
-    rep_options = " bbc='bc'\n nu_visc=1.E-3\n {0}=-0.5\n".format(opt_name)
+    rep_options = " bbc='bc'\n nu_visc=1.E-3\n {0}={1}\n".format(opt_name, bad_val)
     with open('oft.in', 'w+') as fid:
         fid.write(ALFVEN_TEMPLATE.format(
             nbase=1, nlevels=1, order=2, minlev=2, nu_mhd='-1',
             linear='F', dt='8.E-7', eta='1.e-3', nsteps='1',
             rst_freq='1', rst_ind='0', lin_tol='1.E-13',
             nclean='5000', maxextrap='2', ittarget='100',
-            mfnk='F', petsc='F', mesh_type=1, debug=0, test_options='',
+            mfnk='F', petsc='F', mesh_type=1, vbc='all', debug=0, test_options='',
             rep_options=rep_options, plot_t0='.9e-5', rst_start='0', rst_end='1',
         ))
-    assert run_OFT('./test_alfven oft.in', 1, 60, expect_abort='must be non-negative')
+    assert run_OFT('./test_alfven oft.in', 1, 60, expect_abort='must be finite and non-negative')
