@@ -1053,3 +1053,194 @@ def test_ITER_jfnk_targets(case):
         assert results['psi_err'] < 1.E-7
         assert results['stat_err'] < 1.E-6
         assert results['coil_err'] < 1.E-6
+
+
+def run_ITER_jfnk_failure_case(case,mp_q):
+    '''Run static JFNK solves (solve_jfnk) that must fail and report the error message of each one with the change of
+    the flux, coil currents, scale factors and iron permeability, and whether solves work again afterwards'''
+    iron = case.startswith('iron')
+    mesh_file = 'ITER_iron_mesh.h5' if iron else 'ITER_mesh.h5'
+    try:
+        create_ITER_mesh(1.0,filename=mesh_file,iron_core=iron)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2,mesh_file=mesh_file)
+    set_ITER_constraints(mygs,use_bounds=(case != 'coil_fit'))
+    mygs.settings.nl_tol = 1.E-10
+    mygs.settings.maxits = 200
+    mygs.update_settings()
+
+    def get_state():
+        coils, _ = mygs.get_coil_currents()
+        return (mygs.get_psi(False), np.array([coils[key] for key in sorted(coils)]),
+                np.array([mygs.ffp_scale, mygs.p_scale]), mygs.get_mu())
+
+    def failed_solve(nl_tol=1.E-9,**kwargs):
+        state0 = get_state()
+        try:
+            mygs.solve_jfnk(1.E-10,nl_tol,**kwargs)
+            message = ''
+        except ValueError as e:
+            message = str(e)
+        change = [abs(val-val0).max()/abs(val0).max() for val, val0 in zip(get_state(),state0)]
+        return message, max(change)
+
+    results = {}
+    try:
+        solve_ITER_eq(mygs)
+        if case == 'dflux_zero_ffp':
+            # Without F*F' only a zero diamagnetic flux can be reached (Ip is then given by the pressure)
+            mygs.set_profiles(ffp_prof={'type': 'linterp', 'x': [0.0,1.0], 'y': [0.0,0.0]},
+                              pp_prof=create_power_flux_fun(40,1.5,1.5))
+            mygs.set_targets(Ip=15.6E6,Dflux=1.0)
+            results['message'], results['change'] = failed_solve()
+            mygs.set_targets(Ip=15.6E6,Dflux=0.0)
+            mygs.solve_jfnk(1.E-10,1.E-9)
+            stats = mygs.get_stats()
+            results['recover_err'] = max(abs(stats['Ip']/15.6E6-1.0),abs(stats['dflux']))
+        elif case == 'dflux_low':
+            # Diamagnetic flux that requires F^2 < 0 in the plasma
+            mygs.set_targets(Ip=15.6E6,Dflux=-200.0)
+            results['message'], results['change'] = failed_solve()
+            mygs.set_targets(Ip=15.6E6,Dflux=1.69)
+            mygs.solve_jfnk(1.E-10,1.E-9)
+            results['recover_err'] = abs(mygs.get_stats()['dflux']/1.69-1.0)
+        elif case == 'z0_no_vsc':
+            # Z0 target with fixed coils, which is only possible with a VSC
+            z0 = mygs.o_point[1]-0.05
+            mygs.set_isoflux(None)
+            mygs.set_saddles(None)
+            mygs.set_targets(Z0=z0)
+            mygs.set_coil_vsc({'VS': 0.0})
+            results['message'], results['change'] = failed_solve()
+            mygs.set_coil_vsc({'VS': 1.0})
+            mygs.set_targets(Ip=15.6E6,Z0=z0)
+            mygs.solve_jfnk(1.E-10,1.E-9)
+            results['recover_err'] = abs(mygs.o_point[1]-z0)
+        elif case == 'coil_fit':
+            # Singular fit: no equation has the VSC current (no gain or regularization)
+            mygs.set_coil_vsc({'VS': 0.0})
+            mygs.set_coil_reg(reg_terms=[mygs.coil_reg_term({name: 1.0},target=0.0,weight=1.E-2) for name in mygs.coil_sets])
+            results['message'], results['change'] = failed_solve()
+            mygs.set_coil_vsc({'VS': 1.0})
+            mygs.solve_jfnk(1.E-10,1.E-9)
+            results['recover_err'] = abs(mygs.get_stats()['Ip']/15.6E6-1.0)
+        elif case.startswith('jphi'):
+            # Profiles that are recomputed from the equilibrium in each iteration of `solve`
+            ffp_prof = {'type': case, 'x': np.linspace(0.0,1.0,65), 'y': create_power_flux_fun(65,2.25,2.5)['y']}
+            mygs.set_profiles(ffp_prof=ffp_prof)
+            results['message'], results['change'] = failed_solve()
+            mygs.set_profiles(ffp_prof=create_power_flux_fun(40,1.5,2.0))
+            mygs.solve_jfnk(1.E-10,1.E-9)
+            results['recover_err'] = abs(mygs.get_stats()['Ip']/15.6E6-1.0)
+        else:
+            # Permeability away from the one for the present flux, so that a solve would change it
+            mygs.update_mu()
+            mygs.solve()
+            if case == 'iron_tol':
+                # Successful warm-up (solve_iron), then a tolerance that cannot be reached
+                results['message'], results['change'] = failed_solve(nl_tol=1.E-30)
+            elif case == 'iron_dflux':
+                # Converged state that is rejected as it does not reach a target (no F*F')
+                mygs.set_profiles(ffp_prof={'type': 'linterp', 'x': [0.0,1.0], 'y': [0.0,0.0]},
+                                  pp_prof=create_power_flux_fun(40,1.5,1.5))
+                mygs.set_targets(Ip=15.6E6,Dflux=1.0)
+                results['message'], results['change'] = failed_solve(iron_warmup=0)
+            # Vacuum flux of the restored model
+            vac_psi = mygs.vac_solve().get_psi(False)
+            mygs.set_mu(mygs.get_mu())
+            results['recover_err'] = abs(mygs.vac_solve().get_psi(False)-vac_psi).max()/abs(vac_psi).max()
+    except ValueError as e:
+        print(e)
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("case,message", (
+    ('dflux_zero_ffp', 'converged without reaching the Dflux target'),
+    ('dflux_low', 'Dflux target'),
+    ('z0_no_vsc', 'Z0 target requires a VSC'),
+    ('coil_fit', 'coil current fit failed'),
+    ('jphi-linterp', 'does not support Jphi profiles'),
+    ('jphi-split-bootstrap', 'does not support Jphi profiles'),
+    ('iron_tol', 'did not converge'),
+    ('iron_dflux', 'converged without reaching the Dflux target')))
+def test_ITER_jfnk_failure(case,message):
+    '''Static JFNK solves (solve_jfnk) with targets that cannot be reached, equations that cannot be solved or
+    unsupported profiles must raise an error that gives the reason, and leave the equilibrium and the iron permeability
+    unchanged. Solves must work again once the cause is removed'''
+    results = mp_run(run_ITER_jfnk_failure_case,(case,),timeout=120)
+    assert results is not None
+    results = results[0]
+    print(results)
+    assert message in results['message']
+    assert results['change'] < 1.E-12
+    assert results['recover_err'] < 1.E-8
+
+
+def run_ITER_iron_inputs_case(mp_q):
+    '''Pass invalid values to set_mu and update_mu and report which ones are accepted and the permeability change'''
+    try:
+        create_ITER_mesh(1.0,filename='ITER_iron_mesh.h5',iron_core=True)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2,mesh_file='ITER_iron_mesh.h5')
+    set_ITER_constraints(mygs)
+    solve_ITER_eq(mygs)
+    mygs.update_mu()
+    mu0_reg = mygs.get_mu()
+    iron = mygs.get_iron_bpol() > 0.0
+    results = {'n_iron': int(iron.sum()), 'accepted': []}
+
+    def check(label,func,*args,**kwargs):
+        try:
+            func(*args,**kwargs)
+            results['accepted'].append(label)
+        except ValueError:
+            pass
+
+    for value in (0.0, -1.0, np.nan, np.inf, -np.inf):
+        # Invalid value in the last iron region only, so none may be changed
+        mu_reg = 2.0*mu0_reg
+        mu_reg[np.flatnonzero(iron)[-1]] = value
+        check('mu {0}'.format(value),mygs.set_mu,mu_reg)
+    check('mu shape',mygs.set_mu,np.ones((mu0_reg.shape[0],2)))
+    for value in (-0.1, 1.1, np.nan, np.inf):
+        check('damping {0}'.format(value),mygs.update_mu,damping=value)
+    results['mu_change'] = abs(mygs.get_mu()-mu0_reg).max()
+    # Valid cases: values of other regions are ignored, and the limits of the damping
+    mu_reg = 2.0*mu0_reg
+    mu_reg[~iron] = np.nan
+    mygs.set_mu(mu_reg)
+    results['set_err'] = abs(mygs.get_mu()[iron]/mu_reg[iron]-1.0).max()
+    mygs.update_mu(damping=1.0)
+    results['keep_err'] = abs(mygs.get_mu()[iron]/mu_reg[iron]-1.0).max()
+    mygs.update_mu(damping=0.0)
+    results['update_change'] = abs(mygs.get_mu()[iron]/mu_reg[iron]-1.0).max()
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_ITER_iron_inputs():
+    '''Invalid relative permeabilities (set_mu) and damping factors (update_mu) must be rejected without changing the
+    permeability of any region'''
+    results = mp_run(run_ITER_iron_inputs_case,(),timeout=120)
+    assert results is not None
+    results = results[0]
+    print(results)
+    assert results['n_iron'] == 2
+    assert results['accepted'] == []
+    assert results['mu_change'] == 0.0
+    assert results['set_err'] < 1.E-12
+    assert results['keep_err'] < 1.E-12
+    assert results['update_change'] > 1.E-3

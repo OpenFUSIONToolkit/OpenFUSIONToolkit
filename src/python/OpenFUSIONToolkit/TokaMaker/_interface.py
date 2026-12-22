@@ -174,6 +174,10 @@ tokamaker_step_td = ctypes_subroutine(oftpy_lib.tokamaker_step_td,
     [c_void_p, ctypes_numpy_array(numpy.float64,1), ctypes_numpy_array(numpy.float64,1), c_double_ptr, c_double_ptr,
      c_int_ptr, c_int_ptr, c_int_ptr, c_char_p])
 
+# tokamaker_check_jfnk(tMaker_ptr,error_str)
+tokamaker_check_jfnk = ctypes_subroutine(oftpy_lib.tokamaker_check_jfnk,
+    [c_void_p, c_char_p])
+
 # tokamaker_solve_jfnk(tMaker_ptr,lin_tol,nl_tol,pre_plasma,nl_its,lin_its,error_str)
 tokamaker_solve_jfnk = ctypes_subroutine(oftpy_lib.tokamaker_solve_jfnk,
     [c_void_p, c_double, c_double, c_bool, c_int_ptr, c_int_ptr, c_char_p])

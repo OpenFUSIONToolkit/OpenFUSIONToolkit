@@ -14,6 +14,7 @@
 MODULE tokamaker_f
 USE iso_c_binding, ONLY: c_int, c_double, c_char, c_loc, c_null_char, c_ptr, &
   c_f_pointer, c_bool, c_null_ptr, c_associated
+USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_finite
 USE oft_base
 USE oft_mesh_type, ONLY: oft_bmesh, bmesh_findcell
 USE multigrid, ONLY: multigrid_mesh, multigrid_reset
@@ -38,8 +39,9 @@ USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_profile
   gs_calc_vloop, gs_save_tokamaker, gs_load_tokamaker, gs_plasma_cell_fraction
 USE oft_gs_profiles, ONLY: torflux_map, torflux_setup, torflux_attach, torflux_unwrap
 USE oft_gs_fit, ONLY: fit_gs, fit_gs_error, fit_gs_setup, fit_gs_destroy, fit_constraint_ptr, fit_pm
-USE oft_gs_td, ONLY: oft_tmaker_td, eig_gs_td
-USE grad_shaf_prof_phys, ONLY: create_dipole_b0_prof, dipole_ani_press, mirror_ani_slosh, gs_flux_int
+USE oft_gs_td, ONLY: oft_tmaker_td, eig_gs_td, static_eval_singular, static_eval_fit, static_eval_nonfinite
+USE grad_shaf_prof_phys, ONLY: create_dipole_b0_prof, dipole_ani_press, mirror_ani_slosh, gs_flux_int, &
+  jphi_flux_func, mercier_flux_func
 USE grad_shaf_bootstrap, ONLY: jphi_bs_flux_func, sauter_fc, saw_reset_1d, boot_prof_access, jphi_bs_carry_ffp, &
   jphi_bs_missing_inputs
 USE diagnostic, ONLY: bscal_surf_int
@@ -855,9 +857,16 @@ TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
 REAL(c_double), VALUE, INTENT(in) :: damping !< Fraction of the previous permeability kept
 LOGICAL(c_bool), VALUE, INTENT(in) :: hybrid !< Use the hybrid H/B update (see @ref oft_gs::gs_iron_mu "gs_iron_mu")
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+LOGICAL :: valid
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+valid=ieee_is_finite(damping)
+IF(valid)valid=(damping>=0.d0).AND.(damping<=1.d0)
+IF(.NOT.valid)THEN
+  CALL copy_string('Permeability damping must be between 0 and 1',error_str)
+  RETURN
+END IF
 CALL gs_update_mu(tMaker_obj%gs_equil,damping=damping,hybrid=LOGICAL(hybrid))
 END SUBROUTINE tokamaker_update_mu
 !---------------------------------------------------------------------------------
@@ -875,6 +884,7 @@ TYPE(c_ptr), VALUE, INTENT(in) :: mu_reg !< Relative permeability of each region
 INTEGER(c_int), VALUE, INTENT(in) :: mode !< Operation (see above)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 INTEGER(4) :: i
+LOGICAL :: valid
 REAL(8), POINTER, DIMENSION(:) :: vals_tmp
 REAL(8), ALLOCATABLE, DIMENSION(:) :: mu_tmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
@@ -903,6 +913,16 @@ CASE(4)
     CALL copy_string('No iron regions defined',error_str)
     RETURN
   END IF
+  !---Check all iron regions before changing any
+  DO i=1,device%fe_rep%mesh%nreg
+    IF(device%mag_suscep(i)<-1.d98)CYCLE
+    valid=ieee_is_finite(vals_tmp(i))
+    IF(valid)valid=(vals_tmp(i)>0.d0)
+    IF(.NOT.valid)THEN
+      CALL copy_string('Relative permeability of iron regions must be finite and positive',error_str)
+      RETURN
+    END IF
+  END DO
   DO i=1,device%fe_rep%mesh%nc
     IF(device%mag_suscep(device%fe_rep%mesh%reg(i))<-1.d98)CYCLE
     device%mu_cell(i)=vals_tmp(device%fe_rep%mesh%reg(i))
@@ -1287,37 +1307,17 @@ CALL tMaker_obj%gs_td%step(coil_currents,coil_voltages,time,dt,nl_its,lin_its,nr
 DEALLOCATE(coil_currents,coil_voltages)
 END SUBROUTINE tokamaker_step_td
 !---------------------------------------------------------------------------------
-!> Solve the static G-S equation with the Jacobian-free Newton-Krylov solver of the time-dependent solver
+!> Check that a JFNK solve (@ref tokamaker_solve_jfnk) supports the present model, profiles and targets
 !!
-!! Takes a single time-dependent step without time-dependent components, so the result is the static
-!! equilibrium for the present profiles and targets, with the boundary flux held fixed in fixed-boundary mode.
-!! As in the static solve (@ref oft_gs::gs_solve "gs_solve"), conducting regions carry no current and Vcoils are
-!! treated as coils with set currents: their resistivities and resistances are disabled for the duration of the solve.
-!!
-!! All targets of the static solve are supported (see @ref oft_gs_td::static_setup_mfop "static_setup_mfop"):
-!! global targets (Ip, Ip ratio, axis pressure, stored energy, diamagnetic flux, R0 and Z0), hard or soft, and
-!! isoflux, flux, saddle and Mirnov targets with coil regularization and bounds, where the coil currents are set
-!! by the least-squares target fit at each residual evaluation. Without isoflux, flux or saddle targets the
-!! coil currents are held fixed, apart from the VSC current of a Z0 target.
+!! @returns `.TRUE.` if the solve can proceed, otherwise `.FALSE.` with the reason in `error_str`
 !---------------------------------------------------------------------------------
-SUBROUTINE tokamaker_solve_jfnk(tMaker_ptr,lin_tol,nl_tol,pre_plasma,nl_its,lin_its,error_str) BIND(C,NAME="tokamaker_solve_jfnk")
-TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
-REAL(c_double), VALUE, INTENT(in) :: lin_tol !< Linear solver tolerance
-REAL(c_double), VALUE, INTENT(in) :: nl_tol !< Nonlinear solver tolerance
-LOGICAL(c_bool), VALUE, INTENT(in) :: pre_plasma !< Include plasma contributions in preconditioner?
-INTEGER(c_int), INTENT(out) :: nl_its !< Number of nonlinear iterations performed
-INTEGER(c_int), INTENT(out) :: lin_its !< Number of linear iterations performed
-CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-INTEGER(i4) :: i,nretry,nshape,niron_refresh
-REAL(r8) :: time,dt,ip_err,vcont_init
-LOGICAL :: soft,dflux_active,iron
-REAL(r8), ALLOCATABLE, DIMENSION(:) :: coil_currents,coil_voltages,eta_save,rcoil_save,mu_save
-TYPE(oft_tmaker_td) :: gs_static
-TYPE(tokamaker_instance), POINTER :: tMaker_obj
-IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
-nl_its=0
-lin_its=0
+FUNCTION tokamaker_jfnk_ready(tMaker_obj,error_str) RESULT(ready)
+TYPE(tokamaker_instance), INTENT(inout) :: tMaker_obj !< TokaMaker object
+CHARACTER(KIND=c_char), INTENT(inout) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if ready)
+LOGICAL :: ready
+INTEGER(i4) :: nshape
+LOGICAL :: soft,dflux_active,has_vsc
+ready=.FALSE.
 IF(ANY(tMaker_obj%device%ignore_rmask))THEN
   CALL copy_string('JFNK solve not supported with masked regions',error_str)
   RETURN
@@ -1335,6 +1335,20 @@ IF(tMaker_obj%device%dipole_mode.OR.tMaker_obj%device%mirror_mode.OR.ASSOCIATED(
   CALL copy_string('JFNK solve does not support dipole or mirror mode or anisotropic pressure',error_str)
   RETURN
 END IF
+!---Profiles that depend on the equilibrium beyond the flux bounds, which the JFNK residual does not update
+SELECT TYPE(I_prof=>torflux_unwrap(tMaker_obj%gs_equil%I))
+  CLASS IS(jphi_flux_func)
+    CALL copy_string('JFNK solve does not support Jphi profiles (jphi-linterp or jphi-split-bootstrap)',error_str)
+    RETURN
+  CLASS IS(mercier_flux_func)
+    CALL copy_string('JFNK solve does not support Mercier profiles',error_str)
+    RETURN
+END SELECT
+SELECT TYPE(P_prof=>torflux_unwrap(tMaker_obj%gs_equil%P))
+  CLASS IS(mercier_flux_func)
+    CALL copy_string('JFNK solve does not support Mercier profiles',error_str)
+    RETURN
+END SELECT
 !---Target combinations
 soft=ALL(tMaker_obj%device%target_weights(1:2)>0.d0)
 IF(soft.AND.(tMaker_obj%device%target_weights(3)<=0.d0).AND. &
@@ -1348,6 +1362,10 @@ IF(dflux_active.AND.(soft.OR.(tMaker_obj%gs_equil%Ip_target<=0.d0)))THEN
   CALL copy_string('JFNK solve requires an Ip target and hard targets with a Dflux target',error_str)
   RETURN
 END IF
+IF(dflux_active.AND.tMaker_obj%device%full_domain)THEN
+  CALL copy_string('JFNK solve does not support a Dflux target with "full_domain"',error_str)
+  RETURN
+END IF
 nshape=tMaker_obj%gs_equil%isoflux_ntargets+tMaker_obj%gs_equil%flux_ntargets+tMaker_obj%gs_equil%saddle_ntargets
 IF(soft.AND.(nshape==0).AND.(tMaker_obj%gs_equil%R0_target<=0.d0).AND.(tMaker_obj%gs_equil%Z0_target<-1.d98))THEN
   CALL copy_string('JFNK solve with soft targets requires isoflux, flux, saddle, R0 or Z0 targets',error_str)
@@ -1358,6 +1376,66 @@ IF((nshape>0.OR.(soft.AND.((tMaker_obj%gs_equil%R0_target>0.d0).OR.(tMaker_obj%g
   CALL copy_string('JFNK solve with isoflux, flux or saddle targets (or soft R0/Z0 targets) requires coils',error_str)
   RETURN
 END IF
+!---A hard Z0 target (ignored with isoflux or flux targets) sets the VSC current
+IF((.NOT.soft).AND.(tMaker_obj%gs_equil%Z0_target>-1.d98).AND. &
+  (tMaker_obj%gs_equil%isoflux_ntargets+tMaker_obj%gs_equil%flux_ntargets==0))THEN
+  has_vsc=(tMaker_obj%device%ncoils>0)
+  IF(has_vsc)has_vsc=ANY(ABS(tMaker_obj%device%coil_vcont)>0.d0)
+  IF(.NOT.has_vsc)THEN
+    CALL copy_string('JFNK solve with a Z0 target requires a VSC with non-zero coil gains (see set_coil_vsc)',error_str)
+    RETURN
+  END IF
+END IF
+ready=.TRUE.
+END FUNCTION tokamaker_jfnk_ready
+!---------------------------------------------------------------------------------
+!> Check that a JFNK solve supports the present model, profiles and targets, without changing anything
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_check_jfnk(tMaker_ptr,error_str) BIND(C,NAME="tokamaker_check_jfnk")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if the solve is supported)
+LOGICAL :: ready
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+ready=tokamaker_jfnk_ready(tMaker_obj,error_str)
+END SUBROUTINE tokamaker_check_jfnk
+!---------------------------------------------------------------------------------
+!> Solve the static G-S equation with the Jacobian-free Newton-Krylov solver of the time-dependent solver
+!!
+!! Takes a single time-dependent step without time-dependent components, so the result is the static
+!! equilibrium for the present profiles and targets, with the boundary flux held fixed in fixed-boundary mode.
+!! As in the static solve (@ref oft_gs::gs_solve "gs_solve"), conducting regions carry no current and Vcoils are
+!! treated as coils with set currents: their resistivities and resistances are disabled for the duration of the solve.
+!!
+!! All targets of the static solve are supported (see @ref oft_gs_td::static_setup_mfop "static_setup_mfop"):
+!! global targets (Ip, Ip ratio, axis pressure, stored energy, diamagnetic flux, R0 and Z0), hard or soft, and
+!! isoflux, flux, saddle and Mirnov targets with coil regularization and bounds, where the coil currents are set
+!! by the least-squares target fit at each residual evaluation. Without isoflux, flux or saddle targets the
+!! coil currents are held fixed, apart from the VSC current of a Z0 target.
+!!
+!! If the solve fails the permeability of iron regions is restored. The equilibrium object may be changed.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_solve_jfnk(tMaker_ptr,lin_tol,nl_tol,pre_plasma,nl_its,lin_its,error_str) BIND(C,NAME="tokamaker_solve_jfnk")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+REAL(c_double), VALUE, INTENT(in) :: lin_tol !< Linear solver tolerance
+REAL(c_double), VALUE, INTENT(in) :: nl_tol !< Nonlinear solver tolerance
+LOGICAL(c_bool), VALUE, INTENT(in) :: pre_plasma !< Include plasma contributions in preconditioner?
+INTEGER(c_int), INTENT(out) :: nl_its !< Number of nonlinear iterations performed
+INTEGER(c_int), INTENT(out) :: lin_its !< Number of linear iterations performed
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: i,nretry,niron_refresh,eval_status
+REAL(r8) :: time,dt,ip_err,vcont_init
+LOGICAL :: soft,dflux_met,iron,failed
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: coil_currents,coil_voltages,eta_save,rcoil_save,mu_save
+TYPE(oft_tmaker_td) :: gs_static
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+nl_its=0
+lin_its=0
+IF(.NOT.tokamaker_jfnk_ready(tMaker_obj,error_str))RETURN
+soft=ALL(tMaker_obj%device%target_weights(1:2)>0.d0)
 !---Static solve: no current in conducting regions and Vcoils act as coils with set currents
 ALLOCATE(eta_save(tMaker_obj%device%ncond_regs),rcoil_save(tMaker_obj%device%ncoils+1))
 DO i=1,tMaker_obj%device%ncond_regs
@@ -1385,9 +1463,15 @@ CALL gs_static%step(coil_currents,coil_voltages,time,dt,nl_its,lin_its,nretry)
 !---The residual drops the Ip target without plasma, so a solution that has lost the plasma can converge
 ip_err=0.d0
 IF((tMaker_obj%gs_equil%Ip_target>0.d0).AND.(.NOT.soft))ip_err=ABS(gs_static%mfop%ip*mu0/tMaker_obj%gs_equil%Ip_target-1.d0)
+!---Status of the targets at the final state, which is the last one evaluated
+eval_status=gs_static%mfop%eval_status
+dflux_met=gs_static%mfop%dflux_met
+failed=(nretry<0).OR.(ip_err>1.d-4).OR.(.NOT.dflux_met)
 !---Separate the VSC current from the coil currents again (as in gs_solve)
 IF(tMaker_obj%device%ncoils>0)THEN
-  IF(gs_static%mfop%fit_coils)THEN
+  IF(nretry<0)THEN
+    tMaker_obj%gs_equil%vcontrol_val=vcont_init
+  ELSE IF(gs_static%mfop%fit_coils)THEN
     tMaker_obj%gs_equil%vcontrol_val=gs_static%mfop%vcont_set
   ELSE
     tMaker_obj%gs_equil%vcontrol_val=vcont_init+gs_static%mfop%vcont_set
@@ -1408,7 +1492,7 @@ DEALLOCATE(eta_save,rcoil_save)
 !   (or the initial permeability if the solve failed)
 IF(iron)THEN
   IF(oft_env%pm)WRITE(*,'(2X,A,I6)')'Iron permeability updates =',niron_refresh
-  IF(nretry<0)THEN
+  IF(failed)THEN
     tMaker_obj%device%mu_cell=mu_save
     CALL gs_iron_rebuild(tMaker_obj%device)
   ELSE
@@ -1416,11 +1500,29 @@ IF(iron)THEN
   END IF
 END IF
 IF(ALLOCATED(mu_save))DEALLOCATE(mu_save)
+CALL gs_update_bounds(tMaker_obj%gs_equil)
 IF(nretry<0)THEN
-  CALL copy_string('JFNK solve did not converge',error_str)
+  SELECT CASE(eval_status)
+  CASE(static_eval_singular)
+    CALL copy_string('JFNK solve did not converge: singular equations for the targets (plasma lost?)',error_str)
+  CASE(static_eval_fit)
+    CALL copy_string('JFNK solve did not converge: coil current fit failed',error_str)
+  CASE(static_eval_nonfinite)
+    CALL copy_string('JFNK solve did not converge: non-finite scale factor or coil current',error_str)
+  CASE DEFAULT
+    IF(dflux_met)THEN
+      CALL copy_string('JFNK solve did not converge',error_str)
+    ELSE
+      CALL copy_string('JFNK solve did not converge, and the Dflux target was not reached for the last flux',error_str)
+    END IF
+  END SELECT
   RETURN
 END IF
-CALL gs_update_bounds(tMaker_obj%gs_equil)
+IF(.NOT.dflux_met)THEN
+  CALL copy_string('JFNK solve converged without reaching the Dflux target (it may require F^2 < 0 in the plasma or '// &
+    'depend on a zero F*F'' profile)',error_str)
+  RETURN
+END IF
 IF(ip_err>1.d-4)THEN
   CALL copy_string('JFNK solve converged without reaching the Ip target (plasma lost?)',error_str)
   RETURN

@@ -326,10 +326,12 @@ def setup_ITER_gs(myOFT,fe_order,F0=5.3*6.2,maxits=None,mesh_file='ITER_mesh.h5'
     return mygs
 
 
-def set_ITER_constraints(mygs,Ip_target=15.6E6,P0_target=6.2E5):
-    '''Set the vertical stability coil, coil bounds, global targets, LCFS shape, and coil regularization'''
+def set_ITER_constraints(mygs,Ip_target=15.6E6,P0_target=6.2E5,use_bounds=True):
+    '''Set the vertical stability coil, coil bounds (with `use_bounds`), global targets, LCFS shape, and coil
+    regularization'''
     mygs.set_coil_vsc({'VS': 1.0})
-    mygs.set_coil_bounds({key: [-50.E6, 50.E6] for key in mygs.coil_sets})
+    if use_bounds:
+        mygs.set_coil_bounds({key: [-50.E6, 50.E6] for key in mygs.coil_sets})
     mygs.set_targets(Ip=Ip_target, pax=P0_target)
     mygs.set_isoflux(np.vstack((ITER_isoflux_pts,ITER_x_point)))
     mygs.set_saddles(ITER_x_point)

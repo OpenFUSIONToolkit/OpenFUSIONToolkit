@@ -1497,6 +1497,7 @@ IF((oft_env%pm.AND.oft_env%head_proc))WRITE(*,'(A)')'Starting Newton solver'
 IF(.NOT.ASSOCIATED(self%du))THEN
   CALL u%new(self%du)
 END IF
+CALL self%du%set(0.d0) ! No step to backtrack along if the initial residual is rejected
 CALL u%new(v)
 self%lits=0
 self%nlits=-1

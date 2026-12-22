@@ -12,6 +12,7 @@
 !! @ingroup doxy_oft_physics
 !------------------------------------------------------------------------------
 MODULE oft_gs_td
+USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_finite
 USE oft_base
 USE oft_sort, ONLY: sort_array, search_array
 USE oft_mesh_type, ONLY: oft_bmesh, bmesh_findcell
@@ -43,6 +44,12 @@ USE mhd_utils, ONLY: mu0
 IMPLICIT NONE
 #include "local.h"
 integer(i4), parameter :: maxextrap = 2
+!---Status of the target equations in a static residual evaluation (see static_param_solve)
+integer(i4), parameter, public :: static_eval_ok = 0 !< Target equations solved
+integer(i4), parameter, public :: static_eval_singular = 1 !< Singular equations for the scale factors and VSC current
+integer(i4), parameter, public :: static_eval_fit = 2 !< Coil current fit failed
+integer(i4), parameter, public :: static_eval_nonfinite = 3 !< Non-finite scale factor or coil current
+real(r8), parameter :: static_eval_invalid = 1.d60 !< Residual value returned if the target equations cannot be solved
 !---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
@@ -64,6 +71,8 @@ type, extends(oft_noop_matrix) :: oft_tmaker_td_mfop
     real(r8) :: f_fixed = 0.d0 !< \f$ F*F' \f$ scale without a current target (static solves only)
     real(r8) :: p_fixed = 0.d0 !< \f$ P' \f$ scale without a pressure target (static solves only)
     real(r8) :: vcont_set = 0.d0 !< VSC current set by the targets (static solves only; added to the initial VSC current without shape targets)
+    integer(i4) :: eval_status = static_eval_ok !< Status of the target equations in the last evaluation (static solves only)
+    logical :: dflux_met = .TRUE. !< Diamagnetic flux target reached in the last evaluation (static solves only)
     real(r8), pointer, dimension(:) :: coil_target => NULL() !< Coil currents set by the targets (static solves only)
     real(r8), pointer, dimension(:,:) :: saddle_save => NULL() !< Saddle targets before adding the soft R0/Z0 target
     CLASS(oft_vector), POINTER :: psi_bc => NULL() !< Flux from fixed boundary values (static, fixed-boundary R0/Z0 targets)
@@ -359,6 +368,7 @@ REAL(r8), INTENT(in) :: coil_voltages(:)
 REAL(8), INTENT(inout) :: time,dt
 INTEGER(4), INTENT(out) :: nl_its,lin_its,nretry
 INTEGER(4) :: i,j,k,ierr
+LOGICAL :: failed
 REAL(r8), POINTER :: vals_out(:),currs_tmp(:)
 active_tMaker_td=>self
 ! Move VSC current to coils
@@ -389,6 +399,7 @@ CALL apply_rhs(self%mfop,self%psi_sol,self%rhs)
 ! CALL extrap_fields(1)%f%add(0.d0,1.d0,psi_sol)
 ! extrapt(1)=time_val
 NULLIFY(currs_tmp)
+failed=.FALSE.
 DO j=1,4
     ! CALL vector_extrapolate(extrapt,extrap_fields,nextrap,time_val+self%dt,psi_sol)
     !---Apply BCs (fixed boundary: keep boundary values of psi from apply_rhs)
@@ -417,6 +428,11 @@ DO j=1,4
     CALL self%nksolver%apply(self%psi_sol,self%rhs)
     IF(self%nksolver%cits<0)THEN
         CALL self%psi_sol%add(0.d0,1.d0,self%psi_tmp)
+        !---Static solves: target equations that cannot be solved do not depend on the time step
+        IF(self%mfop%static.AND.(self%mfop%eval_status/=static_eval_ok))THEN
+            failed=.TRUE.
+            EXIT
+        END IF
         self%mfop%dt=self%mfop%dt/2.d0
         CALL build_vac_op(self%mfop,self%mfop%vac_op)
         IF(ASSOCIATED(self%adv_op))CALL build_jop(self%mfop,self%adv_op,self%psi_sol)
@@ -434,6 +450,7 @@ time=time+self%mfop%dt
 dt=self%mfop%dt
 nl_its=self%nksolver%nlits
 lin_its=self%nksolver%lits
+failed=failed.OR.(j>4)
 nretry=j-1
 !---Update psi and coil currents
 NULLIFY(vals_out)
@@ -452,8 +469,8 @@ IF(self%mfop%gs_device%ncoils>0)THEN ! Coil block only exists in the augmented s
 END IF
 DEALLOCATE(vals_out)
 !
-IF(j>4)THEN
-    nretry=-nretry
+IF(failed)THEN
+    nretry=-MAX(nretry,1)
 ELSE
     self%mfop%gs_equil%ffp_scale=self%mfop%f_scale
     self%mfop%gs_equil%p_scale=self%mfop%p_scale
@@ -872,6 +889,7 @@ IF(self%static)THEN
     ELSE
         CALL static_param_solve(self,a,rhs_vals,alam_vals,diag)
     END IF
+    !---The scale factors and coil currents are unchanged if the target equations could not be solved (see below)
     rhs_vals=rhs_vals*self%p_scale+alam_vals*self%f_scale
     diag(1)=diag(1)*self%f_scale
     diag(2:3)=diag(2:3)*self%p_scale
@@ -918,6 +936,9 @@ IF(self%iron)THEN
     END IF
     DEALLOCATE(mu_reg)
 END IF
+!---Static solves: a state where the target equations cannot be solved is not a solution (large residual, so the line
+!   search rejects it)
+IF(self%static.AND.(self%eval_status/=static_eval_ok))CALL b%set(static_eval_invalid)
 self%ip=(diag(1)+diag(2))/mu0
 self%estored=diag(2)/mu0*3.d0/2.d0
 ! eta_source=b%dot(b)
@@ -1145,6 +1166,10 @@ end subroutine static_delete_mfop
 !! (@ref oft_gs::gs_fit_isoflux "gs_fit_isoflux") for the non-coil flux, with the plasma flux of the unit sources
 !! as free parameters for soft targets, or the present coil currents plus the VSC current without shape targets.
 !! At a solution the results match the Picard fixed point.
+!!
+!! If these equations cannot be solved `eval_status` is set, and the scale factors, VSC current and coil currents
+!! keep their previous values. A diamagnetic flux target that is not reached for the present flux does not make the
+!! evaluation invalid, as it may be reached for another flux, but `dflux_met` is set to `.FALSE.`
 !------------------------------------------------------------------------------
 subroutine static_param_solve(self,a,p_vals,f_vals,diag,dfl_vals,dfl_n)
 class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
@@ -1155,7 +1180,8 @@ real(r8), intent(in) :: diag(3) !< Unit source integrals (\f$ F*F' \f$ current, 
 real(r8), optional, intent(in) :: dfl_vals(:,:,:) !< \f$ F*F' \f$ function and weight of each source point (Dflux target)
 integer(i4), optional, intent(in) :: dfl_n(:) !< Number of source points in each cell (Dflux target)
 INTEGER(i4) :: i,ierr,ne,ncoils
-REAL(r8) :: itor_f,itor_p,param_mat(3,3),param_rhs(3),mat_save(2,2),pt(2),gf(3),gp(3),gvc(3),gvac(3),f_dflux
+REAL(r8) :: itor_f,itor_p,param_mat(3,3),param_rhs(3),mat_save(2,2),pt(2),gf(3),gp(3),gvc(3),gvac(3),f_dflux,vcont_prev
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: target_prev
 REAL(r8), POINTER, DIMENSION(:) :: vals
 LOGICAL :: need_flux,pm_save
 CLASS(oft_vector), POINTER :: psi_f,psi_p,psi_tmp
@@ -1168,6 +1194,14 @@ equil=>self%gs_equil
 device=>self%gs_device
 ne=device%fe_rep%ne
 ncoils=device%ncoils
+!---Values to keep if the target equations cannot be solved
+self%eval_status=static_eval_ok
+self%dflux_met=.TRUE.
+vcont_prev=self%vcont_set
+IF(ncoils>0)THEN
+    ALLOCATE(target_prev(ncoils))
+    target_prev=self%coil_target
+END IF
 !---Static iron solves: the targets use the coil fluxes for the present permeability (restored below)
 IF(self%iron.AND.(ncoils>0))THEN
     ALLOCATE(coil_save(ncoils))
@@ -1235,7 +1269,7 @@ CASE(1) ! R0 target (soft: saddle target in the coil fit)
         param_rhs(2)=-gvac(1)
     END IF
 CASE(2) ! Diamagnetic flux target, nonlinear in the F*F' scale
-    f_dflux=dflux_scale(self,dfl_vals,dfl_n)
+    CALL static_dflux_scale(self,dfl_vals,dfl_n,f_dflux,self%dflux_met)
     param_mat(2,1)=1.d0
     param_rhs(2)=f_dflux
 CASE(3) ! Stored energy target
@@ -1266,18 +1300,14 @@ IF(self%soft)THEN
     param_psi(1)%f=>psi_f
     param_psi(2)%f=>psi_p
     CALL static_coil_fit(self,a,mat_save,param_rhs(1:2),param_psi)
-    self%f_scale=param_rhs(1)
-    self%p_scale=param_rhs(2)
 ELSE
     pm_save=oft_env%pm; oft_env%pm=.FALSE.
     CALL lapack_matinv(3,param_mat,ierr)
     oft_env%pm=pm_save
     IF(ierr/=0)THEN
-        CALL oft_warn('Singular target equations in residual evaluation, scale factors not updated')
+        IF(self%eval_status==static_eval_ok)self%eval_status=static_eval_singular
     ELSE
         param_rhs=MATMUL(param_mat,param_rhs)
-        self%f_scale=param_rhs(1)
-        self%p_scale=param_rhs(2)
         !---Fixed coils: present currents plus VSC current
         IF((.NOT.self%fit_coils).AND.(ncoils>0))THEN
             self%coil_target=equil%coil_currs+device%coil_vcont(1:ncoils)*param_rhs(3)
@@ -1285,6 +1315,21 @@ ELSE
         END IF
     END IF
 END IF
+!---Accept the new values, or restore the previous ones if the equations could not be solved
+IF(self%eval_status==static_eval_ok)THEN
+    IF(.NOT.ALL(ieee_is_finite(param_rhs)))self%eval_status=static_eval_nonfinite
+    IF(ncoils>0)THEN
+        IF(.NOT.ALL(ieee_is_finite(self%coil_target)))self%eval_status=static_eval_nonfinite
+    END IF
+END IF
+IF(self%eval_status==static_eval_ok)THEN
+    self%f_scale=param_rhs(1)
+    self%p_scale=param_rhs(2)
+ELSE
+    self%vcont_set=vcont_prev
+    IF(ncoils>0)self%coil_target=target_prev
+END IF
+IF(ALLOCATED(target_prev))DEALLOCATE(target_prev)
 IF(need_flux)THEN
     CALL psi_f%delete()
     CALL psi_p%delete()
@@ -1305,6 +1350,7 @@ end subroutine static_param_solve
 !! For hard global targets the fit uses the non-coil flux, which is the first block of `a`. For soft targets it
 !! uses the flux from fixed boundary values, with the plasma flux of the unit source terms as free parameters
 !! (as in @ref oft_gs::gs_solve "gs_solve"). The equilibrium's coil currents, VSC current and flux are restored.
+!! If the fit fails `eval_status` is set and the coil current targets are not changed.
 !------------------------------------------------------------------------------
 subroutine static_coil_fit(self,a,plasma_terms,plasma_targets,plasma_psi)
 class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
@@ -1346,7 +1392,7 @@ ELSE
     CALL self%gs_equil%fit_isoflux(psi_full,ierr)
 END IF
 IF(ierr/=0)THEN
-    CALL oft_warn('Coil target fit failed in residual evaluation')
+    self%eval_status=static_eval_fit
 ELSE
     self%coil_target=self%gs_equil%coil_currs+self%gs_device%coil_vcont(1:ncoils)*self%gs_equil%vcontrol_val
     self%vcont_set=self%gs_equil%vcontrol_val
@@ -1584,35 +1630,68 @@ end function static_grad
 !!
 !! Solves \f$ \Phi_{dia}(s) = \sum_k w_k (\textrm{sign}(F_0) \sqrt{s f_k + F_0^2} - F_0) \f$ = target by Newton's
 !! method, where \f$ f_k \f$ and \f$ w_k \f$ are the \f$ F*F' \f$ flux function and quadrature weight (divided by R)
-!! at each source point (as in @ref oft_gs::gs_source "gs_source").
+!! at each source point (as in @ref oft_gs::gs_source "gs_source"). The scale is limited so \f$ F^2 \f$ does not fall
+!! below \f$ (F_0/10)^2 \f$ at any flux in the plasma, as in @ref oft_gs::gs_solve "gs_solve". If no such scale reaches
+!! the target (or the flux does not depend on it) the last scale is returned with `met=.FALSE.`
 !------------------------------------------------------------------------------
-function dflux_scale(self,dfl_vals,dfl_n) result(fscale)
+subroutine static_dflux_scale(self,dfl_vals,dfl_n,fscale,met)
 class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
 real(r8), intent(in) :: dfl_vals(:,:,:) !< \f$ F*F' \f$ function and weight of each source point
 integer(i4), intent(in) :: dfl_n(:) !< Number of source points in each cell
-real(r8) :: fscale
+real(r8), intent(out) :: fscale !< Scale factor
+logical, intent(out) :: met !< Is the target reached?
 INTEGER(i4) :: i,k,it
-REAL(r8) :: f0,sgn,res,dres,arg
+REAL(r8) :: f0,sgn,res,dres,fsamp,frange(2),srange(2),sprev,tol
 f0=self%F%f_offset
 sgn=SIGN(1.d0,f0)
-fscale=self%f_scale
-DO it=1,50
-    res=0.d0
-    dres=0.d0
-    DO i=1,SIZE(dfl_n)
-        DO k=1,dfl_n(i)
-            arg=MAX(fscale*dfl_vals(1,k,i)+f0**2,1.d-30)
-            res=res+dfl_vals(2,k,i)*(sgn*SQRT(arg)-f0)
-            dres=dres+dfl_vals(2,k,i)*sgn*dfl_vals(1,k,i)/(2.d0*SQRT(arg))
-        END DO
+!---Range of f at the source points and over the plasma, and of scale factors that keep F^2 above its floor
+frange=0.d0
+DO i=1,SIZE(dfl_n)
+    DO k=1,dfl_n(i)
+        frange=[MIN(frange(1),dfl_vals(1,k,i)),MAX(frange(2),dfl_vals(1,k,i))]
     END DO
-    res=res*self%gs_equil%psiscale-self%gs_equil%dflux_target
-    dres=dres*self%gs_equil%psiscale
-    IF(ABS(dres)<1.d-30)EXIT
-    fscale=fscale-res/dres
-    IF(ABS(res/dres)<=1.d-14*MAX(ABS(fscale),1.d-14))EXIT
 END DO
-end function dflux_scale
+DO i=0,100
+    fsamp=self%F%f(self%gs_equil%plasma_bounds(1) &
+        + (self%gs_equil%plasma_bounds(2)-self%gs_equil%plasma_bounds(1))*REAL(i,8)/1.d2)
+    frange=[MIN(frange(1),fsamp),MAX(frange(2),fsamp)]
+END DO
+srange=[-1.d99,1.d99]
+IF(frange(2)>0.d0)srange(1)=-0.99d0*f0**2/frange(2)
+IF(frange(1)<0.d0)srange(2)=-0.99d0*f0**2/frange(1)
+!---Newton iteration within that range
+fscale=MIN(MAX(self%f_scale,srange(1)),srange(2))
+DO it=1,50
+    CALL dflux_res()
+    IF(ABS(dres)<1.d-30)EXIT ! Does not depend on the scale factor (no F*F' source)
+    sprev=fscale
+    fscale=MIN(MAX(fscale-res/dres,srange(1)),srange(2))
+    IF(ABS(fscale-sprev)<=1.d-14*MAX(ABS(fscale),1.d-14))EXIT
+END DO
+!---Compare the diamagnetic flux for this scale factor to the target
+CALL dflux_res()
+met=ABS(res)<=tol
+CONTAINS
+!> Difference from the target, its derivative, and the tolerance for a target that is reached
+subroutine dflux_res()
+REAL(r8) :: arg,phi_vac
+res=0.d0
+dres=0.d0
+phi_vac=0.d0
+DO i=1,SIZE(dfl_n)
+    DO k=1,dfl_n(i)
+        arg=MAX(fscale*dfl_vals(1,k,i)+f0**2,1.d-30)
+        res=res+dfl_vals(2,k,i)*(sgn*SQRT(arg)-f0)
+        dres=dres+dfl_vals(2,k,i)*sgn*dfl_vals(1,k,i)/(2.d0*SQRT(arg))
+        phi_vac=phi_vac+dfl_vals(2,k,i)*ABS(f0)
+    END DO
+END DO
+res=res*self%gs_equil%psiscale-self%gs_equil%dflux_target
+dres=dres*self%gs_equil%psiscale
+!---Relative to the target, or to the vacuum toroidal flux in the plasma for targets near zero
+tol=1.d-6*ABS(self%gs_equil%dflux_target)+1.d-10*ABS(phi_vac*self%gs_equil%psiscale)
+end subroutine dflux_res
+end subroutine static_dflux_scale
 !------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------

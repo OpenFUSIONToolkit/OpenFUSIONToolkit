@@ -739,9 +739,11 @@ class TokaMaker():
         on the B-H curve for \f$ H = |B_p|/\mu \f$, with the present permeability \f$ \mu \f$. This has the same
         fixed points but converges without damping (`damping=0`), although slowly, which @ref solve_iron accelerates.
 
-        @param damping Fraction \f$ d \f$ of the previous permeability kept
+        @param damping Fraction \f$ d \f$ of the previous permeability kept (between 0 and 1)
         @param hybrid Use the hybrid H/B update?
         '''
+        if not (0.0 <= damping <= 1.0):
+            raise ValueError('"damping" must be between 0 and 1')
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_update_mu(self._tMaker_ptr,c_double(damping),c_bool(hybrid),error_string)
         if error_string.value != b'':
@@ -780,11 +782,16 @@ class TokaMaker():
     def set_mu(self,mu_reg):
         r'''! Set the relative permeability of iron regions and rebuild the vacuum operator and coil fluxes
 
-        @param mu_reg Relative permeability of each region [nregs] (values for non-iron regions are ignored)
+        @param mu_reg Relative permeability of each region [nregs] (values for iron regions must be finite and
+        positive, values for non-iron regions are ignored)
         '''
         mu_reg = numpy.ascontiguousarray(mu_reg,dtype=numpy.float64)
-        if mu_reg.shape[0] != self.nregs:
+        if mu_reg.shape != (self.nregs,):
             raise ValueError('Incorrect shape of "mu_reg", should be [nregs]')
+        for key, region in self._iron_dict.items():
+            mu_iron = mu_reg[region['reg_id']-1]
+            if not (numpy.isfinite(mu_iron) and (mu_iron > 0.0)):
+                raise ValueError('Relative permeability of iron region "{0}" must be finite and positive'.format(key))
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_iron_mu(self._tMaker_ptr,mu_reg,4,error_string)
         if error_string.value != b'':
@@ -1361,11 +1368,17 @@ class TokaMaker():
         Each residual evaluation costs more than an iteration of @ref solve (and two extra linear solves with `R0`,
         `Z0` or soft targets), so @ref solve is usually faster where it converges.
 
+        Profiles that are recomputed from the equilibrium on each iteration of @ref solve (`jphi-linterp` and
+        `jphi-split-bootstrap`) or given in terms of toroidal flux are not supported.
+
+        If the solve fails, or converges to a state that does not reach the `Ip` or `Dflux` target, an error is raised
+        and the equilibrium and the permeability of iron regions are restored to those when this method was called.
+
         With iron regions (`magnetic_susceptibility` in the mesh regions) the permeability of each iron region is
         set from the present \f$ \psi \f$ by the B-H curve in each residual evaluation, without the relaxation of
         @ref update_mu, so a converged solution is also a fixed point of alternating @ref update_mu and @ref solve
-        calls. On return the permeability, vacuum operator and coil fluxes are those for the final \f$ \psi \f$
-        (or unchanged if the solve fails). Each Newton iteration then also rebuilds the vacuum operator and coil
+        calls. On return the permeability, vacuum operator and coil fluxes are those for the final \f$ \psi \f$.
+        Each Newton iteration then also rebuilds the vacuum operator and coil
         fluxes once per iron region (one matrix factorization and one linear solve per coil each).
 
         The permeability of saturated iron can differ by orders of magnitude from its initial value, and a Newton
@@ -1385,20 +1398,31 @@ class TokaMaker():
         present (0 or `None` to disable)
         @result Equilibrium object (and # of NL iterations and # of linear iterations if `return_its=True`)
         '''
+        # Reject unsupported cases before the warm-up changes anything
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_check_jfnk(self._tMaker_ptr,error_string)
+        if error_string.value != b'':
+            raise ValueError("Error in solve: {0}".format(error_string.value.decode()))
+        eq_prev = self.copy_eq()
+        mu_prev = self.get_mu()
+
+        def restore():
+            if not numpy.array_equal(self.get_mu(),mu_prev):
+                self.set_mu(mu_prev)
+            self.replace_eq(source_eq=eq_prev)
+
         if (len(self._iron_dict) > 0) and iron_warmup:
-            eq_prev = self.copy_eq()
-            mu_prev = self.get_mu()
             try:
                 self.solve_iron(tol=iron_warmup,max_its=50)
             except ValueError:
-                self.set_mu(mu_prev)
-                self.replace_eq(source_eq=eq_prev)
+                restore()
         nl_its = c_int()
         lin_its = c_int()
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_solve_jfnk(self._tMaker_ptr,c_double(lin_tol),c_double(nl_tol),c_bool(pre_plasma),
                              ctypes.byref(nl_its),ctypes.byref(lin_its),error_string)
         if error_string.value != b'':
+            restore()
             raise ValueError("Error in solve: {0}".format(error_string.value.decode()))
         if return_its:
             return self.copy_eq(), nl_its.value, lin_its.value
