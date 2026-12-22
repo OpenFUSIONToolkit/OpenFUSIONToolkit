@@ -94,7 +94,7 @@ def test_alfven_schur_types(schur_type):
 @pytest.mark.parametrize("schur_type,petsc_flag", (
     ('lower', False),
     ('upper', False),
-    pytest.param('ldu', False, marks=pytest.mark.coverage),
+    ('ldu', False),
     ('diag', False),
     pytest.param('ldu', True, marks=pytest.mark.coverage),
 ))
@@ -129,7 +129,6 @@ def test_alfven_schur_defaults(order, minlev, nu_mhd, petsc_flag, berr_exp, verr
         assert 'PETSc subdomain factor: type=lu' not in std_out
 
 
-@pytest.mark.coverage
 def test_alfven_schur_petsc_lu_override():
     '''Verify explicit PETSc <solver type="lu"> override still uses LU while omitted sub-blocks default to ILU.'''
     body = """    <pre type="block_schur">
@@ -195,7 +194,7 @@ def test_alfven_schur_sv_scale_and_errors():
 @pytest.mark.mpi
 @pytest.mark.parametrize("mf,petsc_flag,v_wrap_gmres", (
     (False, False, False),
-    pytest.param(True, False, False, marks=pytest.mark.coverage),
+    (True, False, False),
     (False, True, False),
     (False, False, True),
     pytest.param(False, True, True, marks=pytest.mark.coverage),
@@ -313,8 +312,12 @@ def test_alfven_schur_linear_mpi(petsc_flag):
 
 
 @pytest.mark.linear
-@pytest.mark.coverage
-@pytest.mark.parametrize("schur_type", ('lower', 'upper', 'ldu', 'diag'))
+@pytest.mark.parametrize("schur_type", (
+    pytest.param('lower', marks=pytest.mark.coverage),
+    'upper',
+    'ldu',
+    'diag',
+))
 def test_alfven_schur_linear_rtol(schur_type):
     '''Linearized Alfven wave across all four Block-Schur types using relative linear tolerance lin_rtol.'''
     xml = write_schur_xml(schur_mg_xml(schur_type=schur_type))
@@ -517,13 +520,12 @@ def test_sound_schur_mixed_vbc_mg_mpi():
 
 
 @pytest.mark.mpi
-@pytest.mark.coverage
 @pytest.mark.parametrize("schur_type,mf,petsc_flag", (
     ('lower', True, False),
     ('upper', True, False),
     ('ldu', True, False),
     ('diag', True, False),
-    ('ldu', True, True),
+    pytest.param('ldu', True, True, marks=pytest.mark.coverage),
     ('upper', False, False),
 ))
 def test_sound_schur_coupling_mpi(schur_type, mf, petsc_flag):
@@ -606,9 +608,12 @@ def test_sound_schur_mfnk_ldu_nparts_mpi():
     nerr_exp = 2.013407E-02
     terr_exp = 2.011765E-02
     verr_exp = 1.919561E-02
-    assert sound_setup('hcurl', 1, 2, 2, 2, '0,2,2', mf=True, nparts=2, xml=xml,
-                       extra_options=' xmhd_prefreq=5\n nl_update=1\n')
+    ok, std_out = sound_setup('hcurl', 1, 2, 2, 2, '0,2,2', mf=True, nparts=2, xml=xml,
+                              extra_options=' xmhd_prefreq=5\n nl_update=1\n',
+                              debug=1, return_stdout=True)
+    assert ok
     assert validate_sound(nerr_exp, terr_exp, verr_exp)
+    assert std_out.count('Update xMHD Jacobians') >= 3
 
 
 COUPLING_OPS_TEMPLATE = """
@@ -672,12 +677,11 @@ COUPLING_OPS_TEMPLATE = """
 """
 
 
-@pytest.mark.coverage
 @pytest.mark.parametrize("nlevels,petsc_flag,two_temp", (
     (1, False, False),
     pytest.param(2, False, False, marks=pytest.mark.mpi),
-    pytest.param(2, True, False, marks=pytest.mark.mpi),
-    pytest.param(2, False, True, marks=pytest.mark.mpi),
+    pytest.param(2, True, False, marks=(pytest.mark.mpi, pytest.mark.coverage)),
+    pytest.param(2, False, True, marks=(pytest.mark.mpi, pytest.mark.coverage)),
 ))
 def test_schur_coupling_ops(nlevels, petsc_flag, two_temp):
     '''Directly verify all four rectangular coupling operators (J_VB, J_VS, J_BV, J_SV) match

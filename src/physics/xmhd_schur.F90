@@ -21,7 +21,7 @@ MODULE xmhd_schur
 USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 USE oft_base
 USE multigrid, ONLY: multigrid_mesh
-USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr, &
+USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr, oft_local_mat, &
   OFT_ACCESS_READ, OFT_ACCESS_WRITE
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_vector
 USE oft_solver_base, ONLY: oft_solver, solver_delete
@@ -89,7 +89,7 @@ CONTAINS
   !> Destroy internal storage
   PROCEDURE :: delete => schur_pre_delete
 END TYPE oft_xmhd_schur_pre
-PUBLIC :: xmhd_parse_schur_xml, xmhd_setup_schur_pre, attach_mat_cell_ovl
+PUBLIC :: xmhd_parse_schur_xml, xmhd_setup_schur_pre, attach_mat_cell_ovl, xmhd_mat_add_rect
 CONTAINS
 !------------------------------------------------------------------------------
 !> Attach a cell overlap builder (native) and optional coloring to a composite matrix
@@ -767,4 +767,33 @@ IF(oft_env%head_proc.AND.oft_debug_print(1))THEN
 END IF
 DEBUG_STACK_POP
 END SUBROUTINE schur_pre_delete
+!------------------------------------------------------------------------------
+!> Add thread-local rectangular coupling blocks into a global sparse matrix
+!!
+!! Accumulates active element-level blocks from `mloc(1:nr_f, 1:nc_f)` into
+!! rectangular coupling matrix `mat`, synchronizing per row block with
+!! `tlocks_r(1:nr_f)` during OpenMP assembly.
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_mat_add_rect(mat,mloc,iloc_r,iloc_c,nr_f,nc_f,tlocks_r)
+CLASS(oft_matrix), INTENT(inout) :: mat !< Destination rectangular matrix
+TYPE(oft_local_mat), INTENT(in) :: mloc(:,:) !< Local coupling block pointers [nr_f,nc_f]
+TYPE(oft_1d_int), INTENT(in) :: iloc_r(:) !< Local row DOF lists [nr_f]
+TYPE(oft_1d_int), INTENT(in) :: iloc_c(:) !< Local column DOF lists [nc_f]
+INTEGER(i4), INTENT(in) :: nr_f !< Number of row field blocks
+INTEGER(i4), INTENT(in) :: nc_f !< Number of column field blocks
+INTEGER(KIND=omp_lock_kind), INTENT(inout) :: tlocks_r(:) !< Row-block OpenMP locks [nr_f]
+INTEGER(i4) :: vi,vj
+DEBUG_STACK_PUSH
+DO vi=1,nr_f
+  CALL omp_set_lock(tlocks_r(vi))
+  DO vj=1,nc_f
+    IF(ASSOCIATED(mloc(vi,vj)%m))THEN
+      CALL mat%add_values(iloc_r(vi)%v,iloc_c(vj)%v, &
+        mloc(vi,vj)%m,SIZE(mloc(vi,vj)%m,1),SIZE(mloc(vi,vj)%m,2),vi,vj)
+    END IF
+  END DO
+  CALL omp_unset_lock(tlocks_r(vi))
+END DO
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_mat_add_rect
 END MODULE xmhd_schur

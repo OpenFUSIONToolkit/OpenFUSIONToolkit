@@ -30,7 +30,6 @@ MODULE xmhd
 #if !defined(XMHD_RST_LEN)
 #define XMHD_RST_LEN 5
 #endif
-USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 USE oft_base
 USE oft_io, ONLY: hdf5_read, hdf5_write, oft_file_exist, &
   hdf5_field_exist, oft_bin_file, xdmf_plot_file, hdf5_file, hdf5_open_file, hdf5_close_file
@@ -49,8 +48,9 @@ USE oft_la_utils, ONLY: create_vector, create_matrix, combine_matrices
 USE oft_solver_utils, ONLY: create_mlpre, create_solver_xml, &
   create_cg_solver, create_diag_pre
 !---
-USE fem_base, ONLY: fem_max_levels, fem_common_linkage, oft_fem_type, oft_ml_fem_type
-USE fem_composite, ONLY: oft_fem_comp_type, oft_ml_fem_comp_type, oft_ml_fe_comp_vecspace
+USE fem_base, ONLY: fem_max_levels, oft_fem_type, oft_ml_fem_type
+USE fem_composite, ONLY: oft_fem_comp_type, oft_ml_fem_comp_type, oft_ml_fe_comp_vecspace, &
+  fem_comp_mat_create_rect
 USE fem_utils, ONLY: fem_avg_bcc, fem_interp, cc_interp, cross_interp, &
   tensor_dot_interp, fem_partition, fem_dirichlet_diag, fem_dirichlet_vec, &
   fem_map_flag
@@ -73,8 +73,10 @@ USE oft_hcurl_grad_operators, ONLY: oft_hcurl_grad_rinterp, oft_hcurl_grad_cinte
 USE diagnostic, ONLY: tfluxfun, vec_energy, weighted_vec_energy, scal_energy, &
   scal_int, field_probe
 USE mhd_utils
-USE xmhd_si_ops, ONLY: xmhd_si_coeffs, xmhd_si_local, xmhd_si_flux, xmhd_sv_res_atten
-USE xmhd_schur, ONLY: xmhd_parse_schur_xml, xmhd_setup_schur_pre, attach_mat_cell_ovl
+USE xmhd_si_ops, ONLY: XMHD_DEF_LIN_RTOL, xmhd_si_coeffs, xmhd_si_local, xmhd_si_flux, &
+  xmhd_sv_res_atten, xmhd_validate_si_ew
+USE xmhd_schur, ONLY: xmhd_parse_schur_xml, xmhd_setup_schur_pre, attach_mat_cell_ovl, &
+  xmhd_mat_add_rect
 IMPLICIT NONE
 #include "local.h"
 PRIVATE
@@ -415,7 +417,7 @@ TYPE(oft_matrix_ptr), POINTER, DIMENSION(:) :: ml_SV => NULL() !< MG velocity Sc
 TYPE(oft_matrix_ptr), POINTER, DIMENSION(:) :: ml_JSS => NULL() !< MG scalar-block Jacobians
 INTEGER(i4) :: gmres_maxits = 200
 INTEGER(i4) :: gmres_ninner = 20
-REAL(r8) :: lin_rtol = 1.d-14 !< Relative linear solver tolerance
+REAL(r8) :: lin_rtol = XMHD_DEF_LIN_RTOL !< Relative linear solver tolerance
 LOGICAL :: ew_forcing = .FALSE. !< Use Eisenstat-Walker adaptive linear tolerance forcing in Newton solver
 REAL(r8) :: ew_gamma = 0.9d0 !< Eisenstat-Walker forcing scaling factor \f$ \gamma \in (0,1] \f$
 REAL(r8) :: ew_alpha = 1.5d0 !< Eisenstat-Walker forcing exponent \f$ \alpha \in (1,2] \f$
@@ -503,7 +505,7 @@ CONTAINS
 !! | `nsteps=2000`      | Number of time steps to take | int |
 !! | `rst_freq=10`      | Frequency of dump files | int |
 !! | `lin_tol=1E-9`     | Linear solver absolute tolerance | real |
-!! | `lin_rtol=1E-14`   | Linear solver relative tolerance vs initial residual `||r_0||` (also acts as a floor on adaptive forcing when `ew_forcing=T`, requiring `lin_rtol <= ew_eta_max`) | real |
+!! | `lin_rtol=1E-14`   | Linear solver relative tolerance vs initial residual \f$ \lVert r_0 \rVert \f$ (also acts as a floor on adaptive forcing when `ew_forcing=T`, requiring `lin_rtol <= ew_eta_max`) | real |
 !! | `nl_tol=1E-5`      | Non-Linear solver tolerance | real |
 !! | `ew_forcing=F`     | Use Eisenstat-Walker Choice 2 adaptive linear tolerance forcing in Newton solver (`xmhd_run` only) | bool |
 !! | `ew_gamma=0.9`     | Eisenstat-Walker forcing scaling factor \f$ \gamma \in (0, 1] \f$ | real |
@@ -530,7 +532,6 @@ CONTAINS
 !
 !------------------------------------------------------------------------------
 SUBROUTINE xmhd_read_settings(dt,lin_tol,nl_tol,rst_ind,nsteps,rst_freq,nclean,maxextrap,ittarget,nl_update)
-USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 real(r8), intent(out) :: dt !< Initial timestep
 real(r8), intent(out) :: lin_tol !< Linear solver tolerance
 real(r8), intent(out) :: nl_tol !< Nonlinear solver tolerance
@@ -556,7 +557,7 @@ DEBUG_STACK_PUSH
 ! Set defaults
 !------------------------------------------------------------------------------
 lin_tol=1.E-9_r8
-lin_rtol=1.d-14
+lin_rtol=XMHD_DEF_LIN_RTOL
 nl_tol=1.E-5_r8
 ew_forcing=.FALSE.
 ew_gamma=0.9d0
@@ -609,34 +610,8 @@ IF(vel_scale==0.d0)CALL oft_abort('Velocity scale "vel_scale" must be non-zero (
   'xmhd_read_settings',__FILE__)
 IF(temp_scale==0.d0)CALL oft_abort('Temperature scale "temp_scale" must be non-zero (<0 for automatic)', &
   'xmhd_read_settings',__FILE__)
-IF((.NOT.IEEE_IS_FINITE(xmhd_si)).OR.(xmhd_si<0.d0))CALL oft_abort( &
-  '"xmhd_si" must be finite and non-negative','xmhd_read_settings',__FILE__)
-IF((.NOT.IEEE_IS_FINITE(xmhd_si_sound)).OR.(xmhd_si_sound<0.d0))CALL oft_abort( &
-  '"xmhd_si_sound" must be finite and non-negative','xmhd_read_settings',__FILE__)
-IF(.NOT.IEEE_IS_FINITE(lin_rtol))CALL oft_abort('"lin_rtol" must be finite', &
-  'xmhd_read_settings',__FILE__)
-IF(lin_rtol<0.d0)CALL oft_abort('"lin_rtol" must be non-negative', &
-  'xmhd_read_settings',__FILE__)
-IF(ew_forcing)THEN
-  IF(.NOT.IEEE_IS_FINITE(ew_gamma))CALL oft_abort('"ew_gamma" must be finite', &
-    'xmhd_read_settings',__FILE__)
-  IF(ew_gamma<=0.d0.OR.ew_gamma>1.d0)CALL oft_abort('"ew_gamma" must be in (0, 1]', &
-    'xmhd_read_settings',__FILE__)
-  IF(.NOT.IEEE_IS_FINITE(ew_alpha))CALL oft_abort('"ew_alpha" must be finite', &
-    'xmhd_read_settings',__FILE__)
-  IF(ew_alpha<=1.d0.OR.ew_alpha>2.d0)CALL oft_abort('"ew_alpha" must be in (1, 2]', &
-    'xmhd_read_settings',__FILE__)
-  IF(.NOT.IEEE_IS_FINITE(ew_eta0))CALL oft_abort('"ew_eta0" must be finite', &
-    'xmhd_read_settings',__FILE__)
-  IF(ew_eta0<=0.d0.OR.ew_eta0>=1.d0)CALL oft_abort('"ew_eta0" must be in (0, 1)', &
-    'xmhd_read_settings',__FILE__)
-  IF(.NOT.IEEE_IS_FINITE(ew_eta_max))CALL oft_abort('"ew_eta_max" must be finite', &
-    'xmhd_read_settings',__FILE__)
-  IF(ew_eta_max<=0.d0.OR.ew_eta_max>=1.d0)CALL oft_abort('"ew_eta_max" must be in (0, 1)', &
-    'xmhd_read_settings',__FILE__)
-  IF(lin_rtol>ew_eta_max)CALL oft_abort('"lin_rtol" must not exceed "ew_eta_max" when EW forcing is enabled', &
-    'xmhd_read_settings',__FILE__)
-END IF
+CALL xmhd_validate_si_ew(xmhd_si,xmhd_si_sound,lin_rtol,ew_forcing, &
+  ew_gamma,ew_alpha,ew_eta0,ew_eta_max,'xmhd_read_settings')
 !---Check viscosity type
 SELECT CASE(visc_type)
   CASE('kin')
@@ -966,7 +941,7 @@ IF(oft_env%head_proc)THEN
   IF(temp_floor>0.d0)WRITE(*,102)'temp_floor = ',temp_floor
   IF(den_floor>0.d0)WRITE(*,102)'den_floor  = ',den_floor
   WRITE(*,102)'L-Tol      = ',lin_tol
-  IF(lin_rtol/=1.d-14)WRITE(*,102)'L-RTol     = ',lin_rtol
+  IF(lin_rtol/=XMHD_DEF_LIN_RTOL)WRITE(*,102)'L-RTol     = ',lin_rtol
   WRITE(*,102)'NL-Tol     = ',nl_tol
   IF(ew_forcing)THEN
     WRITE(*,100)'EW-Forcing = ',ew_forcing
@@ -1604,7 +1579,7 @@ IF(oft_env%head_proc)THEN
     END IF
   END IF
   WRITE(*,102)'L-Tol      = ',lin_tol
-  IF(lin_rtol/=1.d-14)WRITE(*,102)'L-RTol     = ',lin_rtol
+  IF(lin_rtol/=XMHD_DEF_LIN_RTOL)WRITE(*,102)'L-RTol     = ',lin_rtol
   WRITE(*,102)'NL-Tol     = ',nl_tol
   WRITE(*,102)'vel_scale  = ',vel_scale
   WRITE(*,102)'temp_scale = ',temp_scale
@@ -3269,15 +3244,15 @@ do level=levelin,xmhd_minlev,-1
     END IF
     IF((level==levelin).AND.(.NOT.need_full_J))THEN
       IF(need_lower)THEN
-        CALL xmhd_create_coupling_mat(ML_schur_V%current_level,ML_schur_B%current_level, &
+        CALL fem_comp_mat_create_rect(ML_schur_V%current_level,ML_schur_B%current_level, &
           xmhd_mat_mask(3:5,xmhd_schur_b_fields(1:xmhd_schur_nb)),ops%J_VB)
-        IF(xmhd_schur_has_s)CALL xmhd_create_coupling_mat(ML_schur_V%current_level,ML_schur_S%current_level, &
+        IF(xmhd_schur_has_s)CALL fem_comp_mat_create_rect(ML_schur_V%current_level,ML_schur_S%current_level, &
           xmhd_mat_mask(3:5,xmhd_schur_s_fields(1:xmhd_schur_ns)),ops%J_VS)
       END IF
       IF(need_upper)THEN
-        CALL xmhd_create_coupling_mat(ML_schur_B%current_level,ML_schur_V%current_level, &
+        CALL fem_comp_mat_create_rect(ML_schur_B%current_level,ML_schur_V%current_level, &
           xmhd_mat_mask(xmhd_schur_b_fields(1:xmhd_schur_nb),3:5),ops%J_BV)
-        IF(xmhd_schur_has_s)CALL xmhd_create_coupling_mat(ML_schur_S%current_level,ML_schur_V%current_level, &
+        IF(xmhd_schur_has_s)CALL fem_comp_mat_create_rect(ML_schur_S%current_level,ML_schur_V%current_level, &
           xmhd_mat_mask(xmhd_schur_s_fields(1:xmhd_schur_ns),3:5),ops%J_SV)
       END IF
     END IF
@@ -6677,104 +6652,4 @@ CALL sol%delete
 DEALLOCATE(rhs,sol)
 DEBUG_STACK_POP
 END SUBROUTINE xmhd_project_b_vlag
-!------------------------------------------------------------------------------
-!> Create a rectangular sparse coupling matrix between two composite FE spaces
-!!
-!! Allocates a matrix mapping `col_rep` to `row_rep` containing only block
-!! entries with `mask(i,j) == 1`. Returns a null pointer if no entries are
-!! active.
-!------------------------------------------------------------------------------
-SUBROUTINE xmhd_create_coupling_mat(row_rep,col_rep,mask,mat)
-CLASS(oft_fem_comp_type), INTENT(inout) :: row_rep !< Row composite FE representation
-CLASS(oft_fem_comp_type), INTENT(inout) :: col_rep !< Column composite FE representation
-INTEGER(i4), INTENT(in) :: mask(:,:) !< Block coupling mask (`1` = active, `0` = empty)
-CLASS(oft_matrix), POINTER, INTENT(out) :: mat !< Allocated coupling matrix (null if empty)
-INTEGER(i4) :: i,j,k,nr_f,nc_f,nknown
-INTEGER(i4), ALLOCATABLE :: graph_ids(:,:)
-LOGICAL, ALLOCATABLE :: owned_graph(:)
-CLASS(oft_vector), POINTER :: row_vec,col_vec
-TYPE(oft_graph_ptr), ALLOCATABLE :: graphs(:,:),known_graphs(:)
-DEBUG_STACK_PUSH
-NULLIFY(mat)
-IF(.NOT.ANY(mask==1))THEN
-  DEBUG_STACK_POP
-  RETURN
-END IF
-nr_f=row_rep%nfields
-nc_f=col_rep%nfields
-ALLOCATE(graphs(nr_f,nc_f))
-ALLOCATE(known_graphs(nr_f*nc_f),graph_ids(2,nr_f*nc_f),owned_graph(nr_f*nc_f))
-graph_ids=0
-owned_graph=.FALSE.
-nknown=0
-DO i=1,nr_f
-  DO j=1,nc_f
-    IF(mask(i,j)/=1)CYCLE
-    DO k=1,nknown
-      IF(ALL(graph_ids(:,k)==(/row_rep%fields(i)%fe%type,col_rep%fields(j)%fe%type/)))EXIT
-    END DO
-    IF(k<=nknown)THEN
-      graphs(i,j)%g=>known_graphs(k)%g
-    ELSE
-      nknown=nknown+1
-      graph_ids(:,nknown)=(/row_rep%fields(i)%fe%type,col_rep%fields(j)%fe%type/)
-      ALLOCATE(known_graphs(nknown)%g)
-      known_graphs(nknown)%g%nr=row_rep%fields(i)%fe%ne
-      known_graphs(nknown)%g%nrg=row_rep%fields(i)%fe%global%ne
-      known_graphs(nknown)%g%nc=col_rep%fields(j)%fe%ne
-      known_graphs(nknown)%g%ncg=col_rep%fields(j)%fe%global%ne
-      IF(row_rep%fields(i)%fe%type==col_rep%fields(j)%fe%type)THEN
-        known_graphs(nknown)%g%nnz=row_rep%fields(i)%fe%nee
-        known_graphs(nknown)%g%kr=>row_rep%fields(i)%fe%kee
-        known_graphs(nknown)%g%lc=>row_rep%fields(i)%fe%lee
-      ELSE
-        CALL fem_common_linkage(row_rep%fields(i)%fe,col_rep%fields(j)%fe, &
-          known_graphs(nknown)%g%nnz,known_graphs(nknown)%g%kr,known_graphs(nknown)%g%lc)
-        owned_graph(nknown)=.TRUE.
-      END IF
-      graphs(i,j)%g=>known_graphs(nknown)%g
-    END IF
-  END DO
-END DO
-NULLIFY(row_vec,col_vec)
-CALL row_rep%vec_create(row_vec)
-CALL col_rep%vec_create(col_vec)
-CALL create_matrix(mat,graphs,row_vec,col_vec)
-CALL row_vec%delete
-CALL col_vec%delete
-DEALLOCATE(row_vec,col_vec)
-DO i=1,nknown
-  IF(use_petsc.AND.owned_graph(i))THEN
-    DEALLOCATE(known_graphs(i)%g%kr,known_graphs(i)%g%lc)
-  END IF
-  DEALLOCATE(known_graphs(i)%g)
-END DO
-DEALLOCATE(known_graphs,graph_ids,owned_graph,graphs)
-DEBUG_STACK_POP
-END SUBROUTINE xmhd_create_coupling_mat
-!------------------------------------------------------------------------------
-!> Add thread-local rectangular coupling blocks into a global sparse matrix
-!------------------------------------------------------------------------------
-SUBROUTINE xmhd_mat_add_rect(mat,mloc,iloc_r,iloc_c,nr_f,nc_f,tlocks_r)
-CLASS(oft_matrix), INTENT(inout) :: mat !< Destination rectangular matrix
-TYPE(oft_local_mat), INTENT(in) :: mloc(:,:) !< Local coupling block pointers [nr_f,nc_f]
-TYPE(oft_1d_int), INTENT(in) :: iloc_r(:) !< Local row DOF lists [nr_f]
-TYPE(oft_1d_int), INTENT(in) :: iloc_c(:) !< Local column DOF lists [nc_f]
-INTEGER(i4), INTENT(in) :: nr_f !< Number of row field blocks
-INTEGER(i4), INTENT(in) :: nc_f !< Number of column field blocks
-INTEGER(KIND=omp_lock_kind), INTENT(inout) :: tlocks_r(:) !< Row-block OpenMP locks [nr_f]
-INTEGER(i4) :: vi,vj
-DEBUG_STACK_PUSH
-DO vi=1,nr_f
-  CALL omp_set_lock(tlocks_r(vi))
-  DO vj=1,nc_f
-    IF(ASSOCIATED(mloc(vi,vj)%m))THEN
-      CALL mat%add_values(iloc_r(vi)%v,iloc_c(vj)%v, &
-        mloc(vi,vj)%m,SIZE(mloc(vi,vj)%m,1),SIZE(mloc(vi,vj)%m,2),vi,vj)
-    END IF
-  END DO
-  CALL omp_unset_lock(tlocks_r(vi))
-END DO
-DEBUG_STACK_POP
-END SUBROUTINE xmhd_mat_add_rect
 end module xmhd

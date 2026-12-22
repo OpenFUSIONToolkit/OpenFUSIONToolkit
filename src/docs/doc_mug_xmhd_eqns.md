@@ -402,27 +402,52 @@ Additional details:
    requirements for CG.
 
    *Accuracy and modeling caveats:* Semi-implicit inertia improves iterative conditioning at the
-   expense of temporal accuracy. For Crank-Nicolson with \f$ s_A = 1 \f$, the leading wave phase
-   error increases from \f$ (\omega \Delta t)^2 / 12 \f$ to \f$ 5 (\omega \Delta t)^2 / 24 \f$
-   (2.5x larger), slowing resolved wave phase speeds. Added velocity inertia also suppresses linear
-   growth rates of MHD instabilities; for quantitative growth-rate studies keep
-   \f$ \gamma \Delta t \lesssim 0.05 \f$, and ensure modes are well-resolved along the equilibrium
-   magnetic field so field-aligned flows satisfy \f$ Q(\alpha B_{\text{ref}}) \approx 0 \f$.
-   At large \f$ \Delta t \f$, the frozen-reference \f$ O(\Delta t^2) \f$ term introduces
-   \f$ O(\Delta t^2) \f$ momentum and energy non-conservation, and the weak form omits
-   \f$ \nabla (1 / n_{\text{ref}}) \f$ factors and integration-by-parts surface terms on open
-   (non-Dirichlet) velocity boundaries. See Sovinec et al. (2004, *J. Comput. Phys.* **195**, 355),
+   expense of temporal accuracy; because MUG's time advance is already fully implicit, `xmhd_si = 1`
+   is not a required stability threshold and `<pre type="block_schur">` \f$ S_V \f$ should be
+   preferred as the default route to large steps. For Crank-Nicolson with \f$ s_A = 1 \f$, the
+   leading wave phase error increases from \f$ (\omega \Delta t)^2 / 12 \f$ to
+   \f$ 5 (\omega \Delta t)^2 / 24 \f$ (2.5x larger), slowing resolved wave phase speeds. Added
+   velocity inertia also suppresses linear growth rates of MHD instabilities; for quantitative
+   growth-rate studies keep \f$ \gamma \Delta t \lesssim 0.05 \f$, and ensure modes are
+   well-resolved along the equilibrium magnetic field so field-aligned flows satisfy
+   \f$ Q(\alpha B_{\text{ref}}) \approx 0 \f$. For linear runs about a static equilibrium,
+   `xmhd_si_full = T` preserves ideal eigenvectors while
+   \f$ \sqrt{2} \theta \Delta t \, \gamma_{\text{ideal}} < 1 \f$ (Lerbinger & Luciani 1991,
+   *J. Comput. Phys.* **97**, 444; Caramana 1991, *J. Comput. Phys.* **96**, 484). Use
+   `xmhd_si > 0` with caution (and note it is untested) alongside two-fluid Hall or gyroviscosity
+   terms, because added velocity inertia distorts rotating and diamagnetic modes (Lutjens & Luciani
+   2008, *J. Comput. Phys.* **227**, 6944; 2010, *J. Comput. Phys.* **229**, 8130). At large
+   \f$ \Delta t \f$, the frozen-reference \f$ O(\Delta t^2) \f$ term introduces \f$ O(\Delta t^2) \f$
+   momentum and energy non-conservation, and the weak form omits \f$ \nabla (1 / n_{\text{ref}}) \f$
+   factors and integration-by-parts surface terms on open (non-Dirichlet) velocity boundaries. See
+   Harned & Kerner (1985, *J. Comput. Phys.* **60**, 62), Harned & Schnack (1986,
+   *J. Comput. Phys.* **65**, 57), Sovinec et al. (2004, *J. Comput. Phys.* **195**, 355),
    Sovinec & King (2010, *J. Comput. Phys.* **229**, 5803), and Chacon (2008, *Phys. Plasmas*
    **15**, 056103) for background on semi-implicit MHD operators and parabolized Schur
    preconditioning.
  - **Adaptive Newton forcing (`ew_forcing`) and relative linear tolerance (`lin_rtol`):** Nonlinear runs
    (\ref xmhd::xmhd_run "xmhd_run") support opt-in Eisenstat-Walker Choice 2 adaptive forcing
-   (`ew_forcing=T`, `ew_gamma`, `ew_alpha`, `ew_eta0`, `ew_eta_max`) to relax the GMRES relative
-   tolerance on early Newton iterations while preserving full nonlinear convergence to `nl_tol`. Both
-   nonlinear and linear runs also accept an optional relative linear tolerance `lin_rtol` (default `1E-14`,
-   also acting as a lower floor when `ew_forcing=T`, where `lin_rtol <= ew_eta_max` is required), evaluated
-   relative to the initial linear residual (\f$ \|r\| / \|r_0\| < \mathrm{lin\_rtol} \f$). Note that on warm-started linear eigenmode runs where
-   \f$ \|r_0\| \ll \|u\| \f$, `lin_rtol` does not replace energy rescaling (`escale`).
+   (`ew_forcing=T`, `ew_gamma`, `ew_alpha`, `ew_eta0`, `ew_eta_max`; Eisenstat & Walker 1996,
+   *SIAM J. Sci. Comput.* **17**(1), 16-32, with defaults \f$ \gamma = 0.9 \f$, \f$ \alpha = 1.5 \f$,
+   \f$ \eta_{\max} = 0.8 \f$ following Chacon 2008, *Phys. Plasmas* **15**, 056103) to relax the
+   GMRES relative tolerance on early Newton iterations while preserving full nonlinear convergence to
+   `nl_tol`. Starting from \f$ \eta_0 = \min(\mathrm{ew\_eta0}, \eta_{\max}) \f$, Newton iteration
+   \f$ k \ge 1 \f$ computes
+   \f[ \eta_k^A = \gamma \left( \frac{\|F(u_k)\|}{\|F(u_{k-1})\|} \right)^\alpha, \quad
+     \eta_k^S = \gamma \eta_{k-1}^\alpha, \f]
+   uses the safeguard \f$ \eta_k = \max(\eta_k^A, \eta_k^S) \f$ whenever \f$ \eta_k^S > 0.1 \f$
+   (otherwise \f$ \eta_k^A \f$), applies an extra final-step oversolving floor
+   \f$ 0.5 \, \mathrm{tol}_{\text{target}} / \|F(u_k)\| \f$ and the lower floor `lin_rtol`, and caps
+   at `ew_eta_max`. When `ew_forcing=T`, the Newton solver sets `atol = 0` on the linear solver
+   (`lin_tol` is ignored during Newton solves; accuracy is governed by `nl_tol` and the adaptive
+   relative tolerance floored by `lin_rtol`). Because adaptive time-stepping scales `dt` with
+   `ittarget / lits`, lower linear iteration counts under `ew_forcing=T` can increase `dt` toward
+   `dt_max` (set `dt_max = dt` for fixed timesteps). Both nonlinear and linear runs also accept an
+   optional relative linear tolerance `lin_rtol` (default `1E-14`, also acting as a lower floor when
+   `ew_forcing=T`, where `lin_rtol <= ew_eta_max` is required), evaluated relative to the initial
+   linear residual (\f$ \|r\| / \|r_0\| < \mathrm{lin\_rtol} \f$). Note that on warm-started linear
+   eigenmode runs where \f$ \|r_0\| \ll \|u\| \f$, `lin_rtol` does not replace energy rescaling
+   (`escale`).
 
 \section doc_mug_xmhd_eqns_lag Lagrange-only variant
 

@@ -34,14 +34,65 @@
 !! @ingroup doxy_oft_physics
 !---------------------------------------------------------------------------------
 MODULE xmhd_si_ops
+USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 USE oft_base
 USE oft_la_base, ONLY: oft_local_mat
 USE mhd_utils, ONLY: mu0
 IMPLICIT NONE
 #include "local.h"
 PRIVATE
-PUBLIC :: xmhd_si_coeffs, xmhd_si_local, xmhd_si_flux, xmhd_sv_res_atten
+REAL(r8), PARAMETER, PUBLIC :: XMHD_DEF_LIN_RTOL = 1.d-14 !< Default relative linear solver tolerance for xMHD
+PUBLIC :: xmhd_si_coeffs, xmhd_si_local, xmhd_si_flux, xmhd_sv_res_atten, xmhd_validate_si_ew
 CONTAINS
+!------------------------------------------------------------------------------
+!> Validate semi-implicit, relative linear tolerance, and Eisenstat-Walker settings
+!!
+!! Checks finiteness and valid bounds on `xmhd_si`, `xmhd_si_sound`, `lin_rtol`,
+!! and (when `ew_forcing` is enabled) `ew_gamma`, `ew_alpha`, `ew_eta0`,
+!! `ew_eta_max`, plus the consistency requirement `lin_rtol <= ew_eta_max`.
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_validate_si_ew(xmhd_si,xmhd_si_sound,lin_rtol,ew_forcing, &
+  ew_gamma,ew_alpha,ew_eta0,ew_eta_max,caller)
+REAL(r8), INTENT(in) :: xmhd_si !< Magnetic semi-implicit scale factor
+REAL(r8), INTENT(in) :: xmhd_si_sound !< Acoustic semi-implicit scale factor
+REAL(r8), INTENT(in) :: lin_rtol !< Relative linear solver tolerance
+LOGICAL, INTENT(in) :: ew_forcing !< Enable Eisenstat-Walker Choice 2 forcing?
+REAL(r8), INTENT(in) :: ew_gamma !< EW scaling factor \f$ \gamma \in (0, 1] \f$
+REAL(r8), INTENT(in) :: ew_alpha !< EW exponent \f$ \alpha \in (1, 2] \f$
+REAL(r8), INTENT(in) :: ew_eta0 !< EW initial forcing term \f$ \eta_0 \in (0, 1) \f$
+REAL(r8), INTENT(in) :: ew_eta_max !< EW maximum forcing term \f$ \eta_{\max} \in (0, 1) \f$
+CHARACTER(LEN=*), INTENT(in) :: caller !< Calling subroutine name for error reporting
+DEBUG_STACK_PUSH
+IF((.NOT.IEEE_IS_FINITE(xmhd_si)).OR.(xmhd_si<0.d0))CALL oft_abort( &
+  '"xmhd_si" must be finite and non-negative',caller,__FILE__)
+IF((.NOT.IEEE_IS_FINITE(xmhd_si_sound)).OR.(xmhd_si_sound<0.d0))CALL oft_abort( &
+  '"xmhd_si_sound" must be finite and non-negative',caller,__FILE__)
+IF(.NOT.IEEE_IS_FINITE(lin_rtol))CALL oft_abort('"lin_rtol" must be finite', &
+  caller,__FILE__)
+IF(lin_rtol<0.d0)CALL oft_abort('"lin_rtol" must be non-negative', &
+  caller,__FILE__)
+IF(ew_forcing)THEN
+  IF(.NOT.IEEE_IS_FINITE(ew_gamma))CALL oft_abort('"ew_gamma" must be finite', &
+    caller,__FILE__)
+  IF(ew_gamma<=0.d0.OR.ew_gamma>1.d0)CALL oft_abort('"ew_gamma" must be in (0, 1]', &
+    caller,__FILE__)
+  IF(.NOT.IEEE_IS_FINITE(ew_alpha))CALL oft_abort('"ew_alpha" must be finite', &
+    caller,__FILE__)
+  IF(ew_alpha<=1.d0.OR.ew_alpha>2.d0)CALL oft_abort('"ew_alpha" must be in (1, 2]', &
+    caller,__FILE__)
+  IF(.NOT.IEEE_IS_FINITE(ew_eta0))CALL oft_abort('"ew_eta0" must be finite', &
+    caller,__FILE__)
+  IF(ew_eta0<=0.d0.OR.ew_eta0>=1.d0)CALL oft_abort('"ew_eta0" must be in (0, 1)', &
+    caller,__FILE__)
+  IF(.NOT.IEEE_IS_FINITE(ew_eta_max))CALL oft_abort('"ew_eta_max" must be finite', &
+    caller,__FILE__)
+  IF(ew_eta_max<=0.d0.OR.ew_eta_max>=1.d0)CALL oft_abort('"ew_eta_max" must be in (0, 1)', &
+    caller,__FILE__)
+  IF(lin_rtol>ew_eta_max)CALL oft_abort('"lin_rtol" must not exceed "ew_eta_max" when EW forcing is enabled', &
+    caller,__FILE__)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_validate_si_ew
 !------------------------------------------------------------------------------
 !> Compute local resistive attenuation factor for parabolized velocity Schur operator
 !!

@@ -259,7 +259,8 @@ The block-Jacobi option `loverlap` is not accepted for the native Schwarz precon
 
 For the 3-D mixed \f$ H(\text{curl}) + \nabla H^1 \f$ xMHD model (\ref xmhd), a physics-based
 Block-Schur preconditioner (\ref xmhd_schur::oft_xmhd_schur_pre "oft_xmhd_schur_pre", following
-Chacon (2008), *Phys. Plasmas* **15**, 056103) separates the system into magnetic (\f$ B_c, B_g \f$,
+Chacon (2008), *Phys. Plasmas* **15**, 056103; see also Lutjens & Luciani (2010), *J. Comput. Phys.*
+**229**, 8130) separates the system into magnetic (\f$ B_c, B_g \f$,
 plus \f$ j_2 \f$ when hyper-resistivity is active), velocity (\f$ V_x, V_y, V_z \f$), and optional
 scalar (\f$ n, T \f$, plus \f$ T_e, n_2 \f$ when active) sub-blocks. The velocity block uses the
 parabolized Schur complement \f$ S_V = J_{VV} + c (\theta \Delta t)^2 W(B_0, p_0) \f$ combining
@@ -288,7 +289,7 @@ OFT's native GMRES driver in MUG); avoid non-flexible PETSc GMRES (`algorithm` 2
 | Group        | Description | Type | List |
 |--------------|-------------|------|------|
 | `schur_type` | Block factorization: `lower` (default), `ldu`, `upper`, or `diag` | str | No |
-| `sv_scale`   | Finite non-negative scaling factor \f$ c \f$ on the parabolized Alfven/acoustic term in \f$ S_V \f$ (default: `1.0`) | float | No |
+| `sv_scale`   | Finite non-negative tuning factor \f$ c \f$ on the parabolized Alfven/acoustic term in \f$ S_V \f$ (default `1.0`, matching the parabolized ideal wave Schur complement; values `< 1` can be explored when strong diffusive or parallel thermal-conduction damping weakens the physical wave coupling) | float | No |
 | `b_pre`      | Optional sub-block XML container (`<solver>` or `<pre>`, including `<pre type="mg">` or `<solver type="gmres">` / `<solver type="cg">` wrapping `<pre type="mg">`) for \f$ J_{BB} \f$ | group | No |
 | `v_pre`      | Optional sub-block XML container for \f$ S_V \f$ | group | No |
 | `s_pre`      | Optional sub-block XML container for \f$ J_{SS} \f$ (used when density or temperature advance is active) | group | No |
@@ -311,7 +312,8 @@ aborts during XML setup. If a sub-block element is omitted, default solvers are 
 For high Alfven CFL numbers (\f$ \mathrm{CFL}_A \gg 10 \f$), `<pre type="block_schur">` can be paired
 with the opt-in semi-implicit velocity inertia options (`xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`
 in `xmhd_options`), trading temporal accuracy and wave phase speed for improved iterative
-conditioning (see \ref doc_mug_xmhd_eqns_time for accuracy and resolution guidance).
+conditioning (use with caution alongside two-fluid Hall or gyroviscosity terms, which can be
+distorted by added inertia; see \ref doc_mug_xmhd_eqns_time for accuracy and resolution guidance).
 
 Example configuration with \f$ h+p \f$-multigrid on \f$ S_V \f$:
 ```xml
