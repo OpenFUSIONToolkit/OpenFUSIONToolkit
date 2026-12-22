@@ -199,6 +199,7 @@ TYPE, PUBLIC :: oft_native_pattern
   INTEGER(i4) :: ni = 0 !< Number of row blocks in `map`
   INTEGER(i4) :: nj = 0 !< Number of column blocks in `map`
   INTEGER(i4) :: nred = 0 !< Number of redundant rows (set by @ref native_matrix_setup_full)
+  LOGICAL :: collapsed = .FALSE. !< Built from collapsed graphs? (zeros set or added outside the pattern are ignored)
   INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr => NULL() !< Row pointer to column list [nr+1]
   INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lc => NULL() !< Column list [nnz]
   INTEGER(2), POINTER, CONTIGUOUS, DIMENSION(:) :: lc_small => NULL() !< 2-byte copy of column list (built by assembly)
@@ -2342,6 +2343,7 @@ IF(nleft<=0)THEN
       DO j=1,SIZE(pattern%map,DIM=2)
         IF(ASSOCIATED(pattern%map(i,j)%lc_map))DEALLOCATE(pattern%map(i,j)%lc_map)
         IF(ASSOCIATED(pattern%map(i,j)%ext))DEALLOCATE(pattern%map(i,j)%ext)
+        IF(pattern%map(i,j)%own_kr)DEALLOCATE(pattern%map(i,j)%kr)
       END DO
     END DO
     DEALLOCATE(pattern%map)
@@ -2792,14 +2794,22 @@ integer(i4), intent(in) :: j_inds(m) !< Column indices of entries to set [m]
 real(r8), intent(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 self%full_current=.FALSE.
 if(ANY(i_inds>self%nr))call oft_abort('Index exceeds graph','mat_set_values',__FILE__)
 if(ANY(j_inds>self%nc))call oft_abort('Index exceeds graph','mat_set_values',__FILE__)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_set_values',__FILE__)
-CALL nk_set_at(n,m,loc,b,self%M)
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','mat_set_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=0.d0)))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'mat_set_values',__FILE__)
+END IF
+CALL nk_set_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 end subroutine mat_set_values
 !---------------------------------------------------------------------------------
@@ -2815,14 +2825,26 @@ real(r8), intent(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','mat_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','mat_add_values',__FILE__)
 self%full_current=.FALSE.
-CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_add_values',__FILE__)
-CALL nk_add_at(n,m,loc,b,self%M)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
+IF(collapsed)THEN ! Positions in rows differ between blocks, so they cannot be cached
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
+ELSE
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
+END IF
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','mat_add_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=0.d0)))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'mat_add_values',__FILE__)
+END IF
+CALL nk_add_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 end subroutine mat_add_values
 !---------------------------------------------------------------------------------
@@ -2838,14 +2860,26 @@ real(r8), intent(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','mat_atomic_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','mat_atomic_add_values',__FILE__)
 self%full_current=.FALSE.
-CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_atomic_add_values',__FILE__)
-CALL nk_atomic_add_at(n,m,loc,b,self%M)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
+IF(collapsed)THEN ! Positions in rows differ between blocks, so they cannot be cached
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
+ELSE
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
+END IF
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','mat_atomic_add_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=0.d0)))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'mat_atomic_add_values',__FILE__)
+END IF
+CALL nk_atomic_add_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 end subroutine mat_atomic_add_values
 !---------------------------------------------------------------------------------
@@ -3861,14 +3895,22 @@ integer(i4), intent(in) :: j_inds(m) !< Column indices of entries to set [m]
 complex(c8), intent(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 self%full_current=.FALSE.
 if(ANY(i_inds>self%nr))call oft_abort('Index exceeds graph','cmat_set_values',__FILE__)
 if(ANY(j_inds>self%nc))call oft_abort('Index exceeds graph','cmat_set_values',__FILE__)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_set_values',__FILE__)
-CALL nk_set_at(n,m,loc,b,self%M)
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','cmat_set_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=(0.d0,0.d0))))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'cmat_set_values',__FILE__)
+END IF
+CALL nk_set_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 end subroutine cmat_set_values
 !---------------------------------------------------------------------------------
@@ -3884,14 +3926,26 @@ COMPLEX(c8), INTENT(in) :: b(n,m) !< Values to set [n,m]
 INTEGER(i4), OPTIONAL, INTENT(in) :: iblock !< Row block (optional)
 INTEGER(i4), OPTIONAL, INTENT(in) :: jblock !< Column block (optional)
 INTEGER(i4), OPTIONAL, INTENT(inout) :: loc_cache(n,m) !< Cache of entry locations
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','cmat_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','cmat_add_values',__FILE__)
 self%full_current=.FALSE.
-CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_add_values',__FILE__)
-CALL nk_add_at(n,m,loc,b,self%M)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
+IF(collapsed)THEN ! Positions in rows differ between blocks, so they cannot be cached
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
+ELSE
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
+END IF
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','cmat_add_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=(0.d0,0.d0))))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'cmat_add_values',__FILE__)
+END IF
+CALL nk_add_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 END SUBROUTINE cmat_add_values
 !---------------------------------------------------------------------------------
@@ -3907,14 +3961,26 @@ COMPLEX(c8), INTENT(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','cmat_atomic_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','cmat_atomic_add_values',__FILE__)
 self%full_current=.FALSE.
-CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_atomic_add_values',__FILE__)
-CALL nk_atomic_add_at(n,m,loc,b,self%M)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
+IF(collapsed)THEN ! Positions in rows differ between blocks, so they cannot be cached
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
+ELSE
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
+END IF
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','cmat_atomic_add_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=(0.d0,0.d0))))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'cmat_atomic_add_values',__FILE__)
+END IF
+CALL nk_atomic_add_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 end subroutine cmat_atomic_add_values
 !---------------------------------------------------------------------------------

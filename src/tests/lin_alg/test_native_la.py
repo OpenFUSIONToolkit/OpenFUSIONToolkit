@@ -33,9 +33,13 @@ oft_in_template = """
  mesh_type=1
  ref_per={2}
 /
+
+&native_la_options
+ check_abort={3}
+/
 """
 
-def run_native_la(nprocs, ref_per='F,F,F'):
+def run_native_la(nprocs, ref_per='F,F,F', check_abort=False):
     # Distributed runs decompose the base mesh and refine once more
     nlevels = 3
     nbase = 3
@@ -43,7 +47,9 @@ def run_native_la(nprocs, ref_per='F,F,F'):
         nlevels = 4
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
-        fid.write(oft_in_template.format(nlevels, nbase, ref_per))
+        fid.write(oft_in_template.format(nlevels, nbase, ref_per, 'T' if check_abort else 'F'))
+    if check_abort:
+        return run_OFT("./test_native_la", nprocs, 60, expect_abort='Non-zero value for entry not in collapsed graph')
     if not run_OFT("./test_native_la", nprocs, 60):
         return False
     with open('native_la.results', 'r') as fid:
@@ -61,8 +67,13 @@ def test_native_la():
     (bitwise equal to successive add calls) and mdot (against individual dot products) for real
     and complex vectors, boundary condition operators that skip synchronization, complex stitching
     and accumulate access against get_local/restore_local(add=.TRUE.). Also zeroing rows and columns of
-    block matrices with and without keeping diagonal entries.'''
+    block matrices with and without keeping diagonal entries, and matrices with collapsed rows
+    against the same matrix with a full pattern.'''
     assert run_native_la(1)
+
+def test_native_la_collapse_abort():
+    '''Adding a non-zero value to an entry that was removed by collapsing a constrained row aborts.'''
+    assert run_native_la(1, check_abort=True)
 
 @pytest.mark.mpi
 def test_native_la_mpi2():

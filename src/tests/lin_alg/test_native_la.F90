@@ -26,6 +26,9 @@
 !!   and patterns freed with their last reference
 !! - Zeroing rows and columns of block matrices (real and complex), with and without
 !!   keeping diagonal entries, against the expected entries of the CSR structure
+!! - Matrices with collapsed (constrained) rows, real and complex, against the same matrix with
+!!   a full pattern (local and full local values, products), with zeros added to removed entries.
+!!   If `check_abort=T` a non-zero value is added instead, which must abort
 !! - Synchronization by ownership after ownership is set or changed on a seam whose
 !!   stitching plan was already built
 !! - maxpy and mdot with non-native vectors in the list (copied) against native vectors
@@ -375,29 +378,37 @@ USE oft_la_base, ONLY: oft_vector, oft_cvector, oft_matrix, oft_vector_ptr, oft_
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_vector, oft_native_cvector, &
   oft_native_cmatrix, oft_native_pattern, native_matrix_share, native_matrix_setup_full, &
   native_pattern_live
-USE oft_la_base, ONLY: oft_cmatrix, oft_graph_ptr
+USE oft_la_base, ONLY: oft_cmatrix, oft_graph_ptr, oft_local_mat
 USE oft_deriv_matrices, ONLY: oft_mf_matrix
 USE oft_la_utils, ONLY: create_matrix
 USE oft_stitching, ONLY: oft_seam, oft_global_stitch, seam_free_plan
 USE fem_base, ONLY: oft_ml_fem_type, oft_afem_type
 USE test_wrap_vectors, ONLY: wrap_vector_create, wrap_cvector_create, quad_test_op
-USE fem_composite, ONLY: oft_ml_fem_comp_type
+USE fem_composite, ONLY: oft_ml_fem_comp_type, oft_fem_comp_type
+USE fem_utils, ONLY: fem_dirichlet_diag
 USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: oft_lag_getlop, oft_lag_getmop, oft_lag_zerob, oft_vlag_zerob
 IMPLICIT NONE
-INTEGER(i4) :: io_unit,nfail
+INTEGER(i4) :: io_unit,nfail,ierr
+LOGICAL :: check_abort = .FALSE.
 REAL(r8), PARAMETER :: tol=1.d-12
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
 TYPE(oft_ml_fem_comp_type), TARGET :: ML_oft_vlagrange
+NAMELIST/native_la_options/check_abort
 !---Initialize enviroment
 CALL oft_init
+OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
+READ(io_unit,native_la_options,IOSTAT=ierr)
+CLOSE(io_unit)
+IF(ierr>0)CALL oft_abort('Error reading "native_la_options" from input file','main',__FILE__)
 !---Setup grid
 CALL multigrid_construct(mg_mesh)
 IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for CUBE only.','main',__FILE__)
 CALL oft_lag_setup(mg_mesh,2,ML_oft_lagrange,ML_vlag_obj=ML_oft_vlagrange,minlev=-1)
 !---Run tests
 nfail=0
+IF(check_abort)CALL test_collapse()
 CALL test_ops()
 CALL test_access()
 CALL test_multi()
@@ -408,6 +419,7 @@ CALL test_stitch_owner()
 CALL test_accumulate()
 CALL test_pattern()
 CALL test_zero()
+CALL test_collapse()
 CALL test_mf_matrix()
 IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit,FILE='native_la.results')
@@ -1480,6 +1492,178 @@ CALL xs%delete
 CALL xv%delete
 DEALLOCATE(xs,xv)
 END SUBROUTINE test_zero
+! Assemble a block matrix with constrained rows using full and collapsed patterns and compare
+! values and products. No rows of block 1, boundary rows of block 2 and every third DOF of
+! block 3 are constrained.
+SUBROUTINE test_collapse()
+INTEGER(i4) :: i,j,k,l,m,ne,nce,nexp,nerr
+INTEGER(i4) :: nerrs(3)
+INTEGER(i4), ALLOCATABLE, TARGET, DIMENSION(:) :: dofs
+INTEGER(KIND=omp_lock_kind) :: tlocks(3)
+LOGICAL, ALLOCATABLE, TARGET, DIMENSION(:) :: flag3
+REAL(r8) :: val(1,1)
+COMPLEX(c8), ALLOCATABLE, DIMENSION(:,:) :: cval
+CLASS(oft_vector), POINTER :: x,y,z
+CLASS(oft_matrix), POINTER :: full => NULL()
+CLASS(oft_matrix), POINTER :: coll => NULL()
+CLASS(oft_cmatrix), POINTER :: ccoll => NULL()
+TYPE(oft_native_matrix), POINTER :: F,A
+TYPE(oft_fem_comp_type), POINTER :: vlag
+CLASS(oft_afem_type), POINTER :: lag
+TYPE(oft_1d_logical) :: flags(3)
+TYPE(oft_1d_int) :: iloc(3)
+TYPE(oft_local_mat) :: mloc(3,3)
+vlag=>ML_oft_vlagrange%current_level
+lag=>ML_oft_lagrange%current_level
+ne=lag%ne
+nce=lag%nce
+ALLOCATE(flag3(ne),dofs(nce),cval(nce,nce))
+flag3=(MODULO(lag%global%le,3_i8)==0)
+flags(2)%n=ne
+flags(2)%v=>lag%global%gbe
+flags(3)%n=ne
+flags(3)%v=>flag3
+CALL vlag%mat_create(full)
+CALL vlag%mat_create(coll,row_flags=flags)
+F=>native_cast(full)
+A=>native_cast(coll)
+CALL check_exact('Collapsed pattern not shared',MERGE(1.d0,0.d0,ASSOCIATED(A%pattern,F%pattern)),0.d0)
+!---Constrained rows only hold diagonal entries
+nexp=F%nnz
+nerr=0
+DO j=2,3
+  DO i=1,ne
+    IF(.NOT.flags(j)%v(i))CYCLE
+    k=(j-1)*ne+i
+    nexp=nexp-(F%kr(k+1)-F%kr(k)-1)
+    IF((A%kr(k+1)-A%kr(k))/=1)THEN
+      nerr=nerr+1
+    ELSE
+      IF(A%lc(A%kr(k))/=k)nerr=nerr+1
+    END IF
+  END DO
+END DO
+CALL check_exact('Collapsed rows are diagonal',REAL(oft_mpi_sum(nerr),r8),0.d0)
+CALL check_exact('Collapsed number of non-zeros',REAL(oft_mpi_sum(ABS(A%nnz-nexp)),r8),0.d0)
+!---Complex matrix with the collapsed pattern
+CALL native_matrix_share(coll,ccoll)
+!---Assemble pseudo-random cell matrices with zeroed rows
+CALL vlag%mat_setup_local(mloc)
+DO i=1,3
+  iloc(i)%v=>dofs
+  CALL omp_init_lock(tlocks(i))
+END DO
+DO i=1,mg_mesh%mesh%nc
+  CALL lag%ncdofs(i,dofs)
+  CALL vlag%mat_zero_local(mloc)
+  DO j=1,3
+    DO k=1,3
+      DO l=1,nce
+        mloc(j,k)%m(:,l)=SIN(REAL([(m,m=1,nce)]+7*l+13*j+29*k+31*i,r8))
+      END DO
+    END DO
+  END DO
+  DO j=2,3
+    CALL vlag%mat_zero_local_rows(mloc,flags(j)%v(dofs),j)
+  END DO
+  CALL vlag%mat_add_local(full,mloc,iloc,tlocks)
+  CALL vlag%mat_add_local(coll,mloc,iloc,tlocks)
+  DO j=1,3
+    DO k=1,3
+      cval=CMPLX(mloc(j,k)%m,-mloc(j,k)%m,c8)
+      IF(MOD(i,2)==0)THEN
+        CALL ccoll%add_values(dofs,dofs,cval,nce,nce,j,k)
+      ELSE
+        CALL ccoll%atomic_add_values(dofs,dofs,cval,nce,nce,j,k)
+      END IF
+    END DO
+  END DO
+END DO
+!---Only zeros can be added to removed entries
+IF(check_abort)THEN
+  DO i=1,ne
+    IF(flag3(i))EXIT
+  END DO
+  val=1.d-30
+  CALL coll%add_values([i],[i],val,1,1,3,1)
+  RETURN
+END IF
+!---Compare values
+nerrs(1)=coll_errs(F,A,F%M,A%M)
+SELECT TYPE(ccoll)
+CLASS IS(oft_native_cmatrix)
+  nerrs(2)=coll_errs(F,A,F%M,REAL(ccoll%M,r8))
+  nerrs(3)=coll_errs(F,A,F%M,-AIMAG(ccoll%M))
+END SELECT
+CALL check_exact('Collapsed matrix values',REAL(oft_mpi_sum(nerrs(1)),r8),0.d0)
+CALL check_exact('Complex collapsed matrix values',REAL(oft_mpi_sum(nerrs(2)+nerrs(3)),r8),0.d0)
+val=0.d0
+DO i=1,ne
+  IF(.NOT.flag3(i))CYCLE
+  CALL coll%atomic_add_values([i],[i],val,1,1,3,1)
+  CALL coll%set_values([i],[i],val,1,1,3,1)
+  CALL coll%add_values([2*ne+i],[i],val,1,1)
+END DO
+CALL check_exact('Zeros for removed entries ignored',REAL(oft_mpi_sum(coll_errs(F,A,F%M,A%M)),r8),0.d0)
+!---Set constrained diagonals and compare products
+DO j=2,3
+  CALL fem_dirichlet_diag(lag,full,flags(j)%v,j)
+  CALL fem_dirichlet_diag(lag,coll,flags(j)%v,j)
+END DO
+CALL ML_oft_vlagrange%vec_create(x)
+CALL ML_oft_vlagrange%vec_create(y)
+CALL ML_oft_vlagrange%vec_create(z)
+CALL full%assemble(z)
+CALL coll%assemble(y)
+CALL check('Collapsed matrix diagonal',maxdiff(y,z),0.d0)
+CALL fill(x,0.37d0,0.1d0)
+CALL full%apply(x,y)
+CALL coll%apply(x,z)
+CALL check('Collapsed A x = full A x',maxdiff(y,z),0.d0)
+CALL full%applyt(x,y)
+CALL coll%applyt(x,z)
+CALL check('Collapsed A^T x = full A^T x',maxdiff(y,z),0.d0)
+!---Full local matrices, with contributions from other processes
+CALL native_matrix_setup_full(F,x)
+CALL native_matrix_setup_full(A,x)
+CALL F%update_slice
+CALL A%update_slice
+CALL check_exact('Collapsed full local values',REAL(oft_mpi_sum(coll_errs(F,A,F%Mfull,A%Mfull)),r8),0.d0)
+!---Cleanup
+DO i=1,3
+  CALL omp_destroy_lock(tlocks(i))
+END DO
+CALL full%delete
+CALL coll%delete
+CALL ccoll%delete
+DEALLOCATE(full,coll,ccoll)
+CALL x%delete
+CALL y%delete
+CALL z%delete
+DEALLOCATE(x,y,z,flag3,dofs,cval)
+END SUBROUTINE test_collapse
+! Number of full entries that do not match the collapsed matrix (removed entries must be zero)
+FUNCTION coll_errs(F,A,mf,mc) RESULT(nerr)
+TYPE(oft_native_matrix), INTENT(in) :: F,A
+REAL(r8), INTENT(in) :: mf(:),mc(:)
+INTEGER(i4) :: nerr
+INTEGER(i4) :: i,j,k
+nerr=0
+DO i=1,F%nr
+  k=A%kr(i)
+  DO j=F%kr(i),F%kr(i+1)-1
+    IF(k<A%kr(i+1))THEN
+      IF(A%lc(k)==F%lc(j))THEN
+        IF(ABS(mf(j)-mc(k))>tol)nerr=nerr+1
+        k=k+1
+        CYCLE
+      END IF
+    END IF
+    IF(mf(j)/=0.d0)nerr=nerr+1
+  END DO
+  IF(k/=A%kr(i+1))nerr=nerr+1
+END DO
+END FUNCTION coll_errs
 ! Number of CSR entries that differ from the expected result of zeroing rows (`rows`) or
 ! columns `off+isel(:)`, with the diagonal entries kept if `keep`
 FUNCTION zero_errs(nr,kr,lc,mref,mval,off,nsel,isel,rows,keep) RESULT(nerr)

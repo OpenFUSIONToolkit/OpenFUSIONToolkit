@@ -50,6 +50,8 @@ oft_in_template = """
 
 # Largest allowed relative difference between Jacobian and finite-difference products
 JAC_TOL = 1.E-6
+# Largest allowed relative difference between products with and without collapsed rows (round-off)
+COLLAPSE_TOL = 1.E-12
 
 
 def jacobian_2d_setup(order, cyl, incomp, b0, check_abort=False, expect_abort=None, check_plot=False,
@@ -81,6 +83,13 @@ def validate_result(result):
         print('FAILED: maximum relative difference not reported')
         return False
     max_diff = float(match.group(1))
+    match = re.search(r'COLLAPSE_REL_DIFF =\s*(\S+)', std_out)
+    if match is None:
+        print('FAILED: difference between collapsed and full Jacobian not reported')
+        return False
+    if float(match.group(1)) > COLLAPSE_TOL:
+        print('FAILED: collapsed Jacobian differs from full Jacobian ({0})'.format(match.group(1)))
+        return False
     if max_diff > JAC_TOL:
         print('FAILED: Jacobian differs from finite-difference derivative ({0:.4E} > {1:.4E})'.format(max_diff, JAC_TOL))
         return False

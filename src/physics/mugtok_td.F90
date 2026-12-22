@@ -20,7 +20,7 @@ USE oft_lu, ONLY: oft_lusolver
 USE oft_la_utils, ONLY: create_matrix, graph_add_dense_blocks, create_vector, create_dense_graph
 USE oft_native_la, ONLY: oft_native_matrix
 !
-USE fem_composite, ONLY: oft_fem_comp_type, fem_graph_create
+USE fem_composite, ONLY: oft_fem_comp_type, fem_graph_create, fem_graph_destroy
 USE fem_utils, ONLY: fem_dirichlet_diag, fem_dirichlet_vec
 USE oft_lag_basis, ONLY: oft_scalar_bfem, oft_blag_eval, oft_blag_geval
 USE oft_blag_operators, ONLY: oft_blag_vproject, oft_blag_getmop, oft_lag_bginterp
@@ -119,6 +119,7 @@ TYPE(oft_xmhd_2d_sim), POINTER :: mhd_sim
 REAL(r8), POINTER, DIMENSION(:) :: tmp_arr, vals_out
 TYPE(oft_graph_ptr), ALLOCATABLE :: graphs(:,:), fe_graphs(:,:), known_graphs(:)
 INTEGER(i4) :: nkgraphs
+TYPE(oft_1d_logical) :: bc_flags(7)
 TYPE(oft_graph), TARGET :: dense_graph, dense_graph7
 type(oft_1d_int), pointer, dimension(:) :: bc_nodes, f0_nodes
 integer(i4), allocatable :: dense_flag(:)
@@ -282,6 +283,7 @@ END IF
 DEALLOCATE(cell_dofs, cell_dofs_p)
 
 self%mug => mhd_sim
+CALL self%mug%setup_jacobian() ! Create MUG Jacobian for the boundary conditions set above
 
 !------------------------------------------------------------------------------------
 ! Create solver fields, augmented with coil currents for compatibility with TokaMaker
@@ -359,7 +361,14 @@ self%nlfun%parent_sim => self
 !------------------------------------------------------------------------------
 ! Setup structure of approximate Jacobian matrix used for preconditioning
 !------------------------------------------------------------------------------
-CALL fem_graph_create(self%fe_rep, fe_graphs, known_graphs, nkgraphs) !Setup graphs for base finite element fields
+!Setup graphs for base finite element fields. Rows fixed by the MUG boundary conditions (eg. velocity and
+!pressure outside of MHD regions) are collapsed, matching the MUG Jacobian that is copied into this matrix
+IF (self%mug%collapse_bc) THEN
+    CALL self%mug%get_bc_flags(bc_flags)
+    CALL fem_graph_create(self%fe_rep, fe_graphs, known_graphs, nkgraphs, row_flags=bc_flags)
+ELSE
+    CALL fem_graph_create(self%fe_rep, fe_graphs, known_graphs, nkgraphs)
+END IF
 
 !Allocate overall matrix of graphs
 IF (self%tkmr%gs_device%ncoils > 0) THEN
@@ -379,6 +388,7 @@ DO i = 1, self%fe_rep%nfields
         graphs(i,j)%g%ncg=fe_graphs(i,j)%g%ncg         ! <-- ADD THIS
         graphs(i,j)%g%kr=>fe_graphs(i,j)%g%kr
         graphs(i,j)%g%lc=>fe_graphs(i,j)%g%lc
+        graphs(i,j)%g%row_flag=>fe_graphs(i,j)%g%row_flag
     END DO
 END DO
 
@@ -423,10 +433,8 @@ END IF
 !Create jacobian matrix
 CALL create_matrix(self%nlfun%jac_op,graphs,self%aug_vec,self%aug_vec)
 
-DO i=1,nkgraphs
-    DEALLOCATE(known_graphs(i)%g)
-END DO
-DEALLOCATE(graphs, known_graphs)
+CALL fem_graph_destroy(known_graphs, nkgraphs)
+DEALLOCATE(graphs)
 CALL tmp_vec%delete
 DEALLOCATE(tmp_vec)
 DEALLOCATE(fe_graphs)
@@ -1229,6 +1237,7 @@ DO row_block = 1, M%ni
             jp=M%map(row_block,col_block)%ext(1,i)
             jn=M%map(row_block,col_block)%ext(2,i)
             colcount = jn-jp+1
+            IF (colcount == 0) CYCLE ! Collapsed row
             ALLOCATE(cols(colcount), vals(colcount))
             cols = M%lc(jp:jn)
             vals = M%M(jp:jn)

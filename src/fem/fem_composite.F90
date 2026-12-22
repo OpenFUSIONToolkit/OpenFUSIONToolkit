@@ -17,12 +17,12 @@ USE oft_stitching, ONLY: oft_seam, seam_list, destory_seam
 USE oft_io, ONLY: hdf5_rst, hdf5_write, hdf5_read, hdf5_rst_destroy, &
   hdf5_field_exist, hdf5_file, hdf5_open_file, hdf5_close_file
 !---
-USE oft_la_base, ONLY: oft_vector, oft_map, map_list, oft_graph_ptr, &
+USE oft_la_base, ONLY: oft_vector, oft_map, map_list, oft_graph, oft_graph_ptr, &
   oft_matrix, oft_matrix_ptr, oft_local_mat, oft_ml_vecspace
 USE oft_native_la, ONLY: oft_native_vector, native_vector_cast, &
   native_vector_slice_push, native_vector_slice_pop, oft_native_pattern, native_pattern_release
 USE oft_la_utils, ONLY: create_vector, combine_matrices, create_matrix, &
-  create_identity_graph
+  create_identity_graph, graph_collapse
 !---
 USE fem_base, ONLY: oft_fem_ptr, oft_ml_fem_ptr, fem_max_levels, &
   fem_common_linkage, fem_idx_ver, fem_idx_path
@@ -348,14 +348,20 @@ end subroutine fem_vec_load
 
 !------------------------------------------------------------------------------
 !> Generate graph structure for composite FE representation 
+!!
+!! If `row_flags` is given, rows of constrained DOFs (eg. Dirichlet BCs) are collapsed to
+!! their diagonal entry (see @ref oft_la_utils::graph_collapse "graph_collapse"). The
+!! graphs should be released with @ref fem_graph_destroy once the matrix is created.
 !------------------------------------------------------------------------------
-subroutine fem_graph_create(self, graphs, known_graphs, nknown_graphs, mask)
+subroutine fem_graph_create(self, graphs, known_graphs, nknown_graphs, mask, row_flags)
 CLASS(oft_fem_comp_type), INTENT(inout) :: self
-TYPE(oft_graph_ptr), ALLOCATABLE, INTENT(out) :: graphs(:,:)
-TYPE(oft_graph_ptr), ALLOCATABLE, INTENT(out) :: known_graphs(:)
-INTEGER(i4), INTENT(out) :: nknown_graphs
-INTEGER(i4), OPTIONAL, INTENT(in) :: mask(:,:)
+TYPE(oft_graph_ptr), ALLOCATABLE, INTENT(out) :: graphs(:,:) !< Graph for each block (points into `known_graphs`) [nfields,nfields]
+TYPE(oft_graph_ptr), ALLOCATABLE, INTENT(out) :: known_graphs(:) !< Unique graphs
+INTEGER(i4), INTENT(out) :: nknown_graphs !< Number of unique graphs
+INTEGER(i4), OPTIONAL, INTENT(in) :: mask(:,:) !< Block mask: 0 (none), 1 (full), 2 (identity) [nfields,nfields]
+TYPE(oft_1d_logical), OPTIONAL, INTENT(in) :: row_flags(:) !< Constrained rows for each field (`v` not associated if none) [nfields]
 INTEGER(i4) :: i,j,k
+TYPE(oft_graph), POINTER :: full_graph
 INTEGER(i4), ALLOCATABLE, DIMENSION(:,:) :: mat_mask,graph_ids
 CLASS(oft_vector), POINTER :: tmp_vec
 DEBUG_STACK_PUSH
@@ -366,7 +372,7 @@ mat_mask=1
 IF(PRESENT(mask))mat_mask=mask
 ALLOCATE(graphs(self%nfields,self%nfields))
 !---Populate known graphs
-ALLOCATE(known_graphs(self%nfields*self%nfields))
+ALLOCATE(known_graphs(2*self%nfields*self%nfields)) ! Full and collapsed graphs
 ALLOCATE(graph_ids(2,self%nfields*self%nfields))
 graph_ids=0
 nknown_graphs=0
@@ -426,47 +432,81 @@ DO i=1,self%nfields
     END IF
   END DO
 END DO
+!---Collapse constrained rows
+IF(PRESENT(row_flags))THEN
+  DO i=1,self%nfields
+    IF(.NOT.ASSOCIATED(row_flags(i)%v))CYCLE
+    IF(.NOT.ANY(row_flags(i)%v))CYCLE
+    DO j=1,self%nfields
+      IF(mat_mask(i,j)==0)CYCLE
+      full_graph=>graphs(i,j)%g
+      nknown_graphs=nknown_graphs+1
+      ALLOCATE(known_graphs(nknown_graphs)%g)
+      graphs(i,j)%g=>known_graphs(nknown_graphs)%g
+      CALL graph_collapse(full_graph,graphs(i,j)%g,i==j,row_flags(i)%v)
+    END DO
+  END DO
+END IF
 DEALLOCATE(mat_mask,graph_ids)
 DEBUG_STACK_POP
 end subroutine fem_graph_create
+!------------------------------------------------------------------------------
+!> Release graphs created by @ref fem_graph_create
+!!
+!! Only collapsed graphs own their connectivity here, as matrices keep references to the
+!! connectivity of other graphs.
+!------------------------------------------------------------------------------
+SUBROUTINE fem_graph_destroy(known_graphs,nknown_graphs)
+TYPE(oft_graph_ptr), ALLOCATABLE, INTENT(inout) :: known_graphs(:) !< Unique graphs
+INTEGER(i4), INTENT(in) :: nknown_graphs !< Number of unique graphs
+INTEGER(i4) :: i
+DO i=1,nknown_graphs
+  IF(ASSOCIATED(known_graphs(i)%g%row_flag))DEALLOCATE(known_graphs(i)%g%kr, &
+    known_graphs(i)%g%lc,known_graphs(i)%g%row_flag)
+  DEALLOCATE(known_graphs(i)%g)
+END DO
+DEALLOCATE(known_graphs)
+END SUBROUTINE fem_graph_destroy
 
 !------------------------------------------------------------------------------
 !> Generate composite FE matrix from user-provided (or default) graph structure
 !!
 !! Native matrices created with the default graph structure (no `mask` or
 !! `graphs_in`) share one non-zero pattern, which is cached on the representation.
+!!
+!! If `row_flags` is given, rows of constrained DOFs (eg. Dirichlet BCs) are collapsed to
+!! their diagonal entry and the pattern is not shared. The flags must not change while the
+!! matrix is in use: adding non-zero values to a removed entry is an error (zeros are ignored).
 !------------------------------------------------------------------------------
-subroutine fem_mat_create(self,new,mask, graphs_in)
+subroutine fem_mat_create(self,new,mask, graphs_in, row_flags)
 CLASS(oft_fem_comp_type), INTENT(inout) :: self
 CLASS(oft_matrix), POINTER, INTENT(out) :: new
 INTEGER(i4), OPTIONAL, INTENT(in) :: mask(:,:)
 TYPE(oft_graph_ptr), OPTIONAL, INTENT(in) :: graphs_in(:,:)
-INTEGER(i4) :: i,nknown_graphs
+TYPE(oft_1d_logical), OPTIONAL, INTENT(in) :: row_flags(:) !< Constrained rows for each field (`v` not associated if none) [nfields]
+INTEGER(i4) :: nknown_graphs
 CLASS(oft_vector), POINTER :: tmp_vec
 TYPE(oft_graph_ptr), ALLOCATABLE :: graphs(:,:), known_graphs(:)
 DEBUG_STACK_PUSH
 !---
 IF (PRESENT(graphs_in)) THEN
   IF(oft_debug_print(2))WRITE(*,'(2X,A)')'Using user-provided graphs for FE matrix'
+  IF(PRESENT(row_flags))CALL oft_abort('"row_flags" cannot be used with user-provided graphs', &
+    'fem_mat_create',__FILE__)
   graphs = graphs_in
 ELSE
   IF(oft_debug_print(2))WRITE(*,'(2X,A)')'Building composite FE matrix'
-  CALL fem_graph_create(self, graphs, known_graphs, nknown_graphs, mask)
+  CALL fem_graph_create(self, graphs, known_graphs, nknown_graphs, mask, row_flags)
 END IF
 !---
 CALL self%vec_create(tmp_vec)
-IF(PRESENT(mask).OR.PRESENT(graphs_in))THEN
+IF(PRESENT(mask).OR.PRESENT(graphs_in).OR.PRESENT(row_flags))THEN
   CALL create_matrix(new,graphs,tmp_vec,tmp_vec)
 ELSE
   CALL create_matrix(new,graphs,tmp_vec,tmp_vec,pattern=self%mat_pattern)
 END IF
 CALL tmp_vec%delete
-IF (.NOT. PRESENT(graphs_in)) THEN
-  DO i=1,nknown_graphs
-    DEALLOCATE(known_graphs(i)%g)
-  END DO
-  DEALLOCATE(known_graphs)
-END IF
+IF (.NOT. PRESENT(graphs_in)) CALL fem_graph_destroy(known_graphs, nknown_graphs)
 DEALLOCATE(graphs,tmp_vec)
 DEBUG_STACK_POP
 end subroutine fem_mat_create

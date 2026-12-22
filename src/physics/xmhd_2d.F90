@@ -124,6 +124,7 @@ TYPE, public :: oft_xmhd_2d_sim
   LOGICAL :: linear = .FALSE. !< Linear mode of the last run, set by the run drivers (`run_lin_simulation` sets T and
                               !< `run_simulation` sets F). Set it before calling `xmhd_2d_plot` without a run
   LOGICAL :: timestep_cn = .FALSE. ! Use Crank-Nicolson timestep
+  LOGICAL :: collapse_bc = .TRUE. !< Store only the diagonal entry for rows of fixed (BC) DOFs in the Jacobian?
   INTEGER(i4) :: nsteps = -1 !< # of timesteps
   INTEGER(i4) :: rst_base = 0 !< starting index of restart files
   INTEGER(i4) :: rst_freq = 10 !< frequency to generate restart files
@@ -171,6 +172,10 @@ TYPE, public :: oft_xmhd_2d_sim
   contains
   !> Setup
   PROCEDURE :: setup => setup
+  !> Create Jacobian matrix for the current boundary conditions
+  PROCEDURE :: setup_jacobian => setup_jacobian
+  !> Get references to the BC flags of all fields
+  PROCEDURE :: get_bc_flags => get_bc_flags
   !> Set default boundary conditions
   PROCEDURE :: setup_bc => setup_bc
   !> Run simulation
@@ -274,6 +279,7 @@ ELSE
 END IF
 self%jac_dt=self%dt
 IF(self%timestep_cn)self%jac_dt=self%dt/2.d0
+CALL self%setup_jacobian()
 CALL build_jacobian(self,u)
 pre_jac_dt=self%jac_dt
 IF(self%mfnk)THEN
@@ -496,6 +502,7 @@ ELSE
   build_jacobian=>build_approx_jacobian_comp
 END IF
 self%jac_dt=self%dt
+CALL self%setup_jacobian()
 CALL build_jacobian(self,self%u0)
 !---------------------------------------------------------------------------
 ! Setup linear solver
@@ -1191,6 +1198,7 @@ REAL(r8), POINTER, DIMENSION(:,:) :: vel_weights
 INTEGER(KIND=omp_lock_kind), ALLOCATABLE, DIMENSION(:) :: tlocks
 TYPE(oft_quad_type), POINTER :: quad
 quad=>oft_blagrange%quad
+IF(.NOT.ASSOCIATED(self%jacobian))CALL self%setup_jacobian()
 CALL self%jacobian%zero
 CALL get_field_weights(self,a,n_weights,vel_weights,T_weights,psi_weights,by_weights,psi_vac_weights)
 dt_fac=self%jac_dt
@@ -1863,8 +1871,6 @@ CALL self%fe_rep%vec_create(self%u0)
 !---Create vacuum poloidal flux offset for the psi field (initialized to zero)
 CALL oft_blagrange%vec_create(self%psi_vac)
 CALL self%psi_vac%set(0.d0)
-!---Create Jacobian matrix
-CALL self%fe_rep%mat_create(self%jacobian)
 
 !-- Set material properties not already set
 IF (.NOT. ALLOCATED(self%nu)) THEN
@@ -1904,6 +1910,46 @@ CALL self%setup_bc()
 ALLOCATE(self%nlfun)
 self%nlfun%parent_sim=>self
 end subroutine setup
+
+!---------------------------------------------------------------------------
+!> Create the Jacobian matrix for the current boundary conditions
+!!
+!! Rows of fixed DOFs hold only their diagonal entry (unless `collapse_bc=.FALSE.`), so
+!! this must be called again if any BC flag is changed. The run drivers always do this;
+!! otherwise the matrix is created the first time that the Jacobian is built.
+!---------------------------------------------------------------------------
+SUBROUTINE setup_jacobian(self)
+CLASS(oft_xmhd_2d_sim), INTENT(inout) :: self !< Simulation object
+TYPE(oft_1d_logical) :: bc_flags(7)
+IF(ASSOCIATED(self%jacobian))THEN
+  CALL self%jacobian%delete()
+  DEALLOCATE(self%jacobian)
+END IF
+IF(self%collapse_bc)THEN
+  CALL self%get_bc_flags(bc_flags)
+  CALL self%fe_rep%mat_create(self%jacobian,row_flags=bc_flags)
+ELSE
+  CALL self%fe_rep%mat_create(self%jacobian)
+END IF
+END SUBROUTINE setup_jacobian
+!---------------------------------------------------------------------------
+!> Get references to the BC flags of all fields, in field order
+!---------------------------------------------------------------------------
+SUBROUTINE get_bc_flags(self,bc_flags)
+CLASS(oft_xmhd_2d_sim), INTENT(in) :: self !< Simulation object
+TYPE(oft_1d_logical), INTENT(out) :: bc_flags(7) !< BC flags for each field
+INTEGER(i4) :: i
+bc_flags(1)%v=>self%n_bc
+bc_flags(2)%v=>self%velx_bc
+bc_flags(3)%v=>self%vely_bc
+bc_flags(4)%v=>self%velz_bc
+bc_flags(5)%v=>self%T_bc
+bc_flags(6)%v=>self%psi_bc
+bc_flags(7)%v=>self%by_bc
+DO i=1,7
+  bc_flags(i)%n=SIZE(bc_flags(i)%v)
+END DO
+END SUBROUTINE get_bc_flags
 
 !---------------------------------------------------------------------------
 !> Set any boundary conditions not already set with default values

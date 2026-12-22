@@ -8,7 +8,8 @@
 !> Regression test for the 2D xMHD module. The approximate Jacobian assembled by
 !! build_approx_jacobian_comp (or _incomp) is compared with a central finite-difference derivative of the
 !! nonlinear residual about a pseudo-random state, one field (column block) at a time.
-!! The relative error of every row block is printed and the largest is reported.
+!! The relative error of every row block is printed and the largest is reported. The Jacobian is then rebuilt
+!! without collapsing rows of fixed DOFs, which must give the same products.
 !!
 !! If `check_abort=T` a nonlinear run is started instead, so that the input checks made by
 !! run_simulation can be tested. If `check_plot=T` the plotting routine is called instead, which
@@ -164,6 +165,28 @@ DO ic=1,7
   END DO
 END DO
 WRITE(*,'(A,ES12.4)')'MAX_REL_DIFF = ',max_err
+!---------------------------------------------------------------------------
+! Compare with Jacobian that stores all entries in rows of fixed DOFs
+!---------------------------------------------------------------------------
+NULLIFY(vals)
+CALL w%get_local(vals)
+DO i=1,SIZE(vals)
+  vals(i)=pseudo_rand(i,20)-0.5d0
+END DO
+CALL w%restore_local(vals)
+DEALLOCATE(vals)
+CALL mhd_sim%jacobian%apply(w,jw)
+mhd_sim%collapse_bc=.FALSE.
+CALL mhd_sim%setup_jacobian()
+IF(incomp)THEN
+  CALL build_approx_jacobian_incomp(mhd_sim,u)
+ELSE
+  CALL build_approx_jacobian_comp(mhd_sim,u)
+END IF
+CALL mhd_sim%jacobian%apply(w,f0)
+fd_norm=f0%norm(3)
+CALL f0%add(1.d0,-1.d0,jw)
+WRITE(*,'(A,ES12.4)')'COLLAPSE_REL_DIFF = ',f0%norm(3)/fd_norm
 CALL oft_finalize
 CONTAINS
 !> Deterministic pseudo-random number in [0,1) for index i and stream k
