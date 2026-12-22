@@ -4245,7 +4245,7 @@ class TokaMaker_TORAX:
         M_i = sum(frac * ion_masses[species] for species, frac in main_ion.items())  # mean fuel-ion mass [kg]
 
         n_e = s['n_e_edge']
-        T_e = s['T_e_edge'] * 1e3   # keV -> eV
+        T_e = s['T_e_edge'] * 1e3   # convert keV to eV
         R0 = np.asarray(s['R0_mag'], float)
         a = np.asarray(s['a'], float)
         kappa = np.asarray(s['kappa'], float)
@@ -7961,7 +7961,7 @@ def plot_disruptivity_limits(tt, scale='linear', save_path=None, display=True, l
 def plot_disruptivity_limits_subset(tt, keys, title, scale='linear', save_path=None, display=True, limits=None):
     r'''! Compute and plot a chosen subset of disruptivity-proxy limits (by their
     limits['all_limits_units'] key) on one figure, showing actual plasma quantity
-    against its threshold curve with units rather than a normalized margin.
+    against its threshold curve.
 
     @param tt TokaMaker_TORAX instance.
     @param keys List of limits['all_limits_units'] keys to include.

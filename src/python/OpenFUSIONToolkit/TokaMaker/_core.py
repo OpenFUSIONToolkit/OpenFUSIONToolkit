@@ -2822,7 +2822,7 @@ class TokaMaker():
         # fixed for whole device geometry. 
         # By reciprocity, differentiating the mutual inductance formula wrt fixed vessel/coil 
         # position gives same coupling that perturbing the time-varying plasma current would, 
-        # so both derivative matrices are built once rather than every function call.
+        # so both derivative matrices only need to be built once.
         p0, p1, p2 = r[lc[:, 0], :2], r[lc[:, 1], :2], r[lc[:, 2], :2]
         R_grid = (p0[:, 0] + p1[:, 0] + p2[:, 0]) / 3.0
         Z_grid = (p0[:, 1] + p1[:, 1] + p2[:, 1]) / 3.0
@@ -2847,8 +2847,7 @@ class TokaMaker():
 
         @param return_gradient If True, also return the gradient of the stability margin.
         Only supported with use_filament=True.
-        @param use_filament Use the elliptic-integral filament coupling instead of the native
-        flux-drive calculation.
+        @param use_filament Use the elliptic-integral filament coupling 
         @param n_refine_vessel, proximity_frac Passive-conductor mesh refinement, forwarded to
         _compute_vertical_stability_geometry.
         @result -F'_z [N/m], negative marks the instability threshold.
@@ -4398,8 +4397,7 @@ class TokaMaker_equilibrium():
 
         @param return_gradient If True, also return the gradient of the stability margin.
         Only supported with use_filament=True.
-        @param use_filament Use the elliptic-integral filament coupling instead of the 
-        flux-drive calculation. Kept for comparison.
+        @param use_filament Use the elliptic-integral filament coupling
         @param n_refine_vessel, proximity_frac Passive-conductor mesh refinement, forwarded to
         _compute_vertical_stability_geometry.
         @result -F'_z [N/m], negative marks the instability threshold.
@@ -4413,9 +4411,7 @@ class TokaMaker_equilibrium():
         )
         lc = self._tMaker.lc
 
-        # Plasma current per mesh element: nodal J_phi averaged onto each triangle * area. 
-        # Elements outside the plasma cancel out of every sum below, so no explicit 
-        # plasma-region mask needed.
+        # Plasma current per mesh element: nodal J_phi averaged onto each triangle * area 
         J_node = self.calc_jtor_plasma()
         J_tri = J_node[lc].mean(axis=1)
         plasma_mask = J_tri != 0
