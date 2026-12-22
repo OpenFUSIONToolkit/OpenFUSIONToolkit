@@ -3800,7 +3800,8 @@ class TokaMaker_equilibrium():
         if error_string.value != b'':
             raise Exception(error_string.value)
         if npoints.value > 0:
-            pts = numpy.ctypeslib.as_array(points_loc,shape=(npoints.value, 2))
+            # Copy, as the next trace frees the Fortran array
+            pts = numpy.ctypeslib.as_array(points_loc,shape=(npoints.value, 2)).copy()
             if nresample is not None:
                 arclength = numpy.r_[0.0, numpy.cumsum(numpy.linalg.norm(numpy.diff(pts,axis=0),axis=1))]
                 arclength_resample = numpy.linspace(0.0, arclength[-1], nresample)

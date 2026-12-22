@@ -1708,6 +1708,8 @@ has_plasma=c_loc(tMaker_equil_obj%has_plasma)
 END SUBROUTINE tokamaker_get_refs
 !---------------------------------------------------------------------------------
 !> Trace a flux surface at specified \f$ \psi \f$ value and return points defining the surface
+!!
+!! @note `points` is only valid until the next call, which frees it, so callers must copy it
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_trace_surf(tMaker_equil_ptr,psi_surf,points,npoints,error_str) BIND(C,NAME="tokamaker_trace_surf")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
@@ -1715,13 +1717,15 @@ REAL(c_double), VALUE, INTENT(in) :: psi_surf !< Location in normalized flux coo
 TYPE(c_ptr), INTENT(out) ::  points !< Points defining surface
 INTEGER(c_int), INTENT(out) :: npoints !< Number of points in contour
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-REAL(8), POINTER, DIMENSION(:,:) :: pts_tmp
+REAL(r8), POINTER, SAVE, DIMENSION(:,:) :: pts_tmp => NULL() ! Kept so the next call can free it
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(ASSOCIATED(pts_tmp))DEALLOCATE(pts_tmp)
 CALL gs_trace_surf(tMaker_equil_obj,psi_surf,pts_tmp,npoints)
 IF(npoints>0)THEN
   points = c_loc(pts_tmp)
 ELSE
+  NULLIFY(pts_tmp) ! Not allocated if the trace failed
   points = C_NULL_PTR
 END IF
 END SUBROUTINE tokamaker_trace_surf
