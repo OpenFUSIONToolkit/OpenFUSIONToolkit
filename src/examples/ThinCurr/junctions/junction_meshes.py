@@ -1,3 +1,8 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
 '''Generate the gmsh meshes used in the ThinCurr junctions example (requires the gmsh Python module)
 
   thincurr_ex-tplate.msh  T-shaped plate: plate halves A (x < 0, region 1) and B (x > 0, region 2) and a
