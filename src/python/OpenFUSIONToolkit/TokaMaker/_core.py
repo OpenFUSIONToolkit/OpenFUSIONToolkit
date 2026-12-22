@@ -227,8 +227,8 @@ class tokamaker_settings:
         ## Use mirror mode, which requires limiter points (see \ref doc_tokamaker_model_options_mirror)
         self.mirror_mode = False
         ## Enforce regularity of \f$\psi\f$ at the geometric axis \f$R=0\f$ (\f$\psi \sim R^2\f$) with exact constraints in
-        ## cells touching the axis; needed for fields exactly at \f$R=0\f$ and for current densities in regions touching the
-        ## axis, use with order >= 3 (setup-only; see \ref doc_tokamaker_model_options_axis)
+        ## cells touching the axis; needed for fields at or very close to \f$R=0\f$, use with order >= 3
+        ## (setup-only; see \ref doc_tokamaker_model_options_axis)
         self.axis_regularity = False
         ## Maximum NL iteration count for G-S solver
         self.maxits = 40
@@ -1558,8 +1558,14 @@ class TokaMaker():
 
         @deprecated Use `calc_delstar_curr` instead.
 
+        Computed by projecting \f$ \mu_0 R J_{\phi} = -\Delta^{*} \psi \f$ onto the FE space with a
+        \f$ 1/R \f$ weight. \f$ J_{\phi} \f$ is returned as zero on the geometric axis (\f$ R=0 \f$), as for
+        any regular plasma or passive conductor current; a driven coil region with uniform current density
+        that reaches \f$ R=0 \f$ therefore shows zero at its nodes on the axis. The `axis_regularity` setting is not
+        needed for this (see \ref doc_tokamaker_model_options_axis).
+
         @param psi \f$ \psi \f$ corresponding to desired current density
-        @result \f$ J_{\phi} = \textrm{M}^{-1} \Delta^{*} \psi \f$ [A/m^2]
+        @result \f$ J_{\phi} = -\Delta^{*} \psi / (\mu_0 R) \f$ [A/m^2]
         '''
         warn(
             "`get_delstar_curr()` is deprecated, use `calc_delstar_curr()` instead. This function will be removed in a future version.",
@@ -1571,8 +1577,14 @@ class TokaMaker():
     def calc_delstar_curr(self,psi):
         r'''! Get toroidal current density from \f$ \psi \f$ through \f$ \Delta^{*} \f$ operator
 
+        Computed by projecting \f$ \mu_0 R J_{\phi} = -\Delta^{*} \psi \f$ onto the FE space with a
+        \f$ 1/R \f$ weight. \f$ J_{\phi} \f$ is returned as zero on the geometric axis (\f$ R=0 \f$), as for
+        any regular plasma or passive conductor current; a driven coil region with uniform current density
+        that reaches \f$ R=0 \f$ therefore shows zero at its nodes on the axis. The `axis_regularity` setting is not
+        needed for this (see \ref doc_tokamaker_model_options_axis).
+
         @param psi \f$ \psi \f$ corresponding to desired current density
-        @result \f$ J_{\phi} = \textrm{M}^{-1} \Delta^{*} \psi \f$ [A/m^2]
+        @result \f$ J_{\phi} = -\Delta^{*} \psi / (\mu_0 R) \f$ [A/m^2]
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
@@ -1729,6 +1741,9 @@ class TokaMaker():
         or ('eval', 'grad') if `Values` is specified
         @param values Optional field values to use for interpolation instead of TokaMaker options
         @result Field interpolation object
+
+        @note If the mesh reaches the geometric axis, "B" is only reliable at or very close to \f$ R=0 \f$ with the
+        `axis_regularity` setting (see \ref doc_tokamaker_model_options_axis)
         '''
         if values is not None:
             if values.shape[0] != self.np:
@@ -2440,6 +2455,8 @@ class TokaMaker():
         @param psi Psi corresponding to field with conductor currents (eg. from time-dependent simulation)
         @param cell_centered Get currents at cell centers
         @param include_Vcoils Include voltage coils in the calculation?
+
+        @note Currents are zero on the geometric axis (\f$ R=0 \f$), see \ref calc_delstar_curr
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
@@ -3939,6 +3956,9 @@ class TokaMaker_equilibrium():
 
         @param field_type Field to interpolate, must be one of ("B", "psi", "F", "P", "dPSI", "dBr", "dBt", or "dBz")
         @result Field interpolation object
+
+        @note If the mesh reaches the geometric axis, "B" is only reliable at or very close to \f$ R=0 \f$ with the
+        `axis_regularity` setting (see \ref doc_tokamaker_model_options_axis)
         '''
         #
         mode_map = {'B': 1, 'PSI': 2, 'F': 3, 'P': 4, 'DPSI': 5, 'DBR': 6, 'DBT': 7, 'DBZ': 8}
@@ -4179,8 +4199,14 @@ class TokaMaker_equilibrium():
     def calc_delstar_curr(self,psi):
         r'''! Get toroidal current density from \f$ \psi \f$ through \f$ \Delta^{*} \f$ operator
 
+        Computed by projecting \f$ \mu_0 R J_{\phi} = -\Delta^{*} \psi \f$ onto the FE space with a
+        \f$ 1/R \f$ weight. \f$ J_{\phi} \f$ is returned as zero on the geometric axis (\f$ R=0 \f$), as for
+        any regular plasma or passive conductor current; a driven coil region with uniform current density
+        that reaches \f$ R=0 \f$ therefore shows zero at its nodes on the axis. The `axis_regularity` setting is not
+        needed for this (see \ref doc_tokamaker_model_options_axis).
+
         @param psi \f$ \psi \f$ corresponding to desired current density
-        @result \f$ J_{\phi} = \textrm{M}^{-1} \Delta^{*} \psi \f$ [A/m^2]
+        @result \f$ J_{\phi} = -\Delta^{*} \psi / (\mu_0 R) \f$ [A/m^2]
         '''
         curr = numpy.copy(psi)
         error_string = self._oft_env.get_c_errorbuff()
@@ -4258,6 +4284,8 @@ class TokaMaker_equilibrium():
         @param psi Psi corresponding to field with conductor currents (eg. from time-dependent simulation)
         @param cell_centered Get currents at cell centers
         @param include_Vcoils Include voltage coils in the calculation?
+
+        @note Currents are zero on the geometric axis (\f$ R=0 \f$), see \ref calc_delstar_curr
         '''
         curr = self.calc_delstar_curr(psi)
         if cell_centered:

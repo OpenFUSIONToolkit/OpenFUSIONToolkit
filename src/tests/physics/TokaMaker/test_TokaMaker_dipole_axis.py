@@ -7,34 +7,49 @@
 import pytest
 import numpy as np
 from scipy.interpolate import CubicSpline
-from tokamaker_testing import mp_run
+from tokamaker_testing import mp_run, first_axis_layer, AXIS_R_TOL
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
-from OpenFUSIONToolkit.TokaMaker import TokaMaker
+from OpenFUSIONToolkit.TokaMaker import TokaMaker, MUGToksim
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
 
 
-def run_axis_conductor_case(fe_order,mp_q):
-    '''Eddy-current (psi_dt) response of a plate that spans R=0, as for the vessel of a dipole device
+ETA_PLATE = 1.E-5
+# Bounds on the (first layer, interior) plate current density errors by (order, axis_regularity), about twice the
+# recorded values: first layer 1.0E-4/6.0E-3 (order 2, off/on), 7.4E-5/6.7E-5 (order 3), 5.2E-5/4.6E-5 (order 4)
+PLATE_CURR_TOL = {(2,False): (2.1E-4,1.0E-1), (2,True): (1.2E-2,1.0E-1), (3,False): (1.5E-4,6.0E-2),
+                  (3,True): (1.4E-4,6.0E-2), (4,False): (1.1E-4,4.5E-2), (4,True): (1.0E-4,4.5E-2)}
 
-    Returns the error in the regularity of psi on the plate-axis edges, in the axial field Bz(R=0) and the
-    ratio of the eddy-current density on the axis to its maximum elsewhere in the plate.
-    '''
-    # Coarse mesh: plasma, a coil above the plate and a resistive plate (conductor) that touches R=0
+
+def build_plate_mesh(plate_dx,coil=False):
+    '''Coarse mesh with a plasma region and a resistive plate (conductor) that touches R=0, as for the vessel of a
+    dipole device, optionally with a coil below the plasma'''
     gs_mesh = gs_Domain(rextent=1.2,zextents=[-0.8,0.8])
     gs_mesh.define_region('air',0.15,'boundary')
     gs_mesh.define_region('plasma',0.1,'plasma')
-    gs_mesh.define_region('plate',0.02,'conductor',eta=1.E-5)  # resolution gives >= 2 edges on the axis
-    gs_mesh.define_region('coil',0.05,'coil',nTurns=10)
+    gs_mesh.define_region('plate',plate_dx,'conductor',eta=ETA_PLATE)
+    if coil:
+        gs_mesh.define_region('coil',0.05,'coil',nTurns=10)
     gs_mesh.add_rectangle(0.5,0.0,0.6,0.4,'plasma')
     gs_mesh.add_rectangle(0.5,0.45,1.0,0.05,'plate')   # R in [0,1.0], Z in [0.425,0.475]; touches R=0
-    gs_mesh.add_rectangle(0.9,-0.4,0.1,0.1,'coil')
+    if coil:
+        gs_mesh.add_rectangle(0.9,-0.4,0.1,0.1,'coil')
+    return gs_mesh
+
+
+def run_axis_conductor_case(fe_order,axis_regularity,mp_q):
+    '''Eddy-current (psi_dt) response of a plate that spans R=0 (`build_plate_mesh`)
+
+    Returns the error in the regularity of psi on the plate-axis edges, in the axial field Bz(R=0) and the
+    errors of the eddy-current density against Ohm's law in the plate.
+    '''
+    gs_mesh = build_plate_mesh(0.01,coil=True)   # resolution gives several edges on the axis
     mesh_pts, mesh_lc, mesh_reg = gs_mesh.build_mesh()
     coil_dict = gs_mesh.get_coils()
     cond_dict = gs_mesh.get_conductors()
     myOFT = OFT_env(nthreads=-1)
     mygs = TokaMaker(myOFT)
-    mygs.settings.axis_regularity = True
+    mygs.settings.axis_regularity = axis_regularity
     mygs.setup_model(mesh_pts,mesh_lc,reg=mesh_reg,cond_dict=cond_dict,coil_dict=coil_dict,order=fe_order)
     # Vacuum flux change at the plate from the coil
     mygs.set_coil_currents({'COIL': 1.E3})
@@ -64,9 +79,9 @@ def run_axis_conductor_case(fe_order,mp_q):
     for c in np.where(plate_cells)[0]:
         for a, b in ((0,1),(1,2),(2,0)):
             ia, ib = mygs.lc[c,a], mygs.lc[c,b]
-            if (mygs.r[ia,0] < 1.E-9) == (mygs.r[ib,0] < 1.E-9):
+            if (mygs.r[ia,0] < AXIS_R_TOL) == (mygs.r[ib,0] < AXIS_R_TOL):
                 continue
-            if mygs.r[ia,0] >= 1.E-9:
+            if mygs.r[ia,0] >= AXIS_R_TOL:
                 ia, ib = ib, ia
             if (ia,ib) in seen:
                 continue
@@ -75,7 +90,7 @@ def run_axis_conductor_case(fe_order,mp_q):
             nedge += 1
             edge_errs.append(abs(psi_eval.eval(mid)[0]-psi[ib]/4.0)/max(abs(psi[ib]),1.E-30))
     # Axial field on the axis versus the first off-axis point (must be finite and continuous)
-    axis_pts = plate_nodes[mygs.r[plate_nodes,0] < 1.E-9]
+    axis_pts = plate_nodes[mygs.r[plate_nodes,0] < AXIS_R_TOL]
     bz_errs = []
     for i in axis_pts:
         b0 = B_eval.eval(mygs.r[i,:2])
@@ -87,27 +102,46 @@ def run_axis_conductor_case(fe_order,mp_q):
     assert np.isfinite(psi).all() and np.isfinite(dpsi).all()
     edge_err = np.max(edge_errs)
     bz_err = np.max(bz_errs)
-    # Eddy current density: the value on the axis must not spike relative to the rest of the plate
+    # Eddy current density against Ohm's law, J = -(dpsi/dt)/(eta R) (zero on the axis), with dpsi/dt from the
+    # reference flux dpsi*gamma and time step 1/gamma set above
     _, jtor = mygs.get_conductor_currents(psi)
-    off_axis = plate_nodes[mygs.r[plate_nodes,0] > 1.E-9]
-    j_ratio = np.abs(jtor[axis_pts]).max()/np.abs(jtor[off_axis]).max()
-    mp_q.put([edge_err,bz_err,j_ratio,nedge,axis_pts.shape[0]])
+    r, z = mygs.r[:,0], mygs.r[:,1]
+    on_axis = r < AXIS_R_TOL
+    j_ohm = np.zeros(r.shape)
+    j_ohm[~on_axis] = -(psi[~on_axis]-dpsi[~on_axis]*gamma)*gamma/(ETA_PLATE*r[~on_axis])
+    j_err = np.abs(jtor-j_ohm)/np.max(np.abs(j_ohm[plate_nodes]))
+    # Stay away from the plate faces, where the nodal current density averages with the surrounding air
+    window = np.zeros(r.shape,dtype=bool)
+    window[plate_nodes] = True
+    window &= (z > 0.435) & (z < 0.465) & (r < 0.8)
+    layer = first_axis_layer(mygs) & window
+    j_errs = [np.max(j_err[layer]),np.max(j_err[window & ~on_axis]),np.max(j_err[window & on_axis])]
+    mp_q.put([edge_err,bz_err,j_errs,int(np.count_nonzero(layer)),nedge,axis_pts.shape[0]])
     oftpy_dump_cov()
 
 
+@pytest.mark.parametrize("axis_regularity", (False,True))
 @pytest.mark.parametrize("order", (2,3,4))
-def test_axis_conductor_eddy(order):
-    '''A conductor touching R=0 with a psi_dt source (eddy-current response, as in the dipole vessel): psi must be
-    regular (psi ~ R^2) in the plate cells touching the axis, and Bz must be finite and continuous at R=0.'''
-    results = mp_run(run_axis_conductor_case,(order,))
+def test_axis_conductor_eddy(order,axis_regularity):
+    '''A conductor touching R=0 with a psi_dt source (eddy-current response, as in the dipole vessel): the current
+    density must follow Ohm's law in the plate, including the first node layer off the axis, with and without
+    `axis_regularity`. With the setting psi must also be regular (psi ~ R^2) in the plate cells touching the axis,
+    and Bz must be finite and continuous at R=0.'''
+    results = mp_run(run_axis_conductor_case,(order,axis_regularity))
     assert results is not None
-    edge_err, bz_err, j_ratio, nedge, naxis = results
-    assert nedge > 3 and naxis > 3
-    # Bz on the axis must be finite and continuous with its value 1 cm away (it is ~1e8 relative error without
-    # the axis handling in the eddy-current/conductor operators, as the field limit is taken from a non-regular psi)
+    edge_err, bz_err, j_errs, nlayer, nedge, naxis = results
+    print("order {0}, axis_regularity={1}: J error first layer {2:.4E}, interior {3:.4E}, on axis {4:.4E} ({5} nodes)".format(
+        order,axis_regularity,*j_errs,nlayer))
+    assert nedge > 3 and naxis > 3 and nlayer > 3
+    # Current density errors relative to max |J| in the plate
+    assert j_errs[0] <= PLATE_CURR_TOL[(order,axis_regularity)][0]
+    assert j_errs[1] <= PLATE_CURR_TOL[(order,axis_regularity)][1]
+    assert j_errs[2] == 0.0
+    if not axis_regularity:
+        return
+    # Bz on the axis must be finite and continuous with its value 1 cm away, which requires the eddy-current and
+    # conductor operators to keep psi regular (the on-axis limit of a non-regular psi is wrong by orders of magnitude)
     assert bz_err < 5.E-2
-    # J = M^-1 Delta* psi must not have a spike at R=0 (the dropped axis boundary term made it 3-6x the rest of the plate)
-    assert j_ratio < 1.0
     if order == 2:
         # Quadratic elements: psi ~ R^2 along every edge leaving the axis means psi(mid) = psi(end)/4 exactly
         assert edge_err < 1.E-10
@@ -185,7 +219,7 @@ def axis_slope_ratio(mygs,values,delta=1.E-6):
     '''Normalized slope in R of `values` ([np], an FE field) at R=0 along the axis: max over axis nodes of
     |f(delta,Z)-f(0,Z)|/delta, relative to max|f| per meter. psi ~ R^2 gives a ratio of ~delta*f_RR/(2 f_max)'''
     f_eval = mygs.get_field_eval('eval',values=values)
-    axis_z = np.unique(mygs.r[mygs.r[:,0] < 1.E-9,1])
+    axis_z = np.unique(mygs.r[mygs.r[:,0] < AXIS_R_TOL,1])
     slopes = np.array([(f_eval.eval([delta,z])[0]-f_eval.eval([0.0,z])[0])/delta for z in axis_z])
     assert axis_z.shape[0] > 20
     assert np.isfinite(slopes).all()
@@ -230,8 +264,8 @@ def test_axis_dipole_td(order):
         assert results[reg] is not None
     for reg in (True,False):
         psi_slope, dpsi_rel, eig_slope, nretry, gammas = results[reg]
-        print("order {0}, axis_regularity={1}: psi slope {2:.4E}, eigenvector slope {3:.4E}, relative psi change {4:.4E}, growth rates {5}".format(
-            order,reg,psi_slope,eig_slope,dpsi_rel,gammas))
+        print(("order {0}, axis_regularity={1}: psi slope {2:.4E}, eigenvector slope {3:.4E}, "
+               "relative psi change {4:.4E}, growth rates {5}").format(order,reg,psi_slope,eig_slope,dpsi_rel,gammas))
         # Every step must succeed without retries (negative counts flag failed steps) and evolve the solution
         assert len(nretry) == 3
         assert all(n == 0 for n in nretry)
@@ -245,3 +279,31 @@ def test_axis_dipole_td(order):
     assert off[2] > 5.E-4
     assert off[0] > 20.0*on[0]
     assert off[2] > 100.0*on[2]
+
+
+def run_mugtok_axis_case(mp_q):
+    'Coupled MUG/TokaMaker setup with a MHD region touching R=0 and `axis_regularity` enabled'
+    gs_mesh = build_plate_mesh(0.05)
+    mesh_pts, mesh_lc, mesh_reg = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.settings.axis_regularity = True
+    mygs.setup_model(mesh_pts,mesh_lc,reg=mesh_reg,cond_dict=gs_mesh.get_conductors(),order=2)
+    sim = MUGToksim(mygs)
+    try:
+        sim.setup(1.E-3,1.E-8,1.E-6,{'PLATE': {'density': 9.4E3, 'viscosity': 1.5E-3}})
+        message = ''
+    except Exception as e:
+        message = str(e)
+    del sim
+    mp_q.put(message)
+    oftpy_dump_cov()
+
+
+def test_axis_mugtok_error():
+    '''A MHD region touching R=0 is not supported with `axis_regularity`: the setup must raise a Python exception
+    rather than abort the process.
+    '''
+    message = mp_run(run_mugtok_axis_case,())
+    assert message is not None
+    assert 'MHD regions touching the geometric axis' in message

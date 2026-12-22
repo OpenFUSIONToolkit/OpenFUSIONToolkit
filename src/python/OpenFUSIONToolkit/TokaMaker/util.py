@@ -480,6 +480,9 @@ def eval_poloidal_field(tMaker_obj,psi,pts):
     \f$ B_Z = (\partial \psi / \partial R) / R \f$. Any flux can be evaluated, eg. that of a single coil, a wall mode or
     the plasma alone, not only that of the present equilibrium.
 
+    Points on the geometric axis (\f$ R=0 \f$) are not supported, as the \f$ 1/R \f$ limit of an arbitrary flux vector
+    cannot be evaluated; for the present equilibrium use `get_field_eval('B')` with `axis_regularity` enabled.
+
     @param tMaker_obj TokaMaker object
     @param psi Poloidal flux [np] or [nvec,np] (Wb/rad)
     @param pts Evaluation points [npts,2] (R, Z; m)
@@ -490,6 +493,9 @@ def eval_poloidal_field(tMaker_obj,psi,pts):
     psi = numpy.asarray(psi,dtype=numpy.float64)
     psi_vecs = numpy.atleast_2d(psi)
     pts = numpy.atleast_2d(numpy.asarray(pts,dtype=numpy.float64))
+    if numpy.any(pts[:,0] < 1.E-8):
+        raise ValueError('eval_poloidal_field does not support points on the geometric axis (R=0); '
+                         "for the present equilibrium use get_field_eval('B') with axis_regularity enabled")
     psi_out = numpy.zeros((psi_vecs.shape[0],pts.shape[0]))
     br_out = numpy.zeros((psi_vecs.shape[0],pts.shape[0]))
     bz_out = numpy.zeros((psi_vecs.shape[0],pts.shape[0]))

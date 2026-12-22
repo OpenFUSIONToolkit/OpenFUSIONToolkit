@@ -18,8 +18,8 @@ use oft_mesh_type, only: oft_bmesh, bmesh_findcell
 USE oft_la_base, ONLY: oft_vector
 USE fem_utils, ONLY: bfem_interp
 use oft_lag_basis, only: oft_blag_d2eval, oft_blag_geval
-USE oft_blag_operators, only: oft_lag_brinterp, oft_lag_bginterp
-use oft_gs, only: gs_equil, flux_func, gs_psi2r, oft_indent, &
+USE oft_blag_operators, only: oft_lag_brinterp, oft_lag_bginterp, oft_lag_bg2interp
+use oft_gs, only: gs_bpol, gs_equil, flux_func, gs_psi2r, oft_indent, &
   oft_increase_indent, oft_decrease_indent, gsinv_interp, gs_prof_interp, &
   gs_get_qprof, gs_ani_press, gs_epsilon, qprof_backend, gs_fpol, gs_trace_tol, gs_plasma_cell_quad, &
   gs_plasma_rule_setup
@@ -111,6 +111,7 @@ type, extends(gs_ani_press) :: dipole_ani_press
   REAL(r8) :: a_exp = 0.d0 !< Anisotropy exponent for mirror pressure profiles
   TYPE(oft_lag_brinterp), POINTER :: psi_eval => NULL() !< Needs docs
   TYPE(oft_lag_bginterp), POINTER :: psi_geval => NULL() !< Needs docs
+  TYPE(oft_lag_bg2interp), POINTER :: psi_g2eval => NULL() !< Hessian of psi (regular field limit at R=0)
   CLASS(flux_func), POINTER :: B0_prof => NULL() !< Dipole minimum B profile
 contains
   !> Needs docs
@@ -152,6 +153,7 @@ type, extends(gs_ani_press) :: mirror_ani_slosh
   REAL(r8) :: zthroat = 0.d0 !< Mirror peak field location
   TYPE(oft_lag_brinterp), POINTER :: psi_eval => NULL() !< Needs docs
   TYPE(oft_lag_bginterp), POINTER :: psi_geval => NULL() !< Needs docs
+  TYPE(oft_lag_bg2interp), POINTER :: psi_g2eval => NULL() !< Hessian of psi (regular field limit at R=0)
   CLASS(flux_func), POINTER :: B0_prof => NULL() !< Mirror minimum B profile
 contains
   !> Needs docs
@@ -1109,10 +1111,11 @@ class(dipole_ani_press), intent(inout) :: self
 class(gs_equil), target, intent(inout) :: gs
 self%gs=>gs
 self%mesh=>gs%device%mesh
-ALLOCATE(self%psi_eval,self%psi_geval)
+ALLOCATE(self%psi_eval,self%psi_geval,self%psi_g2eval)
 self%psi_eval%u=>self%gs%psi
 CALL self%psi_eval%setup(self%gs%device%fe_rep)
 CALL self%psi_geval%shared_setup(self%psi_eval)
+CALL self%psi_g2eval%shared_setup(self%psi_eval)
 ALLOCATE(dipole_b0_flux_func::self%B0_prof)
 CALL create_dipole_b0_prof(self%B0_prof,64)
 end subroutine dipole_ani_setup
@@ -1125,7 +1128,8 @@ INTEGER(i4) :: i
 IF(ASSOCIATED(self%psi_eval))THEN
   CALL self%psi_eval%delete()
   CALL self%psi_geval%delete()
-  DEALLOCATE(self%psi_eval,self%psi_geval)
+  CALL self%psi_g2eval%delete()
+  DEALLOCATE(self%psi_eval,self%psi_geval,self%psi_g2eval)
 END IF
 IF(ASSOCIATED(self%B0_prof))THEN
   SELECT TYPE(this=>self%B0_prof)
@@ -1156,11 +1160,12 @@ integer(4), intent(in) :: cell !< Cell for interpolation
 real(8), intent(in) :: f(:) !< Position in cell in logical coord [3]
 real(8), intent(in) :: gop(3,3) !< Logical gradient vectors at f [3,3]
 real(8), intent(out) :: val(:) !< Reconstructed [p_par, p_perp] factors [2]
-real(8) :: pt(3),psitmp(1),gpsitmp(3),Bp,H
+real(8) :: pt(3),psitmp(1),gpsitmp(3),bpol(2),Bp,H
 pt=self%gs%device%fe_rep%mesh%log2phys(cell,f)
 CALL self%psi_eval%interp(cell,f,gop,psitmp)
 CALL self%psi_geval%interp(cell,f,gop,gpsitmp)
-Bp = SQRT((gpsitmp(1)/(pt(1)+gs_epsilon))**2 + (gpsitmp(2)/(pt(1)+gs_epsilon))**2)
+CALL gs_bpol(self%gs%device,self%psi_g2eval,cell,f,pt(1),gpsitmp,bpol)
+Bp = SQRT(SUM(bpol**2))
 H = (self%B0_prof%f(psitmp(1))/Bp)**(2.d0*self%a_exp)
 val=[H/(1.d0+2.d0*self%a_exp), H]
 end subroutine dipole_ani_apply
@@ -1348,10 +1353,11 @@ class(mirror_ani_slosh), intent(inout) :: self
 class(gs_equil), target, intent(inout) :: gs
 self%gs=>gs
 self%mesh=>gs%device%mesh
-ALLOCATE(self%psi_eval,self%psi_geval)
+ALLOCATE(self%psi_eval,self%psi_geval,self%psi_g2eval)
 self%psi_eval%u=>self%gs%psi
 CALL self%psi_eval%setup(self%gs%device%fe_rep)
 CALL self%psi_geval%shared_setup(self%psi_eval)
+CALL self%psi_g2eval%shared_setup(self%psi_eval)
 ALLOCATE(mirror_b0_flux_func::self%B0_prof)
 CALL create_mirror_b0_prof(self%B0_prof,64)
 end subroutine mirror_slosh_setup
@@ -1364,7 +1370,8 @@ INTEGER(i4) :: i
 IF(ASSOCIATED(self%psi_eval))THEN
   CALL self%psi_eval%delete()
   CALL self%psi_geval%delete()
-  DEALLOCATE(self%psi_eval,self%psi_geval)
+  CALL self%psi_g2eval%delete()
+  DEALLOCATE(self%psi_eval,self%psi_geval,self%psi_g2eval)
 END IF
 IF(ASSOCIATED(self%B0_prof))THEN
   SELECT TYPE(this=>self%B0_prof)
@@ -1395,13 +1402,14 @@ integer(4), intent(in) :: cell !< Cell for interpolation
 real(8), intent(in) :: f(:) !< Position in cell in logical coord [3]
 real(8), intent(in) :: gop(3,3) !< Logical gradient vectors at f [3,3]
 real(8), intent(out) :: val(:) !< Reconstructed [p_par, p_perp] factors [2]
-real(8) :: pt(3),psitmp(1),gpsitmp(3),b_bar,b_turn
+real(8) :: pt(3),psitmp(1),gpsitmp(3),bpol(2),b_bar,b_turn
 !---
 pt=self%gs%device%fe_rep%mesh%log2phys(cell,f)
 CALL self%psi_eval%interp(cell,f,gop,psitmp)
 CALL self%psi_geval%interp(cell,f,gop,gpsitmp)
 b_turn = self%B0_prof%f(psitmp(1))*self%bturn
-b_bar = SQRT((gpsitmp(1)/(pt(1)+gs_epsilon))**2 + (gpsitmp(2)/(pt(1)+gs_epsilon))**2)/b_turn
+CALL gs_bpol(self%gs%device,self%psi_g2eval,cell,f,pt(1),gpsitmp,bpol)
+b_bar = SQRT(SUM(bpol**2))/b_turn
 IF((b_bar<=1.d0).AND.(ABS(pt(2))<self%zthroat))THEN
   val=[b_bar/self%n_exp*(1.d0-b_bar)**self%n_exp, b_bar*b_bar*(1.d0-b_bar)**(self%n_exp-1.d0)]
 ELSE

@@ -43,7 +43,7 @@ USE oft_blag_operators, ONLY: oft_blag_project, oft_lag_brinterp, oft_lag_bginte
   oft_blag_vproject
 !---
 USE fem_utils, ONLY: fem_interp
-USE mhd_utils, ONLY: mu0
+USE mhd_utils, ONLY: mu0, gs_axis_tol
 USE axi_green, ONLY: axi_coil_set, green
 USE tracing_2d, ONLY: active_tracer, tracinginv_fs, tracing_fs, tracing_region_bisect, set_tracer, &
   cylinv_interp
@@ -221,8 +221,6 @@ TYPE :: gs_factory
   LOGICAL, POINTER, DIMENSION(:) :: axis_flag => NULL() !< FE boundary flag for on-axis nodes
   INTEGER(i4), POINTER, DIMENSION(:) :: axis_cell => NULL() !< Cell axis contact (0: none, 1: single vertex on axis, 2: edge on axis)
   LOGICAL :: plasma_on_axis = .FALSE. !< Plasma region (`reg==1`) touches the geometric axis \f$ R=0 \f$
-  LOGICAL :: axis_p2_warned = .FALSE. !< Warning for order 2 elements with plasma on the geometric axis has been issued
-  LOGICAL :: axis_off_warned = .FALSE. !< Warning for disabled axis regularity with plasma on the geometric axis has been issued
   INTEGER(i4) :: axis_ncons = 0 !< Number of axis regularity constraints (\f$ \nabla \psi = 0 \f$ at \f$ R=0 \f$)
   INTEGER(i4), POINTER, DIMENSION(:) :: axis_cons_dof => NULL() !< Slave DoF owned by each axis constraint [axis_ncons]
   INTEGER(i4), POINTER, DIMENSION(:) :: axis_cons_kr => NULL() !< Constraint matrix row pointer (CSR) [axis_ncons+1]
@@ -284,6 +282,8 @@ TYPE :: gs_factory
   CLASS(oft_matrix), POINTER :: dels_dt => NULL() !< LHS matrix with time dependence
   CLASS(oft_matrix), POINTER :: dels_full => NULL() !< \f$ \frac{1}{R} \Delta^* \f$ matrix with no BC
   CLASS(oft_matrix), POINTER :: mrop => NULL() !< 1/R-scaled Lagrange FE mass matrix
+  CLASS(oft_matrix), POINTER :: mrop_curr => NULL() !< 1/R-scaled mass matrix for \f$ \mu_0 R J_{\phi} \f$ (see @ref gs_psi2curr)
+  TYPE(oft_lusolver), POINTER :: mrop_curr_solver => NULL() !< Inverse of `mrop_curr`
   CLASS(oft_matrix), POINTER :: mop => NULL() !< Lagrange FE mass matrix
   CLASS(oft_matrix), POINTER :: mop_axis => NULL() !< Lagrange FE mass matrix with Dirichlet BCs on axis
   CLASS(oft_bmesh), POINTER :: mesh => NULL() !< Mesh
@@ -297,20 +297,20 @@ CONTAINS
   PROCEDURE :: setup => gs_setup
   !> Build operators and allocate storage
   PROCEDURE :: init => gs_init
-  !> Compute axis ( \f$ R=0 \f$ ) geometry flags for the mesh
-  PROCEDURE :: setup_axis => gs_setup_axis
-  !> Build axis regularity constraints for \f$ \psi \f$
-  PROCEDURE :: setup_axis_cons => gs_setup_axis_cons
   !> Replace slave rows of a matrix with the axis constraint equations
   PROCEDURE :: axis_constrain_mat => gs_axis_constrain_mat
   !> Zero slave entries of a \f$ \psi \f$-space vector
   PROCEDURE :: axis_zero_slaves => gs_axis_zero_slaves
-  !> Add the axis boundary term of \f$ \Delta^* \psi \f$ to a Galerkin vector from the "none" BC operator
-  PROCEDURE :: axis_bterm => gs_axis_bterm
+  !> Set axis slave entries of a \f$ \psi \f$ vector from their masters
+  PROCEDURE :: axis_set_slaves => gs_axis_set_slaves
+  !> Current density from \f$ \psi \f$
+  PROCEDURE :: psi2curr => gs_psi2curr
   !> Fold slave entries of a Galerkin vector (vector object) into their masters
   PROCEDURE :: axis_fold_vec => gs_axis_fold_vec
   !> Fold slave entries of a Galerkin vector (array) into their masters
   PROCEDURE :: axis_fold_arr => gs_axis_fold_arr
+  !> Apply boundary conditions and axis condensation to a Galerkin RHS vector
+  PROCEDURE :: galerkin_bc => gs_galerkin_bc
   !> Condense a cell-local matrix block, \f$ T^T K T \f$
   PROCEDURE :: axis_cell_mat => gs_axis_cell_mat
   !> Fold slave rows of a cell-local column vector into master rows
@@ -657,7 +657,6 @@ END TYPE
 TYPE(opt_targets) :: active_targets !< Active target values/ptrs for external function calls
 !$omp threadprivate(active_targets)
 real(r8), PARAMETER :: gs_epsilon = 1.d-12 !< Epsilon used for radial coordinate
-real(r8), PARAMETER :: gs_axis_tol = 1.d-8 !< Radial tolerance for a point to be considered on the geometric axis
 real(r8) :: qp_int_tol = 1.d-12
 contains
 !------------------------------------------------------------------------------
@@ -982,11 +981,11 @@ end subroutine gs_setup_walls
 !> Compute geometric axis ( \f$ R=0 \f$ ) flags: FE node flags (`axis_flag`), cell
 !! contact type (`axis_cell`) and whether the plasma region touches the axis (`plasma_on_axis`)
 !------------------------------------------------------------------------------
-subroutine gs_setup_axis(self)
-class(gs_factory), intent(inout) :: self !< G-S object
-integer(i4) :: i,j,nax
-logical, allocatable, dimension(:) :: vert_flag,edge_flag
-class(oft_bmesh), pointer :: smesh
+SUBROUTINE gs_setup_axis(self)
+CLASS(gs_factory), INTENT(inout) :: self !< G-S object
+INTEGER(i4) :: i,j,nax
+LOGICAL, ALLOCATABLE, DIMENSION(:) :: vert_flag,edge_flag
+CLASS(oft_bmesh), POINTER :: smesh
 smesh=>self%fe_rep%mesh
 !---Vertex and edge flags
 ALLOCATE(vert_flag(smesh%np),edge_flag(smesh%ne))
@@ -996,11 +995,9 @@ DO i=1,smesh%ne
   IF(vert_flag(smesh%le(1,i)).AND.vert_flag(smesh%le(2,i)))edge_flag(i)=.TRUE.
 END DO
 !---FE node flags
-IF(ASSOCIATED(self%axis_flag))DEALLOCATE(self%axis_flag)
 ALLOCATE(self%axis_flag(self%fe_rep%ne))
 CALL bfem_map_flag(self%fe_rep,vert_flag,edge_flag,self%axis_flag)
 !---Cell contact type
-IF(ASSOCIATED(self%axis_cell))DEALLOCATE(self%axis_cell)
 ALLOCATE(self%axis_cell(smesh%nc))
 self%axis_cell=0
 self%plasma_on_axis=.FALSE.
@@ -1017,19 +1014,22 @@ DO i=1,smesh%nc
   IF((smesh%reg(i)==1).AND.(self%axis_cell(i)>0))self%plasma_on_axis=.TRUE.
 END DO
 DEALLOCATE(vert_flag,edge_flag)
-IF(self%plasma_on_axis.AND.(.NOT.self%axis_p2_warned))THEN
+IF(self%plasma_on_axis)THEN
   IF(self%fe_rep%order==2)THEN
-    self%axis_p2_warned=.TRUE.
-    CALL oft_warn('Plasma region touches the geometric axis (R=0) with order 2 elements: near-axis fields (especially B_R) '// &
-      'are poorly resolved in the first few cells; use order >= 3 with axis_regularity enabled for these cases')
+    !---For order 2 the constraint is not a remedy, so the order advice replaces the "disabled" message
+    IF(self%axis_regularity)THEN
+      CALL oft_warn('axis_regularity with order 2 elements reduces the accuracy of B near the axis; use order >= 3.')
+    ELSE
+      CALL oft_warn('Plasma region touches the geometric axis (R=0) with order 2 elements: B is inaccurate in the '// &
+        'first few cells from the axis. Use order >= 3 if near-axis fields are needed.')
+    END IF
+  ELSE IF((self%fe_rep%order>=3).AND.(.NOT.self%axis_regularity))THEN
+    CALL oft_warn('Plasma region touches the geometric axis (R=0) and axis_regularity is disabled: B evaluated at '// &
+      'or very close to R=0 is not reliable. If it is needed, set axis_regularity=True before setup_model(). '// &
+      'Other results are not affected.')
   END IF
 END IF
-IF(self%plasma_on_axis.AND.(.NOT.self%axis_regularity).AND.(.NOT.self%axis_off_warned))THEN
-  self%axis_off_warned=.TRUE.
-  CALL oft_warn('Plasma region touches the geometric axis (R=0) but axis_regularity is disabled: '// &
-    'regularity of psi is not enforced, enable axis_regularity for these cases')
-END IF
-end subroutine gs_setup_axis
+END SUBROUTINE gs_setup_axis
 !------------------------------------------------------------------------------
 !> Build linear constraints enforcing regularity of \f$ \psi \f$ at the geometric axis
 !!
@@ -1050,8 +1050,8 @@ end subroutine gs_setup_axis
 !! (its RHS entry must be zero, see @ref gs_axis_zero_slaves). No constraints are created for
 !! \f$ p=1 \f$ (a warning is issued). All constraints involve DoFs of a single cell.
 !------------------------------------------------------------------------------
-subroutine gs_setup_axis_cons(self)
-class(gs_factory), intent(inout) :: self !< G-S object
+SUBROUTINE gs_setup_axis_cons(self)
+CLASS(gs_factory), INTENT(inout) :: self !< G-S object
 INTEGER(i4) :: ic,le,jc,k,l,nce,order,nmax,nrow,nnz,la,lb,ed,nn,nb,nr,slv,ia,ib,i
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: cdofs,tmp_kr,tmp_lc,tmp_dof,cols,bub
 INTEGER(i4) :: sl(2)
@@ -1068,16 +1068,6 @@ CLASS(oft_bmesh), POINTER :: smesh
 smesh=>self%fe_rep%mesh
 order=self%fe_rep%order
 nce=self%fe_rep%nce
-!---Reset storage
-IF(ASSOCIATED(self%axis_cons_dof))DEALLOCATE(self%axis_cons_dof)
-IF(ASSOCIATED(self%axis_cons_kr))DEALLOCATE(self%axis_cons_kr)
-IF(ASSOCIATED(self%axis_cons_lc))DEALLOCATE(self%axis_cons_lc)
-IF(ASSOCIATED(self%axis_cons_val))DEALLOCATE(self%axis_cons_val)
-IF(ASSOCIATED(self%axis_slave))DEALLOCATE(self%axis_slave)
-IF(ASSOCIATED(self%axis_slave_row))DEALLOCATE(self%axis_slave_row)
-IF(ASSOCIATED(self%axis_res_kr))DEALLOCATE(self%axis_res_kr)
-IF(ASSOCIATED(self%axis_res_lc))DEALLOCATE(self%axis_res_lc)
-IF(ASSOCIATED(self%axis_res_val))DEALLOCATE(self%axis_res_val)
 ALLOCATE(self%axis_slave(self%fe_rep%ne),self%axis_slave_row(self%fe_rep%ne))
 self%axis_slave_row=0
 self%axis_slave=.FALSE.
@@ -1089,7 +1079,6 @@ IF(order==1)THEN
   nmax=0
   IF(ANY(self%axis_cell>0).AND.self%axis_regularity)CALL oft_warn('Regularity of psi at the geometric axis (R=0) is not enforced for order 1 elements')
 END IF
-IF(order>4)CALL oft_abort('Axis regularity constraints only implemented for order <= 4','gs_setup_axis_cons',__FILE__)
 ALLOCATE(tmp_kr(nmax+1),tmp_dof(nmax),tmp_lc(nmax*nce+1),tmp_val(nmax*nce+1))
 ALLOCATE(cdofs(nce),cols(nce),vals(nce),cmat(MAX(order-2,1),nce),bub(nce))
 ALLOCATE(edge_done(smesh%ne))
@@ -1141,7 +1130,6 @@ IF(nmax>0)THEN
           slv=nn
         END IF
       END DO
-      IF(slv==0)CYCLE
       !---Boundary DoFs are allowed to be slaves. At corners where the exterior boundary meets R=0 the
       ! boundary edge leaving the axis must also have zero slope at the axis, otherwise psi keeps a linear
       ! term in R there (invalid on-axis field limits). The masters of such a slave are boundary DoFs of the
@@ -1169,7 +1157,6 @@ IF(nmax>0)THEN
           EXIT
         END IF
       END DO
-      IF(la==0)CYCLE
       !---dpsi/dR at interior points of the axis edge
       cmat=0.d0
       DO k=1,nr
@@ -1221,6 +1208,7 @@ IF(nmax>0)THEN
           sinv(2,:)=[-smat(2,1),smat(1,1)]/det
         END IF
       END IF
+      ! Relative round-off thresholds: singular submatrix (here), and vanishing coefficients (below)
       IF(detbest<=1.d-12*MAXVAL(ABS(cmat)))CALL oft_abort('Singular axis constraint submatrix','gs_setup_axis_cons',__FILE__)
       !---Row-reduce so each slave row has unit coefficient on its own slave only
       DO k=1,nr
@@ -1310,7 +1298,19 @@ IF(.NOT.touched(idx))THEN
 END IF
 wk(idx)=wk(idx)+val
 END SUBROUTINE add_work
-end subroutine gs_setup_axis_cons
+END SUBROUTINE gs_setup_axis_cons
+!------------------------------------------------------------------------------
+!> Index of the master DoF `dof` in the DoF list of a cell (all masters of a slave belong to its cell)
+!------------------------------------------------------------------------------
+FUNCTION gs_axis_cell_index(j,dof) RESULT(jm)
+INTEGER(i4), INTENT(in) :: j(:) !< Cell DoFs [nce]
+INTEGER(i4), INTENT(in) :: dof !< DoF to find
+INTEGER(i4) :: jm
+DO jm=1,SIZE(j)
+  IF(j(jm)==dof)RETURN
+END DO
+CALL oft_abort('Axis constraint master DoF not in cell','gs_axis_cell_index',__FILE__)
+END FUNCTION gs_axis_cell_index
 !------------------------------------------------------------------------------
 !> Get the cell-local map \f$ T \f$ from master DoFs to all cell DoFs, \f$ \psi_{cell} = T \psi_{masters} \f$
 !!
@@ -1318,12 +1318,12 @@ end subroutine gs_setup_axis_cons
 !! coefficients are placed in the rows (columns) of its masters. Masters of a slave must
 !! belong to every cell containing that slave.
 !------------------------------------------------------------------------------
-subroutine gs_axis_cell_map(self,j,tmat,has_slave)
-class(gs_factory), intent(in) :: self !< G-S object
-integer(i4), intent(in) :: j(:) !< Cell DoFs [nce]
-real(r8), intent(out) :: tmat(:,:) !< Local map [nce,nce]
-logical, intent(out) :: has_slave !< Cell contains slave DoFs (if false `tmat` is not set)
-integer(i4) :: jr,jm,k,idx,nce
+SUBROUTINE gs_axis_cell_map(self,j,tmat,has_slave)
+CLASS(gs_factory), INTENT(in) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: j(:) !< Cell DoFs [nce]
+REAL(r8), INTENT(out) :: tmat(:,:) !< Local map [nce,nce]
+LOGICAL, INTENT(out) :: has_slave !< Cell contains slave DoFs (if false `tmat` is not set)
+INTEGER(i4) :: jr,jm,k,idx,nce
 nce=SIZE(j)
 has_slave=.FALSE.
 IF(self%axis_ncons==0)RETURN
@@ -1338,101 +1338,116 @@ DO jr=1,nce
   tmat(jr,jr)=0.d0
   idx=self%axis_slave_row(j(jr))
   DO k=self%axis_res_kr(idx),self%axis_res_kr(idx+1)-1
-    DO jm=1,nce
-      IF(j(jm)==self%axis_res_lc(k))EXIT
-    END DO
-    IF(jm>nce)CALL oft_abort('Axis constraint master DoF not in cell','gs_axis_cell_map',__FILE__)
+    jm=gs_axis_cell_index(j,self%axis_res_lc(k))
     tmat(jr,jm)=tmat(jr,jm)+self%axis_res_val(k)
   END DO
 END DO
-end subroutine gs_axis_cell_map
+END SUBROUTINE gs_axis_cell_map
 !------------------------------------------------------------------------------
 !> Condense a cell-local \f$ \psi \f$-\f$ \psi \f$ matrix block, \f$ K \rightarrow T^T K T \f$
 !!
 !! Slave rows and columns of the result are zero. Must be called before local boundary
 !! conditions are applied. Cells without slave DoFs are left unchanged.
 !------------------------------------------------------------------------------
-subroutine gs_axis_cell_mat(self,j,lop)
-class(gs_factory), intent(in) :: self !< G-S object
-integer(i4), intent(in) :: j(:) !< Cell DoFs [nce]
-real(r8), intent(inout) :: lop(:,:) !< Local matrix [nce,nce]
-real(r8), allocatable :: tmat(:,:)
-logical :: has_slave
+SUBROUTINE gs_axis_cell_mat(self,j,lop)
+CLASS(gs_factory), INTENT(in) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: j(:) !< Cell DoFs [nce]
+REAL(r8), INTENT(inout) :: lop(:,:) !< Local matrix [nce,nce]
+REAL(r8), ALLOCATABLE :: tmat(:,:)
+LOGICAL :: has_slave
 IF(self%axis_ncons==0)RETURN
+IF(.NOT.ANY(self%axis_slave(j)))RETURN
 ALLOCATE(tmat(SIZE(j),SIZE(j)))
 CALL gs_axis_cell_map(self,j,tmat,has_slave)
-IF(has_slave)lop=MATMUL(TRANSPOSE(tmat),MATMUL(lop,tmat))
+lop=MATMUL(TRANSPOSE(tmat),MATMUL(lop,tmat))
 DEALLOCATE(tmat)
-end subroutine gs_axis_cell_mat
+END SUBROUTINE gs_axis_cell_mat
 !------------------------------------------------------------------------------
 !> Fold slave entries of a cell-local vector (e.g. a matrix column over psi rows) into
 !! the entries of their (non-boundary) masters, and zero the slave entries
 !------------------------------------------------------------------------------
-subroutine gs_axis_cell_rowvec(self,j,v)
-class(gs_factory), intent(in) :: self !< G-S object
-integer(i4), intent(in) :: j(:) !< Cell DoFs [nce]
-real(r8), intent(inout) :: v(:) !< Local vector [nce]
-integer(i4) :: jr,jm,k,idx,nce
+SUBROUTINE gs_axis_cell_rowvec(self,j,v)
+CLASS(gs_factory), INTENT(in) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: j(:) !< Cell DoFs [nce]
+REAL(r8), INTENT(inout) :: v(:) !< Local vector [nce]
+INTEGER(i4) :: jr,jm,k,idx,nce
 IF(self%axis_ncons==0)RETURN
 nce=SIZE(j)
 DO jr=1,nce
   IF(.NOT.self%axis_slave(j(jr)))CYCLE
   idx=self%axis_slave_row(j(jr))
   DO k=self%axis_res_kr(idx),self%axis_res_kr(idx+1)-1
-    DO jm=1,nce
-      IF(j(jm)==self%axis_res_lc(k))EXIT
-    END DO
-    IF(jm>nce)CALL oft_abort('Axis constraint master DoF not in cell','gs_axis_cell_rowvec',__FILE__)
+    jm=gs_axis_cell_index(j,self%axis_res_lc(k))
+    ! Boundary masters are skipped (as in gs_axis_fold_arr): their rows hold boundary conditions
     IF(.NOT.self%fe_rep%be(j(jm)))v(jm)=v(jm)+self%axis_res_val(k)*v(jr)
   END DO
   v(jr)=0.d0
 END DO
-end subroutine gs_axis_cell_rowvec
+END SUBROUTINE gs_axis_cell_rowvec
 !------------------------------------------------------------------------------
 !> Fold slave entries of a Galerkin vector into their non-boundary masters and zero the slaves
 !!
-!! This is the RHS transformation matching the condensed operator \f$ T^T K T \f$.
+!! This is the RHS transformation matching the condensed operator \f$ T^T K T \f$. For operators
+!! without Dirichlet boundary rows set `all_masters` to also fold into boundary masters.
 !------------------------------------------------------------------------------
-subroutine gs_axis_fold_arr(self,vals)
-class(gs_factory), intent(in) :: self !< G-S object
-real(r8), intent(inout) :: vals(:) !< Vector values (FE DoFs first)
-integer(i4) :: i,k
+SUBROUTINE gs_axis_fold_arr(self,vals,all_masters)
+CLASS(gs_factory), INTENT(in) :: self !< G-S object
+REAL(r8), INTENT(inout) :: vals(:) !< Vector values (FE DoFs first)
+LOGICAL, OPTIONAL, INTENT(in) :: all_masters !< Also fold into boundary masters (operators without Dirichlet rows)
+INTEGER(i4) :: i,k
+LOGICAL :: fold_bnd
 IF(self%axis_ncons==0)RETURN
+fold_bnd=.FALSE.
+IF(PRESENT(all_masters))fold_bnd=all_masters
 DO i=1,self%axis_ncons
   DO k=self%axis_res_kr(i),self%axis_res_kr(i+1)-1
-    IF(.NOT.self%fe_rep%be(self%axis_res_lc(k)))vals(self%axis_res_lc(k))=vals(self%axis_res_lc(k)) &
+    IF(fold_bnd.OR.(.NOT.self%fe_rep%be(self%axis_res_lc(k))))vals(self%axis_res_lc(k))=vals(self%axis_res_lc(k)) &
       +self%axis_res_val(k)*vals(self%axis_cons_dof(i))
   END DO
   vals(self%axis_cons_dof(i))=0.d0
 END DO
-end subroutine gs_axis_fold_arr
+END SUBROUTINE gs_axis_fold_arr
 !------------------------------------------------------------------------------
 !> Fold slave entries of a Galerkin vector into their non-boundary masters (see @ref gs_axis_fold_arr)
 !!
 !! Only the FE part of augmented vectors is affected
 !------------------------------------------------------------------------------
-subroutine gs_axis_fold_vec(self,vec)
-class(gs_factory), intent(inout) :: self !< G-S object
-class(oft_vector), intent(inout) :: vec !< Vector to modify
+SUBROUTINE gs_axis_fold_vec(self,vec,all_masters)
+CLASS(gs_factory), INTENT(inout) :: self !< G-S object
+CLASS(oft_vector), INTENT(inout) :: vec !< Vector to modify
+LOGICAL, OPTIONAL, INTENT(in) :: all_masters !< Also fold into boundary masters (see @ref gs_axis_fold_arr)
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vloc
 IF(self%axis_ncons==0)RETURN
 NULLIFY(vloc)
 CALL vec%borrow_local(vloc,OFT_ACCESS_READWRITE)
-CALL gs_axis_fold_arr(self,vloc)
+CALL gs_axis_fold_arr(self,vloc,all_masters)
 CALL vec%release_local(vloc,OFT_ACCESS_READWRITE,sync=.FALSE.)
-end subroutine gs_axis_fold_vec
+END SUBROUTINE gs_axis_fold_vec
+!------------------------------------------------------------------------------
+!> Prepare a Galerkin RHS vector for a solve with a constrained \f$ \psi \f$ operator: zero the boundary
+!! rows, then condense onto the axis masters (see @ref gs_axis_fold_arr)
+!------------------------------------------------------------------------------
+SUBROUTINE gs_galerkin_bc(self,vec)
+CLASS(gs_factory), INTENT(inout) :: self !< G-S object
+CLASS(oft_vector), INTENT(inout) :: vec !< Vector to modify
+CALL self%zerob_bc%apply(vec)
+CALL self%axis_fold_vec(vec)
+END SUBROUTINE gs_galerkin_bc
 !------------------------------------------------------------------------------
 !> Replace slave rows of a \f$ \psi \f$ operator with the axis constraint equations
 !!
 !! @note Must be called after all other contributions to the slave rows have been added
 !! and before the matrix is assembled
 !------------------------------------------------------------------------------
-subroutine gs_axis_constrain_mat(self,mat)
-class(gs_factory), intent(inout) :: self !< G-S object
-class(oft_matrix), intent(inout) :: mat !< Matrix to constrain (not yet assembled)
+SUBROUTINE gs_axis_constrain_mat(self,mat)
+CLASS(gs_factory), INTENT(inout) :: self !< G-S object
+CLASS(oft_matrix), INTENT(inout) :: mat !< Matrix to constrain (not yet assembled)
 INTEGER(i4) :: i,n,jr(1)
 REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: vals
 IF(self%axis_ncons==0)RETURN
+!---Assumes the native matrix, where zero_rows also zeros the diagonal. The PETSc version leaves 1.0 on the diagonal
+!   (which the values added below would be summed onto) and requires `iblock`; it is unreachable as TokaMaker
+!   requires the native LU solver
 CALL mat%zero_rows(self%axis_ncons,self%axis_cons_dof)
 DO i=1,self%axis_ncons
   n=self%axis_cons_kr(i+1)-self%axis_cons_kr(i)
@@ -1442,15 +1457,15 @@ DO i=1,self%axis_ncons
   CALL mat%add_values(jr,self%axis_cons_lc(self%axis_cons_kr(i):self%axis_cons_kr(i+1)-1),vals,1,n)
   DEALLOCATE(vals)
 END DO
-end subroutine gs_axis_constrain_mat
+END SUBROUTINE gs_axis_constrain_mat
 !------------------------------------------------------------------------------
 !> Zero the slave entries of a \f$ \psi \f$-space vector (the RHS of a constrained solve)
 !!
 !! Only the FE part of augmented vectors (FE DoFs followed by coil currents) is affected
 !------------------------------------------------------------------------------
-subroutine gs_axis_zero_slaves(self,vec)
-class(gs_factory), intent(inout) :: self !< G-S object
-class(oft_vector), intent(inout) :: vec !< Vector to modify
+SUBROUTINE gs_axis_zero_slaves(self,vec)
+CLASS(gs_factory), INTENT(inout) :: self !< G-S object
+CLASS(oft_vector), INTENT(inout) :: vec !< Vector to modify
 INTEGER(i4) :: i
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vloc
 IF(self%axis_ncons==0)RETURN
@@ -1460,82 +1475,142 @@ DO i=1,self%axis_ncons
   vloc(self%axis_cons_dof(i))=0.d0
 END DO
 CALL vec%release_local(vloc,OFT_ACCESS_READWRITE,sync=.FALSE.)
-end subroutine gs_axis_zero_slaves
+END SUBROUTINE gs_axis_zero_slaves
 !------------------------------------------------------------------------------
-!> Add the axis boundary term of \f$ \Delta^* \psi \f$ to a Galerkin vector
+!> Set the slave entries of a \f$ \psi \f$ vector from their masters, \f$ \psi_s = \sum_m t_{sm} \psi_m \f$
 !!
-!! The "none" BC operator gives \f$ \int (1/R) \nabla \psi \cdot \nabla v dA = \int v \mu_0 J dA
-!! + \oint v (1/R) \partial \psi / \partial n dl \f$ and the boundary term is dropped by the weak form
-!! (and by the projection \f$ M^{-1} \Delta^* \psi \f$). On the axis \f$ n = -\hat{R} \f$ so the term is
-!! \f$ -\int v \psi_R / R dZ \f$, which for regular \f$ \psi \f$ has the finite limit
-!! \f$ -\int v \psi_{RR} dZ \f$. This routine adds \f$ +\int_{axis} v \psi_{RR} dZ \f$ to `v` so that a
-!! projection of the result is free of the axis artifact (spike in \f$ J_\phi \f$ at \f$ R=0 \f$).
-!!
-!! @note No-op for order 1 (Hessian of \f$ \psi \f$ is zero) or if the mesh does not touch the axis
+!! Used where \f$ \psi \f$ is set without a constrained solve. Slaves are expressed in terms of
+!! non-slave masters only, so one pass suffices. Only the FE part of augmented vectors is affected
 !------------------------------------------------------------------------------
-subroutine gs_axis_bterm(self,psi_vec,v)
-class(gs_factory), intent(inout) :: self !< G-S object
-class(oft_vector), target, intent(inout) :: psi_vec !< \f$ \psi \f$ (Galerkin FE vector)
-class(oft_vector), intent(inout) :: v !< Galerkin vector to modify (result of the "none" BC operator)
-integer(i4) :: ic,le,jc,m,la,lb,ia,ib,nce
-integer(i4), allocatable, dimension(:) :: cdofs
-real(r8) :: f(3),goptmp(3,3),vol,d2psi(6),rop,dl
-real(r8), allocatable, dimension(:) :: loc
+SUBROUTINE gs_axis_set_slaves(self,vec)
+CLASS(gs_factory), INTENT(in) :: self !< G-S object
+CLASS(oft_vector), INTENT(inout) :: vec !< Vector to modify
+INTEGER(i4) :: i,k
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vloc
-type(oft_quad_type) :: quad
-type(oft_lag_brinterp), target :: psi_eval
-type(oft_lag_bg2interp), target :: psi_g2eval
-class(oft_bmesh), pointer :: smesh
-IF(.NOT.ASSOCIATED(self%axis_cell))RETURN
-IF(.NOT.self%axis_regularity)RETURN
-IF((self%fe_rep%order<2).OR.(.NOT.ANY(self%axis_cell==2)))RETURN
-smesh=>self%fe_rep%mesh
-nce=self%fe_rep%nce
-CALL set_quad_1d(quad,2*self%fe_rep%order+2)
-psi_eval%u=>psi_vec
-CALL psi_eval%setup(self%fe_rep)
-CALL psi_g2eval%shared_setup(psi_eval)
-ALLOCATE(cdofs(nce),loc(nce))
+IF(self%axis_ncons==0)RETURN
 NULLIFY(vloc)
-CALL v%borrow_local(vloc,OFT_ACCESS_READWRITE)
-DO ic=1,smesh%nc
-  IF(self%axis_cell(ic)/=2)CYCLE
-  !---Find axis edge
-  la=0
-  DO le=1,3
-    ia=smesh%cell_ed(1,le)
-    ib=smesh%cell_ed(2,le)
-    IF((smesh%r(1,smesh%lc(ia,ic))<gs_axis_tol).AND.(smesh%r(1,smesh%lc(ib,ic))<gs_axis_tol))THEN
-      la=ia
-      lb=ib
-      EXIT
-    END IF
-  END DO
-  IF(la==0)CYCLE
-  dl=ABS(smesh%r(2,smesh%lc(lb,ic))-smesh%r(2,smesh%lc(la,ic)))
-  CALL self%fe_rep%ncdofs(ic,cdofs)
-  loc=0.d0
-  DO m=1,quad%np
-    f=0.d0
-    f(la)=1.d0-quad%pts(1,m)
-    f(lb)=quad%pts(1,m)
-    CALL smesh%jacobian(ic,f,goptmp,vol)
-    CALL psi_g2eval%interp(ic,f,goptmp,d2psi)
-    DO jc=1,nce
-      CALL oft_blag_eval(self%fe_rep,ic,jc,f,rop)
-      loc(jc)=loc(jc)+rop*d2psi(1)*quad%wts(m)*dl
-    END DO
-  END DO
-  DO jc=1,nce
-    vloc(cdofs(jc))=vloc(cdofs(jc))+loc(jc)
+CALL vec%borrow_local(vloc,OFT_ACCESS_READWRITE)
+DO i=1,self%axis_ncons
+  vloc(self%axis_cons_dof(i))=0.d0
+  DO k=self%axis_res_kr(i),self%axis_res_kr(i+1)-1
+    vloc(self%axis_cons_dof(i))=vloc(self%axis_cons_dof(i))+self%axis_res_val(k)*vloc(self%axis_res_lc(k))
   END DO
 END DO
-CALL v%release_local(vloc,OFT_ACCESS_READWRITE,sync=.FALSE.)
-DEALLOCATE(cdofs,loc)
-CALL psi_g2eval%delete()
-CALL psi_eval%delete()
-CALL quad%delete()
-end subroutine gs_axis_bterm
+CALL vec%release_local(vloc,OFT_ACCESS_READWRITE,sync=.FALSE.)
+END SUBROUTINE gs_axis_set_slaves
+!------------------------------------------------------------------------------
+!> Poloidal field components \f$ [-\partial_Z \psi, \partial_R \psi]/R = [B_R, B_Z] \f$ (unscaled by `psiscale`)
+!! at a point in a cell
+!!
+!! On the geometric axis (\f$ R=0 \f$) with axis regularity constraints active the regular limit is returned,
+!! \f$ B_R = 0 \f$ and \f$ B_Z = \partial^2 \psi / \partial R^2 \f$. The Hessian is discontinuous between cells, so
+!! at a mesh vertex on the axis \f$ B_Z \f$ is averaged over the (up to two) cells with an edge on the axis that
+!! share the vertex.
+!------------------------------------------------------------------------------
+SUBROUTINE gs_bpol(device,psi_g2eval,cell,f,r,gpsi,bpol)
+CLASS(gs_factory), INTENT(in) :: device !< G-S device object
+CLASS(oft_lag_bg2interp), INTENT(inout) :: psi_g2eval !< Hessian interpolator for \f$ \psi \f$
+INTEGER(i4), INTENT(in) :: cell !< Cell containing the point
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical coord [3]
+REAL(r8), INTENT(in) :: r !< Radial position of the point
+REAL(r8), INTENT(in) :: gpsi(:) !< Gradient of \f$ \psi \f$ at the point [2]
+REAL(r8), INTENT(out) :: bpol(2) !< \f$ [B_R, B_Z] \f$
+INTEGER(i4) :: k,l,iv,ip,ic,ncells
+REAL(r8) :: d2psi(6),fc(3),goptmp(3,3),v,bz_sum
+CLASS(oft_bmesh), POINTER :: smesh
+IF((r>=gs_axis_tol).OR.(device%axis_ncons==0))THEN
+  bpol=[-gpsi(2),gpsi(1)]/(r+gs_epsilon)
+  RETURN
+END IF
+bpol(1)=0.d0
+smesh=>device%fe_rep%mesh
+!---At a vertex average over the adjacent cells with an edge on the axis
+iv=MAXLOC(f(1:3),DIM=1)
+ncells=0
+bz_sum=0.d0
+IF(f(iv)>1.d0-1.d-6)THEN ! Barycentric tolerance for a point to be at a vertex
+  ip=smesh%lc(iv,cell)
+  DO k=smesh%kpc(ip),smesh%kpc(ip+1)-1
+    ic=smesh%lpc(k)
+    IF(device%axis_cell(ic)/=2)CYCLE
+    fc=0.d0
+    DO l=1,3
+      IF(smesh%lc(l,ic)==ip)fc(l)=1.d0
+    END DO
+    CALL smesh%jacobian(ic,fc,goptmp,v)
+    CALL psi_g2eval%interp(ic,fc,goptmp,d2psi)
+    ncells=ncells+1
+    bz_sum=bz_sum+d2psi(1)
+  END DO
+END IF
+IF(ncells>0)THEN
+  bpol(2)=bz_sum/REAL(ncells,r8)
+ELSE
+  CALL smesh%jacobian(cell,f,goptmp,v)
+  CALL psi_g2eval%interp(cell,f,goptmp,d2psi)
+  bpol(2)=d2psi(1)
+END IF
+END SUBROUTINE gs_bpol
+!------------------------------------------------------------------------------
+!> Compute current density from \f$ \psi \f$ by projecting \f$ y = \mu_0 R J_{\phi} = -\Delta^* \psi \f$
+!!
+!! Solves \f$ \int (1/R) v y dA = \int (1/R) \nabla v \cdot \nabla \psi dA \f$ with \f$ y=0 \f$ on the
+!! geometric axis (\f$ R=0 \f$), where no boundary term arises as the test functions vanish there, and returns
+!! \f$ J_{\phi} = y/(\mu_0 R) \f$ (zero on the axis). With `axis_regularity` the same constraints as for
+!! \f$ \psi \f$ are imposed on \f$ y \f$. The operator and its solver are built on first use.
+!------------------------------------------------------------------------------
+SUBROUTINE gs_psi2curr(self,psi,curr)
+CLASS(gs_factory), TARGET, INTENT(inout) :: self !< G-S object
+CLASS(oft_vector), INTENT(inout) :: psi !< \f$ \psi \f$
+REAL(r8), INTENT(out) :: curr(:) !< \f$ J_{\phi} \f$ at FE nodes
+CLASS(oft_vector), POINTER :: rhs,y
+REAL(r8), POINTER, DIMENSION(:) :: vals
+REAL(r8), POINTER, DIMENSION(:,:) :: r_nodes
+INTEGER(i4), POINTER, DIMENSION(:,:) :: lc_nodes
+INTEGER(i4) :: i
+LOGICAL :: pm_save
+IF(TRIM(self%lu_solver%package)=='none')CALL oft_abort("LU solver required for current projection", &
+  "gs_psi2curr",__FILE__)
+IF(.NOT.ASSOCIATED(self%dels_full))CALL build_dels(self%dels_full,self,"none")
+IF(.NOT.ASSOCIATED(self%mrop_curr))CALL build_mrop(self%fe_rep,self%mrop_curr,"curr",self)
+IF(.NOT.ASSOCIATED(self%mrop_curr_solver))THEN
+  ALLOCATE(self%mrop_curr_solver)
+  self%mrop_curr_solver%A=>self%mrop_curr
+END IF
+!---Get FE node positions (same ordering as the DoFs)
+NULLIFY(r_nodes,lc_nodes,vals)
+CALL self%fe_rep%mesh%tessellate(r_nodes,lc_nodes,self%fe_rep%order)
+IF(SIZE(r_nodes,DIM=2)/=self%fe_rep%ne)CALL oft_abort("Node count does not match FE space", &
+  "gs_psi2curr",__FILE__)
+!---Setup RHS
+CALL psi%new(rhs)
+CALL psi%new(y)
+CALL self%dels_full%apply(psi,rhs)
+CALL self%axis_fold_vec(rhs,all_masters=.TRUE.)
+CALL rhs%get_local(vals)
+DO i=1,self%fe_rep%ne
+  IF(self%axis_flag(i))vals(i)=0.d0
+END DO
+CALL rhs%restore_local(vals)
+CALL self%axis_zero_slaves(rhs)
+!---Solve for y and recover J
+CALL y%set(0.d0)
+pm_save=oft_env%pm; oft_env%pm=.FALSE.
+CALL self%mrop_curr_solver%apply(y,rhs)
+oft_env%pm=pm_save
+CALL y%get_local(vals)
+DO i=1,self%fe_rep%ne
+  IF(self%axis_flag(i))THEN
+    curr(i)=0.d0
+  ELSE
+    curr(i)=vals(i)/(mu0*r_nodes(1,i))
+  END IF
+END DO
+!---Cleanup
+CALL rhs%delete()
+CALL y%delete()
+DEALLOCATE(rhs,y,vals,r_nodes,lc_nodes)
+END SUBROUTINE gs_psi2curr
 !------------------------------------------------------------------------------
 !> Initialize Grad-Shafranov object by computing operators and allocating storage
 !------------------------------------------------------------------------------
@@ -1674,7 +1749,6 @@ DO i=1,self%ncoils
   CALL self%fe_rep%vec_create(self%psi_coil(i)%f)
   CALL gs_coil_source(self,i,tmp_vec)
   CALL self%zerob_bc%apply(tmp_vec)
-  CALL self%axis_fold_vec(tmp_vec)
   CALL gs_vacuum_solve(self,self%psi_coil(i)%f,tmp_vec)
   CALL self%psi_coil(i)%f%get_local(psi_vals)
   WRITE(coil_tag,'(I3.3)')i
@@ -1821,6 +1895,8 @@ IF(ASSOCIATED(source%torflux))CALL source%torflux%copy(self)
 self%diverted=source%diverted
 self%has_plasma=source%has_plasma
 self%mode=source%mode
+self%axis_f0_warned=source%axis_f0_warned
+self%axis_ffp_warned=source%axis_ffp_warned
 self%nx_points=source%nx_points
 self%psiscale=source%psiscale
 self%psimax=source%psimax
@@ -1955,6 +2031,8 @@ ELSE
 END IF
 CALL tmp_vec%delete()
 DEALLOCATE(tmp_vec)
+! The eigensolve zeroes the axis constraint slaves (no-op for the constrained solves of the other branches)
+CALL self%axis_set_slaves(equil%psi)
 !
 CALL equil%psi%get_local(psi_vals)
 equil%plasma_bounds=[0.d0,MAXVAL(ABS(psi_vals))]
@@ -2102,8 +2180,7 @@ CALL pol_flux%new(rhs)
 !---Solve
 CALL rhs%add(0.d0,1.d0,source)
 CALL pol_flux%set(0.d0)
-CALL self%zerob_bc%apply(rhs)
-CALL self%axis_fold_vec(rhs)
+CALL self%galerkin_bc(rhs)
 !---Solve linear system
 pm_save=oft_env%pm; oft_env%pm=.FALSE.
 CALL self%lu_solver%apply(pol_flux,rhs)
@@ -3196,15 +3273,13 @@ DO i=1,nits
 
   !---Compute toroidal flux contribution
   CALL rhs%add(0.d0,1.d0,psi_ffp)
-  CALL self%zerob_bc%apply(rhs)
-  CALL self%axis_fold_vec(rhs)
+  CALL self%galerkin_bc(rhs)
   !---Solve linear system
   CALL rhs%get_local(vals_tmp)
   self%lu_solver%sec_rhs(:,1) = vals_tmp
   !---Compute pressure contribution
   CALL rhs%add(0.d0,1.d0,psi_press)
-  CALL self%zerob_bc%apply(rhs)
-  CALL self%axis_fold_vec(rhs)
+  CALL self%galerkin_bc(rhs)
   pm_save=oft_env%pm; oft_env%pm=.FALSE.
   t1=omp_get_wtime()
   self%lu_solver%nrhs=2
@@ -3515,8 +3590,7 @@ DO i=1,nits
         vals_tmp=0.d0
       END IF
       CALL tmp_aug%restore_local(vals_tmp(1:self%ncoils+1),2)
-      CALL self%zerob_bc%apply(tmp_aug)
-      CALL self%axis_fold_vec(tmp_aug)
+      CALL self%galerkin_bc(tmp_aug)
       !---Solve in augmented space (flux + coils)
       CALL psi_aug%set(0.d0)
       pm_save=oft_env%pm; oft_env%pm=.FALSE.
@@ -3539,8 +3613,7 @@ DO i=1,nits
       END IF
     ELSE
       CALL gs_wall_source(self,psi_dt,tmp_vec)
-      CALL self%zerob_bc%apply(tmp_vec)
-      CALL self%axis_fold_vec(tmp_vec)
+      CALL self%galerkin_bc(tmp_vec)
       !---Solve in augmented space (flux + coils)
       CALL psi_dt%set(0.d0)
       pm_save=oft_env%pm; oft_env%pm=.FALSE.
@@ -3771,36 +3844,57 @@ ELSE
   END IF
 END IF
 CONTAINS
-!---Warn if FF' is nonzero on the geometric axis (psi=0) inside the plasma, making J_phi ~ FF'/R singular
+!---Warn if F or FF' is nonzero on the geometric axis inside the plasma, making B_t = F/R or J_phi ~ FF'/R singular.
+!   If the plasma does not reach the axis F = F0 there, which is covered by the F0 warning at the start of the solve
 SUBROUTINE check_axis_ffp()
-INTEGER(i4) :: n
-REAL(r8) :: psi_ax,ffp_ax,ffp_max,psi_n
+INTEGER(i4) :: i,k,n
+INTEGER(i4), ALLOCATABLE :: cdofs(:)
+REAL(r8), POINTER, DIMENSION(:) :: psi_vals
+REAL(r8) :: psi_ax,psi_range,psi_n,psi_eval,f_max,ffp_max,d(2)
+LOGICAL :: f_bad,ffp_bad
+!---Relative tolerance on F and FF' on the axis (FF' linear in psi gives ~1.E-6 here)
+REAL(r8), PARAMETER :: axis_tol=1.d-3
 IF(equil%axis_ffp_warned.OR.(.NOT.self%plasma_on_axis))RETURN
 IF(.NOT.(ALL(ieee_is_finite(equil%plasma_bounds))))RETURN
-psi_ax=0.d0
-!---psi=0 must lie inside the plasma (same test as gs_source)
-IF(.NOT.((psi_ax>equil%plasma_bounds(1)).AND.(psi_ax<=equil%plasma_bounds(2))))RETURN
-ffp_ax=gs_ffp_eval(psi_ax)
+psi_range=equil%plasma_bounds(2)-equil%plasma_bounds(1)
+IF(psi_range==0.d0)RETURN
+!---Flux on the axis: taken from the axis nodes of plasma cells (nonzero for some prescribed boundary fluxes)
+NULLIFY(psi_vals)
+CALL equil%psi%get_local(psi_vals)
+ALLOCATE(cdofs(self%fe_rep%nce))
+psi_n=-HUGE(1.d0)
+DO i=1,self%fe_rep%mesh%nc
+  IF((self%fe_rep%mesh%reg(i)/=1).OR.(self%axis_cell(i)==0))CYCLE
+  CALL self%fe_rep%ncdofs(i,cdofs)
+  DO k=1,self%fe_rep%nce
+    IF(self%axis_flag(cdofs(k)))psi_n=MAX(psi_n,(psi_vals(cdofs(k))-equil%plasma_bounds(1))/psi_range)
+  END DO
+END DO
+DEALLOCATE(cdofs,psi_vals)
+!---Open flux surrounds the axis
+IF(psi_n<-axis_tol)RETURN
+!---Evaluate just inside the plasma
+! At least 1.E-6 of the flux range inside the LCFS, where profiles are defined
+psi_eval=equil%plasma_bounds(1)+psi_range*MIN(MAX(psi_n,1.d-6),1.d0)
+! Profile maxima, sampled at 51 points across the plasma, set the scale of the tolerance
+f_max=0.d0
 ffp_max=0.d0
 DO n=0,50
-  psi_n=equil%plasma_bounds(1)+(equil%plasma_bounds(2)-equil%plasma_bounds(1))*REAL(n,r8)/50.d0
-  ffp_max=MAX(ffp_max,ABS(gs_ffp_eval(psi_n)))
+  psi_ax=equil%plasma_bounds(1)+psi_range*REAL(n,r8)/50.d0
+  d=gs_ffprim_pprime(equil,psi_ax)
+  f_max=MAX(f_max,ABS(gs_fpol(equil,psi_ax)))
+  ffp_max=MAX(ffp_max,ABS(d(1)))
 END DO
-IF(ABS(ffp_ax)>1.d-6*ffp_max)THEN
+d=gs_ffprim_pprime(equil,psi_eval)
+ffp_bad=ABS(d(1))>axis_tol*ffp_max
+!---Nonzero F0 already has its own warning
+f_bad=(equil%I%f_offset==0.d0).AND.(ABS(gs_fpol(equil,psi_eval))>axis_tol*f_max)
+IF(f_bad.OR.ffp_bad)THEN
   equil%axis_ffp_warned=.TRUE.
-  CALL oft_warn('Plasma region touches the geometric axis (R=0) where psi=0 is inside the plasma and FF'' is nonzero: J_phi ~ FF''/R is singular at R=0')
+  CALL oft_warn('Plasma reaches the geometric axis (R=0) where F or FF'' is nonzero: B_t = F/R and J_phi ~ FF''/R '// &
+    'are singular at R=0')
 END IF
 END SUBROUTINE check_axis_ffp
-!---FF' source term at a given flux value (same expressions as gs_source)
-FUNCTION gs_ffp_eval(psi_in) RESULT(ffp_out)
-REAL(r8), INTENT(in) :: psi_in
-REAL(r8) :: ffp_out
-IF(equil%mode==0)THEN
-  ffp_out=((equil%ffp_scale**2)*equil%I%f(psi_in)+equil%ffp_scale*equil%I%f_offset)*equil%I%fp(psi_in)
-ELSE
-  ffp_out=0.5d0*equil%ffp_scale*equil%I%fp(psi_in)
-END IF
-END FUNCTION gs_ffp_eval
 !---Track consecutive toroidal flux map failures
 SUBROUTINE count_tmap_fails
 IF(equil%torflux_ierr==0)THEN
@@ -3937,8 +4031,7 @@ IF(self%dt>0.d0)THEN
       CALL psi_aug%restore_local(vals_tmp,1)
       CALL tmp_aug%add(1.d0,1.d0,psi_aug)
     END IF
-    CALL self%zerob_bc%apply(tmp_aug)
-    CALL self%axis_fold_vec(tmp_aug)
+    CALL self%galerkin_bc(tmp_aug)
     CALL psi_aug%set(0.d0)
     pm_save=oft_env%pm; oft_env%pm=.FALSE.
     CALL self%lu_solver_dt%apply(psi_aug,tmp_aug)
@@ -3963,8 +4056,7 @@ IF(self%dt>0.d0)THEN
       CALL gs_gen_source(self,rhs_source,psi_dt)
       CALL tmp_vec%add(1.d0,1.d0,psi_dt)
     END IF
-    CALL self%zerob_bc%apply(tmp_vec)
-    CALL self%axis_fold_vec(tmp_vec)
+    CALL self%galerkin_bc(tmp_vec)
     CALL psi_dt%set(0.d0)
     pm_save=oft_env%pm; oft_env%pm=.FALSE.
     CALL self%lu_solver_dt%apply(psi_dt,tmp_vec)
@@ -3974,13 +4066,8 @@ IF(self%dt>0.d0)THEN
   CALL psi_sol%add(1.d0,1.d0,tmp_vec)
 ELSE
   IF(PRESENT(rhs_source))THEN
-    CALL tmp_vec%set(0.d0)
     CALL gs_gen_source(self,rhs_source,psi_dt)
-    CALL self%zerob_bc%apply(psi_dt)
-    CALL self%axis_fold_vec(psi_dt)
-    pm_save=oft_env%pm; oft_env%pm=.FALSE.
-    CALL self%lu_solver%apply(tmp_vec,psi_dt)
-    oft_env%pm=pm_save
+    CALL gs_vacuum_solve(self,tmp_vec,psi_dt)
     CALL psi_sol%add(1.d0,1.d0,tmp_vec)
   END IF
 END IF
@@ -4071,8 +4158,7 @@ CALL self%psi%new(psi_fixed)
 CALL self%psi%new(psi_dummy)
 CALL gs_source(self,self%psi,rhs,psi_fixed,psi_dummy,itor_ffp,itor_press,estored,dflux_ffp)
 CALL psi_fixed%set(0.d0)
-CALL device%zerob_bc%apply(rhs)
-CALL device%axis_fold_vec(rhs)
+CALL device%galerkin_bc(rhs)
 CALL lu_solver%apply(psi_fixed,rhs)
 !---Write out error at boundary points
 NULLIFY(vals_tmp)
@@ -5335,85 +5421,6 @@ END DO
 IF((self%nx_points>0).AND.ANY(self%x_cut/=0.d0))in_bounds=in_bounds.AND. &
   (DOT_PRODUCT(pt-self%x_points(:,self%nx_points),self%x_cut)>0.d0)
 end function gs_test_bounds
-!------------------------------------------------------------------------------
-!> Compute magnetic fields from Grad-Shafranov equilibrium
-!------------------------------------------------------------------------------
-subroutine gs_save_fields(self,pts,npts,filename)
-class(gs_equil), intent(inout) :: self !< G-S object
-integer(4), intent(in) :: npts !< Number of points to sample
-real(8), intent(in) :: pts(2,npts) !< Sampling locations [2,npts]
-character(LEN=*), intent(in) :: filename !< Output file for field data
-type(oft_lag_brinterp), target :: psi_eval
-type(oft_lag_bginterp), target :: psi_geval
-type(oft_lag_bg2interp), target :: psi_g2eval
-real(8) :: v,psitmp(1),gpsitmp(3),f(3),goptmp(3,3),B(5),pttmp(3),pani(2),d2psi(6)
-real(8) :: ftor
-logical :: axis_warned
-integer(4) :: i,cell,io_unit
-type(gs_factory), pointer :: device
-device=>self%device
-axis_warned=.FALSE.
-!---
-psi_eval%u=>self%psi
-CALL psi_eval%setup(device%fe_rep)
-CALL psi_geval%shared_setup(psi_eval)
-CALL psi_g2eval%shared_setup(psi_eval)
-!---
-cell=0
-OPEN(NEWUNIT=io_unit,FILE=TRIM(filename))
-WRITE(io_unit,'(A)')"# R, Z, Br, Bt, Bz, Psi-Psi_a, P"
-!---
-DO i=1,npts
-  cell=0
-  pttmp(1:2)=pts(:,i)
-  CALL bmesh_findcell(device%fe_rep%mesh,cell,pttmp,f)
-  CALL device%fe_rep%mesh%jacobian(cell,f,goptmp,v)
-  CALL psi_eval%interp(cell,f,goptmp,psitmp)
-  CALL psi_geval%interp(cell,f,goptmp,gpsitmp)
-  !---
-  IF((pts(1,i)<gs_axis_tol).AND.(device%axis_ncons>0))THEN
-    ! Regular limit on the axis when regularity constraints are active (psi=0 on axis)
-    CALL psi_g2eval%interp(cell,f,goptmp,d2psi)
-    B([1,3])=[-d2psi(2),d2psi(1)]
-  ELSE
-    B([1,3])=[-gpsitmp(2),gpsitmp(1)]/pts(1,i)
-  END IF
-  IF(self%mode==0)THEN
-    ftor=self%ffp_scale*self%I%f(psitmp(1))+self%I%f_offset
-  ELSE
-    ftor=SIGN(1.d0,self%I%f_offset)*SQRT(self%ffp_scale*self%I%f(psitmp(1)) + self%I%f_offset**2)
-  END IF
-  IF(pts(1,i)<gs_axis_tol)THEN
-    ! On the axis use the same regularized form as the field evaluator (gs_b_interp_apply)
-    IF((ABS(ftor)>1.d-8*MAX(ABS(self%I%f_offset),1.d0)).AND.(.NOT.axis_warned))THEN
-      axis_warned=.TRUE.
-      CALL oft_warn('gs_save_fields: B_phi is singular on the geometric axis (R=0), F /= 0 at sample point(s) with R=0')
-    END IF
-    B(2)=ftor/(pts(1,i)+gs_epsilon)
-  ELSE
-    B(2)=ftor/pts(1,i)
-  END IF
-  B=B*self%psiscale
-  ! Handle anisotropic pressure
-  IF(ASSOCIATED(self%P_ani))THEN
-    CALL self%P_ani%interp(cell,f,goptmp,pani)
-    B(5) = self%p_scale*self%P%fp(psitmp(1))*pani(2)*self%psiscale/mu0
-  ELSE
-    B(5) = self%p_scale*self%P%f(psitmp(1))*self%psiscale/mu0
-  END IF
-  IF(self%plasma_bounds(1)<-1.d98)THEN
-    B(4)=psitmp(1)
-  ELSE
-    B(4)=psitmp(1)-self%plasma_bounds(1)
-  END IF
-  !---
-  WRITE(io_unit,'(7E18.10)')pts(:,i),B
-END DO
-CLOSE(io_unit)
-CALL psi_eval%delete
-CALL psi_geval%delete
-CALL psi_g2eval%delete
-end subroutine gs_save_fields
 !---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
@@ -6303,7 +6310,7 @@ integer(4), intent(in) :: cell !< Cell for interpolation
 real(8), intent(in) :: f(:) !< Position in cell in logical coord [3]
 real(8), intent(in) :: gop(3,3) !< Logical gradient vectors at f [3,3]
 real(8), intent(out) :: val(:) !< Reconstructed field at f [3]
-REAL(r8) :: psitmp(1),gpsitmp(3),pt(3),btmp(3),d2psi(6)
+REAL(r8) :: psitmp(1),gpsitmp(3),pt(3),btmp(3),bpol(2)
 logical :: in_plasma
 pt=self%equil%device%fe_rep%mesh%log2phys(cell,f)
 in_plasma=.TRUE.
@@ -6316,21 +6323,11 @@ END IF
 CALL self%psi_eval%interp(cell,f,gop,psitmp)
 CALL self%psi_geval%interp(cell,f,gop,gpsitmp)
 ! Evaluate B-field
-IF((pt(1)<gs_axis_tol).AND.(self%equil%device%axis_ncons>0))THEN
-  ! Regular limit on the axis when regularity constraints are active (psi=0 on axis): B_R = -d2psi/dRdZ, B_Z = d2psi/dR2
-  CALL self%psi_g2eval%interp(cell,f,gop,d2psi)
-  btmp(1)=-self%equil%psiscale*d2psi(2)
-  btmp(3)=self%equil%psiscale*d2psi(1)
-ELSE
-  btmp(1)=-self%equil%psiscale*gpsitmp(2)/(pt(1)+gs_epsilon)
-  btmp(3)=self%equil%psiscale*gpsitmp(1)/(pt(1)+gs_epsilon)
-END IF
+CALL gs_bpol(self%equil%device,self%psi_g2eval,cell,f,pt(1),gpsitmp,bpol)
+btmp(1)=self%equil%psiscale*bpol(1)
+btmp(3)=self%equil%psiscale*bpol(2)
 IF(in_plasma.AND.(psitmp(1)>self%equil%plasma_bounds(1)))THEN
-  IF(self%equil%mode==0)THEN
-    btmp(2)=self%equil%psiscale*(self%equil%ffp_scale*self%equil%I%f(psitmp(1))+self%equil%I%f_offset)/(pt(1)+gs_epsilon)
-  ELSE
-    btmp(2)=self%equil%psiscale*SIGN(1.d0,self%equil%I%f_offset)*SQRT(self%equil%ffp_scale*self%equil%I%f(psitmp(1)) + self%equil%I%f_offset**2)/(pt(1)+gs_epsilon)
-  END IF
+  btmp(2)=self%equil%psiscale*gs_fpol(self%equil,psitmp(1))/(pt(1)+gs_epsilon)
 ELSE
   btmp(2)=self%equil%psiscale*self%equil%I%f_offset/(pt(1)+gs_epsilon)
 END IF
@@ -6819,20 +6816,24 @@ end subroutine gs_save_prof
 !!
 !! Supported boundary conditions
 !! - `'none'` Full matrix
-!! - `'zerob'` Dirichlet for all boundary DOF
+!! - `'curr'` Current projection (see @ref gs_psi2curr): identity rows for DoFs on the geometric
+!!   axis and axis regularity constraints (requires `gs_obj`)
 !------------------------------------------------------------------------------
-subroutine build_mrop(fe_rep,mat,bc)
+subroutine build_mrop(fe_rep,mat,bc,gs_obj)
 type(oft_scalar_bfem), intent(inout) :: fe_rep !< 2D Lagrange FE representation
 class(oft_matrix), pointer, intent(inout) :: mat !< Matrix object
 character(LEN=*), intent(in) :: bc !< Boundary condition
+class(gs_factory), optional, intent(inout) :: gs_obj !< G-S object (required for `'curr'`)
 integer(i4) :: i,m,jr,jc
 integer(i4), allocatable :: j(:)
-real(r8) :: vol,det,goptmp(3,4),elapsed_time,pt(3)
+real(r8) :: vol,det,goptmp(3,4),elapsed_time,pt(3),one(1,1)
 real(r8), allocatable :: rop(:),mop(:,:)
-logical :: curved
+logical :: curved,curr_bc
 CLASS(oft_vector), POINTER :: oft_lag_vec
 type(oft_timer) :: mytimer
 DEBUG_STACK_PUSH
+curr_bc=(TRIM(bc)=="curr")
+IF(curr_bc.AND.(.NOT.PRESENT(gs_obj)))CALL oft_abort('G-S object required for "curr"','build_mrop',__FILE__)
 IF(oft_debug_print(1))THEN
   WRITE(*,'(2X,A)')'Constructing Boundary LAG::MOP'
   CALL mytimer%tick()
@@ -6874,6 +6875,13 @@ do i=1,fe_rep%mesh%nc
   end do
   !---Get local to global DOF mapping
   call fe_rep%ncdofs(i,j)
+  IF(curr_bc)THEN
+    !---Condense axis slave DoFs, before boundary conditions
+    CALL gs_obj%axis_cell_mat(j,mop)
+    DO jr=1,fe_rep%nce
+      IF(gs_obj%axis_flag(j(jr)))mop(jr,:)=0.d0
+    END DO
+  END IF
   !---Add local values to global matrix
   !!$omp ordered
   call mat%atomic_add_values(j,j,mop,fe_rep%nce,fe_rep%nce)
@@ -6881,6 +6889,18 @@ do i=1,fe_rep%mesh%nc
 end do
 deallocate(j,rop,mop)
 !$omp end parallel
+IF(curr_bc)THEN
+  !---Unit diagonal for DoFs on the axis, then replace axis slave rows with constraints
+  one=1.d0
+  ALLOCATE(j(1))
+  DO i=1,fe_rep%nbe
+    IF(.NOT.fe_rep%linkage%leo(i))CYCLE
+    j=fe_rep%lbe(i)
+    IF(gs_obj%axis_flag(j(1)))CALL mat%add_values(j,j,one,1,1)
+  END DO
+  DEALLOCATE(j)
+  CALL gs_obj%axis_constrain_mat(mat)
+END IF
 CALL fe_rep%vec_create(oft_lag_vec)
 CALL mat%assemble(oft_lag_vec)
 CALL oft_lag_vec%delete
@@ -7468,6 +7488,14 @@ IF(ASSOCIATED(self%mop))THEN
   CALL self%mop%delete()
   DEALLOCATE(self%mop)
 END IF
+IF(ASSOCIATED(self%mrop_curr_solver))THEN
+  CALL self%mrop_curr_solver%delete()
+  DEALLOCATE(self%mrop_curr_solver)
+END IF
+IF(ASSOCIATED(self%mrop_curr))THEN
+  CALL self%mrop_curr%delete()
+  DEALLOCATE(self%mrop_curr)
+END IF
 IF(ASSOCIATED(self%bc_rhs_list))DEALLOCATE(self%bc_rhs_list)
 IF(ASSOCIATED(self%bc_lmat))DEALLOCATE(self%bc_lmat)
 IF(ASSOCIATED(self%bc_bmat))DEALLOCATE(self%bc_bmat)
@@ -7482,7 +7510,6 @@ END IF
 IF(ASSOCIATED(self%dels_full))THEN
   CALL self%dels_full%delete()
   DEALLOCATE(self%dels_full)
-  NULLIFY(self%dels_full)
 END IF
 end subroutine factory_destroy
 !------------------------------------------------------------------------------
@@ -7681,7 +7708,7 @@ DO i=1,self%bc_nrhs
     ed2=elist(1,j)
     pts2(:,1)=smesh%r(1:2,smesh%lc(smesh%cell_ed(1,ed2),cell2))
     pts2(:,2)=smesh%r(1:2,smesh%lc(smesh%cell_ed(2,ed2),cell2))
-    IF((pts2(1,1)<1.d-8).AND.(pts2(1,2)<1.d-8))CYCLE
+    IF((pts2(1,1)<gs_axis_tol).AND.(pts2(1,2)<gs_axis_tol))CYCLE
     CALL self%fe_rep%ncdofs(cell2,el2)
     loc_map2=bemap(el2)
     !
@@ -7718,7 +7745,7 @@ DO i=1,smesh%nbe
   ed1=elist(1,i)
   pts1(:,1)=smesh%r(1:2,smesh%lc(smesh%cell_ed(1,ed1),cell1))
   pts1(:,2)=smesh%r(1:2,smesh%lc(smesh%cell_ed(2,ed1),cell1))
-  IF((pts1(1,1)<1.d-8).AND.(pts1(1,2)<1.d-8))CYCLE
+  IF((pts1(1,1)<gs_axis_tol).AND.(pts1(1,2)<gs_axis_tol))CYCLE
   dl1=pts1(:,1)-pts1(:,2)
   IF(self%olbp(i)==smesh%lc(smesh%cell_ed(2,ed1),cell1))dl1=-dl1
   dl1_mag=SQRT(SUM(dl1**2))
@@ -7770,7 +7797,7 @@ DO i=1,smesh%nbe
       ed2=elist(1,j)
       pts2(:,1)=smesh%r(1:2,smesh%lc(smesh%cell_ed(1,ed2),cell2))
       pts2(:,2)=smesh%r(1:2,smesh%lc(smesh%cell_ed(2,ed2),cell2))
-      IF((pts2(1,1)<1.d-8).AND.(pts2(1,2)<1.d-8))CYCLE
+      IF((pts2(1,1)<gs_axis_tol).AND.(pts2(1,2)<gs_axis_tol))CYCLE
       CALL self%fe_rep%ncdofs(cell2,el2)
       loc_map2=bemap(el2)
       IF(j==i)THEN
@@ -7851,8 +7878,6 @@ IF(nfail>0)THEN
   WRITE(nfail_str,'(I6)')nfail
   CALL oft_warn("QUADPACK integration failed "//TRIM(nfail_str)//" times in vacuum BC calculation.")
 END IF
-!
-IF(.NOT.ASSOCIATED(self%axis_flag))CALL gs_setup_axis(self)
 !
 DO i=1,self%fe_rep%nbe
   IF(self%axis_flag(self%fe_rep%lbe(i)))THEN

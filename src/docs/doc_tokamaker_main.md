@@ -68,7 +68,8 @@ new meshes, see \ref doc_gs_main_mesh_ex.
  - \subpage doc_tMaker_ITER_ex4-legacy
 
 \section doc_gs_main_opts Model options
-Settings that change the model being solved (eg. free- or fixed-boundary, limiters, dipole and mirror configurations)
+Settings that change the model being solved (eg. free- or fixed-boundary, limiters, dipole and mirror configurations,
+and \ref doc_tokamaker_model_options_axis "regularity at the geometric axis")
 are described in:
  - \subpage doc_tokamaker_model_options
 

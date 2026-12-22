@@ -27,7 +27,8 @@ any time after setup with \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_l
 `free_boundary` (default: `True`) selects the boundary condition on the outer boundary of the mesh. With a free boundary,
 the flux there is set by the currents inside the domain (plasma, coils and conductors), so the mesh boundary does not
 need to conform to any flux surface. With `free_boundary = False`, \f$ \psi = 0 \f$ is enforced on the mesh boundary,
-which then forms the boundary of the plasma (see \ref doc_tMaker_fixed_ex1).
+which then forms the boundary of the plasma (see \ref doc_tMaker_fixed_ex1). If the boundary reaches \f$ R = 0 \f$, see
+\ref doc_tokamaker_model_options_axis.
 
 \section doc_tokamaker_model_options_source Parallel current source
 `mode` selects which flux function defines the parallel (\f$ F \f$) part of the current source: `mode = 1` (default)
@@ -61,7 +62,8 @@ floating coil:
    carried by the pressure profile, whose scale is set with the `pax` target. An anisotropic pressure can be used with
    \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_dipole_a "set_dipole_a()".
 
-See \ref doc_tMaker_dipole_ex2 for an example.
+See \ref doc_tMaker_dipole_ex2 for an example. If the plasma region or a conductor reaches \f$ R = 0 \f$, see
+\ref doc_tokamaker_model_options_axis.
 
 \section doc_tokamaker_model_options_mirror Mirror mode
 `mirror_mode = True` (experimental) adapts TokaMaker to axisymmetric magnetic mirrors, where the plasma extends to the
@@ -78,32 +80,78 @@ symmetry axis (\f$ R = 0 \f$):
    carried by the pressure profile, whose scale is set with the `pax` target. An anisotropic pressure from sloshing ions can be used with
    \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_mirror_slosh "set_mirror_slosh()".
 
-See \ref doc_tMaker_wham_ex2 for an example.
+See \ref doc_tMaker_wham_ex2 for an example. For fields on the symmetry axis see \ref doc_tokamaker_model_options_axis.
 
 \section doc_tokamaker_model_options_axis Geometric axis regularity
 When the mesh reaches the geometric axis (\f$ R = 0 \f$), a smooth axisymmetric field requires
-\f$ \psi \sim R^2 \f$ there, so that \f$ \psi \f$ and \f$ \nabla \psi \f$ vanish on the axis. By default this is not
-enforced: \f$ \psi = 0 \f$ is imposed on the axis and integrals use quadrature points with \f$ R > 0 \f$.
-`axis_regularity = True` (default: `False`, setup-only) enforces it with exact linear constraints on the degrees of freedom
-of the cells touching the axis (\f$ \nabla \psi = 0 \f$ at the axis nodes, and \f$ \partial \psi / \partial R = 0 \f$
-along the axis edges for order \f$ \geq 3 \f$), with no additional length scale.
+\f$ \psi = \psi_0 + \frac{1}{2} B_Z(0,Z) R^2 + O(R^4) \f$ there, where \f$ \psi_0 \f$ is the (constant)
+flux on the axis, so that \f$ \nabla \psi = 0 \f$ on the axis. By default only the value of \f$ \psi \f$ is fixed there.
+The small remaining slope makes \f$ \vec{B} \propto \nabla \psi / R \f$ diverge very close to the axis, even though
+\f$ \psi \f$ itself, global quantities and current densities are accurate.
 
-When enabled:
- - \f$ \vec{B} \f$ evaluated exactly at \f$ R = 0 \f$ (field evaluation and saved fields) uses its regular limit,
-   \f$ B_R = -\partial^2 \psi / \partial R \partial Z \f$ and \f$ B_Z = \partial^2 \psi / \partial R^2 \f$. Without the
-   constraint, \f$ \vec{B} \f$ is not well defined exactly on the axis and should not be evaluated there.
- - The toroidal current density from \f$ \Delta^* \psi \f$ (for example
+`axis_regularity = True` (default: `False`, setup-only) removes this slope with exact linear constraints on the degrees
+of freedom of the cells touching the axis, with no additional length scale:
+ - along each mesh edge that leaves the axis, the derivative of \f$ \psi \f$ along the edge is zero at the axis (for order
+   2 the edge midpoint is \f$ \psi_{mid} = (3 \psi_A + \psi_B)/4 \f$, where \f$ A \f$ is the end on the axis);
+ - for order \f$ p \geq 3 \f$, \f$ \partial \psi / \partial R = 0 \f$ also at \f$ p-2 \f$ points inside each edge that
+   lies on the axis.
+
+Each condition removes one unknown, which is eliminated from both the solution and the test functions, so the reduced
+operators stay symmetric. Where a boundary with prescribed flux meets the axis, the boundary value nearest the axis follows
+from the constraint instead of the prescribed value. Flux supplied by
+\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_psi "set_psi()",
+\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.init_psi "init_psi()" or a loaded equilibrium is adjusted to satisfy the
+constraints. This approach keeps \f$ \psi \f$ as the unknown and uses the same elements and mesh as without it.
+
+\subsection doc_tokamaker_model_options_axis_use When to enable it
+Enable it when fields are needed at or very close to the axis, for example for on-axis profiles or field-line tracing
+in mirror and other open-field-line configurations (see \ref doc_tMaker_wham_ex2), and use order \f$ \geq 3 \f$ elements.
+It is **not** a general improvement in accuracy. In cells with an edge on the axis \f$ \psi - \psi_0 \f$ is restricted to
+\f$ R^2 \f$ times a polynomial of degree \f$ p-2 \f$, so one polynomial order of accuracy is lost there (cells that only
+touch the axis at a vertex have \f$ \nabla \psi = 0 \f$ at that vertex). With order 2 this leaves no variation in
+\f$ Z \f$, which degrades \f$ B_R \f$ over the first few cells. Without the setting, order 2 is also inaccurate near the
+axis.
+
+\subsection doc_tokamaker_model_options_axis_output Affected outputs
+ - **\f$ \psi \f$ and \f$ \vec{B} \f$** change in the cells near the axis. At \f$ R = 0 \f$ the field evaluator
+   (\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.get_field_eval "get_field_eval('B')") and the anisotropic pressure
+   models return the regular limit \f$ B_R = 0 \f$, \f$ B_Z = \partial^2 \psi / \partial R^2 \f$, which agrees with nearby points to
+   within the discretization error (at a mesh vertex on the axis \f$ B_Z \f$ is averaged over the neighboring cells with an edge on the axis).
+   Without the setting, \f$ \vec{B} \f$ should not be evaluated at or very close to \f$ R = 0 \f$.
+ - \ref OpenFUSIONToolkit.TokaMaker.util.eval_poloidal_field "eval_poloidal_field()", which evaluates an arbitrary flux
+   vector, raises an error at \f$ R = 0 \f$ with or without the setting.
+ - **Current densities** from \f$ \Delta^* \psi \f$ (for example
+   \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.calc_delstar_curr "calc_delstar_curr()",
    \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.get_conductor_currents "get_conductor_currents()" and
-   \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.plot_eddy "plot_eddy()") includes the boundary term on the axis. Without
-   the constraint this term is singular, which shows up as a spike in the current density at \f$ R = 0 \f$ in plasma or
-   conductor regions that touch the axis (for example the vacuum vessel in \ref doc_tMaker_dipole_ex2).
+   \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.plot_eddy "plot_eddy()") do **not** need this setting. They are computed
+   by projecting \f$ \mu_0 R J_\phi = -\Delta^* \psi \f$ and are zero on the axis. A driven coil region with uniform current
+   density that reaches \f$ R = 0 \f$ therefore also shows zero at its nodes on the axis.
 
-The constraint is **not** a general improvement in accuracy near the axis. For smooth solutions with order \f$ \geq 3 \f$
-elements the unconstrained solution is already close to regular, and near-axis errors in \f$ \psi \f$ and \f$ \vec{B} \f$
-are similar with and without it (the constrained solution can be slightly less accurate at the axis nodes, as the
-constraint reduces the polynomial order available in the axis cells by one). With order 2 elements the constraint
-reduces cells with an edge on the axis to \f$ \psi = c R^2 \f$ (no variation in \f$ Z \f$), which degrades \f$ B_R \f$
-over the first few cells. Use it when on-axis fields or current densities are needed, with order \f$ \geq 3 \f$ elements.
-A warning is printed when the plasma region touches the axis with order 2 elements, or with `axis_regularity` disabled.
-The constraint is not applied for order 1 elements, and MHD regions coupled to TokaMaker that touch the axis are not
-supported with it enabled.
+\subsection doc_tokamaker_model_options_axis_flux Toroidal field and flux functions
+The setting acts only on \f$ \psi \f$. Where the plasma reaches the axis, \f$ B_\phi = F/R \f$ and
+\f$ J_\phi = R p' + F F' / (\mu_0 R) \f$ are finite only if both \f$ F \f$ and \f$ F F' \f$ vanish at the value of
+\f$ \psi \f$ on the axis, which requires `F0 = 0`. For example, \f$ F \f$ proportional to \f$ \psi - \psi_0 \f$
+satisfies both conditions, while a constant \f$ F F' \f$ does not. If \f$ F F' \f$ is nonzero on the axis,
+\f$ \psi \f$ gains a term proportional to \f$ R^2 \ln R \f$ and \f$ B_Z \f$ diverges logarithmically, which no constraint
+on \f$ \psi \f$ can remove. If open flux surrounds the axis, \f$ F = F_0 \f$ there, so \f$ B_\phi \f$ is singular unless
+`F0 = 0`.
+
+\subsection doc_tokamaker_model_options_axis_warn Warnings and limitations
+Warnings are printed when:
+ - the plasma region touches the axis with order 2 elements (with or without the setting), or with order
+   \f$ \geq 3 \f$ and the setting disabled;
+ - the plasma region touches the axis with nonzero `F0`;
+ - after a solve, the plasma reaches the axis and \f$ F \f$ or \f$ F F' \f$ is nonzero there.
+
+The constraints are not applied for order 1 elements (a warning is printed if the setting is enabled). MHD regions
+coupled to TokaMaker (\ref doc_mug_xmhd_2d_eqns) may not touch the axis when the setting is enabled.
+
+\subsection doc_tokamaker_model_options_axis_ref References
+ - F. Assous, P. Ciarlet and S. Labrunie, "Theoretical tools to solve the axisymmetric Maxwell equations",
+   [Math. Methods Appl. Sci. **25**, 49 (2002)](https://doi.org/10.1002/mma.279).
+ - J. Gopalakrishnan and J. E. Pasciak, "The convergence of V-cycle multigrid algorithms for axisymmetric Laplace and
+   Maxwell equations", [Math. Comp. **75**, 1697 (2006)](https://doi.org/10.1090/S0025-5718-06-01884-9).
+ - H. R. Lewis and P. M. Bellan, "Physical constraints on the coefficients of Fourier expansions in cylindrical
+   coordinates", [J. Math. Phys. **31**, 2592 (1990)](https://doi.org/10.1063/1.529009).
+ - E. C. Howell and C. R. Sovinec, "Solving the Grad-Shafranov equation with spectral elements",
+   [Comput. Phys. Commun. **185**, 1415 (2014)](https://doi.org/10.1016/j.cpc.2014.02.008).

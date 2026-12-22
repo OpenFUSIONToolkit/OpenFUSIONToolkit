@@ -88,6 +88,7 @@ TYPE(mugtok_instance), POINTER :: sim_obj
 INTEGER(i4), POINTER, DIMENSION(:) :: mhd_int
 REAL(r8), POINTER, DIMENSION(:) :: dens_tmp,visc_tmp
 LOGICAL, ALLOCATABLE, DIMENSION(:) :: mhd_flag
+CHARACTER(LEN=OFT_ERROR_SLEN) :: error
 IF(.NOT.mugtok_ccast(mugtok_ptr,sim_obj,error_str))RETURN
 CALL c_f_pointer(mhd_flag_ptr,mhd_int,[nreg])
 CALL c_f_pointer(dens_ptr,dens_tmp,[nreg])
@@ -95,8 +96,9 @@ CALL c_f_pointer(visc_ptr,visc_tmp,[nreg])
 ALLOCATE(mhd_flag(nreg))
 mhd_flag=(mhd_int/=0)
 CALL sim_obj%sim%setup(sim_obj%equil,dt,lin_tol,nl_tol,mhd_flag,dens_tmp,visc_tmp, &
-                       incomp=LOGICAL(incomp),toroidal_flow=LOGICAL(toroidal_flow))
+                       incomp=LOGICAL(incomp),toroidal_flow=LOGICAL(toroidal_flow),error_str=error)
 DEALLOCATE(mhd_flag)
+IF(LEN_TRIM(error)>0)CALL copy_string(TRIM(error),error_str)
 END SUBROUTINE mugtok_setup
 !---------------------------------------------------------------------------------
 !> Advance the coupled solution by one timestep

@@ -13,6 +13,7 @@
 !------------------------------------------------------------------------------
 MODULE gs_eq
 USE oft_base
+USE mhd_utils, ONLY: gs_axis_tol
 USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes, hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_mesh_type, ONLY: oft_mesh, bmesh_findcell
 USE oft_mesh_local, ONLY: bmesh_local_init
@@ -145,7 +146,6 @@ integer(i4), intent(in) :: cell !< Cell for interpolation
 real(r8), intent(in) :: f(:) !< Position in cell in logical coord [4]
 real(r8), intent(in) :: gop(3,4) !< Logical gradient vectors at f [3,4]
 real(r8), intent(out) :: val(:) !< Reconstructed field at f [1]
-real(r8), parameter :: gs_eq_axis_tol=1.d-8 !< Tolerance for points considered on the R=0 axis
 real(r8) :: rz(2),f_tri(3),goptmp(3,3),pt(3),b_axi(3),rhat(2),that(2)
 DEBUG_STACK_PUSH
 !---
@@ -167,7 +167,7 @@ ELSE IF(self%cyl_axis==3)THEN
   rhat=pt([1,2])
 END IF
 !---Radial unit vector; on the axis (R=0) the horizontal field vanishes (regular limit)
-IF(rz(1)>gs_eq_axis_tol)THEN
+IF(rz(1)>gs_axis_tol)THEN
   rhat=rhat/rz(1)
 ELSE
   rhat=0.d0

@@ -9,6 +9,7 @@ import os
 import sys
 import json
 import numpy as np
+from scipy.special import jv, jn_zeros
 test_dir = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(os.path.abspath(os.path.join(test_dir, '..', '..')))
 import oft_testing
@@ -20,6 +21,56 @@ from OpenFUSIONToolkit.TokaMaker.util import create_power_flux_fun
 
 def mp_run(target,args,timeout=30):
     return oft_testing.mp_run(target,args,test_dir,timeout=timeout)
+
+
+# Nodes with R below this are on the geometric axis
+AXIS_R_TOL = 1.E-9
+
+
+def spheromak_psi(r_grid,z_grid,a,h):
+    '''Lowest Grad-Shafranov eigenmode in a cylinder of radius `a` and height `h`, normalized to unit peak'''
+    gamma_11 = jn_zeros(1,1)[0]*r_grid/a
+    x_01 = jn_zeros(0,1)[0]
+    norm = x_01*jv(1,x_01)
+    return gamma_11*jv(1,gamma_11)*np.sin(np.pi*z_grid/h)/norm
+
+
+def build_sph_solver(fe_order,F0=0.0,mesh_resolution=0.05,axis_regularity=True,mode=None,nl_tol=1.E-12):
+    '''Force-free spheromak (FF' linear in psi) in the fixed-boundary unit cylinder, whose mesh touches R=0
+
+    `axis_regularity=None` and `mode=None` (parallel current formulation) leave the default settings. Returns the
+    solver, ready to solve, and the mesh points and cells.
+    '''
+    gs_mesh = gs_Domain()
+    gs_mesh.define_region('plasma',mesh_resolution,'plasma')
+    gs_mesh.add_rectangle(0.5,0.5,1.0,1.0,'plasma')
+    mesh_pts, mesh_lc, _ = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.settings.free_boundary = False
+    if axis_regularity is not None:
+        mygs.settings.axis_regularity = axis_regularity
+    if mode is not None:
+        mygs.settings.mode = mode
+    mygs.setup_model(mesh_pts, mesh_lc, order=fe_order, F0=F0)
+    mygs.p_scale = 0.0
+    mygs.set_profiles(ffp_prof={'type': 'linterp','x': [0.0,1.0],'y': [1.0,0.0]},pp_prof={'type': 'flat'})
+    mygs.settings.nl_tol = nl_tol
+    mygs.settings.maxits = 100
+    # No under-relaxation of the nonlinear iteration
+    mygs.urf = 0.0
+    mygs.update_settings()
+    mygs.init_psi()
+    return mygs, mesh_pts, mesh_lc
+
+
+def first_axis_layer(mygs):
+    '''Mask of the nodes of the first layer off the geometric axis: those connected to an axis node in the
+    FE-order sub-triangulation'''
+    on_axis = mygs.r[:,0] < AXIS_R_TOL
+    next_to_axis = np.zeros(on_axis.shape,dtype=bool)
+    next_to_axis[mygs.lc[on_axis[mygs.lc].any(axis=1),:]] = True
+    return next_to_axis & ~on_axis
 
 
 def load_fixture(filename):

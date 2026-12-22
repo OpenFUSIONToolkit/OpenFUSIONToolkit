@@ -336,8 +336,7 @@ NULLIFY(currs_tmp)
 DO j=1,4
     ! CALL vector_extrapolate(extrapt,extrap_fields,nextrap,time_val+self%dt,psi_sol)
     !---Apply BCs
-    CALL self%mfop%gs_device%zerob_bc%apply(self%rhs)
-    CALL self%mfop%gs_device%axis_fold_vec(self%rhs)
+    CALL self%mfop%gs_device%galerkin_bc(self%rhs)
     IF(self%mfop%gs_device%ncoils>0)THEN
         ! Set Icoil BCs and add voltage to RHS
         CALL self%rhs%get_local(currs_tmp,2)
@@ -366,7 +365,6 @@ DO j=1,4
         CALL self%vac_pre%update(.TRUE.)
         CALL apply_rhs(self%mfop,self%psi_sol,self%rhs)
         CALL self%mfop%gs_device%zerob_bc%apply(self%rhs) ! TODO: Is this needed?
-        CALL self%mfop%gs_device%axis_fold_vec(self%rhs)
         CYCLE
     ELSE
         EXIT
