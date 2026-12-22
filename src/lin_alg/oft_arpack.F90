@@ -21,6 +21,7 @@ USE oft_solver_base, ONLY: oft_solver, oft_eigsolver, oft_solver_bc
 IMPLICIT NONE
 #include "local.h"
 PRIVATE
+INTEGER(i4), PUBLIC, PARAMETER :: arpack_extract_error = -1000 !< Solver status when eigenpair extraction fails
 !------------------------------------------------------------------------------
 !> Implicity Restarted Arnoldi Method
 !------------------------------------------------------------------------------
@@ -28,8 +29,9 @@ TYPE, PUBLIC, EXTENDS(oft_eigsolver) :: oft_iram_eigsolver
   INTEGER(i4) :: mode = 1 !< Operational mode
   INTEGER(i4) :: nev = 1 !< Number of eigenvalues to compute
   INTEGER(i4) :: ncv = 0 !< Size of Ritz space (determined in call to `apply`)
-  INTEGER(i4) :: info = 0 !< Solver status/return code
-  INTEGER(i4) :: nconv = 0 !< Number of converged eigenpairs stored by `apply` (at most `nev`)
+  INTEGER(i4) :: info = 0 !< Solver status (negative: error, 0: converged, positive: stopped early, see `nconv`)
+  INTEGER(i4) :: extract_info = 0 !< Status from ARPACK eigenpair extraction (any nonzero value is an error)
+  INTEGER(i4) :: nconv = 0 !< Number of converged eigenpairs (at most `nev`)
   REAL(r8) :: tol = 1.E-10_r8 !< Solver tolerance
   REAL(r8), POINTER, DIMENSION(:,:) :: eig_val => NULL() !< Eigenvalues
   REAL(r8), POINTER, DIMENSION(:,:) :: eig_vec => NULL() !< Eigenvectors
@@ -52,8 +54,9 @@ TYPE, PUBLIC, EXTENDS(oft_eigsolver) :: oft_irlm_eigsolver
   INTEGER(i4) :: mode = 1 !< Operational mode
   INTEGER(i4) :: nev = 1 !< Number of eigenvalues to compute
   INTEGER(i4) :: ncv = 0 !< Size of Ritz space (determined in call to `apply`)
-  INTEGER(i4) :: info = 0 !< Solver status/return code
-  INTEGER(i4) :: nconv = 0 !< Number of converged eigenpairs stored by `apply` (at most `nev`)
+  INTEGER(i4) :: info = 0 !< Solver status (negative: error, 0: converged, positive: stopped early, see `nconv`)
+  INTEGER(i4) :: extract_info = 0 !< Status from ARPACK eigenpair extraction (any nonzero value is an error)
+  INTEGER(i4) :: nconv = 0 !< Number of converged eigenpairs (at most `nev`)
   REAL(r8) :: tol = 1.E-10_r8 !< Solver tolerance
   REAL(r8), POINTER, DIMENSION(:,:) :: eig_val => NULL() !< Eigenvalues
   REAL(r8), POINTER, DIMENSION(:,:) :: eig_vec => NULL() !< Eigenvectors
@@ -292,7 +295,31 @@ INTERFACE
   END SUBROUTINE pdseupd
 #endif
 END INTERFACE
+PUBLIC arpack_solve_status
 CONTAINS
+!------------------------------------------------------------------------------
+!> Combine the ARPACK iteration and extraction return codes into a solver status and converged count
+!!
+!! The extraction routines use positive codes for some errors (eg. 1 when `dneupd` cannot reorder the Schur
+!! form), while positive codes from the iteration only mean that it stopped before all requested eigenpairs
+!! converged. All extraction errors are therefore mapped to the negative status `arpack_extract_error`.
+!------------------------------------------------------------------------------
+SUBROUTINE arpack_solve_status(iter_info,extract_info,nfound,nev,info,nconv)
+INTEGER(i4), INTENT(in) :: iter_info !< Return code from the iteration (`d[n,s]aupd`)
+INTEGER(i4), INTENT(in) :: extract_info !< Return code from the extraction (`d[n,s]eupd`), 0 if not called
+INTEGER(i4), INTENT(in) :: nfound !< Number of converged eigenpairs reported by ARPACK
+INTEGER(i4), INTENT(in) :: nev !< Number of eigenpairs requested
+INTEGER(i4), INTENT(out) :: info !< Solver status (negative for all errors)
+INTEGER(i4), INTENT(out) :: nconv !< Number of valid eigenpairs
+info=iter_info
+nconv=0
+IF(iter_info<0)RETURN
+IF(extract_info/=0)THEN
+  info=arpack_extract_error
+ELSE
+  nconv=MAX(0,MIN(nfound,nev))
+END IF
+END SUBROUTINE arpack_solve_status
 !------------------------------------------------------------------------------
 !> Compute the eigenvalue and eigenvector of a matrix system (A*x = Lam*M*x) using
 !! an Implicitly Restarted Arnoldi Iteration.
@@ -305,7 +332,7 @@ CLASS(oft_iram_eigsolver), intent(inout) :: self
 CLASS(oft_vector), intent(inout) :: u !< Guess field/Eigenvector
 REAL(r8), intent(inout) :: alam !< Eigenvalue
 INTEGER(i4) :: i,j,ind,nslice,neigs,comm
-INTEGER(i4) :: ido,ldv,lworkl,info
+INTEGER(i4) :: ido,ldv,lworkl,info,iter_info,nfound
 INTEGER(i4), DIMENSION(:) :: iparam(11),ipntr(14)
 INTEGER(i4), POINTER, DIMENSION(:) :: emap
 REAL(r8) :: sigmar,sigmai
@@ -390,6 +417,7 @@ comm = oft_env%comm
 #endif
 i=0
 self%info=0
+self%extract_info=0
 self%nconv=0
 DO
   !---Call APRACK driver
@@ -463,10 +491,12 @@ DO
     self%info=info
     IF(oft_env%head_proc.AND.oft_env%pm)WRITE(*,*)'Fetching EVs',info
     !---Retrieve the converged eigenvalues and eigenvectors (dneupd resets info and only sets the first
-    !   iparam(5) entries, so the iteration status and the count are kept here)
-    self%nconv=iparam(5)
+    !   iparam(5) entries). It may also increase nev by one to keep a complex pair together
+    iter_info=info
+    info=0
+    nfound=iparam(5)
     dr=0.d0; di=0.d0
-    IF(self%nconv>0)THEN
+    IF(nfound>0)THEN
       IF(u%ng==u%nslice)THEN
         CALL dneupd(rvec,'A',select,dr,di,v,ldv, &
                     sigmar,sigmai,workev,bmat,nslice,self%which,self%nev,self%tol, &
@@ -480,33 +510,29 @@ DO
                      workl,lworkl,info)
 #endif
       END IF
-      IF(info/=0)THEN ! Error in extraction
-        IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
-        self%info=info
-        self%nconv=0
-      ELSE
-        self%nconv=MIN(iparam(5),self%nev)
-      END IF
     END IF
+    self%nev=neigs
+    self%extract_info=info
+    CALL arpack_solve_status(iter_info,info,nfound,neigs,self%info,self%nconv)
     !---Zero non-converged eigenvalues and eigenvectors
-    IF(self%nconv<self%nev)THEN
-      IF(self%info>=0)THEN
-        IF(oft_env%head_proc)WRITE(*,*)'Only ',self%nconv,' of ',self%nev,' eigenvalues converged in IRAM solve'
-        self%info=self%nconv
-      END IF
-      DO i=self%nconv+1,self%nev
-        dr(i)=0.d0
-        di(i)=0.d0
-        v(:,i)=0.d0
-      END DO
+    IF(self%info<0)THEN
+      IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
+    ELSE IF(self%nconv<self%nev)THEN
+      IF(oft_env%head_proc)WRITE(*,*)'Only ',self%nconv,' of ',self%nev,' eigenvalues converged in IRAM solve'
     END IF
+    DO i=self%nconv+1,self%nev
+      dr(i)=0.d0
+      di(i)=0.d0
+      v(:,i)=0.d0
+    END DO
     IF(oft_env%head_proc.AND.oft_env%pm)THEN
       WRITE(*,*)'Solve Complete:'
       WRITE(*,*)'  ',dr(1:self%nev)
       WRITE(*,*)'  ',di(1:self%nev)
     END IF
-    !---
-    ind=MAXLOC(dr(1:self%nev),DIM=1)
+    !---Select the converged eigenvalue with the largest real part (a zeroed slot if nothing converged)
+    ind=1
+    IF(self%nconv>0)ind=MAXLOC(dr(1:self%nconv),DIM=1)
     !---Copy eigenvector to output
     vslice=>v(:,ind)
     CALL u%restore_slice(vslice)
@@ -541,7 +567,7 @@ CLASS(oft_iram_eigsolver), INTENT(inout) :: self
 CLASS(oft_vector), intent(inout) :: u !< Guess field/Eigenvector
 REAL(r8), intent(inout) :: alam !< Eigenvalue
 INTEGER(i4) :: i,j,comm
-INTEGER(i4) :: ido,nslice,nev,ncv,ldv,lworkl,info
+INTEGER(i4) :: ido,nslice,nev,ncv,ldv,lworkl,info,iter_info,nfound
 INTEGER(i4), DIMENSION(:) :: iparam(11),ipntr(14)
 REAL(r8) :: sigmar,sigmai
 REAL(r8), POINTER, DIMENSION(:) :: vslice
@@ -610,6 +636,8 @@ comm = oft_env%comm%MPI_VAL
 comm = oft_env%comm
 #endif
 self%info=0
+self%extract_info=0
+self%nconv=0
 DO i=1,4000
   !---Call APRACK driver
   IF(u%ng==u%nslice)THEN
@@ -671,8 +699,11 @@ DO i=1,4000
   ELSE ! Solver has converged
     self%info=info
     !---Retrieve eigenvalues (none if nothing converged)
+    iter_info=info
+    info=0
+    nfound=iparam(5)
     dr=0.d0; di=0.d0
-    IF(iparam(5)>0)THEN
+    IF(nfound>0)THEN
       IF(u%ng==u%nslice)THEN
         CALL dneupd(rvec,'A',select,dr,di,v,ldv, &
         sigmar,sigmai,workev,bmat,nslice,which,nev,self%tol, &
@@ -684,14 +715,15 @@ DO i=1,4000
           resid,ncv,v,ldv,iparam,ipntr,workd,workl,lworkl,info)
 #endif
       END IF
-      IF(info/=0)THEN
-        IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
-        self%info=info
-        dr=0.d0
-      END IF
-    ELSE
+    END IF
+    self%extract_info=info
+    CALL arpack_solve_status(iter_info,info,nfound,1,self%info,self%nconv)
+    IF(self%info<0)THEN
+      IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
+    ELSE IF(self%nconv==0)THEN
       IF(oft_env%head_proc)WRITE(*,*)'No eigenvalues converged in IRAM solve'
     END IF
+    IF(self%nconv==0)dr=0.d0
     !---Ouput solution
     alam=dr(1)
     EXIT
@@ -728,7 +760,7 @@ CLASS(oft_irlm_eigsolver), intent(inout) :: self
 CLASS(oft_vector), intent(inout) :: u !< Guess field/Eigenvector
 REAL(r8), intent(inout) :: alam !< Eigenvalue
 INTEGER(i4) :: i,j,comm
-INTEGER(i4) :: ido,nslice,ldv,lworkl,info
+INTEGER(i4) :: ido,nslice,ldv,lworkl,info,iter_info,nfound
 INTEGER(i4), DIMENSION(:) :: iparam(11),ipntr(11)
 REAL(r8) :: sigma
 REAL(r8), POINTER, DIMENSION(:) :: vslice
@@ -811,6 +843,7 @@ comm = oft_env%comm
 #endif
 i=0
 self%info=0
+self%extract_info=0
 self%nconv=0
 DO
   !---Call APRACK driver
@@ -883,10 +916,12 @@ DO
     self%info=info
     IF(oft_env%head_proc.AND.oft_env%pm)WRITE(*,*)'Fetching EVs'
     !---Retrieve the converged eigenvalues and eigenvectors (dseupd resets info and only sets the first
-    !   iparam(5) entries, so the iteration status and the count are kept here)
-    self%nconv=iparam(5)
+    !   iparam(5) entries)
+    iter_info=info
+    info=0
+    nfound=iparam(5)
     d=0.d0
-    IF(self%nconv>0)THEN
+    IF(nfound>0)THEN
       IF(u%ng==u%nslice)THEN
         CALL dseupd(rvec,'A',select,d,v,ldv, &
           sigma,bmat,nslice,self%which,self%nev,self%tol, &
@@ -898,25 +933,19 @@ DO
           resid,self%ncv,v,ldv,iparam,ipntr,workd,workl,lworkl,info)
 #endif
       END IF
-      IF(info/=0)THEN ! Error in extraction
-        IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
-        self%info=info
-        self%nconv=0
-      ELSE
-        self%nconv=MIN(iparam(5),self%nev)
-      END IF
     END IF
+    self%extract_info=info
+    CALL arpack_solve_status(iter_info,info,nfound,self%nev,self%info,self%nconv)
     !---Zero non-converged eigenvalues and eigenvectors
-    IF(self%nconv<self%nev)THEN
-      IF(self%info>=0)THEN
-        IF(oft_env%head_proc)WRITE(*,*)'Only ',self%nconv,' of ',self%nev,' eigenvalues converged in IRLM solve'
-        self%info=self%nconv
-      END IF
-      DO i=self%nconv+1,self%nev
-        d(i)=0.d0
-        v(:,i)=0.d0
-      END DO
+    IF(self%info<0)THEN
+      IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
+    ELSE IF(self%nconv<self%nev)THEN
+      IF(oft_env%head_proc)WRITE(*,*)'Only ',self%nconv,' of ',self%nev,' eigenvalues converged in IRLM solve'
     END IF
+    DO i=self%nconv+1,self%nev
+      d(i)=0.d0
+      v(:,i)=0.d0
+    END DO
     IF(oft_env%head_proc.AND.oft_env%pm)THEN
       WRITE(*,*)'Solve Complete:'
       WRITE(*,*)'  ',d(1:self%nev)
@@ -955,7 +984,7 @@ CLASS(oft_irlm_eigsolver), INTENT(inout) :: self
 CLASS(oft_vector), intent(inout) :: u !< Guess field/Eigenvector
 REAL(r8), intent(inout) :: alam !< Eigenvalue
 INTEGER(i4) :: i,j,comm
-INTEGER(i4) :: ido,nslice,nev,ncv,ldv,lworkl,info
+INTEGER(i4) :: ido,nslice,nev,ncv,ldv,lworkl,info,iter_info,nfound
 INTEGER(i4), DIMENSION(:) :: iparam(11),ipntr(11)
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: emap
 REAL(r8) :: sigma
@@ -1025,6 +1054,8 @@ comm = oft_env%comm%MPI_VAL
 comm = oft_env%comm
 #endif
 self%info=0
+self%extract_info=0
+self%nconv=0
 DO
   !---Call APRACK driver
   IF(u%ng==u%nslice)THEN
@@ -1098,8 +1129,11 @@ DO
       IF(oft_env%head_proc)WRITE(*,*)'Maximum number of Iterations reached'
     END IF
     !---Retrieve eigenvalues (none if nothing converged)
+    iter_info=info
+    info=0
+    nfound=iparam(5)
     d=0.d0
-    IF(iparam(5)>0)THEN
+    IF(nfound>0)THEN
       IF(u%ng==u%nslice)THEN
         CALL dseupd(rvec,'A',select,d,v(:,1:nev),ldv, &
           sigma,bmat,nslice,which,nev,self%tol,resid,ncv,v,ldv, &
@@ -1111,14 +1145,15 @@ DO
           iparam,ipntr,workd,workl,lworkl,info)
 #endif
       END IF
-      IF(info/=0)THEN
-        IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
-        self%info=info
-        d=0.d0
-      END IF
-    ELSE
+    END IF
+    self%extract_info=info
+    CALL arpack_solve_status(iter_info,info,nfound,1,self%info,self%nconv)
+    IF(self%info<0)THEN
+      IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
+    ELSE IF(self%nconv==0)THEN
       IF(oft_env%head_proc)WRITE(*,*)'No eigenvalues converged in IRLM solve'
     END IF
+    IF(self%nconv==0)d=0.d0
     !---Ouput solution
     alam=d(1)
     EXIT

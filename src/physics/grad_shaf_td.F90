@@ -558,14 +558,16 @@ IF(do_con)THEN
       ierr_loc=3
     END IF
   END IF
-  IF(do_mass)THEN
-    wrap_inertia%con_vec=>con_vec
-    wrap_inertia%con_sol=>con_sol
-    wrap_inertia%con_denom=denom
-  ELSE
-    wrap_mat%con_vec=>con_vec
-    wrap_mat%con_sol=>con_sol
-    wrap_mat%con_denom=denom
+  IF(ierr_loc==0)THEN
+    IF(do_mass)THEN
+      wrap_inertia%con_vec=>con_vec
+      wrap_inertia%con_sol=>con_sol
+      wrap_inertia%con_denom=denom
+    ELSE
+      wrap_mat%con_vec=>con_vec
+      wrap_mat%con_sol=>con_sol
+      wrap_mat%con_denom=denom
+    END IF
   END IF
   CALL con_tmp%delete()
   DEALLOCATE(con_tmp,con_vals)
@@ -586,9 +588,8 @@ IF(ierr_loc==0)THEN
 END IF
 
 IF(ierr_loc==0)THEN
-  !---Map eigenvalues of the shift-invert operator, 1/(mu-omega), back to mu. ARPACK may increase nev by one
-  !   to keep a complex pair together, but only the requested number of eigenpairs is stored, and only the
-  !   first arsolver%nconv of them converged
+  !---Map eigenvalues of the shift-invert operator, 1/(mu-omega), back to mu. Only the first arsolver%nconv of
+  !   the requested eigenpairs converged
   nev_out=SIZE(arsolver%eig_val,DIM=2)
   ALLOCATE(sort_tmp(nev_out),eig_tmp(nev_out),mu_vals(2,nev_out))
   DO i=1,nev_out

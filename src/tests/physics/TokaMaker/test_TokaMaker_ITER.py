@@ -135,6 +135,26 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                     mygs.compute_linear_stability(1.E2,2,False,**kwargs)
                 except ValueError:
                     bad_inputs += 1
+            # A search near Alfvenic rates only resolves the few modes that are isolated from the dense stable
+            # spectrum: the missing ones must follow the converged ones, with the sentinel and a zero vector
+            missing_ok = True
+            if fe_orders[0] == 2:
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    gamma_alf, vec_alf = mygs.compute_linear_stability(1.E7,4,False,mass_density=4.2E-5)
+                missing = (gamma_alf.real < -1.E98)
+                n_found = np.count_nonzero(~missing)
+                missing_ok = (n_found < 4) and np.all(missing[n_found:]) and np.all(gamma_alf[n_found:] == -1.E99)
+                missing_ok = missing_ok and np.all(np.diff(gamma_alf.real[:n_found]) <= 0.0)
+                missing_ok = missing_ok and np.array_equal(np.any(vec_alf != 0.0,axis=1),~missing)
+            # The constraint cannot be applied without a plasma
+            vac_eq = mygs.vac_solve()
+            vac_errors = 0
+            for kwargs in ({'flux_constraint': True}, {'mass_density': 4.2E-7}):
+                try:
+                    vac_eq.compute_linear_stability(1.E2,2,False,**kwargs)
+                except Exception as err:
+                    vac_errors += ('requires a plasma' in str(err))
             mp_q.put([{'gamma': gamma_real.real, 'gamma_unconstrained': gamma_uncon.real, 'gamma_ib': gamma_ib,
                        'gamma_heavy': gamma_heavy.real[:1], 'heavy_freq': abs(gamma_heavy.imag[1:3]),
                        'gamma_varprof': gamma_varprof.real[:1],
@@ -142,7 +162,8 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                        'prof_diff': abs(gamma_prof-gamma_heavy).max()/abs(gamma_heavy).max(),
                        'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy),
                        'n_warn_vert': n_warn_vert, 'flux_net': flux_net, 'xpt_flagged': xpt_flagged,
-                       'xpt_nwarn': xpt_nwarn, 'bad_inputs': bad_inputs}])
+                       'xpt_nwarn': xpt_nwarn, 'bad_inputs': bad_inputs, 'missing_ok': bool(missing_ok),
+                       'vac_errors': vac_errors}])
             oftpy_dump_cov()
             return
         if test_type.startswith('stab'):
@@ -470,8 +491,8 @@ def test_ITER_stability_inertia(order):
     flux surfaces and the plasma-averaged flux constraint: a realistic density with and without the constraint,
     the massless system with the constraint (with and without the bounding-flux terms), a large uniform density
     (with an oscillating pair), the same density given as a profile, and a nonuniform profile. Also checks the
-    flux constraint on the eigenvectors, the X-point warning on synthetic modes and that non-finite inputs are
-    rejected'''
+    flux constraint on the eigenvectors, the X-point warning on synthetic modes, how modes that do not converge
+    are returned, and that non-finite inputs and a constraint without a plasma are rejected'''
     exp_dict = {
         'gamma': [12.352, -1.3082, -3.2102, -5.1198, -5.6185],
         'gamma_unconstrained': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
@@ -483,7 +504,7 @@ def test_ITER_stability_inertia(order):
         exp_dict['heavy_freq'] = [29.371, 29.371]
     else:
         exp_dict['heavy_freq'] = [28.698, 28.698]
-    results = mp_run(run_ITER_case,(1.0,(order,),'stab_inertia',1.0),timeout=120)
+    results = mp_run(run_ITER_case,(1.0,(order,),'stab_inertia',1.0),timeout=240)
     assert validate_dict(results,exp_dict)
     assert results[0]['complex']
     assert results[0]['massless_diff'] < 1.E-4
@@ -493,6 +514,8 @@ def test_ITER_stability_inertia(order):
     assert results[0]['xpt_flagged'] == [0]
     assert results[0]['xpt_nwarn'] == 1
     assert results[0]['bad_inputs'] == 4
+    assert results[0]['missing_ok']
+    assert results[0]['vac_errors'] == 2
 
 
 @pytest.mark.coverage
