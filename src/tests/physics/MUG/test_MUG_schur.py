@@ -4,141 +4,82 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # MUG tests: physics-based Block-Schur preconditioner (<pre type="block_schur">)
-# for the 3-D mixed H(curl)+grad(H1) xMHD module (xmhd.F90).
+# and shared parabolized SI operator (xmhd_si_ops) for the 3-D mixed
+# H(curl)+grad(H1) xMHD module (xmhd.F90).
 #
-# Verifies factorization types (ldu, lower, upper, diag), built-in defaults,
-# p-MG and h+p-MG on S_V and J_SS, nested Krylov+MG sub-solvers, native and
-# PETSc MPI backends, MFNK, linearized runs, cell-mode overlapping Schwarz on
-# sub-blocks, FP32 native ILU/LU sub-solvers, hyper-resistivity (j2 in B block),
-# two-temperature scalars, viscosity, gyroviscosity, and Hall/electron inertia.
+# Verifies curved-B0 Q(alpha*B0)=0 gauge invariance and negative gp0 clamping,
+# factorization types (ldu, lower, upper, diag), built-in defaults & PETSc ILU,
+# p-MG and h+p-MG on S_V and J_SS, nested Krylov+MG sub-solvers (GMRES and CG),
+# native and PETSc MPI backends, MFNK, linearized runs, cell-mode overlapping
+# Schwarz on sub-blocks, FP32 native ILU/LU sub-solvers, hyper-resistivity,
+# two-temperature scalars, mixed projected velocity BCs, <pre type="jacobi">,
+# <sv_scale>/<schur_type> validation, viscosity, gyroviscosity, and Hall/inertia.
 import os
+import math
 import pytest
-from mug_testing import test_dir, alfven_setup, validate_alfven, sound_setup, validate_sound
+from oft_testing import run_OFT
+from mug_testing import (
+    test_dir, alfven_setup, validate_alfven, sound_setup, validate_sound,
+    write_schur_xml, schur_mg_xml, read_results, check_max_lits,
+)
 import test_MUG_visc
 import test_MUG_gyro
 
-SCHUR_XML_FILE = 'oft_in_xmhd_schur_test.xml'
+
+SI_OPS_IN = """
+&runtime_options
+ ppn=1
+ debug=0
+ test_run=T
+ use_petsc=F
+/
+
+&mesh_options
+ meshname='cube'
+ cad_type=92
+ nlevels=1
+ nbase=1
+ grid_order=1
+/
+
+&cube_options
+ mesh_type=1
+ ni=2,2,2
+ rscale=1.,1.,1.
+ shift=-0.5,-0.5,-0.5
+ ref_per=F,F,F
+/
+"""
 
 
-def write_schur_xml(body):
-    '''Write a <pre type="block_schur"> XML file in the MUG test directory.'''
+#============================================================================
+# Shared parabolized SI operator unit test: curved-B0 Q(alpha*B0)=0 & gp0>=0
+@pytest.mark.coverage
+def test_si_ops_curved_b0_and_gp0():
+    '''Verify xmhd_si_ops curved-B0 gauge invariance (requiring -(v.grad)B0), symmetry, flux match, and gp0>=0.'''
     os.chdir(test_dir)
-    xml_text = '<oft>\n  <xmhd>\n{0}\n  </xmhd>\n</oft>\n'.format(body)
-    with open(SCHUR_XML_FILE, 'w+') as fid:
-        fid.write(xml_text)
-    return SCHUR_XML_FILE
-
-
-def schur_mg_xml(schur_type='lower', v_wrap_gmres=False, s_mg=False, b_mg=False):
-    '''Build a portable Block-Schur XML working with both native and PETSc backends.'''
-    b_block = """      <b_pre>
-        <solver type="gmres">
-          <its>2</its>
-          <nrits>2</nrits>
-          <pre type="block_jacobi">
-            <nlocal>-1</nlocal>
-            <solver type="ilu"></solver>
-          </pre>
-        </solver>
-      </b_pre>"""
-    if b_mg:
-        b_block = """      <b_pre>
-        <pre type="mg">
-          <smoother direction="both">
-            <solver type="gmres">
-              <its>2</its>
-              <nrits>2</nrits>
-              <pre type="block_jacobi">
-                <nlocal>-1</nlocal>
-                <solver type="ilu"></solver>
-              </pre>
-            </solver>
-          </smoother>
-          <coarse>
-            <solver type="gmres">
-              <its>2</its>
-              <nrits>2</nrits>
-              <pre type="block_jacobi">
-                <nlocal>1</nlocal>
-                <solver type="lu"></solver>
-              </pre>
-            </solver>
-          </coarse>
-        </pre>
-      </b_pre>"""
-    v_mg = """        <pre type="mg">
-          <smoother direction="both">
-            <solver type="gmres">
-              <its>2</its>
-              <nrits>2</nrits>
-              <pre type="block_jacobi">
-                <nlocal>1</nlocal>
-                <solver type="ilu"></solver>
-              </pre>
-            </solver>
-          </smoother>
-          <coarse>
-            <solver type="gmres">
-              <its>2</its>
-              <nrits>2</nrits>
-              <pre type="block_jacobi">
-                <nlocal>1</nlocal>
-                <solver type="lu"></solver>
-              </pre>
-            </solver>
-          </coarse>
-        </pre>"""
-    if v_wrap_gmres:
-        v_block = """      <v_pre>
-        <solver type="gmres">
-          <its>2</its>
-          <nrits>2</nrits>
-{0}
-        </solver>
-      </v_pre>""".format(v_mg)
-    else:
-        v_block = """      <v_pre>
-{0}
-      </v_pre>""".format(v_mg)
-    s_block = ''
-    if s_mg:
-        s_block = """
-      <s_pre>
-        <pre type="mg">
-          <smoother direction="both">
-            <solver type="gmres">
-              <its>2</its>
-              <nrits>2</nrits>
-              <pre type="block_jacobi">
-                <nlocal>-1</nlocal>
-                <solver type="ilu"></solver>
-              </pre>
-            </solver>
-          </smoother>
-          <coarse>
-            <solver type="gmres">
-              <its>2</its>
-              <nrits>2</nrits>
-              <pre type="block_jacobi">
-                <nlocal>1</nlocal>
-                <solver type="lu"></solver>
-              </pre>
-            </solver>
-          </coarse>
-        </pre>
-      </s_pre>"""
-    return """    <pre type="block_schur">
-      <schur_type>{0}</schur_type>
-{1}
-{2}{3}
-    </pre>""".format(schur_type, b_block, v_block, s_block)
+    with open('oft.in', 'w+') as fid:
+        fid.write(SI_OPS_IN)
+    assert run_OFT('./test_MUG_si_ops', 1, 120)
+    vals = read_results('si_ops.results')
+    assert len(vals) == 5
+    assert all(math.isfinite(val) for val in vals)
+    assert vals[0] < 1.e-12  # K(alpha*B0)
+    assert vals[1] < 1.e-12  # Flux(alpha*B0)
+    assert vals[2] < 1.e-13  # Symmetry of full=.FALSE.
+    assert vals[3] < 1.e-13  # Matrix vs flux (full=.FALSE.)
+    assert vals[4] < 1.e-13  # Matrix vs flux (full=.TRUE.)
 
 
 #============================================================================
 # Alfven wave: factorization types, defaults, p-MG, MFNK, PETSc/Native MPI,
 # linearized, cell-mode Schwarz, FP32 sub-solvers, and hyper-resistivity
-@pytest.mark.coverage
-@pytest.mark.parametrize("schur_type", ('ldu', 'lower', 'upper', 'diag'))
+@pytest.mark.parametrize("schur_type", (
+    pytest.param('ldu', marks=pytest.mark.coverage),
+    'lower',
+    'upper',
+    'diag',
+))
 def test_alfven_schur_types(schur_type):
     '''Nonlinear Alfven wave with all four Block-Schur factorization types (ldu, lower, upper, diag).'''
     xml = write_schur_xml(schur_mg_xml(schur_type=schur_type))
@@ -146,14 +87,14 @@ def test_alfven_schur_types(schur_type):
     verr_exp = 2.124825E-02
     assert alfven_setup('hcurl', 1, 1, 2, 2, xml=xml)
     assert validate_alfven(berr_exp, verr_exp)
+    assert check_max_lits(40)
 
 
-@pytest.mark.coverage
 @pytest.mark.parametrize("order,minlev,nu_mhd,petsc_flag,berr_exp,verr_exp", (
     (2, 2, '-1', False, 4.2660712289547556E-002, 2.124825E-02),
-    (3, 2, '0,2,2', False, 6.370534E-03, 2.357204E-03),
-    (2, 2, '-1', True, 4.2660712289547556E-002, 2.124825E-02),
-    (3, 2, '0,2,2', True, 6.370534E-03, 2.357204E-03),
+    pytest.param(3, 2, '0,2,2', False, 6.370534E-03, 2.357204E-03, marks=pytest.mark.slow),
+    pytest.param(2, 2, '-1', True, 4.2660712289547556E-002, 2.124825E-02, marks=pytest.mark.coverage),
+    pytest.param(3, 2, '0,2,2', True, 6.370534E-03, 2.357204E-03, marks=pytest.mark.slow),
 ))
 def test_alfven_schur_defaults(order, minlev, nu_mhd, petsc_flag, berr_exp, verr_exp):
     '''Nonlinear Alfven wave using <pre type="block_schur"> with all sub-block solvers defaulted (native and PETSc).'''
@@ -196,14 +137,50 @@ def test_alfven_schur_petsc_lu_override():
     assert 'Block-Schur preconditioner destroyed' in std_out
 
 
+def test_alfven_schur_jacobi_pre():
+    '''Verify <pre type="jacobi"> directly inside a Block-Schur sub-block works cleanly (B9).'''
+    body = """    <pre type="block_schur">
+      <schur_type>lower</schur_type>
+      <b_pre>
+        <pre type="jacobi"></pre>
+      </b_pre>
+    </pre>"""
+    xml = write_schur_xml(body)
+    berr_exp = 4.2660712289547556E-002
+    verr_exp = 2.124825E-02
+    assert alfven_setup('hcurl', 1, 1, 2, 2, xml=xml)
+    assert validate_alfven(berr_exp, verr_exp)
+
+
+def test_alfven_schur_sv_scale_and_errors():
+    '''Verify non-default <sv_scale> convergence and clean aborts for invalid <sv_scale>/<schur_type>.'''
+    xml_ok = write_schur_xml(schur_mg_xml(sv_scale='0.5'))
+    berr_exp = 4.2660712289547556E-002
+    verr_exp = 2.124825E-02
+    assert alfven_setup('hcurl', 1, 1, 2, 2, xml=xml_ok)
+    assert validate_alfven(berr_exp, verr_exp)
+    assert check_max_lits(50)
+    # Negative sv_scale
+    xml_neg = write_schur_xml('    <pre type="block_schur"><sv_scale>-0.5</sv_scale></pre>')
+    assert alfven_setup('hcurl', 1, 1, 2, 2, xml=xml_neg,
+                        expect_abort='"sv_scale" must be finite and non-negative')
+    # NaN sv_scale
+    xml_nan = write_schur_xml('    <pre type="block_schur"><sv_scale>NaN</sv_scale></pre>')
+    assert alfven_setup('hcurl', 1, 1, 2, 2, xml=xml_nan,
+                        expect_abort='"sv_scale" must be finite and non-negative')
+    # Invalid schur_type
+    xml_bad = write_schur_xml('    <pre type="block_schur"><schur_type>bogus</schur_type></pre>')
+    assert alfven_setup('hcurl', 1, 1, 2, 2, xml=xml_bad,
+                        expect_abort='Invalid "schur_type"')
+
+
 @pytest.mark.mpi
-@pytest.mark.coverage
 @pytest.mark.parametrize("mf,petsc_flag,v_wrap_gmres", (
     (False, False, False),
-    (True, False, False),
+    pytest.param(True, False, False, marks=pytest.mark.coverage),
     (False, True, False),
     (False, False, True),
-    (False, True, True),
+    pytest.param(False, True, True, marks=pytest.mark.coverage),
 ))
 def test_alfven_schur_pmg_mpi(mf, petsc_flag, v_wrap_gmres):
     '''Nonlinear Alfven wave with 2-level p-MG Block-Schur on 2 MPI ranks (analytic, MFNK, PETSc, nested GMRES+MG).'''
@@ -213,9 +190,9 @@ def test_alfven_schur_pmg_mpi(mf, petsc_flag, v_wrap_gmres):
     verr_exp = 2.124825E-02
     assert alfven_setup('hcurl', 1, 2, 2, 2, '0,2,2', mf=mf, petsc=petsc_flag, xml=xml)
     assert validate_alfven(berr_exp, verr_exp)
+    assert check_max_lits(40)
 
 
-@pytest.mark.coverage
 def test_alfven_schur_wrap_gmres_single_level_petsc():
     '''Single-level fallback for <solver type="gmres"><pre type="mg"> with PETSc enabled.'''
     xml = write_schur_xml(schur_mg_xml(v_wrap_gmres=True))
@@ -225,8 +202,10 @@ def test_alfven_schur_wrap_gmres_single_level_petsc():
     assert validate_alfven(berr_exp, verr_exp)
 
 
-@pytest.mark.coverage
-@pytest.mark.parametrize("petsc_flag", (False, True))
+@pytest.mark.parametrize("petsc_flag", (
+    False,
+    pytest.param(True, marks=pytest.mark.coverage),
+))
 def test_alfven_schur_wrap_cg_mg(petsc_flag):
     '''Nested <solver type="cg"><pre type="mg"> on symmetric/SPD-friendly Alfven S_V (native and PETSc).'''
     body = """    <pre type="block_schur">
@@ -268,7 +247,6 @@ def test_alfven_schur_wrap_cg_mg(petsc_flag):
     assert validate_alfven(berr_exp, verr_exp)
 
 
-@pytest.mark.coverage
 @pytest.mark.parametrize("minlev", (1, 2))
 def test_alfven_schur_wrap_native_false_abort_petsc(minlev):
     '''Explicit native="F" PETSc Krylov wrapper around incompatible <pre type="mg"> aborts cleanly.'''
@@ -299,8 +277,10 @@ def test_alfven_schur_wrap_native_false_abort_petsc(minlev):
 
 @pytest.mark.linear
 @pytest.mark.mpi
-@pytest.mark.coverage
-@pytest.mark.parametrize("petsc_flag", (False, True))
+@pytest.mark.parametrize("petsc_flag", (
+    False,
+    pytest.param(True, marks=pytest.mark.coverage),
+))
 def test_alfven_schur_linear_mpi(petsc_flag):
     '''Linearized BDF2 Alfven wave (xmhd_lin_run) with Block-Schur on 2 MPI ranks (native and PETSc).'''
     xml = write_schur_xml(schur_mg_xml())
@@ -310,6 +290,7 @@ def test_alfven_schur_linear_mpi(petsc_flag):
                                debug=1, return_stdout=True)
     assert ok
     assert validate_alfven(berr_exp, verr_exp, linear=True)
+    assert check_max_lits(45)
     assert 'Block-Schur preconditioner destroyed' in std_out
 
 
@@ -363,6 +344,7 @@ def test_alfven_schur_cell_mpi():
     verr_exp = 2.124825E-02
     assert alfven_setup('hcurl', 1, 2, 2, 2, '0,2,2', xml=xml)
     assert validate_alfven(berr_exp, verr_exp)
+    assert check_max_lits(30)
 
 
 @pytest.mark.mpi
@@ -444,8 +426,8 @@ def test_alfven_schur_hyper_res():
 
 
 #============================================================================
-# Sound wave: scalar block (J_SS), two-temperature (Te), acoustic S_V, h+p-MG
-@pytest.mark.coverage
+# Sound wave: scalar block (J_SS), two-temperature (Te), acoustic S_V, h+p-MG,
+# and mixed projected velocity BCs (B1 + B3)
 def test_sound_schur_defaults_petsc():
     '''Single-level sound wave with PETSc Block-Schur defaults: verifies ILU on B, V, S and driver cleanup.'''
     xml = write_schur_xml('    <pre type="block_schur"></pre>')
@@ -463,7 +445,6 @@ def test_sound_schur_defaults_petsc():
 
 
 @pytest.mark.mpi
-@pytest.mark.coverage
 @pytest.mark.parametrize("two_temp,petsc_flag", (
     (False, False),
     (True, False),
@@ -477,6 +458,7 @@ def test_sound_schur_scalars_mpi(two_temp, petsc_flag):
     verr_exp = 1.919561E-02
     assert sound_setup('hcurl', 1, 2, 2, 3, petsc=petsc_flag, two_temp=two_temp, xml=xml)
     assert validate_sound(nerr_exp, terr_exp, verr_exp, two_temp=two_temp)
+    assert check_max_lits(30)
 
 
 @pytest.mark.mpi
@@ -489,11 +471,22 @@ def test_sound_schur_hpmg_walls_mpi():
     verr_exp = 4.300015E+00
     assert sound_setup('hcurl', 1, 3, 2, 2, '0,0,2,2', periodic=False, xml=xml)
     assert validate_sound(nerr_exp, terr_exp, verr_exp)
+    assert check_max_lits(40)
+
+
+@pytest.mark.mpi
+def test_sound_schur_mixed_vbc_mg_mpi():
+    '''Walled box with mixed free/Dirichlet/projected velocity BCs (<vel_bc>) and MG on S_V (B1 + B3).'''
+    xml = write_schur_xml(schur_mg_xml(), extra_xmhd='    <vel_bc>0 1 2 2 0 1</vel_bc>')
+    assert sound_setup('hcurl', 1, 3, 2, 2, '0,0,2,2', periodic=False, vbc='xml', xml=xml)
+    vals = read_results('sound.results')
+    assert len(vals) == 3
+    assert all(math.isfinite(val) for val in vals)
+    assert check_max_lits(50)
 
 
 #============================================================================
 # Viscosity, gyroviscosity, and Hall / electron inertia physics checks
-@pytest.mark.coverage
 def test_visc_schur():
     '''Isotropic and parallel Braginskii viscosity damping with Block-Schur.'''
     xml = write_schur_xml(schur_mg_xml())
@@ -503,7 +496,6 @@ def test_visc_schur():
     assert test_MUG_visc.validate_result(4.0*test_MUG_visc.nu_visc/3.0, 7.728128494748115E-003)
 
 
-@pytest.mark.coverage
 @pytest.mark.parametrize("linear", (False, pytest.param(True, marks=pytest.mark.linear)))
 def test_gyro_hall_schur(linear):
     '''Combined gyroviscosity and Hall polarization rotation with Block-Schur (nonlinear and linear).'''

@@ -113,7 +113,7 @@ SOUND_TEMPLATE = """
  xmhd_adv_temp=T
  xmhd_hall=F
  xmhd_visc_heat=F
-{rep_options} vbc='all'
+{rep_options} vbc='{vbc}'
  dt={dt}
  eta=1.
  nu_par=1.e-3
@@ -177,7 +177,7 @@ ALFVEN_TEMPLATE = """
  xmhd_hall=F
  xmhd_adv_temp=F
  xmhd_adv_den=F
-{rep_options} vbc='all'
+{rep_options} vbc='{vbc}'
  dt={dt}
  eta={eta}
  nsteps={nsteps}
@@ -235,16 +235,17 @@ def mug_command(exe, nlevels, order, minlev, petsc=False, xml=None):
 
 
 def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,two_temp=False,
-                periodic=True,xml=None,nparts=1,debug=0,return_stdout=False,expect_abort=None):
+                periodic=True,xml=None,nparts=1,vbc='all',debug=0,return_stdout=False,expect_abort=None):
     '''Write the input for a traveling sound wave and run test_sound (`representation` 'hcurl') or test_sound_lag
     ('lagrange')
 
     `nu_mhd` gives the multigrid smoother iterations per level. Matrix-free Jacobian products (`mf`, nonlinear runs
     only) are finite-difference approximations, so the linear tolerance is relaxed. `periodic=False` replaces the
     triply periodic box by a box with walls (the wave is then no longer a solution, so errors are regression values
-    only), `xml` replaces the XML file of native runs and `nparts` sets the number of local partitions per process
-    (`xmhd_nparts`). `debug` sets the OFT runtime debug verbosity, `return_stdout` also returns standard output,
-    and `expect_abort` asserts an expected `oft_abort` message.
+    only), `xml` replaces the XML file of native runs, `nparts` sets the number of local partitions per process
+    (`xmhd_nparts`), `vbc` sets the velocity boundary condition ('all', 'norm', 'tang', or 'xml'), `debug` sets
+    the OFT runtime debug verbosity, `return_stdout` also returns standard output, and `expect_abort` asserts an
+    expected `oft_abort` message.
     '''
     exe, rep_options, timeout = {'hcurl': ('./test_sound', " bbc='bc'\n nu_visc=0.\n", 2000),
                                  'lagrange': ('./test_sound_lag', " bbc='bc'\n nu_visc=0.\n k_db=1.\n", 1000)}[representation]
@@ -267,7 +268,7 @@ def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fal
                                         mfnk=namelist_flag(mfnk), petsc=namelist_flag(petsc),
                                         mesh_type=(2 if hex_mesh else 1), two_temp=namelist_flag(two_temp),
                                         rep_options=rep_options, ref_per=('T,T,T' if periodic else 'F,F,F'),
-                                        debug=debug))
+                                        vbc=vbc, debug=debug))
     return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), nprocs, timeout,
                    return_stdout=return_stdout, expect_abort=expect_abort)
 
@@ -283,7 +284,7 @@ def validate_sound(nerr_exp,terr_exp,verr_exp,steps_exp=11,linear=False,two_temp
 def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,
                  bdf2=True,vel_scale=None,temp_scale=None,lin_tol=None,nsteps=125,rst_ind=0,rst_freq=125,plot_t0='.9e-5',
                  escale=None,eta='1.e-3',nu_visc='1.E-3',nclean=5000,maxextrap=2,xml=None,nparts=1,eta_hyper=None,
-                 monitor_div=False,debug=0,return_stdout=False,expect_abort=None):
+                 vbc='all',monitor_div=False,debug=0,return_stdout=False,expect_abort=None):
     '''Write the input for a traveling shear Alfven wave and run test_alfven (`representation` 'hcurl') or
     test_alfven_lag ('lagrange')
 
@@ -338,7 +339,7 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
                                          mesh_type=(2 if hex_mesh else 1), test_options=test_options,
                                          rep_options=rep_options,
                                          plot_t0=plot_t0, rst_start=str(rst_ind), rst_end=str(rst_ind + nsteps),
-                                         debug=debug))
+                                         vbc=vbc, debug=debug))
     return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), nprocs, timeout,
                    return_stdout=return_stdout, expect_abort=expect_abort)
 
@@ -431,3 +432,147 @@ def validate_alfven_auto_vel_scale(n0=1.e19, t0=None, mu_ion=2.0, rtol=1.e-6, rs
             print("  Actual =   {0}".format(actual_temp))
             return False
     return True
+
+
+SCHUR_XML_FILE = 'oft_in_xmhd_schur_test.xml'
+
+
+def read_results(results_file):
+    '''Read a whitespace/line-delimited sequence of floats from a test results file.'''
+    with open(results_file, 'r') as fid:
+        return [float(tok) for tok in fid.read().split()]
+
+
+def check_max_lits(max_allowed, hist_file='xmhd.hist'):
+    '''Verify every time step in `hist_file` stayed within `max_allowed` linear iterations.'''
+    hist = histfile(hist_file)
+    lits = [int(val) for val in hist['lits']]
+    if not lits:
+        print("FAILED: no linear iteration records in {0}".format(hist_file))
+        return False
+    worst = max(lits)
+    if worst > max_allowed:
+        print("FAILED: linear iteration count too high ({0} > {1})!".format(worst, max_allowed))
+        return False
+    return True
+
+
+def write_schur_xml(body, extra_xmhd='', filename=SCHUR_XML_FILE):
+    '''Write a <pre type="block_schur"> XML file in the MUG test directory.'''
+    os.chdir(test_dir)
+    extra_block = ''
+    if extra_xmhd:
+        extra_block = '\n' + extra_xmhd
+    xml_text = '<oft>\n  <xmhd>\n{0}{1}\n  </xmhd>\n</oft>\n'.format(body, extra_block)
+    with open(filename, 'w+') as fid:
+        fid.write(xml_text)
+    return filename
+
+
+def schur_mg_xml(schur_type='lower', v_wrap_gmres=False, s_mg=False, b_mg=False,
+                 sv_scale=None, b_nlocal=-1):
+    '''Build a portable Block-Schur XML working with both native and PETSc backends.'''
+    b_block = """      <b_pre>
+        <solver type="gmres">
+          <its>2</its>
+          <nrits>2</nrits>
+          <pre type="block_jacobi">
+            <nlocal>{0}</nlocal>
+            <solver type="ilu"></solver>
+          </pre>
+        </solver>
+      </b_pre>""".format(b_nlocal)
+    if b_mg:
+        b_block = """      <b_pre>
+        <pre type="mg">
+          <smoother direction="both">
+            <solver type="gmres">
+              <its>2</its>
+              <nrits>2</nrits>
+              <pre type="block_jacobi">
+                <nlocal>{0}</nlocal>
+                <solver type="ilu"></solver>
+              </pre>
+            </solver>
+          </smoother>
+          <coarse>
+            <solver type="gmres">
+              <its>2</its>
+              <nrits>2</nrits>
+              <pre type="block_jacobi">
+                <nlocal>1</nlocal>
+                <solver type="lu"></solver>
+              </pre>
+            </solver>
+          </coarse>
+        </pre>
+      </b_pre>""".format(b_nlocal)
+    v_mg = """        <pre type="mg">
+          <smoother direction="both">
+            <solver type="gmres">
+              <its>2</its>
+              <nrits>2</nrits>
+              <pre type="block_jacobi">
+                <nlocal>1</nlocal>
+                <solver type="ilu"></solver>
+              </pre>
+            </solver>
+          </smoother>
+          <coarse>
+            <solver type="gmres">
+              <its>2</its>
+              <nrits>2</nrits>
+              <pre type="block_jacobi">
+                <nlocal>1</nlocal>
+                <solver type="lu"></solver>
+              </pre>
+            </solver>
+          </coarse>
+        </pre>"""
+    if v_wrap_gmres:
+        v_block = """      <v_pre>
+        <solver type="gmres">
+          <its>2</its>
+          <nrits>2</nrits>
+{0}
+        </solver>
+      </v_pre>""".format(v_mg)
+    else:
+        v_block = """      <v_pre>
+{0}
+      </v_pre>""".format(v_mg)
+    s_block = ''
+    if s_mg:
+        s_block = """
+      <s_pre>
+        <pre type="mg">
+          <smoother direction="both">
+            <solver type="gmres">
+              <its>2</its>
+              <nrits>2</nrits>
+              <pre type="block_jacobi">
+                <nlocal>-1</nlocal>
+                <solver type="ilu"></solver>
+              </pre>
+            </solver>
+          </smoother>
+          <coarse>
+            <solver type="gmres">
+              <its>2</its>
+              <nrits>2</nrits>
+              <pre type="block_jacobi">
+                <nlocal>1</nlocal>
+                <solver type="lu"></solver>
+              </pre>
+            </solver>
+          </coarse>
+        </pre>
+      </s_pre>"""
+    sv_tag = ''
+    if sv_scale is not None:
+        sv_tag = '\n      <sv_scale>{0}</sv_scale>'.format(sv_scale)
+    return """    <pre type="block_schur">
+      <schur_type>{0}</schur_type>{1}
+{2}
+{3}{4}
+    </pre>""".format(schur_type, sv_tag, b_block, v_block, s_block)
