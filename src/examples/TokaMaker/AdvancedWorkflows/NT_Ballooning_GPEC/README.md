@@ -104,7 +104,7 @@ jupyter lab DIIID_NT_ballooning_GPEC_ex.ipynb
 ```
 
 Run the cells top to bottom. The TokaMaker equilibrium solves take roughly ten seconds each, and
-the TokaMaker ballooning boundary of each equilibrium a few seconds more. When GPEC is used, the
+the TokaMaker ballooning boundary of each equilibrium less than a second more. When GPEC is used, the
 two cells that call Julia are the slow steps: the first GPEC call pays Julia's JIT compilation
 cost (a minute to a few minutes), after which each equilibrium takes about ten seconds.
 
@@ -120,17 +120,17 @@ it depends on external tools.
    stability — whether the maximum local shear on a near-edge surface sits in good or bad
    curvature ([A.O. Nelson et al., Nucl. Fusion 62, 096020 (2022)](https://doi.org/10.1088/1741-4326/ac8064)).
    It says whether the surface is favourably arranged, not how much pressure gradient it holds,
-   which is what the GPEC calculation adds.
+   which is what the ballooning calculations below add.
 3. **Pedestal family.** `Hmode_profiles()` builds kinetic profiles at fixed density and fixed
    pedestal width, scanning the pedestal temperature with a stiff core ($T_{core}/T_{ped}$ fixed).
 4. **Bootstrap-consistent equilibria.** `solve_with_bootstrap()` evaluates the Redl/Sauter
    bootstrap current from the kinetic profiles and reconstructs $FF'$ self-consistently, so the
-   pedestal bootstrap current — and the edge magnetic shear it produces — feeds into the
+   pedestal bootstrap current — and the reduction in edge magnetic shear it causes — feeds into the
    stability calculation.
 5. **Ballooning boundary (TokaMaker).** On each surface with $\psi_N \geq 0.8$,
    `ballooning_surface()` and `ballooning_stable()` test infinite-n ballooning stability while
-   `pp_scale` multiplies $p'$ at fixed $dq/d\psi$ (Greene and Chance's local equilibrium
-   variation). The smallest unstable scaling $s_{crit}$ gives $\alpha/\alpha_{crit} = 1/s_{crit}$,
+   `ballooning_scale_pressure()` multiplies $p'$ at fixed $dq/d\psi$ (Greene and Chance's local
+   equilibrium variation). The smallest unstable scaling $s_{crit}$ gives $\alpha/\alpha_{crit} = 1/s_{crit}$,
    independent of how $\alpha$ is normalized.
 6. **Ballooning boundary (GPEC, optional).** For each gEQDSK, GPEC's
    `LocalStability.ballooning_alpha_boundary` returns the experimental pressure-gradient drive
@@ -146,10 +146,12 @@ it depends on external tools.
 ## Limitations
 
 - The two ballooning calculations use different methods: TokaMaker tests a finite-difference
-  matrix on a field line truncated at a fixed number of poloidal turns, while GPEC integrates the
+  matrix on a field line, with the ends matched to the decaying large-angle solution, while GPEC integrates the
   ballooning equation for $\Delta'$. On this example they agree to within a few percent in
   $\max(\alpha/\alpha_{crit})$ and in the marginal pedestal height, and by a few percent more on
-  individual surfaces. Only the ballooning angle $\theta_k = 0$ is used in both.
+  individual surfaces. Only the ballooning angle $\theta_k = 0$ is used in both. This is enough for
+  the first boundary here, but not for judging stability above it, where surfaces that are stable at
+  $\theta_k = 0$ can be unstable at other angles.
 
 - Only the **infinite-n** ballooning limit is imposed. A complete pedestal prediction (EPED-like)
   also needs the finite-n peeling-ballooning boundary and a pedestal width scaling; here the

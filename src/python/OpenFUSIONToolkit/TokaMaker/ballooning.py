@@ -13,23 +13,58 @@ and the flux functions \f$ F, F', p' \f$. With \f$ \ell \f$ the poloidal arc len
 \f[ \frac{d \Lambda}{d \ell} = \frac{F}{R^3 B_p^2} \left( \frac{\mu_0 R p'}{B_p} + 2 \kappa_s
 - \frac{2 n_R}{R} \right) + \frac{F' B^2}{R^2 B_p^3}, \f]
 
-where \f$ \kappa_s = \nabla \cdot \hat{n} \f$ is the curvature of the contour (the Grad-Shafranov
+where \f$ \kappa_s \f$ is the curvature of the contour in the \f$ (R,Z) \f$ plane (the Grad-Shafranov
 equation eliminates \f$ \partial_n B_p \f$). The secular part of \f$ \Lambda \f$ grows by
-\f$ 2 \pi dq/d\psi \f$ per poloidal turn. Marginal stability then follows from
+\f$ 2 \pi dq/d\psi \f$ per poloidal turn. The displacement amplitude \f$ X \f$ along the field line then satisfies
 
-\f[ \frac{d}{d\ell} \left( P \frac{dX}{d\ell} \right) + Q X = -\mu_0 \rho \omega^2 M X \f]
+\f[ \frac{d}{d\ell} \left( P \frac{dX}{d\ell} \right) + Q X = -\lambda M X, \quad \lambda = -\mu_0 \rho \gamma^2 \f]
 
 on the extended (covering) domain, with
 \f$ P = 1/(R^2 B_p) + \Lambda^2 R^2 B_p^3 / B^2 \f$, \f$ M = P / B_p^2 \f$ and
 \f$ Q = 2 \mu_0 p' \left[ \kappa_n / (R B_p^2) - \Lambda R \kappa_g / B \right] \f$, where
 \f$ \kappa_n = -\left( B_p^2 \kappa_s + F^2 n_R / R^3 \right) / B^2 \f$ and
-\f$ \kappa_g = F/(R B^2) dB/d\ell \f$ are the normal and geodesic field-line curvatures.
+\f$ \kappa_g = F/(R B^2) dB/d\ell \f$ are the normal and geodesic field-line curvatures
+(J.W. Connor, R.J. Hastie and J.B. Taylor, Proc. R. Soc. Lond. A **365**, 1 (1979),
+https://doi.org/10.1098/rspa.1979.0001).
+
 The problem is discretized with second-order finite differences in a periodic poloidal
-angle and truncated at \f$ \pm \f$ `nturns` poloidal turns (Dirichlet), giving a symmetric
-tridiagonal eigenproblem whose lowest eigenvalue \f$ \lambda = -\mu_0 \rho \gamma^2 \f$
-sets stability (\f$ \lambda < 0 \f$ is unstable); stability alone follows from whether the
-stiffness matrix has a positive-definite \f$ L D L^T \f$ factorization. Truncation is stabilizing, so
-\f$ \lambda \f$ decreases monotonically toward its converged value as `nturns` grows.
+angle over \f$ \pm \f$ `nturns` poloidal turns, giving a symmetric tridiagonal eigenproblem whose lowest
+eigenvalue sets stability (\f$ \lambda < 0 \f$ is unstable). Stability alone follows from whether the
+stiffness matrix has a positive-definite \f$ L D L^T \f$ factorization.
+
+At large \f$ |\Lambda| \f$ marginal solutions vary as \f$ |\Lambda|^{-1/2 \pm \sqrt{-D_I}} \f$, where \f$ D_I \f$ is the ideal
+Mercier index (A.H. Glasser, J.M. Greene and J.L. Johnson, Phys. Fluids **18**, 875 (1975), https://doi.org/10.1063/1.861224):
+ - If \f$ D_I > 0 \f$ solutions oscillate forever, so the surface is unstable for every \f$ \theta_k \f$
+ - If \f$ D_I \leq 0 \f$ the ends of the domain are matched to the decaying solution
+
+@section ballooning_limits Limits of the model and how an instability can be missed
+
+`stable` means that no instability was found, with the settings used. An unstable surface can be reported as stable by:
+ - **Too few ballooning angles.** A surface can be stable at \f$ \theta_k = 0 \f$ but unstable at other angles, most often at
+   pressure gradients above the first stability boundary. "Second stability" found with \f$ \theta_k = 0 \f$ alone is therefore
+   not reliable. @ref OpenFUSIONToolkit.TokaMaker.ballooning.compute_ballooning_stability "compute_ballooning_stability"
+   scans 16 angles by default, but functions that take a single angle do not scan. More angles can be needed very close to the
+   second stability boundary, where only a narrow range of angles is unstable
+ - **Too few turns at low shear.** Modes get wider along the field line as the shear drops. By default `nturns` is set from the
+   shear. A small explicit value can miss instabilities near the axis and near a minimum in \f$ q \f$
+ - **Vanishing shear.** Very close to a minimum in \f$ q \f$ the number of turns needed exceeds the largest used by default (200).
+   \f$ X = 0 \f$ is then used at the ends, which can only make the surface look more stable, and a warning is given if the surface
+   is reported as stable. The infinite-n ballooning ordering itself breaks down where the shear vanishes
+ - **Using the sign of the eigenvalue alone.** Just above the Mercier limit growth is extremely slow and the mode is too wide to fit
+   in the domain, so \f$ \lambda \f$ can be positive with \f$ D_I > 0 \f$. Such surfaces have `stable` False. Use `stable` and
+   `D_I`, not \f$ \lambda \f$, to judge stability
+ - **Coarse poloidal resolution.** Low `ntheta` can shift the result either way at low shear or large pressure gradient. Check
+   marginal results with a larger `ntheta`
+ - **Physics outside the model.** Only ideal, infinite-n modes local to one surface are tested. A stable result says nothing about
+   finite-n (eg. peeling-ballooning, kink), resistive or kinetic modes. Walls, rotation and anisotropic pressure are not
+   included, and closed, nested surfaces with \f$ F \neq 0 \f$ are required (not dipole or mirror configurations)
+
+Results should also be read with these points in mind:
+ - \f$ \lambda \f$ on a stable surface is set by the length of the domain and is not a stability margin
+ - Only perpendicular inertia is included in \f$ M \f$, so growth rates are upper estimates, while marginal points are unaffected
+ - \f$ \psi \f$ decreases from the axis to the edge for \f$ I_p > 0 \f$, so \f$ dq/d\psi \f$ is **negative** for ordinary (positive) shear
+ - \f$ \theta_k \f$ shifts only the secular part of \f$ \Lambda \f$. In the convention of Connor, Hastie and Taylor all of \f$ \Lambda \f$
+   vanishes at \f$ \theta_k \f$, so values at a given angle differ, but a scan over \f$ 2 \pi \f$ covers the same modes
 
 @authors Chris Hansen
 @date December 2026
@@ -41,6 +76,11 @@ from scipy.interpolate import CubicSpline
 from scipy.linalg import eigh_tridiagonal
 from scipy.linalg.lapack import dpttrf
 from ..util import mu0
+
+# Default number of poloidal turns (see `_default_turns`)
+_min_turns = 5
+_max_turns = 200
+_lambda_end = 5.0
 
 
 def _check_int(name, val, min_val):
@@ -72,7 +112,40 @@ def _periodic_integral(f):
     return mean, numpy.fft.irfft(fk, n=f.shape[0])
 
 
-def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, pp_scale=1.0):
+def _mercier(coeffs):
+    r'''Ideal Mercier index D_I and, if D_I <= 0, W(u) such that P X' = Lambda W X for the decaying solution at large |Lambda|
+
+    From an expansion of the marginal ballooning equation in 1/Lambda, with Q1 = dG/du
+    '''
+    s = coeffs['Lambda_s']
+    _, G = _periodic_integral(coeffs['Q1'])
+    dLam = s + _periodic_deriv(coeffs['Lambda'])
+    a, b, c = [numpy.mean(G**n/coeffs['P2']) for n in range(3)]
+    # s^2*(D_I + 1/4) stays finite at zero shear, where D_I is infinite
+    s2_DI = a*(numpy.mean(coeffs['Q0'] - G*dLam) + c) + b*s - b**2 - 0.25*s**2
+    if s == 0.0:
+        return numpy.copysign(numpy.inf, s2_DI) if numpy.isfinite(s2_DI) else numpy.nan, None
+    D_I = s2_DI/s**2
+    if not D_I <= 0.0:
+        return D_I, None
+    return D_I, (b - s*(0.5 + numpy.sqrt(-D_I)))/a - G
+
+
+def _default_turns(coeffs):
+    '''Turns needed for the large-Lambda solution to hold at the ends, and whether that is within `_max_turns`
+
+    The secular part of Lambda must reach `_lambda_end` in units where P0 and P2 are equal. With this value the first s-alpha
+    stability boundary is within 0.3% of its converged value for shear from 0.005 to 2
+    '''
+    lam_turn = 2.0*numpy.pi*abs(coeffs['Lambda_s'])*numpy.sqrt(numpy.mean(coeffs['P2'])/numpy.mean(coeffs['P0']))
+    if not numpy.isfinite(lam_turn):
+        return _min_turns, True # Raises an error when the matrix is built
+    if lam_turn*_max_turns < _lambda_end:
+        return _max_turns, False
+    return max(_min_turns, int(numpy.ceil(_lambda_end/lam_turn))), True
+
+
+def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None):
     r'''! Compute ballooning coefficients over one poloidal turn of a flux surface
 
     The surface is parameterized by the polar angle \f$ u \f$ about the O-point (\f$ u=0 \f$ on the
@@ -85,10 +158,10 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
     @param ntheta Number of poloidal points (at least 8, so the default `bp_kmax` keeps a harmonic)
     @param bp_kmax Highest poloidal harmonic kept in \f$ dB/du \f$ (default: `ntheta//8`)
     @param grad_eval \f$ \nabla \psi \f$ interpolator from `equil.get_field_eval('dPSI')` (created if None)
-    @param pp_scale Scale factor for \f$ p' \f$ at fixed surface geometry and \f$ dq/d\psi \f$ (\f$ F' \f$ is adjusted to hold
-    \f$ dq/d\psi \f$, as in Greene and Chance's local equilibrium variation). To try many values on one surface, use
-    @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_scale_pressure "ballooning_scale_pressure" instead
-    @result Dictionary of coefficients over one turn, \f$ |q| \f$, \f$ d|q|/d\psi \f$ (unnormalized \f$ \psi \f$) and `psi_N`
+    @result Dictionary with `psi_N`, `u`, `R`, `Z`, the coefficients `P0`, `P2`, `Q0`, `Q1`, `M0`, `M2` and `Lambda` at each point,
+    `Lambda_s` (\f$ \Lambda_s \f$), `Lambda_pp` (change in \f$ \Lambda \f$ per unit change in the \f$ p' \f$ scale, see
+    @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_scale_pressure "ballooning_scale_pressure"), `q` (\f$ |q| \f$) and `dqdpsi`
+    (\f$ d|q|/d\psi \f$ [1/(Wb/rad)], negative for ordinary shear with \f$ I_p > 0 \f$)
     (raises ValueError if any coefficient is non-finite)
     '''
     _check_int('ntheta', ntheta, 8)
@@ -148,8 +221,6 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
         'Q0': 2.0*mu0*Pp*lu*kappa_n/(R*Bp**2), 'Q1': -2.0*mu0*Pp*lu*R*kappa_g/numpy.sqrt(B2),
         'q': abs(q), 'dqdpsi': numpy.sign(q)*Lam_s,
     }
-    if pp_scale != 1.0:
-        coeffs = ballooning_scale_pressure(coeffs, pp_scale)
     # One bad sample (eg. a point off the mesh, where the interpolator returns NaN) spreads through the spectral operations
     bad = [key for key, val in coeffs.items() if not numpy.all(numpy.isfinite(val))]
     if bad:
@@ -163,8 +234,9 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
 def ballooning_scale_pressure(coeffs, pp_scale):
     r'''! Scale \f$ p' \f$ in existing ballooning coefficients at fixed surface geometry and \f$ dq/d\psi \f$
 
-    Equivalent to `pp_scale` in @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_surface "ballooning_surface", but
-    without tracing the surface again, eg. to find the marginal pressure gradient on a surface.
+    \f$ F' \f$ is adjusted to hold \f$ dq/d\psi \f$, as in the local equilibrium variation of J.M. Greene and M.S. Chance, Nucl.
+    Fusion **21**, 453 (1981), https://doi.org/10.1088/0029-5515/21/4/002. This gives a local margin on one surface (eg. the
+    marginal pressure gradient). Raising the pressure of a full equilibrium also changes its shape and shear.
 
     @param coeffs Surface coefficients from @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_surface "ballooning_surface"
     (not modified)
@@ -178,101 +250,143 @@ def ballooning_scale_pressure(coeffs, pp_scale):
     return scaled
 
 
+def ballooning_mercier(coeffs):
+    r'''! Ideal Mercier index of a flux surface
+
+    @param coeffs Surface coefficients from @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_surface "ballooning_surface"
+    @result \f$ D_I \f$ (\f$ D_I > 0 \f$ is unstable, and is also ballooning unstable for every \f$ \theta_k \f$; infinite at zero shear)
+    '''
+    return _mercier(coeffs)[0]
+
+
 def _ballooning_matrix(coeffs, nturns, theta_k, mass=True):
-    '''Tridiagonal stiffness matrix (diagonal, off-diagonal) on interior nodes of the covering grid, and the lumped mass'''
+    '''Tridiagonal stiffness matrix (diagonal, off-diagonal), lumped mass, angles and Mercier index on the covering grid
+
+    The end nodes are left out (X = 0) if there is no decaying solution to match to (D_I > 0), or the domain is too short
+    '''
+    matched = True
+    if nturns is None:
+        nturns, matched = _default_turns(coeffs)
     _check_int('nturns', nturns, 1)
     nt = coeffs['u'].shape[0]
     h = 2.0*numpy.pi/nt
     m = numpy.arange(-nturns*nt, nturns*nt+1)
-    def tile(name, ind):
-        return coeffs[name][numpy.mod(ind, nt)]
-    def lam(ind):
-        return tile('Lambda', ind) + coeffs['Lambda_s']*(ind*h - theta_k)
-    mi = m[1:-1]
-    with numpy.errstate(invalid='ignore', over='ignore'): # Non-finite results are caught below
+    mi = numpy.mod(m, nt)
+    with numpy.errstate(invalid='ignore', over='ignore', divide='ignore'): # Non-finite results are caught below
+        D_I, W = _mercier(coeffs)
+        lam = coeffs['Lambda'][mi] + coeffs['Lambda_s']*(m*h - theta_k)
         # P at half points from averaged neighboring nodes
-        Pn = tile('P0', m) + tile('P2', m)*lam(m)**2
-        P = 0.5*(Pn[:-1] + Pn[1:])
-        diag = (P[:-1] + P[1:])/h**2 - tile('Q0', mi) - tile('Q1', mi)*lam(mi)
-        off = -P[1:-1]/h**2
-        M = tile('M0', mi) + tile('M2', mi)*lam(mi)**2 if mass else None
+        P = coeffs['P0'][mi] + coeffs['P2'][mi]*lam**2
+        P = 0.5*(P[:-1] + P[1:])/h
+        diag = -h*(coeffs['Q0'][mi] + coeffs['Q1'][mi]*lam)
+        diag[[0,-1]] *= 0.5
+        diag[:-1] += P
+        diag[1:] += P
+        off = -P
+        M = h*(coeffs['M0'][mi] + coeffs['M2'][mi]*lam**2) if mass else None
+        if matched and W is not None:
+            if mass:
+                M[[0,-1]] *= 0.5
+            diag[0] += lam[0]*W[0]
+            diag[-1] -= lam[-1]*W[0]
+        else:
+            m, diag, off = m[1:-1], diag[1:-1], off[1:-1]
+            if mass:
+                M = M[1:-1]
     # LAPACK's dpttrf can succeed on non-finite input, so never factor or solve without this check
-    if not (numpy.all(numpy.isfinite(diag)) and numpy.all(numpy.isfinite(off)) and (M is None or numpy.all(numpy.isfinite(M)))):
+    if numpy.isnan(D_I) or not (numpy.all(numpy.isfinite(diag)) and numpy.all(numpy.isfinite(off)) and
+                                (M is None or numpy.all(numpy.isfinite(M)))):
         raise ValueError('Non-finite ballooning matrix (psi_N = {0}, theta_k = {1})'.format(coeffs.get('psi_N', 'unknown'), theta_k))
-    return diag, off, M, m*h
+    return diag, off, M, m*h, D_I
 
 
-def ballooning_eigenvalue(coeffs, nturns=10, theta_k=0.0, return_vector=False):
-    r'''! Lowest eigenvalue of the ballooning equation on a flux surface
+def ballooning_eigenvalue(coeffs, nturns=None, theta_k=0.0, return_vector=False):
+    r'''! Lowest eigenvalue of the ballooning equation on a flux surface at a single ballooning angle
+
+    @note \f$ \lambda > 0 \f$ does not show that a surface is stable: other angles may be unstable, and \f$ \lambda \f$ can be
+    positive on a Mercier unstable surface (see @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_mercier "ballooning_mercier")
 
     @param coeffs Surface coefficients from @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_surface "ballooning_surface"
-    @param nturns Number of poloidal turns on each side of \f$ u = 0 \f$
-    @param theta_k Ballooning angle \f$ \theta_k \f$ (shifts \f$ \Lambda \rightarrow \Lambda - \Lambda_s \theta_k \f$)
-    @param return_vector Also return the extended angle and eigenfunction
+    @param nturns Number of poloidal turns on each side of \f$ u = 0 \f$ (default: set from the shear, between 5 and 200)
+    @param theta_k Ballooning angle \f$ \theta_k \f$ [rad] (shifts \f$ \Lambda \rightarrow \Lambda - \Lambda_s \theta_k \f$)
+    @param return_vector Also return the extended angle and eigenfunction (peak value of 1)
     @result \f$ \lambda = -\mu_0 \rho \gamma^2 \f$ (\f$ \lambda < 0 \f$ is unstable)[, \f$ u \f$, \f$ X(u) \f$]
     '''
-    diag, off, M, u = _ballooning_matrix(coeffs, nturns, theta_k)
-    # Symmetric scaling by M^{-1/2} (Dirichlet ends)
+    diag, off, M, u, _ = _ballooning_matrix(coeffs, nturns, theta_k)
+    # Symmetric scaling by M^{-1/2}
     Msq = numpy.sqrt(M)
     diag = diag/M
     off = off/(Msq[:-1]*Msq[1:])
     if return_vector:
         lam_min, vec = eigh_tridiagonal(diag, off, select='i', select_range=(0, 0))
-        X = numpy.zeros(u.shape[0])
-        X[1:-1] = vec[:,0]/Msq
+        X = vec[:,0]/Msq
         return lam_min[0], u, X/X[numpy.argmax(numpy.abs(X))]
     return eigh_tridiagonal(diag, off, eigvals_only=True, select='i', select_range=(0, 0))[0]
 
 
-def ballooning_stable(coeffs, nturns=10, theta_k=0.0):
-    r'''! Stability of the ballooning equation on a flux surface from a single factorization
+def ballooning_stable(coeffs, nturns=None, theta_k=0.0):
+    r'''! Stability of a flux surface at a single ballooning angle, without computing an eigenvalue
 
-    The (mass-independent) stiffness matrix is positive definite if and only if the lowest eigenvalue
-    of @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_eigenvalue "ballooning_eigenvalue" is positive,
-    which a single \f$ L D L^T \f$ factorization (LAPACK `dpttrf`) tests in \f$ O(N) \f$ operations.
+    False if the surface is Mercier unstable. Otherwise the (mass-independent) stiffness matrix is positive definite if and
+    only if the lowest eigenvalue of @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_eigenvalue "ballooning_eigenvalue"
+    is positive, which a single \f$ L D L^T \f$ factorization (LAPACK `dpttrf`) tests in \f$ O(N) \f$ operations.
+
+    @note A surface that is stable at one angle may be unstable at others, so scan \f$ \theta_k \f$ over \f$ 2 \pi \f$ before
+    calling it stable, in particular above the first stability boundary
 
     @param coeffs Surface coefficients from @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_surface "ballooning_surface"
-    @param nturns Number of poloidal turns on each side of \f$ u = 0 \f$
-    @param theta_k Ballooning angle \f$ \theta_k \f$ (shifts \f$ \Lambda \rightarrow \Lambda - \Lambda_s \theta_k \f$)
-    @result True if stable (raises ValueError if the matrix is non-finite)
+    @param nturns Number of poloidal turns on each side of \f$ u = 0 \f$ (default: set from the shear, between 5 and 200)
+    @param theta_k Ballooning angle \f$ \theta_k \f$ [rad] (shifts \f$ \Lambda \rightarrow \Lambda - \Lambda_s \theta_k \f$)
+    @result True if no instability was found at this angle (raises ValueError if the matrix is non-finite)
     '''
-    diag, off, _, _ = _ballooning_matrix(coeffs, nturns, theta_k, mass=False)
-    return dpttrf(diag, off)[2] == 0
+    diag, off, _, _, D_I = _ballooning_matrix(coeffs, nturns, theta_k, mass=False)
+    return bool(D_I <= 0.0 and dpttrf(diag, off)[2] == 0)
 
 
-def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=256, nturns=10, theta_k=(0.0,), rho=None, eigenvalues=True):
+def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=256, nturns=None, theta_k=None, rho=None, eigenvalues=True):
     r'''! Infinite-n ideal MHD ballooning stability on a set of flux surfaces
+
+    `stable` means that no instability was found at any of the angles in `theta_k`. See "Limits of the model and how an
+    instability can be missed" in @ref OpenFUSIONToolkit.TokaMaker.ballooning "ballooning" before relying on it.
 
     @param equil TokaMaker equilibrium (or @ref TokaMaker.TokaMaker "TokaMaker" object)
     @param psi Explicit sampling locations in \f$ \hat{\psi} \f$
     @param npsi Number of points for uniform sampling (ignored if `psi` is not None)
     @param psi_pad End padding (axis and edge) for uniform sampling (ignored if `psi` is not None)
     @param ntheta Number of poloidal points per turn (at least 8)
-    @param nturns Number of poloidal turns on each side of the outboard midplane
-    @param theta_k Ballooning angles to scan (the minimum eigenvalue over all angles is returned)
+    @param nturns Number of poloidal turns on each side of the outboard midplane (default: set from the shear on each surface,
+    between 5 and 200)
+    @param theta_k Ballooning angles to scan [rad] (default: 16 uniform angles over \f$ 2 \pi \f$). Testing only 0 is faster, but
+    can report unstable surfaces as stable
     @param rho Mass density [kg/m^3], scalar or callable of \f$ \hat{\psi} \f$, to convert eigenvalues to growth rates
     @param eigenvalues Compute eigenvalues; if False, only test stability with a single factorization per surface and
     angle (@ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_stable "ballooning_stable"), returning `lambda` and `theta_k`
     as NaN and no `gamma`
-    @result Dictionary with `psi_N`, `q`, `dq/dpsi`, `lambda` (\f$ -\mu_0 \rho \gamma^2 \f$),
-    `theta_k` (angle of the lowest eigenvalue, meaningful only where unstable), `stable`, `valid` and, if `rho` is given
-    (and `eigenvalues`), `gamma` [1/s] (0 for stable surfaces). Surfaces that could not be evaluated (eg. failed trace) give
-    a warning and have `valid` and `stable` False and all other values NaN, so unstable surfaces are `valid & ~stable`
+    @result Dictionary with `psi_N`, `q` (\f$ |q| \f$), `dq/dpsi` (\f$ d|q|/d\psi \f$ [1/(Wb/rad)], negative for ordinary shear with
+    \f$ I_p > 0 \f$), `D_I` (Mercier index, unstable if positive), `lambda` (lowest \f$ -\mu_0 \rho \gamma^2 \f$ over all angles
+    [T^2/m^2]), `theta_k` (angle of the lowest eigenvalue, meaningful only where unstable), `stable`, `valid` and, if `rho` is
+    given (and `eigenvalues`), `gamma` [1/s] (0 where `lambda` is positive, including Mercier unstable surfaces whose growth is
+    too slow to resolve). Surfaces that could not be evaluated (eg. failed trace) give a warning and have `valid` and `stable`
+    False and all other values NaN, so unstable surfaces are `valid & ~stable`
     '''
     # Check settings here, as errors raised for individual surfaces below only mark them as failed
     _check_int('ntheta', ntheta, 8)
-    _check_int('nturns', nturns, 1)
+    if nturns is not None:
+        _check_int('nturns', nturns, 1)
     if psi is None:
         psi = numpy.linspace(psi_pad, 1.0-psi_pad, npsi)
     psi = numpy.atleast_1d(numpy.asarray(psi, dtype=numpy.float64))
+    if theta_k is None:
+        theta_k = numpy.linspace(-numpy.pi, numpy.pi, 16, endpoint=False)
     theta_k = numpy.atleast_1d(numpy.asarray(theta_k, dtype=numpy.float64))
     if theta_k.ndim != 1 or theta_k.shape[0] == 0 or not numpy.all(numpy.isfinite(theta_k)):
         raise ValueError('"theta_k" must be a non-empty 1D set of finite angles')
     grad_eval = equil.get_field_eval('dPSI')
-    q, dqdpsi, eigs, thk = numpy.full((4,)+psi.shape, numpy.nan)
+    q, dqdpsi, D_I, eigs, thk = numpy.full((5,)+psi.shape, numpy.nan)
     stable = numpy.zeros(psi.shape, dtype=bool)
     valid = numpy.zeros(psi.shape, dtype=bool)
     errors = []
+    unresolved = []
     for i, psi_N in enumerate(psi):
         try:
             coeffs = ballooning_surface(equil, psi_N, ntheta=ntheta, grad_eval=grad_eval)
@@ -281,7 +395,7 @@ def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=
                 j = numpy.argmin(vals)
                 eigs[i] = vals[j]
                 thk[i] = theta_k[j]
-                stable[i] = vals[j] > 0.0
+                stable[i] = vals[j] > 0.0 and ballooning_mercier(coeffs) <= 0.0
             else:
                 stable[i] = all(ballooning_stable(coeffs, nturns=nturns, theta_k=th) for th in theta_k)
         except (ValueError, numpy.linalg.LinAlgError) as err: # Keep results for the other surfaces
@@ -289,11 +403,17 @@ def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=
             continue
         q[i] = coeffs['q']
         dqdpsi[i] = coeffs['dqdpsi']
+        D_I[i] = ballooning_mercier(coeffs)
         valid[i] = True
+        if stable[i] and nturns is None and not _default_turns(coeffs)[1]:
+            unresolved.append(str(psi_N))
     if errors:
         warn('Ballooning stability could not be evaluated on {0} of {1} surfaces:\n  {2}'.format(len(errors),
             psi.shape[0], '\n  '.join(errors)))
-    results = {'psi_N': psi, 'q': q, 'dq/dpsi': dqdpsi, 'lambda': eigs, 'theta_k': thk, 'stable': stable, 'valid': valid}
+    if unresolved:
+        warn('No instability found, but one could be missed because the magnetic shear is too low at psi_N = {0}'.format(
+            ', '.join(unresolved)))
+    results = {'psi_N': psi, 'q': q, 'dq/dpsi': dqdpsi, 'D_I': D_I, 'lambda': eigs, 'theta_k': thk, 'stable': stable, 'valid': valid}
     if rho is not None and eigenvalues:
         rho_vals = rho(psi) if callable(rho) else rho*numpy.ones(psi.shape)
         results['gamma'] = numpy.sqrt(numpy.maximum(-eigs, 0.0)/(mu0*rho_vals))
