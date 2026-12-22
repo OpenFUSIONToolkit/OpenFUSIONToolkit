@@ -2828,7 +2828,10 @@ class TokaMaker():
         Z_grid = (p0[:, 1] + p1[:, 1] + p2[:, 1]) / 3.0
         area_grid = 0.5 * numpy.abs((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
         dM_grid_s = self._d_mutual_inductance_dZ1(R_grid[:, None], Z_grid[:, None], R_s[None, :], Z_s[None, :])
-        d2M_grid_c = self._d2_mutual_inductance_dZ1(R_grid[:, None], Z_grid[:, None], R_c[None, :], Z_c[None, :]) @ coil_expand
+        d2M_grid_c = numpy.zeros((len(R_grid), coil_expand.shape[1]))
+        for c_idx in range(coil_expand.shape[1]):
+            sub = coil_expand[:, c_idx] != 0
+            d2M_grid_c[:, c_idx] = self._d2_mutual_inductance_dZ1(R_grid[:, None], Z_grid[:, None], R_c[None, sub], Z_c[None, sub]) @ coil_expand[sub, c_idx]
 
         self._vertical_stability_geometry = {
             'R_s': R_s, 'Z_s': Z_s, 'R_c': R_c, 'Z_c': Z_c, 'M_ss_lu': lu_factor(M_ss),
@@ -2896,7 +2899,10 @@ class TokaMaker():
         @result dM/dZ1 [H/m], broadcasting over array inputs.
         '''
         dz = 1.E-4
-        return (self._mutual_inductance(R1, Z1 + dz, R2, Z2) - self._mutual_inductance(R1, Z1 - dz, R2, Z2)) / (2 * dz)
+        dM = self._mutual_inductance(R1, Z1 + dz, R2, Z2)
+        dM -= self._mutual_inductance(R1, Z1 - dz, R2, Z2)
+        dM /= 2 * dz
+        return dM
 
     def _d2_mutual_inductance_dZ1(self, R1, Z1, R2, Z2):
         r'''! Central finite differences on the exact _mutual_inductance formula, wrt Z1 (the
@@ -2910,8 +2916,11 @@ class TokaMaker():
         @result d2M/dZ12 [H/m^2], broadcasting over array inputs.
         '''
         dz = 1.E-4
-        return (self._mutual_inductance(R1, Z1 + dz, R2, Z2) - 2 * self._mutual_inductance(R1, Z1, R2, Z2)
-                + self._mutual_inductance(R1, Z1 - dz, R2, Z2)) / dz**2
+        d2M = self._mutual_inductance(R1, Z1 + dz, R2, Z2)
+        d2M -= 2 * self._mutual_inductance(R1, Z1, R2, Z2)
+        d2M += self._mutual_inductance(R1, Z1 - dz, R2, Z2)
+        d2M /= dz**2
+        return d2M
 
     def solve_bootstrap(self, ffp_prof, te_prof, ne_prof, ti_prof, ni_prof, Zeff, Ip_target, F0=None, pres_prof=None, jphi_fixed_prof=None, p_fixed_prof=None, coord=None, jphi_saw_prof=None, **kwargs):
         r'''! Solve G-S equilibrium with self-consistent bootstrap current from kinetic profiles
