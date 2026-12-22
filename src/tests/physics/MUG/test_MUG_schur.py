@@ -162,15 +162,51 @@ def test_alfven_schur_mfnk_types_mpi(schur_type):
 
 
 @pytest.mark.coverage
-@pytest.mark.parametrize("order,minlev,nu_mhd,berr_exp,verr_exp", (
-    (2, 2, '-1', 4.2660712289547556E-002, 2.124825E-02),
-    (3, 2, '0,2,2', 6.370534E-03, 2.357204E-03),
+@pytest.mark.parametrize("order,minlev,nu_mhd,petsc_flag,berr_exp,verr_exp", (
+    (2, 2, '-1', False, 4.2660712289547556E-002, 2.124825E-02),
+    (3, 2, '0,2,2', False, 6.370534E-03, 2.357204E-03),
+    (2, 2, '-1', True, 4.2660712289547556E-002, 2.124825E-02),
+    (3, 2, '0,2,2', True, 6.370534E-03, 2.357204E-03),
 ))
-def test_alfven_schur_defaults(order, minlev, nu_mhd, berr_exp, verr_exp):
-    '''Nonlinear Alfven wave using <pre type="block_schur"> with all sub-block solvers defaulted.'''
+def test_alfven_schur_defaults(order, minlev, nu_mhd, petsc_flag, berr_exp, verr_exp):
+    '''Nonlinear Alfven wave using <pre type="block_schur"> with all sub-block solvers defaulted (native and PETSc).'''
     xml = write_schur_xml('    <pre type="block_schur"></pre>')
-    assert alfven_setup('hcurl', 1, 1, order, minlev, nu_mhd=nu_mhd, xml=xml)
+    ok, std_out = alfven_setup('hcurl', 1, 1, order, minlev, nu_mhd=nu_mhd,
+                               petsc=petsc_flag, xml=xml, debug=1, return_stdout=True)
+    assert ok
     assert validate_alfven(berr_exp, verr_exp)
+    assert 'Block-Schur preconditioner destroyed' in std_out
+    if petsc_flag:
+        assert 'Block-Schur B PETSc subdomain factor: type=ilu, package=petsc' in std_out
+        if order == minlev:
+            assert 'Block-Schur V PETSc subdomain factor: type=ilu, package=petsc' in std_out
+        assert 'PETSc subdomain factor: type=lu' not in std_out
+
+
+@pytest.mark.coverage
+def test_alfven_schur_petsc_lu_override():
+    '''Verify explicit PETSc <solver type="lu"> override still uses LU while omitted sub-blocks default to ILU.'''
+    body = """    <pre type="block_schur">
+      <b_pre>
+        <solver type="gmres">
+          <its>4</its>
+          <nrits>4</nrits>
+          <pre type="block_jacobi">
+            <nlocal>-1</nlocal>
+            <solver type="lu"></solver>
+          </pre>
+        </solver>
+      </b_pre>
+    </pre>"""
+    xml = write_schur_xml(body)
+    berr_exp = 4.2660712289547556E-002
+    verr_exp = 2.124825E-02
+    ok, std_out = alfven_setup('hcurl', 1, 1, 2, 2, petsc=True, xml=xml, debug=1, return_stdout=True)
+    assert ok
+    assert validate_alfven(berr_exp, verr_exp)
+    assert 'Block-Schur B PETSc subdomain factor: type=lu,' in std_out
+    assert 'Block-Schur V PETSc subdomain factor: type=ilu, package=petsc' in std_out
+    assert 'Block-Schur preconditioner destroyed' in std_out
 
 
 @pytest.mark.mpi
@@ -180,6 +216,7 @@ def test_alfven_schur_defaults(order, minlev, nu_mhd, berr_exp, verr_exp):
     (True, False, False),
     (False, True, False),
     (False, False, True),
+    (False, True, True),
 ))
 def test_alfven_schur_pmg_mpi(mf, petsc_flag, v_wrap_gmres):
     '''Nonlinear Alfven wave with 2-level p-MG Block-Schur on 2 MPI ranks (analytic, MFNK, PETSc, nested GMRES+MG).'''
@@ -191,6 +228,88 @@ def test_alfven_schur_pmg_mpi(mf, petsc_flag, v_wrap_gmres):
     assert validate_alfven(berr_exp, verr_exp)
 
 
+@pytest.mark.coverage
+def test_alfven_schur_wrap_gmres_single_level_petsc():
+    '''Single-level fallback for <solver type="gmres"><pre type="mg"> with PETSc enabled.'''
+    xml = write_schur_xml(schur_mg_xml(v_wrap_gmres=True))
+    berr_exp = 4.2660712289547556E-002
+    verr_exp = 2.124825E-02
+    assert alfven_setup('hcurl', 1, 1, 2, 2, petsc=True, xml=xml)
+    assert validate_alfven(berr_exp, verr_exp)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("petsc_flag", (False, True))
+def test_alfven_schur_wrap_cg_mg(petsc_flag):
+    '''Nested <solver type="cg"><pre type="mg"> on symmetric/SPD-friendly Alfven S_V (native and PETSc).'''
+    body = """    <pre type="block_schur">
+      <schur_type>lower</schur_type>
+      <b_pre>
+        <solver type="gmres">
+          <its>2</its>
+          <nrits>2</nrits>
+          <pre type="block_jacobi">
+            <nlocal>-1</nlocal>
+            <solver type="ilu"></solver>
+          </pre>
+        </solver>
+      </b_pre>
+      <v_pre>
+        <solver type="cg">
+          <its>4</its>
+          <pre type="mg">
+            <smoother direction="both">
+              <solver type="cg">
+                <its>2</its>
+                <pre type="jacobi"></pre>
+              </solver>
+            </smoother>
+            <coarse>
+              <solver type="cg">
+                <its>10</its>
+                <pre type="jacobi"></pre>
+              </solver>
+            </coarse>
+          </pre>
+        </solver>
+      </v_pre>
+    </pre>"""
+    xml = write_schur_xml(body)
+    berr_exp = 4.2660712289547556E-002
+    verr_exp = 2.124825E-02
+    assert alfven_setup('hcurl', 1, 1, 2, 1, '2,2', petsc=petsc_flag, xml=xml)
+    assert validate_alfven(berr_exp, verr_exp)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("minlev", (1, 2))
+def test_alfven_schur_wrap_native_false_abort_petsc(minlev):
+    '''Explicit native="F" PETSc Krylov wrapper around incompatible <pre type="mg"> aborts cleanly.'''
+    body = """    <pre type="block_schur">
+      <v_pre>
+        <solver type="gmres" native="F">
+          <its>2</its>
+          <nrits>2</nrits>
+          <pre type="mg">
+            <smoother direction="both">
+              <solver type="gmres">
+                <its>2</its>
+                <nrits>2</nrits>
+                <pre type="block_jacobi">
+                  <nlocal>1</nlocal>
+                  <solver type="ilu"></solver>
+                </pre>
+              </solver>
+            </smoother>
+          </pre>
+        </solver>
+      </v_pre>
+    </pre>"""
+    xml = write_schur_xml(body)
+    expected = 'in "v_pre" cannot wrap non-PETSc preconditioner from <pre type="mg">; omit `native` or set native="T"'
+    assert alfven_setup('hcurl', 1, 1, 2, minlev, petsc=True, xml=xml, expect_abort=expected)
+
+
 @pytest.mark.linear
 @pytest.mark.mpi
 @pytest.mark.coverage
@@ -200,8 +319,11 @@ def test_alfven_schur_linear_mpi(petsc_flag):
     xml = write_schur_xml(schur_mg_xml())
     berr_exp = 4.267325E-02
     verr_exp = 2.124325E-02
-    assert alfven_setup('hcurl', 1, 2, 2, 3, linear=True, petsc=petsc_flag, xml=xml)
+    ok, std_out = alfven_setup('hcurl', 1, 2, 2, 3, linear=True, petsc=petsc_flag, xml=xml,
+                               debug=1, return_stdout=True)
+    assert ok
     assert validate_alfven(berr_exp, verr_exp, linear=True)
+    assert 'Block-Schur preconditioner destroyed' in std_out
 
 
 @pytest.mark.linear
@@ -349,6 +471,23 @@ def test_alfven_schur_hyper_res():
 
 #============================================================================
 # Sound wave: scalar block (J_SS), two-temperature (Te), acoustic S_V, h+p-MG
+@pytest.mark.coverage
+def test_sound_schur_defaults_petsc():
+    '''Single-level sound wave with PETSc Block-Schur defaults: verifies ILU on B, V, S and driver cleanup.'''
+    xml = write_schur_xml('    <pre type="block_schur"></pre>')
+    nerr_exp = 2.013407E-02
+    terr_exp = 2.011765E-02
+    verr_exp = 1.919561E-02
+    ok, std_out = sound_setup('hcurl', 1, 1, 2, 2, petsc=True, xml=xml, debug=1, return_stdout=True)
+    assert ok
+    assert validate_sound(nerr_exp, terr_exp, verr_exp)
+    assert 'Block-Schur B PETSc subdomain factor: type=ilu, package=petsc' in std_out
+    assert 'Block-Schur V PETSc subdomain factor: type=ilu, package=petsc' in std_out
+    assert 'Block-Schur S PETSc subdomain factor: type=ilu, package=petsc' in std_out
+    assert 'PETSc subdomain factor: type=lu' not in std_out
+    assert 'Block-Schur preconditioner destroyed' in std_out
+
+
 @pytest.mark.mpi
 @pytest.mark.coverage
 @pytest.mark.parametrize("two_temp,petsc_flag", (
