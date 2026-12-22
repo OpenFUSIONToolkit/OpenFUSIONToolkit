@@ -7,6 +7,7 @@
 # with each decomposition, and residuals, Jacobian products, and fields are compared with a serial run
 import os
 import re
+import shutil
 import sys
 import h5py
 import numpy as np
@@ -14,6 +15,7 @@ import pytest
 test_dir = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(os.path.abspath(os.path.join(test_dir, '..', '..')))
 from oft_testing import run_OFT
+from OpenFUSIONToolkit.io import histfile
 
 oft_in_template = """
 &runtime_options
@@ -105,8 +107,107 @@ def mpi_2d_run(nproc, part_meth=1, periodic=None, pre=SCHWARZ, petsc=False, **op
     return output
 
 
+def read_results():
+    '''Read all fields from the restart files and all values that do not depend on the solver from the history file'''
+    fields = {}
+    for filename in RESULTS[:3]:
+        if not os.path.exists(filename):
+            continue
+        with h5py.File(filename, 'r') as fid:
+            for name, value in fid.items():
+                if value.dtype.kind == 'f':
+                    fields[filename, name] = np.array(value)
+    hist = histfile('xmhd_2d.hist')
+    for name in ('time', 'men', 'ven'):
+        fields['history', name] = np.array(hist[name], dtype=float)
+    return fields
+
+
+def check_results(ref, test, tol=1.E-9):
+    '''Compare all fields between two runs, relative to the maximum of each field'''
+    assert set(ref) == set(test)
+    for name, value in ref.items():
+        # Residuals and Jacobian products do not depend on solver tolerances. History values are single precision
+        field_tol = {'mpi_2d_ops.rst': 1.E-12, 'history': 1.E-6}.get(name[0], tol)
+        assert value.shape == test[name].shape
+        assert np.max(np.abs(value-test[name])) <= field_tol*np.max(np.abs(value)), name
+
+
+def check_output(output):
+    '''Check that copies of each DOF have the same BC flags'''
+    mismatch = [int(val) for val in re.findall(r'BC_MISMATCH\s+\d+ =\s+(\d+)', output)]
+    assert mismatch == [0]*7
+
+
 def linear_iterations(output):
     return [int(val) for val in re.findall(r'Timestep\s+\d+\s+\S+\s+(\d+)', output)]
+
+
+#============================================================================
+# Same results for any number of ranks
+CASES = {
+    'nonlinear': {},
+    'matrix_free': {'use_mfnk': 'T'},
+    'linear': {'linear': 'T'},
+    'cylindrical': {'cyl': 'T'},
+    'mixed_bc': {'bc_type': "'mixed'"},
+    'full_rows': {'bc_type': "'mixed'", 'collapse': 'F'},
+    'inactive_region': {'bc_type': "'region'"},
+}
+
+
+@pytest.mark.mpi
+@pytest.mark.coverage
+@pytest.mark.parametrize("incomp", (False, True), ids=("comp", "incomp"))
+@pytest.mark.parametrize("case", tuple(CASES))
+def test_ranks(case, incomp):
+    '''Fields, residuals, and Jacobian products on two and four MPI processes match a serial run.'''
+    options = dict(CASES[case], incomp=('T' if incomp else 'F'))
+    check_output(mpi_2d_run(1, **options))
+    ref = read_results()
+    # Partition along x for two ranks, which leaves one without active cells for the case with an inactive region
+    for nproc, part_meth in ((2, 2), (4, 1)):
+        check_output(mpi_2d_run(nproc, part_meth=part_meth, **options))
+        check_results(ref, read_results())
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("incomp", (False, True), ids=("comp", "incomp"))
+@pytest.mark.parametrize("periodic", ('T,F,F', 'T,T,F'), ids=("per1", "per2"))
+def test_ranks_periodic(periodic, incomp):
+    '''Fields, residuals, and Jacobian products on two and four MPI processes match a serial run on periodic meshes.'''
+    options = {'incomp': ('T' if incomp else 'F'), 'periodic': periodic}
+    check_output(mpi_2d_run(1, **options))
+    ref = read_results()
+    for nproc in (2, 4):
+        check_output(mpi_2d_run(nproc, **options))
+        check_results(ref, read_results())
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("incomp", (False, True), ids=("comp", "incomp"))
+def test_ranks_petsc(incomp):
+    '''Fields on two and four MPI processes with the PETSc backend match a serial run with the native backend.'''
+    options = {'incomp': ('T' if incomp else 'F')}
+    check_output(mpi_2d_run(1, **options))
+    ref = read_results()
+    for nproc in (2, 4):
+        check_output(mpi_2d_run(nproc, petsc=True, **options))
+        check_results(ref, read_results())
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("nproc_save,nproc_load", ((1, 4), (4, 1), (4, 2)))
+def test_restart(nproc_save, nproc_load):
+    '''Restart files can be loaded with a different number of MPI processes than they were saved with.'''
+    mpi_2d_run(1, incomp='T')
+    shutil.copy('xmhd2d_00002.rst', 'mpi_2d_in.rst')
+    mpi_2d_run(1, incomp='T', rst_in="'mpi_2d_in.rst'")
+    ref = read_results()
+    mpi_2d_run(nproc_save, incomp='T')
+    shutil.copy('xmhd2d_00002.rst', 'mpi_2d_in.rst')
+    mpi_2d_run(nproc_load, incomp='T', rst_in="'mpi_2d_in.rst'")
+    check_results(ref, read_results())
 
 
 #============================================================================

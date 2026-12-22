@@ -1976,11 +1976,9 @@ IF (self%incomp) THEN
   IF(.NOT.ASSOCIATED(self%T_bc))THEN
     ALLOCATE(self%T_bc(oft_blagrange_p%ne))
     self%T_bc = .FALSE.
-    DO i=1,oft_blagrange_p%map%nslice
-      IF(oft_blagrange_p%global%le(oft_blagrange_p%map%slice(i))==1)THEN
-        self%T_bc(oft_blagrange_p%map%slice(i)) = .TRUE.
-        EXIT
-      END IF
+    !---Flag all local copies of the node (shared between processes and/or periodic images)
+    DO i=1,oft_blagrange_p%ne
+      IF(oft_blagrange_p%global%le(i)==1)self%T_bc(i) = .TRUE.
     END DO
   END IF
 ELSE
