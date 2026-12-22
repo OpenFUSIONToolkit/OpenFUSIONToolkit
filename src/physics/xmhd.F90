@@ -498,6 +498,7 @@ PUBLIC xmhd_run, oft_xmhd_push, oft_xmhd_pop, xmhd_driver_apply, xmhd_minlev
 PUBLIC xmhd_taxis, xmhd_plot, xmhd_probe_apply, xmhd_lin_run, xmhd_bnorm_force
 PUBLIC oft_xmhd_create, oft_xmhd_ops, xmhd_set_ops, jac_dt, xmhd_linear
 PUBLIC xmhd_si, xmhd_si_sound, xmhd_si_full, xmhd_si_ref, ML_xmhd_rep
+PUBLIC ML_schur_B, ML_schur_V, ML_schur_S
 CONTAINS
 !------------------------------------------------------------------------------
 !> Read settings for extended MHD model from input files
@@ -546,7 +547,7 @@ CONTAINS
 !! | `nsteps=2000`      | Number of time steps to take | int |
 !! | `rst_freq=10`      | Frequency of dump files | int |
 !! | `lin_tol=1E-9`     | Linear solver absolute tolerance | real |
-!! | `lin_rtol=1E-14`   | Linear solver relative tolerance vs initial residual `||r_0||` (also acts as a floor on adaptive forcing when `ew_forcing=T`) | real |
+!! | `lin_rtol=1E-14`   | Linear solver relative tolerance vs initial residual `||r_0||` (also acts as a floor on adaptive forcing when `ew_forcing=T`, requiring `lin_rtol <= ew_eta_max`) | real |
 !! | `nl_tol=1E-5`      | Non-Linear solver tolerance | real |
 !! | `ew_forcing=F`     | Use Eisenstat-Walker Choice 2 adaptive linear tolerance forcing in Newton solver (`xmhd_run` only) | bool |
 !! | `ew_gamma=0.9`     | Eisenstat-Walker forcing scaling factor \f$ \gamma \in (0, 1] \f$ | real |
@@ -573,6 +574,7 @@ CONTAINS
 !
 !------------------------------------------------------------------------------
 SUBROUTINE xmhd_read_settings(dt,lin_tol,nl_tol,rst_ind,nsteps,rst_freq,nclean,maxextrap,ittarget,nl_update)
+USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 real(r8), intent(out) :: dt !< Initial timestep
 real(r8), intent(out) :: lin_tol !< Linear solver tolerance
 real(r8), intent(out) :: nl_tol !< Nonlinear solver tolerance
@@ -691,16 +693,28 @@ IF(xmhd_si<0.d0)CALL oft_abort('"xmhd_si" must be non-negative', &
   'xmhd_read_settings',__FILE__)
 IF(xmhd_si_sound<0.d0)CALL oft_abort('"xmhd_si_sound" must be non-negative', &
   'xmhd_read_settings',__FILE__)
+IF(.NOT.IEEE_IS_FINITE(lin_rtol))CALL oft_abort('"lin_rtol" must be finite', &
+  'xmhd_read_settings',__FILE__)
 IF(lin_rtol<0.d0)CALL oft_abort('"lin_rtol" must be non-negative', &
   'xmhd_read_settings',__FILE__)
 IF(ew_forcing)THEN
+  IF(.NOT.IEEE_IS_FINITE(ew_gamma))CALL oft_abort('"ew_gamma" must be finite', &
+    'xmhd_read_settings',__FILE__)
   IF(ew_gamma<=0.d0.OR.ew_gamma>1.d0)CALL oft_abort('"ew_gamma" must be in (0, 1]', &
+    'xmhd_read_settings',__FILE__)
+  IF(.NOT.IEEE_IS_FINITE(ew_alpha))CALL oft_abort('"ew_alpha" must be finite', &
     'xmhd_read_settings',__FILE__)
   IF(ew_alpha<=1.d0.OR.ew_alpha>2.d0)CALL oft_abort('"ew_alpha" must be in (1, 2]', &
     'xmhd_read_settings',__FILE__)
+  IF(.NOT.IEEE_IS_FINITE(ew_eta0))CALL oft_abort('"ew_eta0" must be finite', &
+    'xmhd_read_settings',__FILE__)
   IF(ew_eta0<=0.d0.OR.ew_eta0>=1.d0)CALL oft_abort('"ew_eta0" must be in (0, 1)', &
     'xmhd_read_settings',__FILE__)
+  IF(.NOT.IEEE_IS_FINITE(ew_eta_max))CALL oft_abort('"ew_eta_max" must be finite', &
+    'xmhd_read_settings',__FILE__)
   IF(ew_eta_max<=0.d0.OR.ew_eta_max>=1.d0)CALL oft_abort('"ew_eta_max" must be in (0, 1)', &
+    'xmhd_read_settings',__FILE__)
+  IF(lin_rtol>ew_eta_max)CALL oft_abort('"lin_rtol" must not exceed "ew_eta_max" when EW forcing is enabled', &
     'xmhd_read_settings',__FILE__)
 END IF
 !---Check viscosity type

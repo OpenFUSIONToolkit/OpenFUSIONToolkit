@@ -395,8 +395,8 @@ Additional details:
    (`ew_forcing=T`, `ew_gamma`, `ew_alpha`, `ew_eta0`, `ew_eta_max`) to relax the GMRES relative
    tolerance on early Newton iterations while preserving full nonlinear convergence to `nl_tol`. Both
    nonlinear and linear runs also accept an optional relative linear tolerance `lin_rtol` (default `1E-14`,
-   also acting as a lower floor when `ew_forcing=T`), evaluated relative to the initial linear residual
-   (\f$ \|r\| / \|r_0\| < \mathrm{lin\_rtol} \f$). Note that on warm-started linear eigenmode runs where
+   also acting as a lower floor when `ew_forcing=T`, where `lin_rtol <= ew_eta_max` is required), evaluated
+   relative to the initial linear residual (\f$ \|r\| / \|r_0\| < \mathrm{lin\_rtol} \f$). Note that on warm-started linear eigenmode runs where
    \f$ \|r_0\| \ll \|u\| \f$, `lin_rtol` does not replace energy rescaling (`escale`).
 
 \section doc_mug_xmhd_eqns_lag Lagrange-only variant
