@@ -42,12 +42,16 @@ USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, map_list, vector_extrapolate,
   OFT_ACCESS_ACCUMULATE, OFT_ACCESS_READ, OFT_ACCESS_WRITE
 USE oft_deriv_matrices, ONLY: oft_mf_matrix, oft_noop_matrix
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_vector
-USE oft_solver_base, ONLY: oft_solver
+USE oft_solver_base, ONLY: oft_solver, solver_delete
 USE oft_native_solvers, ONLY: oft_nksolver, oft_native_gmres_solver
 USE oft_la_utils, ONLY: create_vector, create_matrix, combine_matrices
 USE oft_solver_utils, ONLY: create_mlpre, create_solver_xml, &
   create_cg_solver, create_diag_pre, create_gmres_solver, create_bjacobi_pre, &
   create_ilu_pre
+#ifdef HAVE_PETSC
+USE oft_petsc_solvers, ONLY: oft_petsc_precond, petsc_precond_cast, &
+  oft_petsc_asprecond, oft_petsc_direct_solver
+#endif
 !---
 USE fem_base, ONLY: fem_max_levels, fem_common_linkage, oft_fem_type, oft_ml_fem_type
 USE fem_composite, ONLY: oft_fem_comp_type, oft_ml_fem_comp_type, oft_ml_fe_comp_vecspace
@@ -281,9 +285,14 @@ END TYPE ml_xmhd_s_vecspace
 !!
 !! Separates the magnetic (Bc+Bg[+j2]), velocity (Vx,Vy,Vz), and optional scalar
 !! (n,T[,Te,n2]) blocks, applying independent sub-block solvers or h+p-MG to the
-!! magnetic block \f$ J_{BB} \f$, the SPD parabolized velocity Schur complement
-!! \f$ S_V \approx J_{VV} - J_{VB} J_{BB}^{-1} J_{BV} - J_{VS} J_{SS}^{-1} J_{SV} \f$,
-!! and the scalar block \f$ J_{SS} \f$.
+!! magnetic block \f$ J_{BB} \f$, the parabolized velocity Schur complement
+!! \f$ S_V = J_{VV} + c (\theta \Delta t)^2 W(B_0, p_0) \approx J_{VV} - J_{VB} J_{BB}^{-1} J_{BV} - J_{VS} J_{SS}^{-1} J_{SV} \f$,
+!! and the scalar block \f$ J_{SS} \f$. While the parabolized wave contribution
+!! \f$ W(B_0, p_0) \f$ is symmetric positive semidefinite for non-negative
+!! coefficients, the complete velocity operator \f$ S_V \f$ includes \f$ J_{VV} \f$
+!! (advection, velocity-gradient, and boundary row terms) and can be nonsymmetric;
+!! use GMRES for general flows and reserve CG for cases where both \f$ S_V \f$ and
+!! its preconditioner satisfy CG symmetry and positive-definiteness assumptions.
 !------------------------------------------------------------------------------
 TYPE, EXTENDS(oft_solver) :: oft_xmhd_schur_pre
   INTEGER(i4) :: schur_type = 1 !< Factorization type: 1=lower, 2=upper, 3=LDU, 4=diag
@@ -1222,7 +1231,8 @@ IF(ASSOCIATED(initial_fields%Ti))CALL initial_fields%Ti%scale(temp_scale)
 IF(xmhd_two_temp.AND.ASSOCIATED(initial_fields%Te))CALL initial_fields%Te%scale(temp_scale)
 !---Clear up memory
 CALL nksolver%delete
-CALL solver%delete
+NULLIFY(xmhd_pre)
+CALL solver%delete(.TRUE.)
 CALL divout%delete
 !--- solver fields
 CALL u%delete
@@ -1749,7 +1759,8 @@ CALL pert_fields%Ne%scale(den_scale)
 IF(ASSOCIATED(pert_fields%Ti))CALL pert_fields%Ti%scale(temp_scale)
 IF(xmhd_two_temp.AND.ASSOCIATED(pert_fields%Te))CALL pert_fields%Te%scale(temp_scale)
 !---Clear up memory
-CALL solver%delete
+NULLIFY(xmhd_pre)
+CALL solver%delete(.TRUE.)
 CALL divout%delete
 !--- solver fields
 CALL du%delete
@@ -6324,19 +6335,9 @@ IF(this%has_scalars)xmhd_ml_s_vs%ML_FE_rep=>ML_schur_S
 !---Setup magnetic (B) sub-block solver
 CALL xml_get_element(pre_node,"b_pre",sub_group,ierr)
 IF(ierr==0)THEN
-  CALL setup_subblock_solver(this%B_solver,sub_group,ml_JBB,levels,nlevels,xmhd_ml_b_vs)
+  CALL setup_subblock_solver(this%B_solver,sub_group,ml_JBB,levels,nlevels,xmhd_ml_b_vs,"b_pre")
 ELSE
-  CALL create_gmres_solver(this%B_solver)
-  this%B_solver%its=4
-  SELECT TYPE(s=>this%B_solver)
-    TYPE IS(oft_native_gmres_solver)
-      s%nrits=4
-  END SELECT
-  CALL create_bjacobi_pre(this%B_solver%pre,-1)
-  IF(ASSOCIATED(this%B_solver%pre%pre))THEN
-    DEALLOCATE(this%B_solver%pre%pre)
-    CALL create_ilu_pre(this%B_solver%pre%pre)
-  END IF
+  CALL setup_default_bjacobi_ilu(this%B_solver,4,-1)
 END IF
 this%B_solver%A=>ml_JBB(nlevels)%m
 this%B_solver%full_residual=.FALSE.
@@ -6344,22 +6345,12 @@ IF(ASSOCIATED(this%B_solver%pre))this%B_solver%pre%A=>ml_JBB(nlevels)%m
 !---Setup velocity Schur (S_V) sub-block solver
 CALL xml_get_element(pre_node,"v_pre",sub_group,ierr)
 IF(ierr==0)THEN
-  CALL setup_subblock_solver(this%V_solver,sub_group,ml_SV,levels,nlevels,xmhd_ml_v_vs)
+  CALL setup_subblock_solver(this%V_solver,sub_group,ml_SV,levels,nlevels,xmhd_ml_v_vs,"v_pre")
 ELSE IF(nlevels>1)THEN
   CALL create_mlpre(this%V_solver,ml_SV,levels,nlevels=nlevels, &
     ml_vecspace=xmhd_ml_v_vs,stype=2,nu=nu_xmhd(xmhd_minlev:xmhd_nlevels))
 ELSE
-  CALL create_gmres_solver(this%V_solver)
-  this%V_solver%its=4
-  SELECT TYPE(s=>this%V_solver)
-    TYPE IS(oft_native_gmres_solver)
-      s%nrits=4
-  END SELECT
-  CALL create_bjacobi_pre(this%V_solver%pre,1)
-  IF(ASSOCIATED(this%V_solver%pre%pre))THEN
-    DEALLOCATE(this%V_solver%pre%pre)
-    CALL create_ilu_pre(this%V_solver%pre%pre)
-  END IF
+  CALL setup_default_bjacobi_ilu(this%V_solver,4,1)
 END IF
 this%V_solver%A=>ml_SV(nlevels)%m
 this%V_solver%full_residual=.FALSE.
@@ -6368,19 +6359,9 @@ IF(ASSOCIATED(this%V_solver%pre))this%V_solver%pre%A=>ml_SV(nlevels)%m
 IF(this%has_scalars)THEN
   CALL xml_get_element(pre_node,"s_pre",sub_group,ierr)
   IF(ierr==0)THEN
-    CALL setup_subblock_solver(this%S_solver,sub_group,ml_JSS,levels,nlevels,xmhd_ml_s_vs)
+    CALL setup_subblock_solver(this%S_solver,sub_group,ml_JSS,levels,nlevels,xmhd_ml_s_vs,"s_pre")
   ELSE
-    CALL create_gmres_solver(this%S_solver)
-    this%S_solver%its=2
-    SELECT TYPE(s=>this%S_solver)
-      TYPE IS(oft_native_gmres_solver)
-        s%nrits=2
-    END SELECT
-    CALL create_bjacobi_pre(this%S_solver%pre,-1)
-    IF(ASSOCIATED(this%S_solver%pre%pre))THEN
-      DEALLOCATE(this%S_solver%pre%pre)
-      CALL create_ilu_pre(this%S_solver%pre%pre)
-    END IF
+    CALL setup_default_bjacobi_ilu(this%S_solver,2,-1)
   END IF
   this%S_solver%A=>ml_JSS(nlevels)%m
   this%S_solver%full_residual=.FALSE.
@@ -6390,19 +6371,97 @@ DEALLOCATE(levels)
 IF(oft_env%head_proc.AND.oft_debug_print(1))THEN
   WRITE(*,'(2X,A,I2,A,ES10.2)')'Block-Schur preconditioner initialized: type=',this%schur_type, &
     ', sv_scale=',xmhd_schur_sv_scale
+#ifdef HAVE_PETSC
+  CALL report_subblock_petsc_factor('B',this%B_solver)
+  CALL report_subblock_petsc_factor('V',this%V_solver)
+  IF(this%has_scalars)CALL report_subblock_petsc_factor('S',this%S_solver)
+#endif
 END IF
 DEBUG_STACK_POP
 CONTAINS
-SUBROUTINE setup_subblock_solver(sub_sol,group_node,mats_ml,levs,nlevs,ml_vs)
-CLASS(oft_solver), POINTER, INTENT(out) :: sub_sol
-TYPE(xml_node), INTENT(in) :: group_node
-TYPE(oft_matrix_ptr), INTENT(in) :: mats_ml(:)
-INTEGER(i4), INTENT(in) :: levs(:),nlevs
-CLASS(oft_ml_fe_comp_vecspace), TARGET, INTENT(in) :: ml_vs
-TYPE(xml_node) :: child_node,inner_pre,sm_node,sol_node
+!------------------------------------------------------------------------------
+!> Build default GMRES + block-Jacobi ILU sub-block solver for Block-Schur
+!------------------------------------------------------------------------------
+SUBROUTINE setup_default_bjacobi_ilu(sub_sol,its,nlocal)
+CLASS(oft_solver), POINTER, INTENT(out) :: sub_sol !< Sub-block solver object
+INTEGER(i4), INTENT(in) :: its !< GMRES iteration and restart count
+INTEGER(i4), INTENT(in) :: nlocal !< Local block count (-1 for field-split)
+CALL create_gmres_solver(sub_sol,nrits=its)
+sub_sol%its=its
+CALL create_bjacobi_pre(sub_sol%pre,nlocal)
+#ifdef HAVE_PETSC
+SELECT TYPE(bj=>sub_sol%pre)
+  CLASS IS(oft_petsc_asprecond)
+    bj%sub_factor%type='ilu'
+    bj%sub_factor%package='petsc'
+  CLASS DEFAULT
+    IF(ASSOCIATED(sub_sol%pre%pre))THEN
+      DEALLOCATE(sub_sol%pre%pre)
+      CALL create_ilu_pre(sub_sol%pre%pre)
+    END IF
+END SELECT
+#else
+IF(ASSOCIATED(sub_sol%pre%pre))THEN
+  DEALLOCATE(sub_sol%pre%pre)
+  CALL create_ilu_pre(sub_sol%pre%pre)
+END IF
+#endif
+END SUBROUTINE setup_default_bjacobi_ilu
+#ifdef HAVE_PETSC
+!------------------------------------------------------------------------------
+!> Report effective PETSc subdomain factor for a Block-Schur sub-block solver
+!------------------------------------------------------------------------------
+SUBROUTINE report_subblock_petsc_factor(label,sub_sol)
+CHARACTER(LEN=*), INTENT(in) :: label !< Block label ('B', 'V', or 'S')
+CLASS(oft_solver), POINTER, INTENT(in) :: sub_sol !< Sub-block solver object
+CLASS(oft_solver), POINTER :: bj_cand
+CHARACTER(LEN=16) :: ftype,fpack
+IF(.NOT.ASSOCIATED(sub_sol))RETURN
+bj_cand=>sub_sol
+SELECT TYPE(s=>sub_sol)
+  CLASS IS(oft_petsc_asprecond)
+    bj_cand=>sub_sol
+  CLASS DEFAULT
+    IF(.NOT.ASSOCIATED(sub_sol%pre))RETURN
+    bj_cand=>sub_sol%pre
+END SELECT
+SELECT TYPE(bj=>bj_cand)
+  CLASS IS(oft_petsc_asprecond)
+    ftype=TRIM(bj%sub_factor%type)
+    fpack=TRIM(bj%sub_factor%package)
+    IF(ASSOCIATED(bj%pre))THEN
+      SELECT TYPE(sub=>bj%pre)
+        CLASS IS(oft_petsc_direct_solver)
+          ftype=TRIM(sub%pre_factor%type)
+          fpack=TRIM(sub%pre_factor%package)
+        CLASS DEFAULT
+          ftype='custom'
+          fpack='petsc'
+      END SELECT
+    END IF
+    WRITE(*,'(4X,A,A,A,A,A,A)')'Block-Schur ',TRIM(label), &
+      ' PETSc subdomain factor: type=',TRIM(ftype),', package=',TRIM(fpack)
+END SELECT
+END SUBROUTINE report_subblock_petsc_factor
+#endif
+!------------------------------------------------------------------------------
+!> Construct a Block-Schur sub-block solver from XML (`b_pre`, `v_pre`, `s_pre`)
+!------------------------------------------------------------------------------
+SUBROUTINE setup_subblock_solver(sub_sol,group_node,mats_ml,levs,nlevs,ml_vs,block_name)
+CLASS(oft_solver), POINTER, INTENT(out) :: sub_sol !< Sub-block solver object
+TYPE(xml_node), INTENT(in) :: group_node !< Sub-block XML container node
+TYPE(oft_matrix_ptr), INTENT(in) :: mats_ml(:) !< Multilevel operator matrices
+INTEGER(i4), INTENT(in) :: levs(:),nlevs !< Level indices and count
+CLASS(oft_ml_fe_comp_vecspace), TARGET, INTENT(in) :: ml_vs !< Multilevel vector space
+CHARACTER(LEN=*), INTENT(in) :: block_name !< Sub-block XML element name (`b_pre`, `v_pre`, `s_pre`)
+TYPE(xml_node) :: child_node,inner_pre
+CLASS(oft_solver), POINTER :: mg_pre
+#ifdef HAVE_PETSC
+CLASS(oft_petsc_precond), POINTER :: petsc_pre
+#endif
 CHARACTER(LEN=:), ALLOCATABLE :: stype_str,pre_type_str
 INTEGER(i4) :: jerr
-LOGICAL :: is_mg,is_solver_mg,force_native
+LOGICAL :: is_mg,is_solver_mg,has_native,force_native
 is_mg=.FALSE.
 is_solver_mg=.FALSE.
 CALL xml_get_element(group_node,"pre",child_node,jerr)
@@ -6430,27 +6489,45 @@ IF(is_mg)THEN
 ELSE IF(is_solver_mg)THEN
   CALL xml_read_attribute(child_node,"type",stype_str,iostat=jerr)
   IF(jerr/=0)CALL oft_abort("Error reading solver type in block-Schur sub-block","xmhd_setup_schur_pre",__FILE__)
-  force_native=.FALSE.
-  IF(xml_hasAttribute(child_node,"native"))THEN
+  IF((TRIM(stype_str)/="gmres").AND.(TRIM(stype_str)/="cg"))THEN
+    CALL oft_abort("Nested <pre type=""mg""> in block-Schur requires gmres or cg outer solver", &
+      "xmhd_setup_schur_pre",__FILE__)
+  END IF
+  has_native=xml_hasAttribute(child_node,"native")
+  IF(has_native)THEN
     CALL xml_read_attribute(child_node,"native",force_native,iostat=jerr)
     IF(jerr/=0)CALL oft_abort("Error reading `native` attribute in block-Schur sub-block","xmhd_setup_schur_pre",__FILE__)
+  ELSE
+    force_native=.TRUE.
   END IF
+  NULLIFY(mg_pre)
+  CALL build_mg_or_fallback(mg_pre,inner_pre,mats_ml,levs,nlevs,ml_vs)
+#ifdef HAVE_PETSC
+  IF(use_petsc.AND.(.NOT.force_native))THEN
+    NULLIFY(petsc_pre)
+    IF(.NOT.petsc_precond_cast(petsc_pre,mg_pre))THEN
+      CALL oft_abort('PETSc Krylov wrapper (native="F") in "'//TRIM(block_name)// &
+        '" cannot wrap non-PETSc preconditioner from <pre type="mg">; omit `native` or set native="T"', &
+        "xmhd_setup_schur_pre",__FILE__)
+    END IF
+  END IF
+#endif
   SELECT CASE(TRIM(stype_str))
     CASE("gmres")
       CALL create_gmres_solver(sub_sol,force_native=force_native)
     CASE("cg")
       CALL create_cg_solver(sub_sol,force_native=force_native)
-    CASE DEFAULT
-      CALL oft_abort("Nested <pre type=""mg""> in block-Schur requires gmres or cg outer solver", &
-        "xmhd_setup_schur_pre",__FILE__)
   END SELECT
   DEALLOCATE(stype_str)
   CALL sub_sol%setup_from_xml(child_node)
-  CALL build_mg_or_fallback(sub_sol%pre,inner_pre,mats_ml,levs,nlevs,ml_vs)
+  sub_sol%pre=>mg_pre
 ELSE
   CALL create_solver_xml(sub_sol,child_node)
 END IF
 END SUBROUTINE setup_subblock_solver
+!------------------------------------------------------------------------------
+!> Build multilevel MG preconditioner or single-level smoother/coarse fallback
+!------------------------------------------------------------------------------
 SUBROUTINE build_mg_or_fallback(mg_sol,mg_node,mats_ml,levs,nlevs,ml_vs)
 CLASS(oft_solver), POINTER, INTENT(out) :: mg_sol
 TYPE(xml_node), INTENT(in) :: mg_node
@@ -6652,15 +6729,15 @@ CLASS(oft_xmhd_schur_pre), INTENT(inout) :: self !< Preconditioner object
 LOGICAL, OPTIONAL, INTENT(in) :: propogate !< Propagate delete to sub-solvers?
 DEBUG_STACK_PUSH
 IF(ASSOCIATED(self%B_solver))THEN
-  CALL self%B_solver%delete(propogate)
+  CALL self%B_solver%delete(.TRUE.)
   DEALLOCATE(self%B_solver)
 END IF
 IF(ASSOCIATED(self%V_solver))THEN
-  CALL self%V_solver%delete(propogate)
+  CALL self%V_solver%delete(.TRUE.)
   DEALLOCATE(self%V_solver)
 END IF
 IF(ASSOCIATED(self%S_solver))THEN
-  CALL self%S_solver%delete(propogate)
+  CALL self%S_solver%delete(.TRUE.)
   DEALLOCATE(self%S_solver)
 END IF
 IF(ASSOCIATED(self%w_full))THEN
@@ -6693,7 +6770,12 @@ END IF
 IF(ASSOCIATED(self%dz_S))THEN
   CALL self%dz_S%delete; DEALLOCATE(self%dz_S)
 END IF
+NULLIFY(self%A)
 self%initialized=.FALSE.
+CALL solver_delete(self,propogate)
+IF(oft_env%head_proc.AND.oft_debug_print(1))THEN
+  WRITE(*,'(2X,A)')'Block-Schur preconditioner destroyed'
+END IF
 DEBUG_STACK_POP
 END SUBROUTINE schur_pre_delete
 end module xmhd

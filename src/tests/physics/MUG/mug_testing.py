@@ -77,7 +77,7 @@ def validate_mug_output(steps_exp=11, linear=False, two_temp=False):
 SOUND_TEMPLATE = """
 &runtime_options
  ppn=1
- debug=0
+ debug={debug}
  test_run=T
  use_petsc={petsc}
 /
@@ -143,7 +143,7 @@ SOUND_TEMPLATE = """
 ALFVEN_TEMPLATE = """
 &runtime_options
  ppn=1
- debug=0
+ debug={debug}
  test_run=T
  use_petsc={petsc}
 /
@@ -235,7 +235,7 @@ def mug_command(exe, nlevels, order, minlev, petsc=False, xml=None):
 
 
 def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,two_temp=False,
-                periodic=True,xml=None,nparts=1):
+                periodic=True,xml=None,nparts=1,debug=0,return_stdout=False,expect_abort=None):
     '''Write the input for a traveling sound wave and run test_sound (`representation` 'hcurl') or test_sound_lag
     ('lagrange')
 
@@ -243,7 +243,8 @@ def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fal
     only) are finite-difference approximations, so the linear tolerance is relaxed. `periodic=False` replaces the
     triply periodic box by a box with walls (the wave is then no longer a solution, so errors are regression values
     only), `xml` replaces the XML file of native runs and `nparts` sets the number of local partitions per process
-    (`xmhd_nparts`).
+    (`xmhd_nparts`). `debug` sets the OFT runtime debug verbosity, `return_stdout` also returns standard output,
+    and `expect_abort` asserts an expected `oft_abort` message.
     '''
     exe, rep_options, timeout = {'hcurl': ('./test_sound', " bbc='bc'\n nu_visc=0.\n", 2000),
                                  'lagrange': ('./test_sound_lag', " bbc='bc'\n nu_visc=0.\n k_db=1.\n", 1000)}[representation]
@@ -265,8 +266,10 @@ def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fal
                                         linear=namelist_flag(linear), dt='1.e-6', nsteps='100', lin_tol=lin_tol,
                                         mfnk=namelist_flag(mfnk), petsc=namelist_flag(petsc),
                                         mesh_type=(2 if hex_mesh else 1), two_temp=namelist_flag(two_temp),
-                                        rep_options=rep_options, ref_per=('T,T,T' if periodic else 'F,F,F')))
-    return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), nprocs, timeout)
+                                        rep_options=rep_options, ref_per=('T,T,T' if periodic else 'F,F,F'),
+                                        debug=debug))
+    return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), nprocs, timeout,
+                   return_stdout=return_stdout, expect_abort=expect_abort)
 
 
 def validate_sound(nerr_exp,terr_exp,verr_exp,steps_exp=11,linear=False,two_temp=False):
@@ -280,7 +283,7 @@ def validate_sound(nerr_exp,terr_exp,verr_exp,steps_exp=11,linear=False,two_temp
 def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,
                  bdf2=True,vel_scale=None,temp_scale=None,lin_tol=None,nsteps=125,rst_ind=0,rst_freq=125,plot_t0='.9e-5',
                  escale=None,eta='1.e-3',nu_visc='1.E-3',nclean=5000,maxextrap=2,xml=None,nparts=1,eta_hyper=None,
-                 monitor_div=False,return_stdout=False):
+                 monitor_div=False,debug=0,return_stdout=False,expect_abort=None):
     '''Write the input for a traveling shear Alfven wave and run test_alfven (`representation` 'hcurl') or
     test_alfven_lag ('lagrange')
 
@@ -334,9 +337,10 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
                                          mfnk=namelist_flag(mfnk), petsc=namelist_flag(petsc),
                                          mesh_type=(2 if hex_mesh else 1), test_options=test_options,
                                          rep_options=rep_options,
-                                         plot_t0=plot_t0, rst_start=str(rst_ind), rst_end=str(rst_ind + nsteps)))
+                                         plot_t0=plot_t0, rst_start=str(rst_ind), rst_end=str(rst_ind + nsteps),
+                                         debug=debug))
     return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), nprocs, timeout,
-                   return_stdout=return_stdout)
+                   return_stdout=return_stdout, expect_abort=expect_abort)
 
 
 def validate_div_monitor(std_out, max_div=None, max_jump=None, exp_jump=None, rtol=0.05):
