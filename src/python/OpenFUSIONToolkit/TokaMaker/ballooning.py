@@ -86,7 +86,8 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
     @param bp_kmax Highest poloidal harmonic kept in \f$ dB/du \f$ (default: `ntheta//8`)
     @param grad_eval \f$ \nabla \psi \f$ interpolator from `equil.get_field_eval('dPSI')` (created if None)
     @param pp_scale Scale factor for \f$ p' \f$ at fixed surface geometry and \f$ dq/d\psi \f$ (\f$ F' \f$ is adjusted to hold
-    \f$ dq/d\psi \f$, as in Greene and Chance's local equilibrium variation), eg. to find the marginal pressure gradient
+    \f$ dq/d\psi \f$, as in Greene and Chance's local equilibrium variation). To try many values on one surface, use
+    @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_scale_pressure "ballooning_scale_pressure" instead
     @result Dictionary of coefficients over one turn, \f$ |q| \f$, \f$ d|q|/d\psi \f$ (unnormalized \f$ \psi \f$) and `psi_N`
     (raises ValueError if any coefficient is non-finite)
     '''
@@ -130,23 +131,25 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
     # Integrated local shear and field-line curvatures
     dLam_p = lu*mu0*F/(R**2*Bp**3)
     dLam_f = lu*B2/(R**2*Bp**3)
-    if pp_scale != 1.0:
-        Fp += (1.0-pp_scale)*Pp*numpy.mean(dLam_p)/numpy.mean(dLam_f)
-        Pp *= pp_scale
     dLam = lu*F/(R**3*Bp**2)*(2.0*kappa_s - 2.0*nR/R) + Pp*dLam_p + Fp*dLam_f
     Lam_s, Lam = _periodic_integral(dLam)
     Lam -= Lam[0] # Lambda = 0 on outboard midplane
+    # Change in Lambda per unit change in the p' scale, with F' adjusted to hold dq/dpsi (zero mean)
+    _, Lam_pp = _periodic_integral(Pp*(dLam_p - dLam_f*numpy.mean(dLam_p)/numpy.mean(dLam_f)))
+    Lam_pp -= Lam_pp[0]
     kappa_n = -(Bp**2*kappa_s + F**2*nR/R**3)/B2
     kappa_g = F/(R*B2)*_periodic_deriv(numpy.sqrt(B2), kmax=bp_kmax)/lu
     q = numpy.mean(lu*F/(R**2*Bp)) # Sign follows F
     coeffs = {
         'u': u, 'R': R, 'Z': Z,
-        'Lambda': Lam, 'Lambda_s': Lam_s,
+        'Lambda': Lam, 'Lambda_s': Lam_s, 'Lambda_pp': Lam_pp,
         'P0': 1.0/(R**2*Bp*lu), 'P2': R**2*Bp**3/(B2*lu),
         'M0': lu/(R**2*Bp**3), 'M2': lu*R**2*Bp/B2,
         'Q0': 2.0*mu0*Pp*lu*kappa_n/(R*Bp**2), 'Q1': -2.0*mu0*Pp*lu*R*kappa_g/numpy.sqrt(B2),
         'q': abs(q), 'dqdpsi': numpy.sign(q)*Lam_s,
     }
+    if pp_scale != 1.0:
+        coeffs = ballooning_scale_pressure(coeffs, pp_scale)
     # One bad sample (eg. a point off the mesh, where the interpolator returns NaN) spreads through the spectral operations
     bad = [key for key, val in coeffs.items() if not numpy.all(numpy.isfinite(val))]
     if bad:
@@ -155,6 +158,24 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None, p
             numpy.count_nonzero(~numpy.isfinite(grad_psi).all(axis=1)), numpy.nanmin(Bp)))
     coeffs['psi_N'] = psi_N
     return coeffs
+
+
+def ballooning_scale_pressure(coeffs, pp_scale):
+    r'''! Scale \f$ p' \f$ in existing ballooning coefficients at fixed surface geometry and \f$ dq/d\psi \f$
+
+    Equivalent to `pp_scale` in @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_surface "ballooning_surface", but
+    without tracing the surface again, eg. to find the marginal pressure gradient on a surface.
+
+    @param coeffs Surface coefficients from @ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_surface "ballooning_surface"
+    (not modified)
+    @param pp_scale Scale factor for \f$ p' \f$, relative to its value in `coeffs`
+    @result Dictionary of coefficients with \f$ p' \f$ scaled
+    '''
+    scaled = dict(coeffs)
+    scaled['Lambda'] = coeffs['Lambda'] + (pp_scale-1.0)*coeffs['Lambda_pp']
+    for key in ('Lambda_pp', 'Q0', 'Q1'): # Proportional to p'
+        scaled[key] = pp_scale*coeffs[key]
+    return scaled
 
 
 def _ballooning_matrix(coeffs, nturns, theta_k, mass=True):
@@ -263,7 +284,7 @@ def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=
                 stable[i] = vals[j] > 0.0
             else:
                 stable[i] = all(ballooning_stable(coeffs, nturns=nturns, theta_k=th) for th in theta_k)
-        except ValueError as err: # Keep results for the other surfaces
+        except (ValueError, numpy.linalg.LinAlgError) as err: # Keep results for the other surfaces
             errors.append('psi_N = {0}: {1}'.format(psi_N, err))
             continue
         q[i] = coeffs['q']
