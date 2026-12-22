@@ -8,6 +8,8 @@
 import os
 import sys
 import math
+import itertools
+import numpy
 import h5py
 test_dir = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(os.path.abspath(os.path.join(test_dir, '..', '..')))
@@ -420,3 +422,171 @@ def validate_alfven_auto_vel_scale(n0=1.e19, t0=None, mu_ion=2.0, rtol=1.e-6, rs
             print("  Actual =   {0}".format(actual_temp))
             return False
     return True
+
+
+# Input file template for the solid-region cases, filled in by `solid_case`
+solid_oft_in_template = """
+&runtime_options
+ ppn=1
+ debug=0
+ test_run=T
+ use_petsc={petsc}
+/
+
+&mesh_options
+ meshname='solid'
+ cad_type=0
+ nlevels={nlevels}
+ nbase=1
+ grid_order=1
+/
+
+&native_mesh_options
+ filename='solid_box.h5'
+/
+
+&test_solid_options
+ order=2
+ b0=0.1
+ n0=1.E19
+ t0=10.
+ v0=1.E2
+/
+
+&xmhd_options
+ xmhd_jcb=T
+ xmhd_advec=T
+ xmhd_adv_den=T
+ xmhd_adv_temp=T
+ xmhd_hall=F
+ xmhd_upwind=F
+ bbc='bc'
+ vbc='{vbc}'
+ nbc='{nbc}'
+ tbc='{tbc}'
+ dt=2.E-7
+ eta=1.E-2
+ nu_visc=1.E1
+ d_dens=1.E1
+ kappa_par=1.E1,1.E1
+ kappa_perp=1.E1,1.E1
+ nsteps=10
+ rst_freq=10
+ lin_tol={lin_tol}
+ nl_tol={nl_tol}
+ maxextrap=2
+ ittarget={ittarget}
+ xmhd_collapse_bc={collapse}
+/
+"""
+
+# Maximum velocity allowed at nodes in the solid region (relative to the perturbation amplitude)
+SOLID_VEL_TOL = 1.E-12
+
+SOLID_NCELLS = 4
+
+
+def write_solid_box_mesh(filename):
+    '''Write a tetrahedral mesh of the unit cube with region 2 for x > 1/2 (each hex split into 6 Kuhn tets)'''
+    def node_id(i, j, k):
+        return (i*(SOLID_NCELLS+1) + j)*(SOLID_NCELLS+1) + k
+    r = numpy.array([[i, j, k] for i in range(SOLID_NCELLS+1) for j in range(SOLID_NCELLS+1) for k in range(SOLID_NCELLS+1)],
+                    dtype=float)/SOLID_NCELLS
+    cells = []
+    for i, j, k in itertools.product(range(SOLID_NCELLS), repeat=3):
+        for perm in itertools.permutations(range(3)):
+            corner = [i, j, k]
+            tet = [node_id(*corner)]
+            for axis in perm:
+                corner[axis] += 1
+                tet.append(node_id(*corner))
+            cells.append(tet)
+    lc = numpy.array(cells)
+    edges = [r[lc[:, m]]-r[lc[:, 0]] for m in (1, 2, 3)]
+    vol = numpy.einsum('ij,ij->i', numpy.cross(edges[0], edges[1]), edges[2])
+    lc[vol < 0] = lc[vol < 0][:, [0, 1, 3, 2]]
+    reg = numpy.where(r[lc].mean(axis=1)[:, 0] > 0.5, 2, 1)
+    with h5py.File(filename, 'w') as h5_file:
+        h5_file.create_dataset('mesh/R', data=r, dtype='f8')
+        h5_file.create_dataset('mesh/LC', data=lc+1, dtype='i4')
+        h5_file.create_dataset('mesh/REG', data=reg, dtype='i4')
+
+
+def solid_case(exe, vbc, nbc, tbc, nlevels=1, nproc=1, nlocal=1, collapse=True, tight=False,
+               petsc=False):
+    '''Write the input and mesh for the solid-region case and run `exe` (test_MUG_solid or test_MUG_solid_lag)
+
+    Quadratic elements on the base mesh (`nlevels=1`), or on one refinement of it (`nlevels=2`, needed for MPI).
+    `nlocal` is the number of block-Jacobi blocks per process, `collapse` sets `xmhd_collapse_bc`, and
+    `tight` reduces the solver tolerances (to compare runs with different preconditioners).
+    `petsc` uses the PETSc linear algebra backend.
+    '''
+    os.chdir(test_dir)
+    write_solid_box_mesh('solid_box.h5')
+    # The time step is reduced above `ittarget` iterations, which must not happen in runs to be compared
+    with open('oft.in', 'w+') as fid:
+        fid.write(solid_oft_in_template.format(vbc=vbc, nbc=nbc, tbc=tbc, nlevels=nlevels,
+                                               collapse=namelist_flag(collapse), petsc=namelist_flag(petsc),
+                                               lin_tol='1.E-12' if tight else '1.E-9',
+                                               nl_tol='1.E-9' if tight else '1.E-6',
+                                               ittarget=200 if tight else 40))
+    with open('oft_in_xmhd_solid.xml', 'r') as fid:
+        xml = fid.read()
+    with open('oft_in_solid.xml', 'w+') as fid:
+        fid.write(xml.replace('<nlocal>1</nlocal>', '<nlocal>{0}</nlocal>'.format(nlocal)))
+    if os.path.exists('solid.results'):
+        os.remove('solid.results')
+    return run_OFT("./{0} oft.in oft_in_solid.xml".format(exe), nproc, 300)
+
+
+def validate_solid():
+    '''Check that the velocity is zero in the solid region and that the plasma flow is still present'''
+    with open('solid.results', 'r') as fid:
+        vmax_solid = float(fid.readline())
+        vrms = float(fid.readline())
+    print("max |V| (solid)/v0 = {0:.4E}, RMS V/v0 = {1:.4E}".format(vmax_solid, vrms))
+    retval = True
+    if not vmax_solid < SOLID_VEL_TOL:
+        print("FAILED: Velocity in solid region! ({0})".format(vmax_solid))
+        retval = False
+    if not (1.E-2 < vrms < 1.0):
+        print("FAILED: Unexpected plasma flow amplitude! ({0})".format(vrms))
+        retval = False
+    return retval
+
+
+def validate_solid_collapse(exe, vbc, nbc, tbc, rtol, max_extra_its=0, **kwargs):
+    '''Run a solid-region case with and without `xmhd_collapse_bc` and compare every field of the final states
+
+    Differences are relative to the maximum of each field, except for the velocity components, which use the maximum over
+    all of them. The number of linear iterations may increase by at most `max_extra_its` in any step.
+    '''
+    fields = []
+    times = []
+    its = []
+    for collapse in (True, False):
+        if not solid_case(exe, vbc, nbc, tbc, collapse=collapse, **kwargs):
+            return False
+        if not validate_solid():
+            return False
+        with h5py.File('xMHD_00010.rst', 'r') as fid:
+            times.append(fid['t'][0])
+            fields.append({key: numpy.array(fid[key]) for key in fid if key.startswith('U_')})
+        its.append(numpy.array(histfile('xmhd.hist')['lits']))
+    retval = True
+    if times[0] != times[1]:
+        print("FAILED: Runs ended at different times! ({0})".format(times))
+        retval = False
+    vmax = max(abs(val).max() for key, val in fields[1].items() if key.startswith('U_V'))
+    for key, full in fields[1].items():
+        scale = vmax if key.startswith('U_V') else abs(full).max()
+        err = abs(fields[0][key]-full).max()/scale
+        print("{0}: {1:.2E}".format(key, err))
+        if not err < rtol:
+            print("FAILED: {0} differs with collapsed rows! ({1})".format(key, err))
+            retval = False
+    print("Linear iterations: {0} (collapsed), {1} (full)".format(its[0], its[1]))
+    if (its[0] > its[1] + max_extra_its).any():
+        print("FAILED: More linear iterations with collapsed rows!")
+        retval = False
+    return retval

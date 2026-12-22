@@ -2227,7 +2227,7 @@ IF(.NOT.self%initialized)THEN
           graph%nnz=A_native%nnz
           graph%kr=>A_native%kr
           graph%lc=>A_native%lc
-          CALL partition_graph(graph,self%nlocal,part)
+          CALL partition_graph(graph,self%nlocal,part,symmetrize=A_native%pattern%collapsed)
         END IF
       ELSE
         !---Use slice partitioning
@@ -2270,7 +2270,7 @@ IF(.NOT.self%initialized)THEN
           graph%kr=>self%alocals(0)%kr
           graph%lc=>self%alocals(0)%lc
           ALLOCATE(part_tmp(graph%nr))
-          CALL partition_graph(graph,self%nlocal,part_tmp)
+          CALL partition_graph(graph,self%nlocal,part_tmp,symmetrize=A_native%pattern%collapsed)
           j=0
           DO i=1,self%A%ni
             DO k=1,self%A%i_map(i)%nslice

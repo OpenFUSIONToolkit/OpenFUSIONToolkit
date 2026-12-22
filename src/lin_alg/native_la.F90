@@ -3743,14 +3743,89 @@ CALL native_pattern_release(ext%pattern)
 DEALLOCATE(ext)
 END SUBROUTINE native_extraction_free
 !---------------------------------------------------------------------------------
-!> Perform graph partitioning (METIS)
+!> Build the symmetric closure of a square graph, with entry (j,i) for each entry (i,j)
 !---------------------------------------------------------------------------------
-subroutine partition_graph(graph,n,part)
+SUBROUTINE graph_symmetrize(graph_in,graph_out)
+TYPE(oft_graph), INTENT(in) :: graph_in !< Input graph
+TYPE(oft_graph), INTENT(inout) :: graph_out !< Symmetric graph (`kr` and `lc` are allocated)
+INTEGER(i4) :: i,j,k,n
+INTEGER(i4), ALLOCATABLE :: kr(:),lc(:),row(:)
+DEBUG_STACK_PUSH
+n=graph_in%nr
+!---Collect both directions of each entry (with duplicates)
+ALLOCATE(kr(n+1),lc(2*graph_in%nnz))
+kr=0
+DO i=1,n
+  DO k=graph_in%kr(i),graph_in%kr(i+1)-1
+    kr(i)=kr(i)+1
+    kr(graph_in%lc(k))=kr(graph_in%lc(k))+1
+  END DO
+END DO
+kr(n+1)=2*graph_in%nnz+1
+DO i=n,1,-1
+  kr(i)=kr(i+1)-kr(i)
+END DO
+ALLOCATE(row(n))
+row=kr(1:n)
+DO i=1,n
+  DO k=graph_in%kr(i),graph_in%kr(i+1)-1
+    j=graph_in%lc(k)
+    lc(row(i))=j
+    row(i)=row(i)+1
+    lc(row(j))=i
+    row(j)=row(j)+1
+  END DO
+END DO
+DEALLOCATE(row)
+!---Sort rows and remove duplicates
+graph_out%nr=n
+graph_out%nc=n
+graph_out%nrg=graph_in%nrg
+graph_out%ncg=graph_in%ncg
+ALLOCATE(graph_out%kr(n+1))
+graph_out%nnz=0
+DO i=1,n
+  graph_out%kr(i)=graph_out%nnz+1
+  j=kr(i+1)-kr(i)
+  IF(j==0)CYCLE
+  CALL sort_array(lc(kr(i):kr(i+1)-1),j)
+  DO k=kr(i),kr(i+1)-1
+    IF(k>kr(i))THEN
+      IF(lc(k)==lc(graph_out%nnz))CYCLE
+    END IF
+    graph_out%nnz=graph_out%nnz+1
+    lc(graph_out%nnz)=lc(k)
+  END DO
+END DO
+graph_out%kr(n+1)=graph_out%nnz+1
+ALLOCATE(graph_out%lc(graph_out%nnz))
+graph_out%lc=lc(1:graph_out%nnz)
+DEALLOCATE(kr,lc)
+DEBUG_STACK_POP
+END SUBROUTINE graph_symmetrize
+!---------------------------------------------------------------------------------
+!> Perform graph partitioning (METIS)
+!!
+!! METIS requires symmetric graphs, so `symmetrize` must be set for graphs with collapsed
+!! rows (see @ref oft_la_utils::graph_collapse "graph_collapse").
+!---------------------------------------------------------------------------------
+RECURSIVE subroutine partition_graph(graph,n,part,symmetrize)
 type(oft_graph), intent(inout) :: graph !< Graph to partition
 integer(i4), intent(in) :: n !< Desired number of partitions
 integer(i4), intent(inout) :: part(:) !< Array of partition ID for each element [graph%nr]
+logical, optional, intent(in) :: symmetrize !< Partition the symmetric closure of `graph`? (default: false)
 integer(i4) :: ptype,ierr
+type(oft_graph) :: graph_sym
 DEBUG_STACK_PUSH
+IF(PRESENT(symmetrize))THEN
+  IF(symmetrize)THEN
+    CALL graph_symmetrize(graph,graph_sym)
+    CALL partition_graph(graph_sym,n,part)
+    DEALLOCATE(graph_sym%kr,graph_sym%lc)
+    DEBUG_STACK_POP
+    RETURN
+  END IF
+END IF
 ptype=2 ! Use ML K-Way
 CALL oft_metis_partGraph(graph%nr,graph%nnz,graph%kr,graph%lc,n,part,ptype,ierr)
 IF(ierr<0)CALL oft_abort('Graph paritioning failed','partition_graph',__FILE__)
