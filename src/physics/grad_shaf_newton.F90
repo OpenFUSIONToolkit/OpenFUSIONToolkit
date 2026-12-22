@@ -27,7 +27,8 @@
 !! stored energy, axis pressure, diamagnetic flux) use their exact functional derivatives, including the bound
 !! terms and the motion of the cut-cell LCFS. Coil fits (isoflux, flux, saddle and Mirnov targets) keep the
 !! vacuum coil fluxes as test functions, as the Picard step does, so a converged equilibrium is a fixed point of
-!! the step; the derivative of the \f$ 1/|\nabla \psi| \f$ isoflux weights is neglected. With soft targets the
+!! the step. The \f$ 1/|\nabla \psi| \f$ isoflux weights (`isoflux_grad_wt_lim`) are evaluated at the
+!! linearization point as the Picard step evaluates them, and their derivatives are included. With soft targets the
 !! test functions of the scale factors (the frozen responses \f$ K^{-1} b_{F,P} \f$) depend on \f$ \psi \f$,
 !! and their derivative is neglected (Gauss-Newton), which is small where the fit residuals are.
 !!
@@ -132,6 +133,10 @@ TYPE :: newton_rows
   REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: g !< \f$ g \f$ [n,nrows]
   REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: ca !< \f$ c_i \f$ [nrows,nunk]
   REAL(r8), ALLOCATABLE, DIMENSION(:) :: c0 !< \f$ c_0 \f$ [nrows]
+  INTEGER(i4) :: iso0 = 0 !< Row index before the first isoflux row
+  INTEGER(i4) :: niso_wt = 0 !< Number of gradient-weighted isoflux rows (0 without gradient weighting)
+  !> Gradients of the logarithm of the isoflux weights \f$ \nabla_\psi \ln w_j \f$ [n,niso_wt]
+  REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: dlw
 END TYPE newton_rows
 !------------------------------------------------------------------------------
 !> Source quantities at the linearization point with the present inputs
@@ -386,7 +391,8 @@ CLASS(gs_equil), POINTER :: equil
 INTEGER(i4) :: i,j,k,nunk,neq
 
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: v0,db0,rhs,yv,psi_new,tf,tp
-REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: bvec,lin,gt,mat
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: bvec,lin,gt,mat,dlwb
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: dlw0
 ierr=0
 IF(.NOT.self%initialized)CALL oft_abort('Linearization not set up','gs_newton_step',__FILE__)
 IF(.NOT.ASSOCIATED(equil_in%device,self%device))CALL oft_abort('Equilibrium of a different device', &
@@ -462,6 +468,11 @@ ELSE
     gt(:,ia:ib)=0.d0
     neq=2
   END IF
+  IF(rows%niso_wt>0)THEN
+    ALLOCATE(dlwb(rows%niso_wt,nunk),dlw0(rows%niso_wt))
+    dlwb=MATMUL(TRANSPOSE(rows%dlw),bvec)
+    dlw0=MATMUL(db0,rows%dlw)
+  END IF
   !---Normal equations of the fit
   DO j=neq+1,nunk
     IF(self%unk_fixed(j))THEN
@@ -478,8 +489,17 @@ ELSE
       mat(j,:)=mat(j,:)+gt(i,j)*lin(i,1:nunk)
       rhs(j)=rhs(j)-gt(i,j)*lin(i,0)
     END DO
+    !---Gradient-weighted isoflux rows: the weight w_i scales both the test function and the residual of the
+    !---row, so the normal equations gain 2 sum_i d(ln w_i) gt_i r_i, with r_i the residual at the linearization
+    !---point and d(ln w_i) = dlw_i.(psi - psi0)
+    DO k=1,rows%niso_wt
+      i=rows%iso0+k
+      mat(j,:)=mat(j,:)+2.d0*gt(i,j)*rows%c0(i)*dlwb(k,:)
+      rhs(j)=rhs(j)-2.d0*gt(i,j)*rows%c0(i)*dlw0(k)
+    END DO
   END DO
   DEALLOCATE(gt)
+  IF(rows%niso_wt>0)DEALLOCATE(dlwb,dlw0)
 END IF
 CALL lapack_matinv(nunk,mat,ierr,pm=.FALSE.)
 IF(ierr/=0)THEN
@@ -635,6 +655,7 @@ CLASS(gs_newton), INTENT(inout) :: self !< Linearization object
 TYPE(newton_source), INTENT(inout) :: src !< Source quantities
 CLASS(oft_vector), POINTER :: rhs,b2,b3
 CLASS(gs_equil), POINTER :: equil
+REAL(r8) :: itor_tmp(5)
 equil=>self%equil
 CALL equil%psi%restore_local(self%psi0)
 equil%skip_targets=.FALSE.
@@ -647,7 +668,16 @@ CALL equil%psi%new(b2)
 CALL equil%psi%new(b3)
 CALL gs_source(equil,equil%psi,rhs,b2,b3,src%itor_ffp,src%itor_p,src%estore,src%dflux,src%dflux_d)
 src%alpha=equil%ffp_scale
-IF(ABS(equil%ffp_scale)>TINY(equil%ffp_scale)*1.d2)CALL b2%scale(1.d0/equil%ffp_scale)
+IF(ABS(equil%ffp_scale)>=1.d-8)THEN
+  CALL b2%scale(1.d0/equil%ffp_scale)
+ELSE
+  !---The FF' load is assembled times ffp_scale, so at (near) zero scale it cannot be recovered by division:
+  !---assemble the unit load at ffp_scale = 1 instead. The plasma integrals other than the diamagnetic flux do
+  !---not depend on the scale (mode 1), and the diamagnetic flux and its derivative are kept at the actual scale
+  equil%ffp_scale=1.d0
+  CALL gs_source(equil,equil%psi,rhs,b2,b3,itor_tmp(1),itor_tmp(2),itor_tmp(3),itor_tmp(4),itor_tmp(5))
+  equil%ffp_scale=src%alpha
+END IF
 CALL equil%device%zerob_bc%apply(b2)
 CALL equil%device%zerob_bc%apply(b3)
 ALLOCATE(src%bf(self%n),src%bp(self%n))
@@ -672,9 +702,10 @@ TYPE(newton_source), INTENT(in) :: src !< Source quantities
 TYPE(newton_rows), INTENT(inout) :: rows !< Rows
 CLASS(gs_equil), POINTER :: equil
 TYPE(gs_factory), POINTER :: device
-INTEGER(i4) :: i,j,r,nunk,nfit,cell,nsad
+INTEGER(i4) :: i,j,r,nunk,nfit,cell,nsad,jmax
 REAL(r8) :: pt(2),wt,wt_max,wt_min,gpsi(2),w(2)
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: wt_tmp,gsum
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: dgv
 LOGICAL :: soft_sad
 equil=>self%equil
 device=>equil%device
@@ -800,19 +831,39 @@ END IF
 r=rows%nglob
 ALLOCATE(wt_tmp(equil%isoflux_ntargets))
 wt_tmp=1.d0
+rows%iso0=r
 IF(device%isoflux_grad_wt_lim>0.d0)THEN
+  !---Weights w_j = t_j M/max(lim M, g_j), with g_j = |grad(psi)| at the target and M = max_j g_j. Also store
+  !---the gradients of ln(w_j) with respect to psi: zero where the weight is clamped, otherwise
+  !---grad(M)/M - grad(g_j)/g_j, with grad(g_j) = (psi_R grad(psi_R) + psi_Z grad(psi_Z))/g_j at the target
+  rows%niso_wt=equil%isoflux_ntargets
+  ALLOCATE(rows%dlw(self%n,rows%niso_wt),dgv(self%n,rows%niso_wt))
   DO j=1,equil%isoflux_ntargets
     gsum=0.d0
     CALL add_point_grad(gsum,equil%isoflux_targets(1:2,j),[1.d0,0.d0])
     gpsi(1)=DOT_PRODUCT(gsum,self%psi0)
+    dgv(:,j)=gpsi(1)*gsum
     gsum=0.d0
     CALL add_point_grad(gsum,equil%isoflux_targets(1:2,j),[0.d0,1.d0])
     gpsi(2)=DOT_PRODUCT(gsum,self%psi0)
+    dgv(:,j)=dgv(:,j)+gpsi(2)*gsum
     wt_tmp(j)=SQRT(SUM(gpsi**2))
+    IF(wt_tmp(j)>0.d0)dgv(:,j)=dgv(:,j)/wt_tmp(j)
   END DO
 END IF
 wt_max=MAXVAL(wt_tmp)
 wt_min=device%isoflux_grad_wt_lim*wt_max
+IF(rows%niso_wt>0)THEN
+  jmax=MAXLOC(wt_tmp,DIM=1)
+  DO j=1,equil%isoflux_ntargets
+    IF(wt_tmp(j)>wt_min)THEN
+      rows%dlw(:,j)=dgv(:,jmax)/wt_max-dgv(:,j)/wt_tmp(j)
+    ELSE
+      rows%dlw(:,j)=0.d0 ! Clamped weight (constant)
+    END IF
+  END DO
+  DEALLOCATE(dgv)
+END IF
 DO j=1,equil%isoflux_ntargets
   r=r+1
   wt=equil%isoflux_targets(3,j)*wt_max/MAX(wt_min,wt_tmp(j))
@@ -937,6 +988,8 @@ END SUBROUTINE build_rows
 SUBROUTINE rows_delete(rows)
 TYPE(newton_rows), INTENT(inout) :: rows !< Rows
 IF(ALLOCATED(rows%rtype))DEALLOCATE(rows%rtype,rows%g,rows%ca,rows%c0)
+IF(ALLOCATED(rows%dlw))DEALLOCATE(rows%dlw)
+rows%niso_wt=0
 rows%nrows=0
 rows%nglob=0
 END SUBROUTINE rows_delete

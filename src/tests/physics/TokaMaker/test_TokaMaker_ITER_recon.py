@@ -8,7 +8,7 @@ import json
 import random
 import pytest
 import numpy as np
-from tokamaker_testing import mp_run, validate_dict, ITER_eq_dict, solve_ITER_reference
+from tokamaker_testing import mp_run, validate_dict, ITER_eq_dict, solve_ITER_reference, ITER_isoflux_pts, ITER_x_point
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.util import mu0
 
@@ -225,13 +225,14 @@ def test_ITER_lin_solve():
     assert abs(dpnorm) < 1.E-7
 
 
-def _newton_columns(mygs,perturbations,h=1.E-4,bounded=()):
+def _newton_columns(mygs,perturbations,h=1.E-4,bounded=(),center_hook=None):
     '''Errors of Newton and frozen-source Jacobian columns against symmetric finite differences of full solves
 
-    For each `(setter, value)` input perturbation, the relative errors of the Newton and frozen-source flux columns
+    For each `(setter, value)` input perturbation (or `(setter, value, step)` with an absolute step, otherwise
+    relative step `h`), the relative errors of the Newton and frozen-source flux columns
     and of the Newton coil-current column (zero if the currents do not change). Also returns the relative change of
     a Newton step with unchanged inputs (the fixed point) and whether the coils in `bounded` stayed at their
-    starting currents (bounds) in every step.'''
+    starting currents (bounds) in every step. `center_hook`, if given, is called after the center solve.'''
     coil_names = sorted(mygs.get_coil_currents()[0])
     bound_ids = [coil_names.index(name) for name in bounded]
 
@@ -239,6 +240,8 @@ def _newton_columns(mygs,perturbations,h=1.E-4,bounded=()):
         currents, _ = mygs.get_coil_currents()
         return mygs.get_psi(normalized=False), np.array([currents[name] for name in coil_names])
     mygs.solve()
+    if center_hook is not None:
+        center_hook()
     center = mygs.copy_eq()
     psi0, coils0 = state()
     mygs.newton_setup()
@@ -246,8 +249,9 @@ def _newton_columns(mygs,perturbations,h=1.E-4,bounded=()):
     fixed_point = np.linalg.norm(state()[0]-psi0)/np.linalg.norm(psi0)
     active_kept = True
     errs = []
-    for setter, v0 in perturbations:
-        dv = h*abs(v0)
+    for perturbation in perturbations:
+        setter, v0 = perturbation[:2]
+        dv = perturbation[2] if len(perturbation) > 2 else h*abs(v0)
         cols = []
         # The full-solve reference is centered (second-order accurate), linearized steps are linear in the input
         for step, symmetric in ((mygs.solve, True), (mygs.newton_step, False), (mygs.lin_solve, False)):
@@ -293,6 +297,7 @@ def run_ITER_newton_jacobian(cases,mp_q):
     results = {}
     for case in cases:
         bounded = ()
+        center_hook = None
         if case == 'isoflux':
             # Isoflux and X-point targets with hard Ip and P_ax targets (coil currents fit)
             mygs.set_targets(Ip=Ip0,pax=pax0)
@@ -304,6 +309,23 @@ def run_ITER_newton_jacobian(cases,mp_q):
             D0 = mygs.get_globals()[4]
             mygs.set_targets(Ip=Ip0,Dflux=D0)
             perturbations = [(lambda v: mygs.set_targets(Ip=Ip0,Dflux=v), D0), (set_pp, pp0)]
+        elif case == 'gradwt':
+            # Isoflux targets with gradient weighting (limit above one, all relative to the first point, which lies in
+            # other cells and so at other local coordinates), with the coil regularization of the reference
+            mygs.set_targets(Ip=Ip0,pax=pax0)
+            mygs.set_isoflux(np.vstack((ITER_isoflux_pts,ITER_x_point)),grad_wt_lim=10.0)
+            perturbations = [(lambda v: mygs.set_targets(Ip=v,pax=pax0), Ip0), (set_pp, pp0)]
+        elif case == 'zero_ffp':
+            # Pressure-driven equilibrium with a nonzero F*F' profile at zero F*F' scale, held there by a zero
+            # diamagnetic flux target (F0 nonzero): perturbing that target gives a nonzero scale, whose F*F' load
+            # must enter the step even though it vanishes at the center
+            Ip_p = 0.4*Ip0
+            mygs.set_targets(Ip=Ip_p,Dflux=0.0)
+            mygs.solve()
+            assert abs(mygs.ffp_scale) < 1.E-8, mygs.ffp_scale
+            # The solve leaves a tiny nonzero scale; linearize at exactly zero, where the FF' load vanishes
+            center_hook = lambda: setattr(mygs, 'ffp_scale', 0.0)
+            perturbations = [(lambda v: mygs.set_targets(Ip=Ip_p,Dflux=v), 0.0, 1.E-4), (set_pp, pp0)]
         elif case == 'bounded':
             # Two PF coils bounded 5% inside their free currents, so the fit holds them at their bounds
             mygs.set_targets(Ip=Ip0,pax=pax0)
@@ -355,27 +377,32 @@ def run_ITER_newton_jacobian(cases,mp_q):
                 currents[name] = val
                 mygs.set_coil_currents(currents)
             perturbations = [(set_coil, coils[name]), (lambda v, Z0=Z0: mygs.set_targets(Ip=Ip0,estore=v,Z0=Z0), W0)]
-        results[case] = _newton_columns(mygs,perturbations,bounded=bounded)
+        results[case] = _newton_columns(mygs,perturbations,bounded=bounded,center_hook=center_hook)
         if bounded:
             mygs.set_coil_bounds(None)
+        if case == 'gradwt':
+            mygs.set_isoflux(np.vstack((ITER_isoflux_pts,ITER_x_point)))
     mp_q.put(results)
     oftpy_dump_cov()
 
 
 # Newton tolerances on the flux and coil-current columns (hard targets are exact to first order, soft targets
 # neglect the derivative of their test functions)
-NEWTON_TOL = {'isoflux': 1.E-4, 'dflux': 1.E-4, 'bounded': 1.E-4, 'soft': 1.E-3, 'fixed': 1.E-3, 'R0': 4.E-3,
+NEWTON_TOL = {'isoflux': 1.E-4, 'gradwt': 1.E-4, 'zero_ffp': 1.E-4, 'dflux': 1.E-4, 'bounded': 1.E-4, 'soft': 1.E-3, 'fixed': 1.E-3, 'R0': 4.E-3,
               'R0Z0': 2.E-3}
 
 
 @pytest.mark.coverage
-@pytest.mark.parametrize("cases", (('isoflux','dflux','fixed'), ('bounded','soft'), ('R0','R0Z0')))
+@pytest.mark.parametrize("cases", (('isoflux','dflux','fixed'), ('bounded','soft'), ('R0','R0Z0'),
+                                   ('gradwt','zero_ffp')))
 def test_ITER_newton_jacobian(cases):
     '''Newton linearization (`TokaMaker.newton_setup` and `TokaMaker.newton_step`) of the ITER reference
     equilibrium: a step with unchanged inputs returns the equilibrium, and Jacobian columns (changes of a step
     under perturbed targets, profiles and coil currents) of the flux and the fit coil currents agree with symmetric
     finite differences of full solves, where frozen-source steps are tens of percent off. Covers isoflux coil fits
-    with hard Ip with P_ax or diamagnetic flux targets, with coils held at active bounds (which must stay there),
+    with hard Ip with P_ax or diamagnetic flux targets, with gradient-weighted isoflux targets, with zero F*F'
+    scale (held by a zero diamagnetic flux target) and a nonzero F*F' profile, with coils held at active bounds
+    (which must stay there),
     with soft Ip and Ip ratio targets, with hard R0 (and Z0) targets and saddle-only coil fits, and fixed coil
     currents with stored energy and Z0 targets.'''
     results = mp_run(run_ITER_newton_jacobian,(cases,),timeout=300)
