@@ -309,8 +309,9 @@ aborts during XML setup. If a sub-block element is omitted, default solvers are 
 - `v_pre`: multigrid (`create_mlpre`, GMRES smoother) when `nlevels > 1`, or GMRES(4) + block-Jacobi ILU when `nlevels == 1`
 
 For high Alfven CFL numbers (\f$ \mathrm{CFL}_A \gg 10 \f$), `<pre type="block_schur">` can be paired
-with the opt-in semi-implicit velocity stabilization namelist options (`xmhd_si`, `xmhd_si_sound`,
-`xmhd_si_full` in `xmhd_options`, see \ref doc_mug_xmhd_eqns_time).
+with the opt-in semi-implicit velocity inertia options (`xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`
+in `xmhd_options`), trading temporal accuracy and wave phase speed for improved iterative
+conditioning (see \ref doc_mug_xmhd_eqns_time for accuracy and resolution guidance).
 
 Example configuration with \f$ h+p \f$-multigrid on \f$ S_V \f$:
 ```xml

@@ -465,6 +465,39 @@ def check_max_lits(max_allowed, hist_file='xmhd.hist'):
     return True
 
 
+def validate_high_cfl_run(dt_expected, nsteps, rst_file=None, hist_file='xmhd.hist',
+                          results_file='alfven.results'):
+    '''Check finite fields, exact step count, final time, and zero hidden dt cuts; return mean lits.'''
+    if rst_file is None:
+        rst_file = 'xMHD_{0:05d}.rst'.format(nsteps)
+    if results_file is not None:
+        vals = read_results(results_file)
+        assert vals and all(math.isfinite(val) for val in vals), (
+            "Non-finite wave errors in {0}".format(results_file))
+    hist = histfile(hist_file)
+    lits = hist['lits']
+    times = hist['time']
+    assert len(lits) == nsteps, "Expected {0} accepted steps, got {1}".format(nsteps, len(lits))
+    assert all(l > 0 for l in lits), "Non-converged linear solve recorded in history: {0}".format(lits)
+    for key in ('men', 'ven', 'tflux', 'tcurr'):
+        assert all(math.isfinite(float(val)) for val in hist[key]), "Non-finite {0} in history".format(key)
+    for step_idx, t_val in enumerate(times):
+        t_exp = step_idx * dt_expected
+        assert abs(float(t_val) - t_exp) <= 1.0e-5 * dt_expected + 1.0e-15, (
+            "Hidden dt change detected at step {0}: t={1:.6e} vs expected {2:.6e}".format(
+                step_idx, float(t_val), t_exp))
+    with h5py.File(rst_file, 'r') as h5f:
+        t_final = float(h5f['t'][()].item())
+        dt_final = float(h5f['dt'][()].item())
+    t_final_exp = nsteps * dt_expected
+    assert math.isfinite(t_final) and abs(t_final - t_final_exp) <= 1.0e-6 * t_final_exp, (
+        "Final time mismatch: {0:.8e} vs expected {1:.8e}".format(t_final, t_final_exp))
+    assert math.isfinite(dt_final) and abs(dt_final - dt_expected) <= 1.0e-6 * dt_expected, (
+        "Final dt mismatch (hidden timestep reduction): {0:.8e} vs expected {1:.8e}".format(
+            dt_final, dt_expected))
+    return float(sum(lits)) / float(len(lits))
+
+
 def write_schur_xml(body, extra_xmhd='', filename=SCHUR_XML_FILE):
     '''Write a <pre type="block_schur"> XML file in the MUG test directory.'''
     os.chdir(test_dir)

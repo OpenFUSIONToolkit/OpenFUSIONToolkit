@@ -30,6 +30,7 @@ MODULE xmhd
 #if !defined(XMHD_RST_LEN)
 #define XMHD_RST_LEN 5
 #endif
+USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 USE oft_base
 USE oft_io, ONLY: hdf5_read, hdf5_write, oft_file_exist, &
   hdf5_field_exist, oft_bin_file, xdmf_plot_file, hdf5_file, hdf5_open_file, hdf5_close_file
@@ -308,6 +309,8 @@ REAL(r8) :: xmhd_si = 0.d0 !< Semi-implicit scale factor for the magnetic (Alfve
 REAL(r8) :: xmhd_si_sound = 0.d0 !< Semi-implicit scale factor for the pressure (sound) velocity increment term
 LOGICAL :: xmhd_si_full = .FALSE. !< Include sign-indefinite J0 and grad(p0) terms in the semi-implicit operator
 CLASS(oft_vector), POINTER :: xmhd_si_ref => NULL() !< Start-of-step reference state for the semi-implicit operator
+REAL(r8), ALLOCATABLE, TARGET :: xmhd_si_b_vlag(:,:) !< Cached L2-projected reference B on fine vector Lagrange [ne, 3]
+CLASS(oft_vector), POINTER :: xmhd_si_b_src => NULL() !< Source vector associated with cached xmhd_si_b_vlag
 LOGICAL :: xmhd_skip_update = .FALSE. !< Internal flag for skipping Jac update
 INTEGER(i4) :: te_ind = -1 !< Index of electron temperature field
 INTEGER(i4) :: n2_ind = -1 !< Index of hyper-diff aux field
@@ -439,7 +442,7 @@ CLASS(oft_h1_fem), POINTER :: oft_hgrad => NULL()
 PUBLIC xmhd_run, oft_xmhd_push, oft_xmhd_pop, xmhd_driver_apply, xmhd_minlev
 PUBLIC xmhd_taxis, xmhd_plot, xmhd_probe_apply, xmhd_lin_run, xmhd_bnorm_force
 PUBLIC oft_xmhd_create, oft_xmhd_ops, xmhd_set_ops, jac_dt, xmhd_linear
-PUBLIC xmhd_si, xmhd_si_sound, xmhd_si_full, xmhd_si_ref, ML_xmhd_rep
+PUBLIC xmhd_si, xmhd_si_sound, xmhd_si_full, xmhd_si_ref, xmhd_update_si_b_vlag, ML_xmhd_rep
 CONTAINS
 !------------------------------------------------------------------------------
 !> Read settings for extended MHD model from input files
@@ -465,9 +468,9 @@ CONTAINS
 !! | `xmhd_diss_centered=F` | Use time-centered dissipation terms for (V, Ti, Te) | bool |
 !! | `xmhd_lin_bdf2=T` | Linear runs only: use second-order BDF2 time integration (otherwise first-order backward Euler) | bool |
 !! | `xmhd_lin_euler_start=F` | Linear runs only: take one backward Euler step before BDF2, instead of using the initial condition for both BDF2 history levels (costs one extra preconditioner update) | bool |
-!! | `xmhd_si=0`        | Semi-implicit scale factor \f$ s_A \f$ for the magnetic velocity stabilization term (0 to disable): adds \f$ K(V^{n+1}-V^n) \f$ in CN (\f$ \theta=1/2 \f$) and linear backward Euler (\f$ \theta=1 \f$), and \f$ K(V^{n+1}-(4V^n-V^{n-1})/3) \f$ in linear BDF2 (\f$ \theta=2/3 \f$), with \f$ K = (\theta\Delta t)^2 W_{\text{ref}} \f$ (see \ref doc_mug_xmhd_eqns_time) | real |
-!! | `xmhd_si_sound=0`  | Semi-implicit scale factor \f$ s_s \f$ for the pressure (sound) part of the velocity stabilization term (requires `xmhd_adv_den` or `xmhd_adv_temp`; 0 to disable) | real |
-!! | `xmhd_si_full=F`   | Include sign-indefinite \f$ J_0 \times \f$ and \f$ \nabla p_0 \f$ terms in the semi-implicit operator (with `xmhd_si_full=F` and non-negative effective coefficients, the added weak form \f$ W \f$ is symmetric positive semidefinite) | bool |
+!! | `xmhd_si=0`        | Semi-implicit scale factor \f$ s_A \f$ for the magnetic velocity stabilization term (requires `xmhd_jcb` and `xmhd_adv_b`; inactive in solid regions; 0 to disable): adds \f$ K(V^{n+1}-V^n) \f$ in CN (\f$ \theta=1/2 \f$) and linear backward Euler (\f$ \theta=1 \f$), and \f$ K(V^{n+1}-(4V^n-V^{n-1})/3) \f$ in linear BDF2 (\f$ \theta=2/3 \f$), with \f$ K = (\theta\Delta t)^2 W_{\text{ref}} \f$ (see \ref doc_mug_xmhd_eqns_time) | real |
+!! | `xmhd_si_sound=0`  | Semi-implicit scale factor \f$ s_s \f$ for the pressure (sound) part of the velocity stabilization term (requires `xmhd_adv_den` or `xmhd_adv_temp`; inactive in solid regions; 0 to disable) | real |
+!! | `xmhd_si_full=F`   | Include equilibrium \f$ J_0 \times \f$ and \f$ \nabla p_0 \f$ terms in the semi-implicit operator (see @ref xmhd_si_ops::xmhd_si_local "xmhd_si_local"; with `xmhd_si_full=F` and non-negative effective coefficients, the added weak form \f$ W \f$ is symmetric positive semidefinite) | bool |
 !! | `bbc="bc"`         | Magnetic field boundary condition ("bc", "ic") | str(2) |
 !! | `vbc="all"`        | Velocity boundary condition ("all", "norm", "tang", "xml": per surface from `<vel_bc>`; velocity is always fixed in solid regions) | str(4) |
 !! | `nbc="d"`          | Density boundary condition ("d", "n", "x": per surface from `<den_bc>`) | str(1) |
@@ -580,10 +583,10 @@ IF(vel_scale==0.d0)CALL oft_abort('Velocity scale "vel_scale" must be non-zero (
   'xmhd_read_settings',__FILE__)
 IF(temp_scale==0.d0)CALL oft_abort('Temperature scale "temp_scale" must be non-zero (<0 for automatic)', &
   'xmhd_read_settings',__FILE__)
-IF(xmhd_si<0.d0)CALL oft_abort('"xmhd_si" must be non-negative', &
-  'xmhd_read_settings',__FILE__)
-IF(xmhd_si_sound<0.d0)CALL oft_abort('"xmhd_si_sound" must be non-negative', &
-  'xmhd_read_settings',__FILE__)
+IF((.NOT.IEEE_IS_FINITE(xmhd_si)).OR.(xmhd_si<0.d0))CALL oft_abort( &
+  '"xmhd_si" must be finite and non-negative','xmhd_read_settings',__FILE__)
+IF((.NOT.IEEE_IS_FINITE(xmhd_si_sound)).OR.(xmhd_si_sound<0.d0))CALL oft_abort( &
+  '"xmhd_si_sound" must be finite and non-negative','xmhd_read_settings',__FILE__)
 !---Check viscosity type
 SELECT CASE(visc_type)
   CASE('kin')
@@ -818,7 +821,8 @@ END IF
 ALLOCATE(neg_flag(3,mesh%nc),neg_source(3,mesh%nc))
 neg_flag=0.d0
 neg_source=0.d0
-NULLIFY(xmhd_si_ref)
+NULLIFY(xmhd_si_ref,xmhd_si_b_src)
+IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
 call xmhd_set_ops(u)
 !------------------------------------------------------------------------------
 ! Compute energies
@@ -1037,7 +1041,10 @@ DO i=1,nsteps
 !------------------------------------------------------------------------------
     !---Save start-of-step state before operator updates and retry loop
     CALL up%add(0.d0,1.d0,u)
-    IF((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0))xmhd_si_ref=>up
+    IF((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0))THEN
+      xmhd_si_ref=>up
+      CALL xmhd_update_si_b_vlag(up)
+    END IF
     IF(i==2)xmhd_opcount=0
     IF(MOD(xmhd_opcount,xmhd_prefreq)==0.OR.ABS(xmhd_opdt-dt)/dt>.15d0)xmhd_opcount=0
     !---Update preconditioning matrices if necessary
@@ -1195,7 +1202,8 @@ NULLIFY(xmhd_pre)
 CALL solver%delete(.TRUE.)
 CALL divout%delete
 !--- solver fields
-NULLIFY(xmhd_si_ref)
+NULLIFY(xmhd_si_ref,xmhd_si_b_src)
+IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
 CALL u%delete
 CALL up%delete
 CALL v%delete
@@ -1454,7 +1462,9 @@ IF(mesh%periodic%revolved)THEN
   DEALLOCATE(vals)
 ENDIF
 !---Optionally start BDF2 with a backward Euler step (operators switched to BDF2 at step 2)
-NULLIFY(xmhd_si_ref)
+NULLIFY(xmhd_si_ref,xmhd_si_b_src)
+IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
+IF((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0))CALL xmhd_update_si_b_vlag(u0)
 IF(use_bdf2.AND.(.NOT.xmhd_lin_euler_start))THEN
   jac_dt=dt*2.d0/3.d0
 ELSE
@@ -1727,7 +1737,8 @@ NULLIFY(xmhd_pre)
 CALL solver%delete(.TRUE.)
 CALL divout%delete
 !--- solver fields
-NULLIFY(xmhd_si_ref)
+NULLIFY(xmhd_si_ref,xmhd_si_b_src)
+IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
 CALL du%delete
 CALL u0%delete
 CALL v%delete
@@ -1812,7 +1823,8 @@ integer(KIND=omp_lock_kind), allocatable, dimension(:) :: tlocks,tlocks_b,tlocks
 real(r8) :: f,diff,chi_temp(4),bmag,det,uvec(3),umat(3,3),nu_tmp(2),ten1(3,3)
 real(r8) :: c_sv,c_cs,gp0_sv,dp0_sv(3),dB0_sv(3,3)
 real(r8) :: si_ca,si_cs,si_gp0,si_dp0(3),dB0_si(3,3),fulltmp_ref(40)
-real(r8), allocatable :: b0_lag_loc(:,:)
+real(r8), allocatable, target :: b0_lag_loc(:,:),bref_lag_loc(:,:)
+real(r8), pointer :: bref_lag_ptr(:,:) => NULL()
 real(r8), allocatable, target :: lag_rop(:),lag_gop(:,:),hgrad_rop(:,:)
 real(r8), allocatable, target :: hcurl_rop(:,:),hcurl_cop(:,:)
 real(r8), allocatable :: lag_gopt(:,:),hgrad_ropt(:,:)
@@ -1873,9 +1885,26 @@ IF(xmhd_use_schur)THEN
     END DO
   END IF
 END IF
-IF(xmhd_use_schur.AND.xmhd_jcb.AND.xmhd_adv_b)THEN
+IF((xmhd_use_schur.OR.(build_si.AND.(xmhd_si>0.d0).AND.(.NOT.si_ref))).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
   ALLOCATE(b0_lag_loc(oft_lagrange%ne,3))
-  CALL xmhd_project_b_vlag(fullin,oft_lagrange,ML_schur_V%current_level,b0_lag_loc)
+  CALL xmhd_project_b_vlag(fullin,oft_lagrange,xmhd_ML_vlagrange%current_level,b0_lag_loc)
+END IF
+NULLIFY(bref_lag_ptr)
+IF(build_si.AND.(xmhd_si>0.d0).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
+  IF(si_ref)THEN
+    IF((xmhd_level==xmhd_nlevels).AND.ASSOCIATED(xmhd_si_ref))THEN
+      IF((.NOT.ALLOCATED(xmhd_si_b_vlag)).OR.(.NOT.ASSOCIATED(xmhd_si_b_src,xmhd_si_ref)))THEN
+        CALL xmhd_update_si_b_vlag(xmhd_si_ref)
+      END IF
+      bref_lag_ptr=>xmhd_si_b_vlag
+    ELSE
+      ALLOCATE(bref_lag_loc(oft_lagrange%ne,3))
+      CALL xmhd_project_b_vlag(refin,oft_lagrange,xmhd_ML_vlagrange%current_level,bref_lag_loc)
+      bref_lag_ptr=>bref_lag_loc
+    END IF
+  ELSE
+    bref_lag_ptr=>b0_lag_loc
+  END IF
 END IF
 !------------------------------------------------------------------------------
 ! Construct matrix
@@ -2734,7 +2763,13 @@ do ii=1,mesh%tloc_c(ip)%n
       CALL xmhd_si_coeffs(uref%N,uref%Ti,uref%Te,uref%dN,uref%dTi,uref%dTe,xmhd_jcb,xmhd_adv_b, &
         xmhd_adv_den,xmhd_adv_temp,m_ion,temp_gamma,k_boltz,jac_dt,det, &
         xmhd_si,xmhd_si_sound,si_ca,si_cs,si_gp0,si_dp0)
-      dB0_si=0.d0
+      IF(si_ca>0.d0)THEN
+        DO vj=1,3
+          dB0_si(:,vj)=MATMUL(lag_gop,bref_lag_ptr(j_lag,vj))
+        END DO
+      ELSE
+        dB0_si=0.d0
+      END IF
       CALL xmhd_si_local(oft_lagrange%nce,lag_rop,lag_gop,lag_gopt, &
         uref%B,dB0_si,uref%J,si_ca,si_cs,si_gp0,si_dp0,xmhd_si_full,mtmp,row_offset=2,col_offset=2)
     END IF
@@ -2856,6 +2891,8 @@ IF(xmhd_use_schur)THEN
 END IF
 !$omp end parallel
 IF(ALLOCATED(b0_lag_loc))DEALLOCATE(b0_lag_loc)
+IF(ALLOCATED(bref_lag_loc))DEALLOCATE(bref_lag_loc)
+NULLIFY(bref_lag_ptr)
 !--Destroy thread locks
 DO i=1,xmhd_rep%nfields
   CALL omp_destroy_lock(tlocks(i))
@@ -3548,6 +3585,8 @@ real(r8) :: mloc(3,3),goptmp(3,4),vol,eta_curr,neg_vols(3),divv,diff_tmp
 real(r8) :: bhat(3),jp0q(3),np0q,vad(3),vad_mag,he,c1,cgop(3,6),nu_tmp(3),ten1(3,3)
 real(r8) :: diag_vals(7),pt(3),pt_r,floor_tmp(3),fulltmp(40),u,uvec(3),umat(3,3),ten2(3,3),ten3(3,3)
 real(r8) :: si_ca,si_cs,si_gp0,si_dp0(3),dB0_si(3,3),si_fvec(3),si_fmat(3,3),fulltmp_ref(40)
+real(r8), allocatable, target :: bref_lag_loc(:,:)
+real(r8), pointer :: bref_lag_ptr(:,:) => NULL()
 real(r8), allocatable, dimension(:) :: bc_loc,bg_loc,jpin_loc,te_loc,j2_loc,n2_loc
 real(r8), allocatable, dimension(:,:) :: vpin_loc,lag_loc
 real(r8), target, allocatable, dimension(:) :: lag_rop
@@ -3574,6 +3613,19 @@ si_ref=((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0)).AND.ASSOCIATED(xmhd_si_ref)
 IF(si_ref)THEN
   ref_interp%u=>xmhd_si_ref
   CALL ref_interp%setup(mesh)
+END IF
+NULLIFY(bref_lag_ptr)
+IF((xmhd_si>0.d0).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
+  IF(si_ref)THEN
+    IF((.NOT.ALLOCATED(xmhd_si_b_vlag)).OR.(.NOT.ASSOCIATED(xmhd_si_b_src,xmhd_si_ref)))THEN
+      CALL xmhd_update_si_b_vlag(xmhd_si_ref)
+    END IF
+    bref_lag_ptr=>xmhd_si_b_vlag
+  ELSE
+    ALLOCATE(bref_lag_loc(oft_lagrange%ne,3))
+    CALL xmhd_project_b_vlag(full_interp,oft_lagrange,xmhd_ML_vlagrange%current_level,bref_lag_loc)
+    bref_lag_ptr=>bref_lag_loc
+  END IF
 END IF
 !------------------------------------------------------------------------------
 ! Get local field values from previous step if necessary
@@ -3933,7 +3985,13 @@ do ii=1,mesh%tloc_c(ip)%n
       CALL xmhd_si_coeffs(uref%N,uref%Ti,uref%Te,uref%dN,uref%dTi,uref%dTe,xmhd_jcb,xmhd_adv_b, &
         xmhd_adv_den,xmhd_adv_temp,m_ion,temp_gamma,k_boltz,ABS(self%dt),det, &
         xmhd_si,xmhd_si_sound,si_ca,si_cs,si_gp0,si_dp0)
-      dB0_si=0.d0
+      IF(si_ca>0.d0)THEN
+        DO j=1,3
+          dB0_si(:,j)=MATMUL(lag_gop,bref_lag_ptr(j_lag,j))
+        END DO
+      ELSE
+        dB0_si=0.d0
+      END IF
       CALL xmhd_si_flux(u0%V,u0%dV,uref%B,dB0_si,uref%J,si_ca,si_cs,si_gp0,si_dp0, &
         xmhd_si_full,si_fvec,si_fmat)
       uvec = uvec + si_fvec
@@ -4193,6 +4251,8 @@ IF(back_step)THEN
 END IF
 CALL full_interp%delete
 IF(si_ref)CALL ref_interp%delete
+IF(ALLOCATED(bref_lag_loc))DEALLOCATE(bref_lag_loc)
+NULLIFY(bref_lag_ptr)
 !----
 IF(neg_vols(1)>0.d0)WRITE(*,'(A,I6,A,ES11.3)') '[',oft_env%rank,'] NEG Ne volume   = ',REAL(neg_vols(1),4)
 IF(neg_vols(2)>0.d0)WRITE(*,'(A,I6,A,ES11.3)')'[',oft_env%rank,'] NEG Ti volume   = ',REAL(neg_vols(2),4)
@@ -4235,6 +4295,11 @@ build_si=((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0)).AND.ASSOCIATED(self%u0)
 IF(build_si)THEN
   eq_interp%u=>self%u0
   CALL eq_interp%setup(mesh)
+  IF((xmhd_si>0.d0).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
+    IF((.NOT.ALLOCATED(xmhd_si_b_vlag)).OR.(.NOT.ASSOCIATED(xmhd_si_b_src,self%u0)))THEN
+      CALL xmhd_update_si_b_vlag(self%u0)
+    END IF
+  END IF
 END IF
 NULLIFY(neqin)
 IF(ASSOCIATED(self%u0))THEN
@@ -4265,7 +4330,7 @@ IF(xmhd_taxis==2)ptind(2)=3
 ! Apply metric function
 !------------------------------------------------------------------------------
 !$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,hgrad_rop,hcurl_rop, &
-!$omp hcurl_cop,u0,curved,goptmp,vol,j,m,jr,neq,pt,pt_r,cgop,bc_loc,bg_loc,te_loc, &
+!$omp hcurl_cop,u0,curved,goptmp,vol,j,m,jr,neq,pt,pt_r,cgop,bc_loc,bg_loc,te_loc,mloc, &
 !$omp lag_loc,i,ii,fulltmp,fulltmp_eq,ueq,si_ca,si_cs,si_gp0,si_dp0,dB0_si,si_f,umat) reduction(+:diag_vals)
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
 allocate(lag_rop(oft_lagrange%nce),hgrad_rop(3,oft_hgrad%nce),hcurl_rop(3,oft_hcurl%nce))
@@ -4376,7 +4441,13 @@ do ii=1,mesh%tloc_c(ip)%n
       CALL xmhd_si_coeffs(ueq%N,ueq%Ti,ueq%Te,ueq%dN,ueq%dTi,ueq%dTe,xmhd_jcb,xmhd_adv_b, &
         xmhd_adv_den,xmhd_adv_temp,m_ion,temp_gamma,k_boltz,jac_dt,det, &
         xmhd_si,xmhd_si_sound,si_ca,si_cs,si_gp0,si_dp0)
-      dB0_si=0.d0
+      IF(si_ca>0.d0)THEN
+        DO j=1,3
+          dB0_si(:,j)=MATMUL(xmhd_lag_gop,xmhd_si_b_vlag(j_lag,j))
+        END DO
+      ELSE
+        dB0_si=0.d0
+      END IF
       CALL xmhd_si_flux(u0%V,u0%dV,ueq%B,dB0_si,ueq%J,si_ca,si_cs,si_gp0,si_dp0, &
         xmhd_si_full,si_f,umat)
       DO jr=1,oft_lagrange%nce
@@ -4741,6 +4812,7 @@ IF(xmhd_use_schur)THEN
 END IF
 !---
 CALL xmhd_ML_lagrange%set_level(level)
+IF(ASSOCIATED(xmhd_ML_vlagrange))CALL xmhd_ML_vlagrange%set_level(level)
 IF(.NOT.oft_3D_lagrange_cast(oft_lagrange,xmhd_ML_lagrange%current_level))CALL oft_abort("Invalid FE object","xmhd_set_level",__FILE__)
 CALL xmhd_ML_hcurl_grad%set_level(level,propogate=.TRUE.)
 IF(.NOT.oft_3D_hcurl_cast(oft_hcurl,xmhd_ML_hcurl%current_level))CALL oft_abort("Invalid Curl FE object","xmhd_run",__FILE__)
@@ -6055,7 +6127,6 @@ IF(j2_ind>0)THEN
   DEALLOCATE(sub_fields%J2)
 END IF
 !--- interpolation objects
-NULLIFY(xmhd_si_ref)
 CALL Bfield%delete
 CALL Jfield%delete
 IF(j2_ind>0)CALL J2field%delete
@@ -6298,6 +6369,41 @@ END IF
 DEALLOCATE(levels)
 DEBUG_STACK_POP
 END SUBROUTINE xmhd_init_schur_pre
+!------------------------------------------------------------------------------
+!> Update cached fine-level vector-Lagrange projection of the SI reference magnetic field
+!!
+!! Projects the reference \f$ H(\text{curl}) + \nabla H^1 \f$ magnetic field from `u_src`
+!! onto the finest vector Lagrange space once per time step (or once per linear run) so
+!! @ref xmhd::xmhd_errmatrix_apply "xmhd_errmatrix_apply",
+!! @ref xmhd::xmhd_massmatrix_apply "xmhd_massmatrix_apply", and
+!! @ref xmhd::xmhd_build_ops "xmhd_build_ops" evaluate \f$ \nabla \mathbf{B}_{\text{ref}} \f$
+!! without repeating a mass-matrix CG projection on each residual evaluation.
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_update_si_b_vlag(u_src)
+CLASS(oft_vector), TARGET, INTENT(inout) :: u_src !< Reference xMHD state vector
+TYPE(xmhd_interp) :: b_interp
+INTEGER(i4) :: level_save
+DEBUG_STACK_PUSH
+IF(.NOT.(xmhd_jcb.AND.xmhd_adv_b.AND.(xmhd_si>0.d0)))THEN
+  NULLIFY(xmhd_si_b_src)
+  IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
+  DEBUG_STACK_POP
+  RETURN
+END IF
+level_save=xmhd_level
+IF(xmhd_level/=xmhd_nlevels)CALL xmhd_set_level(xmhd_nlevels)
+b_interp%u=>u_src
+CALL b_interp%setup(mesh)
+IF(ALLOCATED(xmhd_si_b_vlag))THEN
+  IF(SIZE(xmhd_si_b_vlag,1)/=oft_lagrange%ne)DEALLOCATE(xmhd_si_b_vlag)
+END IF
+IF(.NOT.ALLOCATED(xmhd_si_b_vlag))ALLOCATE(xmhd_si_b_vlag(oft_lagrange%ne,3))
+CALL xmhd_project_b_vlag(b_interp,oft_lagrange,xmhd_ML_vlagrange%current_level,xmhd_si_b_vlag)
+xmhd_si_b_src=>u_src
+CALL b_interp%delete()
+IF(xmhd_level/=level_save)CALL xmhd_set_level(level_save)
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_update_si_b_vlag
 !------------------------------------------------------------------------------
 !> L2-project the reference magnetic field onto vector Lagrange for \f$ \nabla \mathbf{B}_0 \f$
 !!

@@ -8,8 +8,12 @@
 !   mode='kernel' (default when test_si_ops_options is omitted):
 !                 negative gp0 clamping, curved-B0 Q(alpha*B0)=0 gauge invariance,
 !                 symmetry/PSD of full=.FALSE., and matrix-flux equivalence.
-!   mode='ops'  : independent quadrature of xmhd_si_full J0 and grad(p0) terms,
-!                 and residual-vs-Jacobian centered FD sweep over h = 1e-3, 1e-4, 1e-5.
+!   mode='ops'  : independent quadrature of xmhd_si_full J0 and grad(p0) terms with
+!                 complete Q(v) = (B0.grad)v - B0(div v) - (v.grad)B0, and
+!                 residual-vs-Jacobian centered FD sweep over h = 1e-3, 1e-4, 1e-5.
+!   mode='p1'   : curved-B0 field-aligned flow nullspace K(alpha*B0) ~ 0 and
+!                 force-free equilibrium symmetry <u, K_full v> ~ <v, K_full u>
+!                 through full xmhd operator assembly (xmhd_project_b_vlag + xmhd_si_ops).
 !   mode='bdf2' : linear BDF2 history-state RHS test verifying K*(V^{n+1} - (4*V^n - V^{n-1})/3)
 !                 on both the first BDF2 step after backward Euler startup and a subsequent step.
 MODULE si_test_fields
@@ -18,7 +22,7 @@ USE fem_utils, ONLY: fem_interp
 IMPLICIT NONE
 
 TYPE, EXTENDS(fem_interp) :: si_smooth_field
-  CHARACTER(LEN=4) :: kind = 'b0'
+  CHARACTER(LEN=8) :: kind = 'b0'
   REAL(r8) :: amp = 1.d0
 CONTAINS
   PROCEDURE :: interp => si_smooth_interp
@@ -41,14 +45,21 @@ z = 2.d0*pi*pt(3)
 env = SIN(pi*(pt(3) + 0.5d0))
 SELECT CASE(TRIM(self%kind))
   CASE('b0')
-    ! Divergence-free nonuniform B0 with nonzero curl(B0) everywhere
+    ! Divergence-free nonuniform curved B0 with nonzero grad(B0) and curl(B0) everywhere
     val(1) = self%amp*SIN(y)
     val(2) = self%amp*COS(z)
     val(3) = self%amp*(1.d0 + 0.35d0*COS(x))
+  CASE('abc')
+    ! Exact triply periodic force-free ABC equilibrium: div(B0)=0, curl(B0) = (2*pi)*B0
+    val(1) = self%amp*(SIN(z) + COS(y))
+    val(2) = self%amp*(SIN(x) + COS(z))
+    val(3) = self%amp*(SIN(y) + COS(x))
   CASE('n0')
     val(1) = self%amp*(1.d0 + 0.25d0*SIN(x) + 0.15d0*COS(y))
   CASE('t0')
     val(1) = self%amp*(1.d0 + 0.20d0*COS(y) + 0.12d0*SIN(z))
+  CASE('const')
+    val(1) = self%amp
   CASE('v0')
     val(1) = self%amp*SIN(z)*env
     val(2) = self%amp*COS(x)*env
@@ -59,10 +70,20 @@ SELECT CASE(TRIM(self%kind))
     val(2) = self%amp*(0.5d0*SIN(z) + 0.4d0*COS(y))*env
     val(3) = self%amp*(0.7d0*COS(x) + 0.2d0*SIN(z))*env
   CASE('w')
-    ! Trial velocity exciting div(w), Q(w), J0 x Q(w), and w . grad(p0)
+    ! Trial velocity exciting div(w), Q(w), (w.grad)B0, J0 x Q(w), and w . grad(p0)
     val(1) = self%amp*(COS(x) + 0.5d0*SIN(y))*env
     val(2) = self%amp*(SIN(y) + 0.4d0*COS(z))*env
     val(3) = self%amp*(COS(z) + 0.3d0*SIN(x))*env
+  CASE('ua')
+    ! Smooth periodic trial velocity A for force-free symmetry and non-parallel reference
+    val(1) = self%amp*(COS(x) + 0.6d0*SIN(y) - 0.4d0*COS(z))
+    val(2) = self%amp*(0.5d0*COS(y) + SIN(z) + 0.3d0*SIN(x))
+    val(3) = self%amp*(0.7d0*SIN(x) - 0.5d0*COS(z) + 0.2d0*COS(y))
+  CASE('ub')
+    ! Smooth periodic trial velocity B linearly independent from ua
+    val(1) = self%amp*(0.4d0*SIN(x) - 0.8d0*COS(y) + 0.5d0*SIN(z))
+    val(2) = self%amp*(0.9d0*SIN(y) + 0.3d0*COS(x) - 0.6d0*COS(z))
+    val(3) = self%amp*(-0.5d0*COS(x) + 0.7d0*SIN(y) + 0.4d0*SIN(z))
   CASE('dv')
     ! Periodic perturbation for BDF2 history-state variation (no wall envelope)
     val(1) = self%amp*(COS(x) + 0.5d0*SIN(y) + 0.25d0*COS(z))
@@ -89,30 +110,28 @@ USE oft_quadrature
 USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct
 USE oft_mesh_type, ONLY: oft_mesh, cell_is_curved
-USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_local_mat, OFT_ACCESS_ACCUMULATE
-USE oft_solver_base, ONLY: oft_solver
-USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre
+USE oft_la_base, ONLY: oft_vector, oft_local_mat, OFT_ACCESS_ACCUMULATE
 USE fem_base, ONLY: oft_ml_fem_type
 USE oft_lag_basis, ONLY: oft_lag_setup, oft_scalar_fem, oft_3D_lagrange_cast, &
   oft_lag_eval_all, oft_lag_geval_all, oft_lag_npos
-USE oft_lag_operators, ONLY: lag_setup_interp, oft_lag_vproject, oft_lag_vgetmop, &
-  oft_lag_getmop, oft_lag_project, oft_lag_rinterp, oft_lag_ginterp, &
+USE oft_lag_operators, ONLY: lag_setup_interp, oft_lag_rinterp, oft_lag_ginterp, &
   oft_lag_vrinterp, oft_lag_vdinterp
 USE oft_h1_basis, ONLY: oft_h1_setup
 USE oft_h1_operators, ONLY: h1_setup_interp
 USE oft_hcurl_basis, ONLY: oft_hcurl_setup, oft_hcurl_grad_setup, oft_hcurl_fem, &
   oft_3D_hcurl_cast
 USE oft_hcurl_operators, ONLY: hcurl_setup_interp
-USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp, hcurl_grad_getmop, &
-  oft_hcurl_grad_project, oft_hcurl_grad_rinterp, oft_hcurl_grad_cinterp
+USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp, &
+  oft_hcurl_grad_rinterp, oft_hcurl_grad_cinterp
 USE mhd_utils, ONLY: mu0, proton_mass, elec_charge
 USE xmhd_si_ops, ONLY: xmhd_si_coeffs, xmhd_si_local, xmhd_si_flux
 USE xmhd, ONLY: xmhd_run, xmhd_lin_run, xmhd_minlev, xmhd_sub_fields, &
   xmhd_ML_hcurl, xmhd_ML_H1, xmhd_ML_hcurl_grad, xmhd_ML_H1grad, &
-  xmhd_ML_lagrange, xmhd_ML_vlagrange, oft_xmhd_push, oft_xmhd_pop, &
+  xmhd_ML_lagrange, xmhd_ML_vlagrange, oft_xmhd_push, &
   oft_xmhd_create, oft_xmhd_ops, xmhd_set_ops, jac_dt, xmhd_linear, &
-  xmhd_si, xmhd_si_sound, xmhd_si_full, xmhd_si_ref, ML_xmhd_rep, &
-  oft_xmhd_massmatrix, vel_scale, den_scale, temp_scale
+  xmhd_si, xmhd_si_sound, xmhd_si_full, xmhd_si_ref, xmhd_update_si_b_vlag, &
+  ML_xmhd_rep, oft_xmhd_massmatrix, vel_scale, den_scale, temp_scale
+USE test_phys_helpers, ONLY: project_hcurl_field, project_vlag_field, project_lag_field
 USE si_test_fields, ONLY: si_smooth_field
 IMPLICIT NONE
 
@@ -120,15 +139,13 @@ TYPE(multigrid_mesh) :: mg_mesh
 CLASS(oft_mesh), POINTER :: mesh => NULL()
 CLASS(oft_scalar_fem), POINTER :: lag_fe => NULL()
 CLASS(oft_hcurl_fem), POINTER :: hcurl_fe => NULL()
-CLASS(oft_solver), POINTER :: minv => NULL()
-CLASS(oft_matrix), POINTER :: mop_fe => NULL()
-CLASS(oft_vector), POINTER :: b_vec,v_vec,n_vec,t_vec,v1_vec,w_vec
+CLASS(oft_vector), POINTER :: b_vec,v_vec,n_vec,t_vec,v1_vec,w_vec,ub_vec
 CLASS(oft_vector), POINTER :: db_vec,dv_vec,dn_vec,dt_vec
-CLASS(oft_vector), POINTER :: u_ref,u_eval,w_full,up,um,fp,fm,f0p,f0m,df_si,dj_si,tmp1,tmp2
+CLASS(oft_vector), POINTER :: u_ref,u_eval,w_full,ub_full,up,um,fp,fm,f0p,f0m,df_si,dj_si,tmp1,tmp2
 CLASS(oft_vector), POINTER :: du0,du1,du2,du3,u_eq,dv_full,k_dv,rhs_si,rhs_0,dva,dvb,diff_v
 TYPE(xmhd_sub_fields) :: init_fields,pert_fields
 TYPE(oft_xmhd_massmatrix) :: xmhd_mop
-INTEGER(i4) :: io_unit,ierr,i,k,icase,ih,istep
+INTEGER(i4) :: io_unit,ierr,icase,ih,istep
 INTEGER(i4) :: order = 2
 INTEGER(i4) :: minlev = 2
 CHARACTER(LEN=8) :: test_mode = 'kernel'
@@ -137,10 +154,9 @@ REAL(r8) :: b0_amp = 0.2d0
 REAL(r8) :: n0_amp = 1.d20
 REAL(r8) :: t0_amp = 5.d2
 REAL(r8) :: v0_amp = 2.d4
-REAL(r8) :: s_a,s_s,h_val,rel_err,cos_sim,sig_norm,ref_norm,bc_leak,nonv_leak,ratio_k
-REAL(r8) :: fd_errs(3),h_vals(3)
+REAL(r8) :: s_a,s_s,h_val,rel_err,cos_sim,sig_norm,ref_norm,bc_leak,nonv_leak,ratio_k,db0_ratio
+REAL(r8) :: par_jac_ratio,par_res_ratio,sym_ab,sym_ba,sym_rel,j0_ratio,h_vals(3)
 REAL(r8), ALLOCATABLE :: r_mag(:,:),r_snd(:,:),r_ref(:,:),v_diff(:,:)
-REAL(r8), POINTER :: vals(:) => NULL()
 LOGICAL :: s_full,ok_all
 NAMELIST/test_si_ops_options/order,minlev,test_mode,dt_test
 
@@ -177,15 +193,14 @@ IF(.NOT.oft_3D_lagrange_cast(lag_fe,xmhd_ML_lagrange%current_level)) &
 IF(.NOT.oft_3D_hcurl_cast(hcurl_fe,xmhd_ML_hcurl%current_level)) &
   CALL oft_abort('Invalid H(curl) FE object','test_MUG_si_ops',__FILE__)
 
-! Project smooth nonuniform fields onto the FE spaces
-CALL project_hcurl_field('b0',b0_amp,b_vec)
-CALL project_vlag_field('v0',v0_amp,v_vec)
-CALL project_lag_field('n0',n0_amp,n_vec)
-CALL project_lag_field('t0',t0_amp,t_vec)
-
 ok_all = .TRUE.
 
 IF(TRIM(test_mode)=='ops')THEN
+  ! Project smooth nonuniform fields onto the FE spaces
+  CALL project_smooth_hcurl('b0',b0_amp,b_vec)
+  CALL project_smooth_vlag('v0',v0_amp,v_vec)
+  CALL project_smooth_lag('n0',n0_amp,n_vec)
+  CALL project_smooth_lag('t0',t0_amp,t_vec)
   ! Initialize xMHD operators via a 0-step nonlinear setup pass
   init_fields%B => b_vec
   init_fields%V => v_vec
@@ -202,7 +217,7 @@ IF(TRIM(test_mode)=='ops')THEN
   CALL init_fields%Ne%scale(den_scale)
   CALL init_fields%Ti%scale(temp_scale)
   ! Build distinct evaluation state u_eval with a different smooth velocity V1
-  CALL project_vlag_field('v1',v0_amp,v1_vec)
+  CALL project_smooth_vlag('v1',v0_amp,v1_vec)
   CALL oft_xmhd_create(u_eval)
   CALL u_eval%add(0.d0,1.d0,u_ref)
   CALL v1_vec%scale(1.d0/vel_scale)
@@ -214,7 +229,7 @@ IF(TRIM(test_mode)=='ops')THEN
   CALL init_fields%Ti%scale(temp_scale)
   init_fields%V => v_vec
   ! Build velocity-only trial/perturbation vector w_full restricted to free velocity DoFs
-  CALL project_vlag_field('w',v0_amp,w_vec)
+  CALL project_smooth_vlag('w',v0_amp,w_vec)
   CALL zero_bc_vlag(w_vec)
   CALL oft_xmhd_create(w_full)
   CALL w_full%set(0.d0)
@@ -233,10 +248,13 @@ IF(TRIM(test_mode)=='ops')THEN
   oft_xmhd_ops%A%dt = dt_test
   !----------------------------------------------------------------------------
   ! Check 1: Full operator terms (xmhd_si_full=T minus xmhd_si_full=F)
-  ! compared against independent quadrature of J0 x Q(w) and w . grad(p0)
+  ! compared against independent quadrature of J0 x Q(w) (with complete Q(w)
+  ! including -(w.grad)B0) and w . grad(p0)
   !----------------------------------------------------------------------------
   ALLOCATE(r_mag(lag_fe%ne,3),r_snd(lag_fe%ne,3),r_ref(lag_fe%ne,3),v_diff(lag_fe%ne,3))
-  CALL compute_indep_full_quad(b_vec,n_vec,t_vec,w_vec,dt_test,r_mag,r_snd)
+  CALL compute_indep_full_quad(b_vec,n_vec,t_vec,w_vec,dt_test,r_mag,r_snd,db0_ratio)
+  WRITE(*,'(A,ES11.3)')'FULL_QUAD_DB0_RATIO =',db0_ratio
+  IF(db0_ratio<1.d-1)ok_all=.FALSE.
   ! Build state u_trial with B,n,T from u_ref and V = w_full
   CALL up%add(0.d0,1.d0,u_ref)
   CALL copy_vel_block(w_full,up)
@@ -280,16 +298,17 @@ IF(TRIM(test_mode)=='ops')THEN
   DEALLOCATE(r_mag,r_snd,r_ref,v_diff)
   !----------------------------------------------------------------------------
   ! Check 2: Residual vs Jacobian agreement across h = 1e-3, 1e-4, 1e-5
-  ! Subtracting SI-disabled action on both sides isolates K_ref * w
+  ! Subtracting SI-disabled action on both sides isolates K_ref * w, which is
+  ! strictly linear in V for frozen xmhd_si_ref so centered FD matches to
+  ! O(eps_mach / h) roundoff at all three perturbation sizes.
   !----------------------------------------------------------------------------
   h_vals = (/1.d-3, 1.d-4, 1.d-5/)
-  ! Baseline SI=0 Jacobian action at u_eval
   xmhd_si = 0.d0; xmhd_si_sound = 0.d0; xmhd_si_full = .FALSE.
   CALL xmhd_set_ops(u_eval)
   CALL oft_xmhd_ops%J%apply(w_full,tmp1)
   DO icase=1,3
     SELECT CASE(icase)
-      CASE(1) ! Magnetic-only SPD
+      CASE(1) ! Magnetic-only SPD (includes -(v.grad)B0)
         s_a = 1.d0; s_s = 0.d0; s_full = .FALSE.
       CASE(2) ! Acoustic-only SPD
         s_a = 0.d0; s_s = 1.d0; s_full = .FALSE.
@@ -321,18 +340,127 @@ IF(TRIM(test_mode)=='ops')THEN
       CALL df_si%add(0.d0,1.d0/(2.d0*h_val),fp,-1.d0/(2.d0*h_val),fm)
       CALL diff_vec_err(df_si,dj_si,rel_err,cos_sim)
       CALL nonvel_norm(df_si,nonv_leak)
-      fd_errs(ih) = rel_err
       WRITE(*,'(A,I1,A,ES8.1,A,ES11.3,A,F14.11,A,ES10.2)') &
         'FD_JAC_CHECK case=',icase,' h=',h_val,' rel_err=',rel_err,' cos=',cos_sim,' nonv=',nonv_leak
       IF((rel_err>1.d-9).OR.(cos_sim<1.d0-1.d-9).OR.(nonv_leak>1.d-11*ref_norm))ok_all=.FALSE.
     END DO
-    ! If any error exceeds roundoff floor, require second-order O(h^2) reduction
-    DO ih=1,2
-      IF(fd_errs(ih)>1.d-9)THEN
-        IF(fd_errs(ih+1)>0.02d0*fd_errs(ih))ok_all=.FALSE.
-      END IF
-    END DO
   END DO
+  NULLIFY(xmhd_si_ref)
+
+ELSE IF(TRIM(test_mode)=='p1')THEN
+  !----------------------------------------------------------------------------
+  ! P1 Acceptance Checks on triply periodic ABC force-free equilibrium:
+  !   B0 = amp*(sin(2*pi*z)+cos(2*pi*y), sin(2*pi*x)+cos(2*pi*z), sin(2*pi*y)+cos(2*pi*x))
+  !   div(B0) = 0, curl(B0) = (2*pi)*B0 (curved, force-free), uniform n0, T0 (grad(p0) = 0).
+  !   A. Field-aligned flow nullspace: ||K(alpha*B0)|| / ||K(v_perp)|| << 1 through
+  !      full xmhd Jacobian (xmhd_set_ops) and residual (oft_xmhd_ops%A%apply).
+  !   B. Force-free equilibrium symmetry of K_full: <ua, K_full ub> ~ <ub, K_full ua>
+  !      on two independent smooth periodic velocities ua, ub (with large J0 signal).
+  !----------------------------------------------------------------------------
+  CALL project_smooth_hcurl('abc',b0_amp,b_vec)
+  CALL project_b_to_vlag(b_vec,v0_amp/b0_amp,v_vec) ! Discrete parallel flow alpha * B0
+  CALL project_smooth_lag('const',n0_amp,n_vec)
+  CALL project_smooth_lag('const',t0_amp,t_vec)
+  init_fields%B => b_vec
+  init_fields%V => v_vec
+  init_fields%Ne => n_vec
+  init_fields%Ti => t_vec
+  CALL xmhd_run(init_fields)
+  ! Save scaled reference state u_ref
+  CALL oft_xmhd_create(u_ref)
+  CALL init_fields%V%scale(1.d0/vel_scale)
+  CALL init_fields%Ne%scale(1.d0/den_scale)
+  CALL init_fields%Ti%scale(1.d0/temp_scale)
+  CALL oft_xmhd_push(init_fields,u_ref)
+  CALL init_fields%V%scale(vel_scale)
+  CALL init_fields%Ne%scale(den_scale)
+  CALL init_fields%Ti%scale(temp_scale)
+  ! Build velocity-only test vectors: v_par = alpha*B0, ua, ub (all scaled by vel_scale)
+  CALL oft_xmhd_create(u_eval) ! holds v_par velocity-only
+  CALL u_eval%set(0.d0)
+  CALL v_vec%scale(1.d0/vel_scale)
+  CALL push_vel_only(v_vec,u_eval)
+  CALL v_vec%scale(vel_scale)
+  CALL project_smooth_vlag('ua',v0_amp,w_vec)
+  CALL oft_xmhd_create(w_full)
+  CALL w_full%set(0.d0)
+  CALL w_vec%scale(1.d0/vel_scale)
+  CALL push_vel_only(w_vec,w_full)
+  CALL w_vec%scale(vel_scale)
+  CALL project_smooth_vlag('ub',v0_amp,ub_vec)
+  CALL oft_xmhd_create(ub_full)
+  CALL ub_full%set(0.d0)
+  CALL ub_vec%scale(1.d0/vel_scale)
+  CALL push_vel_only(ub_vec,ub_full)
+  CALL ub_vec%scale(vel_scale)
+  CALL oft_xmhd_create(up); CALL oft_xmhd_create(fp); CALL oft_xmhd_create(f0p)
+  CALL oft_xmhd_create(df_si); CALL oft_xmhd_create(dj_si)
+  CALL oft_xmhd_create(tmp1); CALL oft_xmhd_create(tmp2)
+  ! Freeze reference state and timestep
+  xmhd_si_ref => u_ref
+  jac_dt = dt_test
+  oft_xmhd_ops%A%dt = dt_test
+  ! Baseline SI=0 Jacobian
+  xmhd_si = 0.d0; xmhd_si_sound = 0.d0; xmhd_si_full = .FALSE.
+  CALL xmhd_set_ops(u_ref)
+  CALL oft_xmhd_ops%J%apply(u_eval,tmp1) ! J0 * v_par
+  CALL oft_xmhd_ops%J%apply(w_full,f0p)  ! J0 * ua
+  ! Principal magnetic SI Jacobian (xmhd_si=1, xmhd_si_full=F)
+  xmhd_si = 1.d0; xmhd_si_sound = 0.d0; xmhd_si_full = .FALSE.
+  CALL xmhd_update_si_b_vlag(u_ref)
+  CALL xmhd_set_ops(u_ref)
+  CALL oft_xmhd_ops%J%apply(u_eval,tmp2) ! J_prin * v_par
+  CALL dj_si%add(0.d0,1.d0,tmp2,-1.d0,tmp1) ! K_prin * v_par
+  sig_norm = SQRT(dj_si%dot(dj_si))
+  CALL oft_xmhd_ops%J%apply(w_full,fp) ! J_prin * ua
+  CALL df_si%add(0.d0,1.d0,fp,-1.d0,f0p) ! K_prin * ua
+  ref_norm = SQRT(df_si%dot(df_si))
+  par_jac_ratio = (sig_norm/SQRT(u_eval%dot(u_eval)))/(ref_norm/SQRT(w_full%dot(w_full)))
+  ! Same nullspace check through nonlinear residual A%apply
+  CALL up%add(0.d0,1.d0,u_ref)
+  CALL copy_vel_block(u_eval,up)
+  xmhd_si = 1.d0; xmhd_si_sound = 0.d0; xmhd_si_full = .FALSE.
+  CALL oft_xmhd_ops%A%apply(up,tmp2)
+  xmhd_si = 0.d0
+  CALL oft_xmhd_ops%A%apply(up,tmp1)
+  CALL dj_si%add(0.d0,1.d0,tmp2,-1.d0,tmp1) ! F_SI(v_par) - F_0(v_par)
+  sig_norm = SQRT(dj_si%dot(dj_si))
+  CALL up%add(0.d0,1.d0,u_ref)
+  CALL copy_vel_block(w_full,up)
+  xmhd_si = 1.d0
+  CALL oft_xmhd_ops%A%apply(up,tmp2)
+  xmhd_si = 0.d0
+  CALL oft_xmhd_ops%A%apply(up,tmp1)
+  CALL df_si%add(0.d0,1.d0,tmp2,-1.d0,tmp1) ! F_SI(ua) - F_0(ua)
+  ref_norm = SQRT(df_si%dot(df_si))
+  par_res_ratio = (sig_norm/SQRT(u_eval%dot(u_eval)))/(ref_norm/SQRT(w_full%dot(w_full)))
+  ! Full magnetic SI Jacobian (xmhd_si=1, xmhd_si_full=T): verify self-adjointness on force-free ABC
+  xmhd_si = 0.d0; xmhd_si_sound = 0.d0; xmhd_si_full = .FALSE.
+  CALL xmhd_set_ops(u_ref)
+  CALL oft_xmhd_ops%J%apply(w_full,f0p)  ! J0 * ua
+  CALL oft_xmhd_ops%J%apply(ub_full,tmp1) ! J0 * ub
+  ! Capture principal <ua, K_prin ub> to measure the J0 contribution
+  xmhd_si = 1.d0; xmhd_si_sound = 0.d0; xmhd_si_full = .FALSE.
+  CALL xmhd_set_ops(u_ref)
+  CALL oft_xmhd_ops%J%apply(ub_full,tmp2)
+  CALL df_si%add(0.d0,1.d0,tmp2,-1.d0,tmp1) ! K_prin * ub
+  sig_norm = w_full%dot(df_si) ! <ua, K_prin ub>
+  ! Full operator K_full * ua and K_full * ub
+  xmhd_si = 1.d0; xmhd_si_sound = 0.d0; xmhd_si_full = .TRUE.
+  CALL xmhd_set_ops(u_ref)
+  CALL oft_xmhd_ops%J%apply(w_full,fp)
+  CALL dj_si%add(0.d0,1.d0,fp,-1.d0,f0p)   ! K_full * ua
+  CALL oft_xmhd_ops%J%apply(ub_full,tmp2)
+  CALL df_si%add(0.d0,1.d0,tmp2,-1.d0,tmp1) ! K_full * ub
+  sym_ab = w_full%dot(df_si)  ! <ua, K_full ub>
+  sym_ba = ub_full%dot(dj_si) ! <ub, K_full ua>
+  sym_rel = ABS(sym_ab - sym_ba)/(MAX(ABS(sym_ab),ABS(sym_ba)) + 1.d-30)
+  j0_ratio = ABS(sym_ab - sig_norm)/(ABS(sym_ab) + 1.d-30)
+  WRITE(*,'(A,ES11.3,A,ES11.3)')'P1_NULLSPACE jac_ratio=',par_jac_ratio,' res_ratio=',par_res_ratio
+  WRITE(*,'(A,ES11.3,A,ES11.3,A,ES11.3,A,ES11.3)') &
+    'P1_FORCE_FREE_SYM ab=',sym_ab,' ba=',sym_ba,' sym_rel=',sym_rel,' j0_frac=',j0_ratio
+  IF((par_jac_ratio>6.d-2).OR.(par_res_ratio>6.d-2))ok_all=.FALSE.
+  IF((sym_rel>1.d-2).OR.(j0_ratio<1.d-1))ok_all=.FALSE.
   NULLIFY(xmhd_si_ref)
 
 ELSE IF(TRIM(test_mode)=='bdf2')THEN
@@ -344,10 +472,14 @@ ELSE IF(TRIM(test_mode)=='bdf2')THEN
   !   2. Holding V^n fixed and varying V^{n-1} by dV changes (RHS_SI - RHS_0) by -K*dV/3
   !   3. The actual xmhd_lin_run step solution satisfies J_SI * u^{n+1} = (M + K) * H^n
   !----------------------------------------------------------------------------
-  CALL project_hcurl_field('db',1.d-3*b0_amp,db_vec)
-  CALL project_vlag_field('dv',1.d-3*v0_amp,dv_vec)
-  CALL project_lag_field('dn',1.d-3*n0_amp,dn_vec)
-  CALL project_lag_field('dt',1.d-3*t0_amp,dt_vec)
+  CALL project_smooth_hcurl('b0',b0_amp,b_vec)
+  CALL project_smooth_vlag('v0',v0_amp,v_vec)
+  CALL project_smooth_lag('n0',n0_amp,n_vec)
+  CALL project_smooth_lag('t0',t0_amp,t_vec)
+  CALL project_smooth_hcurl('db',1.d-3*b0_amp,db_vec)
+  CALL project_smooth_vlag('dv',1.d-3*v0_amp,dv_vec)
+  CALL project_smooth_lag('dn',1.d-3*n0_amp,dn_vec)
+  CALL project_smooth_lag('dt',1.d-3*t0_amp,dt_vec)
   init_fields%B => b_vec
   init_fields%V => v_vec
   init_fields%Ne => n_vec
@@ -367,7 +499,7 @@ ELSE IF(TRIM(test_mode)=='bdf2')THEN
   CALL ML_xmhd_rep%current_level%vec_load(du2,'xMHD_00002.rst','U')
   CALL ML_xmhd_rep%current_level%vec_load(du3,'xMHD_00003.rst','U')
   ! Build smooth velocity-only variation dv_full for V^{n-1}
-  CALL project_vlag_field('dv',1.d-3*v0_amp,w_vec)
+  CALL project_smooth_vlag('dv',1.d-3*v0_amp,w_vec)
   CALL oft_xmhd_create(dv_full)
   CALL dv_full%set(0.d0)
   CALL w_vec%scale(1.d0/vel_scale)
@@ -391,12 +523,10 @@ ELSE IF(TRIM(test_mode)=='bdf2')THEN
   xmhd_mop%u0 => u_eq
   DO istep=2,3
     IF(istep==2)THEN
-      ! First BDF2 step after backward Euler startup: (u^n, u^{n-1}) = (du1, du0), u^{n+1} = du2
       CALL up%add(0.d0,1.d0,du1)
       CALL um%add(0.d0,1.d0,du0)
       CALL tmp2%add(0.d0,1.d0,du2)
     ELSE
-      ! Subsequent BDF2 step: (u^n, u^{n-1}) = (du2, du1), u^{n+1} = du3
       CALL up%add(0.d0,1.d0,du2)
       CALL um%add(0.d0,1.d0,du1)
       CALL tmp2%add(0.d0,1.d0,du3)
@@ -450,77 +580,44 @@ CALL oft_finalize
 
 CONTAINS
 
-SUBROUTINE project_hcurl_field(kind,amp,out_vec)
+SUBROUTINE project_smooth_hcurl(kind,amp,out_vec)
 CHARACTER(LEN=*), INTENT(in) :: kind
 REAL(r8), INTENT(in) :: amp
 CLASS(oft_vector), POINTER, INTENT(out) :: out_vec
-CLASS(oft_vector), POINTER :: rhs
 TYPE(si_smooth_field) :: fld
-NULLIFY(mop_fe)
-CALL hcurl_grad_getmop(xmhd_ML_hcurl_grad%current_level,mop_fe,'none')
-CALL create_cg_solver(minv)
-minv%A => mop_fe
-minv%its = -3
-minv%atol = 1.d-12
-CALL create_diag_pre(minv%pre)
-CALL xmhd_ML_hcurl_grad%vec_create(out_vec)
-CALL xmhd_ML_hcurl_grad%vec_create(rhs)
 fld%mesh => mesh; fld%kind = kind; fld%amp = amp
-CALL oft_hcurl_grad_project(xmhd_ML_hcurl_grad%current_level,fld,rhs)
-CALL out_vec%set(0.d0)
-CALL minv%apply(out_vec,rhs)
-CALL rhs%delete; DEALLOCATE(rhs)
-CALL minv%pre%delete; CALL minv%delete; DEALLOCATE(minv)
-CALL mop_fe%delete; DEALLOCATE(mop_fe)
-END SUBROUTINE project_hcurl_field
+CALL project_hcurl_field(xmhd_ML_hcurl_grad,fld,out_vec)
+END SUBROUTINE project_smooth_hcurl
 
-SUBROUTINE project_vlag_field(kind,amp,out_vec)
+SUBROUTINE project_smooth_vlag(kind,amp,out_vec)
 CHARACTER(LEN=*), INTENT(in) :: kind
 REAL(r8), INTENT(in) :: amp
 CLASS(oft_vector), POINTER, INTENT(out) :: out_vec
-CLASS(oft_vector), POINTER :: rhs
 TYPE(si_smooth_field) :: fld
-NULLIFY(mop_fe)
-CALL oft_lag_vgetmop(xmhd_ML_vlagrange%current_level,mop_fe,'none')
-CALL create_cg_solver(minv)
-minv%A => mop_fe
-minv%its = -3
-minv%atol = 1.d-12
-CALL create_diag_pre(minv%pre)
-CALL xmhd_ML_vlagrange%vec_create(out_vec)
-CALL xmhd_ML_vlagrange%vec_create(rhs)
 fld%mesh => mesh; fld%kind = kind; fld%amp = amp
-CALL oft_lag_vproject(xmhd_ML_lagrange%current_level,fld,rhs)
-CALL out_vec%set(0.d0)
-CALL minv%apply(out_vec,rhs)
-CALL rhs%delete; DEALLOCATE(rhs)
-CALL minv%pre%delete; CALL minv%delete; DEALLOCATE(minv)
-CALL mop_fe%delete; DEALLOCATE(mop_fe)
-END SUBROUTINE project_vlag_field
+CALL project_vlag_field(xmhd_ML_lagrange,xmhd_ML_vlagrange,fld,out_vec)
+END SUBROUTINE project_smooth_vlag
 
-SUBROUTINE project_lag_field(kind,amp,out_vec)
+SUBROUTINE project_smooth_lag(kind,amp,out_vec)
 CHARACTER(LEN=*), INTENT(in) :: kind
 REAL(r8), INTENT(in) :: amp
 CLASS(oft_vector), POINTER, INTENT(out) :: out_vec
-CLASS(oft_vector), POINTER :: rhs
 TYPE(si_smooth_field) :: fld
-NULLIFY(mop_fe)
-CALL oft_lag_getmop(xmhd_ML_lagrange%current_level,mop_fe,'none')
-CALL create_cg_solver(minv)
-minv%A => mop_fe
-minv%its = -3
-minv%atol = 1.d-12
-CALL create_diag_pre(minv%pre)
-CALL xmhd_ML_lagrange%vec_create(out_vec)
-CALL xmhd_ML_lagrange%vec_create(rhs)
 fld%mesh => mesh; fld%kind = kind; fld%amp = amp
-CALL oft_lag_project(xmhd_ML_lagrange%current_level,fld,rhs)
-CALL out_vec%set(0.d0)
-CALL minv%apply(out_vec,rhs)
-CALL rhs%delete; DEALLOCATE(rhs)
-CALL minv%pre%delete; CALL minv%delete; DEALLOCATE(minv)
-CALL mop_fe%delete; DEALLOCATE(mop_fe)
-END SUBROUTINE project_lag_field
+CALL project_lag_field(xmhd_ML_lagrange,fld,out_vec)
+END SUBROUTINE project_smooth_lag
+
+SUBROUTINE project_b_to_vlag(bvec,alpha,out_vec)
+CLASS(oft_vector), TARGET, INTENT(inout) :: bvec
+REAL(r8), INTENT(in) :: alpha
+CLASS(oft_vector), POINTER, INTENT(out) :: out_vec
+TYPE(oft_hcurl_grad_rinterp) :: b_int
+b_int%u => bvec
+CALL b_int%setup(xmhd_ML_hcurl_grad%current_level)
+CALL project_vlag_field(xmhd_ML_lagrange,xmhd_ML_vlagrange,b_int,out_vec)
+CALL out_vec%scale(alpha)
+CALL b_int%delete()
+END SUBROUTINE project_b_to_vlag
 
 SUBROUTINE zero_bc_vlag(vvec)
 CLASS(oft_vector), INTENT(inout) :: vvec
@@ -658,34 +755,40 @@ END DO
 rel_e = SQRT(dd)/(SQRT(nb) + 1.d-30)
 END SUBROUTINE vel_rel_err
 
-! Independent quadrature of the full-only J0 x Q(w) and w . grad(p0) weak forms
-SUBROUTINE compute_indep_full_quad(b0v,n0v,t0v,wv,dt_in,rmag,rsnd)
+! Independent quadrature of the full-only J0 x Q(w) (with complete Q(w) including
+! -(w.grad)B0 from L2-projected B0) and w . grad(p0) weak forms
+SUBROUTINE compute_indep_full_quad(b0v,n0v,t0v,wv,dt_in,rmag,rsnd,db0_frac)
 CLASS(oft_vector), TARGET, INTENT(inout) :: b0v,n0v,t0v,wv
 REAL(r8), INTENT(in) :: dt_in
-REAL(r8), INTENT(out) :: rmag(lag_fe%ne,3),rsnd(lag_fe%ne,3)
+REAL(r8), INTENT(out) :: rmag(lag_fe%ne,3),rsnd(lag_fe%ne,3),db0_frac
 TYPE(oft_hcurl_grad_rinterp) :: b_int
 TYPE(oft_hcurl_grad_cinterp) :: j_int
 TYPE(oft_lag_rinterp) :: n_int,t_int
 TYPE(oft_lag_ginterp) :: dn_int,dt_int
 TYPE(oft_lag_vrinterp) :: w_int
-TYPE(oft_lag_vdinterp) :: dw_int
+TYPE(oft_lag_vdinterp) :: dw_int,db0_int
+CLASS(oft_vector), POINTER :: b0_vlag => NULL()
 TYPE(oft_quad_type), POINTER :: quad
 INTEGER(i4) :: ic,m,jr
 INTEGER(i4), ALLOCATABLE :: j_lag(:)
-REAL(r8), ALLOCATABLE :: rop(:),gop(:,:)
-REAL(r8) :: goptmp(3,4),vol,det,b0q(3),j0q(3),n0q(1),t0q(1),dnq(3),dtq(3),wq(3),dw_flat(9),dwq(3,3)
-REAL(r8) :: divw,qw(3),jqw(3),dp0(3),ca,cs,w_dp0,m_ion_loc,te_fac
+REAL(r8), ALLOCATABLE :: rop(:),gop(:,:),rmag_trunc(:,:)
+REAL(r8) :: goptmp(3,4),vol,det,b0q(3),j0q(3),n0q(1),t0q(1),dnq(3),dtq(3),wq(3)
+REAL(r8) :: dw_flat(9),dwq(3,3),db0_flat(9),db0q(3,3)
+REAL(r8) :: divw,qw(3),qw_trunc(3),jqw(3),jqw_trunc(3),dp0(3),ca,cs,w_dp0,m_ion_loc,te_fac
 quad => hcurl_fe%quad
 b_int%u => b0v; CALL b_int%setup(xmhd_ML_hcurl_grad%current_level)
 j_int%u => b0v; CALL j_int%setup(xmhd_ML_hcurl_grad%current_level)
+! L2-project B0 onto vector Lagrange to evaluate dB0(dir, comp) independently
+CALL project_vlag_field(xmhd_ML_lagrange,xmhd_ML_vlagrange,b_int,b0_vlag)
+db0_int%u => b0_vlag; CALL db0_int%setup(xmhd_ML_lagrange%current_level)
 n_int%u => n0v; CALL n_int%setup(xmhd_ML_lagrange%current_level)
 t_int%u => t0v; CALL t_int%setup(xmhd_ML_lagrange%current_level)
 dn_int%u => n0v; CALL dn_int%setup(xmhd_ML_lagrange%current_level)
 dt_int%u => t0v; CALL dt_int%setup(xmhd_ML_lagrange%current_level)
 w_int%u => wv; CALL w_int%setup(xmhd_ML_lagrange%current_level)
 dw_int%u => wv; CALL dw_int%setup(xmhd_ML_lagrange%current_level)
-ALLOCATE(j_lag(lag_fe%nce),rop(lag_fe%nce),gop(3,lag_fe%nce))
-rmag = 0.d0; rsnd = 0.d0
+ALLOCATE(j_lag(lag_fe%nce),rop(lag_fe%nce),gop(3,lag_fe%nce),rmag_trunc(lag_fe%ne,3))
+rmag = 0.d0; rmag_trunc = 0.d0; rsnd = 0.d0
 m_ion_loc = 2.d0*proton_mass ! Matches mu_ion=2 in oft.in
 te_fac = 1.d0 ! Single-temperature default te_factor=1 -> Ti + Te = 2*Ti
 DO ic=1,mesh%nc
@@ -697,6 +800,7 @@ DO ic=1,mesh%nc
     CALL oft_lag_geval_all(lag_fe,ic,quad%pts(:,m),gop,goptmp)
     CALL b_int%interp(ic,quad%pts(:,m),goptmp,b0q)
     CALL j_int%interp(ic,quad%pts(:,m),goptmp,j0q)
+    CALL db0_int%interp(ic,quad%pts(:,m),goptmp,db0_flat)
     CALL n_int%interp(ic,quad%pts(:,m),goptmp,n0q)
     CALL t_int%interp(ic,quad%pts(:,m),goptmp,t0q)
     CALL dn_int%interp(ic,quad%pts(:,m),goptmp,dnq)
@@ -704,24 +808,31 @@ DO ic=1,mesh%nc
     CALL w_int%interp(ic,quad%pts(:,m),goptmp,wq)
     CALL dw_int%interp(ic,quad%pts(:,m),goptmp,dw_flat)
     dwq = RESHAPE(dw_flat,(/3,3/))
+    db0q = RESHAPE(db0_flat,(/3,3/))
     divw = dwq(1,1) + dwq(2,2) + dwq(3,3)
-    qw = MATMUL(b0q,dwq) - b0q*divw
+    qw_trunc = MATMUL(b0q,dwq) - b0q*divw
+    qw = qw_trunc - MATMUL(wq,db0q)
     jqw = cross_product(j0q,qw)
+    jqw_trunc = cross_product(j0q,qw_trunc)
     dp0 = elec_charge*((1.d0 + te_fac)*t0q(1)*dnq + n0q(1)*(1.d0 + te_fac)*dtq)
     w_dp0 = DOT_PRODUCT(wq,dp0)
     ca = (dt_in**2)*det/(n0q(1)*m_ion_loc*mu0)
     cs = (dt_in**2)*det/(n0q(1)*m_ion_loc)
     DO jr=1,lag_fe%nce
       rmag(j_lag(jr),:) = rmag(j_lag(jr),:) - rop(jr)*ca*jqw/vel_scale
+      rmag_trunc(j_lag(jr),:) = rmag_trunc(j_lag(jr),:) - rop(jr)*ca*jqw_trunc/vel_scale
       rsnd(j_lag(jr),:) = rsnd(j_lag(jr),:) + gop(:,jr)*cs*w_dp0/vel_scale
     END DO
   END DO
 END DO
 ! Zero Dirichlet boundary velocity rows and stitch periodic seams via oft_vector accumulation
 CALL stitch_vel_array(rmag)
+CALL stitch_vel_array(rmag_trunc)
 CALL stitch_vel_array(rsnd)
-DEALLOCATE(j_lag,rop,gop)
-CALL b_int%delete; CALL j_int%delete
+db0_frac = SQRT(SUM((rmag - rmag_trunc)**2))/(SQRT(SUM(rmag**2)) + 1.d-30)
+DEALLOCATE(j_lag,rop,gop,rmag_trunc)
+CALL b_int%delete; CALL j_int%delete; CALL db0_int%delete
+CALL b0_vlag%delete; DEALLOCATE(b0_vlag)
 CALL n_int%delete; CALL t_int%delete
 CALL dn_int%delete; CALL dt_int%delete
 CALL w_int%delete; CALL dw_int%delete
