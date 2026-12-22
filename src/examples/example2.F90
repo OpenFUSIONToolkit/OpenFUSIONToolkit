@@ -8,7 +8,7 @@
 !!
 !![TOC]
 !!
-!!This program expands on \ref doc_ex1 by solving the Poisson's equation, but replaces diagonal scaling
+!!This program expands on \ref doc_api_ex1 by solving the Poisson's equation, but replaces diagonal scaling
 !!with a more efficient Multi-Grid preconditioner to accelerate the solver. It also introduces how to
 !!handle cases where Native ane PETSc implementations will differ. Although, PETSc matrices will work
 !!with almost all Native solvers, they do not currently work with the Jacobi smoothers used here. Additionally,
@@ -19,7 +19,7 @@
 !!\section doc_ex2_code Code Walk Through
 !!
 !!There are many similarities between this example and the previous example. As a result only the differences
-!!and elements relating directly to MG will be discussed here. Please refer to \ref ex1 for the basic program
+!!and elements relating directly to MG will be discussed here. Please refer to \ref doc_api_ex1 for the basic program
 !!outline and I/O.
 !!
 !!\subsection doc_ex2_code_inc Module Includes
@@ -141,7 +141,7 @@ END PROGRAM example2
 !!\section doc_ex2_input Input file
 !!
 !!Below is an input file which can be used with this example in a serial environment. The
-!!`lag_op_options` group has been added over the groups in \ref ex1 to set parameters used
+!!`lag_op_options` group has been added over the groups in \ref doc_api_ex1 to set parameters used
 !!by the multigrid preconditioner. In this case we are setting the smoother coefficient `df`
 !!and number of iterations `nu` used by the Jacobi smoother on each level.
 !!
