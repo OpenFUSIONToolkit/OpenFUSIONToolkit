@@ -5,7 +5,9 @@
 #------------------------------------------------------------------------------
 # MUG tests: opt-in semi-implicit velocity stabilization (xmhd_si, xmhd_si_sound,
 # xmhd_si_full) for the 3-D mixed H(curl)+grad(H1) xMHD module (xmhd.F90).
+import math
 import os
+import h5py
 import pytest
 from mug_testing import (
     test_dir, ALFVEN_TEMPLATE, alfven_setup, validate_alfven,
@@ -16,16 +18,106 @@ from OpenFUSIONToolkit.io import histfile
 from test_MUG_schur import write_schur_xml, schur_mg_xml
 
 
+SI_OPS_TEMPLATE = """
+&runtime_options
+ ppn=1
+ debug=0
+ test_run=T
+ use_petsc=F
+/
+
+&mesh_options
+ meshname='cube'
+ cad_type=92
+ nlevels=1
+ nbase=1
+ grid_order=1
+/
+
+&cube_options
+ mesh_type=1
+ ni=2,2,2
+ rscale=1.,1.,1.
+ shift=-0.5,-0.5,-0.5
+ ref_per={ref_per}
+/
+
+&test_si_ops_options
+ order=2
+ minlev=2
+ test_mode='{test_mode}'
+ dt_test={dt_test}
+/
+
+&xmhd_options
+ xmhd_jcb=T
+ xmhd_advec=T
+ xmhd_adv_den=T
+ xmhd_adv_temp=T
+ xmhd_hall=F
+ xmhd_ohmic=F
+ xmhd_visc_heat=F
+ xmhd_upwind=F
+ bbc='bc'
+ vbc='all'
+ nbc='d'
+ tbc='d'
+ dt={dt_test}
+ eta=1.E-2
+ nu_visc=1.E-2
+ d_dens=1.E-2
+ kappa_par=1.E-2
+ kappa_perp=1.E-2
+ mu_ion=2.
+ te_factor=1.
+ nsteps={nsteps}
+ rst_freq={rst_freq}
+ lin_tol=1.E-13
+ nl_tol=1.E-6
+ nclean=5000
+ maxextrap=1
+ ittarget=1000
+ xmhd_mfnk=F
+ xmhd_lin_bdf2=T
+ xmhd_lin_euler_start=T
+ xmhd_si={xmhd_si}
+ xmhd_si_sound={xmhd_si_sound}
+ xmhd_si_full=F
+/
+"""
+
+
 def read_results(filename):
     '''Read floating-point error values written one per line by a MUG wave test.'''
     with open(filename, 'r') as fid:
         return [float(line) for line in fid if line.strip()]
 
 
-def mean_lits_from_hist(filename='xmhd.hist'):
-    '''Return mean outer linear iterations per step from xmhd.hist.'''
-    hist = histfile(filename)
+def validate_high_cfl_run(dt_expected, nsteps, rst_file='xMHD_00005.rst', hist_file='xmhd.hist'):
+    '''Check finite fields, exact step count, final time, and zero hidden dt cuts; return mean lits.'''
+    berr, verr = read_results('alfven.results')
+    assert math.isfinite(berr) and math.isfinite(verr), "Non-finite Alfven wave errors"
+    hist = histfile(hist_file)
     lits = hist['lits']
+    times = hist['time']
+    assert len(lits) == nsteps, "Expected {0} accepted steps, got {1}".format(nsteps, len(lits))
+    assert all(l > 0 for l in lits), "Non-converged linear solve recorded in history: {0}".format(lits)
+    for key in ('men', 'ven', 'tflux', 'tcurr'):
+        assert all(math.isfinite(float(val)) for val in hist[key]), "Non-finite {0} in history".format(key)
+    for step_idx, t_val in enumerate(times):
+        t_exp = step_idx * dt_expected
+        assert abs(float(t_val) - t_exp) <= 1.0e-5 * dt_expected + 1.0e-15, (
+            "Hidden dt change detected at step {0}: t={1:.6e} vs expected {2:.6e}".format(
+                step_idx, float(t_val), t_exp))
+    with h5py.File(rst_file, 'r') as h5f:
+        t_final = float(h5f['t'][()].item())
+        dt_final = float(h5f['dt'][()].item())
+    t_final_exp = nsteps * dt_expected
+    assert math.isfinite(t_final) and abs(t_final - t_final_exp) <= 1.0e-6 * t_final_exp, (
+        "Final time mismatch: {0:.8e} vs expected {1:.8e}".format(t_final, t_final_exp))
+    assert math.isfinite(dt_final) and abs(dt_final - dt_expected) <= 1.0e-6 * dt_expected, (
+        "Final dt mismatch (hidden timestep reduction): {0:.8e} vs expected {1:.8e}".format(
+            dt_final, dt_expected))
     return float(sum(lits)) / float(len(lits))
 
 
@@ -183,18 +275,49 @@ def test_alfven_si_high_cfl_mpi(linear):
     xml = write_schur_xml(body)
     mf = not linear
     # Match effective jac_dt = 5e-5 between linear (BE/BDF2) and nonlinear CN (dt/2)
-    dt_val = '5.E-5' if linear else '1.E-4'
+    dt_val = 5.0e-5 if linear else 1.0e-4
+    dt_str = '5.E-5' if linear else '1.E-4'
     assert alfven_setup('hcurl', 1, 2, 2, 2, '0,2,2', linear=linear, mf=mf, xml=xml,
-                        dt=dt_val, nsteps=5, rst_freq=5, ittarget=1000,
+                        dt=dt_str, nsteps=5, rst_freq=5, ittarget=1000,
                         extra_options=' gmres_maxits=400\n')
-    lits_0 = mean_lits_from_hist()
+    lits_0 = validate_high_cfl_run(dt_val, 5)
     assert alfven_setup('hcurl', 1, 2, 2, 2, '0,2,2', linear=linear, mf=mf, xml=xml,
-                        dt=dt_val, nsteps=5, rst_freq=5, ittarget=1000,
+                        dt=dt_str, nsteps=5, rst_freq=5, ittarget=1000,
                         extra_options=' gmres_maxits=400\n xmhd_si=1.0\n')
-    lits_si = mean_lits_from_hist()
+    lits_si = validate_high_cfl_run(dt_val, 5)
     assert lits_si <= 50.0, "Expected low outer iterations with xmhd_si=1, got {0:.1f}".format(lits_si)
     assert lits_si < 0.5 * lits_0, "Expected >2x iteration reduction: s=0 ({0:.1f}) vs s=1 ({1:.1f})".format(
         lits_0, lits_si)
+
+
+#============================================================================
+# Operator-level verification: xmhd_si_full quadrature, residual/Jacobian FD,
+# and linear BDF2 history-state RHS check
+@pytest.mark.coverage
+def test_si_full_and_fd_ops():
+    '''Verify xmhd_si_full J0/grad(p0) terms via independent quadrature and residual/Jacobian FD sweep.'''
+    os.chdir(test_dir)
+    with open('oft.in', 'w+') as fid:
+        fid.write(SI_OPS_TEMPLATE.format(
+            ref_per='T,T,F', test_mode='ops', dt_test='2.E-5',
+            nsteps='0', rst_freq='10', xmhd_si='0.0', xmhd_si_sound='0.0',
+        ))
+    ok, stdout = run_OFT('./test_MUG_si_ops oft.in', 1, 120, return_stdout=True)
+    assert ok and ('SI_OPS_PASS' in stdout)
+
+
+@pytest.mark.linear
+@pytest.mark.coverage
+def test_si_bdf2_history_rhs():
+    '''Verify linear BDF2 modified-mass RHS K*(V^{n+1} - (4*V^n - V^{n-1})/3) on steps 2 and 3.'''
+    os.chdir(test_dir)
+    with open('oft.in', 'w+') as fid:
+        fid.write(SI_OPS_TEMPLATE.format(
+            ref_per='T,T,T', test_mode='bdf2', dt_test='5.E-6',
+            nsteps='3', rst_freq='1', xmhd_si='1.0', xmhd_si_sound='0.5',
+        ))
+    ok, stdout = run_OFT('./test_MUG_si_ops oft.in oft_in_xmhd.xml', 1, 120, return_stdout=True)
+    assert ok and ('SI_OPS_PASS' in stdout)
 
 
 #============================================================================
@@ -210,7 +333,7 @@ def test_si_negative_abort(opt_name):
             linear='F', dt='8.E-7', eta='1.e-3', nsteps='1',
             rst_freq='1', rst_ind='0', lin_tol='1.E-13',
             nclean='5000', maxextrap='2', ittarget='100',
-            mfnk='F', petsc='F', mesh_type=1, test_options='',
+            mfnk='F', petsc='F', mesh_type=1, debug=0, test_options='',
             rep_options=rep_options, plot_t0='.9e-5', rst_start='0', rst_end='1',
         ))
     assert run_OFT('./test_alfven oft.in', 1, 60, expect_abort='must be non-negative')

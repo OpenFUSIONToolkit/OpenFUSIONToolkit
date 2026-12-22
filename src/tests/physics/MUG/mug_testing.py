@@ -235,26 +235,18 @@ def mug_command(exe, nlevels, order, minlev, petsc=False, xml=None):
 
 
 def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,two_temp=False,
-<<<<<<< HEAD
-                periodic=True,xml=None,nparts=1,dt='1.e-6',nsteps=100,extra_options=''):
-=======
-                periodic=True,xml=None,nparts=1,debug=0,return_stdout=False,expect_abort=None):
->>>>>>> stage2-pr6-xmhd-block-schur
+                periodic=True,xml=None,nparts=1,dt='1.e-6',nsteps=100,extra_options='',debug=0,
+                return_stdout=False,expect_abort=None):
     '''Write the input for a traveling sound wave and run test_sound (`representation` 'hcurl') or test_sound_lag
     ('lagrange')
 
     `nu_mhd` gives the multigrid smoother iterations per level. Matrix-free Jacobian products (`mf`, nonlinear runs
     only) are finite-difference approximations, so the linear tolerance is relaxed. `periodic=False` replaces the
     triply periodic box by a box with walls (the wave is then no longer a solution, so errors are regression values
-<<<<<<< HEAD
     only), `xml` replaces the XML file of native runs, `nparts` sets the number of local partitions per process
     (`xmhd_nparts`), and `dt`, `nsteps`, and `extra_options` override the time step, step count, and extra namelist
-    entries.
-=======
-    only), `xml` replaces the XML file of native runs and `nparts` sets the number of local partitions per process
-    (`xmhd_nparts`). `debug` sets the OFT runtime debug verbosity, `return_stdout` also returns standard output,
-    and `expect_abort` asserts an expected `oft_abort` message.
->>>>>>> stage2-pr6-xmhd-block-schur
+    entries. `debug` sets the OFT runtime debug verbosity, `return_stdout` also returns standard output, and
+    `expect_abort` asserts an expected `oft_abort` message.
     '''
     exe, rep_options, timeout = {'hcurl': ('./test_sound', " bbc='bc'\n nu_visc=0.\n", 2000),
                                  'lagrange': ('./test_sound_lag', " bbc='bc'\n nu_visc=0.\n k_db=1.\n", 1000)}[representation]

@@ -139,7 +139,7 @@ end type oft_xmhd_massmatrix
 !------------------------------------------------------------------------------
 !> xMHD operator container
 !------------------------------------------------------------------------------
-type :: xmhd_ops
+type, public :: xmhd_ops
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: b1_bc => NULL() !< B-field BC flag (Curl)
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: b2_bc => NULL() !< B-field BC flag (Grad)
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: n_bc => NULL() !< Density BC flag
@@ -481,6 +481,8 @@ CLASS(oft_h1_fem), POINTER :: oft_hgrad => NULL()
 !------------------------------------------------------------------------------
 PUBLIC xmhd_run, oft_xmhd_push, oft_xmhd_pop, xmhd_driver_apply, xmhd_minlev
 PUBLIC xmhd_taxis, xmhd_plot, xmhd_probe_apply, xmhd_lin_run, xmhd_bnorm_force
+PUBLIC oft_xmhd_create, oft_xmhd_ops, xmhd_set_ops, jac_dt, xmhd_linear
+PUBLIC xmhd_si, xmhd_si_sound, xmhd_si_full, xmhd_si_ref, ML_xmhd_rep
 CONTAINS
 !------------------------------------------------------------------------------
 !> Read settings for extended MHD model from input files
@@ -506,9 +508,9 @@ CONTAINS
 !! | `xmhd_diss_centered=F` | Use time-centered dissipation terms for (V, Ti, Te) | bool |
 !! | `xmhd_lin_bdf2=T` | Linear runs only: use second-order BDF2 time integration (otherwise first-order backward Euler) | bool |
 !! | `xmhd_lin_euler_start=F` | Linear runs only: take one backward Euler step before BDF2, instead of using the initial condition for both BDF2 history levels (costs one extra preconditioner update) | bool |
-!! | `xmhd_si=0`        | Semi-implicit scale factor \f$ s \f$ for the magnetic velocity increment term \f$ s (\theta \Delta t)^2 W (V^{n+1}-V^n) \f$ (0 to disable). Pairs with `<pre type="block_schur">` for large-CFL robustness (see \ref doc_mug_xmhd_eqns_time) | real |
-!! | `xmhd_si_sound=0`  | Semi-implicit scale factor for the pressure (sound) part of the velocity increment term (requires `xmhd_adv_den` or `xmhd_adv_temp`; 0 to disable) | real |
-!! | `xmhd_si_full=F`   | Include sign-indefinite \f$ J_0 \times \f$ and \f$ \nabla p_0 \f$ terms in the semi-implicit operator (default keeps \f$ W \f$ positive semidefinite) | bool |
+!! | `xmhd_si=0`        | Semi-implicit scale factor \f$ s_A \f$ for the magnetic velocity stabilization term (0 to disable): adds \f$ K(V^{n+1}-V^n) \f$ in CN (\f$ \theta=1/2 \f$) and linear backward Euler (\f$ \theta=1 \f$), and \f$ K(V^{n+1}-(4V^n-V^{n-1})/3) \f$ in linear BDF2 (\f$ \theta=2/3 \f$), with \f$ K = (\theta\Delta t)^2 W_{\text{ref}} \f$ (see \ref doc_mug_xmhd_eqns_time) | real |
+!! | `xmhd_si_sound=0`  | Semi-implicit scale factor \f$ s_s \f$ for the pressure (sound) part of the velocity stabilization term (requires `xmhd_adv_den` or `xmhd_adv_temp`; 0 to disable) | real |
+!! | `xmhd_si_full=F`   | Include sign-indefinite \f$ J_0 \times \f$ and \f$ \nabla p_0 \f$ terms in the semi-implicit operator (with `xmhd_si_full=F` and non-negative effective coefficients, the added weak form \f$ W \f$ is symmetric positive semidefinite) | bool |
 !! | `bbc="bc"`         | Magnetic field boundary condition ("bc", "ic") | str(2) |
 !! | `vbc="all"`        | Velocity boundary condition ("all", "norm", "tang", "xml": per surface from `<vel_bc>`; velocity is always fixed in solid regions) | str(4) |
 !! | `nbc="d"`          | Density boundary condition ("d", "n", "x": per surface from `<den_bc>`) | str(1) |
@@ -3072,8 +3074,8 @@ END SUBROUTINE xmhd_si_coeffs
 !! \f[ c_a \left[ Q(\phi) \cdot Q(v) - \phi \cdot (J_0 \times Q(v)) \right]
 !!    + c_s (\nabla \cdot \phi) \left( \gamma_{\text{eff}} p_0 \nabla \cdot v + v \cdot \nabla p_0 \right) \f]
 !! with \f$ Q(v) = (B_0 \cdot \nabla) v - B_0 (\nabla \cdot v) \f$. The \f$ J_0 \f$ and
-!! \f$ \nabla p_0 \f$ terms are only included when `full` is true; otherwise the operator
-!! is symmetric positive semidefinite.
+!! \f$ \nabla p_0 \f$ terms are only included when `full` is true; otherwise, for non-negative
+!! coefficients, the added operator is symmetric positive semidefinite.
 !------------------------------------------------------------------------------
 SUBROUTINE xmhd_si_local(mloc,nce,rop,gop,B0,J0,gp0,dp0,ca,cs,full)
 TYPE(oft_local_mat), INTENT(inout) :: mloc(3,3) !< Local 3x3 velocity matrix blocks

@@ -365,23 +365,31 @@ Additional details:
    assembled only for the implicit solve, and the right-hand side uses the auxiliary fields from the
    previous step.
  - **Opt-in semi-implicit velocity stabilization (`xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`):** When
-   `xmhd_si>0` or `xmhd_si_sound>0` (default `0`, disabled), an \f$ O(\Delta t^2) \f$-consistent
-   parabolized ideal-MHD velocity increment is added to the momentum equation,
-   \f[ \left(\theta \Delta t\right)^2 W_{\text{ref}} \left( V^{n+1} - V^n \right) \f]
-   where \f$ \theta = 1/2 \f$ in Crank-Nicolson (\ref xmhd::xmhd_run "xmhd_run"), \f$ \theta = 2/3 \f$ in
-   linear BDF2, and \f$ \theta = 1 \f$ in linear backward Euler (\ref xmhd::xmhd_lin_run "xmhd_lin_run"),
-   with \f$ W_{\text{ref}} \f$ evaluated at the start-of-step state \f$ u^n \f$ (or equilibrium \f$ u_0 \f$
-   in linear runs). Its weak form is
+   `xmhd_si>0` or `xmhd_si_sound>0` (default `0`, disabled), a parabolized ideal-MHD velocity
+   operator \f$ K = (\theta \Delta t)^2 W_{\text{ref}} \f$ is added to the momentum equation.
+   For Crank-Nicolson (\ref xmhd::xmhd_run "xmhd_run", \f$ \theta = 1/2 \f$) and linear backward
+   Euler (\ref xmhd::xmhd_lin_run "xmhd_lin_run" with `xmhd_lin_bdf2=F` or the startup step of
+   `xmhd_lin_euler_start=T`, \f$ \theta = 1 \f$), this adds the velocity increment
+   \f[ K \left( V^{n+1} - V^n \right), \quad K = \left(\theta \Delta t\right)^2 W_{\text{ref}}, \f]
+   with \f$ W_{\text{ref}} \f$ evaluated at the start-of-step state \f$ u^n \f$ (or equilibrium
+   \f$ u_0 \f$ in linear runs). For linear BDF2 (\ref xmhd::xmhd_lin_run "xmhd_lin_run" with
+   `xmhd_lin_bdf2=T`, \f$ \theta = 2/3 \f$), the modified mass operator \f$ M + K \f$ is applied to
+   the BDF2 history combination \f$ H^n \f$, adding
+   \f[ K \left( V^{n+1} - H^n \right), \quad K = \left(\frac{2 \Delta t}{3}\right)^2 W_{\text{eq}},
+     \quad H^n = \frac{4 V^n - V^{n-1}}{3}, \f]
+   with \f$ W_{\text{eq}} \f$ evaluated at the equilibrium state \f$ u_0 \f$. In all cases the weak
+   form of \f$ W_{\text{ref}} \f$ is
    \f[ \int \frac{s_A}{\mu_0 m_i n_{\text{ref}}} \left[ Q(\phi) \cdot Q(v) - \phi \cdot (J_{\mu,\text{ref}} \times Q(v)) \right]
      + \frac{s_s}{m_i n_{\text{ref}}} (\nabla \cdot \phi) \left( \gamma_{\text{eff}} p_{\text{ref}} \nabla \cdot v + v \cdot \nabla p_{\text{ref}} \right) dV, \f]
    with \f$ Q(v) = (B_{\text{ref}} \cdot \nabla) v - B_{\text{ref}} (\nabla \cdot v) \f$, \f$ s_A = \f$ `xmhd_si`,
    \f$ s_s = \f$ `xmhd_si_sound`, and \f$ \gamma_{\text{eff}} = 1 \f$ (density only), \f$ \gamma - 1 \f$
    (temperature only), or \f$ \gamma \f$ (both). The sign-indefinite \f$ J_{\mu,\text{ref}} \f$ and
-   \f$ \nabla p_{\text{ref}} \f$ terms are omitted by default (`xmhd_si_full=F`) so \f$ W_{\text{ref}} \f$ is
-   symmetric positive semidefinite and preserves unconditional stability. Pairing `xmhd_si > 0` with
-   `<pre type="block_schur">` bounds the velocity Schur spectrum away from zero at extreme Alfven CFL numbers
-   (\f$ \mathrm{CFL}_A \gg 10 \f$), at the cost of dispersive phase slowing \f$ \Delta \omega / \omega \propto -s (\omega \Delta t)^2 \f$
-   for resolved waves.
+   \f$ \nabla p_{\text{ref}} \f$ terms are omitted by default (`xmhd_si_full=F`). With
+   `xmhd_si_full=F` and non-negative effective coefficients, the added magnetic and acoustic weak
+   forms are symmetric positive semidefinite. The complete velocity block includes the momentum
+   Jacobian and can be nonsymmetric, particularly with advection enabled. Use GMRES unless the
+   complete operator and preconditioner satisfy the requirements for CG. Stabilization can reduce
+   outer iterations at high Alfven CFL numbers and can change wave phase accuracy.
 
 \section doc_mug_xmhd_eqns_lag Lagrange-only variant
 
