@@ -262,10 +262,15 @@ For both 3-D xMHD models -- the mixed \f$ H(\text{curl}) + \nabla H^1 \f$ model 
 preconditioner separates the system into magnetic (\f$ B_c, B_g \f$ in \ref xmhd or
 \f$ B_x, B_y, B_z \f$ in \ref xmhd_lag, plus \f$ j_2 \f$ when hyper-resistivity is active),
 velocity (\f$ V_x, V_y, V_z \f$), and optional scalar (\f$ n, T \f$, plus \f$ T_e, n_2 \f$ when
-active) sub-blocks. The velocity block uses the SPD parabolized Schur complement
-\f$ S_V = J_{VV} + c (\theta \Delta t)^2 W(B_0, p_0) \f$ containing the Alfven and acoustic wave
-operators, allowing independent sub-block solvers or \f$ h+p \f$-multigrid on each physics block
-with either the native or PETSc linear algebra backend.
+active) sub-blocks. The velocity block uses the parabolized Schur complement
+\f$ S_V = J_{VV} + c (\theta \Delta t)^2 W(B_0, p_0) \f$ combining the velocity Jacobian
+\f$ J_{VV} \f$ with the symmetric positive semidefinite (for non-negative coefficients) parabolized
+Alfven and acoustic wave operator \f$ W(B_0, p_0) \f$, allowing independent sub-block solvers or
+\f$ h+p \f$-multigrid on each physics block with either the native or PETSc linear algebra backend.
+Because \f$ S_V \f$ adds the full velocity Jacobian \f$ J_{VV} \f$ (which includes advection,
+velocity-gradient, and boundary row terms that can break symmetry), the complete velocity operator
+is generally nonsymmetric; use `gmres` for general flows and reserve `cg` for cases where both the
+complete operator and its preconditioner satisfy CG symmetry and positive-definiteness assumptions.
 
 **XML Spec:** `<pre type="block_schur">` (inside `<xmhd>`)
 
@@ -280,13 +285,20 @@ with either the native or PETSc linear algebra backend.
 Each sub-block accepts any standard OFT solver/preconditioner (including `block_jacobi`,
 `add_schwarz` in graph or cell mode, `mg`, `lu`/`ilu`, and `<single_prec>T</single_prec>` for
 native FP32 direct/ILU sub-solvers). When `<pre type="mg">` is specified on a single-level mesh,
-it falls back to its `<smoother>` (or `<coarse>`) solver. If a sub-block element is omitted,
-default solvers are used: GMRES(4) + field-split block-Jacobi ILU (`nlocal=-1`) for \f$ J_{BB} \f$
-in \ref xmhd, or GMRES(4) + coupled block-Jacobi ILU (`nlocal=1`) for \f$ J_{BB} \f$ in
-\ref xmhd_lag (preserving cross-component \f$ \nabla \times \nabla \times B + \kappa_{db} \nabla \nabla \cdot B \f$
-coupling), GMRES(2) + field-split block-Jacobi ILU for \f$ J_{SS} \f$, and multigrid or GMRES(4) +
-coupled block-Jacobi ILU for \f$ S_V \f$. For extreme Alfven CFL numbers (\f$ \mathrm{CFL}_A \gg 10 \f$)
-in slow resistive/transport regimes, `<pre type="block_schur">` can be paired with the opt-in
+it falls back to its `<smoother>` (or `<coarse>`) solver. When `<pre type="mg">` is wrapped inside
+`<solver type="gmres">` or `<solver type="cg">` with the PETSc backend enabled, the outer Krylov
+wrapper defaults to OFT's native implementation (`native="T"`) because OFT's multilevel
+preconditioner (`oft_ml_precond`) and non-`oft_petsc_precond` single-level fallbacks (such as a
+`<smoother>` or `<coarse>` `<solver>`) cannot be attached directly to a PETSc KSP; PETSc matrices,
+vectors, smoothers, and coarse solvers are still used inside the multigrid hierarchy. Explicitly
+setting `native="F"` on a PETSc Krylov wrapper around an incompatible `<pre type="mg">` object
+aborts during XML setup. If a sub-block element is omitted, default solvers are used: GMRES(4) +
+field-split block-Jacobi ILU (`nlocal=-1`) for \f$ J_{BB} \f$ in \ref xmhd, or GMRES(4) + coupled
+block-Jacobi ILU (`nlocal=1`) for \f$ J_{BB} \f$ in \ref xmhd_lag (preserving cross-component
+\f$ \nabla \times \nabla \times B + \kappa_{db} \nabla \nabla \cdot B \f$ coupling), GMRES(2) +
+field-split block-Jacobi ILU for \f$ J_{SS} \f$, and multigrid or GMRES(4) + coupled block-Jacobi
+ILU for \f$ S_V \f$. For extreme Alfven CFL numbers (\f$ \mathrm{CFL}_A \gg 10 \f$) in slow
+resistive/transport regimes, `<pre type="block_schur">` can be paired with the opt-in
 semi-implicit velocity stabilization namelist options (`xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`
 in `xmhd_options`, see \ref doc_mug_xmhd_eqns_time). Keep `<sv_scale>` at its default `1.0` for
 general nonlinear transport and reconnection; on stiff resistive-edge, strongly anisotropic
