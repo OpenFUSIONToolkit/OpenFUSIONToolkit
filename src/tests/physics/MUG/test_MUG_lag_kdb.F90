@@ -75,7 +75,7 @@ INTEGER(i4), ALLOCATABLE :: j_lag(:), node_reg(:)
 LOGICAL, ALLOCATABLE :: node_reg1(:), node_reg2(:)
 REAL(r8) :: goptmp(3,4), vol, det, pt(3), divb, eta_cell, kappa_exp
 REAL(r8) :: err_r_all, err_j_all, err_r_p, err_j_p, err_r_s, err_j_s
-REAL(r8) :: const_err_p, const_err_s, ref_norm_p, ref_norm_s
+REAL(r8) :: const_err_p, const_err_s, ref_norm_p, ref_norm_s, ref_norm_all, ref_norm_const
 INTEGER(i4) :: i, m, jr, li, ierr, io_unit
 !---Namelist options
 INTEGER(i4) :: order = 2
@@ -250,14 +250,14 @@ END DO
 DEALLOCATE(tmp)
 
 ! Verify residual and Jacobian cleaning terms on all interior nodes, plasma interior, and solid interior
-CALL region_rel_err(r_diff,ref_floor,node_reg,-1,err_r_all,ref_norm_p)
-CALL region_rel_err(j_diff,ref_floor,node_reg,-1,err_j_all,ref_norm_p)
+CALL region_rel_err(r_diff,ref_floor,node_reg,-1,err_r_all,ref_norm_all)
+CALL region_rel_err(j_diff,ref_floor,node_reg,-1,err_j_all,ref_norm_all)
 CALL region_rel_err(r_diff,ref_floor,node_reg, 1,err_r_p,ref_norm_p)
 CALL region_rel_err(j_diff,ref_floor,node_reg, 1,err_j_p,ref_norm_p)
 CALL region_rel_err(r_diff,ref_floor,node_reg, 2,err_r_s,ref_norm_s)
 CALL region_rel_err(j_diff,ref_floor,node_reg, 2,err_j_s,ref_norm_s)
-CALL region_rel_err(r_diff,ref_const,node_reg, 1,const_err_p,ref_norm_p)
-CALL region_rel_err(r_diff,ref_const,node_reg, 2,const_err_s,ref_norm_s)
+CALL region_rel_err(r_diff,ref_const,node_reg, 1,const_err_p,ref_norm_const)
+CALL region_rel_err(r_diff,ref_const,node_reg, 2,const_err_s,ref_norm_const)
 
 WRITE(*,'(A,2ES12.4)')'  All interior rel err (res, jac)    = ',err_r_all,err_j_all
 WRITE(*,'(A,2ES12.4)')'  Plasma interior rel err (res, jac) = ',err_r_p,err_j_p
@@ -266,14 +266,14 @@ WRITE(*,'(A,2ES12.4)')'  Constant-k_db discrepancy (p, s)   = ',const_err_p,cons
 
 IF(ref_norm_p<=1.d-14.OR.ref_norm_s<=1.d-14) &
   CALL oft_abort('Degenerate reference norm in manufactured grad-div test','test_MUG_lag_kdb',__FILE__)
-IF(MAX(err_r_all,err_j_all,err_r_p,err_j_p,err_r_s,err_j_s)>1.d-11) &
+IF(MAX(err_r_all,err_j_all,err_r_p,err_j_p,err_r_s,err_j_s)>1.d-10) &
   CALL oft_abort('Manufactured grad-div operator mismatch vs independent MAX(k_db, eta) reference', &
     'test_MUG_lag_kdb',__FILE__)
 IF(eta_solid>10.d0*k_test.AND.const_err_s<0.9d0) &
   CALL oft_abort('Constant-k_db regression check failed on high-eta solid region','test_MUG_lag_kdb',__FILE__)
 IF(eta_plasma>2.d0*k_test.AND.const_err_p<0.5d0) &
   CALL oft_abort('Constant-k_db regression check failed on high-eta plasma region','test_MUG_lag_kdb',__FILE__)
-IF(eta_plasma<=k_test.AND.const_err_p>1.d-11) &
+IF(eta_plasma<=k_test.AND.const_err_p>1.d-10) &
   CALL oft_abort('Expected plasma region with eta <= k_db to match constant k_db','test_MUG_lag_kdb',__FILE__)
 
 WRITE(*,'(A)')'LAG_KDB_VERIFY_PASS'

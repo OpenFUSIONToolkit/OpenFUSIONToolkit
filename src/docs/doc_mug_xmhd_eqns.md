@@ -391,7 +391,8 @@ Additional details:
    with complete perturbed induction
    \f[ Q(v) = (B_{\text{ref}} \cdot \nabla) v - B_{\text{ref}} (\nabla \cdot v) - (v \cdot \nabla) B_{\text{ref}}, \f]
    where \f$ \nabla B_{\text{ref}} \f$ is evaluated from the \f$ L^2 \f$ projection of
-   \f$ B_{\text{ref}} \f$ onto the vector Lagrange space, \f$ s_A = \f$ `xmhd_si`,
+   \f$ B_{\text{ref}} \f$ onto the vector Lagrange space in \ref xmhd (and directly from the vector
+   Lagrange basis gradients in \ref xmhd_lag), \f$ s_A = \f$ `xmhd_si`,
    \f$ s_s = \f$ `xmhd_si_sound`, and \f$ \gamma_{\text{eff}} = 1 \f$ (density only),
    \f$ \gamma - 1 \f$ (temperature only), or \f$ \gamma \f$ (both).
    The \f$ J_{\mu,\text{ref}} \f$ and \f$ \nabla p_{\text{ref}} \f$ terms are omitted by default
@@ -458,15 +459,23 @@ The Lagrange-only variant (\ref xmhd_lag) solves the system above, with the same
 discretization (including `xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`, `ew_forcing`, `lin_rtol`,
 and `<pre type="block_schur">`), and boundary conditions, but represents the magnetic field using
 vector Lagrange elements (the same basis as \f$ V \f$). The differences are:
- - As the nodal magnetic field is not divergence free by construction, a divergence cleaning term is
-   added to the induction equation (including solid regions)
-   \f[ \frac{\partial B}{\partial t} = - \nabla \times E + \kappa_{db} \nabla \nabla \cdot B \f]
-   where \f$ \kappa_{db} = \max(\mathrm{k\_db}, \eta) \f$ when `k_db > 0` (m^2/s, default 1; `k_db <= 0`
-   disables cleaning). Flooring \f$ \kappa_{db} \f$ at the local resistivity prevents curl-curl / grad-div
-   conditioning loss across sharp spatial resistivity jumps. The term is integrated by parts with the
-   boundary term dropped and is always time-centered. The periodic divergence cleaning of \ref xmhd is not
-   used (`nclean` is ignored), and the divergence error \f$ \int (\nabla \cdot B)^2 dV \f$ is always computed
-   and reported (`xmhd_monitor_div` is ignored).
+ - As the nodal magnetic field is not divergence free by construction, a parabolic divergence
+   cleaning term (Dedner et al. 2002, *J. Comput. Phys.* **175**, 645) is added to the induction
+   equation (including solid regions)
+   \f[ \frac{\partial B}{\partial t} = - \nabla \times E + \nabla (\kappa_{db} \nabla \cdot B) \f]
+   where \f$ \kappa_{db} = \max(\mathrm{k\_db}, \eta) \f$ when `k_db > 0` (m^2/s, default 1) and
+   \f$ \kappa_{db} = 0 \f$ when `k_db <= 0` (disabling cleaning), independent of preconditioner
+   choice. Flooring \f$ \kappa_{db} \f$ at the local resistivity \f$ \eta \f$ is a **conditioning
+   floor** that prevents curl-curl / grad-div spectral imbalance across sharp spatial resistivity
+   jumps (for example, high-resistivity solid/vacuum regions or low-temperature Spitzer layers);
+   it is not a divergence-cleaning sizing rule. In plasma regions where \f$ \eta \ll \mathrm{k\_db} \f$,
+   size `k_db` from the mesh spacing and timestep, typically \f$ \Delta t \, \kappa_{db} / h^2 \sim 1\text{--}10 \f$
+   (Sovinec et al. 2004, *J. Comput. Phys.* **195**, 355). The term is integrated by parts with the
+   boundary term dropped and is always time-centered; it dissipates magnetic energy at rate
+   \f$ \int \kappa_{db} (\nabla \cdot B)^2 / \mu_0 \, dV \f$, which is not returned to internal
+   energy. The periodic divergence cleaning of \ref xmhd is not used (`nclean` is ignored), and the
+   divergence error \f$ \int (\nabla \cdot B)^2 dV \f$ is always computed and reported
+   (`xmhd_monitor_div` is ignored).
  - The magnetic field boundary condition (`bbc`) is applied to the nodal field: `bbc='bc'` holds the normal
    component of \f$ B \f$ fixed, and `bbc='ic'` holds the tangential components fixed, on the boundary. On the
    axis of rotationally periodic (revolved) meshes the components normal to the axis are held fixed, as for
@@ -476,11 +485,10 @@ vector Lagrange elements (the same basis as \f$ V \f$). The differences are:
  - The hyper-resistivity terms (`eta_hyper>0`), which use an auxiliary H(Curl) field \f$ J_2 \f$ with the
    Lagrange magnetic field, have not been verified against \ref xmhd.
 
-\note **Divergence cleaning behavior change (`k_db`):** Earlier versions of \ref xmhd_lag applied `k_db` as
-a spatially uniform constant everywhere. When `k_db > 0`, \ref xmhd_lag now evaluates the local cleaning
-diffusivity as \f$ \kappa_{db} = \max(\mathrm{k\_db}, \eta) \f$. This affects runs with `k_db > 0` in
-regions where the local resistivity exceeds `k_db` (for example, high-resistivity solid/vacuum-like regions
-or low-temperature Spitzer layers), preventing curl-curl / grad-div conditioning degradation while leaving
-regions with \f$ \eta \le \mathrm{k\_db} \f$ unchanged. Setting `k_db <= 0` continues to disable divergence
-cleaning, and the effective coefficient is a property of the discrete equations independent of preconditioner
-choice.
+\warning **Re-entrant boundary edges:** For domains with re-entrant boundary edges (interior angle
+\f$ > 180^\circ \f$, such as ports, steps, or sharp limiter corners), use the
+\f$ H(\mathrm{curl}) + \nabla H^1 \f$ model (\ref xmhd) rather than \ref xmhd_lag. Continuous nodal
+Lagrange elements with plain grad-div divergence cleaning cannot converge to singular magnetic
+fields at re-entrant edges (Costabel & Dauge 2002, *Numer. Math.* **93**, 239), and the
+\f$ \max(\mathrm{k\_db}, \eta) \f$ conditioning floor keeps \f$ \kappa_{db} > 0 \f$ there whenever
+`k_db > 0`.

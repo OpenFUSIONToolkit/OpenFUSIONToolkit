@@ -321,6 +321,8 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
         rep_options += " temp_scale={0}\n".format(temp_scale)
     if eta_hyper is not None:
         rep_options += " eta_hyper={0}\n".format(eta_hyper)
+        if representation == 'lagrange':
+            test_options += " use_hcurl=T\n"
     if extra_options:
         rep_options += extra_options
     if monitor_div:

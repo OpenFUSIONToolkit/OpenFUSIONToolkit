@@ -26,12 +26,14 @@ USE fem_utils, ONLY: diff_interp
 USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: lag_setup_interp, oft_lag_vproject, &
   oft_lag_vgetmop, oft_lag_vrinterp
+USE oft_hcurl_basis, ONLY: oft_hcurl_setup
+USE oft_hcurl_operators, ONLY: hcurl_setup_interp
 !---Physics
 USE oft_vector_inits, ONLY: uniform_field
 USE diagnostic, ONLY: vec_energy
 USE mhd_utils, ONLY: mu0, proton_mass
 USE xmhd_lag, ONLY: xmhd_run, xmhd_plot, xmhd_minlev, xmhd_taxis, xmhd_lin_run, &
-  xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange
+  xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, xmhd_ML_hcurl
 USE test_phys_helpers, ONLY: alfven_eig
 IMPLICIT NONE
 !---Lagrange mass matrix solver
@@ -55,8 +57,9 @@ INTEGER(i4) :: minlev = 1
 REAL(r8) :: delta = 1.d-4
 REAL(r8) :: v_alf = 1.d4
 LOGICAL :: linear = .FALSE.
+LOGICAL :: use_hcurl = .FALSE.
 REAL(r8) :: escale = -1.d0
-NAMELIST/test_alfven_options/order,minlev,delta,linear,escale
+NAMELIST/test_alfven_options/order,minlev,delta,linear,escale,use_hcurl
 !------------------------------------------------------------------------------
 ! Initialize enviroment
 !------------------------------------------------------------------------------
@@ -76,6 +79,11 @@ ALLOCATE(xmhd_ML_lagrange,xmhd_ML_vlagrange)
 !---Lagrange
 CALL oft_lag_setup(mg_mesh,order,xmhd_ML_lagrange,ML_vlag_obj=xmhd_ML_vlagrange,minlev=minlev)
 CALL lag_setup_interp(xmhd_ML_lagrange)
+IF(use_hcurl)THEN
+  ALLOCATE(xmhd_ML_hcurl)
+  CALL oft_hcurl_setup(mg_mesh,order,xmhd_ML_hcurl,minlev=minlev)
+  CALL hcurl_setup_interp(xmhd_ML_hcurl)
+END IF
 !------------------------------------------------------------------------------
 ! Create Lagrange metric solver
 !------------------------------------------------------------------------------
