@@ -61,7 +61,7 @@ TYPE, BIND(C) :: tokamaker_settings_type
   INTEGER(KIND=c_int) :: lcfs_rule = 1 !< Rule for the plasma integrals at the LCFS (0 -> point test, 1 -> cut-cell quadrature)
   INTEGER(KIND=c_int) :: aa_depth = 5 !< Depth of Anderson acceleration for NL fixed-point iteration (0 -> disabled, at most
   !! @ref oft_gs::gs_aa_max_depth; see \ref doc_gs_main_anderson)
-  REAL(KIND=c_double) :: urf = 0.3d0 !< Under-relaxation factor for NL fixed-point iteration
+  REAL(KIND=c_double) :: urf = 0.2d0 !< Under-relaxation factor for NL fixed-point iteration
   REAL(KIND=c_double) :: nl_tol = 1.d-6 !< Convergence tolerance for NL solver
   REAL(KIND=c_double) :: rmin = 0.d0 !< Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
   REAL(KIND=c_double) :: lim_zmax = 1.d99 !< Maximum vertical range for limiter points, can be used to exclude complex diverter regions (see \ref doc_tokamaker_model_options_lim)

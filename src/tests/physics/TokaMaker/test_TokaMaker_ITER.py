@@ -8,7 +8,8 @@ import os
 import pytest
 import numpy as np
 from tokamaker_testing import (mp_run, validate_dict, validate_eqdsk, validate_ifile, ifile_errors, ITER_eq_dict, test_dir,
-                               create_ITER_mesh, setup_ITER_gs, set_ITER_constraints, solve_ITER_eq, ifile_q_geom)
+                               create_ITER_mesh, setup_ITER_gs, setup_ITER_case, set_ITER_constraints, solve_ITER_eq,
+                               ifile_q_geom)
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 
@@ -149,15 +150,10 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
 def run_ITER_anderson(fe_order,mp_q):
     # Solve the reference equilibrium from the same initial guess with plain Picard iteration and with
     # Anderson acceleration, returning both iteration counts and the relative differences of global quantities
-    try:
-        create_ITER_mesh(1.0)
-    except Exception as e:
-        print(e)
+    mygs = setup_ITER_case(1.0,fe_order)
+    if mygs is None:
         mp_q.put(None)
         return
-    myOFT = OFT_env(nthreads=-1)
-    mygs = setup_ITER_gs(myOFT,fe_order)
-    set_ITER_constraints(mygs)
     nl_its = {}
     stats = {}
     for aa_depth in (0, 5):
@@ -189,9 +185,15 @@ def run_ITER_anderson(fe_order,mp_q):
 def test_ITER_anderson(order):
     '''Anderson acceleration of the Picard iteration (`aa_depth`): the ITER equilibrium converges in fewer iterations
     to the same solution as plain Picard iteration (global quantities within the nonlinear tolerance) and matches the
-    reference values'''
+    reference values
+
+    With `aa_depth = 0` the iteration count is that of the plain under-relaxed Picard iteration used before
+    acceleration was added (24 for order 2, 23 for order 3, on Linux x86-64; one more or less is allowed, as the order 3
+    iteration stops with a residual within 7% of the tolerance), against 11 to 12 with acceleration.
+    '''
     results = mp_run(run_ITER_anderson,(order,),timeout=90)
     assert results is not None
+    assert abs(results[0]['nl_its_picard']-{2: 24, 3: 23}[order]) <= 1, results[0]['nl_its_picard']
     assert results[0]['nl_its_aa'] > 0
     assert results[0]['nl_its_aa'] < results[0]['nl_its_picard']
     for key in ('Ip', 'W_MHD', 'q_0', 'q_95', 'l_i', 'kappa', 'beta_pol'):
@@ -202,61 +204,6 @@ def test_ITER_anderson(order):
     assert validate_dict(results,exp_dict)
     # The largest depth allowed (`gs_aa_max_depth`) converges
     assert 0 < results[0]['nl_its_aa_max'] < results[0]['nl_its_picard']
-
-
-# Plain Picard iteration (aa_depth = 0) on the ITER reference case, from upstream main before Anderson acceleration
-# was added (908e12c, Linux x86-64 build)
-ITER_picard_ref = {
-    2: {'nl_its': 24, 'Ip': 15599997.575578501, 'W_MHD': 242986103.18114322, 'q_0': 0.8232155456262024,
-        'q_95': 2.760416433720309, 'l_i': 0.9053431180692244, 'kappa': 1.8728406536913054},
-    3: {'nl_its': 23, 'Ip': 15599995.79616127, 'W_MHD': 242986560.68227932, 'q_0': 0.8232515896629431,
-        'q_95': 2.760289115437281, 'l_i': 0.9053567430951585, 'kappa': 1.8728145948003307}
-}
-# Relative tolerances, about 5x the largest difference from the reference found on 9 meshes made from ITER geometry
-# perturbed by up to 5E-15 (relative); the mesh itself changes with such perturbations, and so between platforms
-ITER_picard_tol = {'Ip': 1.E-8, 'W_MHD': 5.E-5, 'q_0': 1.E-3, 'q_95': 1.E-4, 'l_i': 2.E-4, 'kappa': 3.E-5}
-
-
-def run_ITER_picard_reference(fe_order,mp_q):
-    try:
-        create_ITER_mesh(1.0)
-    except Exception as e:
-        print(e)
-        mp_q.put(None)
-        return
-    myOFT = OFT_env(nthreads=-1)
-    mygs = setup_ITER_gs(myOFT,fe_order)
-    set_ITER_constraints(mygs)
-    mygs.settings.aa_depth = 0
-    mygs.update_settings()
-    try:
-        EQ_obj, nl_its = solve_ITER_eq(mygs)
-    except ValueError:
-        mp_q.put(None)
-        return
-    results = {key: EQ_obj.get_stats(li_normalization='ITER')[key] for key in ('Ip', 'W_MHD', 'q_0', 'q_95', 'l_i', 'kappa')}
-    results['nl_its'] = nl_its
-    mp_q.put([results])
-    oftpy_dump_cov()
-
-
-@pytest.mark.parametrize("order", (2,3))
-def test_ITER_picard_reference(order):
-    '''With `aa_depth = 0` the solver reproduces the plain under-relaxed Picard iteration used before Anderson
-    acceleration was added
-
-    The iteration count identifies the iteration: the plain iteration takes 24 (order 2) and 23 (order 3) iterations,
-    the accelerated one (depths 3 to 7) 11 to 12. One iteration more or less is allowed, as the order 3 iteration stops
-    with a residual within 7% of the tolerance. The values only check that the equilibrium is the same. The ITER mesh
-    is generated for each run and changes with the last bits of its input (on macOS ARM it differs from the Linux x86-64
-    mesh), which moves the values by up to 3E-4 (`q_0`, order 2) between meshes while the iteration count is unchanged.
-    '''
-    results = mp_run(run_ITER_picard_reference,(order,),timeout=90)
-    assert results is not None
-    exp = ITER_picard_ref[order]
-    assert abs(results[0]['nl_its']-exp['nl_its']) <= 1, results[0]['nl_its']
-    errs = {key: abs(results[0][key]-val)/abs(val) for key, val in exp.items() if key != 'nl_its'}
-    assert all(errs[key] < ITER_picard_tol[key] for key in errs), errs
 
 
 def ITER_consistency(mygs):
@@ -274,9 +221,10 @@ def ITER_consistency(mygs):
     return np.linalg.norm(psi-psi_lin)/np.linalg.norm(psi)
 
 
-def ITER_anderson_compare(mygs,solve_fun):
+def ITER_anderson_compare(mygs,solve_fun,consistency=False):
     '''Solve with tightly converged Picard iteration (reference), Picard and Anderson acceleration at the default
-    tolerance, returning iteration counts, flux consistency and relative differences from the reference'''
+    tolerance, returning iteration counts, relative differences from the reference and (if `consistency`) the flux
+    consistency of the reference and accelerated solutions'''
     results = {}
     out = {}
     for name, aa_depth, nl_tol in (('ref', 0, 1.E-11), ('picard', 0, 1.E-6), ('aa', 5, 1.E-6)):
@@ -288,7 +236,8 @@ def ITER_anderson_compare(mygs,solve_fun):
         psi = mygs.get_psi(False)
         coil_currents, _ = mygs.get_coil_currents()
         out[name] = (psi, np.array([coil_currents[key] for key in sorted(coil_currents)]))
-        results['consistency_' + name] = ITER_consistency(mygs)
+        if consistency and (name != 'picard'):
+            results['consistency_' + name] = ITER_consistency(mygs)
     for name in ('picard', 'aa'):
         results['psi_err_' + name] = np.linalg.norm(out[name][0]-out['ref'][0])/np.linalg.norm(out['ref'][0])
         results['coil_err_' + name] = np.max(np.abs(out[name][1]-out['ref'][1]))/np.max(np.abs(out['ref'][1]))
@@ -297,21 +246,16 @@ def ITER_anderson_compare(mygs,solve_fun):
 
 def run_ITER_anderson_R0(fe_order,mp_q):
     # Hard O-point radius target with fitted coils: the vacuum flux enters the next fit and is accelerated
-    try:
-        create_ITER_mesh(1.0)
-    except Exception as e:
-        print(e)
+    mygs = setup_ITER_case(1.0,fe_order)
+    if mygs is None:
         mp_q.put(None)
         return
-    myOFT = OFT_env(nthreads=-1)
-    mygs = setup_ITER_gs(myOFT,fe_order)
-    set_ITER_constraints(mygs)
     mygs.set_targets(Ip=15.6E6, R0=6.3)
     def solve_fun():
         _, nl_its = solve_ITER_eq(mygs)
         return nl_its
     try:
-        results = ITER_anderson_compare(mygs,solve_fun)
+        results = ITER_anderson_compare(mygs,solve_fun,consistency=True)
         results['R0'] = mygs.o_point[0]
     except ValueError:
         mp_q.put(None)
@@ -339,15 +283,10 @@ def test_ITER_anderson_R0(order):
 
 def run_ITER_anderson_eddy(fe_order,mp_q):
     # Time-dependent shape fit with wall eddy currents: the eddy flux enters the next fit and is accelerated
-    try:
-        create_ITER_mesh(1.0)
-    except Exception as e:
-        print(e)
+    mygs = setup_ITER_case(1.0,fe_order)
+    if mygs is None:
         mp_q.put(None)
         return
-    myOFT = OFT_env(nthreads=-1)
-    mygs = setup_ITER_gs(myOFT,fe_order)
-    set_ITER_constraints(mygs)
     mygs.settings.aa_depth = 0
     mygs.update_settings()
     try:

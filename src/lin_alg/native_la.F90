@@ -438,7 +438,7 @@ INTERFACE native_matrix_share
   MODULE PROCEDURE native_matrix_share_comp
 END INTERFACE native_matrix_share
 !---Declare public entities
-public native_vector_cast, native_cvector_cast, native_matrix_cast, native_cmatrix_cast
+public native_vector_cast, native_cvector_cast, native_matrix_cast, native_cmatrix_cast, native_vector_create_local
 public partition_graph, native_matrix_setup_full
 public native_vector_slice_push, native_vector_slice_pop
 PUBLIC native_pattern_create, native_pattern_retain, native_pattern_release
@@ -466,6 +466,31 @@ select type(source)
 end select
 DEBUG_STACK_POP
 end FUNCTION native_vector_cast
+!---------------------------------------------------------------------------------
+!> Create a local @ref oft_native_vector of length `n`, with all values zero
+!!
+!! The vector is not shared between processes (all entries are owned and none are on boundaries), as for vectors
+!! of a local problem on each process.
+!---------------------------------------------------------------------------------
+SUBROUTINE native_vector_create_local(vec,n)
+CLASS(oft_vector), POINTER, INTENT(out) :: vec !< New vector
+INTEGER(i4), INTENT(in) :: n !< Number of values
+DEBUG_STACK_PUSH
+ALLOCATE(oft_native_vector::vec)
+SELECT TYPE(this=>vec)
+  CLASS IS(oft_native_vector)
+    this%n=n; this%ng=n
+    this%nslice=n
+    ALLOCATE(this%v(n))
+    this%v=0.d0
+    ALLOCATE(this%stitch_info)
+    ALLOCATE(this%stitch_info%be(n))
+    this%stitch_info%full=.TRUE.
+    this%stitch_info%nbe=0
+    this%stitch_info%be=.FALSE.
+END SELECT
+DEBUG_STACK_POP
+END SUBROUTINE native_vector_create_local
 !---------------------------------------------------------------------------------
 !> Get the ownership weights of a seam for reductions over owned entries
 !!

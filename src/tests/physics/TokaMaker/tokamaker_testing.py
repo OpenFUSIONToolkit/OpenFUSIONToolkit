@@ -344,19 +344,28 @@ def solve_ITER_eq(mygs):
     return mygs.solve(return_its=True)
 
 
+def setup_ITER_case(mesh_resolution,fe_order):
+    '''Build the ITER mesh and return a TokaMaker object on it with the reference constraints set (see
+    `set_ITER_constraints`), or `None` if meshing fails'''
+    try:
+        create_ITER_mesh(mesh_resolution)
+    except Exception as e:
+        print(e)
+        return None
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,fe_order)
+    set_ITER_constraints(mygs)
+    return mygs
+
+
 def solve_ITER_reference(mesh_resolution,fe_order):
     '''Build the ITER mesh and solve the reference equilibrium, returning the TokaMaker object and equilibrium
 
     Returns `(None, None)` if meshing or the solve fails.
     '''
-    try:
-        create_ITER_mesh(mesh_resolution)
-    except Exception as e:
-        print(e)
+    mygs = setup_ITER_case(mesh_resolution,fe_order)
+    if mygs is None:
         return None, None
-    myOFT = OFT_env(nthreads=-1)
-    mygs = setup_ITER_gs(myOFT,fe_order)
-    set_ITER_constraints(mygs)
     try:
         EQ_obj, _ = solve_ITER_eq(mygs)
     except ValueError:

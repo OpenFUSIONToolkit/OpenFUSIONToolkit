@@ -5,6 +5,7 @@
 #------------------------------------------------------------------------------
 # TokaMaker tests: setup-only settings cannot be changed after setup_model(), but can after reset()
 import os
+import re
 import pytest
 import numpy as np
 from tokamaker_testing import mp_run
@@ -70,9 +71,15 @@ def run_setup_settings_case(mp_q):
     # Other settings can still be changed after setup
     try_settings(mygs,results,'changeable',{'mode': 1, 'lcfs_rule': 1, 'rmin': 0.01, 'nl_tol': 1.E-7, 'maxits': 50,
                                             'aa_depth': 5})
-    # Anderson acceleration depth must be an integer from 0 to the compiled maximum (10)
-    try_settings(mygs,results,'aa_depth_max',{'aa_depth': 10})
-    for val in (-1, 2.5, True, 11, 2**31):
+    # Anderson acceleration depth must be an integer from 0 to the compiled maximum (`gs_aa_max_depth`, 10 by default),
+    # which the library names when rejecting a larger depth
+    try_settings(mygs,results,'aa_depth_large',{'aa_depth': 2**31-1})
+    match = re.search(r'must be between 0 and (\d+)', results['aa_depth_large'][1]) if results['aa_depth_large'] else None
+    results['aa_depth_limit'] = int(match.group(1)) if match else None
+    if match:
+        try_settings(mygs,results,'aa_depth_max',{'aa_depth': results['aa_depth_limit']})
+        try_settings(mygs,results,'aa_depth_over',{'aa_depth': results['aa_depth_limit']+1})
+    for val in (-1, 2.5, True, 2**31):
         try_settings(mygs,results,'aa_depth_{0}'.format(val),{'aa_depth': val})
     # After reset() a new setup uses new values (mirror mode with the limiter point from a file)
     mygs.reset()
@@ -121,6 +128,8 @@ def test_setup_only_settings():
     # Settings that are not setup-only can be changed
     assert results['changeable'] is None
     assert results['changeable_restored'] is None
+    assert results['aa_depth_limit'] is not None, results['aa_depth_large']
+    assert results['aa_depth_limit'] >= 5
     assert results['aa_depth_max'] is None
     for val in (-1, 2.5, True, 2**31):
         key = 'aa_depth_{0}'.format(val)
@@ -129,9 +138,8 @@ def test_setup_only_settings():
         assert 'aa_depth' in results[key][1], key
         assert results[key+'_restored'] is None, key
     # Depths past the compiled maximum are rejected by the library (like other errors from update_settings())
-    assert results['aa_depth_11'] is not None
-    assert 'must be between 0 and 10' in results['aa_depth_11'][1]
-    assert results['aa_depth_11_restored'] is None
+    assert results['aa_depth_over'] is not None
+    assert results['aa_depth_over_restored'] is None
     # The new setup after reset() used mirror mode (no mesh limiters) and the point from the limiter file,
     # matching the WHAM limiter point test
     assert np.allclose(results['lim_point'],WHAM_LIM_PT[0])

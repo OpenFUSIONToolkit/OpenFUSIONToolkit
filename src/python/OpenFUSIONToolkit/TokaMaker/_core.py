@@ -235,13 +235,13 @@ class tokamaker_settings:
         self.trace_type = 3
         ## Rule for the plasma source and the plasma integrals in cells crossed by the LCFS (1 -> cut-cell quadrature:
         ## integrate over the part of each cell inside the LCFS, continuous in \f$ \psi \f$; 0 -> test each
-        ## quadrature point, the rule before cut cells; see \ref doc_gs_main_lcfs)
+        ## quadrature point, the rule of v26.9 and earlier; see \ref doc_gs_main_lcfs)
         self.lcfs_rule = 1
         ## Under-relaxation factor for NL fixed-point iteration: weight kept on the previous flux in a plain Picard step
         ## (see \ref doc_gs_main_anderson_settings)
         self.urf = 0.2
         ## Depth of Anderson acceleration for NL fixed-point iteration (default 5; 0 -> disabled, plain under-relaxed
-        ## Picard iteration as in earlier versions; at most 10, `gs_aa_max_depth` in grad_shaf.F90; see
+        ## Picard iteration as in v26.12 and earlier; at most 10, `gs_aa_max_depth` in grad_shaf.F90; see
         ## \ref doc_gs_main_anderson)
         self.aa_depth = 5
         ## Convergence tolerance for NL solver
@@ -1161,6 +1161,9 @@ class TokaMaker():
     def solve(self, vacuum=False, return_its=False):
         '''! Solve G-S equation with specified constraints, profiles, etc.
 
+        The nonlinear iteration is an accelerated Picard iteration (see \ref doc_gs_main_anderson, including which
+        equilibria it can reach).
+
         @param vacuum Perform vacuum solve? Plasma-related targets (eg. `Ip`) will be ignored.
         @param return_its Return the number of nonlinear iterations?
         @result Equilibrium object
@@ -1709,6 +1712,10 @@ class TokaMaker():
 
     def set_psi_dt(self,psi0,dt,coil_currents=None,coil_voltages=None):
         '''! Set reference poloidal flux and time step for eddy currents in .solve()
+
+        Each solve is then an implicit (backward Euler) step. Without vertical control (fixed coil currents) the step
+        follows a vertical instability only for time steps well below its growth time; longer steps damp it, so an
+        unstable plasma can appear stationary (see \ref doc_gs_main_anderson_convergence).
 
         @param psi0 Reference poloidal flux at t-dt (unnormalized)
         @param dt Time since reference poloidal flux

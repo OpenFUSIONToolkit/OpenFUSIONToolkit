@@ -33,6 +33,7 @@ USE oft_solver_base, ONLY: oft_solver, oft_eigsolver, oft_solver_bc
 USE oft_solver_utils, ONLY: create_diag_pre, create_cg_solver
 USE oft_native_solvers, ONLY: oft_native_cg_eigsolver
 USE oft_lu, ONLY: oft_lusolver, lapack_matinv
+USE oft_anderson_mod, ONLY: oft_anderson
 !
 USE fem_base, ONLY: oft_ml_fem_type, oft_afem_type
 USE fem_utils, ONLY: bfem_interp, bfem_map_flag
@@ -62,6 +63,10 @@ INTEGER(i4), PARAMETER :: gs_lcfs_cut_cells = 1 !< Cut-cell quadrature (see @ref
 !> Largest Anderson acceleration depth (`aa_depth`, see @ref doc_gs_main_anderson): larger values are rejected by the
 !! Python interface and limited to this value in @ref gs_solve; change and recompile to allow deeper histories
 INTEGER(i4), PARAMETER :: gs_aa_max_depth = 10
+!> First iteration with an Anderson-accelerated update; the history is discarded before the update of each earlier
+!! iteration (the change from the initial guess is not used)
+INTEGER(i4), PARAMETER :: gs_aa_start = 3
+REAL(r8), PARAMETER :: gs_aa_rcond = 1.d-10 !< Relative eigenvalue cutoff for the Anderson least-squares problem
 !------------------------------------------------------------------------------
 !> Interpolation class for uniform source with simple tokamak representation
 !------------------------------------------------------------------------------
@@ -188,45 +193,6 @@ CONTAINS
   PROCEDURE(torflux_map_delete), DEFERRED :: delete
 END TYPE gs_torflux_map
 !------------------------------------------------------------------------------
-!> Anderson acceleration (type-II, Walker & Ni 2011) of the Picard iteration in @ref gs_solve
-!!
-!! For iterate \f$ x_k \f$, Picard update \f$ g_k = G(x_k) \f$ and residual \f$ f_k = g_k - x_k \f$
-!! the next iterate is
-!! \f$ x_{k+1} = x_k + \beta f_k - \sum_i \gamma_i (\Delta x_i + \beta \Delta f_i) \f$, where
-!! \f$ \gamma \f$ minimizes \f$ \| f_k - \sum_i \gamma_i \Delta f_i \|_2 \f$ over the most recent
-!! `depth` differences. With no history this is the under-relaxed Picard update
-!! (\f$ \beta = 1 - \f$ `urf`). The iterate may consist of several vectors (eg. \f$ \psi \f$ and lagged
-!! fields that the next Picard update depends on), which share the coefficients and the residual norm but
-!! may have different mixing parameters (\f$ \beta \f$ is then diagonal).
-!! Columns are normalized by \f$ \| \Delta f_i \| \f$ and the least-squares problem is solved through the
-!! eigendecomposition of the Gram matrix, discarding directions with eigenvalues below `rcond` times the largest.
-!! If the accelerated update is not finite the history is discarded and the relaxed update is used instead.
-!------------------------------------------------------------------------------
-TYPE :: gs_anderson
-  INTEGER(i4) :: depth = 0 !< Maximum number of stored differences
-  INTEGER(i4) :: nvec = 0 !< Number of vectors in iterate
-  INTEGER(i4) :: nhist = 0 !< Number of stored differences
-  INTEGER(i4) :: newest = 0 !< Slot of most recent difference
-  INTEGER(i4) :: nfallback = 0 !< Number of non-finite accelerated updates replaced by the relaxed update
-  LOGICAL :: have_prev = .FALSE. !< Previous iterate and residual are stored?
-  REAL(r8), POINTER, DIMENSION(:) :: beta => NULL() !< Mixing parameter for each vector
-  REAL(r8) :: rcond = 1.d-10 !< Relative eigenvalue cutoff for the Gram matrix
-  TYPE(oft_vector_ptr), POINTER, DIMENSION(:) :: f => NULL() !< Current residual
-  TYPE(oft_vector_ptr), POINTER, DIMENSION(:) :: f_prev => NULL() !< Previous residual
-  TYPE(oft_vector_ptr), POINTER, DIMENSION(:) :: x_prev => NULL() !< Previous iterate
-  TYPE(oft_vector_ptr), POINTER, DIMENSION(:,:) :: df => NULL() !< Normalized residual differences [depth,nvec]
-  TYPE(oft_vector_ptr), POINTER, DIMENSION(:,:) :: dg => NULL() !< Normalized update differences [depth,nvec]
-CONTAINS
-  !> Allocate storage
-  PROCEDURE :: setup => gs_anderson_setup
-  !> Discard history
-  PROCEDURE :: reset => gs_anderson_reset
-  !> Compute accelerated update
-  PROCEDURE :: mix => gs_anderson_mix
-  !> Free storage
-  PROCEDURE :: delete => gs_anderson_delete
-END TYPE gs_anderson
-!------------------------------------------------------------------------------
 !> Grad-Shafranov equilibrium object
 !------------------------------------------------------------------------------
 TYPE :: gs_factory
@@ -252,10 +218,8 @@ TYPE :: gs_factory
   REAL(r8) :: rmin = 0.d0 !< Minimum radial coordinate in model (see \ref doc_tokamaker_model_options_lim)
   REAL(r8) :: rmax = 0.d0 !< Maximum radial coordinate in model
   REAL(r8) :: urf = .2d0 !< Under-relaxation factor for Picard iteration
-  INTEGER(i4) :: aa_depth = 0 !< Depth of Anderson acceleration for Picard iteration (0 to disable, at most
-  !! @ref gs_aa_max_depth; the Python interface sets 5 by default, see \ref doc_gs_main_anderson)
-  INTEGER(i4) :: aa_start = 3 !< First iteration with an Anderson-accelerated update (differences from earlier iterations, including the initial guess, are discarded)
-  REAL(r8) :: aa_rcond = 1.d-10 !< Relative eigenvalue cutoff for Anderson least-squares problem
+  INTEGER(i4) :: aa_depth = 5 !< Depth of Anderson acceleration for Picard iteration (0 to disable, at most
+  !! @ref gs_aa_max_depth, see \ref doc_gs_main_anderson)
   REAL(r8) :: dt = -1.d0 !< Timestep size for time-dependent and quasi-static solves
   REAL(r8) :: dt_last = -1.d0 !< Timestep size for current LHS matrix
   REAL(r8) :: nl_tol = 1.d-8 !< Tolerance for nonlinear solve
@@ -2377,6 +2341,8 @@ CALL psi_geval2%delete
 end subroutine gs_fit_isoflux
 !------------------------------------------------------------------------------
 !> Compute Grad-Shafranov solution for current flux function definitions and targets
+!!
+!! Accelerated Picard iteration (see \ref doc_gs_main_anderson and @ref gs_picard_solve)
 !------------------------------------------------------------------------------
 subroutine gs_solve(self,equil,ierr)
 class(gs_factory), intent(inout) :: self !< G-S factory/device object
@@ -2429,15 +2395,14 @@ integer(4) :: i,ii,j,k,ibis,nsamp,error_flag,cell,ierr_loc,nits
 INTEGER(i4) :: tmap_fails
 INTEGER(i4), PARAMETER :: tmap_fail_max = 3 !< Consecutive toroidal flux map failures before the solve fails
 LOGICAL :: aa_on,aa_hold,aa_hold_prev
-TYPE(gs_anderson) :: aa
-TYPE(oft_vector_ptr) :: aa_x(3),aa_g(3)
-CLASS(oft_vector), POINTER :: aa_eddy_in,aa_vac_in,aa_eddy_acc,aa_vac_acc,eddy_fit,vac_fit
-INTEGER(i4) :: aa_nvec,aa_mdepth
+TYPE(oft_anderson) :: aa
+TYPE(oft_vector_ptr) :: aa_x(3),aa_g(3),aa_lagged(3)
+CLASS(oft_vector), POINTER :: eddy_fit,vac_fit
+INTEGER(i4) :: aa_nvec,aa_mdepth,ia
 REAL(r8) :: aa_beta(3)
 integer(4), save :: eq_count = 0
 CHARACTER(LEN=80) :: err_reason
 logical :: pm_save,fail_test,plot_out,dflux_limited
-!---
 !---
 error_flag=0
 tmap_fails=0
@@ -2615,13 +2580,11 @@ IF(oft_env%pm)THEN
   END IF
   CALL oft_increase_indent
 END IF
-NULLIFY(aa_eddy_in,aa_vac_in,aa_eddy_acc,aa_vac_acc)
 !---Fields from the previous iteration used in the target fit (accelerated copies with Anderson acceleration)
 eddy_fit=>psi_eddy
 vac_fit=>psi_vac
 aa_nvec=0
-!---History depth: at most the compiled maximum and the number of differences a solve can produce
-aa_mdepth=gs_aa_depth_limit(self%aa_depth,self%maxits,self%aa_start)
+aa_mdepth=MIN(self%aa_depth,gs_aa_max_depth)
 !---Not used for fixed-boundary solves without an F offset: these are eigenvalue (power) iterations, where the flux
 !---is normalized every iteration and the eigenvalue is carried by the F*F' scale (not part of the iterate), nor for
 !---a frozen-source step (a single unrelaxed update, with no history to combine)
@@ -2630,32 +2593,29 @@ IF(aa_on)THEN
   aa_nvec=1
   aa_x(1)%f=>psip
   aa_g(1)%f=>equil%psi
-  !---Fields from the previous iteration that the next Picard update uses are also part of the iterate:
-  !---wall eddy flux (coil fit with time dependence) and vacuum flux (O-point target rows). The accelerated
-  !---values are kept apart (`aa_*_acc`) and used only in the target fit, so that `psi_eddy` and `psi_vac`
+  !---Fields from the previous iteration that the next Picard update uses are also part of the iterate (`aa_lagged`):
+  !---wall eddy flux (coil fit with time dependence) and vacuum flux (hard O-point target rows). The iterate holds
+  !---copies (`aa_x`, accelerated values in `aa_g`) used only in the target fit, so that `psi_eddy` and `psi_vac`
   !---(convergence check and output) always correspond to the current coil and eddy currents.
   IF((self%dt>0.d0).AND.(equil%isoflux_ntargets+equil%flux_ntargets+equil%saddle_ntargets>0))THEN
     aa_nvec=aa_nvec+1
-    CALL equil%psi%new(aa_eddy_in)
-    CALL equil%psi%new(aa_eddy_acc)
-    CALL aa_eddy_acc%add(0.d0,1.d0,psi_eddy)
-    aa_x(aa_nvec)%f=>aa_eddy_in
-    aa_g(aa_nvec)%f=>aa_eddy_acc
-    eddy_fit=>aa_eddy_in
+    aa_lagged(aa_nvec)%f=>psi_eddy
   END IF
   IF(((equil%R0_target>0.d0).OR.(equil%Z0_target>-1.d98)).AND.(.NOT.ALL(self%target_weights>0.d0)))THEN
     aa_nvec=aa_nvec+1
-    CALL equil%psi%new(aa_vac_in)
-    CALL equil%psi%new(aa_vac_acc)
-    CALL aa_vac_acc%add(0.d0,1.d0,psi_vac)
-    aa_x(aa_nvec)%f=>aa_vac_in
-    aa_g(aa_nvec)%f=>aa_vac_acc
-    vac_fit=>aa_vac_in
+    aa_lagged(aa_nvec)%f=>psi_vac
   END IF
+  DO ia=2,aa_nvec
+    CALL equil%psi%new(aa_x(ia)%f)
+    CALL equil%psi%new(aa_g(ia)%f)
+    CALL aa_g(ia)%f%add(0.d0,1.d0,aa_lagged(ia)%f)
+    IF(ASSOCIATED(aa_lagged(ia)%f,psi_eddy))eddy_fit=>aa_x(ia)%f
+    IF(ASSOCIATED(aa_lagged(ia)%f,psi_vac))vac_fit=>aa_x(ia)%f
+  END DO
   !---Only the flux is under-relaxed (as in the Picard update)
   aa_beta=1.d0
   aa_beta(1)=1.d0-self%urf
-  CALL aa%setup(aa_g(1:aa_nvec),aa_mdepth,aa_beta(1:aa_nvec),self%aa_rcond)
+  CALL aa%setup(aa_g(1:aa_nvec),aa_mdepth,aa_beta(1:aa_nvec),gs_aa_rcond)
 END IF
 aa_hold_prev=.FALSE.
 DO i=1,nits
@@ -2675,8 +2635,9 @@ DO i=1,nits
   IF((i>self%nR0_ramp).OR.lin_step)Z0_tmp=equil%Z0_target
   !---
   CALL psip%add(0.d0,1.d0,equil%psi)
-  IF(ASSOCIATED(aa_eddy_in))CALL aa_eddy_in%add(0.d0,1.d0,aa_eddy_acc)
-  IF(ASSOCIATED(aa_vac_in))CALL aa_vac_in%add(0.d0,1.d0,aa_vac_acc)
+  DO ia=2,aa_nvec
+    CALL aa_x(ia)%f%add(0.d0,1.d0,aa_g(ia)%f)
+  END DO
 
   !---Compute toroidal flux contribution
   CALL rhs%add(0.d0,1.d0,psi_ffp)
@@ -3063,19 +3024,14 @@ DO i=1,nits
     aa_hold=(tmap_fails>0).OR.equil%I%lagged_state.OR.equil%P%lagged_state.OR.dflux_limited
     IF((equil%R0_target>0.d0).AND.(ABS(R0_tmp-equil%R0_target)>1.d-8))aa_hold=.TRUE.
     IF((equil%Z0_target>-1.d98).AND.(ABS(Z0_tmp-equil%Z0_target)>1.d-8))aa_hold=.TRUE.
-    IF((i<self%aa_start).OR.aa_hold.OR.aa_hold_prev)CALL aa%reset
+    IF((i<gs_aa_start).OR.aa_hold.OR.aa_hold_prev)CALL aa%reset
     aa_hold_prev=aa_hold
-    IF(ASSOCIATED(aa_eddy_acc))CALL aa_eddy_acc%add(0.d0,1.d0,psi_eddy)
-    IF(ASSOCIATED(aa_vac_acc))CALL aa_vac_acc%add(0.d0,1.d0,psi_vac)
+    DO ia=2,aa_nvec
+      CALL aa_g(ia)%f%add(0.d0,1.d0,aa_lagged(ia)%f)
+    END DO
+    !---Falls back to the relaxed update if the accelerated one is not finite (non-finite inputs are caught
+    !---before the update, or in the next iteration for the lagged fields)
     CALL aa%mix(aa_x(1:aa_nvec),aa_g(1:aa_nvec))
-    !---The mixer falls back to the relaxed update for a non-finite extrapolation, so this only catches
-    !---non-finite inputs that reached the update
-    IF(.NOT.ieee_is_finite(equil%psi%norm(1)))THEN
-      WRITE(err_reason,'(I6)')i
-      CALL oft_warn('gs_solve: non-finite flux after Anderson update at iteration '//TRIM(ADJUSTL(err_reason)))
-      error_flag=-10
-      EXIT
-    END IF
   ELSE IF(.NOT.lin_step)THEN
     CALL equil%psi%add(1.d0-self%urf,self%urf,psip)
   END IF
@@ -3186,17 +3142,14 @@ DO i=1,nits
 end do
 IF(oft_env%pm)CALL oft_decrease_indent
 IF(aa_on)THEN
+  IF(oft_env%pm.AND.(aa%nfallback>0))WRITE(*,'(2A,I0,A)')oft_indent, &
+    'Anderson acceleration: relaxed update used ',aa%nfallback,' time(s) (failed or non-finite extrapolation)'
   CALL aa%delete
-  IF(ASSOCIATED(aa_eddy_in))THEN
-    CALL aa_eddy_in%delete
-    CALL aa_eddy_acc%delete
-    DEALLOCATE(aa_eddy_in,aa_eddy_acc)
-  END IF
-  IF(ASSOCIATED(aa_vac_in))THEN
-    CALL aa_vac_in%delete
-    CALL aa_vac_acc%delete
-    DEALLOCATE(aa_vac_in,aa_vac_acc)
-  END IF
+  DO ia=2,aa_nvec
+    CALL aa_x(ia)%f%delete
+    CALL aa_g(ia)%f%delete
+    DEALLOCATE(aa_x(ia)%f,aa_g(ia)%f)
+  END DO
 END IF
 IF(i>nits)THEN
   error_flag=-1
@@ -3293,186 +3246,6 @@ ELSE
 END IF
 END SUBROUTINE count_tmap_fails
 end subroutine gs_picard_solve
-!------------------------------------------------------------------------------
-!> History depth used for Anderson acceleration in a solve
-!!
-!! The history is reset before the update of each iteration before `aa_start`, and the mixer stores that iteration's
-!! iterate and residual, so the first difference is formed at iteration `MAX(aa_start,2)` and the last of `maxits`
-!! updates can combine `maxits - MAX(aa_start-1,1)` differences (`maxits - 2` with the default `aa_start = 3`).
-!! Deeper storage would never be used.
-!!
-!! @result Depth to store (0 or less: acceleration is not used)
-!------------------------------------------------------------------------------
-PURE FUNCTION gs_aa_depth_limit(depth,maxits,aa_start) RESULT(mdepth)
-INTEGER(i4), INTENT(in) :: depth !< Requested depth (`aa_depth`)
-INTEGER(i4), INTENT(in) :: maxits !< Maximum number of iterations (updates) in the solve
-INTEGER(i4), INTENT(in) :: aa_start !< First iteration with an accelerated update
-INTEGER(i4) :: mdepth
-mdepth=MIN(depth,gs_aa_max_depth,maxits-MAX(aa_start-1,1))
-END FUNCTION gs_aa_depth_limit
-!------------------------------------------------------------------------------
-!> Allocate storage for Anderson acceleration
-!------------------------------------------------------------------------------
-SUBROUTINE gs_anderson_setup(self,templates,depth,beta,rcond)
-CLASS(gs_anderson), INTENT(inout) :: self !< Anderson acceleration object
-TYPE(oft_vector_ptr), INTENT(in) :: templates(:) !< Template vectors for each part of the iterate
-INTEGER(i4), INTENT(in) :: depth !< Maximum number of stored differences
-REAL(r8), INTENT(in) :: beta(:) !< Mixing parameter for each part of the iterate
-REAL(r8), INTENT(in) :: rcond !< Relative eigenvalue cutoff for the Gram matrix
-INTEGER(i4) :: i,j
-CALL self%delete
-self%depth=depth
-self%nvec=SIZE(templates)
-ALLOCATE(self%beta(self%nvec))
-self%beta=beta
-self%rcond=rcond
-self%nfallback=0
-ALLOCATE(self%f(self%nvec),self%f_prev(self%nvec),self%x_prev(self%nvec))
-ALLOCATE(self%df(depth,self%nvec),self%dg(depth,self%nvec))
-DO j=1,self%nvec
-  CALL templates(j)%f%new(self%f(j)%f)
-  CALL templates(j)%f%new(self%f_prev(j)%f)
-  CALL templates(j)%f%new(self%x_prev(j)%f)
-  DO i=1,depth
-    CALL templates(j)%f%new(self%df(i,j)%f)
-    CALL templates(j)%f%new(self%dg(i,j)%f)
-  END DO
-END DO
-CALL self%reset
-END SUBROUTINE gs_anderson_setup
-!------------------------------------------------------------------------------
-!> Discard Anderson acceleration history
-!------------------------------------------------------------------------------
-SUBROUTINE gs_anderson_reset(self)
-CLASS(gs_anderson), INTENT(inout) :: self !< Anderson acceleration object
-self%nhist=0
-self%newest=0
-self%have_prev=.FALSE.
-END SUBROUTINE gs_anderson_reset
-!------------------------------------------------------------------------------
-!> Compute Anderson-accelerated update
-!!
-!! On input `g` is the Picard update \f$ G(x) \f$ of iterate `x`, on output it is the next iterate.
-!------------------------------------------------------------------------------
-SUBROUTINE gs_anderson_mix(self,x,g)
-USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_finite
-CLASS(gs_anderson), INTENT(inout) :: self !< Anderson acceleration object
-TYPE(oft_vector_ptr), INTENT(in) :: x(:) !< Current iterate
-TYPE(oft_vector_ptr), INTENT(in) :: g(:) !< Picard update (input), next iterate (output)
-INTEGER(i4) :: i,j,k,m,info,lwork
-REAL(r8) :: dfnorm,emax,gnorm
-REAL(r8), ALLOCATABLE :: gram(:,:),evals(:),work(:),rhs(:),gam(:)
-!---Residual of current iterate
-DO k=1,self%nvec
-  CALL self%f(k)%f%add(0.d0,1.d0,g(k)%f,-1.d0,x(k)%f)
-END DO
-!---Add newest difference (normalized by residual difference)
-IF(self%have_prev)THEN
-  j=MOD(self%newest,self%depth)+1
-  dfnorm=0.d0
-  DO k=1,self%nvec
-    CALL self%df(j,k)%f%add(0.d0,1.d0,self%f(k)%f,-1.d0,self%f_prev(k)%f)
-    dfnorm=dfnorm+self%df(j,k)%f%dot(self%df(j,k)%f)
-  END DO
-  dfnorm=SQRT(dfnorm)
-  IF(dfnorm>0.d0)THEN
-    DO k=1,self%nvec
-      CALL self%dg(j,k)%f%add(0.d0,1.d0,x(k)%f,-1.d0,self%x_prev(k)%f)
-      CALL self%dg(j,k)%f%add(1.d0,self%beta(k),self%df(j,k)%f)
-      CALL self%df(j,k)%f%scale(1.d0/dfnorm)
-      CALL self%dg(j,k)%f%scale(1.d0/dfnorm)
-    END DO
-    self%newest=j
-    self%nhist=MIN(self%nhist+1,self%depth)
-  END IF
-END IF
-DO k=1,self%nvec
-  CALL self%f_prev(k)%f%add(0.d0,1.d0,self%f(k)%f)
-  CALL self%x_prev(k)%f%add(0.d0,1.d0,x(k)%f)
-  !---Relaxed Picard update
-  CALL g(k)%f%add(0.d0,1.d0,x(k)%f,self%beta(k),self%f(k)%f)
-END DO
-self%have_prev=.TRUE.
-m=self%nhist
-IF(m==0)RETURN
-!---Least-squares coefficients from (truncated) eigendecomposition of Gram matrix
-ALLOCATE(gram(m,m),evals(m),rhs(m),gam(m))
-gram=0.d0
-rhs=0.d0
-DO k=1,self%nvec
-  DO i=1,m
-    rhs(i)=rhs(i)+self%df(i,k)%f%dot(self%f(k)%f)
-    DO j=1,i
-      gram(i,j)=gram(i,j)+self%df(i,k)%f%dot(self%df(j,k)%f)
-    END DO
-  END DO
-END DO
-DO i=1,m
-  DO j=1,i
-    gram(j,i)=gram(i,j)
-  END DO
-END DO
-ALLOCATE(work(1))
-CALL dsyev('V','U',m,gram,m,evals,work,-1,info)
-lwork=INT(work(1),4)
-DEALLOCATE(work)
-ALLOCATE(work(lwork))
-CALL dsyev('V','U',m,gram,m,evals,work,lwork,info)
-DEALLOCATE(work)
-IF(info/=0)THEN
-  CALL self%reset
-  DEALLOCATE(gram,evals,rhs,gam)
-  RETURN
-END IF
-emax=MAXVAL(evals)
-gam=0.d0
-DO i=1,m
-  IF(evals(i)<=self%rcond*emax)CYCLE
-  gam=gam+gram(:,i)*DOT_PRODUCT(gram(:,i),rhs)/evals(i)
-END DO
-!---Accelerated update
-gnorm=0.d0
-DO k=1,self%nvec
-  DO i=1,m
-    CALL g(k)%f%add(1.d0,-gam(i),self%dg(i,k)%f)
-  END DO
-  gnorm=gnorm+g(k)%f%norm(1) ! 1-norm: NaN or Inf in any entry, without overflow of squares
-END DO
-DEALLOCATE(gram,evals,rhs,gam)
-!---Non-finite extrapolation (overflow): discard the history and use the relaxed update
-IF(.NOT.ieee_is_finite(gnorm))THEN
-  DO k=1,self%nvec
-    CALL g(k)%f%add(0.d0,1.d0,x(k)%f,self%beta(k),self%f(k)%f)
-  END DO
-  CALL self%reset
-  self%nfallback=self%nfallback+1
-END IF
-END SUBROUTINE gs_anderson_mix
-!------------------------------------------------------------------------------
-!> Free storage for Anderson acceleration
-!------------------------------------------------------------------------------
-SUBROUTINE gs_anderson_delete(self)
-CLASS(gs_anderson), INTENT(inout) :: self !< Anderson acceleration object
-INTEGER(i4) :: i,j
-IF(ASSOCIATED(self%f))THEN
-  DO j=1,self%nvec
-    CALL self%f(j)%f%delete
-    CALL self%f_prev(j)%f%delete
-    CALL self%x_prev(j)%f%delete
-    DEALLOCATE(self%f(j)%f,self%f_prev(j)%f,self%x_prev(j)%f)
-    DO i=1,self%depth
-      CALL self%df(i,j)%f%delete
-      CALL self%dg(i,j)%f%delete
-      DEALLOCATE(self%df(i,j)%f,self%dg(i,j)%f)
-    END DO
-  END DO
-  DEALLOCATE(self%f,self%f_prev,self%x_prev,self%df,self%dg)
-END IF
-IF(ASSOCIATED(self%beta))DEALLOCATE(self%beta)
-self%depth=0
-self%nvec=0
-CALL self%reset
-END SUBROUTINE gs_anderson_delete
 !------------------------------------------------------------------------------
 !> Compute Grad-Shafranov solution for vacuum (no plasma)
 !------------------------------------------------------------------------------
