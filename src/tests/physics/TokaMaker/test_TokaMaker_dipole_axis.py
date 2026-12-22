@@ -213,7 +213,7 @@ def run_dipole_td_case(fe_order,axis_regularity,mp_q):
     # Eigenvectors are normalized by their own peak (the axis slope is a property of the shape of the mode)
     eig_slopes = [axis_slope_ratio(mygs,vec) for vec in eigvecs]
     assert np.isfinite(gammas).all() and np.isfinite(eigvecs).all()
-    mp_q.put([psi_slope,dpsi_rel,np.max(eig_slopes),min(nretry),gammas])
+    mp_q.put([psi_slope,dpsi_rel,np.max(eig_slopes),nretry,gammas])
     oftpy_dump_cov()
 
 
@@ -229,11 +229,12 @@ def test_axis_dipole_td(order):
         results[reg] = mp_run(run_dipole_td_case,(order,reg))
         assert results[reg] is not None
     for reg in (True,False):
-        psi_slope, dpsi_rel, eig_slope, min_nretry, gammas = results[reg]
+        psi_slope, dpsi_rel, eig_slope, nretry, gammas = results[reg]
         print("order {0}, axis_regularity={1}: psi slope {2:.4E}, eigenvector slope {3:.4E}, relative psi change {4:.4E}, growth rates {5}".format(
             order,reg,psi_slope,eig_slope,dpsi_rel,gammas))
-        # Steps must succeed without retries and evolve the solution
-        assert min_nretry >= 0
+        # Every step must succeed without retries (negative counts flag failed steps) and evolve the solution
+        assert len(nretry) == 3
+        assert all(n == 0 for n in nretry)
         assert dpsi_rel > 1.E-6
     on, off = results[True], results[False]
     # With regularity psi ~ R^2 and the slope ratio is ~1e-6*psi_RR/psi_max; recorded values 6.5E-6 (psi after the steps)

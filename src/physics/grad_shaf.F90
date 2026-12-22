@@ -1043,8 +1043,12 @@ end subroutine gs_setup_axis
 !! 2. For \f$ p \geq 3 \f$ and cells with an edge on the axis, \f$ \partial \psi / \partial R \f$
 !!    (a degree \f$ p-1 \f$ polynomial on the axis edge, already zero at its ends by 1.) is set to
 !!    zero at \f$ p-2 \f$ interior points of the edge. Slaves are \f$ p-2 \f$ cell-interior DoFs.
-!! Boundary DoFs are never used as slaves (their rows hold boundary conditions), and no constraints
-!! are created for \f$ p=1 \f$ (a warning is issued). All constraints involve DoFs of a single cell.
+!! Axis DoFs are never slaves. Other boundary DoFs are slaves only for edges that leave the axis along
+!! the exterior boundary (corners where the boundary meets the axis): for these the constraint row
+!! replaces the boundary equation of the slave (Dirichlet or free-boundary row), so prescribed boundary
+!! values are imposed on the remaining boundary DoFs and the slave value follows from the constraint
+!! (its RHS entry must be zero, see @ref gs_axis_zero_slaves). No constraints are created for
+!! \f$ p=1 \f$ (a warning is issued). All constraints involve DoFs of a single cell.
 !------------------------------------------------------------------------------
 subroutine gs_setup_axis_cons(self)
 class(gs_factory), intent(inout) :: self !< G-S object
@@ -3056,6 +3060,8 @@ IF(.NOT.self%free)THEN
   CALL psi_bc%add(0.d0,1.d0,rhs_bc)
   CALL self%zerob_bc%apply(psi_bc)
   CALL rhs_bc%add(1.d0,-1.d0,psi_bc)
+  ! Boundary DoFs that are axis constraint slaves hold the (homogeneous) constraint equation
+  CALL self%axis_zero_slaves(rhs_bc)
   CALL psi_bc%set(0.d0)
   pm_save=oft_env%pm; oft_env%pm=.FALSE.
   CALL self%lu_solver%apply(psi_bc,rhs_bc)
@@ -3877,6 +3883,8 @@ IF(psimax>1.d-14)THEN
   CALL psi_bc%add(0.d0,1.d0,rhs_bc)
   CALL self%zerob_bc%apply(psi_bc)
   CALL rhs_bc%add(1.d0,-1.d0,psi_bc)
+  ! Boundary DoFs that are axis constraint slaves hold the (homogeneous) constraint equation
+  CALL self%axis_zero_slaves(rhs_bc)
   CALL psi_bc%set(0.d0)
   pm_save=oft_env%pm; oft_env%pm=.FALSE.
   CALL self%lu_solver%apply(psi_bc,rhs_bc)

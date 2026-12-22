@@ -329,6 +329,55 @@ def test_axis_coil_field(order):
     assert np.max(corner[:,3]) <= 1.E-12
 
 
+def run_axis_prescribed_bc(fe_order,mp_q):
+    gs_mesh = gs_Domain()
+    gs_mesh.define_region('plasma',0.1,'plasma')
+    gs_mesh.add_rectangle(0.5,0.5,1.0,1.0,'plasma')
+    mesh_pts, mesh_lc, _ = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.settings.free_boundary = False
+    mygs.settings.axis_regularity = True
+    mygs.setup_model(mesh_pts, mesh_lc, order=fe_order)
+    # Regular vacuum solution (Delta^* psi = 0) represented exactly by the FE space
+    def psi_exact(r,z):
+        return 0.5 + r**2*(1.0 + (0.5*z if fe_order > 2 else 0.0))
+    psi_in = psi_exact(mygs.r[:,0],mygs.r[:,1])
+    vac_eq = mygs.vac_solve(psi=psi_in.copy())
+    psi_out = vac_eq.get_psi(False)
+    psi_eval = mygs.get_field_eval('eval',values=psi_out)
+    out = {'max_err': np.max(np.abs(psi_out-psi_in))/np.max(np.abs(psi_in)), 'corner': []}
+    # Exterior boundary edges leaving the axis at the corners (0,0) and (0,1)
+    for z0 in (0.0,1.0):
+        on_edge = np.where((np.abs(mesh_pts[:,1]-z0) < 1.E-12) & (mesh_pts[:,0] > 1.E-12))[0]
+        h = np.min(mesh_pts[on_edge,0])
+        mid_err = abs(psi_eval.eval([h/2.0,z0])[0]-psi_exact(h/2.0,z0))/(psi_exact(h,z0)-psi_exact(0.0,z0))
+        delta = 1.E-6
+        slope = (psi_eval.eval([delta,z0])[0]-psi_eval.eval([0.0,z0])[0])/delta
+        exact_slope = (psi_exact(delta,z0)-psi_exact(0.0,z0))/delta
+        out['corner'].append([mid_err,abs(slope-exact_slope)/(psi_exact(h,z0)-psi_exact(0.0,z0))*h])
+    out['corner'] = np.array(out['corner'])
+    mp_q.put(out)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3,4))
+def test_axis_prescribed_bc(order):
+    '''Fixed-boundary vacuum solve with prescribed (nonzero) boundary flux on a domain whose boundary meets R=0:
+    for a regular vacuum flux in the FE space (0.5+R^2 for order 2, 0.5+R^2(1+Z/2) otherwise) the solution must
+    reproduce the prescribed flux, including the midpoints of the exterior boundary edges leaving the axis at the
+    corners (whose boundary DoFs are constraint slaves) and the zero slope in R at the corners.
+    '''
+    results = mp_run(run_axis_prescribed_bc,(order,))
+    assert results is not None
+    print("order {0}: max error {1:.4E}, corner (midpoint, slope) errors (rows Z=0,1):\n{2}".format(
+        order,results['max_err'],results['corner']))
+    assert np.isfinite(results['max_err']) and np.isfinite(results['corner']).all()
+    assert results['max_err'] < 1.E-10
+    assert np.max(results['corner']) < 1.E-8
+
+
 def run_warning_case(kind):
     '''Build and solve the case `kind` (executed in a child process by `run_in_subprocess`)'''
     if kind in ('sph_F0','sph_noF0','order1','sph_p3','sph_noreg','sph_default'):
