@@ -234,7 +234,7 @@ END PROGRAM MUG_sph_heat
 !!\section doc_mug_sph_ex2_input Input file
 !!
 !! Below is an input file which can be used with this example in a parallel environment.
-!! As with \ref doc_ex5 "Example 5" this example should only be run with multiple processes.
+!! As with \ref doc_mug_sph_ex1 "the spheromak tilt example" this example should only be run with multiple processes.
 !! Some annotation of the options is provided inline below, for more information on the
 !! available options in the `xmhd_options` group see \ref xmhd::xmhd_plot "xmhd_plot".
 !!

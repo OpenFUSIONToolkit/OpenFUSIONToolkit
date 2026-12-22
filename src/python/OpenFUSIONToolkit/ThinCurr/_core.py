@@ -14,7 +14,8 @@ import ctypes
 import tempfile
 import numpy
 import h5py
-import scipy
+import scipy.linalg
+import scipy.sparse
 from ._interface import *
 from ._homology_cli import compute_homology
 from .junctions import insulate_junction_file
@@ -1002,12 +1003,17 @@ class ThinCurr_reduced:
     def get_eigs(self):
         '''! Compute eigenmodes for reduced model
 
-        @result Eigenvalues `(:)`
-        @result Eigenvectors `(:,:)`
+        @result Eigenvalues in descending order `(nBasis)`
+        @result Eigenvectors as basis weights, normalized to unit length `(nBasis,nBasis)`
+        (first index is the eigenmode)
         '''
-        eig_vals, eig_vecs = numpy.linalg.eig(numpy.dot(numpy.linalg.inv(self.R),self.L))
-        sort_inds = (-eig_vals).argsort()
-        return eig_vals[sort_inds], eig_vecs[sort_inds,:]
+        # Remove small asymmetry that is present when the full model uses HODLR compression
+        L_sym = (self.L + self.L.T)/2.0
+        R_sym = (self.R + self.R.T)/2.0
+        # Eigenvalues are returned in ascending order with eigenvectors stored in columns
+        eig_vals, eig_vecs = scipy.linalg.eigh(L_sym,R_sym)
+        eig_vecs /= numpy.linalg.norm(eig_vecs,axis=0)
+        return eig_vals[::-1].copy(), eig_vecs[:,::-1].T.copy()
 
     def run_td(self,dt,nsteps,coil_currs,status_freq=10,plot_freq=10):
         r'''! Perform a time-domain simulation
