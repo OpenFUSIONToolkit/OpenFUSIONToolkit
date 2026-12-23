@@ -148,12 +148,15 @@ def run_rwm(nd, mp_q):
         tw_mode.setup_model(mesh_file=names['plasma'], xml_filename=names['vcoils'])
         model = RWMmodel(tw_wall, tw_mode, drive, TAU_ALFVEN, sensors)
         ref = DenseReference(tw_wall, tw_mode, drive, names['sensors'])
-        out = {'fr': [], 'sensors': [], 'eig': [], 'residual': [], 'growth': []}
+        out = {'fr': [], 'direct': [], 'scan': [], 'sensors': [], 'eig': [], 'residual': [], 'growth': [], 'zero_freq': []}
 
         out['input_checks'] = [
             raises_value_error(model.eigenvalues),  # Boozer parameters not set yet
             raises_value_error(model.compute_fr, 1.0, COIL_CURRS),
             raises_value_error(model.compute_L_ef, 0.0, 0.0),
+            raises_value_error(model.scan_fr, 1.0, COIL_CURRS),
+            raises_value_error(model.scan_fr, 1.0, COIL_CURRS, np.r_[0.1, 0.0], 0.0),
+            raises_value_error(model.scan_fr, 1.0, COIL_CURRS[:1], 0.1, 0.1),
             raises_value_error(RWMmodel, tw_wall, tw_mode, drive[:,:-1], TAU_ALFVEN),
             raises_value_error(RWMmodel, tw_wall, tw_mode, drive, 0.0)
         ]
@@ -173,14 +176,31 @@ def run_rwm(nd, mp_q):
             out['vacuum'].append(rel_diff(vac[:-nd], wall[0,:]+1j*wall[1,:]))
             out['vacuum'].append(np.linalg.norm(vac[-nd:]))
 
-        for s, a in BOOZER_POINTS:
+        # Scan over frequency (plus zero, with no induced currents) and Boozer parameters in one call
+        omegas = 2.0*np.pi*np.r_[0.0, FREQS]
+        s_vals, a_vals = np.array(BOOZER_POINTS).T
+        scan_signals, scan_modes = model.scan_fr(omegas[None,:], COIL_CURRS, s_vals[:,None], a_vals[:,None])
+        out['scan_shapes'] = (scan_signals.shape, scan_modes.shape)
+        vac_signals, vac_modes = model.scan_fr(omegas, COIL_CURRS, wall_only=True)
+        out['vacuum'].append(np.linalg.norm(vac_modes))
+        for i, omega in enumerate(omegas):
+            vac = model.compute_fr(omega, COIL_CURRS, wall_only=True, direct=True)
+            out['vacuum'].append(rel_diff(vac_signals[i], ref.M[:,:-2-nd] @ vac[:-nd] + ref.M[:,-2:] @ COIL_CURRS))
+
+        for i, (s, a) in enumerate(BOOZER_POINTS):
             model.compute_L_ef(s, a)
-            for freq in FREQS:
+            for j, freq in enumerate((0.0,) + FREQS):
                 omega = 2.0*np.pi*freq
                 currents = model.compute_fr(omega, COIL_CURRS)
                 signals = model.Msw_ef @ currents[:-nd] + model.Msd_ef @ currents[-nd:] + model.Msc_ef @ COIL_CURRS
                 currents_ref, signals_ref = ref.response(s, a, omega, COIL_CURRS)
+                out['scan'].append(rel_diff(scan_signals[i,j], signals_ref))
+                if freq == 0.0:
+                    out['zero_freq'].append(np.linalg.norm(currents) + np.linalg.norm(scan_modes[i,j]))
+                    continue
                 out['fr'].append(rel_diff(currents, currents_ref))
+                out['scan'].append(rel_diff(scan_modes[i,j], currents_ref[-nd:]))
+                out['direct'].append(rel_diff(model.compute_fr(omega, COIL_CURRS, direct=True), currents_ref))
                 out['sensors'].append(rel_diff(signals, signals_ref))
             vals, vecs = model.eigenvalues(12)
             vals_ref = ref.eigenvalues(s, a)
@@ -199,6 +219,38 @@ def run_rwm(nd, mp_q):
 
 
 @pytest.mark.coverage
+def test_wall_krylov():
+    '''Krylov solver for the wall: convergence at several frequencies, dependent and zero sources, and exhausted bases'''
+    from OpenFUSIONToolkit.ThinCurr.rwm import WallKrylov
+    n = 120
+    rng = np.random.default_rng(0)
+    rot = np.linalg.qr(rng.standard_normal((n, n)))[0]
+    L = (rot*np.logspace(-4, 0, n)) @ rot.T
+    R = np.diag(np.linspace(1.0, 3.0, n))
+    sources = rng.standard_normal((n, 4))
+    sources[:,2] = sources[:,0] - 2.0*sources[:,1]
+    sources[:,3] = 0.0
+
+    def build(**kwargs):
+        return WallKrylov(lambda vecs: L @ vecs, R, lambda vecs: np.linalg.solve(R, vecs), sources, **kwargs)
+
+    solver = build()
+    sizes = []
+    # Later frequencies extend the basis, until it spans the full space
+    for omegas, tol in ((np.r_[0.0, 0.1], 1.E-6), (np.r_[-3.0, 10.0], 1.E-10), (np.r_[1.E4], 0.0)):
+        solutions = solver.solve(omegas, tol)
+        sizes.append(solver.size)
+        for omega, solution in zip(omegas, solutions):
+            ref = np.linalg.solve(R + 1j*omega*L, sources)
+            assert rel_diff(solution, ref) < max(10.0*tol, 1.E-9)
+            assert np.all(solution[:,3] == 0.0)
+    assert sizes[0] < sizes[1] < n
+    assert sizes[2] == n
+    with pytest.raises(RuntimeError):
+        build(max_size=10).solve(10.0, 1.E-10)
+
+
+@pytest.mark.coverage
 @pytest.mark.parametrize("nd", (1, 2, 4))
 def test_rwm_model(nd):
     '''Frequency response, sensor signals, and leading eigenvalues of the RWM model match a dense reference for stable
@@ -209,6 +261,10 @@ def test_rwm_model(nd):
     assert all(out['input_checks'])
     assert max(out['vacuum']) < 1.E-6
     assert max(out['fr']) < 1.E-8
+    assert max(out['direct']) < 1.E-8
+    assert max(out['scan']) < 1.E-8
+    assert max(out['zero_freq']) == 0.0
+    assert out['scan_shapes'] == ((4, 3, 2), (4, 3, nd))
     assert max(out['sensors']) < 1.E-8
     assert max(out['eig']) < 1.E-4
     assert max(out['residual']) < 1.E-4

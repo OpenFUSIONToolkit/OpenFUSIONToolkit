@@ -18,6 +18,103 @@ import scipy.sparse.linalg
 from .sensor import save_sensors
 
 
+class WallKrylov:
+    r'''! Solutions of \f$ (R + i \omega L) x = b \f$ for the wall at any frequency from a single real basis
+
+    The basis is the block Krylov space of \f$ R^{-1} L \f$ for a set of real source vectors, orthonormal in the inner
+    product defined by \f$ R \f$ (dissipated power). It does not depend on frequency and is extended as needed to reach
+    the requested accuracy. The inductance matrix is only used through products with vectors.
+    '''
+
+    def __init__(self, apply_L, R, R_solve, sources, max_size=1000):
+        r'''! Initialize basis from the source vectors
+
+        @param apply_L Function returning the product of the inductance matrix with real vectors `(n,:)`
+        @param R Resistance matrix (sparse) `(n,n)`
+        @param R_solve Function returning the solution of the resistance matrix for real vectors `(n,:)`
+        @param sources Real source vectors `(n,nsources)`
+        @param max_size Maximum size of the basis
+        '''
+        self._apply_L = apply_L
+        self._R = R
+        self._R_solve = R_solve
+        n, nsources = sources.shape
+        self._max_size = min(max_size, n)
+        self._basis = np.empty((n, self._max_size), order='F')
+        # Projection of R^-1 L on the basis, for vectors it has been applied to
+        self._proj = np.zeros((self._max_size, self._max_size))
+        # Number of basis vectors, and number that R^-1 L has been applied to
+        self._size = 0
+        self._applied = 0
+        coeffs = [self._add_vector(vec) for vec in R_solve(sources).T]
+        # Representation of R^-1*sources in the basis
+        self._sources = np.zeros((self._size, nsources))
+        for i, coeff in enumerate(coeffs):
+            self._sources[:coeff.shape[0],i] = coeff
+
+    @property
+    def size(self):
+        '''! Current number of basis vectors'''
+        return self._size
+
+    def _add_vector(self, vec):
+        '''! Orthogonalize a vector to the basis, and add the remainder unless it is linearly dependent
+
+        @param vec Vector to add `(n,)`
+        @result Coefficients of the vector in the updated basis
+        '''
+        norm0 = np.sqrt(vec @ (self._R @ vec))
+        basis = self._basis[:,:self._size]
+        coeff = np.zeros((self._size,))
+        for _ in range(2):  # Repeat to remove round off error
+            delta = basis.T @ (self._R @ vec)
+            vec = vec - basis @ delta
+            coeff += delta
+        norm = np.sqrt(vec @ (self._R @ vec))
+        if norm <= 1.E-13*norm0 or self._size == vec.shape[0]:
+            return coeff
+        if self._size == self._max_size:
+            raise RuntimeError('Wall solution did not converge with {0} basis vectors'.format(self._max_size))
+        self._basis[:,self._size] = vec/norm
+        self._size += 1
+        return np.r_[coeff, norm]
+
+    def _extend(self):
+        '''! Add another block to the basis'''
+        block = slice(self._applied, self._size)
+        new_vecs = self._R_solve(self._apply_L(self._basis[:,block]))
+        for i, vec in zip(range(block.start, block.stop), new_vecs.T):
+            coeff = self._add_vector(vec)
+            self._proj[:coeff.shape[0],i] = coeff
+        self._applied = block.stop
+
+    def solve(self, omega, tol):
+        r'''! Solve for every source vector at one or more frequencies
+
+        The basis is extended until the relative error of each solution is below `tol`, measured in the norm defined by
+        \f$ R \f$. The error is bounded by the residual, as \f$ L \f$ and \f$ R \f$ are symmetric and positive definite.
+
+        @param omega Angular frequencies [rad/s] `(nfreq,)`
+        @param tol Relative error tolerance
+        @result Complex solutions `(nfreq,n,nsources)`
+        '''
+        omega = np.atleast_1d(omega)
+        while True:
+            n = self._applied
+            if n > 0:
+                rates, vecs = np.linalg.eigh(0.5*(self._proj[:n,:n] + self._proj[:n,:n].T))
+                rhs = np.zeros((n, self._sources.shape[1]))
+                rhs[:self._sources.shape[0],:] = self._sources
+                filters = 1.0/(1.0 + 1j*omega[:,None]*rates[None,:])
+                coeffs = vecs @ (filters[:,:,None]*(vecs.T @ rhs)[None,:,:])
+                error = np.abs(omega)[:,None]*np.linalg.norm(self._proj[n:self._size,:n] @ coeffs, axis=1)
+                if np.all(error <= tol*np.linalg.norm(coeffs, axis=1)):
+                    return self._basis[:,:n] @ coeffs
+            elif self._size == 0:  # All sources are zero
+                return np.zeros((omega.shape[0],) + (self._basis.shape[0], self._sources.shape[1]), dtype=complex)
+            self._extend()
+
+
 class RWMmodel:
     r'''! Coupled wall and plasma mode model, driven by coils with prescribed currents
 
@@ -99,25 +196,49 @@ class RWMmodel:
             self.Msw = Ms_torus[:self.nw,:].T.copy()
             self.Msc = Ms_torus[self.nw:,:].T.copy()
 
-        ## Effective wall-wall inductance for the current `s` and `a`, set by \ref compute_L_ef
-        self.Lw_ef = None
+        ## Boozer stability parameter, set by \ref compute_L_ef
+        self.s = None
+        ## Boozer torque parameter, set by \ref compute_L_ef
+        self.a = None
+        # Factorization of the wall resistance matrix and basis for wall solutions, created when first needed
+        self._Rw_lu = None
+        self._krylov = None
+        self._krylov_coil_vec = None
+
+    @property
+    def Lw_ef(self):
+        '''! Effective wall-wall inductance for the current `s` and `a` (dense, computed on each access) `(nw,nw)`'''
+        self._check_L_ef()
+        return self.Lw + self.Mwd @ self._rho @ self.Mdw
+
+    @staticmethod
+    def _permeability(s, a):
+        r'''! Plasma permeability \f$ p = -1/(s + i \alpha) \f$
+
+        @param s Boozer stability parameter
+        @param a Boozer torque parameter
+        @result Complex permeability
+        '''
+        s, a = np.asarray(s), np.asarray(a)
+        if np.any((s == 0.0) & (a == 0.0)):
+            raise ValueError('The model is singular for s = a = 0')
+        return -1.0/(s + 1j*a)
 
     def compute_L_ef(self, s, a):
         r'''! Compute effective inductance and sensor matrices, including the plasma response, for given Boozer parameters
 
-        Sets `Lw_ef`, `Lwd_ef`, `Ldw_ef`, `Ld_ef`, `Lwc_ef`, and `Ldc_ef` and, if the model has sensors, `Msw_ef`,
-        `Msc_ef`, and `Msd_ef`. These are used by \ref eigenvalues and \ref compute_fr until this is called again.
+        Sets `Lwd_ef`, `Ldw_ef`, `Ld_ef`, `Lwc_ef`, and `Ldc_ef` and, if the model has sensors, `Msw_ef`, `Msc_ef`, and
+        `Msd_ef`. The parameters are used by \ref eigenvalues and \ref compute_fr until this is called again.
 
         @param s Boozer stability parameter
         @param a Boozer torque parameter
         '''
-        if s == 0.0 and a == 0.0:
-            raise ValueError('The model is singular for s = a = 0')
-        # Permeability and reluctance matrices
-        P = (-1.0/(s+a*1j))*np.identity(self.nd)
-        rho = np.linalg.solve(self.Ld, P-np.identity(self.nd))
+        # Reluctance matrix
+        rho = (self._permeability(s, a) - 1.0)*np.linalg.inv(self.Ld)
+        self.s = s
+        self.a = a
+        self._rho = rho
 
-        self.Lw_ef = self.Lw + self.Mwd @ rho @ self.Mdw
         self.Lwd_ef = self.Mwd + self.Mwd @ rho @ self.Ld
         self.Ldw_ef = self.Mdw + self.Ld @ rho @ self.Mdw
         self.Ld_ef = self.Ld + self.Ld @ rho @ self.Ld
@@ -130,9 +251,9 @@ class RWMmodel:
             self.Msd_ef = self.Msp + self.Msp @ rho @ self.Ld
 
     def _check_L_ef(self):
-        '''! Check that effective matrices have been computed'''
-        if self.Lw_ef is None:
-            raise ValueError('Effective inductance not computed, call `compute_L_ef()` first')
+        '''! Check that stability parameters have been set'''
+        if self.s is None:
+            raise ValueError('Stability parameters not set, call `compute_L_ef()` first')
 
     def eigenvalues(self, k=20):
         r'''! Compute eigenvalues and eigenvectors of \f$ dI/dt = -L_{ef}^{-1} R I \f$ with the largest real parts
@@ -152,26 +273,156 @@ class RWMmodel:
         eig_vals, eig_vecs = scipy.sparse.linalg.eigs(-np.linalg.inv(L_tmp) @ R_tmp, k, tol=1.E-5, which='LR')
         return eig_vals, eig_vecs
 
-    def compute_fr(self, omega, coil_vec, wall_only=False):
+    def _solve_wall(self, omega, coil_vec, direct, tol):
+        r'''! Solve the wall model, \f$ (R_w + i \omega L_w) x = b \f$, for the flux of each plasma mode and of the coils
+
+        @param omega Angular frequencies [rad/s] `(nfreq,)`
+        @param coil_vec Complex current in each coil `(n_vcoils,)`
+        @param direct Factorize the dense matrix for each frequency instead of using a Krylov basis?
+        @param tol Relative error tolerance for `direct=False`
+        @result Solutions for `Mwd` `(nfreq,nw,nd)`
+        @result Solutions for `Mwc @ coil_vec` `(nfreq,nw)`
+        '''
+        if direct:
+            sources = np.c_[self.Mwd, self.Mwc @ coil_vec]
+            solutions = np.empty((omega.shape[0],) + sources.shape, dtype=complex)
+            Rw = self.Rw.tocoo()
+            for i, omega_i in enumerate(omega):
+                fr_op = np.multiply(self.Lw, 1j*omega_i, order='F')
+                np.add.at(fr_op, (Rw.row, Rw.col), Rw.data)
+                fr_lu = scipy.linalg.lu_factor(fr_op, overwrite_a=True)
+                solutions[i] = scipy.linalg.lu_solve(fr_lu, sources)
+            return solutions[:,:,:self.nd], solutions[:,:,self.nd]
+        if self._krylov is None or not np.array_equal(coil_vec, self._krylov_coil_vec):
+            if self._Rw_lu is None:
+                self._Rw_lu = scipy.sparse.linalg.splu(self.Rw.tocsc())
+            coil_flux = self.Mwc @ coil_vec
+            sources = np.c_[self.Mwd, coil_flux.real, coil_flux.imag]
+            self._krylov = WallKrylov(self._apply_Lw, self.Rw, self._Rw_lu.solve, sources)
+            self._krylov_coil_vec = coil_vec.copy()
+        solutions = self._krylov.solve(omega, tol)
+        return solutions[:,:,:self.nd], solutions[:,:,self.nd] + 1j*solutions[:,:,self.nd+1]
+
+    def _apply_Lw(self, vecs):
+        '''! Apply the wall inductance matrix, the only use of this matrix in frequency-response calculations by default
+
+        @param vecs Real wall currents `(nw,:)`
+        @result Wall fluxes `(nw,:)`
+        '''
+        return self.Lw @ vecs
+
+    def _solve_plasma(self, omega, s, a, coil_vec, wall_mode, wall_coil):
+        r'''! Solve for the plasma response at one frequency, given the wall solutions from \ref _solve_wall
+
+        With \f$ q \f$ the total plasma current, including the currents that shield or amplify the applied flux, the wall
+        currents are \f$ x_w = -i \omega (x_{coil} + x_{mode} q) \f$. This leaves a small system for \f$ q \f$ and the
+        mode amplitudes at each `s` and `a`.
+
+        @param omega Angular frequency [rad/s]
+        @param s Boozer stability parameter for each point `(npts,)`
+        @param a Boozer torque parameter for each point `(npts,)`
+        @param coil_vec Complex current in each coil `(n_vcoils,)`
+        @param wall_mode Wall solutions for the flux of each plasma mode `(nw,nd)`
+        @param wall_coil Wall solution for the flux of the coils `(nw,)`
+        @result Total plasma currents, in units of each mode `(npts,nd)`
+        @result Plasma mode amplitudes `(npts,nd)`
+        '''
+        perm = self._permeability(s, a)[:,None,None]
+        rho = (perm - 1.0)*np.linalg.inv(self.Ld)
+        # Flux in the plasma from the coils, with the wall currents they drive, and from wall currents driven by the plasma
+        coil_flux = (self.Mdc @ coil_vec - 1j*omega*(self.Mdw @ wall_coil))[:,None]
+        wall_flux = -1j*omega*(self.Mdw @ wall_mode)
+        nd = self.nd
+        mat = np.empty((perm.shape[0], 2*nd, 2*nd), dtype=complex)
+        rhs = np.empty((perm.shape[0], 2*nd, 1), dtype=complex)
+        # Total current: q = rho*flux + perm*x_d
+        mat[:,:nd,:nd] = np.identity(nd) - rho @ wall_flux
+        mat[:,:nd,nd:] = -perm*np.identity(nd)
+        rhs[:,:nd,:] = rho @ coil_flux
+        # Mode circuit equation: i*omega*perm*(flux + Ld*x_d) + Rd*x_d = 0
+        mat[:,nd:,:nd] = 1j*omega*perm*wall_flux
+        mat[:,nd:,nd:] = 1j*omega*perm*self.Ld + self.Rd
+        rhs[:,nd:,:] = -1j*omega*perm*coil_flux
+        result = np.linalg.solve(mat, rhs)[:,:,0]
+        return result[:,:nd], result[:,nd:]
+
+    def _check_coil_vec(self, coil_vec):
+        '''! Check and convert coil currents
+
+        @param coil_vec Complex current in each coil `(n_vcoils,)`
+        @result Coil currents as a complex array
+        '''
+        coil_vec = np.asarray(coil_vec, dtype=complex)
+        if coil_vec.shape != (self.Mwc.shape[1],):
+            raise ValueError('"coil_vec" must have shape ({0},), got {1}'.format(self.Mwc.shape[1], coil_vec.shape))
+        return coil_vec
+
+    def compute_fr(self, omega, coil_vec, wall_only=False, direct=False, tol=1.E-10):
         r'''! Compute the frequency response to coil currents varying as \f$ e^{i \omega t} \f$
 
-        \ref compute_L_ef must be called first to set the stability parameters, unless `wall_only=True`.
+        \ref compute_L_ef must be called first to set the stability parameters, unless `wall_only=True`. The wall solver
+        is reused by later calls with the same `coil_vec`. Use \ref scan_fr for sensor signals at many points.
 
         @param omega Angular frequency [rad/s]
         @param coil_vec Complex current in each coil `(n_vcoils,)`
         @param wall_only Compute the vacuum response of the wall, without the plasma?
+        @param direct Use a direct solver for the wall? This is much slower and uses more memory
+        @param tol Relative error tolerance of the wall solutions for `direct=False`
         @result Complex wall currents followed by plasma mode amplitudes (zero if `wall_only=True`) `(nw+nd,)`
         '''
+        coil_vec = self._check_coil_vec(coil_vec)
+        if not wall_only:
+            self._check_L_ef()
+        wall_mode, wall_coil = self._solve_wall(np.array([omega]), coil_vec, direct, tol)
         if wall_only:
-            # Vacuum response: coils and wall without the plasma, independent of s and a
-            fr_op = 1j*omega*self.Lw + self.Rw
-            rhs = -1j*omega*self.Mwc.dot(coil_vec)
-            result = np.linalg.solve(fr_op, rhs)
-            return np.r_[result, np.zeros((self.nd,))]
-        self._check_L_ef()
-        fr_op = 1j*omega*np.block([
-            [self.Lw_ef, self.Lwd_ef],
-            [self.Ldw_ef, self.Ld_ef]
-        ]) + scipy.sparse.block_diag((self.Rw, self.Rd), format="csr")
-        rhs = -1j*omega*np.r_[self.Lwc_ef.dot(coil_vec), self.Ldc_ef.dot(coil_vec)]
-        return np.linalg.solve(fr_op, rhs)
+            return np.r_[-1j*omega*wall_coil[0], np.zeros((self.nd,))]
+        plasma, modes = self._solve_plasma(omega, np.array([self.s]), np.array([self.a]), coil_vec, wall_mode[0], wall_coil[0])
+        return np.r_[-1j*omega*(wall_coil[0] + wall_mode[0] @ plasma[0]), modes[0]]
+
+    def scan_fr(self, omega, coil_vec, s=None, a=None, wall_only=False, direct=False, tol=1.E-10):
+        r'''! Compute sensor signals and plasma mode amplitudes for many frequencies and/or stability parameters
+
+        `omega`, `s`, and `a` may be scalars or arrays and are broadcast together, for example `s[:,None]` and `a[None,:]`
+        for a grid. Cost depends weakly on the number of frequencies, and very weakly on the number of stability points.
+        This does not use or change the parameters set by \ref compute_L_ef.
+
+        @param omega Angular frequencies [rad/s]
+        @param coil_vec Complex current in each coil `(n_vcoils,)`
+        @param s Boozer stability parameters (not used if `wall_only=True`)
+        @param a Boozer torque parameters (not used if `wall_only=True`)
+        @param wall_only Compute the vacuum response of the wall, without the plasma?
+        @param direct Use a direct solver for the wall? This is much slower and uses more memory
+        @param tol Relative error tolerance of the wall solutions for `direct=False`
+        @result Complex sensor signals, including the coils `(...,nsensors)` (`None` if the model has no sensors)
+        @result Complex plasma mode amplitudes (zero if `wall_only=True`) `(...,nd)`
+        '''
+        coil_vec = self._check_coil_vec(coil_vec)
+        if wall_only:
+            omega = np.asarray(omega, dtype=float)
+            s = a = np.full(omega.shape, np.nan)
+        elif s is None or a is None:
+            raise ValueError('"s" and "a" are required unless `wall_only=True`')
+        else:
+            omega, s, a = np.broadcast_arrays(np.asarray(omega, dtype=float), s, a)
+            self._permeability(s, a)  # Check values before starting
+        shape = omega.shape
+        omega, s, a = omega.ravel(), s.ravel(), a.ravel()
+        modes = np.zeros((omega.shape[0], self.nd), dtype=complex)
+        signals = None
+        if self.Msw is not None:
+            signals = np.empty((omega.shape[0], self.Msw.shape[0]), dtype=complex)
+
+        freqs, freq_inds = np.unique(omega, return_inverse=True)
+        for i, freq in enumerate(freqs):
+            pts = np.flatnonzero(freq_inds == i)
+            wall_mode, wall_coil = self._solve_wall(freqs[i:i+1], coil_vec, direct, tol)
+            plasma = np.zeros((pts.shape[0], self.nd), dtype=complex)
+            if not wall_only:
+                plasma, modes[pts,:] = self._solve_plasma(freq, s[pts], a[pts], coil_vec, wall_mode[0], wall_coil[0])
+            if signals is not None:
+                coil_signal = self.Msc @ coil_vec - 1j*freq*(self.Msw @ wall_coil[0])
+                mode_signal = self.Msp - 1j*freq*(self.Msw @ wall_mode[0])
+                signals[pts,:] = coil_signal + plasma @ mode_signal.T
+        if signals is not None:
+            signals = signals.reshape(shape + (-1,))
+        return signals, modes.reshape(shape + (self.nd,))
