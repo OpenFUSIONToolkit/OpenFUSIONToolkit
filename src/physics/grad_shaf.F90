@@ -221,7 +221,7 @@ TYPE :: gs_factory
   LOGICAL, POINTER, DIMENSION(:) :: axis_flag => NULL() !< FE boundary flag for on-axis nodes
   INTEGER(i4), POINTER, DIMENSION(:) :: axis_cell => NULL() !< Cell axis contact (0: none, 1: single vertex on axis, 2: edge on axis)
   LOGICAL :: plasma_on_axis = .FALSE. !< Plasma region (`reg==1`) touches the geometric axis \f$ R=0 \f$
-  INTEGER(i4) :: axis_ncons = 0 !< Number of axis regularity constraints (\f$ \nabla \psi = 0 \f$ at \f$ R=0 \f$)
+  INTEGER(i4) :: axis_ncons = 0 !< Number of axis regularity constraints, one per eliminated (slave) DoF (zero slope along edges leaving the axis and \f$ \partial \psi / \partial R = 0 \f$ on axis edges)
   INTEGER(i4), POINTER, DIMENSION(:) :: axis_cons_dof => NULL() !< Slave DoF owned by each axis constraint [axis_ncons]
   INTEGER(i4), POINTER, DIMENSION(:) :: axis_cons_kr => NULL() !< Constraint matrix row pointer (CSR) [axis_ncons+1]
   INTEGER(i4), POINTER, DIMENSION(:) :: axis_cons_lc => NULL() !< Constraint matrix column (DoF) indices (CSR)
@@ -339,7 +339,7 @@ TYPE :: gs_equil
   LOGICAL :: skip_targets = .FALSE. !< Skip toroidal current target in non-linear solve?
   LOGICAL :: prof_failed = .FALSE. !< A flux function update failed (set by the profile, ends @ref gs_solve)
   LOGICAL :: axis_f0_warned = .FALSE. !< Warning for nonzero `f_offset` with plasma on the geometric axis has been issued
-  LOGICAL :: axis_ffp_warned = .FALSE. !< Warning for nonzero FF' at \f$ \psi=0 \f$ with plasma on the geometric axis has been issued
+  LOGICAL :: axis_ffp_warned = .FALSE. !< Warning for nonzero F or FF' at the axis flux with plasma on the geometric axis has been issued
   INTEGER(i4) :: mode = 0 !< F definition mode, sets the meaning of `self%I%fp` (0 -> F', 1 -> F*F')
   INTEGER(i4) :: nx_points = 0 !< Number of X-points in current solution
   INTEGER(i4) :: nregularize = 0 !< Number of regularization terms
@@ -1314,21 +1314,16 @@ END FUNCTION gs_axis_cell_index
 !------------------------------------------------------------------------------
 !> Get the cell-local map \f$ T \f$ from master DoFs to all cell DoFs, \f$ \psi_{cell} = T \psi_{masters} \f$
 !!
-!! Identity on non-slave DoFs; the column of each slave DoF is zero and its resolved
-!! coefficients are placed in the rows (columns) of its masters. Masters of a slave must
-!! belong to every cell containing that slave.
+!! Identity on non-slave DoFs. The row of each slave DoF holds its coefficients in the columns of its
+!! masters (its diagonal entry is zero). Masters of a slave must belong to every cell containing that
+!! slave. Only call for cells containing slave DoFs.
 !------------------------------------------------------------------------------
-SUBROUTINE gs_axis_cell_map(self,j,tmat,has_slave)
+SUBROUTINE gs_axis_cell_map(self,j,tmat)
 CLASS(gs_factory), INTENT(in) :: self !< G-S object
 INTEGER(i4), INTENT(in) :: j(:) !< Cell DoFs [nce]
 REAL(r8), INTENT(out) :: tmat(:,:) !< Local map [nce,nce]
-LOGICAL, INTENT(out) :: has_slave !< Cell contains slave DoFs (if false `tmat` is not set)
 INTEGER(i4) :: jr,jm,k,idx,nce
 nce=SIZE(j)
-has_slave=.FALSE.
-IF(self%axis_ncons==0)RETURN
-has_slave=ANY(self%axis_slave(j))
-IF(.NOT.has_slave)RETURN
 tmat=0.d0
 DO jr=1,nce
   tmat(jr,jr)=1.d0
@@ -1354,11 +1349,10 @@ CLASS(gs_factory), INTENT(in) :: self !< G-S object
 INTEGER(i4), INTENT(in) :: j(:) !< Cell DoFs [nce]
 REAL(r8), INTENT(inout) :: lop(:,:) !< Local matrix [nce,nce]
 REAL(r8), ALLOCATABLE :: tmat(:,:)
-LOGICAL :: has_slave
 IF(self%axis_ncons==0)RETURN
 IF(.NOT.ANY(self%axis_slave(j)))RETURN
 ALLOCATE(tmat(SIZE(j),SIZE(j)))
-CALL gs_axis_cell_map(self,j,tmat,has_slave)
+CALL gs_axis_cell_map(self,j,tmat)
 lop=MATMUL(TRANSPOSE(tmat),MATMUL(lop,tmat))
 DEALLOCATE(tmat)
 END SUBROUTINE gs_axis_cell_mat
@@ -6255,11 +6249,7 @@ SELECT CASE(self%mode)
     ! pt=self%gs%fe_rep%mesh%log2phys(cell,f)
     CALL self%psi_eval%interp(cell,f,gop,psitmp)
     IF(in_plasma.AND.(psitmp(1)>self%equil%plasma_bounds(1)))THEN
-      IF(self%equil%mode==0)THEN
-        val(1)=self%equil%psiscale*(self%equil%ffp_scale*self%equil%I%f(psitmp(1))+self%equil%I%f_offset)
-      ELSE
-        val(1)=self%equil%psiscale*SIGN(1.d0,self%equil%I%f_offset)*SQRT(self%equil%ffp_scale*self%equil%I%f(psitmp(1)) + self%equil%I%f_offset**2)
-      END IF
+      val(1)=self%equil%psiscale*gs_fpol(self%equil,psitmp(1))
     ELSE
       val(1)=self%equil%psiscale*self%equil%I%f_offset
     END IF

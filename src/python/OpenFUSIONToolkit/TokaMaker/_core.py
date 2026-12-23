@@ -1704,6 +1704,10 @@ class TokaMaker():
     def set_psi(self,psi,update_bounds=False):
         '''! Set poloidal flux values on node points
 
+        With `axis_regularity` enabled, values at the eliminated nodes next to the geometric axis are recomputed from the
+        regularity constraints, so `get_psi()` does not return exactly the values set here (see
+        \ref doc_tokamaker_model_options_axis).
+
         @param psi Poloidal flux values (should not be normalized!)
         @param update_bounds Update plasma bounds by determining new limiting points
         '''
@@ -3575,6 +3579,10 @@ class TokaMaker_equilibrium():
 
     def set_psi(self,psi,update_bounds=False):
         '''! Set poloidal flux values on node points
+
+        With `axis_regularity` enabled, values at the eliminated nodes next to the geometric axis are recomputed from the
+        regularity constraints, so `get_psi()` does not return exactly the values set here (see
+        \ref doc_tokamaker_model_options_axis).
 
         @param psi Poloidal flux values (should not be normalized!)
         @param update_bounds Update plasma bounds by determining new limiting points
