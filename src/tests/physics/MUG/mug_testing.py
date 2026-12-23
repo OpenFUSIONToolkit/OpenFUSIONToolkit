@@ -555,11 +555,11 @@ def validate_solid():
     return retval
 
 
-def validate_solid_collapse(exe, vbc, nbc, tbc, rtol, max_extra_its=0, **kwargs):
+def validate_solid_collapse(exe, vbc, nbc, tbc, rtol, max_its_ratio=1.0, **kwargs):
     '''Run a solid-region case with and without `xmhd_collapse_bc` and compare every field of the final states
 
     Differences are relative to the maximum of each field, except for the velocity components, which use the maximum over
-    all of them. The number of linear iterations may increase by at most `max_extra_its` in any step.
+    all of them. The number of linear iterations in any step may be at most `max_its_ratio` times that without collapsing.
     '''
     fields = []
     times = []
@@ -586,7 +586,7 @@ def validate_solid_collapse(exe, vbc, nbc, tbc, rtol, max_extra_its=0, **kwargs)
             print("FAILED: {0} differs with collapsed rows! ({1})".format(key, err))
             retval = False
     print("Linear iterations: {0} (collapsed), {1} (full)".format(its[0], its[1]))
-    if (its[0] > its[1] + max_extra_its).any():
+    if (its[0] > max_its_ratio*its[1]).any():
         print("FAILED: More linear iterations with collapsed rows!")
         retval = False
     return retval

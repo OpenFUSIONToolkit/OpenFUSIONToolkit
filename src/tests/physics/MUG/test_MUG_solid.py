@@ -24,11 +24,14 @@ def test_solid_collapse_petsc():
 
 
 def test_solid_collapse_blocks():
-    '''As `test_solid_collapse`, with several blocks from a graph partition of the (non-symmetric) collapsed pattern'''
-    assert validate_solid_collapse(EXE, 'norm', 'd', 'd', 1.E-4, max_extra_its=5, nlocal=4, tight=True)
+    '''As `test_solid_collapse`, with several blocks from a graph partition of the (non-symmetric) collapsed pattern
+
+    The two patterns are partitioned differently, which changes the iteration count by up to 25% in either direction
+    depending on the METIS build and number of blocks.'''
+    assert validate_solid_collapse(EXE, 'norm', 'd', 'd', 1.E-4, max_its_ratio=1.5, nlocal=4, tight=True)
 
 
 @pytest.mark.mpi
 def test_solid_collapse_mpi():
     '''As `test_solid_collapse`, distributed over two MPI processes.'''
-    assert validate_solid_collapse(EXE, 'norm', 'd', 'd', 1.E-4, max_extra_its=5, tight=True, nlevels=2, nproc=2)
+    assert validate_solid_collapse(EXE, 'norm', 'd', 'd', 1.E-4, max_its_ratio=1.5, tight=True, nlevels=2, nproc=2)
