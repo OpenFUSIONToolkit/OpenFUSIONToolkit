@@ -1185,6 +1185,58 @@ class TokaMaker():
             raise ValueError("Error in lin_solve: {0}".format(error_string.value.decode()))
         return self.copy_eq()
 
+    def newton_setup(self):
+        r'''! Set up the Newton (first-order) linearization of the nonlinear G-S solve about the current equilibrium
+
+        The equilibrium should be converged with @ref solve. The linearized operator of the solve is assembled and
+        factored once, and @ref newton_step then takes Newton steps from this equilibrium with the present
+        profiles, scale factors, targets and coil currents. A step with unchanged inputs returns this
+        equilibrium, and the change of a step under perturbed inputs is the first-order change of the converged
+        equilibrium (unlike @ref lin_solve, which holds the plasma source fixed). It is exact for hard global
+        targets; a few terms are neglected, which makes the change approximate (see @ref oft_gs_newton): the
+        derivatives of the isoflux gradient weights, of the X-point half-planes of the cut-cell LCFS, of the
+        test functions of soft targets (Gauss-Newton), and the O-point motion of a soft \f$ R_0 \f$ or
+        \f$ Z_0 \f$ target set without the other. Each step costs one
+        source evaluation and a few back-solves, so this is much cheaper than full solves for derivatives such as
+        reconstruction Jacobians with several degrees of freedom.
+
+        Supported: free-boundary equilibria with \f$ F F' \f$ profiles (`mode=1`), flat or piecewise-linear
+        (`linterp`, `mlinterp`) profiles on \f$ \hat{\psi} \f$, fixed or fit (isoflux, flux, saddle, Mirnov)
+        coil currents with hard or soft global targets. A `ValueError` describes any unsupported setting
+        (fixed-boundary, dipole or mirror equilibria, anisotropic pressure, profiles on toroidal flux or bootstrap
+        profiles, time-dependent solves).
+
+        A previous linearization is replaced; @ref newton_clear frees it.
+
+        @result Setup time [s]
+        '''
+        setup_time = c_double()
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_newton_setup(self._tMaker_ptr,ctypes.byref(setup_time),error_string)
+        if error_string.value != b'':
+            raise ValueError("Error in newton_setup: {0}".format(error_string.value.decode()))
+        return setup_time.value
+
+    def newton_step(self):
+        r'''! Take one Newton step of the nonlinear G-S solve from the linearization point of @ref newton_setup
+
+        The step uses the present profiles, scale factors, targets and (if not fit) coil currents, and updates
+        the equilibrium as @ref solve does. Restore the linearization point's inputs (eg. with @ref replace_eq)
+        between steps that perturb different inputs, as a step changes the scale factors and coil currents it
+        solves for.
+        '''
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_newton_step(self._tMaker_ptr,error_string)
+        if error_string.value != b'':
+            raise ValueError("Error in newton_step: {0}".format(error_string.value.decode()))
+
+    def newton_clear(self):
+        r'''! Free the Newton linearization of @ref newton_setup'''
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_newton_delete(self._tMaker_ptr,error_string)
+        if error_string.value != b'':
+            raise ValueError("Error in newton_clear: {0}".format(error_string.value.decode()))
+
     def vac_solve(self,psi=None,rhs_source=None):
         '''! Solve for vacuum solution (no plasma), with present coil currents
         and optional other currents

@@ -2056,14 +2056,15 @@ DO j=1,self%isoflux_ntargets
   CALL bmesh_findcell(device%fe_rep%mesh,cells((j-1)*2+1),self%isoflux_targets(1:2,j),f)
   CALL psi_eval%interp(cells((j-1)*2+1),f,goptmp,pol_val)
   rhs(j)=pol_val(1)
-  CALL bmesh_findcell(device%fe_rep%mesh,cells((j-1)*2+2),self%isoflux_targets(4:5,j),f)
-  CALL psi_eval%interp(cells((j-1)*2+2),f,goptmp,pol_val)
-  rhs(j)=rhs(j)-pol_val(1)
+  !---Gradient weight at the target point (before `f` is reused for the reference point)
   IF(device%isoflux_grad_wt_lim>0.d0)THEN
     CALL device%fe_rep%mesh%jacobian(cells((j-1)*2+1),f,goptmp,v)
     CALL psi_geval2%interp(cells((j-1)*2+1),f,goptmp,gpsi)
     wt_tmp(j)=SQRT(SUM(gpsi(1:2)**2))
   END IF
+  CALL bmesh_findcell(device%fe_rep%mesh,cells((j-1)*2+2),self%isoflux_targets(4:5,j),f)
+  CALL psi_eval%interp(cells((j-1)*2+2),f,goptmp,pol_val)
+  rhs(j)=rhs(j)-pol_val(1)
 END DO
 roffset=self%isoflux_ntargets
 coffset=2*self%isoflux_ntargets
@@ -3380,6 +3381,8 @@ SELECT CASE(ierr)
     err_reason='Toroidal flux map update failed'
   CASE(-10)
     err_reason='Non-finite state or failed flux function update'
+  CASE(-11)
+    err_reason='Configuration not supported by the Newton linearization'
   CASE DEFAULT
     err_reason='Unknown reason'
 END SELECT
