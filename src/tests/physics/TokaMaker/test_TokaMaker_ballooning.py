@@ -48,7 +48,7 @@ def salpha_scan(monkeypatch, s, alpha, well=0.0, **kwargs):
         return dict(salpha_coeffs(s, alpha, well=well), q=1.0, dqdpsi=s, psi_N=psi_N)
 
     monkeypatch.setattr(ballooning, 'ballooning_surface', surface)
-    return compute_ballooning_stability(DummyEquilibrium(), psi=[0.5], **kwargs)
+    return compute_ballooning_stability(DummyEquilibrium(), psi=[np.nextafter(0.5, 1.0)], **kwargs)
 
 
 @pytest.mark.parametrize("s, alpha_ref", ((0.02, 0.1228), (0.05, 0.1911), (0.2, 0.3151), (1.0, 0.6086)))
@@ -105,7 +105,7 @@ def test_ballooning_mercier(monkeypatch, s):
 def test_ballooning_low_shear(monkeypatch, s):
     '''Where the shear is too low for the default number of turns, a stable result gives a warning and an unstable one does not'''
     for eigenvalues in (True, False):
-        with pytest.warns(UserWarning, match='shear is too low at psi_N = 0.5'):
+        with pytest.warns(UserWarning, match='shear is too low at psi_N = 0.5$'):
             assert salpha_scan(monkeypatch, s, 0.05, well=-0.01, theta_k=0.0, eigenvalues=eigenvalues)['stable'][0]
         with warnings.catch_warnings():
             warnings.simplefilter('error')
@@ -242,7 +242,7 @@ def test_ballooning_failed_eigensolve(monkeypatch, legacy):
 
     monkeypatch.setattr(ballooning, 'ballooning_surface', surface)
     monkeypatch.setattr(ballooning, 'eigh_tridiagonal', solver)
-    psi = [0.3, 0.5, 0.7]
+    psi = [0.3, np.nextafter(0.5, 1.0), 0.7] # Messages should not show round-off
     ref = compute_ballooning_stability(DummyEquilibrium(), psi=psi, theta_k=0.0, rho=1.E-7)
     assert np.all(ref['valid']) and np.all(ref['gamma'] > 0.0)
     calls.clear()

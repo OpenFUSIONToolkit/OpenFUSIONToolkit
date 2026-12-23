@@ -172,7 +172,7 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None):
     # Resample contour uniformly in polar angle about the O-point
     pts = equil.trace_surf(psi_N)
     if pts is None:
-        raise ValueError('Failed to trace surface at psi_N = {0}'.format(psi_N))
+        raise ValueError('Failed to trace surface at psi_N = {0:.6g}'.format(psi_N))
     R0, Z0 = equil.o_point
     theta = numpy.arctan2(pts[:,1]-Z0, pts[:,0]-R0)
     theta0 = theta[0]
@@ -195,7 +195,7 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None):
     grad_psi = grad_eval.eval(r)
     sgn = numpy.sign(numpy.mean(Zu*grad_psi[:,0] - Ru*grad_psi[:,1]))
     nR = sgn*Zu/lu # Unit normal along grad(psi)
-    kappa_s = sgn*(Ru*Zuu - Zu*Ruu)/lu**3 # div(n)
+    kappa_s = sgn*(Ru*Zuu - Zu*Ruu)/lu**3 # Curvature of the contour in the (R,Z) plane
     Bp = numpy.sqrt(grad_psi[:,0]**2 + grad_psi[:,1]**2)/R
     # Flux functions (derivatives are w.r.t. unnormalized psi)
     _, F, Fp, _, Pp = equil.get_profiles(psi=numpy.r_[psi_N])
@@ -224,8 +224,8 @@ def ballooning_surface(equil, psi_N, ntheta=256, bp_kmax=None, grad_eval=None):
     # One bad sample (eg. a point off the mesh, where the interpolator returns NaN) spreads through the spectral operations
     bad = [key for key, val in coeffs.items() if not numpy.all(numpy.isfinite(val))]
     if bad:
-        raise ValueError('Non-finite ballooning coefficients ({0}) on surface psi_N = {1}: {2} non-finite grad(psi) '
-            'samples, min(B_p) = {3:.3E} (surface off the mesh, or B_p = 0?)'.format(', '.join(bad), psi_N,
+        raise ValueError('Non-finite ballooning coefficients ({0}) on surface psi_N = {1:.6g}: {2} non-finite grad(psi) '
+            'samples, min(B_p) = {3:.3E} (surface off the mesh, B_p = 0, or F = 0?)'.format(', '.join(bad), psi_N,
             numpy.count_nonzero(~numpy.isfinite(grad_psi).all(axis=1)), numpy.nanmin(Bp)))
     coeffs['psi_N'] = psi_N
     return coeffs
@@ -296,7 +296,8 @@ def _ballooning_matrix(coeffs, nturns, theta_k, mass=True):
     # LAPACK's dpttrf can succeed on non-finite input, so never factor or solve without this check
     if numpy.isnan(D_I) or not (numpy.all(numpy.isfinite(diag)) and numpy.all(numpy.isfinite(off)) and
                                 (M is None or numpy.all(numpy.isfinite(M)))):
-        raise ValueError('Non-finite ballooning matrix (psi_N = {0}, theta_k = {1})'.format(coeffs.get('psi_N', 'unknown'), theta_k))
+        psi_N = '{0:.6g}'.format(coeffs['psi_N']) if 'psi_N' in coeffs else 'unknown'
+        raise ValueError('Non-finite ballooning matrix (psi_N = {0}, theta_k = {1:.6g})'.format(psi_N, theta_k))
     return diag, off, M, m*h, D_I
 
 
@@ -399,14 +400,14 @@ def compute_ballooning_stability(equil, psi=None, npsi=20, psi_pad=0.02, ntheta=
             else:
                 stable[i] = all(ballooning_stable(coeffs, nturns=nturns, theta_k=th) for th in theta_k)
         except (ValueError, numpy.linalg.LinAlgError) as err: # Keep results for the other surfaces
-            errors.append('psi_N = {0}: {1}'.format(psi_N, err))
+            errors.append('psi_N = {0:.6g}: {1}'.format(psi_N, err))
             continue
         q[i] = coeffs['q']
         dqdpsi[i] = coeffs['dqdpsi']
         D_I[i] = ballooning_mercier(coeffs)
         valid[i] = True
         if stable[i] and nturns is None and not _default_turns(coeffs)[1]:
-            unresolved.append(str(psi_N))
+            unresolved.append('{0:.6g}'.format(psi_N))
     if errors:
         warn('Ballooning stability could not be evaluated on {0} of {1} surfaces:\n  {2}'.format(len(errors),
             psi.shape[0], '\n  '.join(errors)))

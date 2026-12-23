@@ -13,8 +13,11 @@ stability boundary of each one with its built-in `OpenFUSIONToolkit.TokaMaker.ba
 module. The pedestal at which the edge first crosses that boundary is the prediction.
 [GPEC](https://github.com/OpenFUSIONToolkit/GPEC) can optionally compute the same boundary from a
 gEQDSK of each equilibrium, as an independent check and as an example of coupling TokaMaker to
-GPEC. NT is the interesting case here because an NT edge has no access to the second
-stable region, so the first ballooning boundary is the operative pedestal limit.
+GPEC. NT is the interesting case here because high-n ballooning modeling has found that NT
+equilibria do not have access to the second stable region
+([A.O. Nelson et al., Nucl. Fusion 62, 096020 (2022)](https://doi.org/10.1088/1741-4326/ac8064)).
+This example relies on that result, and does not test it, when it takes the first ballooning
+boundary as the operative pedestal limit.
 
 The example uses the same DIII-D NT discharge (shot 192185 at 2440 ms) and mesh as the other
 DIII-D examples in `examples/TokaMaker/DIIID`, which it reads directly from that folder.
@@ -149,7 +152,10 @@ it depends on external tools.
   matrix on a field line, with the ends matched to the decaying large-angle solution, while GPEC integrates the
   ballooning equation for $\Delta'$. On this example they agree to within a few percent in
   $\max(\alpha/\alpha_{crit})$ and in the marginal pedestal height, and by a few percent more on
-  individual surfaces. Only the ballooning angle $\theta_k = 0$ is used in both. This is enough for
+  individual surfaces. Part of the difference is that GPEC sets the solution to zero at a finite
+  distance along the field line. For the 260 eV case, making that distance 16 times longer reduces
+  the difference from 2.5-3.8% to 1.1-1.5% for $\psi_N$ = 0.4-0.85, but it does not explain the
+  difference in the pedestal. Only the ballooning angle $\theta_k = 0$ is used in both. This is enough for
   the first boundary here, but not for judging stability above it, where surfaces that are stable at
   $\theta_k = 0$ can be unstable at other angles.
 
