@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # TokaMaker tests: shaped fixed-boundary equilibrium (LCFS shape and length, profiles at the LCFS, reconstruction
-# and diamagnetic flux targets)
+# and diamagnetic flux targets) and calculations that require a free boundary
 import pytest
 import numpy as np
 from tokamaker_testing import mp_run
@@ -12,6 +12,7 @@ from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
+from OpenFUSIONToolkit.TokaMaker.mug_tok import MUGToksim
 from OpenFUSIONToolkit.TokaMaker.util import create_isoflux, create_power_flux_fun, read_eqdsk
 from OpenFUSIONToolkit.TokaMaker.reconstruction import reconstruction
 
@@ -451,3 +452,56 @@ def test_fixed_boundary_results_kept():
     assert all(results['lim_kept'])
     assert all(results['lim_owned'])
     assert np.allclose(results['lim_shift'],0.1,atol=1.E-3)
+
+
+def run_fixed_td_case(mp_q):
+    # Fixed-boundary model with a conducting region and a coil
+    gs_mesh = gs_Domain(rextent=1.0,zextents=[0.0,1.0])
+    gs_mesh.define_region('air',0.1,'boundary')
+    gs_mesh.define_region('plasma',0.1,'plasma')
+    gs_mesh.define_region('vv',0.1,'conductor',eta=1.E-6)
+    gs_mesh.define_region('coil',0.1,'coil')
+    gs_mesh.add_rectangle(0.4,0.4,0.2,0.2,'plasma')
+    gs_mesh.add_rectangle(0.8,0.4,0.1,0.1,'vv')
+    gs_mesh.add_rectangle(0.8,0.8,0.1,0.1,'coil')
+    mesh_pts, mesh_lc, mesh_reg = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.settings.free_boundary = False
+    mygs.setup_model(mesh_pts, mesh_lc, reg=mesh_reg, cond_dict=gs_mesh.get_conductors(),
+        coil_dict=gs_mesh.get_coils(), order=2)
+    mygs.set_coil_currents({'COIL': 1.E3})
+    psi0 = mygs.vac_solve().get_psi(False)
+    mug_sim = MUGToksim(mygs)
+    calls = {
+        'compute_linear_stability': lambda: mygs.compute_linear_stability(1.E3,2),
+        'compute_wall_modes': lambda: mygs.compute_wall_modes(2),
+        'setup_td': lambda: mygs.setup_td(1.E-3,1.E-13,1.E-11),
+        'set_psi_dt': lambda: mygs.set_psi_dt(psi0,1.E-3),
+        'mugtok_setup': lambda: mug_sim.setup(1.E-3,1.E-13,1.E-11,{})
+    }
+    errors = {}
+    for name, call in calls.items():
+        try:
+            call()
+        except Exception as e:
+            errors[name] = str(e)
+        else:
+            errors[name] = ''
+    # Clearing the time step is allowed, and the rejected calls must not affect later solves
+    mygs.set_psi_dt(psi0,-1.0)
+    psi1 = mygs.vac_solve().get_psi(False)
+    mp_q.put([errors, abs(psi1-psi0).max()/abs(psi0).max()])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_fixed_boundary_td_unsupported():
+    '''Time-dependent, linear stability and wall-mode calculations raise a clear error for a fixed-boundary model'''
+    results = mp_run(run_fixed_td_case,())
+    assert results is not None, "FAILED: process died!"
+    errors, psi_diff = results
+    assert len(errors) == 5
+    for name, error in errors.items():
+        assert 'require a free-boundary model' in error, name
+    assert psi_diff < 1.E-10

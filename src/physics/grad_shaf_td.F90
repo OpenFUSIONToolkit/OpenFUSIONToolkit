@@ -620,6 +620,8 @@ self%F=>self%gs_equil%I
 self%P=>self%gs_equil%P
 IF(self%F%coord()/=0.OR.self%P%coord()/=0)CALL oft_abort( &
   'Toroidal flux profiles not supported in time-dependent solves','setup_mfop',__FILE__)
+IF(.NOT.self%gs_device%free)CALL oft_abort( &
+  'Time-dependent solves require a free-boundary model','setup_mfop',__FILE__)
 !
 ALLOCATE(self%eta_reg(self%gs_device%mesh%nreg))
 self%eta_reg=-1.d0

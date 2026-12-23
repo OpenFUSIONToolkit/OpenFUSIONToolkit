@@ -153,6 +153,8 @@ class MUGToksim():
               incomp=True, allow_toroidal_flow=False):
         '''! Set up the coupled solver
 
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
+
         @param dt Timestep [s]
         @param lin_tol Linear solver tolerance
         @param nl_tol Non-linear solver tolerance
