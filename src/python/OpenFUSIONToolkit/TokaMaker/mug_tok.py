@@ -127,9 +127,10 @@ class MUGToksim():
                          ctypes.byref(reg_loc), error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        self._pr = numpy.ctypeslib.as_array(r_loc, shape=(np_loc.value, 3))
-        self._plc = numpy.ctypeslib.as_array(lc_loc, shape=(nc_loc.value, 3))
-        self._preg = numpy.ctypeslib.as_array(reg_loc, shape=(nc_loc.value,))
+        # Copy, as the Fortran arrays are freed with this object
+        self._pr = numpy.ctypeslib.as_array(r_loc, shape=(np_loc.value, 3)).copy()
+        self._plc = numpy.ctypeslib.as_array(lc_loc, shape=(nc_loc.value, 3)).copy()
+        self._preg = numpy.ctypeslib.as_array(reg_loc, shape=(nc_loc.value,)).copy()
 
     @property
     def pressure_r(self):

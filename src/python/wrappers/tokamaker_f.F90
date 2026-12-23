@@ -2054,7 +2054,7 @@ END SUBROUTINE tokamaker_get_field_eval
 !! \ref tokamaker_f::tokamaker_get_field_eval
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_apply_field_eval(tMaker_equil_ptr,int_obj,int_type,pt_ptr,npts,fbary_tol,dim,field_ptr) BIND(C,NAME="tokamaker_apply_field_eval")
-TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< TokaMaker equilibrium instance
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< TokaMaker equilibrium instance (not used when destroying `int_obj`)
 TYPE(c_ptr), VALUE, INTENT(in) :: int_obj !< Pointer to interpolation object
 INTEGER(c_int), VALUE, INTENT(in) :: int_type !< Field type (negative to destroy)
 TYPE(c_ptr), VALUE, INTENT(in)  :: pt_ptr !< Location for evaluation [X,Y,Z] (3D) or [X,Y,0] (2D)
@@ -2070,8 +2070,7 @@ REAL(8) :: f(3),goptmp(3,4),vol,fmin,fmax
 REAL(r8), POINTER, DIMENSION(:,:) :: pts,field
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
-IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj))CALL oft_abort("TokaMaker equilibrium object not associated","tokamaker_apply_field_eval",__FILE__)
-IF(int_type<0)THEN
+IF(int_type<0)THEN ! Does not use the equilibrium, as it may already be destroyed
   IF(ABS(int_type)==1)THEN
     CALL c_f_pointer(int_obj, b_interp_obj)
     CALL b_interp_obj%delete
@@ -2088,6 +2087,7 @@ IF(int_type<0)THEN
   END IF
   RETURN
 END IF
+IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj))CALL oft_abort("TokaMaker equilibrium object not associated","tokamaker_apply_field_eval",__FILE__)
 IF(int_type==1)THEN
   CALL c_f_pointer(int_obj, b_interp_obj)
 ELSE IF(int_type>=2.AND.int_type<=4)THEN
@@ -2681,7 +2681,7 @@ SUBROUTINE tokamaker_set_coil_current_dist(tMaker_ptr,iCoil,curr_dist,dist_point
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< TokaMaker instance
 INTEGER(c_int), VALUE, INTENT(in) :: iCoil !< Coil index
 TYPE(c_ptr), VALUE, INTENT(in) :: curr_dist !< Current distribution for coil
-TYPE(c_ptr), INTENT(out) :: dist_pointer !< Pointer to current distribution (for use in plotting)
+TYPE(c_ptr), INTENT(out) :: dist_pointer !< Pointer to current distribution, freed when it is disabled or the model is destroyed (null if uniform or on error)
 LOGICAL(c_bool), VALUE, INTENT(in) :: normalize !< Normalize distribution to have unit current?
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 INTEGER(4) :: i,ic
@@ -2692,41 +2692,33 @@ TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
 ic = ABS(iCoil) ! Reset coil index, use allocation of dist_coil(ic) to track whether distribution is set
-IF(iCoil<0)THEN
-  IF(ASSOCIATED(tMaker_obj%device%dist_coil(ic)%v))THEN
-    DEALLOCATE(tMaker_obj%device%dist_coil(ic)%v)
-    dist_pointer=c_null_ptr
-  ELSE
-    RETURN
-  END IF
-ELSE
-  IF(.NOT.ASSOCIATED(tMaker_obj%device%dist_coil(ic)%v))ALLOCATE(tMaker_obj%device%dist_coil(ic)%v(tMaker_obj%gs_equil%psi%n))
-  CALL c_f_pointer(curr_dist, vals_tmp, [tMaker_obj%gs_equil%psi%n])
-  tMaker_obj%device%dist_coil(ic)%v = vals_tmp
-  dist_pointer=C_LOC(tMaker_obj%device%dist_coil(ic)%v)
-END IF
-! Update coil flux to overwrite old uniform distribution
+dist_pointer=c_null_ptr
+IF((iCoil<0).AND.(.NOT.ASSOCIATED(tMaker_obj%device%dist_coil(ic)%v)))RETURN ! Distribution is already uniform
+! Compute new coil source
 NULLIFY(tmp_vec)
 call tMaker_obj%gs_equil%psi%new(tmp_vec)
-
-IF(ASSOCIATED(tMaker_obj%device%dist_coil(ic)%v))THEN
+IF(iCoil<0)THEN
+  DEALLOCATE(tMaker_obj%device%dist_coil(ic)%v)
+  CALL gs_coil_source(tMaker_obj%device,ic,tmp_vec)
+ELSE
+  CALL c_f_pointer(curr_dist, vals_tmp, [tMaker_obj%gs_equil%psi%n])
   CALL gs_coil_source_distributed(tMaker_obj%device,ic,tmp_vec,vals_tmp)
+  norm=1.d0
   IF(normalize)THEN
     norm = tmp_vec%sum()
-    IF(ABS(norm)<1.d-12)THEN
+    IF(ABS(norm)<1.d-12)THEN ! Return before the existing distribution is changed
       CALL copy_string('Normalization value close to zero',error_str)
       CALL tmp_vec%delete()
-      DEALLOCATE(tmp_vec,tMaker_obj%device%dist_coil(ic)%v)
-      dist_pointer=c_null_ptr
+      DEALLOCATE(tmp_vec)
       RETURN
     END IF
     CALL tmp_vec%scale(1.d0/norm)
-    tMaker_obj%device%dist_coil(ic)%v = tMaker_obj%device%dist_coil(ic)%v / norm
   END IF
-ELSE
-  CALL gs_coil_source(tMaker_obj%device,ic,tmp_vec)
+  IF(.NOT.ASSOCIATED(tMaker_obj%device%dist_coil(ic)%v))ALLOCATE(tMaker_obj%device%dist_coil(ic)%v(tMaker_obj%gs_equil%psi%n))
+  tMaker_obj%device%dist_coil(ic)%v = vals_tmp / norm
+  dist_pointer=C_LOC(tMaker_obj%device%dist_coil(ic)%v)
 END IF
-
+! Update coil flux to overwrite the previous distribution
 CALL tMaker_obj%device%zerob_bc%apply(tmp_vec)
 CALL gs_vacuum_solve(tMaker_obj%device,tMaker_obj%device%psi_coil(ic)%f,tmp_vec)
 ! Update coil mutual inductances

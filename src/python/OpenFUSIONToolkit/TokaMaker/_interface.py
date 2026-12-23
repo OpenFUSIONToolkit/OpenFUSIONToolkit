@@ -371,10 +371,11 @@ tokamaker_set_coil_current_dist = ctypes_subroutine(oftpy_lib.tokamaker_set_coil
 
 class TokaMaker_field_interpolator():
     '''! Interpolation class for Grad-Shafranov fields'''
-    def __init__(self,tMaker_equil_obj,int_obj,int_type,dim,fbary_tol=1.E-8):
+    def __init__(self,equil,int_obj,int_type,dim,fbary_tol=1.E-8):
         '''! Initialize interpolation object
 
-        @param tMaker_equil_obj Address of Fortran TokaMaker equilibrium object
+        @param equil TokaMaker equilibrium object (See @ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker_equilibrium "TokaMaker_equilibrium"),
+        kept while this object exists as the Fortran interpolation object uses its fields
         @param int_obj Address of Fortran interpolation object
         @param int_type Interpolation type (see @ref TokaMaker.TokaMaker.get_field_eval "get_field_eval")
         @param dim Dimension of vector field
@@ -387,7 +388,7 @@ class TokaMaker_field_interpolator():
         else:
             self._dim_eval = dim
         self.val = numpy.zeros((self._dim_eval,), dtype=numpy.float64)
-        self._tMaker_equil_obj = tMaker_equil_obj
+        self._equil = equil
         self._int_obj = int_obj
         self.fbary_tol = fbary_tol
 
@@ -395,7 +396,8 @@ class TokaMaker_field_interpolator():
         '''Destroy underlying interpolation object'''
         pts_eval = numpy.zeros((1,1), dtype=numpy.float64)
         vals_out = numpy.zeros((1,1), dtype=numpy.float64)
-        tokamaker_apply_field_eval(self._tMaker_equil_obj,self._int_obj,-self.int_type,pts_eval,1,self.fbary_tol,self._dim_eval,vals_out)
+        # The equilibrium is not needed here and may already be invalid (eg. after `TokaMaker.reset()`)
+        tokamaker_apply_field_eval(c_void_p(),self._int_obj,-self.int_type,pts_eval,1,self.fbary_tol,self._dim_eval,vals_out)
 
     def eval(self,pts):
         '''! Evaluate field at a given location
@@ -414,7 +416,7 @@ class TokaMaker_field_interpolator():
         pts_eval = numpy.zeros((npts,3), dtype=numpy.float64)
         pts_eval[:,:2] = pts
         vals_out = numpy.zeros((npts,self._dim_eval), dtype=numpy.float64)
-        tokamaker_apply_field_eval(self._tMaker_equil_obj,self._int_obj,self.int_type,pts_eval,npts,self.fbary_tol,self._dim_eval,vals_out)
+        tokamaker_apply_field_eval(self._equil.c_ptr,self._int_obj,self.int_type,pts_eval,npts,self.fbary_tol,self._dim_eval,vals_out)
         if in_1d:
             return vals_out[0,:self.dim].copy()
         else:
