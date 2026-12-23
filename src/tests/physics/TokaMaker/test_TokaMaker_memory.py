@@ -224,3 +224,103 @@ def test_coil_current_dist_state():
     assert results['L_after_disable'] < 1.E-10
     assert not results['stored_after_disable']
     assert results['stored_after_reset'] == 0
+
+
+def run_replace_td_case(mp_q):
+    mygs = setup_case()
+    eq = mygs.copy_eq()
+    dt = 1.E-3
+    results = {'not_setup': get_error(lambda: mygs.step_td(0.0,dt))}
+    def run_step():
+        mygs.setup_td(dt,1.E-12,1.E-10)
+        info = mygs.step_td(0.0,dt)
+        return info, mygs.get_psi(False)
+    info, psi = run_step()
+    # The solver was set up from the equilibrium that is replaced here
+    mygs.replace_eq(source_eq=eq)
+    junk = reuse_memory(mygs)
+    psi_start = mygs.get_psi(False)
+    results['replaced'] = get_error(lambda: mygs.step_td(info[0],dt))
+    results['psi_kept'] = np.array_equal(mygs.get_psi(False),psi_start)
+    # The same step from the same equilibrium after a new setup
+    new_info, new_psi = run_step()
+    results['nretry'] = [info[4], new_info[4]]
+    results['step_change'] = abs(psi-psi_start).max()/abs(psi_start).max()
+    results['step_diff'] = abs(new_psi-psi).max()/abs(psi_start).max()
+    # The solver is also removed with the model
+    mygs.reset()
+    results['reset'] = get_error(lambda: mygs.step_td(0.0,dt))
+    del junk
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_replace_eq_requires_setup_td():
+    '''After `replace_eq()`, `step_td` raises a clear error until `setup_td` is called again, instead of using the
+    previous equilibrium'''
+    results = mp_run(run_replace_td_case,(),timeout=120)
+    assert results is not None, "FAILED: process died!"
+    for name in ('not_setup','replaced'):
+        assert results[name] is not None, name
+        assert 'call "setup_td" first' in results[name][1], (name, results[name])
+    assert results['reset'] is not None
+    assert results['psi_kept']
+    assert min(results['nretry']) >= 0
+    assert results['step_change'] > 1.E-8
+    assert results['step_diff'] < 1.E-4*results['step_change']
+
+
+def run_replace_mug_case(mp_q):
+    mygs = setup_case()
+    dt = 1.E-3
+    def get_errors(mug_sim):
+        calls = {
+            'setup': lambda: mug_sim.setup(dt,1.E-10,1.E-8,{}),
+            'step': lambda: mug_sim.step(dt,dt),
+            'get_field': lambda: mug_sim.get_field('F'),
+            'get_psi': lambda: mug_sim.get_field('psi'),
+            'pressure_r': lambda: mug_sim.pressure_r
+        }
+        return {name: get_error(call) for name, call in calls.items()}
+    results = {}
+    # Replaced between creating the object and setup
+    unused_sim = MUGToksim(mygs)
+    mygs.replace_eq(source_eq=mygs.copy_eq())
+    junk = reuse_memory(mygs)
+    results['replaced_new'] = get_errors(unused_sim)
+    # A new object can be used (only one may be set up in each process)
+    mug_sim = MUGToksim(mygs)
+    psi_start = mygs.get_psi(False)
+    mug_sim.setup(dt,1.E-10,1.E-8,{})
+    results['nretry'] = mug_sim.step(0.0,dt)[4]
+    results['step_change'] = abs(mygs.get_psi(False)-psi_start).max()/abs(psi_start).max()
+    # Replaced after a time step
+    mygs.replace_eq(source_eq=mygs.copy_eq())
+    psi_start = mygs.get_psi(False)
+    results['replaced_used'] = get_errors(mug_sim)
+    results['psi_kept'] = np.array_equal(mygs.get_psi(False),psi_start)
+    # Objects can be deleted after the model is gone
+    mygs.reset()
+    results['reset'] = get_errors(mug_sim)
+    del mug_sim, unused_sim, junk
+    gc.collect()
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_replace_eq_invalidates_mug():
+    '''A coupled MUG object raises a clear error if its equilibrium was replaced or its model was reset'''
+    results = mp_run(run_replace_mug_case,(),timeout=120)
+    assert results is not None, "FAILED: process died!"
+    for key, action in (('replaced_new','create a new object'),('replaced_used','start a new process'),
+                        ('reset','start a new process')):
+        for name, error in results[key].items():
+            assert error is not None, (key, name)
+            assert error[0] == 'RuntimeError', (key, name, error)
+            assert 'MUGToksim object can no longer be used' in error[1], (key, name, error)
+            assert action in error[1], (key, name, error)
+    assert results['psi_kept']
+    assert results['nretry'] >= 0
+    assert results['step_change'] > 0.0

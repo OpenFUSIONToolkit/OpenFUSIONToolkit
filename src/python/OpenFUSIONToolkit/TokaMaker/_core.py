@@ -1653,6 +1653,10 @@ class TokaMaker():
     def replace_eq(self,source_eq=None,source_file=None,skip_targets=False,skip_constraints=False):
         '''! Replace the current equilibrium object with a copy of another equilibrium object or one loaded from file
 
+        @note The time-dependent solver is removed, as it was set up from the previous equilibrium. @ref setup_td must
+        be called again before using @ref step_td. Existing @ref OpenFUSIONToolkit.TokaMaker.mug_tok.MUGToksim "MUGToksim"
+        objects cannot be used after this call.
+
         @param source_eq `TokaMaker_equilibrium` object to copy from
         @param source_file Path to a file containing a TokaMaker equilibrium
         @param skip_targets When copying, skip copying target values
@@ -2717,6 +2721,9 @@ class TokaMaker():
         @note Requires a free-boundary model (`settings.free_boundary=True`) with at least one conducting region
         (finite `eta`) or Vcoil (see @ref set_vcoils), otherwise an exception is raised
 
+        @note The solver starts from, and then updates, the current equilibrium. Call this method again if that
+        equilibrium is replaced (see @ref replace_eq)
+
         @param dt Starting time step
         @param lin_tol Tolerance for linear solver
         @param nl_tol Tolerance for non-linear solver
@@ -2735,6 +2742,8 @@ class TokaMaker():
         @param coil_currents Coil currents at the end of the timestep (if `None`, current coil currents are used)
         @param coil_voltages Coil voltages to apply over the timestep (if `None`, zero voltages are assumed)
         @result new time, new dt, # of NL iterations, # of linear iterations, # of retries
+
+        @note An exception is raised if @ref setup_td was not called for the current equilibrium
 
         @note If every attempt fails, # of retries is negative (-4), but the returned time is still advanced (by the
         last reduced timestep, `dt/16`) even though the solution is not advanced. Check that # of retries is

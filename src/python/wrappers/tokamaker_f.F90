@@ -163,6 +163,8 @@ new_equil_ptr=C_LOC(new_equil)
 END SUBROUTINE tokamaker_equil_copy
 !---------------------------------------------------------------------------------
 !> Set TokaMaker equilibrium object for use in TokaMaker wrapper object
+!!
+!! Removes the time-dependent solver, as it refers to the previous equilibrium
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_equil_set(tMaker_ptr,new_equil_ptr,error_str) BIND(C,NAME="tokamaker_equil_set")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
@@ -172,6 +174,11 @@ TYPE(tokamaker_instance), POINTER :: tMaker_obj
 TYPE(gs_equil), POINTER :: new_equil
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_equil_ccast(new_equil_ptr,new_equil,error_str))RETURN
+!---The time-dependent solver is built from the previous equilibrium, so it must be set up again
+IF(ASSOCIATED(tMaker_obj%gs_td))THEN
+  CALL tMaker_obj%gs_td%delete()
+  DEALLOCATE(tMaker_obj%gs_td)
+END IF
 tMaker_obj%gs_equil=>new_equil
 END SUBROUTINE tokamaker_equil_set
 !---------------------------------------------------------------------------------
@@ -236,7 +243,7 @@ LOGICAL :: success
 !---Clear error flag
 IF(PRESENT(error_str))CALL copy_string('',error_str)
 IF(.NOT.ASSOCIATED(tMaker_obj%gs_td))THEN
-  IF(PRESENT(error_str))CALL copy_string('Time-dependent solver object not allocated',error_str)
+  IF(PRESENT(error_str))CALL copy_string('Time-dependent solver is not set up for the current equilibrium, call "setup_td" first (also after "replace_eq")',error_str)
   success=.FALSE.
   RETURN
 END IF
