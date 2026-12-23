@@ -261,6 +261,24 @@ IF(device%mirror_mode.AND.(device%nlimiter_pts==0))THEN
 END IF
 END FUNCTION tokamaker_require_mirror_lim
 !---------------------------------------------------------------------------------
+!> Require a free-boundary model
+!!
+!! Time-dependent operators need the free-boundary condition, which is only built when the model is
+!! set up with `free_boundary=True`.
+!---------------------------------------------------------------------------------
+FUNCTION tokamaker_require_free(device,error_str) RESULT(success)
+TYPE(gs_factory), INTENT(in) :: device !< G-S device object
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+LOGICAL :: success
+CALL copy_string('',error_str)
+success=.TRUE.
+IF(.NOT.device%free)THEN
+  CALL copy_string('Time-dependent, stability and wall-mode calculations require a free-boundary model ' &
+    //'("free_boundary=True")',error_str)
+  success=.FALSE.
+END IF
+END FUNCTION tokamaker_require_free
+!---------------------------------------------------------------------------------
 !> Evaluate Green's function for axisymmetric toroidal current loop
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_eval_green(n,r,z,rc,zc,vals) BIND(C,NAME="tokamaker_eval_green")
@@ -1098,6 +1116,7 @@ LOGICAL :: pm_save
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 #ifdef HAVE_ARPACK
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_free(tMaker_equil_obj%device,error_str))RETURN
 IF(.NOT.tokamaker_require_mirror_lim(tMaker_equil_obj%device,error_str))RETURN
 IF(ANY(tMaker_equil_obj%device%Rcoils>0.d0))THEN
   CALL copy_string('Eigenvalue solve not supported with Vcoils',error_str)
@@ -1132,6 +1151,7 @@ TYPE(tokamaker_instance), POINTER :: tMaker_obj
 #ifdef HAVE_ARPACK
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_free(tMaker_obj%device,error_str))RETURN
 IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 IF(ANY(tMaker_obj%device%Rcoils>0.d0))THEN
   CALL copy_string('Eigenvalue solve not supported with Vcoils',error_str)
@@ -1165,6 +1185,7 @@ LOGICAL :: has_dynamics
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_free(tMaker_obj%device,error_str))RETURN
 IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 !---Masked regions are only used by coupled workflows and would bypass the conductor check below
 IF(ANY(tMaker_obj%device%ignore_rmask))CALL oft_abort("Time-dependent solve not supported with masked regions", &
@@ -1246,6 +1267,9 @@ reg_loc=c_loc(tMaker_obj%reg_plot)
 END SUBROUTINE tokamaker_get_mesh
 !---------------------------------------------------------------------------------
 !> Get limiter geometry information
+!!
+!! @note `r_loc` is only valid until the next call, which frees it, so callers must copy it.
+!! `loop_ptr` points to data owned by the TokaMaker object
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_get_limiter(tMaker_ptr,np,r_loc,nloops,loop_ptr,error_str) BIND(C,NAME="tokamaker_get_limiter")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
@@ -1255,9 +1279,10 @@ INTEGER(c_int), INTENT(out) :: np !< Number of limiter vertices
 INTEGER(c_int), INTENT(out) :: nloops !< Number of limiter loops
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 INTEGER(4) :: i
-REAL(8), POINTER, DIMENSION(:,:) :: r_tmp
+REAL(r8), POINTER, SAVE, DIMENSION(:,:) :: r_tmp => NULL() ! Kept so the next call can free it
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(ASSOCIATED(r_tmp))DEALLOCATE(r_tmp)
 np=tMaker_obj%device%nlim_con
 ALLOCATE(r_tmp(2,tMaker_obj%device%nlim_con))
 r_loc=C_LOC(r_tmp)
@@ -1942,6 +1967,8 @@ END DO
 END SUBROUTINE tokamaker_get_profs
 !---------------------------------------------------------------------------------
 !> Compute external flux needed to reproduce fixed boundary equilibrium at domain boundary
+!!
+!! @note `pts` and `fluxes` are only valid until the next call, which frees them, so callers must copy them
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_get_vfixed(tMaker_equil_ptr,npts,pts,fluxes,error_str) BIND(C,NAME="tokamaker_get_vfixed")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
@@ -1949,9 +1976,11 @@ INTEGER(c_int), INTENT(out) :: npts !< Number of node points on domain boundary
 TYPE(c_ptr), INTENT(out) :: pts !< Location of node points on domain boundary
 TYPE(c_ptr), INTENT(out) :: fluxes !< Required flux at node points
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-REAL(8), POINTER :: pts_tmp(:,:),fluxes_tmp(:)
+REAL(r8), POINTER, SAVE :: pts_tmp(:,:) => NULL(),fluxes_tmp(:) => NULL() ! Kept so the next call can free them
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(ASSOCIATED(pts_tmp))DEALLOCATE(pts_tmp)
+IF(ASSOCIATED(fluxes_tmp))DEALLOCATE(fluxes_tmp)
 CALL gs_fixed_vflux(tMaker_equil_obj,pts_tmp,fluxes_tmp)
 pts=C_LOC(pts_tmp)
 fluxes=C_LOC(fluxes_tmp)
@@ -2125,6 +2154,9 @@ REAL(8), POINTER, DIMENSION(:) :: vals_tmp,ictmp,vtmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(dt>0.d0)THEN
+  IF(.NOT.tokamaker_require_free(tMaker_obj%device,error_str))RETURN
+END IF
 tMaker_obj%device%dt=dt
 IF(dt>0.d0)THEN
   IF(.NOT.ASSOCIATED(tMaker_obj%device%psi_dt))CALL tMaker_obj%gs_equil%psi%new(tMaker_obj%device%psi_dt)

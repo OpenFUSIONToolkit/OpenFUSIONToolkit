@@ -89,6 +89,10 @@ INTEGER(i4), POINTER, DIMENSION(:) :: mhd_int
 REAL(r8), POINTER, DIMENSION(:) :: dens_tmp,visc_tmp
 LOGICAL, ALLOCATABLE, DIMENSION(:) :: mhd_flag
 IF(.NOT.mugtok_ccast(mugtok_ptr,sim_obj,error_str))RETURN
+IF(.NOT.sim_obj%equil%device%free)THEN
+  CALL copy_string('Time-dependent calculations require a free-boundary model ("free_boundary=True")',error_str)
+  RETURN
+END IF
 CALL c_f_pointer(mhd_flag_ptr,mhd_int,[nreg])
 CALL c_f_pointer(dens_ptr,dens_tmp,[nreg])
 CALL c_f_pointer(visc_ptr,visc_tmp,[nreg])

@@ -684,6 +684,7 @@ class TokaMaker():
         lim_pts = numpy.ctypeslib.as_array(r_loc,shape=(npts.value, 2))
         self.lim_contours = []
         for i in range(nloops.value):
+            # `vstack` copies, as the next call frees the Fortran array
             lim_contour = numpy.vstack((lim_pts[loop_ptr[i]-1:loop_ptr[i+1]-1,:],lim_pts[loop_ptr[i]-1,:]))
             self.lim_contours.append(lim_contour)
         self.lim_contour = numpy.zeros((0,2))
@@ -1697,6 +1698,9 @@ class TokaMaker():
     def set_psi_dt(self,psi0,dt,coil_currents=None,coil_voltages=None):
         '''! Set reference poloidal flux and time step for eddy currents in .solve()
 
+        @note A positive `dt` requires a free-boundary model (`settings.free_boundary=True`), otherwise an
+        exception is raised
+
         @param psi0 Reference poloidal flux at t-dt (unnormalized)
         @param dt Time since reference poloidal flux
         @param coil_currents Currents for Vcoils [A] (dictionary of form `{coil_name: coil_curr}`, defaults to current solution)
@@ -2602,6 +2606,8 @@ class TokaMaker():
 
         @deprecated Use `compute_wall_modes` method instead.
 
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
+
         @param neigs Number of eigenvalues to compute
         @param pm Print solver statistics and raw eigenvalues?
         @result eigenvalues[neigs,2], eigenvectors[neigs,self.np]
@@ -2622,6 +2628,8 @@ class TokaMaker():
     def compute_wall_modes(self,nmodes=4,pm=False):
         r'''! Compute wall current modes for conducting structures
 
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
+
         @param nmodes Number of modes to compute
         @param pm Print solver statistics and raw eigenvalues?
         @result L/R time constants \f$ \tau_{L/R} \f$ [nmodes], eigenvectors [nmodes,self.np]
@@ -2638,6 +2646,8 @@ class TokaMaker():
         '''! Compute eigenvalues for the linearized time-dependent system
 
         @deprecated Use `compute_linear_stability` method instead.
+
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
 
         @param omega Growth rate localization point (eigenvalues closest to this value will be found)
         @param neigs Number of eigenvalues to compute
@@ -2668,6 +2678,8 @@ class TokaMaker():
     def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
 
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
+
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
         @param include_bounds Include bounding flux terms for constant normalized profiles?
@@ -2682,7 +2694,8 @@ class TokaMaker():
     def setup_td(self,dt,lin_tol,nl_tol,pre_plasma=False):
         '''! Setup the time-dependent G-S solver
 
-        @note Requires at least one conducting region (finite `eta`) or Vcoil (see @ref set_vcoils), otherwise an exception is raised
+        @note Requires a free-boundary model (`settings.free_boundary=True`) with at least one conducting region
+        (finite `eta`) or Vcoil (see @ref set_vcoils), otherwise an exception is raised
 
         @param dt Starting time step
         @param lin_tol Tolerance for linear solver
@@ -4291,8 +4304,9 @@ class TokaMaker_equilibrium():
         tokamaker_get_vfixed(self._equil_ptr,ctypes.byref(npts),ctypes.byref(pts_loc),ctypes.byref(flux_loc),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        return numpy.ctypeslib.as_array(pts_loc,shape=(npts.value, 2)), \
-            numpy.ctypeslib.as_array(flux_loc,shape=(npts.value,))
+        # Copy, as the next call frees the Fortran arrays
+        return numpy.ctypeslib.as_array(pts_loc,shape=(npts.value, 2)).copy(), \
+            numpy.ctypeslib.as_array(flux_loc,shape=(npts.value,)).copy()
 
     def calc_inductance(self):
         r'''! Get mutual inductance matrix between coils
@@ -4345,6 +4359,8 @@ class TokaMaker_equilibrium():
 
     def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
+
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
