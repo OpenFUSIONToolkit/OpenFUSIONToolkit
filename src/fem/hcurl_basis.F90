@@ -714,6 +714,515 @@ END SELECT
 DEBUG_STACK_POP
 end subroutine oft_hcurl_evalc
 !------------------------------------------------------------------------------
+!> Evaluate the divergence of a H(Curl) interpolation function in the interior
+!!
+!! Each basis function is written as \f$ \sum_j C_j \nabla u_j \f$, where \f$ u_j \f$
+!! are the barycentric logical coordinates of the cell (4 for tetrahedra and 6 for
+!! hexahedra, see `hex_get_bary`), so that
+!! \f[ \nabla \cdot \sum_j C_j \nabla u_j = \sum_{j,k} \frac{\partial C_j}{\partial u_k}
+!! \nabla u_k \cdot \nabla u_j + \sum_j C_j \nabla^2 u_j \f]
+!! The second term is nonzero only on curved tetrahedra and non-parallelepiped
+!! hexahedra, and is included if `lapK` is passed, using
+!! \f$ \nabla^2 u_j = -\mathbf{k} \cdot \nabla u_j \f$, where `lapK` (\f$ \mathbf{k} \f$)
+!! is the trace of `MATMUL(g2op,K)` from `mesh%hessian`.
+!!
+!! @note Evaluation is performed in logical coordinates with the resulting
+!! value in physical coordinates
+!------------------------------------------------------------------------------
+SUBROUTINE oft_hcurl_deval(self,cell,dof,f,gop,val,lapK)
+CLASS(oft_hcurl_fem), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: cell !< Cell for evaluation
+INTEGER(i4), INTENT(in) :: dof !< Element to evaluate
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical space [4]
+REAL(r8), INTENT(in) :: gop(:,:) !< Cell Jacobian matrix at point (f) [3,4]
+REAL(r8), INTENT(out) :: val !< Divergence of interpolation function (dof) at point (f)
+REAL(r8), OPTIONAL, INTENT(in) :: lapK(3) !< Grid curvature term for curved cells [3]
+INTEGER(i4) :: j,nbary
+REAL(r8) :: cofs(6),dcofs(6,6),gbary(3,6),gg(6,6),vtmp(3)
+DEBUG_STACK_PUSH
+IF(self%mesh%type==3)THEN
+  nbary=6
+  gbary=hex_get_bary_gop(gop)
+ELSE
+  nbary=4
+  gbary(:,1:4)=gop(:,1:4)
+END IF
+gg(1:nbary,1:nbary)=MATMUL(TRANSPOSE(gbary(:,1:nbary)),gbary(:,1:nbary))
+CALL oft_hcurl_dcofs(self,cell,dof,f,cofs,dcofs)
+val=SUM(dcofs(1:nbary,1:nbary)*gg(1:nbary,1:nbary))
+IF(PRESENT(lapK))THEN
+  vtmp=0.d0
+  DO j=1,nbary
+    vtmp=vtmp+cofs(j)*gbary(:,j)
+  END DO
+  val=val-DOT_PRODUCT(lapK,vtmp)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE oft_hcurl_deval
+!------------------------------------------------------------------------------
+!> Evaluate the divergence of all H(Curl) interpolation functions in the interior
+!!
+!! See @ref oft_hcurl_deval for details
+!!
+!! @note Evaluation is performed in logical coordinates with the resulting
+!! value in physical coordinates
+!------------------------------------------------------------------------------
+SUBROUTINE oft_hcurl_deval_all(self,cell,f,gop,val,lapK)
+CLASS(oft_hcurl_fem), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: cell !< Cell for evaluation
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical space [4]
+REAL(r8), INTENT(in) :: gop(:,:) !< Cell Jacobian matrix at point (f) [3,4]
+REAL(r8), INTENT(out) :: val(:) !< Divergence of interpolation functions at point (f) [ncdofs]
+REAL(r8), OPTIONAL, INTENT(in) :: lapK(3) !< Grid curvature term for curved cells [3]
+INTEGER(i4) :: i,j,nbary
+REAL(r8) :: cofs(6),dcofs(6,6),gbary(3,6),gg(6,6),kg(6)
+DEBUG_STACK_PUSH
+IF(self%mesh%type==3)THEN
+  nbary=6
+  gbary=hex_get_bary_gop(gop)
+ELSE
+  nbary=4
+  gbary(:,1:4)=gop(:,1:4)
+END IF
+gg(1:nbary,1:nbary)=MATMUL(TRANSPOSE(gbary(:,1:nbary)),gbary(:,1:nbary))
+kg=0.d0
+IF(PRESENT(lapK))THEN
+  DO j=1,nbary
+    kg(j)=DOT_PRODUCT(lapK,gbary(:,j))
+  END DO
+END IF
+DO i=1,self%nce
+  CALL oft_hcurl_dcofs(self,cell,i,f,cofs,dcofs)
+  val(i)=SUM(dcofs(1:nbary,1:nbary)*gg(1:nbary,1:nbary)) &
+    - DOT_PRODUCT(cofs(1:nbary),kg(1:nbary))
+END DO
+DEBUG_STACK_POP
+END SUBROUTINE oft_hcurl_deval_all
+!------------------------------------------------------------------------------
+!> Evaluate the barycentric coefficients of a H(Curl) interpolation function and
+!! their derivatives
+!!
+!! The interpolation function is \f$ \sum_j C_j \nabla u_j \f$, where \f$ u_j \f$ are the
+!! barycentric logical coordinates of the cell (4 for tetrahedra and 6 for hexahedra).
+!! The coefficients are treated as functions of independent \f$ u_j \f$.
+!------------------------------------------------------------------------------
+SUBROUTINE oft_hcurl_dcofs(self,cell,dof,f,cofs,dcofs)
+CLASS(oft_hcurl_fem), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: cell !< Cell for evaluation
+INTEGER(i4), INTENT(in) :: dof !< Element to evaluate
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical space [4]
+REAL(r8), INTENT(out) :: cofs(6) !< Coefficients \f$ C_j \f$ [6]
+REAL(r8), INTENT(out) :: dcofs(6,6) !< Derivatives \f$ \partial C_j / \partial u_k \f$ [6,6]
+INTEGER(i4) :: j,k,el,etmp(2),ftmp(3),fhtmp(4),ind,form,ec(2)
+REAL(r8) :: fhex(6),c(4),fe,p,dp(3),d2p(3,3),aa,sg,v4(4)
+DEBUG_STACK_PUSH
+cofs=0.d0; dcofs=0.d0
+el=self%cmap(dof)%el
+IF(self%mesh%type==3)THEN
+  fhex=hex_get_bary(f)
+  SELECT CASE(self%cmap(dof)%type)
+    CASE(2)
+      etmp=hex_bary_ecoords(:,el)
+      CALL orient_list2(self%mesh%lce(el,cell),etmp)
+      ec=hex_bary_efcoords(:,el)
+      j=etmp(2)
+      cofs(j)=fhex(ec(1))*fhex(ec(2))
+      dcofs(j,ec(1))=fhex(ec(2))
+      dcofs(j,ec(2))=fhex(ec(1))
+    CASE(3)
+      fhtmp=hex_bary_fcoords(:,el)
+      IF(self%mesh%lcfo(el,cell)<0)fhtmp=fhtmp((/2,3,4,1/))
+      CALL orient_listn(self%mesh%lcfo(el,cell), fhtmp, 4_i4)
+      ind=self%cmap(dof)%ind
+      form=self%indsf(3,ind)
+      c=fhex(fhtmp)
+      fe=fhex(el)
+      IF(form==0)THEN
+        dp=dhpoly_2d(self%indsf(1:2,ind), c(1:2))
+        p=dp(1); dp(1:2)=dp(2:3)
+        DO j=1,2
+          DO k=1,2
+            d2p(j,k)=d2hpoly_2d(self%indsf(1:2,ind), j, k, c(1:2))
+          END DO
+        END DO
+        ! Part 1: (dP/dc1*c3 - P)*c4*fe*grad(c1)
+        j=fhtmp(1)
+        aa=dp(1)*c(3)-p
+        cofs(j)=aa*c(4)*fe
+        dcofs(j,fhtmp(1))=(d2p(1,1)*c(3)-dp(1))*c(4)*fe
+        dcofs(j,fhtmp(2))=(d2p(1,2)*c(3)-dp(2))*c(4)*fe
+        dcofs(j,fhtmp(3))=dp(1)*c(4)*fe
+        dcofs(j,fhtmp(4))=aa*fe
+        dcofs(j,el)=aa*c(4)
+        ! Part 2: -(dP/dc2*c4 - P)*c3*fe*grad(c2)
+        j=fhtmp(2)
+        aa=dp(2)*c(4)-p
+        cofs(j)=-aa*c(3)*fe
+        dcofs(j,fhtmp(1))=-(d2p(1,2)*c(4)-dp(1))*c(3)*fe
+        dcofs(j,fhtmp(2))=-(d2p(2,2)*c(4)-dp(2))*c(3)*fe
+        dcofs(j,fhtmp(3))=-aa*fe
+        dcofs(j,fhtmp(4))=-dp(2)*c(3)*fe
+        dcofs(j,el)=-aa*c(3)
+      ELSE IF(form==1)THEN
+        ! P(c2)*c4*fe*grad(c1)
+        j=fhtmp(1)
+        p=hpoly_bary(self%indsf(2,ind), c(2))
+        cofs(j)=p*c(4)*fe
+        dcofs(j,fhtmp(2))=dhpoly_bary(self%indsf(2,ind), c(2))*c(4)*fe
+        dcofs(j,fhtmp(4))=p*fe
+        dcofs(j,el)=p*c(4)
+      ELSE IF(form==2)THEN
+        ! P(c1)*c3*fe*grad(c2)
+        j=fhtmp(2)
+        p=hpoly_bary(self%indsf(1,ind), c(1))
+        cofs(j)=p*c(3)*fe
+        dcofs(j,fhtmp(1))=dhpoly_bary(self%indsf(1,ind), c(1))*c(3)*fe
+        dcofs(j,fhtmp(3))=p*fe
+        dcofs(j,el)=p*c(3)
+      END IF
+    CASE(4)
+      ind=self%cmap(dof)%ind
+      form=self%indsc(4,ind)
+      IF(form<2)THEN
+        v4=dhpoly_3d(self%indsc(1:3,ind), fhex(1:3))
+        p=v4(1); dp=v4(2:4)
+        DO j=1,3
+          DO k=1,3
+            d2p(j,k)=d2hpoly_3d(self%indsc(1:3,ind), j, k, fhex(1:3))
+          END DO
+        END DO
+        ! Part 1: (dP/du1*u6 - P)*u4*u5*grad(u1)
+        aa=dp(1)*fhex(6)-p
+        cofs(1)=aa*fhex(4)*fhex(5)
+        dcofs(1,1:3)=(d2p(1,:)*fhex(6)-dp)*fhex(4)*fhex(5)
+        dcofs(1,4)=aa*fhex(5)
+        dcofs(1,5)=aa*fhex(4)
+        dcofs(1,6)=dp(1)*fhex(4)*fhex(5)
+        ! Part 2: -(dP/du2*u4 - P)*u5*u6*grad(u2)
+        aa=dp(2)*fhex(4)-p
+        cofs(2)=-aa*fhex(5)*fhex(6)
+        dcofs(2,1:3)=-(d2p(2,:)*fhex(4)-dp)*fhex(5)*fhex(6)
+        dcofs(2,4)=-dp(2)*fhex(5)*fhex(6)
+        dcofs(2,5)=-aa*fhex(6)
+        dcofs(2,6)=-aa*fhex(5)
+        ! Part 3: +/-(dP/du3*u5 - P)*u4*u6*grad(u3)
+        sg=1.d0
+        IF(form==1)sg=-1.d0
+        aa=dp(3)*fhex(5)-p
+        cofs(3)=sg*aa*fhex(4)*fhex(6)
+        dcofs(3,1:3)=sg*(d2p(3,:)*fhex(5)-dp)*fhex(4)*fhex(6)
+        dcofs(3,4)=sg*aa*fhex(6)
+        dcofs(3,5)=sg*dp(3)*fhex(4)*fhex(6)
+        dcofs(3,6)=sg*aa*fhex(4)
+      ELSE IF(form==2)THEN
+        ! P(u2,u3)*u4*u5*grad(u1)
+        dp=dhpoly_2d(self%indsc(2:3,ind), fhex(2:3))
+        cofs(1)=dp(1)*fhex(4)*fhex(5)
+        dcofs(1,2)=dp(2)*fhex(4)*fhex(5)
+        dcofs(1,3)=dp(3)*fhex(4)*fhex(5)
+        dcofs(1,4)=dp(1)*fhex(5)
+        dcofs(1,5)=dp(1)*fhex(4)
+      ELSE IF(form==3)THEN
+        ! P(u1,u3)*u5*u6*grad(u2)
+        dp=dhpoly_2d(self%indsc((/1,3/),ind), fhex((/1,3/)))
+        cofs(2)=dp(1)*fhex(5)*fhex(6)
+        dcofs(2,1)=dp(2)*fhex(5)*fhex(6)
+        dcofs(2,3)=dp(3)*fhex(5)*fhex(6)
+        dcofs(2,5)=dp(1)*fhex(6)
+        dcofs(2,6)=dp(1)*fhex(5)
+      ELSE IF(form==4)THEN
+        ! P(u1,u2)*u4*u6*grad(u3)
+        dp=dhpoly_2d(self%indsc(1:2,ind), fhex(1:2))
+        cofs(3)=dp(1)*fhex(4)*fhex(6)
+        dcofs(3,1)=dp(2)*fhex(4)*fhex(6)
+        dcofs(3,2)=dp(3)*fhex(4)*fhex(6)
+        dcofs(3,4)=dp(1)*fhex(6)
+        dcofs(3,6)=dp(1)*fhex(4)
+      END IF
+    CASE DEFAULT
+      CALL oft_abort('Invalid element geometry','oft_hcurl_dcofs',__FILE__)
+  END SELECT
+ELSE
+  IF(oriented_cell/=cell)CALL mesh_local_orient(self%mesh,cell)
+  SELECT CASE(self%cmap(dof)%type)
+    CASE(2)
+      etmp=oriented_edges(:,el)
+      cofs(etmp(1))=-f(etmp(2))
+      cofs(etmp(2))=f(etmp(1))
+      dcofs(etmp(1),etmp(2))=-1.d0
+      dcofs(etmp(2),etmp(1))=1.d0
+    CASE(3)
+      ftmp=oriented_faces(:,el)
+      CALL oft_hcurl_evalf(self%order,ftmp,self%cmap(dof)%ind,f,cofs(1:4))
+      CALL oft_hcurl_devalf(self%order,ftmp,self%cmap(dof)%ind,f,dcofs(1:4,1:4))
+    CASE(4)
+      CALL oft_hcurl_evalc(self%order,self%cmap(dof)%ind,f,cofs(1:4))
+      CALL oft_hcurl_devalc(self%order,self%cmap(dof)%ind,f,dcofs(1:4,1:4))
+    CASE DEFAULT
+      CALL oft_abort('Invalid element geometry','oft_hcurl_dcofs',__FILE__)
+  END SELECT
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE oft_hcurl_dcofs
+!------------------------------------------------------------------------------
+!> Evaluate derivatives of face based interpolation functions
+!!
+!! `val(i,j)` is the derivative of coefficient `i` from @ref oft_hcurl_evalf with
+!! respect to `f(j)`
+!------------------------------------------------------------------------------
+SUBROUTINE oft_hcurl_devalf(order,fc,dof,f,val)
+INTEGER(i4), INTENT(in) :: order !< Polynomial order (unused)
+INTEGER(i4), INTENT(in) :: fc(3) !< Oriented face vertices
+INTEGER(i4), INTENT(in) :: dof !< Element to evaluate
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical space [4]
+REAL(r8), INTENT(out) :: val(4,4) !< Derivatives of coefficients [4,4]
+INTEGER(i4) :: i,j
+REAL(r8) :: f1,f2,f3,dy(3,3)
+DEBUG_STACK_PUSH
+f1=f(fc(1)); f2=f(fc(2)); f3=f(fc(3))
+dy=0.d0
+SELECT CASE(dof)
+CASE(1)
+  dy(1,2) = -2.d0*f3
+  dy(1,3) = -2.d0*f2
+  dy(2,1) = -2.d0*f3
+  dy(2,3) = -2.d0*f1
+  dy(3,1) = 2.d0*f2
+  dy(3,2) = 2.d0*f1
+CASE(2)
+  dy(1,2) = f3
+  dy(1,3) = f2
+  dy(2,1) = -f3
+  dy(2,3) = -f1
+CASE(3)
+  dy(1,2) = 2.d0*f3*(2.d0*f2 - f3)
+  dy(1,3) = 2.d0*f2*(f2 - 2.d0*f3)
+  dy(2,1) = 2.d0*f3*(2.d0*f1 - f3)
+  dy(2,3) = 2.d0*f1*(f1 - 2.d0*f3)
+  dy(3,1) = -2.d0*f2*(2.d0*f1 + f2 - 2.d0*f3)
+  dy(3,2) = -2.d0*f1*(f1 + 2.d0*f2 - 2.d0*f3)
+  dy(3,3) = 4.d0*f1*f2
+CASE(4)
+  dy(1,1) = -f2*f3
+  dy(1,2) = -f3*(f1 + 2.d0*f2 - f3)
+  dy(1,3) = -f2*(f1 + f2 - 2.d0*f3)
+  dy(2,1) = f3*(2.d0*f1 + f2 - f3)
+  dy(2,2) = f1*f3
+  dy(2,3) = f1*(f1 + f2 - 2.d0*f3)
+CASE(5)
+  dy(1,1) = -4.d0*f2*f3
+  dy(1,2) = -4.d0*f3*(f1 - f2)
+  dy(1,3) = -2.d0*f2*(2.d0*f1 - f2)
+  dy(2,1) = -4.d0*f3*(f1 - f2)
+  dy(2,2) = 4.d0*f1*f3
+  dy(2,3) = -2.d0*f1*(f1 - 2.d0*f2)
+  dy(3,1) = 2.d0*f2*(2.d0*f1 - f2)
+  dy(3,2) = 2.d0*f1*(f1 - 2.d0*f2)
+CASE(6)
+  dy(1,1) = 4.d0*f1*f2*f3
+  dy(1,2) = 2.d0*f3*(f1**2 - 3.d0*f2**2 + 8.d0*f2*f3 - f3**2)
+  dy(1,3) = 2.d0*f2*(f1**2 - f2**2 + 8.d0*f2*f3 - 3.d0*f3**2)
+  dy(2,1) = -2.d0*f3*(3.d0*f1**2 - 8.d0*f1*f3 - f2**2 + f3**2)
+  dy(2,2) = 4.d0*f1*f2*f3
+  dy(2,3) = -2.d0*f1*(f1**2 - 8.d0*f1*f3 - f2**2 + 3.d0*f3**2)
+  dy(3,1) = 2.d0*f2*(3.d0*f1**2 + 4.d0*f1*f2 - 16.d0*f1*f3 + f2**2 - 8.d0*f2*f3 + 3.d0*f3**2)
+  dy(3,2) = 2.d0*f1*(f1**2 + 4.d0*f1*f2 - 8.d0*f1*f3 + 3.d0*f2**2 - 16.d0*f2*f3 + 3.d0*f3**2)
+  dy(3,3) = -4.d0*f1*f2*(4.d0*f1 + 4.d0*f2 - 3.d0*f3)
+CASE(7)
+  dy(1,1) = 2.d0*f2*f3*(f1 + f2 - 2.d0*f3)
+  dy(1,2) = f3*(f1**2 + 4.d0*f1*f2 - 4.d0*f1*f3 + 3.d0*f2**2 - 8.d0*f2*f3 + f3**2)
+  dy(1,3) = f2*(f1**2 + 2.d0*f1*f2 - 8.d0*f1*f3 + f2**2 - 8.d0*f2*f3 + 3.d0*f3**2)
+  dy(2,1) = -f3*(3.d0*f1**2 + 4.d0*f1*f2 - 8.d0*f1*f3 + f2**2 - 4.d0*f2*f3 + f3**2)
+  dy(2,2) = -2.d0*f1*f3*(f1 + f2 - 2.d0*f3)
+  dy(2,3) = -f1*(f1**2 + 2.d0*f1*f2 - 8.d0*f1*f3 + f2**2 - 8.d0*f2*f3 + 3.d0*f3**2)
+CASE(8)
+  dy(1,1) = 4.d0*f2*f3*(f1 + f2 - f3)
+  dy(1,2) = 2.d0*f3*(f1**2 + 4.d0*f1*f2 - 2.d0*f1*f3 - 3.d0*f2**2 + 2.d0*f2*f3)
+  dy(1,3) = 2.d0*f2*(f1**2 + 2.d0*f1*f2 - 4.d0*f1*f3 - f2**2 + 2.d0*f2*f3)
+  dy(2,1) = 2.d0*f3*(3.d0*f1**2 - 4.d0*f1*f2 - 2.d0*f1*f3 - f2**2 + 2.d0*f2*f3)
+  dy(2,2) = -4.d0*f1*f3*(f1 + f2 - f3)
+  dy(2,3) = 2.d0*f1*(f1**2 - 2.d0*f1*f2 - 2.d0*f1*f3 - f2**2 + 4.d0*f2*f3)
+  dy(3,1) = -2.d0*f2*(3.d0*f1**2 - 4.d0*f1*f3 - f2**2 + 2.d0*f2*f3)
+  dy(3,2) = -2.d0*f1*(f1**2 - 2.d0*f1*f3 - 3.d0*f2**2 + 4.d0*f2*f3)
+  dy(3,3) = 4.d0*f1*f2*(f1 - f2)
+CASE(9)
+  dy(1,1) = -12.d0*f2*f3*(f1 - f2)
+  dy(1,2) = -6.d0*f3*(f1**2 - 4.d0*f1*f2 + f2**2)
+  dy(1,3) = -2.d0*f2*(3.d0*f1**2 - 6.d0*f1*f2 + f2**2)
+  dy(2,1) = -6.d0*f3*(f1**2 - 4.d0*f1*f2 + f2**2)
+  dy(2,2) = 12.d0*f1*f3*(f1 - f2)
+  dy(2,3) = -2.d0*f1*(f1**2 - 6.d0*f1*f2 + 3.d0*f2**2)
+  dy(3,1) = 2.d0*f2*(3.d0*f1**2 - 6.d0*f1*f2 + f2**2)
+  dy(3,2) = 2.d0*f1*(f1**2 - 6.d0*f1*f2 + 3.d0*f2**2)
+END SELECT
+val=0.d0
+DO i=1,3
+  DO j=1,3
+    val(fc(i),fc(j))=dy(i,j)
+  END DO
+END DO
+DEBUG_STACK_POP
+END SUBROUTINE oft_hcurl_devalf
+!------------------------------------------------------------------------------
+!> Evaluate derivatives of cell based interpolation functions
+!!
+!! `val(i,j)` is the derivative of coefficient `i` from @ref oft_hcurl_evalc with
+!! respect to `f(j)`
+!------------------------------------------------------------------------------
+SUBROUTINE oft_hcurl_devalc(order,dof,f,val)
+INTEGER(i4), INTENT(in) :: order !< Polynomial order (unused)
+INTEGER(i4), INTENT(in) :: dof !< Element to evaluate
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical space [4]
+REAL(r8), INTENT(out) :: val(4,4) !< Derivatives of coefficients [4,4]
+REAL(r8) :: f1,f2,f3,f4
+DEBUG_STACK_PUSH
+f1=f(1); f2=f(2); f3=f(3); f4=f(4)
+val=0.d0
+SELECT CASE(dof)
+CASE(1)
+  val(1,2) = -2.d0*f3*f4
+  val(1,3) = -2.d0*f2*f4
+  val(1,4) = -2.d0*f2*f3
+  val(2,1) = -2.d0*f3*f4
+  val(2,3) = -2.d0*f1*f4
+  val(2,4) = -2.d0*f1*f3
+  val(3,1) = 2.d0*f2*f4
+  val(3,2) = 2.d0*f1*f4
+  val(3,4) = 2.d0*f1*f2
+  val(4,1) = -2.d0*f2*f3
+  val(4,2) = -2.d0*f1*f3
+  val(4,3) = -2.d0*f1*f2
+CASE(2)
+  val(1,2) = -2.d0*f3*f4
+  val(1,3) = -2.d0*f2*f4
+  val(1,4) = -2.d0*f2*f3
+  val(2,1) = -2.d0*f3*f4
+  val(2,3) = -2.d0*f1*f4
+  val(2,4) = -2.d0*f1*f3
+  val(3,1) = 2.d0*f2*f4
+  val(3,2) = 2.d0*f1*f4
+  val(3,4) = 2.d0*f1*f2
+  val(4,1) = 2.d0*f2*f3
+  val(4,2) = 2.d0*f1*f3
+  val(4,3) = 2.d0*f1*f2
+CASE(3)
+  val(1,2) = f3*f4
+  val(1,3) = f2*f4
+  val(1,4) = f2*f3
+  val(2,1) = -f3*f4
+  val(2,3) = -f1*f4
+  val(2,4) = -f1*f3
+CASE(4)
+  val(1,1) = 4.d0*f2*f3*f4
+  val(1,2) = 2.d0*f3*f4*(2.d0*f1 + 2.d0*f2 + f3 - f4)
+  val(1,3) = 2.d0*f2*f4*(2.d0*f1 + f2 + 2.d0*f3 - f4)
+  val(1,4) = 2.d0*f2*f3*(2.d0*f1 + f2 + f3 - 2.d0*f4)
+  val(2,1) = 2.d0*f3*f4*(2.d0*f1 + 2.d0*f2 + f3 - f4)
+  val(2,2) = 4.d0*f1*f3*f4
+  val(2,3) = 2.d0*f1*f4*(f1 + 2.d0*f2 + 2.d0*f3 - f4)
+  val(2,4) = 2.d0*f1*f3*(f1 + 2.d0*f2 + f3 - 2.d0*f4)
+  val(3,1) = -2.d0*f2*f4*(2.d0*f1 + f2 - f4)
+  val(3,2) = -2.d0*f1*f4*(f1 + 2.d0*f2 - f4)
+  val(3,4) = -2.d0*f1*f2*(f1 + f2 - 2.d0*f4)
+  val(4,1) = 2.d0*f2*f3*(2.d0*f1 + f2 + f3 - 2.d0*f4)
+  val(4,2) = 2.d0*f1*f3*(f1 + 2.d0*f2 + f3 - 2.d0*f4)
+  val(4,3) = 2.d0*f1*f2*(f1 + f2 + 2.d0*f3 - 2.d0*f4)
+  val(4,4) = -4.d0*f1*f2*f3
+CASE(5)
+  val(1,2) = 2.d0*f3*f4*(2.d0*f2 + f3 - f4)
+  val(1,3) = 2.d0*f2*f4*(f2 + 2.d0*f3 - f4)
+  val(1,4) = 2.d0*f2*f3*(f2 + f3 - 2.d0*f4)
+  val(2,1) = 2.d0*f3*f4*(2.d0*f1 + f3 - f4)
+  val(2,3) = 2.d0*f1*f4*(f1 + 2.d0*f3 - f4)
+  val(2,4) = 2.d0*f1*f3*(f1 + f3 - 2.d0*f4)
+  val(3,1) = -2.d0*f2*f4*(2.d0*f1 + f2 + 2.d0*f3 - f4)
+  val(3,2) = -2.d0*f1*f4*(f1 + 2.d0*f2 + 2.d0*f3 - f4)
+  val(3,3) = -4.d0*f1*f2*f4
+  val(3,4) = -2.d0*f1*f2*(f1 + f2 + 2.d0*f3 - 2.d0*f4)
+  val(4,1) = -2.d0*f2*f3*(2.d0*f1 + f2 + f3 - 2.d0*f4)
+  val(4,2) = -2.d0*f1*f3*(f1 + 2.d0*f2 + f3 - 2.d0*f4)
+  val(4,3) = -2.d0*f1*f2*(f1 + f2 + 2.d0*f3 - 2.d0*f4)
+  val(4,4) = 4.d0*f1*f2*f3
+CASE(6)
+  val(1,1) = -f2*f3*f4
+  val(1,2) = -f3*f4*(f1 + 2.d0*f2 + f3 - f4)
+  val(1,3) = -f2*f4*(f1 + f2 + 2.d0*f3 - f4)
+  val(1,4) = -f2*f3*(f1 + f2 + f3 - 2.d0*f4)
+  val(2,1) = f3*f4*(2.d0*f1 + f2 + f3 - f4)
+  val(2,2) = f1*f3*f4
+  val(2,3) = f1*f4*(f1 + f2 + 2.d0*f3 - f4)
+  val(2,4) = f1*f3*(f1 + f2 + f3 - 2.d0*f4)
+CASE(7)
+  val(1,2) = 2.d0*f3*f4*(2.d0*f2 - f3)
+  val(1,3) = 2.d0*f2*f4*(f2 - 2.d0*f3)
+  val(1,4) = 2.d0*f2*f3*(f2 - f3)
+  val(2,1) = 2.d0*f3*f4*(2.d0*f1 - f3)
+  val(2,3) = 2.d0*f1*f4*(f1 - 2.d0*f3)
+  val(2,4) = 2.d0*f1*f3*(f1 - f3)
+  val(3,1) = -2.d0*f2*f4*(2.d0*f1 + f2 - 2.d0*f3)
+  val(3,2) = -2.d0*f1*f4*(f1 + 2.d0*f2 - 2.d0*f3)
+  val(3,3) = 4.d0*f1*f2*f4
+  val(3,4) = -2.d0*f1*f2*(f1 + f2 - 2.d0*f3)
+  val(4,1) = 2.d0*f2*f3*(2.d0*f1 + f2 - f3)
+  val(4,2) = 2.d0*f1*f3*(f1 + 2.d0*f2 - f3)
+  val(4,3) = 2.d0*f1*f2*(f1 + f2 - 2.d0*f3)
+CASE(8)
+  val(1,2) = 2.d0*f3*f4*(2.d0*f2 - f3)
+  val(1,3) = 2.d0*f2*f4*(f2 - 2.d0*f3)
+  val(1,4) = 2.d0*f2*f3*(f2 - f3)
+  val(2,1) = 2.d0*f3*f4*(2.d0*f1 - f3)
+  val(2,3) = 2.d0*f1*f4*(f1 - 2.d0*f3)
+  val(2,4) = 2.d0*f1*f3*(f1 - f3)
+  val(3,1) = -2.d0*f2*f4*(2.d0*f1 + f2 - 2.d0*f3)
+  val(3,2) = -2.d0*f1*f4*(f1 + 2.d0*f2 - 2.d0*f3)
+  val(3,3) = 4.d0*f1*f2*f4
+  val(3,4) = -2.d0*f1*f2*(f1 + f2 - 2.d0*f3)
+  val(4,1) = -2.d0*f2*f3*(2.d0*f1 + f2 - f3)
+  val(4,2) = -2.d0*f1*f3*(f1 + 2.d0*f2 - f3)
+  val(4,3) = -2.d0*f1*f2*(f1 + f2 - 2.d0*f3)
+CASE(9)
+  val(1,1) = -f2*f3*f4
+  val(1,2) = -f3*f4*(f1 + 2.d0*f2 - f3)
+  val(1,3) = -f2*f4*(f1 + f2 - 2.d0*f3)
+  val(1,4) = -f2*f3*(f1 + f2 - f3)
+  val(2,1) = f3*f4*(2.d0*f1 + f2 - f3)
+  val(2,2) = f1*f3*f4
+  val(2,3) = f1*f4*(f1 + f2 - 2.d0*f3)
+  val(2,4) = f1*f3*(f1 + f2 - f3)
+CASE(10)
+  val(1,1) = -4.d0*f2*f3*f4
+  val(1,2) = -4.d0*f3*f4*(f1 - f2)
+  val(1,3) = -2.d0*f2*f4*(2.d0*f1 - f2)
+  val(1,4) = -2.d0*f2*f3*(2.d0*f1 - f2)
+  val(2,1) = -4.d0*f3*f4*(f1 - f2)
+  val(2,2) = 4.d0*f1*f3*f4
+  val(2,3) = -2.d0*f1*f4*(f1 - 2.d0*f2)
+  val(2,4) = -2.d0*f1*f3*(f1 - 2.d0*f2)
+  val(3,1) = 2.d0*f2*f4*(2.d0*f1 - f2)
+  val(3,2) = 2.d0*f1*f4*(f1 - 2.d0*f2)
+  val(3,4) = 2.d0*f1*f2*(f1 - f2)
+  val(4,1) = -2.d0*f2*f3*(2.d0*f1 - f2)
+  val(4,2) = -2.d0*f1*f3*(f1 - 2.d0*f2)
+  val(4,3) = -2.d0*f1*f2*(f1 - f2)
+CASE(11)
+  val(1,1) = -4.d0*f2*f3*f4
+  val(1,2) = -4.d0*f3*f4*(f1 - f2)
+  val(1,3) = -2.d0*f2*f4*(2.d0*f1 - f2)
+  val(1,4) = -2.d0*f2*f3*(2.d0*f1 - f2)
+  val(2,1) = -4.d0*f3*f4*(f1 - f2)
+  val(2,2) = 4.d0*f1*f3*f4
+  val(2,3) = -2.d0*f1*f4*(f1 - 2.d0*f2)
+  val(2,4) = -2.d0*f1*f3*(f1 - 2.d0*f2)
+  val(3,1) = 2.d0*f2*f4*(2.d0*f1 - f2)
+  val(3,2) = 2.d0*f1*f4*(f1 - 2.d0*f2)
+  val(3,4) = 2.d0*f1*f2*(f1 - f2)
+  val(4,1) = 2.d0*f2*f3*(2.d0*f1 - f2)
+  val(4,2) = 2.d0*f1*f3*(f1 - 2.d0*f2)
+  val(4,3) = 2.d0*f1*f2*(f1 - f2)
+END SELECT
+DEBUG_STACK_POP
+END SUBROUTINE oft_hcurl_devalc
+!------------------------------------------------------------------------------
 !> Evaluate all lagrange interpolation functions
 !!
 !! @note Evaluation is performed in logical coordinates

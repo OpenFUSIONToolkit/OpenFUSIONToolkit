@@ -73,9 +73,14 @@ Thanks! :sunny: :heart:
 The Open FUSION Toolkit Team
 
 ## Contributors
+Eleanor Adams (@GitLostintheSauce)\
+Matt Adams (@mattsgit)\
+Talia Angles (@tangles519)\
+Stuart Benjamin (@StuartBenjamin)\
 Anson Braun (@ansonbraun)\
 Daniel Burgess (@d-burg)\
 Samuel Freiberger (@samuel-frei)\
+Adriana Ghiozzi (@adrianaghiozzi)\
 Sophia Guizzo (@sguizzo)\
 Chris Hansen (@hansec)\
 Joseph Jerkins (@DeIonizedPlasma)\
@@ -83,9 +88,13 @@ Julia Kirby (@juliagoestoikea)\
 John Lhota (@john4255)\
 Francois Logak\
 Oak Nelson (@nelsonand)\
+Matthew Parsons\
 Matthew Pharr (@matt-pharr)\
+Kevin Rajan (@kvnloo)\
 Jeremy Salm (@jeremslm)\
+Freddie Sheehan (@fs2819)\
 Benjy Smith (@benjysmith)\
+Ian Stewart (@istewart-cfs)\
 Thomas Wang (@ThomasWangAPAM)\
 Yunfei Zhao (@SeaWolfYFZ)
 

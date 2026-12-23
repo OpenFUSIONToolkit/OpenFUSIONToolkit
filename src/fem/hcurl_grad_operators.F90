@@ -25,13 +25,17 @@
 !! @ingroup doxy_oft_hcurl
 !------------------------------------------------------------------------------
 MODULE oft_hcurl_grad_operators
+USE, INTRINSIC :: iso_c_binding, ONLY: c_int8_t
 USE oft_base
 USE oft_sort, ONLY: sort_array
+USE oft_stitching, ONLY: oft_global_stitch, seam_build_own
 USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, cell_is_curved
 USE oft_trimesh_type, ONLY: oft_trimesh
+USE oft_quadmesh_type, ONLY: oft_quadmesh
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_matrix, oft_matrix_ptr, &
-  oft_graph_ptr, oft_graph
+  oft_graph_ptr, oft_graph, &
+  OFT_ACCESS_READ, OFT_ACCESS_WRITE, OFT_ACCESS_READWRITE, OFT_ACCESS_ACCUMULATE
 USE oft_solver_base, ONLY: oft_solver, oft_solver_bc
 USE oft_deriv_matrices, ONLY: create_diagmatrix
 #ifdef HAVE_ARPACK
@@ -42,12 +46,13 @@ USE oft_solver_utils, ONLY: create_mlpre, create_cg_solver, create_diag_pre, &
   create_native_pre
 USE fem_base, ONLY: oft_afem_type, oft_fem_type, fem_max_levels, oft_ml_fem_type
 USE fem_utils, ONLY: fem_interp
+USE oft_fem_hex_mg, ONLY: hex_mg_fit_interp
 USE fem_composite, ONLY: oft_ml_fem_comp_type, oft_fem_comp_type, oft_ml_fe_comp_vecspace
 USE oft_lag_basis, ONLY: oft_lag_geval_all
 USE oft_h1_basis, ONLY: oft_h1_geval_all, oft_h1_d2eval, oft_h1_fem, &
-  oft_3D_h1_cast
+  oft_3D_h1_cast, oft_h1_eval
 USE oft_h1_operators, ONLY: oft_h1_zerob, oft_h1_zerogrnd, oft_h1_getlop, oft_h1_gop
-USE oft_hcurl_basis, ONLY: oft_hcurl_eval_all, &
+USE oft_hcurl_basis, ONLY: oft_hcurl_eval_all, oft_hcurl_deval_all, &
   oft_hcurl_ceval_all, oft_hcurl_get_cgops, oft_hcurl_fem, oft_3D_hcurl_cast
 USE oft_hcurl_operators, ONLY: oft_hcurl_rop, oft_hcurl_cop
 IMPLICIT NONE
@@ -428,6 +433,11 @@ DEBUG_STACK_POP
 end subroutine cinterp_apply
 !------------------------------------------------------------------------------
 !> Reconstruct \f$ \nabla \cdot \f$ of a H(Curl) + Grad(H^1) vector field
+!!
+!! The divergence is the sum of the divergence of the H(Curl) component (see
+!! @ref oft_hcurl_basis::oft_hcurl_deval "oft_hcurl_deval") and the Laplacian of the
+!! Grad(H^1) potential, both including the grid curvature correction for curved
+!! tetrahedra and non-parallelepiped hexahedra.
 !------------------------------------------------------------------------------
 subroutine dinterp_apply(self,cell,f,gop,val)
 class(oft_hcurl_grad_dinterp), intent(inout) :: self
@@ -437,7 +447,10 @@ real(r8), intent(in) :: gop(3,4) !< Logical gradient vectors at f [3,4]
 real(r8), intent(out) :: val(:) !< Reconstructed field at f [1]
 integer(i4), allocatable :: j(:)
 integer(i4) :: jc
-real(r8) :: dop(6),g2op(6,10),Kmat(10,3)
+REAL(r8) :: dop(6),g2op(6,10),Kmat(10,3),g2K(6,3),lapK(3)
+REAL(r8) :: hgrad_rop(3,self%hgrad_rep%nce),hcurl_dop(self%hcurl_rep%nce)
+LOGICAL :: curved
+REAL(r8), PARAMETER :: curv_tol = 1.d-12 !< Relative tolerance for detecting grid curvature
 DEBUG_STACK_PUSH
 !---
 IF(.NOT.ASSOCIATED(self%grad_vals))CALL oft_abort('Setup has not been called!','dinterp_apply',__FILE__)
@@ -460,11 +473,31 @@ IF(self%cache_cell(oft_tid)/=cell)THEN
 END IF
 !---Reconstruct field
 val=0.d0
+! Zero first so unused entries are well defined (hexahedral meshes only set g2op(:,1:6) and Kmat(1:6,:))
+g2op=0.d0; Kmat=0.d0
 CALL self%hcurl_rep%mesh%hessian(cell,f,g2op,Kmat)
-do jc=1,self%hgrad_rep%nce
-  call oft_h1_d2eval(self%hgrad_rep,cell,jc,f,dop,g2op)
+!---Grid curvature correction to the Laplacian, -trace(g2op*K*grad), which is nonzero for curved
+! (high-order) tetrahedra and any non-parallelepiped hexahedron (including trilinear ones). lapK
+! has units of the logical gradients, so it is compared with gop to ignore round-off on affine cells
+g2K=MATMUL(g2op,Kmat)
+lapK=g2K(1,:)+g2K(4,:)+g2K(6,:)
+curved=(MAXVAL(ABS(lapK))>curv_tol*MAXVAL(ABS(gop(:,1:3))))
+!---H(Curl) component
+IF(curved)THEN
+  CALL oft_hcurl_deval_all(self%hcurl_rep,cell,f,gop,hcurl_dop,lapK)
+ELSE
+  CALL oft_hcurl_deval_all(self%hcurl_rep,cell,f,gop,hcurl_dop)
+END IF
+DO jc=1,self%hcurl_rep%nce
+  val=val+self%cache_curl(jc,oft_tid)*hcurl_dop(jc)
+END DO
+!---Grad(H^1) component
+IF(curved)CALL oft_h1_geval_all(self%hgrad_rep,cell,f,hgrad_rop,gop)
+DO jc=1,self%hgrad_rep%nce
+  CALL oft_h1_d2eval(self%hgrad_rep,cell,jc,f,dop,g2op)
   val=val+self%cache_grad(jc,oft_tid)*(dop(1)+dop(4)+dop(6))
-end do
+  IF(curved)val=val-self%cache_grad(jc,oft_tid)*DOT_PRODUCT(lapK,hgrad_rop(:,jc))
+END DO
 DEBUG_STACK_POP
 end subroutine dinterp_apply
 !------------------------------------------------------------------------------
@@ -473,14 +506,14 @@ end subroutine dinterp_apply
 subroutine zerob_apply(self,a)
 class(oft_hcurl_grad_zerob), intent(inout) :: self
 class(oft_vector), intent(inout) :: a !< Field to be zeroed
-real(r8), pointer, dimension(:) :: agrad,acurl
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: agrad,acurl
 integer(i4) :: i,j
 class(oft_afem_type), pointer :: hcurl_rep,hgrad_rep
 DEBUG_STACK_PUSH
 !---Cast to vector type
 NULLIFY(agrad,acurl)
-CALL a%get_local(acurl,1)
-CALL a%get_local(agrad,2)
+CALL a%borrow_local(acurl,OFT_ACCESS_READWRITE,1)
+CALL a%borrow_local(agrad,OFT_ACCESS_READWRITE,2)
 hcurl_rep=>self%ML_hcurl_grad_rep%current_level%fields(1)%fe
 hgrad_rep=>self%ML_hcurl_grad_rep%current_level%fields(2)%fe
 ! Apply operator
@@ -493,9 +526,9 @@ do i=1,hgrad_rep%nbe
   j=hgrad_rep%lbe(i)
   if(hgrad_rep%global%gbe(j))agrad(j)=0.d0
 end do
-CALL a%restore_local(acurl,1)
-CALL a%restore_local(agrad,2)
-DEALLOCATE(acurl,agrad)
+!---Every process sharing a value zeroes it (global boundary flag), so no sync is needed
+CALL a%release_local(acurl,OFT_ACCESS_READWRITE,sync=.FALSE.,iblock=1)
+CALL a%release_local(agrad,OFT_ACCESS_READWRITE,sync=.FALSE.,iblock=2)
 DEBUG_STACK_POP
 end subroutine zerob_apply
 !------------------------------------------------------------------------------
@@ -511,7 +544,7 @@ end subroutine zerob_delete
 subroutine curl_zerob_apply(self,a)
 class(oft_hcurl_grad_czerob), intent(inout) :: self
 class(oft_vector), intent(inout) :: a !< Field to be zeroed
-real(r8), pointer, dimension(:) :: acurl
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: acurl
 integer(i4) :: i,j
 class(oft_afem_type), pointer :: hcurl_rep
 DEBUG_STACK_PUSH
@@ -519,14 +552,14 @@ SELECT TYPE(this=>self%ML_hcurl_grad_rep%current_level%fields(1)%fe)
 CLASS IS(oft_fem_type)
   !---Cast to vector type
   NULLIFY(acurl)
-  CALL a%get_local(acurl,1)
+  CALL a%borrow_local(acurl,OFT_ACCESS_READWRITE,1)
   ! Apply operator
   do i=1,this%nbe
     j=this%lbe(i)
     if(this%global%gbe(j))acurl(j)=0.d0
   end do
-  CALL a%restore_local(acurl,1)
-  DEALLOCATE(acurl)
+  !---Every process sharing a value zeroes it (global boundary flag), so no sync is needed
+  CALL a%release_local(acurl,OFT_ACCESS_READWRITE,sync=.FALSE.,iblock=1)
 CLASS DEFAULT
   CALL oft_abort("Invalid fe object","curl_zerob_apply",__FILE__)
 END SELECT
@@ -538,20 +571,20 @@ end subroutine curl_zerob_apply
 subroutine grad_zerop_apply(self,a)
 class(oft_hcurl_grad_gzerop), intent(inout) :: self
 class(oft_vector), intent(inout) :: a !< Field to be zeroed
-real(r8), pointer, dimension(:) :: agrad
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: agrad
 integer(i4) :: i,j
 DEBUG_STACK_PUSH
 SELECT TYPE(this=>self%ML_hcurl_grad_rep%current_level%fields(2)%fe)
 CLASS IS(oft_fem_type)
   !---Cast to vector type
   NULLIFY(agrad)
-  CALL a%get_local(agrad,2)
+  CALL a%borrow_local(agrad,OFT_ACCESS_READWRITE,2)
   ! Apply operator
   do i=1,this%mesh%np
     agrad(i)=0.d0
   end do
-  CALL a%restore_local(agrad,2)
-  DEALLOCATE(agrad)
+  !---All vertex values are zeroed on every process, so no sync is needed
+  CALL a%release_local(agrad,OFT_ACCESS_READWRITE,sync=.FALSE.,iblock=2)
 CLASS DEFAULT
   CALL oft_abort("Invalid fe object","grad_zerop_apply",__FILE__)
 END SELECT
@@ -563,14 +596,14 @@ end subroutine grad_zerop_apply
 subroutine zeroi_apply(self,a)
 class(oft_hcurl_grad_zeroi), intent(inout) :: self
 class(oft_vector), intent(inout) :: a !< Field to be zeroed
-real(r8), pointer, dimension(:) :: agrad,acurl
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: agrad,acurl
 integer(i4) :: i
 class(oft_afem_type), pointer :: hcurl_rep,hgrad_rep
 DEBUG_STACK_PUSH
 !---Cast to vector type
 NULLIFY(agrad,acurl)
-CALL a%get_local(acurl,1)
-CALL a%get_local(agrad,2)
+CALL a%borrow_local(acurl,OFT_ACCESS_READWRITE,1)
+CALL a%borrow_local(agrad,OFT_ACCESS_READWRITE,2)
 hcurl_rep=>self%ML_hcurl_grad_rep%current_level%fields(1)%fe
 hgrad_rep=>self%ML_hcurl_grad_rep%current_level%fields(2)%fe
 ! Apply operator
@@ -583,9 +616,9 @@ DO i=1,hgrad_rep%ne
   IF(hgrad_rep%global%gbe(i))CYCLE
   agrad(i)=0.d0
 END DO
-CALL a%restore_local(acurl,1)
-CALL a%restore_local(agrad,2)
-DEALLOCATE(acurl,agrad)
+!---Every process sharing a value zeroes it (global boundary flag), so no sync is needed
+CALL a%release_local(acurl,OFT_ACCESS_READWRITE,sync=.FALSE.,iblock=1)
+CALL a%release_local(agrad,OFT_ACCESS_READWRITE,sync=.FALSE.,iblock=2)
 DEBUG_STACK_POP
 end subroutine zeroi_apply
 !------------------------------------------------------------------------------
@@ -620,7 +653,7 @@ do i=1,mesh%ne
   r2=mesh%r(:,mesh%le(2,i))-hcpc(:)
   r1dv=DOT_PRODUCT(r1,hcpv(:))
   r2dv=DOT_PRODUCT(r2,hcpv(:))
-  if (XOR(ABS(r1dv)<tol,ABS(r2dv)<tol)) then
+  if ((ABS(r1dv)<tol).NEQV.(ABS(r2dv)<tol)) then
     if (ABS(r2dv)<tol) r1=r2
     r1cv=SUM(cross_product(r1,hcpv)**2)
     if(r1cv<1.d0)acurl(i)=1.d0*SIGN(.5d0,r2dv-r1dv)*SIGN(INT(1,8),mesh%global%le(i))
@@ -739,7 +772,7 @@ class(oft_afem_type), intent(inout) :: h1_fe
 class(oft_vector), intent(inout) :: a !< Input field
 class(oft_vector), intent(inout) :: b !< \f$ G^{T} a \f$
 real(r8), pointer, dimension(:) :: agrad,acurl
-real(r8), pointer, dimension(:) :: bloc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: bloc
 integer(i4), allocatable, dimension(:) :: emap
 integer(i4) :: i,j,k,l
 real(r8) :: reg
@@ -754,14 +787,13 @@ CALL a%get_local(acurl,1)
 CALL a%get_local(agrad,2)
 !---Zero output and get aliases
 call b%set(0.d0)
-CALL b%get_local(bloc)
+CALL b%borrow_local(bloc,OFT_ACCESS_ACCUMULATE)
 !---Get boundary map
 allocate(emap(mesh%ne))
 CALL get_inverse_map(mesh%lbe,mesh%nbe,emap,mesh%ne)
 !---Compute off-diagonal GT
 !$omp parallel do private(j,k,l,reg)
 do i=1,mesh%np
-  bloc(i)=0.d0
   do j=mesh%kpe(i),mesh%kpe(i+1)-1
     k=mesh%lpe(j)
     if(.NOT.mesh%fullmesh)then
@@ -783,8 +815,8 @@ deallocate(emap)
 do i=1,grad_rep%ne
   bloc(i)=bloc(i)+agrad(i)
 end do
-CALL b%restore_local(bloc,add=.TRUE.)
-DEALLOCATE(bloc,acurl,agrad)
+CALL b%release_local(bloc,OFT_ACCESS_ACCUMULATE,.TRUE.)
+DEALLOCATE(acurl,agrad)
 DEBUG_STACK_POP
 end subroutine hcurl_grad_gradtp
 !------------------------------------------------------------------------------
@@ -815,7 +847,7 @@ CALL a%get_local(ac_loc,1)
 CALL a%get_local(ag_loc,2)
 !---Zero output and get aliases
 CALL b%set(0.d0)
-CALL b%get_local(bloc)
+CALL b%borrow_local(bloc,OFT_ACCESS_ACCUMULATE)
 !------------------------------------------------------------------------------
 !
 !------------------------------------------------------------------------------
@@ -866,8 +898,8 @@ end do
 deallocate(j_curl,j_grad)
 deallocate(rop_curl,rop_grad,btmp,ac_tmp,ag_tmp)
 !$omp end parallel
-CALL b%restore_local(bloc,add=.TRUE.)
-DEALLOCATE(ac_loc,ag_loc,bloc)
+CALL b%release_local(bloc,OFT_ACCESS_ACCUMULATE,.TRUE.)
+DEALLOCATE(ac_loc,ag_loc)
 DEBUG_STACK_POP
 end subroutine hcurl_grad_div
 !------------------------------------------------------------------------------
@@ -878,7 +910,7 @@ class(oft_fem_comp_type), intent(inout) :: hcurl_grad_fe
 class(oft_vector), intent(inout) :: a !< Needs docs
 class(oft_vector), intent(inout) :: b !< Needs docs
 real(r8), pointer, dimension(:) :: agrad,acurl
-real(r8), pointer, dimension(:) :: bcurl
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: bcurl
 integer(i4) :: i,jr,jc,m
 integer(i4), allocatable :: j_curl(:),j_grad(:)
 real(r8) :: goptmp(3,4),cgop(3,6)
@@ -899,7 +931,7 @@ CALL a%get_local(acurl,1)
 CALL a%get_local(agrad,2)
 !---Zero output and get aliases
 CALL b%set(0.d0)
-CALL b%get_local(bcurl,1)
+CALL b%borrow_local(bcurl,OFT_ACCESS_ACCUMULATE,1)
 !------------------------------------------------------------------------------
 !
 !------------------------------------------------------------------------------
@@ -947,8 +979,8 @@ end do
 deallocate(j_curl,j_grad)
 deallocate(rop_curl,cop_curl,rop_grad,btmp)
 !$omp end parallel
-CALL b%restore_local(bcurl,1,add=.TRUE.)
-DEALLOCATE(acurl,agrad,bcurl)
+CALL b%release_local(bcurl,OFT_ACCESS_ACCUMULATE,.TRUE.,1)
+DEALLOCATE(acurl,agrad)
 DEBUG_STACK_POP
 end subroutine hcurl_grad_curltp
 !------------------------------------------------------------------------------
@@ -956,13 +988,21 @@ end subroutine hcurl_grad_curltp
 !!
 !! Supported boundary conditions
 !! - `'none'` Full matrix
-!! - `'zerob'` Dirichlet for all boundary DOF
+!! - `'zerob'` Dirichlet for all global boundary DOF
+!!
+!! @note For both boundary conditions all vertex Grad(H^1) DOFs, including
+!! those in the interior, are also eliminated (unit diagonal, zeroed row), as
+!! they duplicate the lowest-order H(Curl) DOFs. Only rows are zeroed, so the
+!! corresponding entries of the RHS and initial guess must be zeroed as well
+!! (eg. using `oft_hcurl_grad_gzerop`). For `'zerob'` this means that both
+!! `oft_hcurl_grad_zerob` and `oft_hcurl_grad_gzerop` must be applied,
+!! as `oft_hcurl_grad_zerob` alone only zeroes global boundary DOFs.
 !------------------------------------------------------------------------------
 subroutine hcurl_grad_getmop(hcurl_grad_rep,mat,bc)
 class(oft_fem_comp_type), intent(inout) :: hcurl_grad_rep
 class(oft_matrix), pointer, intent(inout) :: mat !< Matrix object
 character(LEN=*), intent(in) :: bc !< Boundary condition
-integer(i4) :: i,m,jr,jc
+integer(i4) :: i,m,jr,jc,bc_flag
 integer(i4), allocatable :: j_curl(:),j_grad(:)
 real(r8) :: vol,det,goptmp(3,4),elapsed_time
 real(r8), allocatable, dimension(:,:) :: rop_curl,rop_grad
@@ -988,6 +1028,14 @@ IF(.NOT.ASSOCIATED(mat))THEN
 ELSE
   CALL mat%zero
 END IF
+!---
+bc_flag=0
+SELECT CASE(TRIM(bc))
+  CASE("none")
+    bc_flag=1
+  CASE("zerob")
+    bc_flag=2
+END SELECT
 !------------------------------------------------------------------------------
 ! Operator integration
 !------------------------------------------------------------------------------
@@ -1032,22 +1080,22 @@ do i=1,hgrad_rep%mesh%nc
   call hgrad_rep%ncdofs(i,j_grad)
   mop21=TRANSPOSE(mop12)
   !---Apply bc to local matrix
-  SELECT CASE(TRIM(bc))
-    CASE("none")
-      mop21(1:hgrad_rep%mesh%cell_np,:)=0.d0
-      mop22(1:hgrad_rep%mesh%cell_np,:)=0.d0
-    CASE("zerob")
+  IF(bc_flag>0)THEN
+    !---Vertex Grad(H^1) DOFs are always removed (duplicate lowest-order H(Curl) DOFs)
+    mop21(1:hgrad_rep%mesh%cell_np,:)=0.d0
+    mop22(1:hgrad_rep%mesh%cell_np,:)=0.d0
+  END IF
+  SELECT CASE(bc_flag)
+    CASE(2)
       DO jr=1,hcurl_rep%nce
         IF(hcurl_rep%global%gbe(j_curl(jr)))THEN
           mop11(jr,:)=0.d0
           mop12(jr,:)=0.d0
         END IF
       END DO
-      mop21(1:hgrad_rep%mesh%cell_np,:)=0.d0
-      mop22(1:hgrad_rep%mesh%cell_np,:)=0.d0
-      DO jr=hgrad_rep%mesh%cell_np,hgrad_rep%nce
+      DO jr=hgrad_rep%mesh%cell_np+1,hgrad_rep%nce
         IF(hgrad_rep%global%gbe(j_grad(jr)))THEN
-          mop12(jr,:)=0.d0
+          mop21(jr,:)=0.d0
           mop22(jr,:)=0.d0
         END IF
       END DO
@@ -1064,23 +1112,24 @@ deallocate(mop11,mop12,mop21,mop22)
 !$omp end parallel
 ALLOCATE(mop11(1,1),j_curl(1))
 !---Set diagonal entries for dirichlet rows
-SELECT CASE(TRIM(bc))
-  CASE("none")
-    mop11(1,1)=1.d0
-    DO i=1,hgrad_rep%mesh%np
-      IF(hgrad_rep%mesh%bp(i))CYCLE
-      j_curl=i
-      call mat%add_values(j_curl,j_curl,mop11,1,1,2,2)
-    END DO
-    DO i=1,hgrad_rep%mesh%nbp
-      jr=hgrad_rep%mesh%lbp(i)
-      ! IF(.NOT.hgrad_rep%mesh%linkage%lpo(i))CYCLE
-      IF(.NOT.hgrad_rep%mesh%pstitch%leo(i))CYCLE
-      j_curl=jr
-      call mat%add_values(j_curl,j_curl,mop11,1,1,2,2)
-    END DO
-  CASE("zerob")
-    mop11(1,1)=1.d0
+mop11(1,1)=1.d0
+IF(bc_flag>0)THEN
+  !---Vertex Grad(H^1) DOFs (always removed, including those on the global boundary)
+  DO i=1,hgrad_rep%mesh%np
+    IF(hgrad_rep%mesh%bp(i))CYCLE
+    j_curl=i
+    call mat%add_values(j_curl,j_curl,mop11,1,1,2,2)
+  END DO
+  DO i=1,hgrad_rep%mesh%nbp
+    jr=hgrad_rep%mesh%lbp(i)
+    ! IF(.NOT.hgrad_rep%mesh%linkage%lpo(i))CYCLE
+    IF(.NOT.hgrad_rep%mesh%pstitch%leo(i))CYCLE
+    j_curl=jr
+    call mat%add_values(j_curl,j_curl,mop11,1,1,2,2)
+  END DO
+END IF
+SELECT CASE(bc_flag)
+  CASE(2)
     DO i=1,hcurl_rep%nbe
       jr=hcurl_rep%lbe(i)
       IF(.NOT.hcurl_rep%global%gbe(jr))CYCLE
@@ -1088,17 +1137,14 @@ SELECT CASE(TRIM(bc))
       j_curl=jr
       call mat%add_values(j_curl,j_curl,mop11,1,1,1,1)
     END DO
-    DO i=1,hgrad_rep%mesh%np
-      IF(.NOT.hgrad_rep%linkage%be(i))CYCLE
-      j_curl=i
-      call mat%add_values(j_curl,j_curl,mop11,1,1,1,1)
-    END DO
+    !---Non-vertex Grad(H^1) DOFs on the global boundary
     DO i=1,hgrad_rep%nbe
       jr=hgrad_rep%lbe(i)
+      IF(jr<=hgrad_rep%mesh%np)CYCLE ! Vertex DOFs handled above
       IF(.NOT.hgrad_rep%global%gbe(jr))CYCLE
       IF(.NOT.hgrad_rep%linkage%leo(i))CYCLE
       j_curl=jr
-      call mat%add_values(j_curl,j_curl,mop11,1,1,1,1)
+      call mat%add_values(j_curl,j_curl,mop11,1,1,2,2)
     END DO
 END SELECT
 DEALLOCATE(j_curl,mop11)
@@ -1126,7 +1172,7 @@ class(oft_vector), intent(inout) :: x !< Field projected onto H(Curl) + Grad(H^1
 integer(i4) :: i,jc,m
 integer(i4), allocatable, dimension(:) :: j_hcurl,j_hgrad
 real(r8) :: det,vol,bcc(3),goptmp(3,4)
-real(r8), pointer, dimension(:) :: xcurl,xgrad
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: xcurl,xgrad
 real(r8), allocatable, dimension(:,:) :: rop_curl,rop_grad
 logical :: curved
 CLASS(oft_hcurl_fem), POINTER :: hcurl_rep
@@ -1138,10 +1184,10 @@ IF(.NOT.oft_3D_h1_cast(hgrad_rep,hcurl_grad_rep%fields(2)%fe))CALL oft_abort("In
 !---Initialize vectors to zero
 NULLIFY(xcurl,xgrad)
 call x%set(0.d0)
-call x%get_local(xcurl,1)
-call x%get_local(xgrad,2)
+CALL x%borrow_local(xcurl,OFT_ACCESS_ACCUMULATE,1)
+CALL x%borrow_local(xgrad,OFT_ACCESS_ACCUMULATE,2)
 !---Integerate over the volume
-!$omp parallel default(firstprivate) shared(xcurl,xgrad) private(curved,det)
+!$omp parallel default(firstprivate) shared(xcurl,xgrad,field) private(curved,det)
 allocate(j_hcurl(hcurl_rep%nce),rop_curl(3,hcurl_rep%nce))
 allocate(j_hgrad(hgrad_rep%nce),rop_grad(3,hgrad_rep%nce))
 !$omp do schedule(guided)
@@ -1167,9 +1213,8 @@ do i=1,hgrad_rep%mesh%nc ! Loop over cells
 end do
 deallocate(j_hcurl,j_hgrad,rop_curl,rop_grad)
 !$omp end parallel
-call x%restore_local(xcurl,1,add=.TRUE.,wait=.TRUE.)
-call x%restore_local(xgrad,2,add=.TRUE.)
-deallocate(xcurl,xgrad)
+CALL x%release_local(xcurl,OFT_ACCESS_ACCUMULATE,.FALSE.,1)
+CALL x%release_local(xgrad,OFT_ACCESS_ACCUMULATE,.TRUE.,2) ! Completes accumulation
 DEBUG_STACK_POP
 end subroutine oft_hcurl_grad_project
 !---------------------------------------------------------------------------------
@@ -1183,7 +1228,7 @@ CLASS(oft_vector), INTENT(inout) :: x !< Field projected onto H(Curl) + Grad(H^1
 INTEGER(i4) :: i,m,jc,cf,face,cell,ptmap(3)
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: j_hcurl,j_hgrad
 REAL(r8) :: vol,det,f(4),norm(3),etmp(3),goptmp(3,3),gop(3,4)
-REAL(r8), POINTER, DIMENSION(:) :: xcurl,xgrad
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: xcurl,xgrad
 REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: rop_curl,rop_grad
 CLASS(oft_hcurl_fem), POINTER :: hcurl_rep
 CLASS(oft_h1_fem), POINTER :: hgrad_rep
@@ -1200,10 +1245,10 @@ CALL smesh%quad_rule(hcurl_rep%order*2+1,quad)
 !---Initialize vectors to zero
 NULLIFY(xcurl,xgrad)
 call x%set(0.d0)
-call x%get_local(xcurl,1)
-call x%get_local(xgrad,2)
+CALL x%borrow_local(xcurl,OFT_ACCESS_ACCUMULATE,1)
+CALL x%borrow_local(xgrad,OFT_ACCESS_ACCUMULATE,2)
 !---Operator integration loop
-!$omp parallel default(firstprivate) shared(xcurl,xgrad) private(det)
+!$omp parallel default(firstprivate) shared(xcurl,xgrad,field) private(det)
 allocate(j_hcurl(hcurl_rep%nce),rop_curl(3,hcurl_rep%nce))
 allocate(j_hgrad(hgrad_rep%nce),rop_grad(3,hgrad_rep%nce))
 !$omp do schedule(guided)
@@ -1237,9 +1282,8 @@ do i=1,smesh%nc
 end do
 deallocate(j_hcurl,j_hgrad,rop_curl,rop_grad)
 !$omp end parallel
-call x%restore_local(xcurl,1,add=.TRUE.,wait=.TRUE.)
-call x%restore_local(xgrad,2,add=.TRUE.)
-deallocate(xcurl,xgrad)
+CALL x%release_local(xcurl,OFT_ACCESS_ACCUMULATE,.FALSE.,1)
+CALL x%release_local(xgrad,OFT_ACCESS_ACCUMULATE,.TRUE.,2) ! Completes accumulation
 CALL quad%delete
 DEBUG_STACK_POP
 END SUBROUTINE oft_hcurl_grad_cross_sint
@@ -1369,14 +1413,14 @@ end subroutine divout_delete
 subroutine zerograd_apply(self,a)
 class(oft_hcurl_grad_gzero), intent(inout) :: self
 class(oft_vector), intent(inout) :: a
-real(r8), pointer, dimension(:) :: ugrad
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: ugrad
 DEBUG_STACK_PUSH
 !---Get local field
 NULLIFY(ugrad)
-CALL a%get_local(ugrad,2)
+CALL a%borrow_local(ugrad,OFT_ACCESS_WRITE,2)
 ugrad=0.d0
-CALL a%restore_local(ugrad,2)
-DEALLOCATE(ugrad)
+!---The whole block is zeroed on every process, so no sync is needed
+CALL a%release_local(ugrad,OFT_ACCESS_WRITE,sync=.FALSE.,iblock=2)
 DEBUG_STACK_POP
 end subroutine zerograd_apply
 !------------------------------------------------------------------------------
@@ -1441,12 +1485,17 @@ type(oft_graph), pointer :: interp_graph
 if(ML_grad%ml_mesh%level<1)call oft_abort('Invalid mesh level','hgrad_ginterpmatrix',__FILE__)
 mesh=>ML_grad%ml_mesh%mesh
 cmesh=>ML_grad%ml_mesh%meshes(ML_grad%ml_mesh%level-1)
-if(cmesh%type/=1)CALL oft_abort("Only supported with tet meshes", &
-  "hgrad_ginterpmatrix", __FILE__)
 hgrad_fine=>ML_grad%levels(ML_grad%level)%fe
 if(hgrad_fine%order/=2)then
   call oft_abort('Attempted geometric interpolation for pd /= 2','hgrad_ginterpmatrix',__FILE__)
 end if
+!---Hexahedral meshes
+IF(cmesh%type==3)THEN
+  CALL hex_mg_fit_interp(ML_grad,h1_eval_wrapper,mat)
+  RETURN
+END IF
+IF(cmesh%type/=1)CALL oft_abort("Only supported with tet and hex meshes", &
+  "hgrad_ginterpmatrix", __FILE__)
 !---
 hgrad_cors=>ML_grad%levels(ML_grad%level-1)%fe
 lede=>ML_grad%ml_mesh%inter(ML_grad%ml_mesh%level-1)%lede
@@ -1623,6 +1672,22 @@ END DO
 END SUBROUTINE hgrad_ginterpmatrix
 END SUBROUTINE hcurl_grad_setup_interp
 !------------------------------------------------------------------------------
+!> Evaluate a H^1 basis function for local fitting on hexahedral meshes
+!------------------------------------------------------------------------------
+SUBROUTINE h1_eval_wrapper(fe,cell,dof,f,val)
+CLASS(oft_afem_type), INTENT(in) :: fe !< H^1 FE representation
+INTEGER(i4), INTENT(in) :: cell !< Cell for evaluation
+INTEGER(i4), INTENT(in) :: dof !< Local (cell) DOF to evaluate
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical coordinates [4]
+REAL(r8), INTENT(out) :: val !< Value of basis function at `f`
+SELECT TYPE(fe)
+  CLASS IS(oft_h1_fem)
+    CALL oft_h1_eval(fe,cell,dof,f,val)
+  CLASS DEFAULT
+    CALL oft_abort("Incorrect FE type","h1_eval_wrapper",__FILE__)
+END SELECT
+END SUBROUTINE h1_eval_wrapper
+!------------------------------------------------------------------------------
 !> Interpolate a coarse level Lagrange scalar field to the next finest level
 !!
 !! @note The global Lagrange level in incremented by one in this subroutine
@@ -1632,7 +1697,8 @@ class(oft_ml_hcurl_grad_vecspace), intent(inout) :: self
 class(oft_vector), intent(inout) :: acors !< Vector to interpolate
 class(oft_vector), intent(inout) :: afine !< Fine vector from interpolation
 integer(i4) :: i
-real(r8), pointer, dimension(:) :: agrad,acurl,tmp
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: agrad,acurl
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: tmp
 class(oft_mesh), pointer :: mesh
 CLASS(oft_ml_fem_type), POINTER :: ML_curl
 DEBUG_STACK_PUSH
@@ -1656,8 +1722,8 @@ IF(ML_curl%current_level%order==1)THEN
       CALL oft_abort("Invalid FE type","ml_vecspace_interp",__FILE__)
   END SELECT
   NULLIFY(agrad,acurl)
-  CALL afine%get_local(acurl,1)
-  CALL afine%get_local(agrad,2)
+  CALL afine%borrow_local(acurl,OFT_ACCESS_READWRITE,1)
+  CALL afine%borrow_local(agrad,OFT_ACCESS_READWRITE,2)
   ALLOCATE(tmp(mesh%np))
   !---
   !$omp parallel if(mesh%np>OFT_OMP_VTHRESH)
@@ -1673,9 +1739,11 @@ IF(ML_curl%current_level%order==1)THEN
   END DO
   !$omp end parallel
   !---
-  CALL afine%restore_local(acurl,1,wait=.TRUE.)
-  CALL afine%restore_local(agrad,2)
-  DEALLOCATE(acurl,agrad,tmp)
+  !---Every process applies the same update to a shared value (consistent input values and
+  !   global edge orientation), so no sync is needed
+  CALL afine%release_local(acurl,OFT_ACCESS_READWRITE,sync=.FALSE.,iblock=1)
+  CALL afine%release_local(agrad,OFT_ACCESS_READWRITE,sync=.FALSE.,iblock=2)
+  DEALLOCATE(tmp)
 END IF
 DEBUG_STACK_POP
 end subroutine ml_vecspace_interp
@@ -1689,53 +1757,167 @@ class(oft_vector), intent(inout) :: afine !< Fine vector from transfer
 integer(i4), pointer, dimension(:) :: lptmp
 integer(i4), pointer, dimension(:) :: lbege
 integer(i4) :: i
-real(r8), pointer, dimension(:) :: array_c,array_f
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: array_c,array_f
 CLASS(oft_ml_fem_type), POINTER :: ML_grad
 DEBUG_STACK_PUSH
 !---
 ML_grad=>self%ML_FE_rep%ml_fields(2)%ml
 NULLIFY(array_c,array_f)
 lbege=>ML_grad%ml_mesh%inter(ML_grad%ml_mesh%nbase)%lbege
-CALL acors%get_local(array_c,1)
-CALL afine%get_local(array_f,1)
+CALL acors%borrow_local(array_c,OFT_ACCESS_READ,1)
+CALL afine%borrow_local(array_f,OFT_ACCESS_WRITE,1)
 !$omp parallel do
-do i=1,afine%n
+DO i=1,SIZE(array_f)
   array_f(i)=array_c(ABS(lbege(i)))
 end do
-CALL afine%restore_local(array_f,1)
-DEALLOCATE(array_c,array_f)
+!---Keep owner sync: base-level values are computed independently on each process
+CALL afine%release_local(array_f,OFT_ACCESS_WRITE,sync=.TRUE.,iblock=1)
+CALL acors%release_local(array_c,OFT_ACCESS_READ,sync=.FALSE.,iblock=1)
 !---
 lptmp=>ML_grad%ml_mesh%meshes(ML_grad%ml_mesh%nbase+1)%base%lp
-CALL acors%get_local(array_c,2)
-CALL afine%get_local(array_f,2)
+CALL acors%borrow_local(array_c,OFT_ACCESS_READ,2)
+CALL afine%borrow_local(array_f,OFT_ACCESS_WRITE,2)
 !$omp parallel do
-do i=1,afine%n
+DO i=1,SIZE(array_f)
   array_f(i)=array_c(lptmp(i))
 end do
-CALL afine%restore_local(array_f,2)
-DEALLOCATE(array_c,array_f)
+CALL afine%release_local(array_f,OFT_ACCESS_WRITE,sync=.TRUE.,iblock=2)
+CALL acors%release_local(array_c,OFT_ACCESS_READ,sync=.FALSE.,iblock=2)
 DEBUG_STACK_POP
 end subroutine base_pop
 !------------------------------------------------------------------------------
-!> Interpolate a coarse level Lagrange scalar field to the next finest level
+!> Apply the transpose of the order-1 geometric gradient subspace correction
+!! followed by the raw restriction operator \f$ P_{\text{raw}}^T \f$
 !!
-!! @note The global Lagrange level in incremented by one in this subroutine
+!! Modifies only the vertex entries (`1:mesh%np`) of block 2 of `afine` in place
+!! and restores them before returning, avoiding full-vector copies and full-vector
+!! accumulation buffers. Edge ownership weights are cached on `curl_rep%linkage%own`.
+!------------------------------------------------------------------------------
+SUBROUTINE hcurl_grad_gcorr_applyT(curl_rep,interp_mat,afine,acors,keep_boundary)
+CLASS(oft_fem_type), INTENT(inout) :: curl_rep !< Order-1 H(Curl) FE representation on the fine level
+CLASS(oft_matrix), INTENT(inout) :: interp_mat !< Raw prolongation matrix (fine <- coarse)
+CLASS(oft_vector), INTENT(inout) :: afine !< Fine-level vector (restored on exit)
+CLASS(oft_vector), INTENT(inout) :: acors !< Coarse-level restricted vector
+LOGICAL, OPTIONAL, INTENT(in) :: keep_boundary !< Preserve global boundary vertex DOFs (default: `.FALSE.`)
+INTEGER(i4) :: i,j,k
+LOGICAL :: keep_bc
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: tmp,saved
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: acurl,agrad
+CLASS(oft_mesh), POINTER :: mesh
+DEBUG_STACK_PUSH
+keep_bc=.FALSE.
+IF(PRESENT(keep_boundary))keep_bc=keep_boundary
+mesh=>curl_rep%mesh
+ALLOCATE(tmp(mesh%np),saved(mesh%np))
+tmp=0.d0
+NULLIFY(acurl,agrad)
+CALL afine%borrow_local(acurl,OFT_ACCESS_READ,1)
+!---Count each edge once across MPI seams and periodic boundaries
+IF(curl_rep%linkage%nbe>0)THEN
+  IF(curl_rep%linkage%nown/=mesh%ne)CALL seam_build_own(curl_rep%linkage,mesh%ne)
+  !$omp parallel do private(j,k) if(mesh%np>OFT_OMP_VTHRESH)
+  DO i=1,mesh%np
+    IF(keep_bc.AND.mesh%global%gbp(i))CYCLE
+    DO j=mesh%kpe(i),mesh%kpe(i+1)-1
+      k=mesh%lpe(j)
+      IF(curl_rep%linkage%own(k)==0_c_int8_t)CYCLE
+      IF(mesh%global%le(k)<0)THEN
+        tmp(i)=tmp(i)+acurl(k)*(1-2*MIN(1,ABS(mesh%le(1,k)-i)))
+      ELSE
+        tmp(i)=tmp(i)-acurl(k)*(1-2*MIN(1,ABS(mesh%le(1,k)-i)))
+      END IF
+    END DO
+  END DO
+ELSE
+  !$omp parallel do private(j,k) if(mesh%np>OFT_OMP_VTHRESH)
+  DO i=1,mesh%np
+    IF(keep_bc.AND.mesh%global%gbp(i))CYCLE
+    DO j=mesh%kpe(i),mesh%kpe(i+1)-1
+      k=mesh%lpe(j)
+      IF(mesh%global%le(k)<0)THEN
+        tmp(i)=tmp(i)+acurl(k)*(1-2*MIN(1,ABS(mesh%le(1,k)-i)))
+      ELSE
+        tmp(i)=tmp(i)-acurl(k)*(1-2*MIN(1,ABS(mesh%le(1,k)-i)))
+      END IF
+    END DO
+  END DO
+END IF
+CALL afine%release_local(acurl,OFT_ACCESS_READ,sync=.FALSE.,iblock=1)
+!---Sum vertex contributions across MPI seams and periodic boundaries
+CALL oft_global_stitch(mesh%pstitch,tmp,1)
+!---Swap vertex gradient DOFs in place for raw restriction, then restore
+CALL afine%borrow_local(agrad,OFT_ACCESS_READWRITE,2)
+IF(keep_bc)THEN
+  !$omp parallel do if(mesh%np>OFT_OMP_VTHRESH)
+  DO i=1,mesh%np
+    saved(i)=agrad(i)
+    IF(.NOT.mesh%global%gbp(i))agrad(i)=tmp(i)
+  END DO
+ELSE
+  !$omp parallel do if(mesh%np>OFT_OMP_VTHRESH)
+  DO i=1,mesh%np
+    saved(i)=agrad(i)
+    agrad(i)=tmp(i)
+  END DO
+END IF
+!---Every copy received the same stitched value (or kept its consistent boundary value)
+CALL afine%release_local(agrad,OFT_ACCESS_READWRITE,sync=.FALSE.,iblock=2)
+CALL interp_mat%applyT(afine,acors)
+!---Restore original vertex entries of block 2
+CALL afine%borrow_local(agrad,OFT_ACCESS_READWRITE,2)
+!$omp parallel do if(mesh%np>OFT_OMP_VTHRESH)
+DO i=1,mesh%np
+  agrad(i)=saved(i)
+END DO
+CALL afine%release_local(agrad,OFT_ACCESS_READWRITE,sync=.FALSE.,iblock=2)
+DEALLOCATE(tmp,saved)
+DEBUG_STACK_POP
+END SUBROUTINE hcurl_grad_gcorr_applyT
+!------------------------------------------------------------------------------
+!> Restrict a fine level H(Curl) + Grad(H^1) field to the next coarsest level
+!!
+!! Applies the transpose of the prolongation operator (\f$ P^T \f$), including
+!! the transpose of the order-1 geometric gradient subspace correction when
+!! restricting from a linear geometric level.
+!!
+!! @note The composite FE level is decremented by one in this subroutine
 !------------------------------------------------------------------------------
 subroutine ml_vecspace_inject(self,afine,acors)
 class(oft_ml_hcurl_grad_vecspace), intent(inout) :: self
-class(oft_vector), intent(inout) :: afine !< Fine vector from interpolation
-class(oft_vector), intent(inout) :: acors !< Vector to interpolate
+class(oft_vector), intent(inout) :: afine !< Fine-level vector to restrict
+class(oft_vector), intent(inout) :: acors !< Coarse-level vector from restriction
+CLASS(oft_ml_fem_type), POINTER :: ML_curl
+CLASS(oft_fem_type), POINTER :: curl_rep
+CLASS(oft_matrix), POINTER :: interp_mat
 DEBUG_STACK_PUSH
-! Step down level down
-call self%ML_FE_rep%set_level(self%ML_FE_rep%level-1,propogate=.TRUE.)
-call acors%set(0.d0)
-if(self%ML_FE_rep%level==self%ML_FE_rep%blevel)then
+!---Check for base transfer
+IF(self%ML_FE_rep%level==self%ML_FE_rep%blevel+1)THEN
+  CALL self%ML_FE_rep%set_level(self%ML_FE_rep%level-1,propogate=.TRUE.)
+  CALL acors%set(0.d0)
   IF(.NOT.ASSOCIATED(self%base_push))CALL oft_abort("Base transfer not defined","ml_vecspace_inject",__FILE__)
-  call self%base_push(afine,acors)
+  CALL self%base_push(afine,acors)
   DEBUG_STACK_POP
-  return
-end if
-CALL self%ML_FE_rep%interp_matrices(self%ML_FE_rep%level+1)%m%applyT(afine,acors)
+  RETURN
+END IF
+!---Propagate current level to sub-fields before inspecting fine-level order
+CALL self%ML_FE_rep%set_level(self%ML_FE_rep%level,propogate=.TRUE.)
+ML_curl=>self%ML_FE_rep%ml_fields(1)%ml
+IF(ML_curl%current_level%order==1)THEN
+  SELECT TYPE(this=>ML_curl%current_level)
+    CLASS IS(oft_fem_type)
+      curl_rep=>this
+    CLASS DEFAULT
+      CALL oft_abort("Invalid FE type","ml_vecspace_inject",__FILE__)
+  END SELECT
+  interp_mat=>self%ML_FE_rep%interp_matrices(self%ML_FE_rep%level)%m
+  CALL self%ML_FE_rep%set_level(self%ML_FE_rep%level-1,propogate=.TRUE.)
+  CALL acors%set(0.d0)
+  CALL hcurl_grad_gcorr_applyT(curl_rep,interp_mat,afine,acors)
+ELSE
+  CALL self%ML_FE_rep%set_level(self%ML_FE_rep%level-1,propogate=.TRUE.)
+  CALL acors%set(0.d0)
+  CALL self%ML_FE_rep%interp_matrices(self%ML_FE_rep%level+1)%m%applyT(afine,acors)
+END IF
 DEBUG_STACK_POP
 end subroutine ml_vecspace_inject
 !------------------------------------------------------------------------------
@@ -1748,7 +1930,8 @@ class(oft_vector), intent(inout) :: acors !< Fine vector from transfer
 integer(i4), pointer, dimension(:) :: lptmp
 integer(i4), pointer, dimension(:) :: lbege
 integer(i4) :: i,j,ierr
-real(r8), pointer, dimension(:) :: alias,array_c,array_f
+REAL(r8), POINTER, DIMENSION(:) :: alias
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: array_c,array_f
 CLASS(oft_ml_fem_type), POINTER :: Ml_curl,ML_grad
 CLASS(oft_hcurl_fem), POINTER :: curl_rep
 CLASS(oft_h1_fem), POINTER :: grad_rep
@@ -1761,8 +1944,8 @@ Ml_curl=>self%ML_FE_rep%ml_fields(1)%ml
 ML_grad=>self%ML_FE_rep%ml_fields(2)%ml
 lbege=>ML_grad%ml_mesh%inter(ML_grad%ml_mesh%nbase)%lbege
 lptmp=>ML_grad%ml_mesh%meshes(ML_grad%ml_mesh%nbase+1)%base%lp
-CALL acors%get_local(array_c)
-CALL afine%get_local(array_f)
+CALL acors%borrow_local(array_c,OFT_ACCESS_WRITE)
+CALL afine%borrow_local(array_f,OFT_ACCESS_READ)
 !---
 allocate(alias(acors%n))
 alias=0.d0
@@ -1790,8 +1973,9 @@ do i=1,grad_rep%linkage%nbe
 end do
 !---Global reduction over all processors
 array_c=oft_mpi_sum(alias,acors%n)
-call acors%restore_local(array_c)
-deallocate(alias,array_c,array_f)
+CALL acors%release_local(array_c,OFT_ACCESS_WRITE,sync=.TRUE.)
+CALL afine%release_local(array_f,OFT_ACCESS_READ,sync=.FALSE.)
+DEALLOCATE(alias)
 DEBUG_STACK_POP
 end subroutine base_push
 !------------------------------------------------------------------------------
@@ -1941,10 +2125,22 @@ DEALLOCATE(ml_int,levels,df,nu)
 DEBUG_STACK_POP
 END SUBROUTINE hcurl_grad_getmop_pre
 !------------------------------------------------------------------------------
-!> Evaluate the jump error in a field over internal faces
+!> Evaluate the jump error in the normal component of a field over internal faces
 !!
-!! @note Currently faces on domain boundaries are skipped, this is due to the
-!! fact that evaluting the error would require communication that may be costly.
+!! The error is \f$ \sqrt{ \sum_f \int_f [B \cdot n]^2 dA / \sum_f \int_f
+!! \overline{|B|^2} dA } \f$, where \f$ [B \cdot n] \f$ is the sum of the outward normal
+!! components from the two cells sharing each face and \f$ \overline{|B|^2} \f$ is the
+!! average of the squared field from the two cells.
+!!
+!! Supports both tetrahedral and hexahedral meshes. Quadrature points on each
+!! face are defined using a canonical ordering of the face vertices (by global
+!! index) and mapped into the logical coordinates of each neighboring cell by
+!! matching face corners. The face normal and surface area element are computed
+!! from the volume Jacobian of each cell, so curved (high-order) cells are handled
+!! consistently. Faces shared between processors (and periodic faces) are included
+!! by summing the contributions from each side with the face seam (`mesh%fstitch`),
+!! after which the owning processor adds the face to the error, so the result is
+!! independent of the domain decomposition.
 !!
 !! @return Jump error metric
 !------------------------------------------------------------------------------
@@ -1952,12 +2148,10 @@ FUNCTION hcurl_grad_jump_error(hcurl_grad_fe,u,quad_order) RESULT(error)
 CLASS(oft_fem_comp_type), INTENT(inout) :: hcurl_grad_fe
 CLASS(oft_vector), INTENT(inout) :: u !< H(Curl) + Grad(H^1) vector field to evaluate
 INTEGER(i4), INTENT(in) :: quad_order !< Desired quadrature order for integration
-REAL(r8) :: error,reg_jump,reg_energy,goptmp(3,3)
-REAL(r8) :: gop(3,4),vol,area,val(3),f(4),norm(3)
-REAL(r8), ALLOCATABLE :: Bn(:,:),rop_curl(:,:),rop_grad(:,:)
+REAL(r8) :: error,reg_jump,reg_energy,area_fac
+REAL(r8), ALLOCATABLE :: side(:,:,:),seam(:,:,:),tmp(:),rop_curl(:,:),rop_grad(:,:)
 REAL(r8), POINTER :: curl_vals(:),grad_vals(:)
-INTEGER(i4) :: i,j,m,cf,jc,ptmap(3)
-INTEGER(i4) :: cell(2),face(2)
+INTEGER(i4) :: i,j,k,m,fnp,nlog
 INTEGER(i4), ALLOCATABLE :: j_hcurl(:),j_hgrad(:)
 TYPE(oft_quad_type) :: quad
 CLASS(oft_bmesh), POINTER :: mesh_tmp
@@ -1967,86 +2161,172 @@ CLASS(oft_h1_fem), POINTER :: grad_rep
 DEBUG_STACK_PUSH
 IF(.NOT.oft_3D_hcurl_cast(curl_rep,hcurl_grad_fe%fields(1)%fe))CALL oft_abort("Incorrect Curl FE type","hcurl_grad_jump_error",__FILE__)
 IF(.NOT.oft_3D_h1_cast(grad_rep,hcurl_grad_fe%fields(2)%fe))CALL oft_abort("Incorrect Grad FE type","hcurl_grad_jump_error",__FILE__)
-!---Set quadrature order
-ALLOCATE(oft_trimesh::mesh_tmp)
+mesh=>curl_rep%mesh
+fnp=mesh%face_np
+!---Set face quadrature rule and geometry factors
+! area_fac relates the surface area element to |grad(xi)|*J, where xi is the
+! logical coordinate that is constant on the face and J is the volume Jacobian
+! returned by mesh%jacobian (normalized such that quadrature weights sum to 1)
+SELECT CASE(mesh%type)
+  CASE(1) ! Tetrahedra (J = det/6, reference face area = 1/2)
+    ALLOCATE(oft_trimesh::mesh_tmp)
+    nlog=4
+    area_fac=3.d0
+  CASE(3) ! Hexahedra (J = det, reference face area = 1)
+    ALLOCATE(oft_quadmesh::mesh_tmp)
+    nlog=3
+    area_fac=1.d0
+  CASE DEFAULT
+    CALL oft_abort("Unsupported mesh type","hcurl_grad_jump_error",__FILE__)
+END SELECT
 CALL mesh_tmp%quad_rule(quad_order, quad)
+DEALLOCATE(mesh_tmp)
 !---
 NULLIFY(curl_vals,grad_vals)
 CALL u%get_local(curl_vals,1)
 CALL u%get_local(grad_vals,2)
-!---Evalute integral
-reg_jump=0.d0; reg_energy=0.d0
-!!$omp parallel do private(curved,goptmp,v,pt,det,bcc) reduction(+:reg_jump) reduction(+:reg_energy)
-ALLOCATE(Bn(2,quad%np))
+ALLOCATE(side(3,quad%np,2))
 ALLOCATE(j_hcurl(curl_rep%nce),j_hgrad(grad_rep%nce))
 ALLOCATE(rop_curl(3,curl_rep%nce),rop_grad(3,grad_rep%nce))
-!---
-mesh=>curl_rep%mesh
-mesh_tmp%np=3
-mesh_tmp%nc=1
-ALLOCATE(mesh_tmp%lc(3,1),mesh_tmp%r(3,3))
-mesh_tmp%lc(:,1)=(/1,2,3/)
+reg_jump=0.d0; reg_energy=0.d0
+!---Internal faces
 DO i=1,mesh%nf
   IF(mesh%lfc(2,i)==0)CYCLE
-  !---Get border cells
-  cell=mesh%lfc(:,i)
   DO j=1,2
-    !---
-    IF(j==1)THEN
-      DO jc=1,3
-        mesh_tmp%r(:,jc)=mesh%r(:,mesh%lf(jc,i))
-      END DO
-      CALL mesh_tmp%jacobian(1,quad%pts(:,1),goptmp,area)
-      CALL mesh_tmp%norm(1,quad%pts(:,1),norm)
-    ELSE
-      norm=-norm
-    END IF
-    !---
-    DO cf=1,4
-      IF(ABS(mesh%lcf(cf,cell(j)))==i)EXIT
-    END DO
-    ptmap=(/1,2,3/)
-    CALL orient_listn_inv(mesh%lcfo(cf,cell(j)),ptmap,3_i4)
-    !---Get curl dofs
-    call curl_rep%ncdofs(cell(j),j_hcurl) ! get curl DOFs
-    call grad_rep%ncdofs(cell(j),j_hgrad) ! get grad DOFs
-    !---Get local reconstructed operators
-    DO m=1,quad%np ! Loop over quadrature points
-      !---
-      f=0.d0; f(mesh%cell_fc(:,cf))=quad%pts(ptmap,m)
-      CALL mesh%jacobian(cell(j),f,gop,vol)
-      !---
-      val=0.d0
-      CALL oft_hcurl_eval_all(curl_rep,cell(j),f,rop_curl,gop)
-      CALL oft_h1_geval_all(grad_rep,cell(j),f,rop_grad,gop)
-      DO jc=1,curl_rep%nce
-        val=val+curl_vals(j_hcurl(jc))*rop_curl(:,jc)
-      END DO
-      DO jc=1,grad_rep%nce
-        val=val+grad_vals(j_hgrad(jc))*rop_grad(:,jc)
-      END DO
-      !---
-      Bn(j,m)=DOT_PRODUCT(val,norm)
-      IF(j==2)THEN
-        reg_jump = reg_jump + (SUM(Bn(:,m))**2)*area*quad%wts(m)
-        reg_energy = reg_energy + SUM(val**2)*area*quad%wts(m)
-      END IF
-    END DO
+    CALL face_side(i,mesh%lfc(j,i),side(:,:,j))
+  END DO
+  DO m=1,quad%np
+    reg_jump = reg_jump + ((side(1,m,1)+side(1,m,2))**2)*(side(3,m,1)+side(3,m,2))/2.d0
+    reg_energy = reg_energy + (side(2,m,1)+side(2,m,2))/2.d0
   END DO
 END DO
-DEALLOCATE(Bn,j_hcurl,j_hgrad)
+!---Faces on processor (and periodic) boundaries
+IF(.NOT.(mesh%fullmesh.AND.mesh%periodic%nper==0))THEN
+  ALLOCATE(seam(3,quad%np,mesh%nbf),tmp(mesh%nf))
+  seam=0.d0
+  DO k=1,mesh%nbf
+    i=mesh%lbf(k)
+    IF(mesh%global%gbf(i))CYCLE
+    CALL face_side(i,mesh%lfc(1,i),seam(:,:,k))
+  END DO
+  !---Sum contributions from each side of shared faces
+  DO m=1,quad%np
+    DO j=1,3
+      tmp=0.d0
+      tmp(mesh%lbf)=seam(j,m,:)
+      CALL oft_global_stitch(mesh%fstitch,tmp,1)
+      seam(j,m,:)=tmp(mesh%lbf)
+    END DO
+  END DO
+  !---Add owned faces
+  DO k=1,mesh%nbf
+    IF(mesh%global%gbf(mesh%lbf(k)).OR.(.NOT.mesh%fstitch%leo(k)))CYCLE
+    DO m=1,quad%np
+      reg_jump = reg_jump + (seam(1,m,k)**2)*seam(3,m,k)/2.d0
+      reg_energy = reg_energy + seam(2,m,k)/2.d0
+    END DO
+  END DO
+  DEALLOCATE(seam,tmp)
+END IF
+DEALLOCATE(side,j_hcurl,j_hgrad)
 DEALLOCATE(rop_curl,rop_grad)
-DEALLOCATE(mesh_tmp%lc,mesh_tmp%r)
 DEALLOCATE(curl_vals,grad_vals)
 !---Reduction over processors
 reg_jump=oft_mpi_sum(reg_jump)
 reg_energy=oft_mpi_sum(reg_energy)
-error=SQRT(reg_jump/reg_energy)
+error=0.d0
+IF(reg_energy>0.d0)error=SQRT(reg_jump/reg_energy) ! No internal faces (or zero field)
 !---Delete quadrature object
 CALL quad%delete
-!---Delete temporary mesh
-CALL mesh_tmp%delete
-DEALLOCATE(mesh_tmp)
 DEBUG_STACK_POP
+CONTAINS
+!------------------------------------------------------------------------------
+!> Evaluate the outward normal component of the field (1), the squared field times
+!! the area element (2), and the area element (3) at each quadrature point on one
+!! side of a face
+!------------------------------------------------------------------------------
+SUBROUTINE face_side(face,cell,vals)
+INTEGER(i4), INTENT(in) :: face !< Face index
+INTEGER(i4), INTENT(in) :: cell !< Cell on the side of the face to evaluate
+REAL(r8), INTENT(out) :: vals(:,:) !< Values at each quadrature point [3,np]
+INTEGER(i4) :: ii,jj,kk,inorm,forder(4)
+INTEGER(8) :: gid(4)
+REAL(r8) :: gop(3,4),vol,val(3),f(4),norm(3),nmag,s,t,wcorner(4),fcorner(4,4)
+!---Canonical ordering of face vertices (by global index)
+DO kk=1,fnp
+  gid(kk)=mesh%global%lp(mesh%lf(kk,face))
+  forder(kk)=kk
+END DO
+IF(fnp==3)THEN
+  DO ii=2,3
+    kk=forder(ii)
+    DO jj=ii-1,1,-1
+      IF(gid(forder(jj))<=gid(kk))EXIT
+      forder(jj+1)=forder(jj)
+    END DO
+    forder(jj+1)=kk
+  END DO
+ELSE
+  ! Start at lowest index and proceed towards the lower indexed neighbor
+  kk=MINLOC(gid(1:4),DIM=1)
+  IF(gid(MOD(kk,4)+1)<gid(MOD(kk+2,4)+1))THEN
+    forder=(/kk,MOD(kk,4)+1,MOD(kk+1,4)+1,MOD(kk+2,4)+1/)
+  ELSE
+    forder=(/kk,MOD(kk+2,4)+1,MOD(kk+1,4)+1,MOD(kk,4)+1/)
+  END IF
+END IF
+!---Logical coordinates of face corners in cell
+fcorner=0.d0
+DO kk=1,fnp
+  DO ii=1,mesh%cell_np
+    IF(mesh%lc(ii,cell)==mesh%lf(forder(kk),face))EXIT
+  END DO
+  IF(ii>mesh%cell_np)CALL oft_abort("Face vertex not found in cell","hcurl_grad_jump_error",__FILE__)
+  CALL mesh%vlog(ii,fcorner(1:nlog,kk))
+END DO
+!---Logical coordinate that is constant on the face (normal direction)
+inorm=0
+DO ii=1,nlog
+  IF(ALL(ABS(fcorner(ii,2:fnp)-fcorner(ii,1))<1.d-8))THEN
+    inorm=ii
+    EXIT
+  END IF
+END DO
+IF(inorm==0)CALL oft_abort("Could not identify face normal","hcurl_grad_jump_error",__FILE__)
+!---Get curl and grad DOFs
+CALL curl_rep%ncdofs(cell,j_hcurl)
+CALL grad_rep%ncdofs(cell,j_hgrad)
+DO ii=1,quad%np ! Loop over quadrature points
+  !---Map face quadrature point to cell logical coordinates
+  IF(fnp==3)THEN
+    wcorner(1:3)=quad%pts(1:3,ii)
+  ELSE
+    s=quad%pts(1,ii); t=quad%pts(2,ii)
+    wcorner=(/(1.d0-s)*(1.d0-t), s*(1.d0-t), s*t, (1.d0-s)*t/)
+  END IF
+  f=0.d0
+  DO kk=1,fnp
+    f(1:nlog)=f(1:nlog)+wcorner(kk)*fcorner(1:nlog,kk)
+  END DO
+  CALL mesh%jacobian(cell,f,gop,vol)
+  !---Outward normal (the logical coordinate increases into the cell from a face where it is 0)
+  nmag=SQRT(SUM(gop(:,inorm)**2))
+  norm=gop(:,inorm)/nmag
+  IF(fcorner(inorm,1)<0.5d0)norm=-norm
+  vals(3,ii)=area_fac*ABS(vol)*nmag*quad%wts(ii)
+  !---Reconstruct field
+  val=0.d0
+  CALL oft_hcurl_eval_all(curl_rep,cell,f,rop_curl,gop)
+  CALL oft_h1_geval_all(grad_rep,cell,f,rop_grad,gop)
+  DO jj=1,curl_rep%nce
+    val=val+curl_vals(j_hcurl(jj))*rop_curl(:,jj)
+  END DO
+  DO jj=1,grad_rep%nce
+    val=val+grad_vals(j_hgrad(jj))*rop_grad(:,jj)
+  END DO
+  vals(1,ii)=DOT_PRODUCT(val,norm)
+  vals(2,ii)=SUM(val**2)*vals(3,ii)
+END DO
+END SUBROUTINE face_side
 END FUNCTION hcurl_grad_jump_error
 end module oft_hcurl_grad_operators

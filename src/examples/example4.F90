@@ -70,13 +70,13 @@ CLASS(oft_vector), POINTER :: u,v,check
 TYPE(oft_taylor_rinterp), TARGET :: Bfield
 CLASS(oft_tracer), POINTER :: tracer
 TYPE(xdmf_plot_file) :: plot_file
-TYPE(multigrid_mesh) :: mg_mesh
+TYPE(multigrid_mesh), TARGET :: mg_mesh
 TYPE(oft_ml_fem_comp_type) :: ML_vlagrange
 TYPE(oft_taylor_hmodes) :: hmodes
 TYPE(oft_taylor_ifield) :: ff_obj
 !!\subsection doc_marklin_ex2_code_grid Setup Grid
 !!
-!!As in the previous \ref ex1 "examples" the runtime environment, grid and plotting
+!!As in the previous \ref doc_api_ex1 "examples" the runtime environment, grid and plotting
 !!files must be setup before the FE setup begins.
 !---Initialize enviroment
 CALL oft_init
@@ -86,7 +86,7 @@ CALL plot_file%setup("Example4")
 CALL mg_mesh%mesh%setup_io(plot_file,order)
 !!\subsection doc_marklin_ex2_code_fem Setup FE Types
 !!
-!!As in \ref ex2 "example 2" we construct the finite element space, MG vector cache, and interpolation
+!!As in \ref doc_api_ex2 "example 2" we construct the finite element space, MG vector cache, and interpolation
 !!operators. In this case the setup procedure is done for each required finite element space.
 !--- Lagrange
 ALLOCATE(hmodes%ML_lagrange)
@@ -112,7 +112,7 @@ CALL oft_hcurl_grad_setup(hmodes%ML_hcurl,ff_obj%ML_H1,ff_obj%ML_hcurl_grad,ff_o
 !!
 !!For composite Taylor states the lowest eigenmode is used used in addition to the injector fields. This
 !!is possible in HIT-SI due to decoupling of the injector vacuum field and lowest eigenmode. The lowest
-!!eigenmode is computed as in \ref ex3 "example 3" using \ref taylor::taylor_hmodes "taylor_hmodes".
+!!eigenmode is computed as in \ref doc_marklin_ex1 "example 3" using \ref taylor::taylor_hmodes "taylor_hmodes".
 hmodes%minlev=1
 IF(oft_env%nprocs>1)hmodes%minlev=2
 ff_obj%minlev=hmodes%minlev
@@ -165,7 +165,7 @@ END DO
 !!\subsection doc_marklin_ex2_code_project Project Solution for Plotting
 !!
 !!With the interpolation operator defined the field can be projected to a Lagrange basis for plotting as in
-!!\ref ex3 "example 3".
+!!\ref doc_marklin_ex1 "example 3".
 !---Construct operator
 NULLIFY(lmop)
 CALL oft_lag_vgetmop(ML_vlagrange%current_level,lmop,'none')
@@ -200,8 +200,8 @@ call mg_mesh%mesh%save_vertex_vector(bvout,plot_file,'B')
 !! is used as a template to spawn additional tracers that are advanced in parallel. Tracing
 !! objects can be created using the \ref tracing::create_tracer "create_tracer" subroutine.
 !! Once the tracer has been created basic properties are set including the tracing tolerance,
-!! maximum number of steps, maximum number of domain transfers and the field interpolation
-!! object.
+!! maximum number of steps, maximum number of domain transfers, the field interpolation
+!! object and the mesh used to locate points.
 !!
 !! For this example a line of points in the xz-plane are used, positioned at the radius of
 !! the magnetic axis of the Taylor state. The resulting puncture list is stored in the file
@@ -216,6 +216,7 @@ tracer%tol=1.d-9
 tracer%maxsteps=1E5
 tracer%maxtrans=2E3
 tracer%B=>Bfield
+tracer%ml_mesh=>mg_mesh
 !---Create launch point list
 npts=20
 ALLOCATE(pts(3,npts))

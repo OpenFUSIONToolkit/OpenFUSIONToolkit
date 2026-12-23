@@ -30,12 +30,16 @@ The following examples illustrate usage of ThinCurr to perform calculations usin
  - \subpage doc_tCurr_regcoil
  - \subpage doc_tCurr_hodlr
  - \subpage doc_tCurr_reduction
+ - \subpage doc_tCurr_fourier
+ - \subpage doc_tCurr_xml
+ - \subpage doc_tCurr_junctions
+ - \subpage doc_tCurr_junctions_td
 
 \section doc_tw_main_settings ThinCurr settings groups
 
 \subsection doc_tw_main_settings_xml XML input settings
 Settings for ThinCurr runs are contained in the `oft->thincurr` element, with the following elements:
-  * `eta`: Comma separated values for surface resistivity (\f$ \eta_s = \eta / t \f$) in each region
+  * `eta`: Comma separated values for surface resistivity (\f$ \eta_s = \eta / t \f$) in each region
   * `sens_mask`: Comma separated integer mask for removing regions from sensor signals (optional; default: 0 for all regions)
   * `icoils`: Definition of coils with fixed current for \ref thincurr_td and \ref thincurr_fr (see \ref doc_tw_main_filament_def)
   * `vcoils`: Definition of coils with fixed voltage (see \ref doc_tw_main_filament_def)
@@ -194,10 +198,18 @@ This use of jumps and a single-valued potential to represent a multivalued poten
 Holes can be defined using the `OFT_ThinCurr_holes.py` script. This script analyzes the toplogy of a given
 mesh and automatically locates and defines needed hole elements. This is now the recommended way of defining holes in
 ThinCurr models, although \ref doc_tw_dep_leg_holes "manual definition" is also still supported.
+The script also records the version of its hole construction in the mesh file (`thincurr/HOLES_VERSION`), so that
+ThinCurr can skip checks that only apply to holes defined in other ways (duplicate holes and unordered loops).
 
 The script should be available in one of two ways depending on the installation/build setup:
  - If OFT is installed via `pip` or similar, then it should be available via command line as `OFT_ThinCurr_holes` in any environment where OFT is also available (eg. virtual environment)
  - If OFT is installed any other way, including installation from source, the `OFT_ThinCurr_holes.py` script will be located in the `python` directory of the install or build folder
+
+For each connected surface, all boundary loops except the longest are used as holes and the remaining holes are selected using a
+tree-cotree approach (see \ref OpenFUSIONToolkit.ThinCurr._tree_homology "_tree_homology"). Candidate loops are taken from shortest-path trees and
+kept, shortest first, when they are independent of the loops already selected; the search is then repeated once from the far side of
+each selected loop to shorten them. The previous Greedy Homotopy method is still available using the `--use_legacy` option.
+(`--optimize_holes` repeats the second search until the selection no longer changes, but this rarely shortens the holes further.)
 
 
 \subsection doc_tw_main_close "Closure" elements
@@ -211,6 +223,66 @@ solveable.
 \subsubsection doc_tw_main_close_def Defining closures
 As with holes, closures can also be defined using the `OFT_ThinCurr_holes.py` script. This is now the recommended way of defining
 closures in ThinCurr models, although \ref doc_tw_dep_leg_holes "manual definition" is also still supported.
+
+\subsection doc_tw_main_junctions Junctions between sheets
+ThinCurr's stream-function formulation requires each edge of the mesh to be shared by at most two cells. Structures
+where three or more conducting sheets meet along an edge, a *junction* (for example a plate with a stiffening rib),
+are supported by splitting the mesh at the junctions:
+
+ - Each region is a sheet, and a junction edge is an edge shared by more than two cells. Only meshes with junctions
+   (or with sheets of different regions that touch only at a point) are split, so a mesh whose regions form a
+   manifold sheet is not split unless requested (see below). By default the mesh is only split at its junction edges;
+   if requested, edges where two regions meet are also treated as junction edges, even where only two cells share
+   them, so that those regions can be insulated from each other; with two cells, current conservation there is
+   ordinary continuity, so this does not change the currents. At each vertex, every group of cells connected through
+   ordinary edges gets its own copy of the vertex,
+   so the split mesh is an ordinary (manifold) ThinCurr mesh. Cells keep their index and region. Sheets that touch
+   only at a point are therefore not connected (no current passes through a point), and a region may lie on both
+   sides of a junction (for example a plate under a stiffening rib).
+ - Current conservation (Kirchhoff's law) across each junction edge joins the cells again:
+   \f$ \sum_c s_c (\phi_c(b) - \phi_c(a)) = 0 \f$ over the cells on the edge \f$ a \rightarrow b \f$, where
+   \f$ s_c = \pm 1 \f$ follows each cell's orientation, so that each term is the current leaving that cell.
+ - The resulting constraints define a map \f$ \textbf{P} \f$ from the reduced (joined) unknowns to the unknowns of
+   the split mesh, \f$ \phi_{split} = \textbf{P} x \f$. ThinCurr assembles all operators on the split mesh as usual
+   and reduces them, e.g. \f$ \textbf{L} \rightarrow \textbf{P}^T \textbf{L} \textbf{P} \f$, so that all solvers,
+   coils, sensors, HODLR compression and plotting work on the joined model.
+
+Holes are chosen automatically for junction meshes. The currents the model can carry are the cycles of a graph
+whose nodes are the cells and the junction edges, linked wherever current can cross an edge. The stream function is
+uniform along each sheet boundary (a chain of outer edges); constant shifts that carry no current are removed by
+fixing one sheet boundary (or one vertex, a closure, on a closed surface) per connected piece; and the currents these
+unknowns do not represent are added as hole elements built from cycles of the graph (a jump of the stream function at
+the vertex where each cell on the cycle is entered and left). This covers holes of any kind, including loops that
+cross junctions (for example the long way around a torus divided into sectors, with or without ribs). The number of
+unknowns is checked against the number of cycles of the graph.
+
+\subsubsection doc_tw_main_junctions_def Defining junction meshes
+ - Give each sheet its own region, e.g. a gmsh physical surface converted with `OFT_convert_gmsh --physical_regions`.
+ - Run `OFT_ThinCurr_holes` (\ref thincurr_holes_tool) on the mesh. If it finds junctions (or sheets of different
+   regions touching at a point) it writes the split mesh with a `thincurr/junctions` group (junction table, hole
+   elements, vertex map and \f$ \textbf{P} \f$). Add `--split_regions` to also split the mesh at every edge where two
+   regions meet, with or without junctions, so that those sheets can be insulated from each other (for example the
+   sectors of a torus, which only meet two at a time). Without insulation this does not change the model, so it is
+   only needed for insulation (see \ref OFT_ThinCurr_holes_split). The choice is stored in the file
+   (`SPLIT_REGIONS`) and used when the mesh is verified or insulated. The legacy hole method (`--use_legacy`) does not support junctions, so it
+   gives an error for meshes with junctions or with `--split_regions`.
+ - When a model is set up, an unsplit mesh with junctions is rejected, and a split mesh is checked against its unsplit
+   mesh (split, number of junction edges, and number of unknowns for the stored insulation).
+ - Use the resulting file as any other ThinCurr mesh. Sheets can be insulated at the junctions when the model is set
+   up, without a new mesh file, with \ref OpenFUSIONToolkit.ThinCurr.ThinCurr.setup_model "setup_model(insulated_junctions=[...])".
+   A region in the list is insulated at every junction it touches; a pair of regions, e.g. `(1,2)`, is insulated
+   only from each other (for example a single insulating break in a sectored torus). Where a third sheet meets both
+   on the same junction edge, current can pass between the pair through it, so the pair has no effect there (a
+   warning is given). Insulation only acts at junction edges, so regions that meet two at a time can only be
+   insulated from each other in a mesh split with `--split_regions`. Insulation that would have no effect (a region
+   on no junction edge, or a pair of regions that never meet on one) is rejected with an error. Without
+   `--split_regions`, a region (or pair) that also meets another region on ordinary two-cell edges stays joined
+   across them, so it is only partly insulated (a warning is given).
+
+Junctions are not yet supported for periodic models (`nfp`, or a periodic point map `pmap`).
+
+See \ref doc_tCurr_junctions for an example, and \ref doc_tCurr_junctions_td for a time-domain simulation of a
+larger structure with closed junction lines.
 
 \subsection doc_tw_main_hodlr Hierarchical Off-Diagonal Low-Rank (HODLR) approximation
 In the standard BFEM approach described above every element interacts with every other element, leading to a dense \f$ \textrm{L} \f$ and
@@ -258,3 +330,52 @@ to run consistency.
 \note The same techniques can also be applied to the magnetic field reconstruction operator, with corresponding settings of
 `B_svd_tol` and `B_aca_rel_tol`. However, as these tolerances are absolute the magnetic versions should generally be 4-5 orders of
 magnitude larger than those for the \f$ \textrm{L} \f$ matrix.
+
+\subsection doc_tw_main_hodlr_pre Block-Jacobi preconditioning
+When iterative solvers are used with a HODLR \f$ \textrm{L} \f$ matrix (time-dependent and frequency-response runs), a block-Jacobi
+preconditioner is constructed from the dense diagonal blocks of the HODLR operator. By default the inverse of each block is computed and
+stored in double precision. Alternatively, by setting `pre_single=T` (`pre_single=True` in
+\ref OpenFUSIONToolkit.ThinCurr._core.ThinCurr.set_hodlr_options "set_hodlr_options"), each block is rounded to single precision and
+the inverse is computed, stored, and applied in single precision. This halves the memory required for the preconditioner and reduces
+the cost of both constructing and applying it, at the cost of a small perturbation to the preconditioner itself.
+
+For models split at junctions (\ref doc_tw_main_junctions) the diagonal blocks \f$ \textrm{B}_i \f$ are formed on the elements of
+the split mesh, and the preconditioner is the exact inverse of their projection onto the joined model,
+\f$ (\textrm{P}^T \textrm{B} \textrm{P})^{-1} \f$ with \f$ \textrm{B} = diag(\textrm{B}_i) \f$. Most reduced unknowns lie within a
+single block, so this matrix is block diagonal apart from the few unknowns whose columns of \f$ \textrm{P} \f$ span several blocks
+(for example the unknowns shared along a closed junction line). It is applied by inverting the projected blocks of the other unknowns
+and solving a small dense Schur complement for these interface unknowns, at about the cost of block-Jacobi on a model without
+junctions. Applying \f$ \textrm{P}^T \textrm{B}^{-1} \textrm{P} \f$ instead (projecting the inverse of the split-mesh blocks)
+approximates the inverse of the reduced operator poorly along those unknowns, and needed one to two orders of magnitude more iterations.
+
+Block-Jacobi preconditioning cannot represent smooth, long-range current patterns that extend over many blocks, which
+limits its effect on large models and on models with junctions. Setting `pre_coarse=T` (`pre_coarse=True` in
+\ref OpenFUSIONToolkit.ThinCurr._core.ThinCurr.set_hodlr_options "set_hodlr_options") adds a global coarse correction
+(two-level preconditioner) for time-dependent runs. The coarse space \f$ \textrm{Z} \f$ starts from a constant and the
+linear and quadratic functions of position on each diagonal block, plus one vector for each hole and V-coil. Because
+these functions jump at block boundaries, which gives them a large inductive and resistive energy, each vector is then
+smoothed `pre_smooth` times (default 3) with the block preconditioner \f$ \textrm{M} \f$,
+\f$ \textrm{Z} \leftarrow (\textrm{I} - \textrm{M} \textrm{A}) \textrm{Z} \f$. The correction is applied in the
+balancing form \f$ (\textrm{I} - \textrm{Q} \textrm{A}) \textrm{M} (\textrm{I} - \textrm{A} \textrm{Q}) + \textrm{Q} \f$,
+with \f$ \textrm{Q} = \textrm{Z} (\textrm{Z}^T \textrm{A} \textrm{Z})^{-1} \textrm{Z}^T \f$ and
+\f$ \textrm{A} = \textrm{L} + \beta \textrm{R} \f$ the time-step matrix.
+
+This typically reduces the number of CG iterations several-fold (four to more than ten times on the nested-tori and
+ports examples), and the most on models with junctions. Building the coarse space costs a few matrix-matrix products
+with the HODLR operator per coarse vector, and it is rebuilt whenever the time step changes. It also adds four dense
+products with \f$ \textrm{Z} \f$ and \f$ \textrm{A} \textrm{Z} \f$ to each iteration. The setup cost can outweigh the
+savings on short runs of models that already converge quickly, so it is off by default. Fewer smoothing steps
+(`pre_smooth`) make the setup cheaper at the cost of more iterations.
+
+\f$ \textrm{Z} \f$ and \f$ \textrm{A} \textrm{Z} \f$ are stored as dense matrices with one row per unknown and about ten
+columns per diagonal block. As the number of blocks grows with the model size \f$ N \f$, their memory, and the cost of
+the dense products in each iteration, grow as \f$ N^2 / \f$ `target_size`: about 0.1 GB for 22,000 unknowns at the
+default `target_size`, but about 9 GB for 200,000 unknowns. The memory needed is printed when the coarse space is
+built, with a warning if it exceeds that of the HODLR \f$ \textrm{L} \f$ matrix. For large models, increase
+`target_size` (fewer, larger blocks) or leave `pre_coarse` off.
+
+With `pre_coarse=T`, setting `pre_neigs` to a positive value (`pre_neigs=N` in
+\ref OpenFUSIONToolkit.ThinCurr._core.ThinCurr.set_hodlr_options "set_hodlr_options") also adds the `pre_neigs`
+slowest \f$ \textrm{L}/\textrm{R} \f$ eigenmodes to the coarse space before smoothing. The eigenmodes are computed with
+ARPACK on the first run and reused by later runs on the same model while the resistivity is unchanged. These physical
+decay modes are usually not the modes that limit convergence, so they rarely reduce the iteration count further.

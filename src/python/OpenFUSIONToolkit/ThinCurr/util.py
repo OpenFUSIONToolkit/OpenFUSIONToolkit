@@ -1,3 +1,8 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
 '''! Python interface for ThinCurr thin-wall eddy current functionality
 
 @authors Thomas Wang
@@ -63,9 +68,8 @@ class torus_fourier_sensor():
             @result `normals` The outward unit normal vectors on the surface [ntheta,2]
             '''
 
-            n = len(R)
-            dR = R[(np.arange(n)+1)%n]-R
-            dZ = Z[(np.arange(n)+1)%n]-Z
+            dR = np.roll(R,-1)-np.roll(R,1)
+            dZ = np.roll(Z,-1)-np.roll(Z,1)
             T = np.stack([dR,dZ],axis=1)
 
             T_magn = np.linalg.norm(T,axis=1,keepdims=True)
