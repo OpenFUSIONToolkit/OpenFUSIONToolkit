@@ -79,9 +79,10 @@ def test_mugtok_ITER(case):
     # Nothing drives toroidal field changes, except the slow liquid flow (relative change of 1E-4)
     assert result[0]['F_err'] < (3.E-4 if case == 'liquid' else 2.E-5)
     assert result[0]['vel_max_outside'] == 0.0
-    # The Jacobian is only the preconditioner here, so errors in it show up as extra linear iterations. Counts depend on
-    # round-off (110 to 170 with MHD and 14 without for step 1, 5 to 12 for step 2), so bounds are about twice as large
-    assert result[0]['lin_its'][0] < (30 if case == 'none' else 350)
+    # The Jacobian is only the preconditioner here, so errors in it show up as extra linear iterations. Without MHD step 1
+    # takes 14, and step 2 takes 5 to 12 in all cases. With MHD the count for step 1 is very sensitive to round-off (80 to
+    # 550 for changes of 1E-12 in the coil current or between platforms), so that bound only catches a stalled solver
+    assert result[0]['lin_its'][0] < (30 if case == 'none' else 1500)
     assert result[0]['lin_its'][1] < 25
     if case == 'none':
         assert result[0]['vel_max'] == 0.0
