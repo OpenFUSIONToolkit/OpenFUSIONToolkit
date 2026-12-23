@@ -281,8 +281,48 @@ def test_ITER_anderson_R0(order):
     assert res['coil_err_aa'] < 1.E-5
 
 
-def run_ITER_anderson_eddy(fe_order,mp_q):
-    # Time-dependent shape fit with wall eddy currents: the eddy flux enters the next fit and is accelerated
+def run_ITER_anderson_mode0(fe_order,mp_q):
+    # F' profile (mode 0) at low toroidal field: the F*F' source is quadratic in the F' scale factor, which is carried
+    # from the previous iteration and accelerated with the flux
+    try:
+        create_ITER_mesh()
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    mygs = setup_ITER_gs(OFT_env(nthreads=-1),fe_order,F0=8.0)
+    set_ITER_constraints(mygs)
+    mygs.settings.mode = 0
+    def solve_fun():
+        _, nl_its = solve_ITER_eq(mygs)
+        return nl_its
+    try:
+        results = ITER_anderson_compare(mygs,solve_fun)
+    except ValueError:
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,))
+def test_ITER_anderson_mode0(order):
+    '''Anderson acceleration with an F' profile (`mode = 0`) at low toroidal field (F0 = 8 T m), where the quadratic
+    F*F' term is large: converges in fewer iterations than Picard iteration (without the F' scale factor in the
+    iterate it needed about three times as many), and the flux and coil currents match the tightly converged Picard
+    solution at least as closely as Picard iteration at the same tolerance'''
+    results = mp_run(run_ITER_anderson_mode0,(order,),timeout=240)
+    assert results is not None
+    res = results[0]
+    assert 0 < res['nl_its_aa'] < res['nl_its_picard']
+    assert res['psi_err_aa'] < max(res['psi_err_picard'], 1.E-6)
+    assert res['coil_err_aa'] < max(res['coil_err_picard'], 2.E-6)
+
+
+def run_ITER_anderson_eddy(fe_order,hard_R0,mp_q):
+    # Time-dependent shape fit with wall eddy currents: the eddy flux enters the next fit and is accelerated (with
+    # `hard_R0`, also the vacuum flux of a hard O-point radius target)
     mygs = setup_ITER_case(1.0,fe_order)
     if mygs is None:
         mp_q.put(None)
@@ -297,7 +337,10 @@ def run_ITER_anderson_eddy(fe_order,mp_q):
     psi0 = mygs.get_psi(False)
     coil_currents0, _ = mygs.get_coil_currents()
     # Step of 0.1 s with a reduced current and pressure (driving eddy currents in the vacuum vessel)
-    mygs.set_targets(Ip=15.0E6, pax=6.0E5)
+    if hard_R0:
+        mygs.set_targets(Ip=15.0E6, R0=6.3) # The O-point radius replaces the pressure target
+    else:
+        mygs.set_targets(Ip=15.0E6, pax=6.0E5)
     def solve_fun():
         mygs.set_coil_currents(coil_currents0)
         mygs.set_psi(psi0)
@@ -306,6 +349,7 @@ def run_ITER_anderson_eddy(fe_order,mp_q):
         return nl_its
     try:
         results = ITER_anderson_compare(mygs,solve_fun)
+        results['R0'] = mygs.o_point[0]
     except ValueError:
         mp_q.put(None)
         return
@@ -314,14 +358,17 @@ def run_ITER_anderson_eddy(fe_order,mp_q):
 
 
 @pytest.mark.coverage
-@pytest.mark.parametrize("order", (2,3))
-def test_ITER_anderson_eddy(order):
-    '''Anderson acceleration of a time-dependent solve with shape targets and wall eddy currents: converges in fewer
+@pytest.mark.parametrize("order,hard_R0", ((2, False), (3, False), (2, True)))
+def test_ITER_anderson_eddy(order,hard_R0):
+    '''Anderson acceleration of a time-dependent solve with shape targets and wall eddy currents (and a hard O-point
+    radius target, so that the flux, eddy flux and vacuum flux are accelerated together): converges in fewer
     iterations, and the flux and coil currents match the tightly converged Picard solution at least as closely as
     Picard iteration at the same tolerance'''
-    results = mp_run(run_ITER_anderson_eddy,(order,),timeout=240)
+    results = mp_run(run_ITER_anderson_eddy,(order,hard_R0),timeout=240)
     assert results is not None
     res = results[0]
+    if hard_R0:
+        assert abs(res['R0']-6.3) < 1.E-6
     assert 0 < res['nl_its_aa'] < res['nl_its_picard']
     assert res['psi_err_aa'] < max(res['psi_err_picard'], 1.E-6)
     assert res['coil_err_aa'] < max(res['coil_err_picard'], 2.E-6)

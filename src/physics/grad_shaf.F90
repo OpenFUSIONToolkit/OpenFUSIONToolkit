@@ -34,6 +34,7 @@ USE oft_solver_utils, ONLY: create_diag_pre, create_cg_solver
 USE oft_native_solvers, ONLY: oft_native_cg_eigsolver
 USE oft_lu, ONLY: oft_lusolver, lapack_matinv
 USE oft_anderson_mod, ONLY: oft_anderson
+USE oft_native_la, ONLY: native_vector_create_local
 !
 USE fem_base, ONLY: oft_ml_fem_type, oft_afem_type
 USE fem_utils, ONLY: bfem_interp, bfem_map_flag
@@ -2396,10 +2397,10 @@ INTEGER(i4) :: tmap_fails
 INTEGER(i4), PARAMETER :: tmap_fail_max = 3 !< Consecutive toroidal flux map failures before the solve fails
 LOGICAL :: aa_on,aa_hold,aa_hold_prev
 TYPE(oft_anderson) :: aa
-TYPE(oft_vector_ptr) :: aa_x(3),aa_g(3),aa_lagged(3)
+TYPE(oft_vector_ptr) :: aa_x(4),aa_g(4),aa_lagged(3)
 CLASS(oft_vector), POINTER :: eddy_fit,vac_fit
-INTEGER(i4) :: aa_nvec,aa_mdepth,ia
-REAL(r8) :: aa_beta(3)
+INTEGER(i4) :: aa_nvec,aa_mdepth,ia,aa_iscale
+REAL(r8) :: aa_beta(4),aa_wscale,ffp_scale_x
 integer(4), save :: eq_count = 0
 CHARACTER(LEN=80) :: err_reason
 logical :: pm_save,fail_test,plot_out,dflux_limited
@@ -2584,6 +2585,8 @@ END IF
 eddy_fit=>psi_eddy
 vac_fit=>psi_vac
 aa_nvec=0
+aa_iscale=0
+aa_wscale=1.d0
 aa_mdepth=MIN(self%aa_depth,gs_aa_max_depth)
 !---Not used for fixed-boundary solves without an F offset: these are eigenvalue (power) iterations, where the flux
 !---is normalized every iteration and the eigenvalue is carried by the F*F' scale (not part of the iterate), nor for
@@ -2612,9 +2615,17 @@ IF(aa_on)THEN
     IF(ASSOCIATED(aa_lagged(ia)%f,psi_eddy))eddy_fit=>aa_x(ia)%f
     IF(ASSOCIATED(aa_lagged(ia)%f,psi_vac))vac_fit=>aa_x(ia)%f
   END DO
+  !---With F' profiles (mode 0) the F*F' source is quadratic in the F' scale factor, which is then also carried from
+  !---the previous iteration and is part of the iterate (a single weighted value, see below)
+  IF(equil%mode==0)THEN
+    aa_iscale=aa_nvec+1
+    CALL native_vector_create_local(aa_x(aa_iscale)%f,1)
+    CALL native_vector_create_local(aa_g(aa_iscale)%f,1)
+  END IF
   !---Only the flux is under-relaxed (as in the Picard update)
   aa_beta=1.d0
   aa_beta(1)=1.d0-self%urf
+  IF(aa_iscale>0)aa_nvec=aa_iscale
   CALL aa%setup(aa_g(1:aa_nvec),aa_mdepth,aa_beta(1:aa_nvec),gs_aa_rcond)
 END IF
 aa_hold_prev=.FALSE.
@@ -2635,7 +2646,9 @@ DO i=1,nits
   IF((i>self%nR0_ramp).OR.lin_step)Z0_tmp=equil%Z0_target
   !---
   CALL psip%add(0.d0,1.d0,equil%psi)
+  ffp_scale_x=equil%ffp_scale
   DO ia=2,aa_nvec
+    IF(ia==aa_iscale)CYCLE
     CALL aa_x(ia)%f%add(0.d0,1.d0,aa_g(ia)%f)
   END DO
 
@@ -3027,11 +3040,25 @@ DO i=1,nits
     IF((i<gs_aa_start).OR.aa_hold.OR.aa_hold_prev)CALL aa%reset
     aa_hold_prev=aa_hold
     DO ia=2,aa_nvec
+      IF(ia==aa_iscale)CYCLE
       CALL aa_g(ia)%f%add(0.d0,1.d0,aa_lagged(ia)%f)
     END DO
+    !---F' scale factor (mode 0): weighted to the size of the flux, with the weight fixed while history is kept
+    IF(aa_iscale>0)THEN
+      IF(.NOT.aa%have_prev)THEN
+        aa_wscale=psip%norm(2)
+        IF(ABS(ffp_scale_x)>1.d-8)aa_wscale=aa_wscale/ABS(ffp_scale_x)
+      END IF
+      CALL aa_x(aa_iscale)%f%set(aa_wscale*ffp_scale_x)
+      CALL aa_g(aa_iscale)%f%set(aa_wscale*equil%ffp_scale)
+    END IF
     !---Falls back to the relaxed update if the accelerated one is not finite (non-finite inputs are caught
     !---before the update, or in the next iteration for the lagged fields)
     CALL aa%mix(aa_x(1:aa_nvec),aa_g(1:aa_nvec))
+    IF(aa_iscale>0)THEN
+      CALL aa_g(aa_iscale)%f%get_local(vals_tmp)
+      equil%ffp_scale=vals_tmp(1)/aa_wscale
+    END IF
   ELSE IF(.NOT.lin_step)THEN
     CALL equil%psi%add(1.d0-self%urf,self%urf,psip)
   END IF

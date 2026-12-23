@@ -145,8 +145,8 @@ targets and constraints) and under-relaxes the result, \f$ x_{k+1} = x_k + \beta
 acceleration (Anderson 1965; type-II, Fang and Saad 2009, Walker and Ni 2011), which combines the last `aa_depth`
 iterations:
 \f[
-x_{k+1} = x_k + \beta f_k - \sum_{i=1}^{m} \gamma_i \left( \Delta x_i + \beta \Delta f_i \right),
-\qquad \gamma = \arg\min_\gamma \left\| f_k - \sum_{i=1}^{m} \gamma_i \Delta f_i \right\|_2 ,
+x_{k+1} = x_k + \beta f_k - \sum_{i=1}^{m} \alpha_i \left( \Delta x_i + \beta \Delta f_i \right),
+\qquad \alpha = \arg\min_\alpha \left\| f_k - \sum_{i=1}^{m} \alpha_i \Delta f_i \right\|_2 ,
 \f]
 where \f$ \Delta x_i \f$ and \f$ \Delta f_i \f$ are the differences between successive iterates and residuals and
 \f$ m \le \f$ `aa_depth`. The coefficients minimize the residual of the combination of earlier iterates, linearized
@@ -174,8 +174,10 @@ taking effect after a call to \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.u
    with time dependence, and the vacuum flux when hard O-point targets are used) are accelerated together with the
    flux. The accelerated values are used only in the fit of the next iteration: the convergence check and the outputs
    use the fields of the current coil and eddy currents, so the returned flux is consistent with the returned
-   currents. Scalars carried over from the previous iteration are not accelerated: the \f$ FF' \f$ scale with a
-   diamagnetic flux target or with `mode = 0`, and the toroidal flux of profiles given on toroidal flux.
+   currents. With `mode = 0` (\f$ F' \f$ profiles) the \f$ FF' \f$ source is quadratic in the \f$ F' \f$ scale, which
+   is then also accelerated. Other scalars carried over from the previous iteration are not accelerated: the
+   \f$ FF' \f$ scale with a diamagnetic flux target and `mode = 1`, and the toroidal flux of profiles given on
+   toroidal flux.
  - Plain Picard steps are taken, and the history is discarded, while O-point targets are ramped (the first 6
    iterations), while the step toward a diamagnetic flux target is limited, while the toroidal flux map is stale and
    while a profile is iterated from its own state of the previous iteration (eg. the sawtooth reset of the bootstrap
@@ -198,9 +200,10 @@ stability coil) can therefore fail, drift or lose the plasma with the plain iter
 exists and a solver using a different method (eg. Newton's method) finds it. Shape or position targets usually avoid
 this, as the coil currents are refit in every iteration and act as vertical control.
 
-Where the plain iteration converges, the accelerated iteration finds the same equilibrium. It can also converge where
-the plain iteration does not, including to equilibria that are vertically unstable with fixed coils. These are valid
-solutions of the Grad-Shafranov equation, but a converged solve is therefore not evidence of vertical stability; use
+Where the plain iteration converges, the accelerated iteration generally finds the same equilibrium. It can also
+converge where the plain iteration does not, including to equilibria that are vertically unstable with fixed coils.
+These are valid solutions of the Grad-Shafranov equation, but a converged solve is therefore not evidence of
+vertical stability; use
 \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.compute_linear_stability "compute_linear_stability()" to assess it.
 
 The same applies to time-dependent solves (\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_psi_dt "set_psi_dt()"),
@@ -219,7 +222,7 @@ iteration (and of earlier versions); the difference is noticeable only when `nl_
 scale of the problem. Tightening `nl_tol` reduces it, at a much smaller cost than with the plain iteration.
 
 Over the TokaMaker examples (free- and fixed-boundary, time-dependent, reconstruction, pulse-design and bootstrap
-workflows), acceleration typically about halves the number of nonlinear iterations, and gains most for slowly
+workflows), acceleration reduces the total number of nonlinear iterations by about 40%, and gains most for slowly
 converging solves and tight tolerances. No solve that converged with the plain iteration failed with acceleration.
 Each iteration adds a few vector operations per stored iteration, a few percent of the cost of an iteration.
 
