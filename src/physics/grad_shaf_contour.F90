@@ -1103,10 +1103,11 @@ CONTAINS
 !> q, `ravgs`, `fsa_avgs`, `shape_geo` and the LCFS outputs (`dl`, `rbounds`, `zbounds` of surface 1) of
 !! @ref gs_get_qprof from one contour quadrature pass
 !!
-!! Surface 1 is sampled at `nlcfs` uniform polar angles. If the plasma is diverted and `psi_q(1)`
-!! is near the LCFS, the points are projected onto the LCFS along rays from the O-point (as the
-!! tracer path does), and the bounds are the extreme projected points. Otherwise the bounds are the
-!! exact extrema of the FE surface. `dl` is the length of the closed polygon through the points.
+!! Surface 1 is sampled at `nlcfs` uniform polar angles. If @ref gs_lcfs_proj (surface 1 inside but near
+!! the LCFS of a diverted or standard fixed-boundary plasma), the points are projected onto the LCFS along
+!! rays from the O-point (as the tracer path does), and the bounds are the extreme projected points.
+!! Otherwise the bounds are the exact extrema of the FE surface. `dl` is the length of the closed polygon
+!! through the points.
 !------------------------------------------------------------------------------
 MODULE PROCEDURE gs_qprof_contour
 INTEGER(i4), PARAMETER :: nlcfs=1000
@@ -1119,7 +1120,7 @@ DO j=1,nr
   psi_surf=psi_q(j)*(gseq%plasma_bounds(2)-gseq%plasma_bounds(1))+gseq%plasma_bounds(1)
   fpol(j)=gs_fpol(gseq,psi_surf)
 END DO
-proj=gseq%diverted.AND.(psi_q(1)<0.05d0)
+proj=gs_lcfs_proj(gseq,psi_q(1))
 !---Unallocated outputs are passed as absent (F2008); extrema only where they are used
 IF(PRESENT(fsa_avgs))ALLOCATE(fsa(nr,4))
 IF(PRESENT(shape_geo))ALLOCATE(xa(2,4,nr))

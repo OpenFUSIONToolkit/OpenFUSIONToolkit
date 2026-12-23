@@ -203,7 +203,7 @@ TokaMaker includes built-in meshing functionality through the \ref OpenFUSIONToo
 which leverages the [triangle](https://pypi.org/project/triangle/) python package to generated unstructured triangular grids.
 The process of geometry definition is broken into two stages:
 
-First, logical information about the geometry is defined using \ref OpenFUSIONToolkit.TokaMaker.gs_Domain.define_region "define_region()".
+First, logical information about the geometry is defined using \ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain.define_region "define_region()".
 This method's functionality varies based on the type of region being defined, which must be one of the following:
  * `plasma`: The region where the plasma can exist and the classic Grad-Shafranov equation with \f$ F*F' \f$ and \f$ P' \f$ are allowed. **There can only be one region of this type**
  * `vacuum`: A region where no current can flow and \f$ \nabla^* \psi = 0 \f$ is solved

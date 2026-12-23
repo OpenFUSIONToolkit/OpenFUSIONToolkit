@@ -695,6 +695,7 @@ class TokaMaker():
         lim_pts = numpy.ctypeslib.as_array(r_loc,shape=(npts.value, 2))
         self.lim_contours = []
         for i in range(nloops.value):
+            # `vstack` copies, as the next call frees the Fortran array
             lim_contour = numpy.vstack((lim_pts[loop_ptr[i]-1:loop_ptr[i+1]-1,:],lim_pts[loop_ptr[i]-1,:]))
             self.lim_contours.append(lim_contour)
         self.lim_contour = numpy.zeros((0,2))
@@ -1173,6 +1174,28 @@ class TokaMaker():
         else:
             return self.copy_eq()
 
+    def lin_solve(self):
+        r'''! Take one frozen-source step of the nonlinear G-S solve from the current equilibrium
+
+        The plasma source (\f$ F F' \f$ and \f$ P' \f$ terms) is evaluated once from the current \f$ \psi \f$,
+        profiles, scale factors and coil currents. The step then applies every target and constraint as one
+        iteration of @ref solve does, but without under-relaxation or the \f$ R_0 \f$/\f$ Z_0 \f$ target
+        ramp, and updates the plasma bounds and flux functions from the new \f$ \psi \f$.
+
+        Starting from a converged equilibrium with unchanged inputs the step returns the same equilibrium (to
+        the nonlinear tolerance). Its change when profiles, scale factors, targets or coil currents are
+        perturbed is the frozen-source linearization of the solve, which is cheaper than a full solve for
+        derivatives such as reconstruction Jacobians. It is not the exact derivative of the converged
+        equilibrium, as the plasma source is held fixed.
+
+        @result Equilibrium object
+        '''
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_lin_solve(self._tMaker_ptr,error_string)
+        if error_string.value != b'':
+            raise ValueError("Error in lin_solve: {0}".format(error_string.value.decode()))
+        return self.copy_eq()
+
     def vac_solve(self,psi=None,rhs_source=None):
         '''! Solve for vacuum solution (no plasma), with present coil currents
         and optional other currents
@@ -1498,6 +1521,23 @@ class TokaMaker():
         if error_string.value != b'':
             raise Exception(error_string.value)
 
+    def _sync_targets(self):
+        r'''! Update the cached global targets from the Fortran object
+
+        The reconstruction fit changes targets on the Fortran side (fitted values, and targets disabled when
+        they conflict with fitted quantities), so the cache is refreshed afterwards to keep `get_targets`,
+        `set_targets(...,retain_previous=True)` and equilibrium copies consistent with the solver.
+        '''
+        targets = numpy.zeros((7,), dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_get_targets(self._tMaker_ptr,targets,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        values = [None if val < -1.E98 else float(val) for val in targets]
+        (self._tMaker_equil._Ip_target, self._tMaker_equil._Ip_ratio_target, self._tMaker_equil._pax_target,
+         self._tMaker_equil._estored_target, self._tMaker_equil._dflux_target, self._tMaker_equil._R0_target,
+         self._tMaker_equil._Z0_target) = values
+
     def get_targets(self):
         r'''! Get global target values
 
@@ -1668,6 +1708,9 @@ class TokaMaker():
 
     def set_psi_dt(self,psi0,dt,coil_currents=None,coil_voltages=None):
         '''! Set reference poloidal flux and time step for eddy currents in .solve()
+
+        @note A positive `dt` requires a free-boundary model (`settings.free_boundary=True`), otherwise an
+        exception is raised
 
         @param psi0 Reference poloidal flux at t-dt (unnormalized)
         @param dt Time since reference poloidal flux
@@ -2574,6 +2617,8 @@ class TokaMaker():
 
         @deprecated Use `compute_wall_modes` method instead.
 
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
+
         @param neigs Number of eigenvalues to compute
         @param pm Print solver statistics and raw eigenvalues?
         @result eigenvalues[neigs,2], eigenvectors[neigs,self.np]
@@ -2594,6 +2639,8 @@ class TokaMaker():
     def compute_wall_modes(self,nmodes=4,pm=False):
         r'''! Compute wall current modes for conducting structures
 
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
+
         @param nmodes Number of modes to compute
         @param pm Print solver statistics and raw eigenvalues?
         @result L/R time constants \f$ \tau_{L/R} \f$ [nmodes] (1E-99 for modes that did not converge),
@@ -2612,6 +2659,8 @@ class TokaMaker():
         '''! Compute eigenvalues for the linearized time-dependent system
 
         @deprecated Use `compute_linear_stability` method instead.
+
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
 
         @param omega Growth rate localization point (eigenvalues closest to this value will be found)
         @param neigs Number of eigenvalues to compute
@@ -2647,6 +2696,8 @@ class TokaMaker():
         See `TokaMaker_equilibrium.compute_linear_stability` for the plasma inertia model enabled by `mass_density` and the
         flux constraint.
 
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
+
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
         @param include_bounds Include bounding flux terms for constant normalized profiles?
@@ -2669,7 +2720,8 @@ class TokaMaker():
     def setup_td(self,dt,lin_tol,nl_tol,pre_plasma=False):
         '''! Setup the time-dependent G-S solver
 
-        @note Requires at least one conducting region (finite `eta`) or Vcoil (see @ref set_vcoils), otherwise an exception is raised
+        @note Requires a free-boundary model (`settings.free_boundary=True`) with at least one conducting region
+        (finite `eta`) or Vcoil (see @ref set_vcoils), otherwise an exception is raised
 
         @param dt Starting time step
         @param lin_tol Tolerance for linear solver
@@ -3192,12 +3244,12 @@ class TokaMaker_equilibrium():
     @property
     def R0_target(self):
         r'''! Magnetic axis radial position target'''
-        return self._R0_target.value if self._R0_target is not None else None
+        return self._R0_target
 
     @property
     def Z0_target(self):
         r'''! Magnetic axis vertical position target'''
-        return self._Z0_target.value if self._Z0_target is not None else None
+        return self._Z0_target
 
     @property
     def Isoflux_constraints(self):
@@ -4278,8 +4330,9 @@ class TokaMaker_equilibrium():
         tokamaker_get_vfixed(self._equil_ptr,ctypes.byref(npts),ctypes.byref(pts_loc),ctypes.byref(flux_loc),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        return numpy.ctypeslib.as_array(pts_loc,shape=(npts.value, 2)), \
-            numpy.ctypeslib.as_array(flux_loc,shape=(npts.value,))
+        # Copy, as the next call frees the Fortran arrays
+        return numpy.ctypeslib.as_array(pts_loc,shape=(npts.value, 2)).copy(), \
+            numpy.ctypeslib.as_array(flux_loc,shape=(npts.value,)).copy()
 
     def calc_inductance(self):
         r'''! Get mutual inductance matrix between coils
@@ -4375,6 +4428,8 @@ class TokaMaker_equilibrium():
         Searching near the conductor time scales can also find a mode that has moved to the Alfvenic branch, but
         the modes returned are those closest to `omega` in the complex plane: without conductor modes nearby,
         request enough modes (`nmodes`) to reach past the stable oscillations.
+
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute

@@ -80,7 +80,7 @@ These files support workflows for:
 ## Getting Started
 1. Ensure you have:
    - **Python 3.9+**;
-   - OFT newer than the v26.9 release (for `TokaMaker.setup_model()`), with `OFT_ROOTPATH` set;
+   - OFT v26.12 or newer (for `TokaMaker.setup_model()`), with `OFT_ROOTPATH` set;
    - common scientific packages (`numpy`, `scipy`, `matplotlib`, `h5py`, etc.).
 2. For the optimization notebook, install the conic solver Clarabel: `pip install clarabel` (or `pip install -r requirements_Breakdown_Startup.txt`).
 3. Open a notebook in **JupyterLab** or **VS Code** and run it from its own folder, so that it can import the shared modules from `..`.
