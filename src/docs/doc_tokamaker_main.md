@@ -142,6 +142,62 @@ mygs.settings.lcfs_rule = 0
 mygs.update_settings()
 ```
 
+\section doc_gs_main_stab Linear stability
+\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker_equilibrium.compute_linear_stability "compute_linear_stability()"
+computes growth rates \f$ \gamma \f$ and flux eigenvectors \f$ x = \delta\psi \f$ of the axisymmetric system linearized
+about an equilibrium:
+\f[
+\left( K + \gamma M_{\sigma} + \gamma^2 M_{\rho} \right) x = 0
+\f]
+ - \f$ K \f$ is the linearized Grad-Shafranov operator (magnetic energy and the response of the plasma current).
+ - \f$ M_{\sigma} \f$ holds the conductivity of the passive structures.
+ - \f$ M_{\rho} = \mu_0 \int_{\mathcal{P}} \rho R \, \phi_i \phi_j / |\nabla \psi_0|^2 \, dA \f$ is the plasma inertia, present
+   only if `mass_density` is set.
+
+### Massless plasma (default)
+Without `mass_density` the conductors alone set all time scales. The growth rate of a mode rises without bound as it nears
+the ideal-wall limit. Past that limit it returns with the opposite sign, as a strongly damped mode, so an ideally unstable
+plasma can look stable.
+
+### Plasma inertia
+With `mass_density` such a mode stays in the spectrum, with a finite growth rate on Alfvenic time scales. The inertia is that
+of the motion normal to the flux surfaces, \f$ \xi_n = -\delta\psi/|\nabla\psi_0| \f$, inside the LCFS.
+\f$ |\nabla\psi_0| \f$ vanishes at the magnetic axis and at X-points, so it is limited below by `grad_floor` times its maximum
+in the plasma.
+
+This model is meant to show that a mode has passed the ideal-wall limit, not to predict its growth rate there:
+ - Growth rates on conductor time scales do not depend on a realistic density or on `grad_floor`. The growth rate in the ideal
+   limit does: on the ITER test case without a wall it changes by 5% for `grad_floor` between 1E-1 and 1E-3.
+ - Motion along the flux surfaces, including parallel flow, carries no mass. For a rigid vertical shift of a uniform ellipse
+   only \f$ 1/(1+\kappa) \f$ of the mass is included, which makes the ideal growth rate \f$ \sqrt{1+\kappa} \f$ too large.
+   Compressional energy, which is stabilizing, is also left out. Both overestimate the growth rate for a given \f$ K \f$.
+ - The growth rate is not an upper bound where \f$ K \f$ itself is not the ideal-MHD energy. With `include_bounds=True` (the
+   default) the profiles follow the moving axis and LCFS instead of the fluid. With `include_bounds=False` the motion of the
+   LCFS is left out, which is destabilizing if the current density or pressure gradient is finite there (see
+   \ref doc_gs_main_lcfs).
+ - The region outside the LCFS is a vacuum, without the response of any plasma on open field lines.
+ - The inertia can also matter below the ideal-wall limit once a feedback system is added, which this analysis does not
+   include.
+
+### Flux constraint
+The fixed flux-function profiles do not hold flux conservation inside the plasma. \f$ K \f$ can then have an unstable
+direction that raises \f$ \psi \f$ throughout the plasma, which ideal MHD forbids: if the toroidal field function moves with
+the flux surfaces, conservation of toroidal flux requires the average of \f$ \delta\psi \f$ with area weight \f$ 1/R \f$ to
+vanish on every flux surface. `flux_constraint` (on by default with `mass_density`) imposes only the average of this condition
+over the whole plasma, \f$ \int_{\mathcal{P}} \delta\psi / R \, dA = 0 \f$. It removes at most one unstable direction, so other
+equilibria may keep some. On the ITER test case it removes the only one and changes the wall-limited vertical growth rate by
+0.2% with `include_bounds=False`. The assumption is weakest where the toroidal field is weak (eg. FRCs and spheromaks).
+
+### Choosing options
+ - Use `mass_density` to keep modes past the ideal-wall limit in the spectrum. `damping_scale` serves the same purpose through
+   a plasma resistivity, but its result depends on the value chosen and on `omega`.
+ - Set `flux_constraint` to the same value in runs with and without `mass_density` that are compared, since it also changes the
+   stable modes.
+ - Search with `omega` near the conductor time scales. The many stable oscillations near Alfvenic rates can keep a search there
+   from converging. Modes that do not converge are returned last, with a growth rate of -1E99, and a warning is issued.
+ - Without conductor modes near `omega`, request more modes to reach past the stable oscillations. On the ITER test case without
+   a wall, the vertical mode is found from `omega=1.E2` with 8 modes but not with 4.
+
 \section doc_gs_main_mesh Building meshes using gs_Domain
 TokaMaker includes built-in meshing functionality through the \ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain "gs_Domain" class,
 which leverages the [triangle](https://pypi.org/project/triangle/) python package to generated unstructured triangular grids.

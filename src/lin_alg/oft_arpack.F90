@@ -30,7 +30,6 @@ TYPE, PUBLIC, EXTENDS(oft_eigsolver) :: oft_iram_eigsolver
   INTEGER(i4) :: nev = 1 !< Number of eigenvalues to compute
   INTEGER(i4) :: ncv = 0 !< Size of Ritz space (determined in call to `apply`)
   INTEGER(i4) :: info = 0 !< Solver status (negative: error, 0: converged, positive: stopped early, see `nconv`)
-  INTEGER(i4) :: extract_info = 0 !< Status from ARPACK eigenpair extraction (any nonzero value is an error)
   INTEGER(i4) :: nconv = 0 !< Number of converged eigenpairs (at most `nev`)
   REAL(r8) :: tol = 1.E-10_r8 !< Solver tolerance
   REAL(r8), POINTER, DIMENSION(:,:) :: eig_val => NULL() !< Eigenvalues
@@ -55,7 +54,6 @@ TYPE, PUBLIC, EXTENDS(oft_eigsolver) :: oft_irlm_eigsolver
   INTEGER(i4) :: nev = 1 !< Number of eigenvalues to compute
   INTEGER(i4) :: ncv = 0 !< Size of Ritz space (determined in call to `apply`)
   INTEGER(i4) :: info = 0 !< Solver status (negative: error, 0: converged, positive: stopped early, see `nconv`)
-  INTEGER(i4) :: extract_info = 0 !< Status from ARPACK eigenpair extraction (any nonzero value is an error)
   INTEGER(i4) :: nconv = 0 !< Number of converged eigenpairs (at most `nev`)
   REAL(r8) :: tol = 1.E-10_r8 !< Solver tolerance
   REAL(r8), POINTER, DIMENSION(:,:) :: eig_val => NULL() !< Eigenvalues
@@ -321,6 +319,22 @@ ELSE
 END IF
 END SUBROUTINE arpack_solve_status
 !------------------------------------------------------------------------------
+!> Print a message if the extraction failed or not all requested eigenpairs converged
+!------------------------------------------------------------------------------
+SUBROUTINE arpack_report(solver,info,extract_info,nconv,nev)
+CHARACTER(LEN=*), INTENT(in) :: solver !< Solver name
+INTEGER(i4), INTENT(in) :: info !< Solver status (from `arpack_solve_status`)
+INTEGER(i4), INTENT(in) :: extract_info !< Return code from the extraction (`d[n,s]eupd`)
+INTEGER(i4), INTENT(in) :: nconv !< Number of converged eigenpairs
+INTEGER(i4), INTENT(in) :: nev !< Number of eigenpairs requested
+IF(.NOT.oft_env%head_proc)RETURN
+IF(info<0)THEN
+  WRITE(*,*)'Error in EV extraction ',extract_info
+ELSE IF(nconv<nev)THEN
+  WRITE(*,*)'Only ',nconv,' of ',nev,' eigenvalues converged in ',solver,' solve'
+END IF
+END SUBROUTINE arpack_report
+!------------------------------------------------------------------------------
 !> Compute the eigenvalue and eigenvector of a matrix system (A*x = Lam*M*x) using
 !! an Implicitly Restarted Arnoldi Iteration.
 !!
@@ -417,7 +431,6 @@ comm = oft_env%comm
 #endif
 i=0
 self%info=0
-self%extract_info=0
 self%nconv=0
 DO
   !---Call APRACK driver
@@ -512,14 +525,9 @@ DO
       END IF
     END IF
     self%nev=neigs
-    self%extract_info=info
     CALL arpack_solve_status(iter_info,info,nfound,neigs,self%info,self%nconv)
     !---Zero non-converged eigenvalues and eigenvectors
-    IF(self%info<0)THEN
-      IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
-    ELSE IF(self%nconv<self%nev)THEN
-      IF(oft_env%head_proc)WRITE(*,*)'Only ',self%nconv,' of ',self%nev,' eigenvalues converged in IRAM solve'
-    END IF
+    CALL arpack_report('IRAM',self%info,info,self%nconv,self%nev)
     DO i=self%nconv+1,self%nev
       dr(i)=0.d0
       di(i)=0.d0
@@ -636,7 +644,6 @@ comm = oft_env%comm%MPI_VAL
 comm = oft_env%comm
 #endif
 self%info=0
-self%extract_info=0
 self%nconv=0
 DO i=1,4000
   !---Call APRACK driver
@@ -716,13 +723,8 @@ DO i=1,4000
 #endif
       END IF
     END IF
-    self%extract_info=info
     CALL arpack_solve_status(iter_info,info,nfound,1,self%info,self%nconv)
-    IF(self%info<0)THEN
-      IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
-    ELSE IF(self%nconv==0)THEN
-      IF(oft_env%head_proc)WRITE(*,*)'No eigenvalues converged in IRAM solve'
-    END IF
+    CALL arpack_report('IRAM',self%info,info,self%nconv,1)
     IF(self%nconv==0)dr=0.d0
     !---Ouput solution
     alam=dr(1)
@@ -843,7 +845,6 @@ comm = oft_env%comm
 #endif
 i=0
 self%info=0
-self%extract_info=0
 self%nconv=0
 DO
   !---Call APRACK driver
@@ -934,14 +935,9 @@ DO
 #endif
       END IF
     END IF
-    self%extract_info=info
     CALL arpack_solve_status(iter_info,info,nfound,self%nev,self%info,self%nconv)
     !---Zero non-converged eigenvalues and eigenvectors
-    IF(self%info<0)THEN
-      IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
-    ELSE IF(self%nconv<self%nev)THEN
-      IF(oft_env%head_proc)WRITE(*,*)'Only ',self%nconv,' of ',self%nev,' eigenvalues converged in IRLM solve'
-    END IF
+    CALL arpack_report('IRLM',self%info,info,self%nconv,self%nev)
     DO i=self%nconv+1,self%nev
       d(i)=0.d0
       v(:,i)=0.d0
@@ -1054,7 +1050,6 @@ comm = oft_env%comm%MPI_VAL
 comm = oft_env%comm
 #endif
 self%info=0
-self%extract_info=0
 self%nconv=0
 DO
   !---Call APRACK driver
@@ -1146,13 +1141,8 @@ DO
 #endif
       END IF
     END IF
-    self%extract_info=info
     CALL arpack_solve_status(iter_info,info,nfound,1,self%info,self%nconv)
-    IF(self%info<0)THEN
-      IF(oft_env%head_proc)WRITE(*,*)'Error in EV extraction ',info
-    ELSE IF(self%nconv==0)THEN
-      IF(oft_env%head_proc)WRITE(*,*)'No eigenvalues converged in IRLM solve'
-    END IF
+    CALL arpack_report('IRLM',self%info,info,self%nconv,1)
     IF(self%nconv==0)d=0.d0
     !---Ouput solution
     alam=d(1)

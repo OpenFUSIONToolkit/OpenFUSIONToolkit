@@ -112,41 +112,48 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                 gamma_ib, vec_ib = mygs.compute_linear_stability(1.E2,5,True,flux_constraint=True)
                 gamma_heavy, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=1.E2)
                 gamma_prof, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=np.array([[0.0,1.E2],[0.5,1.E2],[1.0,1.E2]]))
-                gamma_varprof, _ = mygs.compute_linear_stability(1.E2,3,False,mass_density=np.array([[0.0,2.E3],[0.5,1.E3],[1.0,1.E2]]))
+                rho_prof = np.array([[0.0,2.E3],[0.5,1.E3],[1.0,1.E2]])
+                gamma_varprof, _ = mygs.compute_linear_stability(1.E2,3,False,mass_density=rho_prof)
+                # Default bounding-flux terms with inertia
+                gamma_ib_rho, _ = mygs.compute_linear_stability(1.E2,5,True,mass_density=4.2E-7)
+                # The density peaked at the LCFS weights the cells at the X-point: with an indefinite inertia matrix
+                # (negative quadrature weights there) the leading mode is a spurious one at 69.5 /s for order 2
+                gamma_edgeprof, _ = mygs.compute_linear_stability(1.E2,3,False,
+                                                                  mass_density=np.column_stack((rho_prof[:,0],rho_prof[::-1,1])))
+                # The same physical profile in the other flux convention (0 at the LCFS, 1 on axis)
+                mygs._tMaker_equil.psi_convention = 1
+                gamma_conv, _ = mygs.compute_linear_stability(1.E2,3,False,
+                                                              mass_density=np.column_stack((1.0-rho_prof[::-1,0],rho_prof[::-1,1])))
+                mygs._tMaker_equil.psi_convention = 0
                 n_warn_vert = len(warn_list)
             # Net change in the plasma-averaged flux relative to its absolute value, for the constrained modes
             # of the inertia (eig_wrapper_inertia) and massless (eig_wrapper) paths
             flux_net = max(_flux_net_fraction(mygs,vecs).max() for vecs in (vec_real,vec_massless,vec_ib))
-            # X-point warning on synthetic modes: a bump at the lower X-point (unstable and stable) and the
-            # vertical mode
-            x_points, _ = mygs.get_xpoints()
-            rx = np.sqrt((mygs.r[:,0]-x_points[0,0])**2 + (mygs.r[:,1]-x_points[0,1])**2)
-            bump = np.exp(-(rx/0.2)**2)
-            test_vecs = np.vstack((bump,bump,vec_real[0,:]))
-            with warnings.catch_warnings(record=True) as warn_list:
-                warnings.simplefilter('always')
-                xpt_flagged = mygs._tMaker_equil._warn_xpoint_modes(np.array([1.E6,-1.E6,gamma_real[0].real]),test_vecs)
-                xpt_nwarn = len(warn_list)
-            # Non-finite inputs are rejected before the solve
+            # Non-finite inputs and profile locations outside [0,1] are rejected before the solve
             bad_inputs = 0
             for kwargs in ({'mass_density': np.nan}, {'mass_density': np.array([[0.0,1.0],[1.0,np.inf]])},
-                           {'mass_density': np.array([[0.0,1.0],[np.nan,1.0]])}, {'mass_density': 1.0, 'grad_floor': np.inf}):
+                           {'mass_density': np.array([[0.0,1.0],[np.nan,1.0]])},
+                           {'mass_density': np.array([[0.0,1.0],[1.2,1.0]])}, {'mass_density': 1.0, 'grad_floor': np.inf}):
                 try:
                     mygs.compute_linear_stability(1.E2,2,False,**kwargs)
                 except ValueError:
                     bad_inputs += 1
-            # A search near Alfvenic rates only resolves the few modes that are isolated from the dense stable
-            # spectrum: the missing ones must follow the converged ones, with the sentinel and a zero vector
+            # Searches near Alfvenic rates may not converge all modes, and which ones converge can vary: any missing
+            # ones must follow the converged ones, with the sentinel, a zero vector and a warning. None is unstable
+            # at 5E6 /s, where an indefinite inertia matrix gives a mode at 4.8E6 /s for order 2
             missing_ok = True
             if fe_orders[0] == 2:
-                with warnings.catch_warnings():
-                    warnings.simplefilter('ignore')
-                    gamma_alf, vec_alf = mygs.compute_linear_stability(1.E7,4,False,mass_density=4.2E-5)
-                missing = (gamma_alf.real < -1.E98)
-                n_found = np.count_nonzero(~missing)
-                missing_ok = (n_found < 4) and np.all(missing[n_found:]) and np.all(gamma_alf[n_found:] == -1.E99)
-                missing_ok = missing_ok and np.all(np.diff(gamma_alf.real[:n_found]) <= 0.0)
-                missing_ok = missing_ok and np.array_equal(np.any(vec_alf != 0.0,axis=1),~missing)
+                for omega, rho in ((1.E7,4.2E-5), (5.E6,4.2E-7)):
+                    with warnings.catch_warnings(record=True) as warn_list:
+                        warnings.simplefilter('always')
+                        gamma_alf, vec_alf = mygs.compute_linear_stability(omega,4,False,mass_density=rho)
+                    missing = (gamma_alf.real < -1.E98)
+                    n_found = np.count_nonzero(~missing)
+                    missing_ok = missing_ok and np.all(missing[n_found:]) and np.all(gamma_alf[n_found:] == -1.E99)
+                    missing_ok = missing_ok and np.all(np.diff(gamma_alf.real[:n_found]) <= 0.0)
+                    missing_ok = missing_ok and np.array_equal(np.any(vec_alf != 0.0,axis=1),~missing)
+                    missing_ok = missing_ok and (len(warn_list) == int(n_found < 4))
+                missing_ok = missing_ok and np.all(gamma_alf.real < 1.E6)
             # The constraint cannot be applied without a plasma
             vac_eq = mygs.vac_solve()
             vac_errors = 0
@@ -157,12 +164,14 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                     vac_errors += ('requires a plasma' in str(err))
             mp_q.put([{'gamma': gamma_real.real, 'gamma_unconstrained': gamma_uncon.real, 'gamma_ib': gamma_ib,
                        'gamma_heavy': gamma_heavy.real[:1], 'heavy_freq': abs(gamma_heavy.imag[1:3]),
-                       'gamma_varprof': gamma_varprof.real[:1],
+                       'gamma_varprof': gamma_varprof.real[:1], 'gamma_edgeprof': gamma_edgeprof.real[:1],
+                       'ib_diff': abs(gamma_ib_rho-gamma_ib).max()/abs(gamma_ib).max(),
+                       'conv_diff': abs(gamma_conv-gamma_varprof).max()/abs(gamma_varprof).max(),
                        'massless_diff': abs(gamma_massless-gamma_real.real).max()/abs(gamma_massless).max(),
                        'prof_diff': abs(gamma_prof-gamma_heavy).max()/abs(gamma_heavy).max(),
                        'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy),
-                       'n_warn_vert': n_warn_vert, 'flux_net': flux_net, 'xpt_flagged': xpt_flagged,
-                       'xpt_nwarn': xpt_nwarn, 'bad_inputs': bad_inputs, 'missing_ok': bool(missing_ok),
+                       'n_warn_vert': n_warn_vert, 'flux_net': flux_net, 'bad_inputs': bad_inputs,
+                       'missing_ok': bool(missing_ok),
                        'vac_errors': vac_errors}])
             oftpy_dump_cov()
             return
@@ -490,20 +499,22 @@ def test_ITER_stability_inertia(order):
     '''Linearized axisymmetric stability of the ITER equilibrium with plasma inertia from motion normal to the
     flux surfaces and the plasma-averaged flux constraint: a realistic density with and without the constraint,
     the massless system with the constraint (with and without the bounding-flux terms), a large uniform density
-    (with an oscillating pair), the same density given as a profile, and a nonuniform profile. Also checks the
-    flux constraint on the eigenvectors, the X-point warning on synthetic modes, how modes that do not converge
-    are returned, and that non-finite inputs and a constraint without a plasma are rejected'''
+    (with an oscillating pair), the same density given as a profile, and nonuniform profiles peaked on axis (in both
+    flux conventions) and at the LCFS. Also checks the flux constraint on the eigenvectors, how modes that do not
+    converge are returned, and that invalid inputs and a constraint without a plasma are rejected. The heavy cases
+    are regression values (the oscillation frequency differs by 2% between orders 2 and 3)'''
     exp_dict = {
         'gamma': [12.352, -1.3082, -3.2102, -5.1198, -5.6185],
         'gamma_unconstrained': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
         'gamma_ib': [11.815, -1.3330, -3.5173, -5.1190, -5.6323],
-        'gamma_heavy': [9.457],
-        'gamma_varprof': [6.337]
+        'gamma_heavy': [9.465],
+        'gamma_varprof': [6.339],
+        'gamma_edgeprof': [4.926]
     }
     if order == 2:
-        exp_dict['heavy_freq'] = [29.371, 29.371]
+        exp_dict['heavy_freq'] = [29.326, 29.326]
     else:
-        exp_dict['heavy_freq'] = [28.698, 28.698]
+        exp_dict['heavy_freq'] = [28.677, 28.677]
     results = mp_run(run_ITER_case,(1.0,(order,),'stab_inertia',1.0),timeout=240)
     assert validate_dict(results,exp_dict)
     assert results[0]['complex']
@@ -511,9 +522,9 @@ def test_ITER_stability_inertia(order):
     assert results[0]['n_warn_vert'] == 0
     assert results[0]['prof_diff'] < 1.E-6
     assert results[0]['flux_net'] < 1.E-2
-    assert results[0]['xpt_flagged'] == [0]
-    assert results[0]['xpt_nwarn'] == 1
-    assert results[0]['bad_inputs'] == 4
+    assert results[0]['ib_diff'] < 1.E-4
+    assert results[0]['conv_diff'] < 1.E-6
+    assert results[0]['bad_inputs'] == 5
     assert results[0]['missing_ok']
     assert results[0]['vac_errors'] == 2
 

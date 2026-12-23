@@ -1081,14 +1081,9 @@ END IF
 CALL c_f_pointer(eigs, eigs_tmp, [2,neigs])
 CALL c_f_pointer(eig_vecs, eig_vecs_tmp, [tMaker_equil_obj%psi%n,neigs])
 pm_save=oft_env%pm; oft_env%pm=pm
-IF(nrho>0)THEN
-  CALL c_f_pointer(rho_prof, rho_tmp, [2,nrho])
-  CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma, &
-    rho_prof=rho_tmp,grad_floor=grad_floor,flux_constraint=LOGICAL(flux_constraint),ierr=ierr)
-ELSE
-  CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma, &
-    flux_constraint=LOGICAL(flux_constraint),ierr=ierr)
-END IF
+CALL c_f_pointer(rho_prof, rho_tmp, [2,nrho]) ! Empty (no plasma inertia) if nrho=0
+CALL eig_gs_td(tMaker_equil_obj,neigs,eigs_tmp,eig_vecs_tmp,-omega,LOGICAL(include_bounds),eta_plasma, &
+  rho_prof=rho_tmp,grad_floor=grad_floor,flux_constraint=LOGICAL(flux_constraint),ierr=ierr)
 oft_env%pm=pm_save
 SELECT CASE(ierr)
   CASE(1)
