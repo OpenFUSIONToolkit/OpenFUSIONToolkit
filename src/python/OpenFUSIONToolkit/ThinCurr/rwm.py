@@ -1,6 +1,6 @@
 import numpy as np
-import scipy.linalg
-from scipy.linalg import inv
+import scipy.sparse
+import scipy.sparse.linalg
 from .sensor import save_sensors
 
 
@@ -147,8 +147,9 @@ class RWMmodel:
             @param eig_vecs eigenvectors of equation 9 system
         '''
         if wall_only:
-            fr_op = 1j*omega*self.Lw_ef + self.Rw
-            rhs = -1j*omega*self.Lwc_ef.dot(coil_vec)
+            # Vacuum response: coils and wall without the plasma, independent of s and a
+            fr_op = 1j*omega*self.Lw + self.Rw
+            rhs = -1j*omega*self.Mwc.dot(coil_vec)
             result = np.linalg.solve(fr_op, rhs)
             return np.r_[result, 0.0, 0.0]
         else:

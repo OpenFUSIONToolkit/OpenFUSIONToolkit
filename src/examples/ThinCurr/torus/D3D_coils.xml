@@ -3,7 +3,7 @@
   <thincurr>
     <eta>1.320000E-05</eta>
     <vcoils>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="C_129" radius="0.005" res_per_len="1.7e-08">
         <coil npts="3923">
 -2.034384E+00, 2.454121E+00, 8.445500E-01
 -2.041180E+00, 2.446782E+00, 8.445500E-01
@@ -3930,7 +3930,7 @@
 -2.034823E+00, 2.454024E+00, 8.345579E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="C_-110" radius="0.005" res_per_len="1.7e-08">
         <coil npts="3839">
 -1.074670E+00, -2.994340E+00, 8.255000E-01
 -1.064864E+00, -2.996311E+00, 8.255000E-01
@@ -7773,7 +7773,7 @@
 -1.074559E+00, -2.994556E+00, 8.155005E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="C_190" radius="0.005" res_per_len="1.7e-08">
         <coil npts="4085">
 -3.141686E+00, -5.007940E-01, 8.159800E-01
 -3.138885E+00, -5.103941E-01, 8.158946E-01
@@ -11862,7 +11862,7 @@
 -3.142830E+00, -5.009640E-01, 8.060464E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="C_-50" radius="0.005" res_per_len="1.7e-08">
         <coil npts="3848">
 2.230358E+00, -2.214841E+00, 8.255000E-01
 2.223010E+00, -2.221628E+00, 8.255000E-01
@@ -15714,7 +15714,7 @@
 2.237808E+00, -2.210031E+00, 8.208740E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="C_67.5" radius="0.005" res_per_len="1.7e-08">
         <coil npts="3962">
 6.899450E-01, 3.112139E+00, 7.429500E-01
 6.995197E-01, 3.109283E+00, 7.425004E-01
@@ -19680,7 +19680,7 @@
 6.803949E-01, 3.109178E+00, 7.426988E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="C_8.5" radius="0.005" res_per_len="1.7e-08">
         <coil npts="3824">
 3.136131E+00, 9.707950E-01, 1.012820E+00
 3.138913E+00, 9.611897E-01, 1.012887E+00
@@ -23508,7 +23508,7 @@
 3.132853E+00, 9.801035E-01, 1.011204E+00
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IU_-59" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 1.238100E+00, -2.025150E+00, 5.033500E-01
 1.246220E+00, -2.019305E+00, 5.033500E-01
@@ -24031,7 +24031,7 @@
 1.236113E+00, -2.021899E+00, 5.126008E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IU_-113" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 -9.335500E-01, -2.182340E+00, 5.033500E-01
 -9.240819E-01, -2.185573E+00, 5.033500E-01
@@ -24554,7 +24554,7 @@
 -9.320515E-01, -2.178837E+00, 5.126008E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IU_-179" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 -2.372880E+00, -5.965000E-02, 5.033500E-01
 -2.371878E+00, -6.960439E-02, 5.033500E-01
@@ -25077,7 +25077,7 @@
 -2.369071E+00, -5.955433E-02, 5.126009E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IU_127" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 -1.297590E+00, 1.732010E+00, 1.011960E+00
 -1.299874E+00, 1.735059E+00, 1.002709E+00
@@ -25600,7 +25600,7 @@
 -1.305123E+00, 1.725427E+00, 1.011960E+00
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IU_61" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 1.134790E+00, 2.084800E+00, 5.033500E-01
 1.125668E+00, 2.088909E+00, 5.033500E-01
@@ -26123,7 +26123,7 @@
 1.132968E+00, 2.081454E+00, 5.126009E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IU_7" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 2.356740E+00, 2.826900E-01, 5.033500E-01
 2.354805E+00, 2.925059E-01, 5.033500E-01
@@ -26646,7 +26646,7 @@
 2.352957E+00, 2.822364E-01, 5.126009E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IL_-59" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 1.128840E+00, -1.846430E+00, -1.011960E+00
 1.136960E+00, -1.840585E+00, -1.011960E+00
@@ -27169,7 +27169,7 @@
 1.130827E+00, -1.849681E+00, -1.002709E+00
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IL_-113" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 -8.511600E-01, -1.989750E+00, -1.011960E+00
 -8.416919E-01, -1.992983E+00, -1.011960E+00
@@ -27692,7 +27692,7 @@
 -8.526585E-01, -1.993253E+00, -1.002709E+00
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IL_-179" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 -2.163480E+00, -5.439000E-02, -1.011960E+00
 -2.162478E+00, -6.434437E-02, -1.011960E+00
@@ -28215,7 +28215,7 @@
 -2.167289E+00, -5.448567E-02, -1.002709E+00
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IL_127" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 -1.423190E+00, 1.899650E+00, -5.033500E-01
 -1.420906E+00, 1.896601E+00, -5.126009E-01
@@ -28738,7 +28738,7 @@
 -1.430723E+00, 1.893066E+00, -5.033500E-01
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IL_61" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 1.034640E+00, 1.900820E+00, -1.011960E+00
 1.025518E+00, 1.904929E+00, -1.011960E+00
@@ -29261,7 +29261,7 @@
 1.036462E+00, 1.904166E+00, -1.002709E+00
 </coil>
       </coil_set>
-      <coil_set name="Custom_Wall" radius="0.005" res_per_len="1.7e-08">
+      <coil_set name="IL_7" radius="0.005" res_per_len="1.7e-08">
         <coil npts="519">
 2.148760E+00, 2.577500E-01, -1.011960E+00
 2.146825E+00, 2.675658E-01, -1.011960E+00
