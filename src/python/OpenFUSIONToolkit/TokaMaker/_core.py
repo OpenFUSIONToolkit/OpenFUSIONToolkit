@@ -671,20 +671,23 @@ class TokaMaker():
         tokamaker_equil_set(self._tMaker_ptr,self._tMaker_equil.c_ptr,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        # Get limiter contour
-        npts = c_int()
-        r_loc = c_double_ptr()
-        nloops = c_int()
-        loop_ptr = c_int_ptr()
+        # Get limiter contour (first call only gets the sizes)
+        npts = c_int(0)
+        nloops = c_int(0)
+        lim_pts = numpy.zeros((1,2),dtype=numpy.float64) # Placeholders, not used by Fortran when npts=0
+        loop_ptr = numpy.zeros((1,),dtype=numpy.int32)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_get_limiter(self._tMaker_ptr,ctypes.byref(npts),ctypes.byref(r_loc),ctypes.byref(nloops),ctypes.byref(loop_ptr),error_string)
+        tokamaker_get_limiter(self._tMaker_ptr,ctypes.byref(npts),lim_pts,ctypes.byref(nloops),loop_ptr,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        loop_ptr = numpy.ctypeslib.as_array(loop_ptr,shape=(nloops.value+1,))
-        lim_pts = numpy.ctypeslib.as_array(r_loc,shape=(npts.value, 2))
+        lim_pts = numpy.zeros((npts.value,2),dtype=numpy.float64)
+        loop_ptr = numpy.zeros((nloops.value+1,),dtype=numpy.int32)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_get_limiter(self._tMaker_ptr,ctypes.byref(npts),lim_pts,ctypes.byref(nloops),loop_ptr,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
         self.lim_contours = []
         for i in range(nloops.value):
-            # `vstack` copies, as the next call frees the Fortran array
             lim_contour = numpy.vstack((lim_pts[loop_ptr[i]-1:loop_ptr[i+1]-1,:],lim_pts[loop_ptr[i]-1,:]))
             self.lim_contours.append(lim_contour)
         self.lim_contour = numpy.zeros((0,2))
@@ -4297,16 +4300,21 @@ class TokaMaker_equilibrium():
 
         @result sampling points [:,2], flux values [:]
         '''
-        npts = c_int()
-        pts_loc = c_double_ptr()
-        flux_loc = c_double_ptr()
+        # First call only gets the number of points
+        npts = c_int(0)
+        pts = numpy.zeros((1,2),dtype=numpy.float64) # Placeholders, not used by Fortran when npts=0
+        fluxes = numpy.zeros((1,),dtype=numpy.float64)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_get_vfixed(self._equil_ptr,ctypes.byref(npts),ctypes.byref(pts_loc),ctypes.byref(flux_loc),error_string)
+        tokamaker_get_vfixed(self._equil_ptr,ctypes.byref(npts),pts,fluxes,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        # Copy, as the next call frees the Fortran arrays
-        return numpy.ctypeslib.as_array(pts_loc,shape=(npts.value, 2)).copy(), \
-            numpy.ctypeslib.as_array(flux_loc,shape=(npts.value,)).copy()
+        pts = numpy.zeros((npts.value,2),dtype=numpy.float64)
+        fluxes = numpy.zeros((npts.value,),dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_get_vfixed(self._equil_ptr,ctypes.byref(npts),pts,fluxes,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        return pts, fluxes
 
     def calc_inductance(self):
         r'''! Get mutual inductance matrix between coils
