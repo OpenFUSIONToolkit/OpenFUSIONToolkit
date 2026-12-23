@@ -620,6 +620,8 @@ self%F=>self%gs_equil%I
 self%P=>self%gs_equil%P
 IF(self%F%coord()/=0.OR.self%P%coord()/=0)CALL oft_abort( &
   'Toroidal flux profiles not supported in time-dependent solves','setup_mfop',__FILE__)
+IF(.NOT.self%gs_device%free)CALL oft_abort( &
+  'Time-dependent solves require a free-boundary model','setup_mfop',__FILE__)
 !
 ALLOCATE(self%eta_reg(self%gs_device%mesh%nreg))
 self%eta_reg=-1.d0
@@ -1329,15 +1331,17 @@ IF(.NOT.ASSOCIATED(lhs_mat))THEN
         dense_flag(bc_nodes(1)%v)=1
         !---Add dense blocks
         CALL graph_add_dense_blocks(graph1,graph2,dense_flag,bc_nodes)
+        IF(nnonaxi>0)DEALLOCATE(graph1%kr,graph1%lc) ! Previous graph (replaced in `graph2`)
         NULLIFY(graph1%kr,graph1%lc)
         graph1%nnz=graph2%nnz
         graph1%kr=>graph2%kr
         graph1%lc=>graph2%lc
-        DEALLOCATE(dense_flag)
+        DEALLOCATE(dense_flag,bc_nodes)
     END IF
     !---Add dense blocks
     IF(include_bounds)THEN
         CALL graph_add_full_col(graph1,graph2,2*lag_rep%nce,bnd_nodes)
+        IF((nnonaxi>0).OR.self%gs_device%free)DEALLOCATE(graph1%kr,graph1%lc) ! Previous graph (replaced in `graph2`)
         NULLIFY(graph1%kr,graph1%lc)
         graph1%nnz=graph2%nnz
         graph1%kr=>graph2%kr
@@ -1354,6 +1358,9 @@ IF(.NOT.ASSOCIATED(lhs_mat))THEN
     ALLOCATE(lim_vals(a%n),ax_vals(a%n))
     lim_vals=0.d0; ax_vals=0.d0
     NULLIFY(graphs(1,1)%g)
+    !---Free augmented graph, if used (otherwise `graph1` points to the graph of the FE representation)
+    NULLIFY(graph1%kr,graph1%lc)
+    IF(ASSOCIATED(graph2%kr))DEALLOCATE(graph2%kr,graph2%lc)
     !---Cleanup
     CALL oft_lag_vec%delete
     DEALLOCATE(oft_lag_vec)

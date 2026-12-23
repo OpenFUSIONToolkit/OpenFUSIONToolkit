@@ -563,7 +563,8 @@ class WallModeCircuit:
      - `M_coil` Mutual inductance between each mode and coil set [nmodes,ncoils] (H)
      - `J_cell` Cell-averaged current density of each mode at unit amplitude [nmodes,nc] (A/m^2)
 
-    @note Requires an equilibrium (eg. from a vacuum solve), and no Vcoils, non-continuous conductors or mirror mode.
+    @note Requires a free-boundary model with an equilibrium (eg. from a vacuum solve), and no Vcoils, non-continuous
+    conductors or mirror mode.
     Construction clears any eddy-current term set with `set_psi_dt`.
     '''
     def __init__(self,tMaker_obj,nmodes=40,pm=False):

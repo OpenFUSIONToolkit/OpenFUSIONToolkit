@@ -6989,11 +6989,12 @@ IF(.NOT.ASSOCIATED(mat))THEN
     dense_flag(bc_nodes(1)%v)=1
     !---Add dense blocks
     CALL graph_add_dense_blocks(graph1,graph2,dense_flag,bc_nodes)
+    IF(nnonaxi>0)DEALLOCATE(graph1%kr,graph1%lc) ! Graph with non-continuous regions only (replaced in `graph2`)
     NULLIFY(graph1%kr,graph1%lc)
     graph1%nnz=graph2%nnz
     graph1%kr=>graph2%kr
     graph1%lc=>graph2%lc
-    DEALLOCATE(dense_flag)
+    DEALLOCATE(dense_flag,bc_nodes)
   END IF
   !---Add coil blocks
   IF((dt_in>0.d0).AND.(self%ncoils>0))THEN
@@ -7015,6 +7016,9 @@ IF(.NOT.ASSOCIATED(mat))THEN
   CALL oft_lag_vec%delete
   DEALLOCATE(oft_lag_vec)
   NULLIFY(graphs(1,1)%g)
+  !---Free graph with dense blocks, if used (otherwise `graph1` points to the graph of the FE representation)
+  NULLIFY(graph1%kr,graph1%lc)
+  IF(ASSOCIATED(graph2%kr))DEALLOCATE(graph2%kr,graph2%lc)
   IF((dt_in>0.d0).AND.(self%ncoils>0))THEN
     DEALLOCATE(graphs(2,1)%g%kr,graphs(2,1)%g%lc)
     DEALLOCATE(graphs(1,2)%g%kr,graphs(1,2)%g%lc)

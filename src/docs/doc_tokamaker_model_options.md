@@ -27,8 +27,9 @@ any time after setup with \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_l
 `free_boundary` (default: `True`) selects the boundary condition on the outer boundary of the mesh. With a free boundary,
 the flux there is set by the currents inside the domain (plasma, coils and conductors), so the mesh boundary does not
 need to conform to any flux surface. With `free_boundary = False`, \f$ \psi = 0 \f$ is enforced on the mesh boundary,
-which then forms the boundary of the plasma (see \ref doc_tMaker_fixed_ex1). If the boundary reaches \f$ R = 0 \f$, see
-\ref doc_tokamaker_model_options_axis.
+which then forms the boundary of the plasma (see \ref doc_tMaker_fixed_ex1). Time-dependent, linear stability and
+wall-mode calculations, and eddy currents in equilibrium solves, require a free boundary. If the boundary reaches
+\f$ R = 0 \f$, see \ref doc_tokamaker_model_options_axis.
 
 \section doc_tokamaker_model_options_source Parallel current source
 `mode` selects which flux function defines the parallel (\f$ F \f$) part of the current source: `mode = 1` (default)
