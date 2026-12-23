@@ -142,7 +142,8 @@ Warnings are printed when:
  - the plasma region touches the axis with order 2 elements (with or without the setting), or with order
    \f$ \geq 3 \f$ and the setting disabled;
  - the plasma region touches the axis with nonzero `F0`;
- - after a solve, the plasma reaches the axis and \f$ F \f$ or \f$ F F' \f$ is nonzero there.
+ - after a solve, the plasma reaches the axis (one of its flux bounds is the axis value \f$ \psi = 0 \f$) and
+   \f$ F \f$ or \f$ F F' \f$ is nonzero at that bound.
 
 The constraints are not applied for order 1 elements (a warning is printed if the setting is enabled). MHD regions
 coupled to TokaMaker (\ref doc_mug_xmhd_2d_eqns) may not touch the axis when the setting is enabled.

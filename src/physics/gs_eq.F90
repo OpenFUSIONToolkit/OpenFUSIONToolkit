@@ -13,7 +13,7 @@
 !------------------------------------------------------------------------------
 MODULE gs_eq
 USE oft_base
-USE mhd_utils, ONLY: gs_axis_tol
+USE oft_gs, ONLY: gs_axis_tol
 USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes, hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_mesh_type, ONLY: oft_mesh, bmesh_findcell
 USE oft_mesh_local, ONLY: bmesh_local_init

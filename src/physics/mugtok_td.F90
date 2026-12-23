@@ -135,16 +135,18 @@ CHARACTER(LEN=*), PARAMETER :: axis_error = &
 
 IF(PRESENT(error_str))error_str=''
 !--Axis regularity constraints are fixed at TokaMaker setup, so MHD regions cannot touch R=0 when they are active
-IF(equil%device%axis_ncons>0)THEN
-    DO i=1,equil%device%mesh%nc
-        IF((equil%device%axis_cell(i)>0).AND.mhd_flag(equil%device%mesh%reg(i)))THEN
-            IF(PRESENT(error_str))THEN
-                error_str=axis_error
-                RETURN
+IF(ASSOCIATED(equil%device%axis_cons))THEN
+    IF(equil%device%axis_cons%ncons>0)THEN
+        DO i=1,equil%device%mesh%nc
+            IF((equil%device%axis_cons%cell_contact(i)>0).AND.mhd_flag(equil%device%mesh%reg(i)))THEN
+                IF(PRESENT(error_str))THEN
+                    error_str=axis_error
+                    RETURN
+                END IF
+                CALL oft_abort(axis_error,"setup_mugtok_td",__FILE__)
             END IF
-            CALL oft_abort(axis_error,"setup_mugtok_td",__FILE__)
-        END IF
-    END DO
+        END DO
+    END IF
 END IF
 
 !--Take mesh and single field FE reps from TokaMaker equilibrium
@@ -674,7 +676,7 @@ END IF
 
 !Compute TokaMaker RHS
 CALL apply_rhs(self%parent_sim%tkmr, tmp_in, tmp_out)
-CALL self%parent_sim%tkmr%gs_device%galerkin_bc(tmp_out) !Apply BCs and condense onto axis masters
+CALL self%parent_sim%tkmr%gs_device%galerkin_bc(tmp_out) !Apply BCs and condense axis dependent DoFs
 
 !------------------------------------------------------
 ! Combine

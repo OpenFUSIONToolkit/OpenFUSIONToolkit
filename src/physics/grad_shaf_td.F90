@@ -784,7 +784,7 @@ DO i=1,lag_rep%nbe
     rhs_vals(lag_rep%lbe(i))=0.d0
     alam_vals(lag_rep%lbe(i))=0.d0
 END DO
-!---Condense Galerkin sources onto axis masters (slave rows of the vacuum operator hold the constraints)
+!---Condense Galerkin sources onto the independent DoFs (axis dependent rows of the vacuum operator hold constraints)
 CALL self%gs_device%axis_fold_arr(rhs_vals)
 CALL self%gs_device%axis_fold_arr(alam_vals)
 IF(self%ip_target>0.d0.AND.diag(1)>1.d-8)THEN
@@ -1156,7 +1156,7 @@ do i=1,mesh%nc
             END DO
         END DO
     END IF
-    !---Condense axis slave DoFs (Galerkin elimination), before boundary conditions
+    !---Condense axis dependent DoFs (Galerkin elimination), before boundary conditions
     CALL self%gs_device%axis_cell_mat(j,lop)
     CALL self%gs_device%axis_cell_rowvec(j,lim_loc)
     CALL self%gs_device%axis_cell_rowvec(j,ax_loc)
@@ -1184,7 +1184,7 @@ end do
 deallocate(j,rop,lop,lim_loc,ax_loc,cut_pts,cut_wts)
 !$omp end parallel
 DEALLOCATE(pol_vals,lim_weights,ax_weights)
-!---Axis slave rows of the plasma terms are zero (condensed above): the constraint rows come from vac_op
+!---Axis dependent rows of the plasma terms are zero (condensed above): the constraint rows come from vac_op
 ! !---Set diagonal entries for dirichlet rows
 ! ALLOCATE(lop(1,1),j(1))
 ! lop(1,1)=1.d0
@@ -1511,7 +1511,7 @@ do i=1,lag_rep%mesh%nc
             END DO
         END IF
     END IF
-    !---Condense axis slave DoFs (Galerkin elimination), before boundary conditions
+    !---Condense axis dependent DoFs (Galerkin elimination), before boundary conditions
     CALL self%gs_device%axis_cell_mat(j,lhs_vals)
     CALL self%gs_device%axis_cell_mat(j,rhs_vals)
     CALL self%gs_device%axis_cell_rowvec(j,lim_loc)
@@ -1607,10 +1607,12 @@ END IF
 DEALLOCATE(bnd_nodes,lim_weights,ax_weights)
 DEALLOCATE(lim_vals,ax_vals)
 CALL set_bcmat(self%gs_device,lhs_mat)
-!---Replace axis slave rows with regularity constraints (LHS) and zero them (RHS)
-IF(self%gs_device%axis_ncons>0)THEN
-    CALL self%gs_device%axis_constrain_mat(lhs_mat)
-    CALL rhs_mat%zero_rows(self%gs_device%axis_ncons,self%gs_device%axis_cons_dof)
+!---Replace axis dependent rows with regularity constraints (LHS) and zero them (RHS)
+IF(ASSOCIATED(self%gs_device%axis_cons))THEN
+  IF(self%gs_device%axis_cons%ncons>0)THEN
+      CALL self%gs_device%axis_constrain_mat(lhs_mat)
+      CALL rhs_mat%zero_rows(self%gs_device%axis_cons%ncons,self%gs_device%axis_cons%dof)
+  END IF
 END IF
 !---Assemble matrix
 CALL lag_rep%vec_create(oft_lag_vec)

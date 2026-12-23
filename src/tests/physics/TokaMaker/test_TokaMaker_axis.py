@@ -372,7 +372,7 @@ def test_axis_prescribed_bc(order):
     '''Fixed-boundary vacuum solve with prescribed (nonzero) boundary flux on a domain whose boundary meets R=0:
     for a regular vacuum flux in the FE space (0.5+R^2 for order 2, 0.5+R^2(1+Z/2) otherwise) the solution must
     reproduce the prescribed flux, including the midpoints of the exterior boundary edges leaving the axis at the
-    corners (whose boundary DoFs are constraint slaves) and the zero slope in R at the corners.
+    corners (whose boundary DoFs are dependent in a constraint) and the zero slope in R at the corners.
     '''
     results = mp_run(run_axis_prescribed_bc,(order,))
     assert results is not None
@@ -597,21 +597,14 @@ def run_warning_case(kind):
         mygs.solve()
         return
     if kind.startswith('ffp_'):
-        # Spheromak with the plasma reaching the axis: flat or linear FF' (vanishing at the LCFS), optionally with the
-        # boundary (and so axis and LCFS) flux offset from zero. 'ffp_flat_copy' solves again after replacing the
-        # equilibrium with a copy of itself
+        # Spheromak with the plasma reaching the axis: flat or linear FF' (vanishing at the LCFS). 'ffp_flat_copy'
+        # solves again after replacing the equilibrium with a copy of itself
         mygs, _, _ = build_sph_solver(2)
         if 'flat' in kind:
             mygs.set_profiles(ffp_prof={'type': 'flat'},pp_prof={'type': 'flat'})
             mygs.settings.nl_tol = 1.E-8
             mygs.update_settings()
-        offset = 0.5 if kind.endswith('offset') else 0.0
-        if offset != 0.0:
-            psi = mygs.get_psi(False)
-            mygs.set_psi(psi + offset,update_bounds=True)
         mygs.solve()
-        if offset != 0.0:
-            print('AXIS_PSI {0:.6f}'.format(mygs.get_field_eval('psi').eval([0.0,0.5])[0]))
         if kind.endswith('copy'):
             mygs.replace_eq(mygs.copy_eq())
             mygs.solve()
@@ -688,15 +681,11 @@ def test_axis_warning_order2():
 
 @pytest.mark.coverage
 def test_axis_warning_ffp():
-    '''The warning for F or FF' nonzero on the axis when the plasma reaches it: printed for flat FF' (also when the
-    axis and LCFS flux are offset from zero by the prescribed boundary flux), not for FF' linear in psi.
+    '''The warning for F or FF' nonzero on the axis when the plasma reaches it (a plasma flux bound is zero): printed
+    for flat FF', not for FF' linear in psi.
     '''
     assert AXIS_FFP_WARNING in run_in_subprocess('ffp_flat')
     assert AXIS_FFP_WARNING not in run_in_subprocess('ffp_linear')
-    for kind, expected in (('ffp_flat_offset',True),('ffp_linear_offset',False)):
-        out = run_in_subprocess(kind)
-        assert 'AXIS_PSI 0.500000' in out
-        assert (AXIS_FFP_WARNING in out) == expected
 
 
 def test_axis_warning_open_flux():

@@ -2119,7 +2119,7 @@ IF(update_bounds)THEN
 END IF
 CALL c_f_pointer(psi_vals, vals_tmp, [tMaker_equil_obj%psi%n])
 CALL tMaker_equil_obj%psi%restore_local(vals_tmp)
-CALL tMaker_equil_obj%device%axis_set_slaves(tMaker_equil_obj%psi) ! No-op without axis regularity constraints
+CALL tMaker_equil_obj%device%axis_set_dependent(tMaker_equil_obj%psi) ! No-op without axis regularity constraints
 IF(update_bounds)CALL gs_update_bounds(tMaker_equil_obj)
 END SUBROUTINE tokamaker_set_psi
 !---------------------------------------------------------------------------------
@@ -2202,7 +2202,7 @@ IF(ASSOCIATED(tMaker_obj%device%fe_rep))THEN
   IF(TRIM(tMaker_obj%device%limiter_file)/=TRIM(limfile_new))changed=changed//', "limiter_file"'
   IF(tMaker_obj%device%dipole_mode.NEQV.LOGICAL(settings%dipole_mode))changed=changed//', "dipole_mode"'
   IF(tMaker_obj%device%mirror_mode.NEQV.LOGICAL(settings%mirror_mode))changed=changed//', "mirror_mode"'
-  IF(tMaker_obj%device%axis_regularity.NEQV.LOGICAL(settings%axis_regularity))changed=changed//', "axis_regularity"'
+  IF(ASSOCIATED(tMaker_obj%device%axis_cons).NEQV.LOGICAL(settings%axis_regularity))changed=changed//', "axis_regularity"'
   IF(LEN(changed)>0)THEN
     error_msg='Setting(s) '//changed(3:)//' cannot be changed after setup_model(); set before setup ' &
       //'(call reset() to rebuild the model)'
@@ -2228,7 +2228,13 @@ IF((.NOT.tMaker_obj%device%dipole_mode).AND.settings%dipole_mode)CALL oft_warn("
 tMaker_obj%device%dipole_mode=settings%dipole_mode
 IF((.NOT.tMaker_obj%device%mirror_mode).AND.settings%mirror_mode)CALL oft_warn("TokaMaker's mirror functionality is experimental, use with caution and report bugs")
 tMaker_obj%device%mirror_mode=settings%mirror_mode
-tMaker_obj%device%axis_regularity=settings%axis_regularity
+!---Axis regularity is enabled by the presence of the constraint object, built during setup
+IF(settings%axis_regularity)THEN
+  IF(.NOT.ASSOCIATED(tMaker_obj%device%axis_cons))ALLOCATE(tMaker_obj%device%axis_cons)
+ELSE IF(ASSOCIATED(tMaker_obj%device%axis_cons))THEN
+  CALL tMaker_obj%device%axis_cons%delete()
+  DEALLOCATE(tMaker_obj%device%axis_cons)
+END IF
 tMaker_obj%device%limiter_file=limfile_new
 END SUBROUTINE tokamaker_set_settings
 !---------------------------------------------------------------------------------

@@ -20,7 +20,6 @@ REAL(r8), PARAMETER :: ep0 = 8.854187817E-12_r8 !< \f$ \epsilon_0 \f$ - Permitiv
 REAL(r8), PARAMETER :: proton_mass = 1.672621777E-27_r8 !< \f$ m_p \f$ - Proton mass [Kg]
 REAL(r8), PARAMETER :: elec_mass = 9.10938291E-31_r8 !< \f$ m_e \f$ - Electron mass [Kg]
 REAL(r8), PARAMETER :: elec_charge = 1.602176565E-19_r8 !< \f$ q_e \f$ - Electron charge [C]
-REAL(r8), PARAMETER :: gs_axis_tol = 1.E-8_r8 !< Radial tolerance for a point to be on the geometric axis (\f$ R=0 \f$) [m]
 !---
 CONTAINS
 !------------------------------------------------------------------------------
