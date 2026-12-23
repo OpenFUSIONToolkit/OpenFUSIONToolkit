@@ -1708,26 +1708,27 @@ has_plasma=c_loc(tMaker_equil_obj%has_plasma)
 END SUBROUTINE tokamaker_get_refs
 !---------------------------------------------------------------------------------
 !> Trace a flux surface at specified \f$ \psi \f$ value and return points defining the surface
-!!
-!! @note `points` is only valid until the next call, which frees it, so callers must copy it
 !---------------------------------------------------------------------------------
-SUBROUTINE tokamaker_trace_surf(tMaker_equil_ptr,psi_surf,points,npoints,error_str) BIND(C,NAME="tokamaker_trace_surf")
+SUBROUTINE tokamaker_trace_surf(tMaker_equil_ptr,psi_surf,maxpoints,points,npoints,error_str) BIND(C,NAME="tokamaker_trace_surf")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
 REAL(c_double), VALUE, INTENT(in) :: psi_surf !< Location in normalized flux coordinates to trace surface (eg. 0 for LCFS)
-TYPE(c_ptr), INTENT(out) ::  points !< Points defining surface
-INTEGER(c_int), INTENT(out) :: npoints !< Number of points in contour
+INTEGER(c_int), VALUE, INTENT(in) :: maxpoints !< Maximum number of points that fit in `points`
+REAL(c_double), INTENT(inout) :: points(2,maxpoints) !< Points defining surface, only the first `npoints` are set [2,maxpoints]
+INTEGER(c_int), INTENT(out) :: npoints !< Number of points in contour (<=0 if the trace failed)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-REAL(r8), POINTER, SAVE, DIMENSION(:,:) :: pts_tmp => NULL() ! Kept so the next call can free it
+REAL(r8), POINTER, DIMENSION(:,:) :: pts_tmp
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
+npoints=0
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
-IF(ASSOCIATED(pts_tmp))DEALLOCATE(pts_tmp)
 CALL gs_trace_surf(tMaker_equil_obj,psi_surf,pts_tmp,npoints)
-IF(npoints>0)THEN
-  points = c_loc(pts_tmp)
+IF(npoints<=0)RETURN ! Trace failed, "pts_tmp" is not allocated
+IF(npoints<=maxpoints)THEN
+  points(:,1:npoints)=pts_tmp(:,1:npoints)
 ELSE
-  NULLIFY(pts_tmp) ! Not allocated if the trace failed
-  points = C_NULL_PTR
+  npoints=0
+  CALL copy_string('Traced surface has more than "maxpoints" points',error_str)
 END IF
+DEALLOCATE(pts_tmp)
 END SUBROUTINE tokamaker_trace_surf
 !---------------------------------------------------------------------------------
 !> Trace a field line in physical coordinates from a point, or a flux surface on the outboard

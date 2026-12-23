@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # TokaMaker tests: infinite-n ideal MHD ballooning stability
+import ctypes
 import warnings
 import pytest
 import numpy as np
@@ -13,6 +14,7 @@ from tokamaker_testing import mp_run
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
+from OpenFUSIONToolkit.TokaMaker._interface import tokamaker_trace_surf
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
 from OpenFUSIONToolkit.TokaMaker.util import create_isoflux
 from OpenFUSIONToolkit.TokaMaker import ballooning
@@ -297,6 +299,13 @@ def run_ballooning_case(mp_q):
     for psi_N in (0.3, 0.7, 0.9):
         mygs.trace_surf(psi_N)
     results['trace_kept'] = np.array_equal(pts, pts_copy)
+    # A buffer that is too small gives an error and is not written to
+    buffer = np.zeros((pts.shape[0]-1, 2))
+    npoints = ctypes.c_int()
+    error_string = myOFT.get_c_errorbuff()
+    tokamaker_trace_surf(mygs._tMaker_equil._equil_ptr, ctypes.c_double(0.5), ctypes.c_int(buffer.shape[0]), buffer,
+                         ctypes.byref(npoints), error_string)
+    results['trace_small'] = (npoints.value, error_string.value, np.all(buffer == 0.0))
     # Nonzero ballooning angles (the equilibrium is up-down symmetric, so +/- theta_k should agree)
     results['lambda_thk'] = [compute_ballooning_stability(mygs, psi=psi[:2], theta_k=th)['lambda'] for th in (0.5, -0.5)]
     # Independent convergence in poloidal resolution and number of turns
@@ -350,6 +359,8 @@ def test_ballooning_equilibrium():
             assert np.allclose(scaled[key], val, rtol=1.E-10, atol=1.E-10*np.max(np.abs(val)))
     assert abs(results['lambda_scaled']/(-1.0173)-1.0) < 1.E-2
     assert results['trace_kept']
+    npoints, error, untouched = results['trace_small']
+    assert npoints == 0 and b'maxpoints' in error and untouched
     assert -0.25 < results['wide_mode']['D_I'][0] < 0.0
     assert not results['wide_mode']['stable'][0]
     assert np.array_equal(results['D_I'] > 0.0, [True, True, False, False])

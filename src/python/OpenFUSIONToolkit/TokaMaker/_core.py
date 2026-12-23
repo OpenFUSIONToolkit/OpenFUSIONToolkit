@@ -3794,14 +3794,14 @@ class TokaMaker_equilibrium():
         if self.psi_convention == 0:
             psi = 1.0-psi
         npoints = c_int()
-        points_loc = c_double_ptr()
+        maxpoints = 80000 # Maximum number of steps for the tracer in `gs_trace_surf`
+        points = numpy.empty((maxpoints,2),dtype=numpy.float64)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_trace_surf(self._equil_ptr,c_double(psi),ctypes.byref(points_loc),ctypes.byref(npoints),error_string)
+        tokamaker_trace_surf(self._equil_ptr,c_double(psi),c_int(maxpoints),points,ctypes.byref(npoints),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
         if npoints.value > 0:
-            # Copy, as the next trace frees the Fortran array
-            pts = numpy.ctypeslib.as_array(points_loc,shape=(npoints.value, 2)).copy()
+            pts = points[:npoints.value,:].copy() # Copy to release the unused part of the buffer
             if nresample is not None:
                 arclength = numpy.r_[0.0, numpy.cumsum(numpy.linalg.norm(numpy.diff(pts,axis=0),axis=1))]
                 arclength_resample = numpy.linspace(0.0, arclength[-1], nresample)
