@@ -2368,7 +2368,8 @@ DO i=1,self%linkage%nbe
   self%map%nslice=self%map%nslice+1
   self%map%slice(self%map%nslice)=self%linkage%lbe(i)
 END DO
-CALL sort_array(self%map%slice,self%map%nslice) ! Vector slices are in local order if all DOFs are owned
+!---Interior and boundary elements are added by separate loops above, so restore local order
+CALL sort_array(self%map%slice,self%map%nslice)
 self%map%lge=>self%global%le
 self%map%gbe=>self%global%gbe
 CALL oft_decrease_indent
