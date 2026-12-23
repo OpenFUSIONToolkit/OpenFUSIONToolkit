@@ -684,6 +684,7 @@ class TokaMaker():
         lim_pts = numpy.ctypeslib.as_array(r_loc,shape=(npts.value, 2))
         self.lim_contours = []
         for i in range(nloops.value):
+            # `vstack` copies, as the next call frees the Fortran array
             lim_contour = numpy.vstack((lim_pts[loop_ptr[i]-1:loop_ptr[i+1]-1,:],lim_pts[loop_ptr[i]-1,:]))
             self.lim_contours.append(lim_contour)
         self.lim_contour = numpy.zeros((0,2))
@@ -4291,8 +4292,9 @@ class TokaMaker_equilibrium():
         tokamaker_get_vfixed(self._equil_ptr,ctypes.byref(npts),ctypes.byref(pts_loc),ctypes.byref(flux_loc),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        return numpy.ctypeslib.as_array(pts_loc,shape=(npts.value, 2)), \
-            numpy.ctypeslib.as_array(flux_loc,shape=(npts.value,))
+        # Copy, as the next call frees the Fortran arrays
+        return numpy.ctypeslib.as_array(pts_loc,shape=(npts.value, 2)).copy(), \
+            numpy.ctypeslib.as_array(flux_loc,shape=(npts.value,)).copy()
 
     def calc_inductance(self):
         r'''! Get mutual inductance matrix between coils

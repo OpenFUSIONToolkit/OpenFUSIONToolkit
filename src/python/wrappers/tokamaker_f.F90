@@ -1246,6 +1246,9 @@ reg_loc=c_loc(tMaker_obj%reg_plot)
 END SUBROUTINE tokamaker_get_mesh
 !---------------------------------------------------------------------------------
 !> Get limiter geometry information
+!!
+!! @note `r_loc` is only valid until the next call, which frees it, so callers must copy it.
+!! `loop_ptr` points to data owned by the TokaMaker object
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_get_limiter(tMaker_ptr,np,r_loc,nloops,loop_ptr,error_str) BIND(C,NAME="tokamaker_get_limiter")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
@@ -1255,9 +1258,10 @@ INTEGER(c_int), INTENT(out) :: np !< Number of limiter vertices
 INTEGER(c_int), INTENT(out) :: nloops !< Number of limiter loops
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 INTEGER(4) :: i
-REAL(8), POINTER, DIMENSION(:,:) :: r_tmp
+REAL(r8), POINTER, SAVE, DIMENSION(:,:) :: r_tmp => NULL() ! Kept so the next call can free it
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(ASSOCIATED(r_tmp))DEALLOCATE(r_tmp)
 np=tMaker_obj%device%nlim_con
 ALLOCATE(r_tmp(2,tMaker_obj%device%nlim_con))
 r_loc=C_LOC(r_tmp)
@@ -1942,6 +1946,8 @@ END DO
 END SUBROUTINE tokamaker_get_profs
 !---------------------------------------------------------------------------------
 !> Compute external flux needed to reproduce fixed boundary equilibrium at domain boundary
+!!
+!! @note `pts` and `fluxes` are only valid until the next call, which frees them, so callers must copy them
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_get_vfixed(tMaker_equil_ptr,npts,pts,fluxes,error_str) BIND(C,NAME="tokamaker_get_vfixed")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
@@ -1949,9 +1955,11 @@ INTEGER(c_int), INTENT(out) :: npts !< Number of node points on domain boundary
 TYPE(c_ptr), INTENT(out) :: pts !< Location of node points on domain boundary
 TYPE(c_ptr), INTENT(out) :: fluxes !< Required flux at node points
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-REAL(8), POINTER :: pts_tmp(:,:),fluxes_tmp(:)
+REAL(r8), POINTER, SAVE :: pts_tmp(:,:) => NULL(),fluxes_tmp(:) => NULL() ! Kept so the next call can free them
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(ASSOCIATED(pts_tmp))DEALLOCATE(pts_tmp)
+IF(ASSOCIATED(fluxes_tmp))DEALLOCATE(fluxes_tmp)
 CALL gs_fixed_vflux(tMaker_equil_obj,pts_tmp,fluxes_tmp)
 pts=C_LOC(pts_tmp)
 fluxes=C_LOC(fluxes_tmp)

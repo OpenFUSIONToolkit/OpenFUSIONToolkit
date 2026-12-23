@@ -403,3 +403,51 @@ def test_fixed_boundary_flat_eqdsk_lcfs():
     for prof in (fp, pp):
         assert prof[-1] != 0.0
         assert abs(prof[-1]/(2.0*prof[-2]-prof[-3])-1.0) < 1.E-4
+
+
+def run_fixed_results_kept_case(mp_q):
+    _, mygs = setup_fixed_reference()
+    results = {}
+    # Second call after changing the plasma current, so the flux differs on the same boundary points
+    pts, flux = mygs.get_vfixed()
+    pts_copy, flux_copy = pts.copy(), flux.copy()
+    mygs.set_targets(Ip=60.E3,Ip_ratio=1.0)
+    mygs.solve()
+    pts_new, flux_new = mygs.get_vfixed()
+    results['vfixed_kept'] = [np.array_equal(pts,pts_copy), np.array_equal(flux,flux_copy)]
+    results['vfixed_owned'] = [arr.flags['OWNDATA'] for arr in (pts,flux,pts_new,flux_new)]
+    results['vfixed_pts_diff'] = abs(pts_new-pts_copy).max()
+    results['vfixed_flux_diff'] = abs(flux_new-flux_copy).max()/abs(flux_copy).max()
+    # The limiter contour is read in `setup_model`, so set up a second model shifted by 0.1 m in R
+    lim_contour, lim_contours = mygs.lim_contour, mygs.lim_contours
+    lim_copy, lims_copy = lim_contour.copy(), [contour.copy() for contour in lim_contours]
+    gs_mesh = gs_Domain()
+    gs_mesh.define_region('plasma',0.015,'plasma')
+    gs_mesh.add_polygon(create_isoflux(80,0.52,0.0,0.15,1.4,0.4),'plasma')
+    mesh_pts, mesh_lc, _ = gs_mesh.build_mesh()
+    mygs.reset()
+    mygs.settings.free_boundary = False
+    mygs.setup_model(mesh_pts, mesh_lc, order=2, F0=0.10752)
+    results['lim_kept'] = [np.array_equal(lim_contour,lim_copy)]
+    results['lim_kept'] += [np.array_equal(contour,contour_copy) for contour, contour_copy in zip(lim_contours,lims_copy)]
+    results['lim_owned'] = [contour.flags['OWNDATA'] for contour in lim_contours+mygs.lim_contours]
+    results['lim_shift'] = [mygs.lim_contour[:,0].min()-lim_copy[:,0].min(), mygs.lim_contour[:,0].max()-lim_copy[:,0].max()]
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_fixed_boundary_results_kept():
+    '''Boundary points and fluxes from `get_vfixed` and the limiter contours from `setup_model` must not change when
+    they are computed again (for a different equilibrium or model), as the Fortran arrays are freed on the next
+    call.'''
+    results = mp_run(run_fixed_results_kept_case,())
+    assert results is not None, "FAILED: error in solve!"
+    assert all(results['vfixed_kept'])
+    assert all(results['vfixed_owned'])
+    # The second call must return new values for the comparison above to be meaningful
+    assert results['vfixed_pts_diff'] == 0.0
+    assert results['vfixed_flux_diff'] > 0.1
+    assert all(results['lim_kept'])
+    assert all(results['lim_owned'])
+    assert np.allclose(results['lim_shift'],0.1,atol=1.E-3)
