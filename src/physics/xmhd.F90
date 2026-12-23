@@ -59,7 +59,7 @@ USE oft_lag_basis, ONLY: oft_lag_eval_all, oft_3D_lagrange_cast, &
   oft_lag_geval_all, oft_scalar_fem, lagrange_vector_unpack, lagrange_vector_repack, &
   lagrange_vector_packrows, lagrange_vector_packcols, lagrange_vector_transmat, &
   lagrange_vector_packblock
-USE oft_lag_operators, ONLY: oft_lag_vgetmop, oft_lag_vrinterp, oft_lag_vdinterp, &
+USE oft_lag_operators, ONLY: oft_lag_getmop, oft_lag_vgetmop, oft_lag_vrinterp, oft_lag_vdinterp, &
   oft_lag_vproject, oft_lag_project_div, oft_lag_rinterp, oft_lag_ginterp, &
   lag_vbc_tensor, lag_vbc_diag, lag_vbc_local, lag_vbc_zero, lag_build_per_vinterp
 USE oft_hcurl_basis, ONLY: oft_hcurl_eval_all, oft_3D_hcurl_cast, &
@@ -148,6 +148,8 @@ type, public :: xmhd_ops
   CLASS(oft_matrix), POINTER :: J_BB => NULL() !< Magnetic block Jacobian (Bc+Bg[+j2]) for block-Schur
   CLASS(oft_matrix), POINTER :: S_V => NULL() !< Parabolized velocity Schur complement for block-Schur
   CLASS(oft_matrix), POINTER :: J_SS => NULL() !< Scalar block Jacobian (n,T[,Te,n2]) for block-Schur
+  CLASS(oft_matrix), POINTER :: b_proj_mop => NULL() !< Cached Lagrange mass matrix for B0 projection
+  CLASS(oft_solver), POINTER :: b_proj_inv => NULL() !< Cached Jacobi-CG solver for B0 projection
   CLASS(oft_matrix), POINTER :: interp => NULL() !< Interpolation matrix
   TYPE(oft_xmhd_errmatrix) :: A !< NL metric matrix
 end type xmhd_ops
@@ -1201,6 +1203,7 @@ CALL nksolver%delete
 NULLIFY(xmhd_pre)
 CALL solver%delete(.TRUE.)
 CALL divout%delete
+CALL xmhd_clear_b_proj_cache()
 !--- solver fields
 NULLIFY(xmhd_si_ref,xmhd_si_b_src)
 IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
@@ -1736,6 +1739,7 @@ IF(xmhd_two_temp.AND.ASSOCIATED(pert_fields%Te))CALL pert_fields%Te%scale(temp_s
 NULLIFY(xmhd_pre)
 CALL solver%delete(.TRUE.)
 CALL divout%delete
+CALL xmhd_clear_b_proj_cache()
 !--- solver fields
 NULLIFY(xmhd_si_ref,xmhd_si_b_src)
 IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
@@ -1824,6 +1828,7 @@ real(r8) :: f,diff,chi_temp(4),bmag,det,uvec(3),umat(3,3),nu_tmp(2),ten1(3,3)
 real(r8) :: c_sv,c_cs,gp0_sv,dp0_sv(3),dB0_sv(3,3)
 real(r8) :: si_ca,si_cs,si_gp0,si_dp0(3),dB0_si(3,3),fulltmp_ref(40)
 real(r8), allocatable, target :: b0_lag_loc(:,:),bref_lag_loc(:,:)
+real(r8), pointer :: b0_lag_ptr(:,:) => NULL()
 real(r8), pointer :: bref_lag_ptr(:,:) => NULL()
 real(r8), allocatable, target :: lag_rop(:),lag_gop(:,:),hgrad_rop(:,:)
 real(r8), allocatable, target :: hcurl_rop(:,:),hcurl_cop(:,:)
@@ -1885,9 +1890,24 @@ IF(xmhd_use_schur)THEN
     END DO
   END IF
 END IF
-IF((xmhd_use_schur.OR.(build_si.AND.(xmhd_si>0.d0).AND.(.NOT.si_ref))).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
-  ALLOCATE(b0_lag_loc(oft_lagrange%ne,3))
-  CALL xmhd_project_b_vlag(fullin,oft_lagrange,xmhd_ML_vlagrange%current_level,b0_lag_loc)
+NULLIFY(b0_lag_ptr)
+IF(((xmhd_use_schur.AND.(xmhd_schur_sv_scale>0.d0)).OR. &
+  (build_si.AND.(xmhd_si>0.d0).AND.(.NOT.si_ref))).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
+  IF((xmhd_level==xmhd_nlevels).AND.ALLOCATED(xmhd_si_b_vlag).AND.ASSOCIATED(xmhd_si_b_src))THEN
+    SELECT TYPE(fullin)
+      CLASS IS(xmhd_interp)
+        IF(ASSOCIATED(fullin%u,xmhd_si_b_src))b0_lag_ptr=>xmhd_si_b_vlag
+    END SELECT
+  END IF
+  IF(.NOT.ASSOCIATED(b0_lag_ptr))THEN
+    ALLOCATE(b0_lag_loc(oft_lagrange%ne,3))
+    IF(build_si.AND.(xmhd_si>0.d0).AND.(.NOT.si_ref).AND.(xmhd_level==xmhd_nlevels))THEN
+      CALL xmhd_project_b_vlag(fullin,oft_lagrange,xmhd_ML_vlagrange%current_level,b0_lag_loc)
+    ELSE
+      CALL xmhd_project_b_vlag(fullin,oft_lagrange,xmhd_ML_vlagrange%current_level,b0_lag_loc,rtol=1.d-6)
+    END IF
+    b0_lag_ptr=>b0_lag_loc
+  END IF
 END IF
 NULLIFY(bref_lag_ptr)
 IF(build_si.AND.(xmhd_si>0.d0).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
@@ -1899,11 +1919,11 @@ IF(build_si.AND.(xmhd_si>0.d0).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
       bref_lag_ptr=>xmhd_si_b_vlag
     ELSE
       ALLOCATE(bref_lag_loc(oft_lagrange%ne,3))
-      CALL xmhd_project_b_vlag(refin,oft_lagrange,xmhd_ML_vlagrange%current_level,bref_lag_loc)
+      CALL xmhd_project_b_vlag(refin,oft_lagrange,xmhd_ML_vlagrange%current_level,bref_lag_loc,rtol=1.d-6)
       bref_lag_ptr=>bref_lag_loc
     END IF
   ELSE
-    bref_lag_ptr=>b0_lag_loc
+    bref_lag_ptr=>b0_lag_ptr
   END IF
 END IF
 !------------------------------------------------------------------------------
@@ -2780,7 +2800,7 @@ do ii=1,mesh%tloc_c(ip)%n
       IF(c_sv>0.d0)THEN
         c_sv=c_sv*xmhd_sv_res_atten(eta_curr,jac_dt,goptmp,mesh%cell_np)
         DO vj=1,3
-          dB0_sv(:,vj)=MATMUL(lag_gop,b0_lag_loc(j_lag,vj))
+          dB0_sv(:,vj)=MATMUL(lag_gop,b0_lag_ptr(j_lag,vj))
         END DO
       ELSE
         dB0_sv=0.d0
@@ -2892,7 +2912,7 @@ END IF
 !$omp end parallel
 IF(ALLOCATED(b0_lag_loc))DEALLOCATE(b0_lag_loc)
 IF(ALLOCATED(bref_lag_loc))DEALLOCATE(bref_lag_loc)
-NULLIFY(bref_lag_ptr)
+NULLIFY(b0_lag_ptr,bref_lag_ptr)
 !--Destroy thread locks
 DO i=1,xmhd_rep%nfields
   CALL omp_destroy_lock(tlocks(i))
@@ -6383,6 +6403,7 @@ SUBROUTINE xmhd_update_si_b_vlag(u_src)
 CLASS(oft_vector), TARGET, INTENT(inout) :: u_src !< Reference xMHD state vector
 TYPE(xmhd_interp) :: b_interp
 INTEGER(i4) :: level_save
+LOGICAL :: do_warm
 DEBUG_STACK_PUSH
 IF(.NOT.(xmhd_jcb.AND.xmhd_adv_b.AND.(xmhd_si>0.d0)))THEN
   NULLIFY(xmhd_si_b_src)
@@ -6394,30 +6415,62 @@ level_save=xmhd_level
 IF(xmhd_level/=xmhd_nlevels)CALL xmhd_set_level(xmhd_nlevels)
 b_interp%u=>u_src
 CALL b_interp%setup(mesh)
+do_warm=.FALSE.
 IF(ALLOCATED(xmhd_si_b_vlag))THEN
-  IF(SIZE(xmhd_si_b_vlag,1)/=oft_lagrange%ne)DEALLOCATE(xmhd_si_b_vlag)
+  IF(SIZE(xmhd_si_b_vlag,1)==oft_lagrange%ne)THEN
+    do_warm=.TRUE.
+  ELSE
+    DEALLOCATE(xmhd_si_b_vlag)
+  END IF
 END IF
 IF(.NOT.ALLOCATED(xmhd_si_b_vlag))ALLOCATE(xmhd_si_b_vlag(oft_lagrange%ne,3))
-CALL xmhd_project_b_vlag(b_interp,oft_lagrange,xmhd_ML_vlagrange%current_level,xmhd_si_b_vlag)
+CALL xmhd_project_b_vlag(b_interp,oft_lagrange,xmhd_ML_vlagrange%current_level,xmhd_si_b_vlag,warm_start=do_warm)
 xmhd_si_b_src=>u_src
 CALL b_interp%delete()
 IF(xmhd_level/=level_save)CALL xmhd_set_level(level_save)
 DEBUG_STACK_POP
 END SUBROUTINE xmhd_update_si_b_vlag
 !------------------------------------------------------------------------------
+!> Release cached Lagrange mass matrices and CG solvers used for \f$ \mathbf{B}_0 \f$ projection
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_clear_b_proj_cache()
+INTEGER(i4) :: i
+DEBUG_STACK_PUSH
+IF(ASSOCIATED(oft_xmhd_ops_ML))THEN
+  DO i=1,SIZE(oft_xmhd_ops_ML)
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%b_proj_inv))THEN
+      CALL oft_xmhd_ops_ML(i)%b_proj_inv%delete(.TRUE.)
+      DEALLOCATE(oft_xmhd_ops_ML(i)%b_proj_inv)
+    END IF
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%b_proj_mop))THEN
+      CALL oft_xmhd_ops_ML(i)%b_proj_mop%delete
+      DEALLOCATE(oft_xmhd_ops_ML(i)%b_proj_mop)
+    END IF
+  END DO
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_clear_b_proj_cache
+!------------------------------------------------------------------------------
 !> L2-project the reference magnetic field onto vector Lagrange for \f$ \nabla \mathbf{B}_0 \f$
 !!
-!! Solves the vector Lagrange mass system \f$ M_V \mathbf{B}_{0,\text{lag}} =
+!! Solves the Lagrange mass system \f$ M_V \mathbf{B}_{0,\text{lag}} =
 !! \langle \boldsymbol{\phi}_{\text{lag}}, \mathbf{B}_0 \rangle \f$ on the active
 !! level so `dB0(dir, comp)` = \f$ \partial B_{0,\text{comp}} / \partial x_{\text{dir}} \f$
 !! can be evaluated accurately for curved \f$ \mathbf{B}_0 \f$ on serial, MPI,
 !! periodic, revolved-periodic, and \f$ h+p \f$-MG meshes.
+!!
+!! On non-revolved meshes the 3 components decouple and a single cached scalar
+!! Lagrange mass matrix (`oft_lag_getmop`, ~1/9 the entries of `oft_lag_vgetmop`)
+!! is reused across calls. On revolved-periodic meshes the coupled vector mass
+!! matrix (`oft_lag_vgetmop`) is cached instead to preserve periodic rotations.
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_project_b_vlag(fullin,lag_rep,vlag_rep,b_loc)
+SUBROUTINE xmhd_project_b_vlag(fullin,lag_rep,vlag_rep,b_loc,rtol,warm_start)
 CLASS(fem_interp), INTENT(inout) :: fullin !< Reference field interpolator (packed layout, B in 21:23)
 CLASS(oft_scalar_fem), TARGET, INTENT(inout) :: lag_rep !< Active scalar Lagrange FE representation
 CLASS(oft_fem_comp_type), TARGET, INTENT(inout) :: vlag_rep !< Active 3-component vector Lagrange FE representation
-REAL(r8), TARGET, INTENT(out) :: b_loc(:,:) !< Unpacked nodal magnetic field [lag_rep%ne, 3]
+REAL(r8), TARGET, INTENT(inout) :: b_loc(:,:) !< Unpacked nodal magnetic field [lag_rep%ne, 3] (initial guess if warm_start)
+REAL(r8), OPTIONAL, INTENT(in) :: rtol !< Relative CG tolerance wrt RHS norm (default 1e-12)
+LOGICAL, OPTIONAL, INTENT(in) :: warm_start !< Use incoming b_loc as initial guess (default .FALSE.)
 CLASS(oft_matrix), POINTER :: mop
 CLASS(oft_solver), POINTER :: minv
 CLASS(oft_vector), POINTER :: rhs,sol
@@ -6425,14 +6478,19 @@ REAL(r8), POINTER, CONTIGUOUS :: vtmp(:)
 REAL(r8), ALLOCATABLE :: vectmp(:,:),rop(:)
 INTEGER(i4), ALLOCATABLE :: j_loc(:)
 INTEGER(i4) :: i,jc,m
-REAL(r8) :: det,vol,goptmp(3,4),fulltmp(40)
-LOGICAL :: curved,pm_save
+REAL(r8) :: det,vol,goptmp(3,4),fulltmp(40),tol_loc,rhs_norm
+LOGICAL :: curved,pm_save,is_revolved,use_cache,do_warm
 DEBUG_STACK_PUSH
 NULLIFY(mop,minv,rhs,sol)
-CALL vlag_rep%vec_create(rhs)
-CALL vlag_rep%vec_create(sol)
-CALL rhs%set(0.d0)
-CALL sol%set(0.d0)
+tol_loc=1.d-12
+IF(PRESENT(rtol))tol_loc=rtol
+do_warm=.FALSE.
+IF(PRESENT(warm_start))do_warm=warm_start
+is_revolved=lag_rep%mesh%periodic%revolved
+use_cache=.FALSE.
+IF(ASSOCIATED(oft_xmhd_ops).AND.ASSOCIATED(oft_lagrange))THEN
+  use_cache=ASSOCIATED(oft_lagrange,lag_rep)
+END IF
 !---Integrate <phi_lag, B0> over active level cells
 ALLOCATE(vectmp(3,lag_rep%ne))
 vectmp=0.d0
@@ -6460,40 +6518,110 @@ DO i=1,lag_rep%mesh%nc
 END DO
 DEALLOCATE(j_loc,rop)
 !$omp end parallel
-CALL lagrange_vector_repack(lag_rep,vectmp)
-DO i=1,3
-  CALL rhs%borrow_local(vtmp,OFT_ACCESS_ACCUMULATE,i)
-  vtmp=vectmp(i,:)
-  CALL rhs%release_local(vtmp,OFT_ACCESS_ACCUMULATE,(i==3),i)
-END DO
+!---Build or reuse cached mass matrix and Jacobi-CG solver
+IF(use_cache)THEN
+  IF(.NOT.ASSOCIATED(oft_xmhd_ops%b_proj_mop))THEN
+    IF(is_revolved)THEN
+      CALL oft_lag_vgetmop(vlag_rep,oft_xmhd_ops%b_proj_mop,'none')
+    ELSE
+      CALL oft_lag_getmop(lag_rep,oft_xmhd_ops%b_proj_mop,'none')
+    END IF
+  END IF
+  IF(.NOT.ASSOCIATED(oft_xmhd_ops%b_proj_inv))THEN
+    CALL create_cg_solver(oft_xmhd_ops%b_proj_inv)
+    oft_xmhd_ops%b_proj_inv%A=>oft_xmhd_ops%b_proj_mop
+    oft_xmhd_ops%b_proj_inv%its=-3
+    oft_xmhd_ops%b_proj_inv%pm=.FALSE.
+    CALL create_diag_pre(oft_xmhd_ops%b_proj_inv%pre)
+  END IF
+  mop=>oft_xmhd_ops%b_proj_mop
+  minv=>oft_xmhd_ops%b_proj_inv
+ELSE
+  IF(is_revolved)THEN
+    CALL oft_lag_vgetmop(vlag_rep,mop,'none')
+  ELSE
+    CALL oft_lag_getmop(lag_rep,mop,'none')
+  END IF
+  CALL create_cg_solver(minv)
+  minv%A=>mop
+  minv%its=-3
+  minv%pm=.FALSE.
+  CALL create_diag_pre(minv%pre)
+END IF
+!---Solve mass system(s)
+IF(is_revolved)THEN
+  CALL vlag_rep%vec_create(rhs)
+  CALL vlag_rep%vec_create(sol)
+  CALL rhs%set(0.d0)
+  CALL lagrange_vector_repack(lag_rep,vectmp)
+  DO i=1,3
+    CALL rhs%borrow_local(vtmp,OFT_ACCESS_ACCUMULATE,i)
+    vtmp=vectmp(i,:)
+    CALL rhs%release_local(vtmp,OFT_ACCESS_ACCUMULATE,(i==3),i)
+  END DO
+  rhs_norm=SQRT(MAX(0.d0,rhs%dot(rhs)))
+  IF(rhs_norm==0.d0)THEN
+    b_loc=0.d0
+  ELSE
+    IF(do_warm)THEN
+      CALL lagrange_vector_repack(lag_rep,b_loc,.TRUE.)
+      DO i=1,3
+        CALL sol%restore_local(b_loc(:,i),iblock=i,wait=(i<3))
+      END DO
+    ELSE
+      CALL sol%set(0.d0)
+    END IF
+    minv%rtol=tol_loc
+    minv%atol=MAX(1.d-14,tol_loc*rhs_norm)
+    pm_save=oft_env%pm
+    oft_env%pm=.FALSE.
+    CALL minv%apply(sol,rhs)
+    oft_env%pm=pm_save
+    DO i=1,3
+      vtmp=>b_loc(:,i)
+      CALL sol%get_local(vtmp,iblock=i)
+    END DO
+    CALL lagrange_vector_unpack(lag_rep,b_loc,.TRUE.)
+  END IF
+ELSE
+  CALL lag_rep%vec_create(rhs)
+  CALL lag_rep%vec_create(sol)
+  pm_save=oft_env%pm
+  oft_env%pm=.FALSE.
+  DO i=1,3
+    CALL rhs%set(0.d0)
+    CALL rhs%borrow_local(vtmp,OFT_ACCESS_ACCUMULATE)
+    vtmp=vectmp(i,:)
+    CALL rhs%release_local(vtmp,OFT_ACCESS_ACCUMULATE,.TRUE.)
+    rhs_norm=SQRT(MAX(0.d0,rhs%dot(rhs)))
+    IF(rhs_norm==0.d0)THEN
+      b_loc(:,i)=0.d0
+      CYCLE
+    END IF
+    IF(do_warm)THEN
+      CALL sol%restore_local(b_loc(:,i))
+    ELSE
+      CALL sol%set(0.d0)
+    END IF
+    minv%rtol=tol_loc
+    minv%atol=MAX(1.d-14,tol_loc*rhs_norm)
+    CALL minv%apply(sol,rhs)
+    vtmp=>b_loc(:,i)
+    CALL sol%get_local(vtmp)
+  END DO
+  oft_env%pm=pm_save
+END IF
+!---Clean up temporary vectors (and solver/matrix when uncached)
 DEALLOCATE(vectmp)
-!---Solve vector Lagrange mass matrix via Jacobi-preconditioned CG
-CALL oft_lag_vgetmop(vlag_rep,mop,'none')
-CALL create_cg_solver(minv)
-minv%A=>mop
-minv%its=-3
-minv%rtol=1.d-12
-minv%atol=1.d-14
-minv%pm=.FALSE.
-CALL create_diag_pre(minv%pre)
-pm_save=oft_env%pm
-oft_env%pm=.FALSE.
-CALL minv%apply(sol,rhs)
-oft_env%pm=pm_save
-!---Extract unpacked local nodal values
-DO i=1,3
-  vtmp=>b_loc(:,i)
-  CALL sol%get_local(vtmp,iblock=i)
-END DO
-CALL lagrange_vector_unpack(lag_rep,b_loc,.TRUE.)
-!---Clean up temporary solver, mass matrix, and vectors
-CALL minv%delete(.TRUE.)
-DEALLOCATE(minv)
-CALL mop%delete
-DEALLOCATE(mop)
 CALL rhs%delete
 CALL sol%delete
 DEALLOCATE(rhs,sol)
+IF(.NOT.use_cache)THEN
+  CALL minv%delete(.TRUE.)
+  DEALLOCATE(minv)
+  CALL mop%delete
+  DEALLOCATE(mop)
+END IF
 DEBUG_STACK_POP
 END SUBROUTINE xmhd_project_b_vlag
 end module xmhd
