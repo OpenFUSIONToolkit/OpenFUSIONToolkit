@@ -61,7 +61,8 @@ def test_native_la():
     (bitwise equal to successive add calls) and mdot (against individual dot products) for real
     and complex vectors, boundary condition operators that skip synchronization, complex stitching
     and accumulate access against get_local/restore_local(add=.TRUE.). Also zeroing rows and columns of
-    block matrices with and without keeping diagonal entries.'''
+    block matrices with and without keeping diagonal entries, and concurrent OpenMP add_values /
+    atomic_add_values full_current invalidation and update_slice refresh for real and complex matrices.'''
     assert run_native_la(1)
 
 @pytest.mark.mpi

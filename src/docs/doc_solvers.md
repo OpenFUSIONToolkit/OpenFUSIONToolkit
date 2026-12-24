@@ -203,7 +203,8 @@ In the native backend subdomains are grown in one of two modes (`overlap_mode`):
   and a block contains every DoF of its cells. The cells and the number of blocks per process are
   defined by a cell overlap builder (\ref fem_cell_overlap::oft_fem_cell_overlap
   "oft_fem_cell_overlap") that the physics module or application attaches to the matrix
-  (`cell_ovl`; MUG attaches one to its native Jacobians on every level, with `xmhd_nparts` setting
+  (`cell_ovl`; MUG attaches one to its native Jacobians and Block-Schur sub-block matrices
+  `J_BB`, `S_V`, `J_SS` on every level, with `xmhd_nparts` setting
   the blocks); cell mode aborts if none is attached, and the builder's block count replaces a
   positive `nlocal` (`boverlap` is not supported, and aborts). Blocks may cross process
   boundaries for any number of blocks per process: the union of the blocks of each process is
@@ -253,6 +254,125 @@ been tested with this preconditioner.
 
 The block-Jacobi option `loverlap` is not accepted for the native Schwarz preconditioner (use
 `overlap`). Values given as a list are taken per multigrid level.
+
+\subsection doc_solvers_basic_schur Physics-Based Block-Schur (MUG)
+
+For the 3-D mixed \f$ H(\text{curl}) + \nabla H^1 \f$ xMHD model (\ref xmhd), a physics-based
+Block-Schur preconditioner (\ref xmhd_schur::oft_xmhd_schur_pre "oft_xmhd_schur_pre", following
+Chacon (2008), *Phys. Plasmas* **15**, 056103; see also Lutjens & Luciani (2010), *J. Comput. Phys.*
+**229**, 8130) separates the system into magnetic (\f$ B_c, B_g \f$,
+plus \f$ j_2 \f$ when hyper-resistivity is active), velocity (\f$ V_x, V_y, V_z \f$), and optional
+scalar (\f$ n, T \f$, plus \f$ T_e, n_2 \f$ when active) sub-blocks. The velocity block uses the
+parabolized Schur complement \f$ S_V = J_{VV} + c (\theta \Delta t)^2 W(B_0, p_0) \f$ combining
+the velocity Jacobian \f$ J_{VV} \f$ with the principal (`full = .FALSE.`) symmetric positive
+semidefinite (for non-negative coefficients) parabolized Alfven and acoustic wave operator
+\f$ W(B_0, p_0) \f$ (see \ref xmhd_si_ops), allowing independent sub-block solvers or
+\f$ h+p \f$-multigrid on each physics block with either the native or PETSc linear algebra backend.
+In each cell, the magnetic wave coefficient in \f$ S_V \f$ is attenuated by
+\f$ [1 + \pi^2 \eta (\theta \Delta t) \sum_k |\nabla \xi_k|^2]^{-1} \f$ (scaling by the cell
+inverse-metric trace, independent of polynomial order \f$ p \f$) to avoid over-stiffening \f$ S_V \f$
+in strongly resistive regions on stretched meshes. The approximation \f$ S_V \f$ omits direct
+magnetic-scalar (\f$ J_{BS} \f$, \f$ J_{SB} \f$) coupling and equilibrium current/pressure-gradient
+terms (`full = .FALSE.`). Because \f$ S_V \f$ adds the full velocity Jacobian \f$ J_{VV} \f$ (which
+includes advection, velocity-gradient, and boundary row terms that can break symmetry), the complete
+velocity operator is generally nonsymmetric; use `gmres` for general flows and reserve `cg` for
+cases where both the complete operator and its preconditioner satisfy CG symmetry and
+positive-definiteness assumptions.
+
+\note Because `block_schur` uses iterative sub-block solvers (making the preconditioner slightly
+variable across outer Krylov steps), the outer linear solver must be flexible GMRES (as used by
+OFT's native GMRES driver in MUG); avoid non-flexible PETSc GMRES (`algorithm` 2 or 3) with
+`block_schur`.
+
+**XML Spec:** `<pre type="block_schur">` (inside `<xmhd>`)
+
+| Group        | Description | Type | List |
+|--------------|-------------|------|------|
+| `schur_type` | Block factorization: `lower` (default), `ldu`, `upper`, or `diag` | str | No |
+| `sv_scale`   | Finite non-negative tuning factor \f$ c \f$ on the parabolized Alfven/acoustic term in \f$ S_V \f$ (default `1.0`, matching the parabolized ideal wave Schur complement; values `< 1` can be explored when strong diffusive or parallel thermal-conduction damping weakens the physical wave coupling) | float | No |
+| `b_pre`      | Optional sub-block XML container (`<solver>` or `<pre>`, including `<pre type="mg">` or `<solver type="gmres">` / `<solver type="cg">` wrapping `<pre type="mg">`) for \f$ J_{BB} \f$ | group | No |
+| `v_pre`      | Optional sub-block XML container for \f$ S_V \f$ | group | No |
+| `s_pre`      | Optional sub-block XML container for \f$ J_{SS} \f$ (used when density or temperature advance is active) | group | No |
+
+Each sub-block accepts any standard OFT solver/preconditioner (including `jacobi`, `block_jacobi`,
+`add_schwarz` in graph or cell mode, `mg`, `lu`/`ilu`, and `<single_prec>T</single_prec>` for
+native FP32 direct/ILU sub-solvers). When `<pre type="mg">` is specified on a single-level mesh,
+it falls back to its `<smoother>` (or `<coarse>`) solver. When `<pre type="mg">` is wrapped inside
+`<solver type="gmres">` or `<solver type="cg">` with the PETSc backend enabled, the outer Krylov
+wrapper defaults to OFT's native implementation (`native="T"`) because OFT's multilevel
+preconditioner (`oft_ml_precond`) and non-`oft_petsc_precond` single-level fallbacks (such as a
+`<smoother>` or `<coarse>` `<solver>`) cannot be attached directly to a PETSc KSP; PETSc matrices,
+vectors, smoothers, and coarse solvers are still used inside the multigrid hierarchy. Explicitly
+setting `native="F"` on a PETSc Krylov wrapper around an incompatible `<pre type="mg">` object
+aborts during XML setup. If a sub-block element is omitted, default solvers are used:
+- `b_pre`: GMRES(4) + field-split block-Jacobi ILU for \f$ J_{BB} \f$
+- `s_pre`: GMRES(2) + field-split block-Jacobi ILU for \f$ J_{SS} \f$
+- `v_pre`: multigrid (`create_mlpre`, GMRES smoother) when `nlevels > 1`, or GMRES(4) + block-Jacobi ILU when `nlevels == 1`
+
+For high Alfven CFL numbers (\f$ \mathrm{CFL}_A \gg 10 \f$), `<pre type="block_schur">` can be paired
+with the opt-in semi-implicit velocity inertia options (`xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`
+in `xmhd_options`), trading temporal accuracy and wave phase speed for improved iterative
+conditioning (use with caution alongside two-fluid Hall or gyroviscosity terms, which can be
+distorted by added inertia; see \ref doc_mug_xmhd_eqns_time for accuracy and resolution guidance).
+
+Example configuration with \f$ h+p \f$-multigrid on \f$ S_V \f$:
+```xml
+<xmhd>
+  <pre type="block_schur">
+    <schur_type>lower</schur_type>
+    <b_pre>
+      <solver type="gmres">
+        <its>4</its><nrits>4</nrits>
+        <pre type="block_jacobi">
+          <nlocal>-1</nlocal>
+          <solver type="ilu"></solver>
+        </pre>
+      </solver>
+    </b_pre>
+    <v_pre>
+      <pre type="mg">
+        <smoother direction="both">
+          <solver type="gmres">
+            <its>2</its><nrits>2</nrits>
+            <pre type="block_jacobi">
+              <nlocal>1</nlocal>
+              <solver type="ilu"></solver>
+            </pre>
+          </solver>
+        </smoother>
+        <coarse>
+          <solver type="gmres">
+            <its>20</its><nrits>20</nrits>
+            <pre type="block_jacobi">
+              <nlocal>1</nlocal>
+              <solver type="ilu"></solver>
+            </pre>
+          </solver>
+        </coarse>
+      </pre>
+    </v_pre>
+  </pre>
+</xmhd>
+```
+
+For general 3-D runs, `lower` avoids a second \f$ J_{BB} \f$ solve per outer iteration (use `ldu`
+when \f$ J_{BB} \f$ is solved accurately with a direct LU sub-solver). For double-precision (FP64)
+runs, omitting `<package>` inside `<solver type="ilu">` keeps XML configurations portable across
+both native and PETSc backends; on builds with MKL, `<single_prec>T</single_prec>` requires
+explicitly specifying `<package>native</package>` or `<package>super</package>` (see
+\ref doc_solvers_basic_ilu). When `<pre type="block_schur">` is enabled, coarse-level monolithic
+Jacobians are not allocated or assembled; in matrix-free Newton-Krylov mode (`xmhd_mfnk=T`), the
+fine monolithic Jacobian is skipped as well and only the sparse off-diagonal coupling blocks
+required by `schur_type` (\f$ J_{VB}, J_{VS} \f$ for `lower`, \f$ J_{BV}, J_{SV} \f$ for `upper`,
+both for `ldu`, none for `diag`) are assembled on the finest level, whereas linear and assembled
+nonlinear runs (`xmhd_mfnk=F`) reuse the fine monolithic Jacobian directly to avoid duplicating
+off-diagonal storage. For \f$ h+p \f$-multigrid on \f$ S_V \f$, an iterative coarse solver
+(`GMRES(20)` + `block_jacobi` ILU) avoids distributed-LU memory overhead while matching direct
+coarse solves at large mesh sizes; add `<pre type="mg">` on \f$ J_{BB} \f$ for
+Hall/hyper-resistivity runs or on \f$ J_{SS} \f$ for strong anisotropic thermal conduction. For
+multi-iteration nonlinear solves (\ref xmhd::xmhd_run "xmhd_run"), enabling Eisenstat-Walker
+Choice 2 adaptive linear tolerance forcing (`ew_forcing=T`, with `ew_gamma`, `ew_alpha`, `ew_eta0`,
+`ew_eta_max` in `xmhd_options`) avoids oversolving early Newton steps.
 
 \section doc_solvers_krylov Krylov Solvers
 
