@@ -1087,15 +1087,19 @@ END SUBROUTINE periodic_face_normal
 SUBROUTINE check_revolved_face(face)
 INTEGER(i4), INTENT(in) :: face !< Periodic face index
 INTEGER(i4) :: k
-REAL(r8) :: norm(3),pt(3)
+REAL(r8) :: norm(3),pt(3),fscale
 CALL periodic_face_normal(face,norm)
 IF(ABS(norm(3))>1.d0-1.d-8)RETURN ! Planar periodicity in z
 IF(ABS(norm(1))>1.d-6)CALL oft_abort('Revolved periodic planes must contain the x-axis', &
   'native_set_periodic',__FILE__)
+fscale=0.d0
 DO k=1,mesh%face_np
-    pt=mesh%r(:,mesh%lf(k,face))
-    IF(ABS(DOT_PRODUCT(norm,pt))>1.d-6*magnitude(pt))CALL oft_abort( &
-      'Revolved periodic planes must contain the x-axis','native_set_periodic',__FILE__)
+  fscale=MAX(fscale,magnitude(mesh%r(:,mesh%lf(k,face))))
+END DO
+DO k=1,mesh%face_np
+  pt=mesh%r(:,mesh%lf(k,face))
+  IF(ABS(DOT_PRODUCT(norm,pt))>1.d-6*fscale)CALL oft_abort( &
+    'Revolved periodic planes must contain the x-axis','native_set_periodic',__FILE__)
 END DO
 END SUBROUTINE check_revolved_face
 end subroutine native_set_periodic

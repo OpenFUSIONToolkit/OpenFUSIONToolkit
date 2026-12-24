@@ -695,7 +695,7 @@ end subroutine vzerot_apply
 subroutine lag_vbc_tensor(lag_rep,j_lag,bc_type,nn)
 class(oft_scalar_fem), target, intent(inout) :: lag_rep
 integer(i4), intent(in) :: j_lag !< Local index of Lagrange node
-integer(i4), intent(in) :: bc_type !< Desired BC (1 -> norm, 2-> tang)
+integer(i4), intent(in) :: bc_type !< Desired BC (2 -> norm, 3 -> tang)
 real(r8), intent(out) :: nn(3,3) !< BC tensor (3,3)
 integer(i4) :: i,j
 DEBUG_STACK_PUSH
@@ -724,6 +724,10 @@ IF(lag_rep%global%gbe(j_lag))THEN
       ELSE ! At edge or vertex
         nn=0.d0
       END IF
+    CASE DEFAULT ! Free / non-projected node: identity
+      nn(:,1)=(/1.d0,0.d0,0.d0/)
+      nn(:,2)=(/0.d0,1.d0,0.d0/)
+      nn(:,3)=(/0.d0,0.d0,1.d0/)
   END SELECT
 ELSE
   nn(:,1)=(/1.d0,0.d0,0.d0/)
@@ -732,6 +736,95 @@ ELSE
 END IF
 DEBUG_STACK_POP
 end subroutine lag_vbc_tensor
+!------------------------------------------------------------------------------
+!> Apply projected vector boundary condition tensor to 3-row block of local matrix
+!!
+!! Applies @ref oft_lag_operators::lag_vbc_tensor "lag_vbc_tensor" across all
+!! associated column blocks of rows `row_offset+1:row_offset+3` in `mtmp` for
+!! every cell node with `bc_type(j_lag(jr)) > 1` on the global boundary.
+!------------------------------------------------------------------------------
+SUBROUTINE lag_vbc_local(lag_rep,j_lag,bc_type,mtmp,row_offset)
+CLASS(oft_scalar_fem), TARGET, INTENT(inout) :: lag_rep !< Lagrange FE representation
+INTEGER(i4), INTENT(in) :: j_lag(:) !< Local cell-to-DoF map [lag_rep%nce]
+INTEGER(i4), INTENT(in) :: bc_type(:) !< Per-node BC type (2 -> norm, 3 -> tang; <=1 skipped)
+TYPE(oft_local_mat), INTENT(inout) :: mtmp(:,:) !< Composite local element matrix
+INTEGER(i4), OPTIONAL, INTENT(in) :: row_offset !< Row block offset minus one (default 0, i.e. rows 1:3)
+INTEGER(i4) :: roff,jr,jc,m,nfields
+REAL(r8) :: umat(3,3),uvec(3)
+IF(.NOT.ANY(bc_type(j_lag)>1))RETURN
+roff=0
+IF(PRESENT(row_offset))roff=row_offset
+nfields=SIZE(mtmp,2)
+DO jr=1,lag_rep%nce
+  IF(bc_type(j_lag(jr))<=1)CYCLE
+  IF(.NOT.lag_rep%global%gbe(j_lag(jr)))CYCLE
+  CALL lag_vbc_tensor(lag_rep,j_lag(jr),bc_type(j_lag(jr)),umat)
+  DO m=1,nfields
+    IF(.NOT.ASSOCIATED(mtmp(roff+1,m)%m))CYCLE
+    DO jc=1,SIZE(mtmp(roff+1,m)%m,2)
+      uvec(1)=mtmp(roff+1,m)%m(jr,jc)
+      uvec(2)=mtmp(roff+2,m)%m(jr,jc)
+      uvec(3)=mtmp(roff+3,m)%m(jr,jc)
+      uvec=MATMUL(umat,uvec)
+      mtmp(roff+1,m)%m(jr,jc)=uvec(1)
+      mtmp(roff+2,m)%m(jr,jc)=uvec(2)
+      mtmp(roff+3,m)%m(jr,jc)=uvec(3)
+    END DO
+  END DO
+END DO
+END SUBROUTINE lag_vbc_local
+!------------------------------------------------------------------------------
+!> Enforce vector Lagrange boundary conditions on a 3-component vector block
+!!
+!! Applies the projected BC tensor (@ref oft_lag_operators::lag_vbc_tensor
+!! "lag_vbc_tensor") for `bc_type > 1`, zeros all components for `bc_type == 1`,
+!! and zeros the components normal to the revolution axis (y,z) for `bc_type == -1`.
+!------------------------------------------------------------------------------
+SUBROUTINE lag_vbc_zero(lag_rep,bc_type,vec,ioffset,wait)
+CLASS(oft_scalar_fem), TARGET, INTENT(inout) :: lag_rep !< Lagrange FE representation
+INTEGER(i4), INTENT(in) :: bc_type(:) !< Per-node BC type (-1, 0, 1, 2, 3)
+CLASS(oft_vector), INTENT(inout) :: vec !< Composite vector containing the 3-component block
+INTEGER(i4), OPTIONAL, INTENT(in) :: ioffset !< Block offset minus one (default 0, i.e. blocks 1:3)
+LOGICAL, OPTIONAL, INTENT(in) :: wait !< Defer final `restore_local` assembly? (default `.FALSE.`)
+INTEGER(i4) :: i,j,off
+LOGICAL :: wait_last
+REAL(r8) :: nn(3,3)
+REAL(r8), POINTER, DIMENSION(:) :: vtmp
+REAL(r8), POINTER, DIMENSION(:,:) :: v3tmp
+DEBUG_STACK_PUSH
+off=0
+IF(PRESENT(ioffset))off=ioffset
+wait_last=.FALSE.
+IF(PRESENT(wait))wait_last=wait
+ALLOCATE(v3tmp(lag_rep%ne,3))
+DO i=1,3
+  vtmp=>v3tmp(:,i)
+  CALL vec%get_local(vtmp,iblock=off+i)
+END DO
+CALL lagrange_vector_unpack(lag_rep,v3tmp,.TRUE.)
+IF(ANY(bc_type>1))THEN
+  !$omp parallel do private(j,nn)
+  DO i=1,lag_rep%nbe
+    j=lag_rep%lbe(i)
+    IF(bc_type(j)<=1)CYCLE
+    IF(.NOT.lag_rep%global%gbe(j))CYCLE
+    CALL lag_vbc_tensor(lag_rep,j,bc_type(j),nn)
+    v3tmp(j,:)=MATMUL(nn,v3tmp(j,:))
+  END DO
+END IF
+!$omp parallel do
+DO i=1,lag_rep%ne
+  IF(bc_type(i)==1)v3tmp(i,1)=0.d0
+  IF(ABS(bc_type(i))==1)v3tmp(i,2:3)=0.d0
+END DO
+CALL lagrange_vector_repack(lag_rep,v3tmp,.TRUE.)
+DO i=1,3
+  vtmp=>v3tmp(:,i)
+  CALL vec%restore_local(vtmp,iblock=off+i,wait=(wait_last.OR.(i<3)))
+END DO
+DEALLOCATE(v3tmp)
+DEBUG_STACK_POP
+END SUBROUTINE lag_vbc_zero
 !------------------------------------------------------------------------------
 !> Get diagonal entries for a given boundary condition and desired node in a
 !! Lagrange vector field

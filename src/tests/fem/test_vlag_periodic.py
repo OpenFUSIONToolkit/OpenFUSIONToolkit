@@ -108,6 +108,21 @@ def x_wedge(u, v, w, r_min):
     return [u, r*numpy.cos(theta), r*numpy.sin(theta)]
 
 
+def x_wedge_origin_roundoff(u, v, w, r_min):
+    '''Wedge about the x-axis with machine-epsilon y-roundoff at the origin vertex'''
+    pt = x_wedge(u, v, w, r_min)
+    if u == 0.0 and v == 0.0:
+        pt[1] += 1.E-15
+    return pt
+
+
+def x_wedge_off_axis(u, v, w, r_min):
+    '''Wedge parallel to the x-axis but shifted off it so periodic planes miss the x-axis'''
+    pt = x_wedge(u, v, w, r_min)
+    pt[1] += 0.25
+    return pt
+
+
 def y_wedge(u, v, w, r_min):
     '''Wedge about the y-axis, with the w = 0 face on z = 0'''
     theta = WEDGE_ANGLE*w
@@ -130,7 +145,13 @@ def write_mesh(filename, mapping, cell_type):
 
 
 def periodic_setup(mesh_type, cell_type, order=1, nbase=1, nlevels=1, nproc=1, expect_abort=None):
-    mappings = {'x_wedge': x_wedge, 'y_wedge': y_wedge, 'z_slab': z_slab}
+    mappings = {
+        'x_wedge': x_wedge,
+        'x_wedge_origin_roundoff': x_wedge_origin_roundoff,
+        'x_wedge_off_axis': x_wedge_off_axis,
+        'y_wedge': y_wedge,
+        'z_slab': z_slab
+    }
     os.chdir(test_dir)
     mesh_file = 'periodic_{0}_{1}.h5'.format(mesh_type, cell_type)
     write_mesh(mesh_file, mappings[mesh_type], cell_type)
@@ -265,4 +286,13 @@ def test_planar(cell_type):
 def test_revolved_bad_axis(cell_type):
     '''Revolved periodicity about the y-axis is rejected with an error by native_set_periodic'''
     assert periodic_setup('y_wedge', cell_type, expect_abort='Revolved periodic planes must contain the x-axis')
+    assert not os.path.exists('periodic.results')
+
+
+@pytest.mark.coverage
+def test_revolved_origin_roundoff():
+    '''Revolved periodic face touching the origin tolerates roundoff while off-axis planes still abort'''
+    assert periodic_setup('x_wedge_origin_roundoff', 'tet', order=1)
+    assert check_results(True, EXPECTED_COUNTS[('x_wedge', 'tet')], 'tet')
+    assert periodic_setup('x_wedge_off_axis', 'tet', expect_abort='Revolved periodic planes must contain the x-axis')
     assert not os.path.exists('periodic.results')
