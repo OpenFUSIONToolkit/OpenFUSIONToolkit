@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='us-ascii'?>
 <oft>
   <thincurr>
-    <eta>1.320000E-05</eta>
+    <eta>1.320000E-04</eta>
     <vcoils>
       <coil_set name="C_129" radius="0.005" res_per_len="1.7e-08">
         <coil npts="3923">
