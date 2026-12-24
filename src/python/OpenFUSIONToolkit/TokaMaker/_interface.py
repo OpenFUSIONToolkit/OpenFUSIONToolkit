@@ -222,9 +222,9 @@ tokamaker_plasma_cell_fraction = ctypes_subroutine(oftpy_lib.tokamaker_plasma_ce
 tokamaker_get_refs = ctypes_subroutine(oftpy_lib.tokamaker_get_refs,
     [c_void_p, c_double_ptr_ptr, c_double_ptr_ptr, c_double_ptr_ptr, c_bool_ptr_ptr, c_double_ptr_ptr, c_double_ptr_ptr,  c_double_ptr_ptr, c_bool_ptr_ptr, c_char_p])
 
-# tokamaker_trace_surf(tMaker_ptr,psi_surf,points,npoints,error_str)
+# tokamaker_trace_surf(tMaker_equil_ptr,psi_surf,maxpoints,points,npoints,error_str)
 tokamaker_trace_surf = ctypes_subroutine(oftpy_lib.tokamaker_trace_surf,
-    [c_void_p, c_double, c_double_ptr_ptr, c_int_ptr, c_char_p])
+    [c_void_p, c_double, c_int, ctypes_numpy_array(numpy.float64,2), c_int_ptr, c_char_p])
 
 # tokamaker_trace_fl(tMaker_equil_ptr,psi_start,pt,direction,maxsteps,points,npoints,status,error_str)
 tokamaker_trace_fl = ctypes_subroutine(oftpy_lib.tokamaker_trace_fl,

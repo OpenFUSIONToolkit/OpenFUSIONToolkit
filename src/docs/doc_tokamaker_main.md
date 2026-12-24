@@ -72,6 +72,38 @@ Settings that change the model being solved (eg. free- or fixed-boundary, limite
 are described in:
  - \subpage doc_tokamaker_model_options
 
+\section doc_gs_main_ballooning Ballooning stability
+The infinite-n ideal MHD ballooning stability of any TokaMaker equilibrium with nested flux surfaces can be tested with
+\ref OpenFUSIONToolkit.TokaMaker.ballooning.compute_ballooning_stability "compute_ballooning_stability":
+
+~~~{.py}
+from OpenFUSIONToolkit.TokaMaker.ballooning import compute_ballooning_stability
+results = compute_ballooning_stability(mygs, npsi=40)
+unstable = results['valid'] & ~results['stable']
+print(results['psi_N'][unstable])
+~~~
+
+`stable` means that no instability was found with the settings used. **An unstable surface can be reported as stable**, so
+keep the following in mind:
+
+| Cause | Where it matters | What to do |
+|---|---|---|
+| Testing only \f$ \theta_k = 0 \f$ | Above the first stability boundary, where a surface can look "second stable" at one angle and be unstable at others | Keep the default scan of 16 angles. `ballooning_stable` and `ballooning_eigenvalue` test one angle per call |
+| Too few poloidal turns | Low magnetic shear (near the axis or a minimum in \f$ q \f$), where modes are very wide | Leave `nturns` at its default, which is set from the shear |
+| Nearly zero shear | Very close to a minimum in \f$ q \f$ | Do not rely on the result there. A warning is given if such a surface is reported as stable |
+| Using the sign of `lambda` | Just above the Mercier limit, where `lambda` can still be positive | Use `stable` and `D_I` (\f$ D_I > 0 \f$ is unstable) |
+| Coarse poloidal grid | Low shear or large pressure gradient | Repeat marginal results with a larger `ntheta` |
+| Surfaces that failed | Any | They have `valid` False. Check it, not only `stable` |
+| Modes outside the model | Pedestals, low mode numbers | A stable result does not cover finite-n, resistive or kinetic modes |
+
+The value of `lambda` on a stable surface is not a stability margin. For a margin, find the pressure gradient at which the
+surface becomes unstable using \ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_scale_pressure "ballooning_scale_pressure".
+Also note that `dq/dpsi` is negative for ordinary (positive) shear when \f$ I_p > 0 \f$, as \f$ \psi \f$ decreases outward.
+
+The equations, references and further limits are given in the
+\ref OpenFUSIONToolkit.TokaMaker.ballooning "ballooning module documentation", and \ref doc_tMaker_GPEC_ex1 shows an application
+to a negative triangularity pedestal.
+
 \section doc_gs_main_conv Conventions
  - \subpage doc_tokamaker_current_conventions
 
