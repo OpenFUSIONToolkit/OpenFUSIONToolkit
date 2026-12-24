@@ -116,6 +116,17 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                 gamma_prof, _ = mygs.compute_linear_stability(1.E2,3,False,
                                                               mass_density=np.array([[0.0,2.E3],[0.5,1.E3],[1.0,1.E2]]))
                 prof_warnings = [str(entry.message) for entry in warn_list[n_warn_uniform:]]
+                # `damping_scale` is deprecated: the warning comes before the (invalid) inputs are checked, and must
+                # point to this file, since Python hides deprecation warnings that point to a library
+                damp_warnings = []
+                for obj in (mygs, mygs.copy_eq()):
+                    del warn_list[:]
+                    try:
+                        obj.compute_linear_stability(np.inf,damping_scale=1.0)
+                    except ValueError:
+                        damp_warnings.append([(entry.category is DeprecationWarning) and ('damping_scale' in str(entry.message))
+                                              and (os.path.basename(entry.filename) == os.path.basename(__file__))
+                                              for entry in warn_list])
             # Net change in the plasma-averaged flux relative to its absolute value, for the constrained modes
             # of the inertia (eig_wrapper_inertia) and massless (eig_wrapper) paths
             flux_net = max(_flux_net_fraction(mygs,vecs).max() for vecs in (vec_real,vec_massless,vec_ib))
@@ -145,7 +156,8 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                        'ib_diff': abs(gamma_ib_rho-gamma_ib).max()/abs(gamma_ib).max(),
                        'massless_diff': abs(gamma_massless-gamma_real.real).max()/abs(gamma_massless).max(),
                        'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy),
-                       'n_warn_uniform': n_warn_uniform, 'prof_warnings': prof_warnings, 'flux_net': flux_net,
+                       'n_warn_uniform': n_warn_uniform, 'prof_warnings': prof_warnings,
+                       'damp_warnings': damp_warnings, 'flux_net': flux_net,
                        'bad_inputs': bad_inputs, 'vac_errors': vac_errors}])
             oftpy_dump_cov()
             return
@@ -524,8 +536,9 @@ def test_ITER_stability_inertia(order):
     flux surfaces and the plasma-averaged flux constraint: a realistic density with and without the constraint,
     the massless system with the constraint (with and without the bounding-flux terms), a large uniform density
     (with an oscillating pair), and a density profile peaked on axis, which must give a warning. Also checks the flux
-    constraint on the eigenvectors, and that invalid inputs and a constraint without a plasma are rejected. The heavy
-    cases are regression values (the oscillation frequency differs by 2% between orders 2 and 3)'''
+    constraint on the eigenvectors, that the deprecated `damping_scale` gives a warning, and that invalid inputs and a
+    constraint without a plasma are rejected. The heavy cases are regression values (the oscillation frequency differs
+    by 2% between orders 2 and 3)'''
     exp_dict = {
         'gamma': [12.352, -1.3082, -3.2102, -5.1198, -5.6185],
         'gamma_unconstrained': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
@@ -544,6 +557,7 @@ def test_ITER_stability_inertia(order):
     assert results[0]['n_warn_uniform'] == 0
     assert len(results[0]['prof_warnings']) == 1
     assert 'density profile is experimental' in results[0]['prof_warnings'][0]
+    assert results[0]['damp_warnings'] == [[True], [True]]
     assert results[0]['flux_net'] < 1.E-2
     assert results[0]['ib_diff'] < 1.E-4
     assert results[0]['bad_inputs'] == 9

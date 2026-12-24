@@ -13,6 +13,7 @@ import copy
 import collections
 import ctypes
 import numbers
+import sys
 from warnings import warn
 import numpy
 from ._interface import *
@@ -213,6 +214,20 @@ def _boot_state_message(boot_ops, inputs):
             + (', '.join(kept) if kept else 'none') + '. Run boot_reset() to return them to their defaults.')
 
 
+def _user_stacklevel():
+    r'''! Get the `stacklevel` that attributes a warning raised by the caller to the code outside this module, for
+    methods that are called directly or through a wrapper (Python hides a `DeprecationWarning` attributed to a library)
+
+    @result Value of `stacklevel` for `warn()`
+    '''
+    level = 1
+    frame = sys._getframe(1)
+    while (frame.f_back is not None) and (frame.f_globals.get('__name__') == __name__):
+        frame = frame.f_back
+        level += 1
+    return level
+
+
 def _warn_unconverged_modes(nmissing, nmodes):
     r'''! Warn if an eigenvalue solve did not converge all of the requested modes
 
@@ -221,7 +236,7 @@ def _warn_unconverged_modes(nmissing, nmodes):
     '''
     if nmissing > 0:
         warn("Only {0} of {1} modes converged: the others are returned last, with zero eigenvectors".format(nmodes-nmissing,nmodes),
-             stacklevel=3)
+             stacklevel=_user_stacklevel())
 
 
 class tokamaker_settings:
@@ -2690,7 +2705,7 @@ class TokaMaker():
         eig_vals[:,0] *= -1.0
         return eig_vals, eig_vecs
 
-    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
+    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=None,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
 
         See `TokaMaker_equilibrium.compute_linear_stability` for the plasma inertia model enabled by `mass_density` and the
@@ -2702,9 +2717,8 @@ class TokaMaker():
         @param nmodes Number of modes to compute
         @param include_bounds Include bounding flux terms for constant normalized profiles?
         @param pm Print solver statistics and raw eigenvalues?
-        @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
-                             Plasma inertia (`mass_density`) also limits the growth rate, without a
-                             parameter that affects modes on conductor time scales
+        @param damping_scale Deprecated, use `mass_density` instead. Scale factor for damping term to artificially limit
+                             growth rate (`None` or negative to disable)
         @param mass_density Plasma mass density [kg/m^3] for inertia inside the LCFS: `None` (massless, default), a
                             uniform value (recommended), or a piecewise linear profile [:,2] of
                             (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3]). This is not a number density [m^-3]:
@@ -4386,7 +4400,7 @@ class TokaMaker_equilibrium():
             raise Exception(error_string.value)
         return result.value
 
-    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
+    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=None,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
 
         Without `mass_density` the plasma is massless and the system is \f$ K x = -\gamma M_{\sigma} x \f$, where
@@ -4396,9 +4410,9 @@ class TokaMaker_equilibrium():
         the ideal-wall limit its growth rate grows without bound. Past that limit the growth rate returns with the
         opposite sign, as a strongly damped mode, so an ideally unstable plasma can look stable. Plasma inertia
         (`mass_density`) keeps such modes in the spectrum with a finite growth rate on Alfvenic time scales. This
-        serves the same purpose as `damping_scale` (a plasma resistivity that limits the growth rate), but does not
-        depend on a choice of resistivity or on `omega`. See @ref doc_gs_main_stab for the model, its limits and
-        how to choose between these options.
+        replaces the deprecated `damping_scale` (a plasma resistivity that limits the growth rate), whose result
+        depends on the value chosen and on `omega`. See @ref doc_gs_main_stab for the model, its limits and how to
+        choose options.
 
         With `mass_density`, plasma inertia inside the LCFS is included through the kinetic energy of the motion
         normal to the flux surfaces, \f$ \xi_n = -\delta \psi / |\nabla \psi_0| \f$, and the quadratic problem
@@ -4442,9 +4456,8 @@ class TokaMaker_equilibrium():
         @param nmodes Number of modes to compute
         @param include_bounds Include bounding flux terms for constant normalized profiles?
         @param pm Print solver statistics and raw eigenvalues?
-        @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
-                             Plasma inertia (`mass_density`) also limits the growth rate, without a
-                             parameter that affects modes on conductor time scales
+        @param damping_scale Deprecated, use `mass_density` instead. Scale factor for damping term to artificially limit
+                             growth rate (`None` or negative to disable)
         @param mass_density Plasma mass density [kg/m^3] for inertia inside the LCFS: `None` (massless, default), a
                             uniform value (recommended), or a piecewise linear profile [:,2] of
                             (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3]) with \f$ \hat{\psi} \f$ increasing
@@ -4457,6 +4470,14 @@ class TokaMaker_equilibrium():
                                `mass_density`)
         @result \f$ \gamma \f$ [nmodes] (complex if `mass_density` is set), eigenvectors [nmodes,self._tMaker.np]
         '''
+        if damping_scale is None:
+            damping_scale = -1.0
+        else:
+            warn(
+                "`damping_scale` is deprecated, use `mass_density` instead. This argument will be removed in a future version.",
+                DeprecationWarning,
+                stacklevel=_user_stacklevel()
+            )
         if omega < 0.0:
             raise ValueError("Omega should be positive to search for unstable modes (positive growth rates)")
         if not numpy.isfinite(omega):
@@ -4489,7 +4510,7 @@ class TokaMaker_equilibrium():
             if numpy.ndim(mass_density) > 0:
                 warn("Plasma inertia with a density profile is experimental, use with care. As a reminder, the present "
                      "inertia implementation is not meant to provide accurate growth rates. Its purpose is to limit growth "
-                     "rates, so that modes are not lost when they become ideal-wall unstable.", stacklevel=2)
+                     "rates, so that modes are not lost when they become ideal-wall unstable.", stacklevel=_user_stacklevel())
         eig_vals = numpy.zeros((nmodes,2),dtype=numpy.float64)
         eig_vecs = numpy.zeros((nmodes,self._tMaker.np),dtype=numpy.float64)
         damp_coeff = abs(omega)*damping_scale

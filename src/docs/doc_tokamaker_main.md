@@ -239,8 +239,8 @@ equilibria may keep some. On the ITER test case it removes the only one and chan
 0.2% with `include_bounds=False`. The assumption is weakest where the toroidal field is weak (eg. FRCs and spheromaks).
 
 ### Choosing options
- - Use a uniform `mass_density` to keep modes past the ideal-wall limit in the spectrum. `damping_scale` serves the same
-   purpose through a plasma resistivity, but its result depends on the value chosen and on `omega`.
+ - Use a uniform `mass_density` to keep modes past the ideal-wall limit in the spectrum. It replaces `damping_scale`, which is
+   deprecated: that option uses a plasma resistivity, and its result depends on the value chosen and on `omega`.
  - Set `flux_constraint` to the same value in runs with and without `mass_density` that are compared, since it also changes the
    stable modes.
  - Search with `omega` near the conductor time scales. The many stable oscillations near Alfvenic rates can keep a search there
