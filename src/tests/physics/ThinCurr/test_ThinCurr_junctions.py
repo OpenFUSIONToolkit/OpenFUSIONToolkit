@@ -1101,8 +1101,7 @@ def run_vcoil_switch(path, mp_q):
             tw = ThinCurr(myOFT)
             tw.setup_model(mesh_file=path, xml_filename=xml_file)
             if group == 'icoils':
-                # Names of coils read from XML keep their trailing blanks
-                tw.update_coil_types(vcoils=[name for name in tw.coils if name.strip() == 'C'])
+                tw.update_coil_types(vcoils=['C'])
             tw.compute_Mcoil()
             tw.compute_Lmat()
             tw.compute_Rmat()
