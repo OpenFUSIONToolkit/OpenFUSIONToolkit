@@ -49,11 +49,19 @@ are factored, as by Block Jacobi with one block per task.
 Distributed factorization with `strumpack` requires STRUMPACK built with MPI support (`--strumpack_mpi=1`
 with `build_libs.py`), in which case the STRUMPACK options below also apply.
 
-**XML Spec:** `<solver type="lu">` (or `<solver type="ilu">` for incomplete LU, see \ref doc_solvers_basic_ilu)
+**XML Spec:** `<solver type="lu">` or `<pre type="lu">` (or `<solver type="ilu">` for incomplete LU, see \ref doc_solvers_basic_ilu)
 
 | Group      | Description | Type      | List |
 |------------|-------------|-----------|------|
-| `package`  | Solver package to use: native {super, superd, umfpack, mumps, mkl, lapack, strumpack}, PETSc {petsc, super, superd, umfpack, mumps}. Native default: first available of mkl, strumpack, umfpack, mumps, super, superd; PETSc default: first available of umfpack, mumps, super, superd for `lu` (mumps, superd for matrices distributed over MPI tasks), and `petsc` for `ilu` | str | No |
+| `package`  | Solver package to use: native {super, superd, umfpack, mumps, mkl, lapack, strumpack}, PETSc {petsc, super, superd, umfpack, mumps}. Native default: first available of mkl, strumpack, umfpack, mumps, super, superd; PETSc default: first available in PETSc of umfpack, mumps, super, superd, petsc for `lu` (mumps, superd for matrices distributed over MPI tasks), and `petsc` for `ilu` | str | No |
+
+\note PETSc builds use the 32-bit integer UMFPACK interface, which limits the size of a single factorization
+(see \ref doc_platform_notes_umfpack). For larger factorizations select another package, eg.
+`<package>superd</package>`. For Block Jacobi and Additive Schwarz this is set on the nested LU solver:
+`<pre type="block_jacobi"><solver type="lu"><package>superd</package></solver></pre>`.
+
+\note PETSc's own LU (`petsc`) is only used by default if no other package is available. It does not pivot, so
+it may fail for matrices with small or zero diagonal entries (eg. incompressible flow).
 
 Native only options
 

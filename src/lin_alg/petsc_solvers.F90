@@ -37,30 +37,26 @@ USE petscksp
 IMPLICIT NONE
 #include "local.h"
 #include "oft_petsc.h"
-! Default LU package for local matrices, in the same order as the native solver (see `oft_lu`)
-#if !defined(DEF_LU_PACK) && defined(HAVE_UMFPACK)
+#include "petscconf.h"
+! LU packages are selected from those PETSc was built with (`petscconf.h`), as OFT may find others
+! Default for local matrices, in the same order as the native solver (see `oft_lu`)
+#if defined(PETSC_HAVE_SUITESPARSE)
 #define DEF_LU_PACK "umfpack"
-#endif
-#if !defined(DEF_LU_PACK) && defined(HAVE_MUMPS)
+#elif defined(PETSC_HAVE_MUMPS)
 #define DEF_LU_PACK "mumps"
-#endif
-#if !defined(DEF_LU_PACK) && defined(HAVE_SUPERLU)
+#elif defined(PETSC_HAVE_SUPERLU)
 #define DEF_LU_PACK "super"
-#endif
-#if !defined(DEF_LU_PACK) && defined(HAVE_SUPERLU_DIST)
+#elif defined(PETSC_HAVE_SUPERLU_DIST)
 #define DEF_LU_PACK "superd"
+#else
+#define DEF_LU_PACK "petsc"
 #endif
-#if !defined(DEF_LU_PACK)
-#define DEF_LU_PACK "none"
-#endif
-! Default LU package for matrices distributed over several processes
-#if !defined(DEF_LU_PACK_DIST) && defined(HAVE_MUMPS)
+! Default for matrices distributed over several processes
+#if defined(PETSC_HAVE_MUMPS)
 #define DEF_LU_PACK_DIST "mumps"
-#endif
-#if !defined(DEF_LU_PACK_DIST) && defined(HAVE_SUPERLU_DIST)
+#elif defined(PETSC_HAVE_SUPERLU_DIST)
 #define DEF_LU_PACK_DIST "superd"
-#endif
-#if !defined(DEF_LU_PACK_DIST)
+#else
 #define DEF_LU_PACK_DIST "none"
 #endif
 !------------------------------------------------------------------------------
@@ -122,9 +118,12 @@ end type oft_petsc_diagprecond
 !> PETSc LU factorization/solve
 !------------------------------------------------------------------------------
 type, public, extends(oft_petsc_precond) :: oft_petsc_luprecond
+  TYPE(oft_petsc_factordef) :: pre_factor !< PETSc factor definition
 contains
   !> Setup preconditioner
   procedure :: setup => luprecond_setup
+  !> Setup solver from XML node
+  PROCEDURE :: setup_from_xml => luprecond_setup_xml
 end type oft_petsc_luprecond
 !------------------------------------------------------------------------------
 !> PETSc iLU factorization/solve
@@ -1365,14 +1364,24 @@ LOGICAL, INTENT(in) :: dist !< Flag for local vs distributed solve?
 !---Local variables
 INTEGER(i4) :: ierr
 TYPE(tMat) :: fac_mat
-TYPE(oft_petsc_factordef) :: lu_def
 DEBUG_STACK_PUSH
 !---Basic preconditioner setup
-CALL create_lu_pc(lu_def,pc,dist)
+CALL create_lu_pc(self%pre_factor,pc,dist)
 CALL PCFactorSetUpMatSolverType(pc,ierr)
 CALL PCFactorGetMatrix(pc,fac_mat,ierr)
 DEBUG_STACK_POP
 end subroutine luprecond_setup
+!------------------------------------------------------------------------------
+!> Setup LU factorization preconditioner from XML definition
+!------------------------------------------------------------------------------
+subroutine luprecond_setup_xml(self,solver_node,level)
+CLASS(oft_petsc_luprecond), INTENT(inout) :: self !< Solver object
+TYPE(xml_node), INTENT(in) :: solver_node !< XML element containing solver definition
+INTEGER(i4), OPTIONAL, INTENT(in) :: level !< Level in MG hierarchy (optional)
+DEBUG_STACK_PUSH
+CALL lu_pc_load_xml(self%pre_factor,solver_node,level)
+DEBUG_STACK_POP
+end subroutine luprecond_setup_xml
 !---------------------------------------------------------------------------------
 !> Setup iLU factorization preconditioner
 !---------------------------------------------------------------------------------
@@ -1838,23 +1847,39 @@ SELECT CASE(TRIM(self%type))
   CASE DEFAULT
     CALL oft_abort("Unknown sub solver.","create_lu_pc",__FILE__)
 END SELECT
-!---
+!---Matrices distributed over several processes are only supported by some packages
+IF(dist.AND.(TRIM(self%type)=='lu').AND.(TRIM(package)/='mumps').AND.(TRIM(package)/='superd'))THEN
+  IF(TRIM(package)=='none')THEN
+    CALL oft_abort("LU of a distributed matrix requires PETSc built with MUMPS or SuperLU-DIST; "// &
+      "use Block Jacobi or Additive Schwarz instead","create_lu_pc",__FILE__)
+  ELSE
+    CALL oft_abort('LU package "'//TRIM(package)//'" does not support distributed matrices; use '// &
+      '"mumps" or "superd", or Block Jacobi or Additive Schwarz',"create_lu_pc",__FILE__)
+  END IF
+END IF
+!---Set package, if available in PETSc
 SELECT CASE(TRIM(package))
   CASE('petsc')
     CALL set_solver_package(pc,MATSOLVERPETSC,ierr)
+#ifdef PETSC_HAVE_SUPERLU
   CASE('super')
     CALL set_solver_package(pc,MATSOLVERSUPERLU,ierr)
+#endif
+#ifdef PETSC_HAVE_SUPERLU_DIST
   CASE('superd')
     CALL set_solver_package(pc,MATSOLVERSUPERLU_DIST,ierr)
+#endif
+#ifdef PETSC_HAVE_MUMPS
   CASE('mumps')
     CALL set_solver_package(pc,MATSOLVERMUMPS,ierr)
+#endif
+#ifdef PETSC_HAVE_SUITESPARSE
   CASE('umfpack')
     CALL set_solver_package(pc,MATSOLVERUMFPACK,ierr)
-  CASE('none')
-    CALL oft_abort("No supported LU package available (UMFPACK, MUMPS, SuperLU, or SuperLU-DIST; "// &
-      "MUMPS or SuperLU-DIST for distributed matrices)","create_lu_pc",__FILE__)
+#endif
   CASE DEFAULT
-    CALL oft_abort("Unknown solver package: "//TRIM(package),"create_lu_pc",__FILE__)
+    CALL oft_abort('Solver package "'//TRIM(package)//'" is unknown or not available in PETSc', &
+      "create_lu_pc",__FILE__)
 END SELECT
 DEBUG_STACK_POP
 end subroutine create_lu_pc
@@ -1873,7 +1898,7 @@ DEBUG_STACK_PUSH
 !---
 CALL xml_get_element(solver_node,"type",current_node,ierr)
 IF(ierr==0)CALL oft_xml_abort( &
-  "`type` element is no longer supported; select 'lu' or 'ilu' on the <solver> element", &
+  "`type` element is no longer supported; select 'lu' or 'ilu' on the <solver> or <pre> element", &
   "lu_pc_load_xml",__FILE__)
 !---
 CALL xml_get_element(solver_node,"package",current_node,ierr)
