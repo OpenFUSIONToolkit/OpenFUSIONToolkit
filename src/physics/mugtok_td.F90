@@ -7,7 +7,7 @@ MODULE mugtok_td
 USE oft_base
 USE oft_io, ONLY: xdmf_plot_file, oft_file_exist
 USE oft_quadrature, ONLY: oft_quad_type
-USE oft_mesh_type, ONLY: oft_bmesh, cell_is_curved
+USE oft_mesh_type, ONLY: oft_bmesh, cell_is_curved, oft_asm_plan, mesh_asm_plan
 USE multigrid, ONLY: multigrid_mesh
 USE oft_gauss_quadrature, ONLY: set_quad_1d
 !
@@ -785,16 +785,23 @@ CALL a%get_local(by_weights, 7)
 CALL b%get_local(by_res, 7)
 BLOCK
 LOGICAL :: curved
-INTEGER(i4) :: m, jr
+INTEGER(i4) :: m, jr, ic, ib, ii
 INTEGER(i4), ALLOCATABLE :: cell_dofs(:)
 REAL(r8) :: by, dby(3), jac_mat(3,4), jac_det, int_factor, coords(3), eta1
 REAL(r8), ALLOCATABLE :: basis_vals(:), basis_grads(:,:), by_weights_loc(:), res_loc(:)
-!$omp parallel private(m,jr,curved,cell_dofs,by,dby,jac_mat,jac_det,int_factor,coords,eta1, &
+TYPE(oft_asm_plan), POINTER :: plan
+!---Cells are processed in a conflict-free order (see oft_asm_plan), so that the result
+!---does not depend on the number of threads
+plan=>mesh_asm_plan(mesh)
+!$omp parallel private(i,m,jr,ic,ib,ii,curved,cell_dofs,by,dby,jac_mat,jac_det,int_factor,coords,eta1, &
 !$omp   basis_vals,basis_grads,by_weights_loc,res_loc)
 ALLOCATE(basis_vals(lag_rep%nce), basis_grads(3,lag_rep%nce))
 ALLOCATE(by_weights_loc(lag_rep%nce), cell_dofs(lag_rep%nce), res_loc(lag_rep%nce))
-!$omp do ordered
-DO i=1,mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   !---Only the non-MHD regions (those the MUG solve ignores)
   IF(.NOT.self%parent_sim%mug%ignore_rmask(mesh%reg(i)))CYCLE
   curved=cell_is_curved(mesh,i)
@@ -824,13 +831,13 @@ DO i=1,mesh%nc
         + dt*eta1*DOT_PRODUCT(basis_grads(:,jr),dby)*int_factor/(coords(1)+gs_epsilon)
     END DO
   END DO
-  !---Add local values to the full residual vector
-  !$omp ordered
+  !---Add local values to the full residual vector (no other thread writes these entries)
   DO jr=1,lag_rep%nce
-    !$omp atomic
     by_res(cell_dofs(jr)) = by_res(cell_dofs(jr)) + res_loc(jr)
   END DO
-  !$omp end ordered
+END DO
+END DO
+!$omp end do
 END DO
 DEALLOCATE(basis_vals,basis_grads,by_weights_loc,cell_dofs,res_loc)
 !$omp end parallel

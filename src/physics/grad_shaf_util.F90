@@ -26,7 +26,7 @@ USE oft_blag_operators, ONLY: oft_blag_project, oft_lag_brinterp, oft_lag_bginte
   oft_blag_vproject
 USE tracing_2d, ONLY: active_tracer, tracinginv_fs, set_tracer
 USE mhd_utils, ONLY: mu0
-USE oft_gs, ONLY: gs_factory, flux_func, gs_dflux, gs_itor_nl, gs_test_bounds, gs_b_interp, &
+USE oft_gs, ONLY: gs_factory, gs_blk_cells, flux_func, gs_dflux, gs_itor_nl, gs_test_bounds, gs_b_interp, &
   gsinv_interp, gs_psi2r, gs_psi2pt, gs_epsilon, gs_update_bounds, gs_bcrosskappa, qprof_backend, gs_fpol, gs_ffprim_pprime, &
   gs_trace_tol, gs_plasma_cell_quad, gs_plasma_rule_setup
 USE oft_gs_contour, ONLY: gs_rays_contour
@@ -224,12 +224,13 @@ real(8), intent(out) :: bp_vol !< \f$ \int B_p^2 dV \f$
 type(oft_lag_brinterp) :: psi_eval,bcross_kappa_fun
 type(oft_lag_bginterp) :: psi_geval
 real(8) :: itor_loc,goptmp(3,3),v,psitmp(1),gpsitmp(3),fpsi
-real(8) :: pt(3),curr_cent(2),Btor,Bpol(2),pani(2),bcross_kappa(1)
+real(8) :: pt(3),curr_cent(2),Btor,Bpol(2),pani(2),bcross_kappa(1),sums_b(8)
+REAL(r8), ALLOCATABLE :: sums_blk(:,:)
 REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
 REAL(r8), POINTER, DIMENSION(:,:) :: qpts
 REAL(r8), POINTER, DIMENSION(:) :: qwts
 integer(4) :: i,m
-INTEGER(i4) :: nq,ncut_max,rule
+INTEGER(i4) :: nq,ncut_max,rule,ib,nblk
 LOGICAL :: clipped
 class(oft_bmesh), pointer :: smesh
 type(gs_factory), pointer :: device
@@ -247,20 +248,18 @@ ELSE
   NULLIFY(bcross_kappa_fun%u)
 END IF
 !---
-itor = 0.d0
-centroid = 0.d0
-pvol = 0.d0
-vol = 0.d0
-dflux = 0.d0
-tflux = 0.d0
-bp_vol = 0.d0
 CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
-!$omp parallel private(m,goptmp,v,psitmp,gpsitmp,pt,itor_loc,fpsi,Btor,Bpol,bcross_kappa,pani,cut_pts,cut_wts,qpts,qwts,nq) &
-!$omp reduction(+:itor) reduction(+:centroid) reduction(+:pvol) reduction(+:vol) reduction(+:dflux) &
-!$omp reduction(+:tflux) reduction(+:bp_vol)
+!---Sum over blocks of cells, then over blocks in order (independent of thread count)
+!---sums_b = [itor, centroid(2), pvol, vol, tflux, bp_vol, dflux]
+nblk=(smesh%nc+gs_blk_cells-1)/gs_blk_cells
+ALLOCATE(sums_blk(8,nblk))
+!$omp parallel private(i,m,goptmp,v,psitmp,gpsitmp,pt,itor_loc,fpsi,Btor,Bpol,bcross_kappa,pani,cut_pts,cut_wts,qpts,qwts,nq) &
+!$omp private(sums_b)
 allocate(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
-!$omp do
-do i=1,smesh%nc
+!$omp do schedule(dynamic,1)
+DO ib=1,nblk
+sums_b=0.d0
+do i=(ib-1)*gs_blk_cells+1,MIN(ib*gs_blk_cells,smesh%nc)
   IF(smesh%reg(i)/=1)CYCLE
   CALL gs_plasma_cell_quad(self,i,rule,psi_eval%vals,cut_pts,cut_wts,nq,qpts,qwts)
   do m=1,nq
@@ -285,21 +284,21 @@ do i=1,smesh%nc
       ELSE
         itor_loc = itor_loc + self%p_scale*pt(1)*self%P%Fp(psitmp(1))
       END IF
-      itor = itor + itor_loc*v*qwts(m)
-      centroid = centroid + itor_loc*pt(1:2)*v*qwts(m)
-      pvol = pvol + (self%p_scale*self%P%F(psitmp(1)))*v*qwts(m)*pt(1)
-      vol = vol + v*qwts(m)*pt(1)
+      sums_b(1) = sums_b(1) + itor_loc*v*qwts(m)
+      sums_b(2:3) = sums_b(2:3) + itor_loc*pt(1:2)*v*qwts(m)
+      sums_b(4) = sums_b(4) + (self%p_scale*self%P%F(psitmp(1)))*v*qwts(m)*pt(1)
+      sums_b(5) = sums_b(5) + v*qwts(m)*pt(1)
       !---Compute total toroidal Field
       IF(self%mode==0)THEN
         Btor = (self%ffp_scale*fpsi + self%I%f_offset)/(pt(1)+gs_epsilon)
       ELSE
         Btor = (SIGN(1.d0,self%I%f_offset)*SQRT(self%ffp_scale*fpsi + self%I%f_offset**2))/(pt(1)+gs_epsilon)
       END IF
-      tflux = tflux + Btor*v*qwts(m)
+      sums_b(6) = sums_b(6) + Btor*v*qwts(m)
       !---Compute internal inductance
       call psi_geval%interp(i,qpts(:,m),goptmp,gpsitmp)
       Bpol = [gpsitmp(1),gpsitmp(2)]/(pt(1)+gs_epsilon)
-      bp_vol = bp_vol + SUM(Bpol**2)*v*qwts(m)*pt(1)
+      sums_b(7) = sums_b(7) + SUM(Bpol**2)*v*qwts(m)*pt(1)
       !---Compute differential toroidal Field
       IF(self%mode==0)THEN
         Btor = self%ffp_scale*fpsi/pt(1)
@@ -307,12 +306,26 @@ do i=1,smesh%nc
         Btor = (SIGN(1.d0,self%I%f_offset)*SQRT(self%ffp_scale*fpsi + self%I%f_offset**2) &
         - self%I%f_offset)/pt(1)
       END IF
-      dflux = dflux + Btor*v*qwts(m)
+      sums_b(8) = sums_b(8) + Btor*v*qwts(m)
     END IF
   end do
 end do
+sums_blk(:,ib)=sums_b
+END DO
 deallocate(cut_pts,cut_wts)
 !$omp end parallel
+sums_b=0.d0
+DO ib=1,nblk
+  sums_b=sums_b+sums_blk(:,ib)
+END DO
+DEALLOCATE(sums_blk)
+itor=sums_b(1)
+centroid=sums_b(2:3)
+pvol=sums_b(4)
+vol=sums_b(5)
+tflux=sums_b(6)
+bp_vol=sums_b(7)
+dflux=sums_b(8)
 centroid = centroid/itor
 bp_vol=2*pi*bp_vol
 !

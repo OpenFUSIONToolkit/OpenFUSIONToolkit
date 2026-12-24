@@ -14,7 +14,7 @@
 MODULE oft_gs_td
 USE oft_base
 USE oft_sort, ONLY: sort_array, search_array
-USE oft_mesh_type, ONLY: oft_bmesh, bmesh_findcell
+USE oft_mesh_type, ONLY: oft_bmesh, bmesh_findcell, oft_asm_plan, mesh_asm_plan
 USE oft_mesh_local_util, ONLY: mesh_local_findedge
 USE oft_quadrature, ONLY: oft_quad_type
 USE oft_gauss_quadrature, ONLY: set_quad_1d
@@ -489,15 +489,16 @@ subroutine apply_rhs(self,a,b)
 class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
 class(oft_vector), target, intent(inout) :: a !< Source field
 class(oft_vector), intent(inout) :: b !< Result of metric function
-integer(i4) :: i,m,jr,jc
+integer(i4) :: i,m,jr,jc,ic,ib,ii
 integer(i4), allocatable :: j(:)
 real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),eta_tmp,psi_tmp,eta_source,psi_lim,psi_max,cond_norm
 real(8) :: max_tmp,lim_tmp,vcont_val,nturns
-real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),vals_loc(:),reg_source(:)
+real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),vals_loc(:),reg_source(:),coil_blk(:,:)
 real(r8), pointer, dimension(:) :: pol_vals,rhs_vals
 logical :: curved
 CLASS(oft_bmesh), POINTER :: mesh
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 mesh=>self%gs_device%mesh
 lag_rep=>self%gs_device%fe_rep
@@ -537,11 +538,20 @@ END IF
 !------------------------------------------------------------------------------
 ! Operator integration
 !------------------------------------------------------------------------------
-!$omp parallel private(j,vals_loc,rop,gop,det,curved,goptmp,m,vol,jr,jc,pt,eta_tmp,psi_tmp,eta_source,nturns,cond_norm)
+!---Cells are processed in a conflict-free order (see oft_asm_plan), so that the result
+!---does not depend on the number of threads
+plan=>mesh_asm_plan(mesh)
+ALLOCATE(coil_blk(self%gs_device%ncoils,plan%nblocks)) ! Coil terms by plan block
+coil_blk=0.d0
+!$omp parallel private(i,j,vals_loc,rop,gop,det,curved,goptmp,m,vol,jr,jc,pt,eta_tmp,psi_tmp,eta_source,nturns,cond_norm, &
+!$omp ic,ib,ii)
 allocate(j(lag_rep%nce),vals_loc(lag_rep%nce+self%gs_device%ncoils)) ! Local DOF and matrix indices
 allocate(rop(lag_rep%nce),gop(3,lag_rep%nce)) ! Reconstructed gradient operator
-!$omp do schedule(static)
-do i=1,mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+    i=plan%lcell(ii)
     !---Skip cell if in 'ignore' region
     IF(self%gs_device%ignore_rmask(mesh%reg(i))) CYCLE
     IF(mesh%reg(i)==1)CYCLE
@@ -582,18 +592,28 @@ do i=1,mesh%nc
             END IF
         END DO
     end do
+    !---Add to global vector (no other thread writes these entries)
     do jr=1,lag_rep%nce
-        !$omp atomic
         rhs_vals(j(jr)) = rhs_vals(j(jr)) + vals_loc(jr)
     end do
     do jr=1,self%gs_device%ncoils
         IF(self%gs_device%Rcoils(jr)<=0.d0)CYCLE
-        !$omp atomic
-        rhs_vals(lag_rep%ne+jr) = rhs_vals(lag_rep%ne+jr) + vals_loc(lag_rep%nce+jr)
+        coil_blk(jr,ib) = coil_blk(jr,ib) + vals_loc(lag_rep%nce+jr)
     end do
-end do
+END DO
+END DO
+!$omp end do
+END DO
 deallocate(j,vals_loc,rop,gop)
 !$omp end parallel
+!---Sum coil terms in block order
+DO ib=1,plan%nblocks
+    DO jr=1,self%gs_device%ncoils
+        IF(self%gs_device%Rcoils(jr)<=0.d0)CYCLE
+        rhs_vals(lag_rep%ne+jr) = rhs_vals(lag_rep%ne+jr) + coil_blk(jr,ib)
+    END DO
+END DO
+DEALLOCATE(coil_blk)
 DO i=1,lag_rep%nbe
     rhs_vals(lag_rep%lbe(i))=pol_vals(lag_rep%lbe(i))
 END DO
@@ -681,11 +701,12 @@ subroutine apply_mfop(self,a,b)
 class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
 class(oft_vector), target, intent(inout) :: a !< Source field
 class(oft_vector), intent(inout) :: b !< Result of metric function
-integer(i4) :: i,m,jr,jc,cell
+integer(i4) :: i,m,jr,jc,cell,ic,ib,ii
 integer(i4), allocatable :: j(:)
 real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),alam_new,psi_tmp,diag(3),f(3),vcont_val
 real(r8) :: dpsi_tmp(2),p_source,f_source,psi_lim,psi_max,eta_source,max_tmp,lim_tmp
-real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),vals_loc(:,:)
+real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),vals_loc(:,:),diag_blk(:,:)
+real(r8) :: diag_b(3)
 real(r8), pointer, dimension(:) :: pol_vals,rhs_vals,alam_vals
 class(oft_vector), pointer :: ptmp
 type(oft_lag_brinterp) :: psi_interp
@@ -698,6 +719,7 @@ LOGICAL :: clipped
 type(oft_timer) :: mytimer
 CLASS(oft_bmesh), POINTER :: mesh
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 mesh=>self%gs_device%mesh
 lag_rep=>self%gs_device%fe_rep
@@ -733,15 +755,22 @@ alam_vals=0.d0
 diag=0.d0
 !---Rule for the plasma integrals at the LCFS, as in the static source (gs_source)
 CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
-!$omp parallel private(j,vals_loc,rop,gop,det,curved,goptmp,m,vol,jr,jc,pt, &
-!$omp psi_tmp,dpsi_tmp,p_source,f_source,eta_source,in_bounds,cut_pts,cut_wts,qpts,qwts,nq) &
-!$omp reduction(+:diag)
+!---Cells are processed in a conflict-free order (see oft_asm_plan) and the integrals are
+!---summed by block, so that the result does not depend on the number of threads
+plan=>mesh_asm_plan(mesh)
+ALLOCATE(diag_blk(3,plan%nblocks))
+diag_blk=0.d0
+!$omp parallel private(i,j,vals_loc,rop,gop,det,curved,goptmp,m,vol,jr,jc,pt, &
+!$omp psi_tmp,dpsi_tmp,p_source,f_source,eta_source,in_bounds,cut_pts,cut_wts,qpts,qwts,nq,ic,ib,ii,diag_b)
 allocate(j(lag_rep%nce),vals_loc(lag_rep%nce,2)) ! Local DOF and matrix indices
 allocate(rop(lag_rep%nce),gop(3,lag_rep%nce)) ! Reconstructed gradient operator
 ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
-!$omp do schedule(static)
-!ordered
-do i=1,mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+diag_b=0.d0
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+    i=plan%lcell(ii)
     IF(mesh%reg(i)/=1)CYCLE
     !---Get local to global DOF mapping
     call lag_rep%ncdofs(i,j)
@@ -763,23 +792,29 @@ do i=1,mesh%nc
         !---Compute local matrix contributions
         p_source=self%p_scale*pt(1)*self%P%Fp(psi_tmp)
         f_source=self%f_scale*0.5d0*self%F%fp(psi_tmp)/(pt(1)+gs_epsilon)
-        diag=diag+[f_source,p_source,self%p_scale*self%P%F(psi_tmp)*pt(1)]*det
+        diag_b=diag_b+[f_source,p_source,self%p_scale*self%P%F(psi_tmp)*pt(1)]*det
         do jr=1,lag_rep%nce
             vals_loc(jr,1) = vals_loc(jr,1) - rop(jr)*self%dt*p_source*det
             vals_loc(jr,2) = vals_loc(jr,2) - rop(jr)*self%dt*f_source*det
         end do
     end do !eta_source=psi_tmp*det/eta_tmp/(pt(1)+gs_epsilon)
-    !!$omp ordered
+    !---Add to global vectors (no other thread writes these entries)
     do jr=1,lag_rep%nce
-        !$omp atomic
         rhs_vals(j(jr)) = rhs_vals(j(jr)) + vals_loc(jr,1)
-        !$omp atomic
         alam_vals(j(jr)) = alam_vals(j(jr)) + vals_loc(jr,2)
     end do
-    !!$omp end ordered
-end do
+END DO
+diag_blk(:,ib)=diag_b
+END DO
+!$omp end do
+END DO
 deallocate(j,vals_loc,rop,gop,cut_pts,cut_wts)
 !$omp end parallel
+!---Sum integrals in block order
+DO ib=1,plan%nblocks
+    diag=diag+diag_blk(:,ib)
+END DO
+DEALLOCATE(diag_blk)
 DO i=1,lag_rep%nbe
     rhs_vals(lag_rep%lbe(i))=0.d0
     alam_vals(lag_rep%lbe(i))=0.d0
@@ -992,7 +1027,7 @@ subroutine build_jop(self,mat,a)
 class(oft_tmaker_td_mfop), target, intent(inout) :: self
 class(tMaker_td_mat), intent(inout) :: mat
 class(oft_vector), target, intent(inout) :: a
-integer(i4) :: i,m,jr,jc,cell
+integer(i4) :: i,m,jr,jc,cell,ic,ib,ii
 integer(i4), allocatable :: j(:)
 real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),gs_source,ftmp(3)
 real(r8) :: psi_lim,psi_max,psi_tmp,max_tmp,lim_tmp,psi_norm,vcont_val
@@ -1009,6 +1044,7 @@ CLASS(oft_vector), POINTER :: oft_lag_vec
 type(oft_timer) :: mytimer
 CLASS(oft_bmesh), POINTER :: mesh
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 !CALL build_vac_op(mat)
 !RETURN
@@ -1081,15 +1117,20 @@ CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
 !------------------------------------------------------------------------------
 ! Operator integration
 !------------------------------------------------------------------------------
-!$omp parallel private(j,rop,det,lop,curved,goptmp,m,vol,jc,jr,pt,psi_tmp, &
-!$omp in_bounds,gs_source,lim_loc,ax_loc,cut_pts,cut_wts,qpts,qwts,nq)
+!---Cells are processed in a conflict-free order (see oft_asm_plan), so that the result
+!---does not depend on the number of threads
+plan=>mesh_asm_plan(mesh)
+!$omp parallel private(i,j,rop,det,lop,curved,goptmp,m,vol,jc,jr,pt,psi_tmp, &
+!$omp in_bounds,gs_source,lim_loc,ax_loc,cut_pts,cut_wts,qpts,qwts,nq,ic,ib,ii)
 allocate(j(lag_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(lag_rep%nce))
 allocate(lop(lag_rep%nce,lag_rep%nce),lim_loc(lag_rep%nce),ax_loc(lag_rep%nce))
 ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
-!$omp do schedule(static)
-!ordered
-do i=1,mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+    i=plan%lcell(ii)
     IF(mesh%reg(i)/=1)CYCLE ! Plasma terms only (vacuum and conductor terms are in vac_op)
     !---Get local to global DOF mapping
     call lag_rep%ncdofs(i,j)
@@ -1161,19 +1202,18 @@ do i=1,mesh%nc
             ax_loc(jr)=0.d0
         END IF
     END DO
-    !---Add local values to global matrix
-    !!$omp ordered
-    call mat%mat%atomic_add_values(j,j,lop,lag_rep%nce,lag_rep%nce)
+    !---Add local values to global matrix (no other thread writes these rows)
+    CALL mat%mat%add_values(j,j,lop,lag_rep%nce,lag_rep%nce)
     DO jc=1,lag_rep%nce
     DO jr=1,lag_rep%nce
-        !$omp atomic
         mat%lim_vals(j(jr),jc)=mat%lim_vals(j(jr),jc)+lim_loc(jr)*lim_weights(jc)
-        !$omp atomic
         mat%ax_vals(j(jr),jc)=mat%ax_vals(j(jr),jc)+ax_loc(jr)*ax_weights(jc)
     END DO
     END DO
-    !!$omp end ordered
-end do
+END DO
+END DO
+!$omp end do
+END DO
 deallocate(j,rop,lop,lim_loc,ax_loc,cut_pts,cut_wts)
 !$omp end parallel
 DEALLOCATE(pol_vals,lim_weights,ax_weights)
@@ -1216,7 +1256,7 @@ class(oft_vector), target, intent(inout) :: a
 real(8), intent(in) :: sigma
 LOGICAL, INTENT(in) :: include_bounds
 real(8), intent(in) :: sigma_plasma
-integer(i4) :: i,m,jr,jc,rowtmp(1),lim_node,ax_node,cell,nnonaxi
+integer(i4) :: i,m,jr,jc,rowtmp(1),lim_node,ax_node,cell,nnonaxi,ic,ib,ii
 integer(i4), allocatable :: j(:),bnd_nodes(:)
 real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),eta_source,gs_source,ax_tmp,ftmp(3)
 real(r8) :: psi_lim,psi_max,psi_tmp,max_tmp,lim_tmp,psi_norm,lim_source,ax_source
@@ -1226,6 +1266,8 @@ logical :: curved,in_bounds
 integer(i4), allocatable, dimension(:) :: dense_flag
 real(r8), pointer, dimension(:) :: eta_vals,pol_vals,lim_vals,ax_vals,nonaxi_tmp
 real(r8), pointer, dimension(:,:) :: nonaxi_vals
+real(r8), allocatable, dimension(:,:) :: nonaxi_area
+TYPE(oft_asm_plan), POINTER :: plan
 type(oft_1d_int), pointer, dimension(:) :: bc_nodes
 REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
 REAL(r8), POINTER, DIMENSION(:,:) :: qpts
@@ -1369,9 +1411,14 @@ psi_norm=self%gs_equil%plasma_bounds(2)-self%gs_equil%plasma_bounds(1)
 !------------------------------------------------------------------------------
 ! Operator integration
 !------------------------------------------------------------------------------
+!---Cells are processed in a conflict-free order (see oft_asm_plan), so that the result
+!---does not depend on the number of threads
+plan=>mesh_asm_plan(smesh)
 IF(nnonaxi>0)THEN
     ALLOCATE(nonaxi_vals(self%gs_device%region_info%block_max+1,nnonaxi))
     nonaxi_vals=0.d0
+    ALLOCATE(nonaxi_area(nnonaxi,plan%nblocks)) ! Region areas by plan block
+    nonaxi_area=0.d0
 END IF
 !---Rule for the plasma integrals at the LCFS, as in the equilibrium (gs_source)
 CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
@@ -1380,7 +1427,7 @@ CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
 IF(clipped.AND.include_bounds)CALL set_quad_1d(lcfs_quad,lag_rep%order+2)
 !$omp parallel private(j,rop,gop,det,lhs_vals,rhs_vals,curved,goptmp,m,vol,jc,jr,pt,psi_tmp, &
 !$omp in_bounds,eta_source,gs_source,lim_loc,lim_source,ax_source,ax_loc,nonaxi_tmp, &
-!$omp cut_pts,cut_wts,qpts,qwts,nq,lcfs_pts,lcfs_wts,lcfs_src,nlcfs,kv,jv)
+!$omp cut_pts,cut_wts,qpts,qwts,nq,lcfs_pts,lcfs_wts,lcfs_src,nlcfs,kv,jv,i,ic,ib,ii)
 allocate(j(lag_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(lag_rep%nce),gop(3,lag_rep%nce)) ! Reconstructed gradient operator
 allocate(lhs_vals(lag_rep%nce,lag_rep%nce),lim_loc(lag_rep%nce))
@@ -1388,9 +1435,11 @@ allocate(rhs_vals(lag_rep%nce,lag_rep%nce),ax_loc(lag_rep%nce))
 IF(nnonaxi>0)allocate(nonaxi_tmp(lag_rep%nce))
 ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 IF(clipped.AND.include_bounds)ALLOCATE(lcfs_pts(3,lcfs_quad%np),lcfs_wts(lcfs_quad%np))
-!$omp do schedule(static)
-!ordered
-do i=1,lag_rep%mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+    i=plan%lcell(ii)
     ! IF(smesh%reg(i)==1)CYCLE
     !---Get local to global DOF mapping
     call lag_rep%ncdofs(i,j)
@@ -1436,9 +1485,8 @@ do i=1,lag_rep%mesh%nc
             END IF
         end do
         IF(nnonaxi>0.AND.self%gs_device%region_info%reg_map(smesh%reg(i))>0)THEN
-            !$omp atomic
-            nonaxi_vals(self%gs_device%region_info%block_max+1,self%gs_device%region_info%reg_map(smesh%reg(i))) = &
-              nonaxi_vals(self%gs_device%region_info%block_max+1,self%gs_device%region_info%reg_map(smesh%reg(i))) + det
+            nonaxi_area(self%gs_device%region_info%reg_map(smesh%reg(i)),ib) = &
+              nonaxi_area(self%gs_device%region_info%reg_map(smesh%reg(i)),ib) + det
         END IF
     end do
     !---Plasma source terms with cut cells: points of the plasma part of the cell. Where psi is at or below
@@ -1515,30 +1563,37 @@ do i=1,lag_rep%mesh%nc
         END IF
     END DO
     lhs_vals=lhs_vals-sigma*rhs_vals
-    !---Add local values to global matrix
-    !!$omp ordered
-    call rhs_mat%atomic_add_values(j,j,rhs_vals,lag_rep%nce,lag_rep%nce)
-    call lhs_mat%atomic_add_values(j,j,lhs_vals,lag_rep%nce,lag_rep%nce)
+    !---Add local values to global matrix (no other thread writes these rows)
+    CALL rhs_mat%add_values(j,j,rhs_vals,lag_rep%nce,lag_rep%nce)
+    CALL lhs_mat%add_values(j,j,lhs_vals,lag_rep%nce,lag_rep%nce)
     DO jr=1,lag_rep%nce
-        !$omp atomic
         lim_vals(j(jr))=lim_vals(j(jr))+lim_loc(jr)
-        !$omp atomic
         ax_vals(j(jr))=ax_vals(j(jr))+ax_loc(jr)
     END DO
     IF(nnonaxi>0.AND.self%gs_device%region_info%reg_map(smesh%reg(i))>0)THEN
         DO jr=1,lag_rep%nce
-          !$omp atomic
           nonaxi_vals(self%gs_device%region_info%node_mark(smesh%reg(i),j(jr)),self%gs_device%region_info%reg_map(smesh%reg(i))) = &
             nonaxi_vals(self%gs_device%region_info%node_mark(smesh%reg(i),j(jr)),self%gs_device%region_info%reg_map(smesh%reg(i))) &
             + nonaxi_tmp(jr)
         END DO
     END IF
-    !!$omp end ordered
-end do
+END DO
+END DO
+!$omp end do
+END DO
 IF(nnonaxi>0)THEN
+    !---Sum region areas in block order
+    !$omp single
+    DO ib=1,plan%nblocks
+        nonaxi_vals(self%gs_device%region_info%block_max+1,:)=nonaxi_vals(self%gs_device%region_info%block_max+1,:) &
+          +nonaxi_area(:,ib)
+    END DO
+    !$omp end single
+    DO ic=1,plan%ncolors
     !$omp do schedule(dynamic,1)
-    !ordered
-    do i=1,lag_rep%mesh%nc
+    DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+    DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+        i=plan%lcell(ii)
         IF(self%gs_device%region_info%reg_map(smesh%reg(i))==0)CYCLE
         !---Get local to global DOF mapping
         call lag_rep%ncdofs(i,j)
@@ -1555,15 +1610,16 @@ IF(nnonaxi>0)THEN
         lim_loc=-lim_loc/nonaxi_vals(self%gs_device%region_info%block_max+1,self%gs_device%region_info%reg_map(smesh%reg(i)))
         !---Add local values to global matrix
         m=self%gs_device%region_info%reg_map(smesh%reg(i))
-        !!$omp ordered
         do jc=1,lag_rep%nce
-            call rhs_mat%atomic_add_values(j(jc:jc),self%gs_device%region_info%noaxi_nodes(m)%v, &
+            CALL rhs_mat%add_values(j(jc:jc),self%gs_device%region_info%noaxi_nodes(m)%v, &
               lim_loc(jc)*nonaxi_vals(:,m),1,self%gs_device%region_info%noaxi_nodes(m)%n)
-            call lhs_mat%atomic_add_values(j(jc:jc),self%gs_device%region_info%noaxi_nodes(m)%v, &
+            CALL lhs_mat%add_values(j(jc:jc),self%gs_device%region_info%noaxi_nodes(m)%v, &
               -sigma*lim_loc(jc)*nonaxi_vals(:,m),1,self%gs_device%region_info%noaxi_nodes(m)%n)
         end do
-        !!$omp end ordered
-    end do
+    END DO
+    END DO
+    !$omp end do
+    END DO
 END IF
 deallocate(j,rop,gop,lhs_vals,lim_loc,ax_loc,rhs_vals,cut_pts,cut_wts)
 IF(nnonaxi>0)deallocate(nonaxi_tmp)
@@ -1571,7 +1627,7 @@ IF(clipped.AND.include_bounds)DEALLOCATE(lcfs_pts,lcfs_wts)
 !$omp end parallel
 IF(clipped.AND.include_bounds)CALL lcfs_quad%delete()
 DEALLOCATE(pol_vals)
-IF(nnonaxi>0)DEALLOCATE(nonaxi_vals)
+IF(nnonaxi>0)DEALLOCATE(nonaxi_vals,nonaxi_area)
 IF(include_bounds)THEN
   ALLOCATE(j(1),lhs_vals(1,1))
   DO jr=1,lag_rep%nce

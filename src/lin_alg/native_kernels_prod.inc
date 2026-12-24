@@ -58,6 +58,10 @@ CONTAINS
 !! `nw=0` all entries are owned. Only owned entries are summed, rather than summing
 !! all entries and subtracting the shared ones, which avoids catastrophic
 !! cancellation when shared entries dominate. No reduction across processes.
+!!
+!! The sum is deterministic: a partial is computed for each chunk of
+!! @ref oft_local::oft_red_chunk "oft_red_chunk" entries and the partials are added
+!! in chunk order, so the result does not depend on the number of threads.
 !---------------------------------------------------------------------------------
 FUNCTION k_owned_dot(n,a,x,nw,w) RESULT(c)
 INTEGER(i4), INTENT(in) :: n !< Number of entries
@@ -66,28 +70,50 @@ KB, INTENT(in) :: x(n) !< Right operand [n]
 INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
 INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weight (1/0) of each entry [nw]
 KR :: c !< Local dot product
-INTEGER(i4) :: i
+INTEGER(i4) :: i,k,i1,i2,nch
+KR :: tmp
+KR, TARGET :: pbuf(oft_red_nbuf)
+KR, ALLOCATABLE, TARGET :: pall(:)
+KR, POINTER, CONTIGUOUS :: part(:)
 c=KRZERO
-IF(nw>0)THEN
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+KCONJ(a(i))*x(i)*REAL(w(i),r8)
-  END DO
+IF(n<1)RETURN
+nch=(n-1)/oft_red_chunk+1
+IF(nch<=oft_red_nbuf)THEN
+  part=>pbuf
 ELSE
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+KCONJ(a(i))*x(i)
-  END DO
+  ALLOCATE(pall(nch))
+  part=>pall
 END IF
+!$omp parallel do private(i,i1,i2,tmp) schedule(static) if(n>OFT_OMP_VTHRESH)
+DO k=1,nch
+  i1=(k-1)*oft_red_chunk+1
+  i2=MIN(n,k*oft_red_chunk)
+  tmp=KRZERO
+  IF(nw>0)THEN
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+KCONJ(a(i))*x(i)*REAL(w(i),r8)
+    END DO
+  ELSE
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+KCONJ(a(i))*x(i)
+    END DO
+  END IF
+  part(k)=tmp
+END DO
+DO k=1,nch
+  c=c+part(k)
+END DO
 END FUNCTION k_owned_dot
 !---------------------------------------------------------------------------------
 !> Local dot products with several arrays over owned entries
 !!
 !! \f$ c_k = \sum_{i \in owned} \overline{a_i} x_{k,i} \f$, computed in a single pass
-!! over row blocks of @ref oft_native_kernels_base::native_vec_chunk "native_vec_chunk"
-!! entries, so each block of `a` is loaded once for all `m` products. Each thread
-!! processes one contiguous range of rows. See @ref k_owned_dot for the ownership
-!! weights.
+!! over chunks of @ref oft_local::oft_red_chunk "oft_red_chunk" entries, so each chunk
+!! of `a` is loaded once for all `m` products. As in @ref k_owned_dot, a partial is
+!! computed for each chunk and the partials are added in chunk order, so the results
+!! do not depend on the number of threads. See @ref k_owned_dot for the ownership weights.
 !---------------------------------------------------------------------------------
 SUBROUTINE k_owned_mdot(n,m,a,x,nw,w,c)
 INTEGER(i4), INTENT(in) :: n !< Number of entries
@@ -97,33 +123,39 @@ TYPE(KBPTR), INTENT(in) :: x(m) !< Right operands, each [n] [m]
 INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
 INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weight (1/0) of each entry [nw]
 KR, INTENT(out) :: c(m) !< Local dot products [m]
-INTEGER(i4) :: i,k,ib,ie,i1,i2
+INTEGER(i4) :: i,j,k,i1,i2,nch
 KB, POINTER, CONTIGUOUS, DIMENSION(:) :: xv
 KR :: tmp
+KR, ALLOCATABLE, DIMENSION(:,:) :: part
 c=KRZERO
-IF(m<1)RETURN
-!$omp parallel private(i1,i2,ib,ie,k,i,tmp,xv) reduction(+:c) if(n>OFT_OMP_VTHRESH)
-CALL oft_thread_slice(omp_get_thread_num(),omp_get_num_threads(),n,i1,i2)
-DO ib=i1,i2,native_vec_chunk
-  ie=MIN(i2,ib+native_vec_chunk-1)
-  DO k=1,m
-    xv=>x(k)%v
+IF((m<1).OR.(n<1))RETURN
+nch=(n-1)/oft_red_chunk+1
+ALLOCATE(part(m,nch))
+!$omp parallel do private(i,j,i1,i2,tmp,xv) schedule(static) if(n>OFT_OMP_VTHRESH)
+DO k=1,nch
+  i1=(k-1)*oft_red_chunk+1
+  i2=MIN(n,k*oft_red_chunk)
+  DO j=1,m
+    xv=>x(j)%v
     tmp=KRZERO
     IF(nw>0)THEN
       !$omp simd reduction(+:tmp)
-      DO i=ib,ie
+      DO i=i1,i2
         tmp=tmp+KCONJ(a(i))*xv(i)*REAL(w(i),r8)
       END DO
     ELSE
       !$omp simd reduction(+:tmp)
-      DO i=ib,ie
+      DO i=i1,i2
         tmp=tmp+KCONJ(a(i))*xv(i)
       END DO
     END IF
-    c(k)=c(k)+tmp
+    part(j,k)=tmp
   END DO
 END DO
-!$omp end parallel
+DO k=1,nch
+  c=c+part(:,k)
+END DO
+DEALLOCATE(part)
 END SUBROUTINE k_owned_mdot
 !---------------------------------------------------------------------------------
 !> CSR matrix-vector product, \f$ y = M x \f$

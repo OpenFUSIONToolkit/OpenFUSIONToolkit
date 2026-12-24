@@ -150,64 +150,200 @@ DEBUG_STACK_POP
 END SUBROUTINE seam_build_own
 !---------------------------------------------------------------------------------
 !> Local owned-only real(r8) dot product (explicit-shape arrays allow vectorization)
+!!
+!! With `nw=n` entry `i` is weighted by `w(i)`, with `nw=0` all entries are counted.
+!! Deterministic: a partial is computed for each chunk of
+!! @ref oft_local::oft_red_chunk "oft_red_chunk" entries and the partials are added in
+!! chunk order, so the result does not depend on the number of threads.
 !---------------------------------------------------------------------------------
-FUNCTION owned_dp_r8(a,b,w,n) RESULT(c)
+FUNCTION owned_dp_r8(a,b,nw,w,n) RESULT(c)
 INTEGER(i4), INTENT(in) :: n !< Length of local arrays
 REAL(r8), INTENT(in) :: a(n) !< Local vector 1 for dot_product
 REAL(r8), INTENT(in) :: b(n) !< Local vector 2 for dot_product
-INTEGER(c_int8_t), INTENT(in) :: w(n) !< Ownership weights (1/0)
-INTEGER(i4) :: i
-REAL(r8) :: c
+INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
+INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weights (1/0) [nw]
+INTEGER(i4) :: i,k,i1,i2,nch
+REAL(r8) :: c,tmp
+REAL(r8), TARGET :: pbuf(oft_red_nbuf)
+REAL(r8), ALLOCATABLE, TARGET :: pall(:)
+REAL(r8), POINTER, CONTIGUOUS :: part(:)
 c=0.d0
-!$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-DO i=1,n
-  c=c+a(i)*b(i)*REAL(w(i),r8)
+IF(n<1)RETURN
+nch=(n-1)/oft_red_chunk+1
+IF(nch<=oft_red_nbuf)THEN
+  part=>pbuf
+ELSE
+  ALLOCATE(pall(nch))
+  part=>pall
+END IF
+!$omp parallel do private(i,i1,i2,tmp) schedule(static) if(n>OFT_OMP_VTHRESH)
+DO k=1,nch
+  i1=(k-1)*oft_red_chunk+1
+  i2=MIN(n,k*oft_red_chunk)
+  tmp=0.d0
+  IF(nw>0)THEN
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+a(i)*b(i)*REAL(w(i),r8)
+    END DO
+  ELSE
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+a(i)*b(i)
+    END DO
+  END IF
+  part(k)=tmp
+END DO
+DO k=1,nch
+  c=c+part(k)
 END DO
 END FUNCTION owned_dp_r8
 !---------------------------------------------------------------------------------
 !> Local owned-only complex(c8) dot product (explicit-shape arrays allow vectorization)
+!!
+!! With `nw=n` entry `i` is weighted by `w(i)`, with `nw=0` all entries are counted.
+!! Deterministic: a partial is computed for each chunk of
+!! @ref oft_local::oft_red_chunk "oft_red_chunk" entries and the partials are added in
+!! chunk order, so the result does not depend on the number of threads.
 !---------------------------------------------------------------------------------
-FUNCTION owned_dp_c8(a,b,w,n) RESULT(c)
+FUNCTION owned_dp_c8(a,b,nw,w,n) RESULT(c)
 INTEGER(i4), INTENT(in) :: n !< Length of local arrays
 COMPLEX(c8), INTENT(in) :: a(n) !< Local vector 1 for dot_product
 COMPLEX(c8), INTENT(in) :: b(n) !< Local vector 2 for dot_product
-INTEGER(c_int8_t), INTENT(in) :: w(n) !< Ownership weights (1/0)
-INTEGER(i4) :: i
-COMPLEX(c8) :: c
+INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
+INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weights (1/0) [nw]
+INTEGER(i4) :: i,k,i1,i2,nch
+COMPLEX(c8) :: c,tmp
+COMPLEX(c8), TARGET :: pbuf(oft_red_nbuf)
+COMPLEX(c8), ALLOCATABLE, TARGET :: pall(:)
+COMPLEX(c8), POINTER, CONTIGUOUS :: part(:)
 c=(0.d0,0.d0)
-!$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-DO i=1,n
-  c=c+CONJG(a(i))*b(i)*REAL(w(i),r8)
+IF(n<1)RETURN
+nch=(n-1)/oft_red_chunk+1
+IF(nch<=oft_red_nbuf)THEN
+  part=>pbuf
+ELSE
+  ALLOCATE(pall(nch))
+  part=>pall
+END IF
+!$omp parallel do private(i,i1,i2,tmp) schedule(static) if(n>OFT_OMP_VTHRESH)
+DO k=1,nch
+  i1=(k-1)*oft_red_chunk+1
+  i2=MIN(n,k*oft_red_chunk)
+  tmp=(0.d0,0.d0)
+  IF(nw>0)THEN
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+CONJG(a(i))*b(i)*REAL(w(i),r8)
+    END DO
+  ELSE
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+CONJG(a(i))*b(i)
+    END DO
+  END IF
+  part(k)=tmp
+END DO
+DO k=1,nch
+  c=c+part(k)
 END DO
 END FUNCTION owned_dp_c8
 !---------------------------------------------------------------------------------
 !> Local owned-only real(r8) sum (explicit-shape arrays allow vectorization)
+!!
+!! With `nw=n` entry `i` is weighted by `w(i)`, with `nw=0` all entries are counted.
+!! Deterministic: a partial is computed for each chunk of
+!! @ref oft_local::oft_red_chunk "oft_red_chunk" entries and the partials are added in
+!! chunk order, so the result does not depend on the number of threads.
 !---------------------------------------------------------------------------------
-FUNCTION owned_sum_r8(a,w,n) RESULT(c)
-INTEGER(i4), INTENT(in) :: n !< Length of local array
+FUNCTION owned_sum_r8(a,nw,w,n) RESULT(c)
+INTEGER(i4), INTENT(in) :: n !< Length of local arrays
 REAL(r8), INTENT(in) :: a(n) !< Local data for reduction
-INTEGER(c_int8_t), INTENT(in) :: w(n) !< Ownership weights (1/0)
-INTEGER(i4) :: i
-REAL(r8) :: c
+INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
+INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weights (1/0) [nw]
+INTEGER(i4) :: i,k,i1,i2,nch
+REAL(r8) :: c,tmp
+REAL(r8), TARGET :: pbuf(oft_red_nbuf)
+REAL(r8), ALLOCATABLE, TARGET :: pall(:)
+REAL(r8), POINTER, CONTIGUOUS :: part(:)
 c=0.d0
-!$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-DO i=1,n
-  c=c+a(i)*REAL(w(i),r8)
+IF(n<1)RETURN
+nch=(n-1)/oft_red_chunk+1
+IF(nch<=oft_red_nbuf)THEN
+  part=>pbuf
+ELSE
+  ALLOCATE(pall(nch))
+  part=>pall
+END IF
+!$omp parallel do private(i,i1,i2,tmp) schedule(static) if(n>OFT_OMP_VTHRESH)
+DO k=1,nch
+  i1=(k-1)*oft_red_chunk+1
+  i2=MIN(n,k*oft_red_chunk)
+  tmp=0.d0
+  IF(nw>0)THEN
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+a(i)*REAL(w(i),r8)
+    END DO
+  ELSE
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+a(i)
+    END DO
+  END IF
+  part(k)=tmp
+END DO
+DO k=1,nch
+  c=c+part(k)
 END DO
 END FUNCTION owned_sum_r8
 !---------------------------------------------------------------------------------
 !> Local owned-only complex(c8) sum (explicit-shape arrays allow vectorization)
+!!
+!! With `nw=n` entry `i` is weighted by `w(i)`, with `nw=0` all entries are counted.
+!! Deterministic: a partial is computed for each chunk of
+!! @ref oft_local::oft_red_chunk "oft_red_chunk" entries and the partials are added in
+!! chunk order, so the result does not depend on the number of threads.
 !---------------------------------------------------------------------------------
-FUNCTION owned_sum_c8(a,w,n) RESULT(c)
-INTEGER(i4), INTENT(in) :: n !< Length of local array
+FUNCTION owned_sum_c8(a,nw,w,n) RESULT(c)
+INTEGER(i4), INTENT(in) :: n !< Length of local arrays
 COMPLEX(c8), INTENT(in) :: a(n) !< Local data for reduction
-INTEGER(c_int8_t), INTENT(in) :: w(n) !< Ownership weights (1/0)
-INTEGER(i4) :: i
-COMPLEX(c8) :: c
+INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
+INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weights (1/0) [nw]
+INTEGER(i4) :: i,k,i1,i2,nch
+COMPLEX(c8) :: c,tmp
+COMPLEX(c8), TARGET :: pbuf(oft_red_nbuf)
+COMPLEX(c8), ALLOCATABLE, TARGET :: pall(:)
+COMPLEX(c8), POINTER, CONTIGUOUS :: part(:)
 c=(0.d0,0.d0)
-!$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-DO i=1,n
-  c=c+a(i)*REAL(w(i),r8)
+IF(n<1)RETURN
+nch=(n-1)/oft_red_chunk+1
+IF(nch<=oft_red_nbuf)THEN
+  part=>pbuf
+ELSE
+  ALLOCATE(pall(nch))
+  part=>pall
+END IF
+!$omp parallel do private(i,i1,i2,tmp) schedule(static) if(n>OFT_OMP_VTHRESH)
+DO k=1,nch
+  i1=(k-1)*oft_red_chunk+1
+  i2=MIN(n,k*oft_red_chunk)
+  tmp=(0.d0,0.d0)
+  IF(nw>0)THEN
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+a(i)*REAL(w(i),r8)
+    END DO
+  ELSE
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+a(i)
+    END DO
+  END IF
+  part(k)=tmp
+END DO
+DO k=1,nch
+  c=c+part(k)
 END DO
 END FUNCTION owned_sum_c8
 !---------------------------------------------------------------------------------
@@ -220,7 +356,7 @@ real(r8), intent(in) :: a(n) !< Local vector 1 for dot_product
 real(r8), intent(in) :: b(n) !< Local vector 2 for dot_product
 logical, optional, intent(in) :: no_reduce !< Skip global reduction step
 logical :: do_reduce
-integer(i4) :: i
+INTEGER(c_int8_t) :: wdum(1) ! Unused weights (all entries owned)
 real(r8) :: c
 DEBUG_STACK_PUSH
 do_reduce=(.NOT.self%full)
@@ -230,12 +366,9 @@ c=0.d0
 IF(.NOT.self%skip)THEN
   IF(self%nbe>0)THEN
     IF(self%nown/=n)CALL seam_build_own(self,n)
-    c=owned_dp_r8(a,b,self%own,n)
+    c=owned_dp_r8(a,b,n,self%own,n)
   ELSE
-    !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-    do i=1,n
-      c=c+a(i)*b(i)
-    end do
+    c=owned_dp_r8(a,b,0,wdum,n)
   END IF
 END IF
 IF(do_reduce)c=oft_mpi_sum(c)
@@ -251,7 +384,7 @@ COMPLEX(c8), intent(in) :: a(n) !< Local vector 1 for dot_product
 COMPLEX(c8), intent(in) :: b(n) !< Local vector 2 for dot_product
 logical, optional, intent(in) :: no_reduce !< Skip global reduction step
 logical :: do_reduce
-integer(i4) :: i
+INTEGER(c_int8_t) :: wdum(1) ! Unused weights (all entries owned)
 COMPLEX(c8) :: c
 DEBUG_STACK_PUSH
 do_reduce=(.NOT.self%full)
@@ -261,12 +394,9 @@ c=0.d0
 IF(.NOT.self%skip)THEN
   IF(self%nbe>0)THEN
     IF(self%nown/=n)CALL seam_build_own(self,n)
-    c=owned_dp_c8(a,b,self%own,n)
+    c=owned_dp_c8(a,b,n,self%own,n)
   ELSE
-    !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-    do i=1,n
-      c=c+CONJG(a(i))*b(i)
-    end do
+    c=owned_dp_c8(a,b,0,wdum,n)
   END IF
 END IF
 IF(do_reduce)c=oft_mpi_sum(c)
@@ -279,7 +409,7 @@ function global_reduction_r8(self,a,n) result(c)
 type(oft_seam), intent(inout) :: self !< Seam structure
 integer(i4), intent(in) :: n !< Length of local array for reduction
 real(r8), intent(in) :: a(n) !< Local data for reduction
-integer(i4) :: i
+INTEGER(c_int8_t) :: wdum(1) ! Unused weights (all entries owned)
 real(r8) :: c
 DEBUG_STACK_PUSH
 !---Global reduction
@@ -287,12 +417,9 @@ c=0.d0
 IF(.NOT.self%skip)THEN
   IF(self%nbe>0)THEN
     IF(self%nown/=n)CALL seam_build_own(self,n)
-    c=owned_sum_r8(a,self%own,n)
+    c=owned_sum_r8(a,n,self%own,n)
   ELSE
-    !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-    do i=1,n
-      c=c+a(i)
-    end do
+    c=owned_sum_r8(a,0,wdum,n)
   END IF
 END IF
 IF(.NOT.self%full)c=oft_mpi_sum(c)
@@ -305,7 +432,7 @@ function global_reduction_c8(self,a,n) result(c)
 type(oft_seam), intent(inout) :: self !< Seam structure
 integer(i4), intent(in) :: n !< Length of local array for reduction
 COMPLEX(c8), intent(in) :: a(n) !< Local data for reduction
-integer(i4) :: i
+INTEGER(c_int8_t) :: wdum(1) ! Unused weights (all entries owned)
 COMPLEX(c8) :: c
 DEBUG_STACK_PUSH
 !---Global reduction
@@ -313,12 +440,9 @@ c=0.d0
 IF(.NOT.self%skip)THEN
   IF(self%nbe>0)THEN
     IF(self%nown/=n)CALL seam_build_own(self,n)
-    c=owned_sum_c8(a,self%own,n)
+    c=owned_sum_c8(a,n,self%own,n)
   ELSE
-    !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-    do i=1,n
-      c=c+a(i)
-    end do
+    c=owned_sum_c8(a,0,wdum,n)
   END IF
 END IF
 IF(.NOT.self%full)c=oft_mpi_sum(c)

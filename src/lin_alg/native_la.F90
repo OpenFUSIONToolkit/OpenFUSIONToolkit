@@ -2819,6 +2819,9 @@ INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','mat_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','mat_add_values',__FILE__)
+!---Threads may add values concurrently (colored or atomic assembly), so the shared
+!---flag must be written atomically
+!$omp atomic write
 self%full_current=.FALSE.
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_add_values',__FILE__)
@@ -2842,6 +2845,9 @@ INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','mat_atomic_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','mat_atomic_add_values',__FILE__)
+!---Threads may add values concurrently (colored or atomic assembly), so the shared
+!---flag must be written atomically
+!$omp atomic write
 self%full_current=.FALSE.
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_atomic_add_values',__FILE__)
@@ -3888,6 +3894,9 @@ INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','cmat_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','cmat_add_values',__FILE__)
+!---Threads may add values concurrently (colored or atomic assembly), so the shared
+!---flag must be written atomically
+!$omp atomic write
 self%full_current=.FALSE.
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_add_values',__FILE__)
@@ -3911,6 +3920,9 @@ INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','cmat_atomic_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','cmat_atomic_add_values',__FILE__)
+!---Threads may add values concurrently (colored or atomic assembly), so the shared
+!---flag must be written atomically
+!$omp atomic write
 self%full_current=.FALSE.
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_atomic_add_values',__FILE__)

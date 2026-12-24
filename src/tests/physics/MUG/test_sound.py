@@ -7,7 +7,7 @@
 # wave period and compared with the initial wave; also checks the time steps and fields in the plot file
 import functools
 import pytest
-from mug_testing import sound_setup as _sound_setup, validate_sound
+from mug_testing import sound_setup as _sound_setup, validate_sound, sound_thread_check
 
 sound_setup = functools.partial(_sound_setup, 'hcurl')
 
@@ -324,3 +324,11 @@ def test_hex_lin_r1_p4_mpi(two_temp,petsc_flag):
     verr_exp = 8.885686E-03
     assert sound_setup(1,2,4,3,'0,0,2,2,2',linear=True,petsc=petsc_flag,two_temp=two_temp,hex_mesh=True)
     assert validate_sound(nerr_exp,terr_exp,verr_exp,linear=True,two_temp=two_temp)
+
+
+#============================================================================
+# Repeatability across thread counts
+def test_nl_r1_p2_threads():
+    '''Nonlinear sound wave, quadratic elements on a tetrahedral mesh, serial: the solution is bitwise identical for
+    1 and 4 OpenMP threads (threaded assembly uses a fixed, conflict-free cell order).'''
+    assert sound_thread_check('hcurl')

@@ -663,28 +663,41 @@ END SUBROUTINE mesh_global_igrnd
 !---------------------------------------------------------------------------------
 subroutine mesh_global_resolution(self)
 class(oft_amesh), intent(inout) :: self !< Mesh object
-real(r8) :: hmax,hrms,a,b,c,hmin
-real(r8), ALLOCATABLE, DIMENSION(:) :: ed_lens
-integer(i4) :: i,j,ierr
+real(r8) :: hmax,hrms,a,b,c,hmin,hsum
+real(r8), ALLOCATABLE, DIMENSION(:) :: ed_lens,hrms_blk
+integer(i4) :: i,j,ierr,ib,nblk
+integer(i4), parameter :: nblk_cells=64 !< Cells per block of the edge length sum
 DEBUG_STACK_PUSH
 hmin=huge(hmin)
 hmax=0.d0
-hrms=0.d0
-!$omp parallel private(j,ed_lens) &
-!$omp reduction(min:hmin) reduction(max:hmax) reduction(+:hrms)
+!---The sum of squared edge lengths is computed over fixed blocks of cells and then over blocks in order,
+!---so it does not depend on the number of threads (min/max reductions are order independent)
+nblk=(self%nc+nblk_cells-1)/nblk_cells
+ALLOCATE(hrms_blk(nblk))
+!$omp parallel private(i,j,ed_lens,hsum) &
+!$omp reduction(min:hmin) reduction(max:hmax)
 ALLOCATE(ed_lens(self%cell_ne))
-!$omp do
-do i=1,self%nc ! loop over all cells
-  do j=1,self%cell_ne
-    ed_lens(j)=sum((self%r(:,self%lc(self%cell_ed(2,j),i)) &
-      - self%r(:,self%lc(self%cell_ed(1,j),i)))**2)
-  end do
-  hmin = min(hmin,minval(ed_lens))
-  hmax = max(hmax,maxval(ed_lens))
-  hrms = hrms+sum(ed_lens)
-enddo
+!$omp do schedule(static)
+DO ib=1,nblk
+  hsum=0.d0
+  DO i=(ib-1)*nblk_cells+1,MIN(ib*nblk_cells,self%nc) ! loop over all cells
+    do j=1,self%cell_ne
+      ed_lens(j)=sum((self%r(:,self%lc(self%cell_ed(2,j),i)) &
+        - self%r(:,self%lc(self%cell_ed(1,j),i)))**2)
+    end do
+    hmin = min(hmin,minval(ed_lens))
+    hmax = max(hmax,maxval(ed_lens))
+    hsum = hsum+sum(ed_lens)
+  END DO
+  hrms_blk(ib)=hsum
+END DO
 deallocate(ed_lens)
 !$omp end parallel
+hrms=0.d0
+DO ib=1,nblk
+  hrms=hrms+hrms_blk(ib)
+END DO
+DEALLOCATE(hrms_blk)
 
 if(self%fullmesh)then
   self%hmin=sqrt(hmin)

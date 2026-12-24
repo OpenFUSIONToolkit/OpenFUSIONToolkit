@@ -162,6 +162,10 @@ END FUNCTION k_norm_inf
 !! this process, 0 if owned by another); with `nw=0` all entries are owned. As for
 !! `nk_owned_dot`, only owned entries are summed (no cancellation of shared entries).
 !! No reduction across processes.
+!!
+!! The sum is deterministic: a partial is computed for each chunk of
+!! @ref oft_local::oft_red_chunk "oft_red_chunk" entries and the partials are added
+!! in chunk order, so the result does not depend on the number of threads.
 !---------------------------------------------------------------------------------
 FUNCTION k_owned_sum(n,x,nw,w) RESULT(c)
 INTEGER(i4), INTENT(in) :: n !< Number of entries
@@ -169,24 +173,46 @@ KT, INTENT(in) :: x(n) !< Array [n]
 INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
 INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weight (1/0) of each entry [nw]
 KT :: c !< Local sum
-INTEGER(i4) :: i
+INTEGER(i4) :: i,k,i1,i2,nch
+KT :: tmp
+KT, TARGET :: pbuf(oft_red_nbuf)
+KT, ALLOCATABLE, TARGET :: pall(:)
+KT, POINTER, CONTIGUOUS :: part(:)
 c=KZERO
-IF(nw>0)THEN
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+x(i)*REAL(w(i),r8)
-  END DO
+IF(n<1)RETURN
+nch=(n-1)/oft_red_chunk+1
+IF(nch<=oft_red_nbuf)THEN
+  part=>pbuf
 ELSE
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+x(i)
-  END DO
+  ALLOCATE(pall(nch))
+  part=>pall
 END IF
+!$omp parallel do private(i,i1,i2,tmp) schedule(static) if(n>OFT_OMP_VTHRESH)
+DO k=1,nch
+  i1=(k-1)*oft_red_chunk+1
+  i2=MIN(n,k*oft_red_chunk)
+  tmp=KZERO
+  IF(nw>0)THEN
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+x(i)*REAL(w(i),r8)
+    END DO
+  ELSE
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+x(i)
+    END DO
+  END IF
+  part(k)=tmp
+END DO
+DO k=1,nch
+  c=c+part(k)
+END DO
 END FUNCTION k_owned_sum
 !---------------------------------------------------------------------------------
 !> Local 1-norm over owned entries, \f$ \sum_{i \in owned} |x_i| \f$
 !!
-!! See @ref k_owned_sum for the ownership weights.
+!! See @ref k_owned_sum for the ownership weights and the deterministic summation.
 !---------------------------------------------------------------------------------
 FUNCTION k_owned_norm1(n,x,nw,w) RESULT(c)
 INTEGER(i4), INTENT(in) :: n !< Number of entries
@@ -194,19 +220,41 @@ KT, INTENT(in) :: x(n) !< Array [n]
 INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
 INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weight (1/0) of each entry [nw]
 REAL(r8) :: c !< Local 1-norm
-INTEGER(i4) :: i
+INTEGER(i4) :: i,k,i1,i2,nch
+REAL(r8) :: tmp
+REAL(r8), TARGET :: pbuf(oft_red_nbuf)
+REAL(r8), ALLOCATABLE, TARGET :: pall(:)
+REAL(r8), POINTER, CONTIGUOUS :: part(:)
 c=0.d0
-IF(nw>0)THEN
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+ABS(x(i))*REAL(w(i),r8)
-  END DO
+IF(n<1)RETURN
+nch=(n-1)/oft_red_chunk+1
+IF(nch<=oft_red_nbuf)THEN
+  part=>pbuf
 ELSE
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+ABS(x(i))
-  END DO
+  ALLOCATE(pall(nch))
+  part=>pall
 END IF
+!$omp parallel do private(i,i1,i2,tmp) schedule(static) if(n>OFT_OMP_VTHRESH)
+DO k=1,nch
+  i1=(k-1)*oft_red_chunk+1
+  i2=MIN(n,k*oft_red_chunk)
+  tmp=0.d0
+  IF(nw>0)THEN
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+ABS(x(i))*REAL(w(i),r8)
+    END DO
+  ELSE
+    !$omp simd reduction(+:tmp)
+    DO i=i1,i2
+      tmp=tmp+ABS(x(i))
+    END DO
+  END IF
+  part(k)=tmp
+END DO
+DO k=1,nch
+  c=c+part(k)
+END DO
 END FUNCTION k_owned_norm1
 !---------------------------------------------------------------------------------
 !> Scatter entries by index, \f$ y_{idx(i)} = x_i \f$

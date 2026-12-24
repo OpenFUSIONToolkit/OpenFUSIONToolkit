@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
+import contextlib
 import subprocess
 import multiprocessing
 import queue
@@ -25,6 +26,42 @@ def env_flag(name):
     Unset, empty, and unrecognized values count as disabled, so a malformed setting never raises.
     '''
     return os.environ.get(name, '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+# Settings for tests that compare results across numbers of OpenMP threads: BLAS, LAPACK and MKL PARDISO
+# (with MKL) are single-threaded, and MKL uses its strict reproducibility mode, as its results may otherwise
+# depend on the memory alignment of arrays (and so on the allocations made by other threads)
+THREAD_REPRO_ENV = {'OPENBLAS_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1', 'MKL_CBWR': 'AUTO,STRICT'}
+
+
+@contextlib.contextmanager
+def thread_repro_env():
+    '''Set `THREAD_REPRO_ENV` within a `with` block, including for processes started in it, then restore
+
+    The libraries read these settings when they are first used, so they must be set before the process that
+    runs OFT (eg. with `mp_run` or `subprocess`) is started.
+    '''
+    env_save = {key: os.environ.get(key) for key in THREAD_REPRO_ENV}
+    os.environ.update(THREAD_REPRO_ENV)
+    try:
+        yield
+    finally:
+        for key, value in env_save.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def skip_if_threaded_lu():
+    '''Skip a test that compares results across numbers of OpenMP threads and uses the default direct (LU)
+    solver, if that solver's results depend on the number of threads
+
+    STRUMPACK sets the depth of its task recursion, and so the order of operations in its factorizations, from the
+    number of OpenMP threads. The default package is given by `OFT_LU_PACKAGE` (set by the test scripts).
+    '''
+    if os.environ.get('OFT_LU_PACKAGE', '') == 'strumpack':
+        pytest.skip("Default LU solver (STRUMPACK) results depend on the number of OpenMP threads")
 
 
 def run_command(command, cwd=None):

@@ -20,7 +20,7 @@
 MODULE oft_blag_operators
 USE oft_base
 USE oft_sort, ONLY: sort_array
-USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, cell_is_curved
+USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, cell_is_curved, oft_asm_plan, mesh_asm_plan
 !---
 USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr, &
   oft_graph, oft_graph_ptr, &
@@ -460,7 +460,7 @@ subroutine oft_blag_getmop(fe_rep,mat,bc_flag)
 class(oft_afem_type), target, intent(inout) :: fe_rep
 class(oft_matrix), pointer, intent(inout) :: mat !< Matrix object
 logical, optional, intent(in) :: bc_flag(:) !< Dirichlet BC flag
-integer(i4) :: i,m,jr,jc
+integer(i4) :: i,m,jr,jc,ic,ib,ii
 integer(i4), allocatable :: j(:)
 real(r8) :: vol,det,goptmp(3,4),elapsed_time
 real(r8), allocatable :: rop(:),mop(:,:)
@@ -468,6 +468,7 @@ logical :: curved
 CLASS(oft_vector), POINTER :: oft_lag_vec
 type(oft_timer) :: mytimer
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))THEN
   WRITE(*,'(2X,A)')'Constructing Boundary LAG::MOP'
@@ -485,13 +486,17 @@ END IF
 !------------------------------------------------------------------------------
 !
 !------------------------------------------------------------------------------
-!---Operator integration loop
-!$omp parallel private(j,rop,det,mop,curved,goptmp,m,vol,jc,jr)
+!---Operator integration loop (conflict-free cell ordering, see oft_asm_plan)
+plan=>mesh_asm_plan(lag_rep%mesh)
+!$omp parallel private(i,j,rop,det,mop,curved,goptmp,m,vol,jc,jr,ic,ib,ii)
 allocate(j(lag_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(lag_rep%nce)) ! Reconstructed gradient operator
 allocate(mop(lag_rep%nce,lag_rep%nce)) ! Local laplacian matrix
-!$omp do schedule(static) ordered
-do i=1,lag_rep%mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   !---Get local reconstructed operators
   mop=0.d0
   do m=1,lag_rep%quad%np ! Loop over quadrature points
@@ -515,11 +520,12 @@ do i=1,lag_rep%mesh%nc
       IF(bc_flag(j(jr)))mop(jr,:)=0.d0
     END DO
   END IF
-  !---Add local values to global matrix (atomically)
-  !$omp ordered
-  call mat%atomic_add_values(j,j,mop,lag_rep%nce,lag_rep%nce)
-  !$omp end ordered 
-end do
+  !---Add local values to global matrix (no other thread writes these rows)
+  CALL mat%add_values(j,j,mop,lag_rep%nce,lag_rep%nce)
+END DO
+END DO
+!$omp end do
+END DO
 deallocate(j,rop,mop)
 !$omp end parallel
 !---Set diagonal entries for dirichlet rows
@@ -706,23 +712,28 @@ SUBROUTINE oft_blag_project(fe_rep,field,x)
 class(oft_afem_type), target, intent(inout) :: fe_rep
 CLASS(bfem_interp), INTENT(inout) :: field !< Scalar field for projection
 CLASS(oft_vector), INTENT(inout) :: x !< Field projected onto boundary Lagrange basis
-INTEGER(i4) :: i,m,k,jc,cell,ptmap(3)
+INTEGER(i4) :: i,m,k,jc,cell,ptmap(3),ic,ib,ii
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: j
 REAL(r8) :: vol,det,etmp(1),sgop(3,3),rop
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: xloc
 REAL(r8), POINTER, DIMENSION(:) :: xtmp
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 IF(.NOT.oft_2D_lagrange_cast(lag_rep,fe_rep))CALL oft_abort("Incorrect FE type","oft_blag_project",__FILE__)
 !---Initialize vectors to zero
 NULLIFY(xloc)
 call x%set(0.d0)
 CALL x%borrow_local(xloc,OFT_ACCESS_ACCUMULATE)
-!---Operator integration loop
-!$omp parallel default(firstprivate) shared(field,xloc,lag_rep) private(det,xtmp)
+!---Operator integration loop (conflict-free cell ordering, see oft_asm_plan)
+plan=>mesh_asm_plan(lag_rep%mesh)
+!$omp parallel default(firstprivate) shared(field,xloc,lag_rep,plan) private(i,det,xtmp,ic,ib,ii)
 allocate(j(lag_rep%nce),xtmp(lag_rep%nce))
-!$omp do schedule(static) ordered
-do i=1,lag_rep%mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   call lag_rep%ncdofs(i,j) ! Get local to global DOF mapping
   !---Loop over quadrature points
   xtmp=0.d0
@@ -736,13 +747,13 @@ do i=1,lag_rep%mesh%nc
       xtmp(jc) = xtmp(jc) + rop*etmp(1)*det
     end do
   end do
-  !$omp ordered
   do jc=1,lag_rep%nce
-    !$omp atomic
     xloc(j(jc)) = xloc(j(jc)) + xtmp(jc)
   end do
-  !$omp end ordered
-end do
+END DO
+END DO
+!$omp end do
+END DO
 deallocate(j,xtmp)
 !$omp end parallel
 CALL x%release_local(xloc,OFT_ACCESS_ACCUMULATE,.TRUE.)
@@ -760,12 +771,13 @@ CLASS(bfem_interp), INTENT(inout) :: field !< Vector field for projection
 CLASS(oft_vector), INTENT(inout) :: x !< Field projected onto boundary Lagrange basis
 CLASS(oft_vector), INTENT(inout) :: y !< Field projected onto boundary Lagrange basis
 CLASS(oft_vector), INTENT(inout) :: z !< Field projected onto boundary Lagrange basis
-INTEGER(i4) :: i,m,k,jc,cell,ptmap(3)
+INTEGER(i4) :: i,m,k,jc,cell,ptmap(3),ic,ib,ii
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: j
 REAL(r8) :: vol,det,etmp(3),sgop(3,3),rop
 REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: vloc 
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: xloc,yloc,zloc
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
+TYPE(oft_asm_plan), POINTER :: plan
 DEBUG_STACK_PUSH
 IF(.NOT.oft_2D_lagrange_cast(lag_rep,fe_rep))CALL oft_abort("Incorrect FE type","oft_blag_vproject",__FILE__)
 !---Initialize vectors to zero
@@ -776,11 +788,15 @@ call y%set(0.d0)
 CALL y%borrow_local(yloc,OFT_ACCESS_ACCUMULATE)
 call z%set(0.d0)
 CALL z%borrow_local(zloc,OFT_ACCESS_ACCUMULATE)
-!---Operator integration loop
-!$omp parallel default(firstprivate) shared(field,xloc,yloc,zloc) private(vloc,det)
+!---Operator integration loop (conflict-free cell ordering, see oft_asm_plan)
+plan=>mesh_asm_plan(lag_rep%mesh)
+!$omp parallel default(firstprivate) shared(field,xloc,yloc,zloc,plan) private(i,vloc,det,ic,ib,ii)
 allocate(j(lag_rep%nce),vloc(lag_rep%nce,3))
-!$omp do schedule(static) ordered
-do i=1,lag_rep%mesh%nc
+DO ic=1,plan%ncolors
+!$omp do schedule(dynamic,1)
+DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+  i=plan%lcell(ii)
   call lag_rep%ncdofs(i,j) ! Get local to global DOF mapping
   vloc=0.d0
   !---Loop over quadrature points
@@ -796,17 +812,15 @@ do i=1,lag_rep%mesh%nc
       vloc(jc,3)=vloc(jc,3)+rop*etmp(3)*det
     end do
   end do
-  !$omp ordered
   do jc=1,lag_rep%nce
-    !$omp atomic
     xloc(j(jc))=xloc(j(jc))+vloc(jc,1)
-    !$omp atomic
     yloc(j(jc))=yloc(j(jc))+vloc(jc,2)
-    !$omp atomic
     zloc(j(jc))=zloc(j(jc))+vloc(jc,3)
   end do
-  !$omp end ordered
-end do
+END DO
+END DO
+!$omp end do
+END DO
 deallocate(j,vloc)
 !$omp end parallel
 CALL x%release_local(xloc,OFT_ACCESS_ACCUMULATE,.TRUE.)

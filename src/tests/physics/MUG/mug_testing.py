@@ -11,7 +11,7 @@ import math
 import h5py
 test_dir = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(os.path.abspath(os.path.join(test_dir, '..', '..')))
-from oft_testing import run_OFT
+from oft_testing import run_OFT, thread_repro_env, skip_if_threaded_lu
 from OpenFUSIONToolkit.io import histfile
 
 
@@ -265,6 +265,46 @@ def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fal
                                         mesh_type=(2 if hex_mesh else 1), two_temp=namelist_flag(two_temp),
                                         rep_options=rep_options, ref_per=('T,T,T' if periodic else 'F,F,F')))
     return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), nprocs, timeout)
+
+
+
+def sound_thread_check(representation):
+    '''Run the serial nonlinear sound wave (quadratic elements) with 1 and 4 OpenMP threads and return whether the
+    final solution and the errors are bitwise identical
+
+    BLAS and MKL are limited to one thread for both runs (see `thread_repro_env`): the LU preconditioner calls
+    BLAS, and threaded BLAS builds (eg. the Ubuntu OpenBLAS package) may change their results with the number of
+    threads. Skipped if the default LU solver is itself threaded (see `skip_if_threaded_lu`).
+    '''
+    skip_if_threaded_lu()
+    env_save = {'OMP_NUM_THREADS': os.environ.get('OMP_NUM_THREADS')}
+    results = []
+    try:
+        with thread_repro_env():
+            for nthreads in (1, 4):
+                os.environ['OMP_NUM_THREADS'] = str(nthreads)
+                if not sound_setup(representation, 1, 1, 2, 2):
+                    return False
+                with h5py.File('xMHD_00100.rst', 'r') as fid:
+                    fields = {key: fid[key][()] for key in fid if key.startswith('U_')}
+                with open('sound.results', 'r') as fid:
+                    errors = fid.read()
+                results.append((fields, errors))
+    finally:
+        for key, value in env_save.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    (fields1, errors1), (fields4, errors4) = results
+    if errors1 != errors4:
+        print("FAILED: Errors differ between 1 and 4 threads")
+        return False
+    for key, value in fields1.items():
+        if value.tobytes() != fields4[key].tobytes():
+            print("FAILED: Field {0} differs between 1 and 4 threads".format(key))
+            return False
+    return True
 
 
 def validate_sound(nerr_exp,terr_exp,verr_exp,steps_exp=11,linear=False,two_temp=False):

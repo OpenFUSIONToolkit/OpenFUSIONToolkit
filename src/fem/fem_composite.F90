@@ -580,12 +580,12 @@ CLASS(oft_fem_comp_type), INTENT(inout) :: self
 CLASS(oft_matrix), INTENT(inout) :: mat !< Full matrix
 TYPE(oft_local_mat), INTENT(in) :: mloc(:,:) !< Local matrix
 TYPE(oft_1d_int), INTENT(IN) :: iloc(:) !< Local FE entries
-INTEGER(KIND=omp_lock_kind), INTENT(INOUT) :: tlocks(:) !< OpenMP row thread locks
+INTEGER(KIND=omp_lock_kind), OPTIONAL, INTENT(INOUT) :: tlocks(:) !< OpenMP row thread locks (omit if no other thread writes the same rows)
 INTEGER(i4) :: i,j
 DEBUG_STACK_PUSH
 !---Add matrix components
 DO i=1,self%nfields
-  CALL omp_set_lock(tlocks(i))
+  IF(PRESENT(tlocks))CALL omp_set_lock(tlocks(i))
   DO j=1,self%nfields
     IF(ASSOCIATED(mloc(i,j)%m))THEN
       IF(ASSOCIATED(mloc(i,j)%ind))THEN
@@ -597,7 +597,7 @@ DO i=1,self%nfields
       END IF
     END IF
   END DO
-  CALL omp_unset_lock(tlocks(i))
+  IF(PRESENT(tlocks))CALL omp_unset_lock(tlocks(i))
 END DO
 DEBUG_STACK_POP
 end subroutine fem_mat_add_local

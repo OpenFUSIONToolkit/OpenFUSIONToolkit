@@ -35,7 +35,52 @@ IMPLICIT NONE
 #include "local.h"
 PRIVATE
 PUBLIC cell_is_curved, oft_init_seam, mesh_findcell, mesh_findcell2, bmesh_findcell
-PUBLIC mesh_destroy, bmesh_destroy
+PUBLIC mesh_destroy, bmesh_destroy, mesh_asm_plan, mesh_asm_plan_check, mesh_bface_cells
+!---------------------------------------------------------------------------------
+!> Deterministic conflict-free ordering of mesh cells for threaded assembly
+!!
+!! Cells are grouped into small blocks of neighboring cells, which are then colored
+!! so that no two blocks of the same color share a vertex. Threaded integration loops
+!! process one color at a time, distribute the blocks of a color between threads
+!! (any schedule) and process the cells of a block in order:
+!!
+!! \code{.f90}
+!! plan=>mesh_asm_plan(mesh)
+!! !$omp parallel private(ic,ib,ii,i,...)
+!! DO ic=1,plan%ncolors
+!!   !$omp do schedule(dynamic,1)
+!!   DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+!!     DO ii=plan%kblock(ib),plan%kblock(ib+1)-1
+!!       i=plan%lcell(ii)
+!!       ... ! Integrate cell and add to global objects without atomics
+!!     END DO
+!!   END DO
+!!   !$omp end do ! Barrier between colors is required
+!! END DO
+!! !$omp end parallel
+!! \endcode
+!!
+!! Any DOF shared between two cells (vertex, edge or face) implies a shared vertex,
+!! so blocks of the same color never write to the same matrix or vector entry.
+!! Contributions to each entry are therefore summed in an order fixed by the plan
+!! alone, which gives results that are bitwise identical between runs and for any
+!! number of threads. The plan depends only on the mesh, never on the thread count.
+!! Reductions (eg. integrals) can be made deterministic in the same way by
+!! accumulating into one slot per block and summing the slots in block order.
+!---------------------------------------------------------------------------------
+TYPE, PUBLIC :: oft_asm_plan
+  INTEGER(i4) :: nc = 0 !< Number of mesh cells when the plan was built
+  INTEGER(i4) :: ncolors = 0 !< Number of colors
+  INTEGER(i4) :: nblocks = 0 !< Number of blocks
+  INTEGER(i4) :: block_size = 0 !< Target number of cells per block
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kcolor => NULL() !< Blocks of color `i` are `kcolor(i):kcolor(i+1)-1` [ncolors+1]
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kblock => NULL() !< Cells of block `i` are `lcell(kblock(i):kblock(i+1)-1)` [nblocks+1]
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lcell => NULL() !< Cells ordered by color, block and position in block [nc]
+END TYPE oft_asm_plan
+!> Target cells per block for assembly plans (@ref oft_asm_plan), automatic if <= 0
+!!
+!! Must not depend on the number of threads, or results will too.
+INTEGER(i4), PUBLIC :: oft_asm_block_size = -1
 !---------------------------------------------------------------------------------
 !> Global mesh information and indicies
 !!
@@ -223,6 +268,7 @@ TYPE, PUBLIC, ABSTRACT :: oft_amesh
   TYPE(oft_1d_int), POINTER, DIMENSION(:) :: tloc_p => NULL() !< Point thread ownership
   TYPE(oft_1d_int), POINTER, DIMENSION(:) :: tloc_e => NULL() !< Edge thread ownership
   TYPE(oft_1d_int), POINTER, DIMENSION(:) :: tloc_c => NULL() !< Cell thread ownership
+  TYPE(oft_asm_plan), POINTER :: asm_plan => NULL() !< Threaded assembly plan (see @ref mesh_asm_plan)
   TYPE(mesh_per) :: periodic !< Periodic information
   TYPE(ho_mesh) :: ho_info !< High order geometry information
 END TYPE oft_amesh
@@ -784,17 +830,32 @@ REAL(r8) :: vol
 INTEGER(i4) :: i,j,ierr
 REAL(r8) :: gop(3,4),vtmp
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8) :: bsum
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Integerate over the volume
 vol = 0.d0
 CALL self%quad_rule(self%order*2, quad)
-!$omp parallel do private(gop,vtmp) reduction(+:vol)
-do i=1,self%nc ! Loop over cells
-  DO j=1,quad%np ! Loop over quadrature points
-    CALL self%jacobian(i,quad%pts(:,j),gop,vtmp)
-    vol = vol + vtmp*quad%wts(j)
+!---Sum over blocks of 64 cells, then over blocks in order (independent of thread count)
+nblk=(self%nc+64-1)/64
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do private(i,j,bsum,gop,vtmp) schedule(dynamic,1)
+DO ib=1,nblk
+  bsum=0.d0
+  DO i=(ib-1)*64+1,MIN(ib*64,self%nc) ! Loop over cells
+    DO j=1,quad%np ! Loop over quadrature points
+      CALL self%jacobian(i,quad%pts(:,j),gop,vtmp)
+      bsum = bsum + vtmp*quad%wts(j)
+    END DO
   END DO
-end do
+  blk_sums(ib)=bsum
+END DO
+vol=0.d0
+DO ib=1,nblk
+  vol=vol+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 IF(.NOT.self%fullmesh)vol=oft_mpi_sum(vol)
 CALL quad%delete()
 DEBUG_STACK_POP
@@ -1105,17 +1166,32 @@ REAL(r8) :: area
 INTEGER(i4) :: i,j,ierr
 REAL(r8) :: gop(3,3),vtmp
 TYPE(oft_quad_type) :: quad
+INTEGER(i4) :: ib,nblk
+REAL(r8) :: bsum
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: blk_sums
 DEBUG_STACK_PUSH
 !---Integerate over the surface
 area = 0.d0
 CALL self%quad_rule(self%order*2, quad)
-!$omp parallel do private(gop,vtmp) reduction(+:area)
-do i=1,self%nc
-  DO j=1,quad%np
-    call self%jacobian(i,quad%pts(:,j),gop,vtmp)
-    area = area + vtmp*quad%wts(j)
+!---Sum over blocks of 64 cells, then over blocks in order (independent of thread count)
+nblk=(self%nc+64-1)/64
+ALLOCATE(blk_sums(nblk))
+!$omp parallel do private(i,j,bsum,gop,vtmp) schedule(dynamic,1)
+DO ib=1,nblk
+  bsum=0.d0
+  DO i=(ib-1)*64+1,MIN(ib*64,self%nc)
+    DO j=1,quad%np
+      CALL self%jacobian(i,quad%pts(:,j),gop,vtmp)
+      bsum = bsum + vtmp*quad%wts(j)
+    END DO
   END DO
-end do
+  blk_sums(ib)=bsum
+END DO
+area=0.d0
+DO ib=1,nblk
+  area=area+blk_sums(ib)
+END DO
+DEALLOCATE(blk_sums)
 IF(.NOT.self%fullmesh)area=oft_mpi_sum(area)
 CALL quad%delete()
 DEBUG_STACK_POP
@@ -1347,6 +1423,11 @@ IF(ASSOCIATED(self%lce))DEALLOCATE(self%lce)
 IF(ASSOCIATED(self%lcc))DEALLOCATE(self%lcc)
 !---Deallocate real arrays
 IF(ASSOCIATED(self%r))DEALLOCATE(self%r)
+!---Destroy threaded assembly plan
+IF(ASSOCIATED(self%asm_plan))THEN
+  CALL asm_plan_destroy(self%asm_plan)
+  DEALLOCATE(self%asm_plan)
+END IF
 !---Destory thread partitioning pointers
 IF(ASSOCIATED(self%tloc_p))THEN
   DO i=1,self%nparts
@@ -1388,4 +1469,229 @@ IF(ASSOCIATED(self%ho_info%lcp))DEALLOCATE(self%ho_info%lcp)
 IF(ASSOCIATED(self%ho_info%r))DEALLOCATE(self%ho_info%r)
 DEBUG_STACK_POP
 END SUBROUTINE amesh_destroy
+!---------------------------------------------------------------------------------
+!> Get the threaded assembly plan of a mesh, building it on first use
+!!
+!! See @ref oft_asm_plan for the loop structure that uses the plan.
+!---------------------------------------------------------------------------------
+FUNCTION mesh_asm_plan(self) RESULT(plan)
+CLASS(oft_amesh), INTENT(inout) :: self !< Mesh
+TYPE(oft_asm_plan), POINTER :: plan !< Assembly plan for the mesh
+DEBUG_STACK_PUSH
+!$omp critical (oft_asm_plan_build)
+IF(ASSOCIATED(self%asm_plan))THEN
+  IF(self%asm_plan%nc/=self%nc)THEN ! Mesh changed, rebuild
+    CALL asm_plan_destroy(self%asm_plan)
+    DEALLOCATE(self%asm_plan)
+  END IF
+END IF
+IF(.NOT.ASSOCIATED(self%asm_plan))THEN
+  ALLOCATE(self%asm_plan)
+  CALL asm_plan_build(self,self%asm_plan)
+END IF
+plan=>self%asm_plan
+!$omp end critical (oft_asm_plan_build)
+DEBUG_STACK_POP
+END FUNCTION mesh_asm_plan
+!---------------------------------------------------------------------------------
+!> Build threaded assembly plan (see @ref oft_asm_plan)
+!!
+!! 1. Blocks of up to `block_size` cells are grown by breadth-first search over
+!!    cells sharing a vertex, each seeded from the lowest numbered unassigned cell.
+!! 2. Blocks are colored greedily in order, taking the lowest color not used by
+!!    any block sharing a vertex with the block.
+!!
+!! Both steps are serial and depend only on the mesh connectivity.
+!---------------------------------------------------------------------------------
+SUBROUTINE asm_plan_build(self,plan)
+CLASS(oft_amesh), INTENT(in) :: self !< Mesh
+TYPE(oft_asm_plan), INTENT(inout) :: plan !< Plan to build
+INTEGER(i4) :: nc,bsize,nb,ncell,nblk_cells,seed,head,tail,i,j,k,p,c,c2,ib,col,nb2
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: blk,queue,kblk,lblk,bcolor,stamp
+DEBUG_STACK_PUSH
+nc=self%nc
+IF(oft_asm_block_size>0)THEN
+  bsize=oft_asm_block_size
+ELSE
+  bsize=MIN(32,MAX(8,nc/256))
+END IF
+plan%nc=nc
+plan%block_size=bsize
+!---Grow blocks
+ALLOCATE(blk(nc),queue(nc),kblk(nc+1),lblk(nc))
+blk=0
+nb=0
+ncell=0
+seed=1
+DO WHILE(ncell<nc)
+  DO WHILE(blk(seed)/=0)
+    seed=seed+1
+  END DO
+  nb=nb+1
+  kblk(nb)=ncell+1
+  nblk_cells=0
+  head=1; tail=1
+  queue(1)=seed
+  blk(seed)=nb
+  DO WHILE((head<=tail).AND.(nblk_cells<bsize))
+    c=queue(head)
+    head=head+1
+    nblk_cells=nblk_cells+1
+    ncell=ncell+1
+    lblk(ncell)=c
+    DO k=1,self%cell_np
+      p=self%lc(k,c)
+      DO j=self%kpc(p),self%kpc(p+1)-1
+        c2=self%lpc(j)
+        IF(blk(c2)==0)THEN
+          tail=tail+1
+          queue(tail)=c2
+          blk(c2)=nb
+        END IF
+      END DO
+    END DO
+  END DO
+  !---Release unused frontier
+  DO j=head,tail
+    blk(queue(j))=0
+  END DO
+END DO
+kblk(nb+1)=nc+1
+DEALLOCATE(queue)
+!---Color blocks
+ALLOCATE(bcolor(nb),stamp(nb+1))
+bcolor=0
+stamp=0
+plan%ncolors=0
+DO ib=1,nb
+  DO i=kblk(ib),kblk(ib+1)-1
+    c=lblk(i)
+    DO k=1,self%cell_np
+      p=self%lc(k,c)
+      DO j=self%kpc(p),self%kpc(p+1)-1
+        col=bcolor(blk(self%lpc(j)))
+        IF(col>0)stamp(col)=ib
+      END DO
+    END DO
+  END DO
+  col=1
+  DO WHILE(stamp(col)==ib)
+    col=col+1
+  END DO
+  bcolor(ib)=col
+  plan%ncolors=MAX(plan%ncolors,col)
+END DO
+DEALLOCATE(stamp,blk)
+!---Order blocks by color
+plan%nblocks=nb
+ALLOCATE(plan%kcolor(plan%ncolors+1),plan%kblock(nb+1),plan%lcell(nc))
+plan%kcolor(1)=1
+nb2=0
+ncell=0
+DO col=1,plan%ncolors
+  DO ib=1,nb
+    IF(bcolor(ib)/=col)CYCLE
+    nb2=nb2+1
+    plan%kblock(nb2)=ncell+1
+    DO i=kblk(ib),kblk(ib+1)-1
+      ncell=ncell+1
+      plan%lcell(ncell)=lblk(i)
+    END DO
+  END DO
+  plan%kcolor(col+1)=nb2+1
+END DO
+plan%kblock(nb+1)=nc+1
+DEALLOCATE(bcolor,kblk,lblk)
+IF(oft_debug_print(2))WRITE(*,'(2A,I8,A,I6,A,I4,A)')oft_indent,'Assembly plan: ',nb, &
+  ' blocks (',bsize,' cells), ',plan%ncolors,' colors'
+DEBUG_STACK_POP
+END SUBROUTINE asm_plan_build
+!---------------------------------------------------------------------------------
+!> Destroy threaded assembly plan
+!---------------------------------------------------------------------------------
+SUBROUTINE asm_plan_destroy(plan)
+TYPE(oft_asm_plan), INTENT(inout) :: plan !< Plan to destroy
+IF(ASSOCIATED(plan%kcolor))DEALLOCATE(plan%kcolor)
+IF(ASSOCIATED(plan%kblock))DEALLOCATE(plan%kblock)
+IF(ASSOCIATED(plan%lcell))DEALLOCATE(plan%lcell)
+plan%nc=0
+plan%ncolors=0
+plan%nblocks=0
+END SUBROUTINE asm_plan_destroy
+!---------------------------------------------------------------------------------
+!> Check that the assembly plan of a mesh is valid
+!!
+!! Every cell must appear exactly once and no two blocks of the same color may
+!! share a vertex.
+!---------------------------------------------------------------------------------
+FUNCTION mesh_asm_plan_check(self) RESULT(valid)
+CLASS(oft_amesh), INTENT(inout) :: self !< Mesh
+LOGICAL :: valid !< Plan is valid?
+INTEGER(i4) :: ic,ib,i,k,p
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: cell_count,pblock,pcolor
+TYPE(oft_asm_plan), POINTER :: plan
+DEBUG_STACK_PUSH
+plan=>mesh_asm_plan(self)
+valid=(plan%nc==self%nc).AND.(plan%kblock(plan%nblocks+1)==self%nc+1) &
+  .AND.(plan%kcolor(plan%ncolors+1)==plan%nblocks+1)
+IF(valid)THEN
+  ALLOCATE(cell_count(self%nc),pblock(self%np),pcolor(self%np))
+  cell_count=0
+  pblock=0
+  pcolor=0
+  DO ic=1,plan%ncolors
+    DO ib=plan%kcolor(ic),plan%kcolor(ic+1)-1
+      DO i=plan%kblock(ib),plan%kblock(ib+1)-1
+        cell_count(plan%lcell(i))=cell_count(plan%lcell(i))+1
+        DO k=1,self%cell_np
+          p=self%lc(k,plan%lcell(i))
+          !---Vertex already used by another block of this color?
+          IF((pcolor(p)==ic).AND.(pblock(p)/=ib))valid=.FALSE.
+          pcolor(p)=ic
+          pblock(p)=ib
+        END DO
+      END DO
+    END DO
+  END DO
+  IF(ANY(cell_count/=1))valid=.FALSE.
+  DEALLOCATE(cell_count,pblock,pcolor)
+END IF
+DEBUG_STACK_POP
+END FUNCTION mesh_asm_plan_check
+!---------------------------------------------------------------------------------
+!> Boundary faces grouped by the volume cell that contains them
+!!
+!! The boundary faces in cell `i` are `lface(kface(i):kface(i+1)-1)`, in increasing
+!! order. Boundary integrals that add to the unknowns of the parent cell can use this
+!! to visit faces in the conflict-free order of the volume mesh's assembly plan
+!! (@ref oft_asm_plan). The plan of the boundary mesh is not sufficient for this, as
+!! the parent cells of two faces may share a vertex that is not on the boundary.
+!---------------------------------------------------------------------------------
+SUBROUTINE mesh_bface_cells(self,nbf,kface,lface)
+CLASS(oft_mesh), INTENT(in) :: self !< Volume mesh
+INTEGER(i4), INTENT(in) :: nbf !< Number of boundary faces (cells of the boundary mesh)
+INTEGER(i4), ALLOCATABLE, DIMENSION(:), INTENT(out) :: kface !< Start of each cell's faces in `lface` [nc+1]
+INTEGER(i4), ALLOCATABLE, DIMENSION(:), INTENT(out) :: lface !< Boundary faces ordered by parent cell [nbf]
+INTEGER(i4) :: i,cell,lmap(3)
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: fcell,fill
+DEBUG_STACK_PUSH
+ALLOCATE(kface(self%nc+1),lface(nbf),fcell(nbf),fill(self%nc))
+kface=0
+DO i=1,nbf
+  CALL self%get_surf_map(i,cell,lmap)
+  fcell(i)=cell
+  kface(cell+1)=kface(cell+1)+1
+END DO
+kface(1)=1
+DO i=1,self%nc
+  kface(i+1)=kface(i+1)+kface(i)
+END DO
+fill=kface(1:self%nc)
+DO i=1,nbf
+  lface(fill(fcell(i)))=i
+  fill(fcell(i))=fill(fcell(i))+1
+END DO
+DEALLOCATE(fcell,fill)
+DEBUG_STACK_POP
+END SUBROUTINE mesh_bface_cells
 END MODULE oft_mesh_type
