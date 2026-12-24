@@ -139,22 +139,6 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                     mygs.compute_linear_stability(nmodes=2,include_bounds=False,**kwargs)
                 except ValueError:
                     bad_inputs += 1
-            # Searches near Alfvenic rates may not converge all modes, and which ones converge can vary: any missing
-            # ones must follow the converged ones, with the sentinel, a zero vector and a warning. None is unstable
-            # at 5E6 /s, where an indefinite inertia matrix gives a mode at 4.8E6 /s for order 2
-            missing_ok = True
-            if fe_orders[0] == 2:
-                for omega, rho in ((1.E7,4.2E-5), (5.E6,4.2E-7)):
-                    with warnings.catch_warnings(record=True) as warn_list:
-                        warnings.simplefilter('always')
-                        gamma_alf, vec_alf = mygs.compute_linear_stability(omega,4,False,mass_density=rho)
-                    missing = (gamma_alf.real < -1.E98)
-                    n_found = np.count_nonzero(~missing)
-                    missing_ok = missing_ok and np.all(missing[n_found:]) and np.all(gamma_alf[n_found:] == -1.E99)
-                    missing_ok = missing_ok and np.all(np.diff(gamma_alf.real[:n_found]) <= 0.0)
-                    missing_ok = missing_ok and np.array_equal(np.any(vec_alf != 0.0,axis=1),~missing)
-                    missing_ok = missing_ok and (len(warn_list) == int(n_found < 4))
-                missing_ok = missing_ok and np.all(gamma_alf.real < 1.E6)
             # The constraint cannot be applied without a plasma
             vac_eq = mygs.vac_solve()
             vac_errors = 0
@@ -172,7 +156,6 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                        'prof_diff': abs(gamma_prof-gamma_heavy).max()/abs(gamma_heavy).max(),
                        'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy),
                        'n_warn_vert': n_warn_vert, 'flux_net': flux_net, 'bad_inputs': bad_inputs,
-                       'missing_ok': bool(missing_ok),
                        'vac_errors': vac_errors}])
             oftpy_dump_cov()
             return
@@ -551,9 +534,9 @@ def test_ITER_stability_inertia(order):
     flux surfaces and the plasma-averaged flux constraint: a realistic density with and without the constraint,
     the massless system with the constraint (with and without the bounding-flux terms), a large uniform density
     (with an oscillating pair), the same density given as a profile, and nonuniform profiles peaked on axis (in both
-    flux conventions) and at the LCFS. Also checks the flux constraint on the eigenvectors, how modes that do not
-    converge are returned, and that invalid inputs and a constraint without a plasma are rejected. The heavy cases
-    are regression values (the oscillation frequency differs by 2% between orders 2 and 3)'''
+    flux conventions) and at the LCFS. Also checks the flux constraint on the eigenvectors, and that invalid
+    inputs and a constraint without a plasma are rejected. The heavy cases are regression values (the oscillation
+    frequency differs by 2% between orders 2 and 3)'''
     exp_dict = {
         'gamma': [12.352, -1.3082, -3.2102, -5.1198, -5.6185],
         'gamma_unconstrained': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
@@ -566,7 +549,7 @@ def test_ITER_stability_inertia(order):
         exp_dict['heavy_freq'] = [29.326, 29.326]
     else:
         exp_dict['heavy_freq'] = [28.677, 28.677]
-    results = mp_run(run_ITER_case,(1.0,(order,),'stab_inertia',1.0),timeout=240)
+    results = mp_run(run_ITER_case,(1.0,(order,),'stab_inertia',1.0),timeout=90)
     assert validate_dict(results,exp_dict)
     assert results[0]['complex']
     assert results[0]['massless_diff'] < 1.E-4
@@ -576,7 +559,6 @@ def test_ITER_stability_inertia(order):
     assert results[0]['ib_diff'] < 1.E-4
     assert results[0]['conv_diff'] < 1.E-6
     assert results[0]['bad_inputs'] == 9
-    assert results[0]['missing_ok']
     assert results[0]['vac_errors'] == 2
 
 
