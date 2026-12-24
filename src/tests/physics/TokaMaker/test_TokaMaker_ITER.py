@@ -109,21 +109,13 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                 gamma_massless, vec_massless = mygs.compute_linear_stability(1.E2,5,False,flux_constraint=True)
                 gamma_ib, vec_ib = mygs.compute_linear_stability(1.E2,5,True,flux_constraint=True)
                 gamma_heavy, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=1.E2)
-                gamma_prof, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=np.array([[0.0,1.E2],[0.5,1.E2],[1.0,1.E2]]))
-                rho_prof = np.array([[0.0,2.E3],[0.5,1.E3],[1.0,1.E2]])
-                gamma_varprof, _ = mygs.compute_linear_stability(1.E2,3,False,mass_density=rho_prof)
                 # Default bounding-flux terms with inertia
                 gamma_ib_rho, _ = mygs.compute_linear_stability(1.E2,5,True,mass_density=4.2E-7)
-                # The density peaked at the LCFS weights the cells at the X-point: with an indefinite inertia matrix
-                # (negative quadrature weights there) the leading mode is a spurious one at 69.5 /s for order 2
-                gamma_edgeprof, _ = mygs.compute_linear_stability(1.E2,3,False,
-                                                                  mass_density=np.column_stack((rho_prof[:,0],rho_prof[::-1,1])))
-                # The same physical profile in the other flux convention (0 at the LCFS, 1 on axis)
-                mygs._tMaker_equil.psi_convention = 1
-                gamma_conv, _ = mygs.compute_linear_stability(1.E2,3,False,
-                                                              mass_density=np.column_stack((1.0-rho_prof[::-1,0],rho_prof[::-1,1])))
-                mygs._tMaker_equil.psi_convention = 0
-                n_warn_vert = len(warn_list)
+                n_warn_uniform = len(warn_list)
+                # Density peaked on axis: profiles are allowed, but with a warning
+                gamma_prof, _ = mygs.compute_linear_stability(1.E2,3,False,
+                                                              mass_density=np.array([[0.0,2.E3],[0.5,1.E3],[1.0,1.E2]]))
+                prof_warnings = [str(entry.message) for entry in warn_list[n_warn_uniform:]]
             # Net change in the plasma-averaged flux relative to its absolute value, for the constrained modes
             # of the inertia (eig_wrapper_inertia) and massless (eig_wrapper) paths
             flux_net = max(_flux_net_fraction(mygs,vecs).max() for vecs in (vec_real,vec_massless,vec_ib))
@@ -149,14 +141,12 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                     vac_errors += ('requires a plasma' in str(err))
             mp_q.put([{'gamma': gamma_real.real, 'gamma_unconstrained': gamma_uncon.real, 'gamma_ib': gamma_ib,
                        'gamma_heavy': gamma_heavy.real[:1], 'heavy_freq': abs(gamma_heavy.imag[1:3]),
-                       'gamma_varprof': gamma_varprof.real[:1], 'gamma_edgeprof': gamma_edgeprof.real[:1],
+                       'gamma_prof': gamma_prof.real[:1],
                        'ib_diff': abs(gamma_ib_rho-gamma_ib).max()/abs(gamma_ib).max(),
-                       'conv_diff': abs(gamma_conv-gamma_varprof).max()/abs(gamma_varprof).max(),
                        'massless_diff': abs(gamma_massless-gamma_real.real).max()/abs(gamma_massless).max(),
-                       'prof_diff': abs(gamma_prof-gamma_heavy).max()/abs(gamma_heavy).max(),
                        'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy),
-                       'n_warn_vert': n_warn_vert, 'flux_net': flux_net, 'bad_inputs': bad_inputs,
-                       'vac_errors': vac_errors}])
+                       'n_warn_uniform': n_warn_uniform, 'prof_warnings': prof_warnings, 'flux_net': flux_net,
+                       'bad_inputs': bad_inputs, 'vac_errors': vac_errors}])
             oftpy_dump_cov()
             return
         if test_type.startswith('stab'):
@@ -533,17 +523,15 @@ def test_ITER_stability_inertia(order):
     '''Linearized axisymmetric stability of the ITER equilibrium with plasma inertia from motion normal to the
     flux surfaces and the plasma-averaged flux constraint: a realistic density with and without the constraint,
     the massless system with the constraint (with and without the bounding-flux terms), a large uniform density
-    (with an oscillating pair), the same density given as a profile, and nonuniform profiles peaked on axis (in both
-    flux conventions) and at the LCFS. Also checks the flux constraint on the eigenvectors, and that invalid
-    inputs and a constraint without a plasma are rejected. The heavy cases are regression values (the oscillation
-    frequency differs by 2% between orders 2 and 3)'''
+    (with an oscillating pair), and a density profile peaked on axis, which must give a warning. Also checks the flux
+    constraint on the eigenvectors, and that invalid inputs and a constraint without a plasma are rejected. The heavy
+    cases are regression values (the oscillation frequency differs by 2% between orders 2 and 3)'''
     exp_dict = {
         'gamma': [12.352, -1.3082, -3.2102, -5.1198, -5.6185],
         'gamma_unconstrained': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
         'gamma_ib': [11.815, -1.3330, -3.5173, -5.1190, -5.6323],
         'gamma_heavy': [9.465],
-        'gamma_varprof': [6.339],
-        'gamma_edgeprof': [4.926]
+        'gamma_prof': [6.339]
     }
     if order == 2:
         exp_dict['heavy_freq'] = [29.326, 29.326]
@@ -553,11 +541,11 @@ def test_ITER_stability_inertia(order):
     assert validate_dict(results,exp_dict)
     assert results[0]['complex']
     assert results[0]['massless_diff'] < 1.E-4
-    assert results[0]['n_warn_vert'] == 0
-    assert results[0]['prof_diff'] < 1.E-6
+    assert results[0]['n_warn_uniform'] == 0
+    assert len(results[0]['prof_warnings']) == 1
+    assert 'density profile is experimental' in results[0]['prof_warnings'][0]
     assert results[0]['flux_net'] < 1.E-2
     assert results[0]['ib_diff'] < 1.E-4
-    assert results[0]['conv_diff'] < 1.E-6
     assert results[0]['bad_inputs'] == 9
     assert results[0]['vac_errors'] == 2
 

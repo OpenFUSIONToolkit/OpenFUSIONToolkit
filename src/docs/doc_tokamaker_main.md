@@ -197,7 +197,11 @@ of the motion normal to the flux surfaces, \f$ \xi_n = -\delta\psi/|\nabla\psi_0
 \f$ |\nabla\psi_0| \f$ vanishes at the magnetic axis and at X-points, so it is limited below by `grad_floor` times its maximum
 in the plasma.
 
-This model is meant to show that a mode has passed the ideal-wall limit, not to predict its growth rate there:
+\note Plasma inertia is _not_ meant to provide accurate growth rates. Its purpose is to limit growth rates, so that modes are
+not lost from the spectrum when they become ideal-wall unstable. A uniform `mass_density` is enough for this. Density
+profiles are experimental: they do not make the growth rates more accurate, and a warning is issued if one is used.
+
+The main limits of the model are:
  - Growth rates on conductor time scales do not depend on a realistic density or on `grad_floor`. The growth rate in the ideal
    limit does: on the ITER test case without a wall it changes by 5% for `grad_floor` between 1E-1 and 1E-3.
  - Motion along the flux surfaces, including parallel flow, carries no mass. For a rigid vertical shift of a uniform ellipse
@@ -221,8 +225,8 @@ equilibria may keep some. On the ITER test case it removes the only one and chan
 0.2% with `include_bounds=False`. The assumption is weakest where the toroidal field is weak (eg. FRCs and spheromaks).
 
 ### Choosing options
- - Use `mass_density` to keep modes past the ideal-wall limit in the spectrum. `damping_scale` serves the same purpose through
-   a plasma resistivity, but its result depends on the value chosen and on `omega`.
+ - Use a uniform `mass_density` to keep modes past the ideal-wall limit in the spectrum. `damping_scale` serves the same
+   purpose through a plasma resistivity, but its result depends on the value chosen and on `omega`.
  - Set `flux_constraint` to the same value in runs with and without `mass_density` that are compared, since it also changes the
    stable modes.
  - Search with `omega` near the conductor time scales. The many stable oscillations near Alfvenic rates can keep a search there

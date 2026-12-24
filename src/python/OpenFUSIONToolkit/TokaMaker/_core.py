@@ -2706,7 +2706,8 @@ class TokaMaker():
                              Plasma inertia (`mass_density`) also limits the growth rate, without a
                              parameter that affects modes on conductor time scales
         @param mass_density Plasma mass density for inertia inside the LCFS: `None` (massless, default), a uniform
-                            value [kg/m^3], or a piecewise linear profile [:,2] of (\f$ \hat{\psi} \f$, \f$ \rho \f$)
+                            value [kg/m^3] (recommended), or a piecewise linear profile [:,2] of
+                            (\f$ \hat{\psi} \f$, \f$ \rho \f$)
         @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
         @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
                                `mass_density`)
@@ -4413,6 +4414,10 @@ class TokaMaker_equilibrium():
         Once a mode grows much faster than the conductor time scales it can no longer be controlled, so in practice
         only the fact that it is on the Alfvenic branch matters.
 
+        @note Plasma inertia is _not_ meant to provide accurate growth rates. It limits growth rates, so that modes are
+        not lost when they become ideal-wall unstable. A uniform density is enough for this. Density
+        profiles are experimental: they do not make the growth rates more accurate, and a warning is issued if one is used.
+
         With `flux_constraint` (the default when `mass_density` is set) the eigenvectors are constrained by
         \f$ \int_P \delta\psi / R \, dA = 0 \f$ through a Lagrange multiplier. This is the plasma-wide average of
         the ideal-MHD condition on each flux surface, and removes an unphysical unstable direction of \f$ K \f$ that
@@ -4439,9 +4444,9 @@ class TokaMaker_equilibrium():
                              Plasma inertia (`mass_density`) also limits the growth rate, without a
                              parameter that affects modes on conductor time scales
         @param mass_density Plasma mass density for inertia inside the LCFS: `None` (massless, default), a uniform
-                            value [kg/m^3], or a piecewise linear profile [:,2] of (\f$ \hat{\psi} \f$, \f$ \rho \f$)
-                            with \f$ \hat{\psi} \f$ increasing and in [0,1], using the same normalized flux
-                            convention as the other profiles (`psi_convention`)
+                            value [kg/m^3] (recommended), or a piecewise linear profile [:,2] of
+                            (\f$ \hat{\psi} \f$, \f$ \rho \f$) with \f$ \hat{\psi} \f$ increasing and in
+                            [0,1], using the same normalized flux convention as the other profiles (`psi_convention`)
         @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
         @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
                                `mass_density`)
@@ -4476,6 +4481,10 @@ class TokaMaker_equilibrium():
             if not (numpy.isfinite(grad_floor) and (grad_floor > 0.0)):
                 raise ValueError("grad_floor must be positive and finite")
             nrho = rho_prof.shape[0]
+            if numpy.ndim(mass_density) > 0:
+                warn("Plasma inertia with a density profile is experimental, use with care. As a reminder, the present "
+                     "inertia implementation is not meant to provide accurate growth rates. Its purpose is to limit growth "
+                     "rates, so that modes are not lost when they become ideal-wall unstable.", stacklevel=2)
         eig_vals = numpy.zeros((nmodes,2),dtype=numpy.float64)
         eig_vecs = numpy.zeros((nmodes,self._tMaker.np),dtype=numpy.float64)
         damp_coeff = abs(omega)*damping_scale
