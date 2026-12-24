@@ -69,7 +69,9 @@ so that \f$ B_x = -\partial_z \psi \f$ and \f$ B_z = \partial_x \psi \f$ (planar
 Here:
  - \f$ \psi = \tilde{\psi} + \psi_{vac} \f$ is the total poloidal flux, where \f$ \tilde{\psi} \f$ is the evolved flux. \f$ \psi_{vac} \f$ is an optional vacuum flux (`psi_vac`, zero
    by default). It is not evolved, but is set by the driver, eg. from coil currents in the
-   MUG-TokaMaker coupling (\ref mugtok_td). See \ref doc_mug_xmhd_2d_eqns_ind.
+   MUG-TokaMaker coupling (\ref mugtok_td). See \ref doc_mug_xmhd_2d_eqns_ind. Setting up this coupling fails if an MHD
+   region touches \f$ R = 0 \f$ while TokaMaker's `axis_regularity` setting is enabled (see
+   \ref doc_tokamaker_model_options_axis).
  - \f$ B_0 \f$ is a uniform background field (`B_0`, zero by default). Its in-plane part acts like the vacuum flux
    \f$ \psi_0 = B_{0,z} x - B_{0,x} z \f$ (planar) or \f$ \psi_0 = B_{0,Z} R^2 / 2 \f$ (cylindrical) added to
    \f$ \psi_{vac} \f$, and its out-of-plane part like a uniform \f$ B_{0,y} \f$ added to the initial \f$ B_y \f$. On a

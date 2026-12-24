@@ -629,6 +629,7 @@ IF(.NOT.success)THEN
   RETURN
 END IF
 CALL self%psi%restore_local(vals_tmp)
+CALL self%device%axis_set_dependent(self%psi) ! No-op without axis regularity constraints
 DEALLOCATE(vals_tmp)
 CALL hdf5_read(self%coil_currs,filename,'tokamaker/COIL_CURRENTS',success=success,handle=fh)
 IF(.NOT.success)THEN

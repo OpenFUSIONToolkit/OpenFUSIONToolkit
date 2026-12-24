@@ -100,7 +100,8 @@ CONTAINS
 !---------------------------------------------------------
 !> Setup combined MUG and TokaMaker simulation object
 !---------------------------------------------------------
-subroutine setup_mugtok_td(self, equil, dt,lin_tol,nl_tol, mhd_flag, dens_reg, visc_reg, eta_reg, incomp, toroidal_flow)
+subroutine setup_mugtok_td(self, equil, dt,lin_tol,nl_tol, mhd_flag, dens_reg, visc_reg, eta_reg, incomp, toroidal_flow, &
+                           error_str)
 CLASS(oft_mugtok_td), INTENT(inout), TARGET :: self !< Simulation object to be setup
 TYPE(gs_equil), INTENT(inout), TARGET :: equil !< Tokamaker equilibrium object
 REAL(8), INTENT(in) :: dt !< Desired timestep [s]
@@ -112,6 +113,8 @@ REAL(8), INTENT(in) :: visc_reg(:) !< Viscosity [m^2/s] in each region [unused w
 REAL(8), INTENT(in), optional :: eta_reg(:,:)!< Electrical resistivity [in plane, out of plane], in units of mu0, in each region. Defaults to TokaMaker region resistivites
 LOGICAL, INTENT(in), optional :: incomp !< If true, use incompressible MHD model (false currently not supported)
 LOGICAL, INTENT(in), optional :: toroidal_flow !< Allow toroidal (phi) flow in MHD regions 
+CHARACTER(LEN=*), INTENT(out), optional :: error_str !< If present, unsupported inputs return a message here (empty if
+!! no error), leaving the object unset, instead of aborting
 CLASS(multigrid_mesh), POINTER :: mg_mesh 
 LOGICAL :: tor_flow
 INTEGER(i4) :: i,j,ierr
@@ -127,6 +130,24 @@ INTEGER(i4), POINTER, DIMENSION(:) :: cell_dofs, cell_dofs_p
 type(seam_list), pointer, dimension(:) :: stitch_tmp
 type(map_list), pointer, dimension(:) :: map_tmp
 CLASS(oft_vector), pointer :: tmp_vec
+CHARACTER(LEN=*), PARAMETER :: axis_error = &
+    "MHD regions touching the geometric axis (R=0) are not supported with axis_regularity enabled"
+
+IF(PRESENT(error_str))error_str=''
+!--Axis regularity constraints are fixed at TokaMaker setup, so MHD regions cannot touch R=0 when they are active
+IF(ASSOCIATED(equil%device%axis_cons))THEN
+    IF(equil%device%axis_cons%ncons>0)THEN
+        DO i=1,equil%device%mesh%nc
+            IF((equil%device%axis_cons%cell_contact(i)>0).AND.mhd_flag(equil%device%mesh%reg(i)))THEN
+                IF(PRESENT(error_str))THEN
+                    error_str=axis_error
+                    RETURN
+                END IF
+                CALL oft_abort(axis_error,"setup_mugtok_td",__FILE__)
+            END IF
+        END DO
+    END IF
+END IF
 
 !--Take mesh and single field FE reps from TokaMaker equilibrium
 mesh => equil%device%mesh
@@ -655,7 +676,7 @@ END IF
 
 !Compute TokaMaker RHS
 CALL apply_rhs(self%parent_sim%tkmr, tmp_in, tmp_out)
-CALL self%parent_sim%tkmr%gs_device%zerob_bc%apply(tmp_out) !Apply BCs
+CALL self%parent_sim%tkmr%gs_device%galerkin_bc(tmp_out) !Apply BCs and condense axis dependent DoFs
 
 !------------------------------------------------------
 ! Combine

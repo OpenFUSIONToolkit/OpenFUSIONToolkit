@@ -30,7 +30,7 @@ USE oft_blag_operators, ONLY: oft_lag_brinterp, oft_lag_bginterp, oft_blag_proje
   oft_blag_vproject
 USE mhd_utils, ONLY: mu0
 USE axi_green, ONLY: green
-USE oft_gs, ONLY: gs_factory, gs_equil, gs_save_fields, gs_setup_walls, build_dels, flux_func, &
+USE oft_gs, ONLY: gs_factory, gs_equil, gs_setup_walls, flux_func, &
   gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_trace_fl, gs_b_interp, gs_j_interp, gs_prof_interp, &
   gs_plasma_mutual, gs_source, gs_err_reason, gs_coil_source, gs_coil_source_distributed, gs_vacuum_solve, &
   gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds
@@ -55,6 +55,7 @@ TYPE, BIND(C) :: tokamaker_settings_type
   LOGICAL(KIND=c_bool) :: limited_only = .FALSE. !< Do not search for X-points when determining LCFS?
   LOGICAL(KIND=c_bool) :: dipole_mode = .FALSE. !< Use dipole mode (see \ref doc_tokamaker_model_options_dipole)
   LOGICAL(KIND=c_bool) :: mirror_mode = .FALSE. !< Use mirror mode (see \ref doc_tokamaker_model_options_mirror)
+  LOGICAL(KIND=c_bool) :: axis_regularity = .FALSE. !< Enforce regularity of psi at the geometric axis R=0 (must be set before setup)
   INTEGER(KIND=c_int) :: maxits = 40 !< Maximum NL iteration count for G-S solver
   INTEGER(KIND=c_int) :: mode = 1 !< Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$; see \ref doc_tokamaker_model_options_source)
   INTEGER(KIND=c_int) :: trace_type = 3 !< Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta)
@@ -1421,36 +1422,19 @@ END SUBROUTINE tokamaker_get_field
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_get_dels_curr(tMaker_equil_ptr,psi_vals,error_str) BIND(C,NAME="tokamaker_get_dels_curr")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
-TYPE(c_ptr), VALUE, INTENT(in) :: psi_vals !< \f$ \psi \f$ at node points
+TYPE(c_ptr), VALUE, INTENT(in) :: psi_vals !< \f$ \psi \f$ at node points (overwritten with \f$ J_{\phi} \f$)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 REAL(8), POINTER, DIMENSION(:) :: vals_tmp
-CLASS(oft_vector), POINTER :: u,v
-CLASS(oft_solver), POINTER :: minv
+CLASS(oft_vector), POINTER :: u
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
-IF(.NOT.ASSOCIATED(tMaker_equil_obj%device%dels_full))CALL build_dels(tMaker_equil_obj%device%dels_full,tMaker_equil_obj%device,"none")
 !
 CALL tMaker_equil_obj%psi%new(u)
-CALL tMaker_equil_obj%psi%new(v)
 CALL c_f_pointer(psi_vals, vals_tmp, [tMaker_equil_obj%psi%n])
 CALL u%restore_local(vals_tmp)
-!
-NULLIFY(minv)
-CALL create_cg_solver(minv)
-minv%A=>tMaker_equil_obj%device%mop
-minv%its=-2
-CALL create_diag_pre(minv%pre) ! Setup Preconditioner
-CALL tMaker_equil_obj%device%dels_full%apply(u,v)
-CALL u%set(0.d0)
-CALL minv%apply(u,v)
-CALL u%get_local(vals_tmp)
-vals_tmp=vals_tmp/mu0
-!
+CALL tMaker_equil_obj%device%psi2curr(u,vals_tmp)
 CALL u%delete()
-CALL v%delete()
-CALL minv%pre%delete()
-CALL minv%delete()
-DEALLOCATE(u,v,minv)
+DEALLOCATE(u)
 END SUBROUTINE tokamaker_get_dels_curr
 !---------------------------------------------------------------------------------
 !> Compute plasma toroidal current density using G-S RHS source
@@ -1465,7 +1449,6 @@ CLASS(oft_solver), POINTER :: minv
 TYPE(gs_j_interp) :: j_interp
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
-IF(.NOT.ASSOCIATED(tMaker_equil_obj%device%dels_full))CALL build_dels(tMaker_equil_obj%device%dels_full,tMaker_equil_obj%device,"none")
 !
 CALL tMaker_equil_obj%psi%new(u)
 CALL tMaker_equil_obj%psi%new(v)
@@ -1694,8 +1677,7 @@ IF(tMaker_equil_obj%has_plasma)THEN
   CALL tMaker_equil_obj%psi%new(vec1)
   CALL tMaker_equil_obj%psi%new(vec2)
   CALL gs_source(tMaker_equil_obj,tMaker_equil_obj%psi,rhs,vec1,vec2,tmp1,tmp2,tmp3,tmp4)
-  CALL vec1%set(0.d0)
-  CALL tMaker_equil_obj%device%lu_solver%apply(vec1,rhs)
+  CALL gs_vacuum_solve(tMaker_equil_obj%device,vec1,rhs)
   CALL gs_plasma_mutual(tMaker_equil_obj,vec1,vals_tmp(tMaker_equil_obj%device%ncoils+1),itor)
   vals_tmp(tMaker_equil_obj%device%ncoils+1)=vals_tmp(tMaker_equil_obj%device%ncoils+1)/itor
   CALL rhs%delete()
@@ -2142,6 +2124,7 @@ IF(update_bounds)THEN
 END IF
 CALL c_f_pointer(psi_vals, vals_tmp, [tMaker_equil_obj%psi%n])
 CALL tMaker_equil_obj%psi%restore_local(vals_tmp)
+CALL tMaker_equil_obj%device%axis_set_dependent(tMaker_equil_obj%psi) ! No-op without axis regularity constraints
 IF(update_bounds)CALL gs_update_bounds(tMaker_equil_obj)
 END SUBROUTINE tokamaker_set_psi
 !---------------------------------------------------------------------------------
@@ -2224,6 +2207,7 @@ IF(ASSOCIATED(tMaker_obj%device%fe_rep))THEN
   IF(TRIM(tMaker_obj%device%limiter_file)/=TRIM(limfile_new))changed=changed//', "limiter_file"'
   IF(tMaker_obj%device%dipole_mode.NEQV.LOGICAL(settings%dipole_mode))changed=changed//', "dipole_mode"'
   IF(tMaker_obj%device%mirror_mode.NEQV.LOGICAL(settings%mirror_mode))changed=changed//', "mirror_mode"'
+  IF(ASSOCIATED(tMaker_obj%device%axis_cons).NEQV.LOGICAL(settings%axis_regularity))changed=changed//', "axis_regularity"'
   IF(LEN(changed)>0)THEN
     error_msg='Setting(s) '//changed(3:)//' cannot be changed after setup_model(); set before setup ' &
       //'(call reset() to rebuild the model)'
@@ -2249,6 +2233,13 @@ IF((.NOT.tMaker_obj%device%dipole_mode).AND.settings%dipole_mode)CALL oft_warn("
 tMaker_obj%device%dipole_mode=settings%dipole_mode
 IF((.NOT.tMaker_obj%device%mirror_mode).AND.settings%mirror_mode)CALL oft_warn("TokaMaker's mirror functionality is experimental, use with caution and report bugs")
 tMaker_obj%device%mirror_mode=settings%mirror_mode
+!---Axis regularity is enabled by the presence of the constraint object, built during setup
+IF(settings%axis_regularity)THEN
+  IF(.NOT.ASSOCIATED(tMaker_obj%device%axis_cons))ALLOCATE(tMaker_obj%device%axis_cons)
+ELSE IF(ASSOCIATED(tMaker_obj%device%axis_cons))THEN
+  CALL tMaker_obj%device%axis_cons%delete()
+  DEALLOCATE(tMaker_obj%device%axis_cons)
+END IF
 tMaker_obj%device%limiter_file=limfile_new
 END SUBROUTINE tokamaker_set_settings
 !---------------------------------------------------------------------------------

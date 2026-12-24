@@ -13,6 +13,7 @@
 !------------------------------------------------------------------------------
 MODULE gs_eq
 USE oft_base
+USE oft_gs, ONLY: gs_axis_tol
 USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes, hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_mesh_type, ONLY: oft_mesh, bmesh_findcell
 USE oft_mesh_local, ONLY: bmesh_local_init
@@ -155,15 +156,21 @@ pt=self%mesh%log2phys(cell,f)
 IF(self%cyl_axis==1)THEN
   rz(1)=SQRT(SUM(pt([2,3])**2))
   rz(2)=pt(1)
-  rhat=pt([2,3])/rz(1)
+  rhat=pt([2,3])
 ELSE IF(self%cyl_axis==2)THEN
   rz(1)=SQRT(SUM(pt([1,3])**2))
   rz(2)=pt(2)
-  rhat=pt([1,3])/rz(1)
+  rhat=pt([1,3])
 ELSE IF(self%cyl_axis==3)THEN
   rz(1)=SQRT(SUM(pt([1,2])**2))
   rz(2)=pt(3)
-  rhat=pt([1,2])/rz(1)
+  rhat=pt([1,2])
+END IF
+!---Radial unit vector; on the axis (R=0) the horizontal field vanishes (regular limit)
+IF(rz(1)>gs_axis_tol)THEN
+  rhat=rhat/rz(1)
+ELSE
+  rhat=0.d0
 END IF
 that=[-rhat(2),rhat(1)]
 !---Get logical position on TRI-MESH

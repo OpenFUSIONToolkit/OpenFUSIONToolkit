@@ -21,9 +21,9 @@ use oft_la_base, only: oft_vector
 use oft_lu, only: lapack_matinv
 !---
 use oft_lag_basis, only: oft_blag_d2eval, oft_blag_geval
-use oft_blag_operators, only: oft_lag_brinterp, oft_lag_bginterp
-use oft_gs, only: gs_equil, gs_dflux, gs_itor_nl, gs_psi2r, &
-  gs_err_reason, gs_test_bounds, gs_get_qprof, gs_epsilon
+use oft_blag_operators, only: oft_lag_brinterp, oft_lag_bginterp, oft_lag_bg2interp
+use oft_gs, only: gs_bpol, gs_equil, gs_dflux, gs_itor_nl, gs_psi2r, &
+  gs_err_reason, gs_test_bounds, gs_get_qprof, gs_epsilon, gs_fpol
 ! use oft_gs_profiles, only: twolam_flux_func
 use tracing_2d, only: active_tracer, tracer, set_tracer
 use mhd_utils, only: mu0
@@ -1500,7 +1500,8 @@ TYPE(gs_equil), INTENT(inout) :: gs !< Needs docs
 REAL(8) :: val !< Needs docs
 TYPE(oft_lag_brinterp) :: psi_eval
 TYPE(oft_lag_bginterp) :: psi_geval
-REAL(8) :: goptmp(3,3),v,psi(1),gpsi(3),rmin,rdiff,btmp(3)
+TYPE(oft_lag_bg2interp) :: psi_g2eval
+REAL(8) :: goptmp(3,3),v,psi(1),gpsi(3),rmin,rdiff,btmp(3),bpol(2)
 INTEGER(4) :: i,ip
 CLASS(oft_bmesh), POINTER :: smesh
 smesh=>gs%device%mesh
@@ -1527,18 +1528,18 @@ psi_eval%u=>gs%psi
 CALL psi_eval%setup(gs%device%fe_rep)
 psi_geval%u=>gs%psi
 CALL psi_geval%setup(gs%device%fe_rep)
+psi_g2eval%u=>gs%psi
+CALL psi_g2eval%setup(gs%device%fe_rep)
 call smesh%jacobian(self%cell,self%f,goptmp,v)
 call psi_eval%interp(self%cell,self%f,goptmp,psi)
 call psi_geval%interp(self%cell,self%f,goptmp,gpsi)
+CALL gs_bpol(gs%device,psi_g2eval,self%cell,self%f,self%r(1),gpsi,bpol)
 CALL psi_eval%delete()
 CALL psi_geval%delete()
-btmp(1)= -gs%psiscale*gpsi(2)/self%r(1)
-IF(gs%mode==0)THEN
-  btmp(2)= gs%psiscale*(gs%ffp_scale*gs%I%f(psi(1))+gs%I%f_offset)/self%r(1)
-ELSE
-  btmp(2)=gs%psiscale*SIGN(1.d0,gs%I%f_offset)*SQRT(gs%ffp_scale*gs%I%f(psi(1)) + gs%I%f_offset**2)/self%r(1)
-END IF
-btmp(3)= gs%psiscale*gpsi(1)/self%r(1)
+CALL psi_g2eval%delete()
+btmp(1)= gs%psiscale*bpol(1)
+btmp(2)= gs%psiscale*gs_fpol(gs,psi(1))/(self%r(1)+gs_epsilon)
+btmp(3)= gs%psiscale*bpol(2)
 !---
 val = DOT_PRODUCT(btmp,self%v)
 END FUNCTION fit_field_eval
