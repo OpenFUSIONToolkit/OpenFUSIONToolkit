@@ -905,6 +905,7 @@ IF(PRESENT(iblock).AND.PRESENT(jblock))THEN
   rows=self%i_map(iblock)%offset+i_inds-1
   DO j=1,m
     IF(ASSOCIATED(self%collapsed))CALL mask_collapsed_rows(self,i_inds,j_inds(j),b(:,j),n,iblock,jblock,rows)
+    IF(ALL(rows<0))CYCLE
     CALL MatSetValuesLocal(self%M,n,rows, &
       1,self%j_map(jblock)%offset+j_inds(j:j)-1,b(:,j),INSERT_VALUES,ierr)
   END DO
@@ -914,7 +915,7 @@ ELSE
       'mat_set_values',__FILE__)
   END IF
   DO j=1,m
-    CALL MatSetValuesLocal(self%M,n,i_inds-1,1,j_inds(j:j)-1,b(:,j),ADD_VALUES,ierr)
+    CALL MatSetValuesLocal(self%M,n,i_inds-1,1,j_inds(j:j)-1,b(:,j),INSERT_VALUES,ierr)
   END DO
 END IF
 !$omp end critical (petsc_mat)
@@ -943,6 +944,7 @@ IF(PRESENT(iblock).AND.PRESENT(jblock))THEN
   rows=self%i_map(iblock)%offset+i_inds-1
   DO j=1,m
     IF(ASSOCIATED(self%collapsed))CALL mask_collapsed_rows(self,i_inds,j_inds(j),b(:,j),n,iblock,jblock,rows)
+    IF(ALL(rows<0))CYCLE
     CALL MatSetValuesLocal(self%M,n,rows, &
       1,self%j_map(jblock)%offset+j_inds(j:j)-1,b(:,j),ADD_VALUES,ierr)
   END DO

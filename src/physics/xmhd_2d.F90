@@ -1933,7 +1933,7 @@ ELSE
 END IF
 END SUBROUTINE setup_jacobian
 !---------------------------------------------------------------------------
-!> Get references to the BC flags of all fields, in field order
+!> Get references to the BC flags of all fields, in field order (not associated if not set)
 !---------------------------------------------------------------------------
 SUBROUTINE get_bc_flags(self,bc_flags)
 CLASS(oft_xmhd_2d_sim), INTENT(in) :: self !< Simulation object
@@ -1947,7 +1947,7 @@ bc_flags(5)%v=>self%T_bc
 bc_flags(6)%v=>self%psi_bc
 bc_flags(7)%v=>self%by_bc
 DO i=1,7
-  bc_flags(i)%n=SIZE(bc_flags(i)%v)
+  IF(ASSOCIATED(bc_flags(i)%v))bc_flags(i)%n=SIZE(bc_flags(i)%v)
 END DO
 END SUBROUTINE get_bc_flags
 

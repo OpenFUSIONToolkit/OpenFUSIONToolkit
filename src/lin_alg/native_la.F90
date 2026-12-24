@@ -3751,6 +3751,9 @@ TYPE(oft_graph), INTENT(inout) :: graph_out !< Symmetric graph (`kr` and `lc` ar
 INTEGER(i4) :: i,j,k,n
 INTEGER(i4), ALLOCATABLE :: kr(:),lc(:),row(:)
 DEBUG_STACK_PUSH
+IF(graph_in%nr/=graph_in%nc)CALL oft_abort('Graph must be square','graph_symmetrize',__FILE__)
+IF(graph_in%nnz>(HUGE(graph_in%nnz)-1)/2)CALL oft_abort('Graph is too large for 32-bit indexing', &
+  'graph_symmetrize',__FILE__)
 n=graph_in%nr
 !---Collect both directions of each entry (with duplicates)
 ALLOCATE(kr(n+1),lc(2*graph_in%nnz))

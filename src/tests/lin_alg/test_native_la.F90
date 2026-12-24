@@ -28,7 +28,7 @@
 !!   keeping diagonal entries, against the expected entries of the CSR structure
 !! - Matrices with collapsed (constrained) rows, real and complex, against the same matrix with
 !!   a full pattern (local and full local values, products), with zeros added to removed entries.
-!!   If `check_abort=T` a non-zero value is added instead, which must abort
+!!   If `check_abort` is set to a matrix type a non-zero value is added instead, which must abort
 !! - Synchronization by ownership after ownership is set or changed on a seam whose
 !!   stitching plan was already built
 !! - maxpy and mdot with non-native vectors in the list (copied) against native vectors
@@ -390,7 +390,7 @@ USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: oft_lag_getlop, oft_lag_getmop, oft_lag_zerob, oft_vlag_zerob
 IMPLICIT NONE
 INTEGER(i4) :: io_unit,nfail,ierr
-LOGICAL :: check_abort = .FALSE.
+CHARACTER(LEN=10) :: check_abort = 'none'
 REAL(r8), PARAMETER :: tol=1.d-12
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
@@ -408,7 +408,10 @@ IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for
 CALL oft_lag_setup(mg_mesh,2,ML_oft_lagrange,ML_vlag_obj=ML_oft_vlagrange,minlev=-1)
 !---Run tests
 nfail=0
-IF(check_abort)CALL test_collapse()
+IF(check_abort/='none')THEN
+  CALL test_collapse_abort(check_abort)
+  CALL oft_finalize
+END IF
 CALL test_ops()
 CALL test_access()
 CALL test_multi()
@@ -1579,15 +1582,6 @@ DO i=1,mg_mesh%mesh%nc
     END DO
   END DO
 END DO
-!---Only zeros can be added to removed entries
-IF(check_abort)THEN
-  DO i=1,ne
-    IF(flag3(i))EXIT
-  END DO
-  val=1.d-30
-  CALL coll%add_values([i],[i],val,1,1,3,1)
-  RETURN
-END IF
 !---Compare values
 nerrs(1)=coll_errs(F,A,F%M,A%M)
 SELECT TYPE(ccoll)
@@ -1642,6 +1636,41 @@ CALL y%delete
 CALL z%delete
 DEALLOCATE(x,y,z,flag3,dofs,cval)
 END SUBROUTINE test_collapse
+! Add a non-zero value to an entry removed by collapsing a row, which must abort. The matrix type is native
+! ('real' or 'complex') or PETSc ('petsc', requires `use_petsc=T`)
+SUBROUTINE test_collapse_abort(mat_type)
+CHARACTER(LEN=*), INTENT(in) :: mat_type
+INTEGER(i4) :: ne
+REAL(r8) :: val(1,1)
+COMPLEX(c8) :: cval(1,1)
+LOGICAL, ALLOCATABLE, TARGET, DIMENSION(:) :: flag
+CLASS(oft_matrix), POINTER :: coll => NULL()
+CLASS(oft_cmatrix), POINTER :: ccoll => NULL()
+TYPE(oft_1d_logical) :: flags(3)
+IF((mat_type=='petsc').NEQV.use_petsc)CALL oft_abort('Matrix type does not match backend','test_collapse_abort',__FILE__)
+ne=ML_oft_lagrange%current_level%ne
+ALLOCATE(flag(ne))
+flag=.FALSE.
+flag(1)=.TRUE.
+flags(3)%n=ne
+flags(3)%v=>flag
+CALL ML_oft_vlagrange%current_level%mat_create(coll,row_flags=flags)
+!---Zeros are ignored, so only the second value may abort
+val=0.d0
+cval=(0.d0,0.d0)
+IF(mat_type=='complex')THEN
+  CALL native_matrix_share(coll,ccoll)
+  CALL ccoll%add_values([1],[1],cval,1,1,3,1)
+  WRITE(*,*)'Zero value ignored'
+  cval=(0.d0,1.d-30)
+  CALL ccoll%add_values([1],[1],cval,1,1,3,1)
+ELSE
+  CALL coll%add_values([1],[1],val,1,1,3,1)
+  WRITE(*,*)'Zero value ignored'
+  val=1.d-30
+  CALL coll%add_values([1],[1],val,1,1,3,1)
+END IF
+END SUBROUTINE test_collapse_abort
 ! Number of full entries that do not match the collapsed matrix (removed entries must be zero)
 FUNCTION coll_errs(F,A,mf,mc) RESULT(nerr)
 TYPE(oft_native_matrix), INTENT(in) :: F,A

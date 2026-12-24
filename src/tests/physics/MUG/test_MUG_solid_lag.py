@@ -53,3 +53,10 @@ def test_solid_collapse_blocks():
 def test_solid_collapse_mpi():
     '''As `test_solid_collapse`, distributed over two MPI processes.'''
     assert validate_solid_collapse(EXE, 'norm', 'd', 'd', 1.E-4, max_its_ratio=1.5, tight=True, nlevels=2, nproc=2)
+
+
+@pytest.mark.mpi
+def test_solid_collapse_petsc_mpi():
+    '''As `test_solid_collapse_mpi`, with the PETSc backend (distributed `MATMPIAIJ` matrices).'''
+    assert validate_solid_collapse(EXE, 'norm', 'd', 'd', 1.E-4, max_its_ratio=1.5, tight=True, nlevels=2, nproc=2,
+                                   petsc=True)
