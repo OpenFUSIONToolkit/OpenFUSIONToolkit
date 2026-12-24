@@ -267,6 +267,36 @@ def test_petsc_lu_xml_type_aborts():
     assert xml_setup(xml_file, petsc=True, expect_abort="`type` element is no longer supported")
 
 #============================================================================
+# PETSc LU packages, for <solver type="lu"> and <pre type="lu">
+@pytest.mark.parametrize("package_xml", ("", "<package>petsc</package>"), ids=("default", "petsc"))
+def test_petsc_lu_pre(package_xml):
+    '''PETSc GMRES with an LU preconditioner is a direct solve with any package.'''
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="lu">{0}</pre>
+    </solver>
+    """.format(package_xml)
+    assert xml_setup(xml_file, petsc=True)
+    assert validate_result(1, 5.1147216970434615)
+
+@pytest.mark.parametrize("xml_file", (
+    pytest.param('<solver type="lu"><package>bad</package></solver>', id="solver"),
+    pytest.param('<solver type="gmres"><its>-3</its><nrits>20</nrits>'
+                 '<pre type="lu"><package>bad</package></pre></solver>', id="pre"),
+))
+def test_petsc_lu_bad_package_aborts(xml_file):
+    '''The LU package is read and checked for both solvers and preconditioners.'''
+    assert xml_setup(xml_file, petsc=True, expect_abort='Solver package "bad" is unknown or not available')
+
+@pytest.mark.mpi
+def test_petsc_lu_distributed_package_aborts():
+    '''Packages without support for distributed matrices are rejected.'''
+    xml_file = '<solver type="lu"><package>petsc</package></solver>'
+    assert xml_setup(xml_file, petsc=True, nprocs=2, expect_abort="does not support distributed matrices")
+
+#============================================================================
 # Native overlapping Schwarz selected from XML: blocks within the process grown by one layer
 # (plain additive combination counts overlap rows twice, hence more iterations; partition of
 # unity weights avoid this)
