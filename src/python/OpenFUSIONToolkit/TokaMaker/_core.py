@@ -4465,13 +4465,12 @@ class TokaMaker_equilibrium():
                     raise ValueError("Mass density profile must have shape [n,2] with n >= 2")
             if not numpy.all(numpy.isfinite(rho_prof)):
                 raise ValueError("Mass density values (and profile locations) must be finite")
-            if numpy.ndim(mass_density) != 0:
-                if numpy.any(numpy.diff(rho_prof[:,0]) <= 0.0):
-                    raise ValueError("Normalized flux values of the mass density profile must be increasing")
-                if (rho_prof[0,0] < 0.0) or (rho_prof[-1,0] > 1.0):
-                    raise ValueError("Normalized flux values of the mass density profile must be in [0,1]")
-                if self.psi_convention == 1: # Solver uses 0 on axis and 1 at the LCFS
-                    rho_prof = numpy.ascontiguousarray(numpy.column_stack((1.0-rho_prof[::-1,0],rho_prof[::-1,1])))
+            if numpy.any(numpy.diff(rho_prof[:,0]) <= 0.0):
+                raise ValueError("Normalized flux values of the mass density profile must be increasing")
+            if (rho_prof[0,0] < 0.0) or (rho_prof[-1,0] > 1.0):
+                raise ValueError("Normalized flux values of the mass density profile must be in [0,1]")
+            if self.psi_convention == 1: # Solver uses 0 on axis and 1 at the LCFS
+                rho_prof = numpy.ascontiguousarray(numpy.column_stack((1.0-rho_prof[::-1,0],rho_prof[::-1,1])))
             if numpy.any(rho_prof[:,1] < 0.0) or (rho_prof[:,1].max() <= 0.0):
                 raise ValueError("Mass density must be non-negative and positive somewhere")
             if not (numpy.isfinite(grad_floor) and (grad_floor > 0.0)):

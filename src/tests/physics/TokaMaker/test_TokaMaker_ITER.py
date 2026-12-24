@@ -25,13 +25,11 @@ ADAPT_DTHETA_RATIO_MIN = 10.0
 def _flux_net_fraction(mygs,eig_vecs):
     '''Net plasma-averaged flux change of each mode, |int dpsi/R dA| / int |dpsi|/R dA over the plasma'''
     lc = mygs.lc
-    rc = mygs.r[lc,0]
-    zc = mygs.r[lc,1]
-    area = 0.5*abs((rc[:,1]-rc[:,0])*(zc[:,2]-zc[:,0]) - (rc[:,2]-rc[:,0])*(zc[:,1]-zc[:,0]))
+    area, centroids = mygs.get_cell_geometry()
     psi_n = mygs.get_psi(True)[lc].mean(axis=1)
     x_points, _ = mygs.get_xpoints()
-    plasma = (mygs.reg == 1) & (psi_n >= 0.0) & (psi_n <= 1.0) & (zc.mean(axis=1) > x_points[:,1].min())
-    weight = area/rc.mean(axis=1)*plasma
+    plasma = (mygs.reg == 1) & (psi_n >= 0.0) & (psi_n <= 1.0) & (centroids[:,1] > x_points[:,1].min())
+    weight = area/centroids[:,0]*plasma
     net = np.zeros((eig_vecs.shape[0],))
     for i in range(eig_vecs.shape[0]):
         net[i] = abs(np.sum(weight*eig_vecs[i,lc].mean(axis=1)))/np.sum(weight*abs(eig_vecs[i,lc]).mean(axis=1))
@@ -129,13 +127,16 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
             # Net change in the plasma-averaged flux relative to its absolute value, for the constrained modes
             # of the inertia (eig_wrapper_inertia) and massless (eig_wrapper) paths
             flux_net = max(_flux_net_fraction(mygs,vecs).max() for vecs in (vec_real,vec_massless,vec_ib))
-            # Non-finite inputs and profile locations outside [0,1] are rejected before the solve
+            # Invalid inputs (non-finite values, bad profile shape, order, range or density) are rejected before the solve
             bad_inputs = 0
             for kwargs in ({'mass_density': np.nan}, {'mass_density': np.array([[0.0,1.0],[1.0,np.inf]])},
                            {'mass_density': np.array([[0.0,1.0],[np.nan,1.0]])},
-                           {'mass_density': np.array([[0.0,1.0],[1.2,1.0]])}, {'mass_density': 1.0, 'grad_floor': np.inf}):
+                           {'mass_density': np.array([[0.0,1.0],[1.2,1.0]])}, {'mass_density': 1.0, 'grad_floor': np.inf},
+                           {'mass_density': np.array([0.0,1.0])}, {'mass_density': np.array([[1.0,1.0],[0.0,1.0]])},
+                           {'mass_density': -1.0}, {'omega': np.inf}):
+                kwargs = {'omega': 1.E2, **kwargs}
                 try:
-                    mygs.compute_linear_stability(1.E2,2,False,**kwargs)
+                    mygs.compute_linear_stability(nmodes=2,include_bounds=False,**kwargs)
                 except ValueError:
                     bad_inputs += 1
             # Searches near Alfvenic rates may not converge all modes, and which ones converge can vary: any missing
@@ -574,7 +575,7 @@ def test_ITER_stability_inertia(order):
     assert results[0]['flux_net'] < 1.E-2
     assert results[0]['ib_diff'] < 1.E-4
     assert results[0]['conv_diff'] < 1.E-6
-    assert results[0]['bad_inputs'] == 5
+    assert results[0]['bad_inputs'] == 9
     assert results[0]['missing_ok']
     assert results[0]['vac_errors'] == 2
 

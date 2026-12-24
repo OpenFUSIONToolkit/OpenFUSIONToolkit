@@ -3785,6 +3785,9 @@ END SUBROUTINE gs_plasma_rule_setup
 !!
 !! With the point test these are the cell's standard rule; with cut cells they are those of
 !! @ref gs_plasma_cell_rule (the standard rule for cells wholly inside).
+!!
+!! @note Weights may be negative in cells cut by an X-point half-plane. Each new call should decide whether its
+!! integrand needs `nonneg` (see \ref doc_gs_main_lcfs_weights)
 !------------------------------------------------------------------------------
 SUBROUTINE gs_plasma_cell_quad(self,cell,rule,psi_vals,cut_pts,cut_wts,nq,qpts,qwts,nonneg)
 CLASS(gs_equil), INTENT(inout) :: self !< G-S object
@@ -3839,12 +3842,13 @@ END FUNCTION gs_cut_cell_maxpts
 !!   \f$ R \f$. The integral over \f$ K' \f$ is taken as \f$ w (I_K - C_R) + (1-w) C_{K'} \f$, with
 !!   \f$ w = |K'|/|K| \f$ and \f$ C \f$ the rule on the triangles joining a polygon's area centroid to
 !!   its edges (unchanged by relabeling or repeated vertices). It is continuous as \f$ R \f$ vanishes
-!!   (\f$ w \to 1 \f$) and as \f$ K' \f$ vanishes (\f$ w \to 0 \f$); weights may then be negative.
+!!   (\f$ w \to 1 \f$) and as \f$ K' \f$ vanishes (\f$ w \to 0 \f$); weights may then be negative
+!!   (see \ref doc_gs_main_lcfs_weights for when this matters).
 !!
 !! With `nonneg` the integral over \f$ K' \f$ is \f$ C_{K'} \f$ alone. All weights are then non-negative (as in all
 !! OFT triangle rules up to order 11) and the rule is exact to the same order, but it is not continuous as a
 !! half-plane enters a cell. Use it where the sign of the integrand must be kept, eg. for a matrix that must be
-!! positive semi-definite, or where the integrand varies strongly within a cell.
+!! positive semi-definite, or where the integrand varies strongly within a cell (see \ref doc_gs_main_lcfs_weights).
 !!
 !! Weights are fractions of the cell (the cell's rule sums to one).
 !------------------------------------------------------------------------------

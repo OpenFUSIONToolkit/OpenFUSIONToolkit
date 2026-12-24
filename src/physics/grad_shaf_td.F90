@@ -478,7 +478,7 @@ TYPE(eig_wrapper_inertia), TARGET :: wrap_inertia
 CLASS(eig_wrapper_base), POINTER :: wrapper
 TYPE(seam_list), POINTER, DIMENSION(:) :: stitch_tmp
 TYPE(map_list), POINTER, DIMENSION(:) :: map_tmp
-INTEGER(4) :: i,j,col,nev_out,ierr_loc
+INTEGER(4) :: i,j,col,ierr_loc
 INTEGER(4), ALLOCATABLE, DIMENSION(:) :: sort_tmp
 REAL(8) :: lam0,sigma_plasma,denom,gfloor,con_norm
 REAL(8), ALLOCATABLE, DIMENSION(:) :: eig_tmp
@@ -584,9 +584,8 @@ END IF
 IF(ierr_loc==0)THEN
   !---Map eigenvalues of the shift-invert operator, 1/(mu-omega), back to mu. Only the first arsolver%nconv of
   !   the requested eigenpairs converged
-  nev_out=SIZE(arsolver%eig_val,DIM=2)
-  ALLOCATE(sort_tmp(nev_out),eig_tmp(nev_out),mu_vals(2,nev_out))
-  DO i=1,nev_out
+  ALLOCATE(sort_tmp(neigs),eig_tmp(neigs),mu_vals(2,neigs))
+  DO i=1,neigs
     denom=arsolver%eig_val(1,i)**2+arsolver%eig_val(2,i)**2
     IF((i<=arsolver%nconv).AND.(denom>0.d0))THEN
       mu_vals(1,i)=arsolver%eig_val(1,i)/denom+omega
@@ -596,8 +595,8 @@ IF(ierr_loc==0)THEN
     END IF
   END DO
   eig_tmp=mu_vals(1,:)
-  sort_tmp=[(i,i=1,nev_out)]
-  CALL sort_array(eig_tmp,sort_tmp,nev_out)
+  sort_tmp=[(i,i=1,neigs)]
+  CALL sort_array(eig_tmp,sort_tmp,neigs)
   DEALLOCATE(eig_tmp)
   !---Copy output
   DO i=1,neigs
@@ -1390,7 +1389,7 @@ end subroutine build_vac_op
 !! \f$ M_{\rho} \f$ uses the cut-cell rule with non-negative weights, unlike the plasma terms of \f$ K \f$ (which match
 !! the equilibrium source). It must be positive semi-definite: a direction with negative inertia is an unstable mode
 !! even where \f$ K \f$ is stable. The signed rule gives such directions in the cells at an X-point, where
-!! \f$ 1/|\nabla \psi_0|^2 \f$ varies strongly.
+!! \f$ 1/|\nabla \psi_0|^2 \f$ varies strongly (see \ref doc_gs_main_lcfs_weights).
 !------------------------------------------------------------------------------
 subroutine build_linearized(self,lhs_mat,rhs_mat,a,sigma,include_bounds,sigma_plasma,mass_mat,rho_prof,grad_floor,con_vals)
 class(oft_tmaker_td_mfop), intent(inout) :: self !< Time-dependent operator holding the equilibrium

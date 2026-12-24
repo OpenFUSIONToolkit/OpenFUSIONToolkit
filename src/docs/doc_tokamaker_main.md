@@ -142,6 +142,38 @@ mygs.settings.lcfs_rule = 0
 mygs.update_settings()
 ```
 
+### Negative quadrature weights {#doc_gs_main_lcfs_weights}
+Some weights of the cut-cell quadrature can be negative. This does not affect the use of TokaMaker, but matters for code
+that adds plasma integrals.
+
+**What happens:** in a cell cut by an X-point half-plane, the rule adds and subtracts contributions from the kept and the
+removed part of the cell, so that integrals stay continuous as the half-plane moves. Individual weights, usually near an
+X-point, can then be negative. Cells cut only by the LCFS and cells wholly inside the plasma have non-negative weights.
+
+**When it is safe:** the weights still sum to the area of the plasma part, and the rule is exact for the same polynomials
+as the standard rule of the cell. Integrands that are smooth across a cell are therefore integrated accurately, whatever the
+sign of the weights.
+
+**When it is not:** if a non-negative integrand varies strongly within a cell, its integral over the cell can come out
+negative, and a matrix that should be positive (semi-)definite can become indefinite. Take care with:
+ - mass-like or energy-like matrices and quadratic forms
+ - integrands with factors such as \f$ 1/|\nabla\psi| \f$, which peak at an X-point
+ - profiles that are steep or have kinks near the LCFS
+ - anything that uses the points individually instead of summing over the cell (binning, minima and maxima, thresholds,
+   sampling)
+
+For example, with this rule the plasma inertia matrix of the \ref doc_gs_main_stab "linear stability" analysis, which contains
+\f$ 1/|\nabla\psi|^2 \f$, has directions of negative inertia at the X-point, and these appear as false unstable modes.
+
+**What to do:** pass `nonneg=.TRUE.` to \ref oft_gs::gs_plasma_cell_quad "gs_plasma_cell_quad()". The rule then covers only the
+kept part, with non-negative weights and the same polynomial exactness. The integral is no longer continuous as a half-plane
+enters a cell, which can bring back the limit cycles described above. For this reason it is not the default, and the
+equilibrium source, with everything that must match it (such as the linearized plasma current), should keep the standard rule.
+
+**New code:** anyone adding a call to `gs_plasma_cell_quad` should decide which of the two rules the integrand needs. Of the
+present calls only those for the plasma inertia use `nonneg`. The others sum over cells, mostly with smooth integrands: on the
+ITER test case the choice of rule changes the global quantities and the loop voltage by less than 1E-8 (relative).
+
 \section doc_gs_main_stab Linear stability
 \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker_equilibrium.compute_linear_stability "compute_linear_stability()"
 computes growth rates \f$ \gamma \f$ and flux eigenvectors \f$ x = \delta\psi \f$ of the axisymmetric system linearized
