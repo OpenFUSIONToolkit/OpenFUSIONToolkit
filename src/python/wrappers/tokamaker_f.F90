@@ -299,6 +299,32 @@ DO i=1,n
 END DO
 END SUBROUTINE tokamaker_eval_green
 !---------------------------------------------------------------------------------
+!> Evaluate Green's function at many points for many axisymmetric toroidal current loops
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_eval_green_matrix(n,r,z,nc,rc,zc,vals) BIND(C,NAME="tokamaker_eval_green_matrix")
+INTEGER(c_int), VALUE, INTENT(in) :: n !< Number of evaluation points
+INTEGER(c_int), VALUE, INTENT(in) :: nc !< Number of coils
+TYPE(c_ptr), VALUE, INTENT(in) :: r !< R coordinates for evaluation
+TYPE(c_ptr), VALUE, INTENT(in) :: z !< Z coordinates for evaluation
+TYPE(c_ptr), VALUE, INTENT(in) :: rc !< R coordinates of coils
+TYPE(c_ptr), VALUE, INTENT(in) :: zc !< Z coordinates of coils
+TYPE(c_ptr), VALUE, INTENT(in) :: vals !< Psi values [nc,n]
+INTEGER(4) :: i,j
+REAL(r8), POINTER, DIMENSION(:) :: rtmp,ztmp,rctmp,zctmp
+REAL(r8), POINTER, DIMENSION(:,:) :: vals_tmp
+CALL c_f_pointer(r, rtmp, [n])
+CALL c_f_pointer(z, ztmp, [n])
+CALL c_f_pointer(rc, rctmp, [nc])
+CALL c_f_pointer(zc, zctmp, [nc])
+CALL c_f_pointer(vals, vals_tmp, [nc,n])
+!$omp parallel do collapse(2) if(n>10)
+DO i=1,n
+  DO j=1,nc
+    vals_tmp(j,i)=green(rtmp(i),ztmp(i),rctmp(j),zctmp(j))
+  END DO
+END DO
+END SUBROUTINE tokamaker_eval_green_matrix
+!---------------------------------------------------------------------------------
 !> Setup TokaMaker region representations based on coil, conductor, and other information
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_setup_regions(tMaker_ptr,coil_file,reg_eta,contig_flag,xpoint_mask,coil_nturns,ncoils,error_str) BIND(C,NAME="tokamaker_setup_regions")
