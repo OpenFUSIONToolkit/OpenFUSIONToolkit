@@ -4,9 +4,11 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # ThinCurr tests: resistive wall mode (RWM) model of plasma modes inside a toroidal wall, driven by saddle coils
+import warnings
 import numpy as np
 import pytest
 import scipy.linalg
+import scipy.sparse
 from thincurr_testing import mp_run, mu0, get_oft_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.io import write_oft_xml
@@ -119,6 +121,11 @@ def rel_diff(val, ref):
     return np.linalg.norm(val-ref)/np.linalg.norm(ref)
 
 
+def eig_diff(vals, ref):
+    '''Largest relative difference in eigenvalues, both ordered by growth rate, ignoring the sign of the frequency'''
+    return np.max(np.abs(np.r_[vals.real-ref.real, np.abs(vals.imag)-np.abs(ref.imag)])/np.tile(np.abs(ref), 2))
+
+
 def raises_value_error(func, *args, **kwargs):
     '''Does the call raise a `ValueError`?'''
     try:
@@ -133,7 +140,7 @@ def run_rwm(nd, mp_q):
     result = None
     try:
         from OpenFUSIONToolkit.ThinCurr import ThinCurr
-        from OpenFUSIONToolkit.ThinCurr.rwm import RWMmodel
+        from OpenFUSIONToolkit.ThinCurr.rwm import RWMmodel, WallKrylov
         from OpenFUSIONToolkit.ThinCurr.sensor import save_sensors
         names = {key: 'rwm_{0}_{1}'.format(key, nd) for key in ('vcoils', 'icoils', 'plasma', 'sensors')}
         write_coils(names['vcoils'], True)
@@ -148,11 +155,14 @@ def run_rwm(nd, mp_q):
         tw_mode.setup_model(mesh_file=names['plasma'], xml_filename=names['vcoils'])
         model = RWMmodel(tw_wall, tw_mode, drive, TAU_ALFVEN, sensors)
         ref = DenseReference(tw_wall, tw_mode, drive, names['sensors'])
-        out = {'fr': [], 'direct': [], 'scan': [], 'sensors': [], 'eig': [], 'residual': [], 'growth': [], 'zero_freq': []}
+        out = {'fr': [], 'direct': [], 'scan': [], 'sensors': [], 'eig': [], 'eig_direct': [], 'eig_scan': [], 'residual': [], 'growth': [], 'zero_freq': [],
+               'plasma': []}
 
         out['input_checks'] = [
             raises_value_error(model.eigenvalues),  # Boozer parameters not set yet
             raises_value_error(model.compute_fr, 1.0, COIL_CURRS),
+            raises_value_error(model.scan_eigs, 0.1, 0.1, 0),
+            raises_value_error(model.scan_eigs, 0.0, 0.0),
             raises_value_error(model.compute_L_ef, 0.0, 0.0),
             raises_value_error(model.scan_fr, 1.0, COIL_CURRS),
             raises_value_error(model.scan_fr, 1.0, COIL_CURRS, np.r_[0.1, 0.0], 0.0),
@@ -187,6 +197,9 @@ def run_rwm(nd, mp_q):
             vac = model.compute_fr(omega, COIL_CURRS, wall_only=True, direct=True)
             out['vacuum'].append(rel_diff(vac_signals[i], ref.M[:,:-2-nd] @ vac[:-nd] + ref.M[:,-2:] @ COIL_CURRS))
 
+        scan_vals, scan_plasma = model.scan_eigs(s_vals, a_vals, 12)
+        out['scan_shapes'] += (scan_vals.shape, scan_plasma.shape)
+
         for i, (s, a) in enumerate(BOOZER_POINTS):
             model.compute_L_ef(s, a)
             for j, freq in enumerate((0.0,) + FREQS):
@@ -202,15 +215,38 @@ def run_rwm(nd, mp_q):
                 out['scan'].append(rel_diff(scan_modes[i,j], currents_ref[-nd:]))
                 out['direct'].append(rel_diff(model.compute_fr(omega, COIL_CURRS, direct=True), currents_ref))
                 out['sensors'].append(rel_diff(signals, signals_ref))
+            # Every leading eigenvalue in order, including repeated ones for modes at different toroidal angles
             vals, vecs = model.eigenvalues(12)
-            vals_ref = ref.eigenvalues(s, a)
-            # Leave out the last few modes, as nearly equal growth rates make the cutoff ambiguous
-            leading = vals_ref[:8]
-            out['eig'].append(max(np.abs(vals-val).min()/abs(val) for val in leading))
+            vals_ref = ref.eigenvalues(s, a)[:12]
+            out['eig'].append(eig_diff(vals, vals_ref))
+            out['eig_scan'].append(eig_diff(scan_vals[i], vals_ref))
             # Residual of the standard eigenproblem, as the flux form is dominated by the very resistive plasma modes
-            L_eff = ref.effective(s, a)[0][:,:-COIL_CURRS.shape[0]]
+            L_eff, M_eff = [mat[:,:-COIL_CURRS.shape[0]] for mat in ref.effective(s, a)]
             out['residual'].append(rel_diff(np.linalg.solve(L_eff, -ref.R @ vecs)/vals, vecs))
             out['growth'].append(vals.real.max())
+            if nd == 1:  # Other cases have pairs of modes with (nearly) equal eigenvalues, so vectors are not unique
+                # Sensor signals of the total plasma current. The phase of each eigenvector is arbitrary
+                wall = vecs[:-nd,:]/np.sqrt(np.sum(vecs[:-nd,:].conj()*(ref.R[:-nd,:-nd] @ vecs[:-nd,:]), axis=0).real)
+                scale = np.linalg.norm(wall, axis=0)/np.linalg.norm(vecs[:-nd,:], axis=0)
+                signals = (M_eff @ vecs)*scale - ref.M[:,:wall.shape[0]] @ wall
+                out['plasma'].append(rel_diff(np.abs(ref.M[:,[wall.shape[0]]]*scan_plasma[i,:,0]), np.abs(signals)))
+            if i < 2:
+                vals, _ = model.eigenvalues(12, direct=True)
+                # Leave out the last few modes, as nearly equal growth rates make the cutoff ambiguous
+                out['eig_direct'].append(max(np.abs(vals-val).min()/abs(val) for val in vals_ref[:8]))
+
+        # The basis was extended, and is also extended when wall modes are missing
+        out['basis'] = [model._eig_krylov.size > model._eig_krylov.min_size + 10]
+        model._build_eig_basis(2)
+        out['eig'].append(eig_diff(model.eigenvalues(12)[0], vals_ref))
+        out['basis'].append(model._eig_nmodes > 22)
+        # Warn if the basis is too small
+        krylov = WallKrylov(model._apply_Lw, model.Rw, model._solve_Rw, model.Mwd, max_size=8*nd)
+        model._eig_krylov = krylov
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            model.eigenvalues(2*nd)
+        out['basis'].append(any('did not converge' in str(warning.message) for warning in caught))
         result = out
     except BaseException as e:
         print(repr(e))
@@ -251,6 +287,46 @@ def test_wall_krylov():
 
 
 @pytest.mark.coverage
+def test_uncoupled_wall_modes():
+    '''Leading eigenvalues include modes of a separate part of the wall that has no coupling to the plasma'''
+    from OpenFUSIONToolkit.ThinCurr.rwm import RWMmodel
+    n = 60
+    rng = np.random.default_rng(0)
+    blocks = []
+    for slowest in (0.1, 0.2):
+        rot = np.linalg.qr(rng.standard_normal((n, n)))[0]
+        blocks.append((rot*np.geomspace(1.E-4, slowest, n)) @ rot.T)
+    # Set the matrices directly, as real models always have some coupling
+    model = RWMmodel.__new__(RWMmodel)
+    model.nw, model.nd = 2*n, 1
+    model.Lw = scipy.linalg.block_diag(*blocks)
+    model.Rw = scipy.sparse.identity(2*n, format='csr')
+    model.Mdw = np.r_[1.E-2*rng.standard_normal(n), np.zeros(n)][None,:]
+    model.Mwd = model.Mdw.T
+    # Weak enough coupling for a positive definite inductance matrix
+    model.Ld = np.array([[2.0*(model.Mdw @ np.linalg.solve(model.Lw, model.Mwd))[0,0]]])
+    model.Rd = 1.E4*model.Ld
+    model._Rw_lu, model._eig_krylov, model._eig_nmodes = None, None, 0
+    s, a = 0.1, 0.05
+    perm = -1.0/(s + 1j*a)
+    L_eff = np.block([[model.Lw + (perm-1.0)*model.Mwd @ model.Mdw/model.Ld, perm*model.Mwd],
+                      [perm*model.Mdw, perm*model.Ld]])
+    ref = np.linalg.eigvals(-np.linalg.solve(L_eff, scipy.linalg.block_diag(np.identity(2*n), model.Rd)))
+    ref = ref[np.argsort(-ref.real)]
+    # The second case needs more wall modes than are included at first
+    for k, nmodes in ((12, 0), (30, 40)):
+        if nmodes > 0:
+            model._build_eig_basis(5)
+            model._eig_nmodes = nmodes
+        vals, plasma = model.scan_eigs(s, a, k)
+        assert eig_diff(vals, ref[:k]) < 1.E-6
+        # Only modes in the first part of the wall have plasma currents
+        uncoupled = np.abs(vals[:,None] + 1.0/np.linalg.eigvalsh(blocks[1])).min(axis=1) < 1.E-6*np.abs(vals)
+        assert 0 < np.count_nonzero(uncoupled) < k
+        assert np.all((np.abs(plasma[:,0]) < 1.E-8*np.abs(plasma).max()) == uncoupled)
+
+
+@pytest.mark.coverage
 @pytest.mark.parametrize("nd", (1, 2, 4))
 def test_rwm_model(nd):
     '''Frequency response, sensor signals, and leading eigenvalues of the RWM model match a dense reference for stable
@@ -264,9 +340,13 @@ def test_rwm_model(nd):
     assert max(out['direct']) < 1.E-8
     assert max(out['scan']) < 1.E-8
     assert max(out['zero_freq']) == 0.0
-    assert out['scan_shapes'] == ((4, 3, 2), (4, 3, nd))
+    assert out['scan_shapes'] == ((4, 3, 2), (4, 3, nd), (4, 12), (4, 12, nd))
     assert max(out['sensors']) < 1.E-8
-    assert max(out['eig']) < 1.E-4
+    assert max(out['eig']) < 1.E-6
+    assert max(out['eig_scan']) < 1.E-6
+    assert max(out['eig_direct']) < 1.E-4
+    assert max(out['plasma'], default=0.0) < 1.E-6
+    assert all(out['basis'])
     assert max(out['residual']) < 1.E-4
     # The plasma is unstable for the second and third points only
     assert [growth > 0.0 for growth in out['growth']] == [False, True, True, False]

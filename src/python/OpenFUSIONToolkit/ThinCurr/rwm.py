@@ -11,6 +11,7 @@
 '''
 import os
 import tempfile
+import warnings
 import numpy as np
 import scipy.linalg
 import scipy.sparse
@@ -19,20 +20,22 @@ from .sensor import save_sensors
 
 
 class WallKrylov:
-    r'''! Solutions of \f$ (R + i \omega L) x = b \f$ for the wall at any frequency from a single real basis
+    r'''! Reduced model of the wall for a set of source fluxes, valid for a wide range of frequencies and growth rates
 
     The basis is the block Krylov space of \f$ R^{-1} L \f$ for a set of real source vectors, orthonormal in the inner
-    product defined by \f$ R \f$ (dissipated power). It does not depend on frequency and is extended as needed to reach
-    the requested accuracy. The inductance matrix is only used through products with vectors.
+    product defined by \f$ R \f$ (dissipated power), and is extended as needed to reach the requested accuracy. Known
+    eigenvectors can be added for wall modes that do not couple to the sources. The inductance matrix is only used
+    through products with vectors.
     '''
 
-    def __init__(self, apply_L, R, R_solve, sources, max_size=1000):
+    def __init__(self, apply_L, R, R_solve, sources, modes=None, max_size=1000):
         r'''! Initialize basis from the source vectors
 
         @param apply_L Function returning the product of the inductance matrix with real vectors `(n,:)`
         @param R Resistance matrix (sparse) `(n,n)`
         @param R_solve Function returning the solution of the resistance matrix for real vectors `(n,:)`
         @param sources Real source vectors `(n,nsources)`
+        @param modes Eigenvalues `(nmodes,)` and eigenvectors `(n,nmodes)` of \f$ R^{-1} L \f$ to include (optional)
         @param max_size Maximum size of the basis
         '''
         self._apply_L = apply_L
@@ -46,16 +49,33 @@ class WallKrylov:
         # Number of basis vectors, and number that R^-1 L has been applied to
         self._size = 0
         self._applied = 0
+        if modes is not None:
+            for value, vec in zip(modes[0], modes[1].T):
+                self._add_vector(vec)
+                self._proj[self._size-1,self._size-1] = value
+            self._applied = self._size
         coeffs = [self._add_vector(vec) for vec in R_solve(sources).T]
         # Representation of R^-1*sources in the basis
         self._sources = np.zeros((self._size, nsources))
         for i, coeff in enumerate(coeffs):
             self._sources[:coeff.shape[0],i] = coeff
+        # Apply to all of the sources, so that they are included in any reduced model
+        self.extend(self._size)
 
     @property
     def size(self):
-        '''! Current number of basis vectors'''
-        return self._size
+        '''! Current number of basis vectors that can be used in a reduced model'''
+        return self._applied
+
+    @property
+    def min_size(self):
+        '''! Smallest number of basis vectors that includes the sources'''
+        return self._sources.shape[0]
+
+    @property
+    def complete(self):
+        '''! Is the basis unable to grow, because it contains the exact solution for any frequency?'''
+        return self._applied == self._size
 
     def _add_vector(self, vec):
         '''! Orthogonalize a vector to the basis, and add the remainder unless it is linearly dependent
@@ -79,17 +99,45 @@ class WallKrylov:
         self._size += 1
         return np.r_[coeff, norm]
 
-    def _extend(self):
-        '''! Add another block to the basis'''
-        block = slice(self._applied, self._size)
-        new_vecs = self._R_solve(self._apply_L(self._basis[:,block]))
-        for i, vec in zip(range(block.start, block.stop), new_vecs.T):
-            coeff = self._add_vector(vec)
-            self._proj[:coeff.shape[0],i] = coeff
-        self._applied = block.stop
+    def extend(self, size):
+        '''! Add blocks until at least `size` basis vectors can be used, or the basis is complete
+
+        @param size Requested size, an exception is raised if this requires more than the maximum size
+        '''
+        while self._applied < size and not self.complete:
+            block = slice(self._applied, self._size)
+            new_vecs = self._R_solve(self._apply_L(self._basis[:,block]))
+            for i, vec in zip(range(block.start, block.stop), new_vecs.T):
+                coeff = self._add_vector(vec)
+                self._proj[:coeff.shape[0],i] = coeff
+            self._applied = block.stop
+
+    def reduced(self, n):
+        r'''! Get the reduced model for the first `n` basis vectors, from \ref min_size to \ref size
+
+        In this basis the resistance matrix is the identity. The last matrix gives the part of \f$ R^{-1} L x \f$ outside
+        of the reduced model, which sets the error.
+
+        @param n Number of basis vectors
+        @result Inductance matrix `(n,n)`
+        @result Source vectors `(n,nsources)`
+        @result Coupling to the remaining basis vectors `(:,n)`
+        '''
+        sources = np.zeros((n, self._sources.shape[1]))
+        sources[:self._sources.shape[0],:] = self._sources
+        proj = self._proj[:n,:n]
+        return 0.5*(proj + proj.T), sources, self._proj[n:self._size,:n]
+
+    def expand(self, coeffs):
+        '''! Get full vectors from their coefficients in the basis
+
+        @param coeffs Coefficients `(...,n,:)`
+        @result Full vectors `(...,nw,:)`
+        '''
+        return self._basis[:,:coeffs.shape[-2]] @ coeffs
 
     def solve(self, omega, tol):
-        r'''! Solve for every source vector at one or more frequencies
+        r'''! Solve \f$ (R + i \omega L) x = b \f$ for every source vector at one or more frequencies
 
         The basis is extended until the relative error of each solution is below `tol`, measured in the norm defined by
         \f$ R \f$. The error is bounded by the residual, as \f$ L \f$ and \f$ R \f$ are symmetric and positive definite.
@@ -100,19 +148,14 @@ class WallKrylov:
         '''
         omega = np.atleast_1d(omega)
         while True:
-            n = self._applied
-            if n > 0:
-                rates, vecs = np.linalg.eigh(0.5*(self._proj[:n,:n] + self._proj[:n,:n].T))
-                rhs = np.zeros((n, self._sources.shape[1]))
-                rhs[:self._sources.shape[0],:] = self._sources
-                filters = 1.0/(1.0 + 1j*omega[:,None]*rates[None,:])
-                coeffs = vecs @ (filters[:,:,None]*(vecs.T @ rhs)[None,:,:])
-                error = np.abs(omega)[:,None]*np.linalg.norm(self._proj[n:self._size,:n] @ coeffs, axis=1)
-                if np.all(error <= tol*np.linalg.norm(coeffs, axis=1)):
-                    return self._basis[:,:n] @ coeffs
-            elif self._size == 0:  # All sources are zero
-                return np.zeros((omega.shape[0],) + (self._basis.shape[0], self._sources.shape[1]), dtype=complex)
-            self._extend()
+            L_red, sources, coupling = self.reduced(self.size)
+            times, vecs = np.linalg.eigh(L_red)
+            filters = 1.0/(1.0 + 1j*omega[:,None]*times[None,:])
+            coeffs = vecs @ (filters[:,:,None]*(vecs.T @ sources)[None,:,:])
+            error = np.abs(omega)[:,None]*np.linalg.norm(coupling @ coeffs, axis=1)
+            if np.all(error <= tol*np.linalg.norm(coeffs, axis=1)):
+                return self.expand(coeffs)
+            self.extend(self.size+1)
 
 
 class RWMmodel:
@@ -204,6 +247,10 @@ class RWMmodel:
         self._Rw_lu = None
         self._krylov = None
         self._krylov_coil_vec = None
+        # Basis for eigenvalues, with the number of wall modes explicitly included and rate of the fastest decaying one
+        self._eig_krylov = None
+        self._eig_nmodes = 0
+        self._eig_wall_rate = None
 
     @property
     def Lw_ef(self):
@@ -255,23 +302,145 @@ class RWMmodel:
         if self.s is None:
             raise ValueError('Stability parameters not set, call `compute_L_ef()` first')
 
-    def eigenvalues(self, k=20):
+    def _build_eig_basis(self, nmodes):
+        '''! Build basis for eigenvalue calculations
+
+        @param nmodes Number of slowly decaying wall modes to include, as modes that do not couple to the plasma are
+        otherwise missing
+        '''
+        Lw_op = scipy.sparse.linalg.LinearOperator((self.nw, self.nw), matvec=self._apply_Lw, dtype=float)
+        Rw_inv = scipy.sparse.linalg.LinearOperator((self.nw, self.nw), matvec=self._solve_Rw, dtype=float)
+        # Fixed start vector for reproducible results
+        start = np.random.RandomState(0).uniform(-1.0, 1.0, self.nw)
+        times, vecs = scipy.sparse.linalg.eigsh(Lw_op, nmodes, M=self.Rw, Minv=Rw_inv, which='LM', v0=start)
+        self._eig_krylov = WallKrylov(self._apply_Lw, self.Rw, self._solve_Rw, self.Mwd, modes=(times, vecs),
+                                      max_size=max(1000, 2*nmodes))
+        self._eig_wall_rate = -1.0/times.min()
+
+    def _reduced_eigs(self, s, a, k, size):
+        r'''! Compute the leading eigenvalues in a reduced basis
+
+        @param s Boozer stability parameter
+        @param a Boozer torque parameter
+        @param k Number of eigenvalues to compute
+        @param size Number of basis vectors to use for the wall
+        @result Eigenvalues, ordered by decreasing growth rate `(k,)`
+        @result Eigenvectors, basis coefficients followed by plasma mode amplitudes `(size+nd,k)`
+        @result Relative residual of each eigenvalue `(k,)`
+        '''
+        Lw_red, Mwd_red, coupling = self._eig_krylov.reduced(size)
+        # Scale plasma modes so that the resistance matrix is the identity for all unknowns
+        scale = np.linalg.inv(np.linalg.cholesky(self.Rd)).T
+        Mwd_red = Mwd_red @ scale
+        Ld_red = scale.T @ self.Ld @ scale
+        plasma = np.r_[Mwd_red, Ld_red]
+        mat = np.block([[Lw_red, Mwd_red], [Mwd_red.T, Ld_red]])
+        mat = mat + (self._permeability(s, a) - 1.0)*(plasma @ np.linalg.solve(Ld_red, plasma.T))
+        times, vecs = np.linalg.eig(mat)
+        rates = -1.0/times
+        order = np.argsort(-rates.real)[:k]
+        rates, vecs = rates[order], vecs[:,order]
+        resid = np.abs(rates)*np.linalg.norm(coupling @ vecs[:size,:], axis=0)/np.linalg.norm(vecs, axis=0)
+        vecs[size:,:] = scale @ vecs[size:,:]
+        return rates, vecs, resid
+
+    def _solve_eigs(self, s, a, k, tol, size=0):
+        r'''! Compute the leading eigenvalues, extending the basis as needed
+
+        @param s Boozer stability parameter
+        @param a Boozer torque parameter
+        @param k Number of eigenvalues to compute
+        @param tol Tolerance for the relative residual of each eigenvalue
+        @param size Number of basis vectors to try first
+        @result Eigenvalues, ordered by decreasing growth rate `(k,)`
+        @result Eigenvectors, basis coefficients followed by plasma mode amplitudes `(:,k)`
+        '''
+        if not 0 < k < self.nw:
+            raise ValueError('Number of eigenvalues must be between 1 and {0}'.format(self.nw-1))
+        nmodes = min(k+10, self.nw-1)
+        if self._eig_krylov is None or self._eig_nmodes < nmodes:
+            self._eig_nmodes = nmodes
+            self._build_eig_basis(nmodes)
+        while True:
+            krylov = self._eig_krylov
+            size = max(size, krylov.min_size)
+            krylov.extend(size)
+            size = min(size, krylov.size)
+            rates, vecs, resid = self._reduced_eigs(s, a, k, size)
+            if resid.max() > tol and not (krylov.complete and size == krylov.size):
+                try:
+                    krylov.extend(size + max(size//4, 10))
+                except RuntimeError:
+                    warnings.warn('Eigenvalues did not converge for s={0}, a={1}: largest residual {2:.1E}'.format(
+                        s, a, resid.max()))
+                    return rates, vecs
+                size = min(size + max(size//4, 10), krylov.size)
+                continue
+            # Uncoupled wall modes are only complete down to the fastest decaying one that was included
+            if rates[-1].real < self._eig_wall_rate and self._eig_nmodes < self.nw-1:
+                self._eig_nmodes = min(2*self._eig_nmodes, self.nw-1)
+                self._build_eig_basis(self._eig_nmodes)
+                continue
+            return rates, vecs
+
+    def eigenvalues(self, k=20, direct=False, tol=1.E-8):
         r'''! Compute eigenvalues and eigenvectors of \f$ dI/dt = -L_{ef}^{-1} R I \f$ with the largest real parts
 
-        \ref compute_L_ef must be called first to set the stability parameters.
+        \ref compute_L_ef must be called first to set the stability parameters. Use \ref scan_eigs for many points.
 
         @param k Number of eigenvalues to compute
-        @result Eigenvalues, where the real part is the growth rate [1/s] and the imaginary part the frequency [rad/s] `(k,)`
-        @result Eigenvectors, wall currents followed by plasma mode amplitudes `(nw+nd,k)`
+        @param direct Use the full dense matrices? This is much slower and uses more memory
+        @param tol Tolerance for the relative residual of each eigenvalue for `direct=False`
+        @result Eigenvalues ordered by decreasing growth rate, where the real part is the growth rate [1/s] and the
+        imaginary part the frequency [rad/s] `(k,)`
+        @result Eigenvectors with unit norm, wall currents followed by plasma mode amplitudes `(nw+nd,k)`
         '''
         self._check_L_ef()
-        L_tmp = np.block([
-            [self.Lw_ef, self.Lwd_ef],
-            [self.Ldw_ef, self.Ld_ef]
-        ])
-        R_tmp = scipy.sparse.block_diag((self.Rw, self.Rd), format="csr")
-        eig_vals, eig_vecs = scipy.sparse.linalg.eigs(-np.linalg.inv(L_tmp) @ R_tmp, k, tol=1.E-5, which='LR')
-        return eig_vals, eig_vecs
+        if direct:
+            L_tmp = np.block([
+                [self.Lw_ef, self.Lwd_ef],
+                [self.Ldw_ef, self.Ld_ef]
+            ])
+            R_tmp = scipy.sparse.block_diag((self.Rw, self.Rd), format="csr")
+            eig_vals, eig_vecs = scipy.sparse.linalg.eigs(-np.linalg.inv(L_tmp) @ R_tmp, k, tol=1.E-5, which='LR')
+            order = np.argsort(-eig_vals.real)
+            return eig_vals[order], eig_vecs[:,order]
+        eig_vals, vecs = self._solve_eigs(self.s, self.a, k, tol)
+        eig_vecs = np.r_[self._eig_krylov.expand(vecs[:-self.nd,:]), vecs[-self.nd:,:]]
+        return eig_vals, eig_vecs/np.linalg.norm(eig_vecs, axis=0)
+
+    def scan_eigs(self, s, a, k=20, tol=1.E-8):
+        r'''! Compute the eigenvalues with the largest real parts for many stability parameters
+
+        `s` and `a` may be scalars or arrays and are broadcast together, for example `s[:,None]` and `a[None,:]` for a
+        grid. This does not use or change the parameters set by \ref compute_L_ef.
+
+        The total plasma current of each mode, including the currents that shield or amplify the flux from the wall, is
+        also returned. It is zero for modes of the wall that do not couple to the plasma, so it can be used to select the
+        modes of interest. These are relative to the wall currents in the norm defined by the resistance matrix.
+
+        @param s Boozer stability parameters
+        @param a Boozer torque parameters
+        @param k Number of eigenvalues to compute
+        @param tol Tolerance for the relative residual of each eigenvalue
+        @result Eigenvalues ordered by decreasing growth rate, where the real part is the growth rate [1/s] and the
+        imaginary part the frequency [rad/s] `(...,k)`
+        @result Total plasma currents, in units of each mode `(...,k,nd)`
+        '''
+        s, a = np.broadcast_arrays(np.asarray(s, dtype=float), np.asarray(a, dtype=float))
+        perms = self._permeability(s, a)
+        eig_vals = np.empty((s.size, k), dtype=complex)
+        plasma = np.empty((s.size, k, self.nd), dtype=complex)
+        size = 0
+        for i, (s_i, a_i, perm) in enumerate(zip(s.ravel(), a.ravel(), perms.ravel())):
+            # Start from a slightly smaller basis than the last point needed
+            eig_vals[i,:], vecs = self._solve_eigs(s_i, a_i, k, tol, size=(4*size)//5)
+            size = vecs.shape[0] - self.nd
+            wall_vecs, mode_vecs = vecs[:size,:], vecs[size:,:]
+            flux = self._eig_krylov.reduced(size)[1].T @ wall_vecs
+            currents = (perm - 1.0)*np.linalg.solve(self.Ld, flux) + perm*mode_vecs
+            plasma[i,:,:] = (currents/np.linalg.norm(wall_vecs, axis=0)).T
+        return eig_vals.reshape(s.shape + (k,)), plasma.reshape(s.shape + (k, self.nd))
 
     def _solve_wall(self, omega, coil_vec, direct, tol):
         r'''! Solve the wall model, \f$ (R_w + i \omega L_w) x = b \f$, for the flux of each plasma mode and of the coils
@@ -294,17 +463,25 @@ class RWMmodel:
                 solutions[i] = scipy.linalg.lu_solve(fr_lu, sources)
             return solutions[:,:,:self.nd], solutions[:,:,self.nd]
         if self._krylov is None or not np.array_equal(coil_vec, self._krylov_coil_vec):
-            if self._Rw_lu is None:
-                self._Rw_lu = scipy.sparse.linalg.splu(self.Rw.tocsc())
             coil_flux = self.Mwc @ coil_vec
             sources = np.c_[self.Mwd, coil_flux.real, coil_flux.imag]
-            self._krylov = WallKrylov(self._apply_Lw, self.Rw, self._Rw_lu.solve, sources)
+            self._krylov = WallKrylov(self._apply_Lw, self.Rw, self._solve_Rw, sources)
             self._krylov_coil_vec = coil_vec.copy()
         solutions = self._krylov.solve(omega, tol)
         return solutions[:,:,:self.nd], solutions[:,:,self.nd] + 1j*solutions[:,:,self.nd+1]
 
+    def _solve_Rw(self, vecs):
+        '''! Solve the wall resistance matrix
+
+        @param vecs Real wall voltages `(nw,:)`
+        @result Wall currents `(nw,:)`
+        '''
+        if self._Rw_lu is None:
+            self._Rw_lu = scipy.sparse.linalg.splu(self.Rw.tocsc())
+        return self._Rw_lu.solve(vecs)
+
     def _apply_Lw(self, vecs):
-        '''! Apply the wall inductance matrix, the only use of this matrix in frequency-response calculations by default
+        '''! Apply the wall inductance matrix, the only use of this matrix by the default (`direct=False`) solvers
 
         @param vecs Real wall currents `(nw,:)`
         @result Wall fluxes `(nw,:)`
