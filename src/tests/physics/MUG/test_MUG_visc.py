@@ -105,7 +105,7 @@ def sound_linear(nu_long):
     u_hat = (expm(mat*t_final) @ x0)[1]/0.6
     return np.array([-u_hat.imag, u_hat.real])
 
-def visc_case(visc_type,nu_visc,nu_par,b_dir,exe='./test_MUG_visc',petsc=False):
+def visc_case(visc_type,nu_visc,nu_par,b_dir,exe='./test_MUG_visc',petsc=False,xml='oft_in_xmhd.xml'):
     '''Write the input for a damped sound wave and run test_MUG_visc
 
     `b_dir` is the (unnormalized) field direction as a namelist string. `exe` selects the driver program
@@ -116,7 +116,7 @@ def visc_case(visc_type,nu_visc,nu_par,b_dir,exe='./test_MUG_visc',petsc=False):
         fid.write(oft_in_template.format(b_dir,visc_type,nu_visc,nu_par,d_dens,kappa,'T' if petsc else 'F'))
     # Single FE level: block-Jacobi/LU preconditioner inside one GMRES iteration (as in mug_testing.mug_command),
     # also used for PETSc runs (additive Schwarz without overlap)
-    return run_OFT("{0} oft.in oft_in_xmhd.xml".format(exe), 1, 600)
+    return run_OFT("{0} oft.in {1}".format(exe, xml), 1, 600)
 
 def validate_result(nu_long,err_exp):
     '''Compare the final velocity with linear theory

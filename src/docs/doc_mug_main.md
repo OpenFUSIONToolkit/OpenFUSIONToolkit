@@ -34,4 +34,7 @@ temperature evolution with anisotropic thermal conduction. The complete system a
 
 The same system is also advanced by the \ref xmhd_lag "Lagrange only" variant, see \ref doc_mug_xmhd_eqns_lag.
 
+For preconditioning 3-D MUG solves, see \ref doc_solvers_basic_schur "Physics-Based Block-Schur (MUG)" and
+\ref doc_solvers_basic_schwarz "Additive Schwarz" in \ref doc_solvers.
+
 For 2D slab and axisymmetric simulations see \ref doc_mug2d_main "MUG 2D".
