@@ -2705,9 +2705,11 @@ class TokaMaker():
         @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
                              Plasma inertia (`mass_density`) also limits the growth rate, without a
                              parameter that affects modes on conductor time scales
-        @param mass_density Plasma mass density for inertia inside the LCFS: `None` (massless, default), a uniform
-                            value [kg/m^3] (recommended), or a piecewise linear profile [:,2] of
-                            (\f$ \hat{\psi} \f$, \f$ \rho \f$)
+        @param mass_density Plasma mass density [kg/m^3] for inertia inside the LCFS: `None` (massless, default), a
+                            uniform value (recommended), or a piecewise linear profile [:,2] of
+                            (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3]). This is not a number density [m^-3]:
+                            multiply the ion number density by the ion mass. For example, about 4.2E-7 kg/m^3 for a
+                            50/50 DT plasma with an ion density of 1E20 m^-3
         @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
         @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
                                `mass_density`)
@@ -4443,10 +4445,13 @@ class TokaMaker_equilibrium():
         @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
                              Plasma inertia (`mass_density`) also limits the growth rate, without a
                              parameter that affects modes on conductor time scales
-        @param mass_density Plasma mass density for inertia inside the LCFS: `None` (massless, default), a uniform
-                            value [kg/m^3] (recommended), or a piecewise linear profile [:,2] of
-                            (\f$ \hat{\psi} \f$, \f$ \rho \f$) with \f$ \hat{\psi} \f$ increasing and in
-                            [0,1], using the same normalized flux convention as the other profiles (`psi_convention`)
+        @param mass_density Plasma mass density [kg/m^3] for inertia inside the LCFS: `None` (massless, default), a
+                            uniform value (recommended), or a piecewise linear profile [:,2] of
+                            (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3]) with \f$ \hat{\psi} \f$ increasing
+                            and in [0,1], using the same normalized flux convention as the other profiles
+                            (`psi_convention`). This is not a number density [m^-3]:
+                            multiply the ion number density by the ion mass. For example, about 4.2E-7 kg/m^3 for a
+                            50/50 DT plasma with an ion density of 1E20 m^-3
         @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
         @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
                                `mass_density`)

@@ -1712,6 +1712,10 @@ do i=1,lag_rep%mesh%nc
         END IF
     END IF
     !---Plasma inertia, with non-negative weights so that the matrix is positive semi-definite
+    !   NOTE: The regression tests do not detect if `nonneg` is removed here, so check by hand when this changes. The
+    !   symptom is an extra unstable mode localized at the X-point: ITER test case at order 2 with a uniform
+    !   density of 5E2 kg/m^3, omega=1E2 and include_bounds=False has a leading growth rate of 139 /s without `nonneg`
+    !   and 6.65 /s with it (order 3 does not show it). See "Negative quadrature weights" in doc_tokamaker_main.md
     IF(do_mass.AND.(smesh%reg(i)==1))THEN
         CALL gs_plasma_cell_quad(self%gs_equil,i,rule,pol_vals,cut_pts,cut_wts,nq,qpts,qwts,nonneg=.TRUE.)
         DO m=1,nq

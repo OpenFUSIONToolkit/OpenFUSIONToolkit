@@ -163,7 +163,14 @@ negative, and a matrix that should be positive (semi-)definite can become indefi
    sampling)
 
 For example, with this rule the plasma inertia matrix of the \ref doc_gs_main_stab "linear stability" analysis, which contains
-\f$ 1/|\nabla\psi|^2 \f$, has directions of negative inertia at the X-point, and these appear as false unstable modes.
+\f$ 1/|\nabla\psi|^2 \f$, has directions of negative inertia at the X-point, and these appear as false unstable modes. Such
+a mode can be recognized as an extra unstable mode localized at the X-point, next to the expected ones. It is not specific to
+density profiles. On the ITER test case at order 2, with a uniform density of 5E2 kg/m^3 (unphysically large), `omega=1.E2` and
+`include_bounds=False`, the leading growth rate is 139 /s with the standard rule and 6.65 /s with `nonneg`. At order 3 the same
+case does not show it.
+
+\warning The regression tests do not detect these false modes if `nonneg` is removed from the inertia matrix
+(`build_linearized` in `grad_shaf_td.F90`). Repeat the case above by hand when that code changes.
 
 **What to do:** pass `nonneg=.TRUE.` to \ref oft_gs::gs_plasma_cell_quad "gs_plasma_cell_quad()". The rule then covers only the
 kept part, with non-negative weights and the same polynomial exactness. The integral is no longer continuous as a half-plane
@@ -196,6 +203,13 @@ With `mass_density` such a mode stays in the spectrum, with a finite growth rate
 of the motion normal to the flux surfaces, \f$ \xi_n = -\delta\psi/|\nabla\psi_0| \f$, inside the LCFS.
 \f$ |\nabla\psi_0| \f$ vanishes at the magnetic axis and at X-points, so it is limited below by `grad_floor` times its maximum
 in the plasma.
+
+`mass_density` is a mass density in kg/m^3, _not_ a number density in m^-3: multiply the ion number density by the ion mass.
+For example, a 50/50 DT plasma (average ion mass 2.5 u = 4.15E-27 kg) with an ion density of 1E20 m^-3 has a mass density of
+about 4.2E-7 kg/m^3:
+```
+gamma, eig_vecs = mygs.compute_linear_stability(omega=1.E2, mass_density=4.2E-7)
+```
 
 \note Plasma inertia is _not_ meant to provide accurate growth rates. Its purpose is to limit growth rates, so that modes are
 not lost from the spectrum when they become ideal-wall unstable. A uniform `mass_density` is enough for this. Density
