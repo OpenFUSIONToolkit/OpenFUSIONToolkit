@@ -168,6 +168,45 @@ restores the rule of v26.9 and earlier (see \ref doc_gs_main_versions). Not chan
 X-point appearing or a change of the active X-point, a switch between diverted and limited plasmas, and the choice of
 the O-point between two maxima of nearly equal flux.
 
+### Negative quadrature weights {#doc_gs_main_lcfs_weights}
+Some weights of the cut-cell quadrature can be negative. This does not affect the use of TokaMaker, but matters for code
+that adds plasma integrals.
+
+**What happens:** in a cell cut by an X-point half-plane, the rule adds and subtracts contributions from the kept and the
+removed part of the cell, so that integrals stay continuous as the half-plane moves. Individual weights, usually near an
+X-point, can then be negative. Cells cut only by the LCFS and cells wholly inside the plasma have non-negative weights.
+
+**When it is safe:** the weights still sum to the area of the plasma part, and the rule is exact for the same polynomials
+as the standard rule of the cell. Integrands that are smooth across a cell are therefore integrated accurately, whatever the
+sign of the weights.
+
+**When it is not:** if a non-negative integrand varies strongly within a cell, its integral over the cell can come out
+negative, and a matrix that should be positive (semi-)definite can become indefinite. Take care with:
+ - mass-like or energy-like matrices and quadratic forms
+ - integrands with factors such as \f$ 1/|\nabla\psi| \f$, which peak at an X-point
+ - profiles that are steep or have kinks near the LCFS
+ - anything that uses the points individually instead of summing over the cell (binning, minima and maxima, thresholds,
+   sampling)
+
+For example, with this rule the plasma inertia matrix of the \ref doc_gs_main_stab "linear stability" analysis, which contains
+\f$ 1/|\nabla\psi|^2 \f$, has directions of negative inertia at the X-point, and these appear as false unstable modes. Such
+a mode can be recognized as an extra unstable mode localized at the X-point, next to the expected ones. It is not specific to
+density profiles. On the ITER test case at order 2, with a uniform density of 5E2 kg/m^3 (unphysically large), `omega=1.E2` and
+`include_bounds=False`, the leading growth rate is 139 /s with the standard rule and 6.65 /s with `nonneg`. At order 3 the same
+case does not show it.
+
+\warning The regression tests do not detect these false modes if `nonneg` is removed from the inertia matrix
+(`build_linearized` in `grad_shaf_td.F90`). Repeat the case above by hand when that code changes.
+
+**What to do:** pass `nonneg=.TRUE.` to \ref oft_gs::gs_plasma_cell_quad "gs_plasma_cell_quad()". The rule then covers only the
+kept part, with non-negative weights and the same polynomial exactness. The integral is no longer continuous as a half-plane
+enters a cell, which can bring back the limit cycles described above. For this reason it is not the default, and the
+equilibrium source, with everything that must match it (such as the linearized plasma current), should keep the standard rule.
+
+**New code:** anyone adding a call to `gs_plasma_cell_quad` should decide which of the two rules the integrand needs. Of the
+present calls only those for the plasma inertia use `nonneg`. The others sum over cells, mostly with smooth integrands: on the
+ITER test case the choice of rule changes the global quantities and the loop voltage by less than 1E-8 (relative).
+
 \section doc_gs_main_anderson Anderson acceleration of the nonlinear iteration
 The nonlinear Grad-Shafranov solve (\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.solve "solve()") is a
 fixed-point (Picard) iteration \f$ x_{k+1} = G(x_k) \f$: each iteration computes the plasma source from the current
@@ -236,7 +275,8 @@ Where the plain iteration converges, the accelerated iteration generally finds t
 converge where the plain iteration does not, including to equilibria that are vertically unstable with fixed coils.
 These are valid solutions of the Grad-Shafranov equation, but a converged solve is therefore not evidence of
 vertical stability; use
-\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.compute_linear_stability "compute_linear_stability()" to assess it.
+\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.compute_linear_stability "compute_linear_stability()" to assess it
+(see \ref doc_gs_main_stab, including how a plasma past the ideal-wall limit can look stable without `mass_density`).
 
 The same applies to time-dependent solves (\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_psi_dt "set_psi_dt()"),
 each of which is an implicit (backward Euler) step. With fixed coils and no vertical control the step amplifies an
@@ -282,45 +322,6 @@ mygs.settings.aa_depth = 0
 mygs.settings.lcfs_rule = 0
 mygs.update_settings()
 ```
-
-### Negative quadrature weights {#doc_gs_main_lcfs_weights}
-Some weights of the cut-cell quadrature can be negative. This does not affect the use of TokaMaker, but matters for code
-that adds plasma integrals.
-
-**What happens:** in a cell cut by an X-point half-plane, the rule adds and subtracts contributions from the kept and the
-removed part of the cell, so that integrals stay continuous as the half-plane moves. Individual weights, usually near an
-X-point, can then be negative. Cells cut only by the LCFS and cells wholly inside the plasma have non-negative weights.
-
-**When it is safe:** the weights still sum to the area of the plasma part, and the rule is exact for the same polynomials
-as the standard rule of the cell. Integrands that are smooth across a cell are therefore integrated accurately, whatever the
-sign of the weights.
-
-**When it is not:** if a non-negative integrand varies strongly within a cell, its integral over the cell can come out
-negative, and a matrix that should be positive (semi-)definite can become indefinite. Take care with:
- - mass-like or energy-like matrices and quadratic forms
- - integrands with factors such as \f$ 1/|\nabla\psi| \f$, which peak at an X-point
- - profiles that are steep or have kinks near the LCFS
- - anything that uses the points individually instead of summing over the cell (binning, minima and maxima, thresholds,
-   sampling)
-
-For example, with this rule the plasma inertia matrix of the \ref doc_gs_main_stab "linear stability" analysis, which contains
-\f$ 1/|\nabla\psi|^2 \f$, has directions of negative inertia at the X-point, and these appear as false unstable modes. Such
-a mode can be recognized as an extra unstable mode localized at the X-point, next to the expected ones. It is not specific to
-density profiles. On the ITER test case at order 2, with a uniform density of 5E2 kg/m^3 (unphysically large), `omega=1.E2` and
-`include_bounds=False`, the leading growth rate is 139 /s with the standard rule and 6.65 /s with `nonneg`. At order 3 the same
-case does not show it.
-
-\warning The regression tests do not detect these false modes if `nonneg` is removed from the inertia matrix
-(`build_linearized` in `grad_shaf_td.F90`). Repeat the case above by hand when that code changes.
-
-**What to do:** pass `nonneg=.TRUE.` to \ref oft_gs::gs_plasma_cell_quad "gs_plasma_cell_quad()". The rule then covers only the
-kept part, with non-negative weights and the same polynomial exactness. The integral is no longer continuous as a half-plane
-enters a cell, which can bring back the limit cycles described above. For this reason it is not the default, and the
-equilibrium source, with everything that must match it (such as the linearized plasma current), should keep the standard rule.
-
-**New code:** anyone adding a call to `gs_plasma_cell_quad` should decide which of the two rules the integrand needs. Of the
-present calls only those for the plasma inertia use `nonneg`. The others sum over cells, mostly with smooth integrands: on the
-ITER test case the choice of rule changes the global quantities and the loop voltage by less than 1E-8 (relative).
 
 \section doc_gs_main_stab Linear stability
 \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker_equilibrium.compute_linear_stability "compute_linear_stability()"
