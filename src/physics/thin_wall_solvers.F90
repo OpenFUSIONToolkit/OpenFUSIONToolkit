@@ -19,7 +19,7 @@ USE oft_sort, ONLY: sort_array
 USE oft_io, ONLY: oft_bin_file, hdf5_add_string_attribute
 !
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_matrix, oft_graph
-USE oft_lu, ONLY: oft_lusolver, lapack_matinv, lapack_cholesky
+USE oft_lu, ONLY: oft_lusolver, lapack_cholesky
 USE oft_native_la, ONLY: oft_native_dense_matrix, oft_native_dense_cmatrix
 USE oft_deriv_matrices, ONLY: oft_sum_matrix, oft_sum_cmatrix
 USE oft_solver_base, ONLY: oft_solver
@@ -283,6 +283,7 @@ INTEGER(i4), INTENT(in) :: fr_limit !< Frequency limit for calculation (0: none,
 REAL(r8), INTENT(inout) :: driver(:,:) !< Driver voltages (real, imaginary), overwritten with resulting currents [self%nelems,2]
 TYPE(oft_tw_hodlr_op), TARGET, OPTIONAL, INTENT(inout) :: hodlr_op !< HODLR L matrix (optional)
 INTEGER(i4) :: i,j,info
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: ipiv
 DOUBLE COMPLEX, POINTER, DIMENSION(:) :: x,b
 TYPE(oft_sum_cmatrix), TARGET :: aca_Fmat
 TYPE(oft_native_dense_cmatrix), TARGET :: dense_Fmat
@@ -354,9 +355,14 @@ END IF
 ALLOCATE(x(self%nelems))
 x=(0.d0,0.d0)
 IF(direct)THEN
-  CALL lapack_matinv(self%nelems,dense_Fmat%M,info)
-  IF(info/=0)CALL oft_abort('Matrix inversion failed','frequency_response',__FILE__)
-  CALL zgemv('N',self%nelems,self%nelems,(1.d0,0.d0),dense_Fmat%M,self%nelems,b,1,(0.d0,0.d0),x,1)
+  !---Factor and solve in place (LU is faster than the complex symmetric factorization in threaded LAPACK libraries)
+  ALLOCATE(ipiv(self%nelems))
+  CALL zgetrf(self%nelems,self%nelems,dense_Fmat%M,self%nelems,ipiv,info)
+  IF(info/=0)CALL oft_abort('Matrix factorization failed','frequency_response',__FILE__)
+  x=b
+  CALL zgetrs('N',self%nelems,1,dense_Fmat%M,self%nelems,ipiv,x,self%nelems,info)
+  IF(info/=0)CALL oft_abort('Linear solve failed','frequency_response',__FILE__)
+  DEALLOCATE(ipiv)
   CALL dense_Fmat%delete()
 ELSE
   NULLIFY(aloc,bloc)
