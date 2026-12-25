@@ -72,6 +72,38 @@ Settings that change the model being solved (eg. free- or fixed-boundary, limite
 are described in:
  - \subpage doc_tokamaker_model_options
 
+\section doc_gs_main_ballooning Ballooning stability
+The infinite-n ideal MHD ballooning stability of any TokaMaker equilibrium with nested flux surfaces can be tested with
+\ref OpenFUSIONToolkit.TokaMaker.ballooning.compute_ballooning_stability "compute_ballooning_stability":
+
+~~~{.py}
+from OpenFUSIONToolkit.TokaMaker.ballooning import compute_ballooning_stability
+results = compute_ballooning_stability(mygs, npsi=40)
+unstable = results['valid'] & ~results['stable']
+print(results['psi_N'][unstable])
+~~~
+
+`stable` means that no instability was found with the settings used. **An unstable surface can be reported as stable**, so
+keep the following in mind:
+
+| Cause | Where it matters | What to do |
+|---|---|---|
+| Testing only \f$ \theta_k = 0 \f$ | Above the first stability boundary, where a surface can look "second stable" at one angle and be unstable at others | Keep the default scan of 16 angles. `ballooning_stable` and `ballooning_eigenvalue` test one angle per call |
+| Too few poloidal turns | Low magnetic shear (near the axis or a minimum in \f$ q \f$), where modes are very wide | Leave `nturns` at its default, which is set from the shear |
+| Nearly zero shear | Very close to a minimum in \f$ q \f$ | Do not rely on the result there. A warning is given if such a surface is reported as stable |
+| Using the sign of `lambda` | Just above the Mercier limit, where `lambda` can still be positive | Use `stable` and `D_I` (\f$ D_I > 0 \f$ is unstable) |
+| Coarse poloidal grid | Low shear or large pressure gradient | Repeat marginal results with a larger `ntheta` |
+| Surfaces that failed | Any | They have `valid` False. Check it, not only `stable` |
+| Modes outside the model | Pedestals, low mode numbers | A stable result does not cover finite-n, resistive or kinetic modes |
+
+The value of `lambda` on a stable surface is not a stability margin. For a margin, find the pressure gradient at which the
+surface becomes unstable using \ref OpenFUSIONToolkit.TokaMaker.ballooning.ballooning_scale_pressure "ballooning_scale_pressure".
+Also note that `dq/dpsi` is negative for ordinary (positive) shear when \f$ I_p > 0 \f$, as \f$ \psi \f$ decreases outward.
+
+The equations, references and further limits are given in the
+\ref OpenFUSIONToolkit.TokaMaker.ballooning "ballooning module documentation", and \ref doc_tMaker_GPEC_ex1 shows an application
+to a negative triangularity pedestal.
+
 \section doc_gs_main_conv Conventions
  - \subpage doc_tokamaker_current_conventions
 
@@ -141,6 +173,112 @@ To reproduce results of earlier versions:
 mygs.settings.lcfs_rule = 0
 mygs.update_settings()
 ```
+
+### Negative quadrature weights {#doc_gs_main_lcfs_weights}
+Some weights of the cut-cell quadrature can be negative. This does not affect the use of TokaMaker, but matters for code
+that adds plasma integrals.
+
+**What happens:** in a cell cut by an X-point half-plane, the rule adds and subtracts contributions from the kept and the
+removed part of the cell, so that integrals stay continuous as the half-plane moves. Individual weights, usually near an
+X-point, can then be negative. Cells cut only by the LCFS and cells wholly inside the plasma have non-negative weights.
+
+**When it is safe:** the weights still sum to the area of the plasma part, and the rule is exact for the same polynomials
+as the standard rule of the cell. Integrands that are smooth across a cell are therefore integrated accurately, whatever the
+sign of the weights.
+
+**When it is not:** if a non-negative integrand varies strongly within a cell, its integral over the cell can come out
+negative, and a matrix that should be positive (semi-)definite can become indefinite. Take care with:
+ - mass-like or energy-like matrices and quadratic forms
+ - integrands with factors such as \f$ 1/|\nabla\psi| \f$, which peak at an X-point
+ - profiles that are steep or have kinks near the LCFS
+ - anything that uses the points individually instead of summing over the cell (binning, minima and maxima, thresholds,
+   sampling)
+
+For example, with this rule the plasma inertia matrix of the \ref doc_gs_main_stab "linear stability" analysis, which contains
+\f$ 1/|\nabla\psi|^2 \f$, has directions of negative inertia at the X-point, and these appear as false unstable modes. Such
+a mode can be recognized as an extra unstable mode localized at the X-point, next to the expected ones. It is not specific to
+density profiles. On the ITER test case at order 2, with a uniform density of 5E2 kg/m^3 (unphysically large), `omega=1.E2` and
+`include_bounds=False`, the leading growth rate is 139 /s with the standard rule and 6.65 /s with `nonneg`. At order 3 the same
+case does not show it.
+
+\warning The regression tests do not detect these false modes if `nonneg` is removed from the inertia matrix
+(`build_linearized` in `grad_shaf_td.F90`). Repeat the case above by hand when that code changes.
+
+**What to do:** pass `nonneg=.TRUE.` to \ref oft_gs::gs_plasma_cell_quad "gs_plasma_cell_quad()". The rule then covers only the
+kept part, with non-negative weights and the same polynomial exactness. The integral is no longer continuous as a half-plane
+enters a cell, which can bring back the limit cycles described above. For this reason it is not the default, and the
+equilibrium source, with everything that must match it (such as the linearized plasma current), should keep the standard rule.
+
+**New code:** anyone adding a call to `gs_plasma_cell_quad` should decide which of the two rules the integrand needs. Of the
+present calls only those for the plasma inertia use `nonneg`. The others sum over cells, mostly with smooth integrands: on the
+ITER test case the choice of rule changes the global quantities and the loop voltage by less than 1E-8 (relative).
+
+\section doc_gs_main_stab Linear stability
+\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker_equilibrium.compute_linear_stability "compute_linear_stability()"
+computes growth rates \f$ \gamma \f$ and flux eigenvectors \f$ x = \delta\psi \f$ of the axisymmetric system linearized
+about an equilibrium:
+\f[
+\left( K + \gamma M_{\sigma} + \gamma^2 M_{\rho} \right) x = 0
+\f]
+ - \f$ K \f$ is the linearized Grad-Shafranov operator (magnetic energy and the response of the plasma current).
+ - \f$ M_{\sigma} \f$ holds the conductivity of the passive structures.
+ - \f$ M_{\rho} = \mu_0 \int_{\mathcal{P}} \rho R \, \phi_i \phi_j / |\nabla \psi_0|^2 \, dA \f$ is the plasma inertia, present
+   only if `mass_density` is set.
+
+### Massless plasma (default)
+Without `mass_density` the conductors alone set all time scales. The growth rate of a mode rises without bound as it nears
+the ideal-wall limit. Past that limit it returns with the opposite sign, as a strongly damped mode, so an ideally unstable
+plasma can look stable.
+
+### Plasma inertia
+With `mass_density` such a mode stays in the spectrum, with a finite growth rate on Alfvenic time scales. The inertia is that
+of the motion normal to the flux surfaces, \f$ \xi_n = -\delta\psi/|\nabla\psi_0| \f$, inside the LCFS.
+\f$ |\nabla\psi_0| \f$ vanishes at the magnetic axis and at X-points, so it is limited below by `grad_floor` times its maximum
+in the plasma.
+
+`mass_density` is a mass density in kg/m^3, _not_ a number density in m^-3: multiply the ion number density by the ion mass.
+For example, a 50/50 DT plasma (average ion mass 2.5 u = 4.15E-27 kg) with an ion density of 1E20 m^-3 has a mass density of
+about 4.2E-7 kg/m^3:
+```
+gamma, eig_vecs = mygs.compute_linear_stability(omega=1.E2, mass_density=4.2E-7)
+```
+
+\note Plasma inertia is _not_ meant to provide accurate growth rates. Its purpose is to limit growth rates, so that modes are
+not lost from the spectrum when they become ideal-wall unstable. A uniform `mass_density` is enough for this. Density
+profiles are experimental: they do not make the growth rates more accurate, and a warning is issued if one is used.
+
+The main limits of the model are:
+ - Growth rates on conductor time scales do not depend on a realistic density or on `grad_floor`. The growth rate in the ideal
+   limit does: on the ITER test case without a wall it changes by 5% for `grad_floor` between 1E-1 and 1E-3.
+ - Motion along the flux surfaces, including parallel flow, carries no mass. For a rigid vertical shift of a uniform ellipse
+   only \f$ 1/(1+\kappa) \f$ of the mass is included, which makes the ideal growth rate \f$ \sqrt{1+\kappa} \f$ too large.
+   Compressional energy, which is stabilizing, is also left out. Both overestimate the growth rate for a given \f$ K \f$.
+ - The growth rate is not an upper bound where \f$ K \f$ itself is not the ideal-MHD energy. With `include_bounds=True` (the
+   default) the profiles follow the moving axis and LCFS instead of the fluid. With `include_bounds=False` the motion of the
+   LCFS is left out, which is destabilizing if the current density or pressure gradient is finite there (see
+   \ref doc_gs_main_lcfs).
+ - The region outside the LCFS is a vacuum, without the response of any plasma on open field lines.
+ - The inertia can also matter below the ideal-wall limit once a feedback system is added, which this analysis does not
+   include.
+
+### Flux constraint
+The fixed flux-function profiles do not hold flux conservation inside the plasma. \f$ K \f$ can then have an unstable
+direction that raises \f$ \psi \f$ throughout the plasma, which ideal MHD forbids: if the toroidal field function moves with
+the flux surfaces, conservation of toroidal flux requires the average of \f$ \delta\psi \f$ with area weight \f$ 1/R \f$ to
+vanish on every flux surface. `flux_constraint` (on by default with `mass_density`) imposes only the average of this condition
+over the whole plasma, \f$ \int_{\mathcal{P}} \delta\psi / R \, dA = 0 \f$. It removes at most one unstable direction, so other
+equilibria may keep some. On the ITER test case it removes the only one and changes the wall-limited vertical growth rate by
+0.2% with `include_bounds=False`. The assumption is weakest where the toroidal field is weak (eg. FRCs and spheromaks).
+
+### Choosing options
+ - Use a uniform `mass_density` to keep modes past the ideal-wall limit in the spectrum. It replaces `damping_scale`, which is
+   deprecated: that option uses a plasma resistivity, and its result depends on the value chosen and on `omega`.
+ - Set `flux_constraint` to the same value in runs with and without `mass_density` that are compared, since it also changes the
+   stable modes.
+ - Search with `omega` near the conductor time scales. The many stable oscillations near Alfvenic rates can keep a search there
+   from converging. Modes that do not converge are returned last, with a growth rate of -1E99, and a warning is issued.
+ - Without conductor modes near `omega`, request more modes to reach past the stable oscillations. On the ITER test case without
+   a wall, the vertical mode is found from `omega=1.E2` with 8 modes but not with 4.
 
 \section doc_gs_main_mesh Building meshes using gs_Domain
 TokaMaker includes built-in meshing functionality through the \ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain "gs_Domain" class,
