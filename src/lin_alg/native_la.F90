@@ -30,7 +30,7 @@ USE oft_local
 USE oft_base
 USE oft_sort, ONLY: search_array, sort_array
 USE oft_stitching, ONLY: oft_seam, oft_global_stitch, oft_stitch_check, seam_free_plan, &
-  seam_build_own
+  seam_build_own, destory_seam
 USE oft_io
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_cvector_ptr, &
   oft_matrix, oft_cmatrix, oft_map, oft_matrix_map, oft_graph, OFT_ACCESS_READ, OFT_ACCESS_WRITE, &
@@ -439,6 +439,7 @@ INTERFACE native_matrix_share
 END INTERFACE native_matrix_share
 !---Declare public entities
 public native_vector_cast, native_cvector_cast, native_matrix_cast, native_cmatrix_cast, native_vector_create_local
+public native_vector_destroy_local
 public partition_graph, native_matrix_setup_full
 public native_vector_slice_push, native_vector_slice_pop
 PUBLIC native_pattern_create, native_pattern_retain, native_pattern_release
@@ -470,7 +471,8 @@ end FUNCTION native_vector_cast
 !> Create a local @ref oft_native_vector of length `n`, with all values zero
 !!
 !! The vector is not shared between processes (all entries are owned and none are on boundaries), as for vectors
-!! of a local problem on each process.
+!! of a local problem on each process. It owns its seam (`stitch_info`), which vectors created from it with `new`
+!! share: free it with @ref native_vector_destroy_local once those have been deleted.
 !---------------------------------------------------------------------------------
 SUBROUTINE native_vector_create_local(vec,n)
 CLASS(oft_vector), POINTER, INTENT(out) :: vec !< New vector
@@ -491,6 +493,29 @@ SELECT TYPE(this=>vec)
 END SELECT
 DEBUG_STACK_POP
 END SUBROUTINE native_vector_create_local
+!---------------------------------------------------------------------------------
+!> Delete and deallocate a vector from @ref native_vector_create_local, including its seam
+!!
+!! @warning Vectors created from `vec` with `new` share its seam, so they must be deleted first
+!---------------------------------------------------------------------------------
+SUBROUTINE native_vector_destroy_local(vec)
+CLASS(oft_vector), POINTER, INTENT(inout) :: vec !< Vector to destroy (nullified on output)
+DEBUG_STACK_PUSH
+IF(.NOT.ASSOCIATED(vec))THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+SELECT TYPE(this=>vec)
+  CLASS IS(oft_native_vector)
+    IF(ASSOCIATED(this%stitch_info))THEN
+      CALL destory_seam(this%stitch_info)
+      DEALLOCATE(this%stitch_info)
+    END IF
+END SELECT
+CALL vec%delete
+DEALLOCATE(vec)
+DEBUG_STACK_POP
+END SUBROUTINE native_vector_destroy_local
 !---------------------------------------------------------------------------------
 !> Get the ownership weights of a seam for reductions over owned entries
 !!

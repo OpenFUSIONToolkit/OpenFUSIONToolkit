@@ -19,6 +19,9 @@ USE oft_la_base, ONLY: oft_vector, oft_vector_ptr
 IMPLICIT NONE
 #include "local.h"
 PRIVATE
+!> Residual differences with norm below this times \f$ \| x \| + \| G(x) \| \f$ (the rounding level of the
+!! residual \f$ G(x) - x \f$) are not stored
+REAL(r8), PARAMETER :: anderson_df_floor = 1.d1*EPSILON(1.d0)
 !------------------------------------------------------------------------------
 !> Anderson acceleration (type-II) of a fixed-point iteration \f$ x = G(x) \f$
 !!
@@ -33,9 +36,11 @@ PRIVATE
 !! The iterate may consist of several vectors, which share the coefficients and the residual norm but may have
 !! different mixing parameters (\f$ \beta \f$ is then diagonal). Differences are normalized by
 !! \f$ \| \Delta f_i \| \f$ and the least-squares problem is solved through the eigendecomposition of their Gram
-!! matrix (kept between calls), discarding directions with eigenvalues below `rcond` times the largest. If the
-!! least-squares solve fails or the accelerated update is not finite, the history is discarded and the relaxed
-!! update is used instead (counted in `nfallback`).
+!! matrix (kept between calls), discarding directions with eigenvalues below `rcond` times the largest. A new
+!! difference that is not finite, or at the rounding level of the residual (eg. a repeated residual), is not stored:
+!! normalizing it would amplify rounding errors in the iterate difference without bound. If the least-squares solve fails
+!! or the accelerated update is not finite, the history is discarded and the relaxed update is used instead
+!! (counted in `nfallback`). With `depth = 0` every update is the relaxed update.
 !------------------------------------------------------------------------------
 TYPE, PUBLIC :: oft_anderson
   INTEGER(i4) :: depth = 0 !< Maximum number of stored differences
@@ -69,11 +74,14 @@ CONTAINS
 SUBROUTINE anderson_setup(self,templates,depth,beta,rcond)
 CLASS(oft_anderson), INTENT(inout) :: self !< Anderson acceleration object
 TYPE(oft_vector_ptr), INTENT(in) :: templates(:) !< Template vectors for each part of the iterate
-INTEGER(i4), INTENT(in) :: depth !< Maximum number of stored differences
+INTEGER(i4), INTENT(in) :: depth !< Maximum number of stored differences (0: relaxed update only)
 REAL(r8), INTENT(in) :: beta(:) !< Mixing parameter for each part of the iterate
 REAL(r8), INTENT(in) :: rcond !< Relative eigenvalue cutoff for the Gram matrix
 INTEGER(i4) :: i,j
 DEBUG_STACK_PUSH
+IF(depth<0)CALL oft_abort('Depth must be non-negative','anderson_setup',__FILE__)
+IF(SIZE(beta)/=SIZE(templates))CALL oft_abort('Size of beta does not match number of vectors','anderson_setup', &
+  __FILE__)
 CALL self%delete
 self%depth=depth
 self%nvec=SIZE(templates)
@@ -116,28 +124,42 @@ CLASS(oft_anderson), INTENT(inout) :: self !< Anderson acceleration object
 TYPE(oft_vector_ptr), INTENT(in) :: x(:) !< Current iterate
 TYPE(oft_vector_ptr), INTENT(in) :: g(:) !< Update (input), next iterate (output)
 INTEGER(i4) :: i,j,k,m,info,lwork
-REAL(r8) :: dfnorm,emax,gnorm
+REAL(r8) :: dfnorm,dffloor,emax,gnorm
 REAL(r8), ALLOCATABLE :: gram(:,:),evals(:),work(:),rhs(:),gam(:)
+CLASS(oft_vector), POINTER :: tmp
 DEBUG_STACK_PUSH
 !---Residual of current iterate
 DO k=1,self%nvec
   CALL self%f(k)%f%add(0.d0,1.d0,g(k)%f,-1.d0,x(k)%f)
 END DO
-!---Add newest difference (normalized by residual difference) and its row of the Gram matrix
-IF(self%have_prev)THEN
-  j=MOD(self%newest,self%depth)+1
+!---Add newest difference (normalized by residual difference) and its row of the Gram matrix. The candidate is
+!---formed in the storage of the previous residual and iterate (replaced below), and swapped into the history only
+!---if it is nonzero and finite, so that the stored differences and the Gram matrix are never left inconsistent
+IF(self%have_prev.AND.(self%depth>0))THEN
   dfnorm=0.d0
+  dffloor=0.d0
+  gnorm=0.d0
   DO k=1,self%nvec
-    CALL self%df(j,k)%f%add(0.d0,1.d0,self%f(k)%f,-1.d0,self%f_prev(k)%f)
-    dfnorm=dfnorm+self%df(j,k)%f%dot(self%df(j,k)%f)
+    CALL self%f_prev(k)%f%add(-1.d0,1.d0,self%f(k)%f)
+    dfnorm=dfnorm+self%f_prev(k)%f%dot(self%f_prev(k)%f)
+    dffloor=dffloor+x(k)%f%dot(x(k)%f)
+    gnorm=gnorm+g(k)%f%dot(g(k)%f)
   END DO
   dfnorm=SQRT(dfnorm)
-  IF(dfnorm>0.d0)THEN
+  dffloor=anderson_df_floor*(SQRT(dffloor)+SQRT(gnorm))
+  IF((dfnorm>dffloor).AND.ieee_is_finite(dfnorm))THEN
+    j=MOD(self%newest,self%depth)+1
     DO k=1,self%nvec
-      CALL self%dg(j,k)%f%add(0.d0,1.d0,x(k)%f,-1.d0,self%x_prev(k)%f)
-      CALL self%dg(j,k)%f%add(1.d0,self%beta(k),self%df(j,k)%f)
-      CALL self%df(j,k)%f%scale(1.d0/dfnorm)
-      CALL self%dg(j,k)%f%scale(1.d0/dfnorm)
+      CALL self%x_prev(k)%f%add(-1.d0,1.d0,x(k)%f)
+      CALL self%x_prev(k)%f%add(1.d0,self%beta(k),self%f_prev(k)%f)
+      CALL self%f_prev(k)%f%scale(1.d0/dfnorm)
+      CALL self%x_prev(k)%f%scale(1.d0/dfnorm)
+      tmp=>self%df(j,k)%f
+      self%df(j,k)%f=>self%f_prev(k)%f
+      self%f_prev(k)%f=>tmp
+      tmp=>self%dg(j,k)%f
+      self%dg(j,k)%f=>self%x_prev(k)%f
+      self%x_prev(k)%f=>tmp
     END DO
     self%newest=j
     self%nhist=MIN(self%nhist+1,self%depth)

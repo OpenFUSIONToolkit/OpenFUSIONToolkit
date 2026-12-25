@@ -12,11 +12,14 @@
 !! - Convergence to the fixed point in fewer iterations than the relaxed iteration
 !! - Nearly dependent history columns (scalar \f$ D \f$): finite updates and convergence
 !! - A non-finite extrapolation: the history is discarded, the relaxed update is used and acceleration resumes
+!! - A repeated residual with full history: the zero difference is not stored and the update matches one computed
+!!   directly from the stored iterates and residuals
+!! - Depth 0: every update is the relaxed update
 !------------------------------------------------------------------------------
 PROGRAM test_anderson
 USE oft_base
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr
-USE oft_native_la, ONLY: oft_native_vector, native_vector_create_local
+USE oft_native_la, ONLY: oft_native_vector, native_vector_create_local, native_vector_destroy_local
 USE oft_anderson_mod, ONLY: oft_anderson
 USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_value, ieee_positive_inf
 IMPLICIT NONE
@@ -39,6 +42,8 @@ CALL set_problem(.TRUE.)
 its_dep=solve(5)
 CALL check(its_dep>0,'Anderson iteration converged with dependent history columns')
 CALL test_nonfinite()
+CALL test_repeated()
+CALL test_depth0()
 IF(oft_env%head_proc)THEN
   WRITE(*,*)'Iterations (Picard, Anderson, Anderson dependent):',its_picard,its_aa,its_dep
   OPEN(NEWUNIT=io_unit,FILE='anderson.results')
@@ -98,7 +103,7 @@ END SUBROUTINE set_problem
 FUNCTION solve(depth) RESULT(its)
 INTEGER(i4), INTENT(in) :: depth
 INTEGER(i4) :: its
-INTEGER(i4) :: i,j,k
+INTEGER(i4) :: i,k
 REAL(r8) :: res,err
 TYPE(oft_anderson) :: aa
 TYPE(oft_vector_ptr) :: x(2),g(2)
@@ -142,19 +147,12 @@ END IF
 IF(depth>0)THEN
   IF(aa%nfallback/=0)its=-4
   !---Gram matrix kept between calls (updated by row) matches the stored differences
-  err=0.d0
-  DO i=1,aa%nhist
-    DO j=1,aa%nhist
-      err=MAX(err,ABS(aa%gram(i,j)-SUM([(aa%df(i,k)%f%dot(aa%df(j,k)%f),k=1,2)])))
-    END DO
-  END DO
-  IF((aa%nhist==0).OR.(err>1.d-12))its=-5
+  IF((aa%nhist==0).OR.(gram_err(aa)>1.d-12))its=-5
   CALL aa%delete
 END IF
 DO k=1,2
-  CALL x(k)%f%delete
-  CALL g(k)%f%delete
-  DEALLOCATE(x(k)%f,g(k)%f)
+  CALL native_vector_destroy_local(x(k)%f)
+  CALL native_vector_destroy_local(g(k)%f)
 END DO
 END FUNCTION solve
 !> With no history (and after a reset) the update is exactly the relaxed update x + beta*(G(x) - x)
@@ -186,9 +184,8 @@ DO i=1,3
 END DO
 CALL aa%delete
 DO k=1,2
-  CALL x(k)%f%delete
-  CALL g(k)%f%delete
-  DEALLOCATE(x(k)%f,g(k)%f)
+  CALL native_vector_destroy_local(x(k)%f)
+  CALL native_vector_destroy_local(g(k)%f)
 END DO
 END SUBROUTINE test_relaxed
 !> A non-finite extrapolation (a stored difference made infinite) falls back to the relaxed update, discards the
@@ -245,9 +242,135 @@ END DO
 CALL check((err<1.d-11).AND.(aa%nfallback==1),'Converged after non-finite extrapolation')
 CALL aa%delete
 DO k=1,2
-  CALL x(k)%f%delete
-  CALL g(k)%f%delete
-  DEALLOCATE(x(k)%f,g(k)%f)
+  CALL native_vector_destroy_local(x(k)%f)
+  CALL native_vector_destroy_local(g(k)%f)
 END DO
 END SUBROUTINE test_nonfinite
+!> Residuals f1, f2, f3, f3, f5 with depth 2 (history full from the third call): the zero difference of the
+!! repeated residual is not stored, and the fourth and fifth updates match the Anderson update computed directly
+!! from the last two nonzero differences of the iterates and residuals
+SUBROUTINE test_repeated()
+INTEGER(i4) :: i,j,k
+INTEGER(i4) :: cols(2,5)
+REAL(r8) :: xs(n,2,5),fs(n,2,5),ref(n,2),err,gerr
+TYPE(oft_anderson) :: aa
+TYPE(oft_vector_ptr) :: x(2),g(2)
+DO k=1,2
+  CALL native_vector_create_local(x(k)%f,n)
+  CALL native_vector_create_local(g(k)%f,n)
+END DO
+CALL aa%setup(g,2,beta,1.d-10)
+DO i=1,5
+  DO k=1,2
+    xs(:,k,i)=SIN(REAL(i+3*k,r8)*[(REAL(j,r8),j=1,n)])
+    fs(:,k,i)=COS(REAL(2*i+k,r8)*[(REAL(j,r8),j=1,n)])/REAL(i,r8)
+  END DO
+END DO
+fs(:,:,4)=fs(:,:,3)
+!---Differences (between calls j-1 and j) used for the reference update of calls 4 and 5
+cols(:,3)=[2,3]
+cols(:,4)=[2,3]
+cols(:,5)=[3,5]
+DO i=1,5
+  DO k=1,2
+    CALL setv(x(k)%f,xs(:,k,i))
+    CALL setv(g(k)%f,xs(:,k,i)+fs(:,k,i))
+  END DO
+  CALL aa%mix(x,g)
+  IF(i<3)CYCLE
+  CALL anderson_ref(xs,fs,i,cols(:,i),ref)
+  err=0.d0
+  DO k=1,2
+    err=MAX(err,MAXVAL(ABS(vals(g(k)%f)-ref(:,k))))
+  END DO
+  gerr=gram_err(aa)
+  IF(i==3)THEN
+    CYCLE
+  ELSE IF(i==4)THEN
+    CALL check((aa%nhist==2).AND.(gerr<1.d-12),'History and Gram matrix kept after repeated residual')
+    CALL check(err<1.d-12,'Update after repeated residual matches direct calculation')
+  ELSE
+    CALL check((aa%nhist==2).AND.(gerr<1.d-12),'History and Gram matrix after repeated residual and new difference')
+    CALL check(err<1.d-12,'Update after new difference matches direct calculation')
+  END IF
+END DO
+CALL check(aa%nfallback==0,'No fallback with repeated residual')
+CALL aa%delete
+DO k=1,2
+  CALL native_vector_destroy_local(x(k)%f)
+  CALL native_vector_destroy_local(g(k)%f)
+END DO
+END SUBROUTINE test_repeated
+!> Anderson update of call `i` computed directly,
+!! \f$ x_i + \beta f_i - \sum_l \gamma_l (\Delta x_l + \beta \Delta f_l) \f$, with the differences ending at
+!! calls `cols` and \f$ \gamma \f$ from the normal equations of \f$ \min \| f_i - \sum_l \gamma_l \Delta f_l \| \f$
+SUBROUTINE anderson_ref(xs,fs,i,cols,ref)
+REAL(r8), INTENT(in) :: xs(:,:,:),fs(:,:,:)
+INTEGER(i4), INTENT(in) :: i,cols(2)
+REAL(r8), INTENT(out) :: ref(n,2)
+INTEGER(i4) :: k,l,m
+REAL(r8) :: a(2,2),r(2),gam(2),det,dfs(n,2,2),dxs(n,2,2)
+DO l=1,2
+  dfs(:,:,l)=fs(:,:,cols(l))-fs(:,:,cols(l)-1)
+  dxs(:,:,l)=xs(:,:,cols(l))-xs(:,:,cols(l)-1)
+END DO
+DO l=1,2
+  r(l)=SUM(dfs(:,:,l)*fs(:,:,i))
+  DO m=1,2
+    a(l,m)=SUM(dfs(:,:,l)*dfs(:,:,m))
+  END DO
+END DO
+det=a(1,1)*a(2,2)-a(1,2)*a(2,1)
+gam(1)=(a(2,2)*r(1)-a(1,2)*r(2))/det
+gam(2)=(a(1,1)*r(2)-a(2,1)*r(1))/det
+DO k=1,2
+  ref(:,k)=xs(:,k,i)+beta(k)*fs(:,k,i)
+  DO l=1,2
+    ref(:,k)=ref(:,k)-gam(l)*(dxs(:,k,l)+beta(k)*dfs(:,k,l))
+  END DO
+END DO
+END SUBROUTINE anderson_ref
+!> Largest difference between the stored Gram matrix and the inner products of the stored differences
+FUNCTION gram_err(aa) RESULT(err)
+TYPE(oft_anderson), INTENT(in) :: aa
+REAL(r8) :: err
+INTEGER(i4) :: i,j,k
+err=0.d0
+DO i=1,aa%nhist
+  DO j=1,aa%nhist
+    err=MAX(err,ABS(aa%gram(i,j)-SUM([(aa%df(i,k)%f%dot(aa%df(j,k)%f),k=1,2)])))
+  END DO
+END DO
+END FUNCTION gram_err
+!> With depth 0 consecutive updates are relaxed updates (no history is stored)
+SUBROUTINE test_depth0()
+INTEGER(i4) :: i,j,k
+REAL(r8) :: ref(n,2),err
+TYPE(oft_anderson) :: aa
+TYPE(oft_vector_ptr) :: x(2),g(2)
+DO k=1,2
+  CALL native_vector_create_local(x(k)%f,n)
+  CALL native_vector_create_local(g(k)%f,n)
+END DO
+CALL aa%setup(g,0,beta,1.d-10)
+CALL set_problem(.FALSE.)
+err=0.d0
+DO i=1,3
+  DO k=1,2
+    CALL setv(x(k)%f,COS(REAL(i*k,r8)*[(REAL(j,r8),j=1,n)]))
+    CALL setv(g(k)%f,d(:,k)*vals(x(k)%f)+b(:,k))
+    ref(:,k)=vals(x(k)%f)+beta(k)*(vals(g(k)%f)-vals(x(k)%f))
+  END DO
+  CALL aa%mix(x,g)
+  DO k=1,2
+    err=MAX(err,MAXVAL(ABS(vals(g(k)%f)-ref(:,k))))
+  END DO
+END DO
+CALL check((err<1.d-14).AND.(aa%nhist==0),'Relaxed updates with depth 0')
+CALL aa%delete
+DO k=1,2
+  CALL native_vector_destroy_local(x(k)%f)
+  CALL native_vector_destroy_local(g(k)%f)
+END DO
+END SUBROUTINE test_depth0
 END PROGRAM test_anderson

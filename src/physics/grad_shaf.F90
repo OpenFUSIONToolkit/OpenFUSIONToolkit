@@ -34,7 +34,7 @@ USE oft_solver_utils, ONLY: create_diag_pre, create_cg_solver
 USE oft_native_solvers, ONLY: oft_native_cg_eigsolver
 USE oft_lu, ONLY: oft_lusolver, lapack_matinv
 USE oft_anderson_mod, ONLY: oft_anderson
-USE oft_native_la, ONLY: native_vector_create_local
+USE oft_native_la, ONLY: native_vector_create_local, native_vector_destroy_local
 !
 USE fem_base, ONLY: oft_ml_fem_type, oft_afem_type
 USE fem_utils, ONLY: bfem_interp, bfem_map_flag
@@ -3171,8 +3171,13 @@ IF(oft_env%pm)CALL oft_decrease_indent
 IF(aa_on)THEN
   IF(oft_env%pm.AND.(aa%nfallback>0))WRITE(*,'(2A,I0,A)')oft_indent, &
     'Anderson acceleration: relaxed update used ',aa%nfallback,' time(s) (failed or non-finite extrapolation)'
-  CALL aa%delete
+  CALL aa%delete ! Before the F' scale vectors, whose seams its vectors share
   DO ia=2,aa_nvec
+    IF(ia==aa_iscale)THEN
+      CALL native_vector_destroy_local(aa_x(ia)%f)
+      CALL native_vector_destroy_local(aa_g(ia)%f)
+      CYCLE
+    END IF
     CALL aa_x(ia)%f%delete
     CALL aa_g(ia)%f%delete
     DEALLOCATE(aa_x(ia)%f,aa_g(ia)%f)
