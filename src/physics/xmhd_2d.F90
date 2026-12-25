@@ -360,7 +360,7 @@ DO i=1,self%nsteps
   IF(ABS(1.d0-self%jac_dt/pre_jac_dt)>0.1d0)npre=0
   IF((.NOT.self%mfnk).OR.MOD(npre,self%pre_freq)==0)THEN
     CALL update_jacobian(u)
-    CALL solver%pre%update(.TRUE.)
+    CALL solver%pre%update(.FALSE.) ! Sparsity pattern is fixed, symbolic steps are only done once
     pre_jac_dt=self%jac_dt
   END IF
   !
@@ -561,7 +561,7 @@ DO i=1,self%nsteps
     IF(i==2)THEN
       self%jac_dt=self%dt*2.d0/3.d0
       CALL build_jacobian(self,self%u0)
-      CALL solver%pre%update(.TRUE.)
+      CALL solver%pre%update(.FALSE.) ! Sparsity pattern is fixed, symbolic steps are only done once
     END IF
     CALL un2%add(-1.d0,4.d0,un1)
     CALL un2%scale(1.d0/3.d0)
