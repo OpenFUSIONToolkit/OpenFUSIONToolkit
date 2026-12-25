@@ -1847,14 +1847,14 @@ SELECT CASE(TRIM(self%type))
   CASE DEFAULT
     CALL oft_abort("Unknown sub solver.","create_lu_pc",__FILE__)
 END SELECT
-!---Matrices distributed over several processes are only supported by some packages
+!---Distributed matrices are only supported by some packages (also used for periodic grids on one process)
 IF(dist.AND.(TRIM(self%type)=='lu').AND.(TRIM(package)/='mumps').AND.(TRIM(package)/='superd'))THEN
   IF(TRIM(package)=='none')THEN
-    CALL oft_abort("LU of a distributed matrix requires PETSc built with MUMPS or SuperLU-DIST; "// &
+    CALL oft_abort("LU of a distributed (or periodic) matrix requires PETSc built with MUMPS or SuperLU-DIST; "// &
       "use Block Jacobi or Additive Schwarz instead","create_lu_pc",__FILE__)
   ELSE
-    CALL oft_abort('LU package "'//TRIM(package)//'" does not support distributed matrices; use '// &
-      '"mumps" or "superd", or Block Jacobi or Additive Schwarz',"create_lu_pc",__FILE__)
+    CALL oft_abort('LU package "'//TRIM(package)//'" does not support distributed matrices (including '// &
+      'periodic grids on one process); use "mumps" or "superd", or Block Jacobi or Additive Schwarz',"create_lu_pc",__FILE__)
   END IF
 END IF
 !---Set package, if available in PETSc
