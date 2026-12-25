@@ -164,6 +164,61 @@ def test_accessors_return_copies():
         assert not same, name
 
 
+def run_psi_bounds_case(mp_q):
+    mygs = setup_case()
+    eq = mygs.copy_eq()
+    no_lcfs = [-1.E99,1.E99]
+    start = mygs.psi_bounds
+    def write_to(name):
+        getattr(eq,name)[:] = no_lcfs
+    def trace_flag():
+        return eq.trace_open_surf(pt=EVAL_PTS[0],direction='forward',maxsteps=200)[2]
+    # Writing to a returned array would only change the copy
+    results = {'write_errors': {name: get_error(lambda name=name: write_to(name))
+                                for name in ('psi_bounds','o_point','lim_point')}}
+    results['shape_errors'] = [get_error(lambda value=value: setattr(eq,'psi_bounds',value))
+                               for value in (1.0,[1.0],[1.0,2.0,3.0])]
+    results['unchanged'] = np.array_equal(eq.psi_bounds,start)
+    results['flag_lcfs'] = trace_flag()
+    # Setting the property changes the bounds used by Fortran, but not those of other equilibria
+    eq.psi_bounds = no_lcfs
+    results['set'] = np.array_equal(eq.psi_bounds,no_lcfs)
+    results['flag_no_lcfs'] = trace_flag()
+    results['others_unchanged'] = np.array_equal(mygs.psi_bounds,start)
+    # The same for the active equilibrium, where the next solve updates the bounds
+    mygs.psi_bounds = no_lcfs
+    results['set_active'] = np.array_equal(mygs.psi_bounds,no_lcfs)
+    mygs.solve()
+    results['updated'] = [mygs.psi_bounds, start]
+    # Equilibria raise the usual error for attributes that never existed
+    results['missing'] = get_error(lambda: eq.not_an_attribute)
+    mygs.reset()
+    results['reset'] = [get_error(lambda: setattr(obj,'psi_bounds',no_lcfs)) for obj in (eq,mygs)]
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_psi_bounds_setter():
+    '''Flux bounds can be changed by setting `psi_bounds` (eg. to remove the LCFS for field line tracing), while
+    writing to a returned array raises an error instead of being ignored'''
+    results = mp_run(run_psi_bounds_case,(),timeout=120)
+    assert results is not None, "FAILED: process died!"
+    for name, error in results['write_errors'].items():
+        assert error is not None, name
+        assert error[0] == 'ValueError' and 'read-only' in error[1], (name, error)
+    for error in results['shape_errors']:
+        assert error is not None
+        assert error[0] == 'ValueError' and 'must have two values' in error[1], error
+    for name in ('unchanged','set','others_unchanged','set_active'):
+        assert results[name], name
+    assert results['flag_lcfs'] == -6 # Starting point is inside the LCFS
+    assert results['flag_no_lcfs'] >= 0
+    assert results['updated'][0] == pytest.approx(results['updated'][1],rel=1.E-3)
+    assert results['missing'][0] == 'AttributeError'
+    assert [error[0] for error in results['reset']] == ['RuntimeError','ValueError']
+
+
 def run_coil_dist_case(mp_q):
     mygs = setup_case()
     name = 'PF1'

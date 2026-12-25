@@ -25,6 +25,20 @@ from ..fe import Lagrange_2D_field_interpolator
 _BOOT_PROF_NAMES = ('psi_n', 'jdotB_bs_raw', 'jphi_bs_raw', 'jphi_pd_raw', 'jphi_total', 'jphi_bs',
                     'jphi_pd', 'jphi_ind', 'jphi_saw', 'jphi_fixed')
 
+def _read_only_copy(array):
+    '''! Copy an array and mark the copy as read-only
+
+    Used for values that follow the Fortran solution, so that writing to a returned array raises an exception
+    instead of only changing the copy
+
+    @param array Array to copy
+    @result Read-only copy of `array`
+    '''
+    array = array.copy()
+    array.flags.writeable = False
+    return array
+
+
 def create_prof_file(self, filename, profile_dict, name):
     '''! Create profile input file to be read by load_profiles()
 
@@ -792,24 +806,33 @@ class TokaMaker():
 
     @property
     def o_point(self):
-        r'''! Location of O-point (magnetic axis) [2]'''
+        r'''! Location of O-point (magnetic axis) [2] (read-only copy)'''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.o_point
 
     @property
     def lim_point(self):
-        r'''! Limiting point (limter or active X-point) [2]'''
+        r'''! Limiting point (limter or active X-point) [2] (read-only copy)'''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.lim_point
 
     @property
     def psi_bounds(self):
-        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2]'''
+        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2] (read-only copy)
+
+        Assign two values to the property to change the bounds, see
+        @ref TokaMaker.TokaMaker_equilibrium.psi_bounds "psi_bounds"'''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.psi_bounds
+
+    @psi_bounds.setter
+    def psi_bounds(self,value):
+        if self._tMaker_equil is None:
+            raise ValueError("Equilibrium object is `None`")
+        self._tMaker_equil.psi_bounds = value
 
     def coil_dict2vec(self,coil_dict=None,keep_virtual=False,default_value=0.0):
         '''! Create coil vector from dictionary of values
@@ -3216,18 +3239,28 @@ class TokaMaker_equilibrium():
 
     @property
     def o_point(self):
-        r'''! Location of O-point (magnetic axis) [2]'''
-        return self._o_point.copy()
+        r'''! Location of O-point (magnetic axis) [2] (read-only copy)'''
+        return _read_only_copy(self._o_point)
 
     @property
     def lim_point(self):
-        r'''! Limiting point (limter or active X-point) [2]'''
-        return self._lim_point.copy()
+        r'''! Limiting point (limter or active X-point) [2] (read-only copy)'''
+        return _read_only_copy(self._lim_point)
 
     @property
     def psi_bounds(self):
-        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2]'''
-        return self._psi_bounds.copy()
+        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2] (read-only copy)
+
+        Assign two values to the property to change the bounds until the next solve (eg. `[-1.E99,1.E99]` to remove
+        the LCFS, so that field lines can be traced from any point with @ref trace_open_surf)'''
+        return _read_only_copy(self._psi_bounds)
+
+    @psi_bounds.setter
+    def psi_bounds(self,value):
+        value = numpy.asarray(value, dtype=numpy.float64)
+        if value.shape != (2,):
+            raise ValueError('"psi_bounds" must have two values, but has shape {0}'.format(value.shape))
+        self._psi_bounds[:] = value
 
     @property
     def Vacuum(self):
