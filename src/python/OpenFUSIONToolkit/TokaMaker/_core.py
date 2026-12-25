@@ -14,6 +14,7 @@ import collections
 import ctypes
 import numbers
 import sys
+import weakref
 from warnings import warn
 import numpy
 from ._interface import *
@@ -24,6 +25,20 @@ from ..fe import Lagrange_2D_field_interpolator
 ## Bootstrap current profiles of get_boot_profs, in the Fortran `boot_prof_names` order
 _BOOT_PROF_NAMES = ('psi_n', 'jdotB_bs_raw', 'jphi_bs_raw', 'jphi_pd_raw', 'jphi_total', 'jphi_bs',
                     'jphi_pd', 'jphi_ind', 'jphi_saw', 'jphi_fixed')
+
+def _read_only_copy(array):
+    '''! Copy an array and mark the copy as read-only
+
+    Used for values that follow the Fortran solution, so that writing to a returned array raises an exception
+    instead of only changing the copy
+
+    @param array Array to copy
+    @result Read-only copy of `array`
+    '''
+    array = array.copy()
+    array.flags.writeable = False
+    return array
+
 
 def create_prof_file(self, filename, profile_dict, name):
     '''! Create profile input file to be read by load_profiles()
@@ -338,6 +353,8 @@ class TokaMaker():
         self._fe_ptr = c_void_p()
         ## Internal Grad-Shafranov object (@ref psi_grad_shaf.gs_equil "gs_equil")
         self._tMaker_equil = None
+        ## All existing equilibrium objects for this model, including copies (weak references, see `reset()`)
+        self._equilibria = weakref.WeakSet()
         ## Internal mesh object
         self._mesh_ptr = c_void_p()
         ## General settings object
@@ -382,23 +399,34 @@ class TokaMaker():
         self.lim_contour = None
         ## Limiting contours (if multiple)
         self.lim_contours = None
-        ## Coil self-inductance matrix [ncoils]
+        ## Coil mutual inductance matrix [ncoils,ncoils]
         self.Lcoils = None
+        ## View of the Fortran array that `Lcoils` is copied from
+        self._Lcoils_ref = None
 
     def __del__(self):
         '''! Free Fortran-side objects by calling `reset()` before object is deleted or GC'd'''
         self.reset()
 
     def reset(self):
-        '''! Reset G-S object to enable loading a new mesh and coil configuration'''
+        '''! Reset G-S object to enable loading a new mesh and coil configuration
+
+        @note Equilibrium objects from this model (eg. from `solve()` or `copy_eq()`) and field interpolators use
+        its mesh, so they cannot be used after this call and raise an exception instead
+        '''
         if not self._tMaker_ptr:
             return # Nothing to do
+        for equil in list(self._equilibria):
+            equil._invalidate()
+        if self._tMaker_equil is not None:
+            # Weak references may already be cleared when this object is GC'd
+            self._tMaker_equil._invalidate()
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_destroy(self._tMaker_ptr,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        if self._tMaker_equil is not None:
-            del self._tMaker_equil
+        # Existing interpolators share this pointer object, so they can detect that the FE representation is gone
+        self._fe_ptr.value = None
         self.nregs = -1
         self.np = -1
         # Reset defaults
@@ -425,6 +453,8 @@ class TokaMaker():
         self.lim_contour = None
         self.lim_contours = None
         self.Lcoils = None
+        self._Lcoils_ref = None
+        self.dist_coils = {}
 
     def print_ascii_logo(self, italic=True):
         '''! Print TokaMaker ASCII logo
@@ -688,9 +718,10 @@ class TokaMaker():
             raise Exception(error_string.value)
         # Update vacuum flux
         self._F0 = F0
-        # Get coil count and reference to coil self-inductance matrix
+        # Get coil count and coil mutual inductance matrix
         self.ncoils = ncoils.value
-        self.Lcoils = numpy.ctypeslib.as_array(Lmat_loc,shape=(self.ncoils,self.ncoils))
+        self._Lcoils_ref = numpy.ctypeslib.as_array(Lmat_loc,shape=(self.ncoils,self.ncoils))
+        self.Lcoils = self._Lcoils_ref.copy()
         # Create equilibirum object
         self._tMaker_equil = TokaMaker_equilibrium(self)
         error_string = self._oft_env.get_c_errorbuff()
@@ -730,16 +761,17 @@ class TokaMaker():
         tokamaker_get_mesh(self._tMaker_ptr,ctypes.byref(np_loc),ctypes.byref(r_loc),ctypes.byref(nc_loc),ctypes.byref(lc_loc),ctypes.byref(reg_loc),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+        # Copy mesh arrays, as `reset()` frees the Fortran arrays
         ## Number of points in mesh
         self.np = np_loc.value
         ## Number of cells in mesh
         self.nc = nc_loc.value
         ## Mesh vertices [np,3] (last column should be all zeros)
-        self.r = numpy.ctypeslib.as_array(r_loc,shape=(self.np, 3))
+        self.r = numpy.ctypeslib.as_array(r_loc,shape=(self.np, 3)).copy()
         ## Mesh triangles [nc,3]
-        self.lc = numpy.ctypeslib.as_array(lc_loc,shape=(self.nc, 3))
+        self.lc = numpy.ctypeslib.as_array(lc_loc,shape=(self.nc, 3)).copy()
         ## Mesh regions [nc]
-        self.reg = numpy.ctypeslib.as_array(reg_loc,shape=(self.nc,))
+        self.reg = numpy.ctypeslib.as_array(reg_loc,shape=(self.nc,)).copy()
 
     @property
     def c_ptr(self):
@@ -803,24 +835,33 @@ class TokaMaker():
 
     @property
     def o_point(self):
-        r'''! Location of O-point (magnetic axis) [2]'''
+        r'''! Location of O-point (magnetic axis) [2] (read-only copy)'''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.o_point
 
     @property
     def lim_point(self):
-        r'''! Limiting point (limter or active X-point) [2]'''
+        r'''! Limiting point (limter or active X-point) [2] (read-only copy)'''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.lim_point
 
     @property
     def psi_bounds(self):
-        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2]'''
+        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2] (read-only copy)
+
+        Assign two values to the property to change the bounds, see
+        @ref TokaMaker.TokaMaker_equilibrium.psi_bounds "psi_bounds"'''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.psi_bounds
+
+    @psi_bounds.setter
+    def psi_bounds(self,value):
+        if self._tMaker_equil is None:
+            raise ValueError("Equilibrium object is `None`")
+        self._tMaker_equil.psi_bounds = value
 
     def coil_dict2vec(self,coil_dict=None,keep_virtual=False,default_value=0.0):
         '''! Create coil vector from dictionary of values
@@ -1663,6 +1704,10 @@ class TokaMaker():
 
     def replace_eq(self,source_eq=None,source_file=None,skip_targets=False,skip_constraints=False):
         '''! Replace the current equilibrium object with a copy of another equilibrium object or one loaded from file
+
+        @note The time-dependent solver is removed, as it was set up from the previous equilibrium. @ref setup_td must
+        be called again before using @ref step_td. Existing @ref OpenFUSIONToolkit.TokaMaker.mug_tok.MUGToksim "MUGToksim"
+        objects cannot be used after this call.
 
         @param source_eq `TokaMaker_equilibrium` object to copy from
         @param source_file Path to a file containing a TokaMaker equilibrium
@@ -2606,7 +2651,8 @@ class TokaMaker():
 
         @param coil_name Name of coil to modify
         @param curr_dist Relative current density [self.np] (None to disable non-uniform distribution and return to uniform current)
-        @param normalize Normalize distribution to have unit current?
+        @param normalize Normalize distribution to have unit current? (if this is not possible an exception is raised
+        and the existing distribution is kept)
         '''
         if coil_name not in self.coil_sets:
             raise KeyError('Unknown coil "{0}"'.format(coil_name))
@@ -2624,11 +2670,12 @@ class TokaMaker():
         tokamaker_set_coil_current_dist(self._tMaker_ptr,iCoil_c,curr_dist,ctypes.byref(dist_coil_ptr),c_bool(normalize),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        # Update python side coil distribution if successful
+        # Update python side coil distribution and inductances if successful
         if iCoil_c.value > 0:
-            self.dist_coils[iCoil] = numpy.ctypeslib.as_array(dist_coil_ptr,shape=(self.np,))
+            self.dist_coils[iCoil] = numpy.ctypeslib.as_array(dist_coil_ptr,shape=(self.np,)).copy()
         else:
             self.dist_coils.pop(iCoil,None)
+        self.Lcoils = self._Lcoils_ref.copy()
 
     def eig_wall(self,neigs=4,pm=False):
         r'''! Compute eigenvalues (\f$ 1 / \tau_{L/R} \f$) for conducting structures
@@ -2743,6 +2790,9 @@ class TokaMaker():
         @note Requires a free-boundary model (`settings.free_boundary=True`) with at least one conducting region
         (finite `eta`) or Vcoil (see @ref set_vcoils), otherwise an exception is raised
 
+        @note The solver starts from, and then updates, the current equilibrium. Call this method again if that
+        equilibrium is replaced (see @ref replace_eq)
+
         @param dt Starting time step
         @param lin_tol Tolerance for linear solver
         @param nl_tol Tolerance for non-linear solver
@@ -2761,6 +2811,8 @@ class TokaMaker():
         @param coil_currents Coil currents at the end of the timestep (if `None`, current coil currents are used)
         @param coil_voltages Coil voltages to apply over the timestep (if `None`, zero voltages are assumed)
         @result new time, new dt, # of NL iterations, # of linear iterations, # of retries
+
+        @note An exception is raised if @ref setup_td was not called for the current equilibrium
 
         @note If every attempt fails, # of retries is negative (-4), but the returned time is still advanced (by the
         last reduced timestep, `dt/16`) even though the solution is not advanced. Check that # of retries is
@@ -3093,8 +3145,10 @@ class TokaMaker_equilibrium():
         tokamaker_equil_copy(self._tMaker.c_ptr,source_ptr,ctypes.byref(self._equil_ptr),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+        self._tMaker._equilibria.add(self)
 
-        # Get references to internal variables
+        # Get references to internal variables (views of Fortran memory that change with each solve, so public
+        # properties and methods must return values or copies)
         o_loc = c_double_ptr()
         lim_loc = c_double_ptr()
         x_loc = c_double_ptr()
@@ -3145,17 +3199,35 @@ class TokaMaker_equilibrium():
                 }
                 self.set_profiles(ffp_prof=default_prof, pp_prof=default_prof)
 
+    ## Attributes that refer to the TokaMaker model or to Fortran memory, removed by `_invalidate()`
+    _model_attrs = ('_tMaker', '_equil_ptr', '_ffp_scale', '_p_scale', '_o_point', '_lim_point', '_x_points',
+                    '_diverted', '_psi_bounds', '_has_plasma')
+
     def __del__(self):
-        '''! Free Fortran-side objects by calling `reset()` before object is deleted or GC'd'''
-        if not self._equil_ptr:
+        '''! Free Fortran-side objects before object is deleted or GC'd'''
+        self._invalidate()
+
+    def _invalidate(self):
+        '''! Free Fortran-side objects and remove all references to them
+
+        Called when this object is deleted or its TokaMaker object is reset. Using the equilibrium afterward raises
+        an exception (see `__getattr__()`).
+        '''
+        equil_ptr = self.__dict__.get('_equil_ptr')
+        for name in self._model_attrs:
+            self.__dict__.pop(name,None)
+        if not equil_ptr:
             return # Nothing to do
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_equil_destroy(self._equil_ptr,error_string)
+        tokamaker_equil_destroy(equil_ptr,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        self._tMaker = None
-        self._oft_env = None
-        self._equil_ptr = c_void_p()
+
+    def __getattr__(self,name):
+        '''! Raise a clear error if a removed attribute is used (only called for attributes that do not exist)'''
+        if name in self._model_attrs:
+            raise RuntimeError('Equilibrium can no longer be used, as its TokaMaker object was reset or deleted')
+        raise AttributeError("'{0}' object has no attribute '{1}'".format(type(self).__name__,name))
 
     def copy(self):
         r'''! Create a copy of the equilibrium object'''
@@ -3213,18 +3285,28 @@ class TokaMaker_equilibrium():
 
     @property
     def o_point(self):
-        r'''! Location of O-point (magnetic axis) [2]'''
-        return self._o_point
+        r'''! Location of O-point (magnetic axis) [2] (read-only copy)'''
+        return _read_only_copy(self._o_point)
 
     @property
     def lim_point(self):
-        r'''! Limiting point (limter or active X-point) [2]'''
-        return self._lim_point
+        r'''! Limiting point (limter or active X-point) [2] (read-only copy)'''
+        return _read_only_copy(self._lim_point)
 
     @property
     def psi_bounds(self):
-        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2]'''
-        return self._psi_bounds
+        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2] (read-only copy)
+
+        Assign two values to the property to change the bounds until the next solve (eg. `[-1.E99,1.E99]` to remove
+        the LCFS, so that field lines can be traced from any point with @ref trace_open_surf)'''
+        return _read_only_copy(self._psi_bounds)
+
+    @psi_bounds.setter
+    def psi_bounds(self,value):
+        value = numpy.asarray(value, dtype=numpy.float64)
+        if value.shape != (2,):
+            raise ValueError('"psi_bounds" must have two values, but has shape {0}'.format(value.shape))
+        self._psi_bounds[:] = value
 
     @property
     def Vacuum(self):
@@ -3986,7 +4068,7 @@ class TokaMaker_equilibrium():
             for i in range(self._x_points.shape[0]):
                 if self._x_points[i,0] < 0.0:
                     break
-            return self._x_points[:i,:], self.diverted
+            return self._x_points[:i,:].copy(), self.diverted
 
     def get_field_eval(self,field_type):
         r'''! Create field interpolator for vector potential
@@ -4010,7 +4092,7 @@ class TokaMaker_equilibrium():
             field_dim = 3
         elif imode >= 5:
             field_dim = 2
-        return TokaMaker_field_interpolator(self._equil_ptr,int_obj,imode,field_dim)
+        return TokaMaker_field_interpolator(self,int_obj,imode,field_dim)
 
     def get_stats(self,lcfs_pad=None,axis_pad=0.02,li_normalization='std',geom_type='max',beta_Ip=None):
         r'''! Get information (Ip, q, kappa, etc.) about current G-S equilbirium

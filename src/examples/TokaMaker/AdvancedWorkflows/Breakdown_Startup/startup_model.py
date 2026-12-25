@@ -343,7 +343,7 @@ class FieldTracer:
         self.eq.ffp_scale = 0.0                          # B_phi = |F0|/R everywhere
         self.eq.p_scale = 0.0
         self.eq.set_psi(np.ascontiguousarray(psi_nodal))
-        self.eq.psi_bounds[:] = [-1.e99, 1.e99]          # no LCFS: any start point in region 1 is traced
+        self.eq.psi_bounds = [-1.e99, 1.e99]             # no LCFS: any start point in region 1 is traced
         self.maxsteps = maxsteps
 
     def trace(self, x0, sgn, L_max=1e5):
@@ -354,6 +354,8 @@ class FieldTracer:
                                                 maxsteps=self.maxsteps)
         if err == -5:
             raise ValueError(f'start point ({x0[0]:.3f}, {x0[1]:.3f}) is not in the plasma region')
+        if err == -6:                                    # not a long field line: the LCFS was not removed
+            raise ValueError(f'start point ({x0[0]:.3f}, {x0[1]:.3f}) is inside the LCFS')
         if err == -2:
             return None
         if err != 0:

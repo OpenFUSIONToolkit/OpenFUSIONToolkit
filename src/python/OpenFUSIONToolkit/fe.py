@@ -51,6 +51,11 @@ class Lagrange_surface_field_interpolator():
         vals_out = numpy.zeros((1,self._dim_eval), dtype=numpy.float64)
         oft_apply_field_eval(self._fe_obj,self._int_obj,-self._int_type,pts_eval,1,self.fbary_tol,self._dim_eval,vals_out)
 
+    def _check_fe(self):
+        '''! Raise an exception if the FE object was destroyed (its owner then clears the shared pointer object)'''
+        if not self._fe_obj:
+            raise RuntimeError('Interpolator can no longer be used, as its finite element representation was destroyed')
+
     def eval(self,pts):
         '''! Evaluate field at a given location
 
@@ -68,6 +73,7 @@ class Lagrange_surface_field_interpolator():
             raise ValueError('Input points must be 3D coordinates')
         pts = numpy.ascontiguousarray(pts, dtype=numpy.float64)
         vals_out = numpy.zeros((npts,self._dim_eval), dtype=numpy.float64)
+        self._check_fe()
         oft_apply_field_eval(self._fe_obj,self._int_obj,self._int_type,pts,npts,self.fbary_tol,self._dim_eval,vals_out)
         if in_1d:
             return vals_out[0,:self.dim].copy()
@@ -109,6 +115,7 @@ class Lagrange_2D_field_interpolator(Lagrange_surface_field_interpolator):
         pts_eval = numpy.zeros((npts,3), dtype=numpy.float64)
         pts_eval[:,:2] = pts
         vals_out = numpy.zeros((npts,self._dim_eval), dtype=numpy.float64)
+        self._check_fe()
         oft_apply_field_eval(self._fe_obj,self._int_obj,self._int_type,pts_eval,npts,self.fbary_tol,self._dim_eval,vals_out)
         if in_1d:
             return vals_out[0,:self.dim].copy()
