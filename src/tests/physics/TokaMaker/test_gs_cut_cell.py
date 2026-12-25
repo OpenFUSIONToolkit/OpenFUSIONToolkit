@@ -88,7 +88,8 @@ def test_cut_cell_rule():
     polynomial must match an independent clipping with a collapsed Gauss rule; and the integral of a smooth
     function must change continuously as the clipping function and half-planes sweep through every transition
     (a tenfold finer sweep shrinks the largest step change about tenfold, while a jump would not shrink; and at
-    each transition the rule just before and just after it gives the same integrals).
+    each transition the rule just before and just after it gives the same integrals). With `nonneg` the weights must
+    not be negative and the rule must be as exact.
     '''
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
@@ -126,3 +127,14 @@ def test_cut_cell_rule():
             sel = jumps[(jumps[:, 0] == order) & (jumps[:, 1] == sweep)]
             assert len(sel) > 0
             assert np.max(np.abs(sel[:, 4:7] - sel[:, 8:11])) < 1.0E-10
+    # Rule with non-negative weights: exact over the clipped region, without negative weights
+    nonneg = np.loadtxt('gs_cut_cell_nonneg.results')
+    assert np.count_nonzero(nonneg[:, 1] == -1) == 3
+    assert np.all(nonneg[:, 3] >= 0.0)
+    for order in (5, 9):
+        rows = nonneg[(nonneg[:, 0] == order) & (nonneg[:, 1] > 0)]
+        assert set(rows[:, 1]) == {4, 5, 6}
+        for row in rows:
+            area, integral = reference(row[6:9], [row[9:12], row[12:15]][:int(row[2])])
+            assert row[4] == pytest.approx(area, abs=1.0E-13)
+            assert row[5] == pytest.approx(integral, abs=1.0E-12)
