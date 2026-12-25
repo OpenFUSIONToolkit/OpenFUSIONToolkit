@@ -30,7 +30,7 @@ USE oft_arpack, ONLY: oft_irlm_eigsolver
 #endif
 USE mhd_utils, ONLY: mu0
 USE thin_wall
-USE thin_wall_hodlr, ONLY: oft_tw_hodlr_op, oft_tw_hodlr_bjpre, oft_tw_hodlr_rbjpre
+USE thin_wall_hodlr, ONLY: oft_tw_hodlr_op, oft_tw_hodlr_bjpre, oft_tw_hodlr_rbjpre, tw_hodlr_Lapply_multi
 IMPLICIT NONE
 #include "local.h"
 CONTAINS
@@ -1150,14 +1150,7 @@ description=["Basis set used for model reduction"]
 CALL hdf5_add_string_attribute(TRIM(filename),'Basis','description',description,handle=fh)
 !---Reduce L matrix
 IF(PRESENT(hodlr_op))THEN
-  DO i=1,neigs
-    vals=eig_vec(:,i)
-    CALL atmp%restore_local(vals)
-    CALL btmp%set(0.d0)
-    CALL hodlr_op%apply(atmp,btmp)
-    CALL btmp%get_local(vals)
-    Mattmp(:,i) = vals
-  END DO
+  CALL tw_hodlr_Lapply_multi(hodlr_op,neigs,eig_vec,Mattmp)
 ELSE
   CALL dgemm('N','N',self%nelems,neigs,self%nelems,1.d0, &
     self%Lmat,self%nelems,eig_vec,self%nelems,0.d0,Mattmp,self%nelems)
