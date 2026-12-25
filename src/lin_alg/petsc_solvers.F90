@@ -1644,8 +1644,8 @@ IF((self%full_node>=1).AND.(oft_env%ppn>=1))THEN
 ELSE
   CALL PCASMGetSubKSP(pc,n_local,PETSC_NULL_INTEGER,ksp,ierr)
 END IF
-sub_dist=dist.AND.(self%full_node>=1).AND.(self%full_node*oft_env%ppn>1) ! Node blocks span `full_node*ppn` processes
 DO i=1,n_local
+  sub_dist=ksp_is_dist(ksp(i)) ! Subdomains may span several processes with PCGASM
   IF(ASSOCIATED(pre))THEN
     pre%dist=sub_dist
     CALL pre%setup_ksp(ksp(i))
@@ -1737,6 +1737,23 @@ END DO
 DEALLOCATE(is_outer)
 DEBUG_STACK_POP
 END SUBROUTINE gasm_set_subdomains
+!------------------------------------------------------------------------------
+!> Is the operator of a PETSc solver stored as a distributed (parallel) matrix?
+!!
+!! @note The operator must already be set, eg. by `PCSetUp` for solvers on subdomains
+!------------------------------------------------------------------------------
+FUNCTION ksp_is_dist(ksp) RESULT(dist)
+TYPE(tksp), INTENT(in) :: ksp !< PETSc KSP object
+LOGICAL :: dist
+TYPE(tmat) :: amat,pmat
+CHARACTER(LEN=80) :: mat_type
+INTEGER(i4) :: ierr
+DEBUG_STACK_PUSH
+CALL KSPGetOperators(ksp,amat,pmat,ierr)
+CALL MatGetType(pmat,mat_type,ierr)
+dist=(INDEX(mat_type,'seq')/=1) ! Local matrix types are all named "seq..."
+DEBUG_STACK_POP
+END FUNCTION ksp_is_dist
 !------------------------------------------------------------------------------
 !> Setup additive Schwarz preconditioner from XML definition
 !------------------------------------------------------------------------------
