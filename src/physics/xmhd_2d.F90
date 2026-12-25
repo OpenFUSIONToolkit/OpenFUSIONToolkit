@@ -310,7 +310,8 @@ nksolver%its=30
 nksolver%atol=self%nl_tol
 nksolver%rtol=1.d-20 ! Disable relative tolerance
 IF(self%mfnk)THEN
-  nksolver%J_update=>mfnk_update
+  !---The matrix-free operator differences `nksolver%A` itself, so the value from the Newton solver is reused
+  nksolver%J_update_fval=>mfnk_update
   nksolver%up_freq=1
 ELSE
   nksolver%J_update=>update_jacobian
@@ -1774,10 +1775,11 @@ END SUBROUTINE jac_finalize
 !---------------------------------------------------------------------------
 !> Update matrix-free Jacobian on all levels with new solution
 !---------------------------------------------------------------------------
-subroutine mfnk_update(uin)
+subroutine mfnk_update(uin,fin)
 class(oft_vector), target, intent(inout) :: uin !< Current field
+class(oft_vector), target, intent(inout) :: fin !< Non-linear function evaluated at `uin`
 IF(oft_debug_print(1))write(*,*)'Updating 2D MUG MF-Jacobian'
-CALL current_sim%mf_mat%update(uin)
+CALL current_sim%mf_mat%update(uin,fin)
 END SUBROUTINE mfnk_update
 !---------------------------------------------------------------------------
 !> Update Jacobian matrices on all levels with new solution
