@@ -2224,6 +2224,7 @@ IF(.NOT.self%initialized)THEN
         ELSE
           !---Partition local matrix
           graph%nr=A_native%nr
+          graph%nc=A_native%nc
           graph%nnz=A_native%nnz
           graph%kr=>A_native%kr
           graph%lc=>A_native%lc
@@ -2266,6 +2267,7 @@ IF(.NOT.self%initialized)THEN
           !---Partition local matrix
           CALL self%alocals(0)%setup(self%A,u)
           graph%nr=self%alocals(0)%nr
+          graph%nc=self%alocals(0)%nc
           graph%nnz=self%alocals(0)%nnz
           graph%kr=>self%alocals(0)%kr
           graph%lc=>self%alocals(0)%lc

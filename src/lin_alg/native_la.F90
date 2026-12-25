@@ -3726,6 +3726,7 @@ DO r=1,nr
 END DO
 DEALLOCATE(cmap)
 CALL native_pattern_create(ext%pattern,nr,nc,kr,lc)
+ext%pattern%collapsed=pattern%collapsed ! Submatrix is also structurally non-symmetric
 CALL native_pattern_retain(ext%pattern)
 CALL scatter_plan_setup_local(ext%vplan,nnz,ext%lcmap)
 END SUBROUTINE native_extraction_build
@@ -3751,6 +3752,9 @@ TYPE(oft_graph), INTENT(inout) :: graph_out !< Symmetric graph (`kr` and `lc` ar
 INTEGER(i4) :: i,j,k,n
 INTEGER(i4), ALLOCATABLE :: kr(:),lc(:),row(:)
 DEBUG_STACK_PUSH
+IF(graph_in%nr/=graph_in%nc)CALL oft_abort('Graph must be square','graph_symmetrize',__FILE__)
+IF(graph_in%nnz>(HUGE(graph_in%nnz)-1)/2)CALL oft_abort('Graph is too large for 32-bit indexing', &
+  'graph_symmetrize',__FILE__)
 n=graph_in%nr
 !---Collect both directions of each entry (with duplicates)
 ALLOCATE(kr(n+1),lc(2*graph_in%nnz))

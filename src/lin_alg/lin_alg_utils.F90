@@ -957,6 +957,9 @@ DEBUG_STACK_POP
 END SUBROUTINE graph_collapse
 !---------------------------------------------------------------------------------
 !> Modify a CSR graph by adding dense blocks
+!!
+!! @note `kr` and `lc` of `graph_out` are allocated here, but `row_flag` is a reference to
+!! `graph_in%row_flag` (if set) and must not be deallocated through `graph_out`
 !---------------------------------------------------------------------------------
 subroutine graph_add_dense_blocks(graph_in,graph_out,dense_flag,dense_nodes)
 TYPE(oft_graph), INTENT(inout) :: graph_in !< Input graph to augment

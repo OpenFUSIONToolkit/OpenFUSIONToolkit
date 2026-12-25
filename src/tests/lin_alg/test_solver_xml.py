@@ -220,6 +220,37 @@ def test_gmres_petsc_gasm_node_mpi(nlocal, overlap, iteration_count):
     assert validate_result(iteration_count,converged_error)
 
 #============================================================================
+# PETSc GASM with LU sub-solvers (ppn=2). Without `nlocal` PETSc uses one subdomain per process, so any LU
+# package can be used; with nlocal=1 the subdomain spans both processes.
+GASM_LU_XML = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="add_schwarz">
+            {0}
+            <full_node>1</full_node>
+            <overlap>0</overlap>
+            {1}
+        </pre>
+    </solver>
+    """
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("sub_solver", ('<solver type="lu"><package>petsc</package></solver>', ''),
+                         ids=("petsc", "implicit"))
+def test_gmres_petsc_gasm_local_lu_mpi(sub_solver):
+    '''LU packages for local matrices are accepted for the default GASM subdomains (one per process).'''
+    assert xml_setup(GASM_LU_XML.format('', sub_solver), petsc=True, nprocs=2, ppn=2)
+    assert validate_result(None, 0.6394036978170452)
+
+@pytest.mark.mpi
+def test_gmres_petsc_gasm_node_lu_aborts_mpi():
+    '''LU packages for local matrices are rejected for GASM subdomains spanning several processes.'''
+    sub_solver = '<solver type="lu"><package>petsc</package></solver>'
+    assert xml_setup(GASM_LU_XML.format('<nlocal>1</nlocal>', sub_solver), petsc=True, nprocs=2, ppn=2,
+                     expect_abort='does not support distributed matrices')
+
+#============================================================================
 # PETSc ASM/BJ with <solver type="ilu"> omitting or leaving <package> empty
 # must default to PETSc ILU(0)
 @pytest.mark.parametrize("package_xml", (

@@ -61,7 +61,8 @@ with `build_libs.py`), in which case the STRUMPACK options below also apply.
 `<pre type="block_jacobi"><solver type="lu"><package>superd</package></solver></pre>`.
 
 \note With PETSc, a full LU solve on a periodic grid counts as distributed even on a single MPI task, so it
-requires `mumps` or `superd`. The sub-solvers of Block Jacobi and Additive Schwarz are local and are not affected.
+requires `mumps` or `superd`. The sub-solvers of Block Jacobi and Additive Schwarz are local and are not affected,
+except for blocks that group several MPI tasks (`full_node` with `nlocal` set and more than one task per node).
 
 \note PETSc's own LU (`petsc`) is only used by default if no other package is available. It does not pivot, so
 it may fail for matrices with small or zero diagonal entries (eg. incompressible flow).

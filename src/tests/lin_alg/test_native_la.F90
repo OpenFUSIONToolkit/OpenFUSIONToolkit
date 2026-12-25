@@ -28,7 +28,7 @@
 !!   keeping diagonal entries, against the expected entries of the CSR structure
 !! - Matrices with collapsed (constrained) rows, real and complex, against the same matrix with
 !!   a full pattern (local and full local values, products), with zeros added to removed entries.
-!!   If `check_abort=T` a non-zero value is added instead, which must abort
+!!   If `check_abort` is set to a matrix type a non-zero value is added instead, which must abort
 !! - Synchronization by ownership after ownership is set or changed on a seam whose
 !!   stitching plan was already built
 !! - maxpy and mdot with non-native vectors in the list (copied) against native vectors
@@ -377,7 +377,10 @@ USE oft_la_base, ONLY: oft_vector, oft_cvector, oft_matrix, oft_vector_ptr, oft_
   OFT_ACCESS_READ, OFT_ACCESS_WRITE, OFT_ACCESS_READWRITE, OFT_ACCESS_ACCUMULATE
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_vector, oft_native_cvector, &
   oft_native_cmatrix, oft_native_pattern, native_matrix_share, native_matrix_setup_full, &
-  native_pattern_live
+  native_pattern_live, oft_native_submatrix
+USE oft_native_overlap_mod, ONLY: oft_native_overlap, native_overlap_setup, native_overlap_delete
+USE oft_native_solvers, ONLY: oft_native_gmres_solver, oft_schwarz_precond, oft_bjprecond
+USE oft_lu, ONLY: oft_ilusolver
 USE oft_la_base, ONLY: oft_cmatrix, oft_graph_ptr, oft_local_mat
 USE oft_deriv_matrices, ONLY: oft_mf_matrix
 USE oft_la_utils, ONLY: create_matrix
@@ -390,7 +393,7 @@ USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: oft_lag_getlop, oft_lag_getmop, oft_lag_zerob, oft_vlag_zerob
 IMPLICIT NONE
 INTEGER(i4) :: io_unit,nfail,ierr
-LOGICAL :: check_abort = .FALSE.
+CHARACTER(LEN=10) :: check_abort = 'none'
 REAL(r8), PARAMETER :: tol=1.d-12
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
@@ -408,7 +411,10 @@ IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for
 CALL oft_lag_setup(mg_mesh,2,ML_oft_lagrange,ML_vlag_obj=ML_oft_vlagrange,minlev=-1)
 !---Run tests
 nfail=0
-IF(check_abort)CALL test_collapse()
+IF(check_abort/='none')THEN
+  CALL test_collapse_abort(check_abort)
+  CALL oft_finalize
+END IF
 CALL test_ops()
 CALL test_access()
 CALL test_multi()
@@ -420,6 +426,7 @@ CALL test_accumulate()
 CALL test_pattern()
 CALL test_zero()
 CALL test_collapse()
+CALL test_collapse_overlap()
 CALL test_mf_matrix()
 IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit,FILE='native_la.results')
@@ -1508,6 +1515,8 @@ CLASS(oft_matrix), POINTER :: full => NULL()
 CLASS(oft_matrix), POINTER :: coll => NULL()
 CLASS(oft_cmatrix), POINTER :: ccoll => NULL()
 TYPE(oft_native_matrix), POINTER :: F,A
+TYPE(oft_native_submatrix) :: sub
+TYPE(oft_native_overlap) :: ovl
 TYPE(oft_fem_comp_type), POINTER :: vlag
 CLASS(oft_afem_type), POINTER :: lag
 TYPE(oft_1d_logical) :: flags(3)
@@ -1579,15 +1588,6 @@ DO i=1,mg_mesh%mesh%nc
     END DO
   END DO
 END DO
-!---Only zeros can be added to removed entries
-IF(check_abort)THEN
-  DO i=1,ne
-    IF(flag3(i))EXIT
-  END DO
-  val=1.d-30
-  CALL coll%add_values([i],[i],val,1,1,3,1)
-  RETURN
-END IF
 !---Compare values
 nerrs(1)=coll_errs(F,A,F%M,A%M)
 SELECT TYPE(ccoll)
@@ -1629,6 +1629,13 @@ CALL native_matrix_setup_full(A,x)
 CALL F%update_slice
 CALL A%update_slice
 CALL check_exact('Collapsed full local values',REAL(oft_mpi_sum(coll_errs(F,A,F%Mfull,A%Mfull)),r8),0.d0)
+!---Matrices extracted from a collapsed matrix must also be marked, as they are partitioned by nested solvers
+CALL sub%setup(coll,x)
+CALL native_overlap_setup(ovl,A,x,1)
+nerr=COUNT([.NOT.sub%pattern%collapsed,.NOT.ovl%amat%pattern%collapsed])
+CALL check_exact('Collapsed flag of submatrices',REAL(oft_mpi_sum(nerr),r8),0.d0)
+CALL sub%delete
+CALL native_overlap_delete(ovl)
 !---Cleanup
 DO i=1,3
   CALL omp_destroy_lock(tlocks(i))
@@ -1642,6 +1649,182 @@ CALL y%delete
 CALL z%delete
 DEALLOCATE(x,y,z,flag3,dofs,cval)
 END SUBROUTINE test_collapse
+! Overlapping subdomains of a matrix with collapsed rows on the last process only. Other processes import these
+! rows, so their subdomain matrices are not symmetric although their own rows are not collapsed. Also compares
+! solutions using Schwarz with nested block-Jacobi (partitioned by METIS) for collapsed and full patterns.
+SUBROUTINE test_collapse_overlap()
+INTEGER(i4) :: i,j,k,l,nce,nerr,nasym
+INTEGER(i4), ALLOCATABLE, TARGET, DIMENSION(:) :: dofs
+INTEGER(KIND=omp_lock_kind) :: tlocks(3)
+LOGICAL :: last_proc
+LOGICAL, ALLOCATABLE, TARGET, DIMENSION(:) :: flag
+CLASS(oft_vector), POINTER :: b,x,y
+CLASS(oft_matrix), POINTER :: full => NULL()
+CLASS(oft_matrix), POINTER :: coll => NULL()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_overlap) :: ovl
+TYPE(oft_fem_comp_type), POINTER :: vlag
+CLASS(oft_afem_type), POINTER :: lag
+TYPE(oft_1d_logical) :: flags(3)
+TYPE(oft_1d_int) :: iloc(3)
+TYPE(oft_local_mat) :: mloc(3,3)
+IF(oft_env%nprocs==1)RETURN
+vlag=>ML_oft_vlagrange%current_level
+lag=>ML_oft_lagrange%current_level
+nce=lag%nce
+last_proc=(oft_env%rank==oft_env%nprocs-1)
+!---Constrain DOFs that are only held by the last process
+ALLOCATE(flag(lag%ne),dofs(nce))
+flag=last_proc
+flag(lag%linkage%lbe)=.FALSE.
+flags(2)%n=lag%ne
+flags(2)%v=>flag
+CALL vlag%mat_create(full)
+CALL vlag%mat_create(coll,row_flags=flags)
+A=>native_cast(coll)
+nerr=COUNT([A%pattern%collapsed.NEQV.last_proc])
+CALL check_exact('Only last process has collapsed rows',REAL(oft_mpi_sum(nerr),r8),0.d0)
+!---Assemble diagonally dominant matrix
+CALL vlag%mat_setup_local(mloc)
+DO i=1,3
+  iloc(i)%v=>dofs
+  CALL omp_init_lock(tlocks(i))
+END DO
+DO i=1,mg_mesh%mesh%nc
+  CALL lag%ncdofs(i,dofs)
+  CALL vlag%mat_zero_local(mloc)
+  DO j=1,3
+    DO k=1,3
+      DO l=1,nce
+        mloc(j,k)%m(:,l)=0.1d0
+        IF(j==k)mloc(j,k)%m(l,l)=REAL(nce,r8)
+      END DO
+    END DO
+  END DO
+  CALL vlag%mat_zero_local_rows(mloc,flag(dofs),2)
+  CALL vlag%mat_add_local(full,mloc,iloc,tlocks)
+  CALL vlag%mat_add_local(coll,mloc,iloc,tlocks)
+END DO
+CALL fem_dirichlet_diag(lag,full,flag,2)
+CALL fem_dirichlet_diag(lag,coll,flag,2)
+CALL ML_oft_vlagrange%vec_create(b)
+CALL ML_oft_vlagrange%vec_create(x)
+CALL ML_oft_vlagrange%vec_create(y)
+CALL full%assemble(x)
+CALL coll%assemble(x)
+!---Subdomains must be marked on all processes if any process has collapsed rows
+CALL native_overlap_setup(ovl,A,b,2)
+nasym=0
+IF(.NOT.last_proc)nasym=num_unmatched(ovl%amat%nr,ovl%amat%kr,ovl%amat%lc)
+CALL check_exact('Collapsed rows imported',MERGE(1.d0,0.d0,oft_mpi_sum(nasym)>0),1.d0)
+nerr=COUNT([.NOT.ovl%amat%pattern%collapsed])
+CALL check_exact('Collapsed flag of overlapping subdomains',REAL(oft_mpi_sum(nerr),r8),0.d0)
+CALL native_overlap_delete(ovl)
+CALL native_overlap_setup(ovl,native_cast(full),b,2)
+nerr=COUNT([ovl%amat%pattern%collapsed])
+CALL check_exact('No collapsed flag for full pattern',REAL(oft_mpi_sum(nerr),r8),0.d0)
+CALL native_overlap_delete(ovl)
+!---Compare solutions
+CALL fill(b,0.37d0,0.1d0)
+CALL solve_nested(full,x,b)
+CALL solve_nested(coll,y,b)
+CALL check('Schwarz solution with collapsed rows',maxdiff(x,y),0.d0)
+!---Cleanup
+DO i=1,3
+  CALL omp_destroy_lock(tlocks(i))
+END DO
+CALL vlag%mat_destroy_local(mloc)
+CALL full%delete
+CALL coll%delete
+CALL b%delete
+CALL x%delete
+CALL y%delete
+DEALLOCATE(full,coll,b,x,y,flag,dofs)
+END SUBROUTINE test_collapse_overlap
+! Solve A x = b using GMRES and overlapping Schwarz, with two block-Jacobi blocks in each subdomain
+SUBROUTINE solve_nested(op,x,b)
+CLASS(oft_matrix), TARGET, INTENT(inout) :: op
+CLASS(oft_vector), INTENT(inout) :: x,b
+TYPE(oft_native_gmres_solver) :: linv
+TYPE(oft_schwarz_precond), TARGET :: sw
+TYPE(oft_bjprecond), TARGET :: bj
+TYPE(oft_ilusolver), TARGET :: ilu
+CLASS(oft_vector), POINTER :: rhs,res
+REAL(r8) :: rnorm
+CALL b%new(rhs)
+CALL b%new(res)
+CALL rhs%add(0.d0,1.d0,b)
+bj%nlocal=2
+bj%boundary_overlap=.TRUE. ! Partition all rows of the subdomain matrix
+bj%pre=>ilu
+sw%overlap=2
+sw%pre=>bj
+linv%A=>op
+linv%its=-3
+linv%nrits=20
+linv%pre=>sw
+CALL x%set(0.d0)
+CALL linv%apply(x,rhs)
+CALL op%apply(x,res)
+CALL res%add(-1.d0,1.d0,b)
+rnorm=SQRT(res%dot(res)/b%dot(b))
+CALL check('Nested Schwarz residual',rnorm,0.d0)
+IF(oft_env%head_proc)WRITE(*,*)'Nested Schwarz iterations = ',linv%cits
+CALL linv%delete
+CALL sw%delete
+CALL rhs%delete
+CALL res%delete
+DEALLOCATE(rhs,res)
+END SUBROUTINE solve_nested
+! Number of off-diagonal entries of a CSR graph without a transposed entry
+FUNCTION num_unmatched(nr,kr,lc) RESULT(n)
+INTEGER(i4), INTENT(in) :: nr
+INTEGER(i4), INTENT(in) :: kr(:),lc(:)
+INTEGER(i4) :: n
+INTEGER(i4) :: i,j,k
+n=0
+DO i=1,nr
+  DO j=kr(i),kr(i+1)-1
+    k=lc(j)
+    IF(.NOT.ANY(lc(kr(k):kr(k+1)-1)==i))n=n+1
+  END DO
+END DO
+END FUNCTION num_unmatched
+! Add a non-zero value to an entry removed by collapsing a row, which must abort. The matrix type is native
+! ('real' or 'complex') or PETSc ('petsc', requires `use_petsc=T`)
+SUBROUTINE test_collapse_abort(mat_type)
+CHARACTER(LEN=*), INTENT(in) :: mat_type
+INTEGER(i4) :: ne
+REAL(r8) :: val(1,1)
+COMPLEX(c8) :: cval(1,1)
+LOGICAL, ALLOCATABLE, TARGET, DIMENSION(:) :: flag
+CLASS(oft_matrix), POINTER :: coll => NULL()
+CLASS(oft_cmatrix), POINTER :: ccoll => NULL()
+TYPE(oft_1d_logical) :: flags(3)
+IF((mat_type=='petsc').NEQV.use_petsc)CALL oft_abort('Matrix type does not match backend','test_collapse_abort',__FILE__)
+ne=ML_oft_lagrange%current_level%ne
+ALLOCATE(flag(ne))
+flag=.FALSE.
+flag(1)=.TRUE.
+flags(3)%n=ne
+flags(3)%v=>flag
+CALL ML_oft_vlagrange%current_level%mat_create(coll,row_flags=flags)
+!---Zeros are ignored, so only the second value may abort
+val=0.d0
+cval=(0.d0,0.d0)
+IF(mat_type=='complex')THEN
+  CALL native_matrix_share(coll,ccoll)
+  CALL ccoll%add_values([1],[1],cval,1,1,3,1)
+  WRITE(*,*)'Zero value ignored'
+  cval=(0.d0,1.d-30)
+  CALL ccoll%add_values([1],[1],cval,1,1,3,1)
+ELSE
+  CALL coll%add_values([1],[1],val,1,1,3,1)
+  WRITE(*,*)'Zero value ignored'
+  val=1.d-30
+  CALL coll%add_values([1],[1],val,1,1,3,1)
+END IF
+END SUBROUTINE test_collapse_abort
 ! Number of full entries that do not match the collapsed matrix (removed entries must be zero)
 FUNCTION coll_errs(F,A,mf,mc) RESULT(nerr)
 TYPE(oft_native_matrix), INTENT(in) :: F,A

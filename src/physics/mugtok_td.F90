@@ -433,7 +433,15 @@ END IF
 !Create jacobian matrix
 CALL create_matrix(self%nlfun%jac_op,graphs,self%aug_vec,self%aug_vec)
 
+!---Matrices copy what they need from graphs with collapsed rows, but keep references to the others
+IF(ASSOCIATED(graphs(6,6)%g%row_flag))DEALLOCATE(dense_graph%kr,dense_graph%lc)
+IF(ASSOCIATED(graphs(7,7)%g%row_flag).AND.(self%F0_node > 0))DEALLOCATE(dense_graph7%kr,dense_graph7%lc)
 CALL fem_graph_destroy(known_graphs, nkgraphs)
+DO i=1,SIZE(graphs,DIM=1)
+    DO j=1,SIZE(graphs,DIM=2)
+        IF(ASSOCIATED(graphs(i,j)%g))DEALLOCATE(graphs(i,j)%g)
+    END DO
+END DO
 DEALLOCATE(graphs)
 CALL tmp_vec%delete
 DEALLOCATE(tmp_vec)
