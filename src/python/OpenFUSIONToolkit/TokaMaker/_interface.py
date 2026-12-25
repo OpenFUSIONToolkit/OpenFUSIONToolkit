@@ -173,7 +173,7 @@ tokamaker_get_mesh = ctypes_subroutine(oftpy_lib.tokamaker_get_mesh,
 
 # tokamaker_get_limiter(tMaker_ptr,np,r_loc,nloops,loop_ptr,error_str)
 tokamaker_get_limiter = ctypes_subroutine(oftpy_lib.tokamaker_get_limiter,
-    [c_void_p, c_int_ptr, c_double_ptr_ptr, c_int_ptr, c_int_ptr_ptr, c_char_p])
+    [c_void_p, c_int_ptr, ctypes_numpy_array(numpy.float64,2), c_int_ptr, ctypes_numpy_array(numpy.int32,1), c_char_p])
 
 # tokamaker_set_limiter_pts(tMaker_ptr,npts,pts,error_str)
 tokamaker_set_limiter_pts = ctypes_subroutine(oftpy_lib.tokamaker_set_limiter_pts,
@@ -266,7 +266,7 @@ tokamaker_get_profs = ctypes_subroutine(oftpy_lib.tokamaker_get_profs,
 
 # tokamaker_get_vfixed(tMaker_equil_ptr,npts,pts,fluxes,error_str)
 tokamaker_get_vfixed = ctypes_subroutine(oftpy_lib.tokamaker_get_vfixed,
-    [c_void_p, c_int_ptr, c_double_ptr_ptr, c_double_ptr_ptr, c_char_p])
+    [c_void_p, c_int_ptr, ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,1), c_char_p])
 
 # tokamaker_get_field_eval(tMaker_equil_ptr,imode,int_obj,error_str)
 tokamaker_get_field_eval = ctypes_subroutine(oftpy_lib.tokamaker_get_field_eval,
