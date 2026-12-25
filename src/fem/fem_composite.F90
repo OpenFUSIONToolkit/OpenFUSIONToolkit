@@ -42,6 +42,10 @@ TYPE, PUBLIC :: oft_fem_comp_type
   !> Non-zero pattern shared by all native matrices created with `mat_create` without
   !! a mask or user graphs (one reference is held until the representation is deleted)
   TYPE(oft_native_pattern), POINTER :: mat_pattern => NULL()
+  !> Graphs between fields with different representations, built when first needed. Matrices
+  !! reference their connectivity, so they are kept until the representation is deleted
+  !! [nfields,nfields]
+  TYPE(oft_graph_ptr), POINTER, DIMENSION(:,:) :: mixed_graphs => NULL()
 CONTAINS
   !> Create vector for FE representation
   PROCEDURE :: vec_create => fem_vec_create
@@ -361,7 +365,7 @@ INTEGER(i4), INTENT(out) :: nknown_graphs !< Number of unique graphs
 INTEGER(i4), OPTIONAL, INTENT(in) :: mask(:,:) !< Block mask: 0 (none), 1 (full), 2 (identity) [nfields,nfields]
 TYPE(oft_1d_logical), OPTIONAL, INTENT(in) :: row_flags(:) !< Constrained rows for each field (`v` not associated if none) [nfields]
 INTEGER(i4) :: i,j,k
-TYPE(oft_graph), POINTER :: full_graph
+TYPE(oft_graph), POINTER :: full_graph,mixed_graph
 INTEGER(i4), ALLOCATABLE, DIMENSION(:,:) :: mat_mask,graph_ids
 CLASS(oft_vector), POINTER :: tmp_vec
 DEBUG_STACK_PUSH
@@ -425,9 +429,10 @@ DO i=1,self%nfields
       known_graphs(nknown_graphs)%g%nrg=self%fields(i)%fe%global%ne
       known_graphs(nknown_graphs)%g%nc=self%fields(j)%fe%ne
       known_graphs(nknown_graphs)%g%ncg=self%fields(j)%fe%global%ne
-      CALL fem_common_linkage(self%fields(i)%fe,self%fields(j)%fe, &
-        known_graphs(nknown_graphs)%g%nnz,known_graphs(nknown_graphs)%g%kr, &
-        known_graphs(nknown_graphs)%g%lc)
+      mixed_graph=>fem_get_mixed_graph(self,i,j)
+      known_graphs(nknown_graphs)%g%nnz=mixed_graph%nnz
+      known_graphs(nknown_graphs)%g%kr=>mixed_graph%kr
+      known_graphs(nknown_graphs)%g%lc=>mixed_graph%lc
       graphs(i,j)%g=>known_graphs(nknown_graphs)%g
     END IF
   END DO
@@ -451,10 +456,44 @@ DEALLOCATE(mat_mask,graph_ids)
 DEBUG_STACK_POP
 end subroutine fem_graph_create
 !------------------------------------------------------------------------------
+!> Get the graph between two fields with different representations, building it if needed
+!!
+!! Graphs are stored on the composite representation, and are shared by all pairs of fields
+!! with the same representations.
+!------------------------------------------------------------------------------
+FUNCTION fem_get_mixed_graph(self,ifield,jfield) RESULT(graph)
+CLASS(oft_fem_comp_type), INTENT(inout) :: self
+INTEGER(i4), INTENT(in) :: ifield !< Field for rows
+INTEGER(i4), INTENT(in) :: jfield !< Field for columns
+TYPE(oft_graph), POINTER :: graph
+INTEGER(i4) :: i,j
+DEBUG_STACK_PUSH
+IF(.NOT.ASSOCIATED(self%mixed_graphs))ALLOCATE(self%mixed_graphs(self%nfields,self%nfields))
+DO i=1,self%nfields
+  IF(self%fields(i)%fe%type/=self%fields(ifield)%fe%type)CYCLE
+  DO j=1,self%nfields
+    IF(self%fields(j)%fe%type/=self%fields(jfield)%fe%type)CYCLE
+    graph=>self%mixed_graphs(i,j)%g
+    IF(ASSOCIATED(graph))THEN
+      DEBUG_STACK_POP
+      RETURN
+    END IF
+  END DO
+END DO
+ALLOCATE(graph)
+graph%nr=self%fields(ifield)%fe%ne
+graph%nrg=self%fields(ifield)%fe%global%ne
+graph%nc=self%fields(jfield)%fe%ne
+graph%ncg=self%fields(jfield)%fe%global%ne
+CALL fem_common_linkage(self%fields(ifield)%fe,self%fields(jfield)%fe,graph%nnz,graph%kr,graph%lc)
+self%mixed_graphs(ifield,jfield)%g=>graph
+DEBUG_STACK_POP
+END FUNCTION fem_get_mixed_graph
+!------------------------------------------------------------------------------
 !> Release graphs created by @ref fem_graph_create
 !!
-!! Only collapsed graphs own their connectivity here, as matrices keep references to the
-!! connectivity of other graphs.
+!! Only collapsed graphs own their connectivity here. The connectivity of other graphs is
+!! referenced by matrices and belongs to the FE representations or the composite representation.
 !------------------------------------------------------------------------------
 SUBROUTINE fem_graph_destroy(known_graphs,nknown_graphs)
 TYPE(oft_graph_ptr), ALLOCATABLE, INTENT(inout) :: known_graphs(:) !< Unique graphs
@@ -646,6 +685,7 @@ end subroutine fem_mat_add_local
 !------------------------------------------------------------------------------
 subroutine fem_comp_delete(self)
 class(oft_fem_comp_type), intent(inout) :: self
+INTEGER(i4) :: i,j
 IF(ASSOCIATED(self%fields))DEALLOCATE(self%fields)
 IF(ASSOCIATED(self%field_tags))DEALLOCATE(self%field_tags)
 ! NULLIFY(self%linkage%be,self%linkage%lbe)
@@ -669,6 +709,16 @@ IF(ASSOCIATED(self%cache_native))THEN
   DEALLOCATE(self%cache_native)
 END IF
 CALL native_pattern_release(self%mat_pattern)
+IF(ASSOCIATED(self%mixed_graphs))THEN
+  DO i=1,SIZE(self%mixed_graphs,DIM=1)
+    DO j=1,SIZE(self%mixed_graphs,DIM=2)
+      IF(.NOT.ASSOCIATED(self%mixed_graphs(i,j)%g))CYCLE
+      DEALLOCATE(self%mixed_graphs(i,j)%g%kr,self%mixed_graphs(i,j)%g%lc)
+      DEALLOCATE(self%mixed_graphs(i,j)%g)
+    END DO
+  END DO
+  DEALLOCATE(self%mixed_graphs)
+END IF
 end subroutine fem_comp_delete
 !------------------------------------------------------------------------------
 !> Needs docs
