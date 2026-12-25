@@ -193,6 +193,7 @@ REAL(r8), ALLOCATABLE, DIMENSION(:) :: rown_r
 TYPE(ilist), ALLOCATABLE, DIMENSION(:) :: rows_send,rows_recv,ghost_send,ghost_recv
 TYPE(oft_native_pattern), POINTER :: pattern
 INTEGER(i4) :: nd,nfront,nnew,ng_rows,ngv,nsub_nnz,nrun
+LOGICAL :: local_collapsed
 DEBUG_STACK_PUSH
 IF(.NOT.native_vector_cast(uv,u))CALL oft_abort('Native vector required','native_overlap_setup',__FILE__)
 IF(mat%nr/=mat%nc)CALL oft_abort('Square matrix required','native_overlap_setup',__FILE__)
@@ -542,7 +543,10 @@ ALLOCATE(self%amat%i_map(1),self%amat%j_map(1))
 self%amat%i_map(1)%n=nd
 self%amat%j_map(1)%n=nd
 CALL native_pattern_create(pattern,nd,nd,kr,lc)
-IF(ASSOCIATED(mat%pattern))pattern%collapsed=mat%pattern%collapsed ! Subdomain matrix is also structurally non-symmetric
+!---Rows collapsed on any process may have been imported, making the subdomain matrix structurally non-symmetric
+local_collapsed=.FALSE.
+IF(ASSOCIATED(mat%pattern))local_collapsed=mat%pattern%collapsed
+pattern%collapsed=.NOT.oft_mpi_and(.NOT.local_collapsed)
 CALL native_matrix_set_pattern(self%amat,pattern)
 ALLOCATE(self%amat%M(MAX(1,nsub_nnz)))
 CALL amat_setup_full(self%amat)
