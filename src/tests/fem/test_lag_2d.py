@@ -40,11 +40,13 @@ oft_in_template = """
 
 &test_blag_options
  order={2}
+ block_jacobi={9}
 /
 """
 
 # Common setup function and process handling
-def blagrange_setup(nbase, nlevels, order, grid_type, mg=False, df='', nu='', petsc=False, xperiodic=False, yperiodic=False):
+def blagrange_setup(nbase, nlevels, order, grid_type, mg=False, df='', nu='', petsc=False, xperiodic=False, yperiodic=False,
+                    block_jacobi=False):
     petsc_flag=('T' if petsc else 'F')
     # mg_flag=('T' if mg else 'F')
     xper_flag = ('T' if xperiodic else 'F')
@@ -55,7 +57,8 @@ def blagrange_setup(nbase, nlevels, order, grid_type, mg=False, df='', nu='', pe
     #
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
-        fid.write(oft_in_template.format(nbase, nlevels, order, grid_type, df, nu, petsc_flag, xper_flag, yper_flag))
+        fid.write(oft_in_template.format(nbase, nlevels, order, grid_type, df, nu, petsc_flag, xper_flag, yper_flag,
+                                         'T' if block_jacobi else 'F'))
     return run_OFT("./test_lag_2d", nproc, 60)
 
 def validate_result(iteration_count,converged_error):
@@ -80,6 +83,17 @@ def validate_result(iteration_count,converged_error):
 def single_level(levels,order,exp_its,exp_error,grid_type=1,petsc=False,xperiodic=False,yperiodic=False):
     assert blagrange_setup(levels[0], levels[1], order, grid_type, petsc=petsc, xperiodic=xperiodic, yperiodic=yperiodic)
     assert validate_result(exp_its, exp_error)
+
+#============================================================================
+# Block-Jacobi without overlap uses vector slices, which must be in the same order as the rows of each block
+@pytest.mark.coverage
+@pytest.mark.parametrize("grid_type,exp_error", ((1, 0.49022558771158881), (2, 0.24507299559374232)))
+def test_p2_block_jacobi(grid_type, exp_error):
+    '''A single block with an LU solve is an exact inverse, so the serial solve takes one or two iterations.'''
+    assert blagrange_setup(2, 2, 2, grid_type, block_jacobi=True)
+    assert validate_result(None, exp_error)
+    with open('lagrange.results', 'r') as fid:
+        assert int(fid.readline()) <= 2
 
 #============================================================================
 # Test runners for NP=1

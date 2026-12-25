@@ -27,7 +27,7 @@ USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_blag_operators, ONLY: oft_blag_getlop, oft_blag_getmop, oft_blag_zerob
 USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr
 USE oft_solver_base, ONLY: oft_solver
-USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre
+USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre, create_bjacobi_pre
 IMPLICIT NONE
 INTEGER(i4), PARAMETER :: minlev=2
 INTEGER(i4) :: ierr,io_unit
@@ -37,7 +37,8 @@ TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange,ML_oft_blagrange
 TYPE(oft_ml_fem_comp_type), TARGET :: ML_oft_vlagrange
 TYPE(oft_blag_zerob), TARGET :: blag_zerob
 INTEGER(i4) :: order
-NAMELIST/test_blag_options/order
+LOGICAL :: block_jacobi = .FALSE. ! Use Block-Jacobi with one LU block per process instead of diagonal scaling
+NAMELIST/test_blag_options/order,block_jacobi
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
@@ -87,7 +88,11 @@ CALL oft_blag_getmop(ML_oft_blagrange%current_level,mop)
 CALL create_cg_solver(linv)
 linv%A=>lop
 linv%its=-3
-CALL create_diag_pre(linv%pre)
+IF(block_jacobi)THEN
+  CALL create_bjacobi_pre(linv%pre,1)
+ELSE
+  CALL create_diag_pre(linv%pre)
+END IF
 !---Solve
 CALL u%set(1.d0)
 CALL mop%apply(u,v)
