@@ -377,7 +377,8 @@ USE oft_la_base, ONLY: oft_vector, oft_cvector, oft_matrix, oft_vector_ptr, oft_
   OFT_ACCESS_READ, OFT_ACCESS_WRITE, OFT_ACCESS_READWRITE, OFT_ACCESS_ACCUMULATE
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_vector, oft_native_cvector, &
   oft_native_cmatrix, oft_native_pattern, native_matrix_share, native_matrix_setup_full, &
-  native_pattern_live
+  native_pattern_live, oft_native_submatrix
+USE oft_native_overlap_mod, ONLY: oft_native_overlap, native_overlap_setup, native_overlap_delete
 USE oft_la_base, ONLY: oft_cmatrix, oft_graph_ptr, oft_local_mat
 USE oft_deriv_matrices, ONLY: oft_mf_matrix
 USE oft_la_utils, ONLY: create_matrix
@@ -1511,6 +1512,8 @@ CLASS(oft_matrix), POINTER :: full => NULL()
 CLASS(oft_matrix), POINTER :: coll => NULL()
 CLASS(oft_cmatrix), POINTER :: ccoll => NULL()
 TYPE(oft_native_matrix), POINTER :: F,A
+TYPE(oft_native_submatrix) :: sub
+TYPE(oft_native_overlap) :: ovl
 TYPE(oft_fem_comp_type), POINTER :: vlag
 CLASS(oft_afem_type), POINTER :: lag
 TYPE(oft_1d_logical) :: flags(3)
@@ -1623,6 +1626,13 @@ CALL native_matrix_setup_full(A,x)
 CALL F%update_slice
 CALL A%update_slice
 CALL check_exact('Collapsed full local values',REAL(oft_mpi_sum(coll_errs(F,A,F%Mfull,A%Mfull)),r8),0.d0)
+!---Matrices extracted from a collapsed matrix must also be marked, as they are partitioned by nested solvers
+CALL sub%setup(coll,x)
+CALL native_overlap_setup(ovl,A,x,1)
+nerr=COUNT([.NOT.sub%pattern%collapsed,.NOT.ovl%amat%pattern%collapsed])
+CALL check_exact('Collapsed flag of submatrices',REAL(oft_mpi_sum(nerr),r8),0.d0)
+CALL sub%delete
+CALL native_overlap_delete(ovl)
 !---Cleanup
 DO i=1,3
   CALL omp_destroy_lock(tlocks(i))

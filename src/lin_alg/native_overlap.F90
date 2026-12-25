@@ -542,6 +542,7 @@ ALLOCATE(self%amat%i_map(1),self%amat%j_map(1))
 self%amat%i_map(1)%n=nd
 self%amat%j_map(1)%n=nd
 CALL native_pattern_create(pattern,nd,nd,kr,lc)
+IF(ASSOCIATED(mat%pattern))pattern%collapsed=mat%pattern%collapsed ! Subdomain matrix is also structurally non-symmetric
 CALL native_matrix_set_pattern(self%amat,pattern)
 ALLOCATE(self%amat%M(MAX(1,nsub_nnz)))
 CALL amat_setup_full(self%amat)
