@@ -12,6 +12,8 @@ from tokamaker_testing import (mp_run, validate_dict, validate_eqdsk, validate_i
                                create_ITER_mesh, setup_ITER_gs, set_ITER_constraints, solve_ITER_eq, ifile_q_geom)
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
+from OpenFUSIONToolkit.util import mu0
+from OpenFUSIONToolkit.TokaMaker.util import create_power_flux_fun
 
 # Relative error of q recomputed from adaptive i-file geometry (theta_sampling='adaptive', default weight, ntheta=129)
 # against the file q, for surfaces with normalized flux <= 0.9 (5.5E-5 order 2, 1.4E-6 order 3) and the outermost surface
@@ -809,3 +811,549 @@ def test_ITER_concurrent():
     first deleted while the second is live; the final equilibrium must match the reference'''
     results = mp_run(run_ITER_case,(1.0,(2,3),'',1.0))
     assert validate_dict(results,ITER_eq_dict)
+
+
+def run_ITER_jfnk_case(pax_scale,mp_q):
+    '''Solve the ITER equilibrium (axis pressure scaled by `pax_scale`) with the shape targets, from the same initial
+    guess, with the Picard iteration (solve) and the JFNK solver (solve_jfnk), and report their differences. Then,
+    from that solution, solve with the coils held fixed and a lower Ip target, which the Picard iteration does not
+    converge for (vertical instability), and check the result is a converged Picard state (one iteration)'''
+    try:
+        create_ITER_mesh(1.0)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2)
+    set_ITER_constraints(mygs,P0_target=6.2E5*pax_scale)
+    mygs.settings.nl_tol = 1.E-10
+    mygs.settings.maxits = 200
+    mygs.update_settings()
+
+    def get_state():
+        stats = mygs.get_stats()
+        coils, _ = mygs.get_coil_currents()
+        return stats, np.array([coils[key] for key in sorted(coils)]), mygs.get_psi(False)
+
+    results = {}
+    try:
+        # Shape targets (coil currents set by the target fit), both from the same initial guess
+        solve_ITER_eq(mygs)
+        picard_state = get_state()
+        # Plasma terms in the preconditioner must change only the convergence of the linear solves
+        mygs.init_psi(6.3, 0.5, 2.0, 1.4, 0.0)
+        mygs.solve_jfnk(1.E-10,1.E-9,pre_plasma=True)
+        pre_psi = mygs.get_psi(False)
+        mygs.init_psi(6.3, 0.5, 2.0, 1.4, 0.0)
+        _, results['nl_its'], _ = mygs.solve_jfnk(1.E-10,1.E-9,return_its=True)
+        jfnk_state = get_state()
+        results['pre_psi_err'] = abs(pre_psi-jfnk_state[2]).max()/abs(jfnk_state[2]).max()
+        results['Ip'] = jfnk_state[0]['Ip']
+        results['psi_err'] = abs(jfnk_state[2]-picard_state[2]).max()/abs(picard_state[2]).max()
+        results['coil_err'] = abs(jfnk_state[1]-picard_state[1]).max()/abs(picard_state[1]).max()
+        results['stat_err'] = max(abs(jfnk_state[0][key]/picard_state[0][key]-1.0)
+                                  for key in ('Ip','beta_pol','l_i','kappa','q_95'))
+        # Fixed coils (no shape targets) with a lower Ip target
+        mygs.set_isoflux(None)
+        mygs.set_saddles(None)
+        mygs.set_targets(Ip=14.E6,pax=6.2E5*pax_scale)
+        mygs.solve_jfnk(1.E-10,1.E-9)
+        fixed_state = get_state()
+        results['fixed_Ip'] = fixed_state[0]['Ip']
+        results['fixed_coil_err'] = abs(fixed_state[1]-jfnk_state[1]).max()/abs(jfnk_state[1]).max()
+        _, results['fixed_picard_its'] = mygs.solve(return_its=True)
+    except ValueError as e:
+        print(e)
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("pax_scale", (1.0,2.0))
+def test_ITER_jfnk(pax_scale):
+    '''Free-boundary ITER equilibrium with the static JFNK solver (solve_jfnk): with the shape targets it must match
+    the Picard solution from the same initial guess, and with the coils held fixed it must give a converged Picard
+    state. At twice the axis pressure the FF' scale is negative, where the Ip target must still be applied'''
+    results = mp_run(run_ITER_jfnk_case,(pax_scale,),timeout=120)
+    assert results is not None
+    results = results[0]
+    print(results)
+    assert results['nl_its'] <= 6
+    assert abs(results['Ip']/15.6E6-1.0) < 1.E-8
+    assert results['psi_err'] < 1.E-7
+    assert results['stat_err'] < 1.E-6
+    assert results['coil_err'] < 1.E-6
+    assert results['pre_psi_err'] < 1.E-8
+    # Coil currents are held fixed without shape targets
+    assert abs(results['fixed_Ip']/14.E6-1.0) < 1.E-8
+    assert results['fixed_coil_err'] < 1.E-12
+    assert results['fixed_picard_its'] == 1
+
+
+def run_ITER_jfnk_iron_case(mp_q):
+    '''Solve the ITER equilibrium with an iron core inside the central solenoid with the static JFNK solver
+    (solve_jfnk), which sets the iron permeability from the flux in each residual evaluation, and report how far the
+    result is from a converged state of the Picard iteration (solve), with the permeability left by solve_jfnk and
+    after a relaxed permeability update (update_mu)'''
+    try:
+        create_ITER_mesh(1.0,filename='ITER_iron_mesh.h5',iron_core=True)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2,mesh_file='ITER_iron_mesh.h5')
+    set_ITER_constraints(mygs)
+    mygs.settings.nl_tol = 1.E-10
+    mygs.settings.maxits = 200
+    mygs.update_settings()
+
+    def get_state():
+        coils, _ = mygs.get_coil_currents()
+        return mygs.get_psi(False), np.array([coils[key] for key in sorted(coils)])
+
+    results = {}
+    try:
+        # Initial guess: Picard solution without iron (unit permeability) and one relaxed permeability update
+        solve_ITER_eq(mygs)
+        mygs.update_mu()
+        _, results['nl_its'], _ = mygs.solve_jfnk(1.E-10,1.E-9,return_its=True)
+        results['Ip'] = mygs.get_stats()['Ip']
+        jfnk_psi, jfnk_coils = get_state()
+        # Picard iteration with the permeability for the JFNK solution
+        _, results['picard_its'] = mygs.solve(return_its=True)
+        psi, coils = get_state()
+        results['picard_psi_err'] = abs(psi-jfnk_psi).max()/abs(jfnk_psi).max()
+        results['picard_coil_err'] = abs(coils-jfnk_coils).max()/abs(jfnk_coils).max()
+        # Relaxed permeability update (unchanged at a self-consistent solution) and Picard iteration
+        mygs.update_mu()
+        _, results['mu_its'] = mygs.solve(return_its=True)
+        psi, coils = get_state()
+        results['mu_psi_err'] = abs(psi-jfnk_psi).max()/abs(jfnk_psi).max()
+        results['mu_coil_err'] = abs(coils-jfnk_coils).max()/abs(jfnk_coils).max()
+        # Fixed coils (no shape targets) with a lower Ip target, then the same Picard checks
+        mygs.set_psi(jfnk_psi)
+        mygs.set_isoflux(None)
+        mygs.set_saddles(None)
+        mygs.set_targets(Ip=14.E6,pax=6.2E5)
+        _, start_coils = get_state()
+        mygs.solve_jfnk(1.E-10,1.E-9)
+        results['fixed_Ip'] = mygs.get_stats()['Ip']
+        fixed_psi, fixed_coils = get_state()
+        results['fixed_coil_err'] = abs(fixed_coils-start_coils).max()/abs(start_coils).max()
+        _, results['fixed_picard_its'] = mygs.solve(return_its=True)
+        results['fixed_picard_psi_err'] = abs(mygs.get_psi(False)-fixed_psi).max()/abs(fixed_psi).max()
+        mygs.update_mu()
+        _, results['fixed_mu_its'] = mygs.solve(return_its=True)
+        results['fixed_mu_psi_err'] = abs(mygs.get_psi(False)-fixed_psi).max()/abs(fixed_psi).max()
+    except ValueError as e:
+        print(e)
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_ITER_jfnk_iron():
+    '''Free-boundary ITER equilibrium with a (saturated) iron core with the static JFNK solver (solve_jfnk): the result
+    must be a converged state of the Picard iteration (solve) with its permeability, and remain one after a permeability
+    update (update_mu), so it is a self-consistent solution of the nonlinear permeability. The same holds with the
+    coils held fixed and a lower Ip target'''
+    results = mp_run(run_ITER_jfnk_iron_case,(),timeout=120)
+    assert results is not None
+    results = results[0]
+    print(results)
+    assert results['nl_its'] <= 6
+    assert abs(results['Ip']/15.6E6-1.0) < 1.E-8
+    assert results['picard_its'] == 1
+    assert results['picard_psi_err'] < 1.E-8
+    assert results['picard_coil_err'] < 1.E-8
+    assert results['mu_its'] == 1
+    assert results['mu_psi_err'] < 1.E-8
+    assert results['mu_coil_err'] < 1.E-8
+    assert abs(results['fixed_Ip']/14.E6-1.0) < 1.E-8
+    assert results['fixed_coil_err'] < 1.E-12
+    assert results['fixed_picard_its'] == 1
+    assert results['fixed_picard_psi_err'] < 1.E-8
+    assert results['fixed_mu_its'] == 1
+    assert results['fixed_mu_psi_err'] < 1.E-8
+
+
+def run_ITER_iron_anderson_case(mp_q):
+    '''Solve the ITER equilibrium with an iron core inside the central solenoid with the accelerated outer
+    permeability iteration (solve_iron) and with the static JFNK solver (solve_jfnk) from the same initial guess, and
+    report their differences and how far the solve_iron result is from a converged state of the Picard iteration
+    after an undamped permeability update. Also checks that the hybrid update without damping is a fixed point there'''
+    try:
+        create_ITER_mesh(1.0,filename='ITER_iron_mesh.h5',iron_core=True)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2,mesh_file='ITER_iron_mesh.h5')
+    set_ITER_constraints(mygs)
+    mygs.settings.nl_tol = 1.E-10
+    mygs.settings.maxits = 200
+    mygs.update_settings()
+
+    def get_state():
+        coils, _ = mygs.get_coil_currents()
+        return mygs.get_psi(False), np.array([coils[key] for key in sorted(coils)])
+
+    results = {}
+    try:
+        # Initial guess: Picard solution without iron (unit permeability)
+        solve_ITER_eq(mygs)
+        psi0 = mygs.get_psi(False)
+        mu0 = mygs.get_mu()
+        _, results['outer_its'], _ = mygs.solve_iron(tol=1.E-9,return_its=True)
+        results['Ip'] = mygs.get_stats()['Ip']
+        iron_psi, iron_coils = get_state()
+        iron_mu = mygs.get_mu()
+        # Undamped permeability updates (plain and hybrid) and Picard iteration
+        mygs.update_mu(damping=0.0)
+        _, results['mu_its'] = mygs.solve(return_its=True)
+        psi, _ = get_state()
+        results['mu_psi_err'] = abs(psi-iron_psi).max()/abs(iron_psi).max()
+        mygs.update_mu(damping=0.0,hybrid=True)
+        results['hybrid_mu_err'] = abs(mygs.get_mu()/iron_mu-1.0).max()
+        # JFNK from the same initial guess (Picard solution with unit permeability), with the default solve_iron
+        # warm-up and without it
+        for tag, warmup in (('jfnk', 1.E-1), ('jfnk_nowarm', 0)):
+            mygs.set_mu(mu0)
+            mygs.set_psi(psi0)
+            _, results[tag+'_its'], _ = mygs.solve_jfnk(1.E-10,1.E-9,return_its=True,iron_warmup=warmup)
+            psi, coils = get_state()
+            results[tag+'_psi_err'] = abs(psi-iron_psi).max()/abs(iron_psi).max()
+            results[tag+'_coil_err'] = abs(coils-iron_coils).max()/abs(iron_coils).max()
+            results[tag+'_mu_err'] = abs(mygs.get_mu()/iron_mu-1.0).max()
+    except ValueError as e:
+        print(e)
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_ITER_iron_anderson():
+    '''Free-boundary ITER equilibrium with a (saturated) iron core with the accelerated outer permeability iteration
+    (solve_iron): the result must be a converged state of the Picard iteration (solve) after a permeability update
+    (update_mu), with or without the hybrid H/B form, and match the static JFNK solution (solve_jfnk) started from the
+    Picard solution with unit permeability, with and without the solve_iron warm-up of solve_jfnk'''
+    results = mp_run(run_ITER_iron_anderson_case,(),timeout=120)
+    assert results is not None
+    results = results[0]
+    print(results)
+    assert results['outer_its'] <= 20
+    assert abs(results['Ip']/15.6E6-1.0) < 1.E-8
+    assert results['mu_its'] <= 3
+    assert results['mu_psi_err'] < 1.E-8
+    assert results['hybrid_mu_err'] < 1.E-8
+    for tag in ('jfnk', 'jfnk_nowarm'):
+        assert results[tag+'_psi_err'] < 1.E-8
+        assert results[tag+'_coil_err'] < 1.E-8
+        assert results[tag+'_mu_err'] < 1.E-8
+    assert results['jfnk_its'] <= results['jfnk_nowarm_its']
+
+
+def run_ITER_jfnk_targets_case(case,mp_q):
+    '''Solve the ITER equilibrium with one type of global target with the Picard iteration (solve) and the JFNK
+    solver (solve_jfnk) from the same initial guess and report their differences. The Picard iteration does not
+    converge from the initial guess with a Dflux target, so there the JFNK result is checked as a converged Picard
+    state instead'''
+    try:
+        create_ITER_mesh(1.0)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2)
+    set_ITER_constraints(mygs)
+    mygs.settings.nl_tol = 1.E-10
+    mygs.settings.maxits = 200
+    if case == 'soft':
+        mygs.settings.ffp_target_weight = 1.0/(0.01*15.6E6*mu0)
+        mygs.settings.pp_target_weight = 1.0/(0.05*6.2E5*mu0)
+    mygs.update_settings()
+
+    def get_state():
+        stats = mygs.get_stats()
+        coils, _ = mygs.get_coil_currents()
+        return stats, np.array([coils[key] for key in sorted(coils)]), mygs.get_psi(False)
+
+    results = {}
+    try:
+        if case == 'Ip_ratio':
+            mygs.set_targets(Ip=15.6E6,Ip_ratio=1.0)
+        elif case == 'estore':
+            mygs.set_targets(Ip=15.6E6,estore=2.67E8)
+        elif case == 'R0':
+            mygs.set_targets(Ip=15.6E6,R0=6.4)
+        elif case == 'Dflux':
+            mygs.set_targets(Ip=15.6E6,Dflux=1.69)
+        if case == 'R0Z0_fixed':
+            # Coils held fixed at the reference solution, with the axis position set by the VSC current and P' scale
+            solve_ITER_eq(mygs)
+            mygs.set_isoflux(None)
+            mygs.set_saddles(None)
+            mygs.set_targets(Ip=15.6E6,R0=6.25,Z0=0.45)
+            psi_init = mygs.get_psi(False)
+            mygs.solve()
+            picard_state = get_state()
+            mygs.set_psi(psi_init)
+        elif case != 'Dflux':
+            solve_ITER_eq(mygs)
+            picard_state = get_state()
+            mygs.init_psi(6.3, 0.5, 2.0, 1.4, 0.0)
+        else:
+            ffp_prof = create_power_flux_fun(40,1.5,2.0)
+            pp_prof = create_power_flux_fun(40,4.0,1.0)
+            mygs.set_profiles(ffp_prof=ffp_prof,pp_prof=pp_prof)
+            mygs.init_psi(6.3, 0.5, 2.0, 1.4, 0.0)
+        _, results['nl_its'], _ = mygs.solve_jfnk(1.E-10,1.E-9,return_its=True)
+        jfnk_state = get_state()
+        results['Ip'] = jfnk_state[0]['Ip']
+        results['o_point'] = np.array(mygs.o_point)
+        results['W_MHD'] = jfnk_state[0]['W_MHD']
+        results['dflux'] = jfnk_state[0]['dflux']
+        if case == 'Dflux':
+            _, results['picard_its'] = mygs.solve(return_its=True)
+            results['psi_err'] = abs(mygs.get_psi(False)-jfnk_state[2]).max()/abs(jfnk_state[2]).max()
+        else:
+            results['psi_err'] = abs(jfnk_state[2]-picard_state[2]).max()/abs(picard_state[2]).max()
+            results['coil_err'] = abs(jfnk_state[1]-picard_state[1]).max()/abs(picard_state[1]).max()
+            results['stat_err'] = max(abs(jfnk_state[0][key]/picard_state[0][key]-1.0)
+                                      for key in ('Ip','beta_pol','l_i','kappa','q_95'))
+    except ValueError as e:
+        print(e)
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("case", ('Ip_ratio','estore','R0','R0Z0_fixed','soft','Dflux'))
+def test_ITER_jfnk_targets(case):
+    '''Free-boundary ITER equilibrium with each type of global target with the static JFNK solver (solve_jfnk), which
+    must match the Picard solution (or, with a Dflux target, give a converged Picard state)'''
+    results = mp_run(run_ITER_jfnk_targets_case,(case,),timeout=120)
+    assert results is not None
+    results = results[0]
+    print(results)
+    assert results['nl_its'] <= 8
+    if case != 'soft':
+        assert abs(results['Ip']/15.6E6-1.0) < 1.E-8
+    if case == 'estore':
+        assert abs(results['W_MHD']/2.67E8-1.0) < 1.E-8
+    elif case == 'R0':
+        assert abs(results['o_point'][0]-6.4) < 1.E-8
+    elif case == 'R0Z0_fixed':
+        assert abs(results['o_point'][0]-6.25) < 1.E-8
+        assert abs(results['o_point'][1]-0.45) < 1.E-8
+    if case == 'Dflux':
+        assert abs(results['dflux']/1.69-1.0) < 1.E-8
+        assert results['picard_its'] <= 2
+        assert results['psi_err'] < 1.E-8
+    else:
+        assert results['psi_err'] < 1.E-7
+        assert results['stat_err'] < 1.E-6
+        assert results['coil_err'] < 1.E-6
+
+
+def run_ITER_jfnk_failure_case(case,mp_q):
+    '''Run static JFNK solves (solve_jfnk) that must fail and report the error message of each one with the change of
+    the flux, coil currents, scale factors and iron permeability, and whether solves work again afterwards'''
+    iron = case.startswith('iron')
+    mesh_file = 'ITER_iron_mesh.h5' if iron else 'ITER_mesh.h5'
+    try:
+        create_ITER_mesh(1.0,filename=mesh_file,iron_core=iron)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2,mesh_file=mesh_file)
+    set_ITER_constraints(mygs,use_bounds=(case != 'coil_fit'))
+    mygs.settings.nl_tol = 1.E-10
+    mygs.settings.maxits = 200
+    mygs.update_settings()
+
+    def get_state():
+        coils, _ = mygs.get_coil_currents()
+        return (mygs.get_psi(False), np.array([coils[key] for key in sorted(coils)]),
+                np.array([mygs.ffp_scale, mygs.p_scale]), mygs.get_mu())
+
+    def failed_solve(nl_tol=1.E-9,**kwargs):
+        state0 = get_state()
+        try:
+            mygs.solve_jfnk(1.E-10,nl_tol,**kwargs)
+            message = ''
+        except ValueError as e:
+            message = str(e)
+        change = [abs(val-val0).max()/abs(val0).max() for val, val0 in zip(get_state(),state0)]
+        return message, max(change)
+
+    results = {}
+    try:
+        solve_ITER_eq(mygs)
+        if case == 'dflux_zero_ffp':
+            # Without F*F' only a zero diamagnetic flux can be reached (Ip is then given by the pressure)
+            mygs.set_profiles(ffp_prof={'type': 'linterp', 'x': [0.0,1.0], 'y': [0.0,0.0]},
+                              pp_prof=create_power_flux_fun(40,1.5,1.5))
+            mygs.set_targets(Ip=15.6E6,Dflux=1.0)
+            results['message'], results['change'] = failed_solve()
+            mygs.set_targets(Ip=15.6E6,Dflux=0.0)
+            mygs.solve_jfnk(1.E-10,1.E-9)
+            stats = mygs.get_stats()
+            results['recover_err'] = max(abs(stats['Ip']/15.6E6-1.0),abs(stats['dflux']))
+        elif case == 'dflux_low':
+            # Diamagnetic flux that requires F^2 < 0 in the plasma
+            mygs.set_targets(Ip=15.6E6,Dflux=-200.0)
+            results['message'], results['change'] = failed_solve()
+            mygs.set_targets(Ip=15.6E6,Dflux=1.69)
+            mygs.solve_jfnk(1.E-10,1.E-9)
+            results['recover_err'] = abs(mygs.get_stats()['dflux']/1.69-1.0)
+        elif case == 'z0_no_vsc':
+            # Z0 target with fixed coils, which is only possible with a VSC
+            z0 = mygs.o_point[1]-0.05
+            mygs.set_isoflux(None)
+            mygs.set_saddles(None)
+            mygs.set_targets(Z0=z0)
+            mygs.set_coil_vsc({'VS': 0.0})
+            results['message'], results['change'] = failed_solve()
+            mygs.set_coil_vsc({'VS': 1.0})
+            mygs.set_targets(Ip=15.6E6,Z0=z0)
+            mygs.solve_jfnk(1.E-10,1.E-9)
+            results['recover_err'] = abs(mygs.o_point[1]-z0)
+        elif case == 'coil_fit':
+            # Singular fit: no equation has the VSC current (no gain or regularization)
+            mygs.set_coil_vsc({'VS': 0.0})
+            mygs.set_coil_reg(reg_terms=[mygs.coil_reg_term({name: 1.0},target=0.0,weight=1.E-2) for name in mygs.coil_sets])
+            results['message'], results['change'] = failed_solve()
+            mygs.set_coil_vsc({'VS': 1.0})
+            mygs.solve_jfnk(1.E-10,1.E-9)
+            results['recover_err'] = abs(mygs.get_stats()['Ip']/15.6E6-1.0)
+        elif case.startswith('jphi'):
+            # Profiles that are recomputed from the equilibrium in each iteration of `solve`
+            ffp_prof = {'type': case, 'x': np.linspace(0.0,1.0,65), 'y': create_power_flux_fun(65,2.25,2.5)['y']}
+            mygs.set_profiles(ffp_prof=ffp_prof)
+            results['message'], results['change'] = failed_solve()
+            mygs.set_profiles(ffp_prof=create_power_flux_fun(40,1.5,2.0))
+            mygs.solve_jfnk(1.E-10,1.E-9)
+            results['recover_err'] = abs(mygs.get_stats()['Ip']/15.6E6-1.0)
+        else:
+            # Permeability away from the one for the present flux, so that a solve would change it
+            mygs.update_mu()
+            mygs.solve()
+            if case == 'iron_tol':
+                # Successful warm-up (solve_iron), then a tolerance that cannot be reached
+                results['message'], results['change'] = failed_solve(nl_tol=1.E-30)
+            elif case == 'iron_dflux':
+                # Converged state that is rejected as it does not reach a target (no F*F')
+                mygs.set_profiles(ffp_prof={'type': 'linterp', 'x': [0.0,1.0], 'y': [0.0,0.0]},
+                                  pp_prof=create_power_flux_fun(40,1.5,1.5))
+                mygs.set_targets(Ip=15.6E6,Dflux=1.0)
+                results['message'], results['change'] = failed_solve(iron_warmup=0)
+            # Vacuum flux of the restored model
+            vac_psi = mygs.vac_solve().get_psi(False)
+            mygs.set_mu(mygs.get_mu())
+            results['recover_err'] = abs(mygs.vac_solve().get_psi(False)-vac_psi).max()/abs(vac_psi).max()
+    except ValueError as e:
+        print(e)
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("case,message", (
+    ('dflux_zero_ffp', 'converged without reaching the Dflux target'),
+    ('dflux_low', 'Dflux target'),
+    ('z0_no_vsc', 'Z0 target requires a VSC'),
+    ('coil_fit', 'coil current fit failed'),
+    ('jphi-linterp', 'does not support Jphi profiles'),
+    ('jphi-split-bootstrap', 'does not support Jphi profiles'),
+    ('iron_tol', 'did not converge'),
+    ('iron_dflux', 'converged without reaching the Dflux target')))
+def test_ITER_jfnk_failure(case,message):
+    '''Static JFNK solves (solve_jfnk) with targets that cannot be reached, equations that cannot be solved or
+    unsupported profiles must raise an error that gives the reason, and leave the equilibrium and the iron permeability
+    unchanged. Solves must work again once the cause is removed'''
+    results = mp_run(run_ITER_jfnk_failure_case,(case,),timeout=120)
+    assert results is not None
+    results = results[0]
+    print(results)
+    assert message in results['message']
+    assert results['change'] < 1.E-12
+    assert results['recover_err'] < 1.E-8
+
+
+def run_ITER_iron_inputs_case(mp_q):
+    '''Pass invalid values to set_mu and update_mu and report which ones are accepted and the permeability change'''
+    try:
+        create_ITER_mesh(1.0,filename='ITER_iron_mesh.h5',iron_core=True)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2,mesh_file='ITER_iron_mesh.h5')
+    set_ITER_constraints(mygs)
+    solve_ITER_eq(mygs)
+    mygs.update_mu()
+    mu0_reg = mygs.get_mu()
+    iron = mygs.get_iron_bpol() > 0.0
+    results = {'n_iron': int(iron.sum()), 'accepted': []}
+
+    def check(label,func,*args,**kwargs):
+        try:
+            func(*args,**kwargs)
+            results['accepted'].append(label)
+        except ValueError:
+            pass
+
+    for value in (0.0, -1.0, np.nan, np.inf, -np.inf):
+        # Invalid value in the last iron region only, so none may be changed
+        mu_reg = 2.0*mu0_reg
+        mu_reg[np.flatnonzero(iron)[-1]] = value
+        check('mu {0}'.format(value),mygs.set_mu,mu_reg)
+    check('mu shape',mygs.set_mu,np.ones((mu0_reg.shape[0],2)))
+    for value in (-0.1, 1.1, np.nan, np.inf):
+        check('damping {0}'.format(value),mygs.update_mu,damping=value)
+    results['mu_change'] = abs(mygs.get_mu()-mu0_reg).max()
+    # Valid cases: values of other regions are ignored, and the limits of the damping
+    mu_reg = 2.0*mu0_reg
+    mu_reg[~iron] = np.nan
+    mygs.set_mu(mu_reg)
+    results['set_err'] = abs(mygs.get_mu()[iron]/mu_reg[iron]-1.0).max()
+    mygs.update_mu(damping=1.0)
+    results['keep_err'] = abs(mygs.get_mu()[iron]/mu_reg[iron]-1.0).max()
+    mygs.update_mu(damping=0.0)
+    results['update_change'] = abs(mygs.get_mu()[iron]/mu_reg[iron]-1.0).max()
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_ITER_iron_inputs():
+    '''Invalid relative permeabilities (set_mu) and damping factors (update_mu) must be rejected without changing the
+    permeability of any region'''
+    results = mp_run(run_ITER_iron_inputs_case,(),timeout=120)
+    assert results is not None
+    results = results[0]
+    print(results)
+    assert results['n_iron'] == 2
+    assert results['accepted'] == []
+    assert results['mu_change'] == 0.0
+    assert results['set_err'] < 1.E-12
+    assert results['keep_err'] < 1.E-12
+    assert results['update_change'] > 1.E-3

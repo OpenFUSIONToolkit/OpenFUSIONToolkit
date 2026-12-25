@@ -26,6 +26,8 @@ run_test() {
 # Fixed boundary cases
 run_test fixed_boundary fixed_boundary_ex1.ipynb
 run_test fixed_boundary fixed_boundary_ex2.ipynb
+run_test fixed_boundary fixed_boundary_ex4.ipynb
+run_test fixed_boundary fixed_boundary_ex5.ipynb
 
 # CUTE cases
 run_test CUTE CUTE_mesh_ex.ipynb
@@ -42,6 +44,10 @@ run_test ITER ITER_baseline_ex.ipynb
 run_test ITER ITER_disruption_forces.ipynb
 run_test ITER ITER_reconstruction_ex.ipynb
 run_test ITER ITER_Hmode_ex.ipynb
+
+# JET cases
+run_test JET JET_mesh_ex.ipynb
+run_test JET JET_baseline_ex.ipynb
 
 # LTX cases
 run_test LTX LTX_mesh_ex.ipynb
