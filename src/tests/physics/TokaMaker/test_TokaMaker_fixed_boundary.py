@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # TokaMaker tests: shaped fixed-boundary equilibrium (LCFS shape and length, profiles at the LCFS, reconstruction
-# and diamagnetic flux targets)
+# and diamagnetic flux targets) and calculations that require a free boundary
 import pytest
 import numpy as np
 from tokamaker_testing import mp_run
@@ -12,6 +12,7 @@ from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
 from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
+from OpenFUSIONToolkit.TokaMaker.mug_tok import MUGToksim
 from OpenFUSIONToolkit.TokaMaker.util import create_isoflux, create_power_flux_fun, read_eqdsk
 from OpenFUSIONToolkit.TokaMaker.reconstruction import reconstruction
 
@@ -403,3 +404,104 @@ def test_fixed_boundary_flat_eqdsk_lcfs():
     for prof in (fp, pp):
         assert prof[-1] != 0.0
         assert abs(prof[-1]/(2.0*prof[-2]-prof[-3])-1.0) < 1.E-4
+
+
+def run_fixed_results_kept_case(mp_q):
+    _, mygs = setup_fixed_reference()
+    results = {}
+    # Second call after changing the plasma current, so the flux differs on the same boundary points
+    pts, flux = mygs.get_vfixed()
+    pts_copy, flux_copy = pts.copy(), flux.copy()
+    mygs.set_targets(Ip=60.E3,Ip_ratio=1.0)
+    mygs.solve()
+    pts_new, flux_new = mygs.get_vfixed()
+    results['vfixed_kept'] = [np.array_equal(pts,pts_copy), np.array_equal(flux,flux_copy)]
+    results['vfixed_owned'] = [arr.flags['OWNDATA'] for arr in (pts,flux,pts_new,flux_new)]
+    results['vfixed_pts_diff'] = abs(pts_new-pts_copy).max()
+    results['vfixed_flux_diff'] = abs(flux_new-flux_copy).max()/abs(flux_copy).max()
+    # The limiter contour is read in `setup_model`, so set up a second model shifted by 0.1 m in R
+    lim_contour, lim_contours = mygs.lim_contour, mygs.lim_contours
+    lim_copy, lims_copy = lim_contour.copy(), [contour.copy() for contour in lim_contours]
+    gs_mesh = gs_Domain()
+    gs_mesh.define_region('plasma',0.015,'plasma')
+    gs_mesh.add_polygon(create_isoflux(80,0.52,0.0,0.15,1.4,0.4),'plasma')
+    mesh_pts, mesh_lc, _ = gs_mesh.build_mesh()
+    mygs.reset()
+    mygs.settings.free_boundary = False
+    mygs.setup_model(mesh_pts, mesh_lc, order=2, F0=0.10752)
+    results['lim_kept'] = [np.array_equal(lim_contour,lim_copy)]
+    results['lim_kept'] += [np.array_equal(contour,contour_copy) for contour, contour_copy in zip(lim_contours,lims_copy)]
+    results['lim_owned'] = [contour.flags['OWNDATA'] for contour in lim_contours+mygs.lim_contours]
+    results['lim_shift'] = [mygs.lim_contour[:,0].min()-lim_copy[:,0].min(), mygs.lim_contour[:,0].max()-lim_copy[:,0].max()]
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_fixed_boundary_results_kept():
+    '''Boundary points and fluxes from `get_vfixed` and the limiter contours from `setup_model` must not change when
+    they are computed again (for a different equilibrium or model), as the Fortran arrays are freed on the next
+    call.'''
+    results = mp_run(run_fixed_results_kept_case,())
+    assert results is not None, "FAILED: error in solve!"
+    assert all(results['vfixed_kept'])
+    assert all(results['vfixed_owned'])
+    # The second call must return new values for the comparison above to be meaningful
+    assert results['vfixed_pts_diff'] == 0.0
+    assert results['vfixed_flux_diff'] > 0.1
+    assert all(results['lim_kept'])
+    assert all(results['lim_owned'])
+    assert np.allclose(results['lim_shift'],0.1,atol=1.E-3)
+
+
+def run_fixed_td_case(mp_q):
+    # Fixed-boundary model with a conducting region and a coil
+    gs_mesh = gs_Domain(rextent=1.0,zextents=[0.0,1.0])
+    gs_mesh.define_region('air',0.1,'boundary')
+    gs_mesh.define_region('plasma',0.1,'plasma')
+    gs_mesh.define_region('vv',0.1,'conductor',eta=1.E-6)
+    gs_mesh.define_region('coil',0.1,'coil')
+    gs_mesh.add_rectangle(0.4,0.4,0.2,0.2,'plasma')
+    gs_mesh.add_rectangle(0.8,0.4,0.1,0.1,'vv')
+    gs_mesh.add_rectangle(0.8,0.8,0.1,0.1,'coil')
+    mesh_pts, mesh_lc, mesh_reg = gs_mesh.build_mesh()
+    myOFT = OFT_env(nthreads=-1)
+    mygs = TokaMaker(myOFT)
+    mygs.settings.free_boundary = False
+    mygs.setup_model(mesh_pts, mesh_lc, reg=mesh_reg, cond_dict=gs_mesh.get_conductors(),
+        coil_dict=gs_mesh.get_coils(), order=2)
+    mygs.set_coil_currents({'COIL': 1.E3})
+    psi0 = mygs.vac_solve().get_psi(False)
+    mug_sim = MUGToksim(mygs)
+    calls = {
+        'compute_linear_stability': lambda: mygs.compute_linear_stability(1.E3,2),
+        'compute_wall_modes': lambda: mygs.compute_wall_modes(2),
+        'setup_td': lambda: mygs.setup_td(1.E-3,1.E-13,1.E-11),
+        'set_psi_dt': lambda: mygs.set_psi_dt(psi0,1.E-3),
+        'mugtok_setup': lambda: mug_sim.setup(1.E-3,1.E-13,1.E-11,{})
+    }
+    errors = {}
+    for name, call in calls.items():
+        try:
+            call()
+        except Exception as e:
+            errors[name] = str(e)
+        else:
+            errors[name] = ''
+    # Clearing the time step is allowed, and the rejected calls must not affect later solves
+    mygs.set_psi_dt(psi0,-1.0)
+    psi1 = mygs.vac_solve().get_psi(False)
+    mp_q.put([errors, abs(psi1-psi0).max()/abs(psi0).max()])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_fixed_boundary_td_unsupported():
+    '''Time-dependent, linear stability and wall-mode calculations raise a clear error for a fixed-boundary model'''
+    results = mp_run(run_fixed_td_case,())
+    assert results is not None, "FAILED: process died!"
+    errors, psi_diff = results
+    assert len(errors) == 5
+    for name, error in errors.items():
+        assert 'require a free-boundary model' in error, name
+    assert psi_diff < 1.E-10

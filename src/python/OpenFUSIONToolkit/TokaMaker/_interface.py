@@ -154,9 +154,10 @@ tokamaker_vac_solve = ctypes_subroutine(oftpy_lib.tokamaker_vac_solve,
 tokamaker_setup_td = ctypes_subroutine(oftpy_lib.tokamaker_setup_td,
     [c_void_p, c_double, c_double, c_double, c_bool, c_char_p])
 
-# tokamaker_eig_td(tMaker_equil_ptr,omega,neigs,eigs,eig_vecs,include_bounds,eta_plasma,pm,error_str)
+# tokamaker_eig_td(tMaker_equil_ptr,omega,neigs,eigs,eig_vecs,include_bounds,eta_plasma,nrho,rho_prof,grad_floor,flux_constraint,pm,error_str)
 tokamaker_eig_td = ctypes_subroutine(oftpy_lib.tokamaker_eig_td,
-    [c_void_p, c_double, c_int, ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,2), c_bool, c_double, c_bool, c_char_p])
+    [c_void_p, c_double, c_int, ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,2), c_bool, c_double,
+     c_int, ctypes_numpy_array(numpy.float64,2), c_double, c_bool, c_bool, c_char_p])
 
 # tokamaker_eig_wall(tMaker_ptr,neigs,eigs,eig_vecs,pm,error_str)
 tokamaker_eig_wall = ctypes_subroutine(oftpy_lib.tokamaker_eig_wall,
@@ -223,9 +224,9 @@ tokamaker_plasma_cell_fraction = ctypes_subroutine(oftpy_lib.tokamaker_plasma_ce
 tokamaker_get_refs = ctypes_subroutine(oftpy_lib.tokamaker_get_refs,
     [c_void_p, c_double_ptr_ptr, c_double_ptr_ptr, c_double_ptr_ptr, c_bool_ptr_ptr, c_double_ptr_ptr, c_double_ptr_ptr,  c_double_ptr_ptr, c_bool_ptr_ptr, c_char_p])
 
-# tokamaker_trace_surf(tMaker_ptr,psi_surf,points,npoints,error_str)
+# tokamaker_trace_surf(tMaker_equil_ptr,psi_surf,maxpoints,points,npoints,error_str)
 tokamaker_trace_surf = ctypes_subroutine(oftpy_lib.tokamaker_trace_surf,
-    [c_void_p, c_double, c_double_ptr_ptr, c_int_ptr, c_char_p])
+    [c_void_p, c_double, c_int, ctypes_numpy_array(numpy.float64,2), c_int_ptr, c_char_p])
 
 # tokamaker_trace_fl(tMaker_equil_ptr,psi_start,pt,direction,maxsteps,points,npoints,status,error_str)
 tokamaker_trace_fl = ctypes_subroutine(oftpy_lib.tokamaker_trace_fl,

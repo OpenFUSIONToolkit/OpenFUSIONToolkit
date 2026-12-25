@@ -3732,7 +3732,7 @@ end subroutine gs_source
 !! are evaluated at \f$ \max(\psi,\psi_{LCFS}) \f$ (the linear boundary differs from the contour by
 !! \f$ O(h^2) \f$). Cells wholly inside use the cell's standard rule (`whole = .TRUE.`, no points returned).
 !------------------------------------------------------------------------------
-SUBROUTINE gs_plasma_cell_rule(self,cell,psi_verts,npts,pts,wts,whole)
+SUBROUTINE gs_plasma_cell_rule(self,cell,psi_verts,npts,pts,wts,whole,nonneg)
 CLASS(gs_equil), INTENT(inout) :: self !< G-S object
 INTEGER(i4), INTENT(in) :: cell !< Cell index (plasma region)
 REAL(r8), INTENT(in) :: psi_verts(3) !< \f$ \psi \f$ at the cell's vertices
@@ -3740,6 +3740,7 @@ INTEGER(i4), INTENT(out) :: npts !< Number of points (0 if the cell has no plasm
 REAL(r8), INTENT(inout) :: pts(:,:) !< Points in logical coordinates [3,:] (size from @ref gs_cut_cell_maxpts)
 REAL(r8), INTENT(inout) :: wts(:) !< Weights, as fractions of the cell (may be negative in cells cut by a half-plane)
 LOGICAL, INTENT(out) :: whole !< Whole cell is plasma: use the cell's standard rule
+LOGICAL, OPTIONAL, INTENT(in) :: nonneg !< Use only non-negative weights? (see @ref gs_cut_cell_rule, default: false)
 INTEGER(i4) :: nplanes,status
 REAL(r8) :: dv(3),hv(3,max_xpoints+1)
 npts=0
@@ -3747,7 +3748,7 @@ CALL gs_plasma_cell_planes(self,cell,psi_verts,dv,nplanes,hv,status)
 whole=(status==1)
 IF(status/=0)RETURN
 CALL gs_cut_cell_rule(self%device%fe_rep%quad%np,self%device%fe_rep%quad%pts,self%device%fe_rep%quad%wts, &
-  dv,nplanes,hv,npts,pts,wts)
+  dv,nplanes,hv,npts,pts,wts,nonneg)
 END SUBROUTINE gs_plasma_cell_rule
 !------------------------------------------------------------------------------
 !> Functions bounding the plasma part of a plasma-region cell (see @ref gs_plasma_cell_rule)
@@ -3899,8 +3900,11 @@ END SUBROUTINE gs_plasma_rule_setup
 !!
 !! With the point test these are the cell's standard rule; with cut cells they are those of
 !! @ref gs_plasma_cell_rule (the standard rule for cells wholly inside).
+!!
+!! @note Weights may be negative in cells cut by an X-point half-plane. Each new call should decide whether its
+!! integrand needs `nonneg` (see \ref doc_gs_main_lcfs_weights)
 !------------------------------------------------------------------------------
-SUBROUTINE gs_plasma_cell_quad(self,cell,rule,psi_vals,cut_pts,cut_wts,nq,qpts,qwts)
+SUBROUTINE gs_plasma_cell_quad(self,cell,rule,psi_vals,cut_pts,cut_wts,nq,qpts,qwts,nonneg)
 CLASS(gs_equil), INTENT(inout) :: self !< G-S object
 INTEGER(i4), INTENT(in) :: cell !< Cell index (plasma region)
 INTEGER(i4), INTENT(in) :: rule !< Rule in effect (from @ref gs_plasma_rule_setup)
@@ -3910,13 +3914,14 @@ REAL(r8), TARGET, INTENT(inout) :: cut_wts(:) !< Weight storage [maxpts]
 INTEGER(i4), INTENT(out) :: nq !< Number of points (0 if the cell has no plasma)
 REAL(r8), POINTER, INTENT(out) :: qpts(:,:) !< Points in logical coordinates [3,nq]
 REAL(r8), POINTER, INTENT(out) :: qwts(:) !< Weights (fractions of the cell) [nq]
+LOGICAL, OPTIONAL, INTENT(in) :: nonneg !< Use only non-negative weights? (see @ref gs_cut_cell_rule, default: false)
 LOGICAL :: whole
 nq=self%device%fe_rep%quad%np
 qpts=>self%device%fe_rep%quad%pts
 qwts=>self%device%fe_rep%quad%wts
 SELECT CASE(rule)
 CASE(gs_lcfs_cut_cells)
-  CALL gs_plasma_cell_rule(self,cell,psi_vals(self%device%fe_rep%mesh%lc(:,cell)),nq,cut_pts,cut_wts,whole)
+  CALL gs_plasma_cell_rule(self,cell,psi_vals(self%device%fe_rep%mesh%lc(:,cell)),nq,cut_pts,cut_wts,whole,nonneg)
   IF(whole)THEN
     nq=self%device%fe_rep%quad%np
   ELSE
@@ -3952,11 +3957,17 @@ END FUNCTION gs_cut_cell_maxpts
 !!   \f$ R \f$. The integral over \f$ K' \f$ is taken as \f$ w (I_K - C_R) + (1-w) C_{K'} \f$, with
 !!   \f$ w = |K'|/|K| \f$ and \f$ C \f$ the rule on the triangles joining a polygon's area centroid to
 !!   its edges (unchanged by relabeling or repeated vertices). It is continuous as \f$ R \f$ vanishes
-!!   (\f$ w \to 1 \f$) and as \f$ K' \f$ vanishes (\f$ w \to 0 \f$); weights may then be negative.
+!!   (\f$ w \to 1 \f$) and as \f$ K' \f$ vanishes (\f$ w \to 0 \f$); weights may then be negative
+!!   (see \ref doc_gs_main_lcfs_weights for when this matters).
+!!
+!! With `nonneg` the integral over \f$ K' \f$ is \f$ C_{K'} \f$ alone. All weights are then non-negative (as in all
+!! OFT triangle rules up to order 11) and the rule is exact to the same order, but it is not continuous as a
+!! half-plane enters a cell. Use it where the sign of the integrand must be kept, eg. for a matrix that must be
+!! positive semi-definite, or where the integrand varies strongly within a cell (see \ref doc_gs_main_lcfs_weights).
 !!
 !! Weights are fractions of the cell (the cell's rule sums to one).
 !------------------------------------------------------------------------------
-SUBROUTINE gs_cut_cell_rule(nq,qpts,qwts,dv,nplanes,hv,npts,pts,wts)
+SUBROUTINE gs_cut_cell_rule(nq,qpts,qwts,dv,nplanes,hv,npts,pts,wts,nonneg)
 INTEGER(i4), INTENT(in) :: nq !< Number of points in the cell rule
 REAL(r8), INTENT(in) :: qpts(:,:) !< Cell rule points in logical (barycentric) coordinates [3,nq]
 REAL(r8), INTENT(in) :: qwts(:) !< Cell rule weights [nq]
@@ -3966,10 +3977,14 @@ REAL(r8), INTENT(in) :: hv(:,:) !< Half-plane function values at the cell's vert
 INTEGER(i4), INTENT(out) :: npts !< Number of points (0 if the region is empty)
 REAL(r8), INTENT(inout) :: pts(:,:) !< Points in logical coordinates [3,:]
 REAL(r8), INTENT(inout) :: wts(:) !< Weights, fractions of the cell [:]
+LOGICAL, OPTIONAL, INTENT(in) :: nonneg !< Use only non-negative weights, giving up continuity? (default: false)
+LOGICAL :: positive
 INTEGER(i4), PARAMETER :: maxv=32
 REAL(r8), PARAMETER :: area_tol=1.d-14
 INTEGER(i4) :: i,j,k,np,nk,nr
 REAL(r8) :: poly(3,maxv),kept(3,maxv),rem(3,maxv),pv(maxv),area_old,area_new,w
+positive=.FALSE.
+IF(PRESENT(nonneg))positive=nonneg
 npts=0
 !---Clip the cell by dv and triangulate from the first kept vertex
 np=3
@@ -3999,12 +4014,17 @@ DO j=1,nplanes
     npts=0 ! Nothing left (continuous: w and C_K' vanish together)
     RETURN
   END IF
-  pv(1:np)=-pv(1:np)
-  CALL clip_poly(np,poly,pv,nr,rem)
-  w=area_new/area_old
-  wts(1:npts)=w*wts(1:npts)
-  IF(nr>=3)CALL add_centroid_fan(nr,rem,-w)
-  CALL add_centroid_fan(nk,kept,1.d0-w)
+  IF(positive)THEN ! Rule on the kept part only
+    npts=0
+    CALL add_centroid_fan(nk,kept,1.d0)
+  ELSE
+    pv(1:np)=-pv(1:np)
+    CALL clip_poly(np,poly,pv,nr,rem)
+    w=area_new/area_old
+    wts(1:npts)=w*wts(1:npts)
+    IF(nr>=3)CALL add_centroid_fan(nr,rem,-w)
+    CALL add_centroid_fan(nk,kept,1.d0-w)
+  END IF
   np=nk
   poly(:,1:np)=kept(:,1:np)
 END DO
@@ -6404,11 +6424,12 @@ IF(.NOT.ASSOCIATED(mat))THEN
     dense_flag(bc_nodes(1)%v)=1
     !---Add dense blocks
     CALL graph_add_dense_blocks(graph1,graph2,dense_flag,bc_nodes)
+    IF(nnonaxi>0)DEALLOCATE(graph1%kr,graph1%lc) ! Graph with non-continuous regions only (replaced in `graph2`)
     NULLIFY(graph1%kr,graph1%lc)
     graph1%nnz=graph2%nnz
     graph1%kr=>graph2%kr
     graph1%lc=>graph2%lc
-    DEALLOCATE(dense_flag)
+    DEALLOCATE(dense_flag,bc_nodes)
   END IF
   !---Add coil blocks
   IF((dt_in>0.d0).AND.(self%ncoils>0))THEN
@@ -6430,6 +6451,9 @@ IF(.NOT.ASSOCIATED(mat))THEN
   CALL oft_lag_vec%delete
   DEALLOCATE(oft_lag_vec)
   NULLIFY(graphs(1,1)%g)
+  !---Free graph with dense blocks, if used (otherwise `graph1` points to the graph of the FE representation)
+  NULLIFY(graph1%kr,graph1%lc)
+  IF(ASSOCIATED(graph2%kr))DEALLOCATE(graph2%kr,graph2%lc)
   IF((dt_in>0.d0).AND.(self%ncoils>0))THEN
     DEALLOCATE(graphs(2,1)%g%kr,graphs(2,1)%g%lc)
     DEALLOCATE(graphs(1,2)%g%kr,graphs(1,2)%g%lc)
