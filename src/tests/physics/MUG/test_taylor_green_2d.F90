@@ -59,6 +59,7 @@ USE oft_base
 USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct_surf
 !
+USE oft_stitching, ONLY: oft_global_stitch
 USE oft_la_base, ONLY: oft_vector, oft_matrix
 USE oft_solver_base, ONLY: oft_solver
 USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre
@@ -247,6 +248,8 @@ mhd_sim%ittarget=ittarget
 oft_env%pm=pm
 
 CALL mhd_sim%run_simulation()
+!---Default pressure condition must be the same for all copies of a node (between processes and periodic images)
+CALL check_pressure_bc()
 
 !---------------------------------------------------------------------------
 ! Compare to the analytic solution at the final time
@@ -312,6 +315,20 @@ CLOSE(io_unit)
 
 !---Finalize environment
 CALL oft_finalize
-
-
+CONTAINS
+!---------------------------------------------------------------------------
+! Check that one pressure node is fixed, and that all copies of it are flagged
+!---------------------------------------------------------------------------
+SUBROUTINE check_pressure_bc()
+REAL(r8), ALLOCATABLE :: flagged(:),copies(:)
+ALLOCATE(flagged(oft_blagrange_p%ne),copies(oft_blagrange_p%ne))
+flagged=MERGE(1.d0,0.d0,mhd_sim%T_bc)
+copies=1.d0
+CALL oft_global_stitch(oft_blagrange_p%linkage,flagged,1)
+CALL oft_global_stitch(oft_blagrange_p%linkage,copies,1)
+IF(oft_mpi_and(.NOT.ANY(flagged>0.5d0)))CALL oft_abort('No fixed pressure node','check_pressure_bc',__FILE__)
+IF(.NOT.oft_mpi_and(.NOT.ANY((flagged>0.5d0).AND.(flagged<copies-0.5d0)))) &
+  CALL oft_abort('Pressure BC differs between copies of a node','check_pressure_bc',__FILE__)
+DEALLOCATE(flagged,copies)
+END SUBROUTINE check_pressure_bc
 END PROGRAM test_taylor_green_2d
