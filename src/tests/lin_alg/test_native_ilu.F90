@@ -145,7 +145,8 @@ SELECT CASE(case_id)
     CALL test_refactor()
     CALL test_pivots()
     CALL test_shift()
-    CALL test_copy()
+    CALL test_copy(.FALSE.)
+    CALL test_copy(.TRUE.)
     CALL test_no_pattern()
     CALL test_no_pattern_rebuild('native')
     CALL test_nrg_unset()
@@ -194,7 +195,8 @@ SELECT CASE(case_id)
     local_pkg='mkl'
     CALL test_exact()
     CALL test_refactor()
-    CALL test_copy()
+    CALL test_copy(.FALSE.)
+    CALL test_copy(.TRUE.)
     CALL test_no_pattern()
     CALL test_no_pattern_rebuild('mkl')
   CASE(11)
@@ -480,12 +482,14 @@ CALL check('Shifted ILU(0) does not solve original matrix',rel_resid(A,u%v,g%v)>
 CALL ilu%delete
 CALL free_mat(A); CALL free_mat(As); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_shift
-! Copies of a factored solver (as made by block-Jacobi with ALLOCATE(source=)) are independent
-SUBROUTINE test_copy()
+! Copies of a factored solver (as made by block-Jacobi with ALLOCATE(source=)) are independent.
+! For a matrix without a pattern this includes the index arrays and schedules held by the solver
+SUBROUTINE test_copy(no_pattern)
+LOGICAL, INTENT(in) :: no_pattern
 TYPE(oft_native_matrix), POINTER :: A
 TYPE(oft_native_vector), POINTER :: u,g
 CLASS(oft_solver), POINTER :: ilu,ilu_copy
-A=>make_banded(40,1,1.d0)
+A=>make_banded(40,1,1.d0,no_pattern=no_pattern)
 u=>make_vec(40); g=>make_vec(40)
 CALL fill_rhs(g)
 ALLOCATE(oft_ilusolver::ilu)
@@ -2014,7 +2018,8 @@ DO k=1,ncfg
     WRITE(*,'(A,A8,A5,ES9.1,F6.0,I5,3ES12.3,F17.3,I11)')'ILU comparison: ',pkgs(k), &
       MERGE('FP32','FP64',precs(k)),dtols(k),ffacs(k),milus(k), &
       tfirst,tfactor,tsolve,REAL(ilu%nnz_factor,r8)/REAL(A_native%nnz,r8),nits
-    WRITE(io_unit,*)k,tfirst,tfactor,tsolve,ilu%nnz_factor,nits
+    ! Explicit format, as some compilers (eg. nvfortran) wrap list-directed output at 80 columns
+    WRITE(io_unit,'(I6,3ES16.6,I20,I12)')k,tfirst,tfactor,tsolve,ilu%nnz_factor,nits
   END IF
   NULLIFY(linv%pre)
   CALL linv%delete
