@@ -916,15 +916,23 @@ END IF
 end subroutine mf_mat_setup
 !------------------------------------------------------------------------------
 !> Update linearization point for matrix-free Jacobian
+!!
+!! @note `fa` must be the unmodified result of applying `self%f` to `a` with its current
+!! settings (eg. time step). If it is not passed, the function is evaluated here.
 !------------------------------------------------------------------------------
-subroutine mf_mat_update(self,a)
+subroutine mf_mat_update(self,a,fa)
 class(oft_mf_matrix), intent(inout) :: self !< Matrix object
 class(oft_vector), intent(inout) :: a !< New linearization point
+class(oft_vector), optional, intent(inout) :: fa !< Known function value "F(a)" (optional)
 integer(i4) :: i,nslice,ierr
 real(r8) :: umin
 real(r8), pointer :: vals(:)
 CALL self%u0%copy(a)
-CALL self%f%apply(self%u0,self%f0)
+IF(PRESENT(fa))THEN
+  CALL self%f0%copy(fa)
+ELSE
+  CALL self%f%apply(self%u0,self%f0)
+END IF
 END SUBROUTINE mf_mat_update
 !------------------------------------------------------------------------------
 !> Cleanup internal storage and reset defaults

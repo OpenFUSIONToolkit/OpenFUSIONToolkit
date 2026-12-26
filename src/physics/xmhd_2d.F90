@@ -310,7 +310,8 @@ nksolver%its=30
 nksolver%atol=self%nl_tol
 nksolver%rtol=1.d-20 ! Disable relative tolerance
 IF(self%mfnk)THEN
-  nksolver%J_update=>mfnk_update
+  !---The matrix-free operator differences `nksolver%A` itself, so the value from the Newton solver is reused
+  nksolver%J_update_fval=>mfnk_update
   nksolver%up_freq=1
 ELSE
   nksolver%J_update=>update_jacobian
@@ -359,7 +360,7 @@ DO i=1,self%nsteps
   IF(ABS(1.d0-self%jac_dt/pre_jac_dt)>0.1d0)npre=0
   IF((.NOT.self%mfnk).OR.MOD(npre,self%pre_freq)==0)THEN
     CALL update_jacobian(u)
-    CALL solver%pre%update(.TRUE.)
+    CALL solver%pre%update(.FALSE.) ! Sparsity pattern is fixed, symbolic steps are only done once
     pre_jac_dt=self%jac_dt
   END IF
   !
@@ -560,7 +561,7 @@ DO i=1,self%nsteps
     IF(i==2)THEN
       self%jac_dt=self%dt*2.d0/3.d0
       CALL build_jacobian(self,self%u0)
-      CALL solver%pre%update(.TRUE.)
+      CALL solver%pre%update(.FALSE.) ! Sparsity pattern is fixed, symbolic steps are only done once
     END IF
     CALL un2%add(-1.d0,4.d0,un1)
     CALL un2%scale(1.d0/3.d0)
@@ -1774,10 +1775,11 @@ END SUBROUTINE jac_finalize
 !---------------------------------------------------------------------------
 !> Update matrix-free Jacobian on all levels with new solution
 !---------------------------------------------------------------------------
-subroutine mfnk_update(uin)
+subroutine mfnk_update(uin,fin)
 class(oft_vector), target, intent(inout) :: uin !< Current field
+class(oft_vector), target, intent(inout) :: fin !< Non-linear function evaluated at `uin`
 IF(oft_debug_print(1))write(*,*)'Updating 2D MUG MF-Jacobian'
-CALL current_sim%mf_mat%update(uin)
+CALL current_sim%mf_mat%update(uin,fin)
 END SUBROUTINE mfnk_update
 !---------------------------------------------------------------------------
 !> Update Jacobian matrices on all levels with new solution

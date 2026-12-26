@@ -222,8 +222,8 @@ ELSE
   linv_pre_lu%distributed=dist_lu
   linv_pre_lu%single_prec=single_prec
   linv_pre_lu%row_perm=row_perm
-  !---Distributed factorization must perform full setup even if not requested
-  IF(dist_lu.AND.(oft_env%nprocs>1))CALL linv_pre_lu%update(.FALSE.)
+  !---First factorization must perform full setup even if not requested
+  IF(dist_lu)CALL linv_pre_lu%update(.FALSE.)
   SELECT CASE(sol_type)
     CASE(1)
       linv_pre_lu%package='super'
