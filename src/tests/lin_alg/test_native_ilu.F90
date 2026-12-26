@@ -2018,7 +2018,8 @@ DO k=1,ncfg
     WRITE(*,'(A,A8,A5,ES9.1,F6.0,I5,3ES12.3,F17.3,I11)')'ILU comparison: ',pkgs(k), &
       MERGE('FP32','FP64',precs(k)),dtols(k),ffacs(k),milus(k), &
       tfirst,tfactor,tsolve,REAL(ilu%nnz_factor,r8)/REAL(A_native%nnz,r8),nits
-    WRITE(io_unit,*)k,tfirst,tfactor,tsolve,ilu%nnz_factor,nits
+    ! Explicit format, as some compilers (eg. nvfortran) wrap list-directed output at 80 columns
+    WRITE(io_unit,'(I6,3ES16.6,I20,I12)')k,tfirst,tfactor,tsolve,ilu%nnz_factor,nits
   END IF
   NULLIFY(linv%pre)
   CALL linv%delete
