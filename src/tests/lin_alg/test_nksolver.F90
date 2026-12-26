@@ -360,13 +360,15 @@ CALL oft_finalize
 CONTAINS
 
 ! Solve with a matrix-free Jacobian that evaluates the function at each update, and again
-! reusing the value from the Newton loop. Both must follow the same path bit for bit.
+! reusing the value from the Newton loop. Both must follow the same path, bit for bit with one
+! thread. Threaded reductions are not repeatable, so allow for round-off with more threads.
 SUBROUTINE check_mf_reuse
 TYPE(oft_nksolver) :: mf_nksolver
 TYPE(oft_native_gmres_solver), TARGET :: mf_solver
 TYPE(nl_rd_op), TARGET :: newton_op
 CLASS(oft_vector), POINTER :: u_mf,u_fval
 INTEGER(i4) :: its_mf(2),its_fval(2),nnewton
+REAL(r8) :: diff_fval,diff_tol
 CALL u_fixed%new(u_mf)
 CALL u_fixed%new(u_fval)
 CALL nl_mfmat%setup(u_mf,nl_op)
@@ -419,8 +421,11 @@ IF(ANY(its_fval/=its_mf).OR.(nl_nupdate/=nupdate_mf).OR.(newton_op%napply/=nnewt
   nfail=nfail+1
 END IF
 CALL diff%add(0.d0,1.d0,u_fval,-1.d0,u_mf)
-IF(diff%dot(diff)/=0.d0)THEN
-  IF(oft_env%head_proc)WRITE(*,*)'FAIL: Different solution with reused function value',SQRT(diff%dot(diff))
+diff_fval=SQRT(diff%dot(diff))
+diff_tol=0.d0
+IF(oft_env%nthreads>1)diff_tol=1.d-12*SQRT(u_mf%dot(u_mf))
+IF(diff_fval>diff_tol)THEN
+  IF(oft_env%head_proc)WRITE(*,*)'FAIL: Different solution with reused function value',diff_fval,diff_tol
   nfail=nfail+1
 END IF
 IF(neval_fval/=neval_mf-nupdate_mf)THEN

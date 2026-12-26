@@ -80,8 +80,8 @@ def test_nksolver_ew(petsc_flag):
     GMRES tolerances and opt-in Eisenstat-Walker Choice 2 forcing on a single process.
     Verifies identical nonlinear convergence, strictly fewer total linear iterations with
     EW forcing, and restoration of J_inv tolerances on converged and max-iteration exits. The native cases
-    also verify that matrix-free Jacobian updates reusing the Newton function value give a bitwise
-    identical solution with one evaluation less per update.'''
+    also verify that matrix-free Jacobian updates reusing the Newton function value give the same
+    solution (bitwise with one thread) with one evaluation less per update.'''
     assert run_nksolver(petsc=petsc_flag, nprocs=1)
 
 
@@ -92,6 +92,6 @@ def test_nksolver_ew_mpi(petsc_flag):
     GMRES tolerances and opt-in Eisenstat-Walker Choice 2 forcing across 2 MPI ranks.
     Verifies identical nonlinear convergence, strictly fewer total linear iterations with
     EW forcing, and restoration of J_inv tolerances on converged and max-iteration exits. The native cases
-    also verify that matrix-free Jacobian updates reusing the Newton function value give a bitwise
-    identical solution with one evaluation less per update.'''
+    also verify that matrix-free Jacobian updates reusing the Newton function value give the same
+    solution (bitwise with one thread) with one evaluation less per update.'''
     assert run_nksolver(petsc=petsc_flag, nprocs=2)
