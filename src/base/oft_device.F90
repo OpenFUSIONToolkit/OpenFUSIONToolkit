@@ -49,6 +49,10 @@ PRIVATE
 !! @ref oft_dev_create, @ref oft_dev_delete and @ref oft_dev_reset, one of which must be
 !! called before any other use. Call @ref oft_dev_to_host on the original before copying
 !! host values.
+!!
+!! Copies are detected from the address of this object, so it must stay at one address while
+!! it has a device copy. Use it as a component of an object with the `TARGET` or `POINTER`
+!! attribute, or as a variable with the `TARGET` attribute.
 !------------------------------------------------------------------------------
 TYPE, PUBLIC :: oft_dev_array
   LOGICAL :: enabled = .FALSE. !< Array has a device copy

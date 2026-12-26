@@ -88,7 +88,7 @@ END SUBROUTINE k_scale_ind
 ! Offload is disabled: no device copies, and all calls leave the host array alone
 SUBROUTINE test_disabled
 REAL(r8), POINTER, CONTIGUOUS :: v(:)
-TYPE(oft_dev_array) :: dev
+TYPE(oft_dev_array), TARGET :: dev
 ALLOCATE(v(10)); v=1.d0
 CALL check(.NOT.oft_dev_use(1000000),'offload used while disabled')
 CALL oft_dev_create(dev,v)
@@ -107,7 +107,7 @@ END SUBROUTINE test_disabled
 SUBROUTINE test_coherence
 INTEGER(i4), PARAMETER :: n = 5000
 REAL(r8), POINTER, CONTIGUOUS :: x(:),y(:),xd(:),yd(:)
-TYPE(oft_dev_array) :: xdev,ydev
+TYPE(oft_dev_array), TARGET :: xdev,ydev
 CALL check(oft_dev_use(oft_env%gpu_min_size),'size at the limit is not offloaded')
 CALL check(.NOT.oft_dev_use(oft_env%gpu_min_size-1),'size below the limit is offloaded')
 ALLOCATE(x(n),y(n)); x=1.d0; y=-1.d0
@@ -191,7 +191,7 @@ INTEGER(i4) :: i
 INTEGER(i4), POINTER, CONTIGUOUS :: ind(:),indd(:)
 COMPLEX(c8), POINTER, CONTIGUOUS :: z(:),zd(:)
 REAL(r8), POINTER, CONTIGUOUS :: e(:),ed(:)
-TYPE(oft_dev_array) :: idev,zdev,edev
+TYPE(oft_dev_array), TARGET :: idev,zdev,edev
 ALLOCATE(ind(n),z(n))
 ind=[(n+1-i,i=1,n)]
 z=[(CMPLX(i,-i,c8),i=1,n)]
@@ -226,7 +226,7 @@ END SUBROUTINE test_types
 SUBROUTINE test_copy
 INTEGER(i4), PARAMETER :: n = 50
 REAL(r8), POINTER, CONTIGUOUS :: vd(:)
-CLASS(test_obj), ALLOCATABLE :: a,b,c
+CLASS(test_obj), ALLOCATABLE, TARGET :: a,b,c
 ALLOCATE(a)
 ALLOCATE(a%v(n)); a%v=1.d0
 CALL oft_dev_create(a%dev,a%v)
@@ -291,7 +291,7 @@ FUNCTION thread_cycle(n,i) RESULT(passed)
 INTEGER(i4), INTENT(in) :: n,i
 LOGICAL :: passed
 REAL(r8), POINTER, CONTIGUOUS :: v(:),vd(:)
-TYPE(oft_dev_array) :: dev
+TYPE(oft_dev_array), TARGET :: dev
 ALLOCATE(v(n)); v=REAL(i,r8)
 CALL oft_dev_create(dev,v)
 CALL oft_dev_to_device(dev)
@@ -308,7 +308,7 @@ SUBROUTINE test_stale
 INTEGER(i4), PARAMETER :: n = 20
 INTEGER(i4), POINTER, CONTIGUOUS :: ind(:)
 REAL(r8), POINTER, CONTIGUOUS :: v(:),vd(:),res(:)
-TYPE(oft_dev_array) :: dev,idev
+TYPE(oft_dev_array), TARGET :: dev,idev
 ALLOCATE(v(n),res(n),ind(n)); v=1.d0; ind=1
 CALL oft_dev_create(dev,v)
 CALL oft_dev_create(idev,ind)
@@ -337,7 +337,7 @@ END SUBROUTINE test_stale
 SUBROUTINE test_misuse(test_id)
 INTEGER(i4), INTENT(in) :: test_id
 REAL(r8), POINTER, CONTIGUOUS :: vd(:)
-CLASS(test_obj), ALLOCATABLE :: a,b
+CLASS(test_obj), ALLOCATABLE, TARGET :: a,b
 ALLOCATE(a)
 ALLOCATE(a%v(10)); a%v=1.d0
 IF(test_id==5)CALL oft_dev_get(a%dev,vd) ! No device copy
