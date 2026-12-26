@@ -372,7 +372,7 @@ USE oft_base
 USE oft_mesh_cube, ONLY: mesh_cube_id
 USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct
-USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_value, ieee_quiet_nan
+USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_value, ieee_quiet_nan, ieee_is_finite
 USE oft_la_base, ONLY: oft_vector, oft_cvector, oft_matrix, oft_vector_ptr, oft_cvector_ptr, &
   OFT_ACCESS_READ, OFT_ACCESS_WRITE, OFT_ACCESS_READWRITE, OFT_ACCESS_ACCUMULATE
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_vector, oft_native_cvector, &
@@ -415,6 +415,7 @@ IF(check_abort/='none')THEN
   CALL test_collapse_abort(check_abort)
   CALL oft_finalize
 END IF
+CALL test_helpers()
 CALL test_ops()
 CALL test_access()
 CALL test_multi()
@@ -436,11 +437,11 @@ END IF
 !---Finalize enviroment
 CALL oft_finalize
 CONTAINS
-! Check relative agreement of two values and record failures
+! Check relative agreement of two values and record failures (including values that are not finite)
 SUBROUTINE check(name,val,ref)
 CHARACTER(LEN=*), INTENT(in) :: name
 REAL(r8), INTENT(in) :: val,ref
-IF(ABS(val-ref)>tol*MAX(ABS(ref),1.d0))THEN
+IF(.NOT.(ABS(val-ref)<=tol*MAX(ABS(ref),1.d0)))THEN
   nfail=nfail+1
   IF(oft_env%head_proc)WRITE(*,'(3A,2ES25.16)')'FAILED: ',name,' ',val,ref
 ELSE
@@ -470,7 +471,8 @@ ELSE
   IF(oft_env%head_proc)WRITE(*,'(3A,ES25.16)')'PASSED: ',name,' ',diff
 END IF
 END SUBROUTINE check_ulp
-! Global maximum of |x_i - y_i| over all local entries (including shared entries)
+! Global maximum of |x_i - y_i| over all local entries (including shared entries), or a huge value if any
+! entry on any process is not finite (which could otherwise be lost in the maximum)
 FUNCTION maxdiff(x,y) RESULT(d)
 CLASS(oft_vector), INTENT(inout) :: x,y
 REAL(r8) :: d
@@ -480,11 +482,12 @@ CALL x%borrow_local(xv,OFT_ACCESS_READ)
 CALL y%borrow_local(yv,OFT_ACCESS_READ)
 d=0.d0
 IF(x%n>0)d=MAXVAL(ABS(xv-yv))
+IF(.NOT.(ALL(ieee_is_finite(xv)).AND.ALL(ieee_is_finite(yv))))d=HUGE(1.d0)
 CALL x%release_local(xv,OFT_ACCESS_READ,.FALSE.)
 CALL y%release_local(yv,OFT_ACCESS_READ,.FALSE.)
 d=oft_mpi_max(d)
 END FUNCTION maxdiff
-! Global maximum of |x_i - y_i| over all local entries (complex)
+! Global maximum of |x_i - y_i| over all local entries (complex), see `maxdiff`
 FUNCTION cmaxdiff(x,y) RESULT(d)
 CLASS(oft_cvector), INTENT(inout) :: x,y
 REAL(r8) :: d
@@ -494,6 +497,8 @@ CALL x%borrow_local(xv,OFT_ACCESS_READ)
 CALL y%borrow_local(yv,OFT_ACCESS_READ)
 d=0.d0
 IF(x%n>0)d=MAXVAL(ABS(xv-yv))
+IF(.NOT.(ALL(ieee_is_finite(REAL(xv,r8)).AND.ieee_is_finite(AIMAG(xv))).AND. &
+  ALL(ieee_is_finite(REAL(yv,r8)).AND.ieee_is_finite(AIMAG(yv)))))d=HUGE(1.d0)
 CALL x%release_local(xv,OFT_ACCESS_READ,.FALSE.)
 CALL y%release_local(yv,OFT_ACCESS_READ,.FALSE.)
 d=oft_mpi_max(d)
@@ -524,19 +529,67 @@ REAL(r8), INTENT(in) :: a,b
 REAL(r8) :: v
 v=SIN(a*REAL(ig,r8))+b
 END FUNCTION gval
+! Check the helpers used by the other tests: values set by `fill` for a vector with several fields, and
+! detection of a single value that is not finite, on any process and in either vector
+SUBROUTINE test_helpers()
+INTEGER(i4) :: k,n,nerr
+REAL(r8) :: d(3)
+REAL(r8), POINTER, DIMENSION(:) :: vals
+CLASS(oft_vector), POINTER :: x,y
+CLASS(oft_afem_type), POINTER :: lag
+lag=>ML_oft_lagrange%current_level
+CALL ML_oft_vlagrange%vec_create(x)
+CALL ML_oft_vlagrange%vec_create(y)
+CALL fill(x,0.37d0,0.1d0)
+n=lag%ne
+nerr=0
+DO k=1,3
+  NULLIFY(vals)
+  CALL x%get_local(vals,k)
+  IF(SIZE(vals)/=n)nerr=nerr+1
+  IF(vals(1)/=gval((k-1)*lag%global%ne+lag%global%le(1),0.37d0,0.1d0))nerr=nerr+1
+  IF(vals(n)/=gval((k-1)*lag%global%ne+lag%global%le(n),0.37d0,0.1d0))nerr=nerr+1
+  DEALLOCATE(vals)
+END DO
+CALL check_exact('Values of all fields set by fill',REAL(oft_mpi_sum(nerr),r8),0.d0)
+CALL check_exact('Shared values set by fill',inconsistency(x),0.d0)
+!---Inject NaN on the last process only (in an entry that is not shared, as shared values are set by their owner)
+CALL y%add(0.d0,1.d0,x)
+d(1)=maxdiff(x,y)
+NULLIFY(vals)
+CALL y%get_local(vals)
+IF(oft_env%rank==oft_env%nprocs-1)THEN
+  DO k=1,n
+    IF(ANY(lag%linkage%lbe==k))CYCLE
+    vals(k)=ieee_value(1.d0,ieee_quiet_nan)
+    EXIT
+  END DO
+END IF
+CALL y%restore_local(vals)
+DEALLOCATE(vals)
+d(2)=maxdiff(x,y)
+d(3)=maxdiff(y,x)
+CALL check_exact('Difference of equal vectors',d(1),0.d0)
+CALL check_exact('NaN detected in either vector',MINVAL(d(2:3)),HUGE(1.d0))
+CALL x%delete
+CALL y%delete
+DEALLOCATE(x,y)
+END SUBROUTINE test_helpers
 ! Reproducible complex values from the global index of each local entry, set without
 ! stitching (complex vector seams are not supported in parallel)
 SUBROUTINE cfill(x,a,b)
 CLASS(oft_cvector), INTENT(inout) :: x
 REAL(r8), INTENT(in) :: a,b
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
-INTEGER(i4) :: i
+INTEGER(i4) :: i,k
 INTEGER(i8) :: ig
 NULLIFY(vals)
 CALL x%borrow_local(vals,OFT_ACCESS_WRITE)
-DO i=1,x%n
-  ig=x%map(1)%offsetg+x%map(1)%lge(i)
-  vals(i)=CMPLX(gval(ig,a,b),gval(ig,b+0.3d0,-a),c8)
+DO k=1,x%nblocks
+  DO i=1,x%map(k)%n
+    ig=x%map(k)%offsetg+x%map(k)%lge(i)
+    vals(x%map(k)%offset+i)=CMPLX(gval(ig,a,b),gval(ig,b+0.3d0,-a),c8)
+  END DO
 END DO
 CALL x%release_local(vals,OFT_ACCESS_WRITE,.FALSE.)
 END SUBROUTINE cfill
@@ -545,11 +598,13 @@ SUBROUTINE fill(x,a,b)
 CLASS(oft_vector), INTENT(inout) :: x
 REAL(r8), INTENT(in) :: a,b
 REAL(r8), POINTER, DIMENSION(:) :: vals
-INTEGER(i4) :: i
+INTEGER(i4) :: i,k
 NULLIFY(vals)
 CALL x%get_local(vals)
-DO i=1,x%n
-  vals(i)=SIN(a*REAL(x%map(1)%offsetg+x%map(1)%lge(i),r8))+b
+DO k=1,x%nblocks
+  DO i=1,x%map(k)%n
+    vals(x%map(k)%offset+i)=gval(x%map(k)%offsetg+x%map(k)%lge(i),a,b)
+  END DO
 END DO
 CALL x%restore_local(vals)
 DEALLOCATE(vals)
@@ -1750,7 +1805,7 @@ TYPE(oft_schwarz_precond), TARGET :: sw
 TYPE(oft_bjprecond), TARGET :: bj
 TYPE(oft_ilusolver), TARGET :: ilu
 CLASS(oft_vector), POINTER :: rhs,res
-REAL(r8) :: rnorm
+REAL(r8) :: rnorm,bnorm
 CALL b%new(rhs)
 CALL b%new(res)
 CALL rhs%add(0.d0,1.d0,b)
@@ -1767,7 +1822,9 @@ CALL x%set(0.d0)
 CALL linv%apply(x,rhs)
 CALL op%apply(x,res)
 CALL res%add(-1.d0,1.d0,b)
-rnorm=SQRT(res%dot(res)/b%dot(b))
+bnorm=b%dot(b)
+IF(.NOT.(ieee_is_finite(bnorm).AND.(bnorm>0.d0)))CALL oft_abort('Invalid right-hand side','solve_nested',__FILE__)
+rnorm=SQRT(res%dot(res)/bnorm)
 CALL check('Nested Schwarz residual',rnorm,0.d0)
 IF(oft_env%head_proc)WRITE(*,*)'Nested Schwarz iterations = ',linv%cits
 CALL linv%delete
@@ -1837,7 +1894,7 @@ DO i=1,F%nr
   DO j=F%kr(i),F%kr(i+1)-1
     IF(k<A%kr(i+1))THEN
       IF(A%lc(k)==F%lc(j))THEN
-        IF(ABS(mf(j)-mc(k))>tol)nerr=nerr+1
+        IF(.NOT.(ABS(mf(j)-mc(k))<=tol))nerr=nerr+1
         k=k+1
         CYCLE
       END IF

@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
+import math
 import os
 import sys
 import pytest
@@ -71,12 +72,19 @@ def validate_result(iteration_count,converged_error):
             print("  Actual =   {0}".format(its_test))
             return False
     error_test = float(fid.readline())
-    if abs(converged_error-error_test) > 1.E-6:
+    if not (math.isfinite(error_test) and abs(converged_error-error_test) <= 1.E-6):
         print("FAILED: Residual error incorrect!")
         print("  Expected = {0}".format(converged_error))
         print("  Actual =   {0}".format(error_test))
         return False
     return True
+
+@pytest.mark.parametrize("error,valid", (("1.0", True), ("1.1", False), ("NaN", False), ("Inf", False)))
+def test_validate_result(tmp_path, monkeypatch, error, valid):
+    '''Results that are not finite are rejected, as well as results that differ from the reference.'''
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'xml.results').write_text('10\n{0}\n'.format(error))
+    assert validate_result(10, 1.0) == valid
 
 #============================================================================
 # Test runner for base test case
