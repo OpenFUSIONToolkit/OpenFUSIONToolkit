@@ -1,5 +1,7 @@
 # Add test executables
 if( OFT_BUILD_TESTS )
+  oft_add_test( test_anderson.F90 )
+  configure_file( test_anderson.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
   oft_add_test( test_arpack.F90 )
   configure_file( test_arpack.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
   oft_add_test( test_cell_overlap.F90 )

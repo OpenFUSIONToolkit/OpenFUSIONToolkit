@@ -595,8 +595,10 @@ SELECT TYPE(wrap=>self%phi_wrapper)
     IF(.NOT.ASSOCIATED(wrap%map))CALL oft_abort('Profile on toroidal flux not attached, call torflux_setup', &
       'jphi_psi_nodes',__FILE__)
     IF(PRESENT(mapped))mapped=(wrap%map%ns>=2)
+    !---Clamped to [0,1]: beyond the ends of its table the map extrapolates, which can place the axis node a
+    !---rounding error past 1 (seen with Intel compilers)
     DO i=1,self%npsi
-      xpsi(i)=wrap%map%inv(self%x(i))
+      xpsi(i)=MIN(MAX(wrap%map%inv(self%x(i)),0.d0),1.d0)
     END DO
 END SELECT
 END SUBROUTINE jphi_psi_nodes

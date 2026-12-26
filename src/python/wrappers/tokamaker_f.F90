@@ -33,7 +33,7 @@ USE axi_green, ONLY: green
 USE oft_gs, ONLY: gs_factory, gs_equil, gs_save_fields, gs_setup_walls, build_dels, flux_func, &
   gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_trace_fl, gs_b_interp, gs_j_interp, gs_prof_interp, &
   gs_plasma_mutual, gs_source, gs_err_reason, gs_coil_source, gs_coil_source_distributed, gs_vacuum_solve, &
-  gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds
+  gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds, gs_aa_max_depth
 USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_profile_load, gs_profile_save, &
   gs_calc_vloop, gs_save_tokamaker, gs_load_tokamaker, gs_plasma_cell_fraction
 USE oft_gs_profiles, ONLY: torflux_map, torflux_setup, torflux_attach, torflux_unwrap
@@ -59,7 +59,9 @@ TYPE, BIND(C) :: tokamaker_settings_type
   INTEGER(KIND=c_int) :: mode = 1 !< Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$; see \ref doc_tokamaker_model_options_source)
   INTEGER(KIND=c_int) :: trace_type = 3 !< Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta)
   INTEGER(KIND=c_int) :: lcfs_rule = 1 !< Rule for the plasma integrals at the LCFS (0 -> point test, 1 -> cut-cell quadrature)
-  REAL(KIND=c_double) :: urf = 0.3d0 !< Under-relaxation factor for NL fixed-point iteration
+  INTEGER(KIND=c_int) :: aa_depth = 5 !< Depth of Anderson acceleration for NL fixed-point iteration (0 -> disabled, at most
+  !! @ref oft_gs::gs_aa_max_depth; see \ref doc_gs_main_anderson)
+  REAL(KIND=c_double) :: urf = 0.2d0 !< Under-relaxation factor for NL fixed-point iteration
   REAL(KIND=c_double) :: nl_tol = 1.d-6 !< Convergence tolerance for NL solver
   REAL(KIND=c_double) :: rmin = 0.d0 !< Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
   REAL(KIND=c_double) :: lim_zmax = 1.d99 !< Maximum vertical range for limiter points, can be used to exclude complex diverter regions (see \ref doc_tokamaker_model_options_lim)
@@ -2234,6 +2236,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 CHARACTER(KIND=c_char), POINTER, DIMENSION(:) :: limfile_c
 CHARACTER(LEN=OFT_PATH_SLEN) :: limfile_new
 CHARACTER(LEN=:), ALLOCATABLE :: changed,error_msg
+CHARACTER(LEN=120) :: aa_msg
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF((settings%trace_type/=1).AND.(settings%trace_type/=3))THEN
@@ -2242,6 +2245,12 @@ IF((settings%trace_type/=1).AND.(settings%trace_type/=3))THEN
 END IF
 IF((settings%lcfs_rule/=0).AND.(settings%lcfs_rule/=1))THEN
   CALL copy_string('Invalid "lcfs_rule", must be 0 (point test) or 1 (cut-cell quadrature)',error_str)
+  RETURN
+END IF
+IF((settings%aa_depth<0).OR.(settings%aa_depth>gs_aa_max_depth))THEN
+  WRITE(aa_msg,'(A,I0,A)')'Invalid "aa_depth", must be between 0 and ',gs_aa_max_depth, &
+    ' (gs_aa_max_depth in grad_shaf.F90)'
+  CALL copy_string(TRIM(aa_msg),error_str)
   RETURN
 END IF
 IF(c_associated(settings%limiter_file))THEN
@@ -2273,6 +2282,7 @@ tMaker_obj%device%target_weights(3)=settings%opoint_target_weight
 tMaker_obj%device%lim_zmax=settings%lim_zmax
 tMaker_obj%device%rmin=settings%rmin
 tMaker_obj%device%urf=settings%urf
+tMaker_obj%device%aa_depth=settings%aa_depth
 tMaker_obj%device%maxits=settings%maxits
 tMaker_obj%device%nl_tol=settings%nl_tol
 tMaker_obj%device%trace_type=settings%trace_type

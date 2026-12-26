@@ -261,10 +261,15 @@ class tokamaker_settings:
         self.trace_type = 3
         ## Rule for the plasma source and the plasma integrals in cells crossed by the LCFS (1 -> cut-cell quadrature:
         ## integrate over the part of each cell inside the LCFS, continuous in \f$ \psi \f$; 0 -> test each
-        ## quadrature point, the rule before cut cells; see \ref doc_gs_main_lcfs)
+        ## quadrature point, the rule of v26.9 and earlier; see \ref doc_gs_main_lcfs)
         self.lcfs_rule = 1
-        ## Under-relaxation factor for NL fixed-point iteration
+        ## Under-relaxation factor for NL fixed-point iteration: weight kept on the previous flux in a plain Picard step
+        ## (see \ref doc_gs_main_anderson_settings)
         self.urf = 0.2
+        ## Depth of Anderson acceleration for NL fixed-point iteration (default 5; 0 -> disabled, plain under-relaxed
+        ## Picard iteration as in v26.12 and earlier; at most 10, `gs_aa_max_depth` in grad_shaf.F90; see
+        ## \ref doc_gs_main_anderson)
+        self.aa_depth = 5
         ## Convergence tolerance for NL solver
         self.nl_tol = 1.E-6
         ## Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
@@ -302,6 +307,13 @@ class tokamaker_settings:
         if (not isinstance(self.lcfs_rule, numbers.Integral)) or isinstance(self.lcfs_rule, (bool, numpy.bool_)) \
                 or (self.lcfs_rule not in (0, 1)):
             raise ValueError("`lcfs_rule` must be 0 (point test) or 1 (cut-cell quadrature)")
+        # The upper limit (`gs_aa_max_depth`) is checked by the compiled library; values past the C int range are
+        # rejected here, before they would wrap around in the settings structure
+        if (not isinstance(self.aa_depth, numbers.Integral)) or isinstance(self.aa_depth, (bool, numpy.bool_)) \
+                or (self.aa_depth < 0):
+            raise ValueError("`aa_depth` must be a non-negative integer")
+        if self.aa_depth > numpy.iinfo(numpy.intc).max:
+            raise ValueError("`aa_depth` is larger than the maximum depth (`gs_aa_max_depth` in grad_shaf.F90)")
         c_struct_instance = tokamaker_settings_cstruct()
         c_struct_instance.pm = self.pm
         c_struct_instance.free_boundary = self.free_boundary
@@ -312,6 +324,7 @@ class tokamaker_settings:
         c_struct_instance.mode = self.mode
         c_struct_instance.trace_type = self.trace_type
         c_struct_instance.lcfs_rule = int(self.lcfs_rule)
+        c_struct_instance.aa_depth = self.aa_depth
         c_struct_instance.urf = self.urf
         c_struct_instance.nl_tol = self.nl_tol
         c_struct_instance.rmin = self.rmin
@@ -1178,6 +1191,9 @@ class TokaMaker():
     def solve(self, vacuum=False, return_its=False):
         '''! Solve G-S equation with specified constraints, profiles, etc.
 
+        The nonlinear iteration is an accelerated Picard iteration (see \ref doc_gs_main_anderson, including which
+        equilibria it can reach).
+
         @param vacuum Perform vacuum solve? Plasma-related targets (eg. `Ip`) will be ignored.
         @param return_its Return the number of nonlinear iterations?
         @result Equilibrium object
@@ -1726,6 +1742,10 @@ class TokaMaker():
 
     def set_psi_dt(self,psi0,dt,coil_currents=None,coil_voltages=None):
         '''! Set reference poloidal flux and time step for eddy currents in .solve()
+
+        Each solve is then an implicit (backward Euler) step. Without vertical control (fixed coil currents) the step
+        follows a vertical instability only for time steps well below its growth time; longer steps damp it, so an
+        unstable plasma can appear stationary (see \ref doc_gs_main_anderson_convergence).
 
         @note A positive `dt` requires a free-boundary model (`settings.free_boundary=True`), otherwise an
         exception is raised

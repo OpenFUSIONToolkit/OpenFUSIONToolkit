@@ -6,7 +6,8 @@
 # TokaMaker tests: ITER profiles on normalized toroidal flux (coord='phi_n')
 import pytest
 import numpy as np
-from tokamaker_testing import mp_run, create_ITER_mesh, setup_ITER_gs, set_ITER_constraints, ITER_Hmode_profiles
+from tokamaker_testing import (mp_run, create_ITER_mesh, setup_ITER_gs, set_ITER_constraints, ITER_Hmode_profiles,
+                               setup_ITER_bootstrap_internal)
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.util import eC
@@ -240,3 +241,58 @@ def test_ITER_torflux_bootstrap(order):
     assert results['swb_jsaw_err'] < 1.E-6
     assert results['swb_jsaw_total_err'] < 1.E-3
     assert results['python_rejected']
+
+
+def run_ITER_torflux_saw(fe_order, mp_q):
+    # Sawtooth reset of the bootstrap profile on Phi_N, with plain Picard iteration and with Anderson acceleration.
+    # The reset current is iterated from its own previous state, so acceleration must be held while it is active,
+    # which requires the toroidal flux wrapper to pass on the profile's lagged state.
+    setup = setup_ITER_bootstrap_internal(1.0, fe_order)
+    if setup is None:
+        mp_q.put(None)
+        return
+    mygs, x = setup['mygs'], setup['psi_sample']
+    try:
+        _, q_base, _, _, _, _ = mygs.get_q(npsi=40)
+        x_phi = _torflux_to_phi(x,_torflux_phi_map(mygs))
+        mygs._tMaker_equil.save_TokaMaker('ITER_torflux_saw.h5')
+        q_s = float(q_base[0]) + 0.5
+        results = {'q_s': q_s}
+        for aa_depth in (5, 0):
+            mygs.settings.aa_depth = aa_depth
+            mygs.update_settings()
+            mygs.boot_reset()
+            mygs.replace_eq(source_file='ITER_torflux_saw.h5')
+            res = mygs.solve_bootstrap(
+                ffp_prof={'type': 'jphi-split-bootstrap', 'x': x_phi, 'y': setup['inductive_jphi']},
+                te_prof={'type': 'linterp', 'x': x_phi, 'y': setup['Te']/1.E3},
+                ne_prof={'type': 'linterp', 'x': x_phi, 'y': setup['ne']},
+                ti_prof={'type': 'linterp', 'x': x_phi, 'y': setup['Ti']/1.E3},
+                ni_prof={'type': 'linterp', 'x': x_phi, 'y': setup['ni']},
+                Zeff=setup['Zeff_val'], Ip_target=setup['Ip_target'], coord='phi_n', saw_q_s=q_s, saw_dq=0.03)
+            _, q, _, _, _, _ = mygs.get_q(npsi=40)
+            results[aa_depth] = {'q0': float(q[0]), 'jsaw': np.array(res['jphi_saw'])}
+            print(f"torflux saw, aa_depth {aa_depth}: q0 {q_base[0]:.4f} -> {q[0]:.4f} (q_s {q_s:.4f}), "
+                  f"max|j_saw| {np.max(np.abs(res['jphi_saw'])):.3e}")
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    jref = results[0]['jsaw']
+    mp_q.put({'q_s': q_s, 'q0_picard': results[0]['q0'], 'q0_aa': results[5]['q0'],
+              'jsaw_max_picard': float(np.max(np.abs(jref))),
+              'jsaw_diff': float(np.max(np.abs(results[5]['jsaw']-jref))/np.max(np.abs(jref)))})
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,))
+def test_ITER_torflux_saw(order):
+    '''Sawtooth reset of a bootstrap profile on normalized toroidal flux raises q0 to q_s with and without Anderson
+    acceleration, to the same sawtooth current'''
+    results = mp_run(run_ITER_torflux_saw,(order,),timeout=300)
+    assert results is not None
+    assert abs(results['q0_picard']-results['q_s']) < 0.03
+    assert abs(results['q0_aa']-results['q_s']) < 0.03
+    assert results['jsaw_max_picard'] > 0.0
+    assert results['jsaw_diff'] < 1.E-2
