@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
+import math
 import os
 import sys
 import pytest
@@ -71,12 +72,19 @@ def validate_result(iteration_count,converged_error):
             print("  Actual =   {0}".format(its_test))
             return False
     error_test = float(fid.readline())
-    if abs(converged_error-error_test) > 1.E-6:
+    if not (math.isfinite(error_test) and abs(converged_error-error_test) <= 1.E-6):
         print("FAILED: Residual error incorrect!")
         print("  Expected = {0}".format(converged_error))
         print("  Actual =   {0}".format(error_test))
         return False
     return True
+
+@pytest.mark.parametrize("error,valid", (("1.0", True), ("1.1", False), ("NaN", False), ("Inf", False)))
+def test_validate_result(tmp_path, monkeypatch, error, valid):
+    '''Results that are not finite are rejected, as well as results that differ from the reference.'''
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'xml.results').write_text('10\n{0}\n'.format(error))
+    assert validate_result(10, 1.0) == valid
 
 #============================================================================
 # Test runner for base test case
@@ -220,6 +228,37 @@ def test_gmres_petsc_gasm_node_mpi(nlocal, overlap, iteration_count):
     assert validate_result(iteration_count,converged_error)
 
 #============================================================================
+# PETSc GASM with LU sub-solvers (ppn=2). Without `nlocal` PETSc uses one subdomain per process, so any LU
+# package can be used; with nlocal=1 the subdomain spans both processes.
+GASM_LU_XML = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="add_schwarz">
+            {0}
+            <full_node>1</full_node>
+            <overlap>0</overlap>
+            {1}
+        </pre>
+    </solver>
+    """
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("sub_solver", ('<solver type="lu"><package>petsc</package></solver>', ''),
+                         ids=("petsc", "implicit"))
+def test_gmres_petsc_gasm_local_lu_mpi(sub_solver):
+    '''LU packages for local matrices are accepted for the default GASM subdomains (one per process).'''
+    assert xml_setup(GASM_LU_XML.format('', sub_solver), petsc=True, nprocs=2, ppn=2)
+    assert validate_result(None, 0.6394036978170452)
+
+@pytest.mark.mpi
+def test_gmres_petsc_gasm_node_lu_aborts_mpi():
+    '''LU packages for local matrices are rejected for GASM subdomains spanning several processes.'''
+    sub_solver = '<solver type="lu"><package>petsc</package></solver>'
+    assert xml_setup(GASM_LU_XML.format('<nlocal>1</nlocal>', sub_solver), petsc=True, nprocs=2, ppn=2,
+                     expect_abort='does not support distributed matrices')
+
+#============================================================================
 # PETSc ASM/BJ with <solver type="ilu"> omitting or leaving <package> empty
 # must default to PETSc ILU(0)
 @pytest.mark.parametrize("package_xml", (
@@ -265,6 +304,36 @@ def test_petsc_lu_xml_type_aborts():
     </solver>
     """
     assert xml_setup(xml_file, petsc=True, expect_abort="`type` element is no longer supported")
+
+#============================================================================
+# PETSc LU packages, for <solver type="lu"> and <pre type="lu">
+@pytest.mark.parametrize("package_xml", ("", "<package>petsc</package>"), ids=("default", "petsc"))
+def test_petsc_lu_pre(package_xml):
+    '''PETSc GMRES with an LU preconditioner is a direct solve with any package.'''
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="lu">{0}</pre>
+    </solver>
+    """.format(package_xml)
+    assert xml_setup(xml_file, petsc=True)
+    assert validate_result(1, 5.1147216970434615)
+
+@pytest.mark.parametrize("xml_file", (
+    pytest.param('<solver type="lu"><package>bad</package></solver>', id="solver"),
+    pytest.param('<solver type="gmres"><its>-3</its><nrits>20</nrits>'
+                 '<pre type="lu"><package>bad</package></pre></solver>', id="pre"),
+))
+def test_petsc_lu_bad_package_aborts(xml_file):
+    '''The LU package is read and checked for both solvers and preconditioners.'''
+    assert xml_setup(xml_file, petsc=True, expect_abort='Solver package "bad" is unknown or not available')
+
+@pytest.mark.mpi
+def test_petsc_lu_distributed_package_aborts():
+    '''Packages without support for distributed matrices are rejected.'''
+    xml_file = '<solver type="lu"><package>petsc</package></solver>'
+    assert xml_setup(xml_file, petsc=True, nprocs=2, expect_abort="does not support distributed matrices")
 
 #============================================================================
 # Native overlapping Schwarz selected from XML: blocks within the process grown by one layer

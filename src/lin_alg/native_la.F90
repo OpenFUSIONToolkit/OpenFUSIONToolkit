@@ -199,6 +199,7 @@ TYPE, PUBLIC :: oft_native_pattern
   INTEGER(i4) :: ni = 0 !< Number of row blocks in `map`
   INTEGER(i4) :: nj = 0 !< Number of column blocks in `map`
   INTEGER(i4) :: nred = 0 !< Number of redundant rows (set by @ref native_matrix_setup_full)
+  LOGICAL :: collapsed = .FALSE. !< Built from collapsed graphs? (zeros set or added outside the pattern are ignored)
   INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr => NULL() !< Row pointer to column list [nr+1]
   INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lc => NULL() !< Column list [nnz]
   INTEGER(2), POINTER, CONTIGUOUS, DIMENSION(:) :: lc_small => NULL() !< 2-byte copy of column list (built by assembly)
@@ -2342,6 +2343,7 @@ IF(nleft<=0)THEN
       DO j=1,SIZE(pattern%map,DIM=2)
         IF(ASSOCIATED(pattern%map(i,j)%lc_map))DEALLOCATE(pattern%map(i,j)%lc_map)
         IF(ASSOCIATED(pattern%map(i,j)%ext))DEALLOCATE(pattern%map(i,j)%ext)
+        IF(pattern%map(i,j)%own_kr)DEALLOCATE(pattern%map(i,j)%kr)
       END DO
     END DO
     DEALLOCATE(pattern%map)
@@ -2792,14 +2794,22 @@ integer(i4), intent(in) :: j_inds(m) !< Column indices of entries to set [m]
 real(r8), intent(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 self%full_current=.FALSE.
 if(ANY(i_inds>self%nr))call oft_abort('Index exceeds graph','mat_set_values',__FILE__)
 if(ANY(j_inds>self%nc))call oft_abort('Index exceeds graph','mat_set_values',__FILE__)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_set_values',__FILE__)
-CALL nk_set_at(n,m,loc,b,self%M)
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','mat_set_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=0.d0)))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'mat_set_values',__FILE__)
+END IF
+CALL nk_set_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 end subroutine mat_set_values
 !---------------------------------------------------------------------------------
@@ -2815,14 +2825,26 @@ real(r8), intent(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','mat_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','mat_add_values',__FILE__)
 self%full_current=.FALSE.
-CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_add_values',__FILE__)
-CALL nk_add_at(n,m,loc,b,self%M)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
+IF(collapsed)THEN ! Positions in rows differ between blocks, so they cannot be cached
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
+ELSE
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
+END IF
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','mat_add_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=0.d0)))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'mat_add_values',__FILE__)
+END IF
+CALL nk_add_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 end subroutine mat_add_values
 !---------------------------------------------------------------------------------
@@ -2838,14 +2860,26 @@ real(r8), intent(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','mat_atomic_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','mat_atomic_add_values',__FILE__)
 self%full_current=.FALSE.
-CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_atomic_add_values',__FILE__)
-CALL nk_atomic_add_at(n,m,loc,b,self%M)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
+IF(collapsed)THEN ! Positions in rows differ between blocks, so they cannot be cached
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
+ELSE
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
+END IF
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','mat_atomic_add_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=0.d0)))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'mat_atomic_add_values',__FILE__)
+END IF
+CALL nk_atomic_add_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 end subroutine mat_atomic_add_values
 !---------------------------------------------------------------------------------
@@ -3692,6 +3726,7 @@ DO r=1,nr
 END DO
 DEALLOCATE(cmap)
 CALL native_pattern_create(ext%pattern,nr,nc,kr,lc)
+ext%pattern%collapsed=pattern%collapsed ! Submatrix is also structurally non-symmetric
 CALL native_pattern_retain(ext%pattern)
 CALL scatter_plan_setup_local(ext%vplan,nnz,ext%lcmap)
 END SUBROUTINE native_extraction_build
@@ -3709,14 +3744,92 @@ CALL native_pattern_release(ext%pattern)
 DEALLOCATE(ext)
 END SUBROUTINE native_extraction_free
 !---------------------------------------------------------------------------------
-!> Perform graph partitioning (METIS)
+!> Build the symmetric closure of a square graph, with entry (j,i) for each entry (i,j)
 !---------------------------------------------------------------------------------
-subroutine partition_graph(graph,n,part)
+SUBROUTINE graph_symmetrize(graph_in,graph_out)
+TYPE(oft_graph), INTENT(in) :: graph_in !< Input graph
+TYPE(oft_graph), INTENT(inout) :: graph_out !< Symmetric graph (`kr` and `lc` are allocated)
+INTEGER(i4) :: i,j,k,n
+INTEGER(i4), ALLOCATABLE :: kr(:),lc(:),row(:)
+DEBUG_STACK_PUSH
+IF(graph_in%nr/=graph_in%nc)CALL oft_abort('Graph must be square','graph_symmetrize',__FILE__)
+IF(graph_in%nnz>(HUGE(graph_in%nnz)-1)/2)CALL oft_abort('Graph is too large for 32-bit indexing', &
+  'graph_symmetrize',__FILE__)
+n=graph_in%nr
+!---Collect both directions of each entry (with duplicates)
+ALLOCATE(kr(n+1),lc(2*graph_in%nnz))
+kr=0
+DO i=1,n
+  DO k=graph_in%kr(i),graph_in%kr(i+1)-1
+    kr(i)=kr(i)+1
+    kr(graph_in%lc(k))=kr(graph_in%lc(k))+1
+  END DO
+END DO
+kr(n+1)=2*graph_in%nnz+1
+DO i=n,1,-1
+  kr(i)=kr(i+1)-kr(i)
+END DO
+ALLOCATE(row(n))
+row=kr(1:n)
+DO i=1,n
+  DO k=graph_in%kr(i),graph_in%kr(i+1)-1
+    j=graph_in%lc(k)
+    lc(row(i))=j
+    row(i)=row(i)+1
+    lc(row(j))=i
+    row(j)=row(j)+1
+  END DO
+END DO
+DEALLOCATE(row)
+!---Sort rows and remove duplicates
+graph_out%nr=n
+graph_out%nc=n
+graph_out%nrg=graph_in%nrg
+graph_out%ncg=graph_in%ncg
+ALLOCATE(graph_out%kr(n+1))
+graph_out%nnz=0
+DO i=1,n
+  graph_out%kr(i)=graph_out%nnz+1
+  j=kr(i+1)-kr(i)
+  IF(j==0)CYCLE
+  CALL sort_array(lc(kr(i):kr(i+1)-1),j)
+  DO k=kr(i),kr(i+1)-1
+    IF(k>kr(i))THEN
+      IF(lc(k)==lc(graph_out%nnz))CYCLE
+    END IF
+    graph_out%nnz=graph_out%nnz+1
+    lc(graph_out%nnz)=lc(k)
+  END DO
+END DO
+graph_out%kr(n+1)=graph_out%nnz+1
+ALLOCATE(graph_out%lc(graph_out%nnz))
+graph_out%lc=lc(1:graph_out%nnz)
+DEALLOCATE(kr,lc)
+DEBUG_STACK_POP
+END SUBROUTINE graph_symmetrize
+!---------------------------------------------------------------------------------
+!> Perform graph partitioning (METIS)
+!!
+!! METIS requires symmetric graphs, so `symmetrize` must be set for graphs with collapsed
+!! rows (see @ref oft_la_utils::graph_collapse "graph_collapse").
+!---------------------------------------------------------------------------------
+RECURSIVE subroutine partition_graph(graph,n,part,symmetrize)
 type(oft_graph), intent(inout) :: graph !< Graph to partition
 integer(i4), intent(in) :: n !< Desired number of partitions
 integer(i4), intent(inout) :: part(:) !< Array of partition ID for each element [graph%nr]
+logical, optional, intent(in) :: symmetrize !< Partition the symmetric closure of `graph`? (default: false)
 integer(i4) :: ptype,ierr
+type(oft_graph) :: graph_sym
 DEBUG_STACK_PUSH
+IF(PRESENT(symmetrize))THEN
+  IF(symmetrize)THEN
+    CALL graph_symmetrize(graph,graph_sym)
+    CALL partition_graph(graph_sym,n,part)
+    DEALLOCATE(graph_sym%kr,graph_sym%lc)
+    DEBUG_STACK_POP
+    RETURN
+  END IF
+END IF
 ptype=2 ! Use ML K-Way
 CALL oft_metis_partGraph(graph%nr,graph%nnz,graph%kr,graph%lc,n,part,ptype,ierr)
 IF(ierr<0)CALL oft_abort('Graph paritioning failed','partition_graph',__FILE__)
@@ -3861,14 +3974,22 @@ integer(i4), intent(in) :: j_inds(m) !< Column indices of entries to set [m]
 complex(c8), intent(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 self%full_current=.FALSE.
 if(ANY(i_inds>self%nr))call oft_abort('Index exceeds graph','cmat_set_values',__FILE__)
 if(ANY(j_inds>self%nc))call oft_abort('Index exceeds graph','cmat_set_values',__FILE__)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_set_values',__FILE__)
-CALL nk_set_at(n,m,loc,b,self%M)
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','cmat_set_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=(0.d0,0.d0))))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'cmat_set_values',__FILE__)
+END IF
+CALL nk_set_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 end subroutine cmat_set_values
 !---------------------------------------------------------------------------------
@@ -3884,14 +4005,26 @@ COMPLEX(c8), INTENT(in) :: b(n,m) !< Values to set [n,m]
 INTEGER(i4), OPTIONAL, INTENT(in) :: iblock !< Row block (optional)
 INTEGER(i4), OPTIONAL, INTENT(in) :: jblock !< Column block (optional)
 INTEGER(i4), OPTIONAL, INTENT(inout) :: loc_cache(n,m) !< Cache of entry locations
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','cmat_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','cmat_add_values',__FILE__)
 self%full_current=.FALSE.
-CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_add_values',__FILE__)
-CALL nk_add_at(n,m,loc,b,self%M)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
+IF(collapsed)THEN ! Positions in rows differ between blocks, so they cannot be cached
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
+ELSE
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
+END IF
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','cmat_add_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=(0.d0,0.d0))))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'cmat_add_values',__FILE__)
+END IF
+CALL nk_add_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 END SUBROUTINE cmat_add_values
 !---------------------------------------------------------------------------------
@@ -3907,14 +4040,26 @@ COMPLEX(c8), INTENT(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
+LOGICAL :: collapsed,missing
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','cmat_atomic_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','cmat_atomic_add_values',__FILE__)
 self%full_current=.FALSE.
-CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
-IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_atomic_add_values',__FILE__)
-CALL nk_atomic_add_at(n,m,loc,b,self%M)
+collapsed=.FALSE.
+IF(ASSOCIATED(self%pattern))collapsed=self%pattern%collapsed
+IF(collapsed)THEN ! Positions in rows differ between blocks, so they cannot be cached
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
+ELSE
+  CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
+END IF
+missing=ANY(loc==0)
+IF(missing)THEN
+  IF(.NOT.collapsed)CALL oft_abort('Entry not found!','cmat_atomic_add_values',__FILE__)
+  IF(ANY((loc==0).AND.(b/=(0.d0,0.d0))))CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'cmat_atomic_add_values',__FILE__)
+END IF
+CALL nk_atomic_add_at(n,m,loc,b,self%M,missing)
 DEBUG_STACK_POP
 end subroutine cmat_atomic_add_values
 !---------------------------------------------------------------------------------

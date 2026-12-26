@@ -19,6 +19,7 @@ oft_in_template = """
  ppn=1
  debug=0
  test_run=T
+ use_petsc={4}
 /
 
 &mesh_options
@@ -33,9 +34,13 @@ oft_in_template = """
  mesh_type=1
  ref_per={2}
 /
+
+&native_la_options
+ check_abort='{3}'
+/
 """
 
-def run_native_la(nprocs, ref_per='F,F,F'):
+def run_native_la(nprocs, ref_per='F,F,F', check_abort=None):
     # Distributed runs decompose the base mesh and refine once more
     nlevels = 3
     nbase = 3
@@ -43,7 +48,12 @@ def run_native_la(nprocs, ref_per='F,F,F'):
         nlevels = 4
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
-        fid.write(oft_in_template.format(nlevels, nbase, ref_per))
+        fid.write(oft_in_template.format(nlevels, nbase, ref_per, check_abort or 'none',
+                                         'T' if check_abort == 'petsc' else 'F'))
+    if check_abort:
+        result, output = run_OFT("./test_native_la", nprocs, 60, return_stdout=True,
+                                 expect_abort='Non-zero value for entry not in collapsed graph')
+        return result and ('Zero value ignored' in output)
     if not run_OFT("./test_native_la", nprocs, 60):
         return False
     with open('native_la.results', 'r') as fid:
@@ -61,8 +71,15 @@ def test_native_la():
     (bitwise equal to successive add calls) and mdot (against individual dot products) for real
     and complex vectors, boundary condition operators that skip synchronization, complex stitching
     and accumulate access against get_local/restore_local(add=.TRUE.). Also zeroing rows and columns of
-    block matrices with and without keeping diagonal entries.'''
+    block matrices with and without keeping diagonal entries, and matrices with collapsed rows
+    against the same matrix with a full pattern.'''
     assert run_native_la(1)
+
+@pytest.mark.parametrize('mat_type', ('real', 'complex', 'petsc'))
+def test_native_la_collapse_abort(mat_type):
+    '''Adding a non-zero value to an entry that was removed by collapsing a constrained row aborts, while adding
+    zero does not, for native real and complex matrices and PETSc matrices.'''
+    assert run_native_la(1, check_abort=mat_type)
 
 @pytest.mark.mpi
 def test_native_la_mpi2():

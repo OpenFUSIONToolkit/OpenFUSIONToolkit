@@ -37,32 +37,34 @@ USE petscksp
 IMPLICIT NONE
 #include "local.h"
 #include "oft_petsc.h"
-#if !defined(DEF_LU_PACK) && defined(HAVE_MUMPS)
-#define DEF_LU_PACK "mumps"
-#define PETSC_DEF_LU MATSOLVERMUMPS
-#endif
-#if !defined(DEF_LU_PACK) && defined(HAVE_SUPERLU)
-#define DEF_LU_PACK "super"
-#define PETSC_DEF_LU MATSOLVERSUPERLU
-#endif
-#if !defined(DEF_LU_PACK) && defined(HAVE_SUPERLU_DIST)
-#define DEF_LU_PACK "superd"
-#define PETSC_DEF_LU MATSOLVERSUPERLU_DIST
-#endif
-#if !defined(DEF_LU_PACK) && defined(HAVE_UMFPACK)
+#include "petscconf.h"
+! LU packages are selected from those PETSc was built with (`petscconf.h`), as OFT may find others
+! Default for local matrices, in the same order as the native solver (see `oft_lu`)
+#if defined(PETSC_HAVE_SUITESPARSE)
 #define DEF_LU_PACK "umfpack"
-#define PETSC_DEF_LU MATSOLVERUMFPACK
-#endif
-#if !defined(DEF_LU_PACK)
+#elif defined(PETSC_HAVE_MUMPS)
+#define DEF_LU_PACK "mumps"
+#elif defined(PETSC_HAVE_SUPERLU)
+#define DEF_LU_PACK "super"
+#elif defined(PETSC_HAVE_SUPERLU_DIST)
+#define DEF_LU_PACK "superd"
+#else
 #define DEF_LU_PACK "petsc"
-#define PETSC_DEF_LU MATSOLVERPETSC
+#endif
+! Default for matrices distributed over several processes
+#if defined(PETSC_HAVE_MUMPS)
+#define DEF_LU_PACK_DIST "mumps"
+#elif defined(PETSC_HAVE_SUPERLU_DIST)
+#define DEF_LU_PACK_DIST "superd"
+#else
+#define DEF_LU_PACK_DIST "none"
 #endif
 !------------------------------------------------------------------------------
 !> PETSc factorization package information
 !------------------------------------------------------------------------------
 type :: oft_petsc_factordef
   CHARACTER(LEN=6) :: type = 'lu' !< Factor type
-  CHARACTER(LEN=7) :: package = DEF_LU_PACK !< Factor package
+  CHARACTER(LEN=7) :: package = 'default' !< Factor package ('default' selects an available package when the solver is setup)
 end type oft_petsc_factordef
 !------------------------------------------------------------------------------
 !> PETSc abstract preconditioner class
@@ -116,9 +118,12 @@ end type oft_petsc_diagprecond
 !> PETSc LU factorization/solve
 !------------------------------------------------------------------------------
 type, public, extends(oft_petsc_precond) :: oft_petsc_luprecond
+  TYPE(oft_petsc_factordef) :: pre_factor !< PETSc factor definition
 contains
   !> Setup preconditioner
   procedure :: setup => luprecond_setup
+  !> Setup solver from XML node
+  PROCEDURE :: setup_from_xml => luprecond_setup_xml
 end type oft_petsc_luprecond
 !------------------------------------------------------------------------------
 !> PETSc iLU factorization/solve
@@ -1188,7 +1193,7 @@ DEBUG_STACK_PUSH
 !---
 CALL KSPSetType(ksp,KSPPREONLY,ierr)
 CALL KSPGetPC(ksp,pc,ierr)
-CALL create_lu_pc(self%pre_factor,pc)
+CALL create_lu_pc(self%pre_factor,pc,self%dist)
 its=PETSC_DEFAULT_INTEGER
 IF(self%its>0)its=self%its
 CALL KSPSetTolerances(ksp,self%rtol,self%atol, &
@@ -1361,13 +1366,22 @@ INTEGER(i4) :: ierr
 TYPE(tMat) :: fac_mat
 DEBUG_STACK_PUSH
 !---Basic preconditioner setup
-CALL PCSetType(pc,PCLU,ierr)
-!---Set solver package
-CALL set_solver_package(pc,PETSC_DEF_LU,ierr)
+CALL create_lu_pc(self%pre_factor,pc,dist)
 CALL PCFactorSetUpMatSolverType(pc,ierr)
 CALL PCFactorGetMatrix(pc,fac_mat,ierr)
 DEBUG_STACK_POP
 end subroutine luprecond_setup
+!------------------------------------------------------------------------------
+!> Setup LU factorization preconditioner from XML definition
+!------------------------------------------------------------------------------
+subroutine luprecond_setup_xml(self,solver_node,level)
+CLASS(oft_petsc_luprecond), INTENT(inout) :: self !< Solver object
+TYPE(xml_node), INTENT(in) :: solver_node !< XML element containing solver definition
+INTEGER(i4), OPTIONAL, INTENT(in) :: level !< Level in MG hierarchy (optional)
+DEBUG_STACK_PUSH
+CALL lu_pc_load_xml(self%pre_factor,solver_node,level)
+DEBUG_STACK_POP
+end subroutine luprecond_setup_xml
 !---------------------------------------------------------------------------------
 !> Setup iLU factorization preconditioner
 !---------------------------------------------------------------------------------
@@ -1395,6 +1409,7 @@ TYPE(tpc) :: pc_local,sub_pc
 !---Local variables
 INTEGER(i4) :: i,j,n_local,ierr
 CHARACTER(LEN=20) :: prefix
+TYPE(oft_petsc_factordef) :: lu_def
 DEBUG_STACK_PUSH
 !---------------------------------------------------------------------------------
 ! Basic preconditioner setup
@@ -1442,8 +1457,7 @@ DO i=1,self%nlevels
   IF(i==1.AND.self%direct_base)THEN
     CALL KSPSetType(ksp,KSPGMRES,ierr)
     CALL KSPGetPC(ksp,pc_local,ierr)
-    CALL PCSetType(pc_local,PCLU,ierr)
-    CALL set_solver_package(pc_local,PETSC_DEF_LU,ierr)
+    CALL create_lu_pc(lu_def,pc_local,dist)
   ELSE
     SELECT CASE(TRIM(self%smooth_type))
       CASE("jacobi")
@@ -1476,8 +1490,7 @@ DO i=1,self%nlevels
         DO j=1,n_local
           CALL KSPSetType(ksps(j),KSPPREONLY,ierr)
           CALL KSPGetPC(ksps(j),sub_pc,ierr)
-          CALL PCSetType(sub_pc,PCLU,ierr)
-          CALL set_solver_package(sub_pc,PETSC_DEF_LU,ierr)
+          CALL create_lu_pc(lu_def,sub_pc,.FALSE.)
         END DO
         ! CALL PCMGSetCyclesOnLevel(pc,i-1,1,ierr)
         DEALLOCATE(ksps)
@@ -1506,6 +1519,7 @@ INTEGER(i4) :: i,iblk,j,ierr,n_local,loc_start,loc_end,ncolor,node_num
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: color_flag
 CLASS(oft_petsc_matrix), pointer :: mat
 CLASS(oft_petsc_solver), POINTER :: pre
+LOGICAL :: sub_dist
 #ifdef OFT_MPI_F08
 TYPE(mpi_comm) :: comm_tmp
 #else
@@ -1631,12 +1645,14 @@ ELSE
   CALL PCASMGetSubKSP(pc,n_local,PETSC_NULL_INTEGER,ksp,ierr)
 END IF
 DO i=1,n_local
+  sub_dist=ksp_is_dist(ksp(i)) ! Subdomains may span several processes with PCGASM
   IF(ASSOCIATED(pre))THEN
+    pre%dist=sub_dist
     CALL pre%setup_ksp(ksp(i))
   ELSE
     CALL KSPSetType(ksp(i),KSPPREONLY,ierr)
     CALL KSPGetPC(ksp(i),pc_local,ierr)
-    CALL create_lu_pc(self%sub_factor,pc_local)
+    CALL create_lu_pc(self%sub_factor,pc_local,sub_dist)
   END IF
 END DO
 #if (PETSC_VERSION_MAJOR==3 && PETSC_VERSION_MINOR>23)
@@ -1721,6 +1737,23 @@ END DO
 DEALLOCATE(is_outer)
 DEBUG_STACK_POP
 END SUBROUTINE gasm_set_subdomains
+!------------------------------------------------------------------------------
+!> Is the operator of a PETSc solver stored as a distributed (parallel) matrix?
+!!
+!! @note The operator must already be set, eg. by `PCSetUp` for solvers on subdomains
+!------------------------------------------------------------------------------
+FUNCTION ksp_is_dist(ksp) RESULT(dist)
+TYPE(tksp), INTENT(in) :: ksp !< PETSc KSP object
+LOGICAL :: dist
+TYPE(tmat) :: amat,pmat
+CHARACTER(LEN=80) :: mat_type
+INTEGER(i4) :: ierr
+DEBUG_STACK_PUSH
+CALL KSPGetOperators(ksp,amat,pmat,ierr)
+CALL MatGetType(pmat,mat_type,ierr)
+dist=(INDEX(mat_type,'seq')/=1) ! Local matrix types are all named "seq..."
+DEBUG_STACK_POP
+END FUNCTION ksp_is_dist
 !------------------------------------------------------------------------------
 !> Setup additive Schwarz preconditioner from XML definition
 !------------------------------------------------------------------------------
@@ -1808,11 +1841,20 @@ end subroutine set_solver_package
 !---------------------------------------------------------------------------------
 !> Create PETSc LU PC object
 !---------------------------------------------------------------------------------
-subroutine create_lu_pc(self,pc)
-CLASS(oft_petsc_factordef), INTENT(inout) :: self !< Solver object
+subroutine create_lu_pc(self,pc,dist)
+CLASS(oft_petsc_factordef), INTENT(in) :: self !< Solver object
 TYPE(tpc), INTENT(inout) :: pc !< PETSc PC object
+LOGICAL, INTENT(in) :: dist !< Is the matrix distributed over several processes?
 INTEGER(i4) :: ierr
+CHARACTER(LEN=7) :: package
 DEBUG_STACK_PUSH
+!---Select default package
+package=self%package
+IF(TRIM(package)=='default')THEN
+  package=DEF_LU_PACK
+  IF(dist)package=DEF_LU_PACK_DIST
+  IF(TRIM(self%type)=='ilu')package='petsc'
+END IF
 !---
 SELECT CASE(TRIM(self%type))
   CASE('lu')
@@ -1822,20 +1864,39 @@ SELECT CASE(TRIM(self%type))
   CASE DEFAULT
     CALL oft_abort("Unknown sub solver.","create_lu_pc",__FILE__)
 END SELECT
-!---
-SELECT CASE(TRIM(self%package))
+!---Distributed matrices are only supported by some packages (also used for periodic grids on one process)
+IF(dist.AND.(TRIM(self%type)=='lu').AND.(TRIM(package)/='mumps').AND.(TRIM(package)/='superd'))THEN
+  IF(TRIM(package)=='none')THEN
+    CALL oft_abort("LU of a distributed (or periodic) matrix requires PETSc built with MUMPS or SuperLU-DIST; "// &
+      "use Block Jacobi or Additive Schwarz instead","create_lu_pc",__FILE__)
+  ELSE
+    CALL oft_abort('LU package "'//TRIM(package)//'" does not support distributed matrices (including '// &
+      'periodic grids on one process); use "mumps" or "superd", or Block Jacobi or Additive Schwarz',"create_lu_pc",__FILE__)
+  END IF
+END IF
+!---Set package, if available in PETSc
+SELECT CASE(TRIM(package))
   CASE('petsc')
     CALL set_solver_package(pc,MATSOLVERPETSC,ierr)
+#ifdef PETSC_HAVE_SUPERLU
   CASE('super')
     CALL set_solver_package(pc,MATSOLVERSUPERLU,ierr)
+#endif
+#ifdef PETSC_HAVE_SUPERLU_DIST
   CASE('superd')
     CALL set_solver_package(pc,MATSOLVERSUPERLU_DIST,ierr)
+#endif
+#ifdef PETSC_HAVE_MUMPS
   CASE('mumps')
     CALL set_solver_package(pc,MATSOLVERMUMPS,ierr)
+#endif
+#ifdef PETSC_HAVE_SUITESPARSE
   CASE('umfpack')
     CALL set_solver_package(pc,MATSOLVERUMFPACK,ierr)
+#endif
   CASE DEFAULT
-    CALL oft_abort("Unknown solver package: "//TRIM(self%package),"create_lu_pc",__FILE__)
+    CALL oft_abort('Solver package "'//TRIM(package)//'" is unknown or not available in PETSc', &
+      "create_lu_pc",__FILE__)
 END SELECT
 DEBUG_STACK_POP
 end subroutine create_lu_pc
@@ -1854,7 +1915,7 @@ DEBUG_STACK_PUSH
 !---
 CALL xml_get_element(solver_node,"type",current_node,ierr)
 IF(ierr==0)CALL oft_xml_abort( &
-  "`type` element is no longer supported; select 'lu' or 'ilu' on the <solver> element", &
+  "`type` element is no longer supported; select 'lu' or 'ilu' on the <solver> or <pre> element", &
   "lu_pc_load_xml",__FILE__)
 !---
 CALL xml_get_element(solver_node,"package",current_node,ierr)

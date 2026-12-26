@@ -355,6 +355,7 @@ INTEGER(i4) :: xmhd_opcount = 1 !< Number of time steps since preconditioner upd
 INTEGER(i4), DIMENSION(fem_max_levels) :: xmhd_nparts = 1 !< Total number of partitions for preconditioning (divided across MPI processes)
 REAL(r8) :: xmhd_opdt = 1.d0 !< Time step for current preconditioner object
 LOGICAL :: xmhd_mfnk = .FALSE. !< Use Jacobian free non-linear advance
+LOGICAL :: xmhd_collapse_bc = .TRUE. !< Store only the diagonal entry for rows of fixed (BC) DOFs in the Jacobian?
 !---Interpolator cache variables
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: xmhd_lag_rop => NULL()
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: xmhd_lag_gop => NULL()
@@ -441,6 +442,7 @@ CONTAINS
 !! | `xmhd_prefreq=30`  | Frequency of full preconditioner update | int |
 !! | `xmhd_monitor_div=F` | Monitor divergence error (\f$ \nabla \cdot B \f$ and normal jump of B across internal faces) | bool |
 !! | `xmhd_mfnk=F`      | Use Matrix-Free NL solve | bool |
+!! | `xmhd_collapse_bc=T` | Store only the diagonal entry for rows of fixed (Dirichlet) DOFs in the Jacobian, including those in solid regions | bool |
 !! | `nl_update=2`      | Update the preconditioner when a matrix-free NL solve takes at least this many iterations | int |
 !! | `vel_scale=-1`     | Velocity scaling factor (<0 for automatic Alfven-balanced scaling \f$ (\mu_0 n_0 m_i)^{-1/2} \f$, balancing the \f$ B \f$-\f$ V \f$ off-diagonal Jacobian blocks at \f$ v_A \f$) | real |
 !! | `temp_scale=-1`    | Temperature scaling factor (<0 for automatic acoustic-balanced scaling \f$ v_{\text{scale}} \sqrt{m_i T_0 / k_B} \f$, balancing the \f$ V \f$-\f$ T \f$ off-diagonal Jacobian blocks symmetrically at \f$ c_s \f$) | real |
@@ -464,7 +466,7 @@ namelist/xmhd_options/xmhd_jcb,xmhd_advec,xmhd_adv_den,xmhd_adv_temp,xmhd_hall,x
   xmhd_visc_heat,xmhd_brag,xmhd_upwind,xmhd_therm_equil,bbc,vbc,nbc,tbc,visc_type,dt,eta, &
   eta_temp,nu_par,nu_visc,nu_perp,nu_gyro,d_dens,kappa_par,kappa_perp,nsteps,rst_freq,lin_tol,nl_tol,nu_xmhd, &
   xmhd_nparts,nclean,rst_ind,maxextrap,ittarget,nl_update,mu_ion,me_factor,te_factor,xmhd_prefreq, &
-  xmhd_monitor_div,xmhd_mfnk,xmhd_diss_centered,eta_hyper,d2_dens,gmres_ninner,gmres_maxits, &
+  xmhd_monitor_div,xmhd_mfnk,xmhd_collapse_bc,xmhd_diss_centered,eta_hyper,d2_dens,gmres_ninner,gmres_maxits, &
   dt_max,xmhd_lin_bdf2,xmhd_lin_euler_start,vel_scale,temp_scale
 DEBUG_STACK_PUSH
 !------------------------------------------------------------------------------
@@ -2700,6 +2702,39 @@ DEALLOCATE(tmp)
 DEBUG_STACK_POP
 end subroutine xmhd_build_ops
 !------------------------------------------------------------------------------
+!> Get flags for rows of the current level's Jacobian that are fixed by Dirichlet BCs
+!!
+!! Rows with projected BCs (`bc_type>1`) couple the vector components, so they are not
+!! included. Fields that are not advanced already have only diagonal entries (see
+!! `xmhd_mat_mask`), so they are left without flags.
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_get_row_flags(row_flags,v_fixed)
+TYPE(oft_1d_logical), ALLOCATABLE, INTENT(out) :: row_flags(:) !< Fixed rows for each field [nfields]
+LOGICAL, CONTIGUOUS, POINTER, INTENT(out) :: v_fixed(:,:) !< Storage for fixed velocity components
+INTEGER(i4) :: i
+ALLOCATE(v_fixed(oft_lagrange%ne,3))
+v_fixed(:,1)=(oft_xmhd_ops%v_bc_type==1)
+v_fixed(:,2)=(ABS(oft_xmhd_ops%v_bc_type)==1)
+v_fixed(:,3)=v_fixed(:,2)
+!---
+ALLOCATE(row_flags(xmhd_rep%nfields))
+IF(xmhd_adv_b)THEN
+  row_flags(1)%v=>oft_xmhd_ops%b1_bc
+  row_flags(2)%v=>oft_xmhd_ops%b2_bc
+END IF
+DO i=1,3
+  row_flags(2+i)%v=>v_fixed(:,i)
+END DO
+IF(xmhd_adv_den)row_flags(6)%v=>oft_xmhd_ops%n_bc
+IF(xmhd_adv_temp)THEN
+  row_flags(7)%v=>oft_xmhd_ops%t_bc
+  IF(xmhd_two_temp)row_flags(te_ind)%v=>oft_xmhd_ops%t_bc
+END IF
+DO i=1,xmhd_rep%nfields
+  IF(ASSOCIATED(row_flags(i)%v))row_flags(i)%n=SIZE(row_flags(i)%v)
+END DO
+END SUBROUTINE xmhd_get_row_flags
+!------------------------------------------------------------------------------
 !> Setup and allocate operators used in xMHD advance
 !------------------------------------------------------------------------------
 subroutine xmhd_alloc_ops
@@ -2708,6 +2743,8 @@ integer(i4), ALLOCATABLE :: j_lag(:)
 REAL(r8), POINTER, CONTIGUOUS :: node_flag(:)
 CLASS(oft_vector), POINTER :: vectmp
 type(xmhd_ops), pointer :: ops
+TYPE(oft_1d_logical), ALLOCATABLE :: row_flags(:)
+LOGICAL, CONTIGUOUS, POINTER :: v_fixed(:,:)
 DEBUG_STACK_PUSH
 !------------------------------------------------------------------------------
 ! Setup Operators and ML environment
@@ -2793,13 +2830,51 @@ ELSE
   IF(xmhd_two_temp)xmhd_mat_mask(te_ind,te_ind)=2
 END IF
 !------------------------------------------------------------------------------
+! Setup solid node and BC flags (needed to create the matrices below)
+!------------------------------------------------------------------------------
+NULLIFY(node_flag,vectmp)
+xmhd_vbcdir=.FALSE. ! Accumulated over all levels in xmhd_set_bc
+levelin=xmhd_level
+DO level=levelin,xmhd_minlev,-1
+  call xmhd_set_level(level)
+  !
+  ALLOCATE(oft_xmhd_ops%solid_node(oft_lagrange%ne))
+  oft_xmhd_ops%solid_node=.FALSE.
+  CALL xmhd_ML_lagrange%vec_create(vectmp)
+  CALL vectmp%set(0.d0)
+  CALL vectmp%borrow_local(node_flag,OFT_ACCESS_ACCUMULATE)
+  !
+  ALLOCATE(j_lag(oft_lagrange%nce))
+  DO i=1,mesh%nc
+    IF(reg_solid(mesh%reg(i)))THEN
+      CALL oft_lagrange%ncdofs(i,j_lag)
+      node_flag(j_lag)=1.d0
+    END IF
+  END DO
+  DEALLOCATE(j_lag)
+  CALL vectmp%release_local(node_flag,OFT_ACCESS_ACCUMULATE,.TRUE.) ! Flags summed across processes
+  CALL vectmp%borrow_local(node_flag,OFT_ACCESS_READ)
+  DO i=1,oft_lagrange%ne
+    IF(node_flag(i)>0.d0)oft_xmhd_ops%solid_node(i)=.TRUE.
+  END DO
+  CALL vectmp%release_local(node_flag,OFT_ACCESS_READ,.FALSE.)
+  CALL vectmp%delete
+  DEALLOCATE(vectmp)
+  CALL xmhd_set_bc()
+END DO
+!------------------------------------------------------------------------------
 ! Create matrix objects for each level
 !------------------------------------------------------------------------------
-levelin=xmhd_level
 do level=levelin,xmhd_minlev,-1
   call xmhd_set_level(level)
   ops=>oft_xmhd_ops
-  CALL xmhd_rep%mat_create(ops%J,xmhd_mat_mask)
+  IF(xmhd_collapse_bc)THEN
+    CALL xmhd_get_row_flags(row_flags,v_fixed)
+    CALL xmhd_rep%mat_create(ops%J,xmhd_mat_mask,row_flags=row_flags)
+    DEALLOCATE(row_flags,v_fixed)
+  ELSE
+    CALL xmhd_rep%mat_create(ops%J,xmhd_mat_mask)
+  END IF
   ml_J(level-xmhd_minlev+1)%m=>ops%J
   !---Set number of local partitions (blocks)
   j=1
@@ -2851,36 +2926,6 @@ do level=levelin,xmhd_minlev,-1
     ml_int(level-xmhd_minlev)%M=>ML_xmhd_rep%interp_matrices(level)%m
   END IF
 end do
-!---Setup solid node flags
-NULLIFY(node_flag,vectmp)
-xmhd_vbcdir=.FALSE. ! Accumulated over all levels in xmhd_set_bc
-DO level=levelin,xmhd_minlev,-1
-  call xmhd_set_level(level)
-  !
-  ALLOCATE(oft_xmhd_ops%solid_node(oft_lagrange%ne))
-  oft_xmhd_ops%solid_node=.FALSE.
-  CALL xmhd_ML_lagrange%vec_create(vectmp)
-  CALL vectmp%set(0.d0)
-  CALL vectmp%borrow_local(node_flag,OFT_ACCESS_ACCUMULATE)
-  !
-  ALLOCATE(j_lag(oft_lagrange%nce))
-  DO i=1,mesh%nc
-    IF(reg_solid(mesh%reg(i)))THEN
-      CALL oft_lagrange%ncdofs(i,j_lag)
-      node_flag(j_lag)=1.d0
-    END IF
-  END DO
-  DEALLOCATE(j_lag)
-  CALL vectmp%release_local(node_flag,OFT_ACCESS_ACCUMULATE,.TRUE.) ! Flags summed across processes
-  CALL vectmp%borrow_local(node_flag,OFT_ACCESS_READ)
-  DO i=1,oft_lagrange%ne
-    IF(node_flag(i)>0.d0)oft_xmhd_ops%solid_node(i)=.TRUE.
-  END DO
-  CALL vectmp%release_local(node_flag,OFT_ACCESS_READ,.FALSE.)
-  CALL vectmp%delete
-  DEALLOCATE(vectmp)
-  CALL xmhd_set_bc()
-END DO
 call xmhd_set_level(levelin)
 ! IF(oft_debug_print(2))WRITE(*,*)'  Done'
 DEBUG_STACK_POP
