@@ -543,12 +543,13 @@ CALL ML_oft_vlagrange%vec_create(y)
 CALL fill(x,0.37d0,0.1d0)
 n=lag%ne
 nerr=0
+! Not compared exactly, as SIN can round differently in vectorized loops (eg. Intel compilers)
 DO k=1,3
   NULLIFY(vals)
   CALL x%get_local(vals,k)
   IF(SIZE(vals)/=n)nerr=nerr+1
-  IF(vals(1)/=gval((k-1)*lag%global%ne+lag%global%le(1),0.37d0,0.1d0))nerr=nerr+1
-  IF(vals(n)/=gval((k-1)*lag%global%ne+lag%global%le(n),0.37d0,0.1d0))nerr=nerr+1
+  IF(.NOT.(ABS(vals(1)-gval((k-1)*lag%global%ne+lag%global%le(1),0.37d0,0.1d0))<=tol))nerr=nerr+1
+  IF(.NOT.(ABS(vals(n)-gval((k-1)*lag%global%ne+lag%global%le(n),0.37d0,0.1d0))<=tol))nerr=nerr+1
   DEALLOCATE(vals)
 END DO
 CALL check_exact('Values of all fields set by fill',REAL(oft_mpi_sum(nerr),r8),0.d0)
