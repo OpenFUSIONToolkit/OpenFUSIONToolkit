@@ -1706,6 +1706,7 @@ CLASS(oft_afem_type), TARGET, INTENT(inout) :: fe_rep !< Lagrange FE obj
 REAL(r8), INTENT(inout) :: vals(:,:) !< Local FE weights
 LOGICAL, OPTIONAL, INTENT(in) :: elem_first !< Elements indexed first?
 INTEGER(i4) :: i,j
+REAL(r8) :: vtmp(3)
 LOGICAL :: apply_trans
 CLASS(oft_scalar_fem), POINTER :: self
 IF(.NOT.oft_3D_lagrange_cast(self,fe_rep))CALL oft_abort("Incorrect FE type","lagrange_vector_unpack",__FILE__)
@@ -1713,13 +1714,16 @@ IF(.NOT.self%mesh%periodic%revolved)RETURN ! Only required for revolved periodic
 apply_trans=.FALSE.
 IF(PRESENT(elem_first))apply_trans=elem_first
 IF(apply_trans)THEN
-  !$omp parallel do private(i)
+  ! NVHPC workaround: rows are copied to `vtmp`, as nvfortran (26.5 and 26.9) corrupts memory in
+  ! MATMUL of a non-contiguous section and a matrix of a polymorphic object in parallel regions
+  !$omp parallel do private(i,vtmp)
   DO j=1,self%nbe
     i=self%lbe(j)
+    IF(self%per_vmap(i)>0)vtmp=vals(i,:)
     IF(self%per_vmap(i)==1)THEN
-      vals(i,:)=MATMUL(self%mesh%periodic%vmap_mats(:,:,1),vals(i,:))
+      vals(i,:)=MATMUL(self%mesh%periodic%vmap_mats(:,:,1),vtmp)
     ELSE IF(self%per_vmap(i)==2)THEN
-      vals(i,:)=MATMUL(self%mesh%periodic%vmap_mats(:,:,2),vals(i,:))
+      vals(i,:)=MATMUL(self%mesh%periodic%vmap_mats(:,:,2),vtmp)
     END IF
   END DO
 ELSE
@@ -1744,6 +1748,7 @@ CLASS(oft_afem_type), TARGET, INTENT(inout) :: fe_rep !< Lagrange FE obj
 REAL(r8), INTENT(inout) :: vals(:,:) !< Local FE weights
 LOGICAL, OPTIONAL, INTENT(in) :: elem_first !< Elements indexed first?
 INTEGER(i4) :: i,j
+REAL(r8) :: vtmp(3)
 LOGICAL :: apply_trans
 CLASS(oft_scalar_fem), POINTER :: self
 IF(.NOT.oft_3D_lagrange_cast(self,fe_rep))CALL oft_abort("Incorrect FE type","lagrange_vector_repack",__FILE__)
@@ -1751,13 +1756,16 @@ IF(.NOT.self%mesh%periodic%revolved)RETURN ! Only required for revolved periodic
 apply_trans=.FALSE.
 IF(PRESENT(elem_first))apply_trans=elem_first
 IF(apply_trans)THEN
-  !$omp parallel do private(i)
+  ! NVHPC workaround: rows are copied to `vtmp`, as nvfortran (26.5 and 26.9) corrupts memory in
+  ! MATMUL of a non-contiguous section and a matrix of a polymorphic object in parallel regions
+  !$omp parallel do private(i,vtmp)
   DO j=1,self%nbe
     i=self%lbe(j)
+    IF(self%per_vmap(i)>0)vtmp=vals(i,:)
     IF(self%per_vmap(i)==1)THEN
-      vals(i,:)=MATMUL(vals(i,:),self%mesh%periodic%vmap_mats(:,:,1))
+      vals(i,:)=MATMUL(vtmp,self%mesh%periodic%vmap_mats(:,:,1))
     ELSE IF(self%per_vmap(i)==2)THEN
-      vals(i,:)=MATMUL(vals(i,:),self%mesh%periodic%vmap_mats(:,:,2))
+      vals(i,:)=MATMUL(vtmp,self%mesh%periodic%vmap_mats(:,:,2))
     END IF
   END DO
 ELSE
