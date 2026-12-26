@@ -874,7 +874,7 @@ DO i = n-1, 1, -1
   IF(.NOT.(ap(i) > 0.0_r8))ap(i) = ap(i+1)
 END DO
 !---Enclosed area and currents (trapezoid in psi_N; the piece inside the innermost node as a rectangle)
-h = 1.0_r8 - xn(n)
+h = MAX(1.0_r8 - xn(n), 0.0_r8) ! An innermost node rounded past the axis encloses nothing
 Ar(1) = h*ap(1); Ib(1) = h*ap(1)*jt_base(n); Ie(1) = h*ap(1)*jt_eq(n)
 DO i = 2, n
   k = n + 1 - i
@@ -897,7 +897,7 @@ IF(nk >= 3 .AND. nk < n)THEN
   END DO
 END IF
 !---rho_tor_norm from Phi = int q dpsi_N, from the innermost node (its inner piece as a rectangle)
-phi(1) = q_eq(1)*(1.0_r8 - xn(n))
+phi(1) = q_eq(1)*MAX(1.0_r8 - xn(n), 0.0_r8)
 DO i = 2, n
   phi(i) = phi(i-1) + 0.5_r8*(q_eq(i) + q_eq(i-1))*(xn(n+2-i) - xn(n+1-i))
 END DO
