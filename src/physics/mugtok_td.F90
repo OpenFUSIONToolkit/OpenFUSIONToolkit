@@ -658,12 +658,12 @@ CALL tmp_in%restore_local(tmp_arr2, 1)
 CALL a%restore_local(tmp_arr2, 6)  ! 
 
 ! Extract component 8 from a and put into component 2 of tmp_in
-NULLIFY(tmp_arr2)
+DEALLOCATE(tmp_arr2)
 IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
     CALL a%get_local(tmp_arr2, 8)
     CALL tmp_in%restore_local(tmp_arr2, 2)
     CALL a%restore_local(tmp_arr2, 8)
-    NULLIFY(tmp_arr2)
+    DEALLOCATE(tmp_arr2)
 END IF
 
 !Compute TokaMaker RHS
@@ -676,13 +676,13 @@ CALL self%parent_sim%tkmr%gs_device%zerob_bc%apply(tmp_out) !Apply BCs
 CALL tmp_out%get_local(tmp_arr2, 1)
 tmp_arr1 = tmp_arr1 + tmp_arr2
 CALL b%restore_local(tmp_arr1, 6)
-NULLIFY(tmp_arr1)
+DEALLOCATE(tmp_arr1, tmp_arr2)
 
 ! Extract component 2 from tmp_out and put in field 8
 IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
     CALL tmp_out%get_local(tmp_arr2, 2)
     CALL b%restore_local(tmp_arr2, 8)
-    NULLIFY(tmp_arr2)
+    DEALLOCATE(tmp_arr2)
 END IF
 
 ! Cleanup
@@ -718,12 +718,12 @@ END IF
 CALL tmp_in%set(0.d0)
 CALL tmp_out%set(0.d0)
 CALL tmp_in%restore_local(tmp_arr2, 1) !Put current psi into tokamaker vector
-NULLIFY(tmp_arr2)
+DEALLOCATE(tmp_arr2)
 
 IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
     CALL a%get_local(tmp_arr2, 8)
     CALL tmp_in%restore_local(tmp_arr2, 2) !Put coil currents into tokamaker vector
-    NULLIFY(tmp_arr2)
+    DEALLOCATE(tmp_arr2)
 END IF
 
 !Apply tokamaker LHS
@@ -757,12 +757,12 @@ CALL b%get_local(tmp_arr1, 6)
 !------------------------------------------------------
 tmp_arr1 = tmp_arr1 + tmp_arr2
 CALL b%restore_local(tmp_arr1, 6)
-NULLIFY(tmp_arr2, tmp_arr1)
+DEALLOCATE(tmp_arr2, tmp_arr1)
 
 ! Put coil current RHS into field 8
 CALL tmp_out%get_local(tmp_arr2, 2)
 CALL b%restore_local(tmp_arr2, 8)
-NULLIFY(tmp_arr2)
+DEALLOCATE(tmp_arr2)
 
 ! Cleanup
 CALL tmp_in%delete()
@@ -1023,13 +1023,16 @@ END DO
 DEALLOCATE(cell_b_dofs, basis_vals, basis_grads, by_weights_loc, ff)
 !$omp end parallel
 DEALLOCATE(elist)
+CALL quad_1d%delete()
 !---Overwrite the F0-node residual with the computed value
 by_res(F0) = F0_res
 CALL a%restore_local(psi_weights, 6)
+DEALLOCATE(psi_weights, pvac)
 END BLOCK
 END IF
 CALL b%restore_local(by_res, 7)
 CALL a%restore_local(by_weights, 7)
+DEALLOCATE(by_res, by_weights)
 end subroutine add_f_terms
 
 !------------------------------------------------------------------------------
@@ -1325,6 +1328,7 @@ CALL add_f_jac(self, mat)
 CALL self%aug_vec%new(tmp)
 CALL mat%assemble(tmp)
 CALL tmp%delete()
+DEALLOCATE(tmp)
 
 end subroutine build_mugtok_td_jacobian
 
@@ -1424,7 +1428,7 @@ DO i=1,7
     CALL self%u%get_local(tmp, i)
     CALL mug_vec%restore_local(tmp, i)
     CALL self%u%restore_local(tmp, i)
-    NULLIFY(tmp)
+    DEALLOCATE(tmp)
 END DO
 !---Write via the MUG restart functionality (handles the composite FE layout)
 WRITE(rst_char,'(I5.5)') self%rst_count
@@ -1637,9 +1641,10 @@ DEALLOCATE(fvals)
 !---Cleanup
 CALL ux%delete; CALL uy%delete; CALL uz%delete; CALL v_lag%delete
 CALL grad_psi%u%delete
-DEALLOCATE(ux, uy, uz, v_lag)
+DEALLOCATE(ux, uy, uz, v_lag, grad_psi%u)
+CALL grad_psi%delete
 NULLIFY(lminv%A)
-CALL lminv%delete
+CALL lminv%delete(propogate=.TRUE.)
 DEALLOCATE(lminv)
 CALL lmop%delete
 DEALLOCATE(lmop)

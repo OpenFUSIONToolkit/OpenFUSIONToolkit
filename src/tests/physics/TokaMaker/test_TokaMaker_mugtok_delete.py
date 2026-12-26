@@ -14,6 +14,7 @@ from OpenFUSIONToolkit._interface import oftpy_dump_cov, oftpy_get_npatterns
 from OpenFUSIONToolkit.TokaMaker import MUGToksim
 
 DT = 1.E-2
+MAX_GROWTH = 1.E5 # Allowed growth in allocated memory per cycle or step [bytes]
 VV1_LIQUID = {'VV1': {'density': 9.8E3, 'viscosity': 1.E-3}}
 
 
@@ -48,7 +49,7 @@ def step_tokamaker(mygs,currents):
     return mygs.get_psi(False)
 
 
-def run_delete_case(ncycles,mp_q):
+def run_delete_case(ncycles,nsteps,mp_q):
     create_ITER_mesh(2.0)
     myOFT = OFT_env(nthreads=-1)
     mygs = setup_ITER_gs(myOFT,2)
@@ -60,12 +61,11 @@ def run_delete_case(ncycles,mp_q):
     psi_td = step_tokamaker(mygs,currents)
     mygs.replace_eq(eq0)
     # The first cycle fills caches that belong to TokaMaker, so the baseline is taken after it
-    npatterns, mem_used, npatterns_sim, mem_sim = [], [], [], []
+    npatterns, mem_used, npatterns_sim = [], [], []
     for i in range(ncycles+1):
         sim = MUGToksim(mygs)
         sim.setup(DT,3.E-8,3.E-6,VV1_LIQUID if i%2 == 0 else {})
         npatterns_sim.append(get_npatterns())
-        mem_sim.append(allocated_bytes())
         del sim
         gc.collect()
         npatterns.append(get_npatterns())
@@ -76,9 +76,18 @@ def run_delete_case(ncycles,mp_q):
     sim.setup(DT,3.E-8,3.E-6,{})
     sim_unused = MUGToksim(mygs)
     del sim_unused
-    _, _, _, _, nretry = sim.step(0.0,DT,coil_currents=currents)
+    time, _, _, _, nretry = sim.step(0.0,DT,coil_currents=currents)
     assert nretry == 0
     psi_sim = mygs.get_psi(False)
+    # Solver storage is allocated in the first step, so the baseline is taken after it
+    sim.get_field('current density')
+    mem_step = [allocated_bytes()]
+    for _ in range(nsteps):
+        time, _, _, _, nretry = sim.step(time,DT,coil_currents=currents)
+        assert nretry == 0
+        sim.get_field('current density')
+        gc.collect()
+        mem_step.append(allocated_bytes())
     del sim
     gc.collect()
     npatterns.append(get_npatterns())
@@ -98,7 +107,7 @@ def run_delete_case(ncycles,mp_q):
         'npatterns': npatterns,
         'npatterns_sim': npatterns_sim,
         'mem_used': mem_used,
-        'mem_sim': mem_sim,
+        'mem_step': mem_step,
         'psi_err': psi_err,
         'psi_sim_err': np.linalg.norm(psi_sim-psi_td)/dpsi,
         'psi_td_err': np.linalg.norm(psi_td_after-psi_td)/dpsi,
@@ -112,10 +121,11 @@ def test_mugtok_delete():
     '''MUGToksim created, set up and deleted repeatedly on one ITER equilibrium in a single process
 
     The number of live native matrix patterns and the allocated memory must return to their values after the first
-    cycle. The equilibrium must be unchanged, and a coupled step, a TokaMaker step and an equilibrium solve run after
-    the deletions must match results from before them.'''
+    cycle, and memory must not grow over repeated time steps. The equilibrium must be unchanged, and a coupled step, a
+    TokaMaker step and an equilibrium solve run after the deletions must match results from before them.'''
     ncycles = 4
-    result = mp_run(run_delete_case,(ncycles,),timeout=180)
+    nsteps = 4
+    result = mp_run(run_delete_case,(ncycles,nsteps),timeout=180)
     assert result is not None
     print(result)
     res = result[0]
@@ -123,10 +133,8 @@ def test_mugtok_delete():
     assert min(res['npatterns_sim']) >= res['npatterns'][0] + 3
     assert all(n == res['npatterns'][0] for n in res['npatterns'])
     if res['mem_used'][0] is not None:
-        # TokaMaker's own operators leave about 1% of the memory used by a simulation behind, while failing to release
-        # the MUG simulation would leave more than half
-        growth = (res['mem_used'][-1]-res['mem_used'][0])/ncycles
-        assert growth < 0.03*(res['mem_sim'][0]-res['mem_used'][0])
+        assert (res['mem_used'][-1]-res['mem_used'][0])/ncycles < MAX_GROWTH
+        assert (res['mem_step'][-1]-res['mem_step'][0])/nsteps < MAX_GROWTH
     assert res['psi_err'] == 0.0
     # Same tolerance as `test_mugtok_ITER`, relative to the change in flux over the step
     assert res['psi_sim_err'] < 2.E-3

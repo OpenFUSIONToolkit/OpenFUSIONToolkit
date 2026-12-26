@@ -6289,16 +6289,16 @@ IF(.NOT.ASSOCIATED(mat))THEN
     dense_flag(bc_nodes(1)%v)=1
     !---Add dense blocks
     CALL graph_add_dense_blocks(graph1,graph2,dense_flag,bc_nodes)
+    IF(nnonaxi>0)DEALLOCATE(graph1%kr,graph1%lc) ! Created above for non-continuous regions
     NULLIFY(graph1%kr,graph1%lc)
     graph1%nnz=graph2%nnz
     graph1%kr=>graph2%kr
     graph1%lc=>graph2%lc
-    DEALLOCATE(dense_flag)
+    DEALLOCATE(dense_flag,bc_nodes)
   END IF
   !---Add coil blocks
   IF((dt_in>0.d0).AND.(self%ncoils>0))THEN
     ALLOCATE(graphs(2,2))
-    ALLOCATE(graphs(2,1)%g,graphs(1,2)%g,graphs(2,2)%g)
     CALL create_dense_graph(graphs(2,1)%g,self%coil_vec,oft_lag_vec)
     CALL create_dense_graph(graphs(1,2)%g,oft_lag_vec,self%coil_vec)
     CALL create_dense_graph(graphs(2,2)%g,self%coil_vec,self%coil_vec)
@@ -6322,6 +6322,8 @@ IF(.NOT.ASSOCIATED(mat))THEN
     DEALLOCATE(graphs(2,1)%g,graphs(1,2)%g,graphs(2,2)%g)
   END IF
   DEALLOCATE(graphs)
+  !---Free connectivity created here, but not that of the FE representation
+  IF(ASSOCIATED(graph2%kr))DEALLOCATE(graph2%kr,graph2%lc)
 ELSE
   CALL mat%zero
 END IF
@@ -6766,6 +6768,10 @@ IF(ASSOCIATED(self%bc_bmat))DEALLOCATE(self%bc_bmat)
 IF(ASSOCIATED(self%dels_dt))THEN
   CALL self%dels_dt%delete()
   DEALLOCATE(self%dels_dt)
+END IF
+IF(ASSOCIATED(self%dels_full))THEN
+  CALL self%dels_full%delete()
+  DEALLOCATE(self%dels_full)
 END IF
 IF(ASSOCIATED(self%mop_axis))THEN
   CALL self%mop_axis%delete()
