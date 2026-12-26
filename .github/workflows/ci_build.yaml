@@ -43,7 +43,7 @@ jobs:
             cc: "gcc-12", cxx: "g++-12", fc: "gfortran-12",
             python: "python3",
             build_flags: "--nthread=4 --oblas_dynamic_arch --build_umfpack=1 --build_superlu=1",
-            mpi_build_flags: "--nthread=4 --oblas_dynamic_arch --build_umfpack=1 --build_superlu_dist=1"
+            mpi_build_flags: "--nthread=4 --oblas_dynamic_arch --build_umfpack=1 --build_superlu=1 --build_superlu_dist=1"
           }
         - {
             name: "Ubuntu 24.04 GCC 14",
@@ -181,7 +181,7 @@ jobs:
       uses: actions/cache@v6
       with:
         path: builds
-        key: ${{ matrix.config.os }}-${{ matrix.config.cc }}-${{ matrix.parallel }}-${{ hashFiles('src/utilities/build_libs.py', 'compiler_id.txt') }}
+        key: ${{ matrix.config.os }}-${{ matrix.config.cc }}-${{ matrix.parallel }}-${{ hashFiles('src/utilities/build_libs.py', '.github/workflows/ci_build.yaml', 'compiler_id.txt') }}
 
     - name: Create build dir
       if: ${{ steps.cache-ext-libs.outputs.cache-hit != 'true' }}

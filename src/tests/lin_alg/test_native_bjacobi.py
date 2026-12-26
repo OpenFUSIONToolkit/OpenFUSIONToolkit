@@ -92,7 +92,11 @@ def validate_result(iteration_count,converged_error):
     return True
 
 def ilu_count(solver_type, ilu0_count, ilut_count):
-    # Expected iterations for an ILU package: the ILU(0) packages share counts
+    # Expected iterations for an ILU package: the ILU(0) packages share counts.
+    # With several blocks or MPI ranks the counts depend on the METIS partition: these are for METIS
+    # as built by build_libs.py (GKRAND=ON); distribution packages use the C library's rand() and
+    # partition differently. ILUTP (default options) is close to an exact factorization of each block,
+    # so its counts should stay close to those of the matching LU case.
     if solver_type == 1:
         return ilut_count
     return ilu0_count
@@ -231,7 +235,7 @@ def test_ILU_base(solver_type):
 # Test runner for base test case
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_base_nlocal2(solver_type):
-    iteration_count = ilu_count(solver_type, 59, 40)
+    iteration_count = ilu_count(solver_type, 59, 42)
     converged_error = 1.4688646289584524
     check_solver(1, 2, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
@@ -245,7 +249,7 @@ def test_ILU_base_nlocal2_part(solver_type):
 @pytest.mark.coverage
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_mpi2(solver_type):
-    iteration_count = ilu_count(solver_type, 64, 49)
+    iteration_count = ilu_count(solver_type, 64, 50)
     converged_error = 1.4688646289584524
     check_solver(2, 1, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
@@ -258,19 +262,19 @@ def test_ILU_mpi2_nlocal2(solver_type):
 @pytest.mark.coverage
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_mpi2_nlocal2_part(solver_type):
-    iteration_count = ilu_count(solver_type, 67, 58)
+    iteration_count = ilu_count(solver_type, 67, 57)
     converged_error = 1.4688646289584524
     check_solver(2, -2, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_mpi4(solver_type):
-    iteration_count = ilu_count(solver_type, 68, 57)
+    iteration_count = ilu_count(solver_type, 68, 60)
     converged_error = 1.4688646289584524
     check_solver(4, 1, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
 @pytest.mark.parametrize("solver_type", ILU_solvers)
 def test_ILU_mpi4_nlocal2(solver_type):
-    iteration_count = ilu_count(solver_type, 73, 58)
+    iteration_count = ilu_count(solver_type, 73, 65)
     converged_error = 1.4688646289584524
     check_solver(4, 2, solver_type, iteration_count, converged_error, use_ilu='T')
 # Test runner for base test case
@@ -325,7 +329,7 @@ def test_ILU_base_fp32(solver_type):
 @pytest.mark.coverage
 @pytest.mark.parametrize("solver_type", FP32_ILU_solvers)
 def test_ILU_mpi2_fp32(solver_type):
-    iteration_count = ilu_count(solver_type, 64, 49)
+    iteration_count = ilu_count(solver_type, 64, 50)
     converged_error = 1.4688646289584524
     check_solver(2, 1, solver_type, iteration_count, converged_error, use_ilu='T', single_prec='T')
 
