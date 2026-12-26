@@ -45,9 +45,9 @@ mugtok_get_pmesh = ctypes_subroutine(oftpy_lib.mugtok_get_pmesh,
 mugtok_get_gradf = ctypes_subroutine(oftpy_lib.mugtok_get_gradf,
     [c_void_p, ctypes_numpy_array(float64,1), ctypes_numpy_array(float64,1), c_char_p])
 
-# mugtok_destroy(mugtok_ptr,error_str)
+# mugtok_destroy(mugtok_ptr,device_valid,error_str)
 mugtok_destroy = ctypes_subroutine(oftpy_lib.mugtok_destroy,
-    [c_void_p, c_char_p])
+    [c_void_p, c_bool, c_char_p])
 
 ## @endcond
 
@@ -70,6 +70,8 @@ class MUGToksim():
             raise ValueError('TokaMaker object has no active equilibrium')
         ## Parent TokaMaker object (mesh/equilibrium/coils borrowed from it)
         self._tokamaker = tokamaker
+        ## Fortran-side TokaMaker object (replaced on `tokamaker` by `TokaMaker.reset()`)
+        self._tMaker_ptr = tokamaker._tMaker_ptr
         ## OpenFUSIONToolkit environment (See @ref OpenFUSIONToolkit._core.OFT_env "OFT_env")
         self._oft_env = tokamaker._oft_env
         ## C pointer to the Fortran-side combined simulation object
@@ -89,7 +91,9 @@ class MUGToksim():
         '''! Free the Fortran-side object (the borrowed equilibrium/mesh are left intact)'''
         if getattr(self, '_ptr', None) is not None and self._ptr:
             error_string = self._oft_env.get_c_errorbuff()
-            mugtok_destroy(self._ptr, error_string)
+            # The TokaMaker device no longer exists if `reset()` was called on the parent object
+            device_valid = self._tokamaker._tMaker_ptr is self._tMaker_ptr
+            mugtok_destroy(self._ptr, ctypes.c_bool(device_valid), error_string)
             self._ptr = ctypes.c_void_p()
 
     @property

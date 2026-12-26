@@ -22,6 +22,7 @@ USE oft_mesh_type, ONLY: oft_bmesh, oft_mesh, bmesh_findcell, mesh_findcell
 USE oft_mesh_native, ONLY: r_mem, lc_mem, reg_mem
 USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct, multigrid_construct_surf
+USE oft_native_la, ONLY: native_pattern_live
 USE fem_base, ONLY: oft_fem_type, oft_bfem_type
 USE oft_lag_basis, ONLY: oft_scalar_bfem
 USE oft_blag_operators, ONLY: oft_lag_brinterp, oft_lag_bginterp
@@ -121,6 +122,15 @@ IF(nthreads>omp_get_num_procs())THEN
 END IF
 CALL omp_set_num_threads(nthreads)
 END SUBROUTINE oftpy_set_nthreads
+!---------------------------------------------------------------------------------
+!> Get the number of native matrix patterns that are currently allocated
+!!
+!! Used to check that objects release their matrices when they are deleted
+!---------------------------------------------------------------------------------
+SUBROUTINE oftpy_get_npatterns(npatterns) BIND(C,NAME="oftpy_get_npatterns")
+INTEGER(c_int), INTENT(out) :: npatterns !< Number of live patterns
+npatterns=INT(native_pattern_live,c_int)
+END SUBROUTINE oftpy_get_npatterns
 !---------------------------------------------------------------------------------
 !> Setup surface mesh from specified coordinate, connectivity, and region arrays
 !---------------------------------------------------------------------------------

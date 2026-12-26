@@ -10,7 +10,8 @@
 !! nonlinear residual about a pseudo-random state, one field (column block) at a time.
 !! The relative error of every row block is printed and the largest is reported. The Jacobian is then rebuilt
 !! without collapsing rows of fixed DOFs, which must give the same products, and then several times with
-!! different pressure BCs, which must not create new graphs.
+!! different pressure BCs, which must not create new graphs. Finally, the simulation is deleted and set up
+!! again, which must release all matrices.
 !!
 !! If `check_abort=T` a nonlinear run is started instead, so that the input checks made by
 !! run_simulation can be tested. If `check_plot=T` the plotting routine is called instead, which
@@ -24,6 +25,7 @@ USE oft_base
 USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct_surf
 USE oft_la_base, ONLY: oft_vector, oft_graph_ptr
+USE oft_native_la, ONLY: native_pattern_live
 USE fem_composite, ONLY: fem_graph_create, fem_graph_destroy
 USE mhd_utils, ONLY: proton_mass
 USE xmhd_2d
@@ -205,6 +207,7 @@ max_err=MAX(max_err,rel_diff(f0,fp))
 WRITE(*,'(A,ES12.4)')'REBUILD_REL_DIFF = ',max_err
 CALL check_graphs()
 CALL check_finite()
+CALL check_delete()
 CALL oft_finalize
 CONTAINS
 ! Recreate and assemble the Jacobian, with or without collapsed rows, and apply it to `w`
@@ -254,6 +257,28 @@ CALL fp%restore_local(tmp)
 DEALLOCATE(tmp)
 IF(all_finite(fp))CALL oft_abort('NaN not detected','test_jacobian_2d',__FILE__)
 END SUBROUTINE check_finite
+! Check that deleting the simulation releases all matrices, and that it can then be set up again
+SUBROUTINE check_delete()
+INTEGER(i4) :: k
+CALL u%delete()
+CALL w%delete()
+CALL up%delete()
+CALL um%delete()
+CALL fp%delete()
+CALL fm%delete()
+CALL jw%delete()
+CALL f0%delete()
+DEALLOCATE(u,w,up,um,fp,fm,jw,f0)
+DO k=1,2
+  CALL mhd_sim%delete()
+  IF(native_pattern_live/=0)CALL oft_abort('Matrices not released','test_jacobian_2d',__FILE__)
+  IF(ASSOCIATED(mhd_sim%fe_rep).OR.ASSOCIATED(oft_blagrange).OR.ASSOCIATED(mhd_sim%psi_bc)) &
+    CALL oft_abort('Simulation not reset','test_jacobian_2d',__FILE__)
+  IF(k==2)EXIT
+  CALL mhd_sim%setup(mg_mesh,order)
+  CALL mhd_sim%setup_jacobian()
+END DO
+END SUBROUTINE check_delete
 ! Check that only one row (`irow` of field `ifield`) differs between two vectors
 SUBROUTINE check_changed_row(ref,vec,ifield,irow)
 CLASS(oft_vector), INTENT(inout) :: ref,vec

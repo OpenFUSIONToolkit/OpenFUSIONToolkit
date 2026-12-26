@@ -199,12 +199,13 @@ END SUBROUTINE mugtok_get_pmesh
 !---------------------------------------------------------------------------------
 !> Destroy the combined simulation object (the borrowed equilibrium/mesh are left intact)
 !---------------------------------------------------------------------------------
-SUBROUTINE mugtok_destroy(mugtok_ptr,error_str) BIND(C,NAME="mugtok_destroy")
+SUBROUTINE mugtok_destroy(mugtok_ptr,device_valid,error_str) BIND(C,NAME="mugtok_destroy")
 TYPE(c_ptr), VALUE, INTENT(in) :: mugtok_ptr !< Pointer to MUG/TokaMaker object
+LOGICAL(c_bool), VALUE, INTENT(in) :: device_valid !< Does the TokaMaker object used to create `mugtok_ptr` still exist?
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 TYPE(mugtok_instance), POINTER :: sim_obj
 IF(.NOT.mugtok_ccast(mugtok_ptr,sim_obj,error_str))RETURN
-CALL sim_obj%sim%delete()
+CALL sim_obj%sim%delete(device_valid=LOGICAL(device_valid))
 DEALLOCATE(sim_obj%sim)
 IF(ASSOCIATED(sim_obj%r_pmesh))DEALLOCATE(sim_obj%r_pmesh)
 IF(ASSOCIATED(sim_obj%lc_pmesh))DEALLOCATE(sim_obj%lc_pmesh)
