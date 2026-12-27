@@ -785,7 +785,7 @@ END IF
 CALL hexmesh_g2inv(jac,g2op)
 end subroutine hexmesh_hessian
 !---------------------------------------------------------------------------------
-!> Compute the surface normal vector for a given face on a cell
+!> Compute the surface normal vector (outward from the cell) for a given face on a cell
 !!
 !! If face is not a global boundary face the function returns with `norm = 0`
 !!
