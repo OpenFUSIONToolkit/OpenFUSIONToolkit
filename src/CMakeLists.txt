@@ -248,8 +248,8 @@ elseif("${CMAKE_Fortran_COMPILER_ID}" MATCHES "LLVMFlang")
   if(OFT_PACKAGE_BUILD)
     message( FATAL_ERROR "Packaging not supported with LLVM compilers" )
   endif()
-  # Atomic updates of COMPLEX(8) values call libatomic, which LLVM Flang does not link by default
-  if(NOT APPLE)
+  # OpenMP atomic updates of COMPLEX(8) values call libatomic, which LLVM Flang does not link by default
+  if(OFT_USE_OpenMP AND NOT APPLE)
     set( CMAKE_Fortran_STANDARD_LIBRARIES "${CMAKE_Fortran_STANDARD_LIBRARIES} -latomic" )
   endif()
   set( CMAKE_C_FLAGS_DEBUG "-g -Og -fno-omit-frame-pointer" )
