@@ -292,7 +292,9 @@ IF(ierr/=0)CALL oft_abort('Error in MPI_Bcast','smesh_circle_load',__FILE__)
 IF(mesh_type==1)THEN
   allocate(oft_trimesh::mg_mesh%smeshes(mg_mesh%mgdim))
   DO i=1,mg_mesh%mgdim
-    CALL mg_mesh%smeshes(i)%setup(mesh_sphere_id,.FALSE.)
+    ! NVHPC workaround: setup is called through pointers (see above)
+    smesh=>mg_mesh%smeshes(i)
+    CALL smesh%setup(mesh_sphere_id,.FALSE.)
   END DO
   CALL multigrid_level(mg_mesh,1)
   smesh=>mg_mesh%smeshes(1)
@@ -317,7 +319,9 @@ IF(mesh_type==1)THEN
 ELSE
   allocate(oft_quadmesh::mg_mesh%smeshes(mg_mesh%mgdim))
   DO i=1,mg_mesh%mgdim
-    CALL mg_mesh%smeshes(i)%setup(mesh_sphere_id,.FALSE.)
+    ! NVHPC workaround: setup is called through pointers (see above)
+    smesh=>mg_mesh%smeshes(i)
+    CALL smesh%setup(mesh_sphere_id,.FALSE.)
   END DO
   CALL multigrid_level(mg_mesh,1)
   smesh=>mg_mesh%smeshes(1)
