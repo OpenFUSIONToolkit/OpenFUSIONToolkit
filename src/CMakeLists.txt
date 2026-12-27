@@ -474,6 +474,9 @@ if( OFT_SUPERLU_FOUND )
     include( CheckCSourceCompiles )
     set( CMAKE_REQUIRED_INCLUDES ${OFT_SUPERLU_INCLUDE_DIRS} )
     set( CMAKE_REQUIRED_LIBRARIES ${OFT_SUPERLU_LIBRARIES} ${EXT_LIBS} )
+    if( UNIX )
+      list( APPEND CMAKE_REQUIRED_LIBRARIES m ) # Needed by static libraries, not implied by every C compiler
+    endif()
     check_c_source_compiles( "
       #include \"slu_sdefs.h\"
       int main(void) {
