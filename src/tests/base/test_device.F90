@@ -270,8 +270,40 @@ CALL oft_dev_delete(b%dev)
 CALL check(oft_dev_stats%bytes_alloc==0,'memory of original and copy not freed')
 DEALLOCATE(a%v,b%v)
 DEALLOCATE(a,b)
+CALL test_copy_outlives
 CALL oft_dev_reset_stats
 END SUBROUTINE test_copy
+! A copy placed at the address of an original whose device copy was removed does not own it
+SUBROUTINE test_copy_outlives
+INTEGER(i4), PARAMETER :: n = 50
+REAL(r8), POINTER, CONTIGUOUS :: v(:),w(:)
+TYPE(oft_dev_array), TARGET :: dev,other
+TYPE(oft_dev_array) :: saved
+ALLOCATE(v(n),w(n)); v=1.d0; w=2.d0
+CALL oft_dev_create(other,w)
+CALL oft_dev_create(dev,v)
+saved=dev
+CALL oft_dev_delete(dev)
+! Removal and reset only clear the copy
+dev=saved
+CALL oft_dev_delete(dev)
+CALL check(.NOT.dev%enabled,'removal from a copy that outlived the original')
+dev=saved
+CALL oft_dev_reset(dev)
+CALL check(.NOT.dev%enabled,'reset of a copy that outlived the original')
+CALL check(oft_dev_stats%bytes_alloc==8*n,'memory after removal from a copy that outlived the original')
+! A new device copy can be created
+dev=saved
+CALL oft_dev_create(dev,v)
+CALL oft_dev_to_device(dev)
+CALL oft_dev_device_changed(dev)
+CALL oft_dev_to_host(dev)
+CALL check(ALL(v==1.d0),'values of a copy that outlived the original')
+CALL oft_dev_delete(other)
+CALL oft_dev_delete(dev)
+CALL check(oft_dev_stats%bytes_alloc==0,'memory of a copy that outlived the original not freed')
+DEALLOCATE(v,w)
+END SUBROUTINE test_copy_outlives
 ! Threads work on their own arrays at the same time
 SUBROUTINE test_threads
 INTEGER(i4), PARAMETER :: n = 200, m = 64

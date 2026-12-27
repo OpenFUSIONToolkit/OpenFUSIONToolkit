@@ -59,11 +59,12 @@ PRIVATE
 !! Embed by value in the object that owns the host array. Copies of that object (eg. from
 !! `ALLOCATE(...,source=)`) do not own the device copy. They are treated as having none by
 !! @ref oft_dev_create, @ref oft_dev_delete and @ref oft_dev_reset, one of which must be
-!! called before any other use. Call @ref oft_dev_to_host on the original before copying
-!! host values.
+!! called before any other use. This also holds if the original no longer exists. Call
+!! @ref oft_dev_to_host on the original before copying host values.
 !!
 !! Copies are detected from the address of this object, so it must stay at one address while
-!! it has a device copy. Use it as a component of an object with the `TARGET` or `POINTER`
+!! it has a device copy. As a copy may be placed at the address of a deleted original, each
+!! device copy also has a unique number that is only valid until it is removed. Use it as a component of an object with the `TARGET` or `POINTER`
 !! attribute, or as a variable with the `TARGET` attribute.
 !------------------------------------------------------------------------------
 TYPE, PUBLIC :: oft_dev_array
@@ -74,6 +75,7 @@ TYPE, PUBLIC :: oft_dev_array
   TYPE(c_ptr) :: host = c_null_ptr !< Address of host copy
   TYPE(c_ptr) :: dev = c_null_ptr !< Address of device copy
   TYPE(c_ptr) :: owner = c_null_ptr !< Address of the object that created the device copy (detects copies)
+  INTEGER(i8) :: id = 0 !< Unique number of the device copy (detects copies that outlive the original)
 END TYPE oft_dev_array
 !------------------------------------------------------------------------------
 !> Counts of device transfers and memory
@@ -164,6 +166,9 @@ INTERFACE
 END INTERFACE
 #endif
 REAL(r8), TARGET :: dev_empty(1) = 0.d0 !< Address used for arrays without entries
+INTEGER(i8) :: dev_last_id = 0 !< Last number given to a device copy
+INTEGER(i4) :: dev_nlive = 0 !< Number of existing device copies
+INTEGER(i8), ALLOCATABLE :: dev_live_ids(:) !< Numbers of existing device copies, in increasing order [>=dev_nlive]
 PUBLIC oft_dev_create, oft_dev_delete, oft_dev_reset, oft_dev_get, oft_dev_use, oft_dev_to_device, &
   oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed, oft_dev_reset_stats
 CONTAINS
@@ -183,7 +188,7 @@ TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
 TYPE(c_ptr), INTENT(in) :: host !< Address of host array
 INTEGER(c_size_t), INTENT(in) :: nbytes !< Size of host array in bytes
 #ifdef OFT_GPU
-IF(dev_owned(self))CALL oft_abort('Array already has a device copy','oft_dev_create',__FILE__)
+IF(dev_exists(self))CALL oft_abort('Array already has a device copy','oft_dev_create',__FILE__)
 IF(nbytes>0)THEN
   self%dev=oft_dev_alloc_c(host,nbytes)
   IF(.NOT.C_ASSOCIATED(self%dev))CALL oft_abort('Device memory allocation failed','oft_dev_create',__FILE__)
@@ -196,6 +201,7 @@ self%dev_valid=.FALSE.
 self%nbytes=nbytes
 self%host=host
 self%owner=C_LOC(self)
+CALL dev_register(self%id)
 !$omp atomic
 oft_dev_stats%bytes_alloc=oft_dev_stats%bytes_alloc+INT(nbytes,i8)
 #endif
@@ -251,7 +257,8 @@ END SUBROUTINE dev_create_c8
 SUBROUTINE oft_dev_delete(self)
 TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
 #ifdef OFT_GPU
-IF(dev_owned(self))THEN
+IF(dev_exists(self))THEN
+  CALL dev_unregister(self%id)
   IF(self%nbytes>0)CALL oft_dev_free_c(self%host,self%dev)
   !$omp atomic
   oft_dev_stats%bytes_alloc=oft_dev_stats%bytes_alloc-INT(self%nbytes,i8)
@@ -264,7 +271,7 @@ END SUBROUTINE oft_dev_delete
 !------------------------------------------------------------------------------
 SUBROUTINE oft_dev_reset(self)
 TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
-IF(dev_owned(self))CALL oft_abort('Only copies can be reset, use "oft_dev_delete"','oft_dev_reset',__FILE__)
+IF(dev_exists(self))CALL oft_abort('Only copies can be reset, use "oft_dev_delete"','oft_dev_reset',__FILE__)
 CALL dev_clear(self)
 END SUBROUTINE oft_dev_reset
 !------------------------------------------------------------------------------
@@ -279,7 +286,81 @@ self%nbytes=0
 self%host=c_null_ptr
 self%dev=c_null_ptr
 self%owner=c_null_ptr
+self%id=0
 END SUBROUTINE dev_clear
+!------------------------------------------------------------------------------
+!> Give a new device copy a unique number and record that it exists
+!------------------------------------------------------------------------------
+SUBROUTINE dev_register(id)
+INTEGER(i8), INTENT(out) :: id !< Number of the device copy
+INTEGER(i8), ALLOCATABLE :: tmp(:)
+!$omp critical (oft_dev_ids)
+IF(.NOT.ALLOCATED(dev_live_ids))ALLOCATE(dev_live_ids(64))
+IF(dev_nlive==SIZE(dev_live_ids))THEN
+  ALLOCATE(tmp(2*dev_nlive))
+  tmp(1:dev_nlive)=dev_live_ids
+  CALL MOVE_ALLOC(tmp,dev_live_ids)
+END IF
+dev_last_id=dev_last_id+1
+id=dev_last_id
+dev_nlive=dev_nlive+1
+dev_live_ids(dev_nlive)=id
+!$omp end critical (oft_dev_ids)
+END SUBROUTINE dev_register
+!------------------------------------------------------------------------------
+!> Record that a device copy was removed
+!------------------------------------------------------------------------------
+SUBROUTINE dev_unregister(id)
+INTEGER(i8), INTENT(in) :: id !< Number of the device copy
+INTEGER(i4) :: i,k
+!$omp critical (oft_dev_ids)
+k=dev_find_id(id)
+IF(k>0)THEN
+  DO i=k+1,dev_nlive
+    dev_live_ids(i-1)=dev_live_ids(i)
+  END DO
+  dev_nlive=dev_nlive-1
+END IF
+!$omp end critical (oft_dev_ids)
+END SUBROUTINE dev_unregister
+!------------------------------------------------------------------------------
+!> Find the number of a device copy in the list of existing ones (binary search)
+!!
+!! @note Must be called inside the critical section `oft_dev_ids`
+!------------------------------------------------------------------------------
+FUNCTION dev_find_id(id) RESULT(k)
+INTEGER(i8), INTENT(in) :: id !< Number of the device copy
+INTEGER(i4) :: k !< Position in `dev_live_ids` (0 if the device copy does not exist)
+INTEGER(i4) :: k1,k2
+k1=1
+k2=dev_nlive
+DO WHILE(k1<=k2)
+  k=(k1+k2)/2
+  IF(dev_live_ids(k)==id)RETURN
+  IF(dev_live_ids(k)<id)THEN
+    k1=k+1
+  ELSE
+    k2=k-1
+  END IF
+END DO
+k=0
+END FUNCTION dev_find_id
+!------------------------------------------------------------------------------
+!> Does this object own a device copy that still exists?
+!!
+!! Unlike @ref dev_owned this also detects a copy that was placed at the address of a deleted
+!! original. Used when device copies are created or removed.
+!------------------------------------------------------------------------------
+FUNCTION dev_exists(self) RESULT(exists)
+TYPE(oft_dev_array), TARGET, INTENT(in) :: self !< Device array
+LOGICAL :: exists !< Device copy exists and was created through `self`
+exists=dev_owned(self)
+IF(exists)THEN
+  !$omp critical (oft_dev_ids)
+  exists=dev_find_id(self%id)>0
+  !$omp end critical (oft_dev_ids)
+END IF
+END FUNCTION dev_exists
 !------------------------------------------------------------------------------
 !> Does this object own a device copy, instead of being a copy of one that does?
 !------------------------------------------------------------------------------
