@@ -59,6 +59,7 @@ USE oft_base
 USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct_surf
 !
+USE, INTRINSIC :: iso_fortran_env, ONLY: error_unit
 USE oft_stitching, ONLY: oft_global_stitch
 USE oft_la_base, ONLY: oft_vector, oft_matrix
 USE oft_solver_base, ONLY: oft_solver
@@ -73,6 +74,7 @@ USE xmhd_2d
 USE taylor_green_helpers, ONLY: rho_ana, vx_init, vz_init, p_init
 IMPLICIT NONE
 INTEGER(i4) :: io_unit,ierr
+LOGICAL :: stderr_open
 REAL(r8), POINTER :: vec_vals(:)
 TYPE(oft_xmhd_2d_sim) :: mhd_sim
 TYPE(multigrid_mesh) :: mg_mesh
@@ -248,6 +250,9 @@ mhd_sim%ittarget=ittarget
 oft_env%pm=pm
 
 CALL mhd_sim%run_simulation()
+!---Run must not close the error unit on any process
+INQUIRE(UNIT=error_unit,OPENED=stderr_open)
+IF(.NOT.oft_mpi_and(stderr_open))CALL oft_abort('Error unit closed during run','test_taylor_green_2d',__FILE__)
 !---Default pressure condition must be the same for all copies of a node (between processes and periodic images)
 CALL check_pressure_bc()
 

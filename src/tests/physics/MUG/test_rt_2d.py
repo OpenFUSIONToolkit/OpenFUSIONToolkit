@@ -106,12 +106,13 @@ def check_rate(name, gamma, gamma_ref, tol):
     return math.isfinite(gamma) and abs(gamma/gamma_ref-1.0) < tol
 
 #============================================================================
-def test_stable_at_rest():
+@pytest.mark.parametrize("nproc", (1, pytest.param(2, marks=pytest.mark.mpi)))
+def test_stable_at_rest(nproc):
     '''Non-linear run of a stable stratification (density decreasing upward) with no seed: the plasma must stay
     at rest. The kinetic energy after 40 steps is compared with that of free fall over the same time, so a wrong
     sign or magnitude of gravity (relative to the hydrostatic pressure gradient) fails the test.'''
     nsteps = 40
-    assert rt_2d_setup(False, nsteps, L_n=-L_N, V1=0.0)
+    assert rt_2d_setup(False, nsteps, L_n=-L_N, V1=0.0, nproc=nproc)
     time, ven = kinetic_energy()
     ke_free_fall = 0.5*M_I*N_0*(G_ACCEL*DT*nsteps)**2
     # The remaining motion is the adjustment of the projected equilibrium to discrete balance
