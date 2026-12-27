@@ -231,7 +231,7 @@ real(r8), allocatable, dimension(:) :: extrapt
 type(oft_vector_ptr), allocatable, dimension(:) :: extrap_fields
 !---
 character(LEN=TDIFF_RST_LEN) :: rst_char
-integer(i4) :: i,j,io_stat,rst_tmp,npre
+integer(i4) :: i,j,io_stat,rst_tmp,npre,nbuild
 real(r8) :: n_avg, u_avg(3), T_avg, psi_avg, by_avg,elapsed_time
 real(r8), pointer :: plot_vals(:),plot_vec(:,:)
 current_sim=>self
@@ -340,6 +340,7 @@ END IF
 ! Begin time stepping
 !---------------------------------------------------------------------------
 npre=0
+nbuild=0
 DO i=1,self%nsteps
   IF(oft_env%head_proc)CALL mytimer%tick()
   IF(self%timestep_cn)THEN
@@ -360,7 +361,10 @@ DO i=1,self%nsteps
   IF(ABS(1.d0-self%jac_dt/pre_jac_dt)>0.1d0)npre=0
   IF((.NOT.self%mfnk).OR.MOD(npre,self%pre_freq)==0)THEN
     CALL update_jacobian(u)
-    CALL solver%pre%update(.FALSE.) ! Sparsity pattern is fixed, symbolic steps are only done once
+    !---The sparsity pattern is fixed, but some LU packages also keep the matching and scaling from the last
+    !---full update. Repeat it for the first two updates, as the initial state may not be representative
+    nbuild=nbuild+1
+    CALL solver%pre%update(nbuild<=2)
     pre_jac_dt=self%jac_dt
   END IF
   !
@@ -561,7 +565,7 @@ DO i=1,self%nsteps
     IF(i==2)THEN
       self%jac_dt=self%dt*2.d0/3.d0
       CALL build_jacobian(self,self%u0)
-      CALL solver%pre%update(.FALSE.) ! Sparsity pattern is fixed, symbolic steps are only done once
+      CALL solver%pre%update(.TRUE.)
     END IF
     CALL un2%add(-1.d0,4.d0,un1)
     CALL un2%scale(1.d0/3.d0)
