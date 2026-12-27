@@ -13,6 +13,7 @@
 !! \f$ \nabla \times A \times \hat{n} = \hat{x} \times \hat{n} \f$ on the boundary
 !! - Outward flux of a vector field through the boundary, which depends on the
 !! direction of the boundary mesh normals
+!! - Boundary term of the first case computed with a H(Curl) + Grad(H^1) basis
 !!
 !! @authors Chris Hansen
 !! @date April 2013
@@ -25,12 +26,15 @@ USE oft_mesh_cube, ONLY: mesh_cube_id
 USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct
 USE fem_base, ONLY: oft_ml_fem_type
+USE fem_composite, ONLY: oft_ml_fem_comp_type
 USE fem_utils, ONLY: fem_interp
 USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_blag_operators, ONLY: oft_blag_nproject
-USE oft_hcurl_basis, ONLY: oft_hcurl_setup
+USE oft_h1_basis, ONLY: oft_h1_setup
+USE oft_hcurl_basis, ONLY: oft_hcurl_setup, oft_hcurl_grad_setup
 USE oft_hcurl_operators, ONLY: oft_hcurl_getkop, oft_hcurl_getwop, &
   oft_hcurl_cinterp, oft_hcurl_bcurl
+USE oft_hcurl_grad_operators, ONLY: oft_hcurl_grad_cross_sint
 USE oft_la_base, ONLY: oft_vector, oft_matrix
 USE oft_solver_base, ONLY: oft_solver
 USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre
@@ -41,6 +45,8 @@ INTEGER(i4) :: order,ierr,io_unit
 REAL(r8) :: fluxes(2)
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_hcurl,ML_oft_bhcurl,ML_oft_lagrange,ML_oft_blagrange
+TYPE(oft_ml_fem_type), TARGET :: ML_oft_h1,ML_h1grad
+TYPE(oft_ml_fem_comp_type) :: ML_hcurl_grad
 NAMELIST/test_hcurl_options/order
 !---Initialize enviroment
 CALL oft_init
@@ -54,6 +60,8 @@ IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for
 !---
 CALL oft_hcurl_setup(mg_mesh,order,ML_oft_hcurl,ML_oft_bhcurl)
 CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,ML_blag_obj=ML_oft_blagrange,minlev=-1)
+CALL oft_h1_setup(mg_mesh,order+1,ML_oft_h1,minlev=-1)
+CALL oft_hcurl_grad_setup(ML_oft_hcurl,ML_oft_h1,ML_hcurl_grad,ML_h1grad,-1)
 !---Run tests
 oft_env%pm=.FALSE.
 CALL test_flux
@@ -121,8 +129,9 @@ SUBROUTINE test_wop
 !---Create solver objects
 CLASS(oft_solver), POINTER :: winv
 !---Local variables
-REAL(r8) :: uu,bx
-CLASS(oft_vector), POINTER :: u,v
+REAL(r8) :: uu,bx,cross_err
+REAL(r8), POINTER, DIMENSION(:) :: vvals,wvals
+CLASS(oft_vector), POINTER :: u,v,w
 CLASS(oft_matrix), POINTER :: wop => NULL()
 TYPE(oft_hcurl_cinterp) :: Bfield
 TYPE(uniform_field) :: xfield
@@ -136,6 +145,15 @@ CALL ML_oft_hcurl%vec_create(v)
 CALL oft_hcurl_getwop(ML_oft_hcurl%current_level,wop,'none')
 !---Compute RHS
 CALL oft_hcurl_bcurl(ML_oft_hcurl%current_level,ML_oft_bhcurl%current_level,xfield,v)
+!---The same boundary term computed for the H(Curl) + Grad(H^1) basis must match, including its sign
+CALL ML_hcurl_grad%vec_create(w)
+CALL oft_hcurl_grad_cross_sint(ML_hcurl_grad%current_level,xfield,w)
+NULLIFY(vvals,wvals)
+CALL v%get_local(vvals)
+CALL w%get_local(wvals,1)
+cross_err=oft_mpi_max(MAXVAL(ABS(wvals-vvals)))/oft_mpi_max(MAXVAL(ABS(vvals)))
+CALL w%delete
+DEALLOCATE(w,vvals,wvals)
 !---Setup matrix solver
 CALL create_cg_solver(winv)
 winv%A=>wop
@@ -156,6 +174,7 @@ IF(oft_env%head_proc)THEN
   WRITE(io_unit,*)uu
   WRITE(io_unit,*)bx
   WRITE(io_unit,*)fluxes
+  WRITE(io_unit,*)cross_err
   CLOSE(io_unit)
 END IF
 !---Destroy vectors

@@ -54,12 +54,14 @@ def validate_result():
         energy = float(fid.readline())
         bx_int = float(fid.readline())
         fluxes = [float(val) for val in fid.readline().split()]
-    # The last three depend on the direction of the boundary normals (outward)
+        cross_err = float(fid.readline())
+    # All but the first depend on the direction of the boundary normals (outward)
     checks = (
         ('Field energy', energy, 1.),
         ('Integral of Bx', bx_int, 1.),
         ('Boundary flux', fluxes[0], 3.),
-        ('Projected boundary flux', fluxes[1], 3.)
+        ('Projected boundary flux', fluxes[1], 3.),
+        ('Difference of H(Curl) + Grad(H1) boundary term', cross_err, 0.)
     )
     result = True
     for (name, actual, expected) in checks:

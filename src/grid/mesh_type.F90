@@ -624,8 +624,6 @@ ABSTRACT INTERFACE
   !------------------------------------------------------------------------------
   !> Compute the surface normal vector (outward from the cell) for a given face on a cell
   !!
-  !! If face is not a global boundary face the function returns with `norm = 0`
-  !!
   !! @note The logical position in the cell must be on the chosen face for this
   !! subroutine, else an error will be thrown
   !------------------------------------------------------------------------------
