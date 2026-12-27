@@ -511,6 +511,9 @@ if( OFT_SUPERLU_DIST_FOUND )
     if( OFT_USE_MPI )
       list( APPEND CMAKE_REQUIRED_LIBRARIES ${MPI_C_LIBRARIES} )
     endif()
+    if( UNIX )
+      list( APPEND CMAKE_REQUIRED_LIBRARIES m ) # Needed by static libraries, not implied by every C compiler
+    endif()
     check_c_source_compiles( "
       #include \"superlu_sdefs.h\"
       int main(void) {
