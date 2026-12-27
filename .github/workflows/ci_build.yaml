@@ -118,6 +118,25 @@ jobs:
               python: "python3",
               mpi_build_flags: "--nthread=2 --oblas_dynamic_arch --build_petsc=1 --petsc_version=3.23 --petsc_openmp=1 --build_cmake=1 --oft_use_lto=0"
             }
+          # GPU vendor compilers, CPU builds only as the runners have no GPU
+          - parallel: mpich
+            config: {
+              name: "Ubuntu 24.04 NVHPC 26.9",
+              os: ubuntu-24.04,
+              cc: "nvc", cxx: "nvc++", fc: "nvfortran",
+              python: "python3",
+              mpi_build_flags: "--nthread=4 --build_umfpack=1 --build_superlu_dist=1 --oft_use_lto=0",
+              nvhpc_ver: "26.9"
+            }
+          - parallel: mpich
+            config: {
+              name: "Ubuntu 24.04 ROCm 10.2",
+              os: ubuntu-24.04,
+              cc: "clang", cxx: "clang++", fc: "flang",
+              python: "python3",
+              mpi_build_flags: "--nthread=4 --oblas_dynamic_arch --hdf5_cmake_build --build_umfpack=1 --build_superlu_dist=1 --oft_use_lto=0",
+              rocm_ver: "10.2"
+            }
 
     steps:
     - name: Checkout repo
@@ -163,12 +182,41 @@ jobs:
         echo "source /opt/intel/oneapi/mkl/latest/env/vars.sh" >> ${{ github.workspace }}/setup_env.sh
         echo "ulimit -s unlimited" >> ${{ github.workspace }}/setup_env.sh
 
+    - name: Install NVIDIA HPC SDK
+      if: ${{ matrix.config.nvhpc_ver }}
+      timeout-minutes: 30
+      env:
+        NVHPC_VER: ${{ matrix.config.nvhpc_ver }}
+      run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet # The SDK needs about 20 GB during installation
+        wget -qO- https://developer.download.nvidia.com/hpc-sdk/ubuntu/DEB-GPG-KEY-NVIDIA-HPC-SDK | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-hpcsdk-archive-keyring.gpg
+        echo "deb [signed-by=/usr/share/keyrings/nvidia-hpcsdk-archive-keyring.gpg] https://developer.download.nvidia.com/hpc-sdk/ubuntu/amd64 /" | sudo tee /etc/apt/sources.list.d/nvhpc.list
+        sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/nvhpc.list" -o APT::Get::List-Cleanup="0"
+        sudo apt-get install -y --no-install-recommends nvhpc-${NVHPC_VER/./-}
+        sudo apt-get clean
+        df -h /
+        echo "export PATH=/opt/nvidia/hpc_sdk/Linux_x86_64/${NVHPC_VER}/compilers/bin:\$PATH" >> ${{ github.workspace }}/setup_env.sh
+
+    # Uses the names clang/flang, as the build tools of some libraries do not recognize amdclang/amdflang
+    - name: Install ROCm compilers
+      if: ${{ matrix.config.rocm_ver }}
+      timeout-minutes: 15
+      env:
+        ROCM_VER: ${{ matrix.config.rocm_ver }}
+      run: |
+        wget -qO- https://stable.repo.amd.com/rocm/gpg/packages.gpg | sudo gpg --dearmor -o /usr/share/keyrings/amdrocm.gpg
+        echo "deb [arch=amd64 signed-by=/usr/share/keyrings/amdrocm.gpg] https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/ stable main" | sudo tee /etc/apt/sources.list.d/amdrocm.list
+        sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/amdrocm.list" -o APT::Get::List-Cleanup="0"
+        sudo apt-get install -y --no-install-recommends amdrocm-llvm${ROCM_VER}
+        echo "export PATH=/opt/rocm/core-${ROCM_VER}/lib/llvm/bin:\$PATH" >> ${{ github.workspace }}/setup_env.sh
+
+    # NVHPC prints an empty line first, and its default target CPU, which the cached libraries depend on
     - name: Check compilers
       run: |
         source ${{ github.workspace }}/setup_env.sh
-        $CC --version | head -1 > compiler_id.txt
-        $CXX --version | head -1 >> compiler_id.txt
-        $FC --version | head -1 >> compiler_id.txt
+        $CC --version | grep -m1 . > compiler_id.txt
+        $CXX --version | grep -m1 . >> compiler_id.txt
+        $FC --version | grep -m1 . >> compiler_id.txt
         cat compiler_id.txt
 
     - name: Setup PyVista
@@ -218,7 +266,7 @@ jobs:
       uses: actions/upload-artifact@v7
       if: failure()
       with:
-        name: Library_failure_log-${{ matrix.config.os }}_${{ matrix.parallel }}
+        name: Library_failure_log-${{ matrix.config.os }}_${{ matrix.config.cc }}_${{ matrix.parallel }}
         path: builds/build/build_error.log
 
     - name: Configure OFT
