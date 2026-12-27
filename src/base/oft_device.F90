@@ -7,8 +7,16 @@
 !
 !> Device copies of host arrays for GPU offload
 !!
-!! An @ref oft_dev_array holds the device copy of one contiguous host array and tracks
-!! which of the two copies is current. Data is only moved when a stale copy is needed:
+!! `map` clauses do not copy an array that is already on the device, even if its values
+!! changed on the host, so arrays that stay there between kernels need a record of which
+!! copy is current. An @ref oft_dev_array holds that record for one contiguous host array.
+!!
+!! This module is for types that own arrays (eg. native vectors and matrices), not for the
+!! code that uses them. Each function of such a type that reads or changes the array makes
+!! the calls below, so its callers do not have to know where the data is. Kernels that only
+!! use temporary or host data need `map` clauses, but not this module.
+!!
+!! Data is only moved when a stale copy is needed:
 !!
 !! | Event | Call |
 !! |-------|------|
@@ -25,6 +33,10 @@
 !! - `shadow`: For debugging without a GPU. The device copy is a second host array, and stale
 !!   copies are filled with NaN (-1 for integers), so a missing call from the table above
 !!   changes results instead of going unnoticed.
+!!
+!! Backends that run on a GPU will manage device memory with OpenMP directives in this
+!! module (`target enter data`, `target update` and `target exit data`). The C interface in
+!! `oft_device_bridge.h` is only for backends without OpenMP offload, such as `shadow`.
 !!
 !! @note Different arrays may be used by different OpenMP threads at the same time, but
 !! calls for one array must not overlap. Arrays shared by threads must be made current
@@ -101,7 +113,7 @@ INTERFACE oft_dev_get
   MODULE PROCEDURE dev_get_c8
 END INTERFACE oft_dev_get
 #ifdef OFT_GPU
-!---Backend interface, see "oft_device_bridge.h"
+!---Interface for backends without OpenMP offload, see "oft_device_bridge.h"
 INTERFACE
 !------------------------------------------------------------------------------
 !> Allocate device memory

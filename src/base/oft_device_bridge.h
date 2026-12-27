@@ -3,8 +3,9 @@
 *
 * SPDX-License-Identifier: LGPL-3.0-only
 *------------------------------------------------------------------------------
-* Device memory interface that each GPU backend implements (one source file per
-* backend, selected by OFT_GPU_BACKEND). Only called from oft_device.F90.
+* Device memory interface for GPU backends that do not use OpenMP offload (selected by
+* OFT_GPU_BACKEND), currently only the shadow backend. Backends that use OpenMP offload
+* manage memory with directives in oft_device.F90 instead. Only called from that file.
 *
 * All functions wait for completion before returning.
 *----------------------------------------------------------------------------*/
@@ -12,9 +13,8 @@
 #define OFT_DEVICE_BRIDGE_H
 #include <stddef.h>
 
-/* Allocate `nbytes` (> 0) of device memory as the device copy of `host`. Backends that use
-*  OpenMP offload also associate the two, so that `map` clauses on the host array find it.
-*  Contents are undefined. Returns NULL on failure */
+/* Allocate `nbytes` (> 0) of device memory as the device copy of `host`. Contents are
+*  undefined. Returns NULL on failure */
 void *oft_dev_alloc_c(const void *host, size_t nbytes);
 
 /* Undo `oft_dev_alloc_c` */
