@@ -119,13 +119,13 @@ jobs:
               mpi_build_flags: "--nthread=2 --oblas_dynamic_arch --build_petsc=1 --petsc_version=3.23 --petsc_openmp=1 --build_cmake=1 --oft_use_lto=0"
             }
           # GPU vendor compilers, CPU builds only as the runners have no GPU
-          - parallel: openmp
+          - parallel: hpcx
             config: {
               name: "Ubuntu 24.04 NVHPC 26.9",
               os: ubuntu-24.04,
               cc: "nvc", cxx: "nvc++", fc: "nvfortran",
               python: "python3",
-              build_flags: "--nthread=4 --build_umfpack=1 --build_superlu=1 --oft_use_lto=0",
+              mpi_build_flags: "--nthread=4 --build_umfpack=1 --build_superlu_dist=1 --oft_use_lto=0",
               nvhpc_ver: "26.9"
             }
           - parallel: mpich
@@ -195,7 +195,8 @@ jobs:
         sudo apt-get install -y --no-install-recommends nvhpc-${NVHPC_VER/./-}
         sudo apt-get clean
         df -h /
-        echo "export PATH=/opt/nvidia/hpc_sdk/Linux_x86_64/${NVHPC_VER}/compilers/bin:\$PATH" >> ${{ github.workspace }}/setup_env.sh
+        NVHPC_DIR=/opt/nvidia/hpc_sdk/Linux_x86_64/${NVHPC_VER}
+        echo "export PATH=${NVHPC_DIR}/compilers/bin:${NVHPC_DIR}/comm_libs/mpi/bin:\$PATH" >> ${{ github.workspace }}/setup_env.sh
 
     # Uses the names clang/flang, as the build tools of some libraries do not recognize amdclang/amdflang
     - name: Install ROCm compilers
@@ -261,6 +262,16 @@ jobs:
       run: |
         source ${{ github.workspace }}/setup_env.sh
         python ../src/utilities/build_libs.py ${{ matrix.config.mpi_build_flags }} --no_dl_progress --build_arpack=1 --oft_build_tests=1 --build_openmpi=1
+
+    # OpenMPI (HPC-X) included in the NVIDIA HPC SDK, as MPICH does not build with its compilers
+    - name: Build external (HPC-X+OpenMP)
+      if: ${{ matrix.parallel == 'hpcx' }}
+      shell: bash
+      timeout-minutes: 60
+      working-directory: builds
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        python ../src/utilities/build_libs.py ${{ matrix.config.mpi_build_flags }} --no_dl_progress --build_arpack=1 --oft_build_tests=1 --mpi_cc=$(which mpicc) --mpi_cxx=$(which mpicxx) --mpi_fc=$(which mpifort)
 
     - name: Upload library failure log
       uses: actions/upload-artifact@v7
