@@ -119,13 +119,13 @@ jobs:
               mpi_build_flags: "--nthread=2 --oblas_dynamic_arch --build_petsc=1 --petsc_version=3.23 --petsc_openmp=1 --build_cmake=1 --oft_use_lto=0"
             }
           # GPU vendor compilers, CPU builds only as the runners have no GPU
-          - parallel: mpich
+          - parallel: openmp
             config: {
               name: "Ubuntu 24.04 NVHPC 26.9",
               os: ubuntu-24.04,
               cc: "nvc", cxx: "nvc++", fc: "nvfortran",
               python: "python3",
-              mpi_build_flags: "--nthread=4 --build_umfpack=1 --build_superlu_dist=1 --oft_use_lto=0",
+              build_flags: "--nthread=4 --build_umfpack=1 --build_superlu=1 --oft_use_lto=0",
               nvhpc_ver: "26.9"
             }
           - parallel: mpich

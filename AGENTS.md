@@ -131,7 +131,7 @@ Non-ASCII characters in source files (Fortran, C/C++, and Python) are errors and
 
 | Workflow | File | Trigger | Purpose |
 |---|---|---|---|
-| **CI Build** | `ci_build.yaml` | push to main, ci_debug; PRs — only when `src/**` (excluding `src/docs/**`) or the workflow file changes | Full matrix build (GCC, Intel, macOS) x (OpenMP, MPICH, OpenMPI), plus CPU builds with NVHPC and ROCm compilers (MPICH) |
+| **CI Build** | `ci_build.yaml` | push to main, ci_debug; PRs — only when `src/**` (excluding `src/docs/**`) or the workflow file changes | Full matrix build (GCC, Intel, macOS) x (OpenMP, MPICH, OpenMPI), plus CPU builds with NVHPC (OpenMP) and ROCm compilers (MPICH) |
 | **Lint** | `lint.yaml` | push to main, PRs | ruff check + Fortran stack check + non-ASCII check |
 | **Coverage** | `cov_build.yaml` | push to main, cov_debug; PRs — only when `src/**` (excluding `src/docs/**`) or the codecov/workflow files change | Build with `--coverage`, upload to Codecov |
 | **CD Build and Deployment** | `cd_combined.yaml` | push to main, pypi_release; manual | Release and nightly package/PyPI builds (deploy from `pypi_release`) |
