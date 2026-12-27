@@ -898,7 +898,9 @@ NULLIFY(xloc)
 call x%set(0.d0)
 CALL x%borrow_local(xloc,OFT_ACCESS_ACCUMULATE)
 !---Integerate over the volume
-!$omp parallel default(firstprivate) shared(xloc,field) private(curved,det)
+! NVHPC workaround: `hcurl_rep` is shared, as nvfortran (26.5 and 26.9) breaks private polymorphic pointers:
+! method calls use the declared type and the code can overwrite other variables of the thread
+!$omp parallel default(firstprivate) shared(xloc,field,hcurl_rep) private(curved,det)
 allocate(j(hcurl_rep%nce),rop(3,hcurl_rep%nce))
 !$omp do schedule(guided)
 do i=1,hcurl_rep%mesh%nc ! Loop over cells
