@@ -1934,6 +1934,9 @@ class SCALAPACK(package):
             cmake_options.append('-DCMAKE_C_FLAGS="-std=gnu17 -Wno-implicit-function-declaration -Wno-incompatible-pointer-types -Wno-implicit-int"')
             if int(self.config_dict['CC_VERSION'].split(".")[0]) > 9:
                 cmake_options.append('-DCMAKE_Fortran_FLAGS="-fallow-argument-mismatch"')
+        elif self.config_dict['CC_VENDOR'] == 'llvm':
+            # Legacy (K&R style) C sources: implicit declarations are errors by default in Clang 16+
+            cmake_options.append('-DCMAKE_C_FLAGS="-std=gnu17 -Wno-implicit-function-declaration -Wno-incompatible-pointer-types -Wno-implicit-int"')
         if 'MACOS_SDK_PATH' in self.config_dict:
             cmake_options.append('-DCMAKE_OSX_SYSROOT={0}'.format(self.config_dict['MACOS_SDK_PATH']))
         build_lines = [
