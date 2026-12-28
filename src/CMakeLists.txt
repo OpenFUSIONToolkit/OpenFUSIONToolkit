@@ -248,6 +248,10 @@ elseif("${CMAKE_Fortran_COMPILER_ID}" MATCHES "LLVMFlang")
   if(OFT_PACKAGE_BUILD)
     message( FATAL_ERROR "Packaging not supported with LLVM compilers" )
   endif()
+  # OpenMP atomic updates of COMPLEX(8) values call libatomic, which LLVM Flang does not link by default
+  if(OFT_USE_OpenMP AND NOT APPLE)
+    set( CMAKE_Fortran_STANDARD_LIBRARIES "${CMAKE_Fortran_STANDARD_LIBRARIES} -latomic" )
+  endif()
   set( CMAKE_C_FLAGS_DEBUG "-g -Og -fno-omit-frame-pointer" )
   set( CMAKE_C_FLAGS_RELEASE "-O3" )
   set( CMAKE_CXX_FLAGS_DEBUG ${CMAKE_C_FLAGS_DEBUG} )
@@ -470,6 +474,9 @@ if( OFT_SUPERLU_FOUND )
     include( CheckCSourceCompiles )
     set( CMAKE_REQUIRED_INCLUDES ${OFT_SUPERLU_INCLUDE_DIRS} )
     set( CMAKE_REQUIRED_LIBRARIES ${OFT_SUPERLU_LIBRARIES} ${EXT_LIBS} )
+    if( UNIX )
+      list( APPEND CMAKE_REQUIRED_LIBRARIES m ) # Needed by static libraries, not implied by every C compiler
+    endif()
     check_c_source_compiles( "
       #include \"slu_sdefs.h\"
       int main(void) {
@@ -506,6 +513,9 @@ if( OFT_SUPERLU_DIST_FOUND )
     set( CMAKE_REQUIRED_LIBRARIES ${OFT_SUPERLU_DIST_LIBRARIES} ${EXT_LIBS} )
     if( OFT_USE_MPI )
       list( APPEND CMAKE_REQUIRED_LIBRARIES ${MPI_C_LIBRARIES} )
+    endif()
+    if( UNIX )
+      list( APPEND CMAKE_REQUIRED_LIBRARIES m ) # Needed by static libraries, not implied by every C compiler
     endif()
     check_c_source_compiles( "
       #include \"superlu_sdefs.h\"
