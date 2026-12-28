@@ -2682,7 +2682,7 @@ class TokaMaker():
 
         @param omega Growth rate localization point (eigenvalues closest to this value will be found)
         @param neigs Number of eigenvalues to compute
-        @param include_bounds Include bounding flux terms for constant normalized profiles?
+        @param include_bounds Include bounding flux terms for constant normalized profiles? (requires a plasma)
         @param pm Print solver statistics and raw eigenvalues?
         @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
         @result eigenvalues[neigs,2], eigenvectors[neigs,self.np]
@@ -2718,7 +2718,7 @@ class TokaMaker():
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
-        @param include_bounds Include bounding flux terms for constant normalized profiles?
+        @param include_bounds Include bounding flux terms for constant normalized profiles? (requires a plasma)
         @param pm Print solver statistics and raw eigenvalues?
         @param damping_scale Deprecated, use `mass_density` instead. Scale factor for damping term to artificially limit
                              growth rate (`None` or negative to disable)
@@ -4463,7 +4463,7 @@ class TokaMaker_equilibrium():
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
-        @param include_bounds Include bounding flux terms for constant normalized profiles?
+        @param include_bounds Include bounding flux terms for constant normalized profiles? (requires a plasma)
         @param pm Print solver statistics and raw eigenvalues?
         @param damping_scale Deprecated, use `mass_density` instead. Scale factor for damping term to artificially limit
                              growth rate (`None` or negative to disable)

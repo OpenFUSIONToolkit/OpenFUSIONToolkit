@@ -32,14 +32,17 @@ def run_td_noconductor_case(case,mp_q):
     mygs.vac_solve()
     if case.startswith('vcoil'):
         mygs.set_vcoils({'COIL2': 1.E-3})
+    if case == 'vcoil_pre_no_opoint':
+        # Without an O-point there is no plasma and the limiter point is never set
+        mygs.set_psi(1.E-3*mygs.r[:,1])
     try:
         if case.startswith('wall'):
             from OpenFUSIONToolkit.TokaMaker.util import WallModeCircuit
             mygs.settings.mirror_mode = (case == 'wall_mirror')
             WallModeCircuit(mygs,2)
         else:
-            # 'vcoil_pre': plasma terms in the preconditioner, set up twice to also replace (delete) its operator
-            pre_plasma = (case == 'vcoil_pre')
+            # 'vcoil_pre*': plasma terms in the preconditioner, set up twice to also replace (delete) its operator
+            pre_plasma = case.startswith('vcoil_pre')
             for _ in range(1+pre_plasma):
                 mygs.setup_td(1.E-3,1.E-13,1.E-11,pre_plasma=pre_plasma)
             if case.startswith('vcoil'):
@@ -67,6 +70,15 @@ def test_td_vcoil_only(pre_plasma):
     '''A voltage-driven coil is enough conducting structure for time-dependent setup and a time step to succeed, with
     and without plasma terms in the preconditioner'''
     result = mp_run(run_td_noconductor_case,('vcoil_pre' if pre_plasma else 'vcoil',))
+    assert result == ''
+
+
+@pytest.mark.coverage
+def test_td_pre_plasma_no_opoint():
+    '''Plasma terms in the preconditioner are skipped if there is no plasma, here for a flux without an O-point
+
+    Without this the preconditioner reads invalid nodes, which only fails reliably with array bounds checks'''
+    result = mp_run(run_td_noconductor_case,('vcoil_pre_no_opoint',))
     assert result == ''
 
 
