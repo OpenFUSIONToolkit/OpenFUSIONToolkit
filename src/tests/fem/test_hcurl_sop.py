@@ -55,7 +55,8 @@ def validate_result():
         bx_int = float(fid.readline())
         fluxes = [float(val) for val in fid.readline().split()]
         cross_err = float(fid.readline())
-    # All but the first depend on the direction of the boundary normals (outward)
+    # The integral of Bx and the fluxes depend on the direction of the boundary normals (outward).
+    # The last check ties the H(Curl) + Grad(H1) term to the H(Curl) term behind the integral of Bx.
     checks = (
         ('Field energy', energy, 1.),
         ('Integral of Bx', bx_int, 1.),
