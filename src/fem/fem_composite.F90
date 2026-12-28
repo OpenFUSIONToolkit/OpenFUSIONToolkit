@@ -471,6 +471,83 @@ DEALLOCATE(graphs,tmp_vec)
 DEBUG_STACK_POP
 end subroutine fem_mat_create
 !------------------------------------------------------------------------------
+!> Create a rectangular sparse coupling matrix between two composite FE spaces
+!!
+!! Allocates a sparse matrix mapping `col_rep` to `row_rep` containing only block
+!! entries with `mask(i,j) == 1`. Returns a null pointer if no entries are active.
+!------------------------------------------------------------------------------
+SUBROUTINE fem_comp_mat_create_rect(row_rep,col_rep,mask,mat)
+CLASS(oft_fem_comp_type), INTENT(inout) :: row_rep !< Row composite FE representation
+CLASS(oft_fem_comp_type), INTENT(inout) :: col_rep !< Column composite FE representation
+INTEGER(i4), INTENT(in) :: mask(:,:) !< Block coupling mask (`1` = active, `0` = empty)
+CLASS(oft_matrix), POINTER, INTENT(out) :: mat !< Allocated coupling matrix (null if empty)
+INTEGER(i4) :: i,j,k,nr_f,nc_f,nknown
+INTEGER(i4), ALLOCATABLE :: graph_ids(:,:)
+LOGICAL, ALLOCATABLE :: owned_graph(:)
+CLASS(oft_vector), POINTER :: row_vec,col_vec
+TYPE(oft_graph_ptr), ALLOCATABLE :: graphs(:,:),known_graphs(:)
+DEBUG_STACK_PUSH
+NULLIFY(mat)
+nr_f=row_rep%nfields
+nc_f=col_rep%nfields
+IF((SIZE(mask,1)/=nr_f).OR.(SIZE(mask,2)/=nc_f)) &
+  CALL oft_abort('Mask dimensions do not match composite FE field counts', &
+    'fem_comp_mat_create_rect',__FILE__)
+IF(.NOT.ANY(mask==1))THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+ALLOCATE(graphs(nr_f,nc_f))
+ALLOCATE(known_graphs(nr_f*nc_f),graph_ids(2,nr_f*nc_f),owned_graph(nr_f*nc_f))
+graph_ids=0
+owned_graph=.FALSE.
+nknown=0
+DO i=1,nr_f
+  DO j=1,nc_f
+    IF(mask(i,j)/=1)CYCLE
+    DO k=1,nknown
+      IF(ALL(graph_ids(:,k)==(/row_rep%fields(i)%fe%type,col_rep%fields(j)%fe%type/)))EXIT
+    END DO
+    IF(k<=nknown)THEN
+      graphs(i,j)%g=>known_graphs(k)%g
+    ELSE
+      nknown=nknown+1
+      graph_ids(:,nknown)=(/row_rep%fields(i)%fe%type,col_rep%fields(j)%fe%type/)
+      ALLOCATE(known_graphs(nknown)%g)
+      known_graphs(nknown)%g%nr=row_rep%fields(i)%fe%ne
+      known_graphs(nknown)%g%nrg=row_rep%fields(i)%fe%global%ne
+      known_graphs(nknown)%g%nc=col_rep%fields(j)%fe%ne
+      known_graphs(nknown)%g%ncg=col_rep%fields(j)%fe%global%ne
+      IF(row_rep%fields(i)%fe%type==col_rep%fields(j)%fe%type)THEN
+        known_graphs(nknown)%g%nnz=row_rep%fields(i)%fe%nee
+        known_graphs(nknown)%g%kr=>row_rep%fields(i)%fe%kee
+        known_graphs(nknown)%g%lc=>row_rep%fields(i)%fe%lee
+      ELSE
+        CALL fem_common_linkage(row_rep%fields(i)%fe,col_rep%fields(j)%fe, &
+          known_graphs(nknown)%g%nnz,known_graphs(nknown)%g%kr,known_graphs(nknown)%g%lc)
+        owned_graph(nknown)=.TRUE.
+      END IF
+      graphs(i,j)%g=>known_graphs(nknown)%g
+    END IF
+  END DO
+END DO
+NULLIFY(row_vec,col_vec)
+CALL row_rep%vec_create(row_vec)
+CALL col_rep%vec_create(col_vec)
+CALL create_matrix(mat,graphs,row_vec,col_vec)
+CALL row_vec%delete
+CALL col_vec%delete
+DEALLOCATE(row_vec,col_vec)
+DO i=1,nknown
+  IF(use_petsc.AND.owned_graph(i))THEN
+    DEALLOCATE(known_graphs(i)%g%kr,known_graphs(i)%g%lc)
+  END IF
+  DEALLOCATE(known_graphs(i)%g)
+END DO
+DEALLOCATE(known_graphs,graph_ids,owned_graph,graphs)
+DEBUG_STACK_POP
+END SUBROUTINE fem_comp_mat_create_rect
+!------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------
 subroutine fem_mat_setup_local(self,mloc,mask)

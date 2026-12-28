@@ -38,7 +38,8 @@ USE oft_mesh_type, ONLY: oft_mesh, cell_is_curved
 USE multigrid, ONLY: multigrid_mesh, multigrid_level, multigrid_base_pushcc
 !---
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, map_list, vector_extrapolate, &
-  oft_matrix, oft_matrix_ptr, oft_graph, oft_graph_ptr, oft_local_mat, OFT_ACCESS_ACCUMULATE, OFT_ACCESS_READ
+  oft_matrix, oft_matrix_ptr, oft_graph, oft_graph_ptr, oft_local_mat, &
+  OFT_ACCESS_ACCUMULATE, OFT_ACCESS_READ, OFT_ACCESS_WRITE
 USE oft_deriv_matrices, ONLY: oft_mf_matrix, oft_noop_matrix
 USE oft_native_la, ONLY: oft_native_matrix
 USE oft_solver_base, ONLY: oft_solver
@@ -47,19 +48,20 @@ USE oft_la_utils, ONLY: create_vector, create_matrix, combine_matrices
 USE oft_solver_utils, ONLY: create_mlpre, create_solver_xml, &
   create_cg_solver, create_diag_pre
 !---
-USE fem_base, ONLY: fem_max_levels, fem_common_linkage, oft_fem_type, oft_ml_fem_type
-USE fem_composite, ONLY: oft_fem_comp_type, oft_ml_fem_comp_type, oft_ml_fe_comp_vecspace
+USE fem_base, ONLY: fem_max_levels, oft_fem_type, oft_ml_fem_type
+USE fem_composite, ONLY: oft_fem_comp_type, oft_ml_fem_comp_type, oft_ml_fe_comp_vecspace, &
+  fem_comp_mat_create_rect
 USE fem_utils, ONLY: fem_avg_bcc, fem_interp, cc_interp, cross_interp, &
   tensor_dot_interp, fem_partition, fem_dirichlet_diag, fem_dirichlet_vec, &
-  fem_map_flag, comp_fem_partition
-USE fem_cell_overlap, ONLY: oft_fem_cell_overlap, fem_cell_overlap_create
+  fem_map_flag
+USE fem_cell_overlap, ONLY: oft_fem_cell_overlap
 USE oft_lag_basis, ONLY: oft_lag_eval_all, oft_3D_lagrange_cast, &
   oft_lag_geval_all, oft_scalar_fem, lagrange_vector_unpack, lagrange_vector_repack, &
   lagrange_vector_packrows, lagrange_vector_packcols, lagrange_vector_transmat, &
   lagrange_vector_packblock
-USE oft_lag_operators, ONLY: oft_lag_vgetmop, oft_lag_vrinterp, oft_lag_vdinterp, &
+USE oft_lag_operators, ONLY: oft_lag_getmop, oft_lag_vgetmop, oft_lag_vrinterp, oft_lag_vdinterp, &
   oft_lag_vproject, oft_lag_project_div, oft_lag_rinterp, oft_lag_ginterp, &
-  lag_vbc_tensor, lag_vbc_diag, lag_build_per_vinterp
+  lag_vbc_tensor, lag_vbc_diag, lag_vbc_local, lag_vbc_zero, lag_build_per_vinterp
 USE oft_hcurl_basis, ONLY: oft_hcurl_eval_all, oft_3D_hcurl_cast, &
   oft_hcurl_ceval_all, oft_hcurl_get_cgops, oft_hcurl_fem
 USE oft_hcurl_operators, ONLY: oft_hcurl_rinterp
@@ -71,6 +73,10 @@ USE oft_hcurl_grad_operators, ONLY: oft_hcurl_grad_rinterp, oft_hcurl_grad_cinte
 USE diagnostic, ONLY: tfluxfun, vec_energy, weighted_vec_energy, scal_energy, &
   scal_int, field_probe
 USE mhd_utils
+USE xmhd_si_ops, ONLY: XMHD_DEF_LIN_RTOL, xmhd_si_coeffs, xmhd_si_local, xmhd_si_flux, &
+  xmhd_sv_res_atten, xmhd_validate_si_ew
+USE xmhd_schur, ONLY: xmhd_parse_schur_xml, xmhd_setup_schur_pre, attach_mat_cell_ovl, &
+  xmhd_mat_add_rect
 IMPLICIT NONE
 #include "local.h"
 PRIVATE
@@ -133,7 +139,7 @@ end type oft_xmhd_massmatrix
 !------------------------------------------------------------------------------
 !> xMHD operator container
 !------------------------------------------------------------------------------
-type :: xmhd_ops
+type, public :: xmhd_ops
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: b1_bc => NULL() !< B-field BC flag (Curl)
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: b2_bc => NULL() !< B-field BC flag (Grad)
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: n_bc => NULL() !< Density BC flag
@@ -141,6 +147,15 @@ type :: xmhd_ops
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: solid_node => NULL() !< Solid region flag
   INTEGER(4), CONTIGUOUS, POINTER, DIMENSION(:) :: v_bc_type => NULL() !< Velocity BC flag
   CLASS(oft_matrix), POINTER :: J => NULL() !< Jacobian matrix
+  CLASS(oft_matrix), POINTER :: J_BB => NULL() !< Magnetic block Jacobian (Bc+Bg[+j2]) for block-Schur
+  CLASS(oft_matrix), POINTER :: S_V => NULL() !< Parabolized velocity Schur complement for block-Schur
+  CLASS(oft_matrix), POINTER :: J_SS => NULL() !< Scalar block Jacobian (n,T[,Te,n2]) for block-Schur
+  CLASS(oft_matrix), POINTER :: J_VB => NULL() !< Off-diagonal V<-B coupling Jacobian for block-Schur (finest level)
+  CLASS(oft_matrix), POINTER :: J_VS => NULL() !< Off-diagonal V<-S coupling Jacobian for block-Schur (finest level)
+  CLASS(oft_matrix), POINTER :: J_BV => NULL() !< Off-diagonal B<-V coupling Jacobian for block-Schur (finest level)
+  CLASS(oft_matrix), POINTER :: J_SV => NULL() !< Off-diagonal S<-V coupling Jacobian for block-Schur (finest level)
+  CLASS(oft_matrix), POINTER :: b_proj_mop => NULL() !< Cached Lagrange mass matrix for B0 projection
+  CLASS(oft_solver), POINTER :: b_proj_inv => NULL() !< Cached Jacobi-CG solver for B0 projection
   CLASS(oft_matrix), POINTER :: interp => NULL() !< Interpolation matrix
   TYPE(oft_xmhd_errmatrix) :: A !< NL metric matrix
 end type xmhd_ops
@@ -246,6 +261,34 @@ contains
   PROCEDURE :: inject => oft_xmhd_inject
 end type ml_xmhd_vecspace
 !------------------------------------------------------------------------------
+!> Multi-level vector space for magnetic (Bc+Bg[+j2]) sub-block in block-Schur preconditioning
+!------------------------------------------------------------------------------
+TYPE, EXTENDS(oft_ml_fe_comp_vecspace) :: ml_xmhd_b_vecspace
+CONTAINS
+  !> Prolongate magnetic sub-vector with geometric gradient correction
+  PROCEDURE :: interp => oft_xmhd_b_interp
+  !> Restrict magnetic sub-vector with transpose gradient correction and BCs
+  PROCEDURE :: inject => oft_xmhd_b_inject
+END TYPE ml_xmhd_b_vecspace
+!------------------------------------------------------------------------------
+!> Multi-level vector space for velocity (Vx,Vy,Vz) sub-block in block-Schur preconditioning
+!------------------------------------------------------------------------------
+TYPE, EXTENDS(oft_ml_fe_comp_vecspace) :: ml_xmhd_v_vecspace
+CONTAINS
+  !> Prolongate velocity sub-vector and apply velocity BCs
+  PROCEDURE :: interp => oft_xmhd_v_interp
+  !> Restrict velocity sub-vector and apply velocity BCs
+  PROCEDURE :: inject => oft_xmhd_v_inject
+END TYPE ml_xmhd_v_vecspace
+!------------------------------------------------------------------------------
+!> Multi-level vector space for scalar (n,T[,Te,n2]) sub-block in block-Schur preconditioning
+!------------------------------------------------------------------------------
+TYPE, EXTENDS(oft_ml_fe_comp_vecspace) :: ml_xmhd_s_vecspace
+CONTAINS
+  !> Restrict scalar sub-vector and apply scalar BCs
+  PROCEDURE :: inject => oft_xmhd_s_inject
+END TYPE ml_xmhd_s_vecspace
+!------------------------------------------------------------------------------
 ! Global variables
 !------------------------------------------------------------------------------
 INTEGER(i4), PARAMETER :: xmhd_rst_version = 4 !< Restart file version number
@@ -270,6 +313,12 @@ LOGICAL :: xmhd_therm_equil = .FALSE. !< Include cross-species thermalization
 LOGICAL :: xmhd_diss_centered = .FALSE. !< Time-center dissipation terms
 LOGICAL :: xmhd_lin_bdf2 = .TRUE. !< Use BDF2 time integration for linear runs (otherwise backward Euler)
 LOGICAL :: xmhd_lin_euler_start = .FALSE. !< Start linear BDF2 runs with one backward Euler step
+REAL(r8) :: xmhd_si = 0.d0 !< Semi-implicit scale factor for the magnetic (Alfven) velocity increment term
+REAL(r8) :: xmhd_si_sound = 0.d0 !< Semi-implicit scale factor for the pressure (sound) velocity increment term
+LOGICAL :: xmhd_si_full = .FALSE. !< Include sign-indefinite J0 and grad(p0) terms in the semi-implicit operator
+CLASS(oft_vector), POINTER :: xmhd_si_ref => NULL() !< Start-of-step reference state for the semi-implicit operator
+REAL(r8), ALLOCATABLE, TARGET :: xmhd_si_b_vlag(:,:) !< Cached L2-projected reference B on fine vector Lagrange [ne, 3]
+CLASS(oft_vector), POINTER :: xmhd_si_b_src => NULL() !< Source vector associated with cached xmhd_si_b_vlag
 LOGICAL :: xmhd_skip_update = .FALSE. !< Internal flag for skipping Jac update
 INTEGER(i4) :: te_ind = -1 !< Index of electron temperature field
 INTEGER(i4) :: n2_ind = -1 !< Index of hyper-diff aux field
@@ -347,9 +396,35 @@ TYPE(oft_matrix_ptr), POINTER, DIMENSION(:) :: ml_J => NULL() !< MG Jacobian ope
 !> Cell overlap builders of the Jacobian matrices, by level (referenced by `ml_J(:)%m%cell_ovl`;
 !! like the operators these live for the duration of the run and are not freed)
 TYPE(oft_fem_cell_overlap), POINTER, DIMENSION(:) :: xmhd_cell_ovl => NULL()
+TYPE(oft_fem_cell_overlap), POINTER, DIMENSION(:) :: xmhd_cell_ovl_B => NULL() !< Cell overlap builders for `J_BB`
+TYPE(oft_fem_cell_overlap), POINTER, DIMENSION(:) :: xmhd_cell_ovl_V => NULL() !< Cell overlap builders for `S_V`
+TYPE(oft_fem_cell_overlap), POINTER, DIMENSION(:) :: xmhd_cell_ovl_S => NULL() !< Cell overlap builders for `J_SS`
 CLASS(oft_solver), POINTER :: xmhd_pre => NULL() !< Preconditioner object
+LOGICAL :: xmhd_use_schur = .FALSE. !< Use physics-based Block-Schur preconditioner
+INTEGER(i4) :: xmhd_schur_type = 1 !< Block-Schur factorization type: 1=lower, 2=upper, 3=LDU, 4=diag
+LOGICAL :: xmhd_schur_has_s = .FALSE. !< Active scalar fields in Block-Schur
+INTEGER(i4) :: xmhd_schur_nb = 2 !< Number of magnetic fields in Block-Schur (2 or 3 with j2)
+INTEGER(i4) :: xmhd_schur_ns = 0 !< Number of scalar fields in Block-Schur
+INTEGER(i4) :: xmhd_schur_b_fields(3) = (/1, 2, 0/) !< Full-vector indices of B-block fields
+INTEGER(i4) :: xmhd_schur_s_fields(4) = (/6, 7, 0, 0/) !< Full-vector indices of S-block fields
+REAL(r8) :: xmhd_schur_sv_scale = 1.d0 !< Scaling factor on parabolized Alfven/acoustic term in S_V
+TYPE(oft_ml_fem_comp_type), TARGET :: ML_schur_B !< ML container for B (Bc+Bg[+j2]) sub-block
+TYPE(oft_ml_fem_comp_type), TARGET :: ML_schur_V !< ML container for V (Vx,Vy,Vz) sub-block
+TYPE(oft_ml_fem_comp_type), TARGET :: ML_schur_S !< ML container for scalar sub-block
+TYPE(ml_xmhd_b_vecspace), TARGET :: xmhd_ml_b_vs !< ML vector space for B sub-block
+TYPE(ml_xmhd_v_vecspace), TARGET :: xmhd_ml_v_vs !< ML vector space for V sub-block
+TYPE(ml_xmhd_s_vecspace), TARGET :: xmhd_ml_s_vs !< ML vector space for S sub-block
+TYPE(oft_matrix_ptr), POINTER, DIMENSION(:) :: ml_JBB => NULL() !< MG B-block Jacobians
+TYPE(oft_matrix_ptr), POINTER, DIMENSION(:) :: ml_SV => NULL() !< MG velocity Schur matrices
+TYPE(oft_matrix_ptr), POINTER, DIMENSION(:) :: ml_JSS => NULL() !< MG scalar-block Jacobians
 INTEGER(i4) :: gmres_maxits = 200
 INTEGER(i4) :: gmres_ninner = 20
+REAL(r8) :: lin_rtol = XMHD_DEF_LIN_RTOL !< Relative linear solver tolerance
+LOGICAL :: ew_forcing = .FALSE. !< Use Eisenstat-Walker adaptive linear tolerance forcing in Newton solver
+REAL(r8) :: ew_gamma = 0.9d0 !< Eisenstat-Walker forcing scaling factor \f$ \gamma \in (0,1] \f$
+REAL(r8) :: ew_alpha = 1.5d0 !< Eisenstat-Walker forcing exponent \f$ \alpha \in (1,2] \f$
+REAL(r8) :: ew_eta0 = 0.1d0 !< Eisenstat-Walker initial forcing term \f$ \eta_0 \in (0,1) \f$
+REAL(r8) :: ew_eta_max = 0.8d0 !< Eisenstat-Walker maximum forcing term \f$ \eta_{\max} \in (0,1) \f$
 INTEGER(i4) :: xmhd_prefreq = 30 !< Desired update frequency for preconditioner
 INTEGER(i4) :: xmhd_opcount = 1 !< Number of time steps since preconditioner update
 INTEGER(i4), DIMENSION(fem_max_levels) :: xmhd_nparts = 1 !< Total number of partitions for preconditioning (divided across MPI processes)
@@ -381,6 +456,9 @@ CLASS(oft_h1_fem), POINTER :: oft_hgrad => NULL()
 !------------------------------------------------------------------------------
 PUBLIC xmhd_run, oft_xmhd_push, oft_xmhd_pop, xmhd_driver_apply, xmhd_minlev
 PUBLIC xmhd_taxis, xmhd_plot, xmhd_probe_apply, xmhd_lin_run, xmhd_bnorm_force
+PUBLIC oft_xmhd_create, oft_xmhd_ops, xmhd_set_ops, jac_dt, xmhd_linear
+PUBLIC xmhd_si, xmhd_si_sound, xmhd_si_full, xmhd_si_ref, xmhd_update_si_b_vlag, ML_xmhd_rep
+PUBLIC ML_schur_B, ML_schur_V, ML_schur_S
 CONTAINS
 !------------------------------------------------------------------------------
 !> Read settings for extended MHD model from input files
@@ -406,6 +484,9 @@ CONTAINS
 !! | `xmhd_diss_centered=F` | Use time-centered dissipation terms for (V, Ti, Te) | bool |
 !! | `xmhd_lin_bdf2=T` | Linear runs only: use second-order BDF2 time integration (otherwise first-order backward Euler) | bool |
 !! | `xmhd_lin_euler_start=F` | Linear runs only: take one backward Euler step before BDF2, instead of using the initial condition for both BDF2 history levels (costs one extra preconditioner update) | bool |
+!! | `xmhd_si=0`        | Semi-implicit scale factor \f$ s_A \f$ for the magnetic velocity stabilization term (requires `xmhd_jcb` and `xmhd_adv_b`; inactive in solid regions; 0 to disable): adds \f$ K(V^{n+1}-V^n) \f$ in CN (\f$ \theta=1/2 \f$) and linear backward Euler (\f$ \theta=1 \f$), and \f$ K(V^{n+1}-(4V^n-V^{n-1})/3) \f$ in linear BDF2 (\f$ \theta=2/3 \f$), with \f$ K = (\theta\Delta t)^2 W_{\text{ref}} \f$ (see \ref doc_mug_xmhd_eqns_time) | real |
+!! | `xmhd_si_sound=0`  | Semi-implicit scale factor \f$ s_s \f$ for the pressure (sound) part of the velocity stabilization term (requires `xmhd_adv_den` or `xmhd_adv_temp`; inactive in solid regions; 0 to disable) | real |
+!! | `xmhd_si_full=F`   | Include equilibrium \f$ J_0 \times \f$ and \f$ \nabla p_0 \f$ terms in the semi-implicit operator (see @ref xmhd_si_ops::xmhd_si_local "xmhd_si_local"; with `xmhd_si_full=F` and non-negative effective coefficients, the added weak form \f$ W \f$ is symmetric positive semidefinite) | bool |
 !! | `bbc="bc"`         | Magnetic field boundary condition ("bc", "ic") | str(2) |
 !! | `vbc="all"`        | Velocity boundary condition ("all", "norm", "tang", "xml": per surface from `<vel_bc>`; velocity is always fixed in solid regions) | str(4) |
 !! | `nbc="d"`          | Density boundary condition ("d", "n", "x": per surface from `<den_bc>`) | str(1) |
@@ -425,8 +506,14 @@ CONTAINS
 !! | `kappa_perp=1`     | Perpendicular thermal conduction (ion, electron), in diffusivity units or as a factor on Braginskii (`xmhd_brag=T`) | real [2] |
 !! | `nsteps=2000`      | Number of time steps to take | int |
 !! | `rst_freq=10`      | Frequency of dump files | int |
-!! | `lin_tol=1E-9`     | Linear solver tolerance | real |
+!! | `lin_tol=1E-9`     | Linear solver absolute tolerance | real |
+!! | `lin_rtol=1E-14`   | Linear solver relative tolerance vs initial residual \f$ \lVert r_0 \rVert \f$ (also acts as a floor on adaptive forcing when `ew_forcing=T`, requiring `lin_rtol <= ew_eta_max`) | real |
 !! | `nl_tol=1E-5`      | Non-Linear solver tolerance | real |
+!! | `ew_forcing=F`     | Use Eisenstat-Walker Choice 2 adaptive linear tolerance forcing in Newton solver (`xmhd_run` only) | bool |
+!! | `ew_gamma=0.9`     | Eisenstat-Walker forcing scaling factor \f$ \gamma \in (0, 1] \f$ | real |
+!! | `ew_alpha=1.5`     | Eisenstat-Walker forcing exponent \f$ \alpha \in (1, 2] \f$ | real |
+!! | `ew_eta0=0.1`      | Eisenstat-Walker initial forcing term \f$ \eta_0 \in (0, 1) \f$ | real |
+!! | `ew_eta_max=0.8`   | Eisenstat-Walker maximum forcing term \f$ \eta_{\max} \in (0, 1) \f$ | real |
 !! | `nu_xmhd=1`        | Number of smoother iterations for MG preconditioner | int [nlevels] |
 !! | `xmhd_nparts=1`    | Total number of partitions (colors) for factor based preconditioning. On distributed meshes this is divided across MPI processes (`xmhd_nparts/nprocs` per process, rounded down), so it must be at least the number of processes, and a result of one partition per process disables coloring. When the native `add_schwarz` preconditioner uses `<overlap_mode>cell</overlap_mode>`, these parts are the cores of the overlapping blocks (one block per process when 1), each split into B, V and n/T (with Te, n2) blocks with `<nlocal>-3</nlocal>` and no `groups` (j2 goes with B) | int [nlevels] |
 !! | `gmres_maxits=200` | Maximum number of GMRES iterations per linear solve | int |
@@ -462,16 +549,23 @@ real(r8) :: nu_perp !< Legacy name for `nu_visc` (deprecated)
 !---
 namelist/xmhd_options/xmhd_jcb,xmhd_advec,xmhd_adv_den,xmhd_adv_temp,xmhd_hall,xmhd_ohmic, &
   xmhd_visc_heat,xmhd_brag,xmhd_upwind,xmhd_therm_equil,bbc,vbc,nbc,tbc,visc_type,dt,eta, &
-  eta_temp,nu_par,nu_visc,nu_perp,nu_gyro,d_dens,kappa_par,kappa_perp,nsteps,rst_freq,lin_tol,nl_tol,nu_xmhd, &
+  eta_temp,nu_par,nu_visc,nu_perp,nu_gyro,d_dens,kappa_par,kappa_perp,nsteps,rst_freq,lin_tol,lin_rtol,nl_tol,nu_xmhd, &
   xmhd_nparts,nclean,rst_ind,maxextrap,ittarget,nl_update,mu_ion,me_factor,te_factor,xmhd_prefreq, &
   xmhd_monitor_div,xmhd_mfnk,xmhd_diss_centered,eta_hyper,d2_dens,gmres_ninner,gmres_maxits, &
-  dt_max,xmhd_lin_bdf2,xmhd_lin_euler_start,vel_scale,temp_scale
+  dt_max,xmhd_lin_bdf2,xmhd_lin_euler_start,vel_scale,temp_scale, &
+  xmhd_si,xmhd_si_sound,xmhd_si_full,ew_forcing,ew_gamma,ew_alpha,ew_eta0,ew_eta_max
 DEBUG_STACK_PUSH
 !------------------------------------------------------------------------------
 ! Set defaults
 !------------------------------------------------------------------------------
 lin_tol=1.E-9_r8
+lin_rtol=XMHD_DEF_LIN_RTOL
 nl_tol=1.E-5_r8
+ew_forcing=.FALSE.
+ew_gamma=0.9d0
+ew_alpha=1.5d0
+ew_eta0=0.1d0
+ew_eta_max=0.8d0
 rst_ind=0
 nsteps=2000
 rst_freq=10
@@ -496,11 +590,17 @@ IF(nu_perp>-HUGE(nu_perp))THEN
 END IF
 IF(dt_max<0.d0)dt_max=dt
 !---Look for xMHD node
+xmhd_use_schur=.FALSE.
+xmhd_schur_type=1
+xmhd_schur_sv_scale=1.d0
 IF(ASSOCIATED(oft_env%xml))THEN
   CALL xml_get_element(oft_env%xml,"xmhd",xmhd_root_node,ierr)
   IF(ierr==0)THEN
     !---Look for pre node
     CALL xml_get_element(xmhd_root_node,"pre",xmhd_pre_node,ierr)
+    IF(ierr==0)THEN
+      CALL xmhd_parse_schur_xml(xmhd_pre_node,xmhd_use_schur,xmhd_schur_sv_scale,schur_type=xmhd_schur_type)
+    END IF
   END IF
 END IF
 !------------------------------------------------------------------------------
@@ -512,6 +612,8 @@ IF(vel_scale==0.d0)CALL oft_abort('Velocity scale "vel_scale" must be non-zero (
   'xmhd_read_settings',__FILE__)
 IF(temp_scale==0.d0)CALL oft_abort('Temperature scale "temp_scale" must be non-zero (<0 for automatic)', &
   'xmhd_read_settings',__FILE__)
+CALL xmhd_validate_si_ew(xmhd_si,xmhd_si_sound,lin_rtol,ew_forcing, &
+  ew_gamma,ew_alpha,ew_eta0,ew_eta_max,'xmhd_read_settings')
 !---Check viscosity type
 SELECT CASE(visc_type)
   CASE('kin')
@@ -746,6 +848,8 @@ END IF
 ALLOCATE(neg_flag(3,mesh%nc),neg_source(3,mesh%nc))
 neg_flag=0.d0
 neg_source=0.d0
+NULLIFY(xmhd_si_ref,xmhd_si_b_src)
+IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
 call xmhd_set_ops(u)
 !------------------------------------------------------------------------------
 ! Compute energies
@@ -839,9 +943,17 @@ IF(oft_env%head_proc)THEN
   IF(temp_floor>0.d0)WRITE(*,102)'temp_floor = ',temp_floor
   IF(den_floor>0.d0)WRITE(*,102)'den_floor  = ',den_floor
   WRITE(*,102)'L-Tol      = ',lin_tol
+  IF(lin_rtol/=XMHD_DEF_LIN_RTOL)WRITE(*,102)'L-RTol     = ',lin_rtol
   WRITE(*,102)'NL-Tol     = ',nl_tol
+  IF(ew_forcing)THEN
+    WRITE(*,100)'EW-Forcing = ',ew_forcing
+    WRITE(*,102)'  ew_eta0  = ',ew_eta0
+    WRITE(*,102)'  ew_max   = ',ew_eta_max
+  END IF
   WRITE(*,102)'vel_scale  = ',vel_scale
   WRITE(*,102)'temp_scale = ',temp_scale
+  IF(xmhd_si>0.d0)WRITE(*,102)'xmhd_si    = ',xmhd_si
+  IF(xmhd_si_sound>0.d0)WRITE(*,102)'xmhd_si_s  = ',xmhd_si_sound
   WRITE(*,102)'Mag Energy = ',mer
   WRITE(*,102)'Kin Energy = ',ver
   IF(xmhd_monitor_div)WRITE(*,'(2X,A,2ES11.3)')'Div Error  = ',derror,jump_error
@@ -870,6 +982,7 @@ ELSE
 END IF
 solver%its=gmres_maxits
 solver%atol=lin_tol
+solver%rtol=lin_rtol
 solver%itplot=1
 solver%nrits=gmres_ninner
 solver%pm=oft_env%pm
@@ -878,7 +991,9 @@ solver%pm=oft_env%pm
 !------------------------------------------------------------------------------
 nlevels=xmhd_nlevels-xmhd_minlev+1
 NULLIFY(solver%pre)
-IF(nlevels==1)THEN
+IF(xmhd_use_schur)THEN
+  CALL xmhd_init_schur_pre(solver%pre,nlevels)
+ELSE IF(nlevels==1)THEN
   IF(xmhd_pre_node%associated())THEN
     CALL create_solver_xml(solver%pre,xmhd_pre_node)
   ELSE
@@ -894,7 +1009,7 @@ ELSE
   DEALLOCATE(levels)
 END IF
 xmhd_pre=>solver%pre
-xmhd_pre%A=>oft_xmhd_ops%J
+IF(.NOT.xmhd_use_schur)xmhd_pre%A=>oft_xmhd_ops%J
 !------------------------------------------------------------------------------
 ! Setup Newton solver
 !------------------------------------------------------------------------------
@@ -903,6 +1018,11 @@ nksolver%J_inv=>solver
 nksolver%its=30
 nksolver%atol=nl_tol
 nksolver%rtol=1.d-20 ! Disable relative tolerance
+nksolver%ew_forcing=ew_forcing
+nksolver%ew_gamma=ew_gamma
+nksolver%ew_alpha=ew_alpha
+nksolver%ew_eta0=ew_eta0
+nksolver%ew_eta_max=ew_eta_max
 IF(xmhd_mfnk)THEN
   nksolver%J_update=>xmhd_mfnk_update
   nksolver%up_freq=1
@@ -958,6 +1078,12 @@ DO i=1,nsteps
 !------------------------------------------------------------------------------
 ! Perform NL Advance
 !------------------------------------------------------------------------------
+    !---Save start-of-step state before operator updates and retry loop
+    CALL up%add(0.d0,1.d0,u)
+    IF((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0))THEN
+      xmhd_si_ref=>up
+      CALL xmhd_update_si_b_vlag(up)
+    END IF
     IF(i==2)xmhd_opcount=0
     IF(MOD(xmhd_opcount,xmhd_prefreq)==0.OR.ABS(xmhd_opdt-dt)/dt>.15d0)xmhd_opcount=0
     !---Update preconditioning matrices if necessary
@@ -989,7 +1115,6 @@ DO i=1,nsteps
     END IF
     xmhd_opcount=xmhd_opcount+1
     !---Retry loop for solver failure
-    CALL up%add(0.d0,1.d0,u)
     DO j=1,4
       !---Compute metric to get RHS
       IF(xmhd_hall.OR.xmhd_upwind)NULLIFY(oft_xmhd_ops%A%up)
@@ -1065,6 +1190,7 @@ DO i=1,nsteps
       WRITE(*,103)rst_ind+i,t+dt,nksolver%lits,nksolver%nlits,elapsed_time,dt
       IF(oft_debug_print(1))WRITE(*,*)
       CALL hist_file%write(data_i4=hist_i4, data_r4=hist_r4)
+      CALL hist_file%flush
     END IF
     !---Process probes
     IF(PRESENT(probes))THEN
@@ -1112,9 +1238,13 @@ IF(ASSOCIATED(initial_fields%Ti))CALL initial_fields%Ti%scale(temp_scale)
 IF(xmhd_two_temp.AND.ASSOCIATED(initial_fields%Te))CALL initial_fields%Te%scale(temp_scale)
 !---Clear up memory
 CALL nksolver%delete
-CALL solver%delete
+NULLIFY(xmhd_pre)
+CALL solver%delete(.TRUE.)
 CALL divout%delete
+CALL xmhd_clear_b_proj_cache()
 !--- solver fields
+NULLIFY(xmhd_si_ref,xmhd_si_b_src)
+IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
 CALL u%delete
 CALL up%delete
 CALL v%delete
@@ -1373,6 +1503,9 @@ IF(mesh%periodic%revolved)THEN
   DEALLOCATE(vals)
 ENDIF
 !---Optionally start BDF2 with a backward Euler step (operators switched to BDF2 at step 2)
+NULLIFY(xmhd_si_ref,xmhd_si_b_src)
+IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
+IF((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0))CALL xmhd_update_si_b_vlag(u0)
 IF(use_bdf2.AND.(.NOT.xmhd_lin_euler_start))THEN
   jac_dt=dt*2.d0/3.d0
 ELSE
@@ -1449,9 +1582,12 @@ IF(oft_env%head_proc)THEN
     END IF
   END IF
   WRITE(*,102)'L-Tol      = ',lin_tol
+  IF(lin_rtol/=XMHD_DEF_LIN_RTOL)WRITE(*,102)'L-RTol     = ',lin_rtol
   WRITE(*,102)'NL-Tol     = ',nl_tol
   WRITE(*,102)'vel_scale  = ',vel_scale
   WRITE(*,102)'temp_scale = ',temp_scale
+  IF(xmhd_si>0.d0)WRITE(*,102)'xmhd_si    = ',xmhd_si
+  IF(xmhd_si_sound>0.d0)WRITE(*,102)'xmhd_si_s  = ',xmhd_si_sound
   WRITE(*,102)'Mag Energy = ',mer
   WRITE(*,102)'Kin Energy = ',ver
   IF(xmhd_monitor_div)WRITE(*,'(2X,A,2ES11.3)')'Div Error  = ',derror,jump_error
@@ -1468,6 +1604,7 @@ END IF
 solver%A=>oft_xmhd_ops%J
 solver%its=gmres_maxits
 solver%atol=lin_tol
+solver%rtol=lin_rtol
 solver%itplot=1
 solver%nrits=gmres_ninner
 solver%pm=oft_env%pm
@@ -1476,7 +1613,9 @@ solver%pm=oft_env%pm
 !------------------------------------------------------------------------------
 nlevels=xmhd_nlevels-xmhd_minlev+1
 NULLIFY(solver%pre)
-IF(nlevels==1)THEN
+IF(xmhd_use_schur)THEN
+  CALL xmhd_init_schur_pre(solver%pre,nlevels)
+ELSE IF(nlevels==1)THEN
   IF(xmhd_pre_node%associated())THEN
     CALL create_solver_xml(solver%pre,xmhd_pre_node)
   ELSE
@@ -1492,6 +1631,7 @@ ELSE
   DEALLOCATE(levels)
 END IF
 xmhd_pre=>solver%pre
+IF(.NOT.xmhd_use_schur)xmhd_pre%A=>oft_xmhd_ops%J
 !------------------------------------------------------------------------------
 ! Begin time stepping
 !------------------------------------------------------------------------------
@@ -1608,6 +1748,7 @@ DO i=1,nsteps
       WRITE(*,103)rst_ind+i,t,solver%cits,elapsed_time,dt
       IF(oft_debug_print(1))WRITE(*,*)
       CALL hist_file%write(data_i4=hist_i4, data_r4=hist_r4)
+      CALL hist_file%flush
     END IF
     IF(solver%cits<0)CALL oft_abort("Solver did not converge", "xmhd_lin_run", __FILE__)
     !---Update current time
@@ -1636,9 +1777,13 @@ CALL pert_fields%Ne%scale(den_scale)
 IF(ASSOCIATED(pert_fields%Ti))CALL pert_fields%Ti%scale(temp_scale)
 IF(xmhd_two_temp.AND.ASSOCIATED(pert_fields%Te))CALL pert_fields%Te%scale(temp_scale)
 !---Clear up memory
-CALL solver%delete
+NULLIFY(xmhd_pre)
+CALL solver%delete(.TRUE.)
 CALL divout%delete
+CALL xmhd_clear_b_proj_cache()
 !--- solver fields
+NULLIFY(xmhd_si_ref,xmhd_si_b_src)
+IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
 CALL du%delete
 CALL u0%delete
 CALL v%delete
@@ -1711,15 +1856,22 @@ END FUNCTION xmhd_elem_size
 !------------------------------------------------------------------------------
 !> Update Jacobian matrix with new fields
 !------------------------------------------------------------------------------
-subroutine xmhd_build_ops(fullin)
+subroutine xmhd_build_ops(fullin,refin)
 class(fem_interp), intent(inout) :: fullin !< Interpolator to evaluate fields
-type(oft_local_mat), allocatable, dimension(:,:) :: mtmp,mtmp_solid
-type(oft_1d_int), allocatable, dimension(:) :: iloc
-integer(i4) :: ii,i,ip,j,m,n,jr,jc,jp,nrows,jtmp(1),vi,vj,vl,vm,vk,vlc
+class(fem_interp), optional, intent(inout) :: refin !< Optional start-of-step reference interpolator for semi-implicit term
+type(oft_local_mat), allocatable, dimension(:,:) :: mtmp,mtmp_solid,mtmp_sv,mtmp_b,mtmp_b_solid,mtmp_s
+TYPE(oft_local_mat), ALLOCATABLE, DIMENSION(:,:) :: mtmp_jvb,mtmp_jvs,mtmp_jbv,mtmp_jsv
+type(oft_1d_int), allocatable, dimension(:) :: iloc,iloc_b,iloc_v,iloc_s
+integer(i4) :: ii,i,ip,j,m,n,jr,jc,jp,nrows,jtmp(1),vi,vj,vl,vm,vk,vlc,nb_f,ns_f
 integer(i4), allocatable, target :: j_lag(:),j_hgrad(:),j_hcurl(:)
 integer(i4), parameter :: lev_cevita(3,6)=RESHAPE([1,2,3, 1,3,2, 2,3,1, 2,1,3, 3,1,2, 3,2,1],[3,6])
-integer(KIND=omp_lock_kind), allocatable, dimension(:) :: tlocks
+integer(KIND=omp_lock_kind), allocatable, dimension(:) :: tlocks,tlocks_b,tlocks_v,tlocks_s
 real(r8) :: f,diff,chi_temp(4),bmag,det,uvec(3),umat(3,3),nu_tmp(2),ten1(3,3)
+real(r8) :: c_sv,c_cs,gp0_sv,dp0_sv(3),dB0_sv(3,3)
+real(r8) :: si_ca,si_cs,si_gp0,si_dp0(3),dB0_si(3,3),fulltmp_ref(40)
+real(r8), allocatable, target :: b0_lag_loc(:,:),bref_lag_loc(:,:)
+real(r8), pointer :: b0_lag_ptr(:,:) => NULL()
+real(r8), pointer :: bref_lag_ptr(:,:) => NULL()
 real(r8), allocatable, target :: lag_rop(:),lag_gop(:,:),hgrad_rop(:,:)
 real(r8), allocatable, target :: hcurl_rop(:,:),hcurl_cop(:,:)
 real(r8), allocatable :: lag_gopt(:,:),hgrad_ropt(:,:)
@@ -1728,32 +1880,131 @@ class(oft_vector), pointer :: tmp
 real(r8) :: goptmp(3,4),vol,b(1,1),eta_curr,u,c1,c2,c3,c4,divv,tgam_fac,fulltmp(40)
 real(r8) :: bhat(3),dvT(3,3),pt(3),diff_tmp,c_gyro,krok_delta
 real(r8) :: he,v0_mag,cgop(3,6),uten(3,3,3)
-logical :: curved
-class(oft_matrix), pointer :: Jac
+logical :: curved,build_si,si_ref,build_J,build_jvb,build_jvs,build_jbv,build_jsv
+class(oft_matrix), pointer :: Jac,Jac_B,Jac_V,Jac_S,Jac_VB,Jac_VS,Jac_BV,Jac_SV
 type(oft_quad_type), pointer :: quad
-type(xmhd_loc_values) :: u0
+type(xmhd_loc_values) :: u0,uref
 DEBUG_STACK_PUSH
 IF(oft_debug_print(2))write(*,'(4X,A,I4)')'Building xMHD Jacobian: ',xmhd_level
 !---
 Jac=>oft_xmhd_ops%J
+build_J=ASSOCIATED(Jac)
+NULLIFY(Jac_B,Jac_V,Jac_S,Jac_VB,Jac_VS,Jac_BV,Jac_SV)
+build_jvb=.FALSE.
+build_jvs=.FALSE.
+build_jbv=.FALSE.
+build_jsv=.FALSE.
+nb_f=xmhd_schur_nb
+ns_f=0
+IF(xmhd_use_schur)THEN
+  Jac_B=>oft_xmhd_ops%J_BB
+  Jac_V=>oft_xmhd_ops%S_V
+  IF(xmhd_schur_has_s)THEN
+    Jac_S=>oft_xmhd_ops%J_SS
+    ns_f=xmhd_schur_ns
+  END IF
+  IF(ASSOCIATED(oft_xmhd_ops%J_VB))THEN
+    Jac_VB=>oft_xmhd_ops%J_VB
+    build_jvb=.TRUE.
+  END IF
+  IF(ASSOCIATED(oft_xmhd_ops%J_VS))THEN
+    Jac_VS=>oft_xmhd_ops%J_VS
+    build_jvs=.TRUE.
+  END IF
+  IF(ASSOCIATED(oft_xmhd_ops%J_BV))THEN
+    Jac_BV=>oft_xmhd_ops%J_BV
+    build_jbv=.TRUE.
+  END IF
+  IF(ASSOCIATED(oft_xmhd_ops%J_SV))THEN
+    Jac_SV=>oft_xmhd_ops%J_SV
+    build_jsv=.TRUE.
+  END IF
+END IF
 quad=>xmhd_ML_hcurl%levels(xmhd_ML_hcurl%nlevels)%fe%quad !oft_hcurl%quad
 tgam_fac=temp_gamma - 1.d0
+build_si=(xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0)
+si_ref=build_si.AND.PRESENT(refin)
 !------------------------------------------------------------------------------
 ! Reset matrices
 !------------------------------------------------------------------------------
-CALL Jac%zero
+IF(build_J)CALL Jac%zero
+IF(xmhd_use_schur)THEN
+  CALL Jac_B%zero
+  CALL Jac_V%zero
+  IF(xmhd_schur_has_s)CALL Jac_S%zero
+  IF(build_jvb)CALL Jac_VB%zero
+  IF(build_jvs)CALL Jac_VS%zero
+  IF(build_jbv)CALL Jac_BV%zero
+  IF(build_jsv)CALL Jac_SV%zero
+END IF
 !--Setup thread locks
-ALLOCATE(tlocks(xmhd_rep%nfields))
-DO i=1,xmhd_rep%nfields
-  call omp_init_lock(tlocks(i))
-END DO
+IF(build_J)THEN
+  ALLOCATE(tlocks(xmhd_rep%nfields))
+  DO i=1,xmhd_rep%nfields
+    call omp_init_lock(tlocks(i))
+  END DO
+END IF
+IF(xmhd_use_schur)THEN
+  ALLOCATE(tlocks_b(nb_f),tlocks_v(3))
+  DO i=1,nb_f
+    CALL omp_init_lock(tlocks_b(i))
+  END DO
+  DO i=1,3
+    CALL omp_init_lock(tlocks_v(i))
+  END DO
+  IF(xmhd_schur_has_s)THEN
+    ALLOCATE(tlocks_s(ns_f))
+    DO i=1,ns_f
+      CALL omp_init_lock(tlocks_s(i))
+    END DO
+  END IF
+END IF
+NULLIFY(b0_lag_ptr)
+IF(((xmhd_use_schur.AND.(xmhd_schur_sv_scale>0.d0)).OR. &
+  (build_si.AND.(xmhd_si>0.d0).AND.(.NOT.si_ref))).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
+  IF((xmhd_level==xmhd_nlevels).AND.ALLOCATED(xmhd_si_b_vlag).AND.ASSOCIATED(xmhd_si_b_src))THEN
+    SELECT TYPE(fullin)
+      CLASS IS(xmhd_interp)
+        IF(ASSOCIATED(fullin%u,xmhd_si_b_src))b0_lag_ptr=>xmhd_si_b_vlag
+    END SELECT
+  END IF
+  IF(.NOT.ASSOCIATED(b0_lag_ptr))THEN
+    ALLOCATE(b0_lag_loc(oft_lagrange%ne,3))
+    IF(build_si.AND.(xmhd_si>0.d0).AND.(.NOT.si_ref).AND.(xmhd_level==xmhd_nlevels))THEN
+      CALL xmhd_project_b_vlag(fullin,oft_lagrange,xmhd_ML_vlagrange%current_level,b0_lag_loc)
+    ELSE
+      CALL xmhd_project_b_vlag(fullin,oft_lagrange,xmhd_ML_vlagrange%current_level,b0_lag_loc,rtol=1.d-6)
+    END IF
+    b0_lag_ptr=>b0_lag_loc
+  END IF
+END IF
+NULLIFY(bref_lag_ptr)
+IF(build_si.AND.(xmhd_si>0.d0).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
+  IF(si_ref)THEN
+    IF((xmhd_level==xmhd_nlevels).AND.ASSOCIATED(xmhd_si_ref))THEN
+      IF((.NOT.ALLOCATED(xmhd_si_b_vlag)).OR.(.NOT.ASSOCIATED(xmhd_si_b_src,xmhd_si_ref)))THEN
+        CALL xmhd_update_si_b_vlag(xmhd_si_ref)
+      END IF
+      bref_lag_ptr=>xmhd_si_b_vlag
+    ELSE
+      ALLOCATE(bref_lag_loc(oft_lagrange%ne,3))
+      CALL xmhd_project_b_vlag(refin,oft_lagrange,xmhd_ML_vlagrange%current_level,bref_lag_loc,rtol=1.d-6)
+      bref_lag_ptr=>bref_lag_loc
+    END IF
+  ELSE
+    bref_lag_ptr=>b0_lag_ptr
+  END IF
+END IF
 !------------------------------------------------------------------------------
 ! Construct matrix
 !------------------------------------------------------------------------------
 !$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,lag_gop,hgrad_rop,hcurl_rop, &
 !$omp hcurl_cop,curved,goptmp,vol,j,m,jr,jc,bhat,he,v0_mag,dvT,eta_curr,u,uvec,umat, &
-!$omp mtmp,mtmp_solid,chi_temp,bmag,c1,c2,c3,c4,divv,nu_tmp,ten1,cgop,fulltmp,lag_gopt,pt,diff_tmp, &
-!$omp hgrad_ropt,hcurl_ropt,hcurl_copt,uten,i,ii,iloc,u0,c_gyro,krok_delta,vi,vj,vl,vm,vk,vlc)
+!$omp mtmp,mtmp_solid,mtmp_sv,mtmp_b,mtmp_b_solid,mtmp_s,mtmp_jvb,mtmp_jvs,mtmp_jbv,mtmp_jsv, &
+!$omp chi_temp,bmag,c1,c2,c3,c4,divv,nu_tmp,ten1, &
+!$omp cgop,fulltmp,lag_gopt,pt,diff_tmp,hgrad_ropt,hcurl_ropt,hcurl_copt,uten,i,ii,iloc,iloc_b,iloc_v, &
+!$omp iloc_s,u0,c_gyro,krok_delta,vi,vj,vl,vm,vk,vlc,c_sv,c_cs,gp0_sv,dp0_sv,dB0_sv, &
+!$omp si_ca,si_cs,si_gp0,si_dp0,dB0_si,fulltmp_ref,uref)
 !---Thread local arrays
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
 allocate(lag_rop(oft_lagrange%nce),lag_gop(3,oft_lagrange%nce))
@@ -1761,19 +2012,77 @@ allocate(hgrad_rop(3,oft_hgrad%nce))
 allocate(hcurl_rop(3,oft_hcurl%nce),hcurl_cop(3,oft_hcurl%nce))
 allocate(lag_gopt(oft_lagrange%nce,3),hgrad_ropt(oft_hgrad%nce,3))
 allocate(hcurl_ropt(oft_hcurl%nce,3),hcurl_copt(oft_hcurl%nce,3))
-allocate(mtmp(xmhd_rep%nfields,xmhd_rep%nfields),mtmp_solid(xmhd_rep%nfields,xmhd_rep%nfields))
+allocate(mtmp(xmhd_rep%nfields,xmhd_rep%nfields))
 CALL xmhd_rep%mat_setup_local(mtmp, xmhd_mat_mask)
-mtmp_solid(1,1)%m=>mtmp(1,1)%m; mtmp_solid(1,2)%m=>mtmp(1,2)%m
-mtmp_solid(2,1)%m=>mtmp(2,1)%m; mtmp_solid(2,2)%m=>mtmp(2,2)%m
-allocate(iloc(xmhd_rep%nfields))
-iloc(1)%v=>j_hcurl
-iloc(2)%v=>j_hgrad
-DO i=3,7
-  iloc(i)%v=>j_lag
-END DO
-IF(xmhd_two_temp)iloc(te_ind)%v=>j_lag
-IF(n2_ind>0)iloc(n2_ind)%v=>j_lag
-IF(j2_ind>0)iloc(j2_ind)%v=>j_hcurl
+IF(build_J)THEN
+  ALLOCATE(mtmp_solid(xmhd_rep%nfields,xmhd_rep%nfields))
+  mtmp_solid(1,1)%m=>mtmp(1,1)%m; mtmp_solid(1,2)%m=>mtmp(1,2)%m
+  mtmp_solid(2,1)%m=>mtmp(2,1)%m; mtmp_solid(2,2)%m=>mtmp(2,2)%m
+  ALLOCATE(iloc(xmhd_rep%nfields))
+  iloc(1)%v=>j_hcurl
+  iloc(2)%v=>j_hgrad
+  DO i=3,7
+    iloc(i)%v=>j_lag
+  END DO
+  IF(xmhd_two_temp)iloc(te_ind)%v=>j_lag
+  IF(n2_ind>0)iloc(n2_ind)%v=>j_lag
+  IF(j2_ind>0)iloc(j2_ind)%v=>j_hcurl
+END IF
+IF(xmhd_use_schur)THEN
+  ALLOCATE(mtmp_sv(3,3),mtmp_b(nb_f,nb_f),mtmp_b_solid(nb_f,nb_f),iloc_b(nb_f),iloc_v(3))
+  CALL ML_schur_V%current_level%mat_setup_local(mtmp_sv)
+  DO vj=1,nb_f
+    DO vi=1,nb_f
+      mtmp_b(vi,vj)%m=>mtmp(xmhd_schur_b_fields(vi),xmhd_schur_b_fields(vj))%m
+    END DO
+  END DO
+  mtmp_b_solid(1,1)%m=>mtmp(1,1)%m; mtmp_b_solid(1,2)%m=>mtmp(1,2)%m
+  mtmp_b_solid(2,1)%m=>mtmp(2,1)%m; mtmp_b_solid(2,2)%m=>mtmp(2,2)%m
+  iloc_b(1)%v=>j_hcurl; iloc_b(2)%v=>j_hgrad
+  IF(nb_f>2)iloc_b(3)%v=>j_hcurl
+  iloc_v(1)%v=>j_lag; iloc_v(2)%v=>j_lag; iloc_v(3)%v=>j_lag
+  IF(xmhd_schur_has_s)THEN
+    ALLOCATE(mtmp_s(ns_f,ns_f),iloc_s(ns_f))
+    DO vi=1,ns_f
+      iloc_s(vi)%v=>j_lag
+      DO vj=1,ns_f
+        mtmp_s(vi,vj)%m=>mtmp(xmhd_schur_s_fields(vi),xmhd_schur_s_fields(vj))%m
+      END DO
+    END DO
+  END IF
+  IF(build_jvb)THEN
+    ALLOCATE(mtmp_jvb(3,nb_f))
+    DO vj=1,nb_f
+      DO vi=1,3
+        mtmp_jvb(vi,vj)%m=>mtmp(2+vi,xmhd_schur_b_fields(vj))%m
+      END DO
+    END DO
+  END IF
+  IF(build_jvs)THEN
+    ALLOCATE(mtmp_jvs(3,ns_f))
+    DO vj=1,ns_f
+      DO vi=1,3
+        mtmp_jvs(vi,vj)%m=>mtmp(2+vi,xmhd_schur_s_fields(vj))%m
+      END DO
+    END DO
+  END IF
+  IF(build_jbv)THEN
+    ALLOCATE(mtmp_jbv(nb_f,3))
+    DO vj=1,3
+      DO vi=1,nb_f
+        mtmp_jbv(vi,vj)%m=>mtmp(xmhd_schur_b_fields(vi),2+vj)%m
+      END DO
+    END DO
+  END IF
+  IF(build_jsv)THEN
+    ALLOCATE(mtmp_jsv(ns_f,3))
+    DO vj=1,3
+      DO vi=1,ns_f
+        mtmp_jsv(vi,vj)%m=>mtmp(xmhd_schur_s_fields(vi),2+vj)%m
+      END DO
+    END DO
+  END IF
+END IF
 !---Setup caching
 IF(xmhd_level==xmhd_nlevels)THEN
   xmhd_lag_rop=>lag_rop
@@ -1797,6 +2106,7 @@ do ii=1,mesh%tloc_c(ip)%n
   call oft_hcurl%ncdofs(i,j_hcurl)
   !---Zero local matrix
   CALL xmhd_rep%mat_zero_local(mtmp)
+  IF(xmhd_use_schur)CALL ML_schur_V%current_level%mat_zero_local(mtmp_sv)
 !------------------------------------------------------------------------------
 ! Quadrature Loop
 !------------------------------------------------------------------------------
@@ -2560,6 +2870,49 @@ do ii=1,mesh%tloc_c(ip)%n
       end do
     END IF
     END IF
+    !------------------------------------------------------------------------------
+    ! Compute parabolized velocity operator for semi-implicit increment and/or block-Schur S_V
+    !------------------------------------------------------------------------------
+    IF(build_si.AND.(.NOT.reg_solid(mesh%reg(i))))THEN
+      IF(si_ref)THEN
+        CALL refin%interp(i,quad%pts(:,m),goptmp,fulltmp_ref)
+        CALL xmhd_interp_unpack(fulltmp_ref,uref)
+        IF(den_floor>0.d0)uref%N=MAX(den_floor,uref%N)
+        IF(temp_floor>0.d0)THEN
+          uref%Ti=MAX(temp_floor,uref%Ti)
+          uref%Te=MAX(temp_floor,uref%Te)
+        END IF
+      ELSE
+        uref = u0
+      END IF
+      CALL xmhd_si_coeffs(uref%N,uref%Ti,uref%Te,uref%dN,uref%dTi,uref%dTe,xmhd_jcb,xmhd_adv_b, &
+        xmhd_adv_den,xmhd_adv_temp,m_ion,temp_gamma,k_boltz,jac_dt,det, &
+        xmhd_si,xmhd_si_sound,si_ca,si_cs,si_gp0,si_dp0)
+      IF(si_ca>0.d0)THEN
+        DO vj=1,3
+          dB0_si(:,vj)=MATMUL(lag_gop,bref_lag_ptr(j_lag,vj))
+        END DO
+      ELSE
+        dB0_si=0.d0
+      END IF
+      CALL xmhd_si_local(oft_lagrange%nce,lag_rop,lag_gop,lag_gopt, &
+        uref%B,dB0_si,uref%J,si_ca,si_cs,si_gp0,si_dp0,xmhd_si_full,mtmp,row_offset=2,col_offset=2)
+    END IF
+    IF(xmhd_use_schur.AND.(.NOT.reg_solid(mesh%reg(i))))THEN
+      CALL xmhd_si_coeffs(u0%N,u0%Ti,u0%Te,u0%dN,u0%dTi,u0%dTe,xmhd_jcb,xmhd_adv_b, &
+        xmhd_adv_den,xmhd_adv_temp,m_ion,temp_gamma,k_boltz,jac_dt,det, &
+        xmhd_schur_sv_scale,xmhd_schur_sv_scale,c_sv,c_cs,gp0_sv,dp0_sv)
+      IF(c_sv>0.d0)THEN
+        c_sv=c_sv*xmhd_sv_res_atten(eta_curr,jac_dt,goptmp,mesh%cell_np)
+        DO vj=1,3
+          dB0_sv(:,vj)=MATMUL(lag_gop,b0_lag_ptr(j_lag,vj))
+        END DO
+      ELSE
+        dB0_sv=0.d0
+      END IF
+      CALL xmhd_si_local(oft_lagrange%nce,lag_rop,lag_gop,lag_gopt, &
+        u0%B,dB0_sv,u0%J,c_sv,c_cs,gp0_sv,dp0_sv,.FALSE.,mtmp_sv)
+    END IF
 !------------------------------------------------------------------------------
 ! End quadrature loop
 !------------------------------------------------------------------------------
@@ -2600,36 +2953,31 @@ do ii=1,mesh%tloc_c(ip)%n
   CALL xmhd_rep%mat_zero_local_rows(mtmp,oft_xmhd_ops%n_bc(j_lag),6)
   CALL xmhd_rep%mat_zero_local_rows(mtmp,oft_xmhd_ops%t_bc(j_lag),7)
   IF(xmhd_two_temp)CALL xmhd_rep%mat_zero_local_rows(mtmp,oft_xmhd_ops%t_bc(j_lag),te_ind)
-  !---Velocity BC
-  IF(ANY(oft_xmhd_ops%v_bc_type(j_lag)>1))THEN
-    DO jr=1,oft_lagrange%nce
-      IF(oft_lagrange%global%gbe(j_lag(jr)))THEN
-        CALL lag_vbc_tensor(oft_lagrange,j_lag(jr),oft_xmhd_ops%v_bc_type(j_lag(jr)),umat)
-        DO m=1,xmhd_rep%nfields
-          IF(ASSOCIATED(mtmp(3,m)%m))THEN
-            DO jc=1,SIZE(mtmp(3,m)%m,2)
-              !---Unpack
-              uvec(1)=mtmp(3,m)%m(jr,jc)
-              uvec(2)=mtmp(4,m)%m(jr,jc)
-              uvec(3)=mtmp(5,m)%m(jr,jc)
-              !---Apply BC
-              uvec = MATMUL(umat,uvec)
-              !---Repack
-              mtmp(3,m)%m(jr,jc)=uvec(1)
-              mtmp(4,m)%m(jr,jc)=uvec(2)
-              mtmp(5,m)%m(jr,jc)=uvec(3)
-            END DO
-          END IF
-        END DO
-      END IF
+  !---Combine J_VV into parabolized S_V before velocity BCs
+  IF(xmhd_use_schur.AND.(.NOT.reg_solid(mesh%reg(i))))THEN
+    DO vj=1,3
+      DO vi=1,3
+        mtmp_sv(vi,vj)%m = mtmp_sv(vi,vj)%m + mtmp(2+vi,2+vj)%m
+      END DO
     END DO
+  END IF
+  !---Velocity BC
+  CALL lag_vbc_local(oft_lagrange,j_lag,oft_xmhd_ops%v_bc_type,mtmp,row_offset=2)
+  IF(xmhd_use_schur.AND.(.NOT.reg_solid(mesh%reg(i))))THEN
+    CALL lag_vbc_local(oft_lagrange,j_lag,oft_xmhd_ops%v_bc_type,mtmp_sv)
   END IF
   CALL xmhd_rep%mat_zero_local_rows(mtmp,(oft_xmhd_ops%v_bc_type(j_lag)==1),3)
   CALL xmhd_rep%mat_zero_local_rows(mtmp,(ABS(oft_xmhd_ops%v_bc_type(j_lag))==1),4)
   CALL xmhd_rep%mat_zero_local_rows(mtmp,(ABS(oft_xmhd_ops%v_bc_type(j_lag))==1),5)
+  IF(xmhd_use_schur.AND.(.NOT.reg_solid(mesh%reg(i))))THEN
+    CALL ML_schur_V%current_level%mat_zero_local_rows(mtmp_sv,(oft_xmhd_ops%v_bc_type(j_lag)==1),1)
+    CALL ML_schur_V%current_level%mat_zero_local_rows(mtmp_sv,(ABS(oft_xmhd_ops%v_bc_type(j_lag))==1),2)
+    CALL ML_schur_V%current_level%mat_zero_local_rows(mtmp_sv,(ABS(oft_xmhd_ops%v_bc_type(j_lag))==1),3)
+  END IF
   !---Handle rotational periodicity
   IF(mesh%periodic%revolved)THEN
     CALL lagrange_vector_packblock(oft_lagrange,mtmp(3:5,3:5),j_lag)
+    IF(xmhd_use_schur.AND.(.NOT.reg_solid(mesh%reg(i))))CALL lagrange_vector_packblock(oft_lagrange,mtmp_sv,j_lag)
     DO m=1,xmhd_rep%nfields
       IF(m>=3.AND.m<=5)CYCLE
       IF(ASSOCIATED(mtmp(m,3)%m))CALL lagrange_vector_packcols(oft_lagrange,mtmp(m,3:5),j_lag)
@@ -2640,9 +2988,19 @@ do ii=1,mesh%tloc_c(ip)%n
 ! Add local contribution to full matrix
 !------------------------------------------------------------------------------
   IF(reg_solid(mesh%reg(i)))THEN
-    CALL xmhd_rep%mat_add_local(Jac,mtmp_solid,iloc,tlocks)
+    IF(build_J)CALL xmhd_rep%mat_add_local(Jac,mtmp_solid,iloc,tlocks)
+    IF(xmhd_use_schur)CALL ML_schur_B%current_level%mat_add_local(Jac_B,mtmp_b_solid,iloc_b,tlocks_b)
   ELSE
-    CALL xmhd_rep%mat_add_local(Jac,mtmp,iloc,tlocks)
+    IF(build_J)CALL xmhd_rep%mat_add_local(Jac,mtmp,iloc,tlocks)
+    IF(xmhd_use_schur)THEN
+      CALL ML_schur_B%current_level%mat_add_local(Jac_B,mtmp_b,iloc_b,tlocks_b)
+      CALL ML_schur_V%current_level%mat_add_local(Jac_V,mtmp_sv,iloc_v,tlocks_v)
+      IF(xmhd_schur_has_s)CALL ML_schur_S%current_level%mat_add_local(Jac_S,mtmp_s,iloc_s,tlocks_s)
+      IF(build_jvb)CALL xmhd_mat_add_rect(Jac_VB,mtmp_jvb,iloc_v,iloc_b,3,nb_f,tlocks_v)
+      IF(build_jvs)CALL xmhd_mat_add_rect(Jac_VS,mtmp_jvs,iloc_v,iloc_s,3,ns_f,tlocks_v)
+      IF(build_jbv)CALL xmhd_mat_add_rect(Jac_BV,mtmp_jbv,iloc_b,iloc_v,nb_f,3,tlocks_b)
+      IF(build_jsv)CALL xmhd_mat_add_rect(Jac_SV,mtmp_jsv,iloc_s,iloc_v,ns_f,3,tlocks_s)
+    END IF
   END IF
 end do
 END DO
@@ -2654,22 +3012,63 @@ deallocate(lag_gopt,hgrad_ropt,hcurl_ropt,hcurl_copt)
 NULLIFY(xmhd_lag_rop,xmhd_lag_gop,xmhd_hgrad_rop,xmhd_hcurl_rop,xmhd_hcurl_cop)
 !---Destroy local matrix
 CALL xmhd_rep%mat_destroy_local(mtmp)
-deallocate(mtmp,mtmp_solid,iloc)
+DEALLOCATE(mtmp)
+IF(build_J)DEALLOCATE(mtmp_solid,iloc)
+IF(xmhd_use_schur)THEN
+  CALL ML_schur_V%current_level%mat_destroy_local(mtmp_sv)
+  DEALLOCATE(mtmp_sv,mtmp_b,mtmp_b_solid,iloc_b,iloc_v)
+  IF(xmhd_schur_has_s)DEALLOCATE(mtmp_s,iloc_s)
+  IF(build_jvb)DEALLOCATE(mtmp_jvb)
+  IF(build_jvs)DEALLOCATE(mtmp_jvs)
+  IF(build_jbv)DEALLOCATE(mtmp_jbv)
+  IF(build_jsv)DEALLOCATE(mtmp_jsv)
+END IF
 !$omp end parallel
+IF(ALLOCATED(b0_lag_loc))DEALLOCATE(b0_lag_loc)
+IF(ALLOCATED(bref_lag_loc))DEALLOCATE(bref_lag_loc)
+NULLIFY(b0_lag_ptr,bref_lag_ptr)
 !--Destroy thread locks
-DO i=1,xmhd_rep%nfields
-  CALL omp_destroy_lock(tlocks(i))
-END DO
-DEALLOCATE(tlocks)
+IF(build_J)THEN
+  DO i=1,xmhd_rep%nfields
+    CALL omp_destroy_lock(tlocks(i))
+  END DO
+  DEALLOCATE(tlocks)
+END IF
+IF(xmhd_use_schur)THEN
+  DO i=1,nb_f
+    CALL omp_destroy_lock(tlocks_b(i))
+  END DO
+  DO i=1,3
+    CALL omp_destroy_lock(tlocks_v(i))
+  END DO
+  DEALLOCATE(tlocks_b,tlocks_v)
+  IF(xmhd_schur_has_s)THEN
+    DO i=1,ns_f
+      CALL omp_destroy_lock(tlocks_s(i))
+    END DO
+    DEALLOCATE(tlocks_s)
+  END IF
+END IF
 !------------------------------------------------------------------------------
 ! Set BC diagnoals
 !------------------------------------------------------------------------------
 IF(oft_debug_print(2))write(*,'(4X,A)')'Setting BCs'
-CALL fem_dirichlet_diag(oft_hcurl,Jac,oft_xmhd_ops%b1_bc,1)
-CALL fem_dirichlet_diag(oft_hgrad,Jac,oft_xmhd_ops%b2_bc,2)
-CALL fem_dirichlet_diag(oft_lagrange,Jac,oft_xmhd_ops%n_bc,6)
-CALL fem_dirichlet_diag(oft_lagrange,Jac,oft_xmhd_ops%t_bc,7)
-IF(xmhd_two_temp)CALL fem_dirichlet_diag(oft_lagrange,Jac,oft_xmhd_ops%t_bc,te_ind)
+IF(build_J)THEN
+  CALL fem_dirichlet_diag(oft_hcurl,Jac,oft_xmhd_ops%b1_bc,1)
+  CALL fem_dirichlet_diag(oft_hgrad,Jac,oft_xmhd_ops%b2_bc,2)
+  CALL fem_dirichlet_diag(oft_lagrange,Jac,oft_xmhd_ops%n_bc,6)
+  CALL fem_dirichlet_diag(oft_lagrange,Jac,oft_xmhd_ops%t_bc,7)
+  IF(xmhd_two_temp)CALL fem_dirichlet_diag(oft_lagrange,Jac,oft_xmhd_ops%t_bc,te_ind)
+END IF
+IF(xmhd_use_schur)THEN
+  CALL fem_dirichlet_diag(oft_hcurl,Jac_B,oft_xmhd_ops%b1_bc,1)
+  CALL fem_dirichlet_diag(oft_hgrad,Jac_B,oft_xmhd_ops%b2_bc,2)
+  IF(xmhd_schur_has_s)THEN
+    CALL fem_dirichlet_diag(oft_lagrange,Jac_S,oft_xmhd_ops%n_bc,1)
+    CALL fem_dirichlet_diag(oft_lagrange,Jac_S,oft_xmhd_ops%t_bc,2)
+    IF(xmhd_two_temp)CALL fem_dirichlet_diag(oft_lagrange,Jac_S,oft_xmhd_ops%t_bc,3)
+  END IF
+END IF
 !---Velocity BC
 IF(xmhd_vbcdir)THEN
   DO i=1,oft_lagrange%nbe
@@ -2682,21 +3081,51 @@ IF(xmhd_vbcdir)THEN
     CALL lagrange_vector_transmat(oft_lagrange,umat,j)
     DO jr=1,3
       DO jc=1,3
-        CALL Jac%add_values(jtmp,jtmp,umat(jr,jc),1,1,jr+2,jc+2)
+        IF(build_J)CALL Jac%add_values(jtmp,jtmp,umat(jr,jc),1,1,jr+2,jc+2)
+        IF(xmhd_use_schur)CALL Jac_V%add_values(jtmp,jtmp,umat(jr,jc),1,1,jr,jc)
       END DO
     END DO
   END DO
 END IF
-CALL fem_dirichlet_diag(oft_lagrange,Jac,(oft_xmhd_ops%v_bc_type==1),3)
-CALL fem_dirichlet_diag(oft_lagrange,Jac,(ABS(oft_xmhd_ops%v_bc_type)==1),4)
-CALL fem_dirichlet_diag(oft_lagrange,Jac,(ABS(oft_xmhd_ops%v_bc_type)==1),5)
+IF(build_J)THEN
+  CALL fem_dirichlet_diag(oft_lagrange,Jac,(oft_xmhd_ops%v_bc_type==1),3)
+  CALL fem_dirichlet_diag(oft_lagrange,Jac,(ABS(oft_xmhd_ops%v_bc_type)==1),4)
+  CALL fem_dirichlet_diag(oft_lagrange,Jac,(ABS(oft_xmhd_ops%v_bc_type)==1),5)
+END IF
+IF(xmhd_use_schur)THEN
+  CALL fem_dirichlet_diag(oft_lagrange,Jac_V,(oft_xmhd_ops%v_bc_type==1),1)
+  CALL fem_dirichlet_diag(oft_lagrange,Jac_V,(ABS(oft_xmhd_ops%v_bc_type)==1),2)
+  CALL fem_dirichlet_diag(oft_lagrange,Jac_V,(ABS(oft_xmhd_ops%v_bc_type)==1),3)
+END IF
 !------------------------------------------------------------------------------
 ! Final assembly
 !------------------------------------------------------------------------------
-call oft_xmhd_create(tmp)
-call Jac%assemble(tmp)
-call tmp%delete
-DEALLOCATE(tmp)
+IF(build_J)THEN
+  CALL oft_xmhd_create(tmp)
+  CALL Jac%assemble(tmp)
+  CALL tmp%delete
+  DEALLOCATE(tmp)
+END IF
+IF(xmhd_use_schur)THEN
+  CALL ML_schur_B%vec_create(tmp)
+  CALL Jac_B%assemble(tmp)
+  CALL tmp%delete
+  DEALLOCATE(tmp)
+  CALL ML_schur_V%vec_create(tmp)
+  CALL Jac_V%assemble(tmp)
+  CALL tmp%delete
+  DEALLOCATE(tmp)
+  IF(xmhd_schur_has_s)THEN
+    CALL ML_schur_S%vec_create(tmp)
+    CALL Jac_S%assemble(tmp)
+    CALL tmp%delete
+    DEALLOCATE(tmp)
+  END IF
+  IF(build_jvb)CALL Jac_VB%assemble()
+  IF(build_jvs)CALL Jac_VS%assemble()
+  IF(build_jbv)CALL Jac_BV%assemble()
+  IF(build_jsv)CALL Jac_SV%assemble()
+END IF
 DEBUG_STACK_POP
 end subroutine xmhd_build_ops
 !------------------------------------------------------------------------------
@@ -2705,6 +3134,7 @@ end subroutine xmhd_build_ops
 subroutine xmhd_alloc_ops
 integer(i4) :: i,j,level,levelin
 integer(i4), ALLOCATABLE :: j_lag(:)
+LOGICAL :: need_full_J,need_lower,need_upper
 REAL(r8), POINTER, CONTIGUOUS :: node_flag(:)
 CLASS(oft_vector), POINTER :: vectmp
 type(xmhd_ops), pointer :: ops
@@ -2712,9 +3142,21 @@ DEBUG_STACK_PUSH
 !------------------------------------------------------------------------------
 ! Setup Operators and ML environment
 !------------------------------------------------------------------------------
-allocate(ml_J(xmhd_ML_hcurl%nlevels-xmhd_minlev+1),ml_int(xmhd_ML_hcurl%nlevels-xmhd_minlev))
+ALLOCATE(ml_int(xmhd_ML_hcurl%nlevels-xmhd_minlev))
 allocate(oft_xmhd_ops_ML(xmhd_ML_hcurl%nlevels))
-ALLOCATE(xmhd_cell_ovl(xmhd_ML_hcurl%nlevels))
+IF(xmhd_use_schur)THEN
+  ALLOCATE(ml_JBB(xmhd_ML_hcurl%nlevels-xmhd_minlev+1))
+  ALLOCATE(ml_SV(xmhd_ML_hcurl%nlevels-xmhd_minlev+1))
+  ALLOCATE(xmhd_cell_ovl_B(xmhd_ML_hcurl%nlevels))
+  ALLOCATE(xmhd_cell_ovl_V(xmhd_ML_hcurl%nlevels))
+  IF(xmhd_schur_has_s)THEN
+    ALLOCATE(ml_JSS(xmhd_ML_hcurl%nlevels-xmhd_minlev+1))
+    ALLOCATE(xmhd_cell_ovl_S(xmhd_ML_hcurl%nlevels))
+  END IF
+ELSE
+  ALLOCATE(ml_J(xmhd_ML_hcurl%nlevels-xmhd_minlev+1))
+  ALLOCATE(xmhd_cell_ovl(xmhd_ML_hcurl%nlevels))
+END IF
 xmhd_blevel=xmhd_ML_hcurl%blevel
 xmhd_nlevels=xmhd_ML_hcurl%nlevels
 xmhd_level=xmhd_ML_hcurl%level
@@ -2748,6 +3190,7 @@ IF(xmhd_adv_b)THEN
 ELSE
   xmhd_mat_mask(1,1)=2
   xmhd_mat_mask(2,2)=2
+  IF(j2_ind>0)xmhd_mat_mask(j2_ind,j2_ind)=2
 END IF
 !---V rows
 DO j=0,2
@@ -2769,6 +3212,7 @@ IF(xmhd_adv_den)THEN
   END IF
 ELSE
   xmhd_mat_mask(6,6)=2
+  IF(n2_ind>0)xmhd_mat_mask(n2_ind,n2_ind)=2
 END IF
 !---T rows
 IF(xmhd_adv_temp)THEN
@@ -2796,11 +3240,43 @@ END IF
 ! Create matrix objects for each level
 !------------------------------------------------------------------------------
 levelin=xmhd_level
+need_lower=(xmhd_schur_type==1).OR.(xmhd_schur_type==3)
+need_upper=(xmhd_schur_type==2).OR.(xmhd_schur_type==3)
 do level=levelin,xmhd_minlev,-1
   call xmhd_set_level(level)
   ops=>oft_xmhd_ops
-  CALL xmhd_rep%mat_create(ops%J,xmhd_mat_mask)
-  ml_J(level-xmhd_minlev+1)%m=>ops%J
+  !---Under Block-Schur, coarse levels never use monolithic J, and MFNK does not use fine J either
+  need_full_J=(.NOT.xmhd_use_schur).OR.((level==levelin).AND.(xmhd_linear.OR.(.NOT.xmhd_mfnk)))
+  IF(need_full_J)THEN
+    CALL xmhd_rep%mat_create(ops%J,xmhd_mat_mask)
+    IF(.NOT.xmhd_use_schur)ml_J(level-xmhd_minlev+1)%m=>ops%J
+  END IF
+  IF(xmhd_use_schur)THEN
+    CALL ML_schur_B%current_level%mat_create(ops%J_BB, &
+      xmhd_mat_mask(xmhd_schur_b_fields(1:xmhd_schur_nb),xmhd_schur_b_fields(1:xmhd_schur_nb)))
+    ml_JBB(level-xmhd_minlev+1)%m=>ops%J_BB
+    CALL ML_schur_V%current_level%mat_create(ops%S_V,xmhd_mat_mask(3:5,3:5))
+    ml_SV(level-xmhd_minlev+1)%m=>ops%S_V
+    IF(xmhd_schur_has_s)THEN
+      CALL ML_schur_S%current_level%mat_create(ops%J_SS, &
+        xmhd_mat_mask(xmhd_schur_s_fields(1:xmhd_schur_ns),xmhd_schur_s_fields(1:xmhd_schur_ns)))
+      ml_JSS(level-xmhd_minlev+1)%m=>ops%J_SS
+    END IF
+    IF((level==levelin).AND.(.NOT.need_full_J))THEN
+      IF(need_lower)THEN
+        CALL fem_comp_mat_create_rect(ML_schur_V%current_level,ML_schur_B%current_level, &
+          xmhd_mat_mask(3:5,xmhd_schur_b_fields(1:xmhd_schur_nb)),ops%J_VB)
+        IF(xmhd_schur_has_s)CALL fem_comp_mat_create_rect(ML_schur_V%current_level,ML_schur_S%current_level, &
+          xmhd_mat_mask(3:5,xmhd_schur_s_fields(1:xmhd_schur_ns)),ops%J_VS)
+      END IF
+      IF(need_upper)THEN
+        CALL fem_comp_mat_create_rect(ML_schur_B%current_level,ML_schur_V%current_level, &
+          xmhd_mat_mask(xmhd_schur_b_fields(1:xmhd_schur_nb),3:5),ops%J_BV)
+        IF(xmhd_schur_has_s)CALL fem_comp_mat_create_rect(ML_schur_S%current_level,ML_schur_V%current_level, &
+          xmhd_mat_mask(xmhd_schur_s_fields(1:xmhd_schur_ns),3:5),ops%J_SV)
+      END IF
+    END IF
+  END IF
   !---Set number of local partitions (blocks)
   j=1
   IF(xmhd_nparts(level)>1)THEN
@@ -2813,34 +3289,35 @@ do level=levelin,xmhd_minlev,-1
   END IF
   !---Create cell overlap builder and set element coloring (both from the same partition)
   !---(native matrices only; other back ends keep the plain FE coloring)
-  SELECT TYPE(this=>ops%J)
-    CLASS IS(oft_native_matrix)
-      IF(j>1)THEN
-        ALLOCATE(this%color(this%nr))
-        CALL fem_cell_overlap_create(xmhd_cell_ovl(level),xmhd_ML_hcurl%ml_mesh,xmhd_rep,j,this%color)
-      ELSE
-        CALL fem_cell_overlap_create(xmhd_cell_ovl(level),xmhd_ML_hcurl%ml_mesh,xmhd_rep,j)
-      END IF
-      this%cell_ovl=>xmhd_cell_ovl(level)
-      !---Default field groups for field based Schwarz blocks (`nlocal=-3` without
-      !   `groups`): B (curl and gradient parts), V, then n, T and the other scalar fields (Te, n2); the
-      !   hyper-resistivity current (j2) goes with B
-      ALLOCATE(xmhd_cell_ovl(level)%field_groups(ML_xmhd_rep%nfields))
-      xmhd_cell_ovl(level)%field_groups=3
-      xmhd_cell_ovl(level)%field_groups(1:2)=1
-      xmhd_cell_ovl(level)%field_groups(3:5)=2
-      IF(j2_ind>0)xmhd_cell_ovl(level)%field_groups(j2_ind)=1
-    CLASS IS(oft_matrix)
-      IF(j>1)THEN
-        ALLOCATE(this%color(this%nr))
-        CALL comp_fem_partition(xmhd_rep,this%color,j)
-      END IF
-  END SELECT
+  IF(.NOT.xmhd_use_schur)THEN
+    CALL attach_mat_cell_ovl(ops%J,xmhd_cell_ovl(level),xmhd_ML_hcurl%ml_mesh,xmhd_rep,j)
+    SELECT TYPE(this=>ops%J)
+      CLASS IS(oft_native_matrix)
+        !---Default field groups for field based Schwarz blocks (`nlocal=-3` without
+        !   `groups`): B (curl and gradient parts), V, then n, T and the other scalar fields (Te, n2); the
+        !   hyper-resistivity current (j2) goes with B
+        ALLOCATE(xmhd_cell_ovl(level)%field_groups(ML_xmhd_rep%nfields))
+        xmhd_cell_ovl(level)%field_groups=3
+        xmhd_cell_ovl(level)%field_groups(1:2)=1
+        xmhd_cell_ovl(level)%field_groups(3:5)=2
+        IF(j2_ind>0)xmhd_cell_ovl(level)%field_groups(j2_ind)=1
+    END SELECT
+  ELSE
+    CALL attach_mat_cell_ovl(ops%J_BB,xmhd_cell_ovl_B(level),xmhd_ML_hcurl%ml_mesh,ML_schur_B%current_level,j)
+    CALL attach_mat_cell_ovl(ops%S_V,xmhd_cell_ovl_V(level),xmhd_ML_hcurl%ml_mesh,ML_schur_V%current_level,j)
+    IF(xmhd_schur_has_s)CALL attach_mat_cell_ovl(ops%J_SS,xmhd_cell_ovl_S(level), &
+      xmhd_ML_hcurl%ml_mesh,ML_schur_S%current_level,j)
+  END IF
 end do
 IF(mesh%periodic%revolved)THEN
   CALL build_ML_interp()
 ELSE
   CALL ML_xmhd_rep%build_interp(xmhd_minlev)
+END IF
+IF(xmhd_use_schur)THEN
+  CALL ML_schur_B%build_interp(xmhd_minlev)
+  IF(.NOT.mesh%periodic%revolved)CALL ML_schur_V%build_interp(xmhd_minlev)
+  IF(xmhd_schur_has_s)CALL ML_schur_S%build_interp(xmhd_minlev)
 END IF
 !---Alias
 do level=levelin,xmhd_minlev,-1
@@ -2887,8 +3364,8 @@ DEBUG_STACK_POP
 contains
 subroutine build_ML_interp()
 type(oft_matrix_ptr) :: vel_interp(3,3)
-class(oft_vector), pointer :: fvec,cvec,fvec_lag,cvec_lag
-type(oft_graph_ptr), POINTER :: graphs(:,:)
+class(oft_vector), pointer :: fvec,cvec,fvec_lag,cvec_lag,fvec_v,cvec_v
+type(oft_graph_ptr), POINTER :: graphs(:,:),graphs_v(:,:)
 type(oft_matrix_ptr), POINTER :: mats(:,:)
 INTEGER(i4) :: i,j,levmin,ierr
 DEBUG_STACK_PUSH
@@ -2951,6 +3428,25 @@ OUTER: DO j=levmin,ML_xmhd_rep%nlevels
   !---Combine matrices
   CALL combine_matrices(mats,ML_xmhd_rep%nfields,ML_xmhd_rep%nfields,ML_xmhd_rep%interp_matrices(j)%m)
   IF(mesh%periodic%revolved)THEN
+    IF(xmhd_use_schur)THEN
+      !---Build rotated velocity-block interpolation for Block-Schur MG
+      NULLIFY(cvec_v,fvec_v)
+      CALL ML_schur_V%vec_create(cvec_v,level=ML_schur_V%level-1)
+      CALL ML_schur_V%vec_create(fvec_v)
+      ALLOCATE(graphs_v(3,3))
+      DO i=1,3
+        graphs_v(1,i)%g=>ML_xmhd_rep%ml_fields(2+i)%ml%interp_graphs(j)%g
+        graphs_v(2,i)%g=>ML_xmhd_rep%ml_fields(2+i)%ml%interp_graphs(j)%g
+        graphs_v(3,i)%g=>ML_xmhd_rep%ml_fields(2+i)%ml%interp_graphs(j)%g
+      END DO
+      CALL create_matrix(ML_schur_V%interp_matrices(j)%m,graphs_v,fvec_v,cvec_v)
+      DEALLOCATE(graphs_v)
+      CALL combine_matrices(vel_interp,3,3,ML_schur_V%interp_matrices(j)%m)
+      CALL ML_schur_V%interp_matrices(j)%m%assemble
+      CALL cvec_v%delete
+      CALL fvec_v%delete
+      DEALLOCATE(cvec_v,fvec_v)
+    END IF
     DO i=3,5
       CALL mats(3,i)%m%delete()
       CALL mats(4,i)%m%delete()
@@ -3170,7 +3666,7 @@ IF(xmhd_adv_den)THEN
   IF(nbc=='n')THEN
     !---Do nothing
   ELSE IF(nbc=='d')THEN
-    oft_xmhd_ops%n_bc=(oft_lagrange%global%gbe.OR.oft_xmhd_ops%solid_node)
+    oft_xmhd_ops%n_bc=oft_lagrange%global%gbe
   ELSE IF(nbc=='x')THEN
     IF(.NOT.xmhd_root_node%associated())CALL oft_abort('No xMHD node in XML file', 'xmhd_bc', __FILE__)
     CALL xml_get_element(xmhd_root_node,"den_bc",bc_node,ierr)
@@ -3197,6 +3693,7 @@ IF(xmhd_adv_den)THEN
   ELSE
     CALL oft_abort('Invalid N Boundary Condition.','xmhd_bc',__FILE__)
   END IF
+  oft_xmhd_ops%n_bc=(oft_xmhd_ops%n_bc.OR.oft_xmhd_ops%solid_node)
 ELSE
   oft_xmhd_ops%n_bc=.TRUE.
 END IF
@@ -3209,7 +3706,7 @@ IF(xmhd_adv_temp)THEN
   IF(tbc=='n')THEN
     !---Do nothing
   ELSE IF(tbc=='d')THEN
-    oft_xmhd_ops%t_bc=(oft_lagrange%global%gbe.OR.oft_xmhd_ops%solid_node)
+    oft_xmhd_ops%t_bc=oft_lagrange%global%gbe
   ELSE IF(tbc=='x')THEN
     IF(.NOT.xmhd_root_node%associated())CALL oft_abort('No xMHD node in XML file', 'xmhd_bc', __FILE__)
     CALL xml_get_element(xmhd_root_node,"temp_bc",bc_node,ierr)
@@ -3236,6 +3733,7 @@ IF(xmhd_adv_temp)THEN
   ELSE
     CALL oft_abort('Invalid T Boundary Condition.','xmhd_bc',__FILE__)
   END IF
+  oft_xmhd_ops%t_bc=(oft_xmhd_ops%t_bc.OR.oft_xmhd_ops%solid_node)
 ELSE
   oft_xmhd_ops%t_bc=.TRUE.
 END IF
@@ -3256,6 +3754,9 @@ real(r8) :: f,diff,chi_temp(4),bmag,det
 real(r8) :: mloc(3,3),goptmp(3,4),vol,eta_curr,neg_vols(3),divv,diff_tmp
 real(r8) :: bhat(3),jp0q(3),np0q,vad(3),vad_mag,he,c1,cgop(3,6),nu_tmp(3),ten1(3,3)
 real(r8) :: diag_vals(7),pt(3),pt_r,floor_tmp(3),fulltmp(40),u,uvec(3),umat(3,3),ten2(3,3),ten3(3,3)
+real(r8) :: si_ca,si_cs,si_gp0,si_dp0(3),dB0_si(3,3),si_fvec(3),si_fmat(3,3),fulltmp_ref(40)
+real(r8), allocatable, target :: bref_lag_loc(:,:)
+real(r8), pointer :: bref_lag_ptr(:,:) => NULL()
 real(r8), allocatable, dimension(:) :: bc_loc,bg_loc,jpin_loc,te_loc,j2_loc,n2_loc
 real(r8), allocatable, dimension(:,:) :: vpin_loc,lag_loc
 real(r8), target, allocatable, dimension(:) :: lag_rop
@@ -3264,10 +3765,10 @@ real(r8), pointer, contiguous, dimension(:) :: jpin,npin
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: bcout,bgout,nout,tout,teout,j2out,n2out,vacc
 real(r8), pointer, contiguous, dimension(:,:) :: vpin,vout
 real(r8), pointer, dimension(:) :: vtmp
-logical :: curved,back_step
+logical :: curved,back_step,si_ref
 type(oft_quad_type), pointer :: quad
-TYPE(xmhd_interp) :: full_interp
-type(xmhd_loc_values) :: u0
+TYPE(xmhd_interp) :: full_interp,ref_interp
+type(xmhd_loc_values) :: u0,uref
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))write(*,'(2X,A)')'Apply xMHD non-linear function'
 quad=>oft_hcurl%quad
@@ -3277,6 +3778,25 @@ neg_vols=0.d0
 !------------------------------------------------------------------------------
 full_interp%u=>a
 CALL full_interp%setup(mesh)
+!---Reference state for the semi-implicit term (frozen over a time step)
+si_ref=((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0)).AND.ASSOCIATED(xmhd_si_ref)
+IF(si_ref)THEN
+  ref_interp%u=>xmhd_si_ref
+  CALL ref_interp%setup(mesh)
+END IF
+NULLIFY(bref_lag_ptr)
+IF((xmhd_si>0.d0).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
+  IF(si_ref)THEN
+    IF((.NOT.ALLOCATED(xmhd_si_b_vlag)).OR.(.NOT.ASSOCIATED(xmhd_si_b_src,xmhd_si_ref)))THEN
+      CALL xmhd_update_si_b_vlag(xmhd_si_ref)
+    END IF
+    bref_lag_ptr=>xmhd_si_b_vlag
+  ELSE
+    ALLOCATE(bref_lag_loc(oft_lagrange%ne,3))
+    CALL xmhd_project_b_vlag(full_interp,oft_lagrange,xmhd_ML_vlagrange%current_level,bref_lag_loc)
+    bref_lag_ptr=>bref_lag_loc
+  END IF
+END IF
 !------------------------------------------------------------------------------
 ! Get local field values from previous step if necessary
 !------------------------------------------------------------------------------
@@ -3323,7 +3843,8 @@ IF(xmhd_taxis==2)ptind(2)=3
 !$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,lag_gop,hgrad_rop,hcurl_rop, &
 !$omp hcurl_cop,curved,goptmp,vol,j,m,jr,bhat,jp0q,vad,vad_mag,he,c1,cgop,divv,diff_tmp, &
 !$omp np0q,eta_curr,u,bc_loc,bg_loc,lag_loc,pt_r,vpin_loc,jpin_loc,chi_temp,te_loc, &
-!$omp j2_loc,n2_loc,bmag,uvec,umat,pt,nu_tmp,ten1,ten2,ten3,i,ii,floor_tmp,u0,fulltmp) &
+!$omp j2_loc,n2_loc,bmag,uvec,umat,pt,nu_tmp,ten1,ten2,ten3,i,ii,floor_tmp,u0,fulltmp, &
+!$omp si_ca,si_cs,si_gp0,si_dp0,dB0_si,si_fvec,si_fmat,fulltmp_ref,uref) &
 !$omp reduction(+:neg_vols) reduction(+:diag_vals)
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
 allocate(lag_rop(oft_lagrange%nce),lag_gop(3,oft_lagrange%nce))
@@ -3618,6 +4139,34 @@ do ii=1,mesh%tloc_c(ip)%n
     !---Mass and scale
     umat = TRANSPOSE(umat)*self%dt*det
     uvec = (uvec*self%dt + u0%V)*det
+    !---Semi-implicit increment term s*dt^2*W_ref(V) (same sign for -dt/2 and +dt/2)
+    IF((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0))THEN
+      IF(si_ref)THEN
+        CALL ref_interp%interp(i,quad%pts(:,m),goptmp,fulltmp_ref)
+        CALL xmhd_interp_unpack(fulltmp_ref,uref)
+        IF(den_floor>0.d0)uref%N=MAX(den_floor,uref%N)
+        IF(temp_floor>0.d0)THEN
+          uref%Ti=MAX(temp_floor,uref%Ti)
+          uref%Te=MAX(temp_floor,uref%Te)
+        END IF
+      ELSE
+        uref = u0
+      END IF
+      CALL xmhd_si_coeffs(uref%N,uref%Ti,uref%Te,uref%dN,uref%dTi,uref%dTe,xmhd_jcb,xmhd_adv_b, &
+        xmhd_adv_den,xmhd_adv_temp,m_ion,temp_gamma,k_boltz,ABS(self%dt),det, &
+        xmhd_si,xmhd_si_sound,si_ca,si_cs,si_gp0,si_dp0)
+      IF(si_ca>0.d0)THEN
+        DO j=1,3
+          dB0_si(:,j)=MATMUL(lag_gop,bref_lag_ptr(j_lag,j))
+        END DO
+      ELSE
+        dB0_si=0.d0
+      END IF
+      CALL xmhd_si_flux(u0%V,u0%dV,uref%B,dB0_si,uref%J,si_ca,si_cs,si_gp0,si_dp0, &
+        xmhd_si_full,si_fvec,si_fmat)
+      uvec = uvec + si_fvec
+      umat = umat + TRANSPOSE(si_fmat)
+    END IF
     !---Add contributions
     do jr=1,oft_lagrange%nce
       lag_loc(jr,1:3) = lag_loc(jr,1:3) + lag_rop(jr)*uvec &
@@ -3871,6 +4420,9 @@ IF(back_step)THEN
   IF(xmhd_upwind)DEALLOCATE(vpin)
 END IF
 CALL full_interp%delete
+IF(si_ref)CALL ref_interp%delete
+IF(ALLOCATED(bref_lag_loc))DEALLOCATE(bref_lag_loc)
+NULLIFY(bref_lag_ptr)
 !----
 IF(neg_vols(1)>0.d0)WRITE(*,'(A,I6,A,ES11.3)') '[',oft_env%rank,'] NEG Ne volume   = ',REAL(neg_vols(1),4)
 IF(neg_vols(2)>0.d0)WRITE(*,'(A,I6,A,ES11.3)')'[',oft_env%rank,'] NEG Ti volume   = ',REAL(neg_vols(2),4)
@@ -3896,11 +4448,11 @@ REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: neqin,bcout,bgout,nout,tout,teout
 real(r8), pointer, contiguous, dimension(:,:) :: vout
 real(r8), pointer, dimension(:) :: vtmp
 real(r8) :: mloc(3,3),goptmp(3,4),vol,f,det,cgop(3,6),fulltmp(40)
-real(r8) :: neq,diag_vals(7),pt(3),pt_r
-logical :: curved,neq_present
+real(r8) :: neq,diag_vals(7),pt(3),pt_r,fulltmp_eq(40),si_ca,si_cs,si_gp0,si_dp0(3),dB0_si(3,3),si_f(3),umat(3,3)
+logical :: curved,neq_present,build_si
 type(oft_quad_type), pointer :: quad
-TYPE(xmhd_interp) :: full_interp
-type(xmhd_loc_values) :: u0
+TYPE(xmhd_interp) :: full_interp,eq_interp
+type(xmhd_loc_values) :: u0,ueq
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))write(*,'(2X,A)')'Apply xMHD mass matrix'
 quad=>oft_hcurl%quad
@@ -3909,6 +4461,16 @@ quad=>oft_hcurl%quad
 !------------------------------------------------------------------------------
 full_interp%u=>a
 CALL full_interp%setup(mesh)
+build_si=((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0)).AND.ASSOCIATED(self%u0)
+IF(build_si)THEN
+  eq_interp%u=>self%u0
+  CALL eq_interp%setup(mesh)
+  IF((xmhd_si>0.d0).AND.xmhd_jcb.AND.xmhd_adv_b)THEN
+    IF((.NOT.ALLOCATED(xmhd_si_b_vlag)).OR.(.NOT.ASSOCIATED(xmhd_si_b_src,self%u0)))THEN
+      CALL xmhd_update_si_b_vlag(self%u0)
+    END IF
+  END IF
+END IF
 NULLIFY(neqin)
 IF(ASSOCIATED(self%u0))THEN
   neq_present=.TRUE.
@@ -3938,8 +4500,8 @@ IF(xmhd_taxis==2)ptind(2)=3
 ! Apply metric function
 !------------------------------------------------------------------------------
 !$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,hgrad_rop,hcurl_rop, &
-!$omp hcurl_cop,u0,curved,goptmp,vol,j,m,jr,neq,pt,pt_r,cgop,bc_loc,bg_loc,te_loc, &
-!$omp lag_loc,i,ii,fulltmp) reduction(+:diag_vals)
+!$omp hcurl_cop,u0,curved,goptmp,vol,j,m,jr,neq,pt,pt_r,cgop,bc_loc,bg_loc,te_loc,mloc, &
+!$omp lag_loc,i,ii,fulltmp,fulltmp_eq,ueq,si_ca,si_cs,si_gp0,si_dp0,dB0_si,si_f,umat) reduction(+:diag_vals)
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
 allocate(lag_rop(oft_lagrange%nce),hgrad_rop(3,oft_hgrad%nce),hcurl_rop(3,oft_hcurl%nce))
 allocate(hcurl_cop(3,oft_hcurl%nce))
@@ -3984,6 +4546,9 @@ do ii=1,mesh%tloc_c(ip)%n
     CALL oft_h1_geval_all(oft_hgrad,i,quad%pts(:,m),hgrad_rop,goptmp)
     CALL oft_hcurl_eval_all(oft_hcurl,i,quad%pts(:,m),hcurl_rop,goptmp)
     CALL oft_hcurl_ceval_all(oft_hcurl,i,quad%pts(:,m),hcurl_cop,cgop)
+    IF(build_si.AND.(.NOT.reg_solid(mesh%reg(i))))THEN
+      CALL oft_lag_geval_all(oft_lagrange,i,quad%pts(:,m),xmhd_lag_gop,goptmp)
+    END IF
     !
     call full_interp%interp(i,quad%pts(:,m),goptmp,fulltmp)
     CALL xmhd_interp_unpack(fulltmp,u0)
@@ -4034,6 +4599,32 @@ do ii=1,mesh%tloc_c(ip)%n
       IF(xmhd_adv_temp)lag_loc(jr,5) = lag_loc(jr,5) + lag_rop(jr)*u0%Ti*det
       IF(xmhd_two_temp)te_loc(jr) = te_loc(jr) + lag_rop(jr)*u0%Te*det
     end do
+    !---Semi-implicit modified velocity mass s*jac_dt^2*W(u_eq)*dV
+    IF(build_si)THEN
+      CALL eq_interp%interp(i,quad%pts(:,m),goptmp,fulltmp_eq)
+      CALL xmhd_interp_unpack(fulltmp_eq,ueq)
+      IF(den_floor>0.d0)ueq%N=MAX(den_floor,ueq%N)
+      IF(temp_floor>0.d0)THEN
+        ueq%Ti=MAX(temp_floor,ueq%Ti)
+        ueq%Te=MAX(temp_floor,ueq%Te)
+      END IF
+      CALL xmhd_si_coeffs(ueq%N,ueq%Ti,ueq%Te,ueq%dN,ueq%dTi,ueq%dTe,xmhd_jcb,xmhd_adv_b, &
+        xmhd_adv_den,xmhd_adv_temp,m_ion,temp_gamma,k_boltz,jac_dt,det, &
+        xmhd_si,xmhd_si_sound,si_ca,si_cs,si_gp0,si_dp0)
+      IF(si_ca>0.d0)THEN
+        DO j=1,3
+          dB0_si(:,j)=MATMUL(xmhd_lag_gop,xmhd_si_b_vlag(j_lag,j))
+        END DO
+      ELSE
+        dB0_si=0.d0
+      END IF
+      CALL xmhd_si_flux(u0%V,u0%dV,ueq%B,dB0_si,ueq%J,si_ca,si_cs,si_gp0,si_dp0, &
+        xmhd_si_full,si_f,umat)
+      DO jr=1,oft_lagrange%nce
+        lag_loc(jr,1:3) = lag_loc(jr,1:3) + lag_rop(jr)*si_f &
+          + xmhd_lag_gop(1,jr)*umat(1,:) + xmhd_lag_gop(2,jr)*umat(2,:) + xmhd_lag_gop(3,jr)*umat(3,:)
+      END DO
+    END IF
 !------------------------------------------------------------------------------
 ! End quadrature loop
 !------------------------------------------------------------------------------
@@ -4121,6 +4712,7 @@ self%diag_vals=oft_mpi_sum(diag_vals,7)
 DEALLOCATE(vout)
 IF(ASSOCIATED(neqin))DEALLOCATE(neqin)
 CALL full_interp%delete
+IF(build_si)CALL eq_interp%delete
 DEBUG_STACK_POP
 end subroutine xmhd_massmatrix_apply
 !------------------------------------------------------------------------------
@@ -4306,6 +4898,67 @@ xmhd_blevel=xmhd_ML_hcurl%blevel
 xmhd_nlevels=xmhd_ML_hcurl%nlevels
 xmhd_level=xmhd_ML_hcurl%level
 IF(xmhd_minlev<0)xmhd_minlev=xmhd_nlevels
+!---Setup Block-Schur sub-field composite representations if enabled
+IF(xmhd_use_schur)THEN
+  xmhd_schur_nb=2
+  xmhd_schur_b_fields=(/1, 2, 0/)
+  IF(j2_ind>0)THEN
+    xmhd_schur_nb=3
+    xmhd_schur_b_fields(3)=j2_ind
+  END IF
+  ML_schur_B%nlevels=xmhd_ML_hcurl%nlevels
+  ML_schur_B%nfields=xmhd_schur_nb
+  ALLOCATE(ML_schur_B%ml_fields(xmhd_schur_nb),ML_schur_B%field_tags(xmhd_schur_nb))
+  ML_schur_B%ml_fields(1)%ml=>xmhd_ML_hcurl
+  ML_schur_B%field_tags(1)='Bc'
+  ML_schur_B%ml_fields(2)%ml=>xmhd_ML_H1grad
+  ML_schur_B%field_tags(2)='Bg'
+  IF(j2_ind>0)THEN
+    ML_schur_B%ml_fields(3)%ml=>xmhd_ML_hcurl
+    ML_schur_B%field_tags(3)='j2'
+  END IF
+  CALL ML_schur_B%setup()
+  ML_schur_V%nlevels=xmhd_ML_lagrange%nlevels
+  ML_schur_V%nfields=3
+  ALLOCATE(ML_schur_V%ml_fields(3),ML_schur_V%field_tags(3))
+  ML_schur_V%ml_fields(1)%ml=>xmhd_ML_lagrange
+  ML_schur_V%ml_fields(2)%ml=>xmhd_ML_lagrange
+  ML_schur_V%ml_fields(3)%ml=>xmhd_ML_lagrange
+  ML_schur_V%field_tags=(/'Vx','Vy','Vz'/)
+  CALL ML_schur_V%setup()
+  xmhd_schur_has_s=(xmhd_adv_den.OR.xmhd_adv_temp)
+  xmhd_schur_ns=0
+  xmhd_schur_s_fields=0
+  IF(xmhd_schur_has_s)THEN
+    xmhd_schur_ns=2
+    xmhd_schur_s_fields(1)=6
+    xmhd_schur_s_fields(2)=7
+    IF(xmhd_two_temp)THEN
+      xmhd_schur_ns=xmhd_schur_ns+1
+      xmhd_schur_s_fields(xmhd_schur_ns)=te_ind
+    END IF
+    IF(n2_ind>0)THEN
+      xmhd_schur_ns=xmhd_schur_ns+1
+      xmhd_schur_s_fields(xmhd_schur_ns)=n2_ind
+    END IF
+    ML_schur_S%nlevels=xmhd_ML_lagrange%nlevels
+    ML_schur_S%nfields=xmhd_schur_ns
+    ALLOCATE(ML_schur_S%ml_fields(xmhd_schur_ns),ML_schur_S%field_tags(xmhd_schur_ns))
+    ML_schur_S%ml_fields(1)%ml=>xmhd_ML_lagrange
+    ML_schur_S%field_tags(1)='n'
+    ML_schur_S%ml_fields(2)%ml=>xmhd_ML_lagrange
+    ML_schur_S%field_tags(2)='T'
+    IF(xmhd_two_temp)THEN
+      ML_schur_S%ml_fields(3)%ml=>xmhd_ML_lagrange
+      ML_schur_S%field_tags(3)='Te'
+    END IF
+    IF(n2_ind>0)THEN
+      ML_schur_S%ml_fields(xmhd_schur_ns)%ml=>xmhd_ML_lagrange
+      ML_schur_S%field_tags(xmhd_schur_ns)='n2'
+    END IF
+    CALL ML_schur_S%setup()
+  END IF
+END IF
 end subroutine xmhd_setup_rep
 !------------------------------------------------------------------------------
 !> Set the current level for xMHD model
@@ -4322,8 +4975,14 @@ end if
 ! end if
 CALL ML_xmhd_rep%set_level(level)
 xmhd_rep=>ML_xmhd_rep%current_level
+IF(xmhd_use_schur)THEN
+  CALL ML_schur_B%set_level(level)
+  CALL ML_schur_V%set_level(level)
+  IF(xmhd_schur_has_s)CALL ML_schur_S%set_level(level)
+END IF
 !---
 CALL xmhd_ML_lagrange%set_level(level)
+IF(ASSOCIATED(xmhd_ML_vlagrange))CALL xmhd_ML_vlagrange%set_level(level)
 IF(.NOT.oft_3D_lagrange_cast(oft_lagrange,xmhd_ML_lagrange%current_level))CALL oft_abort("Invalid FE object","xmhd_set_level",__FILE__)
 CALL xmhd_ML_hcurl_grad%set_level(level,propogate=.TRUE.)
 IF(.NOT.oft_3D_hcurl_cast(oft_hcurl,xmhd_ML_hcurl%current_level))CALL oft_abort("Invalid Curl FE object","xmhd_run",__FILE__)
@@ -4633,10 +5292,11 @@ end subroutine xmhd_interp_unpack
 !------------------------------------------------------------------------------
 subroutine xmhd_set_ops(uin)
 class(oft_vector), target, intent(inout) :: uin !< Current solution
-TYPE(xmhd_interp) :: full_interp
+TYPE(xmhd_interp) :: full_interp,ref_interp
 TYPE(cc_interp) :: fullcc_interp
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: fullcc,fullcctmp
 integer(i4) :: i,l,k,levelin,minlev,qorder,nfields
+LOGICAL :: si_ref
 type(oft_timer) :: mytimer
 IF(xmhd_skip_update)THEN
   xmhd_skip_update=.FALSE.
@@ -4649,6 +5309,11 @@ IF(oft_debug_print(1))write(*,'(2X,A)')'Update xMHD Jacobians'
 NULLIFY(fullcc,fullcctmp)
 full_interp%u=>uin
 CALL full_interp%setup(mesh)
+si_ref=((xmhd_si>0.d0).OR.(xmhd_si_sound>0.d0)).AND.ASSOCIATED(xmhd_si_ref)
+IF(si_ref)THEN
+  ref_interp%u=>xmhd_si_ref
+  CALL ref_interp%setup(mesh)
+END IF
 !------------------------------------------------------------------------------
 ! Construct Jacobian on each sublevel
 !------------------------------------------------------------------------------
@@ -4667,7 +5332,11 @@ do i=levelin,minlev,-1
 !------------------------------------------------------------------------------
   if(oft_lagrange%mesh%nc==mg_mesh%meshes(mg_mesh%mgdim)%nc)then
     !---Construct Jacobian
-    call xmhd_build_ops(full_interp)
+    IF(si_ref)THEN
+      call xmhd_build_ops(full_interp,ref_interp)
+    ELSE
+      call xmhd_build_ops(full_interp)
+    END IF
     !---Average on lowest level to cell centers
     if(oft_lagrange%order==1.AND.i>xmhd_minlev)then
       allocate(fullcc(nfields,mesh%nc))
@@ -4709,6 +5378,7 @@ end do
 if(ASSOCIATED(fullcc))deallocate(fullcc)
 if(ASSOCIATED(fullcctmp))deallocate(fullcctmp)
 call full_interp%delete()
+IF(si_ref)CALL ref_interp%delete()
 call xmhd_set_level(levelin)
 end subroutine xmhd_set_ops
 !------------------------------------------------------------------------------
@@ -5658,11 +6328,13 @@ DO i=1,10
     CALL oft_xmhd_ops%A%apply(u, v)
     IF(oft_env%head_proc)nlop_time=nlop_time+mytimer%tock()
     !
-    IF(oft_env%head_proc)CALL mytimer%tick
-    DO k=1,10
-      CALL oft_xmhd_ops%J%apply(u, v)
-    END DO
-    IF(oft_env%head_proc)matvec_time=matvec_time+mytimer%tock()
+    IF(ASSOCIATED(oft_xmhd_ops%J))THEN
+      IF(oft_env%head_proc)CALL mytimer%tick
+      DO k=1,10
+        CALL oft_xmhd_ops%J%apply(u, v)
+      END DO
+      IF(oft_env%head_proc)matvec_time=matvec_time+mytimer%tock()
+    END IF
     IF(oft_env%head_proc)CALL mytimer%tick
     DO k=1,100
       elapsed_time=u%dot(v)
@@ -5678,4 +6350,434 @@ IF(oft_env%head_proc)THEN
 END IF
 CALL oft_finalize()
 end subroutine xmhd_profile
+!------------------------------------------------------------------------------
+!> Prolongate magnetic (Bc+Bg[+j2]) sub-vector for Block-Schur MG preconditioning
+!------------------------------------------------------------------------------
+SUBROUTINE oft_xmhd_b_interp(self,acors,afine)
+CLASS(ml_xmhd_b_vecspace), INTENT(inout) :: self !< ML vector space object
+CLASS(oft_vector), INTENT(inout) :: acors !< Coarse magnetic sub-vector
+CLASS(oft_vector), INTENT(inout) :: afine !< Prolongated fine magnetic sub-vector
+INTEGER(i4) :: i
+REAL(r8), POINTER :: acurl(:),agrad(:),tmp(:)
+CLASS(oft_mesh), POINTER :: mesh_loc
+CLASS(oft_hcurl_fem), POINTER :: hcurl_loc
+DEBUG_STACK_PUSH
+CALL self%ML_FE_rep%set_level(self%ML_FE_rep%level+1)
+CALL afine%set(0.d0)
+CALL self%ML_FE_rep%interp_matrices(self%ML_FE_rep%level)%m%apply(acors,afine)
+IF(self%ML_FE_rep%current_level%fields(1)%fe%order==1)THEN
+  IF(.NOT.oft_3D_hcurl_cast(hcurl_loc,self%ML_FE_rep%current_level%fields(1)%fe)) &
+    CALL oft_abort("Invalid Curl FE type","oft_xmhd_b_interp",__FILE__)
+  mesh_loc=>hcurl_loc%mesh
+  NULLIFY(acurl,agrad)
+  CALL afine%get_local(acurl,1)
+  CALL afine%get_local(agrad,2)
+  ALLOCATE(tmp(mesh_loc%np))
+  IF(bbc(1:2)=='bc')THEN
+    !$omp parallel do if(mesh_loc%np>OFT_OMP_VTHRESH)
+    DO i=1,mesh_loc%np
+      tmp(i)=agrad(i)
+      agrad(i)=0.d0
+    END DO
+  ELSE IF(bbc(1:2)=='ic')THEN
+    !$omp parallel do if(mesh_loc%np>OFT_OMP_VTHRESH)
+    DO i=1,mesh_loc%np
+      IF(mesh_loc%global%gbp(i))THEN
+        tmp(i)=0.d0
+      ELSE
+        tmp(i)=agrad(i)
+        agrad(i)=0.d0
+      END IF
+    END DO
+  END IF
+  !$omp parallel do if(mesh_loc%ne>OFT_OMP_VTHRESH)
+  DO i=1,mesh_loc%ne
+    acurl(i) = acurl(i) + &
+      (tmp(mesh_loc%le(2,i))-tmp(mesh_loc%le(1,i)))*SIGN(1_i8,mesh_loc%global%le(i))
+  END DO
+  CALL afine%restore_local(acurl,1,wait=.TRUE.)
+  CALL afine%restore_local(agrad,2)
+  DEALLOCATE(acurl,agrad,tmp)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE oft_xmhd_b_interp
+!------------------------------------------------------------------------------
+!> Restrict magnetic (Bc+Bg[+j2]) sub-vector for Block-Schur MG preconditioning
+!------------------------------------------------------------------------------
+SUBROUTINE oft_xmhd_b_inject(self,afine,acors)
+CLASS(ml_xmhd_b_vecspace), INTENT(inout) :: self !< ML vector space object
+CLASS(oft_vector), INTENT(inout) :: afine !< Fine magnetic sub-vector
+CLASS(oft_vector), INTENT(inout) :: acors !< Restricted coarse magnetic sub-vector
+INTEGER(i4) :: lev
+REAL(r8), POINTER :: vtmp(:)
+CLASS(oft_hcurl_fem), POINTER :: hcurl_loc
+CLASS(oft_matrix), POINTER :: interp_mat
+DEBUG_STACK_PUSH
+IF((self%ML_FE_rep%current_level%fields(1)%fe%order==1).AND.((bbc(1:2)=='bc').OR.(bbc(1:2)=='ic')))THEN
+  IF(.NOT.oft_3D_hcurl_cast(hcurl_loc,self%ML_FE_rep%current_level%fields(1)%fe)) &
+    CALL oft_abort("Invalid Curl FE type","oft_xmhd_b_inject",__FILE__)
+  interp_mat=>self%ML_FE_rep%interp_matrices(self%ML_FE_rep%level)%m
+  CALL self%ML_FE_rep%set_level(self%ML_FE_rep%level-1)
+  CALL hcurl_grad_gcorr_applyT(hcurl_loc,interp_mat,afine,acors,keep_boundary=(bbc(1:2)=='ic'))
+ELSE
+  CALL self%ML_FE_rep%set_level(self%ML_FE_rep%level-1)
+  CALL self%ML_FE_rep%interp_matrices(self%ML_FE_rep%level+1)%m%applyT(afine,acors)
+END IF
+!---Apply coarse BCs
+lev=self%ML_FE_rep%level
+NULLIFY(vtmp)
+CALL acors%get_local(vtmp,iblock=1)
+WHERE(oft_xmhd_ops_ML(lev)%b1_bc)
+  vtmp = 0.d0
+END WHERE
+CALL acors%restore_local(vtmp,iblock=1,wait=.TRUE.)
+DEALLOCATE(vtmp)
+CALL acors%get_local(vtmp,iblock=2)
+WHERE(oft_xmhd_ops_ML(lev)%b2_bc)
+  vtmp = 0.d0
+END WHERE
+CALL acors%restore_local(vtmp,iblock=2)
+DEALLOCATE(vtmp)
+DEBUG_STACK_POP
+END SUBROUTINE oft_xmhd_b_inject
+!------------------------------------------------------------------------------
+!> Prolongate velocity (Vx,Vy,Vz) sub-vector for Block-Schur MG preconditioning
+!------------------------------------------------------------------------------
+SUBROUTINE oft_xmhd_v_interp(self,acors,afine)
+CLASS(ml_xmhd_v_vecspace), INTENT(inout) :: self !< ML vector space object
+CLASS(oft_vector), INTENT(inout) :: acors !< Coarse velocity sub-vector
+CLASS(oft_vector), INTENT(inout) :: afine !< Prolongated fine velocity sub-vector
+INTEGER(i4) :: lev
+CLASS(oft_scalar_fem), POINTER :: lag_loc
+DEBUG_STACK_PUSH
+CALL self%ML_FE_rep%set_level(self%ML_FE_rep%level+1)
+CALL afine%set(0.d0)
+CALL self%ML_FE_rep%interp_matrices(self%ML_FE_rep%level)%m%apply(acors,afine)
+!---Apply fine velocity BCs (including projected norm/tang BCs)
+lev=self%ML_FE_rep%level
+IF(.NOT.oft_3D_lagrange_cast(lag_loc,self%ML_FE_rep%current_level%fields(1)%fe)) &
+  CALL oft_abort("Invalid Lagrange FE type","oft_xmhd_v_interp",__FILE__)
+CALL lag_vbc_zero(lag_loc,oft_xmhd_ops_ML(lev)%v_bc_type,afine)
+DEBUG_STACK_POP
+END SUBROUTINE oft_xmhd_v_interp
+!------------------------------------------------------------------------------
+!> Restrict velocity (Vx,Vy,Vz) sub-vector for Block-Schur MG preconditioning
+!------------------------------------------------------------------------------
+SUBROUTINE oft_xmhd_v_inject(self,afine,acors)
+CLASS(ml_xmhd_v_vecspace), INTENT(inout) :: self !< ML vector space object
+CLASS(oft_vector), INTENT(inout) :: afine !< Fine velocity sub-vector
+CLASS(oft_vector), INTENT(inout) :: acors !< Restricted coarse velocity sub-vector
+INTEGER(i4) :: lev
+CLASS(oft_scalar_fem), POINTER :: lag_loc
+DEBUG_STACK_PUSH
+CALL self%ML_FE_rep%set_level(self%ML_FE_rep%level-1)
+CALL self%ML_FE_rep%interp_matrices(self%ML_FE_rep%level+1)%m%applyT(afine,acors)
+!---Apply coarse velocity BCs (including projected norm/tang BCs)
+lev=self%ML_FE_rep%level
+IF(.NOT.oft_3D_lagrange_cast(lag_loc,self%ML_FE_rep%current_level%fields(1)%fe)) &
+  CALL oft_abort("Invalid Lagrange FE type","oft_xmhd_v_inject",__FILE__)
+CALL lag_vbc_zero(lag_loc,oft_xmhd_ops_ML(lev)%v_bc_type,acors)
+DEBUG_STACK_POP
+END SUBROUTINE oft_xmhd_v_inject
+!------------------------------------------------------------------------------
+!> Restrict scalar (n,T[,Te,n2]) sub-vector for Block-Schur MG preconditioning
+!------------------------------------------------------------------------------
+SUBROUTINE oft_xmhd_s_inject(self,afine,acors)
+CLASS(ml_xmhd_s_vecspace), INTENT(inout) :: self !< ML vector space object
+CLASS(oft_vector), INTENT(inout) :: afine !< Fine scalar sub-vector
+CLASS(oft_vector), INTENT(inout) :: acors !< Restricted coarse scalar sub-vector
+INTEGER(i4) :: lev
+REAL(r8), POINTER :: vtmp(:)
+DEBUG_STACK_PUSH
+CALL self%ML_FE_rep%set_level(self%ML_FE_rep%level-1)
+CALL self%ML_FE_rep%interp_matrices(self%ML_FE_rep%level+1)%m%applyT(afine,acors)
+!---Apply coarse scalar BCs
+lev=self%ML_FE_rep%level
+NULLIFY(vtmp)
+CALL acors%get_local(vtmp,iblock=1)
+WHERE(oft_xmhd_ops_ML(lev)%n_bc)
+  vtmp = 0.d0
+END WHERE
+CALL acors%restore_local(vtmp,iblock=1,wait=.TRUE.)
+CALL acors%get_local(vtmp,iblock=2)
+WHERE(oft_xmhd_ops_ML(lev)%t_bc)
+  vtmp = 0.d0
+END WHERE
+IF(xmhd_two_temp)THEN
+  CALL acors%restore_local(vtmp,iblock=2,wait=.TRUE.)
+  CALL acors%get_local(vtmp,iblock=3)
+  WHERE(oft_xmhd_ops_ML(lev)%t_bc)
+    vtmp = 0.d0
+  END WHERE
+  CALL acors%restore_local(vtmp,iblock=3)
+ELSE
+  CALL acors%restore_local(vtmp,iblock=2)
+END IF
+DEALLOCATE(vtmp)
+DEBUG_STACK_POP
+END SUBROUTINE oft_xmhd_s_inject
+!------------------------------------------------------------------------------
+!> Initialize Block-Schur preconditioner using shared @ref xmhd_schur module
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_init_schur_pre(pre,nlevels)
+CLASS(oft_solver), POINTER, INTENT(out) :: pre !< Preconditioner object
+INTEGER(i4), INTENT(in) :: nlevels !< Number of MG levels
+INTEGER(i4) :: i
+INTEGER(i4), ALLOCATABLE :: levels(:)
+DEBUG_STACK_PUSH
+ALLOCATE(levels(nlevels))
+levels=(/(i,i=xmhd_minlev,xmhd_nlevels)/)
+IF(xmhd_schur_has_s)THEN
+  CALL xmhd_setup_schur_pre(pre,xmhd_pre_node,levels,nu_xmhd(xmhd_minlev:xmhd_nlevels), &
+    xmhd_schur_nb,xmhd_schur_b_fields,(/3,4,5/),.TRUE.,xmhd_schur_ns,xmhd_schur_s_fields, &
+    ML_schur_B,ML_schur_V,xmhd_ml_b_vs,xmhd_ml_v_vs,ml_JBB,ml_SV,xmhd_schur_sv_scale, &
+    ML_schur_S=ML_schur_S,ml_s_vs=xmhd_ml_s_vs,ml_JSS=ml_JSS,default_b_nlocal=-1, &
+    A_full=oft_xmhd_ops_ML(xmhd_nlevels)%J, &
+    J_VB=oft_xmhd_ops_ML(xmhd_nlevels)%J_VB,J_VS=oft_xmhd_ops_ML(xmhd_nlevels)%J_VS, &
+    J_BV=oft_xmhd_ops_ML(xmhd_nlevels)%J_BV,J_SV=oft_xmhd_ops_ML(xmhd_nlevels)%J_SV)
+ELSE
+  CALL xmhd_setup_schur_pre(pre,xmhd_pre_node,levels,nu_xmhd(xmhd_minlev:xmhd_nlevels), &
+    xmhd_schur_nb,xmhd_schur_b_fields,(/3,4,5/),.FALSE.,0,xmhd_schur_s_fields, &
+    ML_schur_B,ML_schur_V,xmhd_ml_b_vs,xmhd_ml_v_vs,ml_JBB,ml_SV,xmhd_schur_sv_scale, &
+    default_b_nlocal=-1,A_full=oft_xmhd_ops_ML(xmhd_nlevels)%J, &
+    J_VB=oft_xmhd_ops_ML(xmhd_nlevels)%J_VB,J_BV=oft_xmhd_ops_ML(xmhd_nlevels)%J_BV)
+END IF
+DEALLOCATE(levels)
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_init_schur_pre
+!------------------------------------------------------------------------------
+!> Update cached fine-level vector-Lagrange projection of the SI reference magnetic field
+!!
+!! Projects the reference \f$ H(\text{curl}) + \nabla H^1 \f$ magnetic field from `u_src`
+!! onto the finest vector Lagrange space once per time step (or once per linear run) so
+!! @ref xmhd::xmhd_errmatrix_apply "xmhd_errmatrix_apply",
+!! @ref xmhd::xmhd_massmatrix_apply "xmhd_massmatrix_apply", and
+!! @ref xmhd::xmhd_build_ops "xmhd_build_ops" evaluate \f$ \nabla \mathbf{B}_{\text{ref}} \f$
+!! without repeating a mass-matrix CG projection on each residual evaluation.
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_update_si_b_vlag(u_src)
+CLASS(oft_vector), TARGET, INTENT(inout) :: u_src !< Reference xMHD state vector
+TYPE(xmhd_interp) :: b_interp
+INTEGER(i4) :: level_save
+LOGICAL :: do_warm
+DEBUG_STACK_PUSH
+IF(.NOT.(xmhd_jcb.AND.xmhd_adv_b.AND.(xmhd_si>0.d0)))THEN
+  NULLIFY(xmhd_si_b_src)
+  IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
+  DEBUG_STACK_POP
+  RETURN
+END IF
+level_save=xmhd_level
+IF(xmhd_level/=xmhd_nlevels)CALL xmhd_set_level(xmhd_nlevels)
+b_interp%u=>u_src
+CALL b_interp%setup(mesh)
+do_warm=.FALSE.
+IF(ALLOCATED(xmhd_si_b_vlag))THEN
+  IF(SIZE(xmhd_si_b_vlag,1)==oft_lagrange%ne)THEN
+    do_warm=.TRUE.
+  ELSE
+    DEALLOCATE(xmhd_si_b_vlag)
+  END IF
+END IF
+IF(.NOT.ALLOCATED(xmhd_si_b_vlag))ALLOCATE(xmhd_si_b_vlag(oft_lagrange%ne,3))
+CALL xmhd_project_b_vlag(b_interp,oft_lagrange,xmhd_ML_vlagrange%current_level,xmhd_si_b_vlag,warm_start=do_warm)
+xmhd_si_b_src=>u_src
+CALL b_interp%delete()
+IF(xmhd_level/=level_save)CALL xmhd_set_level(level_save)
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_update_si_b_vlag
+!------------------------------------------------------------------------------
+!> Release cached Lagrange mass matrices and CG solvers used for \f$ \mathbf{B}_0 \f$ projection
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_clear_b_proj_cache()
+INTEGER(i4) :: i
+DEBUG_STACK_PUSH
+IF(ASSOCIATED(oft_xmhd_ops_ML))THEN
+  DO i=1,SIZE(oft_xmhd_ops_ML)
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%b_proj_inv))THEN
+      CALL oft_xmhd_ops_ML(i)%b_proj_inv%delete(.TRUE.)
+      DEALLOCATE(oft_xmhd_ops_ML(i)%b_proj_inv)
+    END IF
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%b_proj_mop))THEN
+      CALL oft_xmhd_ops_ML(i)%b_proj_mop%delete
+      DEALLOCATE(oft_xmhd_ops_ML(i)%b_proj_mop)
+    END IF
+  END DO
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_clear_b_proj_cache
+!------------------------------------------------------------------------------
+!> L2-project the reference magnetic field onto vector Lagrange for \f$ \nabla \mathbf{B}_0 \f$
+!!
+!! Solves the Lagrange mass system \f$ M_V \mathbf{B}_{0,\text{lag}} =
+!! \langle \boldsymbol{\phi}_{\text{lag}}, \mathbf{B}_0 \rangle \f$ on the active
+!! level so `dB0(dir, comp)` = \f$ \partial B_{0,\text{comp}} / \partial x_{\text{dir}} \f$
+!! can be evaluated accurately for curved \f$ \mathbf{B}_0 \f$ on serial, MPI,
+!! periodic, revolved-periodic, and \f$ h+p \f$-MG meshes.
+!!
+!! On non-revolved meshes the 3 components decouple and a single cached scalar
+!! Lagrange mass matrix (`oft_lag_getmop`, ~1/9 the entries of `oft_lag_vgetmop`)
+!! is reused across calls. On revolved-periodic meshes the coupled vector mass
+!! matrix (`oft_lag_vgetmop`) is cached instead to preserve periodic rotations.
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_project_b_vlag(fullin,lag_rep,vlag_rep,b_loc,rtol,warm_start)
+CLASS(fem_interp), INTENT(inout) :: fullin !< Reference field interpolator (packed layout, B in 21:23)
+CLASS(oft_scalar_fem), TARGET, INTENT(inout) :: lag_rep !< Active scalar Lagrange FE representation
+CLASS(oft_fem_comp_type), TARGET, INTENT(inout) :: vlag_rep !< Active 3-component vector Lagrange FE representation
+REAL(r8), TARGET, INTENT(inout) :: b_loc(:,:) !< Unpacked nodal magnetic field [lag_rep%ne, 3] (initial guess if warm_start)
+REAL(r8), OPTIONAL, INTENT(in) :: rtol !< Relative CG tolerance wrt RHS norm (default 1e-12)
+LOGICAL, OPTIONAL, INTENT(in) :: warm_start !< Use incoming b_loc as initial guess (default .FALSE.)
+CLASS(oft_matrix), POINTER :: mop
+CLASS(oft_solver), POINTER :: minv
+CLASS(oft_vector), POINTER :: rhs,sol
+REAL(r8), POINTER, CONTIGUOUS :: vtmp(:)
+REAL(r8), ALLOCATABLE :: vectmp(:,:),rop(:)
+INTEGER(i4), ALLOCATABLE :: j_loc(:)
+INTEGER(i4) :: i,jc,m
+REAL(r8) :: det,vol,goptmp(3,4),fulltmp(40),tol_loc,rhs_norm
+LOGICAL :: curved,pm_save,is_revolved,use_cache,do_warm
+DEBUG_STACK_PUSH
+NULLIFY(mop,minv,rhs,sol)
+tol_loc=1.d-12
+IF(PRESENT(rtol))tol_loc=rtol
+do_warm=.FALSE.
+IF(PRESENT(warm_start))do_warm=warm_start
+is_revolved=lag_rep%mesh%periodic%revolved
+use_cache=.FALSE.
+IF(ASSOCIATED(oft_xmhd_ops).AND.ASSOCIATED(oft_lagrange))THEN
+  use_cache=ASSOCIATED(oft_lagrange,lag_rep)
+END IF
+!---Integrate <phi_lag, B0> over active level cells
+ALLOCATE(vectmp(3,lag_rep%ne))
+vectmp=0.d0
+!$omp parallel private(j_loc,rop,curved,m,goptmp,vol,det,fulltmp,jc)
+ALLOCATE(j_loc(lag_rep%nce),rop(lag_rep%nce))
+!$omp do schedule(guided)
+DO i=1,lag_rep%mesh%nc
+  CALL lag_rep%ncdofs(i,j_loc)
+  curved=cell_is_curved(lag_rep%mesh,i)
+  DO m=1,lag_rep%quad%np
+    IF(curved.OR.(m==1))CALL lag_rep%mesh%jacobian(i,lag_rep%quad%pts(:,m),goptmp,vol)
+    det=vol*lag_rep%quad%wts(m)
+    fulltmp=0.d0
+    CALL fullin%interp(i,lag_rep%quad%pts(:,m),goptmp,fulltmp)
+    CALL oft_lag_eval_all(lag_rep,i,lag_rep%quad%pts(:,m),rop)
+    DO jc=1,lag_rep%nce
+      !$omp atomic
+      vectmp(1,j_loc(jc))=vectmp(1,j_loc(jc))+rop(jc)*fulltmp(21)*det
+      !$omp atomic
+      vectmp(2,j_loc(jc))=vectmp(2,j_loc(jc))+rop(jc)*fulltmp(22)*det
+      !$omp atomic
+      vectmp(3,j_loc(jc))=vectmp(3,j_loc(jc))+rop(jc)*fulltmp(23)*det
+    END DO
+  END DO
+END DO
+DEALLOCATE(j_loc,rop)
+!$omp end parallel
+!---Build or reuse cached mass matrix and Jacobi-CG solver
+IF(use_cache)THEN
+  IF(.NOT.ASSOCIATED(oft_xmhd_ops%b_proj_mop))THEN
+    IF(is_revolved)THEN
+      CALL oft_lag_vgetmop(vlag_rep,oft_xmhd_ops%b_proj_mop,'none')
+    ELSE
+      CALL oft_lag_getmop(lag_rep,oft_xmhd_ops%b_proj_mop,'none')
+    END IF
+  END IF
+  IF(.NOT.ASSOCIATED(oft_xmhd_ops%b_proj_inv))THEN
+    CALL create_cg_solver(oft_xmhd_ops%b_proj_inv)
+    oft_xmhd_ops%b_proj_inv%A=>oft_xmhd_ops%b_proj_mop
+    oft_xmhd_ops%b_proj_inv%its=-3
+    oft_xmhd_ops%b_proj_inv%pm=.FALSE.
+    CALL create_diag_pre(oft_xmhd_ops%b_proj_inv%pre)
+  END IF
+  mop=>oft_xmhd_ops%b_proj_mop
+  minv=>oft_xmhd_ops%b_proj_inv
+ELSE
+  IF(is_revolved)THEN
+    CALL oft_lag_vgetmop(vlag_rep,mop,'none')
+  ELSE
+    CALL oft_lag_getmop(lag_rep,mop,'none')
+  END IF
+  CALL create_cg_solver(minv)
+  minv%A=>mop
+  minv%its=-3
+  minv%pm=.FALSE.
+  CALL create_diag_pre(minv%pre)
+END IF
+!---Solve mass system(s)
+IF(is_revolved)THEN
+  CALL vlag_rep%vec_create(rhs)
+  CALL vlag_rep%vec_create(sol)
+  CALL rhs%set(0.d0)
+  CALL lagrange_vector_repack(lag_rep,vectmp)
+  DO i=1,3
+    CALL rhs%borrow_local(vtmp,OFT_ACCESS_ACCUMULATE,i)
+    vtmp=vectmp(i,:)
+    CALL rhs%release_local(vtmp,OFT_ACCESS_ACCUMULATE,(i==3),i)
+  END DO
+  rhs_norm=SQRT(MAX(0.d0,rhs%dot(rhs)))
+  IF(rhs_norm==0.d0)THEN
+    b_loc=0.d0
+  ELSE
+    IF(do_warm)THEN
+      CALL lagrange_vector_repack(lag_rep,b_loc,.TRUE.)
+      DO i=1,3
+        CALL sol%restore_local(b_loc(:,i),iblock=i,wait=(i<3))
+      END DO
+    ELSE
+      CALL sol%set(0.d0)
+    END IF
+    minv%rtol=tol_loc
+    minv%atol=MAX(1.d-14,tol_loc*rhs_norm)
+    pm_save=oft_env%pm
+    oft_env%pm=.FALSE.
+    CALL minv%apply(sol,rhs)
+    oft_env%pm=pm_save
+    DO i=1,3
+      vtmp=>b_loc(:,i)
+      CALL sol%get_local(vtmp,iblock=i)
+    END DO
+    CALL lagrange_vector_unpack(lag_rep,b_loc,.TRUE.)
+  END IF
+ELSE
+  CALL lag_rep%vec_create(rhs)
+  CALL lag_rep%vec_create(sol)
+  pm_save=oft_env%pm
+  oft_env%pm=.FALSE.
+  DO i=1,3
+    CALL rhs%set(0.d0)
+    CALL rhs%borrow_local(vtmp,OFT_ACCESS_ACCUMULATE)
+    vtmp=vectmp(i,:)
+    CALL rhs%release_local(vtmp,OFT_ACCESS_ACCUMULATE,.TRUE.)
+    rhs_norm=SQRT(MAX(0.d0,rhs%dot(rhs)))
+    IF(rhs_norm==0.d0)THEN
+      b_loc(:,i)=0.d0
+      CYCLE
+    END IF
+    IF(do_warm)THEN
+      CALL sol%restore_local(b_loc(:,i))
+    ELSE
+      CALL sol%set(0.d0)
+    END IF
+    minv%rtol=tol_loc
+    minv%atol=MAX(1.d-14,tol_loc*rhs_norm)
+    CALL minv%apply(sol,rhs)
+    vtmp=>b_loc(:,i)
+    CALL sol%get_local(vtmp)
+  END DO
+  oft_env%pm=pm_save
+END IF
+!---Clean up temporary vectors (and solver/matrix when uncached)
+DEALLOCATE(vectmp)
+CALL rhs%delete
+CALL sol%delete
+DEALLOCATE(rhs,sol)
+IF(.NOT.use_cache)THEN
+  CALL minv%delete(.TRUE.)
+  DEALLOCATE(minv)
+  CALL mop%delete
+  DEALLOCATE(mop)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_project_b_vlag
 end module xmhd

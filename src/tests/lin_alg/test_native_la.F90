@@ -409,6 +409,7 @@ CALL test_accumulate()
 CALL test_pattern()
 CALL test_zero()
 CALL test_mf_matrix()
+CALL test_concurrent_full_current()
 IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit,FILE='native_la.results')
   WRITE(io_unit,*)nfail
@@ -1555,6 +1556,142 @@ CALL b%delete()
 CALL ref%delete()
 DEALLOCATE(u0,v,b,ref)
 END SUBROUTINE test_mf_matrix
+! Concurrent OpenMP add_values / atomic_add_values and full_current invalidation /
+! update_slice refresh for both real (oft_native_matrix) and complex (oft_native_cmatrix)
+SUBROUTINE test_concurrent_full_current()
+INTEGER(i4) :: i,j,ib,ne,i1(1),j1(1),n_rep,nerr
+REAL(r8) :: b1(1,1),exp_val,mdiff
+COMPLEX(c8) :: cb1(1,1),cexp_val
+LOGICAL :: flag_after
+CLASS(oft_vector), POINTER :: xv
+CLASS(oft_matrix), POINTER :: sq,sq_ref
+CLASS(oft_cmatrix), POINTER :: csq
+TYPE(oft_native_matrix), POINTER :: A,A_ref
+TYPE(oft_native_cmatrix), POINTER :: C
+TYPE(oft_graph_ptr) :: graphs(3,3)
+CALL ML_oft_vlagrange%vec_create(xv)
+ne=ML_oft_lagrange%current_level%ne
+ALLOCATE(graphs(1,1)%g)
+graphs(1,1)%g%nr=ne
+graphs(1,1)%g%nrg=ML_oft_lagrange%current_level%global%ne
+graphs(1,1)%g%nc=ne
+graphs(1,1)%g%ncg=ML_oft_lagrange%current_level%global%ne
+graphs(1,1)%g%nnz=ML_oft_lagrange%current_level%nee
+graphs(1,1)%g%kr=>ML_oft_lagrange%current_level%kee
+graphs(1,1)%g%lc=>ML_oft_lagrange%current_level%lee
+DO i=1,3
+  DO j=1,3
+    graphs(i,j)%g=>graphs(1,1)%g
+  END DO
+END DO
+CALL create_matrix(sq,graphs,xv,xv)
+A=>native_cast(sq)
+CALL native_matrix_share(sq,sq_ref)
+A_ref=>native_cast(sq_ref)
+CALL native_matrix_share(sq,csq)
+SELECT TYPE(csq)
+CLASS IS(oft_native_cmatrix)
+  C=>csq
+CLASS DEFAULT
+  CALL oft_abort('Native complex matrix expected','test_concurrent_full_current',__FILE__)
+END SELECT
+CALL native_matrix_setup_full(A,xv)
+!---1) Real native matrix: concurrent per-row-block add_values invalidates full_current
+!      and update_slice refreshes Mfull cleanly
+CALL sq%zero()
+CALL A%update_slice()
+CALL check_exact('Real full_current set by update_slice',MERGE(1.d0,0.d0,A%full_current),1.d0)
+!$omp parallel do private(i,i1,j1,b1)
+DO ib=1,3
+  DO i=1,ne
+    i1(1)=i; j1(1)=i
+    b1(1,1)=REAL(ib,r8)
+    CALL sq%add_values(i1,j1,b1,1,1,ib,ib)
+  END DO
+END DO
+flag_after=A%full_current
+CALL check_exact('Real full_current invalidated by concurrent add_values',MERGE(1.d0,0.d0,flag_after),0.d0)
+CALL A%update_slice()
+CALL check_exact('Real full_current restored by update_slice',MERGE(1.d0,0.d0,A%full_current),1.d0)
+!---Real native matrix: concurrent atomic_add_values on overlapping diagonal entries
+n_rep=6
+!$omp parallel do private(i,ib,i1,j1,b1)
+DO j=1,n_rep
+  DO ib=1,3
+    DO i=1,ne
+      i1(1)=i; j1(1)=i
+      b1(1,1)=0.5d0
+      CALL sq%atomic_add_values(i1,j1,b1,1,1,ib,ib)
+    END DO
+  END DO
+END DO
+flag_after=A%full_current
+CALL check_exact('Real full_current invalidated by concurrent atomic_add_values',MERGE(1.d0,0.d0,flag_after),0.d0)
+CALL A%update_slice()
+CALL check_exact('Real full_current restored after atomic_add_values',MERGE(1.d0,0.d0,A%full_current),1.d0)
+!---Compare refreshed Mfull (all entries including MPI seams and periodic images) against serial reference
+CALL sq_ref%zero()
+DO ib=1,3
+  exp_val=REAL(ib,r8)+0.5d0*REAL(n_rep,r8)
+  DO i=1,ne
+    i1(1)=i; j1(1)=i; b1(1,1)=exp_val
+    CALL sq_ref%add_values(i1,j1,b1,1,1,ib,ib)
+  END DO
+END DO
+CALL A_ref%update_slice()
+mdiff=0.d0
+IF(A%nnz>0)mdiff=MAXVAL(ABS(A%Mfull-A_ref%Mfull))
+CALL check('Real Mfull values refreshed after concurrent updates',oft_mpi_max(mdiff),0.d0)
+!---2) Complex native matrix: concurrent add_values, atomic_add_values, and set_values
+CALL csq%zero()
+C%full_current=.TRUE.
+!$omp parallel do private(i,i1,j1,cb1)
+DO ib=1,3
+  DO i=1,ne
+    i1(1)=i; j1(1)=i
+    cb1(1,1)=CMPLX(REAL(ib,r8),-REAL(ib,r8),c8)
+    CALL csq%add_values(i1,j1,cb1,1,1,ib,ib)
+  END DO
+END DO
+flag_after=C%full_current
+CALL check_exact('Complex full_current invalidated by concurrent add_values',MERGE(1.d0,0.d0,flag_after),0.d0)
+C%full_current=.TRUE.
+!$omp parallel do private(i,ib,i1,j1,cb1)
+DO j=1,n_rep
+  DO ib=1,3
+    DO i=1,ne
+      i1(1)=i; j1(1)=i
+      cb1(1,1)=(0.5d0,-0.25d0)
+      CALL csq%atomic_add_values(i1,j1,cb1,1,1,ib,ib)
+    END DO
+  END DO
+END DO
+flag_after=C%full_current
+CALL check_exact('Complex full_current invalidated by concurrent atomic_add_values',MERGE(1.d0,0.d0,flag_after),0.d0)
+nerr=0
+DO ib=1,3
+  cexp_val=CMPLX(REAL(ib,r8),-REAL(ib,r8),c8)+REAL(n_rep,r8)*(0.5d0,-0.25d0)
+  DO i=1,ne
+    DO j=C%kr(C%i_map(ib)%offset+i),C%kr(C%i_map(ib)%offset+i+1)-1
+      IF(C%lc(j)==C%j_map(ib)%offset+i)THEN
+        IF(ABS(C%M(j)-cexp_val)>1.d-12)nerr=nerr+1
+      END IF
+    END DO
+  END DO
+END DO
+CALL check_exact('Complex values exact after concurrent add/atomic_add',REAL(oft_mpi_sum(nerr),r8),0.d0)
+C%full_current=.TRUE.
+i1(1)=1; j1(1)=1; cb1(1,1)=(2.d0,-3.d0)
+CALL csq%set_values(i1,j1,cb1,1,1,1,1)
+CALL check_exact('Complex full_current invalidated by set_values',MERGE(1.d0,0.d0,C%full_current),0.d0)
+CALL csq%delete
+CALL sq_ref%delete
+CALL sq%delete
+DEALLOCATE(csq,sq_ref,sq)
+DEALLOCATE(graphs(1,1)%g)
+CALL xv%delete
+DEALLOCATE(xv)
+END SUBROUTINE test_concurrent_full_current
 ! Cast a matrix to a native CRS matrix pointer (aborts otherwise)
 FUNCTION native_cast(mat) RESULT(nmat)
 CLASS(oft_matrix), POINTER, INTENT(in) :: mat

@@ -10,10 +10,14 @@
 MODULE test_phys_helpers
 USE oft_base
 USE oft_mesh_type, ONLY: oft_mesh
-USE oft_la_base, ONLY: oft_vector
-USE fem_base, ONLY: oft_afem_type
+USE oft_la_base, ONLY: oft_vector, oft_matrix
+USE oft_solver_base, ONLY: oft_solver
+USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre
+USE fem_base, ONLY: oft_afem_type, oft_ml_fem_type
+USE fem_composite, ONLY: oft_ml_fem_comp_type
 USE fem_utils, ONLY: fem_interp
-USE oft_lag_operators, ONLY: oft_lag_vproject
+USE oft_lag_operators, ONLY: oft_lag_vproject, oft_lag_vgetmop, oft_lag_project, oft_lag_getmop
+USE oft_hcurl_grad_operators, ONLY: hcurl_grad_getmop, oft_hcurl_grad_project
 USE diagnostic, ONLY: vec_energy
 USE mhd_utils, ONLY: mu0
 IMPLICIT NONE
@@ -117,4 +121,98 @@ END DO
 CALL rhs%delete
 DEALLOCATE(rhs)
 end subroutine lag_vec_mode_proj
+!------------------------------------------------------------------------------
+!> L2-project a vector field interpolator onto H(curl) + grad(H^1)
+!------------------------------------------------------------------------------
+SUBROUTINE project_hcurl_field(ml_hcurl_grad,fld,out_vec)
+TYPE(oft_ml_fem_comp_type), INTENT(inout) :: ml_hcurl_grad !< Multilevel H(curl)+grad(H^1) FE space
+CLASS(fem_interp), INTENT(inout) :: fld !< Field interpolator
+CLASS(oft_vector), POINTER, INTENT(out) :: out_vec !< Projected FE vector
+CLASS(oft_matrix), POINTER :: mop_fe => NULL()
+CLASS(oft_solver), POINTER :: minv => NULL()
+CLASS(oft_vector), POINTER :: rhs => NULL()
+LOGICAL :: pm_save
+CALL hcurl_grad_getmop(ml_hcurl_grad%current_level,mop_fe,'none')
+CALL create_cg_solver(minv)
+minv%A => mop_fe
+minv%its = -3
+minv%rtol = 1.d-12
+minv%atol = 1.d-14
+minv%pm = .FALSE.
+CALL create_diag_pre(minv%pre)
+CALL ml_hcurl_grad%vec_create(out_vec)
+CALL ml_hcurl_grad%vec_create(rhs)
+CALL oft_hcurl_grad_project(ml_hcurl_grad%current_level,fld,rhs)
+CALL out_vec%set(0.d0)
+pm_save = oft_env%pm
+oft_env%pm = .FALSE.
+CALL minv%apply(out_vec,rhs)
+oft_env%pm = pm_save
+CALL rhs%delete; DEALLOCATE(rhs)
+CALL minv%delete(.TRUE.); DEALLOCATE(minv)
+CALL mop_fe%delete; DEALLOCATE(mop_fe)
+END SUBROUTINE project_hcurl_field
+!------------------------------------------------------------------------------
+!> L2-project a 3-component vector field interpolator onto vector Lagrange
+!------------------------------------------------------------------------------
+SUBROUTINE project_vlag_field(ml_lag,ml_vlag,fld,out_vec)
+TYPE(oft_ml_fem_type), INTENT(inout) :: ml_lag !< Multilevel scalar Lagrange FE space
+TYPE(oft_ml_fem_comp_type), INTENT(inout) :: ml_vlag !< Multilevel vector Lagrange FE space
+CLASS(fem_interp), INTENT(inout) :: fld !< Field interpolator
+CLASS(oft_vector), POINTER, INTENT(out) :: out_vec !< Projected FE vector
+CLASS(oft_matrix), POINTER :: mop_fe => NULL()
+CLASS(oft_solver), POINTER :: minv => NULL()
+CLASS(oft_vector), POINTER :: rhs => NULL()
+LOGICAL :: pm_save
+CALL oft_lag_vgetmop(ml_vlag%current_level,mop_fe,'none')
+CALL create_cg_solver(minv)
+minv%A => mop_fe
+minv%its = -3
+minv%rtol = 1.d-12
+minv%atol = 1.d-14
+minv%pm = .FALSE.
+CALL create_diag_pre(minv%pre)
+CALL ml_vlag%vec_create(out_vec)
+CALL ml_vlag%vec_create(rhs)
+CALL oft_lag_vproject(ml_lag%current_level,fld,rhs)
+CALL out_vec%set(0.d0)
+pm_save = oft_env%pm
+oft_env%pm = .FALSE.
+CALL minv%apply(out_vec,rhs)
+oft_env%pm = pm_save
+CALL rhs%delete; DEALLOCATE(rhs)
+CALL minv%delete(.TRUE.); DEALLOCATE(minv)
+CALL mop_fe%delete; DEALLOCATE(mop_fe)
+END SUBROUTINE project_vlag_field
+!------------------------------------------------------------------------------
+!> L2-project a scalar field interpolator onto scalar Lagrange
+!------------------------------------------------------------------------------
+SUBROUTINE project_lag_field(ml_lag,fld,out_vec)
+TYPE(oft_ml_fem_type), INTENT(inout) :: ml_lag !< Multilevel scalar Lagrange FE space
+CLASS(fem_interp), INTENT(inout) :: fld !< Field interpolator
+CLASS(oft_vector), POINTER, INTENT(out) :: out_vec !< Projected FE vector
+CLASS(oft_matrix), POINTER :: mop_fe => NULL()
+CLASS(oft_solver), POINTER :: minv => NULL()
+CLASS(oft_vector), POINTER :: rhs => NULL()
+LOGICAL :: pm_save
+CALL oft_lag_getmop(ml_lag%current_level,mop_fe,'none')
+CALL create_cg_solver(minv)
+minv%A => mop_fe
+minv%its = -3
+minv%rtol = 1.d-12
+minv%atol = 1.d-14
+minv%pm = .FALSE.
+CALL create_diag_pre(minv%pre)
+CALL ml_lag%vec_create(out_vec)
+CALL ml_lag%vec_create(rhs)
+CALL oft_lag_project(ml_lag%current_level,fld,rhs)
+CALL out_vec%set(0.d0)
+pm_save = oft_env%pm
+oft_env%pm = .FALSE.
+CALL minv%apply(out_vec,rhs)
+oft_env%pm = pm_save
+CALL rhs%delete; DEALLOCATE(rhs)
+CALL minv%delete(.TRUE.); DEALLOCATE(minv)
+CALL mop_fe%delete; DEALLOCATE(mop_fe)
+END SUBROUTINE project_lag_field
 END MODULE test_phys_helpers

@@ -2406,6 +2406,7 @@ CALL native_pattern_retain(pattern)
 old=>self%pattern
 self%pattern=>pattern
 CALL native_pattern_release(old)
+!$omp atomic write
 self%full_current=.FALSE.
 CALL native_pattern_alias(self%pattern,self%kr,self%lc,self%map,self%linkage,self%redind,self%nred,self%nnz)
 END SUBROUTINE native_matrix_set_pattern_real
@@ -2422,6 +2423,7 @@ CALL native_pattern_retain(pattern)
 old=>self%pattern
 self%pattern=>pattern
 CALL native_pattern_release(old)
+!$omp atomic write
 self%full_current=.FALSE.
 CALL native_pattern_alias(self%pattern,self%kr,self%lc,self%map,self%linkage,self%redind,self%nred,self%nnz)
 END SUBROUTINE native_matrix_set_pattern_comp
@@ -2793,8 +2795,14 @@ real(r8), intent(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 INTEGER(i4) :: loc(n,m)
+LOGICAL :: full_current
 DEBUG_STACK_PUSH
-self%full_current=.FALSE.
+!$omp atomic read
+full_current=self%full_current
+IF(full_current)THEN
+  !$omp atomic write
+  self%full_current=.FALSE.
+END IF
 if(ANY(i_inds>self%nr))call oft_abort('Index exceeds graph','mat_set_values',__FILE__)
 if(ANY(j_inds>self%nc))call oft_abort('Index exceeds graph','mat_set_values',__FILE__)
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
@@ -2816,10 +2824,16 @@ integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
 INTEGER(i4) :: loc(n,m)
+LOGICAL :: full_current
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','mat_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','mat_add_values',__FILE__)
-self%full_current=.FALSE.
+!$omp atomic read
+full_current=self%full_current
+IF(full_current)THEN
+  !$omp atomic write
+  self%full_current=.FALSE.
+END IF
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_add_values',__FILE__)
 CALL nk_add_at(n,m,loc,b,self%M)
@@ -2839,10 +2853,16 @@ integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
 INTEGER(i4) :: loc(n,m)
+LOGICAL :: full_current
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','mat_atomic_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','mat_atomic_add_values',__FILE__)
-self%full_current=.FALSE.
+!$omp atomic read
+full_current=self%full_current
+IF(full_current)THEN
+  !$omp atomic write
+  self%full_current=.FALSE.
+END IF
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_atomic_add_values',__FILE__)
 CALL nk_atomic_add_at(n,m,loc,b,self%M)
@@ -2888,6 +2908,7 @@ end subroutine mat_assemble
 subroutine mat_zero(self)
 class(oft_native_matrix), intent(inout) :: self !< Matrix object
 DEBUG_STACK_PUSH
+!$omp atomic write
 self%full_current=.FALSE.
 CALL nk_set(self%nnz,0.d0,self%M)
 DEBUG_STACK_POP
@@ -2904,6 +2925,7 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: ioff
 DEBUG_STACK_PUSH
+!$omp atomic write
 self%full_current=.FALSE.
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
@@ -2924,6 +2946,7 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: coff
 DEBUG_STACK_PUSH
+!$omp atomic write
 self%full_current=.FALSE.
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
@@ -2941,6 +2964,7 @@ end subroutine mat_zero_cols
 subroutine mat_delete(self)
 CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
 DEBUG_STACK_PUSH
+!$omp atomic write
 self%full_current=.FALSE.
 if(ASSOCIATED(self%M))deallocate(self%M)
 if(ASSOCIATED(self%Md))deallocate(self%Md)
@@ -3446,7 +3470,10 @@ end subroutine native_matrix_setup_full
 !---------------------------------------------------------------------------------
 SUBROUTINE matrix_update_slice(self)
 CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
-IF(self%full_current)RETURN
+LOGICAL :: full_current
+!$omp atomic read
+full_current=self%full_current
+IF(full_current)RETURN
 DEBUG_STACK_PUSH
 IF(oft_debug_print(3))WRITE(*,*)'  Get local slice'
 IF(.NOT.ASSOCIATED(self%Mfull))ALLOCATE(self%Mfull(self%nnz))
@@ -3461,6 +3488,7 @@ CALL nk_copy(self%nnz,self%M,self%Mfull)
 CALL oft_global_stitch(self%pattern%linkage,self%Mfull,1)
 !---Replace redundant rows with identity rows
 IF(self%pattern%nred>0)CALL nk_csr_identity_rows(self%pattern%nred,self%pattern%redind,self%kr,self%lc,self%Mfull)
+!$omp atomic write
 self%full_current=.TRUE.
 DEBUG_STACK_POP
 END SUBROUTINE matrix_update_slice
@@ -3563,6 +3591,7 @@ IF(oft_debug_print(3))WRITE(*,*)'  Get local slice'
 IF(.NOT.ASSOCIATED(self%ext))CALL oft_abort('Submatrix not set up','submatrix_update_slice',__FILE__)
 CALL matrix_update_slice(self%parent)
 CALL scatter_local(self%ext%vplan,self%parent%Mfull,self%M,OFT_SCATTER_INSERT)
+!$omp atomic write
 self%full_current=.FALSE.
 DEBUG_STACK_POP
 end subroutine submatrix_update_slice
@@ -3862,8 +3891,14 @@ complex(c8), intent(in) :: b(n,m) !< Values to set [n,m]
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 INTEGER(i4) :: loc(n,m)
+LOGICAL :: full_current
 DEBUG_STACK_PUSH
-self%full_current=.FALSE.
+!$omp atomic read
+full_current=self%full_current
+IF(full_current)THEN
+  !$omp atomic write
+  self%full_current=.FALSE.
+END IF
 if(ANY(i_inds>self%nr))call oft_abort('Index exceeds graph','cmat_set_values',__FILE__)
 if(ANY(j_inds>self%nc))call oft_abort('Index exceeds graph','cmat_set_values',__FILE__)
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
@@ -3885,10 +3920,16 @@ INTEGER(i4), OPTIONAL, INTENT(in) :: iblock !< Row block (optional)
 INTEGER(i4), OPTIONAL, INTENT(in) :: jblock !< Column block (optional)
 INTEGER(i4), OPTIONAL, INTENT(inout) :: loc_cache(n,m) !< Cache of entry locations
 INTEGER(i4) :: loc(n,m)
+LOGICAL :: full_current
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','cmat_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','cmat_add_values',__FILE__)
-self%full_current=.FALSE.
+!$omp atomic read
+full_current=self%full_current
+IF(full_current)THEN
+  !$omp atomic write
+  self%full_current=.FALSE.
+END IF
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_add_values',__FILE__)
 CALL nk_add_at(n,m,loc,b,self%M)
@@ -3908,10 +3949,16 @@ integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
 INTEGER(i4) :: loc(n,m)
+LOGICAL :: full_current
 DEBUG_STACK_PUSH
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','cmat_atomic_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','cmat_atomic_add_values',__FILE__)
-self%full_current=.FALSE.
+!$omp atomic read
+full_current=self%full_current
+IF(full_current)THEN
+  !$omp atomic write
+  self%full_current=.FALSE.
+END IF
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_atomic_add_values',__FILE__)
 CALL nk_atomic_add_at(n,m,loc,b,self%M)
@@ -3957,6 +4004,7 @@ end subroutine cmat_assemble
 subroutine cmat_zero(self)
 CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
 DEBUG_STACK_PUSH
+!$omp atomic write
 self%full_current=.FALSE.
 CALL nk_set(self%nnz,(0.d0,0.d0),self%M)
 DEBUG_STACK_POP
@@ -3973,6 +4021,7 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: ioff
 DEBUG_STACK_PUSH
+!$omp atomic write
 self%full_current=.FALSE.
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
@@ -3993,6 +4042,7 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: coff
 DEBUG_STACK_PUSH
+!$omp atomic write
 self%full_current=.FALSE.
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
@@ -4010,6 +4060,7 @@ end subroutine cmat_zero_cols
 subroutine cmat_delete(self)
 CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
 DEBUG_STACK_PUSH
+!$omp atomic write
 self%full_current=.FALSE.
 if(ASSOCIATED(self%M))deallocate(self%M)
 if(ASSOCIATED(self%Md))deallocate(self%Md)
