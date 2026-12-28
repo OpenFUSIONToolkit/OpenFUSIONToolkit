@@ -870,7 +870,8 @@ nksolver%its=30
 nksolver%atol=nl_tol
 nksolver%rtol=1.d-20 ! Disable relative tolerance
 IF(xmhd_mfnk)THEN
-  nksolver%J_update=>xmhd_mfnk_update
+  !---The matrix-free operator differences `nksolver%A` itself, so the value from the Newton solver is reused
+  nksolver%J_update_fval=>xmhd_mfnk_update
   nksolver%up_freq=1
 ELSE
   nksolver%J_update=>xmhd_set_ops
@@ -4175,10 +4176,11 @@ end subroutine xmhd_set_level
 !------------------------------------------------------------------------------
 !> Update Jacobian matrices on all levels with new fields
 !------------------------------------------------------------------------------
-subroutine xmhd_mfnk_update(uin)
+subroutine xmhd_mfnk_update(uin,fin)
 class(oft_vector), target, intent(inout) :: uin !< Current field
+class(oft_vector), target, intent(inout) :: fin !< Non-linear function evaluated at `uin`
 IF(oft_debug_print(1))write(*,*)'Updating xMHD MF-Jacobian'
-CALL mfmat%update(uin)
+CALL mfmat%update(uin,fin)
 END SUBROUTINE xmhd_mfnk_update
 !------------------------------------------------------------------------------
 !> Setup interpolator for xMHD solution fields

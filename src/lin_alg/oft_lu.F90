@@ -1359,6 +1359,7 @@ CASE("superd")
       self%mumps_struct%job = 2
       IF(self%update_graph)self%mumps_struct%job = 4
       CALL dmumps(self%mumps_struct)
+      IF(self%mumps_struct%infog(1)<0)CALL oft_abort('Factorization failed (MUMPS)','lusolver_apply',__FILE__)
       self%refactor=.FALSE.
       self%update_graph=.FALSE.
     END IF
@@ -1369,6 +1370,7 @@ CASE("superd")
     !---
     self%mumps_struct%job = 3 ! Solve phase
     CALL dmumps(self%mumps_struct)
+    IF(self%mumps_struct%infog(1)<0)CALL oft_abort('Solve failed (MUMPS)','lusolver_apply',__FILE__)
 #else
     CALL oft_abort('OFT not compiled with MUMPS','lusolver_apply',__FILE__)
 #endif
@@ -1394,6 +1396,7 @@ CASE("superd")
         CALL sgetrf(A_native%nr,A_native%nr,dmat_r4,A_native%nr,piv,info)
         IF(info/=0)CALL oft_abort('Factorization failed (LAPACK FP32)','lusolver_apply',__FILE__)
         self%refactor=.FALSE.
+        self%update_graph=.FALSE.
       END IF
       dmat_r4=>self%atmp_r4; piv=>self%ipiv
       CALL sgetrs('N',A_native%nr,nrhs,dmat_r4,A_native%nr,piv,vals_r4,ldb,info)
@@ -1419,6 +1422,7 @@ CASE("superd")
         CALL dgetrf(A_native%nr,A_native%nr,dmat,A_native%nr,piv,info)
         IF(info/=0)CALL oft_abort('Factorization failed (LAPACK)','lusolver_apply',__FILE__)
         self%refactor=.FALSE.
+        self%update_graph=.FALSE.
       END IF
       dmat=>self%atmp; piv=>self%ipiv
       CALL dgetrs('N',A_native%nr,nrhs,dmat,A_native%nr,piv,vals,ldb,info)
@@ -1506,12 +1510,18 @@ END DO
 END SUBROUTINE pardiso_set_graph
 !------------------------------------------------------------------------------
 !> Update solver after changing settings/operators
+!!
+!! The factorization is redone on the next application, including the symbolic steps if
+!! `new_pattern` is `.TRUE.`. A pending request for the symbolic steps (including the one for the
+!! first factorization) is kept if `new_pattern` is `.FALSE.`.
 !------------------------------------------------------------------------------
 recursive subroutine lusolver_update(self,new_pattern)
 class(oft_lusolver), intent(inout) :: self
 LOGICAL, optional, intent(in) :: new_pattern !< Update matrix pattern (optional)
 self%refactor=.TRUE.
-IF(PRESENT(new_pattern))self%update_graph=new_pattern
+IF(PRESENT(new_pattern))THEN
+  IF(new_pattern)self%update_graph=.TRUE.
+END IF
 end subroutine lusolver_update
 !------------------------------------------------------------------------------
 !> Setup solver from XML definition
