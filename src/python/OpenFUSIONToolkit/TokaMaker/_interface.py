@@ -74,9 +74,9 @@ tokamaker_equil_copy = ctypes_subroutine(oftpy_lib.tokamaker_equil_copy,
 tokamaker_equil_set = ctypes_subroutine(oftpy_lib.tokamaker_equil_set,
     [c_void_p, c_void_p, c_char_p])
 
-# tokamaker_setup_regions(tMaker_ptr,coil_file,reg_eta,contig_flag,xpoint_mask,coil_nturns,ncoils,error_str)
+# tokamaker_setup_regions(tMaker_ptr,coil_file,reg_eta,mag_suscep,contig_flag,xpoint_mask,coil_nturns,ncoils,error_str)
 tokamaker_setup_regions = ctypes_subroutine(oftpy_lib.tokamaker_setup_regions,
-    [c_void_p, c_char_p, ctypes_numpy_array(float64,1), ctypes_numpy_array(int32,1), ctypes_numpy_array(int32,1), ctypes_numpy_array(float64,2), c_int, c_char_p])
+    [c_void_p, c_char_p, ctypes_numpy_array(float64,1), ctypes_numpy_array(float64,1), ctypes_numpy_array(int32,1), ctypes_numpy_array(int32,1), ctypes_numpy_array(float64,2), c_int, c_char_p])
 
 # tokamaker_setup(tMaker_ptr,fe_ptr,order,full_domain,ncoils,coil_Lmat,error_str)
 tokamaker_setup = ctypes_subroutine(oftpy_lib.tokamaker_setup,
@@ -137,6 +137,14 @@ tokamaker_saw_reset_1d = ctypes_subroutine(oftpy_lib.tokamaker_saw_reset_1d,
 tokamaker_init_psi = ctypes_subroutine(oftpy_lib.tokamaker_init_psi,
     [c_void_p, c_double, c_double, c_double, c_double, c_double, c_double_ptr, c_char_p])
 
+# tokamaker_update_mu(tMaker_ptr,damping,hybrid,error_str)
+tokamaker_update_mu = ctypes_subroutine(oftpy_lib.tokamaker_update_mu,
+    [c_void_p, c_double, c_bool, c_char_p])
+
+# tokamaker_iron_mu(tMaker_ptr,mu_reg,mode,error_str)
+tokamaker_iron_mu = ctypes_subroutine(oftpy_lib.tokamaker_iron_mu,
+    [c_void_p, ctypes_numpy_array(numpy.float64,1), c_int, c_char_p])
+
 # tokamaker_solve(tMaker_ptr,vacuum,nl_its,error_str)
 tokamaker_solve = ctypes_subroutine(oftpy_lib.tokamaker_solve,
     [c_void_p, c_bool, c_int_ptr, c_char_p])
@@ -166,6 +174,14 @@ tokamaker_eig_wall = ctypes_subroutine(oftpy_lib.tokamaker_eig_wall,
 tokamaker_step_td = ctypes_subroutine(oftpy_lib.tokamaker_step_td,
     [c_void_p, ctypes_numpy_array(numpy.float64,1), ctypes_numpy_array(numpy.float64,1), c_double_ptr, c_double_ptr,
      c_int_ptr, c_int_ptr, c_int_ptr, c_char_p])
+
+# tokamaker_check_jfnk(tMaker_ptr,error_str)
+tokamaker_check_jfnk = ctypes_subroutine(oftpy_lib.tokamaker_check_jfnk,
+    [c_void_p, c_char_p])
+
+# tokamaker_solve_jfnk(tMaker_ptr,lin_tol,nl_tol,pre_plasma,nl_its,lin_its,error_str)
+tokamaker_solve_jfnk = ctypes_subroutine(oftpy_lib.tokamaker_solve_jfnk,
+    [c_void_p, c_double, c_double, c_bool, c_int_ptr, c_int_ptr, c_char_p])
 
 # tokamaker_get_mesh(tMaker_ptr,np,r_loc,nc,lc_loc,reg_loc,error_str)
 tokamaker_get_mesh = ctypes_subroutine(oftpy_lib.tokamaker_get_mesh,

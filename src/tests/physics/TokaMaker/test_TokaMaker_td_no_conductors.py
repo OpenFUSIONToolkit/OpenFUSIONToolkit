@@ -37,6 +37,17 @@ def run_td_noconductor_case(case,mp_q):
             from OpenFUSIONToolkit.TokaMaker.util import WallModeCircuit
             mygs.settings.mirror_mode = (case == 'wall_mirror')
             WallModeCircuit(mygs,2)
+        elif case == 'jfnk_vcoil':
+            # Static solve treats the Vcoil as a coil with a set current, then restores it (setup_td needs it)
+            mygs.set_vcoils({'COIL2': 1.E-3})
+            mygs.solve_jfnk(1.E-13,1.E-11)
+            mygs.setup_td(1.E-3,1.E-13,1.E-11)
+        elif case == 'jfnk_soft':
+            # Soft global targets need shape (or soft R0/Z0) targets for the coil fit
+            mygs.settings.ffp_target_weight = 1.0
+            mygs.settings.pp_target_weight = 1.0
+            mygs.update_settings()
+            mygs.solve_jfnk(1.E-13,1.E-11)
         else:
             # 'vcoil_pre': plasma terms in the preconditioner, set up twice to also replace (delete) its operator
             pre_plasma = (case == 'vcoil_pre')
@@ -77,3 +88,18 @@ def test_wall_circuit_unsupported():
     assert result == 'No conducting regions'
     result = mp_run(run_td_noconductor_case,('wall_mirror',))
     assert result == 'Mirror mode not supported'
+
+
+@pytest.mark.coverage
+def test_jfnk_vcoil():
+    '''The static JFNK solve (solve_jfnk) treats a Vcoil as a coil with a set current, and restores it afterwards'''
+    result = mp_run(run_td_noconductor_case,('jfnk_vcoil',))
+    assert result == ''
+
+
+@pytest.mark.coverage
+def test_jfnk_unsupported():
+    '''The static JFNK solve raises a clear error for unsupported target combinations'''
+    result = mp_run(run_td_noconductor_case,('jfnk_soft',))
+    assert result is not None
+    assert 'soft targets requires isoflux, flux, saddle, R0 or Z0 targets' in result

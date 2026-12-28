@@ -29,6 +29,8 @@ new meshes, see \ref doc_gs_main_mesh_ex.
 ### Fixed Boundary Equilibria
  - \subpage doc_tMaker_fixed_ex1
  - \subpage doc_tMaker_fixed_ex2
+ - \subpage doc_tMaker_fixed_ex4
+ - \subpage doc_tMaker_fixed_ex5
 
 ### Free Boundary Equilibria
  - \subpage doc_tMaker_ITER_ex2
@@ -42,6 +44,7 @@ new meshes, see \ref doc_gs_main_mesh_ex.
  - \subpage doc_tMaker_ARC_ex2
  - \subpage doc_tMaker_SPARC_ex2
  - \subpage doc_tMaker_MASTU_ex1
+ - \subpage doc_tMaker_JET_ex2
 
 ### Equilibrium Reconstruction
  - \subpage doc_tMaker_ITER_ex4
@@ -305,6 +308,7 @@ The following examples illustrate usage of \ref OpenFUSIONToolkit.TokaMaker.mesh
  - \subpage doc_tMaker_HBT_ex1
  - \subpage doc_tMaker_ITER_ex1
  - \subpage doc_tMaker_DIIID_ex1
+ - \subpage doc_tMaker_JET_ex1
  - \subpage doc_tMaker_CUTE_ex1
  - \subpage doc_tMaker_MANTA_ex1
  - \subpage doc_tMaker_LTX_ex1

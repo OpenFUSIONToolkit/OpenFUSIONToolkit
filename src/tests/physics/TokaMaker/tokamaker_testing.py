@@ -271,8 +271,11 @@ ITER_eq_dict = {
 }
 
 
-def create_ITER_mesh(mesh_resolution=1.0,filename='ITER_mesh.h5'):
-    '''Build the ITER mesh and save it to `filename`, unless that file already exists'''
+def create_ITER_mesh(mesh_resolution=1.0,filename='ITER_mesh.h5',iron_core=False):
+    '''Build the ITER mesh and save it to `filename`, unless that file already exists
+
+    With `iron_core` the mesh also has an iron core inside the central solenoid, in upper and lower halves
+    (regions IRON_U and IRON_L)'''
     if os.path.exists(filename):
         return
     with open('ITER_geom.json','r') as fid:
@@ -288,6 +291,9 @@ def create_ITER_mesh(mesh_resolution=1.0,filename='ITER_mesh.h5'):
     gs_mesh.define_region('vacuum2',vv_dx,'vacuum')
     gs_mesh.define_region('vv1',vv_dx,'conductor',eta=6.9E-7)
     gs_mesh.define_region('vv2',vv_dx,'conductor',eta=6.9E-7)
+    if iron_core:
+        gs_mesh.define_region('iron_u',coil_dx,'conductor',magnetic_susceptibility=1.E3)
+        gs_mesh.define_region('iron_l',coil_dx,'conductor',magnetic_susceptibility=1.E3)
     for key, coil in ITER_geom['coils'].items():
         if not key.startswith('VS'):
             gs_mesh.define_region(key,coil_dx,'coil')
@@ -301,6 +307,9 @@ def create_ITER_mesh(mesh_resolution=1.0,filename='ITER_mesh.h5'):
             gs_mesh.add_rectangle(coil['rc'],coil['zc'],coil['w'],coil['h'],key,parent_name='vacuum1')
         else:
             gs_mesh.add_rectangle(coil['rc'],coil['zc'],coil['w'],coil['h'],key,parent_name='air')
+    if iron_core:
+        gs_mesh.add_rectangle(0.85,3.05,0.8,6.0,'iron_u',parent_name='air')
+        gs_mesh.add_rectangle(0.85,-3.05,0.8,6.0,'iron_l',parent_name='air')
     mesh_pts, mesh_lc, mesh_reg = gs_mesh.build_mesh()
     coil_dict = gs_mesh.get_coils()
     cond_dict = gs_mesh.get_conductors()
@@ -317,10 +326,12 @@ def setup_ITER_gs(myOFT,fe_order,F0=5.3*6.2,maxits=None,mesh_file='ITER_mesh.h5'
     return mygs
 
 
-def set_ITER_constraints(mygs,Ip_target=15.6E6,P0_target=6.2E5):
-    '''Set the vertical stability coil, coil bounds, global targets, LCFS shape, and coil regularization'''
+def set_ITER_constraints(mygs,Ip_target=15.6E6,P0_target=6.2E5,use_bounds=True):
+    '''Set the vertical stability coil, coil bounds (with `use_bounds`), global targets, LCFS shape, and coil
+    regularization'''
     mygs.set_coil_vsc({'VS': 1.0})
-    mygs.set_coil_bounds({key: [-50.E6, 50.E6] for key in mygs.coil_sets})
+    if use_bounds:
+        mygs.set_coil_bounds({key: [-50.E6, 50.E6] for key in mygs.coil_sets})
     mygs.set_targets(Ip=Ip_target, pax=P0_target)
     mygs.set_isoflux(np.vstack((ITER_isoflux_pts,ITER_x_point)))
     mygs.set_saddles(ITER_x_point)
