@@ -1962,6 +1962,9 @@ END SUBROUTINE get_bc_flags
 !---------------------------------------------------------------------------
 !> Set any boundary conditions not already set with default values
 !> Note that default BCs on pressure 
+!!
+!! @note Default flags are owned by this object or the FE representation. To change them, point the
+!! flag (eg. `n_bc`) to a new array and do not deallocate the old one, which is freed by @ref delete_sim
 !---------------------------------------------------------------------------
 subroutine setup_bc(self)
 class(oft_xmhd_2d_sim), intent(inout) :: self

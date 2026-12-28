@@ -73,7 +73,8 @@ def run_delete_case(ncycles,nsteps,mp_q):
     psi_err = np.max(np.abs(mygs.get_psi(False)-psi0))
     # A simulation that was never set up must not affect the active one when it is deleted
     sim = MUGToksim(mygs)
-    sim.setup(DT,3.E-8,3.E-6,{})
+    # Tight tolerances, as the comparison to TokaMaker below is limited by the solver error
+    sim.setup(DT,3.E-9,3.E-7,{})
     sim_unused = MUGToksim(mygs)
     del sim_unused
     time, _, _, _, nretry = sim.step(0.0,DT,coil_currents=currents)
