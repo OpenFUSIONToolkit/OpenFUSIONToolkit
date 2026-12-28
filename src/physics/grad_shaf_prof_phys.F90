@@ -656,6 +656,9 @@ END SUBROUTINE gs_flux_int
 !---------------------------------------------------------------------------------
 !> Area integrals of several flux functions inside each node's surface, in one quadrature
 !! pass (same quadrature as @ref gs_flux_int). cum(1,:) is the full plasma integral.
+!!
+!! @note The other rows bin individual points, whose weights may be negative at an X-point (see
+!! \ref doc_gs_main_lcfs_weights), so a bin near the LCFS can be less accurate than the full integral
 !---------------------------------------------------------------------------------
 SUBROUTINE gs_flux_cumint(self,psi_tmp,fields,nvals,nf,cum,extrap)
 CLASS(gs_equil), INTENT(inout) :: self !< TokaMaker object
