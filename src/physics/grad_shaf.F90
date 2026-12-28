@@ -250,6 +250,7 @@ TYPE :: oft_gs_solver
   INTEGER(i4) :: aa_nvec = 0 !< Number of parts in the accelerated iterate
   INTEGER(i4) :: aa_iscale = 0 !< Part of the iterate holding `ffp_scale` (0 if not included)
   INTEGER(i4) :: aa_its = 0 !< Iterations since the solver was set up (first iterations are not accelerated)
+  INTEGER(i4) :: aa_inputs(2) = 0 !< Input counts of the device and equilibrium for the current history
   REAL(r8) :: aa_wscale = 1.d0 !< Weight of `ffp_scale` in the iterate
   TYPE(oft_anderson) :: aa !< Anderson acceleration history
   TYPE(oft_vector_ptr) :: aa_x(4) !< Current iterate
@@ -305,6 +306,8 @@ TYPE :: gs_factory
   INTEGER(i4) :: nlim_con = 0 !< Number of node points in limiter contour list
   INTEGER(i4) :: lim_nloops = 0 !< Number of limiter loops
   INTEGER(i4) :: n_eq = 1 !< Number of equilibria that can be advanced together (size of `gs_solvers`)
+  INTEGER(i4) :: input_count = 0 !< Number of changes to inputs shared by all equilibria (settings, coils, limiters
+  !! and time step), must be incremented on each change to discard the history of the nonlinear iterations
   REAL(r8) :: rmin = 0.d0 !< Minimum radial coordinate in model (see \ref doc_tokamaker_model_options_lim)
   REAL(r8) :: rmax = 0.d0 !< Maximum radial coordinate in model
   REAL(r8) :: urf = .2d0 !< Under-relaxation factor for Picard iteration
@@ -415,6 +418,8 @@ TYPE :: gs_equil
   INTEGER(i4) :: saddle_ntargets = 0 !< Number of saddle target locations
   INTEGER(i4) :: flux_ntargets = 0 !< Number of \f$ \psi \f$ target locations
   INTEGER(i4) :: mirnov_ntargets = 0 !< Number of Mirnov (B-field) target locations
+  INTEGER(i4) :: input_count = 0 !< Number of changes to inputs (targets, constraints, profiles and coil
+  !! regularization), must be incremented on each change to discard the history of the nonlinear iteration
   REAL(r8) :: psiscale = 1.d0 !< Solution scale factor for homogeneous equilibria
   REAL(r8) :: psimax = 1.d0 !< Maximum \f$ \psi \f$ value for homogeneous equilibria
   REAL(r8) :: ffp_scale = 1.d0 !< Scale factor for F*F' or F' profile (see mode)
@@ -2678,8 +2683,10 @@ end subroutine destroy_gs_solver
 !------------------------------------------------------------------------------
 !> Setup Anderson acceleration for the next iteration
 !!
-!! Called every iteration, as settings and targets can change between calls to @ref gs_step. The history is
-!! only discarded if the parts of the iterate, the depth or the under-relaxation changed
+!! Called every iteration, as inputs can change between calls to @ref gs_step. The history describes the
+!! iteration with the inputs it was built from, so it is discarded if any input changed since the last
+!! iteration (see `input_count` in @ref gs_factory and @ref gs_equil), and rebuilt if the parts of the iterate,
+!! the depth or the under-relaxation changed
 !------------------------------------------------------------------------------
 subroutine gs_solver_setup_aa(self,factory,equil)
 class(oft_gs_solver), target, intent(inout) :: self !< G-S solver object
@@ -2696,6 +2703,8 @@ aa_on=(mdepth>0).AND.(factory%free.OR.(equil%I%f_offset/=0.d0)).AND.(.NOT.self%l
 use_eddy=aa_on.AND.(factory%dt>0.d0).AND.(equil%isoflux_ntargets+equil%flux_ntargets+equil%saddle_ntargets>0)
 use_vac=aa_on.AND.((equil%R0_target>0.d0).OR.(equil%Z0_target>-1.d98)).AND.(.NOT.ALL(factory%target_weights>0.d0))
 use_scale=aa_on.AND.(equil%mode==0)
+IF(self%aa_on.AND.ANY(self%aa_inputs/=[factory%input_count,equil%input_count]))CALL self%aa%reset
+self%aa_inputs=[factory%input_count,equil%input_count]
 IF(aa_on.AND.self%aa_on)THEN
   nvec=1+COUNT([use_eddy,use_vac,use_scale])
   IF((nvec==self%aa_nvec).AND.(use_scale.EQV.(self%aa_iscale>0)) &
@@ -2817,7 +2826,7 @@ IF(equil%prof_failed)THEN
   RETURN
 END IF
 CALL self%setup_aa(factory,equil)
-self%aa_its=self%aa_its+1
+self%aa_its=self%aa_its+1 ! Not `i`, which continues when only this solver is set up again
 !---Ramp R0 target
 self%R0_tmp=(i-1)*(equil%R0_target-self%R0_in)/REAL(factory%nR0_ramp,8) + self%R0_in
 self%Z0_tmp=(i-1)*(equil%Z0_target-self%Z0_in)/REAL(factory%nR0_ramp,8) + self%Z0_in

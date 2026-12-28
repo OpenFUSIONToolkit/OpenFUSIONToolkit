@@ -572,10 +572,17 @@ IF(TRIM(tmp_str)/='none')THEN
     DEALLOCATE(tMaker_equil_obj%I)
   END IF
   tMaker_equil_obj%I=>prof_tmp
+  tMaker_equil_obj%input_count=tMaker_equil_obj%input_count+1
 END IF
-IF(f_offset>-1.d98)tMaker_equil_obj%I%f_offset=f_offset
+IF(f_offset>-1.d98)THEN
+  IF(tMaker_equil_obj%I%f_offset/=f_offset)tMaker_equil_obj%input_count=tMaker_equil_obj%input_count+1
+  tMaker_equil_obj%I%f_offset=f_offset
+END IF
 CALL copy_string_rev(p_file,tmp_str)
-IF(TRIM(tmp_str)/='none')CALL reload_profile(tmp_str,tMaker_equil_obj%P)
+IF(TRIM(tmp_str)/='none')THEN
+  CALL reload_profile(tmp_str,tMaker_equil_obj%P)
+  tMaker_equil_obj%input_count=tMaker_equil_obj%input_count+1
+END IF
 CALL copy_string_rev(eta_file,tmp_str)
 IF(TRIM(tmp_str)/='none')CALL reload_profile(tmp_str,tMaker_equil_obj%eta)
 CALL copy_string_rev(f_NI_file,tmp_str)
@@ -653,6 +660,7 @@ INTEGER(i4) :: ierr
 REAL(r8), POINTER :: dofs_tmp(:)
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+tMaker_equil_obj%input_count=tMaker_equil_obj%input_count+1
 SELECT CASE(prof_type)
 CASE(1)
   IF(.NOT.ASSOCIATED(tMaker_equil_obj%I))THEN
@@ -693,6 +701,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 CHARACTER(LEN=OFT_PATH_SLEN) :: tmp_str
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+tMaker_equil_obj%input_count=tMaker_equil_obj%input_count+1
 CALL copy_string_rev(te_file,tmp_str)
 IF(TRIM(tmp_str)/='none')CALL reload_profile(tmp_str,tMaker_equil_obj%Te)
 CALL copy_string_rev(ne_file,tmp_str)
@@ -733,6 +742,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 CLASS(flux_func), POINTER :: I_base
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+tMaker_equil_obj%input_count=tMaker_equil_obj%input_count+1
 I_base=>torflux_unwrap(tMaker_equil_obj%I)
 SELECT TYPE(I => I_base)
 TYPE IS (jphi_bs_flux_func)
@@ -1438,6 +1448,7 @@ DO i=1,npts
   RETURN
 END DO
 IF(ASSOCIATED(tMaker_obj%device%limiter_pts))DEALLOCATE(tMaker_obj%device%limiter_pts)
+tMaker_obj%device%input_count=tMaker_obj%device%input_count+1
 tMaker_obj%device%nlimiter_pts=npts
 IF(npts>0)THEN
   ALLOCATE(tMaker_obj%device%limiter_pts(2,npts))
@@ -2260,6 +2271,7 @@ IF(update_bounds)THEN
   IF(.NOT.tokamaker_require_mirror_lim(tMaker_equil_obj%device,error_str))RETURN
 END IF
 CALL c_f_pointer(psi_vals, vals_tmp, [tMaker_equil_obj%psi%n])
+tMaker_equil_obj%input_count=tMaker_equil_obj%input_count+1
 CALL tMaker_equil_obj%psi%restore_local(vals_tmp)
 IF(update_bounds)CALL gs_update_bounds(tMaker_equil_obj)
 END SUBROUTINE tokamaker_set_psi
@@ -2282,6 +2294,7 @@ IF(dt>0.d0)THEN
   IF(.NOT.tokamaker_require_free(tMaker_obj%device,error_str))RETURN
 END IF
 tMaker_obj%device%dt=dt
+tMaker_obj%device%input_count=tMaker_obj%device%input_count+1
 IF(dt>0.d0)THEN
   IF(.NOT.ASSOCIATED(tMaker_obj%device%psi_dt))CALL tMaker_obj%gs_equils(1)%eq%psi%new(tMaker_obj%device%psi_dt)
   CALL c_f_pointer(psi_vals, vals_tmp, [tMaker_obj%gs_equils(1)%eq%psi%n])
@@ -2360,6 +2373,7 @@ IF(ASSOCIATED(tMaker_obj%device%fe_rep))THEN
   END IF
 END IF
 oft_env%pm=settings%pm
+tMaker_obj%device%input_count=tMaker_obj%device%input_count+1
 tMaker_obj%device%free=settings%free_boundary
 tMaker_obj%device%target_weights(1)=settings%ffp_target_weight
 tMaker_obj%device%target_weights(2)=settings%pp_target_weight
@@ -2396,6 +2410,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+tMaker_obj%device%input_count=tMaker_obj%device%input_count+1
 IF(.NOT.tMaker_obj%device%dipole_mode)THEN
   CALL copy_string('Dipole pressure profile requires dipole_mode',error_str)
   RETURN
@@ -2430,6 +2445,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+tMaker_obj%device%input_count=tMaker_obj%device%input_count+1
 IF(.NOT.tMaker_obj%device%mirror_mode)THEN
   CALL copy_string('Sloshing ions pressure profile requires mirror_mode',error_str)
   RETURN
@@ -2473,6 +2489,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
+tMaker_obj%gs_equils(eq_idx)%eq%input_count=tMaker_obj%gs_equils(eq_idx)%eq%input_count+1
 tMaker_obj%gs_equils(eq_idx)%eq%R0_target=R0_target
 tMaker_obj%gs_equils(eq_idx)%eq%Z0_target=Z0_target
 tMaker_obj%gs_equils(eq_idx)%eq%pax_target=pax_target*mu0
@@ -2518,9 +2535,12 @@ REAL(c_double), INTENT(in) :: weights(ntargets) !< Weights for isoflux targets
 REAL(c_double), VALUE, INTENT(in) :: grad_wt_lim !< Limit on gradient-based weighting (negative to disable)
 INTEGER(i4), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+REAL(r8) :: wt_lim_prev
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
+tMaker_obj%gs_equils(eq_idx)%eq%input_count=tMaker_obj%gs_equils(eq_idx)%eq%input_count+1
+wt_lim_prev=tMaker_obj%device%isoflux_grad_wt_lim
 IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq%isoflux_targets))DEALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%isoflux_targets)
 tMaker_obj%gs_equils(eq_idx)%eq%isoflux_ntargets=ntargets
 IF(ntargets>0)THEN
@@ -2532,6 +2552,8 @@ IF(ntargets>0)THEN
 ELSE
   tMaker_obj%device%isoflux_grad_wt_lim=-1.d0
 END IF
+!---The weighting limit is shared by all equilibria
+IF(tMaker_obj%device%isoflux_grad_wt_lim/=wt_lim_prev)tMaker_obj%device%input_count=tMaker_obj%device%input_count+1
 END SUBROUTINE tokamaker_set_isoflux
 !---------------------------------------------------------------------------------
 !> Sets the flux targets for a TokaMaker instance
@@ -2548,6 +2570,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
+tMaker_obj%gs_equils(eq_idx)%eq%input_count=tMaker_obj%gs_equils(eq_idx)%eq%input_count+1
 IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq%flux_targets))DEALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%flux_targets)
 tMaker_obj%gs_equils(eq_idx)%eq%flux_ntargets=ntargets
 IF(ntargets>0)THEN
@@ -2576,6 +2599,7 @@ INTEGER :: i
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
+tMaker_obj%gs_equils(eq_idx)%eq%input_count=tMaker_obj%gs_equils(eq_idx)%eq%input_count+1
 IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq%mirnov_targets))DEALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%mirnov_targets)
 tMaker_obj%gs_equils(eq_idx)%eq%mirnov_ntargets=ntargets
 IF(ntargets>0)THEN
@@ -2623,6 +2647,7 @@ REAL(8), POINTER, DIMENSION(:) :: vals_tmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
+tMaker_obj%gs_equils(eq_idx)%eq%input_count=tMaker_obj%gs_equils(eq_idx)%eq%input_count+1
 CALL c_f_pointer(currents, vals_tmp, [tMaker_obj%device%ncoils])
 tMaker_obj%gs_equils(eq_idx)%eq%coil_currs = vals_tmp*mu0
 tMaker_obj%gs_equils(eq_idx)%eq%vcontrol_val = 0.d0
@@ -2643,6 +2668,7 @@ INTEGER(4) :: i
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
+tMaker_obj%gs_equils(eq_idx)%eq%input_count=tMaker_obj%gs_equils(eq_idx)%eq%input_count+1
 IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq%coil_reg_mat))DEALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%coil_reg_mat,tMaker_obj%gs_equils(eq_idx)%eq%coil_reg_targets)
 tMaker_obj%gs_equils(eq_idx)%eq%nregularize=nregularize
 ALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%coil_reg_mat(tMaker_obj%gs_equils(eq_idx)%eq%nregularize,tMaker_obj%device%ncoils+1))
@@ -2668,6 +2694,7 @@ REAL(8), POINTER, DIMENSION(:,:) :: vals_tmp
 INTEGER(4) :: i
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+tMaker_obj%device%input_count=tMaker_obj%device%input_count+1
 CALL c_f_pointer(coil_bounds, vals_tmp, [2,tMaker_obj%device%ncoils+1])
 IF(.NOT.ASSOCIATED(tMaker_obj%device%coil_bounds))THEN
   ALLOCATE(tMaker_obj%device%coil_bounds(2,tMaker_obj%device%ncoils+1))
@@ -2689,6 +2716,7 @@ REAL(8), POINTER, DIMENSION(:) :: vals_tmp
 INTEGER(4) :: i
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+tMaker_obj%device%input_count=tMaker_obj%device%input_count+1
 CALL c_f_pointer(coil_gains, vals_tmp, [tMaker_obj%device%ncoils])
 tMaker_obj%device%coil_vcont=vals_tmp
 END SUBROUTINE tokamaker_set_coil_vsc
@@ -2702,6 +2730,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 REAL(8), POINTER, DIMENSION(:) :: rtmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+tMaker_obj%device%input_count=tMaker_obj%device%input_count+1
 IF(ALL(tMaker_obj%device%Rcoils<0.d0))CALL oft_warn("TokaMaker's Vcoil functionality is experimental, use with caution and report bugs")
 CALL c_f_pointer(rcoils, rtmp, [tMaker_obj%device%ncoils])
 tMaker_obj%device%Rcoils(1:tMaker_obj%device%ncoils)=rtmp
@@ -2821,6 +2850,7 @@ TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_mirror_lim(tMaker_equil_obj%device,error_str))RETURN
 CALL copy_string_rev(filename,filename_tmp)
+tMaker_equil_obj%input_count=tMaker_equil_obj%input_count+1
 CALL gs_load_tokamaker(tMaker_equil_obj,filename_tmp,error_flag)
 CALL copy_string(TRIM(error_flag),error_str)
 END SUBROUTINE tokamaker_load_tokamaker
@@ -2840,6 +2870,7 @@ REAL(8), POINTER, DIMENSION(:) :: vals_tmp
 class(oft_vector), pointer :: tmp_vec
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+tMaker_obj%device%input_count=tMaker_obj%device%input_count+1
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
 ic = ABS(iCoil) ! Reset coil index, use allocation of dist_coil(ic) to track whether distribution is set
 IF(iCoil<0)THEN

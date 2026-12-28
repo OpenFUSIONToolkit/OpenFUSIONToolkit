@@ -257,6 +257,12 @@ taking effect after a call to \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.u
    is frozen).
  - The single frozen-source step of \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.lin_solve "lin_solve()" (used by
    linearized reconstruction fits) is not accelerated, as it has no earlier iterations to combine.
+ - Equilibria advanced together with \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.multistep "multistep()" each
+   have their own history, which describes the iteration for fixed inputs. It is therefore discarded whenever targets,
+   constraints, profiles, coil regularization or settings are set between calls, even to the same values. If inputs
+   are updated before every call to couple equilibria to each other, every step is a plain Picard step. Several calls
+   between updates allow each equilibrium to be accelerated, but convergence is then usually set by the coupling,
+   which can be accelerated separately (see \ref doc_tMaker_CUTE_ex5).
  - Fixed-boundary solves without an F offset (`F0 = 0`) are eigenvalue problems: the flux is normalized every
    iteration and the eigenvalue is carried by the \f$ FF' \f$ scale. The plain Picard iteration is always used for them.
  - If the least-squares problem cannot be solved or an accelerated update is not finite (an overflowing

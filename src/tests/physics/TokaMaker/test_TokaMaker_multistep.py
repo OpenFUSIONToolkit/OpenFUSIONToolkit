@@ -7,7 +7,7 @@
 import inspect
 import pytest
 import numpy as np
-from tokamaker_testing import mp_run, create_ITER_mesh, setup_ITER_gs, set_ITER_constraints, ITER_x_point
+from tokamaker_testing import mp_run, create_ITER_mesh, setup_ITER_gs, set_ITER_constraints, ITER_x_point, ITER_isoflux_pts
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit.TokaMaker import TokaMaker
 from OpenFUSIONToolkit.TokaMaker.util import create_power_flux_fun
@@ -130,6 +130,95 @@ def test_multistep():
     for msg in results['msg_index'] + [results['msg_index_get']] + results['msg_index_f']:
         assert msg is not None and 'out of range' in msg
     assert results['msg_nonfinite'] is not None and 'Non-finite' in results['msg_nonfinite']
+
+
+def run_multistep_history_case(mp_q):
+    create_ITER_mesh(1.0)
+    mygs = setup_ITER_gs(OFT_env(nthreads=-1), 2, n_eq=2)
+    mygs.set_coil_vsc({'VS': 1.0})
+    ffp_prof, pp_prof = create_power_flux_fun(40,1.5,2.0), create_power_flux_fun(40,4.0,1.0)
+    eta_prof = {'type': 'linterp', 'x': np.linspace(0.0,1.0,10), 'y': np.full((10,), 1.E-7)}
+    reg_terms = [mygs.coil_reg_term({name: 1.0},target=0.0,weight=1.E-2) for name in mygs.coil_sets]
+    reg_terms.append(mygs.coil_reg_term({'#VSC': 1.0},target=0.0,weight=1.E2))
+
+    def set_depth(aa_depth):
+        mygs.settings.aa_depth = aa_depth
+        mygs.update_settings()
+
+    def restart():
+        for i in range(2):
+            setup_case(mygs, CASES[i], i)
+            mygs.set_coil_reg(reg_terms=reg_terms, eq_idx=i)
+
+    def steps(update=None, max_steps=80):
+        for i in range(max_steps):
+            if update is not None:
+                update(i)
+            if mygs.multistep():
+                return i+1
+        return None
+
+    results = {}
+    # Setting any input before each step (here to the same values) must give the plain Picard iteration
+    updates = {
+        'targets': lambda i: mygs.set_targets(eq_idx=1, **CASES[1]),
+        'isoflux': lambda i: mygs.set_isoflux_constraints(np.vstack((ITER_isoflux_pts,ITER_x_point)), eq_idx=1),
+        'coil_bounds': lambda i: mygs.set_coil_bounds({key: [-50.E6, 50.E6] for key in mygs.coil_sets}),
+        'profiles': lambda i: mygs.set_profiles(ffp_prof=ffp_prof, pp_prof=pp_prof, eq_idx=1),
+        'coil_reg': lambda i: mygs.set_coil_reg(reg_terms=reg_terms, eq_idx=1),
+        'settings': lambda i: mygs.update_settings(),
+        'resistivity': lambda i: mygs.set_resistivity(eta_prof, eq_idx=1),
+    }
+    for aa_depth in (0, 5):
+        set_depth(aa_depth)
+        restart()
+        results['its', aa_depth] = steps()
+        for name, update in updates.items():
+            restart()
+            for i in range(12):
+                update(i)
+                mygs.multistep()
+            results['psi', name, aa_depth] = mygs.get_psi(normalized=False, eq_idx=1)
+        restart()
+        for _ in range(12):
+            mygs.multistep()
+        results['psi', aa_depth] = mygs.get_psi(normalized=False, eq_idx=1)
+        # Target of the second equilibrium follows the first, with changes that decay slowly
+        restart()
+        results['coupled', aa_depth] = steps(lambda i: mygs.set_targets(
+            Ip=0.8*CASES[0]['Ip']*(1.0+0.1*np.cos(2.0*i)*0.85**i), pax=6.2E5, eq_idx=1))
+        results['Ip', aa_depth] = mygs.get_stats(eq_idx=1)['Ip']
+    # Settings and targets that change what is accelerated, part way through
+    restart()
+    for _ in range(5):
+        mygs.multistep()
+    mygs.settings.urf = 0.3
+    set_depth(3)
+    mygs.set_targets(Ip=14.0E6, R0=6.35, eq_idx=1)
+    results['changed'] = steps()
+    results['stats_changed'] = mygs.get_stats(eq_idx=1)
+    print({key: val for key, val in results.items() if key[0] != 'psi'})
+    mp_q.put(results)
+
+
+def test_multistep_history():
+    '''The acceleration history of an equilibrium is discarded when its inputs are set between steps, so that coupled
+    equilibria converge as with the plain Picard iteration, but not when only its resistivity is set'''
+    results = mp_run(run_multistep_history_case, (), timeout=180)
+    assert results is not None
+    # Acceleration is active without changes
+    assert results['its', 5] < 0.75*results['its', 0]
+    psi_picard, psi_aa = results['psi', 0], results['psi', 5]
+    scale = np.max(np.abs(psi_picard))
+    assert np.max(np.abs(psi_aa-psi_picard)) > 1.E-6*scale
+    for name in ('targets', 'isoflux', 'coil_bounds', 'profiles', 'coil_reg', 'settings'):
+        assert np.max(np.abs(results['psi', name, 5]-results['psi', name, 0])) < 1.E-10*scale, name
+    assert np.max(np.abs(results['psi', 'resistivity', 5]-psi_aa)) < 1.E-10*scale
+    assert results['coupled', 0] is not None
+    assert results['coupled', 5] is not None
+    assert abs(results['coupled', 5]-results['coupled', 0]) <= 1
+    assert results['changed'] is not None
+    assert abs(results['stats_changed']['Ip']/14.0E6-1.0) < 1.E-5
 
 
 def test_eq_idx_arguments():

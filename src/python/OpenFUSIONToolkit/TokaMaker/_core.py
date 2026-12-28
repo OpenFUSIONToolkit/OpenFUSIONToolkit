@@ -1289,6 +1289,10 @@ class TokaMaker():
         `set_saddle_constraints()`, `replace_eq()` or (for the first equilibrium) `solve()`. The number of
         iterations is not limited by `settings.maxits`.
 
+        Each equilibrium is accelerated separately (see \ref doc_gs_main_anderson), and its history is discarded when
+        its inputs, or settings shared by all equilibria, are changed between calls. Equilibria whose inputs are
+        updated before every call therefore use the plain Picard iteration.
+
         @param skip_converged Leave equilibria that converged on an earlier call unchanged? Only use this if
         their inputs are not changed between calls, as changes are not detected
         @result `True` if all equilibria are converged
