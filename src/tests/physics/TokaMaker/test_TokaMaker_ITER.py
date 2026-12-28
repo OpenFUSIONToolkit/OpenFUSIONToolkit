@@ -5,6 +5,7 @@
 #------------------------------------------------------------------------------
 # TokaMaker tests: ITER free-boundary equilibrium, wall modes, linear stability, and equilibrium I/O
 import os
+import warnings
 import pytest
 import numpy as np
 from tokamaker_testing import (mp_run, validate_dict, validate_eqdsk, validate_ifile, ifile_errors, ITER_eq_dict, test_dir,
@@ -19,6 +20,20 @@ from OpenFUSIONToolkit._interface import oftpy_dump_cov
 QGEOM_CORE_TOL = 2.E-4
 ADAPT_QGEOM_EDGE_TOL = 1.5E-4
 ADAPT_DTHETA_RATIO_MIN = 10.0
+
+
+def _flux_net_fraction(mygs,eig_vecs):
+    '''Net plasma-averaged flux change of each mode, |int dpsi/R dA| / int |dpsi|/R dA over the plasma'''
+    lc = mygs.lc
+    area, centroids = mygs.get_cell_geometry()
+    psi_n = mygs.get_psi(True)[lc].mean(axis=1)
+    x_points, _ = mygs.get_xpoints()
+    plasma = (mygs.reg == 1) & (psi_n >= 0.0) & (psi_n <= 1.0) & (centroids[:,1] > x_points[:,1].min())
+    weight = area/centroids[:,0]*plasma
+    net = np.zeros((eig_vecs.shape[0],))
+    for i in range(eig_vecs.shape[0]):
+        net[i] = abs(np.sum(weight*eig_vecs[i,lc].mean(axis=1)))/np.sum(weight*abs(eig_vecs[i,lc]).mean(axis=1))
+    return net
 
 
 def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
@@ -81,6 +96,69 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
             return
         if test_type == 'trace_open':
             mp_q.put([trace_open_checks(mygs)])
+            oftpy_dump_cov()
+            return
+        if test_type == 'stab_inertia':
+            # Normal-displacement plasma inertia, with the flux constraint (default with inertia) and without it:
+            # at a realistic ITER density (DT at 1E20 m^-3) the wall-limited spectrum matches the massless one
+            # with the same constraint, while an unphysically large density slows the vertical mode
+            with warnings.catch_warnings(record=True) as warn_list:
+                warnings.simplefilter('always')
+                gamma_real, vec_real = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7)
+                gamma_uncon, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=4.2E-7,flux_constraint=False)
+                gamma_massless, vec_massless = mygs.compute_linear_stability(1.E2,5,False,flux_constraint=True)
+                gamma_ib, vec_ib = mygs.compute_linear_stability(1.E2,5,True,flux_constraint=True)
+                gamma_heavy, _ = mygs.compute_linear_stability(1.E2,5,False,mass_density=1.E2)
+                # Default bounding-flux terms with inertia
+                gamma_ib_rho, _ = mygs.compute_linear_stability(1.E2,5,True,mass_density=4.2E-7)
+                n_warn_uniform = len(warn_list)
+                # Density peaked on axis: profiles are allowed, but with a warning
+                gamma_prof, _ = mygs.compute_linear_stability(1.E2,3,False,
+                                                              mass_density=np.array([[0.0,2.E3],[0.5,1.E3],[1.0,1.E2]]))
+                prof_warnings = [str(entry.message) for entry in warn_list[n_warn_uniform:]]
+                # `damping_scale` is deprecated: the warning comes before the (invalid) inputs are checked, and must
+                # point to this file, since Python hides deprecation warnings that point to a library
+                damp_warnings = []
+                for obj in (mygs, mygs.copy_eq()):
+                    del warn_list[:]
+                    try:
+                        obj.compute_linear_stability(np.inf,damping_scale=1.0)
+                    except ValueError:
+                        damp_warnings.append([(entry.category is DeprecationWarning) and ('damping_scale' in str(entry.message))
+                                              and (os.path.basename(entry.filename) == os.path.basename(__file__))
+                                              for entry in warn_list])
+            # Net change in the plasma-averaged flux relative to its absolute value, for the constrained modes
+            # of the inertia (eig_wrapper_inertia) and massless (eig_wrapper) paths
+            flux_net = max(_flux_net_fraction(mygs,vecs).max() for vecs in (vec_real,vec_massless,vec_ib))
+            # Invalid inputs (non-finite values, bad profile shape, order, range or density) are rejected before the solve
+            bad_inputs = 0
+            for kwargs in ({'mass_density': np.nan}, {'mass_density': np.array([[0.0,1.0],[1.0,np.inf]])},
+                           {'mass_density': np.array([[0.0,1.0],[np.nan,1.0]])},
+                           {'mass_density': np.array([[0.0,1.0],[1.2,1.0]])}, {'mass_density': 1.0, 'grad_floor': np.inf},
+                           {'mass_density': np.array([0.0,1.0])}, {'mass_density': np.array([[1.0,1.0],[0.0,1.0]])},
+                           {'mass_density': -1.0}, {'omega': np.inf}):
+                kwargs = {'omega': 1.E2, **kwargs}
+                try:
+                    mygs.compute_linear_stability(nmodes=2,include_bounds=False,**kwargs)
+                except ValueError:
+                    bad_inputs += 1
+            # The constraint cannot be applied without a plasma
+            vac_eq = mygs.vac_solve()
+            vac_errors = 0
+            for kwargs in ({'flux_constraint': True}, {'mass_density': 4.2E-7}):
+                try:
+                    vac_eq.compute_linear_stability(1.E2,2,False,**kwargs)
+                except Exception as err:
+                    vac_errors += ('requires a plasma' in str(err))
+            mp_q.put([{'gamma': gamma_real.real, 'gamma_unconstrained': gamma_uncon.real, 'gamma_ib': gamma_ib,
+                       'gamma_heavy': gamma_heavy.real[:1], 'heavy_freq': abs(gamma_heavy.imag[1:3]),
+                       'gamma_prof': gamma_prof.real[:1],
+                       'ib_diff': abs(gamma_ib_rho-gamma_ib).max()/abs(gamma_ib).max(),
+                       'massless_diff': abs(gamma_massless-gamma_real.real).max()/abs(gamma_massless).max(),
+                       'complex': np.iscomplexobj(gamma_real) and np.iscomplexobj(gamma_heavy),
+                       'n_warn_uniform': n_warn_uniform, 'prof_warnings': prof_warnings,
+                       'damp_warnings': damp_warnings, 'flux_net': flux_net,
+                       'bad_inputs': bad_inputs, 'vac_errors': vac_errors}])
             oftpy_dump_cov()
             return
         if test_type.startswith('stab'):
@@ -449,6 +527,41 @@ def test_ITER_stability(order):
     assert validate_dict(results,exp_dict)
     results = mp_run(run_ITER_case,(1.0,(order,),'stab_dep',1.0),timeout=90)
     assert validate_dict(results,exp_dict)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3))
+def test_ITER_stability_inertia(order):
+    '''Linearized axisymmetric stability of the ITER equilibrium with plasma inertia from motion normal to the
+    flux surfaces and the plasma-averaged flux constraint: a realistic density with and without the constraint,
+    the massless system with the constraint (with and without the bounding-flux terms), a large uniform density
+    (with an oscillating pair), and a density profile peaked on axis, which must give a warning. Also checks the flux
+    constraint on the eigenvectors, that the deprecated `damping_scale` gives a warning, and that invalid inputs and a
+    constraint without a plasma are rejected. The heavy cases are regression values (the oscillation frequency differs
+    by 2% between orders 2 and 3)'''
+    exp_dict = {
+        'gamma': [12.352, -1.3082, -3.2102, -5.1198, -5.6185],
+        'gamma_unconstrained': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
+        'gamma_ib': [11.815, -1.3330, -3.5173, -5.1190, -5.6323],
+        'gamma_heavy': [9.465],
+        'gamma_prof': [6.339]
+    }
+    if order == 2:
+        exp_dict['heavy_freq'] = [29.326, 29.326]
+    else:
+        exp_dict['heavy_freq'] = [28.677, 28.677]
+    results = mp_run(run_ITER_case,(1.0,(order,),'stab_inertia',1.0),timeout=90)
+    assert validate_dict(results,exp_dict)
+    assert results[0]['complex']
+    assert results[0]['massless_diff'] < 1.E-4
+    assert results[0]['n_warn_uniform'] == 0
+    assert len(results[0]['prof_warnings']) == 1
+    assert 'density profile is experimental' in results[0]['prof_warnings'][0]
+    assert results[0]['damp_warnings'] == [[True], [True]]
+    assert results[0]['flux_net'] < 1.E-2
+    assert results[0]['ib_diff'] < 1.E-4
+    assert results[0]['bad_inputs'] == 9
+    assert results[0]['vac_errors'] == 2
 
 
 @pytest.mark.coverage

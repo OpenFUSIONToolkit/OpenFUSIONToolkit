@@ -27,7 +27,7 @@ USE oft_gs, ONLY: gs_cut_cell_rule, gs_cut_cell_maxpts
 IMPLICIT NONE
 INTEGER(i4), PARAMETER :: nsteps(2) = [1000,10000]
 INTEGER(i4), PARAMETER :: nsweeps = 6
-INTEGER(i4) :: io_unit,io_unit2,io_unit3,i,iorder,ires,isweep,maxpts,nplanes
+INTEGER(i4) :: io_unit,io_unit2,io_unit3,io_unit4,i,iorder,ires,isweep,maxpts,nplanes
 INTEGER(i4), PARAMETER :: orders(2) = [5,9]
 REAL(r8) :: t,dv(3),hv(3,2)
 TYPE(oft_quad_type) :: quad
@@ -37,6 +37,13 @@ IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit,FILE='gs_cut_cell.results')
   OPEN(NEWUNIT=io_unit2,FILE='gs_cut_cell_whole.results')
   OPEN(NEWUNIT=io_unit3,FILE='gs_cut_cell_jumps.results')
+  OPEN(NEWUNIT=io_unit4,FILE='gs_cut_cell_nonneg.results')
+  !---Smallest weight of the cell rules used for element orders 2, 3 and 4 (basis for the non-negative rule)
+  DO iorder=5,9,2
+    CALL set_quad_2d(quad,iorder)
+    WRITE(io_unit4,'(3I8,12ES26.17)')iorder,-1,0,MINVAL(quad%wts),(0.d0,i=1,11)
+    CALL quad%delete()
+  END DO
   DO iorder=1,2
     CALL set_quad_2d(quad,orders(iorder))
     maxpts=gs_cut_cell_maxpts(quad%np,2)
@@ -62,6 +69,7 @@ IF(oft_env%head_proc)THEN
   CLOSE(io_unit)
   CLOSE(io_unit2)
   CLOSE(io_unit3)
+  CLOSE(io_unit4)
 END IF
 CALL oft_finalize
 CONTAINS
@@ -158,7 +166,8 @@ END DO
 wsum=SUM(wts(1:npts))
 END SUBROUTINE rule_integrals
 !> Evaluate the rule and write one record: order, sweep, resolution, npts, nplanes, t, sum of weights, integrals,
-!! clipping-function and half-plane values
+!! clipping-function and half-plane values. On the coarse sweeps also write one record for the rule with non-negative
+!! weights: order, sweep, nplanes, smallest weight, sum of weights, polynomial integral, clipping-function and half-plane values
 SUBROUTINE write_rule(isweep,ires,t,dv,nplanes,hv)
 INTEGER(i4), INTENT(in) :: isweep,ires,nplanes
 REAL(r8), INTENT(in) :: t,dv(3),hv(:,:)
@@ -174,6 +183,11 @@ IF(isweep==0)THEN ! Points and weights of a whole cell must be the cell's rule i
     WRITE(io_unit2,'(2I8,4ES26.17)')orders(iorder),m,MAXVAL(ABS(pts(:,m)-quad%pts(:,m))),ABS(wts(m)-quad%wts(m)), &
       quad%wts(m),REAL(quad%np,r8)
   END DO
+END IF
+IF(ires<2.AND.nplanes>0)THEN
+  CALL gs_cut_cell_rule(quad%np,quad%pts,quad%wts,dv,nplanes,hv,npts,pts,wts,nonneg=.TRUE.)
+  CALL rule_integrals(npts,wsum,ipoly,ismooth)
+  IF(npts>0)WRITE(io_unit4,'(3I8,12ES26.17)')orders(iorder),isweep,nplanes,MINVAL(wts(1:npts)),wsum,ipoly,dv,hout
 END IF
 END SUBROUTINE write_rule
 END PROGRAM test_gs_cut_cell
