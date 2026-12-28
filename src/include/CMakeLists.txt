@@ -1,6 +1,6 @@
 ADD_CUSTOM_COMMAND(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/git_info.h always_rebuild
-  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/create_git_header.sh > ${CMAKE_CURRENT_BINARY_DIR}/git_info.h
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/create_git_header.sh "${CMAKE_PROJECT_VERSION}" > ${CMAKE_CURRENT_BINARY_DIR}/git_info.h
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
 configure_file( local.h ${CMAKE_CURRENT_BINARY_DIR} @ONLY )

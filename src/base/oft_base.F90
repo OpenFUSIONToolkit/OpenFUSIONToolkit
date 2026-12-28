@@ -212,6 +212,16 @@ INTERFACE
   SUBROUTINE oft_print_git() BIND(C)
   END SUBROUTINE oft_print_git
 !------------------------------------------------------------------------------
+!> Interface for getting build information in "oft_local.c"
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_get_build_info_c(version,hash,buff_len,dirty) BIND(C)
+  USE, INTRINSIC :: iso_c_binding, ONLY: c_char, c_int
+  CHARACTER(KIND=c_char), DIMENSION(*), INTENT(out) :: version !< OFT version (null-terminated)
+  CHARACTER(KIND=c_char), DIMENSION(*), INTENT(out) :: hash !< Git commit hash (null-terminated)
+  INTEGER(c_int), VALUE, INTENT(in) :: buff_len !< Length of `version` and `hash` buffers
+  INTEGER(c_int), INTENT(out) :: dirty !< Source tree had uncommitted changes (1), was clean (0), or unknown (-1)
+  END SUBROUTINE oft_get_build_info_c
+!------------------------------------------------------------------------------
 !> Prototype for abort callback to override usual abort process
 !------------------------------------------------------------------------------
   SUBROUTINE oft_abort_callback()  BIND(C)
@@ -400,6 +410,37 @@ END IF
   WRITE(*,*)
 END IF
 END SUBROUTINE oft_init
+!------------------------------------------------------------------------------
+!> Get information on the build of the Open FUSION Toolkit in use
+!!
+!! The git state is recorded when the library is compiled: `git_dirty` reports uncommitted
+!! changes to tracked files in the source tree at that time (untracked files are ignored).
+!------------------------------------------------------------------------------
+SUBROUTINE oft_get_build_info(version,git_hash,git_dirty)
+USE, INTRINSIC :: iso_c_binding, ONLY: c_char, c_int, c_null_char
+CHARACTER(LEN=*), INTENT(out) :: version !< OFT version (`unknown` if not set at build time)
+CHARACTER(LEN=*), INTENT(out) :: git_hash !< Full git commit hash (`unknown` if built outside a git repository)
+INTEGER(i4), INTENT(out) :: git_dirty !< Uncommitted changes in source tree (1), clean (0), or unknown (-1)
+INTEGER(i4), PARAMETER :: buff_len = 128
+CHARACTER(KIND=c_char) :: version_c(buff_len),hash_c(buff_len)
+INTEGER(c_int) :: dirty_c
+CALL oft_get_build_info_c(version_c,hash_c,INT(buff_len,c_int),dirty_c)
+version=c2f_buffer(version_c)
+git_hash=c2f_buffer(hash_c)
+git_dirty=INT(dirty_c,i4)
+CONTAINS
+!> Convert a null-terminated C character buffer to a Fortran string
+FUNCTION c2f_buffer(cbuff) RESULT(fstr)
+CHARACTER(KIND=c_char), INTENT(in) :: cbuff(:) !< Null-terminated C buffer
+CHARACTER(LEN=SIZE(cbuff)) :: fstr
+INTEGER(i4) :: i
+fstr=''
+DO i=1,SIZE(cbuff)
+  IF(cbuff(i)==c_null_char)EXIT
+  fstr(i:i)=cbuff(i)
+END DO
+END FUNCTION c2f_buffer
+END SUBROUTINE oft_get_build_info
 !------------------------------------------------------------------------------
 !> Finalize Open FUSION Toolkit environment
 !!
