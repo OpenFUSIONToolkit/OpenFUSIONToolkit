@@ -197,6 +197,8 @@ jobs:
         df -h /
         NVHPC_DIR=/opt/nvidia/hpc_sdk/Linux_x86_64/${NVHPC_VER}
         echo "export PATH=${NVHPC_DIR}/compilers/bin:${NVHPC_DIR}/comm_libs/mpi/bin:\$PATH" >> ${{ github.workspace }}/setup_env.sh
+        # Use shared memory only: UCX fails on the network adapter (mana_0) that some of the runners have
+        echo "export OMPI_MCA_pml=ob1 OMPI_MCA_btl=self,sm UCX_TLS=self,sm" >> ${{ github.workspace }}/setup_env.sh
 
     # Uses the names clang/flang, as the build tools of some libraries do not recognize amdclang/amdflang
     - name: Install ROCm compilers
@@ -219,6 +221,29 @@ jobs:
         $CXX --version | grep -m1 . >> compiler_id.txt
         $FC --version | grep -m1 . >> compiler_id.txt
         cat compiler_id.txt
+
+    # Stops early if MPI does not work on this runner, instead of failing all of the parallel tests
+    - name: Check MPI
+      if: ${{ matrix.parallel == 'hpcx' }}
+      timeout-minutes: 5
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        cat > check_mpi.f90 << 'EOF'
+        PROGRAM check_mpi
+        USE mpi
+        INTEGER :: ierr,rank,nprocs,total
+        CALL MPI_Init(ierr)
+        CALL MPI_Comm_rank(MPI_COMM_WORLD,rank,ierr)
+        CALL MPI_Comm_size(MPI_COMM_WORLD,nprocs,ierr)
+        CALL MPI_Allreduce(rank,total,1,MPI_INTEGER,MPI_SUM,MPI_COMM_WORLD,ierr)
+        IF(rank==0)WRITE(*,*)'MPI works with ',nprocs,' processes'
+        IF((nprocs/=4).OR.(total/=6))CALL MPI_Abort(MPI_COMM_WORLD,1,ierr)
+        CALL MPI_Finalize(ierr)
+        END PROGRAM check_mpi
+        EOF
+        mpifort check_mpi.f90 -o check_mpi
+        mpirun --map-by :OVERSUBSCRIBE -np 4 ./check_mpi
+        rm check_mpi*
 
     - name: Setup PyVista
       if: ${{ !startsWith(matrix.config.os, 'macos') }}
