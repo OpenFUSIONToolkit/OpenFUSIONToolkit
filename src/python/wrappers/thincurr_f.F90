@@ -691,7 +691,7 @@ IF((coil_ind<1).OR.(coil_ind>tw_obj%n_coils))THEN
   CALL copy_string('Invalid coil index',error_str)
   RETURN
 END IF
-CALL copy_string(tw_obj%coils(coil_ind)%name,coil_name)
+CALL copy_string(TRIM(tw_obj%coils(coil_ind)%name),coil_name)
 vcoil_flag=tw_obj%coils(coil_ind)%is_vcoil
 END SUBROUTINE thincurr_get_coil_name
 !---------------------------------------------------------------------------------
