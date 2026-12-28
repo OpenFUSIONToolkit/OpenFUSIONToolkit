@@ -63,9 +63,10 @@ PRIVATE
 !! @ref oft_dev_to_host on the original before copying host values.
 !!
 !! Copies are detected from the address of this object, so it must stay at one address while
-!! it has a device copy. As a copy may be placed at the address of a deleted original, each
-!! device copy also has a unique number that is only valid until it is removed. Use it as a component of an object with the `TARGET` or `POINTER`
-!! attribute, or as a variable with the `TARGET` attribute.
+!! it has a device copy. Use it as a component of an object with the `TARGET` or `POINTER`
+!! attribute, or as a variable with the `TARGET` attribute. As a copy may be placed at the
+!! address of a deleted original, each device copy also has a unique number that is only
+!! valid until it is removed.
 !------------------------------------------------------------------------------
 TYPE, PUBLIC :: oft_dev_array
   LOGICAL :: enabled = .FALSE. !< Array has a device copy
