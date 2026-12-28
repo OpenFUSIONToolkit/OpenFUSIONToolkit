@@ -19,7 +19,7 @@ USE oft_sort, ONLY: sort_array
 USE oft_io, ONLY: oft_bin_file, hdf5_add_string_attribute
 !
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_matrix, oft_graph
-USE oft_lu, ONLY: oft_lusolver, lapack_matinv, lapack_cholesky
+USE oft_lu, ONLY: oft_lusolver, lapack_cholesky
 USE oft_native_la, ONLY: oft_native_dense_matrix, oft_native_dense_cmatrix
 USE oft_deriv_matrices, ONLY: oft_sum_matrix, oft_sum_cmatrix
 USE oft_solver_base, ONLY: oft_solver
@@ -30,81 +30,74 @@ USE oft_arpack, ONLY: oft_irlm_eigsolver
 #endif
 USE mhd_utils, ONLY: mu0
 USE thin_wall
-USE thin_wall_hodlr, ONLY: oft_tw_hodlr_op, oft_tw_hodlr_bjpre, oft_tw_hodlr_rbjpre
+USE thin_wall_hodlr, ONLY: oft_tw_hodlr_op, oft_tw_hodlr_bjpre, oft_tw_hodlr_rbjpre, tw_hodlr_Lapply_multi
 IMPLICIT NONE
 #include "local.h"
 CONTAINS
 !---------------------------------------------------------------------------------
 !> Compute L/R eigenmodes of ThinCurr model using a direct approach via LAPACK
+!!
+!! Solves the symmetric generalized problem \f$ L v = \lambda R v \f$ for the `neigs` largest eigenvalues, returned
+!! in descending order with eigenvectors scaled to unit 2-norm. \f$ R \f$ must be positive definite. As \f$ L \f$
+!! is positive definite too (magnetic energy), these are also the eigenvalues of largest magnitude.
 !---------------------------------------------------------------------------------
 SUBROUTINE lr_eigenmodes_direct(self,neigs,eig_rval,eig_vec,eig_ival)
 TYPE(tw_type), INTENT(in) :: self !< ThinCurr object
 INTEGER(4), INTENT(in) :: neigs !< Number of eigenvalues to compute
 REAL(8), INTENT(out) :: eig_rval(:) !< Real part of eigenvalues
 REAL(8), INTENT(out) :: eig_vec(:,:) !< Eigenvectors [self%nelems,neigs]
-REAL(8), OPTIONAL, INTENT(out) :: eig_ival(:) !< Imaginary part of eigenvalues (should be zero)
+REAL(8), OPTIONAL, INTENT(out) :: eig_ival(:) !< Imaginary part of eigenvalues (always zero)
 !---
-INTEGER(i4) :: i,j,info,N,LDVL,LDVR,LDA,LWORK
-REAL(r8) :: elapsed_time,chk_var
-INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: ipiv,sort_tmp
-REAL(r8), ALLOCATABLE, DIMENSION(:) :: etatmp,WR,WI,WORK,W_tmp
-REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: Mmat,Acomp,VL,VR
-CHARACTER(LEN=1) :: JOBVL,JOBVR
+INTEGER(i4) :: i,j,info,N,nfound,lwork,liwork,iwork_size(1)
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: iwork,isuppz
+REAL(r8) :: elapsed_time,work_size(1)
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: W,work
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: Rfac,Acomp,VR
 TYPE(oft_timer) :: loctimer
 DEBUG_STACK_PUSH
-!---Invert Mmat
-ALLOCATE(Mmat(self%nelems,self%nelems))
-Mmat=0.d0
-DO i=1,self%Rmat%nr
-  DO j=self%Rmat%kr(i),self%Rmat%kr(i+1)-1
-    Mmat(i,self%Rmat%lc(j))=self%Rmat%M(j)
-  END DO
-END DO
-! CALL lapack_matinv(self%nelems,Mmat,info)
-CALL lapack_cholesky(self%nelems,Mmat,info)
-!---
-ALLOCATE(Acomp(self%nelems,self%nelems))
-N = self%nelems
-CALL dgemm('N','N',N,N,N,1.d0,Mmat,N,self%Lmat,N,0.d0,Acomp,N)
-DEALLOCATE(Mmat)
-!---Compute eigenvalues
-JOBVL = 'N'
-JOBVR = 'V'
-N = self%nelems
-LDA = N
-LDVL = N
-LDVR = N
 WRITE(*,*)
 WRITE(*,'(2A)')oft_indent,'Starting eigenvalue solve (direct)'
 CALL oft_increase_indent
 CALL loctimer%tick
-ALLOCATE(WR(N),WI(N),VL(LDVL,N),VR(LDVR,N),WORK(1))
-LWORK = -1
-CALL DGEEV(JOBVL, JOBVR, N, Acomp, LDA, WR, WI, VL, LDVL, VR, LDVR, WORK, LWORK, INFO )
-LWORK = INT(WORK(1),4)
-IF(oft_debug_print(1))WRITE(*,'(2A,I8)')oft_indent,'LU Block size = ',lwork/N
-DEALLOCATE(work)
-ALLOCATE(work(lwork))
-CALL DGEEV(JOBVL, JOBVR, N, Acomp, LDA, WR, WI, VL, LDVL, VR, LDVR, WORK, LWORK, INFO )
-DEALLOCATE(VL,WORK,Acomp)
-elapsed_time=loctimer%tock()
-WRITE(*,'(2A,ES12.4,I4)')oft_indent,'Time = ',elapsed_time,INFO
-!---Sort eigenvalues
-ALLOCATE(sort_tmp(N))
-sort_tmp=[(N+1-i,i=1,N)]
-ALLOCATE(W_tmp(N))
-W_tmp=ABS(WR)
-sort_tmp=[(i,i=1,N)]
-CALL sort_array(W_tmp,sort_tmp,N)
-DEALLOCATE(W_tmp)
-!---Copy to output
-DO i=1,neigs
-  j = sort_tmp(N+1-i)
-  eig_rval(i)=WR(j)
-  IF(PRESENT(eig_ival))eig_ival(i)=WI(j)
-   eig_vec(:,i)=REAL(VR(:,j),8)
+N = self%nelems
+!---Cholesky factorization of R = U^T U
+ALLOCATE(Rfac(N,N))
+Rfac=0.d0
+DO i=1,self%Rmat%nr
+  DO j=self%Rmat%kr(i),self%Rmat%kr(i+1)-1
+    Rfac(i,self%Rmat%lc(j))=self%Rmat%M(j)
+  END DO
 END DO
-DEALLOCATE(WR,WI,VR,sort_tmp)
+CALL dpotrf('U',N,Rfac,N,info)
+IF(info/=0)CALL oft_abort('Resistance matrix is not positive definite','lr_eigenmodes_direct',__FILE__)
+!---Reduce to the standard symmetric problem (U^-T L U^-1) y = lambda y, with y = U v
+ALLOCATE(Acomp(N,N))
+Acomp=self%Lmat
+CALL dsygst(1,'U',N,Acomp,N,Rfac,N,info)
+IF(info/=0)CALL oft_abort('Reduction to standard form failed','lr_eigenmodes_direct',__FILE__)
+!---Compute the largest eigenvalues, in ascending order
+ALLOCATE(W(N),VR(N,neigs),isuppz(2*neigs))
+CALL dsyevr('V','I','U',N,Acomp,N,0.d0,0.d0,N+1-neigs,N,0.d0,nfound,W,VR,N,isuppz,work_size,-1,iwork_size,-1,info)
+IF(info/=0)CALL oft_abort('Invalid number of eigenvalues','lr_eigenmodes_direct',__FILE__)
+lwork=INT(work_size(1),4)
+liwork=iwork_size(1)
+ALLOCATE(work(lwork),iwork(liwork))
+CALL dsyevr('V','I','U',N,Acomp,N,0.d0,0.d0,N+1-neigs,N,0.d0,nfound,W,VR,N,isuppz,work,lwork,iwork,liwork,info)
+IF(info/=0.OR.nfound/=neigs)CALL oft_abort('Eigenvalue solve failed','lr_eigenmodes_direct',__FILE__)
+DEALLOCATE(Acomp,work,iwork,isuppz)
+!---Recover v = U^-1 y
+CALL dtrsm('L','U','N','N',N,neigs,1.d0,Rfac,N,VR,N)
+DEALLOCATE(Rfac)
+elapsed_time=loctimer%tock()
+WRITE(*,'(2A,ES12.4)')oft_indent,'Time = ',elapsed_time
+!---Copy to output in descending order with unit length eigenvectors
+DO i=1,neigs
+  j = neigs+1-i
+  eig_rval(i)=W(j)
+  eig_vec(:,i)=VR(:,j)/SQRT(SUM(VR(:,j)**2))
+END DO
+IF(PRESENT(eig_ival))eig_ival(1:neigs)=0.d0
+DEALLOCATE(W,VR)
 WRITE(*,'(2A)')oft_indent,'Eigenvalues'
 CALL oft_increase_indent
 DO i=1,MIN(neigs,5)
@@ -290,6 +283,7 @@ INTEGER(i4), INTENT(in) :: fr_limit !< Frequency limit for calculation (0: none,
 REAL(r8), INTENT(inout) :: driver(:,:) !< Driver voltages (real, imaginary), overwritten with resulting currents [self%nelems,2]
 TYPE(oft_tw_hodlr_op), TARGET, OPTIONAL, INTENT(inout) :: hodlr_op !< HODLR L matrix (optional)
 INTEGER(i4) :: i,j,info
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: ipiv
 DOUBLE COMPLEX, POINTER, DIMENSION(:) :: x,b
 TYPE(oft_sum_cmatrix), TARGET :: aca_Fmat
 TYPE(oft_native_dense_cmatrix), TARGET :: dense_Fmat
@@ -361,9 +355,14 @@ END IF
 ALLOCATE(x(self%nelems))
 x=(0.d0,0.d0)
 IF(direct)THEN
-  CALL lapack_matinv(self%nelems,dense_Fmat%M,info)
-  IF(info/=0)CALL oft_abort('Matrix inversion failed','frequency_response',__FILE__)
-  CALL zgemv('N',self%nelems,self%nelems,(1.d0,0.d0),dense_Fmat%M,self%nelems,b,1,(0.d0,0.d0),x,1)
+  !---Factor and solve in place (LU is faster than the complex symmetric factorization in threaded LAPACK libraries)
+  ALLOCATE(ipiv(self%nelems))
+  CALL zgetrf(self%nelems,self%nelems,dense_Fmat%M,self%nelems,ipiv,info)
+  IF(info/=0)CALL oft_abort('Matrix factorization failed','frequency_response',__FILE__)
+  x=b
+  CALL zgetrs('N',self%nelems,1,dense_Fmat%M,self%nelems,ipiv,x,self%nelems,info)
+  IF(info/=0)CALL oft_abort('Linear solve failed','frequency_response',__FILE__)
+  DEALLOCATE(ipiv)
   CALL dense_Fmat%delete()
 ELSE
   NULLIFY(aloc,bloc)
@@ -1151,14 +1150,7 @@ description=["Basis set used for model reduction"]
 CALL hdf5_add_string_attribute(TRIM(filename),'Basis','description',description,handle=fh)
 !---Reduce L matrix
 IF(PRESENT(hodlr_op))THEN
-  DO i=1,neigs
-    vals=eig_vec(:,i)
-    CALL atmp%restore_local(vals)
-    CALL btmp%set(0.d0)
-    CALL hodlr_op%apply(atmp,btmp)
-    CALL btmp%get_local(vals)
-    Mattmp(:,i) = vals
-  END DO
+  CALL tw_hodlr_Lapply_multi(hodlr_op,neigs,eig_vec,Mattmp)
 ELSE
   CALL dgemm('N','N',self%nelems,neigs,self%nelems,1.d0, &
     self%Lmat,self%nelems,eig_vec,self%nelems,0.d0,Mattmp,self%nelems)
