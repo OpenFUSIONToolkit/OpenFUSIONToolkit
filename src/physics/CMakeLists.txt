@@ -4,6 +4,8 @@ set( OBJS
   oft_vector_inits.F90
   diagnostic.F90
   taylor.F90
+  xmhd_si_ops.F90
+  xmhd_schur.F90
   xmhd.F90
   xmhd_lag.F90
   xmhd_2d.F90
