@@ -942,6 +942,7 @@ IF(self%initialized.AND.ASSOCIATED(self%A_slice))THEN
     CALL self%delete
     self%A=>A_tmp
     self%sec_rhs=>rhs_tmp
+    self%init_package=self%package ! Reset by delete, needed to free the new factors
   END IF
 END IF
 IF(.NOT.self%initialized)THEN
