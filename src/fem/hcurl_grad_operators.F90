@@ -1187,7 +1187,9 @@ call x%set(0.d0)
 CALL x%borrow_local(xcurl,OFT_ACCESS_ACCUMULATE,1)
 CALL x%borrow_local(xgrad,OFT_ACCESS_ACCUMULATE,2)
 !---Integerate over the volume
-!$omp parallel default(firstprivate) shared(xcurl,xgrad,field) private(curved,det)
+! NVHPC workaround: the FE pointers are shared, as nvfortran (26.5 and 26.9) breaks private polymorphic pointers:
+! method calls use the declared type and the code can overwrite other variables of the thread
+!$omp parallel default(firstprivate) shared(xcurl,xgrad,field,hcurl_rep,hgrad_rep) private(curved,det)
 allocate(j_hcurl(hcurl_rep%nce),rop_curl(3,hcurl_rep%nce))
 allocate(j_hgrad(hgrad_rep%nce),rop_grad(3,hgrad_rep%nce))
 !$omp do schedule(guided)
@@ -1248,7 +1250,9 @@ call x%set(0.d0)
 CALL x%borrow_local(xcurl,OFT_ACCESS_ACCUMULATE,1)
 CALL x%borrow_local(xgrad,OFT_ACCESS_ACCUMULATE,2)
 !---Operator integration loop
-!$omp parallel default(firstprivate) shared(xcurl,xgrad,field) private(det)
+! NVHPC workaround: the FE and mesh pointers are shared, as nvfortran (26.5 and 26.9) breaks private polymorphic pointers:
+! method calls use the declared type and the code can overwrite other variables of the thread
+!$omp parallel default(firstprivate) shared(xcurl,xgrad,field,hcurl_rep,hgrad_rep,mesh,smesh) private(det)
 allocate(j_hcurl(hcurl_rep%nce),rop_curl(3,hcurl_rep%nce))
 allocate(j_hgrad(hgrad_rep%nce),rop_grad(3,hgrad_rep%nce))
 !$omp do schedule(guided)

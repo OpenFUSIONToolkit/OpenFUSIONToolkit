@@ -2322,7 +2322,10 @@ DO ip=1,npass
     END IF
     DEALLOCATE(psis,g,q,r,dq,cum)
   END IF
-  CALL MOVE_ALLOC(pnew,psis)
+  ! NVHPC workaround: copied, as MOVE_ALLOC in nvfortran (26.5 and 26.9) sets a wrong size if the
+  ! target is also used in a contained procedure (`fill_failed`)
+  psis=pnew
+  DEALLOCATE(pnew)
   n=SIZE(psis)
   IF(n<5)THEN
     CALL tmap_failed('too few surfaces')

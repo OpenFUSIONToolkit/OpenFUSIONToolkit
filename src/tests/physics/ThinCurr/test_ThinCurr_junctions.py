@@ -655,14 +655,16 @@ def nested_tori(ribs=True, nphi=24, ntheta=12):
 
 
 # Runs a time-domain simulation and a frequency response with dense L (direct) and HODLR L (iterative) in a fresh
-# Python process, so that Fortran output is unbuffered (GFORTRAN_UNBUFFERED_ALL) and the CG iteration counts printed
-# for each time step can be read. Arguments: mesh file, pre_single (0/1), output file, pre_coarse (0/1).
+# Python process, so that the CG iteration counts printed for each time step can be read. Python output is sent to stderr,
+# as its order relative to Fortran output in the same stream depends on how the Fortran runtime buffers it. Arguments:
+# mesh file, pre_single (0/1), output file, pre_coarse (0/1).
 JUNCTION_HODLR_DRIVER = '''
 import sys
 import numpy as np
 import h5py
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit.ThinCurr import ThinCurr
+sys.stdout = sys.stderr
 mesh_file, pre_single, out_file, pre_coarse = sys.argv[1], sys.argv[2] == '1', sys.argv[3], sys.argv[4] == '1'
 myOFT = OFT_env(nthreads=-1)
 out = {}
@@ -676,12 +678,8 @@ for use_hodlr in (False, True):
     Mc = tw.compute_Mcoil()
     tw.compute_Lmat(use_hodlr=use_hodlr)
     tw.compute_Rmat()
-    if use_hodlr:
-        print('HODLR_TD_START', flush=True)
     tw.run_td(2.E-4, 8, direct=(not use_hodlr), coil_currs=np.array([[0.0, 1.E6], [4.E-3, 0.0], [1.0, 0.0]]),
               status_freq=1, plot_freq=8, lin_tol=1.E-10, lin_rtol=1.E-7)
-    if use_hodlr:
-        print('HODLR_TD_END', flush=True)
     with h5py.File(basepath + 'pThinCurr_0008.rst', 'r') as fid:
         out['U_{0}'.format(use_hodlr)] = np.array(fid['U'])
     fdriver = np.zeros((2, tw.nelems))
@@ -709,7 +707,7 @@ def run_junction_hodlr(tmp_path, ribs, pre_single=False, pre_coarse=False):
     # The package location (set up by the test harness through sys.path, not the environment)
     pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(OpenFUSIONToolkit.__file__)))
     python_path = os.pathsep.join([pkg_dir] + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p])
-    env = dict(os.environ, GFORTRAN_UNBUFFERED_ALL='1', PYTHONPATH=python_path)
+    env = dict(os.environ, PYTHONPATH=python_path)
     timeout = 240*(4 if oft_testing.env_flag('OFT_DEBUG_TEST') else 1)
     # Relative file names: OFT rejects long paths
     proc = subprocess.run([sys.executable, 'driver.py', tag + '-homology.h5', str(int(pre_single)), tag + '.npz',
@@ -717,7 +715,10 @@ def run_junction_hodlr(tmp_path, ribs, pre_single=False, pre_coarse=False):
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=timeout)
     print(proc.stdout[-5000:], proc.stderr[-5000:])
     assert proc.returncode == 0
-    td_out = proc.stdout.split('HODLR_TD_START')[1].split('HODLR_TD_END')[0]
+    # Time steps of the second (HODLR) run, between the headings OFT prints for each run
+    td_runs = proc.stdout.split('Starting time-domain simulation')[1:]
+    assert len(td_runs) == 2
+    td_out = td_runs[1].split('Starting frequency-domain run')[0]
     its = [int(m) for m in re.findall(r'^\s*\d+\s+\S+E[-+]\d+\s+\S+E[-+]\d+\s+(\d+)\s+\S+\s*$', td_out, re.MULTILINE)]
     assert len(its) == 8
     return its, np.load(tmp_path / (tag + '.npz'))

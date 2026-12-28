@@ -6372,7 +6372,12 @@ IF(nnonaxi>0)allocate(nonaxi_tmp(self%fe_rep%nce))
 !$omp do schedule(dynamic,1) ordered
 do i=1,self%fe_rep%mesh%nc
   !---Skip cell if in 'ignore' region
-  IF(self%ignore_rmask(self%fe_rep%mesh%reg(i))) CYCLE
+  IF(self%ignore_rmask(self%fe_rep%mesh%reg(i)))THEN
+    ! NVHPC workaround: empty region, as nvfortran (26.5 and 26.9) hangs if an iteration skips `ordered`
+    !$omp ordered
+    !$omp end ordered
+    CYCLE
+  END IF
   !---Get local reconstructed operators
   lop=0.d0
   IF(nnonaxi>0)nonaxi_tmp=0.d0
@@ -6436,7 +6441,12 @@ end do
 IF(nnonaxi>0)THEN
   !$omp do schedule(dynamic,1) ordered
   do i=1,self%fe_rep%mesh%nc
-    IF(self%region_info%reg_map(smesh%reg(i))==0)CYCLE
+    IF(self%region_info%reg_map(smesh%reg(i))==0)THEN
+      ! NVHPC workaround: empty region (see above)
+      !$omp ordered
+      !$omp end ordered
+      CYCLE
+    END IF
     !---Get local to global DOF mapping
     call self%fe_rep%ncdofs(i,j)
     !---Get local reconstructed operators
