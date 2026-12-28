@@ -9,7 +9,8 @@ import warnings
 import pytest
 import numpy as np
 from tokamaker_testing import (mp_run, validate_dict, validate_eqdsk, validate_ifile, ifile_errors, ITER_eq_dict, test_dir,
-                               create_ITER_mesh, setup_ITER_gs, set_ITER_constraints, solve_ITER_eq, ifile_q_geom)
+                               create_ITER_mesh, setup_ITER_gs, setup_ITER_case, set_ITER_constraints, solve_ITER_eq,
+                               ifile_q_geom)
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 
@@ -222,6 +223,233 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
     eq_info['ifile_psi_err_axis'] = ifile_errors(mygs,'tokamaker_axis.ifile')['ifile_psi_err']
     mp_q.put([eq_info])
     oftpy_dump_cov()
+
+
+def run_ITER_anderson(fe_order,mp_q):
+    # Solve the reference equilibrium from the same initial guess with plain Picard iteration and with
+    # Anderson acceleration, returning both iteration counts and the relative differences of global quantities
+    mygs = setup_ITER_case(1.0,fe_order)
+    if mygs is None:
+        mp_q.put(None)
+        return
+    nl_its = {}
+    stats = {}
+    for aa_depth in (0, 5):
+        mygs.settings.aa_depth = aa_depth
+        mygs.update_settings()
+        try:
+            EQ_obj, nl_its[aa_depth] = solve_ITER_eq(mygs)
+        except ValueError:
+            mp_q.put(None)
+            return
+        stats[aa_depth] = EQ_obj.get_stats(li_normalization='ITER')
+    results = {'nl_its_picard': nl_its[0], 'nl_its_aa': nl_its[5]}
+    for key in ('Ip', 'W_MHD', 'q_0', 'q_95', 'l_i', 'kappa', 'beta_pol'):
+        results['rel_diff_' + key] = abs(stats[5][key]-stats[0][key])/abs(stats[0][key])
+    results.update(stats[5])
+    # The largest depth allowed (`gs_aa_max_depth`)
+    mygs.settings.aa_depth = 10
+    mygs.update_settings()
+    try:
+        _, results['nl_its_aa_max'] = solve_ITER_eq(mygs)
+    except ValueError:
+        results['nl_its_aa_max'] = -1
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3))
+def test_ITER_anderson(order):
+    '''Anderson acceleration of the Picard iteration (`aa_depth`): the ITER equilibrium converges in fewer iterations
+    to the same solution as plain Picard iteration (global quantities within the nonlinear tolerance) and matches the
+    reference values
+
+    With `aa_depth = 0` the iteration count is that of the plain under-relaxed Picard iteration used before
+    acceleration was added (24 for order 2, 23 for order 3, on Linux x86-64; one more or less is allowed, as the order 3
+    iteration stops with a residual within 7% of the tolerance), against 11 to 12 with acceleration.
+    '''
+    results = mp_run(run_ITER_anderson,(order,),timeout=90)
+    assert results is not None
+    assert abs(results[0]['nl_its_picard']-{2: 24, 3: 23}[order]) <= 1, results[0]['nl_its_picard']
+    assert results[0]['nl_its_aa'] > 0
+    assert results[0]['nl_its_aa'] < results[0]['nl_its_picard']
+    for key in ('Ip', 'W_MHD', 'q_0', 'q_95', 'l_i', 'kappa', 'beta_pol'):
+        assert results[0]['rel_diff_' + key] < 1.E-4, key
+    # Global quantities from get_stats() (the reference also holds inductances and flux-surface averages)
+    exp_dict = {key: val for key, val in ITER_eq_dict.items() if key in results[0]}
+    assert len(exp_dict) >= 15
+    assert validate_dict(results,exp_dict)
+    # The largest depth allowed (`gs_aa_max_depth`) converges
+    assert 0 < results[0]['nl_its_aa_max'] < results[0]['nl_its_picard']
+
+
+def ITER_consistency(mygs):
+    '''Relative difference between the flux and the flux of the returned coil currents and plasma current density
+
+    The linear solve with the coil currents and plasma current density of a converged equilibrium reproduces its flux
+    up to the discretization of the plasma source; a vacuum flux that does not match the coil currents adds to it.
+    '''
+    psi = mygs.get_psi(False)
+    coil_currents, _ = mygs.get_coil_currents()
+    jtor = mygs.calc_jtor_plasma()
+    mygs.set_coil_currents(coil_currents)
+    psi_lin = np.zeros(mygs.np)
+    mygs.vac_solve(psi_lin,rhs_source=jtor)
+    return np.linalg.norm(psi-psi_lin)/np.linalg.norm(psi)
+
+
+def ITER_anderson_compare(mygs,solve_fun,consistency=False):
+    '''Solve with tightly converged Picard iteration (reference), Picard and Anderson acceleration at the default
+    tolerance, returning iteration counts, relative differences from the reference and (if `consistency`) the flux
+    consistency of the reference and accelerated solutions'''
+    results = {}
+    out = {}
+    for name, aa_depth, nl_tol in (('ref', 0, 1.E-11), ('picard', 0, 1.E-6), ('aa', 5, 1.E-6)):
+        mygs.settings.aa_depth = aa_depth
+        mygs.settings.nl_tol = nl_tol
+        mygs.settings.maxits = 300
+        mygs.update_settings()
+        results['nl_its_' + name] = solve_fun()
+        psi = mygs.get_psi(False)
+        coil_currents, _ = mygs.get_coil_currents()
+        out[name] = (psi, np.array([coil_currents[key] for key in sorted(coil_currents)]))
+        if consistency and (name != 'picard'):
+            results['consistency_' + name] = ITER_consistency(mygs)
+    for name in ('picard', 'aa'):
+        results['psi_err_' + name] = np.linalg.norm(out[name][0]-out['ref'][0])/np.linalg.norm(out['ref'][0])
+        results['coil_err_' + name] = np.max(np.abs(out[name][1]-out['ref'][1]))/np.max(np.abs(out['ref'][1]))
+    return results
+
+
+def run_ITER_anderson_R0(fe_order,mp_q):
+    # Hard O-point radius target with fitted coils: the vacuum flux enters the next fit and is accelerated
+    mygs = setup_ITER_case(1.0,fe_order)
+    if mygs is None:
+        mp_q.put(None)
+        return
+    mygs.set_targets(Ip=15.6E6, R0=6.3)
+    def solve_fun():
+        _, nl_its = solve_ITER_eq(mygs)
+        return nl_its
+    try:
+        results = ITER_anderson_compare(mygs,solve_fun,consistency=True)
+        results['R0'] = mygs.o_point[0]
+    except ValueError:
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,3))
+def test_ITER_anderson_R0(order):
+    '''Anderson acceleration with a hard O-point radius target (R0) and fitted coils: converges in fewer iterations,
+    the flux is consistent with the returned coil currents (the flux of the coil currents and plasma current density
+    reproduces it as closely as for a tightly converged solve), and the flux and coil currents match the tightly
+    converged Picard solution'''
+    results = mp_run(run_ITER_anderson_R0,(order,),timeout=180)
+    assert results is not None
+    res = results[0]
+    assert abs(res['R0']-6.3) < 1.E-6
+    assert 0 < res['nl_its_aa'] < res['nl_its_picard']
+    assert res['consistency_aa'] < 2.0*res['consistency_ref']
+    assert res['psi_err_aa'] < 1.E-6
+    assert res['coil_err_aa'] < 1.E-5
+
+
+def run_ITER_anderson_mode0(fe_order,mp_q):
+    # F' profile (mode 0) at low toroidal field: the F*F' source is quadratic in the F' scale factor, which is carried
+    # from the previous iteration and accelerated with the flux
+    try:
+        create_ITER_mesh()
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    mygs = setup_ITER_gs(OFT_env(nthreads=-1),fe_order,F0=8.0)
+    set_ITER_constraints(mygs)
+    mygs.settings.mode = 0
+    def solve_fun():
+        _, nl_its = solve_ITER_eq(mygs)
+        return nl_its
+    try:
+        results = ITER_anderson_compare(mygs,solve_fun)
+    except ValueError:
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order", (2,))
+def test_ITER_anderson_mode0(order):
+    '''Anderson acceleration with an F' profile (`mode = 0`) at low toroidal field (F0 = 8 T m), where the quadratic
+    F*F' term is large: converges in fewer iterations than Picard iteration (without the F' scale factor in the
+    iterate it needed about three times as many), and the flux and coil currents match the tightly converged Picard
+    solution at least as closely as Picard iteration at the same tolerance'''
+    results = mp_run(run_ITER_anderson_mode0,(order,),timeout=240)
+    assert results is not None
+    res = results[0]
+    assert 0 < res['nl_its_aa'] < res['nl_its_picard']
+    assert res['psi_err_aa'] < max(res['psi_err_picard'], 1.E-6)
+    assert res['coil_err_aa'] < max(res['coil_err_picard'], 2.E-6)
+
+
+def run_ITER_anderson_eddy(fe_order,hard_R0,mp_q):
+    # Time-dependent shape fit with wall eddy currents: the eddy flux enters the next fit and is accelerated (with
+    # `hard_R0`, also the vacuum flux of a hard O-point radius target)
+    mygs = setup_ITER_case(1.0,fe_order)
+    if mygs is None:
+        mp_q.put(None)
+        return
+    mygs.settings.aa_depth = 0
+    mygs.update_settings()
+    try:
+        solve_ITER_eq(mygs)
+    except ValueError:
+        mp_q.put(None)
+        return
+    psi0 = mygs.get_psi(False)
+    coil_currents0, _ = mygs.get_coil_currents()
+    # Step of 0.1 s with a reduced current and pressure (driving eddy currents in the vacuum vessel)
+    if hard_R0:
+        mygs.set_targets(Ip=15.0E6, R0=6.3) # The O-point radius replaces the pressure target
+    else:
+        mygs.set_targets(Ip=15.0E6, pax=6.0E5)
+    def solve_fun():
+        mygs.set_coil_currents(coil_currents0)
+        mygs.set_psi(psi0)
+        mygs.set_psi_dt(psi0,0.1)
+        _, nl_its = mygs.solve(return_its=True)
+        return nl_its
+    try:
+        results = ITER_anderson_compare(mygs,solve_fun)
+        results['R0'] = mygs.o_point[0]
+    except ValueError:
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("order,hard_R0", ((2, False), (3, False), (2, True)))
+def test_ITER_anderson_eddy(order,hard_R0):
+    '''Anderson acceleration of a time-dependent solve with shape targets and wall eddy currents (and a hard O-point
+    radius target, so that the flux, eddy flux and vacuum flux are accelerated together): converges in fewer
+    iterations, and the flux and coil currents match the tightly converged Picard solution at least as closely as
+    Picard iteration at the same tolerance'''
+    results = mp_run(run_ITER_anderson_eddy,(order,hard_R0),timeout=240)
+    assert results is not None
+    res = results[0]
+    if hard_R0:
+        assert abs(res['R0']-6.3) < 1.E-6
+    assert 0 < res['nl_its_aa'] < res['nl_its_picard']
+    assert res['psi_err_aa'] < max(res['psi_err_picard'], 1.E-6)
+    assert res['coil_err_aa'] < max(res['coil_err_picard'], 2.E-6)
 
 
 def region_boundary_distance(mygs,pt):

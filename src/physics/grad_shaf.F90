@@ -33,6 +33,8 @@ USE oft_solver_base, ONLY: oft_solver, oft_eigsolver, oft_solver_bc
 USE oft_solver_utils, ONLY: create_diag_pre, create_cg_solver
 USE oft_native_solvers, ONLY: oft_native_cg_eigsolver
 USE oft_lu, ONLY: oft_lusolver, lapack_matinv
+USE oft_anderson_mod, ONLY: oft_anderson
+USE oft_native_la, ONLY: native_vector_create_local, native_vector_destroy_local
 !
 USE fem_base, ONLY: oft_ml_fem_type, oft_afem_type
 USE fem_utils, ONLY: bfem_interp, bfem_map_flag
@@ -59,6 +61,13 @@ INTEGER(i4), PARAMETER :: qprof_backend = 0
 !> Rules for the plasma integrals at the LCFS (setting `lcfs_rule`, see @ref gs_plasma_rule_setup)
 INTEGER(i4), PARAMETER :: gs_lcfs_point_test = 0 !< Test each point of the cell's standard rule
 INTEGER(i4), PARAMETER :: gs_lcfs_cut_cells = 1 !< Cut-cell quadrature (see @ref gs_plasma_cell_rule)
+!> Largest Anderson acceleration depth (`aa_depth`, see @ref doc_gs_main_anderson): larger values are rejected by the
+!! Python interface and limited to this value in @ref gs_solve; change and recompile to allow deeper histories
+INTEGER(i4), PARAMETER :: gs_aa_max_depth = 10
+!> First iteration with an Anderson-accelerated update; the history is discarded before the update of each earlier
+!! iteration (the change from the initial guess is not used)
+INTEGER(i4), PARAMETER :: gs_aa_start = 3
+REAL(r8), PARAMETER :: gs_aa_rcond = 1.d-10 !< Relative eigenvalue cutoff for the Anderson least-squares problem
 !------------------------------------------------------------------------------
 !> Interpolation class for uniform source with simple tokamak representation
 !------------------------------------------------------------------------------
@@ -79,6 +88,8 @@ TYPE, ABSTRACT :: flux_func
   REAL(r8) :: f_offset = 0.d0 !< Offset value
   REAL(r8) :: plasma_bounds(2) = [-1.d99,1.d99] !< Current plasma bounds (for normalization)
   LOGICAL :: update_on_load = .TRUE.
+  LOGICAL :: lagged_state = .FALSE. !< Last update used internal state carried over from earlier updates, not only
+  !! the current equilibrium (Anderson acceleration of the nonlinear iteration is held while set)
 CONTAINS
   !> Delete profile
   PROCEDURE(flux_func_delete), DEFERRED :: delete
@@ -281,6 +292,8 @@ TYPE :: gs_factory
   REAL(r8) :: rmin = 0.d0 !< Minimum radial coordinate in model (see \ref doc_tokamaker_model_options_lim)
   REAL(r8) :: rmax = 0.d0 !< Maximum radial coordinate in model
   REAL(r8) :: urf = .2d0 !< Under-relaxation factor for Picard iteration
+  INTEGER(i4) :: aa_depth = 5 !< Depth of Anderson acceleration for Picard iteration (0 to disable, at most
+  !! @ref gs_aa_max_depth, see \ref doc_gs_main_anderson)
   REAL(r8) :: dt = -1.d0 !< Timestep size for time-dependent and quasi-static solves
   REAL(r8) :: dt_last = -1.d0 !< Timestep size for current LHS matrix
   REAL(r8) :: nl_tol = 1.d-8 !< Tolerance for nonlinear solve
@@ -3194,6 +3207,8 @@ END SUBROUTINE step_fail
 end subroutine gs_step
 !------------------------------------------------------------------------------
 !> Compute Grad-Shafranov solution for current flux function definitions and targets
+!!
+!! Accelerated Picard iteration (see \ref doc_gs_main_anderson and @ref gs_picard_solve)
 !------------------------------------------------------------------------------
 subroutine gs_solve(self,equil,ierr)
 class(gs_factory), intent(inout) :: self !< G-S factory/device object
