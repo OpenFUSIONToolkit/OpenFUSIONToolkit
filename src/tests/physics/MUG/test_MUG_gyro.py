@@ -127,7 +127,7 @@ def alfven_linear(nu_gyro, hall=False, me_factor=100.):
     x = expm(np.linalg.solve(mass, mat)*t_final) @ x0
     return np.array([[-x[0].imag, x[0].real], [-x[1].imag, x[1].real]])
 
-def gyro_case(nu_gyro, hall=False, me_factor=100., linear=False, exe='./test_MUG_gyro', petsc=False):
+def gyro_case(nu_gyro, hall=False, me_factor=100., linear=False, exe='./test_MUG_gyro', petsc=False, xml='oft_in_xmhd.xml'):
     '''Write the input for an Alfven wave with ion temperature ti0 and run test_MUG_gyro
 
     `hall` enables the Hall, electron pressure, and electron inertia terms, with electron mass factor `me_factor`.
@@ -141,7 +141,7 @@ def gyro_case(nu_gyro, hall=False, me_factor=100., linear=False, exe='./test_MUG
                                          'T' if linear else 'F', 'T' if petsc else 'F'))
     # Single FE level: block-Jacobi/LU preconditioner inside one GMRES iteration (as in mug_testing.mug_command),
     # also used for PETSc runs (additive Schwarz without overlap)
-    return run_OFT("{0} oft.in oft_in_xmhd.xml".format(exe), 1, 600)
+    return run_OFT("{0} oft.in {1}".format(exe, xml), 1, 600)
 
 def validate_result(nu_gyro, err_exp, hall=False, me_factor=100.):
     '''Compare the final transverse velocity with linear theory

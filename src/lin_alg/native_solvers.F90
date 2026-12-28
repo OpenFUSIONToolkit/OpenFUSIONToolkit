@@ -1462,6 +1462,7 @@ end subroutine cg_eig_delete
 !> Solve a nonlinear system Newton's method
 !------------------------------------------------------------------------------
 subroutine nksolver_apply(self,u,g)
+USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 class(oft_nksolver), intent(inout) :: self !< Solver object
 class(oft_vector), intent(inout) :: u !< Guess (input), Solution (output)
 class(oft_vector), intent(inout) :: g !< RHS (input), Residual (output)
@@ -1482,14 +1483,14 @@ atol_save=0.d0
 res_prev=0.d0
 eta_prev=self%ew_eta0
 IF(self%ew_forcing)THEN
-  IF(self%ew_gamma<=0.d0.OR.self%ew_gamma>1.d0) &
-    CALL oft_abort('ew_gamma must be in (0, 1]','nksolver_apply',__FILE__)
-  IF(self%ew_alpha<=1.d0.OR.self%ew_alpha>2.d0) &
-    CALL oft_abort('ew_alpha must be in (1, 2]','nksolver_apply',__FILE__)
-  IF(self%ew_eta0<=0.d0.OR.self%ew_eta0>=1.d0) &
-    CALL oft_abort('ew_eta0 must be in (0, 1)','nksolver_apply',__FILE__)
-  IF(self%ew_eta_max<=0.d0.OR.self%ew_eta_max>=1.d0) &
-    CALL oft_abort('ew_eta_max must be in (0, 1)','nksolver_apply',__FILE__)
+  IF((.NOT.IEEE_IS_FINITE(self%ew_gamma)).OR.self%ew_gamma<=0.d0.OR.self%ew_gamma>1.d0) &
+    CALL oft_abort('ew_gamma must be finite and in (0, 1]','nksolver_apply',__FILE__)
+  IF((.NOT.IEEE_IS_FINITE(self%ew_alpha)).OR.self%ew_alpha<=1.d0.OR.self%ew_alpha>2.d0) &
+    CALL oft_abort('ew_alpha must be finite and in (1, 2]','nksolver_apply',__FILE__)
+  IF((.NOT.IEEE_IS_FINITE(self%ew_eta0)).OR.self%ew_eta0<=0.d0.OR.self%ew_eta0>=1.d0) &
+    CALL oft_abort('ew_eta0 must be finite and in (0, 1)','nksolver_apply',__FILE__)
+  IF((.NOT.IEEE_IS_FINITE(self%ew_eta_max)).OR.self%ew_eta_max<=0.d0.OR.self%ew_eta_max>=1.d0) &
+    CALL oft_abort('ew_eta_max must be finite and in (0, 1)','nksolver_apply',__FILE__)
   rtol_save=self%J_inv%rtol
   atol_save=self%J_inv%atol
 END IF
@@ -1570,6 +1571,7 @@ outer: do i=0,its
         eta=eta_a
       END IF
       tol_target=MAX(self%atol,self%rtol*SQRT(uu))
+      ! Extra final-step oversolving safeguard beyond Eisenstat & Walker (1996)
       IF(res_norm>0.d0)eta=MAX(eta,0.5d0*tol_target/res_norm)
       eta=MIN(eta,self%ew_eta_max)
     END IF
