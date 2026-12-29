@@ -243,6 +243,31 @@ def test_ilu_mkl():
     and matrices without a pattern, also rebuilt in place with the same size. Skipped without MKL.'''
     assert run_ilu(1, 10) is not None
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("nthreads", (1, 4))
+def test_lu_cudss(nthreads):
+    '''Direct LU solver with cuDSS ("cudss" package) on matrices built directly: solves to round-off after
+    value changes (with the existing analysis), and after pattern or size changes that are not announced;
+    1 to 5 right hand sides; without row permutation, and for a matrix that needs row exchanges; FP32
+    factors are refined to double precision, also for values outside the FP32 range; copies of a factored
+    solver factor anew and are deleted independently; the package can be changed to and from "lapack";
+    and solvers can be used by several threads at once. Skipped without cuDSS.'''
+    assert run_ilu(1, 12, nthreads) is not None
+
+@pytest.mark.gpu
+def test_lu_cudss_singular():
+    '''cuDSS replaces small pivots instead of reporting a singular matrix. A solve with the (singular)
+    Laplacian with natural boundary conditions must stop with a clear message. Skipped without cuDSS.'''
+    write_input(1, 13)
+    assert run_OFT("./test_native_ilu", 1, 60, expect_abort='matrix is singular')
+
+@pytest.mark.gpu
+def test_lu_cudss_no_gpu():
+    '''The "cudss" package stops with a clear message if there is no GPU (hidden from CUDA here, so this
+    also runs on hosts without one). Skipped without cuDSS.'''
+    write_input(1, 12)
+    assert run_OFT("CUDA_VISIBLE_DEVICES= ./test_native_ilu", 1, 60, expect_abort='no NVIDIA GPU available')
+
 def test_ilu_compare():
     '''Comparison harness for native ILU(0) and SuperLU ILUTP at drop tolerances 1E-2, 1E-3 and 1E-4
     (the last also with a larger fill bound) and MILU variants on the quadratic Lagrange Laplacian

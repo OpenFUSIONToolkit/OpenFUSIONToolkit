@@ -9,7 +9,7 @@
 !! on a unit cube at different polynomial orders using direct (`use_ilu=F`)
 !! or incomplete (`use_ilu=T`) LU sub-solvers from the package selected by
 !! `sol_type` (LU: 1 SuperLU, 2 SuperLU-DIST, 3 MUMPS, 4 UMFPACK, 5 MKL,
-!! 6 STRUMPACK, 7 LAPACK; ILU: 0 native ILU(0), 1 SuperLU ILUTP with default
+!! 6 STRUMPACK, 7 LAPACK, 8 cuDSS; ILU: 0 native ILU(0), 1 SuperLU ILUTP with default
 !! options, 5 MKL ILU(0)), in double or single (`single_prec`) precision.
 !!
 !! The current test cases are:
@@ -111,6 +111,12 @@ END IF
 #if !defined( HAVE_MKL )
 IF(sol_type==5)THEN
   WRITE(*,*)'SKIP TEST: 5'
+  CALL oft_finalize
+END IF
+#endif
+#if !defined( HAVE_CUDSS )
+IF((sol_type==8).AND.(.NOT.use_ilu))THEN
+  WRITE(*,*)'SKIP TEST: 8'
   CALL oft_finalize
 END IF
 #endif
@@ -240,6 +246,8 @@ ELSE
       linv_pre_lu%package='strumpack'
     CASE(7)
       linv_pre_lu%package='lapack'
+    CASE(8)
+      linv_pre_lu%package='cudss'
     CASE DEFAULT
       CALL oft_abort("Unknown LU solver package","test_lap",__FILE__)
   END SELECT
@@ -345,6 +353,7 @@ IF(ASSOCIATED(lop2))THEN
 END IF
 !---Destory preconditioner
 CALL linv_pre%delete
+IF(dist_lu.AND.(sol_type==8))CALL linv_pre_lu%delete ! Not part of `linv_pre`, frees GPU memory
 !---Destory solver
 CALL linv%delete
 END SUBROUTINE test_lap

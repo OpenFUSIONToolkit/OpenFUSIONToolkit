@@ -17,6 +17,7 @@ set( SOLVER_OBJS
   umfpack_bridge.c
   strumpack_bridge.cxx
   mkl_bridge.c
+  cudss_bridge.c
   oft_arpack.F90
   oft_lu.F90
 )
@@ -38,4 +39,9 @@ if( OFT_STRUMPACK_FOUND )
   if( OFT_STRUMPACK_MPI )
     target_include_directories( oftla PRIVATE ${MPI_C_INCLUDE_DIRS} )
   endif()
+endif()
+
+# CUDA headers are only used by the cuDSS interface
+if( OFT_USE_CUDSS )
+  set_source_files_properties( cudss_bridge.c PROPERTIES INCLUDE_DIRECTORIES "${CUDSS_INCLUDE_DIRS}" )
 endif()

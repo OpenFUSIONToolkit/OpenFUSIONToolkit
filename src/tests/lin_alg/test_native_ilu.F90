@@ -6,7 +6,7 @@
 !> @file test_native_ilu.F90
 !
 !> Regression tests for the ILU solver (@ref oft_lu::oft_ilusolver): native ILU(0) and
-!! SuperLU ILUTP.
+!! SuperLU ILUTP, and for direct LU solves on the GPU with cuDSS (@ref oft_lu::oft_lusolver).
 !!
 !! The current test cases are (selected by `case_id` in `test_ilu_options`):
 !! - 1: Local matrices built directly: ILU(0) of banded matrices with a full band
@@ -62,9 +62,14 @@
 !! - 11: SuperLU ILUTP sub-solvers of block-Jacobi with 4 blocks, factored concurrently
 !!   (all threads) and one at a time (one thread), for each column ordering: same fill
 !!   and same preconditioned vector up to rounding, over repeated full factorizations.
+!! - 12: Direct LU solver with cuDSS ("cudss") on local matrices built directly: refactoring
+!!   after value, pattern and size changes, several right hand sides, single-precision (FP32)
+!!   factors with refinement, copies, package changes and use from several threads.
+!! - 13: cuDSS with a singular matrix (aborts).
 !!
 !! Cases 7, 8 and 11, and case 2 or 3 with `ilu_pkg='super'`, print `SKIP TEST` without SuperLU,
-!! and case 9 without the single-precision SuperLU routines. Case 10, and case 2 or 3 with
+!! and case 9 without the single-precision SuperLU routines. Cases 12 and 13 print `SKIP TEST`
+!! without cuDSS. Case 10, and case 2 or 3 with
 !! `ilu_pkg='mkl'`, print `SKIP TEST` without MKL. All other checks use the "native" package,
 !! whatever the default package of the build.
 !!
@@ -129,6 +134,12 @@ IF((case_id==7).OR.(case_id==8).OR.(case_id==9).OR.(case_id==11).OR.(TRIM(ilu_pk
 END IF
 #elif !defined( HAVE_SUPERLU_SINGLE )
 IF(case_id==9)THEN
+  WRITE(*,*)'SKIP TEST'
+  CALL oft_finalize
+END IF
+#endif
+#if !defined( HAVE_CUDSS )
+IF((case_id==12).OR.(case_id==13))THEN
   WRITE(*,*)'SKIP TEST'
   CALL oft_finalize
 END IF
@@ -204,6 +215,15 @@ SELECT CASE(case_id)
     CALL oft_lag_setup(mg_mesh,order,ML_oft_lagrange,minlev=-1)
     lag_zerob%ML_lag_rep=>ML_oft_lagrange
     CALL test_super_concurrent()
+  CASE(12)
+    CALL test_cudss_refactor()
+    CALL test_cudss_fp32()
+    CALL test_cudss_copy(.FALSE.)
+    CALL test_cudss_copy(.TRUE.)
+    CALL test_cudss_switch()
+    CALL test_cudss_threads()
+  CASE(13)
+    CALL test_cudss_singular()
   CASE DEFAULT
     CALL oft_abort('Unknown test case','main',__FILE__)
 END SELECT
@@ -2178,6 +2198,332 @@ CALL check('LU delete frees sec_rhs',.NOT.ASSOCIATED(lu3%sec_rhs))
 DEALLOCATE(rhs)
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_package_switch
+! Direct LU solves on the GPU with cuDSS on matrices built directly (with fill, unlike the
+! banded ones). Refactoring after value changes keeps the analysis; a new pattern or size,
+! or a structure rebuilt in place, is found without being announced (update without
+! new_pattern). The buffers for right hand sides grow and are reused
+SUBROUTINE test_cudss_refactor()
+TYPE(oft_native_matrix), POINTER :: A,A2
+TYPE(oft_native_vector), POINTER :: u,g,u2,g2
+TYPE(oft_lusolver) :: lu
+REAL(r8), ALLOCATABLE :: rhs(:,:)
+INTEGER(i4) :: i,j,k,n
+INTEGER(i4), PARAMETER :: nrhs(4) = [3,1,2,5]
+CHARACTER(LEN=1) :: tag
+A=>make_grid(12,1.d0); n=A%nr
+u=>make_vec(n); g=>make_vec(n)
+CALL fill_rhs(g)
+lu%package='cudss'
+lu%A=>A
+CALL lu%apply(u,g)
+CALL check('cuDSS: first solve',rel_resid(A,u%v,g%v)<1.d-12)
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check('cuDSS: factors reused',rel_resid(A,u%v,g%v)<1.d-12)
+DO i=1,A%nnz
+  A%M(i)=A%M(i)*(1.d0+0.2d0*SIN(REAL(i,r8)))
+END DO
+CALL lu%update(.FALSE.)
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check('cuDSS: new values',rel_resid(A,u%v,g%v)<1.d-12)
+CALL lu%update(.TRUE.)
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check('cuDSS: full refactorization',rel_resid(A,u%v,g%v)<1.d-12)
+lu%iter_refine=.TRUE.
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check('cuDSS: refinement',rel_resid(A,u%v,g%v)<1.d-12)
+lu%iter_refine=.FALSE.
+!---Without the row permutation (the matching is part of the analysis)
+lu%row_perm=.FALSE.
+CALL lu%update(.FALSE.)
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check('cuDSS: no row permutation',rel_resid(A,u%v,g%v)<1.d-12)
+lu%row_perm=.TRUE.
+!---Several right hand sides
+ALLOCATE(rhs(n,4))
+DO k=1,4
+  DO i=1,n
+    rhs(i,k)=10.d0**(4*k-8)*COS(0.3d0*REAL(i*k,r8))
+  END DO
+END DO
+ALLOCATE(lu%sec_rhs(n,4))
+DO k=1,4
+  WRITE(tag,'(I1)')nrhs(k)
+  lu%nrhs=nrhs(k)
+  lu%sec_rhs=rhs
+  u%v=0.d0
+  CALL lu%apply(u,g)
+  CALL check('cuDSS: '//tag//' RHS, first',rel_resid(A,u%v,g%v)<1.d-12)
+  DO i=2,nrhs(k)
+    CALL check('cuDSS: '//tag//' RHS, others',rel_resid(A,lu%sec_rhs(:,i-1),rhs(:,i-1))<1.d-12)
+  END DO
+END DO
+lu%nrhs=1
+!---Different size and pattern
+A2=>make_grid(9,2.d0)
+u2=>make_vec(A2%nr); g2=>make_vec(A2%nr)
+CALL fill_rhs(g2)
+lu%A=>A2
+CALL lu%update(.FALSE.)
+CALL lu%apply(u2,g2)
+CALL check('cuDSS: new size',rel_resid(A2,u2%v,g2%v)<1.d-12)
+CALL free_mat(A2); CALL free_vec(u2); CALL free_vec(g2)
+A2=>make_banded(n,3,1.d0)
+lu%A=>A2
+CALL lu%update(.FALSE.)
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check('cuDSS: new pattern',rel_resid(A2,u%v,g%v)<1.d-12)
+CALL lu%delete
+CALL lu%delete
+CALL free_mat(A2)
+!---Same size and number of non-zeros, no pattern object: move an entry of the first row
+A2=>make_banded(n,1,1.d0,no_pattern=.TRUE.)
+lu%A=>A2
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check('cuDSS: no pattern object',rel_resid(A2,u%v,g%v)<1.d-12)
+A2%lc(2)=n
+CALL lu%update(.FALSE.)
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check('cuDSS: structure changed in place',rel_resid(A2,u%v,g%v)<1.d-12)
+CALL lu%delete
+CALL free_mat(A2)
+!---Zero diagonal: rows of a grid matrix in reverse order
+A2=>make_reversed(A)
+lu%A=>A2
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check('cuDSS: matrix that needs row exchanges',rel_resid(A2,u%v,g%v)<1.d-10)
+CALL lu%delete
+!---Equations with very different units, set by new values: same solution
+DO i=1,A2%nnz
+  A2%lc(i)=A%lc(i)
+  A2%M(i)=A%M(i)
+END DO
+A2%kr=A%kr
+lu%A=>A2
+g2=>make_vec(n)
+g2%v=g%v
+DO k=1,2
+  u%v=0.d0
+  CALL lu%apply(u,g2)
+  CALL check('cuDSS: badly scaled rows',rel_resid(A,u%v,g%v)<1.d-12)
+  DO i=1,n
+    g2%v(i)=g%v(i)*10.d0**(8*MOD(i,3)-8)
+    DO j=A%kr(i),A%kr(i+1)-1
+      A2%M(j)=A%M(j)*10.d0**(8*MOD(i,3)-8)
+    END DO
+  END DO
+  CALL lu%update(.FALSE.)
+END DO
+CALL lu%delete
+CALL free_vec(g2)
+DEALLOCATE(rhs)
+CALL free_mat(A2)
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_refactor
+! Matrix with the rows of another one in reverse order
+FUNCTION make_reversed(A) RESULT(B)
+TYPE(oft_native_matrix), INTENT(in) :: A
+TYPE(oft_native_matrix), POINTER :: B
+INTEGER(i4) :: i,j,k
+INTEGER(i4), ALLOCATABLE :: kr(:),lc(:)
+REAL(r8), ALLOCATABLE :: vals(:)
+ALLOCATE(kr(A%nr+1),lc(A%nnz),vals(A%nnz))
+k=0
+kr(1)=1
+DO i=1,A%nr
+  DO j=A%kr(A%nr+1-i),A%kr(A%nr+2-i)-1
+    k=k+1
+    lc(k)=A%lc(j)
+    vals(k)=A%M(j)
+  END DO
+  kr(i+1)=k+1
+END DO
+B=>make_matrix(A%nr,kr,lc,vals)
+DEALLOCATE(kr,lc,vals)
+END FUNCTION make_reversed
+! Single-precision (FP32) cuDSS factors solve to FP32 accuracy only, and with iterative
+! refinement to double precision, also for a matrix and right hand sides far outside the
+! FP32 range (with a zero one)
+SUBROUTINE test_cudss_fp32()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_lusolver) :: lu
+REAL(r8), ALLOCATABLE :: rhs(:,:)
+REAL(r8) :: res
+INTEGER(i4) :: i,k
+A=>make_grid(12,2.d0**(-166))
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+CALL fill_rhs(g)
+ALLOCATE(rhs(A%nr,2))
+rhs(:,1)=1.d200*g%v
+rhs(:,2)=0.d0
+lu%package='cudss'
+lu%single_prec=.TRUE.
+lu%A=>A
+CALL lu%apply(u,g)
+res=rel_resid(A,u%v,g%v)
+CALL check('cuDSS FP32: accuracy',res<1.d-4)
+CALL check('cuDSS FP32: factors are single precision',res>1.d-12)
+lu%iter_refine=.TRUE.
+lu%nrhs=3
+ALLOCATE(lu%sec_rhs(A%nr,2))
+DO k=1,2
+  lu%sec_rhs=rhs
+  u%v=0.d0
+  CALL lu%apply(u,g)
+  CALL check('cuDSS FP32: refined',rel_resid(A,u%v,g%v)<1.d-13)
+  CALL check('cuDSS FP32: refined, large RHS',rel_resid(A,lu%sec_rhs(:,1),rhs(:,1))<1.d-13)
+  CALL check('cuDSS FP32: zero RHS',ALL(lu%sec_rhs(:,2)==0.d0))
+  !---New values, same pattern
+  DO i=1,A%nnz
+    A%M(i)=A%M(i)*(3.d0+0.2d0*SIN(REAL(i,r8)))
+  END DO
+  CALL lu%update(.FALSE.)
+END DO
+CALL lu%delete
+DEALLOCATE(rhs)
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_fp32
+! Copies of a factored cuDSS solver (as made by block-Jacobi with ALLOCATE(source=)) do not
+! share its GPU data: each copy factors anew, and deleting either leaves the other intact.
+! Without a pattern object the solver also holds copies of the matrix structure
+SUBROUTINE test_cudss_copy(no_pattern)
+LOGICAL, INTENT(in) :: no_pattern
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+CLASS(oft_solver), POINTER :: lu,lu_copy,lu_copy2
+TYPE(oft_lusolver) :: tmp
+A=>make_banded(60,3,1.d0,no_pattern=no_pattern)
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+CALL fill_rhs(g)
+tmp%package='cudss'
+ALLOCATE(lu, source=tmp)
+lu%A=>A
+CALL lu%apply(u,g)
+CALL check('cuDSS copy: original',rel_resid(A,u%v,g%v)<1.d-12)
+ALLOCATE(lu_copy, source=lu)
+ALLOCATE(lu_copy2, source=lu)
+u%v=0.d0
+CALL lu_copy%apply(u,g)
+CALL check('cuDSS copy: copy factors anew',rel_resid(A,u%v,g%v)<1.d-12)
+!---Deleting an unused copy leaves the original intact
+CALL lu_copy2%delete
+DEALLOCATE(lu_copy2)
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check('cuDSS copy: original after copies',rel_resid(A,u%v,g%v)<1.d-12)
+CALL lu%delete
+DEALLOCATE(lu)
+u%v=0.d0
+CALL lu_copy%apply(u,g)
+CALL check('cuDSS copy: copy after original deleted',rel_resid(A,u%v,g%v)<1.d-12)
+CALL lu_copy%delete
+lu_copy%A=>A
+u%v=0.d0
+CALL lu_copy%apply(u,g)
+CALL check('cuDSS copy: apply after delete',rel_resid(A,u%v,g%v)<1.d-12)
+CALL lu_copy%delete
+DEALLOCATE(lu_copy)
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_copy
+! Changing the package of an initialized LU solver to and from cuDSS, with three right hand
+! sides in storage of the caller
+SUBROUTINE test_cudss_switch()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_lusolver) :: lu
+REAL(r8), ALLOCATABLE :: rhs(:,:)
+INTEGER(i4) :: k
+CHARACTER(LEN=6), PARAMETER :: pkgs(5) = ['cudss ','lapack','cudss ','cudss ','lapack']
+A=>make_grid(8,1.d0)
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+CALL fill_rhs(g)
+ALLOCATE(rhs(A%nr,2),lu%sec_rhs(A%nr,2))
+rhs(:,1)=2.d0-g%v
+rhs(:,2)=g%v**2
+lu%nrhs=3
+lu%A=>A
+DO k=1,5
+  lu%package=pkgs(k)
+  lu%sec_rhs=rhs
+  u%v=0.d0
+  CALL lu%apply(u,g)
+  CALL check('cuDSS switch to '//pkgs(k),rel_resid(A,u%v,g%v)<1.d-12)
+  CALL check('cuDSS switch to '//pkgs(k)//': second RHS',rel_resid(A,lu%sec_rhs(:,1),rhs(:,1))<1.d-12)
+  CALL check('cuDSS switch to '//pkgs(k)//': third RHS',rel_resid(A,lu%sec_rhs(:,2),rhs(:,2))<1.d-12)
+END DO
+CALL lu%delete
+DEALLOCATE(rhs)
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_switch
+! Solvers used from several threads at once, each with its own matrix, for repeated
+! factorizations and solves
+SUBROUTINE test_cudss_threads()
+INTEGER(i4), PARAMETER :: ns = 8
+REAL(r8) :: res(ns)
+INTEGER(i4) :: i
+!$omp parallel do num_threads(4) schedule(dynamic,1)
+DO i=1,ns
+  CALL cudss_repeat(4+i,res(i))
+END DO
+CALL check('cuDSS: used by several threads',MAXVAL(res)<1.d-12)
+END SUBROUTINE test_cudss_threads
+! Largest residual of repeated factorizations and solves of an m x m grid matrix with cuDSS
+SUBROUTINE cudss_repeat(m,res)
+INTEGER(i4), INTENT(in) :: m
+REAL(r8), INTENT(out) :: res
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_lusolver) :: lu
+INTEGER(i4) :: j,k
+A=>make_grid(m,1.d0)
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+CALL fill_rhs(g)
+lu%package='cudss'
+lu%A=>A
+res=0.d0
+DO k=1,5
+  u%v=0.d0
+  CALL lu%apply(u,g)
+  res=MAX(res,rel_resid(A,u%v,g%v))
+  DO j=1,A%nnz
+    A%M(j)=A%M(j)*(1.d0+0.1d0*SIN(REAL(j*k,r8)))
+  END DO
+  CALL lu%update(.FALSE.)
+END DO
+CALL lu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE cudss_repeat
+! Singular matrix (Laplacian with natural boundary conditions: every row sums to zero) and
+! a right hand side outside its range: must stop instead of returning a meaningless solution
+SUBROUTINE test_cudss_singular()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_lusolver) :: lu
+INTEGER(i4) :: i,j
+A=>make_grid(8,1.d0)
+DO i=1,A%nr
+  DO j=A%kr(i),A%kr(i+1)-1
+    A%M(j)=-1.d0
+    IF(A%lc(j)==i)A%M(j)=REAL(A%kr(i+1)-A%kr(i)-1,r8)
+  END DO
+END DO
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+CALL fill_rhs(g)
+lu%package='cudss'
+lu%A=>A
+CALL lu%apply(u,g)
+CALL lu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_singular
 ! SuperLU ILUTP sub-solvers of block-Jacobi with 4 blocks, factored concurrently (one block
 ! per thread, as allowed by check_thread for SuperLU 5.2 and later) and one at a time (one
 ! thread), for each column ordering (natural, minimum degree on A'A and A'+A, COLAMD).

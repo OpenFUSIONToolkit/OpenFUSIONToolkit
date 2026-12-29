@@ -53,15 +53,15 @@ with `build_libs.py`), in which case the STRUMPACK options below also apply.
 
 | Group      | Description | Type      | List |
 |------------|-------------|-----------|------|
-| `package`  | Solver package to use: native {super, superd, umfpack, mumps, mkl, lapack, strumpack}, PETSc {petsc, super, superd, umfpack, mumps}. Native default: first available of mkl, strumpack, umfpack, mumps, super, superd; PETSc default: first available of mumps, super, superd, umfpack, petsc for `lu`, and `petsc` for `ilu` | str | No |
+| `package`  | Solver package to use: native {super, superd, umfpack, mumps, mkl, lapack, strumpack, cudss}, PETSc {petsc, super, superd, umfpack, mumps}. Native default: first available of mkl, strumpack, umfpack, mumps, super, superd; PETSc default: first available of mumps, super, superd, umfpack, petsc for `lu`, and `petsc` for `ilu` | str | No |
 
 Native only options
 
 | Group         | Description | Type      | List |
 |---------------|-------------|-----------|------|
 | `distributed` | Factor full distributed system across all MPI tasks (`superd`, `mumps`, and `strumpack` only) | bool | No |
-| `single_prec` | Factor and solve in single precision (FP32) with FP64 conversion (`lapack`, `super`, and `superd` when built with single precision; also supported for native `<solver type="ilu">` / `<pre type="ilu">` with `<package>native</package>` or `<package>super</package>`, see \ref doc_solvers_basic_ilu) | bool | No |
-| `row_perm`    | Permute rows to place large entries on the diagonal before factorization (default: true): MC64 for `superd`, MC64 matching and scaling for `strumpack`, weighted matching and scaling (`iparm(13)` and `iparm(11)`) for `mkl`, and `ICNTL(6)` for `mumps` (local factorizations only, MUMPS does not apply it to distributed matrices). Other packages pivot during factorization and ignore this option | bool | No |
+| `single_prec` | Factor and solve in single precision (FP32) with FP64 conversion (`lapack`, `cudss`, and `super` and `superd` when built with single precision; also supported for native `<solver type="ilu">` / `<pre type="ilu">` with `<package>native</package>` or `<package>super</package>`, see \ref doc_solvers_basic_ilu) | bool | No |
+| `row_perm`    | Permute rows to place large entries on the diagonal before factorization (default: true): MC64 for `superd`, MC64 matching and scaling for `strumpack`, weighted matching and scaling (`iparm(13)` and `iparm(11)`) for `mkl`, matching and scaling for `cudss` (only if pivots are too small without it), and `ICNTL(6)` for `mumps` (local factorizations only, MUMPS does not apply it to distributed matrices). Other packages pivot during factorization and ignore this option | bool | No |
 
 \note Disabling the row permutation (`<row_perm>F</row_perm>`) is often advantageous when the LU solver is
 used as a preconditioner (eg. Block Jacobi sub-solver), as it reduces setup cost and keeps the factorization
@@ -86,6 +86,25 @@ refactorization with an unchanged non-zero pattern reuses the reordering and MC6
 last full factorization (local and distributed solves). STRUMPACK only pivots within each front, so after large
 changes in matrix values the solution can be inaccurate unless a full factorization is requested
 (`update(.TRUE.)`, as for a change in the non-zero pattern), even though the pattern has not changed.
+
+Native cuDSS options, in a `<cudss>` group
+
+| Group          | Description | Type      | List |
+|----------------|-------------|-----------|------|
+| `iter_refine`  | Perform iterative refinement (default: false). With `single_prec` this recovers double-precision accuracy, with residuals computed on the CPU | bool | No |
+| `verbose`      | Print the size of the factors, GPU memory use and accumulated times at each factorization | bool | No |
+
+\note The `cudss` package factors and solves on an NVIDIA GPU. It must be selected explicitly, and requires
+OFT to be configured with `OFT_USE_CUDSS=ON` and `OFT_CUDSS_ROOT` set to an installation of
+[cuDSS](https://developer.nvidia.com/cudss) 1.0 or later for the same major version of CUDA as the CUDA
+toolkit found by CMake. It does not need `OFT_GPU_BACKEND` or `use_gpu`.
+The matrix and vectors stay on the CPU and are copied for each factorization and solve, so small systems may be
+faster with other packages. MPI tasks on a node share its GPUs in turn if `ppn` is set to the number of tasks
+per node; otherwise all of them use the first GPU. A refactorization with an unchanged pattern reuses the
+ordering. cuDSS only pivots within blocks and replaces pivots that are too small. If this happens and `row_perm`
+is set, the analysis is repeated with a row permutation, which can take much longer than all other steps.
+cuDSS does not report singular matrices: OFT stops if a solution is not finite or, in double precision, does not
+satisfy the equations. With `single_prec` other singular matrices are not detected.
 
 \subsection doc_solvers_basic_ilu Incomplete LU Factorization
 

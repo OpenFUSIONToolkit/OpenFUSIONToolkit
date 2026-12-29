@@ -10,4 +10,4 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "coverage: Mark test for use in code coverage")
     config.addinivalue_line("markers", "mpi: Mark test as parallel using MPI")
     config.addinivalue_line("markers", "linear: Mark MHD test as linear")
-    config.addinivalue_line("markers", "gpu: Mark test as requiring a build with GPU offload (OFT_GPU_BACKEND)")
+    config.addinivalue_line("markers", "gpu: Mark test as requiring a build with GPU offload (OFT_GPU_BACKEND) or cuDSS (OFT_USE_CUDSS)")

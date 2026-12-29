@@ -108,14 +108,24 @@ REAL(r8) :: nl_tol = 1.d-7
 LOGICAL :: pm = .FALSE.
 LOGICAL :: use_mfnk = .TRUE.
 LOGICAL :: timestep_cn = .TRUE.
+LOGICAL :: need_cudss = .FALSE. ! Skip the test in builds without cuDSS
 
 NAMELIST/xmhd_options/order,chi,eta,nu,gamma,D_diff,m_i,mu,dt,nsteps,rst_freq, &
 use_mfnk,pm,n0,den_scale,lin_tol,nl_tol,timestep_cn,ittarget
+NAMELIST/test_taylor_green_options/need_cudss
 CALL oft_init
 !---Read in options
 OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
 READ(io_unit,xmhd_options,IOSTAT=ierr)
+REWIND(io_unit)
+READ(io_unit,test_taylor_green_options,IOSTAT=ierr)
 CLOSE(io_unit)
+#if !defined( HAVE_CUDSS )
+IF(need_cudss)THEN
+  WRITE(*,*)'SKIP TEST'
+  CALL oft_finalize
+END IF
+#endif
 !---------------------------------------------------------------------------
 ! Setup grid
 !---------------------------------------------------------------------------

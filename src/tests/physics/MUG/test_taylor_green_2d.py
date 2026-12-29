@@ -62,7 +62,7 @@ oft_in_template = """
 /
 """
 
-def taylor_green_setup(nbase, nlevels, order, mf=False, ni=8, dt='2.5E-2', nsteps=20, nu='1.E-2', petsc=False):
+def taylor_green_setup(nbase, nlevels, order, mf=False, ni=8, dt='2.5E-2', nsteps=20, nu='1.E-2', petsc=False, cudss=False):
     # `petsc` runs with the PETSc linear algebra backend, using the same preconditioner XML (additive Schwarz
     # without overlap in place of block-Jacobi)
     # The level above nbase is the base mesh distributed over the processes (a transfer level, not a refinement),
@@ -79,6 +79,15 @@ def taylor_green_setup(nbase, nlevels, order, mf=False, ni=8, dt='2.5E-2', nstep
     os.chdir(test_dir)
     with open('oft.in', 'w+') as fid:
         fid.write(oft_in_template.format(nbase, nlevels, order, ni, dt, nsteps, nu, mf_flag, 'T' if petsc else 'F'))
+        if cudss:
+            fid.write("&test_taylor_green_options\n need_cudss=T\n/\n")
+    if cudss:
+        # Same preconditioner with the factorization on the GPU
+        with open(xml_file, 'r') as fid:
+            xml_text = fid.read()
+        xml_file = 'oft_in_taylor_green_cudss.xml'
+        with open(xml_file, 'w+') as fid:
+            fid.write(xml_text.replace('type="lu">', 'type="lu"><package>cudss</package>'))
     try:
         os.remove('taylor_green_2d.results')
     except FileNotFoundError:
@@ -131,6 +140,15 @@ def test_taylor_green_p2_mpi(mf, petsc_flag):
     vzerr_exp = 2.9214986892598150E-2
     perr_exp = 8.2921136337263515E-2
     assert taylor_green_setup(1, 2, 2, mf=mf, petsc=petsc_flag)
+    assert validate_result(vxerr_exp, vzerr_exp, perr_exp)
+
+@pytest.mark.gpu
+def test_taylor_green_p2_cudss():
+    '''Taylor-Green vortex with quadratic elements, serial, with the Jacobian factored by cuDSS.'''
+    vxerr_exp = 2.9214986850512860E-2
+    vzerr_exp = 2.9214986892598150E-2
+    perr_exp = 8.2921136337263515E-2
+    assert taylor_green_setup(1, 1, 2, cudss=True)
     assert validate_result(vxerr_exp, vzerr_exp, perr_exp)
 
 #============================================================================
