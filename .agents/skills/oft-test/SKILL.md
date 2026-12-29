@@ -92,6 +92,7 @@ MPI tests need them).
 - `@pytest.mark.mpi` — parallel tests needing MPI (`OFT_HAVE_MPI=1`, set by `run_test.sh` for MPI builds). The skip itself happens in `run_OFT()`, which calls `pytest.skip` when `nproc > 1` and `OFT_HAVE_MPI` is not `1`, so non-MPI builds report these as skipped rather than failed.
 - `@pytest.mark.coverage` — selected by coverage builds (`OFT_COVERAGE`).
 - `@pytest.mark.linear` — linear MHD tests.
+- `@pytest.mark.gpu` — needs a build with a GPU backend (`-DOFT_GPU_BACKEND:STRING=shadow` runs them without a GPU); skipped by `run_OFT()` otherwise.
 - Test timeouts are multiplied by 4× when `OFT_DEBUG_TEST=1` (Debug builds).
 
 ### Skips
