@@ -19,8 +19,27 @@
 !! @date April 2013
 !! @ingroup testing
 !------------------------------------------------------------------------------
+! Module procedure, since pointing to an internal procedure requires an executable
+! stack with some compilers
+!------------------------------------------------------------------------------
+MODULE test_hcurl_sop_fields
+USE oft_local, ONLY: r8,i4
+IMPLICIT NONE
+CONTAINS
+!---------------------------------------------------------------------------------
+!> Vector from the center of the unit cube
+!---------------------------------------------------------------------------------
+SUBROUTINE center_field(pt,val,n)
+REAL(r8), INTENT(in) :: pt(3)
+REAL(r8), INTENT(out) :: val(n)
+INTEGER(i4), INTENT(in) :: n
+val=pt(1:n)-0.5d0
+END SUBROUTINE center_field
+END MODULE test_hcurl_sop_fields
+!------------------------------------------------------------------------------
 program test_hcurl_sop
 USE oft_base
+USE test_hcurl_sop_fields, ONLY: center_field
 USE oft_quadrature, ONLY: oft_quad_type
 USE oft_mesh_cube, ONLY: mesh_cube_id
 USE multigrid, ONLY: multigrid_mesh
@@ -69,15 +88,6 @@ CALL test_wop
 !---Finalize enviroment
 CALL oft_finalize
 CONTAINS
-!---------------------------------------------------------------------------------
-!> Vector from the center of the unit cube
-!---------------------------------------------------------------------------------
-SUBROUTINE center_field(pt,val,n)
-REAL(r8), INTENT(in) :: pt(3)
-REAL(r8), INTENT(out) :: val(n)
-INTEGER(i4), INTENT(in) :: n
-val=pt(1:n)-0.5d0
-END SUBROUTINE center_field
 !---------------------------------------------------------------------------------
 !> Compute the outward flux of \f$ r - r_{center} \f$, which is 3 for the unit cube
 !!
