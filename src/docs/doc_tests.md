@@ -38,6 +38,7 @@ The following pytest markers are available to select subsets of tests:
  - `coverage`: Tests used for code coverage analysis
  - `mpi`: Parallel tests that require MPI
  - `linear`: Linear MHD tests
+ - `gpu`: Tests that require a build with GPU offload (`OFT_GPU_BACKEND`, eg. `shadow` to run them without a GPU)
 
 \note The number of OpenMP threads used by each test should be set using the `OMP_NUM_THREADS` environment
 variable (eg. `export OMP_NUM_THREADS=2`).

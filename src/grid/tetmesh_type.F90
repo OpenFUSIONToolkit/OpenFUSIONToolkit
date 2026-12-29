@@ -629,9 +629,7 @@ END IF
 CALL tetmesh_g2inv(jfull,g2op)
 end subroutine tetmesh_hessian
 !---------------------------------------------------------------------------------
-!> Compute the surface normal vector for a given face on a cell
-!!
-!! If face is not a global boundary face the function returns with `norm = 0`
+!> Compute the surface normal vector (outward from the cell) for a given face on a cell
 !!
 !! @note The logical position in the cell must be on the chosen face for this
 !! subroutine, else an error will be thrown

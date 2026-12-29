@@ -154,6 +154,8 @@ TYPE :: oft_env_type
   LOGICAL :: head_proc = .FALSE. !< Lead processor flag
   LOGICAL :: pm = .TRUE. !< Performance monitor (default T=on, F=off)
   LOGICAL :: test_run = .FALSE. !< Test run
+  LOGICAL :: use_gpu = .FALSE. !< Offload supported work to a GPU?
+  INTEGER(i4) :: gpu_min_size = 0 !< Smallest problem size to offload (eg. number of rows)
   CHARACTER(LEN=4) :: crank = '' !< Processor rank in character form
   CHARACTER(LEN=OFT_PATH_SLEN) :: ifile = 'none' !< Name of input file
   CHARACTER(LEN=OFT_PATH_SLEN) :: xml_file = 'none' !< Name of XML input file
@@ -234,11 +236,13 @@ INTEGER(i4) :: ppn=1
 INTEGER(i4) :: debug=0
 INTEGER(i4) :: nparts=1
 INTEGER(i4) :: omp_nthreads=-1
-LOGICAL :: test_run,from_api
+INTEGER(i4) :: gpu_min_size=0
+LOGICAL :: test_run,from_api,use_gpu
 CHARACTER(LEN=OFT_PATH_SLEN) :: ifile
 LOGICAL :: called_from_lib
 LOGICAL :: rst,print_header
-NAMELIST/runtime_options/ppn,omp_nthreads,debug,oft_stack_disabled,use_petsc,test_run,nparts
+NAMELIST/runtime_options/ppn,omp_nthreads,debug,oft_stack_disabled,use_petsc,test_run,nparts, &
+  use_gpu,gpu_min_size
 !---Initialize MPI
 oft_main_thread=.TRUE.
 #ifdef HAVE_MPI
@@ -285,6 +289,7 @@ INQUIRE(file=oft_env%ifile,exist=rst)
 IF(.NOT.rst)CALL oft_abort('Input file does not exist.','oft_init',__FILE__)
 !---Read in node options
 test_run=.FALSE.
+use_gpu=.FALSE.
 OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
 READ(io_unit,runtime_options,IOSTAT=ierr)
 CLOSE(io_unit)
@@ -308,6 +313,9 @@ IF(use_petsc)THEN
   CALL oft_finalize()
 #endif
 END IF
+#ifndef OFT_GPU
+IF(use_gpu)CALL oft_abort('Not compiled with GPU offload support','oft_init',__FILE__)
+#endif
 !---Set run timer
 start_time=omp_get_wtime()
 #ifdef OFT_PROFILE
@@ -345,6 +353,8 @@ oft_env%ppn=ppn
 oft_env%debug=debug
 oft_env%test_run=test_run
 oft_env%nparts=nparts
+oft_env%use_gpu=use_gpu
+oft_env%gpu_min_size=gpu_min_size
 oft_indent=""
 #ifdef HAVE_MPI
 IF(oft_env%ppn>1)THEN
@@ -395,6 +405,7 @@ IF(use_petsc)THEN
 ELSE
   WRITE(*,'(A)')    'Linear Algebra backend: native'
 END IF
+IF(oft_env%use_gpu)WRITE(*,'(A)') 'GPU offload backend:    '//OFT_GPU_BACKEND
   WRITE(*,*)
   WRITE(*,'(A)')    '#----------------------------------------------'
   WRITE(*,*)

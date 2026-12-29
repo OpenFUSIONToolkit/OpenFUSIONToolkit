@@ -98,6 +98,9 @@ def run_OFT(command, nproc, timeout, return_stdout=False, expect_abort=None):
             return True, std_out
         else:
             return True
+    if expect_abort != 'Not compiled with GPU offload support' and \
+            std_err.find('Not compiled with GPU offload support') > -1:
+        pytest.skip("Not compiled with GPU offload")
     if std_out.find('SKIP TEST') > -1:
         pytest.skip("Configuration not supported")
         if return_stdout:
