@@ -1135,9 +1135,6 @@ class GEQDSKEquilibrium:
         ]}
         contour_data = []
 
-        dpsi_arr = np.abs(np.gradient(psi_levels))
-
-        Bp2_vol = 0.0
         for k in range(nc):
             pn = psi_N_levels[k]
             F_k = float(F_interp(pn))
@@ -1282,9 +1279,6 @@ class GEQDSKEquilibrium:
                 if gk in geo_k:
                     geo_arrays[gk][k] = geo_k[gk]
 
-            Bpl = np.sum(Bp_mod * dl * 2 * np.pi)
-            Bp2_vol += Bpl * dpsi_arr[k]
-
         # Fix q on axis by quadratic extrapolation
         if psi_N_levels[0] == 0 and nc > 3:
             x = psi_N_levels[1:4]
@@ -1295,6 +1289,17 @@ class GEQDSKEquilibrium:
             x = psi_N_levels[1:3]
             y = avg["q"][1:3]
             avg["q"][0] = y[0] - (y[1] - y[0]) / (x[1] - x[0]) * x[0]
+
+        # dV/dpsi on axis is finite (V ~ psi - psi_axis). The poloidal field is linear there, so the integral of dl/Bp
+        # over a surface tends to the period 2 pi/sqrt(det(grad Bp)) of a field line around the axis
+        det_axis = (
+            Br_interp.ev(Z0, R0, dy=1) * Bz_interp.ev(Z0, R0, dx=1)
+            - Br_interp.ev(Z0, R0, dx=1) * Bz_interp.ev(Z0, R0, dy=1)
+        )
+        if psi_N_levels[0] == 0 and det_axis > 0:
+            avg["vp"][0] = (
+                np.sign(np.sum(avg["vp"])) * (2.0 * np.pi) ** (2.0 - cc["exp_Bp"]) / np.sqrt(det_axis)
+            )
 
         # Fix near-axis geometry
         if psi_N_levels[0] == 0 and nc > 2:
@@ -1338,7 +1343,8 @@ class GEQDSKEquilibrium:
             ) / (2.0 * np.pi)
         )
 
-        # Internal inductance
+        # Internal inductance (dV/dpsi carries the 2 pi of psi in Wb, so this holds in every COCOS)
+        Bp2_vol = np.abs(integrate.trapezoid(avg["vp"] * avg["Bp**2"], psi_arr))
         ip = self.Ip
         r_0 = self.R_center if self.R_center else R0
 
@@ -1479,7 +1485,8 @@ class GEQDSKEquilibrium:
         `Jt_GS` is the companion \f$\langle J_t\rangle\f$ analytic form used by
         `j_tor_averaged_direct`.  `Jt` and `Jt/R_num` are the numerical
         counterparts computed from \f$\nabla\times B/\mu_0\f$ on the contour,
-        retained for cross-checks.
+        retained for cross-checks.  `vp` is \f$dV/d\psi\f$ in the units of the
+        g-file's \f$\psi\f$; its value on axis comes from the field gradient.
         '''
         self._trace_surfaces()
         return self._cache["avg"]
