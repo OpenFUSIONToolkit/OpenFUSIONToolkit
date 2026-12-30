@@ -17,7 +17,8 @@
 !! - Solve the same system with a direct solve of the full distributed system (`dist_lu`),
 !!   then check refactorization against a fresh factorization after small and large changes
 !!   in matrix values (same pattern), and after changing the sparsity pattern (distributed runs)
-!!   or requesting a full refactorization (serial runs)
+!!   or requesting a full refactorization (serial runs). On periodic grids, also check that
+!!   the factors from a full refactorization are reused by the next solve
 !! - Solve the same system using the LU or ILU solver directly as the preconditioner
 !!   (`direct_pre`, without block-Jacobi)
 !! - Serial runs of the above on a grid with periodic directions (set by `ref_per` in
@@ -222,8 +223,8 @@ ELSE
   linv_pre_lu%distributed=dist_lu
   linv_pre_lu%single_prec=single_prec
   linv_pre_lu%row_perm=row_perm
-  !---Distributed factorization must perform full setup even if not requested
-  IF(dist_lu.AND.(oft_env%nprocs>1))CALL linv_pre_lu%update(.FALSE.)
+  !---First factorization must perform full setup even if not requested
+  IF(dist_lu)CALL linv_pre_lu%update(.FALSE.)
   SELECT CASE(sol_type)
     CASE(1)
       linv_pre_lu%package='super'
@@ -291,6 +292,9 @@ IF(dist_lu)THEN
     CALL scale_entries(lag_rep,lop_native,13,0.9d0)
     CALL linv_pre_lu%update(.TRUE.)
     CALL check_lu(linv_pre_lu,lop,v)
+    !---The new factors must be kept until the next update (periodic grids only, as some
+    !---packages also use the current matrix values to refine solutions on other grids)
+    IF(ANY(lop_native%i_map(1:lop_native%ni)%per))CALL check_reuse(linv_pre_lu,lop_native,v)
   END IF
   !---New pattern: drop a symmetric subset of off-diagonal entries (distributed only), which
   !---must be detected automatically as local factorizations require `update(.TRUE.)`
@@ -483,4 +487,38 @@ CALL x%delete
 CALL x_ref%delete
 DEALLOCATE(x,x_ref)
 END SUBROUTINE check_lu
+!---------------------------------------------------------------------------------
+! Check that the first solve after a full refactorization reuses its factors: a change of the
+! matrix values without a call to `update` must not affect the solution
+!---------------------------------------------------------------------------------
+SUBROUTINE check_reuse(lu,A,b)
+CLASS(oft_lusolver), INTENT(inout) :: lu
+CLASS(oft_native_matrix), INTENT(inout) :: A
+CLASS(oft_vector), INTENT(inout) :: b
+INTEGER(i4) :: i
+REAL(r8) :: err,xnorm
+CLASS(oft_vector), POINTER :: x,x_ref
+CALL b%new(x)
+CALL b%new(x_ref)
+!---Start from a solver with current factors, regardless of the updates before
+CALL lu%apply(x,b)
+CALL lu%update(.TRUE.)
+CALL lu%apply(x_ref,b)
+DO i=1,A%nnz
+  A%M(i)=2.d0*A%M(i)
+END DO
+CALL lu%apply(x,b)
+DO i=1,A%nnz
+  A%M(i)=0.5d0*A%M(i)
+END DO
+xnorm=SQRT(x_ref%dot(x_ref))
+CALL x%add(1.d0,-1.d0,x_ref)
+err=SQRT(x%dot(x))
+IF(oft_env%head_proc)WRITE(*,'(A,ES11.3)')'Factor reuse relative diff      = ',err/xnorm
+!---A new factorization would halve the solution
+IF(err>1.d-3*xnorm)CALL oft_abort("Matrix was factored again without an update","check_reuse",__FILE__)
+CALL x%delete
+CALL x_ref%delete
+DEALLOCATE(x,x_ref)
+END SUBROUTINE check_reuse
 END PROGRAM test_native_bjacobi

@@ -164,6 +164,9 @@ TYPE, PUBLIC :: oft_nksolver
   CLASS(oft_solver), POINTER :: J_inv => NULL() !< Jacobian inverse solver
   class(oft_solver_bc), pointer :: bc => NULL() !< Boundary condition
   PROCEDURE(oft_update_jacobian), POINTER, NOPASS :: J_update => NULL() !< Jacobian update subroutine
+  !> Jacobian update subroutine that is also given \f$ M(x^n) \f$, so that it does not have to
+  !! evaluate it again (optional, used in place of `J_update` if set)
+  PROCEDURE(oft_update_jacobian_fval), POINTER, NOPASS :: J_update_fval => NULL()
 CONTAINS
   !> Solve non-linear system
   PROCEDURE :: apply => nksolver_apply
@@ -399,6 +402,14 @@ ABSTRACT INTERFACE
     IMPORT oft_vector
     CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Needs docs
   END SUBROUTINE oft_update_jacobian
+  !------------------------------------------------------------------------------
+  !> Update Jacobian with a new solution, for which the function value is known
+  !------------------------------------------------------------------------------
+  SUBROUTINE oft_update_jacobian_fval(a,fa)
+    IMPORT oft_vector
+    CLASS(oft_vector), TARGET, INTENT(inout) :: a !< New linearization point
+    CLASS(oft_vector), TARGET, INTENT(inout) :: fa !< Result of applying the metric matrix to `a`, before the RHS and BCs are applied
+  END SUBROUTINE oft_update_jacobian_fval
 END INTERFACE
 !---Make classes and prototypes public
 PUBLIC native_cg_solver_cast, native_gmres_solver_cast
@@ -1465,7 +1476,7 @@ subroutine nksolver_apply(self,u,g)
 class(oft_nksolver), intent(inout) :: self !< Solver object
 class(oft_vector), intent(inout) :: u !< Guess (input), Solution (output)
 class(oft_vector), intent(inout) :: g !< RHS (input), Residual (output)
-class(oft_vector), pointer :: v
+class(oft_vector), pointer :: v,fval
 logical :: pm_save
 integer(i4) :: i,its
 real(r8) :: res,resp,uu,sback
@@ -1498,6 +1509,8 @@ IF(.NOT.ASSOCIATED(self%du))THEN
   CALL u%new(self%du)
 END IF
 CALL u%new(v)
+NULLIFY(fval)
+IF(ASSOCIATED(self%J_update_fval))CALL u%new(fval)
 self%lits=0
 self%nlits=-1
 self%cits=1
@@ -1514,6 +1527,7 @@ outer: do i=0,its
     if(oft_env%head_proc)CALL mytimer%tick
     !---Compute current residual
     call self%A%apply(u,v)
+    IF(ASSOCIATED(fval))CALL fval%copy(v) ! Keep value at current iterate for Jacobian update
     call v%add(1.d0,-1.d0,g)
     IF(ASSOCIATED(self%bc))call self%bc%apply(v)
     res=clamp_nonneg(v%dot(v))
@@ -1539,13 +1553,17 @@ outer: do i=0,its
   IF(SQRT(res)<self%atol.AND.i>0)EXIT
   IF(SQRT(res/uu)<self%rtol.AND.i>0)EXIT
   !---Update jacobian
-  IF(MOD(i,self%up_freq)==0.AND.ASSOCIATED(self%J_update))THEN
+  IF(MOD(i,self%up_freq)==0.AND.(ASSOCIATED(self%J_update).OR.ASSOCIATED(self%J_update_fval)))THEN
     if(oft_env%head_proc)CALL mytimer%tick
     IF(self%ew_forcing)THEN
       self%J_inv%rtol=rtol_save
       self%J_inv%atol=atol_save
     END IF
-    CALL self%J_update(u)
+    IF(ASSOCIATED(self%J_update_fval))THEN
+      CALL self%J_update_fval(u,fval)
+    ELSE
+      CALL self%J_update(u)
+    END IF
     IF(self%ew_forcing)THEN
       rtol_save=self%J_inv%rtol
       atol_save=self%J_inv%atol
@@ -1607,6 +1625,10 @@ END IF
 self%nlits=i
 CALL v%delete
 DEALLOCATE(v)
+IF(ASSOCIATED(fval))THEN
+  CALL fval%delete
+  DEALLOCATE(fval)
+END IF
 DEBUG_STACK_POP
 end subroutine nksolver_apply
 !------------------------------------------------------------------------------
@@ -1621,6 +1643,7 @@ END IF
 IF(ASSOCIATED(self%A))NULLIFY(self%A)
 IF(ASSOCIATED(self%J_inv))NULLIFY(self%J_inv)
 IF(ASSOCIATED(self%J_update))NULLIFY(self%J_update)
+IF(ASSOCIATED(self%J_update_fval))NULLIFY(self%J_update_fval)
 IF(ASSOCIATED(self%bc))NULLIFY(self%bc)
 end subroutine nksolver_delete
 !------------------------------------------------------------------------------

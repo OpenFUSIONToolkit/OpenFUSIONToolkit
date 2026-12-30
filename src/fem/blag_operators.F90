@@ -777,7 +777,9 @@ CALL y%borrow_local(yloc,OFT_ACCESS_ACCUMULATE)
 call z%set(0.d0)
 CALL z%borrow_local(zloc,OFT_ACCESS_ACCUMULATE)
 !---Operator integration loop
-!$omp parallel default(firstprivate) shared(field,xloc,yloc,zloc) private(vloc,det)
+! NVHPC workaround: `lag_rep` is shared, as nvfortran (26.5 and 26.9) breaks private polymorphic pointers:
+! method calls use the declared type and the code can overwrite other variables of the thread
+!$omp parallel default(firstprivate) shared(field,lag_rep,xloc,yloc,zloc) private(vloc,det)
 allocate(j(lag_rep%nce),vloc(lag_rep%nce,3))
 !$omp do schedule(static) ordered
 do i=1,lag_rep%mesh%nc
@@ -838,7 +840,9 @@ NULLIFY(xloc)
 call x%set(0.d0)
 CALL x%borrow_local(xloc,OFT_ACCESS_ACCUMULATE)
 !---Operator integration loop
-!$omp parallel default(firstprivate) shared(field,xloc,vmesh) private(det)
+! NVHPC workaround: `lag_rep` is shared, as nvfortran (26.5 and 26.9) breaks private polymorphic pointers:
+! method calls use the declared type and the code can overwrite other variables of the thread
+!$omp parallel default(firstprivate) shared(field,lag_rep,xloc,vmesh) private(det)
 allocate(j(lag_rep%nce))
 !$omp do schedule(guided)
 do i=1,lag_rep%mesh%nc
