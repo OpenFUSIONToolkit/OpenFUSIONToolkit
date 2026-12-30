@@ -130,7 +130,7 @@ the plasma source and the plasma integrals (current, stored energy, volume, ...)
 - `lcfs_rule = 1` (default): cut-cell quadrature, described below.
 - `lcfs_rule = 0`: point test. The integrals are evaluated at the quadrature points of each cell in the plasma region,
   and a point contributes only if it lies inside the LCFS (\f$ \psi > \psi_{LCFS} \f$ and on the plasma side of the
-  X-point half-planes). This was the only rule in earlier versions.
+  X-point half-planes). This was the only rule in v26.9 and earlier.
 
 With the point test, when the pressure gradient or the current density is finite at the LCFS (for example pedestal
 profiles from reconstructions), the assembled source changes by a finite amount whenever a quadrature point crosses
@@ -163,16 +163,10 @@ holds it fixed.
 The continuum problem is unchanged; only the integration over the cells crossed by the LCFS differs, by the mesh's own
 boundary discretization error. Converged results therefore differ slightly between the two rules (on the meshes
 tested 1e-5 to 1e-3 relative in stored energy and q; in q95 a median of 2e-4 and up to 5e-3); `lcfs_rule = 0`
-reproduces results of earlier versions. Not changed: point evaluations of fields and profiles (`get_field_eval`,
+restores the rule of v26.9 and earlier (see \ref doc_gs_main_versions). Not changed: point evaluations of fields and profiles (`get_field_eval`,
 `get_jtor_plasma`) and the pointwise pressure fit constraint. Changes of the plasma topology remain discontinuous with either quadrature: an
 X-point appearing or a change of the active X-point, a switch between diverted and limited plasmas, and the choice of
 the O-point between two maxima of nearly equal flux.
-
-To reproduce results of earlier versions:
-```
-mygs.settings.lcfs_rule = 0
-mygs.update_settings()
-```
 
 ### Negative quadrature weights {#doc_gs_main_lcfs_weights}
 Some weights of the cut-cell quadrature can be negative. This does not affect the use of TokaMaker, but matters for code
@@ -212,6 +206,122 @@ equilibrium source, with everything that must match it (such as the linearized p
 **New code:** anyone adding a call to `gs_plasma_cell_quad` should decide which of the two rules the integrand needs. Of the
 present calls only those for the plasma inertia use `nonneg`. The others sum over cells, mostly with smooth integrands: on the
 ITER test case the choice of rule changes the global quantities and the loop voltage by less than 1E-8 (relative).
+
+\section doc_gs_main_anderson Anderson acceleration of the nonlinear iteration
+The nonlinear Grad-Shafranov solve (\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.solve "solve()") is a
+fixed-point (Picard) iteration \f$ x_{k+1} = G(x_k) \f$: each iteration computes the plasma source from the current
+flux, solves the linear problem for the new flux (fitting coil currents, scale factors and eddy currents to the
+targets and constraints) and under-relaxes the result, \f$ x_{k+1} = x_k + \beta f_k \f$ with the residual
+\f$ f_k = G(x_k) - x_k \f$ and \f$ \beta = 1 - \f$ `urf`. By default this iteration is accelerated with Anderson
+acceleration (Anderson 1965; type-II, Fang and Saad 2009, Walker and Ni 2011), which combines the last `aa_depth`
+iterations:
+\f[
+x_{k+1} = x_k + \beta f_k - \sum_{i=1}^{m} \alpha_i \left( \Delta x_i + \beta \Delta f_i \right),
+\qquad \alpha = \arg\min_\alpha \left\| f_k - \sum_{i=1}^{m} \alpha_i \Delta f_i \right\|_2 ,
+\f]
+where \f$ \Delta x_i \f$ and \f$ \Delta f_i \f$ are the differences between successive iterates and residuals and
+\f$ m \le \f$ `aa_depth`. The coefficients minimize the residual of the combination of earlier iterates, linearized
+about them, which extrapolates where the plain iteration converges slowly.
+
+\note Anderson acceleration is on by default (`aa_depth = 5`). v26.12 and earlier used the plain under-relaxed Picard
+iteration (`aa_depth = 0`, see \ref doc_gs_main_versions).
+
+\subsection doc_gs_main_anderson_settings Settings
+The relevant \ref OpenFUSIONToolkit.TokaMaker._core.tokamaker_settings "TokaMaker settings" can be changed at any time,
+taking effect after a call to \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.update_settings "update_settings()".
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `aa_depth` | 5 | Number of previous iterations combined (integer from 0 to 10); 0 uses the plain under-relaxed Picard iteration. Larger depths give little further improvement. The maximum is the parameter `gs_aa_max_depth` in `grad_shaf.F90`, which can be changed before compiling |
+| `urf` | 0.2 | Under-relaxation factor: weight kept on the previous flux in a plain Picard step. With acceleration it sets the mixing of the newest Picard update (weight \f$ 1 - \f$ `urf`), and it is used as before for the first iterations and wherever acceleration is not used |
+| `nl_tol` | \f$ 10^{-6} \f$ | Absolute tolerance on the residual of the nonlinear solve, unchanged |
+| `maxits` | 40 | Maximum number of nonlinear iterations, unchanged |
+
+\subsection doc_gs_main_anderson_details When acceleration is used
+ - The first two iterations of each solve are plain (under-relaxed) Picard steps, and the change from the initial
+   guess is not used, as the initial guess is generally not consistent with the targets (eg. coil currents are refit
+   in the first iteration).
+ - Fields from the previous iteration that the next update depends on (the wall eddy flux when shape targets are used
+   with time dependence, and the vacuum flux when hard O-point targets are used) are accelerated together with the
+   flux. The accelerated values are used only in the fit of the next iteration: the convergence check and the outputs
+   use the fields of the current coil and eddy currents, so the returned flux is consistent with the returned
+   currents. With `mode = 0` (\f$ F' \f$ profiles) the \f$ FF' \f$ source is quadratic in the \f$ F' \f$ scale, which
+   is then also accelerated. Other scalars carried over from the previous iteration are not accelerated: the
+   \f$ FF' \f$ scale with a diamagnetic flux target and `mode = 1`, and the toroidal flux of profiles given on
+   toroidal flux.
+ - Plain Picard steps are taken, and the history is discarded, while O-point targets are ramped (the first 6
+   iterations), while the step toward a diamagnetic flux target is limited, while the toroidal flux map is stale and
+   while a profile is iterated from its own state of the previous iteration (eg. the sawtooth reset of the bootstrap
+   current profile in \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.solve_bootstrap "solve_bootstrap()", until it
+   is frozen).
+ - The single frozen-source step of \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.lin_solve "lin_solve()" (used by
+   linearized reconstruction fits) is not accelerated, as it has no earlier iterations to combine.
+ - Fixed-boundary solves without an F offset (`F0 = 0`) are eigenvalue problems: the flux is normalized every
+   iteration and the eigenvalue is carried by the \f$ FF' \f$ scale. The plain Picard iteration is always used for them.
+ - If the least-squares problem cannot be solved or an accelerated update is not finite (an overflowing
+   extrapolation), the history is discarded and the plain Picard step is taken instead; the number of such steps is
+   printed at the end of the solve if `pm` is set.
+
+\subsection doc_gs_main_anderson_convergence Which equilibria the solve can reach
+The plain Picard iteration converges only to equilibria that are stable fixed points of its own update: a
+perturbation along any direction in which the update amplifies the error grows from one iteration to the next. The
+most important such direction is the vertical (\f$ n = 0 \f$) instability of an elongated plasma with fixed coil
+currents. Free-boundary solves that hold the coil currents fixed (no shape or position targets, no vertical
+stability coil) can therefore fail, drift or lose the plasma with the plain iteration, even though the equilibrium
+exists and a solver using a different method (eg. Newton's method) finds it. Shape or position targets usually avoid
+this, as the coil currents are refit in every iteration and act as vertical control.
+
+Where the plain iteration converges, the accelerated iteration generally finds the same equilibrium. It can also
+converge where the plain iteration does not, including to equilibria that are vertically unstable with fixed coils.
+These are valid solutions of the Grad-Shafranov equation, but a converged solve is therefore not evidence of
+vertical stability; use
+\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.compute_linear_stability "compute_linear_stability()" to assess it
+(see \ref doc_gs_main_stab, including how a plasma past the ideal-wall limit can look stable without `mass_density`).
+
+The same applies to time-dependent solves (\ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.set_psi_dt "set_psi_dt()"),
+each of which is an implicit (backward Euler) step. With fixed coils and no vertical control the step amplifies an
+unstable mode with growth rate \f$ \gamma \f$ by \f$ 1/(1 - \gamma \Delta t) \f$, which correctly approximates the
+growth only for \f$ \gamma \Delta t \ll 1 \f$. For \f$ \Delta t > 1/\gamma \f$ the factor changes sign, and for
+\f$ \Delta t > 2/\gamma \f$ its magnitude also falls below one, so the step damps the instability and a vertically
+unstable plasma can appear stationary.
+The plain iteration usually fails for such steps, while the accelerated iteration can converge, so the time step must
+be chosen well below the growth time to follow the instability.
+
+Acceleration can also fail where the plain iteration converges, when the early iterations are far from linear and the
+extrapolation loses the plasma: for example from a poor initial guess, or at a very low toroidal field (edge safety
+factor well below one). If a solve fails with acceleration, try `aa_depth = 0`, or start from a converged equilibrium
+closer to the target.
+
+\subsection doc_gs_main_anderson_results Effect on results and performance
+As `nl_tol` is an absolute tolerance on the residual, a solve stops at a point within the tolerance of the converged
+equilibrium, and which point depends on the iteration used. Results therefore differ slightly from those of the plain
+iteration (and of earlier versions); the difference is noticeable only when `nl_tol` is loose compared to the flux
+scale of the problem. Tightening `nl_tol` reduces it, at a much smaller cost than with the plain iteration.
+
+Over the TokaMaker examples (free- and fixed-boundary, time-dependent, reconstruction, pulse-design and bootstrap
+workflows), acceleration reduces the total number of nonlinear iterations by about 40%, and gains most for slowly
+converging solves and tight tolerances. No solve that converged with the plain iteration failed with acceleration.
+Each iteration adds a few vector operations per stored iteration, a few percent of the cost of an iteration.
+
+References:
+ - D. G. Anderson, "Iterative procedures for nonlinear integral equations", J. ACM 12, 547 (1965).
+ - H. Fang and Y. Saad, "Two classes of multisecant methods for nonlinear acceleration", Numer. Linear Algebra Appl.
+   16, 197 (2009).
+ - H. F. Walker and P. Ni, "Anderson acceleration for fixed-point iterations", SIAM J. Numer. Anal. 49, 1715 (2011).
+
+\section doc_gs_main_versions Reproducing results of earlier versions
+Changes in the nonlinear solve between versions change converged results slightly (within the nonlinear tolerance,
+or the boundary discretization error of the mesh). The closest match to earlier versions is given by:
+ - v26.12: the plain Picard iteration, `aa_depth = 0` (\ref doc_gs_main_anderson).
+ - v26.9 and earlier: also the point test for the plasma integrals at the LCFS, `lcfs_rule = 0`
+   (\ref doc_gs_main_lcfs).
+
+Other changes to the solver between versions can still separate the results. For example, for v26.9 and earlier:
+```
+mygs.settings.aa_depth = 0
+mygs.settings.lcfs_rule = 0
+mygs.update_settings()
+```
 
 \section doc_gs_main_stab Linear stability
 \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker_equilibrium.compute_linear_stability "compute_linear_stability()"

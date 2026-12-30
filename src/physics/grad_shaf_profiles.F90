@@ -1961,6 +1961,7 @@ CALL torflux_set_bounds(self,gseq%plasma_bounds)
 dpsi=ABS(gseq%plasma_bounds(2)-gseq%plasma_bounds(1))
 IF(.NOT.((dpsi>0.d0).AND.(dpsi<HUGE(dpsi))))RETURN ! No closed surfaces to map
 CALL self%phi_rep%update(gseq)
+self%lagged_state=self%phi_rep%lagged_state ! Seen by gs_solve through the wrapper (eg. bootstrap sawtooth reset)
 self%ndofs=self%phi_rep%ndofs
 IF(self%val)CALL phi_wrap_build_fint(self)
 END SUBROUTINE phi_wrap_update

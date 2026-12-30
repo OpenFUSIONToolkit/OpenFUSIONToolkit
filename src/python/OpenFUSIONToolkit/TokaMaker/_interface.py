@@ -22,6 +22,7 @@ class tokamaker_settings_cstruct(c_struct):
                 ("mode", c_int),
                 ("trace_type", c_int),
                 ("lcfs_rule", c_int),
+                ("aa_depth", c_int),
                 ("urf", c_double),
                 ("nl_tol", c_double),
                 ("rmin", c_double),
