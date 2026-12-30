@@ -228,12 +228,15 @@ END TYPE strumpack_struc
 !! ordering of the last full factorization, and its row permutation if there is one. Rows
 !! and columns are always scaled anew. cuDSS only pivots within blocks: if pivots are too
 !! small and `row_perm` is set, the analysis is repeated with a row permutation (matching and
-!! scaling), which is then kept until the next full factorization. A new pattern is detected
-!! automatically.
+!! scaling), which is then kept until the next full factorization or until more pivots are too
+!! small with it than at first. A new pattern is detected automatically.
 !------------------------------------------------------------------------------
 TYPE :: cudss_struc
   LOGICAL :: verbose = .FALSE. !< Print factor size, memory use and times?
-  REAL(r8) :: amax = 0.d0 !< Largest magnitude in the last factored matrix
+  !> Values of the last factored matrix (the matrix may be changed without a new factorization) [nnz]
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: vals
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: row_scale !< Scale factors for rows of the last factored matrix [nr]
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: col_scale !< Scale factors for columns of the last factored matrix [nr]
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< cuDSS solver handle
   TYPE(C_PTR) :: owner = C_NULL_PTR !< Address of the structure that created `f_factors`
 END TYPE cudss_struc
@@ -855,6 +858,15 @@ INTERFACE
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success, see @ref cudss_check)
   END SUBROUTINE oft_cudss_sgssv
 !------------------------------------------------------------------------------
+!> Factors by which rows and columns of the last matrix factored by a cuDSS solver were multiplied
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_cudss_scales(f_factors,row_scale,col_scale) BIND(C,NAME="oft_cudss_scales_c")
+  IMPORT c_ptr, c_double
+  TYPE(c_ptr), VALUE, INTENT(in) :: f_factors !< cuDSS solver handle
+  REAL(c_double), INTENT(inout) :: row_scale(*) !< Factors for rows [n]
+  REAL(c_double), INTENT(inout) :: col_scale(*) !< Factors for columns [n]
+  END SUBROUTINE oft_cudss_scales
+!------------------------------------------------------------------------------
 !> Size, memory use and accumulated times of a cuDSS solver
 !------------------------------------------------------------------------------
   SUBROUTINE oft_cudss_stats(f_factors,stats) BIND(C,NAME="oft_cudss_stats_c")
@@ -960,7 +972,7 @@ LOGICAL :: graph_changed
 REAL(r4) :: r4_dummy(1)
 REAL(r4), ALLOCATABLE, DIMENSION(:) :: mat_vals_r4
 REAL(r4), ALLOCATABLE, DIMENSION(:,:) :: vals_r4
-REAL(r8) :: sol_scale,amax
+REAL(r8) :: sol_scale
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: b_scale
 REAL(r8), POINTER, DIMENSION(:) :: csc_vals,vtmp
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: mat_vals !< Matrix values (`M` or `Mfull`, contiguous: passed to explicit-shape arguments without copies)
@@ -1486,12 +1498,7 @@ CASE("superd")
       END IF
       CALL cudss_check('Factorization',ierr)
       CALL cudss_claim(self%cudss_struct)
-      amax=0.d0
-      !$omp parallel do reduction(max:amax) if(.NOT.omp_in_parallel())
-      DO i=1,A_native%nnz
-        amax=MAX(amax,ABS(mat_vals(i)))
-      END DO
-      self%cudss_struct%amax=amax
+      CALL cudss_keep_matrix(self%cudss_struct,A_native,mat_vals)
       IF(mode==1)CALL lu_key_set(self%cudss_key,A_native)
       IF(self%cudss_struct%verbose)CALL cudss_report(self%cudss_struct,A_native%nr,A_native%nnz)
       self%refactor=.FALSE.
@@ -1517,7 +1524,7 @@ CASE("superd")
     END IF
     CALL cudss_check('Solve',ierr)
     IF(.NOT.self%factor_single)THEN
-      CALL cudss_check_singular(self%cudss_struct,A_native,mat_vals,nrhs,b,vals)
+      CALL cudss_check_singular(self%cudss_struct,A_native,nrhs,b,vals)
       DEALLOCATE(b)
     END IF
 #else
@@ -1596,7 +1603,7 @@ IF(self%factor_single)THEN
   DEALLOCATE(vals_r4,b_scale)
 #ifdef HAVE_CUDSS
   IF((TRIM(self%package)=='cudss').AND.self%iter_refine)THEN
-    CALL cudss_refine_fp32(self,A_native,mat_vals,nrhs,b,vals)
+    CALL cudss_refine_fp32(self,A_native,nrhs,b,vals)
     DEALLOCATE(b)
   END IF
 #endif
@@ -1911,6 +1918,29 @@ SELECT CASE(info)
 END SELECT
 END SUBROUTINE cudss_check
 !------------------------------------------------------------------------------
+!> Keep the values and scale factors of a matrix that was just factored by cuDSS
+!!
+!! Solutions are compared to this matrix and not to the current one, as factors may be used
+!! after the matrix has changed (eg. a preconditioner that is only updated now and then).
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_keep_matrix(cstruct,A_native,mat_vals)
+TYPE(cudss_struc), INTENT(inout) :: cstruct !< cuDSS information
+CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix
+REAL(r8), CONTIGUOUS, INTENT(in) :: mat_vals(:) !< Matrix values
+INTEGER(i4) :: i
+IF(ALLOCATED(cstruct%vals))THEN
+  IF((SIZE(cstruct%vals)/=A_native%nnz).OR.(SIZE(cstruct%row_scale)/=A_native%nr)) &
+    DEALLOCATE(cstruct%vals,cstruct%row_scale,cstruct%col_scale)
+END IF
+IF(.NOT.ALLOCATED(cstruct%vals))ALLOCATE(cstruct%vals(A_native%nnz),cstruct%row_scale(A_native%nr), &
+  cstruct%col_scale(A_native%nr))
+!$omp parallel do if(.NOT.omp_in_parallel())
+DO i=1,A_native%nnz
+  cstruct%vals(i)=mat_vals(i)
+END DO
+CALL oft_cudss_scales(cstruct%f_factors,cstruct%row_scale,cstruct%col_scale)
+END SUBROUTINE cudss_keep_matrix
+!------------------------------------------------------------------------------
 !> Stop if double-precision solutions from cuDSS show that the matrix is singular
 !!
 !! cuDSS does not report singular matrices: small pivots are replaced, or kept if they are just
@@ -1918,15 +1948,18 @@ END SUBROUTINE cudss_check
 !! and do not satisfy the equations at all. The residual is only computed for large solutions
 !! and if pivots were replaced.
 !! A solution that exists in spite of a singular matrix is accepted.
+!!
+!! All sizes are those of the scaled system that was factored, whose largest entries are about 1
+!! in each row and column. Otherwise round-off in equations with large units could exceed the
+!! whole right hand side of the others.
 !------------------------------------------------------------------------------
-SUBROUTINE cudss_check_singular(cstruct,A_native,mat_vals,nrhs,b,x)
+SUBROUTINE cudss_check_singular(cstruct,A_native,nrhs,b,x)
 TYPE(cudss_struc), INTENT(in) :: cstruct !< cuDSS information
-CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix
-REAL(r8), CONTIGUOUS, INTENT(in) :: mat_vals(:) !< Matrix values
+CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix (only its structure is used)
 INTEGER(i4), INTENT(in) :: nrhs !< Number of RHS
 REAL(r8), CONTIGUOUS, INTENT(in) :: b(:,:) !< Right hand sides
 REAL(r8), CONTIGUOUS, INTENT(in) :: x(:,:) !< Solutions
-REAL(r8), PARAMETER :: max_growth = 1.d12 !< Size of `A*x` relative to `b` from which to compute the residual
+REAL(r8), PARAMETER :: max_growth = 1.d12 !< Size of `x` relative to `b` from which to compute the residual
 REAL(r8), PARAMETER :: max_resid = 1.d-1 !< Residual relative to `b` of a meaningless solution
 INTEGER(i4) :: i,j,k
 REAL(r8) :: tmp,bmax,xmax,rmax,stats(12)
@@ -1935,17 +1968,17 @@ DO k=1,nrhs
   bmax=0.d0
   xmax=0.d0
   DO i=1,A_native%nr
-    bmax=MAX(bmax,ABS(b(i,k)))
-    xmax=MAX(xmax,ABS(x(i,k)))
+    bmax=MAX(bmax,ABS(b(i,k))*cstruct%row_scale(i))
+    xmax=MAX(xmax,ABS(x(i,k))/cstruct%col_scale(i))
   END DO
-  IF((cstruct%amax*xmax<=max_growth*bmax).AND.(stats(4)==0.d0))CYCLE
+  IF((xmax<=max_growth*bmax).AND.(stats(4)==0.d0))CYCLE
   rmax=0.d0
   DO i=1,A_native%nr
     tmp=b(i,k)
     DO j=A_native%kr(i),A_native%kr(i+1)-1
-      tmp=tmp-mat_vals(j)*x(A_native%lc(j),k)
+      tmp=tmp-cstruct%vals(j)*x(A_native%lc(j),k)
     END DO
-    rmax=MAX(rmax,ABS(tmp))
+    rmax=MAX(rmax,ABS(tmp)*cstruct%row_scale(i))
   END DO
   IF(rmax>max_resid*bmax)CALL cudss_check('Solve',3)
 END DO
@@ -1970,13 +2003,21 @@ TYPE(cudss_struc), TARGET, INTENT(inout) :: cstruct !< cuDSS information
 cstruct%owner=C_LOC(cstruct)
 END SUBROUTINE cudss_claim
 !------------------------------------------------------------------------------
+!> Free the copy of the factored matrix, and end the ownership of the cuDSS handle
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_forget_matrix(cstruct)
+TYPE(cudss_struc), INTENT(inout) :: cstruct !< cuDSS information
+IF(ALLOCATED(cstruct%vals))DEALLOCATE(cstruct%vals,cstruct%row_scale,cstruct%col_scale)
+cstruct%owner=C_NULL_PTR
+END SUBROUTINE cudss_forget_matrix
+!------------------------------------------------------------------------------
 !> Return a copy of an initialized solver to its uninitialized state, without freeing
 !! anything that belongs to the original (GPU data and the locally-owned submatrix)
 !------------------------------------------------------------------------------
 SUBROUTINE cudss_reset_copy(self)
 CLASS(oft_lusolver), INTENT(inout) :: self !< Solver object
 self%cudss_struct%f_factors=C_NULL_PTR
-self%cudss_struct%owner=C_NULL_PTR
+CALL cudss_forget_matrix(self%cudss_struct)
 CALL lu_key_reset(self%cudss_key)
 NULLIFY(self%A_slice)
 self%initialized=.FALSE.
@@ -2010,12 +2051,12 @@ END SUBROUTINE cudss_report
 !! cuDSS computes residuals in the precision of the matrix, which cannot improve on FP32
 !! accuracy, so they are computed here in double precision on the host. Each right hand
 !! side is refined until its residual stops falling by at least a factor of 2, and a
-!! correction that makes it larger is undone.
+!! correction that makes it larger is undone. As in double precision, the solution is that of
+!! the factored matrix, even if the matrix has changed since then.
 !------------------------------------------------------------------------------
-SUBROUTINE cudss_refine_fp32(self,A_native,mat_vals,nrhs,b,x)
+SUBROUTINE cudss_refine_fp32(self,A_native,nrhs,b,x)
 CLASS(oft_lusolver), INTENT(inout) :: self !< Solver object
-CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix
-REAL(r8), CONTIGUOUS, INTENT(in) :: mat_vals(:) !< Matrix values
+CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix (only its structure is used)
 INTEGER(i4), INTENT(in) :: nrhs !< Number of RHS
 REAL(r8), CONTIGUOUS, INTENT(in) :: b(:,:) !< Right hand sides
 REAL(r8), CONTIGUOUS, INTENT(inout) :: x(:,:) !< Solutions
@@ -2047,7 +2088,7 @@ DO step=0,max_steps
       DO i=1,A_native%nr
         tmp=b(i,k)
         DO j=A_native%kr(i),A_native%kr(i+1)-1
-          tmp=tmp-mat_vals(j)*x(A_native%lc(j),k)
+          tmp=tmp-self%cudss_struct%vals(j)*x(A_native%lc(j),k)
         END DO
         r(i)=tmp
         rnorm=MAX(rnorm,ABS(tmp))
@@ -2221,7 +2262,7 @@ SELECT CASE(TRIM(self%init_package))
     mode=4
     ivals=0; rvals=0.d0
     CALL oft_cudss_dgssv(mode,0,0,0,rvals,ivals,ivals,rvals,1,self%cudss_struct%f_factors,0,0,0,ierr)
-    self%cudss_struct%owner=C_NULL_PTR
+    CALL cudss_forget_matrix(self%cudss_struct)
     CALL lu_key_reset(self%cudss_key)
 #endif
 #ifdef HAVE_MKL

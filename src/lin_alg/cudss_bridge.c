@@ -54,6 +54,7 @@ typedef struct {
     double *row_scale, *col_scale; /* Scale factors for the last matrix (powers of 2) */
     int factored;               /* Are there usable factors? */
     int nperturbed;             /* Number of replaced pivots in the last factorization */
+    int nperturbed_new;         /* Same, for the first factorization with the current matching */
     cudaStream_t stream;
     cudssHandle_t handle;
     cudssConfig_t config;
@@ -425,9 +426,12 @@ static int setup_factors(cudss_factors_t *f, int refactor, int n, int nnz, const
         TRY( analyze(f, n, nnz, values, colind, rowptr, 0) );
     }
     TRY( factor(f, values, refactor) );
-    if ( f->nperturbed > 0 && row_perm && !f->matching ) {
+    /* An existing matching is only replaced if it has become worse since it was computed, as some
+       pivots may be too small with any matching */
+    if ( row_perm && f->nperturbed > ( f->matching ? f->nperturbed_new : 0 ) ) {
         TRY( analyze(f, n, nnz, values, colind, rowptr, 1) );
         TRY( factor(f, values, 0) );
+        f->nperturbed_new = f->nperturbed;
     }
     return INFO_OK;
 }
@@ -487,7 +491,8 @@ static int cudss_call(int iopt, int single, int n, int nnz, int nrhs, const void
 *      = 1, analyze and factor a matrix (new pattern)
 *      = 2, solve with the existing factors
 *      = 3, factor new values with the same pattern, reusing the analysis (and its
-*           matching, if any, unless `row_perm` has changed)
+*           matching, if any) unless `row_perm` has changed or more pivots have to be
+*           replaced than before
 *      = 4, free all storage
 *
 * values, colind, rowptr (input)
@@ -524,6 +529,15 @@ void oft_cudss_sgssv_c(int iopt, int n, int nnz, int nrhs, float *values, int *c
                        int node_rank, int *info) {
     #pragma omp critical (oft_cudss)
     *info = cudss_call(iopt, 1, n, nnz, nrhs, values, colind, rowptr, b, ldb, f_factors, refine, row_perm, node_rank);
+}
+
+/* Factors by which rows and columns of the last factored matrix were multiplied [n] */
+void oft_cudss_scales_c(const cudss_factors_t *f, double *row_scale, double *col_scale) {
+    if ( !f || !f->row_scale || !f->col_scale ) return;
+    for (int i = 0; i < f->n; ++i) {
+        row_scale[i] = f->row_scale[i];
+        col_scale[i] = f->col_scale[i];
+    }
 }
 
 /*

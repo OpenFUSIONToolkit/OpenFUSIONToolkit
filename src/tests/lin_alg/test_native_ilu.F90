@@ -64,7 +64,9 @@
 !!   and same preconditioned vector up to rounding, over repeated full factorizations.
 !! - 12: Direct LU solver with cuDSS ("cudss") on local matrices built directly: refactoring
 !!   after value, pattern and size changes, several right hand sides, single-precision (FP32)
-!!   factors with refinement, copies, package changes and use from several threads.
+!!   factors with refinement, copies, package changes and use from several threads. Usable
+!!   solutions are not rejected as those of a singular matrix (rows with very different units,
+!!   matrix changed after the factorization), and an outdated row permutation is replaced.
 !! - 13: cuDSS with a singular matrix (aborts).
 !!
 !! Cases 7, 8 and 11, and case 2 or 3 with `ilu_pkg='super'`, print `SKIP TEST` without SuperLU,
@@ -217,6 +219,10 @@ SELECT CASE(case_id)
     CALL test_super_concurrent()
   CASE(12)
     CALL test_cudss_refactor()
+    CALL test_cudss_units()
+    CALL test_cudss_lagged()
+    CALL test_cudss_rematch(.FALSE.)
+    CALL test_cudss_rematch(.TRUE.)
     CALL test_cudss_fp32()
     CALL test_cudss_copy(.FALSE.)
     CALL test_cudss_copy(.TRUE.)
@@ -2328,6 +2334,151 @@ DEALLOCATE(rhs)
 CALL free_mat(A2)
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_cudss_refactor
+! Rows with very different units and right hand sides that are not scaled with them (as for a
+! preconditioner): round-off in the large rows exceeds the right hand side, but each equation
+! is satisfied to round-off
+SUBROUTINE test_cudss_units()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_lusolver) :: lu
+REAL(r8) :: r,rabs,res
+INTEGER(i4) :: i,j
+A=>make_grid(12,1.d0)
+DO i=1,A%nr
+  DO j=A%kr(i),A%kr(i+1)-1
+    A%M(j)=A%M(j)*10.d0**(16*MOD(i,2)-8)
+  END DO
+END DO
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+CALL fill_rhs(g)
+lu%package='cudss'
+lu%A=>A
+CALL lu%apply(u,g)
+res=0.d0
+DO i=1,A%nr
+  r=g%v(i)
+  rabs=ABS(r)
+  DO j=A%kr(i),A%kr(i+1)-1
+    r=r-A%M(j)*u%v(A%lc(j))
+    rabs=rabs+ABS(A%M(j)*u%v(A%lc(j)))
+  END DO
+  res=MAX(res,ABS(r)/rabs)
+END DO
+CALL check('cuDSS: badly scaled rows, RHS not scaled',res<1.d-12)
+CALL lu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_units
+! Factors used after the matrix has changed (lagged preconditioner): the solution is still that
+! of the factored matrix. In double precision the matrix is nearly singular, so that the
+! solution is large enough to be checked
+SUBROUTINE test_cudss_lagged()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_lusolver) :: lu
+REAL(r8), PARAMETER :: shift = 1.d-12
+REAL(r8), ALLOCATABLE :: vals(:)
+INTEGER(i4) :: i,j,k
+A=>make_grid(8,1.d0)
+DO i=1,A%nr
+  DO j=A%kr(i),A%kr(i+1)-1
+    A%M(j)=-1.d0
+    IF(A%lc(j)==i)A%M(j)=REAL(A%kr(i+1)-A%kr(i)-1,r8)+shift
+  END DO
+END DO
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+g%v=1.d0
+lu%package='cudss'
+lu%A=>A
+DO k=1,2
+  u%v=0.d0
+  CALL lu%apply(u,g)
+  CALL check('cuDSS: lagged factors',ALL(ABS(u%v*shift-1.d0)<0.1d0))
+  A%M=-A%M
+END DO
+CALL lu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+!---Single precision with refinement
+A=>make_grid(12,1.d0)
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+CALL fill_rhs(g)
+lu%single_prec=.TRUE.
+lu%iter_refine=.TRUE.
+lu%A=>A
+ALLOCATE(vals(A%nnz))
+vals=A%M
+DO k=1,2
+  u%v=0.d0
+  CALL lu%apply(u,g)
+  A%M=vals
+  CALL check('cuDSS FP32: lagged factors, refined',rel_resid(A,u%v,g%v)<1.d-13)
+  DO i=1,A%nnz
+    A%M(i)=A%M(i)*(1.d0+0.2d0*SIN(REAL(i,r8)))
+  END DO
+END DO
+CALL lu%delete
+DEALLOCATE(vals)
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_lagged
+! Large entries that move between updates with the same pattern: those of a grid matrix with its
+! rows shifted cyclically, which need a row permutation, then those of the grid matrix itself,
+! for which that permutation is useless, and back. (With the rows in reverse order instead, each
+! row and the one it is exchanged with have the same combined pattern, and pivoting within the
+! blocks of cuDSS is enough)
+SUBROUTINE test_cudss_rematch(single)
+LOGICAL, INTENT(in) :: single
+INTEGER(i4), PARAMETER :: shift = 5
+TYPE(oft_native_matrix), POINTER :: A,C
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_lusolver) :: lu
+INTEGER(i4) :: i,j,k,l,n
+INTEGER(i4), ALLOCATABLE :: kr(:),lc(:)
+REAL(r8), ALLOCATABLE :: row(:,:),vals(:,:)
+LOGICAL, ALLOCATABLE :: used(:)
+CHARACTER(LEN=1) :: tag
+A=>make_grid(12,1.d0); n=A%nr
+!---Values of both matrices on their combined pattern
+ALLOCATE(kr(n+1),lc(2*A%nnz),vals(2*A%nnz,2),row(n,2),used(n))
+k=0
+kr(1)=1
+DO i=1,n
+  row=0.d0
+  used=.FALSE.
+  j=MOD(i+shift-1,n)+1
+  DO l=A%kr(j),A%kr(j+1)-1
+    row(A%lc(l),1)=A%M(l)
+    used(A%lc(l))=.TRUE.
+  END DO
+  DO l=A%kr(i),A%kr(i+1)-1
+    row(A%lc(l),2)=A%M(l)
+    used(A%lc(l))=.TRUE.
+  END DO
+  DO j=1,n
+    IF(.NOT.used(j))CYCLE
+    k=k+1
+    lc(k)=j
+    vals(k,:)=row(j,:)
+  END DO
+  kr(i+1)=k+1
+END DO
+C=>make_matrix(n,kr,lc(1:k),vals(1:k,1))
+u=>make_vec(n); g=>make_vec(n)
+CALL fill_rhs(g)
+lu%package='cudss'
+lu%single_prec=single
+lu%A=>C
+DO l=1,3
+  C%M=vals(1:k,2-MOD(l,2))
+  CALL lu%update(.FALSE.)
+  u%v=0.d0
+  CALL lu%apply(u,g)
+  WRITE(tag,'(I1)')l
+  CALL check('cuDSS: large entries moved, step '//tag, &
+    rel_resid(C,u%v,g%v)<MERGE(1.d-4,1.d-10,single))
+END DO
+CALL lu%delete
+DEALLOCATE(kr,lc,vals,row,used)
+CALL free_mat(A); CALL free_mat(C); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_rematch
 ! Matrix with the rows of another one in reverse order
 FUNCTION make_reversed(A) RESULT(B)
 TYPE(oft_native_matrix), INTENT(in) :: A

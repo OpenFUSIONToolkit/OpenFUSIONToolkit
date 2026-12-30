@@ -102,7 +102,8 @@ The matrix and vectors stay on the CPU and are copied for each factorization and
 faster with other packages. MPI tasks on a node share its GPUs in turn if `ppn` is set to the number of tasks
 per node; otherwise all of them use the first GPU. A refactorization with an unchanged pattern reuses the
 ordering. cuDSS only pivots within blocks and replaces pivots that are too small. If this happens and `row_perm`
-is set, the analysis is repeated with a row permutation, which can take much longer than all other steps.
+is set, the analysis is repeated with a row permutation, which can take much longer than all other steps. The
+permutation is kept for refactorizations and is only computed again if it leaves more small pivots than at first.
 cuDSS does not report singular matrices: OFT stops if a solution is not finite or, in double precision, does not
 satisfy the equations. With `single_prec` other singular matrices are not detected.
 
