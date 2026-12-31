@@ -843,7 +843,7 @@ IF(PRESENT(parent))THEN
     END DO
     DEALLOCATE(fc)
   END IF
-  !---
+  !---Get outward normals from parent cells to orient boundary faces
   ALLOCATE(fn(3,self%nc))
   DO i=1,self%nc
     j=INT(self%parent%lf(i),4)
@@ -858,7 +858,6 @@ IF(PRESENT(parent))THEN
     END DO
     f=f/REAL(self%cell_np,8)
     CALL parent%snormal(k, ind, f, fn(:,i))
-    fn(:,i)=-fn(:,i)
   END DO
   !
   call bmesh_areas(self,fn)

@@ -467,7 +467,7 @@ REAL(r8), INTENT(in) :: eta_plasma !< Plasma resistivity for damping term (negat
 REAL(r8), OPTIONAL, INTENT(in) :: rho_prof(:,:) !< Mass density profile [2,n] (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3])
 REAL(r8), OPTIONAL, INTENT(in) :: grad_floor !< Floor for \f$ |\nabla \psi| \f$, relative to its plasma maximum
 LOGICAL, OPTIONAL, INTENT(in) :: flux_constraint !< Constrain \f$ \int_P \delta\psi / R dA = 0 \f$ over the plasma? (default: false)
-INTEGER(i4), OPTIONAL, INTENT(out) :: ierr !< Error flag (0: success, 1: eigensolver error, 2: no plasma for the flux constraint, 3: flux constraint singular at this shift)
+INTEGER(i4), OPTIONAL, INTENT(out) :: ierr !< Error flag (0: success, 1: eigensolver error, 2: no plasma for the flux constraint, 3: flux constraint singular at this shift, 4: no plasma for the bounding flux terms)
 #ifdef HAVE_ARPACK
 CLASS(oft_matrix), POINTER :: lhs_mat,rhs_mat,mass_mat
 CLASS(oft_vector), POINTER :: eig_vec
@@ -509,7 +509,14 @@ sigma_plasma=0.d0
 IF(eta_plasma>0.d0)sigma_plasma=1.d0/eta_plasma
 ! Profile and constraint are not allocated, and so not present in the call, when they are not used
 CALL build_linearized(eig_mfop,lhs_mat,rhs_mat,eig_mfop%gs_equil%psi,omega,include_bounds,sigma_plasma, &
-  mass_mat=mass_mat,rho_prof=rho_loc,grad_floor=gfloor,con_vals=con_vals)
+  mass_mat=mass_mat,rho_prof=rho_loc,grad_floor=gfloor,con_vals=con_vals,ierr=ierr_loc)
+IF(ierr_loc/=0)THEN ! No plasma for the bounding flux terms (matrices are not built)
+  eigs=-1.d99
+  eig_vecs=0.d0
+  CALL eig_mfop%delete()
+  IF(PRESENT(ierr))ierr=4
+  RETURN
+END IF
 IF(do_mass)THEN
   wrapper=>wrap_inertia
   wrap_inertia%sigma=omega
@@ -1156,19 +1163,41 @@ CALL active_tMaker_td%mfmat%update(a)
 !CALL active_tMaker_td%adv_solver%update(.TRUE.)
 END SUBROUTINE tMaker_td_mfnk_update
 !------------------------------------------------------------------------------
+!> Get the nodes and basis function values that interpolate \f$ \psi \f$ to a point
+!!
+!! If no cell is found for the point, valid node indices with zero weight are returned
+!------------------------------------------------------------------------------
+SUBROUTINE eval_point_weights(lag_rep,pt,nodes,weights)
+CLASS(oft_scalar_bfem), INTENT(in) :: lag_rep !< Lagrange FE representation for \f$ \psi \f$
+REAL(r8), INTENT(in) :: pt(2) !< Location of the point
+INTEGER(i4), INTENT(inout) :: nodes(:) !< Nodes of the cell containing the point [lag_rep%nce]
+REAL(r8), INTENT(out) :: weights(:) !< Basis function values at the point [lag_rep%nce]
+INTEGER(i4) :: cell,jc
+REAL(r8) :: ftmp(3)
+nodes=1
+weights=0.d0
+cell=0
+CALL bmesh_findcell(lag_rep%mesh,cell,pt,ftmp)
+IF(cell<=0)RETURN
+CALL lag_rep%ncdofs(cell,nodes)
+DO jc=1,lag_rep%nce
+  CALL oft_blag_eval(lag_rep,cell,jc,ftmp,weights(jc))
+END DO
+END SUBROUTINE eval_point_weights
+!------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------
 subroutine build_jop(self,mat,a)
 class(oft_tmaker_td_mfop), target, intent(inout) :: self
 class(tMaker_td_mat), intent(inout) :: mat
 class(oft_vector), target, intent(inout) :: a
-integer(i4) :: i,m,jr,jc,cell
+integer(i4) :: i,m,jr,jc
 integer(i4), allocatable :: j(:)
-real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),gs_source,ftmp(3)
+real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),gs_source
 real(r8) :: psi_lim,psi_max,psi_tmp,max_tmp,lim_tmp,psi_norm,vcont_val
 real(r8), allocatable :: rop(:),lop(:,:),lim_loc(:),ax_loc(:)
 real(r8), allocatable :: lim_weights(:),ax_weights(:)
-logical :: curved,in_bounds
+logical :: curved,in_bounds,has_plasma
 real(r8), pointer, dimension(:) :: pol_vals,rhs_vals
 REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
 REAL(r8), POINTER, DIMENSION(:,:) :: qpts
@@ -1218,20 +1247,16 @@ IF(self%gs_device%ncoils>0)THEN
 END IF
 CALL self%gs_equil%psi%restore_local(pol_vals(1:self%gs_equil%psi%n))
 CALL gs_update_bounds(self%gs_equil,track_opoint=.TRUE.)
-allocate(lim_weights(lag_rep%nce))
-cell=0
-CALL bmesh_findcell(mesh,cell,self%gs_equil%lim_point,ftmp)
-call lag_rep%ncdofs(cell,mat%lim_nodes)
-do jc=1,lag_rep%nce ! Loop over degrees of freedom
-  call oft_blag_eval(lag_rep,cell,jc,ftmp,lim_weights(jc))
-end do
-allocate(ax_weights(lag_rep%nce))
-cell=0
-CALL bmesh_findcell(mesh,cell,self%gs_equil%o_point,ftmp)
-call lag_rep%ncdofs(cell,mat%ax_nodes)
-do jc=1,lag_rep%nce ! Loop over degrees of freedom
-  call oft_blag_eval(lag_rep,cell,jc,ftmp,ax_weights(jc))
-end do
+psi_norm=self%gs_equil%plasma_bounds(2)-self%gs_equil%plasma_bounds(1)
+has_plasma=(psi_norm>0.d0)
+allocate(lim_weights(lag_rep%nce),ax_weights(lag_rep%nce))
+IF(has_plasma)THEN
+    CALL eval_point_weights(lag_rep,self%gs_equil%lim_point,mat%lim_nodes,lim_weights)
+    CALL eval_point_weights(lag_rep,self%gs_equil%o_point,mat%ax_nodes,ax_weights)
+ELSE ! The limiter point may not be set: use valid nodes with zero weight
+    mat%lim_nodes=1; lim_weights=0.d0
+    mat%ax_nodes=1; ax_weights=0.d0
+END IF
 ! !---
 ! self%gs_eq%psi=>a !psi_sol
 ! CALL gs_update_bounds(self%gs_eq)
@@ -1245,7 +1270,6 @@ end do
 ! WRITE(*,*)mat%lim_node
 self%F%plasma_bounds=self%gs_equil%plasma_bounds
 self%P%plasma_bounds=self%gs_equil%plasma_bounds
-psi_norm=self%gs_equil%plasma_bounds(2)-self%gs_equil%plasma_bounds(1)
 !---Rule for the plasma integrals at the LCFS, as in the residual (apply_mfop)
 CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
 !------------------------------------------------------------------------------
@@ -1260,7 +1284,7 @@ ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 !$omp do schedule(static)
 !ordered
 do i=1,mesh%nc
-    IF(mesh%reg(i)/=1)CYCLE ! Plasma terms only (vacuum and conductor terms are in vac_op)
+    IF((mesh%reg(i)/=1).OR.(.NOT.has_plasma))CYCLE ! Plasma terms only (vacuum and conductor terms are in vac_op)
     !---Get local to global DOF mapping
     call lag_rep%ncdofs(i,j)
     !---Get local reconstructed operators
@@ -1282,7 +1306,7 @@ do i=1,mesh%nc
                 + self%f_scale*0.5d0*self%F%fpp(psi_tmp))
             END IF
         END IF
-        IF(gs_source==0.d0)CYCLE ! No plasma here (psi_norm may be zero without a plasma)
+        IF(gs_source==0.d0)CYCLE ! No plasma here
         !---Compute local matrix contributions
         do jr=1,lag_rep%nce
             ax_loc(jr) = ax_loc(jr) + &
@@ -1391,7 +1415,8 @@ end subroutine build_vac_op
 !! even where \f$ K \f$ is stable. The signed rule gives such directions in the cells at an X-point, where
 !! \f$ 1/|\nabla \psi_0|^2 \f$ varies strongly (see \ref doc_gs_main_lcfs_weights).
 !------------------------------------------------------------------------------
-subroutine build_linearized(self,lhs_mat,rhs_mat,a,sigma,include_bounds,sigma_plasma,mass_mat,rho_prof,grad_floor,con_vals)
+subroutine build_linearized(self,lhs_mat,rhs_mat,a,sigma,include_bounds,sigma_plasma,mass_mat,rho_prof,grad_floor, &
+  con_vals,ierr)
 class(oft_tmaker_td_mfop), intent(inout) :: self !< Time-dependent operator holding the equilibrium
 class(oft_matrix), pointer, intent(inout) :: rhs_mat !< Conductivity matrix \f$ M_{\sigma} \f$ (must be unallocated)
 class(oft_matrix), pointer, intent(inout) :: lhs_mat !< Shifted operator (must be unallocated)
@@ -1403,9 +1428,10 @@ class(oft_matrix), pointer, optional, intent(inout) :: mass_mat !< Inertia matri
 real(8), optional, intent(in) :: rho_prof(:,:) !< Mass density profile [2,n] (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3])
 real(8), optional, intent(in) :: grad_floor !< Floor for \f$ |\nabla \psi_0| \f$, relative to its maximum in the plasma
 real(8), optional, intent(inout) :: con_vals(:) !< Flux constraint \f$ \int_P \phi_i / R dA \f$ (zeroed on input)
-integer(i4) :: i,m,jr,jc,rowtmp(1),lim_node,ax_node,cell,nnonaxi
+integer(i4), intent(out) :: ierr !< Error flag (0: success, 1: no plasma for the bounding flux terms, matrices are not built)
+integer(i4) :: i,m,jr,jc,rowtmp(1),lim_node,ax_node,nnonaxi
 integer(i4), allocatable :: j(:),bnd_nodes(:)
-real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),eta_source,gs_source,ax_tmp,ftmp(3)
+real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),eta_source,gs_source,ax_tmp
 real(r8) :: psi_lim,psi_max,psi_tmp,max_tmp,lim_tmp,psi_norm,lim_source,ax_source
 real(r8), allocatable :: rop(:),gop(:,:),lhs_vals(:,:),rhs_vals(:,:),lim_loc(:),ax_loc(:)
 real(r8), allocatable :: lim_weights(:),ax_weights(:)
@@ -1434,6 +1460,7 @@ type(oft_timer) :: mytimer
 CLASS(oft_bmesh), POINTER :: smesh
 CLASS(oft_scalar_bfem), POINTER :: lag_rep
 DEBUG_STACK_PUSH
+ierr=0
 smesh=>self%gs_device%mesh
 lag_rep=>self%gs_device%fe_rep
 IF(oft_debug_print(1))THEN
@@ -1455,20 +1482,18 @@ CALL a%get_local(pol_vals)
 self%gs_equil%psi=>a
 ! CALL self%gs_equil%psi%restore_local(pol_vals(1:self%gs_equil%psi%n))
 CALL gs_update_bounds(self%gs_equil,track_opoint=.TRUE.)
+psi_norm=self%gs_equil%plasma_bounds(2)-self%gs_equil%plasma_bounds(1)
+!---The limiter point and O-point are only defined with a plasma
+IF(include_bounds.AND.(.NOT.(psi_norm>0.d0)))THEN
+    ierr=1
+    DEALLOCATE(pol_vals)
+    DEBUG_STACK_POP
+    RETURN
+END IF
 allocate(bnd_nodes(2*lag_rep%nce),lim_weights(lag_rep%nce),ax_weights(lag_rep%nce))
 IF(include_bounds)THEN
-    cell=0
-    CALL bmesh_findcell(smesh,cell,self%gs_equil%lim_point,ftmp)
-    call lag_rep%ncdofs(cell,bnd_nodes(1:lag_rep%nce))
-    do jc=1,lag_rep%nce ! Loop over degrees of freedom
-    call oft_blag_eval(lag_rep,cell,jc,ftmp,lim_weights(jc))
-    end do
-    cell=0
-    CALL bmesh_findcell(smesh,cell,self%gs_equil%o_point,ftmp)
-    call lag_rep%ncdofs(cell,bnd_nodes(lag_rep%nce+1:2*lag_rep%nce))
-    do jc=1,lag_rep%nce ! Loop over degrees of freedom
-    call oft_blag_eval(lag_rep,cell,jc,ftmp,ax_weights(jc))
-    end do
+    CALL eval_point_weights(lag_rep,self%gs_equil%lim_point,bnd_nodes(1:lag_rep%nce),lim_weights)
+    CALL eval_point_weights(lag_rep,self%gs_equil%o_point,bnd_nodes(lag_rep%nce+1:2*lag_rep%nce),ax_weights)
 END IF
 !---
 nnonaxi=self%gs_device%region_info%nnonaxi
@@ -1562,7 +1587,6 @@ END IF
 ! WRITE(*,*)mat%lim_node
 self%F%plasma_bounds=self%gs_equil%plasma_bounds
 self%P%plasma_bounds=self%gs_equil%plasma_bounds
-psi_norm=self%gs_equil%plasma_bounds(2)-self%gs_equil%plasma_bounds(1)
 !------------------------------------------------------------------------------
 ! Operator integration
 !------------------------------------------------------------------------------

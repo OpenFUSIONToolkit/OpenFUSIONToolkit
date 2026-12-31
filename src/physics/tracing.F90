@@ -879,9 +879,11 @@ do
   testc=.TRUE.
   do i=1,n
     j=0
-    !$omp critical
+    ! NVHPC workaround: nvfortran (26.5, 26.9) enters the lock twice, and hangs, if the first
+    ! statement of a critical region assigns a polymorphic pointer
     active_tracer=>tracers(i)%t
     loc_tracer=>tracers(i)%t
+    !$omp critical
     testc=testc.AND.(loc_tracer%status<0)
     if(loc_tracer%status==TRACER_TRACE_READY)then
       IF(test_timeout)THEN

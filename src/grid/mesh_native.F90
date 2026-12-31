@@ -156,9 +156,13 @@ SELECT CASE(dim_sizes(1))
     CALL oft_abort('Invalid cell type','native_load_vmesh',__FILE__)
 END SELECT
 DO i=1,mg_mesh%mgdim
-  CALL mg_mesh%meshes(i)%setup(mesh_native_id)
-  CALL mg_mesh%smeshes(i)%setup(mesh_native_id,.TRUE.)
-  mg_mesh%meshes(i)%bmesh=>mg_mesh%smeshes(i)
+  ! NVHPC workaround: setup is called through pointers, as nvfortran (26.9) can use the size of the
+  ! declared type to locate an element if a method is called on a polymorphic array element directly
+  mesh=>mg_mesh%meshes(i)
+  smesh=>mg_mesh%smeshes(i)
+  CALL mesh%setup(mesh_native_id)
+  CALL smesh%setup(mesh_native_id,.TRUE.)
+  mesh%bmesh=>smesh
 END DO
 CALL multigrid_level(mg_mesh,1)
 mesh=>mg_mesh%meshes(1)
@@ -354,7 +358,9 @@ SELECT CASE(dim_sizes(1))
     CALL oft_abort('Invalid cell type','native_load_smesh',__FILE__)
 END SELECT
 DO i=1,mg_mesh%mgdim
-  CALL mg_mesh%smeshes(i)%setup(mesh_native_id,.FALSE.)
+  ! NVHPC workaround: setup is called through pointers (see above)
+  smesh=>mg_mesh%smeshes(i)
+  CALL smesh%setup(mesh_native_id,.FALSE.)
 END DO
 CALL multigrid_level(mg_mesh,1)
 smesh=>mg_mesh%smeshes(1)

@@ -988,16 +988,23 @@ end subroutine multigrid_base_popcc
 subroutine multigrid_reset(mg_mesh)
 type(multigrid_mesh), intent(inout) :: mg_mesh
 integer(i4) :: i,level,io_unit
+class(oft_mesh), pointer :: mesh
+class(oft_bmesh), pointer :: smesh
 NULLIFY(mg_mesh%mesh,mg_mesh%smesh)
 IF(ASSOCIATED(mg_mesh%smeshes))THEN
   DO i=1,mg_mesh%mgmax
-    CALL mg_mesh%smeshes(i)%delete()
+    ! NVHPC workaround: delete is called through pointers, as nvfortran (26.9) can use the size of the
+    ! declared type to locate an element if a method is called on a polymorphic array element directly
+    smesh=>mg_mesh%smeshes(i)
+    CALL smesh%delete()
   END DO
   DEALLOCATE(mg_mesh%smeshes)
 END IF
 IF(ASSOCIATED(mg_mesh%meshes))THEN
   DO i=1,mg_mesh%mgmax
-    CALL mg_mesh%meshes(i)%delete()
+    ! NVHPC workaround: delete is called through pointers (see above)
+    mesh=>mg_mesh%meshes(i)
+    CALL mesh%delete()
   END DO
   DEALLOCATE(mg_mesh%meshes)
 END IF

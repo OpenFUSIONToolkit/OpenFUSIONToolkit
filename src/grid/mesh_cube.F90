@@ -84,9 +84,13 @@ IF(mesh_type==1)THEN
   allocate(oft_tetmesh::mg_mesh%meshes(mg_mesh%mgdim))
   allocate(oft_trimesh::mg_mesh%smeshes(mg_mesh%mgdim))
   DO i=1,mg_mesh%mgdim
-    CALL mg_mesh%meshes(i)%setup(mesh_cube_id)
-    CALL mg_mesh%smeshes(i)%setup(mesh_cube_id,.TRUE.)
-    mg_mesh%meshes(i)%bmesh=>mg_mesh%smeshes(i)
+    ! NVHPC workaround: setup is called through pointers, as nvfortran (26.9) can use the size of the
+    ! declared type to locate an element if a method is called on a polymorphic array element directly
+    mesh=>mg_mesh%meshes(i)
+    smesh=>mg_mesh%smeshes(i)
+    CALL mesh%setup(mesh_cube_id)
+    CALL smesh%setup(mesh_cube_id,.TRUE.)
+    mesh%bmesh=>smesh
   END DO
   CALL multigrid_level(mg_mesh,1)
   mesh=>mg_mesh%meshes(1)
@@ -148,9 +152,12 @@ ELSE
   allocate(oft_hexmesh::mg_mesh%meshes(mg_mesh%mgdim))
   allocate(oft_quadmesh::mg_mesh%smeshes(mg_mesh%mgdim))
   DO i=1,mg_mesh%mgdim
-    CALL mg_mesh%meshes(i)%setup(mesh_cube_id)
-    CALL mg_mesh%smeshes(i)%setup(mesh_cube_id,.TRUE.)
-    mg_mesh%meshes(i)%bmesh=>mg_mesh%smeshes(i)
+    ! NVHPC workaround: setup is called through pointers (see above)
+    mesh=>mg_mesh%meshes(i)
+    smesh=>mg_mesh%smeshes(i)
+    CALL mesh%setup(mesh_cube_id)
+    CALL smesh%setup(mesh_cube_id,.TRUE.)
+    mesh%bmesh=>smesh
   END DO
   CALL multigrid_level(mg_mesh,1)
   mesh=>mg_mesh%meshes(1)
@@ -437,7 +444,9 @@ ELSE
   allocate(oft_quadmesh::mg_mesh%smeshes(mg_mesh%mgdim))
 END IF
 DO i=1,mg_mesh%mgdim
-  CALL mg_mesh%smeshes(i)%setup(mesh_cube_id,.FALSE.)
+  ! NVHPC workaround: setup is called through pointers (see above)
+  smesh=>mg_mesh%smeshes(i)
+  CALL smesh%setup(mesh_cube_id,.FALSE.)
 END DO
 CALL multigrid_level(mg_mesh,1)
 smesh=>mg_mesh%smeshes(1)

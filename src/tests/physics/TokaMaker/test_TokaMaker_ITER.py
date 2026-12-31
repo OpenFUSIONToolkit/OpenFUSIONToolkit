@@ -150,6 +150,12 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
                     vac_eq.compute_linear_stability(1.E2,2,False,**kwargs)
                 except Exception as err:
                     vac_errors += ('requires a plasma' in str(err))
+            # Neither can the bounding flux terms, here for a flux without an O-point
+            mygs.set_psi(1.E-3*mygs.r[:,1])
+            try:
+                mygs.compute_linear_stability(1.E2,2,True)
+            except Exception as err:
+                vac_errors += ('Bounding flux terms require a plasma' in str(err))
             mp_q.put([{'gamma': gamma_real.real, 'gamma_unconstrained': gamma_uncon.real, 'gamma_ib': gamma_ib,
                        'gamma_heavy': gamma_heavy.real[:1], 'heavy_freq': abs(gamma_heavy.imag[1:3]),
                        'gamma_prof': gamma_prof.real[:1],
@@ -179,12 +185,14 @@ def run_ITER_case(mesh_resolution,fe_orders,test_type,helicity,mp_q):
             mygs.set_isoflux(None)
             # Ten steps per e-folding time of the instability, run for one e-folding time
             dt = 0.1/abs(growth_rates[0])
-            mygs.setup_td(dt,1.E-13,1.E-11)
+            mygs.setup_td(dt,1.E-13,1.E-11,pre_plasma=(test_type == 'stab_pre'))
             sim_time = 0.0
+            lin_its = 0
             for i in range(10):
-                sim_time, _, _, _, _ = mygs.step_td(sim_time,dt)
+                sim_time, _, _, lin_step, _ = mygs.step_td(sim_time,dt)
+                lin_its += lin_step
             psi1 = mygs.get_psi(False)
-            mp_q.put([{'gamma': growth_rates[:5], 'nl_change': np.linalg.norm(psi1-psi0)}])
+            mp_q.put([{'gamma': growth_rates[:5], 'nl_change': np.linalg.norm(psi1-psi0), 'lin_its': lin_its}])
             oftpy_dump_cov()
             return
         if test_type == 'ifile_theta':
@@ -530,6 +538,16 @@ def test_ITER_stability(order):
 
 
 @pytest.mark.coverage
+def test_ITER_td_pre_plasma():
+    '''Plasma terms in the preconditioner of the time-dependent solver (`pre_plasma=True`) must not change the solution,
+    but must reduce the number of (outer) linear iterations'''
+    results = mp_run(run_ITER_case,(1.0,(2,),'stab',1.0),timeout=90)
+    results_pre = mp_run(run_ITER_case,(1.0,(2,),'stab_pre',1.0),timeout=90)
+    assert validate_dict(results_pre,{'nl_change': results[0]['nl_change']})
+    assert results_pre[0]['lin_its'] < results[0]['lin_its']
+
+
+@pytest.mark.coverage
 @pytest.mark.parametrize("order", (2,3))
 def test_ITER_stability_inertia(order):
     '''Linearized axisymmetric stability of the ITER equilibrium with plasma inertia from motion normal to the
@@ -537,8 +555,8 @@ def test_ITER_stability_inertia(order):
     the massless system with the constraint (with and without the bounding-flux terms), a large uniform density
     (with an oscillating pair), and a density profile peaked on axis, which must give a warning. Also checks the flux
     constraint on the eigenvectors, that the deprecated `damping_scale` gives a warning, and that invalid inputs and a
-    constraint without a plasma are rejected. The heavy cases are regression values (the oscillation frequency differs
-    by 2% between orders 2 and 3)'''
+    constraint or bounding-flux terms without a plasma are rejected. The heavy cases are regression values (the
+    oscillation frequency differs by 2% between orders 2 and 3)'''
     exp_dict = {
         'gamma': [12.352, -1.3082, -3.2102, -5.1198, -5.6185],
         'gamma_unconstrained': [12.3620, -1.83981, -3.41613, -5.12470, -6.53393],
@@ -561,7 +579,7 @@ def test_ITER_stability_inertia(order):
     assert results[0]['flux_net'] < 1.E-2
     assert results[0]['ib_diff'] < 1.E-4
     assert results[0]['bad_inputs'] == 9
-    assert results[0]['vac_errors'] == 2
+    assert results[0]['vac_errors'] == 3
 
 
 @pytest.mark.coverage

@@ -30,4 +30,6 @@
 
 #define OFT_HDF5_WAIT @OFT_HDF5_WAIT@
 
+#define OFT_GPU_BACKEND '@OFT_GPU_BACKEND@'
+
 #endif
