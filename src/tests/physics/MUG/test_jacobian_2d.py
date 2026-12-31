@@ -5,6 +5,7 @@
 #------------------------------------------------------------------------------
 # MUG tests: consistency of the 2D xMHD approximate Jacobian with the nonlinear residual (planar and
 # cylindrical geometry, compressible and incompressible models), and input checks of the 2D driver
+import math
 import os
 import sys
 import re
@@ -50,6 +51,8 @@ oft_in_template = """
 
 # Largest allowed relative difference between Jacobian and finite-difference products
 JAC_TOL = 1.E-6
+# Largest allowed relative difference between products with and without collapsed rows, or from rebuilding (round-off)
+COLLAPSE_TOL = 1.E-12
 
 
 def jacobian_2d_setup(order, cyl, incomp, b0, check_abort=False, expect_abort=None, check_plot=False,
@@ -76,14 +79,17 @@ def validate_result(result):
     status, std_out = result
     if not status:
         return False
-    match = re.search(r'MAX_REL_DIFF =\s*(\S+)', std_out)
-    if match is None:
-        print('FAILED: maximum relative difference not reported')
-        return False
-    max_diff = float(match.group(1))
-    if max_diff > JAC_TOL:
-        print('FAILED: Jacobian differs from finite-difference derivative ({0:.4E} > {1:.4E})'.format(max_diff, JAC_TOL))
-        return False
+    # Values that are not finite must be rejected explicitly, as any comparison with NaN is false
+    for name, tol in (('MAX_REL_DIFF', JAC_TOL), ('COLLAPSE_REL_DIFF', COLLAPSE_TOL),
+                      ('REBUILD_REL_DIFF', COLLAPSE_TOL)):
+        match = re.search(name + r' =\s*(\S+)', std_out)
+        if match is None:
+            print('FAILED: {0} not reported'.format(name))
+            return False
+        value = float(match.group(1))
+        if not (math.isfinite(value) and 0.0 <= value <= tol):
+            print('FAILED: {0} is invalid or too large ({1:.4E} > {2:.4E})'.format(name, value, tol))
+            return False
     return True
 
 
@@ -117,3 +123,18 @@ def test_cyl_b0_abort():
     status, _ = jacobian_2d_setup(2, True, False, (1.E-2, 0.0, 0.0), check_abort=True,
                                   expect_abort='Only vertical B_0')
     assert status
+
+
+@pytest.mark.parametrize("name,tol", (("MAX_REL_DIFF", JAC_TOL), ("COLLAPSE_REL_DIFF", COLLAPSE_TOL),
+                                      ("REBUILD_REL_DIFF", COLLAPSE_TOL)))
+def test_validate_result(name, tol):
+    '''The checks above accept values up to the tolerance, and reject larger, negative, non-finite and missing values.'''
+    def validate(value):
+        values = {'MAX_REL_DIFF': '0.0', 'COLLAPSE_REL_DIFF': '0.0', 'REBUILD_REL_DIFF': '0.0'}
+        values[name] = value
+        return validate_result((True, '\n'.join('{0} = {1}'.format(*item) for item in values.items())))
+    assert validate('0.0')
+    assert validate(repr(tol))
+    for value in (repr(1.001*tol), '-1.0', 'NaN', 'Inf', '-Inf'):
+        assert not validate(value)
+    assert not validate_result((True, ''))

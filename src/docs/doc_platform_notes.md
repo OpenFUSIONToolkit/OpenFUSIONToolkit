@@ -113,3 +113,7 @@ UMFPACK's internal workspace to roughly 16 GB per factorization. Larger factoriz
 to `build_libs.py` (`-DOFT_UMFPACK_LONG:BOOL=TRUE` in `config_cmake.sh`). The option applies only to
 the UMFPACK library built by `build_libs.py` for OFT's native solvers; it is not available in PETSc
 builds (`--build_petsc=1`), and `build_libs.py` stops with an error if either condition is not met.
+
+PETSc builds also use UMFPACK by default for LU factorization of local matrices, with the same limit. For
+larger factorizations select another package in the solver definition, eg. `<package>superd</package>`
+(see \ref doc_solvers_basic_lu).

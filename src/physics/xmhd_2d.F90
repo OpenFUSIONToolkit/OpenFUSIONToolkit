@@ -124,6 +124,7 @@ TYPE, public :: oft_xmhd_2d_sim
   LOGICAL :: linear = .FALSE. !< Linear mode of the last run, set by the run drivers (`run_lin_simulation` sets T and
                               !< `run_simulation` sets F). Set it before calling `xmhd_2d_plot` without a run
   LOGICAL :: timestep_cn = .FALSE. ! Use Crank-Nicolson timestep
+  LOGICAL :: collapse_bc = .TRUE. !< Store only the diagonal entry for rows of fixed (BC) DOFs in the Jacobian?
   INTEGER(i4) :: nsteps = -1 !< # of timesteps
   INTEGER(i4) :: rst_base = 0 !< starting index of restart files
   INTEGER(i4) :: rst_freq = 10 !< frequency to generate restart files
@@ -157,6 +158,8 @@ TYPE, public :: oft_xmhd_2d_sim
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: T_bc => NULL() !< T BC flag
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: psi_bc => NULL() !< psi BC flag
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: by_bc => NULL() !< by BC flag
+  TYPE(oft_1d_logical) :: own_bc(7) !< BC flag arrays allocated by this object, in field order. All other flags belong
+                                    !< to the FE representation (default BCs) or the caller, and are never freed
   TYPE(oft_fem_comp_type), POINTER :: fe_rep => NULL() !< Finite element representation for solution field
   TYPE(xdmf_plot_file) :: xdmf_plot
   CLASS(oft_vector), POINTER :: u => NULL() !< current solution vector
@@ -171,8 +174,16 @@ TYPE, public :: oft_xmhd_2d_sim
   contains
   !> Setup
   PROCEDURE :: setup => setup
+  !> Create Jacobian matrix for the current boundary conditions
+  PROCEDURE :: setup_jacobian => setup_jacobian
+  !> Get references to the BC flags of all fields
+  PROCEDURE :: get_bc_flags => get_bc_flags
   !> Set default boundary conditions
   PROCEDURE :: setup_bc => setup_bc
+  !> Replace BC flags of all fields with new arrays owned by this object
+  PROCEDURE :: alloc_bc => alloc_bc
+  !> Free BC flags owned by this object and clear references to all others
+  PROCEDURE :: clear_bc => clear_bc
   !> Run simulation
   PROCEDURE :: run_simulation => run_simulation
   !> Run simulation in linear mode
@@ -181,6 +192,8 @@ TYPE, public :: oft_xmhd_2d_sim
   PROCEDURE :: rst_save => rst_save
   !> Load restart file
   PROCEDURE :: rst_load => rst_load
+  !> Delete simulation, deallocating internal storage
+  PROCEDURE :: delete => delete_sim
 END TYPE oft_xmhd_2d_sim
 TYPE(oft_xmhd_2d_sim), POINTER :: current_sim => NULL() !Active 2D MHD simulation
 !------------------------------------------------------------------------------
@@ -274,6 +287,7 @@ ELSE
 END IF
 self%jac_dt=self%dt
 IF(self%timestep_cn)self%jac_dt=self%dt/2.d0
+CALL self%setup_jacobian()
 CALL build_jacobian(self,u)
 pre_jac_dt=self%jac_dt
 IF(self%mfnk)THEN
@@ -501,6 +515,7 @@ ELSE
   build_jacobian=>build_approx_jacobian_comp
 END IF
 self%jac_dt=self%dt
+CALL self%setup_jacobian()
 CALL build_jacobian(self,self%u0)
 !---------------------------------------------------------------------------
 ! Setup linear solver
@@ -1196,6 +1211,7 @@ REAL(r8), POINTER, DIMENSION(:,:) :: vel_weights
 INTEGER(KIND=omp_lock_kind), ALLOCATABLE, DIMENSION(:) :: tlocks
 TYPE(oft_quad_type), POINTER :: quad
 quad=>oft_blagrange%quad
+IF(.NOT.ASSOCIATED(self%jacobian))CALL self%setup_jacobian()
 CALL self%jacobian%zero
 CALL get_field_weights(self,a,n_weights,vel_weights,T_weights,psi_weights,by_weights,psi_vac_weights)
 dt_fac=self%jac_dt
@@ -1869,8 +1885,6 @@ CALL self%fe_rep%vec_create(self%u0)
 !---Create vacuum poloidal flux offset for the psi field (initialized to zero)
 CALL oft_blagrange%vec_create(self%psi_vac)
 CALL self%psi_vac%set(0.d0)
-!---Create Jacobian matrix
-CALL self%fe_rep%mat_create(self%jacobian)
 
 !-- Set material properties not already set
 IF (.NOT. ALLOCATED(self%nu)) THEN
@@ -1912,8 +1926,51 @@ self%nlfun%parent_sim=>self
 end subroutine setup
 
 !---------------------------------------------------------------------------
+!> Create the Jacobian matrix for the current boundary conditions
+!!
+!! Rows of fixed DOFs hold only their diagonal entry (unless `collapse_bc=.FALSE.`), so
+!! this must be called again if any BC flag is changed. The run drivers always do this;
+!! otherwise the matrix is created the first time that the Jacobian is built.
+!---------------------------------------------------------------------------
+SUBROUTINE setup_jacobian(self)
+CLASS(oft_xmhd_2d_sim), INTENT(inout) :: self !< Simulation object
+TYPE(oft_1d_logical) :: bc_flags(7)
+IF(ASSOCIATED(self%jacobian))THEN
+  CALL self%jacobian%delete()
+  DEALLOCATE(self%jacobian)
+END IF
+IF(self%collapse_bc)THEN
+  CALL self%get_bc_flags(bc_flags)
+  CALL self%fe_rep%mat_create(self%jacobian,row_flags=bc_flags)
+ELSE
+  CALL self%fe_rep%mat_create(self%jacobian)
+END IF
+END SUBROUTINE setup_jacobian
+!---------------------------------------------------------------------------
+!> Get references to the BC flags of all fields, in field order (not associated if not set)
+!---------------------------------------------------------------------------
+SUBROUTINE get_bc_flags(self,bc_flags)
+CLASS(oft_xmhd_2d_sim), INTENT(in) :: self !< Simulation object
+TYPE(oft_1d_logical), INTENT(out) :: bc_flags(7) !< BC flags for each field
+INTEGER(i4) :: i
+bc_flags(1)%v=>self%n_bc
+bc_flags(2)%v=>self%velx_bc
+bc_flags(3)%v=>self%vely_bc
+bc_flags(4)%v=>self%velz_bc
+bc_flags(5)%v=>self%T_bc
+bc_flags(6)%v=>self%psi_bc
+bc_flags(7)%v=>self%by_bc
+DO i=1,7
+  IF(ASSOCIATED(bc_flags(i)%v))bc_flags(i)%n=SIZE(bc_flags(i)%v)
+END DO
+END SUBROUTINE get_bc_flags
+
+!---------------------------------------------------------------------------
 !> Set any boundary conditions not already set with default values
 !> Note that default BCs on pressure 
+!!
+!! @note Default flags are owned by this object or the FE representation. To change them, point the
+!! flag (eg. `n_bc`) to a new array and do not deallocate the old one, which is freed by @ref delete_sim
 !---------------------------------------------------------------------------
 subroutine setup_bc(self)
 class(oft_xmhd_2d_sim), intent(inout) :: self
@@ -1922,6 +1979,7 @@ IF(.NOT.ASSOCIATED(self%n_bc))THEN
   !If incompressible the density is not evolved
   IF(self%incomp)THEN
     ALLOCATE(self%n_bc(oft_blagrange%ne))
+    self%own_bc(1)%v=>self%n_bc
     self%n_bc=.TRUE.
   ELSE
     self%n_bc=>oft_blagrange%global%gbe
@@ -1935,12 +1993,11 @@ IF (self%incomp) THEN
   !Only works for single MHD region simulations, must be overwritten if several MHD regions exist
   IF(.NOT.ASSOCIATED(self%T_bc))THEN
     ALLOCATE(self%T_bc(oft_blagrange_p%ne))
+    self%own_bc(5)%v=>self%T_bc
     self%T_bc = .FALSE.
-    DO i=1,oft_blagrange_p%map%nslice
-      IF(oft_blagrange_p%global%le(oft_blagrange_p%map%slice(i))==1)THEN
-        self%T_bc(oft_blagrange_p%map%slice(i)) = .TRUE.
-        EXIT
-      END IF
+    !---Flag all local copies of the node (shared between processes and/or periodic images)
+    DO i=1,oft_blagrange_p%ne
+      IF(oft_blagrange_p%global%le(i)==1)self%T_bc(i) = .TRUE.
     END DO
   END IF
 ELSE
@@ -1949,6 +2006,96 @@ END IF
 IF(.NOT.ASSOCIATED(self%psi_bc))self%psi_bc=>oft_blagrange%global%gbe
 IF(.NOT.ASSOCIATED(self%by_bc))self%by_bc=>oft_blagrange%global%gbe
 end subroutine setup_bc
+!---------------------------------------------------------------------------
+!> Replace the BC flags of all fields with new arrays owned by this object
+!!
+!! Flags are initialized to `.FALSE.` and freed by @ref delete_sim. Must be called after `setup`.
+!---------------------------------------------------------------------------
+SUBROUTINE alloc_bc(self)
+CLASS(oft_xmhd_2d_sim), INTENT(inout) :: self !< Simulation object
+TYPE(oft_1d_logical) :: bc_flags(7)
+INTEGER(i4) :: i
+CALL self%clear_bc()
+ALLOCATE(self%n_bc(self%fe_rep%fields(1)%fe%ne))
+ALLOCATE(self%velx_bc(self%fe_rep%fields(2)%fe%ne))
+ALLOCATE(self%vely_bc(self%fe_rep%fields(3)%fe%ne))
+ALLOCATE(self%velz_bc(self%fe_rep%fields(4)%fe%ne))
+ALLOCATE(self%T_bc(self%fe_rep%fields(5)%fe%ne))
+ALLOCATE(self%psi_bc(self%fe_rep%fields(6)%fe%ne))
+ALLOCATE(self%by_bc(self%fe_rep%fields(7)%fe%ne))
+CALL self%get_bc_flags(bc_flags)
+self%own_bc=bc_flags
+DO i=1,7
+  self%own_bc(i)%v=.FALSE.
+END DO
+END SUBROUTINE alloc_bc
+!---------------------------------------------------------------------------
+!> Free the BC flags owned by this object and clear references to all others
+!---------------------------------------------------------------------------
+SUBROUTINE clear_bc(self)
+CLASS(oft_xmhd_2d_sim), INTENT(inout) :: self !< Simulation object
+INTEGER(i4) :: i
+DO i=1,7
+  IF(ASSOCIATED(self%own_bc(i)%v))DEALLOCATE(self%own_bc(i)%v)
+END DO
+NULLIFY(self%n_bc,self%velx_bc,self%vely_bc,self%velz_bc,self%T_bc,self%psi_bc,self%by_bc)
+END SUBROUTINE clear_bc
+!---------------------------------------------------------------------------
+!> Delete simulation object, deallocating internal storage
+!!
+!! The mesh, a Lagrange representation passed to `setup` (`fe_rep_in`) and any BC flags set
+!! by the caller are not owned by this object and are left intact. FE representations built
+!! by `setup` are deleted, after which a new simulation can be set up. Objects created from
+!! this simulation (eg. vectors from `fe_rep`) must be deleted first.
+!---------------------------------------------------------------------------
+SUBROUTINE delete_sim(self)
+CLASS(oft_xmhd_2d_sim), TARGET, INTENT(inout) :: self !< Simulation object
+DEBUG_STACK_PUSH
+!---Operators
+IF(ASSOCIATED(self%mf_mat))THEN
+  CALL self%mf_mat%delete()
+  DEALLOCATE(self%mf_mat)
+END IF
+IF(ASSOCIATED(self%nlfun))DEALLOCATE(self%nlfun)
+IF(ASSOCIATED(self%mfun))DEALLOCATE(self%mfun)
+IF(ASSOCIATED(self%jacobian))THEN
+  CALL self%jacobian%delete()
+  DEALLOCATE(self%jacobian)
+END IF
+!---Solution fields
+IF(ASSOCIATED(self%u))THEN
+  CALL self%u%delete()
+  DEALLOCATE(self%u)
+END IF
+IF(ASSOCIATED(self%u0))THEN
+  CALL self%u0%delete()
+  DEALLOCATE(self%u0)
+END IF
+IF(ASSOCIATED(self%psi_vac))THEN
+  CALL self%psi_vac%delete()
+  DEALLOCATE(self%psi_vac)
+END IF
+!---Boundary conditions and material properties
+CALL self%clear_bc()
+IF(ALLOCATED(self%chi))DEALLOCATE(self%chi)
+IF(ALLOCATED(self%nu))DEALLOCATE(self%nu)
+IF(ALLOCATED(self%gamma))DEALLOCATE(self%gamma)
+IF(ALLOCATED(self%D_diff))DEALLOCATE(self%D_diff)
+IF(ALLOCATED(self%m_i))DEALLOCATE(self%m_i)
+IF(ALLOCATED(self%eta))DEALLOCATE(self%eta)
+IF(ALLOCATED(self%ignore_rmask))DEALLOCATE(self%ignore_rmask)
+!---FE representations. The module variables belong to this simulation if it has been set
+!   up, as only one simulation can be set up at a time
+IF(ASSOCIATED(self%fe_rep))THEN
+  CALL self%fe_rep%delete()
+  DEALLOCATE(self%fe_rep)
+  IF(ML_oft_blagrange%nlevels>0)CALL ML_oft_blagrange%delete() ! Not built if `fe_rep_in` was used
+  IF(ML_oft_blagrange_p%nlevels>0)CALL ML_oft_blagrange_p%delete()
+  NULLIFY(oft_blagrange,oft_blagrange_p,mesh,mg_mesh)
+END IF
+IF(ASSOCIATED(current_sim,self))NULLIFY(current_sim)
+DEBUG_STACK_POP
+END SUBROUTINE delete_sim
 
 !---------------------------------------------------------------------------
 !> Save xMHD solution state to a restart file

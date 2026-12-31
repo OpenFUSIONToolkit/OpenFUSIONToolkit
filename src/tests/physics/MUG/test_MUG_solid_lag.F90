@@ -9,28 +9,6 @@
 ! V = v0 sin(2 pi x) sin(pi y) y_hat in the plasma region. The system is advanced and the
 ! maximum velocity at Lagrange nodes in the solid region and the RMS velocity over the box
 ! (both normalized by v0) are written for the driver.
-MODULE test_solid_fields
-USE oft_base
-USE fem_utils, ONLY: fem_interp
-IMPLICIT NONE
-TYPE, EXTENDS(fem_interp) :: solid_test_field
-  REAL(r8) :: v0 = 1.d0 ! Velocity amplitude [m/s]
-CONTAINS
-  PROCEDURE :: interp => solid_test_field_interp
-END TYPE solid_test_field
-CONTAINS
-SUBROUTINE solid_test_field_interp(self,cell,f,gop,val)
-CLASS(solid_test_field), INTENT(INOUT) :: self
-INTEGER(i4), INTENT(IN) :: cell
-REAL(r8), INTENT(IN) :: f(:)
-REAL(r8), INTENT(IN) :: gop(3,4)
-REAL(r8), INTENT(OUT) :: val(:)
-REAL(r8) :: pt(3)
-pt=self%mesh%log2phys(cell,f)
-val(1:3)=0.d0
-IF(pt(1)<0.5d0)val(2)=self%v0*SIN(2.d0*pi*pt(1))*SIN(pi*pt(2))
-END SUBROUTINE solid_test_field_interp
-END MODULE test_solid_fields
 !------------------------------------------------------------------------------
 PROGRAM test_MUG_solid_lag
 USE oft_base
@@ -43,7 +21,7 @@ USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: lag_setup_interp, oft_lag_vproject, oft_lag_vgetmop, oft_lag_vrinterp
 USE diagnostic, ONLY: vec_energy
 USE xmhd_lag, ONLY: xmhd_run, xmhd_minlev, xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange
-USE test_solid_fields, ONLY: solid_test_field
+USE test_phys_helpers, ONLY: solid_test_field
 IMPLICIT NONE
 CLASS(oft_solver), POINTER :: minv => NULL()
 CLASS(oft_matrix), POINTER :: mop => NULL()

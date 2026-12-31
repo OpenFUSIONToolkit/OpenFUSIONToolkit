@@ -45,9 +45,9 @@ mugtok_get_pmesh = ctypes_subroutine(oftpy_lib.mugtok_get_pmesh,
 mugtok_get_gradf = ctypes_subroutine(oftpy_lib.mugtok_get_gradf,
     [c_void_p, ctypes_numpy_array(float64,1), ctypes_numpy_array(float64,1), c_char_p])
 
-# mugtok_destroy(mugtok_ptr,error_str)
+# mugtok_destroy(mugtok_ptr,device_valid,error_str)
 mugtok_destroy = ctypes_subroutine(oftpy_lib.mugtok_destroy,
-    [c_void_p, c_char_p])
+    [c_void_p, c_bool, c_char_p])
 
 ## @endcond
 
@@ -62,8 +62,10 @@ class MUGToksim():
 
     The object belongs to the equilibrium that was active when it was created. If that is replaced
     (`TokaMaker.replace_eq()`) or the model is reset (`TokaMaker.reset()`), using this object raises
-    an exception and a new one must be created. As @ref setup can only be called once in a process, set
-    the equilibrium before calling it.
+    an exception and a new one must be created.
+
+    Only one object can be set up at a time. Delete it (`del`, including any other references to it)
+    before calling @ref setup on a new one.
     '''
 
     def __init__(self, tokamaker):
@@ -75,6 +77,8 @@ class MUGToksim():
             raise ValueError('TokaMaker object has no active equilibrium')
         ## Parent TokaMaker object (mesh/equilibrium/coils borrowed from it)
         self._tokamaker = tokamaker
+        ## Fortran-side TokaMaker object (replaced on `tokamaker` by `TokaMaker.reset()`)
+        self._tMaker_ptr = tokamaker._tMaker_ptr
         ## Equilibrium used by this object (kept, as the Fortran object refers to it)
         self._equil = tokamaker._tMaker_equil
         ## OpenFUSIONToolkit environment (See @ref OpenFUSIONToolkit._core.OFT_env "OFT_env")
@@ -96,18 +100,17 @@ class MUGToksim():
         '''! Free the Fortran-side object (the borrowed equilibrium/mesh are left intact)'''
         if getattr(self, '_ptr', None) is not None and self._ptr:
             error_string = self._oft_env.get_c_errorbuff()
-            mugtok_destroy(self._ptr, error_string)
+            # The TokaMaker device no longer exists if `reset()` was called on the parent object
+            device_valid = self._tokamaker._tMaker_ptr is self._tMaker_ptr
+            mugtok_destroy(self._ptr, ctypes.c_bool(device_valid), error_string)
             self._ptr = ctypes.c_void_p()
 
     def _check_equil(self):
         '''! Raise an exception if the equilibrium used by this object is no longer the active one'''
         if self._tokamaker._tMaker_equil is not self._equil:
-            if self._mhd_flag is None:
-                action = 'create a new object'
-            else:
-                action = 'start a new process to run again, as MUG can only be set up once'
             raise RuntimeError('MUGToksim object can no longer be used, as the equilibrium it was created from was '
-                               'replaced ("replace_eq") or its TokaMaker object was reset; {0}'.format(action))
+                               'replaced ("replace_eq") or its TokaMaker object was reset; delete it and create '
+                               'a new object')
 
     @property
     def r(self):

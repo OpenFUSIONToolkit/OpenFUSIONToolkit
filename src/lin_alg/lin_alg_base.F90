@@ -588,8 +588,9 @@ END INTERFACE
 !---------------------------------------------------------------------------------
 type, public :: oft_matrix_map
   integer(i4) :: nnz = 0 !< Number of non-zeros in block
+  logical :: own_kr = .FALSE. !< Is `kr` a copy owned by the map? (collapsed graphs only)
   integer(i4), pointer, CONTIGUOUS, dimension(:) :: kr => NULL() !< Row pointer to column list
-  integer(i4), pointer, CONTIGUOUS, dimension(:) :: lc => NULL() !< Column list
+  integer(i4), pointer, CONTIGUOUS, dimension(:) :: lc => NULL() !< Column list (not set for collapsed graphs)
   integer(i4), pointer, CONTIGUOUS, dimension(:) :: lc_map => NULL() !< List of entries in full matrix
   integer(i4), pointer, CONTIGUOUS, dimension(:,:) :: ext => NULL() !< Row extents within full matrix
 end type oft_matrix_map
@@ -602,6 +603,7 @@ type, public :: oft_graph
   INTEGER(i8) :: nrg = 0 !< Gobal number of rows
   INTEGER(i8) :: ncg = 0 !< Gobal number of columns
   INTEGER(i4) :: nnz = 0 !< Number of local non-zeros
+  LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: row_flag => NULL() !< Collapsed rows (not associated if none, see @ref oft_la_utils::graph_collapse "graph_collapse") [nr]
   INTEGER(i4), CONTIGUOUS, POINTER, DIMENSION(:) :: kr => NULL() !< Row pointer to column list
   INTEGER(i4), CONTIGUOUS, POINTER, DIMENSION(:) :: lc => NULL() !< Column list
   REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: M => NULL() !< Matrix values (optional)

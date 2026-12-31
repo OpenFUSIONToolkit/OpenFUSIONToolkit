@@ -560,6 +560,17 @@ DEALLOCATE(nnz_dist)
 CALL ISLocalToGlobalMappingCreateIS(rowpv%lis,this%r_lis,ierr)
 CALL ISLocalToGlobalMappingCreateIS(colpv%lis,this%c_lis,ierr)
 CALL MatSetLocalToGlobalMapping(this%M,this%r_lis,this%c_lis,ierr)
+!---Save collapsed rows (values for removed entries must not be passed to PETSc)
+ALLOCATE(this%collapsed(this%ni,this%nj))
+DO i=1,this%ni
+  DO j=1,this%nj
+    IF(.NOT.ASSOCIATED(ingraphs(i,j)%g))CYCLE
+    IF(.NOT.ASSOCIATED(ingraphs(i,j)%g%row_flag))CYCLE
+    this%collapsed(i,j)%n=ingraphs(i,j)%g%nr
+    ALLOCATE(this%collapsed(i,j)%v(this%collapsed(i,j)%n))
+    this%collapsed(i,j)%v=ingraphs(i,j)%g%row_flag
+  END DO
+END DO
 !---
 CALL MatGetSize(this%M,m,n,ierr)
 END SUBROUTINE setup_petsc
@@ -732,6 +743,12 @@ CALL condense_graph(ingraphs,outgraph,maps,row_map,col_map)
 IF((outgraph%nr/=nr).OR.(outgraph%nc/=nc))CALL oft_abort('Graph size does not match vectors', &
   'native_setup_pattern',__FILE__)
 CALL native_pattern_create(pattern,outgraph%nr,outgraph%nc,outgraph%kr,outgraph%lc,maps)
+DO i=1,SIZE(ingraphs,DIM=1)
+  DO j=1,SIZE(ingraphs,DIM=2)
+    IF(.NOT.ASSOCIATED(ingraphs(i,j)%g))CYCLE
+    IF(ASSOCIATED(ingraphs(i,j)%g%row_flag))pattern%collapsed=.TRUE.
+  END DO
+END DO
 DEALLOCATE(outgraph)
 IF(PRESENT(cache))THEN
   cache=>pattern
@@ -832,8 +849,15 @@ DO i=1,ni
     IF(ASSOCIATED(ingraphs(i,j)%g))THEN
       ALLOCATE(maps(i,j)%ext(2,ingraphs(i,j)%g%nr))
       maps(i,j)%ext=0
-      maps(i,j)%kr=>ingraphs(i,j)%g%kr
-      maps(i,j)%lc=>ingraphs(i,j)%g%lc
+      IF(ASSOCIATED(ingraphs(i,j)%g%row_flag))THEN
+        !---Collapsed graphs are temporary, unlike the graphs of FE representations
+        maps(i,j)%own_kr=.TRUE.
+        ALLOCATE(maps(i,j)%kr(ingraphs(i,j)%g%nr+1))
+        maps(i,j)%kr=ingraphs(i,j)%g%kr
+      ELSE
+        maps(i,j)%kr=>ingraphs(i,j)%g%kr
+        maps(i,j)%lc=>ingraphs(i,j)%g%lc
+      END IF
       DO k=1,ingraphs(i,j)%g%nr
         outgraph%kr(offset2+k)=outgraph%kr(offset2+k) + &
         ingraphs(i,j)%g%kr(k+1) - ingraphs(i,j)%g%kr(k)
@@ -878,7 +902,64 @@ END DO
 DEBUG_STACK_POP
 END SUBROUTINE condense_graph
 !---------------------------------------------------------------------------------
+!> Modify a CSR graph by collapsing constrained (eg. Dirichlet) rows to their true non-zeros
+!!
+!! Flagged rows keep only their diagonal entry if the graph is a diagonal block
+!! (`diag_block=.TRUE.`), or no entries otherwise. Unflagged rows are not changed.
+!!
+!! Matrices created from collapsed graphs ignore zeros set or added to the removed
+!! entries, as happens when rows of local matrices are zeroed to apply boundary
+!! conditions. Non-zero values for those entries are still an error.
+!!
+!! @note Members of `graph_out` are allocated here and can be deallocated once all matrices
+!! using the graph have been created
+!---------------------------------------------------------------------------------
+SUBROUTINE graph_collapse(graph_in,graph_out,diag_block,row_flag)
+TYPE(oft_graph), INTENT(in) :: graph_in !< Input graph
+TYPE(oft_graph), INTENT(inout) :: graph_out !< Collapsed graph
+LOGICAL, INTENT(in) :: diag_block !< Is this a diagonal block? (keep diagonal entries)
+LOGICAL, INTENT(in) :: row_flag(:) !< Rows to collapse [graph_in%nr]
+INTEGER(i4) :: i,j,k
+DEBUG_STACK_PUSH
+IF(SIZE(row_flag)/=graph_in%nr)CALL oft_abort('Row flag does not match graph','graph_collapse',__FILE__)
+IF(diag_block.AND.(graph_in%nr/=graph_in%nc))CALL oft_abort('Diagonal block must be square', &
+  'graph_collapse',__FILE__)
+graph_out%nr=graph_in%nr
+graph_out%nrg=graph_in%nrg
+graph_out%nc=graph_in%nc
+graph_out%ncg=graph_in%ncg
+ALLOCATE(graph_out%row_flag(graph_out%nr))
+graph_out%row_flag=row_flag
+!---Generate row pointer
+ALLOCATE(graph_out%kr(graph_out%nr+1))
+graph_out%kr(1)=1
+DO i=1,graph_in%nr
+  IF(row_flag(i))THEN
+    graph_out%kr(i+1)=graph_out%kr(i)+MERGE(1,0,diag_block)
+  ELSE
+    graph_out%kr(i+1)=graph_out%kr(i)+graph_in%kr(i+1)-graph_in%kr(i)
+  END IF
+END DO
+graph_out%nnz=graph_out%kr(graph_out%nr+1)-1
+!---Fill column list
+ALLOCATE(graph_out%lc(graph_out%nnz))
+DO i=1,graph_in%nr
+  k=graph_out%kr(i)
+  IF(row_flag(i))THEN
+    IF(diag_block)graph_out%lc(k)=i
+  ELSE
+    DO j=graph_in%kr(i),graph_in%kr(i+1)-1
+      graph_out%lc(k+j-graph_in%kr(i))=graph_in%lc(j)
+    END DO
+  END IF
+END DO
+DEBUG_STACK_POP
+END SUBROUTINE graph_collapse
+!---------------------------------------------------------------------------------
 !> Modify a CSR graph by adding dense blocks
+!!
+!! @note `kr` and `lc` of `graph_out` are allocated here, but `row_flag` is a reference to
+!! `graph_in%row_flag` (if set) and must not be deallocated through `graph_out`
 !---------------------------------------------------------------------------------
 subroutine graph_add_dense_blocks(graph_in,graph_out,dense_flag,dense_nodes)
 TYPE(oft_graph), INTENT(inout) :: graph_in !< Input graph to augment
@@ -892,6 +973,11 @@ graph_out%nr=graph_in%nr
 graph_out%nrg=graph_in%nrg
 graph_out%nc=graph_in%nc
 graph_out%ncg=graph_in%ncg
+IF(ASSOCIATED(graph_in%row_flag))THEN
+  IF(ANY(graph_in%row_flag.AND.(dense_flag/=0)))CALL oft_abort('Cannot add entries to collapsed rows', &
+    'graph_add_dense_blocks',__FILE__)
+  graph_out%row_flag=>graph_in%row_flag
+END IF
 graph_out%nnz=0
 ALLOCATE(graph_out%kr(graph_out%nr+1))
 graph_out%kr=0
@@ -963,6 +1049,8 @@ graph_out%nr=graph_in%nr
 graph_out%nrg=graph_in%nrg
 graph_out%nc=graph_in%nc
 graph_out%ncg=graph_in%ncg
+IF(ASSOCIATED(graph_in%row_flag))CALL oft_abort('Cannot add entries to collapsed rows', &
+  'graph_add_full_col',__FILE__)
 graph_out%nnz=0
 ALLOCATE(graph_out%kr(graph_in%nr+1))
 graph_out%kr=0

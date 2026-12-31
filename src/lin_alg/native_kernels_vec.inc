@@ -312,13 +312,23 @@ END SUBROUTINE k_csr_get_diag
 !---------------------------------------------------------------------------------
 !> Set entries at given locations, \f$ M_{loc(i,j)} = b_{i,j} \f$
 !---------------------------------------------------------------------------------
-SUBROUTINE k_set_at(n,m,loc,b,vals)
+SUBROUTINE k_set_at(n,m,loc,b,vals,skip_missing)
 INTEGER(i4), INTENT(in) :: n !< Number of rows in block
 INTEGER(i4), INTENT(in) :: m !< Number of columns in block
 INTEGER(i4), INTENT(in) :: loc(n,m) !< Locations [n,m]
 KT, INTENT(in) :: b(n,m) !< Values [n,m]
 KT, INTENT(inout) :: vals(:) !< Destination array
+LOGICAL, INTENT(in) :: skip_missing !< Skip values without a location (`loc=0`)?
 INTEGER(i4) :: i,j
+IF(skip_missing)THEN
+  DO j=1,m
+    DO i=1,n
+      IF(loc(i,j)==0)CYCLE
+      vals(loc(i,j))=b(i,j)
+    END DO
+  END DO
+  RETURN
+END IF
 DO j=1,m
   DO i=1,n
     vals(loc(i,j))=b(i,j)
@@ -328,13 +338,23 @@ END SUBROUTINE k_set_at
 !---------------------------------------------------------------------------------
 !> Add to entries at given locations, \f$ M_{loc(i,j)} = M_{loc(i,j)} + b_{i,j} \f$
 !---------------------------------------------------------------------------------
-SUBROUTINE k_add_at(n,m,loc,b,vals)
+SUBROUTINE k_add_at(n,m,loc,b,vals,skip_missing)
 INTEGER(i4), INTENT(in) :: n !< Number of rows in block
 INTEGER(i4), INTENT(in) :: m !< Number of columns in block
 INTEGER(i4), INTENT(in) :: loc(n,m) !< Locations [n,m]
 KT, INTENT(in) :: b(n,m) !< Values [n,m]
 KT, INTENT(inout) :: vals(:) !< Destination array
+LOGICAL, INTENT(in) :: skip_missing !< Skip values without a location (`loc=0`)?
 INTEGER(i4) :: i,j
+IF(skip_missing)THEN
+  DO j=1,m
+    DO i=1,n
+      IF(loc(i,j)==0)CYCLE
+      vals(loc(i,j))=vals(loc(i,j))+b(i,j)
+    END DO
+  END DO
+  RETURN
+END IF
 DO j=1,m
   DO i=1,n
     vals(loc(i,j))=vals(loc(i,j))+b(i,j)
@@ -344,13 +364,24 @@ END SUBROUTINE k_add_at
 !---------------------------------------------------------------------------------
 !> Atomically add to entries at given locations (for concurrent assembly)
 !---------------------------------------------------------------------------------
-SUBROUTINE k_atomic_add_at(n,m,loc,b,vals)
+SUBROUTINE k_atomic_add_at(n,m,loc,b,vals,skip_missing)
 INTEGER(i4), INTENT(in) :: n !< Number of rows in block
 INTEGER(i4), INTENT(in) :: m !< Number of columns in block
 INTEGER(i4), INTENT(in) :: loc(n,m) !< Locations [n,m]
 KT, INTENT(in) :: b(n,m) !< Values [n,m]
 KT, INTENT(inout) :: vals(:) !< Destination array
+LOGICAL, INTENT(in) :: skip_missing !< Skip values without a location (`loc=0`)?
 INTEGER(i4) :: i,j
+IF(skip_missing)THEN
+  DO j=1,m
+    DO i=1,n
+      IF(loc(i,j)==0)CYCLE
+      !$omp atomic
+      vals(loc(i,j))=vals(loc(i,j))+b(i,j)
+    END DO
+  END DO
+  RETURN
+END IF
 DO j=1,m
   DO i=1,n
     !$omp atomic

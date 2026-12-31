@@ -118,6 +118,7 @@ end type oft_petsc_vector
 type, public, extends(oft_matrix) :: oft_petsc_matrix
   TYPE(tmat) :: M !< PETSc matrix object
   TYPE(tvec) :: Md !< PETSc matrix diagonal object (unused)
+  TYPE(oft_1d_logical), POINTER, DIMENSION(:,:) :: collapsed => NULL() !< Rows collapsed in each block (`n=0` if none) [ni,nj]
 #if (PETSC_VERSION_MAJOR==3 && PETSC_VERSION_MINOR<22)
   INTEGER(petsc_addr) :: r_lis !< PETSc Local to Global mapping for rows
   INTEGER(petsc_addr) :: c_lis !< PETSc Local to Global mapping for columns
@@ -858,6 +859,31 @@ class(oft_cvector), intent(inout) :: b !< Result of matrix product
 CALL oft_abort('Complex LA not yet supported with PETSc.','mat_applyt_cvec',__FILE__)
 end subroutine mat_applyt_cvec
 !---------------------------------------------------------------------------------
+!> Get PETSc row indices for one column of values, skipping entries removed by collapsing
+!!
+!! PETSc ignores negative row indices. Values for removed entries must be zero.
+!---------------------------------------------------------------------------------
+SUBROUTINE mask_collapsed_rows(self,i_inds,j_ind,b,n,iblock,jblock,rows)
+CLASS(oft_petsc_matrix), INTENT(in) :: self !< Matrix object
+INTEGER(i4), INTENT(in) :: n !< Number of rows in local matrix
+INTEGER(i4), INTENT(in) :: i_inds(n) !< Row indices in block [n]
+INTEGER(i4), INTENT(in) :: j_ind !< Column index in block
+REAL(r8), INTENT(in) :: b(n) !< Values for this column [n]
+INTEGER(i4), INTENT(in) :: iblock !< Row block
+INTEGER(i4), INTENT(in) :: jblock !< Column block
+INTEGER(i4), INTENT(inout) :: rows(n) !< Local (zero-based) row indices, -1 for skipped entries [n]
+INTEGER(i4) :: i
+IF(self%collapsed(iblock,jblock)%n==0)RETURN
+DO i=1,n
+  rows(i)=self%i_map(iblock)%offset+i_inds(i)-1
+  IF(.NOT.self%collapsed(iblock,jblock)%v(i_inds(i)))CYCLE
+  IF((iblock==jblock).AND.(i_inds(i)==j_ind))CYCLE
+  IF(b(i)/=0.d0)CALL oft_abort('Non-zero value for entry not in collapsed graph', &
+    'mask_collapsed_rows',__FILE__)
+  rows(i)=-1
+END DO
+END SUBROUTINE mask_collapsed_rows
+!---------------------------------------------------------------------------------
 !> Set values of a matrix
 !---------------------------------------------------------------------------------
 subroutine mat_set_values(self,i_inds,j_inds,b,n,m,iblock,jblock)
@@ -869,20 +895,27 @@ integer(i4), intent(in) :: n !< Number of rows in local matrix
 integer(i4), intent(in) :: m !< Number of columns in local matrix
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
-integer(i4) :: j,ierr
+integer(i4) :: j,ierr,rows(n)
 DEBUG_STACK_PUSH
 IF(PRESENT(iblock).NEQV.PRESENT(jblock))call oft_abort('Only one block index was supplied', &
   'mat_set_values',__FILE__)
 !---
 !$omp critical (petsc_mat)
 IF(PRESENT(iblock).AND.PRESENT(jblock))THEN
+  rows=self%i_map(iblock)%offset+i_inds-1
   DO j=1,m
-    CALL MatSetValuesLocal(self%M,n,self%i_map(iblock)%offset+i_inds-1, &
+    IF(ASSOCIATED(self%collapsed))CALL mask_collapsed_rows(self,i_inds,j_inds(j),b(:,j),n,iblock,jblock,rows)
+    IF(ALL(rows<0))CYCLE
+    CALL MatSetValuesLocal(self%M,n,rows, &
       1,self%j_map(jblock)%offset+j_inds(j:j)-1,b(:,j),INSERT_VALUES,ierr)
   END DO
 ELSE
+  IF(ASSOCIATED(self%collapsed))THEN
+    IF(ANY(self%collapsed%n>0))CALL oft_abort('Block indices are required for collapsed matrices', &
+      'mat_set_values',__FILE__)
+  END IF
   DO j=1,m
-    CALL MatSetValuesLocal(self%M,n,i_inds-1,1,j_inds(j:j)-1,b(:,j),ADD_VALUES,ierr)
+    CALL MatSetValuesLocal(self%M,n,i_inds-1,1,j_inds(j:j)-1,b(:,j),INSERT_VALUES,ierr)
   END DO
 END IF
 !$omp end critical (petsc_mat)
@@ -901,18 +934,25 @@ integer(i4), intent(in) :: m !< Number of columns in local matrix
 integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
-integer(i4) :: j,ierr
+integer(i4) :: j,ierr,rows(n)
 DEBUG_STACK_PUSH
 IF(PRESENT(iblock).NEQV.PRESENT(jblock))call oft_abort('Only one block index was supplied', &
   'mat_add_values',__FILE__)
 !---
 !$omp critical (petsc_mat)
 IF(PRESENT(iblock).AND.PRESENT(jblock))THEN
+  rows=self%i_map(iblock)%offset+i_inds-1
   DO j=1,m
-    CALL MatSetValuesLocal(self%M,n,self%i_map(iblock)%offset+i_inds-1, &
+    IF(ASSOCIATED(self%collapsed))CALL mask_collapsed_rows(self,i_inds,j_inds(j),b(:,j),n,iblock,jblock,rows)
+    IF(ALL(rows<0))CYCLE
+    CALL MatSetValuesLocal(self%M,n,rows, &
       1,self%j_map(jblock)%offset+j_inds(j:j)-1,b(:,j),ADD_VALUES,ierr)
   END DO
 ELSE
+  IF(ASSOCIATED(self%collapsed))THEN
+    IF(ANY(self%collapsed%n>0))CALL oft_abort('Block indices are required for collapsed matrices', &
+      'mat_add_values',__FILE__)
+  END IF
   DO j=1,m
     CALL MatSetValuesLocal(self%M,n,i_inds-1,1,j_inds(j:j)-1,b(:,j),ADD_VALUES,ierr)
   END DO
@@ -991,7 +1031,7 @@ end subroutine mat_zero_rows
 !---------------------------------------------------------------------------------
 subroutine mat_delete(self)
 class(oft_petsc_matrix), intent(inout) :: self !< Matrix object
-integer(i4) :: ierr
+integer(i4) :: i,j,ierr
 DEBUG_STACK_PUSH
 CALL MatDestroy(self%M,ierr)
 ! CALL VecDestroy(self%Md,ierr)
@@ -1001,6 +1041,14 @@ IF(ASSOCIATED(self%D))THEN
 END IF
 CALL ISLocalToGlobalMappingDestroy(self%r_lis,ierr)
 CALL ISLocalToGlobalMappingDestroy(self%c_lis,ierr)
+IF(ASSOCIATED(self%collapsed))THEN
+  DO i=1,SIZE(self%collapsed,DIM=1)
+    DO j=1,SIZE(self%collapsed,DIM=2)
+      IF(ASSOCIATED(self%collapsed(i,j)%v))DEALLOCATE(self%collapsed(i,j)%v)
+    END DO
+  END DO
+  DEALLOCATE(self%collapsed)
+END IF
 NULLIFY(self%i_map,self%j_map,self%cell_ovl)
 DEBUG_STACK_POP
 end subroutine mat_delete

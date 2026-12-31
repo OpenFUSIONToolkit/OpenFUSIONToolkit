@@ -43,6 +43,14 @@ contains
   !> Reconstruct alfven wave fields
   procedure :: interp => alfven_eig_interp
 end type alfven_eig
+!------------------------------------------------------------------------------
+! Velocity perturbation confined to the plasma (x < 1/2) half of a unit box with a solid region
+!------------------------------------------------------------------------------
+TYPE, EXTENDS(fem_interp) :: solid_test_field
+  REAL(r8) :: v0 = 1.d0 ! Velocity amplitude [m/s]
+CONTAINS
+  PROCEDURE :: interp => solid_test_field_interp
+END TYPE solid_test_field
 CONTAINS
 !------------------------------------------------------------------------------
 !> Interpolate the desired component of a traveling sound wave
@@ -117,4 +125,18 @@ END DO
 CALL rhs%delete
 DEALLOCATE(rhs)
 end subroutine lag_vec_mode_proj
+!------------------------------------------------------------------------------
+! Evaluate V = v0 sin(2 pi x) sin(pi y) y_hat for x < 1/2
+!------------------------------------------------------------------------------
+SUBROUTINE solid_test_field_interp(self,cell,f,gop,val)
+CLASS(solid_test_field), INTENT(INOUT) :: self
+INTEGER(i4), INTENT(IN) :: cell
+REAL(r8), INTENT(IN) :: f(:)
+REAL(r8), INTENT(IN) :: gop(3,4)
+REAL(r8), INTENT(OUT) :: val(:)
+REAL(r8) :: pt(3)
+pt=self%mesh%log2phys(cell,f)
+val(1:3)=0.d0
+IF(pt(1)<0.5d0)val(2)=self%v0*SIN(2.d0*pi*pt(1))*SIN(pi*pt(2))
+END SUBROUTINE solid_test_field_interp
 END MODULE test_phys_helpers

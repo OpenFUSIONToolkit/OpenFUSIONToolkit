@@ -73,6 +73,13 @@ TYPE :: oft_1d_int
   INTEGER(i4), POINTER, DIMENSION(:) :: v => NULL() !< Values
 END TYPE oft_1d_int
 !------------------------------------------------------------------------------
+!> One dimensional logical set
+!------------------------------------------------------------------------------
+TYPE :: oft_1d_logical
+  INTEGER(i4) :: n = 0 !< Number of values in set
+  LOGICAL, POINTER, DIMENSION(:) :: v => NULL() !< Values
+END TYPE oft_1d_logical
+!------------------------------------------------------------------------------
 !> One dimensional real set
 !------------------------------------------------------------------------------
 TYPE :: oft_1d_real

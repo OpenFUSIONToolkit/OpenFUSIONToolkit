@@ -149,6 +149,9 @@ oft_get_field_eval = ctypes_subroutine(oftpy_lib.oft_get_field_eval,
 oft_apply_field_eval = ctypes_subroutine(oftpy_lib.oft_apply_field_eval,
     [c_void_p, c_void_p, c_int, ctypes_numpy_array(numpy.float64,2), c_int, c_double, c_int, ctypes_numpy_array(numpy.float64,2)])
 
+# Number of live native matrix patterns (leak checks): oftpy_get_npatterns(npatterns)
+oftpy_get_npatterns = ctypes_subroutine(oftpy_lib.oftpy_get_npatterns, [c_int_ptr])
+
 # Dump coverage information if needed
 oftpy_dump_cov = ctypes_subroutine(oftpy_lib.dump_cov)
 ## @endcond

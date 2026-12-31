@@ -344,17 +344,23 @@ def run_replace_mug_case(mp_q):
     mygs.replace_eq(source_eq=mygs.copy_eq())
     junk = reuse_memory(mygs)
     results['replaced_new'] = get_errors(unused_sim)
-    # A new object can be used (only one may be set up in each process)
+    # A new object can be used
     mug_sim = MUGToksim(mygs)
     psi_start = mygs.get_psi(False)
     mug_sim.setup(dt,1.E-10,1.E-8,{})
-    results['nretry'] = mug_sim.step(0.0,dt)[4]
+    results['nretry'] = [mug_sim.step(0.0,dt)[4]]
     results['step_change'] = abs(mygs.get_psi(False)-psi_start).max()/abs(psi_start).max()
     # Replaced after a time step
     mygs.replace_eq(source_eq=mygs.copy_eq())
     psi_start = mygs.get_psi(False)
     results['replaced_used'] = get_errors(mug_sim)
     results['psi_kept'] = np.array_equal(mygs.get_psi(False),psi_start)
+    # Another object can be set up once the previous one is deleted
+    del mug_sim
+    gc.collect()
+    mug_sim = MUGToksim(mygs)
+    mug_sim.setup(dt,1.E-10,1.E-8,{})
+    results['nretry'].append(mug_sim.step(0.0,dt)[4])
     # Objects can be deleted after the model is gone
     mygs.reset()
     results['reset'] = get_errors(mug_sim)
@@ -369,13 +375,12 @@ def test_replace_eq_invalidates_mug():
     '''A coupled MUG object raises a clear error if its equilibrium was replaced or its model was reset'''
     results = mp_run(run_replace_mug_case,(),timeout=120)
     assert results is not None, "FAILED: process died!"
-    for key, action in (('replaced_new','create a new object'),('replaced_used','start a new process'),
-                        ('reset','start a new process')):
+    for key in ('replaced_new','replaced_used','reset'):
         for name, error in results[key].items():
             assert error is not None, (key, name)
             assert error[0] == 'RuntimeError', (key, name, error)
             assert 'MUGToksim object can no longer be used' in error[1], (key, name, error)
-            assert action in error[1], (key, name, error)
+            assert 'create a new object' in error[1], (key, name, error)
     assert results['psi_kept']
-    assert results['nretry'] >= 0
+    assert results['nretry'] == [0, 0]
     assert results['step_change'] > 0.0

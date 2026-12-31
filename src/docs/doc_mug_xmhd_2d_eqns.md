@@ -291,6 +291,11 @@ These are applied after the weak forms are assembled. If a flag array is not set
 Where a field is not fixed, the boundary terms dropped in the weak forms above act as natural boundary
 conditions: no diffusive particle, heat, or magnetic flux, and no viscous or Maxwell stress.
 
+By default (`collapse_bc=T`) only the diagonal entry is stored for rows of flagged nodes in the Jacobian, which reduces
+the cost of factorization when many nodes are fixed (eg. fields that are only evolved in some regions). The matrix
+is created at the start of each run, so flags may be changed between \ref xmhd_2d::setup "setup" and a run. If the
+Jacobian is built directly instead, call \ref xmhd_2d::setup_jacobian "setup_jacobian" after changing any flag.
+
 \note In stratified equilibria (non-uniform \f$ n \f$ and \f$ T \f$) do not fix \f$ n \f$ and \f$ T \f$ at walls. Where the
 normal velocity is zero, \f$ \partial n / \partial t = -\nabla \cdot (n V) \f$ is still not zero in general, so holding
 \f$ n \f$ and \f$ T \f$ fixed over-constrains the continuity and temperature equations. This drives a spurious instability with a

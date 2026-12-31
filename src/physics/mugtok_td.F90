@@ -20,7 +20,7 @@ USE oft_lu, ONLY: oft_lusolver
 USE oft_la_utils, ONLY: create_matrix, graph_add_dense_blocks, create_vector, create_dense_graph
 USE oft_native_la, ONLY: oft_native_matrix
 !
-USE fem_composite, ONLY: oft_fem_comp_type, fem_graph_create
+USE fem_composite, ONLY: oft_fem_comp_type, fem_graph_create, fem_graph_destroy
 USE fem_utils, ONLY: fem_dirichlet_diag, fem_dirichlet_vec
 USE oft_lag_basis, ONLY: oft_scalar_bfem, oft_blag_eval, oft_blag_geval
 USE oft_blag_operators, ONLY: oft_blag_vproject, oft_blag_getmop, oft_lag_bginterp
@@ -30,7 +30,7 @@ USE oft_gs, ONLY: gs_epsilon, gs_equil, gs_factory, gs_update_bounds, gs_test_bo
 USE oft_gs_td, ONLY: oft_tmaker_td_mfop, build_vac_op, apply_rhs
 USE oft_mesh_local_util, ONLY: mesh_local_findedge
 USE xmhd_2d, ONLY: oft_xmhd_2d_sim, build_approx_jacobian_incomp
-USE oft_stitching, ONLY: seam_list
+USE oft_stitching, ONLY: seam_list, destory_seam
 IMPLICIT NONE
 #include "local.h"
 #if !defined(TDIFF_RST_LEN)
@@ -65,6 +65,8 @@ LOGICAL, ALLOCATABLE, DIMENSION(:) :: plasma_flag !< True for DOFs in or on the 
 INTEGER(i4) :: F0_node = 0 !< Index of the first plasma_flag=.TRUE. DOF, used to evolve F0 (0 if none)
 REAL(r8) :: f_scale_prev = 1.d0 !< FF' scale (tkmr%f_scale) from previous timestep
 CLASS(flux_func), POINTER :: I_prev => NULL() !< FF' profile (gs_equil%I) from previous timestep
+LOGICAL, ALLOCATABLE, DIMENSION(:) :: device_rmask !< Region mask of the TokaMaker device before setup, restored on delete
+TYPE(oft_graph_ptr) :: pre_graphs(5) !< Connectivity owned by this object that the preconditioner matrix references
 
 contains
     !> Setup time-dependent simulation
@@ -119,7 +121,8 @@ TYPE(oft_xmhd_2d_sim), POINTER :: mhd_sim
 REAL(r8), POINTER, DIMENSION(:) :: tmp_arr, vals_out
 TYPE(oft_graph_ptr), ALLOCATABLE :: graphs(:,:), fe_graphs(:,:), known_graphs(:)
 INTEGER(i4) :: nkgraphs
-TYPE(oft_graph), TARGET :: dense_graph, dense_graph7
+TYPE(oft_1d_logical) :: bc_flags(7)
+TYPE(oft_graph), POINTER :: dense_graph, dense_graph7
 type(oft_1d_int), pointer, dimension(:) :: bc_nodes, f0_nodes
 integer(i4), allocatable :: dense_flag(:)
 LOGICAL, ALLOCATABLE :: p_dir_set(:)
@@ -141,6 +144,7 @@ ALLOCATE(self%tkmr)
 !  masking the MHD regions below
 IF(.NOT.ASSOCIATED(equil%device%dels_full)) &
     CALL build_dels(equil%device%dels_full, equil%device, "none")
+self%device_rmask = equil%device%ignore_rmask
 equil%device%ignore_rmask = mhd_flag !ignore regions where MHD will be used
 
 self%tkmr%dt=dt
@@ -215,22 +219,7 @@ self%F0_node = FINDLOC(self%plasma_flag, .TRUE., DIM=1)
 !------------------------------------------------------------------------------
 ! Set boundary conditions in MUG solve
 !------------------------------------------------------------------------------
-IF (ASSOCIATED(mhd_sim%n_bc)) NULLIFY(mhd_sim%n_bc)
-IF (ASSOCIATED(mhd_sim%velx_bc)) NULLIFY(mhd_sim%velx_bc)
-IF (ASSOCIATED(mhd_sim%vely_bc)) NULLIFY(mhd_sim%vely_bc)
-IF (ASSOCIATED(mhd_sim%velz_bc)) NULLIFY(mhd_sim%velz_bc)
-IF (ASSOCIATED(mhd_sim%T_bc)) NULLIFY(mhd_sim%T_bc)
-IF (ASSOCIATED(mhd_sim%psi_bc)) NULLIFY(mhd_sim%psi_bc)
-IF (ASSOCIATED(mhd_sim%by_bc)) NULLIFY (mhd_sim%by_bc)
-
-ALLOCATE(mhd_sim%n_bc(mhd_sim%fe_rep%fields(1)%fe%ne))
-ALLOCATE(mhd_sim%velx_bc(mhd_sim%fe_rep%fields(2)%fe%ne))
-ALLOCATE(mhd_sim%vely_bc(mhd_sim%fe_rep%fields(3)%fe%ne))
-ALLOCATE(mhd_sim%velz_bc(mhd_sim%fe_rep%fields(4)%fe%ne))
-ALLOCATE(mhd_sim%T_bc(mhd_sim%fe_rep%fields(5)%fe%ne))
-ALLOCATE(mhd_sim%psi_bc(mhd_sim%fe_rep%fields(6)%fe%ne))
-ALLOCATE(mhd_sim%by_bc(mhd_sim%fe_rep%fields(7)%fe%ne))
-
+CALL mhd_sim%alloc_bc() ! Replace default flags, some of which belong to the TokaMaker FE representation
 mhd_sim%psi_bc = .FALSE. 
 mhd_sim%by_bc = .FALSE. 
 mhd_sim%velx_bc = .FALSE.
@@ -282,6 +271,7 @@ END IF
 DEALLOCATE(cell_dofs, cell_dofs_p)
 
 self%mug => mhd_sim
+CALL self%mug%setup_jacobian() ! Create MUG Jacobian for the boundary conditions set above
 
 !------------------------------------------------------------------------------------
 ! Create solver fields, augmented with coil currents for compatibility with TokaMaker
@@ -346,6 +336,7 @@ IF (self%tkmr%gs_device%ncoils > 0) THEN
 END IF
 CALL tmp_vec%get_local(tmp_arr)
 CALL self%u%restore_local(tmp_arr,6)
+DEALLOCATE(tmp_arr)
 
 CALL build_psi_vac(self, self%tkmr%gs_equil%coil_currs)
 
@@ -359,7 +350,14 @@ self%nlfun%parent_sim => self
 !------------------------------------------------------------------------------
 ! Setup structure of approximate Jacobian matrix used for preconditioning
 !------------------------------------------------------------------------------
-CALL fem_graph_create(self%fe_rep, fe_graphs, known_graphs, nkgraphs) !Setup graphs for base finite element fields
+!Setup graphs for base finite element fields. Rows fixed by the MUG boundary conditions (eg. velocity and
+!pressure outside of MHD regions) are collapsed, matching the MUG Jacobian that is copied into this matrix
+IF (self%mug%collapse_bc) THEN
+    CALL self%mug%get_bc_flags(bc_flags)
+    CALL fem_graph_create(self%fe_rep, fe_graphs, known_graphs, nkgraphs, row_flags=bc_flags)
+ELSE
+    CALL fem_graph_create(self%fe_rep, fe_graphs, known_graphs, nkgraphs)
+END IF
 
 !Allocate overall matrix of graphs
 IF (self%tkmr%gs_device%ncoils > 0) THEN
@@ -379,6 +377,7 @@ DO i = 1, self%fe_rep%nfields
         graphs(i,j)%g%ncg=fe_graphs(i,j)%g%ncg         ! <-- ADD THIS
         graphs(i,j)%g%kr=>fe_graphs(i,j)%g%kr
         graphs(i,j)%g%lc=>fe_graphs(i,j)%g%lc
+        graphs(i,j)%g%row_flag=>fe_graphs(i,j)%g%row_flag
     END DO
 END DO
 
@@ -389,6 +388,7 @@ bc_nodes(1)%v => lag_rep%lbe
 ALLOCATE(dense_flag(lag_rep%ne))
 dense_flag = 0
 dense_flag(bc_nodes(1)%v) = 1
+ALLOCATE(dense_graph)
 CALL graph_add_dense_blocks(graphs(6,6)%g,dense_graph,dense_flag,bc_nodes)
 NULLIFY(graphs(6,6)%g%kr,graphs(6,6)%g%lc)
 graphs(6,6)%g%nnz=dense_graph%nnz
@@ -404,6 +404,7 @@ IF(self%F0_node > 0)THEN
   f0_nodes(1)%v(1) = self%F0_node
   ALLOCATE(dense_flag(lag_rep%ne))
   dense_flag = MERGE(1, 0, self%plasma_flag)
+  ALLOCATE(dense_graph7)
   CALL graph_add_dense_blocks(graphs(7,7)%g,dense_graph7,dense_flag,f0_nodes)
   NULLIFY(graphs(7,7)%g%kr,graphs(7,7)%g%lc)
   graphs(7,7)%g%nnz=dense_graph7%nnz
@@ -423,10 +424,22 @@ END IF
 !Create jacobian matrix
 CALL create_matrix(self%nlfun%jac_op,graphs,self%aug_vec,self%aug_vec)
 
-DO i=1,nkgraphs
-    DEALLOCATE(known_graphs(i)%g)
+!---Matrices can keep references to the connectivity of graphs, so keep those created here until the matrix is deleted
+self%pre_graphs(1)%g=>dense_graph
+IF(self%F0_node > 0)self%pre_graphs(2)%g=>dense_graph7
+IF(self%tkmr%gs_device%ncoils > 0)THEN
+    self%pre_graphs(3)%g=>graphs(8,6)%g
+    self%pre_graphs(4)%g=>graphs(6,8)%g
+    self%pre_graphs(5)%g=>graphs(8,8)%g
+    NULLIFY(graphs(8,6)%g,graphs(6,8)%g,graphs(8,8)%g)
+END IF
+CALL fem_graph_destroy(known_graphs, nkgraphs)
+DO i=1,SIZE(graphs,DIM=1)
+    DO j=1,SIZE(graphs,DIM=2)
+        IF(ASSOCIATED(graphs(i,j)%g))DEALLOCATE(graphs(i,j)%g)
+    END DO
 END DO
-DEALLOCATE(graphs, known_graphs)
+DEALLOCATE(graphs)
 CALL tmp_vec%delete
 DEALLOCATE(tmp_vec)
 DEALLOCATE(fe_graphs)
@@ -645,12 +658,12 @@ CALL tmp_in%restore_local(tmp_arr2, 1)
 CALL a%restore_local(tmp_arr2, 6)  ! 
 
 ! Extract component 8 from a and put into component 2 of tmp_in
-NULLIFY(tmp_arr2)
+DEALLOCATE(tmp_arr2)
 IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
     CALL a%get_local(tmp_arr2, 8)
     CALL tmp_in%restore_local(tmp_arr2, 2)
     CALL a%restore_local(tmp_arr2, 8)
-    NULLIFY(tmp_arr2)
+    DEALLOCATE(tmp_arr2)
 END IF
 
 !Compute TokaMaker RHS
@@ -663,13 +676,13 @@ CALL self%parent_sim%tkmr%gs_device%zerob_bc%apply(tmp_out) !Apply BCs
 CALL tmp_out%get_local(tmp_arr2, 1)
 tmp_arr1 = tmp_arr1 + tmp_arr2
 CALL b%restore_local(tmp_arr1, 6)
-NULLIFY(tmp_arr1)
+DEALLOCATE(tmp_arr1, tmp_arr2)
 
 ! Extract component 2 from tmp_out and put in field 8
 IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
     CALL tmp_out%get_local(tmp_arr2, 2)
     CALL b%restore_local(tmp_arr2, 8)
-    NULLIFY(tmp_arr2)
+    DEALLOCATE(tmp_arr2)
 END IF
 
 ! Cleanup
@@ -705,12 +718,12 @@ END IF
 CALL tmp_in%set(0.d0)
 CALL tmp_out%set(0.d0)
 CALL tmp_in%restore_local(tmp_arr2, 1) !Put current psi into tokamaker vector
-NULLIFY(tmp_arr2)
+DEALLOCATE(tmp_arr2)
 
 IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
     CALL a%get_local(tmp_arr2, 8)
     CALL tmp_in%restore_local(tmp_arr2, 2) !Put coil currents into tokamaker vector
-    NULLIFY(tmp_arr2)
+    DEALLOCATE(tmp_arr2)
 END IF
 
 !Apply tokamaker LHS
@@ -744,12 +757,12 @@ CALL b%get_local(tmp_arr1, 6)
 !------------------------------------------------------
 tmp_arr1 = tmp_arr1 + tmp_arr2
 CALL b%restore_local(tmp_arr1, 6)
-NULLIFY(tmp_arr2, tmp_arr1)
+DEALLOCATE(tmp_arr2, tmp_arr1)
 
 ! Put coil current RHS into field 8
 CALL tmp_out%get_local(tmp_arr2, 2)
 CALL b%restore_local(tmp_arr2, 8)
-NULLIFY(tmp_arr2)
+DEALLOCATE(tmp_arr2)
 
 ! Cleanup
 CALL tmp_in%delete()
@@ -1010,13 +1023,16 @@ END DO
 DEALLOCATE(cell_b_dofs, basis_vals, basis_grads, by_weights_loc, ff)
 !$omp end parallel
 DEALLOCATE(elist)
+CALL quad_1d%delete()
 !---Overwrite the F0-node residual with the computed value
 by_res(F0) = F0_res
 CALL a%restore_local(psi_weights, 6)
+DEALLOCATE(psi_weights, pvac)
 END BLOCK
 END IF
 CALL b%restore_local(by_res, 7)
 CALL a%restore_local(by_weights, 7)
+DEALLOCATE(by_res, by_weights)
 end subroutine add_f_terms
 
 !------------------------------------------------------------------------------
@@ -1229,6 +1245,7 @@ DO row_block = 1, M%ni
             jp=M%map(row_block,col_block)%ext(1,i)
             jn=M%map(row_block,col_block)%ext(2,i)
             colcount = jn-jp+1
+            IF (colcount == 0) CYCLE ! Collapsed row
             ALLOCATE(cols(colcount), vals(colcount))
             cols = M%lc(jp:jn)
             vals = M%M(jp:jn)
@@ -1311,44 +1328,86 @@ CALL add_f_jac(self, mat)
 CALL self%aug_vec%new(tmp)
 CALL mat%assemble(tmp)
 CALL tmp%delete()
+DEALLOCATE(tmp)
 
 end subroutine build_mugtok_td_jacobian
 
 
-!---------------------------
-! Delete simulation object 
-!---------------------------
-subroutine delete_mugtok_td(self)
-class(oft_mugtok_td), intent(inout) :: self !< NL operator object
+!------------------------------------------------------------------------------
+!> Delete simulation object, deallocating internal storage
+!!
+!! The mesh, FE representations and equilibrium belong to TokaMaker and are left intact.
+!------------------------------------------------------------------------------
+subroutine delete_mugtok_td(self,device_valid)
+class(oft_mugtok_td), target, intent(inout) :: self !< Simulation object
+LOGICAL, OPTIONAL, INTENT(in) :: device_valid !< Does the TokaMaker device still exist? (default: `.TRUE.`)
+INTEGER(i4) :: i
+LOGICAL :: restore_device
 DEBUG_STACK_PUSH
-
-IF(ASSOCIATED(self%I_prev))THEN
-    CALL self%I_prev%delete()
-    DEALLOCATE(self%I_prev)
+restore_device=.TRUE.
+IF(PRESENT(device_valid))restore_device=device_valid
+!---Solvers, which reference operators
+CALL self%nksolver%delete()
+IF(ASSOCIATED(self%mf_solver))THEN
+    CALL self%mf_solver%delete()
+    DEALLOCATE(self%mf_solver)
 END IF
-!
+IF(ASSOCIATED(self%pre))THEN
+    CALL self%pre%delete()
+    DEALLOCATE(self%pre)
+END IF
+!---Operators
+IF(ASSOCIATED(self%mfmat))THEN
+    CALL self%mfmat%delete()
+    DEALLOCATE(self%mfmat)
+END IF
 IF(ASSOCIATED(self%nlfun))THEN
     CALL self%nlfun%delete()
     DEALLOCATE(self%nlfun)
 END IF
-!
-IF(ASSOCIATED(self%rhs))THEN
+DO i=1,SIZE(self%pre_graphs)
+    IF(.NOT.ASSOCIATED(self%pre_graphs(i)%g))CYCLE
+    DEALLOCATE(self%pre_graphs(i)%g%kr,self%pre_graphs(i)%g%lc)
+    DEALLOCATE(self%pre_graphs(i)%g)
+END DO
+!---Solution fields
+IF(ASSOCIATED(self%u))THEN
+    CALL self%u%delete()
     CALL self%rhs%delete()
     CALL self%tmp%delete()
-    DEALLOCATE(self%rhs,self%tmp)
-    NULLIFY(self%u)
-
-    CALL self%mfmat%delete()
-    DEALLOCATE(self%mfmat)
-    !
-    CALL self%pre%delete()
-    CALL self%mf_solver%delete()
-    DEALLOCATE(self%mf_solver)
-    !
-    CALL self%nksolver%delete()
+    DEALLOCATE(self%u,self%rhs,self%tmp)
 END IF
+IF(ASSOCIATED(self%aug_vec))THEN
+    !---Linkage and map were created with this vector and shared with all copies, which are now deleted
+    CALL destory_seam(self%aug_vec%stitch_info)
+    DEALLOCATE(self%aug_vec%stitch_info,self%aug_vec%map)
+    CALL self%aug_vec%delete()
+    DEALLOCATE(self%aug_vec)
+END IF
+IF(ASSOCIATED(self%I_prev))THEN
+    CALL self%I_prev%delete()
+    DEALLOCATE(self%I_prev)
+END IF
+!---TokaMaker operator and changes made to the TokaMaker device
+IF(ASSOCIATED(self%tkmr))THEN
+    IF(restore_device.AND.ALLOCATED(self%device_rmask))self%tkmr%gs_device%ignore_rmask=self%device_rmask
+    CALL self%tkmr%delete()
+    DEALLOCATE(self%tkmr)
+END IF
+IF(ALLOCATED(self%device_rmask))DEALLOCATE(self%device_rmask)
+!---MUG simulation, which owns the composite FE representation
+NULLIFY(self%fe_rep)
+IF(ASSOCIATED(self%mug))THEN
+    CALL self%mug%delete()
+    DEALLOCATE(self%mug)
+    NULLIFY(mesh,lag_rep) ! Set by this simulation, as only one can be set up at a time
+END IF
+IF(ALLOCATED(self%plasma_flag))DEALLOCATE(self%plasma_flag)
+self%F0_node=0
+self%rst_count=0
+IF(ASSOCIATED(current_sim,self))NULLIFY(current_sim)
 DEBUG_STACK_POP
-end subroutine
+end subroutine delete_mugtok_td
 
 !------------------------------------------------------------------------------
 !> Save the current solution (fields 1-7 of the augmented vector) to
@@ -1369,7 +1428,7 @@ DO i=1,7
     CALL self%u%get_local(tmp, i)
     CALL mug_vec%restore_local(tmp, i)
     CALL self%u%restore_local(tmp, i)
-    NULLIFY(tmp)
+    DEALLOCATE(tmp)
 END DO
 !---Write via the MUG restart functionality (handles the composite FE layout)
 WRITE(rst_char,'(I5.5)') self%rst_count
@@ -1582,9 +1641,10 @@ DEALLOCATE(fvals)
 !---Cleanup
 CALL ux%delete; CALL uy%delete; CALL uz%delete; CALL v_lag%delete
 CALL grad_psi%u%delete
-DEALLOCATE(ux, uy, uz, v_lag)
+DEALLOCATE(ux, uy, uz, v_lag, grad_psi%u)
+CALL grad_psi%delete
 NULLIFY(lminv%A)
-CALL lminv%delete
+CALL lminv%delete(propogate=.TRUE.)
 DEALLOCATE(lminv)
 CALL lmop%delete
 DEALLOCATE(lmop)

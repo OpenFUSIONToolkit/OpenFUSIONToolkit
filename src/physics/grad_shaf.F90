@@ -6319,7 +6319,6 @@ IF(.NOT.ASSOCIATED(mat))THEN
   !---Add coil blocks
   IF((dt_in>0.d0).AND.(self%ncoils>0))THEN
     ALLOCATE(graphs(2,2))
-    ALLOCATE(graphs(2,1)%g,graphs(1,2)%g,graphs(2,2)%g)
     CALL create_dense_graph(graphs(2,1)%g,self%coil_vec,oft_lag_vec)
     CALL create_dense_graph(graphs(1,2)%g,oft_lag_vec,self%coil_vec)
     CALL create_dense_graph(graphs(2,2)%g,self%coil_vec,self%coil_vec)
@@ -6800,6 +6799,10 @@ IF(ASSOCIATED(self%bc_bmat))DEALLOCATE(self%bc_bmat)
 IF(ASSOCIATED(self%dels_dt))THEN
   CALL self%dels_dt%delete()
   DEALLOCATE(self%dels_dt)
+END IF
+IF(ASSOCIATED(self%dels_full))THEN
+  CALL self%dels_full%delete()
+  DEALLOCATE(self%dels_full)
 END IF
 IF(ASSOCIATED(self%mop_axis))THEN
   CALL self%mop_axis%delete()

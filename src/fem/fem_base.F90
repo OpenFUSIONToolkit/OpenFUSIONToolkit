@@ -266,12 +266,18 @@ IF(ASSOCIATED(self%map))THEN
   !IF(ASSOCIATED(self%map%lge))DEALLOCATE(self%map%lge)
   !self%map%lge=>self%global%le
   !self%map%gbe=>self%global%gbe
+  DEALLOCATE(self%map)
 END IF
+!---Linkage and map of cached vectors are shared with all vectors created from them
 IF(ASSOCIATED(self%cache_PETSc))THEN
+  CALL destory_seam(self%cache_PETSc%stitch_info)
+  DEALLOCATE(self%cache_PETSc%stitch_info,self%cache_PETSc%map)
   CALL self%cache_PETSc%delete()
   DEALLOCATE(self%cache_PETSc)
 END IF
 IF(ASSOCIATED(self%cache_native))THEN
+  CALL destory_seam(self%cache_native%stitch_info)
+  DEALLOCATE(self%cache_native%stitch_info,self%cache_native%map)
   CALL self%cache_native%delete()
   DEALLOCATE(self%cache_native)
 END IF
@@ -1731,7 +1737,7 @@ SUBROUTINE ml_fem_delete(self)
 CLASS(oft_ml_fem_type), INTENT(inout) :: self
 INTEGER(i4) :: i
 DEBUG_STACK_PUSH
-DO i=self%minlev,self%nlevels
+DO i=1,self%nlevels ! Levels below `minlev` are sometimes built (eg. linear elements on the finest mesh)
   IF(ASSOCIATED(self%levels(i)%fe))THEN
     CALL self%levels(i)%fe%delete()
     DEALLOCATE(self%levels(i)%fe)

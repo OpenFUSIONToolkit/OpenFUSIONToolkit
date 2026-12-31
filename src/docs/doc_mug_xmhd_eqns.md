@@ -204,6 +204,10 @@ regions for any `vbc`. Nodes in solid regions are treated as boundary nodes for 
 `nbc='d'` and `tbc='d'`, respectively (\ref xmhd_lag holds them fixed for any `nbc` and `tbc`, see
 \ref doc_mug_xmhd_eqns_lag).
 
+By default (`xmhd_collapse_bc=T`) only the diagonal entry is stored in the Jacobian for rows of fixed degrees of freedom,
+in solid regions and on boundaries. This does not change the solution, but reduces the size of the matrix and usually the
+cost of factorizing it.
+
 \section doc_mug_xmhd_eqns_temp Temperature
 
 The thermal conduction tensor for species \f$ s \f$ is
