@@ -1,5 +1,6 @@
-# ThinCurr triangle kernel tests
+# ThinCurr triangle kernel and direct eigenvalue solver tests
 oft_add_test( test_thin_wall_kernels.F90 )
+oft_add_test( test_thin_wall_eigs.F90 )
 configure_file( test_thin_wall_kernels.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 
 # ThinCurr tests
@@ -9,6 +10,7 @@ configure_file( test_ThinCurr_cyl.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_ThinCurr_torus.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_ThinCurr_passive.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_ThinCurr_aca.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_ThinCurr_direct.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_ThinCurr_sensors.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_ThinCurr_resistivity.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_ThinCurr_model.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )

@@ -76,7 +76,7 @@ TYPE(oft_taylor_hmodes) :: hmodes
 TYPE(oft_taylor_ifield) :: ff_obj
 !!\subsection doc_marklin_ex2_code_grid Setup Grid
 !!
-!!As in the previous \ref ex1 "examples" the runtime environment, grid and plotting
+!!As in the previous \ref doc_api_ex1 "examples" the runtime environment, grid and plotting
 !!files must be setup before the FE setup begins.
 !---Initialize enviroment
 CALL oft_init
@@ -86,7 +86,7 @@ CALL plot_file%setup("Example4")
 CALL mg_mesh%mesh%setup_io(plot_file,order)
 !!\subsection doc_marklin_ex2_code_fem Setup FE Types
 !!
-!!As in \ref ex2 "example 2" we construct the finite element space, MG vector cache, and interpolation
+!!As in \ref doc_api_ex2 "example 2" we construct the finite element space, MG vector cache, and interpolation
 !!operators. In this case the setup procedure is done for each required finite element space.
 !--- Lagrange
 ALLOCATE(hmodes%ML_lagrange)
@@ -112,7 +112,7 @@ CALL oft_hcurl_grad_setup(hmodes%ML_hcurl,ff_obj%ML_H1,ff_obj%ML_hcurl_grad,ff_o
 !!
 !!For composite Taylor states the lowest eigenmode is used used in addition to the injector fields. This
 !!is possible in HIT-SI due to decoupling of the injector vacuum field and lowest eigenmode. The lowest
-!!eigenmode is computed as in \ref ex3 "example 3" using \ref taylor::taylor_hmodes "taylor_hmodes".
+!!eigenmode is computed as in \ref doc_marklin_ex1 "example 3" using \ref taylor::taylor_hmodes "taylor_hmodes".
 hmodes%minlev=1
 IF(oft_env%nprocs>1)hmodes%minlev=2
 ff_obj%minlev=hmodes%minlev
@@ -165,7 +165,7 @@ END DO
 !!\subsection doc_marklin_ex2_code_project Project Solution for Plotting
 !!
 !!With the interpolation operator defined the field can be projected to a Lagrange basis for plotting as in
-!!\ref ex3 "example 3".
+!!\ref doc_marklin_ex1 "example 3".
 !---Construct operator
 NULLIFY(lmop)
 CALL oft_lag_vgetmop(ML_vlagrange%current_level,lmop,'none')

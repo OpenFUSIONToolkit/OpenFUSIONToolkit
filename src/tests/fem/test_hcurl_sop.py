@@ -1,3 +1,8 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
 import os
 import sys
 import pytest
@@ -44,15 +49,29 @@ def hcurl_sop_setup(nbase, nlevels, order, grid_type, petsc):
     return run_OFT("./test_hcurl_sop", nproc, 60)
 
 def validate_result():
-    fid = open('hcurl.results','r')
-    _ = int(fid.readline())
-    error_test = float(fid.readline())
-    if abs(1.-error_test) > 1.E-6:
-        print("FAILED: Field energy incorrect!")
-        print("  Expected = {0}".format(1.))
-        print("  Actual =   {0}".format(error_test))
-        return False
-    return True
+    with open('hcurl.results','r') as fid:
+        _ = int(fid.readline())
+        energy = float(fid.readline())
+        bx_int = float(fid.readline())
+        fluxes = [float(val) for val in fid.readline().split()]
+        cross_err = float(fid.readline())
+    # The integral of Bx and the fluxes depend on the direction of the boundary normals (outward).
+    # The last check ties the H(Curl) + Grad(H1) term to the H(Curl) term behind the integral of Bx.
+    checks = (
+        ('Field energy', energy, 1.),
+        ('Integral of Bx', bx_int, 1.),
+        ('Boundary flux', fluxes[0], 3.),
+        ('Projected boundary flux', fluxes[1], 3.),
+        ('Difference of H(Curl) + Grad(H1) boundary term', cross_err, 0.)
+    )
+    result = True
+    for (name, actual, expected) in checks:
+        if abs(actual-expected) > 1.E-6:
+            print("FAILED: {0} incorrect!".format(name))
+            print("  Expected = {0}".format(expected))
+            print("  Actual =   {0}".format(actual))
+            result = False
+    return result
 
 # Single level test function
 def single_level(nlevels, order, mpi=False, grid_type=1, petsc=False):

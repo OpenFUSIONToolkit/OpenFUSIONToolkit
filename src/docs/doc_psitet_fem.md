@@ -36,23 +36,32 @@ coordinates associated with the end points of the i-th edge.
 In OFT a finite element representation is defined by the \ref fem_base::oft_fem_type "oft_fem_type"
 class, which contains the structures required to define geometric connectivity, vector definition, and
 the underlying graph for discretized operators. Most of the setup and construction of this structure is
-automated and relies only on the mesh and association of the elements to geometric primitives.
+automated and relies only on the mesh and association of the elements to geometric primitives. Specific representations
+extend this class to add information needed to evaluate their basis functions, such as \ref oft_lag_basis::oft_scalar_fem
+"oft_scalar_fem" for scalar Lagrange elements, which adds the node positions and their indexing.
 
 Shown below is an example of the finite element setup procedure for the quadratic Lagrange set presented above.
-First the mesh is linked to the structure and the order of the representation is set, quadratic in this case. The
+First the mesh is linked to the structure and the order of the representation is set, quadratic in this case. The node
+positions and indexing are then set using \ref oft_tetmesh_type::tet_3d_grid "tet_3d_grid". The
 number of basis functions per geometric primitive is then set in the `gstruct` field. Where `gstruct` is a 4 value
 integer array containing the number of basis functions associated with each vertex, edge, face and cell respectively.
 Finally, the remaining setup can be completed using the \ref fem_base::oft_fem_type::setup "setup" method, where the
-argument is the desired quadrature order.
+argument is the desired quadrature order. In practice, these steps are performed for all supported orders and mesh types by
+\ref oft_lag_basis::oft_lag_setup "oft_lag_setup".
 
 ~~~~~~~~~{.F90}
-USE tetmesh_local, ONLY: mesh
-USE fem_base, ONLY: oft_fem_type
-USE oft_lag_basis, ONLY: oft_lagrange_id
-TYPE(oft_fem_type), POINTER :: quadratic_lagrange
+USE oft_mesh_type, ONLY: oft_mesh
+USE oft_tetmesh_type, ONLY: tet_3d_grid
+USE oft_lag_basis, ONLY: oft_scalar_fem, oft_lagrange_id
+CLASS(oft_mesh), POINTER :: mesh ! Previously constructed mesh
+TYPE(oft_scalar_fem), POINTER :: quadratic_lagrange
+ALLOCATE(quadratic_lagrange)
 quadratic_lagrange%mesh=>mesh
 quadratic_lagrange%order=2
+quadratic_lagrange%dim=1
 quadratic_lagrange%type=oft_lagrange_id
+CALL tet_3d_grid(quadratic_lagrange%order,quadratic_lagrange%xnodes, &
+  quadratic_lagrange%inodesf,quadratic_lagrange%inodesc)
 quadratic_lagrange%gstruct=(/1,1,0,0/)
 CALL quadratic_lagrange%setup(5)
 ~~~~~~~~~
@@ -65,92 +74,93 @@ mapping, so instead the gradient evaluation routine will be presented to illustr
 can be evaluated using the same structure, without the Jacobian terms.
 
 Below is annotated source code for the \ref oft_lag_basis::oft_lag_geval "oft_lag_geval" subroutine, which evaluates the gradient
-in physical coordinates of a given basis function. The gradient is dependent both on the derivatives of the basis function in
+in physical coordinates of a given basis function. Only the tetrahedral case is shown, as hexahedral cells are handled by a
+separate branch in the full subroutine. The gradient is dependent both on the derivatives of the basis function in
 logical coordinates as well as the Jacobian of the logical to physical mapping for the current cell. Where physical derivatives
 are evaluated using the chain rule as
 
 \f$ \frac{\partial f}{\partial x_i} = \frac{\partial f}{\partial u_j} \frac{\partial u_j}{\partial x_i} \f$
 
-Spatial derivatives of the logical coordinates are computed using the subroutine \ref tetmesh_mapping::tetmesh_get_jacobian
-"tetmesh_get_jacobian" and passed to the routines through the `gop` parameter. In order to evaluate the function the position in
+Spatial derivatives of the logical coordinates are computed using the mesh method \ref oft_mesh_type::oft_mesh::jacobian
+"jacobian" and passed to the routines through the `gop` parameter. In order to evaluate the function the position in
 the mesh must be specified, by the cell index `cell` and logical coordinates within the cell `f`, along with the desired basis
 function within the cell to evaluate `dof`. Basis functions are numbered by the \ref fem_base::fem_setup "fem_setup" routine
 according to their geometric linkage. The resulting gradient is then returned using the `val` parameter. For the existing finite
-element representations element specific evaluation routines are called from this driver routine depending on the element linkage,
-specified in the \ref fem_base::oft_fem_type::cmap "cmap" structure.
+element representations the evaluation depends on the element linkage, specified in the \ref fem_base::oft_fem_type::cmap "cmap"
+structure.
+
+Elements on edges and faces are shared between cells, so the edges and faces of each cell must be oriented in a globally consistent
+way. This is performed for all edges and faces in the cell by \ref oft_mesh_local_util::mesh_local_orient "mesh_local_orient", which uses
+the orientation flags for the local edges, \ref oft_mesh_type::oft_amesh::lce "lce", and faces, \ref oft_mesh_type::oft_mesh::lcfo
+"lcfo", to store the oriented corner points in `oriented_edges` and `oriented_faces`. These are saved for the current cell on each thread,
+so they are only updated when the cell changes.
 
 ~~~~~~~~~{.F90}
 USE oft_base
-USE tetmesh_type, ONLY: tet_ed, tet_fc
-USE oft_lag_basis, ONLY: oft_lag_gevalp, oft_lag_gevale, oft_lag_gevalf, oft_lag_gevalc
+USE oft_lag_poly, ONLY: dlag_1d, dlag_1d_bary, dlag_2d_bary, dlag_3d_bary
+USE oft_mesh_local_util, ONLY: mesh_local_orient, oriented_cell, oriented_edges, &
+  oriented_faces
+USE oft_lag_basis, ONLY: oft_scalar_fem
 SUBROUTINE oft_lag_geval(self,cell,dof,f,val,gop)
-CLASS(oft_fem_type), INTENT(in) :: self
+CLASS(oft_scalar_fem), INTENT(in) :: self
 INTEGER(i4), INTENT(in) :: cell,dof
 REAL(r8), INTENT(in) :: f(:)
-REAL(r8), OPTIONAL, INTENT(in) :: gop(3,4)
+REAL(r8), INTENT(in) :: gop(:,:)
 REAL(r8), INTENT(out) :: val(3)
-REAL(r8) :: grads(3,4),cofs(4)
-INTEGER(i4) :: ed,etmp(2),fc,ftmp(3),i
-val=0.d0
-IF(PRESENT(gop))THEN
-  grads=gop
-ELSE
-  CALL oft_abort('Logical gradients not specified.','oft_lag_geval',__FILE__)
-END IF
+REAL(r8) :: cofs(4)
+INTEGER(i4) :: etmp(2),ftmp(3),i
+IF(oriented_cell/=cell)CALL mesh_local_orient(self%mesh,cell)
+cofs=0.d0
 SELECT CASE(self%cmap(dof)%type)
 ~~~~~~~~~
 
-If the requested element is a vertex element no additional handling is needed and the evaluation
-routine may be called.
+If the requested element is a vertex element the basis function only depends on the logical coordinate associated with
+that vertex, so only a single derivative is non-zero.
 
 ~~~~~~~~~{.F90}
   CASE(1)
-    CALL oft_lag_gevalp(self%order,self%cmap(dof)%el,f,cofs)
+    cofs(self%cmap(dof)%el)=dlag_1d(self%order+1,f(self%cmap(dof)%el), &
+      self%xnodes,self%order+1)
 ~~~~~~~~~
 
-If the requested element is a edge element the edge must first be orient to be globally consistent.
-This is performed by first retrieving the orientation flag for the local edge \ref tetmesh_type::tet_mesh::lce
-"lce" and the end point vertices in the local orientation \ref tetmesh_type::tet_ed "tet_ed". The end
-points can then be oriented to the global element orientation using \ref local::orient_list2 "orient_list2" and
-the evaluation routine called.
+If the requested element is an edge element the basis function depends on the logical coordinates of the two end points,
+which are retrieved in the global orientation.
 
 ~~~~~~~~~{.F90}
   CASE(2)
-    ed=self%mesh%lce(self%cmap(dof)%el,cell)
-    etmp=(/tet_ed(1,self%cmap(dof)%el),tet_ed(2,self%cmap(dof)%el)/)
-    CALL orient_list2(ed,etmp)
-    CALL oft_lag_gevale(self%order,etmp,self%cmap(dof)%ind,f,cofs)
+    etmp=oriented_edges(:,self%cmap(dof)%el)
+    cofs(etmp)=dlag_1d_bary(self%cmap(dof)%ind,f(etmp),self%xnodes, &
+      self%order+1)
 ~~~~~~~~~
 
-If the requested element is a face element the face must also be orient to be globally consistent.
-This is performed by first retrieving the orientation flag for the local face \ref tetmesh_type::tet_mesh::lcfo
-"lcfo" and the corner vertices in the local orientation \ref tetmesh_type::tet_fc "tet_fc". The corner points
-can then be oriented to the global element orientation using \ref oft_local::orient_listn "orient_listn" and the evaluation routine called.
+If the requested element is a face element the basis function depends on the logical coordinates of the three corner points,
+which are also retrieved in the global orientation.
 
 ~~~~~~~~~{.F90}
   CASE(3)
-    fc=self%mesh%lcfo(self%cmap(dof)%el,cell)
-    ftmp=(/tet_fc(1,self%cmap(dof)%el),tet_fc(2,self%cmap(dof)%el),tet_fc(3,self%cmap(dof)%el)/)
-    CALL orient_listn(fc,ftmp,3_i4)
-    CALL oft_lag_gevalf(self%order,ftmp,self%cmap(dof)%ind,f,cofs)
+    ftmp=oriented_faces(:,self%cmap(dof)%el)
+    cofs(ftmp)=dlag_2d_bary(self%inodesf(:,self%cmap(dof)%ind,1), &
+      f(ftmp),self%xnodes,self%order+1)
 ~~~~~~~~~
 
-If the requested element is a cell element no additional handling is needed and the evaluation
-routine may be called.
+If the requested element is a cell element the basis function depends on all four logical coordinates and no orientation
+is needed.
 
 ~~~~~~~~~{.F90}
   CASE(4)
-    CALL oft_lag_gevalc(self%order,self%cmap(dof)%ind,f,cofs)
+    cofs=dlag_3d_bary(self%inodesc(:,self%cmap(dof)%ind), &
+      f,self%xnodes,self%order+1)
 END SELECT
 ~~~~~~~~~
 
-Each of the evaluation routines returns and array of values corresponding to \f$ \frac{\partial f}{\partial u_j} \f$.
-In order to reconstruct the gradient in physical coordinates these coefficients must be combined with the jacobian terms.
+The resulting array contains the values corresponding to \f$ \frac{\partial f}{\partial u_j} \f$. In order to reconstruct the
+gradient in physical coordinates these coefficients must be combined with the jacobian terms.
 
 ~~~~~~~~~{.F90}
 !---Sum contributions
+val=0.d0
 DO i=1,4
-  val=val+grads(:,i)*cofs(i)
+  val=val+gop(:,i)*cofs(i)
 END DO
 END SUBROUTINE oft_lag_geval
 ~~~~~~~~~
@@ -163,8 +173,8 @@ space. Vectors can be created from the finite element structure by using the \re
 "vec_create" method.
 
 ~~~~~~~~~{.F90}
-USE oft_vectors, ONLY: oft_field
-CLASS(oft_field), POINTER :: lagrange_vec
+USE oft_la_base, ONLY: oft_vector
+CLASS(oft_vector), POINTER :: lagrange_vec
 CALL quadratic_lagrange%vec_create(lagrange_vec)
 ~~~~~~~~~
 
@@ -207,18 +217,17 @@ allocated for the all entries. This process is performed automatically for a sta
 \ref fem_base::oft_fem_type::mat_create "mat_create" method.
 
 ~~~~~~~~~{.F90}
-USE tetmesh_global_util, ONLY: tetmesh_global_curved
-USE tetmesh_mapping, ONLY: tetmesh_get_jacobian
+USE oft_mesh_type, ONLY: cell_is_curved
 !---
-USE oft_matrices, ONLY: oft_matrix, oft_graph_ptr
-USE oft_la_utils, ONLY: create_matrix
+USE oft_la_base, ONLY: oft_vector, oft_matrix
 !---
 USE oft_lag_basis, ONLY: oft_lag_geval
-CLASS(oft_matrix), POINTER :: mat
-INTEGER(i4) :: i,k,l,jr,jc,jp,jn,m,node
-INTEGER(i4), ALLOCATABLE :: j(:),jk(:,:)
+CLASS(oft_matrix), POINTER :: mat => NULL()
+CLASS(oft_vector), POINTER :: tmp_vec
+INTEGER(i4) :: i,jr,jc,m
+INTEGER(i4), ALLOCATABLE :: j(:)
 REAL(r8) :: goptmp(3,4)
-REAL(r8) :: v,f(4),det,vol
+REAL(r8) :: v
 REAL(r8), ALLOCATABLE :: gop(:,:,:),dets(:),lop(:,:)
 LOGICAL :: curved
 !------------------------------------------------------------------------------
@@ -252,7 +261,7 @@ in the OpenMP clause and must be allocated after parallel execution has begun.
 !------------------------------------------------------------------------------
 ! Setup parallel integration variables
 !------------------------------------------------------------------------------
-!$omp parallel private(j,gop,dets,lop,curved,goptmp,m,v,jc,jr,f)
+!$omp parallel private(j,gop,dets,lop,curved,goptmp,m,v,jc,jr)
 ALLOCATE(j(quadratic_lagrange%nce)) ! Local DOF and matrix indices
 ALLOCATE(gop(3,quadratic_lagrange%nce,quadratic_lagrange%quad%np)) ! Reconstructed gradient operator
 ALLOCATE(dets(quadratic_lagrange%quad%np)) ! Quadrature determinant values
@@ -268,7 +277,7 @@ current cell is the retrieved to allowing mapping of the local matrix contributi
 !$omp do
 DO i=1,quadratic_lagrange%mesh%nc
   !---Straight cell test
-  curved=tetmesh_global_curved(quadratic_lagrange%mesh,i)
+  curved=cell_is_curved(quadratic_lagrange%mesh,i)
   !---Get list of element in the current cell
   CALL quadratic_lagrange%ncdofs(i,j)
 ~~~~~~~~~
@@ -282,10 +291,10 @@ gradients \f$ \left( \nabla f \right) \f$ are computed for each of the elements 
 ! Get local reconstructed operators
 !------------------------------------------------------------------------------
   DO m=1,quadratic_lagrange%quad%np ! Loop over quadrature points
-    IF(curved.OR.(m==1))CALL tetmesh_get_jacobian(quadratic_lagrange%mesh,i,quadratic_lagrange%quad%pts(:,m),goptmp,v)
+    IF(curved.OR.(m==1))CALL quadratic_lagrange%mesh%jacobian(i,quadratic_lagrange%quad%pts(:,m),goptmp,v)
     dets(m)=v*quadratic_lagrange%quad%wts(m)
     DO jc=1,quadratic_lagrange%nce ! Loop over degrees of freedom
-      CALL oft_lag_geval(oft_lagrange,i,jc,quadratic_lagrange%quad%pts(:,m),gop(:,jc,m),goptmp)
+      CALL oft_lag_geval(quadratic_lagrange,i,jc,quadratic_lagrange%quad%pts(:,m),gop(:,jc,m),goptmp)
     END DO
   END DO
 ~~~~~~~~~
@@ -298,7 +307,7 @@ where \f$ x_k \f$ and \f$ \omega_k \f$ are the k-th quadrature point and weight 
 logical to physical mapping. These entries can be readily computed with the existing information by looping over the rows, columns, and quadrature
 points. Rows corresponding to boundary elements are skipped consistent with the desired boundary condition.
 
-Finally, the local matrix contributions are added to the full matrix using the \ref oft_matrices::oft_matrix::add_values "add_values" method. This
+Finally, the local matrix contributions are added to the full matrix using the \ref oft_la_base::oft_matrix::add_values "add_values" method. This
 method takes the local matrix and list of local variables and uses them to add the local contributions into the full matrix. Depending on the linear
 algebra backed end being used the operations performed by this method are different but the calling structure is the same. This call must be
 surrounded by an <tt>!$omp critical</tt> clause to prevent data races when added contributions into the main matrix. This clause restricts execution
@@ -329,8 +338,9 @@ END DO
 Once the loop has completed local variables are deallocated and the matrix is assembled. This assembly call is needed for linear algebra backends such
 as PETSc. The diagonal entries corresponding to removed boundary rows are then set to 1 in order to produce a non-singular system and allowing imposing
 the boundary value by modifying the RHS vector. Diagonal entries are only set for rows that correspond to boundary elements and are only set on the
-domain with ownership of that element, as indicated by \ref tetmesh_stitching::tetmesh_stitch_type::leo "leo". \ref oft_matrices::oft_matrix::assemble
-"Assemble" is then called again to finalize the matrix and make it available for use in linear algebra operations.
+domain with ownership of that element, as indicated by \ref oft_stitching::oft_seam::leo "leo". \ref oft_la_base::oft_matrix::assemble
+"Assemble" is then called again to finalize the matrix and make it available for use in linear algebra operations. A vector is passed
+to this final call in order to also extract the diagonal entries of the matrix, which are used by some solvers and preconditioners.
 
 ~~~~~~~~~{.F90}
 DEALLOCATE(j)
@@ -350,5 +360,8 @@ DO i=1,quadratic_lagrange%nbe
   CALL mat%add_values(j,j,lop,1,1)
 END DO
 DEALLOCATE(j,lop)
-CALL mat%assemble(oft_lag_vec)
+CALL quadratic_lagrange%vec_create(tmp_vec)
+CALL mat%assemble(tmp_vec)
+CALL tmp_vec%delete
+DEALLOCATE(tmp_vec)
 ~~~~~~~~~

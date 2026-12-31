@@ -103,8 +103,12 @@ TYPE :: native_ilu_struc
   !> Diagonal locations of the matrix pattern [nr] (reference only, owned by the pattern;
   !! valid while the solver's symbolic key matches the matrix)
   INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: pdloc => NULL()
-  !> Level schedules, for matrices without a pattern only (threaded solver only)
-  TYPE(native_ilu_sched), ALLOCATABLE :: sched
+  !> Level schedules, for matrices without a pattern only (threaded solver only) [1]
+  !!
+  !! NVHPC workaround: an array of size 1, as polymorphic copies (`ALLOCATE(..., source=)`)
+  !! made by nvfortran (26.5 and 26.9) mark an unallocated scalar component as allocated,
+  !! and share some of the arrays inside an allocated one with the original
+  TYPE(native_ilu_sched), ALLOCATABLE, DIMENSION(:) :: sched
   !> Level schedules of the matrix pattern (reference only, owned by the pattern; valid
   !! while the solver's symbolic key matches the matrix)
   TYPE(native_ilu_sched), POINTER :: psched => NULL()
@@ -938,6 +942,7 @@ IF(self%initialized.AND.ASSOCIATED(self%A_slice))THEN
     CALL self%delete
     self%A=>A_tmp
     self%sec_rhs=>rhs_tmp
+    self%init_package=self%package ! Reset by delete, needed to free the new factors
   END IF
 END IF
 IF(.NOT.self%initialized)THEN
@@ -1354,6 +1359,7 @@ CASE("superd")
       self%mumps_struct%job = 2
       IF(self%update_graph)self%mumps_struct%job = 4
       CALL dmumps(self%mumps_struct)
+      IF(self%mumps_struct%infog(1)<0)CALL oft_abort('Factorization failed (MUMPS)','lusolver_apply',__FILE__)
       self%refactor=.FALSE.
       self%update_graph=.FALSE.
     END IF
@@ -1364,6 +1370,7 @@ CASE("superd")
     !---
     self%mumps_struct%job = 3 ! Solve phase
     CALL dmumps(self%mumps_struct)
+    IF(self%mumps_struct%infog(1)<0)CALL oft_abort('Solve failed (MUMPS)','lusolver_apply',__FILE__)
 #else
     CALL oft_abort('OFT not compiled with MUMPS','lusolver_apply',__FILE__)
 #endif
@@ -1389,6 +1396,7 @@ CASE("superd")
         CALL sgetrf(A_native%nr,A_native%nr,dmat_r4,A_native%nr,piv,info)
         IF(info/=0)CALL oft_abort('Factorization failed (LAPACK FP32)','lusolver_apply',__FILE__)
         self%refactor=.FALSE.
+        self%update_graph=.FALSE.
       END IF
       dmat_r4=>self%atmp_r4; piv=>self%ipiv
       CALL sgetrs('N',A_native%nr,nrhs,dmat_r4,A_native%nr,piv,vals_r4,ldb,info)
@@ -1414,6 +1422,7 @@ CASE("superd")
         CALL dgetrf(A_native%nr,A_native%nr,dmat,A_native%nr,piv,info)
         IF(info/=0)CALL oft_abort('Factorization failed (LAPACK)','lusolver_apply',__FILE__)
         self%refactor=.FALSE.
+        self%update_graph=.FALSE.
       END IF
       dmat=>self%atmp; piv=>self%ipiv
       CALL dgetrs('N',A_native%nr,nrhs,dmat,A_native%nr,piv,vals,ldb,info)
@@ -1501,12 +1510,18 @@ END DO
 END SUBROUTINE pardiso_set_graph
 !------------------------------------------------------------------------------
 !> Update solver after changing settings/operators
+!!
+!! The factorization is redone on the next application, including the symbolic steps if
+!! `new_pattern` is `.TRUE.`. A pending request for the symbolic steps (including the one for the
+!! first factorization) is kept if `new_pattern` is `.FALSE.`.
 !------------------------------------------------------------------------------
 recursive subroutine lusolver_update(self,new_pattern)
 class(oft_lusolver), intent(inout) :: self
 LOGICAL, optional, intent(in) :: new_pattern !< Update matrix pattern (optional)
 self%refactor=.TRUE.
-IF(PRESENT(new_pattern))self%update_graph=new_pattern
+IF(PRESENT(new_pattern))THEN
+  IF(new_pattern)self%update_graph=.TRUE.
+END IF
 end subroutine lusolver_update
 !------------------------------------------------------------------------------
 !> Setup solver from XML definition
@@ -2930,15 +2945,15 @@ IF(self%update_graph.OR.(.NOT.lu_key_matches(self%sym_key,A_native)))THEN
         IF(ASSOCIATED(A_native%pattern))THEN
           self%native_struct%psched=>native_pattern_ilu_sched(A_native%pattern)
         ELSE
-          ALLOCATE(self%native_struct%sched)
-          CALL native_ilu_sched_build(A_native%nr,A_native%kr,A_native%lc,self%native_struct%sched)
+          ALLOCATE(self%native_struct%sched(1))
+          CALL native_ilu_sched_build(A_native%nr,A_native%kr,A_native%lc,self%native_struct%sched(1))
         END IF
         IF(oft_debug_print(2))THEN
           WRITE(*,'(2X,A,I0,A,I0,A)')'ILU(0) level schedules (',A_native%nr,' rows, ',A_native%nnz,' non-zeros):'
           IF(ASSOCIATED(self%native_struct%psched))THEN
             CALL native_ilu_sched_stats(self%native_struct%psched,'    ')
           ELSE
-            CALL native_ilu_sched_stats(self%native_struct%sched,'    ')
+            CALL native_ilu_sched_stats(self%native_struct%sched(1),'    ')
           END IF
         END IF
       END IF
@@ -2984,7 +2999,7 @@ IF(self%refactor)THEN
       ELSE IF(ASSOCIATED(self%native_struct%psched))THEN
         CALL ilu_native_factor(self,A_native,mat_vals,ierr,self%native_struct%psched)
       ELSE IF(ALLOCATED(self%native_struct%sched))THEN
-        CALL ilu_native_factor(self,A_native,mat_vals,ierr,self%native_struct%sched)
+        CALL ilu_native_factor(self,A_native,mat_vals,ierr,self%native_struct%sched(1))
       ELSE
         CALL ilu_native_factor(self,A_native,mat_vals,ierr)
       END IF
@@ -3103,7 +3118,7 @@ SELECT CASE(TRIM(self%package))
           ELSE IF(ASSOCIATED(self%native_struct%psched))THEN
             CALL ilu_native_solve_r4(self%native_struct,A_native,x_r4,self%native_struct%psched)
           ELSE IF(ALLOCATED(self%native_struct%sched))THEN
-            CALL ilu_native_solve_r4(self%native_struct,A_native,x_r4,self%native_struct%sched)
+            CALL ilu_native_solve_r4(self%native_struct,A_native,x_r4,self%native_struct%sched(1))
           ELSE
             CALL ilu_native_solve_r4(self%native_struct,A_native,x_r4)
           END IF
@@ -3125,7 +3140,7 @@ SELECT CASE(TRIM(self%package))
         ELSE IF(ASSOCIATED(self%native_struct%psched))THEN
           CALL ilu_native_solve(self%native_struct,A_native,x(:,i),self%native_struct%psched)
         ELSE IF(ALLOCATED(self%native_struct%sched))THEN
-          CALL ilu_native_solve(self%native_struct,A_native,x(:,i),self%native_struct%sched)
+          CALL ilu_native_solve(self%native_struct,A_native,x(:,i),self%native_struct%sched(1))
         ELSE
           CALL ilu_native_solve(self%native_struct,A_native,x(:,i))
         END IF
@@ -3281,7 +3296,7 @@ IF(ALLOCATED(nstruct%sfac))DEALLOCATE(nstruct%sfac)
 IF(ALLOCATED(nstruct%sfac_r4))DEALLOCATE(nstruct%sfac_r4)
 NULLIFY(nstruct%pdloc)
 IF(ALLOCATED(nstruct%sched))THEN
-  CALL native_ilu_sched_free(nstruct%sched)
+  CALL native_ilu_sched_free(nstruct%sched(1))
   DEALLOCATE(nstruct%sched)
 END IF
 NULLIFY(nstruct%psched)

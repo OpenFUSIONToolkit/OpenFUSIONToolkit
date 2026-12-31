@@ -1376,6 +1376,9 @@ int main(int argc, char** argv) {
                 avx2_test, _, _ = check_c_compiles_and_runs(avx2_test_source, "-mavx2", tmp_dict)
                 if not avx2_test:
                     oblas_options += ['NO_AVX2=1']
+        if self.config_dict['CC_VENDOR'] == 'nvidia':
+            # OpenBLAS targets a generic CPU with NVIDIA compilers, for which its AVX-512 kernels do not compile
+            oblas_options += ['NO_AVX512=1']
         if self.dynamic_arch:
             oblas_options += ['DYNAMIC_ARCH=1']
         build_lines = [
@@ -1824,7 +1827,8 @@ class UMFPACK(package):
             error_exit('CMAKE >= 3.22 required for UMFPACK', ('Update or retry with "--build_cmake=1" to build a compatible version',))
         AMD_CMAKE_options = [
             "-DCMAKE_INSTALL_PREFIX={UMFPACK_ROOT}",
-            "-DCMAKE_INSTALL_LIBDIR=lib"
+            "-DCMAKE_INSTALL_LIBDIR=lib",
+            "-DSUITESPARSE_USE_CUDA:BOOL=OFF" # Not used by OFT, otherwise enabled if CUDA is found
         ]
         if self.shared_libs:
             AMD_CMAKE_options += [
@@ -1934,6 +1938,9 @@ class SCALAPACK(package):
             cmake_options.append('-DCMAKE_C_FLAGS="-std=gnu17 -Wno-implicit-function-declaration -Wno-incompatible-pointer-types -Wno-implicit-int"')
             if int(self.config_dict['CC_VERSION'].split(".")[0]) > 9:
                 cmake_options.append('-DCMAKE_Fortran_FLAGS="-fallow-argument-mismatch"')
+        elif self.config_dict['CC_VENDOR'] == 'llvm':
+            # Legacy (K&R style) C sources: implicit declarations are errors by default in Clang 16+
+            cmake_options.append('-DCMAKE_C_FLAGS="-std=gnu17 -Wno-implicit-function-declaration -Wno-incompatible-pointer-types -Wno-implicit-int"')
         if 'MACOS_SDK_PATH' in self.config_dict:
             cmake_options.append('-DCMAKE_OSX_SYSROOT={0}'.format(self.config_dict['MACOS_SDK_PATH']))
         build_lines = [

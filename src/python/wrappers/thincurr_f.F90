@@ -833,7 +833,7 @@ END SUBROUTINE thincurr_Msensor
 SUBROUTINE thincurr_get_sensor_name(sensor_ptr,sensor_ind,sensor_name,error_str) BIND(C,NAME="thincurr_get_sensor_name")
 TYPE(c_ptr), VALUE, INTENT(in) :: sensor_ptr !< Pointer to sensor object
 INTEGER(KIND=c_int), VALUE, INTENT(in) :: sensor_ind !< Index of the sensor
-CHARACTER(KIND=c_char), INTENT(out) :: sensor_name(40) !< Name of the sensor
+CHARACTER(KIND=c_char), INTENT(out) :: sensor_name(41) !< Name of the sensor
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error message
 TYPE(tw_sensors), POINTER :: sensors
 CALL copy_string('',error_str)

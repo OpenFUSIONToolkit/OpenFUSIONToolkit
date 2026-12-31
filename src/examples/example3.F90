@@ -71,7 +71,7 @@ TYPE(oft_ml_fem_comp_type) :: ML_vlagrange
 TYPE(oft_taylor_hmodes) :: taylor_states
 !!\subsection doc_marklin_ex1_code_grid Setup Grid
 !!
-!!As in the previous \ref ex1 "examples" the runtime environment, grid and plotting files must be setup
+!!As in the previous \ref doc_api_ex1 "examples" the runtime environment, grid and plotting files must be setup
 !!before the FE setup begins.
 !---Initialize enviroment
 CALL oft_init
@@ -81,7 +81,7 @@ CALL plot_file%setup("Example3")
 CALL mg_mesh%mesh%setup_io(plot_file,order)
 !!\subsection doc_marklin_ex1_code_fem Setup FE Types
 !!
-!!As in \ref ex2 "example 2" we construct the finite element space, MG vector cache, and interpolation
+!!As in \ref doc_api_ex2 "example 2" we construct the finite element space, MG vector cache, and interpolation
 !!operators. In this case the setup procedure is done for each required finite element space.
 !---Lagrange
 ALLOCATE(taylor_states%ML_lagrange)

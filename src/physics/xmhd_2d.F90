@@ -1,5 +1,7 @@
 !---------------------------------------------------------------------------
 ! Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+!
+! SPDX-License-Identifier: LGPL-3.0-only
 !---------------------------------------------------------------------------
 !> @file xmhd_2d.F90
 !
@@ -229,7 +231,7 @@ real(r8), allocatable, dimension(:) :: extrapt
 type(oft_vector_ptr), allocatable, dimension(:) :: extrap_fields
 !---
 character(LEN=TDIFF_RST_LEN) :: rst_char
-integer(i4) :: i,j,io_stat,rst_tmp,npre
+integer(i4) :: i,j,io_stat,rst_tmp,npre,nbuild
 real(r8) :: n_avg, u_avg(3), T_avg, psi_avg, by_avg,elapsed_time
 real(r8), pointer :: plot_vals(:),plot_vec(:,:)
 current_sim=>self
@@ -308,7 +310,8 @@ nksolver%its=30
 nksolver%atol=self%nl_tol
 nksolver%rtol=1.d-20 ! Disable relative tolerance
 IF(self%mfnk)THEN
-  nksolver%J_update=>mfnk_update
+  !---The matrix-free operator differences `nksolver%A` itself, so the value from the Newton solver is reused
+  nksolver%J_update_fval=>mfnk_update
   nksolver%up_freq=1
 ELSE
   nksolver%J_update=>update_jacobian
@@ -337,6 +340,7 @@ END IF
 ! Begin time stepping
 !---------------------------------------------------------------------------
 npre=0
+nbuild=0
 DO i=1,self%nsteps
   IF(oft_env%head_proc)CALL mytimer%tick()
   IF(self%timestep_cn)THEN
@@ -357,7 +361,10 @@ DO i=1,self%nsteps
   IF(ABS(1.d0-self%jac_dt/pre_jac_dt)>0.1d0)npre=0
   IF((.NOT.self%mfnk).OR.MOD(npre,self%pre_freq)==0)THEN
     CALL update_jacobian(u)
-    CALL solver%pre%update(.TRUE.)
+    !---The sparsity pattern is fixed, but some LU packages also keep the matching and scaling from the last
+    !---full update. Repeat it for the first two updates, as the initial state may not be representative
+    nbuild=nbuild+1
+    CALL solver%pre%update(nbuild<=2)
     pre_jac_dt=self%jac_dt
   END IF
   !
@@ -1772,10 +1779,11 @@ END SUBROUTINE jac_finalize
 !---------------------------------------------------------------------------
 !> Update matrix-free Jacobian on all levels with new solution
 !---------------------------------------------------------------------------
-subroutine mfnk_update(uin)
+subroutine mfnk_update(uin,fin)
 class(oft_vector), target, intent(inout) :: uin !< Current field
+class(oft_vector), target, intent(inout) :: fin !< Non-linear function evaluated at `uin`
 IF(oft_debug_print(1))write(*,*)'Updating 2D MUG MF-Jacobian'
-CALL current_sim%mf_mat%update(uin)
+CALL current_sim%mf_mat%update(uin,fin)
 END SUBROUTINE mfnk_update
 !---------------------------------------------------------------------------
 !> Update Jacobian matrices on all levels with new solution

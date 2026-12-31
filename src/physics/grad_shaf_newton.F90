@@ -302,8 +302,13 @@ mfop%p_scale=equil%p_scale
 ALLOCATE(mfop%eta_reg(device%mesh%nreg))
 mfop%eta_reg=-1.d0
 NULLIFY(self%a0,self%m0)
-CALL build_linearized(mfop,self%a0,self%m0,equil%psi,0.d0,.FALSE.,0.d0,bounds=bnd)
+CALL build_linearized(mfop,self%a0,self%m0,equil%psi,0.d0,.FALSE.,0.d0,ierr=ierr,bounds=bnd)
 DEALLOCATE(mfop%eta_reg)
+IF(ierr/=0)THEN ! No closed flux surfaces (checked above, so not expected)
+  self%err_msg='the equilibrium has no closed flux surfaces'
+  ierr=-11
+  RETURN
+END IF
 ALLOCATE(self%vb(self%n,2),self%yb(self%n,2))
 self%vb=0.d0
 DO i=1,SIZE(bnd%lim_nodes)

@@ -11,6 +11,7 @@ import itertools
 import pytest
 import numpy as np
 from scipy import constants
+from tokamaker_testing import mp_run  # Also adds the OFT python package to the path
 test_dir = os.path.abspath(os.path.dirname(__file__))
 
 _COCOS_VALID = tuple(list(range(1, 9)) + list(range(11, 19)))
@@ -707,7 +708,6 @@ def test_cocos_writer_solve():
     every index and both signs of Ip the file equals the conversion of the native file (keep="lab", or
     "numeric_signs" for cocos=2 with Ip > 0 and the default keep) and is identified as the requested index; the
     default cocos=2 file with ip_sign=-1 carries the lab directions (CURRENT > 0, F and B0 negated)'''
-    from tokamaker_testing import mp_run
     from OpenFUSIONToolkit.TokaMaker.cocos import (convert_geqdsk, reverse_ip, identify_cocos, check_cocos,
                                                    cocos_params, _rewrite_native_geqdsk)
     from OpenFUSIONToolkit.TokaMaker.eqdsk import _read_geqdsk

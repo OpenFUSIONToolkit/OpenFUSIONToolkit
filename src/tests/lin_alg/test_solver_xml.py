@@ -1,3 +1,8 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
 import os
 import sys
 import pytest
@@ -55,12 +60,12 @@ def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1,
         fid.write(xml_template.format(xml_file))
     return run_OFT("./test_solver_xml oft.in oft_in.xml", nprocs, 60, expect_abort=expect_abort)
 
-def validate_result(iteration_count,converged_error):
-    #
+def validate_result(iteration_count,converged_error,its_tol=0.05):
+    # `its_tol`: allowed relative difference in iteration count (always at least 2 iterations)
     fid = open('xml.results','r')
     its_test = int(fid.readline())
     if iteration_count is not None:
-        if abs(iteration_count-its_test) >= max(3,0.05*iteration_count):
+        if abs(iteration_count-its_test) >= max(3,its_tol*iteration_count):
             print("FAILED: Iteration count incorrect!")
             print("  Expected = {0}".format(iteration_count))
             print("  Actual =   {0}".format(its_test))
@@ -448,8 +453,10 @@ def test_gmres_schwarz_cell(schwarz_type):
     """.format(schwarz_type)
     iteration_count = {"restricted": 58, "additive": 100, "weighted": 60}[schwarz_type]
     converged_error = 5.1147216970434615
+    # The additive count depends on round-off: 94 to 107 seen with different compilers and threads
+    its_tol = 0.1 if schwarz_type == "additive" else 0.05
     assert xml_setup(xml_file,petsc=False,cell_parts=4)
-    assert validate_result(iteration_count,converged_error)
+    assert validate_result(iteration_count,converged_error,its_tol)
 
 #============================================================================
 # Native Schwarz in cell mode with field based blocks selected from XML: on this single field

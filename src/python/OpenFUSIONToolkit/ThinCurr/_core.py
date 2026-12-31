@@ -14,7 +14,8 @@ import ctypes
 import tempfile
 import numpy
 import h5py
-import scipy
+import scipy.linalg
+import scipy.sparse
 from ._interface import *
 from ._homology_cli import compute_homology
 from .junctions import insulate_junction_file
@@ -547,15 +548,16 @@ class ThinCurr():
             raise Exception(error_string.value.decode())
         sensor_names = []
         for i in range(nsensors.value):
-            sensor_name = ctypes.create_string_buffer(b"",40)
+            sensor_name = ctypes.create_string_buffer(b"",41)
             error_string = self._oft_env.get_c_errorbuff()
             thincurr_get_sensor_name(sensor_loc,c_int(i+1),sensor_name,error_string)
             if error_string.value != b'':
                 raise Exception(error_string.value.decode())
             sensor_names.append(sensor_name.value.decode().strip())
-        return numpy.ctypeslib.as_array(ctypes.cast(Ms_loc, c_double_ptr),shape=(self.nelems,nsensors.value)), \
-               numpy.ctypeslib.as_array(ctypes.cast(Msc_loc, c_double_ptr),shape=(self.n_icoils,nsensors.value)), \
-               {'names': sensor_names, 'ptr': sensor_loc}
+        # Copy, as the next call replaces the Fortran arrays
+        Msensor = numpy.ctypeslib.as_array(ctypes.cast(Ms_loc, c_double_ptr),shape=(self.nelems,nsensors.value)).copy()
+        Msc = numpy.ctypeslib.as_array(ctypes.cast(Msc_loc, c_double_ptr),shape=(self.n_icoils,nsensors.value)).copy()
+        return Msensor, Msc, {'names': sensor_names, 'ptr': sensor_loc}
 
     def get_eta_values(self,include_eta_vol=False):
         '''! Get model resistivity values.
@@ -1002,12 +1004,17 @@ class ThinCurr_reduced:
     def get_eigs(self):
         '''! Compute eigenmodes for reduced model
 
-        @result Eigenvalues `(:)`
-        @result Eigenvectors `(:,:)`
+        @result Eigenvalues in descending order `(nBasis)`
+        @result Eigenvectors as basis weights, normalized to unit length `(nBasis,nBasis)`
+        (first index is the eigenmode)
         '''
-        eig_vals, eig_vecs = numpy.linalg.eig(numpy.dot(numpy.linalg.inv(self.R),self.L))
-        sort_inds = (-eig_vals).argsort()
-        return eig_vals[sort_inds], eig_vecs[sort_inds,:]
+        # Remove small asymmetry that is present when the full model uses HODLR compression
+        L_sym = (self.L + self.L.T)/2.0
+        R_sym = (self.R + self.R.T)/2.0
+        # Eigenvalues are returned in ascending order with eigenvectors stored in columns
+        eig_vals, eig_vecs = scipy.linalg.eigh(L_sym,R_sym)
+        eig_vecs /= numpy.linalg.norm(eig_vecs,axis=0)
+        return eig_vals[::-1].copy(), eig_vecs[:,::-1].T.copy()
 
     def run_td(self,dt,nsteps,coil_currs,status_freq=10,plot_freq=10):
         r'''! Perform a time-domain simulation

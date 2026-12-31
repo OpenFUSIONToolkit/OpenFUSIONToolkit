@@ -325,15 +325,30 @@ class Marklin():
         if error_string.value != b'':
             raise Exception(error_string.value)
 
+    @staticmethod
+    def _check_facs(name,facs,nfields,description):
+        '''! Check that there is one scale factor for each field, as Fortran reads that many values
+
+        @param name Name of argument (for error message)
+        @param facs Scale factors
+        @param nfields Number of available fields
+        @param description Description of fields (for error message)
+        @result Scale factors as a contiguous array [nfields]
+        '''
+        facs = numpy.ascontiguousarray(facs, dtype=numpy.float64)
+        if facs.shape != (nfields,):
+            raise ValueError('"{0}" must have one value for each of the {1} computed {2}, but has shape {3}'.format(
+                name,nfields,description,facs.shape))
+        return facs
+
     def get_ainterp(self,hmode_facs,bn_gauge=False):
         r'''! Create field interpolator for vector potential
 
-        @param imode Index of eigenstate
+        @param hmode_facs Scale factor for each computed eigenstate [nm]
         @param bn_gauge Use B-field gauge (A_t = 0 @ wall)?
         @result Field interpolation object
         '''
-        if hmode_facs.shape[0] > self.nm:
-            raise ValueError("Requested mode number exceeds number of available modes")
+        hmode_facs = self._check_facs('hmode_facs',hmode_facs,self.nm,'eigenstates')
         interpolation_ptr = c_void_p()
         error_string = self._oft_env.get_c_errorbuff()
         marklin_get_aint(self._marklin_ptr,hmode_facs,ctypes.byref(interpolation_ptr),bn_gauge,error_string)
@@ -344,7 +359,8 @@ class Marklin():
     def get_binterp(self,hmode_facs=None,vac_facs=None):
         r'''! Create field interpolator for magnetic field
 
-        @param imode Index of eigenstate
+        @param hmode_facs Scale factor for each computed eigenstate [nm] (default: zero if `vac_facs` is specified)
+        @param vac_facs Scale factor for each computed vacuum field [nh] (default: zero if `hmode_facs` is specified)
         @result Field interpolation object
         '''
         if hmode_facs is None:
@@ -352,10 +368,11 @@ class Marklin():
                 raise ValueError('"hmode_facs" or "vac_facs" must be specified.')
             hmode_facs = numpy.zeros((self.nm,), dtype=numpy.float64)
         else:
-            if hmode_facs.shape[0] > self.nm:
-                raise ValueError("Requested mode number exceeds number of available modes")
+            hmode_facs = self._check_facs('hmode_facs',hmode_facs,self.nm,'eigenstates')
         if vac_facs is None:
             vac_facs = numpy.zeros((self.nh,), dtype=numpy.float64)
+        else:
+            vac_facs = self._check_facs('vac_facs',vac_facs,self.nh,'vacuum fields')
         interpolation_ptr = c_void_p()
         error_string = self._oft_env.get_c_errorbuff()
         marklin_get_bint(self._marklin_ptr,hmode_facs,vac_facs,ctypes.byref(interpolation_ptr),error_string)

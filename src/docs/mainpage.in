@@ -58,7 +58,7 @@ The following is a list of documented examples for using the OFT API
   - \ref doc_api_ex1
   - \ref doc_api_ex2
 
-Further examples exist in the \ref testing "regression tests" sub-folders `src/tests/*`.
+Further examples exist in the \ref doc_tests "regression tests" sub-folders `src/tests/*`.
 
 \section doc_main_api_docs Detailed API documentation
 

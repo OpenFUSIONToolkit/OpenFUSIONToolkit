@@ -1,3 +1,8 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # Infinite-n (ideal ballooning) stability boundary driver for the
 # TokaMaker -> GPEC negative-triangularity pedestal workflow.

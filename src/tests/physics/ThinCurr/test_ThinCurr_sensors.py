@@ -4,13 +4,14 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
 # ThinCurr tests: Mirnov sensor geometry and couplings, and toroidal Fourier sensor arrays on a driven torus
+import ctypes
 import os
 import pytest
 import numpy as np
 from thincurr_testing import ThinCurr_setup, mp_run, mu0
 from OpenFUSIONToolkit.io import write_oft_xml
 from OpenFUSIONToolkit.ThinCurr.coils import ThinCurr_Icoil, ThinCurr_XML
-from OpenFUSIONToolkit.ThinCurr.sensor import save_sensors, Mirnov
+from OpenFUSIONToolkit.ThinCurr.sensor import save_sensors, circular_flux_loop, Mirnov
 test_dir = os.path.abspath(os.path.dirname(__file__))
 
 
@@ -147,3 +148,61 @@ def test_mirnov_point(coil_type):
     # A loop of side dx approaches the point value as dx^2
     assert np.abs(Ms_loop - Ms_point).max() < 1.E-5*np.abs(Ms_point).max()
     assert np.allclose(Msc_loop, Msc_point, rtol=1.E-6, atol=0.0)
+
+
+def run_sensor_memory(mp_q):
+    """Results of consecutive `compute_Msensor` calls, and the space needed by and provided for sensor names"""
+    try:
+        from OpenFUSIONToolkit import OFT_env
+        from OpenFUSIONToolkit.ThinCurr import ThinCurr, _core
+        tw_model = ThinCurr(OFT_env(nthreads=-1))
+        tw_model.setup_model(mesh_file='tw_test-torus.h5',xml_filename='oft_in.xml')
+        # Record the size of each buffer passed for a name, and the bytes written when there is more space than needed
+        provided, written = [], []
+        get_sensor_name = _core.thincurr_get_sensor_name
+        def check_sensor_name(sensor_ptr, sensor_ind, sensor_name, error_str):
+            large_buffer = ctypes.create_string_buffer(b'\xff'*128, 128)
+            get_sensor_name(sensor_ptr, sensor_ind, large_buffer, error_str)
+            provided.append(ctypes.sizeof(sensor_name))
+            written.append(len(large_buffer.raw.rstrip(b'\xff')))
+            sensor_name.value = large_buffer.value
+        _core.thincurr_get_sensor_name = check_sensor_name
+        names = ['A'*40, 'B', 'C']
+        save_sensors([circular_flux_loop(1.4+0.01*k, 0.1, name) for k, name in enumerate(names)], 'memory_1.loc')
+        save_sensors([circular_flux_loop(0.5+0.01*k, 0.3, name) for k, name in enumerate(names)], 'memory_2.loc')
+        first = tw_model.compute_Msensor('memory_1.loc')
+        copies = [np.array(first[0]), np.array(first[1])]
+        second = tw_model.compute_Msensor('memory_2.loc')
+        mp_q.put({
+            'kept': [np.array_equal(first[i], copies[i]) for i in range(2)],
+            'change': [np.abs(second[i]-copies[i]).max()/np.abs(copies[i]).max() for i in range(2)],
+            'owned': [bool(result[i].flags.owndata) for result in (first, second) for i in range(2)],
+            'names': [name.decode() if isinstance(name, bytes) else name for name in first[2]['names']],
+            'provided': provided,
+            'written': written
+        })
+    except BaseException as e:
+        print(e)
+        mp_q.put(None)
+
+
+@pytest.mark.coverage
+def test_sensor_memory():
+    '''Sensor couplings are not changed by the next `compute_Msensor` call, and sensor names (up to 40 characters)
+    fit in the buffer they are written to'''
+    os.chdir(test_dir)
+    xml = ThinCurr_XML()
+    xml.set_eta([10.0*mu0])
+    coil = ThinCurr_Icoil(name="Test")
+    coil.add_circular_subcoil([1.6, 0.6])
+    xml.add_Icoil(coil)
+    write_oft_xml([xml], "oft_in.xml")
+    result = mp_run(run_sensor_memory, ())
+    assert result is not None
+    assert all(result['kept'])
+    assert min(result['change']) > 1.E-2
+    assert all(result['owned'])
+    assert result['names'] == ['A'*40, 'B', 'C']
+    assert len(result['written']) == 6
+    for written, provided in zip(result['written'], result['provided']):
+        assert written <= provided

@@ -13,6 +13,8 @@ import copy
 import collections
 import ctypes
 import numbers
+import sys
+import weakref
 from warnings import warn
 import numpy
 from ._interface import *
@@ -23,6 +25,20 @@ from ..fe import Lagrange_2D_field_interpolator
 ## Bootstrap current profiles of get_boot_profs, in the Fortran `boot_prof_names` order
 _BOOT_PROF_NAMES = ('psi_n', 'jdotB_bs_raw', 'jphi_bs_raw', 'jphi_pd_raw', 'jphi_total', 'jphi_bs',
                     'jphi_pd', 'jphi_ind', 'jphi_saw', 'jphi_fixed')
+
+def _read_only_copy(array):
+    '''! Copy an array and mark the copy as read-only
+
+    Used for values that follow the Fortran solution, so that writing to a returned array raises an exception
+    instead of only changing the copy
+
+    @param array Array to copy
+    @result Read-only copy of `array`
+    '''
+    array = array.copy()
+    array.flags.writeable = False
+    return array
+
 
 def create_prof_file(self, filename, profile_dict, name):
     '''! Create profile input file to be read by load_profiles()
@@ -213,6 +229,31 @@ def _boot_state_message(boot_ops, inputs):
             + (', '.join(kept) if kept else 'none') + '. Run boot_reset() to return them to their defaults.')
 
 
+def _user_stacklevel():
+    r'''! Get the `stacklevel` that attributes a warning raised by the caller to the code outside this module, for
+    methods that are called directly or through a wrapper (Python hides a `DeprecationWarning` attributed to a library)
+
+    @result Value of `stacklevel` for `warn()`
+    '''
+    level = 1
+    frame = sys._getframe(1)
+    while (frame.f_back is not None) and (frame.f_globals.get('__name__') == __name__):
+        frame = frame.f_back
+        level += 1
+    return level
+
+
+def _warn_unconverged_modes(nmissing, nmodes):
+    r'''! Warn if an eigenvalue solve did not converge all of the requested modes
+
+    @param nmissing Number of modes that did not converge
+    @param nmodes Number of modes requested
+    '''
+    if nmissing > 0:
+        warn("Only {0} of {1} modes converged: the others are returned last, with zero eigenvectors".format(nmodes-nmissing,nmodes),
+             stacklevel=_user_stacklevel())
+
+
 class tokamaker_settings:
     r'''! TokaMaker settings class'''
     def __init__(self):
@@ -312,6 +353,8 @@ class TokaMaker():
         self._fe_ptr = c_void_p()
         ## Internal Grad-Shafranov object (@ref psi_grad_shaf.gs_equil "gs_equil")
         self._tMaker_equil = None
+        ## All existing equilibrium objects for this model, including copies (weak references, see `reset()`)
+        self._equilibria = weakref.WeakSet()
         ## Internal mesh object
         self._mesh_ptr = c_void_p()
         ## General settings object
@@ -356,23 +399,34 @@ class TokaMaker():
         self.lim_contour = None
         ## Limiting contours (if multiple)
         self.lim_contours = None
-        ## Coil self-inductance matrix [ncoils]
+        ## Coil mutual inductance matrix [ncoils,ncoils]
         self.Lcoils = None
+        ## View of the Fortran array that `Lcoils` is copied from
+        self._Lcoils_ref = None
 
     def __del__(self):
         '''! Free Fortran-side objects by calling `reset()` before object is deleted or GC'd'''
         self.reset()
 
     def reset(self):
-        '''! Reset G-S object to enable loading a new mesh and coil configuration'''
+        '''! Reset G-S object to enable loading a new mesh and coil configuration
+
+        @note Equilibrium objects from this model (eg. from `solve()` or `copy_eq()`) and field interpolators use
+        its mesh, so they cannot be used after this call and raise an exception instead
+        '''
         if not self._tMaker_ptr:
             return # Nothing to do
+        for equil in list(self._equilibria):
+            equil._invalidate()
+        if self._tMaker_equil is not None:
+            # Weak references may already be cleared when this object is GC'd
+            self._tMaker_equil._invalidate()
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_destroy(self._tMaker_ptr,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        if self._tMaker_equil is not None:
-            del self._tMaker_equil
+        # Existing interpolators share this pointer object, so they can detect that the FE representation is gone
+        self._fe_ptr.value = None
         self.nregs = -1
         self.np = -1
         # Reset defaults
@@ -399,6 +453,8 @@ class TokaMaker():
         self.lim_contour = None
         self.lim_contours = None
         self.Lcoils = None
+        self._Lcoils_ref = None
+        self.dist_coils = {}
 
     def print_ascii_logo(self, italic=True):
         '''! Print TokaMaker ASCII logo
@@ -662,26 +718,31 @@ class TokaMaker():
             raise Exception(error_string.value)
         # Update vacuum flux
         self._F0 = F0
-        # Get coil count and reference to coil self-inductance matrix
+        # Get coil count and coil mutual inductance matrix
         self.ncoils = ncoils.value
-        self.Lcoils = numpy.ctypeslib.as_array(Lmat_loc,shape=(self.ncoils,self.ncoils))
+        self._Lcoils_ref = numpy.ctypeslib.as_array(Lmat_loc,shape=(self.ncoils,self.ncoils))
+        self.Lcoils = self._Lcoils_ref.copy()
         # Create equilibirum object
         self._tMaker_equil = TokaMaker_equilibrium(self)
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_equil_set(self._tMaker_ptr,self._tMaker_equil.c_ptr,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        # Get limiter contour
-        npts = c_int()
-        r_loc = c_double_ptr()
-        nloops = c_int()
-        loop_ptr = c_int_ptr()
+        # Get limiter contour (first call only gets the sizes)
+        npts = c_int(0)
+        nloops = c_int(0)
+        lim_pts = numpy.zeros((1,2),dtype=numpy.float64) # Placeholders, not used by Fortran when npts=0
+        loop_ptr = numpy.zeros((1,),dtype=numpy.int32)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_get_limiter(self._tMaker_ptr,ctypes.byref(npts),ctypes.byref(r_loc),ctypes.byref(nloops),ctypes.byref(loop_ptr),error_string)
+        tokamaker_get_limiter(self._tMaker_ptr,ctypes.byref(npts),lim_pts,ctypes.byref(nloops),loop_ptr,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        loop_ptr = numpy.ctypeslib.as_array(loop_ptr,shape=(nloops.value+1,))
-        lim_pts = numpy.ctypeslib.as_array(r_loc,shape=(npts.value, 2))
+        lim_pts = numpy.zeros((npts.value,2),dtype=numpy.float64)
+        loop_ptr = numpy.zeros((nloops.value+1,),dtype=numpy.int32)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_get_limiter(self._tMaker_ptr,ctypes.byref(npts),lim_pts,ctypes.byref(nloops),loop_ptr,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
         self.lim_contours = []
         for i in range(nloops.value):
             lim_contour = numpy.vstack((lim_pts[loop_ptr[i]-1:loop_ptr[i+1]-1,:],lim_pts[loop_ptr[i]-1,:]))
@@ -700,16 +761,17 @@ class TokaMaker():
         tokamaker_get_mesh(self._tMaker_ptr,ctypes.byref(np_loc),ctypes.byref(r_loc),ctypes.byref(nc_loc),ctypes.byref(lc_loc),ctypes.byref(reg_loc),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+        # Copy mesh arrays, as `reset()` frees the Fortran arrays
         ## Number of points in mesh
         self.np = np_loc.value
         ## Number of cells in mesh
         self.nc = nc_loc.value
         ## Mesh vertices [np,3] (last column should be all zeros)
-        self.r = numpy.ctypeslib.as_array(r_loc,shape=(self.np, 3))
+        self.r = numpy.ctypeslib.as_array(r_loc,shape=(self.np, 3)).copy()
         ## Mesh triangles [nc,3]
-        self.lc = numpy.ctypeslib.as_array(lc_loc,shape=(self.nc, 3))
+        self.lc = numpy.ctypeslib.as_array(lc_loc,shape=(self.nc, 3)).copy()
         ## Mesh regions [nc]
-        self.reg = numpy.ctypeslib.as_array(reg_loc,shape=(self.nc,))
+        self.reg = numpy.ctypeslib.as_array(reg_loc,shape=(self.nc,)).copy()
 
     @property
     def c_ptr(self):
@@ -773,24 +835,33 @@ class TokaMaker():
 
     @property
     def o_point(self):
-        r'''! Location of O-point (magnetic axis) [2]'''
+        r'''! Location of O-point (magnetic axis) [2] (read-only copy)'''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.o_point
 
     @property
     def lim_point(self):
-        r'''! Limiting point (limter or active X-point) [2]'''
+        r'''! Limiting point (limter or active X-point) [2] (read-only copy)'''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.lim_point
 
     @property
     def psi_bounds(self):
-        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2]'''
+        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2] (read-only copy)
+
+        Assign two values to the property to change the bounds, see
+        @ref TokaMaker.TokaMaker_equilibrium.psi_bounds "psi_bounds"'''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
         return self._tMaker_equil.psi_bounds
+
+    @psi_bounds.setter
+    def psi_bounds(self,value):
+        if self._tMaker_equil is None:
+            raise ValueError("Equilibrium object is `None`")
+        self._tMaker_equil.psi_bounds = value
 
     def coil_dict2vec(self,coil_dict=None,keep_virtual=False,default_value=0.0):
         '''! Create coil vector from dictionary of values
@@ -1686,6 +1757,10 @@ class TokaMaker():
     def replace_eq(self,source_eq=None,source_file=None,skip_targets=False,skip_constraints=False):
         '''! Replace the current equilibrium object with a copy of another equilibrium object or one loaded from file
 
+        @note The time-dependent solver is removed, as it was set up from the previous equilibrium. @ref setup_td must
+        be called again before using @ref step_td. Existing @ref OpenFUSIONToolkit.TokaMaker.mug_tok.MUGToksim "MUGToksim"
+        objects cannot be used after this call.
+
         @param source_eq `TokaMaker_equilibrium` object to copy from
         @param source_file Path to a file containing a TokaMaker equilibrium
         @param skip_targets When copying, skip copying target values
@@ -1748,6 +1823,9 @@ class TokaMaker():
 
     def set_psi_dt(self,psi0,dt,coil_currents=None,coil_voltages=None):
         '''! Set reference poloidal flux and time step for eddy currents in .solve()
+
+        @note A positive `dt` requires a free-boundary model (`settings.free_boundary=True`), otherwise an
+        exception is raised
 
         @param psi0 Reference poloidal flux at t-dt (unnormalized)
         @param dt Time since reference poloidal flux
@@ -2625,7 +2703,8 @@ class TokaMaker():
 
         @param coil_name Name of coil to modify
         @param curr_dist Relative current density [self.np] (None to disable non-uniform distribution and return to uniform current)
-        @param normalize Normalize distribution to have unit current?
+        @param normalize Normalize distribution to have unit current? (if this is not possible an exception is raised
+        and the existing distribution is kept)
         '''
         if coil_name not in self.coil_sets:
             raise KeyError('Unknown coil "{0}"'.format(coil_name))
@@ -2643,16 +2722,19 @@ class TokaMaker():
         tokamaker_set_coil_current_dist(self._tMaker_ptr,iCoil_c,curr_dist,ctypes.byref(dist_coil_ptr),c_bool(normalize),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        # Update python side coil distribution if successful
+        # Update python side coil distribution and inductances if successful
         if iCoil_c.value > 0:
-            self.dist_coils[iCoil] = numpy.ctypeslib.as_array(dist_coil_ptr,shape=(self.np,))
+            self.dist_coils[iCoil] = numpy.ctypeslib.as_array(dist_coil_ptr,shape=(self.np,)).copy()
         else:
             self.dist_coils.pop(iCoil,None)
+        self.Lcoils = self._Lcoils_ref.copy()
 
     def eig_wall(self,neigs=4,pm=False):
         r'''! Compute eigenvalues (\f$ 1 / \tau_{L/R} \f$) for conducting structures
 
         @deprecated Use `compute_wall_modes` method instead.
+
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
 
         @param neigs Number of eigenvalues to compute
         @param pm Print solver statistics and raw eigenvalues?
@@ -2674,9 +2756,12 @@ class TokaMaker():
     def compute_wall_modes(self,nmodes=4,pm=False):
         r'''! Compute wall current modes for conducting structures
 
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
+
         @param nmodes Number of modes to compute
         @param pm Print solver statistics and raw eigenvalues?
-        @result L/R time constants \f$ \tau_{L/R} \f$ [nmodes], eigenvectors [nmodes,self.np]
+        @result L/R time constants \f$ \tau_{L/R} \f$ [nmodes] (1E-99 for modes that did not converge),
+                eigenvectors [nmodes,self.np]
         '''
         eig_vals = numpy.zeros((nmodes,2),dtype=numpy.float64)
         eig_vecs = numpy.zeros((nmodes,self.np),dtype=numpy.float64)
@@ -2684,6 +2769,7 @@ class TokaMaker():
         tokamaker_eig_wall(self._tMaker_ptr,c_int(nmodes),eig_vals,eig_vecs,pm,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+        _warn_unconverged_modes(numpy.count_nonzero(eig_vals[:,0] > 1.E98),nmodes)
         return 1.0/eig_vals[:,0], eig_vecs
 
     def eig_td(self,omega=-1.E4,neigs=4,include_bounds=True,pm=False,damping_scale=-1.0):
@@ -2691,9 +2777,11 @@ class TokaMaker():
 
         @deprecated Use `compute_linear_stability` method instead.
 
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
+
         @param omega Growth rate localization point (eigenvalues closest to this value will be found)
         @param neigs Number of eigenvalues to compute
-        @param include_bounds Include bounding flux terms for constant normalized profiles?
+        @param include_bounds Include bounding flux terms for constant normalized profiles? (requires a plasma)
         @param pm Print solver statistics and raw eigenvalues?
         @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
         @result eigenvalues[neigs,2], eigenvectors[neigs,self.np]
@@ -2711,30 +2799,51 @@ class TokaMaker():
         eig_vecs = numpy.zeros((neigs,self.np),dtype=numpy.float64)
         damp_coeff = abs(omega)*damping_scale
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_eig_td(self._tMaker_equil.c_ptr,c_double(-omega),c_int(neigs),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),pm,error_string)
+        tokamaker_eig_td(self._tMaker_equil.c_ptr,c_double(-omega),c_int(neigs),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),
+                         c_int(0),numpy.zeros((1,2),dtype=numpy.float64),c_double(-1.0),False,pm,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+        _warn_unconverged_modes(numpy.count_nonzero(eig_vals[:,0] < -1.E98),neigs)
         eig_vals[:,0] *= -1.0
         return eig_vals, eig_vecs
 
-    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0):
+    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=None,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
+
+        See `TokaMaker_equilibrium.compute_linear_stability` for the plasma inertia model enabled by `mass_density` and the
+        flux constraint.
+
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
-        @param include_bounds Include bounding flux terms for constant normalized profiles?
+        @param include_bounds Include bounding flux terms for constant normalized profiles? (requires a plasma)
         @param pm Print solver statistics and raw eigenvalues?
-        @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
-        @result \f$ \gamma \f$ [nmodes], eigenvectors [nmodes,self.np]
+        @param damping_scale Deprecated, use `mass_density` instead. Scale factor for damping term to artificially limit
+                             growth rate (`None` or negative to disable)
+        @param mass_density Plasma mass density [kg/m^3] for inertia inside the LCFS: `None` (massless, default), a
+                            uniform value (recommended), or a piecewise linear profile [:,2] of
+                            (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3]). This is not a number density [m^-3]:
+                            multiply the ion number density by the ion mass. For example, about 4.2E-7 kg/m^3 for a
+                            50/50 DT plasma with an ion density of 1E20 m^-3
+        @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
+        @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
+                               `mass_density`)
+        @result \f$ \gamma \f$ [nmodes] (complex if `mass_density` is set), eigenvectors [nmodes,self.np]
         '''
         if self._tMaker_equil is None:
             raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.compute_linear_stability(omega,nmodes,include_bounds,pm,damping_scale)
+        return self._tMaker_equil.compute_linear_stability(omega,nmodes,include_bounds,pm,damping_scale,mass_density,grad_floor,
+                                                           flux_constraint)
 
     def setup_td(self,dt,lin_tol,nl_tol,pre_plasma=False):
         '''! Setup the time-dependent G-S solver
 
-        @note Requires at least one conducting region (finite `eta`) or Vcoil (see @ref set_vcoils), otherwise an exception is raised
+        @note Requires a free-boundary model (`settings.free_boundary=True`) with at least one conducting region
+        (finite `eta`) or Vcoil (see @ref set_vcoils), otherwise an exception is raised
+
+        @note The solver starts from, and then updates, the current equilibrium. Call this method again if that
+        equilibrium is replaced (see @ref replace_eq)
 
         @param dt Starting time step
         @param lin_tol Tolerance for linear solver
@@ -2754,6 +2863,8 @@ class TokaMaker():
         @param coil_currents Coil currents at the end of the timestep (if `None`, current coil currents are used)
         @param coil_voltages Coil voltages to apply over the timestep (if `None`, zero voltages are assumed)
         @result new time, new dt, # of NL iterations, # of linear iterations, # of retries
+
+        @note An exception is raised if @ref setup_td was not called for the current equilibrium
 
         @note If every attempt fails, # of retries is negative (-4), but the returned time is still advanced (by the
         last reduced timestep, `dt/16`) even though the solution is not advanced. Check that # of retries is
@@ -3086,8 +3197,10 @@ class TokaMaker_equilibrium():
         tokamaker_equil_copy(self._tMaker.c_ptr,source_ptr,ctypes.byref(self._equil_ptr),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
+        self._tMaker._equilibria.add(self)
 
-        # Get references to internal variables
+        # Get references to internal variables (views of Fortran memory that change with each solve, so public
+        # properties and methods must return values or copies)
         o_loc = c_double_ptr()
         lim_loc = c_double_ptr()
         x_loc = c_double_ptr()
@@ -3138,17 +3251,35 @@ class TokaMaker_equilibrium():
                 }
                 self.set_profiles(ffp_prof=default_prof, pp_prof=default_prof)
 
+    ## Attributes that refer to the TokaMaker model or to Fortran memory, removed by `_invalidate()`
+    _model_attrs = ('_tMaker', '_equil_ptr', '_ffp_scale', '_p_scale', '_o_point', '_lim_point', '_x_points',
+                    '_diverted', '_psi_bounds', '_has_plasma')
+
     def __del__(self):
-        '''! Free Fortran-side objects by calling `reset()` before object is deleted or GC'd'''
-        if not self._equil_ptr:
+        '''! Free Fortran-side objects before object is deleted or GC'd'''
+        self._invalidate()
+
+    def _invalidate(self):
+        '''! Free Fortran-side objects and remove all references to them
+
+        Called when this object is deleted or its TokaMaker object is reset. Using the equilibrium afterward raises
+        an exception (see `__getattr__()`).
+        '''
+        equil_ptr = self.__dict__.get('_equil_ptr')
+        for name in self._model_attrs:
+            self.__dict__.pop(name,None)
+        if not equil_ptr:
             return # Nothing to do
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_equil_destroy(self._equil_ptr,error_string)
+        tokamaker_equil_destroy(equil_ptr,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        self._tMaker = None
-        self._oft_env = None
-        self._equil_ptr = c_void_p()
+
+    def __getattr__(self,name):
+        '''! Raise a clear error if a removed attribute is used (only called for attributes that do not exist)'''
+        if name in self._model_attrs:
+            raise RuntimeError('Equilibrium can no longer be used, as its TokaMaker object was reset or deleted')
+        raise AttributeError("'{0}' object has no attribute '{1}'".format(type(self).__name__,name))
 
     def copy(self):
         r'''! Create a copy of the equilibrium object'''
@@ -3206,18 +3337,28 @@ class TokaMaker_equilibrium():
 
     @property
     def o_point(self):
-        r'''! Location of O-point (magnetic axis) [2]'''
-        return self._o_point
+        r'''! Location of O-point (magnetic axis) [2] (read-only copy)'''
+        return _read_only_copy(self._o_point)
 
     @property
     def lim_point(self):
-        r'''! Limiting point (limter or active X-point) [2]'''
-        return self._lim_point
+        r'''! Limiting point (limter or active X-point) [2] (read-only copy)'''
+        return _read_only_copy(self._lim_point)
 
     @property
     def psi_bounds(self):
-        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2]'''
-        return self._psi_bounds
+        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2] (read-only copy)
+
+        Assign two values to the property to change the bounds until the next solve (eg. `[-1.E99,1.E99]` to remove
+        the LCFS, so that field lines can be traced from any point with @ref trace_open_surf)'''
+        return _read_only_copy(self._psi_bounds)
+
+    @psi_bounds.setter
+    def psi_bounds(self,value):
+        value = numpy.asarray(value, dtype=numpy.float64)
+        if value.shape != (2,):
+            raise ValueError('"psi_bounds" must have two values, but has shape {0}'.format(value.shape))
+        self._psi_bounds[:] = value
 
     @property
     def Vacuum(self):
@@ -3846,13 +3987,14 @@ class TokaMaker_equilibrium():
         if self.psi_convention == 0:
             psi = 1.0-psi
         npoints = c_int()
-        points_loc = c_double_ptr()
+        maxpoints = 80000 # Maximum number of steps for the tracer in `gs_trace_surf`
+        points = numpy.empty((maxpoints,2),dtype=numpy.float64)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_trace_surf(self._equil_ptr,c_double(psi),ctypes.byref(points_loc),ctypes.byref(npoints),error_string)
+        tokamaker_trace_surf(self._equil_ptr,c_double(psi),c_int(maxpoints),points,ctypes.byref(npoints),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
         if npoints.value > 0:
-            pts = numpy.ctypeslib.as_array(points_loc,shape=(npoints.value, 2))
+            pts = points[:npoints.value,:].copy() # Copy to release the unused part of the buffer
             if nresample is not None:
                 arclength = numpy.r_[0.0, numpy.cumsum(numpy.linalg.norm(numpy.diff(pts,axis=0),axis=1))]
                 arclength_resample = numpy.linspace(0.0, arclength[-1], nresample)
@@ -3978,7 +4120,7 @@ class TokaMaker_equilibrium():
             for i in range(self._x_points.shape[0]):
                 if self._x_points[i,0] < 0.0:
                     break
-            return self._x_points[:i,:], self.diverted
+            return self._x_points[:i,:].copy(), self.diverted
 
     def get_field_eval(self,field_type):
         r'''! Create field interpolator for vector potential
@@ -4002,7 +4144,7 @@ class TokaMaker_equilibrium():
             field_dim = 3
         elif imode >= 5:
             field_dim = 2
-        return TokaMaker_field_interpolator(self._equil_ptr,int_obj,imode,field_dim)
+        return TokaMaker_field_interpolator(self,int_obj,imode,field_dim)
 
     def get_stats(self,lcfs_pad=None,axis_pad=0.02,li_normalization='std',geom_type='max',beta_Ip=None):
         r'''! Get information (Ip, q, kappa, etc.) about current G-S equilbirium
@@ -4336,15 +4478,21 @@ class TokaMaker_equilibrium():
 
         @result sampling points [:,2], flux values [:]
         '''
-        npts = c_int()
-        pts_loc = c_double_ptr()
-        flux_loc = c_double_ptr()
+        # First call only gets the number of points
+        npts = c_int(0)
+        pts = numpy.zeros((1,2),dtype=numpy.float64) # Placeholders, not used by Fortran when npts=0
+        fluxes = numpy.zeros((1,),dtype=numpy.float64)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_get_vfixed(self._equil_ptr,ctypes.byref(npts),ctypes.byref(pts_loc),ctypes.byref(flux_loc),error_string)
+        tokamaker_get_vfixed(self._equil_ptr,ctypes.byref(npts),pts,fluxes,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        return numpy.ctypeslib.as_array(pts_loc,shape=(npts.value, 2)), \
-            numpy.ctypeslib.as_array(flux_loc,shape=(npts.value,))
+        pts = numpy.zeros((npts.value,2),dtype=numpy.float64)
+        fluxes = numpy.zeros((npts.value,),dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_get_vfixed(self._equil_ptr,ctypes.byref(npts),pts,fluxes,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        return pts, fluxes
 
     def calc_inductance(self):
         r'''! Get mutual inductance matrix between coils
@@ -4395,26 +4543,129 @@ class TokaMaker_equilibrium():
             raise Exception(error_string.value)
         return result.value
 
-    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=-1.0):
+    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=None,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
+
+        Without `mass_density` the plasma is massless and the system is \f$ K x = -\gamma M_{\sigma} x \f$, where
+        \f$ K \f$ is the linearized G-S operator and \f$ M_{\sigma} \f$ holds the conductivities.
+
+        In the massless model the growth rate of a mode is set by the conductors alone, so as a mode approaches
+        the ideal-wall limit its growth rate grows without bound. Past that limit the growth rate returns with the
+        opposite sign, as a strongly damped mode, so an ideally unstable plasma can look stable. Plasma inertia
+        (`mass_density`) keeps such modes in the spectrum with a finite growth rate on Alfvenic time scales. This
+        replaces the deprecated `damping_scale` (a plasma resistivity that limits the growth rate), whose result
+        depends on the value chosen and on `omega`. See @ref doc_gs_main_stab for the model, its limits and how to
+        choose options.
+
+        With `mass_density`, plasma inertia inside the LCFS is included through the kinetic energy of the motion
+        normal to the flux surfaces, \f$ \xi_n = -\delta \psi / |\nabla \psi_0| \f$, and the quadratic problem
+        \f$ (K + \gamma M_{\sigma} + \gamma^2 M_{\rho}) x = 0 \f$ is solved, with
+        \f$ M_{\rho} = \mu_0 \int_{P} \rho R \phi_i \phi_j / |\nabla \psi_0|^2 dA \f$. \f$ |\nabla \psi_0| \f$,
+        which vanishes at the magnetic axis and X-points, is limited below by `grad_floor` times its maximum in the
+        plasma. Stable modes can then oscillate, so the growth rates are returned as complex values and the
+        eigenvectors are their real parts.
+
+        Growth rates on conductor time scales are not changed by realistic densities or by `grad_floor`. Growth
+        rates on Alfvenic time scales are approximate, not a prediction: the mass of motion along the flux surfaces
+        and the compressional energy are left out, which overestimates the growth rate for a given \f$ K \f$. With
+        `include_bounds=True`, or with `include_bounds=False` and a finite current density or pressure gradient at
+        the LCFS, \f$ K \f$ itself is not the ideal-MHD energy and the result is not a bound on the growth rate.
+        Once a mode grows much faster than the conductor time scales it can no longer be controlled, so in practice
+        only the fact that it is on the Alfvenic branch matters.
+
+        @note Plasma inertia is _not_ meant to provide accurate growth rates. It limits growth rates, so that modes are
+        not lost when they become ideal-wall unstable. A uniform density is enough for this. Density
+        profiles are experimental: they do not make the growth rates more accurate, and a warning is issued if one is used.
+
+        With `flux_constraint` (the default when `mass_density` is set) the eigenvectors are constrained by
+        \f$ \int_P \delta\psi / R \, dA = 0 \f$ through a Lagrange multiplier. This is the plasma-wide average of
+        the ideal-MHD condition on each flux surface, and removes an unphysical unstable direction of \f$ K \f$ that
+        raises (or lowers) \f$ \psi \f$ throughout the plasma. It can also be applied without `mass_density`. It
+        also changes the stable modes, so the massless limit of the inertia model matches the massless model only if
+        the constraint is applied to both. If `omega` is exactly an eigenvalue of the constrained system the
+        constraint is singular (as the shifted operator is at an eigenvalue of the unconstrained one) and an error
+        is raised: change `omega` slightly.
+
+        @note Search near the conductor time scales of interest. The spectrum near Alfvenic rates also has many
+        closely spaced stable oscillations, so a search with `omega` there may not converge. Modes that do not
+        converge are returned last, with a growth rate of -1E99 and a zero eigenvector, and a warning is issued.
+        Searching near the conductor time scales can also find a mode that has moved to the Alfvenic branch, but
+        the modes returned are those closest to `omega` in the complex plane: without conductor modes nearby,
+        request enough modes (`nmodes`) to reach past the stable oscillations.
+
+        @note Requires a free-boundary model (`settings.free_boundary=True`), otherwise an exception is raised
 
         @param omega Growth rate localization point (growth rates closest to this value will be found)
         @param nmodes Number of modes to compute
-        @param include_bounds Include bounding flux terms for constant normalized profiles?
+        @param include_bounds Include bounding flux terms for constant normalized profiles? (requires a plasma)
         @param pm Print solver statistics and raw eigenvalues?
-        @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
-        @result \f$ \gamma \f$ [nmodes], eigenvectors [nmodes,self._tMaker.np]
+        @param damping_scale Deprecated, use `mass_density` instead. Scale factor for damping term to artificially limit
+                             growth rate (`None` or negative to disable)
+        @param mass_density Plasma mass density [kg/m^3] for inertia inside the LCFS: `None` (massless, default), a
+                            uniform value (recommended), or a piecewise linear profile [:,2] of
+                            (\f$ \hat{\psi} \f$, \f$ \rho \f$ [kg/m^3]) with \f$ \hat{\psi} \f$ increasing
+                            and in [0,1], using the same normalized flux convention as the other profiles
+                            (`psi_convention`). This is not a number density [m^-3]:
+                            multiply the ion number density by the ion mass. For example, about 4.2E-7 kg/m^3 for a
+                            50/50 DT plasma with an ion density of 1E20 m^-3
+        @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
+        @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
+                               `mass_density`)
+        @result \f$ \gamma \f$ [nmodes] (complex if `mass_density` is set), eigenvectors [nmodes,self._tMaker.np]
         '''
+        if damping_scale is None:
+            damping_scale = -1.0
+        else:
+            warn(
+                "`damping_scale` is deprecated, use `mass_density` instead. This argument will be removed in a future version.",
+                DeprecationWarning,
+                stacklevel=_user_stacklevel()
+            )
         if omega < 0.0:
             raise ValueError("Omega should be positive to search for unstable modes (positive growth rates)")
+        if not numpy.isfinite(omega):
+            raise ValueError("Omega must be finite")
+        if flux_constraint is None:
+            flux_constraint = mass_density is not None
+        if mass_density is None:
+            rho_prof = numpy.zeros((1,2),dtype=numpy.float64)
+            nrho = 0
+        else:
+            if numpy.ndim(mass_density) == 0:
+                rho_prof = numpy.array([[0.0, mass_density], [1.0, mass_density]],dtype=numpy.float64)
+            else:
+                rho_prof = numpy.ascontiguousarray(mass_density,dtype=numpy.float64)
+                if (rho_prof.ndim != 2) or (rho_prof.shape[1] != 2) or (rho_prof.shape[0] < 2):
+                    raise ValueError("Mass density profile must have shape [n,2] with n >= 2")
+            if not numpy.all(numpy.isfinite(rho_prof)):
+                raise ValueError("Mass density values (and profile locations) must be finite")
+            if numpy.any(numpy.diff(rho_prof[:,0]) <= 0.0):
+                raise ValueError("Normalized flux values of the mass density profile must be increasing")
+            if (rho_prof[0,0] < 0.0) or (rho_prof[-1,0] > 1.0):
+                raise ValueError("Normalized flux values of the mass density profile must be in [0,1]")
+            if self.psi_convention == 1: # Solver uses 0 on axis and 1 at the LCFS
+                rho_prof = numpy.ascontiguousarray(numpy.column_stack((1.0-rho_prof[::-1,0],rho_prof[::-1,1])))
+            if numpy.any(rho_prof[:,1] < 0.0) or (rho_prof[:,1].max() <= 0.0):
+                raise ValueError("Mass density must be non-negative and positive somewhere")
+            if not (numpy.isfinite(grad_floor) and (grad_floor > 0.0)):
+                raise ValueError("grad_floor must be positive and finite")
+            nrho = rho_prof.shape[0]
+            if numpy.ndim(mass_density) > 0:
+                warn("Plasma inertia with a density profile is experimental, use with care. As a reminder, the present "
+                     "inertia implementation is not meant to provide accurate growth rates. Its purpose is to limit growth "
+                     "rates, so that modes are not lost when they become ideal-wall unstable.", stacklevel=_user_stacklevel())
         eig_vals = numpy.zeros((nmodes,2),dtype=numpy.float64)
         eig_vecs = numpy.zeros((nmodes,self._tMaker.np),dtype=numpy.float64)
         damp_coeff = abs(omega)*damping_scale
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_eig_td(self._equil_ptr,c_double(omega),c_int(nmodes),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),pm,error_string)
+        tokamaker_eig_td(self._equil_ptr,c_double(omega),c_int(nmodes),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),
+                         c_int(nrho),rho_prof,c_double(grad_floor),c_bool(flux_constraint),pm,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        return eig_vals[:,0], eig_vecs
+        _warn_unconverged_modes(numpy.count_nonzero(eig_vals[:,0] < -1.E98),nmodes)
+        if mass_density is None:
+            return eig_vals[:,0], eig_vecs
+        return eig_vals[:,0] + 1j*eig_vals[:,1], eig_vecs
 
     def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7, ip_sign=1, keep=None):
         r'''! Save current equilibrium to gEQDSK format

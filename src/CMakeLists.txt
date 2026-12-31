@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 ########################
 cmake_minimum_required( VERSION 3.27 )
-project( OpenFUSIONToolkit LANGUAGES NONE VERSION "26.9" )
+project( OpenFUSIONToolkit LANGUAGES NONE VERSION "26.12" )
 set( OFT_VER_SUFFIX "" CACHE INTERNAL "Version suffix" )
 set( OFT_PYPI_VER_SUFFIX "" CACHE INTERNAL "Version suffix for PYPI (needs to be pep440)" )
 list( APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake" )
@@ -38,6 +38,8 @@ set(OFT_ERROR_SLEN "200" CACHE STRING "Size of error strings")
 set(OFT_SLEN "80" CACHE STRING "General string length")
 set(OFT_LAPACK_LIBRARIES "" CACHE STRING "BLAS/LAPACK libraries to link (skips search with FindLAPACK if set)")
 set(OFT_HDF5_WAIT "30" CACHE STRING "Wait time (s) for HDF5 file creation")
+set(OFT_GPU_BACKEND "none" CACHE STRING "GPU offload backend (none, or shadow to debug device transfers without a GPU)")
+set_property(CACHE OFT_GPU_BACKEND PROPERTY STRINGS none shadow)
 
 # Internal variables
 set(OFT_SHARED_LIBS CACHE INTERNAL "package_shared_libs")
@@ -248,6 +250,10 @@ elseif("${CMAKE_Fortran_COMPILER_ID}" MATCHES "LLVMFlang")
   if(OFT_PACKAGE_BUILD)
     message( FATAL_ERROR "Packaging not supported with LLVM compilers" )
   endif()
+  # OpenMP atomic updates of COMPLEX(8) values call libatomic, which LLVM Flang does not link by default
+  if(OFT_USE_OpenMP AND NOT APPLE)
+    set( CMAKE_Fortran_STANDARD_LIBRARIES "${CMAKE_Fortran_STANDARD_LIBRARIES} -latomic" )
+  endif()
   set( CMAKE_C_FLAGS_DEBUG "-g -Og -fno-omit-frame-pointer" )
   set( CMAKE_C_FLAGS_RELEASE "-O3" )
   set( CMAKE_CXX_FLAGS_DEBUG ${CMAKE_C_FLAGS_DEBUG} )
@@ -273,6 +279,16 @@ endif()
 # Internal consistency checks (Debug builds only, eg. shared vector values after release_local)
 if( CMAKE_BUILD_TYPE STREQUAL "Debug" )
   add_definitions( -DOFT_DEBUG )
+endif()
+# GPU offload
+if( OFT_GPU_BACKEND STREQUAL "shadow" )
+  if( OFT_PACKAGE_BUILD )
+    message( FATAL_ERROR "OFT_GPU_BACKEND=shadow is for debugging only and cannot be packaged" )
+  endif()
+  add_definitions( -DOFT_GPU )
+  message( STATUS "GPU offload: shadow backend (debugging without a GPU)" )
+elseif( NOT OFT_GPU_BACKEND STREQUAL "none" )
+  message( FATAL_ERROR "Unknown OFT_GPU_BACKEND \"${OFT_GPU_BACKEND}\", available backends are: none, shadow" )
 endif()
 # OpenMP
 find_package( OpenMP )
@@ -470,6 +486,9 @@ if( OFT_SUPERLU_FOUND )
     include( CheckCSourceCompiles )
     set( CMAKE_REQUIRED_INCLUDES ${OFT_SUPERLU_INCLUDE_DIRS} )
     set( CMAKE_REQUIRED_LIBRARIES ${OFT_SUPERLU_LIBRARIES} ${EXT_LIBS} )
+    if( UNIX )
+      list( APPEND CMAKE_REQUIRED_LIBRARIES m ) # Needed by static libraries, not implied by every C compiler
+    endif()
     check_c_source_compiles( "
       #include \"slu_sdefs.h\"
       int main(void) {
@@ -506,6 +525,9 @@ if( OFT_SUPERLU_DIST_FOUND )
     set( CMAKE_REQUIRED_LIBRARIES ${OFT_SUPERLU_DIST_LIBRARIES} ${EXT_LIBS} )
     if( OFT_USE_MPI )
       list( APPEND CMAKE_REQUIRED_LIBRARIES ${MPI_C_LIBRARIES} )
+    endif()
+    if( UNIX )
+      list( APPEND CMAKE_REQUIRED_LIBRARIES m ) # Needed by static libraries, not implied by every C compiler
     endif()
     check_c_source_compiles( "
       #include \"superlu_sdefs.h\"

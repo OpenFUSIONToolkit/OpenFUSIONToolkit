@@ -1,3 +1,8 @@
+!---------------------------------------------------------------------------
+! Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+!
+! SPDX-License-Identifier: LGPL-3.0-only
+!---------------------------------------------------------------------------
 #if !defined(OFT_INCLUDE_GUARD)
 #define OFT_INCLUDE_GUARD
 
@@ -24,5 +29,7 @@
 #define OFT_ERROR_SLEN @OFT_ERROR_SLEN@
 
 #define OFT_HDF5_WAIT @OFT_HDF5_WAIT@
+
+#define OFT_GPU_BACKEND '@OFT_GPU_BACKEND@'
 
 #endif

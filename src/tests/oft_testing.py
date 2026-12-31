@@ -1,6 +1,12 @@
+#------------------------------------------------------------------------------
+# Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#------------------------------------------------------------------------------
 import subprocess
 import multiprocessing
 import queue
+import re
 import signal
 import time
 import os
@@ -92,6 +98,9 @@ def run_OFT(command, nproc, timeout, return_stdout=False, expect_abort=None):
             return True, std_out
         else:
             return True
+    if expect_abort != 'Not compiled with GPU offload support' and \
+            std_err.find('Not compiled with GPU offload support') > -1:
+        pytest.skip("Not compiled with GPU offload")
     if std_out.find('SKIP TEST') > -1:
         pytest.skip("Configuration not supported")
         if return_stdout:
@@ -125,7 +134,9 @@ def run_OFT(command, nproc, timeout, return_stdout=False, expect_abort=None):
             return False, std_out
         else:
             return False
-    if std_out.find('WARNING:') > -1:
+    # Warnings from `oft_warn` go to standard error and are allowed, but with MPI they can occasionally end up in
+    # standard output, so skip warnings with the rank prefix that `oft_warn` adds (eg. "[    0] WARNING:")
+    if re.sub(r'\[ *\d+\] WARNING:', '', std_out).find('WARNING:') > -1:
         print("FAILED: detected OFT warning!")
         if return_stdout:
             return False, std_out
