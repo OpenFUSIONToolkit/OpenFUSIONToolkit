@@ -55,10 +55,15 @@ with `build_libs.py`), in which case the STRUMPACK options below also apply.
 |------------|-------------|-----------|------|
 | `package`  | Solver package to use: native {super, superd, umfpack, mumps, mkl, lapack, strumpack, cudss}, PETSc {petsc, super, superd, umfpack, mumps}. Native default: first available of mkl, strumpack, umfpack, mumps, super, superd; PETSc default: first available of mumps, super, superd, umfpack, petsc for `lu`, and `petsc` for `ilu` | str | No |
 
-\note A factorization can only be updated (refactored) for new values of the same matrix. Its structure (size and
-non-zero pattern) must not change between updates, but entries of the pattern may be zero at first and become non-zero
-later. For a new matrix with a different structure, delete the solver and set up a new one instead of updating it. Some
-packages detect a new pattern when they refactor, but do not rely on this.
+\note An LU factorization can only be updated (refactored) for new values of the same matrix. Its structure (size and
+non-zero pattern) must not change, but entries of the pattern may be zero at first and become non-zero later. For a
+matrix with a different structure, delete the solver and set up a new one. Some packages detect a new structure, but
+others then give wrong results without an error.
+
+\note By default an update reuses the ordering of the matrix and, for some packages, a row permutation and scaling
+chosen from its values. A full update (`update(full_update=.TRUE.)`) repeats these steps for the current values, which
+can be needed for accuracy after large changes. It does not make it safe to change the structure of the matrix.
+Incomplete LU (\ref doc_solvers_basic_ilu) is different, as it detects changes of the structure.
 
 Native only options
 
@@ -87,10 +92,9 @@ Native STRUMPACK options, in a `<strumpack>` group (values of `-1` or omitted us
 
 \note With compression the STRUMPACK factorization is approximate, which is intended for use as a
 preconditioner (eg. Block Jacobi sub-solver). STRUMPACK's iterative refinement is not supported. A
-refactorization with an unchanged non-zero pattern reuses the reordering and MC64 matching/scaling from the
-last full factorization (local and distributed solves). STRUMPACK only pivots within each front, so after large
-changes in matrix values the solution can be inaccurate unless a full factorization is requested
-(`update(.TRUE.)`, as for a change in the non-zero pattern), even though the pattern has not changed.
+refactorization reuses the reordering and MC64 matching/scaling from the last full factorization (local and
+distributed solves). STRUMPACK only pivots within each front, so after large changes in matrix values the
+solution can be inaccurate unless a full update is requested (`update(full_update=.TRUE.)`).
 
 Native cuDSS options, in a `<cudss>` group
 
@@ -105,8 +109,8 @@ OFT to be configured with `OFT_USE_CUDSS=ON` and `OFT_CUDSS_ROOT` set to an inst
 toolkit found by CMake. It does not need `OFT_GPU_BACKEND` or `use_gpu`.
 The matrix and vectors stay on the CPU and are copied for each factorization and solve, so small systems may be
 faster with other packages. MPI tasks on a node share its GPUs in turn if `ppn` is set to the number of tasks
-per node; otherwise all of them use the first GPU. A refactorization with an unchanged pattern reuses the
-ordering. cuDSS only pivots within blocks and replaces pivots that are too small. If this happens and `row_perm`
+per node; otherwise all of them use the first GPU. A refactorization reuses the ordering of the last full
+factorization. cuDSS only pivots within blocks and replaces pivots that are too small. If this happens and `row_perm`
 is set, the analysis is repeated with a row permutation, which can take much longer than all other steps. The
 permutation is kept for refactorizations and is only computed again if it leaves more small pivots than at first.
 In double precision, solutions are refined automatically if pivots were still replaced.

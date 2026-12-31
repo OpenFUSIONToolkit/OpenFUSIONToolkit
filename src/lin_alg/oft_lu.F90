@@ -229,7 +229,8 @@ END TYPE strumpack_struc
 !! and columns are always scaled anew. cuDSS only pivots within blocks: if pivots are too
 !! small and `row_perm` is set, the analysis is repeated with a row permutation (matching and
 !! scaling), which is then kept until the next full factorization or until more pivots are too
-!! small with it than at first.
+!! small with it than at first. A full factorization is also performed automatically if the
+!! non-zero pattern or `row_perm` has changed since the last factorization.
 !!
 !! @note In double precision, solutions are refined if pivots were replaced, even without
 !! `iter_refine` (as PARDISO does).
@@ -396,7 +397,7 @@ END TYPE oft_lusolver
 !! initialized (delete it first).
 !!
 !! The symbolic setup (and for "super" the column ordering) is redone on first use,
-!! on `update(new_pattern=.TRUE.)`, whenever the non-zero pattern or size of the
+!! on `update(full_update=.TRUE.)`, whenever the non-zero pattern or size of the
 !! matrix changes (for matrices without a pattern object, whenever the contents of
 !! their row pointer or column list change) and when `package` is changed, which also
 !! frees the storage of the previous package; the numerical factorization is redone
@@ -435,7 +436,7 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_ilusolver
   !! used when called outside of a parallel region and when the level structure of the
   !! matrix makes it worthwhile (see @ref oft_native_kernels_base::native_ilu_sched_build
   !! "native_ilu_sched_build"). Disabling takes effect at the next application;
-  !! enabling at the next symbolic setup (eg. `update(new_pattern=.TRUE.)`), where the
+  !! enabling at the next symbolic setup (eg. `update(full_update=.TRUE.)`), where the
   !! schedules are fetched (only when more than one thread is available).
   LOGICAL :: threaded = .TRUE.
   !> Drop tolerance ("super" only, SuperLU `ILU_DropTol`): entries of the factors smaller
@@ -1679,19 +1680,23 @@ END SUBROUTINE pardiso_set_graph
 !> Update solver after changing settings/operators
 !!
 !! The factorization is redone on the next application, including the symbolic steps if
-!! `new_pattern` is `.TRUE.`. A pending request for the symbolic steps (including the one for the
-!! first factorization) is kept if `new_pattern` is `.FALSE.`.
+!! `full_update` is `.TRUE.`. A pending request for the symbolic steps (including the one for the
+!! first factorization) is kept if `full_update` is `.FALSE.`.
+!!
+!! The symbolic steps include the ordering and, for some packages, a row permutation and scaling
+!! chosen from the matrix values. Repeating them can be needed for accuracy after large changes.
 !!
 !! @warning Updates are for new values of the same matrix, whose structure (size and non-zero
-!! pattern) must not change. Entries of the pattern may be zero at first and become non-zero later.
-!! For a matrix with a different structure, `delete` the solver and set up a new one.
+!! pattern) must not change, even with `full_update`: some packages keep the original structure and
+!! then give wrong results without an error. Entries of the pattern may be zero at first and become
+!! non-zero later. For a matrix with a different structure, `delete` the solver and set up a new one.
 !------------------------------------------------------------------------------
-recursive subroutine lusolver_update(self,new_pattern)
+recursive subroutine lusolver_update(self,full_update)
 class(oft_lusolver), intent(inout) :: self
-LOGICAL, optional, intent(in) :: new_pattern !< Update matrix pattern (optional)
+LOGICAL, optional, intent(in) :: full_update !< Repeat symbolic steps for the current values? (optional)
 self%refactor=.TRUE.
-IF(PRESENT(new_pattern))THEN
-  IF(new_pattern)self%update_graph=.TRUE.
+IF(PRESENT(full_update))THEN
+  IF(full_update)self%update_graph=.TRUE.
 END IF
 end subroutine lusolver_update
 !------------------------------------------------------------------------------
@@ -3281,7 +3286,7 @@ END SUBROUTINE lu_dist_delete
 !> Apply ILU preconditioner (approximate solve of the linear system)
 !!
 !! The factor storage is set up (symbolic setup) on first use, on
-!! `update(new_pattern=.TRUE.)` and whenever the non-zero pattern or size of the
+!! `update(full_update=.TRUE.)` and whenever the non-zero pattern or size of the
 !! matrix changes; the factorization is redone after any call to `update`. For
 !! "super" the symbolic setup is also redone when `col_perm` changes, and a copy of
 !! a factored solver factors anew (the SuperLU factors cannot be shared).
@@ -4069,15 +4074,15 @@ END SUBROUTINE ilu_pivot_warning
 !> Update solver after changing settings/operators
 !!
 !! The factorization is redone on the next application, including the symbolic
-!! setup if `new_pattern` is `.TRUE.`. Changes to the matrix structure are also
-!! detected automatically.
+!! setup if `full_update` is `.TRUE.`. Unlike for LU, the matrix structure may change:
+!! this is detected automatically, with or without `full_update`.
 !------------------------------------------------------------------------------
-recursive subroutine ilusolver_update(self,new_pattern)
+recursive subroutine ilusolver_update(self,full_update)
 class(oft_ilusolver), intent(inout) :: self
-LOGICAL, optional, intent(in) :: new_pattern !< Update matrix pattern (optional)
+LOGICAL, optional, intent(in) :: full_update !< Repeat symbolic setup? (optional)
 self%refactor=.TRUE.
-IF(PRESENT(new_pattern))THEN
-  IF(new_pattern)self%update_graph=.TRUE.
+IF(PRESENT(full_update))THEN
+  IF(full_update)self%update_graph=.TRUE.
 END IF
 end subroutine ilusolver_update
 !------------------------------------------------------------------------------

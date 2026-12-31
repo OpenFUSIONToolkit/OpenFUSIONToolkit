@@ -12,7 +12,7 @@
 !! - 1: Local matrices built directly: ILU(0) of banded matrices with a full band
 !!   (no fill outside the pattern) is an exact LU factorization, refactoring after
 !!   value changes and after switching to matrices with a different pattern or
-!!   size (with and without `update(new_pattern=.TRUE.)`), matrices without a
+!!   size (with and without `update(full_update=.TRUE.)`), matrices without a
 !!   pattern (also with their structure rebuilt in place with the same size), matrices
 !!   without a global size (`nrg=0`), small-pivot replacement (sign preserving), diagonal shift, deep copies
 !!   of a factored solver, the real and complex ILU(0) kernels called directly, and
@@ -41,7 +41,7 @@
 !! - 7: SuperLU ILUTP ("super") on local matrices built directly: complete LU with no
 !!   dropping (also for several right hand sides and matrices without a pattern),
 !!   refactoring after value and option changes (bitwise equal to a new factorization),
-!!   after pattern and size changes and after `update(new_pattern=.TRUE.)`, column
+!!   after pattern and size changes and after `update(full_update=.TRUE.)`, column
 !!   permutation changes, zero pivot replacement, copies and repeated deletion, matrices
 !!   without a pattern rebuilt in place, and changing the package of an initialized ILU
 !!   solver ("super" and "native") and LU solver ("super" and "lapack").
@@ -432,9 +432,9 @@ ilu%A=>A3
 CALL ilu%apply(u,g)
 CALL check('Refactor: new pattern object detected',rel_resid(A3,u%v,g%v)<1.d-13)
 !---Explicit request for a new symbolic setup
-CALL ilu%update(new_pattern=.TRUE.)
+CALL ilu%update(full_update=.TRUE.)
 CALL ilu%apply(u,g)
-CALL check('Refactor: update(new_pattern)',rel_resid(A3,u%v,g%v)<1.d-13)
+CALL check('Refactor: update(full_update)',rel_resid(A3,u%v,g%v)<1.d-13)
 CALL free_vec(u); CALL free_vec(g)
 !---Back to the smaller matrix
 u=>make_vec(30); g=>make_vec(30)
@@ -1585,9 +1585,9 @@ CALL ilu%apply(u,g)
 CALL check('Super refactor: new pattern object detected',rel_resid(A3,u%v,g%v)<1.d-13)
 !---Explicit request for a new symbolic setup
 A3%M=3.d0*A3%M
-CALL ilu%update(new_pattern=.TRUE.)
+CALL ilu%update(full_update=.TRUE.)
 CALL ilu%apply(u,g)
-CALL check('Super refactor: update(new_pattern)',rel_resid(A3,u%v,g%v)<1.d-13)
+CALL check('Super refactor: update(full_update)',rel_resid(A3,u%v,g%v)<1.d-13)
 CALL free_vec(u); CALL free_vec(g)
 !---Back to the smaller matrix
 u=>make_vec(A1%nr); g=>make_vec(A1%nr)
@@ -1800,7 +1800,7 @@ DEALLOCATE(x,xd,vsave)
 END SUBROUTINE test_super_fp32
 ! Single-precision refactoring: new values with the same pattern (SamePattern refactor)
 ! give the same factors as a new FP32 factorization (bitwise), pattern and size changes
-! and update(new_pattern=.TRUE.) are handled as in double precision, and the precision
+! and update(full_update=.TRUE.) are handled as in double precision, and the precision
 ! can be changed after deleting the solver (factors are freed by the interface of their
 ! precision)
 SUBROUTINE test_super_fp32_refactor()
@@ -1853,9 +1853,9 @@ CALL ilu%apply(u,g)
 CALL check('Super FP32 refactor: new pattern object detected',rel_resid(A3,u%v,g%v)<1.d-5)
 !---Explicit request for a new symbolic setup
 A3%M=3.d0*A3%M
-CALL ilu%update(new_pattern=.TRUE.)
+CALL ilu%update(full_update=.TRUE.)
 CALL ilu%apply(u,g)
-CALL check('Super FP32 refactor: update(new_pattern)',rel_resid(A3,u%v,g%v)<1.d-5)
+CALL check('Super FP32 refactor: update(full_update)',rel_resid(A3,u%v,g%v)<1.d-5)
 !---Precision changed after deletion: double, then single precision again
 CALL ilu%delete
 ilu%single_prec=.FALSE.
@@ -2082,7 +2082,7 @@ CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_nrg_unset
 ! A matrix without a pattern whose structure is rebuilt in place (same arrays, so the same
 ! addresses, number of rows and non-zeros, but a different structure) is detected by the
-! symbolic key, which compares the structure itself: update() without new_pattern then also
+! symbolic key, which compares the structure itself: update() without full_update then also
 ! redoes the symbolic setup (diagonal index and schedules for "native", index copies and
 ! column ordering for "super"), and the new factors solve the new matrix exactly
 SUBROUTINE test_no_pattern_rebuild(pkg)
@@ -2211,7 +2211,7 @@ END SUBROUTINE test_package_switch
 ! Direct LU solves on the GPU with cuDSS on matrices built directly (with fill, unlike the
 ! banded ones). Refactoring after value changes keeps the analysis; a new pattern or size,
 ! or a structure rebuilt in place, is found without being announced (update without
-! new_pattern). The buffers for right hand sides grow and are reused
+! full_update). The buffers for right hand sides grow and are reused
 SUBROUTINE test_cudss_refactor()
 TYPE(oft_native_matrix), POINTER :: A,A2
 TYPE(oft_native_vector), POINTER :: u,g,u2,g2

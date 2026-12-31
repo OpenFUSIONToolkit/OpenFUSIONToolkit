@@ -2053,13 +2053,13 @@ end subroutine ml_precond_apply
 !------------------------------------------------------------------------------
 !> Update solver after changing settings/operators
 !------------------------------------------------------------------------------
-recursive subroutine ml_precond_update(self,new_pattern)
+recursive subroutine ml_precond_update(self,full_update)
 class(oft_ml_precond), intent(inout) :: self !< Solver object
-LOGICAL, optional, intent(in) :: new_pattern
+LOGICAL, optional, intent(in) :: full_update !< Repeat all setup steps, instead of only those that depend on matrix values? (optional)
 !---
-IF(ASSOCIATED(self%smooth_up))CALL self%smooth_up%update(new_pattern)
-IF(ASSOCIATED(self%smooth_down))CALL self%smooth_down%update(new_pattern)
-IF(ASSOCIATED(self%base_solve))CALL self%base_solve%update(new_pattern)
+IF(ASSOCIATED(self%smooth_up))CALL self%smooth_up%update(full_update)
+IF(ASSOCIATED(self%smooth_down))CALL self%smooth_down%update(full_update)
+IF(ASSOCIATED(self%base_solve))CALL self%base_solve%update(full_update)
 end subroutine ml_precond_update
 !------------------------------------------------------------------------------
 !> Destroy Multi-Level preconditioner and deallocate all internal storage
@@ -2619,16 +2619,19 @@ vec%stitch_info=>seam
 END SUBROUTINE bjprecond_local_vec
 !------------------------------------------------------------------------------
 !> Update solver after changing settings/operators
+!!
+!! The values of the local blocks are updated on the next application, and `full_update` is
+!! passed to their solvers. The blocks are always those of the matrix structure at setup.
 !------------------------------------------------------------------------------
-recursive subroutine bjprecond_update(self,new_pattern)
+recursive subroutine bjprecond_update(self,full_update)
 class(oft_bjprecond), intent(inout) :: self !< Solver object
-LOGICAL, optional, intent(in) :: new_pattern !< Update matrix non-zero pattern (optional)
+LOGICAL, optional, intent(in) :: full_update !< Repeat all setup steps, instead of only those that depend on matrix values? (optional)
 INTEGER(i4) :: i
 DEBUG_STACK_PUSH
 self%update_slice=.TRUE.
 IF(ASSOCIATED(self%solvers))THEN
   DO i=1,self%nlocal
-    CALL self%solvers(i)%s%update(new_pattern)
+    CALL self%solvers(i)%s%update(full_update)
   END DO
 END IF
 DEBUG_STACK_POP
@@ -3103,22 +3106,22 @@ END SUBROUTINE schwarz_cell_apply
 !------------------------------------------------------------------------------
 !> Update Schwarz preconditioner after changing settings/operators
 !!
-!! As @ref bjprecond_update (numeric update on next application), except that a new
-!! matrix pattern (`new_pattern=.TRUE.`) frees the subdomains and blocks built from the
-!! old one (their gather plans and submatrix extractions refer to the old pattern), which
-!! are rebuilt on the next application (with the number of blocks originally requested,
-!! including field groups): the blocks and subdomain in cell mode, and in graph mode the
-!! subdomain of each process or the blocks within each process.
+!! As @ref bjprecond_update (numeric update on next application), except that a full
+!! update (`full_update=.TRUE.`) also frees the subdomains and blocks, which are rebuilt
+!! from the current matrix on the next application (with the number of blocks originally
+!! requested, including field groups): the blocks and subdomain in cell mode, and in graph
+!! mode the subdomain of each process or the blocks within each process. Unlike for other
+!! solvers, the non-zero pattern of the matrix may therefore change with a full update.
 !------------------------------------------------------------------------------
-RECURSIVE SUBROUTINE schwarz_update(self,new_pattern)
+RECURSIVE SUBROUTINE schwarz_update(self,full_update)
 CLASS(oft_schwarz_precond), INTENT(inout) :: self !< Solver object
-LOGICAL, OPTIONAL, INTENT(in) :: new_pattern !< Update matrix non-zero pattern (optional)
+LOGICAL, OPTIONAL, INTENT(in) :: full_update !< Also rebuild subdomains and blocks from the current matrix? (optional)
 LOGICAL :: rebuild
 INTEGER(i4) :: nl
 DEBUG_STACK_PUSH
 rebuild=.FALSE.
-IF(PRESENT(new_pattern))rebuild=new_pattern
-!---With a new pattern, subdomains and blocks built from the old one are rebuilt on the
+IF(PRESENT(full_update))rebuild=full_update
+!---With a full update, subdomains and blocks are rebuilt from the current matrix on the
 !   next application, with the requested number of blocks or field groups (cell mode:
 !   blocks and subdomain; graph mode: the subdomain across processes or the blocks within
 !   each process)
@@ -3129,7 +3132,7 @@ ELSE IF(rebuild.AND.(.NOT.self%cell_mode).AND.self%initialized)THEN
   CALL schwarz_delete(self)
   self%nlocal=nl
 ELSE
-  CALL bjprecond_update(self,new_pattern)
+  CALL bjprecond_update(self,full_update)
 END IF
 DEBUG_STACK_POP
 END SUBROUTINE schwarz_update

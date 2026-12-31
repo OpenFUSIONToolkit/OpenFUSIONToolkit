@@ -270,13 +270,21 @@ END SUBROUTINE solver_delete
 !------------------------------------------------------------------------------
 !> Update solver after changing settings/operators
 !!
+!! By default steps that do not depend on the matrix values, or only weakly (eg. the ordering and
+!! row permutation of LU factorizations), may be reused from the last full update. With
+!! `full_update` they are repeated for the current values.
+!!
+!! @warning A full update does not make it safe to change the structure of the matrix (size and
+!! non-zero pattern). Unless the documentation of a solver says otherwise, `delete` the solver and
+!! set up a new one for a matrix with a different structure.
+!!
 !! @note This subroutine is a dummy routine used to specify the interface
 !! of the member function and catch errors in uninitialized solvers
 !------------------------------------------------------------------------------
-RECURSIVE SUBROUTINE solver_update(self,new_pattern)
+RECURSIVE SUBROUTINE solver_update(self,full_update)
 CLASS(oft_solver), intent(inout) :: self !< Solver object
-LOGICAL, optional, intent(in) :: new_pattern !< Update matrix non-zero pattern? (optional)
-IF(ASSOCIATED(self%pre))CALL self%pre%update(new_pattern)
+LOGICAL, optional, intent(in) :: full_update !< Repeat all setup steps, instead of only those that depend on matrix values? (optional)
+IF(ASSOCIATED(self%pre))CALL self%pre%update(full_update)
 END SUBROUTINE solver_update
 !------------------------------------------------------------------------------
 !> Setup solver from XML definition
@@ -333,12 +341,12 @@ IF(PRESENT(propogate))THEN
 END IF
 END SUBROUTINE csolver_delete
 !------------------------------------------------------------------------------
-!> Update solver after changing settings/operators
+!> Update solver after changing settings/operators (see @ref solver_update)
 !------------------------------------------------------------------------------
-recursive SUBROUTINE csolver_update(self,new_pattern)
+recursive SUBROUTINE csolver_update(self,full_update)
 CLASS(oft_csolver), intent(inout) :: self !< Solver object
-LOGICAL, optional, intent(in) :: new_pattern !< Update matrix non-zero pattern? (optional)
-IF(ASSOCIATED(self%pre))CALL self%pre%update(new_pattern)
+LOGICAL, optional, intent(in) :: full_update !< Repeat all setup steps, instead of only those that depend on matrix values? (optional)
+IF(ASSOCIATED(self%pre))CALL self%pre%update(full_update)
 END SUBROUTINE csolver_update
 !------------------------------------------------------------------------------
 !> Setup solver from XML definition

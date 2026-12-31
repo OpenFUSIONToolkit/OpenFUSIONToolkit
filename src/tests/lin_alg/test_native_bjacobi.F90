@@ -304,8 +304,8 @@ IF(dist_lu)THEN
     !---packages also use the current matrix values to refine solutions on other grids)
     IF(ANY(lop_native%i_map(1:lop_native%ni)%per))CALL check_reuse(linv_pre_lu,lop_native,v)
   END IF
-  !---New pattern: drop a symmetric subset of off-diagonal entries (distributed only), which
-  !---must be detected automatically as local factorizations require `update(.TRUE.)`
+  !---New pattern: drop a symmetric subset of off-diagonal entries (distributed only, where it
+  !---is detected automatically; not supported by all packages for local factorizations)
   IF(oft_env%nprocs>1)THEN
     CALL drop_entries(lag_rep,lop_native,graphs(1,1),lop2)
     linv_pre_lu%A=>lop2

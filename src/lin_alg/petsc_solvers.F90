@@ -303,12 +303,12 @@ end subroutine petsc_solver_setup
 !------------------------------------------------------------------------------
 !> Update solver after updating settings/matrix
 !------------------------------------------------------------------------------
-recursive subroutine petsc_solver_update(self,new_pattern)
+recursive subroutine petsc_solver_update(self,full_update)
 class(oft_petsc_solver), intent(inout) :: self !< Solver object
-LOGICAL, optional, intent(in) :: new_pattern !< Update matrix pattern (optional)
+LOGICAL, optional, intent(in) :: full_update !< Not used, PETSc decides which steps to repeat (optional)
 CLASS(oft_petsc_matrix), pointer :: mat,pmat
 INTEGER(i4) :: ierr
-LOGICAL :: update_pattern
+LOGICAL :: do_full
 DEBUG_STACK_PUSH
 IF(self%initialized)THEN
   !---Update matrix references
@@ -322,9 +322,9 @@ IF(self%initialized)THEN
         CALL oft_abort('"pre%A" is not a PETSc matrix object.','petsc_solver_update',__FILE__)
     END IF
   END IF
-  update_pattern=.FALSE.
-  IF(PRESENT(new_pattern))update_pattern=new_pattern
-  IF(update_pattern)THEN
+  do_full=.FALSE.
+  IF(PRESENT(full_update))do_full=full_update
+  IF(do_full)THEN
     CALL KSPSetReusePreconditioner(self%solver,PETSC_FALSE,ierr)
     CALL KSPSetOperators(self%solver,mat%M,pmat%M,ierr)
   ELSE
@@ -1218,21 +1218,21 @@ end FUNCTION petsc_precond_cast
 !------------------------------------------------------------------------------
 !> Update preconditioner after changing settings/operators
 !------------------------------------------------------------------------------
-recursive subroutine precond_update(self,new_pattern)
+recursive subroutine precond_update(self,full_update)
 class(oft_petsc_precond), intent(inout) :: self !< Solver object
-LOGICAL, optional, intent(in) :: new_pattern !< Update matrix pattern (optional)
+LOGICAL, optional, intent(in) :: full_update !< Not used, PETSc decides which steps to repeat (optional)
 !---
 CLASS(oft_petsc_matrix), pointer :: mat
 INTEGER(i4) :: ierr
-LOGICAL :: update_pattern
+LOGICAL :: do_full
 DEBUG_STACK_PUSH
 IF(self%initialized)THEN
   !---Update matrix references
   IF(.NOT.oft_petsc_matrix_cast(mat,self%A)) &
     CALL oft_abort('"A" is not a PETSc matrix object.','precond_update',__FILE__)
-    update_pattern=.FALSE.
-  IF(PRESENT(new_pattern))update_pattern=new_pattern
-  IF(update_pattern)THEN
+    do_full=.FALSE.
+  IF(PRESENT(full_update))do_full=full_update
+  IF(do_full)THEN
     CALL KSPSetReusePreconditioner(self%solver,PETSC_FALSE,ierr)
     CALL KSPSetOperators(self%solver,mat%M,mat%M,ierr)
   ELSE

@@ -78,8 +78,8 @@ def test_ilu_local():
     '''ILU(0) on matrices built directly: one application solves banded systems with no dropped fill
     to round-off (ILU(0) is then the exact LU factorization), refactoring after value changes and after
     switching to matrices with a different pattern or size (detected automatically, or requested with
-    update(new_pattern=.TRUE.)), matrices without a pattern whose structure is rebuilt in place with
-    the same size (detected from the structure itself on update() without new_pattern), matrices
+    update(full_update=.TRUE.)), matrices without a pattern whose structure is rebuilt in place with
+    the same size (detected from the structure itself on update() without full_update), matrices
     without a global size (nrg=0, factored as local), sign-preserving replacement of small and zero
     pivots (checked against
     the solution with the replaced pivot), the diagonal shift (exact solve of the shifted matrix),
@@ -197,7 +197,7 @@ def test_ilu_superlu():
     LU (residual at round-off where ILU(0) is not), also for several right hand sides and matrices
     without a pattern, and does not modify the matrix values; refactoring after value changes and
     after changes of the numerical options reuses the column permutation and elimination tree and
-    matches a new factorization bitwise; pattern and size changes, update(new_pattern=.TRUE.) and
+    matches a new factorization bitwise; pattern and size changes, update(full_update=.TRUE.) and
     column permutation changes redo the symbolic setup; zero pivots are replaced and counted; copies
     of a factored solver factor anew and are deleted independently (no shared SuperLU factors); a
     matrix without a pattern rebuilt in place with the same size is refactored with a new symbolic
@@ -226,7 +226,7 @@ def test_ilu_superlu_fp32():
     it agrees with the double-precision ILUTP to FP32 round-off with the same fill; scaling the matrix
     by a power of 2 far below the FP32 range scales the solution exactly (the matrix is divided by its
     largest magnitude before the FP32 conversion); refactoring after value and option changes matches
-    a new FP32 factorization bitwise; pattern and size changes and update(new_pattern=.TRUE.) redo the
+    a new FP32 factorization bitwise; pattern and size changes and update(full_update=.TRUE.) redo the
     symbolic setup; several right hand sides (outside the FP32 range, and zero) are solved together;
     zero pivots are replaced and counted; the precision can be changed after deleting the solver; and
     copies of a factored solver factor anew and are deleted independently. Skipped without the
