@@ -66,9 +66,9 @@
 !!   after value, pattern and size changes, several right hand sides, single-precision (FP32)
 !!   factors with refinement, copies, package changes and use from several threads. Usable
 !!   solutions are not rejected as those of a singular matrix (rows with very different units,
-!!   matrix changed after the factorization), and an outdated row permutation is replaced.
-!!   Solutions are refined if pivots were replaced, and FP32 solutions that cannot be refined
-!!   are reported.
+!!   nearly singular matrix, matrix changed after the factorization), and an outdated row
+!!   permutation is replaced. Solutions are refined if pivots were replaced, and FP32 solutions
+!!   that cannot be refined are reported.
 !! - 13: cuDSS with a singular matrix (aborts).
 !!
 !! Cases 7, 8 and 11, and case 2 or 3 with `ilu_pkg='super'`, print `SKIP TEST` without SuperLU,
@@ -222,6 +222,7 @@ SELECT CASE(case_id)
   CASE(12)
     CALL test_cudss_refactor()
     CALL test_cudss_units()
+    CALL test_cudss_large()
     CALL test_cudss_lagged()
     CALL test_cudss_replaced()
     CALL test_cudss_rematch(.FALSE.)
@@ -2372,6 +2373,51 @@ CALL check('cuDSS: badly scaled rows, RHS not scaled',res<1.d-12)
 CALL lu%delete
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_cudss_units
+! Nearly singular matrix without replaced pivots: the solutions are very large, so that round-off
+! alone leaves residuals of about 0.5% of the right hand side, but they are accurate and must not be
+! rejected as those of a singular matrix
+SUBROUTINE test_cudss_large()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_lusolver) :: lu
+REAL(r8) :: r,rabs,res
+INTEGER(i4) :: i,j,k
+A=>make_grid(12,1.d0)
+!---Laplacian with natural boundary conditions and a very small shift
+DO i=1,A%nr
+  DO j=A%kr(i),A%kr(i+1)-1
+    A%M(j)=-1.d0
+    IF(A%lc(j)==i)A%M(j)=REAL(A%kr(i+1)-A%kr(i)-1,r8)+2.d-13
+  END DO
+END DO
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+lu%package='cudss'
+lu%A=>A
+DO k=1,4
+  DO i=1,A%nr
+    g%v(i)=1.d0+0.5d0*SIN(REAL(i*k,r8))
+  END DO
+  u%v=0.d0
+  CALL lu%apply(u,g)
+#ifdef HAVE_CUDSS
+  CALL check('cuDSS nearly singular: no pivots replaced',lu%cudss_struct%nreplaced==0)
+#endif
+  CALL check('cuDSS nearly singular: large solution',MAXVAL(ABS(u%v))>1.d12*MAXVAL(ABS(g%v)))
+  res=0.d0
+  DO i=1,A%nr
+    r=g%v(i)
+    rabs=ABS(r)
+    DO j=A%kr(i),A%kr(i+1)-1
+      r=r-A%M(j)*u%v(A%lc(j))
+      rabs=rabs+ABS(A%M(j)*u%v(A%lc(j)))
+    END DO
+    res=MAX(res,ABS(r)/rabs)
+  END DO
+  CALL check('cuDSS nearly singular: accurate',res<1.d-14)
+END DO
+CALL lu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_large
 ! Factors used after the matrix has changed (lagged preconditioner): the solution is still that
 ! of the factored matrix. In double precision pivots are replaced, so that the solution is checked
 SUBROUTINE test_cudss_lagged()

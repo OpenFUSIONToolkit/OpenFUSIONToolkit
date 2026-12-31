@@ -1965,7 +1965,8 @@ END SUBROUTINE cudss_keep_matrix
 !! above its threshold. Solutions are then dominated by the null space, so they are very large
 !! and do not satisfy the equations. The residual is only computed for large solutions and if
 !! pivots were replaced. In the second case the solution was already refined, which makes the
-!! residual small unless the matrix is singular or nearly so.
+!! residual small unless the matrix is singular or nearly so. Otherwise a higher limit is used, as
+!! round-off in an accurate solution also leaves a residual that grows with its size.
 !! A solution that exists in spite of a singular matrix is accepted.
 !!
 !! All sizes are those of the scaled system that was factored, whose largest entries are about 1
@@ -1979,9 +1980,11 @@ INTEGER(i4), INTENT(in) :: nrhs !< Number of RHS
 REAL(r8), CONTIGUOUS, INTENT(in) :: b(:,:) !< Right hand sides
 REAL(r8), CONTIGUOUS, INTENT(in) :: x(:,:) !< Solutions
 REAL(r8), PARAMETER :: max_growth = 1.d12 !< Size of `x` relative to `b` from which to compute the residual
-REAL(r8), PARAMETER :: max_resid = 1.d-3 !< Largest accepted residual, relative to `b` (the residual of a zero solution)
+REAL(r8), PARAMETER :: max_resid = 1.d-1 !< Largest accepted residual, relative to `b` (the residual of a zero solution)
+REAL(r8), PARAMETER :: max_resid_replaced = 1.d-3 !< Same, if pivots were replaced
 INTEGER(i4) :: i,j,k
-REAL(r8) :: tmp,bmax,xmax,rmax
+REAL(r8) :: tmp,bmax,xmax,rmax,rlimit
+rlimit=MERGE(max_resid_replaced,max_resid,cstruct%nreplaced>0)
 DO k=1,nrhs
   bmax=0.d0
   xmax=0.d0
@@ -1998,7 +2001,7 @@ DO k=1,nrhs
     END DO
     rmax=MAX(rmax,ABS(tmp)*cstruct%row_scale(i))
   END DO
-  IF(rmax>max_resid*bmax)CALL cudss_check('Solve',3)
+  IF(rmax>rlimit*bmax)CALL cudss_check('Solve',3)
 END DO
 END SUBROUTINE cudss_check_singular
 !------------------------------------------------------------------------------

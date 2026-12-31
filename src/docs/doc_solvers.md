@@ -114,8 +114,9 @@ factorization. cuDSS only pivots within blocks and replaces pivots that are too 
 is set, the analysis is repeated with a row permutation, which can take much longer than all other steps. The
 permutation is kept for refactorizations and is only computed again if it leaves more small pivots than at first.
 In double precision, solutions are refined automatically if pivots were still replaced.
-cuDSS does not report singular matrices: OFT stops if a solution is not finite or, in double precision, if it was
-checked (after replaced pivots, or if it is very large) and its residual is more than 0.1% of the right hand side.
+cuDSS does not report singular matrices: OFT stops if a solution is not finite or, in double precision, if its
+residual is more than 0.1% of the right hand side after replaced pivots, or more than 10% for a very large solution
+without replaced pivots.
 With `single_prec` other singular matrices are not detected.
 
 \subsection doc_solvers_basic_ilu Incomplete LU Factorization
