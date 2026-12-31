@@ -3213,9 +3213,10 @@ class TokaMaker_equilibrium():
         Called when this object is deleted or its TokaMaker object is reset. Using the equilibrium afterward raises
         an exception (see `__getattr__()`).
         '''
-        equil_ptr = self.__dict__.get('_equil_ptr')
-        for name in self._model_attrs:
-            self.__dict__.pop(name,None)
+        # This may hold the last reference to the TokaMaker object, whose `reset()` calls this method again. Keep all
+        # references until the end, so that happens once nothing is left to free here
+        removed = {name: self.__dict__.pop(name,None) for name in self._model_attrs}
+        equil_ptr = removed['_equil_ptr']
         if not equil_ptr:
             return # Nothing to do
         error_string = self._oft_env.get_c_errorbuff()

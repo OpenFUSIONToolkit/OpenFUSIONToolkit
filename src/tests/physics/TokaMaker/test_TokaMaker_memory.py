@@ -11,7 +11,7 @@ import numpy as np
 from tokamaker_testing import mp_run, create_ITER_mesh, setup_ITER_gs, set_ITER_constraints, solve_ITER_eq
 from OpenFUSIONToolkit import OFT_env
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
-from OpenFUSIONToolkit.TokaMaker import MUGToksim
+from OpenFUSIONToolkit.TokaMaker import MUGToksim, _core
 
 # Points inside the plasma
 EVAL_PTS = np.array([[6.3,0.5],[7.0,0.2],[5.5,-0.4]])
@@ -125,6 +125,73 @@ def test_reset_invalidates_objects():
         for name, passed in results[key].items():
             assert passed, (key, name)
     assert results['Ip'][1] == pytest.approx(results['Ip'][0],rel=1.E-6)
+
+
+def run_outlive_case(mp_q):
+    # Record calls that free Fortran objects, as freeing one twice does not always crash
+    freed = []
+    def record_calls(name):
+        destroy = getattr(_core,name)
+        def wrapper(ptr,error_string):
+            freed.append((name,ptr.value))
+            destroy(ptr,error_string)
+        setattr(_core,name,wrapper)
+    for name in ('tokamaker_equil_destroy','tokamaker_destroy'):
+        record_calls(name)
+    create_ITER_mesh(1.0)
+    myOFT = OFT_env(nthreads=-1)
+    def psi_eval(mygs):
+        return mygs.get_field_eval('PSI')
+    # Objects that keep the model, and the number of equilibria in it
+    cases = {
+        'B': (lambda mygs: mygs.get_field_eval('B'), 1),
+        'PSI': (psi_eval, 1),
+        'F': (lambda mygs: mygs.get_field_eval('F'), 1),
+        'dPSI': (lambda mygs: mygs.get_field_eval('dPSI'), 1),
+        'dBr': (lambda mygs: mygs.get_field_eval('dBr'), 1),
+        'copy_PSI': (lambda mygs: mygs.copy_eq().get_field_eval('PSI'), 2),
+        'both_PSI': (lambda mygs: [psi_eval(mygs), mygs.copy_eq().get_field_eval('PSI')], 2),
+        'active_eq': (lambda mygs: mygs._tMaker_equil, 1),
+        'copy_eq': (lambda mygs: mygs.copy_eq(), 2),
+    }
+    def get_values(obj):
+        if isinstance(obj,list):
+            return [field.eval(EVAL_PTS) for field in obj]
+        return obj.eval(EVAL_PTS) if hasattr(obj,'eval') else obj.get_psi()
+    results = {}
+    for name, (create, nequil) in cases.items():
+        mygs = setup_ITER_gs(myOFT,2)
+        mygs.init_psi(6.3,0.5,2.0,1.4,0.0)
+        obj = create(mygs)
+        expected = get_values(obj)
+        gc.collect()
+        freed.clear()
+        del mygs
+        gc.collect()
+        results[name] = {
+            'usable': np.array_equal(get_values(obj),expected),
+            'model_kept': 'tokamaker_destroy' not in [call[0] for call in freed],
+        }
+        del obj
+        gc.collect()
+        results[name]['freed'] = list(freed)
+        results[name]['nequil'] = nequil
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_objects_outlive_model():
+    '''Interpolators and equilibria can be used after the last other reference to their TokaMaker object is gone, and
+    deleting them then frees each equilibrium and the model exactly once'''
+    results = mp_run(run_outlive_case,(),timeout=120)
+    assert results is not None, "FAILED: process died!"
+    for name, result in results.items():
+        assert result['usable'], name
+        assert result['model_kept'], name
+        calls = [call[0] for call in result['freed']]
+        assert calls == ['tokamaker_equil_destroy']*result['nequil'] + ['tokamaker_destroy'], (name, calls)
+        assert len(set(result['freed'])) == len(calls), (name, result['freed'])
 
 
 def run_accessor_case(mp_q):
