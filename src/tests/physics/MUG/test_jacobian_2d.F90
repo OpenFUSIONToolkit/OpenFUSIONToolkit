@@ -221,7 +221,8 @@ IF(incomp)THEN
 ELSE
   CALL build_approx_jacobian_comp(mhd_sim,u)
 END IF
-CALL mhd_sim%jacobian%apply(w,res)
+! NVHPC workaround: not the generic `apply`, which nvfortran (26.9) fails to compile here ("Empty generic procedure")
+CALL mhd_sim%jacobian%apply_real(w,res)
 END SUBROUTINE jac_product
 ! Largest difference between two vectors, relative to the largest value in the first
 FUNCTION rel_diff(ref,vec) RESULT(diff)
