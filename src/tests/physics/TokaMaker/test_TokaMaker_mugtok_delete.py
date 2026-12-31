@@ -50,7 +50,7 @@ def step_tokamaker(mygs,currents):
 
 
 def run_delete_case(ncycles,nsteps,mp_q):
-    create_ITER_mesh(2.0)
+    create_ITER_mesh(1.0)
     myOFT = OFT_env(nthreads=-1)
     mygs = setup_ITER_gs(myOFT,2)
     set_ITER_constraints(mygs)
