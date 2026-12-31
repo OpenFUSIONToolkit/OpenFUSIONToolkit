@@ -55,6 +55,11 @@ with `build_libs.py`), in which case the STRUMPACK options below also apply.
 |------------|-------------|-----------|------|
 | `package`  | Solver package to use: native {super, superd, umfpack, mumps, mkl, lapack, strumpack, cudss}, PETSc {petsc, super, superd, umfpack, mumps}. Native default: first available of mkl, strumpack, umfpack, mumps, super, superd; PETSc default: first available of mumps, super, superd, umfpack, petsc for `lu`, and `petsc` for `ilu` | str | No |
 
+\note A factorization can only be updated (refactored) for new values of the same matrix. Its structure (size and
+non-zero pattern) must not change between updates, but entries of the pattern may be zero at first and become non-zero
+later. For a new matrix with a different structure, delete the solver and set up a new one instead of updating it. Some
+packages detect a new pattern when they refactor, but do not rely on this.
+
 Native only options
 
 | Group         | Description | Type      | List |
@@ -91,7 +96,7 @@ Native cuDSS options, in a `<cudss>` group
 
 | Group          | Description | Type      | List |
 |----------------|-------------|-----------|------|
-| `iter_refine`  | Perform iterative refinement (default: false). With `single_prec` this recovers double-precision accuracy, with residuals computed on the CPU | bool | No |
+| `iter_refine`  | Perform iterative refinement (default: false). In double precision this is always done if pivots were replaced (see below). With `single_prec` this recovers double-precision accuracy unless the matrix is too ill-conditioned, for which a warning is printed (once for each factorization). Residuals are then computed on the CPU | bool | No |
 | `verbose`      | Print the size of the factors, GPU memory use and accumulated times at each factorization | bool | No |
 
 \note The `cudss` package factors and solves on an NVIDIA GPU. It must be selected explicitly, and requires
@@ -104,8 +109,10 @@ per node; otherwise all of them use the first GPU. A refactorization with an unc
 ordering. cuDSS only pivots within blocks and replaces pivots that are too small. If this happens and `row_perm`
 is set, the analysis is repeated with a row permutation, which can take much longer than all other steps. The
 permutation is kept for refactorizations and is only computed again if it leaves more small pivots than at first.
-cuDSS does not report singular matrices: OFT stops if a solution is not finite or, in double precision, does not
-satisfy the equations. With `single_prec` other singular matrices are not detected.
+In double precision, solutions are refined automatically if pivots were still replaced.
+cuDSS does not report singular matrices: OFT stops if a solution is not finite or, in double precision, if it was
+checked (after replaced pivots, or if it is very large) and its residual is more than 0.1% of the right hand side.
+With `single_prec` other singular matrices are not detected.
 
 \subsection doc_solvers_basic_ilu Incomplete LU Factorization
 

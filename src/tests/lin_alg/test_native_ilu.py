@@ -250,10 +250,11 @@ def test_lu_cudss(nthreads):
     value changes (with the existing analysis), and after pattern or size changes that are not announced;
     1 to 5 right hand sides; without row permutation, for a matrix that needs row exchanges, and if the
     entries that need them move; rows with very different units; the solution stays that of the factored
-    matrix if the matrix changes without an update; FP32
-    factors are refined to double precision, also for values outside the FP32 range; copies of a factored
-    solver factor anew and are deleted independently; the package can be changed to and from "lapack";
-    and solvers can be used by several threads at once. Skipped without cuDSS.'''
+    matrix if the matrix changes without an update; solutions are refined if pivots were replaced; FP32
+    factors are refined to double precision, also for values outside the FP32 range, and solutions for
+    which this fails are reported; copies of a factored solver factor anew and are deleted independently;
+    the package can be changed to and from "lapack"; and solvers can be used by several threads at once.
+    Skipped without cuDSS.'''
     assert run_ilu(1, 12, nthreads) is not None
 
 @pytest.mark.gpu

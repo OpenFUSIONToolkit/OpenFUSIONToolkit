@@ -67,6 +67,8 @@
 !!   factors with refinement, copies, package changes and use from several threads. Usable
 !!   solutions are not rejected as those of a singular matrix (rows with very different units,
 !!   matrix changed after the factorization), and an outdated row permutation is replaced.
+!!   Solutions are refined if pivots were replaced, and FP32 solutions that cannot be refined
+!!   are reported.
 !! - 13: cuDSS with a singular matrix (aborts).
 !!
 !! Cases 7, 8 and 11, and case 2 or 3 with `ilu_pkg='super'`, print `SKIP TEST` without SuperLU,
@@ -221,9 +223,11 @@ SELECT CASE(case_id)
     CALL test_cudss_refactor()
     CALL test_cudss_units()
     CALL test_cudss_lagged()
+    CALL test_cudss_replaced()
     CALL test_cudss_rematch(.FALSE.)
     CALL test_cudss_rematch(.TRUE.)
     CALL test_cudss_fp32()
+    CALL test_cudss_fp32_warn()
     CALL test_cudss_copy(.FALSE.)
     CALL test_cudss_copy(.TRUE.)
     CALL test_cudss_switch()
@@ -2369,33 +2373,30 @@ CALL lu%delete
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_cudss_units
 ! Factors used after the matrix has changed (lagged preconditioner): the solution is still that
-! of the factored matrix. In double precision the matrix is nearly singular, so that the
-! solution is large enough to be checked
+! of the factored matrix. In double precision pivots are replaced, so that the solution is checked
 SUBROUTINE test_cudss_lagged()
 TYPE(oft_native_matrix), POINTER :: A
 TYPE(oft_native_vector), POINTER :: u,g
 TYPE(oft_lusolver) :: lu
-REAL(r8), PARAMETER :: shift = 1.d-12
 REAL(r8), ALLOCATABLE :: vals(:)
-INTEGER(i4) :: i,j,k
-A=>make_grid(8,1.d0)
-DO i=1,A%nr
-  DO j=A%kr(i),A%kr(i+1)-1
-    A%M(j)=-1.d0
-    IF(A%lc(j)==i)A%M(j)=REAL(A%kr(i+1)-A%kr(i)-1,r8)+shift
-  END DO
-END DO
+INTEGER(i4) :: i,k
+A=>make_zero_pivots(12)
 u=>make_vec(A%nr); g=>make_vec(A%nr)
-g%v=1.d0
+CALL fill_rhs(g)
 lu%package='cudss'
+lu%row_perm=.FALSE.
 lu%A=>A
+ALLOCATE(vals(A%nnz))
+vals=A%M
 DO k=1,2
   u%v=0.d0
   CALL lu%apply(u,g)
-  CALL check('cuDSS: lagged factors',ALL(ABS(u%v*shift-1.d0)<0.1d0))
+  A%M=vals
+  CALL check('cuDSS: lagged factors',rel_resid(A,u%v,g%v)<1.d-8)
   A%M=-A%M
 END DO
 CALL lu%delete
+DEALLOCATE(vals)
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 !---Single precision with refinement
 A=>make_grid(12,1.d0)
@@ -2419,6 +2420,73 @@ CALL lu%delete
 DEALLOCATE(vals)
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_cudss_lagged
+! Pivots that are replaced in a regular, well-conditioned matrix: the solution loses most of its
+! accuracy, which is recovered by refinement without asking for it. This is also done after a
+! refactorization, and for several right hand sides
+SUBROUTINE test_cudss_replaced()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_lusolver) :: lu
+REAL(r8), ALLOCATABLE :: rhs(:)
+INTEGER(i4) :: k
+A=>make_zero_pivots(12)
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+CALL fill_rhs(g)
+ALLOCATE(rhs(A%nr))
+rhs=1.d6*g%v(A%nr:1:-1)
+lu%package='cudss'
+lu%row_perm=.FALSE.
+lu%nrhs=2
+ALLOCATE(lu%sec_rhs(A%nr,1))
+lu%A=>A
+DO k=1,2
+  lu%sec_rhs(:,1)=rhs
+  u%v=0.d0
+  CALL lu%apply(u,g)
+#ifdef HAVE_CUDSS
+  CALL check('cuDSS replaced pivots: pivots were replaced',lu%cudss_struct%nreplaced>0)
+#endif
+  CALL check('cuDSS replaced pivots: refined',rel_resid(A,u%v,g%v)<1.d-8)
+  CALL check('cuDSS replaced pivots: refined, second RHS',rel_resid(A,lu%sec_rhs(:,1),rhs)<1.d-8)
+  A%M=2.5d0*A%M
+  CALL lu%update(.FALSE.)
+END DO
+CALL lu%delete
+DEALLOCATE(rhs)
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_replaced
+! Matrix of an m x m grid with an additional unknown for every 7th grid point, coupled only to this
+! point and with a zero on the diagonal (as for a constraint). The matrix is regular, but its
+! pivots are zero if these unknowns, which have the fewest connections, are eliminated first
+FUNCTION make_zero_pivots(m) RESULT(B)
+INTEGER(i4), INTENT(in) :: m
+TYPE(oft_native_matrix), POINTER :: A,B
+INTEGER(i4) :: i,j,k,l,n
+INTEGER(i4), ALLOCATABLE :: kr(:),lc(:)
+REAL(r8), ALLOCATABLE :: vals(:)
+A=>make_grid(m,1.d0)
+n=A%nr+(A%nr-1)/7+1
+ALLOCATE(kr(n+1),lc(A%nnz+3*n),vals(A%nnz+3*n))
+k=0
+kr(1)=1
+DO i=1,A%nr
+  DO j=A%kr(i),A%kr(i+1)-1
+    k=k+1; lc(k)=A%lc(j); vals(k)=A%M(j)
+  END DO
+  IF(MOD(i-1,7)==0)THEN
+    k=k+1; lc(k)=A%nr+(i-1)/7+1; vals(k)=1.d0
+  END IF
+  kr(i+1)=k+1
+END DO
+DO l=1,n-A%nr
+  k=k+1; lc(k)=7*(l-1)+1; vals(k)=1.d0
+  k=k+1; lc(k)=A%nr+l; vals(k)=0.d0
+  kr(A%nr+l+1)=k+1
+END DO
+B=>make_matrix(n,kr,lc(1:k),vals(1:k))
+DEALLOCATE(kr,lc,vals)
+CALL free_mat(A)
+END FUNCTION make_zero_pivots
 ! Large entries that move between updates with the same pattern: those of a grid matrix with its
 ! rows shifted cyclically, which need a row permutation, then those of the grid matrix itself,
 ! for which that permutation is useless, and back. (With the rows in reverse order instead, each
@@ -2543,6 +2611,37 @@ CALL lu%delete
 DEALLOCATE(rhs)
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_cudss_fp32
+! Refinement does not converge with FP32 factors of a matrix that is too ill-conditioned (nearly
+! singular Laplacian), which is reported once for each factorization, and not for a good matrix
+SUBROUTINE test_cudss_fp32_warn()
+TYPE(oft_native_matrix), POINTER :: A
+TYPE(oft_native_vector), POINTER :: u,g
+TYPE(oft_lusolver) :: lu
+INTEGER(i4) :: i,j,k
+A=>make_grid(8,1.d0)
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+CALL fill_rhs(g)
+lu%package='cudss'
+lu%single_prec=.TRUE.
+lu%iter_refine=.TRUE.
+lu%A=>A
+DO k=1,3
+  u%v=0.d0
+  CALL lu%apply(u,g)
+#ifdef HAVE_CUDSS
+  CALL check('cuDSS FP32: only inaccurate solutions reported',lu%cudss_struct%warned.EQV.(k==2))
+#endif
+  DO i=1,A%nr
+    DO j=A%kr(i),A%kr(i+1)-1
+      A%M(j)=-1.d0
+      IF(A%lc(j)==i)A%M(j)=REAL(A%kr(i+1)-A%kr(i)-1,r8)+MERGE(1.d-10,1.d0,k==1)
+    END DO
+  END DO
+  CALL lu%update(.FALSE.)
+END DO
+CALL lu%delete
+CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_cudss_fp32_warn
 ! Copies of a factored cuDSS solver (as made by block-Jacobi with ALLOCATE(source=)) do not
 ! share its GPU data: each copy factors anew, and deleting either leaves the other intact.
 ! Without a pattern object the solver also holds copies of the matrix structure

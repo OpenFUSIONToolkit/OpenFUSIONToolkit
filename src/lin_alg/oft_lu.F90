@@ -229,10 +229,15 @@ END TYPE strumpack_struc
 !! and columns are always scaled anew. cuDSS only pivots within blocks: if pivots are too
 !! small and `row_perm` is set, the analysis is repeated with a row permutation (matching and
 !! scaling), which is then kept until the next full factorization or until more pivots are too
-!! small with it than at first. A new pattern is detected automatically.
+!! small with it than at first.
+!!
+!! @note In double precision, solutions are refined if pivots were replaced, even without
+!! `iter_refine` (as PARDISO does).
 !------------------------------------------------------------------------------
 TYPE :: cudss_struc
   LOGICAL :: verbose = .FALSE. !< Print factor size, memory use and times?
+  LOGICAL :: warned = .FALSE. !< Inaccurate solution reported since the last factorization?
+  INTEGER(i4) :: nreplaced = 0 !< Number of pivots replaced in the last factorization
   !> Values of the last factored matrix (the matrix may be changed without a new factorization) [nnz]
   REAL(r8), ALLOCATABLE, DIMENSION(:) :: vals
   REAL(r8), ALLOCATABLE, DIMENSION(:) :: row_scale !< Scale factors for rows of the last factored matrix [nr]
@@ -1676,6 +1681,10 @@ END SUBROUTINE pardiso_set_graph
 !! The factorization is redone on the next application, including the symbolic steps if
 !! `new_pattern` is `.TRUE.`. A pending request for the symbolic steps (including the one for the
 !! first factorization) is kept if `new_pattern` is `.FALSE.`.
+!!
+!! @warning Updates are for new values of the same matrix, whose structure (size and non-zero
+!! pattern) must not change. Entries of the pattern may be zero at first and become non-zero later.
+!! For a matrix with a different structure, `delete` the solver and set up a new one.
 !------------------------------------------------------------------------------
 recursive subroutine lusolver_update(self,new_pattern)
 class(oft_lusolver), intent(inout) :: self
@@ -1910,7 +1919,7 @@ SELECT CASE(info)
   CASE(2)
     CALL oft_abort(stage//' failed (cuDSS): not enough GPU memory','cudss_check',__FILE__)
   CASE(3)
-    CALL oft_abort(stage//' failed (cuDSS): matrix is singular','cudss_check',__FILE__)
+    CALL oft_abort(stage//' failed (cuDSS): matrix is singular or nearly singular','cudss_check',__FILE__)
   CASE(-1)
     CALL oft_abort(stage//' failed (cuDSS): invalid call','cudss_check',__FILE__)
   CASE DEFAULT
@@ -1928,6 +1937,7 @@ TYPE(cudss_struc), INTENT(inout) :: cstruct !< cuDSS information
 CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix
 REAL(r8), CONTIGUOUS, INTENT(in) :: mat_vals(:) !< Matrix values
 INTEGER(i4) :: i
+REAL(r8) :: stats(12)
 IF(ALLOCATED(cstruct%vals))THEN
   IF((SIZE(cstruct%vals)/=A_native%nnz).OR.(SIZE(cstruct%row_scale)/=A_native%nr)) &
     DEALLOCATE(cstruct%vals,cstruct%row_scale,cstruct%col_scale)
@@ -1939,14 +1949,18 @@ DO i=1,A_native%nnz
   cstruct%vals(i)=mat_vals(i)
 END DO
 CALL oft_cudss_scales(cstruct%f_factors,cstruct%row_scale,cstruct%col_scale)
+CALL oft_cudss_stats(cstruct%f_factors,stats)
+cstruct%nreplaced=INT(stats(4),i4)
+cstruct%warned=.FALSE.
 END SUBROUTINE cudss_keep_matrix
 !------------------------------------------------------------------------------
 !> Stop if double-precision solutions from cuDSS show that the matrix is singular
 !!
 !! cuDSS does not report singular matrices: small pivots are replaced, or kept if they are just
 !! above its threshold. Solutions are then dominated by the null space, so they are very large
-!! and do not satisfy the equations at all. The residual is only computed for large solutions
-!! and if pivots were replaced.
+!! and do not satisfy the equations. The residual is only computed for large solutions and if
+!! pivots were replaced. In the second case the solution was already refined, which makes the
+!! residual small unless the matrix is singular or nearly so.
 !! A solution that exists in spite of a singular matrix is accepted.
 !!
 !! All sizes are those of the scaled system that was factored, whose largest entries are about 1
@@ -1960,10 +1974,9 @@ INTEGER(i4), INTENT(in) :: nrhs !< Number of RHS
 REAL(r8), CONTIGUOUS, INTENT(in) :: b(:,:) !< Right hand sides
 REAL(r8), CONTIGUOUS, INTENT(in) :: x(:,:) !< Solutions
 REAL(r8), PARAMETER :: max_growth = 1.d12 !< Size of `x` relative to `b` from which to compute the residual
-REAL(r8), PARAMETER :: max_resid = 1.d-1 !< Residual relative to `b` of a meaningless solution
+REAL(r8), PARAMETER :: max_resid = 1.d-3 !< Largest accepted residual, relative to `b` (the residual of a zero solution)
 INTEGER(i4) :: i,j,k
-REAL(r8) :: tmp,bmax,xmax,rmax,stats(12)
-CALL oft_cudss_stats(cstruct%f_factors,stats)
+REAL(r8) :: tmp,bmax,xmax,rmax
 DO k=1,nrhs
   bmax=0.d0
   xmax=0.d0
@@ -1971,7 +1984,7 @@ DO k=1,nrhs
     bmax=MAX(bmax,ABS(b(i,k))*cstruct%row_scale(i))
     xmax=MAX(xmax,ABS(x(i,k))/cstruct%col_scale(i))
   END DO
-  IF((xmax<=max_growth*bmax).AND.(stats(4)==0.d0))CYCLE
+  IF((xmax<=max_growth*bmax).AND.(cstruct%nreplaced==0))CYCLE
   rmax=0.d0
   DO i=1,A_native%nr
     tmp=b(i,k)
@@ -2008,6 +2021,8 @@ END SUBROUTINE cudss_claim
 SUBROUTINE cudss_forget_matrix(cstruct)
 TYPE(cudss_struc), INTENT(inout) :: cstruct !< cuDSS information
 IF(ALLOCATED(cstruct%vals))DEALLOCATE(cstruct%vals,cstruct%row_scale,cstruct%col_scale)
+cstruct%nreplaced=0
+cstruct%warned=.FALSE.
 cstruct%owner=C_NULL_PTR
 END SUBROUTINE cudss_forget_matrix
 !------------------------------------------------------------------------------
@@ -2052,7 +2067,11 @@ END SUBROUTINE cudss_report
 !! accuracy, so they are computed here in double precision on the host. Each right hand
 !! side is refined until its residual stops falling by at least a factor of 2, and a
 !! correction that makes it larger is undone. As in double precision, the solution is that of
-!! the factored matrix, even if the matrix has changed since then.
+!! the factored matrix, even if the matrix has changed since then, and residuals are those of
+!! the scaled system.
+!!
+!! A warning is printed for the first solution after each factorization whose residual is still
+!! too large, as for matrices that are too ill-conditioned for single-precision factors.
 !------------------------------------------------------------------------------
 SUBROUTINE cudss_refine_fp32(self,A_native,nrhs,b,x)
 CLASS(oft_lusolver), INTENT(inout) :: self !< Solver object
@@ -2062,12 +2081,14 @@ REAL(r8), CONTIGUOUS, INTENT(in) :: b(:,:) !< Right hand sides
 REAL(r8), CONTIGUOUS, INTENT(inout) :: x(:,:) !< Solutions
 INTEGER(i4), PARAMETER :: max_steps = 10
 REAL(r8), PARAMETER :: tol = 1.d-15 !< Residual (relative to the RHS) at which to stop
+REAL(r8), PARAMETER :: warn_resid = 1.d-8 !< Residual (relative to the RHS) above which to warn
 INTEGER(i4) :: i,j,k,step,ierr
 LOGICAL :: done(nrhs)
 REAL(r8) :: tmp,rnorm,bnorm(nrhs),rlast(nrhs),dscale(nrhs)
 REAL(r4) :: r4_dummy(1)
 REAL(r4), ALLOCATABLE, DIMENSION(:,:) :: dx
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: r
+CHARACTER(LEN=10) :: res_str
 DEBUG_STACK_PUSH
 ALLOCATE(r(A_native%nr),dx(A_native%nr,nrhs))
 r4_dummy(1)=0.0_r4
@@ -2077,7 +2098,7 @@ dscale=0.d0
 DO k=1,nrhs
   bnorm(k)=0.d0
   DO i=1,A_native%nr
-    bnorm(k)=MAX(bnorm(k),ABS(b(i,k)))
+    bnorm(k)=MAX(bnorm(k),ABS(b(i,k))*self%cudss_struct%row_scale(i))
   END DO
 END DO
 DO step=0,max_steps
@@ -2091,7 +2112,7 @@ DO step=0,max_steps
           tmp=tmp-self%cudss_struct%vals(j)*x(A_native%lc(j),k)
         END DO
         r(i)=tmp
-        rnorm=MAX(rnorm,ABS(tmp))
+        rnorm=MAX(rnorm,ABS(tmp)*self%cudss_struct%row_scale(i))
       END DO
       IF(rnorm>rlast(k))THEN
         !---Undo the last correction
@@ -2100,6 +2121,7 @@ DO step=0,max_steps
         END DO
       END IF
       done(k)=(rnorm<=tol*bnorm(k)).OR.(rnorm>0.5d0*rlast(k))
+      rlast(k)=MIN(rnorm,rlast(k)) ! Residual of the current solution
     END IF
     IF(done(k))THEN
       dscale(k)=0.d0
@@ -2107,7 +2129,6 @@ DO step=0,max_steps
         dx(i,k)=0.0_r4
       END DO
     ELSE
-      rlast(k)=rnorm
       dscale(k)=rnorm/self%a_scale
       DO i=1,A_native%nr
         dx(i,k)=REAL(r(i)/rnorm,r4)
@@ -2123,6 +2144,16 @@ DO step=0,max_steps
       x(i,k)=x(i,k)+REAL(dx(i,k),r8)*dscale(k)
     END DO
   END DO
+END DO
+!---Report solutions that did not converge, once for each factorization
+DO k=1,nrhs
+  IF(self%cudss_struct%warned)EXIT
+  IF(rlast(k)>warn_resid*bnorm(k))THEN
+    WRITE(res_str,'(ES10.2)')rlast(k)/bnorm(k)
+    CALL oft_warn('Inaccurate solution from cuDSS with single-precision factors: relative residual'// &
+      res_str//' after refinement')
+    self%cudss_struct%warned=.TRUE.
+  END IF
 END DO
 DEALLOCATE(r,dx)
 DEBUG_STACK_POP

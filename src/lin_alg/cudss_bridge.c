@@ -39,7 +39,7 @@
 /* Pivots smaller than this (the largest entry of the scaled matrix is about 1) are replaced by cuDSS */
 #define PIVOT_EPS_D 1.e-13
 #define PIVOT_EPS_S 1.e-7
-/* Number of refinement steps with `refine` (double precision only) */
+/* Number of refinement steps with `refine` or replaced pivots (double precision only) */
 #define REFINE_STEPS 2
 
 /* Number of values returned by `oft_cudss_stats_c` */
@@ -385,7 +385,7 @@ static int analyze(cudss_factors_t *f, int n, int nnz, const void *values, const
 /* Solve for the right hand sides on the host, in place */
 static int solve(cudss_factors_t *f, int nrhs, void *b, int refine) {
     const size_t nbytes = (size_t)f->n*(size_t)nrhs*value_size(f);
-    const int nsteps = ( refine && !f->single ) ? REFINE_STEPS : 0;
+    const int nsteps = ( !f->single && ( refine || f->nperturbed > 0 ) ) ? REFINE_STEPS : 0;
     double t0;
     TRY( setup_rhs(f, nrhs) );
     TRY( cudss_error(f, cudssConfigSet(f->config, CUDSS_CONFIG_IR_N_STEPS, &nsteps, sizeof(nsteps)),
@@ -505,8 +505,9 @@ static int cudss_call(int iopt, int single, int n, int nnz, int nrhs, const void
 *      Solver, created if NULL and iopt = 1. Freed if the factorization fails.
 *
 * refine (input) int
-*      Perform iterative refinement? Ignored in single precision, where cuDSS would compute
-*      the residual in single precision as well.
+*      Perform iterative refinement? In double precision this is always done if pivots were
+*      replaced. Ignored in single precision, where cuDSS would compute the residual in
+*      single precision as well.
 *
 * row_perm (input) int
 *      Permute large entries to the diagonal if pivots have to be replaced without this?
