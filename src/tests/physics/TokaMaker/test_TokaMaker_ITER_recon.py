@@ -11,6 +11,7 @@ import numpy as np
 from tokamaker_testing import mp_run, validate_dict, ITER_eq_dict, solve_ITER_reference, ITER_isoflux_pts, ITER_x_point
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 from OpenFUSIONToolkit.util import mu0
+from OpenFUSIONToolkit.TokaMaker.util import create_power_flux_fun
 
 
 def run_ITER_recon_case(mesh_resolution,fe_order,test_type,mp_q):
@@ -164,10 +165,10 @@ def test_ITER_recon():
 
 @pytest.mark.coverage
 def test_ITER_recon_linearized_jacobian():
-    '''Python least-squares reconstruction of test_ITER_recon with the Jacobian of `opt_error_jacobian` taken from
-    Newton steps (`settings.linearized_jacobian`, using `TokaMaker.newton_setup` and `TokaMaker.newton_step`)
-    instead of full nonlinear solves; the driver reaches the same reconstruction, so the reference values of
-    test_ITER_recon apply'''
+    '''Python least-squares reconstruction of test_ITER_recon with `settings.linearized_jacobian=True`. Its soft Ip
+    target alone leaves the P' scale without a target, which the Newton linearization refuses, so the Jacobian
+    falls back to frozen-source steps (with a warning); the driver reaches the same reconstruction, so the reference
+    values of test_ITER_recon apply'''
     results = mp_run(run_ITER_recon_case,(1.0,2,'recon_lin'))
     assert validate_dict(results,ITER_recon_python_dict())
 
@@ -345,6 +346,28 @@ def run_ITER_newton_jacobian(cases,mp_q):
             mygs.settings.pp_target_weight = 1.0
             mygs.update_settings()
             perturbations = [(set_ffp, ffp0), (set_pp, pp0)]
+        elif case == 'edge':
+            # Fixed coil currents (Ip, stored energy and Z0 targets) with F*F' and P' at the LCFS 0.2 of their axis
+            # values, where the motion of the LCFS matters
+            ffp_prof, pp_prof = create_power_flux_fun(40,1.5,2.0), create_power_flux_fun(40,4.0,1.0)
+            for prof in (ffp_prof, pp_prof):
+                prof['y'] = 0.8*prof['y']+0.2
+            mygs.set_profiles(ffp_prof=ffp_prof,pp_prof=pp_prof)
+            mygs.set_targets(Ip=Ip0,pax=pax0)
+            mygs.solve()
+            coils, _ = mygs.get_coil_currents()
+            W0 = mygs.get_stats()['W_MHD']
+            Z0 = mygs.o_point[1]
+            mygs.set_isoflux(None)
+            mygs.set_saddles(None)
+            mygs.set_targets(Ip=Ip0,estore=W0,Z0=Z0)
+            name = sorted(coils)[3]
+
+            def set_coil(val,name=name):
+                currents, _ = mygs.get_coil_currents()
+                currents[name] = val
+                mygs.set_coil_currents(currents)
+            perturbations = [(set_coil, coils[name]), (lambda v, Z0=Z0: mygs.set_targets(Ip=Ip0,estore=v,Z0=Z0), W0)]
         elif case in ('R0', 'R0Z0'):
             # Hard R0 (and Z0) targets with the X-point saddle targets as the only coil fit targets (isoflux and
             # flux targets would drop a hard Z0 target), with the coils regularized toward their reference currents
@@ -382,19 +405,23 @@ def run_ITER_newton_jacobian(cases,mp_q):
             mygs.set_coil_bounds(None)
         if case == 'gradwt':
             mygs.set_isoflux(np.vstack((ITER_isoflux_pts,ITER_x_point)))
+        if case == 'soft':
+            mygs.settings.ffp_target_weight = -1.0
+            mygs.settings.pp_target_weight = -1.0
+            mygs.update_settings()
     mp_q.put(results)
     oftpy_dump_cov()
 
 
 # Newton tolerances on the flux and coil-current columns (hard targets are exact to first order, soft targets
 # neglect the derivative of their test functions)
-NEWTON_TOL = {'isoflux': 1.E-4, 'gradwt': 1.E-4, 'zero_ffp': 1.E-4, 'dflux': 1.E-4, 'bounded': 1.E-4, 'soft': 1.E-3, 'fixed': 1.E-3, 'R0': 4.E-3,
+NEWTON_TOL = {'isoflux': 1.E-4, 'gradwt': 1.E-4, 'zero_ffp': 1.E-4, 'edge': 1.E-3, 'dflux': 1.E-4, 'bounded': 1.E-4, 'soft': 1.E-3, 'fixed': 1.E-3, 'R0': 4.E-3,
               'R0Z0': 2.E-3}
 
 
 @pytest.mark.coverage
 @pytest.mark.parametrize("cases", (('isoflux','dflux','fixed'), ('bounded','soft'), ('R0','R0Z0'),
-                                   ('gradwt','zero_ffp')))
+                                   ('gradwt','zero_ffp','edge')))
 def test_ITER_newton_jacobian(cases):
     '''Newton linearization (`TokaMaker.newton_setup` and `TokaMaker.newton_step`) of the ITER reference
     equilibrium: a step with unchanged inputs returns the equilibrium, and Jacobian columns (changes of a step
@@ -402,7 +429,7 @@ def test_ITER_newton_jacobian(cases):
     finite differences of full solves, where frozen-source steps are tens of percent off. Covers isoflux coil fits
     with hard Ip with P_ax or diamagnetic flux targets, with gradient-weighted isoflux targets, with zero F*F'
     scale (held by a zero diamagnetic flux target) and a nonzero F*F' profile, with coils held at active bounds
-    (which must stay there),
+    (which must stay there), with a finite source at the LCFS,
     with soft Ip and Ip ratio targets, with hard R0 (and Z0) targets and saddle-only coil fits, and fixed coil
     currents with stored energy and Z0 targets.'''
     results = mp_run(run_ITER_newton_jacobian,(cases,),timeout=300)
@@ -472,6 +499,82 @@ def test_ITER_newton_failures():
     assert errors[0] is not None and ('Closed flux volume lost' in errors[0])
     assert errors[1] is not None and ('Closed flux volume lost' in errors[1])
     assert fixed_point < 1.E-5
+
+
+def run_ITER_newton_target_changes(mp_q):
+    mygs, _ = solve_ITER_reference(1.0,2)
+    if mygs is None:
+        mp_q.put(None)
+        return
+    mygs.settings.nl_tol = 1.E-10
+    mygs.settings.maxits = 400
+    mygs.update_settings()
+    targets = mygs.get_targets()
+    Ip0, pax0 = targets['Ip'], targets['pax']
+    results = {}
+    # Only the cut-cell LCFS rule is supported
+    mygs.settings.lcfs_rule = 0
+    mygs.update_settings()
+    try:
+        mygs.newton_setup()
+        results['lcfs_rule'] = None
+    except ValueError as err:
+        results['lcfs_rule'] = str(err)
+    mygs.settings.lcfs_rule = 1
+    mygs.update_settings()
+    # Conflicting targets set after the setup are resolved as in a solve (R0 dropped for a pressure target)
+    mygs.set_targets(Ip=Ip0,pax=pax0)
+    mygs.solve()
+    center = mygs.copy_eq()
+    R0 = mygs.o_point[0]
+    mygs.newton_setup()
+    moves = []
+    for step in (mygs.newton_step, mygs.solve):
+        mygs.replace_eq(center)
+        mygs.set_targets(Ip=Ip0,pax=1.02*pax0,R0=R0-0.03)
+        step()
+        moves.append([mygs.o_point[0]-R0, mygs.get_stats()['P_ax']/pax0])
+    results['conflict'] = moves
+    # Switching to soft targets after the setup is refused by the step
+    mygs.replace_eq(center)
+    mygs.settings.ffp_target_weight = 1.0/((0.05*abs(Ip0))*mu0)
+    mygs.settings.pp_target_weight = 1.0
+    mygs.update_settings()
+    try:
+        mygs.newton_step()
+        results['soft_switch'] = None
+    except ValueError as err:
+        results['soft_switch'] = str(err)
+    mygs.newton_clear()
+    # A soft Ip target alone is refused: the P' scale then has no target of its own
+    mygs.replace_eq(center)
+    mygs.set_targets(Ip=Ip0)
+    try:
+        mygs.newton_setup()
+        results['soft_ip'] = None
+    except ValueError as err:
+        results['soft_ip'] = str(err)
+    mygs.newton_clear()
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_ITER_newton_target_changes():
+    '''Newton linearization with settings it does not support or that change after the setup: the
+    point-test LCFS rule (`lcfs_rule=0`) is refused; conflicting targets set after the setup (an axis pressure and
+    an R0 target) are resolved as `solve` resolves them (R0 dropped), so the step and the solve move the axis
+    alike; switching to soft targets after the setup makes the step fail; and soft targets that leave a scale
+    factor without a target of its own (a soft Ip target alone) are refused'''
+    results = mp_run(run_ITER_newton_target_changes,(),timeout=300)
+    assert results is not None, "FAILED: error in solve!"
+    print(results)
+    assert results['lcfs_rule'] is not None and ('lcfs_rule' in results['lcfs_rule'])
+    (dR_newton, pax_newton), (dR_solve, pax_solve) = results['conflict']
+    assert abs(dR_newton-dR_solve) < 1.E-3
+    assert abs(pax_newton-pax_solve) < 1.E-3
+    assert results['soft_switch'] is not None and ('changed since the setup' in results['soft_switch'])
+    assert results['soft_ip'] is not None and ('second global target' in results['soft_ip'])
 
 
 def run_ITER_newton_dflux_zero_ffp(mp_q):

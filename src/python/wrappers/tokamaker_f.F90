@@ -986,7 +986,11 @@ IF(.NOT.tMaker_obj%newton%initialized)THEN
   RETURN
 END IF
 CALL tMaker_obj%newton%step(tMaker_obj%gs_equil,ierr)
-IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
+IF(ierr==-11)THEN
+  CALL copy_string('Newton linearization not supported: '//TRIM(tMaker_obj%newton%err_msg),error_str)
+ELSE IF(ierr/=0)THEN
+  CALL copy_string(gs_err_reason(ierr),error_str)
+END IF
 END SUBROUTINE tokamaker_newton_step
 !---------------------------------------------------------------------------------
 !> Free the Newton linearization of @ref tokamaker_newton_setup

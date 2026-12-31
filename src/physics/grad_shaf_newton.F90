@@ -57,7 +57,7 @@ USE oft_la_base, ONLY: oft_vector, oft_matrix
 USE oft_lu, ONLY: oft_lusolver, lapack_matinv
 USE oft_lag_basis, ONLY: oft_blag_eval, oft_blag_eval_all, oft_blag_geval
 USE oft_blag_operators, ONLY: oft_lag_bg2interp
-USE oft_gs, ONLY: gs_epsilon, gs_factory, gs_equil, gs_update_bounds, gs_source, &
+USE oft_gs, ONLY: gs_epsilon, gs_factory, gs_equil, gs_update_bounds, gs_source, gs_resolve_targets, gs_lcfs_cut_cells, &
   gs_test_bounds, gs_plasma_rule_setup, gs_plasma_cell_quad, gs_plasma_cell_lcfs_quad
 USE oft_gs_profiles, ONLY: zero_flux_func, flat_flux_func, linterp_flux_func, mlinterp_flux_func
 USE oft_gs_td, ONLY: oft_tmaker_td_mfop, build_linearized, gs_lin_bounds
@@ -188,6 +188,9 @@ ELSE IF((device%dt==0.d0).AND.ANY(device%Rcoils(1:device%ncoils)>0.d0))THEN
   msg='voltage-driven coils with dt=0 are not supported'
 ELSE IF(ANY(device%ignore_rmask))THEN
   msg='"ignore" regions are not supported'
+ELSE IF(device%lcfs_rule/=gs_lcfs_cut_cells)THEN
+  ! The motion of the LCFS enters the derivative only through the cut-cell rule (lcfs_rule=1)
+  msg='only the cut-cell LCFS rule (lcfs_rule=1) is supported'
 ELSE IF(TRIM(device%lu_solver%package)=='none')THEN
   msg='an LU solver is required'
 ELSE IF(equil%plasma_bounds(1)<-1.d98)THEN
@@ -204,6 +207,11 @@ ELSE
       msg='soft targets require isoflux, flux or saddle targets'
     ELSE IF((device%target_weights(3)<=0.d0).AND.((equil%R0_target>0.d0).OR.(equil%Z0_target>-1.d98)))THEN
       msg='soft targets with R0 or Z0 targets require a positive O-point target weight'
+    ELSE IF((equil%Ip_target<=0.d0).OR.((equil%R0_target<=0.d0).AND.(equil%dflux_target<-1.d98) &
+      .AND.(equil%estore_target<=0.d0).AND.(equil%pax_target<=0.d0).AND.(equil%Ip_ratio_target<-1.d98)))THEN
+      ! Without a target, the soft row of a scale factor holds it at its previous value, so it is set only through
+      ! the other targets and the coil fit; that split is too weakly determined for the Gauss-Newton test functions
+      msg='soft targets require an Ip target and a second global target (Ip ratio, P_ax, stored energy, Dflux or R0)'
     ELSE
       supported=.TRUE.
     END IF
@@ -252,7 +260,8 @@ ierr=0
 self%equil=>equil
 device=>equil%device
 self%device=>device
-!---Bounds and profiles of the present psi (as the Picard step starts)
+!---Targets, bounds and profiles of the present psi (as the Picard step starts)
+CALL gs_resolve_targets(device,equil)
 equil%o_point(1)=-1.d0
 CALL gs_update_bounds(equil)
 IF(.NOT.gs_newton_supported(equil,self%err_msg))THEN
@@ -407,6 +416,24 @@ self%equil=>equil_in
 equil=>self%equil
 device=>equil%device
 nunk=3+self%ncoils
+!---Resolve conflicting targets as the nonlinear solve does, and check that the present settings are still
+!---supported and select the same kind of fit as at the setup (the linearization depends on it)
+CALL gs_resolve_targets(device,equil)
+IF(.NOT.gs_newton_supported(equil,self%err_msg))THEN
+  ierr=-11
+ELSE IF(ANY(device%target_weights>0.d0).NEQV.self%soft)THEN
+  self%err_msg='the soft/hard kind of the global targets changed since the setup'
+  ierr=-11
+ELSE IF((equil%isoflux_ntargets+equil%flux_ntargets+equil%saddle_ntargets>0).NEQV.self%fit_coils)THEN
+  IF(.NOT.self%soft)THEN
+    self%err_msg='the coil fit targets were added or removed since the setup'
+    ierr=-11
+  END IF
+END IF
+IF(ierr/=0)THEN
+  device%ierr=ierr
+  RETURN
+END IF
 !---Source at the linearization point with the present inputs
 CALL eval_source(self,src)
 !---Basis of the new psi: psi = v0 + sum_i y_i b_i
@@ -708,6 +735,7 @@ TYPE(newton_rows), INTENT(inout) :: rows !< Rows
 CLASS(gs_equil), POINTER :: equil
 TYPE(gs_factory), POINTER :: device
 INTEGER(i4) :: i,j,r,nunk,nfit,cell,nsad,jmax
+LOGICAL :: hold(2)
 REAL(r8) :: pt(2),wt,wt_max,wt_min,gpsi(2),w(2)
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: wt_tmp,gsum
 REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: dgv
@@ -739,6 +767,7 @@ pt=equil%o_point
 IF(equil%R0_target>0.d0)pt(1)=equil%R0_target
 IF(equil%Z0_target>-1.d98)pt(2)=equil%Z0_target
 cell=0
+hold=.FALSE.
 !---Row 1: plasma current or FF' scale
 IF(equil%Ip_target>0.d0)THEN
   rows%ca(1,ia)=src%itor_ffp
@@ -748,6 +777,7 @@ IF(equil%Ip_target>0.d0)THEN
 ELSE
   rows%ca(1,ia)=1.d0
   rows%c0(1)=-equil%ffp_scale
+  hold(1)=.TRUE.
 END IF
 !---Row 2: pressure target (priority as in the Picard step)
 IF((equil%R0_target>0.d0).AND.(.NOT.self%soft))THEN
@@ -794,6 +824,7 @@ ELSE IF(equil%dflux_target>-1.d98)THEN
     rows%ca(2,ib)=1.d0
     rows%c0(2)=-equil%p_scale
   END IF
+  hold(2)=.TRUE.
 ELSE IF(equil%estore_target>0.d0)THEN
   rows%ca(2,ib)=1.5d0*src%estore
   rows%g(:,2)=1.5d0*self%beta0*self%grads(:,g_estore)
@@ -809,6 +840,7 @@ ELSE IF(equil%Ip_ratio_target>-1.d98)THEN
 ELSE
   rows%ca(2,ib)=1.d0
   rows%c0(2)=-equil%p_scale
+  hold(2)=.TRUE.
 END IF
 !---Row 3 (hard targets): vertical position or vcontrol
 IF(.NOT.self%soft)THEN
@@ -826,6 +858,16 @@ ELSE
     rows%ca(i,:)=rows%ca(i,:)*device%target_weights(i)
     rows%g(:,i)=rows%g(:,i)*device%target_weights(i)
     rows%c0(i)=rows%c0(i)*device%target_weights(i)
+  END DO
+  !---A row that holds a scale factor holds it at its value of the previous iteration in the Picard step, so with
+  !---soft targets (a least-squares penalty) it has no effect on the converged equilibrium: drop it. With hard
+  !---targets the row keeps the scale factor at its input value, as the nonlinear solve does
+  DO i=1,2
+    IF(hold(i))THEN
+      rows%ca(i,:)=0.d0
+      rows%g(:,i)=0.d0
+      rows%c0(i)=0.d0
+    END IF
   END DO
 END IF
 IF(.NOT.self%fit_coils)THEN
