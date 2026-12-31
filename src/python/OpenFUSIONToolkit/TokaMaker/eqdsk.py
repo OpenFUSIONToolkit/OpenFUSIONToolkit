@@ -1300,6 +1300,13 @@ class GEQDSKEquilibrium:
             avg["vp"][0] = (
                 np.sign(np.sum(avg["vp"])) * (2.0 * np.pi) ** (2.0 - cc["exp_Bp"]) / np.sqrt(det_axis)
             )
+            if nc > 1 and 0 < 4.0 * abs(avg["vp"][1]) < abs(avg["vp"][0]):
+                warnings.warn(
+                    "dV/dpsi on the magnetic axis is much larger than on the first flux surface, which indicates very "
+                    "low current density on axis (eg. a current hole). Volume, area, beta and other volume integrals "
+                    "may be overestimated.",
+                    stacklevel=2,
+                )
 
         # Fix near-axis geometry
         if psi_N_levels[0] == 0 and nc > 2:

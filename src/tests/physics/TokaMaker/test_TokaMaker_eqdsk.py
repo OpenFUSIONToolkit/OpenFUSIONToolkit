@@ -173,6 +173,28 @@ def test_eqdsk_dvdpsi_axis(cocos, nlevels):
     assert np.isclose(eq.averages['vp'][0], exact, rtol=1.E-5, atol=0.0)
 
 
+def test_eqdsk_current_hole_warning():
+    '''Very low on-axis current density (large dV/dpsi on axis relative to the first flux surface) emits a warning,
+    while ordinary profiles do not'''
+    import warnings
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
+    raw, a, _ = _circular_gfile(npts=65)
+    R0, k = raw['RMAXIS'], raw['SIBRY'] / a**2
+    R = np.linspace(raw['RLEFT'], raw['RLEFT'] + raw['RDIM'], raw['NW'])
+    Z = np.linspace(raw['ZMID'] - 0.5*raw['ZDIM'], raw['ZMID'] + 0.5*raw['ZDIM'], raw['NH'])
+    RR, ZZ = np.meshgrid(R, Z)
+    r2 = (RR - R0)**2 + ZZ**2
+    raw_hole = dict(raw)
+    eps = 0.01
+    raw_hole['PSIRZ'] = k * (eps * r2 + (1.0 - eps) * r2**2 / a**2)
+    with pytest.warns(UserWarning, match='very low current density on axis'):
+        _ = GEQDSKEquilibrium.from_raw(raw_hole, cocos=1, nlevels=65).geometry['vol']
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        _ = GEQDSKEquilibrium.from_raw(raw, cocos=1, nlevels=65).geometry['vol']
+    assert not any('very low current density on axis' in str(w.message) for w in caught)
+
+
 @pytest.mark.parametrize('cocos_out', [1, 2, 3, 8, 11, 17])
 def test_eqdsk_scalars_cocos_invariant(cocos_out):
     '''Internal inductance, beta, volume and area do not depend on the COCOS convention of the g-file'''
