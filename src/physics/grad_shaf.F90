@@ -50,6 +50,11 @@ USE tracing_2d, ONLY: active_tracer, tracinginv_fs, tracing_fs, tracing_region_b
 IMPLICIT NONE
 #include "local.h"
 INTEGER(4), PARAMETER :: max_xpoints = 20
+!---Types of stationary points
+INTEGER(4), PARAMETER :: stat_max = 1 !< Maximum of \f$ \psi \f$ (O-point)
+INTEGER(4), PARAMETER :: stat_min = 2 !< Minimum of \f$ \psi \f$
+INTEGER(4), PARAMETER :: stat_saddle = 3 !< Saddle of \f$ \psi \f$ (X-point)
+CHARACTER(LEN=7), PARAMETER :: stat_names(3) = ['O-point','minimum','X-point'] !< Names for messages
 REAL(r8), PARAMETER :: qprof_trace_tol = -1.d0 !< Tracer tolerance override for @ref gs_get_qprof and the Sauter factors,
 !! applied as is to the selected tracer type (`trace_type`), <0 for default (testing only)
 !> Flux-surface backend of @ref gs_get_qprof, @ref gs_trace_surf, `gs_save_ifile`, `gs_save_eqdsk`, the averages,
@@ -307,6 +312,7 @@ TYPE :: gs_equil
   LOGICAL :: prof_failed = .FALSE. !< A flux function update failed (set by the profile, ends @ref gs_solve)
   INTEGER(i4) :: mode = 0 !< F definition mode, sets the meaning of `self%I%fp` (0 -> F', 1 -> F*F')
   INTEGER(i4) :: nx_points = 0 !< Number of X-points in current solution
+  INTEGER(i4) :: nsep_points = 0 !< Number of other extrema separating the plasma from the rest of the domain
   INTEGER(i4) :: nregularize = 0 !< Number of regularization terms
   INTEGER(i4) :: isoflux_ntargets = 0 !< Number of isoflux target locations
   INTEGER(i4) :: saddle_ntargets = 0 !< Number of saddle target locations
@@ -332,6 +338,8 @@ TYPE :: gs_equil
   REAL(r8) :: lim_point(2) = [-1.d0,1.d99] !< Location of limiting point or active X-point
   REAL(r8) :: x_points(2,max_xpoints) = 0.d0 !< Location of tracked X-points
   REAL(r8) :: x_vecs(2,max_xpoints) = 0.d0 !< Vectors point from X-points to O-point
+  REAL(r8) :: sep_points(2,max_xpoints) = 0.d0 !< Location of minima and of maxima other than the O-point
+  REAL(r8) :: sep_vecs(2,max_xpoints) = 0.d0 !< Vectors point from `sep_points` to O-point
   REAL(r8) :: x_cut(2) = 0.d0 !< Normal of the second cut at the active X-point, toward the core (zero if none)
   LOGICAL :: x_cut_skipped = .FALSE. !< Second cut skipped (core axis more than 60 degrees from O - X)
   REAL(r8) :: vcontrol_val = 0.d0 !< Amplitude of virtual VSC "current"
@@ -1224,6 +1232,7 @@ self%diverted=source%diverted
 self%has_plasma=source%has_plasma
 self%mode=source%mode
 self%nx_points=source%nx_points
+self%nsep_points=source%nsep_points
 self%psiscale=source%psiscale
 self%psimax=source%psimax
 self%ffp_scale=source%ffp_scale
@@ -1245,6 +1254,8 @@ self%o_point=source%o_point
 self%lim_point=source%lim_point
 self%x_points=source%x_points
 self%x_vecs=source%x_vecs
+self%sep_points=source%sep_points
+self%sep_vecs=source%sep_vecs
 self%x_cut=source%x_cut
 self%x_cut_skipped=source%x_cut_skipped
 self%vcontrol_val=source%vcontrol_val
@@ -3611,7 +3622,8 @@ end subroutine gs_source
 !! \f$ \psi - \psi_{LCFS} \f$ on the cell's vertices is positive, restricted to the plasma side of the
 !! X-point half-planes of @ref gs_test_bounds, including the second cut at the active X-point when it is set
 !! (all functions are interpolated linearly from the vertices; the spatial bounds of that test enclose every
-!! plasma-region vertex and never cut a cell). Point arrays are sized for `nx_points+1` half-planes.
+!! plasma-region vertex and never cut a cell). Point arrays are sized for
+!! `nx_points+nsep_points+1` half-planes.
 !! Points and weights are those of @ref gs_cut_cell_rule, so integrals over the plasma part are continuous
 !! functions of the nodal \f$ \psi \f$, of \f$ \psi_{LCFS} \f$ and of the X-point locations. Integrands
 !! are evaluated at \f$ \max(\psi,\psi_{LCFS}) \f$ (the linear boundary differs from the contour by
@@ -3661,6 +3673,16 @@ IF(ALL(dv<=0.d0))RETURN
 DO i=1,self%nx_points
   DO k=1,3
     htmp(k)=DOT_PRODUCT(smesh%r(1:2,smesh%lc(k,cell))-self%x_points(:,i),self%x_vecs(:,i))
+  END DO
+  IF(ALL(htmp<=0.d0))RETURN ! Cell on the excluded side
+  IF(ALL(htmp>0.d0))CYCLE
+  nplanes=nplanes+1
+  hv(:,nplanes)=htmp
+END DO
+!---Half-planes of other extrema
+DO i=1,self%nsep_points
+  DO k=1,3
+    htmp(k)=DOT_PRODUCT(smesh%r(1:2,smesh%lc(k,cell))-self%sep_points(:,i),self%sep_vecs(:,i))
   END DO
   IF(ALL(htmp<=0.d0))RETURN ! Cell on the excluded side
   IF(ALL(htmp>0.d0))CYCLE
@@ -3773,7 +3795,7 @@ clipped=.FALSE.
 SELECT CASE(rule)
 CASE(gs_lcfs_point_test)
 CASE(gs_lcfs_cut_cells)
-  maxpts=gs_cut_cell_maxpts(self%device%fe_rep%quad%np,self%nx_points+1)
+  maxpts=gs_cut_cell_maxpts(self%device%fe_rep%quad%np,self%nx_points+self%nsep_points+1)
   clipped=.TRUE.
 CASE DEFAULT
   CALL oft_abort('Invalid value of "lcfs_rule"','gs_plasma_rule_setup',__FILE__)
@@ -4184,7 +4206,7 @@ integer(4) :: i,j,cell,ierr,ind_sort(max_xpoints),trace_err,itmp
 REAL(8) :: old_bounds(2),f(3),goptmp(3,3),v,psitmp(1),alt_max
 REAL(8) :: alt_r,alt_z,zmin,zmax,pttmp(2),vtmp,ilim_tmp,ilim_psi
 REAL(8) :: x_point(2,max_xpoints),t1,t2,x_psi(max_xpoints),x_psi_sort(max_xpoints),x_tmp
-REAL(8) :: x_point_old(2,max_xpoints),x_vec_old(2,max_xpoints)
+REAL(8) :: x_point_old(2,max_xpoints),x_vec_old(2,max_xpoints),sep_point(2,max_xpoints)
 REAL(8), POINTER :: psi_vals(:)
 REAL(8), PARAMETER :: tol=1.d-8, bounds_exp=2.5d-2
 logical :: x_cut_on
@@ -4207,6 +4229,7 @@ IF(device%mirror_mode)THEN
   self%o_point=[0.05d0,0.d0] ! TODO: Handle this better!
   self%plasma_bounds(2)=0.d0
   x_point(1,:)=-1.d0
+  sep_point(1,:)=-1.d0
 ELSE
   IF(PRESENT(track_opoint))THEN
     IF(.NOT.track_opoint)self%o_point(1)=-1.d0
@@ -4226,7 +4249,7 @@ ELSE
     self%plasma_bounds(2)=ilim_psi
     pttmp=self%o_point
   END IF
-  CALL gs_analyze_saddles(self, self%o_point, self%plasma_bounds(2), x_point, x_psi)
+  CALL gs_analyze_saddles(self, self%o_point, self%plasma_bounds(2), x_point, x_psi, sep_point)
   IF(device%dipole_mode)self%o_point=pttmp ! TODO: Handle this better!
 END IF
 ! t2=omp_get_wtime()
@@ -4239,6 +4262,7 @@ END IF
 ! WRITE(*,*)'  ',self%o_point(2),alt_z
 !---Clear X-points from previous psi
 self%nx_points=0
+self%nsep_points=0
 self%x_points(1,:)=-1.d0
 self%x_cut=0.d0
 self%x_cut_skipped=.FALSE.
@@ -4279,6 +4303,19 @@ DO i=1,max_xpoints
   END IF
 END DO
 
+!---Other extrema only exclude the part of the domain beyond them, as there may be no X-point in between
+DO i=1,max_xpoints
+  IF(sep_point(1,i)<0.d0.OR.SQRT(SUM((sep_point(:,i)-self%o_point)**2))<=5.d-2)CYCLE
+  self%nsep_points=self%nsep_points+1
+  j=self%nsep_points
+  self%sep_points(:,j)=sep_point(:,i)
+  IF(device%dipole_mode)THEN
+    self%sep_vecs(:,j)=(self%o_point+[device%rmax,0.d0])/2.d0-sep_point(:,i)
+  ELSE
+    self%sep_vecs(:,j)=self%o_point-sep_point(:,i)
+  END IF
+END DO
+
 IF(self%nx_points>0)THEN
   CALL sort_array(x_psi_sort,ind_sort,self%nx_points)
   DO i=1,self%nx_points
@@ -4300,6 +4337,9 @@ IF(self%nx_points>0)THEN
     DO j=1,self%nx_points
       IF(i==j)CYCLE
       x_masked(i)=x_masked(i).AND.(DOT_PRODUCT(self%x_points(:,i)-self%x_points(:,j),self%x_vecs(:,j))>0.d0)
+    END DO
+    DO j=1,self%nsep_points
+      x_masked(i)=x_masked(i).AND.(DOT_PRODUCT(self%x_points(:,i)-self%sep_points(:,j),self%sep_vecs(:,j))>0.d0)
     END DO
     IF(oft_debug_print(1))THEN
       WRITE(*,'(2A,5ES11.3,L1)')oft_indent,'  X-point:',x_psi_sort(i),self%x_points(:,i),self%x_vecs(:,i),.NOT.x_masked(i)
@@ -4407,6 +4447,7 @@ IF(device%full_domain)THEN
   self%plasma_bounds=[-1.d99,1.d99]
   self%diverted=.FALSE.
   self%nx_points=0
+  self%nsep_points=0
 END IF
 !
 IF(.NOT.self%has_plasma)RETURN
@@ -4452,15 +4493,16 @@ end subroutine gs_update_bounds
 !!
 !! The location of the plasma axis is found as the O-point with the maximum
 !! value of \f$ \psi \f$. A list of unique X-points is also returned for use
-!! in determining the limiting surface (LCFS).
+!! in determining the limiting surface (LCFS), and a separate list of all other
+!! maxima and minima. Unused entries of both lists have R<0.
 !------------------------------------------------------------------------------
-subroutine gs_analyze_saddles(self,o_point,o_psi,x_point,x_psi)
+subroutine gs_analyze_saddles(self,o_point,o_psi,x_point,x_psi,sep_point)
 class(gs_equil), intent(inout) :: self
 real(8), intent(inout) :: o_point(2)
 real(8), intent(inout) :: o_psi
-real(8), intent(out) :: x_point(2,max_xpoints),x_psi(max_xpoints)
-integer(4), PARAMETER :: npts = 10, max_unique = 20
-integer(4) :: i,j,m,n_unique,stype,stypes(max_unique),cell,nx_points
+real(8), intent(out) :: x_point(2,max_xpoints),x_psi(max_xpoints),sep_point(2,max_xpoints)
+integer(4), PARAMETER :: npts = 10, max_unique = max_xpoints
+integer(4) :: i,j,m,n_unique,ctype,stype,stypes(max_unique),cell,nx_points,nsep_points
 integer(4), allocatable :: ncuts(:)
 real(8) :: saddle_loc(2),saddle_psi,unique_saddles(3,max_unique),ptmp(2),f(3),loc_vals(3)
 real(8) :: psi_scale_len,psi_min,psi_max
@@ -4526,12 +4568,19 @@ DO i=1,smesh%np
     END IF
     WRITE(loc_str,'(2ES10.2)')saddle_loc
     ! IF(ALL(smesh%reg(smesh%lpc(smesh%kpc(i):smesh%kpc(i+1)-1))/=1))CYCLE
-    IF(ncuts(i)==0)stype=1
-    IF(ncuts(i)>3)stype=3
+    ctype=stat_max
+    IF(ncuts(i)>3)ctype=stat_saddle
+    stype=ctype
     IF(device%fe_rep%order>1)THEN
       CALL gs_find_saddle(self,psi_scale_len,saddle_psi,saddle_loc,stype)
     ELSE
       saddle_psi=psi_eval%vals(i)
+      !---An extremum is a minimum if the surrounding values are higher
+      IF(stype==stat_max)THEN
+        DO j=smesh%kpc(i),smesh%kpc(i+1)-1
+          IF(ANY(psi_eval%vals(smesh%lc(:,smesh%lpc(j)))>saddle_psi))stype=stat_min
+        END DO
+      END IF
     END IF
     IF(stype<0)THEN
       IF(oft_debug_print(1))THEN
@@ -4546,25 +4595,15 @@ DO i=1,smesh%np
       END IF
       CYCLE
     END IF
+    IF((stype/=ctype).AND.oft_debug_print(1))THEN
+      WRITE(loc_str2,'(2ES10.2)')saddle_loc
+      CALL oft_warn("Candidate "//TRIM(stat_names(ctype))//" "//loc_str//" converged to "// &
+        TRIM(stat_names(stype))//" "//loc_str2)
+    END IF
     IF(saddle_psi>-1.d98)THEN
+      !---Points of different types are never the same point, even if they are close
       DO m=1,n_unique
-        IF(SQRT(SUM((saddle_loc-unique_saddles(1:2,m))**2))<2.d-2)THEN
-          IF(stype/=stypes(m))THEN
-            IF(stype==1)THEN
-              o_psi = MAX(o_psi,saddle_psi)
-              stypes(m)=1
-            END IF
-            IF(oft_debug_print(1))THEN
-              WRITE(loc_str2,'(2ES10.2)')unique_saddles(1:2,m)
-              IF(stype==1)THEN
-                CALL oft_warn("Candidate O-point converged to an existing X-point location "//loc_str//" "//loc_str2)
-              ELSE
-                CALL oft_warn("Candidate X-point converged to the existing O-point location "//loc_str//" "//loc_str2)
-              ENDIF
-            END IF
-          END IF
-          EXIT
-        END IF
+        IF((stype==stypes(m)).AND.(SQRT(SUM((saddle_loc-unique_saddles(1:2,m))**2))<2.d-2))EXIT
       END DO
       IF(m>n_unique.AND.n_unique<max_unique)THEN
         n_unique = n_unique + 1
@@ -4575,7 +4614,7 @@ DO i=1,smesh%np
         cell=0
         CALL bmesh_findcell(smesh,cell,saddle_loc,f)
         IF(smesh%reg(cell)/=1)CYCLE
-        IF(stype==1)o_psi = MAX(o_psi,saddle_psi)
+        IF(stype==stat_max)o_psi = MAX(o_psi,saddle_psi)
       END IF
     END IF
   END IF
@@ -4590,16 +4629,23 @@ IF(oft_debug_print(2))THEN
 END IF
 o_point(1)=-1.d0
 x_point(1,:)=-1.d0
+sep_point(1,:)=-1.d0
 nx_points=0
+nsep_points=0
 DO m=1,n_unique
   ptmp=unique_saddles(1:2,m)
   cell=0
   CALL bmesh_findcell(smesh,cell,unique_saddles(1:2,m),f)
   IF(oft_debug_print(2))WRITE(*,*)stypes(m),unique_saddles(:,m),smesh%reg(cell)
   IF(device%saddle_rmask(smesh%reg(cell)))CYCLE
-  IF((stypes(m)==1).AND.(ABS(o_psi-unique_saddles(3,m))<1.d-8))THEN
-    IF(smesh%reg(cell)/=1)CYCLE
-    o_point=unique_saddles(1:2,m)
+  IF(stypes(m)/=stat_saddle)THEN
+    !---The axis is the highest maximum inside the plasma region
+    IF((stypes(m)==stat_max).AND.(ABS(o_psi-unique_saddles(3,m))<1.d-8))THEN
+      IF(smesh%reg(cell)==1)o_point=unique_saddles(1:2,m)
+    ELSE
+      nsep_points=nsep_points+1 ! At most `max_unique`
+      sep_point(:,nsep_points)=unique_saddles(1:2,m)
+    END IF
     CYCLE
   END IF
   !
@@ -4617,15 +4663,19 @@ end subroutine gs_analyze_saddles
 !! stationary point. That search can stop where \f$ \nabla \psi \f$ jumps between elements, so its
 !! result is only used as the starting location for @ref gs_refine_saddle, which returns points
 !! where \f$ \psi \f$ is actually stationary.
+!!
+!! A point of another type is only returned if there is none of the requested type close to either
+!! the location found by that search or the original guess, so `stype` must be checked on output.
 !------------------------------------------------------------------------------
 subroutine gs_find_saddle(self,psi_scale_len,psi_x,pt,stype)
 class(gs_equil), intent(inout) :: self !< G-S object
 real(8), intent(in) :: psi_scale_len !< Maximum \f$ | \nabla \psi | \f$ allowed at the final point
 real(8), intent(inout) :: psi_x !< Value of \f$ \psi \f$ at the stationary point (-1.d99 if not found)
 real(8), intent(inout) :: pt(2) !< Guess (input); Location of stationary point, unchanged if not found (output) [2]
-integer(4), intent(inout) :: stype !< Type of point (1 -> O-point, 3 -> X-point), negative on output if not found
-integer(4) :: i,cell
-real(8) :: ptmp(2),pt_start(2,2),gpsitmp(3),f(3),goptmp(3,3),v,psitmp(1)
+integer(4), intent(inout) :: stype !< Type to look for (`stat_max` or `stat_saddle`); Type of point found (output):
+                                   !! `stat_max`, `stat_min`, or `stat_saddle`, negative if not found
+integer(4) :: i,cell,cell_start,rtype,ptype
+real(8) :: ptmp(2),pt_start(2,2),pt_found(2),gpsitmp(3),f(3),fstart(3),goptmp(3,3),v,psitmp(1)
 logical :: found
 !---MINPACK variables
 real(8) :: ftol,xtol,gtol,factor,fvec(2),fjac(2,2),diag(2),qtf(2),wa1(2),wa2(2),wa3(2),wa4(2)
@@ -4640,7 +4690,7 @@ psi_x=-1.d99
 active_targets%cell=0
 CALL bmesh_findcell(smesh,active_targets%cell,pt,f)
 IF((active_targets%cell==0).OR.(minval(f)<-1.d-3).OR.(maxval(f)>1.d0+1.d-3))RETURN
-IF((stype==-1).AND.(smesh%reg(active_targets%cell)/=1))THEN
+IF((stype==-stat_max).AND.(smesh%reg(active_targets%cell)/=1))THEN
   stype=11
   RETURN
 END IF
@@ -4659,25 +4709,36 @@ call lmder(psimax_error_grad,2,2,ptmp,fvec,fjac,2, &
 !---Locate the stationary point, restarting from the original guess if there is none where the search stopped
 pt_start(:,1)=ptmp
 pt_start(:,2)=pt
-found=.FALSE.
+rtype=ABS(stype)
+ptype=-1
 DO i=1,2
-  cell=0
-  CALL bmesh_findcell(smesh,cell,pt_start(:,i),f)
-  IF((cell==0).OR.(minval(f)<-1.d-3).OR.(maxval(f)>1.d0+1.d-3))CYCLE
-  IF(device%saddle_rmask(smesh%reg(cell)))CYCLE ! Dont allow saddles outside of allowable regions
+  cell_start=0
+  CALL bmesh_findcell(smesh,cell_start,pt_start(:,i),fstart)
+  IF((cell_start==0).OR.(minval(fstart)<-1.d-3).OR.(maxval(fstart)>1.d0+1.d-3))CYCLE
+  IF(device%saddle_rmask(smesh%reg(cell_start)))CYCLE ! Dont allow saddles outside of allowable regions
   ptmp=pt_start(:,i)
-  CALL gs_refine_saddle(device,ABS(stype)==1,cell,f,ptmp,found)
-  IF(found)EXIT
+  stype=rtype
+  CALL gs_refine_saddle(device,stype,cell_start,fstart,ptmp,found)
+  IF(.NOT.found)CYCLE
+  !---Keep the first point of another type in case none of the requested type is found
+  IF((stype==rtype).OR.(ptype<0))THEN
+    ptype=stype
+    cell=cell_start
+    f=fstart
+    pt_found=ptmp
+  END IF
+  IF(ptype==rtype)EXIT
 END DO
-IF(.NOT.found)RETURN
+stype=-rtype
+IF(ptype<0)RETURN
 !---Get values at point
 CALL smesh%jacobian(cell,f,goptmp,v)
 CALL active_targets%psi_geval%interp(cell,f,goptmp,gpsitmp)
 IF(SQRT(SUM(gpsitmp(1:2)**2))>psi_scale_len)RETURN
 CALL active_targets%psi_eval%interp(cell,f,goptmp,psitmp)
 psi_x=psitmp(1)
-pt=ptmp
-stype=ABS(stype)
+pt=pt_found
+stype=ptype
 end subroutine gs_find_saddle
 !------------------------------------------------------------------------------
 !> Find the stationary point of \f$ \psi \f$ closest to a given location in the surrounding elements
@@ -4689,25 +4750,27 @@ end subroutine gs_find_saddle
 !!  - a vertex, where the slope of \f$ \psi \f$ away from the vertex does not change sign (extremum) or
 !!    changes sign at least four times (saddle) around the vertex
 !!
+!! The same tests separate maxima from minima, so the type of the point is always that of \f$ \psi \f$
+!! at the returned location.
+!!
 !! The element containing the guess is tried first. If there is no point of the requested type in that
 !! element, all elements sharing a vertex with it are searched. Points of the other type are only
 !! returned if there are none of the requested type.
 !!
 !! @note Assumes elements with straight sides, as does @ref bmesh_findcell
 !------------------------------------------------------------------------------
-subroutine gs_refine_saddle(device,extremum,cell,f,pt,found)
+subroutine gs_refine_saddle(device,stype,cell,f,pt,found)
 type(gs_factory), intent(inout) :: device !< G-S device object
-logical, intent(in) :: extremum !< Look for an extremum (O-point) instead of a saddle (X-point)?
+integer(4), intent(inout) :: stype !< Type to look for (input); Type of point found (output)
 integer(4), intent(inout) :: cell !< Cell containing `pt`
 real(8), intent(inout) :: f(3) !< Logical coordinates of `pt` in `cell` [3]
 real(8), intent(inout) :: pt(2) !< Guess (input); Location of stationary point (output) [2]
 logical, intent(out) :: found !< Was a stationary point found?
 real(8), parameter :: ftol=1.d-10
 integer(4), parameter :: next(3)=[2,3,1], prev(3)=[3,1,2]
-integer(4) :: i,j,k,cell0,cell_best(2),ncells
+integer(4) :: i,j,k,cell0,cell_best(2),type_best(2),ptype,ncells
 integer(4), allocatable :: cells(:)
 real(8) :: pt0(2),ftmp(3),f_best(3,2),pt_best(2,2),dist_best(2)
-logical :: is_ext
 CLASS(oft_bmesh), POINTER :: smesh
 smesh=>device%fe_rep%mesh
 cell0=cell
@@ -4715,8 +4778,8 @@ pt0=pt
 dist_best=1.d99 ! 1 -> requested type, 2 -> other type
 !---Try containing cell first
 ftmp=f
-CALL cell_newton(cell0,ftmp,is_ext,found)
-IF(found)CALL add_point(cell0,ftmp,is_ext)
+CALL cell_newton(cell0,ftmp,ptype,found)
+IF(found)CALL add_point(cell0,ftmp,ptype)
 IF(dist_best(1)>1.d98)THEN
   !---Collect all allowable cells sharing a vertex with this cell
   ncells=0
@@ -4743,8 +4806,8 @@ IF(dist_best(1)>1.d98)THEN
         ftmp=1.d0/6.d0
         ftmp(j)=2.d0/3.d0
       END IF
-      CALL cell_newton(cells(i),ftmp,is_ext,found)
-      IF(found)CALL add_point(cells(i),ftmp,is_ext)
+      CALL cell_newton(cells(i),ftmp,ptype,found)
+      IF(found)CALL add_point(cells(i),ftmp,ptype)
     END DO
     DO j=1,3
       !---Points on edges (once for each pair of cells)
@@ -4766,20 +4829,22 @@ IF(.NOT.found)RETURN
 cell=cell_best(i)
 f=f_best(:,i)
 pt=pt_best(:,i)
+stype=type_best(i)
 CONTAINS
-!> Save a point if it is the closest of its type so far
-SUBROUTINE add_point(icell,fl,is_ext)
+!> Save a point if it is the closest so far of the requested type or of the other types
+SUBROUTINE add_point(icell,fl,ptype)
 INTEGER(i4), INTENT(in) :: icell !< Cell containing point
 REAL(r8), INTENT(in) :: fl(3) !< Logical coordinates of point
-LOGICAL, INTENT(in) :: is_ext !< Is the point an extremum?
+INTEGER(i4), INTENT(in) :: ptype !< Type of point
 INTEGER(i4) :: ind
 REAL(r8) :: pttmp(3),dist
-ind=MERGE(1,2,is_ext.EQV.extremum)
+ind=MERGE(1,2,ptype==stype)
 pttmp=smesh%log2phys(icell,fl)
 dist=SUM((pttmp(1:2)-pt0)**2)
 IF(dist<dist_best(ind))THEN
   dist_best(ind)=dist
   cell_best(ind)=icell
+  type_best(ind)=ptype
   f_best(:,ind)=fl
   pt_best(:,ind)=pttmp(1:2)
 END IF
@@ -4795,23 +4860,24 @@ CALL active_targets%psi_geval%interp(icell,fl,gop,gtmp)
 grad=gtmp(1:2)
 END FUNCTION cell_grad
 !> Newton search for a zero gradient using \f$ \psi \f$ of a single cell
-SUBROUTINE cell_newton(icell,fl,is_ext,converged)
+SUBROUTINE cell_newton(icell,fl,ptype,converged)
 INTEGER(i4), INTENT(in) :: icell !< Cell to search
 REAL(r8), INTENT(inout) :: fl(3) !< Logical coordinates of guess (input) and zero (output)
-LOGICAL, INTENT(out) :: is_ext !< Is the point an extremum?
+INTEGER(i4), INTENT(out) :: ptype !< Type of point, from the eigenvalues of the Hessian
 LOGICAL, INTENT(out) :: converged !< Was a zero found inside the cell?
 INTEGER(i4), PARAMETER :: maxits=20
 INTEGER(i4) :: it
 REAL(r8) :: gop(3,3),vol,grad(3),d2(6),det,step(2),df(3)
 converged=.FALSE.
-is_ext=.FALSE.
+ptype=stat_saddle
 DO it=1,maxits
   CALL smesh%jacobian(icell,fl,gop,vol)
   CALL active_targets%psi_geval%interp(icell,fl,gop,grad)
   CALL active_targets%psi_g2eval%interp(icell,fl,gop,d2)
   det=d2(1)*d2(4)-d2(2)**2
   IF(ABS(det)<=EPSILON(1.d0)*(d2(1)**2+d2(4)**2+2.d0*d2(2)**2))RETURN
-  is_ext=(det>0.d0)
+  ptype=stat_saddle
+  IF(det>0.d0)ptype=MERGE(stat_max,stat_min,d2(1)+d2(4)<0.d0)
   step=-[d2(4)*grad(1)-d2(2)*grad(2),d2(1)*grad(2)-d2(2)*grad(1)]/det
   df=MATMUL(step,gop(1:2,:))
   fl=fl+df
@@ -4827,7 +4893,7 @@ SUBROUTINE check_edge(cell1,cell2,side)
 INTEGER(i4), INTENT(in) :: cell1 !< First cell
 INTEGER(i4), INTENT(in) :: cell2 !< Second cell
 INTEGER(i4), INTENT(in) :: side !< Index of edge in `cell1` (opposite this corner)
-INTEGER(i4) :: ii,jj,ka,kb
+INTEGER(i4) :: ii,jj,ka,kb,ptype
 REAL(r8) :: ra(2),tang(2),norm(2),s0,s1,smid,d0,d1,dmid,sprev,dprev,slope1,slope2,f1(3),f2(3)
 IF(device%saddle_rmask(smesh%reg(cell2)))RETURN
 ka=smesh%lc(next(side),cell1)
@@ -4860,14 +4926,18 @@ DO ii=1,2*device%fe_rep%order
   END DO
   !---Slopes away from the edge on both sides
   smid=(s0+s1)/2.d0
+  IF((smid<ftol).OR.(smid>1.d0-ftol))CYCLE ! At a vertex, where all surrounding cells must be checked
   dmid=edge_slope(cell1,side,tang,smid,f1)
   DO jj=1,3
     f2(jj)=MERGE(1.d0-smid,0.d0,smesh%lc(jj,cell2)==ka)+MERGE(smid,0.d0,smesh%lc(jj,cell2)==kb)
   END DO
   slope1=DOT_PRODUCT(cell_grad(cell1,f1),norm)
   slope2=-DOT_PRODUCT(cell_grad(cell2,f2),norm)
-  !---Extremum if psi also rises (or falls) away from the point along the edge
-  IF(slope1*slope2>0.d0)CALL add_point(cell1,f1,(d1-d0)*slope1>0.d0)
+  IF(slope1*slope2<=0.d0)CYCLE
+  !---Extremum if psi also rises (minimum) or falls (maximum) away from the point along the edge
+  ptype=stat_saddle
+  IF((d1-d0)*slope1>0.d0)ptype=MERGE(stat_max,stat_min,slope1<0.d0)
+  CALL add_point(cell1,f1,ptype)
 END DO
 END SUBROUTINE check_edge
 !> Derivative of \f$ \psi \f$ along an edge
@@ -4883,33 +4953,71 @@ fl(next(side))=1.d0-s
 fl(prev(side))=s
 slope=DOT_PRODUCT(cell_grad(icell,fl),tang)
 END FUNCTION edge_slope
-!> Check if a vertex is a stationary point, from the slopes along the edges meeting there
+!> Check if a vertex is a stationary point, from the change in \f$ \psi \f$ along the edges meeting there
+!!
+!! Each edge is given a single sign, as the two cells sharing it can differ by round-off
 SUBROUTINE check_vertex(icell,corner)
 INTEGER(i4), INTENT(in) :: icell !< Cell containing vertex
 INTEGER(i4), INTENT(in) :: corner !< Index of vertex in cell
-INTEGER(i4) :: ii,jj,kv,kc,nchange
-REAL(r8) :: fl(3),grad(2),rv(2)
+REAL(r8), PARAMETER :: slope_tol=1.d-10
+INTEGER(i4) :: ii,jj,kk,ll,kv,kc,nc,nedges,nchange,ptype,ends(2)
+INTEGER(i4), ALLOCATABLE :: edge_pts(:),edge_sign(:)
+REAL(r8), ALLOCATABLE :: grads(:,:)
+REAL(r8) :: fl(3),gop(3,3),vol,d2(6),rv(2),tang(2),slope,gmax
 kv=smesh%lc(corner,icell)
 IF(smesh%bp(kv))RETURN
-rv=smesh%r(1:2,kv)
-nchange=0
-DO ii=smesh%kpc(kv),smesh%kpc(kv+1)-1
-  kc=smesh%lpc(ii)
-  IF(device%saddle_rmask(smesh%reg(kc)))RETURN
-  DO jj=1,3
-    IF(smesh%lc(jj,kc)==kv)EXIT
-  END DO
-  fl=0.d0
-  fl(jj)=1.d0
-  grad=cell_grad(kc,fl)
-  !---The slope changes sign at most once within a cell, as its corner is less than 180 degrees
-  IF(DOT_PRODUCT(grad,smesh%r(1:2,smesh%lc(next(jj),kc))-rv)* &
-    DOT_PRODUCT(grad,smesh%r(1:2,smesh%lc(prev(jj),kc))-rv)<0.d0)nchange=nchange+1
+nc=smesh%kpc(kv+1)-smesh%kpc(kv)
+DO ii=1,nc
+  IF(device%saddle_rmask(smesh%reg(smesh%lpc(smesh%kpc(kv)+ii-1))))RETURN
 END DO
-IF((nchange>0).AND.(nchange<3))RETURN
+rv=smesh%r(1:2,kv)
+ALLOCATE(grads(2,nc),edge_pts(2*nc),edge_sign(2*nc))
+DO ii=1,nc
+  kc=smesh%lpc(smesh%kpc(kv)+ii-1)
+  fl=MERGE(1.d0,0.d0,smesh%lc(:,kc)==kv)
+  grads(:,ii)=cell_grad(kc,fl)
+END DO
+gmax=SQRT(MAXVAL(SUM(grads**2,DIM=1)))
+IF(gmax*smesh%hrms<=1.d-14*ABS(active_targets%psi_eval%vals(kv)))THEN ! psi is flat around the vertex
+  DEALLOCATE(grads,edge_pts,edge_sign)
+  RETURN
+END IF
+!---The slope changes sign at most once within a cell, as its corner is less than 180 degrees
+nedges=0
+nchange=0
+DO ii=1,nc
+  kc=smesh%lpc(smesh%kpc(kv)+ii-1)
+  ll=0
+  DO jj=1,3
+    IF(smesh%lc(jj,kc)==kv)CYCLE
+    ll=ll+1
+    DO kk=1,nedges
+      IF(edge_pts(kk)==smesh%lc(jj,kc))EXIT
+    END DO
+    ends(ll)=kk
+    IF(kk<=nedges)CYCLE
+    nedges=kk
+    edge_pts(kk)=smesh%lc(jj,kc)
+    tang=smesh%r(1:2,edge_pts(kk))-rv
+    slope=DOT_PRODUCT(grads(:,ii),tang)
+    IF(ABS(slope)<=slope_tol*gmax*SQRT(SUM(tang**2)))THEN
+      !---Flat along this edge, use curvature instead
+      fl=MERGE(1.d0,0.d0,smesh%lc(:,kc)==kv)
+      CALL smesh%jacobian(kc,fl,gop,vol)
+      CALL active_targets%psi_g2eval%interp(kc,fl,gop,d2)
+      slope=d2(1)*tang(1)**2+2.d0*d2(2)*tang(1)*tang(2)+d2(4)*tang(2)**2
+    END IF
+    edge_sign(kk)=MERGE(1,-1,slope>0.d0)
+  END DO
+  IF(edge_sign(ends(1))/=edge_sign(ends(2)))nchange=nchange+1
+END DO
+ptype=stat_saddle
+IF(nchange==0)ptype=MERGE(stat_min,stat_max,edge_sign(1)>0)
+DEALLOCATE(grads,edge_pts,edge_sign)
+IF(nchange==2)RETURN ! Not stationary
 fl=0.d0
 fl(corner)=1.d0
-CALL add_point(icell,fl,nchange==0)
+CALL add_point(icell,fl,ptype)
 END SUBROUTINE check_vertex
 END SUBROUTINE gs_refine_saddle
 !------------------------------------------------------------------------------
@@ -4926,6 +5034,9 @@ in_bounds=in_bounds.AND.(pt(1)>=self%device%spatial_bounds(1,1).AND.pt(1)<=self%
 in_bounds=in_bounds.AND.(pt(2)>=self%device%spatial_bounds(1,2).AND.pt(2)<=self%device%spatial_bounds(2,2))
 DO i=1,self%nx_points
   in_bounds=in_bounds.AND.(DOT_PRODUCT(pt-self%x_points(:,i),self%x_vecs(:,i))>0.d0)
+END DO
+DO i=1,self%nsep_points
+  in_bounds=in_bounds.AND.(DOT_PRODUCT(pt-self%sep_points(:,i),self%sep_vecs(:,i))>0.d0)
 END DO
 IF((self%nx_points>0).AND.ANY(self%x_cut/=0.d0))in_bounds=in_bounds.AND. &
   (DOT_PRODUCT(pt-self%x_points(:,self%nx_points),self%x_cut)>0.d0)

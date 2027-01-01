@@ -210,3 +210,64 @@ def test_uniform_psi_clears_xpoints():
     assert results is not None, "FAILED: process died!"
     assert results[0][0] > 0 and results[0][1]
     assert results[1] == [0, False]
+
+
+def run_point_types_case(mesh_resolution,fe_order,fields,mp_q):
+    mesh_file = 'ITER_mesh_{0}.h5'.format(mesh_resolution)
+    create_ITER_mesh(mesh_resolution,mesh_file)
+    mygs = setup_ITER_gs(OFT_env(nthreads=-1),fe_order,mesh_file=mesh_file)
+    mygs.init_psi(6.3,0.5,2.0,1.4,0.0)
+    wall = np.intersect1d(mygs.lc[mygs.reg==1],mygs.lc[mygs.reg!=1])
+    inner_wall = wall[mygs.r[wall,0]<5.0]
+    results = []
+    for peaks in fields:
+        psi = np.zeros((mygs.np,))
+        for R, Z, width, height in peaks:
+            psi += height*np.exp(-((mygs.r[:,0]-R)**2+(mygs.r[:,1]-Z)**2)/(2.0*width**2))
+        mygs.set_psi(psi,update_bounds=True)
+        x_points, _ = mygs.get_xpoints()
+        x_points = [] if x_points is None else x_points
+        axis = np.array(mygs.o_point)[:2]
+        results.append({
+            'axis': axis,
+            'axis_changes': slope_sign_changes(mygs,axis),
+            'x_changes': [slope_sign_changes(mygs,x_point) for x_point in x_points],
+            'bounds': np.array(mygs.psi_bounds),
+            'inner_wall_max': psi[inner_wall].max(),
+        })
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("mesh_resolution,fe_order", ((1.0,2),(1.0,3),(0.7,2)))
+def test_point_types(mesh_resolution,fe_order):
+    '''Maxima, minima and saddles of a prescribed psi are told apart: the axis is the highest maximum in the plasma
+    region, and only saddles are returned as X-points
+
+    The flux is a sum of Gaussian peaks (and dips) inside the plasma region.
+    '''
+    fields = (
+        # Two peaks and a dip: a second maximum and a minimum that are not X-points
+        ((5.4,0.0,0.7,1.0),(6.9,1.2,0.6,0.8),(6.4,-1.6,0.6,-0.7)),
+        # Two peaks, the higher one found last
+        ((6.3,-1.3,0.7,0.7),(6.3,1.6,0.7,1.0)),
+        # Only a dip, so that there is no axis
+        ((6.3,0.5,0.8,-1.0),),
+        # Limited on the inner wall, with a higher flux at the outer wall and no X-point in between, only dips
+        ((4.84,0.87,0.59,0.67),(5.54,-0.59,1.32,-0.81),(7.27,-2.04,0.79,0.49),(5.69,3.33,0.94,-0.45)),
+    )
+    results = mp_run(run_point_types_case,(mesh_resolution,fe_order,fields))
+    assert results is not None, "FAILED: process died!"
+    for result, peak in zip(results[:2],((5.4,0.0),(6.3,1.6))):
+        assert result['axis_changes'] == 0
+        assert np.allclose(result['axis'],peak,rtol=0.0,atol=0.1)
+        assert len(result['x_changes']) > 0
+        assert min(result['x_changes']) >= 4, result['x_changes']
+    # No plasma: both flux bounds are the largest flux on the mesh
+    assert results[2]['x_changes'] == []
+    assert results[2]['bounds'][0] == pytest.approx(results[2]['bounds'][1])
+    # Flux at the outer wall, beyond the dip, does not set the boundary
+    assert results[3]['bounds'][0] == pytest.approx(results[3]['inner_wall_max'],abs=1.E-3)
+    assert results[3]['bounds'][0] < results[3]['bounds'][1]
+    assert all(changes >= 4 for changes in results[3]['x_changes'])
