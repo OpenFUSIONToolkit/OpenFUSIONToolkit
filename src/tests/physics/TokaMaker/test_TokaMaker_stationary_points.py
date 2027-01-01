@@ -145,3 +145,68 @@ def test_xpoint_is_saddle(mesh_resolution,fe_order,offsets):
         assert diverted
         assert xpoint_changes >= 4
         assert axis_changes == 0
+
+
+def run_uniform_start_case(fe_order,mp_q):
+    myOFT = OFT_env(nthreads=-1)
+    pts, cells = create_ring_mesh(4,12,[0.0,0.0])
+    mygs = TokaMaker(myOFT)
+    mygs.settings.free_boundary = False
+    mygs.settings.pm = False
+    mygs.settings.nl_tol = 1.E-12 # So that the remaining difference does not depend on the initial psi
+    mygs.setup_model(pts,cells,order=fe_order,F0=1.0,full_domain=True)
+    mygs.p_scale = 1.2
+    mygs.ffp_scale = -2.0
+    mygs.set_profiles(ffp_prof={'type': 'flat'},pp_prof={'type': 'flat'})
+    results = []
+    for uniform in (False,True):
+        mygs.init_psi()
+        if uniform:
+            mygs.set_psi(np.zeros((mygs.np,)),update_bounds=True)
+        try:
+            mygs.solve()
+        except ValueError as err:
+            results.append(str(err))
+            continue
+        results.append(mygs.get_psi(False))
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("fe_order", (2,3))
+def test_uniform_psi_start(fe_order):
+    '''A full-domain solve, whose source does not depend on psi, reaches the same solution from psi = 0, which has no
+    stationary points, as from the default initial psi'''
+    results = mp_run(run_uniform_start_case,(fe_order,))
+    assert results is not None, "FAILED: process died!"
+    for result in results:
+        assert not isinstance(result,str), result
+    assert np.abs(results[0]).max() > 0.0
+    assert np.allclose(results[1],results[0],rtol=0.0,atol=1.E-6*np.abs(results[0]).max())
+
+
+def run_uniform_xpoint_case(mp_q):
+    mesh_file = 'ITER_mesh_1.0.h5'
+    create_ITER_mesh(1.0,mesh_file)
+    mygs = setup_ITER_gs(OFT_env(nthreads=-1),2,mesh_file=mesh_file)
+    mygs.init_psi(6.3,0.5,2.0,1.4,0.0)
+    # A maximum in the plasma region and a stronger one below it, with an X-point between them
+    def peak(Z):
+        return np.exp(-((mygs.r[:,0]-6.3)**2+(mygs.r[:,1]-Z)**2)/4.0)
+    results = []
+    for psi in (peak(1.0)+1.3*peak(-3.9), np.zeros((mygs.np,))):
+        mygs.set_psi(psi,update_bounds=True)
+        x_points, diverted = mygs.get_xpoints()
+        results.append([0 if x_points is None else len(x_points), bool(diverted)])
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_uniform_psi_clears_xpoints():
+    '''X-points and the diverted flag of a previous psi do not remain when psi is replaced by a uniform one'''
+    results = mp_run(run_uniform_xpoint_case,())
+    assert results is not None, "FAILED: process died!"
+    assert results[0][0] > 0 and results[0][1]
+    assert results[1] == [0, False]

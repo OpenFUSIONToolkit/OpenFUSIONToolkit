@@ -4237,10 +4237,17 @@ END IF
 ! WRITE(*,*)'  ',self%plasma_bounds(2),alt_max
 ! WRITE(*,*)'  ',self%o_point(1),alt_r
 ! WRITE(*,*)'  ',self%o_point(2),alt_z
+!---Clear X-points from previous psi
+self%nx_points=0
+self%x_points(1,:)=-1.d0
+self%x_cut=0.d0
+self%x_cut_skipped=.FALSE.
+self%diverted=.FALSE.
+!---No O-point (e.g. uniform psi)
 IF(self%o_point(1)<0.d0)THEN
   self%plasma_bounds(1)=MAXVAL(psi_vals) !MINVAL(psiv%v)
   self%plasma_bounds(2)=MAXVAL(psi_vals)
-  self%nx_points=0
+  IF(device%full_domain)self%plasma_bounds=[-1.d99,1.d99]
   self%o_point=[(device%rmin+device%rmax)/2.d0, 0.d0]
   DEALLOCATE(psi_vals)
   RETURN
@@ -4250,10 +4257,6 @@ self%plasma_bounds(1)=-1.d99
 ! CALL reset_lcfs
 
 !---Look for X-points
-self%nx_points=0
-self%x_cut=0.d0
-self%x_cut_skipped=.FALSE.
-self%diverted=.FALSE.
 x_psi_sort=1.d99
 zmin=device%spatial_bounds(1,2)
 zmax=device%spatial_bounds(2,2)
@@ -4276,7 +4279,6 @@ DO i=1,max_xpoints
   END IF
 END DO
 
-self%x_points(1,:)=-1.d0
 IF(self%nx_points>0)THEN
   CALL sort_array(x_psi_sort,ind_sort,self%nx_points)
   DO i=1,self%nx_points
