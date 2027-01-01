@@ -7,13 +7,15 @@
 import os
 import pytest
 import numpy as np
-from tokamaker_testing import validate_dict, load_fixture
+from scipy import constants, integrate
+from tokamaker_testing import validate_dict, load_fixture, ITER_eq_dict
 test_dir = os.path.abspath(os.path.dirname(__file__))
 
 # Expected values come from the OMFIT readers, from which TokaMaker.eqdsk was adapted, run once offline on the
 # same files (see generate_eqdsk_expected.py). Raw file contents match to round-off; derived flux-surface
-# quantities use slightly different algorithms (eg. triangularity definition), so eqdsk_gfile_tol.json relaxes
-# their tolerances.
+# quantities use slightly different algorithms (eg. triangularity definition, volume integrals), so
+# eqdsk_gfile_tol.json relaxes their tolerances. test_eqdsk_volume_integrals_ITER checks the volume integrals more
+# closely, against TokaMaker's own values.
 eqdsk_gfile_expected_dict = load_fixture('eqdsk_gfile_expected.json')
 eqdsk_gfile_tol_dict      = load_fixture('eqdsk_gfile_tol.json')
 
@@ -89,6 +91,122 @@ def test_eqdsk_gfile():
     results = run_eqdsk_gfile_case()
     assert validate_dict([results], eqdsk_gfile_expected_dict,
                          tol_dict=eqdsk_gfile_tol_dict)
+
+
+def test_eqdsk_volume_integrals_ITER():
+    '''Volume integrals of P and Bp^2 from ITER_test.eqdsk match the finite element integrals of TokaMaker for the same
+    equilibrium (ITER_eq_dict), and the volume of each surface matches the volume inside its traced contour'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import read_geqdsk
+    eq = read_geqdsk(os.path.join(test_dir, 'ITER_test.eqdsk'), cocos=7)
+    # The total volume is not compared with TokaMaker, as the file is truncated at psi_N = 0.999 (lcfs_pad), which
+    # leaves out 0.4% of the volume but hardly any P or Bp^2
+    results = {
+        'W_MHD': 1.5 * eq.volume_integral(eq.pres)[-1],
+        'l_i': eq.li['li(2)'] # Normalized with R of the magnetic axis, as the ITER form in TokaMaker
+    }
+    assert validate_dict([results], {key: ITER_eq_dict[key] for key in results},
+                         tol_dict={key: 5.E-3 for key in results})
+    # Volume of revolution of the contours: small ones have few points, and the LCFS has only the 64 in the file
+    levels = np.flatnonzero((eq.psi_N_levels > 0.2) & (eq.psi_N_levels < 1.0))
+    vol = [np.pi * abs(integrate.trapezoid(eq.contours[k][:, 0]**2, eq.contours[k][:, 1])) for k in levels]
+    assert np.allclose(eq.geometry['vol'][levels], vol, rtol=5.E-3, atol=0.0)
+
+
+def _circular_gfile(npts=129):
+    '''g-file dict (COCOS 1) with concentric circular flux surfaces, psi = k*r^2, and P linear in psi, with the exact
+    volume integrals up to minor radius r
+
+    Not a Grad-Shafranov solution, which the volume integrals do not need. The grid is not a multiple of the minor
+    radius, so that no traced surface passes exactly through a grid point.'''
+    R0, a, k, P0, F0 = 1.7, 0.5, 0.4, 1.E5, 3.4
+    R = np.linspace(R0 - 1.23*a, R0 + 1.23*a, npts)
+    Z = np.linspace(-1.27*a, 1.27*a, npts)
+    RR, ZZ = np.meshgrid(R, Z)
+    theta = np.linspace(0.0, 2.0*np.pi, 257)
+    psi_N = np.linspace(0.0, 1.0, npts)
+    g = {
+        'NW': npts, 'NH': npts, 'RDIM': 2.46*a, 'ZDIM': 2.54*a, 'RCENTR': R0, 'RLEFT': R[0], 'ZMID': 0.0,
+        'RMAXIS': R0, 'ZMAXIS': 0.0, 'SIMAG': 0.0, 'SIBRY': k*a**2, 'BCENTR': F0/R0,
+        'CURRENT': 4.0*np.pi*k*a**2/np.sqrt(R0**2 - a**2)/constants.mu_0,
+        'FPOL': np.full(npts, F0), 'PRES': P0*(1.0 - psi_N), 'FFPRIM': np.zeros(npts),
+        'PPRIME': np.full(npts, -P0/(k*a**2)), 'PSIRZ': k*((RR - R0)**2 + ZZ**2), 'QPSI': np.ones(npts),
+        'NBBBS': 257, 'RBBBS': R0 + a*np.cos(theta), 'ZBBBS': a*np.sin(theta),
+        'LIMITR': 0, 'RLIM': np.array([]), 'ZLIM': np.array([]),
+    }
+    def exact(r):
+        root = np.sqrt(R0**2 - r**2)
+        return {
+            'vol': 2.0*np.pi**2*R0*r**2,
+            'cxArea': np.pi*r**2,
+            'P': 2.0*np.pi**2*R0*P0*r**2*(1.0 - 0.5*(r/a)**2),
+            'Bp2': 16.0*np.pi**2*k**2*(root**3/3.0 - R0**2*root + 2.0*R0**3/3.0)
+        }
+    return g, a, exact
+
+
+@pytest.mark.parametrize('nlevels', (17, 65))
+@pytest.mark.parametrize('cocos', (1, 11))
+def test_eqdsk_volume_integrals_analytic(cocos, nlevels):
+    '''Enclosed volume, area and pressure integral of every surface, and the internal inductance, match the exact values
+    for concentric circular flux surfaces, with few or many levels and psi in Wb/rad or Wb'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
+    raw, a, exact = _circular_gfile()
+    eq = GEQDSKEquilibrium.from_raw(raw, cocos=1, nlevels=nlevels).cocosify(cocos)
+    ref = exact(a*np.sqrt(eq.psi_N_levels[1:]))
+    pres = np.interp(eq.psi_N_levels, eq.psi_N, eq.pres)
+    assert np.allclose(eq.geometry['vol'][1:], ref['vol'], rtol=1.E-3, atol=0.0)
+    assert np.allclose(eq.geometry['cxArea'][1:], ref['cxArea'], rtol=1.E-3, atol=0.0)
+    assert np.allclose(eq.volume_integral(pres)[1:], ref['P'], rtol=1.E-3, atol=0.0)
+    li_3 = 2.0*ref['Bp2'][-1]/(eq.R_center*(constants.mu_0*eq.Ip)**2)
+    assert np.isclose(eq.li['li(3)'], li_3, rtol=1.E-3, atol=0.0)
+
+
+@pytest.mark.parametrize('nlevels', (3, 65, 1025))
+@pytest.mark.parametrize('cocos', (1, 11))
+def test_eqdsk_dvdpsi_axis(cocos, nlevels):
+    '''dV/dpsi on the magnetic axis matches the exact value for concentric circular flux surfaces, 2*pi^2*R0/k for psi in
+    Wb/rad, for any number of levels, including so many that the grid does not resolve the first surfaces'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
+    raw = _circular_gfile(npts=65)[0]
+    eq = GEQDSKEquilibrium.from_raw(raw, cocos=1, nlevels=nlevels).cocosify(cocos)
+    exact = 2.0*np.pi**2*1.7/0.4/(2.0*np.pi if cocos > 10 else 1.0)
+    assert np.isclose(eq.averages['vp'][0], exact, rtol=1.E-5, atol=0.0)
+
+
+def test_eqdsk_current_hole_warning():
+    '''Very low on-axis current density (large dV/dpsi on axis relative to the first flux surface) emits a warning,
+    while ordinary profiles do not'''
+    import warnings
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
+    raw, a, _ = _circular_gfile(npts=65)
+    R0, k = raw['RMAXIS'], raw['SIBRY'] / a**2
+    R = np.linspace(raw['RLEFT'], raw['RLEFT'] + raw['RDIM'], raw['NW'])
+    Z = np.linspace(raw['ZMID'] - 0.5*raw['ZDIM'], raw['ZMID'] + 0.5*raw['ZDIM'], raw['NH'])
+    RR, ZZ = np.meshgrid(R, Z)
+    r2 = (RR - R0)**2 + ZZ**2
+    raw_hole = dict(raw)
+    eps = 0.01
+    raw_hole['PSIRZ'] = k * (eps * r2 + (1.0 - eps) * r2**2 / a**2)
+    with pytest.warns(UserWarning, match='very low current density on axis'):
+        _ = GEQDSKEquilibrium.from_raw(raw_hole, cocos=1, nlevels=65).geometry['vol']
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        _ = GEQDSKEquilibrium.from_raw(raw, cocos=1, nlevels=65).geometry['vol']
+    assert not any('very low current density on axis' in str(w.message) for w in caught)
+
+
+@pytest.mark.parametrize('cocos_out', [1, 2, 3, 8, 11, 17])
+def test_eqdsk_scalars_cocos_invariant(cocos_out):
+    '''Internal inductance, beta, volume and area do not depend on the COCOS convention of the g-file'''
+    from OpenFUSIONToolkit.TokaMaker.eqdsk import read_geqdsk
+    eq_ref = read_geqdsk(os.path.join(test_dir, 'ITER_test.eqdsk'), cocos=7)
+    eq = eq_ref.cocosify(cocos_out, copy=True)
+    for name in ('li', 'betas'):
+        val, ref = getattr(eq, name), getattr(eq_ref, name)
+        for key in ref:
+            assert np.isclose(val[key], ref[key], rtol=1.E-5, atol=0.0), f'{key} at COCOS {cocos_out}'
+    for key in ('vol', 'cxArea'):
+        assert np.allclose(eq.geometry[key], eq_ref.geometry[key], rtol=1.E-5, atol=0.0), f'{key} at COCOS {cocos_out}'
 
 
 eqdsk_pfile_expected_dict = load_fixture('eqdsk_pfile_expected.json')
