@@ -7,6 +7,8 @@ This folder contains examples of simple pulse design notebooks created in TokaMa
 ### Jupyter Notebooks
 - **CUTE_pulse_ex.ipynb**  
   Shows a simple pulse design framework for the CUTE machine.
+- **CUTE_pulse_multistep_ex.ipynb**  
+  Converges the same CUTE pulse as a single coupled problem, using one equilibrium per time point and coil voltage regularization between neighboring time points.
 - **TokaMaker_TORAX/ITER/ITER_TokaMaker_TORAX_pulse_ex.ipynb**
   Shows a complete example of a pulse using the TokaMaker + TORAX pulse design workflow.
 

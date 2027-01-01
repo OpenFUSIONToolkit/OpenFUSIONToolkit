@@ -675,7 +675,7 @@ def _run_writer_case(mp_q):
         rbounds = np.r_[3.0, 9.5]
         zbounds = np.r_[-5.5, 5.5]
         kw = dict(nr=64, nz=64, rbounds=rbounds, zbounds=zbounds, lcfs_pad=0.001)
-        equil = mygs._tMaker_equil
+        equil = mygs._tMaker_equil[0]
         # The native writer called directly, as save_eqdsk called it before the COCOS layer
         for fc in (7, 2):
             err = myOFT.get_c_errorbuff()

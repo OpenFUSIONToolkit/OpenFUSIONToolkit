@@ -466,7 +466,7 @@ def run_fixed_buffer_case(mp_q):
         npts = ctypes.c_int(size)
         pts, flux = np.full((nbp,2),np.nan), np.full((nbp,),np.nan)
         error_string = mygs._oft_env.get_c_errorbuff()
-        tokamaker_get_vfixed(mygs._tMaker_equil.c_ptr,ctypes.byref(npts),pts,flux,error_string)
+        tokamaker_get_vfixed(mygs._tMaker_equil[0].c_ptr,ctypes.byref(npts),pts,flux,error_string)
         untouched = np.isnan(pts).all() and np.isnan(flux).all()
         return npts.value, error_string.value.decode(), untouched, pts, flux
 

@@ -13,10 +13,10 @@ from OpenFUSIONToolkit.util import mu0, eC
 
 def _check_boot_state_restored(mygs, restore, label):
     '''Check that restore() (a replace_eq call) restores the bootstrap options shadow and profiles'''
-    ops_ref, profs_ref = dict(mygs._tMaker_equil._boot_ops), mygs.get_boot_profs()
-    mygs._tMaker_equil._boot_ops['scale_jbs'] = -999.0  # the restore must overwrite the shadow
+    ops_ref, profs_ref = dict(mygs._tMaker_equil[0]._boot_ops), mygs.get_boot_profs()
+    mygs._tMaker_equil[0]._boot_ops['scale_jbs'] = -999.0  # the restore must overwrite the shadow
     restore()
-    ops, profs = mygs._tMaker_equil._boot_ops, mygs.get_boot_profs()
+    ops, profs = mygs._tMaker_equil[0]._boot_ops, mygs.get_boot_profs()
     if ops is None or profs is None or profs_ref is None:
         raise AssertionError(f"_boot_ops or boot_profs missing around replace_eq({label}=...)")
     for key, ref in ops_ref.items():
@@ -136,7 +136,7 @@ def run_ITER_bootstrap_case_internal(mesh_resolution, fe_order, mp_q):
     save_file = 'ITER_boot_ops_test.h5'
     try:
         _, F_s, Fp_s, _, _ = mygs.get_profiles(npsi=50)
-        mygs._tMaker_equil.save_TokaMaker(save_file)
+        mygs._tMaker_equil[0].save_TokaMaker(save_file)
         _check_boot_state_restored(mygs, lambda: mygs.replace_eq(source_file=save_file), 'source_file')
         # F*F' round-trips exactly because the saved profile knots are restored, not recomputed
         _, F_l, Fp_l, _, _ = mygs.get_profiles(npsi=50)

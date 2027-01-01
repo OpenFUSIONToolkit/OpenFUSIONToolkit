@@ -303,7 +303,7 @@ def run_ballooning_case(mp_q):
     buffer = np.zeros((pts.shape[0]-1, 2))
     npoints = ctypes.c_int()
     error_string = myOFT.get_c_errorbuff()
-    tokamaker_trace_surf(mygs._tMaker_equil._equil_ptr, ctypes.c_double(0.5), ctypes.c_int(buffer.shape[0]), buffer,
+    tokamaker_trace_surf(mygs._tMaker_equil[0]._equil_ptr, ctypes.c_double(0.5), ctypes.c_int(buffer.shape[0]), buffer,
                          ctypes.byref(npoints), error_string)
     results['trace_small'] = (npoints.value, error_string.value, np.all(buffer == 0.0))
     # Nonzero ballooning angles (the equilibrium is up-down symmetric, so +/- theta_k should agree)

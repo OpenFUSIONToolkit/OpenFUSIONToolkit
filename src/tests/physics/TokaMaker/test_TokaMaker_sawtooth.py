@@ -48,7 +48,7 @@ def run_ITER_bootstrap_saw_internal(mesh_resolution, fe_order, mp_q):
         if not (sum_ok(p_fix) and sum_ok(p_saw)):
             raise AssertionError("jphi_total != j_ind + j_bs + jphi_fixed + jphi_saw")
         # jphi_saw survives save/load; it is zeroed first because replace_eq loads into a copy of the live equilibrium
-        mygs._tMaker_equil.save_TokaMaker('ITER_saw_roundtrip.h5')
+        mygs._tMaker_equil[0].save_TokaMaker('ITER_saw_roundtrip.h5')
         mygs.set_kinetic_profiles(jphi_saw_prof={'x': np.array([0.0, 1.0]), 'y': np.zeros(2)})
         mygs.replace_eq(source_file='ITER_saw_roundtrip.h5')
         mygs.solve()
@@ -134,7 +134,7 @@ def run_ITER_bootstrap_saw_internal(mesh_resolution, fe_order, mp_q):
                   p_fixed_prof={'x': psi_sample, 'y': p_kin[0]*(0.1*np.exp(-((psi_sample - 0.3)/0.15)**2) + 1.0e-3)},
                   saw_q_s=q_s, saw_dq=dq, saw_rule=2, taper_edge_jphi=True)
         mygs.solve_bootstrap(**kw, **common)
-        mygs._tMaker_equil.save_TokaMaker('ITER_boot_state.h5')
+        mygs._tMaker_equil[0].save_TokaMaker('ITER_boot_state.h5')
         mygs.boot_reset()
         mygs.replace_eq(source_file='ITER_boot_state.h5')
         p_kept = mygs.solve_bootstrap(**common)
@@ -145,8 +145,8 @@ def run_ITER_bootstrap_saw_internal(mesh_resolution, fe_order, mp_q):
             if not close(p_kept[key], p_expl[key], 1e-10):
                 raise AssertionError(f"loaded state: '{key}' differs from the explicit call")
         mygs.boot_reset()
-        if mygs._tMaker_equil._boot_inputs is not None or mygs._tMaker_equil._boot_ops['saw_q_s'] != 0.0 \
-                or mygs._tMaker_equil._boot_ops['taper_edge_jphi']:
+        if mygs._tMaker_equil[0]._boot_inputs is not None or mygs._tMaker_equil[0]._boot_ops['saw_q_s'] != 0.0 \
+                or mygs._tMaker_equil[0]._boot_ops['taper_edge_jphi']:
             raise AssertionError("boot_reset() did not restore the defaults")
         p_def = mygs.solve_bootstrap(**common)
         if np.any(p_def['jphi_fixed'] != 0.0) or np.any(p_def['jphi_saw'] != 0.0):

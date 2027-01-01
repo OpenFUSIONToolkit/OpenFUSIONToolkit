@@ -18,6 +18,7 @@ AdvancedWorkflows/
 │
 ├── Pulse_Design/
 │   ├── CUTE_pulse_ex.ipynb
+│   ├── CUTE_pulse_multistep_ex.ipynb
 │   ├── CUTE_mesh.h5
 │   ├── d3d_pulse_ex.py
 │   ├── README.md

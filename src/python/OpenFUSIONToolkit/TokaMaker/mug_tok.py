@@ -60,7 +60,7 @@ class MUGToksim():
     The poloidal flux (`psi`) and coil currents live in the TokaMaker
     equilibrium; the MHD fields (velocity, pressure, F) live in this object.
 
-    The object belongs to the equilibrium that was active when it was created. If that is replaced
+    The object belongs to the (first) equilibrium that was active when it was created. If that is replaced
     (`TokaMaker.replace_eq()`) or the model is reset (`TokaMaker.reset()`), using this object raises
     an exception and a new one must be created. As @ref setup can only be called once in a process, set
     the equilibrium before calling it.
@@ -71,12 +71,12 @@ class MUGToksim():
 
         @param tokamaker A TokaMaker object with an active equilibrium
         '''
-        if tokamaker._tMaker_equil is None:
+        if len(tokamaker._tMaker_equil) == 0:
             raise ValueError('TokaMaker object has no active equilibrium')
         ## Parent TokaMaker object (mesh/equilibrium/coils borrowed from it)
         self._tokamaker = tokamaker
         ## Equilibrium used by this object (kept, as the Fortran object refers to it)
-        self._equil = tokamaker._tMaker_equil
+        self._equil = tokamaker._tMaker_equil[0]
         ## OpenFUSIONToolkit environment (See @ref OpenFUSIONToolkit._core.OFT_env "OFT_env")
         self._oft_env = tokamaker._oft_env
         ## C pointer to the Fortran-side combined simulation object
@@ -101,7 +101,8 @@ class MUGToksim():
 
     def _check_equil(self):
         '''! Raise an exception if the equilibrium used by this object is no longer the active one'''
-        if self._tokamaker._tMaker_equil is not self._equil:
+        equils = self._tokamaker._tMaker_equil # Empty after `TokaMaker.reset()`
+        if len(equils) == 0 or equils[0] is not self._equil:
             if self._mhd_flag is None:
                 action = 'create a new object'
             else:
@@ -496,6 +497,6 @@ class MUGToksim():
         JZ[m] =  gr[m] / (mu0 * R[m])       #  (1/(mu0 R)) dF/dR
         # Toroidal current + conductor mask from the TokaMaker equilibrium
         psi = self._tokamaker.get_psi(normalized=False)
-        mask, Jphi = self._tokamaker._tMaker_equil.calc_conductor_currents(psi)
+        mask, Jphi = self._tokamaker._tMaker_equil[0].calc_conductor_currents(psi)
         J = numpy.stack([JR, Jphi, JZ], axis=-1)   # (ndof, 3): columns (R, phi, Z)
         return mask, J

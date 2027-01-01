@@ -10,6 +10,7 @@ configure_file( test_TokaMaker_fixed_boundary.py ${CMAKE_CURRENT_BINARY_DIR} COP
 configure_file( test_TokaMaker_coil.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_ITER.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_ITER_recon.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_multistep.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_cut_cells.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_LTX.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_bootstrap.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )

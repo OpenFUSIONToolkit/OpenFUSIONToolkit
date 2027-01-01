@@ -17,10 +17,10 @@ from OpenFUSIONToolkit.TokaMaker import MUGToksim
 EVAL_PTS = np.array([[6.3,0.5],[7.0,0.2],[5.5,-0.4]])
 
 
-def setup_case():
-    '''Create and solve the coarse ITER case'''
+def setup_case(n_eq=1):
+    '''Create the coarse ITER case and solve its first equilibrium'''
     create_ITER_mesh(1.0)
-    mygs = setup_ITER_gs(OFT_env(nthreads=-1),2)
+    mygs = setup_ITER_gs(OFT_env(nthreads=-1),2,n_eq=n_eq)
     set_ITER_constraints(mygs)
     solve_ITER_eq(mygs)
     return mygs
@@ -67,9 +67,9 @@ def test_interpolator_keeps_equilibrium():
 
 
 def run_reset_case(mp_q):
-    mygs = setup_case()
+    mygs = setup_case(n_eq=2)
     eq = mygs.copy_eq()
-    active_eq = mygs._tMaker_equil
+    active_eq, second_eq = mygs._tMaker_equil
     fields = {
         'field_eval': mygs.get_field_eval('B'),
         'copy_field_eval': eq.get_field_eval('PSI'),
@@ -92,6 +92,7 @@ def run_reset_case(mp_q):
         'copy': eq.copy,
         'get_field_eval': lambda: eq.get_field_eval('B'),
         'active_get_stats': active_eq.get_stats,
+        'second_get_psi': second_eq.get_psi,
     }
     for name, field in fields.items():
         calls[name] = lambda field=field: field.eval(EVAL_PTS)
@@ -100,7 +101,7 @@ def run_reset_case(mp_q):
     mygs = setup_ITER_gs(mygs._oft_env,2)
     set_ITER_constraints(mygs)
     solve_ITER_eq(mygs)
-    del eq, active_eq, fields, calls, junk
+    del eq, active_eq, second_eq, fields, calls, junk
     gc.collect()
     mp_q.put({
         'errors': errors,
@@ -282,7 +283,7 @@ def test_coil_current_dist_state():
 
 
 def run_replace_td_case(mp_q):
-    mygs = setup_case()
+    mygs = setup_case(n_eq=2)
     eq = mygs.copy_eq()
     dt = 1.E-3
     results = {'not_setup': get_error(lambda: mygs.step_td(0.0,dt))}
@@ -291,6 +292,9 @@ def run_replace_td_case(mp_q):
         info = mygs.step_td(0.0,dt)
         return info, mygs.get_psi(False)
     info, psi = run_step()
+    # The solver does not use the second equilibrium
+    mygs.replace_eq(source_eq=eq,eq_idx=1)
+    results['nretry_second'] = mygs.step_td(info[0],dt)[4]
     # The solver was set up from the equilibrium that is replaced here
     mygs.replace_eq(source_eq=eq)
     junk = reuse_memory(mygs)
@@ -313,7 +317,7 @@ def run_replace_td_case(mp_q):
 @pytest.mark.coverage
 def test_replace_eq_requires_setup_td():
     '''After `replace_eq()`, `step_td` raises a clear error until `setup_td` is called again, instead of using the
-    previous equilibrium'''
+    previous equilibrium. Replacing an equilibrium that the solver does not use has no effect'''
     results = mp_run(run_replace_td_case,(),timeout=120)
     assert results is not None, "FAILED: process died!"
     for name in ('not_setup','replaced'):
@@ -321,6 +325,7 @@ def test_replace_eq_requires_setup_td():
         assert 'call "setup_td" first' in results[name][1], (name, results[name])
     assert results['reset'] is not None
     assert results['psi_kept']
+    assert results['nretry_second'] >= 0
     assert min(results['nretry']) >= 0
     assert results['step_change'] > 1.E-8
     assert results['step_diff'] < 1.E-4*results['step_change']

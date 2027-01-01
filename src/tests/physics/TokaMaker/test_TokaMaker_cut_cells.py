@@ -340,7 +340,7 @@ def xpoint_cell_checks(mygs,mesh_pts,mesh_lc,mesh_reg,radius=0.15,nsub=40):
         raise ValueError('Solver nodes do not start with the input mesh vertices')
     psi_n_all = mygs.get_psi(True)
     # Distance into the plasma in normalized flux (positive inside the LCFS), for either psi convention
-    sign = -1.0 if mygs._tMaker_equil.psi_convention == 0 else 1.0
+    sign = -1.0 if mygs._tMaker_equil[0].psi_convention == 0 else 1.0
     depth_all = sign*(psi_n_all-(1.0 if sign < 0 else 0.0))
     depth_v = depth_all[:npts]
     verts = mesh_pts[mesh_lc,:2]
@@ -375,7 +375,7 @@ def plasma_cell_fraction(mygs,nc):
     rule in effect (`lcfs_rule`)'''
     frac = np.zeros((nc,))
     error_string = mygs._oft_env.get_c_errorbuff()
-    tokamaker_plasma_cell_fraction(mygs._tMaker_equil.c_ptr,nc,frac,error_string)
+    tokamaker_plasma_cell_fraction(mygs._tMaker_equil[0].c_ptr,nc,frac,error_string)
     if error_string.value != b'':
         raise Exception(error_string.value)
     return frac

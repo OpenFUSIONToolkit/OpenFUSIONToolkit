@@ -276,10 +276,15 @@ class tokamaker_settings:
         self.trace_type = 3
         ## Rule for the plasma source and the plasma integrals in cells crossed by the LCFS (1 -> cut-cell quadrature:
         ## integrate over the part of each cell inside the LCFS, continuous in \f$ \psi \f$; 0 -> test each
-        ## quadrature point, the rule before cut cells; see \ref doc_gs_main_lcfs)
+        ## quadrature point, the rule of v26.9 and earlier; see \ref doc_gs_main_lcfs)
         self.lcfs_rule = 1
-        ## Under-relaxation factor for NL fixed-point iteration
+        ## Under-relaxation factor for NL fixed-point iteration: weight kept on the previous flux in a plain Picard step
+        ## (see \ref doc_gs_main_anderson_settings)
         self.urf = 0.2
+        ## Depth of Anderson acceleration for NL fixed-point iteration (default 5; 0 -> disabled, plain under-relaxed
+        ## Picard iteration as in v26.12 and earlier; at most 10, `gs_aa_max_depth` in grad_shaf.F90; see
+        ## \ref doc_gs_main_anderson)
+        self.aa_depth = 5
         ## Convergence tolerance for NL solver
         self.nl_tol = 1.E-6
         ## Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
@@ -317,6 +322,13 @@ class tokamaker_settings:
         if (not isinstance(self.lcfs_rule, numbers.Integral)) or isinstance(self.lcfs_rule, (bool, numpy.bool_)) \
                 or (self.lcfs_rule not in (0, 1)):
             raise ValueError("`lcfs_rule` must be 0 (point test) or 1 (cut-cell quadrature)")
+        # The upper limit (`gs_aa_max_depth`) is checked by the compiled library; values past the C int range are
+        # rejected here, before they would wrap around in the settings structure
+        if (not isinstance(self.aa_depth, numbers.Integral)) or isinstance(self.aa_depth, (bool, numpy.bool_)) \
+                or (self.aa_depth < 0):
+            raise ValueError("`aa_depth` must be a non-negative integer")
+        if self.aa_depth > numpy.iinfo(numpy.intc).max:
+            raise ValueError("`aa_depth` is larger than the maximum depth (`gs_aa_max_depth` in grad_shaf.F90)")
         c_struct_instance = tokamaker_settings_cstruct()
         c_struct_instance.pm = self.pm
         c_struct_instance.free_boundary = self.free_boundary
@@ -327,6 +339,7 @@ class tokamaker_settings:
         c_struct_instance.mode = self.mode
         c_struct_instance.trace_type = self.trace_type
         c_struct_instance.lcfs_rule = int(self.lcfs_rule)
+        c_struct_instance.aa_depth = self.aa_depth
         c_struct_instance.urf = self.urf
         c_struct_instance.nl_tol = self.nl_tol
         c_struct_instance.rmin = self.rmin
@@ -340,10 +353,11 @@ class tokamaker_settings:
 
 class TokaMaker():
     '''! TokaMaker G-S solver class'''
-    def __init__(self,OFT_env):
+    def __init__(self,OFT_env,n_eq=1):
         '''! Initialize TokaMaker object
 
         @param OFT_env OFT runtime environment object (See @ref OpenFUSIONToolkit._core.OFT_env "OFT_env")
+        @param n_eq Number of equilibria on the same mesh and coil set, selected in other methods with `eq_idx` (see `multistep()`)
         '''
         ## OFT execution environment
         self._oft_env = OFT_env
@@ -351,8 +365,8 @@ class TokaMaker():
         self._tMaker_ptr = c_void_p()
         ## Internal FE representation object
         self._fe_ptr = c_void_p()
-        ## Internal Grad-Shafranov object (@ref psi_grad_shaf.gs_equil "gs_equil")
-        self._tMaker_equil = None
+        ## Equilibrium objects [n_eq] (see @ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker_equilibrium "TokaMaker_equilibrium")
+        self._tMaker_equil = []
         ## All existing equilibrium objects for this model, including copies (weak references, see `reset()`)
         self._equilibria = weakref.WeakSet()
         ## Internal mesh object
@@ -403,6 +417,10 @@ class TokaMaker():
         self.Lcoils = None
         ## View of the Fortran array that `Lcoils` is copied from
         self._Lcoils_ref = None
+        if n_eq < 1:
+            raise ValueError("Number of equilibria (`n_eq`) must be at least 1")
+        ## Number of equilibria
+        self.n_eq = n_eq
 
     def __del__(self):
         '''! Free Fortran-side objects by calling `reset()` before object is deleted or GC'd'''
@@ -418,9 +436,9 @@ class TokaMaker():
             return # Nothing to do
         for equil in list(self._equilibria):
             equil._invalidate()
-        if self._tMaker_equil is not None:
+        for equil in self._tMaker_equil:
             # Weak references may already be cleared when this object is GC'd
-            self._tMaker_equil._invalidate()
+            equil._invalidate()
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_destroy(self._tMaker_ptr,error_string)
         if error_string.value != b'':
@@ -432,7 +450,7 @@ class TokaMaker():
         # Reset defaults
         self._tMaker_ptr = c_void_p()
         self._fe_ptr = c_void_p()
-        self._tMaker_equil = None
+        self._tMaker_equil = []
         self._mesh_ptr = c_void_p()
         self.settings = tokamaker_settings()
         self._cond_dict = {}
@@ -563,6 +581,7 @@ class TokaMaker():
         @param reg Mesh region list [nc] (base one)
         @param mesh_file Filename containing mesh to load (native format only)
         '''
+
         if self.nregs != -1:
             raise ValueError('Mesh already setup, must call "reset" before loading new mesh')
         nregs = c_int()
@@ -709,11 +728,11 @@ class TokaMaker():
         if self.np != -1:
             raise ValueError('G-S instance already setup')
         self.update_settings()
-        #
+
         ncoils = c_int()
         Lmat_loc = c_double_ptr()
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_setup(self._tMaker_ptr,ctypes.byref(self._fe_ptr),order,full_domain,ctypes.byref(ncoils),ctypes.byref(Lmat_loc),error_string)
+        tokamaker_setup(self._tMaker_ptr,ctypes.byref(self._fe_ptr),order,full_domain,ctypes.byref(ncoils),ctypes.byref(Lmat_loc),self.n_eq,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
         # Update vacuum flux
@@ -722,12 +741,13 @@ class TokaMaker():
         self.ncoils = ncoils.value
         self._Lcoils_ref = numpy.ctypeslib.as_array(Lmat_loc,shape=(self.ncoils,self.ncoils))
         self.Lcoils = self._Lcoils_ref.copy()
-        # Create equilibirum object
-        self._tMaker_equil = TokaMaker_equilibrium(self)
-        error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_equil_set(self._tMaker_ptr,self._tMaker_equil.c_ptr,error_string)
-        if error_string.value != b'':
-            raise Exception(error_string.value)
+        # Create equilibrium objects
+        self._tMaker_equil = [TokaMaker_equilibrium(self) for _ in range(self.n_eq)]
+        for eq_idx in range(self.n_eq):
+            error_string = self._oft_env.get_c_errorbuff()
+            tokamaker_equil_set(self._tMaker_ptr,self._tMaker_equil[eq_idx].c_ptr,eq_idx+1,error_string)
+            if error_string.value != b'':
+                raise Exception(error_string.value)
         # Get limiter contour (first call only gets the sizes)
         npts = c_int(0)
         nloops = c_int(0)
@@ -778,31 +798,37 @@ class TokaMaker():
         r'''! C pointer to Fortran-side TokaMaker object'''
         return self._tMaker_ptr
 
+    def _check_eq_idx(self,eq_idx=0):
+        r'''! Check that an equilibrium index is valid, raising `ValueError` if not
+
+        @param eq_idx Index of relevant equilibrium object
+        '''
+        if len(self._tMaker_equil) == 0:
+            raise ValueError("Equilibrium list is empty")
+        if not (0 <= eq_idx < len(self._tMaker_equil)):
+            raise ValueError("Equilibrium index {0} is out of range (number of equilibria is {1})".format(eq_idx,len(self._tMaker_equil)))
+
     @property
     def ffp_scale(self):
-        r'''! F*F' scale value'''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.ffp_scale
+        r'''! F*F' scale value for the first equilibrium (`eq_idx=0`)'''
+        self._check_eq_idx()
+        return self._tMaker_equil[0].ffp_scale
 
     @ffp_scale.setter
     def ffp_scale(self,value):
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil.ffp_scale = value
+        self._check_eq_idx()
+        self._tMaker_equil[0].ffp_scale = value
 
     @property
     def p_scale(self):
-        r'''! Pressure scale value'''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.p_scale
+        r'''! Pressure scale value for the first equilibrium (`eq_idx=0`)'''
+        self._check_eq_idx()
+        return self._tMaker_equil[0].p_scale
 
     @p_scale.setter
     def p_scale(self,value):
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil.p_scale = value
+        self._check_eq_idx()
+        self._tMaker_equil[0].p_scale = value
 
     @property
     def alam(self):
@@ -828,40 +854,35 @@ class TokaMaker():
 
     @property
     def diverted(self):
-        r'''! Diverted flag (limited if `False`)'''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.diverted
+        r'''! Diverted flag (limited if `False`) for the first equilibrium (`eq_idx=0`)'''
+        self._check_eq_idx()
+        return self._tMaker_equil[0].diverted
 
     @property
     def o_point(self):
-        r'''! Location of O-point (magnetic axis) [2] (read-only copy)'''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.o_point
+        r'''! Location of O-point (magnetic axis) [2] for the first equilibrium (`eq_idx=0`, read-only copy)'''
+        self._check_eq_idx()
+        return self._tMaker_equil[0].o_point
 
     @property
     def lim_point(self):
-        r'''! Limiting point (limter or active X-point) [2] (read-only copy)'''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.lim_point
+        r'''! Limiting point (limter or active X-point) [2] for the first equilibrium (`eq_idx=0`, read-only copy)'''
+        self._check_eq_idx()
+        return self._tMaker_equil[0].lim_point
 
     @property
     def psi_bounds(self):
-        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2] (read-only copy)
+        r'''! Bounding values for \f$\psi\f$ (\f$\psi_a\f$,\f$\psi_0\f$) [2] for the first equilibrium (`eq_idx=0`, read-only copy)
 
         Assign two values to the property to change the bounds, see
         @ref TokaMaker.TokaMaker_equilibrium.psi_bounds "psi_bounds"'''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.psi_bounds
+        self._check_eq_idx()
+        return self._tMaker_equil[0].psi_bounds
 
     @psi_bounds.setter
     def psi_bounds(self,value):
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil.psi_bounds = value
+        self._check_eq_idx()
+        self._tMaker_equil[0].psi_bounds = value
 
     def coil_dict2vec(self,coil_dict=None,keep_virtual=False,default_value=0.0):
         '''! Create coil vector from dictionary of values
@@ -915,25 +936,25 @@ class TokaMaker():
                 coil_dict[coil_key] = 0.0
         return coil_dict
 
-    def abspsi_to_normalized(self,psi_in):
+    def abspsi_to_normalized(self,psi_in,eq_idx=0):
         r'''! Convert unnormalized \f$ \psi \f$ values to normalized \f$ \hat{\psi} \f$ values
 
         @param psi_in Input \f$ \psi \f$ values
+        @param eq_idx Index of relevant equilibrium object
         @returns Normalized \f$ \hat{\psi} \f$ values
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.abspsi_to_normalized(psi_in)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].abspsi_to_normalized(psi_in)
 
-    def psinorm_to_absolute(self,psi_in):
+    def psinorm_to_absolute(self,psi_in,eq_idx=0):
         r'''! Convert normalized \f$ \hat{\psi} \f$ values to unnormalized values \f$ \psi \f$
 
         @param psi_in Input \f$ \hat{\psi} \f$ values
+        @param eq_idx Index of relevant equilibrium object
         @returns Unnormalized \f$ \psi \f$ values
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.psinorm_to_absolute(psi_in)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].psinorm_to_absolute(psi_in)
 
     def coil_reg_term(self,coffs,target=0.0,weight=1.0):
         r'''! Define coil current regularization term for the form \f$ target = \Sigma_i \alpha_i I_i \f$
@@ -949,7 +970,7 @@ class TokaMaker():
                 raise KeyError('Unknown coil "{0}"'.format(key))
         return coil_reg_term(coffs,target,weight)
 
-    def set_coil_reg(self,reg_mat=None,reg_targets=None,reg_weights=None,reg_terms=None):
+    def set_coil_reg(self,reg_mat=None,reg_targets=None,reg_weights=None,reg_terms=None, eq_idx=0):
         '''! Set regularization matrix for coil currents when isoflux and/or saddle constraints are used
 
         Can be used to enforce "soft" constraints on coil currents. For hard constraints see
@@ -959,7 +980,9 @@ class TokaMaker():
         @param reg_targets Regularization targets [nregularize] (default: 0)
         @param reg_weights Weights for regularization terms [nregularize] (default: 1)
         @param reg_terms List of regularization terms created with @ref coil_reg_term
+        @param eq_idx Index of relevant equilibrium object
         '''
+        self._check_eq_idx(eq_idx)
         if reg_terms is not None:
             if reg_mat is not None:
                 raise ValueError('"reg_terms" and "reg_mat" cannot be specified simultaneously')
@@ -1008,7 +1031,7 @@ class TokaMaker():
         reg_targets = numpy.ascontiguousarray(reg_targets, dtype=numpy.float64)
         reg_weights = numpy.ascontiguousarray(reg_weights, dtype=numpy.float64)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_set_coil_regmat(self._tMaker_ptr,nregularize,reg_mat,reg_targets,reg_weights,error_string)
+        tokamaker_set_coil_regmat(self._tMaker_ptr,nregularize,reg_mat,reg_targets,reg_weights,eq_idx+1,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
 
@@ -1060,7 +1083,7 @@ class TokaMaker():
             raise Exception(error_string.value)
         self._vcoils = copy.deepcopy(coil_resistances)
 
-    def init_psi(self, r0=-1.0, z0=0.0, a=0.0, kappa=0.0, delta=0.0, curr_source=None):
+    def init_psi(self, r0=-1.0, z0=0.0, a=0.0, kappa=0.0, delta=0.0, curr_source=None, eq_idx=0):
         r'''! Initialize \f$\psi\f$ using uniform current distributions
 
         If r0>0 then a uniform current density inside a surface bounded by
@@ -1072,8 +1095,10 @@ class TokaMaker():
         @param a Minor radius for flux surface-based approach
         @param kappa Elongation for flux surface-based approach
         @param delta Triangularity for flux surface-based approach
+        @param eq_idx Index of relevant equilibrium object
         @param curr_source Current source for arbitrary current distribution
         '''
+        self._check_eq_idx(eq_idx)
         curr_ptr = None
         if curr_source is not None:
             if curr_source.shape[0] != self.np:
@@ -1081,11 +1106,11 @@ class TokaMaker():
             curr_source = numpy.ascontiguousarray(curr_source, dtype=numpy.float64)
             curr_ptr = curr_source.ctypes.data_as(c_double_ptr)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_init_psi(self._tMaker_ptr,c_double(r0),c_double(z0),c_double(a),c_double(kappa),c_double(delta),curr_ptr,error_string)
+        tokamaker_init_psi(self._tMaker_ptr,c_double(r0),c_double(z0),c_double(a),c_double(kappa),c_double(delta),curr_ptr,eq_idx+1,error_string)
         if error_string.value != b'':
             raise ValueError("Error in initialization: {0}".format(error_string.value.decode()))
 
-    def load_profiles(self, f_file='none', foffset=None, p_file='none', eta_file='none', f_NI_file='none'):
+    def load_profiles(self, f_file='none', foffset=None, p_file='none', eta_file='none', f_NI_file='none', eq_idx=0):
         r'''! Load flux function profiles (\f$F*F'\f$ and \f$P'\f$) from files
 
         @param f_file File containing \f$F*F'\f$ (or \f$F'\f$ if `mode=0`) definition
@@ -1093,12 +1118,12 @@ class TokaMaker():
         @param p_file File containing \f$P'\f$ definition
         @param eta_file File containing $\eta$ definition
         @param f_NI_file File containing non-inductive \f$F*F'\f$ definition
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.load_profiles(f_file,foffset,p_file,eta_file,f_NI_file)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].load_profiles(f_file,foffset,p_file,eta_file,f_NI_file)
 
-    def set_profiles(self, ffp_prof=None, foffset=None, pp_prof=None, ffp_NI_prof=None, keep_files=False):
+    def set_profiles(self, ffp_prof=None, foffset=None, pp_prof=None, ffp_NI_prof=None, keep_files=False, eq_idx=0):
         r'''! Set flux function profiles (\f$F*F'\f$ and \f$P'\f$) using a piecewise linear definition
 
         @param ffp_prof Dictionary object containing FF' profile ['y'] and sampled locations in normalized Psi ['x']
@@ -1106,36 +1131,36 @@ class TokaMaker():
         @param pp_prof Dictionary object containing P' profile ['y'] and sampled locations in normalized Psi ['x']
         @param ffp_NI_prof Dictionary object containing non-inductive FF' profile ['y'] and sampled locations in normalized Psi ['x']
         @param keep_files Retain temporary profile files
+        @param eq_idx Index of relevant equilibrium object
 
         Optional profile key ['coord'] sets the coordinate of ['x']: 'psi_n' (default) or 'phi_n' (normalized
         toroidal flux, ['y'] is then the derivative w.r.t. toroidal flux, eg. \f$dP/d\hat{\Phi}\f$, except for
         jphi profiles, whose ['y'] is \f$j_\phi\f$ as usual).
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.set_profiles(ffp_prof,foffset,pp_prof,ffp_NI_prof,keep_files)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].set_profiles(ffp_prof,foffset,pp_prof,ffp_NI_prof,keep_files)
 
-    def get_profile_dofs(self, prof_type):
+    def get_profile_dofs(self, prof_type, eq_idx=0):
         r'''! Retrieve degrees of freedom for desired flux profile
 
         @param prof_type Profile type ('ffp' or 'pp')
+        @param eq_idx Index of relevant equilibrium object
         @returns Values for profile degrees of freedom
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_profile_dofs(prof_type)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_profile_dofs(prof_type)
 
-    def set_profile_dofs(self, prof_type, values):
+    def set_profile_dofs(self, prof_type, values, eq_idx=0):
         r'''! Set degrees of freedom for desired flux profile
 
         @param prof_type Profile type ('ffp' or 'pp')
+        @param eq_idx Index of relevant equilibrium object
         @param values New values for profile degrees of freedom
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.set_profile_dofs(prof_type, values)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].set_profile_dofs(prof_type, values)
 
-    def load_kinetic_profiles(self, te_file='none', ti_file='none', ne_file='none', ni_file='none', zeff_file='none', jphi_fixed_file='none', jphi_saw_file='none'):
+    def load_kinetic_profiles(self, te_file='none', ti_file='none', ne_file='none', ni_file='none', zeff_file='none', jphi_fixed_file='none', jphi_saw_file='none', eq_idx=0):
         r'''! Load kinetic profiles (electron and ion temperature and density) from files
 
         @param te_file File containing electron temperature profile in KeV
@@ -1145,12 +1170,12 @@ class TokaMaker():
         @param zeff_file File containing effective charge profile
         @param jphi_fixed_file File containing fixed toroidal current density profile in A/m^2
         @param jphi_saw_file File containing the input sawtooth toroidal current density profile in A/m^2
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.load_kinetic_profiles(te_file,ti_file,ne_file,ni_file,zeff_file,jphi_fixed_file,jphi_saw_file)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].load_kinetic_profiles(te_file,ti_file,ne_file,ni_file,zeff_file,jphi_fixed_file,jphi_saw_file)
 
-    def set_kinetic_profiles(self, te_prof=None, ti_prof=None, ne_prof=None, ni_prof=None, Zeff=None, keep_files=False, jphi_fixed_prof=None, jphi_saw_prof=None):
+    def set_kinetic_profiles(self, te_prof=None, ti_prof=None, ne_prof=None, ni_prof=None, Zeff=None, keep_files=False, jphi_fixed_prof=None, jphi_saw_prof=None, eq_idx=0):
         r'''! Set kinetic profiles (electron and ion temperature and density) using a piecewise linear definition
 
         @param te_prof Dictionary object containing electron temperature profile in KeV ['y'] and sampled locations in normalized Psi ['x']
@@ -1161,66 +1186,73 @@ class TokaMaker():
         @param keep_files Retain temporary profile files
         @param jphi_fixed_prof Dictionary object containing fixed toroidal current density profile in A/m^2 ['y'] and sampled locations in normalized Psi ['x']
         @param jphi_saw_prof Dictionary object containing the input sawtooth toroidal current density profile in A/m^2 ['y'] and sampled locations in normalized Psi ['x']
+        @param eq_idx Index of relevant equilibrium object
 
         Optional profile key ['coord'] sets the coordinate of ['x']: 'psi_n' (default) or 'phi_n' (normalized toroidal flux).
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.set_kinetic_profiles(te_prof,ti_prof,ne_prof,ni_prof,Zeff,keep_files,jphi_fixed_prof,jphi_saw_prof)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].set_kinetic_profiles(te_prof,ti_prof,ne_prof,ni_prof,Zeff,keep_files,jphi_fixed_prof,jphi_saw_prof)
 
-    def boot_reset(self):
+    def boot_reset(self, eq_idx=0):
         r'''! Return the bootstrap options and the keyword inputs that @ref solve_bootstrap keeps between calls
         (`F0`, `pres_prof`, `p_fixed_prof`, `jphi_fixed_prof`, `jphi_saw_prof`, `coord`) to their defaults
 
         Loaded equilibria keep the state they were solved with; call this to start the next
         @ref solve_bootstrap from the defaults instead.
+
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil._boot_inputs = None
-        if self._tMaker_equil._boot_ops is not None:
-            self._tMaker_equil._boot_ops = None
-            self._tMaker_equil.set_boot_ops()
+        self._check_eq_idx(eq_idx)
+        self._tMaker_equil[eq_idx]._boot_inputs = None
+        if self._tMaker_equil[eq_idx]._boot_ops is not None:
+            self._tMaker_equil[eq_idx]._boot_ops = None
+            self._tMaker_equil[eq_idx].set_boot_ops()
 
     def set_boot_ops(self, isolate_edge_jbs=None, scale_jbs=None, djbs_tol=None,
                      diagnose_bs=None, taper_edge_jphi=None, taper_edge_psi0=None, taper_edge_shape=None,
-                     saw_q_s=None, saw_dq=None, saw_tol=None, saw_relax=None, saw_ramp=None, saw_rule=None):
+                     saw_q_s=None, saw_dq=None, saw_tol=None, saw_relax=None, saw_ramp=None, saw_rule=None, eq_idx=0):
         r'''! Set bootstrap current options for the jphi-split-bootstrap current profile update
 
         See @ref TokaMaker.TokaMaker_equilibrium.set_boot_ops "set_boot_ops"
+
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.set_boot_ops(isolate_edge_jbs, scale_jbs, djbs_tol,
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].set_boot_ops(isolate_edge_jbs, scale_jbs, djbs_tol,
                                                diagnose_bs,
                                                taper_edge_jphi, taper_edge_psi0, taper_edge_shape,
                                                saw_q_s, saw_dq, saw_tol, saw_relax, saw_ramp, saw_rule)
 
-    def get_boot_profs(self):
+    def get_boot_profs(self, eq_idx=0):
         r'''! Get the current profiles of the last G-S solve with a `jphi-split-bootstrap` current profile
         (see TokaMaker_equilibrium.get_boot_profs)
-        '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_boot_profs()
 
-    def set_resistivity(self, eta_prof=None):
+        @param eq_idx Index of relevant equilibrium object
+        '''
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_boot_profs()
+
+    def set_resistivity(self, eta_prof=None, eq_idx=0):
         r'''! Set flux function profile $\eta$ using a piecewise linear definition
 
         Arrays should have the form array[i,:] = (\f$\hat{\psi}_i\f$, \f$f(\hat{\psi}_i)\f$) and span
         \f$\hat{\psi}_i = [0,1]\f$.
 
         @param eta_prof Values defining $\eta$ [:,2]
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.set_resistivity(eta_prof)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].set_resistivity(eta_prof)
 
     def solve(self, vacuum=False, return_its=False):
         '''! Solve G-S equation with specified constraints, profiles, etc.
 
+        The nonlinear iteration is an accelerated Picard iteration (see \ref doc_gs_main_anderson, including which
+        equilibria it can reach).
+
         @param vacuum Perform vacuum solve? Plasma-related targets (eg. `Ip`) will be ignored.
         @param return_its Return the number of nonlinear iterations?
+        @param eq_idx Index of relevant equilibrium object
         @result Equilibrium object
         '''
         nl_its = c_int()
@@ -1229,9 +1261,9 @@ class TokaMaker():
         if error_string.value != b'':
             raise ValueError("Error in solve: {0}".format(error_string.value.decode()))
         if return_its:
-            return self.copy_eq(), nl_its.value
+            return self.copy_eq(eq_idx=0), nl_its.value
         else:
-            return self.copy_eq()
+            return self.copy_eq(eq_idx=0)
 
     def lin_solve(self):
         r'''! Take one frozen-source step of the nonlinear G-S solve from the current equilibrium
@@ -1285,7 +1317,34 @@ class TokaMaker():
         equil_out.set_psi(psi)
         return equil_out
 
-    def get_stats(self,lcfs_pad=None,axis_pad=0.02,li_normalization='std',geom_type='max',beta_Ip=None):
+    def multistep(self,skip_converged=False):
+        r'''! Advance all equilibria by one iteration of the nonlinear solve
+
+        Call repeatedly until all equilibria are converged. Unlike `solve()`, which only solves the first
+        equilibrium, control returns after each iteration, so targets, constraints and profiles of one
+        equilibrium can be updated from the state of the others. Set targets and profiles and call
+        `init_psi()` for each equilibrium (with `eq_idx`) first.
+
+        The solve starts over from the current state of an equilibrium after `init_psi()`,
+        `set_saddle_constraints()`, `replace_eq()` or (for the first equilibrium) `solve()`. The number of
+        iterations is not limited by `settings.maxits`.
+
+        Each equilibrium is accelerated separately (see \ref doc_gs_main_anderson), and its history is discarded when
+        its inputs, or settings shared by all equilibria, are changed between calls. Equilibria whose inputs are
+        updated before every call therefore use the plain Picard iteration.
+
+        @param skip_converged Leave equilibria that converged on an earlier call unchanged? Only use this if
+        their inputs are not changed between calls, as changes are not detected
+        @result `True` if all equilibria are converged
+        '''
+        error_string = self._oft_env.get_c_errorbuff()
+        converged = c_bool()
+        tokamaker_multistep(self._tMaker_ptr,c_bool(skip_converged),ctypes.byref(converged),error_string)
+        if error_string.value != b'':
+            raise ValueError("Error in multistep: {0}".format(error_string.value.decode()))
+        return converged.value
+
+    def get_stats(self,lcfs_pad=None,axis_pad=0.02,li_normalization='std',geom_type='max',beta_Ip=None,eq_idx=0):
         r'''! Get information (Ip, q, kappa, etc.) about current G-S equilbirium
 
         See eq. 1 for `li_normalization='std'` and eq 2. for `li_normalization='iter'`
@@ -1295,23 +1354,23 @@ class TokaMaker():
         @param li_normalization Form of normalized \f$ l_i \f$ returned as `l_i` ('std', 'ITER'); both forms are also returned as `l_i_std` and `l_i_iter`
         @param geom_type Method for computing geometric major/minor radius ('max': Use LCFS extrema, 'mid': Use axis plane extrema)
         @param beta_Ip Override \f$ I_p \f$ used for beta calculations
+        @param eq_idx Index of relevant equilibrium object
         @result Dictionary of equilibrium parameters
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_stats(lcfs_pad,axis_pad,li_normalization,geom_type,beta_Ip)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_stats(lcfs_pad,axis_pad,li_normalization,geom_type,beta_Ip)
 
-    def print_info(self,lcfs_pad=None,axis_pad=0.02,li_normalization='std',geom_type='max',beta_Ip=None):
+    def print_info(self,lcfs_pad=None,axis_pad=0.02,li_normalization='std',geom_type='max',beta_Ip=None,eq_idx=0):
         r'''! Print information (Ip, q, etc.) about current G-S equilbirium
 
         @param lcfs_pad Padding at LCFS for boundary calculations (default: 1.0 for limited; 0.99 for diverted)
         @param li_normalization Form of normalized \f$ l_i \f$ to print ('std', 'ITER', or 'all' for both)
         @param geom_type Method for computing geometric major/minor radius ('max': Use LCFS extrema, 'mid': Use axis plane extrema)
         @param beta_Ip Override \f$ I_p \f$ used for beta calculations
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.print_info(lcfs_pad,axis_pad,li_normalization,geom_type,beta_Ip)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].print_info(lcfs_pad,axis_pad,li_normalization,geom_type,beta_Ip)
 
     def set_isoflux(self,isoflux,weights=None,grad_wt_lim=-1.0,ref_points=None):
         r'''! Set isoflux constraint points (all points lie on a flux surface)
@@ -1335,7 +1394,7 @@ class TokaMaker():
         )
         self.set_isoflux_constraints(isoflux,weights,grad_wt_lim,ref_points)
 
-    def set_isoflux_constraints(self,isoflux,weights=None,grad_wt_lim=-1.0,ref_points=None):
+    def set_isoflux_constraints(self,isoflux,weights=None,grad_wt_lim=-1.0,ref_points=None,eq_idx=0):
         r'''! Set isoflux constraint points (all points lie on a flux surface)
 
         To constraint points more uniformly in space additional weighting based on
@@ -1347,13 +1406,15 @@ class TokaMaker():
         @param weights Weight to be applied to each constraint point [:] (default: 1)
         @param grad_wt_lim Limit on gradient-based weighting (negative to disable)
         @param ref_points Reference points for each isoflux point [:,2] (default: `isoflux[0,:]` is used for all points)
+        @param eq_idx Index of relevant equilibrium object
         '''
+        self._check_eq_idx(eq_idx)
         if isoflux is None:
             error_string = self._oft_env.get_c_errorbuff()
-            tokamaker_set_isoflux(self._tMaker_ptr,numpy.zeros((1,1)),numpy.zeros((1,1)),numpy.zeros((1,)),0,grad_wt_lim,error_string)
+            tokamaker_set_isoflux(self._tMaker_ptr,numpy.zeros((1,1)),numpy.zeros((1,1)),numpy.zeros((1,)),0,grad_wt_lim,eq_idx+1,error_string)
             if error_string.value != b'':
                 raise Exception(error_string.value)
-            self._tMaker_equil._isoflux_constraints = None
+            self._tMaker_equil[eq_idx]._isoflux_constraints = None
         else:
             if ref_points is None:
                 ref_points = numpy.zeros((isoflux.shape[0]-1,2), dtype=numpy.float64)
@@ -1372,10 +1433,10 @@ class TokaMaker():
             weights = numpy.ascontiguousarray(weights, dtype=numpy.float64)
             ref_points = numpy.ascontiguousarray(ref_points, dtype=numpy.float64)
             error_string = self._oft_env.get_c_errorbuff()
-            tokamaker_set_isoflux(self._tMaker_ptr,isoflux,ref_points,weights,isoflux.shape[0],grad_wt_lim,error_string)
+            tokamaker_set_isoflux(self._tMaker_ptr,isoflux,ref_points,weights,isoflux.shape[0],grad_wt_lim,eq_idx+1,error_string)
             if error_string.value != b'':
                 raise Exception(error_string.value)
-            self._tMaker_equil._isoflux_constraints = isoflux.copy()
+            self._tMaker_equil[eq_idx]._isoflux_constraints = isoflux.copy()
 
     def set_flux(self,locations,targets,weights=None):
         r'''! Set explicit flux constraint points \f$ \psi(x_i) \f$ [Wb/rad]
@@ -1393,31 +1454,35 @@ class TokaMaker():
         )
         self.set_psi_constraints(locations,targets,weights)
 
-    def set_flux_constraints(self,locations,targets,weights=None):
+    def set_flux_constraints(self,locations,targets,weights=None,eq_idx=0):
         r'''! Set explicit flux constraint points \f$ \psi(x_i) \f$ [Wb]
 
         @param locations List of points defining constraints [:,2]
         @param targets Target \f$ \psi \f$ value in Wb at each point [:]
         @param weights Weight to be applied to each constraint point [:] (default: 1)
+        @param eq_idx Index of relevant equilibrium object
         '''
+        self._check_eq_idx(eq_idx)
         if (weights is None) and (locations is not None):
             weights = numpy.ones((locations.shape[0],), dtype=numpy.float64)
         weights = weights*(2.0*numpy.pi) if weights is not None else None
-        self.set_psi_constraints(locations,targets/(2.0*numpy.pi),weights)
+        self.set_psi_constraints(locations,targets/(2.0*numpy.pi),weights,eq_idx=eq_idx)
 
-    def set_psi_constraints(self,locations,targets,weights=None):
+    def set_psi_constraints(self,locations,targets,weights=None,eq_idx=0):
         r'''! Set explicit flux constraint points \f$ \psi(x_i) \f$ [Wb/rad]
 
         @param locations List of points defining constraints [:,2]
         @param targets Target \f$ \psi \f$ value in Wb/rad at each point [:]
         @param weights Weight to be applied to each constraint point [:] (default: 1)
+        @param eq_idx Index of relevant equilibrium object
         '''
+        self._check_eq_idx(eq_idx)
         if locations is None:
             error_string = self._oft_env.get_c_errorbuff()
-            tokamaker_set_flux(self._tMaker_ptr,numpy.zeros((1,1)),numpy.zeros((1,)),numpy.zeros((1,)),0,-1.0,error_string)
+            tokamaker_set_flux(self._tMaker_ptr,numpy.zeros((1,1)),numpy.zeros((1,)),numpy.zeros((1,)),0,-1.0,eq_idx+1,error_string)
             if error_string.value != b'':
                 raise Exception(error_string.value)
-            self._tMaker_equil._psi_constraints = None
+            self._tMaker_equil[eq_idx]._psi_constraints = None
         else:
             if targets.shape[0] != locations.shape[0]:
                 raise ValueError('Shape of "targets" does not match first dimension of "locations"')
@@ -1429,10 +1494,10 @@ class TokaMaker():
             targets = numpy.ascontiguousarray(targets, dtype=numpy.float64)
             weights = numpy.ascontiguousarray(weights, dtype=numpy.float64)
             error_string = self._oft_env.get_c_errorbuff()
-            tokamaker_set_flux(self._tMaker_ptr,locations,targets,weights,locations.shape[0],-1.0,error_string)
+            tokamaker_set_flux(self._tMaker_ptr,locations,targets,weights,locations.shape[0],-1.0,eq_idx+1,error_string)
             if error_string.value != b'':
                 raise Exception(error_string.value)
-            self._tMaker_equil._psi_constraints = (locations.copy(), targets.copy())
+            self._tMaker_equil[eq_idx]._psi_constraints = (locations.copy(), targets.copy())
 
     def set_saddles(self,saddles,weights=None):
         '''! Set saddle constraint points (poloidal field should vanish at each point)
@@ -1449,18 +1514,20 @@ class TokaMaker():
         )
         self.set_saddle_constraints(saddles,weights)
 
-    def set_saddle_constraints(self,saddles,weights=None):
+    def set_saddle_constraints(self,saddles,weights=None, eq_idx=0):
         '''! Set saddle constraint points (poloidal field should vanish at each point)
 
         @param saddles List of points defining constraints [:,2]
         @param weights Weight to be applied to each constraint point [:] (default: 1)
+        @param eq_idx Index of relevant equilibrium object
         '''
+        self._check_eq_idx(eq_idx)
         if saddles is None:
             error_string = self._oft_env.get_c_errorbuff()
-            tokamaker_set_saddles(self._tMaker_ptr,numpy.zeros((1,1)),numpy.zeros((1,)),0,error_string)
+            tokamaker_set_saddles(self._tMaker_ptr,numpy.zeros((1,1)),numpy.zeros((1,)),0,eq_idx+1,error_string)
             if error_string.value != b'':
                 raise Exception(error_string.value)
-            self._tMaker_equil._saddle_targets = None
+            self._tMaker_equil[eq_idx]._saddle_targets = None
         else:
             if weights is None:
                 weights = numpy.ones((saddles.shape[0],), dtype=numpy.float64)
@@ -1469,25 +1536,27 @@ class TokaMaker():
             saddles = numpy.ascontiguousarray(saddles, dtype=numpy.float64)
             weights = numpy.ascontiguousarray(weights, dtype=numpy.float64)
             error_string = self._oft_env.get_c_errorbuff()
-            tokamaker_set_saddles(self._tMaker_ptr,saddles,weights,saddles.shape[0],error_string)
+            tokamaker_set_saddles(self._tMaker_ptr,saddles,weights,saddles.shape[0],eq_idx+1,error_string)
             if error_string.value != b'':
                 raise Exception(error_string.value)
-            self._tMaker_equil._saddle_targets = saddles.copy()
+            self._tMaker_equil[eq_idx]._saddle_targets = saddles.copy()
 
-    def set_mirnov_constraints(self,locations,norms,targets,weights=None):
+    def set_mirnov_constraints(self,locations,norms,targets,weights=None,eq_idx=0):
         r'''! Set explicit mirnov constraint points \f$ B \cdot \hat{n} \f$ [T]
 
         @param locations List of points defining constraints [:,2]
         @param norms List of normal vectors (\f$ \hat{n} \f$) at each constraint point [:,2]
         @param targets Target \f$ B \cdot \hat{n} \f$ value in T at each point [:]
         @param weights Weight to be applied to each constraint point [:] (default: 1)
+        @param eq_idx Index of relevant equilibrium object
         '''
+        self._check_eq_idx(eq_idx)
         if locations is None:
             error_string = self._oft_env.get_c_errorbuff()
-            tokamaker_set_mirnov(self._tMaker_ptr,numpy.zeros((1,1)),numpy.zeros((1,1)),numpy.zeros((1,)),numpy.zeros((1,)),0,error_string)
+            tokamaker_set_mirnov(self._tMaker_ptr,numpy.zeros((1,1)),numpy.zeros((1,1)),numpy.zeros((1,)),numpy.zeros((1,)),0,eq_idx+1,error_string)
             if error_string.value != b'':
                 raise Exception(error_string.value)
-            self._tMaker_equil._mirnov_constraints = None
+            self._tMaker_equil[eq_idx]._mirnov_constraints = None
         else:
             if norms.shape[0] != locations.shape[0]:
                 raise ValueError('Shape of "norms" does not match first dimension of "locations"')
@@ -1502,12 +1571,12 @@ class TokaMaker():
             targets = numpy.ascontiguousarray(targets, dtype=numpy.float64)
             weights = numpy.ascontiguousarray(weights, dtype=numpy.float64)
             error_string = self._oft_env.get_c_errorbuff()
-            tokamaker_set_mirnov(self._tMaker_ptr,locations,norms,targets,weights,locations.shape[0],error_string)
+            tokamaker_set_mirnov(self._tMaker_ptr,locations,norms,targets,weights,locations.shape[0],eq_idx+1,error_string)
             if error_string.value != b'':
                 raise Exception(error_string.value)
-            self._tMaker_equil._mirnov_constraints = (locations.copy(), norms.copy(), targets.copy())
+            self._tMaker_equil[eq_idx]._mirnov_constraints = (locations.copy(), norms.copy(), targets.copy())
 
-    def set_targets(self,Ip=None,Ip_ratio=None,pax=None,estore=None,Dflux=None,R0=None,V0=None,Z0=None,retain_previous=False):
+    def set_targets(self,Ip=None,Ip_ratio=None,pax=None,estore=None,Dflux=None,R0=None,V0=None,Z0=None,retain_previous=False,eq_idx=0):
         r'''! Set global target values
 
         @note Values that are not specified are reset to their defaults on each call unless `retain_previous=True`.
@@ -1521,7 +1590,9 @@ class TokaMaker():
         @param V0 Target vertical position for magnetic axis
         @param Z0 Target vertical position for magnetic axis
         @param retain_previous Keep previously set targets unless explicitly updated? (default: False)
+        @param eq_idx Index of relevant equilibrium object
         '''
+        self._check_eq_idx(eq_idx)
         def float_to_c(value):
             if value is None:
                 return c_double(self._oft_env.float_disable_flag)
@@ -1529,34 +1600,34 @@ class TokaMaker():
                 return c_double(value)
         # Reset all targets unless specified
         if not retain_previous:
-            self._tMaker_equil._Ip_target = None
-            self._tMaker_equil._estored_target = None
-            self._tMaker_equil._dflux_target = None
-            self._tMaker_equil._pax_target = None
-            self._tMaker_equil._Ip_ratio_target = None
-            self._tMaker_equil._R0_target = None
-            self._tMaker_equil._Z0_target = None
+            self._tMaker_equil[eq_idx]._Ip_target = None
+            self._tMaker_equil[eq_idx]._estored_target = None
+            self._tMaker_equil[eq_idx]._dflux_target = None
+            self._tMaker_equil[eq_idx]._pax_target = None
+            self._tMaker_equil[eq_idx]._Ip_ratio_target = None
+            self._tMaker_equil[eq_idx]._R0_target = None
+            self._tMaker_equil[eq_idx]._Z0_target = None
         # Set new targets
         if Ip is not None:
             if (Ip <= 0.0) and (not self._oft_env.float_is_disabled(Ip)):
                 raise ValueError("`Ip_target` must be positive or set to `OFT_env.float_disable_flag` to disable")
-            self._tMaker_equil._Ip_target = copy.copy(Ip)
+            self._tMaker_equil[eq_idx]._Ip_target = copy.copy(Ip)
         if estore is not None:
             if (estore <= 0.0) and (not self._oft_env.float_is_disabled(estore)):
                 raise ValueError("`estore` must be positive or set to `OFT_env.float_disable_flag` to disable")
-            self._tMaker_equil._estored_target = copy.copy(estore)
+            self._tMaker_equil[eq_idx]._estored_target = copy.copy(estore)
         if Dflux is not None:
-            self._tMaker_equil._dflux_target = copy.copy(Dflux)
+            self._tMaker_equil[eq_idx]._dflux_target = copy.copy(Dflux)
         if pax is not None:
             if (pax <= 0.0) and (not self._oft_env.float_is_disabled(pax)):
                 raise ValueError("`pax` must be positive or set to `OFT_env.float_disable_flag` to disable")
-            self._tMaker_equil._pax_target = copy.copy(pax)
+            self._tMaker_equil[eq_idx]._pax_target = copy.copy(pax)
         if Ip_ratio is not None:
-            self._tMaker_equil._Ip_ratio_target = copy.copy(Ip_ratio)
+            self._tMaker_equil[eq_idx]._Ip_ratio_target = copy.copy(Ip_ratio)
         if R0 is not None:
             if (R0 <= 0.0) and (not self._oft_env.float_is_disabled(R0)):
                 raise ValueError("`R0` must be positive or set to `OFT_env.float_disable_flag` to disable")
-            self._tMaker_equil._R0_target = copy.copy(R0)
+            self._tMaker_equil[eq_idx]._R0_target = copy.copy(R0)
         if V0 is not None:
             warn(
                 "`V0` is deprecated, use `Z0` instead. This argument will be removed in a future version.",
@@ -1565,84 +1636,92 @@ class TokaMaker():
             )
             Z0 = V0
         if Z0 is not None:
-            self._tMaker_equil._Z0_target = copy.copy(Z0)
+            self._tMaker_equil[eq_idx]._Z0_target = copy.copy(Z0)
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_set_targets(self._tMaker_ptr,
-                              float_to_c(self._tMaker_equil._Ip_target),
-                              float_to_c(self._tMaker_equil._Ip_ratio_target),
-                              float_to_c(self._tMaker_equil._pax_target),
-                              float_to_c(self._tMaker_equil._estored_target),
-                              float_to_c(self._tMaker_equil._dflux_target),
-                              float_to_c(self._tMaker_equil._R0_target),
-                              float_to_c(self._tMaker_equil._Z0_target),
+                              float_to_c(self._tMaker_equil[eq_idx]._Ip_target),
+                              float_to_c(self._tMaker_equil[eq_idx]._Ip_ratio_target),
+                              float_to_c(self._tMaker_equil[eq_idx]._pax_target),
+                              float_to_c(self._tMaker_equil[eq_idx]._estored_target),
+                              float_to_c(self._tMaker_equil[eq_idx]._dflux_target),
+                              float_to_c(self._tMaker_equil[eq_idx]._R0_target),
+                              float_to_c(self._tMaker_equil[eq_idx]._Z0_target),
+                              eq_idx+1,
                               error_string
         )
         if error_string.value != b'':
             raise Exception(error_string.value)
 
-    def _sync_targets(self):
+    def _sync_targets(self,eq_idx=0):
         r'''! Update the cached global targets from the Fortran object
 
         The reconstruction fit changes targets on the Fortran side (fitted values, and targets disabled when
         they conflict with fitted quantities), so the cache is refreshed afterwards to keep `get_targets`,
         `set_targets(...,retain_previous=True)` and equilibrium copies consistent with the solver.
+
+        @param eq_idx Index of relevant equilibrium object
         '''
+        self._check_eq_idx(eq_idx)
         targets = numpy.zeros((7,), dtype=numpy.float64)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_get_targets(self._tMaker_ptr,targets,error_string)
+        tokamaker_get_targets(self._tMaker_ptr,targets,eq_idx+1,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
         values = [None if val < -1.E98 else float(val) for val in targets]
-        (self._tMaker_equil._Ip_target, self._tMaker_equil._Ip_ratio_target, self._tMaker_equil._pax_target,
-         self._tMaker_equil._estored_target, self._tMaker_equil._dflux_target, self._tMaker_equil._R0_target,
-         self._tMaker_equil._Z0_target) = values
+        eq = self._tMaker_equil[eq_idx]
+        (eq._Ip_target, eq._Ip_ratio_target, eq._pax_target, eq._estored_target, eq._dflux_target,
+         eq._R0_target, eq._Z0_target) = values
 
-    def get_targets(self):
+    def get_targets(self,eq_idx=0):
         r'''! Get global target values
 
+        @param eq_idx Index of relevant equilibrium object
         @result Dictionary of global target values
         '''
+        self._check_eq_idx(eq_idx)
         # Get targets
         target_dict = {}
-        if self._tMaker_equil.Ip_target is not None:
-            target_dict['Ip'] = self._tMaker_equil.Ip_target
-        if self._tMaker_equil.Estored_target is not None:
-            target_dict['estore'] = self._tMaker_equil.Estored_target
-        if self._tMaker_equil.Pax_target is not None:
-            target_dict['pax'] = self._tMaker_equil.Pax_target
-        if self._tMaker_equil.Ip_ratio_target is not None:
-            target_dict['Ip_ratio'] = self._tMaker_equil.Ip_ratio_target
-        if self._tMaker_equil.R0_target is not None:
-            target_dict['R0'] = self._tMaker_equil.R0_target
-        if self._tMaker_equil.Z0_target is not None:
-            target_dict['V0'] = self._tMaker_equil.Z0_target
-            target_dict['Z0'] = self._tMaker_equil.Z0_target
+        if self._tMaker_equil[eq_idx].Ip_target is not None:
+            target_dict['Ip'] = self._tMaker_equil[eq_idx].Ip_target
+        if self._tMaker_equil[eq_idx].Estored_target is not None:
+            target_dict['estore'] = self._tMaker_equil[eq_idx].Estored_target
+        if self._tMaker_equil[eq_idx].Pax_target is not None:
+            target_dict['pax'] = self._tMaker_equil[eq_idx].Pax_target
+        if self._tMaker_equil[eq_idx].Ip_ratio_target is not None:
+            target_dict['Ip_ratio'] = self._tMaker_equil[eq_idx].Ip_ratio_target
+        if self._tMaker_equil[eq_idx].R0_target is not None:
+            target_dict['R0'] = self._tMaker_equil[eq_idx].R0_target
+        if self._tMaker_equil[eq_idx].Z0_target is not None:
+            target_dict['V0'] = self._tMaker_equil[eq_idx].Z0_target
+            target_dict['Z0'] = self._tMaker_equil[eq_idx].Z0_target
         return target_dict
 
-    def get_delstar_curr(self,psi):
+    def get_delstar_curr(self,psi,eq_idx=0):
         r'''! Get toroidal current density from \f$ \psi \f$ through \f$ \Delta^{*} \f$ operator
 
         @deprecated Use `calc_delstar_curr` instead.
 
         @param psi \f$ \psi \f$ corresponding to desired current density
+        @param eq_idx Index of relevant equilibrium object
         @result \f$ J_{\phi} = \textrm{M}^{-1} \Delta^{*} \psi \f$ [A/m^2]
         '''
+        self._check_eq_idx(eq_idx)
         warn(
             "`get_delstar_curr()` is deprecated, use `calc_delstar_curr()` instead. This function will be removed in a future version.",
             DeprecationWarning,
             stacklevel=2
         )
-        return self.calc_delstar_curr(psi)
+        return self.calc_delstar_curr(psi,eq_idx=eq_idx)
 
-    def calc_delstar_curr(self,psi):
+    def calc_delstar_curr(self,psi,eq_idx=0):
         r'''! Get toroidal current density from \f$ \psi \f$ through \f$ \Delta^{*} \f$ operator
 
         @param psi \f$ \psi \f$ corresponding to desired current density
+        @param eq_idx Index of relevant equilibrium object
         @result \f$ J_{\phi} = \textrm{M}^{-1} \Delta^{*} \psi \f$ [A/m^2]
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.calc_delstar_curr(psi)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].calc_delstar_curr(psi)
 
     def get_jtor_plasma(self):
         r'''! Get plasma toroidal current density for current equilibrium
@@ -1658,26 +1737,26 @@ class TokaMaker():
         )
         return self.calc_jtor_plasma()
 
-    def calc_jtor_plasma(self):
+    def calc_jtor_plasma(self,eq_idx=0):
         r'''! Get plasma toroidal current density for current equilibrium
 
+        @param eq_idx Index of relevant equilibrium object
         @result \f$ J_{\phi} \f$ by evalutating RHS source terms
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.calc_jtor_plasma()
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].calc_jtor_plasma()
 
-    def get_nodal_field(self,field_name):
+    def get_nodal_field(self,field_name,eq_idx=0):
         r'''! Get specified field on all node points
 
         @param field_name Field to return, must be one of ("B", "PSI", "F", "P", "P_PERP", "P_PAR", or "dPSI")
+        @param eq_idx Index of relevant equilibrium object
         @result Desired field on FE nodes
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_nodal_field(field_name)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_nodal_field(field_name)
 
-    def calc_local_shear(self):
+    def calc_local_shear(self,eq_idx=0):
         r'''! Compute local magnetic shear for current equilibrium
 
         \f$ S = - s \cdot \nabla \times s \f$
@@ -1685,43 +1764,43 @@ class TokaMaker():
 
         [R. Dewar et al. (1983)]
 
+        @param eq_idx Index of relevant equilibrium object
         @result \f$ S \f$ on grid points (only valid in plasma region)
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.calc_local_shear()
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].calc_local_shear()
 
-    def copy_eq(self,skip_targets=False,skip_constraints=False):
+    def copy_eq(self,skip_targets=False,skip_constraints=False,eq_idx=0):
         '''! Create a copy of the current equilibrium object
 
         @param skip_targets When copying, skip copying target values
         @param skip_constraints When copying, skip copying constraint values
+        @param eq_idx Index of relevant equilibrium object
         @result New `TokaMaker_equilibrium` object with copied values
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return TokaMaker_equilibrium(source_eq=self._tMaker_equil,skip_targets=skip_targets,skip_constraints=skip_constraints)
+        self._check_eq_idx(eq_idx)
+        return TokaMaker_equilibrium(source_eq=self._tMaker_equil[eq_idx],skip_targets=skip_targets,skip_constraints=skip_constraints)
 
-    def replace_eq(self,source_eq=None,source_file=None,skip_targets=False,skip_constraints=False):
+    def replace_eq(self,source_eq=None,source_file=None,skip_targets=False,skip_constraints=False,eq_idx=0):
         '''! Replace the current equilibrium object with a copy of another equilibrium object or one loaded from file
 
-        @note The time-dependent solver is removed, as it was set up from the previous equilibrium. @ref setup_td must
-        be called again before using @ref step_td. Existing @ref OpenFUSIONToolkit.TokaMaker.mug_tok.MUGToksim "MUGToksim"
-        objects cannot be used after this call.
+        @note If the first equilibrium (`eq_idx=0`) is replaced, the time-dependent solver is removed, as it was set up
+        from the previous equilibrium. @ref setup_td must be called again before using @ref step_td. Existing
+        @ref OpenFUSIONToolkit.TokaMaker.mug_tok.MUGToksim "MUGToksim" objects cannot be used after this call.
 
         @param source_eq `TokaMaker_equilibrium` object to copy from
         @param source_file Path to a file containing a TokaMaker equilibrium
         @param skip_targets When copying, skip copying target values
         @param skip_constraints When copying, skip copying constraint values
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
+        self._check_eq_idx(eq_idx)
         if source_eq is not None:
             if source_file is not None:
                 raise ValueError("Cannot specify both `source_eq` and `source_file`")
             tmp_eq = TokaMaker_equilibrium(source_eq=source_eq,skip_targets=skip_targets,skip_constraints=skip_constraints)
         elif source_file is not None:
-            tmp_eq = TokaMaker_equilibrium(source_eq=self._tMaker_equil,skip_targets=skip_targets,skip_constraints=skip_constraints)
+            tmp_eq = TokaMaker_equilibrium(source_eq=self._tMaker_equil[eq_idx],skip_targets=skip_targets,skip_constraints=skip_constraints)
             cfilename = self._oft_env.path2c(source_file)
             error_string = self._oft_env.get_c_errorbuff()
             tokamaker_load_tokamaker(tmp_eq.c_ptr,cfilename,error_string)
@@ -1744,33 +1823,37 @@ class TokaMaker():
         else:
             raise ValueError("Must specify either `source_eq` or `source_file`")
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_equil_set(self._tMaker_ptr,tmp_eq.c_ptr,error_string)
+        tokamaker_equil_set(self._tMaker_ptr,tmp_eq.c_ptr,eq_idx+1,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-        self._tMaker_equil = tmp_eq
+        self._tMaker_equil[eq_idx] = tmp_eq
 
-    def get_psi(self,normalized=True):
+    def get_psi(self,normalized=True,eq_idx=0):
         r'''! Get poloidal flux values on node points
 
         @param normalized Normalize (and offset) poloidal flux
+        @param eq_idx Index of relevant equilibrium object
         @result \f$\hat{\psi} = \frac{\psi-\psi_0}{\psi_a-\psi_0} \f$ or \f$\psi\f$
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_psi(normalized)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_psi(normalized)
 
-    def set_psi(self,psi,update_bounds=False):
+    def set_psi(self,psi,update_bounds=False,eq_idx=0):
         '''! Set poloidal flux values on node points
 
         @param psi Poloidal flux values (should not be normalized!)
         @param update_bounds Update plasma bounds by determining new limiting points
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.set_psi(psi,update_bounds)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].set_psi(psi,update_bounds)
 
     def set_psi_dt(self,psi0,dt,coil_currents=None,coil_voltages=None):
         '''! Set reference poloidal flux and time step for eddy currents in .solve()
+
+        Each solve is then an implicit (backward Euler) step. Without vertical control (fixed coil currents) the step
+        follows a vertical instability only for time steps well below its growth time; longer steps damp it, so an
+        unstable plasma can appear stationary (see \ref doc_gs_main_anderson_convergence).
 
         @note A positive `dt` requires a free-boundary model (`settings.free_boundary=True`), otherwise an
         exception is raised
@@ -1795,12 +1878,13 @@ class TokaMaker():
         if error_string.value != b'':
             raise Exception(error_string.value)
 
-    def get_field_eval(self,field_type,values=None):
+    def get_field_eval(self,field_type,values=None,eq_idx=0):
         r'''! Create field interpolator for vector potential
 
         @param field_type Field to interpolate, must be one of ("B", "psi", "F", "P", "dPSI", "dBr", "dBt", or "dBz")
         or ('eval', 'grad') if `Values` is specified
         @param values Optional field values to use for interpolation instead of TokaMaker options
+        @param eq_idx Index of relevant equilibrium object
         @result Field interpolation object
         '''
         if values is not None:
@@ -1810,83 +1894,84 @@ class TokaMaker():
                 raise ValueError('When specifying "values", field_type must be one of ("eval","grad")')
             field_type = {"eval": 1, "grad": 2}[field_type]
             return Lagrange_2D_field_interpolator(self._oft_env,self._fe_ptr,values,field_type)
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
+        self._check_eq_idx(eq_idx)
         if field_type in ("eval","grad"):
             raise ValueError('field_type must be one of ("B","psi","F","P","dPSI","dBr","dBt","dBz") when `values=None`')
-        return self._tMaker_equil.get_field_eval(field_type)
+        return self._tMaker_equil[eq_idx].get_field_eval(field_type)
 
-    def get_coil_currents(self):
+    def get_coil_currents(self, eq_idx=0):
         '''! Get currents in each coil [A] and coil region [A-turns]
 
+        @param eq_idx Index of relevant equilibrium object
         @result Coil currents [ncoils], Coil currents by region [nregs]
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_coil_currents()
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_coil_currents()
 
-    def get_coil_Lmat(self):
+    def get_coil_Lmat(self, eq_idx=0):
         r'''! Get mutual inductance matrix between coils
 
         @note This is the inductance in terms of A-turns. To get in terms of
         current in a single of the \f$n\f$ windings you must multiply by \f$n_i*n_j\f$.
 
+        @param eq_idx Index of relevant equilibrium object
         @result L[ncoils+1,ncoils+1]
         '''
         Lmat = numpy.zeros((self.ncoils+1,self.ncoils+1),dtype=numpy.float64)
         Lmat[:-1,:-1] = self.Lcoils
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        L_p, M_p_c = self._tMaker_equil.calc_inductance()
+        self._check_eq_idx(eq_idx)
+        L_p, M_p_c = self._tMaker_equil[eq_idx].calc_inductance()
         Lmat[-1,-1] = L_p
         Lmat[-1,:-1] = M_p_c
         Lmat[:-1,-1] = M_p_c
         return Lmat
 
-    def trace_surf(self,psi,nresample=None):
+    def trace_surf(self,psi,nresample=None,eq_idx=0):
         r'''! Points on the surface of a given poloidal flux (contour, uniform polar angle about the O-point; tracer as fallback)
 
         @param psi Flux surface to trace \f$\hat{\psi}\f$
         @param nresample Number of points to resample uniformly in arc length (default: None, return all points)
+        @param eq_idx Index of relevant equilibrium object
         @result \f$r(\hat{\psi})\f$
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.trace_surf(psi,nresample)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].trace_surf(psi,nresample)
 
-    def trace_open_surf(self,psi=None,pt=None,direction='both',maxsteps=100000,full_output=False):
+    def trace_open_surf(self,psi=None,pt=None,direction='both',maxsteps=100000,full_output=False,eq_idx=0):
         r'''! Trace a field line outside the LCFS until it leaves the plasma region (region 1)
 
         See @ref TokaMaker.TokaMaker_equilibrium.trace_open_surf "trace_open_surf"
-        '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.trace_open_surf(psi,pt,direction,maxsteps,full_output)
 
-    def get_q(self,psi=None,psi_pad=0.02,npsi=50,compute_geo=False):
+        @param eq_idx Index of relevant equilibrium object
+        '''
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].trace_open_surf(psi,pt,direction,maxsteps,full_output)
+
+    def get_q(self,psi=None,psi_pad=0.02,npsi=50,compute_geo=False,eq_idx=0):
         r'''! Get q-profile at specified or uniformly spaced points
 
         @param psi Explicit sampling locations in \f$\hat{\psi}\f$
         @param psi_pad End padding (axis and edge) for uniform sampling (ignored if `psi` is not None)
         @param npsi Number of points for uniform sampling (ignored if `psi` is not None)
         @param compute_geo Compute geometric values for LCFS
+        @param eq_idx Index of relevant equilibrium object
         @result \f$\hat{\psi}\f$, \f$q(\hat{\psi})\f$, \f${<R>,<1/R>,dV/dPsi}\f$, length of last surface,
         [r(R_min),r(R_max)], [r(z_min),r(z_max)]
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_q(psi,psi_pad,npsi,compute_geo)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_q(psi,psi_pad,npsi,compute_geo)
 
-    def get_torflux_map(self,x,inverse=False):
+    def get_torflux_map(self,x,inverse=False,eq_idx=0):
         r'''! Evaluate the solver's poloidal/toroidal flux map
 
         See @ref TokaMaker.TokaMaker_equilibrium.get_torflux_map "get_torflux_map"
-        '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_torflux_map(x,inverse)
 
-    def get_fsa(self,psi=None,psi_pad=0.02,npsi=50):
+        @param eq_idx Index of relevant equilibrium object
+        '''
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_torflux_map(x,inverse)
+
+    def get_fsa(self,psi=None,psi_pad=0.02,npsi=50,eq_idx=0):
         r'''! Get flux surface averages and per-surface shape parameters
 
         See @ref TokaMaker.TokaMaker_equilibrium.get_fsa "get_fsa"
@@ -1894,72 +1979,75 @@ class TokaMaker():
         @param psi Explicit sampling locations in \f$\hat{\psi}\f$
         @param psi_pad End padding (axis and edge) for uniform sampling (ignored if `psi` is not None)
         @param npsi Number of points for uniform sampling (ignored if `psi` is not None)
+        @param eq_idx Index of relevant equilibrium object
         @result Dictionary of flux surface profiles and scalars
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_fsa(psi,psi_pad,npsi)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_fsa(psi,psi_pad,npsi)
 
-    def sauter_fc(self,psi=None,psi_pad=0.02,npsi=50,return_eps=False):
+    def sauter_fc(self,psi=None,psi_pad=0.02,npsi=50,return_eps=False,eq_idx=0):
         r'''! Evaluate the Sauter circulating fraction and flux-surface geometry
 
         See @ref TokaMaker.TokaMaker_equilibrium.calc_sauter_fc "calc_sauter_fc"
-        '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.calc_sauter_fc(psi,psi_pad,npsi,return_eps)
 
-    def get_globals(self):
+        @param eq_idx Index of relevant equilibrium object
+        '''
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].calc_sauter_fc(psi,psi_pad,npsi,return_eps)
+
+    def get_globals(self,eq_idx=0):
         r'''! Get global plasma parameters
 
+        @param eq_idx Index of relevant equilibrium object
         @result Ip, [R_Ip, Z_Ip], \f$\int dV\f$, \f$\int P dV\f$, diamagnetic flux,
         enclosed toroidal flux
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_globals()
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_globals()
 
-    def calc_loopvoltage(self):
+    def calc_loopvoltage(self,eq_idx=0):
         r'''! Get plasma loop voltage
 
+        @param eq_idx Index of relevant equilibrium object
         @result Vloop [Volts]
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.calc_loopvoltage()
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].calc_loopvoltage()
 
-    def get_profiles(self,psi=None,psi_pad=1.E-8,npsi=50):
+    def get_profiles(self,psi=None,psi_pad=1.E-8,npsi=50,eq_idx=0):
         r'''! Get G-S source profiles
 
         @param psi Explicit sampling locations in \f$\hat{\psi}\f$
         @param psi_pad End padding (axis and edge) for uniform sampling (ignored if `psi` is not None)
         @param npsi Number of points for uniform sampling (ignored if `psi` is not None)
+        @param eq_idx Index of relevant equilibrium object
         @result \f$\hat{\psi}\f$, \f$F(\hat{\psi})\f$, \f$F'(\hat{\psi})\f$,
         \f$P(\hat{\psi})\f$, \f$P'(\hat{\psi})\f$
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_profiles(psi,psi_pad,npsi)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_profiles(psi,psi_pad,npsi)
 
-    def get_xpoints(self):
+    def get_xpoints(self,eq_idx=0):
         '''! Get X-points
 
+        @param eq_idx Index of relevant equilibrium object
         @result X-points, is diverted?
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.get_xpoints()
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].get_xpoints()
 
-    def set_coil_currents(self, currents=None):
+    def set_coil_currents(self, currents=None, eq_idx=0):
         '''! Set coil currents
 
         @param currents Current in each coil [A]
+        @param eq_idx Index of relevant equilibrium object
         '''
+        self._check_eq_idx(eq_idx)
         if currents is None:
             currents = {}
         current_array = numpy.ascontiguousarray(self.coil_dict2vec(currents), dtype=numpy.float64)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_set_coil_currents(self._tMaker_ptr,current_array,error_string)
+        tokamaker_set_coil_currents(self._tMaker_ptr,current_array,eq_idx+1,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
 
@@ -2094,7 +2182,7 @@ class TokaMaker():
         )
         return self.compute_flux_integral(psi_vals,field_vals)
 
-    def compute_flux_integral(self,psi_vals,field_vals):
+    def compute_flux_integral(self,psi_vals,field_vals,eq_idx=0):
         r'''! Compute area integral of flux function over the plasma
 
         For a current, integrate `util.get_dIdA_from_jphi` of the \f$ j_\phi \f$ profile: the integral of
@@ -2102,19 +2190,19 @@ class TokaMaker():
 
         @param psi_vals \f$ \hat{\psi} \f$ values defining flux function [:]
         @param field_vals Flux function values at each \f$ \hat{\psi} \f$ value [:]
+        @param eq_idx Index of relevant equilibrium object
         @result \f$ \int f dA \f$
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.compute_flux_integral(psi_vals,field_vals)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].compute_flux_integral(psi_vals,field_vals)
 
     def plot_machine(self,fig,ax,equilibrium=None,vacuum_color='whitesmoke',cond_color='gray',limiter_color='k',
-                     coil_color='gray',coil_colormap=None,coil_symmap=False,coil_scale=1.0,coil_clabel=r'$I_C$ [A]',colorbar=None):
+                     coil_color='gray',coil_colormap=None,coil_symmap=False,coil_scale=1.0,coil_clabel=r'$I_C$ [A]',colorbar=None,eq_idx=0):
         '''! Plot machine geometry
 
         @param fig Figure to add to
         @param ax Axis to add to
-        @param equilibrium Equilibrium object (if `None`, current equilibrium is used)
+        @param equilibrium Equilibrium object (if `None`, equilibrium `eq_idx` is used)
         @param vacuum_color Color to shade vacuum region (`None` to disable)
         @param cond_color Color for conducting regions (`None` to disable)
         @param limiter_color Color for limiter contour (`None` to disable)
@@ -2124,11 +2212,13 @@ class TokaMaker():
         @param coil_scale Scale for coil currents when plotting
         @param coil_clabel Label for coil current colorbar (`None` to disable colorbar)
         @param colorbar Colorbar instance to overwrite (`None` to add)
+        @param eq_idx Index of relevant equilibrium object (only used if `equilibrium` is `None`)
         @result Colorbar instance for coil colors or `None`
         '''
         # Get equilibrium object if not set
         if equilibrium is None:
-            equilibrium = self._tMaker_equil
+            self._check_eq_idx(eq_idx)
+            equilibrium = self._tMaker_equil[eq_idx]
         mask_vals = numpy.ones((self.np,))
         if self.settings.mirror_mode:
             r_plot = self.r[:,1]
@@ -2330,12 +2420,12 @@ class TokaMaker():
     def plot_psi(self,fig,ax,equilibrium=None,psi=None,normalized=True,
         plasma_color=None,plasma_nlevels=8,plasma_levels=None,plasma_colormap=None,plasma_linestyles=None,
         vacuum_color='darkgray',vacuum_nlevels=8,vacuum_levels=None,vacuum_colormap=None,vacuum_linestyles=None,
-        xpoint_color='k',xpoint_marker='x',xpoint_inactive_alpha=0.5,opoint_color='k',opoint_marker='*'):
+        xpoint_color='k',xpoint_marker='x',xpoint_inactive_alpha=0.5,opoint_color='k',opoint_marker='*',eq_idx=0):
         r'''! Plot contours of \f$\hat{\psi}\f$
 
         @param fig Figure to add to
         @param ax Axis to add to
-        @param equilibrium Equilibrium object (if `None`, current equilibrium is used)
+        @param equilibrium Equilibrium object (if `None`, equilibrium `eq_idx` is used)
         @param psi Flux values to plot (otherwise `equilibrium.get_psi()` is called)
         @param normalized Retreive normalized flux, or assume normalized psi if passed as argument
         @param plasma_color Color for plasma contours
@@ -2353,6 +2443,7 @@ class TokaMaker():
         @param xpoint_inactive_alpha Alpha value for inactive X-points
         @param opoint_color Color for O-point markers (`None` to disable)
         @param opoint_marker Marker style for O-points
+        @param eq_idx Index of relevant equilibrium object (only used if `equilibrium` is `None`)
         '''
         if self.settings.mirror_mode:
             r_plot = self.r[:,1]
@@ -2362,7 +2453,8 @@ class TokaMaker():
             z_plot = self.r[:,1]
         # Get equilibrium object if not set
         if equilibrium is None:
-            equilibrium = self._tMaker_equil
+            self._check_eq_idx(eq_idx)
+            equilibrium = self._tMaker_equil[eq_idx]
         # Plot poloidal flux
         if psi is None:
             psi = equilibrium.get_psi(normalized)
@@ -2415,7 +2507,7 @@ class TokaMaker():
         # Make 1:1 aspect ratio
         ax.set_aspect('equal','box')
 
-    def plot_constraints(self,fig,ax,equilibrium=None,isoflux_color='tab:red',isoflux_marker='+',saddle_color='tab:green',saddle_marker='x'):
+    def plot_constraints(self,fig,ax,equilibrium=None,isoflux_color='tab:red',isoflux_marker='+',saddle_color='tab:green',saddle_marker='x',eq_idx=0):
         '''! Plot geometry constraints
 
         @param fig Figure to add to
@@ -2423,10 +2515,12 @@ class TokaMaker():
         @param equilibrium Equilibrium object (if `None`, current equilibrium is used)
         @param isoflux_color Color of isoflux points (`None` to disable)
         @param saddle_color Color of saddle points (`None` to disable)
+        @param eq_idx Index of relevant equilibrium object
         '''
         # Get equilibrium object if not set
         if equilibrium is None:
-            equilibrium = self._tMaker_equil
+            self._check_eq_idx(eq_idx)
+            equilibrium = self._tMaker_equil[eq_idx]
         # Plot isoflux constraints
         if (isoflux_color is not None) and (equilibrium.Isoflux_constraints is not None):
             ax.plot(equilibrium.Isoflux_constraints[:,0],equilibrium.Isoflux_constraints[:,1],color=isoflux_color,marker=isoflux_marker,linestyle='none')
@@ -2434,7 +2528,7 @@ class TokaMaker():
         if (saddle_color is not None) and (equilibrium.Saddle_constraints is not None):
             ax.plot(equilibrium.Saddle_constraints[:,0],equilibrium.Saddle_constraints[:,1],color=saddle_color,marker=saddle_marker,linestyle='none')
 
-    def plot_eddy(self,fig,ax,psi=None,equilibrium=None,dpsi_dt=None,nlevels=40,colormap='jet',clabel=r'$J_w$ [$A/m^2$]',symmap=False,include_Vcoils=False):
+    def plot_eddy(self,fig,ax,psi=None,equilibrium=None,dpsi_dt=None,nlevels=40,colormap='jet',clabel=r'$J_w$ [$A/m^2$]',symmap=False,include_Vcoils=False,eq_idx=0):
         r'''! Plot contours of \f$\hat{\psi}\f$
 
         @param fig Figure to add to
@@ -2447,8 +2541,10 @@ class TokaMaker():
         @param clabel Label for colorbar (`None` to disable colorbar)
         @param symmap Make colorscale symmetric around zero (only applies if `colormap` is specified)
         @param include_Vcoils Include V-coil regions when plotting eddy currents? (only applies if `dpsi_dt=None` is specified)
+        @param eq_idx Index of relevant equilibrium object (used only if no `psi`, `equilibrium` or `dpsi_dt` is given)
         @result Colorbar object
         '''
+        self._check_eq_idx(eq_idx)
         if self.settings.mirror_mode:
             r_plot = self.r[:,1]
             z_plot = self.r[:,0]
@@ -2463,7 +2559,7 @@ class TokaMaker():
         else:
             if psi is None:
                 if equilibrium is None:
-                    equilibrium = self._tMaker_equil
+                    equilibrium = self._tMaker_equil[eq_idx]
                 psi = equilibrium.get_psi(False)
             else:
                 if equilibrium is not None:
@@ -2506,16 +2602,16 @@ class TokaMaker():
         area = 0.5*numpy.abs(v1[:,0]*v2[:,1]-v1[:,1]*v2[:,0])
         return area, verts.mean(axis=1)
 
-    def get_conductor_currents(self,psi,cell_centered=False,include_Vcoils=False):
+    def get_conductor_currents(self,psi,cell_centered=False,include_Vcoils=False,eq_idx=0):
         r'''! Get toroidal current density in conducting regions for a given \f$ \psi \f$
 
         @param psi Psi corresponding to field with conductor currents (eg. from time-dependent simulation)
         @param cell_centered Get currents at cell centers
         @param include_Vcoils Include voltage coils in the calculation?
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.calc_conductor_currents(psi,cell_centered,include_Vcoils)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].calc_conductor_currents(psi,cell_centered,include_Vcoils)
 
     def get_conductor_source(self,dpsi_dt):
         r'''! Get toroidal current density in conducting regions for a \f$ d \psi / dt \f$ source
@@ -2548,16 +2644,16 @@ class TokaMaker():
                 mask = numpy.logical_or(mask,mask_tmp)
         return mask, mesh_currents
 
-    def get_vfixed(self):
+    def get_vfixed(self,eq_idx=0):
         '''! Get required vacuum flux values to balance fixed boundary equilibrium
 
+        @param eq_idx Index of relevant equilibrium object
         @result sampling points [:,2], flux values [:]
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.calc_vfixed()
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].calc_vfixed()
 
-    def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7, ip_sign=1, keep=None):
+    def save_eqdsk(self,filename,nr=65,nz=65,rbounds=None,zbounds=None,run_info='',lcfs_pad=0.01,rcentr=None,truncate_eq=True,limiter_file='',lcfs_pressure=0.0, cocos=7, ip_sign=1, keep=None,eq_idx=0):
         r'''! Save current equilibrium to gEQDSK format
 
         @param filename Filename to save equilibrium to
@@ -2583,13 +2679,13 @@ class TokaMaker():
                     which keeps the earlier output of this option (\f$\psi\f$, \f$P'\f$ and \f$FF'\f$
                     negated; \f$F\f$, \f$B_0\f$, \f$I_p\f$ and \f$q\f$ kept), identical to
                     `keep="numeric_signs"`
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil.save_eqdsk(filename,nr,nz,rbounds,zbounds,run_info,lcfs_pad,rcentr,truncate_eq,limiter_file,lcfs_pressure,cocos,ip_sign,keep)
+        self._check_eq_idx(eq_idx)
+        self._tMaker_equil[eq_idx].save_eqdsk(filename,nr,nz,rbounds,zbounds,run_info,lcfs_pad,rcentr,truncate_eq,limiter_file,lcfs_pressure,cocos,ip_sign,keep)
 
     def save_ifile(self,filename,npsi=129,ntheta=257,lcfs_pad=0.01,lcfs_pressure=0.0,pack_lcfs=True,single_precision=False,profile_derivs=False,psi_bounds=False,axis_pack=0.0,
-                   theta_sampling='uniform',psi_nodes=None,adaptive_weight=0.5):
+                   theta_sampling='uniform',psi_nodes=None,adaptive_weight=0.5,eq_idx=0):
         r'''! Save current equilibrium to iFile format
 
         @param filename Filename to save equilibrium to
@@ -2631,20 +2727,20 @@ class TokaMaker():
         (reference surface within \f$\sim 10^{-6}\f$ of the separatrix in normalized flux, large \f$c\f$): no polar-angle spacing
         is smaller than 0.005 of the uniform spacing, and \f$|\nabla\psi|\f$ is floored at \f$10^{-6}\f$ of its surface mean;
         neither binds in normal use (smallest spacing 0.04 of uniform for the default \f$c\f$ with the last node at 0.9999)
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil.save_ifile(filename,npsi,ntheta,lcfs_pad,lcfs_pressure,pack_lcfs,single_precision,profile_derivs,psi_bounds,axis_pack,
-                                      theta_sampling,psi_nodes,adaptive_weight)
+        self._check_eq_idx(eq_idx)
+        self._tMaker_equil[eq_idx].save_ifile(filename,npsi,ntheta,lcfs_pad,lcfs_pressure,pack_lcfs,single_precision,profile_derivs,psi_bounds,axis_pack,
+                                              theta_sampling,psi_nodes,adaptive_weight)
 
-    def save_mug(self,filename):
+    def save_mug(self,filename,eq_idx=0):
         r'''! Save current equilibrium to MUG transfer format
 
         @param filename Filename to save equilibrium to
+        @param eq_idx Index of relevant equilibrium object
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        self._tMaker_equil.save_mug(filename)
+        self._check_eq_idx(eq_idx)
+        self._tMaker_equil[eq_idx].save_mug(filename)
 
     def set_coil_current_dist(self,coil_name,curr_dist=None,normalize=False):
         '''! Overwrite coil with non-uniform current distribution.
@@ -2720,7 +2816,7 @@ class TokaMaker():
         _warn_unconverged_modes(numpy.count_nonzero(eig_vals[:,0] > 1.E98),nmodes)
         return 1.0/eig_vals[:,0], eig_vecs
 
-    def eig_td(self,omega=-1.E4,neigs=4,include_bounds=True,pm=False,damping_scale=-1.0):
+    def eig_td(self,omega=-1.E4,neigs=4,include_bounds=True,pm=False,damping_scale=-1.0,eq_idx=0):
         '''! Compute eigenvalues for the linearized time-dependent system
 
         @deprecated Use `compute_linear_stability` method instead.
@@ -2732,6 +2828,7 @@ class TokaMaker():
         @param include_bounds Include bounding flux terms for constant normalized profiles? (requires a plasma)
         @param pm Print solver statistics and raw eigenvalues?
         @param damping_scale Scale factor for damping term to artificially limit growth rate (negative to disable)?
+        @param eq_idx Index of relevant equilibrium object
         @result eigenvalues[neigs,2], eigenvectors[neigs,self.np]
         '''
         warn(
@@ -2739,15 +2836,14 @@ class TokaMaker():
             DeprecationWarning,
             stacklevel=2
         )
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
+        self._check_eq_idx(eq_idx)
         if omega > 0.0:
             raise ValueError("Omega should be negative to search for unstable modes (negative eigenvalues; positive growth rates)")
         eig_vals = numpy.zeros((neigs,2),dtype=numpy.float64)
         eig_vecs = numpy.zeros((neigs,self.np),dtype=numpy.float64)
         damp_coeff = abs(omega)*damping_scale
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_eig_td(self._tMaker_equil.c_ptr,c_double(-omega),c_int(neigs),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),
+        tokamaker_eig_td(self._tMaker_equil[eq_idx].c_ptr,c_double(-omega),c_int(neigs),eig_vals,eig_vecs,c_bool(include_bounds),c_double(damp_coeff),
                          c_int(0),numpy.zeros((1,2),dtype=numpy.float64),c_double(-1.0),False,pm,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
@@ -2755,7 +2851,7 @@ class TokaMaker():
         eig_vals[:,0] *= -1.0
         return eig_vals, eig_vecs
 
-    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=None,mass_density=None,grad_floor=1.E-2,flux_constraint=None):
+    def compute_linear_stability(self,omega=1.E4,nmodes=4,include_bounds=True,pm=False,damping_scale=None,mass_density=None,grad_floor=1.E-2,flux_constraint=None,eq_idx=0):
         r'''! Compute a part of the stability spectrum for the linearized time-dependent system
 
         See `TokaMaker_equilibrium.compute_linear_stability` for the plasma inertia model enabled by `mass_density` and the
@@ -2777,12 +2873,12 @@ class TokaMaker():
         @param grad_floor Floor for \f$ |\nabla \psi| \f$ in the inertia term, relative to its maximum in the plasma
         @param flux_constraint Constrain \f$ \int_P \delta\psi / R \, dA = 0 \f$ over the plasma? (default: only with
                                `mass_density`)
+        @param eq_idx Index of relevant equilibrium object
         @result \f$ \gamma \f$ [nmodes] (complex if `mass_density` is set), eigenvectors [nmodes,self.np]
         '''
-        if self._tMaker_equil is None:
-            raise ValueError("Equilibrium object is `None`")
-        return self._tMaker_equil.compute_linear_stability(omega,nmodes,include_bounds,pm,damping_scale,mass_density,grad_floor,
-                                                           flux_constraint)
+        self._check_eq_idx(eq_idx)
+        return self._tMaker_equil[eq_idx].compute_linear_stability(omega,nmodes,include_bounds,pm,damping_scale,mass_density,grad_floor,
+                                                                   flux_constraint)
 
     def setup_td(self,dt,lin_tol,nl_tol,pre_plasma=False):
         '''! Setup the time-dependent G-S solver
@@ -2909,7 +3005,7 @@ class TokaMaker():
         '''
         from scipy.interpolate import Akima1DInterpolator
         # Keyword inputs left as None keep their values from the previous call or the loaded state
-        kept = self._tMaker_equil._boot_inputs or {}
+        kept = self._tMaker_equil[0]._boot_inputs or {} # solve() only operates on equilibrium 0
         if (coord is not None) and (coord != (kept.get('coord') or 'psi_n')):
             # Kept profiles are on the kept coordinate, so they cannot be reused on another one
             p_passed = (pres_prof is not None) or (p_fixed_prof is not None)
@@ -3044,7 +3140,7 @@ class TokaMaker():
             foffset=F0,
         )
         self.set_boot_ops(**kwargs) # Must come after set_profiles (options not passed keep their current values)
-        self._tMaker_equil._boot_inputs = boot_inputs
+        self._tMaker_equil[0]._boot_inputs = boot_inputs
         self.solve()
 
         # Extract bootstrap profiles
@@ -3391,6 +3487,7 @@ class TokaMaker_equilibrium():
         eta_file_c = self._oft_env.path2c(eta_file)
         f_NI_file_c = self._oft_env.path2c(f_NI_file)
         error_string = self._oft_env.get_c_errorbuff()
+
         tokamaker_load_profiles(self.c_ptr,f_file_c,c_double(self._F0),p_file_c,eta_file_c,f_NI_file_c,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
@@ -3481,7 +3578,7 @@ class TokaMaker_equilibrium():
         tokamaker_set_profile_dofs(self.c_ptr,c_int({'ffp':1,'pp':2}[prof_type]),dofs,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
-    
+
     def load_kinetic_profiles(self, te_file='none', ti_file='none', ne_file='none', ni_file='none', zeff_file='none', jphi_fixed_file='none', jphi_saw_file='none'):
         r'''! Load kinetic flux function profiles (electron/ion temperature and density) from files
 
@@ -4264,7 +4361,7 @@ class TokaMaker_equilibrium():
             raise ValueError('eta array not specified')
         else:
             return V_loop.value
-    
+
     def calc_sauter_fc(self,psi=None,psi_pad=0.02,npsi=50,return_eps=False):
         r'''! Evaluate the Sauter circulating fraction and flux-surface geometry at specified or uniformly spaced points
 
@@ -4310,7 +4407,7 @@ class TokaMaker_equilibrium():
         else:
             result = (psi, fc, ravg_dict, modb_avgs)
         return result + (eps,) if return_eps else result
-    
+
 
     def calc_delstar_curr(self,psi):
         r'''! Get toroidal current density from \f$ \psi \f$ through \f$ \Delta^{*} \f$ operator

@@ -307,9 +307,9 @@ def create_ITER_mesh(mesh_resolution=1.0,filename='ITER_mesh.h5'):
     save_gs_mesh(mesh_pts,mesh_lc,mesh_reg,coil_dict,cond_dict,filename)
 
 
-def setup_ITER_gs(myOFT,fe_order,F0=5.3*6.2,maxits=None,mesh_file='ITER_mesh.h5'):
+def setup_ITER_gs(myOFT,fe_order,F0=5.3*6.2,maxits=None,mesh_file='ITER_mesh.h5',n_eq=1):
     '''Create a TokaMaker object on the ITER mesh (see `create_ITER_mesh`); F0 = B0*R0 with B0 = 5.3 T at R0 = 6.2 m'''
-    mygs = TokaMaker(myOFT)
+    mygs = TokaMaker(myOFT,n_eq=n_eq)
     mesh_pts,mesh_lc,mesh_reg,coil_dict,cond_dict = load_gs_mesh(mesh_file)
     if maxits is not None:
         mygs.settings.maxits = maxits
@@ -317,13 +317,13 @@ def setup_ITER_gs(myOFT,fe_order,F0=5.3*6.2,maxits=None,mesh_file='ITER_mesh.h5'
     return mygs
 
 
-def set_ITER_constraints(mygs,Ip_target=15.6E6,P0_target=6.2E5):
+def set_ITER_constraints(mygs,Ip_target=15.6E6,P0_target=6.2E5,eq_idx=0):
     '''Set the vertical stability coil, coil bounds, global targets, LCFS shape, and coil regularization'''
     mygs.set_coil_vsc({'VS': 1.0})
     mygs.set_coil_bounds({key: [-50.E6, 50.E6] for key in mygs.coil_sets})
-    mygs.set_targets(Ip=Ip_target, pax=P0_target)
-    mygs.set_isoflux(np.vstack((ITER_isoflux_pts,ITER_x_point)))
-    mygs.set_saddles(ITER_x_point)
+    mygs.set_targets(Ip=Ip_target, pax=P0_target, eq_idx=eq_idx)
+    mygs.set_isoflux_constraints(np.vstack((ITER_isoflux_pts,ITER_x_point)), eq_idx=eq_idx)
+    mygs.set_saddle_constraints(ITER_x_point, eq_idx=eq_idx)
     # Set regularization weights (all ITER coil sets are CS, PF or VS coils)
     regularization_terms = []
     for name in mygs.coil_sets:
@@ -332,7 +332,7 @@ def set_ITER_constraints(mygs,Ip_target=15.6E6,P0_target=6.2E5):
         else:
             regularization_terms.append(mygs.coil_reg_term({name: 1.0},target=0.0,weight=1.E-2))
     regularization_terms.append(mygs.coil_reg_term({'#VSC': 1.0},target=0.0,weight=1.E2))
-    mygs.set_coil_reg(reg_terms=regularization_terms)
+    mygs.set_coil_reg(reg_terms=regularization_terms, eq_idx=eq_idx)
 
 
 def solve_ITER_eq(mygs):
@@ -344,19 +344,28 @@ def solve_ITER_eq(mygs):
     return mygs.solve(return_its=True)
 
 
+def setup_ITER_case(mesh_resolution,fe_order):
+    '''Build the ITER mesh and return a TokaMaker object on it with the reference constraints set (see
+    `set_ITER_constraints`), or `None` if meshing fails'''
+    try:
+        create_ITER_mesh(mesh_resolution)
+    except Exception as e:
+        print(e)
+        return None
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,fe_order)
+    set_ITER_constraints(mygs)
+    return mygs
+
+
 def solve_ITER_reference(mesh_resolution,fe_order):
     '''Build the ITER mesh and solve the reference equilibrium, returning the TokaMaker object and equilibrium
 
     Returns `(None, None)` if meshing or the solve fails.
     '''
-    try:
-        create_ITER_mesh(mesh_resolution)
-    except Exception as e:
-        print(e)
+    mygs = setup_ITER_case(mesh_resolution,fe_order)
+    if mygs is None:
         return None, None
-    myOFT = OFT_env(nthreads=-1)
-    mygs = setup_ITER_gs(myOFT,fe_order)
-    set_ITER_constraints(mygs)
     try:
         EQ_obj, _ = solve_ITER_eq(mygs)
     except ValueError:
