@@ -43,7 +43,7 @@ USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_graph, OFT_ACCESS_READ, OFT_A
 USE oft_solver_base, ONLY: oft_solver
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_submatrix, native_matrix_cast, native_pattern_diag, &
   native_pattern_ilu_sched, oft_native_dense_matrix, oft_native_dense_cmatrix, oft_native_vector
-USE oft_native_kernels_dev, ONLY: nkd_norm_inf, nkd_set
+USE oft_native_kernels_dev, ONLY: nkd_norm_inf, nkd_copy
 USE oft_native_kernels_dev_lu, ONLY: nkd_lu_rhs, nkd_lu_sol
 USE oft_gpu_lib, ONLY: gpu_chol_factor, gpu_chol_inverse, gpu_lu_factor, gpu_lu_solve, gpu_lib_error
 USE oft_native_kernels, ONLY: nk_ilu0_factor, nk_ilu0_solve, nk_ilu0_sched_values, &
@@ -1632,14 +1632,11 @@ CASE("superd")
 END SELECT
 IF(self%factor_single)THEN
   DO i=1,nrhs
+    !---Otherwise `vals` is still the RHS, which is the solution if it is zero, and keeps any NaN
     IF(b_scale(i)>0.d0)THEN
       sol_scale=b_scale(i)/self%a_scale
       DO j=1,A_native%nr
         vals(j,i)=REAL(vals_r4(j,i),r8)*sol_scale
-      END DO
-    ELSE
-      DO j=1,A_native%nr
-        vals(j,i)=0.d0
       END DO
     END IF
   END DO
@@ -2166,8 +2163,9 @@ IF(self%factor_single)THEN
     CALL cudss_check('Solve',ierr)
     CALL nkd_lu_sol(n,gmax/self%a_scale,cscale,x4,uvals,nbad)
   ELSE
+    !---Right hand side is the solution if it is zero, and keeps any NaN (as in @ref lusolver_apply)
     nbad=0
-    CALL nkd_set(n,0.d0,uvals)
+    CALL nkd_copy(n,gvals,uvals)
   END IF
 ELSE
   CALL oft_dev_get(dev%dev_b,b)
@@ -2187,7 +2185,7 @@ END SELECT
 solved=(nbad==0).AND.(self%factor_single.OR.(xmax<=cudss_max_growth*gmax))
 DEBUG_STACK_POP
 CONTAINS
-!---Pass device addresses to the library
+!> Solve in double precision with device addresses of the vectors
 SUBROUTINE call_r8(b,x)
 REAL(r8), TARGET, INTENT(in) :: b(n) !< Scaled right hand side [n]
 REAL(r8), TARGET, INTENT(inout) :: x(n) !< Solution of the scaled system [n]
@@ -2197,6 +2195,7 @@ CALL oft_cudss_solve_dev(self%cudss_struct%f_factors,0,n,C_LOC(b),C_LOC(x),MERGE
 !$omp end target data
 !$omp end target data
 END SUBROUTINE call_r8
+!> Solve in single precision with device addresses of the vectors
 SUBROUTINE call_r4(b,x)
 REAL(r4), TARGET, INTENT(in) :: b(n) !< Scaled right hand side [n]
 REAL(r4), TARGET, INTENT(inout) :: x(n) !< Solution of the scaled system [n]
@@ -2879,6 +2878,7 @@ IF(self%refactor)THEN
   new_graph=self%update_graph
   IF(.NOT.new_graph)new_graph=lu_dist_graph_changed(self%dist,A_native)
   IF(new_graph)CALL lu_dist_setup(self%dist,A_native,g)
+  CALL A_native%sync_host()
   CALL lu_dist_update(self%dist,A_native)
   SELECT CASE(TRIM(self%package))
     CASE("superd")

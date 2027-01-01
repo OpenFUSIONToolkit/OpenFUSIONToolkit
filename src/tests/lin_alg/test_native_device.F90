@@ -1061,6 +1061,7 @@ CLASS IS(oft_native_matrix)
       END SELECT
 #endif
     END DO
+    IF(single.AND.(oft_env%nprocs==1))CALL check_nan(solver,TRIM(msg))
     CALL solver%delete
     DEALLOCATE(solver)
   END DO
@@ -1071,6 +1072,35 @@ CALL a%delete
 CALL xr%delete; CALL g0%delete
 DEALLOCATE(a,xr,g0)
 END SUBROUTINE test_lu
+! A zero right hand side has the solution zero, but one without valid numbers must not
+SUBROUTINE check_nan(solver,msg)
+CLASS(oft_solver), INTENT(inout) :: solver
+CHARACTER(LEN=*), INTENT(in) :: msg
+INTEGER(i4) :: irun,itest
+CLASS(oft_vector), POINTER :: x,g
+REAL(r8), POINTER, CONTIGUOUS :: vals(:)
+CALL u%new(x); CALL u%new(g)
+DO irun=0,MERGE(1,0,oft_env%use_gpu) ! Host and device
+  oft_env%gpu_min_vec_size=MERGE(0,u%n+1,irun==1)
+  DO itest=1,2
+    CALL g%borrow_local(vals,OFT_ACCESS_WRITE)
+    vals=0.d0
+    IF(itest==2)vals=TRANSFER(INT(z'7FF8000000000000',i8),1.d0)
+    CALL g%release_local(vals,OFT_ACCESS_WRITE,.FALSE.)
+    CALL x%set(1.d0)
+    CALL solver%apply(x,g)
+    CALL x%borrow_local(vals,OFT_ACCESS_READ)
+    IF(itest==1)THEN
+      CALL check(ALL(vals==0.d0),msg//' with a zero right hand side')
+    ELSE
+      CALL check(.NOT.ALL(ABS(vals)<1.d99),msg//' hides invalid numbers')
+    END IF
+    CALL x%release_local(vals,OFT_ACCESS_READ,.FALSE.)
+  END DO
+END DO
+CALL x%delete; CALL g%delete
+DEALLOCATE(x,g)
+END SUBROUTINE check_nan
 #ifdef HAVE_CUDSS
 ! Only one analysis for matrices with the same pattern
 SUBROUTINE check_analyses(solver,msg)
@@ -1132,7 +1162,7 @@ DO itest=1,2
   IF(itest==1)THEN
     xvals(1)=1.d0; xvals(n)=-1.d0
   END IF
-  CALL g%release_local(xvals,OFT_ACCESS_WRITE)
+  CALL g%release_local(xvals,OFT_ACCESS_WRITE,.FALSE.)
   CALL lu%update(.FALSE.)
   CALL x%set(0.d0)
   CALL lu%apply(x,g)

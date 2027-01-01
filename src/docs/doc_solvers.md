@@ -108,6 +108,7 @@ CPU" once), solves use the CPU. Reordering always uses the CPU, and so do factor
 with `distributed`. Only one factorization or solve in each MPI task uses the GPU at a time. If the GPU shares the memory
 of the host and there is not enough for the factorization, a warning is printed and the CPU is used. This is checked for
 each task on its own, so tasks that share a GPU can still run out of memory, in which case STRUMPACK ends the program.
+Use `build_libs.py` to build STRUMPACK with HIP, as it changes some defaults of STRUMPACK that OFT relies on.
 
 Native cuDSS options, in a `<cudss>` group
 
@@ -124,8 +125,10 @@ The matrix and vectors stay on the CPU and are copied for each factorization and
 faster with other packages. MPI tasks on a node share its GPUs in turn if `ppn` is set to the number of tasks
 per node; otherwise all of them use the first GPU. With `use_gpu` in builds for NVIDIA GPUs
 (`OFT_GPU_BACKEND=nvidia`), each task uses the same GPU as for its other work instead, and solves use vectors that
-are on the GPU in place (from a size of `gpu_min_vec_size` entries, not with periodic boundary conditions, with
-both `single_prec` and `iter_refine`, or if pivots were replaced).
+are on the GPU in place (from a size of `gpu_min_vec_size` entries). Solves with periodic boundary conditions, with
+several right hand sides, with both `single_prec` and `iter_refine`, by several threads (eg. Block Jacobi with several
+blocks in each task), or in double precision after pivots were replaced still copy them, and very large solutions in
+double precision are computed again this way to check them.
 A refactorization reuses the ordering of the last full factorization. cuDSS only pivots within blocks and replaces
 pivots that are too small. If this happens and `row_perm` is set, the analysis is repeated with a row permutation,
 which can take much longer than all other steps. The permutation is kept for refactorizations and is only computed

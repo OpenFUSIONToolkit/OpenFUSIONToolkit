@@ -1040,8 +1040,8 @@ DEALLOCATE(xs,us,ys,ws)
 END SUBROUTINE dense_multi
 ! All dense matrix operations, for each state of the matrix and vectors
 SUBROUTINE test_dense()
-INTEGER(i4), PARAMETER :: nr=20,nc=30
-INTEGER(i4) :: iop,im,iv,k,smax
+INTEGER(i4), PARAMETER :: nc=30
+INTEGER(i4) :: iop,im,iv,k,smax,nr,isize
 CHARACTER(LEN=80) :: name
 CHARACTER(LEN=20) :: states
 TYPE(DNAT), TARGET :: a,r
@@ -1051,9 +1051,12 @@ TYPE(VPTR) :: v(8)
 smax=MERGE(3,0,oft_env%use_gpu)
 !---Vectors on this process only
 seam%full=.TRUE.
+DO isize=1,2 ! Also without any rows
+nr=MERGE(20,0,isize==1)
 CALL native_vector_setup_local(rowvec,nr,seam)
 CALL native_vector_setup_local(colvec,nc,seam)
 DO iop=1,ndense_ops+MERGE(ndense_dev,0,oft_env%use_gpu)
+  IF((isize==2).AND.(iop>2).AND.(iop<=ndense_ops))CYCLE ! Only products, others use some of the rows
   DO im=0,smax
     DO iv=0,smax
       a%nr=nr; a%nc=nc; r%nr=nr; r%nc=nc
@@ -1084,6 +1087,7 @@ DO iop=1,ndense_ops+MERGE(ndense_dev,0,oft_env%use_gpu)
   END DO
 END DO
 CALL rowvec%delete; CALL colvec%delete
+END DO
 CALL check(oft_dev_stats%bytes_alloc==0,PREFIX//'device memory of deleted dense matrices')
 END SUBROUTINE test_dense
 ! Inverse (real) or LU solution (complex) of a dense matrix, on the host and on the device, for each state of its

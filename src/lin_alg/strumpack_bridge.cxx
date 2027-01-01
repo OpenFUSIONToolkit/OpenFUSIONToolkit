@@ -362,7 +362,9 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
             if ( ierr != ReturnCode::SUCCESS ) {
                 std::cerr << "STRUMPACK solve failed: " << ierr << std::endl;
                 *info = 1;
-            } else if ( f->check && nrhs > 0 ) { /* First solve with these factors */
+            } else if ( f->check && nrhs > 0 &&
+                        std::any_of(rhs.begin(), rhs.begin() + n, [](double v) { return v != 0.0; }) ) {
+                /* First solve with these factors, except for solutions that are zero */
                 f->check = false;
                 if ( !check_residual(n, values, colind, rowptr, rhs.data(), b) && f->on_gpu ) *info = 1;
             }

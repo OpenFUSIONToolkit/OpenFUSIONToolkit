@@ -2071,6 +2071,7 @@ class STRUMPACK(package):
             "-DCMAKE_INSTALL_LIBDIR=lib",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DSTRUMPACK_USE_CUDA:BOOL=OFF",
+            "-DSTRUMPACK_USE_HIP:BOOL={0}".format("ON" if self.hip_arch else "OFF"),
             "-DSTRUMPACK_USE_SYCL:BOOL=OFF",
             "-DTPL_ENABLE_SLATE:BOOL=OFF",
             "-DTPL_ENABLE_PARMETIS:BOOL=OFF",
@@ -2080,6 +2081,7 @@ class STRUMPACK(package):
             "-DTPL_ENABLE_BPACK:BOOL=OFF",
             "-DTPL_ENABLE_ZFP:BOOL=OFF",
             "-DTPL_ENABLE_SZ3:BOOL=OFF",
+            "-DTPL_ENABLE_MAGMA:BOOL={0}".format("ON" if self.with_magma else "OFF"),
             "-DTPL_ENABLE_KBLAS:BOOL=OFF",
             "-DTPL_ENABLE_MATLAB:BOOL=OFF",
             # STRUMPACK's bundled (Fortran) minimum degree ordering defines genmmd_, which SuperLU also defines
@@ -2093,16 +2095,10 @@ class STRUMPACK(package):
         extra_lines = []
         check_lines = []
         if self.with_magma:
-            cmake_options += [
-                "-DTPL_ENABLE_MAGMA:BOOL=ON",
-                "-DTPL_MAGMA_PREFIX:PATH={MAGMA_ROOT}"
-            ]
-        else:
-            cmake_options.append("-DTPL_ENABLE_MAGMA:BOOL=OFF")
+            cmake_options.append("-DTPL_MAGMA_PREFIX:PATH={MAGMA_ROOT}")
         if self.hip_arch:
             rocm_path = find_rocm(self.name, ('hip', 'hipblas', 'hipsparse', 'rocblas', 'rocprim', 'rocsolver'))
             cmake_options += [
-                "-DSTRUMPACK_USE_HIP:BOOL=ON",
                 '-DCMAKE_HIP_ARCHITECTURES:STRING="{0}"'.format(self.hip_arch.replace(',', ';')),
                 "-DCMAKE_PREFIX_PATH:PATH={0}".format(rocm_path)
             ]
@@ -2123,8 +2119,6 @@ class STRUMPACK(package):
                 ]
                 # STRUMPACK continues without MAGMA if it is not found
                 check_lines = ["grep -q '^#define STRUMPACK_USE_MAGMA' {STRUMPACK_INCLUDE}/StrumpackConfig.h"]
-        else:
-            cmake_options.append("-DSTRUMPACK_USE_HIP:BOOL=OFF")
         if self.build_openmp:
             cmake_options.append("-DSTRUMPACK_USE_OPENMP:BOOL=ON")
         else:
@@ -2566,6 +2560,8 @@ if (options.mpi_cc is not None) and (options.mpi_fc is not None):
     config_dict['MPI_FC'] = resolve_abspath(options.mpi_fc)
     if options.mpi_cxx is not None:
         config_dict['MPI_CXX'] = resolve_abspath(options.mpi_cxx)
+    if options.mpi_include_dir is not None:
+        config_dict['MPI_INCLUDE'] = options.mpi_include_dir
     use_mpi = True
 else:
     if options.mpi_lib_dir is not None:

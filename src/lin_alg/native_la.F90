@@ -3304,6 +3304,7 @@ IF(pattern%nc/=self%nc)CALL oft_abort('Pattern columns do not match matrix','nat
 CALL native_pattern_retain(pattern)
 old=>self%pattern
 self%pattern=>pattern
+CALL gpu_csr_free(self%dev_plan) ! Uses arrays of the old pattern
 CALL native_pattern_release(old)
 self%full_current=.FALSE.
 CALL native_pattern_alias(self%pattern,self%kr,self%lc,self%map,self%linkage,self%redind,self%nred,self%nnz)
@@ -3320,6 +3321,7 @@ IF(pattern%nc/=self%nc)CALL oft_abort('Pattern columns do not match matrix','nat
 CALL native_pattern_retain(pattern)
 old=>self%pattern
 self%pattern=>pattern
+CALL gpu_csr_free(self%dev_plan) ! Uses arrays of the old pattern
 CALL native_pattern_release(old)
 self%full_current=.FALSE.
 CALL native_pattern_alias(self%pattern,self%kr,self%lc,self%map,self%linkage,self%redind,self%nred,self%nnz)
@@ -5332,7 +5334,7 @@ ny=MERGE(self%nc,self%nr,use_trans)
 IF((SIZE(x,DIM=1)/=nx).OR.(SIZE(y,DIM=1)/=ny))CALL oft_abort('Vector size does not match matrix', &
   'dense_mat_apply_multi_rvec',__FILE__)
 IF(MIN(SIZE(x,DIM=2),SIZE(y,DIM=2))<nrhs)CALL oft_abort('Not enough vectors','dense_mat_apply_multi_rvec',__FILE__)
-IF(self%offload.AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
   CALL dense_mat_apply_dev_rvec(self,use_trans,nrhs,nx,ny,x,y)
 ELSE
   CALL oft_dev_to_host(self%dev_M)
@@ -5373,7 +5375,7 @@ ny=MERGE(self%nc,self%nr,use_trans)
 IF((SIZE(x,DIM=1)/=nx).OR.(SIZE(y,DIM=1)/=ny))CALL oft_abort('Vector size does not match matrix', &
   'dense_mat_apply_multi_cvec',__FILE__)
 IF(MIN(SIZE(x,DIM=2),SIZE(y,DIM=2))<nrhs)CALL oft_abort('Not enough vectors','dense_mat_apply_multi_cvec',__FILE__)
-IF(self%offload.AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
   CALL dense_mat_apply_dev_cvec(self,use_trans,nrhs,nx,ny,x,y)
 ELSE
   CALL oft_dev_to_host(self%dev_M)
@@ -5399,7 +5401,7 @@ class(oft_vector), intent(inout) :: b !< Result of matrix product
 real(r8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
   copied(1)=native_get_vals(a,avals,device=.TRUE.)
   copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
   CALL dense_mat_apply_dev_rvec(self,.FALSE.,1,self%nc,self%nr,avals,bvals)
@@ -5429,7 +5431,7 @@ class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
   copied(1)=native_get_vals(a,avals,device=.TRUE.)
   copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
   CALL dense_mat_apply_dev_cvec(self,.FALSE.,1,self%nc,self%nr,avals,bvals)
@@ -5459,7 +5461,7 @@ class(oft_vector), intent(inout) :: b !< Result of matrix product
 real(r8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
   copied(1)=native_get_vals(a,avals,device=.TRUE.)
   copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
   CALL dense_mat_apply_dev_rvec(self,.TRUE.,1,self%nr,self%nc,avals,bvals)
@@ -5489,7 +5491,7 @@ class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
   copied(1)=native_get_vals(a,avals,device=.TRUE.)
   copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
   CALL dense_mat_apply_dev_cvec(self,.TRUE.,1,self%nr,self%nc,avals,bvals)
@@ -5847,7 +5849,7 @@ ny=MERGE(self%nc,self%nr,use_trans)
 IF((SIZE(x,DIM=1)/=nx).OR.(SIZE(y,DIM=1)/=ny))CALL oft_abort('Vector size does not match matrix', &
   'dense_cmat_apply_multi_rvec',__FILE__)
 IF(MIN(SIZE(x,DIM=2),SIZE(y,DIM=2))<nrhs)CALL oft_abort('Not enough vectors','dense_cmat_apply_multi_rvec',__FILE__)
-IF(self%offload.AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
   CALL dense_cmat_apply_dev_rvec(self,use_trans,nrhs,nx,ny,x,y)
 ELSE
   CALL oft_dev_to_host(self%dev_M)
@@ -5887,7 +5889,7 @@ ny=MERGE(self%nc,self%nr,use_trans)
 IF((SIZE(x,DIM=1)/=nx).OR.(SIZE(y,DIM=1)/=ny))CALL oft_abort('Vector size does not match matrix', &
   'dense_cmat_apply_multi_cvec',__FILE__)
 IF(MIN(SIZE(x,DIM=2),SIZE(y,DIM=2))<nrhs)CALL oft_abort('Not enough vectors','dense_cmat_apply_multi_cvec',__FILE__)
-IF(self%offload.AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
   CALL dense_cmat_apply_dev_cvec(self,use_trans,nrhs,nx,ny,x,y)
 ELSE
   CALL oft_dev_to_host(self%dev_M)
@@ -5918,7 +5920,7 @@ real(r8), pointer, CONTIGUOUS, dimension(:) :: avals
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: bvals
 LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
   copied(1)=native_get_vals(a,avals,device=.TRUE.)
   copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
   CALL dense_cmat_apply_dev_rvec(self,.FALSE.,1,self%nc,self%nr,avals,bvals)
@@ -5948,7 +5950,7 @@ class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
   copied(1)=native_get_vals(a,avals,device=.TRUE.)
   copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
   CALL dense_cmat_apply_dev_cvec(self,.FALSE.,1,self%nc,self%nr,avals,bvals)
@@ -5979,7 +5981,7 @@ real(r8), pointer, CONTIGUOUS, dimension(:) :: avals
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: bvals
 LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
   copied(1)=native_get_vals(a,avals,device=.TRUE.)
   copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
   CALL dense_cmat_apply_dev_rvec(self,.TRUE.,1,self%nr,self%nc,avals,bvals)
@@ -6009,7 +6011,7 @@ class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+IF(self%offload.AND.(self%nr>0).AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
   copied(1)=native_get_vals(a,avals,device=.TRUE.)
   copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
   CALL dense_cmat_apply_dev_cvec(self,.TRUE.,1,self%nr,self%nc,avals,bvals)

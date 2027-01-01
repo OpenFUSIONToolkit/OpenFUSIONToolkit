@@ -379,9 +379,9 @@ nbad=0
 !$omp parallel do private(tmp) reduction(+:nbad)
 #endif
 DO i=1,n
-  tmp=scale(i)*REAL(x4(i),r8)
+  tmp=scale(i)*REAL(x4(i),r8)*fac
   IF(.NOT.(ABS(tmp)<=HUGE(tmp)))nbad=nbad+1
-  x(i)=tmp*fac
+  x(i)=tmp
 END DO
 END SUBROUTINE lu_sol_r4
 END MODULE oft_native_kernels_dev_lu

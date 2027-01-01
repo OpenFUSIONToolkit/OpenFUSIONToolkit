@@ -1008,7 +1008,7 @@ CALL scatter_end(self%plan_rows,self%cvals,OFT_SCATTER_INSERT)
 CALL scatter_begin(self%plan_ghost,self%cvals)
 CALL scatter_end(self%plan_ghost,self%cvals,OFT_SCATTER_INSERT)
 CALL scatter_local(self%plan_vals,self%cvals,self%amat%M,OFT_SCATTER_INSERT)
-self%amat%full_current=.FALSE.
+CALL self%amat%host_changed()
 CALL self%amat%update_slice
 DEBUG_STACK_POP
 END SUBROUTINE native_overlap_update
