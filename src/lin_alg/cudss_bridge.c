@@ -7,7 +7,8 @@
 *
 * The matrix, right hand sides and solution stay on the host. Device copies are kept by
 * the solver between calls, so a refactorization only sends the matrix values and a solve
-* only the right hand sides.
+* only the right hand sides. A single right hand side and solution that are already on the
+* device can be used in place (see `oft_cudss_solve_dev_c`).
 *
 * Each solver has its own cuDSS handle and stream, so solvers share no state and can be
 * freed in any order. All calls are serialized within a process, as cuDSS does not
@@ -62,6 +63,7 @@ typedef struct {
     cudssMatrix_t A, x, b;
     void *d_kr, *d_lc, *d_vals; /* Matrix on the device */
     void *d_b, *d_x;            /* Right hand sides and solution on the device */
+    cudssMatrix_t x_ext, b_ext; /* Descriptions of vectors that belong to the caller */
     int nrhs, nrhs_max;         /* Right hand sides in `x` and `b`, and space available */
     /* Statistics */
     int64_t lu_nnz, mem_perm, mem_peak;
@@ -141,10 +143,10 @@ static int cudss_error(const cudss_factors_t *f, cudssStatus_t status, const cha
 #define TRY(call) do { const int ierr_ = (call); if ( ierr_ != INFO_OK ) return ierr_; } while (0)
 
 /* Run one phase and wait for it. Errors found on the device are only available afterwards */
-static int run_phase(cudss_factors_t *f, int phase, const char *what) {
+static int run_phase(cudss_factors_t *f, int phase, cudssMatrix_t x, cudssMatrix_t b, const char *what) {
     int dev_info = 0;
     size_t nwritten = 0;
-    TRY( cudss_error(f, cudssExecute(f->handle, phase, f->config, f->data, f->A, f->x, f->b), what) );
+    TRY( cudss_error(f, cudssExecute(f->handle, phase, f->config, f->data, f->A, x, b), what) );
     TRY( cuda_error(f, cudaStreamSynchronize(f->stream), what) );
     TRY( cudss_error(f, cudssDataGet(f->handle, f->data, CUDSS_DATA_INFO, &dev_info, sizeof(dev_info),
                                      &nwritten), "error query") );
@@ -184,6 +186,9 @@ static void free_rhs(cudss_factors_t *f) {
 /* Free the analysis and everything that depends on the matrix pattern */
 static void free_matrix(cudss_factors_t *f) {
     free_rhs(f);
+    if ( f->x_ext ) cudssMatrixDestroy(f->x_ext);
+    if ( f->b_ext ) cudssMatrixDestroy(f->b_ext);
+    f->x_ext = NULL; f->b_ext = NULL;
     if ( f->A ) cudssMatrixDestroy(f->A);
     if ( f->data ) cudssDataDestroy(f->handle, f->data);
     if ( f->config ) cudssConfigDestroy(f->config);
@@ -368,7 +373,7 @@ static int analyze(cudss_factors_t *f, int n, int nnz, const void *values, const
                      "pivot option") );
     TRY( setup_rhs(f, 1) );
     t0 = wtime();
-    TRY( run_phase(f, CUDSS_PHASE_ANALYSIS, "analysis") );
+    TRY( run_phase(f, CUDSS_PHASE_ANALYSIS, f->x, f->b, "analysis") );
     f->t_analysis += wtime() - t0;
     f->nanalysis++;
     /* Used for messages and statistics only, so failures are not errors */
@@ -382,20 +387,42 @@ static int analyze(cudss_factors_t *f, int n, int nnz, const void *values, const
     return INFO_OK;
 }
 
+/* Solve with vectors on the device (without scaling) */
+static int solve_dev(cudss_factors_t *f, cudssMatrix_t x, cudssMatrix_t b, int refine) {
+    const int nsteps = ( !f->single && ( refine || f->nperturbed > 0 ) ) ? REFINE_STEPS : 0;
+    double t0;
+    TRY( cudss_error(f, cudssConfigSet(f->config, CUDSS_CONFIG_IR_N_STEPS, &nsteps, sizeof(nsteps)),
+                     "refinement option") );
+    t0 = wtime();
+    TRY( run_phase(f, CUDSS_PHASE_SOLVE, x, b, "solve") );
+    f->t_solve += wtime() - t0;
+    f->nsolve++;
+    return INFO_OK;
+}
+
+/* Describe a vector that belongs to the caller to cuDSS */
+static int setup_ext(cudss_factors_t *f, cudssMatrix_t *mat, void *vals) {
+    const cudaDataType_t vtype = f->single ? CUDA_R_32F : CUDA_R_64F;
+    if ( *mat ) return cudss_error(f, cudssMatrixSetValues(*mat, vals), "setup of a vector");
+    return cudss_error(f, cudssMatrixCreateDn(mat, f->n, 1, f->n, vals, vtype, CUDSS_LAYOUT_COL_MAJOR),
+                       "setup of a vector");
+}
+
+/* Solve for a right hand side of the caller on the device */
+static int solve_ext(cudss_factors_t *f, void *b, void *x, int refine) {
+    TRY( cuda_error(f, cudaSetDevice(f->device), "GPU selection") );
+    TRY( setup_ext(f, &f->b_ext, b) );
+    TRY( setup_ext(f, &f->x_ext, x) );
+    return solve_dev(f, f->x_ext, f->b_ext, refine);
+}
+
 /* Solve for the right hand sides on the host, in place */
 static int solve(cudss_factors_t *f, int nrhs, void *b, int refine) {
     const size_t nbytes = (size_t)f->n*(size_t)nrhs*value_size(f);
-    const int nsteps = ( !f->single && ( refine || f->nperturbed > 0 ) ) ? REFINE_STEPS : 0;
-    double t0;
     TRY( setup_rhs(f, nrhs) );
-    TRY( cudss_error(f, cudssConfigSet(f->config, CUDSS_CONFIG_IR_N_STEPS, &nsteps, sizeof(nsteps)),
-                     "refinement option") );
     scale_rhs(f, nrhs, f->row_scale, b);
     TRY( upload(f, f->d_b, b, nbytes) );
-    t0 = wtime();
-    TRY( run_phase(f, CUDSS_PHASE_SOLVE, "solve") );
-    f->t_solve += wtime() - t0;
-    f->nsolve++;
+    TRY( solve_dev(f, f->x, f->b, refine) );
     TRY( download(f, b, f->d_x, nbytes) );
     scale_rhs(f, nrhs, f->col_scale, b);
     return INFO_OK;
@@ -408,7 +435,8 @@ static int factor(cudss_factors_t *f, const void *values, int refactor) {
     f->factored = 0;
     if ( refactor ) TRY( upload(f, f->d_vals, values, (size_t)f->nnz*value_size(f)) );
     t0 = wtime();
-    TRY( run_phase(f, refactor ? CUDSS_PHASE_REFACTORIZATION : CUDSS_PHASE_FACTORIZATION, "factorization") );
+    TRY( run_phase(f, refactor ? CUDSS_PHASE_REFACTORIZATION : CUDSS_PHASE_FACTORIZATION, f->x, f->b,
+                      "factorization") );
     f->t_factor += wtime() - t0;
     f->nfactor++;
     TRY( cudss_error(f, cudssDataGet(f->handle, f->data, CUDSS_DATA_NPIVOTS, &f->nperturbed,
@@ -538,6 +566,27 @@ void oft_cudss_scales_c(const cudss_factors_t *f, double *row_scale, double *col
     for (int i = 0; i < f->n; ++i) {
         row_scale[i] = f->row_scale[i];
         col_scale[i] = f->col_scale[i];
+    }
+}
+
+/*
+* Solve for one right hand side with vectors on the device, which must be the GPU used by the
+* solver. Work on the vectors must be finished. In contrast to the solves above, the caller has to
+*   - multiply the right hand side by the row factors before, and the solution by the column
+*     factors after the call (see `oft_cudss_scales_c`), and
+*   - check that the solution is finite.
+*
+* single (input) int
+*      Precision of the vectors, must be that of the factors
+*
+* b, x (input)
+*      Device addresses of the right hand side (not changed) and of the solution [n]
+*/
+void oft_cudss_solve_dev_c(cudss_factors_t *f, int single, int n, void *b, void *x, int refine, int *info) {
+    #pragma omp critical (oft_cudss)
+    {
+        if ( !f || !f->factored || n != f->n || single != f->single ) *info = INFO_BAD_CALL;
+        else *info = solve_ext(f, b, x, refine);
     }
 }
 

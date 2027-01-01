@@ -28,6 +28,11 @@ def env_flag(name):
     return os.environ.get(name, '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def gpu_backend():
+    '''GPU offload backend that OFT was built with'''
+    return os.environ.get('OFT_GPU_BACKEND', 'none')
+
+
 def run_command(command, cwd=None):
     pid = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
     outs, errs = pid.communicate()
@@ -162,8 +167,10 @@ def mp_run(target, args, cwd, timeout=180):
     orig_dir = os.getcwd()
     os.chdir(cwd)  # The child process starts in the current directory
     try:
-        mp_q = multiprocessing.Queue()
-        p = multiprocessing.Process(target=target, args=args + (mp_q,))
+        # Importing OFT with code for AMD GPUs connects to the GPU driver, which cannot be used after a fork
+        ctx = multiprocessing.get_context('spawn' if gpu_backend() == 'amd' else None)
+        mp_q = ctx.Queue()
+        p = ctx.Process(target=target, args=args + (mp_q,))
         p.start()
         # Read the result while waiting: a child cannot exit until a large result has been read from the queue
         test_result = None

@@ -89,12 +89,25 @@ Native STRUMPACK options, in a `<strumpack>` group (values of `-1` or omitted us
 | `max_rank`     | Maximum rank of compressed blocks | int | No |
 | `min_sep_size` | Minimum separator size for compression | int | No |
 | `verbose`      | Print STRUMPACK information | bool | No |
+| `use_gpu`      | Factor, and solve if possible, on the GPU if supported and offload is enabled, see below (default: false) | bool | No |
 
 \note With compression the STRUMPACK factorization is approximate, which is intended for use as a
 preconditioner (eg. Block Jacobi sub-solver). STRUMPACK's iterative refinement is not supported. A
 refactorization reuses the reordering and MC64 matching/scaling from the last full factorization (local and
 distributed solves). STRUMPACK only pivots within each front, so after large changes in matrix values the
-solution can be inaccurate unless a full update is requested (`update(full_update=.TRUE.)`).
+solution can be inaccurate unless a full update is requested (`update(full_update=.TRUE.)`). A
+warning is printed if the first solution after a factorization is inaccurate (local solves without compression).
+
+\note In builds for AMD GPUs (`OFT_GPU_BACKEND=amd`) with a STRUMPACK library built with HIP
+(`--strumpack_hip=<GPU types>` with `build_libs.py`), STRUMPACK can factor matrices on the GPU. This must be requested
+with `use_gpu` in the `<strumpack>` group, as the CPU was faster in tests on a GPU that shares the memory of the host. It
+also requires that offload is enabled (`use_gpu` runtime option) and that the matrix has at least `gpu_min_size` rows.
+If STRUMPACK was also built with the MAGMA library (add `--strumpack_magma=1`), the factors stay in GPU memory and solves
+use the GPU too. Without MAGMA, or if the factors do not fit in GPU memory (STRUMPACK then prints "Solve is performed on
+CPU" once), solves use the CPU. Reordering always uses the CPU, and so do factorizations and solves with compression or
+with `distributed`. Only one factorization or solve in each MPI task uses the GPU at a time. If the GPU shares the memory
+of the host and there is not enough for the factorization, a warning is printed and the CPU is used. This is checked for
+each task on its own, so tasks that share a GPU can still run out of memory, in which case STRUMPACK ends the program.
 
 Native cuDSS options, in a `<cudss>` group
 
@@ -109,10 +122,14 @@ OFT to be configured with `OFT_USE_CUDSS=ON` and `OFT_CUDSS_ROOT` set to an inst
 toolkit found by CMake. It does not need `OFT_GPU_BACKEND` or `use_gpu`.
 The matrix and vectors stay on the CPU and are copied for each factorization and solve, so small systems may be
 faster with other packages. MPI tasks on a node share its GPUs in turn if `ppn` is set to the number of tasks
-per node; otherwise all of them use the first GPU. A refactorization reuses the ordering of the last full
-factorization. cuDSS only pivots within blocks and replaces pivots that are too small. If this happens and `row_perm`
-is set, the analysis is repeated with a row permutation, which can take much longer than all other steps. The
-permutation is kept for refactorizations and is only computed again if it leaves more small pivots than at first.
+per node; otherwise all of them use the first GPU. With `use_gpu` in builds for NVIDIA GPUs
+(`OFT_GPU_BACKEND=nvidia`), each task uses the same GPU as for its other work instead, and solves use vectors that
+are on the GPU in place (from a size of `gpu_min_vec_size` entries, not with periodic boundary conditions, with
+both `single_prec` and `iter_refine`, or if pivots were replaced).
+A refactorization reuses the ordering of the last full factorization. cuDSS only pivots within blocks and replaces
+pivots that are too small. If this happens and `row_perm` is set, the analysis is repeated with a row permutation,
+which can take much longer than all other steps. The permutation is kept for refactorizations and is only computed
+again if it leaves more small pivots than at first.
 In double precision, solutions are refined automatically if pivots were still replaced.
 cuDSS does not report singular matrices: OFT stops if a solution is not finite or, in double precision, if its
 residual is more than 0.1% of the right hand side after replaced pivots, or more than 10% for a very large solution

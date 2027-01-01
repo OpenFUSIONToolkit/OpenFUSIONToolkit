@@ -14,6 +14,7 @@
 MODULE oft_stitching
 USE, INTRINSIC :: iso_c_binding, ONLY: c_int8_t, c_intptr_t, c_loc
 USE oft_base
+USE oft_device, ONLY: oft_dev_array, oft_dev_delete
 USE oft_scatter
 IMPLICIT NONE
 #include "local.h"
@@ -27,14 +28,15 @@ TYPE :: oft_seam
   LOGICAL :: full = .FALSE. !< Flag indicating local mesh is complete
   LOGICAL :: skip = .FALSE. !< Flag for skipping stitching operations
   INTEGER(i4) :: nbemax = 0 !< Maximum number of boundary elements
-  INTEGER(i4) :: nown = -1 !< Length of `own` (-1 if not yet built)
+  INTEGER(i4) :: nown = -1 !< Number of weights in `own` (-1 if not yet built)
   INTEGER(i4) :: nbe = 0 !< Number of local boundary elements
   INTEGER(i4) :: nie = 0 !< Number of interior elements
   INTEGER(i4) :: nle = 0 !< Number of local boundary elements
   INTEGER(i4) :: nproc_con = 0 !< Number of connections to other processors
   INTEGER(i4) :: proc_split = 0 !< Location of self in processor list
   LOGICAL, POINTER, CONTIGUOUS, DIMENSION(:) :: leo => NULL() !< List of boundary element ownership
-  INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: own => NULL() !< Ownership weight (1/0) for each local element (built on first reduction, which must occur outside of OpenMP parallel regions)
+  INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: own => NULL() !< Ownership weight (1/0) for each local element (built on first reduction, which must occur outside of OpenMP parallel regions). May have unused entries at the end, see `nown`
+  TYPE(oft_dev_array) :: dev_own !< Device copy of `own` (used by reductions of vectors on the device)
   LOGICAL, POINTER, CONTIGUOUS, DIMENSION(:) :: be => NULL() !< Boundary element flag
   INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lbe => NULL() !< List of boundary elements in full vector
   INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: lie => NULL() !< List of interior elements in full vector
@@ -132,15 +134,18 @@ CONTAINS
 !! not thread safe, so it aborts if called from within an OpenMP parallel region.
 !---------------------------------------------------------------------------------
 SUBROUTINE seam_build_own(self,n)
-TYPE(oft_seam), INTENT(inout) :: self !< Seam structure
+TYPE(oft_seam), TARGET, INTENT(inout) :: self !< Seam structure
 INTEGER(i4), INTENT(in) :: n !< Length of local arrays
 INTEGER(i4) :: i
 DEBUG_STACK_PUSH
 !---Lazy initialization is not thread safe
 IF(omp_in_parallel())CALL oft_abort('Ownership weights must be built outside of a parallel region', &
   'seam_build_own',__FILE__)
-IF(ASSOCIATED(self%own))DEALLOCATE(self%own)
-ALLOCATE(self%own(n))
+IF(ASSOCIATED(self%own))THEN
+  CALL oft_dev_delete(self%dev_own)
+  DEALLOCATE(self%own)
+END IF
+ALLOCATE(self%own(4*((n+3)/4))) ! Size for a device copy must be a multiple of 4
 self%own=1_c_int8_t
 DO i=1,self%nbe
   IF(.NOT.self%leo(i))self%own(self%lbe(i))=0_c_int8_t
@@ -324,6 +329,19 @@ END IF
 IF(.NOT.self%full)c=oft_mpi_sum(c)
 DEBUG_STACK_POP
 end function global_reduction_c8
+!---------------------------------------------------------------------------------
+!> Can stitching with a given seam change any values?
+!!
+!! Seams also list boundary elements that are not linked to others, eg. those on the surface of
+!! the mesh. If the local mesh is complete and has no periodic links there is nothing to do.
+!! Otherwise other processes may expect data, so all have to take part.
+!---------------------------------------------------------------------------------
+FUNCTION oft_stitch_active(self) RESULT(active)
+TYPE(oft_seam), INTENT(in) :: self !< Seam structure
+LOGICAL :: active !< Stitching is needed?
+active=(.NOT.self%skip).AND.(self%nbe>0)
+IF(active.AND.self%full)active=(self%kle(1)>self%kle(0))
+END FUNCTION oft_stitch_active
 !---------------------------------------------------------------------------------
 !> Build the scatter plan and combination lists used by global stitching
 !!
@@ -777,9 +795,10 @@ end subroutine oft_stitch_check
 !> Release the index data and stitching plan of a seam
 !---------------------------------------------------------------------------------
 subroutine destory_seam(self)
-type(oft_seam), intent(inout) :: self
+type(oft_seam), target, intent(inout) :: self
 DEBUG_STACK_PUSH
 IF(ASSOCIATED(self%leo))DEALLOCATE(self%leo)
+CALL oft_dev_delete(self%dev_own)
 IF(ASSOCIATED(self%own))DEALLOCATE(self%own)
 self%nown=-1
 IF(ASSOCIATED(self%be))DEALLOCATE(self%be)

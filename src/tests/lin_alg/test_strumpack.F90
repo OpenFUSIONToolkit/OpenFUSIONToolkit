@@ -18,6 +18,11 @@
 !! Solver options are set directly or read from XML (`use_xml`), in which case
 !! the parsed options are also written to the results file.
 !!
+!! With offload enabled (`use_gpu` runtime option) factorizations use the GPU, if supported and
+!! requested for the solver (`solver_gpu`).
+!! Small values on the diagonal (`diag`) without row permutation (`row_perm=F`) give inaccurate
+!! factors, for which a warning is expected.
+!!
 !! @authors Chris Hansen
 !! @date October 2026
 !! @ingroup testing
@@ -34,9 +39,13 @@ INTEGER(i4) :: comp_type = -1
 INTEGER(i4) :: leaf_size = -1
 INTEGER(i4) :: min_sep_size = -1
 REAL(r8) :: comp_rel_tol = -1.d0
+REAL(r8) :: diag = 4.d0
 LOGICAL :: use_xml = .FALSE.
+LOGICAL :: row_perm = .TRUE.
+LOGICAL :: verbose = .FALSE.
+LOGICAL :: solver_gpu = .FALSE.
 NAMELIST/test_strumpack_options/nsize,comp_type,leaf_size,min_sep_size, &
-  comp_rel_tol,use_xml
+  comp_rel_tol,use_xml,diag,row_perm,verbose,solver_gpu
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
@@ -47,6 +56,12 @@ CLOSE(io_unit)
 #if !defined( HAVE_STRUMPACK )
 WRITE(*,*)'SKIP TEST'
 CALL oft_finalize
+#endif
+#if !defined( HAVE_STRUMPACK_GPU )
+IF(oft_env%use_gpu)THEN
+  WRITE(*,*)'SKIP TEST'
+  CALL oft_finalize
+END IF
 #endif
 CALL test_solve()
 !---Finalize enviroment
@@ -76,7 +91,10 @@ IF(use_xml)THEN
   CALL linv%setup_from_xml(solver_node)
 ELSE
   linv%package='strumpack'
+  linv%row_perm=row_perm
 #ifdef HAVE_STRUMPACK
+  linv%strumpack_struct%verbose=verbose
+  IF(solver_gpu)linv%strumpack_struct%use_gpu=.TRUE. ! Otherwise keep the default
   linv%strumpack_struct%comp_type=comp_type
   linv%strumpack_struct%leaf_size=leaf_size
   linv%strumpack_struct%min_sep_size=min_sep_size
@@ -124,6 +142,7 @@ IF(oft_env%head_proc)THEN
     WRITE(io_unit,*)linv%strumpack_struct%comp_rel_tol
     WRITE(io_unit,*)linv%strumpack_struct%leaf_size
     WRITE(io_unit,*)linv%strumpack_struct%min_sep_size
+    WRITE(io_unit,*)linv%strumpack_struct%use_gpu
   END IF
 #endif
   CLOSE(io_unit)
@@ -139,6 +158,7 @@ INTEGER(i4), INTENT(in) :: npts
 INTEGER(i4) :: i,j,k,row,nnz
 INTEGER(i4) :: di(9) = [0,-1,1,0,0,-1,1,-1,1], dj(9) = [0,0,0,-1,1,-1,-1,1,1]
 REAL(r8) :: stencil(9) = [4.d0,-1.2d0,-0.8d0,-1.1d0,-0.9d0,-0.1d0,-0.05d0,-0.05d0,-0.1d0]
+stencil(1)=diag
 mat%nr=nsize**2; mat%nc=nsize**2
 mat%nrg=mat%nr; mat%ncg=mat%nc
 ALLOCATE(mat%kr(mat%nr+1),mat%lc(npts*mat%nr),mat%M(npts*mat%nr))

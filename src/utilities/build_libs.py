@@ -595,6 +595,8 @@ def build_cmake_script(mydict,build_debug=False,use_openmp=False,build_python=Fa
         cmake_lines.append("-DOFT_STRUMPACK_ROOT:PATH={0}".format(mydict["STRUMPACK_ROOT"]))
         if "SCALAPACK_ROOT" in mydict:
             cmake_lines.append("-DOFT_SCALAPACK_ROOT:PATH={0}".format(mydict["SCALAPACK_ROOT"]))
+        if "MAGMA_ROOT" in mydict:
+            cmake_lines.append("-DOFT_MAGMA_ROOT:PATH={0}".format(mydict["MAGMA_ROOT"]))
     if tmp_dict['OS_TYPE'] == 'Darwin':
         linker_test_source = """
 program test_program
@@ -638,6 +640,19 @@ mkdir $BUILD_DIR && cd $BUILD_DIR
     # Output
     with open('config_cmake.sh', 'w+') as fid:
         fid.write(string)
+
+
+def find_rocm(name, required):
+    # Find ROCm installation and check for required packages
+    rocm_path = os.environ.get('ROCM_PATH')
+    if not rocm_path:
+        result, errcode = run_command("hipconfig --rocmpath")
+        rocm_path = result.strip() if errcode == 0 else "/opt/rocm"
+    missing = [package for package in required if not os.path.isdir(os.path.join(rocm_path, 'lib', 'cmake', package))]
+    if missing:
+        error_exit('{0} with HIP requires missing ROCm packages: {1}'.format(name, ', '.join(missing)),
+                   ('Searched in "{0}", set ROCM_PATH to use another ROCm installation'.format(rocm_path),))
+    return rocm_path
 
 
 class package:
@@ -1958,8 +1973,69 @@ class SCALAPACK(package):
         self.setup_build_script(build_lines, self.config_dict)
 
 
+class MAGMA(package):
+    def __init__(self, build_openmp, hip_arch, shared_libs=False):
+        self.name = "MAGMA"
+        self.url = "https://icl.utk.edu/projectsfiles/magma/downloads/magma-2.10.0.tar.gz"
+        self.build_openmp = build_openmp
+        self.hip_arch = hip_arch
+        self.shared_libs = shared_libs
+        # Many kernels for each GPU type
+        self.build_timeout = 60*len(hip_arch.split(','))
+
+    def setup(self, config_dict):
+        self.config_dict = config_dict.copy()
+        self.setup_root_struct()
+        self.config_dict['MAGMA_LIBS'] = "-lmagma"
+        # Installation check files
+        lib_ext = self.config_dict['DYN_EXT'] if self.shared_libs else '.a'
+        self.install_chk_files = [
+            os.path.join(self.config_dict['MAGMA_LIB'], 'libmagma'+lib_ext),
+            os.path.join(self.config_dict['MAGMA_INCLUDE'], 'magma_v2.h'),
+            os.path.join(self.config_dict['MAGMA_INCLUDE'], 'magma_config.h')
+        ]
+        return self.config_dict
+
+    def setup_build(self):
+        if ver_lt(self.config_dict.get('CMAKE_VERSION','0.0'),"3.21"):
+            error_exit('CMAKE >= 3.21 required for MAGMA', ('Update or retry with "--build_cmake=1" to build a compatible version',))
+        rocm_path = find_rocm(self.name, ('hip', 'hipblas', 'hipsparse', 'rocblas'))
+        # GPU_TARGETS (used by HIP's CMake package) selects the GPU types. MAGMA's own GPU_TARGET is not used for
+        # compiling, and without GPU_TARGETS the GPUs of the build machine are used
+        cmake_options = [
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DMAGMA_ENABLE_HIP:BOOL=ON",
+            "-DMAGMA_ENABLE_CUDA:BOOL=OFF",
+            "-DUSE_FORTRAN:BOOL=OFF",
+            '-DGPU_TARGET:STRING="{0}"'.format(self.hip_arch.replace(',', ';')),
+            '-DGPU_TARGETS:STRING="{0}"'.format(self.hip_arch.replace(',', ';')),
+            "-DCMAKE_PREFIX_PATH:PATH={0}".format(rocm_path),
+            '-DCMAKE_POSITION_INDEPENDENT_CODE:BOOL=ON',
+            '-DBUILD_SHARED_LIBS:BOOL={0}'.format('ON' if self.shared_libs else 'OFF')
+        ]
+        if not self.build_openmp:
+            cmake_options.append("-DCMAKE_DISABLE_FIND_PACKAGE_OpenMP:BOOL=ON")
+        if "LAPACK_LIB_PATH" in self.config_dict:
+            cmake_options.append('-DLAPACK_LIBRARIES:STRING="{LAPACK_LIB_PATH};{BLAS_LIB_PATH}"')
+        build_lines = [
+            "rm -rf build_dir",
+            "mkdir build_dir",
+            "cd build_dir",
+            # All sources are compiled as HIP code
+            "export CC={0}".format(os.path.join(rocm_path, 'lib', 'llvm', 'bin', 'clang')),
+            "export CXX={0}".format(os.path.join(rocm_path, 'lib', 'llvm', 'bin', 'clang++')),
+            "{CMAKE} " + " ".join(cmake_options) + " ..",
+            "make -j{MAKE_THREADS} magma",  # Skip tests and sparse library
+            # The install target requires the sparse library
+            "mkdir -p {MAGMA_LIB} {MAGMA_INCLUDE}",
+            "cp -P lib/libmagma.* {MAGMA_LIB}",
+            "cp ../include/*.h include/magma_config.h {MAGMA_INCLUDE}"
+        ]
+        self.setup_build_script(build_lines, self.config_dict)
+
+
 class STRUMPACK(package):
-    def __init__(self, build_openmp, with_mpi=False, comp_wrapper=False, shared_libs=False):
+    def __init__(self, build_openmp, with_mpi=False, comp_wrapper=False, shared_libs=False, hip_arch=None, with_magma=False):
         self.name = "STRUMPACK"
         self.url = "https://github.com/pghysels/STRUMPACK/archive/refs/tags/v8.1.0.tar.gz"
         self.build_dir = "STRUMPACK-8.1.0"
@@ -1967,6 +2043,8 @@ class STRUMPACK(package):
         self.with_mpi = with_mpi
         self.comp_wrapper = comp_wrapper
         self.shared_libs = shared_libs
+        self.hip_arch = hip_arch
+        self.with_magma = with_magma
 
     def setup(self, config_dict):
         self.config_dict = config_dict.copy()
@@ -1987,13 +2065,12 @@ class STRUMPACK(package):
     def setup_build(self):
         if ver_lt(self.config_dict.get('CMAKE_VERSION','0.0'),"3.21"):
             error_exit('CMAKE >= 3.21 required for STRUMPACK', ('Update or retry with "--build_cmake=1" to build a compatible version',))
-        # Local build (optionally with MPI using ScaLAPACK), all GPU and optional TPLs disabled
+        # Local build (optionally with MPI using ScaLAPACK, and with HIP for AMD GPUs), other GPU and optional TPLs disabled
         cmake_options = [
             "-DCMAKE_INSTALL_PREFIX:PATH={STRUMPACK_ROOT}",
             "-DCMAKE_INSTALL_LIBDIR=lib",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DSTRUMPACK_USE_CUDA:BOOL=OFF",
-            "-DSTRUMPACK_USE_HIP:BOOL=OFF",
             "-DSTRUMPACK_USE_SYCL:BOOL=OFF",
             "-DTPL_ENABLE_SLATE:BOOL=OFF",
             "-DTPL_ENABLE_PARMETIS:BOOL=OFF",
@@ -2003,7 +2080,6 @@ class STRUMPACK(package):
             "-DTPL_ENABLE_BPACK:BOOL=OFF",
             "-DTPL_ENABLE_ZFP:BOOL=OFF",
             "-DTPL_ENABLE_SZ3:BOOL=OFF",
-            "-DTPL_ENABLE_MAGMA:BOOL=OFF",
             "-DTPL_ENABLE_KBLAS:BOOL=OFF",
             "-DTPL_ENABLE_MATLAB:BOOL=OFF",
             # STRUMPACK's bundled (Fortran) minimum degree ordering defines genmmd_, which SuperLU also defines
@@ -2014,6 +2090,41 @@ class STRUMPACK(package):
             # 72 columns. STRUMPACK itself only calls their driver ordmmd_.
             '-DCMAKE_Fortran_FLAGS:STRING="-Dgenmmd=spgmmd -Dmmdint=spmint -Dmmdelm=spmelm -Dmmdupd=spmupd -Dmmdnum=spmnum"'
         ]
+        extra_lines = []
+        check_lines = []
+        if self.with_magma:
+            cmake_options += [
+                "-DTPL_ENABLE_MAGMA:BOOL=ON",
+                "-DTPL_MAGMA_PREFIX:PATH={MAGMA_ROOT}"
+            ]
+        else:
+            cmake_options.append("-DTPL_ENABLE_MAGMA:BOOL=OFF")
+        if self.hip_arch:
+            rocm_path = find_rocm(self.name, ('hip', 'hipblas', 'hipsparse', 'rocblas', 'rocprim', 'rocsolver'))
+            cmake_options += [
+                "-DSTRUMPACK_USE_HIP:BOOL=ON",
+                '-DCMAKE_HIP_ARCHITECTURES:STRING="{0}"'.format(self.hip_arch.replace(',', ';')),
+                "-DCMAKE_PREFIX_PATH:PATH={0}".format(rocm_path)
+            ]
+            # STRUMPACK uses the GPU unless told otherwise, but its constructors (with MPI) already look for one and
+            # exit if there is none. Change the default, as OFT selects the GPU itself and enables its use if needed
+            extra_lines = ["sed -i.orig 's/bool use_gpu_ = true;/bool use_gpu_ = false;/' ../src/StrumpackOptions.hpp"]
+            if self.with_magma:
+                extra_lines += [
+                    # Free the factors on the GPU before they are computed again. Otherwise both are stored at the same
+                    # time, and the old ones are used for solves if the new ones no longer fit in GPU memory
+                    "sed -i.orig -e 's/^ *std::vector<std::vector<F_t\\*>> fp(lvls);/dev_factors_.reset(); &/'"
+                    # Print warning for solves on the CPU only once (also fixes builds without MPI)
+                    " -e 's/if (!mpi_rank())/static bool warned = false; if (!std::exchange(warned, true))/'"
+                    " -e 's/^#include <array>/#include <utility>\\n&/' ../src/sparse/fronts/FrontMAGMA.cpp",
+                    # Use the active GPU instead of the first one
+                    "sed -i.orig 's/magma_queue_create_from_hip(0,/"
+                    "magma_queue_create_from_hip([]{{ int d = 0; hipGetDevice(\\&d); return d; }}(),/' ../src/dense/HIPWrapper.cpp"
+                ]
+                # STRUMPACK continues without MAGMA if it is not found
+                check_lines = ["grep -q '^#define STRUMPACK_USE_MAGMA' {STRUMPACK_INCLUDE}/StrumpackConfig.h"]
+        else:
+            cmake_options.append("-DSTRUMPACK_USE_HIP:BOOL=OFF")
         if self.build_openmp:
             cmake_options.append("-DSTRUMPACK_USE_OPENMP:BOOL=ON")
         else:
@@ -2027,6 +2138,11 @@ class STRUMPACK(package):
                 "-DTPL_SCALAPACK_LIBRARIES:PATH={0}".format(os.path.join(self.config_dict['SCALAPACK_LIB'], 'libscalapack.a'))
             ]
             compilers = {'CC': '{MPI_CC}', 'CXX': '{MPI_CXX}', 'FC': '{MPI_FC}'}
+            if self.hip_arch:
+                # HIP sources are not compiled with the MPI compiler wrappers
+                mpi_root = os.path.dirname(os.path.dirname(self.config_dict['MPI_CXX']))
+                mpi_include = self.config_dict.get('MPI_INCLUDE', os.path.join(mpi_root, 'include'))
+                cmake_options.append('-DCMAKE_HIP_FLAGS:STRING="-I{0}"'.format(mpi_include))
         else:
             cmake_options.append("-DSTRUMPACK_USE_MPI:BOOL=OFF")
         if self.shared_libs:
@@ -2054,11 +2170,12 @@ class STRUMPACK(package):
             "cd build_dir",
             "export CC={0}".format(compilers['CC']),
             "export CXX={0}".format(compilers['CXX']),
-            "export FC={0}".format(compilers['FC']),
+            "export FC={0}".format(compilers['FC'])
+        ] + extra_lines + [
             "{CMAKE} " + " ".join(cmake_options) + " ..",
             "make -j{MAKE_THREADS} strumpack",  # Skip tests and examples
             "make install/fast"
-        ]
+        ] + check_lines
         self.setup_build_script(build_lines, self.config_dict)
 
 
@@ -2396,6 +2513,8 @@ group.add_argument("--umfpack_long", action="store_true", default=False, help="U
 group = parser.add_argument_group("STRUMPACK", "STRUMPACK package options")
 group.add_argument("--build_strumpack", default=0, type=int, choices=(0,1), help="Build STRUMPACK library? (default: 0)")
 group.add_argument("--strumpack_mpi", default=0, type=int, choices=(0,1), help="Build STRUMPACK with MPI support (and ScaLAPACK) for distributed factorization? (default: 0)")
+group.add_argument("--strumpack_hip", default=None, type=str, help="Build STRUMPACK with HIP for these types of AMD GPUs, separated by commas (eg. gfx90a,gfx942). Requires ROCm (default: no GPU support)")
+group.add_argument("--strumpack_magma", default=0, type=int, choices=(0,1), help="Build MAGMA for STRUMPACK with HIP, required for solves on the GPU? (default: 0)")
 # Disabled: no install root is passed to CMake, so the library is never enabled
 # group.add_argument("--strumpack_wrapper", action="store_true", default=False, help="STRUMPACK included in compilers")
 #
@@ -2546,7 +2665,14 @@ else:
             if not use_mpi:
                 parser.exit(-1, 'STRUMPACK with MPI requires MPI\n')
             packages.append(SCALAPACK())
-        packages.append(STRUMPACK(options.oft_use_openmp == 1, with_mpi=(options.strumpack_mpi == 1)))
+        if options.strumpack_hip and not re.fullmatch(r'gfx[0-9a-f]+(:[a-z]+[+-])*(,gfx[0-9a-f]+(:[a-z]+[+-])*)*', options.strumpack_hip):
+            parser.exit(-1, 'Invalid value for "--strumpack_hip", use types of AMD GPUs (eg. gfx90a,gfx942)\n')
+        if options.strumpack_magma == 1:
+            if not options.strumpack_hip:
+                parser.exit(-1, '"--strumpack_magma=1" requires "--strumpack_hip"\n')
+            packages.append(MAGMA(options.oft_use_openmp == 1, options.strumpack_hip))
+        packages.append(STRUMPACK(options.oft_use_openmp == 1, with_mpi=(options.strumpack_mpi == 1), hip_arch=options.strumpack_hip,
+                                  with_magma=(options.strumpack_magma == 1)))
 #
 for package in packages:
     config_dict = package.install(config_dict, keep_build_dirs=options.keep_build_dirs)

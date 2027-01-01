@@ -41,7 +41,7 @@ USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_cvector_ptr,
   OFT_CELL_ADJ_POINT, OFT_CELL_ADJ_EDGE, OFT_CELL_ADJ_FACE
 USE oft_native_la, ONLY: oft_native_vector, native_vector_cast, &
   oft_native_matrix, native_matrix_cast, oft_native_submatrix, &
-  partition_graph, native_matrix_setup_full, oft_native_dense_cmatrix
+  partition_graph, native_matrix_setup_full, oft_native_dense_cmatrix, native_vector_setup_local
 USE oft_native_overlap_mod, ONLY: oft_native_overlap, native_overlap_setup, native_overlap_update, &
   native_overlap_gather, native_overlap_scatter, native_overlap_delete, native_overlap_setup_dofs, &
   native_overlap_index, native_overlap_pu_setup
@@ -1791,41 +1791,59 @@ IF(self%warn_once.AND.self%its<=0)THEN
   self%warn_once=.FALSE.
 END IF
 !---
+CALL md%sync_host()
 if(self%down) then ! Down smoother
+  CALL gv%sync_host()
   CALL nk_jacobi_start(u%n,self%df,md%v,gv%v,uv%v,self%p%v)
+  CALL uv%host_changed()
+  CALL self%p%host_changed()
   IF(ASSOCIATED(self%bc))call self%bc%apply(self%p)
   do k=1,self%its
     call self%A%apply(self%p,self%q)
     IF(ASSOCIATED(self%bc))call self%bc%apply(self%q)
+    CALL self%p%sync_host()
+    CALL self%q%sync_host()
     IF(k<self%its)THEN
       CALL nk_jacobi_sweep(u%n,self%df,md%v,self%q%v,gv%v,self%p%v,u=uv%v)
     ELSE ! Last iteration, also save state for up smoother (u and g are final here)
       CALL nk_jacobi_sweep(u%n,self%df,md%v,self%q%v,gv%v,self%p%v,u=uv%v, &
         usave=self%u_save,gsave=self%g_save)
     END IF
+    CALL self%p%host_changed()
     IF(ASSOCIATED(self%bc))call self%bc%apply(self%p)
   end do
+  CALL gv%host_changed()
   IF(self%its<1)THEN
     CALL nk_copy(u%n,uv%v,self%u_save)
     CALL nk_copy(u%n,gv%v,self%g_save)
   END IF
   self%down=.FALSE.
 else ! Up smoother
+  CALL uv%sync_host()
   CALL nk_jacobi_restart(u%n,uv%v,self%u_save,self%g_save,gv%v,self%p%v)
+  CALL gv%host_changed()
+  CALL self%p%host_changed()
   IF(ASSOCIATED(self%bc))call self%bc%apply(self%p)
   !---The update of u with the (BC-applied) correction from step k is deferred into the
   !---sweep of step k+1, which is valid as neither A%apply nor bc%apply(q) touch u
   do k=1,self%its
     call self%A%apply(self%p,self%q)
     IF(ASSOCIATED(self%bc))call self%bc%apply(self%q)
+    CALL self%p%sync_host()
+    CALL self%q%sync_host()
     IF(k==1)THEN
       CALL nk_jacobi_sweep(u%n,self%df,md%v,self%q%v,gv%v,self%p%v)
     ELSE
       CALL nk_jacobi_sweep(u%n,self%df,md%v,self%q%v,gv%v,self%p%v,u=uv%v)
     END IF
+    CALL self%p%host_changed()
     IF(ASSOCIATED(self%bc))call self%bc%apply(self%p)
   end do
-  IF(self%its>0)CALL nk_axpby(u%n,1.d0,1.d0,self%p%v,uv%v)
+  IF(self%its>0)THEN
+    CALL self%p%sync_host()
+    CALL nk_axpby(u%n,1.d0,1.d0,self%p%v,uv%v)
+  END IF
+  CALL uv%host_changed()
   self%down=.TRUE.
 end if
 DEBUG_STACK_POP
@@ -2467,8 +2485,8 @@ IF(self%nlocal>1)THEN
   !---Persistent local vectors for each block
   IF(.NOT.ASSOCIATED(self%ulocs))ALLOCATE(self%ulocs(self%nlocal),self%glocs(self%nlocal))
   DO i=1,self%nlocal
-    CALL bjprecond_local_vec(self%ulocs(i),self%parts(i)%n,self%local_stitch(i))
-    CALL bjprecond_local_vec(self%glocs(i),self%parts(i)%n,self%local_stitch(i))
+    CALL native_vector_setup_local(self%ulocs(i),self%parts(i)%n,self%local_stitch(i))
+    CALL native_vector_setup_local(self%glocs(i),self%parts(i)%n,self%local_stitch(i))
   END DO
   IF(self%update_slice)THEN
     CALL A_native%update_slice
@@ -2531,35 +2549,49 @@ ELSE
   IF(self%boundary_overlap)THEN
     IF(self%update_slice)CALL A_native%update_slice
     !---Setup local vectors
-    CALL bjprecond_local_vec(self%glocs(1),g%n,self%local_stitch(1))
-    CALL bjprecond_local_vec(self%ulocs(1),u%n,self%local_stitch(1))
+    CALL native_vector_setup_local(self%glocs(1),g%n,self%local_stitch(1))
+    CALL native_vector_setup_local(self%ulocs(1),u%n,self%local_stitch(1))
     !---Get local slice for solve
     CALL g%get_local(self%glocs(1)%v)
     CALL u%get_local(self%ulocs(1)%v)
+    CALL self%ulocs(1)%host_changed()
     !---Zero source on redundant rows
     IF(ASSOCIATED(A_native%redind))THEN
       DO i=1,A_native%nred
         self%glocs(1)%v(A_native%redind(i))=0.d0
       END DO
     END IF
+    CALL self%glocs(1)%host_changed()
     !---Solve sub-system
     self%solvers(1)%s%A=>self%A
     CALL self%solvers(1)%s%apply(self%ulocs(1),self%glocs(1))
     !---Replace local slice into solution
+    CALL self%ulocs(1)%sync_host()
     CALL u%restore_local(self%ulocs(1)%v)
   ELSE
     IF(self%update_slice)CALL self%alocals(1)%update_slice
     !---Setup local vectors
-    CALL bjprecond_local_vec(self%glocs(1),g%nslice,self%local_stitch(1))
-    CALL bjprecond_local_vec(self%ulocs(1),u%nslice,self%local_stitch(1))
-    !---Get local slice for solve
-    CALL g%get_slice(self%glocs(1)%v)
-    CALL u%get_slice(self%ulocs(1)%v)
-    !---Solve sub-system
+    CALL native_vector_setup_local(self%glocs(1),g%nslice,self%local_stitch(1))
+    CALL native_vector_setup_local(self%ulocs(1),u%nslice,self%local_stitch(1))
     self%solvers(1)%s%A=>self%alocals(1)
-    CALL self%solvers(1)%s%apply(self%ulocs(1),self%glocs(1))
-    !---Replace local slice into solution
-    CALL u%restore_slice(self%ulocs(1)%v)
+    IF((g%nslice==g%n).AND.(g%ng==INT(g%n,i8)))THEN
+      !---Vectors are the same without other processes or periodic entries, so values can stay on the GPU
+      CALL self%glocs(1)%copy(g)
+      CALL self%ulocs(1)%copy(u)
+      CALL self%solvers(1)%s%apply(self%ulocs(1),self%glocs(1))
+      CALL u%copy(self%ulocs(1))
+    ELSE
+      !---Get local slice for solve
+      CALL g%get_slice(self%glocs(1)%v)
+      CALL u%get_slice(self%ulocs(1)%v)
+      CALL self%glocs(1)%host_changed()
+      CALL self%ulocs(1)%host_changed()
+      !---Solve sub-system
+      CALL self%solvers(1)%s%apply(self%ulocs(1),self%glocs(1))
+      !---Replace local slice into solution
+      CALL self%ulocs(1)%sync_host()
+      CALL u%restore_slice(self%ulocs(1)%v)
+    END IF
   END IF
 END IF
 self%update_slice=.FALSE.
@@ -2574,9 +2606,12 @@ IF(self%parts(ii)%n==0)RETURN
 !---Get local slice for solve
 CALL scatter_local(self%bplans(ii),gvals,self%glocs(ii)%v,OFT_SCATTER_INSERT)
 CALL scatter_local(self%bplans(ii),uinit,self%ulocs(ii)%v,OFT_SCATTER_INSERT)
+CALL self%glocs(ii)%host_changed()
+CALL self%ulocs(ii)%host_changed()
 !---Solve sub-system
 self%solvers(ii)%s%A=>self%alocals(ii)
 CALL self%solvers(ii)%s%apply(self%ulocs(ii),self%glocs(ii))
+CALL self%ulocs(ii)%sync_host()
 !---Replace local slice into solution (rows with non-zero weight only); additive
 !   combination is done after all blocks are solved
 IF(.NOT.self%additive)CALL scatter_local(self%bplans(ii),self%ulocs(ii)%v,uvals,OFT_SCATTER_INSERT,reverse=.TRUE.)
@@ -2601,22 +2636,6 @@ SELECT TYPE(solver)
 END SELECT
 IF(ASSOCIATED(solver%pre))CALL bjprecond_set_full_local(solver%pre)
 END SUBROUTINE bjprecond_set_full_local
-!------------------------------------------------------------------------------
-!> Setup a persistent local vector for @ref oft_bjprecond, (re)allocating if needed
-!------------------------------------------------------------------------------
-SUBROUTINE bjprecond_local_vec(vec,n,seam)
-TYPE(oft_native_vector), INTENT(inout) :: vec !< Local vector
-INTEGER(i4), INTENT(in) :: n !< Number of local values
-TYPE(oft_seam), TARGET, INTENT(inout) :: seam !< Local seam for vector
-IF(ASSOCIATED(vec%v))THEN
-  IF(SIZE(vec%v)/=n)DEALLOCATE(vec%v)
-END IF
-IF(.NOT.ASSOCIATED(vec%v))ALLOCATE(vec%v(n))
-vec%n=n
-vec%ng=INT(n,i8)
-vec%nslice=n
-vec%stitch_info=>seam
-END SUBROUTINE bjprecond_local_vec
 !------------------------------------------------------------------------------
 !> Update solver after changing settings/operators
 !!
@@ -2741,8 +2760,8 @@ END IF
 !---Destroy local vectors
 IF(ASSOCIATED(self%ulocs))THEN
   DO i=1,SIZE(self%ulocs)
-    IF(ASSOCIATED(self%ulocs(i)%v))DEALLOCATE(self%ulocs(i)%v)
-    IF(ASSOCIATED(self%glocs(i)%v))DEALLOCATE(self%glocs(i)%v)
+    CALL self%ulocs(i)%delete()
+    CALL self%glocs(i)%delete()
   END DO
   DEALLOCATE(self%ulocs,self%glocs)
 END IF
@@ -2814,8 +2833,8 @@ IF(.NOT.self%initialized)THEN
   IF(ASSOCIATED(pretmp%pre))ALLOCATE(self%solvers(1)%s%pre, source=pretmp%pre)
   ALLOCATE(self%sub_seam,self%usub,self%gsub)
   self%sub_seam%skip=.TRUE.
-  CALL bjprecond_local_vec(self%usub,self%ovl%n,self%sub_seam)
-  CALL bjprecond_local_vec(self%gsub,self%ovl%n,self%sub_seam)
+  CALL native_vector_setup_local(self%usub,self%ovl%n,self%sub_seam)
+  CALL native_vector_setup_local(self%gsub,self%ovl%n,self%sub_seam)
   self%update_slice=.FALSE.
 ELSE IF(self%update_slice)THEN
   CALL native_overlap_update(self%ovl)
@@ -2827,8 +2846,11 @@ CALL u%borrow_local(uvals,OFT_ACCESS_READWRITE)
 CALL g%borrow_local(gvals,OFT_ACCESS_READ)
 CALL native_overlap_gather(self%ovl,gvals,self%gsub%v)
 CALL native_overlap_gather(self%ovl,uvals,self%usub%v)
+CALL self%gsub%host_changed()
+CALL self%usub%host_changed()
 self%solvers(1)%s%A=>self%ovl%amat
 CALL self%solvers(1)%s%apply(self%usub,self%gsub)
+CALL self%usub%sync_host()
 CALL native_overlap_scatter(self%ovl,self%usub%v,uvals,self%additive,weighted=self%weighted)
 !---Restricted: copies of owned rows are synchronized; additive: already consistent
 CALL u%release_local(uvals,OFT_ACCESS_READWRITE,sync=(.NOT.self%additive))
@@ -2958,9 +2980,9 @@ END DO
 !---Subdomain vectors (no stitching)
 ALLOCATE(self%sub_seam,self%usub,self%gsub,self%usol)
 self%sub_seam%skip=.TRUE.
-CALL bjprecond_local_vec(self%usub,self%ovl%n,self%sub_seam)
-CALL bjprecond_local_vec(self%gsub,self%ovl%n,self%sub_seam)
-CALL bjprecond_local_vec(self%usol,self%ovl%n,self%sub_seam)
+CALL native_vector_setup_local(self%usub,self%ovl%n,self%sub_seam)
+CALL native_vector_setup_local(self%gsub,self%ovl%n,self%sub_seam)
+CALL native_vector_setup_local(self%usol,self%ovl%n,self%sub_seam)
 uskip%n=self%ovl%n
 uskip%stitch_info=>self%sub_seam
 !---Blocks: subdomain rows, submatrix, sub-solver, plan and local vectors
@@ -2979,8 +3001,8 @@ DO i=1,nb
   CALL sort_array(self%parts(i)%v,n)
   ALLOCATE(self%solvers(i)%s, source=pretmp)
   IF(ASSOCIATED(pretmp%pre))ALLOCATE(self%solvers(i)%s%pre, source=pretmp%pre)
-  CALL bjprecond_local_vec(self%ulocs(i),n,self%local_stitch(1))
-  CALL bjprecond_local_vec(self%glocs(i),n,self%local_stitch(1))
+  CALL native_vector_setup_local(self%ulocs(i),n,self%local_stitch(1))
+  CALL native_vector_setup_local(self%glocs(i),n,self%local_stitch(1))
   IF(n==0)CYCLE ! Empty block (no cells): skipped in apply
   CALL self%alocals(i)%setup(self%ovl%amat,uskip,rows=self%parts(i)%v)
   ALLOCATE(wt(n))
@@ -3097,8 +3119,11 @@ INTEGER(i4), INTENT(in) :: ii !< Index of block to solve
 IF(self%parts(ii)%n==0)RETURN
 CALL scatter_local(self%bplans(ii),self%gsub%v,self%glocs(ii)%v,OFT_SCATTER_INSERT)
 CALL scatter_local(self%bplans(ii),self%usub%v,self%ulocs(ii)%v,OFT_SCATTER_INSERT)
+CALL self%glocs(ii)%host_changed()
+CALL self%ulocs(ii)%host_changed()
 self%solvers(ii)%s%A=>self%alocals(ii)
 CALL self%solvers(ii)%s%apply(self%ulocs(ii),self%glocs(ii))
+CALL self%ulocs(ii)%sync_host()
 IF(.NOT.self%additive)CALL scatter_local(self%bplans(ii),self%ulocs(ii)%v,self%usol%v, &
   OFT_SCATTER_INSERT,reverse=.TRUE.)
 END SUBROUTINE apply_cell_block
@@ -3277,7 +3302,7 @@ IF(ASSOCIATED(self%cdofs))THEN
   DEALLOCATE(self%cdofs)
 END IF
 IF(ASSOCIATED(self%usol))THEN
-  IF(ASSOCIATED(self%usol%v))DEALLOCATE(self%usol%v)
+  CALL self%usol%delete()
   DEALLOCATE(self%usol)
 END IF
 IF(ASSOCIATED(self%ovl))THEN
@@ -3292,8 +3317,8 @@ IF(ASSOCIATED(self%ovl))THEN
   DEALLOCATE(self%ovl)
 END IF
 IF(ASSOCIATED(self%usub))THEN
-  IF(ASSOCIATED(self%usub%v))DEALLOCATE(self%usub%v)
-  IF(ASSOCIATED(self%gsub%v))DEALLOCATE(self%gsub%v)
+  CALL self%usub%delete()
+  CALL self%gsub%delete()
   DEALLOCATE(self%usub,self%gsub,self%sub_seam)
 END IF
 CALL bjprecond_delete(self,propogate)
@@ -3321,7 +3346,7 @@ COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: Amat
 DEBUG_STACK_PUSH
 SELECT TYPE(A)
 CLASS IS(oft_native_dense_cmatrix)
-  Amat=>A%M
+  CALL A%borrow_vals(Amat,OFT_ACCESS_READ)
 CLASS DEFAULT
   CALL oft_abort('"A" is not a native dense complex matrix','dense_cbjprecond_setup',__FILE__)
 END SELECT
@@ -3404,6 +3429,10 @@ END DO
 IF(nfail>0)CALL oft_abort('Block inversion failed','dense_cbjprecond_setup',__FILE__)
 self%max_block_size=max_size
 self%initialized=.TRUE.
+SELECT TYPE(A)
+CLASS IS(oft_native_dense_cmatrix)
+  CALL A%release_vals(Amat,OFT_ACCESS_READ)
+END SELECT
 DEBUG_STACK_POP
 END SUBROUTINE dense_cbjprecond_setup
 !------------------------------------------------------------------------------
