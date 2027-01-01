@@ -145,6 +145,18 @@ tokamaker_solve = ctypes_subroutine(oftpy_lib.tokamaker_solve,
 tokamaker_lin_solve = ctypes_subroutine(oftpy_lib.tokamaker_lin_solve,
     [c_void_p, c_char_p])
 
+# tokamaker_newton_setup(tMaker_ptr,setup_time,error_str)
+tokamaker_newton_setup = ctypes_subroutine(oftpy_lib.tokamaker_newton_setup,
+    [c_void_p, c_double_ptr, c_char_p])
+
+# tokamaker_newton_step(tMaker_ptr,error_str)
+tokamaker_newton_step = ctypes_subroutine(oftpy_lib.tokamaker_newton_step,
+    [c_void_p, c_char_p])
+
+# tokamaker_newton_delete(tMaker_ptr,error_str)
+tokamaker_newton_delete = ctypes_subroutine(oftpy_lib.tokamaker_newton_delete,
+    [c_void_p, c_char_p])
+
 # tokamaker_vac_solve(tMaker_ptr,psi_in,rhs_source,error_str)
 tokamaker_vac_solve = ctypes_subroutine(oftpy_lib.tokamaker_vac_solve,
     [c_void_p, ctypes_numpy_array(float64,1), c_double_ptr,  c_char_p])

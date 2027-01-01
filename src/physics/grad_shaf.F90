@@ -2056,14 +2056,15 @@ DO j=1,self%isoflux_ntargets
   CALL bmesh_findcell(device%fe_rep%mesh,cells((j-1)*2+1),self%isoflux_targets(1:2,j),f)
   CALL psi_eval%interp(cells((j-1)*2+1),f,goptmp,pol_val)
   rhs(j)=pol_val(1)
-  CALL bmesh_findcell(device%fe_rep%mesh,cells((j-1)*2+2),self%isoflux_targets(4:5,j),f)
-  CALL psi_eval%interp(cells((j-1)*2+2),f,goptmp,pol_val)
-  rhs(j)=rhs(j)-pol_val(1)
+  !---Gradient weight at the target point (before `f` is reused for the reference point)
   IF(device%isoflux_grad_wt_lim>0.d0)THEN
     CALL device%fe_rep%mesh%jacobian(cells((j-1)*2+1),f,goptmp,v)
     CALL psi_geval2%interp(cells((j-1)*2+1),f,goptmp,gpsi)
     wt_tmp(j)=SQRT(SUM(gpsi(1:2)**2))
   END IF
+  CALL bmesh_findcell(device%fe_rep%mesh,cells((j-1)*2+2),self%isoflux_targets(4:5,j),f)
+  CALL psi_eval%interp(cells((j-1)*2+2),f,goptmp,pol_val)
+  rhs(j)=rhs(j)-pol_val(1)
 END DO
 roffset=self%isoflux_ntargets
 coffset=2*self%isoflux_ntargets
@@ -2328,6 +2329,43 @@ CALL psi_geval%delete
 CALL psi_geval2%delete
 end subroutine gs_fit_isoflux
 !------------------------------------------------------------------------------
+!> Resolve conflicting global targets, as at the start of @ref gs_solve
+!!
+!! Targets that conflict with a target of higher priority are dropped from `equil`, with a warning. The pressure
+!! targets have the priority Ip ratio, axis pressure, diamagnetic flux, stored energy, and any of them drops an R0
+!! target. With hard targets, isoflux or flux targets drop a Z0 target. Used by the nonlinear solve and by the
+!! Newton linearization (@ref oft_gs_newton::gs_newton_step "gs_newton_step"), so both apply the same targets.
+!------------------------------------------------------------------------------
+subroutine gs_resolve_targets(device,equil)
+class(gs_factory), intent(in) :: device !< G-S factory/device object
+class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
+IF(equil%R0_target>0.d0)THEN
+  IF((equil%estore_target>0.d0).OR.(equil%dflux_target>-1.d98).OR.(equil%pax_target>0.d0).OR.(equil%Ip_ratio_target>-1.d98))THEN
+    CALL oft_warn("Conflicting pressure targets specified, ignoring R0_target")
+    equil%R0_target=-1.d0
+  END IF
+END IF
+IF((equil%estore_target>0.d0).AND.((equil%dflux_target>-1.d98).OR.(equil%pax_target>0.d0).OR.(equil%Ip_ratio_target>-1.d98)))THEN
+  CALL oft_warn("Conflicting pressure targets specified, ignoring estore_target")
+  equil%estore_target=-1.d0
+END IF
+IF((equil%dflux_target>-1.d98).AND.((equil%pax_target>0.d0).OR.(equil%Ip_ratio_target>-1.d98)))THEN
+  CALL oft_warn("Conflicting pressure targets specified, ignoring dflux_target")
+  equil%dflux_target=-1.d99
+END IF
+IF((equil%pax_target>0.d0).AND.(equil%Ip_ratio_target>-1.d98))THEN
+  CALL oft_warn("Conflicting pressure targets specified, ignoring pax_target")
+  equil%pax_target=-1.d0
+END IF
+IF((equil%Z0_target>-1.d98).AND.ALL(device%target_weights<0.d0))THEN
+  IF(equil%isoflux_ntargets>0.OR.equil%flux_ntargets>0)THEN
+    CALL oft_warn("Z0_target and isoflux_targets specified, ignoring Z0_target")
+    equil%Z0_target=-1.d99
+    equil%vcontrol_val=0.d0
+  END IF
+END IF
+end subroutine gs_resolve_targets
+!------------------------------------------------------------------------------
 !> Compute Grad-Shafranov solution for current flux function definitions and targets
 !------------------------------------------------------------------------------
 subroutine gs_solve(self,equil,ierr)
@@ -2514,31 +2552,7 @@ pnormp = equil%p_scale
 R0_in = equil%o_point(1)
 Z0_in = equil%o_point(2)
 cell=0
-IF(equil%R0_target>0.d0)THEN
-  IF((equil%estore_target>0.d0).OR.(equil%dflux_target>-1.d98).OR.(equil%pax_target>0.d0).OR.(equil%Ip_ratio_target>-1.d98))THEN
-    CALL oft_warn("Conflicting pressure targets specified, ignoring R0_target")
-    equil%R0_target=-1.d0
-  END IF
-END IF
-IF((equil%estore_target>0.d0).AND.((equil%dflux_target>-1.d98).OR.(equil%pax_target>0.d0).OR.(equil%Ip_ratio_target>-1.d98)))THEN
-  CALL oft_warn("Conflicting pressure targets specified, ignoring estore_target")
-  equil%estore_target=-1.d0
-END IF
-IF((equil%dflux_target>-1.d98).AND.((equil%pax_target>0.d0).OR.(equil%Ip_ratio_target>-1.d98)))THEN
-  CALL oft_warn("Conflicting pressure targets specified, ignoring dflux_target")
-  equil%dflux_target=-1.d99
-END IF
-IF((equil%pax_target>0.d0).AND.(equil%Ip_ratio_target>-1.d98))THEN
-  CALL oft_warn("Conflicting pressure targets specified, ignoring pax_target")
-  equil%pax_target=-1.d0
-END IF
-IF((equil%Z0_target>-1.d98).AND.ALL(self%target_weights<0.d0))THEN
-  IF(equil%isoflux_ntargets>0.OR.equil%flux_ntargets>0)THEN
-    CALL oft_warn("Z0_target and isoflux_targets specified, ignoring Z0_target")
-    equil%Z0_target=-1.d99
-    equil%vcontrol_val=0.d0
-  END IF
-END IF
+CALL gs_resolve_targets(self,equil)
 NULLIFY(saddle_save)
 IF(((equil%R0_target>0.d0).OR.(equil%Z0_target>-1.d98)).AND.ALL(self%target_weights>0.d0))THEN
   IF(equil%saddle_ntargets>0)THEN
@@ -3380,6 +3394,8 @@ SELECT CASE(ierr)
     err_reason='Toroidal flux map update failed'
   CASE(-10)
     err_reason='Non-finite state or failed flux function update'
+  CASE(-11)
+    err_reason='Configuration not supported by the Newton linearization'
   CASE DEFAULT
     err_reason='Unknown reason'
 END SELECT

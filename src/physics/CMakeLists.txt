@@ -19,6 +19,7 @@ set( OBJS
   grad_shaf_util.F90
   grad_shaf_fit.F90
   grad_shaf_td.F90
+  grad_shaf_newton.F90
   thin_wall.F90
   thin_wall_solvers.F90
   thin_wall_hodlr.F90
