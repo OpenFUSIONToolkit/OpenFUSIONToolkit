@@ -42,7 +42,7 @@ def run_sph_case(mesh_resolution,fe_order,mp_q):
     mygs.settings.nl_tol = 1.E-12
     mygs.settings.maxits = 100
     # No under-relaxation of the nonlinear iteration
-    mygs.urf = 0.0
+    mygs.settings.urf = 0.0
     mygs.update_settings()
     mygs.init_psi()
     try:
