@@ -10,14 +10,16 @@ test_dir = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(os.path.abspath(os.path.join(test_dir, '..')))
 from oft_testing import run_OFT
 
-LU_solvers = (1,2,3,4,5,6)
+# LU packages: 1 SuperLU, 2 SuperLU-DIST, 3 MUMPS, 4 UMFPACK, 5 MKL, 6 STRUMPACK, 7 LAPACK, 8 cuDSS
+cudss = pytest.param(8, marks=pytest.mark.gpu)
+LU_solvers = (1,2,3,4,5,6,cudss)
 dist_LU_solvers = (2,3,6)
 # ILU packages: 0 native ILU(0), 1 SuperLU ILUTP (default options), 5 MKL ILU(0)
 ILU_solvers = (0,1,5)
-FP32_LU_solvers = (1,2,7)
+FP32_LU_solvers = (1,2,7,cudss)
 # FP32 ILU packages: 0 native ILU(0), 1 SuperLU ILUTP (skipped without single-precision SuperLU)
 FP32_ILU_solvers = (0,1)
-row_perm_LU_solvers = (2,3,5,6)
+row_perm_LU_solvers = (2,3,5,6,cudss)
 
 # Basic template for input file
 oft_in_template = """

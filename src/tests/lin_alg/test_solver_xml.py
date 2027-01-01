@@ -40,7 +40,7 @@ xml_template = """
 
 # Common setup function and process handling
 def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1, direct_ilu=False, expect_abort=None,
-              superlu=False, superlu_single=False):
+              superlu=False, superlu_single=False, cudss=False):
     os.chdir(test_dir)
     petsc_flag=('T' if petsc else 'F')
     nbase = 3
@@ -48,12 +48,12 @@ def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1,
         nbase = 2 # Distribute finest level for MPI runs
     with open('oft.in','w+') as fid:
         fid.write(oft_in_template.format(petsc_flag,nbase,ppn))
-        if cell_parts > 0 or test_type != 1 or direct_ilu or superlu or superlu_single:
+        if cell_parts > 0 or test_type != 1 or direct_ilu or superlu or superlu_single or cudss:
             direct_ilu_flag = 'T' if direct_ilu else 'F'
             superlu_flag = 'T' if superlu else 'F'
             superlu_single_flag = 'T' if superlu_single else 'F'
-            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n test_type={1}\n direct_ilu={2}\n need_superlu={3}\n need_superlu_single={4}\n/\n".format(
-                cell_parts, test_type, direct_ilu_flag, superlu_flag, superlu_single_flag))
+            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n test_type={1}\n direct_ilu={2}\n need_superlu={3}\n need_superlu_single={4}\n need_cudss={5}\n/\n".format(
+                cell_parts, test_type, direct_ilu_flag, superlu_flag, superlu_single_flag, 'T' if cudss else 'F'))
     if direct_ilu:
         return run_OFT("./test_solver_xml oft.in", nprocs, 60, expect_abort=expect_abort)
     with open('oft_in.xml','w+') as fid:
@@ -623,6 +623,35 @@ def test_gmres_native_lu_single_prec():
     iteration_count = 69
     converged_error = 5.1147216970434615
     assert xml_setup(xml_file, petsc=False)
+    assert validate_result(iteration_count, converged_error)
+
+#============================================================================
+# cuDSS from XML, directly as the preconditioner (exact, so one iteration in double precision and
+# with refinement) and inside block-Jacobi, with the iteration count of the LAPACK test above
+@pytest.mark.gpu
+@pytest.mark.parametrize("single_prec,iter_refine", (("F", "F"), ("T", "F"), ("T", "T")))
+@pytest.mark.parametrize("pre_type", ("direct", "block_jacobi"))
+def test_gmres_cudss(pre_type, single_prec, iter_refine):
+    '''Native LU solver with the cuDSS package and its options read from XML.'''
+    lu_xml = """type="lu">
+                <package>cudss</package>
+                <single_prec>{0}</single_prec>
+                <cudss><iter_refine>{1}</iter_refine><verbose>T</verbose></cudss>""".format(single_prec, iter_refine)
+    if pre_type == "direct":
+        pre_xml = "<pre {0}</pre>".format(lu_xml)
+        iteration_count = 1
+    else:
+        pre_xml = "<pre type=\"block_jacobi\"><nlocal>4</nlocal><solver {0}</solver></pre>".format(lu_xml)
+        iteration_count = 69
+    xml_file = """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        {0}
+    </solver>
+    """.format(pre_xml)
+    converged_error = 5.1147216970434615
+    assert xml_setup(xml_file, petsc=False, cudss=True)
     assert validate_result(iteration_count, converged_error)
 
 #============================================================================

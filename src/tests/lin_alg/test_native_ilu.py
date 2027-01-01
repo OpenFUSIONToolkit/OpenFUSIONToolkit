@@ -78,8 +78,8 @@ def test_ilu_local():
     '''ILU(0) on matrices built directly: one application solves banded systems with no dropped fill
     to round-off (ILU(0) is then the exact LU factorization), refactoring after value changes and after
     switching to matrices with a different pattern or size (detected automatically, or requested with
-    update(new_pattern=.TRUE.)), matrices without a pattern whose structure is rebuilt in place with
-    the same size (detected from the structure itself on update() without new_pattern), matrices
+    update(full_update=.TRUE.)), matrices without a pattern whose structure is rebuilt in place with
+    the same size (detected from the structure itself on update() without full_update), matrices
     without a global size (nrg=0, factored as local), sign-preserving replacement of small and zero
     pivots (checked against
     the solution with the replaced pivot), the diagonal shift (exact solve of the shifted matrix),
@@ -197,7 +197,7 @@ def test_ilu_superlu():
     LU (residual at round-off where ILU(0) is not), also for several right hand sides and matrices
     without a pattern, and does not modify the matrix values; refactoring after value changes and
     after changes of the numerical options reuses the column permutation and elimination tree and
-    matches a new factorization bitwise; pattern and size changes, update(new_pattern=.TRUE.) and
+    matches a new factorization bitwise; pattern and size changes, update(full_update=.TRUE.) and
     column permutation changes redo the symbolic setup; zero pivots are replaced and counted; copies
     of a factored solver factor anew and are deleted independently (no shared SuperLU factors); a
     matrix without a pattern rebuilt in place with the same size is refactored with a new symbolic
@@ -226,7 +226,7 @@ def test_ilu_superlu_fp32():
     it agrees with the double-precision ILUTP to FP32 round-off with the same fill; scaling the matrix
     by a power of 2 far below the FP32 range scales the solution exactly (the matrix is divided by its
     largest magnitude before the FP32 conversion); refactoring after value and option changes matches
-    a new FP32 factorization bitwise; pattern and size changes and update(new_pattern=.TRUE.) redo the
+    a new FP32 factorization bitwise; pattern and size changes and update(full_update=.TRUE.) redo the
     symbolic setup; several right hand sides (outside the FP32 range, and zero) are solved together;
     zero pivots are replaced and counted; the precision can be changed after deleting the solver; and
     copies of a factored solver factor anew and are deleted independently. Skipped without the
@@ -242,6 +242,34 @@ def test_ilu_mkl():
     factor anew instead of sharing the MKL factors (deleting the original leaves the copy usable),
     and matrices without a pattern, also rebuilt in place with the same size. Skipped without MKL.'''
     assert run_ilu(1, 10) is not None
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("nthreads", (1, 4))
+def test_lu_cudss(nthreads):
+    '''Direct LU solver with cuDSS ("cudss" package) on matrices built directly: solves to round-off after
+    value changes (with the existing analysis), and after pattern or size changes that are not announced;
+    1 to 5 right hand sides; without row permutation, for a matrix that needs row exchanges, and if the
+    entries that need them move; rows with very different units; very large but accurate solutions of a
+    nearly singular matrix; the solution stays that of the factored matrix if the matrix changes without
+    an update; solutions are refined if pivots were replaced; FP32 factors are refined to double
+    precision, also for values outside the FP32 range, and solutions for which this fails are reported;
+    copies of a factored solver factor anew and are deleted independently; the package can be changed to
+    and from "lapack"; and solvers can be used by several threads at once. Skipped without cuDSS.'''
+    assert run_ilu(1, 12, nthreads) is not None
+
+@pytest.mark.gpu
+def test_lu_cudss_singular():
+    '''cuDSS replaces small pivots instead of reporting a singular matrix. A solve with the (singular)
+    Laplacian with natural boundary conditions must stop with a clear message. Skipped without cuDSS.'''
+    write_input(1, 13)
+    assert run_OFT("./test_native_ilu", 1, 60, expect_abort='matrix is singular')
+
+@pytest.mark.gpu
+def test_lu_cudss_no_gpu():
+    '''The "cudss" package stops with a clear message if there is no GPU (hidden from CUDA here, so this
+    also runs on hosts without one). Skipped without cuDSS.'''
+    write_input(1, 12)
+    assert run_OFT("CUDA_VISIBLE_DEVICES= ./test_native_ilu", 1, 60, expect_abort='no NVIDIA GPU available')
 
 def test_ilu_compare():
     '''Comparison harness for native ILU(0) and SuperLU ILUTP at drop tolerances 1E-2, 1E-3 and 1E-4

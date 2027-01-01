@@ -49,8 +49,9 @@ INTEGER(i4) :: test_type=1
 LOGICAL :: direct_ilu=.FALSE.
 LOGICAL :: need_superlu=.FALSE.
 LOGICAL :: need_superlu_single=.FALSE.
+LOGICAL :: need_cudss=.FALSE.
 TYPE(oft_fem_cell_overlap), TARGET :: cbld
-NAMELIST/test_solver_xml_options/cell_parts,test_type,direct_ilu,need_superlu,need_superlu_single
+NAMELIST/test_solver_xml_options/cell_parts,test_type,direct_ilu,need_superlu,need_superlu_single,need_cudss
 TYPE(multigrid_mesh), TARGET :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
 TYPE(oft_lag_zerob), TARGET :: lag_zerob
@@ -67,6 +68,12 @@ IF(need_superlu.OR.need_superlu_single)THEN
 END IF
 #elif !defined( HAVE_SUPERLU_SINGLE )
 IF(need_superlu_single)THEN
+  WRITE(*,*)'SKIP TEST'
+  CALL oft_finalize
+END IF
+#endif
+#if !defined( HAVE_CUDSS )
+IF(need_cudss)THEN
   WRITE(*,*)'SKIP TEST'
   CALL oft_finalize
 END IF

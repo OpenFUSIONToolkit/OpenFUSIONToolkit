@@ -15,6 +15,7 @@
 !! - "mumps": MUMPS
 !! - "strumpack": STRUMPACK
 !! - "mkl": PARDISO (MKL interface)
+!! - "cudss": cuDSS (NVIDIA GPUs)
 !!
 !! Incomplete LU solves (@ref oft_ilusolver), available packages:
 !! - "native": ILU(0) with the native kernels of @ref oft_native_kernels (default without MKL)
@@ -216,6 +217,36 @@ TYPE :: strumpack_struc
   INTEGER(i4), POINTER, DIMENSION(:) :: lc => NULL() !< Column indices (0-based indices)
 END TYPE strumpack_struc
 !------------------------------------------------------------------------------
+!> NVIDIA cuDSS solver information
+!!
+!! The factors, and copies of the matrix and right hand sides, are held on the GPU by the
+!! cuDSS interface (`cudss_bridge.c`). As for @ref superlu_ilu_struc, the handle cannot be
+!! copied: it is only used and freed by the structure that created it (identified by its
+!! address in `owner`), and a copy of a solver starts again without one.
+!!
+!! @note A refactorization with the same non-zero pattern (`update(.FALSE.)`) reuses the
+!! ordering of the last full factorization, and its row permutation if there is one. Rows
+!! and columns are always scaled anew. cuDSS only pivots within blocks: if pivots are too
+!! small and `row_perm` is set, the analysis is repeated with a row permutation (matching and
+!! scaling), which is then kept until the next full factorization or until more pivots are too
+!! small with it than at first. A full factorization is also performed automatically if the
+!! non-zero pattern or `row_perm` has changed since the last factorization.
+!!
+!! @note In double precision, solutions are refined if pivots were replaced, even without
+!! `iter_refine` (as PARDISO does).
+!------------------------------------------------------------------------------
+TYPE :: cudss_struc
+  LOGICAL :: verbose = .FALSE. !< Print factor size, memory use and times?
+  LOGICAL :: warned = .FALSE. !< Inaccurate solution reported since the last factorization?
+  INTEGER(i4) :: nreplaced = 0 !< Number of pivots replaced in the last factorization
+  !> Values of the last factored matrix (the matrix may be changed without a new factorization) [nnz]
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: vals
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: row_scale !< Scale factors for rows of the last factored matrix [nr]
+  REAL(r8), ALLOCATABLE, DIMENSION(:) :: col_scale !< Scale factors for columns of the last factored matrix [nr]
+  TYPE(C_PTR) :: f_factors = C_NULL_PTR !< cuDSS solver handle
+  TYPE(C_PTR) :: owner = C_NULL_PTR !< Address of the structure that created `f_factors`
+END TYPE cudss_struc
+!------------------------------------------------------------------------------
 !> Pardiso solver information
 !------------------------------------------------------------------------------
 TYPE :: pardiso_struc
@@ -294,6 +325,7 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_lusolver
   LOGICAL :: distributed = .FALSE.
   !> Permute rows to place large entries on the diagonal before factorization ("superd" [MC64],
   !! "strumpack" [MC64 matching and scaling], "mkl" [weighted matching and scaling, `iparm(11)` and `iparm(13)`],
+  !! "cudss" [matching and scaling, only if pivots are too small without it],
   !! and "mumps" [`ICNTL(6)`] only).
   !! Disabling the row permutation is often advantageous when the solver is used as a preconditioner.
   LOGICAL(kind=c_bool) :: row_perm = .TRUE.
@@ -317,6 +349,10 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_lusolver
 #endif
 #ifdef HAVE_MUMPS
   TYPE(DMUMPS_STRUC) :: mumps_struct !< MUMPS solver information
+#endif
+#ifdef HAVE_CUDSS
+  TYPE(cudss_struc) :: cudss_struct !< cuDSS solver information
+  TYPE(lu_symbolic_key), PRIVATE :: cudss_key !< Matrix structure the cuDSS analysis was done for
 #endif
   TYPE(lu_dist_struc) :: dist !< Distributed matrix information
   !> Submatrix of locally-owned rows/columns, factored in place of the full local matrix
@@ -361,7 +397,7 @@ END TYPE oft_lusolver
 !! initialized (delete it first).
 !!
 !! The symbolic setup (and for "super" the column ordering) is redone on first use,
-!! on `update(new_pattern=.TRUE.)`, whenever the non-zero pattern or size of the
+!! on `update(full_update=.TRUE.)`, whenever the non-zero pattern or size of the
 !! matrix changes (for matrices without a pattern object, whenever the contents of
 !! their row pointer or column list change) and when `package` is changed, which also
 !! frees the storage of the previous package; the numerical factorization is redone
@@ -400,7 +436,7 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_ilusolver
   !! used when called outside of a parallel region and when the level structure of the
   !! matrix makes it worthwhile (see @ref oft_native_kernels_base::native_ilu_sched_build
   !! "native_ilu_sched_build"). Disabling takes effect at the next application;
-  !! enabling at the next symbolic setup (eg. `update(new_pattern=.TRUE.)`), where the
+  !! enabling at the next symbolic setup (eg. `update(full_update=.TRUE.)`), where the
   !! schedules are fetched (only when more than one thread is available).
   LOGICAL :: threaded = .TRUE.
   !> Drop tolerance ("super" only, SuperLU `ILU_DropTol`): entries of the factors smaller
@@ -782,6 +818,72 @@ INTERFACE
   INTEGER(c_int), INTENT(inout) :: info !< Solver return status (not currently used)
   END SUBROUTINE oft_umfpack_dgssv
 #endif
+#ifdef HAVE_CUDSS
+!------------------------------------------------------------------------------
+!> Interface to double-precision sparse LU factorization from NVIDIA cuDSS
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_cudss_dgssv(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb, &
+    f_factors,refine,row_perm,node_rank,info) BIND(C,NAME="oft_cudss_dgssv_c")
+  IMPORT c_int, c_double, c_ptr
+  INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> analyze and factor a new matrix,
+  !! 2 -> solve, 3 -> factor new values with the same non-zero pattern, 4 -> free all storage)
+  INTEGER(c_int), VALUE, INTENT(in) :: n !< Number of rows
+  INTEGER(c_int), VALUE, INTENT(in) :: nnz !< Number of non-zeros
+  INTEGER(c_int), VALUE, INTENT(in) :: nrhs !< Number of RHS to solve
+  REAL(c_double), DIMENSION(nnz), INTENT(in) :: values !< Matrix values in CRS format [nnz]
+  INTEGER(c_int), DIMENSION(nnz), INTENT(in) :: colind !< Column indices in CRS format (1-based) [nnz]
+  INTEGER(c_int), DIMENSION(n+1), INTENT(in) :: rowptr !< Row pointer into colind (1-based) [n+1]
+  INTEGER(c_int), VALUE, INTENT(in) :: ldb !< Lowest dimension of vector `b` [n]
+  REAL(c_double), DIMENSION(ldb,nrhs), INTENT(inout) :: b !< Right hand side -> overwritten with solution [ldb,nrhs]
+  TYPE(c_ptr), INTENT(inout) :: f_factors !< cuDSS solver handle
+  INTEGER(c_int), VALUE, INTENT(in) :: refine !< Perform iterative refinement? (ignored in single precision)
+  INTEGER(c_int), VALUE, INTENT(in) :: row_perm !< Permute large entries to the diagonal if pivots are too small without it?
+  INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node (selects the GPU)
+  INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success, see @ref cudss_check)
+  END SUBROUTINE oft_cudss_dgssv
+!------------------------------------------------------------------------------
+!> Interface to single-precision sparse LU factorization from NVIDIA cuDSS
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_cudss_sgssv(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb, &
+    f_factors,refine,row_perm,node_rank,info) BIND(C,NAME="oft_cudss_sgssv_c")
+  IMPORT c_int, c_float, c_ptr
+  INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> analyze and factor a new matrix,
+  !! 2 -> solve, 3 -> factor new values with the same non-zero pattern, 4 -> free all storage)
+  INTEGER(c_int), VALUE, INTENT(in) :: n !< Number of rows
+  INTEGER(c_int), VALUE, INTENT(in) :: nnz !< Number of non-zeros
+  INTEGER(c_int), VALUE, INTENT(in) :: nrhs !< Number of RHS to solve
+  REAL(c_float), DIMENSION(nnz), INTENT(in) :: values !< Matrix values in CRS format [nnz]
+  INTEGER(c_int), DIMENSION(nnz), INTENT(in) :: colind !< Column indices in CRS format (1-based) [nnz]
+  INTEGER(c_int), DIMENSION(n+1), INTENT(in) :: rowptr !< Row pointer into colind (1-based) [n+1]
+  INTEGER(c_int), VALUE, INTENT(in) :: ldb !< Lowest dimension of vector `b` [n]
+  REAL(c_float), DIMENSION(ldb,nrhs), INTENT(inout) :: b !< Right hand side -> overwritten with solution [ldb,nrhs]
+  TYPE(c_ptr), INTENT(inout) :: f_factors !< cuDSS solver handle
+  INTEGER(c_int), VALUE, INTENT(in) :: refine !< Perform iterative refinement? (ignored in single precision)
+  INTEGER(c_int), VALUE, INTENT(in) :: row_perm !< Permute large entries to the diagonal if pivots are too small without it?
+  INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node (selects the GPU)
+  INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success, see @ref cudss_check)
+  END SUBROUTINE oft_cudss_sgssv
+!------------------------------------------------------------------------------
+!> Factors by which rows and columns of the last matrix factored by a cuDSS solver were multiplied
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_cudss_scales(f_factors,row_scale,col_scale) BIND(C,NAME="oft_cudss_scales_c")
+  IMPORT c_ptr, c_double
+  TYPE(c_ptr), VALUE, INTENT(in) :: f_factors !< cuDSS solver handle
+  REAL(c_double), INTENT(inout) :: row_scale(*) !< Factors for rows [n]
+  REAL(c_double), INTENT(inout) :: col_scale(*) !< Factors for columns [n]
+  END SUBROUTINE oft_cudss_scales
+!------------------------------------------------------------------------------
+!> Size, memory use and accumulated times of a cuDSS solver
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_cudss_stats(f_factors,stats) BIND(C,NAME="oft_cudss_stats_c")
+  IMPORT c_double, c_ptr
+  TYPE(c_ptr), VALUE, INTENT(in) :: f_factors !< cuDSS solver handle
+  !> Non-zeros of the factors, GPU memory held and peak estimate [bytes], replaced pivots,
+  !! number of analyses, factorizations and solves, time of each and of transfers [s], and
+  !! data transferred [bytes]
+  REAL(c_double), INTENT(out) :: stats(12)
+  END SUBROUTINE oft_cudss_stats
+#endif
 #ifdef HAVE_MKL
 !------------------------------------------------------------------------------
 !> Interface to MKL iLU0 solver
@@ -903,6 +1005,10 @@ IF(self%package(1:5)=='mumps')THEN
   IF(omp_get_num_threads()>1)CALL oft_abort('MUMPS used by multiple threads', &
     'lusolver_apply',__FILE__)
 END IF
+#ifdef HAVE_CUDSS
+!---GPU data belongs to another solver (this one is a copy): start again
+IF(self%initialized.AND.(.NOT.cudss_owned(self%cudss_struct)))CALL cudss_reset_copy(self)
+#endif
 IF(self%initialized.AND.(self%single_prec.NEQV.self%factor_single))CALL oft_abort( &
   'Cannot change single_prec after solver initialization; delete and reinitialize solver', &
   'lusolver_apply',__FILE__)
@@ -1053,6 +1159,10 @@ IF(.NOT.self%initialized)THEN
       END DO
 #else
       CALL oft_abort('OFT not compiled with MUMPS','lusolver_apply',__FILE__)
+#endif
+    CASE("cudss")
+#if !defined(HAVE_CUDSS)
+      CALL oft_abort('OFT not compiled with cuDSS','lusolver_apply',__FILE__)
 #endif
   END SELECT
   self%initialized=.TRUE.
@@ -1374,6 +1484,58 @@ CASE("superd")
 #else
     CALL oft_abort('OFT not compiled with MUMPS','lusolver_apply',__FILE__)
 #endif
+  CASE("cudss")
+#ifdef HAVE_CUDSS
+    IF(self%refactor)THEN
+      !---Full factorization if requested or the non-zero pattern has changed
+      mode=3
+      IF(self%update_graph.OR.(.NOT.lu_key_matches(self%cudss_key,A_native)))mode=1
+      IF(self%factor_single)THEN
+        ALLOCATE(mat_vals_r4(A_native%nnz))
+        DO i=1,A_native%nnz
+          mat_vals_r4(i)=REAL(mat_vals(i)/self%a_scale,r4)
+        END DO
+        CALL oft_cudss_sgssv(mode,A_native%nr,A_native%nnz,nrhs,mat_vals_r4,A_native%lc,A_native%kr, &
+          vals_r4,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+        DEALLOCATE(mat_vals_r4)
+      ELSE
+        CALL oft_cudss_dgssv(mode,A_native%nr,A_native%nnz,nrhs,mat_vals,A_native%lc,A_native%kr, &
+          vals,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+      END IF
+      CALL cudss_check('Factorization',ierr)
+      CALL cudss_claim(self%cudss_struct)
+      CALL cudss_keep_matrix(self%cudss_struct,A_native,mat_vals)
+      IF(mode==1)CALL lu_key_set(self%cudss_key,A_native)
+      IF(self%cudss_struct%verbose)CALL cudss_report(self%cudss_struct,A_native%nr,A_native%nnz)
+      self%refactor=.FALSE.
+      self%update_graph=.FALSE.
+    END IF
+    mode=2
+    !---Keep the RHS for refinement (FP32, below) or the check of the solution (FP64)
+    IF(self%iter_refine.OR.(.NOT.self%factor_single))THEN
+      ALLOCATE(b(A_native%nr,nrhs))
+      DO j=1,nrhs
+        DO i=1,A_native%nr
+          b(i,j)=vals(i,j)
+        END DO
+      END DO
+    END IF
+    IF(self%factor_single)THEN
+      CALL oft_cudss_sgssv(mode,A_native%nr,A_native%nnz,nrhs,r4_dummy,A_native%lc,A_native%kr, &
+        vals_r4,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+    ELSE
+      CALL oft_cudss_dgssv(mode,A_native%nr,A_native%nnz,nrhs,mat_vals,A_native%lc,A_native%kr, &
+        vals,ldb,self%cudss_struct%f_factors,MERGE(1,0,LOGICAL(self%iter_refine)), &
+        MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+    END IF
+    CALL cudss_check('Solve',ierr)
+    IF(.NOT.self%factor_single)THEN
+      CALL cudss_check_singular(self%cudss_struct,A_native,nrhs,b,vals)
+      DEALLOCATE(b)
+    END IF
+#else
+    CALL oft_abort('OFT not compiled with cuDSS','lusolver_apply',__FILE__)
+#endif
   CASE("lapack")
     IF(self%factor_single)THEN
       IF(.NOT.ASSOCIATED(self%atmp_r4))THEN
@@ -1445,6 +1607,12 @@ IF(self%factor_single)THEN
     END IF
   END DO
   DEALLOCATE(vals_r4,b_scale)
+#ifdef HAVE_CUDSS
+  IF((TRIM(self%package)=='cudss').AND.self%iter_refine)THEN
+    CALL cudss_refine_fp32(self,A_native,nrhs,b,vals)
+    DEALLOCATE(b)
+  END IF
+#endif
 END IF
 IF(ASSOCIATED(self%A_slice))THEN
   CALL u%restore_slice(vals(:,1))
@@ -1512,15 +1680,23 @@ END SUBROUTINE pardiso_set_graph
 !> Update solver after changing settings/operators
 !!
 !! The factorization is redone on the next application, including the symbolic steps if
-!! `new_pattern` is `.TRUE.`. A pending request for the symbolic steps (including the one for the
-!! first factorization) is kept if `new_pattern` is `.FALSE.`.
+!! `full_update` is `.TRUE.`. A pending request for the symbolic steps (including the one for the
+!! first factorization) is kept if `full_update` is `.FALSE.`.
+!!
+!! The symbolic steps include the ordering and, for some packages, a row permutation and scaling
+!! chosen from the matrix values. Repeating them can be needed for accuracy after large changes.
+!!
+!! @warning Updates are for new values of the same matrix, whose structure (size and non-zero
+!! pattern) must not change, even with `full_update`: some packages keep the original structure and
+!! then give wrong results without an error. Entries of the pattern may be zero at first and become
+!! non-zero later. For a matrix with a different structure, `delete` the solver and set up a new one.
 !------------------------------------------------------------------------------
-recursive subroutine lusolver_update(self,new_pattern)
+recursive subroutine lusolver_update(self,full_update)
 class(oft_lusolver), intent(inout) :: self
-LOGICAL, optional, intent(in) :: new_pattern !< Update matrix pattern (optional)
+LOGICAL, optional, intent(in) :: full_update !< Repeat symbolic steps for the current values? (optional)
 self%refactor=.TRUE.
-IF(PRESENT(new_pattern))THEN
-  IF(new_pattern)self%update_graph=.TRUE.
+IF(PRESENT(full_update))THEN
+  IF(full_update)self%update_graph=.TRUE.
 END IF
 end subroutine lusolver_update
 !------------------------------------------------------------------------------
@@ -1569,6 +1745,11 @@ END IF
 !---STRUMPACK options
 CALL xml_get_element(solver_node,"strumpack",current_node,ierr)
 IF(ierr==0)CALL strumpack_setup_xml(self%strumpack_struct,current_node)
+#endif
+#ifdef HAVE_CUDSS
+!---cuDSS options
+CALL xml_get_element(solver_node,"cudss",current_node,ierr)
+IF(ierr==0)CALL cudss_setup_xml(self,current_node)
 #endif
 IF(oft_debug_print(1))THEN
   WRITE(*,'(A)')'LU solver setup:'
@@ -1704,12 +1885,294 @@ END IF
 DEBUG_STACK_POP
 END SUBROUTINE strumpack_sparse_call
 #endif
+#ifdef HAVE_CUDSS
+!------------------------------------------------------------------------------
+!> Read cuDSS solver options from XML definition
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_setup_xml(self,cudss_node)
+CLASS(oft_lusolver), INTENT(inout) :: self !< Solver object
+TYPE(xml_node), INTENT(in) :: cudss_node !< XML node containing cuDSS options
+INTEGER(i4) :: ierr
+LOGICAL :: iter_refine
+TYPE(xml_node) :: current_node
+DEBUG_STACK_PUSH
+CALL xml_get_element(cudss_node,"iter_refine",current_node,ierr)
+IF(ierr==0)THEN
+  CALL xml_read_content(current_node,iter_refine,iostat=ierr)
+  IF(ierr/=0)CALL oft_xml_abort("Error reading `iter_refine` node","cudss_setup_xml",__FILE__)
+  self%iter_refine=iter_refine
+END IF
+CALL xml_get_element(cudss_node,"verbose",current_node,ierr)
+IF(ierr==0)THEN
+  CALL xml_read_content(current_node,self%cudss_struct%verbose,iostat=ierr)
+  IF(ierr/=0)CALL oft_xml_abort("Error reading `verbose` node","cudss_setup_xml",__FILE__)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE cudss_setup_xml
+!------------------------------------------------------------------------------
+!> Stop with a clear message if a cuDSS call failed (`INFO_*` values in `cudss_bridge.c`,
+!! which also prints details)
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_check(stage,info)
+CHARACTER(LEN=*), INTENT(in) :: stage !< Operation (for error messages)
+INTEGER(i4), INTENT(in) :: info !< Return status (0 -> success)
+SELECT CASE(info)
+  CASE(0)
+    RETURN
+  CASE(1)
+    CALL oft_abort(stage//' failed (cuDSS): no NVIDIA GPU available','cudss_check',__FILE__)
+  CASE(2)
+    CALL oft_abort(stage//' failed (cuDSS): not enough GPU memory','cudss_check',__FILE__)
+  CASE(3)
+    CALL oft_abort(stage//' failed (cuDSS): matrix is singular or nearly singular','cudss_check',__FILE__)
+  CASE(-1)
+    CALL oft_abort(stage//' failed (cuDSS): invalid call','cudss_check',__FILE__)
+  CASE DEFAULT
+    CALL oft_abort(stage//' failed (cuDSS)','cudss_check',__FILE__)
+END SELECT
+END SUBROUTINE cudss_check
+!------------------------------------------------------------------------------
+!> Keep the values and scale factors of a matrix that was just factored by cuDSS
+!!
+!! Solutions are compared to this matrix and not to the current one, as factors may be used
+!! after the matrix has changed (eg. a preconditioner that is only updated now and then).
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_keep_matrix(cstruct,A_native,mat_vals)
+TYPE(cudss_struc), INTENT(inout) :: cstruct !< cuDSS information
+CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix
+REAL(r8), CONTIGUOUS, INTENT(in) :: mat_vals(:) !< Matrix values
+INTEGER(i4) :: i
+REAL(r8) :: stats(12)
+IF(ALLOCATED(cstruct%vals))THEN
+  IF((SIZE(cstruct%vals)/=A_native%nnz).OR.(SIZE(cstruct%row_scale)/=A_native%nr)) &
+    DEALLOCATE(cstruct%vals,cstruct%row_scale,cstruct%col_scale)
+END IF
+IF(.NOT.ALLOCATED(cstruct%vals))ALLOCATE(cstruct%vals(A_native%nnz),cstruct%row_scale(A_native%nr), &
+  cstruct%col_scale(A_native%nr))
+!$omp parallel do if(.NOT.omp_in_parallel())
+DO i=1,A_native%nnz
+  cstruct%vals(i)=mat_vals(i)
+END DO
+CALL oft_cudss_scales(cstruct%f_factors,cstruct%row_scale,cstruct%col_scale)
+CALL oft_cudss_stats(cstruct%f_factors,stats)
+cstruct%nreplaced=INT(stats(4),i4)
+cstruct%warned=.FALSE.
+END SUBROUTINE cudss_keep_matrix
+!------------------------------------------------------------------------------
+!> Stop if double-precision solutions from cuDSS show that the matrix is singular
+!!
+!! cuDSS does not report singular matrices: small pivots are replaced, or kept if they are just
+!! above its threshold. Solutions are then dominated by the null space, so they are very large
+!! and do not satisfy the equations. The residual is only computed for large solutions and if
+!! pivots were replaced. In the second case the solution was already refined, which makes the
+!! residual small unless the matrix is singular or nearly so. Otherwise a higher limit is used, as
+!! round-off in an accurate solution also leaves a residual that grows with its size.
+!! A solution that exists in spite of a singular matrix is accepted.
+!!
+!! All sizes are those of the scaled system that was factored, whose largest entries are about 1
+!! in each row and column. Otherwise round-off in equations with large units could exceed the
+!! whole right hand side of the others.
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_check_singular(cstruct,A_native,nrhs,b,x)
+TYPE(cudss_struc), INTENT(in) :: cstruct !< cuDSS information
+CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix (only its structure is used)
+INTEGER(i4), INTENT(in) :: nrhs !< Number of RHS
+REAL(r8), CONTIGUOUS, INTENT(in) :: b(:,:) !< Right hand sides
+REAL(r8), CONTIGUOUS, INTENT(in) :: x(:,:) !< Solutions
+REAL(r8), PARAMETER :: max_growth = 1.d12 !< Size of `x` relative to `b` from which to compute the residual
+REAL(r8), PARAMETER :: max_resid = 1.d-1 !< Largest accepted residual, relative to `b` (the residual of a zero solution)
+REAL(r8), PARAMETER :: max_resid_replaced = 1.d-3 !< Same, if pivots were replaced
+INTEGER(i4) :: i,j,k
+REAL(r8) :: tmp,bmax,xmax,rmax,rlimit
+rlimit=MERGE(max_resid_replaced,max_resid,cstruct%nreplaced>0)
+DO k=1,nrhs
+  bmax=0.d0
+  xmax=0.d0
+  DO i=1,A_native%nr
+    bmax=MAX(bmax,ABS(b(i,k))*cstruct%row_scale(i))
+    xmax=MAX(xmax,ABS(x(i,k))/cstruct%col_scale(i))
+  END DO
+  IF((xmax<=max_growth*bmax).AND.(cstruct%nreplaced==0))CYCLE
+  rmax=0.d0
+  DO i=1,A_native%nr
+    tmp=b(i,k)
+    DO j=A_native%kr(i),A_native%kr(i+1)-1
+      tmp=tmp-cstruct%vals(j)*x(A_native%lc(j),k)
+    END DO
+    rmax=MAX(rmax,ABS(tmp)*cstruct%row_scale(i))
+  END DO
+  IF(rmax>rlimit*bmax)CALL cudss_check('Solve',3)
+END DO
+END SUBROUTINE cudss_check_singular
+!------------------------------------------------------------------------------
+!> Check if the cuDSS handle of a structure was created by it (or there is none)
+!!
+!! @result Handle owned (or none)?
+!------------------------------------------------------------------------------
+FUNCTION cudss_owned(cstruct) RESULT(owned)
+TYPE(cudss_struc), TARGET, INTENT(in) :: cstruct !< cuDSS information
+LOGICAL :: owned
+owned=.TRUE.
+IF(.NOT.c_associated(cstruct%f_factors))RETURN
+owned=c_associated(cstruct%owner,C_LOC(cstruct))
+END FUNCTION cudss_owned
+!------------------------------------------------------------------------------
+!> Record a structure as the owner of its cuDSS handle
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_claim(cstruct)
+TYPE(cudss_struc), TARGET, INTENT(inout) :: cstruct !< cuDSS information
+cstruct%owner=C_LOC(cstruct)
+END SUBROUTINE cudss_claim
+!------------------------------------------------------------------------------
+!> Free the copy of the factored matrix, and end the ownership of the cuDSS handle
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_forget_matrix(cstruct)
+TYPE(cudss_struc), INTENT(inout) :: cstruct !< cuDSS information
+IF(ALLOCATED(cstruct%vals))DEALLOCATE(cstruct%vals,cstruct%row_scale,cstruct%col_scale)
+cstruct%nreplaced=0
+cstruct%warned=.FALSE.
+cstruct%owner=C_NULL_PTR
+END SUBROUTINE cudss_forget_matrix
+!------------------------------------------------------------------------------
+!> Return a copy of an initialized solver to its uninitialized state, without freeing
+!! anything that belongs to the original (GPU data and the locally-owned submatrix)
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_reset_copy(self)
+CLASS(oft_lusolver), INTENT(inout) :: self !< Solver object
+self%cudss_struct%f_factors=C_NULL_PTR
+CALL cudss_forget_matrix(self%cudss_struct)
+CALL lu_key_reset(self%cudss_key)
+NULLIFY(self%A_slice)
+self%initialized=.FALSE.
+self%init_package=''
+self%factor_single=.FALSE.
+self%a_scale=1.d0
+self%refactor=.TRUE.
+self%update_graph=.TRUE.
+END SUBROUTINE cudss_reset_copy
+!------------------------------------------------------------------------------
+!> Print the factor size, memory use and accumulated times of a cuDSS solver
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_report(cstruct,nr,nnz)
+TYPE(cudss_struc), INTENT(in) :: cstruct !< cuDSS information
+INTEGER(i4), INTENT(in) :: nr !< Number of rows
+INTEGER(i4), INTENT(in) :: nnz !< Number of non-zeros
+REAL(r8) :: stats(12)
+CALL oft_cudss_stats(cstruct%f_factors,stats)
+!$omp critical (cudss_print)
+WRITE(*,'(A,I0,A,I0,A,I0,A,2(F0.3,A),I0,A)')'cuDSS: ',nr,' rows, ',nnz,' non-zeros, ', &
+  INT(stats(1),i8),' in factors, GPU memory ',1.d-9*stats(2),' GB (peak ',1.d-9*stats(3),' GB), ', &
+  INT(stats(4),i8),' pivots replaced'
+WRITE(*,'(A,3(I0,A,ES10.3,A),ES10.3,A,F0.3,A)')'cuDSS totals: ',INT(stats(5),i4),' analyses ', &
+  stats(8),' s, ',INT(stats(6),i4),' factorizations ',stats(9),' s, ',INT(stats(7),i4),' solves ', &
+  stats(10),' s, transfers ',stats(11),' s, ',1.d-9*stats(12),' GB'
+!$omp end critical (cudss_print)
+END SUBROUTINE cudss_report
+!------------------------------------------------------------------------------
+!> Iterative refinement of solutions from single-precision (FP32) cuDSS factors
+!!
+!! cuDSS computes residuals in the precision of the matrix, which cannot improve on FP32
+!! accuracy, so they are computed here in double precision on the host. Each right hand
+!! side is refined until its residual stops falling by at least a factor of 2, and a
+!! correction that makes it larger is undone. As in double precision, the solution is that of
+!! the factored matrix, even if the matrix has changed since then, and residuals are those of
+!! the scaled system.
+!!
+!! A warning is printed for the first solution after each factorization whose residual is still
+!! too large, as for matrices that are too ill-conditioned for single-precision factors.
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_refine_fp32(self,A_native,nrhs,b,x)
+CLASS(oft_lusolver), INTENT(inout) :: self !< Solver object
+CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix (only its structure is used)
+INTEGER(i4), INTENT(in) :: nrhs !< Number of RHS
+REAL(r8), CONTIGUOUS, INTENT(in) :: b(:,:) !< Right hand sides
+REAL(r8), CONTIGUOUS, INTENT(inout) :: x(:,:) !< Solutions
+INTEGER(i4), PARAMETER :: max_steps = 10
+REAL(r8), PARAMETER :: tol = 1.d-15 !< Residual (relative to the RHS) at which to stop
+REAL(r8), PARAMETER :: warn_resid = 1.d-8 !< Residual (relative to the RHS) above which to warn
+INTEGER(i4) :: i,j,k,step,ierr
+LOGICAL :: done(nrhs)
+REAL(r8) :: tmp,rnorm,bnorm(nrhs),rlast(nrhs),dscale(nrhs)
+REAL(r4) :: r4_dummy(1)
+REAL(r4), ALLOCATABLE, DIMENSION(:,:) :: dx
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: r
+CHARACTER(LEN=10) :: res_str
+DEBUG_STACK_PUSH
+ALLOCATE(r(A_native%nr),dx(A_native%nr,nrhs))
+r4_dummy(1)=0.0_r4
+done=.FALSE.
+rlast=HUGE(1.d0)
+dscale=0.d0
+DO k=1,nrhs
+  bnorm(k)=0.d0
+  DO i=1,A_native%nr
+    bnorm(k)=MAX(bnorm(k),ABS(b(i,k))*self%cudss_struct%row_scale(i))
+  END DO
+END DO
+DO step=0,max_steps
+  DO k=1,nrhs
+    IF(.NOT.done(k))THEN
+      rnorm=0.d0
+      !$omp parallel do private(j,tmp) reduction(max:rnorm) if(.NOT.omp_in_parallel())
+      DO i=1,A_native%nr
+        tmp=b(i,k)
+        DO j=A_native%kr(i),A_native%kr(i+1)-1
+          tmp=tmp-self%cudss_struct%vals(j)*x(A_native%lc(j),k)
+        END DO
+        r(i)=tmp
+        rnorm=MAX(rnorm,ABS(tmp)*self%cudss_struct%row_scale(i))
+      END DO
+      IF(rnorm>rlast(k))THEN
+        !---Undo the last correction
+        DO i=1,A_native%nr
+          x(i,k)=x(i,k)-REAL(dx(i,k),r8)*dscale(k)
+        END DO
+      END IF
+      done(k)=(rnorm<=tol*bnorm(k)).OR.(rnorm>0.5d0*rlast(k))
+      rlast(k)=MIN(rnorm,rlast(k)) ! Residual of the current solution
+    END IF
+    IF(done(k))THEN
+      dscale(k)=0.d0
+      DO i=1,A_native%nr
+        dx(i,k)=0.0_r4
+      END DO
+    ELSE
+      dscale(k)=rnorm/self%a_scale
+      DO i=1,A_native%nr
+        dx(i,k)=REAL(r(i)/rnorm,r4)
+      END DO
+    END IF
+  END DO
+  IF(ALL(done).OR.(step==max_steps))EXIT
+  CALL oft_cudss_sgssv(2,A_native%nr,A_native%nnz,nrhs,r4_dummy,A_native%lc,A_native%kr, &
+    dx,A_native%nr,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+  CALL cudss_check('Solve',ierr)
+  DO k=1,nrhs
+    DO i=1,A_native%nr
+      x(i,k)=x(i,k)+REAL(dx(i,k),r8)*dscale(k)
+    END DO
+  END DO
+END DO
+!---Report solutions that did not converge, once for each factorization
+DO k=1,nrhs
+  IF(self%cudss_struct%warned)EXIT
+  IF(rlast(k)>warn_resid*bnorm(k))THEN
+    WRITE(res_str,'(ES10.2)')rlast(k)/bnorm(k)
+    CALL oft_warn('Inaccurate solution from cuDSS with single-precision factors: relative residual'// &
+      res_str//' after refinement')
+    self%cudss_struct%warned=.TRUE.
+  END IF
+END DO
+DEALLOCATE(r,dx)
+DEBUG_STACK_POP
+END SUBROUTINE cudss_refine_fp32
+#endif
 !------------------------------------------------------------------------------
 !> Check for thread safety
 !!
 !! "super" is thread safe for SuperLU 5.2.0 and later, including its column orderings
 !! (see @ref ilusolver_check_thread); calls to older or unknown versions are serialized
-!! (`superlu_solve` critical section).
+!! (`superlu_solve` critical section). Calls to "cudss" are serialized by its interface.
 !------------------------------------------------------------------------------
 recursive function lusolver_check_thread(self) result(thread_safe)
 class(oft_lusolver), intent(inout) :: self
@@ -1731,6 +2194,10 @@ REAL(r4), ALLOCATABLE, DIMENSION(:) :: r4vals
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: rvals
 self%refactor=.TRUE.
 self%update_graph=.TRUE.
+#ifdef HAVE_CUDSS
+!---GPU data belongs to another solver (this one is a copy)
+IF(self%initialized.AND.(.NOT.cudss_owned(self%cudss_struct)))CALL cudss_reset_copy(self)
+#endif
 IF(.NOT.self%initialized)THEN
   NULLIFY(self%A)
   self%factor_single=.FALSE.
@@ -1826,6 +2293,16 @@ SELECT CASE(TRIM(self%init_package))
     !---User-supplied arrays are not freed by MUMPS
     IF(ASSOCIATED(self%mumps_struct%irn))DEALLOCATE(self%mumps_struct%irn)
     NULLIFY(self%mumps_struct%jcn,self%mumps_struct%A,self%mumps_struct%rhs)
+#endif
+#ifdef HAVE_CUDSS
+  CASE("cudss")
+    IF(self%cudss_struct%verbose.AND.c_associated(self%cudss_struct%f_factors)) &
+      CALL cudss_report(self%cudss_struct,self%cudss_key%nr,self%cudss_key%nnz)
+    mode=4
+    ivals=0; rvals=0.d0
+    CALL oft_cudss_dgssv(mode,0,0,0,rvals,ivals,ivals,rvals,1,self%cudss_struct%f_factors,0,0,0,ierr)
+    CALL cudss_forget_matrix(self%cudss_struct)
+    CALL lu_key_reset(self%cudss_key)
 #endif
 #ifdef HAVE_MKL
   CASE("mkl")
@@ -2812,7 +3289,7 @@ END SUBROUTINE lu_dist_delete
 !> Apply ILU preconditioner (approximate solve of the linear system)
 !!
 !! The factor storage is set up (symbolic setup) on first use, on
-!! `update(new_pattern=.TRUE.)` and whenever the non-zero pattern or size of the
+!! `update(full_update=.TRUE.)` and whenever the non-zero pattern or size of the
 !! matrix changes; the factorization is redone after any call to `update`. For
 !! "super" the symbolic setup is also redone when `col_perm` changes, and a copy of
 !! a factored solver factors anew (the SuperLU factors cannot be shared).
@@ -3600,15 +4077,15 @@ END SUBROUTINE ilu_pivot_warning
 !> Update solver after changing settings/operators
 !!
 !! The factorization is redone on the next application, including the symbolic
-!! setup if `new_pattern` is `.TRUE.`. Changes to the matrix structure are also
-!! detected automatically.
+!! setup if `full_update` is `.TRUE.`. Unlike for LU, the matrix structure may change:
+!! this is detected automatically, with or without `full_update`.
 !------------------------------------------------------------------------------
-recursive subroutine ilusolver_update(self,new_pattern)
+recursive subroutine ilusolver_update(self,full_update)
 class(oft_ilusolver), intent(inout) :: self
-LOGICAL, optional, intent(in) :: new_pattern !< Update matrix pattern (optional)
+LOGICAL, optional, intent(in) :: full_update !< Repeat symbolic setup? (optional)
 self%refactor=.TRUE.
-IF(PRESENT(new_pattern))THEN
-  IF(new_pattern)self%update_graph=.TRUE.
+IF(PRESENT(full_update))THEN
+  IF(full_update)self%update_graph=.TRUE.
 END IF
 end subroutine ilusolver_update
 !------------------------------------------------------------------------------
