@@ -19,6 +19,9 @@ from ..util import read_fortran_namelist
 ## @cond
 tokamaker_eval_green = ctypes_subroutine(oftpy_lib.tokamaker_eval_green,
     [c_int, ctypes_numpy_array(float64,1), ctypes_numpy_array(float64,1), c_double, c_double, ctypes_numpy_array(float64,1)])
+
+tokamaker_eval_green_matrix = ctypes_subroutine(oftpy_lib.tokamaker_eval_green_matrix,
+    [c_int, ctypes_numpy_array(float64,1), ctypes_numpy_array(float64,1), c_int, ctypes_numpy_array(float64,1), ctypes_numpy_array(float64,1), ctypes_numpy_array(float64,2)])
 ## @endcond
 
 
@@ -471,6 +474,25 @@ def eval_green(x,xc):
         tokamaker_eval_green(c_int(n),r,z,
             c_double(xc[0]),c_double(xc[1]),vals)
         return vals*mu0
+
+
+def eval_green_matrix(x,xc):
+        r'''! Evaluate Green's function at many points for many toroidal filaments
+
+        @param x Observation points [:,2]
+        @param xc Coil locations [:,2]
+        @result \f$\psi(x)\f$ at each observation point due to each coil with unit current [A]
+        '''
+        n = x.shape[0]
+        nc = xc.shape[0]
+        vals = numpy.zeros((n,nc),dtype=numpy.float64)
+        r = x[:,0].copy()
+        z = x[:,1].copy()
+        rc = xc[:,0].copy()
+        zc = xc[:,1].copy()
+        tokamaker_eval_green_matrix(c_int(n),r,z,c_int(nc),rc,zc,vals)
+        vals *= mu0
+        return vals
 
 
 def eval_poloidal_field(tMaker_obj,psi,pts):

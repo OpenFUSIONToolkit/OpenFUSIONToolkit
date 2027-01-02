@@ -496,6 +496,17 @@ class TokaMaker_TORAX:
         # like the err_* arrays. The per-loop history lives in _coupling_cost_history.
         self._state['coupling_cost'] = np.full(N, np.nan)
 
+        # -- Disruptivity proxies, recomputed each loop by _compute_disruptivity_limits --
+        self._state['n_e_line_avg']  = np.full(N, np.nan)   # [m^-3]
+        self._state['n_e_vol_avg']   = np.full(N, np.nan)   # [m^-3]
+        self._state['n_GW']          = np.full(N, np.nan)   # Greenwald density [m^-3]
+        self._state['n_e_edge']      = np.full(N, np.nan)   # rho_norm 0.85-0.95 average [m^-3]
+        self._state['T_e_edge']      = np.full(N, np.nan)   # rho_norm 0.85-0.95 average [keV]
+        self._state['LDL25']         = np.full(N, np.nan)   # Maris L-mode density-limit metric
+        self._state['HDL25']         = np.full(N, np.nan)   # Maris H-mode density-limit metric
+        self._state['beta_N_troyon'] = np.full(N, np.nan)   # Troyon no-wall limit 4*l_i [%]
+        self._state['vs_margin']     = np.full(N, np.nan)   # Tobin -F'_z [N/m], < 0 unstable
+
         # -- Safety factor profiles {i: {'x':..., 'y':..., 'type':...}} ---------
         self._state['q_prof_equil'] = {}
         self._state['q_prof_tm']    = {}
@@ -2256,28 +2267,28 @@ class TokaMaker_TORAX:
         myconfig.setdefault('numerics', {})
 
         if self._Ip is not None:
-            myconfig['profile_conditions']['I_p'] = self._Ip
+            myconfig['profile_conditions']['I_p'] = copy.deepcopy(self._Ip)
 
         if self._n_e is not None:
-            myconfig['profile_conditions']['n_e'] = self._n_e
+            myconfig['profile_conditions']['n_e'] = copy.deepcopy(self._n_e)
 
         if self._T_e is not None:
-            myconfig['profile_conditions']['T_e'] = self._T_e
+            myconfig['profile_conditions']['T_e'] = copy.deepcopy(self._T_e)
 
         if self._T_i is not None:
-            myconfig['profile_conditions']['T_i'] = self._T_i
+            myconfig['profile_conditions']['T_i'] = copy.deepcopy(self._T_i)
 
         if self._Zeff is not None:
             myconfig.setdefault('plasma_composition', {})
-            myconfig['plasma_composition']['Z_eff'] = self._Zeff
+            myconfig['plasma_composition']['Z_eff'] = copy.deepcopy(self._Zeff)
 
         if self._main_ion is not None:
             myconfig.setdefault('plasma_composition', {})
-            myconfig['plasma_composition']['main_ion'] = self._main_ion
+            myconfig['plasma_composition']['main_ion'] = copy.deepcopy(self._main_ion)
 
         if self._impurity is not None:
             myconfig.setdefault('plasma_composition', {})
-            myconfig['plasma_composition']['impurity'] = self._impurity
+            myconfig['plasma_composition']['impurity'] = copy.deepcopy(self._impurity)
 
         if self._enable_fusion:
             myconfig.setdefault('sources', {})
@@ -2290,7 +2301,7 @@ class TokaMaker_TORAX:
         if self._ecrh_loc is not None:
             myconfig.setdefault('sources', {})
             myconfig['sources'].setdefault('ecrh', {})
-            myconfig['sources']['ecrh']['P_total'] = self._ecrh_heating
+            myconfig['sources']['ecrh']['P_total'] = copy.deepcopy(self._ecrh_heating)
             myconfig['sources']['ecrh']['gaussian_location'] = self._ecrh_loc
             myconfig['sources']['ecrh']['gaussian_width'] = self._ecrh_width
 
@@ -2315,7 +2326,7 @@ class TokaMaker_TORAX:
             myconfig['sources']['generic_particle'] = {}
             myconfig['sources']['generic_particle']['deposition_location'] = self._generic_particle_location
             myconfig['sources']['generic_particle']['particle_width'] = self._generic_particle_width
-            myconfig['sources']['generic_particle']['S_total'] = self._generic_particle_s_total
+            myconfig['sources']['generic_particle']['S_total'] = copy.deepcopy(self._generic_particle_s_total)
 
         if self._ped_mode == 'off' and self._pedestal_config is None:
             # No pedestal: leave myconfig['pedestal'] unset (TORAX default no_pedestal).
@@ -2335,14 +2346,14 @@ class TokaMaker_TORAX:
             if ped_enabled:
                 structure = {'model_name': 'set_T_top_n_top'}
                 if self._ped_top is not None:
-                    structure['rho_norm_top'] = self._ped_top
+                    structure['rho_norm_top'] = copy.deepcopy(self._ped_top)
                 if self._T_i_ped is not None:
-                    structure['T_i_top'] = self._T_i_ped
+                    structure['T_i_top'] = copy.deepcopy(self._T_i_ped)
                 if self._T_e_ped is not None:
-                    structure['T_e_top'] = self._T_e_ped
+                    structure['T_e_top'] = copy.deepcopy(self._T_e_ped)
                 if self._n_e_ped is not None:
                     structure['n_e_top_is_f_GW'] = False
-                    structure['n_e_top'] = self._n_e_ped
+                    structure['n_e_top'] = copy.deepcopy(self._n_e_ped)
                 ped_cfg = {
                     'mode': self._ped_mode.lower(),  # TORAX config enums are lower_snake_case
                     'structure_model': structure,
@@ -2364,18 +2375,18 @@ class TokaMaker_TORAX:
                 myconfig['pedestal'] = {'structure_model': {'model_name': 'no_pedestal'}}
 
         if self._nbar is not None:
-            myconfig['profile_conditions']['n_e_bar'] = self._nbar
+            myconfig['profile_conditions']['n_e_bar'] = copy.deepcopy(self._nbar)
         if self._normalize_to_nbar is not None:
             myconfig['profile_conditions']['normalize_n_e'] = self._normalize_to_nbar
 
         if self._ne_right_bc is not None:
             myconfig['profile_conditions']['n_e_right_bc_is_f_GW'] = False
-            myconfig['profile_conditions']['n_e_right_bc'] = self._ne_right_bc
+            myconfig['profile_conditions']['n_e_right_bc'] = copy.deepcopy(self._ne_right_bc)
 
         if self._Te_right_bc is not None:
-            myconfig['profile_conditions']['T_e_right_bc'] = self._Te_right_bc
+            myconfig['profile_conditions']['T_e_right_bc'] = copy.deepcopy(self._Te_right_bc)
         if self._Ti_right_bc is not None:
-            myconfig['profile_conditions']['T_i_right_bc'] = self._Ti_right_bc
+            myconfig['profile_conditions']['T_i_right_bc'] = copy.deepcopy(self._Ti_right_bc)
 
         if self._evolve_density is not None:
             myconfig['numerics']['evolve_density'] = self._evolve_density
@@ -2389,7 +2400,7 @@ class TokaMaker_TORAX:
         if self._gp_s is not None and self._gp_dl is not None:
             myconfig.setdefault('sources', {})
             myconfig['sources']['gas_puff'] = {
-                'S_total': self._gp_s,
+                'S_total': copy.deepcopy(self._gp_s),
                 'puff_decay_length': self._gp_dl,
             }
 
@@ -2400,7 +2411,7 @@ class TokaMaker_TORAX:
         ):
             myconfig.setdefault('sources', {})
             myconfig['sources']['pellet'] = {
-                'S_total': self._pellet_s_total,
+                'S_total': copy.deepcopy(self._pellet_s_total),
                 'pellet_width': self._pellet_width,
                 'pellet_deposition_location': self._pellet_deposition_location,
             }
@@ -2541,7 +2552,7 @@ class TokaMaker_TORAX:
         # -- 5. Psi profile from last TORAX relax (initial / inter-loop) -------------------
         myconfig.setdefault('profile_conditions', {})
         if self._psi_init is not None:
-            myconfig['profile_conditions']['psi'] = self._psi_init
+            myconfig['profile_conditions']['psi'] = copy.deepcopy(self._psi_init)
             myconfig['profile_conditions']['psi_source'] = 'profile_conditions'
         else:
             myconfig['profile_conditions']['psi_source'] = 'geometry'  # if initial relax was skipped
@@ -2553,11 +2564,11 @@ class TokaMaker_TORAX:
         # Applied after set_*() so relaxed n_e / T_e / T_i replace the initial
         # slice of user schedules, matching how psi from relax seeds the flux.
         if self._n_e_init is not None:
-            myconfig['profile_conditions']['n_e'] = self._n_e_init
+            myconfig['profile_conditions']['n_e'] = copy.deepcopy(self._n_e_init)
         if self._T_e_init is not None:
-            myconfig['profile_conditions']['T_e'] = self._T_e_init
+            myconfig['profile_conditions']['T_e'] = copy.deepcopy(self._T_e_init)
         if self._T_i_init is not None:
-            myconfig['profile_conditions']['T_i'] = self._T_i_init
+            myconfig['profile_conditions']['T_i'] = copy.deepcopy(self._T_i_init)
 
         # -- 8. Steady-state coupling: previous loop TORAX t_final -> IC for this loop --
         # Kinetics only: psi is re-relaxed from geometry each loop rather than inherited.
@@ -2648,9 +2659,9 @@ class TokaMaker_TORAX:
             raise ValueError('TORAX geometry entries mix flux surface averages and gEQDSK files; '
                              'a TORAX config takes one geometry type for all time slices.')
         if self._tx_grid_type == 'n_rho':
-            geometry['n_rho'] = self._tx_grid
+            geometry['n_rho'] = copy.deepcopy(self._tx_grid)
         elif self._tx_grid_type == 'face_centers':
-            geometry['face_centers'] = self._tx_grid
+            geometry['face_centers'] = copy.deepcopy(self._tx_grid)
         return geometry
 
     def _write_eqdsks(self):
@@ -4202,6 +4213,66 @@ class TokaMaker_TORAX:
         self._log(f'Loop {self._current_loop}: coupling-convergence cost '
                   f'mean={cost_mean:.4f} max={cost_max:.4f}')
 
+    def _compute_disruptivity_limits(self):
+        r'''! Disruptivity proxies on tm_times: Greenwald density, Maris LDL25/HDL25 edge
+                density-limit metrics, Troyon no-wall beta_N limit, and Tobin vertical-stability
+                margin. TORAX scalars are read at full resolution and interpolated onto tm_times.
+        '''
+        s = self._state
+        tm = np.asarray(self._tm_times, dtype=float)
+        N = len(tm)
+
+        # Greenwald density from TORAX's own line-averaged fraction: n_GW = n_e_line / f_GW.
+        t_line, y_line = _tx_scalar(self, 'n_e_line_avg', required=True)
+        t_vol, y_vol = _tx_scalar(self, 'n_e_volume_avg', required=True)
+        t_fgw, y_fgw = _tx_scalar(self, 'f_GW_n_e_line_avg', required=True)
+        s['n_e_line_avg'] = np.interp(tm, t_line, y_line)
+        s['n_e_vol_avg'] = np.interp(tm, t_vol, y_vol)
+        s['n_GW'] = s['n_e_line_avg'] / np.interp(tm, t_fgw, y_fgw)
+
+        # Edge density and temperature averaged over rho_norm in [0.85, 0.95].
+        t_ne, y_ne = _tx_profile_at_rho(self, 'n_e', None, rho_range=(0.85, 0.95))
+        t_te, y_te = _tx_profile_at_rho(self, 'T_e', None, rho_range=(0.85, 0.95))
+        s['n_e_edge'] = np.interp(tm, t_ne, y_ne)
+        s['T_e_edge'] = np.interp(tm, t_te, y_te)
+
+        # Maris LDL25 (L-mode) and HDL25 (H-mode) density-limit metrics, built from edge
+        # collisionality nu*, edge beta and normalized ion gyroradius rho*.
+        EC = 1.60217662e-19
+        EPS0 = 8.8541878128e-12
+        ion_masses = {'H': 1.6726219e-27, 'D': 3.3435837724e-27, 'T': 5.0082670e-27}
+        main_ion = self._main_ion or {'D': 1.0}
+        M_i = sum(frac * ion_masses[species] for species, frac in main_ion.items())  # mean fuel-ion mass [kg]
+
+        n_e = s['n_e_edge']
+        T_e = s['T_e_edge'] * 1e3   # convert keV to eV
+        R0 = np.asarray(s['R0_mag'], float)
+        a = np.asarray(s['a'], float)
+        kappa = np.asarray(s['kappa'], float)
+        B0 = np.abs(np.asarray(s['B0'], float))
+        Ip = np.abs(np.asarray(s['Ip'], float))
+        eps = a / R0
+        B_edge = B0 * R0 / (R0 + a)   # vacuum toroidal field at the outboard edge
+        q_star = (2 * np.pi / mu_0) * B0 * R0 * eps**2 * ((1 + kappa**2) / 2) / Ip
+        lambda_D = 7430 * np.sqrt(T_e / n_e)   # Debye length [m], T_e in eV
+        ln_Lambda = np.log(12 * np.pi * n_e * lambda_D**3)
+        nu_star = (EC**4 / (4 * np.pi * EPS0**2)) * ln_Lambda * n_e * q_star * R0 * eps**(-1.5) * (2 * EC * T_e)**(-2)
+        beta_edge = 4 * mu_0 * n_e * T_e * EC / B_edge**2   # 2 mu0 p / B^2 with p = 2 n_e T_e
+        rho_star = np.sqrt(M_i * T_e * EC) / (EC * B_edge) / a
+        s['LDL25'] = nu_star * beta_edge**0.4
+        s['HDL25'] = nu_star * beta_edge**0.8 * rho_star**(-0.6) * np.abs(np.asarray(s['q95_tm'], float))
+
+        # Troyon no-wall limit beta_N,max ~ 4 l_i [%].
+        s['beta_N_troyon'] = 4.0 * np.asarray(s['l_i_tm'], float)
+
+        # Tobin vertical force-gradient margin -F'_z [N/m], negative is vertically unstable.
+        # The passive-conductor geometry it needs is cached on the TokaMaker object.
+        vs_margin = np.full(N, np.nan)
+        with self._quiet_tm():   # its plasma-current projection prints CG solver output
+            for i, equil in s['equil'].items():
+                vs_margin[i] = equil.compute_vertical_stability_margin()
+        s['vs_margin'] = vs_margin
+
 
     # --- I/O & Logging ----------------------------------------------------------
 
@@ -4678,6 +4749,12 @@ class TokaMaker_TORAX:
                             f'TORAX {_fmt_duration(_dt_tx)} | TokaMaker {_fmt_duration(_dt_tm)}')
                 self._loop_timings.append({'loop': self._current_loop, 'torax': _dt_tx,
                                            'tokamaker': _dt_tm, 'total': None})
+
+                # Disruptivity proxies on tm_times from this loop's TM and TX results
+                try:
+                    self._compute_disruptivity_limits()
+                except Exception as _e:
+                    self._log(f'_compute_disruptivity_limits failed at loop {self._current_loop}: {_e}')
 
                 # Coupling error metrics: compute once per loop (fills the err_* state
                 # arrays) so they are available to plot_errors and to save_state, even
@@ -5388,6 +5465,28 @@ class TokaMaker_TORAX:
         '''
         return plot_PLH_components(self, save_path=save_path, display=display)
 
+    def plot_disruptivity_limits(self, scale='linear', save_path=None, display=True, limits=None):
+        r'''! Plot disruptivity-proxy limits (Greenwald density, Maris density
+        limit, Troyon beta, q95, q0, Tobin Vertical Stability) for the current run, real-units 2x3 grid.
+        @param scale 'linear' or 'log' y-axis scale, applied to every subplot.
+        '''
+        return plot_disruptivity_limits(self, scale=scale, save_path=save_path, display=display, limits=limits)
+
+    def plot_disruptivity_limits_subset(self, keys, title, scale='linear', save_path=None, display=True, limits=None):
+        r'''! Plot a subset of disruptivity-proxy limits (Greenwald density, Maris density 
+        limit, Troyon beta, q95, q0, Tobin Vertical Stability) for the current run, real-units
+        @param scale 'linear' or 'log' y-axis scale, applied to every subplot.
+        @param save_path Path to save the plot, if None the plot is not saved.
+        @param display Whether to display the plot.
+        '''
+        return plot_disruptivity_limits_subset(self, keys, title, scale=scale, save_path=save_path, display=display, limits=limits)
+
+    def print_disruptivity_limits(self, limits=None):
+        r'''! Print disruptivity-proxy limits (Greenwald density, Maris density 
+        limit, Troyon beta, q95, q0, Tobin Vertical Stability) for the current run, real-units.
+        '''
+        return print_disruptivity_limits(self, limits=limits)
+
     def summary(self, **kwargs):
         r'''! Print/display a physics summary of the simulation.'''
         return summary(self, **kwargs)
@@ -5460,24 +5559,34 @@ def _style(ax):
 _PLH_SCALAR_BY_MODEL = {'martin_scaling': 'P_LH_martin', 'delabie_scaling': 'P_LH_delabie'}
 
 
-def _tx_scalar(tt, var_name, scale=1.0):
+def _tx_scalar(tt, var_name, scale=1.0, required=False):
     r'''! Return (times, values) arrays from data_tree.scalars at full TORAX resolution.'''
     dt = getattr(tt, '_data_tree', None)
     if dt is None:
+        if required:
+            raise ValueError("TokaMaker_TORAX instance has no _data_tree; run the TORAX coupling first")
         return None, None
     if not hasattr(dt.scalars, var_name):
+        if required:
+            raise ValueError(f"TORAX data_tree has no scalar '{var_name}'")
         return None, None
     var = getattr(dt.scalars, var_name)
     return var.coords['time'].values, var.to_numpy() * scale
 
 
-def _tx_profile_at_rho(tt, var_name, rho_val, rho_coord='rho_norm', scale=1.0):
-    r'''! Return (times, values) for a profile variable at a fixed rho, full resolution.'''
+def _tx_profile_at_rho(tt, var_name, rho_val, rho_coord='rho_norm', scale=1.0, rho_range=None):
+    r'''! Return (times, values) for a profile variable, full resolution. Default is sample at a single
+    rho (nearest point). If given rho_range=(low, high), averages over
+    that band (rho_val is ignored in that case).
+    '''
     dt = getattr(tt, '_data_tree', None)
     if dt is None:
         return None, None
     var = getattr(dt.profiles, var_name)
-    sliced = var.sel(**{rho_coord: rho_val}, method='nearest')
+    if rho_range is not None:
+        sliced = var.sel(**{rho_coord: slice(*rho_range)}).mean(dim=rho_coord)
+    else:
+        sliced = var.sel(**{rho_coord: rho_val}, method='nearest')
     return sliced.coords['time'].values, sliced.to_numpy() * scale
 
 
@@ -7794,6 +7903,248 @@ def plot_PLH_components(tt, save_path=None, display=True):
     plt.tight_layout()
     _save_or_display(fig, save_path, display)
 
+# -- Disruptivity limits ------------------------------------------------------
+
+def compute_disruptivity_limits(tt):
+    r'''! Collect the disruptivity-proxy quantities stored in tt._state (filled each loop by
+    _compute_disruptivity_limits) into entries pairing each plasma quantity with its threshold.
+
+    @param tt TokaMaker_TORAX instance.
+    @return dict with keys tm_times, all_limits_units, and in_h_mode.
+    '''
+    s = tt._state
+    tm = np.asarray(tt._tm_times, dtype=float)
+    all_limits_units = {}
+
+    def add_limit_units(name, label, value, limit_curve, units, worst='max', shade=True):
+        r'''! Store one limit: plasma quantity, threshold (curve, or scalar broadcast over time),
+        y-axis units, and the worst value, worst='max' if high values are dangerous, 'min' if low.
+        shade determines if the unsafe side of a threshold is shaded.
+        '''
+        value = np.asarray(value, dtype=float)
+        limit_curve = np.broadcast_to(limit_curve, value.shape)
+        i_peak = int(np.nanargmin(value)) if worst == 'min' else int(np.nanargmax(value))
+        all_limits_units[name] = {'label': label, 'value': value, 'limit_curve': limit_curve, 'units': units,
+                                  'worst': worst, 'shade': shade, 'peak': float(value[i_peak]), 'peak_time': float(tm[i_peak])}
+ 
+    add_limit_units('n_e_line', 'n_e (line avg)', s['n_e_line_avg'] * 1e-20, s['n_GW'] * 1e-20, '1e20 m^-3')
+    add_limit_units('LDL25', 'LDL25', s['LDL25'], np.nan, '-')
+    add_limit_units('HDL25', 'HDL25', s['HDL25'], np.nan, '-')
+    add_limit_units('troyon', 'beta_N', s['beta_N_tm'], s['beta_N_troyon'], '%')
+    add_limit_units('q95', 'q95', s['q95_tm'], 2.0, '-', worst='min')
+    add_limit_units('q0', 'q0', s['q0_tm'], 1.0, '-', worst='min', shade=False)
+    add_limit_units('vde', "-F'_z", s['vs_margin'], 0.0, 'N/m', worst='min')
+
+    # H-mode flag at each tm_time from the TORAX confinement mode at the nearest step, so short
+    # L-mode dips inside H-mode select the L-mode metric
+    try:
+        mode = tt._data_tree['model_state/pedestal'].confinement_mode.sel(time=tm, method='nearest')
+        in_h_mode = np.isin(mode.values.astype(int), [int(ConfinementMode.H_MODE), int(ConfinementMode.TRANSITIONING_TO_H_MODE)])
+    except Exception:
+        in_h_mode = np.asarray(s['confinement_mode'])
+
+    return {'tm_times': tm, 'all_limits_units': all_limits_units, 'in_h_mode': in_h_mode}
+
+#### Helper functions to allow functions to be called with just the TokaMaker_TORAX instance ####
+def plot_disruptivity_limits(tt, scale='linear', save_path=None, display=True, limits=None):
+    r'''! Compute and plot disruptivity-proxy limits (Greenwald density, Maris
+    density limit, Troyon beta, q95, q0, Tobin Vertical Stability) on a 2x3 grid.
+
+    @param tt TokaMaker_TORAX instance.
+    @param scale 'linear' or 'log' y-axis scale, applied to every subplot.
+    @param save_path Path to save the plot, if None the plot is not saved.
+    @param display Whether to display the plot.
+    @param limits Optional precomputed limits dict from compute_disruptivity_limits().
+    '''
+    return _show_plots_units(limits or compute_disruptivity_limits(tt), scale=scale, save_path=save_path, display=display)
+
+def plot_disruptivity_limits_subset(tt, keys, title, scale='linear', save_path=None, display=True, limits=None):
+    r'''! Compute and plot a chosen subset of disruptivity-proxy limits (by their
+    limits['all_limits_units'] key) on one figure, showing actual plasma quantity
+    against its threshold curve.
+
+    @param tt TokaMaker_TORAX instance.
+    @param keys List of limits['all_limits_units'] keys to include.
+    @param title Figure title.
+    @param scale 'linear', 'log', or 'both'.
+    @param save_path Path to save the plot, if None the plot is not saved.
+    @param display Whether to display the plot.
+    @param limits Optional precomputed limits dict from compute_disruptivity_limits().
+    '''
+    return _plot_subset_units(limits or compute_disruptivity_limits(tt), keys, title, scale=scale, save_path=save_path, display=display)
+
+def plot_ldl_hdl_with_mode(limits, ax=None):
+    r'''! Plot LDL25 and HDL25, each only where it applies based on L and H transitions.
+
+    @param limits Dict returned by compute_disruptivity_limits().
+    @param ax Optional axes object to plot on.
+    '''
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(10, 6))
+    tm = limits['tm_times']
+    in_h = limits['in_h_mode']
+    ldl = limits['all_limits_units']['LDL25']['value']
+    hdl = limits['all_limits_units']['HDL25']['value']
+
+    ldl_active = np.where(in_h, np.nan, ldl)
+    hdl_active = np.where(in_h, hdl, np.nan)
+
+    ax.plot(tm, ldl_active, 'o-', color='tab:blue', label='LDL25 (L-mode)')
+    ax.plot(tm, hdl_active, 'o-', color='tab:red', label='HDL25 (H-mode)')
+
+    switch_idx = np.where(np.diff(in_h.astype(int)) != 0)[0]
+    for j, i in enumerate(switch_idx):
+        y0 = hdl[i] if in_h[i] else ldl[i]
+        y1 = ldl[i + 1] if in_h[i] else hdl[i + 1]
+        ax.plot([tm[i], tm[i + 1]], [y0, y1], 'k--', alpha=0.6,
+                label='transition' if j == 0 else None)
+
+    ax.set_xlabel('time [s]')
+    ax.set_title('LDL25 / HDL25')
+    ax.legend(fontsize=8)
+    ax.grid(alpha=0.3)
+    return ax
+
+def plot_dl_combined_single_color(limits, ax, color, label):
+    r'''! Plot LDL25/HDL25 combined into one trace based on applicable mode.
+
+    @param limits Dict returned by compute_disruptivity_limits().
+    @param ax Axes object to plot on.
+    @param color Line color.
+    @param label Legend label.
+    '''
+    tm = limits['tm_times']
+    in_h = limits['in_h_mode']
+    ldl = limits['all_limits_units']['LDL25']['value']
+    hdl = limits['all_limits_units']['HDL25']['value']
+    combined = np.where(in_h, hdl, ldl)
+    ax.plot(tm, combined, 'o-', color=color, label=label)
+
+def print_disruptivity_limits(tt, limits=None):
+    r'''! Compute and print a summary of all disruptivity-proxy limits with units, 
+    their peak values, and their threshold.
+
+    @param tt TokaMaker_TORAX instance.
+    @param limits Optional precomputed limits dict from compute_disruptivity_limits().
+    '''
+    return _print_limits_units(limits or compute_disruptivity_limits(tt))
+
+#### Plotting helpers for the limits with units, actual value vs threshold ####
+def shade_limit_region(ax, tm_times, entry):
+    r'''! Shade the unsafe side of a limit's threshold curve on an existing axis.
+
+    @param ax Matplotlib axis to shade with data already plotted.
+    @param tm_times Times matching the threshold curve.
+    @param entry One limits['all_limits_units'] entry from compute_disruptivity_limits().
+    '''
+    limit_curve = entry['limit_curve']
+    if not entry['shade'] or np.all(np.isnan(limit_curve)):
+        return
+    ylim = ax.get_ylim()
+    bad_edge = ylim[0] if entry['worst'] == 'min' else ylim[1]
+    ax.fill_between(tm_times, limit_curve, bad_edge, color='red', alpha=0.1)
+    ax.set_ylim(ylim)
+
+def _plot_on_units(limits, ax, keys, yscale, title):
+    r'''! Plot a subset of limits with units on a given axis, each key's actual value
+    overplotted against its own threshold curve, shading the unsafe side of the threshold.
+
+    @param limits Dictionary containing all limits with units.
+    @param ax Matplotlib axis to plot on.
+    @param keys List of limits['all_limits_units'] keys to include.
+    @param yscale 'linear' or 'log'.
+    @param title Figure title.
+    '''
+    units = None
+    limit_curve = None
+    for key in keys:
+        entry = limits['all_limits_units'][key]
+        ax.plot(limits['tm_times'], entry['value'], 'o-', markersize=3, label=entry['label'])
+        assert units is None or units == entry['units'], f"mixed units in group {keys}: {units} vs {entry['units']}"
+        units = entry['units']
+        limit_curve = entry['limit_curve']
+
+    ax.set_yscale(yscale)
+    ax.set_xlabel('time [s]')
+    ax.set_ylabel(units)
+    ax.set_title(title)
+    ax.grid(alpha=0.3, which='both')
+
+    if not np.all(np.isnan(limit_curve)):
+        ax.plot(limits['tm_times'], limit_curve, 'r--', label='limit')
+        shade_limit_region(ax, limits['tm_times'], entry)
+    ax.legend(fontsize=8)
+
+def _plot_subset_units(limits, keys, title, scale='linear', save_path=None, display=True):
+    r'''! Plot a chosen subset of limits with units (by their limits['all_limits_units'] key) on
+    one figure, showing the actual plasma quantity against its threshold curve.
+
+    @param limits Dictionary containing all limits with units.
+    @param keys List of limits['all_limits_units'] keys to include.
+    @param title Figure title.
+    @param scale 'linear', 'log', or 'both'.
+    @param save_path Path to save the plot, if None the plot is not saved.
+    @param display Whether to display the plot.
+    '''
+    if scale not in ('linear', 'log', 'both'):
+        raise ValueError("scale must be 'linear', 'log', or 'both'")
+
+    if scale == 'both':
+        fig, (ax_lin, ax_log) = plt.subplots(1, 2, figsize=(14, 5))
+        _plot_on_units(limits, ax_lin, keys, 'linear', 'linear scale')
+        _plot_on_units(limits, ax_log, keys, 'log', 'log scale')
+    else:
+        fig, ax = plt.subplots(figsize=(8, 5))
+        _plot_on_units(limits, ax, keys, scale, f'{scale} scale')
+
+    fig.suptitle(title)
+    plt.tight_layout()
+    _save_or_display(fig, save_path, display)
+
+#### Show plots gives all the limits together on a 2x3 grid with units, actual value vs threshold ####
+def _show_plots_units(limits, scale='linear', save_path=None, display=True):
+    r'''! Plot all limits together on a 2x3 grid, each subplot with units
+    and the actual plasma quantity overplotted against its threshold curve.
+
+    @param limits Dict returned by compute_disruptivity_limits().
+    @param scale 'linear' or 'log' y-axis scale, applied to every subplot.
+    @param save_path Path to save the plot, if None the plot is not saved.
+    @param display Whether to display the plot.
+    '''
+    if scale not in ('linear', 'log'):
+        raise ValueError("scale must be 'linear' or 'log'")
+
+    groups = [(['n_e_line'], 'Greenwald density'), (['LDL25', 'HDL25'], 'Maris LDL/HDL metrics'),
+              (['troyon'], 'Troyon beta limit'), (['q95'], 'q95'), (['q0'], 'q0'), (['vde'], 'Vertical stability')]
+
+    fig, axes = plt.subplots(2, 3, figsize=(15, 8))
+    for ax, (keys, title) in zip(axes.flat, groups):
+        if keys == ['LDL25', 'HDL25']:
+            plot_ldl_hdl_with_mode(limits, ax=ax)
+        else:
+            _plot_on_units(limits, ax, keys, scale, title)
+
+    fig.suptitle('Disruptivity-proxy limits')
+    plt.tight_layout()
+    _save_or_display(fig, save_path, display)
+
+#### Print individual limits ####
+def _print_limits_units(limits):
+    r'''! Print a summary of all limits with units, peak values, and threshold.
+    
+    @param limits Dict returned by compute_disruptivity_limits().
+    '''
+    print('tm_times [s]:', np.round(limits['tm_times'], 1))
+    for entry in limits['all_limits_units'].values():
+        print(f'{entry["label"]:14s} {np.array2string(entry["value"], precision=3, max_line_width=200)}')
+
+    print()
+    print('=======================================================')
+    print('  Disruptivity-Proxy Limits')
+    print('=======================================================')
+    for entry in limits['all_limits_units'].values():
+        print(f'  {entry["label"]:16s} peak={entry["peak"]:.3f} {entry["units"]}  at t={entry["peak_time"]:.0f}s')
+    print('=======================================================')
 
 # -- Coil current plot ---------------------------------------------------------
 
