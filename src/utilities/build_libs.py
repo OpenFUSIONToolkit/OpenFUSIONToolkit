@@ -655,6 +655,24 @@ def find_rocm(name, required):
     return rocm_path
 
 
+def find_mpi_include(name, config_dict):
+    # Find folder with "mpi.h", for sources that are not compiled with the MPI compiler wrappers
+    if 'MPI_INCLUDE' in config_dict:
+        return config_dict['MPI_INCLUDE']
+    # Folders used by the compiler wrapper ("-show" is supported by MPICH and OpenMPI), then next to its "bin" folder
+    include_dirs = []
+    result, errcode = run_command("{0} -show".format(config_dict['MPI_CXX']))
+    if errcode == 0:
+        include_dirs = re.findall(r'(?:^|\s)-I\s*(\S+)', result)
+    mpi_root = os.path.dirname(os.path.dirname(config_dict['MPI_CXX']))
+    include_dirs.append(os.path.join(mpi_root, 'include'))
+    for include_dir in include_dirs:
+        if os.path.isfile(os.path.join(include_dir, 'mpi.h')):
+            return include_dir
+    error_exit('{0} could not find the folder containing "mpi.h"'.format(name),
+               ('Searched in: {0}'.format(', '.join(include_dirs)), 'Specify the folder with "--mpi_include_dir"'))
+
+
 class package:
     name = "Unitialized"
     display_name = None
@@ -2134,9 +2152,7 @@ class STRUMPACK(package):
             compilers = {'CC': '{MPI_CC}', 'CXX': '{MPI_CXX}', 'FC': '{MPI_FC}'}
             if self.hip_arch:
                 # HIP sources are not compiled with the MPI compiler wrappers
-                mpi_root = os.path.dirname(os.path.dirname(self.config_dict['MPI_CXX']))
-                mpi_include = self.config_dict.get('MPI_INCLUDE', os.path.join(mpi_root, 'include'))
-                cmake_options.append('-DCMAKE_HIP_FLAGS:STRING="-I{0}"'.format(mpi_include))
+                cmake_options.append('-DCMAKE_HIP_FLAGS:STRING="-I{0}"'.format(find_mpi_include(self.name, self.config_dict)))
         else:
             cmake_options.append("-DSTRUMPACK_USE_MPI:BOOL=OFF")
         if self.shared_libs:
@@ -2456,7 +2472,7 @@ group.add_argument("--mpi_cxx", default=None, type=str, help="MPI C++ compiler w
 group.add_argument("--mpi_fc", default=None, type=str, help="MPI FORTRAN compiler wrapper")
 group.add_argument("--mpi_lib_dir", default=None, type=str, help="MPI library directory")
 group.add_argument("--mpi_libs", default=None, type=str, help="MPI libraries")
-group.add_argument("--mpi_include_dir", default=None, type=str, help="MPI include directory")
+group.add_argument("--mpi_include_dir", default=None, type=str, help="MPI include directory (folder containing \"mpi.h\", default: from MPI C++ compiler wrapper if needed)")
 group.add_argument("--mpi_use_headers", action="store_true", default=False, help="Use header-based MPI interface instead of Fortran 2008 module")
 #
 group = parser.add_argument_group("HDF5", "HDF5 package options")

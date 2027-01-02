@@ -32,7 +32,7 @@
 MODULE oft_native_solvers
 USE oft_local
 USE oft_base
-USE oft_stitching, ONLY: oft_seam
+USE oft_stitching, ONLY: oft_seam, oft_stitch_active
 USE oft_scatter, ONLY: oft_scatter_plan, scatter_plan_setup_local, scatter_plan_delete, scatter_local, &
   OFT_SCATTER_INSERT, OFT_SCATTER_ADD, oft_index_set, index_set_create, index_set_grow, index_set_delete
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_cvector_ptr, &
@@ -2574,8 +2574,9 @@ ELSE
     CALL native_vector_setup_local(self%glocs(1),g%nslice,self%local_stitch(1))
     CALL native_vector_setup_local(self%ulocs(1),u%nslice,self%local_stitch(1))
     self%solvers(1)%s%A=>self%alocals(1)
-    IF((g%nslice==g%n).AND.(g%ng==INT(g%n,i8)))THEN
-      !---Vectors are the same without other processes or periodic entries, so values can stay on the GPU
+    IF((g%nslice==g%n).AND.(g%ng==INT(g%n,i8)).AND.(.NOT.oft_stitch_active(u%stitch_info)))THEN
+      !---Vectors are the same without other processes or periodic entries, so values can stay on the GPU. A process
+      !   that owns all rows but shares some must use the exchange below, as the processes it shares them with do
       CALL self%glocs(1)%copy(g)
       CALL self%ulocs(1)%copy(u)
       CALL self%solvers(1)%s%apply(self%ulocs(1),self%glocs(1))
@@ -2586,8 +2587,8 @@ ELSE
       CALL u%get_slice(self%ulocs(1)%v)
       CALL self%glocs(1)%host_changed()
       CALL self%ulocs(1)%host_changed()
-      !---Solve sub-system
-      CALL self%solvers(1)%s%apply(self%ulocs(1),self%glocs(1))
+      !---Solve sub-system (processes may own no rows, but still receive shared values below)
+      IF(g%nslice>0)CALL self%solvers(1)%s%apply(self%ulocs(1),self%glocs(1))
       !---Replace local slice into solution
       CALL self%ulocs(1)%sync_host()
       CALL u%restore_slice(self%ulocs(1)%v)

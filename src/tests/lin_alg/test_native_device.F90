@@ -226,7 +226,8 @@ USE oft_solver_base, ONLY: oft_solver
 #ifdef HAVE_CUDSS
 USE oft_lu, ONLY: oft_cudss_stats
 #endif
-USE oft_stitching, ONLY: oft_seam, destory_seam, oft_stitch_active
+USE oft_stitching, ONLY: oft_seam, seam_list, destory_seam, oft_stitch_active
+USE oft_la_utils, ONLY: create_vector, create_matrix
 USE fem_base, ONLY: oft_ml_fem_type
 USE fem_composite, ONLY: oft_ml_fem_comp_type
 USE oft_lag_basis, ONLY: oft_lag_setup
@@ -315,6 +316,8 @@ CLASS IS(oft_native_matrix)
 #ifdef HAVE_CUDSS
     IF(oft_env%use_gpu.AND.(oft_env%nprocs==1))CALL test_lu_checks
 #endif
+  CASE(11) ! Block-Jacobi with one process owning all rows
+    CALL test_single_owner
   END SELECT
 CLASS DEFAULT
   CALL oft_abort('Native matrix required','test_native_device',__FILE__)
@@ -1072,6 +1075,100 @@ CALL a%delete
 CALL xr%delete; CALL g0%delete
 DEALLOCATE(a,xr,g0)
 END SUBROUTINE test_lu
+! Block-Jacobi with one block on 2 processes, where the first owns all rows of a tridiagonal matrix and the
+! second only holds copies of three of them. Both must take part in the same exchanges, and get the solution
+SUBROUTINE test_single_owner
+INTEGER(i4), PARAMETER :: n=12,ioff=4
+INTEGER(i4) :: i,j,nloc,nnz
+LOGICAL :: owner
+TYPE(oft_seam), TARGET :: seam
+TYPE(oft_map), TARGET :: map
+TYPE(oft_graph), TARGET :: graph
+TYPE(seam_list) :: seams(1)
+TYPE(map_list) :: maps(1)
+TYPE(oft_graph_ptr) :: graphs(1,1)
+TYPE(oft_bjprecond) :: solver
+CLASS(oft_vector), POINTER :: x,xr,g
+CLASS(oft_matrix), POINTER :: a
+REAL(r8), POINTER, CONTIGUOUS :: va(:)
+IF(oft_env%nprocs/=2)CALL oft_abort('Test requires 2 processes','test_single_owner',__FILE__)
+owner=(oft_env%rank==0)
+nloc=MERGE(n,3,owner)
+!---Rows ioff+1 to ioff+3 are shared
+seam%nproc_con=u%stitch_info%nproc_con
+seam%proc_split=u%stitch_info%proc_split
+seam%proc_con=>u%stitch_info%proc_con
+seam%send_reqs=>u%stitch_info%send_reqs
+seam%recv_reqs=>u%stitch_info%recv_reqs
+seam%nbe=3; seam%nbemax=3; seam%nle=3
+ALLOCATE(seam%be(nloc),seam%lbe(3),seam%leo(3),seam%kle(0:2),seam%lle(2,3))
+seam%lbe=[(MERGE(ioff,0,owner)+i,i=1,3)]
+seam%be=.FALSE.
+seam%be(seam%lbe)=.TRUE.
+seam%leo=owner
+seam%kle=[1,1,4]
+DO i=1,3
+  seam%lle(:,i)=[i,-1]
+END DO
+map%n=nloc; map%ng=n; map%nslice=MERGE(n,0,owner)
+ALLOCATE(map%slice(map%nslice),map%lge(nloc))
+map%slice=[(i,i=1,map%nslice)]
+map%lge=[(INT(i+MERGE(0,ioff,owner),i8),i=1,nloc)]
+seams(1)%s=>seam
+maps(1)%m=>map
+CALL create_vector(x,seams,maps,native=.TRUE.)
+CALL x%new(xr); CALL x%new(g)
+!---Tridiagonal matrix, as a sum of contributions from both processes
+graph%nr=nloc; graph%nc=nloc; graph%nrg=n; graph%ncg=n
+ALLOCATE(graph%kr(nloc+1),graph%lc(3*nloc))
+nnz=0
+DO i=1,nloc
+  graph%kr(i)=nnz+1
+  DO j=MAX(1,i-1),MIN(nloc,i+1)
+    nnz=nnz+1
+    graph%lc(nnz)=j
+  END DO
+END DO
+graph%kr(nloc+1)=nnz+1
+graph%nnz=nnz
+graphs(1,1)%g=>graph
+CALL create_matrix(a,graphs,x,x,native=.TRUE.)
+SELECT TYPE(a)
+CLASS IS(oft_native_matrix)
+  CALL a%borrow_vals(va,OFT_ACCESS_WRITE)
+  DO i=1,a%nr
+    DO j=a%kr(i),a%kr(i+1)-1
+      va(j)=MERGE(3.d0,-1.d0,a%lc(j)==i)
+    END DO
+  END DO
+  CALL a%release_vals(va,OFT_ACCESS_WRITE)
+  a%offload=oft_env%use_gpu
+END SELECT
+CALL a%assemble(x)
+!---Solution is known
+CALL xr%borrow_local(va,OFT_ACCESS_WRITE)
+DO i=1,nloc
+  va(i)=SIN(REAL(map%lge(i),r8))
+END DO
+CALL xr%release_local(va,OFT_ACCESS_WRITE,.FALSE.)
+CALL a%apply(xr,g)
+solver%A=>a
+solver%nlocal=1
+ALLOCATE(oft_lusolver::solver%pre)
+SELECT TYPE(pre=>solver%pre)
+CLASS IS(oft_lusolver)
+  pre%package='lapack'
+END SELECT
+DO i=1,2
+  CALL x%set(0.d0)
+  CALL solver%apply(x,g)
+  CALL near_check(x,xr,1.d-12,'block-Jacobi with one process owning all rows')
+END DO
+CALL solver%delete
+CALL a%delete
+CALL x%delete; CALL xr%delete; CALL g%delete
+DEALLOCATE(a,x,xr,g)
+END SUBROUTINE test_single_owner
 ! A zero right hand side has the solution zero, but one without valid numbers must not
 SUBROUTINE check_nan(solver,msg)
 CLASS(oft_solver), INTENT(inout) :: solver

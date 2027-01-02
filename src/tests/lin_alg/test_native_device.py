@@ -87,6 +87,15 @@ def test_native_device_mpi2(test_id):
     assert run_native_device(test_id, True, nprocs=2)
 
 
+@pytest.mark.coverage
+@pytest.mark.mpi
+@pytest.mark.parametrize('use_gpu', [pytest.param(False, id='host'),
+                                     pytest.param(True, id='device', marks=pytest.mark.gpu)])
+def test_native_single_owner(use_gpu):
+    '''Block-Jacobi with one block where one of 2 processes owns all rows'''
+    assert run_native_device(11, use_gpu, nprocs=2)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize('nthreads', (1, 4, 8))
 def test_native_device_threads(nthreads):
