@@ -4,7 +4,7 @@
 * SPDX-License-Identifier: LGPL-3.0-only
 *------------------------------------------------------------------------------
 * Device memory interface for GPU backends that do not use OpenMP offload (selected by
-* OFT_GPU_BACKEND), currently only the shadow backend. Backends that use OpenMP offload
+* OFT_GPU_BACKEND), currently only `shadow`. Backends that use OpenMP offload
 * manage memory with directives in oft_device.F90 instead. Only called from that file.
 *
 * All functions wait for completion before returning.
@@ -25,9 +25,5 @@ int oft_dev_upload_c(void *dev, const void *host, size_t nbytes);
 
 /* Copy from device to host, returns 0 on success */
 int oft_dev_download_c(void *host, const void *dev, size_t nbytes);
-
-/* Mark a host (on_device=0) or device (on_device=1) copy as out of date. Debugging backends
-*  overwrite it so that later use is noticed, others do nothing */
-void oft_dev_poison_c(void *data, size_t nbytes, int on_device);
 
 #endif

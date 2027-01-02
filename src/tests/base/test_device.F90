@@ -9,15 +9,86 @@
 !!
 !! Mixes host access and device kernels in different orders and checks values, which
 !! copies are current, and the number of transfers. Kernels are written as in the rest of
-!! OFT: OpenMP target regions on explicit-shape array arguments. Results are checked in
-!! test_device.py.
+!! OFT: OpenMP loops on explicit-shape array arguments, which are target regions only with
+!! backends that use OpenMP offload (`OFT_GPU_OFFLOAD`). Target regions that run on the CPU
+!! instead can hang with GCC on macOS. Results are checked in test_device.py.
 !!
 !! @date December 2026
 !! @ingroup testing
 !--------------------------------------------------------------------------------
+! Kernels are in their own module, as target regions must not see oft_base (see oft_device_kernels)
+MODULE test_device_kernels
+USE oft_local
+IMPLICIT NONE
+CONTAINS
+! x = a*x
+SUBROUTINE k_scale(n,a,x)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: a
+REAL(r8), INTENT(inout) :: x(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(tofrom: x)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  x(i)=a*x(i)
+END DO
+END SUBROUTINE k_scale
+! y = a*x
+SUBROUTINE k_copy(n,a,x,y)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: a
+REAL(r8), INTENT(in) :: x(n)
+REAL(r8), INTENT(out) :: y(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: x) map(from: y)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  y(i)=a*x(i)
+END DO
+END SUBROUTINE k_copy
+! z(ind) = a*z(ind) (complex scalars must be mapped, see oft_device_kernels)
+SUBROUTINE k_scale_ind(n,a,ind,z)
+INTEGER(i4), INTENT(in) :: n
+COMPLEX(c8), INTENT(in) :: a
+INTEGER(i4), INTENT(in) :: ind(n)
+COMPLEX(c8), INTENT(inout) :: z(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: a,ind) map(tofrom: z)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  z(ind(i))=a*z(ind(i))
+END DO
+END SUBROUTINE k_scale_ind
+! z(ind) = -z(ind), with 8-byte integers and single-precision complex values
+SUBROUTINE k_negate_ind(n,ind,z)
+INTEGER(i4), INTENT(in) :: n
+INTEGER(i8), INTENT(in) :: ind(n)
+COMPLEX(c4), INTENT(inout) :: z(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: ind) map(tofrom: z)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  z(ind(i))=-z(ind(i))
+END DO
+END SUBROUTINE k_negate_ind
+END MODULE test_device_kernels
+
 MODULE test_device_helpers
 USE oft_base
 USE oft_device
+USE test_device_kernels
 IMPLICIT NONE
 #include "local.h"
 INTEGER(i4) :: nfail = 0 ! Number of failed checks
@@ -50,47 +121,12 @@ REAL(r8), INTENT(in) :: x(:)
 LOGICAL :: stale
 stale=ALL(TRANSFER(x,[0_i8])==-1_i8)
 END FUNCTION is_stale
-! x = a*x
-SUBROUTINE k_scale(n,a,x)
-INTEGER(i4), INTENT(in) :: n
-REAL(r8), INTENT(in) :: a
-REAL(r8), INTENT(inout) :: x(n)
-INTEGER(i4) :: i
-!$omp target teams distribute parallel do map(tofrom: x)
-DO i=1,n
-  x(i)=a*x(i)
-END DO
-END SUBROUTINE k_scale
-! y = a*x
-SUBROUTINE k_copy(n,a,x,y)
-INTEGER(i4), INTENT(in) :: n
-REAL(r8), INTENT(in) :: a
-REAL(r8), INTENT(in) :: x(n)
-REAL(r8), INTENT(out) :: y(n)
-INTEGER(i4) :: i
-!$omp target teams distribute parallel do map(to: x) map(from: y)
-DO i=1,n
-  y(i)=a*x(i)
-END DO
-END SUBROUTINE k_copy
-! z(ind) = a*z(ind)
-SUBROUTINE k_scale_ind(n,a,ind,z)
-INTEGER(i4), INTENT(in) :: n
-COMPLEX(c8), INTENT(in) :: a
-INTEGER(i4), INTENT(in) :: ind(n)
-COMPLEX(c8), INTENT(inout) :: z(n)
-INTEGER(i4) :: i
-!$omp target teams distribute parallel do map(to: ind) map(tofrom: z)
-DO i=1,n
-  z(ind(i))=a*z(ind(i))
-END DO
-END SUBROUTINE k_scale_ind
 ! Offload is disabled: no device copies, and all calls leave the host array alone
 SUBROUTINE test_disabled
 REAL(r8), POINTER, CONTIGUOUS :: v(:)
 TYPE(oft_dev_array), TARGET :: dev
 ALLOCATE(v(10)); v=1.d0
-CALL check(.NOT.oft_dev_use(1000000),'offload used while disabled')
+CALL check(.NOT.(oft_dev_use(1000000).OR.oft_dev_use_vec(1000000)),'offload used while disabled')
 CALL oft_dev_create(dev,v)
 CALL check(.NOT.dev%enabled,'device copy created while disabled')
 CALL oft_dev_to_device(dev)
@@ -110,6 +146,8 @@ REAL(r8), POINTER, CONTIGUOUS :: x(:),y(:),xd(:),yd(:)
 TYPE(oft_dev_array), TARGET :: xdev,ydev
 CALL check(oft_dev_use(oft_env%gpu_min_size),'size at the limit is not offloaded')
 CALL check(.NOT.oft_dev_use(oft_env%gpu_min_size-1),'size below the limit is offloaded')
+CALL check((oft_env%gpu_min_size==100).AND.(oft_env%gpu_min_vec_size==200),'size limits of the input file')
+CALL check(oft_dev_use_vec(200).AND.(.NOT.oft_dev_use_vec(199)),'size limit of vectors')
 ALLOCATE(x(n),y(n)); x=1.d0; y=-1.d0
 CALL oft_dev_create(xdev,x)
 CALL oft_dev_create(ydev,y)
@@ -189,6 +227,8 @@ SUBROUTINE test_types
 INTEGER(i4), PARAMETER :: n = 100
 INTEGER(i4) :: i
 INTEGER(i4), POINTER, CONTIGUOUS :: ind(:),indd(:)
+INTEGER(i8), POINTER, CONTIGUOUS :: ind8(:),ind8d(:)
+COMPLEX(c4), POINTER, CONTIGUOUS :: z4(:),z4d(:)
 COMPLEX(c8), POINTER, CONTIGUOUS :: z(:),zd(:)
 REAL(r8), POINTER, CONTIGUOUS :: e(:),ed(:)
 TYPE(oft_dev_array), TARGET :: idev,zdev,edev
@@ -211,6 +251,25 @@ CALL check_transfers(2,1,'transfers for integer and complex arrays')
 CALL oft_dev_delete(idev)
 CALL oft_dev_delete(zdev)
 DEALLOCATE(ind,z)
+ALLOCATE(ind8(n),z4(n))
+ind8=[(INT(n+1-i,i8),i=1,n)]
+z4=[(CMPLX(i,-i,c4),i=1,n)]
+CALL oft_dev_create(idev,ind8)
+CALL oft_dev_create(zdev,z4)
+CALL check(oft_dev_stats%bytes_alloc==16*n,'memory for 8-byte integer and single-precision complex arrays')
+CALL oft_dev_to_device(idev)
+CALL oft_dev_to_device(zdev)
+CALL oft_dev_get(idev,ind8d)
+CALL oft_dev_get(zdev,z4d)
+CALL check((SIZE(ind8d)==n).AND.(SIZE(z4d)==n),'size of 8-byte integer and single-precision complex arrays')
+CALL k_negate_ind(n,ind8d,z4d)
+CALL oft_dev_device_changed(zdev)
+CALL oft_dev_to_host(zdev)
+CALL check(ALL(z4==[(CMPLX(-i,i,c4),i=1,n)]),'single-precision complex values')
+CALL check_transfers(2,1,'transfers for 8-byte integer and single-precision complex arrays')
+CALL oft_dev_delete(idev)
+CALL oft_dev_delete(zdev)
+DEALLOCATE(ind8,z4)
 ALLOCATE(e(0))
 CALL oft_dev_create(edev,e)
 CALL oft_dev_to_device(edev)
@@ -335,7 +394,7 @@ passed=ALL(v==2.d0*i)
 CALL oft_dev_delete(dev)
 DEALLOCATE(v)
 END FUNCTION thread_cycle
-! The shadow backend must make missing calls visible
+! Filling stale copies must make missing calls visible
 SUBROUTINE test_stale
 INTEGER(i4), PARAMETER :: n = 20
 INTEGER(i4), POINTER, CONTIGUOUS :: ind(:)
@@ -403,7 +462,7 @@ CASE(2) ! Offload enabled
   CALL test_types
   CALL test_copy
   CALL test_threads
-  IF(OFT_GPU_BACKEND=='shadow')CALL test_stale
+  IF(oft_dev_fill_stale)CALL test_stale
 CASE(3:8)
   CALL test_misuse(test_id)
 CASE(9) ! Offload requested without a backend, which must have stopped in oft_init

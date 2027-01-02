@@ -1038,6 +1038,7 @@ DO i=1,nr
     IF(.NOT.ASSOCIATED(mats(i,j)%m))CYCLE
     SELECT TYPE(cmat=>mats(i,j)%m)
       TYPE IS(oft_native_matrix)
+        CALL cmat%sync_host()
         !---Entries of block (i,j) are stored contiguously by row in the sub-matrix
         jn=this%map(i,j)%kr(this%i_map(i)%n+1)-this%map(i,j)%kr(1)
         IF(jn>0)CALL nk_scatter(jn,this%map(i,j)%lc_map(this%map(i,j)%kr(1):),cmat%M(this%map(i,j)%kr(1):), &
@@ -1047,6 +1048,7 @@ DO i=1,nr
     END SELECT
   END DO
 END DO
+CALL this%host_changed()
 END SUBROUTINE combine_native
 !
 #ifdef HAVE_PETSC
@@ -1211,6 +1213,7 @@ DO i=1,nr
     IF(.NOT.ASSOCIATED(mats(i,j)%m))CYCLE
     SELECT TYPE(cmat=>mats(i,j)%m)
       TYPE IS(oft_native_cmatrix)
+        CALL cmat%sync_host()
         !---Entries of block (i,j) are stored contiguously by row in the sub-matrix
         jn=this%map(i,j)%kr(this%i_map(i)%n+1)-this%map(i,j)%kr(1)
         IF(jn>0)CALL nk_scatter(jn,this%map(i,j)%lc_map(this%map(i,j)%kr(1):),cmat%M(this%map(i,j)%kr(1):), &
@@ -1218,6 +1221,7 @@ DO i=1,nr
     END SELECT
   END DO
 END DO
+CALL this%host_changed()
 END SUBROUTINE combine_native
 END SUBROUTINE combine_matrices_comp
 !---------------------------------------------------------------------------------

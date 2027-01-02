@@ -23,6 +23,7 @@ oft_in_template = """
  omp_nthreads={0}
  use_gpu={1}
  gpu_min_size=100
+ gpu_min_vec_size=200
 /
 
 &test_device_options

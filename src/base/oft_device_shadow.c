@@ -4,8 +4,7 @@
 * SPDX-License-Identifier: LGPL-3.0-only
 *------------------------------------------------------------------------------
 * Shadow GPU backend: device memory is a second host allocation, so transfers can be
-* debugged without a GPU. Copies that are out of date are filled with bytes 0xFF, which
-* are NaN as real or complex values and -1 as integers.
+* debugged without a GPU. Copies that are out of date are filled in oft_device.F90.
 *----------------------------------------------------------------------------*/
 #include <stdlib.h>
 #include <string.h>
@@ -13,10 +12,8 @@
 
 void *oft_dev_alloc_c(const void *host, size_t nbytes)
 {
-  void *dev = malloc(nbytes);
   (void)host;
-  if (dev) memset(dev, 0xFF, nbytes);
-  return dev;
+  return malloc(nbytes);
 }
 
 void oft_dev_free_c(const void *host, void *dev)
@@ -35,10 +32,4 @@ int oft_dev_download_c(void *host, const void *dev, size_t nbytes)
 {
   memcpy(host, dev, nbytes);
   return 0;
-}
-
-void oft_dev_poison_c(void *data, size_t nbytes, int on_device)
-{
-  (void)on_device;
-  memset(data, 0xFF, nbytes);
 }

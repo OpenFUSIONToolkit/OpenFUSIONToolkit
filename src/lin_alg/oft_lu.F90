@@ -37,10 +37,15 @@ USE, INTRINSIC :: iso_c_binding, ONLY: c_bool, c_int, c_int64_t, c_float, c_doub
   c_loc, c_associated
 USE oft_local
 USE oft_base
-USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_graph, OFT_ACCESS_READ, OFT_ACCESS_WRITE
+USE oft_device, ONLY: oft_dev_array, oft_dev_use, oft_dev_use_vec, oft_dev_create, oft_dev_delete, oft_dev_get, &
+  oft_dev_to_device, oft_dev_host_changed
+USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_graph, OFT_ACCESS_READ, OFT_ACCESS_WRITE, OFT_ACCESS_READWRITE
 USE oft_solver_base, ONLY: oft_solver
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_submatrix, native_matrix_cast, native_pattern_diag, &
-  native_pattern_ilu_sched
+  native_pattern_ilu_sched, oft_native_dense_matrix, oft_native_dense_cmatrix, oft_native_vector
+USE oft_native_kernels_dev, ONLY: nkd_norm_inf, nkd_copy
+USE oft_native_kernels_dev_lu, ONLY: nkd_lu_rhs, nkd_lu_sol
+USE oft_gpu_lib, ONLY: gpu_chol_factor, gpu_chol_inverse, gpu_lu_factor, gpu_lu_solve, gpu_lib_error
 USE oft_native_kernels, ONLY: nk_ilu0_factor, nk_ilu0_solve, nk_ilu0_sched_values, &
   native_ilu_sched, native_ilu_sched_build, native_ilu_sched_free, native_ilu_sched_stats, &
   native_ilu_sched_active
@@ -77,7 +82,10 @@ IMPLICIT NONE
 #define DEF_LU_PACK "none"
 #endif
 PRIVATE
-PUBLIC lapack_matinv, lapack_cholesky
+PUBLIC lapack_matinv, lapack_cholesky, native_dense_cholesky_inv, native_dense_lu_solve
+#ifdef HAVE_CUDSS
+PUBLIC oft_cudss_stats
+#endif
 !------------------------------------------------------------------------------
 !> Native ILU(0) preconditioner information object
 !!
@@ -203,6 +211,12 @@ END TYPE mkl_ilu_struc
 !! the non-zero pattern has not changed. A full factorization is also performed
 !! automatically if the non-zero pattern or any of the options below has changed since
 !! the last factorization.
+!!
+!! @note If `use_gpu` is set, offload is enabled in builds for AMD GPUs (`OFT_GPU_BACKEND=amd`) and
+!! STRUMPACK was built with HIP, factorizations use the GPU for matrices of sufficient size (see
+!! @ref oft_device::oft_dev_use "oft_dev_use"), one at a time. If STRUMPACK was also built with MAGMA
+!! the factors stay on the GPU, which is then used for solves too. Everything uses the CPU for
+!! factorizations with compression and distributed ones.
 !------------------------------------------------------------------------------
 TYPE :: strumpack_struc
   INTEGER(i4) :: comp_type = -1 !< Compression type (0 -> none, 1 -> HSS, 2 -> BLR, -1 -> default [none])
@@ -210,12 +224,32 @@ TYPE :: strumpack_struc
   INTEGER(i4) :: max_rank = -1 !< Maximum rank of compressed blocks
   INTEGER(i4) :: min_sep_size = -1 !< Minimum separator size for compression
   LOGICAL :: verbose = .FALSE. !< Print STRUMPACK compression/factorization information
+  LOGICAL :: use_gpu = .FALSE. !< Factor (and solve) on the GPU if offload is enabled and supported?
   REAL(r8) :: comp_rel_tol = -1.d0 !< Relative compression tolerance
   REAL(r8) :: comp_abs_tol = -1.d0 !< Absolute compression tolerance
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< STRUMPACK factorization pointer
   INTEGER(i4), POINTER, DIMENSION(:) :: kr => NULL() !< Row pointer (0-based indices)
   INTEGER(i4), POINTER, DIMENSION(:) :: lc => NULL() !< Column indices (0-based indices)
 END TYPE strumpack_struc
+!------------------------------------------------------------------------------
+!> Data for cuDSS solves with vectors on the GPU
+!------------------------------------------------------------------------------
+TYPE :: cudss_dev_struc
+  LOGICAL :: current = .FALSE. !< Scale factors are those of the current factorization?
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: rscale => NULL() !< Row scale factors [n]
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: cscale => NULL() !< Column scale factors [n]
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: b => NULL() !< Scaled right hand side (double precision, only used on the GPU) [n]
+  REAL(r4), POINTER, CONTIGUOUS, DIMENSION(:) :: b4 => NULL() !< Scaled right hand side (single precision, only used on the GPU) [n]
+  REAL(r4), POINTER, CONTIGUOUS, DIMENSION(:) :: x4 => NULL() !< Solution of the scaled system (single precision, only used on the GPU) [n]
+  TYPE(oft_dev_array) :: dev_rscale !< Device copy of `rscale`
+  TYPE(oft_dev_array) :: dev_cscale !< Device copy of `cscale`
+  TYPE(oft_dev_array) :: dev_b !< Device copy of `b`
+  TYPE(oft_dev_array) :: dev_b4 !< Device copy of `b4`
+  TYPE(oft_dev_array) :: dev_x4 !< Device copy of `x4`
+END TYPE cudss_dev_struc
+!------------------------------------------------------------------------------
+!> Size of cuDSS solutions relative to the right hand side from which to compute the residual (scaled system)
+REAL(r8), PARAMETER :: cudss_max_growth = 1.d12
 !------------------------------------------------------------------------------
 !> NVIDIA cuDSS solver information
 !!
@@ -236,6 +270,7 @@ END TYPE strumpack_struc
 !! `iter_refine` (as PARDISO does).
 !------------------------------------------------------------------------------
 TYPE :: cudss_struc
+  TYPE(cudss_dev_struc), POINTER :: dev => NULL() !< Data for solves with vectors on the GPU, if used
   LOGICAL :: verbose = .FALSE. !< Print factor size, memory use and times?
   LOGICAL :: warned = .FALSE. !< Inaccurate solution reported since the last factorization?
   INTEGER(i4) :: nreplaced = 0 !< Number of pivots replaced in the last factorization
@@ -733,7 +768,7 @@ INTERFACE
 !------------------------------------------------------------------------------
   SUBROUTINE oft_strumpack_sparse(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb, &
     f_factors,comp_type,rel_tol,abs_tol,leaf_size,max_rank,min_sep_size, &
-    verbose,matching,info) BIND(C,NAME="oft_strumpack_sparse_c")
+    verbose,matching,gpu,info) BIND(C,NAME="oft_strumpack_sparse_c")
   IMPORT c_int, c_double, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> performs LU decomposition for the
   !! first time, 2 -> performs solve, 3 -> refactor matrix with the
@@ -755,6 +790,7 @@ INTERFACE
   INTEGER(c_int), VALUE, INTENT(in) :: min_sep_size !< Minimum separator size for compression (<=0 -> default)
   INTEGER(c_int), VALUE, INTENT(in) :: verbose !< Print STRUMPACK information (0 -> no, 1 -> yes)
   INTEGER(c_int), VALUE, INTENT(in) :: matching !< Row permutation from MC64 matching (0 -> none, 1 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: gpu !< Device number of GPU to use (-1 -> use the CPU)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
   END SUBROUTINE oft_strumpack_sparse
 #ifdef HAVE_STRUMPACK_MPI
@@ -838,7 +874,7 @@ INTERFACE
   TYPE(c_ptr), INTENT(inout) :: f_factors !< cuDSS solver handle
   INTEGER(c_int), VALUE, INTENT(in) :: refine !< Perform iterative refinement? (ignored in single precision)
   INTEGER(c_int), VALUE, INTENT(in) :: row_perm !< Permute large entries to the diagonal if pivots are too small without it?
-  INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node (selects the GPU)
+  INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node, or number of the GPU to use (see @ref cudss_gpu_index)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success, see @ref cudss_check)
   END SUBROUTINE oft_cudss_dgssv
 !------------------------------------------------------------------------------
@@ -860,7 +896,7 @@ INTERFACE
   TYPE(c_ptr), INTENT(inout) :: f_factors !< cuDSS solver handle
   INTEGER(c_int), VALUE, INTENT(in) :: refine !< Perform iterative refinement? (ignored in single precision)
   INTEGER(c_int), VALUE, INTENT(in) :: row_perm !< Permute large entries to the diagonal if pivots are too small without it?
-  INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node (selects the GPU)
+  INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node, or number of the GPU to use (see @ref cudss_gpu_index)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success, see @ref cudss_check)
   END SUBROUTINE oft_cudss_sgssv
 !------------------------------------------------------------------------------
@@ -883,6 +919,19 @@ INTERFACE
   !! data transferred [bytes]
   REAL(c_double), INTENT(out) :: stats(12)
   END SUBROUTINE oft_cudss_stats
+!------------------------------------------------------------------------------
+!> Solve with cuDSS for a right hand side on the GPU, which must be scaled by the caller
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_cudss_solve_dev(f_factors,single,n,b,x,refine,info) BIND(C,NAME="oft_cudss_solve_dev_c")
+  IMPORT c_int, c_ptr
+  TYPE(c_ptr), VALUE, INTENT(in) :: f_factors !< cuDSS solver handle
+  INTEGER(c_int), VALUE, INTENT(in) :: single !< Are vectors and factors in single precision?
+  INTEGER(c_int), VALUE, INTENT(in) :: n !< Number of rows
+  TYPE(c_ptr), VALUE, INTENT(in) :: b !< Device address of the scaled right hand side [n]
+  TYPE(c_ptr), VALUE, INTENT(in) :: x !< Device address for the solution of the scaled system [n]
+  INTEGER(c_int), VALUE, INTENT(in) :: refine !< Perform iterative refinement? (ignored in single precision)
+  INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success, see @ref cudss_check)
+  END SUBROUTINE oft_cudss_solve_dev
 #endif
 #ifdef HAVE_MKL
 !------------------------------------------------------------------------------
@@ -1167,6 +1216,24 @@ IF(.NOT.self%initialized)THEN
   END SELECT
   self%initialized=.TRUE.
 END IF
+!---Scale of the matrix for single precision
+IF(self%factor_single.AND.self%refactor)THEN
+  self%a_scale=0.d0
+  DO i=1,A_native%nnz
+    self%a_scale=MAX(self%a_scale,ABS(mat_vals(i)))
+  END DO
+  IF(self%a_scale==0.d0)self%a_scale=1.d0
+END IF
+#if defined(HAVE_CUDSS) && defined(OFT_GPU_NVIDIA)
+!---Solve with vectors on the GPU, if possible
+IF(cudss_use_dev(self,u,g))THEN
+  IF(self%refactor)CALL cudss_factor(self,A_native,mat_vals)
+  IF(cudss_solve_dev(self,u,g))THEN
+    DEBUG_STACK_POP
+    RETURN
+  END IF
+END IF
+#endif
 !---Call factorization
 ALLOCATE(vals(A_native%nr,self%nrhs))
 nrhs=1
@@ -1188,13 +1255,6 @@ IF(self%nrhs>1)THEN
 END IF
 ldb=A_native%nr
 IF(self%factor_single)THEN
-  IF(self%refactor)THEN
-    self%a_scale=0.d0
-    DO i=1,A_native%nnz
-      self%a_scale=MAX(self%a_scale,ABS(mat_vals(i)))
-    END DO
-    IF(self%a_scale==0.d0)self%a_scale=1.d0
-  END IF
   ALLOCATE(vals_r4(A_native%nr,nrhs),b_scale(nrhs))
   DO i=1,nrhs
     b_scale(i)=0.d0
@@ -1486,30 +1546,7 @@ CASE("superd")
 #endif
   CASE("cudss")
 #ifdef HAVE_CUDSS
-    IF(self%refactor)THEN
-      !---Full factorization if requested or the non-zero pattern has changed
-      mode=3
-      IF(self%update_graph.OR.(.NOT.lu_key_matches(self%cudss_key,A_native)))mode=1
-      IF(self%factor_single)THEN
-        ALLOCATE(mat_vals_r4(A_native%nnz))
-        DO i=1,A_native%nnz
-          mat_vals_r4(i)=REAL(mat_vals(i)/self%a_scale,r4)
-        END DO
-        CALL oft_cudss_sgssv(mode,A_native%nr,A_native%nnz,nrhs,mat_vals_r4,A_native%lc,A_native%kr, &
-          vals_r4,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
-        DEALLOCATE(mat_vals_r4)
-      ELSE
-        CALL oft_cudss_dgssv(mode,A_native%nr,A_native%nnz,nrhs,mat_vals,A_native%lc,A_native%kr, &
-          vals,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
-      END IF
-      CALL cudss_check('Factorization',ierr)
-      CALL cudss_claim(self%cudss_struct)
-      CALL cudss_keep_matrix(self%cudss_struct,A_native,mat_vals)
-      IF(mode==1)CALL lu_key_set(self%cudss_key,A_native)
-      IF(self%cudss_struct%verbose)CALL cudss_report(self%cudss_struct,A_native%nr,A_native%nnz)
-      self%refactor=.FALSE.
-      self%update_graph=.FALSE.
-    END IF
+    IF(self%refactor)CALL cudss_factor(self,A_native,mat_vals)
     mode=2
     !---Keep the RHS for refinement (FP32, below) or the check of the solution (FP64)
     IF(self%iter_refine.OR.(.NOT.self%factor_single))THEN
@@ -1522,11 +1559,11 @@ CASE("superd")
     END IF
     IF(self%factor_single)THEN
       CALL oft_cudss_sgssv(mode,A_native%nr,A_native%nnz,nrhs,r4_dummy,A_native%lc,A_native%kr, &
-        vals_r4,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+        vals_r4,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),cudss_gpu_index(),ierr)
     ELSE
       CALL oft_cudss_dgssv(mode,A_native%nr,A_native%nnz,nrhs,mat_vals,A_native%lc,A_native%kr, &
         vals,ldb,self%cudss_struct%f_factors,MERGE(1,0,LOGICAL(self%iter_refine)), &
-        MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+        MERGE(1,0,LOGICAL(self%row_perm)),cudss_gpu_index(),ierr)
     END IF
     CALL cudss_check('Solve',ierr)
     IF(.NOT.self%factor_single)THEN
@@ -1595,14 +1632,11 @@ CASE("superd")
 END SELECT
 IF(self%factor_single)THEN
   DO i=1,nrhs
+    !---Otherwise `vals` is still the RHS, which is the solution if it is zero, and keeps any NaN
     IF(b_scale(i)>0.d0)THEN
       sol_scale=b_scale(i)/self%a_scale
       DO j=1,A_native%nr
         vals(j,i)=REAL(vals_r4(j,i),r8)*sol_scale
-      END DO
-    ELSE
-      DO j=1,A_native%nr
-        vals(j,i)=0.d0
       END DO
     END IF
   END DO
@@ -1775,7 +1809,7 @@ end subroutine lusolver_setup_xml
 !> Read STRUMPACK solver options from XML definition
 !!
 !! Supported elements: `comp_type` {none, hss, blr}, `comp_rel_tol`, `comp_abs_tol`,
-!! `leaf_size`, `max_rank`, `min_sep_size`, `verbose`
+!! `leaf_size`, `max_rank`, `min_sep_size`, `verbose`, `use_gpu`
 !------------------------------------------------------------------------------
 subroutine strumpack_setup_xml(self,strumpack_node)
 TYPE(strumpack_struc), INTENT(inout) :: self
@@ -1830,6 +1864,11 @@ IF(ierr==0)THEN
   CALL xml_read_content(current_node,self%verbose,iostat=ierr)
   IF(ierr/=0)CALL oft_xml_abort("Error reading `verbose` node","strumpack_setup_xml",__FILE__)
 END IF
+CALL xml_get_element(strumpack_node,"use_gpu",current_node,ierr)
+IF(ierr==0)THEN
+  CALL xml_read_content(current_node,self%use_gpu,iostat=ierr)
+  IF(ierr/=0)CALL oft_xml_abort("Error reading `use_gpu` node","strumpack_setup_xml",__FILE__)
+END IF
 DEBUG_STACK_POP
 end subroutine strumpack_setup_xml
 !------------------------------------------------------------------------------
@@ -1870,17 +1909,21 @@ INTEGER(i4), INTENT(in) :: ldb !< Lowest dimension of `b`
 REAL(r8), INTENT(inout) :: b(ldb,nrhs) !< Right hand side -> overwritten with solution [ldb,nrhs]
 LOGICAL(c_bool), INTENT(in) :: row_perm !< Permute rows (MC64 matching) before factorization?
 INTEGER(i4), INTENT(out) :: info !< Solver return status (0 -> success)
-INTEGER(i4) :: idummy(1)
+INTEGER(i4) :: idummy(1),gpu
 DEBUG_STACK_PUSH
+gpu=-1
+#ifdef HAVE_STRUMPACK_GPU
+IF(self%use_gpu.AND.oft_dev_use(n))gpu=oft_env%gpu_device
+#endif
 IF(mode==4)THEN
   idummy=0
   CALL oft_strumpack_sparse(mode,0,0,0,values,idummy,idummy,b,1,self%f_factors, &
     self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
-    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),gpu,info)
 ELSE
   CALL oft_strumpack_sparse(mode,n,nnz,nrhs,values,self%lc,self%kr,b,ldb,self%f_factors, &
     self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
-    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),gpu,info)
 END IF
 DEBUG_STACK_POP
 END SUBROUTINE strumpack_sparse_call
@@ -1979,7 +2022,6 @@ CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix (only its st
 INTEGER(i4), INTENT(in) :: nrhs !< Number of RHS
 REAL(r8), CONTIGUOUS, INTENT(in) :: b(:,:) !< Right hand sides
 REAL(r8), CONTIGUOUS, INTENT(in) :: x(:,:) !< Solutions
-REAL(r8), PARAMETER :: max_growth = 1.d12 !< Size of `x` relative to `b` from which to compute the residual
 REAL(r8), PARAMETER :: max_resid = 1.d-1 !< Largest accepted residual, relative to `b` (the residual of a zero solution)
 REAL(r8), PARAMETER :: max_resid_replaced = 1.d-3 !< Same, if pivots were replaced
 INTEGER(i4) :: i,j,k
@@ -1992,7 +2034,7 @@ DO k=1,nrhs
     bmax=MAX(bmax,ABS(b(i,k))*cstruct%row_scale(i))
     xmax=MAX(xmax,ABS(x(i,k))/cstruct%col_scale(i))
   END DO
-  IF((xmax<=max_growth*bmax).AND.(cstruct%nreplaced==0))CYCLE
+  IF((xmax<=cudss_max_growth*bmax).AND.(cstruct%nreplaced==0))CYCLE
   rmax=0.d0
   DO i=1,A_native%nr
     tmp=b(i,k)
@@ -2004,6 +2046,227 @@ DO k=1,nrhs
   IF(rmax>rlimit*bmax)CALL cudss_check('Solve',3)
 END DO
 END SUBROUTINE cudss_check_singular
+!------------------------------------------------------------------------------
+!> Factor a matrix with cuDSS, with the symbolic steps if requested (`update_graph`) or if the
+!! non-zero pattern has changed
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_factor(self,A_native,mat_vals)
+CLASS(oft_lusolver), INTENT(inout) :: self !< Solver object
+CLASS(oft_native_matrix), INTENT(in) :: A_native !< Matrix to factor
+REAL(r8), CONTIGUOUS, INTENT(in) :: mat_vals(:) !< Matrix values
+INTEGER(i4) :: i,mode,ierr
+REAL(r8) :: r8_dummy(1,1)
+REAL(r4) :: r4_dummy(1,1)
+REAL(r4), ALLOCATABLE, DIMENSION(:) :: mat_vals_r4
+DEBUG_STACK_PUSH
+mode=3
+IF(self%update_graph.OR.(.NOT.lu_key_matches(self%cudss_key,A_native)))mode=1
+IF(self%factor_single)THEN
+  ALLOCATE(mat_vals_r4(A_native%nnz))
+  DO i=1,A_native%nnz
+    mat_vals_r4(i)=REAL(mat_vals(i)/self%a_scale,r4)
+  END DO
+  CALL oft_cudss_sgssv(mode,A_native%nr,A_native%nnz,1,mat_vals_r4,A_native%lc,A_native%kr, &
+    r4_dummy,1,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),cudss_gpu_index(),ierr)
+  DEALLOCATE(mat_vals_r4)
+ELSE
+  CALL oft_cudss_dgssv(mode,A_native%nr,A_native%nnz,1,mat_vals,A_native%lc,A_native%kr, &
+    r8_dummy,1,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),cudss_gpu_index(),ierr)
+END IF
+CALL cudss_check('Factorization',ierr)
+CALL cudss_claim(self%cudss_struct)
+CALL cudss_keep_matrix(self%cudss_struct,A_native,mat_vals)
+IF(ASSOCIATED(self%cudss_struct%dev))self%cudss_struct%dev%current=.FALSE.
+IF(mode==1)CALL lu_key_set(self%cudss_key,A_native)
+IF(self%cudss_struct%verbose)CALL cudss_report(self%cudss_struct,A_native%nr,A_native%nnz)
+self%refactor=.FALSE.
+self%update_graph=.FALSE.
+DEBUG_STACK_POP
+END SUBROUTINE cudss_factor
+#ifdef OFT_GPU_NVIDIA
+!------------------------------------------------------------------------------
+!> Can cuDSS use the vectors of a solve on the GPU?
+!!
+!! The right hand side has to be moved to the GPU in any case, so this does not depend on where its
+!! values are.
+!!
+!! @result Use @ref cudss_solve_dev?
+!------------------------------------------------------------------------------
+FUNCTION cudss_use_dev(self,u,g) RESULT(use_dev)
+CLASS(oft_lusolver), INTENT(in) :: self !< Solver object
+CLASS(oft_vector), INTENT(in) :: u !< Solution
+CLASS(oft_vector), INTENT(in) :: g !< Right hand side
+LOGICAL :: use_dev
+use_dev=(TRIM(self%package)=='cudss').AND.oft_dev_use_vec(g%n)
+IF(.NOT.use_dev)RETURN
+!---Refinement in single precision and the submatrix for periodic rows need the host
+use_dev=(self%nrhs==1).AND.(.NOT.ASSOCIATED(self%A_slice)).AND.(.NOT.(self%factor_single.AND.self%iter_refine)) &
+  .AND.(.NOT.omp_in_parallel())
+SELECT TYPE(u)
+CLASS IS(oft_native_vector)
+CLASS DEFAULT
+  use_dev=.FALSE.
+END SELECT
+SELECT TYPE(g)
+CLASS IS(oft_native_vector)
+CLASS DEFAULT
+  use_dev=.FALSE.
+END SELECT
+END FUNCTION cudss_use_dev
+!------------------------------------------------------------------------------
+!> Solve with cuDSS using the values of the vectors on the GPU, see @ref cudss_use_dev
+!!
+!! The solution is left on the GPU. Nothing is moved if the right hand side is there already.
+!!
+!! @result Solved? Otherwise the solution has to be checked on the host, by solving there again
+!! (see @ref cudss_check_singular)
+!------------------------------------------------------------------------------
+FUNCTION cudss_solve_dev(self,u,g) RESULT(solved)
+CLASS(oft_lusolver), INTENT(inout) :: self !< Solver object
+CLASS(oft_vector), INTENT(inout) :: u !< Solution
+CLASS(oft_vector), INTENT(inout) :: g !< Right hand side
+LOGICAL :: solved
+INTEGER(i4) :: n,nbad,ierr
+REAL(r8) :: gmax,xmax
+REAL(r4), POINTER, CONTIGUOUS, DIMENSION(:) :: b4,x4
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: gvals,uvals,b,rscale,cscale
+TYPE(cudss_dev_struc), POINTER :: dev
+DEBUG_STACK_PUSH
+solved=.FALSE.
+!---Every solution is checked on the host if pivots were replaced
+IF((.NOT.self%factor_single).AND.(self%cudss_struct%nreplaced>0))THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+n=g%n
+CALL cudss_dev_setup(self%cudss_struct,n,self%factor_single)
+dev=>self%cudss_struct%dev
+CALL oft_dev_get(dev%dev_rscale,rscale)
+CALL oft_dev_get(dev%dev_cscale,cscale)
+NULLIFY(gvals,uvals)
+SELECT TYPE(g)
+CLASS IS(oft_native_vector)
+  CALL g%borrow_device(gvals,OFT_ACCESS_READ)
+END SELECT
+SELECT TYPE(u)
+CLASS IS(oft_native_vector)
+  CALL u%borrow_device(uvals,OFT_ACCESS_WRITE)
+END SELECT
+xmax=0.d0
+IF(self%factor_single)THEN
+  CALL oft_dev_get(dev%dev_b4,b4)
+  CALL oft_dev_get(dev%dev_x4,x4)
+  gmax=nkd_norm_inf(n,gvals)
+  IF(gmax>0.d0)THEN
+    CALL nkd_lu_rhs(n,gmax,rscale,gvals,b4)
+    CALL call_r4(b4,x4)
+    CALL cudss_check('Solve',ierr)
+    CALL nkd_lu_sol(n,gmax/self%a_scale,cscale,x4,uvals,nbad)
+  ELSE
+    !---Right hand side is the solution if it is zero, and keeps any NaN (as in @ref lusolver_apply)
+    nbad=0
+    CALL nkd_copy(n,gvals,uvals)
+  END IF
+ELSE
+  CALL oft_dev_get(dev%dev_b,b)
+  CALL nkd_lu_rhs(n,rscale,gvals,b,gmax)
+  CALL call_r8(b,uvals)
+  CALL cudss_check('Solve',ierr)
+  CALL nkd_lu_sol(n,cscale,uvals,xmax,nbad)
+END IF
+SELECT TYPE(g)
+CLASS IS(oft_native_vector)
+  CALL g%release_device(gvals,OFT_ACCESS_READ)
+END SELECT
+SELECT TYPE(u)
+CLASS IS(oft_native_vector)
+  CALL u%release_device(uvals,OFT_ACCESS_WRITE)
+END SELECT
+solved=(nbad==0).AND.(self%factor_single.OR.(xmax<=cudss_max_growth*gmax))
+DEBUG_STACK_POP
+CONTAINS
+!> Solve in double precision with device addresses of the vectors
+SUBROUTINE call_r8(b,x)
+REAL(r8), TARGET, INTENT(in) :: b(n) !< Scaled right hand side [n]
+REAL(r8), TARGET, INTENT(inout) :: x(n) !< Solution of the scaled system [n]
+!$omp target data map(to: b) map(from: x)
+!$omp target data use_device_addr(b,x)
+CALL oft_cudss_solve_dev(self%cudss_struct%f_factors,0,n,C_LOC(b),C_LOC(x),MERGE(1,0,LOGICAL(self%iter_refine)),ierr)
+!$omp end target data
+!$omp end target data
+END SUBROUTINE call_r8
+!> Solve in single precision with device addresses of the vectors
+SUBROUTINE call_r4(b,x)
+REAL(r4), TARGET, INTENT(in) :: b(n) !< Scaled right hand side [n]
+REAL(r4), TARGET, INTENT(inout) :: x(n) !< Solution of the scaled system [n]
+!$omp target data map(to: b) map(from: x)
+!$omp target data use_device_addr(b,x)
+CALL oft_cudss_solve_dev(self%cudss_struct%f_factors,1,n,C_LOC(b),C_LOC(x),0,ierr)
+!$omp end target data
+!$omp end target data
+END SUBROUTINE call_r4
+END FUNCTION cudss_solve_dev
+!------------------------------------------------------------------------------
+!> Create work arrays for solves on the GPU, and get the scale factors of the current matrix
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_dev_setup(cstruct,n,single)
+TYPE(cudss_struc), INTENT(inout) :: cstruct !< cuDSS information
+INTEGER(i4), INTENT(in) :: n !< Number of rows
+LOGICAL, INTENT(in) :: single !< Single precision factors?
+IF(ASSOCIATED(cstruct%dev))THEN
+  IF(SIZE(cstruct%dev%rscale)/=n)CALL cudss_dev_delete(cstruct)
+END IF
+IF(.NOT.ASSOCIATED(cstruct%dev))THEN
+  ALLOCATE(cstruct%dev)
+  ALLOCATE(cstruct%dev%rscale(n),cstruct%dev%cscale(n))
+  CALL oft_dev_create(cstruct%dev%dev_rscale,cstruct%dev%rscale)
+  CALL oft_dev_create(cstruct%dev%dev_cscale,cstruct%dev%cscale)
+  IF(single)THEN
+    ALLOCATE(cstruct%dev%b4(n),cstruct%dev%x4(n))
+    CALL oft_dev_create(cstruct%dev%dev_b4,cstruct%dev%b4)
+    CALL oft_dev_create(cstruct%dev%dev_x4,cstruct%dev%x4)
+  ELSE
+    ALLOCATE(cstruct%dev%b(n))
+    CALL oft_dev_create(cstruct%dev%dev_b,cstruct%dev%b)
+  END IF
+END IF
+IF(.NOT.cstruct%dev%current)THEN
+  CALL oft_cudss_scales(cstruct%f_factors,cstruct%dev%rscale,cstruct%dev%cscale)
+  CALL oft_dev_host_changed(cstruct%dev%dev_rscale)
+  CALL oft_dev_host_changed(cstruct%dev%dev_cscale)
+  CALL oft_dev_to_device(cstruct%dev%dev_rscale)
+  CALL oft_dev_to_device(cstruct%dev%dev_cscale)
+  cstruct%dev%current=.TRUE.
+END IF
+END SUBROUTINE cudss_dev_setup
+#endif
+!------------------------------------------------------------------------------
+!> Free the data for solves with vectors on the GPU
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_dev_delete(cstruct)
+TYPE(cudss_struc), INTENT(inout) :: cstruct !< cuDSS information
+IF(.NOT.ASSOCIATED(cstruct%dev))RETURN
+CALL oft_dev_delete(cstruct%dev%dev_rscale)
+CALL oft_dev_delete(cstruct%dev%dev_cscale)
+CALL oft_dev_delete(cstruct%dev%dev_b)
+CALL oft_dev_delete(cstruct%dev%dev_b4)
+CALL oft_dev_delete(cstruct%dev%dev_x4)
+IF(ASSOCIATED(cstruct%dev%rscale))DEALLOCATE(cstruct%dev%rscale,cstruct%dev%cscale)
+IF(ASSOCIATED(cstruct%dev%b))DEALLOCATE(cstruct%dev%b)
+IF(ASSOCIATED(cstruct%dev%b4))DEALLOCATE(cstruct%dev%b4,cstruct%dev%x4)
+DEALLOCATE(cstruct%dev)
+END SUBROUTINE cudss_dev_delete
+!------------------------------------------------------------------------------
+!> Get the number that selects the GPU for cuDSS (modulo the number of GPUs)
+!!
+!! @result GPU used for offload (see @ref oft_base::oft_init "oft_init") if enabled, so that all
+!! work of a process is on the same GPU, otherwise the rank of this process on its node
+!------------------------------------------------------------------------------
+FUNCTION cudss_gpu_index() RESULT(ind)
+INTEGER(i4) :: ind
+ind=oft_env%node_rank
+IF(oft_env%gpu_device>=0)ind=oft_env%gpu_device
+END FUNCTION cudss_gpu_index
 !------------------------------------------------------------------------------
 !> Check if the cuDSS handle of a structure was created by it (or there is none)
 !!
@@ -2041,6 +2304,7 @@ SUBROUTINE cudss_reset_copy(self)
 CLASS(oft_lusolver), INTENT(inout) :: self !< Solver object
 self%cudss_struct%f_factors=C_NULL_PTR
 CALL cudss_forget_matrix(self%cudss_struct)
+NULLIFY(self%cudss_struct%dev)
 CALL lu_key_reset(self%cudss_key)
 NULLIFY(self%A_slice)
 self%initialized=.FALSE.
@@ -2145,7 +2409,7 @@ DO step=0,max_steps
   END DO
   IF(ALL(done).OR.(step==max_steps))EXIT
   CALL oft_cudss_sgssv(2,A_native%nr,A_native%nnz,nrhs,r4_dummy,A_native%lc,A_native%kr, &
-    dx,A_native%nr,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+    dx,A_native%nr,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),cudss_gpu_index(),ierr)
   CALL cudss_check('Solve',ierr)
   DO k=1,nrhs
     DO i=1,A_native%nr
@@ -2302,6 +2566,7 @@ SELECT CASE(TRIM(self%init_package))
     ivals=0; rvals=0.d0
     CALL oft_cudss_dgssv(mode,0,0,0,rvals,ivals,ivals,rvals,1,self%cudss_struct%f_factors,0,0,0,ierr)
     CALL cudss_forget_matrix(self%cudss_struct)
+    CALL cudss_dev_delete(self%cudss_struct)
     CALL lu_key_reset(self%cudss_key)
 #endif
 #ifdef HAVE_MKL
@@ -2346,6 +2611,8 @@ LOGICAL, INTENT(in) :: full_local !< Use the full local matrix?
 LOGICAL, INTENT(in) :: refresh !< Refresh the full local matrix if out of date?
 REAL(r8), CONTIGUOUS, POINTER, INTENT(out) :: mat_vals(:) !< Values to factor
 CHARACTER(LEN=*), INTENT(in) :: caller !< Calling routine (for error messages)
+!---The values are read on the host (here and directly from `M` by callers)
+CALL A_native%sync_host()
 IF(full_local)THEN
   IF(refresh.AND.(.NOT.A_native%full_current))CALL A_native%update_slice
   IF(.NOT.ASSOCIATED(A_native%Mfull))CALL oft_abort('Full local matrix not available', &
@@ -2611,6 +2878,7 @@ IF(self%refactor)THEN
   new_graph=self%update_graph
   IF(.NOT.new_graph)new_graph=lu_dist_graph_changed(self%dist,A_native)
   IF(new_graph)CALL lu_dist_setup(self%dist,A_native,g)
+  CALL A_native%sync_host()
   CALL lu_dist_update(self%dist,A_native)
   SELECT CASE(TRIM(self%package))
     CASE("superd")
@@ -4480,4 +4748,74 @@ IF(oft_env%pm)THEN
   WRITE(*,*)'  Time = ',elapsed_time
 END IF
 END SUBROUTINE lapack_cholesky_real4
+!---------------------------------------------------------------------------------
+!> Invert a symmetric positive-definite dense matrix in place
+!!
+!! Runs on the GPU if `mat%offload` is set and offload is enabled for matrices of this size (see
+!! @ref oft_device::oft_dev_use "oft_dev_use"), and leaves the inverse there. Otherwise uses
+!! @ref lapack_cholesky.
+!---------------------------------------------------------------------------------
+SUBROUTINE native_dense_cholesky_inv(mat,error)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: mat !< Matrix, replaced by its full inverse (only the upper triangle is used)
+INTEGER(i4), INTENT(out) :: error !< Error flag
+REAL(r8) :: elapsed_time
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
+TYPE(oft_timer) :: stimer
+DEBUG_STACK_PUSH
+IF(mat%nr/=mat%nc)CALL oft_abort('Matrix is not square','native_dense_cholesky_inv',__FILE__)
+IF(mat%offload.AND.(mat%nr>0).AND.oft_dev_use(mat%nr))THEN
+  IF(oft_env%pm)THEN
+    WRITE(*,*)'Inverting real matrix (GPU)'
+    CALL stimer%tick
+  END IF
+  CALL mat%borrow_device(vals,OFT_ACCESS_READWRITE)
+  CALL gpu_chol_factor(mat%nr,vals,error)
+  IF(error==0)CALL gpu_chol_inverse(mat%nr,vals,error)
+  CALL mat%release_device(vals,OFT_ACCESS_READWRITE)
+  IF(error/=0)CALL oft_warn('Cholesky inverse on GPU: '//TRIM(gpu_lib_error(error)))
+  IF(oft_env%pm)THEN
+    elapsed_time=stimer%tock()
+    WRITE(*,*)'  Time = ',elapsed_time
+  END IF
+ELSE
+  CALL mat%borrow_vals(vals,OFT_ACCESS_READWRITE)
+  CALL lapack_cholesky(mat%nr,vals,error)
+  CALL mat%release_vals(vals,OFT_ACCESS_READWRITE)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE native_dense_cholesky_inv
+!---------------------------------------------------------------------------------
+!> Factor a complex dense matrix in place, and solve with the factors
+!!
+!! LU is also used for complex symmetric matrices, as it is faster than the symmetric factorization in
+!! threaded LAPACK libraries. Runs on the GPU under the same conditions as @ref native_dense_cholesky_inv.
+!---------------------------------------------------------------------------------
+SUBROUTINE native_dense_lu_solve(mat,nrhs,x,error)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: mat !< Matrix, replaced by its LU factors (row exchanges are not returned)
+INTEGER(i4), INTENT(in) :: nrhs !< Number of right hand sides
+COMPLEX(c8), INTENT(inout) :: x(mat%nr,nrhs) !< Right hand sides, replaced by the solutions [mat%nr,nrhs]
+INTEGER(i4), INTENT(out) :: error !< Error flag
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: ipiv
+INTEGER(i8), ALLOCATABLE, DIMENSION(:) :: ipiv8
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
+DEBUG_STACK_PUSH
+IF(mat%nr/=mat%nc)CALL oft_abort('Matrix is not square','native_dense_lu_solve',__FILE__)
+IF(mat%offload.AND.(mat%nr>0).AND.oft_dev_use(mat%nr))THEN
+  ALLOCATE(ipiv8(mat%nr))
+  CALL mat%borrow_device(vals,OFT_ACCESS_READWRITE)
+  CALL gpu_lu_factor(mat%nr,vals,ipiv8,error)
+  IF(error==0)CALL gpu_lu_solve(mat%nr,nrhs,vals,ipiv8,x,error)
+  CALL mat%release_device(vals,OFT_ACCESS_READWRITE)
+  IF(error/=0)CALL oft_warn('LU solve on GPU: '//TRIM(gpu_lib_error(error)))
+  DEALLOCATE(ipiv8)
+ELSE
+  ALLOCATE(ipiv(mat%nr))
+  CALL mat%borrow_vals(vals,OFT_ACCESS_READWRITE)
+  CALL zgetrf(mat%nr,mat%nr,vals,mat%nr,ipiv,error)
+  IF(error==0)CALL zgetrs('N',mat%nr,nrhs,vals,mat%nr,ipiv,x,mat%nr,error)
+  CALL mat%release_vals(vals,OFT_ACCESS_READWRITE)
+  DEALLOCATE(ipiv)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE native_dense_lu_solve
 END MODULE oft_lu

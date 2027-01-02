@@ -39,7 +39,8 @@ Physics modules with settings groups:
 | `stack_disabled=F`  | Disable stack functionality | bool |
 | `use_petsc=F`       | Use PETSc linear algebra backend | bool |
 | `use_gpu=F`         | Offload supported work to a GPU (requires a build with `OFT_GPU_BACKEND`) | bool |
-| `gpu_min_size=0`    | Smallest problem size to offload (eg. number of rows) | int |
+| `gpu_min_size=0`    | Smallest matrix to offload (number of rows) | int |
+| `gpu_min_vec_size=100000` | Smallest vector for which vector operations, and cuDSS solves with vectors on the GPU, are offloaded (number of entries). Below this size they are usually faster on the CPU, even if the matrix is on the GPU | int |
 
 # Mesh settings {#doc_input_mesh}
 
