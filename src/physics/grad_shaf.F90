@@ -4287,10 +4287,6 @@ zmax=device%spatial_bounds(2,2)
 DO i=1,max_xpoints
   ! IF(ABS(x_point(2,i))<0.2d0)CYCLE
   IF(x_point(1,i)>0.d0.AND.SQRT(SUM((x_point(:,i)-self%o_point)**2))>5.d-2)THEN
-    IF(x_psi(i)>self%plasma_bounds(1))THEN
-      self%plasma_bounds(1)=x_psi(i)
-      self%diverted=.TRUE.
-    END IF
     IF(self%o_point(2)>x_point(2,i))zmin=MAX(zmin,x_point(2,i))
     IF(self%o_point(2)<x_point(2,i))zmax=MIN(zmax,x_point(2,i))
     ! IF(oft_debug_print(1))THEN
@@ -4316,8 +4312,15 @@ DO i=1,max_xpoints
   END IF
 END DO
 
+IF(self%nx_points>0)CALL sort_array(x_psi_sort,ind_sort,self%nx_points)
+psi_interp%u=>self%psi
+CALL psi_interp%setup(device%fe_rep)
+!---Find the boundary, repeating without the other extrema if they exclude all X-points and limiters
+bounds_search: DO
+self%plasma_bounds(1)=-1.d99
+self%diverted=.FALSE.
+x_cut_on=.FALSE.
 IF(self%nx_points>0)THEN
-  CALL sort_array(x_psi_sort,ind_sort,self%nx_points)
   DO i=1,self%nx_points
     self%x_points(:,i)=x_point(:,ind_sort(i))
     IF(device%dipole_mode)THEN
@@ -4358,14 +4361,15 @@ IF(self%nx_points>0)THEN
     self%x_points(:,j)=x_point_old(:,i)
     self%x_vecs(:,j)=x_vec_old(:,i)
     self%plasma_bounds(1)=x_psi_sort(i)
+    self%diverted=.TRUE.
   END DO
-  self%nx_points=j
+  IF(device%dipole_mode.AND.(.NOT.ANY(x_masked)))THEN ! Half-planes do not contain the O-point
+    self%plasma_bounds(1)=x_psi_sort(self%nx_points)
+    self%diverted=.TRUE.
+  END IF
   x_cut_on=ANY(x_masked).AND.(.NOT.device%dipole_mode)
   DEALLOCATE(x_masked)
 END IF
-
-psi_interp%u=>self%psi
-CALL psi_interp%setup(device%fe_rep)
 
 ! !---Get plasma boundary contour
 ! IF(self%plasma_bounds(1)>-1.d98)THEN
@@ -4416,6 +4420,9 @@ IF(vtmp>v)THEN
 END IF
 !$omp end critical
 !$omp end parallel
+IF((v>-1.d98).OR.(self%nsep_points==0))EXIT bounds_search
+self%nsep_points=0
+END DO bounds_search
 DEALLOCATE(psi_vals)
 ! t2=omp_get_wtime()
 ! WRITE(*,*)'Limiter',t2-t1
@@ -4767,6 +4774,7 @@ real(8), intent(inout) :: f(3) !< Logical coordinates of `pt` in `cell` [3]
 real(8), intent(inout) :: pt(2) !< Guess (input); Location of stationary point (output) [2]
 logical, intent(out) :: found !< Was a stationary point found?
 real(8), parameter :: ftol=1.d-10
+real(8), parameter :: flat_tol=1.d-13 !< Change in psi across a cell that is only round-off, relative to psi
 integer(4), parameter :: next(3)=[2,3,1], prev(3)=[3,1,2]
 integer(4) :: i,j,k,cell0,cell_best(2),type_best(2),ptype,ncells
 integer(4), allocatable :: cells(:)
@@ -4894,7 +4902,7 @@ INTEGER(i4), INTENT(in) :: cell1 !< First cell
 INTEGER(i4), INTENT(in) :: cell2 !< Second cell
 INTEGER(i4), INTENT(in) :: side !< Index of edge in `cell1` (opposite this corner)
 INTEGER(i4) :: ii,jj,ka,kb,ptype
-REAL(r8) :: ra(2),tang(2),norm(2),s0,s1,smid,d0,d1,dmid,sprev,dprev,slope1,slope2,f1(3),f2(3)
+REAL(r8) :: ra(2),tang(2),norm(2),s0,s1,smid,d0,d1,dmid,sprev,dprev,slope1,slope2,psi_max,f1(3),f2(3)
 IF(device%saddle_rmask(smesh%reg(cell2)))RETURN
 ka=smesh%lc(next(side),cell1)
 kb=smesh%lc(prev(side),cell1)
@@ -4902,6 +4910,8 @@ ra=smesh%r(1:2,ka)
 tang=smesh%r(1:2,kb)-ra
 norm=[-tang(2),tang(1)]
 norm=SIGN(1.d0,DOT_PRODUCT(norm,smesh%r(1:2,smesh%lc(side,cell1))-ra))*norm ! Into cell1
+psi_max=MAX(MAXVAL(ABS(active_targets%psi_eval%vals(smesh%lc(:,cell1)))), &
+  MAXVAL(ABS(active_targets%psi_eval%vals(smesh%lc(:,cell2)))))
 f1=0.d0
 f2=0.d0
 sprev=0.d0
@@ -4933,7 +4943,7 @@ DO ii=1,2*device%fe_rep%order
   END DO
   slope1=DOT_PRODUCT(cell_grad(cell1,f1),norm)
   slope2=-DOT_PRODUCT(cell_grad(cell2,f2),norm)
-  IF(slope1*slope2<=0.d0)CYCLE
+  IF((slope1*slope2<=0.d0).OR.(MIN(ABS(slope1),ABS(slope2))<=flat_tol*psi_max))CYCLE
   !---Extremum if psi also rises (minimum) or falls (maximum) away from the point along the edge
   ptype=stat_saddle
   IF((d1-d0)*slope1>0.d0)ptype=MERGE(stat_max,stat_min,slope1<0.d0)
@@ -4963,7 +4973,7 @@ REAL(r8), PARAMETER :: slope_tol=1.d-10
 INTEGER(i4) :: ii,jj,kk,ll,kv,kc,nc,nedges,nchange,ptype,ends(2)
 INTEGER(i4), ALLOCATABLE :: edge_pts(:),edge_sign(:)
 REAL(r8), ALLOCATABLE :: grads(:,:)
-REAL(r8) :: fl(3),gop(3,3),vol,d2(6),rv(2),tang(2),slope,gmax
+REAL(r8) :: fl(3),gop(3,3),vol,d2(6),rv(2),tang(2),slope,gmax,psi_max
 kv=smesh%lc(corner,icell)
 IF(smesh%bp(kv))RETURN
 nc=smesh%kpc(kv+1)-smesh%kpc(kv)
@@ -4978,7 +4988,12 @@ DO ii=1,nc
   grads(:,ii)=cell_grad(kc,fl)
 END DO
 gmax=SQRT(MAXVAL(SUM(grads**2,DIM=1)))
-IF(gmax*smesh%hrms<=1.d-14*ABS(active_targets%psi_eval%vals(kv)))THEN ! psi is flat around the vertex
+psi_max=0.d0
+!---Slopes are only round-off where psi is smooth, which is left to the search inside the cells
+DO ii=1,nc
+  psi_max=MAX(psi_max,MAXVAL(ABS(active_targets%psi_eval%vals(smesh%lc(:,smesh%lpc(smesh%kpc(kv)+ii-1))))))
+END DO
+IF(gmax*smesh%hrms<=flat_tol*psi_max)THEN
   DEALLOCATE(grads,edge_pts,edge_sign)
   RETURN
 END IF
@@ -5000,7 +5015,7 @@ DO ii=1,nc
     edge_pts(kk)=smesh%lc(jj,kc)
     tang=smesh%r(1:2,edge_pts(kk))-rv
     slope=DOT_PRODUCT(grads(:,ii),tang)
-    IF(ABS(slope)<=slope_tol*gmax*SQRT(SUM(tang**2)))THEN
+    IF(ABS(slope)<=MAX(slope_tol*gmax*SQRT(SUM(tang**2)),flat_tol*psi_max))THEN
       !---Flat along this edge, use curvature instead
       fl=MERGE(1.d0,0.d0,smesh%lc(:,kc)==kv)
       CALL smesh%jacobian(kc,fl,gop,vol)

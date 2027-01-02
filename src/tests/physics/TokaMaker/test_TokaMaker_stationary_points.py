@@ -256,6 +256,11 @@ def test_point_types(mesh_resolution,fe_order):
         ((6.3,0.5,0.8,-1.0),),
         # Limited on the inner wall, with a higher flux at the outer wall and no X-point in between, only dips
         ((4.84,0.87,0.59,0.67),(5.54,-0.59,1.32,-0.81),(7.27,-2.04,0.79,0.49),(5.69,3.33,0.94,-0.45)),
+        # Limited on the inner wall, with the only X-point beyond a dip
+        ((5.811601,-0.707469,0.894655,0.921317),(5.779871,-1.747735,0.904621,0.30151),
+         (5.610329,-0.365739,0.535561,-0.687952),(7.123129,3.510685,0.74832,0.759403)),
+        # Dips on all sides of the axis, so that every wall point is beyond one of them
+        ((6.2,0.5,0.8,1.0),)+tuple((6.2+1.3*np.cos(t),0.5+1.3*np.sin(t),0.4,-0.6) for t in 0.4*np.pi*np.arange(5)),
     )
     results = mp_run(run_point_types_case,(mesh_resolution,fe_order,fields))
     assert results is not None, "FAILED: process died!"
@@ -267,7 +272,47 @@ def test_point_types(mesh_resolution,fe_order):
     # No plasma: both flux bounds are the largest flux on the mesh
     assert results[2]['x_changes'] == []
     assert results[2]['bounds'][0] == pytest.approx(results[2]['bounds'][1])
-    # Flux at the outer wall, beyond the dip, does not set the boundary
-    assert results[3]['bounds'][0] == pytest.approx(results[3]['inner_wall_max'],abs=1.E-3)
-    assert results[3]['bounds'][0] < results[3]['bounds'][1]
-    assert all(changes >= 4 for changes in results[3]['x_changes'])
+    # Neither the flux at the outer wall nor the X-point sets the boundary if they are beyond a dip
+    for result in results[3:5]:
+        assert result['bounds'][0] == pytest.approx(result['inner_wall_max'],abs=1.E-3)
+        assert result['bounds'][0] < result['bounds'][1]
+        assert all(changes >= 4 for changes in result['x_changes'])
+    # The boundary is still set by the wall or an X-point, where psi is small and positive
+    assert 0.0 < results[5]['bounds'][0] < 0.1
+
+
+def run_smooth_minima_case(fe_order,offsets,mp_q):
+    # Triangles with sides along R and Z, and vertices at all stationary points
+    nr, nz = 14, 12
+    R, Z = np.meshgrid(0.65+0.05*np.arange(nr+1),0.05*(np.arange(nz+1)-nz//2))
+    corner = (np.arange(nz)[:,None]*(nr+1)+np.arange(nr)).ravel()
+    cells = np.vstack((np.column_stack((corner,corner+1,corner+nr+2)),np.column_stack((corner,corner+nr+2,corner+nr+1))))
+    mygs = TokaMaker(OFT_env(nthreads=-1))
+    mygs.setup_mesh(np.column_stack((R.ravel(),Z.ravel())),cells)
+    mygs.setup_regions()
+    mygs.setup(order=fe_order,F0=1.0)
+    psi = 50.0*((mygs.r[:,0]-1.0)**2-0.15**2)**2+2.0*mygs.r[:,1]**2
+    results = []
+    for offset in offsets:
+        for sign in (1.0,-1.0):
+            mygs.set_psi(sign*psi+offset,update_bounds=True)
+            results.append((mygs.psi_bounds[1]-mygs.psi_bounds[0],np.array(mygs.o_point)[:2]))
+    mp_q.put(results)
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("fe_order", (2,4))
+def test_smooth_minima(fe_order):
+    '''A smooth psi with two minima and a saddle at mesh vertices has no axis, and its negative has the axis at one of
+    the minima, whatever constant is added to psi
+
+    The gradient is zero to round-off on all sides of these vertices, and round-off grows with the constant.
+    '''
+    results = mp_run(run_smooth_minima_case,(fe_order,(0.0,1.0,-100.0)))
+    assert results is not None, "FAILED: process died!"
+    for height, _ in results[::2]:
+        assert height == pytest.approx(0.0,abs=1.E-12)
+    for height, axis in results[1::2]:
+        assert height == pytest.approx(50.0*0.15**4,rel=1.E-2)
+        assert np.allclose((abs(axis[0]-1.0),axis[1]),(0.15,0.0),rtol=0.0,atol=5.E-3)
